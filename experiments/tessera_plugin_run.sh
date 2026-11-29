@@ -50,6 +50,6 @@ for src in "$inc"/*; do name="$(basename "$src")"; [ -e "$dst/$name" ] || { ln -
 test -e "$dst/cusparse.h" || { echo "cusparse.h unresolved" >&2; exit 1; }
 mkdir "$TMPDIR/plugin-project"
 cp -a /work/src /work/pyproject.toml "$TMPDIR/plugin-project/"
-pip install --no-index --no-deps --no-build-isolation -q "$TMPDIR/plugin-project" >/dev/null 2>&1
+pip install --no-index --no-deps --no-build-isolation -q "$TMPDIR/plugin-project" >/dev/null 2>&1 || exit "$?"
 echo "[tsrun] linked $n headers; vllm $(python3 -c "import vllm;print(vllm.__version__)" 2>/dev/null); plugin $(python3 -c "import importlib.metadata as m;print([e.name for e in m.entry_points(group=\"vllm.general_plugins\")])" 2>/dev/null)"
 exec bash -c "$*"' bash "$@"
