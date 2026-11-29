@@ -2037,6 +2037,7 @@ ts_py_library(
         "test_import_direction.py",
         "test_inductor_determinism_knob.py",
         "test_issue1253_mla_collection.py",
+        "test_issue1418_handoff.py",
         "test_issue56_column_groups.py",
         "test_issue_refs.py",
         "test_jit_build_lock_600.py",
@@ -10278,6 +10279,7 @@ ts_py_library(
         "test_img_n_v70_census.py",
         "test_import_direction.py",
         "test_inductor_determinism_knob.py",
+        "test_issue1418_handoff.py",
         "test_issue56_column_groups.py",
         "test_issue_refs.py",
         "test_jit_build_lock_600.py",
@@ -10617,6 +10619,38 @@ ts_py_library(
         ":fixtures/mla_runtime_original_imports",
         ":test_serving_mla_mask_registration_lib",
         ":test_serving_mla_mask_runtime_gpu_lib",
+    ],
+)
+
+ts_py_test(
+    name = "test_issue1418_handoff",
+    path = "tests/test_issue1418_handoff.py",
+    library = ":test_issue1418_handoff_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_issue1418_handoff.bytes",
+    path = "tests/test_issue1418_handoff.py",
+    library = ":test_issue1418_handoff_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_issue1418_handoff_lib",
+    srcs = [
+        "test_issue1418_handoff.py",
+    ],
+    data = [
+        "//:docs/handovers/issue1418-handoff.md",
     ],
 )
 
