@@ -2141,6 +2141,7 @@ ts_py_library(
         "test_panel_baseline.py",
         "test_parallel_merge_hash.py",
         "test_parallel_source_hash.py",
+        "test_parked_e2m1_record.py",
         "test_parse_digest_once.py",
         "test_payload_grid.py",
         "test_per_unit_rung_loader.py",
@@ -10380,6 +10381,7 @@ ts_py_library(
         "test_panel_baseline.py",
         "test_parallel_merge_hash.py",
         "test_parallel_source_hash.py",
+        "test_parked_e2m1_record.py",
         "test_parse_digest_once.py",
         "test_payload_grid.py",
         "test_per_unit_rung_loader.py",
@@ -15117,6 +15119,38 @@ ts_py_library(
     deps = [
         "//src/tessera:__init___cycle",
         "//src/tessera:bf16_route_cycle",
+    ],
+)
+
+ts_py_test(
+    name = "test_parked_e2m1_record",
+    path = "tests/test_parked_e2m1_record.py",
+    library = ":test_parked_e2m1_record_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_parked_e2m1_record.bytes",
+    path = "tests/test_parked_e2m1_record.py",
+    library = ":test_parked_e2m1_record_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_parked_e2m1_record_lib",
+    srcs = [
+        "test_parked_e2m1_record.py",
+    ],
+    data = [
+        "//:docs/measurements/2026-10-09-690-gpu-gate.md",
     ],
 )
 
