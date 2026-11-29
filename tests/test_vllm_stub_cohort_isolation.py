@@ -54,6 +54,13 @@ assert os.environ.get("TESSERA_SERVE_MODE") == mode
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+def test_benchmark_import_context_record():
+    record = (CHECKOUT / "CHANGELOG.md").read_text()
+    assert "The benchmark does not require a standalone file-spec import." in record
+    assert "bench_t8r.sh` runs the benchmark as a script" in record
+    assert "The probe adds the script directory to the import path." in record
+
+
 @pytest.mark.parametrize("fixture_module", ["test_serving_dispatch", "test_serving_moe_dispatch"])
 @pytest.mark.parametrize("failure", ["config-import", "stub-install"])
 @pytest.mark.parametrize("runtime_present", [False, True])
