@@ -12,6 +12,18 @@ from tessera.fp4_arithmetic import (
 )
 
 
+def test_cross_m_design_record_limits_prior_evidence():
+    path = Path(__file__).parents[1] / "docs/ARCHITECTURE.md"
+    text = path.read_text(encoding="utf-8")
+    record = text.partition("**FP4 prefill cross-M design record (#1344).**\n")[2].split("\n\n", 1)[0]
+    assert "`BM_WIDE`" in record
+    assert "Use this schedule only as a design reference." in record
+    assert all(f"#{issue}" in record for issue in range(1213, 1217))
+    assert "Do not repeat the #875 campaign." in record
+    assert "Accept each receipt only for its recorded source, image, inputs, and devices." in record
+    assert "The current cohort has no retained GPU result." in record
+
+
 def fixture_report():
     return {"schema": "tessera.fp4_mma_attestation.v1", "instruction": INSTRUCTION,
             "device": {"device": "CPU test fixture"}, "harness_status": "pass",

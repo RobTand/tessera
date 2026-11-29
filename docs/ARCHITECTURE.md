@@ -1458,42 +1458,39 @@ telemetry and one managed completion-client ending are recorded in
 `experiments/results/combined_feedback_901_cpu_evidence.json`. This narrow
 causal gate pass is not the full normal suite or scientific GPU authorization.
 
-The #875 composed qualifier binds exactly the two finalized production FP4
-banks from common source `bcdd43f6`, immutable image `5be13705`, and the actual
-PB compile actions `b70ff504`/`b45dfd00`. Each arm declares its compile record,
-no-pending-work finalization and ELF in that order (six whole-file inputs),
-plus the nine immutable sanitizer members only when needed. Production PyInit
-names remain `tessera_routed_fused_e2m1` / `tessera_routed_fused_e2m1_apf4`;
-both resolve the existing value source owner and load once from held SDK FDs
-through the existing NativeCallback and full E2M1 ABI checker. No raw banks,
-second loader/cache, recompilation or old-image proof bridge is introduced.
-The old source4e/image61 finite recipes are retired from the acting tree. Their
-unchanged source/metadata history remains at commit `5bbd050e` and in the old
-NAS publication checkout; replicas and accepted historical proofs are retained.
-Observed producer-record fixtures live under the existing `experiments/results`
-receipt boundary with exact original bytes. Active image selection comes from
-the hashed actual compile record, never a copied default pin; the default is
-still owned by runtime_contract.json and is not changed by this experiment.
-New composed source/image/readset/capacity identities require their own parent
-review and actual CPU stage/mapping evidence before the separately held GPU
-synthetic-safety admission gate. No 15-GPU-payload submissions have been made; metadata
-CPU action `3d65783a` separately passed 18 no-retag capacity controls.
-Actual notified current-cohort CPU preparation `274f5db4` passed 27 controls,
-zero skips/CUDA allocations, and sealed the six native / fifteen tool+native
-members. Distinct current image-owner source1b90 controls `d8e19943` also
-passed 27 with zero skips/CUDA allocations. Each receipt and exact snapshot
-parent is recorded separately in the composed qualification contract; neither
-is current held-native-FD/tool execution or GPU/scientific qualification.
-Current source1b90 CPU rows `9ac5effb` / `e1cd2861` independently completed
-rc0, one attempt each on SL/image5be: both production FP4 banks loaded once
-from actual held stage FDs with matching executable inode maps and all four
-before/load/mapped/post-fence hashes; the tool row read nine staged members
-and ran Compute Sanitizer2025.3.1 --version with GPU visibility disabled.
-They do not exercise GPU tensors, sanitizer findings, performance or serving
-admission, and do not supply PB1483 operative all-used-filesystem floor proof.
-Source/CPU engineering acceptance permits only the complete owned consumer
-three-way composition into the common branch; normal source/pure CI and mainline
-approval remain separate. Closing #906 does not close #875 family qualification.
+The #875 qualifier binds two production FP4 banks: source `bcdd43f6`, image `5be13705`,
+and compile actions `b70ff504`/`b45dfd00`. Each arm declares its compile record, finalization
+with no pending work, and ELF, in that order. The tool arm adds nine immutable sanitizer inputs.
+`tessera_routed_fused_e2m1` and `tessera_routed_fused_e2m1_apf4` use the existing value source owner.
+NativeCallback loads each bank once from held SDK FDs with the full E2M1 ABI check.
+The qualifier uses no raw bank, second loader or cache, recompilation, or old-image proof bridge.
+The hashed compile record selects the image. `runtime_contract.json` still owns the default.
+The retired source4e/image61 recipes stay in commit `5bbd050e` and the old NAS publication checkout.
+Replicas and accepted historical proofs remain. `experiments/results` keeps the exact producer-record fixture bytes.
+New source/image/readset/capacity identities need parent review and CPU stage and mapping evidence before GPU safety admission.
+The qualifier did not submit the 15 GPU payloads. CPU action `3d65783a` passed 18 no-retag capacity controls.
+CPU preparation `274f5db4` sealed six native members and fifteen tool-plus-native members.
+It and image-owner action `d8e19943` (source1b90) each passed 27 controls with no skips or CUDA allocations.
+The qualification contract records the two receipts and snapshot parents separately.
+These preparation actions did not run the held-FD loads or the tool.
+CPU rows `9ac5effb` and `e1cd2861` (source1b90) each passed on Sparklina with image `5be13705` in one attempt.
+They loaded both banks once from held stage FDs and matched executable inode maps.
+The hashes matched before load, at load, after mapping, and after the fence.
+The tool row read nine staged members and ran `Compute Sanitizer 2025.3.1 --version` without GPU visibility.
+These rows do not establish GPU correctness, sanitizer results, performance, serving admission, or the PB1483 filesystem floor.
+Source and CPU acceptance covers only the complete three-way consumer composition into the common branch.
+Normal source and pure CI checks and mainline approval stay separate. Closing #906 does not qualify #875.
+
+**FP4 prefill cross-M design record (#1344).**
+In `routed_fused_window.cu`, E4M3 `BM_WIDE` shares one decoded B tile across 128 rows.
+Use this schedule only as a design reference. Keep each FP4 B tile live until all its M tiles consume it.
+Keep the K order and epilogue for each M tile. Use the device and comparison limits in
+[sections 17.7 and 17.8 of the serving contract](tessera-serving-and-moe-contract.md#177-targeted-native-implementation-attestation).
+The #1213 packet and #1214 finite population define the #875 baseline. Use #1215 for its profile and energy scope.
+Use #1216 for its result record. Accept each receipt only for its recorded source, image, inputs, and devices.
+The retained #875 CPU receipts establish preparation and mapping only. The current cohort has no retained GPU result.
+Use accepted #875 results only as baseline evidence. Do not repeat the #875 campaign.
+Check the changed reuse path separately.
 
 The default-off build-scoped `TESSERA_ROUTED_FUSED_MMA8_GATE_UP_B_PREFETCH`
 experiment (Refs #739) schedules both independent B column-group fragment loads
