@@ -1,5 +1,15 @@
 # Changelog
 
+## Issue #1575: benchmark import context
+
+The benchmark does not require a standalone file-spec import.
+`experiments/t8r_speed/bench_t8r.sh` runs the benchmark as a script.
+`bench_t8r.py` documents script usage and imports its sibling by name.
+The probe adds the script directory to the import path.
+The reported missing-helper failure was not reproduced by the current probe.
+The CPU check passed the no-vLLM probe and skipped the real-vLLM probe.
+This CPU result does not qualify CUDA.
+
 ## 2026-11-16: restore default-off decode-once E4M3 prefill, issue #1736
 
 Leave TESSERA_E4M3_DECODE_ONCE unset to keep the packed window pair at every M.
