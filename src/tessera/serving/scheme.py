@@ -1288,6 +1288,7 @@ def wire_facts_of_parsed(parsed) -> dict:
         "release_overrides": None if release is None else int(release.numel()),
         "diagonals": getattr(unit, "diagonals", None) is not None,
         "start_state": getattr(unit, "initial_state", None) is not None,
+        "row_offset": getattr(unit, "row_offset", 0),
         # The state's NAME (``RotationState.name``); an unrecognisable value
         # -- neither an enum nor absent -- reads ``None`` and is refused.
         "rotation": "NONE" if rotation is None else getattr(rotation, "name", None),

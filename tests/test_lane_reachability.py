@@ -578,6 +578,36 @@ def _shard_reparse():
     return parse_unit_artifact(blob, device="cpu"), blob
 
 
+def test_routed_e2m1_lane_refuses_a_row_shard_without_its_start_state():
+    from tessera.serving.scheme import decide_lane_requirements, wire_facts_of_parsed
+    from tessera.slicing import slice_unit
+    from tessera.unit_artifact import parse_unit_artifact
+    from tests import window_lut_reference
+
+    lane = ext.ROUTED_FUSED_E2M1_MODULE_NAME
+    requires = lane_requirements(lane)
+    parsed = parse_unit_artifact(
+        window_lut_reference.window_blob(896, rows=32, cols=256), device="cpu")
+    facts = dict(wire_facts_of_parsed(parsed), structure="routed_moe")
+    assert facts["start_state"] is False
+    assert decide_lane_requirements(lane, requires, facts) == []
+    parent = parsed.unit
+    shard = slice_unit(parsed, rows=(16, 32))
+    parent_states = kg.reference_states(parent.body_bits, parent.rates, parent.window_bits)
+    zero_states = kg.reference_states(shard.body_bits[:1], shard.rates, shard.window_bits)
+    assert (parent_states[8] != zero_states[0]).any()
+
+    parsed.unit = shard
+    facts = dict(wire_facts_of_parsed(parsed), structure="routed_moe")
+    assert facts["start_state"] is True
+    assert decide_lane_requirements(lane, requires, facts) == []
+
+    shard.initial_state = None
+    facts = dict(wire_facts_of_parsed(parsed), structure="routed_moe")
+    assert decide_lane_requirements(lane, requires, facts) == [
+        "start_state: The row shard needs a start state."]
+
+
 def test_the_core_reads_a_readable_unit_as_readable():
     from tessera.serving.scheme import decide_lane_requirements
 

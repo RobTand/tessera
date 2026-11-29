@@ -456,6 +456,9 @@ def decide_lane_requirements(lane: str, requires: Mapping[str, object],
             "fact, and give it a case in tests/test_lane_reachability.py.")
 
     refusals: "list[str]" = []
+    if (lane == "tessera_routed_fused_e2m1" and facts.get("row_offset")
+            and not facts.get("start_state")):
+        refusals.append("start_state: The row shard needs a start state.")
     for name in sorted(requires):
         fact_name, how = _LANE_WIRE_CHECKS[name]
         if how == "every_in_routed_moe":
