@@ -28143,6 +28143,9 @@ ts_py_library(
     srcs = [
         "test_vllm_stub_cohort_isolation.py",
     ],
+    data = [
+        "//:CHANGELOG.md",
+    ],
     deps = [
         "//src/tessera:__init___cycle",
         "//src/tessera:bf16_route_cycle",
