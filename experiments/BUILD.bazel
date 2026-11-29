@@ -670,6 +670,9 @@ ts_py_library(
     srcs = [
         "exl3_arm_glm_experts_v2.py",
     ],
+    data = [
+        "results/exl3_arm_v2.json",
+    ],
 )
 
 ts_py_library(
