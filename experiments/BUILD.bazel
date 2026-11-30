@@ -177,6 +177,7 @@ ts_py_library(
     srcs = [
         "bench_native_moe_operator.py",
         "bench_native_operator.py",
+        "routed_owner_observation.py",
     ],
     data = [
         "csrc/native_operator_resources.cpp",
@@ -186,6 +187,7 @@ ts_py_library(
         "//src/tessera:bf16_route_cycle",
         "//src/tessera:fused",
         "//src/tessera:image_metadata",
+        ":full_engine_resources",
         ":native_operator_resources",
     ],
 )

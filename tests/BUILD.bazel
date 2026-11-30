@@ -2209,6 +2209,7 @@ ts_py_library(
         "test_routed_gate_staged_store.py",
         "test_routed_mma8_a_ring_config.py",
         "test_routed_mma8_bprefetch_config.py",
+        "test_routed_owner_observation.py",
         "test_routed_pair_profile_exit.py",
         "test_routed_pair_reference.py",
         "test_routed_paired_k32.py",
@@ -10452,6 +10453,7 @@ ts_py_library(
         "test_routed_gate_staged_store.py",
         "test_routed_mma8_a_ring_config.py",
         "test_routed_mma8_bprefetch_config.py",
+        "test_routed_owner_observation.py",
         "test_routed_pair_profile_exit.py",
         "test_routed_pair_reference.py",
         "test_routed_paired_k32.py",
@@ -17911,6 +17913,7 @@ ts_py_library(
         "//experiments:routed_fused_census.sh",
         "//experiments:routed_fused_tests.sh",
         "//experiments:routed_load_memory_probe.py",
+        "//experiments:routed_owner_observation.py",
         "//experiments:routed_pair_action.sh",
         "//experiments:routed_pair_ncu.py",
         "//experiments:routed_pair_oracle.py",
@@ -19021,6 +19024,45 @@ ts_py_library(
         "//src/tessera:__init___cycle",
         "//src/tessera:bf16_route_cycle",
         "//src/tessera:errors",
+    ],
+)
+
+ts_py_test(
+    name = "test_routed_owner_observation",
+    path = "tests/test_routed_owner_observation.py",
+    library = ":test_routed_owner_observation_lib",
+    deps = [
+        "//src/tessera:identity",
+    ],
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_routed_owner_observation.bytes",
+    path = "tests/test_routed_owner_observation.py",
+    library = ":test_routed_owner_observation_lib",
+    deps = [
+        "//src/tessera:identity",
+    ],
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_routed_owner_observation_lib",
+    srcs = [
+        "test_routed_owner_observation.py",
+    ],
+    deps = [
+        "//experiments:bench_native_moe_operator_cycle",
+        ":test_native_routed_owner_lib",
     ],
 )
 
@@ -21024,6 +21066,7 @@ ts_py_library(
         "//experiments:routed_fused_census.sh",
         "//experiments:routed_fused_tests.sh",
         "//experiments:routed_load_memory_probe.py",
+        "//experiments:routed_owner_observation.py",
         "//experiments:routed_pair_action.sh",
         "//experiments:routed_pair_ncu.py",
         "//experiments:routed_pair_oracle.py",
@@ -21652,6 +21695,7 @@ ts_py_library(
         "//experiments:routed_fused_census.sh",
         "//experiments:routed_fused_tests.sh",
         "//experiments:routed_load_memory_probe.py",
+        "//experiments:routed_owner_observation.py",
         "//experiments:routed_pair_action.sh",
         "//experiments:routed_pair_ncu.py",
         "//experiments:routed_pair_oracle.py",
@@ -26827,6 +26871,7 @@ ts_py_library(
         "//experiments:routed_fused_census.sh",
         "//experiments:routed_fused_tests.sh",
         "//experiments:routed_load_memory_probe.py",
+        "//experiments:routed_owner_observation.py",
         "//experiments:routed_pair_action.sh",
         "//experiments:routed_pair_ncu.py",
         "//experiments:routed_pair_oracle.py",
@@ -27583,6 +27628,7 @@ ts_py_library(
         "//experiments:routed_fused_census.sh",
         "//experiments:routed_fused_tests.sh",
         "//experiments:routed_load_memory_probe.py",
+        "//experiments:routed_owner_observation.py",
         "//experiments:routed_pair_action.sh",
         "//experiments:routed_pair_ncu.py",
         "//experiments:routed_pair_oracle.py",

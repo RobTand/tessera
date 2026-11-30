@@ -12,7 +12,7 @@ different geometries with different member shapes, never one averaged price.
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import dataclasses
 from enum import Enum
 import hashlib
@@ -1253,7 +1253,7 @@ def _build_layer(scheme, shape, routing, *, unit, device, bias, wire, selected=N
 def prepare_native_moe_operator(member_inputs, tensors, phase_tensors, *, unit, shape, routing,
                                 runtime_image, execution, profile_role_order, serving_config, routing_capture_sha256,
                                 phase_transport, routing_bias=None, warmup_iterations=8,
-                                selected=None, distributed=None, source_reader=None):
+                                selected=None, distributed=None, source_reader=None, observation=None):
     """Verify all original PWC wires, then load one complete native owner.
 
     ``source_reader`` is the shared-source request's per-unit reader.  The
@@ -1368,8 +1368,16 @@ def prepare_native_moe_operator(member_inputs, tensors, phase_tensors, *, unit, 
         loaded = list(layer.load_weights(wires))
         if len(loaded) != len(wires):
             raise ValueError("native RoutedExperts loader did not consume every member")
-        layer.quant_method.process_weights_after_loading(layer)
+        selection = nullcontext()
+        if observation is not None:
+            from tessera.native_window_moe import PackedWindowMoeBundles
+            selection = observation.selection(PackedWindowMoeBundles,
+                lambda point: observation.sample(point, torch.cuda, device))
+        with selection:
+            layer.quant_method.process_weights_after_loading(layer)
     del wires
+    if observation is not None:
+        observation.sample("after_selection", torch.cuda, device)
     if wire["family"] == "TESSERA_NVFP4":
         for member in members:
             scale = layer.tessera_a4_gs2 if member["role"] == "w2" else layer.tessera_a4_gs13
@@ -2132,7 +2140,13 @@ def main(argv=None):
     parser.add_argument("--warmup-iterations", type=int, default=8)
     parser.add_argument("--iterations", type=int, default=32)
     parser.add_argument("--resource-library", type=Path, help="CUPTI collector built before this fresh process starts")
+    from experiments.routed_owner_observation import ARMS, Observation
+    parser.add_argument("--owner-retirement-arm", choices=ARMS)
+    parser.add_argument("--owner-retirement-run", help="Launch ID shared by both ranks of one arm.")
     args = parser.parse_args(argv)
+    if bool(args.owner_retirement_arm) != bool(args.owner_retirement_run):
+        parser.error("Supply the owner retirement arm and launch ID together.")
+    observation = Observation(args.owner_retirement_arm) if args.owner_retirement_arm else None
     if args.prepare == (args.panel is not None):
         parser.error("supply exactly one of --prepare or --panel")
     if args.profile and args.prepare:
@@ -2154,6 +2168,9 @@ def main(argv=None):
     if dense.identity_sha256(request["execution"]) != dense.identity_sha256(request_execution):
         raise ValueError("request execution record differs from this geometry's own")
     request_distributed = owner_distributed(request_shape, request.get("distributed"))
+    if observation is not None and (request_execution["tensor_parallel"] != 2 or
+                                    request_wire["family"] != "TESSERA_FP8"):
+        parser.error("Owner retirement observation requires the FP8 TP2 path.")
     request_selected = owner_research_selected(request_shape, request_wire,
                                                request.get("research_selected_moe"))
     def artifact(key):
@@ -2190,6 +2207,9 @@ def main(argv=None):
         else:
             collector = NativeMemoryCollector(args.resource_library)
             collector_library_sha256 = collector.library_sha256
+    observation_path = args.out.with_suffix(args.out.suffix + ".owner-retirement.json")
+    if observation is not None and observation_path.resolve() in protected:
+        raise ValueError("Owner retirement output would overwrite an input artifact.")
     def run():
         nonlocal collector_finished
         from safetensors.torch import load_file
@@ -2198,6 +2218,9 @@ def main(argv=None):
         # carries the renders, the captured bias and the phase tensors.  A
         # legacy monolithic request names only tensors_path and is unchanged.
         shared_source_path = request.get("source_path")
+        if observation is not None:
+            import torch
+            observation.sample("before_load", torch.cuda, torch.cuda.current_device())
         tensors = load_file(str(artifact("tensors_path")), device="cuda")
         phase_tensors = {phase: {key: tensors[f"{phase}.{key}"] for key in TENSOR_KEYS} for phase in PHASES}
         expected_names = request_tensor_roster(request["routing"], request["members"],
@@ -2230,7 +2253,7 @@ def main(argv=None):
                 routing_bias=tensors.get("routing_bias"),
                 phase_transport={phase: request["phases"][phase]["transport"] for phase in PHASES},
                 warmup_iterations=args.warmup_iterations, selected=request_selected,
-                distributed=request_distributed, source_reader=source_reader)
+                distributed=request_distributed, source_reader=source_reader, observation=observation)
 
         if shared_source_path is None:
             prepared = prepare()
@@ -2246,6 +2269,9 @@ def main(argv=None):
         native_after_release = dense._native_tensors(prepared["owner"].layer)
         if native_after_release != prepared["operator"]["native_tensors"]:
             raise ValueError("releasing the verification tensors changed the native owner")
+        if observation is not None:
+            del member_inputs
+            observation.sample("after_verification", torch.cuda, torch.cuda.current_device())
         if collector_library_sha256 is not None:
             prepared["runtime"]["resource_collector"] = {
                 "library_sha256": collector_library_sha256,
@@ -2291,6 +2317,11 @@ def main(argv=None):
         if collector is not None:
             published["memory_trace_path"] = str(trace_path)
             published["memory_trace_sha256"] = hashlib.sha256(trace_path.read_bytes()).hexdigest()
+        if observation is not None:
+            observation.publish(observation_path, prepared, result, published,
+                run=args.owner_retirement_run, allocator_backend=torch.cuda.get_allocator_backend(),
+                iterations=[args.warmup_iterations, args.iterations],
+                shared_source=shared_source_path is not None)
         print(json.dumps(published, sort_keys=True), flush=True)
         admissible = (result["status"] == "profiled" if args.profile else result["status"] == "timing_admissible" and
                       (collector is None or result["resources"]["status"] == "complete_operator_bound"))
