@@ -7,8 +7,7 @@
       "tests/test_kernel_a4.py::test_plane_decode_matches_materialize_stock[w13-0]",
       "tests/test_kernel_a4.py::test_plane_decode_matches_materialize_stock[w13-1]",
       "tests/test_kernel_a4.py::test_plane_decode_matches_materialize_stock[w2-0]",
-      "tests/test_kernel_a4.py::test_plane_decode_matches_materialize_stock[w2-1]",
-      "tests/test_vllm_stub_cohort_isolation.py::test_benchmark_import_preserves_the_runtime_bindings[False]"
+      "tests/test_kernel_a4.py::test_plane_decode_matches_materialize_stock[w2-1]"
     ]
   },
   "issues": {
@@ -17,7 +16,6 @@
     "tests/test_kernel_a4.py::test_plane_decode_matches_materialize_stock[w13-0]": 1568,
     "tests/test_kernel_a4.py::test_plane_decode_matches_materialize_stock[w13-1]": 1568,
     "tests/test_kernel_a4.py::test_plane_decode_matches_materialize_stock[w2-0]": 1568,
-    "tests/test_kernel_a4.py::test_plane_decode_matches_materialize_stock[w2-1]": 1568,
-    "tests/test_vllm_stub_cohort_isolation.py::test_benchmark_import_preserves_the_runtime_bindings[False]": 1575
+    "tests/test_kernel_a4.py::test_plane_decode_matches_materialize_stock[w2-1]": 1568
   }
 }
