@@ -28,13 +28,14 @@ from __future__ import annotations
 import importlib.util
 import os
 import types
+from functools import cache
 from pathlib import Path
 
 import pytest
 
 import tessera.scale_channel
 from tessera.alphabet import SERIALISABLE_GRIDS
-from tessera.export import DEFAULT_LDLQ_SIGMA, wire_recipe
+from tessera.export import DEFAULT_LDLQ_SIGMA, encode_linear, wire_recipe
 from tessera.manifest import ScalePlaneKind
 
 HARNESS = Path(__file__).resolve().parents[1] / "experiments" / "audit_byte_baseline.py"
@@ -478,34 +479,36 @@ def test_the_batch_matrix_joins_the_exporter_shape(monkeypatch):
             f"{label}'s row is not the digest of the blobs the joined call returned")
 
 
-# Routed storage ordering is a byte-proof matrix condition, not another encoder.
-
-@pytest.mark.parametrize("mixed", [False, True])
-def test_cpu_class_export_read_roundtrip_preserves_source_wire_bytes(tmp_path, monkeypatch, mixed):
-    import json
+@pytest.fixture(scope="module")
+def roundtrip_source():
     import torch
+    from test_export_moe_write import HIDDEN, MOE_INTER, STACK
+
+    # The TP2 cut needs two superblocks in the down projection.
+    projections = ("gate_proj", "up_proj", "down_proj")
+    generator = torch.Generator().manual_seed(481)
+    tensors = {f"{STACK}.{e}.{p}.weight": torch.randn(
+        (HIDDEN, MOE_INTER) if p == "down_proj" else (MOE_INTER, HIDDEN), generator=generator) * 0.02
+        for e in range(2) for p in projections}
+    return tensors, {f"{STACK}.0.{p}": 1088 for p in projections}, cache(encode_linear)
+
+
+# Routed storage ordering is a byte-proof matrix condition, not another encoder.
+@pytest.mark.parametrize("mixed", [False, True])
+def test_cpu_class_export_read_roundtrip_preserves_source_wire_bytes(tmp_path, monkeypatch, mixed, roundtrip_source):
+    import json
     import safetensors.torch as safetensors_torch
     import tessera.export_serving as export
     from test_export_moe_write import STACK, _config, _export
+    from tessera.fused import pack_fused
     from tessera.serving.scheme import (validate_tessera_moe_scheme, expert_role_declarations,
                                         parse_tessera_expert_blob)
-    from tessera.export import encode_linear_planes
-    from tessera.fused import pack_fused
     from tessera.serving_parts import validate_explicit_plan
 
-    generator = torch.Generator().manual_seed(481)
-    projections = ("gate_proj", "up_proj", "down_proj")
-    # A mixed down projection must admit the existing TP2 WINDOW cut:
-    # its 256-column superblock granularity needs 512 source columns.
-    hidden, intermediate = 128, 512
-    tensors = {f"{STACK}.{e}.{p}.weight": torch.randn(
-        hidden if p == "down_proj" else intermediate,
-        intermediate if p == "down_proj" else hidden, generator=generator) * 0.02
-        for e in range(2) for p in projections}
+    tensors, overrides, encode_reference = roundtrip_source
     config = _config()
-    config["text_config"].update(hidden_size=hidden, moe_intermediate_size=intermediate, n_routed_experts=2)
-    overrides = {f"{STACK}.0.{p}": 1088 for p in projections} if mixed else {}
-    plan = {STACK: {"grid": "E4M3", "q256": 1024, "unit_q256": overrides}}
+    config["text_config"]["n_routed_experts"] = 2
+    plan = {STACK: {"grid": "E4M3", "q256": 1024, "unit_q256": overrides if mixed else {}}}
     out = _export(tmp_path, monkeypatch, tensors, plan, "--device", "cpu",
                   "--fit-tp-size", "2", config=config)
     qconfig = json.loads((out / "config.json").read_text())["quantization_config"]
@@ -542,9 +545,9 @@ def test_cpu_class_export_read_roundtrip_preserves_source_wire_bytes(tmp_path, m
                 assert fused_routed_unit_shape_refusal(
                     "e4m3", projection.removesuffix("_proj"), rows=cut["rows"], cols=cut["cols"],
                     rates=cut["rates"], window_bits=int(meta.manifest.window_bits)) is None
-            reference, _unit, _forests = encode_linear_planes(
-                tensors[role["tensor"]].float().contiguous(), grid=export.grid_for("E4M3"),
-                q256=role["q256"], name=role["tensor"], verify=True)
+            name = role["tensor"]
+            reference = encode_reference(tensors[name].float().contiguous(), grid=export.grid_for("E4M3"),
+                                         q256=role["q256"], name=name, verify=True)
             assert blob == pack_fused([(projection, reference.rows, reference.blob)])
             wrong = dict(declaration, q256=896, role_q256=[896])
             with pytest.raises(ValueError):
