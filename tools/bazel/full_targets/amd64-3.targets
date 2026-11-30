@@ -343,5 +343,5 @@
 //tools:glm_cpu_export_inventory
 //tools:pq2459_fixture_packet
 //tools:refresh_issues
-//tools:tessera_attest
-//tools:tessera_shape_time_worker
+//tools:suite_deadline
+//tools:tessera_shape_time_panel

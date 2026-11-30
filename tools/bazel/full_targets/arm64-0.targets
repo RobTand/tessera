@@ -340,5 +340,5 @@
 //tools:ig790_verify
 //tools:pq2459_fixture_workloads
 //tools:render_glm_cpu_export_command
-//tools:tessera_construction_census_cycle
-//tools:tessera_update_construction_block
+//tools:tessera_attest
+//tools:tessera_shape_time_worker

@@ -162,7 +162,10 @@ class NativeJobs:
         elif argv[:2] == ["job", "status"]:
             code = 125 if job.exception else job.code
             value = {"id": int(job_id), "result": 2 if job.code else 1,
-                     "exception_occurred": job.exception, "waitstatus": job.code * 256}
+                     "exception_occurred": job.exception}
+            # Flux reports a wait status only for a job with a finish event.
+            if "finish" in job.events:
+                value["waitstatus"] = job.code * 256
         elif argv[:2] == ["job", "eventlog"]:
             raw = "\n".join(json.dumps({"name": name, "context": {"status": job.code * 256}})
                             for name in job.events)
