@@ -967,6 +967,117 @@ def _native_jobs(module, monkeypatch):
     return loaded.NativeJobs(module, monkeypatch)
 
 
+def _shard_receipt_caller():
+    assert importlib.util.find_spec("tools.shard_receipt") is not None
+    import tools.shard_receipt as shard_receipt
+
+    assemble = getattr(shard_receipt, "assemble_shard_receipt", None)
+    assert assemble is not None
+    return assemble
+
+
+@pytest.fixture
+def native_shards(tmp_path, monkeypatch):
+    jobs = _native_jobs(_module(), monkeypatch)
+    expected = {"shard-a": "x86", "shard-b": "x86"}
+
+    def add(counts=None, *, code=0, counted_index=0):
+        worlds = []
+        for index, name in enumerate(expected):
+            population = _population("x86")["surface"]
+            if index == counted_index and counts is not None:
+                population["counts"].update(counts)
+            command = [sys.executable, "-m", "pytest", f"tests/test_{name}.py",
+                       "--surface-json", str(tmp_path / f"surface.{name}.json")]
+            worlds.append(jobs.add(tmp_path, name, population, command=command,
+                                   code=code if index == counted_index else 0))
+        return worlds
+
+    return expected, add
+
+
+@pytest.mark.parametrize("missing", [
+    "status", "running", "no-finish", "summary", "announcement-only", "digest", "no-digest",
+    "wrong-path", "empty-log", "job",
+])
+def test_shard_receipt_requires_each_expected_native_binding(tmp_path, native_shards, missing):
+    assemble = _shard_receipt_caller()
+    expected, add = native_shards
+    worlds = add()
+    receipt = assemble(ROOT, tmp_path, expected=expected)
+    assert receipt["verdict"].startswith("green on")
+    assert [row["native_job"]["job_id"] for row in receipt["arms"]] == [w.id for w in worlds]
+    assert all(row["exit_status_observed"] for row in receipt["arms"])
+
+    shard = worlds[1]
+    if missing == "status":
+        shard.query_error = "status"
+    elif missing == "running":
+        shard.events = ["alloc", "start"]
+    elif missing == "no-finish":
+        shard.events = ["alloc", "start", "clean"]
+    elif missing == "job":
+        shard.directory.rename(tmp_path / "lost-job")
+        shard.surface.unlink()
+    else:
+        stdout = shard.directory / "stdout"
+        announcement, summary = stdout.read_text().splitlines()
+        progress = summary.rsplit(" in ", 1)[0]
+        wrong_path = announcement.replace(str(shard.surface), str(tmp_path / "surface.other.json"))
+        stdout.write_text({
+            "summary": f"{announcement}\n{progress}\n",
+            "announcement-only": f"{announcement}\n",
+            "digest": f"{summary}\n",
+            "no-digest": f"{announcement.rsplit(' ', 1)[0]}\n{summary}\n",
+            "wrong-path": f"{wrong_path}\n{summary}\n",
+            "empty-log": "",
+        }[missing])
+
+    receipt = assemble(ROOT, tmp_path, expected=expected)
+    assert [row["arm"] for row in receipt["arms"]] == list(expected)
+    assert receipt["verdict"].startswith(("red", "incomplete"))
+    first, second = receipt["arms"]
+    assert first["exit_status_observed"]
+    assert not second["exit_status_observed"]
+    native = second["native_job"]
+    if missing == "running":
+        assert native["state"] == "running"
+        assert not native["query_errors"] and not native["evidence_errors"]
+    elif missing == "empty-log":
+        assert native["exit_status_observed"]
+        assert "did not announce" in second["binding_refusal"]
+    for row in ([first] if missing == "job" else receipt["arms"]):
+        counts = row["surface"]["counts"]
+        assert counts["failed"] == 0 and counts["error"] == 0
+
+
+@pytest.mark.parametrize("counted_index,counts,code", [
+    pytest.param(1, {"failed": 2, "error": 3}, 0, id="2-3"),
+    pytest.param(1, {"failed": 2, "error": 0}, 0, id="2-0"),
+    pytest.param(1, {"failed": 0, "error": 3}, 0, id="0-3"),
+    pytest.param(1, {"passed": 0, "failed": 0, "error": 3}, 0, id="0-3-none-passed"),
+    pytest.param(0, {"failed": 2, "error": 3}, 1, id="counts-after-nonzero-exit"),
+    pytest.param(0, {"failed": 0, "error": 3}, 0, id="first-shard-error"),
+    pytest.param(0, {"failed": 0, "error": 0}, 7, id="late-exit"),
+    pytest.param(1, {"failed": 0, "error": 0}, 7, id="late-exit-second-shard"),
+])
+def test_shard_receipt_records_failures_and_errors_separately(
+        tmp_path, native_shards, counted_index, counts, code):
+    assemble = _shard_receipt_caller()
+    expected, add = native_shards
+    add(counts, code=code, counted_index=counted_index)
+    receipt = assemble(ROOT, tmp_path, expected=expected)
+    counted = receipt["arms"][counted_index]
+    clean = receipt["arms"][1 - counted_index]
+    assert all(row["exit_status_observed"] and "binding_refusal" not in row for row in receipt["arms"])
+    assert counted["returncode"] == code
+    assert clean["returncode"] == 0
+    assert clean["surface"]["counts"]["failed"] == clean["surface"]["counts"]["error"] == 0
+    assert counted["surface"]["counts"]["failed"] == counts["failed"]
+    assert counted["surface"]["counts"]["error"] == counts["error"]
+    assert receipt["verdict"].startswith("red")
+
+
 @pytest.mark.parametrize("mutation,phrase", [
     ("reader", "command"), ("override", "command"), ("source", "launch digest"),
     ("no-announcement", "announce"), ("counts", "counts"), ("replacement", "digest"),

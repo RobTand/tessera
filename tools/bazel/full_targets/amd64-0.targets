@@ -344,4 +344,5 @@
 //tools:plan_native_census
 //tools:pq2459_source
 //tools:served_generation_client
-//tools:tessera_panel_baseline
+//tools:tessera_lane_preflight
+//tools:verify_endpoint_witness
