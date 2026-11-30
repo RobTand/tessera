@@ -2129,6 +2129,7 @@ ts_py_library(
         "test_no_gridbook_import.py",
         "test_nope_execution_identity.py",
         "test_original_wire_generation_origins.py",
+        "test_p0_buffers_runner_cache_record.py",
         "test_pack_levels_device.py",
         "test_pack_levels_zero_width_refusal.py",
         "test_pack_window_planes.py",
@@ -10371,6 +10372,7 @@ ts_py_library(
         "test_no_gridbook_import.py",
         "test_nope_execution_identity.py",
         "test_original_wire_generation_origins.py",
+        "test_p0_buffers_runner_cache_record.py",
         "test_pack_levels_device.py",
         "test_pack_levels_zero_width_refusal.py",
         "test_pack_window_planes.py",
@@ -14585,6 +14587,38 @@ ts_py_library(
     ],
     deps = [
         "//experiments:original_wire_generation",
+    ],
+)
+
+ts_py_test(
+    name = "test_p0_buffers_runner_cache_record",
+    path = "tests/test_p0_buffers_runner_cache_record.py",
+    library = ":test_p0_buffers_runner_cache_record_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_p0_buffers_runner_cache_record.bytes",
+    path = "tests/test_p0_buffers_runner_cache_record.py",
+    library = ":test_p0_buffers_runner_cache_record_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_p0_buffers_runner_cache_record_lib",
+    srcs = [
+        "test_p0_buffers_runner_cache_record.py",
+    ],
+    data = [
+        "//:docs/measurements/p0-buffers-runner-cache-decision.md",
     ],
 )
 
