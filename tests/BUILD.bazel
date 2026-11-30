@@ -1958,6 +1958,7 @@ ts_py_library(
         "test_forest_grid_roster.py",
         "test_forest_grid_roster_determinism.py",
         "test_fp4_arithmetic_attestation.py",
+        "test_fp4_prefetch_verdict_record.py",
         "test_fp8.py",
         "test_fragment_wire.py",
         "test_full_engine_artifact.py",
@@ -6713,6 +6714,38 @@ ts_py_library(
 )
 
 ts_py_test(
+    name = "test_fp4_prefetch_verdict_record",
+    path = "tests/test_fp4_prefetch_verdict_record.py",
+    library = ":test_fp4_prefetch_verdict_record_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_fp4_prefetch_verdict_record.bytes",
+    path = "tests/test_fp4_prefetch_verdict_record.py",
+    library = ":test_fp4_prefetch_verdict_record_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_fp4_prefetch_verdict_record_lib",
+    srcs = [
+        "test_fp4_prefetch_verdict_record.py",
+    ],
+    data = [
+        "//:docs/measurements/2026-11-30-fp4-activation-prefetch-verdict.md",
+    ],
+)
+
+ts_py_test(
     name = "test_fp8",
     path = "tests/test_fp8.py",
     library = ":test_fp8_lib",
@@ -10202,6 +10235,7 @@ ts_py_library(
         "test_forest_grid_roster.py",
         "test_forest_grid_roster_determinism.py",
         "test_fp4_arithmetic_attestation.py",
+        "test_fp4_prefetch_verdict_record.py",
         "test_fp8.py",
         "test_fragment_wire.py",
         "test_full_engine_artifact.py",
