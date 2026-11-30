@@ -42,10 +42,15 @@ from __future__ import annotations
 
 import argparse
 import sys
+from operator import ge, gt
 from pathlib import Path
+
+import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from tessera import encode  # noqa: E402
+from tessera.alphabet import BF16_GRID  # noqa: E402
 from tessera.encode import window_table_reach  # noqa: E402
 
 
@@ -60,45 +65,25 @@ def realised_reach(grid, window_bits: int, sigma: float, *, seed: int = 0,
                               seed=seed, half=half).realised
 
 
-#: How finely the two edges of a plateau are resolved.  The plateaus are
-#: wide -- a step is one grid spacing over the outermost quantile, about
-#: 4e-3 in ratio on BF16 -- so resolving the edges to 1e-9 puts the midpoint
-#: six orders of magnitude inside its own plateau and stops about 25
-#: bisections earlier than running the floats together would.  Each of those
-#: bisections is a full window-table build (0.5 s at L=16 on a GB10 core),
-#: so the tolerance is the difference between a search and a coffee break.
+# Resolve each edge to a small fraction of one BF16 step (about 4e-3 in ratio).
 EDGE_TOL = 1e-9
 
 
-def _first_ratio_at_least(grid, window_bits, target, base_sigma, lo, hi,
-                          *, strict: bool, seed=0, half=16) -> float:
-    """Bisect the monotone step function for its first ratio past ``target``.
-
-    ``realised_reach`` is non-decreasing in sigma -- every requested quantile
-    scales with it and nearest-value snapping preserves order -- so the two
-    edges of the interval delivering one value are two bisections.
-    """
-    def over(r: float) -> bool:
-        got = realised_reach(grid, window_bits, r * base_sigma, seed=seed, half=half)
-        return got > target if strict else got >= target
-
-    if not over(hi):
-        raise ValueError(
-            f"L={window_bits}: reach {target!r} is above everything the "
-            f"bracket reaches (ratio {hi} gives "
-            f"{realised_reach(grid, window_bits, hi * base_sigma)!r})")
-    if over(lo):
-        raise ValueError(
-            f"L={window_bits}: reach {target!r} is below the bracket's floor "
-            f"(ratio {lo} already gives "
-            f"{realised_reach(grid, window_bits, lo * base_sigma)!r})")
+def _first_ratio_at_least(reach, window_bits, target, lo, hi, over) -> float:
+    """Bisect the reach. Scaling and scalar snapping preserve quantile order."""
+    if not over(top := reach(hi), target):
+        raise ValueError(f"L={window_bits}: ratio {hi} gives {top!r}. "
+                         f"Increase the upper bound for target {target!r}.")
+    if over(floor := reach(lo), target):
+        raise ValueError(f"L={window_bits}: ratio {lo} gives {floor!r}. "
+                         f"Decrease the lower bound for target {target!r}.")
     for _ in range(200):
         mid = 0.5 * (lo + hi)
         if mid <= lo or mid >= hi:      # the floats have met; the edge is hi
             break
         if hi - lo <= EDGE_TOL * max(1.0, hi):
             break
-        if over(mid):
+        if over(reach(mid), target):
             hi = mid
         else:
             lo = mid
@@ -116,10 +101,20 @@ def matched_ratio(grid, window_bits: int, target_reach: float, *,
     returning a near miss.
     """
     target = float(target_reach)
-    first = _first_ratio_at_least(grid, window_bits, target, base_sigma, lo, hi,
-                                  strict=False, seed=seed, half=half)
-    past = _first_ratio_at_least(grid, window_bits, target, base_sigma, lo, hi,
-                                 strict=True, seed=seed, half=half)
+    if grid is BF16_GRID:
+        sample = encode.GAUSSIAN_SOURCE(1 << window_bits, 1.0)
+        outer = max(-sample[0], sample[-1])
+
+    def reach(r: float) -> float:
+        sigma = r * base_sigma
+        if grid is BF16_GRID:
+            # Only the outer magnitude sets the BF16 reach.
+            point = torch.tensor([abs(sigma) * outer]).float()
+            return grid.values[int(encode._nearest_scalar_code(point, grid))]
+        return realised_reach(grid, window_bits, sigma, seed=seed, half=half)
+
+    first = _first_ratio_at_least(reach, window_bits, target, lo, hi, ge)
+    past = _first_ratio_at_least(reach, window_bits, target, lo, hi, gt)
     ratio = 0.5 * (first + past)
     got = realised_reach(grid, window_bits, ratio * base_sigma, seed=seed, half=half)
     if got != target:
@@ -145,10 +140,7 @@ def reach_grid(grid, widths, *, base_sigma: float, rows=None, seed: int = 0,
 
     ``rows`` restricts which widths are *searched for*; the columns are
     always every width's own reach, because a column is a target and costs
-    one table build.  A caller that wants one row's ratios pays for one row:
-    each cell is two bisections over the table builder, which is the
-    expensive part and is why the run script asks for a row at a time rather
-    than reciting the whole grid before every encode.
+    one table build.
     """
     widths = [int(L) for L in widths]
     rows = widths if rows is None else [int(L) for L in rows]
@@ -178,7 +170,7 @@ def main() -> None:
                          "for --pair-ratios")
     a = ap.parse_args()
 
-    from tessera.alphabet import BF16_GRID, E4M3_GRID
+    from tessera.alphabet import E4M3_GRID
     from tessera.export import BF16_CHANNEL_SIGMA
     grids = {"bf16": BF16_GRID, "e4m3": E4M3_GRID}
     grid = grids[a.grid]
