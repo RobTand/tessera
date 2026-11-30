@@ -190,3 +190,14 @@ def test_grid_quantile_cache_matches_encoder_source_bit_for_bit(count):
     for sigma in (.125 * SIGMA, SIGMA, 8.0 * SIGMA):
         assert tuple(value.hex() for value in cached(count, sigma)) == tuple(
             value.hex() for value in GAUSSIAN_SOURCE(count, sigma))
+
+
+def test_bf16_search_builds_only_the_midpoint_table(monkeypatch):
+    from unittest.mock import Mock
+
+    width = WIDTHS[0]
+    target = matched_reach.realised_reach(BF16_GRID, width, SIGMA)
+    table = Mock(wraps=matched_reach.window_table_reach)
+    monkeypatch.setattr(matched_reach, "window_table_reach", table)
+    cell = matched_reach.matched_ratio(BF16_GRID, width, target, base_sigma=SIGMA)
+    assert [call.kwargs["sigma"] for call in table.call_args_list] == [cell["ratio"] * SIGMA]
