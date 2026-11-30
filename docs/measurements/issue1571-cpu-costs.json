@@ -1,0 +1,24 @@
+{
+  "runtime": {"host": "PrismaBuild Flux CPU box", "machine": "aarch64", "affinity_cpus": 1, "python": "3.12.3", "pytest": "8.4.2", "torch": "2.11.0+cpu", "torch_threads": 1, "cuda_available": false},
+  "environment": {"USER": "tl3b", "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1", "CUDA_VISIBLE_DEVICES": ""},
+  "method": "Run the three complete files once in one pytest process. Sum report.duration by file and phase in pytest_runtest_logreport. The sums exclude collection. This box differs from the four-CPU Python 3.14 runtime in the issue.",
+  "pytest_result": {"exit_code": 0, "passed": 45, "skipped": 0, "elapsed_seconds": 311.02},
+  "file_seconds": {
+    "tests/test_audit_byte_baseline.py": {"setup": 3.454011, "call": 150.290899, "teardown": 0.014700, "total": 153.759610, "hosted_estimate": 317.853},
+    "tests/test_inductor_determinism_knob.py": {"setup": 0.000450, "call": 55.097041, "teardown": 0.001665, "total": 55.099156, "hosted_estimate": 117.491},
+    "tests/test_export_serving.py": {"setup": 14.246107, "call": 87.520525, "teardown": 0.014074, "total": 101.780706, "hosted_estimate": 324.537}
+  },
+  "node_seconds": {
+    "test_cpu_class_export_read_roundtrip_preserves_source_wire_bytes[False]": {"setup": 0.035171, "call": 70.796547, "teardown": 0.000861},
+    "test_cpu_class_export_read_roundtrip_preserves_source_wire_bytes[True]": {"setup": 0.000421, "call": 43.439143, "teardown": 0.000638},
+    "test_two_fresh_cache_cpu_builds_per_arm_and_what_the_knob_did": {"setup": 0.000316, "call": 55.095254, "teardown": 0.000973},
+    "test_joined_expert_encodes_group_across_names_and_write_the_one_unit_bytes[2]": {"setup": 14.241136, "call": 14.270964, "teardown": 0.000679},
+    "test_joined_expert_encodes_group_across_names_and_write_the_one_unit_bytes[5]": {"setup": 0.000334, "call": 13.926272, "teardown": 0.000721}
+  },
+  "reuse": [
+    "In one worker, the audit cases share the source tensors and three reference encodes. Each case exports its own checkpoint.",
+    "The joined cases share the bytes and options from the one-unit export. Each case tests its own batch size.",
+    "Keep both fresh-cache builds in each Inductor arm for the bitwise comparison. The second compile in each build checks the effect of the flag reset."
+  ],
+  "comparison": "Each PB file total is below its hosted file estimate in tools/ci/gate_durations.json (lanes.torch). The estimates do not give hosted phase times for individual nodes. One serial run does not establish a safe timeout. Keep the existing bounds."
+}

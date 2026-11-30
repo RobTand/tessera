@@ -509,16 +509,18 @@ def joined_reference(tmp_path_factory):
     inputs = (tensors, {STACK: {"grid": "E4M3", "q256": q256}}, "--device", "cpu", *PART_ARGV)
     with pytest.MonkeyPatch.context() as patch:
         out = _export(tmp_path_factory.mktemp("one"), patch, *inputs, config=config)
-    return inputs, config, out
+    assert json.loads((out.parent / "src/config.json").read_text()) == config
+    assert json.loads((out.parent / "plan.json").read_text()) == inputs[1]
+    options = _part_manifest(out)["export_partition"]["identity"]["options"]
+    assert options["encode_batch"] == 1
+    return inputs, config, (out / "model.safetensors").read_bytes(), options
 
 
 @pytest.mark.parametrize("batch", ["2", "5"])
 def test_joined_expert_encodes_group_across_names_and_write_the_one_unit_bytes(
         tmp_path, monkeypatch, batch, joined_reference):
     """Join nine real expert projections across names and compare their bytes."""
-    inputs, config, one = joined_reference
-    assert json.loads((one.parent / "src/config.json").read_text()) == config
-    assert json.loads((one.parent / "plan.json").read_text()) == inputs[1]
+    inputs, config, one_bytes, one_options = joined_reference
     observed, real = [], export.encode_linears_planes
 
     def spy(weights, **kwargs):
@@ -526,10 +528,8 @@ def test_joined_expert_encodes_group_across_names_and_write_the_one_unit_bytes(
         return real(weights, **kwargs)
 
     monkeypatch.setattr(export, "encode_linears_planes", spy)
-    outs = {"one": one, "joined": _export(tmp_path, monkeypatch, *inputs,
-            "--encode-batch", batch, config=config)}
-    assert (outs["one"] / "model.safetensors").read_bytes() == \
-        (outs["joined"] / "model.safetensors").read_bytes()
+    joined = _export(tmp_path, monkeypatch, *inputs, "--encode-batch", batch, config=config)
+    assert (joined / "model.safetensors").read_bytes() == one_bytes
     joined_sizes = [size for size, _names in observed if size > 1]
     assert joined_sizes, "the joined entry never saw a batch"
     assert any(size == int(batch) for size in joined_sizes)
@@ -538,14 +538,8 @@ def test_joined_expert_encodes_group_across_names_and_write_the_one_unit_bytes(
         if size > 1:
             assert len({name.split(".experts.")[0] for name in names}) == 1
             assert len(set(names)) == size
-    identities = [_part_manifest(out)["export_partition"]["identity"]["options"]
-                  for out in outs.values()]
-    assert identities[0]["encode_batch"] == 1 and identities[1]["encode_batch"] == int(batch)
-    differing = {k for k in set(identities[0]) | set(identities[1])
-                 if identities[0].get(k) != identities[1].get(k)}
-    assert differing == {"encode_batch"}, \
-        "the batch schedule is sealed, and nothing else moved"
-    joined_manifest = _part_manifest(outs["joined"])
+    joined_manifest = _part_manifest(joined)
+    assert joined_manifest["export_partition"]["identity"]["options"] == {**one_options, "encode_batch": int(batch)}
     assert joined_manifest["encode_batch"] == int(batch)
     observed = joined_manifest["encode_batch_observed"]
     assert observed[str(int(batch))] >= 1
