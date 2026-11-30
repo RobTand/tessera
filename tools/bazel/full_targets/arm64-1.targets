@@ -340,5 +340,5 @@
 //tools:merge_suite
 //tools:pq2459_scorer_source
 //tools:run_glm_cached_cpu_export
-//tools:tessera_lane_preflight
-//tools:verify_endpoint_witness
+//tools:tessera_construction_census_cycle
+//tools:tessera_update_construction_block

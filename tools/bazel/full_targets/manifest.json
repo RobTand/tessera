@@ -350,7 +350,8 @@
           "//tools:plan_native_census",
           "//tools:pq2459_source",
           "//tools:served_generation_client",
-          "//tools:tessera_panel_baseline"
+          "//tools:tessera_lane_preflight",
+          "//tools:verify_endpoint_witness"
         ],
         "tests": [
           "//tests:test_1146_routed_880_912_admission",
@@ -517,7 +518,7 @@
         "estimated_seconds": 1990.6999999999991,
         "index": 0,
         "file": "tools/bazel/full_targets/amd64-0.targets",
-        "sha256": "dd750cf1f86ad49bf2f6331a63ff97d0fd6948f4db2d814ca3edc8260a75e511"
+        "sha256": "6c941903073e13f9454b3a7535a1f323899fcccb6e1ee24d4cb8426e8f4dc933"
       },
       {
         "rules": [
@@ -866,8 +867,8 @@
           "//tools:files",
           "//tools:pq2459_export_progress",
           "//tools:probe_endpoint_witness",
-          "//tools:suite_container",
-          "//tools:tessera_route_census"
+          "//tools:shard_receipt",
+          "//tools:tessera_panel_baseline"
         ],
         "tests": [
           "//tests:test_accounting_source",
@@ -1038,7 +1039,7 @@
         "estimated_seconds": 1989.6999999999991,
         "index": 1,
         "file": "tools/bazel/full_targets/amd64-1.targets",
-        "sha256": "f25e680c6dc55686e047b1120e8fec45a579ac65cab446c7962ef14cb73fcc8a"
+        "sha256": "0b6b0f2a193565333e6ec572a9805dac7e9202f419675af14caf772a78c79872"
       },
       {
         "rules": [
@@ -1387,8 +1388,8 @@
           "//tools:glm_cpu_cached_pack_probe",
           "//tools:pq2459_fixture_export",
           "//tools:provision_producer_env",
-          "//tools:suite_deadline",
-          "//tools:tessera_shape_time_panel"
+          "//tools:suite_container",
+          "//tools:tessera_route_census"
         ],
         "tests": [
           "//tests:test_1146_routed_880_912_admission.bytes",
@@ -1560,7 +1561,7 @@
         "estimated_seconds": 1989.5999999999995,
         "index": 2,
         "file": "tools/bazel/full_targets/amd64-2.targets",
-        "sha256": "386e5e1efec7d1dfa6afc95b6b56ac96e9ccfb217d7f0869c9bcbb69015f646f"
+        "sha256": "7b9733324daa15d37ad248b59cc7b952ed045e7508715558ba69749da3fe2dc5"
       },
       {
         "rules": [
@@ -1909,8 +1910,8 @@
           "//tools:glm_cpu_export_inventory",
           "//tools:pq2459_fixture_packet",
           "//tools:refresh_issues",
-          "//tools:tessera_attest",
-          "//tools:tessera_shape_time_worker"
+          "//tools:suite_deadline",
+          "//tools:tessera_shape_time_panel"
         ],
         "tests": [
           "//tests:test_activation_attestation_empty",
@@ -2084,7 +2085,7 @@
         "estimated_seconds": 1991.7999999999993,
         "index": 3,
         "file": "tools/bazel/full_targets/amd64-3.targets",
-        "sha256": "5187f2f735be79b94f813a9874aaac6de245bcbeac2779738595a1c0400534cc"
+        "sha256": "85ca3ad48a7335776d2ae5a82d29e9394d19dce68d1b260301b1c1841a525d40"
       },
       {
         "rules": [
@@ -2433,8 +2434,8 @@
           "//tools:ig790_verify",
           "//tools:pq2459_fixture_workloads",
           "//tools:render_glm_cpu_export_command",
-          "//tools:tessera_construction_census_cycle",
-          "//tools:tessera_update_construction_block"
+          "//tools:tessera_attest",
+          "//tools:tessera_shape_time_worker"
         ],
         "tests": [
           "//tests:test_activation_attestation_empty.bytes",
@@ -2607,7 +2608,7 @@
         "estimated_seconds": 1989.6,
         "index": 4,
         "file": "tools/bazel/full_targets/amd64-4.targets",
-        "sha256": "4343f8101df243c0649b65f05aa35eb27d1f5b7650f067b91b9212625693a475"
+        "sha256": "949ac1b611b12dc20cc05b5a859e76161c08b971bfdd63912fc70eed02fd73ce"
       },
       {
         "rules": [
@@ -2956,8 +2957,8 @@
           "//tools:merge_suite",
           "//tools:pq2459_scorer_source",
           "//tools:run_glm_cached_cpu_export",
-          "//tools:tessera_lane_preflight",
-          "//tools:verify_endpoint_witness"
+          "//tools:tessera_construction_census_cycle",
+          "//tools:tessera_update_construction_block"
         ],
         "tests": [
           "//tests:test_accounting_source.bytes",
@@ -3130,7 +3131,7 @@
         "estimated_seconds": 1989.6000000000001,
         "index": 5,
         "file": "tools/bazel/full_targets/amd64-5.targets",
-        "sha256": "05effd33c464e48f5ffab41dfc1bbdacf3b5e5034d4dac7a24a895c93df70a23"
+        "sha256": "dc7925dd6b5c2ced800b190b451fd07958207de272a4517170be9a04c6809474"
       }
     ],
     "arm64": [
@@ -3478,8 +3479,8 @@
           "//tools:ig790_verify",
           "//tools:pq2459_fixture_workloads",
           "//tools:render_glm_cpu_export_command",
-          "//tools:tessera_construction_census_cycle",
-          "//tools:tessera_update_construction_block"
+          "//tools:tessera_attest",
+          "//tools:tessera_shape_time_worker"
         ],
         "tests": [
           "//tests:test_activation_attestation.bytes",
@@ -3641,7 +3642,7 @@
         "estimated_seconds": 1885.9,
         "index": 0,
         "file": "tools/bazel/full_targets/arm64-0.targets",
-        "sha256": "79753b2b6889a33934d932f4434cf10b1b12c49bfee5bfde103764102cc6b2da"
+        "sha256": "2c703556b97ed5b4571a532c781ba9fb87ffa4f5063e8a09cc8f7df1dc332823"
       },
       {
         "rules": [
@@ -3987,8 +3988,8 @@
           "//tools:merge_suite",
           "//tools:pq2459_scorer_source",
           "//tools:run_glm_cached_cpu_export",
-          "//tools:tessera_lane_preflight",
-          "//tools:verify_endpoint_witness"
+          "//tools:tessera_construction_census_cycle",
+          "//tools:tessera_update_construction_block"
         ],
         "tests": [
           "//tests:test_1146_routed_880_912_admission.bytes",
@@ -4156,7 +4157,7 @@
         "estimated_seconds": 1888.0000000000002,
         "index": 1,
         "file": "tools/bazel/full_targets/arm64-1.targets",
-        "sha256": "d334351b7f3b4729b35b5a190264c0b285d6cce7533f78dc5f0e12e095ea19e6"
+        "sha256": "5ee497cff0ee3bd809d19ef1722eea2ebdfa4cb9e0a658c392766068fee99d28"
       },
       {
         "rules": [
@@ -4502,7 +4503,8 @@
           "//tools:plan_native_census",
           "//tools:pq2459_source",
           "//tools:served_generation_client",
-          "//tools:tessera_panel_baseline"
+          "//tools:tessera_lane_preflight",
+          "//tools:verify_endpoint_witness"
         ],
         "tests": [
           "//tests:test_activation_attestation",
@@ -4671,7 +4673,7 @@
         "estimated_seconds": 1888.0000000000002,
         "index": 2,
         "file": "tools/bazel/full_targets/arm64-2.targets",
-        "sha256": "130e3c760aa8e67b3485b8ceeb4954fce2ca2a728855e4ec6ae49a82c853bcb8"
+        "sha256": "f15748e988c90e2fe4af70ecae0cf047c2e6d58a033223269ec371b99bf613ad"
       },
       {
         "rules": [
@@ -5016,8 +5018,8 @@
           "//tools:files",
           "//tools:pq2459_export_progress",
           "//tools:probe_endpoint_witness",
-          "//tools:suite_container",
-          "//tools:tessera_route_census"
+          "//tools:shard_receipt",
+          "//tools:tessera_panel_baseline"
         ],
         "tests": [
           "//tests:test_audit_container_accounting",
@@ -5187,7 +5189,7 @@
         "estimated_seconds": 1888.0999999999995,
         "index": 3,
         "file": "tools/bazel/full_targets/arm64-3.targets",
-        "sha256": "b69b76104167bb2fadb8ddfbbf2c07be59b7648edbc2cb6567d3fe2c72b69cf7"
+        "sha256": "2c9aacae5090ef41cc3839c9c9ce01ed51f1b6c9e190db231499376d52a41645"
       },
       {
         "rules": [
@@ -5532,8 +5534,8 @@
           "//tools:glm_cpu_cached_pack_probe",
           "//tools:pq2459_fixture_export",
           "//tools:provision_producer_env",
-          "//tools:suite_deadline",
-          "//tools:tessera_shape_time_panel"
+          "//tools:suite_container",
+          "//tools:tessera_route_census"
         ],
         "tests": [
           "//tests:test_1146_routed_880_912_admission",
@@ -5703,7 +5705,7 @@
         "estimated_seconds": 1888.0000000000002,
         "index": 4,
         "file": "tools/bazel/full_targets/arm64-4.targets",
-        "sha256": "9dcf7c958a559d97d0c7f64ca20a046b3c892dea534e9e439ff15d1f047a2080"
+        "sha256": "23c79cd31485a09f79517a138b440c283d0c7879ad1ed13c34bf3229f8acafd0"
       },
       {
         "rules": [
@@ -6048,8 +6050,8 @@
           "//tools:glm_cpu_export_inventory",
           "//tools:pq2459_fixture_packet",
           "//tools:refresh_issues",
-          "//tools:tessera_attest",
-          "//tools:tessera_shape_time_worker"
+          "//tools:suite_deadline",
+          "//tools:tessera_shape_time_panel"
         ],
         "tests": [
           "//tests:test_accounting_source",
@@ -6218,7 +6220,7 @@
         "estimated_seconds": 1885.8999999999994,
         "index": 5,
         "file": "tools/bazel/full_targets/arm64-5.targets",
-        "sha256": "8f8450eb450f03d8f6c5b621163a8b84a5e8d40c3ee3d107209940dcc511d4a8"
+        "sha256": "d9fc3a19a4004579e82ceeb7b736ec78b91febbd03c330d74556cb2d3e45063d"
       }
     ]
   }

@@ -543,6 +543,17 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "shard_receipt",
+    srcs = [
+        "shard_receipt.py",
+    ],
+    deps = [
+        ":__init__",
+        ":merge_suite",
+    ],
+)
+
+ts_py_library(
     name = "suite_container",
     srcs = [
         "suite_container.py",

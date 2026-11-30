@@ -343,5 +343,5 @@
 //tools:files
 //tools:pq2459_export_progress
 //tools:probe_endpoint_witness
-//tools:suite_container
-//tools:tessera_route_census
+//tools:shard_receipt
+//tools:tessera_panel_baseline
