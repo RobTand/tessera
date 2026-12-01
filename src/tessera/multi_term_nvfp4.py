@@ -140,21 +140,15 @@ def nvfp4_multi_term_oracle(activation, weight):
     return y[0] if q.ndim == 2 else y
 
 
-def nvfp4_multi_term_gemm(activation, weight, *, swiglu=False):
+def nvfp4_multi_term_gemm(activation, weight):
     """Apply one dense weight or one weight per expert to equally sized route buckets.
 
     Flatten expert-major activation rows before quantization. Supply row-major scale bytes
-    and an FP32 weight dequantization multiplier. SwiGLU takes stacked gate and up outputs.
+    and an FP32 weight dequantization multiplier.
     """
     q, sf, wg = _weights(weight)
     experts = q.shape[0] if q.ndim == 3 else 1
     if experts < 1 or activation[0].shape[1] % experts:
         raise ValueError("activation rows must fill equal nonempty expert buckets")
-    if swiglu and q.shape[-2] % 2:
-        raise ValueError("SwiGLU requires equal gate and up widths")
     used = packed_terms(activation[0].shape[0], activation[0].shape[1] // experts)
-    result = _extension(q.device).gemm(*activation, q, sf, wg, used)
-    if swiglu:
-        gate, up = result.float().chunk(2, dim=-1)
-        return (torch.nn.functional.silu(gate) * up).bfloat16()
-    return result
+    return _extension(q.device).gemm(*activation, q, sf, wg, used)
