@@ -69,10 +69,8 @@ def dump(wire):
 
 def _forward(wire, a_codes, a_scales, projections, routing, input_global, limit):
     import torch
-    from .native_window_moe import checked_swiglu_limit
 
     gs = _positive_fp32(input_global, "input_global")
-    limit = checked_swiglu_limit(limit)
     if limit is not None:
         limit = _positive_fp32(limit, "swiglu_limit")
     e, p, g = _wire(wire)

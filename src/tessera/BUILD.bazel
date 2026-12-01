@@ -709,7 +709,6 @@ ts_py_library(
     ],
     deps = [
         ":__init___cycle",
-        ":bf16_route_cycle",
         ":errors",
         ":rdna_fragment_wire_a4",
         ":rdna_quant",

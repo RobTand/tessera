@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from itertools import groupby
 from math import isfinite
+from numbers import Real
 from operator import index
 from struct import pack, unpack
 
@@ -21,7 +22,9 @@ def _integer(value, name):
 
 def _positive_fp32(value, name):
     try:
-        number, = unpack("f", pack("f", float(value)))
+        if isinstance(value, bool) or not isinstance(value, Real):
+            raise TypeError
+        number, = unpack("f", pack("f", value))
     except (ValueError, TypeError, OverflowError):
         number = 0.
     if not isfinite(number) or number <= 0:

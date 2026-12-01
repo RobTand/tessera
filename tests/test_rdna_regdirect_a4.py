@@ -310,3 +310,9 @@ def test_table_sharing_contract(rd):
 def test_table_counts_without_torch(rd):
     assert rd.physical_table_counts([[b'a', b'b'], [b'a', b'b']]) == (1, 2)
     assert rd.physical_table_counts([[b'a', b'a'], [b'b', b'b']]) == (2, 1)
+
+
+@pytest.mark.parametrize("value", [True, "1"])
+def test_positive_fp32_type(rd, value):
+    with pytest.raises(GrammarError, match="input_global"):
+        rd._positive_fp32(value, "input_global")
