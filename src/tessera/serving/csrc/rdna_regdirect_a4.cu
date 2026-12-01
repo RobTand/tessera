@@ -1,7 +1,6 @@
 // Standalone Wave32 W4A4. Each wave decodes 16 output rows into its WMMA B operand.
 #include "rdna_wmma.cuh"
 #include "rdna_regdirect_a4.cuh"
-#include <type_traits>
 
 #if !defined(__HIP_PLATFORM_AMD__) || (defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1201__))
 #error "RDNA register-direct needs AMD HIP on gfx1151 or gfx1201"
@@ -54,19 +53,38 @@ using Quad = Vec<uint32_t, 4>;
 
 // Each lane reads four adjacent column histories. The lane for the other row
 // of the pair reads the other K quartet. One exchange gives both rows eight codes.
-template<int L, int R>
+struct ReadPosition {
+    int word, available;
+    bool first;
+};
+
+template<int R>
+__device__ __forceinline__ ReadPosition position(int pair, int quartet) {
+    const int bit = (pair + 1) * R - 1;
+    return {4 * (quartet * R + bit / 32), 1 + (bit & 31), bit < 32};
+}
+
+__device__ __forceinline__ ReadPosition run_position(int r, int pair, int quartet) {
+    #define POSITION(R) case R: return position<R>(pair, quartet)
+    switch (r) {
+        POSITION(1); POSITION(2); POSITION(3); POSITION(4);
+        POSITION(5); POSITION(6); POSITION(7); default: return position<8>(pair, quartet);
+    }
+    #undef POSITION
+}
+
+template<int L>
 __device__ __forceinline__ uint32_t read_pairs(const uint32_t* group, const int16_t* seed,
-                                               const uint8_t* table, int pair, int quartet) {
-    const int end = (pair + 1) * R;
-    const int q = (end - 1) / 32, available = 1 + ((end - 1) & 31);
-    const uint32_t* src = group + 4 * (quartet * R + q);
+                                               const uint8_t* table, ReadPosition pos) {
+    const uint32_t* src = group + pos.word;
+    int available = pos.available;
     Quad current, before{};
     __builtin_memcpy(&current, src, sizeof(current));
     if (available < L) {
-        if (q) __builtin_memcpy(&before, src - 4, sizeof(before));
+        if (!pos.first) __builtin_memcpy(&before, src - 4, sizeof(before));
         else {
             Vec<uint16_t, 4> incoming;
-            __builtin_memcpy(&incoming, seed + 4 * quartet, sizeof(incoming));
+            __builtin_memcpy(&incoming, seed, sizeof(incoming));
             before = __builtin_convertvector(incoming, Quad);
         }
     }
@@ -90,8 +108,13 @@ __device__ __forceinline__ Fp16Fragment operand(uint32_t codes, uint8_t sb, int 
     _Float16 scale = __builtin_bit_cast(_Float16, e4m3fn_to_fp16_bits(sb));
     Vec<_Float16, 8> local;
     #pragma unroll
-    for (int i = 0; i < 8; ++i)
-        local[i] = __builtin_bit_cast(_Float16, e2m1_to_fp16_bits(codes >> (4*i))) * scale;
+    for (int i = 0; i < 8; ++i) {
+        unsigned nib = codes >> (4*i), mag = nib & 7;
+        // FP16 magnitude high bytes for E2M1 are 00,38,3c,3e,40,42,44,46.
+        unsigned hi = mag < 2 ? mag * 0x38 : 0x38 + 2 * mag;
+        uint16_t bits = ((nib & 8) << 12) | (hi << 8);
+        local[i] = __builtin_bit_cast(_Float16, bits) * scale;
+    }
 #if defined(TESSERA_RDNA_GFX12)
     return local;
 #else
@@ -184,59 +207,51 @@ __global__ __launch_bounds__(128) void kernel(Params p, unsigned items) {
         while (s < last) {
             int r = prefix[s + 1] - prefix[s], stop = run_end(prefix, s, last, r);
             const uint32_t* first = plane + int64_t(prefix[s]) * 16;
-            auto run = [&](auto tag) {
-                constexpr int R = decltype(tag)::value;
-                for (int step = s; step < stop; ++step) {
-                    int original = p.kperm[int64_t(e) * p.groups + step];
-                    Fp16Fragment b[P];
-                    #pragma unroll
-                    for (int proj = 0; proj < P; ++proj) {
-                        int64_t slot = tile_group + int64_t(proj) * p.groups + step;
-                        uint32_t mine = read_pairs<L, R>(first + proj * stride + int64_t(step-s) * 16 * R,
-                            p.seeds + slot * 16, table + (NT == 1 ? 0 : proj * size), pair, quartet);
-                        if constexpr (Dump) {
-                            if (n < p.rows) {
-                                auto* out = p.dump + ((int64_t(e) * P + proj) * p.rows + (n & ~1)) * k
-                                            + int64_t(original) * 16 + quartet * 4;
-                                uint32_t hi = (mine >> 4) & 0x0f0f0f0f, lo = mine & 0x0f0f0f0f;
-                                __builtin_memcpy(out, &hi, 4);
-                                __builtin_memcpy(out + k, &lo, 4);
-                            }
-                        } else {
-                            uint32_t peer = __shfl_xor(mine, 1, 32);
-                            int shift = parity ? 0 : 4;
-                            uint32_t low = pack_quartet(parity ? peer : mine, shift);
-                            uint32_t high = pack_quartet(parity ? mine : peer, shift);
-                            int si = (p.scale_plane[slot * 32 + pair] >> shift) & 15;
-                            auto sb = __shfl(int(lut[proj]), si, 16);
-                            b[proj] = operand(low | (high << 16), sb, lane);
+            ReadPosition pos = run_position(r, pair, quartet);
+            for (int step = s; step < stop; ++step, first += 16 * r) {
+                int original = p.kperm[int64_t(e) * p.groups + step];
+                Fp16Fragment b[P];
+                #pragma unroll
+                for (int proj = 0; proj < P; ++proj) {
+                    int64_t slot = tile_group + int64_t(proj) * p.groups + step;
+                    uint32_t mine = read_pairs<L>(first + proj * stride,
+                        p.seeds + slot * 16 + 4 * quartet, table + (NT == 1 ? 0 : proj * size), pos);
+                    if constexpr (Dump) {
+                        if (n < p.rows) {
+                            auto* out = p.dump + ((int64_t(e) * P + proj) * p.rows + (n & ~1)) * k
+                                        + int64_t(original) * 16 + quartet * 4;
+                            uint32_t hi = (mine >> 4) & 0x0f0f0f0f, lo = mine & 0x0f0f0f0f;
+                            __builtin_memcpy(out, &hi, 4);
+                            __builtin_memcpy(out + k, &lo, 4);
                         }
-                    }
-                    if constexpr (!Dump) {
-                        #pragma unroll
-                        for (int m = 0; m < MT; ++m) {
-                            uint64_t bytes = 0;
-                            uint8_t sb = 0;
-                            if (a_rows[m] >= 0) {
-                                int64_t pos = int64_t(a_rows[m]) * p.groups + original;
-                                __builtin_memcpy(&bytes, __builtin_assume_aligned(p.x + 8 * pos, 8), 8);
-                                sb = p.a_scale[pos];
-                            }
-                            bytes >>= 16 * (lane >> 4);
-                            auto a = operand((bytes & 0xffff) | ((bytes >> 16) & 0xffff0000), sb, lane);
-                            #pragma unroll
-                            for (int proj = 0; proj < P; ++proj)
-                                acc[proj][m] = wmma_f32_fp16(a, b[proj], acc[proj][m]);
-                        }
+                    } else {
+                        uint32_t peer = __shfl_xor(mine, 1, 32);
+                        int shift = parity ? 0 : 4;
+                        uint32_t low = pack_quartet(parity ? peer : mine, shift);
+                        uint32_t high = pack_quartet(parity ? mine : peer, shift);
+                        int si = (p.scale_plane[slot * 32 + pair] >> shift) & 15;
+                        auto sb = __shfl(int(lut[proj]), si, 16);
+                        b[proj] = operand(low | (high << 16), sb, lane);
                     }
                 }
-            };
-            #define RDNA_RATE(R) case R: run(std::integral_constant<int, R>{}); break
-            switch (r) {
-                RDNA_RATE(1); RDNA_RATE(2); RDNA_RATE(3); RDNA_RATE(4);
-                RDNA_RATE(5); RDNA_RATE(6); RDNA_RATE(7); RDNA_RATE(8);
+                if constexpr (!Dump) {
+                    #pragma unroll
+                    for (int m = 0; m < MT; ++m) {
+                        uint64_t bytes = 0;
+                        uint8_t sb = 0;
+                        if (a_rows[m] >= 0) {
+                            int64_t pos = int64_t(a_rows[m]) * p.groups + original;
+                            __builtin_memcpy(&bytes, __builtin_assume_aligned(p.x + 8 * pos, 8), 8);
+                            sb = p.a_scale[pos];
+                        }
+                        bytes >>= 16 * (lane >> 4);
+                        auto a = operand((bytes & 0xffff) | ((bytes >> 16) & 0xffff0000), sb, lane);
+                        #pragma unroll
+                        for (int proj = 0; proj < P; ++proj)
+                            acc[proj][m] = wmma_f32_fp16(a, b[proj], acc[proj][m]);
+                    }
+                }
             }
-            #undef RDNA_RATE
             s = stop;
         }
         if constexpr (!Dump) if (n < p.rows) {
