@@ -1165,9 +1165,8 @@ def viterbi_window_fused(targets, vectors, window_bits: int, rate: int,
     order -- ``float(x)`` converts an fp32 exactly, and a float64 ``add_`` is
     the same IEEE addition the host loop did -- so the value read once at the
     end is the reference's float, bit for bit, and the host runs ahead of the
-    device through the pass.  ``want_sse=False`` skips that one read too and
-    returns ``None``: the encoder's batch driver discards the cost, and a
-    caller that discards it should not pay a sync for it.
+    device through the pass. With ``want_sse=False``, the encoder skips the
+    accumulator, the chunk sums and the host read. It returns ``None`` for the cost.
     """
     import triton
 
@@ -1201,9 +1200,8 @@ def viterbi_window_fused(targets, vectors, window_bits: int, rate: int,
         plan.capture()
 
     states = torch.empty(steps, cols, dtype=torch.long, device=device)
-    # The reference's ``sse = 0.0; sse += float(final.sum())``, kept on the
-    # device: a float64 zero, plus each chunk's fp32 sum in the same order.
-    sse_acc = torch.zeros((), dtype=torch.float64, device=device)
+    if want_sse:
+        sse_acc = torch.zeros((), dtype=torch.float64, device=device)
     b = 0
     for start in range(0, cols, chunk):
         n = min(chunk, cols - start)
@@ -1214,7 +1212,8 @@ def viterbi_window_fused(targets, vectors, window_bits: int, rate: int,
 
         cost = plan.front_all[:n].t().contiguous()            # [size, n]
         final, state = cost.min(dim=0)                        # [n]
-        sse_acc.add_(final.sum().to(torch.float64))
+        if want_sse:
+            sse_acc.add_(final.sum().to(torch.float64))
         tb = 128
         traceback_kernel[(triton.cdiv(n, tb),)](
             plan.back, state.to(torch.int32), states, n, cols, steps, low, start,

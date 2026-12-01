@@ -5791,10 +5791,10 @@ The pass never waits on the device between chunks (2026-09-11). On the GLM
 census the joined call ended every chunk in `float(final.sum())` and every
 unit began its next LDLQ block with a pageable index upload, each a stream
 sync: the host sat in `cudaStreamSynchronize` 80-85 % of a pass while the GPU
-ran 87-90 % busy and every batch started from an empty queue. Now
-`viterbi_window_fused` adds each chunk's fp32 `final.sum()` into a float64
-device scalar in chunk order -- the reference's float, bit for bit, read once
--- and `want_sse=False` (what `_run_joined` passes) reads nothing; `columns_of`
+ran 87-90 % busy and every batch started from an empty queue. When a caller
+requests the SSE, `viterbi_window_fused` adds each chunk's fp32 sum to a float64
+device scalar in chunk order and reads the result once. With `want_sse=False`,
+`_run_joined` skips the scalar allocation, chunk sums and host read. `columns_of`
 uploads through pinned memory. The blocks' launches queue behind each other
 and the host runs ahead until the pass's refit reads its floats.
 `tests/test_encode_host_sync_contract.py` pins it: a Viterbi call that
