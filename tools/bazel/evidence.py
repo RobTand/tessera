@@ -371,6 +371,13 @@ class Evidence:
                 sibling = posixpath.normpath(posixpath.join(here, node.value))
                 if sibling in self.file_set:
                     facts.paths.add(sibling)
+        # `[sys.executable, "-m", "tessera.x"]` runs a module as a path runs a file.
+        for node in nodes:
+            if isinstance(node, (ast.List, ast.Tuple)):
+                for flag, name in zip(node.elts, node.elts[1:]):
+                    if (isinstance(flag, ast.Constant) and flag.value == '-m'
+                            and isinstance(name, ast.Constant) and name.value in self.aliases):
+                        facts.paths |= self.aliases[name.value]
         self._bases, self._weak = facts.bases, set()
         facts.patterns = (self.built_paths(tree, scanner) | self.siblings(tree)
                           | self.tabled(tree, facts.bases)) - facts.paths

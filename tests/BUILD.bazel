@@ -1075,6 +1075,7 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init___cycle",
+        "//src/tessera:export_serving",
         "//src/tessera:identity",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/contract_cycle",
@@ -13529,6 +13530,7 @@ ts_py_test(
     path = "tests/test_native_shape_gitless.py",
     library = ":test_native_shape_gitless_lib",
     deps = [
+        "//experiments:full_engine_timing_observation_cycle",
         "//experiments:step4_capture_driver",
         "//experiments:step4_route_qualification",
         "//experiments:step4_tp2_peer",
@@ -13546,6 +13548,7 @@ ts_py_test(
     path = "tests/test_native_shape_gitless.py",
     library = ":test_native_shape_gitless_lib",
     deps = [
+        "//experiments:full_engine_timing_observation_cycle",
         "//experiments:step4_capture_driver",
         "//experiments:step4_route_qualification",
         "//experiments:step4_tp2_peer",
@@ -13575,6 +13578,7 @@ ts_py_test(
     path = "tests/test_native_shape_time_application.py",
     library = ":test_native_shape_time_application_lib",
     deps = [
+        "//experiments:full_engine_timing_observation_cycle",
         "//experiments:step4_capture_driver",
         "//experiments:step4_route_qualification",
         "//experiments:step4_tp2_peer",
@@ -13592,6 +13596,7 @@ ts_py_test(
     path = "tests/test_native_shape_time_application.py",
     library = ":test_native_shape_time_application_lib",
     deps = [
+        "//experiments:full_engine_timing_observation_cycle",
         "//experiments:step4_capture_driver",
         "//experiments:step4_route_qualification",
         "//experiments:step4_tp2_peer",
@@ -13637,6 +13642,7 @@ ts_py_test(
     path = "tests/test_native_shape_time_scopes.py",
     library = ":test_native_shape_time_scopes_lib",
     deps = [
+        "//experiments:full_engine_timing_observation_cycle",
         "//experiments:step4_capture_driver",
         "//experiments:step4_route_qualification",
         "//experiments:step4_tp2_peer",
@@ -13655,6 +13661,7 @@ ts_py_test(
     path = "tests/test_native_shape_time_scopes.py",
     library = ":test_native_shape_time_scopes_lib",
     deps = [
+        "//experiments:full_engine_timing_observation_cycle",
         "//experiments:step4_capture_driver",
         "//experiments:step4_route_qualification",
         "//experiments:step4_tp2_peer",
@@ -15387,6 +15394,7 @@ ts_py_library(
     ],
     deps = [
         "//experiments:pq2459/producer_authority",
+        "//src/tessera:export_serving",
         "//tools:__init__",
         "//tools:pq2459_export_progress",
         "//tools:pq2459_fixture_export",
@@ -23713,6 +23721,9 @@ ts_py_test(
     name = "test_step4_capture_launch",
     path = "tests/test_step4_capture_launch.py",
     library = ":test_step4_capture_launch_lib",
+    deps = [
+        "//experiments:full_engine_timing_observation_cycle",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -23724,6 +23735,9 @@ ts_py_test(
     name = "test_step4_capture_launch.bytes",
     path = "tests/test_step4_capture_launch.py",
     library = ":test_step4_capture_launch_lib",
+    deps = [
+        "//experiments:full_engine_timing_observation_cycle",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -23748,6 +23762,7 @@ ts_py_test(
     path = "tests/test_step4_route_kinds.py",
     library = ":test_step4_route_kinds_lib",
     deps = [
+        "//experiments:full_engine_timing_observation_cycle",
         "//experiments:step4_tp2_peer",
     ],
     lane = "torch",
@@ -23762,6 +23777,7 @@ ts_py_test(
     path = "tests/test_step4_route_kinds.py",
     library = ":test_step4_route_kinds_lib",
     deps = [
+        "//experiments:full_engine_timing_observation_cycle",
         "//experiments:step4_tp2_peer",
     ],
     lane = "bytes",
@@ -25469,6 +25485,9 @@ ts_py_test(
     name = "test_tp2_run_plan_bootstrap_env",
     path = "tests/test_tp2_run_plan_bootstrap_env.py",
     library = ":test_tp2_run_plan_bootstrap_env_lib",
+    deps = [
+        "//experiments:full_engine_timing_observation_cycle",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -25480,6 +25499,9 @@ ts_py_test(
     name = "test_tp2_run_plan_bootstrap_env.bytes",
     path = "tests/test_tp2_run_plan_bootstrap_env.py",
     library = ":test_tp2_run_plan_bootstrap_env_lib",
+    deps = [
+        "//experiments:full_engine_timing_observation_cycle",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
