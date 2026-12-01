@@ -2307,6 +2307,8 @@ ts_py_library(
         "test_shipped_checkpoint_minor7.py",
         "test_slice_unit.py",
         "test_sm86_probe_cpu.py",
+        "test_sm86_regdirect_cpu.py",
+        "test_sm86_regdirect_cuda.py",
         "test_source_dependencies.py",
         "test_source_digest_cache.py",
         "test_source_profiles.py",
@@ -10260,6 +10262,8 @@ ts_py_library(
         "test_shipped_checkpoint_minor7.py",
         "test_slice_unit.py",
         "test_sm86_probe_cpu.py",
+        "test_sm86_regdirect_cpu.py",
+        "test_sm86_regdirect_cuda.py",
         "test_source_dependencies.py",
         "test_source_digest_cache.py",
         "test_source_profiles.py",
@@ -23234,6 +23238,73 @@ ts_py_library(
     ],
     deps = [
         "//experiments:sm86/probe_sm86",
+    ],
+)
+
+ts_py_test(
+    name = "test_sm86_regdirect_cpu",
+    path = "tests/test_sm86_regdirect_cpu.py",
+    library = ":test_sm86_regdirect_cpu_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_sm86_regdirect_cpu.bytes",
+    path = "tests/test_sm86_regdirect_cpu.py",
+    library = ":test_sm86_regdirect_cpu_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_sm86_regdirect_cpu_lib",
+    srcs = [
+        "test_sm86_regdirect_cpu.py",
+    ],
+    deps = [
+        "//src/tessera:__init___cycle",
+        "//src/tessera:regdirect_routed",
+    ],
+)
+
+ts_py_test(
+    name = "test_sm86_regdirect_cuda",
+    path = "tests/test_sm86_regdirect_cuda.py",
+    library = ":test_sm86_regdirect_cuda_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_sm86_regdirect_cuda.bytes",
+    path = "tests/test_sm86_regdirect_cuda.py",
+    library = ":test_sm86_regdirect_cuda_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_sm86_regdirect_cuda_lib",
+    srcs = [
+        "test_sm86_regdirect_cuda.py",
+    ],
+    deps = [
+        "//src/tessera:__init___cycle",
+        "//src/tessera:fragment_wire",
+        "//src/tessera:regdirect_routed",
     ],
 )
 
