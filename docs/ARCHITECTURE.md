@@ -6198,12 +6198,20 @@ tile or generic FP8/BF16 substitute exists on this route.
 Dense intake prepares `DenseE2M1Role` objects. The forward quantizes the
 activation once, then calls `dense_forward_quantized` for each role.
 Dense preparation checks the column order within each rate run. Each role writes into its own output view, including empty batches.
+Each role retains its own LUT and activation global.
 The shared `scheme.e2m1_shape_reason` rule checks whole and rank-local
 geometry before costly preparation. K is a multiple of 64 and at least
 256. Dense rows are a positive multiple of 32. Routed gate/up rows are a
 multiple of 128; down rows are a multiple of 256. Gate/up must share a tile
 stride, but their column permutations can differ. Each projection has one
 expert stride; the down projection can use an independent rate.
+
+The native dense and routed entries derive the exact word slot from K and the tile word count.
+Each expert's word slice must hold every padded tile. A tile contains 512 BF16/E4M3 weight rows or 1,024 E2M1 weight rows.
+Each kernel specialization requests shared memory on the device that executes it.
+All operands share that device. Vector loads and stores require aligned pointers. Writable buffers must have disjoint contents.
+The work counter must hold all work items and one terminal claim per CUDA block.
+An empty native dense launch makes its terminal claims and omits the split reduction.
 
 The extension and launch rows publish the actual Python entry points.
 Old TCQ cells and T4 attestations remain withdrawn. Contract v68 adds one new IMG-G T4 attestation.
