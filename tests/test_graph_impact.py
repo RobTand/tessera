@@ -206,9 +206,10 @@ def test_a_package_function_import_is_an_edge_of_its_callers_not_its_submodules(
 
 def test_a_name_table_is_an_edge_of_its_dynamic_importer_and_a_file_of_its_holder(tessera, tmp_path):
     """A string table of module names (scheme.py's route builders, ext.py's
-    loaders, runtime_contract.json's) is imported only where a module imports
-    by a computed name; elsewhere the named file must exist (find_spec) but its
-    imports do not run. A route that reads its own table must not join a cycle."""
+    loaders) is imported only where a module imports by a computed name, and
+    is no input elsewhere. runtime_contract.json's loaders are files of their
+    package: contract.py checks them with find_spec, which runs none of their
+    imports. A route that reads its own table must not join a cycle."""
     sources = {
         'src/tessera/__init__.py': '',
         'src/tessera/table.py': 'BUILDERS = ("tessera.route", "build")\n',
@@ -226,5 +227,6 @@ def test_a_name_table_is_an_edge_of_its_dynamic_importer_and_a_file_of_its_holde
     assert 'src/tessera/leaf.py' in built.reach('src/tessera/dispatch.py')
     assert 'src/tessera/leaf.py' not in built.reach('src/tessera/table.py')
     assert 'src/tessera/leaf.py' not in built.reach('src/tessera/__init__.py')
-    assert 'src/tessera/route.py' in built.data['src/tessera/table.py'] & built.data['src/tessera/__init__.py']
+    assert 'src/tessera/route.py' in built.data['src/tessera/__init__.py']
+    assert 'src/tessera/route.py' not in built.data['src/tessera/table.py']
     assert max(map(len, tessera.graph.strongly_connected(built.evidence.modules, built.edges))) == 1
