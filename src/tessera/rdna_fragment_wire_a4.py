@@ -126,7 +126,12 @@ class A4Fragment:
 
     def to(self, device):
         """Move each plane independently. For shared destination tables, pass device and tables to repack."""
-        return A4Fragment(*(t.to(device) for t in self.planes()), self.rows, self.window_bits)
+        import torch
+
+        # Keep index version counters even when a caller prepares weights in inference mode.
+        with torch.inference_mode(False):
+            planes = [t.to(device, copy=i in (2, 3, 4) and t.is_inference()) for i, t in enumerate(self.planes())]
+        return A4Fragment(*planes, self.rows, self.window_bits)
 
 
 def prepared_bytes(*wires):

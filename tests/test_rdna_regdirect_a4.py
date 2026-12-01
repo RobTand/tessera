@@ -316,3 +316,16 @@ def test_table_counts_without_torch(rd):
 def test_positive_fp32_type(rd, value):
     with pytest.raises(GrammarError, match="input_global"):
         rd._positive_fp32(value, "input_global")
+
+
+@pytest.mark.parametrize("plane,slot,value", [
+    ("expert_offsets", (0,), 1), ("expert_offsets", (1,), 2**60),
+    ("rate_offsets", (0, 0), 1), ("rate_offsets", (0, 1), 9),
+    ("kperm", (0, 0), -1), ("kperm", (0, 0), 1)])
+def test_invalid_fragment_index(rd, plane, slot, value):
+    unit, _, _ = sample((1, 2), n=2)
+    wire = rd.repack_a4_unit(unit)
+    assert rd._wire(wire) == (1, 1, 2)
+    getattr(wire, plane)[slot] = value
+    with pytest.raises(GrammarError, match=plane):
+        rd._wire(wire)

@@ -22,6 +22,29 @@ def _tensor(x, shape, dtype, device, name):
         raise GrammarError(f"{name} needs contiguous {dtype} {shape} on {device}")
 
 
+def _check_indices(w, tiles, projections, groups):
+    indices = (w.expert_offsets, w.rate_offsets, w.kperm)
+    versions = None
+    if not any(t.is_inference() for t in indices):
+        versions = (tiles, projections, w.words.numel(), *(t._version for t in indices))
+        if versions == getattr(w, "_checked_indices", None):
+            return
+    ends, offsets, permutations = (t.tolist() for t in indices)
+    if ends[0] != 0 or ends[-1] != w.words.numel():
+        raise GrammarError("expert_offsets must cover the complete words plane")
+    original = list(range(groups))
+    for i, (prefix, perm) in enumerate(zip(offsets, permutations)):
+        rates = [hi - lo for lo, hi in zip(prefix, prefix[1:])]
+        if prefix[0] or rates != sorted(rates) or not 1 <= rates[0] <= rates[-1] <= 8:
+            raise GrammarError("rate_offsets must start at zero and contain sorted rates in 1..8")
+        if ends[i+1] - ends[i] != 16 * tiles * projections * prefix[-1]:
+            raise GrammarError("expert_offsets and rate_offsets disagree on the number of words")
+        if sorted(perm) != original:
+            raise GrammarError("kperm must contain every original K group once")
+    if versions is not None:
+        object.__setattr__(w, "_checked_indices", versions)
+
+
 def _wire(w):
     import torch
 
@@ -41,8 +64,7 @@ def _wire(w):
         ("weight_global", (e, p), torch.float32),
     ):
         _tensor(getattr(w, name), shape, dtype, device, name)
-    if not (16*t*p*e*g <= w.words.numel() <= 128*t*p*e*g):
-        raise GrammarError("invalid fragment word count")
+    _check_indices(w, t, p, g)
     return e, p, g
 
 
