@@ -57,6 +57,7 @@ import weakref
 import torch
 
 from .errors import GrammarError
+from .window_geometry import TILE_ROWS
 
 __all__ = [
     "ENV_E4M3_MMA",
@@ -350,11 +351,9 @@ def launch_smem_bytes(mode: int, slot_words: int, *, mma8: bool = False, bm: int
     if paired:
         if not mma8 or mode not in (0, 2) or slot_words != 8 or bm != BM_WIDE:
             raise GrammarError("paired shared memory requires E4M3 MMA, mode0/2, R4 slot8, BMT128")
-        # Existing layout owner, with four ordinary microtiles instead of two;
-        # four word/history slots instead of the original three. Ring unchanged.
         micros = 2
         tables = 1 if mode == 2 else 2
-        decoded = 2 * micros * (BK * BN + bm * BK)
+        decoded = micros * (STAGES * BK * BN + a_region_bytes(bm, mma8=True))
         fixed = tables * TABLE_ENTRIES + decoded + 2 * BN * 4 + 2 * 8 * 4 + 16
         ring = DRING_STAGES * tables * BDESC_INTS * 4
         history = 2 * micros * 2 * BK * 4
@@ -742,7 +741,7 @@ def words_by_expert(bundle) -> torch.Tensor:
     if words.dim() != 1 or words.numel() % e != 0:
         raise GrammarError("words_all must be [E, W] or a flat stream of E equal parts")
     width = words.numel() // e
-    want = torch.arange(e, dtype=bundle.word_off.dtype, device=bundle.word_off.device) * width
+    want = torch.arange(e, dtype=torch.int64, device=bundle.word_off.device) * width
     if not bool((bundle.word_off == want).all()):
         raise GrammarError("word_off is not one uniform per-expert stride")
     return words.view(e, width)
@@ -874,7 +873,7 @@ def _run_stack_reason(name: str, b, e: int) -> "str | None":
     run pair, the packer's column order, the tile stride and the start
     states.  ``None`` when the stack is read as the wire lays it out."""
     try:
-        words_by_expert(b)
+        words = words_by_expert(b)
     except GrammarError as exc:
         return f"{name}: {exc}"
     if b.words_all.dtype != torch.int32:
@@ -904,6 +903,17 @@ def _run_stack_reason(name: str, b, e: int) -> "str | None":
     want_tile = pair_tile_words(pair)
     if not bool((b.tile_words == want_tile).all()):
         return f"{name} tile_words is not {want_tile} (from its run table) for every expert"
+    rows_per_tile = TILE_ROWS * (2 if b.family == "e2m1" else 1)
+    required = -(-b.rows // rows_per_tile) * want_tile
+    width = words.shape[1]
+    if width < required:
+        return f"{name} words_all has {width} words per expert, needs at least {required} for {b.rows} rows"
+    if (b.total_words is None or tuple(b.total_words.shape) != (e,)
+            or b.total_words.dtype not in (torch.int32, torch.int64)):
+        return f"{name} total_words must have {e} integer entries"
+    for expert, total in enumerate(b.total_words.tolist()):
+        if not required <= total <= width:
+            return f"{name} total_words[{expert}] is {total}, needs {required} to {width} words"
     if tuple(b.init_all.shape) != (e, b.cols) or b.init_all.dtype != torch.int32:
         return f"{name} init_all must be int32 [E, cols]"
     if b.has_init.dtype != torch.int32 or b.has_init.numel() != e:
@@ -1245,12 +1255,12 @@ class _UniformWindowKernel:
         if mode == 2:
             p0 = p1 = self.down
             tile_words, slot_words = self.tile_words_down, self.slot_words_down
-            counter = self.counters[1]
+            seed = self.counters[1]
         else:
             p0, p1 = self.gate, self.up
             tile_words, slot_words = self.tile_words_gate_up, self.slot_words_gate_up
-            counter = self.counters[0]
-        counter.zero_()
+            seed = self.counters[0]
+        counter = seed.clone()
         bm = superblock_rows(self.library, mode, routing.tokens)
         device = x.device.index if x.device.index is not None else torch.cuda.current_device()
         b0, b1 = p0.bundle, p1.bundle
@@ -1409,7 +1419,7 @@ class FusedRoutedWindowMoE:
             tile_words=[v for c in classes for v in (c.tile_words_gate_up, c.tile_words_down)],
             slot_words=[v for c in classes for v in (c.slot_words_gate_up, c.slot_words_down)],
             piece_major=down.word_layout != "legacy")
-        counters = torch.empty((len(classes), 2), dtype=torch.int32, device=down.device)
+        counters = torch.zeros((len(classes), 2), dtype=torch.int32, device=down.device)
         uniform = None
         resources = None
         resource_key = None
@@ -1485,7 +1495,7 @@ class FusedRoutedWindowMoE:
         routed_class_dispatch.dispatch_class_projection(mode, x, a_scale, routing,
             parameters=self.operands,
             starts=self.operands["starts"], ends=self.operands["ends"],
-            issue_order=self.class_issue_order, counters=self.counters,
+            issue_order=self.class_issue_order, counters=torch.empty_like(self.counters),
             resources=self.dispatch_resources, mul_weight=mul_weight, limit=limit,
             a_row_mode=a_row_mode, out=out)
 
@@ -1525,7 +1535,7 @@ class FusedRoutedWindowMoE:
                 input_weight=apply_router_weight_on_input, limit=limit if limit is not None else float("inf"), shared=shared)
         from .serving.native_window import _routed_window_classes
         return _routed_window_classes(x, expert_ids, routing_weights, shared,
-            **self.operands, issue_order=list(self.class_issue_order), counters=self.counters,
+            **self.operands, issue_order=list(self.class_issue_order), counters=torch.empty_like(self.counters),
             library=self.library, resource_key=self.resource_key,
             input_weight=apply_router_weight_on_input, swiglu_limit=limit if limit is not None else float("inf"))
 
