@@ -77,6 +77,8 @@
 #include <type_traits>
 #include <cmath>
 #include <limits>
+#include <mutex>
+#include <vector>
 
 #ifndef TESSERA_ROUTED_FUSED_FP8
 #error "compile with -DTESSERA_ROUTED_FUSED_FP8=0 (the value family's library) or =1 (the E4M3 family's)"
@@ -397,7 +399,7 @@ __host__ __device__ constexpr bool paired_k32_scope(bool fp8, bool mma8, int mod
 // BM_WIDE in the E4M3 family for the one-table launch, and for gate/up too on
 // the E4M3 instruction.  Where it exists it fits every rate the launch
 // decodes (the kernel asserts it per pair).
-__host__ __device__ constexpr bool has_width(bool fp8, bool mma8, int mode, int bmt) {
+__host__ __device__ constexpr bool has_width(bool fp8, bool mma8, int mode, int64_t bmt) {
     return bmt == BM || (bmt == BM_WIDE && fp8 && (mode == 2 || mma8));
 }
 // Whether the launch of ``mode`` decodes the pair (``r_lo``; ``two``: a second
@@ -792,6 +794,17 @@ __device__ __forceinline__ T role_pick(const T (&a)[MAX_ROLES], int r) {
     return v;
 }
 
+__host__ __device__ constexpr int64_t ceil_blocks(int64_t n, int64_t width) {
+    return n / width + (n % width != 0);
+}
+
+// The device prefix can change on replay. Check its actual value before narrowing.
+__device__ __forceinline__ int routed_items(int superblocks, int blocks) {
+    const int64_t items = (int64_t)superblocks * blocks;
+    if (superblocks < 0 || items > (int64_t)INT32_MAX - gridDim.x) __trap();
+    return (int)items;
+}
+
 struct Params {
     const void* x;                 // [rows_x, K] bf16 (value) or e4m3 (fp8)
     const float* a_scale;          // [rows_x] fp32 (fp8) or nullptr
@@ -904,9 +917,9 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_kernel(const Params p
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int nk = p.K / BK;
-    const int dense_nsb = (p.rows_x + BMT - 1) / BMT;    // DENSE: superblocks of x
+    const int dense_nsb = (int)ceil_blocks(p.rows_x, BMT);    // DENSE: superblocks of x
     const int total_items = DENSE ? dense_nsb * p.k_split * p.n_blocks
-                                  : p.item_off[p.E] * p.n_blocks;
+                                  : routed_items(p.item_off[p.E], p.n_blocks);
     unsigned gc = 0;          // global chunk counter: the stage is gc & 1
                               // (paired: one quantum per ++gc, two K32 microsteps)
     unsigned item_idx = 0;    // the descriptor slot is item_idx & 1
@@ -961,7 +974,7 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_kernel(const Params p
                 const int sbg = item / p.n_blocks;
                 int lo = 0, hi = p.E;
                 while (hi - lo > 1) {
-                    const int mid = (lo + hi) >> 1;
+                    const int mid = lo + (hi - lo) / 2;
                     if (p.item_off[mid] <= sbg) lo = mid; else hi = mid;
                 }
                 e = lo;
@@ -1970,15 +1983,19 @@ int max_dynamic_smem_bytes(int device) {
     return v;
 }
 
+// Exact pair slots give each specialization one fixed shared-memory size.
+template <auto kernel>
+void opt_in_smem(int bytes) {
+    static std::vector<std::once_flag> devices(c10::cuda::device_count());
+    std::call_once(devices[c10::cuda::current_device()], [bytes] {
+        C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
+    });
+}
+
 template <bool FP8, int MODE, bool DENSE, bool SPLIT, int RL, bool TWO, int BMT, bool PM, bool PAIRED = false>
 void launch_variant(const Params& p, int grid, cudaStream_t stream) {
     const int smem = launch_smem_bytes(MODE, p.slot_words, BMT, PAIRED);
-    static int attributed = 0;     // the largest dynamic size this instantiation was granted
-    if (smem > attributed) {
-        C10_CUDA_CHECK(cudaFuncSetAttribute(routed_fused_kernel<FP8, MODE, DENSE, SPLIT, RL, TWO, BMT, PM, PAIRED>,
-                                            cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
-        attributed = smem;
-    }
+    opt_in_smem<routed_fused_kernel<FP8, MODE, DENSE, SPLIT, RL, TWO, BMT, PM, PAIRED>>(smem);
     routed_fused_kernel<FP8, MODE, DENSE, SPLIT, RL, TWO, BMT, PM, PAIRED><<<grid, THREADS, smem, stream>>>(p);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
@@ -2058,14 +2075,143 @@ void launch(const Params& p, int grid, cudaStream_t stream) {
                 (DENSE ? RATE_MAX : ROUTED_RATE_MAX), ", and the pair's word slot must fit the block's shared memory");
 }
 
-// The word tensors both host entries take: int32 [E, words_stride], 16-byte
-// aligned with a stride that keeps every expert's words so, since the odd-rate
-// copies assume a column's words start 16-byte aligned (``issue_words``).
-void check_words(const torch::Tensor& words, const char* name) {
+constexpr int64_t CLAIM_MAX = std::numeric_limits<int32_t>::max();
+
+void check_work(int64_t superblocks, int64_t splits, int64_t blocks, int64_t grid) {
+    TORCH_CHECK(grid > 0 && grid <= CLAIM_MAX, "grid must be positive and fit int32");
+    TORCH_CHECK(blocks > 0 && superblocks <= (CLAIM_MAX - grid) / blocks / splits,
+                "work items and terminal grid claims must fit int32");
+}
+
+void check_wire(int64_t K, int64_t tile_words, int64_t slot_words, int max_rate) {
+    TORCH_CHECK(K > 0 && K <= CLAIM_MAX && tile_words > 0 && tile_words <= CLAIM_MAX && tile_words % 16 == 0
+                && tile_words / 16 >= K * RATE_MIN && tile_words / 16 <= K * max_rate,
+                "tile_words must fit int32 and equal 16 * (sum of the column rates), rates ", RATE_MIN, "..", max_rate);
+    const PairKey pair = pair_of((int)tile_words, (int)K);
+    const int required = pair_slot_words(pair.r_lo, pair.two);
+    TORCH_CHECK(slot_words == required, "slot_words must equal ", required, " for this run pair, got ", slot_words);
+}
+
+void check_alignment(const torch::Tensor& t, int bytes, const char* name) {
+    TORCH_CHECK(reinterpret_cast<uintptr_t>(t.data_ptr()) % bytes == 0, name, " must be ", bytes, "-byte aligned");
+}
+
+using Operand = std::pair<const char*, const torch::Tensor&>;
+using Operands = std::initializer_list<Operand>;
+
+// Inputs are contiguous. A dense output can have space between its rows.
+void check_disjoint(Operand writer, Operand input) {
+    const auto& [name, a] = writer;
+    const auto& [field, b] = input;
+    if (!a.numel() || !b.numel()) return;
+    uintptr_t first = reinterpret_cast<uintptr_t>(a.data_ptr());
+    const uintptr_t start = reinterpret_cast<uintptr_t>(b.data_ptr());
+    size_t width = a.nbytes();
+    if (!a.is_contiguous()) {
+        TORCH_CHECK(a.dim() == 2 && a.stride(1) == 1 && a.stride(0) >= a.size(1),
+                    name, " must have contiguous, nonoverlapping rows");
+        width = a.size(1) * a.element_size();
+        const size_t pitch = a.stride(0) * a.element_size();
+        if (start >= first + width) {
+            const size_t row = 1 + (start - first - width) / pitch;
+            if (row >= static_cast<size_t>(a.size(0))) return;
+            first += row * pitch;
+        }
+    }
+    TORCH_CHECK(first + width <= start || start + b.nbytes() <= first, name, " must not overlap ", field);
+}
+
+void check_buffers(c10::Device device, Operands writes, Operands reads) {
+    for (auto operands : {reads, writes})
+        for (const auto& [name, t] : operands)
+            TORCH_CHECK(t.device() == device, name, " must be on device ", device);
+    for (auto w = writes.begin(); w != writes.end(); ++w) {
+        for (const auto& input : reads) check_disjoint(*w, input);
+        for (auto next = w + 1; next != writes.end(); ++next) check_disjoint(*w, *next);
+    }
+}
+
+void check_counter(const torch::Tensor& counter) {
+    TORCH_CHECK(counter.scalar_type() == torch::kInt32 && counter.numel() >= 1 && counter.is_contiguous(),
+                "counter must be contiguous int32");
+}
+
+constexpr int REDUCE_THREADS = 256;
+
+unsigned vector_grid(int64_t vectors) {
+    const int64_t blocks = ceil_blocks(vectors, REDUCE_THREADS);
+    TORCH_CHECK(blocks <= CLAIM_MAX, "reduction grid must fit int32");
+    return (unsigned)blocks;
+}
+
+// Return the grid for the separate reduction. Empty work still makes its terminal claims.
+unsigned check_dense_output(const torch::Tensor& out, const torch::Tensor& partial, const torch::Tensor& counter,
+                            int64_t M, int64_t N, int64_t split, int64_t bm, int64_t blocks, int64_t grid, bool fixup) {
+    check_counter(counter);
+    TORCH_CHECK(M <= CLAIM_MAX, "x rows must fit int32");
+    TORCH_CHECK(out.is_cuda() && out.dim() == 2 && out.scalar_type() == torch::kBFloat16
+                && out.size(0) == M && out.size(1) == N && out.stride(1) == 1 && out.stride(0) >= N
+                && out.stride(0) % 2 == 0, "out must be a bf16 [M, N] view with unit column stride and an even row stride");
+    const int64_t nsb = ceil_blocks(M, bm);
+    check_work(nsb, split, blocks, grid);
+    check_alignment(out, split > 1 && !fixup ? 8 : 4, "out");
+    if (split == 1) return 0;
+    check_alignment(partial, fixup && !FAMILY_MMA8 ? 8 : 16, "partial");
+    TORCH_CHECK(partial.is_cuda() && partial.scalar_type() == torch::kFloat32 && partial.is_contiguous()
+                && partial.numel() % split == 0 && partial.numel() / split == M * N,
+                "partial must be contiguous fp32 [S, M, N]");
+    if (fixup) {
+        TORCH_CHECK(counter.numel() >= 1 + blocks * nsb, "an in-kernel split fixup needs ",
+                    1 + blocks * nsb, " zeroed counter slots: one work counter and one arrival count per tile");
+        return 0;
+    }
+    TORCH_CHECK(out.stride(0) % 4 == 0, "a split-K launch needs out's row stride to be a multiple of 4 elements");
+    return vector_grid(M * (N / 4));
+}
+
+void check_routing(int64_t mode, const torch::Tensor& x, const torch::Tensor& offsets,
+                   const torch::Tensor& flat_sorted, const torch::Tensor& rw_sorted, const torch::Tensor& item_off,
+                   const torch::Tensor& counter, const torch::Tensor& out, int64_t E, int64_t N, int64_t top_k,
+                   int64_t a_row_mode, int64_t blocks, int64_t grid) {
+    const int64_t P = flat_sorted.numel();
+    TORCH_CHECK((E > 0 || P == 0) && E <= CLAIM_MAX && P <= CLAIM_MAX && x.size(0) <= CLAIM_MAX,
+                "expert count, route count and x rows must fit int32");
+    TORCH_CHECK(offsets.numel() == E + 1 && offsets.scalar_type() == torch::kInt32 && offsets.is_contiguous(),
+                "offsets must be int32 [E + 1]");
+    TORCH_CHECK(item_off.numel() == E + 1 && item_off.scalar_type() == torch::kInt32 && item_off.is_contiguous(),
+                "item_off must be int32 [E + 1]");
+    TORCH_CHECK(flat_sorted.scalar_type() == torch::kInt32 && flat_sorted.is_contiguous(), "flat_sorted must be int32");
+    TORCH_CHECK(rw_sorted.scalar_type() == torch::kFloat32 && rw_sorted.is_contiguous()
+                && rw_sorted.numel() == flat_sorted.numel(), "rw_sorted must be fp32 [P]");
+    check_counter(counter);
+    TORCH_CHECK(out.is_cuda() && out.scalar_type() == torch::kBFloat16 && out.is_contiguous(), "out must be contiguous bf16");
+    TORCH_CHECK(a_row_mode >= 0 && a_row_mode <= 2, "a_row_mode must be 0, 1 or 2");
+    TORCH_CHECK(top_k >= 0 && top_k <= CLAIM_MAX && (!P || top_k > 0), "top_k must be positive for nonempty routes");
+    if (a_row_mode == 0 && top_k != 0) {
+        TORCH_CHECK(P % top_k == 0 && x.size(0) == P / top_k, "x rows must equal P / top_k for token input");
+    } else if (a_row_mode != 0) {
+        TORCH_CHECK(x.size(0) == P, "x rows must equal P for sorted or flat input");
+    }
+    check_alignment(out, 4, "out");
+    // Each absolute prefix superblock contains at least one of the P routes.
+    check_work(P, 1, blocks, grid);
+    if (mode == 0) {
+        TORCH_CHECK(out.dim() == 2 && out.size(0) == P && out.size(1) == N, "mode 0 out must be [P, I]");
+    } else if (mode == 1) {
+        TORCH_CHECK(out.dim() == 3 && out.size(0) * out.size(1) == P && out.size(1) == top_k && out.size(2) == 2 * N,
+                    "mode 1 out must be [T, top_k, 2I]");
+    } else {
+        TORCH_CHECK(out.dim() == 2 && out.size(0) == P && out.size(1) == N, "mode 2 out must be [P, H]");
+    }
+}
+
+void check_words(const torch::Tensor& words, const char* name, int64_t N, int tile_rows, int64_t tile_words) {
     TORCH_CHECK(words.is_cuda() && words.scalar_type() == torch::kInt32 && words.dim() == 2
                 && words.is_contiguous(), name, " must be a contiguous int32 [E, words_stride] CUDA tensor");
-    TORCH_CHECK(reinterpret_cast<uintptr_t>(words.data_ptr()) % 16 == 0, name, " must be 16-byte aligned");
+    check_alignment(words, 16, name);
     TORCH_CHECK(words.size(1) % 4 == 0, name, ": words_stride must be a multiple of 4 words");
+    TORCH_CHECK(words.size(1) / tile_words >= ceil_blocks(N, tile_rows), name,
+                " words must hold every ", tile_rows, "-row tile of each projection");
 }
 // The slot and shared-memory checks both host entries make.
 void check_slot(int mode, int64_t slot_words, const torch::Tensor& on, int bmt, bool paired = false) {
@@ -2397,8 +2543,8 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_fp4_kernel(const Para
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int nk = p.K / BK;
-    const int dense_nsb = (p.rows_x + BM - 1) / BM;
-    const int total_items = DENSE ? dense_nsb * p.k_split * p.n_blocks : p.item_off[p.E] * p.n_blocks;
+    const int dense_nsb = (int)ceil_blocks(p.rows_x, BM);
+    const int total_items = DENSE ? dense_nsb * p.k_split * p.n_blocks : routed_items(p.item_off[p.E], p.n_blocks);
     unsigned gc = 0;          // global chunk counter: the B stage is gc & 1, the A slot gc & 3
     unsigned item_idx = 0;    // the descriptor slot is item_idx & 1
 
@@ -2447,7 +2593,7 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_fp4_kernel(const Para
                 const int sbg = item / p.n_blocks;
                 int lo = 0, hi = p.E;
                 while (hi - lo > 1) {
-                    const int mid = (lo + hi) >> 1;
+                    const int mid = lo + (hi - lo) / 2;
                     if (p.item_off[mid] <= sbg) lo = mid; else hi = mid;
                 }
                 e = lo;
@@ -2953,12 +3099,7 @@ __global__ void dense_reduce_fp4_kernel(const float* __restrict__ partial, const
 template <int MODE, bool DENSE, bool SPLIT, int RL, bool TWO>
 void launch_pair(const Params& p, int grid, cudaStream_t stream) {
     const int smem = smem_bytes(MODE, p.slot_words);
-    static int attributed = 0;
-    if (smem > attributed) {
-        C10_CUDA_CHECK(cudaFuncSetAttribute(routed_fused_fp4_kernel<MODE, DENSE, SPLIT, RL, TWO>,
-                                            cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
-        attributed = smem;
-    }
+    opt_in_smem<routed_fused_fp4_kernel<MODE, DENSE, SPLIT, RL, TWO>>(smem);
     routed_fused_fp4_kernel<MODE, DENSE, SPLIT, RL, TWO><<<grid, THREADS, smem, stream>>>(p);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
@@ -2993,8 +3134,8 @@ void launch(const Params& p, int grid, cudaStream_t stream) {
 void check_projection(const torch::Tensor& words, const torch::Tensor& codes, const torch::Tensor& init,
                       const torch::Tensor& has_init, const torch::Tensor& plane, const torch::Tensor& lut,
                       const torch::Tensor& ratio, const torch::Tensor& runs, const torch::Tensor& dsc,
-                      int64_t E, int64_t K, int64_t N, const char* name) {
-    check_words(words, name);
+                      int64_t E, int64_t K, int64_t N, int64_t tile_words, const char* name) {
+    check_words(words, name, N, TILE_WROWS, tile_words);
     TORCH_CHECK(words.size(0) == E, name, ": words must be [E, W]");
     TORCH_CHECK(codes.is_cuda() && codes.dim() == 2 && codes.size(0) == E && codes.size(1) == TABLE_BYTES
                 && codes.scalar_type() == torch::kUInt8 && codes.is_contiguous()
@@ -3002,7 +3143,8 @@ void check_projection(const torch::Tensor& words, const torch::Tensor& codes, co
                 name, ": codes must be a 16-byte aligned uint8 [E, ", TABLE_BYTES, "]");
     TORCH_CHECK(init.dim() == 2 && init.size(0) == E && init.size(1) == K && init.scalar_type() == torch::kInt32
                 && init.is_contiguous(), name, ": init must be int32 [E, K]");
-    TORCH_CHECK(has_init.numel() == E && has_init.scalar_type() == torch::kInt32, name, ": has_init must be int32 [E]");
+    TORCH_CHECK(has_init.numel() == E && has_init.is_contiguous() && has_init.scalar_type() == torch::kInt32,
+                name, ": has_init must be contiguous int32 [E]");
     TORCH_CHECK(plane.is_cuda() && plane.dim() == 2 && plane.size(0) == E && plane.scalar_type() == torch::kUInt8
                 && plane.is_contiguous() && plane.size(1) >= N * (K / 16) / 2 && plane.size(1) % 16 == 0
                 && reinterpret_cast<uintptr_t>(plane.data_ptr()) % 16 == 0,
@@ -3025,6 +3167,7 @@ void check_activation(const torch::Tensor& x, const torch::Tensor& sfa) {
     TORCH_CHECK(x.is_cuda() && x.dim() == 2 && x.scalar_type() == torch::kUInt8 && x.is_contiguous()
                 && reinterpret_cast<uintptr_t>(x.data_ptr()) % 16 == 0,
                 "x must be the contiguous, 16-byte aligned uint8 [rows, K / 2] E2M1 codes");
+    TORCH_CHECK(x.size(1) <= CLAIM_MAX / 2, "K must fit int32");
     const int64_t K = 2 * x.size(1);
     TORCH_CHECK(K % BK == 0 && K >= 4 * BK, "K must be a multiple of ", BK, " and at least ", 4 * BK);
     TORCH_CHECK(sfa.is_cuda() && sfa.dim() == 2 && sfa.size(0) == x.size(0) && sfa.size(1) == K / 16
@@ -3070,12 +3213,14 @@ void routed_fused_forward(
     TORCH_CHECK(mode >= 0 && mode <= 2, "mode must be 0, 1 or 2");
     // ``bm``: the routes per superblock ``item_off`` counts (the prefix sum of
     // ceil(routes_e / bm)); BM_WIDE only where the library has that launch.
-    TORCH_CHECK(has_width(FAMILY_FP8, FAMILY_MMA8, (int)mode, (int)bm), "bm ", bm, " has no ",
+    TORCH_CHECK(has_width(FAMILY_FP8, FAMILY_MMA8, (int)mode, (int)bm) && bm == (int)bm, "bm ", bm, " has no ",
                 (mode == 2 ? "down" : "gate/up"), " launch in this library (", BM, " everywhere; ", BM_WIDE,
                 " for the E4M3 family's down/dense launch, and its gate/up launch on the E4M3 instruction)");
     TORCH_CHECK(x.is_cuda() && x.dim() == 2 && x.is_contiguous(), "x must be a contiguous 2-D CUDA tensor");
+    check_alignment(x, 16, "x");
     const int64_t K = x.size(1);
     TORCH_CHECK(K % BK == 0 && K >= 4 * BK, "K must be a multiple of ", BK, " and at least ", 4 * BK);
+    TORCH_CHECK(wscale0.dim() == 2, "wscale0 must be fp32 [E, N]");
     check_run_tables(runs0, bdesc0, wscale0.size(0), K, "runs0", "bdesc0");
     if (mode != 2) check_run_tables(runs1, bdesc1, wscale0.size(0), K, "runs1", "bdesc1");
     if (fp8) {
@@ -3088,52 +3233,46 @@ void routed_fused_forward(
     }
     const bool two = mode != 2;
     const int64_t E = wscale0.size(0);
+    check_alignment(table0, 16, "table0");
+    if (two) check_alignment(table1, 16, "table1");
     const int64_t N = wscale0.size(1);
-    TORCH_CHECK(words0.is_cuda() && words0.dim() == 2 && words0.size(0) == E
-                && words0.scalar_type() == torch::kInt32 && words0.is_contiguous(), "words0 must be int32 [E, W]");
+    TORCH_CHECK(N > 0 && N <= CLAIM_MAX, "wscale0 must be [E, N] with positive int32 N");
+    check_wire(K, tile_words, slot_words, ROUTED_RATE_MAX);
+    check_words(words0, "words0", N, TILE_ROWS, tile_words);
+    TORCH_CHECK(words0.size(0) == E, "words0 must be int32 [E, W]");
     TORCH_CHECK(table0.dim() == 2 && table0.size(0) == E && table0.size(1) == TABLE_ENTRIES
                 && table0.scalar_type() == TABLE_DTYPE && table0.is_contiguous(),
                 "table0 must be ", TABLE_DTYPE_NAME, " [E, 16384]");
     TORCH_CHECK(init0.dim() == 2 && init0.size(0) == E && init0.size(1) == K
                 && init0.scalar_type() == torch::kInt32 && init0.is_contiguous(), "init0 must be int32 [E, K]");
-    TORCH_CHECK(has_init0.numel() == E && has_init0.scalar_type() == torch::kInt32, "has_init0 must be int32 [E]");
+    TORCH_CHECK(has_init0.numel() == E && has_init0.is_contiguous() && has_init0.scalar_type() == torch::kInt32,
+                "has_init0 must be contiguous int32 [E]");
     TORCH_CHECK(wscale0.scalar_type() == torch::kFloat32 && wscale0.is_contiguous(), "wscale0 must be fp32 [E, N]");
     if (two) {
-        TORCH_CHECK(words1.sizes() == words0.sizes() && words1.scalar_type() == torch::kInt32 && words1.is_contiguous(),
+        check_words(words1, "words1", N, TILE_ROWS, tile_words);
+        TORCH_CHECK(words1.sizes() == words0.sizes(),
                     "words1 must match words0");
         TORCH_CHECK(table1.sizes() == table0.sizes() && table1.scalar_type() == TABLE_DTYPE && table1.is_contiguous(),
                     "table1 must match table0");
         TORCH_CHECK(init1.sizes() == init0.sizes() && init1.scalar_type() == torch::kInt32 && init1.is_contiguous(),
                     "init1 must match init0");
-        TORCH_CHECK(has_init1.numel() == E && has_init1.scalar_type() == torch::kInt32, "has_init1 must be int32 [E]");
+        TORCH_CHECK(has_init1.numel() == E && has_init1.is_contiguous() && has_init1.scalar_type() == torch::kInt32,
+                    "has_init1 must be contiguous int32 [E]");
         TORCH_CHECK(wscale1.sizes() == wscale0.sizes() && wscale1.scalar_type() == torch::kFloat32 && wscale1.is_contiguous(),
                     "wscale1 must match wscale0");
         TORCH_CHECK(N % HALF == 0, "the intermediate size must be a multiple of ", HALF);
     } else {
         TORCH_CHECK(N % BN == 0, "the down rows must be a multiple of ", BN);
     }
-    TORCH_CHECK(offsets.numel() == E + 1 && offsets.scalar_type() == torch::kInt32 && offsets.is_contiguous(),
-                "offsets must be int32 [E + 1]");
-    TORCH_CHECK(item_off.numel() == E + 1 && item_off.scalar_type() == torch::kInt32 && item_off.is_contiguous(),
-                "item_off must be int32 [E + 1]");
-    TORCH_CHECK(flat_sorted.scalar_type() == torch::kInt32 && flat_sorted.is_contiguous(), "flat_sorted must be int32");
-    TORCH_CHECK(rw_sorted.scalar_type() == torch::kFloat32 && rw_sorted.is_contiguous()
-                && rw_sorted.numel() == flat_sorted.numel(), "rw_sorted must be fp32 [P]");
-    TORCH_CHECK(counter.scalar_type() == torch::kInt32 && counter.numel() >= 1, "counter must be int32");
-    TORCH_CHECK(out.is_cuda() && out.scalar_type() == torch::kBFloat16 && out.is_contiguous(), "out must be contiguous bf16");
-    const int64_t P = flat_sorted.numel();
-    const int64_t out_stride = out.size(-1);
-    if (mode == 0) {
-        TORCH_CHECK(out.dim() == 2 && out.size(0) == P && out.size(1) == N, "mode 0 out must be [P, I]");
-    } else if (mode == 1) {
-        TORCH_CHECK(out.dim() == 3 && out.size(0) * out.size(1) == P && out.size(1) == top_k && out.size(2) == 2 * N,
-                    "mode 1 out must be [T, top_k, 2I]");
-    } else {
-        TORCH_CHECK(out.dim() == 2 && out.size(0) == P && out.size(1) == N, "mode 2 out must be [P, H]");
-    }
-    TORCH_CHECK(tile_words >= K * 16 * RATE_MIN && tile_words <= K * 16 * ROUTED_RATE_MAX && tile_words % 16 == 0,
-                "tile_words must be 16 * (sum of the column rates), rates ", RATE_MIN, "..", ROUTED_RATE_MAX);
-    TORCH_CHECK(grid >= 1, "grid must be positive");
+    const int64_t blocks = two ? N / HALF : N / BN;
+    check_routing(mode, x, offsets, flat_sorted, rw_sorted, item_off, counter, out, E, N, top_k,
+                  a_row_mode, blocks, grid);
+    check_buffers(x.device(), {{"out", out}, {"counter", counter}},
+        {{"x", x}, {"a_scale", a_scale}, {"words0", words0}, {"words1", words1},
+         {"table0", table0}, {"table1", table1}, {"init0", init0}, {"init1", init1},
+         {"has_init0", has_init0}, {"has_init1", has_init1}, {"wscale0", wscale0}, {"wscale1", wscale1},
+         {"runs0", runs0}, {"runs1", runs1}, {"bdesc0", bdesc0}, {"bdesc1", bdesc1},
+         {"offsets", offsets}, {"flat_sorted", flat_sorted}, {"rw_sorted", rw_sorted}, {"item_off", item_off}});
 
     Params p{};
     p.x = x.data_ptr();
@@ -3152,8 +3291,6 @@ void routed_fused_forward(
     p.runs1 = two ? i32_ptr(runs1) : nullptr;
     p.bdesc0 = i32_ptr(bdesc0);
     p.bdesc1 = two ? i32_ptr(bdesc1) : nullptr;
-    check_words(words0, "words0");
-    if (two) check_words(words1, "words1");
     p.words_stride = words0.size(1);
     p.tile_words = (int)tile_words;
     p.piece_major = piece_major ? 1 : 0;
@@ -3176,13 +3313,13 @@ void routed_fused_forward(
     p.rw_sorted = f32_ptr(rw_sorted);
     p.item_off = i32_ptr(item_off);
     p.counter = counter.data_ptr<int32_t>();
-    p.n_blocks = (int)(two ? N / HALF : N / BN);
+    p.n_blocks = (int)blocks;
     p.top_k = (int)top_k;
     p.a_row_mode = (int)a_row_mode;
     p.mul_weight = mul_weight ? 1 : 0;
     p.limit = std::isfinite(limit) ? (float)limit : std::numeric_limits<float>::infinity();
     p.out = out.data_ptr();
-    p.out_stride = out_stride;
+    p.out_stride = out.size(-1);
     p.inter = (int)N;
     p.rows_x = (int)x.size(0);
     p.k_split = 1;
@@ -3228,6 +3365,7 @@ void dense_launch(
                 " family only; the other family's library is a separate native extension");
     TORCH_CHECK(x.is_cuda() && x.dim() == 2 && x.is_contiguous(), "x must be a contiguous 2-D CUDA tensor");
     const int64_t M = x.size(0);
+    check_alignment(x, 16, "x");
     const int64_t K = x.size(1);
     TORCH_CHECK(K % BK == 0 && K >= 4 * BK, "K must be a multiple of ", BK, " and at least ", 4 * BK);
     const int R = (int)words.size();
@@ -3244,13 +3382,16 @@ void dense_launch(
     } else {
         TORCH_CHECK(x.scalar_type() == torch::kBFloat16, "the value family takes a bf16 x");
     }
-    TORCH_CHECK(tile_words >= K * 16 * RATE_MIN && tile_words <= K * 16 * RATE_MAX && tile_words % 16 == 0,
-                "tile_words must be 16 * (sum of the column rates), rates ", RATE_MIN, "..", RATE_MAX);
+    check_wire(K, tile_words, slot_words, RATE_MAX);
     DenseRoles roles{};
     roles.n = R;
     int64_t n_total = 0;
     int blocks_total = 0;
+    const Operands writes = {{"out", out}, {"counter", counter}, {"partial", partial}};
+    check_buffers(x.device(), writes, {{"x", x}, {"a_scale", a_scale}});
     for (int r = 0; r < R; ++r) {
+        check_buffers(x.device(), writes, {{"words", words[r]}, {"table", tables[r]}, {"init", inits[r]},
+                      {"has_init", has_inits[r]}, {"wscale", wscales[r]}, {"runs", runs[r]}, {"bdesc", bdescs[r]}});
         check_run_tables(runs[r], bdescs[r], 1, K, "runs", "bdesc");
         const torch::Tensor& ws = wscales[r];
         TORCH_CHECK(ws.dim() == 2 && ws.size(0) == 1 && ws.scalar_type() == torch::kFloat32
@@ -3263,16 +3404,12 @@ void dense_launch(
         TORCH_CHECK(N % DENSE_ROW_QUANTUM == 0 && N > 0, "the role's rows must be a multiple of ",
                     DENSE_ROW_QUANTUM);
         const torch::Tensor& w = words[r];
-        TORCH_CHECK(w.is_cuda() && w.dim() == 2 && w.size(0) == 1
-                    && w.scalar_type() == torch::kInt32 && w.is_contiguous(), "words must be int32 [1, W]");
-        check_words(w, "words");
-        const int nb = (int)((N + BN - 1) / BN);
-        // The wire is padded to whole 512-row tiles, so the last (partial)
-        // block's rows are words the repack wrote; refuse words that stop short.
-        TORCH_CHECK(w.size(1) >= ((long)nb * BN + TILE_ROWS - 1) / TILE_ROWS * tile_words,
-                    "words must hold every ", TILE_ROWS, "-row tile the role's ", nb, " blocks of ", BN,
-                    " rows read");
+        check_words(w, "words", N, TILE_ROWS, tile_words);
+        TORCH_CHECK(w.size(0) == 1, "words must be int32 [1, W]");
+        TORCH_CHECK(N <= CLAIM_MAX - n_total, "dense output columns must fit int32");
+        const int nb = (int)ceil_blocks(N, BN);
         const torch::Tensor& t = tables[r];
+        check_alignment(t, 16, "table");
         TORCH_CHECK(t.dim() == 2 && t.size(0) == 1 && t.size(1) == TABLE_ENTRIES
                     && t.scalar_type() == TABLE_DTYPE && t.is_contiguous(),
                     "table must be ", TABLE_DTYPE_NAME, " [1, 16384]");
@@ -3294,11 +3431,6 @@ void dense_launch(
         n_total += N;
         blocks_total += nb;
     }
-    TORCH_CHECK(counter.scalar_type() == torch::kInt32 && counter.numel() >= 1, "counter must be int32");
-    TORCH_CHECK(out.is_cuda() && out.dim() == 2 && out.scalar_type() == torch::kBFloat16
-                && out.size(0) == M && out.size(1) == n_total && out.stride(1) == 1 && out.stride(0) >= n_total
-                && (out.stride(0) % 2) == 0,
-                "out must be a bf16 [M, sum of the roles' rows] view with unit column stride and an even row stride");
     const int nk = (int)(K / BK);
     // The producers write item i + 2's descriptor into item i's slot once
     // item i + 1's last chunk has waited EMPTY on the chunk two before it;
@@ -3318,26 +3450,12 @@ void dense_launch(
     TORCH_CHECK(k_split == 1 || !fixup || k_split <= nk / (STAGES + 1), "k_split ", k_split,
                 " leaves a split fewer than ", STAGES + 1, " of the ", nk,
                 " K chunks; the in-kernel fixup takes at most ", nk / (STAGES + 1));
-    TORCH_CHECK(has_width(FAMILY_FP8, FAMILY_MMA8, 2, (int)bm) && (bm == BM || k_split == 1), "bm ", bm,
+    TORCH_CHECK(has_width(FAMILY_FP8, FAMILY_MMA8, 2, bm) && (bm == BM || k_split == 1), "bm ", bm,
                 ": the dense launch takes ", BM, "-row superblocks, or ", BM_WIDE,
                 " unsplit in the E4M3 family's library");
-    const int nsb = (int)((M + bm - 1) / bm);
-    if (k_split > 1) {
-        TORCH_CHECK(partial.is_cuda() && partial.scalar_type() == torch::kFloat32 && partial.is_contiguous()
-                    && partial.numel() == k_split * M * n_total, "partial must be contiguous fp32 [S, M, N]");
-        if (fixup) {
-            TORCH_CHECK(counter.numel() >= 1 + (long)blocks_total * nsb, "an in-kernel split fixup needs ",
-                        1 + (long)blocks_total * nsb, " zeroed counter slots: the work counter and one arrival "
-                        "count per (block, superblock)");
-        } else {
-            TORCH_CHECK(R == 1, "a split reduced after the launch takes one role");
-            // the reduce writes four bf16 at a time (uint2) at column offsets that
-            // are multiples of 4: the row stride must keep those 8-byte aligned
-            TORCH_CHECK((out.stride(0) % 4) == 0,
-                        "a split-K launch needs out's row stride to be a multiple of 4 elements");
-        }
-    }
-    TORCH_CHECK(grid >= 1, "grid must be positive");
+    TORCH_CHECK(k_split == 1 || fixup || R == 1, "a split reduced after the launch takes one role");
+    const unsigned reduce_grid = check_dense_output(out, partial, counter, M, n_total, k_split, bm, blocks_total, grid, fixup);
+    check_slot(2, slot_words, x, (int)bm);
 
     Params p{};
     p.x = x.data_ptr();
@@ -3358,7 +3476,6 @@ void dense_launch(
     p.bdesc1 = nullptr;
     p.words_stride = words[0].size(1);
     p.tile_words = (int)tile_words;
-    check_slot(2, slot_words, x, (int)bm);
     p.slot_words = (int)slot_words;
     p.K = (int)K;
     p.N = (int)n_total;
@@ -3388,11 +3505,8 @@ void dense_launch(
     const int g = (int)grid;
     if (k_split > 1) {
         launch<FAMILY_FP8, 2, true, true>(p, g, stream);
-        if (!p.fixup) {
-            const long quads = M * (n_total / 4);
-            const int threads = 256;
-            const long blocks = (quads + threads - 1) / threads;
-            dense_reduce_kernel<FAMILY_FP8><<<(unsigned)blocks, threads, 0, stream>>>(
+        if (reduce_grid) {
+            dense_reduce_kernel<FAMILY_FP8><<<reduce_grid, REDUCE_THREADS, 0, stream>>>(
                 p.partial, p.a_scale, p.wscale0, reinterpret_cast<uint16_t*>(p.out), p.out_stride,
                 (int)k_split, M, n_total);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -3461,36 +3575,25 @@ void routed_fused_forward_fp4(
     const int64_t K = 2 * x.size(1);
     const bool two = mode != 2;
     const int64_t E = words0.size(0);
-    TORCH_CHECK(N > 0 && N % (two ? fp4::HALF_ROWS : fp4::BN) == 0, "the ", (two ? "intermediate" : "down"),
+    check_wire(K, tile_words, slot_words, RATE_MAX);
+    TORCH_CHECK(N > 0 && N <= CLAIM_MAX && N % (two ? fp4::HALF_ROWS : fp4::BN) == 0, "the ", (two ? "intermediate" : "down"),
                 " rows must be a positive multiple of ", (two ? fp4::HALF_ROWS : fp4::BN));
-    fp4::check_projection(words0, codes0, init0, has_init0, plane0, lut0, ratio0, runs0, desc0, E, K, N, "projection 0");
+    fp4::check_projection(words0, codes0, init0, has_init0, plane0, lut0, ratio0, runs0, desc0, E, K, N, tile_words, "projection 0");
     if (two) {
-        fp4::check_projection(words1, codes1, init1, has_init1, plane1, lut1, ratio1, runs1, desc1, E, K, N,
-                              "projection 1");
+        fp4::check_projection(words1, codes1, init1, has_init1, plane1, lut1, ratio1, runs1, desc1, E, K, N, tile_words, "projection 1");
         TORCH_CHECK(words1.sizes() == words0.sizes() && plane1.sizes() == plane0.sizes(),
                     "gate and up must carry one word and plane layout");
     }
-    TORCH_CHECK(offsets.numel() == E + 1 && offsets.scalar_type() == torch::kInt32 && offsets.is_contiguous(),
-                "offsets must be int32 [E + 1]");
-    TORCH_CHECK(item_off.numel() == E + 1 && item_off.scalar_type() == torch::kInt32 && item_off.is_contiguous(),
-                "item_off must be int32 [E + 1]");
-    TORCH_CHECK(flat_sorted.scalar_type() == torch::kInt32 && flat_sorted.is_contiguous(), "flat_sorted must be int32");
-    TORCH_CHECK(rw_sorted.scalar_type() == torch::kFloat32 && rw_sorted.is_contiguous()
-                && rw_sorted.numel() == flat_sorted.numel(), "rw_sorted must be fp32 [P]");
-    TORCH_CHECK(counter.scalar_type() == torch::kInt32 && counter.numel() >= 1, "counter must be int32");
-    TORCH_CHECK(out.is_cuda() && out.scalar_type() == torch::kBFloat16 && out.is_contiguous(), "out must be contiguous bf16");
-    const int64_t P = flat_sorted.numel();
-    if (mode == 0) {
-        TORCH_CHECK(out.dim() == 2 && out.size(0) == P && out.size(1) == N, "mode 0 out must be [P, I]");
-    } else if (mode == 1) {
-        TORCH_CHECK(out.dim() == 3 && out.size(0) * out.size(1) == P && out.size(1) == top_k && out.size(2) == 2 * N,
-                    "mode 1 out must be [T, top_k, 2I]");
-    } else {
-        TORCH_CHECK(out.dim() == 2 && out.size(0) == P && out.size(1) == N, "mode 2 out must be [P, H]");
-    }
-    TORCH_CHECK(tile_words >= K * 16 * RATE_MIN && tile_words <= K * 16 * RATE_MAX && tile_words % 16 == 0,
-                "tile_words must be 16 * (sum of the column rates), rates ", RATE_MIN, "..", RATE_MAX);
-    TORCH_CHECK(grid >= 1, "grid must be positive");
+    const int64_t blocks = two ? N / fp4::HALF_ROWS : N / fp4::BN;
+    check_routing(mode, x, offsets, flat_sorted, rw_sorted, item_off, counter, out, E, N, top_k,
+                  a_row_mode, blocks, grid);
+    check_buffers(x.device(), {{"out", out}, {"counter", counter}},
+        {{"x", x}, {"sfa", sfa}, {"words0", words0}, {"words1", words1},
+         {"codes0", codes0}, {"codes1", codes1}, {"init0", init0}, {"init1", init1},
+         {"has_init0", has_init0}, {"has_init1", has_init1}, {"plane0", plane0}, {"plane1", plane1},
+         {"lut0", lut0}, {"lut1", lut1}, {"ratio0", ratio0}, {"ratio1", ratio1},
+         {"runs0", runs0}, {"runs1", runs1}, {"desc0", desc0}, {"desc1", desc1},
+         {"offsets", offsets}, {"flat_sorted", flat_sorted}, {"rw_sorted", rw_sorted}, {"item_off", item_off}});
     fp4::check_fp4_slot((int)mode, slot_words, x);
 
     fp4::Params p{};
@@ -3526,7 +3629,7 @@ void routed_fused_forward_fp4(
     p.rw_sorted = f32_ptr(rw_sorted);
     p.item_off = i32_ptr(item_off);
     p.counter = counter.data_ptr<int32_t>();
-    p.n_blocks = (int)(two ? N / fp4::HALF_ROWS : N / fp4::BN);
+    p.n_blocks = (int)blocks;
     p.top_k = (int)top_k;
     p.a_row_mode = (int)a_row_mode;
     p.mul_weight = mul_weight ? 1 : 0;
@@ -3562,17 +3665,12 @@ void dense_forward_fp4(
     // Rows need not fill the last 256-row block: the launch decodes the whole
     // block from the wire's padded tile and writes rows below N only.  A
     // multiple of 32 keeps the plane's 16-byte parts whole.
-    TORCH_CHECK(N > 0 && N % 32 == 0, "the role's rows must be a positive multiple of 32");
-    fp4::check_projection(words, codes, init, has_init, plane, lut, ratio, runs, dsc, 1, K, N, "the role");
-    TORCH_CHECK(words.size(1) >= (N + fp4::TILE_WROWS - 1) / fp4::TILE_WROWS * tile_words,
-                "the role's words must hold whole ", fp4::TILE_WROWS, "-row tiles: the last block reads its padding");
-    TORCH_CHECK(tile_words >= K * 16 * RATE_MIN && tile_words <= K * 16 * RATE_MAX && tile_words % 16 == 0,
-                "tile_words must be 16 * (sum of the column rates), rates ", RATE_MIN, "..", RATE_MAX);
-    TORCH_CHECK(counter.scalar_type() == torch::kInt32 && counter.numel() >= 1, "counter must be int32");
-    TORCH_CHECK(out.is_cuda() && out.dim() == 2 && out.scalar_type() == torch::kBFloat16
-                && out.size(0) == M && out.size(1) == N && out.stride(1) == 1 && out.stride(0) >= N
-                && (out.stride(0) % 2) == 0,
-                "out must be a bf16 [M, N] view with unit column stride and an even row stride");
+    check_wire(K, tile_words, slot_words, RATE_MAX);
+    TORCH_CHECK(N > 0 && N <= CLAIM_MAX && N % 32 == 0, "the role's rows must be a positive multiple of 32");
+    fp4::check_projection(words, codes, init, has_init, plane, lut, ratio, runs, dsc, 1, K, N, tile_words, "the role");
+    check_buffers(x.device(), {{"out", out}, {"counter", counter}, {"partial", partial}},
+                  {{"x", x}, {"sfa", sfa}, {"words", words}, {"codes", codes}, {"init", init}, {"has_init", has_init},
+                   {"plane", plane}, {"lut", lut}, {"ratio", ratio}, {"runs", runs}, {"desc", dsc}});
     const int nk = (int)(K / fp4::BK);
     // The producers write item i + 2's descriptor into item i's slot once
     // item i + 1's last chunk has waited EMPTY on the chunk two before it;
@@ -3581,13 +3679,8 @@ void dense_forward_fp4(
     // so every item keeps two chunks: floor(nk / S) >= 2.
     TORCH_CHECK(k_split >= 1 && k_split <= nk / 2, "k_split must be in [1, K / ", 2 * fp4::BK,
                 "]: every split item keeps two K chunks, so no descriptor slot is rewritten before it is read");
-    if (k_split > 1) {
-        TORCH_CHECK(partial.is_cuda() && partial.scalar_type() == torch::kFloat32 && partial.is_contiguous()
-                    && partial.numel() == k_split * M * N, "partial must be contiguous fp32 [S, M, N]");
-        TORCH_CHECK((out.stride(0) % 4) == 0,
-                    "a split-K launch needs out's row stride to be a multiple of 4 elements");
-    }
-    TORCH_CHECK(grid >= 1, "grid must be positive");
+    const int blocks = (int)ceil_blocks(N, fp4::BN);
+    const unsigned reduce_grid = check_dense_output(out, partial, counter, M, N, k_split, BM, blocks, grid, false);
     fp4::check_fp4_slot(2, slot_words, x);
 
     fp4::Params p{};
@@ -3610,7 +3703,7 @@ void dense_forward_fp4(
     p.N = (int)N;
     p.E = 1;
     p.counter = counter.data_ptr<int32_t>();
-    p.n_blocks = (int)((N + fp4::BN - 1) / fp4::BN);
+    p.n_blocks = blocks;
     p.top_k = 1;
     p.a_row_mode = 2;
     p.mul_weight = 0;
@@ -3627,12 +3720,11 @@ void dense_forward_fp4(
     const int g = (int)grid;
     if (k_split > 1) {
         fp4::launch<2, true, true>(p, g, stream);
-        const long quads = M * (N / 4);
-        const int threads = 256;
-        const long blocks = (quads + threads - 1) / threads;
-        fp4::dense_reduce_fp4_kernel<<<(unsigned)blocks, threads, 0, stream>>>(
-            p.partial, p.ratio0, reinterpret_cast<uint16_t*>(p.out), p.out_stride, (int)k_split, M, N);
-        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        if (reduce_grid) {
+            fp4::dense_reduce_fp4_kernel<<<reduce_grid, REDUCE_THREADS, 0, stream>>>(
+                p.partial, p.ratio0, reinterpret_cast<uint16_t*>(p.out), p.out_stride, (int)k_split, M, N);
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+        }
     } else {
         fp4::launch<2, true, false>(p, g, stream);
     }
@@ -3640,23 +3732,30 @@ void dense_forward_fp4(
 #endif  // TESSERA_ROUTED_FUSED_FP4
 
 
-void token_sum(torch::Tensor routed, torch::Tensor out, int64_t top_k) {
+void check_token_sum(const torch::Tensor& routed, const torch::Tensor& out, int64_t top_k) {
     TORCH_CHECK(routed.is_cuda() && routed.dim() == 2 && routed.scalar_type() == torch::kBFloat16
                 && routed.is_contiguous(), "routed must be contiguous bf16 [P, H]");
     TORCH_CHECK(out.is_cuda() && out.device() == routed.device()
                 && out.dim() == 2 && out.scalar_type() == torch::kBFloat16 && out.is_contiguous()
-                && out.size(1) == routed.size(1) && out.size(0) * top_k == routed.size(0),
+                && out.size(1) == routed.size(1) && top_k >= 0 && top_k <= CLAIM_MAX
+                && (top_k == 0 ? routed.size(0) == 0
+                               : routed.size(0) % top_k == 0 && routed.size(0) / top_k == out.size(0)),
                 "out must be contiguous bf16 [T, H] on routed's CUDA device with T * top_k == P");
     TORCH_CHECK(routed.size(1) % 8 == 0, "H must be a multiple of 8");
+    check_alignment(routed, 16, "routed");
+    check_alignment(out, 16, "out");
+    check_disjoint({"out", out}, {"routed", routed});
+}
+
+void token_sum(torch::Tensor routed, torch::Tensor out, int64_t top_k) {
+    check_token_sum(routed, out, top_k);
     const long tokens = out.size(0);
     const long width = out.size(1);
     const long vecs = tokens * (width / 8);
     if (vecs == 0) return;
     const c10::cuda::CUDAGuard guard(routed.device());
     auto stream = at::cuda::getCurrentCUDAStream();
-    const int threads = 256;
-    const long blocks = (vecs + threads - 1) / threads;
-    token_sum_kernel<<<(unsigned)blocks, threads, 0, stream>>>(
+    token_sum_kernel<<<vector_grid(vecs), REDUCE_THREADS, 0, stream>>>(
         reinterpret_cast<const uint16_t*>(routed.data_ptr()), reinterpret_cast<uint16_t*>(out.data_ptr()),
         tokens, (int)top_k, width);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -3665,30 +3764,20 @@ void token_sum(torch::Tensor routed, torch::Tensor out, int64_t top_k) {
 // token_sum with the MoE runner's shared-expert output added as the sum is
 // stored (token_sum_shared_kernel).  ``shared`` is bf16 [T, H] like ``out``.
 void token_sum_shared(torch::Tensor routed, torch::Tensor shared, torch::Tensor out, int64_t top_k) {
-    TORCH_CHECK(routed.is_cuda() && routed.dim() == 2 && routed.scalar_type() == torch::kBFloat16
-                && routed.is_contiguous(), "routed must be contiguous bf16 [P, H]");
-    TORCH_CHECK(out.is_cuda() && out.device() == routed.device()
-                && out.dim() == 2 && out.scalar_type() == torch::kBFloat16 && out.is_contiguous()
-                && out.size(1) == routed.size(1) && out.size(0) * top_k == routed.size(0),
-                "out must be contiguous bf16 [T, H] on routed's CUDA device with T * top_k == P");
-    TORCH_CHECK(routed.size(1) % 8 == 0, "H must be a multiple of 8");
+    check_token_sum(routed, out, top_k);
     TORCH_CHECK(shared.is_cuda() && shared.device() == routed.device() && shared.dim() == 2
                 && shared.scalar_type() == torch::kBFloat16 && shared.is_contiguous()
                 && shared.size(0) == out.size(0) && shared.size(1) == out.size(1)
                 && reinterpret_cast<uintptr_t>(shared.data_ptr()) % 16 == 0,
                 "shared must be 16-byte aligned contiguous bf16 [T, H] on routed's device");
-    TORCH_CHECK(reinterpret_cast<uintptr_t>(routed.data_ptr()) % 16 == 0
-                && reinterpret_cast<uintptr_t>(out.data_ptr()) % 16 == 0,
-                "routed and out must be 16-byte aligned");
+    check_disjoint({"out", out}, {"shared", shared});
     const long tokens = out.size(0);
     const long width = out.size(1);
     const long vecs = tokens * (width / 8);
     if (vecs == 0) return;
     const c10::cuda::CUDAGuard guard(routed.device());
     auto stream = at::cuda::getCurrentCUDAStream();
-    const int threads = 256;
-    const long blocks = (vecs + threads - 1) / threads;
-    token_sum_shared_kernel<<<(unsigned)blocks, threads, 0, stream>>>(
+    token_sum_shared_kernel<<<vector_grid(vecs), REDUCE_THREADS, 0, stream>>>(
         reinterpret_cast<const uint16_t*>(routed.data_ptr()),
         reinterpret_cast<const uint16_t*>(shared.data_ptr()),
         reinterpret_cast<uint16_t*>(out.data_ptr()), tokens, (int)top_k, width);
