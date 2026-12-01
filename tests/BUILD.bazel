@@ -9142,6 +9142,7 @@ ts_py_library(
         "test_graph_impact.py",
     ],
     data = [
+        "//:pyproject.toml",
         "//tools:ci/graph_impact.sha256",
     ],
     deps = [
@@ -14808,6 +14809,8 @@ ts_py_library(
         "//src/tessera:__init___cycle",
         "//src/tessera:_dev/__init__",
         "//src/tessera:bf16_route_cycle",
+        "//src/tessera:serving/endpoint_runtime",
+        "//src/tessera:serving/flags",
         "//tools:__init__",
         "//tools:check_wheel",
     ],
@@ -22170,6 +22173,8 @@ ts_py_library(
     deps = [
         "//src/tessera:__init___cycle",
         "//src/tessera:bf16_route_cycle",
+        "//src/tessera:serving/endpoint_runtime",
+        "//src/tessera:serving/flags",
     ],
 )
 
@@ -22316,6 +22321,8 @@ ts_py_library(
         "//src/tessera:__init___cycle",
         "//src/tessera:bf16_route_cycle",
         "//src/tessera:container",
+        "//src/tessera:serving/endpoint_runtime",
+        "//src/tessera:serving/flags",
     ],
 )
 
@@ -22479,6 +22486,7 @@ ts_py_library(
     deps = [
         "//src/tessera:__init___cycle",
         "//src/tessera:bf16_route_cycle",
+        "//src/tessera:serving/endpoint_runtime",
         "//src/tessera:serving/flags",
         "//src/tessera:serving/glm53_nope",
     ],
@@ -22755,6 +22763,7 @@ ts_py_library(
     deps = [
         "//src/tessera:__init___cycle",
         "//src/tessera:bf16_route_cycle",
+        "//src/tessera:serving/endpoint_runtime",
         "//src/tessera:serving/flags",
     ],
 )
@@ -22877,6 +22886,8 @@ ts_py_library(
         "//experiments:glm_packed_moe_control_cycle",
         "//src/tessera:__init___cycle",
         "//src/tessera:bf16_route_cycle",
+        "//src/tessera:serving/endpoint_runtime",
+        "//src/tessera:serving/flags",
     ],
 )
 
@@ -23170,6 +23181,8 @@ ts_py_library(
         "//src/tessera:__init___cycle",
         "//src/tessera:bf16_route_cycle",
         "//src/tessera:native_identity",
+        "//src/tessera:serving/endpoint_runtime",
+        "//src/tessera:serving/flags",
     ],
 )
 
@@ -23292,6 +23305,7 @@ ts_py_library(
     deps = [
         "//src/tessera:__init___cycle",
         "//src/tessera:bf16_route_cycle",
+        "//src/tessera:serving/endpoint_runtime",
         "//src/tessera:serving/flags",
     ],
 )
@@ -28219,6 +28233,8 @@ ts_py_library(
     deps = [
         "//src/tessera:__init___cycle",
         "//src/tessera:bf16_route_cycle",
+        "//src/tessera:serving/endpoint_runtime",
+        "//src/tessera:serving/flags",
     ],
 )
 

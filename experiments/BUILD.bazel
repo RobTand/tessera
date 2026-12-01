@@ -1257,6 +1257,8 @@ ts_py_library(
         "//src/tessera:bf16_route_cycle",
         "//src/tessera:container",
         "//src/tessera:fused",
+        "//src/tessera:serving/endpoint_runtime",
+        "//src/tessera:serving/flags",
         "//tools:__init__",
         "//tools:tessera_construction_census_cycle",
         ":glm_native_construction",

@@ -7,7 +7,10 @@ evidence keep only what the code does:
 - **Imports** are import statements anywhere in a file (inside functions too),
   ``pytest_plugins`` entries, literal ``import_module``/``__import__``/
   ``run_module`` names, and imports inside embedded Python snippets
-  (``python -c``, a script a test writes).
+  (``python -c``, a script a test writes). A package's function-level imports
+  are edges of the modules that hold the package (``import a``, ``from a
+  import f``), not of its submodules: importing a.b runs a's body, never a's
+  functions.
 - **Paths** are values ``tessera._dev.source_dependencies`` resolves exactly
   (``Path(__file__).parents[1] / "tools" / "x.py"``, string constants, names
   bound to either) in call arguments, plus string constants that spell a
@@ -133,21 +136,36 @@ def parse_snippets(text):
     return found
 
 
+def import_names(node, path):
+    """The names one import statement imports: `from a import b` imports a.b,
+    which is module a.b or attribute b of a."""
+    if isinstance(node, ast.Import):
+        return {alias.name for alias in node.names}
+    prefix = node.module or ''
+    if node.level:
+        package = list(PurePosixPath(path.removeprefix('src/')).parent.parts)
+        package = package[:len(package) - node.level + 1]
+        prefix = '.'.join([*package, *([prefix] if prefix else [])])
+    return {f'{prefix}.{alias.name}' if prefix else alias.name for alias in node.names}
+
+
+def deferred_imports(tree, path):
+    """Names a module imports only inside functions: they run when a function
+    is called, not when the module is imported."""
+    nested = {id(node) for function in walk(tree) if isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef))
+              for node in ast.walk(function)}
+    imports = [node for node in walk(tree) if isinstance(node, (ast.Import, ast.ImportFrom))]
+    inside, outside = (set().union(set(), *(import_names(node, path) for node in imports if (id(node) in nested) == want))
+                       for want in (True, False))
+    return inside - outside
+
+
 def statement_imports(tree, path):
     """Every module an import statement or pytest_plugins entry names."""
     names = set()
     for node in walk(tree):
-        if isinstance(node, ast.Import):
-            names.update(alias.name for alias in node.names)
-        elif isinstance(node, ast.ImportFrom):
-            prefix = node.module or ''
-            if node.level:
-                package = list(PurePosixPath(path.removeprefix('src/')).parent.parts)
-                package = package[:len(package) - node.level + 1]
-                prefix = '.'.join([*package, *([prefix] if prefix else [])])
-            if prefix:
-                names.add(prefix)
-            names.update(f'{prefix}.{alias.name}' if prefix else alias.name for alias in node.names)
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            names |= import_names(node, path)
         elif isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id == 'pytest_plugins'
                                                   for target in node.targets):
             names.update(value.value for value in ast.walk(node.value)
@@ -225,6 +243,7 @@ class Facts:
     patterns: set = field(default_factory=set)     # repository files a built path may name
     bases: set = field(default_factory=set)        # repository directories paths are built on
     weak: set = field(default_factory=set)         # files a name-only pattern may read: data, never imports
+    deferred: set = field(default_factory=set)     # a package's names imported only inside its functions
     launches: bool = False
 
 
@@ -291,6 +310,8 @@ class Evidence:
         for each in trees:
             facts.names |= statement_imports(each, path) | named_imports(each)
         facts.names |= self.tabled_imports(tree, path)
+        if PurePosixPath(path).name == '__init__.py':
+            facts.deferred = deferred_imports(tree, path)
         absolute = self.root / path
         scanner = sd._Scanner(absolute)
         scanner.visit(tree)
@@ -538,18 +559,28 @@ class Evidence:
                 found |= {module for module in self.aliases.get(value, ()) if module.startswith('src/')}
         return found
 
-    def imported(self, name):
+    def imported(self, name, seen=frozenset()):
+        """The modules importing `name` runs: each package on its path and the
+        module itself. Its importer holds the last of these, and when that is a
+        package (`import a`, `from a import f`) it may call the package's
+        functions, so it needs what they import. A submodule's importer does
+        not: importing a.b runs a's module body, never a's functions."""
         parts = name.split('.')
-        found = set()
+        found, held = set(), set()
         for end in range(1, len(parts) + 1):
-            found.update(self.aliases.get('.'.join(parts[:end]), ()))
+            modules = self.aliases.get('.'.join(parts[:end]), set())
+            found |= modules
+            held = modules or held
+        for package in held - seen:
+            for deferred in self.facts[package].deferred:
+                found |= self.imported(deferred, seen | held)
         return found
 
     def edges(self, path):
         """Modules `path` needs as libraries: what it imports, and for a test
         module the modules it names by path (it runs or loads them)."""
         facts = self.facts[path]
-        modules = set().union(*(self.imported(name) for name in facts.names)) if facts.names else set()
+        modules = set().union(set(), *(self.imported(name) for name in facts.names - facts.deferred))
         modules |= self.package_imports.get(path, set())
         if is_test_side(path):
             modules |= {file for file in facts.paths if is_module(file)}
