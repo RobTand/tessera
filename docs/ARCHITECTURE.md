@@ -604,6 +604,9 @@ Same-sign controls and dumped table words require exact results on both targets.
 The coordinator schedules live checks on both targets with `tests/csrc/check_rdna_regdirect_bf16.py`.
 Its `--compile-only` mode checks the ISA and register spills.
 The kernel decodes each weight fragment into registers and reuses it across the activation tiles.
+At rate four, three DPP shifts assemble the history for eight columns. Byte permutes select each column's state.
+The compute loop loads the next rate-four group before it consumes the current group.
+Only the 16-row compute tile on `gfx1201` uses non-temporal rate-four word loads.
 The K loop has no workgroup barrier or LDS weight panel.
 LDS holds only the physical tables. At L=14, one table needs 32,768 bytes and two need 65,536 bytes.
 At L=12, one table needs 8,192 bytes.

@@ -79,8 +79,11 @@ __device__ __forceinline__ Bf16Fragment operand(Half half, int lane) {
     return __builtin_bit_cast(Bf16Fragment, result);
 }
 
-template<int R>
+template<int R, bool Stream>
 __device__ __forceinline__ uint64_t wire_bits(const uint32_t* words, int wave) {
+#if defined(TESSERA_RDNA_GFX12)
+    if constexpr (R == 4 && Stream) return __builtin_nontemporal_load(words);
+#endif
     unsigned offset = (wave * (8 * R)) & 31;
     uint64_t bits = words[0] >> offset;
     if (offset + 8 * R > 32) bits |= uint64_t(words[32]) << (32 - offset);
@@ -88,18 +91,39 @@ __device__ __forceinline__ uint64_t wire_bits(const uint32_t* words, int wave) {
     return bits;
 }
 
+template<int Past>
+__device__ __forceinline__ unsigned previous(unsigned x) {
+    // DPP row_shr zeroes the first Past lanes of each 16-lane row.
+    return __builtin_amdgcn_mov_dpp(x, 0x110 + Past, 15, 15, true);
+}
+
 template<int R>
 __device__ __forceinline__ Half decode8(uint64_t bits, Half history, const uint16_t* table, int lane, int window) {
     unsigned u = lane & 15;
     Half values;
     unsigned mask = (1u << window) - 1, shift = ((u + 1) * R) & 31;
+    uint32_t pairs[2], older[2];
+    if constexpr (R == 4) {
+        // Each byte holds two rows of one column. Three DPPs serve all eight columns.
+        uint32_t cur = bits, prev = previous<1>(cur), mask = 0x0f0f0f0f;
+        pairs[0] = (cur & mask) | ((prev & mask) << 4);
+        pairs[1] = ((cur >> 4) & mask) | (prev & ~mask);
+        older[0] = previous<2>(pairs[0]);
+        older[1] = previous<2>(pairs[1]);
+    }
     #pragma unroll
     for (int j = 0; j < 8; ++j) {
-        unsigned state = (bits >> (j * R)) & ((1u << R) - 1);
-        #pragma unroll
-        for (int t = 1; t * R < 14; t *= 2) {
-            unsigned prev = halfwave16_shfl_up(state, t);
-            if (u >= unsigned(t)) state |= prev << (t * R);
+        unsigned state;
+        if constexpr (R == 4) {
+            unsigned byte = j / 2;
+            state = __builtin_amdgcn_perm(older[j % 2], pairs[j % 2], 0x0400 + 0x0101 * byte);
+        } else {
+            state = (bits >> (j * R)) & ((1u << R) - 1);
+            #pragma unroll
+            for (int t = 1; t * R < 14; t *= 2) {
+                unsigned prev = halfwave16_shfl_up(state, t);
+                if (u >= unsigned(t)) state |= prev << (t * R);
+            }
         }
         values[j] = table[(state | (unsigned(history[j]) << shift)) & mask];
     }
@@ -193,7 +217,7 @@ __global__ __launch_bounds__(128) void kernel(Params p, unsigned items) {
                     g.col = int64_t(p.kperm[int64_t(e) * p.groups + step]) * 16;
                     #pragma unroll
                     for (int proj = 0; proj < P; ++proj) {
-                        g.bits[proj] = wire_bits<R>(
+                        g.bits[proj] = wire_bits<R, MT == 1 && !Dump>(
                             first + proj * stride + int64_t(step - s) * (32 * R), wave);
                         auto seed = seeds + (int64_t(proj) * p.groups + step) * 64 + (lane >> 4) * 8;
                         if (((lane & 15) + 1) * R < p.window)
@@ -230,7 +254,18 @@ __global__ __launch_bounds__(128) void kernel(Params p, unsigned items) {
                         }
                     }
                 };
-                for (int step = s; step < stop; ++step) consume(load(step));
+                if constexpr (R == 4 && !Dump) {
+                    auto current = load(s);
+                    for (int step = s + 1; step < stop; ++step) {
+                        auto next = load(step);
+                        __builtin_amdgcn_sched_barrier(0);
+                        consume(current);
+                        current = next;
+                    }
+                    consume(current);
+                } else {
+                    for (int step = s; step < stop; ++step) consume(load(step));
+                }
             };
             #define RDNA_RATE(R) case R: run(std::integral_constant<int, R>{}); break
             switch (r) {
