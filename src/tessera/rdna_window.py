@@ -51,6 +51,11 @@ class Window:
     family: int
     _native: object
 
+    @property
+    def table(self):
+        """The resident composed table. Pass it to prepare_window to share it."""
+        return self._native.table
+
 
 def prepare_window(unit, *, table=None, tile_seeds=None):
     """Prepare one WindowGemvUnit or WindowLutUnit. Tile seeds use int32 [tiles,K] in original K order.
@@ -104,23 +109,10 @@ def resident_bytes(family, rows, rates, window_bits, *, has_init=False, tile_see
 
 
 def prepared_bytes(*windows):
-    """Count the distinct byte ranges read by prepared weights.
+    """Count each backing allocation held by these prepared weights once."""
+    from .serving.residency import resident_storage_bytes
 
-    Each tile has 16 * sum(rates) body dwords. Optional seeds add K dwords per tile.
-    Each original group of 16 columns has 33 descriptor dwords. Count tables, scales, LUTs and initial states once.
-    """
-    ranges = {}
-    for window in windows:
-        for t in window._native.tensors():
-            start = t.data_ptr()
-            ranges.setdefault(t.device, []).append((start, start + t.numel() * t.element_size()))
-    total = 0
-    for spans in ranges.values():
-        end = 0
-        for lo, hi in sorted(spans):
-            total += max(0, hi - max(lo, end))
-            end = max(end, hi)
-    return total
+    return resident_storage_bytes(("RDNA weight", t) for w in windows for t in w._native.tensors())
 
 
 @dataclass(frozen=True)

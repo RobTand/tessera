@@ -11,7 +11,8 @@ A group of 16 original K columns uses 33 int32 descriptor words.
 Without tile seeds, the reader takes history from the preceding word or the initial state.
 An optional seed plane replaces initial states and adds one dword per column per tile.
 For uniform R, this adds 1/(16R) of the body bytes.
-`resident_bytes` prices a unit before allocation. `prepared_bytes` counts the distinct tensor byte ranges after preparation.
+`resident_bytes` prices a unit before allocation. Preparation copies input views with excess backing storage.
+`prepared_bytes` counts each backing allocation once. Pass `gate.table` when the up projection uses the same composed table.
 
 Four wave32 waves compute 16 tokens by 64 output rows in K steps of 16. At most eight tokens select the scalar kernel.
 The L14 BF16 gate/up kernel shares one table or loads distinct tables in two sweeps.

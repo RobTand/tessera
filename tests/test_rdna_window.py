@@ -111,6 +111,18 @@ def test_public_operations_on_rdna(family):
     assert w.prepared_bytes(window) == w.resident_bytes(family, n, rates, bits, has_init=True)
     assert w.prepared_bytes(seeded) == w.resident_bytes(family, n, rates, bits, tile_seeds=True)
     assert w.prepared_bytes(window, seeded) == w.prepared_bytes(window) + 4 * k + (k // 16) * 33 * 4
+    # Compact intake can return a contiguous slice of a larger scratch allocation.
+    original = rep.words
+    scratch = original.new_empty(original.numel() + k)
+    rep.words = scratch[k:].copy_(original)
+    cut = w.prepare_window(unit, table=table)
+    rep.words = original
+    backing = {t.untyped_storage().data_ptr(): t.untyped_storage().nbytes() for t in cut._native.tensors()}
+    assert sum(backing.values()) == w.resident_bytes(family, n, rates, bits, has_init=True)
+    larger_table = torch.cat((table, table[:16]))
+    compact = w.prepare_window(unit, table=larger_table[:table.numel()])
+    assert compact.table.untyped_storage().nbytes() == table.nbytes
+    assert w.prepare_window(unit, table=compact.table).table.data_ptr() == compact.table.data_ptr()
     for m in (*range(10), 17, 33):
         rows = torch.arange(m)[:, None]
         a = (rows + col) % 4

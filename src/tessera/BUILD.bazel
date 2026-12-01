@@ -660,6 +660,7 @@ ts_py_library(
         ":bf16_route_cycle",
         ":jit_build_lock",
         ":load_built",
+        ":serving/residency",
     ],
 )
 

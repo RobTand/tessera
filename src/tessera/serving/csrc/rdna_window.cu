@@ -354,6 +354,9 @@ void plane(const Tensor& t, const Tensor& ref, at::ScalarType dtype, int64_t siz
 template<class T> const T* data(const Tensor& t) { return static_cast<const T*>(t.const_data_ptr()); }
 template<class T> const T* data(const Maybe& t) { return t ? data<T>(*t) : nullptr; }
 
+Tensor compact_storage(const Tensor& t) { return t.storage().nbytes() == t.nbytes() ? t : t.clone(); }
+Maybe compact_storage(const Maybe& t) { return t ? Maybe(compact_storage(*t)) : std::nullopt; }
+
 struct Prepared {
     Tensor words, groups, table, scale;
     Maybe lut, init, seeds;
@@ -404,7 +407,8 @@ Prepared prepare(Tensor words, const Tensor& perm, const Tensor& runs, Tensor ta
     }
     static_assert(sizeof(Group) == 33 * sizeof(int) && sizeof(Run) == 4 * sizeof(int));
     auto groups = at::from_blob(meta.groups.data(), {cols / 16, 33}, at::TensorOptions().dtype(at::kInt)).to(words.device());
-    return {words, groups, table, scale, lut, init, seeds, n, k, bits, meta.tile_words, meta.max_rate, global};
+    return {compact_storage(words), groups, compact_storage(table), compact_storage(scale), compact_storage(lut),
+            compact_storage(init), compact_storage(seeds), n, k, bits, meta.tile_words, meta.max_rate, global};
 }
 
 Tensor project(const Tensor& x, const std::vector<Prepared*>& gate, const std::vector<Prepared*>& up,
@@ -486,7 +490,8 @@ Tensor sum(const Tensor& routed, int top_k, Maybe shared) {
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-    pybind11::class_<Prepared>(m, "Prepared", pybind11::module_local()).def("tensors", &Prepared::tensors);
+    pybind11::class_<Prepared>(m, "Prepared", pybind11::module_local())
+        .def("tensors", &Prepared::tensors).def_readonly("table", &Prepared::table);
     m.def("prepare", &prepare);
     m.def("project", &project);
     m.def("token_sum", &sum);
