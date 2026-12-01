@@ -93,6 +93,17 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "csrc/rdna_window_isa",
+    srcs = [
+        "csrc/rdna_window_isa.py",
+    ],
+    data = [
+        "//src/tessera:serving/csrc/rdna_window_reader.cuh",
+        "csrc/test_rdna_window.hip",
+    ],
+)
+
+ts_py_library(
     name = "data/legacy/generate_legacy_blobs",
     srcs = [
         "data/legacy/generate_legacy_blobs.py",
@@ -130,6 +141,11 @@ ts_py_library(
         "//src/tessera:export_serving",
         "//src/tessera:source_profiles",
     ],
+)
+
+filegroup(
+    name = "files/csrc",
+    srcs = glob(["csrc/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", ".pytest_cache/**", "**/__pycache__/**", "**/*.pyc"]),
 )
 
 filegroup(
@@ -1735,6 +1751,7 @@ ts_py_library(
         "test_box_artifacts.py",
     ],
     data = [
+        ":files/csrc",
         ":files/data",
         ":files/fixtures",
         "_endpoint_fixture.py",
@@ -1745,7 +1762,6 @@ ts_py_library(
         "cached_producer_support.py",
         "child_env.py",
         "conftest.py",
-        "csrc/test_rdna_primitives.hip",
         "declared_inputs_support.py",
         "export_serving_support.py",
         "fused_bound.py",
@@ -2104,6 +2120,7 @@ ts_py_library(
         "test_r768_tp2_census.py",
         "test_rate_menu.py",
         "test_rdna_quant_contract.py",
+        "test_rdna_window.py",
         "test_recipe_table.py",
         "test_refit_trailing.py",
         "test_refit_trailing_bytes.py",
@@ -9492,6 +9509,7 @@ ts_py_library(
         "//src/tessera:projection.py",
         "//src/tessera:provenance.py",
         "//src/tessera:rdna_quant.py",
+        "//src/tessera:rdna_window.py",
         "//src/tessera:regdirect_op.py",
         "//src/tessera:regdirect_routed.py",
         "//src/tessera:residency_plan.py",
@@ -9948,6 +9966,7 @@ ts_py_library(
         "test_r768_tp2_census.py",
         "test_rate_menu.py",
         "test_rdna_quant_contract.py",
+        "test_rdna_window.py",
         "test_recipe_table.py",
         "test_refit_trailing.py",
         "test_refit_trailing_bytes.py",
@@ -15988,6 +16007,55 @@ ts_py_library(
         "//experiments:routed_pair_oracle",
         "//src/tessera:__init___cycle",
         "//src/tessera:rdna_quant",
+    ],
+)
+
+ts_py_test(
+    name = "test_rdna_window",
+    path = "tests/test_rdna_window.py",
+    library = ":test_rdna_window_lib",
+    data = [
+        "//src/tessera:files/serving/csrc",
+    ],
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_rdna_window.bytes",
+    path = "tests/test_rdna_window.py",
+    library = ":test_rdna_window_lib",
+    data = [
+        "//src/tessera:files/serving/csrc",
+    ],
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_rdna_window_lib",
+    srcs = [
+        "test_rdna_window.py",
+    ],
+    data = [
+        "//src/tessera:files/serving/csrc",
+        "csrc/rdna_window_prepare.cpp",
+        "csrc/test_rdna_window.hip",
+    ],
+    deps = [
+        "//src/tessera:__init___cycle",
+        "//src/tessera:bf16_route_cycle",
+        "//src/tessera:cached_unit_cycle",
+        "//src/tessera:decode",
+        "//src/tessera:errors",
+        "//src/tessera:rdna_window",
+        ":window_pack_reference",
     ],
 )
 
