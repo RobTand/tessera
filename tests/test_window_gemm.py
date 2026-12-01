@@ -130,7 +130,7 @@ def test_fallback_launch(m, blocks, expected, grid):
 @cuda
 @pytest.mark.parametrize("rows,cols", [(12288, 4096), (4096, 16384), (2048, 4096), (517, 67)])
 @pytest.mark.parametrize("family", ["value", "e4m3"])
-@pytest.mark.parametrize("m", [1, 8])
+@pytest.mark.parametrize("m", [1, 8, 16])
 def test_fallback_bitwise_parity(rows, cols, family, m):
     tail = rows == 517
     rates = _mixed_rates(cols) if tail else (4,) * cols

@@ -6356,10 +6356,9 @@ word-stage slot the device's shared memory holds); a refusal names its reason
 (`lane_reason`, logged), `TESSERA_DENSE_FUSED=0` keeps the Triton lane for
 every module, and a build failure of the library after admission is the
 published `when_unavailable` substitution. For 1 to 16 input rows, the
-Triton dense fallback uses BM 16 and caps BN at 32. Larger batches use
-the prepared BM and BN. Both schedules use the prepared BK.
-The module answers its own
-`launch_pair` (`(tessera::fused_window_dense, native_fused_window_dense)` or
+Triton dense fallback uses BM 16 and caps BN at 32; larger batches use the
+prepared BM and BN, and both schedules keep the prepared BK. The module
+answers its own `launch_pair` (`(tessera::fused_window_dense, native_fused_window_dense)` or
 `native_fused_window_dense_bf16`), which `fp8_route.apply` / `bf16_route.apply` stamp, and both
 routes publish it beside the Triton pair as `DENSE_LAUNCHES`; the compile
 identity (#91) names whichever op the module runs. The pair sits on the

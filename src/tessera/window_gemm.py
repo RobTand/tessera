@@ -165,8 +165,10 @@ def _window_gemm_kernel(
 
 @dataclasses.dataclass(frozen=True)
 class PreparedWindowGemm:
-    """The frozen bundle: constants, geometry, launch shape.  ``__call__``
-    is the hot path and performs no tensor-content validation."""
+    """The frozen bundle: constants, geometry, default launch shape.  For
+    ``1 <= M <= MIN_BLOCK`` (16), ``__call__`` overrides the stored blocks to
+    ``BM=MIN_BLOCK`` and ``BN=min(block_n, 32)`` while keeping ``block_k``.
+    ``__call__`` is the hot path and performs no tensor-content validation."""
 
     words: torch.Tensor
     table: torch.Tensor
