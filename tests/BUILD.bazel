@@ -1951,6 +1951,7 @@ ts_py_library(
         "test_export_progress_contract.py",
         "test_export_routed_resident_pricing.py",
         "test_export_serving.py",
+        "test_export_serving_glm_head.py",
         "test_f16_prefetch_probe.py",
         "test_f16_prefetch_sass.py",
         "test_footprint.py",
@@ -6266,6 +6267,50 @@ ts_py_test(
     timeout = "eternal",
 )
 
+ts_py_test(
+    name = "test_export_serving_glm_head",
+    path = "tests/test_export_serving_glm_head.py",
+    library = ":test_export_serving_glm_head_lib",
+    deps = [
+        "//src/tessera:identity",
+    ],
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_export_serving_glm_head.bytes",
+    path = "tests/test_export_serving_glm_head.py",
+    library = ":test_export_serving_glm_head_lib",
+    deps = [
+        "//src/tessera:identity",
+    ],
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_export_serving_glm_head_lib",
+    srcs = [
+        "test_export_serving_glm_head.py",
+    ],
+    deps = [
+        "//src/tessera:__init___cycle",
+        "//src/tessera:bf16_route_cycle",
+        "//src/tessera:export_serving",
+        "//src/tessera:fused",
+        "//src/tessera:serving/head_route",
+        "//src/tessera:serving_parts",
+        ":export_serving_support",
+    ],
+)
+
 ts_py_library(
     name = "test_export_serving_lib",
     srcs = [
@@ -9853,6 +9898,7 @@ ts_py_library(
         "test_export_progress_contract.py",
         "test_export_routed_resident_pricing.py",
         "test_export_serving.py",
+        "test_export_serving_glm_head.py",
         "test_f16_prefetch_probe.py",
         "test_f16_prefetch_sass.py",
         "test_footprint.py",
