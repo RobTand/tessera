@@ -806,6 +806,7 @@ def test_gate_builds_each_impacted_rule_in_one_bazel_command(monkeypatch, tmp_pa
     assert len(calls) == 1, 'expected one Bazel invocation'
     verb, patterns, args = calls[0]
     assert (verb, patterns) == (('test', [rule, test]) if selected else ('build', [rule]))
+    assert ('--test_tag_filters=-manual' in args) is selected
     assert ('--build_tests_only=false' in args) is selected
     assert result['failed'] == []
     assert result['verdict'] == ('pass' if selected else 'skipped')

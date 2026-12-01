@@ -389,7 +389,7 @@ class Workspace:
         if pattern_file is None:
             patterns.write_text('\n'.join(targets) + '\n')
         if build_targets:
-            extra = (*extra, '--build_tests_only=false')
+            extra = (*extra, '--build_tests_only=false', '--test_tag_filters=-manual')
         bep = Path(tempfile.gettempdir(), f'{log_name}-bep.json')
         bep.unlink(missing_ok=True)
         self.last_test_exit = self.run(self.bazel, 'test', f'--config={config}', '--config=ci',

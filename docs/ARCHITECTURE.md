@@ -10383,8 +10383,8 @@ verdict; assertions and hard TIMEOUTs fail without a rerun.
 
 After the final checkout, four input checks run alongside Bazel and print in
 command order. The PR gate also compares graph impact against a Git archive of
-the base. One Bazel test invocation builds the impacted rules and runs the
-selected tests. The gate requires both passing test summaries and a zero Bazel
+the base. One Bazel test invocation builds the impacted rules.
+It excludes manual tests from execution, including explicitly named targets. The gate requires both passing test summaries and a zero Bazel
 exit. A build-only selection uses `bazel build`. The controller waits three
 seconds between the first five polls and five seconds thereafter.
 
