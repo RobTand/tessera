@@ -329,3 +329,14 @@ def test_invalid_fragment_index(rd, plane, slot, value):
     getattr(wire, plane)[slot] = value
     with pytest.raises(GrammarError, match=plane):
         rd._wire(wire)
+
+
+@pytest.mark.parametrize("bad", [-1, 2])
+def test_route_expert_id_bounds(rd, bad):
+    torch = pytest.importorskip("torch")
+    ids = torch.tensor([[0, 1]])
+    weights = torch.ones_like(ids, dtype=torch.float)
+    assert rd.route(ids, weights, 2).offsets.tolist() == [0, 1, 2]
+    ids[0, 1] = bad
+    with pytest.raises(GrammarError, match="expert_ids"):
+        rd.route(ids, weights, 2)

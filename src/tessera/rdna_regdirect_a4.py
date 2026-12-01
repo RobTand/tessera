@@ -74,6 +74,8 @@ def route(expert_ids, routing_weights, experts):
 
     if _integer(experts, "experts") < 1 or expert_ids.ndim != 2 or expert_ids.size(1) < 1:
         raise GrammarError("route requires positive experts and [tokens, top_k] expert IDs")
+    if ((expert_ids < 0) | (expert_ids >= experts)).any():
+        raise GrammarError("expert_ids must be in [0, experts)")
     if not routing_weights.is_floating_point():
         raise GrammarError("routing weights must be floating point")
     return sort_routes(expert_ids, routing_weights, experts)
