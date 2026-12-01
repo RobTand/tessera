@@ -139,19 +139,12 @@ LIBRARIES = {
     "e4m3": (MODULE_NAME_E4M3, "e4m3", False),
     "e4m3mma": (MODULE_NAME_E4M3MMA, "e4m3", True),
 }
-#: Which tensor-core instruction the E4M3 family's fused launches (routed and
-#: dense) take in this process: ``e4m3`` (the default) runs
-#: ``mma.sync.m16n8k32.e4m3`` on the bytes (``tessera_routed_fused_mma_e4m3``),
-#: ``f16`` widens each E4M3 byte to f16 for ``mma.sync.m16n8k16``
-#: (``tessera_routed_fused_e4m3``).  The two compute the same exact products
-#: and differ only in fp32 summation order, and the E4M3 instruction does twice
-#: the work per instruction on half the shared-memory bytes, so it is the
-#: default; ``f16`` stays selectable for A/Bs.  Read when an adapter or role is
-#: prepared; the prepared object carries its library and stamps that library's
-#: decoder.
+#: Automatic selection uses native E4M3 MMA from sm_89 and FP16 MMA on Ampere.
+#: Offline plans default to native E4M3 MMA. Select f16 to price the widened tables.
 ENV_E4M3_MMA = "TESSERA_FUSED_E4M3_MMA"
-E4M3_MMA_CHOICES = ("auto", "f16", "e4m3", "e4m3mma")
-E4M3_MMA_DEFAULT = "e4m3"
+E4M3_MMA_CHOICES = ("auto", "f16", "e4m3")
+E4M3_MMA_DEFAULT = "auto"
+E4M3_MMA_MIN_SM = 89
 # Build-scoped experiment, frozen before the first extension load. Off/on arms
 # require distinct processes and build directories, never a cached-module retarget.
 ENV_MMA8_GATE_UP_B_PREFETCH = "TESSERA_ROUTED_FUSED_MMA8_GATE_UP_B_PREFETCH"
@@ -316,22 +309,28 @@ def smem_bytes(mode: int, slot_words: int, *, mma8: bool = False) -> int:
     return _smem_bytes_at_stages(mode, slot_words, word_stages(mode, slot_words, mma8=mma8), mma8=mma8)
 
 
-def library_for(family: str) -> str:
-    """Select native E4M3 MMA on sm_89 and later, or widen to FP16."""
+def library_for(family: str, token: str | None = None) -> str:
+    """Select the library for a target. Offline plans have no device token."""
     if family != "e4m3":
         return family
-    choice = os.environ.get(ENV_E4M3_MMA, "auto")
+    choice = os.environ.get(ENV_E4M3_MMA, E4M3_MMA_DEFAULT)
     if choice not in E4M3_MMA_CHOICES:
         raise GrammarError(f"{ENV_E4M3_MMA}={choice!r}; one of {E4M3_MMA_CHOICES}")
     if choice == "f16":
         return "e4m3"
-    if torch.cuda.is_available():
-        major, minor = torch.cuda.get_device_capability()
-        if (major, minor) < (8, 9):
-            if choice != "auto":
-                raise ValueError(f"{ENV_E4M3_MMA}={choice} requires sm_89 or later, got sm_{major}{minor}")
-            return "e4m3"
+    if token and token.startswith("sm_") and int(token[3:]) < E4M3_MMA_MIN_SM:
+        if choice != "auto":
+            raise ValueError(f"{ENV_E4M3_MMA}={choice} requires sm_{E4M3_MMA_MIN_SM} or later, got {token}")
+        return "e4m3"
     return "e4m3mma"
+
+
+def library_for_device(family: str, device: torch.device) -> str:
+    from .serving.backend import probed_platform_token
+
+    if family == "e4m3" and device.type == "cuda":
+        return library_for(family, token=probed_platform_token(device, torch))
+    return library_for(family)
 
 
 def library_mma8(library: str) -> bool:
@@ -536,10 +535,10 @@ def _cflags(token: str, fp8: bool, mma8: bool = False, fp4: bool = False) -> lis
 
     if token.startswith("sm_"):
         arch = int(token[3:])
-        if fp4 and arch < 100:
-            raise ValueError(f"E2M1 requires sm_100 or later, got {token}")
-        if mma8 and arch < 89:
-            raise ValueError(f"E4M3 MMA requires sm_89 or later, got {token}")
+        if fp4 and arch not in (120, 121):
+            raise ValueError(f"E2M1 block-scaled mma.sync requires sm_120a or sm_121a, got {token}")
+        if mma8 and arch < E4M3_MMA_MIN_SM:
+            raise ValueError(f"E4M3 MMA requires sm_{E4M3_MMA_MIN_SM} or later, got {token}")
     return ["-O3", "-lineinfo", "-std=c++17",
             f"-DTESSERA_ROUTED_FUSED_FP8={1 if fp8 else 0}",
             f"-DTESSERA_ROUTED_FUSED_MMA8={1 if mma8 else 0}",
@@ -961,11 +960,8 @@ def fused_routed_window_supported(gate, up, down) -> "str | None":
             if fam != "e4m3":
                 return (f"{name} is piece_major; the lane reads piece-major only for the "
                         f"E4M3 family, not {fam!r}")
-            # The piece-major reader is instantiated only in the MMA E4M3
-            # library.  An explicit TESSERA_FUSED_E4M3_MMA=f16 selects the
-            # f16-byte reader, which reads legacy words only: refuse here, before
-            # the device query or any smem/extension build below.
-            lib = library_for(fam)
+            # The FP16 library reads legacy words only, including on Ampere.
+            lib = library_for_device(fam, b.device)
             if not library_mma8(lib):
                 return (f"{name} is piece_major, which the lane reads only on the MMA E4M3 "
                         f"reader ({ENV_E4M3_MMA}={os.environ.get(ENV_E4M3_MMA, E4M3_MMA_DEFAULT)!r} "
@@ -997,7 +993,7 @@ def fused_routed_window_supported(gate, up, down) -> "str | None":
                 "the gate/up launch reads one tile stride for both")
     # The word-stage slot each launch needs, against the device's shared memory.
     try:
-        library = library_for(fam)
+        library = library_for_device(fam, down.device)
     except GrammarError as exc:
         return str(exc)
     for mode, bs in ((0, (gate, up)), (2, (down,))):
@@ -1378,7 +1374,7 @@ class FusedRoutedWindowMoE:
             raise GrammarError(f"activation {activation!r} is not served; the class dispatcher computes silu")
         if any(b.experts != down.experts for b in (gate, up)):
             raise GrammarError("gate/up/down expert counts disagree")
-        library = library_for(down.family)
+        library = library_for_device(down.family, down.device)
         views = []
         for desc in descriptors:
             start, end = desc["start"], desc["end"]
@@ -1642,7 +1638,7 @@ def fused_dense_window_supported(bundle) -> "str | None":
     if int(bundle.tile_words) != pair_tile_words(pair):
         return f"tile_words {bundle.tile_words} is not {pair_tile_words(pair)} (from the run table)"
     try:
-        library = library_for(fam)
+        library = library_for_device(fam, bundle.device)
     except GrammarError as exc:
         return str(exc)
     why = smem_reason(2, slot_words_for_pair(pair), bundle.device, library)
@@ -1736,7 +1732,7 @@ def prepare_dense_role(bundle) -> FusedDenseWindowRole:
     reason = fused_dense_window_supported(bundle)
     if reason is not None:
         raise GrammarError(f"the fused dense identity refuses this role: {reason}")
-    library = library_for(bundle.family)
+    library = library_for_device(bundle.family, bundle.device)
     _ext(library)
     device = bundle.device
     cols = int(bundle.cols)
