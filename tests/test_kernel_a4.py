@@ -1058,7 +1058,7 @@ def test_tokenspeed_can_load_without_a_version(monkeypatch):
 
 
 @pytest.mark.parametrize("grouped", [False, True])
-@pytest.mark.parametrize("foreign_plane", [False])
+@pytest.mark.parametrize("foreign_plane", [False, True])
 def test_span2_launch_uses_the_activation_device(monkeypatch, grouped, foreign_plane):
     from dataclasses import replace
     from torch._subclasses.fake_tensor import FakeTensorMode
