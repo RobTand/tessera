@@ -1745,6 +1745,7 @@ ts_py_library(
         "cached_producer_support.py",
         "child_env.py",
         "conftest.py",
+        "csrc/test_rdna_primitives.hip",
         "declared_inputs_support.py",
         "export_serving_support.py",
         "fused_bound.py",
@@ -2102,6 +2103,7 @@ ts_py_library(
         "test_provenance.py",
         "test_r768_tp2_census.py",
         "test_rate_menu.py",
+        "test_rdna_quant_contract.py",
         "test_recipe_table.py",
         "test_refit_trailing.py",
         "test_refit_trailing_bytes.py",
@@ -9944,6 +9946,7 @@ ts_py_library(
         "test_provenance.py",
         "test_r768_tp2_census.py",
         "test_rate_menu.py",
+        "test_rdna_quant_contract.py",
         "test_recipe_table.py",
         "test_refit_trailing.py",
         "test_refit_trailing_bytes.py",
@@ -15933,6 +15936,43 @@ ts_py_library(
         "//src/tessera:cached_unit_cycle",
         "//src/tessera:calculator",
         "//src/tessera:errors",
+    ],
+)
+
+ts_py_test(
+    name = "test_rdna_quant_contract",
+    path = "tests/test_rdna_quant_contract.py",
+    library = ":test_rdna_quant_contract_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_rdna_quant_contract.bytes",
+    path = "tests/test_rdna_quant_contract.py",
+    library = ":test_rdna_quant_contract_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_rdna_quant_contract_lib",
+    srcs = [
+        "test_rdna_quant_contract.py",
+    ],
+    data = [
+        "//src/tessera:serving/runtime_contract.json",
+        "csrc/test_rdna_primitives.hip",
+    ],
+    deps = [
+        "//experiments:routed_pair_oracle",
+        "//src/tessera:__init___cycle",
     ],
 )
 
