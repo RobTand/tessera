@@ -643,7 +643,8 @@ def gate_pr(workspace, base, head, metadata):
             targets = sorted(set(selected).union(build)) if build else selected
             statuses, warnings = workspace.test(targets, CONFIGS['amd64'], metadata, 'pr', **options)
             if getattr(workspace, 'last_test_exit', 0):
-                problems.append('bazel test exited nonzero')
+                detail = ' with impacted build targets: ' + ' '.join(build) if build else ''
+                problems.append('bazel test exited nonzero' + detail)
         elif build and not workspace.build(build, CONFIGS['amd64'], metadata, 'pr'):
             problems.append('bazel build of impacted targets failed: ' + ' '.join(build))
         tested_seconds = time.monotonic() - started
