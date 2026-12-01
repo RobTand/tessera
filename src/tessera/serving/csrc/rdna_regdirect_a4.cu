@@ -29,12 +29,13 @@ __device__ __forceinline__ uint16_t round_bf16(float x) {
 }
 __device__ __forceinline__ float widen(uint16_t x) { return __uint_as_float(uint32_t(x) << 16); }
 
-__device__ __forceinline__ int arow(const Params& p, int pos, int flat) {
+template<class Args>
+__device__ __forceinline__ int arow(const Args& p, int pos, int flat) {
     return p.a_row_mode == 1 ? pos : (p.a_row_mode == 0 ? int(unsigned(flat) / unsigned(p.top_k)) : flat);
 }
 
-template<int P>
-__device__ __forceinline__ void write_output(const Params& p, float gate, float up, int e,
+template<int P, class Args>
+__device__ __forceinline__ void write_output(const Args& p, float gate, float up, int e,
                                              int pos, int flat, int n) {
     const float* scale = p.weight_global + int64_t(e) * P;
     float y = __fmul_rn(gate, __fdiv_rn(scale[0], p.input_global));
@@ -49,6 +50,16 @@ __device__ __forceinline__ void write_output(const Params& p, float gate, float 
 }
 
 #if defined(TESSERA_RDNA_GFX11) || defined(TESSERA_RDNA_GFX12)
+// The first explicit kernel argument is Params. Read it from the AMD constant
+// kernarg segment at each phase. The tied scalar operand prevents LLVM from
+// hoisting every phase's pointers into SGPRs for the whole persistent loop.
+using KernargParams = const Params __attribute__((address_space(4)));
+__device__ __forceinline__ KernargParams* phase_args() {
+    auto* args = reinterpret_cast<KernargParams*>(__builtin_amdgcn_kernarg_segment_ptr());
+    asm volatile("" : "+s"(args));
+    return args;
+}
+
 using Quad = Vec<uint32_t, 4>;
 
 // Each lane reads four adjacent column histories. The lane for the other row
@@ -147,37 +158,37 @@ __device__ __forceinline__ int run_end(const int* prefix, int s, int last, int r
 #endif
 
 template<int L, int P, int NT, int MT, bool Dump>
-__global__ __launch_bounds__(128) void kernel(Params p, unsigned items) {
+__global__ __launch_bounds__(128) void kernel(Params launch, unsigned items) {
 #if defined(TESSERA_RDNA_GFX11) || defined(TESSERA_RDNA_GFX12)
     constexpr int size = 1 << L, bm = 16 * MT;
     __shared__ __align__(16) uint8_t table[NT * size];
     int tid = threadIdx.x, lane = tid % 32, wave = tid / 32;
-    unsigned tiles = (unsigned(p.rows) + 63) / 64;
-    int64_t k = int64_t(p.groups) * 16;
+    unsigned tiles = (unsigned(launch.rows) + 63) / 64;
     unsigned item = blockIdx.x / tiles, tile = blockIdx.x % tiles;
     const unsigned item_step = gridDim.x / tiles, tile_step = gridDim.x % tiles;
     const unsigned slice = blockIdx.y, shift = __ffs(gridDim.y) - 1;
-    const int first_group = (uint64_t(p.groups) * slice) >> shift;
-    const int last_group = (uint64_t(p.groups) * (slice + 1)) >> shift;
+    const int first_group = (uint64_t(launch.groups) * slice) >> shift;
+    const int last_group = (uint64_t(launch.groups) * (slice + 1)) >> shift;
     int loaded_expert = -1;
     while (item < items) {
-        int e = 0, begin = 0, end = p.routes;
+        const auto& setup = *phase_args();
+        int e = 0, begin = 0, end = setup.routes;
         if constexpr (Dump) e = item;
-        else if (p.prefix) {
-            if (item >= p.prefix[p.experts]) return;
-            int hi = p.experts;
+        else if (setup.prefix) {
+            if (item >= setup.prefix[setup.experts]) return;
+            int hi = setup.experts;
             while (e + 1 < hi) {
                 int mid = e + (hi - e) / 2;
-                if (p.prefix[mid] <= item) e = mid;
+                if (setup.prefix[mid] <= item) e = mid;
                 else hi = mid;
             }
-            begin = p.offsets[e] + (item - p.prefix[e]) * bm;
-            end = p.offsets[e + 1];
+            begin = setup.offsets[e] + (item - setup.prefix[e]) * bm;
+            end = setup.offsets[e + 1];
         } else begin = item * bm;
-        int physical_expert = p.table_experts == 1 ? 0 : e;
+        int physical_expert = setup.table_experts == 1 ? 0 : e;
         if (physical_expert != loaded_expert) {
             if (loaded_expert >= 0) __syncthreads();
-            auto src = p.tables + int64_t(physical_expert) * NT * size;
+            auto src = setup.tables + int64_t(physical_expert) * NT * size;
             for (int i = tid * 4; i < NT * size; i += 128 * 4)
                 __builtin_memcpy(table + i, src + i, 4);
             __syncthreads();
@@ -189,17 +200,19 @@ __global__ __launch_bounds__(128) void kernel(Params p, unsigned items) {
         if constexpr (!Dump) {
             #pragma unroll
             for (int proj = 0; proj < P; ++proj)
-                lut[proj] = p.scale_lut[(int64_t(e) * P + proj) * 16 + (lane & 15)];
+                lut[proj] = setup.scale_lut[(int64_t(e) * P + proj) * 16 + (lane & 15)];
             #pragma unroll
             for (int m = 0; m < MT; ++m) {
-                int offset = 16 * m + (lane & 15), pos = begin + offset;
-                a_rows[m] = offset < available ? arow(p, pos, p.sorted ? p.sorted[pos] : pos) : -1;
+                // WMMA rows are independent. Padded input rows can reuse the last live row.
+                int pos = begin + min(16 * m + (lane & 15), available - 1);
+                a_rows[m] = arow(setup, pos, setup.sorted ? setup.sorted[pos] : pos);
             }
         }
-        const int* prefix = p.rate_offsets + int64_t(e) * (p.groups + 1);
-        const int64_t stride = int64_t(prefix[p.groups]) * 16;
-        const auto* plane = reinterpret_cast<const uint32_t*>(p.words) + p.expert_offsets[e] + tile * P * stride;
-        const int64_t tile_group = (int64_t(e) * tiles + tile) * P * p.groups;
+        const auto& weights = *phase_args();
+        const int* prefix = weights.rate_offsets + int64_t(e) * (weights.groups + 1);
+        const int64_t stride = int64_t(prefix[weights.groups]) * 16;
+        const auto* plane = reinterpret_cast<const uint32_t*>(weights.words) + weights.expert_offsets[e] + tile * P * stride;
+        const int64_t tile_group = (int64_t(e) * tiles + tile) * P * weights.groups;
         const int pair = wave * 8 + ((lane & 15) >> 1);
         const int parity = lane & 1, quartet = 2 * parity + (lane >> 4);
         F32Fragment acc[P][MT] = {};
@@ -209,16 +222,17 @@ __global__ __launch_bounds__(128) void kernel(Params p, unsigned items) {
             const uint32_t* first = plane + int64_t(prefix[s]) * 16;
             ReadPosition pos = run_position(r, pair, quartet);
             for (int step = s; step < stop; ++step, first += 16 * r) {
-                int original = p.kperm[int64_t(e) * p.groups + step];
+                int original = weights.kperm[int64_t(e) * weights.groups + step];
                 Fp16Fragment b[P];
                 #pragma unroll
                 for (int proj = 0; proj < P; ++proj) {
-                    int64_t slot = tile_group + int64_t(proj) * p.groups + step;
+                    int64_t slot = tile_group + int64_t(proj) * weights.groups + step;
                     uint32_t mine = read_pairs<L>(first + proj * stride,
-                        p.seeds + slot * 16 + 4 * quartet, table + (NT == 1 ? 0 : proj * size), pos);
+                        weights.seeds + slot * 16 + 4 * quartet, table + (NT == 1 ? 0 : proj * size), pos);
                     if constexpr (Dump) {
-                        if (n < p.rows) {
-                            auto* out = p.dump + ((int64_t(e) * P + proj) * p.rows + (n & ~1)) * k
+                        const int64_t k = int64_t(weights.groups) * 16;
+                        if (n < weights.rows) {
+                            auto* out = weights.dump + ((int64_t(e) * P + proj) * weights.rows + (n & ~1)) * k
                                         + int64_t(original) * 16 + quartet * 4;
                             uint32_t hi = (mine >> 4) & 0x0f0f0f0f, lo = mine & 0x0f0f0f0f;
                             __builtin_memcpy(out, &hi, 4);
@@ -229,7 +243,7 @@ __global__ __launch_bounds__(128) void kernel(Params p, unsigned items) {
                         int shift = parity ? 0 : 4;
                         uint32_t low = pack_quartet(parity ? peer : mine, shift);
                         uint32_t high = pack_quartet(parity ? mine : peer, shift);
-                        int si = (p.scale_plane[slot * 32 + pair] >> shift) & 15;
+                        int si = (weights.scale_plane[slot * 32 + pair] >> shift) & 15;
                         auto sb = __shfl(int(lut[proj]), si, 16);
                         b[proj] = operand(low | (high << 16), sb, lane);
                     }
@@ -237,13 +251,10 @@ __global__ __launch_bounds__(128) void kernel(Params p, unsigned items) {
                 if constexpr (!Dump) {
                     #pragma unroll
                     for (int m = 0; m < MT; ++m) {
-                        uint64_t bytes = 0;
-                        uint8_t sb = 0;
-                        if (a_rows[m] >= 0) {
-                            int64_t pos = int64_t(a_rows[m]) * p.groups + original;
-                            __builtin_memcpy(&bytes, __builtin_assume_aligned(p.x + 8 * pos, 8), 8);
-                            sb = p.a_scale[pos];
-                        }
+                        int64_t pos = int64_t(a_rows[m]) * weights.groups + original;
+                        uint64_t bytes;
+                        __builtin_memcpy(&bytes, __builtin_assume_aligned(weights.x + 8 * pos, 8), 8);
+                        uint8_t sb = weights.a_scale[pos];
                         bytes >>= 16 * (lane >> 4);
                         auto a = operand((bytes & 0xffff) | ((bytes >> 16) & 0xffff0000), sb, lane);
                         #pragma unroll
@@ -254,7 +265,8 @@ __global__ __launch_bounds__(128) void kernel(Params p, unsigned items) {
             }
             s = stop;
         }
-        if constexpr (!Dump) if (n < p.rows) {
+        if constexpr (!Dump) if (n < setup.rows) {
+            const auto& out = *phase_args();
             #pragma unroll
             for (int m = 0; m < MT; ++m) {
                 #pragma clang loop unroll(disable)
@@ -265,10 +277,10 @@ __global__ __launch_bounds__(128) void kernel(Params p, unsigned items) {
                     if (gridDim.y > 1) {
                         #pragma unroll
                         for (int proj = 0; proj < P; ++proj)
-                            p.partials[((int64_t(slice * P + proj) * p.routes + pos) * p.rows) + n] = acc[proj][m][i];
+                            out.partials[((int64_t(slice * P + proj) * out.routes + pos) * out.rows) + n] = acc[proj][m][i];
                     } else {
-                        write_output<P>(p, acc[0][m][i], acc[P-1][m][i], e, pos,
-                                        p.sorted ? p.sorted[pos] : pos, n);
+                        write_output<P>(out, acc[0][m][i], acc[P-1][m][i], e, pos,
+                                        out.sorted ? out.sorted[pos] : pos, n);
                     }
                 }
             }
