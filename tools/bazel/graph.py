@@ -8,7 +8,6 @@ targets; tools/ci/graph_impact_tessera.py measures them.
 from __future__ import annotations
 
 from collections import defaultdict
-from pathlib import PurePosixPath
 
 from evidence import Evidence, is_module, is_test, is_test_side
 
@@ -142,13 +141,3 @@ def selectors(closures):
         for file in files:
             found[file].add(test)
     return found
-
-
-# A change to one of these rebuilds the graph or the toolchain: every test.
-GLOBAL_INPUTS = ('MODULE.bazel', 'MODULE.bazel.lock', '.bazelrc', '.bazelversion', '.bazelignore',
-                 'tools/bazel/', '.github/workflows/gate.yml', 'tools/ci/gate_requirements.txt',
-                 'tools/ci/gate_torch_requirements.txt')
-
-
-def is_global(path):
-    return path.startswith(GLOBAL_INPUTS) or PurePosixPath(path).name == 'BUILD.bazel'
