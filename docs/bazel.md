@@ -15,6 +15,10 @@ The hosted gate's own files stay the sources of truth:
 
 Bazel disables pytest plugin autoload. It loads `gate_collect` and `pytest_timeout` explicitly. The hosted xdist runner also loads `xdist.plugin`.
 
+When Bazel sets `TEST_UNDECLARED_OUTPUTS_DIR`, the runner loads a pytest plugin for TL3b.
+It writes `test.outputs/tl3b_outcomes.json` with the selected nodes' native outcomes, reasons, timings, and raw pytest exit code.
+An empty shard records pytest exit 5. A missing snapshot marks the receipt incomplete.
+
 Bazel assigns tests that request the same module fixture during collection (or carry the same `xdist_group` mark) to one shard. Tests that bridge two module fixtures or groups connect their consumers into one component.
 Bazel assigns connected components to shards in turn before it assigns individual tests.
 

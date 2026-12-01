@@ -30,6 +30,7 @@ import xml.etree.ElementTree as ET
 # Import siblings by path: tools/ci has modules with common names.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from runtime import checkout_of, prepare_remote_test  # noqa: E402
+sys.path.pop(0)
 
 PYTEST_TIMEOUT_SECONDS = 300
 
@@ -79,6 +80,172 @@ def traced(trace, root):
                 found.add(line[len(str(root)) + 1:])
     return sorted(found)
 
+
+def _atomic_json(path, data):
+    temporary = path.with_suffix('.json.tmp')
+    try:
+        temporary.write_text(json.dumps(data, separators=(',', ':')), encoding='utf-8')
+        temporary.replace(path)
+    except OSError as error:
+        print(f'cannot write TL3b outcomes to {path}: {error}', file=sys.stderr)
+
+
+def _cpu_check(args):
+    return '--cpu-check' in args or os.environ.get('TL3B_CPU_CHECK') == '1'
+
+
+def install_tl3b_outcomes(config, snapshot):
+    """Record the native reports that pytest publishes for this file and shard."""
+    from collections import defaultdict
+    from heapq import nlargest
+    from weakref import WeakSet
+
+    import pytest
+
+    cpu_check = _cpu_check(config.invocation_params.args)
+    device_skips = WeakSet()
+    phase_names = ('setup_s', 'call_s', 'teardown_s')
+    cases = defaultdict(lambda: dict.fromkeys(phase_names, 0.0))
+    collect_times = defaultdict(float)
+    outcomes, reasons, terminal = {}, [], set()
+
+    class Recorder:
+        selected = None
+        deselected = 0
+        collection_error = False
+        torch_import_phase = 'none'
+
+        def note_torch(self, phase):
+            if self.torch_import_phase == 'none' and 'torch' in sys.modules:
+                self.torch_import_phase = phase
+
+        @pytest.hookimpl(wrapper=True, tryfirst=True)
+        def pytest_collection(self):
+            self.note_torch('startup')
+            try:
+                return (yield)
+            finally:
+                self.note_torch('collect')
+
+        @pytest.hookimpl(wrapper=True)
+        def pytest_make_collect_report(self, collector):
+            file = collector.getparent(pytest.File)
+            started = time.monotonic()
+            report = yield
+            if file is not None:
+                collect_times[file.nodeid] += time.monotonic() - started
+            return report
+
+        def pytest_deselected(self, items):
+            self.deselected += len(items)
+
+        def pytest_collection_finish(self, session):
+            self.selected = [item.nodeid for item in session.items]
+
+        def pytest_collectreport(self, report):
+            node = report.nodeid
+            if report.failed:
+                self.collection_error = True
+                node += '::<collection>'
+                outcomes[node] = 'error'
+            self.reason(report, node, 'collect')
+
+        @pytest.hookimpl(wrapper=True)
+        def pytest_fixture_setup(self, fixturedef):
+            try:
+                return (yield)
+            except pytest.skip.Exception as skip:
+                if cpu_check and fixturedef.argname == 'device':
+                    device_skips.add(skip)
+                raise
+
+        @pytest.hookimpl(wrapper=True, tryfirst=True)
+        def pytest_runtest_makereport(self, call):
+            report = yield
+            self.note_torch('call')
+            exc = call.excinfo
+            if report.skipped:
+                gpu = call.when == 'setup' and exc is not None and exc.value in device_skips
+                report.tl3b_outcome = 'gpu-skip' if gpu else 'skip'
+            elif report.failed:
+                assertion = exc is None or exc.errisinstance((AssertionError, pytest.fail.Exception))
+                report.tl3b_outcome = 'fail' if call.when == 'call' and assertion else 'error'
+            else:
+                report.tl3b_outcome = 'pass'
+            return report
+
+        def pytest_runtest_logreport(self, report):
+            node, phase = report.nodeid, report.when
+            cases[node][phase + '_s'] += report.duration
+            # gate_collect charges the first attempt to a rerun report. Only the final attempt sets the verdict.
+            if report.outcome == 'rerun':
+                return
+            outcome = report.tl3b_outcome
+            before = outcomes.get(node, 'pass')
+            if before == 'pass' or before in ('skip', 'gpu-skip') and outcome in ('fail', 'error'):
+                outcomes[node] = outcome
+            self.reason(report, node, phase)
+            if phase == 'teardown':
+                terminal.add(node)
+
+        def reason(self, report, node, phase):
+            xfail = getattr(report, 'wasxfail', None)
+            if len(reasons) >= 100 or report.passed and xfail is None:
+                return
+            if report.failed:
+                kind = 'failed' if phase == 'call' else 'error'
+            elif report.skipped:
+                kind = 'skipped' if xfail is None else 'xfailed'
+            else:
+                kind = 'xpassed'
+            why = report.longrepr
+            detail = why[-1] if isinstance(why, tuple) else getattr(getattr(why, 'reprcrash', None), 'message', why)
+            line = str(detail or xfail or '').partition('\n')[0][:512]
+            printable = ''.join(char if char.isprintable() else ' ' for char in line)
+            reasons.append([node, phase, kind, ' '.join(printable.split())])
+
+        def pytest_sessionfinish(self, session):
+            files = defaultdict(lambda: {'collect_s': 0.0, **dict.fromkeys(phase_names, 0.0), 'cases': 0})
+            for path, seconds in collect_times.items():
+                files[path]['collect_s'] = seconds
+            for node, phases in cases.items():
+                row = files[node.partition('::')[0]]
+                row['cases'] += 1
+                for phase, seconds in phases.items():
+                    row[phase] += seconds
+            for row in files.values():
+                row['total_s'] = row['collect_s'] + sum(row[key] for key in phase_names)
+            slowest = nlargest(20, cases, key=lambda node: sum(cases[node].values()))
+            complete = (self.selected is not None and not (session.shouldstop or session.shouldfail or self.collection_error)
+                        and len(self.selected) == len(outcomes) and set(self.selected) == terminal == outcomes.keys())
+            _atomic_json(Path(snapshot), {
+                'outcomes': outcomes, 'reasons': reasons, 'deselected': self.deselected,
+                'durations': {'files': files, 'slowest_cases': [
+                    {'nodeid': node, **cases[node], 'total_s': sum(cases[node].values())} for node in slowest]},
+                'torch_import_phase': self.torch_import_phase, 'session_complete': complete, 'cpu_check': cpu_check,
+            })
+
+    config.pluginmanager.register(Recorder(), 'bazel-tl3b-outcomes')
+
+
+def publish_tl3b_outcomes(outputs, snapshot, status):
+    empty = {'outcomes': {}, 'reasons': [], 'durations': {'files': {}, 'slowest_cases': []},
+             'torch_import_phase': 'none', 'session_complete': False, 'cpu_check': _cpu_check(sys.argv[3:])}
+    try:
+        data = json.loads(snapshot.read_text(encoding='utf-8'))
+        if not isinstance(data, dict) or not all(isinstance(data.get(k), type(v)) for k, v in empty.items()):
+            raise ValueError('invalid TL3b snapshot')
+        fidelity = 'tl3b_native'
+    except (OSError, ValueError) as error:
+        if not isinstance(error, FileNotFoundError):
+            print(f'cannot read TL3b outcomes from {snapshot}: {error}', file=sys.stderr)
+        data, fidelity = empty, 'incomplete'
+    _atomic_json(outputs / 'tl3b_outcomes.json', {
+        **data, 'schema': 'prismaquant.tl3b_outcomes.v1', 'assertion_fidelity': fidelity,
+        'exit_code': status, 'session_complete': data['session_complete'] and status in (0, 1, 5),
+    })
+
+
 def outcomes(junit):
     """Node ID to passed, skipped or failed, from an xunit1 report."""
     found = {}
@@ -127,6 +294,17 @@ def main():
         if node.split('::', 1)[0] == path and limit * gate_run.BUDGET_ENFORCEMENT_TOLERANCE > PYTEST_TIMEOUT_SECONDS})
     environment['PYTEST_DISABLE_PLUGIN_AUTOLOAD'] = '1'
     pytest_options = ['-p', 'gate_collect', '-p', 'pytest_timeout']
+    snapshot = None
+    if 'TEST_UNDECLARED_OUTPUTS_DIR' in os.environ:
+        snapshot = scratch / 'tl3b.json'
+        (private / 'bazel_tl3b_outcomes.py').write_text(
+            'from runpy import run_path\n\n'
+            'def pytest_addoption(parser):\n'
+            "    parser.addoption('--cpu-check', action='store_true')\n\n"
+            'def pytest_configure(config):\n'
+            f"    run_path({str(Path(__file__).resolve())!r})['install_tl3b_outcomes'](config, {str(snapshot)!r})\n")
+        environment['PYTHONPATH'] = os.pathsep.join(filter(None, (str(private), environment.get('PYTHONPATH'))))
+        pytest_options += ['-p', 'bazel_tl3b_outcomes']
     if os.environ.get('TEST_TOTAL_SHARDS'):
         Path(os.environ['TEST_SHARD_STATUS_FILE']).touch()
         pytest_options += ['--gate-shard', os.environ['TEST_SHARD_INDEX'], os.environ['TEST_TOTAL_SHARDS']]
@@ -148,6 +326,8 @@ def main():
     started = time.monotonic()
     try:
         status = subprocess.run(command, cwd=root, env=environment, check=False).returncode
+        if snapshot is not None:
+            publish_tl3b_outcomes(outputs, snapshot, status)
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
     record = {'file': path, 'lane': lane, 'shard': os.environ.get('TEST_SHARD_INDEX'),
