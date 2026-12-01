@@ -277,6 +277,7 @@ ts_py_library(
     ],
     data = [
         "//tests:fixtures/graph_impact_baseline.json",
+        "//tools/bazel:gate_fallback.py",
     ],
 )
 

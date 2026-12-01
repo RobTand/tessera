@@ -1,13 +1,4 @@
-"""The graph-impact check: does this change deepen the test graph? (#1588)
-
-tools/ci/graph_impact.py is the shared core, vendored byte-identical from
-PrismaQuant; tools/ci/graph_impact.sha256 records the copy. Until Tessera's
-BUILD files are on master, tools/ci/graph_impact_tessera.py feeds it from the
-evidence Bazel's BUILD generator reads; afterwards from bazel-diff's deps.json
-(#1589). The check compares the merge base's graph with the head's and needs
-no run history; tests/fixtures/graph_impact_baseline.json keeps the figures
-it ratchets.
-"""
+"""Test the merge-base comparison and the replay of test selection (#1588)."""
 import hashlib
 import importlib.util
 import json
@@ -34,6 +25,27 @@ def tessera():
 @pytest.fixture(scope='module')
 def head(tessera):
     return tessera.measure_tree(ROOT)
+
+
+@pytest.mark.parametrize(('diff', 'why', 'selected'), [
+    ('src/tessera/BUILD.bazel\nsrc/example.py', 'graph', 2),
+    ('tests/BUILD.bazel\nsrc/example.py', 'graph', 2),
+    ('tools/bazel/full_targets/example.targets\nsrc/example.py', 'graph', 2),
+    ('tools/bazel/test_inputs.bzl\nsrc/example.py', 'graph', 2),
+    ('tests/BUILD.bazel', 'graph', 0),
+    ('rules/example.bzl', 'graph', 0),
+    ('BUILD.bazel\nsrc/example.py', 'global', 3),
+    ('tools/bazel/build_files.py\nsrc/example.py', 'global', 3),
+    ('tools/ci/remote_gate.py\nsrc/example.py', 'global', 3),
+])
+def test_replay_uses_the_gate_fallback_for_each_merge(tessera, monkeypatch, diff, why, selected):
+    from gate_fallback import fallback_files
+
+    monkeypatch.setattr(tessera, '_git', lambda root, command, *args: 'merge' if command == 'log' else diff)
+    live = {'test_count': 3, 'selectors': {'src/example.py': ['a', 'b']}}
+    row, = tessera.replay(ROOT, live, 1)['rows']
+    assert (row['why'], row['selected']) == (why, selected)
+    assert bool(fallback_files(diff.splitlines())) == (row['why'] == 'global')
 
 
 def test_the_vendored_core_is_the_recorded_copy():
