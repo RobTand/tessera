@@ -257,7 +257,7 @@ def merge_full_shards(plan, parts):
     """Accept every complete, disjoint shard result per requested arch."""
     arches = ['amd64'] if plan['mode'] == 'pr' else ['amd64', 'arm64']
     digest = plan.get('full_plan_digest')
-    if not isinstance(digest, str) or not re.fullmatch('[0-9a-fA-F]{64}', digest):
+    if not isinstance(digest, str) or not re.fullmatch('[0-9a-f]{64}', digest):
         raise RemoteError('full plan has no valid plan digest')
     if set(plan.get('full_populations', {})) != set(arches):
         raise RemoteError('full plan has the wrong architecture populations')

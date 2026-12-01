@@ -1206,6 +1206,7 @@ ts_py_library(
         "test_bazel_full_shards.py",
     ],
     data = [
+        "//tools/bazel:nonhermetic.bzl",
         "//tools:ci/full_target_durations.json",
     ],
     deps = [

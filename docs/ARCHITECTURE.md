@@ -10387,12 +10387,12 @@ amd64 target runtimes, including startup and excluding scheduling wait.
 Unknown targets use the nearest-rank p90, or one second if the p90 is zero or
 the inventory is empty. Non-test rules fill the shard with the fewest rules.
 
-The planner computes a SHA-256 digest over both architectures, including
+The planner computes a SHA-256 `plan_digest` over both architectures, including
 shard membership, estimated test seconds, and each pattern file's SHA-256.
-Each Remote Bazel runner rebuilds the plan and writes its own temporary
-`--target_pattern_file`. It checks the file hash before running Bazel.
-These files replace the committed lists and manifest. The controller
-requires every shard's `plan_digest` to match the initial plan.
+Each Remote Bazel runner rebuilds the plan from the live query, writes its
+shard to a fresh temporary `--target_pattern_file`, and returns the
+`plan_digest`. The controller requires every shard's `plan_digest` to match the
+initial plan.
 PR runs use 45 minutes and post-merge runs use 55 minutes.
 Since 2026-11-16 the post-merge record runs every 6 hours when master moved, and on manual dispatch,
 over a 7-hour window of merges; a red window is bisected per merge with `--failed`.
@@ -10403,8 +10403,8 @@ A fallback can run six shards. Excess demand queues on executors.
 Six shards (Rob, 2026-11-06) aim for at most 25 minutes per shard inside the 30-minute queue timeout. If six shards exceed 45 minutes, report completed/total targets, wall time and
 scheduling-wait share per shard; do not raise the timeout or rerun. Agent/development admission stays
 operationally limited to one run per repo. No shared GitHub job group is added.
-Live-query and timing-inventory validation and complete, disjoint six-shard result unions
-fail closed on drift or missing shards. The combined post-merge record keeps
+`plan_digest` binding and complete, disjoint six-shard result unions
+fail closed on plan drift or missing shards. The combined post-merge record keeps
 all invocation IDs and per-architecture budget warnings. Post-merge detection
 errors remain gate-errors while full coverage completes; unknown selection
 is not counted as a measured detection miss. Required checks need the complete

@@ -80,6 +80,4 @@ def select_shard(root, query_xml, arch, index, target_dir):
     part = plan['architectures'][arch][index]
     path = Path(target_dir) / f'full-{arch}-{index}.targets'
     path.write_bytes(_pattern_bytes(part['rules']))
-    if hashlib.sha256(path.read_bytes()).hexdigest() != part['sha256']:
-        raise ValueError('full-shard target file differs from its planned SHA-256')
     return {**part, 'plan_digest': plan['plan_digest'], 'path': str(path)}

@@ -288,8 +288,9 @@ class Workspace:
 
     def full_shard_target(self, architecture, index):
         try:
+            target_dir = Path(tempfile.mkdtemp(prefix='tessera-full-shard-'))
             return full_shard_plan.select_shard(self.root, self.full_query(), architecture, index,
-                                                Path(tempfile.gettempdir()))
+                                                target_dir)
         except (OSError, ValueError) as error:
             raise GateError(str(error)) from error
 

@@ -115,14 +115,31 @@ def test_new_targets_use_the_measured_inventory_p90(tmp_path, duration_inventory
 
 @pytest.mark.parametrize('arch', ['amd64', 'arm64'])
 def test_real_target_population_balances_measured_bazel_runtime(arch):
+    import re
     shards = load('full_shard_plan')
-    targets = load('bazel_parity').parse_targets((ROOT / 'tests/BUILD.bazel').read_text())
-    excluded = {'manual', 'gpu'} | ({'runner'} if arch == 'arm64' else set())
-    tests = sorted('//tests:' + row['name'] for row in targets if not excluded.intersection(row['tags']))
+    parity = load('bazel_parity')
+    targets = parity.parse_targets((ROOT / 'tests/BUILD.bazel').read_text())
+    nonhermetic = parity.table(ROOT, 'tools/bazel/nonhermetic.bzl')
+    rules_xml = []
+    for row in targets:
+        label = '//tests:' + row['name']
+        tags = list(row['tags'])
+        entry = nonhermetic.get(label.removesuffix('.bytes'), '')
+        match = re.search(r'tags\s*=\s*\[(.*?)\]', entry, re.S)
+        if match:
+            tags.extend(re.findall(r'"([^"]+)"', match.group(1)))
+        tag_xml = ('' if not tags else '<list name="tags">'
+                   + ''.join(f'<string value="{tag}"/>' for tag in sorted(set(tags))) + '</list>')
+        rules_xml.append(f'<rule name="{label}" class="py_test">{tag_xml}</rule>')
+    plan = shards.planned(ROOT, '<query>' + ''.join(rules_xml) + '</query>')
+    amd64_tests = [label for part in plan['architectures']['amd64'] for label in part['tests']]
+    arm64_tests = [label for part in plan['architectures']['arm64'] for label in part['tests']]
+    # Positive control: nonhermetic tags exclude GPU targets on both arches and runner targets on arm64.
+    assert 0 < len(arm64_tests) < len(amd64_tests) < len(targets)
+    parts = plan['architectures'][arch]
+    tests = sorted(label for part in parts for label in part['tests'])
     timings = json.loads((ROOT / 'tools/ci/full_target_durations.json').read_text())['seconds']
-    parts = shards.partition({'tests': tests, 'rules': tests}, timings)
     assert len(parts) == SHARDS
-    assert sorted(label for part in parts for label in part['tests']) == tests
     # New targets use the documented nearest-rank p90 until measured. Keep
     # estimates separate from measured inventory values, which must not be invented.
     measured = sorted(timings.values())

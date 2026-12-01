@@ -77,10 +77,10 @@ is zero. Non-test rules go to the shard with the fewest rules.
 Each shard records the sum of its estimated test seconds. The 25-minute wall
 time target requires a gate measurement.
 
-The planner hashes the complete plan for both architectures. Each Remote
-Bazel runner repeats the query, writes only its shard to a temporary
-`--target_pattern_file`, and checks the file's SHA-256. Git holds no shard
-lists or manifest. The controller rejects a shard if its `plan_digest`
+The planner hashes the complete plan for both architectures into `plan_digest`.
+Each Remote Bazel runner repeats the query, writes only its shard to a fresh
+temporary `--target_pattern_file`, and returns its `plan_digest`. Git holds no
+shard lists or manifest. The controller rejects a shard if its `plan_digest`
 differs from the initial plan or the combined population is incomplete or
 overlaps. PR runs use a 45-minute limit. Post-merge runs use 55 minutes.
 
