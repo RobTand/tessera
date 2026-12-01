@@ -72,6 +72,8 @@ import collections
 import hashlib
 from typing import Any
 
+from .. import __version__
+
 __all__ = ["TESSERA_KEY", "DISPATCH_FACT", "declare_compile_identity",
            "declare_compile_identity_in", "declared_forward_is_compiled",
            "note_traced_dispatch", "traced_dispatch", "reset_for_tests"]
@@ -87,12 +89,6 @@ DISPATCH_FACT = "traced_dispatch"
 #: per-module dispatch accumulated at load. Process-global: one process serves
 #: one model. A different record starts a fresh dispatch accumulation.
 _STATE: dict[str, Any] = {"record": None, "dispatch": {}, "compiled": False}
-
-
-def _plugin_version() -> str:
-    from . import __version__
-
-    return __version__
 
 
 def _forward_is_compiled(config: Any) -> bool:
@@ -130,7 +126,7 @@ def declare_compile_identity_in(config: Any, **facts: str) -> dict | None:
         raise RuntimeError(
             f"additional_config[{TESSERA_KEY!r}] is a {type(record).__name__}, not a "
             "dict; the Tessera plugin owns that key for its compile-cache identity")
-    record.setdefault("version", _plugin_version())
+    record.setdefault("version", __version__)
     for key, value in facts.items():
         prior = record.get(key)
         if prior is not None and prior != value:
