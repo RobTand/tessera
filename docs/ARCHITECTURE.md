@@ -10309,8 +10309,8 @@ different layout), and all 4,096 one-hot WMMA coordinates confirming both
 operands share the same K coordinate mapping per target. On NaN inputs,
 `fp8_per_token_dynamic` propagates NaN through the row scale and codes, whereas
 `e2m1_group16_ue4m3_static` currently clamps a NaN group scale to `0x00`
-(signed zero codes); that unpublished NaN boundary is tracked in #1845 pending
-measurement of vLLM's `scaled_fp4_quant` and a cross-vendor decision.
+(signed zero codes); that unpublished NaN boundary is tracked separately
+pending measurement of vLLM's `scaled_fp4_quant` and a cross-vendor decision.
 
 When a build is unavailable the outcome is per extension
 and per residency, and it is a value the route record stamps, never a
