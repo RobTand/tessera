@@ -586,14 +586,31 @@ Its resource registry entry holds only streams, events and the tensor-free bindi
 they retire only with a serving default switch, after G3 v2, an end-to-end serve and Rob's approval.
 The module stays outside `tessera.serving` until serving selects it; the selecting call sites also declare its native library in `runtime_contract.json`.
 
-## Standalone Ampere register-direct projections
+## Standalone Ampere register-direct
 
-`tessera.sm86_regdirect.forward` consumes the R3/R4 fragment wire on Ampere.
-It accepts FP16 or E4M3 activations. E4M3 callers can supply a second tensor
-and row scale with `x_lo` and `a_scale_lo`. Each group of four routes shares
-one MMA instruction across the two terms. Each term accumulates in FP32.
-The last split sums each term in split order before applying the row scales,
-weight scale and projection epilogue.
+`tessera.sm86_regdirect.prepare` owns copies of eight fragment-stack planes:
+wire words, expert word offsets, boundary history, expert history offsets,
+packed rates, column permutation, E4M3 lookup tables and FP32 row scales.
+Preparation checks mode, R3/R4 rates, rate boundaries, offsets, permutation,
+dtype, shape, alignment and contiguity. `resident_bytes` sums the eight allocations.
+For E experts, P projections, N output rows, T = ceil(N/128) wire tiles,
+G column groups per expert and S the sum of the per-slot rates across all experts,
+the total is `4*(256*T+8)*S + 20*E + 2*E*G + 16384*E*P + 4*E*P*N` bytes.
+
+`forward` accepts NVIDIA sm_80+ and has live validation on sm_86.
+It uses FP16 Tensor Core MMA with FP16 or E4M3 activations. Each block owns
+128 output rows. Route tiles cover 8, 16 or 32 positions (RT of 1, 2 or 4).
+The launch fills one wave using the SM count, kernel occupancy and actual
+route-item count. Single-part blocks reuse their lookup table across
+successive tiles of the same expert. The last block for a split tile sums
+FP32 partials in part order. Batch size and device can change the part
+count and the rounding of inexact sums. Callers can specify the part count.
+
+E4M3 callers can supply `x_lo` and `a_scale_lo` together. The launcher
+groups up to four routes per tile. The same MMA computes the two terms
+in separate columns. Each term accumulates in FP32 through split reduction.
+The epilogue combines the scaled terms before applying the weight scale,
+SwiGLU or route weight, and BF16 rounding. This module has no serving-plugin entry.
 
 ## Standalone RDNA register-direct W4A8
 
