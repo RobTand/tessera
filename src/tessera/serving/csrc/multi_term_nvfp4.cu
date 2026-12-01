@@ -175,6 +175,7 @@ __global__ void projection(const uint8_t *q, const uint8_t *sf, const float *a,
         int r = g + 8*h, route = first + r%capacity, term = r/capacity;
         act[h] = route < m && term < T ? (int64_t(term)*experts + e)*m + route : -1;
     }
+    const int64_t scale_row = sub == 0 ? act[0] : sub == 1 ? act[1] : -1;
     const int64_t weight = int64_t(e)*n + min(col+g, n-1);
     float d[4] = {};
     const uint16_t zero = 0;
@@ -192,7 +193,7 @@ __global__ void projection(const uint8_t *q, const uint8_t *sf, const float *a,
         bv[0] = word<Aligned>(p);
         bv[1] = word<Aligned>(p+16);
         uint32_t sa = 0, sb = 0;
-        if (sub < 2 && act[sub] >= 0) sa = word<Aligned>(sf + act[sub]*(k/16) + i/16);
+        if (scale_row >= 0) sa = word<Aligned>(sf + scale_row*(k/16) + i/16);
         if (sub == 0) sb = word<Aligned>(ws + weight*(k/16) + i/16);
         asm volatile(
             "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 "
