@@ -8,7 +8,7 @@ The experiment stays off by default. Promotion requires served KL against a BF16
 ## Output error
 
 The benchmark used deterministic synthetic R896 fragment weights, 288 experts, top-k 8, hidden width 4096 and local intermediate width 1024.
-Balanced routing assigned each active expert one route. Each projection received its own seeded BF16 input.
+Balanced routing assigned each active expert one route (`cnt = 1` everywhere — the best case; under real uneven routing, superblocks with more than four routes fall back to the high term only, making per-token precision batch-dependent, so a served KL A/B must record the fraction of two-term routes). Each projection received its own seeded BF16 input.
 The reference decoded the same weights independently, evaluated the BF16 activation products in FP64 and applied the served BF16 rounding boundaries.
 Gate/up used a SwiGLU limit of 10. Down applied the route weight. Error is the Frobenius norm of the difference divided by the reference norm.
 
@@ -72,11 +72,11 @@ The receipt root is `/mnt/shared/flux-jobs/tessera-two-term-lVjjoiZP`.
 
 | Check | Receipt | Result |
 |---|---|---|
-| GB10 correctness on sparklina | `f5qDfJDSP5y`, `verify/surface.json` | Exit 0. Strict CUDA, 2 worksteal workers, 93 passed, 83 allocated on device, 0 skips, 0 uncollected modules. |
+| GB10 correctness on sparklina | `f5qDfJDSP5y`, `verify/surface.json` | Exit 0. Strict CUDA, 2 worksteal workers, 93 passed (`test_two_term_fp8.py`, `test_regdirect_two_term_cuda.py`, `test_regdirect_op_cuda.py`, `test_regdirect_layer_build.py`), 83 allocated on device, 0 skips, 0 uncollected modules. |
 | Default output bytes on sparklina | `f5qEfXFNSMD`, `compat-final/base.json` and `candidate.json` | Exit 0. All 36 output digests matched base `11adae18`. Native high codes and scales matched on 256 × 4096 BF16 values above the scale floor. |
 | CPU tests on dl380g10 | `f5qEYh5QMcj`, `cpu-triton/surface.json` | Exit 0. CPU, 2 worksteal workers, 10 passed, 0 skips, 0 uncollected modules. |
 | Generated BUILD files | `f5qCLzCpV1h`, `gen/status.json` | Generator and `--check` exited 0. |
-| Targeted remote Bazel tests | `f5qDevsWin3`, `bb/stdout` | Exit 0. All eight amd64 torch and bytes targets passed. [BuildBuddy test invocation](https://app.buildbuddy.io/invocation/e46a55c3-0083-47b0-af74-1843ea2d4646) |
+| Targeted remote Bazel tests | `f5qDevsWin3`, `bb/stdout` | Exit 0. All eight amd64 torch and bytes targets passed (device-less amd64 executors: CUDA-gated targets `test_regdirect_two_term_cuda` and `test_regdirect_op_cuda` pass by module-level skip on CPU and are covered on device by row 1). [BuildBuddy test invocation](https://app.buildbuddy.io/invocation/e46a55c3-0083-47b0-af74-1843ea2d4646) |
 | Exclusive benchmark on sparky | `f5qDfXXqvud`, `measure/bench.json` | Exit 0. All ten cells recorded both passes. SHA-256 `ca2fbfb83a35dc0cf6f71b0591baa288f7cc48b67a58ff3c2862f781bc2aeae1`. |
 
 The CPU screen measured activation relative L2 of 0.02648495 and 0.00066891 on 256 × 4096 seeded BF16 values, a 39.6-fold reduction.
