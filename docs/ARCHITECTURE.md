@@ -601,7 +601,8 @@ For signed cancellation the tests allow `(G+1) * 2^-22 * sum(abs(products))` bef
 and BF16 rounding, for up to 256 chained 16-column atoms. In an identity projection, a signed
 zero product can shift the selected value by one FP32 neighbor and change its BF16 rounding.
 Same-sign controls and dumped table words require exact results on both targets.
-Compile-only runs check the ISA and register spills.
+The coordinator schedules live checks on both targets with `tests/csrc/check_rdna_regdirect_bf16.py`.
+Its `--compile-only` mode checks the ISA and register spills.
 The kernel decodes each weight fragment into registers and reuses it across the activation tiles.
 The K loop has no workgroup barrier or LDS weight panel.
 LDS holds only the physical tables. At L=14, one table needs 32,768 bytes and two need 65,536 bytes.
@@ -611,10 +612,12 @@ The launch uses this LDS capacity and the device's WGP count. Actual occupancy a
 
 Dense down uses 16, 32 or 64 activation rows per tile. Gate/up and routed calls use 16 or 32.
 Short dense batches with M ≤ 32, at least 32 K groups and fewer tiles than resident blocks use two or four K slices.
-The reduction adds FP32 partials in slice order before row scale, projection rounding, SwiGLU, route weight and output rounding.
-Routed calls use one slice. Split-K can change FP32 association across batch sizes.
+The reduction adds FP32 partials in slice order before row scale, projection rounding, SwiGLU and output rounding.
+Routed calls use one slice. The dense slice count depends on batch size, window width L,
+physical tables per workgroup and reported WGP count. The same shape can sum FP32 partials
+in different orders on different devices.
 The parity tests use exactly representable dot products.
-Gate/up writes sorted BF16 routes. Down writes weighted BF16 outputs in flat slot order.
+Gate/up writes sorted BF16 routes. Down writes BF16 outputs in flat slot order and applies route weights when requested.
 The shared-expert sum adds its BF16 input after the routed sum rounds to BF16.
 This module has standalone entry points. It has no serving registration.
 
