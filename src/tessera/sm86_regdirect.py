@@ -88,14 +88,21 @@ def resident_bytes(weight):
     return sum(t.nbytes for t in weight._planes)
 
 
-def geometry(*, routes, experts, rows, ks, sms, splits=None):
-    """Return route tiles and K parts. Fill one SM wave at decode, up to one part per slot."""
+def _route_tiles(routes, experts):
+    return 1 if routes <= 8 * experts else 8
+
+
+def geometry(*, routes, experts, rows, ks, sms, splits=None, blocks_per_sm=1, items=None):
+    """Return route tiles and K parts. Fill one wave of resident CTAs, up to one part per slot."""
     if min(routes, experts, rows, ks, sms) < 1:
         raise ValueError("geometry needs positive routes, experts, rows, ks and sms")
-    rt = 1 if routes <= 8 * experts else 8
+    rt = _route_tiles(routes, experts)
     if splits is None:
-        tasks = min(experts, routes) * ((rows + TILE - 1) // TILE)
-        splits = min(ks, (sms + tasks - 1) // tasks) if rt == 1 else 1
+        if items is None:
+            sb = 8 * rt
+            items = max(min(experts, routes), (routes + sb - 1) // sb)
+        tasks = items * ((rows + TILE - 1) // TILE)
+        splits = max(1, min(ks, sms * blocks_per_sm // tasks))
     splits = operator.index(splits)
     if not 1 <= splits <= ks:
         raise ValueError(f"splits must be in [1,{ks}]")
@@ -121,7 +128,7 @@ def routes(expert_ids, experts, *, device):
     ids = expert_ids.detach().cpu().flatten()
     if ids.min() < 0 or ids.max() >= experts:
         raise ValueError("expert_ids outside expert range")
-    sb = 8 if ids.numel() <= 8 * experts else 64
+    sb = 8 * _route_tiles(ids.numel(), experts)
     tasks, first = [], 0
     for e, count in enumerate(ids.bincount(minlength=experts).tolist()):
         end = first + count
@@ -154,21 +161,35 @@ def _library(token):
     launch = lib.sm86_launch
     launch.argtypes = [ctypes.POINTER(_Params), ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
     launch.restype = ctypes.c_int
-    return launch
+    lib.sm86_capacity.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
+    lib.sm86_capacity.restype = ctypes.c_int
+    return lib
 
 
-def _launch(weight, tensors, dimensions, limit, rt, fp16):
-    device = weight.device
+def _native(device):
     if device.type != "cuda" or backend(torch) != "cuda" or torch.cuda.get_device_capability(device) < (8, 0):
         raise ValueError("sm86_regdirect needs NVIDIA sm_80+")
     token = probed_platform_token(device, torch)
     if token != platform_token(device, torch):
         raise ValueError("build platform differs from the weight device")
+    return _library(token)
+
+
+@lru_cache(None)
+def _capacity(device, mode, rt, fp16):
+    blocks = ctypes.c_int()
+    with torch.cuda.device(device):
+        torch.cuda.check_error(_native(device).sm86_capacity(mode, rt, fp16, ctypes.byref(blocks)))
+    return blocks.value
+
+
+def _launch(weight, tensors, dimensions, limit, rt, fp16):
+    device = weight.device
     args = _Params(*(t.data_ptr() if t is not None else 0 for t in (*weight._planes, *tensors)),
                    *dimensions, limit)
     with torch.cuda.device(device):
         stream = torch.cuda.current_stream(device)
-        err = _library(token)(ctypes.byref(args), weight.mode, rt, fp16, stream.cuda_stream)
+        err = _native(device).sm86_launch(ctypes.byref(args), weight.mode, rt, fp16, stream.cuda_stream)
         torch.cuda.check_error(err)
         for t in (*weight._planes, *tensors):
             if t is not None:
@@ -227,9 +248,11 @@ def forward(weight, x, *, a_mode, a_scale=None, routing=None, route_weight=None,
         raise ValueError("limit must be positive")
     if device.type != "cuda":
         raise ValueError("sm86_regdirect needs NVIDIA sm_80+")
-    rt, splits = geometry(routes=n, experts=e, rows=rows, ks=weight.ks,
-                          sms=torch.cuda.get_device_properties(device).multi_processor_count, splits=splits)
+    rt = _route_tiles(n, e)
     count = len(items) if items is not None else (n + 8 * rt - 1) // (8 * rt)
+    _, splits = geometry(routes=n, experts=e, rows=rows, ks=weight.ks, items=count, splits=splits,
+                         sms=torch.cuda.get_device_properties(device).multi_processor_count,
+                         blocks_per_sm=_capacity(device, weight.mode, rt, fp16))
     partial = torch.empty((splits, p, n, rows), dtype=torch.float32, device=device) if splits > 1 else None
     out = torch.empty((n, rows), device=device, dtype=torch.bfloat16)
     _launch(weight, (x, a_scale, sorted_ids, items, route_weight, out, partial, None),

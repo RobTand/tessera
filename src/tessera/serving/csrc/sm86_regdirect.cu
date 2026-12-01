@@ -295,14 +295,16 @@ __global__ void reduce(Params p) {
 }
 
 template<int Proj, int RT, bool Half, bool Dump = false>
-cudaError_t launch(const Params& p, cudaStream_t stream) {
-    int64_t blocks = int64_t((p.rows + tile - 1) / tile) * p.items_count;
-    if (blocks < 1 || blocks > INT32_MAX || p.splits < 1 || p.splits > p.ks) return cudaErrorInvalidValue;
+cudaError_t launch(const Params& p, cudaStream_t stream, int* capacity = nullptr) {
     constexpr int smem = Proj * tab + (RT == 1 ? 0 : threads * RT * 8 * sizeof(typename Act<Half>::T));
     if constexpr (smem > 48 * 1024) {
         auto err = cudaFuncSetAttribute(project<Proj,RT,Half,Dump>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
         if (err != cudaSuccess) return err;
     }
+    if (capacity)
+        return cudaOccupancyMaxActiveBlocksPerMultiprocessor(capacity, project<Proj,RT,Half,Dump>, threads, smem);
+    int64_t blocks = int64_t((p.rows + tile - 1) / tile) * p.items_count;
+    if (blocks < 1 || blocks > INT32_MAX || p.splits < 1 || p.splits > p.ks) return cudaErrorInvalidValue;
     project<Proj,RT,Half,Dump><<<dim3(blocks, p.splits), threads, smem, stream>>>(p);
     auto err = cudaGetLastError();
     if (err != cudaSuccess || p.splits == 1) return err;
@@ -311,13 +313,19 @@ cudaError_t launch(const Params& p, cudaStream_t stream) {
 }
 
 template<int Proj>
-cudaError_t dispatch(const Params& p, int rt, bool half, cudaStream_t stream) {
+cudaError_t dispatch(const Params& p, int rt, bool half, cudaStream_t stream, int* capacity = nullptr) {
     if (p.dump) return launch<Proj,1,false,true>(p, stream);
-    if (rt == 1) return half ? launch<Proj,1,true>(p, stream) : launch<Proj,1,false>(p, stream);
-    if (rt == 8) return half ? launch<Proj,8,true>(p, stream) : launch<Proj,8,false>(p, stream);
+    if (rt == 1) return half ? launch<Proj,1,true>(p, stream, capacity) : launch<Proj,1,false>(p, stream, capacity);
+    if (rt == 8) return half ? launch<Proj,8,true>(p, stream, capacity) : launch<Proj,8,false>(p, stream, capacity);
     return cudaErrorInvalidValue;
 }
 }  // namespace
+
+extern "C" int sm86_capacity(int mode, int rt, int half, int* blocks) {
+    if (mode == 0) return dispatch<2>({}, rt, half, nullptr, blocks);
+    if (mode == 2) return dispatch<1>({}, rt, half, nullptr, blocks);
+    return cudaErrorInvalidValue;
+}
 
 extern "C" int sm86_launch(const Params* p, int mode, int rt, int half, cudaStream_t stream) {
     if (mode == 0) return dispatch<2>(*p, rt, half, stream);
