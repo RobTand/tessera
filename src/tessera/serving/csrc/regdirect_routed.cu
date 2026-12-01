@@ -38,6 +38,8 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
+#include <algorithm>
+#include <climits>
 #include <cstdint>
 #include <cmath>
 #include <type_traits>
@@ -225,7 +227,7 @@ __device__ __forceinline__ SegPtr seg_ptr(const Params& p, const uint32_t* seg, 
 template <int R, int MODE, int D, bool DUMP>
 __device__ __forceinline__ void kseg_reg(const Params& p, const SegPtr& sp, int s0, int s1, int slot0,
                                          const int16_t* kp, int xrow, uint64_t pol_w, uint64_t pol_x,
-                                         int g, int t, int e, int n0, const uint8_t* tab, float (&acc)[2][4]) {
+                                         int g, int t, int e, int n0, bool dump_item, const uint8_t* tab, float (&acc)[2][4]) {
     constexpr int NG = Mode<MODE>::NG;
     if (s0 >= s1) return;
     uint32_t wb[D][R], bb[D][R];
@@ -260,7 +262,7 @@ __device__ __forceinline__ void kseg_reg(const Params& p, const SegPtr& sp, int 
             uint32_t a[2][4];
             decode_group<R, 0>(o, p1, pp, tab, a[0]);
             decode_group<R, 1>(o, p1, pp, tab + (MODE == 0 ? TAB : 0), a[1]);
-            if constexpr (DUMP) {
+            if (DUMP && dump_item) {
                 #pragma unroll
                 for (int pg = 0; pg < 2; ++pg) {
                     const int proj = MODE == 0 ? pg : 0;
@@ -302,8 +304,8 @@ __device__ __forceinline__ void epilogue(const Params& p, int e, int r0, int cnt
                 float uv = __fmul_rn(__fmul_rn(a1[2 * r + h], a_s), r ? s11 : s10);
                 float gf = bf16_bits_to_f32(bf16_bits_rn(gv));
                 float uf = bf16_bits_to_f32(bf16_bits_rn(uv));
-                gf = fminf(gf, p.limit);
-                uf = fmaxf(fminf(uf, p.limit), -p.limit);
+                if (!isnan(gf)) gf = fminf(gf, p.limit);
+                if (!isnan(uf)) uf = fmaxf(fminf(uf, p.limit), -p.limit);
                 const float act = __fmul_rn(gf / (1.0f + expf(-gf)), uf);
                 packed |= (uint32_t)bf16_bits_rn(act) << (16 * r);
             } else {
@@ -392,10 +394,11 @@ __global__ void __launch_bounds__(THREADS, 2) rd_decode(Params p) {
         // segment A: slots [0, ksa) at ra; segment B: [ksa, KS) at rb
         const long tileA = (long)ksa * WARPS * ra * 32, tileB = (long)(p.KS - ksa) * WARPS * rb * 32;
         const long tile_words = tileA + tileB;
+        const bool dump_item = DUMP && k.item == p.item_off[k.e];
         auto run = [&](auto RC, const uint32_t* seg, const uint32_t* hseg, int a, int b, int slot0) {
             constexpr int RR = decltype(RC)::value;
             const SegPtr sp = seg_ptr<RR>(p, seg, tile_words, hseg, k.T, warp, lane, g, t);
-            kseg_reg<RR, MODE, D, DUMP>(p, sp, a, b, slot0, s_kp, xrow, pol_w, pol_x, g, t, k.e, n0, smem, acc);
+            kseg_reg<RR, MODE, D, DUMP>(p, sp, a, b, slot0, s_kp, xrow, pol_w, pol_x, g, t, k.e, n0, dump_item, smem, acc);
         };
         {
             const int a = ks0, b = min(ks1, ksa);
@@ -424,10 +427,7 @@ __global__ void __launch_bounds__(THREADS, 2) rd_decode(Params p) {
                 }
             __threadfence();
             __syncthreads();
-            if (threadIdx.x == 0) {
-                s_last = atomicAdd(p.arrive + tb, 1) == p.P - 1;
-                if (s_last) p.arrive[tb] = 0;
-            }
+            if (threadIdx.x == 0) s_last = atomicAdd(p.arrive + tb, 1) == p.P - 1;
             __syncthreads();
             finish = s_last;
             if (finish) {
@@ -444,6 +444,11 @@ __global__ void __launch_bounds__(THREADS, 2) rd_decode(Params p) {
                             for (int q = 0; q < p.P; ++q) v += __ldcg(all + ((long)q * 2 * TILE + pg * TILE + rl) * 8 + ri);
                         acc[pg][c] = v;
                     }
+                __syncthreads();
+                if (threadIdx.x == 0) {
+                    __threadfence();
+                    atomicExch(p.arrive + tb, 0);
+                }
             }
         }
         if (finish) epilogue<MODE>(p, k.e, k.r0, k.cnt, n0, g, t, 0, acc[0], acc[1]);
@@ -482,7 +487,7 @@ template <int MODE, int RT, bool SPLIT> struct PF {
 // [W0, W1] of the lane, and the warp loads and shuffles only those (-1: all words).
 template <int R, int MODE, int RT, bool SPLIT, int D, bool DUMP, int PRC, class Enter>
 __device__ __forceinline__ void kseg_xs(const Params& p, const SegPtr& sp, int s0, int s1, int slot0, Enter&& enter,
-                                        uint64_t pol_w, int g, int t, int e, int n0, const uint8_t* tab,
+                                        uint64_t pol_w, int g, int t, int e, int n0, bool dump_item, const uint8_t* tab,
                                         int rt_live, const int16_t* kp, float (&acc)[PF<MODE, RT, SPLIT>::NACC][RT][4]) {
     using G = PF<MODE, RT, SPLIT>;
     constexpr int NG = G::NG;
@@ -516,7 +521,7 @@ __device__ __forceinline__ void kseg_xs(const Params& p, const SegPtr& sp, int s
                 constexpr int PR = PRC < 0 ? 0 : PRC;
                 uint32_t a[4];
                 decode_group<R, PR>(o, p1, pp, tab + PR * TAB, a);
-                if constexpr (DUMP) {
+                if (DUMP && dump_item) {
                     const int cg = kp[S];
                     uint8_t* row0 = p.dump + (((long)e * 2 + PR) * p.N + n0 + 2 * g) * p.Kx + cg * KSTEP + 8 * t;
                     *reinterpret_cast<uint2*>(row0) = make_uint2(a[0], a[2]);
@@ -533,7 +538,7 @@ __device__ __forceinline__ void kseg_xs(const Params& p, const SegPtr& sp, int s
                 uint32_t a[2][4];
                 decode_group<R, 0>(o, p1, pp, tab, a[0]);
                 decode_group<R, 1>(o, p1, pp, tab + (MODE == 0 ? TAB : 0), a[1]);
-                if constexpr (DUMP) {
+                if (DUMP && dump_item) {
                     #pragma unroll
                     for (int pg = 0; pg < 2; ++pg) {
                         const int proj = MODE == 0 ? pg : 0;
@@ -638,16 +643,17 @@ __global__ void __launch_bounds__(THREADS, 1) rd_prefill(Params p) {
             }
             return xbase + (c & 1) * G::SB * G::ROW;
         };
+        const bool dump_item = DUMP && k.item == p.item_off[k.e];
         auto run = [&](auto RC, const uint32_t* seg, const uint32_t* hseg, int a, int b, int slot0) {
             constexpr int RR = decltype(RC)::value;
             const SegPtr sp = seg_ptr<RR>(p, seg, tile_words, hseg, T128, w128, lane, g, t);
             if constexpr (SPLIT) {
-                if (pr == 0) kseg_xs<RR, MODE, RT, SPLIT, XKC, DUMP, 0>(p, sp, a, b, slot0, enter, pol_w, g, t, k.e, row0,
+                if (pr == 0) kseg_xs<RR, MODE, RT, SPLIT, XKC, DUMP, 0>(p, sp, a, b, slot0, enter, pol_w, g, t, k.e, row0, dump_item,
                                                                        smem, rt_live, s_kp, acc);
-                else kseg_xs<RR, MODE, RT, SPLIT, XKC, DUMP, 1>(p, sp, a, b, slot0, enter, pol_w, g, t, k.e, row0,
+                else kseg_xs<RR, MODE, RT, SPLIT, XKC, DUMP, 1>(p, sp, a, b, slot0, enter, pol_w, g, t, k.e, row0, dump_item,
                                                                smem, rt_live, s_kp, acc);
             } else {
-                kseg_xs<RR, MODE, RT, SPLIT, XKC, DUMP, -1>(p, sp, a, b, slot0, enter, pol_w, g, t, k.e, row0,
+                kseg_xs<RR, MODE, RT, SPLIT, XKC, DUMP, -1>(p, sp, a, b, slot0, enter, pol_w, g, t, k.e, row0, dump_item,
                                                            smem, rt_live, s_kp, acc);
             }
         };
@@ -731,6 +737,22 @@ int run(int64_t mode, int64_t rt, const Params* p, int grid, cudaStream_t st) {
     return 0;
 }
 
+// Only out can have row padding. Check byte addresses so separate storage wrappers
+// of the same allocation also agree about overlap.
+bool overlaps(const at::Tensor& a, const at::Tensor& b) {
+    if (!a.numel() || !b.numel()) return false;
+    if (!b.is_contiguous()) return overlaps(b, a);
+    const auto first = reinterpret_cast<uintptr_t>(a.data_ptr());
+    const auto start = reinterpret_cast<uintptr_t>(b.data_ptr()), end = start + b.nbytes();
+    if (end <= first) return false;
+    if (a.is_contiguous()) return start < first + a.nbytes();
+    const auto stride = a.stride(0) * a.element_size(), width = a.size(1) * a.element_size();
+    if (start >= first + (a.size(0) - 1) * stride + width) return false;
+    if (start <= first) return true;
+    const auto offset = start - first;
+    return offset % stride < width || end - first > (offset / stride + 1) * stride;
+}
+
 }  // namespace
 
 int64_t blocks_per_sm(int64_t mode, int64_t route_tiles, bool dump) {
@@ -749,27 +771,81 @@ void forward(int64_t mode, int64_t route_tiles, bool dump,
              torch::Tensor out, torch::Tensor part, torch::Tensor arrive, torch::Tensor dump_buf,
              torch::Tensor zeros, int64_t KS, int64_t top_k, int64_t P, int64_t a_row_mode, bool mul_weight,
              double limit, bool l2_hint, int64_t grid) {
+    TORCH_CHECK(wire.is_cuda(), "wire must be a CUDA tensor");
     const at::cuda::CUDAGuard guard(wire.device());
     TORCH_CHECK(mode == 0 || mode == 2, "mode is 0 (gate/up) or 2 (down)");
-    const int ntab = mode == 0 ? 2 : 1, ng = mode == 0 ? 1 : 2;
-    TORCH_CHECK(wire.dtype() == torch::kInt32 && hist.dtype() == torch::kInt32, "wire and history: int32");
-    TORCH_CHECK(expert_word0.dtype() == torch::kInt64 && expert_hist0.dtype() == torch::kInt64, "offsets: int64");
-    TORCH_CHECK(rate.dtype() == torch::kInt32 && kperm.dtype() == torch::kInt16, "rate int32, kperm int16");
-    TORCH_CHECK(table.dtype() == torch::kUInt8 && table.dim() == 3 && table.size(1) == ntab && table.size(2) == TAB,
-                "table [E, NTAB, 16384] u8");
-    const int E = table.size(0), N = wscale.size(2), Kx = x.size(1);
-    TORCH_CHECK(wscale.size(1) == ntab, "wscale [E, NTAB, N]");
-    TORCH_CHECK(N % TILE == 0, "rows: a multiple of 128");
-    TORCH_CHECK(KS >= 1 && KS <= KS_MAX && (long)KS * ng * KSTEP == Kx, "K = KS x groups x 32");
-    TORCH_CHECK(kperm.numel() == (long)E * KS * ng, "kperm [E, KS * groups]");
-    TORCH_CHECK(x.element_size() == 1 && x.is_contiguous(), "x: e4m3 [rows + 1, K], the last row zero");
-    TORCH_CHECK(x.numel() < (1L << 31), "x: 32-bit offsets");
-    TORCH_CHECK(out.dtype() == torch::kBFloat16 && out.size(1) == N, "out [routes, N] bf16");
+    TORCH_CHECK(route_tiles == 1 || route_tiles == 8 || route_tiles == 16, "route_tiles must be 1, 8 or 16");
+    TORCH_CHECK(grid > 0 && grid <= INT_MAX, "grid must be a positive CUDA grid width");
+    TORCH_CHECK(top_k > 0 && top_k <= INT_MAX, "top_k must be a positive int");
+    TORCH_CHECK(a_row_mode >= 0 && a_row_mode <= 2, "a_row_mode must be 0, 1 or 2");
+    TORCH_CHECK(KS >= 1 && KS <= KS_MAX && P >= 1 && P <= KS, "invalid KS or P");
     TORCH_CHECK(route_tiles == 1 || P == 1, "the prefill path has no K parts");
-    TORCH_CHECK(P >= 1 && P <= KS, "P");
-    TORCH_CHECK(0 <= e0 && e0 <= e1 && e1 <= E, "expert range");
-    TORCH_CHECK(!dump || dump_buf.numel() == (long)E * ntab * N * Kx, "dump [E, NTAB, N, K]");
-    TORCH_CHECK(zeros.dtype() == torch::kUInt8 && zeros.numel() >= 4096, "zeros: >= 4096 u8");
+
+    enum Access { read, write, unused };
+    struct Operand {
+        const char* name;
+        const at::Tensor& t;
+        at::ScalarType dtype;
+        int align = 1;
+        Access access = read;
+    };
+    const Access split = P > 1 ? write : unused;
+    const Operand operands[] = {
+        {"wire", wire, at::kInt}, {"expert_word0", expert_word0, at::kLong}, {"hist", hist, at::kInt},
+        {"expert_hist0", expert_hist0, at::kLong}, {"rate", rate, at::kInt}, {"kperm", kperm, at::kShort},
+        {"table", table, at::kByte, 16}, {"wscale", wscale, at::kFloat}, {"x", x, x.scalar_type(), route_tiles == 1 ? 8 : 16},
+        {"a_scale", a_scale, at::kFloat}, {"offsets", offsets, at::kInt}, {"sorted", sorted, at::kInt},
+        {"rw", rw, at::kFloat, 1, mul_weight ? read : unused}, {"item_off", item_off, at::kInt},
+        {"zeros", zeros, at::kByte, 4}, {"part", part, at::kFloat, 1, split},
+        {"arrive", arrive, at::kInt, 1, split}, {"dump_buf", dump_buf, at::kByte, 8, dump ? write : unused},
+        {"out", out, at::kBFloat16, 4, write},
+    };
+    for (const auto& v : operands) {
+        const auto& t = v.t;
+        TORCH_CHECK(t.device() == wire.device(), v.name, " must be on ", wire.device());
+        TORCH_CHECK(t.scalar_type() == v.dtype && t.layout() == at::kStrided, v.name, " requires strided ", v.dtype);
+        TORCH_CHECK(&t == &out || t.is_contiguous(), v.name, " must be contiguous");
+        if (v.access == unused) continue;
+        const auto align = std::max<int64_t>(v.align, t.element_size());
+        TORCH_CHECK(reinterpret_cast<uintptr_t>(t.data_ptr()) % align == 0, v.name, " must be ", align, "-byte aligned");
+    }
+    const int ntab = mode == 0 ? 2 : 1, ng = mode == 0 ? 1 : 2;
+    TORCH_CHECK(table.dim() == 3 && table.size(1) == ntab && table.size(2) == TAB, "table [E, NTAB, 16384]");
+    const auto E = table.size(0), routes = sorted.numel();
+    TORCH_CHECK(E < INT_MAX && 0 <= e0 && e0 <= e1 && e1 <= E, "expert range");
+    TORCH_CHECK(expert_word0.numel() == E && expert_hist0.numel() == E && rate.numel() == E, "expert offsets and rate [E]");
+    TORCH_CHECK(wscale.dim() == 3 && wscale.size(0) == E && wscale.size(1) == ntab, "wscale [E, NTAB, N]");
+    const auto N = wscale.size(2), Kx = KS * ng * KSTEP;
+    TORCH_CHECK(N > 0 && N <= INT_MAX && N % TILE == 0, "rows must be a positive multiple of ", TILE);
+    TORCH_CHECK(kperm.numel() == E * KS * ng, "kperm [E, KS * groups]");
+    TORCH_CHECK(wire.numel() / (N / TILE * KS * WARPS * 3 * 32) >= E && hist.numel() >= E * KS * 3 * HIST_LANES,
+                "wire and history must hold at least the R3 units for each expert");
+    TORCH_CHECK(offsets.numel() == E + 1 && item_off.numel() == E + 1, "offsets and item_off [E + 1]");
+    TORCH_CHECK(routes <= INT_MAX && routes % top_k == 0, "sorted must hold whole tokens of top_k routes");
+    const auto rows = a_row_mode == 0 ? routes / top_k : routes;
+    TORCH_CHECK(x.dim() == 2 && x.element_size() == 1 && x.size(0) == rows + 1 && x.size(1) == Kx &&
+                x.numel() <= INT_MAX, "x requires one byte per element, [rows + 1, K] and 32-bit offsets");
+    TORCH_CHECK(a_scale.numel() >= rows, "a_scale requires one scale per activation row");
+    TORCH_CHECK(!mul_weight || rw.numel() == routes, "rw requires one weight per route");
+    TORCH_CHECK(out.dim() == 2 && out.size(0) == routes && out.size(1) == N && out.stride(1) == 1 &&
+                out.stride(0) <= INT_MAX && (routes <= 1 || (out.stride(0) >= N && out.stride(0) % 2 == 0)),
+                "out [routes, N] requires unit inner stride and separate, aligned rows");
+    TORCH_CHECK(zeros.numel() >= 4096, "zeros requires 4096 bytes");
+    TORCH_CHECK(!dump || (dump_buf.numel() % Kx == 0 && dump_buf.numel() / Kx == wscale.numel()),
+                "dump_buf [E, NTAB, N, K]");
+    if (P > 1) {
+        // Give each active expert one route first. Each further item costs eight routes.
+        const auto live = std::min(E, routes);
+        const auto units = (live + (routes - live) / 8) * (N / TILE);
+        TORCH_CHECK(part.numel() / (P * 2 * TILE * 8) >= units, "part is too small for split-K");
+        TORCH_CHECK(arrive.numel() >= units, "arrive is too small for split-K");
+    }
+    for (const auto& dst : operands) {
+        if (dst.access != write) continue;
+        for (const auto* other = operands; other != &dst; ++other)
+            TORCH_CHECK(other->access == unused || !overlaps(dst.t, other->t),
+                        dst.name, " and ", other->name, " overlap");
+    }
     Params p;
     p.wire = reinterpret_cast<const uint32_t*>(wire.data_ptr<int32_t>());
     p.expert_word0 = expert_word0.data_ptr<int64_t>();
@@ -796,7 +872,6 @@ void forward(int64_t mode, int64_t route_tiles, bool dump,
     p.a_row_mode = (int)a_row_mode; p.mul_weight = mul_weight ? 1 : 0; p.l2_hint = l2_hint ? 1 : 0;
     p.xzero = (int)((x.size(0) - 1) * x.size(1));
     p.limit = std::isfinite(limit) ? (float)limit : std::numeric_limits<float>::infinity();
-    TORCH_CHECK(!p.mul_weight || p.rw, "route weights required");
     auto st = at::cuda::getCurrentCUDAStream();
     if (dump) run<true>(mode, route_tiles, &p, (int)grid, st); else run<false>(mode, route_tiles, &p, (int)grid, st);
 }
