@@ -168,7 +168,7 @@ if _TL is not None:
                              MEMORY: _TL.constexpr, L: _TL.constexpr,
                              WINDOW: _TL.constexpr, GROUPED: _TL.constexpr,
                              BM: _TL.constexpr, BN: _TL.constexpr, BK: _TL.constexpr):
-        e = _TL.program_id(0)
+        e = _TL.program_id(0).to(_TL.int64)
         pm = _TL.program_id(1)
         pn = _TL.program_id(2)
         if GROUPED:
