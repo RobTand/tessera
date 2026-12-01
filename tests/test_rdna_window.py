@@ -389,6 +389,7 @@ def test_e2m1_input_global(monkeypatch, value):
 
 @pytest.mark.parametrize("limit", [None, float("inf"), 2.])
 def test_native_swiglu_limit(monkeypatch, limit):
+    pytest.importorskip("torch")
     from tessera import rdna_window as w
 
     monkeypatch.setattr(w, "_extension", lambda *_: SimpleNamespace(project=lambda *args: args[-3]))
@@ -398,6 +399,7 @@ def test_native_swiglu_limit(monkeypatch, limit):
 
 @pytest.mark.parametrize("limit", [0., -1., -float("inf"), float("nan"), "invalid"])
 def test_invalid_swiglu_limit(monkeypatch, limit):
+    pytest.importorskip("torch")
     from tessera import rdna_window as w
     from tessera.errors import GrammarError
 

@@ -40,14 +40,13 @@ from __future__ import annotations
 
 import dataclasses
 import math
-from typing import TYPE_CHECKING, Sequence
+from typing import Sequence
+
+import torch
 
 from .errors import GrammarError
-
-if TYPE_CHECKING:
-    import torch
-    from .kernel_window_gemv import WindowGemvUnit
-    from .window_gemm_grouped import PreparedGroupedWindowGemm
+from .kernel_window_gemv import WindowGemvUnit
+from .window_gemm_grouped import PreparedGroupedWindowGemm, prepare_grouped_window_gemm
 
 __all__ = ["NativeWindowMoE", "prepare_native_window_moe", "PackedWindowUnits",
            "SUPPORTED_ACTIVATIONS", "checked_swiglu_limit"]
@@ -242,8 +241,6 @@ def _silu_and_mul(gate: torch.Tensor, up: torch.Tensor, *,
     narrowing.  This adapter widens the bf16 gemm output to fp32 for the
     clamp and activation, then rounds the product once to bf16; it does not
     clamp an unrounded GEMM accumulator."""
-    import torch
-
     if gate.shape != up.shape:
         raise GrammarError(f"gate {tuple(gate.shape)} and up {tuple(up.shape)} must match")
     limit = checked_swiglu_limit(clamp_limit)
@@ -343,8 +340,6 @@ class WindowUnitAxis:
                          schedule, int(rep.tile_words))
 
     def _alloc(self, part: str, unit) -> dict:
-        import torch
-
         e = self.experts
         rep = unit.rep
         words = rep.words
@@ -416,8 +411,6 @@ class WindowUnitAxis:
     def put(self, part: str, expert: int, unit) -> None:
         """Place ``unit`` (a ``WindowGemvUnit``, or a ``WindowLutUnit`` on the
         ``e2m1`` family) in ``expert``'s slot of ``part``."""
-        import torch
-
         part = str(part)
         expert = int(expert)
         if not 0 <= expert < self.experts:
@@ -495,8 +488,6 @@ class WindowUnitAxis:
 
     def finish(self) -> dict:
         """The finished SoA per part; no copying, and incomplete slots refuse."""
-        import torch
-
         out = {}
         for part, slot in self._slots.items():
             missing = [e for e in range(self.experts) if e not in self._filled[part]]
@@ -541,8 +532,6 @@ class WindowUnitAxis:
 
     def named_tensors(self):
         """Declare each tensor in the current axis slots by reference."""
-        import torch
-
         for part, slot in self._slots.items():
             for field, value in slot.items():
                 if isinstance(value, torch.Tensor):
@@ -550,7 +539,9 @@ class WindowUnitAxis:
 
     def resident_bytes(self) -> int:
         """Bytes the allocated slots hold (packed constants only)."""
-        return sum(t.numel() * t.element_size() for _, t in self.named_tensors())
+        return sum(t.numel() * t.element_size()
+                   for slot in self._slots.values() for t in slot.values()
+                   if isinstance(t, torch.Tensor))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -606,8 +597,6 @@ class PackedWindowMoeBundles:
         table views are declared by reference; :meth:`resident_bytes` charges
         their backing allocation once.
         """
-        import torch
-
         for role in ("gate", "up", "down"):
             bundle = getattr(self, role)
             for field in dataclasses.fields(bundle):
@@ -698,8 +687,6 @@ def prepare_native_window_moe(
     there is no arithmetic argument.  ``activation`` must be in
     :data:`SUPPORTED_ACTIVATIONS`.
     """
-    from .window_gemm_grouped import prepare_grouped_window_gemm
-
     if activation not in SUPPORTED_ACTIVATIONS:
         raise GrammarError(
             f"activation {activation!r} is not served; supported: {SUPPORTED_ACTIVATIONS}"

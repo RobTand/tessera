@@ -7,7 +7,6 @@ from operator import index
 from pathlib import Path
 
 from .errors import GrammarError
-from .native_window_moe import checked_swiglu_limit
 from .rdna_quant import SUPPORTED_RDNA_ARCHS
 from .jit_build_lock import GUARDED_BUILD_SUFFIX, jit_build_lock
 from .load_built import refuse_build
@@ -177,6 +176,8 @@ def dense(x, weight, *, a_scale=None, input_global=1., a4_mode="grouped"):
 def routed_gate_up(x, gates, ups, routes, *, a_scale=None, input_global=1., a4_mode="grouped",
                    fused=True, limit=inf):
     """Return sorted SwiGLU rows, or flat [routes,2*N] gate/up projections with fused=False."""
+    from .native_window_moe import checked_swiglu_limit
+
     checked = checked_swiglu_limit(None if limit == inf else limit)
     return _project(x, gates, ups, routes, 2 if fused else 1, 0, a_scale, input_global,
                     a4_mode, inf if checked is None else checked, None)
