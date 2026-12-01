@@ -10345,6 +10345,7 @@ With a 128-byte-aligned base, the wave reads two 128-byte lines.
 A whole group per lane would space 16-byte loads 32 bytes apart and touch eight lines per instruction.
 
 `tests/csrc/check_rdna_wmma_arith.py` hashes the HIP code object and checks its instructions, registers and spills.
+All 32 lanes consume the WMMA result before lane zero writes it. The checker rejects an EXEC mask before WMMA.
 On `gfx1201` it loads that object to measure FP8 subnormals, NaNs, folded FP16 products, rounding, alignment and K-group cancellation.
 The JSON receipt retains the observed cancellation mask for each instruction and exponent.
 On `gfx1151` the probe records the FP16 and BF16 cancellation residuals, including the sign of the accumulator bias.

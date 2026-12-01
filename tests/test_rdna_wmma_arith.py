@@ -20,7 +20,8 @@ def control(arch, live):
     kernels = {}
     for kind in [*kinds, "folded_f16"]:
         op = "v_wmma_f32_16x16x16_" + kind.removeprefix("folded_")
-        kernels[kind] = dict(vgprs=12, sgprs=16, private_bytes=0, sgpr_spills=0, vgpr_spills=0, isa=[op])
+        kernels[kind] = dict(vgprs=12, sgprs=16, private_bytes=0, sgpr_spills=0, vgpr_spills=0,
+                             last_wmma_line=4, first_exec_write_line=5, isa=[op])
     for dtype in ("bf16", "f16"):
         for quant, isa in [("fp8", ["load128", "store64"]), ("e2m1", ["load64", "store16"])]:
             kernels[f"{quant}_{dtype}"] = dict(vgprs=48, sgprs=24, private_bytes=0, sgpr_spills=0,
@@ -76,6 +77,7 @@ def test_receipt_scope_and_mutations():
         (("schema",), "v0"), (("code_object_sha256",), "abc"), (("compiler",), ""),
         (("device", "arch"), "gfx1151"), (("device", "wave_size"), 64),
         (("kernels", "f16", "isa"), []), (("kernels", "folded_f16", "vgpr_spills"), 1),
+        (("kernels", "folded_f16", "first_exec_write_line"), 3),
         (("kernels", "e2m1_bf16", "private_bytes"), 4), (("kernels", "fp8_f16", "sgpr_spills"), 2),
         (("kernels", "fp8_bf16", "isa"), ["store64"]), (("kernels", "bf16", "vgprs"), 0),
         (("probes", "fp8_fp8", "subnormal_pairs_exact"), 195),

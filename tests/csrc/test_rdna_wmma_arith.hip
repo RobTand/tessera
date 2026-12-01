@@ -122,7 +122,10 @@ __device__ __forceinline__ void atom(const Atom& x, Result* out) {
         }
         d = wmma_f32_fp16(a, b, d);
     }
-    if (!lane) out[blockIdx.x] = {__builtin_bit_cast(uint32_t, float(d[0])), folded};
+    uint32_t word = __builtin_bit_cast(uint32_t, float(d[0]));
+    // All lanes must consume WMMA before the compiler narrows EXEC for the store.
+    asm volatile("" : "+v"(word));
+    if (!lane) out[blockIdx.x] = {word, folded};
 }
 
 #define PROBE(name, op) extern "C" __global__ void name(const Atom* input, Result* out) { atom<Op::op>(input[blockIdx.x], out); }

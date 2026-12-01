@@ -213,8 +213,14 @@ def validate(receipt, *, arch, mode):
     for name, isa in expected.items():
         row = receipt["kernels"][name]
         fields = ("vgprs", "sgprs", "private_bytes", "vgpr_spills", "sgpr_spills")
-        require(isinstance(row, dict) and set(row) == {"isa", *fields}, name + " fields")
+        wmma = isa[0].startswith(OPCODE)
+        order = {"last_wmma_line", "first_exec_write_line"} if wmma else set()
+        require(isinstance(row, dict) and set(row) == {"isa", *fields} | order, name + " fields")
         require(row["isa"] == isa, f"{name} ISA, found {row['isa']}, require {isa}")
+        if wmma:
+            last, first = row["last_wmma_line"], row["first_exec_write_line"]
+            require(type(last) is int and last > 0 and (first is None or type(first) is int and first > last),
+                    name + " WMMA instruction order")
         for field in fields:
             n = row.get(field)
             require(type(n) is int and (n > 0 if field in ("vgprs", "sgprs") else n == 0), f"{name} {field}={n}")
@@ -281,6 +287,8 @@ def inspect(arch, notes, disassembly):
     memory_ops = {"load128": r"load_(?:b128|dwordx4)", "load64": r"load_(?:b64|dwordx2)",
                   "store64": r"store_(?:b64|dwordx2)", "store16": r"store_(?:b16|short)"}
     bodies = dict(re.findall(r"(?ms)^[0-9a-f]+ <([^>]+)>:\n(.*?)(?=^[0-9a-f]+ <|\Z)", disassembly))
+    exec_write = re.compile(r"\b(?:v_cmpx_\w+|s_\w*(?:saveexec|wrexec)_b(?:32|64)|"
+                            r"s_(?!cmp|bitcmp|cbranch|store)\w+\s+exec(?:_lo|_hi)?\s*,)")
     require(re.search(r"amdhsa.target:\s+[\'\"]?amdgcn-amd-amdhsa--" + arch + r"\b", notes), "ELF target " + arch)
     result = {}
     for entry in re.split(r"(?m)^  - (?=\.)", notes.partition("amdhsa.kernels:")[2])[1:]:
@@ -291,17 +299,25 @@ def inspect(arch, notes, disassembly):
         if "rdna_fp8_per_token_dynamic_kernel" in name or "rdna_e2m1_group16_ue4m3_static_kernel" in name:
             dtype = "bf16" if "bfloat16" in name.lower() else "f16"
             name = ("fp8_" if "rdna_fp8" in name else "e2m1_") + dtype
-        body = bodies.get(symbol, "")
+        body = re.sub(r"(?m)(?://|;).*$", "", bodies.get(symbol, ""))
         require(name in kernels(arch) and name not in result and body, "code object symbol " + symbol)
         isa = []
+        order = {}
         for op in kernels(arch)[name]:
             pattern = (r"\b(?:global|flat|buffer)_" + memory_ops[op] + r"\b" if op in memory_ops
                        else r"\b" + op + r"\b")
             if re.search(pattern, body):
                 isa.append(op)
+                if op.startswith(OPCODE):
+                    last = max(m.start() for m in re.finditer(pattern, body))
+                    first = exec_write.search(body)
+                    if first and first.start() < last:
+                        raise ValueError(f"{name} writes EXEC with {first[0]} before its last WMMA")
+                    order = dict(last_wmma_line=1 + body.count("\n", 0, last),
+                                 first_exec_write_line=1 + body.count("\n", 0, first.start()) if first else None)
         result[name] = dict(isa=isa, vgprs=int(metadata["vgpr_count"]), sgprs=int(metadata["sgpr_count"]),
                             private_bytes=int(metadata["private_segment_fixed_size"]),
-                            vgpr_spills=int(metadata["vgpr_spill_count"]), sgpr_spills=int(metadata["sgpr_spill_count"]))
+                            vgpr_spills=int(metadata["vgpr_spill_count"]), sgpr_spills=int(metadata["sgpr_spill_count"]), **order)
     return result
 
 

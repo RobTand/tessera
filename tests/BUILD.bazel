@@ -2133,6 +2133,7 @@ ts_py_library(
         "test_rdna_quant_contract.py",
         "test_rdna_regdirect.py",
         "test_rdna_wmma_arith.py",
+        "test_rdna_wmma_arith_probe.py",
         "test_recipe_table.py",
         "test_refit_trailing.py",
         "test_refit_trailing_bytes.py",
@@ -9981,6 +9982,7 @@ ts_py_library(
         "test_rdna_quant_contract.py",
         "test_rdna_regdirect.py",
         "test_rdna_wmma_arith.py",
+        "test_rdna_wmma_arith_probe.py",
         "test_recipe_table.py",
         "test_refit_trailing.py",
         "test_refit_trailing_bytes.py",
@@ -16095,6 +16097,38 @@ ts_py_library(
         "//experiments:bench_rdna_suite",
         "//src/tessera:__init___cycle",
         "//src/tessera:bf16_route_cycle",
+        ":csrc/check_rdna_wmma_arith",
+    ],
+)
+
+ts_py_test(
+    name = "test_rdna_wmma_arith_probe",
+    path = "tests/test_rdna_wmma_arith_probe.py",
+    library = ":test_rdna_wmma_arith_probe_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_rdna_wmma_arith_probe.bytes",
+    path = "tests/test_rdna_wmma_arith_probe.py",
+    library = ":test_rdna_wmma_arith_probe_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_rdna_wmma_arith_probe_lib",
+    srcs = [
+        "test_rdna_wmma_arith_probe.py",
+    ],
+    deps = [
         ":csrc/check_rdna_wmma_arith",
     ],
 )
