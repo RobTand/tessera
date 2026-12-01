@@ -451,3 +451,41 @@ def test_plugins(pytestconfig):
     path = probe_project.relative_to(tmp_path).as_posix()
     nodes = run_bazel_probe(tmp_path, tmp_path / 'action', path, PYTEST_ADDOPTS='--strict-markers')
     assert nodes == {path + '::test_plugins': 'passed'}
+
+
+@pytest.mark.parametrize('scheduler', ['bazel', 'xdist'])
+def test_explicit_xdist_group_stays_united_across_fixture_components(tmp_path, probe_project, scheduler):
+    probe_project.write_text("""import pytest
+
+@pytest.mark.xdist_group(name='joined')
+def test_with_alpha(alpha): pass
+
+@pytest.mark.xdist_group(name='joined')
+def test_with_charlie(charlie): pass
+
+@pytest.mark.xdist_group(name='joined')
+def test_plain(): pass
+
+def test_other(bravo): pass
+""")
+    path = probe_project.relative_to(tmp_path).as_posix()
+    joined = ['alpha', 'charlie', 'test_with_alpha', 'test_with_charlie', 'test_plain']
+    other = ['bravo', 'test_other']
+    if scheduler == 'bazel':
+        for i in range(2):
+            private = tmp_path / str(i)
+            run_bazel_probe(tmp_path, private, path, TEST_TOTAL_SHARDS='2',
+                            TEST_SHARD_INDEX=str(i), TEST_SHARD_STATUS_FILE=str(private / 'status'))
+    else:
+        env = dict(os.environ, PYTHONPATH=str(ROOT / 'tools/ci'), GATE_ASSIGNED_FILES=json.dumps([path]),
+                   GATE_DESELECT='[]', GATE_TEST_TIMEOUTS='{}', PYTEST_DISABLE_PLUGIN_AUTOLOAD='1')
+        result = subprocess.run([sys.executable, '-m', 'pytest', '-p', 'xdist.plugin', '-p', 'gate_collect',
+                                 '-n', '2', '--dist=loadgroup', '--no-loadscope-reorder', path],
+                                cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60)
+        assert result.returncode == 0, result.stdout + result.stderr
+    events = [line.split() for line in (tmp_path / 'events').read_text().splitlines()]
+    owners = dict(events)
+    assert {owners[name] for name in joined} == {owners['test_plain']}, events
+    assert {owners[name] for name in other} == {owners['bravo']}, events
+    assert owners['test_plain'] != owners['bravo'], events
+    assert sorted(name for name, _ in events) == sorted(joined + other)

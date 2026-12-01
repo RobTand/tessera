@@ -38,25 +38,31 @@ def _module_fixtures(item):
     return {name for root in info.initialnames for name in visit(root, ())}
 
 
+def _group_names(item):
+    return {str(mark.args[0] if mark.args else mark.kwargs.get('name', 'default'))
+            for mark in item.iter_markers('xdist_group')}
+
+
 def _fixture_components(items):
-    """Yield connected fixture consumers first, then individual tests."""
+    """Yield connected fixture or xdist-group consumers first, then individual tests."""
     users = defaultdict(list)
-    fixtures = {}
+    keys = {}
     for item in items:
-        fixtures[item] = [(item.path, name) for name in _module_fixtures(item)]
-        for fixture in fixtures[item]:
-            users[fixture].append(item)
-    for fixture in sorted(users):
-        if fixture in users:
+        keys[item] = ([('fixture', item.path.as_posix(), name) for name in _module_fixtures(item)]
+                      + [('group', name) for name in _group_names(item)])
+        for key in keys[item]:
+            users[key].append(item)
+    for key in sorted(users):
+        if key in users:
             group = []
-            pending = [fixture]
+            pending = [key]
             while pending:
                 for item in users.pop(pending.pop(), ()):
-                    if item in fixtures:
-                        pending.extend(fixtures.pop(item))
+                    if item in keys:
+                        pending.extend(keys.pop(item))
                         group.append(item)
             yield True, group
-    for item in sorted(fixtures, key=lambda item: item.nodeid):
+    for item in sorted(keys, key=lambda item: item.nodeid):
         yield False, [item]
 
 
@@ -75,8 +81,7 @@ def _schedule(config, items):
             if not shared:
                 break
             # xdist joins every mark on an item. Give all consumers the same set.
-            names = {str(mark.args[0] if mark.args else mark.kwargs.get('name', 'default'))
-                     for item in group for mark in item.iter_markers('xdist_group')}
+            names = {name for item in group for name in _group_names(item)}
             names.add(f'tessera_fixture_{i}')
             for item in group:
                 for name in sorted(names):
