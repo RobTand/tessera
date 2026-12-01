@@ -233,7 +233,7 @@ class PreparedA4Wire:
         self.epilogue = torch.cat([u.epilogue_for(input_global_scale) for u in self.units])
 
     def __call__(self, x, *, expert_offsets=None, route_ids=None, num_routes=None, out_dtype=torch.bfloat16):
-        require_native_fp4_mma("packed A4 geometry")
+        require_native_fp4_mma("packed A4 geometry", x.device)
         u = self.unit
         if u.rows % 64 or u.cols % 128:
             raise GrammarError("packed A4 native blocks require rows divisible by sixty four and columns by one hundred twenty eight")
@@ -256,11 +256,12 @@ class PreparedA4Wire:
             tokens = offsets = u.rates
         a, sa = a4_quantize_activation(x, self.gs)
         out = torch.empty((m, u.rows), device=x.device, dtype=torch.float32)
-        _a4_wire_gemm_kernel[(len(self.units), max(1, _TRITON.cdiv(m, 64)), u.rows // 64)](
-            a, sa.view(torch.uint8), self.body, u.starts, u.rates, u.code_starts,
-            self.codes, u.labels, self.initial, self.nibbles, self.lut, self.epilogue,
-            tokens, offsets, out, m, u.rows, u.cols, u.body.numel(),
-            u.body.numel(), u.codes.numel(), u.nibbles.numel(),
-            MEMORY=u.memory, L=u.window_bits, WINDOW=u.body_kind == "window",
-            GROUPED=grouped, BM=64, BN=64, BK=128, num_warps=4, num_stages=2)
+        with torch.cuda.device_of(x):
+            _a4_wire_gemm_kernel[(len(self.units), max(1, _TRITON.cdiv(m, 64)), u.rows // 64)](
+                a, sa.view(torch.uint8), self.body, u.starts, u.rates, u.code_starts,
+                self.codes, u.labels, self.initial, self.nibbles, self.lut, self.epilogue,
+                tokens, offsets, out, m, u.rows, u.cols, u.body.numel(),
+                u.body.numel(), u.codes.numel(), u.nibbles.numel(),
+                MEMORY=u.memory, L=u.window_bits, WINDOW=u.body_kind == "window",
+                GROUPED=grouped, BM=64, BN=64, BK=128, num_warps=4, num_stages=2)
         return out if out_dtype == torch.float32 else out.to(out_dtype)

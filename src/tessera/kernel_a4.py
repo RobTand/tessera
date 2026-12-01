@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import importlib
 import math
+from functools import cache
 from dataclasses import dataclass, fields as dataclass_fields
 from typing import Mapping
 
@@ -67,21 +68,20 @@ _FP4_TRITON_PREFERENCE = ("tokenspeed_triton", "triton")
 
 
 def _load_triton():
-    """``(triton, tl, name)`` of the first importable build, or three ``None`` values."""
+    """Return the first importable build, language, name and optional version."""
     for name in _FP4_TRITON_PREFERENCE:
         try:
             triton = importlib.import_module(name)
             tl = importlib.import_module(f"{name}.language")
         except Exception:  # noqa: BLE001 -- absence is the only signal
             continue
-        return triton, tl, name
-    return None, None, None
+        return triton, tl, name, getattr(triton, "__version__", None)
+    return None, None, None, None
 
 
-_TRITON, _TL, _TRITON_NAME = _load_triton()
+_TRITON, _TL, _TRITON_NAME, _TRITON_VERSION = _load_triton()
 
-#: ``{"error": str}`` after a refused probe, ``{"ok": True, ...}`` after a pass.
-_probe_cache: "dict" = {}
+_probe_cache: dict[tuple, tuple[str, ...] | str] = {}
 
 
 def native_fp4_backend() -> "str | None":
@@ -89,78 +89,62 @@ def native_fp4_backend() -> "str | None":
     return _TRITON_NAME
 
 
-def native_fp4_mma_ptx_tokens() -> "list[str]":
-    """The FP4-relevant instructions the probe kernel's PTX carries."""
-    require_native_fp4_mma("native_fp4_mma_ptx_tokens")
-    return list(_probe_cache["tokens"])
+def native_fp4_mma_ptx_tokens() -> list[str]:
+    """The FP4 instructions from the probe on the current CUDA device."""
+    return list(_native_fp4_tokens("native_fp4_mma_ptx_tokens", None))
 
 
-def _require_kernels_defined(context: str):
+def require_native_fp4_mma(context: str, device=None) -> None:
+    """Require native FP4 MMA on the target CUDA device. Default to the current device."""
+    _native_fp4_tokens(context, device)
+
+
+@cache
+def _probe_key(index, name, version):
+    return index, torch.cuda.get_device_capability(index), name, version
+
+
+def _native_fp4_tokens(context, device):
     if _TRITON is None:
-        raise GrammarError(
-            f"{context}: no Triton is importable; the A4 span-2 kernels need a "
-            f"build that lowers block-scaled FP4 MMA (tried "
-            f"{list(_FP4_TRITON_PREFERENCE)})")
+        raise GrammarError(f"{context}: no Triton is importable (tried {list(_FP4_TRITON_PREFERENCE)})")
+    target = torch.device("cuda" if device is None else device)
+    if target.type != "cuda":
+        raise GrammarError(f"{context}: FP4 MMA needs a CUDA device, got {target}")
+    try:
+        index = torch.cuda.current_device() if target.index is None else target.index
+        key = _probe_key(index, _TRITON_NAME, _TRITON_VERSION)
+    except Exception as exc:
+        raise GrammarError(f"{context}: cannot query {target}: {exc}") from exc
+    if key not in _probe_cache:
+        try:
+            with torch.cuda.device(index):
+                _probe_cache[key] = _probe_native_fp4(torch.device("cuda", index))
+        except Exception as exc:
+            _probe_cache[key] = f"{_TRITON_NAME} FP4 MMA probe failed on cuda:{index}: {exc}"
+    result = _probe_cache[key]
+    if isinstance(result, str):
+        raise GrammarError(f"{context}: {result}")
+    return result
 
 
-def require_native_fp4_mma(context: str) -> None:
-    """Refuse, by name, a launch whose backend would not execute FP4 MMA."""
-    _require_kernels_defined(context)
-    if _probe_cache.get("error") is not None:
-        raise GrammarError(f"{context}: {_probe_cache['error']}")
-    if _probe_cache.get("ok"):
-        return
-    # The capability probe is deliberately the simplest possible known
-    # answer: every E2M1 code is 1.0 (packed 0x22), every E4M3 scale is 1.0,
-    # so a correct m16n8k64 e2m1 x e2m1 block-scaled MMA returns exactly K on
-    # every output element.  No reference packing is involved, so a failure
-    # cannot be a harness-shaped bug reading as a hardware one.
-    try:
-        dev = torch.device("cuda")
-        bk = 64
-        a = torch.full((16, bk // 2), 0x22, dtype=torch.uint8, device=dev)
-        b = torch.full((bk // 2, 16), 0x22, dtype=torch.uint8, device=dev)
-        ones = torch.full((16, bk // 16), 0x38, dtype=torch.uint8,
-                          device=dev).view(torch.float8_e4m3fn)
-        out = torch.empty((16, 16), dtype=torch.float32, device=dev)
-        _fp4_mma_probe_kernel[(1, 1)](a, ones, b, ones, out, BM=16, BN=16, BK=bk)
-        torch.cuda.synchronize()
-    except Exception as exc:  # noqa: BLE001 -- the capability refusal
-        message = (
-            f"{_TRITON_NAME} cannot compile or run block-scaled FP4 MMA for this "
-            f"device ({type(exc).__name__}: {exc}); the A4 span-2 native kernels "
-            "refuse rather than emulating the multiply in bf16")
-        _probe_cache["error"] = message
-        raise GrammarError(f"{context}: {message}") from exc
-    if not bool(torch.allclose(out, torch.full_like(out, float(bk)),
-                               rtol=0.0, atol=1e-4)):
-        message = (
-            f"{_TRITON_NAME}'s block-scaled FP4 MMA failed its known-answer gate: "
-            f"ones x ones over K={bk} must return {bk} everywhere, got "
-            f"[{float(out.min())}, {float(out.max())}]")
-        _probe_cache["error"] = message
-        raise GrammarError(f"{context}: {message}")
-    try:
-        cached = _fp4_mma_probe_kernel.device_caches[torch.cuda.current_device()][0]
-        compiled = list(cached.values())[-1]
-        ptx = compiled.asm["ptx"]
-    except Exception as exc:  # noqa: BLE001 -- the PTX read is the gate's own step
-        message = (
-            f"{_TRITON_NAME} ran the FP4 MMA probe but its PTX could not be read "
-            f"({type(exc).__name__}: {exc}); the A4 lane holds hardware execution "
-            "to the emitted instruction")
-        _probe_cache["error"] = message
-        raise GrammarError(f"{context}: {message}") from exc
-    tokens = [token for token in ("mxf4nvf4", "mma.sync", "fma.rn.f32") if token in ptx]
+def _probe_native_fp4(dev):
+    # All operand codes and scales represent 1. The dot product must equal K.
+    bk = 64
+    a = torch.full((16, bk // 2), 0x22, dtype=torch.uint8, device=dev)
+    b = torch.full((bk // 2, 16), 0x22, dtype=torch.uint8, device=dev)
+    ones = torch.full((16, bk // 16), 0x38, dtype=torch.uint8,
+                      device=dev).view(torch.float8_e4m3fn)
+    out = torch.empty((16, 16), dtype=torch.float32, device=dev)
+    compiled = _fp4_mma_probe_kernel[(1, 1)](a, ones, b, ones, out, BM=16, BN=16, BK=bk)
+    torch.cuda.synchronize(dev)
+    if not torch.allclose(out, torch.full_like(out, float(bk)), rtol=0.0, atol=1e-4):
+        raise GrammarError(f"ones x ones over K={bk} must return {bk} everywhere, got "
+                           f"[{float(out.min())}, {float(out.max())}]")
+    ptx = compiled.asm["ptx"]
+    tokens = tuple(token for token in ("mxf4nvf4", "mma.sync", "fma.rn.f32") if token in ptx)
     if "mxf4nvf4" not in tokens:
-        message = (
-            f"{_TRITON_NAME} answered the known-answer probe but its PTX carries "
-            f"no block-scaled FP4 MMA instruction (tokens: {tokens}); the A4 lane "
-            "refuses an emulated multiply")
-        _probe_cache["error"] = message
-        raise GrammarError(f"{context}: {message}")
-    _probe_cache.update(ok=True, tokens=tokens, known_answer=float(bk))
-    return None
+        raise GrammarError(f"probe PTX has no block-scaled FP4 MMA instruction (tokens: {tokens})")
+    return tokens
 
 
 def _unit_dtype(tensor: torch.Tensor, context: str) -> torch.Tensor:
@@ -779,7 +763,7 @@ def a4_span2_gemm(
     a float is accepted for development callers and is frozen here, but a
     captured forward must pass the tensor so no host read sits in the call.
     """
-    require_native_fp4_mma("a4_span2_gemm")
+    require_native_fp4_mma("a4_span2_gemm", a_packed.device)
     unit._check("a4_span2_gemm")
     _require_unit_tensor(unit, "a4_span2_gemm")
     if a_packed.dim() != 2 or a_packed.shape[1] * 2 != unit.cols:
@@ -810,14 +794,15 @@ def a4_span2_gemm(
     epilogue = epilogue.to(torch.float32).reshape(1).contiguous()
     out = torch.empty((M, unit.rows), dtype=out_dtype, device=a_packed.device)
     grid = (max(1, -(-M // block_m)), unit.rows // block_n)
-    _a4_span2_gemm_kernel[grid](
-        a_packed, a_scale, unit.select, unit.label, unit.point, unit.nibbles,
-        unit.lut_bytes.view(torch.uint8), unit.label_lut, unit.code_nibbles, out, epilogue,
-        M, unit.rows, unit.cols,
-        MEMORY=unit.memory, PAD=8, RATE=unit.rate,
-        BM=block_m, BN=block_n, BK=block_k,
-        num_warps=num_warps, num_stages=num_stages,
-    )
+    with torch.cuda.device_of(a_packed):
+        _a4_span2_gemm_kernel[grid](
+            a_packed, a_scale, unit.select, unit.label, unit.point, unit.nibbles,
+            unit.lut_bytes.view(torch.uint8), unit.label_lut, unit.code_nibbles, out, epilogue,
+            M, unit.rows, unit.cols,
+            MEMORY=unit.memory, PAD=8, RATE=unit.rate,
+            BM=block_m, BN=block_n, BK=block_k,
+            num_warps=num_warps, num_stages=num_stages,
+        )
     return out
 
 
@@ -854,7 +839,7 @@ def a4_span2_grouped_gemm(
     ``num_routes`` is the row-axis extent the caller's dispatch actually uses
     (repeated token ids admitted); it defaults to ``token_ids.numel()``.
     """
-    require_native_fp4_mma("a4_span2_grouped_gemm")
+    require_native_fp4_mma("a4_span2_grouped_gemm", a_packed.device)
     stack._check("a4_span2_grouped_gemm")
     for name in ("select", "label", "point", "nibbles", "lut_bytes", "label_lut",
                  "code_nibbles", "globals"):
@@ -897,19 +882,20 @@ def a4_span2_grouped_gemm(
     partial = torch.empty((int(num_routes), stack.rows), dtype=torch.float32,
                           device=device)
     grid = (stack.experts, max(1, -(-int(num_routes) // block_m)), stack.rows // block_n)
-    _a4_span2_grouped_kernel[grid](
-        a_packed, a_scale, token_ids, expert_offsets,
-        stack.select, stack.label, stack.point, stack.nibbles,
-        stack.lut_bytes.view(torch.uint8), stack.label_lut, stack.code_nibbles,
-        epilogues, partial,
-        stack.rows, stack.cols, int(num_routes),
-        int(stack.select.shape[1]), int(stack.label.shape[1]), int(stack.point.shape[1]),
-        int(stack.nibbles.shape[1]), int(stack.code_nibbles.shape[1]),
-        int(stack.lut_bytes.shape[1]), int(stack.label_lut.shape[1]),
-        MEMORY=stack.memory, PAD=8, RATE=stack.rate,
-        BM=block_m, BN=block_n, BK=block_k,
-        num_warps=num_warps, num_stages=num_stages,
-    )
+    with torch.cuda.device_of(a_packed):
+        _a4_span2_grouped_kernel[grid](
+            a_packed, a_scale, token_ids, expert_offsets,
+            stack.select, stack.label, stack.point, stack.nibbles,
+            stack.lut_bytes.view(torch.uint8), stack.label_lut, stack.code_nibbles,
+            epilogues, partial,
+            stack.rows, stack.cols, int(num_routes),
+            int(stack.select.shape[1]), int(stack.label.shape[1]), int(stack.point.shape[1]),
+            int(stack.nibbles.shape[1]), int(stack.code_nibbles.shape[1]),
+            int(stack.lut_bytes.shape[1]), int(stack.label_lut.shape[1]),
+            MEMORY=stack.memory, PAD=8, RATE=stack.rate,
+            BM=block_m, BN=block_n, BK=block_k,
+            num_warps=num_warps, num_stages=num_stages,
+        )
     if out_dtype != torch.float32:
         partial = partial.to(out_dtype)
     return partial
@@ -937,7 +923,7 @@ def a4_decode_states_at(unit: A4Unit, ks: torch.Tensor, ps: torch.Tensor):
     for the listed column/pair pairs, so a mismatch can name which field read
     wrong instead of only that the tile differs.
     """
-    require_native_fp4_mma("a4_decode_states_at")
+    require_native_fp4_mma("a4_decode_states_at", unit.select.device)
     unit._check("a4_decode_states_at")
     _require_unit_tensor(unit, "a4_decode_states_at")
     if ks.numel() != ps.numel():
@@ -946,13 +932,14 @@ def a4_decode_states_at(unit: A4Unit, ks: torch.Tensor, ps: torch.Tensor):
     ps = ps.to(torch.int32).contiguous()
     n = int(ks.numel())
     out = [torch.empty(n, dtype=torch.int32, device=unit.select.device) for _ in range(9)]
-    _a4_state_dump_kernel[(triton_cdiv(n, 128),)](
-        unit.select, unit.label, unit.point, unit.code_nibbles, unit.label_lut,
-        ks, ps, int(unit.rows // unit.arity // 2), int(unit.rows // unit.arity),
-        *out, n,
-        MEMORY=unit.memory, PAD=8, RATE=unit.rate, POINTS=1 << (unit.rate - 1),
-        BLOCK=128,
-    )
+    with torch.cuda.device_of(unit.select):
+        _a4_state_dump_kernel[(triton_cdiv(n, 128),)](
+            unit.select, unit.label, unit.point, unit.code_nibbles, unit.label_lut,
+            ks, ps, int(unit.rows // unit.arity // 2), int(unit.rows // unit.arity),
+            *out, n,
+            MEMORY=unit.memory, PAD=8, RATE=unit.rate, POINTS=1 << (unit.rate - 1),
+            BLOCK=128,
+        )
     return tuple(out)
 
 
@@ -968,7 +955,7 @@ def a4_decode_span2_tile(unit: A4Unit, *, block: int = 64):
     cols//16]`` E4M3 byte tile.  The tests rebuild ``materialize_stock``'s
     ``[rows, cols/2]`` code tile from these and hold them byte for byte.
     """
-    require_native_fp4_mma("a4_decode_span2_tile")
+    require_native_fp4_mma("a4_decode_span2_tile", unit.select.device)
     unit._check("a4_decode_span2_tile")
     _require_unit_tensor(unit, "a4_decode_span2_tile")
     pairs = unit.rows // unit.arity // 2
@@ -978,14 +965,15 @@ def a4_decode_span2_tile(unit: A4Unit, *, block: int = 64):
     scale = torch.empty((unit.rows, unit.cols // unit.half),
                         dtype=torch.float8_e4m3fn, device=unit.select.device)
     grid = (-(-half // block), -(-pairs // block))
-    _a4_decode_dump_kernel[grid](
-        unit.select, unit.label, unit.point, unit.label_lut, unit.code_nibbles, va, vb,
-        unit.rows, unit.cols,
-        MEMORY=unit.memory, PAD=8, RATE=unit.rate, KP=block, PP=block,
-        num_warps=4,
-    )
-    groups = unit.cols // unit.half
-    _a4_dump_scales_kernel[(triton_cdiv(unit.rows * groups, block),)](
-        unit.nibbles, unit.lut_bytes.view(torch.uint8), scale.view(torch.uint8),
-        unit.rows, groups, BLOCK=block)
+    with torch.cuda.device_of(unit.select):
+        _a4_decode_dump_kernel[grid](
+            unit.select, unit.label, unit.point, unit.label_lut, unit.code_nibbles, va, vb,
+            unit.rows, unit.cols,
+            MEMORY=unit.memory, PAD=8, RATE=unit.rate, KP=block, PP=block,
+            num_warps=4,
+        )
+        groups = unit.cols // unit.half
+        _a4_dump_scales_kernel[(triton_cdiv(unit.rows * groups, block),)](
+            unit.nibbles, unit.lut_bytes.view(torch.uint8), scale.view(torch.uint8),
+            unit.rows, groups, BLOCK=block)
     return va, vb, scale
