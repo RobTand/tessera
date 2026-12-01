@@ -140,7 +140,7 @@ def test_launch_refusals():
 
 @pytest.mark.parametrize("mode", [0, 2])
 @pytest.mark.parametrize("splits", [1, 2])
-def test_residual_graph_replay(mode, splits):
+def test_residual_graph_replay(mode, splits, monkeypatch):
     from tessera import sm86_regdirect as rd
 
     weight, decoded, planes = case(mode, 1)
@@ -154,12 +154,24 @@ def test_residual_graph_replay(mode, splits):
     scale_lo = torch.arange(1, 5, device="cuda") / 16
     graph = torch.cuda.CUDAGraph()
     rd.forward(weight, x, a_mode="e4m3", a_scale=scale, splits=splits)
+    counters = []
+    launch = rd._launch
+
+    def capture_launch(weight, tensors, *args):
+        scratch = dict(zip(rd._POINTERS, (*weight._planes, *tensors)))["arrivals"]
+        if scratch is not None:
+            counters.append(scratch)
+        return launch(weight, tensors, *args)
+
+    monkeypatch.setattr(rd, "_launch", capture_launch)
     with torch.cuda.graph(graph):
         result = rd.forward(weight, x, x_lo=x_lo, a_scale_lo=scale_lo, a_mode="e4m3",
                             a_scale=scale, splits=splits)
     for sign in (1, -1, 1):
         x_lo.copy_(pack(sign * lo))
         graph.replay()
+        if splits > 1:
+            assert len(counters) == 1 and torch.count_nonzero(counters[0]).item() == 0
         combined = (hi + sign * lo * scale_lo[:, None]).cpu().double()
         dots = combined @ decoded[0].view(torch.float8_e4m3fn).double().transpose(1, 2)
         values = dots.float() * planes["wscale"][0, :, None, :]
