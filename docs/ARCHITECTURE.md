@@ -3992,7 +3992,7 @@ is 4.26x at the median |d logprob| and 1.11x at the p99). The grade stays
 now `_validate_tensor_parallel`: a unit above 1 without a receipt at its world
 whose traces executed it is refused by name. The #330 silence ends with the
 world of one: `tensor_parallel.kv_head_replication` publishes the loader's
-rule, checked against `sharding.KV_REPLICAS_ATTRIBUTE` (§3.8).
+rule, checked against `dispatch_spec.KV_REPLICAS_ATTRIBUTE` (§3.8).
 
 Re-stamped 2026-09-14 for the fused coset TCQ trellis (tessera#486).
 `encode.viterbi_columns`'s `auto` now takes `tcq_fused.viterbi_columns_fused`
@@ -7323,7 +7323,7 @@ it describes still runs. Until v29 the block named no replication rule at
 all. The rule the loader enforces is vLLM's own: `QKVParallelLinear` sets
 `num_kv_head_replicas = tp_size // total_num_kv_heads` and its
 `weight_loader` reads `shard_rank = tp_rank // num_kv_head_replicas`, and
-Tessera READS that off the layer (`sharding.KV_REPLICAS_ATTRIBUTE`,
+Tessera READS that off the layer (`dispatch_spec.KV_REPLICAS_ATTRIBUTE`,
 `layer_replicas`) rather than letting the artifact declare it -- the same
 TP-agnostic stance as the rest of this section, and the reason the wire never
 learns the topology. Publishing the rule in the contract would turn it into a
@@ -7336,7 +7336,7 @@ direction nobody checks for. So the contract stayed silent, and the silence
 was gated rather than commented: `tests/test_serving_contract.py`
 (`_unpublished_replication_above_one`) fails whenever `max_world_size` is
 above 1 while the `tensor_parallel` block nowhere names
-`sharding.KV_REPLICAS_ATTRIBUTE`, deriving the attested world from the
+`dispatch_spec.KV_REPLICAS_ATTRIBUTE`, deriving the attested world from the
 packaged contract and the name from the loader's own constant rather than
 typing either, and naming the two exits -- publish the rule, or put the
 attestation back. v29 took the first exit. `tensor_parallel.kv_head_replication`
@@ -8661,7 +8661,9 @@ fused-MoE kernel left the table because this build cannot make it. Resolving the
 stack the dense route's pair set and refuses a serve that did exactly what the
 route intends, so it comes from the route that owns the dispatch
 (`moe_route.census_expected`, the same ownership rule as
-`fp8_gemv.census_expected`). Both derive from `scheme.ROUTE_LAUNCHES`, whose
+`fp8_gemv.census_expected`). Both derive from `scheme.ROUTE_LAUNCHES`. The scheme reader and the contract
+validator share the dispatch and tensor-parallel declarations in `serving.dispatch_spec`.
+The producer plan and validator read the routed unit assignment from `structure`. The table’s
 `structures` axis keeps dense and routed launches distinct. Existing launch
 lookups default to dense; routed FP8 admits only its resident compact-adapter
 launch, in both regimes. The contract's launch derivation passes each cell's
@@ -9253,7 +9255,7 @@ HIP code path, says nothing about gfx1151 numerics, and makes no performance
 claim. No routed-MoE cell: the BF16 MoE builder path was not exercised on HIP.
 
 **A second image, and why it is spelled without a port.**
-`runtime_image._DIGEST_REFERENCE` accepts `repository@sha256:<64 hex>`, and a
+`image_metadata._DIGEST_REFERENCE`, also available through `runtime_image`, accepts `repository@sha256:<64 hex>`, and a
 repository component may not carry a colon, so a private registry reached as
 `host:5000/...` is unpinnable by this grammar. Docker's own `RepoDigests` for
 the pulled image carries the port-less spelling beside the ported one, so the

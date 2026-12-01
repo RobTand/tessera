@@ -70,7 +70,7 @@ Beside it, ``loader_axes`` says what this build's
 LOADER does with a shard on each axis, which is a different question with a
 different answer -- the E4M3 family cuts both axes, the E2M1x2 family cuts
 columns only.  ``_validate_loader_axes`` checks that block against
-``sharding.ROUTE_TP_AXES``, the dict the routes themselves gate on, so the
+``dispatch_spec.ROUTE_TP_AXES``, the dict the routes themselves gate on, so the
 published table and the executed behaviour are one artifact rather than two
 documents that can disagree about one runtime.
 
@@ -472,7 +472,7 @@ def cached_serving_contract() -> Mapping[str, Any]:
 
 def require_runtime_image(value: Any, where: str = "runtime.image") -> str:
     """An exact manifest reference, using the serving image parser's grammar."""
-    from .runtime_image import parse_reference
+    from ..image_metadata import parse_reference
 
     if isinstance(value, str):
         repository, tag, digest = parse_reference(value)
@@ -802,12 +802,12 @@ def _validate_kv_head_replication(rule: Any, where: str) -> None:
     Above one rank vLLM's ``num_kv_head_replicas`` decides which rows of a
     GQA/MQA layer each rank loads; ``sharding.layer_replicas`` reads it off the
     layer.  Publishing it is a statement about what the LOADER does, checked
-    against :data:`sharding.KV_REPLICAS_ATTRIBUTE` exactly as ``loader_axes``
+    against :data:`dispatch_spec.KV_REPLICAS_ATTRIBUTE` exactly as ``loader_axes``
     is checked against ``ROUTE_TP_AXES``.  Whether a served receipt exercised
     a replicated layer is its own boolean, because a world-size receipt on a
     model with at least one KV head per rank does not.
     """
-    from .sharding import KV_REPLICAS_ATTRIBUTE
+    from .dispatch_spec import KV_REPLICAS_ATTRIBUTE
 
     _require_keys(rule, where, required={"attribute", "shard_index", "exercised_by_receipt"},
                   # Prose for a person; no gate reads it.
@@ -815,7 +815,7 @@ def _validate_kv_head_replication(rule: Any, where: str) -> None:
     if rule["attribute"] != KV_REPLICAS_ATTRIBUTE:
         raise ValueError(
             f"{where}.attribute is {rule['attribute']!r}, and the loader reads "
-            f"{KV_REPLICAS_ATTRIBUTE!r} (tessera.serving.sharding.KV_REPLICAS_ATTRIBUTE)")
+            f"{KV_REPLICAS_ATTRIBUTE!r} (tessera.serving.dispatch_spec.KV_REPLICAS_ATTRIBUTE)")
     expected = f"tp_rank // {KV_REPLICAS_ATTRIBUTE}"
     if rule["shard_index"] != expected:
         raise ValueError(f"{where}.shard_index is {rule['shard_index']!r}, and the loader's "
@@ -912,7 +912,7 @@ def _validate_tensor_parallel(block: Any, platforms: Mapping[str, Any]) -> None:
                 f"{where_tp} attests a world above 1 and publishes no kv_head_replication. Above "
                 "one rank vLLM's num_kv_head_replicas decides which rows of a GQA/MQA layer each "
                 "rank loads (tessera#330); publish the rule the loader applies, derived from "
-                "tessera.serving.sharding.KV_REPLICAS_ATTRIBUTE.")
+                "tessera.serving.dispatch_spec.KV_REPLICAS_ATTRIBUTE.")
         _validate_kv_head_replication(block["kv_head_replication"],
                                       f"{where_tp}.kv_head_replication")
     elif "kv_head_replication" in block:
@@ -922,7 +922,7 @@ def _validate_tensor_parallel(block: Any, platforms: Mapping[str, Any]) -> None:
 
 
 def _validate_loader_axes(axes: Any, family: str, where: str) -> None:
-    """``loader_axes`` must BE ``sharding.ROUTE_TP_AXES``, not agree with it in prose.
+    """``loader_axes`` must BE ``dispatch_spec.ROUTE_TP_AXES``, not agree with it in prose.
 
     Principle 14 applied to this package's own table: the status is the value a
     gate reads and it is compared against the dict the routes themselves gate
@@ -936,7 +936,7 @@ def _validate_loader_axes(axes: Any, family: str, where: str) -> None:
     torch; neither import pulls torch, but keeping the contract reader's
     module-level dependencies to json is the property that keeps it true.
     """
-    from .sharding import AXES, ROUTE_TP_AXES, TP_REFUSED, TP_STATUSES
+    from .dispatch_spec import AXES, ROUTE_TP_AXES, TP_REFUSED, TP_STATUSES
 
     route = _FAMILY_TO_ROUTE.get(family)
     if route is None or route not in ROUTE_TP_AXES:
@@ -960,7 +960,7 @@ def _validate_loader_axes(axes: Any, family: str, where: str) -> None:
         if status != expected:
             raise ValueError(
                 f"{where}.loader_axes[{axis!r}].status is {status!r} but the {route} loader "
-                f"{expected} a {axis} cut (tessera.serving.sharding.ROUTE_TP_AXES). The table "
+                f"{expected} a {axis} cut (tessera.serving.dispatch_spec.ROUTE_TP_AXES). The table "
                 "the routes gate on is the authority; a document that disagreed with it would "
                 "be a claim about a runtime that does not exist.")
         reason = entry["reason"]
@@ -993,7 +993,7 @@ def _validate_fused_module(block: Any, where: str) -> None:
     already draw between what the loader does and what has been measured.  It
     is a boolean a gate reads, never prose.
     """
-    from .scheme import (FUSED_CONTAINER, FUSED_MODULE_FIELDS, FUSED_MODULE_SCHEMA,
+    from .dispatch_spec import (FUSED_CONTAINER, FUSED_MODULE_FIELDS, FUSED_MODULE_SCHEMA,
                          FUSED_Q256_SPELLING)
 
     _require_keys(block, where,
@@ -1127,7 +1127,7 @@ def _validate_native_extensions(entries: Any, where: str) -> None:
     """
     from .ext import FALLBACK_REFUSED, FALLBACK_STATUSES, LANE_FIELDS, \
         LANE_REQUIREMENT_FIELDS, NATIVE_EXTENSIONS
-    from .scheme import MODES, ROUTES
+    from .dispatch_spec import MODES, ROUTES
 
     if not isinstance(entries, list):
         raise ValueError(f"{where} must be a JSON array")
@@ -1408,7 +1408,7 @@ def validate_serving_contract(contract: Mapping[str, Any], *,
     structure the dispatch refuses, or a rung the reader will not accept would
     be a claim about a runtime that does not exist.
     """
-    from .scheme import (MOE_BUILDERS, ROUTES, STRUCTURE_DENSE, STRUCTURE_ROUTED_MOE,
+    from .dispatch_spec import (MOE_BUILDERS, ROUTES, STRUCTURE_DENSE, STRUCTURE_ROUTED_MOE,
                          STRUCTURES)
 
     _require_keys(contract, "runtime_contract",
@@ -1495,9 +1495,9 @@ def validate_serving_contract(contract: Mapping[str, Any], *,
         # typo -- would otherwise validate green while letting a producer
         # under-price or over-attest a residency.  Membership, not equality:
         # a family served in one residency only is an honest row.
-        # Keep the scheme import local so producers can read this module
+        # Keep the dispatch import local so producers can read this module
         # without loading the serving dependencies.
-        from .scheme import MODES
+        from .dispatch_spec import MODES
 
         modes = entry["residency_modes"]
         if (not isinstance(modes, list) or not modes
@@ -1507,7 +1507,7 @@ def validate_serving_contract(contract: Mapping[str, Any], *,
             raise ValueError(
                 f"{where}.residency_modes must be the residencies this build serves: a "
                 f"non-empty list of distinct modes from {list(MODES)} "
-                "(tessera.serving.scheme.MODES -- the set lane.serve_mode and "
+                "(tessera.serving.dispatch_spec.MODES -- the set lane.serve_mode and "
                 f"build_tessera_method gate on). Got {modes!r}.")
         # The STRUCTURES the plugin dispatches for this family (v27,
         # tessera#492), where a gate can read them.  A dispatch fact and not
@@ -1515,7 +1515,7 @@ def validate_serving_contract(contract: Mapping[str, Any], *,
         # the dict the config dispatches on, exactly as ``activation_contract``
         # is checked against ``ROUTES`` and ``loader_axes`` against
         # ``ROUTE_TP_AXES``: every family has the dense route, and a family
-        # has the routed_moe structure iff ``scheme.MOE_BUILDERS`` names a
+        # has the routed_moe structure iff ``dispatch_spec.MOE_BUILDERS`` names a
         # builder for it.  Optional so a reader written against an earlier
         # version keeps reading the document.
         structures = entry.get("structures")
@@ -1525,7 +1525,7 @@ def validate_serving_contract(contract: Mapping[str, Any], *,
             if list(structures) != expected_structures:
                 raise ValueError(
                     f"{where}.structures is {structures!r} but the {route} route dispatches "
-                    f"{expected_structures!r} (tessera.serving.scheme.MOE_BUILDERS names "
+                    f"{expected_structures!r} (tessera.serving.dispatch_spec.MOE_BUILDERS names "
                     f"{sorted(MOE_BUILDERS)}). The dispatch table is the authority; a document "
                     "that disagreed with it would offer a structure the plugin refuses, or hide "
                     "one it serves.")
@@ -2183,7 +2183,7 @@ def lane_requirements(module_name_prefix: str,
 
 
 #: How a cell's ``requires_serve_flags`` names a residency.  The env var is
-#: ``scheme.TESSERA_MODE_ENV``'s and the values are ``scheme.MODES``'; the pipe is
+#: ``dispatch_spec.TESSERA_MODE_ENV``'s and the values are ``dispatch_spec.MODES``'; the pipe is
 #: an OR, so ``TESSERA_SERVE_MODE=resident|streamed`` is a cell that covers
 #: both.  Parsed rather than pattern-matched because since schema v4 the
 #: residency is a CONDITION on the cell, not decoration: two cells of one
@@ -2203,7 +2203,7 @@ def cell_residency_modes(cell: Mapping[str, Any],
     always in the cell -- as a string a reader had to pattern-match.  This is
     the same string, read.
     """
-    from .scheme import MODES, TESSERA_MODE_ENV
+    from .dispatch_spec import MODES, TESSERA_MODE_ENV
 
     head = f"{TESSERA_MODE_ENV}="
     named = [f for f in cell.get("requires_serve_flags", ()) if str(f).startswith(head)]
@@ -2216,14 +2216,14 @@ def cell_residency_modes(cell: Mapping[str, Any],
     if not modes or len(set(modes)) != len(modes) or any(m not in MODES for m in modes):
         raise ValueError(
             f"{where}.requires_serve_flags names residencies {list(modes)}; they must be "
-            f"distinct values of {list(MODES)} (tessera.serving.scheme.MODES, the set "
+            f"distinct values of {list(MODES)} (tessera.serving.dispatch_spec.MODES, the set "
             "lane.serve_mode gates on)")
     return modes
 
 
 def _all_modes() -> tuple:
-    """``scheme.MODES``, imported lazily so this module stays torch-free to read."""
-    from .scheme import MODES
+    """``dispatch_spec.MODES``, imported lazily so this module stays torch-free to read."""
+    from .dispatch_spec import MODES
 
     return MODES
 
@@ -2795,7 +2795,7 @@ def _receipt_executes_at_rung(cell: Mapping[str, Any], rung: int) -> set:
 def _cell_executes_at_rung(cell: Mapping[str, Any], route: str, entry: Mapping[str, Any],
                           contract: Mapping[str, Any], rung: int, where: str) -> set:
     """Derive execution identities; receipt-bound pairs require their exact scope."""
-    from .scheme import qualification_launch_pairs
+    from .dispatch_spec import qualification_launch_pairs
     served = _receipt_executes_at_rung(cell, rung)
     if served:
         return served
@@ -3015,7 +3015,7 @@ def _validate_wire_stamp(item: Mapping[str, Any], route: str, at: str) -> None:
     decodes (``scheme.ROUTES``) and typed integers and spreads.  Shared by the
     per-rung ``attested_wire`` stamps and the ``allowable_rungs.wire`` rule
     stamp, so the two cannot be held to different vocabularies."""
-    from .scheme import ROUTES
+    from .dispatch_spec import ROUTES
 
     expected = ROUTES[route]
     body = _ATTESTED_WIRE_BODY.get(item["body"])
@@ -3194,7 +3194,7 @@ def validate_producer_interface(block: Any, where: str) -> None:
     _require_keys(block, where, required={"schema", "reuse_authority"},
                   optional={"routed_units"})
     if "routed_units" in block:
-        from ..serving_plan import ROUTED_UNIT_ASSIGNMENT
+        from ..structure import ROUTED_UNIT_ASSIGNMENT
         if block["routed_units"] != ROUTED_UNIT_ASSIGNMENT:
             raise ValueError(f"{where}.routed_units must match the per-unit plan/loader contract")
     if block["schema"] != PRODUCER_INTERFACE_SCHEMA:

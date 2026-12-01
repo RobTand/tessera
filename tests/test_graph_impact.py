@@ -331,7 +331,7 @@ def test_a_package_function_import_is_an_edge_of_its_callers_not_its_submodules(
 
 
 def test_a_name_table_is_an_edge_only_of_its_dynamic_importer(tessera, tmp_path):
-    """A string table of module names (scheme.py's route builders, ext.py's
+    """A string table of module names (dispatch_spec.py's route builders, ext.py's
     loaders) is imported only where a module imports by a computed name, and
     is no input elsewhere. A route that reads its own table must not join a cycle."""
     sources = {

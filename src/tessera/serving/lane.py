@@ -29,8 +29,9 @@ from __future__ import annotations
 
 from typing import Mapping
 
+from ..metadata import TESSERA_FAMILIES
 from .flags import latched_mode, reset_for_tests as _reset_flag
-from .scheme import MODES, ROUTES, TESSERA_FAMILIES, TESSERA_MODE_ENV
+from .dispatch_spec import MODES, ROUTES, TESSERA_MODE_ENV
 
 __all__ = [
     "serve_mode",

@@ -146,7 +146,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Mapping, Optional, Tuple
 
-from .scheme import TESSERA_BF16, TESSERA_FP8, TESSERA_NVFP4
+from .dispatch_spec import (
+    AXES, AXIS_COLUMNS, AXIS_ROWS, KV_REPLICAS_ATTRIBUTE, ROUTE_TP_AXES, TP_REFUSED,
+    TP_SHARDED, TP_STATUSES,
+)
+
 
 __all__ = [
     "AXIS_ROWS",
@@ -173,56 +177,6 @@ __all__ = [
     "unsliceable_reason",
 ]
 
-#: The output axis: ColumnParallel and its merged/QKV forms give a rank its own
-#: rows.  The SPELLING is ``tessera.slicing``'s, not this module's -- these
-#: strings are passed straight to ``slicing.can_shard(unit, tp, axis)``, and a
-#: near-miss ("rows" for "row") would be a GrammarError at load on the one
-#: configuration nobody serves yet.  One vocabulary for one concept.
-AXIS_ROWS = "row"
-#: The input axis: RowParallel gives a rank its own columns.
-AXIS_COLUMNS = "column"
-#: Both, in the order the contract's ``loader_axes`` writes them.
-AXES = (AXIS_ROWS, AXIS_COLUMNS)
-
-#: The loader cuts this axis and the route serves the shard.
-TP_SHARDED = "sharded"
-#: The loader refuses this axis by name, on every rank.
-TP_REFUSED = "refused"
-TP_STATUSES = (TP_SHARDED, TP_REFUSED)
-
-#: WHAT THE LOADER DOES WITH EACH AXIS, PER ROUTE.  This table is the one
-#: source: the routes gate on it at ``create_weights`` and
-#: ``runtime_contract.json``'s ``tensor_parallel.units[].loader_axes`` is
-#: checked against it (``contract.validate_serving_contract``), so the document
-#: and the code cannot drift the way two spec files once did about one runtime.
-#:
-#: It is a machine-readable STATUS, and it is a statement about this build's
-#: DECODERS, not an attestation: ``max_world_size`` in the same block is the
-#: measured claim for that family. Historical TCQ receipts do not attest the
-#: replacement E2M1x2 WINDOW route. A producer that asks whether a cut can
-#: load reads this table; one that asks whether it has been measured reads
-#: ``max_world_size``.
-#:
-#: A row cut's incoming WINDOW state is a property of the body, not the
-#: output dtype. The compact readers retain it in the rank-local packed
-#: inputs and the native consumers read it before the first surviving row.
-#: It is keyed by ROUTE because family, body and route are one-to-one today
-#: (``tessera.export_serving.check_recipe`` enforces it); a fourth family with
-#: a different body brings its own row.
-ROUTE_TP_AXES: dict[str, dict[str, str]] = {
-    TESSERA_NVFP4: {AXIS_ROWS: TP_SHARDED, AXIS_COLUMNS: TP_SHARDED},
-    TESSERA_FP8: {AXIS_ROWS: TP_SHARDED, AXIS_COLUMNS: TP_SHARDED},
-    # The third family, and the docstring above said what to do with one: it
-    # brings its own row.  BF16 gets FP8's answer for FP8's reason and not by
-    # analogy -- the axis answer is a property of the BODY, both routes ship
-    # the window body over the CHANNEL plane, and both threaded the start
-    # state the same way before this table existed (``bf16_route`` and
-    # ``fp8_route`` each pass ``initial_state=getattr(unit, "initial_state",
-    # None)`` into the same decoder).  What differs between them is the tile
-    # the decode lands in, which the shard never touches.
-    TESSERA_BF16: {AXIS_ROWS: TP_SHARDED, AXIS_COLUMNS: TP_SHARDED},
-}
-
 #: Why a refused axis is refused.  PROSE, and deliberately not a gate input
 #: (principle 14): ``ROUTE_TP_AXES`` is what a gate reads, this is what a
 #: person reads.  The contract may carry its own wording.  Empty since
@@ -243,7 +197,7 @@ def axis_status(family: str, axis: str) -> str:
     if axes is None:
         raise ValueError(
             f"no tensor-parallel answer is published for the route {family!r}; "
-            f"tessera.serving.sharding.ROUTE_TP_AXES covers {sorted(ROUTE_TP_AXES)}")
+            f"tessera.serving.dispatch_spec.ROUTE_TP_AXES covers {sorted(ROUTE_TP_AXES)}")
     if axis not in axes:
         raise ValueError(f"{axis!r} is not a shard axis; the axes are {list(AXES)}")
     return axes[axis]
@@ -510,12 +464,6 @@ def layer_tp_coordinates(prefix: str, layer) -> Tuple[int, int]:
             f"is made for the LAYER's coordinates, not the process's; a layer without them has no "
             f"tensor-parallel identity to plan for, and one rank is not assumed.")
     return _check_tp_coordinates(prefix, tp_rank, tp_size)
-
-
-#: The attribute ``QKVParallelLinear`` publishes its KV replication under, and
-#: its ``weight_loader`` reads (``shard_rank = self.tp_rank //
-#: self.num_kv_head_replicas`` for the k and v shards).  One name, vLLM's.
-KV_REPLICAS_ATTRIBUTE = "num_kv_head_replicas"
 
 
 def layer_replicas(prefix: str, layer, members) -> Tuple[int, ...]:
