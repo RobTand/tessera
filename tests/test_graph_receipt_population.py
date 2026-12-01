@@ -1,13 +1,4 @@
-"""CPU population/independence regressions for #1258.
-
-Producer integrations use raw evidence; verifier attacks use an independent
-in-memory positive from test_graph_receipt_population_isolation (#1532).
-
-These are protocol fixtures, not GPU/compiled qualification. The legacy AST
-fallback reads the runner's own roster without executing its unsafe startup;
-after extraction the fixture reads CASES from the import-safe runner instead.
-No second case roster or receipt-supplied expected total lives in these tests.
-"""
+"""Use raw producer evidence and independent verifier receipts for #1258."""
 from __future__ import annotations
 
 import ast
@@ -65,8 +56,7 @@ def _pass(directory, name):
                 "index": index, "prompt_token_ids": list(range(offset, offset + length)),
                 "token_ids": [42] * tokens,
                 "logprobs": {"token_logprobs": [-0.5] * tokens,
-                             "top_logprobs": [{str(t): -float(t) for t in range(20)}
-                                              for _ in range(tokens)]},
+                             "top_logprobs": [{"0": -0.0}] * tokens},
             })
         _write(directory / f"{name}.eq.{case}.json", {"choices": choices})
         summary[case] = {"batch": len(specs), "lengths": [n for n, _ in specs],
@@ -101,8 +91,9 @@ def _arm(receipts, model, name, eager):
         _pass(directory, p)
 
 
-@pytest.fixture
-def inputs(tmp_path):
+@pytest.fixture(scope="module")
+def complete_inputs(tmp_path_factory):
+    tmp_path = tmp_path_factory.mktemp("graph-receipt")
     model = tmp_path / "model"
     model.mkdir()
     _write(model / "config.json", {"index_topk": 2048})
@@ -112,7 +103,21 @@ def inputs(tmp_path):
         _arm(receipts, model, name, name != "g")
     manifest = tmp_path / "manifest.json"
     _write(manifest, {n: {"flux_job_id": "fixture-" + n} for n in ("e1", "e2", "g")})
-    return receipts, manifest, tmp_path / "receipt.json", model
+    inputs = receipts, manifest, tmp_path / "receipt.json", model
+    _valid(inputs)
+    return inputs
+
+
+@pytest.fixture
+def inputs(tmp_path, complete_inputs):
+    receipts, manifest, _, model = complete_inputs
+    target = tmp_path / "receipts"
+    target.mkdir()
+    for raw in receipts.glob("*/*"):
+        path = target / raw.relative_to(receipts)
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(raw.read_bytes())
+    return target, manifest, tmp_path / "receipt.json", model
 
 
 def _produce(inputs, eager="e1,e2", graph="g"):
@@ -154,22 +159,20 @@ def _valid(inputs):
 
 
 def _text_keyed_maps_remain_valid(inputs):
-    # The live runner requests top-20 but not ID-keyed map keys. Decoded
-    # strings may collide; the sampled token may also add a 21st key. Do not
-    # reintroduce the historical repair's incompatible 20-key minimum.
-    for keys in (1, 19, 21, 20):
+    # Decoded strings can collide, and the sampled token can add a 21st key.
+    cases = _cases()
+    for keys in (19, 21, 20, 1):
+        top = {str(i): -float(i) for i in range(keys)}
         for arm in ("e1", "e2", "g"):
             directory = inputs[0] / arm
             for name in (arm, f"{arm}-r2"):
                 path = directory / f"{name}.eq.summary.json"
                 summary = json.loads(path.read_text())
-                for case in _cases():
+                for case in cases:
                     raw = directory / f"{name}.eq.{case}.json"
                     record = json.loads(raw.read_text())
                     for choice in record["choices"]:
-                        choice["logprobs"]["top_logprobs"] = [
-                            {str(i): -float(i) for i in range(keys)}
-                            for _ in choice["token_ids"]]
+                        choice["logprobs"]["top_logprobs"] = [top] * len(choice["token_ids"])
                     summary[case]["digests"] = [_digest(c) for c in record["choices"]]
                     _write(raw, record)
                 _write(path, summary)
@@ -245,7 +248,6 @@ def test_runner_exposes_its_population_without_startup_io(monkeypatch):
 ])
 @pytest.mark.parametrize("role", ["g", "e1"])
 def test_producer_requires_complete_consistent_population(inputs, damage, role):
-    _valid(inputs)  # complete valid production and verify are exercised before every attack
     if damage == "positive-partial" and role == "g":
         _text_keyed_maps_remain_valid(inputs)
         _pooled_outcomes_remain_valid(inputs)
@@ -315,7 +317,6 @@ def test_producer_requires_complete_consistent_population(inputs, damage, role):
     {"text": True}, [],
 ], ids=["empty", "oversized", "nonfinite", "boolean", "nonmap"])
 def test_producer_requires_valid_matching_raw_logprobs(inputs, top):
-    _valid(inputs)
     # An invalid wire representation is not evidence even when every run agrees.
     # Recompute the digest to isolate raw validity from summary integrity.
     case = next(iter(_cases()))
@@ -335,7 +336,6 @@ def test_producer_requires_valid_matching_raw_logprobs(inputs, top):
 
 
 def test_producer_requires_both_eager_passes(inputs):
-    _valid(inputs)
     # Graph membership remains complete against e2. A missing eager pass still
     # invalidates the declared population; it must not be silently dropped.
     (inputs[0] / "e1" / "e1-r2.eq.summary.json").unlink()
@@ -344,7 +344,6 @@ def test_producer_requires_both_eager_passes(inputs):
 
 @pytest.mark.parametrize("attack", ["overlap", "duplicate-eager", "duplicate-graph", "pass-alias"])
 def test_producer_requires_independent_role_and_pass_names(inputs, attack):
-    _valid(inputs)
     if attack == "pass-alias":
         _arm(inputs[0], inputs[3], "g-r2", True)
         _refused(inputs, eager="g-r2")
@@ -357,7 +356,6 @@ def test_producer_requires_independent_role_and_pass_names(inputs, attack):
 
 @pytest.mark.parametrize("reverse", [False, True])
 def test_producer_refuses_conflicting_equality_basenames_in_either_order(inputs, reverse):
-    _valid(inputs)
     case = next(iter(_cases()))
     name = "g.eq.summary.json"
     genuine = json.loads((inputs[0] / "g" / name).read_text())
