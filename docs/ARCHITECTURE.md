@@ -604,7 +604,10 @@ Down applies the route weight before BF16 rounding. `token_sum_shared`
 rounds the ordered route sum to BF16 before the shared add.
 
 Each block loads its physical tables into dynamic LDS in aligned 16-byte copies.
-The scale LUT stays in wave registers.
+The scale LUT stays in wave registers. Each rate run selects its word stride and
+history source conditions before the K loop. The loop preloads the next group
+before it consumes the current group. Single-M-tile compute kernels on
+`gfx1201` use non-temporal word loads. `gfx1151` uses cached loads.
 
 Dense and routed down use 16, 32 or 64 activation rows per tile. Gate/up uses
 16 or 32. Eager routing uses the largest expert count. Graph capture chooses

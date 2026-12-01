@@ -85,45 +85,44 @@ using Quad = Vec<uint32_t, 4>;
 // Each lane reads four adjacent column histories. The lane for the other row
 // of the pair reads the other K quartet. One exchange gives both rows eight codes.
 struct ReadPosition {
-    int word, available;
-    bool first;
+    int word, shift, stride;
+    bool need_before, use_seed;
 };
 
-template<int R>
+template<int L, int R>
 __device__ __forceinline__ ReadPosition position(int pair, int quartet) {
-    const int bit = (pair + 1) * R - 1;
-    return {4 * (quartet * R + bit / 32), 1 + (bit & 31), bit < 32};
+    const int bit = (pair + 1) * R - 1, available = 1 + (bit & 31);
+    return {4 * (quartet * R + bit / 32), 32 - available, 16 * R,
+            available < L, available < L && bit < 32};
 }
 
+template<int L>
 __device__ __forceinline__ ReadPosition run_position(int r, int pair, int quartet) {
-    #define POSITION(R) case R: return position<R>(pair, quartet)
+    #define POSITION(R) case R: return position<L, R>(pair, quartet)
     switch (r) {
         POSITION(1); POSITION(2); POSITION(3); POSITION(4);
-        POSITION(5); POSITION(6); POSITION(7); default: return position<8>(pair, quartet);
+        POSITION(5); POSITION(6); POSITION(7); default: return position<L, 8>(pair, quartet);
     }
     #undef POSITION
 }
 
+template<bool Stream>
+__device__ __forceinline__ Quad load_words(const uint32_t* src) {
+    auto words = static_cast<const Quad*>(__builtin_assume_aligned(src, sizeof(Quad)));
+#if defined(TESSERA_RDNA_GFX12)
+    if constexpr (Stream) return __builtin_nontemporal_load(words);
+#endif
+    Quad value;
+    __builtin_memcpy(&value, words, sizeof(value));
+    return value;
+}
+
 template<int L>
-__device__ __forceinline__ uint32_t read_pairs(const uint32_t* group, const int16_t* seed,
-                                               const uint8_t* table, ReadPosition pos) {
-    const uint32_t* src = group + pos.word;
-    int available = pos.available;
-    Quad current, before{};
-    __builtin_memcpy(&current, src, sizeof(current));
-    if (available < L) {
-        if (!pos.first) __builtin_memcpy(&before, src - 4, sizeof(before));
-        else {
-            Vec<uint16_t, 4> incoming;
-            __builtin_memcpy(&incoming, seed, sizeof(incoming));
-            before = __builtin_convertvector(incoming, Quad);
-        }
-    }
+__device__ __forceinline__ uint32_t lookup(Quad words, Quad before, int shift, const uint8_t* table) {
     uint32_t pairs = 0;
     #pragma unroll
     for (int j = 0; j < 4; ++j) {
-        uint32_t state = current[j] >> (32 - available);
-        if (available < L) state |= before[j] << available;
+        uint32_t state = __builtin_amdgcn_alignbit(before[j], words[j], shift);
         pairs |= uint32_t(table[state & ((1u << L) - 1)]) << (8*j);
     }
     return pairs;
@@ -239,20 +238,54 @@ __global__ __launch_bounds__(128) void kernel(Params launch, unsigned items) {
         while (s < last) {
             int r = prefix[s + 1] - prefix[s], stop = run_end(prefix, s, last, r);
             const uint32_t* first = plane + int64_t(prefix[s]) * 16;
-            ReadPosition pos = run_position(r, pair, quartet);
-            for (int step = s; step < stop; ++step, first += 16 * r) {
-                int original = weights.kperm[int64_t(e) * weights.groups + step];
+            ReadPosition pos = run_position<L>(r, pair, quartet);
+            struct Group {
+                Quad words[P], before[P];
+                uint8_t scale[P], a_scale[MT];
+                uint64_t x[MT];
+                int original;
+            };
+            auto load = [&](int step) {
+                const auto& w = *phase_args();
+                Group g{};
+                g.original = w.kperm[int64_t(e) * w.groups + step];
+                #pragma unroll
+                for (int proj = 0; proj < P; ++proj) {
+                    const uint32_t* src = first + int64_t(step - s) * pos.stride + proj * stride + pos.word;
+                    int64_t slot = tile_group + int64_t(proj) * w.groups + step;
+                    g.words[proj] = load_words<MT == 1 && !Dump>(src);
+                    if (pos.use_seed) {
+                        Vec<uint16_t, 4> incoming;
+                        __builtin_memcpy(&incoming, w.seeds + slot * 16 + 4 * quartet, sizeof(incoming));
+                        g.before[proj] = __builtin_convertvector(incoming, Quad);
+                    } else if (pos.need_before) g.before[proj] = load_words<MT == 1 && !Dump>(src - 4);
+                    if constexpr (!Dump) g.scale[proj] = w.scale_plane[slot * 32 + pair];
+                }
+                if constexpr (!Dump) {
+                    #pragma unroll
+                    for (int m = 0; m < MT; ++m) {
+                        if (m && 16 * m >= available) continue;
+                        int64_t index = int64_t(a_rows[m]) * w.groups + g.original;
+                        __builtin_memcpy(&g.x[m], __builtin_assume_aligned(w.x + 8 * index, 8), 8);
+                        g.a_scale[m] = w.a_scale[index];
+                    }
+                }
+                return g;
+            };
+            auto current = load(s);
+            for (int step = s; step < stop; ++step) {
+                Group next;
+                if (step + 1 < stop) next = load(step + 1);
+                __builtin_amdgcn_sched_barrier(0);
                 Fp16Fragment b[P];
                 #pragma unroll
                 for (int proj = 0; proj < P; ++proj) {
-                    int64_t slot = tile_group + int64_t(proj) * weights.groups + step;
-                    uint32_t mine = read_pairs<L>(first + proj * stride,
-                        weights.seeds + slot * 16 + 4 * quartet, table + (NT == 1 ? 0 : proj * size), pos);
+                    uint32_t mine = lookup<L>(current.words[proj], current.before[proj], pos.shift, table + (NT == 1 ? 0 : proj * size));
                     if constexpr (Dump) {
                         const int64_t k = int64_t(weights.groups) * 16;
                         if (n < weights.rows) {
                             auto* out = weights.dump + ((int64_t(e) * P + proj) * weights.rows + (n & ~1)) * k
-                                        + int64_t(original) * 16 + quartet * 4;
+                                        + int64_t(current.original) * 16 + quartet * 4;
                             uint32_t hi = (mine >> 4) & 0x0f0f0f0f, lo = mine & 0x0f0f0f0f;
                             __builtin_memcpy(out, &hi, 4);
                             __builtin_memcpy(out + k, &lo, 4);
@@ -262,7 +295,7 @@ __global__ __launch_bounds__(128) void kernel(Params launch, unsigned items) {
                         int shift = parity ? 0 : 4;
                         uint32_t low = pack_quartet(parity ? peer : mine, shift);
                         uint32_t high = pack_quartet(parity ? mine : peer, shift);
-                        int si = (weights.scale_plane[slot * 32 + pair] >> shift) & 15;
+                        int si = (current.scale[proj] >> shift) & 15;
                         auto sb = __shfl(int(lut[proj]), si, 16);
                         b[proj] = operand(low | (high << 16), sb, lane);
                     }
@@ -271,17 +304,15 @@ __global__ __launch_bounds__(128) void kernel(Params launch, unsigned items) {
                     #pragma unroll
                     for (int m = 0; m < MT; ++m) {
                         if (m && 16 * m >= available) continue;
-                        int64_t pos = int64_t(a_rows[m]) * weights.groups + original;
-                        uint64_t bytes;
-                        __builtin_memcpy(&bytes, __builtin_assume_aligned(weights.x + 8 * pos, 8), 8);
-                        uint8_t sb = weights.a_scale[pos];
-                        bytes >>= 16 * (lane >> 4);
+                        uint8_t sb = current.a_scale[m];
+                        uint64_t bytes = current.x[m] >> (16 * (lane >> 4));
                         auto a = operand((bytes & 0xffff) | ((bytes >> 16) & 0xffff0000), e4m3fn_to_fp16_bits(sb), lane);
                         #pragma unroll
                         for (int proj = 0; proj < P; ++proj)
                             acc[proj][m] = wmma_f32_fp16(a, b[proj], acc[proj][m]);
                     }
                 }
+                if (step + 1 < stop) current = next;
             }
             s = stop;
         }
