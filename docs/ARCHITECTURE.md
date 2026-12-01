@@ -579,8 +579,10 @@ Dense calls with up to eight rows can use 2, 4, 8 or 16 K slices to fill twice t
 Other dense calls with up to 32 rows and routed calls can use two or four slices to fill one resident grid.
 The planner requires at least 32 K groups and eight groups per slice.
 When all routes fit one M tile, the launcher reserves up to four slices. The device reads the live expert prefix and selects the slice count.
-For larger route sets the host bounds the reservation with the route and expert counts. The reducer reads only the slices that ran.
-Each slice writes FP32 partials in sorted route order. A second kernel sums slices in order before scales, SwiGLU and BF16 rounding.
+For larger route sets the host bounds the reservation with the route and expert counts.
+Routed calls select one, two or four slices from the live expert prefix and device occupancy.
+The expert spread of other tokens in the batch, or a different device, can change one token's BF16 output.
+A single live slice writes the output directly. With multiple slices, a second kernel sums FP32 partials in order before scales, SwiGLU and BF16 rounding.
 It processes four adjacent columns together when the row width and output alignment permit it.
 Different slice counts change the FP32 summation order. Device tests compare each count with an independent scalar reference.
 On `gfx1201` the exact-product fixtures require bit parity. On `gfx1151`, signed cancellation in FP16 WMMA can leave a residual.

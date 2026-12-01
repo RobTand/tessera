@@ -344,7 +344,7 @@ __global__ __launch_bounds__(128) void kernel(Params p, unsigned items) {
                     int offset = 16 * m + Wmma::wmma_c_row(lane, i);
                     if (offset >= available) continue;
                     int pos = begin + offset;
-                    if (gridDim.y > 1) {
+                    if (splits > 1) {
                         #pragma unroll
                         for (int proj = 0; proj < P; ++proj)
                             p.partials[((int64_t(slice * P + proj) * p.routes + pos) * p.rows) + n] = acc[proj][m][i];
@@ -374,6 +374,7 @@ __global__ void reduce_splits(Params p, int splits, unsigned chunks) {
     if (p.prefix) {
         int tiles = (p.rows - 1) / 64 + 1;
         splits = routed_slices(int64_t(p.prefix[p.experts]) * tiles, p.workgroups, splits);
+        if (splits == 1) return;
     }
     int64_t count = int64_t(p.routes) * p.rows;
     for (uint64_t block = blockIdx.x; block < uint64_t(p.routes) * chunks; block += gridDim.x) {

@@ -235,6 +235,12 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
     a.partials = partials.ptr;
     check(launch(a, P, NT, false, nullptr, shape));
     std::vector<std::vector<uint16_t>> outputs{out.read()};
+    if (E > 1 && shape.splits > 1 && routed_slices(int64_t(prefix.back()) * T, shape.workgroups, shape.splits) == 1) {
+        for (float unused : partials.read()) if (!std::isnan(unused)) {
+            std::fprintf(stderr, "single live slice wrote split scratch\n");
+            std::exit(1);
+        }
+    }
     if (shape.splits > 1) {
         for (int slices = shape.splits / 2; slices; slices /= 2) {
             check(hipMemcpy(out.ptr, expected.data(), expected.size() * sizeof(uint16_t), hipMemcpyHostToDevice));
