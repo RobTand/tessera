@@ -840,7 +840,7 @@ def a4_span2_grouped_gemm(
             f"entries for {stack.experts} experts + 1")
     if num_routes is None:
         num_routes = int(token_ids.numel())
-    if int(num_routes) < int(token_ids.numel()):
+    if int(num_routes) != int(token_ids.numel()):
         raise GrammarError(
             f"a4_span2_grouped_gemm: the route axis is {num_routes} rows but the "
             f"dispatch names {token_ids.numel()}")
