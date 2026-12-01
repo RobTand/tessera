@@ -83,28 +83,22 @@ __device__ __forceinline__ unsigned field(const uint32_t (&words)[R], int q) {
     return val & ((1 << (2 * R)) - 1);
 }
 
+__device__ uint32_t zeros[128];
+
+DEVICE uint32_t stream_word(const uint32_t* ptr, uint64_t policy) {
+    uint32_t word;
+    asm("ld.global.nc.L2::cache_hint.u32 %0, [%1], %2;" : "=r"(word) : "l"(ptr), "l"(policy));
+    return word;
+}
+
 template<int R>
 struct History {
     uint32_t own[R], prev[R], prev2[R];
 
-    __device__ __forceinline__ void load(const Params& p, int e, int nt, int warp, int lane,
-                                         int step_word, int tile_words) {
-        int g = lane / 4;
-        const uint32_t* unit = p.wire + p.word0[e] + int64_t(nt) * tile_words + step_word * threads + warp * R * 32;
-        const uint32_t* boundary = nullptr;
-        int stride = 32;
-        if (g < 2) {
-            if (warp) boundary = unit - R * 32 + 24 + lane;
-            else if (nt) boundary = unit - tile_words + 7 * R * 32 + 24 + lane;
-            else {
-                boundary = p.hist + p.hist0[e] + step_word * 8 + lane;
-                stride = 8;
-            }
-        }
+    DEVICE void shuffle(const uint32_t (&boundary)[R], int g) {
         #pragma unroll
         for (int i = 0; i < R; ++i) {
-            own[i] = unit[i * 32 + lane];
-            unsigned b = boundary ? boundary[i * stride] : 0;
+            unsigned b = boundary[i];
             unsigned b1 = __shfl_down_sync(mask, b, 4);
             unsigned p1 = __shfl_up_sync(mask, own[i], 4);
             unsigned p2 = __shfl_up_sync(mask, own[i], 8);
@@ -117,7 +111,12 @@ struct History {
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
             int q = pg * 8 + j;
-            unsigned c = (field(prev2, q) << (4 * R)) | (field(prev, q) << (2 * R)) | field(own, q);
+            unsigned c;
+            if constexpr (R == 4) {
+                int w = q / 4, b = 3 - q % 4;
+                auto v = __byte_perm(own[w], prev[w], b | ((4 + b) << 4));
+                c = __byte_perm(v, prev2[w], 0x10 | ((4 + b) << 8));
+            } else c = (field(prev2, q) << (4 * R)) | (field(prev, q) << (2 * R)) | field(own, q);
             bytes[0][j] = lut[(c >> R) & (tab - 1)];
             bytes[1][j] = lut[c & (tab - 1)];
         }
@@ -158,9 +157,44 @@ __device__ __forceinline__ void segment(const Params& p, Item item, int nt, int 
     int n = nt * tile + warp * 16 + 2 * (lane / 4), k = p.ks * groups * 32;
     const auto* perm = p.perm + int64_t(item.expert) * p.ks * groups;
     const void* input = !Half && RT == 1 && p.x_lo && lane / 4 >= 4 ? p.x_lo : p.x;
-    for (; step < stop; ++step, step_word += R) {
+    auto unit = p.wire + p.word0[item.expert] + int64_t(nt) * tile_words
+              + step_word * threads + warp * R * 32 + lane;
+    const uint32_t* boundary = zeros + lane;
+    int stride = 32, advance = 0;
+    if (lane < 8) {
+        advance = R * threads;
+        if (warp) boundary = unit - R * 32 + 24;
+        else if (nt) boundary = unit - tile_words + 7 * R * 32 + 24;
+        else {
+            boundary = p.hist + p.hist0[item.expert] + step_word * 8 + lane;
+            stride = 8;
+            advance = R * 8;
+        }
+    }
+    uint64_t policy;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
+    constexpr int depth = 2;
+    uint32_t wire[depth][R], edge[depth][R];
+    auto fetch = [&](int d, int offset) {
+        #pragma unroll
+        for (int i = 0; i < R; ++i) {
+            wire[d][i] = stream_word(unit + offset * R * threads + i * 32, policy);
+            edge[d][i] = stream_word(boundary + offset * advance + i * stride, policy);
+        }
+    };
+    #pragma unroll
+    for (int d = 0; d < depth; ++d) fetch(d, min(d, stop - step - 1));
+    int first = step;
+    for (int base = first; base < stop; base += depth) {
+      #pragma unroll
+      for (int d = 0; d < depth; ++d) {
+        step = base + d;
+        if (step >= stop) break;
         History<R> history;
-        history.load(p, item.expert, nt, warp, lane, step_word, tile_words);
+        #pragma unroll
+        for (int i = 0; i < R; ++i) history.own[i] = wire[d][i];
+        history.shuffle(edge[d], lane / 4);
+        if (step + depth < stop) fetch(d, step + depth - first);
         using B = typename Act<Half || RT != 1>::T;
         const B* b[RT];
         #pragma unroll
@@ -217,6 +251,7 @@ __device__ __forceinline__ void segment(const Params& p, Item item, int nt, int 
                 if constexpr (RT > 1) __syncthreads();
             }
         }
+      }
     }
 }
 
