@@ -110,8 +110,8 @@ def main():
         tokens = dst.encode(text, add_special_tokens=False)[:193]
         assert len(tokens) == 193
         seqs.append(tokens)
-    model = AutoModelForCausalLM.from_pretrained(MODEL, dtype=torch.bfloat16, device_map="cuda",
-                                                 attn_implementation="eager", experts_implementation="eager").eval()
+    model = AutoModelForCausalLM.from_pretrained(MODEL, dtype=torch.bfloat16,
+                                                 attn_implementation="eager", experts_implementation="eager").cuda().eval()
     torch.backends.cuda.matmul.allow_tf32 = False
     manifest, replacements, teacher = [], [], {}
     counts = Counter()
