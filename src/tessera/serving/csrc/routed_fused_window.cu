@@ -2264,19 +2264,19 @@ const float* f32_ptr(const torch::Tensor& t) { return t.data_ptr<float>(); }
 // (the E4M3 byte) on the E4M3 instruction.
 constexpr c10::ScalarType TABLE_DTYPE = FAMILY_MMA8 ? torch::kUInt8 : torch::kInt16;
 constexpr const char* TABLE_DTYPE_NAME = FAMILY_MMA8 ? "uint8" : "int16";
-// The run pair and the block descriptors of one projection: shapes and dtypes
-// only; their contents are checked per expert by the kernel (``__trap`` on a
-// pair that does not tile K into tile_words) and per stack by the Python owner.
+// The host checks each run and descriptor table before its vector loads.
+// The kernel checks the run pair for each expert. The Python owner checks the stack.
 void check_run_tables(const torch::Tensor& runs, const torch::Tensor& bdesc, int64_t E, int64_t K,
                       const char* runs_name, const char* bdesc_name) {
     TORCH_CHECK(runs.is_cuda() && runs.dim() == 2 && runs.size(0) == E && runs.size(1) == 8
                 && runs.scalar_type() == torch::kInt32 && runs.is_contiguous(),
                 runs_name, " must be int32 [E, 8]");
+    check_alignment(runs, 16, runs_name);
     TORCH_CHECK(bdesc.is_cuda() && bdesc.dim() == 3 && bdesc.size(0) == E && bdesc.size(1) == K / BK
                 && bdesc.size(2) == BDESC_INTS && bdesc.scalar_type() == torch::kInt32 && bdesc.is_contiguous(),
                 bdesc_name, " must be int32 [E, K / ", BK, ", ", BDESC_INTS, "]");
     // The descriptor ring copies a chunk's descriptor in 16-byte pieces.
-    TORCH_CHECK(reinterpret_cast<uintptr_t>(bdesc.data_ptr()) % 16 == 0, bdesc_name, " must be 16-byte aligned");
+    check_alignment(bdesc, 16, bdesc_name);
 }
 
 #if TESSERA_ROUTED_FUSED_FP4
@@ -3156,6 +3156,7 @@ void check_projection(const torch::Tensor& words, const torch::Tensor& codes, co
                 name, ": ratio must be fp32 [E]");
     TORCH_CHECK(runs.is_cuda() && runs.dim() == 2 && runs.size(0) == E && runs.size(1) == 8
                 && runs.scalar_type() == torch::kInt32 && runs.is_contiguous(), name, ": runs must be int32 [E, 8]");
+    check_alignment(runs, 16, "runs");
     TORCH_CHECK(dsc.is_cuda() && dsc.dim() == 3 && dsc.size(0) == E && dsc.size(1) == K / BK
                 && dsc.size(2) == DESC_WORDS && dsc.scalar_type() == torch::kInt32 && dsc.is_contiguous()
                 && reinterpret_cast<uintptr_t>(dsc.data_ptr()) % 16 == 0,
