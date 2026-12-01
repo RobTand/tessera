@@ -500,13 +500,26 @@ def test_a_rank_cut_is_the_whole_units_rows_and_columns(q256, cut):
     _reduced_check(out, ref, bound, ids.shape[0], f"down cols {cut} q256={q256}")
 
 
-def _mode0(moe, x, ids, rw):
+def _mode0(moe, x, ids, rw, limit=float("inf")):
     """The gate/up launch with the SwiGLU epilogue into route-sorted rows."""
     routing = moe._routing(ids, rw)
     xq, sfa = moe._quantized(x, moe.gs13)
     act = torch.empty((routing.routes, I), dtype=torch.bfloat16, device="cuda")
-    moe._launch(0, xq, sfa, routing, a_row_mode=0, mul_weight=False, limit=float("inf"), out=act, counter=0)
+    moe._launch(0, xq, sfa, routing, a_row_mode=0, mul_weight=False, limit=limit, out=act, counter=0)
     return act, routing
+
+
+@gpu
+def test_swiglu_preserves_nan_expert_scales():
+    moe = _moe(512)
+    moe.ratio_gate[0] = float("nan")
+    moe.ratio_up[1] = float("nan")
+    ids = torch.arange(E, dtype=torch.int32, device="cuda").view(-1, 1)
+    x = _x(E, H, "onehot", 41)
+    expected = (ids < 2).expand(-1, I)
+    for limit in (0.5, float("inf")):
+        out, _ = _mode0(moe, x, ids, torch.ones_like(ids, dtype=torch.float32), limit)
+        assert torch.equal(out.isnan(), expected), "SwiGLU must preserve both NaN expert scales"
 
 
 @gpu
