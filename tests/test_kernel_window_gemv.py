@@ -9,6 +9,7 @@ accumulation of ``(tile.float() * scale) @ x``.  A one-hot ``x`` is exact.
 """
 
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -203,6 +204,30 @@ def test_synthetic_decode_is_the_definition(rates_spec, rows):
         y = kg.window_gemv(unit, x)
         ref = (w * scale[:, None]).double() @ x.double().t()
         assert bool(((y.double() - ref.t()).abs() <= _bound(w, scale, x)).all())
+
+
+@cuda
+def test_native_gemv_refuses_rate_three_item():
+    # A device trap invalidates the context. Run this launch in its own process.
+    _require_toolchain()
+    probe = """
+import torch
+from tessera import kernel_window_gemv as kg
+x = torch.ones(1, 1, dtype=torch.bfloat16, device="cuda")
+unit = kg.prepare_value_unit(x.to(torch.uint8), (4,), 14, x.new_ones(1 << 14))
+assert kg.window_gemv(unit, x).item() == 1
+unit.items[:, 1] = 3
+print("launching rate 3", flush=True)
+kg.window_gemv(unit, x)
+torch.cuda.synchronize()
+"""
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path))
+    result = subprocess.run([sys.executable, "-c", probe], env=env, capture_output=True, text=True)
+    assert "launching rate 3" in result.stdout, result.stderr
+    assert result.returncode != 0, "the native GEMV returned normally for a rate-3 item"
+    assert any(message in result.stderr.lower() for message in (
+        "illegal instruction", "launch failure", "device-side assert", "queue error",
+    )), result.stderr
 
 
 @cuda
