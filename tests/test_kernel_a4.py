@@ -1066,6 +1066,7 @@ def test_span2_launch_uses_the_activation_device(monkeypatch, grouped, foreign_p
 
     current = 0
     observed = []
+    probed = []
     def exchange(index):
         nonlocal current
         previous, current = current, index
@@ -1075,7 +1076,8 @@ def test_span2_launch_uses_the_activation_device(monkeypatch, grouped, foreign_p
         def __getitem__(self, grid):
             return lambda *args, **kwargs: observed.append(current)
 
-    monkeypatch.setattr(a4, "require_native_fp4_mma", lambda *args: None)
+    monkeypatch.setattr(a4, "require_native_fp4_mma",
+                        lambda context, device=None: probed.append(device))
     monkeypatch.setattr(torch.cuda, "_exchange_device", exchange)
     monkeypatch.setattr(torch.cuda, "_maybe_exchange_device", exchange)
     name = "_a4_span2_grouped_kernel" if grouped else "_a4_span2_gemm_kernel"
@@ -1102,10 +1104,83 @@ def test_span2_launch_uses_the_activation_device(monkeypatch, grouped, foreign_p
         if foreign_plane:
             with pytest.raises(GrammarError, match="point.*cuda:1"):
                 launch()
-            assert not observed
+            assert probed == [device] and not observed
         else:
             launch()
-            assert observed == [1] and current == 0
+            assert probed == [device] and observed == [1] and current == 0
+
+
+@pytest.mark.parametrize("entry", ["decode_states_at", "decode_span2_tile", "prepared_a4_wire"])
+def test_decode_and_wire_launches_use_the_operand_device(monkeypatch, entry):
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from tessera import kernel_a4 as a4
+    from tessera import kernel_a4_wire as wire
+
+    current = 0
+    observed = []
+    probed = []
+    def exchange(index):
+        nonlocal current
+        previous, current = current, index
+        return previous
+
+    class Launch:
+        def __getitem__(self, grid):
+            return lambda *args, **kwargs: observed.append(current)
+
+    monkeypatch.setattr(torch.cuda, "_exchange_device", exchange)
+    monkeypatch.setattr(torch.cuda, "_maybe_exchange_device", exchange)
+    monkeypatch.setattr(a4, "require_native_fp4_mma",
+                        lambda context, device=None: probed.append(device))
+    monkeypatch.setattr(wire, "require_native_fp4_mma",
+                        lambda context, device=None: probed.append(device))
+    with FakeTensorMode():
+        device = torch.device("cuda:1")
+        if entry in ("decode_states_at", "decode_span2_tile"):
+            unit = _small_a4_unit()
+            unit = replace(unit, **{name: torch.empty(t.shape, dtype=t.dtype, device=device)
+                                    for name, t in unit.named_tensors()})
+            if entry == "decode_states_at":
+                monkeypatch.setattr(a4, "_a4_state_dump_kernel", Launch(), raising=False)
+                ks = torch.zeros(4, dtype=torch.int32, device=device)
+                ps = torch.zeros(4, dtype=torch.int32, device=device)
+                a4.a4_decode_states_at(unit, ks, ps)
+                assert probed == [device] and observed == [1] and current == 0
+            else:
+                monkeypatch.setattr(a4, "_a4_decode_dump_kernel", Launch(), raising=False)
+                monkeypatch.setattr(a4, "_a4_dump_scales_kernel", Launch(), raising=False)
+                a4.a4_decode_span2_tile(unit)
+                assert probed == [device] and observed == [1, 1] and current == 0
+        else:
+            monkeypatch.setattr(
+                wire, "a4_quantize_activation",
+                lambda x, gs: (
+                    torch.empty((x.shape[0], x.shape[1] // 2), dtype=torch.uint8, device=x.device),
+                    torch.empty((x.shape[0], x.shape[1] // 16), dtype=torch.float8_e4m3fn, device=x.device),
+                ),
+            )
+            monkeypatch.setattr(wire, "_a4_wire_gemm_kernel", Launch(), raising=False)
+            if wire._TRITON is None:
+                monkeypatch.setattr(wire, "_TRITON", SimpleNamespace(cdiv=lambda a, b: max(1, -(-a // b))))
+            wunit = wire.A4WireUnit(
+                body=torch.empty(64, dtype=torch.uint8, device=device),
+                starts=torch.empty(128, dtype=torch.int32, device=device),
+                rates=torch.empty(128, dtype=torch.uint8, device=device),
+                code_starts=torch.empty(128, dtype=torch.int32, device=device),
+                codes=torch.empty(64, dtype=torch.uint8, device=device),
+                labels=torch.empty(64, dtype=torch.int32, device=device),
+                initial=torch.empty(128, dtype=torch.int32, device=device),
+                nibbles=torch.empty(256, dtype=torch.uint8, device=device),
+                lut_bytes=torch.empty(16, dtype=torch.uint8, device=device),
+                rows=64, cols=128, memory=4, window_bits=8, body_kind="window",
+                global_scale=1.0, layout={},
+            )
+            prepared = wire.PreparedA4Wire([wunit], torch.ones(1, dtype=torch.float32, device=device))
+            x = torch.empty((1, 128), dtype=torch.bfloat16, device=device)
+            prepared(x)
+            assert probed == [device] and observed == [1] and current == 0
 
 
 def test_point_width_sets_the_a4_tile_limit():
