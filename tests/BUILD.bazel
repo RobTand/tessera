@@ -13054,6 +13054,7 @@ ts_py_test(
         "//experiments:t8r_speed/bench_uniform_production_arm",
         "//experiments:t8r_speed/finalize_native_build",
         "//src/tessera:bf16_route_cycle",
+        "//src/tessera:serving/__init__",
     ],
     lane = "torch",
     args = [
@@ -13079,6 +13080,7 @@ ts_py_test(
         "//experiments:t8r_speed/bench_uniform_production_arm",
         "//experiments:t8r_speed/finalize_native_build",
         "//src/tessera:bf16_route_cycle",
+        "//src/tessera:serving/__init__",
     ],
     lane = "bytes",
     args = [
