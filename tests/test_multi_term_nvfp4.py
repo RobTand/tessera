@@ -73,3 +73,20 @@ def test_direct_bf16_rounding_at_midpoints():
                             dtype=torch.bfloat16)
     for sign in (-1, 1):
         assert torch.equal(round_fp64_to_bf16(sign*values), sign*expected)
+def test_decode_kl_and_weight_identity():
+    import math
+    from experiments.fp4_reeval.eval_nvfp4_kl import score, weight_digest
+
+    teacher = torch.tensor([[.75, .25]], dtype=torch.float64).log()
+    target = torch.tensor([1])
+    assert score(teacher, teacher, target)[0].item() == 0
+    kl, agreement, nll = score(teacher, teacher.flip(-1), target)
+    assert kl.item() == pytest.approx(.5 * math.log(3))
+    assert agreement.item() == 0
+    assert nll.item() == pytest.approx(-math.log(.75))
+    planes = (torch.tensor([[1]], dtype=torch.uint8), torch.tensor([[2]], dtype=torch.uint8), torch.tensor([1.]))
+    assert weight_digest(planes) == weight_digest(tuple(x.clone() for x in planes))
+    for index in range(3):
+        changed = list(planes)
+        changed[index] = changed[index] + 1
+        assert weight_digest(changed) != weight_digest(planes)
