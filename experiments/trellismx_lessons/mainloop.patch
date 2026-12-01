@@ -124,10 +124,12 @@
      for (int i = threadIdx.x; i < p.KS * NG; i += THREADS) smem_kp[i] = p.kperm[(long)e * p.KS * NG + i];
  }
  
-@@ -354,16 +356,7 @@
+@@ -352,18 +354,7 @@
+             const SegPtr sp = seg_ptr<RR>(p, seg, tile_words, hseg, k.T, warp, lane, g, t);
+             kseg_reg<RR, MODE, D, DUMP>(p, sp, a, b, slot0, s_kp, xrow, pol_w, pol_x, g, t, k.e, n0, smem, acc);
          };
-         {
-             const int a = ks0, b = min(ks1, ksa);
+-        {
+-            const int a = ks0, b = min(ks1, ksa);
 -            if (ra == 4) run(std::integral_constant<int, 4>{}, w0, h0, a, b, 0);
 -            else run(std::integral_constant<int, 3>{}, w0, h0, a, b, 0);
 -        }
@@ -138,11 +140,11 @@
 -            if (rb == 4) run(std::integral_constant<int, 4>{}, wB, hB, a, b, ksa);
 -            else run(std::integral_constant<int, 3>{}, wB, hB, a, b, ksa);
 -        }
-+            run(std::integral_constant<int, RATE>{}, w0, h0, 0, ksa, 0);
++        run(std::integral_constant<int, RATE>{}, w0, h0, ks0, ks1, 0);
  
          bool finish = true;
          if (p.P > 1) {
-@@ -423,7 +416,7 @@
+@@ -423,7 +414,7 @@
      // (g, t) reads 8 bytes at row g, word 2t: bank 8g + 2t, which no two lanes of a half-warp
      // share (a 16 B pad gave 4g + 2t: 2-way conflicts; NCU gpu-ncu-01, 450 M conflicts at M=4096).
      static constexpr int ROW = XKC * NG * KSTEP + 32;
@@ -151,7 +153,7 @@
      static constexpr int XBYTES = 2 * SB * ROW;
      static constexpr int SMEM = TABB + XBYTES;
      static_assert(!SPLIT || 4 * RT * 4 * 32 * 4 <= XBYTES, "the up exchange fits the staging buffers");
-@@ -461,7 +454,8 @@
+@@ -461,7 +452,8 @@
              uint32_t o[R] = {}, bv[R] = {}, p1[R] = {}, pp[R] = {};
              #pragma unroll
              for (int i = W0; i <= W1; ++i) { o[i] = wb[d][i]; bv[i] = bb[d][i]; }
@@ -161,7 +163,7 @@
              load(d, min(s + d + D, s1 - 1));
              if (!live) continue;
              const int S = slot0 + s + d;
-@@ -470,7 +464,7 @@
+@@ -470,7 +462,7 @@
              if constexpr (SPLIT) {
                  constexpr int PR = PRC < 0 ? 0 : PRC;
                  uint32_t a[4];
@@ -170,7 +172,7 @@
                  if constexpr (DUMP) {
                      const int cg = kp[S];
                      uint8_t* row0 = p.dump + (((long)e * 2 + PR) * p.N + n0 + 2 * g) * p.Kx + cg * KSTEP + 8 * t;
-@@ -486,8 +480,8 @@
+@@ -486,8 +478,8 @@
                  }
              } else {
                  uint32_t a[2][4];
@@ -181,7 +183,7 @@
                  if constexpr (DUMP) {
                      #pragma unroll
                      for (int pg = 0; pg < 2; ++pg) {
-@@ -606,14 +600,7 @@
+@@ -606,14 +598,7 @@
                                                             smem, rt_live, s_kp, acc);
              }
          };
