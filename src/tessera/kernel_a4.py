@@ -362,6 +362,8 @@ def _check_span2_geometry(unit, code_entries, label_entries, context):
         raise GrammarError(f"{context}: the span-2 pair decode needs arity 2")
     if unit.half != 16 or unit.cols % unit.half:
         raise GrammarError(f"{context}: LUT scales need whole groups of 16 columns")
+    if unit.memory > 8:
+        raise GrammarError(f"{context}: memory {unit.memory} exceeds the 8-bit select pad")
     field = unit.rate - 1
     if code_entries != 4 * (1 << field):
         raise GrammarError(f"{context}: the code table holds 4*points = {4 * (1 << field)} entries")
