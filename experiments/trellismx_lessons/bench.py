@@ -40,7 +40,7 @@ class Bench:
         from tessera.encode import window_table
         from tessera.scale_channel import default_channel_sigma
         self.lib = C.CDLL(str(Path(f"r{rate}p{proc}.so").resolve()))
-        self.lib.launch.argtypes = [Params, C.c_int, C.c_int, C.POINTER(C.c_int), C.c_int]
+        self.lib.launch.argtypes = [C.POINTER(Params), C.c_int, C.c_int, C.POINTER(C.c_int), C.c_int]
         assert self.lib.params_size() == C.sizeof(Params)
         self.mode = mode
         control = control_rt is not None
@@ -121,7 +121,7 @@ class Bench:
         self.macs = m*top*nt*n*k
 
     def launch(self, count):
-        check(self.lib.launch(self.p, self.mode, self.rt, self.info, count))
+        check(self.lib.launch(C.byref(self.p), self.mode, self.rt, self.info, count))
 
     def ms(self, count):
         begin, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)

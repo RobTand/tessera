@@ -52,7 +52,8 @@ int execute(Params p, int* info, int repeats) {
     return cudaGetLastError();
 }
 
-extern "C" int launch(Params p, int mode, int rt, int* info, int repeats) {
+extern "C" int launch(const void* parameters, int mode, int rt, int* info, int repeats) {
+    const Params& p = *static_cast<const Params*>(parameters);
     if (mode == 0 && rt == 1) return execute<0, 1, false>(p, info, repeats);
     if (mode == 2 && rt == 1) return execute<2, 1, false>(p, info, repeats);
     if (mode == 0 && rt == 8) return execute<0, 8, false>(p, info, repeats);
