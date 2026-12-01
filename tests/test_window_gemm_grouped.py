@@ -100,6 +100,26 @@ def _stack(rows, cols, family, seeds, *, rates=None):
     return experts
 
 
+@pytest.fixture(scope="module")
+def cpu_stack():
+    unit = Expert(16, 16, (4,) * 16, 7, device="cpu").unit
+    return wgg.prepare_grouped_window_gemm([unit] * 3)
+
+
+@pytest.mark.parametrize("prepare", [
+    wgg.prepare_grouped_window_gemm_from_soa, wgg.PreparedGroupedWindowGemm])
+@pytest.mark.parametrize("field,value", [
+    ("block_n", wgg.TILE_ROWS * 2), ("block_n", wgg.MIN_BLOCK * 3), ("block_n", wgg.MIN_BLOCK // 2),
+    ("block_m", wgg.MIN_BLOCK * 3), ("block_m", wgg.MIN_BLOCK // 2),
+    ("block_k", wgg.MIN_BLOCK * 3), ("block_k", wgg.MIN_BLOCK // 2),
+    ("block_k", float(wgg.MIN_BLOCK * 2))])
+def test_grouped_block_sizes(cpu_stack, prepare, field, value):
+    args = dict(vars(cpu_stack), block_n=wgg.TILE_ROWS)
+    assert prepare(**args).block_n == wgg.TILE_ROWS
+    with pytest.raises(GrammarError, match=field):
+        prepare(**(args | {field: value}))
+
+
 @cuda
 def test_grouped_bf16_matches_the_per_expert_oracle():
     rows, cols, experts = 768, 192, 4
