@@ -108,6 +108,7 @@ from tessera.export import (
     encode_linear,
     wire_recipe,
 )
+from tessera.fragment_wire import SUPPORTED_RATES, decode_fragment, history_lanes, repack_fragment
 from tessera.manifest import ScalePlaneKind
 
 ARTIFACT_GLOBS = (
@@ -713,7 +714,6 @@ def fragment_hashes() -> dict:
     from tessera.decode import replay_window
     from tessera.encode import encode_unit
     from tessera.export import _plan_for
-    from tessera.fragment_wire import decode_fragment, repack_fragment
     from tessera.rdna_fragment_wire import decode_rdna_fragment, repack_fragment as repack_rdna
     from tessera.rdna_regdirect import resident_bytes
     from tessera.trellis import ConvCode
@@ -721,7 +721,7 @@ def fragment_hashes() -> dict:
     from tessera.wire import pack_body
 
     result = {}
-    for rate in (3, 4):
+    for rate in SUPPORTED_RATES:
         recipe = wire_recipe(E4M3_GRID, rate * 256)
         rates, forests = _plan_for(E4M3_GRID, rate * 256, 256, recipe.body, recipe.channel_sigma)
         generator = torch.Generator().manual_seed(rate + 731)
@@ -747,7 +747,7 @@ def fragment_hashes() -> dict:
             restored = decode_fragment(fragment, identity) & ((1 << rate) - 1)
             restored_body = b"".join(pack_body(b, rates) for b in restored.reshape(count, 256, 256))
             steps = 8 if count == 2 else 4
-            expected_words = steps * 8 * rate + 2 * steps * 8 * 32 * rate
+            expected_words = steps * (history_lanes(rate) + 2 * 8 * 32) * rate
             if fragment.words.numel() != expected_words:
                 raise AssertionError("fragment footprint differs from data plus compact history")
             payloads = {"body": body * count, "restored_body": restored_body,

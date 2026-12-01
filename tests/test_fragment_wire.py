@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from itertools import accumulate
 
 import pytest
 import torch
@@ -42,7 +43,8 @@ def _reference(bodies, rates, tables, states=None):
 
 
 @pytest.mark.parametrize("group", ["gate_up", "down"])
-@pytest.mark.parametrize("steps", [(3, 3), (4, 4), (4, 3, 4, 3)])
+@pytest.mark.parametrize("steps", [(2, 2), (3, 3), (4, 4), (5, 5), (4, 3) * 2, (5, 4) * 2,
+                                   (3, 2, 2, 2) * 2, (3, 2) * 2, (3, 2, 3, 3) * 2])
 def test_fragment_bytes_equal_window_replay(group, steps):
     repack, decode = _api()
     bodies, rates, tables = _case(group, steps)
@@ -54,10 +56,14 @@ def test_fragment_bytes_equal_window_replay(group, steps):
     assert packed.perm.dtype == torch.int16
     assert packed.perm.tolist() == expected_perm
     assert packed.expert_offsets.tolist() == [3072, 3072 + packed.words.numel()]
-    assert packed.history_offsets[0] == 3072
     groups = 1 if group == "gate_up" else 2
+    slot_rates = sorted(steps)[::groups]
+    assert packed.rates.tolist() == slot_rates
+    ends = list(accumulate(((12 if r == 2 else 8) * r for r in slot_rates), initial=3072))
+    assert packed.history_offsets.tolist() == ends[:-1]
     assert packed.unit_offsets.shape == (3, len(steps) // groups, 8)
-    assert packed.unit_offsets[0, 0, 0] == 3072 + sum(8 * r for r in steps) // groups
+    assert packed.unit_offsets[0, 0, 0] == ends[-1]
+    assert packed.expert_offsets[-1] == ends[-1] + 3 * 8 * 32 * sum(slot_rates)
 
 
 def _field(words, lane, bit, width, stride):
@@ -70,7 +76,7 @@ def _field(words, lane, bit, width, stride):
 
 
 @pytest.mark.parametrize("group", ["gate_up", "down"])
-@pytest.mark.parametrize("rate", [3, 4])
+@pytest.mark.parametrize("rate", [2, 3, 4, 5])
 def test_fragment_pairs_follow_the_mma_lane_map(group, rate):
     repack, _decode = _api()
     steps = (rate,) if group == "gate_up" else (rate, rate)
@@ -94,16 +100,18 @@ def test_fragment_pairs_follow_the_mma_lane_map(group, rate):
 
 
 @pytest.mark.parametrize("group", ["gate_up", "down"])
-@pytest.mark.parametrize("cut", [1, 129])
+@pytest.mark.parametrize("cut", [0, 1, 129])
 def test_tp_cut_history_preserves_nonzero_parent_state(group, cut):
     repack, decode = _api()
-    bodies, rates, tables = _case(group, (4, 3, 4, 3), rows=cut + 131)
-    initial = torch.full((len(bodies), len(rates)), (1 << 14) - 1, dtype=torch.int32)
+    bodies, rates, tables = _case(group, (2, 5, 3, 4) * 2, rows=cut + 131)
+    initial = torch.randint(1 << 14, (len(bodies), len(rates)), generator=torch.Generator().manual_seed(14))
+    initial[:, :14] = 1 << torch.arange(14)
     states = initial.clone()
     for p, body in enumerate(bodies):
-        for rate in (3, 4):
+        for rate in sorted(set(rates)):
             columns = torch.tensor([j for j, r in enumerate(rates) if r == rate])
-            states[p, columns] = replay_window(body[:cut, columns], 14, rate, initial[p, columns])[-1].int()
+            if cut:
+                states[p, columns] = replay_window(body[:cut, columns], 14, rate, initial[p, columns])[-1]
     local = [body[cut:] for body in bodies]
     packed = repack(tuple(pack_body(b, rates) for b in local), rates,
                     rows=131, cols=len(rates), projection_group=group,
@@ -116,18 +124,19 @@ def test_tp_cut_history_preserves_nonzero_parent_state(group, cut):
     for s, columns in enumerate(originals):
         rate = rates[columns[0] * 32]
         words = packed.words[int(packed.history_offsets[s]):]
-        for lane in range(8):
+        lanes = 12 if rate == 2 else 8
+        for lane in range(lanes):
             g, t = lane >> 2, lane & 3
             for slot in range(2):
                 p = slot if group == "gate_up" else 0
                 original = columns[0 if group == "gate_up" else slot]
                 for j in range(8):
-                    pair = _field(words, lane, (slot * 8 + j) * 2 * rate, 2 * rate, 8)
+                    pair = _field(words, lane, (slot * 8 + j) * 2 * rate, 2 * rate, lanes)
                     state = int(states[p, original * 32 + 8 * t + j])
-                    assert pair == (state >> ((1 - g) * 2 * rate)) & ((1 << (2 * rate)) - 1)
+                    assert pair == (state >> ((lanes // 4 - 1 - g) * 2 * rate)) & ((1 << (2 * rate)) - 1)
 
 
-@pytest.mark.parametrize("bad_rates", [(3, 4) * 32, (2,) * 64, (3,) * 32 + (4,) * 32])
+@pytest.mark.parametrize("bad_rates", [(3, 4) * 32, (6,) * 64, (3,) * 32 + (4,) * 32])
 def test_fragment_refuses_unservable_rate_geometry(bad_rates):
     repack, _decode = _api()
     with pytest.raises(GrammarError, match="rate"):

@@ -581,7 +581,6 @@ The coordinator schedules the `gfx1201` device comparisons and the `gfx1151 --co
 ## Register-direct fragment wire (stage 1; not a serving path)
 
 The CPU fragment repack is available in `tessera.fragment_wire` for the register-direct routed build.
-It preserves the disk BODY streams and accepts only R3 and R4.
 Each original 32-column group has one rate.
 The repack sorts these groups by rate and preserves their order within each rate.
 Down pairs successive groups of one rate, so each rate needs an even group count.
@@ -599,8 +598,7 @@ Gate/up uses one int16 permutation entry per slot; down uses two entries at s*2+
 The permutation restores the original column order.
 
 Each k-step has one compact history unit before tile zero.
-It stores lanes 24 through 31 with word stride eight.
-The history contains the last four fields of the incoming column state.
+R2 stores six incoming rows in lanes 20 through 31. R3 through R5 store four rows in lanes 24 through 31. The lane count gives the word stride.
 An explicit TP-cut state takes precedence over the initial state.
 All unit and history offsets include the expert's absolute word base.
 
