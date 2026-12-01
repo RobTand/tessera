@@ -8,23 +8,29 @@
 namespace {
 
 constexpr int threads = 256;
-constexpr int cached_columns = 8192;
+using Reduce = cub::BlockReduce<unsigned, threads>;
+struct alignas(16) Reduction {
+    Reduce::TempStorage temp;
+    float scale;
+};
+// CUDA permits 48 KiB per block without opt-in. The FP32 row uses the space after the reduction.
+constexpr int default_shared_bytes = 48 * 1024;
+static_assert(sizeof(Reduction) < default_shared_bytes);
+constexpr int cached_columns = (default_shared_bytes - sizeof(Reduction)) / sizeof(float);
 
 template<class T, int n>
 struct alignas(sizeof(T) * n) Pack { T value[n]; };
 
 __device__ float row_scale(unsigned max_bits) {
-    using Reduce = cub::BlockReduce<unsigned, threads>;
-    __shared__ typename Reduce::TempStorage temp;
-    __shared__ float scale;
-    const unsigned bits = Reduce(temp).Reduce(max_bits, cuda::maximum<>());
+    __shared__ Reduction scratch;
+    const unsigned bits = Reduce(scratch.temp).Reduce(max_bits, cuda::maximum<>());
     if (threadIdx.x == 0) {
         const float peak = __uint_as_float(bits);
         CUDA_KERNEL_ASSERT(isfinite(peak) && "expected finite FP32 activations and residuals");
-        scale = __fdiv_rn(peak, 448.f);
+        scratch.scale = __fdiv_rn(peak, 448.f);
     }
     __syncthreads();
-    const float result = scale;
+    const float result = scratch.scale;
     __syncthreads();  // All warps have consumed the broadcast before the next reduction.
     return result;
 }
