@@ -21,6 +21,8 @@ struct Params {
     int experts, table_experts, rows, groups, window, routes, top_k, a_row_mode;
     float limit;
     float* partials;
+    const uint8_t* x_lo;
+    const float* a_scale_lo;
 };
 
 __device__ __forceinline__ uint16_t round_bf16(float x) {
@@ -34,15 +36,27 @@ __device__ __forceinline__ int arow(const Params& p, int pos, int flat) {
     return p.a_row_mode == 1 ? pos : (p.a_row_mode == 0 ? int(unsigned(flat) / unsigned(p.top_k)) : flat);
 }
 
+__host__ __device__ inline bool use_residual(const Params& p, int mt, int available) {
+    return mt == 1 && p.x_lo && available <= 8;
+}
+
 template<int P>
-__device__ __forceinline__ void write_output(const Params& p, float gate, float up, int e,
-                                             int pos, int flat, int n) {
-    float as = p.a_scale[arow(p, pos, flat)];
-    const float* scale = p.w_scale + int64_t(e) * P * p.rows + n;
-    float y = __fmul_rn(__fmul_rn(gate, as), scale[0]);
+__device__ __forceinline__ void write_output(const Params& p, const float (&hi)[P], const float (&lo)[P],
+                                             bool two_term, int e, int pos, int flat, int n) {
+    int row = arow(p, pos, flat);
+    float as = p.a_scale[row], as_lo = two_term ? p.a_scale_lo[row] : 0.f;
+    float scaled[P];
+    #pragma unroll
+    for (int proj = 0; proj < P; ++proj) {
+        float dot = __fmul_rn(hi[proj], as);
+        // Keep the high term's zero sign for a zero pair. A NaN residual still propagates.
+        if (two_term && (as_lo != 0.f || lo[proj] != 0.f))
+            dot = __fadd_rn(dot, __fmul_rn(lo[proj], as_lo));
+        scaled[proj] = __fmul_rn(dot, p.w_scale[(int64_t(e) * P + proj) * p.rows + n]);
+    }
+    float y = scaled[0];
     if constexpr (P == 2) {
-        float gf = widen(round_bf16(y));
-        float uf = widen(round_bf16(__fmul_rn(__fmul_rn(up, as), scale[p.rows])));
+        float gf = widen(round_bf16(y)), uf = widen(round_bf16(scaled[1]));
         gf = gf > p.limit ? p.limit : gf;
         uf = uf > p.limit ? p.limit : (uf < -p.limit ? -p.limit : uf);
         y = __fmul_rn(gf / (1.f + expf(-gf)), uf);
@@ -148,14 +162,20 @@ __global__ __launch_bounds__(128) void kernel(Params p, unsigned items) {
             loaded_expert = physical_expert;
         }
         const int available = end - begin, n = tile * 64 + wave * 16 + (lane & 15);
+        const bool two_term = !Dump && use_residual(p, MT, available);
         const uint8_t* x[MT] = {};
         if constexpr (!Dump) {
             #pragma unroll
             for (int m = 0; m < MT; ++m) {
                 int offset = 16 * m + (lane & 15);
+                const uint8_t* plane = p.x;
+                if (__builtin_expect(two_term, false)) {
+                    if (offset >= 8) plane = p.x_lo;
+                    offset &= 7;
+                }
                 if (offset < available) {
                     int pos = begin + offset, flat = p.sorted ? p.sorted[pos] : pos;
-                    x[m] = p.x + arow(p, pos, flat) * k + wmma_k_fp8(lane, 0);
+                    x[m] = plane + arow(p, pos, flat) * k + wmma_k_fp8(lane, 0);
                 }
             }
         }
@@ -206,23 +226,45 @@ __global__ __launch_bounds__(128) void kernel(Params p, unsigned items) {
             s = stop;
         }
         if constexpr (!Dump) if (n < p.rows) {
-            #pragma unroll
-            for (int m = 0; m < MT; ++m) {
-                #pragma clang loop unroll(disable)
-                for (int i = 0; i < 8; ++i) {
-                    int offset = 16 * m + Wmma::wmma_c_row(lane, i);
-                    if (offset >= available) continue;
-                    int pos = begin + offset;
-                    if (gridDim.y > 1) {
+            auto store = [&](auto tag) {
+                constexpr bool paired = decltype(tag)::value;
+                #pragma unroll
+                for (int m = 0; m < MT; ++m) {
+                    #pragma clang loop unroll(disable)
+                    for (int i = 0; i < 8; ++i) {
+                        int offset = 16 * m + Wmma::wmma_c_row(lane, i);
+                        float hi[P], lo[P] = {};
                         #pragma unroll
-                        for (int proj = 0; proj < P; ++proj)
-                            p.partials[((int64_t(slice * P + proj) * p.routes + pos) * p.rows) + n] = acc[proj][m][i];
-                    } else {
-                        write_output<P>(p, acc[0][m][i], acc[P-1][m][i], e, pos,
-                                        p.sorted ? p.sorted[pos] : pos, n);
+                        for (int proj = 0; proj < P; ++proj) {
+                            hi[proj] = acc[proj][m][i];
+                            if constexpr (paired) {
+#if defined(TESSERA_RDNA_GFX11)
+                                // Row 2*i + half has its partner four elements away.
+                                lo[proj] = acc[proj][m][i ^ 4];
+#else
+                                // Row 8*half + i needs its partner lane before either half skips the store.
+                                lo[proj] = __shfl_xor(hi[proj], 16, 32);
+#endif
+                            }
+                        }
+                        if (offset >= available) continue;
+                        int pos = begin + offset;
+                        if (gridDim.y > 1) {
+                            #pragma unroll
+                            for (int proj = 0; proj < P; ++proj) {
+                                int64_t idx = (int64_t(slice * P + proj) * p.routes + pos) * p.rows + n;
+                                if constexpr (paired) {
+                                    reinterpret_cast<float2*>(p.partials)[idx] = make_float2(hi[proj], lo[proj]);
+                                } else p.partials[idx] = hi[proj];
+                            }
+                        } else {
+                            write_output<P>(p, hi, lo, paired, e, pos, p.sorted ? p.sorted[pos] : pos, n);
+                        }
                     }
                 }
-            }
+            };
+            if (two_term) store(std::true_type{});
+            else store(std::false_type{});
         }
         tile += tile_step;
         item += item_step + (tile >= tiles);
@@ -232,17 +274,23 @@ __global__ __launch_bounds__(128) void kernel(Params p, unsigned items) {
 }
 
 template<int P>
-__global__ void reduce_splits(Params p, int splits) {
+__global__ void reduce_splits(Params p, int splits, bool two_term) {
     int64_t count = int64_t(p.routes) * p.rows;
     for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count; i += int64_t(gridDim.x) * blockDim.x) {
-        float acc[P] = {};
+        float hi[P] = {}, lo[P] = {};
         for (int slice = 0; slice < splits; ++slice) {
             #pragma unroll
-            for (int proj = 0; proj < P; ++proj)
-                acc[proj] = __fadd_rn(acc[proj], p.partials[(slice * P + proj) * count + i]);
+            for (int proj = 0; proj < P; ++proj) {
+                int64_t idx = (slice * P + proj) * count + i;
+                if (two_term) {
+                    float2 pair = reinterpret_cast<const float2*>(p.partials)[idx];
+                    hi[proj] = __fadd_rn(hi[proj], pair.x);
+                    lo[proj] = __fadd_rn(lo[proj], pair.y);
+                } else hi[proj] = __fadd_rn(hi[proj], p.partials[idx]);
+            }
         }
         int m = i / p.rows;
-        write_output<P>(p, acc[0], acc[P-1], 0, m, m, i % p.rows);
+        write_output<P>(p, hi, lo, two_term, 0, m, m, i % p.rows);
     }
 }
 
@@ -269,7 +317,7 @@ inline hipError_t launch_tiles(Params p, LaunchShape shape, bool dump, hipStream
     if (status != hipSuccess || shape.splits == 1) return status;
     auto blocks = (int64_t(p.routes) * p.rows + 127) / 128;
     hipLaunchKernelGGL((reduce_splits<P>), dim3(unsigned(blocks < INT32_MAX ? blocks : INT32_MAX)), dim3(128),
-                       0, stream, p, shape.splits);
+                       0, stream, p, shape.splits, use_residual(p, shape.mt, p.routes));
     return hipGetLastError();
 }
 
@@ -350,13 +398,13 @@ void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at:
     p.expert_offsets = wire[4].const_data_ptr<int64_t>(); p.tables = tables.const_data_ptr<uint8_t>();
     p.experts = e; p.table_experts = tables.size(0); p.groups = groups; p.rows = rows; p.window = window;
     p.top_k = top_k; p.a_row_mode = a_mode; p.limit = limit;
-    at::Tensor x, partials;
+    at::Tensor x, x_lo, partials;
     bool dump = inputs.empty();
     if (dump) {
         TORCH_CHECK(out.sizes() == at::IntArrayRef({e, proj, rows, 16LL * groups}), "invalid RDNA DUMP shape");
         p.dump = out.mutable_data_ptr<uint8_t>();
     } else {
-        TORCH_CHECK(inputs.size() == 3 && out.dim() == 2 && out.size(1) == rows && out.size(0) <= INT32_MAX &&
+        TORCH_CHECK((inputs.size() == 3 || inputs.size() == 5) && out.dim() == 2 && out.size(1) == rows && out.size(0) <= INT32_MAX &&
                     top_k > 0 && out.size(0) % top_k == 0 && a_mode >= 0 && a_mode <= 2, "invalid RDNA routes");
         p.routes = out.size(0);
         int a_rows = a_mode == 0 ? p.routes / top_k : p.routes;
@@ -365,6 +413,12 @@ void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at:
         x = aligned(inputs[0], 8);
         p.x = x.const_data_ptr<uint8_t>(); p.a_scale = inputs[1].const_data_ptr<float>();
         p.w_scale = inputs[2].const_data_ptr<float>();
+        if (inputs.size() == 5) {
+            TORCH_CHECK(inputs[3].sizes() == x.sizes() && inputs[4].sizes() == inputs[1].sizes(),
+                        "invalid RDNA x_lo or a_scale_lo shape");
+            x_lo = aligned(inputs[3], 8);
+            p.x_lo = x_lo.const_data_ptr<uint8_t>(); p.a_scale_lo = inputs[4].const_data_ptr<float>();
+        }
         p.out = reinterpret_cast<uint16_t*>(out.mutable_data_ptr<at::BFloat16>());
         if (routing.empty()) {
             TORCH_CHECK(e == 1 && top_k == 1, "dense RDNA needs one expert and one route per token");
@@ -382,7 +436,8 @@ void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at:
     }
     auto shape = launch_shape(rows, p.routes, e, proj, groups, routing.empty() ? 0 : routed_bm, dump);
     if (shape.splits > 1) {
-        partials = at::empty({shape.splits, proj, p.routes, rows}, out.options().dtype(at::kFloat));
+        bool two_term = use_residual(p, shape.mt, p.routes);
+        partials = at::empty({shape.splits, proj, p.routes, rows * (two_term ? 2LL : 1LL)}, out.options().dtype(at::kFloat));
         p.partials = partials.mutable_data_ptr<float>();
     }
     C10_HIP_CHECK(launch(p, proj, tables.size(1), dump, c10::hip::getCurrentHIPStream(), shape));

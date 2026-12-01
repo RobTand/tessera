@@ -74,18 +74,34 @@ def dump(wire, tables):
     return out
 
 
-def forward(wire, tables, w_scale, x, a_scale, *, routing=None, a_row_mode=None, mul_weight=None, limit=inf):
+def forward(wire, tables, w_scale, x, a_scale, *, routing=None, a_row_mode=None, mul_weight=None, limit=inf,
+            x_lo=None, a_scale_lo=None):
     """Compute gate/up (P=2) or down (P=1). Dense calls use E=1 and omit routing.
 
     Supply contiguous E4M3FN activation bytes and FP32 scales. Gate/up writes sorted routes.
     Down writes flat routes and by default multiplies their sorted route weights.
     Activation row modes 0, 1 and 2 read token, sorted-route and flat-route rows respectively.
+    Set x_lo and a_scale_lo to add a second E4M3FN term with its own FP32 row scale.
+    A 16-row tile with at most eight remaining routes uses both terms. Other tiles use x alone.
     """
     limit = checked_swiglu_limit(None if limit == inf else limit)
-    ext = _extension(x)
-    p = wire.seeds.shape[2]
     if x.ndim != 2 or x.dtype not in (torch.uint8, torch.float8_e4m3fn):
         raise GrammarError("RDNA W4A8 requires E4M3FN [rows, K] activations or their uint8 bytes")
+    if (x_lo is None) != (a_scale_lo is None):
+        raise GrammarError("RDNA x_lo and a_scale_lo must be supplied together")
+    residual = ()
+    if x_lo is not None:
+        if (not isinstance(x_lo, torch.Tensor) or x_lo.shape != x.shape or x_lo.dtype != x.dtype
+                or x_lo.device != x.device or not x_lo.is_contiguous()):
+            raise GrammarError("RDNA x_lo must be contiguous and match the shape, dtype and device of x")
+        if (not isinstance(a_scale_lo, torch.Tensor) or not isinstance(a_scale, torch.Tensor)
+                or a_scale_lo.shape != a_scale.shape or a_scale.shape not in ((x.shape[0],), (x.shape[0], 1))
+                or a_scale_lo.dtype != torch.float32 or a_scale.dtype != torch.float32
+                or a_scale_lo.device != x.device or a_scale.device != x.device or not a_scale_lo.is_contiguous()):
+            raise GrammarError("RDNA a_scale_lo must match a_scale with FP32 [rows] or [rows, 1] on x.device and be contiguous")
+        residual = (x_lo.view(torch.uint8), a_scale_lo)
+    ext = _extension(x)
+    p = wire.seeds.shape[2]
     bm = 16
     if routing is None:
         routes, top, route_index = x.shape[0], 1, []
@@ -102,7 +118,7 @@ def forward(wire, tables, w_scale, x, a_scale, *, routing=None, a_row_mode=None,
             raise GrammarError("route weights require routed down")
         route_index.append(routing.rw_sorted)
     out = torch.empty((routes, wire.rows), device=x.device, dtype=torch.bfloat16)
-    ext.run(_weights(wire, tables), (x.view(torch.uint8), a_scale, w_scale), route_index, out,
+    ext.run(_weights(wire, tables), (x.view(torch.uint8), a_scale, w_scale, *residual), route_index, out,
             wire.rows, wire.window_bits, top, a_row_mode, inf if limit is None else limit, bm)
     return out
 
