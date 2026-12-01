@@ -16,6 +16,9 @@ and the first-minimal-index rule decides the bytes, and on continuous ones.
 The edge cases drive the inputs on which the tournament minimum must stand
 down for ``torch.min`` (NaN, infinities, negative weights, overflow), the
 arity above 2, the rates above 8, and the degenerate shapes.
+``test_fused_address_products_lower_to_int64`` also compiles all seven fused
+Triton kernels to TTIR on CPU and verifies that every integer multiplication
+uses signed 64-bit arithmetic.
 """
 from __future__ import annotations
 
@@ -455,6 +458,7 @@ def test_fused_address_products_lower_to_int64():
     types = dict(back="*u8", ctl="*i32", final_state="*i32", states="*i64",
                  cols="i32", steps="i32", step="i32", back_step="i32", low="i32",
                  n="i32", col0="i32")
+    failures: list[str] = []
     for kernel in _kernels():
         for unroll in ((0, 1) if "SCAN_UNROLL" in kernel.arg_names else (0,)):
             values = dict(constants, SCAN_UNROLL=unroll)
@@ -470,4 +474,6 @@ def test_fused_address_products_lower_to_int64():
             # These kernels use integer multiplication only to compute addresses.
             assert products, kernel.__name__
             narrow = [line for line in products if "i64" not in line.split(" : ")[-1]]
-            assert not narrow, kernel.__name__ + "\n" + "\n".join(narrow)
+            if narrow:
+                failures.append(f"{kernel.__name__} (SCAN_UNROLL={unroll}):\n" + "\n".join(narrow))
+    assert not failures, "\n".join(failures)
