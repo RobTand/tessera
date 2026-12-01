@@ -15,15 +15,20 @@ def _load(arch):
 
     csrc = Path(__file__).resolve().parent / "serving" / "csrc"
     source = csrc / "rdna_quant.cu"
-    contents = (source.read_bytes(), (csrc / "rdna_quant.cuh").read_bytes(),
-                (csrc / "rdna_wmma.cuh").read_bytes())
+    files = (source, csrc / "rdna_quant.cuh", csrc / "rdna_wmma.cuh")
+    contents = [path.read_bytes() for path in files]
     digest = sha256(b"".join(sha256(data).digest() for data in contents)).hexdigest()
     name = f"tessera_rdna_quant_{arch}_{digest}"
     build = _get_build_directory(name + GUARDED_BUILD_SUFFIX, verbose=False)
     with jit_build_lock(build):
+        # Hipify writes beside its inputs. Give each build its own writable copies.
+        for path, data in zip(files, contents):
+            local = Path(build) / path.name
+            if not local.exists() or local.read_bytes() != data:
+                local.write_bytes(data)
         ensure_toolchain_on_path(torch)
         pin_build_arch(arch, torch)
-        return load(name=name, sources=[str(source)], build_directory=build, keep_intermediates=False,
+        return load(name=name, sources=[str(Path(build) / source.name)], build_directory=build, keep_intermediates=False,
                     extra_cuda_cflags=[*offload_flags(arch), "-O2", "-fno-fast-math"])
 
 
