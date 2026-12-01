@@ -163,6 +163,12 @@ __global__ void inspect(const float* x, Observation* y, unsigned size) {
     if (i < size) y[i] = observe(i, x[i], i * 0x7654321u);
 }
 
+__global__ void shifts(unsigned* out) {
+    unsigned lane = threadIdx.x, delta = blockIdx.x;
+    out[64 * delta + lane] = wave32_shfl_up(lane, delta);
+    out[64 * delta + 32 + lane] = halfwave16_shfl_up(lane, delta % 16);
+}
+
 enum class Kind { bf16, fp16, fp8 };
 
 template<Kind kind>
@@ -171,6 +177,14 @@ __global__ void one_hot(float* out) {
     unsigned lane = threadIdx.x, u = lane % 16, h = lane / 16;
     unsigned triple = blockIdx.x, m = triple >> 8, n = (triple >> 4) & 15, k = triple & 15;
     F32Fragment d{};
+    for (int e = 0; e < 8; ++e) {
+#if defined(RDNA_GFX12)
+        unsigned row = 8 * h + e;
+#else
+        unsigned row = 2 * e + h;
+#endif
+        d[e] = float(16 * row + u);
+    }
     if constexpr (kind == Kind::fp8) {
 #if defined(RDNA_GFX12)
         uint64_t a = 0, b = 0;
@@ -220,7 +234,7 @@ static void check_wmma() {
     out.get();
     for (int t = 0; t < 4096; ++t)
         for (int c = 0; c < 256; ++c)
-            equal("one-hot WMMA", t * 256 + c, out.host[t * 256 + c] == (c == t / 16), true);
+            equal("one-hot WMMA", t * 256 + c, out.host[t * 256 + c] == c + (c == t / 16), true);
 }
 
 template<class T>
@@ -288,6 +302,15 @@ static void run_gpu(const std::vector<float>& xs) {
     hipDeviceProp_t props{};
     hip_ok(hipGetDeviceProperties(&props, 0));
     equal("wave size", 0, props.warpSize, 32);
+    Buffer<unsigned> exchanged(32 * 64);
+    shifts<<<32, 32>>>(exchanged.device);
+    hip_ok(hipGetLastError());
+    exchanged.get();
+    for (int d = 0; d < 32; ++d) for (int l = 0; l < 32; ++l) {
+        equal("wave shift", d * 32 + l, exchanged.host[64 * d + l], l < d ? l : l - d);
+        equal("half-wave shift", d * 32 + l, exchanged.host[64 * d + 32 + l],
+              l % 16 < d % 16 ? l : l - d % 16);
+    }
     Buffer<float> input(xs.size());
     input.host = xs;
     input.put();

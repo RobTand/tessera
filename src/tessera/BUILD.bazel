@@ -122,7 +122,11 @@ ts_py_library(
         "//experiments:results/glm53_r768_stub_base_tp2_eager_census.json",
         "//experiments:results/glm53_requal_v68_bf16_census.json",
         "//experiments:results/glm53_requal_v68_e2m1_census.json",
-        ":files/serving/csrc",
+        "serving/csrc/mhc_fused.cu",
+        "serving/csrc/mla_prefill_mg.cu",
+        "serving/csrc/regdirect_routed.cu",
+        "serving/csrc/routed_fused_window.cu",
+        "serving/csrc/window_gemv.cu",
         "serving/runtime_contract.json",
     ],
     deps = [
@@ -364,11 +368,6 @@ filegroup(
 filegroup(
     name = "files/serving",
     srcs = glob(["serving/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", ".pytest_cache/**", "**/__pycache__/**", "**/*.pyc"]),
-)
-
-filegroup(
-    name = "files/serving/csrc",
-    srcs = glob(["serving/csrc/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", ".pytest_cache/**", "**/__pycache__/**", "**/*.pyc"]),
 )
 
 ts_py_library(
@@ -647,6 +646,23 @@ ts_py_library(
     deps = [
         ":__init___cycle",
         ":errors",
+    ],
+)
+
+ts_py_library(
+    name = "rdna_quant",
+    srcs = [
+        "rdna_quant.py",
+    ],
+    data = [
+        "serving/csrc/rdna_quant.cuh",
+        "serving/csrc/rdna_quant.hip",
+        "serving/csrc/rdna_wmma.cuh",
+    ],
+    deps = [
+        ":__init___cycle",
+        ":bf16_route_cycle",
+        ":jit_build_lock",
     ],
 )
 

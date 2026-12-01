@@ -7,14 +7,13 @@ import subprocess
 
 import pytest
 
+from tessera.alphabet import E2M1_VALUES
 from tessera.fp8 import E4M3FN_NAN_BYTES, e4m3fn_decode
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_host_primitives_match_codebooks_and_published_groups(tmp_path):
-    from experiments.routed_pair_oracle import E2M1_VALUES
-
     driver = ROOT / "tests/csrc/test_rdna_primitives.hip"
     quant = ROOT / "src/tessera/serving/csrc/rdna_quant.cuh"
     wmma = ROOT / "src/tessera/serving/csrc/rdna_wmma.cuh"
@@ -41,7 +40,7 @@ def test_host_primitives_match_codebooks_and_published_groups(tmp_path):
         value = -value if b & 128 else value
         assert half == int.from_bytes(struct.pack(">e", value), "big")
         assert single == int.from_bytes(struct.pack(">f", value), "big")
-        nibble = (-1 if b & 8 else 1) * E2M1_VALUES[b & 7]
+        nibble = E2M1_VALUES[b & 15]
         assert nibble_half == int.from_bytes(struct.pack(">e", nibble), "big")
         assert e4m3fn_decode(nibble_byte) == nibble
         assert nibble_byte >> 7 == (b >> 3) & 1
@@ -50,10 +49,60 @@ def test_host_primitives_match_codebooks_and_published_groups(tmp_path):
 
 
 def test_python_interface_refuses_cpu_inputs():
-    import torch
+    torch = pytest.importorskip("torch")
     from tessera.rdna_quant import e2m1_group16_ue4m3_static, fp8_per_token_dynamic
 
     x = torch.zeros(2, 16, dtype=torch.bfloat16)
     for func, args in [(fp8_per_token_dynamic, ()), (e2m1_group16_ue4m3_static, (1.0,))]:
         with pytest.raises((RuntimeError, ValueError), match="ROCm"):
             func(x, *args)
+
+
+def test_python_quantizers_on_rdna_device():
+    torch = pytest.importorskip("torch")
+    if not torch.version.hip or not torch.cuda.is_available():
+        pytest.skip("requires a ROCm wave32 device")
+    device = torch.cuda.get_device_properties(torch.cuda.current_device())
+    if device.gcnArchName.split(":", 1)[0] not in {"gfx1151", "gfx1200", "gfx1201"}:
+        pytest.skip(f"RDNA quantizer test does not target {device.gcnArchName}")
+    from experiments.routed_pair_oracle import e2m1_table
+    from tessera.rdna_quant import e2m1_group16_ue4m3_static, fp8_per_token_dynamic
+
+    table = e2m1_table("cpu")
+    assert table.tolist() == list(E2M1_VALUES)
+    contract = json.loads((ROOT / "src/tessera/serving/runtime_contract.json").read_text())
+    records = contract["activation_quantizers"]["platforms"]["sm_121"]
+    vectors = [v for r in records for v in r["contracts"]["e2m1_group16_ue4m3_static"]["vectors"]]
+    with torch.cuda.stream(torch.cuda.Stream()):
+        for dtype in (torch.bfloat16, torch.float16):
+            for m, k in ((0, 32), (3, 0)):
+                x = torch.empty((m, k), device="cuda", dtype=dtype)
+                q, scale = fp8_per_token_dynamic(x)
+                assert q.shape == x.shape and q.dtype == torch.float8_e4m3fn
+                assert scale.shape == (m, 1) and scale.dtype == torch.float32
+                assert scale.tolist() == [[struct.unpack("f", struct.pack("f", 1 / (448 * 512)))[0]]] * m
+                packed, scales = e2m1_group16_ue4m3_static(x, 1.)
+                assert packed.shape == (m, k // 2) and scales.shape == (m, k // 16)
+                assert packed.dtype == scales.dtype == torch.uint8
+            x = torch.tensor([[0., -0., 2**-10], [448., 1.0625, -1.1875]], dtype=dtype)
+            scale = (x.double().abs().amax(1, keepdim=True) / 448).float().clamp_min(1 / (448 * 512))
+            expected = (x.double() / scale.double()).float().clamp(-448, 448).to(torch.float8_e4m3fn)
+            q, s = fp8_per_token_dynamic(x.cuda())
+            assert torch.equal(scale, s.cpu()) and torch.equal(expected.view(torch.uint8), q.cpu().view(torch.uint8))
+        for v in vectors:
+            x = torch.tensor([int(s, 16) for s in v["input"]], dtype=torch.uint16).view(torch.bfloat16)
+            g = struct.unpack(">f", bytes.fromhex(v["global_scale"][2:]))[0]
+            q, s = e2m1_group16_ue4m3_static(x.reshape(1, 16).cuda(), g)
+            assert s.tolist() == [[v["stored_scale"]]], v["id"]
+            nibbles = v["codes"]
+            assert q.tolist() == [[lo | hi << 4 for lo, hi in zip(nibbles[::2], nibbles[1::2])]], v["id"]
+        x = torch.empty((2, 16), device="cuda", dtype=torch.float16)
+        for invalid in (x.t(), x.flatten(), x.float()):
+            with pytest.raises(RuntimeError, match="contiguous|dtype"):
+                fp8_per_token_dynamic(invalid)
+        for invalid_scale in (0., -1., float("nan"), float("inf")):
+            with pytest.raises(RuntimeError, match="global_scale"):
+                e2m1_group16_ue4m3_static(x, invalid_scale)
+        with pytest.raises(RuntimeError, match="divisible by 16"):
+            e2m1_group16_ue4m3_static(x.new_empty(0, 17), 1.)
+        torch.cuda.synchronize()

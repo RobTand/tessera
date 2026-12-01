@@ -9491,6 +9491,7 @@ ts_py_library(
         "//src/tessera:producer_plan.py",
         "//src/tessera:projection.py",
         "//src/tessera:provenance.py",
+        "//src/tessera:rdna_quant.py",
         "//src/tessera:regdirect_op.py",
         "//src/tessera:regdirect_routed.py",
         "//src/tessera:residency_plan.py",
@@ -15967,12 +15968,15 @@ ts_py_library(
         "test_rdna_quant_contract.py",
     ],
     data = [
+        "//src/tessera:serving/csrc/rdna_quant.cuh",
+        "//src/tessera:serving/csrc/rdna_wmma.cuh",
         "//src/tessera:serving/runtime_contract.json",
         "csrc/test_rdna_primitives.hip",
     ],
     deps = [
         "//experiments:routed_pair_oracle",
         "//src/tessera:__init___cycle",
+        "//src/tessera:rdna_quant",
     ],
 )
 
