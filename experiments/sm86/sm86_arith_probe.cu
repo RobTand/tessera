@@ -172,6 +172,10 @@ int main() {
             CUDA(cudaGetLastError());
             float result;
             CUDA(cudaMemcpy(&result, out, sizeof(float), cudaMemcpyDeviceToHost));
+            if (!std::isfinite(result)) {
+                std::fprintf(stderr, "nonfinite %s result for %s\n", names[kind], name);
+                return 2;
+            }
             std::printf("{\"case\":\"%s\",\"kind\":\"%s\",\"result\":%.17g}\n", name, names[kind], result);
         }
         prod = {};
