@@ -593,8 +593,8 @@ per column supplies history across tile boundaries. Each wave owns 16 rows.
 Adjacent lanes look up complementary K quartets for the same row pair and
 exchange the results in registers. The even weight row uses the high nibble.
 On the activation side the even K column uses the low nibble.
-`gfx1201` uses the resulting eight FP16 values directly. The `gfx1151`
-compile-only target exchanges the two K halves for its duplicated operand.
+`gfx1201` uses the resulting eight FP16 values directly. `gfx1151`
+exchanges the two K halves for its duplicated operand.
 
 Both operands fold E2M1 values and their group-16 UE4M3 scales in FP16.
 Each projection applies its FP32 `weight_global / input_global` ratio after
@@ -623,7 +623,10 @@ reuse checkpoint-wide table storage and Et=0 to price subsequent stacks.
 `prepared_bytes(*stacks)` counts physical backing allocations across stacks.
 `dump` returns E2M1 nibbles in original column order. The ISA checker and
 standalone HIP driver are in `tests/csrc/check_rdna_regdirect_a4.py` and
-`tests/csrc/test_rdna_regdirect_a4.hip`. Live comparisons target `gfx1201`.
+`tests/csrc/test_rdna_regdirect_a4.hip`. RDNA3.5 WMMA can leave a signed
+residual when products cancel. Its standalone test checks signed dots against
+a separate WMMA kernel that reads materialized FP16 operands. Both targets
+compare decoded nibbles and nonnegative test outputs exactly.
 
 ## Register-direct fragment wire (stage 1; not a serving path)
 

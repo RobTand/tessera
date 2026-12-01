@@ -106,6 +106,39 @@ static float fp4(unsigned code) {
     return code & 8 ? -mag[code & 7] : mag[code & 7];
 }
 
+static bool rdna3;
+
+// One reference wave computes 16 output columns for a single activation row.
+// The host expands every operand independently. This reproduces the signed
+// WMMA cancellation and slice order without reading production fragment planes.
+__global__ void reference_dots(const uint16_t* acts, const uint16_t* weights, const int* experts,
+                               const int* rows, const int* order, float* out, int N, int G, int P, int splits) {
+#if defined(TESSERA_RDNA_GFX11)
+    using namespace tessera::rdna;
+    const int lane = threadIdx.x, n = 16 * blockIdx.x + (lane & 15);
+    const int pos = blockIdx.y, proj = blockIdx.z, e = experts[pos];
+    const int k = G * 16;
+    const uint16_t* x = acts + int64_t(rows[pos]) * k;
+    const uint16_t* w = weights + ((int64_t(e)*P + proj)*N + min(n, N-1)) * k;
+    float total = 0;
+    for (int slice = 0; slice < splits; ++slice) {
+        F32Fragment c{};
+        for (int s = G*slice/splits; s < G*(slice+1)/splits; ++s) {
+            int start = order[e*G+s] * 16;
+            Fp16Fragment a, b;
+            #pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                a[j] = __builtin_bit_cast(_Float16, x[start+j]);
+                b[j] = __builtin_bit_cast(_Float16, w[start+j]);
+            }
+            c = wmma_f32_fp16(a, b, c);
+        }
+        total = __fadd_rn(total, c[0]);
+    }
+    if (lane < 16 && n < N) out[(int64_t(pos)*P+proj)*N+n] = total;
+#endif
+}
+
 static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_only = false, bool global_table = false, float limit = 2.117f, int G = 8) {
     constexpr int N = 70, T = (N + 63) / 64;
     const int K = 16 * G;
@@ -122,7 +155,8 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
     std::vector<float> scales(E * P);
     for (auto& x : lut) x = 0x30 + gen() % 16;
     for (auto& x : scale_plane) x = uint8_t(gen());
-    for (auto& x : tables) x = uint8_t(gen());
+    const bool positive_splits = rdna3 && shape.splits > 1;
+    for (auto& x : tables) x = uint8_t(gen()) & (positive_splits ? 0x77 : 0xff);
     for (auto& x : scales) x = (int(gen() % 23) + 3) * .0713f;
     for (int e = 0; e < E; ++e) {
         constexpr int mixed[] = {8, 1, 4, 3, 7, 2, 6, 5};
@@ -197,7 +231,7 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
     }
     const int xrows = a_mode == 0 ? M : routes;
     std::vector<uint8_t> x(xrows * K/2), as(xrows * G);
-    for (auto& v : x) v = uint8_t(gen());
+    for (auto& v : x) v = uint8_t(gen()) & (positive_splits ? 0x77 : 0xff);
     for (auto& v : as) v = 0x30 + gen() % 16;
     for (auto& v : weights) v = (1 + gen() % 9) * .0931f;
     // Canaries surround the output. In particular M=0 must leave both intact.
@@ -228,15 +262,57 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
         check(hipGetLastError());
         exps = device_exp.read();
     }
+    std::vector<float> signed_reference;
+    if (rdna3 && routes && !positive_splits) {
+        std::vector<uint16_t> ha(xrows*K), hw(E*P*N*K);
+        std::vector<int> er(routes), ar(routes);
+        for (int pos = 0; pos < routes; ++pos) {
+            int f = sorted[pos];
+            er[pos] = ids[f];
+            ar[pos] = a_mode == 0 ? f/top : a_mode == 1 ? pos : f;
+        }
+        for (size_t i = 0; i < ha.size(); ++i) {
+            _Float16 v = fp4(x[i/2] >> (4*(i%2))) * fp8(as[i/16]);
+            ha[i] = __builtin_bit_cast(uint16_t, v);
+        }
+        for (size_t i = 0; i < hw.size(); ++i) {
+            _Float16 v = fp4(decoded[i]) * fp8(ws[i/16]);
+            hw[i] = __builtin_bit_cast(uint16_t, v);
+        }
+        Buffer<uint16_t> ra(ha), rb(hw);
+        Buffer<int> re(er), rr(ar);
+        Buffer<float> ref(std::vector<float>(routes*P*N, NAN));
+        hipLaunchKernelGGL(reference_dots, dim3((N+15)/16, routes, P), dim3(32), 0, nullptr,
+                           ra.ptr, rb.ptr, re.ptr, rr.ptr, kp.ptr, ref.ptr, N, G, P, shape.splits);
+        check(hipGetLastError());
+        signed_reference = ref.read();
+    }
     for (int pos = 0; pos < routes; ++pos) {
         int flat = sorted[pos], e = ids[flat], m = a_mode == 0 ? flat / top : (a_mode == 1 ? pos : flat);
         for (int n = 0; n < N; ++n) {
             float v[2] = {};
             for (int p = 0; p < P; ++p) {
+                float positive = 0, negative = 0;
                 for (int k = 0; k < K; ++k) {
                     auto av = fp4(x[(m*K+k)/2] >> (4*(k%2))) * fp8(as[m*G+k/16]);
                     auto wv = fp4(decoded[((e*P+p)*N+n)*K+k]) * fp8(ws[((e*P+p)*N+n)*G+k/16]);
-                    v[p] += av * wv;
+                    float product = av * wv;
+                    positive += std::max(product, 0.f);
+                    negative += std::max(-product, 0.f);
+                    v[p] += product;
+                }
+                if (!signed_reference.empty()) {
+                    float reference = signed_reference[(pos*P+p)*N+n];
+                    // Each K=16 instruction aligns at most 16 products and one
+                    // accumulator. One FP32 ulp at their absolute-sum exponent
+                    // bounds each lost low part. Same-sign fixture sums are exact.
+                    float norm = positive + negative;
+                    float bound = positive && negative ? (K+G)*std::ldexp(1.f, std::ilogb(norm)-23) : 0.f;
+                    if (!(std::abs(reference-v[p]) <= bound)) {
+                        std::fprintf(stderr, "reference dot %g, scalar %g, bound %g\n", reference, v[p], bound);
+                        std::exit(1);
+                    }
+                    v[p] = reference;
                 }
                 v[p] *= scales[e*P+p] / a.input_global;
             }
@@ -264,7 +340,9 @@ int main() {
     hipDeviceProp_t prop{};
     check(hipGetDeviceProperties(&prop, 0));
     std::printf("device=%s wave=%d\n", prop.gcnArchName, prop.warpSize);
-    if (std::string(prop.gcnArchName).substr(0, 7) != "gfx1201" || prop.warpSize != 32) return 1;
+    auto arch = std::string(prop.gcnArchName).substr(0, 7);
+    rdna3 = arch == "gfx1151";
+    if ((!rdna3 && arch != "gfx1201") || prop.warpSize != 32) return 1;
     for (int L : {10, 11, 12, 13, 14}) for (int P : {1, 2})
         for (int tables = 1; tables <= P; ++tables) exercise(L, 4, P, tables, 0, 0, true);
     for (int M : {0, 1, 5, 16, 17, 33}) {

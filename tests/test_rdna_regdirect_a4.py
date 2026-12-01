@@ -153,8 +153,8 @@ def test_api_validation_and_loader(rd, monkeypatch):
 def live():
     torch = pytest.importorskip("torch")
     from tessera.rdna_quant import probed_platform_token
-    if not torch.version.hip or not torch.cuda.is_available() or probed_platform_token(0, torch) != "gfx1201":
-        pytest.skip("requires a gfx1201 ROCm device")
+    if not torch.version.hip or not torch.cuda.is_available() or probed_platform_token(0, torch) not in {"gfx1151", "gfx1201"}:
+        pytest.skip("requires a gfx1151 or gfx1201 ROCm device")
     return torch
 
 
@@ -164,7 +164,7 @@ def e2m1(nib):
     return torch.where(nib < 8, mag, -mag)
 
 
-def test_gfx1201_entry_points(rd):
+def test_gfx1201_gfx1151_entry_points(rd):
     torch = live()
     from tessera.rdna_quant import e2m1_group16_ue4m3_static
     from tessera.compact_prep import parse_compact_wire
@@ -176,8 +176,12 @@ def test_gfx1201_entry_points(rd):
     steps = (8, 1, 7, 3, 4, 2, 6, 5)
     pairs = [sample(steps, n=70, seed=i) for i in (1, 2, 3, 4)]
     m, k, top = 37, len(steps) * 16, 2
+    from tessera.rdna_quant import probed_platform_token
+    rdna3 = probed_platform_token(0, torch) == "gfx1151"
+    if rdna3:
+        pairs = [(replace(u, codes=u.codes & 0x77), w & 7, sb) for u, w, sb in pairs]
     x = ((torch.arange(m * k, device="cuda").reshape(m, k) % 13 - 6) * .5).half()
-    ac, sc = e2m1_group16_ue4m3_static(x, 2.)
+    ac, sc = e2m1_group16_ue4m3_static(x.abs() if rdna3 else x, 2.)
     a = e2m1(torch.stack((ac & 15, ac >> 4), -1).flatten(1)).cpu()
     a *= sc.view(torch.float8_e4m3fn).float().repeat_interleave(16, 1).cpu()
     def dots(case):
@@ -213,14 +217,17 @@ def test_gfx1201_entry_points(rd):
     assert torch.equal(rd.token_sum_shared(actual, shared.cuda(), top).cpu(), total + shared)
 
 
-def test_gfx1201_split_k(rd):
+def test_gfx1201_gfx1151_split_k(rd):
     torch = live()
     # Powers of two and small integers give exact FP32 sums in either reduction order.
     steps = (7, 2, 1, 8, 5, 4, 6, 3) * 4 + (2,)
     u, w, _ = sample(steps, n=66)
-    wire = rd.repack_a4_unit(replace(u, scale_lut=torch.full_like(u.scale_lut, 0x38))).to("cuda")
     a = torch.randint(256, (65, len(steps) * 8), generator=torch.Generator().manual_seed(31),
                       dtype=torch.uint8)
+    from tessera.rdna_quant import probed_platform_token
+    if probed_platform_token(0, torch) == "gfx1151":
+        u, w, a = replace(u, codes=u.codes & 0x77), w & 7, a & 0x77
+    wire = rd.repack_a4_unit(replace(u, scale_lut=torch.full_like(u.scale_lut, 0x38))).to("cuda")
     scales = torch.full((65, len(steps)), 0x38, device="cuda", dtype=torch.uint8)
     ref = (e2m1(torch.stack((a & 15, a >> 4), -1).flatten(1)) @ e2m1(w).T * u.global_scale).bfloat16()
     ids = torch.zeros((65, 1), dtype=torch.int32, device="cuda")
@@ -229,3 +236,30 @@ def test_gfx1201_split_k(rd):
     assert torch.equal(one.cpu(), ref)
     for m in (1, 16, 17, 32):
         assert torch.equal(rd.dense(wire, a[:m].cuda(), scales[:m]), one[:m])
+
+
+def test_gfx1201_gfx1151_signed_cancellation(rd):
+    torch = live()
+    from tessera.rdna_quant import probed_platform_token
+    from window_pack_reference import pack_bitstream
+
+    unit, _, _ = sample((8,), n=2, l=10)
+    # The first two activation columns equal +1. Each weight row reads two
+    # products of magnitude one. Its sign comes from the second table byte.
+    codes = torch.zeros(1, 8, device="cuda", dtype=torch.uint8)
+    codes[0, 0] = 0x22
+    scales = torch.full((1, 1), 0x38, device="cuda", dtype=torch.uint8)
+    for second in (0x22, 0xaa):
+        body = torch.zeros(1, 16, dtype=torch.uint8)
+        body[0, :2] = torch.tensor([0x22, second])
+        u = replace(unit, rep=pack_bitstream(body, (8,) * 16),
+                    codes=torch.arange(1024).byte(), initial_state=torch.zeros(16, dtype=torch.int32),
+                    scale_lut=torch.full((16,), 0x38, dtype=torch.uint8), global_scale=1.)
+        result = rd.dense(rd.repack_a4_unit(u, device="cuda"), codes, scales).float()
+        if second == 0x22:
+            assert torch.equal(result, torch.full_like(result, 2.))
+        elif probed_platform_token(0, torch) == "gfx1151":
+            # The aligned +1 and -1 products may leave one negative half-ulp at 1.
+            assert torch.all((result >= -(2. ** -24)) & (result <= 0))
+        else:
+            assert torch.equal(result, torch.zeros_like(result))

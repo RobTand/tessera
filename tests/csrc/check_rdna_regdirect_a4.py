@@ -11,8 +11,6 @@ def main():
     parser.add_argument("--target", required=True, choices=("gfx1151", "gfx1201"))
     parser.add_argument("--compile-only", action="store_true")
     args = parser.parse_args()
-    if args.target == "gfx1151" and not args.compile_only:
-        parser.error("gfx1151 is compile-only")
     here = Path(__file__).resolve().parent
     common = ["hipcc", f"--offload-arch={args.target}", "-std=c++17", "-O2", "-fno-fast-math", "-ffp-contract=off",
               "-I" + str(here.parents[1] / "src/tessera/serving/csrc"), str(here / "test_rdna_regdirect_a4.hip")]
