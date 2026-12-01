@@ -107,6 +107,50 @@ def test_the_real_weights_mapper_translates_tessera_targets(monkeypatch):
     assert "lm_head" in config.ignore, sorted(config.ignore)
 
 
+@pytest.mark.parametrize(("architecture", "checkpoint", "mapped"), [
+    ("Glm5NextForConditionalGeneration", "model.language_model.layers.0.mlp.shared_experts.gate_proj",
+     "language_model.model.layers.0.mlp.shared_experts.gate_proj"),
+    ("Lfm2MoeForCausalLM", "model.layers.0.conv.in_proj", "model.layers.0.short_conv.in_proj"),
+])
+def test_stock_mapper_resolves_exported_targets(architecture, checkpoint, mapped):
+    import re
+    from torch.nn import Linear
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
+        CompressedTensorsConfig, find_matched_target)
+    from vllm.model_executor.layers.quantization.compressed_tensors.schemes import CompressedTensorsW4A4Fp4
+    from tessera.export_serving import stock_targets
+    from tessera.serving.contract import construction_entry
+    from tessera.stock import NVFP4_INPUTS, NVFP4_PACK_QUANTIZED, NVFP4_WEIGHTS, stock_quantization_config
+
+    mapper = _real_mapper(construction_entry([architecture])["hf_to_vllm_mapper_unstacked"])
+    layer = Linear(1, 1)
+
+    def config(targets):
+        group = {"format": NVFP4_PACK_QUANTIZED, "weights": NVFP4_WEIGHTS,
+                 "input_activations": NVFP4_INPUTS, "targets": targets}
+        block, _ = stock_quantization_config({"group_0": group}, [checkpoint + "_ignored"])
+        cfg = CompressedTensorsConfig.from_config(block)
+        cfg.apply_vllm_mapper(mapper)
+        return cfg
+
+    with set_current_vllm_config(VllmConfig()):
+        regex = "re:^" + re.escape(checkpoint) + "$"
+        old = config([regex])
+        assert list(old.target_scheme_map) == [regex]
+        assert isinstance(old.get_scheme(layer, checkpoint), CompressedTensorsW4A4Fp4)
+        assert old.get_scheme(layer, mapped) is None
+
+        stock = config(stock_targets([checkpoint]))
+        assert list(stock.target_scheme_map) == [mapped]
+        assert stock.ignore == [mapped + "_ignored"]
+        assert find_matched_target(mapped, layer, stock.target_scheme_map) == mapped
+        assert isinstance(stock.get_scheme(layer, mapped), CompressedTensorsW4A4Fp4)
+        for miss in (checkpoint, "foo." + mapped, mapped + "_2", mapped + ".child", mapped.replace(".0.", "X0X")):
+            assert find_matched_target(miss, layer, stock.target_scheme_map) is None
+            assert stock.get_scheme(layer, miss) is None
+
+
 def test_the_stacked_names_this_exporter_writes_survive_the_unstacked_mapper(monkeypatch):
     """The runtime's name-only view drops stacking; our targets ARE stacked.
 
