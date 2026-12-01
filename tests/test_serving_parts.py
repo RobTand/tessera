@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from tessera import checkpoint_identity
 from tessera import serving_parts as parts
 
 
@@ -337,7 +338,7 @@ def _count_hashes(monkeypatch, source):
             hashed.append(Path(path).name)
         return original(path)
 
-    monkeypatch.setattr(parts, "sha256_file", counting)
+    monkeypatch.setattr(checkpoint_identity, "sha256_file", counting)
     return hashed
 
 

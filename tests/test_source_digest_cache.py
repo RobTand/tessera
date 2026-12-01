@@ -6,6 +6,7 @@ import time
 
 import pytest
 
+from tessera import checkpoint_identity
 from tessera import serving_parts as parts
 from tessera.source_digest_cache import SourceDigestCache
 
@@ -79,7 +80,7 @@ def _count_hashes(monkeypatch):
         seen.append(path.name)
         return real(path)
 
-    monkeypatch.setattr(parts, "sha256_file", counted)
+    monkeypatch.setattr(checkpoint_identity, "sha256_file", counted)
     return seen
 
 
@@ -121,7 +122,7 @@ def test_same_size_rewrite_is_rehashed_and_refused_by_the_merge(tmp_path, monkey
     paths = _parts(tmp_path, source, _cache(tmp_path))
     parts.source_part_identity(source, digest_cache=_cache(tmp_path))  # every shard recorded
     _rewrite_same_size(source / SHARDS[1])
-    monkeypatch.setattr(parts, "_affinity_cpus", lambda: workers)
+    monkeypatch.setattr(checkpoint_identity, "_affinity_cpus", lambda: workers)
     seen = _count_hashes(monkeypatch)
     cache = _cache(tmp_path)
     # Both parts stamped the rewritten shard; the first part in rank order refuses.
@@ -158,7 +159,7 @@ def test_a_shard_changing_while_hashed_is_refused(tmp_path, monkeypatch):
             _rewrite_same_size(path)
         return digest
 
-    monkeypatch.setattr(parts, "sha256_file", mutating)
+    monkeypatch.setattr(checkpoint_identity, "sha256_file", mutating)
     cache = _cache(tmp_path)
     with pytest.raises(ValueError, match=f"source shard changed while hashing: .*{SHARDS[0]}"):
         parts.source_part_identity(source, workers=1, digest_cache=cache)
@@ -238,7 +239,7 @@ def test_whole_source_identity_reuses_the_same_stat_bound_cache(tmp_path, monkey
     def refuse_shard(path):
         if Path(path).suffix=='.safetensors':raise AssertionError('valid source digest was re-read')
         return original(path)
-    monkeypatch.setattr(parts,'sha256_file',refuse_shard)
+    monkeypatch.setattr(checkpoint_identity,'sha256_file',refuse_shard)
     reused=SourceDigestCache(cache_dir,source=source,quiescent_seconds=0)
     assert source_identity(source,digest_cache=reused)==expected
     assert reused.receipt()['cached_shards']==1

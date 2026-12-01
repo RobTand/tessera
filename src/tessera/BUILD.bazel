@@ -77,13 +77,8 @@ ts_py_library(
     name = "bf16_route_cycle",
     srcs = [
         "bf16_route.py",
-        "cached_unit.py",
         "compact_prep.py",
-        "control.py",
-        "encoder_identity.py",
         "expert_classes.py",
-        "export.py",
-        "hessian_capture.py",
         "kernel_window.py",
         "kernel_window_gemv.py",
         "lane_planes.py",
@@ -117,11 +112,8 @@ ts_py_library(
         "serving/sharding.py",
         "serving/telemetry.py",
         "serving/window.py",
-        "serving_parts.py",
         "serving_plan.py",
-        "slicing.py",
         "stock.py",
-        "unit_artifact.py",
         "window_gemm.py",
         "window_gemm_grouped.py",
     ],
@@ -135,15 +127,11 @@ ts_py_library(
     ],
     deps = [
         ":__init___cycle",
-        ":calculator",
-        ":compensate",
-        ":container",
+        ":cached_unit_cycle",
         ":decode",
         ":dev_mode",
-        ":diagonals",
         ":encode_cycle",
         ":errors",
-        ":fixture_build",
         ":fused",
         ":image_metadata",
         ":jit_build_lock",
@@ -152,7 +140,6 @@ ts_py_library(
         ":kernel_bits",
         ":kernel_roster",
         ":kernel_wire",
-        ":layout",
         ":load_built",
         ":metadata",
         ":routed_class_dispatch",
@@ -164,11 +151,40 @@ ts_py_library(
         ":serving/residency",
         ":serving/source_identity",
         ":serving/stock_interface",
-        ":shared_candidate",
-        ":source_profiles",
         ":structure",
         ":trellis",
         ":window_geometry",
+        ":wire",
+    ],
+)
+
+ts_py_library(
+    name = "cached_unit_cycle",
+    srcs = [
+        "cached_unit.py",
+        "control.py",
+        "encoder_identity.py",
+        "export.py",
+        "hessian_capture.py",
+        "slicing.py",
+        "unit_artifact.py",
+    ],
+    deps = [
+        ":__init___cycle",
+        ":calculator",
+        ":checkpoint_identity",
+        ":compensate",
+        ":container",
+        ":decode",
+        ":diagonals",
+        ":encode_cycle",
+        ":errors",
+        ":fixture_build",
+        ":layout",
+        ":scale_channel",
+        ":source_profiles",
+        ":structure",
+        ":trellis",
         ":wire",
     ],
 )
@@ -183,6 +199,13 @@ ts_py_library(
         ":container",
         ":errors",
         ":layout",
+    ],
+)
+
+ts_py_library(
+    name = "checkpoint_identity",
+    srcs = [
+        "checkpoint_identity.py",
     ],
 )
 
@@ -318,6 +341,7 @@ ts_py_library(
     deps = [
         ":__init___cycle",
         ":bf16_route_cycle",
+        ":cached_unit_cycle",
         ":container",
         ":errors",
         ":fused",
@@ -325,6 +349,7 @@ ts_py_library(
         ":metadata",
         ":producer_authority",
         ":serving/dense_ownership",
+        ":serving_parts",
         ":source_digest_cache",
         ":source_profiles",
         ":window_geometry",
@@ -582,6 +607,8 @@ ts_py_library(
     deps = [
         ":__init___cycle",
         ":bf16_route_cycle",
+        ":cached_unit_cycle",
+        ":checkpoint_identity",
     ],
 )
 
@@ -592,7 +619,8 @@ ts_py_library(
     ],
     deps = [
         ":__init___cycle",
-        ":bf16_route_cycle",
+        ":cached_unit_cycle",
+        ":checkpoint_identity",
         ":export_serving",
         ":source_digest_cache",
     ],
@@ -605,7 +633,7 @@ ts_py_library(
     ],
     deps = [
         ":__init___cycle",
-        ":bf16_route_cycle",
+        ":cached_unit_cycle",
         ":decode",
         ":metadata",
     ],
@@ -658,8 +686,8 @@ ts_py_library(
     ],
     deps = [
         ":__init___cycle",
-        ":bf16_route_cycle",
         ":errors",
+        ":serving_parts",
         ":window_geometry",
     ],
 )
@@ -817,7 +845,7 @@ ts_py_library(
     ],
     deps = [
         ":__init___cycle",
-        ":bf16_route_cycle",
+        ":checkpoint_identity",
     ],
 )
 
@@ -1061,6 +1089,22 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "serving_parts",
+    srcs = [
+        "serving_parts.py",
+    ],
+    data = [
+        "serving/runtime_contract.json",
+    ],
+    deps = [
+        ":__init___cycle",
+        ":bf16_route_cycle",
+        ":checkpoint_identity",
+        ":shared_candidate",
+    ],
+)
+
+ts_py_library(
     name = "shared_candidate",
     srcs = [
         "shared_candidate.py",
@@ -1078,7 +1122,7 @@ ts_py_library(
     ],
     deps = [
         ":__init___cycle",
-        ":bf16_route_cycle",
+        ":checkpoint_identity",
     ],
 )
 
@@ -1126,7 +1170,7 @@ ts_py_library(
     ],
     deps = [
         ":__init___cycle",
-        ":bf16_route_cycle",
+        ":cached_unit_cycle",
         ":errors",
         ":export_serving",
     ],

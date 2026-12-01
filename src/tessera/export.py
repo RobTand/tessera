@@ -2395,7 +2395,7 @@ CONFIG_ENCODING_FIELDS = (
 #: PROVES them rather than comparing or unioning: every part stamps the whole
 #: checkpoint's plan (the one it was cut to; ``export_checkpoint_streaming``
 #: refuses a plan naming a tensor no shard of the source holds) and the
-#: identity of the source it read (``tessera.serving_parts.source_part_identity``:
+#: identity of the source it read (``tessera.checkpoint_identity.source_part_identity``:
 #: config, auxiliary files, the whole tensor inventory and the sha256 of each
 #: shard this part read; ``null`` from the in-memory ``export_checkpoint``,
 #: which reads no checkpoint).  The merge requires one plan across the parts,
@@ -2405,7 +2405,7 @@ CONFIG_ENCODING_FIELDS = (
 #: rung -- before it copies a byte.
 #:
 #: ``output`` is the other half of that contract (tessera#337): the sha256 of
-#: every shard THIS run wrote (``tessera.serving_parts.output_part_identity``;
+#: every shard THIS run wrote (``tessera.checkpoint_identity.output_part_identity``;
 #: ``null`` from the in-memory ``export_checkpoint``, which is not a part).
 #: ``source`` proves which checkpoint went in and cannot prove which bytes came
 #: out, so a directory holding one run's shards under another run's seal passed
@@ -2582,12 +2582,12 @@ def _write_config(out: Path, grid, code, group, half, rotation, with_diagonals,
         # Which checkpoint these bytes were cut from: the content identity the
         # streaming exporter took of the shards it read (schema, config and
         # auxiliary hashes, the whole tensor inventory, sha256 per shard read;
-        # ``tessera.serving_parts.source_part_identity``).  ``null`` means the
+        # ``tessera.checkpoint_identity.source_part_identity``).  ``null`` means the
         # in-memory exporter wrote tensors it was handed and read no
         # checkpoint, which is what a shard-split merge refuses to bind to.
         "source": source,
         # And which bytes this run WROTE: the sha256 of each shard it just
-        # finished (``tessera.serving_parts.output_part_identity``,
+        # finished (``tessera.checkpoint_identity.output_part_identity``,
         # tessera#337).  Written last, because the config is the only file
         # that can hold the receipt for the others.  ``null`` from the
         # in-memory ``export_checkpoint``: it writes one file and replaces it
@@ -2664,7 +2664,7 @@ def export_checkpoint_streaming(
     (tessera#300): every part's config stamps the whole plan it was cut to
     (``plan``; a name no shard of the source holds is refused here, filtered
     or not, as a mistyped plan) and the content identity of the source it read
-    (``source``: ``tessera.serving_parts.source_part_identity`` -- config and
+    (``source``: ``tessera.checkpoint_identity.source_part_identity`` -- config and
     auxiliary hashes, the whole tensor inventory as the shard headers
     reproduce it, and the sha256 of each shard this run read).  The stamp is
     taken before the first encode, against the index-verified inventory, and
@@ -2688,7 +2688,7 @@ def export_checkpoint_streaming(
     which the merge and the reader already refuse.
 
     The shards this run does write are stamped in that config (``output``:
-    ``tessera.serving_parts.output_part_identity``, one sha256 per shard,
+    ``tessera.checkpoint_identity.output_part_identity``, one sha256 per shard,
     taken as each is finished), and the merge proves them before assembly the
     way ``merge_serving_parts`` proves a serving part's ``output_sha256``.
     Immutability keeps this exporter from making a mixed directory; the stamp
@@ -2708,8 +2708,8 @@ def export_checkpoint_streaming(
     from safetensors import safe_open
     from safetensors.torch import save_file
 
-    from .serving_parts import (output_part_stamp, sha256_file,
-                                source_part_identity)
+    from .checkpoint_identity import (output_part_stamp, sha256_file,
+                                      source_part_identity)
 
     src = Path(source_dir)
     out = Path(out_dir)

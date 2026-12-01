@@ -17,7 +17,7 @@ import sys
 import threading
 
 sys.path[:0] = [str(Path.cwd() / "src"), str(Path.cwd())]
-from tessera.serving_parts import source_identity, sha256_file
+from tessera.checkpoint_identity import source_identity, sha256_file
 from tessera.serving.build_identity import incomplete_reason, is_complete
 from experiments.ts5_stage_cleanup import cleanup_stage
 

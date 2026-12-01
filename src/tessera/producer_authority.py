@@ -27,7 +27,7 @@ import sys
 from pathlib import Path
 
 from tessera.serving.contract import REUSE_AUTHORITY_ATTRIBUTE, REUSE_AUTHORITY_OPTION
-from tessera.serving_parts import sha256_file
+from tessera.checkpoint_identity import sha256_file
 
 #: The option's spelling, as the packaged contract publishes it.  Owned by
 #: :mod:`tessera.serving.contract`, which must not import this module: this

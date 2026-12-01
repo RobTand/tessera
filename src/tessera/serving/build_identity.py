@@ -94,7 +94,7 @@ import re
 import sys
 from typing import Any, Iterable
 
-from ..serving_parts import sha256_file
+from ..checkpoint_identity import sha256_file
 
 __all__ = [
     "SCHEMA",

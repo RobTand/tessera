@@ -5,6 +5,7 @@ import threading
 
 import pytest
 
+from tessera import checkpoint_identity
 from tessera import serving_parts as parts
 
 NAMES = [f"model.layers.{n}.norm.weight" for n in range(4)] + ["lm_head.weight"]
@@ -67,7 +68,7 @@ def _record_threads(monkeypatch):
         seen.append((threading.current_thread().name, path.name))
         return real(path)
 
-    monkeypatch.setattr(parts, "sha256_file", recorded)
+    monkeypatch.setattr(checkpoint_identity, "sha256_file", recorded)
     return seen
 
 
@@ -78,9 +79,9 @@ def _merged(out):
 
 def test_parallel_merge_writes_the_serial_merge(tmp_path, monkeypatch):
     source, paths = _fixture(tmp_path)
-    monkeypatch.setattr(parts, "_affinity_cpus", lambda: 1)
+    monkeypatch.setattr(checkpoint_identity, "_affinity_cpus", lambda: 1)
     parts.merge_serving_parts(paths, tmp_path / "serial", source)
-    monkeypatch.setattr(parts, "_affinity_cpus", lambda: 4)
+    monkeypatch.setattr(checkpoint_identity, "_affinity_cpus", lambda: 4)
     seen = _record_threads(monkeypatch)
     parts.merge_serving_parts(paths, tmp_path / "parallel", source)
     assert _merged(tmp_path / "parallel") == _merged(tmp_path / "serial")
@@ -92,7 +93,7 @@ def test_parallel_merge_writes_the_serial_merge(tmp_path, monkeypatch):
 @pytest.mark.parametrize("workers", [1, 4])
 def test_mismatching_output_shard_is_refused_by_name(tmp_path, monkeypatch, workers):
     source, paths = _fixture(tmp_path)
-    monkeypatch.setattr(parts, "_affinity_cpus", lambda: workers)
+    monkeypatch.setattr(checkpoint_identity, "_affinity_cpus", lambda: workers)
     seen = _record_threads(monkeypatch)
     # Part 1 holds out-0 and out-1; corrupt both, the later one first.
     for filename in ("out-1.safetensors", "out-0.safetensors"):
@@ -110,7 +111,7 @@ def test_mismatching_output_shard_is_refused_by_name(tmp_path, monkeypatch, work
 
 def test_earlier_part_check_refuses_before_a_later_part_mismatch(tmp_path, monkeypatch):
     source, paths = _fixture(tmp_path)
-    monkeypatch.setattr(parts, "_affinity_cpus", lambda: 4)
+    monkeypatch.setattr(checkpoint_identity, "_affinity_cpus", lambda: 4)
     with (paths[1] / "out-0.safetensors").open("ab") as handle:
         handle.write(b"changed")
     manifest_path = paths[0] / "tessera_serving_manifest.json"
@@ -124,7 +125,7 @@ def test_earlier_part_check_refuses_before_a_later_part_mismatch(tmp_path, monke
 
 def test_a_later_unreadable_shard_does_not_preempt_an_earlier_refusal(tmp_path, monkeypatch):
     source, paths = _fixture(tmp_path)
-    monkeypatch.setattr(parts, "_affinity_cpus", lambda: 4)
+    monkeypatch.setattr(checkpoint_identity, "_affinity_cpus", lambda: 4)
     (paths[1] / "out-1.safetensors").unlink()
     manifest_path = paths[0] / "tessera_serving_manifest.json"
     manifest = json.loads(manifest_path.read_text())
@@ -140,7 +141,7 @@ def test_missing_output_shard_raises_the_serial_exception(tmp_path, monkeypatch)
     (paths[1] / "out-1.safetensors").unlink()
     raised = {}
     for workers in (1, 4):
-        monkeypatch.setattr(parts, "_affinity_cpus", lambda: workers)
+        monkeypatch.setattr(checkpoint_identity, "_affinity_cpus", lambda: workers)
         with pytest.raises(OSError) as refused:
             parts.merge_serving_parts(paths, tmp_path / f"merged-{workers}", source)
         raised[workers] = (type(refused.value), refused.value.filename)

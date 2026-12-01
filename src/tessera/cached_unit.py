@@ -22,7 +22,7 @@ from .export import (ActivationSource, DEFAULT_CODE, DEFAULT_GROUP, DEFAULT_HALF
                      HESSIAN_IDENTITY, WireRecipe, served_recipe)
 from .grammar import bresenham_rate_schedule
 from .manifest import BodyKind, ContainerClass, RotationState, body_rate_cap
-from .serving_parts import unique_json_pairs
+from .checkpoint_identity import unique_json_pairs
 from .structure import STRUCTURE_DENSE, STRUCTURES
 from .unit_artifact import _reach_attrs, build_unit_artifact, encoder_profile_id
 
@@ -517,7 +517,7 @@ class CachedUnitBundle:
         if set(manifest) != fields or manifest["schema"] not in (
                 CACHE_SCHEMA, ROOTED_CACHE_SCHEMA, COMPOSED_CACHE_SCHEMA):
             raise ValueError("cached unit bundle has an unsupported schema or fields")
-        from .serving_parts import SOURCE_PART_SCHEMA, prove_source_part
+        from .checkpoint_identity import SOURCE_PART_SCHEMA, prove_source_part
         if isinstance(source, dict) and source.get("schema") == SOURCE_PART_SCHEMA:
             # A serving part hashed only the shards it reads (tessera#495);
             # the bundle's whole-checkpoint identity must vouch for each.
