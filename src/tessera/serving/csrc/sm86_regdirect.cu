@@ -4,27 +4,31 @@
 #ifdef __CUDACC__
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
-#define HD __host__ __device__ __forceinline__
+#define DEVICE __device__ __forceinline__
 #else
-#define HD inline
+#define DEVICE inline
 #endif
 
-HD uint16_t widen(uint8_t byte) {
-    unsigned a = byte & 127, m = a & 7;
-    unsigned bits = (a << 7) + 0x2000;
-    if (a < 8) {
-#ifdef __CUDA_ARCH__
-        unsigned shift = __clz(m | 1u) - 28;
+// With the FP8 exponent in the low four FP16 exponent bits, the bias differs by eight.
+// Multiplying by 256 also normalizes the FP8 subnormals. Restore signed NaNs and signed zero.
+DEVICE uint32_t pair16(uint8_t lo, uint8_t hi) {
+    uint32_t bytes = lo | (uint32_t(hi) << 16);
+    uint32_t mag = bytes & 0x007f007f, bits = mag << 7;
+#ifdef __CUDACC__
+    asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(bits) : "r"(bits), "r"(0x5c005c00u));
 #else
-        unsigned shift = __builtin_clz(m | 1u) - 28;
+    _Float16 lanes[2];
+    __builtin_memcpy(lanes, &bits, sizeof(bits));
+    for (auto& h : lanes) h *= 256;
+    __builtin_memcpy(&bits, lanes, sizeof(bits));
 #endif
-        bits = m ? ((9 - shift) << 10) | (((m << shift) & 7) << 7) : 0;
-    }
-    return ((byte & 128u) << 8) | (a == 127 ? 0x7e00 : bits);
+    // 0x7f widens to 480 (0x5f80). Convert it to the canonical quiet NaN (0x7e00).
+    uint32_t nan = ((mag + 0x00010001) & 0x00800080) >> 7;
+    return (bits ^ (nan * 0x2180)) | ((bytes & 0x00800080) << 8);
 }
 
 #ifndef __CUDACC__
-extern "C" uint16_t sm86_widen(uint8_t byte) { return widen(byte); }
+extern "C" uint32_t sm86_widen_pair(uint8_t lo, uint8_t hi) { return pair16(lo, hi); }
 #else
 namespace {
 constexpr int tile = 128, threads = 256, tab = 16384;
@@ -114,10 +118,6 @@ struct History {
         }
     }
 };
-
-__device__ __forceinline__ uint32_t pair16(uint8_t lo, uint8_t hi) {
-    return widen(lo) | (uint32_t(widen(hi)) << 16);
-}
 
 __device__ __forceinline__ void mma(float (&d)[4], const unsigned (&a)[4], unsigned b0, unsigned b1) {
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
@@ -319,7 +319,16 @@ cudaError_t dispatch(const Params& p, int rt, bool half, cudaStream_t stream, in
     if (rt == 8) return half ? launch<Proj,8,true>(p, stream, capacity) : launch<Proj,8,false>(p, stream, capacity);
     return cudaErrorInvalidValue;
 }
+__global__ void widen_table(uint32_t* out) {
+    int i = threadIdx.x;
+    out[i] = pair16(i, 255-i);
+}
 }  // namespace
+
+extern "C" int sm86_widen_table(uint32_t* out, cudaStream_t stream) {
+    widen_table<<<1, 256, 0, stream>>>(out);
+    return cudaGetLastError();
+}
 
 extern "C" int sm86_capacity(int mode, int rt, int half, int* blocks) {
     if (mode == 0) return dispatch<2>({}, rt, half, nullptr, blocks);
