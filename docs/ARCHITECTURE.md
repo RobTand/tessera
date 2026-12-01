@@ -6249,7 +6249,8 @@ expert stride; the down projection can use an independent rate.
 The native dense and routed entries derive the exact word slot from K and the tile word count.
 Each expert's word slice must hold every padded tile. A tile contains 512 BF16/E4M3 weight rows or 1,024 E2M1 weight rows.
 Each kernel specialization requests shared memory on the device that executes it.
-All operands share that device. Vector loads and stores require aligned pointers. Writable buffers must have disjoint contents.
+All operands share that device. Vector loads and stores require aligned pointers, including 16-byte alignment for the run tables.
+Writable buffers must have disjoint contents.
 The work counter must hold all work items and one terminal claim per CUDA block.
 An empty native dense launch makes its terminal claims and omits the split reduction.
 
