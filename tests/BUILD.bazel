@@ -988,6 +988,38 @@ ts_py_library(
 )
 
 ts_py_test(
+    name = "test_author_guide_record",
+    path = "tests/test_author_guide_record.py",
+    library = ":test_author_guide_record_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_author_guide_record.bytes",
+    path = "tests/test_author_guide_record.py",
+    library = ":test_author_guide_record_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_author_guide_record_lib",
+    srcs = [
+        "test_author_guide_record.py",
+    ],
+    data = [
+        "//:docs/test-author-guide.md",
+    ],
+)
+
+ts_py_test(
     name = "test_b770_producer_review",
     path = "tests/test_b770_producer_review.py",
     library = ":test_b770_producer_review_lib",
@@ -1803,6 +1835,7 @@ ts_py_library(
         "test_audit_doc_claims.py",
         "test_audit_sec2.py",
         "test_audit_type_discipline.py",
+        "test_author_guide_record.py",
         "test_b770_producer_review.py",
         "test_batched_encode_identity.py",
         "test_bazel_build.py",
@@ -9653,6 +9686,7 @@ ts_py_library(
         "test_audit_doc_claims.py",
         "test_audit_sec2.py",
         "test_audit_type_discipline.py",
+        "test_author_guide_record.py",
         "test_b770_producer_review.py",
         "test_batched_encode_identity.py",
         "test_bazel_build.py",
