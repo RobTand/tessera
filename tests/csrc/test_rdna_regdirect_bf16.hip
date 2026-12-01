@@ -64,7 +64,7 @@ template<class T> struct Buffer {
     }
 };
 
-static size_t comparisons;
+static size_t exact_comparisons, banded_comparisons;
 static bool gfx1151;
 
 // gfx1151.wmma.ones_complement.v1 (tests/csrc/check_rdna_wmma_arith.py, #1873).
@@ -80,7 +80,7 @@ template<class T> void equal(const char* name, const std::vector<T>& actual, con
             std::fprintf(stderr, "%s[%zu] got %#x expected %#x\n", name, i, unsigned(actual[i]), unsigned(want[i]));
             std::exit(1);
         }
-        ++comparisons;
+        ++exact_comparisons;
     }
 }
 
@@ -92,6 +92,19 @@ static uint16_t bf16(float x) {
     return hi + (lo > 0x8000 || (lo == 0x8000 && (hi & 1)));
 }
 static float f32(uint16_t x) { return __builtin_bit_cast(float, uint32_t(x) << 16); }
+
+static void check_bf16(const char* name, int slot, uint16_t actual, float low, float high) {
+    uint16_t lo = bf16(low), hi = bf16(high);
+    bool exact = lo == hi;
+    bool valid = exact ? actual == lo : f32(actual) >= f32(lo) && f32(actual) <= f32(hi);
+    if (!valid) {
+        std::fprintf(stderr, "%s[%d] got %#x (%g), expected [%#x, %#x]\n",
+                     name, slot, unsigned(actual), f32(actual), unsigned(lo), unsigned(hi));
+        std::exit(1);
+    }
+    if (exact) ++exact_comparisons;
+    else ++banded_comparisons;
+}
 
 // Sample only the device exponential. The CPU still computes every dot, scale, clamp and rounding.
 __global__ void reference_exp(float* values, float limit) {
@@ -251,17 +264,7 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
                 high *= weights[pos];
             }
             int slot = 1 + (P == 2 ? pos : flat) * N + n;
-            for (const auto& result : results) {
-                uint16_t word = result[slot];
-                bool valid = bf16(low) == bf16(high) ? word == bf16(low) :
-                             f32(word) >= f32(bf16(low)) && f32(word) <= f32(bf16(high));
-                if (!valid) {
-                    std::fprintf(stderr, "slot %d got %g outside [%g, %g]\n",
-                                 slot, f32(word), f32(bf16(low)), f32(bf16(high)));
-                    std::exit(1);
-                }
-                ++comparisons;
-            }
+            for (const auto& result : results) check_bf16("projection", slot, result[slot], low, high);
         }
     }
     for (const auto& result : results)
@@ -294,10 +297,20 @@ static void signed_controls() {
     for (int m = 0; m < M; ++m) {
         float want = m == 1 ? 2.f : m == 2 ? -2.f : 0.f;
         float error = wmma_error(want, 2.f, G / 4);
-        if (!(std::fabs(raw[m] - want) <= error && std::fabs(f32(rounded[m]) - want) <= error))
-            std::exit(1);
-        for (int slice = 1; slice < 4; ++slice) if (raw[slice*M+m] != 0.f) std::exit(1);
-        comparisons += 5;
+        check_bf16("signed output", m, rounded[m], want - error, want + error);
+        for (int slice = 0; slice < 4; ++slice) {
+            float got = raw[slice*M + m], expected = slice == 0 ? want : 0.f;
+            float bound = slice == 0 ? error : 0.f;
+            bool valid = bound ? std::fabs(got - expected) <= bound :
+                __builtin_bit_cast(uint32_t, got) == __builtin_bit_cast(uint32_t, expected);
+            if (!valid) {
+                std::fprintf(stderr, "signed partial slice=%d row=%d got %a expected %a +/- %a\n",
+                             slice, m, got, expected, bound);
+                std::exit(1);
+            }
+            if (bound) ++banded_comparisons;
+            else ++exact_comparisons;
+        }
     }
 }
 
@@ -332,7 +345,8 @@ int main(int argc, char** argv) {
         for (int p : {1, 2}) exercise(14, 1, p, 1, m, 0, false, true, INFINITY, 35);
     signed_controls();
     sums();
-    std::printf("PASS %zu BF16 words and outputs\n", comparisons);
+    std::printf("PASS exact_comparisons=%zu banded_comparisons=%zu total_comparisons=%zu\n",
+                exact_comparisons, banded_comparisons, exact_comparisons + banded_comparisons);
 }
 
 #endif
