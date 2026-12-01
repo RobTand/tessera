@@ -1,4 +1,5 @@
 """The Wave32 packer, independent window replay and native build boundary."""
+import ctypes
 from dataclasses import fields
 from hashlib import sha256
 import os
@@ -109,7 +110,21 @@ def test_repack_refusals(change, error):
                      start_state=start)
 
 
-def test_lds_budget(tmp_path):
+@pytest.fixture(scope="session")
+def host_oracle(tmp_path_factory):
+    root = Path(__file__).resolve().parents[1]
+    so = tmp_path_factory.mktemp("rdna") / "host.so"
+    subprocess.run([os.environ.get("CXX", "c++"), "-x", "c++", "-std=c++17", "-O2", "-shared", "-fPIC",
+                    "-I", root / "src/tessera/serving/csrc", root / "tests/csrc/test_rdna_regdirect.hip",
+                    "-o", so], check=True)
+    lib = ctypes.CDLL(str(so))
+    lib.rdna_launch_checks.restype = None
+    lib.rdna_wmma_bounds.restype = None
+    lib.rdna_wmma_bounds.argtypes = [ctypes.c_size_t, ctypes.c_int, ctypes.c_int] + [ctypes.c_void_p] * 5
+    return lib
+
+
+def test_lds_budget(host_oracle):
     from tessera.rdna_regdirect import lds_bytes, resident_bytes
 
     with pytest.raises(TypeError, match="arch"):
@@ -125,12 +140,7 @@ def test_lds_budget(tmp_path):
     with pytest.raises(GrammarError, match="tables"):
         lds_bytes(14, 1.0, arch="gfx1201")
 
-    root = Path(__file__).resolve().parents[1]
-    binary = tmp_path / "launch_plan"
-    subprocess.run([os.environ.get("CXX", "c++"), "-std=c++17", "-x", "c++", "-I",
-                    root / "src/tessera/serving/csrc", root / "tests/csrc/test_rdna_regdirect.hip",
-                    "-o", binary], check=True)
-    subprocess.run([binary], check=True)
+    host_oracle.rdna_launch_checks()
 
 
 def test_build_refusals(monkeypatch):
@@ -200,19 +210,34 @@ def reference_swiglu(gate, up, limit):
     return ((gate / (1 + (-gate).exp())) * up).bfloat16().cpu()
 
 
-def dot_radius(dot, magnitude):
-    # The fixtures have exact binary products. A larger absolute sum requires both signs.
-    return torch.where(magnitude > dot.abs(), (2e-6 * magnitude).clamp_min(1e-5), 0.)
+def dot_products(a, b, arch):
+    dot = a @ b
+    if arch != "gfx1151":
+        return dot, None
+    left, right = a.unsqueeze(-1), b.unsqueeze(-3)
+    negative_zero = (((left == 0) | (right == 0)) & (left.signbit() != right.signbit())).any(-2)
+    return dot, (a.abs() @ b.abs(), negative_zero, a.shape[-1])
 
 
-def projection_reference(dot, magnitude, sa, sw, *, limit=None, weight=1.):
+def raw_reference(oracle, products, splits):
+    dot, model = products
+    if model is None:
+        return (dot,)
+    mass, negzero, k = model
+    lo, hi = torch.empty_like(dot).contiguous(), torch.empty_like(dot).contiguous()
+    tensors = [v.contiguous() for v in (dot, mass, negzero, lo, hi)]
+    oracle.rdna_wmma_bounds(dot.numel(), k, splits, *(v.data_ptr() for v in tensors))
+    return dot, lo, hi
+
+
+def projection_reference(raw, sa, sw, *, limit=None, weight=1.):
+    dot, *bounds = raw
     scaled = (dot * sa) * sw
     want = ((scaled[0] * weight).bfloat16() if limit is None else
             reference_swiglu(*scaled.bfloat16(), limit))
-    if magnitude is None:
+    if not bounds:
         return (want,)
-    radius = dot_radius(dot, magnitude)
-    ends = (torch.stack((dot - radius, dot + radius)) * sa) * sw
+    ends = (torch.stack(bounds) * sa) * sw
     if limit is None:
         bounds = (ends[:, 0] * weight).bfloat16()
     else:
@@ -225,31 +250,68 @@ def projection_reference(dot, magnitude, sa, sw, *, limit=None, weight=1.):
     return want, bounds.amin(0), bounds.amax(0)
 
 
-def check_projection(got, want, *bounds):
-    got = got.cpu()
-    if not bounds:
-        assert torch.equal(got, want)
-        return
-    lo, hi = bounds
-    exact = got.view(torch.int16) == want.view(torch.int16)
-    assert (exact | ((lo < hi) & (got >= lo) & (got <= hi))).all()
+class Comparisons:
+    def __init__(self):
+        self.counts = dict(exact_comparisons=0, banded_comparisons=0, peak_fp32_ulps=0, peak_bf16_ulps=0)
+
+    def check(self, got, want, *bounds):
+        got = got.cpu()
+        assert got.shape == want.shape and got.dtype == want.dtype
+        word = {torch.bfloat16: torch.int16, torch.float32: torch.int32, torch.uint8: torch.uint8}[got.dtype]
+        actual, expected = got.view(word), want.view(word)
+        different = actual != expected
+        count = int(different.sum())
+        if count:
+            assert bounds, f"{count} bitwise mismatches in an exact comparison"
+            lo, hi = bounds
+            allowed = (lo < hi) & (got >= lo) & (got <= hi)
+            bad = different & ~allowed
+            assert not bad.any(), (got[bad][:4], want[bad][:4], lo[bad][:4], hi[bad][:4])
+            def ordered(words):
+                words = words[different].long()
+                return torch.where(words < 0, -(words & torch.iinfo(word).max), words)
+            peak = int((ordered(actual) - ordered(expected)).abs().max())
+            key = "peak_fp32_ulps" if got.dtype == torch.float32 else "peak_bf16_ulps"
+            self.counts[key] = max(self.counts[key], peak)
+        self.counts["exact_comparisons"] += got.numel() - count
+        self.counts["banded_comparisons"] += count
 
 
-def test_cancelling_wmma_residual():
-    dot = torch.tensor([[0., 0., 32.]])
-    magnitude = torch.tensor([[2., 32., 32.]])
-    radius = dot_radius(dot, magnitude)
-    torch.testing.assert_close(radius, torch.tensor([[1e-5, 64e-6, 0.]]), rtol=0, atol=0)
-    residual = torch.tensor([-2.**-24, 2.**-23, 32.]).bfloat16()
-    reference = projection_reference(dot, magnitude, 1., 1.)
-    check_projection(residual, *reference)
+@pytest.fixture
+def comparisons(request, capsys):
+    comparisons = Comparisons()
+    yield comparisons
+    counts = comparisons.counts
+    request.node.user_properties.extend(counts.items())
+    with capsys.disabled():
+        print(request.node.name, *(f"{k}={v}" for k, v in counts.items()))
+
+
+def test_cancelling_wmma_residual(host_oracle):
+    # Columns exercise cancellation, a negative zero term, a positive dot and zero mass.
+    a = torch.zeros(1, 16)
+    a[0, :2] = 1
+    b = torch.zeros(16, 4)
+    b[:3] = torch.tensor([[1, 1, 1, -0.], [-1, 0, 0, 0], [0, -1, 0, 0]])
+    products = dot_products(a, b, "gfx1151")
+    want, lo, hi = raw_reference(host_oracle, products, 1)
+    assert products[1][1].tolist() == [[False, True, False, True]]
+    up = torch.nextafter(want, torch.full_like(want, float("inf")))
+    probe = torch.tensor([[-2.**-24, up[0, 1], 1., 0.]])
+    check = Comparisons()
+    check.check(probe, want, lo, hi)
+    assert check.counts["banded_comparisons"] == check.counts["exact_comparisons"] == 2
+    assert hi[0, 1] == up[0, 1] and torch.equal(lo[0, 2:], hi[0, 2:])
     with pytest.raises(AssertionError):
-        check_projection(residual, *projection_reference(dot, None, 1., 1.))
-    for idx in range(3):
-        bad = residual.clone()
-        bad[idx] = torch.nextafter(reference[-1][idx], torch.tensor(float("inf"), dtype=torch.bfloat16))
+        check.check(probe, *raw_reference(host_oracle, dot_products(a, b, "gfx1201"), 1))
+    for i in range(4):
+        bad = probe.clone()
+        bad[0, i] = torch.nextafter(hi[0, i], torch.tensor(float("inf")))
         with pytest.raises(AssertionError):
-            check_projection(bad, *reference)
+            check.check(bad, want, lo, hi)
+    # The same repeated products have a shorter WMMA accumulation chain with four slices.
+    long = dot_products(a.repeat(1, 4), b.repeat(4, 1), "gfx1151")
+    assert raw_reference(host_oracle, long, 4)[2][0, 0] < raw_reference(host_oracle, long, 1)[2][0, 0]
 
 
 @pytest.mark.parametrize("counts,down,gate", [
@@ -296,7 +358,7 @@ def test_dtype_refusal_precedes_jit(monkeypatch, field):
 
 
 @pytest.mark.skipif(not torch.version.hip or not torch.cuda.is_available(), reason="requires a ROCm device")
-def test_wheel_entry_points_on_rdna():
+def test_wheel_entry_points_on_rdna(host_oracle, comparisons):
     from tessera import rdna_regdirect as rd
     from tessera.rdna_fragment_wire import decode_rdna_fragment, repack_codes
 
@@ -319,7 +381,7 @@ def test_wheel_entry_points_on_rdna():
         fw = repack_codes(torch.stack(bodies), rates, projection_group=group, window_bits=window, start_state=torch.stack(starts))
         gpu, t = fw.to("cuda"), tab.cuda()
         decoded = decode_rdna_fragment(fw, tab)
-        assert torch.equal(rd.dump(gpu, t.expand(4, p, -1)).cpu(), decoded)
+        comparisons.check(rd.dump(gpu, t.expand(4, p, -1)), decoded)
         w = decoded.view(torch.float8_e4m3fn).float()
         sw = 0.7 + torch.arange(4 * p * rows).reshape(4, p, rows) * 0.017
         y = rd.forward(gpu, t, sw.cuda(), a.cuda(), sa.cuda(), routing=index, a_row_mode=0, limit=1.73)
@@ -327,27 +389,27 @@ def test_wheel_entry_points_on_rdna():
         experts, tokens = ids.flatten()[flat], flat // top
         act = a.float()[tokens, :, None]
         mat = w[experts]
-        dot = (mat @ act[:, None]).squeeze(-1).transpose(0, 1)
-        mag = (mat.abs() @ act.abs()[:, None]).squeeze(-1).transpose(0, 1) if arch == "gfx1151" else None
-        reference = projection_reference(dot, mag, sa[tokens, None], sw[experts].transpose(0, 1),
+        raw = raw_reference(host_oracle, dot_products(mat, act[:, None], arch), 1)
+        reference = projection_reference([v.squeeze(-1).transpose(0, 1) for v in raw],
+                                         sa[tokens, None], sw[experts].transpose(0, 1),
                                          limit=1.73 if p == 2 else None, weight=weight.flatten()[flat, None])
-        check_projection(y, *reference)
+        comparisons.check(y, *reference)
         assert rd.forward(gpu, t, sw.cuda(), a.cuda()[:0], sa.cuda()[:0],
                           routing=rd.route(ids.cuda()[:0], weight.cuda()[:0], 4), a_row_mode=0).shape == (0, rows)
         if p == 1:
             # The route sum must reproduce the actual BF16 inputs exactly on both targets.
             total = y.cpu().reshape(m, top, rows).float().sum(1).bfloat16()
-            assert torch.equal(rd.token_sum(y, top).cpu(), total)
+            comparisons.check(rd.token_sum(y, top), total)
             shared = torch.linspace(-2, 2, m * rows).reshape(m, rows).bfloat16()
-            assert torch.equal(rd.token_sum_shared(y, shared.cuda(), top).cpu(), total + shared)
+            comparisons.check(rd.token_sum_shared(y, shared.cuda(), top), total + shared)
     tab = tab[:4096]
     dense, state, _, rates = sample((3, 4), 1, rows, 12)
     one = repack_codes(dense, rates, projection_group="down", window_bits=12, start_state=state)
     scale = torch.ones(1, 1, rows, device="cuda")
     actual = rd.forward(one.to("cuda"), tab.cuda(), scale, a.cuda(), sa.cuda())
     w = decode_rdna_fragment(one, tab)[0, 0].view(torch.float8_e4m3fn).float()
-    mag = (a.float().abs() @ w.T.abs())[None] if arch == "gfx1151" else None
-    check_projection(actual, *projection_reference((a.float() @ w.T)[None], mag, sa[:, None], 1.))
+    raw = raw_reference(host_oracle, dot_products(a.float(), w.T[None], arch), 1)
+    comparisons.check(actual, *projection_reference(raw, sa[:, None], 1.))
 
     tokens = 16 * 257
     ids = (torch.arange(tokens) % 2).reshape(-1, 1)
@@ -365,11 +427,12 @@ def test_wheel_entry_points_on_rdna():
                             x.to(torch.float8_e4m3fn).cuda(), torch.ones(tokens, device="cuda"),
                             routing=index, limit=limit)
         expected = reference_swiglu(dots, dots, limit)[order]
-        torch.testing.assert_close(result.cpu(), expected[:, None].expand(-1, 65), atol=0, rtol=0, equal_nan=True)
+        expected.view(torch.int16)[expected.isnan()] = 0x7fff
+        comparisons.check(result, expected[:, None].expand(-1, 65))
 
 
 @pytest.mark.skipif(not torch.version.hip or not torch.cuda.is_available(), reason="requires a ROCm device")
-def test_dense_split_k_matches_one_slice_and_window_replay():
+def test_dense_split_k_matches_one_slice_and_window_replay(host_oracle, comparisons):
     from torch.utils._python_dispatch import TorchDispatchMode
     from tessera import rdna_regdirect as rd
     from tessera.rdna_fragment_wire import decode_rdna_fragment, repack_codes
@@ -377,19 +440,31 @@ def test_dense_split_k_matches_one_slice_and_window_replay():
     arch = rd.rdna_quant.probed_platform_token(0, torch)
     if arch not in rd.rdna_quant.SUPPORTED_RDNA_ARCHS:
         pytest.skip("requires gfx1151 or gfx1201")
+
     class RecordPartials(TorchDispatchMode):
+        scratch = None
+
         def __torch_dispatch__(self, op, types, args=(), kwargs=None):
             out = op(*args, **(kwargs or {}))
             if op == torch.ops.aten.empty.memory_format and out.ndim == 4 and out.dtype == torch.float32:
-                partials.append(out)
+                assert self.scratch is None
+                self.scratch = out.fill_(float("nan"))
             return out
+
+        def live_slices(self):
+            if self.scratch is None:
+                return 1
+            finite = self.scratch.isfinite().flatten(1).cpu()
+            written = int(finite.all(1).sum())
+            assert finite[:written].all() and not finite[written:].any()
+            return max(1, written)
 
     steps = (8, 1, 3, 4, 2, 7, 5, 6) * 16 + (1, 4, 8)
     k, n = 16 * len(steps), 67
     # A contiguous view with a one-byte offset exercises the direct-load alignment boundary.
     xbytes = torch.empty(65 * k + 1, dtype=torch.uint8, device="cuda")[1:].view(65, k)
     x = torch.arange(65 * k).reshape(65, k) % 5 - 2
-    # One nonzero K term keeps this row exact even when other rows cancel.
+    # With signed weights, zero activation terms can still produce negative zero.
     x[0].zero_()
     x[0, 0] = 1
     x = x.to(torch.float8_e4m3fn)
@@ -405,38 +480,43 @@ def test_dense_split_k_matches_one_slice_and_window_replay():
         table.copy_(tables)
         sw = torch.linspace(.25, 1., p * n).reshape(1, p, n)
         mat = w.transpose(1, 2)
-        mag = x.float().abs() @ mat.abs() if arch == "gfx1151" else None
-        reference = projection_reference(x.float() @ mat, mag, sa[:, None], sw[0, :, None, :],
-                                         limit=float("inf") if p == 2 else None)
+        products = dot_products(x.float(), mat, arch)
+        references = {}
+
+        def reference(splits):
+            if splits not in references:
+                references[splits] = projection_reference(raw_reference(host_oracle, products, splits),
+                                                          sa[:, None], sw[0, :, None, :],
+                                                          limit=float("inf") if p == 2 else None)
+            return references[splits]
+
         single = rd.forward(wire, table, sw.cuda(), xbytes, sa.cuda())
-        check_projection(single, *reference)
+        comparisons.check(single, *reference(1))
         for m in (1, 2, 4, 8, 16, 17, 32, 33, 64, 65):
             args = (wire, table, sw.cuda(), xbytes[:m], sa[:m].cuda())
-            partials = []
-            with RecordPartials():
+            with RecordPartials() as dense_call:
                 dense = rd.forward(*args)
+            splits = dense_call.live_slices()
             if m <= 32:
-                scratch, = partials
-                splits = 16 if m <= 8 else 4
+                scratch = dense_call.scratch
+                assert splits == (16 if m <= 8 else 4)
                 assert scratch.shape == (splits, p, m, n)
                 perm = fw.kperm[0].long()
                 for i in range(splits):
                     groups = perm[i * len(perm) // splits:(i + 1) * len(perm) // splits]
                     cols = (groups[:, None] * 16 + torch.arange(16)).flatten()
                     act, mat_slice = x.float()[:m, cols], w[:, :, cols].transpose(1, 2)
-                    want, got = act @ mat_slice, scratch[i].cpu()
-                    if arch == "gfx1151":
-                        radius = dot_radius(want, act.abs() @ mat_slice.abs())
-                        assert ((got - want).abs() <= radius).all()
-                    else:
-                        assert torch.equal(got, want)
+                    comparisons.check(scratch[i], *raw_reference(host_oracle, dot_products(act, mat_slice, arch), 1))
             else:
-                assert not partials
+                assert dense_call.scratch is None
             ids = torch.zeros(m, 1, device="cuda", dtype=torch.int32)
-            routed = rd.forward(*args, routing=rd.route(ids, torch.ones_like(ids).float(), 1),
-                                a_row_mode=0, mul_weight=False)
+            with RecordPartials() as routed_call:
+                routed = rd.forward(*args, routing=rd.route(ids, torch.ones_like(ids).float(), 1),
+                                    a_row_mode=0, mul_weight=False)
+            routed_splits = routed_call.live_slices()
+            assert routed_splits in (1, 2, 4)
             if arch == "gfx1201":
-                assert torch.equal(routed, single[:m])
-                assert torch.equal(dense, single[:m])
-            for result in (dense, routed):
-                check_projection(result, *(v[:m] for v in reference))
+                comparisons.check(routed, single[:m].cpu())
+                comparisons.check(dense, single[:m].cpu())
+            for result, count in ((dense, splits), (routed, routed_splits)):
+                comparisons.check(result, *(v[:m] for v in reference(count)))

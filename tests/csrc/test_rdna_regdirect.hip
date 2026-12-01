@@ -1,11 +1,47 @@
 #include "rdna_regdirect.cuh"
+#include <cmath>
+#include <cstddef>
+
+struct Bounds { float lo = INFINITY, hi = -INFINITY; };
+
+// gfx1151.wmma.ones_complement.v1 bounds one 16-K atom by 2^-22 times its input mass.
+// A term traverses at most ceil(G/S) atoms and S-1 round-to-nearest FP32 adds.
+static Bounds wmma_bounds(float dot, float mass, bool negative_zero, int k, int splits) {
+    if (!std::isfinite(dot) || !std::isfinite(mass)) return {dot, dot};
+    Bounds b{dot, dot};
+    if (mass > std::abs(dot)) {
+        int atoms = (k / 16 + splits - 1) / splits;
+        double t = std::ldexp(double(atoms), -22) + std::ldexp(double(splits - 1), -24);
+        // gamma bounds the product of the successive (1 + error) factors.
+        double radius = mass * t / (1 - t);
+        double lo = dot - radius, hi = dot + radius;
+        b = {float(lo), float(hi)};
+        if (b.lo < lo) b.lo = std::nextafter(b.lo, dot);
+        if (b.hi > hi) b.hi = std::nextafter(b.hi, dot);
+    }
+    if (negative_zero && mass > 0) {
+        b.lo = std::nextafter(b.lo, -INFINITY);
+        b.hi = std::nextafter(b.hi, INFINITY);
+    }
+    return b;
+}
 
 #ifndef __HIPCC__
 #include <cassert>
 #include <initializer_list>
 #include <vector>
 
-int main() {
+// The Python device fixtures use this same host oracle for their CPU window replay.
+extern "C" void rdna_wmma_bounds(size_t n, int k, int splits, const float* dot, const float* mass,
+                                 const uint8_t* negative_zero, float* low, float* high) {
+    for (size_t i = 0; i < n; ++i) {
+        auto b = wmma_bounds(dot[i], mass[i], negative_zero[i], k, splits);
+        low[i] = b.lo;
+        high[i] = b.hi;
+    }
+}
+
+extern "C" void rdna_launch_checks() {
     using tessera::rdna::regdirect::launch_shape;
     for (int m : {1, 2, 4, 8, 16, 17, 32, 33, 64, 128}) {
         for (int p : {1, 2}) {
@@ -53,12 +89,12 @@ int main() {
         }
     }
 }
+int main() { rdna_launch_checks(); }
 #else
 #define TESSERA_RDNA_STANDALONE
 #include "rdna_regdirect.cu"
 
 #include <algorithm>
-#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -93,21 +129,24 @@ template<class T> struct Buffer {
     }
 };
 
-static size_t comparisons;
+static size_t exact_comparisons, banded_comparisons;
+static int peak_bf16_ulps;
 static int processors;
 static bool gfx1151;
-struct Bounds { float lo = INFINITY, hi = -INFINITY; };
 static float f32(uint16_t x) { return __builtin_bit_cast(float, uint32_t(x) << 16); }
 template<class T> void equal(const char* name, const std::vector<T>& actual, const std::vector<T>& want,
                              const std::vector<Bounds>* bounds = nullptr) {
     for (size_t i = 0; i < want.size(); ++i) {
-        if (actual.at(i) != want[i] && !(bounds && (*bounds)[i].lo < (*bounds)[i].hi &&
+        if (actual.at(i) == want[i]) { ++exact_comparisons; continue; }
+        if (!(bounds && (*bounds)[i].lo < (*bounds)[i].hi &&
                 f32(actual[i]) >= (*bounds)[i].lo && f32(actual[i]) <= (*bounds)[i].hi)) {
             std::fprintf(stderr, "%s[%zu] got %#llx expected %#llx\n", name, i,
                          static_cast<unsigned long long>(actual[i]), static_cast<unsigned long long>(want[i]));
             std::exit(1);
         }
-        ++comparisons;
+        auto ordered = [](uint16_t x) { return x & 0x8000 ? -int(x & 0x7fff) : int(x); };
+        peak_bf16_ulps = std::max(peak_bf16_ulps, std::abs(ordered(actual[i]) - ordered(want[i])));
+        ++banded_comparisons;
     }
 }
 
@@ -238,6 +277,7 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
     a.partials = partials.ptr;
     check(launch(a, P, NT, false, nullptr, shape));
     std::vector<std::vector<uint16_t>> outputs{out.read()};
+    const int reserved = shape.splits;
     if (E > 1 && shape.splits > 1 && routed_slices(int64_t(prefix.back()) * T, shape.workgroups, shape.splits) == 1) {
         for (float unused : partials.read()) if (!std::isnan(unused)) {
             std::fprintf(stderr, "single live slice wrote split scratch\n");
@@ -260,25 +300,21 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
         check(hipGetLastError());
         exps = device_exp.read();
     }
-    std::vector<Bounds> bounds(gfx1151 ? expected.size() : 0);
+    std::vector<std::vector<Bounds>> bounds(outputs.size(), std::vector<Bounds>(gfx1151 ? expected.size() : 0));
     for (int pos = 0; pos < routes; ++pos) {
         int flat = sorted[pos], e = ids[flat], m = a_mode == 0 ? flat / top : (a_mode == 1 ? pos : flat);
         for (int n = 0; n < N; ++n) {
-            float v[2]{}, ends[2][2]{};
-            bool cancels = false;
+            float dot[2]{}, mass[2]{}, v[2]{};
+            bool negzero[2]{};
+            auto scaled = [&](int p, float value) { return (value * as[m]) * scales[(e * P + p) * N + n]; };
             for (int p = 0; p < P; ++p) {
-                float dot = 0, magnitude = 0;
                 for (int k = 0; k < K; ++k) {
                     float term = fp8(x[m * K + k]) * fp8(decoded[((e * P + p) * N + n) * K + k]);
-                    dot += term;
-                    magnitude += std::abs(term);
+                    dot[p] += term;
+                    mass[p] += std::abs(term);
+                    negzero[p] |= term == 0 && std::signbit(term);
                 }
-                float radius = gfx1151 && magnitude > std::abs(dot) ? std::max(1e-5f, 2e-6f * magnitude) : 0.f;
-                auto scaled = [&](float value) { return (value * as[m]) * scales[(e * P + p) * N + n]; };
-                v[p] = scaled(dot);
-                ends[p][0] = scaled(dot - radius);
-                ends[p][1] = scaled(dot + radius);
-                cancels |= radius > 0.f;
+                v[p] = scaled(p, dot[p]);
             }
             auto finish = [&](float gate, float exp_gate, float up) {
                 if (P == 1) return bf16(E > 1 ? gate * weights[pos] : gate);
@@ -288,18 +324,27 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
             };
             int idx = guard + (P == 2 ? pos : flat) * N + n;
             expected[idx] = finish(v[0], v[0], v[P-1]);
-            if (cancels && std::isfinite(f32(expected[idx]))) {
+            for (size_t j = 0; gfx1151 && j < outputs.size(); ++j) {
+                if (outputs[j][idx] == expected[idx] || !std::isfinite(f32(expected[idx]))) continue;
+                int cap = reserved >> j;
+                int splits = E == 1 ? cap : routed_slices(int64_t(prefix.back()) * T, shape.workgroups, cap);
+                float ends[2][2]{};
+                for (int p = 0; p < P; ++p) {
+                    auto b = wmma_bounds(dot[p], mass[p], negzero[p], K, splits);
+                    ends[p][0] = scaled(p, b.lo);
+                    ends[p][1] = scaled(p, b.hi);
+                }
                 // The positive sigmoid denominator is monotone on the gate interval.
                 for (float gate : ends[0]) for (float exp_gate : ends[0]) for (float up : ends[P-1]) {
                     float y = f32(finish(gate, exp_gate, up));
-                    bounds[idx].lo = std::min(bounds[idx].lo, y);
-                    bounds[idx].hi = std::max(bounds[idx].hi, y);
+                    bounds[j][idx].lo = std::min(bounds[j][idx].lo, y);
+                    bounds[j][idx].hi = std::max(bounds[j][idx].hi, y);
                 }
             }
         }
     }
-    for (const auto& result : outputs)
-        equal("WMMA output and canaries", result, expected, gfx1151 ? &bounds : nullptr);
+    for (size_t j = 0; j < outputs.size(); ++j)
+        equal("WMMA output and canaries", outputs[j], expected, gfx1151 ? &bounds[j] : nullptr);
 }
 
 __global__ void expand_bytes(const uint32_t* bytes, uint64_t* result) {
@@ -403,7 +448,8 @@ int main() {
         exercise(14, 4, 2, 2, 4, 0, false, false, 1.75f, 32, 132, true, 4, false, budget);
     fp8_products();
     sums();
-    std::printf("PASS %zu E4M3 bytes and BF16 outputs\n", comparisons);
+    std::printf("PASS exact_comparisons=%zu banded_comparisons=%zu peak_bf16_ulps=%d\n",
+                exact_comparisons, banded_comparisons, peak_bf16_ulps);
 }
 
 #endif

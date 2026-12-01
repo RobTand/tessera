@@ -589,9 +589,13 @@ The expert spread of other tokens in the batch, or a different device, can chang
 A single live slice writes the output directly. With multiple slices, a second kernel sums FP32 partials in order before scales, SwiGLU and BF16 rounding.
 It processes four adjacent columns together when the row width and output alignment permit it.
 Different slice counts change the FP32 summation order. Device tests compare each count with an independent scalar reference.
-On `gfx1201` the exact-product fixtures require bit parity. On `gfx1151`, signed cancellation in FP16 WMMA can leave a residual.
-For these dots the tests allow an FP32 error of `max(1e-5, 2e-6 * sum(abs(a*w)))` and propagate that interval through BF16 rounding.
-Isolated products, non-cancelling dots, DUMP and ordered route sums require exact results on both targets.
+On `gfx1201` the exact-product fixtures require bit parity.
+Both test suites use the same host oracle for `gfx1151.wmma.ones_complement.v1`.
+For signed cancellation it bounds the error from the absolute product sum, the longest chain of 16-K WMMA atoms and the FP32 adds that combine the live slices.
+A negative-zero product can move a nonzero-mass dot by one adjacent FP32 value.
+The tests propagate the endpoints through the real scales, BF16 rounding and SwiGLU.
+They report exact and banded comparisons separately, with the largest ULP distance.
+Isolated products, positive inputs, DUMP and ordered route sums require bit parity on both targets.
 
 `route` sorts routes. Gate/up writes sorted BF16 rows after SwiGLU. Down writes weighted BF16 rows in flat route order.
 `token_sum_shared` rounds the ordered route sum to BF16 before adding the shared expert. `dump` decodes each expert independently.
