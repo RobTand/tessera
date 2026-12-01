@@ -51,6 +51,18 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "artifact_fixtures",
+    srcs = [
+        "artifact_fixtures.py",
+    ],
+    deps = [
+        "//src/tessera:__init___cycle",
+        "//src/tessera:container",
+        "//src/tessera:layout",
+    ],
+)
+
+ts_py_library(
     name = "box_artifacts",
     srcs = [
         "box_artifacts.py",
@@ -86,8 +98,6 @@ ts_py_library(
         "//src/tessera:_dev/__init__",
         "//src/tessera:_dev/suite_source",
         "//src/tessera:_dev/surface_publication",
-        "//src/tessera:container",
-        "//src/tessera:layout",
         ":box_artifacts",
     ],
 )
@@ -949,7 +959,7 @@ ts_py_library(
         "//src/tessera:layout",
         "//src/tessera:trellis",
         "//src/tessera:wire",
-        ":conftest",
+        ":artifact_fixtures",
     ],
 )
 
@@ -1757,6 +1767,7 @@ ts_py_library(
         "_endpoint_runtime_fixture.py",
         "_routed_classes_plugin_fixture.py",
         "accounting_source_support.py",
+        "artifact_fixtures.py",
         "box_artifacts.py",
         "cached_producer_support.py",
         "child_env.py",
@@ -5149,7 +5160,7 @@ ts_py_library(
         "//src/tessera:__init___cycle",
         "//src/tessera:container",
         "//src/tessera:errors",
-        ":conftest",
+        ":artifact_fixtures",
     ],
 )
 
@@ -6296,7 +6307,7 @@ ts_py_library(
         "//src/tessera:container",
         "//src/tessera:errors",
         "//src/tessera:footprint",
-        ":conftest",
+        ":artifact_fixtures",
     ],
 )
 
@@ -9608,6 +9619,7 @@ ts_py_library(
         "_endpoint_runtime_fixture.py",
         "_routed_classes_plugin_fixture.py",
         "accounting_source_support.py",
+        "artifact_fixtures.py",
         "box_artifacts.py",
         "cached_producer_support.py",
         "conftest.py",
@@ -14477,6 +14489,7 @@ ts_py_library(
         "//src/tessera:__init___cycle",
         "//src/tessera:container",
         "//src/tessera:errors",
+        ":artifact_fixtures",
     ],
 )
 
@@ -15023,7 +15036,7 @@ ts_py_library(
         "//src/tessera:container",
         "//src/tessera:errors",
         "//src/tessera:layout",
-        ":conftest",
+        ":artifact_fixtures",
     ],
 )
 
@@ -17380,7 +17393,7 @@ ts_py_library(
         "//src/tessera:container",
         "//src/tessera:errors",
         "//src/tessera:layout",
-        ":conftest",
+        ":artifact_fixtures",
     ],
 )
 
@@ -22847,8 +22860,8 @@ ts_py_library(
         "//src/tessera:layout",
         "//src/tessera:trellis",
         "//src/tessera:wire",
+        ":artifact_fixtures",
         ":box_artifacts",
-        ":conftest",
     ],
 )
 
