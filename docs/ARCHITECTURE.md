@@ -5772,8 +5772,9 @@ unit-column, host syncs from 11.45 to 1.69 and device time from 0.280 to
 routed-expert units encode 2.49x faster. The encoder draws 27-30 % of the
 envelope, so the host is still the bound, and fused `B=32` has 1.18x the
 throughput of fused `B=8` (`docs/measurements/tessera486-fused-lut-2026-09-15.md`).
-The fused window
-body is tiled over an L2-bounded column width
+The fused window Viterbi computes tile offsets and stride products in signed
+64-bit arithmetic. A column's traceback stride is `steps * low` elements.
+The fused window body is tiled over an L2-bounded column width
 (`window_viterbi._layout`, width 32 at L=14), so a wider call there is more
 tiles of the same width and the gain is per-call overhead only; the numbers
 are in `docs/measurements/tessera385-batched-ldlq-2026-09-06.md`. Two things

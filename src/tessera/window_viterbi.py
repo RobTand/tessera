@@ -309,11 +309,15 @@ def _build():
     _mul = _build_mul()
 
     @triton.jit
+    def _tile_indices(axis: tl.constexpr, block: tl.constexpr):
+        return tl.program_id(axis).to(tl.int64) * block + tl.arange(0, block)
+
+    @triton.jit
     def _init(front, ctl, SIZE: tl.constexpr, BS: tl.constexpr, BC: tl.constexpr):
         """The pinned start: state 0 free, every other state unreachable."""
         m = tl.load(ctl + 2)
-        ci = tl.program_id(1) * BC + tl.arange(0, BC)
-        si = tl.program_id(0) * BS + tl.arange(0, BS)
+        ci = _tile_indices(1, BC)
+        si = _tile_indices(0, BS)
         val = tl.broadcast_to(tl.where(si[None, :] == 0, 0.0, float("inf")), (BC, BS))
         tl.store(front + ci[:, None] * SIZE + si[None, :], val,
                  mask=(ci < m)[:, None] & (si < SIZE)[None, :])
@@ -324,8 +328,8 @@ def _build():
         """The batch's final front, into the chunk-wide front the epilogue reads."""
         loff = tl.load(ctl + 1)
         m = tl.load(ctl + 2)
-        ci = tl.program_id(1) * BC + tl.arange(0, BC)
-        si = tl.program_id(0) * BS + tl.arange(0, BS)
+        ci = _tile_indices(1, BC)
+        si = _tile_indices(0, BS)
         mask = (ci < m)[:, None] & (si < SIZE)[None, :]
         v = tl.load(src + ci[:, None] * SIZE + si[None, :], mask=mask)
         tl.store(dst + (loff + ci)[:, None] * SIZE + si[None, :], v, mask=mask)
@@ -349,8 +353,10 @@ def _build():
         goff = tl.load(ctl + 0)
         loff = tl.load(ctl + 1)
         m = tl.load(ctl + 2)
-        li = tl.program_id(0) * BL + tl.arange(0, BL)            # classes
-        ci = tl.program_id(1) * BC + tl.arange(0, BC)            # columns
+        cols = tl.cast(cols, tl.int64)
+        low = tl.cast(low, tl.int64)
+        li = _tile_indices(0, BL)            # classes
+        ci = _tile_indices(1, BC)            # columns
         mask_l = li < low
         mask_c = ci < m
         m2 = mask_c[:, None] & mask_l[None, :]
@@ -380,10 +386,7 @@ def _build():
                 pred = tl.where(take, f, pred)
 
         # --- the traceback: the winning predecessor's top R bits, per class.
-        # int64: at L=16, R=4 the per-column traceback stride is steps*low =
-        # 8388608 bytes, so column 256 is exactly 2^31 and an i32 offset wraps
-        # to before the allocation.
-        slot = back + (loff + ci)[:, None].to(tl.int64) * (steps * low) \
+        slot = back + (loff + ci)[:, None] * (steps * low) \
             + step * low + li[None, :]
         if BACK_U8:
             tl.store(slot, pred.to(tl.uint8), mask=m2)
@@ -424,12 +427,12 @@ def _build():
         """
         loff = tl.load(ctl + 1)
         m = tl.load(ctl + 2)
-        ci = tl.program_id(1) * BC + tl.arange(0, BC)
-        si = tl.program_id(0) * BS + tl.arange(0, BS)
+        ci = _tile_indices(1, BC)
+        si = _tile_indices(0, BS)
         mask = (ci < m)[:, None] & (si < LOW)[None, :]
         val = tl.broadcast_to(tl.where(si[None, :] == 0, 0.0, float("inf")), (BC, BS))
         tl.store(best + ci[:, None] * LOW + si[None, :], val, mask=mask)
-        slot = back + (loff + ci)[:, None].to(tl.int64) * (steps * LOW) + si[None, :]
+        slot = back + (loff + ci)[:, None] * (tl.cast(steps, tl.int64) * LOW) + si[None, :]
         if BACK_U8:
             tl.store(slot, tl.zeros([BC, BS], dtype=tl.uint8), mask=mask)
         else:
@@ -467,8 +470,10 @@ def _build():
         goff = tl.load(ctl + 0)
         loff = tl.load(ctl + 1)
         m = tl.load(ctl + 2)
-        li = tl.program_id(0) * BL + tl.arange(0, BL)            # classes c
-        ci = tl.program_id(1) * BC + tl.arange(0, BC)            # columns
+        cols = tl.cast(cols, tl.int64)
+        low = tl.cast(low, tl.int64)
+        li = _tile_indices(0, BL)            # classes c
+        ci = _tile_indices(1, BC)            # columns
         mask_l = li < low
         mask_c = ci < m
         m2 = mask_c[:, None] & mask_l[None, :]
@@ -546,7 +551,7 @@ def _build():
                 pred = tl.where(take, f, pred)
 
         tl.store(best_out + base + li[None, :], best, mask=m2)
-        slot = back + (loff + ci)[:, None].to(tl.int64) * (steps * low) \
+        slot = back + (loff + ci)[:, None] * (steps * low) \
             + back_step * low + li[None, :]
         if BACK_U8:
             tl.store(slot, pred.to(tl.uint8), mask=m2)
@@ -567,8 +572,9 @@ def _build():
         goff = tl.load(ctl + 0)
         loff = tl.load(ctl + 1)
         m = tl.load(ctl + 2)
-        li = tl.program_id(0) * BL + tl.arange(0, BL)
-        ci = tl.program_id(1) * BC + tl.arange(0, BC)
+        cols = tl.cast(cols, tl.int64)
+        li = _tile_indices(0, BL)
+        ci = _tile_indices(1, BC)
         mask_l = li < low
         mask_c = ci < m
         best = tl.load(best_in + ci[:, None] * low + li[None, :],
@@ -591,17 +597,19 @@ def _build():
                                     other=0.0)[:, None, None])
             cost = cost + e
         cost = best[:, :, None] + cost
-        tl.store(dst + (loff + ci)[:, None, None].to(tl.int64) * SIZE
+        tl.store(dst + (loff + ci)[:, None, None] * SIZE
                  + state, cost, mask=mc3 & ml3)
 
     @triton.jit
     def _traceback(back, final_state, states, n, cols, steps, low, col0,
                    RATE: tl.constexpr, SHIFT: tl.constexpr, BC: tl.constexpr):
         """The shift register run backwards: ``s = (pred << (L-R)) | (s >> R)``."""
-        ci = tl.program_id(0) * BC + tl.arange(0, BC)
+        cols = tl.cast(cols, tl.int64)
+        low = tl.cast(low, tl.int64)
+        ci = _tile_indices(0, BC)
         mask = ci < n
         s = tl.load(final_state + ci, mask=mask, other=0).to(tl.int32)
-        cbase = ci.to(tl.int64) * (steps * low)          # 2^31 at L=16, R=4
+        cbase = ci * (steps * low)
         for i in range(0, steps):
             t = steps - 1 - i
             tl.store(states + t * cols + col0 + ci, s.to(tl.int64), mask=mask)
