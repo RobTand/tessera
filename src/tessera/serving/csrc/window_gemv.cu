@@ -64,8 +64,16 @@ namespace {
 constexpr int TILE_ROWS = 512;
 constexpr int RED_STRIDE = 33;   // padded [16][33] reduction rows: conflict-free lane writes
 // Columns a block reduces at once: bounded by the x tile in shared memory
-// (MAX_COLS * MT fp32, double-buffered) -- 1024 at M<=2, 256 above.
+// (x_tile_cols(MT, max_cols) * MT fp32, double-buffered) -- capped at 1024 for
+// M<=2, 256 above.
 __host__ __device__ constexpr int max_item_cols(int mt) { return mt <= 2 ? 1024 : 256; }
+__host__ __device__ constexpr int x_tile_cols(int mt, int max_cols) {
+#if defined(__HIP_PLATFORM_AMD__)
+    return max_cols;
+#else
+    return max_item_cols(mt);
+#endif
+}
 // A lane holds RPL codes of R bits and reads them as ONE chunk: a 64-bit pair,
 // a word, or a halfword.  That is the rule the rate roster obeys -- it is
 // asserted by both kernels and it is what the rate dispatch skips an (RPL, R)
@@ -118,7 +126,7 @@ struct __align__(16) Item {
     int tile;    // 512-row tile index
     int rate;    // bits per code for every column of the item
     int col0;    // first permuted column
-    int ncols;   // columns in the item (<= MAX_ITEM_COLS)
+    int ncols;   // columns in the item (<= max_item_cols(MT))
     int word0;   // word offset of col0's chunk inside its tile
     int pad[3];
 };
@@ -131,7 +139,7 @@ struct Params {
     const int* __restrict__ perm;        // permuted column -> original column, or null (identity)
     const __nv_bfloat16* __restrict__ x; // [M, K] bf16, original column order
     int K;
-    int M;
+    int max_cols;
     int rows;
     const float* __restrict__ scale;     // [rows] fp32 (ones for the value family)
     float* __restrict__ out;             // [M, rows] fp32, pre-zeroed
@@ -319,13 +327,12 @@ __device__ __forceinline__ void run_item_if_lane(
 template <int L, int RPL, int MT, typename TBL, bool ABL_GATHER, bool ABL_LOAD, bool ABL_FMA>
 __global__ void __launch_bounds__(512, (MT >= 8) ? 1 : 2) window_gemv_kernel(Params p)
 {
-    constexpr int MAX_COLS = max_item_cols(MT);
     constexpr int TABLE_BYTES = (1 << L) * (int)sizeof(TBL);
     extern __shared__ __align__(16) unsigned char smem_raw[];
     TBL* tbl = reinterpret_cast<TBL*>(smem_raw);
     float* red = reinterpret_cast<float*>(smem_raw + TABLE_BYTES);           // [MT][16*33]
-    float* xs0 = red + MT * 16 * RED_STRIDE;                                 // [MAX_COLS][MT], two buffers
-    float* xs1 = xs0 + MAX_COLS * MT;
+    float* xs0 = red + MT * 16 * RED_STRIDE;                                 // Two x buffers follow the reduction rows.
+    float* xs1 = xs0 + x_tile_cols(MT, p.max_cols) * MT;
 
     const int tid = threadIdx.x;
     const int nthreads = blockDim.x;
@@ -344,6 +351,10 @@ __global__ void __launch_bounds__(512, (MT >= 8) ? 1 : 2) window_gemv_kernel(Par
 
     // x for an item: MT values per column, gathered through perm (or not).
     auto fetch_x = [&](const Item& item, float (&xr)[X_PREFETCH]) {
+#if defined(__HIP_PLATFORM_AMD__)
+        // Check the descriptor before either shared buffer can use its width.
+        if (static_cast<unsigned>(item.ncols) > static_cast<unsigned>(p.max_cols)) __builtin_trap();
+#endif
 #pragma unroll
         for (int q = 0; q < X_PREFETCH; ++q) {
             const int i = tid + q * nthreads;
@@ -605,7 +616,7 @@ void window_gemv(
     const int mt = (M <= 1) ? 1 : (M <= 2) ? 2 : (M <= 4) ? 4 : 8;
     TORCH_CHECK(mt == M, "M must be 1, 2, 4 or 8 here (the host pads)");
     TORCH_CHECK(warps >= 8 && warps <= 16 && (rpl != 8 || (warps % 2) == 0), "8..16 warps per block");
-    TORCH_CHECK(max_cols <= max_item_cols(mt), "items hold up to ", max_cols, " columns; the cap at M=", mt, " is ", max_item_cols(mt));
+    TORCH_CHECK(max_cols > 0 && max_cols <= max_item_cols(mt), "items hold up to ", max_cols, " columns; the cap at M=", mt, " is ", max_item_cols(mt));
     TORCH_CHECK(max_cols * mt <= X_PREFETCH * warps * 32, "x prefetch capacity");
 
     Params p;
@@ -615,14 +626,14 @@ void window_gemv(
     p.tile_words = tile_words;
     p.perm = perm.numel() ? perm.data_ptr<int>() : nullptr;
     p.x = reinterpret_cast<const __nv_bfloat16*>(x.data_ptr());
-    p.K = K; p.M = M; p.rows = rows;
+    p.K = K; p.max_cols = max_cols; p.rows = rows;
     p.scale = scale.data_ptr<float>();
     p.out = out.data_ptr<float>();
     p.table = table.data_ptr();
 
     const int threads = warps * 32;
     const size_t tbl_bytes = (size_t)table.numel() * table.element_size();
-    const size_t smem = tbl_bytes + (size_t)mt * 16 * RED_STRIDE * 4 + 2 * (size_t)max_item_cols(mt) * mt * 4;
+    const size_t smem = tbl_bytes + (size_t)mt * 16 * RED_STRIDE * 4 + 2 * (size_t)x_tile_cols(mt, max_cols) * mt * 4;
     auto stream = at::cuda::getCurrentCUDAStream();
     const int grid = std::min(blocks, p.n_items);
     if (table.dtype() == torch::kBFloat16)

@@ -52,11 +52,12 @@ for gfx1151 on a gfx1201 box is a compile gate, never a serving path.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import shutil
 import subprocess
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 __all__ = [
@@ -74,6 +75,7 @@ __all__ = [
     "platform_token",
     "probed_platform_token",
     "require_platform_backs",
+    "retained_flags_match",
     "toolchain_report",
 ]
 
@@ -227,12 +229,8 @@ def offload_flags(token: str, *, joined: bool = False, arch_specific: bool = Fal
     one capability, which is the only one a per-platform JIT build serves.
     HIP has no such suffix and refuses the request by name.
 
-    HIP gets ``--offload-arch=<token>``.  Passing it explicitly is what keeps
-    a build to ONE architecture: without an offload-arch flag torch fans the
-    build out over every architecture in the wheel (eleven of them on the
-    ROCm 7 wheel).  It also means torch skips ``PYTORCH_ROCM_ARCH``, which is
-    why ``TESSERA_PLATFORM_TOKEN`` and not that variable is the way to build
-    for an absent device.
+    HIP gets ``--offload-arch=<token>``. :func:`pin_build_arch` sets
+    torch's own architecture flag to the same token.
     """
     _validate_token(token, "offload_flags(token)")
     if token.startswith("gfx"):
@@ -244,6 +242,20 @@ def offload_flags(token: str, *, joined: bool = False, arch_specific: bool = Fal
     digits = token[len("sm_"):] + ("a" if arch_specific else "")
     arch = f"arch=compute_{digits},code=sm_{digits}"
     return [f"-gencode={arch}"] if joined else ["-gencode", arch]
+
+
+def retained_flags_match(token: str, flags: Sequence[str]) -> bool:
+    """Whether ``flags`` recorded in a retained ``build.json`` target ``token``.
+
+    HIP matches the exact ``--offload-arch=<token>`` argument so a prefix token
+    or feature-suffixed target cannot match.  CUDA matches a whole
+    ``code=<token>`` (or its architecture-specific ``code=<token>a``) token so
+    a shorter prefix like ``sm_12`` cannot match ``sm_121``.
+    """
+    _validate_token(token, "retained_flags_match(token)")
+    if token.startswith("gfx"):
+        return offload_flags(token)[0] in flags
+    return re.search(rf"(?:^|[\s,])code={re.escape(token)}a?(?:$|[\s,])", " ".join(flags)) is not None
 
 
 def pin_build_arch(token: str, torch=None) -> None:
@@ -352,6 +364,77 @@ def _safe_token(torch) -> "str | None":
         return os.environ.get(PLATFORM_TOKEN_ENV) or None
 
 
+#: ROCm header subdirectories linked into a private shim root when the system
+#: ROCm installation lives under ``/usr`` (where ``<root>/include/math.h``
+#: exists and PyTorch's ``-isystem <ROCM_HOME>/include`` breaks GCC's
+#: ``#include_next <math.h>``).
+_ROCM_SYSTEM_INCLUDE_SUBDIRS = (
+    "hip", "hsa", "rocblas", "hipblas", "hipblaslt",
+    "hiprand", "hipsparse", "hipfft", "roctracer", "amd_smi",
+)
+_ROCM_SHIM_MARKER = ".tessera-rocm-shim"
+
+
+def _is_rocm_shim(root: str) -> bool:
+    return os.path.isfile(os.path.join(root, _ROCM_SHIM_MARKER))
+
+
+def _sync_symlink(link_path: str, target: str) -> None:
+    try:
+        if os.path.islink(link_path) and os.readlink(link_path) == target:
+            return
+    except OSError:
+        pass
+    tmp_link = f"{link_path}.tmp.{os.getpid()}"
+    try:
+        if os.path.lexists(tmp_link):
+            os.unlink(tmp_link)
+        os.symlink(target, tmp_link)
+        os.replace(tmp_link, link_path)
+    finally:
+        if os.path.lexists(tmp_link):
+            try:
+                os.unlink(tmp_link)
+            except OSError:
+                pass
+
+
+def _cpp_extension_rocm_home(root: str) -> str:
+    """The ``ROCM_HOME`` root safe to hand to ``torch.utils.cpp_extension``.
+
+    Standard ``/opt/rocm`` roots have no C standard library headers in
+    ``<root>/include`` and are returned unchanged.  Distro-packaged system ROCm
+    installs (such as Ubuntu's ``/usr/bin/hipcc`` + ``/usr/include/hip``) place
+    ``math.h`` directly in ``<root>/include``; PyTorch's ROCm extension builder
+    appends ``-isystem <ROCM_HOME>/include`` unconditionally, which shadows
+    libstdc++'s ``#include_next <math.h>``.  For those roots, return a small
+    user-owned private shim directory linking ``bin/hipcc`` and only the ROCm
+    header subdirectories, never ``<root>/include`` itself.
+    """
+    include_dir = os.path.join(root, "include")
+    if not os.path.isfile(os.path.join(include_dir, "math.h")):
+        return root
+    hipcc = _hipcc(root)
+    if not hipcc:
+        return root
+    key = hashlib.sha256(os.path.realpath(root).encode("utf-8")).hexdigest()[:12]
+    cache_root = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
+    shim = os.path.join(cache_root, "tessera", "rocm-shim", key)
+    shim_bin = os.path.join(shim, "bin")
+    shim_inc = os.path.join(shim, "include")
+    os.makedirs(shim_bin, mode=0o700, exist_ok=True)
+    os.makedirs(shim_inc, mode=0o700, exist_ok=True)
+    _sync_symlink(os.path.join(shim_bin, "hipcc"), hipcc)
+    for subdir in _ROCM_SYSTEM_INCLUDE_SUBDIRS:
+        src = os.path.join(include_dir, subdir)
+        if os.path.isdir(src):
+            _sync_symlink(os.path.join(shim_inc, subdir), src)
+    marker = os.path.join(shim, _ROCM_SHIM_MARKER)
+    if not os.path.isfile(marker):
+        open(marker, "a", encoding="utf-8").close()
+    return shim
+
+
 def ensure_toolchain_on_path(torch=None) -> None:
     """Put the compiler and ``ninja`` where ``cpp_extension`` will find them.
 
@@ -361,10 +444,15 @@ def ensure_toolchain_on_path(torch=None) -> None:
     global ``load()`` actually builds its nvcc path from.  On HIP torch reads
     ``ROCM_HOME``/``ROCM_PATH`` the same way, so the twin sets that and
     prepends the ROCm ``bin``; ``hipcc`` already on PATH says nothing about
-    the global, exactly as an ``nvcc`` on PATH does not.
+    the global, exactly as an ``nvcc`` on PATH does not.  When system ROCm
+    lives under a root whose ``include/`` holds ``math.h`` (e.g. ``/usr``),
+    ``cpp_extension.ROCM_HOME`` receives a private shim root and ``ROCM_PATH``
+    is left unset across repeated calls so ``hipcc`` keeps its packaged
+    device-library search.
     """
     torch = _torch(torch)
     extra = []
+    hip = backend(torch) == "hip"
     if shutil.which("ninja") is None:
         import sys
 
@@ -374,7 +462,7 @@ def ensure_toolchain_on_path(torch=None) -> None:
             extra.append(ninja.BIN_DIR)
         except Exception:  # noqa: BLE001 -- a venv's own bin is the fallback
             extra.append(os.path.join(sys.prefix, "bin"))
-    if backend(torch) == "cuda":
+    if not hip:
         from .ext import _resolve_cuda_home
 
         root = _resolve_cuda_home(torch)   # always: repairs torch's cached CUDA_HOME
@@ -383,8 +471,17 @@ def ensure_toolchain_on_path(torch=None) -> None:
     else:
         root = _rocm_home()
         if root:
-            os.environ.setdefault("ROCM_HOME", root)
-            os.environ.setdefault("ROCM_PATH", root)
+            from torch.utils import cpp_extension
+
+            effective_root = _cpp_extension_rocm_home(root)
+            shimmed = effective_root != root or _is_rocm_shim(effective_root)
+            if not os.environ.get("ROCM_HOME") or (effective_root != root and os.environ.get("ROCM_HOME") == root):
+                os.environ["ROCM_HOME"] = effective_root
+            if not shimmed and not os.environ.get("ROCM_PATH"):
+                os.environ["ROCM_PATH"] = root
+            cpp_extension.ROCM_HOME = effective_root
+            cpp_extension.HIP_HOME = os.path.join(effective_root, "hip")
+            cpp_extension.IS_HIP_EXTENSION = True
             if shutil.which("hipcc") is None:
                 extra.append(os.path.join(root, "bin"))
     if extra:

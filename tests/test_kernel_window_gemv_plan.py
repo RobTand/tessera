@@ -83,7 +83,7 @@ def test_the_plan_prices_the_shared_memory_the_kernel_asks_for():
     text = Path(WINDOW_GEMV_SOURCE).read_text()
     assert f"constexpr int RED_STRIDE = {kg.RED_STRIDE};" in text
     assert ("const size_t smem = tbl_bytes + (size_t)mt * 16 * RED_STRIDE * 4 + "
-            "2 * (size_t)max_item_cols(mt) * mt * 4;") in text
+            "2 * (size_t)x_tile_cols(mt, max_cols) * mt * 4;") in text
     assert "constexpr int max_item_cols(int mt) { return mt <= 2 ? 1024 : 256; }" in text
     for mt in (1, 2, 4, 8):
         assert kg.max_item_cols(mt) == (1024 if mt <= 2 else 256)
@@ -96,17 +96,16 @@ def test_the_launch_asks_for_these_bytes(mt, bf16, fp32):
     assert kg.plan_smem_bytes(mt, table_dtype=FP32) == fp32
 
 
-def test_the_m_8_tile_is_priced_twice_and_only_one_of_them_is_launchable():
-    """The 128-column M=8 plan is 57,856 B of *designed* budget.  It is not yet
-    what a launch asks for: ``window_gemv.cu`` lays its x tile out from
-    ``constexpr MAX_COLS = max_item_cols(MT)`` and puts the second buffer at
-    ``xs0 + MAX_COLS * MT``, so an M=8 launch asks for 66,048 B whatever the
-    plan's item width, and 66,048 B does not fit a 64 KiB workgroup.  Closing
-    that gap is a change to the ``.cu`` (RobTand/tessera#453 owns the file);
-    until it lands the M=8 plan is arithmetic awaiting a launch receipt."""
-    assert kg.plan_smem_bytes(8, table_dtype=BF16, item_cols=128) == 57856
-    assert kg.plan_smem_bytes(8, table_dtype=BF16) == 66048
-    assert kg.plan_smem_bytes(8, table_dtype=BF16) > RDNA_LDS >= 57856
+def test_hip_uses_the_item_cap_for_both_x_buffers(monkeypatch):
+    text = Path(WINDOW_GEMV_SOURCE).read_text()
+    assert "xs1 = xs0 + x_tile_cols(MT, p.max_cols) * MT;" in text
+    assert "#if defined(__HIP_PLATFORM_AMD__)\n    return max_cols;\n#else\n    return max_item_cols(mt);" in text
+    assert "__launch_bounds__(512, (MT >= 8) ? 1 : 2)" in text
+    monkeypatch.setattr(torch.version, "hip", None)
+    assert kg.x_tile_cols(8, 128) == 256
+    monkeypatch.setattr(torch.version, "hip", "7.2")
+    assert kg.x_tile_cols(8, 128) == 128
+    assert kg.x_tile_cols(8, None) == 256
 
 
 # --------------------------------------------------------------------------
@@ -177,9 +176,7 @@ def test_a_host_with_no_device_plans_exactly_as_sm_121_does(monkeypatch, m):
 @pytest.mark.parametrize("m,cols,tile,smem", [(1, 256, 1024, 43072), (2, 256, 1024, 53376),
                                              (4, 256, 256, 49408), (8, 128, 128, 57856)])
 def test_a_64_kib_device_keeps_the_small_plans_and_caps_m_8(m, cols, tile, smem):
-    """``cols_per_item`` is how wide an ITEM is; the x tile the launch allocates
-    is the cap the budget allows, which is why M<=2 still prices 1024 columns
-    while cutting 256-column items (the sweep's shape, unchanged)."""
+    """The plan caps its item width at the largest power of two that fits."""
     mt = kg._m_tile(m)
     plan = kg.default_plan(9728, 9728, m, sm_count=32, shared_mem_per_block=RDNA_LDS)
     assert plan.cols_per_item == cols
@@ -190,16 +187,7 @@ def test_a_64_kib_device_keeps_the_small_plans_and_caps_m_8(m, cols, tile, smem)
 
 @pytest.mark.parametrize("m", [1, 2, 4, 8])
 def test_per_sm_comes_from_the_budget_not_the_table_dtype(monkeypatch, m):
-    """43-58 KiB per block leaves room for one workgroup in a 64 KiB CU, not the
-    two the bf16 table used to assume (and that ``__launch_bounds__(512, 2)``
-    asks for -- on HIP its second argument is min waves per EU and cannot be
-    honoured at this LDS size either; recorded, not changed).
-
-    The second arm pins the device away first.  ``shared_mem_per_block=None``
-    means *ask the device*, and there is no spelling for "no budget", so on a
-    box that IS a 64 KiB device -- which is where this file most wants to run --
-    an unpinned call would read 65,536 and the arm would be testing the first
-    line over again."""
+    """Each default BF16 block uses more than half the device's 64 KiB."""
     plan = kg.default_plan(9728, 9728, m, sm_count=32, shared_mem_per_block=RDNA_LDS)
     assert plan.blocks == 32          # 32 WGPs * one resident block
     _no_device(monkeypatch)
@@ -275,7 +263,7 @@ class _Launches:
         self.calls.append(dict(rows=int(x.shape[0]), table_dtype=table.dtype,
                                window_bits=int(window_bits), rpl=int(rpl),
                                x_ptr=x.data_ptr(), out_ptr=out.data_ptr(),
-                               out_rows=int(out.shape[0])))
+                               out_rows=int(out.shape[0]), max_cols=max_cols))
 
     @property
     def tiles(self) -> list:
@@ -304,7 +292,7 @@ def _dispatch(monkeypatch, M, *, table_dtype=BF16, rate_one=False, rpl=16, out=N
 
 #: The tiles the dispatch launches for M = 1..8.  On a CUDA part no ceiling
 #: binds and the mapping is ``_m_tile`` exactly -- the pre-#468 behaviour, byte
-#: for byte.  On a 64 KiB part the MT=8 launch does not fit, so M in 5..8 runs
+#: for byte. With the 256-column items in _dispatch, MT=8 exceeds 64 KiB. M in 5..8 runs
 #: the MT=4 launch twice: §4.2 of the RDNA3.5 design ("M in 5..8 takes the
 #: MT=4 plan twice or the materialised path -- the plan decides, priced by the
 #: bytes it moves, not by a ban").
@@ -331,6 +319,23 @@ def test_a_64_kib_dispatch_launches_only_tiles_that_fit(monkeypatch, m):
         assert kg.plan_smem_bytes(tile, table_dtype=BF16, window_bits=L14) <= RDNA_LDS
     assert sum(recorded.tiles) >= m
     assert sum(recorded.tiles) == kg._m_tile(m)
+
+
+@pytest.mark.parametrize("m", [5, 6, 7, 8])
+def test_rdna_dispatch_uses_one_capped_m8_launch(monkeypatch, m):
+    _as_device(monkeypatch, GFX1201)
+    monkeypatch.setattr(torch.version, "hip", "7.2")
+    plan = kg.default_plan(_ROWS, 1024, m)
+    rep = _repacked(1024, n_tiles=32)
+    unit = kg.WindowGemvUnit(rep, torch.zeros(1 << L14, dtype=BF16),
+                             torch.ones(rep.rows), L14, plan)
+    recorded = _Launches()
+    monkeypatch.setattr(kg, "_ext", lambda: recorded)
+    result = kg._gemv_concrete(torch.zeros(m, rep.cols, dtype=BF16), *kg._op_args(unit), 0)
+    assert recorded.tiles == [8]
+    assert result.shape == (m, rep.rows)
+    assert recorded.calls[0]["max_cols"] == 128
+    assert kg.plan_smem_bytes(8, table_dtype=BF16, item_cols=128) == 57856 <= RDNA_LDS
 
 
 def test_the_split_launches_cover_the_caller_s_rows_and_buffer(monkeypatch):

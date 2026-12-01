@@ -10259,6 +10259,26 @@ after the build, and `.gitignore` carries
 `src/tessera/serving/csrc/*.hip` for the build that died before the cleanup
 ran. It is a build intermediate and never a tree artifact.
 
+The HIP window GEMV sizes both shared input buffers from the widest item
+in the prepared table (`x_tile_cols`). For a unit planned at `M >= 5` with a
+BF16 table, `MT=8` and 128 columns ask 57,856 bytes, so `M = 5..8` runs in one
+padded launch on a 64 KiB LDS device; a wider item table (such as a unit
+planned at `M = 1` with 256 columns) still splits `M = 5..8` into two `MT=4`
+launches.
+
+The retained loader checks HIP targets against the exact `--offload-arch=<token>`
+argument and CUDA targets against a whole `code=<token>[a]` token through
+`backend.retained_flags_match`. When system ROCm lives under a root whose
+`include/` contains `math.h` (such as `/usr` on Debian/Ubuntu),
+`ensure_toolchain_on_path` points `cpp_extension.ROCM_HOME` at a small private
+shim linking `bin/hipcc` and only the ROCm header subdirectories (leaving
+`ROCM_PATH` unset) so PyTorch does not pass `-isystem /usr/include` and break
+`#include_next <math.h>`.
+
+The window, TCQ, and LUT encoders share the same Triton `_build_mul()` helper.
+HIP selects `v_mul_f32` with vector registers while default HIP encodes keep
+the reference path until full `gfx1201` qualification lands.
+
 What this does **not** establish: that any Tessera family serves on any AMD
 device. The backend layer makes the build honest about which compiler and
 which architecture; whether a route is backed is decided by the contract

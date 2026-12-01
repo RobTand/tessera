@@ -129,11 +129,13 @@ def _ext():
         platform_token,
         probed_platform_token,
         offload_flags,
+        retained_flags_match,
     )
     from .jit_build_lock import GUARDED_BUILD_SUFFIX, jit_build_lock
     from .load_built import load_built
     if (retained := load_built("tessera_regdirect_routed", torch=torch, platform_token=platform_token,
-                               probed_platform_token=probed_platform_token)) is not None:
+                               probed_platform_token=probed_platform_token,
+                               retained_flags_match=retained_flags_match)) is not None:
         return retained
 
     ensure_toolchain_on_path(torch)
