@@ -71,9 +71,11 @@ def test_malformed_planes(field, change):
 
 def test_geometry():
     from tessera import sm86_regdirect as rd
-    assert rd.geometry(routes=1, experts=1, rows=1024, ks=128, sms=68) == (1, 9)
+    assert rd.geometry(routes=1, experts=1, rows=1024, ks=128, sms=68) == (1, 8)
     assert rd.geometry(routes=1, experts=1, rows=129, ks=2, sms=68) == (1, 2)
-    assert rd.geometry(routes=64, experts=1, rows=1024, ks=128, sms=68) == (8, 1)
+    assert rd.geometry(routes=64, experts=1, rows=1024, ks=128, sms=68) == (8, 8)
     assert rd.geometry(routes=64, experts=8, rows=1024, ks=128, sms=64) == (1, 1)
+    assert rd.geometry(routes=256, experts=1, rows=1024, ks=128, sms=68) == (8, 2)
+    assert rd.geometry(routes=1, experts=1, rows=4096, ks=16, sms=68, blocks_per_sm=2) == (1, 4)
     with pytest.raises(ValueError, match="splits"):
         rd.geometry(routes=1, experts=1, rows=128, ks=2, sms=68, splits=3)
