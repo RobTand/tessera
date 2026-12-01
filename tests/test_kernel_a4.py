@@ -1183,15 +1183,27 @@ def test_decode_and_wire_launches_use_the_operand_device(monkeypatch, entry):
             assert probed == [device] and observed == [1] and current == 0
 
 
-def test_point_width_sets_the_a4_tile_limit():
+@pytest.mark.parametrize("grouped", [False, True])
+def test_point_width_sets_the_a4_tile_limit(grouped):
     from dataclasses import replace
 
     unit = _small_a4_unit()
+    reader = A4UnitStack.stack([unit]) if grouped else unit
     # Each column has 4096 three-bit points. The select and label planes fit.
     cols = ((1 << 31) // (4096 * 3)) // 16 * 16
-    replace(unit, rows=8192, cols=cols)._check("geometry")
+    replace(reader, rows=8192, cols=cols)._check("geometry")
     with pytest.raises(GrammarError, match="int32"):
-        replace(unit, rows=8192, cols=cols + 16)._check("geometry")
+        replace(reader, rows=8192, cols=cols + 16)._check("geometry")
+
+
+def test_grouped_stack_check_refuses_unaligned_cols_and_short_label_lut():
+    from dataclasses import replace
+
+    stack = A4UnitStack.stack([_small_a4_unit()])
+    with pytest.raises(GrammarError, match="16 columns"):
+        replace(stack, cols=stack.cols + 8)._check("geometry")
+    with pytest.raises(GrammarError, match="label LUT"):
+        replace(stack, label_lut=stack.label_lut[:, :-1])._check("geometry")
 
 
 @pytest.mark.parametrize("grouped", [False, True])
