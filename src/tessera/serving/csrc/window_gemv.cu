@@ -575,6 +575,15 @@ void launch_mt(const Params& p, int rpl, int mt, int blocks, int threads, size_t
     TORCH_CHECK(false, "no kernel for rpl=", rpl, " mt=", mt);
 }
 
+__global__ void scale_rows_inplace_kernel(
+    float* __restrict__ out, const float* __restrict__ scale, int rows)
+{
+    const int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r < rows) {
+        out[(long)blockIdx.y * rows + r] *= scale[r];
+    }
+}
+
 }  // namespace
 
 // out [M, rows] fp32 must be zeroed by the caller.
@@ -625,9 +634,8 @@ void window_gemv(
     p.K = K; p.max_cols = max_cols; p.rows = rows;
     // Each row tile has one item per column segment.
     const bool split_k = items.size(0) > (out.size(1) + TILE_ROWS - 1) / TILE_ROWS;
-    auto sums = split_k ? torch::zeros_like(out) : out;
     p.scale = split_k ? nullptr : scale.data_ptr<float>();
-    p.out = sums.data_ptr<float>();
+    p.out = out.data_ptr<float>();
     p.table = table.data_ptr();
 
     const int threads = warps * 32;
@@ -641,7 +649,11 @@ void window_gemv(
         launch_mt<TESSERA_GEMV_WINDOW_BITS, float>(p, rpl, mt, grid, threads, smem, stream, ablation);
     else TORCH_CHECK(false, "table must be bf16 or fp32");
     C10_CUDA_KERNEL_LAUNCH_CHECK();
-    if (split_k) out.addcmul_(sums, scale.view({rows}));
+    if (split_k && rows > 0) {
+        const dim3 sgrid((rows + 255) / 256, mt);
+        scale_rows_inplace_kernel<<<sgrid, 256, 0, stream>>>(p.out, scale.data_ptr<float>(), rows);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
 }
 
 // Decode [rows, cols] from the repacked words through ``of_state``: u8 grid

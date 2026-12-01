@@ -7245,8 +7245,8 @@ also traps if an item has no kernel for its rate and rows per lane.
 
 The GEMV applies the FP32 row scale once. When one item covers all columns,
 the kernel scales its completed sum. When items split the columns, they add
-unscaled FP32 partials into a temporary buffer. A final operation on the
-same stream scales each sum and adds it to the output.
+unscaled FP32 partials into the caller's zeroed output and a small in-place
+kernel on the same stream scales each reduced row sum.
 
 **The set has one home, and it is the kernel** (issue #145).
 `csrc/window_gemv.cu` declares `TESSERA_GEMV_RATES(X) X(1) X(2) X(4)` and
