@@ -22,7 +22,6 @@ from __future__ import annotations
 
 import importlib.util
 import json
-from pathlib import Path
 
 import pytest
 
@@ -32,7 +31,6 @@ from safetensors.torch import save_file  # noqa: E402
 
 from tessera.errors import GrammarError  # noqa: E402
 
-ROOT = Path(__file__).resolve().parents[1]
 exporter = importlib.import_module("tessera.export_serving")
 
 BODY = "model.layers."
@@ -43,6 +41,33 @@ FUSED = BODY + "0.self_attn.qkv_proj"
 
 #: One bf16 ULP at 1.0 -- the derived noise bound the join must accept.
 BF16_ULP = 2.0 ** -7
+
+
+@pytest.fixture(scope="module")
+def solve_once():
+    encode = importlib.import_module("tessera.encode")
+    solve_cpu = encode._viterbi_window_cpu
+    building = importlib.import_module("tessera.fixture_build").building
+    solutions = {}
+
+    def solve(tuples, wrows, table, window_bits, rate, cols, chunk):
+        args = (tuples, wrows, table, window_bits, rate, cols, chunk)
+        if building():
+            return solve_cpu(*args)
+        tensors = tuple(None if t is None else (t.shape, t.stride(), t.dtype, t.numpy().tobytes())
+                        for t in (tuples, wrows, table))
+        key = (tensors, window_bits, rate, cols, chunk)
+        if key not in solutions:
+            solutions[key] = solve_cpu(*args)
+        states, sse = solutions[key]
+        return states.clone(), sse
+
+    return solve
+
+
+@pytest.fixture(autouse=True)
+def reuse_identical_trellis(monkeypatch, solve_once):
+    monkeypatch.setattr(importlib.import_module("tessera.encode"), "_viterbi_window_cpu", solve_once)
 
 
 def _tensor(rows, cols, seed):
@@ -100,9 +125,8 @@ def test_the_twin_members_all_carry_the_joined_scale(tmp_path, monkeypatch):
     (with only a warning when they differ), so per-member donor values in the
     twin serve vLLM's reduction, not this export's join.  Every member carries
     the joined value instead."""
-    out = _run(tmp_path, monkeypatch, (4.0, 4.0 * (1.0 + 2.0 ** -8), 4.0),
-               "--stock-twin", str(tmp_path / "twin"))
-    del out
+    _run(tmp_path, monkeypatch, (4.0, 4.0 * (1.0 + 2.0 ** -8), 4.0),
+         "--stock-twin", str(tmp_path / "twin"))
     for name in (Q, K, V):
         key = name[: -len(".weight")] + ".input_global_scale"
         assert _read_scale(tmp_path / "twin" / "model.safetensors", key) == 4.0
