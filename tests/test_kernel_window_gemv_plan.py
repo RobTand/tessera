@@ -241,6 +241,27 @@ def test_legacy_reader_refuses_unit(monkeypatch, reader, rate, bits, has_state, 
         reader(unit)
 
 
+def test_legacy_unit_cache_invalidates_on_mutation():
+    rep = _repacked(1, 4, n_tiles=1)
+    unit = kg.WindowGemvUnit(
+        rep, torch.ones(1 << 14, dtype=BF16), torch.ones(rep.rows), 14, kg.Plan(),
+        family="e4m3", codes_of_state=torch.zeros(1 << 14, dtype=torch.uint8),
+    )
+    kg._op_args(unit)
+    unit.rep.rates = (3,)
+    with pytest.raises(GrammarError, match="column_rates"):
+        kg._op_args(unit)
+    unit.rep.rates = (4,)
+    kg._op_args(unit)
+    unit.window_bits = 12
+    with pytest.raises(GrammarError, match="window_bits"):
+        kg._op_args(unit)
+    unit.window_bits = 14
+    unit.initial_state = torch.ones(1, dtype=torch.int32)
+    with pytest.raises(GrammarError, match="start state"):
+        kg._op_args(unit)
+
+
 def test_items_for_honours_the_plan_cap(monkeypatch):
     """``items_for`` cuts at ``min(plan.cols_per_item, max_item_cols(mt))`` -- the
     path an M=8 launch takes to the 128-column plan."""

@@ -525,6 +525,16 @@ class Repacked:
         return self.words.numel() * 4
 
     @property
+    def distinct_rates(self) -> "frozenset[int]":
+        """Distinct column rates, cached per ``rates`` tuple identity."""
+        cached = getattr(self, "_distinct_rates_cache", None)
+        if cached is not None and cached[0] is self.rates:
+            return cached[1]
+        rs = frozenset(self.rates)
+        object.__setattr__(self, "_distinct_rates_cache", (self.rates, rs))
+        return rs
+
+    @property
     def layout(self) -> "tuple[tuple[str, object], ...]":
         """What an item table is a function of, and nothing else.
 
@@ -887,7 +897,7 @@ class WindowGemvUnit:
 
     @property
     def uniform(self) -> bool:
-        return len(set(self.rep.rates)) == 1
+        return len(self.rep.distinct_rates) == 1
 
     @staticmethod
     def items_key(mt: int) -> int:
@@ -899,7 +909,7 @@ class WindowGemvUnit:
     def serveable_keys(self) -> "tuple[int, ...]":
         """The item keys this unit can run: the 4-key table needs 8 rows per
         lane, which a rate-1 column does not have (``window_gemv`` refuses it)."""
-        return (1,) if 1 in self.rep.rates else (1, 4)
+        return (1,) if 1 in self.rep.distinct_rates else (1, 4)
 
     def items_for(self, mt: int) -> "tuple[torch.Tensor, int]":
         """``(items, max_cols)`` for an M tile, planned at preparation and kept."""
@@ -954,8 +964,13 @@ def _require_legacy_metadata(rates, window_bits, initial_state) -> None:
 
 
 def _require_legacy_unit(unit: WindowGemvUnit, reader: str) -> None:
+    distinct = unit.rep.distinct_rates
+    key = (unit.rep.word_layout, distinct, unit.window_bits, unit.initial_state is not None)
+    if getattr(unit, "_legacy_validated_key", None) == key:
+        return
     require_legacy_word_layout(unit.rep.word_layout, reader)
-    _require_legacy_metadata(unit.rep.rates, unit.window_bits, unit.initial_state)
+    _require_legacy_metadata(tuple(sorted(distinct)), unit.window_bits, unit.initial_state)
+    object.__setattr__(unit, "_legacy_validated_key", key)
 
 
 def lane_refusal_for_parsed(parsed) -> "str | None":
@@ -1195,7 +1210,7 @@ def _op_args(unit: WindowGemvUnit) -> tuple:
         unit.rep.words, items_1, items_4, unit.rep.perm, unit.table, unit.scale,
         int(unit.rep.tile_words), int(unit.rows), int(unit.window_bits), int(plan.rpl),
         int(plan.warps), int(plan.blocks), int(max_cols_1), int(max_cols_4),
-        1 in unit.rep.rates, unit.uniform,
+        1 in unit.rep.distinct_rates, unit.uniform,
     )
 
 
