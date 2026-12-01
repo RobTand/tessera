@@ -585,7 +585,11 @@ It uses the W4A8 fragment wire described above, including the incoming state of 
 The table holds BF16 words and each output row has a separate FP32 scale.
 With the same symbols, `resident_bytes` charges
 `128*T*P*(sum(R[e,g]) + E*G) + 4*E*(2*G+1) + 8*(E+1) + 2*Et*Pt*2**L + 4*E*P*N` bytes.
-Pass `tables=stack.tables` to share a prepared table allocation across stacks. Price subsequent uses with `Et=0`.
+Packing and pricing default to E × P physical tables. `physical_table_counts` finds the
+smallest shareable axes from BF16 words. Pass those counts as `table_experts` and
+`tables_per_expert` to both calls. Packing checks that every word on a shared axis matches.
+To reuse an existing bank across stacks, pass `tables=stack.tables` on the target device
+and price subsequent uses with `Et=0`.
 `prepared_bytes(*stacks)` counts each backing allocation once.
 
 Each lane loads eight consecutive BF16 activations from global memory.

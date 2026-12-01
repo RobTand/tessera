@@ -24,7 +24,9 @@ def rates(steps):
 def test_torch_free_price(rd):
     script = """
 import sys
-from tessera.rdna_regdirect_bf16 import resident_bytes
+from tessera.rdna_regdirect_bf16 import physical_table_counts, resident_bytes
+assert physical_table_counts([[b"a", b"b"], [b"a", b"b"]]) == (1, 2)
+assert physical_table_counts([[b"a", b"a"], [b"b", b"b"]]) == (2, 1)
 r = [8]*16 + [3]*16
 assert resident_bytes(65, r, experts=2, projection_group='gate_up', window_bits=14,
                       table_experts=0) == 128*2*2*(22+4) + 4*2*5 + 8*3 + 4*2*2*65
@@ -87,13 +89,17 @@ def test_window_stack_roundtrip(rd, window, shared):
     torch = pytest.importorskip("torch")
     n = 67
     tables = torch.arange(1 << window, dtype=torch.int32).to(torch.uint16)
+    tables[:4] = torch.tensor([0, 0x8000, 0x7fc1, 0x7fc2], dtype=torch.uint16)
     steps = (8, 1, 7, 3, 6, 4, 2, 5)
     experts, want = [], []
     for e in range(2):
-        pair = [make_unit(steps[e:]+steps[:e], n, window, e*2+p, tables if shared else None) for p in range(2)]
+        pair = [make_unit(steps[e:]+steps[:e], n, window, e*2+p, tables.clone() if shared else None) for p in range(2)]
         experts.append(tuple(unit for unit, _ in pair))
         want.append(torch.stack([w for _, w in pair]))
-    weight = rd.repack_bf16_stack(experts)
+    if shared:
+        assert len({u.table.data_ptr() for pair in experts for u in pair}) == 4
+    axes = dict(table_experts=1, tables_per_expert=1) if shared else {}
+    weight = rd.repack_bf16_stack(experts, **axes)
     assert torch.equal(rd.dump(weight).view(torch.int16), torch.stack(want).view(torch.int16))
     et = pt = 1 if shared else 2
     assert weight.tables.shape == (et, pt, 1 << window)
@@ -102,11 +108,42 @@ def test_window_stack_roundtrip(rd, window, shared):
                         window_bits=window, table_experts=et, tables_per_expert=pt)
     if shared:
         unit = experts[0][0]
-        other = rd.repack_bf16_unit(replace(unit, table=unit.table.clone()), tables=weight.tables)
+        other = rd.repack_bf16_unit(replace(unit, table=unit.table.clone()), tables=weight.tables, table_experts=0)
         assert other.tables.data_ptr() == weight.tables.data_ptr()
         assert rd.prepared_bytes(weight, other) - rd.prepared_bytes(weight) == rd.resident_bytes(
             n, schedules[0], projection_group="down", window_bits=window, table_experts=0)
     assert torch.equal(weight.scales, torch.stack([torch.stack([u.scale for u in pair]) for pair in experts]))
+
+
+def test_default_table_storage_and_explicit_sharing(rd):
+    torch = pytest.importorskip("torch")
+    a, _ = make_unit((4,), 2, 10, 0)
+    stack = [(a, a), (a, a)]
+    args = dict(projection_group="gate_up", window_bits=10, experts=2)
+    full = rd.repack_bf16_stack(stack)
+    assert full.tables.shape[:2] == (2, 2)
+    assert rd.prepared_bytes(full) == rd.resident_bytes(a.rows, a.rep.rates, **args)
+    single = rd.repack_bf16_unit(a)
+    other = rd.repack_bf16_unit(a)
+    price = rd.resident_bytes(a.rows, a.rep.rates, projection_group="down", window_bits=10)
+    assert rd.prepared_bytes(single, other) == 2 * price
+    # Only the sign of one zero differs between the two tables.
+    a.table[0] = 0.
+    b = replace(a, table=a.table.clone())
+    b.table[0] = -0.
+    for pairs, axes in (([(a, b), (a, b)], (1, 2)), ([(a, a), (b, b)], (2, 1))):
+        assert rd.physical_table_counts([[u.table for u in pair] for pair in pairs]) == axes
+        counts = dict(table_experts=axes[0], tables_per_expert=axes[1])
+        prepared = rd.repack_bf16_stack(pairs, **counts)
+        assert tuple(prepared.tables.shape[:2]) == axes
+        assert rd.prepared_bytes(prepared) == rd.resident_bytes(a.rows, a.rep.rates, **args, **counts)
+        field = "table_experts" if axes[0] == 2 else "tables_per_expert"
+        with pytest.raises(GrammarError, match=field):
+            rd.repack_bf16_stack(pairs, **{field: 1})
+        with pytest.raises(GrammarError, match=field):
+            rd.repack_bf16_stack(pairs, tables=prepared.tables, **{field: 1})
+    with pytest.raises(GrammarError, match="table_experts=0"):
+        rd.repack_bf16_stack(stack, table_experts=0)
 
 
 def test_preparation_refusals(rd):
@@ -292,6 +329,12 @@ def test_live_dense_and_split_k(rd):
     source = WindowGemvUnit(repack_window_body(parsed.body_bits, parsed.rates), streamed.table,
                             scales, parsed.window_bits, Plan(), family="value")
     prepared = rd.repack_bf16_unit(source, device="cuda")
+    price = dict(projection_group="down", window_bits=source.window_bits)
+    charge = rd.resident_bytes(source.rows, source.rep.rates, **price)
+    assert rd.prepared_bytes(prepared) == charge
+    borrowed = rd.repack_bf16_unit(source, device="cuda", tables=prepared.tables, table_experts=0)
+    assert rd.prepared_bytes(prepared, borrowed) == charge + rd.resident_bytes(
+        source.rows, source.rep.rates, table_experts=0, **price)
     assert torch.equal(rd.dump(prepared)[0, 0].cpu(), tile)
     eye = torch.eye(32, device="cuda", dtype=torch.bfloat16)
     got = rd.dense(eye, prepared).cpu()

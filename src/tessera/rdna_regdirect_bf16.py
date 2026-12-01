@@ -47,12 +47,39 @@ def _rates(rates):
     return [r[::16] for r in rows]
 
 
+def _same_words(a, b):
+    if isinstance(a, bytes) and isinstance(b, bytes):
+        return a == b
+    import torch
+    return torch.equal(a.view(torch.int16), b.to(a.device).view(torch.int16))
+
+
+def physical_table_counts(tables):
+    """Smallest (Et, Pt) for a rectangle of BF16 tables given as byte strings or tensors."""
+    if not tables or len(tables[0]) not in (1, 2) or any(len(row) != len(tables[0]) for row in tables):
+        raise GrammarError("provide one table or a gate/up table pair per expert")
+    first = tables[0]
+    et = 1 if all(_same_words(t, ref) for row in tables[1:] for t, ref in zip(row, first)) else len(tables)
+    pt = 1 if all(_same_words(t, row[0]) for row in tables[:et] for t in row[1:]) else len(first)
+    return et, pt
+
+
+def _table_axes(e, p, table_experts, tables_per_expert):
+    et = e if table_experts is None else _count(table_experts, "table_experts")
+    pt = p if tables_per_expert is None else _count(tables_per_expert, "tables_per_expert")
+    if et not in (0, 1, e):
+        raise GrammarError("table_experts must be 0, 1 or the expert count")
+    if pt not in (1, p):
+        raise GrammarError("tables_per_expert must be 1 or the projection count")
+    return et, pt
+
+
 def resident_bytes(rows, rates, *, projection_group, window_bits, experts=None,
                    table_experts=None, tables_per_expert=None):
     """Price the five fragment planes, physical BF16 tables and FP32 row scales.
 
     Use table_experts=0 when another projection stack already owns the tables.
-    A single schedule can describe all experts.
+    Omitted counts price E by P physical tables. A single schedule can describe all experts.
     """
     groups = _rates(rates)
     n = _count(rows, "rows")
@@ -60,10 +87,9 @@ def resident_bytes(rows, rates, *, projection_group, window_bits, experts=None,
     p = {"gate_up": 2, "down": 1}.get(projection_group)
     if p is None:
         raise GrammarError("projection_group must be gate_up or down")
-    et = e if table_experts is None else _count(table_experts, "table_experts")
-    pt = p if tables_per_expert is None else _count(tables_per_expert, "tables_per_expert")
-    if n <= 0 or e <= 0 or len(groups) not in (1, e) or et not in (0, 1, e) or pt not in (1, p):
-        raise GrammarError("invalid rows, expert schedules or physical table counts")
+    if n <= 0 or e <= 0 or len(groups) not in (1, e):
+        raise GrammarError("invalid rows or expert schedules")
+    et, pt = _table_axes(e, p, table_experts, tables_per_expert)
     tiles, g = (n + 63) // 64, len(groups[0])
     total = sum(map(sum, groups)) * (e // len(groups))
     return (128*tiles*p*(total + e*g) + 4*e*(2*g+1) + 8*(e+1)
@@ -90,39 +116,41 @@ def prepared_bytes(*stacks):
     return resident_storage_bytes(entry for stack in stacks for entry in stack.named_tensors())
 
 
-def _pack_tables(experts, device, shared):
+def _pack_tables(experts, device, shared, table_experts, tables_per_expert):
     import torch
 
-    def key(table):
-        return table.device, table.data_ptr()
-
     tables = [[u.table.view(torch.bfloat16) for u in pair] for pair in experts]
+    e, p = len(tables), len(tables[0])
+    et, pt = _table_axes(e, p, table_experts, tables_per_expert)
     if shared is not None:
-        e, p, size = len(tables), len(tables[0]), tables[0][0].numel()
+        size = tables[0][0].numel()
         if (shared.device != device or shared.ndim != 3 or shared.shape[0] not in (1, e)
                 or shared.shape[1] not in (1, p) or shared.shape[2] != size or not shared.is_contiguous()
                 or shared.dtype != torch.bfloat16 or shared.nbytes != shared.untyped_storage().nbytes()):
-            raise GrammarError("shared tables require full contiguous BF16 storage [1 or E, 1 or P, 2**L] on the target")
+            raise GrammarError("shared tables require full contiguous BF16 storage [1 or E, 1 or P, 2**L] on the target device")
+        if table_experts is not None and et not in (0, shared.shape[0]):
+            raise GrammarError("table_experts disagrees with the shared bank")
+        if tables_per_expert is not None and pt != shared.shape[1]:
+            raise GrammarError("tables_per_expert disagrees with the shared bank")
         for i, pair in enumerate(tables):
             for j, source in enumerate(pair):
                 target = shared[i % shared.shape[0], j % shared.shape[1]]
-                if not torch.equal(target.view(torch.int16), source.to(device).view(torch.int16)):
+                if not _same_words(target, source):
                     raise GrammarError("shared table words differ from the source unit")
         return shared
-    if all(all(key(t) == key(ref) for t, ref in zip(pair, tables[0])) for pair in tables):
-        tables = tables[:1]
-    if all(all(key(t) == key(pair[0]) for t in pair) for pair in tables):
-        tables = [pair[:1] for pair in tables]
-    if len(tables) == len(tables[0]) == 1:
-        t = tables[0][0].to(device)
-        if t.untyped_storage().nbytes() != t.nbytes:
-            t = t.clone()
-        return t.view(1, 1, -1)
-    return torch.stack([t.to(device) for pair in tables for t in pair]).view(len(tables), len(tables[0]), -1)
+    if et == 0:
+        raise GrammarError("table_experts=0 requires a shared bank on the target device")
+    if (et, pt) != (e, p):
+        min_et, min_pt = physical_table_counts(tables)
+        if et < min_et:
+            raise GrammarError("table_experts=1 requires identical table words across experts")
+        if pt < min_pt:
+            raise GrammarError("tables_per_expert=1 requires identical table words across projections")
+    return torch.stack([t.to(device) for pair in tables[:et] for t in pair[:pt]]).view(et, pt, -1)
 
 
-def repack_bf16_stack(experts, *, device=None, tables=None):
-    """Pack down units or (gate, up) pairs. Pass a prepared stack's tables to share its allocation."""
+def repack_bf16_stack(experts, *, device=None, tables=None, table_experts=None, tables_per_expert=None):
+    """Pack E by P tables by default. Explicit shared axes require identical BF16 words."""
     import torch
     from .kernel_window_gemv import unpack_tile_words
     from .rdna_fragment_wire import repack_codes
@@ -161,11 +189,12 @@ def repack_bf16_stack(experts, *, device=None, tables=None):
     wire = repack_codes(codes, schedules, projection_group="down" if len(pairs[0]) == 1 else "gate_up",
                         window_bits=window, start_state=starts)
     scales = torch.stack([u.scale.to(device) for pair in pairs for u in pair]).view(len(pairs), -1, n)
-    return BF16Stack(wire.to(device), _pack_tables(pairs, scales.device, tables), scales)
+    return BF16Stack(wire.to(device), _pack_tables(pairs, scales.device, tables, table_experts, tables_per_expert), scales)
 
 
-def repack_bf16_unit(unit, *, device=None, tables=None):
-    return repack_bf16_stack([unit], device=device, tables=tables)
+def repack_bf16_unit(unit, *, device=None, tables=None, table_experts=None, tables_per_expert=None):
+    return repack_bf16_stack([unit], device=device, tables=tables,
+                             table_experts=table_experts, tables_per_expert=tables_per_expert)
 
 
 def _extension(x):
