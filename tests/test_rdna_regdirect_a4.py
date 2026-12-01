@@ -223,7 +223,9 @@ def test_gfx1201_split_k(rd):
                       dtype=torch.uint8)
     scales = torch.full((65, len(steps)), 0x38, device="cuda", dtype=torch.uint8)
     ref = (e2m1(torch.stack((a & 15, a >> 4), -1).flatten(1)) @ e2m1(w).T * u.global_scale).bfloat16()
-    one = rd.dense(wire, a.cuda(), scales)
+    ids = torch.zeros((65, 1), dtype=torch.int32, device="cuda")
+    routes = rd.route(ids, torch.ones_like(ids, dtype=torch.float32), 1)
+    one = rd.routed_down(wire, a.cuda(), scales, routes)
     assert torch.equal(one.cpu(), ref)
     for m in (1, 16, 17, 32):
         assert torch.equal(rd.dense(wire, a[:m].cuda(), scales[:m]), one[:m])

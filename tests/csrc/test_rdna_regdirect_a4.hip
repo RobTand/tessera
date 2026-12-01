@@ -13,12 +13,17 @@ int main() {
         };
         for (int m : {0, 1, 16, 17, 32, 33, 64, 65}) for (int p : {1, 2}) {
             auto s = plan(66, m, p);
-            assert(s.mt == (m <= 16 ? 1 : (p == 2 || m <= 32 ? 2 : 4)));
-            assert(s.splits == (m > 0 && m <= 32 ? 8 : 1));
+            assert(s.mt == (m <= 16 ? 1 : 2));
+            assert(s.splits == (m > 0 ? 8 : 1));
             assert(s.blocks * s.splits <= unsigned(budget));
         }
         for (int split : {1, 2, 4, 8}) assert(plan(64 * budget / split, 1, 1).splits == split);
         assert(plan(66, 16, 1, 31).splits == 1);
+        assert(plan(64 * budget, 128, 1).mt == 4);
+        for (int m : {64, 128}) {
+            auto dense = plan(4096, m, 1);
+            assert(dense.blocks * dense.splits >= unsigned(budget));
+        }
         for (int bm : {16, 32}) {
             auto s = plan(66, 257, 1, 35, bm);
             assert(s.splits == 1 && s.mt * 16 == bm);

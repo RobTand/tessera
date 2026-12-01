@@ -608,8 +608,9 @@ single-table or four two-table workgroups per 128 KiB WGP. The scale LUT
 stays in wave registers. A persistent block replaces its LDS contents only
 when the physical table changes. Dense down reuses weights for 16, 32 or
 64 activation rows. Gate/up and routed down use 16 or 32. Routed calls use
-the prefix for their tile height. For M <= 32 with at least 32 groups, dense
-calls can split K into two, four or eight slices to fill the WGP budget.
+the prefix for their tile height. Dense down uses 32 rows when the 64-row
+grid would leave capacity idle. With at least 32 K groups, dense calls can
+split K into two, four or eight slices to fill the WGP budget.
 The reduction sums FP32 partials in slice order before the epilogue. A change
 in batch size or a switch to routed execution can change FP32 summation order.
 
