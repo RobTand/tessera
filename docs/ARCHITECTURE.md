@@ -10113,8 +10113,9 @@ row needs a different layout.
 
 `tests/test_packaging.py` checks that each package-data glob matches a file
 and that the globs cover every runtime data file in the tree.
-`tools/check_wheel.py` installs the wheel into an empty directory and checks
-the plugin entry point, runtime contract and published native extension sources.
+`tools/check_wheel.py` checks that the wheel contains each file the globs select.
+It then installs the wheel into an empty directory and checks the plugin entry
+point, runtime contract and published native extension sources.
 
 **What the wheel deliberately does not ship.** `src/tessera/_dev/` is the
 repository's own tooling -- the merge-suite deadline helper
