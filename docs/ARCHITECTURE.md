@@ -7238,6 +7238,11 @@ build box at the time carried a rate outside the set, so no artifact we held
 could exercise the lane at all; those checkpoints are box-local and are not
 in this repository.
 
+The legacy GEMV and both debug decoders check the prepared unit before they
+pass tensors to the extension. They require legacy word order and apply the
+published column-rate, window-width and start-state rules. The native GEMV
+also traps if an item has no kernel for its rate and rows per lane.
+
 **The set has one home, and it is the kernel** (issue #145).
 `csrc/window_gemv.cu` declares `TESSERA_GEMV_RATES(X) X(1) X(2) X(4)` and
 `TESSERA_GEMV_WINDOW_BITS 14`; every rate dispatch in the file is *generated*
@@ -7361,7 +7366,7 @@ alone, so a same-shape donor at another rate (rate 4 where the recipient is
 rate 2: `word0` strides 64 words per column against 32) installed
 descriptors addressing words the recipient does not own, and the kernel read
 past its body. `Repacked.layout` now names exactly what `plan_items` reads --
-`tiles`, `columns`, `runs`, `device` -- and `with_plan` reuses a donor's
+`tiles`, `columns`, `runs`, `word_layout`, `device` -- and `with_plan` reuses a donor's
 tables only under an equal layout, refusing a mismatch by the component that
 differs (`GrammarError`, before any launch). The codes, the column
 permutation (items address permuted columns; `perm` is applied to `x`) and

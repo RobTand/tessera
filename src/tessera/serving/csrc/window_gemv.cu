@@ -297,32 +297,31 @@ __device__ __forceinline__ void run_item(
     }
 }
 
-// Rate R at RPL rows per lane, where that chunk exists.  The one declared pair
-// that does not -- RPL = 8 at R = 1, an 8-bit chunk -- is DISCARDED rather than
-// instantiated, so the switch below expands the roster unconditionally while
-// an 8-row launch simply has no rate-1 lane.  The host refuses that pair by
-// the RESOLVED rpl before launching (``_gemv_concrete`` in
-// ``kernel_window_gemv.py``; issue #240 -- ``serveable_keys`` alone left the
-// M<=2 path open to a Plan(rpl=8)).  A declared rate with no 16-row lane is a
-// compile error here, not a kernel that quietly accumulates nothing.
-template <int L, int RPL, int R, int MT, typename TBL, bool ABL_GATHER, bool ABL_LOAD, bool ABL_FMA>
-__device__ __forceinline__ void run_item_if_lane(
-    const Params& p, const Item& it, const TBL* __restrict__ tbl,
-    float* __restrict__ red, const float* __restrict__ xs,
+template <int L, int RPL, int MT, typename TBL, bool ABL_GATHER, bool ABL_LOAD, bool ABL_FMA>
+__device__ __forceinline__ void dispatch_item(
+    const Params& p, const Item& it, const TBL* tbl, float* red, const float* xs,
     int warp, int nwarps, int lane)
 {
-    if constexpr (chunk_width_supported(RPL * R))
-        run_item<L, RPL, R, MT, TBL, ABL_GATHER, ABL_LOAD, ABL_FMA>(
-            p, it, tbl, red, xs, warp, nwarps, lane);
-    else {
-        static_assert(chunk_width_supported(16 * R),
-                      "a declared rate must have a 16-row lane");
-    }
-}
-
 #define TESSERA_GEMV_RUN_CASE(R)                                                   \
-    case R: run_item_if_lane<L, RPL, R, MT, TBL, ABL_GATHER, ABL_LOAD, ABL_FMA>(   \
-                p, it, tbl, red, xs, warp, nwarps, lane); break;
+    case R:                                                                        \
+        static_assert(chunk_width_supported(16 * R), "rate needs a 16-row lane");  \
+        if constexpr (chunk_width_supported(RPL * R)) {                            \
+            run_item<L, RPL, R, MT, TBL, ABL_GATHER, ABL_LOAD, ABL_FMA>(           \
+                p, it, tbl, red, xs, warp, nwarps, lane);                          \
+            return;                                                                \
+        }                                                                          \
+        break;
+    switch (it.rate) {
+        TESSERA_GEMV_RATES(TESSERA_GEMV_RUN_CASE)
+    }
+#undef TESSERA_GEMV_RUN_CASE
+    // The item table lives on the device. Reject any rate with no lane for this RPL.
+#if defined(__HIP_PLATFORM_AMD__)
+    __builtin_trap();
+#else
+    __trap();
+#endif
+}
 
 template <int L, int RPL, int MT, typename TBL, bool ABL_GATHER, bool ABL_LOAD, bool ABL_FMA>
 __global__ void __launch_bounds__(512, (MT >= 8) ? 1 : 2) window_gemv_kernel(Params p)
@@ -392,11 +391,8 @@ __global__ void __launch_bounds__(512, (MT >= 8) ? 1 : 2) window_gemv_kernel(Par
         float xr[X_PREFETCH];
         if (has_next) { nit = p.items[next_idx]; fetch_x(nit, xr); }
 
-        // A rate outside the roster reaches no case and accumulates nothing;
-        // ``repack_window_body`` refuses one before an item is ever built.
-        switch (it.rate) {
-            TESSERA_GEMV_RATES(TESSERA_GEMV_RUN_CASE)
-        }
+        dispatch_item<L, RPL, MT, TBL, ABL_GATHER, ABL_LOAD, ABL_FMA>(
+            p, it, tbl, red, xs, warp, nwarps, lane);
         __syncthreads();   // every warp's partials are in red
         // One coalesced atomicAdd per (m, row) with the row scale folded in;
         // the slot is re-zeroed by the thread that read it.
@@ -416,7 +412,6 @@ __global__ void __launch_bounds__(512, (MT >= 8) ? 1 : 2) window_gemv_kernel(Par
         __syncthreads();   // red is zero and xs is staged before the next item
     }
 }
-#undef TESSERA_GEMV_RUN_CASE
 
 // Decode: every (row, col) -> the L-bit state -> ``of_state[state]``: the
 // table's grid code (u8, the E4M3 family) or its raw bf16 value (u16, the

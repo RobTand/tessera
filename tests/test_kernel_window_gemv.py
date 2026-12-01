@@ -832,12 +832,8 @@ def test_the_out_instrument_accumulates_into_the_callers_buffer():
 
 @cuda
 def test_an_eight_row_plan_refuses_rate_one_at_small_m():
-    """Plan(rpl=8) at M=1/2 reaches ``run_item_if_lane<RPL=8, R=1>``, which is
-    compiled out: pre-#240 the launch silently accumulated nothing from every
-    rate-1 column (a uniform rate-1 unit returned all zeros).  The resolved
-    rpl must refuse the pair by name instead -- on the explicit ``with_plan``
-    route and on ``default_plan(M=4)``'s rpl=8 alike -- while the same unit
-    still serves M<=2 on its 16-row plan."""
+    """Refuse a rate-1 column by name when the plan selects eight rows per lane.
+    The same unit can run on its 16-row plan at M=1 and M=2."""
     kg = _kg()
     rows, cols = 512, 48
     rates = tuple((1, 4)[c % 2] for c in range(cols))
