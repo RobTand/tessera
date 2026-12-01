@@ -2120,6 +2120,7 @@ ts_py_library(
         "test_rate_menu.py",
         "test_rdna_quant_contract.py",
         "test_rdna_regdirect.py",
+        "test_rdna_wmma_arith.py",
         "test_recipe_table.py",
         "test_refit_trailing.py",
         "test_refit_trailing_bytes.py",
@@ -9967,6 +9968,7 @@ ts_py_library(
         "test_rate_menu.py",
         "test_rdna_quant_contract.py",
         "test_rdna_regdirect.py",
+        "test_rdna_wmma_arith.py",
         "test_recipe_table.py",
         "test_refit_trailing.py",
         "test_refit_trailing_bytes.py",
@@ -16047,6 +16049,35 @@ ts_py_library(
         "//src/tessera:rdna_fragment_wire",
         "//src/tessera:rdna_regdirect",
         "//src/tessera:wire",
+    ],
+)
+
+ts_py_test(
+    name = "test_rdna_wmma_arith",
+    path = "tests/test_rdna_wmma_arith.py",
+    library = ":test_rdna_wmma_arith_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_rdna_wmma_arith.bytes",
+    path = "tests/test_rdna_wmma_arith.py",
+    library = ":test_rdna_wmma_arith_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_rdna_wmma_arith_lib",
+    srcs = [
+        "test_rdna_wmma_arith.py",
     ],
 )
 

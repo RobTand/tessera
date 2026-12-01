@@ -161,3 +161,68 @@ def test_python_quantizers_on_rdna_device():
         with pytest.raises(RuntimeError, match="divisible by 16"):
             e2m1_group16_ue4m3_static(x.new_empty(0, 17), 1.)
         torch.cuda.synchronize()
+
+
+def test_vector_quantizers_match_all_bf16_encodings_and_row_edges():
+    torch = pytest.importorskip("torch")
+    if not torch.version.hip or not torch.cuda.is_available():
+        pytest.skip("requires a ROCm wave32 device")
+    from tessera.rdna_quant import SUPPORTED_RDNA_ARCHS, e2m1_group16_ue4m3_static, fp8_per_token_dynamic
+
+    if torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] not in SUPPORTED_RDNA_ARCHS:
+        pytest.skip("requires gfx1151 or gfx1201")
+
+    def compare(cpu, x, scalar):
+        q, s = fp8_per_token_dynamic(x)
+        # The offset input takes the original scalar reduction order. Compare NaN payloads and signs, too.
+        oq, oscale = fp8_per_token_dynamic(scalar)
+        assert torch.equal(s.view(torch.int32), oscale.view(torch.int32))
+        assert torch.equal(q.view(torch.uint8), oq.view(torch.uint8))
+        a = cpu.float()
+        scale = (a.double().abs().amax(dim=1, keepdim=True) / 448).float().clamp_min(1 / (448 * 512))
+        torch.testing.assert_close(s.cpu(), scale, rtol=0, atol=0, equal_nan=True)
+        norm = (a.double() / scale.double()).float()
+        expected = norm.clamp(-448, 448).to(torch.float8_e4m3fn).view(torch.uint8)
+        actual = q.view(torch.uint8).cpu()
+        assert torch.equal(actual[~norm.isnan()], expected[~norm.isnan()])
+        assert torch.all((actual[norm.isnan()] & 127) == 127)
+        if x.shape[1] % 16:
+            return
+        g = 1.75
+        groups = a.reshape(*a.shape[:1], -1, 16)
+        level = (groups.abs().amax(-1).double() / 6).float().mul(g).nan_to_num(nan=0.).clamp(0, 448)
+        sb = level.to(torch.float8_e4m3fn)
+        step = (sb.float().double() / g).float().unsqueeze(-1)
+        magnitude = (groups.double() / step.double()).float().abs()
+        midpoints = (.25, .75, 1.25, 1.75, 2.5, 3.5, 5.)
+        n = sum((magnitude.ge(mid) if i % 2 else magnitude.gt(mid)).byte() for i, mid in enumerate(midpoints))
+        n = torch.where(step == 0, 0, n) | (groups.signbit().byte() << 3)
+        want = (n[..., ::2] | (n[..., 1::2] << 4)).reshape(a.shape[0], -1)
+        for source in (x, scalar):
+            packed, scales = e2m1_group16_ue4m3_static(source, g)
+            assert torch.equal(sb.view(torch.uint8), scales.cpu())
+            assert torch.equal(want, packed.cpu())
+
+    def on_device(cpu):
+        x = cpu.cuda()
+        backing = x.new_empty(x.numel() + 2)
+        offset = backing.view(1, -1)[:, 1:-1].view_as(x)
+        assert offset.is_contiguous() and offset.data_ptr() % 16 == 2
+        compare(cpu, x, offset.copy_(x))
+
+    bits = torch.arange(65536, dtype=torch.int32).to(torch.uint16).view(torch.bfloat16)
+    on_device(bits.view(-1, 16))
+    gen = torch.Generator().manual_seed(1873)
+    for k in (7, 29, 53, 1008, 2049, 4096, 8192, 16384):
+        for dtype in (torch.bfloat16, torch.float16):
+            on_device(torch.randn((5, k), generator=gen).to(dtype))
+    # Place distinct NaNs in competing scalar lanes, waves, and vector loads.
+    for k in (4096, 8192, 16384):
+        competing = torch.zeros(3, k, dtype=torch.int16)
+        for i, col in enumerate((9, 16, 32, 64, 128, 160, 256, 2048)):
+            competing[:, col] = 0x7f81 + i
+        on_device(competing.view(torch.bfloat16))
+    gapped = torch.empty(3, 34, device="cuda", dtype=torch.bfloat16)[:, 1:-1]
+    for fn, args in [(fp8_per_token_dynamic, ()), (e2m1_group16_ue4m3_static, (1.,))]:
+        with pytest.raises(RuntimeError, match="contiguous"):
+            fn(gapped, *args)
