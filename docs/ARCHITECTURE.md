@@ -670,6 +670,13 @@ bytes on CPU and in the GPU diagnostic. Before a grouped TCQ launch shares its
 first label lookup, preparation compares every other actual current table
 by shape, dtype and bytes. Unequal tables refuse in both development and
 certified modes; generator names and profile identity are not the criterion.
+Both A4 readers probe native FP4 MMA on the target CUDA device.
+They cache the result by device index, compute capability, Triton build name and version.
+The uniform span-two reader includes every point bit in the tile index limit.
+Grouped span-two dispatch requires one output row per token identifier.
+The grouped wire reader requires contiguous expert offsets and route identifiers.
+The grouped kernels compute each stacked expert base with a 64-bit product.
+Dense and grouped A4 kernels use 64-bit row offsets for activation codes, activation scales and output.
 The quality helper takes `--quality-structure` and
 records each actual served recipe and encoder byte count independently.
 This reader admits served fourteen-bit WINDOW and research twelve-bit WINDOW.
