@@ -281,6 +281,20 @@ def test_route_rejects_bad_expert_id(bad):
         rd.route(torch.tensor([[7, bad]]), torch.ones(1, 2), 8)
 
 
+@pytest.mark.parametrize("field", ["x", "a_scale", "w_scale", "routed", "shared"])
+def test_dtype_refusal_precedes_jit(monkeypatch, field):
+    from tessera import rdna_regdirect as rd
+    monkeypatch.setattr(rd, "_extension", lambda _: pytest.fail("JIT before dtype validation"))
+    with pytest.raises(GrammarError, match=field):
+        if field in ("routed", "shared"):
+            rd.token_sum(torch.ones(1, 1, dtype=torch.float32 if field == "routed" else torch.bfloat16), 1,
+                         shared=torch.ones(1, 1) if field == "shared" else None)
+        else:
+            rd.forward(None, None, torch.ones(1, dtype=torch.int32 if field == "w_scale" else torch.float32),
+                       torch.ones(1, 16, dtype=torch.float32 if field == "x" else torch.uint8),
+                       torch.ones(1, dtype=torch.int32 if field == "a_scale" else torch.float32))
+
+
 @pytest.mark.skipif(not torch.version.hip or not torch.cuda.is_available(), reason="requires a ROCm device")
 def test_wheel_entry_points_on_rdna():
     from tessera import rdna_regdirect as rd

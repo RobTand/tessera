@@ -116,10 +116,13 @@ def forward(wire, tables, w_scale, x, a_scale, *, routing=None, a_row_mode=None,
     from .native_window_moe import checked_swiglu_limit
 
     limit = checked_swiglu_limit(None if limit == inf else limit)
-    ext = _extension(x)
-    p = wire.seeds.shape[2]
     if x.ndim != 2 or x.dtype not in (torch.uint8, torch.float8_e4m3fn):
-        raise GrammarError("RDNA W4A8 requires E4M3FN [rows, K] activations or their uint8 bytes")
+        raise GrammarError("RDNA x needs E4M3FN [rows, K] activations or their uint8 bytes")
+    for name, scale in (("a_scale", a_scale), ("w_scale", w_scale)):
+        if scale.dtype != torch.float32:
+            raise GrammarError(f"RDNA {name} needs float32")
+    weights = _weights(wire, tables)
+    p = wire.seeds.shape[2]
     bm = 16
     if routing is None:
         routes, top, route_index = x.shape[0], 1, []
@@ -136,17 +139,24 @@ def forward(wire, tables, w_scale, x, a_scale, *, routing=None, a_row_mode=None,
         if routing is None or p != 1:
             raise GrammarError("route weights require routed down")
         route_index.append(routing.rw_sorted)
+    ext = _extension(x)
     out = torch.empty((routes, wire.rows), device=x.device, dtype=torch.bfloat16)
-    ext.run(_weights(wire, tables), (x.view(torch.uint8), a_scale, w_scale), route_index, out,
+    ext.run(weights, (x.view(torch.uint8), a_scale, w_scale), route_index, out,
             wire.rows, wire.window_bits, top, a_row_mode, inf if limit is None else limit, bm)
     return out
 
 
 def token_sum(routed, top_k, *, shared=None):
     """Sum flat BF16 routes in top-k order. Round the routed sum before a shared BF16 add."""
-    ext = _extension(routed)
+    import torch
+
     if routed.ndim != 2 or top_k < 1 or routed.shape[0] % top_k:
         raise GrammarError("routed needs [tokens * top_k, width] and a positive top_k")
+    if routed.dtype != torch.bfloat16:
+        raise GrammarError("RDNA routed needs bfloat16")
+    if shared is not None and shared.dtype != torch.bfloat16:
+        raise GrammarError("RDNA shared needs bfloat16")
+    ext = _extension(routed)
     out = routed.new_empty((routed.shape[0] // top_k, routed.shape[1]))
     ext.reduce(routed, () if shared is None else (shared,), out, top_k)
     return out
