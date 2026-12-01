@@ -10,6 +10,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("arch", choices=("gfx1151", "gfx1201"))
     parser.add_argument("--compile-only", action="store_true")
+    parser.add_argument("--save-isa", type=Path, help="write the assembly used for the checks")
     args = parser.parse_args()
     here = Path(__file__).resolve().parent
     common = ["hipcc", f"--offload-arch={args.arch}", "-std=c++17", "-O2", "-fno-fast-math", "-ffp-contract=off",
@@ -18,6 +19,8 @@ def main():
         asm = Path(tmp) / "kernel.s"
         subprocess.run([*common, "--offload-device-only", "-S", "-Wno-unused-command-line-argument", "-o", asm], check=True)
         text = asm.read_text()
+        if args.save_isa:
+            args.save_isa.write_text(text)
         opcode = "v_wmma_f32_16x16x16_" + ("f16" if args.arch == "gfx1151" else "fp8_fp8")
         spills = {}
         for record in re.split(r"(?m)^  - ", text.split(".amdgpu_metadata", 1)[1]):
@@ -25,11 +28,23 @@ def main():
             if name:
                 spills[name[1]] = tuple(int(re.search(rf"(?m)^    \.{reg}_spill_count:\s+(\d+)", record)[1])
                                         for reg in ("sgpr", "vgpr"))
-        for name, metadata in re.findall(r"\.amdhsa_kernel (\w+)\n(.*?)\.end_amdhsa_kernel", text, re.S):
+        reducers = set()
+        for match in re.finditer(r"\.amdhsa_kernel (\w+)\n(.*?)\.end_amdhsa_kernel", text, re.S):
+            name, metadata = match.groups()
             private = int(re.search(r"\.amdhsa_private_segment_fixed_size (\d+)", metadata)[1])
             sgprs, vgprs = spills[name]
             if private or sgprs or vgprs:
                 raise ValueError(f"{name} uses {private} private bytes and spills {sgprs} SGPRs and {vgprs} VGPRs")
+            reducer = re.search(r"reduce_splitsILi([12])ELi([14])E", name)
+            if reducer:
+                p, width = map(int, reducer.groups())
+                reducers.add((p, width))
+                body = text[text.rindex(name + ":", 0, match.start()):match.start()]
+                if width == 4 and not (re.search(r"(?:global|flat)_load_(?:b128|dwordx4)\b", body)
+                                       and re.search(r"(?:global|flat)_store_(?:b64|dwordx2)\b", body)):
+                    raise ValueError(f"{name} lacks a four-column partial load or BF16 store")
+        if reducers != {(p, width) for p in (1, 2) for width in (1, 4)}:
+            raise ValueError(f"missing split reduction widths: found {sorted(reducers)}")
         variants = set()
         print("arch,L,projections,tables,M_tiles,dump,LDS_bytes,VGPRs_used,next_free_VGPR,private_bytes,SGPR_spills,VGPR_spills", flush=True)
         for match in re.finditer(r"\.amdhsa_kernel (\w*regdirect6kernelILi(\d+)ELi(\d+)ELi(\d+)ELi(\d+)ELb([01])\w*)\n"
@@ -41,6 +56,8 @@ def main():
             body = text[text.rindex(name + ":", 0, match.start()):match.start()]
             if lds != (int(tables) << int(window)) or (dump == "0" and opcode not in body):
                 raise ValueError(f"{name} has incorrect LDS or WMMA instruction")
+            if not re.search(r"ds_(?:store|write)_b128\b|global_load_lds_b128\b", body):
+                raise ValueError(f"{name} lacks a 16-byte LDS table copy")
             variant = tuple(map(int, (window, projections, tables, mt, dump)))
             variants.add(variant)
             print(args.arch, *variant, lds, vgprs, next_free, private, *spills[name], sep=",", flush=True)

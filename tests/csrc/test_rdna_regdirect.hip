@@ -3,6 +3,7 @@
 #ifndef __HIPCC__
 #include <cassert>
 #include <initializer_list>
+#include <vector>
 
 int main() {
     using tessera::rdna::regdirect::launch_shape;
@@ -10,22 +11,38 @@ int main() {
         for (int p : {1, 2}) {
             auto shape = launch_shape(4096, m, 1, p, 256, 0, false);
             int mt = m <= 16 ? 1 : (m <= 32 || p == 2 ? 2 : 4);
-            assert(shape.mt == mt && shape.splits == (m <= 32 ? 4 : 1));
+            assert(shape.mt == mt);
+            assert(shape.splits == (m <= 8 ? 8 : m <= 32 ? 4 : 1));
             assert(shape.tiles == 64 * ((m + 16 * mt - 1) / (16 * mt)));
-            assert(shape.blocks() * shape.splits <= 256);
+            assert(shape.blocks() == shape.tiles);
         }
     }
-    assert(launch_shape(8192, 1, 1, 1, 32, 0, false).splits == 2);
-    assert(launch_shape(16384, 1, 1, 1, 32, 0, false).splits == 1);
+    assert(launch_shape(2048, 1, 1, 1, 256, 0, false).splits == 16);
+    assert(launch_shape(8192, 1, 1, 1, 32, 0, false).splits == 4);
+    assert(launch_shape(16384, 1, 1, 1, 32, 0, false).splits == 2);
     assert(launch_shape(4096, 1, 1, 1, 31, 0, false).splits == 1);
     assert(launch_shape(4096, 0, 1, 1, 32, 0, false).blocks() == 0);
-    for (int bm : {16, 32}) {
-        auto shape = launch_shape(65, 2101, 3, 2, 64, bm, false);
+    assert(launch_shape(1024, 4, 16, 2, 128, 16, false).splits == 4);
+    assert(launch_shape(2048, 4, 16, 1, 64, 16, false).splits == 2);
+    for (int bm : {16, 32, 64}) {
+        auto shape = launch_shape(4096, 2101, 3, 1, 64, bm, false);
         assert(shape.splits == 1 && shape.mt * 16 == bm);
-        assert(shape.tiles >= 2 * ((2101 + bm - 1) / bm));
+        assert(shape.tiles >= 64 * ((2101 + bm - 1) / bm));
     }
     auto shape = launch_shape(65, 0, 3, 2, 32, 0, true);
     assert(shape.mt == 1 && shape.splits == 1 && shape.tiles == 6);
+    for (unsigned routes : {1, 6, 177, 261}) {
+        shape = launch_shape(17 * 64, routes, routes, 1, 128, 16, false);
+        for (unsigned active : {1u, (routes + 1) / 2, routes}) {
+            std::vector<int> visits(active * 17);
+            for (unsigned block = 0; block < shape.blocks(); ++block) {
+                auto r = tessera::rdna::regdirect::tile_range(block, shape.blocks(), active);
+                assert(r.item < active && r.stride);
+                for (unsigned n = r.first; n < 17; n += r.stride) ++visits[17 * r.item + n];
+            }
+            for (int count : visits) assert(count == 1);
+        }
+    }
 }
 #else
 #define TESSERA_RDNA_STANDALONE
@@ -99,11 +116,13 @@ __global__ void reference_exp(float* values, float limit) {
 
 static constexpr uint8_t palette[] = {0, 0xb8, 0x28, 0x32, 0xb0, 0x38, 0x3c, 0xb5, 0x36, 0x24, 0x40};
 
-static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_only = false, bool global_table = false, float limit = 2.117f, int G = 8) {
-    constexpr int N = 135, T = (N + 63) / 64;
+static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_only = false,
+                     bool global_table = false, float limit = 2.117f, int G = 8, int N = 135,
+                     bool rate4 = false, int guard = 1) {
+    const int T = (N + 63) / 64;
     const int K = 16 * G;
     const int top = E == 1 ? 1 : 3, routes = M * top, size = 1 << L;
-    int bm = E == 1 ? 0 : (routes > 16 * E ? 32 : 16);
+    int bm = E == 1 ? 0 : (routes > 32 && P == 1 ? 64 : routes > 16 ? 32 : 16);
     auto shape = launch_shape(N, routes, E, P, G, bm, dump_only);
     std::mt19937 gen(1049 + L);
     std::vector<int32_t> words, perm, sums;
@@ -119,7 +138,7 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
         std::vector<int> rates(G), order(G);
         for (int g = 0; g < G; ++g) rates[g] = mixed[g % 8];
         std::rotate(rates.begin(), rates.begin() + e % G, rates.end());
-        if (e == 1) std::fill(rates.begin(), rates.end(), 4);
+        if (e == 1 || rate4) std::fill(rates.begin(), rates.end(), 4);
         if (e == 2) rates[0] = rates[1] = 3;
         std::iota(order.begin(), order.end(), 0);
         std::stable_sort(order.begin(), order.end(), [&](int i, int j) { return rates[i] < rates[j]; });
@@ -187,20 +206,20 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
     for (auto& v : as) v = (1 + gen() % 17) * .03391f;
     for (auto& v : weights) v = (1 + gen() % 9) * .0931f;
     // Canaries surround the output. In particular M=0 must leave both intact.
-    std::vector<uint16_t> expected(routes * N + 2, 0xdead);
+    std::vector<uint16_t> expected(guard + routes * N + 1, 0xdead);
     Buffer<uint16_t> out(expected);
     Buffer<float> ws(scales), axs(as), rw(weights);
     Buffer<uint8_t> ax(x);
     Buffer<int> off(offsets), sort(sorted), pre(prefix);
     a.w_scale = ws.ptr; a.a_scale = axs.ptr; a.route_weight = E > 1 && P == 1 ? rw.ptr : nullptr;
-    a.x = ax.ptr; a.out = out.ptr + 1;
+    a.x = ax.ptr; a.out = out.ptr + guard;
     if (E > 1) { a.offsets = off.ptr; a.sorted = sort.ptr; a.prefix = pre.ptr; }
     Buffer<float> partials(std::vector<float>(shape.splits == 1 ? 0 : shape.splits * P * routes * N, NAN));
     a.partials = partials.ptr;
     check(launch(a, P, NT, false, nullptr, shape));
     auto actual = out.read();
     if (shape.splits > 1) {
-        for (int slices : {2, 1}) {
+        for (int slices = shape.splits / 2; slices; slices /= 2) {
             check(hipMemcpy(out.ptr, expected.data(), expected.size() * sizeof(uint16_t), hipMemcpyHostToDevice));
             shape.splits = slices;
             check(launch(a, P, NT, false, nullptr, shape));
@@ -228,7 +247,7 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
                 float up = std::clamp(f32(bf16(v[1])), -a.limit, a.limit);
                 v[0] = (gate / (1.f + exps[bf16(v[0])])) * up;
             } else if (E > 1) v[0] *= weights[pos];
-            expected[1 + (P == 2 ? pos : flat) * N + n] = bf16(v[0]);
+            expected[guard + (P == 2 ? pos : flat) * N + n] = bf16(v[0]);
         }
     }
     equal("WMMA output and canaries", actual, expected);
@@ -288,6 +307,12 @@ int main() {
     exercise(14, 4, 2, 1, 1025, 0, false, false, INFINITY);
     for (int m : {1, 2, 4, 8, 16, 32, 64, 128})
         for (int p : {1, 2}) exercise(14, 1, p, 1, m, 0, false, true, INFINITY, 35);
+    for (int p : {1, 2}) {
+        exercise(14, 1, p, 1, 1, 0, false, true, INFINITY, 131, 132, true, 4);
+        for (int m : {1, 4}) exercise(14, 4, p, 1, m, 0, false, true, INFINITY, 65);
+        for (int n : {132, 135}) for (int mode : {0, 1, 2})
+            exercise(14, 4, p, p, 66, mode, false, false, 1.75f, 37, n, false, mode == 1 ? 1 : 4);
+    }
     fp8_products();
     sums();
     std::printf("PASS %zu E4M3 bytes and BF16 outputs\n", comparisons);

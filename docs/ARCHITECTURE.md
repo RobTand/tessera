@@ -562,16 +562,23 @@ Verification on `gfx1151` is compile-only. This kernel has never run on `gfx1151
 Each lane loads eight activation bytes from global memory. The K loop uses registers and has no workgroup barriers.
 LDS holds only the physical tables, `Pt * 2**L` bytes per workgroup. At L=14 one table occupies 16,384 bytes.
 In 64 KiB per CU (128 KiB per WGP) LDS mode, four single-table workgroups fit per CU and eight per WGP.
-Two tables halve these counts. These limits describe LDS capacity. A persistent block reloads LDS only when its physical table changes.
+Two tables halve these counts. Adjacent blocks share the N tiles of one expert's M tile.
+Each block copies its physical tables into its own LDS allocation once, 16 bytes per thread per iteration.
 
 Dense down uses 16, 32 or 64 activation rows per tile. Dense gate/up uses 16 or 32.
 Each wave decodes a weight fragment once for all the activation rows in its tile.
-Routed calls select a 16- or 32-row tile and the corresponding expert prefix.
-The kernel dispatches once per contiguous rate run. Only lanes whose window includes incoming state load the eight `int16` seeds.
+Routed down can also use 64 rows. Routed gate/up can use 32. The route count bounds how many 16-row subtiles one expert can use.
+The kernel uses the corresponding expert prefix and skips WMMA for empty 16-row subtiles.
+It dispatches once per contiguous rate run. Each half-wave reads one 16-byte seed vector at a common address.
+The lane's shift discards seed bits outside the window.
+At R4, three 16-lane shifts build the histories for all eight columns. Forward loads the next group's wire and activations before consuming the current group.
 
-Dense calls with at most 32 rows, at least 32 K groups and fewer than 256 output tiles split K into two or four slices.
-Each slice writes FP32 partials for each projection. A second kernel sums slices in order before scales, SwiGLU and BF16 rounding.
-Routed calls use one slice. Dense output is deterministic for one shape, but `M <= 32`, `M > 32` and routed calls use different FP32 summation orders, so non-exact outputs can differ across batch sizes; the device tests compare both orders on exact dot products.
+Dense calls with up to eight rows can use 2, 4, 8 or 16 K slices to fill 512 workgroups.
+Other dense calls with up to 32 rows and routed calls can use two or four slices to fill 256 workgroups.
+The planner requires at least 32 K groups and eight groups per slice. For routing it bounds the tile count from the route and expert counts.
+Each slice writes FP32 partials in sorted route order. A second kernel sums slices in order before scales, SwiGLU and BF16 rounding.
+It processes four adjacent columns together when the row width and output alignment permit it.
+Different slice counts change the FP32 summation order. Device tests compare each count with one slice on exact dot products.
 
 `route` sorts routes. Gate/up writes sorted BF16 rows after SwiGLU. Down writes weighted BF16 rows in flat route order.
 `token_sum_shared` rounds the ordered route sum to BF16 before adding the shared expert. `dump` decodes each expert independently.

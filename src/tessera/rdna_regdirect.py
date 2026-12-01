@@ -53,10 +53,10 @@ def _extension(x):
 
 
 def route(expert_ids, routing_weights, experts):
-    """Sort routes and build a wider prefix when average expert occupancy exceeds 16 rows."""
+    """Build prefixes up to the largest tile that one expert can use."""
     from .routed_fused import _routing_tables
 
-    widths = (16, 32) if expert_ids.numel() > 16 * experts else (16,)
+    widths = tuple(bm for bm in (16, 32, 64) if bm == 16 or expert_ids.numel() > bm // 2)
     return _routing_tables(expert_ids, routing_weights, experts, expert_ids.device, widths)
 
 
@@ -91,7 +91,8 @@ def forward(wire, tables, w_scale, x, a_scale, *, routing=None, a_row_mode=None,
         routes, top, route_index = x.shape[0], 1, []
     else:
         routes, top = routing.routes, routing.top_k
-        bm = 32 if 32 in getattr(routing, "prefixes", {}) else 16
+        prefixes = getattr(routing, "prefixes", {})
+        bm = 64 if p == 1 and 64 in prefixes else 32 if 32 in prefixes else 16
         route_index = [routing.offsets, routing.flat_sorted, routing.superblocks(bm)]
     if a_row_mode is None:
         a_row_mode = int(routing is not None and p == 1)

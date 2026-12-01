@@ -195,6 +195,24 @@ def reference_swiglu(gate, up, limit):
     return ((gate / (1 + (-gate).exp())) * up).bfloat16().cpu()
 
 
+def test_skewed_route_prefix_matches_projection(monkeypatch):
+    from tessera import rdna_regdirect as rd
+    from tessera.rdna_fragment_wire import repack_codes
+
+    # All 65 routes use expert 2. Average occupancy is below 16.
+    ids = torch.full((65, 1), 2)
+    routing = rd.route(ids, torch.ones(65, 1), 8)
+    calls = []
+    monkeypatch.setattr(rd, "_extension", lambda _: SimpleNamespace(run=lambda *args: calls.append(args)))
+    for p, group, width in ((1, "down", 64), (2, "gate_up", 32)):
+        w = repack_codes(torch.zeros(8, p, 1, 16, dtype=torch.uint8), (1,) * 16,
+                         projection_group=group, window_bits=10)
+        rd.forward(w, torch.zeros(1024, dtype=torch.uint8), torch.ones(8, p, 1),
+                   torch.zeros(65, 16, dtype=torch.uint8), torch.ones(65), routing=routing)
+        assert calls[-1][-1] == width
+        assert calls[-1][2][2].tolist() == [0, 0, 0] + [(65 + width - 1) // width] * 6
+
+
 @pytest.mark.skipif(not torch.version.hip or not torch.cuda.is_available(), reason="requires a ROCm device")
 def test_wheel_entry_points_on_rdna():
     from tessera import rdna_regdirect as rd
@@ -284,7 +302,7 @@ def test_dense_split_k_matches_one_slice_and_window_replay():
                 partials.append(out)
             return out
 
-    steps = (8, 1, 3, 4, 2, 7, 5, 6) * 4 + (1, 4, 8)
+    steps = (8, 1, 3, 4, 2, 7, 5, 6) * 16 + (1, 4, 8)
     k, n = 16 * len(steps), 67
     # A contiguous view with a one-byte offset exercises the direct-load alignment boundary.
     xbytes = torch.empty(65 * k + 1, dtype=torch.uint8, device="cuda")[1:].view(65, k)
@@ -296,13 +314,16 @@ def test_dense_split_k_matches_one_slice_and_window_replay():
         fw = repack_codes(codes, rates, projection_group=group, window_bits=14, start_state=start)
         tables = ((torch.arange(p * 2**14).reshape(p, -1) % 7 - 3) * .5).to(torch.float8_e4m3fn).view(torch.uint8)
         w = decode_rdna_fragment(fw, tables)[0].view(torch.float8_e4m3fn).float()
-        wire, table = fw.to("cuda"), tables.cuda()
+        wire = fw.to("cuda")
+        table = torch.empty(tables.numel() + 1, device="cuda", dtype=torch.uint8)[1:].view_as(tables)
+        table.copy_(tables)
         sw = torch.linspace(.25, 1., p * n).reshape(1, p, n)
         dots = ((x.float() @ w.transpose(1, 2)) * sa[:, None] * sw[0, :, None, :]).bfloat16()
         if p == 2:
             expected = reference_swiglu(*dots, float("inf"))
         else:
             expected = dots[0]
+        single = rd.forward(wire, table, sw.cuda(), xbytes, sa.cuda())
         for m in (1, 2, 4, 8, 16, 17, 32, 33, 64, 65):
             args = (wire, table, sw.cuda(), xbytes[:m], sa[:m].cuda())
             partials = []
@@ -310,18 +331,19 @@ def test_dense_split_k_matches_one_slice_and_window_replay():
                 dense = rd.forward(*args)
             if m <= 32:
                 scratch, = partials
-                assert scratch.shape == (4, p, m, n)
+                splits = 16 if m <= 8 else 4
+                assert scratch.shape == (splits, p, m, n)
                 perm = fw.kperm[0].long()
-                for i in range(4):
-                    groups = perm[i * len(perm) // 4:(i + 1) * len(perm) // 4]
+                for i in range(splits):
+                    groups = perm[i * len(perm) // splits:(i + 1) * len(perm) // splits]
                     cols = (groups[:, None] * 16 + torch.arange(16)).flatten()
                     want = x.float()[:m, cols] @ w[:, :, cols].transpose(1, 2)
                     assert torch.equal(scratch[i].cpu(), want)
             else:
                 assert not partials
             ids = torch.zeros(m, 1, device="cuda", dtype=torch.int32)
-            # A single routed expert always accumulates K in one slice.
             routed = rd.forward(*args, routing=rd.route(ids, torch.ones_like(ids).float(), 1),
                                 a_row_mode=0, mul_weight=False)
-            assert torch.equal(dense, routed)
+            assert torch.equal(routed, single[:m])
+            assert torch.equal(dense, single[:m])
             assert torch.equal(dense.cpu(), expected[:m])
