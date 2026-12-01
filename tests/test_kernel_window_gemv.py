@@ -427,6 +427,29 @@ def test_value_family_bf16_table():
 
 
 @cuda
+def test_split_k_scales_after_cancellation():
+    kg = _kg()
+    rows, cols = 512, 2048
+    x = torch.zeros(1, cols, dtype=torch.bfloat16, device="cuda")
+    unit = kg.prepare_value_unit(
+        torch.zeros(rows, cols, dtype=torch.uint8, device=x.device), (4,) * cols, L,
+        x.new_ones(1 << L), scale=x.new_full((rows,), 4, dtype=torch.float32),
+        plan=kg.Plan(cols_per_item=1024, balanced=False),
+    )
+    kg.window_gemv(unit, x)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        y = kg.window_gemv(unit, x)
+    x[0, 0], x[0, 1024] = 2.0**127, -(2.0**127)
+    graph.replay()
+    assert y[0, 0].item() == 0
+    assert torch.equal(y, torch.zeros_like(y))
+    x[0, 0], x[0, 1024] = 1, 2
+    graph.replay()
+    assert torch.equal(y, torch.full_like(y, 12))
+
+
+@cuda
 def test_value_family_scale_is_applied_on_the_output_not_the_tile():
     """The value family's contract: ``decode_values`` is the raw table value
     (bf16, exact), and the fp32 row scale is applied once on the accumulated
