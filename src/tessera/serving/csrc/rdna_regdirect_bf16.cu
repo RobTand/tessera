@@ -200,6 +200,11 @@ __global__ __launch_bounds__(128) void kernel(Params p, unsigned items) {
             x[m] = p.x + row * k + 8 * (lane >> 4);
         }
     }
+    // Keep one 16-byte activation live across the BM64 prefetch.
+    constexpr int prefetched = MT == 4 ? 1 : MT;
+    auto activation = [&](int m, int64_t col) {
+        return __builtin_bit_cast(Half, *reinterpret_cast<const uint4*>(x[m] + col));
+    };
     const int* prefix = p.rate_offsets + int64_t(e) * (p.groups + 1);
     const int64_t stride = int64_t(prefix[p.groups]) * 32;
     for (unsigned tile = range.first; tile < tiles; tile += range.stride) {
@@ -215,7 +220,7 @@ __global__ __launch_bounds__(128) void kernel(Params p, unsigned items) {
                 const uint32_t* first = plane + (int64_t(prefix[s]) + wave * (8 * R) / 32) * 32 + lane;
                 struct Group {
                     uint64_t bits[P];
-                    Half a[MT];
+                    Half a[prefetched];
                     Half history[P];
                     int64_t col;
                 };
@@ -232,9 +237,9 @@ __global__ __launch_bounds__(128) void kernel(Params p, unsigned items) {
                     }
                     if constexpr (!Dump) {
                         #pragma unroll
-                        for (int m = 0; m < MT; ++m) {
+                        for (int m = 0; m < prefetched; ++m) {
                             if (m && 16 * m >= available) continue;
-                            g.a[m] = __builtin_bit_cast(Half, *reinterpret_cast<const uint4*>(x[m] + g.col));
+                            g.a[m] = activation(m, g.col);
                         }
                     }
                     return g;
@@ -256,7 +261,7 @@ __global__ __launch_bounds__(128) void kernel(Params p, unsigned items) {
                         #pragma unroll
                         for (int m = 0; m < MT; ++m) {
                             if (m && 16 * m >= available) continue;
-                            auto a = operand(g.a[m], lane);
+                            auto a = operand(m < prefetched ? g.a[m] : activation(m, g.col), lane);
                             #pragma unroll
                             for (int proj = 0; proj < P; ++proj)
                                 acc[proj][m] = wmma_f32_bf16(a, b[proj], acc[proj][m]);
