@@ -176,7 +176,7 @@ an open issue before exclusion. No exclusion claims CUDA coverage.
 Authenticated Mergify batch drafts bypass its PR naming step.
 `pure` runs before `publish` on `v*` tag pushes. It also runs when a fork PR opens, reopens or receives new commits.
 Fork PRs lack the BuildBuddy secret. For same-repo PRs and Mergify drafts, `gate.yml` runs the no-torch proofs in `Boundary` and the selected bytes tests in `Bazel`.
-Newer PR runs cancel older runs in the same group. PR edits use a separate group so a body edit lets an active code check finish.
+Newer PR code runs cancel older runs in the same PR group. Each PR edit runs in its own per-run group (`github.run_id`) so a body edit cancels neither an active code check nor an overlapping `branch rule` edit run.
 
 ## Qualification
 

@@ -96,10 +96,13 @@ def test_ci_workflow_cancels_superseded_pr_runs_not_tag_publishes():
     text = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
     assert (
         "\nconcurrency:\n"
-        "  group: ci-${{ github.event.action == 'edited' && 'edit' || 'run' }}-"
-        "${{ github.event.pull_request.number || github.ref }}\n"
+        "  group: ci-${{ github.event.action == 'edited' && github.run_id || "
+        "github.event.pull_request.number || github.ref }}\n"
         "  cancel-in-progress: ${{ github.event_name == 'pull_request' }}\n"
-    ) in text, "PR edits must preserve active code checks and tag publishes must finish"
+    ) in text, (
+        "PR edits must use per-run groups so they cancel neither active code checks "
+        "nor overlapping branch-rule edit runs, and tag publishes must finish"
+    )
 
 
 def test_pure_job_runs_on_release_tags_and_fork_prs_only():
@@ -115,6 +118,10 @@ def test_pure_job_runs_on_release_tags_and_fork_prs_only():
     assert "          cache: pip" in setup.splitlines()
     assert "          cache-dependency-path: tools/ci/gate_requirements.txt" in setup.splitlines()
     assert [line.strip() for line in pure.splitlines() if "pip install " in line] == [
+        "- run: python -m pip install -r tools/ci/gate_requirements.txt"
+    ]
+    publish = _job_block(text, "publish")
+    assert [line.strip() for line in publish.splitlines() if "pip install " in line] == [
         "- run: python -m pip install -r tools/ci/gate_requirements.txt"
     ]
 
