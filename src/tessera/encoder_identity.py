@@ -84,11 +84,12 @@ below, and the rule the same paragraph states).
 The remaining four:
 
 * **Rate.**  The fixtures cover selected rungs. On E2M1x2 they cover both the
-  research recipes and the served WINDOW L14 recipe at q896.
-  ``window_bits`` varies with the rung on BF16 (L=14/15/16), and it
-  is *bound in* ``encoder_profile_id`` -- two builds that disagree on it are
-  already distinguishable -- so the fixtures exercise the shared code at one
-  width instead of paying for a 65536-entry table.
+  research recipes (WINDOW L12 at q768, TCQ at q896) and the served WINDOW L14
+  recipe at q896 (#1840), because ``encoder_profile_id`` binds ``window_bits``
+  but does not catch table changes confined to a fixed width.  On BF16
+  (L=14/15/16), the fixtures still exercise the shared code at L14 instead of
+  paying for a 65536-entry table (so table changes confined to BF16 L15/L16
+  remain a known limit).
 * **Hessian structure.**  The activation-aware arms use a synthetic PSD
   Hessian.  ``experiments/audit_byte_baseline.py`` records that the CHANNEL
   refit's ``B <= 0`` condition is a property of a *real* H's off-diagonal
@@ -714,12 +715,12 @@ def _release_blob(case: Fixture) -> bytes:
     from .encode import encode_unit
     from .export import (
         DEFAULT_CODE, DEFAULT_GROUP, DEFAULT_HALF, DEFAULT_SCALE_REFIT,
-        DEFAULT_TRELLIS_WEIGHTING, _plan_for, wire_recipe,
+        DEFAULT_TRELLIS_WEIGHTING, _plan_for,
     )
     from .manifest import ScalePlaneKind
     from .unit_artifact import build_unit_artifact
 
-    recipe = wire_recipe(case.grid, case.q256)
+    recipe = case.recipe
     sigma = (
         recipe.channel_sigma
         if recipe.scale_plane is ScalePlaneKind.CHANNEL else None
@@ -834,8 +835,9 @@ def encoder_fixture_id() -> bytes:
     fixed arguments.  Unequal ids mean it did not, and the parts, the resumed
     cache entries or the A/B arms carrying them are two artifacts, not one.
 
-    The build reads the exporter's live defaults -- ``export.wire_recipe`` and
-    the encode defaults, at build time, by design, so a moved default moves
+    The build reads the exporter's live defaults -- ``export.wire_recipe``,
+    ``export.served_recipe`` (through ``Fixture.recipe``), and the encode
+    defaults, at build time, by design, so a moved default moves
     the identity -- and the memo is process-wide.  The corollary binds a test
     that patches one of those defaults: resolve this identity BEFORE patching,
     or the first encode under the patch builds the fixtures at the foreign
