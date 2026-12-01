@@ -143,6 +143,7 @@ ts_py_library(
         "//src/tessera:metadata",
         "//src/tessera:projection",
         "//src/tessera:rdna_fragment_wire",
+        "//src/tessera:rdna_fragment_wire_a4",
         "//src/tessera:rdna_regdirect",
         "//src/tessera:serving/dense_ownership",
         "//src/tessera:serving_parts",
