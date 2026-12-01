@@ -34,7 +34,7 @@ __device__ __forceinline__ int arow(const Params& p, int pos, int flat) {
     return p.a_row_mode == 1 ? pos : (p.a_row_mode == 0 ? int(unsigned(flat) / unsigned(p.top_k)) : flat);
 }
 
-template<int P>
+template<int P, bool Routed>
 __device__ __forceinline__ void write_output(const Params& p, float gate, float up, int e,
                                              int pos, int flat, int n) {
     const float* scale = p.w_scale + int64_t(e) * P * p.rows + n;
@@ -45,7 +45,9 @@ __device__ __forceinline__ void write_output(const Params& p, float gate, float 
         gf = gf > p.limit ? p.limit : gf;
         uf = uf > p.limit ? p.limit : (uf < -p.limit ? -p.limit : uf);
         y = __fmul_rn(gf / (1.f + expf(-gf)), uf);
-    } else if (p.route_weight) y = __fmul_rn(y, p.route_weight[pos]);
+    } else if constexpr (Routed) {
+        if (p.route_weight) y = __fmul_rn(y, p.route_weight[pos]);
+    }
     p.out[int64_t(P == 2 ? pos : flat) * p.rows + n] = round_bf16(y);
 }
 
@@ -126,13 +128,16 @@ __global__ __launch_bounds__(128) void kernel(Params p, unsigned items) {
     unsigned item = blockIdx.x / tiles, tile = blockIdx.x % tiles;
     const unsigned item_step = gridDim.x / tiles, tile_step = gridDim.x % tiles;
     const unsigned slice = blockIdx.y, shift = __ffs(gridDim.y) - 1;
-    const int first_group = (uint64_t(p.groups) * slice) >> shift;
-    const int last_group = (uint64_t(p.groups) * (slice + 1)) >> shift;
+    // BM64 is a dense, single-slice launch. Keep route and partial pointers out of its register set.
+    constexpr bool can_route = !Dump && MT != 4;
+    const bool routed = can_route && p.prefix;
+    const int first_group = can_route ? int((uint64_t(p.groups) * slice) >> shift) : 0;
+    const int last_group = can_route ? int((uint64_t(p.groups) * (slice + 1)) >> shift) : p.groups;
     int loaded_expert = -1;
     while (item < items) {
         int e = 0, begin = 0, end = p.routes;
         if constexpr (Dump) e = item;
-        else if (p.prefix) {
+        else if (routed) {
             if (item >= p.prefix[p.experts]) return;
             int hi = p.experts;
             while (e + 1 < hi) {
@@ -159,8 +164,9 @@ __global__ __launch_bounds__(128) void kernel(Params p, unsigned items) {
             for (int m = 0; m < MT; ++m) {
                 int offset = 16 * m + (lane & 15);
                 if (offset < available) {
-                    int pos = begin + offset, flat = p.sorted ? p.sorted[pos] : pos;
-                    x[m] = p.x + arow(p, pos, flat) * k + 8 * (lane >> 4);
+                    int pos = begin + offset;
+                    int row = routed ? arow(p, pos, p.sorted[pos]) : pos;
+                    x[m] = p.x + row * k + 8 * (lane >> 4);
                 }
             }
         }
@@ -220,13 +226,13 @@ __global__ __launch_bounds__(128) void kernel(Params p, unsigned items) {
                     int offset = 16 * m + Wmma::wmma_c_row(lane, i);
                     if (offset >= available) continue;
                     int pos = begin + offset;
-                    if (gridDim.y > 1) {
+                    if (can_route && gridDim.y > 1) {
                         #pragma unroll
                         for (int proj = 0; proj < P; ++proj)
                             p.partials[((int64_t(slice * P + proj) * p.routes + pos) * p.rows) + n] = acc[proj][m][i];
                     } else {
-                        write_output<P>(p, acc[0][m][i], acc[P-1][m][i], e, pos,
-                                        p.sorted ? p.sorted[pos] : pos, n);
+                        write_output<P, can_route>(p, acc[0][m][i], acc[P-1][m][i], e, pos,
+                                        routed ? p.sorted[pos] : pos, n);
                     }
                 }
             }
@@ -249,7 +255,7 @@ __global__ void reduce_splits(Params p, int splits) {
                 acc[proj] = __fadd_rn(acc[proj], p.partials[(slice * P + proj) * count + i]);
         }
         int m = i / p.rows;
-        write_output<P>(p, acc[0], acc[P-1], 0, m, m, i % p.rows);
+        write_output<P, false>(p, acc[0], acc[P-1], 0, m, m, i % p.rows);
     }
 }
 

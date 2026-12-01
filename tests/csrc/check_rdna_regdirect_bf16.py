@@ -10,7 +10,7 @@ def audit(text, target):
     if f'amdgcn-amd-amdhsa--{target}"' not in text:
         raise ValueError(f"missing {target} code object")
     records = re.findall(r"^  - \.args:.*?(?=^  - \.args:|^amdhsa\.|^\.\.\.)", text, re.M | re.S)
-    variants = set()
+    variants, errors = set(), []
     opcode = "v_wmma_f32_16x16x16_bf16"
     print("target,kernel,static_LDS,private_bytes,SGPR_spills,VGPR_spills,VGPRs,wave_size,WMMA")
     for record in records:
@@ -19,7 +19,7 @@ def audit(text, target):
         resources = [int(fields[f]) for f in ("group_segment_fixed_size", "private_segment_fixed_size",
                                               "sgpr_spill_count", "vgpr_spill_count")]
         if resources != [0]*4 or fields["wavefront_size"] != "32":
-            raise ValueError(f"{name} has static LDS, private scratch, spills or the wrong wave size: {fields}")
+            errors.append(f"{name}: LDS,private,SGPR spills,VGPR spills={resources}, wave={fields['wavefront_size']}")
         match = re.search(r"regdirect_bf166kernelILi(\d+)ELi(\d+)ELi(\d+)ELb([01])", name)
         body = text.split("\n" + name + ":", 1)[1].split("\n\t.size\t" + name + ",", 1)[0]
         instructions = set(re.findall(r"^\s+(v_wmma_\w+)\s", body, re.M))
@@ -29,13 +29,15 @@ def audit(text, target):
             variants.add(variant)
             compute = variant[-1] == 0
         if instructions != ({opcode} if compute else set()):
-            raise ValueError(f"{name} has unexpected WMMA instructions: {instructions}")
+            errors.append(f"{name}: unexpected WMMA instructions {instructions}")
         print(target, name, *resources, fields["vgpr_count"], fields["wavefront_size"],
               opcode if compute else "-", sep=",")
     expected = {(p, nt, mt, dump) for p in (1, 2) for nt in range(1, p+1) for dump in (0, 1)
                 for mt in ((1,) if dump else (1, 2, 4) if p == 1 else (1, 2))}
     if variants != expected:
-        raise ValueError(f"missing or unexpected variants: {variants ^ expected}")
+        errors.append(f"missing or unexpected variants: {variants ^ expected}")
+    if errors:
+        raise ValueError("\n".join(errors))
 
 
 def main():
