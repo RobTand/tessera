@@ -6,7 +6,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip
-                                or torch.cuda.get_device_capability() != (8, 6), reason="requires NVIDIA sm_86")
+                                or torch.cuda.get_device_capability() < (8, 0), reason="requires NVIDIA sm_80+")
 
 from tessera.fragment_wire import decode_fragment, repack_codes
 from tessera.regdirect_routed import fragment_stack, with_zero_row
@@ -104,7 +104,7 @@ def test_integer_products_against_fp64(m, experts, mode, mul, a_mode):
             expected[pos] = (gate / (1 + (-gate).exp())) * up.clamp(-3.5, 3.5)
         else:
             expected[flat] = values[0] * (route_weights[pos] if mul else 1)
-    for splits in (1, 2):
+    for splits in (*range(1, weight.ks + 1), None):
         out = rd.forward(weight, xbuf, splits=splits, **args)
         assert torch.equal(out.cpu(), expected)
 
@@ -126,17 +126,29 @@ def test_launch_refusals():
     with pytest.raises(ValueError, match="a_scale"):
         rd.forward(weight, x.to(torch.uint8), a_mode="e4m3")
 
+    packed = x.to(torch.uint8)
+    scale = torch.ones(1, device=x.device)
+    for lo, ls, field in [(packed, None, "together"), (None, scale, "together"),
+                          (x, scale, "dtype"), (packed[:-1], scale, "shape"),
+                          (packed.cpu(), scale, "must be on"), (packed, scale.half(), "dtype"),
+                          (packed, scale[None], "shape"), (packed.T.contiguous().T, scale, "contiguous")]:
+        with pytest.raises(ValueError, match=field):
+            rd.forward(weight, packed, a_mode="e4m3", a_scale=scale, x_lo=lo, a_scale_lo=ls)
+    with pytest.raises(ValueError, match="requires e4m3"):
+        rd.forward(weight, x, a_mode="fp16", x_lo=x, a_scale_lo=scale)
+
 
 @pytest.mark.parametrize("mode", [0, 2])
 @pytest.mark.parametrize("splits", [1, 2])
 def test_residual_graph_replay(mode, splits):
     from tessera import sm86_regdirect as rd
 
-    weight, decoded, _ = case(mode, 1)
+    weight, decoded, planes = case(mode, 1)
     gen = torch.Generator().manual_seed(86)
     hi, lo = (torch.randint(-2, 3, (4, decoded.shape[-1]), generator=gen).half().cuda()
               for _ in range(2))
-    pack = lambda t: with_zero_row(t.to(torch.float8_e4m3fn).view(torch.uint8))
+    def pack(t):
+        return with_zero_row(t.to(torch.float8_e4m3fn).view(torch.uint8))
     x, x_lo = pack(hi), pack(lo)
     scale = torch.ones(4, device="cuda")
     scale_lo = torch.arange(1, 5, device="cuda") / 16
@@ -148,6 +160,12 @@ def test_residual_graph_replay(mode, splits):
     for sign in (1, -1, 1):
         x_lo.copy_(pack(sign * lo))
         graph.replay()
-        expected = rd.forward(weight, with_zero_row((hi + sign * lo * scale_lo[:, None]).half()),
-                              a_mode="fp16", splits=splits)
-        assert torch.equal(result, expected)
+        combined = (hi + sign * lo * scale_lo[:, None]).cpu().double()
+        dots = combined @ decoded[0].view(torch.float8_e4m3fn).double().transpose(1, 2)
+        values = dots.float() * planes["wscale"][0, :, None, :]
+        if mode == 0:
+            gate, up = values.bfloat16().float()
+            expected = (gate / (1 + (-gate).exp())) * up
+        else:
+            expected = values[0]
+        assert torch.equal(result.cpu(), expected.bfloat16())
