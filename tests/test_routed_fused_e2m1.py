@@ -1060,7 +1060,9 @@ def test_raw_token_sum_checks_vector_storage(field):
 
 def test_shared_memory_opt_in_follows_the_device(tmp_path):
     """Run both production launchers with two modeled CUDA devices."""
+    import os
     import re
+    import shutil
     import subprocess
 
     source = (Path(fe.__file__).parent / "serving/csrc/routed_fused_window.cu").read_text()
@@ -1096,7 +1098,9 @@ int main() {
 }
 """
     binary = tmp_path / "opt-in"
-    subprocess.run(["c++", "-std=c++17", "-x", "c++", "-", "-o", str(binary)],
+    compiler = shutil.which(os.environ.get("CXX", "c++"))
+    assert compiler, "the shared-memory opt-in test requires a C++ compiler"
+    subprocess.run([compiler, "-std=c++17", "-pthread", "-x", "c++", "-", "-o", str(binary)],
                    input=program, text=True, check=True)
     calls = subprocess.check_output([str(binary)], text=True)
     assert calls == "2 2", f"expected both kernels to opt in once on each device, got {calls}"
