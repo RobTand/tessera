@@ -115,17 +115,18 @@ __device__ __forceinline__ uint32_t pack_quartet(uint32_t pairs, int shift) {
     return (pairs | (pairs >> 8)) & 0xffff;
 }
 
-__device__ __forceinline__ Fp16Fragment operand(uint32_t codes, uint8_t sb, int lane) {
-    _Float16 scale = __builtin_bit_cast(_Float16, e4m3fn_to_fp16_bits(sb));
-    Vec<_Float16, 8> local;
+__device__ __forceinline__ Fp16Fragment operand(uint32_t codes, uint16_t scale_bits, int lane) {
+    // Each E2M1 magnitude maps to a half with a zero low byte. V_PERM
+    // puts two high bytes in their FP16 positions with one table lookup.
+    Vec<uint32_t, 4> pairs;
     #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        unsigned nib = codes >> (4*i), mag = nib & 7;
-        // FP16 magnitude high bytes for E2M1 are 00,38,3c,3e,40,42,44,46.
-        unsigned hi = mag < 2 ? mag * 0x38 : 0x38 + 2 * mag;
-        uint16_t bits = ((nib & 8) << 12) | (hi << 8);
-        local[i] = __builtin_bit_cast(_Float16, bits) * scale;
+    for (int j = 0; j < 4; ++j) {
+        unsigned n = codes >> (8*j);
+        unsigned digits = ((n & 15) << 8) | ((n & 0xf0) << 20);
+        pairs[j] = __builtin_amdgcn_perm(0x46444240, 0x3e3c3800, digits & 0x07000700)
+                   | ((digits & 0x08000800) << 4);
     }
+    auto local = __builtin_bit_cast(Vec<_Float16, 8>, pairs) * __builtin_bit_cast(_Float16, scale_bits);
 #if defined(TESSERA_RDNA_GFX12)
     return local;
 #else
@@ -196,11 +197,11 @@ __global__ __launch_bounds__(128) void kernel(Params launch, unsigned items) {
         }
         const int available = end - begin, n = tile * 64 + wave * 16 + (lane & 15);
         int a_rows[MT];
-        uint8_t lut[P];
+        uint16_t lut[P];
         if constexpr (!Dump) {
             #pragma unroll
             for (int proj = 0; proj < P; ++proj)
-                lut[proj] = setup.scale_lut[(int64_t(e) * P + proj) * 16 + (lane & 15)];
+                lut[proj] = e4m3fn_to_fp16_bits(setup.scale_lut[(int64_t(e) * P + proj) * 16 + (lane & 15)]);
             #pragma unroll
             for (int m = 0; m < MT; ++m) {
                 // WMMA rows are independent. Padded input rows can reuse the last live row.
@@ -256,7 +257,7 @@ __global__ __launch_bounds__(128) void kernel(Params launch, unsigned items) {
                         __builtin_memcpy(&bytes, __builtin_assume_aligned(weights.x + 8 * pos, 8), 8);
                         uint8_t sb = weights.a_scale[pos];
                         bytes >>= 16 * (lane >> 4);
-                        auto a = operand((bytes & 0xffff) | ((bytes >> 16) & 0xffff0000), sb, lane);
+                        auto a = operand((bytes & 0xffff) | ((bytes >> 16) & 0xffff0000), e4m3fn_to_fp16_bits(sb), lane);
                         #pragma unroll
                         for (int proj = 0; proj < P; ++proj)
                             acc[proj][m] = wmma_f32_fp16(a, b[proj], acc[proj][m]);
