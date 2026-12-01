@@ -2,7 +2,7 @@ import pytest
 import torch
 
 from tessera.multi_term_nvfp4 import (
-    dequantize_nvfp4_multi_term, nvfp4_multi_term_gemm, nvfp4_multi_term_oracle,
+    nvfp4_multi_term_gemm, nvfp4_multi_term_oracle,
     quantize_nvfp4_multi_term, quantize_nvfp4_multi_term_cuda,
 )
 
@@ -27,13 +27,8 @@ def test_packed_gemm(m, k, terms):
     used = terms if m <= {1: 16, 2: 8, 3: 4, 4: 4}[terms] else 1
     active = tuple(p[:used] for p in cpu)
     expected = nvfp4_multi_term_oracle(active, weight)
-    # Each chunk accumulates 64 products. Bound roundoff before the final BF16 conversion.
-    abs_w = dequantize_nvfp4_multi_term(wq, ws, wa, dtype=torch.float64).abs()
-    abs_a = sum(dequantize_nvfp4_multi_term(*(p[t:t+1] for p in cpu), dtype=torch.float64).abs()
-                for t in range(used))
-    delta = (abs_a @ abs_w.T) * (k + 8) * torch.finfo(torch.float32).eps
     assert actual.dtype == torch.bfloat16
-    assert ((actual >= (expected - delta).bfloat16()) & (actual <= (expected + delta).bfloat16())).all()
+    assert torch.equal(actual, expected.bfloat16())
 
     # An impulse selects one component exactly at every requested geometry.
     edge = torch.zeros(m, k, dtype=torch.bfloat16)
