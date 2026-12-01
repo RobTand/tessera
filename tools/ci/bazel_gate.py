@@ -15,7 +15,6 @@ There are no test reruns.
 """
 import argparse
 import contextlib
-from fnmatch import fnmatch
 import hashlib
 import io
 import json
@@ -31,11 +30,14 @@ import time
 import urllib.request
 import urllib.error
 
+ROOT = Path(__file__).resolve().parents[2]
+# Name the policy file so the BUILD generator includes it in the runfiles.
+sys.path.insert(0, str((ROOT / 'tools/bazel/gate_fallback.py').parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check_no_secret_leak  # noqa: E402
 import full_shards  # noqa: E402
+from gate_fallback import fallback_files  # noqa: E402
 
-ROOT = Path(__file__).resolve().parents[2]
 SCHEMA = 'tessera.bazel-gate.v1'
 RESULT = 'gate-result.json'
 
@@ -54,13 +56,6 @@ SCANNER_PYTHONS = {
         '7dbb43b742c040835a277318355fb359b41e509dbf4fbb614da38005a9290e16'),
 }
 
-# A change to any of these can move every target: test everything. Patterns
-# without '/' name root files. Other workflows are ordinary inputs.
-FALLBACK = [
-    'MODULE.bazel', 'MODULE.bazel.lock', '.bazelrc', '.bazelversion', '.bazelignore', 'BUILD.bazel',
-    'tools/bazel/*', '.github/workflows/gate.yml', 'tools/ci/bazel_gate.py', 'tools/ci/remote_gate.py',
-    'tools/ci/full_shards.py',
-]
 CONFIGS = {'amd64': 'remote', 'arm64': 'remote-arm64'}
 DIAGNOSTICS = ['bazel-remote-grpc.log', 'execution_log.binpb.zst']
 TESTS = 'tests(//...)'
@@ -101,16 +96,6 @@ def require_scan_python():
         os.execv(python, [python, *sys.argv])
     except (OSError, tarfile.TarError, ValueError) as error:
         raise GateError(f'scanner bootstrap failed: {type(error).__name__}') from error
-
-
-# fnmatch's * also crosses '/', so 'tools/bazel/*' covers the whole tree. These two only add data to
-# existing rules, whose hashes bazel-diff compares; the inputs check verifies the shard lists every gate.
-IMPACT_INPUTS = ['tools/bazel/full_targets/*', 'tools/bazel/test_inputs.bzl']
-
-
-def fallback_files(changed):
-    return sorted(path for path in changed if not any(fnmatch(path, pattern) for pattern in IMPACT_INPUTS)
-                  and any(fnmatch(path, pattern) if '/' in pattern else path == pattern for pattern in FALLBACK))
 
 
 def build_graph(path):
