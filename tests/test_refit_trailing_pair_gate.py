@@ -19,6 +19,7 @@ broken comparison.
 """
 
 import json
+import runpy
 import subprocess
 import sys
 from pathlib import Path
@@ -62,16 +63,32 @@ def screens(tmp_path):
     return qwen, glm, write
 
 
-def run_gate(tmp_path, qwen_path, glm_path, *, served=B_JAC, kl="0.5"):
-    out = tmp_path / "gate.json"
-    argv = [sys.executable, str(GATE),
-            "--qwen", str(qwen_path), "--glm", str(glm_path),
-            "--out", str(out)]
-    if served is not None:
-        argv += ["--served-arm", served.split()[0], "--served-kl", kl]
-    proc = subprocess.run(argv, capture_output=True, text=True, cwd=str(REPO))
-    record = json.loads(out.read_text()) if out.exists() else None
-    return proc, record
+@pytest.fixture
+def run_gate(tmp_path, monkeypatch, capsys):
+    def run(qwen_path, glm_path, *, subprocess_cli=False):
+        out = tmp_path / "gate.json"
+        argv = [str(GATE), "--qwen", str(qwen_path), "--glm", str(glm_path),
+                "--out", str(out), "--served-arm", B_JAC.split()[0], "--served-kl", "0.5"]
+        command = [sys.executable, *argv]
+        if subprocess_cli:
+            proc = subprocess.run(command, capture_output=True, text=True, cwd=REPO)
+        else:
+            code = 0
+            with monkeypatch.context() as cli:
+                cli.chdir(REPO)
+                cli.setattr(sys, "argv", argv)
+                cli.setattr(sys, "path", sys.path.copy())
+                try:
+                    runpy.run_path(str(GATE), run_name="__main__")
+                except SystemExit as exc:
+                    code = exc.code
+                    if code is not None and not isinstance(code, int):
+                        print(code, file=sys.stderr)
+                        code = 1
+            proc = subprocess.CompletedProcess(command, code or 0, *capsys.readouterr())
+        return proc, _load(out) if out.exists() else None
+
+    return run
 
 
 def arm_line(stdout: str, arm: str) -> str:
@@ -83,103 +100,103 @@ def arm_line(stdout: str, arm: str) -> str:
     raise AssertionError(f"no block for {arm!r} in:\n{stdout}")
 
 
-def test_the_committed_screen_still_promotes(screens, tmp_path):
+def test_the_committed_screen_still_promotes(screens, run_gate):
     """A valid receipt keeps the verdict it has: nothing here is a new bar."""
     _, _, write = screens
-    proc, record = run_gate(tmp_path, *write())
+    proc, record = run_gate(*write(), subprocess_cli=True)
     assert proc.returncode == 0, proc.stderr
     assert "PROMOTED" in arm_line(proc.stdout, B_JAC)
     assert record["arms"][B_JAC]["verdict"]["promoted"] is True
 
 
-def test_a_failed_drift_control_refuses_every_arm(screens, tmp_path):
+def test_a_failed_drift_control_refuses_every_arm(screens, run_gate):
     """First-versus-last reconstructions that DIFFER mean the two arms were
     encoded by two different processes, so no ratio in the document is a
     controlled comparison."""
     qwen, _, write = screens
     unit = next(iter(qwen["units"]))
     qwen["units"][unit][CONTROL]["drift_control_identical"] = False
-    proc, record = run_gate(tmp_path, *write(q=qwen))
+    proc, record = run_gate(*write(q=qwen), subprocess_cli=True)
     assert proc.returncode != 0, proc.stdout
     assert "drift_control_identical" in proc.stderr
     assert unit in proc.stderr
     assert "PROMOTED" not in proc.stdout
 
 
-def test_a_removed_drift_control_proof_refuses(screens, tmp_path):
+def test_a_removed_drift_control_proof_refuses(screens, run_gate):
     """A proof that is absent is not a proof that passed."""
     qwen, _, write = screens
     unit = next(iter(qwen["units"]))
     del qwen["units"][unit][CONTROL]["drift_control_identical"]
-    proc, _ = run_gate(tmp_path, *write(q=qwen))
+    proc, _ = run_gate(*write(q=qwen))
     assert proc.returncode != 0, proc.stdout
     assert "drift_control_identical" in proc.stderr
 
 
-def test_the_glm_population_is_checked_too(screens, tmp_path):
+def test_the_glm_population_is_checked_too(screens, run_gate):
     """The cross-check population's control is evidence the gate reads."""
     _, glm, write = screens
     unit = next(iter(glm["units"]))
     glm["units"][unit][CONTROL]["drift_control_identical"] = False
-    proc, _ = run_gate(tmp_path, *write(g=glm))
+    proc, _ = run_gate(*write(g=glm))
     assert proc.returncode != 0, proc.stdout
     assert "drift_control_identical" in proc.stderr
     assert str(GLM.name) in proc.stderr or "glm.json" in proc.stderr
 
 
-def test_a_sink_versus_wire_disagreement_refuses(screens, tmp_path):
+def test_a_sink_versus_wire_disagreement_refuses(screens, run_gate):
     """The sink the arms are scored off must be the wire that ships."""
     qwen, _, write = screens
     unit = next(iter(qwen["units"]))
     qwen["units"][unit][C_GS]["sink_vs_wire_bit_identical"] = False
-    proc, _ = run_gate(tmp_path, *write(q=qwen))
+    proc, _ = run_gate(*write(q=qwen))
     assert proc.returncode != 0, proc.stdout
     assert "sink_vs_wire_bit_identical" in proc.stderr
 
 
-def test_changed_codes_refuse_the_trailing_arm(screens, tmp_path):
+def test_changed_codes_refuse_the_trailing_arm(screens, run_gate):
     """A trailing arm whose packed codes moved is comparing two encodings,
     not two scale planes -- and it is the arm the served KL is quoted for."""
     qwen, _, write = screens
     unit = next(iter(qwen["units"]))
     qwen["units"][unit][B_JAC]["matched_pair"]["codes_identical"] = False
-    proc, record = run_gate(tmp_path, *write(q=qwen))
+    proc, record = run_gate(*write(q=qwen), subprocess_cli=True)
     block = arm_line(proc.stdout, B_JAC)
     assert "PROMOTED" not in block, block
     assert "codes_identical" in block
     assert "refused" in record["arms"][B_JAC]
 
 
-def test_a_moved_blob_length_refuses_the_trailing_arm(screens, tmp_path):
+def test_a_moved_blob_length_refuses_the_trailing_arm(screens, run_gate):
     qwen, _, write = screens
     unit = next(iter(qwen["units"]))
     qwen["units"][unit][B_JAC]["matched_pair"]["bytes_equal"] = False
-    proc, _ = run_gate(tmp_path, *write(q=qwen))
+    proc, _ = run_gate(*write(q=qwen))
     block = arm_line(proc.stdout, B_JAC)
     assert "PROMOTED" not in block, block
     assert "bytes_equal" in block
 
 
-def test_a_removed_matched_pair_block_refuses_the_trailing_arm(screens, tmp_path):
+def test_a_removed_matched_pair_block_refuses_the_trailing_arm(screens, run_gate):
     """Which arms owe the proof is derived from the recorded schedule -- the
     inner objectives equal to the control's and the trailing one swapped --
     so deleting the block is a missing proof, not an exempt arm."""
     qwen, _, write = screens
     unit = next(iter(qwen["units"]))
     del qwen["units"][unit][B_JAC]["matched_pair"]
-    proc, _ = run_gate(tmp_path, *write(q=qwen))
+    proc, _ = run_gate(*write(q=qwen))
     block = arm_line(proc.stdout, B_JAC)
     assert "PROMOTED" not in block, block
     assert "matched_pair" in block
 
 
-def test_an_ineffective_lever_is_not_a_broken_pair(screens, tmp_path):
+def test_an_ineffective_lever_is_not_a_broken_pair(screens, run_gate):
     """``plane_moved=false`` says the arm changed nothing, which is a result
     and not a failed control: it must not be refused as one."""
     qwen, _, write = screens
     for unit in qwen["units"]:
         qwen["units"][unit][B_JAC]["matched_pair"]["plane_moved"] = False
-    proc, record = run_gate(tmp_path, *write(q=qwen))
+    proc, record = run_gate(*write(q=qwen))
     assert proc.returncode == 0, proc.stderr
     assert "PROMOTED" in arm_line(proc.stdout, B_JAC)
     assert record["arms"][B_JAC]["verdict"]["promoted"] is True
@@ -226,7 +243,7 @@ def test_every_committed_screen_receipt_carries_its_proofs(receipt):
 
 
 def test_a_missing_candidate_schedule_cannot_clear_a_recorded_pair_failure(
-        screens, tmp_path):
+        screens, run_gate):
     """The #299 repro: a receipt that records ``codes_identical: false`` and
     then loses the field that classifies the comparison must not come back
     clean.  A proof that is present and FAILED does not disappear because a
@@ -235,7 +252,7 @@ def test_a_missing_candidate_schedule_cannot_clear_a_recorded_pair_failure(
     unit = next(iter(qwen["units"]))
     qwen["units"][unit][B_JAC]["matched_pair"]["codes_identical"] = False
     del qwen["units"][unit][B_JAC]["schedule"]
-    proc, record = run_gate(tmp_path, *write(q=qwen))
+    proc, record = run_gate(*write(q=qwen))
     block = arm_line(proc.stdout, B_JAC)
     assert "PROMOTED" not in block, block
     assert "schedule" in block
@@ -250,21 +267,21 @@ def test_a_missing_candidate_schedule_cannot_clear_a_recorded_pair_failure(
     pytest.param([[], []], id="stepless"),
 ])
 def test_an_unreadable_candidate_schedule_does_not_exempt_the_arm(
-        screens, tmp_path, schedule):
+        screens, run_gate, schedule):
     """Empty, wrong-typed and unparseable schedules are all *unknown*, and an
     arm that cannot be told from the control's trailing pair is refused, not
     silently excused from the proof."""
     qwen, _, write = screens
     unit = next(iter(qwen["units"]))
     qwen["units"][unit][B_JAC]["schedule"] = schedule
-    proc, record = run_gate(tmp_path, *write(q=qwen))
+    proc, record = run_gate(*write(q=qwen))
     block = arm_line(proc.stdout, B_JAC)
     assert "PROMOTED" not in block, block
     assert "schedule" in block
     assert "refused" in record["arms"][B_JAC]
 
 
-def test_a_missing_control_schedule_refuses_the_whole_document(screens, tmp_path):
+def test_a_missing_control_schedule_refuses_the_whole_document(screens, run_gate):
     """The control's schedule is the baseline every other arm is classified
     against, so losing it exempts *every* arm in the unit at once.  It refuses
     the document, exactly as a failed drift control does, rather than being
@@ -273,7 +290,7 @@ def test_a_missing_control_schedule_refuses_the_whole_document(screens, tmp_path
     unit = next(iter(qwen["units"]))
     qwen["units"][unit][B_JAC]["matched_pair"]["codes_identical"] = False
     del qwen["units"][unit][CONTROL]["schedule"]
-    proc, _ = run_gate(tmp_path, *write(q=qwen))
+    proc, _ = run_gate(*write(q=qwen))
     assert proc.returncode != 0, proc.stdout
     assert "schedule" in proc.stderr
     assert unit in proc.stderr
@@ -304,13 +321,13 @@ def test_the_coupled_arm_keeps_its_exemption_when_it_proves_it():
         _load(QWEN_CL), name=QWEN_CL.name, where="tessera#299") == {}
 
 
-def test_a_non_wire_landing_in_the_document_refuses(screens, tmp_path):
+def test_a_non_wire_landing_in_the_document_refuses(screens, run_gate):
     """Only the wire promotes (tessera#85); a wire arm that records another
     landing is a mislabelled row, not a ceiling read the gate may skip."""
     qwen, _, write = screens
     unit = next(iter(qwen["units"]))
     qwen["units"][unit][B_JAC]["landing"] = "none"
     qwen["units"][unit][B_JAC]["serialisable"] = False
-    proc, _ = run_gate(tmp_path, *write(q=qwen))
+    proc, _ = run_gate(*write(q=qwen))
     assert proc.returncode != 0, proc.stdout
     assert "landing" in proc.stderr
