@@ -1818,9 +1818,8 @@ def main() -> int:
     from tessera.serving.census import rank_census_record
     from tessera.serving.contract import (
         CENSUS_PHASE_REGIMES, PAYLOAD_FAMILY_BY_ROUTE, load_serving_contract)
-    from tessera.serving.lane import TESSERA_MODE_ENV
     from tessera.serving.scheme import (
-        ROUTES, TESSERA_BF16, TESSERA_FAMILIES, TESSERA_FP8, TESSERA_NVFP4)
+        ROUTES, TESSERA_BF16, TESSERA_FAMILIES, TESSERA_FP8, TESSERA_MODE_ENV, TESSERA_NVFP4)
     from tessera.serving.telemetry import DECODER_NATIVE_SPAN2, DECODER_TORCH_WINDOW
     from tessera.serving.backend import platform_of_this_process
     from tessera.serving.topology import topology_kwargs, topology_record

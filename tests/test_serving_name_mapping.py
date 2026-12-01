@@ -27,8 +27,7 @@ from vllm.model_executor.models.utils import WeightsMapper                # noqa
 
 from tessera.serving import lane as serving_lane                          # noqa: E402
 from tessera.serving.config import TesseraConfig                          # noqa: E402
-from tessera.serving.lane import TESSERA_MODE_ENV                         # noqa: E402
-from tessera.serving.scheme import TESSERA_FP8                            # noqa: E402
+from tessera.serving.scheme import TESSERA_FP8, TESSERA_MODE_ENV  # noqa: E402
 from tessera.serving.weights_mapper import module_name_mapper            # noqa: E402
 
 #: The mapper ``Glm5NextForConditionalGeneration`` declares, copied as data.

@@ -25,7 +25,7 @@ import torch
 
 from ..errors import GrammarError
 from ..moe_layout import W13_PROJECTIONS, validate_moe_wire_lengths
-from .lane import MODE_RESIDENT, MODES
+from .scheme import MODE_RESIDENT, MODES
 from .residency import layer_resident_tensors
 from .moe_route import SHARD_TO_GROUP, _bind_module_prefix, _packed_group_shard_plan
 from .scheme import (GROUP_SIZE, MOE_GROUPS, ROUTES, ROUTED_FUSED_WINDOW_E2M1_SYMBOL,

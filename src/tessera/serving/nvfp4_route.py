@@ -18,7 +18,7 @@ from typing import Optional
 
 import torch
 
-from .lane import MODES
+from .scheme import MODES
 from .residency import layer_resident_tensors
 from ..kernel_a4 import a4_quantize_activation
 from ..routed_fused_e2m1 import dense_forward_quantized, prepare_dense_role

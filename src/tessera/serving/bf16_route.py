@@ -52,7 +52,7 @@ import torch
 
 from .compile_identity import note_traced_dispatch
 from .ext import WINDOW_GEMV_MODULE_NAME
-from .lane import MODES
+from .scheme import MODES
 from .residency import layer_resident_tensors
 from .native_window import prepare_dense_native_module
 from .scheme import (FUSED_WINDOW_DENSE_SYMBOL, ROUTES, TESSERA_BF16, WINDOW_GEMM_SYMBOL,

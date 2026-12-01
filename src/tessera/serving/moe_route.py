@@ -24,9 +24,8 @@ from ..expert_classes import storage_expert_ids
 from ..moe_execution import ResearchSelectedMoeConfig
 from ..moe_layout import W13_PROJECTIONS, validate_moe_wire_lengths
 from .glm53_shared_fold import native_call
-from .lane import MODE_RESIDENT, MODES
 from .residency import named_resident_tensors
-from .scheme import (MOE_GROUP_SHARDS, MOE_GROUPS, ROUTES, TESSERA_BF16, TESSERA_FP8,
+from .scheme import (MODE_RESIDENT, MODES, MOE_GROUP_SHARDS, MOE_GROUPS, ROUTES, TESSERA_BF16, TESSERA_FP8,
                      moe_census_symbol_base as census_symbol_base,
                      expert_rungs_mixed, expert_role_declarations,
                      stack_effective_rungs,

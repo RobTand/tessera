@@ -80,7 +80,18 @@ for family, builder, symbol in (
 ):
     ROUTES[family].update(builder=builder, gemm_symbol=symbol)
 
+#: The residency a serve declares (``lane.serve_mode``). Here, not in ``lane``,
+#: because the routes and the contract read it and ``lane`` dispatches to them.
+TESSERA_MODE_ENV = "TESSERA_SERVE_MODE"
+MODE_RESIDENT = "resident"
+MODE_STREAMED = "streamed"
+MODES = (MODE_RESIDENT, MODE_STREAMED)
+
 __all__ = [
+    "TESSERA_MODE_ENV",
+    "MODE_RESIDENT",
+    "MODE_STREAMED",
+    "MODES",
     "NVFP4_ACTIVATION_CONTRACT",
     "e2m1_shape_reason",
     "e2m1_expert_rate_reason",

@@ -1,4 +1,4 @@
-"""``formats[].residency_modes`` is validated against lane.MODES.
+"""``formats[].residency_modes`` is validated against scheme.MODES.
 
 The formats[] validator required ``residency_modes`` but never examined it:
 a contract claiming ``["resident"]`` -- or inventing a third mode -- passed
@@ -7,7 +7,7 @@ the serve gates on (``serve_mode``, ``build_tessera_method``).  It was the
 only cross-artifact claim of its kind with no document-vs-code validator;
 ``loader_axes`` vs ``ROUTE_TP_AXES`` is the pattern this follows.
 
-Every expectation below derives from ``lane.MODES`` itself.  The mutation
+Every expectation below derives from ``scheme.MODES`` itself.  The mutation
 tests fail on the unfixed validator (``DID NOT RAISE``) because the field had
 no reader at all.
 """
@@ -21,7 +21,7 @@ from tessera.serving.contract import (                             # noqa: E402
     load_serving_contract,
     validate_serving_contract,
 )
-from tessera.serving.lane import MODES                              # noqa: E402
+from tessera.serving.scheme import MODES  # noqa: E402
 
 
 @pytest.fixture(scope="module")

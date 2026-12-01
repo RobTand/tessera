@@ -24,8 +24,7 @@ from serving_fp8_route_support import (_LAST_A, _encode_module, _install_vllm_st
 from tessera.serving import lane as serving_lane                     # noqa: E402
 from tessera.serving import native_ops                               # noqa: E402
 from tessera.serving.head_route import build_tessera_head_method     # noqa: E402
-from tessera.serving.lane import MODE_RESIDENT, MODE_STREAMED, TESSERA_MODE_ENV  # noqa: E402
-from tessera.serving.scheme import TESSERA_FP8                        # noqa: E402
+from tessera.serving.scheme import MODE_RESIDENT, MODE_STREAMED, TESSERA_FP8, TESSERA_MODE_ENV  # noqa: E402
 
 PREFIX = "language_model.lm_head"
 

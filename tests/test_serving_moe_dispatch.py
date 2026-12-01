@@ -26,8 +26,7 @@ import pytest
 torch = pytest.importorskip("torch")
 
 from tessera.serving import lane                                    # noqa: E402
-from tessera.serving.lane import TESSERA_MODE_ENV                   # noqa: E402
-from tessera.serving.scheme import TESSERA_NVFP4                    # noqa: E402
+from tessera.serving.scheme import TESSERA_MODE_ENV, TESSERA_NVFP4  # noqa: E402
 
 
 def _research_checkpoint(tp=1, backend="triton"):
