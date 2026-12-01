@@ -286,3 +286,122 @@ def test_bound_kernel_widths_recompute_from_one_route_population(monkeypatch):
         assert torch.equal(routing.rw_sorted, weights.flatten()[routing.flat_sorted.long()])
         with pytest.raises(GrammarError):
             routing.superblocks(16)
+
+
+@pytest.mark.parametrize("mixed", [False, True], ids=["uniform", "classes"])
+@pytest.mark.parametrize("entry", ["forward", "gate_up", "down_routes"])
+def test_outstanding_launch_counters_are_private(monkeypatch, mixed, entry):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    allow_cpu(monkeypatch)
+    pending = []
+    native = SimpleNamespace(routed_fused_forward=lambda *args: pending.append(args[25]),
+                             token_sum=lambda *args: None)
+    event = SimpleNamespace(record=lambda stream: None)
+    stream = SimpleNamespace(wait_event=lambda event: None)
+    monkeypatch.setattr(rf, "_ext", lambda library: native)
+    monkeypatch.setattr(rf, "_make_dispatch_resources", lambda device, kernel: rf._DispatchResources(
+        (stream, stream), event, (event, event), torch.empty(0), kernel))
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: stream)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
+    monkeypatch.setattr(torch.Tensor, "record_stream", lambda tensor, stream: None)
+    monkeypatch.setattr(rf, "_sm_count", lambda index: 1)
+    rates = (3, 3, 4, 4) if mixed else (4, 4)
+    classes = descriptors() if mixed else descriptors(((0, 2, 1024),))
+    adapter = rf.FusedRoutedWindowMoE.from_bundles(*[projection(rates) for _ in range(3)],
+                                                    expert_classes=classes)
+    issue = adapter if entry == "forward" else getattr(adapter, entry)
+    ids = torch.arange(len(rates), dtype=torch.int32).view(-1, 1)
+    args = (torch.zeros(len(rates), 128, dtype=torch.bfloat16), ids, torch.ones_like(ids).float())
+    issue(*args)
+    first = pending.copy()
+    assert first
+    if not mixed:
+        assert [c.item() for c in first] == [0] * len(first)
+    for counter in first:
+        counter.fill_(123)
+    issue(*args)
+    assert len(pending) == 2 * len(first)
+    assert [c.item() for c in first] == [123] * len(first)
+
+
+@pytest.mark.parametrize("layout", ["legacy", "piece_major"])
+@pytest.mark.parametrize("flat", [False, True])
+def test_routed_row_extent_covers_last_padded_tile(layout, flat):
+    b = dataclasses.replace(projection((4, 4), family="e4m3", rows=576), word_layout=layout)
+    required = 2 * (16 * 4 * 128)
+    rows = b.words_all.reshape(2, required)
+    for width in (required, required - 4):
+        words = rows[:, :width].contiguous()
+        probe = dataclasses.replace(b, words_all=words.flatten() if flat else words,
+            word_off=torch.tensor([0, width]), total_words=torch.full((2,), width))
+        why = rf._run_stack_reason("gate", probe, 2)
+        if width == required:
+            assert why is None
+        else:
+            assert why and "gate" in why and str(width) in why and str(required) in why
+
+
+def test_routed_extent_checks_each_declared_total():
+    b = projection((4, 4))
+    assert rf._run_stack_reason("down", b, 2) is None
+    b.total_words[1] -= 1
+    why = rf._run_stack_reason("down", b, 2)
+    assert why and "total_words" in why and "8191" in why and "8192" in why
+
+def _axis_unit(family, rates):
+    from tessera.kernel_window_gemv import Plan, WindowGemvUnit, repack_window_body
+
+    rep = repack_window_body(torch.zeros(1, len(rates), dtype=torch.int64), rates)
+    return WindowGemvUnit(rep, torch.zeros(1 << 14), torch.ones(1), 14, Plan(), family=family,
+        codes_of_state=torch.zeros(1 << 14, dtype=torch.uint8), native=torch.zeros(256, dtype=torch.uint8))
+
+
+@pytest.mark.parametrize("family", ["value", "e4m3"])
+def test_uniform_axis_preserves_each_experts_rate_placement(family):
+    from tessera.native_window_moe import WindowUnitAxis
+
+    axis = WindowUnitAxis(2, ("gate",), family=family)
+    for expert, pattern in enumerate(((1, 2), (2, 1))):
+        axis.put("gate", expert, _axis_unit(family, pattern * 64))
+    slot = axis.finish()["gate"]
+    even, odd = list(range(0, 128, 2)), list(range(1, 128, 2))
+    assert slot["perm"].tolist() == [even + odd, odd + even]
+    assert torch.equal(slot["runs"][0], slot["runs"][1])
+    bundle = PreparedGroupedWindowGemm(
+        words_all=slot["words"], table_all=slot["table"], codes_all=slot["codes"],
+        native_all=slot["native"], scale_all=slot["scale"], runs_all=slot["runs"],
+        init_all=slot["init"], has_init=slot["has_init"], word_off=slot["word_off"],
+        tile_words=slot["tile_words"], total_words=slot["total_words"], run_off=slot["run_off"],
+        perm_all=slot["perm"], rows=slot["rows"], cols=slot["cols"], experts=2,
+        window_bits=slot["window_bits"], family=family, block_m=32, block_n=64, block_k=64)
+    assert rf._run_stack_reason("gate", bundle, 2) is None
+    _runs, bdesc, _, _ = rf.projection_tables(bundle)
+    for expert in (0, 1):
+        assert torch.equal(bdesc[expert], rf.block_desc(slot["perm"][expert:expert + 1], 64, 128)[0])
+    assert not torch.equal(bdesc[0], bdesc[1])
+
+
+@pytest.mark.parametrize("mixed", [False, True], ids=["uniform", "flat"])
+def test_axis_refuses_unrepresentable_word_off(mixed):
+    from tessera.errors import GrammarError
+    from tessera.native_window_moe import WindowUnitAxis
+
+    width = 1 << 30
+    for first in (width - 1, width):
+        widths = [first, width, width - 1] if mixed else [first] * 3
+        axis = WindowUnitAxis(3, ("gate",), family="value",
+            word_runs={"gate": [(w, 1) for w in widths]} if mixed else None)
+        unit = _axis_unit("value", (4,) * 128)
+        def place():
+            for expert, words in enumerate(widths):
+                unit.rep.words = torch.empty(words, device="meta", dtype=torch.int32)
+                axis.put("gate", expert, unit)
+            return axis.finish()["gate"]["word_off"]
+        if first < width:
+            assert place().dtype == torch.int32
+        else:
+            with pytest.raises(GrammarError, match=r"word_off.*2147483648.*int32"):
+                place()
