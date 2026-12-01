@@ -60,17 +60,17 @@ template<class T>
 __device__ __forceinline__ uint4 read_eight(const T* x, int64_t left, bool vector) {
     static_assert(sizeof(T) == 2);
     int t = threadIdx.x;
-    if (vector) {
-        uint4 packed{};
-        if (8 * t < left)
-            __builtin_memcpy(&packed, __builtin_assume_aligned(x + 8 * t, 16), sizeof(packed));
+    if (vector && 8 * t + 8 <= left) {
+        uint4 packed;
+        __builtin_memcpy(&packed, __builtin_assume_aligned(x + 8 * t, 16), sizeof(packed));
         return packed;
     }
     Half8 bits{};
 #pragma unroll
-    for (int e = 0; e < 8; ++e)
-        if (t + e * quant_threads < left)
-            bits[e] = __builtin_bit_cast(uint16_t, x[t + e * quant_threads]);
+    for (int e = 0; e < 8; ++e) {
+        int at = vector ? 8 * t + e : t + e * quant_threads;
+        if (at < left) bits[e] = __builtin_bit_cast(uint16_t, x[at]);
+    }
     return __builtin_bit_cast(uint4, bits);
 }
 
@@ -93,20 +93,27 @@ struct FirstNaN {
     }
 };
 
+template<int Cache, class Visit>
+__device__ __forceinline__ void quant_tiles(int64_t k, Visit visit) {
+    if constexpr (Cache) {
+#pragma unroll
+        for (int i = 0; i < Cache; ++i)
+            if (i * quant_tile < k) visit(i, i * quant_tile);
+    } else {
+        for (int64_t col = 0; col < k; col += quant_tile) visit(0, col);
+    }
+}
+
 template<int Cache, class T>
 __device__ __forceinline__ void fp8_row(const T* x, uint8_t* q, float* scales, int64_t k) {
     __shared__ float wave_maxima[quant_threads / 32], scale;
     __shared__ unsigned long long first;
     int t = threadIdx.x;
-    bool vector = k % 8 == 0 && !(uintptr_t(x) % 16) && !(uintptr_t(q) % 8);
+    bool vector = !(uintptr_t(x) % 16) && !(uintptr_t(q) % 8);
     uint4 cache[Cache ? Cache : 1];
-    int64_t tiles = Cache ? Cache : (k + quant_tile - 1) / quant_tile;
     float amax = 0.f;
     FirstNaN nan;
-#pragma unroll
-    for (int64_t i = 0; i < tiles; ++i) {
-        int64_t col = i * quant_tile;
-        if (col >= k) break;
+    quant_tiles<Cache>(k, [&](int i, int64_t col) {
         uint4 packed = read_eight(x + col, k - col, vector);
         if constexpr (Cache) cache[i] = packed;
         Half8 bits = __builtin_bit_cast(Half8, packed);
@@ -120,7 +127,7 @@ __device__ __forceinline__ void fp8_row(const T* x, uint8_t* q, float* scales, i
                 nan.consider(fabsf(unpack_half<T>(bits[e])), col + 8 * t + e);
         }
         amax = nan_propagating_max(amax, peak);
-    }
+    });
     amax = wave32_max_f32(amax);
     if (!(t & 31)) wave_maxima[t / 32] = amax;
     if (!t) first = ~0ull;
@@ -136,31 +143,33 @@ __device__ __forceinline__ void fp8_row(const T* x, uint8_t* q, float* scales, i
         if (nan.order == first) scales[blockIdx.x] = scale = divide_rn(nan.value, 448.f);
         __syncthreads();
     }
-#pragma unroll
-    for (int64_t i = 0; i < tiles; ++i) {
-        int64_t col = i * quant_tile;
-        if (col >= k) break;
+    quant_tiles<Cache>(k, [&](int i, int64_t col) {
         uint4 packed;
         if constexpr (Cache) packed = cache[i];
         else packed = read_eight(x + col, k - col, vector);
         Half8 bits = __builtin_bit_cast(Half8, packed);
+        bool whole = vector && col + 8 * t + 8 <= k;
         Byte8 out{};
 #pragma unroll
         for (int e = 0; e < 8; ++e) {
             out[e] = f32_to_ocp_e4m3fn_rne(divide_rn(unpack_half<T>(bits[e]), scale));
-            if (!vector && col + t + e * quant_threads < k)
-                q[col + t + e * quant_threads] = out[e];
+            int64_t at = col + (vector ? 8 * t + e : t + e * quant_threads);
+            if (!whole && at < k) q[at] = out[e];
         }
-        if (vector && col + 8 * t < k) {
+        if (whole) {
             uint2 bytes = __builtin_bit_cast(uint2, out);
             __builtin_memcpy(__builtin_assume_aligned(q + col + 8 * t, 8), &bytes, sizeof(bytes));
         }
-    }
+    });
 }
 
 template<class T> __global__ __launch_bounds__(quant_threads)
 void rdna_fp8_per_token_dynamic_kernel(const T* input, uint8_t* codes, float* scales, int64_t k) {
     // Four uint4 values per lane hold 8192 inputs until the block has its scale.
+    if (!k) {
+        if (!threadIdx.x) scales[blockIdx.x] = 1.f / (448.f * 512.f);
+        return;
+    }
     int64_t row = int64_t(blockIdx.x) * k;
     if (k <= 4 * quant_tile) fp8_row<4>(input + row, codes + row, scales, k);
     else fp8_row<0>(input + row, codes + row, scales, k);
