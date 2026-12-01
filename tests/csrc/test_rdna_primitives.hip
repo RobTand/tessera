@@ -81,7 +81,7 @@ static void check_observation(const Observation& y, size_t i, float x, uint32_t 
     equal("nib-byte", b, y.nib_byte, nearest(nibble, e4));
     equal("encode-fp8", i, y.fp8, nearest(x, e4));
     equal("encode-fp4", i, y.fp4, nearest(x, e2));
-    equal("encode-scale", i, y.scale, nearest(std::fmax(0.f, x), e4));
+    equal("encode-scale", i, y.scale, nearest(x > 0.f ? x : 0.f, e4));
     for (int j = 0; j < 8; ++j) {
         float n = nib_value(word >> (4 * j));
         uint16_t half = __builtin_bit_cast(uint16_t, (_Float16)n);
@@ -349,6 +349,8 @@ int main(int argc, char** argv) {
     std::vector<float> xs = {INFINITY, -INFINITY, NAN, -NAN, 449.f, -449.f};
     add_edges(xs, e4);
     add_edges(xs, e2);
+    for (uint32_t h = 0; h < 65536u; ++h)
+        xs.push_back(__builtin_bit_cast(float, h << 16));
     for (size_t i = 0; i < xs.size(); ++i)
         check_observation(observe(i, xs[i], i * 0x7654321u), i, xs[i], i * 0x7654321u);
     check_panel<11, 4>(); check_panel<11, 8>(); check_panel<11, 16>();

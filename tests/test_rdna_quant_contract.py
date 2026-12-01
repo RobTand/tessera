@@ -77,15 +77,45 @@ def test_loader_refuses_before_jit(monkeypatch, arch, retained, error, message):
         rdna_quant.fp8_per_token_dynamic(SimpleNamespace(is_cuda=True, device=torch.device("cuda", 0)))
 
 
+def test_loader_stages_sources_and_keeps_cache_intermediates(monkeypatch, tmp_path):
+    torch = pytest.importorskip("torch")
+    from torch.utils import cpp_extension
+    from tessera import rdna_quant
+
+    calls = []
+
+    def fake_load(**kwargs):
+        calls.append(kwargs)
+        return SimpleNamespace()
+
+    build_dir = tmp_path / f"build{rdna_quant.GUARDED_BUILD_SUFFIX}"
+    build_dir.mkdir()
+    monkeypatch.setattr(cpp_extension, "_get_build_directory", lambda *args, **kwargs: str(build_dir))
+    monkeypatch.setattr(cpp_extension, "load", fake_load)
+    monkeypatch.setattr(rdna_quant, "ensure_toolchain_on_path", lambda _torch: None)
+    monkeypatch.setattr(rdna_quant, "pin_build_arch", lambda _arch, _torch: None)
+    rdna_quant._load.cache_clear()
+    try:
+        rdna_quant._load("gfx1201")
+    finally:
+        rdna_quant._load.cache_clear()
+    assert len(calls) == 1
+    assert calls[0].get("keep_intermediates", True) is True
+    assert Path(calls[0]["sources"][0]).parent == build_dir
+    for name in ("rdna_quant.cu", "rdna_quant.cuh", "rdna_wmma.cuh"):
+        assert (build_dir / name).is_file()
+
+
 def test_python_quantizers_on_rdna_device():
     torch = pytest.importorskip("torch")
     if not torch.version.hip or not torch.cuda.is_available():
         pytest.skip("requires a ROCm wave32 device")
+    from tessera.rdna_quant import SUPPORTED_RDNA_ARCHS, e2m1_group16_ue4m3_static, fp8_per_token_dynamic
+
     device = torch.cuda.get_device_properties(torch.cuda.current_device())
-    if device.gcnArchName.split(":", 1)[0] not in {"gfx1151", "gfx1201"}:
+    if device.gcnArchName.split(":", 1)[0] not in SUPPORTED_RDNA_ARCHS:
         pytest.skip(f"RDNA quantizer test does not target {device.gcnArchName}")
     from experiments.routed_pair_oracle import e2m1_table
-    from tessera.rdna_quant import e2m1_group16_ue4m3_static, fp8_per_token_dynamic
 
     table = e2m1_table("cpu")
     assert table.tolist() == list(E2M1_VALUES)

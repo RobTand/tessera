@@ -10101,21 +10101,18 @@ The wheel ships the runtime contract and the native sources under
 
 The plugin and producer read the same `runtime_contract.json` through
 `contract.contract_path()`. The window GEMV loader resolves its published
-source through `ext.native_source_path`. The standalone RDNA quantizers
-compile `rdna_quant.cu` with `rdna_quant.cuh` and `rdna_wmma.cuh` for
-`gfx1151` or `gfx1201`. The package source digest covers all three files.
+source through `ext.native_source_path`, so the published `source` and the
+compiled file are one inode (#134). The standalone RDNA quantizers compile
+`csrc/rdna_quant.cu` with `csrc/rdna_quant.cuh` and `csrc/rdna_wmma.cuh`, and
+the package source digest covers all `.cu` and `.cuh` sources.
 
-The one-hot WMMA test checks the accumulator coordinates and that both operands
-use the same K coordinates. A common permutation of K preserves the dot product.
-The LDS panel maps one 32-bit word per read. Consecutive words of one row
-lie at least 16 words apart. A contiguous 64-bit or 128-bit read of that
-row needs a different layout.
-
-`tests/test_packaging.py` checks that each package-data glob matches a file
-and that the globs cover every runtime data file in the tree.
-`tools/check_wheel.py` checks that the wheel contains each file the globs select.
-It then installs the wheel into an empty directory and checks the plugin entry
-point, runtime contract and published native extension sources.
+`tests/test_packaging.py` refuses either half of the package-data table on its
+own: a glob that matches no file, and a runtime data file no glob covers.
+`tools/check_wheel.py` checks that a built wheel contains every file those
+globs select, installs it with no dependencies into an empty directory with the
+source tree off the path, and verifies the plugin entry point, runtime contract
+and published native extension sources; CI runs it on every push and the
+publish job runs it on the bytes it is about to upload.
 
 **What the wheel deliberately does not ship.** `src/tessera/_dev/` is the
 repository's own tooling -- the merge-suite deadline helper
@@ -10264,6 +10261,29 @@ the checkout. Both loaders pass `keep_intermediates=False` so torch removes it
 after the build, and `.gitignore` carries
 `src/tessera/serving/csrc/*.hip` for the build that died before the cleanup
 ran. It is a build intermediate and never a tree artifact.
+
+#### 5.3.2 Standalone RDNA WMMA primitives and activation quantizers
+
+`src/tessera/serving/csrc/rdna_wmma.cuh`, `rdna_quant.cuh`, `rdna_quant.cu` and
+`src/tessera/rdna_quant.py` provide standalone Wave32 RDNA3.5 (`gfx1151`) and
+RDNA4 (`gfx1201`) WMMA/LDS primitives and activation quantizers
+(`fp8_per_token_dynamic`, `e2m1_group16_ue4m3_static`). Because torch hipifies
+beside its input paths, `rdna_quant._load` stages hashed copies of those three
+files inside its guarded JIT build directory so read-only installed wheels stay
+unmodified, `src/tessera/serving/csrc/*.hip` remains empty, and warm-cache
+processes reuse the compiled `.so` without rebuilding on every start. The
+loader checks `refuse_build("tessera_rdna_quant")` and `SUPPORTED_RDNA_ARCHS`
+before touching JIT.
+
+The standalone driver (`tests/csrc/test_rdna_primitives.hip`) verifies every
+BF16 bit pattern (all 65,536 values), codebook edge values, the 32-bit
+bank-free LDS panel layout (contiguous 64- or 128-bit row reads require a
+different layout), and all 4,096 one-hot WMMA coordinates confirming both
+operands share the same K coordinate mapping per target. On NaN inputs,
+`fp8_per_token_dynamic` propagates NaN through the row scale and codes, whereas
+`e2m1_group16_ue4m3_static` currently clamps a NaN group scale to `0x00`
+(signed zero codes); that unpublished NaN boundary is tracked in #1845 pending
+measurement of vLLM's `scaled_fp4_quant` and a cross-vendor decision.
 
 What this does **not** establish: that any Tessera family serves on any AMD
 device. The backend layer makes the build honest about which compiler and
