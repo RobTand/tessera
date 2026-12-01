@@ -2415,6 +2415,7 @@ ts_py_library(
         "//src/tessera:__init___cycle",
         "//src/tessera:bf16_route_cycle",
         "//src/tessera:regdirect_routed",
+        "//src/tessera:serving/__init__",
         "//src/tessera:two_term_fp8",
         "//src/tessera:two_term_fp8_cuda",
         ":regdirect_stage1/bench_stage1",

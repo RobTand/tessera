@@ -32,7 +32,7 @@ def _ext():
 
 
 def quantize_e4m3_two_term_packed(x: torch.Tensor, *, pad_zero_row: bool = False):
-    """Return codes [2, rows + pad, K] and FP32 scales [2, rows] for the routed dispatcher."""
+    """Return codes [2, rows + pad, K] and FP32 scales [2, rows] in the routed-dispatcher layout."""
     if x.ndim != 2:
         raise ValueError("expected a 2-D activation")
     if min(x.shape) == 0:
