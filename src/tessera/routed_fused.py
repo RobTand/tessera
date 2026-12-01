@@ -574,12 +574,14 @@ def build_library(module: str, source_module: str, compile_fn):
         pin_build_arch,
         platform_token,
         probed_platform_token,
+        retained_flags_match,
     )
 
     from .jit_build_lock import GUARDED_BUILD_SUFFIX, jit_build_lock
     from .load_built import load_built
     if (retained := load_built(module, torch=torch, platform_token=platform_token,
-                               probed_platform_token=probed_platform_token)) is not None:
+                               probed_platform_token=probed_platform_token,
+                               retained_flags_match=retained_flags_match)) is not None:
         return retained
 
     ensure_toolchain_on_path(torch)

@@ -17,7 +17,7 @@ def refuse_build(module: str) -> None:
         raise RuntimeError(f"{module}: TESSERA_LOAD_BUILT has no retained loader for this library")
 
 
-def load_built(module: str, *, torch, platform_token, probed_platform_token):
+def load_built(module: str, *, torch, platform_token, probed_platform_token, retained_flags_match):
     if ENV not in os.environ:
         return None
     from .native_identity import loaded_native_identity
@@ -31,8 +31,11 @@ def load_built(module: str, *, torch, platform_token, probed_platform_token):
     if len(rows) != 1:
         raise RuntimeError(f"{module}: build.json must name exactly one retained library")
     row = rows[0]
+    cflags = row.get("cflags")
+    if not isinstance(cflags, list) or any(not isinstance(flag, str) for flag in cflags):
+        raise RuntimeError(f"{module}: build.json has incomplete cflags")
     token = probed_platform_token(torch=torch)
-    if platform_token(torch=torch) != token or f"code={token}" not in " ".join(row["cflags"]):
+    if platform_token(torch=torch) != token or not retained_flags_match(token, cflags):
         raise RuntimeError(f"{module}: retained library platform does not match the device")
     expected = row["library_so_sha256"]
     canonical = row["library_canonical_code_sha256"]
