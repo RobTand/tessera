@@ -285,3 +285,10 @@ def test_actual_launch_failure_remains_a_refusal():
     lib._launch = lambda *args: 9
     with pytest.raises(RuntimeError, match="cudaError 9"):
         lib.launch(mf._Params(), 1, 0)
+
+
+def test_cuda_build_targets():
+    for token, target in [("sm_80", "80"), ("sm_86", "86"), ("sm_121", "121a")]:
+        assert mf.build_flags(token)[-1] == f"-gencode=arch=compute_{target},code=sm_{target}"
+    with pytest.raises(ValueError, match="sm_80.*sm_75"):
+        mf.build_flags("sm_75")
