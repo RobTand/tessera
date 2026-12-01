@@ -542,6 +542,32 @@ Its resource registry entry holds only streams, events and the tensor-free bindi
 they retire only with a serving default switch, after G3 v2, an end-to-end serve and Rob's approval.
 The module stays outside `tessera.serving` until serving selects it; the selecting call sites also declare its native library in `runtime_contract.json`.
 
+## Standalone RDNA register-direct W4A8
+
+`tessera.rdna_fragment_wire` repacks disk BODY codes for `TESSERA_E4M3_K1` at load time.
+It sorts original 16-column groups by rate within each expert. Rates range from 1 to 8 and window widths from 10 to 14.
+Each projection stores 32R dwords per 64×16 tile. Lane `u + 16h` stores row `16b + u` and column `8h + j` in field `8b + j`.
+Fields start at the low bit. Word q is at `32q + lane`.
+Each wave starts from 16 `int16` column states. Four waves use 128 seed bytes per tile, group and projection, including tails.
+
+`tessera.rdna_regdirect.resident_bytes` prices words, seeds, permutations, rate prefixes, expert offsets, physical tables and FP32 row scales.
+For E experts, P projections, G groups, N rows and T = ceil(N/64), it charges
+`128*T*P*(sum(R[e,g]) + E*G) + 4*E*(2*G+1) + 8*(E+1) + Et*Pt*2**L + 4*E*P*N` bytes.
+Sum rates across experts and groups. Et and Pt count physical tables along each axis.
+A layer can pass Et=0 when an earlier layer already counted its checkpoint-wide table.
+
+The kernel uses the Wave32 primitives and JIT loader in §5.3.2.
+`gfx1201` consumes E4M3FN directly. `gfx1151` widens both K halves to FP16.
+Verification on `gfx1151` is compile-only. This kernel has never run on `gfx1151` hardware.
+The activation panel and tables use `256 + Pt * 2**L` LDS bytes per workgroup.
+At L=14, one table takes 16,640 bytes and two take 33,024 bytes including the panel.
+In 64 KiB per CU (128 KiB per WGP) LDS mode, one CU can hold three single-table workgroups or one two-table workgroup.
+
+`route` sorts routes. Gate/up writes sorted BF16 rows after SwiGLU. Down writes weighted BF16 rows in flat route order.
+`token_sum_shared` rounds the ordered route sum to BF16 before adding the shared expert. `dump` decodes each expert independently.
+The serving plugin has no entry for this kernel. Flux submits the CPU tests to BuildBuddy.
+The coordinator schedules the `gfx1201` device comparisons and the `gfx1151 --compile-only` check with `tests/csrc/check_rdna_regdirect.py`.
+
 ## Register-direct fragment wire (stage 1; not a serving path)
 
 The CPU fragment repack is available in `tessera.fragment_wire` for the register-direct routed build.
