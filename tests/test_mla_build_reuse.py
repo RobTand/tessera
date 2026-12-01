@@ -184,6 +184,21 @@ def test_interrupted_manifest_publication_can_retry(native_build, monkeypatch):
     assert build._read_retained() == build.manifest
 
 
+def test_stale_build_ninja_from_another_selector_is_refused(native_build, monkeypatch):
+    def stale_compile(**kw):
+        root = Path(kw['build_directory'])
+        root.mkdir(parents=True, exist_ok=True)
+        path = root / (kw['name'] + '.so')
+        path.write_bytes(b'fake linked DSO')
+        (root / 'build.ninja').write_text('fake selected build recipe tessera_mla_prefill_otherselector00')
+        return str(path)
+
+    monkeypatch.setattr(mla, 'load', stale_compile)
+    with pytest.raises(RuntimeError, match='build.ninja does not describe'):
+        mla.MlaPrefillBuild(native_build.root)
+    assert not list(native_build.root.glob('*.manifest.json'))
+
+
 def test_retained_launch_configures_on_query_device(native_build, monkeypatch):
     from contextlib import contextmanager
 
