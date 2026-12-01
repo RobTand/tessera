@@ -46,6 +46,9 @@ Each delta uses native as its baseline. The combined graphs measure the actual c
 | Gate/up | 169.044 | 168.922 | -0.122 | -0.07% | -1.539 | -0.92% |
 | Down | 73.766 | 73.837 | +0.072 | +0.10% | -0.055 | -0.08% |
 
+The native gate/up times differed by 1.29 µs between orders. The fused mean was 1.54 µs lower.
+Neither order showed added gate/up overhead at this boundary.
+
 ## Method
 
 The exclusive Flux job used sparklina, one NVIDIA GB10, PyTorch 2.13.0+cu130 and the pinned IMG-N container.
@@ -59,14 +62,16 @@ Tokens/J is the mean of each order's reciprocal warm energy per token. The measu
 
 The standalone CUDA entry point returns two E4M3 planes and their per-row FP32 scales.
 `quantize_e4m3_two_term_packed(x, pad_zero_row=True)` returns codes of shape `[2, rows + 1, K]` and scales of shape `[2, rows]`.
-The routed dispatcher can use both allocations directly.
+No dispatcher calls this entry point yet. `prepare_input` still runs the eager path for two-term activations.
+The fused entry point refuses non-contiguous inputs and inputs with zero rows. The eager path accepts both.
 One block handles each input row. An extra block writes the zero sentinel into both planes.
-Through 8192 columns, the block reads input once and reuses shared memory for the FP32 residual. Wider rows reread input.
+The timed revision cached rows through 8192 columns. The revised kernel caches as many FP32 columns as fit beside the reduction in 48 KiB.
+It reads each cached input once and reuses its shared memory for the residual. Wider rows reread input.
 The aligned cached kernels emit 128-bit input loads. Their stores pack eight BF16/FP16-derived codes or four FP32-derived codes per instruction. Odd widths and misaligned views use the scalar path.
 Both terms use correctly rounded division by the FP32 scale. Separate FP32 multiply and subtract preserve the reference residual.
 A zero scale preserves the reference's signed-zero bytes. Nonfinite rows trigger a device assertion.
 
-The tested implementation is `d3ec4dd9a21d379a9ee26704e067a8cb9c985f4a`. The reference is `c486e994`.
+The timed implementation is `d3ec4dd9a21d379a9ee26704e067a8cb9c985f4a`. The reference is `c486e994`.
 The receipt root is `/mnt/shared/flux-jobs/tessera-fused-quant-hQNqPmtT`.
 The container digest is `sha256:5be13705acaecc7b4aaf342a84f80d67844c9970ff8375bf9fbeecc9c98ce84a`.
 
@@ -81,8 +86,9 @@ The container digest is `sha256:5be13705acaecc7b4aaf342a84f80d67844c9970ff8375bf
 | Before implementation | Flux `f5qP9dmbXAo`, exit 1. `ModuleNotFoundError: No module named 'tessera.two_term_fp8_cuda'`. The three isolated nonfinite cases reported `AssertionError: Traceback (most recent call last):` at test line 106. |
 | Before negative-view fix | Flux `f5qRks6SQej`, exit 1. All three widths failed the byte comparison at `test_two_term_fp8_cuda.py:40` with `AssertionError: assert False`. |
 
-The parity matrix crossed row counts 1, 2, 4, 8, 16, 64 and 256 with widths 16, 127, 128, 1024, 4096, 8192 and 12448.
+The original parity matrix crossed row counts 1, 2, 4, 8, 16, 64 and 256 with widths 16, 127, 128, 1024, 4096, 8192 and 12448.
 Every shape ran with BF16, FP16 and FP32 input and both padding modes.
 It also covered exact E4M3 values, subnormals, signed zero, negative-only rows, rounding ties, misaligned input and lazy negative views.
+The revised matrix adds width 12449 to exercise the uncached scalar kernel for each dtype.
 The graph replay test changed the input twice, compared all output bytes and checked the cumulative PyTorch allocation counter on each replay.
 Served KL and end-to-end token throughput remain unmeasured.

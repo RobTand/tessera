@@ -42,7 +42,7 @@ def check_bytes(result, x, pad):
 
 @cuda
 @pytest.mark.parametrize("m", (1, 2, 4, 8, 16, 64, 256))
-@pytest.mark.parametrize("k", (16, 128, 1024, 4096, 8192, 12448, 127))
+@pytest.mark.parametrize("k", (16, 127, 128, 1024, 4096, 8192, 12448, 12449))
 @pytest.mark.parametrize("dtype", dtypes)
 def test_parity(m, k, dtype):
     from tessera.two_term_fp8_cuda import quantize_e4m3_two_term_cuda
@@ -106,6 +106,9 @@ def test_graph_replays_new_input_without_allocation():
 @cuda
 @pytest.mark.parametrize("value", ["nan", "inf", "-inf"])
 def test_nonfinite_input_fails_on_device(value):
+    from tessera.two_term_fp8_cuda import _ext
+
+    _ext()  # Build before the subprocess timeout starts.
     # A device assertion invalidates the CUDA context. Give each case its own process.
     script = """
 import sys, torch
