@@ -96,29 +96,22 @@ ts_py_library(
         "serving/backend.py",
         "serving/bf16_route.py",
         "serving/census.py",
-        "serving/compile_identity.py",
-        "serving/config.py",
         "serving/contract.py",
         "serving/e4m3_prefill.py",
         "serving/ext.py",
         "serving/fp8_gemv.py",
         "serving/fp8_route.py",
-        "serving/glm53_empty_rope.py",
-        "serving/glm53_graphs.py",
         "serving/glm53_prefill.py",
         "serving/glm53_shared_fold.py",
-        "serving/head_route.py",
         "serving/lane.py",
         "serving/mhc_fusion.py",
         "serving/mla_prefill.py",
         "serving/mla_sparse_sm120.py",
         "serving/moe_route.py",
-        "serving/mtp_draft_lifetime.py",
         "serving/native_ops.py",
         "serving/native_window.py",
         "serving/nvfp4_moe_route.py",
         "serving/nvfp4_route.py",
-        "serving/projection_routes.py",
         "serving/runtime_image.py",
         "serving/scheme.py",
         "serving/sharding.py",
@@ -165,15 +158,12 @@ ts_py_library(
         ":routed_class_dispatch",
         ":scale_channel",
         ":serving/activation_attestation",
-        ":serving/endpoint_runtime",
+        ":serving/compile_identity",
         ":serving/flags",
-        ":serving/graph_equivalence",
         ":serving/method_rebuild",
-        ":serving/mtp_draft_shards",
         ":serving/residency",
         ":serving/source_identity",
         ":serving/stock_interface",
-        ":serving/weights_mapper",
         ":shared_candidate",
         ":source_profiles",
         ":structure",
@@ -843,6 +833,37 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "serving/compile_identity",
+    srcs = [
+        "serving/compile_identity.py",
+    ],
+    deps = [
+        ":__init___cycle",
+    ],
+)
+
+ts_py_library(
+    name = "serving/config_cycle",
+    srcs = [
+        "serving/config.py",
+        "serving/mtp_draft_lifetime.py",
+        "serving/projection_routes.py",
+    ],
+    deps = [
+        ":__init___cycle",
+        ":bf16_route_cycle",
+        ":kernel_a4",
+        ":metadata",
+        ":serving/compile_identity",
+        ":serving/glm53_empty_rope",
+        ":serving/glm53_graphs",
+        ":serving/head_route",
+        ":serving/mtp_draft_shards",
+        ":serving/weights_mapper",
+    ],
+)
+
+ts_py_library(
     name = "serving/dense_ownership",
     srcs = [
         "serving/dense_ownership.py",
@@ -873,6 +894,32 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "serving/glm53_empty_rope",
+    srcs = [
+        "serving/glm53_empty_rope.py",
+    ],
+    deps = [
+        ":__init___cycle",
+        ":bf16_route_cycle",
+        ":serving/flags",
+        ":serving/stock_interface",
+    ],
+)
+
+ts_py_library(
+    name = "serving/glm53_graphs",
+    srcs = [
+        "serving/glm53_graphs.py",
+    ],
+    deps = [
+        ":__init___cycle",
+        ":bf16_route_cycle",
+        ":serving/graph_equivalence",
+        ":serving/stock_interface",
+    ],
+)
+
+ts_py_library(
     name = "serving/glm53_nope",
     srcs = [
         "serving/glm53_nope.py",
@@ -888,6 +935,17 @@ ts_py_library(
     name = "serving/graph_equivalence",
     srcs = [
         "serving/graph_equivalence.py",
+    ],
+)
+
+ts_py_library(
+    name = "serving/head_route",
+    srcs = [
+        "serving/head_route.py",
+    ],
+    deps = [
+        ":__init___cycle",
+        ":bf16_route_cycle",
     ],
 )
 
