@@ -674,6 +674,7 @@ by shape, dtype and bytes. Unequal tables refuse in both development and
 certified modes; generator names and profile identity are not the criterion.
 Both A4 readers probe native FP4 MMA on the target CUDA device.
 They cache the result by device index, compute capability, Triton build name and version.
+The uniform span-two reader includes every point bit in the tile index limit.
 The quality helper takes `--quality-structure` and
 records each actual served recipe and encoder byte count independently.
 This reader admits served fourteen-bit WINDOW and research twelve-bit WINDOW.

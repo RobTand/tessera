@@ -193,18 +193,6 @@ def build_code_nibbles(subset_nibbles: torch.Tensor, points: int, arity: int) ->
     return (sub[:, :, 0] | (sub[:, :, 1] << 4)).reshape(-1).to(torch.uint8).contiguous()
 
 
-def _check_span2_geometry(unit, context):
-    field = unit.rate - 1
-    stride = (unit.rows // unit.arity) * field
-    divisor = math.gcd(math.gcd(stride, 2 * field), 8)
-    worst = 0 if divisor >= 8 else 8 - divisor
-    if worst + 2 * field > 16:
-        raise GrammarError(
-            f"{context}: the point fields can start at bit {worst} mod 8 and "
-            f"two {field}-bit points need {worst + 2 * field} bits; the "
-            "span-2 decode reads 16 and does not widen silently")
-
-
 @dataclass(frozen=True)
 class A4UnitStack:
     """``E`` same-geometry span-2 bundles for the grouped operator.
@@ -268,15 +256,7 @@ class A4UnitStack:
                 yield field.name, value
 
     def _check(self, context: str) -> None:
-        if self.arity != 2:
-            raise GrammarError(f"{context}: the span-2 pair decode needs arity 2")
-        if self.half != 16:
-            raise GrammarError(f"{context}: the LUT plane is one nibble per 16 columns")
-        if self.code_nibbles.shape[1] != 4 * (1 << (self.rate - 1)):
-            raise GrammarError(
-                f"{context}: the code table holds 4*points = "
-                f"{4 * (1 << (self.rate - 1))} entries")
-        _check_span2_geometry(self, context)
+        _check_span2_geometry(self, self.code_nibbles.shape[1], self.label_lut.shape[1], context)
 
 
 @dataclass(frozen=True)
@@ -374,31 +354,30 @@ class A4Unit:
                       memory=self.memory, half=self.half, global_scale=self.global_scale)
 
     def _check(self, context: str) -> None:
-        if self.arity != 2:
-            raise GrammarError(
-                f"{context}: the span-2 pair decode is defined for arity 2 (the "
-                f"shipping E2M1x2 grid); this unit is arity {self.arity}")
-        if self.half != 16:
-            raise GrammarError(
-                f"{context}: the LUT scale plane is one nibble per 16 columns; "
-                f"this unit's group is {self.half}")
-        if self.cols % self.half:
-            raise GrammarError(f"{context}: {self.cols} columns is not whole groups")
-        if self.code_nibbles.numel() != (4 * (1 << (self.rate - 1))):
-            raise GrammarError(
-                f"{context}: the code table holds 4*points = "
-                f"{4 * (1 << (self.rate - 1))} entries; got {self.code_nibbles.numel()}")
-        _check_span2_geometry(self, context)
-        if self.label_lut.numel() != (1 << (self.memory + 1)):
-            raise GrammarError(
-                f"{context}: the label LUT holds 2^(memory+1) = "
-                f"{1 << (self.memory + 1)} windows; got {self.label_lut.numel()}")
-        span = self.cols * max(self.rows // self.arity * 2,
-                               self.rows // self.arity + 8)
-        if span >= (1 << 31) - 8:
-            raise GrammarError(
-                f"{context}: this tile's largest plane bit index is {span}, which "
-                "the int32 addressing these kernels use cannot hold")
+        _check_span2_geometry(self, self.code_nibbles.numel(), self.label_lut.numel(), context)
+
+
+def _check_span2_geometry(unit, code_entries, label_entries, context):
+    if unit.arity != 2:
+        raise GrammarError(f"{context}: the span-2 pair decode needs arity 2")
+    if unit.half != 16 or unit.cols % unit.half:
+        raise GrammarError(f"{context}: LUT scales need whole groups of 16 columns")
+    field = unit.rate - 1
+    if code_entries != 4 * (1 << field):
+        raise GrammarError(f"{context}: the code table holds 4*points = {4 * (1 << field)} entries")
+    if label_entries != 1 << (unit.memory + 1):
+        raise GrammarError(f"{context}: the label LUT holds {1 << (unit.memory + 1)} windows")
+    steps = unit.rows // unit.arity
+    pairs = steps // 2
+    stride = steps * field
+    # All pair offsets are multiples of this divisor, including the column stride.
+    worst = 8 - math.gcd(stride, 2 * field, 8)
+    if worst + 2 * field > 16:
+        raise GrammarError(f"{context}: two {field}-bit points at bit {worst} exceed the 16-bit read")
+    # The select plane has eight pad bits per column. Each pair has a two-bit label.
+    span = unit.cols * max(pairs + 8, 2 * pairs, stride)
+    if span > 1 << 31:
+        raise GrammarError(f"{context}: the largest plane needs {span} bits, beyond the tile's int32 index range")
 
 
 # ---------------------------------------------------------------------------
