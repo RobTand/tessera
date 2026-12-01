@@ -9,12 +9,15 @@ checkpoint carries.  The GEMV is held to a derived fp32 tolerance instead,
 since split-K sums in a different order.
 """
 
+import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 import torch
 import box_artifacts
+from child_env import child_env
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -597,6 +600,44 @@ def test_the_gemv_reads_a_bf16_table():
         got = unit.gemv(x)
         want = x.float() @ tile.t()
         assert float((got - want).abs().max() / want.abs().max()) < 2e-6, m
+
+
+@pytest.mark.parametrize("requested", [None, 64])
+def test_gemv_launch_uses_only_live_k_chunks(monkeypatch, requested):
+    kw = _kw()
+    kernel = MagicMock()
+    monkeypatch.setattr(kw, "_gemv_kernel", kernel)
+    x = torch.ones(1, 17)
+    kw._gemv_impl(x, None, None, None, None, None, torch.ones(16),
+                  16, 17, 14, 4, kb=16, split=requested)
+    assert kernel.__getitem__.call_args.args[0] == (1, 2)
+
+
+def _check_split_cancellation(device, rows, cols):
+    kw = _kw()
+    dtype = torch.bfloat16 if device == "cuda" else torch.float32
+    body = torch.zeros(rows, cols, dtype=torch.uint8, device=device)
+    table = torch.ones(1 << 14, dtype=dtype, device=device)
+    scale = torch.full((rows,), 4., device=device)
+    unit = kw.prepare_window_values(body, (4,) * cols, 14, table, scale, device=device)
+    x = torch.zeros(1, cols, dtype=dtype, device=device)
+    x[0, 0], x[0, cols // 2] = 2.**127, -(2.**127)
+    torch.testing.assert_close(unit.gemv(x), torch.zeros_like(scale)[None], atol=0, rtol=0)
+    x.zero_()[0, -1] = 2
+    torch.testing.assert_close(unit.gemv(x), torch.full_like(scale, 8)[None], atol=0, rtol=0)
+
+
+def test_gemv_scales_after_split_reduction_on_cpu():
+    _kw()
+    subprocess.run(
+        [sys.executable, "-c", "from test_kernel_window import _check_split_cancellation; "
+         "_check_split_cancellation('cpu', 8, 16)"],
+        env=child_env(TRITON_INTERPRET="1"), cwd=Path(__file__).parent, check=True, timeout=120)
+
+
+@cuda
+def test_gemv_scales_after_split_reduction_on_cuda():
+    _check_split_cancellation("cuda", 512, 2048)
 
 
 @cuda
