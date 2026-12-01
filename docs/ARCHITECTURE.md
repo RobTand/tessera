@@ -1689,6 +1689,10 @@ The existing MLA loader now shares one build owner with the CPU experiment
 row. It retains the final DSO and verifies source, selector, flags, compiler,
 header, image declaration and artifact identity before reuse. A required
 retained build cannot silently compile; runtime loading still requires SM121.
+Cold builds share a directory lock across selectors. Each builder publishes its
+manifest after it retains the recipe and executable. Readers verify their hashes.
+The Python launcher serializes host calls per query device and variant because
+the retained DSO shares the configuration flag across handles.
 The generic loader retains the original schedule by default. The existing
 default-off `TESSERA_RESEARCH_MLA_MASK_SKIP` backend explicitly selects the
 pass-buffer schedule and emits `mg_mask_skip_pass_buffers`; no new flag or
@@ -1961,7 +1965,8 @@ Its stock name, conversions and residency path remain inherited. Only eager
 pure-prefill BF16 queries, 32 heads, latent 512/no RoPE, page 64 packed FP8
 arbitrary-scale KV and 2176 indices can select the qualified MG masked-tile
 kernel; FlashInfer's own resolved plan must say FP8/MG/direct. Mixed, decode,
-staged, unsupported and CUDA stream-capture calls use stock. The backend and
+staged, unsupported and CUDA stream-capture calls use stock. Dispatch and
+telemetry check capture on the query device. The backend and
 policy sources plus the complete sparse-MLA header tree are hash-bound to
 image5be13705. Eager host dispatch counts use the existing per-rank telemetry;
 graph replay counts are not claimed. Actual per-rank post-timing CUDA events
