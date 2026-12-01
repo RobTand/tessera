@@ -106,12 +106,28 @@ def _research_input(tmp_path, tp=2):
     return path, block, text
 
 
+def _cpu_trellis_memo():
+    import tessera.encode as encoder
+    from tessera.export import stamped_fixture_id
+    stamped_fixture_id()
+    solve, solutions = encoder._viterbi_window_cpu, {}
+    def solve_once(tuples, wrows, table, window_bits, rate, cols, chunk):
+        key = (tuple(None if t is None else (t.dtype, t.shape, t.stride(), t.numpy().tobytes())
+                     for t in (tuples, wrows, table)), window_bits, rate, cols, chunk)
+        if key not in solutions:
+            solutions[key] = solve(tuples, wrows, table, window_bits, rate, cols, chunk)
+        return solutions[key][0].clone(), solutions[key][1]
+    return encoder, "_viterbi_window_cpu", solve_once
+
+cpu_trellis_patch = pytest.fixture(scope="module")(_cpu_trellis_memo)
+
+
 @pytest.mark.parametrize("partition", [False, True])
-def test_research_export_preserves_wires_and_snapshots_execution(tmp_path, monkeypatch, partition):
-    ordinary = tmp_path / "ordinary"
-    selected = tmp_path / "selected"
-    ordinary.mkdir()
-    selected.mkdir()
+def test_research_export_preserves_wires_and_snapshots_execution(
+        tmp_path, monkeypatch, partition, cpu_trellis_patch):
+    monkeypatch.setattr(*cpu_trellis_patch)
+    ordinary = tmp_path / "ordinary"; ordinary.mkdir()
+    selected = tmp_path / "selected"; selected.mkdir()
     generator = torch.Generator().manual_seed(23)
     tensors = {f"{STACK}.0.{projection}.weight": torch.randn(128, 128, generator=generator)
                for projection in ("gate_proj", "up_proj", "down_proj")}
@@ -775,10 +791,11 @@ def _nvfp4_scales(experts=1):
             for i, projection in enumerate(("gate_proj", "up_proj", "down_proj"))}
 
 
-def test_an_nvfp4_stack_writes_a_static_input_scale_beside_each_wire(tmp_path, monkeypatch):
+def test_an_nvfp4_stack_writes_a_static_input_scale_beside_each_wire(tmp_path, monkeypatch, cpu_trellis_patch):
     """The exporter preserves calibrated scales beside each native WINDOW wire."""
     from tessera.serving.scheme import TESSERA_NVFP4
 
+    monkeypatch.setattr(*cpu_trellis_patch)
     scales = _nvfp4_scales()
     donor = _input_scales_file(tmp_path, scales)
     plan = {STACK: {"grid": "E2M1x2", "q256": 896}}
@@ -814,7 +831,8 @@ def test_an_nvfp4_stack_writes_a_static_input_scale_beside_each_wire(tmp_path, m
                 assert len(parsed) == 1
 
 
-def test_an_nvfp4_stack_missing_one_input_scale_is_refused_by_key(tmp_path, monkeypatch):
+def test_an_nvfp4_stack_missing_one_input_scale_is_refused_by_key(tmp_path, monkeypatch, cpu_trellis_patch):
+    monkeypatch.setattr(*cpu_trellis_patch)
     scales = _nvfp4_scales()
     missing = f"{STACK}.0.up_proj.input_global_scale"
     del scales[missing]
@@ -828,9 +846,6 @@ def test_an_nvfp4_stack_missing_one_input_scale_is_refused_by_key(tmp_path, monk
         _export(tmp_path, monkeypatch, _nvfp4_stack_tensors(), plan, "--device", "cpu",
                 "--allow-unserveable", config=_nvfp4_config())
     assert "--input-scales" in str(caught.value), str(caught.value)
-
-
-
 
 
 def test_unservable_gate_up_plan_refuses_before_encoding(tmp_path, monkeypatch):
