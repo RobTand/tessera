@@ -590,7 +590,10 @@ Pass `tables=stack.tables` to share a prepared table allocation across stacks. P
 
 Each lane loads eight consecutive BF16 activations from global memory.
 On `gfx1201`, the half-waves exchange two dwords for the BF16 WMMA operand.
-On `gfx1151`, both half-waves use the same 16 BF16 values. Verification on this target is compile-only.
+On `gfx1151`, both half-waves use the same 16 BF16 values.
+The Strix Halo arithmetic probe reports a small FP32 residual when signed BF16 products cancel.
+The live tests bound this residual before BF16 rounding. Same-sign controls and dumped table words require exact results on both targets.
+Compile-only runs check the ISA and register spills.
 The kernel decodes each weight fragment into registers and reuses it across the activation tiles.
 The K loop has no workgroup barrier or LDS weight panel.
 LDS holds only the physical tables. At L=14, one table needs 32,768 bytes and two need 65,536 bytes.

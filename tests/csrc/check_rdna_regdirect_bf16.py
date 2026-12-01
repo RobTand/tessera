@@ -1,4 +1,4 @@
-"""Audit the compiled Wave32 kernels. Only gfx1201 supports live verification."""
+"""Audit the Wave32 kernels and optionally run them on the matching device."""
 import argparse
 from pathlib import Path
 import re
@@ -46,8 +46,6 @@ def main():
     parser.add_argument("--target", required=True, choices=("gfx1151", "gfx1201"))
     parser.add_argument("--compile-only", action="store_true")
     args = parser.parse_args()
-    if args.target == "gfx1151" and not args.compile_only:
-        parser.error("gfx1151 requires --compile-only")
     here = Path(__file__).resolve().parent
     flags = ["hipcc", "--offload-arch=" + args.target, "-std=c++17", "-O2", "-fno-fast-math", "-ffp-contract=off",
              "-I" + str(here.parents[1] / "src/tessera/serving/csrc"), str(here / "test_rdna_regdirect_bf16.hip")]
@@ -58,7 +56,7 @@ def main():
         if not args.compile_only:
             binary = Path(tmp) / "test_rdna_regdirect_bf16"
             subprocess.run([*flags, "-o", binary], check=True)
-            subprocess.run([binary], check=True)
+            subprocess.run([binary, args.target], check=True)
 
 
 if __name__ == "__main__":

@@ -166,20 +166,36 @@ def test_loader_and_input_boundary(rd, monkeypatch):
 
 def live():
     torch = pytest.importorskip("torch")
-    from tessera.rdna_quant import probed_platform_token
-    if not torch.version.hip or not torch.cuda.is_available() or probed_platform_token(0, torch) != "gfx1201":
-        pytest.skip("requires live ROCm gfx1201")
-    return torch
+    from tessera.rdna_quant import SUPPORTED_RDNA_ARCHS, probed_platform_token
+    arch = probed_platform_token(0, torch) if torch.version.hip and torch.cuda.is_available() else None
+    if arch not in SUPPORTED_RDNA_ARCHS:
+        pytest.skip("requires live ROCm gfx1151 or gfx1201")
+    return torch, arch
 
 
-def swiglu(gate, up, limit):
-    gate = gate.bfloat16().float().clamp(max=limit)
-    up = up.bfloat16().float().clamp(-limit, limit)
-    return (gate / (1 + (-gate).exp()) * up).bfloat16()
+def projection_bounds(torch, arch, dots, mass, limit=inf):
+    """Bound signed WMMA cancellation before each BF16 rounding and the SwiGLU epilogue."""
+    # The gfx1151 hardware probe measured a residual for opposite signs.
+    error = (1e-5 * mass * (mass > dots.abs())) if arch == "gfx1151" else 0
+    low, high = (dots - error).cuda().bfloat16(), (dots + error).cuda().bfloat16()
+    if len(dots) == 1:
+        return low[0], high[0]
+    gates = [v[0].float().clamp(max=limit) for v in (low, high)]
+    ups = [v[1].float().clamp(-limit, limit) for v in (low, high)]
+    # The positive denominator decreases with gate. All eight corners bound the product.
+    corners = torch.stack([g / (1 + (-h).exp()) * u for g in gates for h in gates for u in ups])
+    return corners.amin(0).bfloat16(), corners.amax(0).bfloat16()
+
+
+def check_bounds(torch, got, low, high):
+    if torch.equal(low, high):
+        assert torch.equal(got, low)
+    else:
+        assert ((low <= got) & (got <= high)).all()
 
 
 def test_live_routes(rd):
-    torch = live()
+    torch, arch = live()
     n, m, top = 67, 33, 2
     experts = [[make_unit((8, 2), n, 14, 2*e+p) for p in range(2)] for e in range(3)]
     gates = rd.repack_bf16_stack([tuple(u for u, _ in pair) for pair in experts], device="cuda")
@@ -189,21 +205,25 @@ def test_live_routes(rd):
     weights = torch.linspace(.125, 1., m*top).reshape(m, top)
     slots = rd.route(ids.cuda(), weights.cuda(), len(experts))
     order = ids.flatten().argsort(stable=True)
-    dots = torch.stack([torch.stack([(w.float() @ xs[f//top].float()) * u.scale for u, w in experts[e]])
-                        for f, e in enumerate(ids.flatten())])
+    def products(absolute):
+        return torch.stack([torch.stack([(w.float().abs() @ xs[f//top].float().abs() if absolute
+                                          else w.float() @ xs[f//top].float()) * u.scale for u, w in experts[e]])
+                            for f, e in enumerate(ids.flatten())]).transpose(0, 1)
+
+    dots, mass = products(False), products(True)
     assert torch.equal(rd.dump(gates).cpu(), torch.stack([torch.stack([w for _, w in pair]) for pair in experts]))
     y = rd.routed_gate_up(xs.cuda(), gates, slots, limit=2.)
-    assert torch.equal(y, swiglu(dots[order, 0].cuda(), dots[order, 1].cuda(), 2.))
+    check_bounds(torch, y, *projection_bounds(torch, arch, dots[:, order], mass[:, order], 2.))
     vals = rd.routed_down(xs[order//top].cuda(), down, slots)
-    want = (dots[:, 0] * weights.reshape(-1, 1)).bfloat16()
-    assert torch.equal(vals.cpu(), want)
-    total = want.reshape(m, top, n).float().sum(1).bfloat16()
+    rw = weights.reshape(-1, 1)
+    check_bounds(torch, vals, *projection_bounds(torch, arch, dots[:1]*rw, mass[:1]*rw))
+    total = vals.cpu().reshape(m, top, n).float().sum(1).bfloat16()
     assert torch.equal(rd.token_sum(vals, top).cpu(), total)
     assert torch.equal(rd.token_sum_shared(vals, total.cuda(), top).cpu(), total + total)
 
 
 def test_live_dense_and_split_k(rd):
-    torch = live()
+    torch, arch = live()
     from tessera.alphabet import BF16_GRID
     from tessera.bf16_route import prepare_bf16_unit, stream_bf16
     from tessera.export import encode_linear_planes
@@ -232,11 +252,16 @@ def test_live_dense_and_split_k(rd):
     x.copy_((torch.arange(m*k).view(m, k) % 7 - 3).bfloat16())
     for p in (1, 2):
         wt = rd.repack_bf16_stack([tuple(unit for unit, _ in cases[:p])], device="cuda")
-        dots = [(x.cpu().float() @ w.float().T) * unit.scale for unit, w in cases[:p]]
-        want = dots[0].bfloat16().cuda() if p == 1 else swiglu(dots[0].cuda(), dots[1].cuda(), inf)
+        acts = x.cpu().float()
+        dots = torch.stack([(acts @ w.float().T) * unit.scale for unit, w in cases[:p]])
+        mass = torch.stack([(acts.abs() @ w.float().abs().T) * unit.scale for unit, w in cases[:p]])
+        low, high = projection_bounds(torch, arch, dots, mass)
         for batch in (0, 1, 16, 17, 32, 33, 65):
             got = (rd.dense if p == 1 else rd.dense_gate_up)(x[:batch], wt)
             ids = torch.zeros(batch, 1, device="cuda", dtype=torch.int32)
             route = rd.route(ids, torch.ones_like(ids).float(), 1)
             single = (rd.routed_down if p == 1 else rd.routed_gate_up)(x[:batch], wt, route)
-            assert torch.equal(got, single) and torch.equal(got, want[:batch])
+            check_bounds(torch, got, low[:batch], high[:batch])
+            check_bounds(torch, single, low[:batch], high[:batch])
+            if arch == "gfx1201":
+                assert torch.equal(got, single)

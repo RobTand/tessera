@@ -65,6 +65,7 @@ template<class T> struct Buffer {
 };
 
 static size_t comparisons;
+static bool gfx1151;
 template<class T> void equal(const char* name, const std::vector<T>& actual, const std::vector<T>& want) {
     for (size_t i = 0; i < want.size(); ++i) {
         if (actual.at(i) != want[i]) {
@@ -190,13 +191,13 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
     Buffer<float> partials(std::vector<float>(shape.splits == 1 ? 0 : shape.splits * P * routes * N, NAN));
     a.partials = partials.ptr;
     check(launch(a, P, NT, false, nullptr, shape));
-    auto actual = out.read();
+    std::vector<std::vector<uint16_t>> results{out.read()};
     if (shape.splits > 1) {
         for (int slices : {2, 1}) {
             check(hipMemcpy(out.ptr, expected.data(), expected.size() * sizeof(uint16_t), hipMemcpyHostToDevice));
             shape.splits = slices;
             check(launch(a, P, NT, false, nullptr, shape));
-            equal("Split-K parity", out.read(), actual);
+            results.push_back(out.read());
         }
     }
     std::vector<float> exps;
@@ -209,21 +210,87 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
     for (int pos = 0; pos < routes; ++pos) {
         int flat = sorted[pos], e = ids[flat], m = a_mode == 0 ? flat / top : (a_mode == 1 ? pos : flat);
         for (int n = 0; n < N; ++n) {
-            float v[2] = {};
+            float lo[2], hi[2];
             for (int p = 0; p < P; ++p) {
-                for (int k = 0; k < K; ++k)
-                    v[p] += f32(x[m * K + k]) * f32(decoded[((e * P + p) * N + n) * K + k]);
-                v[p] = v[p] * scales[(e * P + p) * N + n];
+                float dot = 0, mass = 0;
+                for (int k = 0; k < K; ++k) {
+                    float product = f32(x[m * K + k]) * f32(decoded[((e * P + p) * N + n) * K + k]);
+                    dot += product;
+                    mass += std::fabs(product);
+                }
+                float error = gfx1151 && mass > std::fabs(dot) ? 1e-5f * mass : 0;
+                float scale = scales[(e * P + p) * N + n];
+                lo[p] = (dot - error) * scale;
+                hi[p] = (dot + error) * scale;
             }
+            float low = lo[0], high = hi[0];
             if (P == 2) {
-                float gate = std::min(f32(bf16(v[0])), a.limit);
-                float up = std::clamp(f32(bf16(v[1])), -a.limit, a.limit);
-                v[0] = (gate / (1.f + exps[bf16(v[0])])) * up;
-            } else if (E > 1) v[0] *= weights[pos];
-            expected[1 + (P == 2 ? pos : flat) * N + n] = bf16(v[0]);
+                auto value = [&](float gate, float exp_gate, float up) {
+                    gate = std::min(f32(bf16(gate)), a.limit);
+                    up = std::clamp(f32(bf16(up)), -a.limit, a.limit);
+                    return gate / (1.f + exps[bf16(exp_gate)]) * up;
+                };
+                low = high = value(lo[0], lo[0], lo[1]);
+                if (lo[0] != hi[0] || lo[1] != hi[1]) {
+                    for (auto g : {lo[0], hi[0]}) for (auto h : {lo[0], hi[0]}) for (auto u : {lo[1], hi[1]}) {
+                        float y = value(g, h, u);
+                        low = std::min(low, y);
+                        high = std::max(high, y);
+                    }
+                }
+            } else if (E > 1) {
+                low *= weights[pos];
+                high *= weights[pos];
+            }
+            int slot = 1 + (P == 2 ? pos : flat) * N + n;
+            for (const auto& result : results) {
+                uint16_t word = result[slot];
+                bool valid = bf16(low) == bf16(high) ? word == bf16(low) :
+                             f32(word) >= f32(bf16(low)) && f32(word) <= f32(bf16(high));
+                if (!valid) {
+                    std::fprintf(stderr, "slot %d got %g outside [%g, %g]\n",
+                                 slot, f32(word), f32(bf16(low)), f32(bf16(high)));
+                    std::exit(1);
+                }
+                ++comparisons;
+            }
         }
     }
-    equal("WMMA output and canaries", actual, expected);
+    for (const auto& result : results)
+        equal<uint16_t>("output canaries", {result.front(), result.back()}, {0xdead, 0xdead});
+}
+
+static void signed_controls() {
+    // Read FP32 before the epilogue. The first K slice contains all nonzero products.
+    constexpr int G = 32, K = 16 * G, M = 4;
+    std::vector<uint16_t> x(M * K, 0);
+    for (int m = 0; m < M; ++m) {
+        x[m*K] = bf16(m == 2 ? -1.f : 1.f);
+        x[m*K + (m == 3 ? 16 : 1)] = bf16(m == 1 ? 1.f : -1.f);
+    }
+    std::vector<int> prefix(G+1);
+    std::iota(prefix.begin(), prefix.end(), 0);
+    Buffer<int> rates(prefix), order(std::vector<int>(prefix.begin(), prefix.end()-1)), words(std::vector<int>(G*32, 0));
+    Buffer<int64_t> offsets({0, G*32});
+    Buffer<int16_t> seeds(std::vector<int16_t>(G*64, 0));
+    Buffer<uint16_t> table(std::vector<uint16_t>(1024, bf16(1.f))), acts(x), out(std::vector<uint16_t>(M, 0xdead));
+    Buffer<float> scale({1.f}), partials(std::vector<float>(4*M, NAN));
+    Params p{};
+    p.words = words.ptr; p.kperm = order.ptr; p.rate_offsets = rates.ptr; p.expert_offsets = offsets.ptr;
+    p.seeds = seeds.ptr; p.tables = table.ptr; p.x = acts.ptr; p.w_scale = scale.ptr;
+    p.experts = p.table_experts = p.rows = p.top_k = 1; p.window = 10; p.routes = M; p.groups = G;
+    p.out = out.ptr; p.partials = partials.ptr;
+    check(launch(p, 1, 1, false, nullptr, launch_shape(1, M, 1, 1, G, 0, false, 10, 1, 20)));
+    auto raw = partials.read();
+    auto rounded = out.read();
+    for (int m = 0; m < M; ++m) {
+        float want = m == 1 ? 2.f : m == 2 ? -2.f : 0.f;
+        float error = gfx1151 && want == 0 ? 1e-5f * 2.f : 0.f;
+        if (!(std::fabs(raw[m] - want) <= error && std::fabs(f32(rounded[m]) - want) <= error))
+            std::exit(1);
+        for (int slice = 1; slice < 4; ++slice) if (raw[slice*M+m] != 0.f) std::exit(1);
+        comparisons += 5;
+    }
 }
 
 static void sums() {
@@ -235,11 +302,13 @@ static void sums() {
     equal("token_sum_shared", o.read(), {bf16(0.f), bf16(2.f)});
 }
 
-int main() {
+int main(int argc, char** argv) {
     hipDeviceProp_t prop{};
     check(hipGetDeviceProperties(&prop, 0));
     std::printf("device=%s wave=%d\n", prop.gcnArchName, prop.warpSize);
-    if (std::string(prop.gcnArchName).substr(0, 7) != "gfx1201" || prop.warpSize != 32) return 1;
+    std::string arch = std::string(prop.gcnArchName).substr(0, 7);
+    gfx1151 = arch == "gfx1151";
+    if ((!gfx1151 && arch != "gfx1201") || prop.warpSize != 32 || argc != 2 || arch != argv[1]) return 1;
     for (int L : {10, 11, 12, 13, 14}) for (int P : {1, 2})
         for (int tables = 1; tables <= P; ++tables) exercise(L, 4, P, tables, 0, 0, true);
     for (int M : {0, 1, 5, 16, 17, 33}) {
@@ -253,6 +322,7 @@ int main() {
     exercise(14, 4, 2, 1, 1025, 0, false, false, INFINITY);
     for (int m : {1, 2, 4, 8, 16, 32, 64, 128})
         for (int p : {1, 2}) exercise(14, 1, p, 1, m, 0, false, true, INFINITY, 35);
+    signed_controls();
     sums();
     std::printf("PASS %zu BF16 words and outputs\n", comparisons);
 }
