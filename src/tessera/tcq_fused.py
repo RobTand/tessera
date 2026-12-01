@@ -66,7 +66,7 @@ from dataclasses import dataclass
 import torch
 
 from .alphabet import SUBSET_COUNT
-from .window_viterbi import fused_available
+from .window_viterbi import _FUSED_UNAVAILABLE_REASON, _build_mul, fused_available
 
 __all__ = ["fused_available", "tcq_fused_refusal", "viterbi_columns_fused"]
 
@@ -98,7 +98,7 @@ def tcq_fused_refusal(targets: torch.Tensor, weights: "torch.Tensor | None",
     if not targets.is_cuda:
         return f"targets are on {targets.device}"
     if not fused_available():
-        return "triton is absent, or this torch is a HIP build the NVPTX kernel cannot target"
+        return _FUSED_UNAVAILABLE_REASON
     if targets.dim() != 2:
         return f"targets are {targets.dim()}-dimensional"
     if targets.dtype not in _ADMITTED:
@@ -160,16 +160,7 @@ def _build():
     import triton
     import triton.language as tl
 
-    @triton.jit
-    def _mul(a, b):
-        """A multiply no compiler may fold into the add that consumes it.
-
-        ``window_viterbi._mul`` records the measurement: on Blackwell the
-        packed ``mul.rn.f32x2`` / ``add.rn.f32x2`` pair is contracted into an
-        FMA even under ``enable_fp_fusion=False``.  Inline asm is opaque.
-        """
-        return tl.inline_asm_elementwise("mul.f32 $0, $1, $2;", "=f,f,f", [a, b],
-                                         dtype=tl.float32, is_pure=True, pack=1)
+    _mul = _build_mul()
 
     @triton.jit(do_not_specialize=["cols", "steps"])
     def _minima(xptr, wptr, dsub, best, point, cols, steps,

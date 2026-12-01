@@ -10268,6 +10268,10 @@ shim linking `bin/hipcc` and only the ROCm header subdirectories (leaving
 `ROCM_PATH` unset) so PyTorch does not pass `-isystem /usr/include` and break
 `#include_next <math.h>`.
 
+The window, TCQ, and LUT encoders share the same Triton `_build_mul()` helper.
+HIP selects `v_mul_f32` with vector registers while default HIP encodes keep
+the reference path until full `gfx1201` qualification lands.
+
 What this does **not** establish: that any Tessera family serves on any AMD
 device. The backend layer makes the build honest about which compiler and
 which architecture; whether a route is backed is decided by the contract

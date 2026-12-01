@@ -119,3 +119,34 @@ def test_the_cuda_build_keeps_the_nvptx_spelling(monkeypatch):
     monkeypatch.setattr(torch.version, "hip", None, raising=False)
     assert _mul_asm() == ("mul.f32 $0, $1, $2;", "=f,f,f")
     assert _MUL_ASM_NVPTX == ("mul.f32 $0, $1, $2;", "=f,f,f")
+
+
+def test_all_encoder_builds_select_the_target_multiply(monkeypatch):
+    from tessera import lut_fused, tcq_fused, window_viterbi
+
+    calls = []
+    language = types.ModuleType("triton.language")
+    language.constexpr = object()
+    language.float32 = object()
+    language.inline_asm_elementwise = lambda asm, constraints, *args, **kw: calls.append((asm, constraints))
+
+    def jit(fn=None, **kwargs):
+        if fn is None:
+            return jit
+        if fn.__name__ == "_mul":
+            fn(1.0, 2.0)
+        return fn
+
+    triton = types.ModuleType("triton")
+    triton.language, triton.jit = language, jit
+    monkeypatch.setitem(sys.modules, "triton", triton)
+    monkeypatch.setitem(sys.modules, "triton.language", language)
+    for version, expected in ((None, ("mul.f32 $0, $1, $2;", "=f,f,f")),
+                              ("7.2", ("v_mul_f32 $0, $1, $2;", "=v,v,v"))):
+        monkeypatch.setattr(torch.version, "hip", version)
+        selected = {}
+        for encoder in (window_viterbi, tcq_fused, lut_fused):
+            calls.clear()
+            encoder._build()
+            selected[encoder.__name__] = list(calls)
+        assert all(ops == [expected] for ops in selected.values()), selected
