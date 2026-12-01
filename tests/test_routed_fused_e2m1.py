@@ -926,7 +926,7 @@ def _check_raw_refusal(op, args, message):
 @gpu
 @pytest.mark.parametrize("library", [*rf.LIBRARIES, "e2m1"])
 @pytest.mark.parametrize("routed", [True, False], ids=["routed", "dense"])
-@pytest.mark.parametrize("field", ["small_slot", "large_slot", "device", "out_offset", "out_alias", "claims"])
+@pytest.mark.parametrize("field", ["small_slot", "large_slot", "device", "out_offset", "out_alias", "runs", "claims"])
 def test_raw_window_launch_contract(library, routed, field):
     op, args = _raw_window(library, routed=routed)
     op(*args.values())
@@ -946,6 +946,10 @@ def test_raw_window_launch_contract(library, routed, field):
         x, out = args["x"], args["out"]
         args["x"] = out.view(x.dtype).flatten()[:x.numel()].view_as(x)
         message = "out.*overlap"
+    elif field == "runs":
+        key = "runs1" if routed else "runs"
+        args[key] = _offset_tensor(args[key], 1).copy_(args[key])
+        message = "runs.*16-byte"
     else:
         args["grid"] = torch.iinfo(torch.int32).max
         message = "work items"
