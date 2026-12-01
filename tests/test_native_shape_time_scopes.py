@@ -75,7 +75,8 @@ ROUTED_PAIR = ("tessera.routed_fused.FusedRoutedWindowMoE.__call__",
                "native_routed_window_classes_e4m3mma")
 
 
-def _routed_stack(tmp_path):
+@pytest.fixture(scope="module")
+def routed_stack(tmp_path_factory):
     import torch
     from tessera.alphabet import E4M3_GRID
     from tessera.export import encode_linear_planes
@@ -91,6 +92,7 @@ def _routed_stack(tmp_path):
             exported, _, _ = encode_linear_planes(weight, grid=E4M3_GRID, q256=ROUTED_Q256,
                                                   name=name, verify=False)
             blobs[(storage, group, name)] = pack_fused([(name, rows, exported.blob)])
+    tmp_path = tmp_path_factory.mktemp("routed-stack")
     groups = {}
     for group in scheme.MOE_GROUPS:
         entries = []
@@ -105,8 +107,7 @@ def _routed_stack(tmp_path):
         groups[group] = entries
     roles = [[["gate_proj", ROUTED_INTERMEDIATE], ["up_proj", ROUTED_INTERMEDIATE]],
              [["down_proj", ROUTED_HIDDEN]]]
-    stride = max(len(blobs[(storage, group, name)]) for storage in range(ROUTED_EXPERTS)
-                 for group, name in (("w13", "gate_proj"), ("w13", "up_proj"), ("w2", "down_proj")))
+    stride = max(map(len, blobs.values()))
     scheme_decl = {"family": scheme.TESSERA_FP8, "structure": "routed_moe", "grid": "E4M3",
                    "body": "WINDOW", "plane": "CHANNEL", "experts": ROUTED_EXPERTS,
                    "expert_ids": list(range(ROUTED_EXPERTS)),
@@ -118,8 +119,7 @@ def _routed_stack(tmp_path):
                        "w2": {"rows": ROUTED_HIDDEN, "columns": ROUTED_INTERMEDIATE,
                               "roles": roles[1], "q256": ROUTED_Q256, "wire_stride": stride}}}
     index = {"schema": tp.MOE_WIRE_INDEX_SCHEMA, "groups": groups}
-    index_path = tmp_path / "moe-wire-index.json"
-    index_path.write_bytes(tp.canonical(index))
+    index_path = _save(tmp_path, "moe-wire-index.json", index)
     return scheme_decl, tp.file_binding(index_path)
 
 
@@ -150,19 +150,18 @@ def _routed_scope_and_runtime(cell, packed):
     return scope, runtime
 
 
-def _routed_request(panel, monkeypatch, tmp_path, *, scope=None, runtime=None):
-    scheme_decl, wire_binding = _routed_stack(tmp_path)
-    doc, cell, packed = _routed_cell_contract()
-    default_scope, default_runtime = _routed_scope_and_runtime(cell, packed)
+def _routed_request(panel, monkeypatch, tmp_path, routed_stack):
+    scheme_decl, wire_binding = routed_stack
+    _, cell, packed = _routed_cell_contract()
+    scope, runtime = _routed_scope_and_runtime(cell, packed)
     contract_binding = tp.file_binding(_save(tmp_path, "contract.json", packed, raw=True))
-    return _request_value(panel, monkeypatch, scope=scope or default_scope,
-                          runtime=runtime or default_runtime, scheme_decl=scheme_decl,
+    return _request_value(panel, monkeypatch, scope=scope, runtime=runtime, scheme_decl=scheme_decl,
                           wire_binding=wire_binding, prefix="test.routed",
                           contract_binding=contract_binding)
 
 
-def test_request_accepts_routed_tp2(panel, monkeypatch, tmp_path):
-    path, value = _routed_request(panel, monkeypatch, tmp_path)
+def test_request_accepts_routed_tp2(panel, monkeypatch, tmp_path, routed_stack):
+    path, value = _routed_request(panel, monkeypatch, tmp_path, routed_stack)
     got, scope, wire = app.read_request(path)
     assert got == value and scope == value["scope"]
     assert app.main(["check-request", str(path)]) == 0
@@ -198,9 +197,9 @@ def test_request_refuses_other_scopes_by_name(panel, monkeypatch, fault, match):
         app.read_request(path)
 
 
-def test_request_refuses_routed_geometry_mismatch(panel, monkeypatch, tmp_path):
-    scheme_decl, wire_binding = _routed_stack(tmp_path)
-    doc, cell, packed = _routed_cell_contract()
+def test_request_refuses_routed_geometry_mismatch(panel, monkeypatch, tmp_path, routed_stack):
+    scheme_decl, wire_binding = routed_stack
+    _, cell, packed = _routed_cell_contract()
     scope, runtime = _routed_scope_and_runtime(cell, packed)
     scope = dict(scope, shape=dict(scope["shape"], N=999))
     contract_binding = tp.file_binding(_save(tmp_path, "contract.json", packed, raw=True))
@@ -218,8 +217,8 @@ def _pick_routed_launch(doc, scope, runtime, roles):
                 if (v["symbol"], v["decoder"]) == ROUTED_PAIR and v["lane"] == lane)
 
 
-def _routed_panel(tmp_path, monkeypatch):
-    scheme_decl, wire_binding = _routed_stack(tmp_path)
+def _routed_panel(tmp_path, monkeypatch, routed_stack):
+    scheme_decl, wire_binding = routed_stack
     doc, cell, packed = _routed_cell_contract()
     scope, runtime = _routed_scope_and_runtime(cell, packed)
     monkeypatch.setattr(contract, "contract_path",
@@ -276,8 +275,8 @@ def _routed_panel(tmp_path, monkeypatch):
             "energy": {"status": "hold", "reason": "cross_host_clock_alignment_unqualified", "reference_w": 140}}
 
 
-def test_routed_tp2_panel_validates(tmp_path, monkeypatch):
-    candidate = _routed_panel(tmp_path, monkeypatch)
+def test_routed_tp2_panel_validates(tmp_path, monkeypatch, routed_stack):
+    candidate = _routed_panel(tmp_path, monkeypatch, routed_stack)
     result = tp.validate_panel(candidate, expected_runtime=copy.deepcopy(candidate["runtime"]))
     assert result["cell_id"] == candidate["rows"][0]["cell_id"]
     assert result["timing"] == candidate["rows"][0]["timing"]
@@ -365,7 +364,7 @@ def test_worker_dense_tp2_uses_public_builder(panel, monkeypatch):
     assert prep["shape"] == request["scope"]["shape"]
 
 
-def test_worker_routed_tp2_uses_production_builder(panel, monkeypatch, tmp_path):
+def test_worker_routed_tp2_uses_production_builder(panel, monkeypatch, tmp_path, routed_stack):
     from tessera.serving import moe_route
     calls = []
 
@@ -390,7 +389,7 @@ def test_worker_routed_tp2_uses_production_builder(panel, monkeypatch, tmp_path)
         return FakeMethod()
     build_fake_moe_method.__module__ = "shape_time_fake_moe"
 
-    path, request = _routed_request(panel, monkeypatch, tmp_path)
+    path, request = _routed_request(panel, monkeypatch, tmp_path, routed_stack)
     wire = app.tp.read_bound(request["wire"])
     module = types.ModuleType("shape_time_fake_moe")
     module.build_fake_moe_method = build_fake_moe_method
@@ -419,9 +418,9 @@ def test_worker_routed_tp2_uses_production_builder(panel, monkeypatch, tmp_path)
     assert prep["native_packed_bytes"] == 77
 
 
-def test_worker_refuses_routed_tp1(panel, monkeypatch, tmp_path):
-    scheme_decl, wire_binding = _routed_stack(tmp_path)
-    doc, cell, packed = _routed_cell_contract()
+def test_worker_refuses_routed_tp1(panel, monkeypatch, tmp_path, routed_stack):
+    scheme_decl, wire_binding = routed_stack
+    _, cell, packed = _routed_cell_contract()
     scope, runtime = _routed_scope_and_runtime(cell, packed)
     scope = dict(scope, tp_degree=1)
     runtime = dict(runtime, tp_degree=1)
