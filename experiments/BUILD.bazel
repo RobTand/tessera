@@ -2351,6 +2351,22 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "regdirect_stage1/bench_two_term_fp8_quant",
+    srcs = [
+        "regdirect_stage1/bench_two_term_fp8_quant.py",
+    ],
+    deps = [
+        "//src/tessera:__init___cycle",
+        "//src/tessera:bf16_route_cycle",
+        "//src/tessera:regdirect_routed",
+        "//src/tessera:two_term_fp8",
+        "//src/tessera:two_term_fp8_cuda",
+        ":regdirect_stage1/bench_stage1",
+        ":regdirect_stage1/bench_two_term_act",
+    ],
+)
+
+ts_py_library(
     name = "regdirect_stage1/fragment_synth",
     srcs = [
         "regdirect_stage1/fragment_synth.py",
