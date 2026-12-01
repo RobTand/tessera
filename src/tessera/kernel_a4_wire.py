@@ -249,6 +249,8 @@ class PreparedA4Wire:
                 raise GrammarError("dispatch shapes do not match the expert and route axes")
             if expert_offsets.dtype != torch.int32 or route_ids.dtype != torch.int32 or expert_offsets.device != x.device or route_ids.device != x.device:
                 raise GrammarError("prepared dispatch must be int32 on the activation device")
+            if not expert_offsets.is_contiguous() or not route_ids.is_contiguous():
+                raise GrammarError("prepared expert_offsets and route_ids must be contiguous")
             m = num_routes
             tokens, offsets = route_ids, expert_offsets
         else:
