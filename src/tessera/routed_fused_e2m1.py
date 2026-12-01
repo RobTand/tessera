@@ -82,6 +82,7 @@ __all__ = [
     "dense_split_max",
     "fused_routed_e2m1_supported",
     "prepare_dense_role",
+    "prepare_dense_roles",
     "projection_tables",
     "smem_bytes",
 ]
@@ -616,15 +617,29 @@ def dense_role_reason(unit) -> "str | None":
 
 
 def prepare_dense_role(unit, gs) -> DenseE2M1Role:
-    """The kernel inputs for one admitted dense projection (a
-    ``compact_prep.WindowLutUnit``) at the static A-side global ``gs``;
-    builds the library first."""
-    reason = dense_role_reason(unit)
-    if reason is not None:
-        raise GrammarError(f"the fused E2M1 dense launch refuses this unit: {reason}")
-    _ext()
-    device = unit.codes.device
-    g = _static_global(gs, device, "gs")
+    """Freeze a standalone projection and its activation global."""
+    return prepare_dense_roles((unit,), gs)[0]
+
+
+def prepare_dense_roles(units, gs) -> list[DenseE2M1Role]:
+    """Freeze a module's projections with one shared FP32 activation global."""
+    roles = []
+    for unit in units:
+        reason = dense_role_reason(unit)
+        if reason is not None:
+            raise GrammarError(f"the fused E2M1 dense launch refuses this unit: {reason}")
+        device = unit.codes.device
+        if not roles:
+            _ext()
+            gs = _static_global(gs, device, "gs")
+        elif device != gs.device:
+            raise GrammarError("dense roles must share one device")
+        roles.append(_dense_role(unit, gs))
+    return roles
+
+
+def _dense_role(unit, g: torch.Tensor) -> DenseE2M1Role:
+    device = g.device
     pair, _ = run_pair(unit.rep.runs, unit.cols)
     init = unit.permuted_start_state()
     cols = int(unit.cols)
