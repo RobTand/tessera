@@ -3,10 +3,6 @@
 # No batches, parallel checks, priority lanes, splits or automatic retries.
 # Add "queue" to queue. Remove it to dequeue. After failure, use "@mergifyio queue".
 # Keep the issue check on original PRs and the TL3b App command allowance.
-scopes:
-  source:
-    manual:
-
 commands_restrictions:
   queue:
     conditions:
