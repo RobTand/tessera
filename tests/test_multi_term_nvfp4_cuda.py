@@ -113,8 +113,9 @@ def test_aligned_fragment_loads_and_offset_views():
     dump = shutil.which("cuobjdump") or str(Path(CUDA_HOME) / "bin/cuobjdump")
     sass = subprocess.check_output([dump, "-sass", _extension().__file__], text=True)
     kernels = [s for s in sass.split("Function : ")[1:]
-               if "projectionI" in s.splitlines()[0] and "Lb0E" not in s.splitlines()[0]]
+               if "projectionI" in s.splitlines()[0]]
     assert kernels
     for kernel in kernels:
+        assert not re.search(r"\b(?:LDL|STL)\b", kernel), "GEMM stores fragment addresses in local memory"
         assert "OMMA.SF.16864" in kernel
         assert not re.search(r"\bLDG\.E\.U8\b", kernel), "aligned GEMM compiled byte loads for packed words"
