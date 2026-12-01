@@ -23,9 +23,16 @@ int main() {
     assert(launch_shape(4096, 1, 1, 1, 31, 0, false, 256).splits == 1);
     assert(launch_shape(4096, 0, 1, 1, 32, 0, false, 256).blocks == 0);
     assert(launch_shape(1024, 4, 16, 2, 128, 16, false, 256).splits == 4);
-    assert(launch_shape(2048, 4, 16, 1, 64, 16, false, 256).splits == 2);
+    assert(launch_shape(2048, 4, 16, 1, 64, 16, false, 256).splits == 4);
     assert(launch_shape(4096, 1, 1, 1, 256, 0, false, 160).splits == 4);
-    assert(launch_shape(1024, 4, 16, 2, 128, 16, false, 160).splits == 2);
+    // The same 16 routes can occupy one, six, or sixteen expert tiles.
+    auto routed = launch_shape(1024, 16, 16, 2, 128, 16, false, 160);
+    assert(routed.splits == 4);
+    using tessera::rdna::regdirect::routed_slices;
+    assert(routed_slices(16, 160, routed.splits) == 4);
+    assert(routed_slices(96, 160, routed.splits) == 2);
+    assert(routed_slices(256, 160, routed.splits) == 1);
+    assert(routed_slices(16, 160, 2) == 2 && routed_slices(16, 160, 1) == 1);
     for (int bm : {16, 32, 64}) {
         auto shape = launch_shape(4096, 2101, 3, 1, 64, bm, false, 256);
         assert(shape.splits == 1 && shape.mt * 16 == bm);
@@ -126,12 +133,12 @@ static constexpr uint8_t palette[] = {0, 0xb8, 0x28, 0x32, 0xb0, 0x38, 0x3c, 0xb
 
 static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_only = false,
                      bool global_table = false, float limit = 2.117f, int G = 8, int N = 135,
-                     bool rate4 = false, int guard = 1, bool positive = false) {
+                     bool rate4 = false, int guard = 1, bool positive = false, int budget = 0) {
     const int T = (N + 63) / 64;
     const int K = 16 * G;
     const int top = E == 1 ? 1 : 3, routes = M * top, size = 1 << L;
     int bm = E == 1 ? 0 : (routes > 32 && P == 1 ? 64 : routes > 16 ? 32 : 16);
-    auto shape = launch_shape(N, routes, E, P, G, bm, dump_only, workgroups);
+    auto shape = launch_shape(N, routes, E, P, G, bm, dump_only, budget ? budget : workgroups);
     std::mt19937 gen(1049 + L);
     std::vector<int32_t> words, perm, sums;
     std::vector<int64_t> expert_offsets{0};
@@ -371,6 +378,8 @@ int main() {
             exercise(14, 4, p, p, 66, mode, false, false, 1.75f, 37, n, false, mode == 1 ? 1 : 4);
     }
     exercise(12, 1, 1, 1, 16, 0, false, true, INFINITY, 65, 132, true, 4, true);
+    for (int budget : {8, 16, 32})
+        exercise(14, 4, 2, 2, 4, 0, false, false, 1.75f, 32, 132, true, 4, false, budget);
     fp8_products();
     sums();
     std::printf("PASS %zu E4M3 bytes and BF16 outputs\n", comparisons);

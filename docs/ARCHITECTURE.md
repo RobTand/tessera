@@ -576,7 +576,9 @@ At R4, three 16-lane shifts build the histories for all eight columns. Forward l
 The launcher queries HIP for the resident block count of the L14 single-table, 16-row forward kernel on the selected device.
 Dense calls with up to eight rows can use 2, 4, 8 or 16 K slices to fill twice that capacity.
 Other dense calls with up to 32 rows and routed calls can use two or four slices to fill one resident grid.
-The planner requires at least 32 K groups and eight groups per slice. For routing it bounds the tile count from the route and expert counts.
+The planner requires at least 32 K groups and eight groups per slice.
+When all routes fit one M tile, the launcher reserves up to four slices. The device reads the live expert prefix and selects the slice count.
+For larger route sets the host bounds the reservation with the route and expert counts. The reducer reads only the slices that ran.
 Each slice writes FP32 partials in sorted route order. A second kernel sums slices in order before scales, SwiGLU and BF16 rounding.
 It processes four adjacent columns together when the row width and output alignment permit it.
 Different slice counts change the FP32 summation order. Device tests compare each count with an independent scalar reference.

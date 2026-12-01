@@ -19,6 +19,7 @@ struct Params {
     uint16_t* out;
     int experts, table_experts, rows, groups, window, routes, top_k, a_row_mode;
     float limit;
+    int workgroups;
     float* partials;
 };
 
@@ -202,13 +203,18 @@ __global__ __launch_bounds__(128) void kernel(Params p, unsigned items) {
     int tid = threadIdx.x, lane = tid % 32, wave = tid / 32;
     unsigned tiles = (unsigned(p.rows) + 63) / 64;
     int64_t k = int64_t(p.groups) * 16;
-    if (p.prefix) items = p.prefix[p.experts];
+    int splits = gridDim.y;
+    if constexpr (!Dump) if (p.prefix) {
+        items = p.prefix[p.experts];
+        splits = routed_slices(int64_t(items) * tiles, p.workgroups, splits);
+        if (blockIdx.y >= splits) return;
+    }
     if (!items) return;
     // Give each live M tile an adjacent range of blocks. Each block keeps its expert's LUT.
     auto range = tile_range(blockIdx.x, gridDim.x, items);
     unsigned item = range.item;
     if (range.first >= tiles) return;
-    const unsigned slice = blockIdx.y, shift = __ffs(gridDim.y) - 1;
+    const unsigned slice = blockIdx.y, shift = __ffs(splits) - 1;
     const int first_group = (uint64_t(p.groups) * slice) >> shift;
     const int last_group = (uint64_t(p.groups) * (slice + 1)) >> shift;
     int e = 0, begin = 0, end = p.routes;
@@ -363,6 +369,10 @@ inline hipError_t resident_workgroups(int processors, int& count) {
 template<int P, int V>
 __global__ void reduce_splits(Params p, int splits, unsigned chunks) {
 #if defined(TESSERA_RDNA_GFX11) || defined(TESSERA_RDNA_GFX12)
+    if (p.prefix) {
+        int tiles = (p.rows - 1) / 64 + 1;
+        splits = routed_slices(int64_t(p.prefix[p.experts]) * tiles, p.workgroups, splits);
+    }
     int64_t count = int64_t(p.routes) * p.rows;
     for (uint64_t block = blockIdx.x; block < uint64_t(p.routes) * chunks; block += gridDim.x) {
         int pos = block / chunks;
@@ -426,6 +436,7 @@ inline hipError_t launch_tiles(Params p, LaunchShape shape, bool dump, hipStream
 inline hipError_t launch(Params p, int projections, int tables, bool dump, hipStream_t stream,
                          LaunchShape shape) {
     if (!shape.tiles) return hipSuccess;
+    p.workgroups = shape.workgroups;
     if (projections == 1 && tables == 1) return launch_tiles<1, 1>(p, shape, dump, stream);
     if (projections == 2 && tables == 1) return launch_tiles<2, 1>(p, shape, dump, stream);
     if (projections == 2 && tables == 2) return launch_tiles<2, 2>(p, shape, dump, stream);
