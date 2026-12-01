@@ -131,16 +131,23 @@ def test_stock_targets_refuse_nonpaths(module):
 def test_stock_targets_refuse_a_group_vllm_would_skip_as_attention():
     path = "model.layers.0.LinearAttention"
     with pytest.raises(ValueError, match="Attention") as caught:
-        exporter.stock_targets([path, path])
+        exporter.require_stock_linears(["Qwen3ForCausalLM"], [path, path])
     assert path in str(caught.value)
-    assert exporter.stock_targets([path, MODULE]) == sorted([path, MODULE])
+    exporter.require_stock_linears(["Qwen3ForCausalLM"], [path, MODULE])
 
 
 def test_stock_targets_include_only_complete_fusions():
     base = BODY + "0.mlp.shared_experts."
     gate, up, fused = (base + leaf for leaf in ("gate_proj", "up_proj", "gate_up_proj"))
     assert exporter.stock_targets([up, gate, up]) == sorted([gate, up, fused])
-    assert exporter.stock_targets([gate]) == [gate]
+    from tessera.errors import GrammarError
+    with pytest.raises(GrammarError, match="up_proj"):
+        exporter.stock_targets([gate])
+
+
+def test_stock_targets_follow_the_architecture_qkv_owner():
+    module = BODY + "0.self_attn.q_proj"
+    assert exporter.stock_targets([module], architecture="Glm5NextForConditionalGeneration") == [module]
 
 
 def test_allow_unrouted_cannot_write_an_uncensused_stock_twin(tmp_path, monkeypatch):

@@ -55,9 +55,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from export_checkpoint_driver import BASES, build_plan  # noqa: E402
 from tessera.alphabet import E4M3_GRID, tuple_grid  # noqa: E402
+from tessera.errors import GrammarError  # noqa: E402
 from tessera.export import DEFAULT_CODE, encode_linear_planes, wire_recipe  # noqa: E402
 from tessera.fused import shared_input_global_scale  # noqa: E402
-from tessera.metadata import fused_module  # noqa: E402
 from tessera.serving.contract import require_stock_target_names  # noqa: E402
 from tessera.stock import (  # noqa: E402
     FLOAT_QUANTIZED, NVFP4_PACK_QUANTIZED, declared_format, materialize_stock,
@@ -153,36 +153,35 @@ def main():
     for name, shape in skipped:
         print(f"    passthrough (rows % arity) {name} {shape}")
 
-    require_stock_linears(config["architectures"], map(module_of, plan))
+    index_path = args.src / "model.safetensors.index.json"
+    if index_path.exists():
+        weight_map = json.loads(index_path.read_text())["weight_map"]
+        shards: dict[str, list[str]] = {}
+        for tensor, shard in weight_map.items():
+            shards.setdefault(shard, []).append(tensor)
+    else:
+        shards = {}
+        for path in sorted(args.src.glob("*.safetensors")):
+            with safe_open(str(path), framework="pt") as handle:
+                shards[path.name] = list(handle.keys())
 
-    # FUSED NVFP4 GROUPS, expected roster derived from the PLAN before the
-    # first encode (#212).  vLLM serves q/k/v and gate/up as ONE Linear with
-    # one weight_global_scale, so the group is complete when every PLANNED
-    # sibling has been encoded -- however many source shards they arrived
-    # from.  The per-shard completion loop below therefore WAITS for members
-    # a later shard holds instead of comparing a partial group against the
-    # roster at an arbitrary shard boundary; a population that can never
-    # complete (a sibling absent from the source, planned BF16, or planned
-    # onto the FP8 kind) is refused here, before anything is encoded or
-    # written.
-    fused_expected: dict[str, set[str]] = {}
-    if not args.fp8_rtn:
-        for name, (unit_grid, _q) in sorted(plan.items()):
-            fused = fused_module(name)
-            if fused is None or unit_grid.name == "E4M3":
-                continue
-            key, roster = fused
-            nvfp4 = {m for m in roster if m in plan and plan[m][0].name != "E4M3"}
-            if nvfp4 != set(roster):
-                absent = sorted(set(roster) - nvfp4)
-                raise SystemExit(
-                    f"fused group {key} cannot share one weight_global_scale: "
-                    f"{sorted(nvfp4)} are planned NVFP4 but {absent} are not (BF16, FP8, "
-                    "or not a quantizable Linear in this source). vLLM serves the group as "
-                    "ONE Linear with one scale, so every member must be planned NVFP4 "
-                    "together. Refusing before the first encode rather than at a shard "
-                    "boundary.")
-            fused_expected[key] = set(roster)
+    architectures = config["architectures"]
+    source_tensor_names = {name for names in shards.values() for name in names}
+    planned = {"nvfp4": [], "fp8": []}
+    for name, (unit_grid, _q) in plan.items():
+        kind = "fp8" if args.fp8_rtn or unit_grid.name == "E4M3" else "nvfp4"
+        planned[kind].append(module_of(name))
+    fused_expected = {}
+    for kind, paths in planned.items():
+        try:
+            fused = require_stock_linears(architectures, paths, config=config, tensor_names=source_tensor_names)
+        except GrammarError as exc:
+            reason = ("NVFP4 members cannot share one weight_global_scale"
+                      if kind == "nvfp4" else "FP8 group is incomplete")
+            raise SystemExit(f"{reason}: {exc}") from exc
+        if kind == "nvfp4":
+            fused_expected = fused
+    nvfp4_owner = {name: owner for owner, members in fused_expected.items() for name in members}
 
     # THE A-SIDE STATIC SCALE, joined here and nowhere else (#305).  vLLM's
     # NVFP4 method reduces a fused module's member scales with
@@ -223,17 +222,6 @@ def main():
                 [input_scales[k] for k in scale_keys], scale_keys)
 
     args.out.mkdir(parents=True, exist_ok=True)
-    index_path = args.src / "model.safetensors.index.json"
-    if index_path.exists():
-        weight_map = json.loads(index_path.read_text())["weight_map"]
-        shards: dict[str, list[str]] = {}
-        for tensor, shard in weight_map.items():
-            shards.setdefault(shard, []).append(tensor)
-    else:
-        shards = {}
-        for path in sorted(args.src.glob("*.safetensors")):
-            with safe_open(str(path), framework="pt") as handle:
-                shards[path.name] = list(handle.keys())
 
     units: dict[str, dict] = {}
     groups: dict[str, dict[str, dict[str, torch.Tensor]]] = {}
@@ -280,9 +268,8 @@ def main():
                 rows, cols = weight.shape
                 record.update({"rows": rows, "cols": cols})
                 module = module_of(name)
-                fused = fused_module(name)
-                if record["kind"] == "nvfp4" and fused is not None:
-                    key, _members = fused
+                key = nvfp4_owner.get(name)
+                if record["kind"] == "nvfp4" and key is not None:
                     groups.setdefault(key, {})[name] = tensors
                 else:
                     record["resident_bytes"] = stock_bytes(tensors)
@@ -292,7 +279,7 @@ def main():
                     nvfp4_modules.append(module)
                     if input_scales is not None:
                         scale_key = f"{module}.input_global_scale"
-                        if fused is None:
+                        if key is None:
                             # Its own vLLM Linear, its own input tensor: the
                             # donor's value for this Linear, nothing joined.
                             if scale_key not in input_scales:
@@ -302,7 +289,6 @@ def main():
                             # A fused member carries the JOINED value, not its
                             # own -- the group's one A-side scale, resolved
                             # above from the planned roster (#305).
-                            key, _members = fused
                             if key not in fused_input_scale:
                                 raise SystemExit(
                                     f"{name}: fused group {key} has no joined "
@@ -362,12 +348,14 @@ def main():
         group = {"format": NVFP4_PACK_QUANTIZED, "weights": dict(NVFP4_WEIGHTS)}
         if input_scales is not None:
             group["input_activations"] = dict(NVFP4_INPUTS)
-        group["targets"] = stock_targets(nvfp4_modules)
+        group["targets"] = stock_targets(
+            nvfp4_modules, architectures[0], config=config, tensor_names=source_tensor_names)
         config_groups[f"group_{len(config_groups)}"] = group
     if fp8_modules:
         config_groups[f"group_{len(config_groups)}"] = {
             "format": FLOAT_QUANTIZED, "weights": dict(FP8_WEIGHTS),
-            "input_activations": dict(FP8_INPUTS), "targets": stock_targets(fp8_modules),
+            "input_activations": dict(FP8_INPUTS),
+            "targets": stock_targets(fp8_modules, architectures[0], config=config, tensor_names=source_tensor_names),
         }
     ignore = ["lm_head", "model.embed_tokens"] + sorted(set(ignored) - {"lm_head", "model.embed_tokens"})
     quantization_config, fp4_predicate = stock_quantization_config(config_groups, ignore)

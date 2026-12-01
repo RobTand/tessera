@@ -622,6 +622,8 @@ def direct_consumer_activation_contract(module, role):
     return None
 
 
+# GLM names the MoE owner mlp and LFM names it feed_forward. Routers keep
+# source precision unless a plan selects a GateLinear offered by the census.
 MOE_OWNER = r"(?:mlp|feed_forward)"
 MOE_ROUTER = re.compile(rf"^(?P<moe>.*\.{MOE_OWNER})\.(?:gate|router)\.weight$")
 

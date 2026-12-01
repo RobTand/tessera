@@ -3381,11 +3381,12 @@ def require_stock_target_names(architectures, *, contract: Mapping[str, Any] | N
         raise ValueError(f"Stock export has no construction census for architectures {sorted(missing)} (#1835).")
     for entry in entries:
         for field, rules in entry["hf_to_vllm_mapper_unstacked"].items():
-            if not rules or (field in _MAPPER_FIELDS_REPLAYED and all(isinstance(new, str) for new in rules.values())):
+            if not rules or (field in ("orig_to_new_prefix", "orig_to_new_substr")
+                             and all(isinstance(new, str) for new in rules.values())):
                 continue
             raise ValueError(
                 f"Stock export for {entry['architecture']} cannot use {field}={rules!r}. "
-                "Stock targets require replayable name mappings that preserve every target (#1835).")
+                "IMG-N attests stock targets with prefix and substring renames to strings (#1835).")
 
 
 def _require_replayable_mapper(table: Mapping[str, Any]) -> None:

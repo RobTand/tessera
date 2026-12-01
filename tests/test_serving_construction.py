@@ -245,15 +245,18 @@ def test_stock_targets_require_a_census_for_every_architecture(architectures, de
     assert detail in str(caught.value) and "#1835" in str(caught.value)
 
 
-def test_stock_targets_accept_replayable_renames():
+def test_stock_targets_accept_only_attested_renames():
     mapper = {"orig_to_new_prefix": {"model.": "language_model."},
-              "orig_to_new_substr": {".conv.": ".short_conv."},
-              "orig_to_new_suffix": {".old": ".new"}}
+              "orig_to_new_substr": {".conv.": ".short_conv."}}
     entry = _mapper_entry(mapper)
     contract = {"construction": {"architectures": [entry]}}
     architectures = [entry["architecture"]]
     require_stock_target_names(architectures, contract=contract)
-    mapper["orig_to_new_suffix"][".old"] = None
+    mapper["orig_to_new_prefix"]["model."] = None
+    with pytest.raises(ValueError, match="orig_to_new_prefix"):
+        require_stock_target_names(architectures, contract=contract)
+    mapper["orig_to_new_prefix"].clear()
+    mapper["orig_to_new_suffix"] = {".old": ".new"}
     with pytest.raises(ValueError, match="orig_to_new_suffix"):
         require_stock_target_names(architectures, contract=contract)
     mapper["orig_to_new_suffix"].clear()

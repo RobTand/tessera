@@ -9341,24 +9341,31 @@ that one may be.
 `--stock-twin` writes the same wires materialised for vanilla vLLM, so a
 served comparison is one encode under two servings rather than two encodes.
 
-Both stock exporters require a construction census for every architecture in
-the source `config.json`. They accept prefix, substring and suffix renames.
-They refuse unknown mapper rules and rules that discard a path. On GLM they
-also refuse compressed attention, vision and router Linears whose stock
-constructors suppress quantization.
+Both stock exporters require a construction census for each architecture in
+the source `config.json`. Stock targets accept prefix and substring renames
+to strings. The exporters refuse other populated mapper fields. GLM stock
+constructors suppress quantization for attention, vision and router Linears.
+The exporters refuse those targets and any numbered routed expert member.
+Stock MoE dispatch still needs a separate attestation.
 
-Both exporters write sorted, unique, bare dotted checkpoint paths. A group
-includes the fused target when it contains all its members. Stock targets
-must have a dot because vLLM also matches module class names. vLLM skips a
-group with a single target ending in `Attention`, so the exporters refuse it.
+Each stock group lists sorted, unique, bare dotted checkpoint paths. All
+members of a fused Linear must use the same stock kind or all stay at source
+precision. The exporters check each kind before encoding and include its
+complete fused owners in the config. They refuse a group with a sole target
+ending in `Attention` because vLLM skips that group.
 
-On IMG-N, `CompressedTensorsConfig.apply_vllm_mapper` translated the GLM
-prefix and the LFM `.conv.` substring in dotted targets and ignore entries.
-It preserved checkpoint-space `re:` targets, which missed the mapped Linears.
-The mapped paths selected `CompressedTensorsW4A4Fp4` by exact name.
-The probe checked scheme selection and fused members on vLLM
-`0.30.1rc1.dev336` with compressed-tensors `0.17.0`.
-[Flux receipt f5psTXXyhC3](/mnt/shared/flux-jobs/tessera-1835-optionb-attest/REPORT.md)
+IMG-N Flux job `f5psTXXyhC3` exercised stock target and ignore matching on
+vLLM `0.30.1rc1.dev336` with compressed-tensors `0.17.0`. Job `f5q3uNBRQFR`
+ran `tests/test_serving_name_mapping.py`. A GLM prefix rename and an LFM
+substring rename selected `CompressedTensorsW4A4Fp4` at the exact mapped path.
+Checkpoint-space `re:` targets missed both paths. Pre-fix RED checks confirmed
+the added refusal and packed-group assertions failed before the follow-up fix
+(BuildBuddy `d982fee6-7ad6-4b00-b1ce-8d1a66504caa` and
+`ef005945-b6f6-4247-9588-28b1a090ad8d`; IMG-N Flux job `f5qKvLg9xGF`).
+Flux job `f5qPA7MGAEs` checks GLM `gate_up_proj` and LFM `w13` against the
+packed-module tables in IMG-N. These checks cover scheme selection. The LFM
+census used EUGR `0.28.1rc1`, which these jobs did not probe. Resolve the
+open LFM `ShortConv` conflict on the intended image before a stock serve.
 
 ### 4.7 The verdict is served KL against the byte-matched control
 

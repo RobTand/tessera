@@ -2978,8 +2978,10 @@ def main():
                 module, family_for(plan[members[0]][0]), sum(part.rows for part in parts),
                 plan[members[0]][3], [(part.role, part.rows) for part in parts])
     if args.stock_twin is not None:
-        require_stock_linears(src_config["architectures"], (
-            module for module, members in modules.items() if family_for(plan[members[0]][0]) != BF16))
+        for family in (NVFP4, FP8):
+            paths = (module_of(member) for members in modules.values()
+                     if family_for(plan[members[0]][0]) == family for member in members)
+            require_stock_linears(src_config["architectures"], paths, config=src_config, tensor_names=source_tensor_names)
     if not plan and not stack_plan and args.layers != 0:
         # The THIRD way ``plan`` empties, and the same refusal as the two
         # above.  The geometry gate runs after both of them, so a module that
@@ -4043,11 +4045,13 @@ def main():
         if twin_modules[NVFP4]:
             twin_groups[f"group_{len(twin_groups)}"] = {
                 "format": NVFP4_PACK_QUANTIZED, "weights": dict(NVFP4_WEIGHTS),
-                "input_activations": dict(NVFP4_INPUTS), "targets": stock_targets(twin_modules[NVFP4])}
+                "input_activations": dict(NVFP4_INPUTS), "targets": stock_targets(
+                    twin_modules[NVFP4], architecture, config=src_config, tensor_names=source_tensor_names)}
         if twin_modules[FP8]:
             twin_groups[f"group_{len(twin_groups)}"] = {
                 "format": FLOAT_QUANTIZED, "weights": dict(FP8_WEIGHTS),
-                "input_activations": dict(FP8_INPUTS), "targets": stock_targets(twin_modules[FP8])}
+                "input_activations": dict(FP8_INPUTS), "targets": stock_targets(
+                    twin_modules[FP8], architecture, config=src_config, tensor_names=source_tensor_names)}
         twin_config = src_config.copy()
         # A BF16 module is in no group: its twin tensor is the ordinary
         # ``<module>.weight``, so it is ignored by the quantization config
