@@ -24,11 +24,9 @@ def _tensor(x, shape, dtype, device, name):
 
 def _check_indices(w, tiles, projections, groups):
     indices = (w.expert_offsets, w.rate_offsets, w.kperm)
-    versions = None
-    if not any(t.is_inference() for t in indices):
-        versions = (tiles, projections, w.words.numel(), *(t._version for t in indices))
-        if versions == getattr(w, "_checked_indices", None):
-            return
+    versions = (tiles, projections, w.words.numel(), *(t._version for t in indices))
+    if versions == getattr(w, "_checked_indices", None):
+        return
     ends, offsets, permutations = (t.tolist() for t in indices)
     if ends[0] != 0 or ends[-1] != w.words.numel():
         raise GrammarError("expert_offsets must cover the complete words plane")
@@ -41,8 +39,7 @@ def _check_indices(w, tiles, projections, groups):
             raise GrammarError("expert_offsets and rate_offsets disagree on the number of words")
         if sorted(perm) != original:
             raise GrammarError("kperm must contain every original K group once")
-    if versions is not None:
-        object.__setattr__(w, "_checked_indices", versions)
+    object.__setattr__(w, "_checked_indices", versions)
 
 
 def _wire(w):

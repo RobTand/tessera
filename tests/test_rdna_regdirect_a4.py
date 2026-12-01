@@ -341,3 +341,19 @@ def test_route_expert_id_bounds(rd, bad):
     ids[0, 1] = bad
     with pytest.raises(GrammarError, match="expert_ids"):
         rd.route(ids, weights, 2)
+
+
+def test_inference_fragment_checks_indices_once(rd, monkeypatch):
+    torch = pytest.importorskip("torch")
+    unit, _, _ = sample((1, 2), n=2)
+    source = rd.repack_a4_unit(unit)
+    with torch.inference_mode():
+        names = ("expert_offsets", "rate_offsets", "kperm")
+        wire = replace(source, **{name: getattr(source, name).clone() for name in names})
+        assert rd._wire(wire) == (1, 1, 2)
+        with monkeypatch.context() as warm:
+            warm.setattr(torch.Tensor, "tolist", lambda _: pytest.fail("warm forward read indices on the host"))
+            assert rd._wire(wire) == (1, 1, 2)
+        wire.kperm[0, 0] = -1
+        with pytest.raises(GrammarError, match="kperm"):
+            rd._wire(wire)
