@@ -165,8 +165,8 @@ def artifact():
 
 # --- what a torch-free interpreter can collect -----------------------------
 #
-# The `pure` CI job collects tests with the no-torch pins in
-# `tools/ci/gate_requirements.txt`. Tests that import torch cannot collect there.
+# The `pure` CI job installs only the pinned no-torch test dependencies.
+# It cannot collect tests that import torch.
 #
 # Naming them is the obvious move and the wrong one: a roster of forty-odd
 # filenames is a second place to remember, and the failure mode is silent --
