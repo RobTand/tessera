@@ -89,7 +89,7 @@ from .errors import (
 )
 from .export import rung_ceiling, served_recipe
 from .manifest import BodyKind, ScalePlaneKind, body_rate_cap, scale_plane_terminal_flags
-from .serving_parts import read_serving_manifest
+from .checkpoint_identity import read_serving_manifest
 
 __all__ = [
     "BF16",

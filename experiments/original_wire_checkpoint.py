@@ -13,7 +13,7 @@ from safetensors import safe_open
 import export_tessera_serving as exporter
 from tessera.cached_unit import encoder_source_sha256, tensor_identity
 from tessera.fused import parse_fused
-from tessera.serving_parts import source_identity, sha256_file
+from tessera.checkpoint_identity import source_identity, sha256_file
 
 ROOT = Path('/mnt/shared/tessera-clean-runtime-20260907/original-wire-layer2')
 SRC = Path('/mnt/shared/models/LFM2.5-8B-A1B-BF16')

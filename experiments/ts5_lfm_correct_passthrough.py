@@ -15,7 +15,7 @@ import traceback
 
 sys.path[:0] = [str(Path.cwd() / "src"), str(Path.cwd())]
 from experiments.export_tessera_serving import ignored_modules
-from tessera.serving_parts import source_identity, sha256_file
+from tessera.checkpoint_identity import source_identity, sha256_file
 
 CAMPAIGN = Path("/mnt/shared/tessera-runs/ts5/lfm25/astra-campaign-r2")
 ORIGINAL = CAMPAIGN / "full-model"

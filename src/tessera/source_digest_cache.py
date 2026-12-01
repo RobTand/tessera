@@ -127,7 +127,7 @@ class SourceDigestCache:
 
     def sha256(self, path: Path) -> str:
         """``sha256_file(path)``, or the recorded digest of this exact stat identity."""
-        from .serving_parts import sha256_file
+        from .checkpoint_identity import sha256_file
 
         path = Path(path)
         before = self.fingerprint(path)

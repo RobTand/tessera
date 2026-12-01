@@ -148,7 +148,7 @@ def checkpoint_sidecar_hashes(checkpoint, *, expected=None):
     serve. These hashes do not replace the assembly's tensor/wire audit.
     """
     from pathlib import Path
-    from tessera.serving_parts import sha256_file
+    from tessera.checkpoint_identity import sha256_file
     checkpoint = Path(checkpoint)
     config, manifest = (checkpoint / name for name in CHECKPOINT_SIDECAR_NAMES)
     observed = {config.name: sha256_file(config),

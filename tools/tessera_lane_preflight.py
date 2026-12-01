@@ -102,7 +102,7 @@ def main() -> int:
     args = ap.parse_args()
 
     from tessera.serving.scheme import lane_rate_report, lane_wire_report
-    from tessera.serving_parts import read_serving_manifest
+    from tessera.checkpoint_identity import read_serving_manifest
 
     # /2: a lane's verdict now carries the published ``requirements`` it was
     # decided against and the ``refusals`` by name, because /1 could only ever

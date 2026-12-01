@@ -162,7 +162,7 @@ def bind_source(src: Path, names, cache_dir: Path) -> dict:
     cold cache eats its budget, the caller stops and this binding is the
     receipt it stops with.
     """
-    from tessera.serving_parts import source_part_identity
+    from tessera.checkpoint_identity import source_part_identity
     from tessera.source_digest_cache import SourceDigestCache
     shards = shards_for(src, names)
     started = time.perf_counter()

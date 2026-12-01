@@ -2936,7 +2936,7 @@ route changes.
 
 Re-stamped 2026-09-27 for compact serving-manifest serialization (tessera#635).
 New main, stock-twin, merged-part and fresh residency-refresh manifests use
-`serving_parts.write_serving_manifest`: UTF-8 JSON with `separators=(",", ":")`,
+`checkpoint_identity.write_serving_manifest`: UTF-8 JSON with `separators=(",", ":")`,
 no indentation, and the existing insertion order. Parsed values, wire payloads,
 contract cells and serving gates do not change. Readers accept old pretty JSON
 and new compact JSON; shell lane display parses JSON instead of whitespace.
@@ -3697,11 +3697,11 @@ serving gates and the cached-unit verifier are unchanged (§3.2).
 
 Re-stamped 2026-09-14 for serving-part source stamps (tessera#495). A
 `--partition` export no longer hashes the whole source checkpoint:
-`export_partition.identity.source` is `serving_parts.source_part_identity`
+`export_partition.identity.source` is `checkpoint_identity.source_part_identity`
 over only the shards that part reads tensors from, under
 `schema: tessera.source-part.v1`. `merge_serving_parts` hashes `--source`
 once and holds every part to that pass through
-`serving_parts.prove_source_part`: `config_sha256`, `auxiliary_sha256` and
+`checkpoint_identity.prove_source_part`: `config_sha256`, `auxiliary_sha256` and
 `tensors` must be equal, every stamped shard must be a source shard with the
 same sha256, and the stamped shards must be exactly the shards the part's
 `source_tensors` live in. Parts must agree on every other identity field.
@@ -3714,10 +3714,10 @@ the schema-less block and are refused by name.
 Re-stamped 2026-09-14 for concurrent source and merge hashing (tessera#499).
 The shards one stamp names, including the merge's whole-source pass, are
 hashed concurrently, one thread per shard up to the CPUs the process may run
-on (`serving_parts.sha256_files`); the document and the order of its refusals
+on (`checkpoint_identity.sha256_files`); the document and the order of its refusals
 are the serial pass's. The merge's check of every part's `output_sha256`
 starts each part's output shards on a pool of the same bound
-(`serving_parts._HashAhead`) and takes each digest where the serial loop
+(`checkpoint_identity._HashAhead`) and takes each digest where the serial loop
 hashed that file, so the checks run and refuse in the serial order and a
 mismatch names the same file. A partition export also builds the per-process
 `encoder_fixture_id` memo on a helper thread during the source hash; the id
@@ -4797,7 +4797,7 @@ implemented was published over a raw bf16 tensor. The legacy parts now carry
 the contract `tessera.serving_parts` already holds a serving part to:
 
 * **Source.** `export_checkpoint_streaming` stamps `tessera_config.json`
-  `source` with `serving_parts.source_part_identity` of what it read -- the
+  `source` with `checkpoint_identity.source_part_identity` of what it read -- the
   `source_identity` fields (`config_sha256`, `auxiliary_sha256`, the whole
   `tensors` inventory as the shard headers reproduce it, and `files`) with
   `files` hashed for the shards this run read, under
@@ -4853,7 +4853,7 @@ prices. Two things close it, and the second is why the first is not enough:
   refuse. The in-memory `export_checkpoint` has no such window (it replaces
   its one file whole or not at all) and is unchanged.
 * **The output seal, at the merge.** Every part's `tessera_config.json`
-  carries `output`: `serving_parts.output_part_identity` — one sha256 per
+  carries `output`: `checkpoint_identity.output_part_identity` — one sha256 per
   shard *this run wrote*, under `schema: tessera.output-part.v1`, taken as
   each shard is finished rather than in a second pass, so it seals what the
   run wrote and not what is on disk when the config lands.
