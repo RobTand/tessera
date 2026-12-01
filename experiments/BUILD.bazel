@@ -3387,6 +3387,9 @@ ts_py_library(
     srcs = [
         "t8r_speed/shared_fold_check.py",
     ],
+    data = [
+        "//src/tessera:serving/csrc/routed_fused_window.cu",
+    ],
     deps = [
         "//src/tessera:__init___cycle",
         "//src/tessera:bf16_route_cycle",

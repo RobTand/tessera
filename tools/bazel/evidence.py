@@ -288,7 +288,8 @@ class Evidence:
             extensions = contract.get('native_extensions', [])
             overrides = contract.get('stock_kernel_overrides', [])
             libraries = [*extensions, *(entry['library'] for entry in overrides if entry['library'])]
-            reader.paths.update([CONTRACT, *(SERVING + library['source'] for library in libraries)])
+            reader.paths.add(CONTRACT)
+            reader.paths.update(self.file_set.intersection(SERVING + library['source'] for library in libraries))
             reader.names.update(entry['loaded_by'] for entry in [*extensions, *overrides])
 
     def place(self, value, path):
@@ -382,9 +383,6 @@ class Evidence:
         for value in found:
             self.note(facts, value, path)
         here = posixpath.dirname(path)
-        # JIT callers can pass a bare source name to a loader in another module.
-        uses_csrc = path.startswith('src/tessera/') or any(
-            callee(call) in ('csrc_dir', '_require_csrc') for call, _ in scanner.calls)
         for node in nodes:
             if (isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Constant)
                     and node.slice.value == 'package-data' and 'pyproject.toml' in facts.paths):
@@ -400,7 +398,7 @@ class Evidence:
                 if sibling in self.file_set:
                     facts.paths.add(sibling)
                 elif node.value.endswith(('.cu', '.cuh')):
-                    candidate = (CSRC + node.value if uses_csrc and '/' not in node.value
+                    candidate = (CSRC + node.value if '/' not in node.value
                                  else SERVING + node.value.removeprefix('serving/'))
                     if candidate in self.native:
                         facts.paths.add(candidate)
@@ -638,7 +636,7 @@ class Evidence:
             for name in self.includes[file]:
                 header = posixpath.normpath(posixpath.join(posixpath.dirname(file), name))
                 if header not in self.file_set and CSRC in bases:
-                    header = CSRC + name
+                    header = posixpath.normpath(CSRC + name)
                 if header in self.file_set:
                     found.add(header)
                     pending.append(header)

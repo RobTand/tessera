@@ -175,6 +175,9 @@ def native_inputs(tmp_path):
         tmp_path / 'tools/wheel_inventory.py': inventory + '["tool"]["setuptools"]["package-data"]',
         tmp_path / 'tests/test_inventory.py': inventory + '["tool"]["setuptools"]["package-data"]',
         tmp_path / 'tests/test_leaf.py': f'import {package_name}.leaf',
+        tmp_path / 'tests/test_jit.py': 'jit("loader.cu")',
+        tmp_path / 'tests/test_hip.py': 'args = ["-I", "src/tessera/serving/csrc", "tests/kernel.hip"]',
+        tmp_path / 'tests/kernel.hip': '#include "./helper.cuh"\n',
         serving / '__init__.py': '',
         serving / 'leaf.py': '',
         serving / 'stock.py': '',
@@ -206,7 +209,37 @@ def native_inputs(tmp_path):
 def test_native_inputs_follow_readers(native_inputs, module, expected):
     graph, serving = native_inputs
     assert {Path(path).name for path in graph.data[serving + module]} == expected
+
+
+def test_contract_loaders_and_leaf_closure(native_inputs):
+    graph, serving = native_inputs
+    assert {serving + loader for loader in ('loader.py', 'stock.py', 'leaf.py')} <= graph.edges[serving + 'contract.py']
     assert serving + 'csrc/new_kernel.cu' not in graph.closure('tests/test_leaf.py')
+
+
+def test_test_side_jit_source_includes_local_headers(native_inputs):
+    graph, serving = native_inputs
+    assert graph.data['tests/test_jit.py'] == {serving + 'csrc/' + name for name in
+                                              ('loader.cu', 'helper.cuh', 'nested.cuh')}
+
+
+def test_hip_include_uses_the_serving_include_directory(native_inputs):
+    graph, serving = native_inputs
+    csrc = serving + 'csrc/'
+    assert graph.data['tests/test_hip.py'] == {
+        'tests/kernel.hip', csrc + 'helper.cuh', csrc + 'nested.cuh'}
+
+
+@pytest.mark.parametrize('source', ['csrc/missing.cu', 'csrc/../csrc/new_kernel.cu'])
+def test_contract_sources_must_be_in_the_file_inventory(native_inputs, source):
+    graph, serving = native_inputs
+    evidence = graph.evidence
+    contract = evidence.root / serving / 'runtime_contract.json'
+    document = json.loads(contract.read_text())
+    document['native_extensions'][0]['source'] = source
+    contract.write_text(json.dumps(document))
+    reread = type(evidence)(evidence.root, evidence.files)
+    assert reread.data(serving + 'contract.py') == {serving + 'runtime_contract.json', serving + 'csrc/stock.cu'}
 
 
 @pytest.mark.parametrize('owner', ['tools/wheel_inventory.py', 'tests/test_inventory.py'])
