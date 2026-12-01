@@ -141,7 +141,7 @@ struct Params {
     int K;
     int max_cols;
     int rows;
-    const float* __restrict__ scale;     // [rows] fp32 (ones for the value family)
+    const float* __restrict__ scale;     // [rows] fp32, null when items split K
     float* __restrict__ out;             // [M, rows] fp32, pre-zeroed
     const void* __restrict__ table;      // [2^L] bf16 or fp32 values
 };
@@ -394,8 +394,7 @@ __global__ void __launch_bounds__(512, (MT >= 8) ? 1 : 2) window_gemv_kernel(Par
         dispatch_item<L, RPL, MT, TBL, ABL_GATHER, ABL_LOAD, ABL_FMA>(
             p, it, tbl, red, xs, warp, nwarps, lane);
         __syncthreads();   // every warp's partials are in red
-        // One coalesced atomicAdd per (m, row) with the row scale folded in;
-        // the slot is re-zeroed by the thread that read it.
+        // Only an item that covers all of K can apply the row scale here.
         const int row0 = it.tile * TILE_ROWS;
         for (int i = tid; i < MT * TILE_ROWS; i += nthreads) {
             const int m = i / TILE_ROWS, r = i - m * TILE_ROWS;
@@ -403,7 +402,8 @@ __global__ void __launch_bounds__(512, (MT >= 8) ? 1 : 2) window_gemv_kernel(Par
             float* slot = red + m * (16 * RED_STRIDE) + red_index<RPL>(r);
             const float v = *slot;
             *slot = 0.f;
-            if (row < p.rows) atomicAdd(p.out + (long)m * p.rows + row, v * p.scale[row]);
+            if (row < p.rows)
+                atomicAdd(p.out + (long)m * p.rows + row, p.scale ? v * p.scale[row] : v);
         }
         if (!has_next) break;
         store_x(nit, xr, xs_next);
@@ -622,8 +622,11 @@ void window_gemv(
     p.perm = perm.numel() ? perm.data_ptr<int>() : nullptr;
     p.x = reinterpret_cast<const __nv_bfloat16*>(x.data_ptr());
     p.K = K; p.max_cols = max_cols; p.rows = rows;
-    p.scale = scale.data_ptr<float>();
-    p.out = out.data_ptr<float>();
+    // Each row tile has one item per column segment.
+    const bool split_k = items.size(0) > (out.size(1) + TILE_ROWS - 1) / TILE_ROWS;
+    auto sums = split_k ? torch::zeros_like(out) : out;
+    p.scale = split_k ? nullptr : scale.data_ptr<float>();
+    p.out = sums.data_ptr<float>();
     p.table = table.data_ptr();
 
     const int threads = warps * 32;
@@ -637,6 +640,7 @@ void window_gemv(
         launch_mt<TESSERA_GEMV_WINDOW_BITS, float>(p, rpl, mt, grid, threads, smem, stream, ablation);
     else TORCH_CHECK(false, "table must be bf16 or fp32");
     C10_CUDA_KERNEL_LAUNCH_CHECK();
+    if (split_k) out.addcmul_(sums, scale.view({rows}));
 }
 
 // Decode [rows, cols] from the repacked words through ``of_state``: u8 grid
