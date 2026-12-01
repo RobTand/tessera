@@ -61,13 +61,13 @@ void rdna_fp8_per_token_dynamic_kernel(const T* input, uint8_t* codes, float* sc
     int64_t row = int64_t(blockIdx.x) * k;
     float amax = 0;
     for (int64_t col = tid; col < k; col += quant_threads)
-        amax = fmaxf(amax, fabsf(static_cast<float>(input[row + col])));
+        amax = nan_propagating_max(amax, fabsf(static_cast<float>(input[row + col])));
     amax = wave32_max_f32(amax);
     if ((tid & 31) == 0) wave_maxima[tid / 32] = amax;
     __syncthreads();
     if (tid < 32) {
         float a = wave32_max_f32(tid < quant_threads / 32 ? wave_maxima[tid] : 0.f);
-        if (tid == 0) scales[blockIdx.x] = scale = fmaxf(divide_rn(a, 448.f), 1.f / (448.f * 512.f));
+        if (tid == 0) scales[blockIdx.x] = scale = nan_propagating_max(divide_rn(a, 448.f), 1.f / (448.f * 512.f));
     }
     __syncthreads();
     for (int64_t col = tid; col < k; col += quant_threads)

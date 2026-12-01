@@ -11,9 +11,9 @@
 
 #if defined(__HIP_DEVICE_COMPILE__)
 #if defined(__gfx1200__) || defined(__gfx1201__)
-#define RDNA_GFX12 1
+#define TESSERA_RDNA_GFX12 1
 #elif defined(__gfx1151__)
-#define RDNA_GFX11 1
+#define TESSERA_RDNA_GFX11 1
 #else
 #error "RDNA WMMA requires gfx1151, gfx1200 or gfx1201"
 #endif
@@ -115,8 +115,8 @@ TESSERA_RDNA_HD constexpr Fp16Words unpack8_e2m1_to_fp16(uint32_t packed) {
     return {unpack4_e2m1_to_fp16(packed), unpack4_e2m1_to_fp16(packed >> 16)};
 }
 
-#if defined(RDNA_GFX11) || defined(RDNA_GFX12)
-#if defined(RDNA_GFX12)
+#if defined(TESSERA_RDNA_GFX11) || defined(TESSERA_RDNA_GFX12)
+#if defined(TESSERA_RDNA_GFX12)
 using Wmma = WmmaLayout<12>;
 #else
 using Wmma = WmmaLayout<11>;
@@ -128,7 +128,7 @@ using F32Fragment = Vec<float, 8>;
 
 __device__ __forceinline__ F32Fragment wmma_f32_bf16(Bf16Fragment a, Bf16Fragment b, F32Fragment c) {
     using Raw = Vec<short, Wmma::input_elements>;
-#if defined(RDNA_GFX12)
+#if defined(TESSERA_RDNA_GFX12)
     return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(__builtin_bit_cast(Raw, a), __builtin_bit_cast(Raw, b), c);
 #else
     return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(__builtin_bit_cast(Raw, a), __builtin_bit_cast(Raw, b), c);
@@ -136,14 +136,14 @@ __device__ __forceinline__ F32Fragment wmma_f32_bf16(Bf16Fragment a, Bf16Fragmen
 }
 
 __device__ __forceinline__ F32Fragment wmma_f32_fp16(Fp16Fragment a, Fp16Fragment b, F32Fragment c) {
-#if defined(RDNA_GFX12)
+#if defined(TESSERA_RDNA_GFX12)
     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
 #else
     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
 #endif
 }
 
-#if defined(RDNA_GFX12)
+#if defined(TESSERA_RDNA_GFX12)
 // Byte e occupies bits [8e,8e+7] of the two little-endian instruction words.
 __device__ __forceinline__ F32Fragment wmma_f32_fp8(uint64_t a, uint64_t b, F32Fragment c) {
     using Words = Vec<int, 2>;
@@ -159,10 +159,13 @@ template<class T> __device__ __forceinline__ T wave32_shfl_up(T x, unsigned delt
 template<class T> __device__ __forceinline__ T halfwave16_shfl_up(T x, unsigned delta) {
     return __shfl_up(x, delta, 16);
 }
+__device__ __forceinline__ float nan_propagating_max(float x, float y) {
+    return isnan(x) ? x : (isnan(y) ? y : fmaxf(x, y));
+}
 template<int Width> __device__ __forceinline__ float wave_max_f32(float x) {
 #pragma unroll
     for (int delta = Width / 2; delta; delta /= 2)
-        x = fmaxf(x, __shfl_xor(x, delta, Width));
+        x = nan_propagating_max(x, __shfl_xor(x, delta, Width));
     return x;
 }
 

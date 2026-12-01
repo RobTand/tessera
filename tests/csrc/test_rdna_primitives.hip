@@ -178,7 +178,7 @@ __global__ void one_hot(float* out) {
     unsigned triple = blockIdx.x, m = triple >> 8, n = (triple >> 4) & 15, k = triple & 15;
     F32Fragment d{};
     for (int e = 0; e < 8; ++e) {
-#if defined(RDNA_GFX12)
+#if defined(TESSERA_RDNA_GFX12)
         unsigned row = 8 * h + e;
 #else
         unsigned row = 2 * e + h;
@@ -186,7 +186,7 @@ __global__ void one_hot(float* out) {
         d[e] = float(16 * row + u);
     }
     if constexpr (kind == Kind::fp8) {
-#if defined(RDNA_GFX12)
+#if defined(TESSERA_RDNA_GFX12)
         uint64_t a = 0, b = 0;
         for (int e = 0; e < 8; ++e) {
             if (u == m && wmma_k_fp8(lane, e) == k) a |= uint64_t(0x38) << (e * 8);
@@ -200,7 +200,7 @@ __global__ void one_hot(float* out) {
         Bf16Fragment ab{}, bb{};
         Fp16Fragment af{}, bf{};
         for (int e = 0; e < Wmma::input_elements; ++e) {
-#if defined(RDNA_GFX12)
+#if defined(TESSERA_RDNA_GFX12)
             constexpr int physical[2][8] = {{0, 1, 2, 3, 8, 9, 10, 11}, {4, 5, 6, 7, 12, 13, 14, 15}};
             int anchor = physical[h][e];
 #else
@@ -239,7 +239,7 @@ static void check_wmma() {
 
 template<class T>
 static void check_fp8_rows(int k) {
-    constexpr int rows = 6;
+    constexpr int rows = 8;
     Buffer<T> x(rows * k);
     Buffer<uint8_t> q(rows * k);
     Buffer<float> scale(rows);
@@ -250,6 +250,7 @@ static void check_fp8_rows(int k) {
                   : r == 3 ? (e4[i] + e4[i + 1]) * .375f
                   : float((j * 37) % 315) * (r == 4 ? 1.25f : .75f);
         if (r == 3 && j == k - 1) v = 336.f;
+        if (j == k / 2 && r >= 6) v = r == 6 ? NAN : INFINITY;
         x.host[r * k + j] = T(std::copysign(v, j % 2 ? -1.f : 1.f));
     }
     x.put();
@@ -260,10 +261,18 @@ static void check_fp8_rows(int k) {
     for (int r = 0; r < rows; ++r) {
         float a = 0;
         for (int j = 0; j < k; ++j) a = std::max(a, std::fabs(float(x.host[r * k + j])));
+        if (r == 6 && k) {
+            equal("FP8 NaN row scale", r, std::isnan(scale.host[r]), true);
+            for (int j = 0; j < k; ++j) equal("FP8 NaN row code", j, q.host[r * k + j] & 127, 127);
+            continue;
+        }
         float s = std::max(float(double(a) / 448.), float(1. / (448. * 512.)));
         equal("FP8 row scale", r, __builtin_bit_cast(uint32_t, scale.host[r]), __builtin_bit_cast(uint32_t, s));
-        for (int j = 0; j < k; ++j)
-            equal("FP8 row codes", j, q.host[r * k + j], nearest(float(double(float(x.host[r * k + j])) / s), e4));
+        for (int j = 0; j < k; ++j) {
+            float norm = float(double(float(x.host[r * k + j])) / s);
+            if (std::isnan(norm)) equal("FP8 NaN code", j, q.host[r * k + j] & 127, 127);
+            else equal("FP8 row codes", j, q.host[r * k + j], nearest(norm, e4));
+        }
     }
 }
 
@@ -276,6 +285,8 @@ static void check_fp4_rows(float global) {
         constexpr float factors[] = {0.f, 0x1p-10f, 0x1.02p-10f, 1.f, 1.5f, 1.75f, 512.f};
         int i = j % 7;
         float v = (j == 0 ? 6.f : (e2[i] + e2[i + 1]) * .5f) * factors[g % 7];
+        if (j == 11 && g == groups) v = NAN;
+        if (j == 7 && g == 2 * groups) v = INFINITY;
         x.host[g * 16 + j] = T(std::copysign(v, j % 2 ? -1.f : 1.f));
     }
     x.put();
@@ -286,7 +297,7 @@ static void check_fp4_rows(float global) {
     for (int g = 0; g < rows * groups; ++g) {
         float a = 0;
         for (int j = 0; j < 16; ++j) a = std::max(a, std::fabs(float(x.host[g * 16 + j])));
-        uint8_t sb = nearest(float(double(float(double(a) / 6.)) * global), e4);
+        uint8_t sb = g == groups ? 0 : nearest(float(double(float(double(a) / 6.)) * global), e4);
         equal("group scale", g, scales.host[g], sb);
         float step = float(double(e4[sb]) / global);
         for (int j = 0; j < 16; ++j) {
