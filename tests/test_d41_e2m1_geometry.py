@@ -401,3 +401,60 @@ def test_prepared_dispatch_requires_contiguous_indices(monkeypatch, strided):
     indices[strided] = indices[strided].repeat_interleave(2)[::2]
     with pytest.raises(GrammarError, match="contiguous"):
         prepared(torch.zeros((2, 128), dtype=torch.bfloat16), **indices, num_routes=2)
+
+
+@pytest.fixture(scope="module")
+def a4_pointer_products(request):
+    """Read the index products that feed each kernel's pointer additions in TTIR."""
+    import re
+    from importlib import import_module
+    from tessera import kernel_a4 as a4, kernel_a4_wire as wire
+
+    name = a4.native_fp4_backend()
+    if name is None:
+        pytest.skip("Triton required for CPU TTIR lowering")
+    compiler = import_module(f"{name}.compiler")
+    ir = import_module(f"{name}._C.libtriton").ir
+    target = import_module(f"{name}.backends.compiler").GPUTarget("cuda", 120, 32)
+    backend = compiler.make_backend(target)
+    options = backend.parse_options({})
+    context = ir.context()
+    ir.load_dialects(context)
+    backend.load_dialects(context)
+    kernels = {
+        "dense": (a4._a4_span2_gemm_kernel, "*u8 *u8 *u8 *u8 *u8 *u8 *u8 *i32 *u8 *fp32 *fp32"),
+        "grouped": (a4._a4_span2_grouped_kernel,
+                    "*u8 *u8 *i32 *i32 *u8 *u8 *u8 *u8 *u8 *i32 *u8 *fp32 *fp32"),
+        "wire": (wire._a4_wire_gemm_kernel,
+                 "*u8 *u8 *u8 *i64 *u8 *i32 *u8 *i32 *i32 *u8 *u8 *fp32 *i32 *i32 *fp32"),
+    }
+    kernel, types = kernels[request.param]
+    const = dict(MEMORY=6, BK=128, BM=64, BN=64)
+    const.update(dict(L=14, WINDOW=True, GROUPED=True) if request.param == "wire" else dict(PAD=8, RATE=7))
+    pointers = iter(types.split())
+    signature = {k: "constexpr" if k in const else next(pointers, "i32") for k in kernel.arg_names}
+    source = compiler.ASTSource(kernel, signature, const)
+    module = source.make_ir(target, options, backend.get_codegen_implementation(options),
+                            backend.get_module_map(), context)
+    assert module.verify()
+    text = str(module).split("tt.func private", 1)[0]
+    args = re.findall(r"(%[\w.-]+): ", text.split("tt.func public", 1)[1].split("\n", 1)[0])
+    names = dict(zip((k for k in signature if k not in const), args, strict=True))
+    products = dict(re.findall(r"(%[\w.-]+) = arith\.muli .*? : (\S+)", text))
+    splats = dict(re.findall(r"(%[\w.-]+) = tt\.splat (%[\w.-]+) :", text))
+    additions = re.findall(r"tt\.addptr (%[\w.-]+), (%[\w.-]+) :", text)
+
+    def check(pointer):
+        operands = [products.get(offset) for base, offset in additions if splats.get(base, base) == names[pointer]]
+        assert operands and all(t and t.rstrip(">").endswith("i64") for t in operands), (pointer, operands)
+
+    return request.param, check
+
+
+@pytest.mark.parametrize("a4_pointer_products", ["grouped", "wire"], indirect=True)
+def test_a4_expert_base_products(a4_pointer_products):
+    kind, check = a4_pointer_products
+    planes = {"grouped": ("select_ptr", "label_ptr", "point_ptr", "nibbles_ptr",
+              "lut_ptr", "label_lut_ptr", "code_ptr"), "wire": ("body", "codes", "initial", "nibbles", "lut")}
+    for plane in planes[kind]:
+        check(plane)
