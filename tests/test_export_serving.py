@@ -121,25 +121,17 @@ def _source_reference(tmp_path, *, dirty=False, ancestor=True) -> tuple[Path, st
     _git("init", "-q", "-b", "main", cwd=root)
     _git("config", "user.email", "fixture@tessera", cwd=root)
     _git("config", "user.name", "fixture", cwd=root)
+    shutil.copy2(ROOT / "pyproject.toml", root / "pyproject.toml")
     if ancestor:
         (root / "README").write_text("the reference commit carries no package\n")
-        shutil.copy2(ROOT / "pyproject.toml", root / "pyproject.toml")
         _git("add", "-A", cwd=root)
         _git("commit", "-q", "-m", "reference", cwd=root)
-        base = _git("rev-parse", "HEAD", cwd=root).stdout.strip()
-        shutil.copytree(ROOT / "src" / "tessera", root / "src" / "tessera",
-                        ignore=shutil.ignore_patterns("__pycache__"))
-        (root / "README").write_text("the package commit\n")
-        _git("add", "-A", cwd=root)
-        _git("commit", "-q", "-m", "package", cwd=root)
-    else:
-        shutil.copy2(ROOT / "pyproject.toml", root / "pyproject.toml")
-        shutil.copytree(ROOT / "src" / "tessera", root / "src" / "tessera",
-                        ignore=shutil.ignore_patterns("__pycache__"))
-        (root / "README").write_text("the only commit\n")
-        _git("add", "-A", cwd=root)
-        _git("commit", "-q", "-m", "package as root", cwd=root)
-        base = _git("rev-parse", "HEAD", cwd=root).stdout.strip()
+    shutil.copytree(ROOT / "src" / "tessera", root / "src" / "tessera",
+                    ignore=shutil.ignore_patterns("__pycache__"))
+    (root / "README").write_text("the package commit\n" if ancestor else "the only commit\n")
+    _git("add", "-A", cwd=root)
+    _git("commit", "-q", "-m", "package" if ancestor else "package as root", cwd=root)
+    base = _fixture_ancestor(root)
     if dirty:
         tracked = root / "src" / "tessera" / "exact.py"
         tracked.write_text(tracked.read_text() + "\n# dirty\n")
@@ -229,7 +221,7 @@ def _run_selected_exporter(tmp_path, site, repo, out_name="out"):
     The driver declares the fixture ancestry and miniature output partitions.
     All identity checks, origin checks and receipt sealing use production code.
     """
-    src = _write(tmp_path, _checkpoint(), _config())
+    src = _write(tmp_path, _checkpoint(1), _config(1))
     plan_path = tmp_path / "plan.json"
     plan_path.write_text(json.dumps({STACK: {"grid": "E4M3", "q256": 896}}))
     out = tmp_path / out_name
