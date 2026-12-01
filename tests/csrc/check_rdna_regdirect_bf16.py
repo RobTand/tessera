@@ -20,20 +20,21 @@ def audit(text, target):
                                               "sgpr_spill_count", "vgpr_spill_count")]
         if resources != [0]*4 or fields["wavefront_size"] != "32":
             errors.append(f"{name}: LDS,private,SGPR spills,VGPR spills={resources}, wave={fields['wavefront_size']}")
-        match = re.search(r"regdirect_bf166kernelILi(\d+)ELi(\d+)ELi(\d+)ELb([01])", name)
+        match = re.search(r"regdirect_bf166kernelILi(\d+)ELi(\d+)ELi(\d+)ELb([01])ELb([01])", name)
         body = text.split("\n" + name + ":", 1)[1].split("\n\t.size\t" + name + ",", 1)[0]
         instructions = set(re.findall(r"^\s+(v_wmma_\w+)\s", body, re.M))
         compute = False
         if match:
             variant = tuple(map(int, match.groups()))
             variants.add(variant)
-            compute = variant[-1] == 0
+            compute = variant[3] == 0
         if instructions != ({opcode} if compute else set()):
             errors.append(f"{name}: unexpected WMMA instructions {instructions}")
         print(target, name, *resources, fields["vgpr_count"], fields["wavefront_size"],
               opcode if compute else "-", sep=",")
-    expected = {(p, nt, mt, dump) for p in (1, 2) for nt in range(1, p+1) for dump in (0, 1)
-                for mt in ((1,) if dump else (1, 2, 4) if p == 1 else (1, 2))}
+    expected = {(p, nt, mt, dump, routed) for p in (1, 2) for nt in range(1, p+1) for dump in (0, 1)
+                for mt in ((1,) if dump else (1, 2, 4) if p == 1 else (1, 2))
+                for routed in ((0,) if dump or mt == 4 else (0, 1))}
     if variants != expected:
         errors.append(f"missing or unexpected variants: {variants ^ expected}")
     if errors:

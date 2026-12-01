@@ -116,7 +116,7 @@ __device__ __forceinline__ int run_end(const int* prefix, int s, int last, int r
 }
 #endif
 
-template<int P, int NT, int MT, bool Dump>
+template<int P, int NT, int MT, bool Dump, bool Routed>
 __global__ __launch_bounds__(128) void kernel(Params p, unsigned items) {
 #if defined(TESSERA_RDNA_GFX11) || defined(TESSERA_RDNA_GFX12)
     constexpr int bm = 16 * MT;
@@ -128,16 +128,14 @@ __global__ __launch_bounds__(128) void kernel(Params p, unsigned items) {
     unsigned item = blockIdx.x / tiles, tile = blockIdx.x % tiles;
     const unsigned item_step = gridDim.x / tiles, tile_step = gridDim.x % tiles;
     const unsigned slice = blockIdx.y, shift = __ffs(gridDim.y) - 1;
-    // BM64 is a dense, single-slice launch. Keep route and partial pointers out of its register set.
-    constexpr bool can_route = !Dump && MT != 4;
-    const bool routed = can_route && p.prefix;
-    const int first_group = can_route ? int((uint64_t(p.groups) * slice) >> shift) : 0;
-    const int last_group = can_route ? int((uint64_t(p.groups) * (slice + 1)) >> shift) : p.groups;
+    constexpr bool can_split = !Dump && !Routed && MT != 4;
+    const int first_group = can_split ? int((uint64_t(p.groups) * slice) >> shift) : 0;
+    const int last_group = can_split ? int((uint64_t(p.groups) * (slice + 1)) >> shift) : p.groups;
     int loaded_expert = -1;
     while (item < items) {
         int e = 0, begin = 0, end = p.routes;
         if constexpr (Dump) e = item;
-        else if (routed) {
+        else if constexpr (Routed) {
             if (item >= p.prefix[p.experts]) return;
             int hi = p.experts;
             while (e + 1 < hi) {
@@ -165,7 +163,7 @@ __global__ __launch_bounds__(128) void kernel(Params p, unsigned items) {
                 int offset = 16 * m + (lane & 15);
                 if (offset < available) {
                     int pos = begin + offset;
-                    int row = routed ? arow(p, pos, p.sorted[pos]) : pos;
+                    int row = Routed ? arow(p, pos, p.sorted[pos]) : pos;
                     x[m] = p.x + row * k + 8 * (lane >> 4);
                 }
             }
@@ -226,13 +224,13 @@ __global__ __launch_bounds__(128) void kernel(Params p, unsigned items) {
                     int offset = 16 * m + Wmma::wmma_c_row(lane, i);
                     if (offset >= available) continue;
                     int pos = begin + offset;
-                    if (can_route && gridDim.y > 1) {
+                    if (can_split && gridDim.y > 1) {
                         #pragma unroll
                         for (int proj = 0; proj < P; ++proj)
                             p.partials[((int64_t(slice * P + proj) * p.routes + pos) * p.rows) + n] = acc[proj][m][i];
                     } else {
-                        write_output<P, can_route>(p, acc[0][m][i], acc[P-1][m][i], e, pos,
-                                        routed ? p.sorted[pos] : pos, n);
+                        write_output<P, Routed>(p, acc[0][m][i], acc[P-1][m][i], e, pos,
+                                        Routed ? p.sorted[pos] : pos, n);
                     }
                 }
             }
@@ -261,9 +259,16 @@ __global__ void reduce_splits(Params p, int splits) {
 
 template<int P, int NT, int MT, bool Dump>
 inline hipError_t launch_window(Params p, LaunchShape shape, hipStream_t stream) {
-    hipLaunchKernelGGL((kernel<P, NT, MT, Dump>), dim3(shape.blocks(), shape.splits), dim3(128),
-        table_bytes(p.window, NT), stream, p, unsigned(shape.tiles / ((p.rows - 1) / 64 + 1)));
-    return hipGetLastError();
+    auto submit = [&](auto routed) {
+        hipLaunchKernelGGL((kernel<P, NT, MT, Dump, decltype(routed)::value>),
+            dim3(shape.blocks(), shape.splits), dim3(128), table_bytes(p.window, NT), stream,
+            p, unsigned(shape.tiles / ((p.rows - 1) / 64 + 1)));
+        return hipGetLastError();
+    };
+    if constexpr (!Dump && MT <= 2) {
+        if (p.prefix) return submit(std::true_type{});
+    }
+    return submit(std::false_type{});
 }
 
 template<int P, int NT>
