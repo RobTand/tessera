@@ -1155,6 +1155,22 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "sm86_regdirect",
+    srcs = [
+        "sm86_regdirect.py",
+    ],
+    data = [
+        "serving/csrc/sm86_regdirect.cu",
+    ],
+    deps = [
+        ":__init___cycle",
+        ":bf16_route_cycle",
+        ":jit_build_lock",
+        ":regdirect_routed",
+    ],
+)
+
+ts_py_library(
     name = "source_digest_cache",
     srcs = [
         "source_digest_cache.py",
