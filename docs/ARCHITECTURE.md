@@ -4510,7 +4510,7 @@ carrying a `measurement_span`, which `suite_source.is_entry_bound` is the one
 home for -- counts, and a worker that supplies only the seed, or no identity at
 all, is named and refused. The controller-side hook that collects those reports
 (`pytest_testnodedown`) is xdist's, so the conftest declares it optional: a
-run without xdist -- such as a serial invocation -- loads the conftest and sees an empty
+run without xdist -- such as the Bazel test lane -- loads the conftest and sees an empty
 worker set, as a serial run always did, instead of pluggy refusing the file at
 collection (#290). The `tessera.suite_source.v1` receipt string is unchanged: the
 span and worker fields are additive, and `verified` became harder to earn, never
