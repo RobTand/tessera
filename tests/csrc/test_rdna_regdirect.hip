@@ -1,8 +1,37 @@
+#include "rdna_regdirect.cuh"
+
+#ifndef __HIPCC__
+#include <cassert>
+#include <initializer_list>
+
+int main() {
+    using tessera::rdna::regdirect::launch_shape;
+    for (int m : {1, 2, 4, 8, 16, 17, 32, 33, 64, 128}) {
+        for (int p : {1, 2}) {
+            auto shape = launch_shape(4096, m, 1, p, 256, 0, false);
+            int mt = m <= 16 ? 1 : (m <= 32 || p == 2 ? 2 : 4);
+            assert(shape.mt == mt && shape.splits == (m <= 32 ? 4 : 1));
+            assert(shape.tiles == 64 * ((m + 16 * mt - 1) / (16 * mt)));
+            assert(shape.blocks() * shape.splits <= 256);
+        }
+    }
+    assert(launch_shape(8192, 1, 1, 1, 32, 0, false).splits == 2);
+    assert(launch_shape(16384, 1, 1, 1, 32, 0, false).splits == 1);
+    assert(launch_shape(4096, 1, 1, 1, 31, 0, false).splits == 1);
+    assert(launch_shape(4096, 0, 1, 1, 32, 0, false).blocks() == 0);
+    for (int bm : {16, 32}) {
+        auto shape = launch_shape(65, 2101, 3, 2, 64, bm, false);
+        assert(shape.splits == 1 && shape.mt * 16 == bm);
+        assert(shape.tiles >= 2 * ((2101 + bm - 1) / bm));
+    }
+    auto shape = launch_shape(65, 0, 3, 2, 32, 0, true);
+    assert(shape.mt == 1 && shape.splits == 1 && shape.tiles == 6);
+}
+#else
 #define TESSERA_RDNA_STANDALONE
 #include "rdna_regdirect.cu"
 
 #include <algorithm>
-#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -70,9 +99,12 @@ __global__ void reference_exp(float* values, float limit) {
 
 static constexpr uint8_t palette[] = {0, 0xb8, 0x28, 0x32, 0xb0, 0x38, 0x3c, 0xb5, 0x36, 0x24, 0x40};
 
-static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_only = false, bool global_table = false, float limit = 2.117f) {
-    constexpr int N = 135, G = 8, K = 16 * G, T = (N + 63) / 64;
+static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_only = false, bool global_table = false, float limit = 2.117f, int G = 8) {
+    constexpr int N = 135, T = (N + 63) / 64;
+    const int K = 16 * G;
     const int top = E == 1 ? 1 : 3, routes = M * top, size = 1 << L;
+    int bm = E == 1 ? 0 : (routes > 16 * E ? 32 : 16);
+    auto shape = launch_shape(N, routes, E, P, G, bm, dump_only);
     std::mt19937 gen(1049 + L);
     std::vector<int32_t> words, perm, sums;
     std::vector<int64_t> expert_offsets{0};
@@ -83,9 +115,11 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
     for (auto& x : tables) x = dump_only ? uint8_t(gen()) : palette[gen() % std::size(palette)];
     for (auto& x : scales) x = (int(gen() % 23) + 3) * .0713f;
     for (int e = 0; e < E; ++e) {
-        std::array<int, G> rates{8, 1, 4, 3, 7, 2, 6, 5}, order;
+        constexpr int mixed[] = {8, 1, 4, 3, 7, 2, 6, 5};
+        std::vector<int> rates(G), order(G);
+        for (int g = 0; g < G; ++g) rates[g] = mixed[g % 8];
         std::rotate(rates.begin(), rates.begin() + e % G, rates.end());
-        if (e == 1) rates.fill(4);
+        if (e == 1) std::fill(rates.begin(), rates.end(), 4);
         if (e == 2) rates[0] = rates[1] = 3;
         std::iota(order.begin(), order.end(), 0);
         std::stable_sort(order.begin(), order.end(), [&](int i, int j) { return rates[i] < rates[j]; });
@@ -126,7 +160,7 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
     a.experts = E; a.table_experts = table_experts; a.rows = N; a.groups = G; a.window = L;
     a.routes = routes; a.top_k = top; a.a_row_mode = a_mode; a.limit = limit;
     if (dump_only) {
-        check(launch(a, P, NT, true, nullptr));
+        check(launch(a, P, NT, true, nullptr, shape));
         equal("DUMP", bytes.read(), decoded);
         return;
     }
@@ -141,7 +175,8 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
     std::iota(sorted.begin(), sorted.end(), 0);
     std::stable_sort(sorted.begin(), sorted.end(), [&](int i, int j) { return ids[i] < ids[j]; });
     for (int e = 0; e < E; ++e) {
-        prefix[e + 1] = prefix[e] + (offsets[e + 1] + 15) / 16;
+        int width = 16 * shape.mt;
+        prefix[e + 1] = prefix[e] + (offsets[e + 1] + width - 1) / width;
         offsets[e + 1] += offsets[e];
     }
     const int xrows = a_mode == 0 ? M : routes;
@@ -160,7 +195,18 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
     a.w_scale = ws.ptr; a.a_scale = axs.ptr; a.route_weight = E > 1 && P == 1 ? rw.ptr : nullptr;
     a.x = ax.ptr; a.out = out.ptr + 1;
     if (E > 1) { a.offsets = off.ptr; a.sorted = sort.ptr; a.prefix = pre.ptr; }
-    check(launch(a, P, NT, false, nullptr));
+    Buffer<float> partials(std::vector<float>(shape.splits == 1 ? 0 : shape.splits * P * routes * N, NAN));
+    a.partials = partials.ptr;
+    check(launch(a, P, NT, false, nullptr, shape));
+    auto actual = out.read();
+    if (shape.splits > 1) {
+        for (int slices : {2, 1}) {
+            check(hipMemcpy(out.ptr, expected.data(), expected.size() * sizeof(uint16_t), hipMemcpyHostToDevice));
+            shape.splits = slices;
+            check(launch(a, P, NT, false, nullptr, shape));
+            equal("Split-K parity", out.read(), actual);
+        }
+    }
     std::vector<float> exps;
     if (P == 2) {
         Buffer<float> device_exp(std::vector<float>(65536, 0));
@@ -185,7 +231,7 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
             expected[1 + (P == 2 ? pos : flat) * N + n] = bf16(v[0]);
         }
     }
-    equal("WMMA output and canaries", out.read(), expected);
+    equal("WMMA output and canaries", actual, expected);
 }
 
 static void fp8_products() {
@@ -211,7 +257,7 @@ static void fp8_products() {
     p.words = w.ptr; p.kperm = perm.ptr; p.rate_offsets = rates.ptr; p.seeds = seed.ptr; p.expert_offsets = pos.ptr;
     p.x = acts.ptr; p.tables = tab.ptr; p.a_scale = p.w_scale = scale.ptr; p.out = out.ptr;
     p.experts = p.table_experts = p.top_k = p.groups = 1; p.rows = p.routes = 16; p.window = 10;
-    check(launch(p, 1, 1, false, nullptr));
+    check(launch(p, 1, 1, false, nullptr, launch_shape(16, 16, 1, 1, 1, 0, false)));
     equal("isolated OCP E4M3FN A x W", out.read(), want);
 }
 
@@ -240,7 +286,11 @@ int main() {
     }
     exercise(12, 4, 1, 1, 1025, 1);
     exercise(14, 4, 2, 1, 1025, 0, false, false, INFINITY);
+    for (int m : {1, 2, 4, 8, 16, 32, 64, 128})
+        for (int p : {1, 2}) exercise(14, 1, p, 1, m, 0, false, true, INFINITY, 35);
     fp8_products();
     sums();
     std::printf("PASS %zu E4M3 bytes and BF16 outputs\n", comparisons);
 }
+
+#endif

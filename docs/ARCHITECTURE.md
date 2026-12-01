@@ -559,9 +559,19 @@ A layer can pass Et=0 when an earlier layer already counted its checkpoint-wide 
 The kernel uses the Wave32 primitives and JIT loader in §5.3.2.
 `gfx1201` consumes E4M3FN directly. `gfx1151` widens both K halves to FP16.
 Verification on `gfx1151` is compile-only. This kernel has never run on `gfx1151` hardware.
-The activation panel and tables use `256 + Pt * 2**L` LDS bytes per workgroup.
-At L=14, one table takes 16,640 bytes and two take 33,024 bytes including the panel.
-In 64 KiB per CU (128 KiB per WGP) LDS mode, one CU can hold three single-table workgroups or one two-table workgroup.
+Each lane loads eight activation bytes from global memory. The K loop uses registers and has no workgroup barriers.
+LDS holds only the physical tables, `Pt * 2**L` bytes per workgroup. At L=14 one table occupies 16,384 bytes.
+In 64 KiB per CU (128 KiB per WGP) LDS mode, four single-table workgroups fit per CU and eight per WGP.
+Two tables halve these counts. These limits describe LDS capacity. A persistent block reloads LDS only when its physical table changes.
+
+Dense down uses 16, 32 or 64 activation rows per tile. Dense gate/up uses 16 or 32.
+Each wave decodes a weight fragment once for all the activation rows in its tile.
+Routed calls select a 16- or 32-row tile and the corresponding expert prefix.
+The kernel dispatches once per contiguous rate run. Only lanes whose window includes incoming state load the eight `int16` seeds.
+
+Dense calls with at most 32 rows, at least 32 K groups and fewer than 256 output tiles split K into two or four slices.
+Each slice writes FP32 partials for each projection. A second kernel sums slices in order before scales, SwiGLU and BF16 rounding.
+Routed calls use one slice. The device tests compare both orders on exact dot products.
 
 `route` sorts routes. Gate/up writes sorted BF16 rows after SwiGLU. Down writes weighted BF16 rows in flat route order.
 `token_sum_shared` rounds the ordered route sum to BF16 before adding the shared expert. `dump` decodes each expert independently.

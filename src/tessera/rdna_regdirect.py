@@ -18,11 +18,11 @@ def _count(value, field):
 
 
 def lds_bytes(window_bits, tables_per_expert):
-    """Per workgroup, in bytes. The activation panel holds 16 rows of 16 E4M3FN bytes."""
+    """Return the LDS bytes occupied by the physical tables in one workgroup."""
     tables_per_expert = _count(tables_per_expert, "tables_per_expert")
     if tables_per_expert not in (1, 2):
         raise GrammarError("RDNA LDS needs one or two tables per expert")
-    return 256 + tables_per_expert * _window(window_bits)
+    return tables_per_expert * _window(window_bits)
 
 
 def resident_bytes(rows, rates, *, projection_group, window_bits, experts=None, table_experts=None, tables_per_expert=None):
@@ -49,14 +49,15 @@ def resident_bytes(rows, rates, *, projection_group, window_bits, experts=None, 
 
 
 def _extension(x):
-    return rdna_quant._extension(x, ("rdna_regdirect.cu",), ("-ffp-contract=off",))
+    return rdna_quant._extension(x, ("rdna_regdirect.cu", "rdna_regdirect.cuh"), ("-ffp-contract=off",))
 
 
 def route(expert_ids, routing_weights, experts):
-    """Build the sorted route index and its prefix of 16-route blocks on the activation device."""
+    """Sort routes and build a wider prefix when average expert occupancy exceeds 16 rows."""
     from .routed_fused import _routing_tables
 
-    return _routing_tables(expert_ids, routing_weights, experts, expert_ids.device, (16,))
+    widths = (16, 32) if expert_ids.numel() > 16 * experts else (16,)
+    return _routing_tables(expert_ids, routing_weights, experts, expert_ids.device, widths)
 
 
 def _weights(wire, tables):
@@ -85,11 +86,13 @@ def forward(wire, tables, w_scale, x, a_scale, *, routing=None, a_row_mode=None,
     p = wire.seeds.shape[2]
     if x.ndim != 2 or x.dtype not in (torch.uint8, torch.float8_e4m3fn):
         raise GrammarError("RDNA W4A8 requires E4M3FN [rows, K] activations or their uint8 bytes")
+    bm = 16
     if routing is None:
         routes, top, route_index = x.shape[0], 1, []
     else:
         routes, top = routing.routes, routing.top_k
-        route_index = [routing.offsets, routing.flat_sorted, routing.superblocks(16)]
+        bm = 32 if 32 in getattr(routing, "prefixes", {}) else 16
+        route_index = [routing.offsets, routing.flat_sorted, routing.superblocks(bm)]
     if a_row_mode is None:
         a_row_mode = int(routing is not None and p == 1)
     if mul_weight is None:
@@ -100,7 +103,7 @@ def forward(wire, tables, w_scale, x, a_scale, *, routing=None, a_row_mode=None,
         route_index.append(routing.rw_sorted)
     out = torch.empty((routes, wire.rows), device=x.device, dtype=torch.bfloat16)
     ext.run(_weights(wire, tables), (x.view(torch.uint8), a_scale, w_scale), route_index, out,
-            wire.rows, wire.window_bits, top, a_row_mode, inf if limit is None else limit)
+            wire.rows, wire.window_bits, top, a_row_mode, inf if limit is None else limit, bm)
     return out
 
 

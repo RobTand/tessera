@@ -1,7 +1,9 @@
 """The Wave32 packer, independent window replay and native build boundary."""
 from dataclasses import fields
 from hashlib import sha256
+import os
 from pathlib import Path
+import subprocess
 from types import SimpleNamespace
 
 import pytest
@@ -107,16 +109,23 @@ def test_repack_refusals(change, error):
                      start_state=start)
 
 
-def test_lds_budget():
+def test_lds_budget(tmp_path):
     from tessera.rdna_regdirect import lds_bytes, resident_bytes
 
     for window in range(10, 15):
         for tables in (1, 2):
-            assert lds_bytes(window, tables) == 16 * 16 + tables * 2 ** window
+            assert lds_bytes(window, tables) == tables * 2 ** window
     with pytest.raises(GrammarError, match="integer"):
         resident_bytes(1.5, (4,) * 16, projection_group="down", window_bits=12)
     with pytest.raises(GrammarError, match="tables"):
         lds_bytes(14, 1.0)
+
+    root = Path(__file__).resolve().parents[1]
+    binary = tmp_path / "launch_plan"
+    subprocess.run([os.environ.get("CXX", "c++"), "-std=c++17", "-x", "c++", "-I",
+                    root / "src/tessera/serving/csrc", root / "tests/csrc/test_rdna_regdirect.hip",
+                    "-o", binary], check=True)
+    subprocess.run([binary], check=True)
 
 
 def test_build_refusals(monkeypatch):
@@ -160,7 +169,7 @@ def test_read_only_source_staging(monkeypatch, tmp_path):
     assert call["sources"] == [str(build / "rdna_regdirect.cu")]
     assert "--offload-arch=gfx1151" in call["extra_cuda_cflags"]
     source = Path(rd.__file__).parent / "serving" / "csrc"
-    files = ["rdna_regdirect.cu", "rdna_wmma.cuh"]
+    files = ["rdna_regdirect.cu", "rdna_regdirect.cuh", "rdna_wmma.cuh"]
     contents = [(source / name).read_bytes() for name in files]
     assert [(build / name).read_bytes() for name in files] == contents
     assert sha256(b"".join(sha256(data).digest() for data in contents)).hexdigest() in call["name"]
@@ -258,3 +267,61 @@ def test_wheel_entry_points_on_rdna():
                             routing=index, limit=limit)
         expected = reference_swiglu(dots, dots, limit)[order]
         torch.testing.assert_close(result.cpu(), expected[:, None].expand(-1, 65), atol=0, rtol=0, equal_nan=True)
+
+
+@pytest.mark.skipif(not torch.version.hip or not torch.cuda.is_available(), reason="requires a ROCm device")
+def test_dense_split_k_matches_one_slice_and_window_replay():
+    from torch.utils._python_dispatch import TorchDispatchMode
+    from tessera import rdna_regdirect as rd
+    from tessera.rdna_fragment_wire import decode_rdna_fragment, repack_codes
+
+    if rd.rdna_quant.probed_platform_token(0, torch) not in rd.rdna_quant.SUPPORTED_RDNA_ARCHS:
+        pytest.skip("requires gfx1151 or gfx1201")
+    class RecordPartials(TorchDispatchMode):
+        def __torch_dispatch__(self, op, types, args=(), kwargs=None):
+            out = op(*args, **(kwargs or {}))
+            if op == torch.ops.aten.empty.memory_format and out.ndim == 4 and out.dtype == torch.float32:
+                partials.append(out)
+            return out
+
+    steps = (8, 1, 3, 4, 2, 7, 5, 6) * 4 + (1, 4, 8)
+    k, n = 16 * len(steps), 67
+    # A contiguous view with a one-byte offset exercises the direct-load alignment boundary.
+    xbytes = torch.empty(65 * k + 1, dtype=torch.uint8, device="cuda")[1:].view(65, k)
+    x = (torch.arange(65 * k).reshape(65, k) % 5 - 2).to(torch.float8_e4m3fn)
+    xbytes.copy_(x.view(torch.uint8))
+    sa = torch.linspace(.125, .25, 65)
+    for p, group in ((1, "down"), (2, "gate_up")):
+        codes, start, _, rates = sample(steps, p, n, 14)
+        fw = repack_codes(codes, rates, projection_group=group, window_bits=14, start_state=start)
+        tables = ((torch.arange(p * 2**14).reshape(p, -1) % 7 - 3) * .5).to(torch.float8_e4m3fn).view(torch.uint8)
+        w = decode_rdna_fragment(fw, tables)[0].view(torch.float8_e4m3fn).float()
+        wire, table = fw.to("cuda"), tables.cuda()
+        sw = torch.linspace(.25, 1., p * n).reshape(1, p, n)
+        dots = ((x.float() @ w.transpose(1, 2)) * sa[:, None] * sw[0, :, None, :]).bfloat16()
+        if p == 2:
+            expected = reference_swiglu(*dots, float("inf"))
+        else:
+            expected = dots[0]
+        for m in (1, 2, 4, 8, 16, 17, 32, 33, 64, 65):
+            args = (wire, table, sw.cuda(), xbytes[:m], sa[:m].cuda())
+            partials = []
+            with RecordPartials():
+                dense = rd.forward(*args)
+            if m <= 32:
+                scratch, = partials
+                assert scratch.shape == (4, p, m, n)
+                perm = fw.kperm[0].long()
+                for i in range(4):
+                    groups = perm[i * len(perm) // 4:(i + 1) * len(perm) // 4]
+                    cols = (groups[:, None] * 16 + torch.arange(16)).flatten()
+                    want = x.float()[:m, cols] @ w[:, :, cols].transpose(1, 2)
+                    assert torch.equal(scratch[i].cpu(), want)
+            else:
+                assert not partials
+            ids = torch.zeros(m, 1, device="cuda", dtype=torch.int32)
+            # A single routed expert always accumulates K in one slice.
+            routed = rd.forward(*args, routing=rd.route(ids, torch.ones_like(ids).float(), 1),
+                                a_row_mode=0, mul_weight=False)
+            assert torch.equal(dense, routed)
+            assert torch.equal(dense.cpu(), expected[:m])
