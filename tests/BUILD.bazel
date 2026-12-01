@@ -10564,6 +10564,7 @@ ts_py_library(
         "//src/tessera:errors",
         "//src/tessera:fused",
         "//src/tessera:kernel_a4",
+        "//src/tessera:kernel_a4_wire",
         ":box_artifacts",
     ],
 )
