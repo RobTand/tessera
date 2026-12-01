@@ -2397,6 +2397,7 @@ ts_py_library(
         "test_ts5_stage_cleanup.py",
         "test_ts944_caller_forwarding.py",
         "test_two_term_fp8.py",
+        "test_two_term_fp8_cuda.py",
         "test_uniform_control.py",
         "test_uniform_control_model_cli.py",
         "test_unpack_tile_words.py",
@@ -9744,6 +9745,7 @@ ts_py_library(
         "//src/tessera:tcq_fused.py",
         "//src/tessera:trellis.py",
         "//src/tessera:two_term_fp8.py",
+        "//src/tessera:two_term_fp8_cuda.py",
         "//src/tessera:uniform_control.py",
         "//src/tessera:unit_artifact.py",
         "//src/tessera:window_gemm.py",
@@ -10362,6 +10364,7 @@ ts_py_library(
         "test_ts5_stage_cleanup.py",
         "test_ts944_caller_forwarding.py",
         "test_two_term_fp8.py",
+        "test_two_term_fp8_cuda.py",
         "test_uniform_control.py",
         "test_uniform_control_model_cli.py",
         "test_unpack_tile_words.py",
@@ -27382,6 +27385,40 @@ ts_py_test(
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
     ],
     timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_two_term_fp8_cuda",
+    path = "tests/test_two_term_fp8_cuda.py",
+    library = ":test_two_term_fp8_cuda_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_two_term_fp8_cuda.bytes",
+    path = "tests/test_two_term_fp8_cuda.py",
+    library = ":test_two_term_fp8_cuda_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_two_term_fp8_cuda_lib",
+    srcs = [
+        "test_two_term_fp8_cuda.py",
+    ],
+    deps = [
+        "//src/tessera:__init___cycle",
+        "//src/tessera:two_term_fp8",
+        "//src/tessera:two_term_fp8_cuda",
+    ],
 )
 
 ts_py_library(
