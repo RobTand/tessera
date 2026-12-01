@@ -80,7 +80,7 @@ def test_all_rates_and_physical_storage(rd, l):
     for distinct in (False, True):
         u = replace(a, codes=a.codes ^ 0xff) if distinct else a
         v = replace(b, codes=b.codes ^ 0xff) if distinct else b
-        wire = rd.repack_a4_stack([(a, u), (b, v)])
+        wire = rd.repack_a4_stack([(a, u), (b, v)], tables_per_expert=1 + distinct)
         assert torch.equal(rd.decode_a4_fragment(wire), torch.stack([
             torch.stack((w, w ^ (15 if distinct else 0))) for w in (wa, wb)]))
         assert wire.kperm[0].tolist() == sorted(range(len(first)), key=first.__getitem__)
@@ -281,3 +281,32 @@ def test_initial_state_omitted_at_origin(rd):
     assert torch.equal(rd.decode_a4_fragment(wire)[0, 0], expected)
     with pytest.raises(GrammarError, match="initial_state.*row_offset"):
         rd.repack_a4_unit(replace(unit, row_offset=64))
+
+
+def test_table_sharing_contract(rd):
+    torch = pytest.importorskip("torch")
+    a, _, _ = sample((4,), n=2, l=10)
+    b = replace(a, codes=a.codes ^ 255)
+    price = dict(projection_group="gate_up", experts=2, window_bits=10)
+    for stack in ([(a, a), (a, a)], [(a, b), (a, b)], [(a, a), (b, b)]):
+        full = rd.repack_a4_stack(stack)
+        assert rd.prepared_bytes(full) == rd.resident_bytes(2, a.rep.rates, **price)
+        et, pt = rd.physical_table_counts([[u.codes for u in row] for row in stack])
+        for counts in ((et, pt), (2, pt), (et, 2), (2, 2)):
+            axes = dict(table_experts=counts[0], tables_per_expert=counts[1])
+            w = rd.repack_a4_stack(stack, **axes)
+            assert tuple(w.tables.shape[:2]) == counts
+            assert rd.prepared_bytes(w) == rd.resident_bytes(2, a.rep.rates, **price, **axes)
+    for stack, field in (([(a, a), (b, b)], "table_experts"), ([(a, b)], "tables_per_expert")):
+        with pytest.raises(GrammarError, match=field):
+            rd.repack_a4_stack(stack, **{field: 1})
+    bank = torch.stack((a.codes, b.codes))[None]
+    with pytest.raises(GrammarError, match="tables_per_expert"):
+        rd.repack_a4_stack([(a, b)], tables=bank, tables_per_expert=1)
+    with pytest.raises(GrammarError, match="device"):
+        rd.repack_a4_unit(a, tables=a.codes, device="meta")
+
+
+def test_table_counts_without_torch(rd):
+    assert rd.physical_table_counts([[b'a', b'b'], [b'a', b'b']]) == (1, 2)
+    assert rd.physical_table_counts([[b'a', b'a'], [b'b', b'b']]) == (2, 1)

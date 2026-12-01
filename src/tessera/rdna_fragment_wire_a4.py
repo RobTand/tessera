@@ -50,9 +50,37 @@ def _geometry(rows, window_bits):
     return (rows + 63) // 64
 
 
+def physical_table_counts(tables):
+    """Return the smallest (Et, Pt) for a rectangular [expert][projection] table matrix."""
+    if not len(tables) or len(tables[0]) not in (1, 2) or any(len(row) != len(tables[0]) for row in tables):
+        raise GrammarError("tables need one or two projections per expert")
+
+    def equal(a, b):
+        return a is b or (a.equal(b.to(a.device)) if hasattr(a, "equal") else a == b)
+
+    shared_e = all(equal(a, b) for row in tables[1:] for a, b in zip(row, tables[0]))
+    shared_p = all(equal(a, row[0]) for row in tables for a in row[1:])
+    return (1 if shared_e else len(tables), 1 if shared_p else len(tables[0]))
+
+
+def _table_axes(e, p, table_experts, tables_per_expert, bank_shape=None, *, external=False):
+    axes = []
+    for name, logical, count, axis in (("table_experts", e, table_experts, 0),
+                                       ("tables_per_expert", p, tables_per_expert, 1)):
+        default = logical if bank_shape is None else bank_shape[axis]
+        n = default if count is None else _integer(count, name)
+        if external and axis == 0 and n == 0:
+            axes.append(0)
+            continue
+        if n not in (1, logical) or (bank_shape is not None and n != default):
+            raise GrammarError(f"{name} disagrees with the physical table dimensions")
+        axes.append(n)
+    return tuple(axes)
+
+
 def resident_bytes(rows, rates, *, projection_group, window_bits, experts=None,
                    table_experts=None, tables_per_expert=None):
-    """Price all persistent allocations. Set table_experts=0 to charge shared tables elsewhere."""
+    """Price E × P tables by default. Pass the packing counts, or table_experts=0 for an external bank."""
     t = _geometry(rows, window_bits)
     if projection_group not in ("down", "gate_up"):
         raise GrammarError("projection_group must be down or gate_up")
@@ -69,10 +97,7 @@ def resident_bytes(rows, rates, *, projection_group, window_bits, experts=None,
     g = len(groups[0])
     if any(len(schedule) != g for schedule in groups):
         raise GrammarError("expert schedules must have the same number of groups")
-    te = e if table_experts is None else _integer(table_experts, "table_experts")
-    nt = p if tables_per_expert is None else _integer(tables_per_expert, "tables_per_expert")
-    if te not in (0, 1, e) or nt not in (1, p):
-        raise GrammarError("invalid number of physical code tables")
+    te, nt = _table_axes(e, p, table_experts, tables_per_expert, external=True)
     rate_sum = sum(map(sum, groups)) * (e // len(groups))
     return (64 * t * p * (rate_sum + e * g) + 4 * e * (2 * g + 1) + 8 * (e + 1)
             + te * nt * (1 << window_bits) + 20 * e * p)
@@ -97,6 +122,7 @@ class A4Fragment:
                 self.tables, self.scale_plane, self.scale_lut, self.weight_global)
 
     def to(self, device):
+        """Move each plane independently. For shared destination tables, pass device and tables to repack."""
         return A4Fragment(*(t.to(device) for t in self.planes()), self.rows, self.window_bits)
 
 
@@ -107,31 +133,36 @@ def prepared_bytes(*wires):
     return sum(storages.values())
 
 
-def _physical_tables(stack, tables, device):
+def _physical_tables(stack, tables, device, table_experts, tables_per_expert):
     import torch
     from .rdna_fragment_wire import table_view
 
-    e, p, l = len(stack), len(stack[0]), stack[0][0].window_bits
-    tabs = [[u.codes for u in expert] for expert in stack]
-    if tables is None:
-        if all(torch.equal(t, row[0]) for row in tabs for t in row):
-            tabs = [row[:1] for row in tabs]
-        if all(torch.equal(t, first) for row in tabs for t, first in zip(row, tabs[0])):
-            tabs = tabs[:1]
-        if len(tabs) == len(tabs[0]) == 1:
-            tables = tabs[0][0].reshape(1, 1, -1)
-            if tables.untyped_storage().nbytes() != tables.nbytes:
-                tables = tables.clone()
-        else:
-            tables = torch.stack([torch.stack(row) for row in tabs])
-    else:
-        tables = table_view(tables, e, p, l)
+    e, p = len(stack), len(stack[0])
+    tabs = [[u.codes for u in row] for row in stack]
+    if tables is not None:
+        if tables.device != device:
+            raise GrammarError(f"shared tables must already be on device {device}")
+        tables = table_view(tables, e, p, stack[0][0].window_bits)
         if tables.untyped_storage().nbytes() != tables.nbytes:
             raise GrammarError("shared tables must occupy their full backing allocation")
-        if any(not torch.equal(t.to(tables.device), tables[i % len(tables), j % tables.shape[1]])
-               for i, row in enumerate(tabs) for j, t in enumerate(row)):
+    et, pt = _table_axes(e, p, table_experts, tables_per_expert,
+                         None if tables is None else tables.shape[:2])
+    if et < e or pt < p:
+        need_e, need_p = physical_table_counts(tabs)
+        if et < need_e:
+            raise GrammarError("table_experts cannot share different WindowLutUnit.codes")
+        if pt < need_p:
+            raise GrammarError("tables_per_expert cannot share different WindowLutUnit.codes")
+    rows = [row[:pt] for row in tabs[:et]]
+    if tables is not None:
+        if any(not torch.equal(t.to(device), tables[i, j])
+               for i, row in enumerate(rows) for j, t in enumerate(row)):
             raise GrammarError("shared tables differ from WindowLutUnit.codes")
-    return tables.contiguous().to(device)
+        return tables
+    if et == pt == 1:
+        table = rows[0][0].reshape(1, 1, -1).contiguous().to(device)
+        return table if table.untyped_storage().nbytes() == table.nbytes else table.clone()
+    return torch.stack([torch.stack([t.to(device) for t in row]) for row in rows])
 
 
 def _pack_unit(u, groups, order, dest, seeds, scale):
@@ -194,8 +225,8 @@ def _pack_unit(u, groups, order, dest, seeds, scale):
         slot += len(ids)
 
 
-def repack_a4_stack(units, *, tables=None, device=None):
-    """Pack [expert][projection] WindowLutUnits. Each expert has one group-rate schedule."""
+def repack_a4_stack(units, *, tables=None, device=None, table_experts=None, tables_per_expert=None):
+    """Pack one table per expert and projection unless counts or a shared bank specify the axes."""
     import torch
 
     stack = [tuple(row) for row in units]
@@ -204,7 +235,9 @@ def repack_a4_stack(units, *, tables=None, device=None):
     first = stack[0][0]
     n, k, l = first.rows, first.cols, first.window_bits
     t, p, e = _geometry(n, l), len(stack[0]), len(stack)
-    device = first.codes.device if device is None else device
+    device = first.codes.device if device is None else torch.device(device)
+    if device.type == "cuda" and device.index is None:
+        device = torch.device("cuda", torch.cuda.current_device())
     schedules = []
     for expert in stack:
         if len(expert) != p:
@@ -223,6 +256,7 @@ def repack_a4_stack(units, *, tables=None, device=None):
             if tuple(u.rep.rates) != tuple(expert[0].rep.rates):
                 raise GrammarError("the projections of an expert need the same rates")
         schedules.append(_groups(expert[0].rep.rates))
+    tables = _physical_tables(stack, tables, device, table_experts, tables_per_expert)
     g = k // 16
     rates = torch.tensor(schedules, dtype=torch.int32)
     perm = rates.argsort(dim=1, stable=True)
@@ -237,7 +271,7 @@ def repack_a4_stack(units, *, tables=None, device=None):
             _pack_unit(unit, schedules[i], perm[i].tolist(), dst[:, j], seeds[i, :, j], plane[i, :, j])
     lut = torch.stack([torch.stack([u.scale_lut.cpu() for u in row]) for row in stack])
     globals_ = torch.tensor([[u.global_scale for u in row] for row in stack], dtype=torch.float32)
-    return A4Fragment(words, seeds, perm.int(), prefixes, offsets, _physical_tables(stack, tables, device),
+    return A4Fragment(words, seeds, perm.int(), prefixes, offsets, tables,
                       plane, lut, globals_, n, l).to(device)
 
 

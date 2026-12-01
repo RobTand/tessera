@@ -619,8 +619,14 @@ For E experts, P projections, G groups, T = ceil(rows/64), and physical table
 axes Et and Pt, `resident_bytes` charges
 `64*T*P*(sum(R[e,g])+E*G) + 4*E*(2*G+1) + 8*(E+1) + Et*Pt*2**L + 20*E*P`.
 The first term covers words, seeds and packed scale indices. The last term
-covers each projection's 16 scale bytes and FP32 global. Pass `tables=` to
-reuse checkpoint-wide table storage and Et=0 to price subsequent stacks.
+covers each projection's 16 scale bytes and FP32 global. Pricing and packing
+default to one table per expert and projection. To share identical tables, pass
+the Et and Pt from `physical_table_counts(source_tables)` as `table_experts`
+and `tables_per_expert` to both calls. The packer checks each shared axis.
+A supplied table bank sets the physical axes at pack time. Use its axes for
+pricing and Et=0 for subsequent stacks that reuse it. `A4Fragment.to()` moves
+each plane independently. To share a bank across stacks on another device,
+pass `device=` and `tables=` to the packer with the bank already on that device.
 `prepared_bytes(*stacks)` counts physical backing allocations across stacks.
 `dump` returns E2M1 nibbles in original column order. The coordinator schedules
 live runs on both devices with `tests/csrc/check_rdna_regdirect_a4.py`. It audits

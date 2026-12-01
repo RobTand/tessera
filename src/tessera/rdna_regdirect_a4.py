@@ -3,11 +3,11 @@ from math import inf
 
 from .errors import GrammarError
 from .rdna_fragment_wire_a4 import (
-    _geometry, _integer, _positive_fp32, decode_a4_fragment, prepared_bytes, repack_a4_stack,
+    _geometry, _integer, _positive_fp32, decode_a4_fragment, physical_table_counts, prepared_bytes, repack_a4_stack,
     repack_a4_unit, resident_bytes,
 )
 
-__all__ = ["decode_a4_fragment", "dense", "dense_gate_up", "dump", "prepared_bytes", "repack_a4_stack",
+__all__ = ["decode_a4_fragment", "dense", "dense_gate_up", "dump", "physical_table_counts", "prepared_bytes", "repack_a4_stack",
            "repack_a4_unit", "resident_bytes", "route", "routed_down", "routed_gate_up", "token_sum",
            "token_sum_shared"]
 
