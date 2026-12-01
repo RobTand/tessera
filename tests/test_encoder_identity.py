@@ -787,3 +787,47 @@ def test_identity_sees_refit_improvements_below_the_rounded_loss_ulp(identity, m
     monkeypatch.setattr(sc, "refit_channel_scale", rounded_loss_guard)
     monkeypatch.setattr(ei, "_MEMO", [])
     assert ei.encoder_fixture_id() != identity
+
+
+def test_served_a4_witness_preserves_the_identity_at_its_baseline(identity):
+    """Issue #1840. Compare the fixture with the served export and the previous corpus."""
+    from tessera.alphabet import grid_for_name
+    from tessera.export import served_recipe
+
+    cases = ei.fixtures()
+    witness = next((c for c in cases if c.label == "e2m1x2-896/served-window-lut"), None)
+    assert witness is not None, "missing served E2M1x2 WINDOW L14 q896 witness"
+    grid = grid_for_name("E2M1x2")
+    recipe = served_recipe(grid, 896)
+    with ei._fixture_build():
+        expected = encode_linear(
+            ei._fixture_weight(), name=witness.label, grid=grid, q256=896,
+            **dataclasses.asdict(recipe),
+        ).blob
+        assert ei._fixture_blob(witness) == expected
+        manifest = parse(expected).manifest
+        assert (manifest.body.name, manifest.window_bits) == ("WINDOW", 14)
+        assert witness.structure == (grid.name, manifest.body, manifest.scale_plane.kind)
+        encoded = ei._encode_fixture(witness)
+        previous = b"".join(ei._identity_contribution(c) for c in cases if c != witness)
+
+    # SHA-256 of the served contribution at 22c6bf7e. Later encoders can move it.
+    baseline = "676bfae2f8961870e9e982c1c217ccc79b18c5bd7e6fc1cd52669f02be8998b8"
+    assert witness.compatibility_baseline == baseline
+    matches_base = hashlib.sha256(encoded).hexdigest() == baseline
+    assert (identity == hashlib.sha256(ei._DOMAIN + previous).digest()) == matches_base
+
+
+def test_the_identity_sees_a_served_a4_l14_table_change(identity, monkeypatch):
+    """Issue #1840. Rotate only the E2M1x2 L14 table before the encoder uses it."""
+    import tessera.encode as enc
+
+    original = enc.window_table
+
+    def roll_a4_l14(grid, window_bits, **kwargs):
+        table = original(grid, window_bits, **kwargs)
+        return table.roll(1) if grid.name == "E2M1x2" and window_bits == 14 else table
+
+    monkeypatch.setattr(enc, "window_table", roll_a4_l14)
+    monkeypatch.setattr(ei, "_MEMO", [])
+    assert ei.encoder_fixture_id() != identity, "the identity missed the E2M1x2 L14 table change"
