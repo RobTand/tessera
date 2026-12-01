@@ -106,7 +106,7 @@ __global__ __launch_bounds__(128) void kernel(Params p, int64_t tasks) {
             begin = p.offsets[e] + (item - p.prefix[e]) * 16;
             end = p.offsets[e + 1];
         } else begin = item * 16;
-        int n = tile * 64 + wave * 16 + (lane & 15);
+        int available = end - begin, n = tile * 64 + wave * 16 + (lane & 15);
         auto global_table = p.tables + int64_t(p.table_experts == 1 ? 0 : e) * NT * size;
         for (int i = tid; i < NT * size / 4; i += 128)
             __builtin_memcpy(lds.table + 4 * i, global_table + 4 * i, 4);
@@ -120,9 +120,10 @@ __global__ __launch_bounds__(128) void kernel(Params p, int64_t tasks) {
             auto a = operand(0, lane);
             if constexpr (!Dump) {
                 if (tid < 64) {
-                    int m = tid / 4, col = 4 * (tid % 4), pos = begin + m;
+                    int m = tid / 4, col = 4 * (tid % 4);
                     uint32_t word = 0;
-                    if (pos < end) {
+                    if (m < available) {
+                        int pos = begin + m;
                         int flat = p.sorted ? p.sorted[pos] : pos;
                         const uint8_t* x = p.x + int64_t(arow(p, pos, flat)) * k + 16 * g;
                         __builtin_memcpy(&word, x + col, 4);
@@ -153,8 +154,9 @@ __global__ __launch_bounds__(128) void kernel(Params p, int64_t tasks) {
                 auto scale = p.w_scale + int64_t(e) * P * p.rows + n;
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
-                    int pos = begin + Wmma::wmma_c_row(lane, i);
-                    if (pos >= end) continue;
+                    int m = Wmma::wmma_c_row(lane, i);
+                    if (m >= available) continue;
+                    int pos = begin + m;
                     int flat = p.sorted ? p.sorted[pos] : pos;
                     float as = p.a_scale[arow(p, pos, flat)];
                     float y = __fmul_rn(__fmul_rn(acc[0][i], as), scale[0]);
@@ -174,8 +176,13 @@ __global__ __launch_bounds__(128) void kernel(Params p, int64_t tasks) {
 }
 
 template<int P, int NT, bool Dump> hipError_t launch_window(Params p, hipStream_t stream) {
-    int64_t items = Dump ? p.experts : (p.prefix ? int64_t(p.routes / 16) + p.experts : (int64_t(p.routes) + 15) / 16);
-    if (!Dump && !p.routes) return hipSuccess;
+    int64_t items = (int64_t(p.routes) + 15) / 16;
+    if (p.prefix) {
+        int64_t bound = int64_t(p.routes / 16) + p.experts;
+        items = bound < p.routes ? bound : p.routes;
+    }
+    if (Dump) items = p.experts;
+    if (!items) return hipSuccess;
     int64_t tasks = items * ((p.rows - 1) / 64 + 1);
     unsigned blocks = unsigned(tasks < INT32_MAX ? tasks : INT32_MAX);
     #define RDNA_WINDOW(L) case L: hipLaunchKernelGGL((kernel<L, P, NT, Dump>), dim3(blocks), dim3(128), 0, stream, p, tasks); break

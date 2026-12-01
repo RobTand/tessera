@@ -20,18 +20,19 @@ def main():
         text = asm.read_text()
         opcode = "v_wmma_f32_16x16x16_" + ("f16" if args.arch == "gfx1151" else "fp8_fp8")
         variants = set()
-        print("arch,L,projections,tables,dump,LDS_bytes,VGPRs,private_bytes", flush=True)
+        print("arch,L,projections,tables,dump,LDS_bytes,VGPRs_used,next_free_VGPR,private_bytes", flush=True)
         for match in re.finditer(r"\.amdhsa_kernel (\w*regdirect6kernelILi(\d+)ELi(\d+)ELi(\d+)ELb([01])\w*)\n"
                                  r"(.*?)\.end_amdhsa_kernel", text, re.S):
             name, window, projections, tables, dump, metadata = match.groups()
-            lds, vgprs, private = [int(re.search(rf"\.amdhsa_{field} (\d+)", metadata)[1])
+            lds, next_free, private = [int(re.search(rf"\.amdhsa_{field} (\d+)", metadata)[1])
                                    for field in ("group_segment_fixed_size", "next_free_vgpr", "private_segment_fixed_size")]
+            vgprs = int(re.search(rf"\.set {re.escape(name)}\.num_vgpr, (\d+)", text)[1])
             body = text[text.rindex(name + ":", 0, match.start()):match.start()]
             if lds != 256 + (int(tables) << int(window)) or (dump == "0" and opcode not in body):
                 raise ValueError(f"{name} has incorrect LDS or WMMA instruction")
             variant = tuple(map(int, (window, projections, tables, dump)))
             variants.add(variant)
-            print(args.arch, *variant, lds, vgprs, private, sep=",")
+            print(args.arch, *variant, lds, vgprs, next_free, private, sep=",", flush=True)
         expected = {(l, p, nt, d) for l in range(10, 15) for p in (1, 2) for nt in range(1, p + 1) for d in (0, 1)}
         if variants != expected:
             raise ValueError(f"missing or unexpected RDNA kernel variants: {expected ^ variants}")

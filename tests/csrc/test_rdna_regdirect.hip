@@ -222,6 +222,7 @@ int main() {
         exercise(14, 4, 2, 2, M, 0);
         exercise(12, 4, 2, 1, M, 0, false, true);
     }
+    exercise(12, 4, 1, 1, 1025, 1);
     fp8_products();
     sums();
     std::printf("PASS %zu E4M3 bytes and BF16 outputs\n", comparisons);
