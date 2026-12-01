@@ -135,6 +135,20 @@ def max_item_cols(mt: int) -> int:
     return 1024 if mt <= 2 else 256
 
 
+def x_tile_cols(mt: int, max_cols: "int | None" = None) -> int:
+    """Width of each shared-memory x buffer in ``window_gemv.cu``.
+
+    Mirrors ``window_gemv.cu::x_tile_cols``: on HIP both buffers are sized to
+    the launch's prepared item cap (``max_cols``), so a 128-column M=8 table
+    asks 57,856 B instead of 66,048 B; on CUDA both keep ``max_item_cols(mt)``.
+    """
+    from .serving.backend import backend
+
+    if max_cols is not None and backend(torch) == "hip":
+        return int(max_cols)
+    return max_item_cols(mt)
+
+
 # --------------------------------------------------------------------------
 # shared memory: the budget the launch has to fit in
 # --------------------------------------------------------------------------
@@ -153,22 +167,9 @@ def plan_smem_bytes(mt: int, *, table_dtype: torch.dtype = torch.bfloat16,
                     item_cols: "int | None" = None) -> int:
     """Bytes of dynamic shared memory a launch at this M tile asks for.
 
-    The mirror of ``window_gemv.cu``'s one expression::
-
-        smem = tbl_bytes + mt * 16 * RED_STRIDE * 4 + 2 * max_item_cols(mt) * mt * 4
-
-    -- a ``2^window_bits`` table, ``[MT][16*33]`` fp32 reduction rows, and the
-    double-buffered x tile.
-
-    ``item_cols`` is the x tile's width.  It defaults to
-    :func:`max_item_cols`, which is what the kernel uses **today**: the tile
-    is laid out from a ``constexpr int MAX_COLS = max_item_cols(MT)`` and the
-    second buffer starts at ``xs0 + MAX_COLS * MT``, so a narrower item does
-    not make the launch ask for less.  Passing ``item_cols`` prices the tile a
-    kernel that sized it from the item cap would ask for -- the 128-column
-    M=8 plan below is exactly that, and the gap between the two numbers is
-    what a ``.cu`` change has to close before the plan can be launched
-    (RobTand/tessera#453 owns that file; #454 records the arithmetic).
+    The table and reduction rows have fixed sizes. The two fp32 input
+    buffers each hold ``item_cols * mt`` values. HIP uses the widest prepared
+    item. CUDA uses the compile-time width, the default here.
     """
     if window_bits is None:
         window_bits = WINDOW_BITS_SUPPORTED[0]
@@ -221,10 +222,8 @@ def item_cols_for_budget(mt: int, budget: int, *, table_dtype: torch.dtype = tor
 
     Solved, not chosen: the table and the reduction rows are fixed costs, so
     the columns left over are ``(budget - fixed) // (2 * mt * 4)``.  The answer
-    is then rounded down to the kernel's own ladder of tile widths, which is a
-    power of two (``max_item_cols`` returns 1024 or 256): the plan proposes a
-    rung of that ladder rather than inventing a width the ``constexpr`` menu
-    has no case for.  On a 65,536 B device with the bf16 table that is 1024 at
+    is rounded down to a power of two and capped at ``max_item_cols``.
+    With a bf16 table and 65,536 bytes, the cap is 1024 at
     M<=2, 256 at M=4 (neither binds -- both are already the kernel's cap) and
     **128 at M=8**, where the raw bound is 248.
 
@@ -251,47 +250,44 @@ def item_cols_for_budget(mt: int, budget: int, *, table_dtype: torch.dtype = tor
 
 
 def tile_for_budget(mt: int, budget: "int | None", *, table_dtype: torch.dtype = torch.bfloat16,
-                    window_bits: "int | None" = None) -> int:
-    """The M tile a launch asked for at ``mt`` can actually run on, in ``budget``.
+                    window_bits: "int | None" = None,
+                    item_cols: "dict[int, int] | None" = None) -> int:
+    """The largest M tile at or below ``mt`` whose buffers fit ``budget``.
 
     ``budget`` is what :func:`device_shared_mem_per_block` reads off the device.
     ``None`` -- every CUDA part, where ``launch_typed`` climbs the opt-in ladder
-    -- returns ``mt`` unchanged, so this function moves no CUDA launch by a byte.
+    -- returns ``mt`` unchanged, so this moves no CUDA launch by a byte.
 
-    Where a budget does bind it is read against **what the launch asks for**,
-    not what the plan was designed for: ``window_gemv.cu`` lays its x tile out
-    from ``constexpr MAX_COLS = max_item_cols(MT)``, so an MT=8 launch asks
-    66,048 B whatever the plan's item width, and 66,048 B does not fit a 64 KiB
-    workgroup (RobTand/tessera#468; the 128-column 57,856 B plan is the number
-    a ``.cu`` change would earn, priced by :func:`plan_smem_bytes` on purpose).
-    The ladder is therefore walked **downwards** from ``mt`` and each rung is
-    priced, because the cost is not monotone in the tile -- MT=2 asks 53,376 B
-    where MT=4 asks 49,408 -- so "the largest tile that fits" is arithmetic,
-    never an assumption.
-
-    This is the dispatch's half of the budget and it routes; the table dtype is
-    a fixed cost the CALLER chose, and when no rung holds it there is nothing
-    to route to and this refuses, naming the budget.  That is §4.2 of the
-    RDNA3.5 design read straight: "M in 5..8 takes the MT=4 plan twice or the
-    materialised path -- the plan decides, priced by the bytes it moves, not by
-    a ban", and "the fp32-table variant is unreachable on any 64 KB device and
-    is refused by the plan with a message naming the budget, never attempted".
+    Where a budget binds, the ladder is walked **downwards** from ``mt`` and
+    each rung is priced via :func:`x_tile_cols` because the cost is not
+    monotone in the tile (MT=2 asks 53,376 B where MT=4 asks 49,408 B).  On HIP
+    the kernel sizes both shared x buffers from the prepared item table's cap
+    (so a 128-column unit planned at M>=5 fits MT=8 at 57,856 B <= 65,536 B,
+    while a 256-column unit planned at M=1 asks 66,048 B and splits into two
+    MT=4 launches, RobTand/tessera#453/#454/#468).  Without ``item_cols``,
+    each rung is priced at ``max_item_cols(rung)``.  Refuses, naming the budget,
+    when no rung fits (such as an fp32 table on a 64 KiB device).
     """
     if budget is None:
         return mt
-    for rung in sorted(M_TILES, reverse=True):
-        if rung <= mt and plan_smem_bytes(rung, table_dtype=table_dtype,
-                                          window_bits=window_bits) <= budget:
+
+    def smem(tile, dtype=table_dtype):
+        raw = item_cols[WindowGemvUnit.items_key(tile)] if item_cols is not None else None
+        cols = x_tile_cols(tile, raw)
+        return plan_smem_bytes(tile, table_dtype=dtype, window_bits=window_bits, item_cols=cols)
+
+    for rung in reversed(M_TILES):
+        if rung <= mt and smem(rung) <= budget:
             return rung
     smallest = min(M_TILES)
     raise GrammarError(
         f"a window-GEMV launch at M={mt} asks "
-        f"{plan_smem_bytes(mt, table_dtype=table_dtype, window_bits=window_bits)} B of shared "
+        f"{smem(mt)} B of shared "
         f"memory per block with a {table_dtype} table, and no smaller M tile fits either "
-        f"({plan_smem_bytes(smallest, table_dtype=table_dtype, window_bits=window_bits)} B at "
+        f"({smem(smallest)} B at "
         f"M={smallest}); this device grants {budget} B per block with no opt-in ladder to "
         f"raise it. A bf16 table asks "
-        f"{plan_smem_bytes(smallest, table_dtype=torch.bfloat16, window_bits=window_bits)} B at "
+        f"{smem(smallest, torch.bfloat16)} B at "
         f"the same tile, and the materialised path serves what neither can"
     )
 
@@ -712,63 +708,15 @@ def default_plan(rows: int, cols: int, M: int = 1, *, sm_count: "int | None" = N
     below is byte-identical to the one the 2026-09-02 sweep measured, and
     ``tests/test_kernel_window_gemv.py`` pins it.
 
-    A budget that **does** bind is a 64 KiB AMD workgroup (gfx1150/gfx1151/
-    gfx1201; measured 65,536 B, and 65,537 B refused by the compiler on all
-    three -- ``rdna35-port-spike/receipts/14_lds_ceiling_probe.txt``).  With
-    the bf16 table it changes two things and refuses one:
-
-    * ``cols_per_item`` is capped by :func:`item_cols_for_budget`.  M <= 4 is
-      untouched (43,072 / 53,376 / 49,408 B all fit); **M in 5..8 is capped to
-      128 columns**, 57,856 B against 66,048 B at the kernel's 256.
-    * ``per_sm`` -- the resident blocks the grid is sized for -- is
-      ``budget // smem`` rather than the table dtype's 2, because at 43-58 KiB
-      per block only one workgroup fits a 64 KiB CU.  (``__launch_bounds__(512, 2)``
-      asks for the same two and means *min waves per EU* on HIP, which cannot
-      be honoured at this LDS size either; recorded, not changed.)
-    * The **fp32 table is refused** on any 64 KiB device, naming the budget:
-      its table alone is the whole 65,536 B.
-
-    The 65,536 B is a ceiling and not a rung of a ladder, measured rather than
-    read off a spec: ``hipFuncSetAttribute(MaxDynamicSharedMemorySize, n)``
-    returns ``hipSuccess`` for n up to and including 65,536 and
-    ``hipErrorInvalidValue`` at 65,537 and above, and a launch asking 66,048 B
-    fails the same way -- so a HIP launch cannot climb past it the way
-    ``cudaFuncSetAttribute`` climbs sm_121's 49,152 -> 101,376 opt-in ladder
-    (receipt ``t454-lds-plan/receipts/06_gfx1201_hip_attribute_ceiling.txt``;
-    scope: gfx1201 under WSL2).
-
-    **The 128-column M=8 plan is admitted after a gfx1201 launch receipt** --
-    and that receipt needs a kernel change first, because ``window_gemv.cu``
-    sizes its x tile from ``constexpr MAX_COLS = max_item_cols(MT)``, not from
-    the item cap, so a launch under this plan still asks for 66,048 B.
-    Measured on gfx1201, not predicted: M = 1, 2 and 4 launch and land inside
-    the fp32 accumulation bound at 43,072 / 53,376 / 49,408 B, and M = 8 is
-    refused with ``hipErrorInvalidValue`` at 66,048 B under a 128-column plan
-    and a 256-column one alike -- the plan's item width does not change what
-    the launch asks for, which is the whole of it (receipts
-    ``t454-lds-plan/receipts/02_gfx1201_lds_plan_launch.txt`` and
-    ``03_gfx1201_m8_refusal.txt``; scope: gfx1201 under WSL2, code path, no
-    performance claim).  :func:`plan_smem_bytes` prices both numbers on
-    purpose.  Until the ``.cu`` sizes the tile from the cap and a gfx1201
-    launch confirms it, M in 5..8 on a 64 KiB device belongs to the M=4 plan
-    run twice -- and **that is now where it goes**: ``_gemv_concrete`` puts the
-    tile ``_m_tile`` asks for through :func:`tile_for_budget` and runs the
-    largest one the device grants as many times as the rows need
-    (RobTand/tessera#468).  What this function decides is still the plan's
-    ``cols_per_item`` and ``blocks``; which tile a launch runs on is the
-    dispatch's, and the two read one budget.
-
-    ``sm_count`` is ``multi_processor_count``.  On ROCm that counts **WGPs,
-    not CUs**: torch reports 32 for the RX 9070 XT whose ``rocminfo`` reports
-    64 compute units (receipts ``01_gfx1201_device_properties.txt`` and
-    ``rdna35-port-spike/receipts/20_rocminfo.txt``).  It is not a torch
-    artifact: HIP itself reports ``hipDeviceProp_t.multiProcessorCount = 32``
-    on the same part (receipt ``06_gfx1201_hip_attribute_ceiling.txt``) -- an RDNA workgroup
-    processor is two CUs, and a 512-thread workgroup is placed on one of them.
-    ``blocks = sm_count * per_sm`` is therefore 32 grid slots per resident
-    wave on that part, not 64.  How many workgroups a *WGP* holds at this LDS
-    size is a separate question this does not answer: ``per_sm`` here is the
-    per-block ceiling's answer, and WGP-level residency is a receipt not taken.
+    On a 64 KiB AMD workgroup (measured 65,536 B hard ceiling, 65,537 B refused
+    -- ``rdna35-port-spike/receipts/14_lds_ceiling_probe.txt`` and
+    ``t454-lds-plan/receipts/06_gfx1201_hip_attribute_ceiling.txt``), a BF16
+    table leaves room for 128 columns at MT=8 (57,856 B).  The plan sizes its
+    grid from the per-block budget and refuses an FP32 table that alone consumes
+    the entire budget.  On RDNA, torch reports WGPs as ``multi_processor_count``
+    (32 WGPs on the 64-CU RX 9070 XT --
+    ``t454-lds-plan/receipts/01_gfx1201_device_properties.txt`` and
+    ``rdna35-port-spike/receipts/20_rocminfo.txt``).
     """
     if sm_count is None:
         sm_count = torch.cuda.get_device_properties(0).multi_processor_count if torch.cuda.is_available() else 48
@@ -786,7 +734,7 @@ def default_plan(rows: int, cols: int, M: int = 1, *, sm_count: "int | None" = N
                                    window_bits=window_bits)   # refuses the fp32 table here
         cols_per_item = min(cols_per_item, cap)
         smem = plan_smem_bytes(mt, table_dtype=table_dtype, window_bits=window_bits,
-                               item_cols=min(cap, max_item_cols(mt)))
+                               item_cols=x_tile_cols(mt, cols_per_item))
         per_sm = max(1, int(shared_mem_per_block) // smem)
     return Plan(rpl=rpl, warps=warps, blocks=sm_count * per_sm, cols_per_item=cols_per_item,
                 table_dtype=table_dtype)
@@ -1173,18 +1121,9 @@ def _gemv_concrete(x: torch.Tensor, words: torch.Tensor, items_1: torch.Tensor, 
     below runs this at call time, outside the trace, and the ``out=``
     instrument path calls it eagerly.
 
-    The tile is also the only place the device's shared-memory ceiling can be
-    honoured, because this is the only place a launch happens
-    (RobTand/tessera#468).  ``_m_tile`` says which tile the batch asks for;
-    :func:`tile_for_budget` says which one the device will grant, reading the
-    budget :func:`device_shared_mem_per_block` probes.  Where no ceiling binds
-    -- every CUDA part -- the two are the same rung and this is the pre-#468
-    dispatch, launch for launch.  Where one does, a smaller tile is run as many
-    times as it takes to cover the rows: on a 64 KiB workgroup the MT=8 launch
-    asks 66,048 B and is not granted, so M in 5..8 runs the MT=4 launch twice,
-    which is §4.2 of the RDNA3.5 design.  The rows are split, never dropped:
-    ``x`` is padded to a whole number of tiles once and each launch reads its
-    own slice of it into the matching slice of one output.
+    HIP prices each tile at the widest item in its prepared table. On a
+    64 KiB device, 128-column items fit MT=8. Wider items can require smaller
+    tiles. Each launch reads and writes its own slice of the padded batch.
 
     The budget is probed per call rather than cached.  Both halves of the probe
     (``torch.cuda.is_available``, ``get_device_properties``) are already cached
@@ -1193,7 +1132,8 @@ def _gemv_concrete(x: torch.Tensor, words: torch.Tensor, items_1: torch.Tensor, 
     """
     M, K = x.shape
     mt = tile_for_budget(_m_tile(M), device_shared_mem_per_block(x.device.index),
-                         table_dtype=table.dtype, window_bits=window_bits)
+                         table_dtype=table.dtype, window_bits=window_bits,
+                         item_cols={1: max_cols_1, 4: max_cols_4})
     if mt <= 2:
         items, max_cols = items_1, max_cols_1
     else:
