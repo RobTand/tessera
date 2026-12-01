@@ -509,6 +509,14 @@ __device__ __forceinline__ uint16_t bf16_bits_rn(float f) {
 __device__ __forceinline__ float bf16_bits_to_f32(uint32_t bits) {
     return __uint_as_float(bits << 16);
 }
+__device__ __forceinline__ uint16_t swiglu_bits(float gate, float up, float limit) {
+    float g = bf16_bits_to_f32(bf16_bits_rn(gate));
+    float u = bf16_bits_to_f32(bf16_bits_rn(up));
+    if (g > limit) g = limit;
+    if (u > limit) u = limit;
+    if (u < -limit) u = -limit;
+    return bf16_bits_rn(__fmul_rn(g / (1.0f + expf(-g)), u));
+}
 // The B tile is [k][n] 16-bit with n contiguous (16 chunks of 16 B per k row).
 // The swizzle keeps ldmatrix's eight k-rows of one logical chunk on eight bank
 // groups and the decoder's eight chunks of one k-row on eight bank groups too.
@@ -1770,12 +1778,7 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_kernel(const Params p
                                     u = __fmul_rn(u, wsc[slot * BN + cb + 16 + c]);
                                 }
                                 // the bf16 GEMM output, widened for the fp32 activation
-                                float gf = bf16_bits_to_f32(bf16_bits_rn(g));
-                                float uf = bf16_bits_to_f32(bf16_bits_rn(u));
-                                gf = fminf(gf, p.limit);
-                                uf = fmaxf(fminf(uf, p.limit), -p.limit);
-                                const float act = __fmul_rn(gf / (1.0f + expf(-gf)), uf);
-                                w[c >> 1] |= (uint32_t)bf16_bits_rn(act) << (16 * (c & 1));
+                                w[c >> 1] |= (uint32_t)swiglu_bits(g, u, p.limit) << (16 * (c & 1));
                             }
                             const long col = n0 + 16 * nw + SEGSTRIDE * sg + SEGW * q4;
                             store_seg(out + (long)pos * p.out_stride + col, w);
@@ -2885,12 +2888,7 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_fp4_kernel(const Para
                             for (int c = 0; c < 2; ++c) {
                                 const float g = __fmul_rn(acc[mi][t][2 * hr + c], rat0);
                                 const float u = __fmul_rn(acc[mi][t + 4][2 * hr + c], rat1);
-                                float gf = bf16_bits_to_f32(bf16_bits_rn(g));
-                                float uf = bf16_bits_to_f32(bf16_bits_rn(u));
-                                gf = fminf(gf, p.limit);
-                                uf = fmaxf(fminf(uf, p.limit), -p.limit);
-                                const float act = __fmul_rn(gf / (1.0f + expf(-gf)), uf);
-                                wv |= (uint32_t)bf16_bits_rn(act) << (16 * c);
+                                wv |= (uint32_t)swiglu_bits(g, u, p.limit) << (16 * c);
                             }
                             const long col = (long)nb * HALF_ROWS + 32 * nw + 8 * t + 2 * q4;
                             *reinterpret_cast<uint32_t*>(out + (long)pos * p.out_stride + col) = wv;
