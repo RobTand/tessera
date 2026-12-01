@@ -66,6 +66,14 @@ template<class T> struct Buffer {
 
 static size_t comparisons;
 static bool gfx1151;
+
+// gfx1151.wmma.ones_complement.v1 (tests/csrc/check_rdna_wmma_arith.py, #1873).
+// Each atom has |incoming exact dot| + group mass <= mass. With eps = 2^-22,
+// propagated error <= ((1 + eps)^groups - 1)*mass <= (groups + 1)*eps*mass for groups <= 256.
+static float wmma_error(float dot, float mass, int groups) {
+    return gfx1151 && mass > std::fabs(dot) ? 0x1p-22f * (groups + 1) * mass : 0.f;
+}
+
 template<class T> void equal(const char* name, const std::vector<T>& actual, const std::vector<T>& want) {
     for (size_t i = 0; i < want.size(); ++i) {
         if (actual.at(i) != want[i]) {
@@ -218,7 +226,7 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
                     dot += product;
                     mass += std::fabs(product);
                 }
-                float error = gfx1151 && mass > std::fabs(dot) ? 1e-5f * mass : 0;
+                float error = wmma_error(dot, mass, G);
                 float scale = scales[(e * P + p) * N + n];
                 lo[p] = (dot - error) * scale;
                 hi[p] = (dot + error) * scale;
@@ -285,7 +293,7 @@ static void signed_controls() {
     auto rounded = out.read();
     for (int m = 0; m < M; ++m) {
         float want = m == 1 ? 2.f : m == 2 ? -2.f : 0.f;
-        float error = gfx1151 && want == 0 ? 1e-5f * 2.f : 0.f;
+        float error = wmma_error(want, 2.f, G / 4);
         if (!(std::fabs(raw[m] - want) <= error && std::fabs(f32(rounded[m]) - want) <= error))
             std::exit(1);
         for (int slice = 1; slice < 4; ++slice) if (raw[slice*M+m] != 0.f) std::exit(1);

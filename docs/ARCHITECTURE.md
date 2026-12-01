@@ -591,8 +591,11 @@ Pass `tables=stack.tables` to share a prepared table allocation across stacks. P
 Each lane loads eight consecutive BF16 activations from global memory.
 On `gfx1201`, the half-waves exchange two dwords for the BF16 WMMA operand.
 On `gfx1151`, both half-waves use the same 16 BF16 values.
-The Strix Halo arithmetic probe reports a small FP32 residual when signed BF16 products cancel.
-The live tests bound this residual before BF16 rounding. Even a signed zero product can tip an exact BF16 halfway tie.
+The probe in `tests/csrc/check_rdna_wmma_arith.py` measures the `gfx1151.wmma.ones_complement.v1`
+model on Strix Halo. Signed BF16 products can leave an FP32 residual when they cancel.
+For signed cancellation the tests allow `(G+1) * 2^-22 * sum(abs(products))` before row scale
+and BF16 rounding, for up to 256 chained 16-column atoms. In an identity projection, a signed
+zero product can shift the selected value by one FP32 neighbor and change its BF16 rounding.
 Same-sign controls and dumped table words require exact results on both targets.
 Compile-only runs check the ISA and register spills.
 The kernel decodes each weight fragment into registers and reuses it across the activation tiles.
