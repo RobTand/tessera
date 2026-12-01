@@ -317,6 +317,12 @@ the row scale before the output conversion. Routed gate/up outputs, the
 activation and each weighted route preserve their BF16 conversion boundaries.
 The token reducer adds routes in a fixed order. The runner owns shared output.
 
+Re-stamped 2026-12-01 for Triton window GEMV deferred scaling and grouped block/offset bounds.
+The Triton window GEMV sums unscaled FP32 partials before it applies the row
+scale. Each K split owns at least one column chunk. The compact grouped GEMM
+requires each N block to divide the wire tile height. When it stacks units,
+it stores each word count in int32 and each starting offset in int64.
+
 Re-stamped 2026-10-08 for the graph witness rank correction (issue #1062).
 
 The witness joins the explicit rank and world size from each receipt row.
