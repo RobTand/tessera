@@ -150,7 +150,7 @@ LIBRARIES = {
 #: prepared; the prepared object carries its library and stamps that library's
 #: decoder.
 ENV_E4M3_MMA = "TESSERA_FUSED_E4M3_MMA"
-E4M3_MMA_CHOICES = ("f16", "e4m3")
+E4M3_MMA_CHOICES = ("auto", "f16", "e4m3", "e4m3mma")
 E4M3_MMA_DEFAULT = "e4m3"
 # Build-scoped experiment, frozen before the first extension load. Off/on arms
 # require distinct processes and build directories, never a cached-module retarget.
@@ -317,19 +317,21 @@ def smem_bytes(mode: int, slot_words: int, *, mma8: bool = False) -> int:
 
 
 def library_for(family: str) -> str:
-    """The library key the family's fused launches take in this process.
-
-    The value family has one library.  The E4M3 family takes
-    ``tessera_routed_fused_e4m3`` when ``TESSERA_FUSED_E4M3_MMA=f16`` and
-    ``tessera_routed_fused_mma_e4m3`` otherwise (unset or ``e4m3``); any other
-    value is refused by name rather than read as the default.
-    """
+    """Select native E4M3 MMA on sm_89 and later, or widen to FP16."""
     if family != "e4m3":
         return family
-    choice = os.environ.get(ENV_E4M3_MMA, E4M3_MMA_DEFAULT)
+    choice = os.environ.get(ENV_E4M3_MMA, "auto")
     if choice not in E4M3_MMA_CHOICES:
         raise GrammarError(f"{ENV_E4M3_MMA}={choice!r}; one of {E4M3_MMA_CHOICES}")
-    return "e4m3mma" if choice == "e4m3" else "e4m3"
+    if choice == "f16":
+        return "e4m3"
+    if torch.cuda.is_available():
+        major, minor = torch.cuda.get_device_capability()
+        if (major, minor) < (8, 9):
+            if choice != "auto":
+                raise ValueError(f"{ENV_E4M3_MMA}={choice} requires sm_89 or later, got sm_{major}{minor}")
+            return "e4m3"
+    return "e4m3mma"
 
 
 def library_mma8(library: str) -> bool:
@@ -532,6 +534,12 @@ def _cflags(token: str, fp8: bool, mma8: bool = False, fp4: bool = False) -> lis
     flags do not move."""
     from .serving.backend import offload_flags
 
+    if token.startswith("sm_"):
+        arch = int(token[3:])
+        if fp4 and arch < 100:
+            raise ValueError(f"E2M1 requires sm_100 or later, got {token}")
+        if mma8 and arch < 89:
+            raise ValueError(f"E4M3 MMA requires sm_89 or later, got {token}")
     return ["-O3", "-lineinfo", "-std=c++17",
             f"-DTESSERA_ROUTED_FUSED_FP8={1 if fp8 else 0}",
             f"-DTESSERA_ROUTED_FUSED_MMA8={1 if mma8 else 0}",

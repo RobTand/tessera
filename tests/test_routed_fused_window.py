@@ -800,7 +800,7 @@ SLOT16_Q256 = [1792, 1920, 2048]
 
 def test_library_for_reads_the_instruction_choice(monkeypatch):
     monkeypatch.delenv(rf.ENV_E4M3_MMA, raising=False)
-    # The E4M3 instruction is the default: unset reads as ``e4m3``.
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (8, 9))
     assert rf.library_for("e4m3") == "e4m3mma" and rf.library_for("value") == "value"
     monkeypatch.setenv(rf.ENV_E4M3_MMA, "f16")
     assert rf.library_for("e4m3") == "e4m3"
@@ -1177,3 +1177,27 @@ def test_random_mixes_inside_every_pair_decode_exactly(family, r):
             _decode_exact(family, q256, build, place=place)
         _rate_bound(family, q256, place=place)
         _replays(_fused(_bundles(family, stacks)), seed=7600 + q256)
+
+
+def test_ampere_mma_selection(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    for cap, library in [((8, 6), "e4m3"), ((8, 9), "e4m3mma"), ((12, 1), "e4m3mma")]:
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: cap)
+        for choice in (None, "auto"):
+            if choice is None:
+                monkeypatch.delenv(rf.ENV_E4M3_MMA, raising=False)
+            else:
+                monkeypatch.setenv(rf.ENV_E4M3_MMA, choice)
+            assert rf.library_for("e4m3") == library
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (8, 6))
+    for choice in ("e4m3", "e4m3mma"):
+        monkeypatch.setenv(rf.ENV_E4M3_MMA, choice)
+        with pytest.raises(ValueError, match="sm_89.*sm_86"):
+            rf.library_for("e4m3")
+
+
+def test_ampere_build_targets():
+    with pytest.raises(ValueError, match="sm_100.*sm_86"):
+        rf._cflags("sm_86", False, fp4=True)
+    for fp8 in (False, True):
+        assert "arch=compute_86,code=sm_86" in rf._cflags("sm_86", fp8)
