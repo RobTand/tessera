@@ -1904,7 +1904,10 @@ actual DRAM traffic have not been measured. The stock small-batch path, an
 incompatible method or dispatch interface, and a layer whose op is not on
 `forward_cuda` stay stock. Recorded source and predicted library-path
 differences stamp and continue in development mode under D32; actual
-interface, shape, launch and safety checks remain active. Required identity
+interface, shape, launch and safety checks remain active. The fused path requires
+16-byte alignment for vector inputs. The launcher configures shared memory on
+the residual device. An optional clock buffer on that device must hold five
+contiguous, 8-byte-aligned int64 timestamps per tile. Required identity
 `bitwise_vs_stock` uses integer-view comparisons in
 `experiments/mhc/mhc_fused_probe.py` and `tests/test_mhc_fusion_cuda.py`.
 The stock TFLOAT32 tensor-map conversion was measured on GB10 as nearest,
