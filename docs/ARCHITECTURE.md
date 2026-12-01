@@ -6198,7 +6198,7 @@ tile or generic FP8/BF16 substitute exists on this route.
 Dense intake prepares `DenseE2M1Role` objects. The forward quantizes the
 activation once, then calls `dense_forward_quantized` for each role.
 Dense preparation checks the column order within each rate run. Each role writes into its own output view, including empty batches.
-Each role retains its own LUT and activation global.
+The roles retain separate LUTs and share one frozen four-byte activation global for quantization and all epilogue ratios.
 The shared `scheme.e2m1_shape_reason` rule checks whole and rank-local
 geometry before costly preparation. K is a multiple of 64 and at least
 256. Dense rows are a positive multiple of 32. Routed gate/up rows are a
