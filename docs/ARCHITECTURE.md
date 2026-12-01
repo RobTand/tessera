@@ -586,6 +586,15 @@ Its resource registry entry holds only streams, events and the tensor-free bindi
 they retire only with a serving default switch, after G3 v2, an end-to-end serve and Rob's approval.
 The module stays outside `tessera.serving` until serving selects it; the selecting call sites also declare its native library in `runtime_contract.json`.
 
+## Standalone Ampere register-direct projections
+
+`tessera.sm86_regdirect.forward` consumes the R3/R4 fragment wire on Ampere.
+It accepts FP16 or E4M3 activations. E4M3 callers can supply a second tensor
+and row scale with `x_lo` and `a_scale_lo`. Each group of four routes shares
+one MMA instruction across the two terms. Each term accumulates in FP32.
+The last split sums each term in split order before applying the row scales,
+weight scale and projection epilogue.
+
 ## Standalone RDNA register-direct W4A8
 
 `tessera.rdna_fragment_wire` repacks disk BODY codes for `TESSERA_E4M3_K1` at load time.

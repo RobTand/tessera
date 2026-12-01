@@ -116,6 +116,7 @@ class Routing:
     top_k: int
     _sorted: torch.Tensor
     _items: torch.Tensor
+    _four: torch.Tensor
 
 
 def routes(expert_ids, experts, *, device):
@@ -129,16 +130,18 @@ def routes(expert_ids, experts, *, device):
     if ids.min() < 0 or ids.max() >= experts:
         raise ValueError("expert_ids outside expert range")
     sb = 8 * _route_tiles(ids.numel(), experts)
-    tasks, first = [], 0
+    tasks, four, first = [], [], 0
     for e, count in enumerate(ids.bincount(minlength=experts).tolist()):
         end = first + count
         tasks.extend((e, pos, min(end, pos + sb)) for pos in range(first, end, sb))
+        four.extend((e, pos, min(end, pos + 4)) for pos in range(first, end, 4))
         first = end
     return Routing(experts, m, top_k, ids.argsort(stable=True).to(device=device, dtype=torch.int32),
-                   torch.tensor(tasks, device=device, dtype=torch.int32))
+                   torch.tensor(tasks, device=device, dtype=torch.int32),
+                   torch.tensor(four, device=device, dtype=torch.int32))
 
 
-_POINTERS = _WEIGHT + ("x", "a_scale", "sorted", "items", "rw", "out", "partial", "dump", "arrivals")
+_POINTERS = _WEIGHT + ("x", "a_scale", "sorted", "items", "rw", "out", "partial", "dump", "arrivals", "x_lo", "a_scale_lo")
 _INTS = ("ks", "rows", "experts", "routes", "top_k", "items_count", "splits", "input_order")
 
 
@@ -200,12 +203,12 @@ def dump(weight):
     e, p, rows = weight.shape
     k = weight.ks * GROUPS[weight.mode] * KSTEP
     out = torch.empty((e, p, rows, k), device=weight.device, dtype=torch.uint8)
-    _launch(weight, (None,) * 7 + (out, None), (weight.ks, rows, e, 0, 1, e, 1, 0), 0., 1, False)
+    _launch(weight, (None,) * 7 + (out, None, None, None), (weight.ks, rows, e, 0, 1, e, 1, 0), 0., 1, False)
     return out
 
 
 def forward(weight, x, *, a_mode, a_scale=None, routing=None, route_weight=None, limit=math.inf,
-            splits=None, input_order=None):
+            splits=None, input_order=None, x_lo=None, a_scale_lo=None):
     """Project activations with one padding row. Gate emits sorted rows. Down emits flat routes.
 
     E4M3 uses one FP32 scale per input row. Down accepts one optional weight per sorted route.
@@ -240,6 +243,15 @@ def forward(weight, x, *, a_mode, a_scale=None, routing=None, route_weight=None,
         raise ValueError("fp16 takes no a_scale")
     if not fp16:
         _plane("a_scale", a_scale, torch.float32, (arows,), device=device)
+    if (x_lo is None) != (a_scale_lo is None):
+        raise ValueError("x_lo and a_scale_lo must be supplied together")
+    if x_lo is not None:
+        if fp16:
+            raise ValueError("x_lo requires e4m3")
+        _plane("x_lo", x_lo, dtype, x.shape, 16, device)
+        _plane("a_scale_lo", a_scale_lo, torch.float32, (arows,), device=device)
+        if routing is not None:
+            items = routing._four
     if route_weight is not None:
         if weight.mode != 2:
             raise ValueError("only down takes route_weight")
@@ -248,15 +260,16 @@ def forward(weight, x, *, a_mode, a_scale=None, routing=None, route_weight=None,
         raise ValueError("limit must be positive")
     if device.type != "cuda":
         raise ValueError("sm86_regdirect needs NVIDIA sm_80+")
-    rt = _route_tiles(n, e)
-    count = len(items) if items is not None else (n + 8 * rt - 1) // (8 * rt)
+    rt = 1 if x_lo is not None else _route_tiles(n, e)
+    width = 4 if x_lo is not None else 8 * rt
+    count = len(items) if items is not None else (n + width - 1) // width
     _, splits = geometry(routes=n, experts=e, rows=rows, ks=weight.ks, items=count, splits=splits,
                          sms=torch.cuda.get_device_properties(device).multi_processor_count,
                          blocks_per_sm=_capacity(device, weight.mode, rt, fp16))
-    partial = torch.empty((splits, p, n, rows), dtype=torch.float32, device=device) if splits > 1 else None
+    partial = torch.empty((splits, (2 if x_lo is not None else 1) * p, n, rows), dtype=torch.float32, device=device) if splits > 1 else None
     arrivals = torch.zeros(count * ((rows + TILE - 1) // TILE), dtype=torch.int32, device=device) if splits > 1 else None
     out = torch.empty((n, rows), device=device, dtype=torch.bfloat16)
-    _launch(weight, (x, a_scale, sorted_ids, items, route_weight, out, partial, None, arrivals),
+    _launch(weight, (x, a_scale, sorted_ids, items, route_weight, out, partial, None, arrivals, x_lo, a_scale_lo),
             (weight.ks, rows, e, n, top_k, count, splits, ("token", "sorted", "flat").index(order)),
             limit, rt, fp16)
     return out
