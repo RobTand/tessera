@@ -2637,6 +2637,19 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "sm86/bench_sm86_regdirect",
+    srcs = [
+        "sm86/bench_sm86_regdirect.py",
+    ],
+    deps = [
+        "//src/tessera:__init___cycle",
+        "//src/tessera:regdirect_routed",
+        "//src/tessera:sm86_regdirect",
+        ":regdirect_stage1/fragment_synth",
+    ],
+)
+
+ts_py_library(
     name = "sm86/probe_sm86",
     srcs = [
         "sm86/probe_sm86.py",
