@@ -532,7 +532,7 @@ Held, failed, unsupported and pending results keep their refusal status and carr
 The fused quantizer reads a BF16 row once. Each term encodes the FP32 residual with E2M1 nibbles and one UE4M3 scale per 16 values.
 Each term and row has its own FP32 quantization multiplier.
 The activation storage per row is `T * (K/2 + K/16 + 4)` bytes.
-The kernel requires enough shared memory for one FP32 residual row.
+At K = 1024 and 4096, each thread holds one group of 16 residuals in registers. Other widths use a shared FP32 residual row.
 
 Two terms fit eight routes per expert. Three and four terms fit four routes.
 Larger buckets use term zero. The kernel accepts dense weights and equal-sized expert buckets with row-major scale bytes.
