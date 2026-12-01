@@ -114,6 +114,17 @@ TEST_INPUTS = {
         data = ["//experiments:resource_bootstrap/sitecustomize.py"],
         reason = "a child interpreter imports sitecustomize from the bootstrap directory the launcher puts on PYTHONPATH.",
     ),
+    "//tests:test_doc_scope_69": struct(
+        data = ["//src/tessera:%s.py" % name for name in (
+            "compensate", "container", "decode", "encode", "export", "footprint",
+            "kernel_window", "kernel_window_gemv", "wire",
+        )],
+        reason = "it checks that each file README's layout block names exists under src/tessera.",
+    ),
+    "//tests:test_serving_native_ops_presence": struct(
+        data = ["//src/tessera:serving/fp8_route", "//src/tessera:serving/nvfp4_route"],
+        reason = "_import_closure reads the source of each route it names by dotted name, and of every module those import; the libraries carry those files.",
+    ),
     "//tests:test_vllm_stub_cohort_isolation": struct(
         data = ["//tests:test_serving_dispatch_lib", "//tests:test_serving_moe_dispatch_lib"],
         reason = "a child interpreter imports test_serving_dispatch and test_serving_moe_dispatch by names built in its -c snippet.",
