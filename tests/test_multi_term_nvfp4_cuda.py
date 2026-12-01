@@ -119,3 +119,22 @@ def test_aligned_fragment_loads_and_offset_views():
         assert not re.search(r"\b(?:LDL|STL)\b", kernel), "GEMM stores fragment addresses in local memory"
         assert "OMMA.SF.16864" in kernel
         assert not re.search(r"\bLDG\.E\.U8\b", kernel), "aligned GEMM compiled byte loads for packed words"
+
+
+@pytest.mark.parametrize("field", ["q", "sf", "a", "wq", "ws", "wg", "num_terms"])
+def test_extension_names_invalid_field(field):
+    from tessera.multi_term_nvfp4 import _extension
+
+    q, sf, a = quantize_nvfp4_multi_term_cuda(torch.ones(1, 64, device="cuda", dtype=torch.bfloat16), 1)
+    arguments = dict(q=q, sf=sf, a=a, wq=q[0], ws=sf[0], wg=a[0], num_terms=1)
+    arguments[field] = 0 if field == "num_terms" else arguments[field].double()
+    with pytest.raises(RuntimeError, match=rf"\b{field}\b"):
+        _extension().gemm(*arguments.values())
+
+
+def test_extension_names_unsupported_arch(monkeypatch):
+    from tessera.multi_term_nvfp4 import _extension
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *args: (9, 0))
+    with pytest.raises(ValueError, match="sm_90.*sm_120a.*sm_121a"):
+        _extension()
