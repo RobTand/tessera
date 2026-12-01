@@ -611,14 +611,17 @@ The K loop has no workgroup barrier or LDS weight panel.
 LDS holds only the physical tables. At L=14, one table needs 32,768 bytes and two need 65,536 bytes.
 At L=12, one table needs 8,192 bytes.
 These allocations fit 4, 2 and 16 workgroups respectively in 128 KiB per WGP, or half those counts per 64 KiB CU.
-The launch uses this LDS capacity and the device's WGP count. Actual occupancy also depends on other resources.
+Each thread caches the device's WGP count and the zero-LDS HIP occupancy for each kernel.
+The smaller of that occupancy and the table limit determines the resident blocks per WGP.
+Each block owns one M tile and loads its expert's table once for its assigned output columns.
 
-Dense down uses 16, 32 or 64 activation rows per tile. Gate/up and routed calls use 16 or 32.
-Short dense batches with M ≤ 32, at least 32 K groups and fewer tiles than resident blocks use two or four K slices.
-The reduction adds FP32 partials in slice order before row scale, projection rounding, SwiGLU and output rounding.
-Routed calls use one slice. The dense slice count depends on batch size, window width L,
-physical tables per workgroup and reported WGP count. The same shape can sum FP32 partials
-in different orders on different devices.
+Down uses 16, 32 or 64 activation rows per tile. Gate/up uses 16 or 32. The kernel skips empty 16-row activation tiles.
+For M up to 32, dense launches can split K into four slices. For M up to eight, they can use 16 slices.
+Each split requires at least 32 K groups in total and eight K groups per slice.
+Routed launches use the live device prefix to select one, two or four slices.
+A single slice writes output directly. With multiple slices, the reducer adds FP32 partials in slice order before applying the epilogue.
+It processes four columns together when row length and output alignment permit.
+The same shape can sum FP32 partials in different orders on different devices.
 The parity tests use exactly representable dot products.
 Gate/up writes sorted BF16 routes. Down writes BF16 outputs in flat slot order and applies route weights when requested.
 The shared-expert sum adds its BF16 input after the routed sum rounds to BF16.

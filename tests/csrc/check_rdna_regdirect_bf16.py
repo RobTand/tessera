@@ -10,7 +10,7 @@ def audit(text, target):
     if f'amdgcn-amd-amdhsa--{target}"' not in text:
         raise ValueError(f"missing {target} code object")
     records = re.findall(r"^  - \.args:.*?(?=^  - \.args:|^amdhsa\.|^\.\.\.)", text, re.M | re.S)
-    variants, errors = set(), []
+    variants, reducers, errors = set(), set(), []
     opcode = "v_wmma_f32_16x16x16_bf16"
     print("target,kernel,static_LDS,private_bytes,SGPR_spills,VGPR_spills,VGPRs,wave_size,WMMA")
     for record in records:
@@ -21,6 +21,9 @@ def audit(text, target):
         if resources != [0]*4 or fields["wavefront_size"] != "32":
             errors.append(f"{name}: LDS,private,SGPR spills,VGPR spills={resources}, wave={fields['wavefront_size']}")
         match = re.search(r"regdirect_bf166kernelILi(\d+)ELi(\d+)ELi(\d+)ELb([01])ELb([01])", name)
+        reducer = re.search(r"reduce_splitsILi(\d+)ELi(\d+)", name)
+        if reducer:
+            reducers.add(tuple(map(int, reducer.groups())))
         body = text.split("\n" + name + ":", 1)[1].split("\n\t.size\t" + name + ",", 1)[0]
         instructions = set(re.findall(r"^\s+(v_wmma_\w+)\s", body, re.M))
         compute = False
@@ -34,7 +37,9 @@ def audit(text, target):
               opcode if compute else "-", sep=",")
     expected = {(p, nt, mt, dump, routed) for p in (1, 2) for nt in range(1, p+1) for dump in (0, 1)
                 for mt in ((1,) if dump else (1, 2, 4) if p == 1 else (1, 2))
-                for routed in ((0,) if dump or mt == 4 else (0, 1))}
+                for routed in ((0,) if dump else (0, 1))}
+    if reducers != {(p, v) for p in (1, 2) for v in (1, 4)}:
+        errors.append(f"unexpected Split-K reducers: {reducers}")
     if variants != expected:
         errors.append(f"missing or unexpected variants: {variants ^ expected}")
     if errors:

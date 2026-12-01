@@ -6,24 +6,39 @@
 
 int main() {
     using namespace tessera::rdna::regdirect_bf16;
-    assert(launch_shape(64, 1, 1, 1, 128, 0, false, 14, 1, 32).splits == 16);
+    assert(launch_shape(64, 1, 1, 1, 128, 0, false, 128, 32).splits == 16);
     for (int window = 10; window <= 14; ++window) for (int p : {1, 2}) for (int nt = 1; nt <= p; ++nt) {
+        int bytes = nt * 2 * (1 << window);
+        int cap = resident_workgroups(16, 32, window, nt);
+        assert(table_bytes(window, nt) == bytes);
+        assert(cap == 32 * (bytes <= 8192 ? 16 : 131072 / bytes));
         for (int m : {0, 1, 16, 17, 32, 33, 64, 128}) {
-            auto shape = launch_shape(67, m, 1, p, 35, 0, false, window, nt, 32);
+            auto shape = launch_shape(67, m, 1, p, 35, 0, false, cap, 32);
             assert(shape.mt == (m <= 16 ? 1 : m <= 32 || p == 2 ? 2 : 4));
             assert(shape.splits == (m && m <= 32 ? 4 : 1));
-            assert(shape.blocks() == shape.tiles);
-            assert(shape.capacity == 32 * 131072 / (nt * 2 * (1 << window)));
-            assert(table_bytes(window, nt) == nt * 2 * (1 << window));
+            assert(shape.blocks == shape.tiles);
         }
     }
-    assert(launch_shape(4096, 1, 1, 1, 32, 0, false, 14, 1, 32).splits == 2);
-    assert(launch_shape(8192, 1, 1, 1, 32, 0, false, 14, 1, 32).splits == 1);
-    assert(launch_shape(64, 1, 1, 1, 31, 0, false, 14, 1, 32).splits == 1);
-    for (int bm : {16, 32}) {
-        auto shape = launch_shape(65, 2101, 3, 2, 64, bm, false, 14, 2, 1);
-        assert(shape.splits == 1 && shape.mt * 16 == bm && shape.blocks() == 2);
+    assert(launch_shape(4096, 1, 1, 1, 32, 0, false, 128, 32).splits == 4);
+    assert(launch_shape(8192, 1, 1, 1, 32, 0, false, 128, 32).splits == 1);
+    assert(launch_shape(64, 1, 1, 1, 31, 0, false, 128, 32).splits == 1);
+    assert(launch_shape(65 * 64, 33, 1, 1, 32, 0, false, 64, 32).blocks == 65);
+    for (int bm : {16, 32, 64}) {
+        auto shape = launch_shape(65, 2101, 3, 1, 64, bm, false, 2, 1);
+        assert(shape.splits == 1 && shape.mt * 16 == bm && shape.blocks == shape.items);
     }
+    auto routed = launch_shape(64, 16, 16, 2, 64, 16, false, 16, 1);
+    assert(routed.splits == 4 && routed.items == 16);
+    assert(routed_slices(4, routed.routed_target, routed.splits) == 2);
+    assert(routed_slices(8, routed.routed_target, routed.splits) == 1);
+    // Five blocks divide three M tiles into adjacent ranges of two, two and one.
+    unsigned visits[3][7]{};
+    for (unsigned block = 0; block < 5; ++block) {
+        auto range = tile_range(block, 5, 3);
+        assert(range.item == block / 2);
+        for (unsigned n = range.first; n < 7; n += range.stride) ++visits[range.item][n];
+    }
+    for (auto& row : visits) for (auto count : row) assert(count == 1);
 }
 #else
 #define TESSERA_RDNA_STANDALONE
@@ -116,12 +131,13 @@ __global__ void reference_exp(float* values, float limit) {
 // Exact dyadic products keep the reference independent of FP32 association.
 static constexpr uint16_t palette[] = {0, 0x8000, 0x3e80, 0x3f00, 0xbf80, 0x3f80, 0xbf40, 0x4000};
 
-static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_only = false, bool global_table = false, float limit = 2.117f, int G = 8) {
-    constexpr int N = 135, T = (N + 63) / 64;
+static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_only = false, bool global_table = false, float limit = 2.117f, int G = 8, int N = 135) {
+    const int T = (N + 63) / 64;
     const int K = 16 * G;
     const int top = E == 1 ? 1 : 3, routes = M * top, size = 1 << L;
-    int bm = E == 1 ? 0 : (routes > 16 * E ? 32 : 16);
-    auto shape = launch_shape(N, routes, E, P, G, bm, dump_only, L, NT, E == 1 ? 32 : 1);
+    int bm = E == 1 ? 0 : (P == 1 && routes > 32 * E ? 64 : routes > 16 * E ? 32 : 16);
+    int wgps = E == 1 || G >= 32 ? 32 : 1;
+    auto shape = launch_shape(N, routes, E, P, G, bm, dump_only, resident_workgroups(16, wgps, L, NT), wgps);
     std::mt19937 gen(1049 + L);
     std::vector<int32_t> words, perm, sums;
     std::vector<int64_t> expert_offsets{0};
@@ -202,13 +218,14 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
     if (!x.empty()) x.back() = 0x7fc1;
     for (auto& v : weights) v = (1 + gen() % 9) * .0931f;
     // Canaries surround the output. In particular M=0 must leave both intact.
-    std::vector<uint16_t> expected(routes * N + 2, 0xdead);
+    const int pad = N % 4 ? 1 : 4;
+    std::vector<uint16_t> expected(pad + routes * N + 1, 0xdead);
     Buffer<uint16_t> out(expected);
     Buffer<float> ws(scales), rw(weights);
     Buffer<uint16_t> ax(x);
     Buffer<int> off(offsets), sort(sorted), pre(prefix);
     a.w_scale = ws.ptr; a.route_weight = E > 1 && P == 1 ? rw.ptr : nullptr;
-    a.x = ax.ptr; a.out = out.ptr + 1;
+    a.x = ax.ptr; a.out = out.ptr + pad;
     if (E > 1) { a.offsets = off.ptr; a.sorted = sort.ptr; a.prefix = pre.ptr; }
     Buffer<float> partials(std::vector<float>(shape.splits == 1 ? 0 : shape.splits * P * routes * N, NAN));
     a.partials = partials.ptr;
@@ -253,7 +270,7 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
                 lo[p] = (dot - error) * scale;
                 hi[p] = (dot + error) * scale;
             }
-            int slot = 1 + (P == 2 ? pos : flat) * N + n;
+            int slot = pad + (P == 2 ? pos : flat) * N + n;
             float low = lo[0], high = hi[0];
             if (P == 2) {
                 auto value = [&](float gate, float exp_gate, float up) {
@@ -301,7 +318,7 @@ static void signed_controls() {
     p.seeds = seeds.ptr; p.tables = table.ptr; p.x = acts.ptr; p.w_scale = scale.ptr;
     p.experts = p.table_experts = p.rows = p.top_k = 1; p.window = 10; p.routes = M; p.groups = G;
     p.out = out.ptr; p.partials = partials.ptr;
-    check(launch(p, 1, 1, false, nullptr, launch_shape(1, M, 1, 1, G, 0, false, 10, 1, 20)));
+    check(launch(p, 1, 1, false, nullptr, launch_shape(1, M, 1, 1, G, 0, false, 80, 20)));
     auto raw = partials.read();
     auto rounded = out.read();
     for (int m = 0; m < M; ++m) {
@@ -353,6 +370,10 @@ int main(int argc, char** argv) {
     exercise(14, 4, 2, 1, 1025, 0, false, false, INFINITY);
     for (int m : {1, 2, 4, 8, 16, 32, 64, 128})
         for (int p : {1, 2}) exercise(14, 1, p, 1, m, 0, false, true, INFINITY, 35);
+    for (int n : {132, 135}) for (int p : {1, 2}) {
+        exercise(14, 1, p, 1, 1, 0, false, true, INFINITY, 128, n);
+        exercise(14, 4, p, 1, 45, p == 1 ? 1 : 0, false, false, INFINITY, 64, n);
+    }
     signed_controls();
     sums();
     std::printf("PASS exact_comparisons=%zu banded_comparisons=%zu total_comparisons=%zu\n",
