@@ -6,6 +6,7 @@ import math
 import os
 import re
 import statistics
+import sys
 import threading
 import time
 from pathlib import Path
@@ -182,6 +183,7 @@ def main():
             assert torch.equal(out.cpu(), ref)
             for mode in (0,2):
                 for rt in (1,8,16):
+                    print("one-hot", rate,proc,mode,rt, flush=True)
                     b = Bench(rate, proc, mode, 64, control_rt=rt)
                     b.launch(1)
                     actual = b.buffers["out"].cpu()
@@ -190,6 +192,8 @@ def main():
                                           (actual.float()-b.expected).abs().max().item()))
                     raw["controls"].append([rate,proc,mode,rt,actual.numel()])
     print("All state and one-hot projection controls passed", flush=True)
+    if "--controls-only" in sys.argv:
+        return
     for rate in (2,3,4):
         for mode in (0,2):
             for m in (1,4,16,64,256,2048,4096):

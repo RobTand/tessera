@@ -9,7 +9,7 @@ for rate in 2 3 4; do
   for proc in 0 1; do
     (
       name=r${rate}p${proc}
-      nvcc -arch=sm_121 -std=c++17 -O3 -DRATE="$rate" -DPROC="$proc" -I. \
+      nvcc -arch=sm_121 -std=c++17 -O3 -lineinfo -DRATE="$rate" -DPROC="$proc" -I. \
         -Xcompiler=-fPIC -Xptxas=-v -shared "$study/bench.cu" -o "$name.so" 2> "$OUT/$name.ptxas"
       cuobjdump --dump-sass "$name.so" | awk '/Function :/ {fn=$NF} /LDS.U8/ {lds[fn]++} /[HQ]MMA/ {mma[fn]++} END {for (f in mma) print f, lds[f]+0, mma[f]}' > "$OUT/$name.sass"
     ) &

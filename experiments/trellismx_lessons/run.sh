@@ -19,6 +19,9 @@ python3 "$repo/tools/_flux_gpu_jobspec.py" run --out "$OUT" --scratch-root /tmp/
   export PATH=/usr/local/cuda/bin:$PATH
   study=/repo/experiments/trellismx_lessons
   bash "$study/build.sh"
-  python3 "$study/bench.py"
+  if ! python3 "$study/bench.py"; then
+    compute-sanitizer --tool memcheck --print-limit 4 --kernel-name regex:rd_ --error-exitcode 1 python3 "$study/bench.py" --controls-only
+    exit 1
+  fi
   python3 "$study/frontier.py"
   '
