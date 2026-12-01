@@ -29,45 +29,46 @@ __device__ float decode(uint8_t code, float s, float a) {
     return fmaxf(-FLT_MAX, fminf(FLT_MAX, __fdiv_rn(float(val)*s, a)));
 }
 
-template<int Groups>
-__global__ void quantize_groups(const __nv_bfloat16 *x, uint8_t *q, uint8_t *sf,
-                                float *globals, int rows, int terms) {
-    const int group = threadIdx.x;
-    const int64_t input_group = int64_t(blockIdx.x)*Groups + group;
-    alignas(16) __nv_bfloat16 input[16];
-    memcpy(input, x + input_group*16, sizeof(input));
-    float residual[16], peak = 0;
+template<int K>
+__global__ void quantize_pairs(const __nv_bfloat16 *x, uint8_t *q, uint8_t *sf,
+                               float *globals, int rows, int terms) {
+    constexpr int lanes = 512, pairs = K/(2*lanes);
+    const int lane = threadIdx.x;
+    float lo[pairs], hi[pairs], peak = 0;
     #pragma unroll
-    for (int j = 0; j < 16; ++j) {
-        residual[j] = __bfloat162float(input[j]);
-        CUDA_KERNEL_ASSERT(isfinite(residual[j]) && "x must be finite");
-        peak = fmaxf(peak, fabsf(residual[j]));
+    for (int j = 0; j < pairs; ++j) {
+        int64_t i = int64_t(blockIdx.x)*K + 2*(j*lanes+lane);
+        lo[j] = __bfloat162float(x[i]);
+        hi[j] = __bfloat162float(x[i+1]);
+        CUDA_KERNEL_ASSERT(isfinite(lo[j]) && isfinite(hi[j]) && "x must be finite");
+        peak = fmaxf(peak, fmaxf(fabsf(lo[j]), fabsf(hi[j])));
     }
-    __shared__ float maxima[Groups/32];
+    __shared__ float maxima[lanes/32];
     for (int term = 0; term < terms; ++term) {
         float warp_peak = max_lanes<32>(peak);
-        if (group%32 == 0) maxima[group/32] = warp_peak;
+        if (lane%32 == 0) maxima[lane/32] = warp_peak;
         __syncthreads();
-        float row_peak = max_lanes<32>(group%32 < Groups/32 ? maxima[group%32] : 0.f);
+        float row_peak = max_lanes<32>(lane%32 < lanes/32 ? maxima[lane%32] : 0.f);
         __syncthreads();
         float a = __fdiv_rn(row_peak, 2688.f) == 0 ? 1.f : fminf(FLT_MAX, __fdiv_rn(2688.f, row_peak));
-        const int64_t row = int64_t(term)*rows + blockIdx.x;
-        if (group == 0) globals[row] = a;
-        __nv_fp8_e4m3 scale(__fdiv_rn(peak, 6.f)*a);
-        sf[row*Groups+group] = scale.__x;
-        float s = float(scale);
-        uint64_t packed = 0;
+        int64_t row = int64_t(term)*rows+blockIdx.x;
+        if (lane == 0) globals[row] = a;
         peak = 0;
         #pragma unroll
-        for (int j = 0; j < 16; ++j) {
-            uint8_t code = encode(residual[j], s, a);
-            packed |= uint64_t(code) << (4*j);
+        for (int j = 0; j < pairs; ++j) {
+            int64_t index = row*(K/2) + j*lanes + lane;
+            float group = max_lanes<8>(fmaxf(fabsf(lo[j]), fabsf(hi[j])));
+            __nv_fp8_e4m3 scale(__fdiv_rn(group,6.f)*a);
+            float s = float(scale);
+            if (lane%8 == 0) sf[index/8] = scale.__x;
+            uint8_t l = encode(lo[j], s, a), h = encode(hi[j], s, a);
+            q[index] = l | (h<<4);
             if (term+1 < terms) {
-                residual[j] -= decode(code, s, a);
-                peak = fmaxf(peak, fabsf(residual[j]));
+                lo[j] -= decode(l, s, a);
+                hi[j] -= decode(h, s, a);
+                peak = fmaxf(peak, fmaxf(fabsf(lo[j]), fabsf(hi[j])));
             }
         }
-        memcpy(q + (row*Groups+group)*8, &packed, sizeof(packed));
     }
 }
 
@@ -138,8 +139,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> quantize(at::Tensor x, int64_t te
     auto stream = c10::cuda::getCurrentCUDAStream();
     auto input = reinterpret_cast<const __nv_bfloat16*>(x.data_ptr());
     if (k == 1024 || k == 4096) {
-        auto kernel = k == 1024 ? quantize_groups<64> : quantize_groups<256>;
-        kernel<<<rows, k/16, 0, stream>>>(input, q.data_ptr<uint8_t>(), sf.data_ptr<uint8_t>(),
+        auto kernel = k == 1024 ? quantize_pairs<1024> : quantize_pairs<4096>;
+        kernel<<<rows, 512, 0, stream>>>(input, q.data_ptr<uint8_t>(), sf.data_ptr<uint8_t>(),
                                           a.data_ptr<float>(), rows, terms);
     } else {
         quantize_row<<<rows, THREADS, k*sizeof(float), stream>>>(input, q.data_ptr<uint8_t>(),
