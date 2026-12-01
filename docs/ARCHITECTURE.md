@@ -678,7 +678,7 @@ The uniform span-two reader includes every point bit in the tile index limit.
 Grouped span-two dispatch requires one output row per token identifier.
 The grouped wire reader requires contiguous expert offsets and route identifiers.
 The grouped kernels compute each stacked expert base with a 64-bit product.
-Dense and grouped A4 kernels also compute the output row offset in 64 bits.
+Dense and grouped A4 kernels use 64-bit row offsets for activation codes, activation scales and output.
 The quality helper takes `--quality-structure` and
 records each actual served recipe and encoder byte count independently.
 This reader admits served fourteen-bit WINDOW and research twelve-bit WINDOW.
