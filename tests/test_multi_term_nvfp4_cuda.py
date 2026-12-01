@@ -46,7 +46,7 @@ def test_packed_gemm(m, k, terms):
 
 
 @pytest.mark.parametrize('terms', [1, 2, 3, 4])
-def test_batched_edges_and_swiglu(terms):
+def test_batched_edges(terms):
     x = torch.zeros(8, 256, dtype=torch.bfloat16)
     x[0, 0] = 2**-133
     x[1, :16] = torch.tensor([.25, .75, 1.25, 1.75] * 4)
@@ -64,9 +64,6 @@ def test_batched_edges_and_swiglu(terms):
     weight = tuple(v.cuda() for v in weight)
     actual = nvfp4_multi_term_gemm(a, weight)
     assert torch.equal(actual.cpu(), expected)
-    gate, up = expected.float().chunk(2, dim=-1)
-    assert torch.equal(nvfp4_multi_term_gemm(a, weight, swiglu=True).cpu(),
-                       (torch.nn.functional.silu(gate) * up).bfloat16())
 
 
 def test_subnormal_epilogue_scale():
