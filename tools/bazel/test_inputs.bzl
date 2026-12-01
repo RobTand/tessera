@@ -14,6 +14,9 @@ _CONSTRUCTION_REASON = "experiments/t8r_speed/bench_dense_module.py reads this c
 
 _PRISMAQUANT = "it reads PrismaQuant, pinned in tools/ci/gate_prismaquant_requirements.txt; its own dependencies are heavy, so only the tests that read it carry it."
 
+_EVIDENCE_INPUT = "//src/tessera:_dev/source_dependencies"
+_EVIDENCE_REASON = "The test runs tools/bazel/evidence.py, which imports tessera._dev.source_dependencies."
+
 TEST_INPUTS = {
     "//tests:test_img_n_v70_census": struct(
         data = [
@@ -57,10 +60,9 @@ TEST_INPUTS = {
         data = ["//tests:BUILD.bazel"],
         reason = "the exact-label contract reads the generated test target declarations; BUILD files are excluded from inferred source inputs.",
     ),
-    "//tests:test_kernel_shape_guards": struct(
-        data = ["//src/tessera:_dev/source_dependencies"],
-        reason = "it loads tools/bazel/evidence.py by path, and evidence.py imports tessera._dev.source_dependencies.",
-    ),
+    "//tests:test_bazel_build": struct(data = [_EVIDENCE_INPUT], reason = _EVIDENCE_REASON),
+    "//tests:test_graph_impact": struct(data = [_EVIDENCE_INPUT], reason = _EVIDENCE_REASON),
+    "//tests:test_kernel_shape_guards": struct(data = [_EVIDENCE_INPUT], reason = _EVIDENCE_REASON),
     "//tests:test_standalone_boundary": struct(
         data = ["//src/tessera:files"],
         reason = "scan() reads every module under src/tessera through the root its caller passes (default the repository root).",
