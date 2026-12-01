@@ -31,7 +31,7 @@ def main():
             if private or sgprs or vgprs:
                 raise ValueError(f"{name} uses {private} private bytes and spills {sgprs} SGPRs and {vgprs} VGPRs")
         variants = set()
-        print("arch,L,projections,tables,M_tiles,dump,LDS_bytes,VGPRs_used,next_free_VGPR,private_bytes,SGPR_spills,VGPR_spills", flush=True)
+        print("arch,L,projections,tables,M_tiles,dump,static_LDS_bytes,VGPRs_used,next_free_VGPR,private_bytes,SGPR_spills,VGPR_spills", flush=True)
         for match in re.finditer(r"\.amdhsa_kernel (\w*2a46kernelILi(\d+)ELi(\d+)ELi(\d+)ELi(\d+)ELb([01])\w*)\n"
                                  r"(.*?)\.end_amdhsa_kernel", text, re.S):
             name, window, projections, tables, mt, dump, metadata = match.groups()
@@ -39,8 +39,9 @@ def main():
                                    for field in ("group_segment_fixed_size", "next_free_vgpr", "private_segment_fixed_size")]
             vgprs = int(re.search(rf"\.set {re.escape(name)}\.num_vgpr, (\d+)", text)[1])
             body = text[text.rindex(name + ":", 0, match.start()):match.start()]
-            if lds != (int(tables) << int(window)) or (dump == "0" and opcode not in body):
-                raise ValueError(f"{name} has incorrect LDS or WMMA instruction")
+            reads_lds = re.search(r"\bds_(?:read|load)\w*\b", body)
+            if lds or not reads_lds or (dump == "0" and opcode not in body):
+                raise ValueError(f"{name} has incorrect LDS or WMMA instructions")
             variant = tuple(map(int, (window, projections, tables, mt, dump)))
             variants.add(variant)
             print(args.target, *variant, lds, vgprs, next_free, private, *spills[name], sep=",", flush=True)

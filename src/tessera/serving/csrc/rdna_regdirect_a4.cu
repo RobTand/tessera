@@ -2,6 +2,8 @@
 #include "rdna_wmma.cuh"
 #include "rdna_regdirect_a4.cuh"
 
+#include <unordered_map>
+
 #if !defined(__HIP_PLATFORM_AMD__) || (defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1201__))
 #error "RDNA register-direct needs AMD HIP on gfx1151 or gfx1201"
 #endif
@@ -162,7 +164,7 @@ template<int L, int P, int NT, int MT, bool Dump>
 __global__ __launch_bounds__(128) void kernel(Params launch, unsigned items) {
 #if defined(TESSERA_RDNA_GFX11) || defined(TESSERA_RDNA_GFX12)
     constexpr int size = 1 << L, bm = 16 * MT;
-    __shared__ __align__(16) uint8_t table[NT * size];
+    extern __shared__ __align__(16) uint8_t table[];
     int tid = threadIdx.x, lane = tid % 32, wave = tid / 32;
     unsigned tiles = (unsigned(launch.rows) + 63) / 64;
     unsigned item = blockIdx.x / tiles, tile = blockIdx.x % tiles;
@@ -336,19 +338,38 @@ inline const void* selected_kernel(int window, int p, int nt, int mt, bool dump)
 
 inline hipError_t device_shape(int device, int window, int nt, int rows, int routes, int experts,
                                int p, int groups, int bm, bool dump, LaunchShape& shape) {
-    int wgps;
-    hipError_t status = hipDeviceGetAttribute(&wgps, hipDeviceAttributeMultiprocessorCount, device);
-    if (status != hipSuccess) return status;
+    struct Device {
+        int wgps = 0, lds_per_cu = 0;
+        std::unordered_map<const void*, int> blocks;
+    };
+    static thread_local std::unordered_map<int, Device> devices;
+    auto& info = devices[device];
+    hipError_t status = hipSuccess;
+    if (!info.wgps) {
+        int wave;
+        status = hipDeviceGetAttribute(&wave, hipDeviceAttributeWarpSize, device);
+        if (status != hipSuccess) return status;
+        if (wave != 32) return hipErrorInvalidDevice;
+        status = hipDeviceGetAttribute(&info.lds_per_cu, hipDeviceAttributeMaxSharedMemoryPerBlock, device);
+        if (status != hipSuccess) return status;
+        status = hipDeviceGetAttribute(&info.wgps, hipDeviceAttributeMultiprocessorCount, device);
+        if (status != hipSuccess) return status;
+    }
     auto occupancy = [&](int mt) {
-        int blocks = 0;
-        if (status != hipSuccess) return blocks;
-        auto fn = selected_kernel(window, p, nt, mt, dump);
-        // The kernel declares the entire code table as static LDS.
-        status = hipOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, fn, 128, 0);
-        if (status == hipSuccess && blocks == 0) status = hipErrorInvalidConfiguration;
+        if (status != hipSuccess) return 0;
+        const void* fn = selected_kernel(window, p, nt, mt, dump);
+        int& blocks = info.blocks[fn];
+        if (!blocks) {
+            int alu_blocks;
+            // With no dynamic LDS, HIP reports this symbol's register and wave limit.
+            status = hipOccupancyMaxActiveBlocksPerMultiprocessor(&alu_blocks, fn, 128, 0);
+            if (status != hipSuccess) return 0;
+            blocks = blocks_per_wgp(alu_blocks, info.lds_per_cu, table_bytes(window, nt));
+            if (!blocks) status = hipErrorInvalidConfiguration;
+        }
         return blocks;
     };
-    shape = launch_shape(rows, routes, experts, p, groups, bm, dump, wgps, occupancy);
+    shape = launch_shape(rows, routes, experts, p, groups, bm, dump, info.wgps, occupancy);
     return status;
 }
 
@@ -358,7 +379,7 @@ inline hipError_t launch(Params p, int projections, int tables, bool dump, hipSt
     const void* fn = selected_kernel(p.window, projections, tables, shape.mt, dump);
     unsigned items = shape.tiles / ((p.rows - 1) / 64 + 1);
     void* args[] = {&p, &items};
-    auto status = hipLaunchKernel(fn, dim3(shape.blocks, shape.splits), dim3(128), args, 0, stream);
+    auto status = hipLaunchKernel(fn, dim3(shape.blocks, shape.splits), dim3(128), args, table_bytes(p.window, tables), stream);
     if (status != hipSuccess || shape.splits == 1) return status;
     auto blocks = (int64_t(p.routes) * p.rows + 127) / 128;
     dim3 grid(unsigned(blocks < INT32_MAX ? blocks : INT32_MAX));
@@ -415,9 +436,6 @@ void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at:
          int rows, int window, int top_k, float limit, float input_global, int routed_bm) {
     TORCH_CHECK(out.is_cuda() && out.is_contiguous(), "RDNA requires contiguous ROCm output");
     const c10::DeviceGuard guard(out.device());
-    int wave;
-    C10_HIP_CHECK(hipDeviceGetAttribute(&wave, hipDeviceAttributeWarpSize, out.device().index()));
-    TORCH_CHECK(wave == 32, "RDNA requires Wave32");
     require_planes(wire, out); require_planes(inputs, out); require_planes(routing, out);
     TORCH_CHECK(wire.size() == 9 && wire[1].dim() == 5 && wire[5].dim() == 3, "invalid W4A4 weights");
     const auto& seeds = wire[1];

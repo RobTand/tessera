@@ -10,6 +10,15 @@ struct LaunchShape {
     unsigned blocks;
 };
 
+constexpr unsigned table_bytes(int window, int table_count) {
+    return unsigned(table_count) << window;
+}
+
+constexpr int blocks_per_wgp(int alu_blocks, int lds_per_cu, unsigned bytes) {
+    const int lds_blocks = (2 * lds_per_cu) / bytes;
+    return alu_blocks < lds_blocks ? alu_blocks : lds_blocks;
+}
+
 template<class Occupancy>
 inline LaunchShape launch_shape(int rows, int routes, int experts, int p, int groups, int routed_bm,
                                 bool dump, int wgps, Occupancy active_blocks_per_wgp) {

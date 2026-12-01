@@ -11,7 +11,11 @@ int main() {
     // Supply hypothetical kernel occupancies for both WGP counts. Four
     // Wave32 waves per block and 64 waves per WGP permit at most 16 blocks.
     for (int wgps : {20, 32}) for (int L : {10, 12, 14}) {
-        const int resident = L == 14 ? 8 : 12;
+        using tessera::rdna::a4::blocks_per_wgp;
+        using tessera::rdna::a4::table_bytes;
+        const int resident = blocks_per_wgp(14, 65536, table_bytes(L, 1));
+        assert(resident == (L == 14 ? 8 : 14));
+        assert(blocks_per_wgp(14, 65536, table_bytes(L, 2)) == (L == 14 ? 4 : 14));
         auto occupancy = [=](int mt) { return mt == 4 ? 4 : resident; };
         auto s = launch_shape(4096, 64, 1, 1, 256, 0, false, wgps, occupancy);
         assert(s.mt == 2 && s.splits == (wgps * resident <= 256 ? 2 : 4));

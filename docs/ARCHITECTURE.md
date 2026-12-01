@@ -611,8 +611,11 @@ when the physical table changes. Dense down reuses weights for 16, 32 or
 64 activation rows. Gate/up and routed down use 16 or 32. Routed calls use
 the prefix for their tile height. Dense down uses 32 rows when the 64-row
 grid would leave capacity idle. With at least 32 K groups, dense calls can
-split K into two, four or eight slices. HIP reports how many blocks of the
-selected kernel fit on each WGP, including its register, wave and LDS limits.
+split K into two, four or eight slices. HIP reports the register and wave limit of the
+selected kernel with zero dynamic LDS. Each launch supplies exactly `Pt * 2**L`
+bytes of dynamic LDS for the tables. The block budget uses the smaller of
+the HIP limit and the number of blocks whose tables fit in one WGP's LDS.
+The launcher caches this count per device and kernel.
 A dense grid shorter than two resident waves launches one block per tile and slice.
 Batch size, L, Pt, WGP count and kernel occupancy determine the slice count.
 The reduction sums FP32 partials in slice order before the epilogue. Changes
