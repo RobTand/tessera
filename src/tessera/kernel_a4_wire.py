@@ -207,7 +207,7 @@ if _TL is not None:
             ascale = _TL.load(sa + token[:, None] * (cols // 16) + (k0 // 16 + g)[None, :], mask=live_m[:, None], other=0).to(_TL.float8e4nv, bitcast=True)
             acc = _TL.dot_scaled(av, ascale, "e2m1", w, sw, "e2m1", acc)
         ratio = _TL.load(epilogue + e)
-        _TL.store(out + (first + mi)[:, None] * rows + ni[None, :], acc * ratio, mask=live_m[:, None])
+        _TL.store(out + (mi.to(_TL.int64) + first)[:, None] * rows + ni[None, :], acc * ratio, mask=live_m[:, None])
 
 
 class PreparedA4Wire:
