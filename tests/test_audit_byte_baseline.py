@@ -458,7 +458,7 @@ def test_the_batch_matrix_joins_the_exporter_shape():
 @pytest.fixture(scope="module")
 def roundtrip_source():
     import torch
-    from test_export_moe_write import HIDDEN, MOE_INTER, STACK
+    from test_export_moe_write import HIDDEN, MOE_INTER, STACK, _cpu_trellis_memo
 
     # The TP2 cut needs two superblocks in the down projection.
     projections = ("gate_proj", "up_proj", "down_proj")
@@ -466,19 +466,7 @@ def roundtrip_source():
     tensors = {f"{STACK}.{e}.{p}.weight": torch.randn(
         (HIDDEN, MOE_INTER) if p == "down_proj" else (MOE_INTER, HIDDEN), generator=generator) * 0.02
         for e in range(2) for p in projections}
-    solve = tessera.encode._viterbi_window_cpu
-    solutions = {}
-
-    def solve_once(tuples, weights, table, window_bits, rate, cols, chunk):
-        inputs = tuple(None if t is None else (t.shape, t.stride(), t.numpy().tobytes())
-                       for t in (tuples, weights, table))
-        key = (inputs, window_bits, rate, cols, chunk)
-        if key not in solutions:
-            solutions[key] = solve(tuples, weights, table, window_bits, rate, cols, chunk)
-        states, sse = solutions[key]
-        return states.clone(), sse
-
-    return tensors, {f"{STACK}.0.{p}": 1088 for p in projections}, solve_once
+    return tensors, {f"{STACK}.0.{p}": 1088 for p in projections}, _cpu_trellis_memo()[2]
 
 
 # Routed storage ordering is a byte-proof matrix condition, not another encoder.
