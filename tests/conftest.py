@@ -165,8 +165,7 @@ def artifact():
 
 # --- what a torch-free interpreter can collect -----------------------------
 #
-# The `pure` CI job installs only the pinned no-torch gate requirements
-# (`tools/ci/gate_requirements.txt`), to prove structurally
+# The `pure` CI job installs pytest and nothing else, to prove structurally
 # that the byte layer needs no torch.  Most test modules DO need torch, and
 # they cannot be collected there.
 #
@@ -573,7 +572,7 @@ def pytest_testnodedown(node, error):
     name rather than reading it as agreement.
 
     The hook is xdist's, not pytest's: ``optionalhook`` is what lets this
-    conftest load where xdist is not loaded -- such as the Bazel test lane -- instead of
+    conftest load where xdist is absent -- the ``pure`` CI job -- instead of
     pluggy refusing the whole file at collection (tessera#290).  Without
     workers there is nothing for it to record, and ``agreed_source`` sees an
     empty worker set, exactly as a serial run always did.
