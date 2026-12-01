@@ -30,7 +30,7 @@ SCHEMA = 'tessera.bazel-gate.v1'
 DIAGNOSTICS = ('bazel-remote-grpc.log', 'execution_log.binpb.zst')
 DONE = 'COMPLETE_INVOCATION_STATUS'
 LOST = 'DISCONNECTED_INVOCATION_STATUS'
-GATE_FALLBACK_CONCURRENCY = full_shards.COUNT
+GATE_SHARD_CONCURRENCY = full_shards.COUNT
 
 
 class RemoteError(RuntimeError):
@@ -523,7 +523,7 @@ def execute(client, args):
             def submit(index):
                 return run(selected_shard=(index, plan['selected_plan']))
 
-            with ThreadPoolExecutor(max_workers=min(GATE_FALLBACK_CONCURRENCY, len(parts))) as workers:
+            with ThreadPoolExecutor(max_workers=min(GATE_SHARD_CONCURRENCY, len(parts))) as workers:
                 completed = list(workers.map(submit, range(len(parts))))
             runs.extend(record for _, record in completed)
             result = merge_selected_shards(plan, [part for part, _ in completed])
@@ -535,7 +535,7 @@ def execute(client, args):
         if args.mode == 'pr':
             if plan.get('selection') != 'fallback':
                 raise RemoteError('only gate fallback may submit parallel full shards')
-            with ThreadPoolExecutor(max_workers=GATE_FALLBACK_CONCURRENCY) as workers:
+            with ThreadPoolExecutor(max_workers=GATE_SHARD_CONCURRENCY) as workers:
                 completed = list(workers.map(run, coordinates))
         else:
             completed = [run(coordinate) for coordinate in coordinates]

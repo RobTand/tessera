@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Plan CPU shards for impacted PR selections and full runs.
 
-The disjoint union includes every eligible rule from `bazel query //...`,
-including non-test build targets. Each separate Run request retains the PR
-gate's 45-minute limit, without putting long label lists in Run actions.
+Full shards read committed target files that cover every eligible test and build rule.
+Selected shards receive their compressed assignments in the Run arguments.
 """
 import argparse
 import base64

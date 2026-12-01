@@ -96,7 +96,7 @@ It rounds each count up and uses the larger one, limited by six and the number o
 An individual test stays on one runner. The planner balances the tests by duration and assigns each impacted build rule once.
 Selected shards accept cached results. Full shards run uncached.
 
-Each PR controller permits up to six runs with `--jobs=16` each. Post-merge runs stay serial.
+Each PR controller permits up to six concurrent runs with `--jobs=16` each. Post-merge runs stay serial.
 Development runs keep their separate limit of one invocation per repository.
 Mergify's `max_parallel_checks: 1` permits one draft gate at a time.
 
