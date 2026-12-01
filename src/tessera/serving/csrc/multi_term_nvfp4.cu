@@ -158,7 +158,7 @@ __device__ uint32_t word(const uint8_t *p) {
 }
 
 constexpr int capacity(int terms) {
-    constexpr int rows[] = {TESSERA_CAPACITIES};
+    constexpr int rows[] = {ROUTES_T1, ROUTES_T2, ROUTES_T3, ROUTES_T4};
     return terms >= 1 && terms <= 4 ? rows[terms-1] : 0;
 }
 
