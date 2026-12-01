@@ -315,7 +315,7 @@ def merge_selected_shards(plan, parts):
         failed.extend(row['failed'])
         warnings.extend(row['budget_warnings'])
         inputs.extend(row['inputs'])
-        if row['bazel_exit'] and not (row['failed'] or row['inputs']):
+        if row['bazel_exit']:
             inputs.append(f"bazel impacted shard {index} exited {row['bazel_exit']}")
     verdict = 'fail' if failed or inputs or (plan['graph_impact'] or {}).get('exit') else 'pass'
     merged = dict(plan, failed=sorted(failed), inputs=inputs, budget_warnings=warnings, verdict=verdict)

@@ -255,7 +255,8 @@ def test_selected_runs_overlap_and_retain_each_outcome(selected_receipts, execut
     parts[1].update(failed=['//tests:b'], bazel_exit=3, verdict='fail', budget_warnings=[warning])
     merged = execute_selected()
     assert merged['verdict'] == 'fail' and merged['failed'] == ['//tests:b']
-    assert merged['budget_warnings'] == [warning] and merged['inputs'] == parts[0]['inputs']
+    assert merged['budget_warnings'] == [warning]
+    assert merged['inputs'] == parts[0]['inputs'] + ['bazel impacted shard 1 exited 3']
     assert [run['id'] for run in merged['invocations']] == ['plan', '0', '1']
     assert remote_gate.outputs(merged)['tests'] == 'failure'
     plan.update(inputs=['generated BUILD is stale'], verdict='fail')

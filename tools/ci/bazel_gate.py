@@ -457,10 +457,10 @@ def run_impacted(workspace, selected, build, metadata, log_name):
     seconds = time.monotonic() - started
     verdict, failed = verdict_of(selected, statuses)
     bazel_exit = getattr(workspace, 'last_test_exit', 0)
-    inputs = ['bazel test exited nonzero'] if bazel_exit else []
+    inputs = []
     if not workspace.build(build, CONFIGS['amd64'], metadata, log_name):
         inputs.append('bazel build of impacted targets failed: ' + ' '.join(build))
-    return {'verdict': 'fail' if inputs else verdict, 'failed': failed, 'bazel_exit': bazel_exit,
+    return {'verdict': 'fail' if bazel_exit or inputs else verdict, 'failed': failed, 'bazel_exit': bazel_exit,
             'inputs': inputs, 'budget_warnings': warnings}, seconds
 
 
@@ -492,6 +492,8 @@ def gate_pr(workspace, base, head, metadata):
         if plan:
             return dict(record, selected_plan=plan)
     result, seconds = run_impacted(workspace, decision['selected'], decision['build'], metadata, 'pr')
+    if result['bazel_exit']:
+        record['inputs'].append('bazel test exited nonzero')
     record['durations'].update(tests=round(seconds, 1), total=round(time.monotonic() - started, 1))
     return {**record, **result, 'inputs': record['inputs'] + result['inputs']}
 
