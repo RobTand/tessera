@@ -354,6 +354,38 @@ def test_the_exporter_resolves_an_installed_layout(tmp_path):
     assert "INSTALLED_LAYOUT_OK" in proc.stdout
 
 
+@pytest.mark.parametrize("vcs", [None, "hg"], ids=["directory", "mercurial"])
+def test_git_hash_refuses_an_install_without_a_tessera_git_commit(tmp_path, vcs):
+    fake = _write_fake_installation(tmp_path / "site-packages")
+    owner, = fake.glob("*.dist-info")
+    if vcs is None:
+        provenance = {"url": tmp_path.as_uri(), "dir_info": {}}
+        neighbor = fake / "neighbor-0.1.dist-info"
+        neighbor.mkdir()
+        (neighbor / "METADATA").write_text(
+            "Metadata-Version: 2.1\nName: neighbor\nVersion: 0.1\n")
+        (neighbor / "direct_url.json").write_text(json.dumps({
+            "url": "https://example.invalid/neighbor.git",
+            "vcs_info": {"vcs": "git", "commit_id": "a" * 40}}))
+    else:
+        provenance = {"url": "https://example.invalid/tessera",
+                      "vcs_info": {"vcs": vcs, "commit_id": FAKE_COMMIT}}
+    (owner / "direct_url.json").write_text(json.dumps(provenance))
+
+    env = dict(os.environ, PYTHONPATH=str(fake),
+               GIT_CEILING_DIRECTORIES=str(tmp_path.parent))
+    env.pop("TESSERA_GIT", None)
+    program = (
+        "import pytest\n"
+        "from tessera.serving_parts import git_hash\n"
+        "with pytest.raises(SystemExit, match='cannot stamp the Tessera commit'):\n"
+        "    git_hash()\n")
+    proc = subprocess.run(
+        [sys.executable, "-c", program],
+        cwd=tmp_path, env=env, capture_output=True, text=True, timeout=600)
+    assert proc.returncode == 0, proc
+
+
 def test_no_prismaquant_import_under_src():
     """#599: the package never imports the producer it serves (#687 item 4)."""
     offenders = []

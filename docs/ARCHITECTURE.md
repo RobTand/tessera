@@ -584,6 +584,42 @@ Its resource registry entry holds only streams, events and the tensor-free bindi
 they retire only with a serving default switch, after G3 v2, an end-to-end serve and Rob's approval.
 The module stays outside `tessera.serving` until serving selects it; the selecting call sites also declare its native library in `runtime_contract.json`.
 
+## Standalone RDNA register-direct W4A8
+
+`tessera.rdna_fragment_wire` repacks disk BODY codes for `TESSERA_E4M3_K1` at load time.
+It sorts original 16-column groups by rate within each expert. Rates range from 1 to 8 and window widths from 10 to 14.
+Each projection stores 32R dwords per 64×16 tile. Lane `u + 16h` stores row `16b + u` and column `8h + j` in field `8b + j`.
+Fields start at the low bit. Word q is at `32q + lane`.
+Each wave starts from 16 `int16` column states. Four waves use 128 seed bytes per tile, group and projection, including tails.
+
+`tessera.rdna_regdirect.resident_bytes` prices words, seeds, permutations, rate prefixes, expert offsets, physical tables and FP32 row scales.
+For E experts, P projections, G groups, N rows and T = ceil(N/64), it charges
+`128*T*P*(sum(R[e,g]) + E*G) + 4*E*(2*G+1) + 8*(E+1) + Et*Pt*2**L + 4*E*P*N` bytes.
+Sum rates across experts and groups. Et and Pt count physical tables along each axis.
+A layer can pass Et=0 when an earlier layer already counted its checkpoint-wide table.
+
+The kernel uses the Wave32 primitives and JIT loader in §5.3.2.
+`gfx1201` consumes E4M3FN directly. `gfx1151` widens both K halves to FP16.
+Verification on `gfx1151` is compile-only. This kernel has never run on `gfx1151` hardware.
+Each lane loads eight activation bytes from global memory. The K loop uses registers and has no workgroup barriers.
+LDS holds only the physical tables, `Pt * 2**L` bytes per workgroup. At L=14 one table occupies 16,384 bytes.
+In 64 KiB per CU (128 KiB per WGP) LDS mode, four single-table workgroups fit per CU and eight per WGP.
+Two tables halve these counts. These limits describe LDS capacity. A persistent block reloads LDS only when its physical table changes.
+
+Dense down uses 16, 32 or 64 activation rows per tile. Dense gate/up uses 16 or 32.
+Each wave decodes a weight fragment once for all the activation rows in its tile.
+Routed calls select a 16- or 32-row tile and the corresponding expert prefix.
+The kernel dispatches once per contiguous rate run. Only lanes whose window includes incoming state load the eight `int16` seeds.
+
+Dense calls with at most 32 rows, at least 32 K groups and fewer than 256 output tiles split K into two or four slices.
+Each slice writes FP32 partials for each projection. A second kernel sums slices in order before scales, SwiGLU and BF16 rounding.
+Routed calls use one slice. Dense output is deterministic for one shape, but `M <= 32`, `M > 32` and routed calls use different FP32 summation orders, so non-exact outputs can differ across batch sizes; the device tests compare both orders on exact dot products.
+
+`route` sorts routes. Gate/up writes sorted BF16 rows after SwiGLU. Down writes weighted BF16 rows in flat route order.
+`token_sum_shared` rounds the ordered route sum to BF16 before adding the shared expert. `dump` decodes each expert independently.
+The serving plugin has no entry for this kernel. Flux submits the CPU tests to BuildBuddy.
+The coordinator schedules the `gfx1201` device comparisons and the `gfx1151 --compile-only` check with `tests/csrc/check_rdna_regdirect.py`.
+
 ## Register-direct fragment wire (stage 1; not a serving path)
 
 The CPU fragment repack is available in `tessera.fragment_wire` for the register-direct routed build.
@@ -10336,13 +10372,12 @@ code path, never gfx1151 numerics or any performance number.
 `src/tessera/serving/csrc/rdna_wmma.cuh`, `rdna_quant.cuh`, `rdna_quant.cu` and
 `src/tessera/rdna_quant.py` provide standalone Wave32 RDNA3.5 (`gfx1151`) and
 RDNA4 (`gfx1201`) WMMA/LDS primitives and activation quantizers
-(`fp8_per_token_dynamic`, `e2m1_group16_ue4m3_static`). Because torch hipifies
-beside its input paths, `rdna_quant._load` stages hashed copies of those three
-files inside its guarded JIT build directory so read-only installed wheels stay
-unmodified, `src/tessera/serving/csrc/*.hip` remains empty, and warm-cache
-processes reuse the compiled `.so` without rebuilding on every start. The
-loader checks `refuse_build("tessera_rdna_quant")` and `SUPPORTED_RDNA_ARCHS`
-before touching JIT.
+(`fp8_per_token_dynamic`, `e2m1_group16_ue4m3_static`). The shared loader in
+`rdna_quant.py` checks the build policy and `SUPPORTED_RDNA_ARCHS` before JIT.
+It stages the source and headers under the build lock. Torch hipifies these copies
+and keeps its build files for warm-cache loads. The installed files stay read-only.
+The quantizer uses HIP device attributes and the current PyTorch HIP stream.
+Its binding needs no hipBLASLt headers.
 
 The standalone driver (`tests/csrc/test_rdna_primitives.hip`) verifies every
 BF16 bit pattern (all 65,536 values), codebook edge values, the 32-bit
