@@ -162,3 +162,25 @@ def test_a_relative_root_reads_the_same_graph(tessera, tmp_path, monkeypatch):
     edges = [tessera.graph.Graph(tessera.evidence.Evidence(root, files)).edges.get('tests/test_a.py')
              for root in (Path('repo'), repo)]
     assert edges == [{'tools/helper.py'}, {'tools/helper.py'}]
+
+
+def test_a_package_function_import_is_an_edge_of_its_callers_not_its_submodules(tessera, tmp_path):
+    """Importing a.b runs a's body, never a's functions: a plugin hook that
+    imports the stack inside a package's __init__ must not join every
+    submodule to it in one cycle. A module that holds the package needs it."""
+    sources = {
+        'tools/plug/__init__.py': 'def register():\n    from .stack import X\n',
+        'tools/plug/leaf.py': 'Y = 1\n',
+        'tools/plug/stack.py': 'from .leaf import Y\nX = Y\n',
+        'tests/test_leaf.py': 'from plug.leaf import Y\n',
+        'tests/test_hook.py': 'from plug import register\n',
+        'tests/test_child.py': 'from plug import leaf\n',
+    }
+    for path, text in {**sources, 'pyproject.toml': '[project]\nname = "x"\n'}.items():
+        (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / path).write_text(text)
+    built = tessera.graph.Graph(tessera.evidence.Evidence(tmp_path, sorted(sources) + ['pyproject.toml']))
+    assert 'tools/plug/stack.py' not in built.reach('tests/test_leaf.py')
+    assert 'tools/plug/stack.py' not in built.reach('tests/test_child.py')
+    assert 'tools/plug/stack.py' in built.reach('tests/test_hook.py')
+    assert max(map(len, tessera.graph.strongly_connected(built.evidence.modules, built.edges))) == 1

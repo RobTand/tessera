@@ -4562,7 +4562,10 @@ the publication it read, and a later reader can check which one that was.
 that a change reaches ([CPU gate documentation](ci_gate.md)). The inputs of
 each target come from `tools/bazel/evidence.py`, which reads imports, launches
 and path loads through the non-executing resolver
-`tessera._dev.source_dependencies`. A remote test action holds only its
+`tessera._dev.source_dependencies`. A package `__init__`'s function-level
+imports are inputs of the modules that import the package or one of its
+attributes, not of its submodules, so the vLLM hook `tessera.serving.register`
+does not join every serving submodule in one cycle. A remote test action holds only its
 declared inputs, so an input that the evidence misses fails the test; it does
 not pass it. The hosted-gate test selector `tools/impacted_tests.py`, its
 shard runner `tools/selected_population.py` and their tests are deleted; Git
