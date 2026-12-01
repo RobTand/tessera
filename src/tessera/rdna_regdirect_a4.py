@@ -67,15 +67,31 @@ def _wire(w):
 
 def route(expert_ids, routing_weights, experts):
     """Build the sorted route index and the prefix for each supported tile height."""
-    from .rdna_regdirect import route as sort_routes
+    from dataclasses import replace
+    import torch
+    from .routed_fused import _item_off, _routing_tables
 
     if _integer(experts, "experts") < 1 or expert_ids.ndim != 2 or expert_ids.size(1) < 1:
-        raise GrammarError("route requires positive experts and [tokens, top_k] expert IDs")
-    if ((expert_ids < 0) | (expert_ids >= experts)).any():
-        raise GrammarError("expert_ids must be in [0, experts)")
+        raise GrammarError("route requires positive experts and [tokens, top_k] expert_ids")
+    if expert_ids.dtype not in (torch.int32, torch.int64):
+        raise GrammarError("expert_ids must be int32 or int64")
     if not routing_weights.is_floating_point():
-        raise GrammarError("routing weights must be floating point")
-    return sort_routes(expert_ids, routing_weights, experts)
+        raise GrammarError("routing_weights must be floating point")
+    ids = expert_ids.masked_fill((expert_ids < 0) | (expert_ids >= experts), experts)
+    index = _routing_tables(ids, routing_weights, experts + 1, ids.device, ())
+    offsets = index.offsets[:-1]
+    counts = offsets.diff()
+    valid = offsets[-1] == index.routes
+    message = "expert_ids must be in [0, experts)"
+    if ids.is_cuda and torch.cuda.is_current_stream_capturing():
+        torch._assert_async(valid, message)
+        peak = (index.routes + experts - 1) // experts
+    else:
+        peak = int(torch.where(valid, counts.max(), -1).item())
+        if peak < 0:
+            raise GrammarError(message)
+    prefixes = {bm: _item_off(counts, bm) for bm in (16, 32, 64) if bm == 16 or peak > bm // 2}
+    return replace(index, offsets=offsets, prefixes=prefixes)
 
 
 def dump(wire):
@@ -109,7 +125,7 @@ def _forward(wire, a_codes, a_scales, projections, routing, input_global, limit)
         top, routes = routing.top_k, routing.routes
         if top < 1 or rows != (routing.tokens if p == 2 else routes):
             raise GrammarError("activation rows differ from route index")
-        bm = 32 if 32 in routing.prefixes else 16
+        bm = max(width for width in routing.prefixes if width <= (64 if p == 1 else 32))
         args = [routing.offsets, routing.flat_sorted, routing.superblocks(bm)]
         for a, size in zip(args, (e+1, routes, e+1)):
             _tensor(a, (size,), torch.int32, device, "route index")

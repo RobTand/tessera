@@ -7,7 +7,7 @@
 int main() {
     using tessera::rdna::a4::launch_shape;
     auto tail = launch_shape(4096, 128, 1, 1, 256, 0, false, 32, [](int) { return 14; });
-    assert(tail.mt == 2 && tail.splits == 2 && tail.blocks == 256);
+    assert(tail.mt == 4 && tail.splits == 4 && tail.blocks == 128);
     // Supply hypothetical kernel occupancies for both WGP counts. Four
     // Wave32 waves per block and 64 waves per WGP permit at most 16 blocks.
     for (int wgps : {20, 32}) for (int L : {10, 12, 14}) {
@@ -18,10 +18,10 @@ int main() {
         assert(blocks_per_wgp(14, 65536, table_bytes(L, 2)) == (L == 14 ? 4 : 14));
         auto occupancy = [=](int mt) { return mt == 4 ? 4 : resident; };
         auto s = launch_shape(4096, 64, 1, 1, 256, 0, false, wgps, occupancy);
-        assert(s.mt == 2 && s.splits == (wgps * resident <= 256 ? 2 : 4));
-        assert(s.blocks == 128);
+        assert(s.mt == 4 && s.splits == 2);
+        assert(s.blocks == 64);
         auto wide = launch_shape(4096, 128, 1, 1, 256, 0, false, wgps, occupancy);
-        assert(wide.mt == 2 && wide.splits == (wgps * resident <= 256 ? 1 : 2));
+        assert(wide.mt == 4 && wide.splits == 1);
     }
     for (int nt : {1, 2}) {
         int budget = 32 * 8 / nt;
@@ -30,20 +30,22 @@ int main() {
         };
         for (int m : {0, 1, 16, 17, 32, 33, 64, 65}) for (int p : {1, 2}) {
             auto s = plan(66, m, p);
-            assert(s.mt == (m <= 16 ? 1 : 2));
-            assert(s.splits == (m > 0 ? 8 : 1));
+            assert(s.mt == (m <= 16 ? 1 : (m <= 32 || p == 2 ? 2 : 4)));
+            assert(s.splits == (m > 0 ? 4 : 1));
             assert(s.blocks * s.splits <= unsigned(budget));
         }
-        for (int split : {1, 2, 4, 8}) assert(plan(64 * budget / split, 1, 1).splits == split);
-        assert(plan(66, 16, 1, 31).splits == 1);
+        for (int split : {1, 2, 4, 8}) assert(plan(64 * budget / split, 1, 1, 256).splits == split);
+        assert(plan(64, 8, 1, 128).splits == 16);
+        assert(plan(64, 8, 1, 127).splits == 8);
+        assert(plan(66, 16, 1, 15).splits == 1);
         assert(plan(64 * budget, 128, 1).mt == 4);
         for (int m : {64, 128}) {
             auto dense = plan(4096, m, 1);
             assert(dense.blocks * dense.splits >= unsigned(budget));
         }
-        for (int bm : {16, 32}) {
+        for (int bm : {16, 32, 64}) {
             auto s = plan(66, 257, 1, 35, bm);
-            assert(s.splits == 1 && s.mt * 16 == bm);
+            assert(s.splits == 4 && s.mt * 16 == bm);
         }
     }
 }
@@ -156,11 +158,11 @@ __global__ void reference_dots(const uint16_t* acts, const uint16_t* weights, co
 #endif
 }
 
-static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_only = false, bool global_table = false, float limit = 2.117f, int G = 8) {
-    constexpr int N = 70, T = (N + 63) / 64;
+static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_only = false, bool global_table = false, float limit = 2.117f, int G = 8, int N = 70) {
+    const int T = (N + 63) / 64;
     const int K = 16 * G;
     const int top = E == 1 ? 1 : 3, routes = M * top, size = 1 << L;
-    int bm = E == 1 ? 0 : (routes > 16 * E ? 32 : 16);
+    int bm = E == 1 ? 0 : (P == 1 && routes > 32 * E ? 64 : routes > 16 * E ? 32 : 16);
     LaunchShape shape;
     int device;
     check(hipGetDevice(&device));
@@ -255,13 +257,14 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
     for (auto& v : as) v = 0x30 + gen() % 16;
     for (auto& v : weights) v = (1 + gen() % 9) * .0931f;
     // Canaries surround the output. In particular M=0 must leave both intact.
-    std::vector<uint16_t> expected(routes * N + 2, 0xdead);
+    int guard = N % 4 == 0 ? 4 : 1;
+    std::vector<uint16_t> expected(routes * N + guard + 1, 0xdead);
     Buffer<uint16_t> out(expected);
     Buffer<float> globals(scales), rw(weights);
     Buffer<uint8_t> ax(x), axs(as), pl(scale_plane), sl(lut);
     Buffer<int> off(offsets), sort(sorted), pre(prefix);
     a.weight_global = globals.ptr; a.scale_plane = pl.ptr; a.scale_lut = sl.ptr; a.input_global = 1.75f; a.a_scale = axs.ptr; a.route_weight = E > 1 && P == 1 ? rw.ptr : nullptr;
-    a.x = ax.ptr; a.out = out.ptr + 1;
+    a.x = ax.ptr; a.out = out.ptr + guard;
     if (E > 1) { a.offsets = off.ptr; a.sorted = sort.ptr; a.prefix = pre.ptr; }
     Buffer<float> partials(std::vector<float>(shape.splits == 1 ? 0 : shape.splits * P * routes * N, NAN));
     a.partials = partials.ptr;
@@ -341,7 +344,7 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
                 float up = std::clamp(f32(bf16(v[1])), -a.limit, a.limit);
                 v[0] = (gate / (1.f + exps[bf16(v[0])])) * up;
             } else if (E > 1) v[0] *= weights[pos];
-            expected[1 + (P == 2 ? pos : flat) * N + n] = bf16(v[0]);
+            expected[guard + (P == 2 ? pos : flat) * N + n] = bf16(v[0]);
         }
     }
     equal("WMMA output and canaries", actual, expected);
@@ -381,6 +384,7 @@ int main() {
     exercise(14, 4, 2, 1, 1025, 0, false, false, INFINITY);
     for (int m : {1, 2, 4, 8, 16, 32, 64, 128})
         for (int p : {1, 2}) exercise(14, 1, p, 1, m, 0, false, true, INFINITY, 35);
+    for (int p : {1, 2}) exercise(14, 4, p, p, 65, p == 1, false, false, INFINITY, 64, 132);
     sums();
     std::printf("PASS %zu E2M1 nibbles and BF16 outputs\n", comparisons);
 }

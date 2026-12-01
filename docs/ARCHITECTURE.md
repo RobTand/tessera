@@ -603,21 +603,25 @@ K accumulation. Gate/up rounds both projections to BF16 before SwiGLU.
 Down applies the route weight before BF16 rounding. `token_sum_shared`
 rounds the ordered route sum to BF16 before the shared add.
 
-The K loop dispatches once per rate run and has no workgroup barrier.
-LDS holds only the physical code tables. At L=14 the LDS capacity is eight
-single-table or four two-table workgroups per 128 KiB WGP. The scale LUT
-stays in wave registers. A persistent block replaces its LDS contents only
-when the physical table changes. Dense down reuses weights for 16, 32 or
-64 activation rows. Gate/up and routed down use 16 or 32. Routed calls use
-the prefix for their tile height. Dense down uses 32 rows when the 64-row
-grid would leave capacity idle. With at least 32 K groups, dense calls can
-split K into two, four or eight slices. HIP reports the register and wave limit of the
-selected kernel with zero dynamic LDS. Each launch supplies exactly `Pt * 2**L`
-bytes of dynamic LDS for the tables. The block budget uses the smaller of
-the HIP limit and the number of blocks whose tables fit in one WGP's LDS.
-The launcher caches this count per device and kernel.
-A dense grid shorter than two resident waves launches one block per tile and slice.
-Batch size, L, Pt, WGP count and kernel occupancy determine the slice count.
+Each block loads its physical tables into dynamic LDS in aligned 16-byte copies.
+The scale LUT stays in wave registers.
+
+Dense and routed down use 16, 32 or 64 activation rows per tile. Gate/up uses
+16 or 32. Eager routing uses the largest expert count. Graph capture chooses
+a fixed width from the route and expert counts and keeps the prefix on device.
+Adjacent blocks share one route tile. Each block keeps its expert table across
+its assigned output tiles and skips empty groups of 16 activation rows.
+
+HIP reports the register and wave limit of the selected kernel with zero dynamic
+LDS. Each launch supplies exactly `Pt * 2**L` bytes of dynamic LDS. The block
+budget uses the smaller of the HIP limit and the number of tablesets that fit
+in a WGP. The launcher caches this limit per device and kernel.
+Split-K fills unused block capacity in powers of two, with at least eight K
+groups per slice. Dense calls with at most eight rows can use 16 slices.
+Other calls can use eight. Routed kernels read the live tile count from the
+device prefix. A single slice writes the output directly.
+Aligned four-column reductions sum four adjacent partials per lane. Both
+reduction widths apply the expert's rounded FP32 scale ratios before BF16 output.
 The reduction sums FP32 partials in slice order before the epilogue. Changes
 in batch size, routing or device can change that order. The same input can
 therefore round to different BF16 outputs on `gfx1151` and `gfx1201`.

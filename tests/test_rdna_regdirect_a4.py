@@ -357,3 +357,10 @@ def test_inference_fragment_checks_indices_once(rd, monkeypatch):
         wire.kperm[0, 0] = -1
         with pytest.raises(GrammarError, match="kperm"):
             rd._wire(wire)
+
+def test_skewed_expert_tile_widths(rd):
+    torch = pytest.importorskip("torch")
+    ids = torch.tensor([[2]] * 33 + [[3]], dtype=torch.int32)
+    index = rd.route(ids, torch.ones_like(ids, dtype=torch.float32), 16)
+    for width, live in ((16, 4), (32, 3), (64, 2)):
+        assert index.superblocks(width)[-1].item() == live

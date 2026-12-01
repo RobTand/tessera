@@ -5,7 +5,7 @@
 namespace tessera::rdna::a4 {
 
 struct LaunchShape {
-    int mt, splits;
+    int mt, splits, capacity;
     int64_t tiles;
     unsigned blocks;
 };
@@ -19,31 +19,46 @@ constexpr int blocks_per_wgp(int alu_blocks, int lds_per_cu, unsigned bytes) {
     return alu_blocks < lds_blocks ? alu_blocks : lds_blocks;
 }
 
+#ifdef __HIPCC__
+#define A4_HD __attribute__((host)) __attribute__((device))
+#else
+#define A4_HD
+#endif
+
+A4_HD constexpr int slice_count(int64_t tiles, int capacity, int limit) {
+    int splits = 1;
+    while (splits <= limit / 2 && tiles * splits < capacity) splits *= 2;
+    return splits;
+}
+
+struct TileRange { unsigned item, first, stride; };
+
+// Give every item one or more adjacent blocks, including the remainder.
+A4_HD constexpr TileRange tile_range(unsigned block, unsigned blocks, unsigned items) {
+    unsigned per = blocks / items, extra = blocks % items, wide = (per + 1) * extra;
+    bool first = block < wide;
+    unsigned stride = per + first, local = first ? block : block - wide;
+    return {(first ? 0 : extra) + local / stride, local % stride, stride};
+}
+#undef A4_HD
+
 template<class Occupancy>
 inline LaunchShape launch_shape(int rows, int routes, int experts, int p, int groups, int routed_bm,
                                 bool dump, int wgps, Occupancy active_blocks_per_wgp) {
     const int row_tiles = (rows - 1) / 64 + 1;
-    int mt = dump ? 1 : routed_bm ? routed_bm / 16 : routes <= 16 ? 1 : (p == 2 || routes <= 32 ? 2 : 4);
-    int capacity = wgps * active_blocks_per_wgp(mt == 4 ? 2 : mt);
-    if (mt == 4 && int64_t(row_tiles) * ((int64_t(routes) + 63) / 64) < capacity)
-        mt = 2;
-    else if (mt == 4)
-        capacity = wgps * active_blocks_per_wgp(mt);
+    const int mt = dump ? 1 : routed_bm ? routed_bm / 16 : routes <= 16 ? 1 : (p == 2 || routes <= 32 ? 2 : 4);
+    const int capacity = wgps * active_blocks_per_wgp(mt);
     const int bm = 16 * mt;
-    int64_t items = (int64_t(routes) + bm - 1) / bm;
-    if (routed_bm) {
-        const int64_t bound = int64_t(routes / bm) + experts;
-        items = bound < routes ? bound : routes;
-    }
-    const int64_t tiles = (dump ? experts : items) * row_tiles;
-    int splits = 1;
-    if (!dump && !routed_bm && routes > 0 && groups >= 32)
-        while (splits < 8 && tiles * splits < capacity) splits *= 2;
-    const int cap = capacity / splits > 0 ? capacity / splits : 1;
-    // A dense grid shorter than two resident waves gives each block one tile.
-    // Capping it here leaves some persistent blocks with a second full K loop.
-    const bool full_grid = tiles <= cap || (!dump && !routed_bm && tiles < 2LL * cap);
-    return {mt, splits, tiles, unsigned(full_grid ? tiles : cap)};
+    const int64_t minimum = (int64_t(routes) + bm - 1) / bm;
+    int active = routes < experts ? routes : experts;
+    int64_t items = dump ? experts : routed_bm ? active + (routes - active) / bm : minimum;
+    const int64_t tiles = items * row_tiles;
+    const int max_slices = !routed_bm && routes <= 8 ? 16 : 8;
+    const int limit = groups / 8 < max_slices ? groups / 8 : max_slices;
+    const int splits = dump || !routes ? 1 : slice_count(minimum * row_tiles, capacity, limit);
+    int64_t cap = routed_bm ? capacity : capacity / splits;
+    if (cap < items) cap = items;
+    return {mt, splits, capacity, tiles, unsigned(tiles < (routed_bm ? cap : 2 * cap) ? tiles : cap)};
 }
 
 }  // namespace tessera::rdna::a4
