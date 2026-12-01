@@ -4,6 +4,7 @@
 #ifdef __CUDACC__
 #include <cuda_runtime.h>
 #include <cuda/atomic>
+#include <type_traits>
 #include <cuda_bf16.h>
 #define DEVICE __device__ __forceinline__
 #else
@@ -107,7 +108,8 @@ struct History {
         }
     }
 
-    __device__ __forceinline__ void decode(int pg, const uint8_t* lut, uint8_t (&bytes)[2][8]) const {
+    template<class L>
+    DEVICE void decode(int pg, const L* lut, L (&bytes)[2][8]) const {
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
             int q = pg * 8 + j;
@@ -146,9 +148,11 @@ __device__ __forceinline__ void stage(T* dst, const T* src) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], %2;" :: "r"(s), "l"(src), "n"(8 * sizeof(T)) : "memory");
 }
 
+template<int Proj, bool Dump> using Lut = std::conditional_t<Dump, uint8_t, uint16_t>;
+
 template<int Proj, int RT, bool Half, bool Dump, int R>
 __device__ __forceinline__ void segment(const Params& p, Item item, int nt, int step, int stop,
-        int step_word, int tile_words, const uint8_t* lut, uint16_t* staging,
+        int step_word, int tile_words, const Lut<Proj,Dump>* lut, uint16_t* staging,
         const int (&xrow)[RT], float (&acc)[Proj][RT][4]) {
     constexpr int groups = 3 - Proj;
     using A = Act<Half>;
@@ -220,7 +224,7 @@ __device__ __forceinline__ void segment(const Params& p, Item item, int nt, int 
                 }
                 if constexpr (RT > 1 && Half) asm volatile("cp.async.commit_group;" ::: "memory");
             }
-            uint8_t bytes[2][8];
+            Lut<Proj,Dump> bytes[2][8];
             history.decode(pg, lut + proj * tab, bytes);
             if constexpr (Dump) {
                 #pragma unroll
@@ -242,7 +246,11 @@ __device__ __forceinline__ void segment(const Params& p, Item item, int nt, int 
                     for (int u = 0; u < 2; ++u) {
                         int j = 4 * s + 2 * u;
                         #pragma unroll
-                        for (int r = 0; r < 2; ++r) a[2*u+r] = pair16(bytes[r][j], bytes[r][j+1]);
+                        for (int r = 0; r < 2; ++r) {
+                            if constexpr (sizeof(*lut) == 2)
+                                a[2*u+r] = bytes[r][j] | (uint32_t(bytes[r][j+1]) << 16);
+                            else a[2*u+r] = pair16(bytes[r][j], bytes[r][j+1]);
+                        }
                     }
                     #pragma unroll
                     for (int m = 0; m < RT; ++m)
@@ -306,9 +314,18 @@ __global__ __launch_bounds__(threads) void project(Params p) {
     Item item;
     if constexpr (Dump) item = {item_id, 0, 0};
     else item = item_at<RT>(p, item_id);
-    auto src = reinterpret_cast<const uint4*>(p.tables + int64_t(item.expert) * Proj * tab);
-    for (int i = threadIdx.x; i < Proj * tab / 16; i += threads)
-        reinterpret_cast<uint4*>(smem)[i] = src[i];
+    using L = Lut<Proj,Dump>;
+    auto lut = reinterpret_cast<L*>(smem);
+    auto src = p.tables + int64_t(item.expert) * Proj * tab;
+    if constexpr (sizeof(L) == 2) {
+        for (int i = threadIdx.x; i < Proj * tab / 2; i += threads) {
+            auto v = reinterpret_cast<const uint16_t*>(src)[i];
+            reinterpret_cast<unsigned*>(lut)[i] = pair16(v, v >> 8);
+        }
+    } else {
+        for (int i = threadIdx.x; i < Proj * tab / 16; i += threads)
+            reinterpret_cast<uint4*>(lut)[i] = reinterpret_cast<const uint4*>(src)[i];
+    }
     __syncthreads();
     int lane = threadIdx.x % 32, g = lane / 4;
     int xrow[RT] = {};
@@ -326,13 +343,13 @@ __global__ __launch_bounds__(threads) void project(Params p) {
     int first = int(int64_t(p.ks) * blockIdx.y / p.splits);
     int end = int(int64_t(p.ks) * (blockIdx.y + 1) / p.splits);
     int tile_words = (ksa * ra + (p.ks - ksa) * rb) * threads;
-    auto staging = reinterpret_cast<uint16_t*>(smem + Proj * tab);
+    auto staging = reinterpret_cast<uint16_t*>(lut + Proj * tab);
     float acc[Proj][RT][4] = {};
     for (int start = first; start < end;) {
         int rate = start < ksa ? ra : rb, stop = start < ksa ? min(ksa, end) : end;
         int word = min(start, ksa) * ra + max(0, start - ksa) * rb;
         #define RATE(R) case R: segment<Proj,RT,Half,Dump,R>(p, item, nt, start, stop, word, tile_words, \
-                                        smem, staging, xrow, acc); break
+                                        lut, staging, xrow, acc); break
         switch (rate) { RATE(3); RATE(4); default: asm volatile("trap;"); }
         #undef RATE
         start = stop;
@@ -381,7 +398,7 @@ __global__ __launch_bounds__(threads) void project(Params p) {
 
 template<int Proj, int RT, bool Half, bool Dump = false>
 cudaError_t launch(const Params& p, cudaStream_t stream, int* capacity = nullptr) {
-    constexpr int smem = Proj * tab + (RT == 1 ? 0 : 32 * RT * 8 * sizeof(uint16_t));
+    constexpr int smem = sizeof(Lut<Proj,Dump>) * Proj * tab + (RT == 1 ? 0 : 32 * RT * 8 * sizeof(uint16_t));
     if constexpr (smem > 48 * 1024) {
         auto err = cudaFuncSetAttribute(project<Proj,RT,Half,Dump>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
         if (err != cudaSuccess) return err;
