@@ -10337,6 +10337,16 @@ and keeps its build files for warm-cache loads. The installed files stay read-on
 The quantizer uses HIP device attributes and the current PyTorch HIP stream.
 Its binding needs no hipBLASLt headers.
 
+The FP8 quantizer reads eight aligned inputs per lane and writes eight code bytes.
+It keeps up to 8,192 inputs per row in registers. Longer rows make two passes.
+Offset rows and partial vectors use scalar accesses. Four adjacent lanes quantize each E2M1 group.
+A full wave reads 256 consecutive input bytes and writes 64 packed bytes.
+
+`tests/csrc/check_rdna_wmma_arith.py` hashes the HIP code object and checks its instructions, registers and spills.
+On `gfx1201` it loads that object to measure FP8 subnormals, NaNs, folded FP16 products, rounding, alignment and K-group cancellation.
+The JSON receipt retains the observed cancellation mask for each instruction and exponent. A `gfx1151` receipt contains compile evidence only.
+`experiments/bench_rdna_suite.py` measures HIP event times and integrates board power over counted calls under a GPU allocator limit.
+
 The standalone driver (`tests/csrc/test_rdna_primitives.hip`) verifies every
 BF16 bit pattern (all 65,536 values), codebook edge values, the 32-bit
 bank-free LDS panel layout (contiguous 64- or 128-bit row reads require a

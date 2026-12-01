@@ -103,6 +103,16 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "csrc/check_rdna_wmma_arith",
+    srcs = [
+        "csrc/check_rdna_wmma_arith.py",
+    ],
+    data = [
+        "csrc/test_rdna_wmma_arith.hip",
+    ],
+)
+
+ts_py_library(
     name = "data/legacy/generate_legacy_blobs",
     srcs = [
         "data/legacy/generate_legacy_blobs.py",
@@ -16079,6 +16089,11 @@ ts_py_library(
     srcs = [
         "test_rdna_wmma_arith.py",
     ],
+    deps = [
+        "//experiments:bench_rdna_suite",
+        "//src/tessera:__init___cycle",
+        ":csrc/check_rdna_wmma_arith",
+    ],
 )
 
 ts_py_test(
@@ -16943,6 +16958,7 @@ ts_py_library(
         "//experiments:bench_kernel_window_gemv.py",
         "//experiments:bench_native_moe_operator.py",
         "//experiments:bench_native_operator.py",
+        "//experiments:bench_rdna_suite.py",
         "//experiments:bench_routed_load.py",
         "//experiments:bf16_export_qwen.sh",
         "//experiments:bf16_l_sigma_sweep.py",
@@ -19904,6 +19920,7 @@ ts_py_library(
         "//experiments:bench_kernel_window_gemv.py",
         "//experiments:bench_native_moe_operator.py",
         "//experiments:bench_native_operator.py",
+        "//experiments:bench_rdna_suite.py",
         "//experiments:bench_routed_load.py",
         "//experiments:bf16_export_qwen.sh",
         "//experiments:bf16_l_sigma_sweep.py",
@@ -20532,6 +20549,7 @@ ts_py_library(
         "//experiments:bench_kernel_window_gemv.py",
         "//experiments:bench_native_moe_operator.py",
         "//experiments:bench_native_operator.py",
+        "//experiments:bench_rdna_suite.py",
         "//experiments:bench_routed_load.py",
         "//experiments:bf16_export_qwen.sh",
         "//experiments:bf16_l_sigma_sweep.py",
@@ -25403,6 +25421,7 @@ ts_py_library(
         "//experiments:bench_kernel_window_gemv.py",
         "//experiments:bench_native_moe_operator.py",
         "//experiments:bench_native_operator.py",
+        "//experiments:bench_rdna_suite.py",
         "//experiments:bench_routed_load.py",
         "//experiments:bf16_export_qwen.sh",
         "//experiments:bf16_l_sigma_sweep.py",
@@ -26161,6 +26180,7 @@ ts_py_library(
         "//experiments:bench_kernel_window_gemv.py",
         "//experiments:bench_native_moe_operator.py",
         "//experiments:bench_native_operator.py",
+        "//experiments:bench_rdna_suite.py",
         "//experiments:bench_routed_load.py",
         "//experiments:bf16_export_qwen.sh",
         "//experiments:bf16_l_sigma_sweep.py",

@@ -2,8 +2,10 @@
 import copy
 import itertools
 import json
+import math
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
 
@@ -41,7 +43,7 @@ def control(arch, live):
                                                 for p in (-10, -14, -18)})
         if "fp8_fp8" in probes:
             probes["fp8_fp8"].update(subnormal_pairs_exact=196, subnormal_controls_exact=56,
-                                 negative_zero_exact=508, nan_f32_bits=[0x7fc00001] * 8)
+                                     negative_zero_exact=508, nan_f32_bits=[0x7fc00001] * 8)
         probes["folded_f16"] = dict(unsigned_conversion_exact=2032, signed_conversion_exact=4064,
                                     unsigned_wmma_exact=2032, signed_wmma_exact=4064, nan_cases=32)
     return receipt
@@ -86,6 +88,68 @@ def test_receipt_scope_and_mutations():
             validate(compiled, arch=arch, mode="live")
     with pytest.raises(ValueError):
         validate(control("gfx1151", True), arch="gfx1151", mode="live")
+
+
+def test_binary_cases_and_scores_against_cpu_model():
+    from csrc.check_rdna_wmma_arith import cases, summarize, validate
+    from tessera.alphabet import E2M1_VALUES
+    from tessera.fp8 import e4m3fn_decode
+
+    e4 = [math.nan if b & 127 == 127 else math.copysign(float(abs(e4m3fn_decode(b))), -1 if b & 128 else 1)
+          for b in range(256)]
+    live = control("gfx1201", True)
+    for kind in live["probes"]:
+        rows = list(cases(kind))
+        raw = bytearray()
+        width = 8 if kind == "fp8_fp8" else 4
+        if kind == "fp8_fp8":
+            decode = e4.__getitem__
+        elif kind == "bf16":
+            decode = lambda v: struct.unpack("<f", struct.pack("<I", v << 16))[0]
+        else:
+            decode = lambda v: struct.unpack("<e", struct.pack("<H", v))[0]
+        for _, _, data in rows:
+            *words, c = struct.unpack("<32Hf", data)
+            folded = 0
+            if kind == "folded_f16":
+                value = E2M1_VALUES[words[0]] * e4[words[16]]
+                folded = int.from_bytes(struct.pack("<e", value), "little")
+                c += value
+            else:
+                products = [decode(a) * decode(b) for a, b in zip(words[:16], words[16:])]
+                for start in range(0, 16, width):
+                    terms = [c, *products[start:start+width]]
+                    if any(map(math.isnan, terms)):
+                        c = math.nan
+                        break
+                    peak = max(map(abs, terms))
+                    quantum = 2.**(math.frexp(peak)[1] - 25)
+                    c = sum(math.trunc(t / quantum) * quantum for t in terms)
+                    c = struct.unpack("<f", struct.pack("<f", c))[0]
+            raw.extend(struct.pack("<fI", c, folded))
+        live["probes"][kind] = summarize(kind, rows, raw)
+    validate(live, arch="gfx1201", mode="live")
+    with pytest.raises(ValueError, match="output bytes"):
+        summarize(kind, rows, raw[:-1])
+
+
+def test_benchmark_integrates_completed_work_and_enforces_peak():
+    from experiments.bench_rdna_suite import memory, power_window
+    from types import SimpleNamespace
+
+    clock = [0.]
+    calls = []
+
+    def sync():
+        clock[0] += .25
+
+    window = power_window(lambda: calls.append(1), sync, lambda: 80 + 10*clock[0], 2., lambda: clock[0])
+    assert window == dict(seconds=2., calls=len(calls), samples=9, joules=180., mean_watts=90.)
+    assert len(calls) == 8 * 64
+    api = SimpleNamespace(cuda=SimpleNamespace(memory_allocated=lambda: 32, max_memory_allocated=lambda: 61))
+    assert memory(api, 61) == 61
+    with pytest.raises(MemoryError, match="peak=61"):
+        memory(api, 60)
 
 
 @pytest.mark.parametrize("args,reason", [

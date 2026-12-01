@@ -199,10 +199,12 @@ def inspect(arch, notes, disassembly):
     memory_ops = {"load128": r"load_(?:b128|dwordx4)", "load64": r"load_(?:b64|dwordx2)",
                   "store64": r"store_(?:b64|dwordx2)", "store16": r"store_(?:b16|short)"}
     bodies = dict(re.findall(r"(?ms)^[0-9a-f]+ <([^>]+)>:\n(.*?)(?=^[0-9a-f]+ <|\Z)", disassembly))
+    require(re.search(r"amdhsa.target:\s+[\'\"]?amdgcn-amd-amdhsa--" + arch + r"\b", notes), "ELF target " + arch)
     result = {}
     for entry in re.split(r"(?m)^  - ", notes.partition("amdhsa.kernels:")[2])[1:]:
         metadata = dict(re.findall(r"(?m)^    \.(\w+):\s+(\S+)", entry))
         symbol = metadata["name"]
+        require(metadata.get("wavefront_size") == "32", symbol + " wave size")
         name = symbol
         if "rdna_fp8_per_token_dynamic_kernel" in name or "rdna_e2m1_group16_ue4m3_static_kernel" in name:
             dtype = "bf16" if "bfloat16" in name.lower() else "f16"
@@ -245,11 +247,12 @@ def main():
               "-I" + str(here.parents[1] / "src/tessera/serving/csrc"), str(here / "test_rdna_wmma_arith.hip")]
     with TemporaryDirectory() as tmp:
         obj, exe = (Path(tmp) / f for f in ("arithmetic.hsaco", "run"))
-        subprocess.run([*common, "--genco", "-o", obj], check=True)
+        subprocess.run([*common, "--genco", "--no-gpu-bundle-output", "-o", obj], check=True)
         notes = subprocess.check_output([llvm("llvm-readobj"), "--notes", obj], text=True)
         isa = subprocess.check_output([llvm("llvm-objdump"), "-d", f"--mcpu={args.arch}", obj], text=True)
+        version = subprocess.check_output([hipcc, "--version"], text=True).splitlines()
         receipt = dict(schema=SCHEMA, arch=args.arch, mode="compile-only",
-                       compiler=subprocess.check_output([hipcc, "--version"], text=True).strip(),
+                       compiler="\n".join(line for line in version if "version" in line.lower()),
                        code_object_sha256=sha256(obj.read_bytes()).hexdigest(), kernels=inspect(args.arch, notes, isa))
         validate(receipt, arch=args.arch, mode="compile-only")
         if not args.compile_only:
