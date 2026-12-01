@@ -6,19 +6,15 @@ PrismaQuant (tools/ci/graph_impact.sha256 records the copy). This adapter
 owns what the core leaves to each repository: discovering the graph, git, and
 Tessera's own rules.
 
-- **The graph,** until Tessera's BUILD files are on master: the evidence
-  Bazel's BUILD generator reads (tools/bazel/evidence.py, tools/bazel/
-  graph.py). A test's reach is the source files in its Bazel closure: its
-  imports, transitively, tests/conftest.py's, the programs it launches and
-  the files it reads. Afterwards, bazel-diff's deps.json replaces it (#1589).
-- **Packages:** every test file is in the `tests` Bazel package.
-- **conftest_source,** an edge group the core ratchets: a new source module
-  in conftest's reach puts it under every test.
+Each test's closure comes from the BUILD generator's dependency evidence.
+It includes transitive imports, conftest, launched programs and data files.
+Every test belongs to the `tests` Bazel package. The check tracks conftest's
+source imports because every test depends on them.
 
     tools/ci/graph_impact_tessera.py                    figures for the working tree
     tools/ci/graph_impact_tessera.py check [--base SHA] base -> head; exit 1 on a failure
     tools/ci/graph_impact_tessera.py --write-baseline   record gains (refuses losses)
-    tools/ci/graph_impact_tessera.py --replay N         what the last N merges select
+    tools/ci/graph_impact_tessera.py --replay N         estimate test selection for the last N merges
 
 An exception goes in tests/fixtures/graph_impact_allowlist.json under the
 core's exact diagnostic key, with its reason.
@@ -30,6 +26,7 @@ import importlib.util
 import io
 import json
 import math
+import os
 from pathlib import Path
 import statistics
 import subprocess
@@ -41,8 +38,10 @@ ROOT = Path(__file__).resolve().parents[2]
 BASELINE = 'tests/fixtures/graph_impact_baseline.json'
 ALLOWLIST = 'tests/fixtures/graph_impact_allowlist.json'
 TEST_PACKAGE = 'tests'
-sys.path.insert(0, str(ROOT / 'tools/bazel'))
+# Name the policy file so the BUILD generator includes it in the runfiles.
+sys.path.insert(0, str((ROOT / 'tools/bazel/gate_fallback.py').parent))
 import evidence  # noqa: E402
+from gate_fallback import fallback_files  # noqa: E402
 import graph  # noqa: E402
 
 
@@ -82,7 +81,7 @@ def measure_tree(root: Path, files=None) -> dict:
 
 
 def _git(root, *args):
-    return subprocess.run(['git', *args], cwd=root, capture_output=True, text=True, check=True).stdout
+    return os.fsdecode(subprocess.run(['git', *args], cwd=root, capture_output=True, check=True).stdout)
 
 
 def merge_base(root, explicit=None):
@@ -166,16 +165,20 @@ def check(root, base_commit, head=None, *, write_baseline=False):
 
 
 def replay(root, live, count):
-    """The fraction of the gate each of the last `count` merges selects, on today's graph."""
+    """Estimate selection from the gate's fallback paths and today's test closures.
+
+    A BUILD-only or .bzl-only change can have no owners here. The gate also
+    checks rule hashes and can fall back when no build rule changed.
+    """
     merges = _git(root, 'log', '--first-parent', '--merges', '--format=%H', '-n', str(count), 'HEAD').split()
     population = live['test_count']
     rows = []
     for sha in merges:
-        changed = _git(root, 'diff', '--name-only', '--no-renames', f'{sha}^1', sha).split()
-        if any(graph.is_global(path) for path in changed):
+        changed = _git(root, 'diff', '--name-only', '--no-renames', '-z', f'{sha}^1', sha).split('\0')[:-1]
+        if fallback_files(changed):
             selected, why = population, 'global'
         else:
-            selected = len(set().union(set(), *(set(live['selectors'].get(path, ())) for path in changed)))
+            selected = len({test for path in changed for test in live['selectors'].get(path, ())})
             why = 'graph'
         rows.append({'merge': sha, 'selected': selected, 'fraction': selected / population, 'why': why})
     fractions = sorted(row['fraction'] for row in rows)
