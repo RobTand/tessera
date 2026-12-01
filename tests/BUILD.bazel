@@ -15944,6 +15944,11 @@ ts_py_test(
     name = "test_rdna_quant_contract",
     path = "tests/test_rdna_quant_contract.py",
     library = ":test_rdna_quant_contract_lib",
+    data = [
+        "//src/tessera:serving/csrc/rdna_quant.cu",
+        "//src/tessera:serving/csrc/rdna_quant.cuh",
+        "//src/tessera:serving/csrc/rdna_wmma.cuh",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -15955,6 +15960,11 @@ ts_py_test(
     name = "test_rdna_quant_contract.bytes",
     path = "tests/test_rdna_quant_contract.py",
     library = ":test_rdna_quant_contract_lib",
+    data = [
+        "//src/tessera:serving/csrc/rdna_quant.cu",
+        "//src/tessera:serving/csrc/rdna_quant.cuh",
+        "//src/tessera:serving/csrc/rdna_wmma.cuh",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
