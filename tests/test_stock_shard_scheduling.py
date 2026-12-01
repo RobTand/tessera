@@ -112,6 +112,16 @@ def test_stock_export_keeps_identity_mapper_targets(tmp_path, monkeypatch):
     assert set(_stock_tensors(out)) == {Q, Q + "_scale"}
 
 
+def test_stock_export_requires_source_architectures(tmp_path, monkeypatch):
+    src, out = tmp_path / "src", tmp_path / "out"
+    _write(src, {"model.safetensors": [Q]}, _tensors())
+    (src / "config.json").write_text("{}")
+    monkeypatch.setattr("sys.argv", ["export_stock_compressed.py", str(src), str(out), "--device", "cpu", "--fp8-rtn"])
+    with pytest.raises(ValueError, match="architectures"):
+        stock.main()
+    assert not out.exists()
+
+
 def test_siblings_straddling_source_shards_export_the_single_shard_bytes(tmp_path, monkeypatch):
     """The #212 repro: q in part-1, k/v in part-2.  The export used to refuse
     at the first shard boundary ('fused group ... is incomplete on this

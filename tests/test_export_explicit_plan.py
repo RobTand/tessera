@@ -110,6 +110,15 @@ def test_stock_twin_refuses_mapped_dense_mlp_before_planning(tmp_path, monkeypat
     assert not twin.exists() and not (tmp_path / "out").exists()
 
 
+def test_allow_unrouted_cannot_write_an_uncensused_stock_twin(tmp_path, monkeypatch):
+    name = BODY + "0.mlp.down_proj.weight"
+    twin = tmp_path / "twin"
+    with pytest.raises(ValueError, match="UnknownMappedModel"):
+        _run(tmp_path, monkeypatch, {name: _tensor(32, 32, 0)}, {name: {"grid": "E4M3", "q256": 1024}},
+             "--stock-twin", str(twin), "--allow-unrouted", architecture="UnknownMappedModel")
+    assert not twin.exists() and not (tmp_path / "out").exists()
+
+
 def _rewrite_plan_at_first_encode(monkeypatch, plan_path: Path, replacement):
     """Model an independent planner replacing its output mid-export.
 
