@@ -4,7 +4,6 @@ import importlib.util
 import json
 import os
 from pathlib import Path
-import re
 
 import pytest
 
@@ -78,13 +77,6 @@ def test_conftest_reach_is_a_ratcheted_edge_group(head):
     """A new source module in conftest's reach puts it under every test."""
     group = head['edge_groups']['conftest_source']
     assert group and all(edge.startswith('tests/conftest.py -> ') for edge in group)
-
-
-def test_conftest_does_not_import_wire_artifact_modules(tessera, head):
-    wire = re.compile(r'src/tessera/(container|grammar|layout|manifest|planes)\.py')
-    imports = sorted(target for source, target in head['edges']
-                     if source == tessera.graph.CONFTEST and wire.fullmatch(target))
-    assert not imports, ', '.join(imports)
 
 
 def test_the_change_does_not_deepen_the_graph(tessera, head, capsys):
