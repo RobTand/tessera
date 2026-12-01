@@ -63,6 +63,8 @@ def main():
                 raise ValueError(f"{name} uses {lds} LDS bytes, expected {nbytes}")
             if dump == "0" and opcode not in body:
                 raise ValueError(f"{name} lacks {opcode}")
+            if args.arch == "gfx1151" and dump == "0" and not re.search(r"ds_(?:load|read)_u16(?:_d16(?:_hi)?)?\b", body):
+                raise ValueError(f"{name} lacks a halfword LDS lookup")
             if not re.search(r"ds_(?:store|write)_b128\b|global_load_lds_b128\b", body):
                 raise ValueError(f"{name} lacks a 16-byte LDS table copy")
             variant = tuple(map(int, (window, projections, tables, mt, dump)))

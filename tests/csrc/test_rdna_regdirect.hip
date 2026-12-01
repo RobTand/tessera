@@ -96,7 +96,8 @@ template<class T> void equal(const char* name, const std::vector<T>& actual, con
     for (size_t i = 0; i < want.size(); ++i) {
         if (actual.at(i) != want[i] && !(bounds && (*bounds)[i].lo < (*bounds)[i].hi &&
                 f32(actual[i]) >= (*bounds)[i].lo && f32(actual[i]) <= (*bounds)[i].hi)) {
-            std::fprintf(stderr, "%s[%zu] got %#x expected %#x\n", name, i, unsigned(actual[i]), unsigned(want[i]));
+            std::fprintf(stderr, "%s[%zu] got %#llx expected %#llx\n", name, i,
+                         static_cast<unsigned long long>(actual[i]), static_cast<unsigned long long>(want[i]));
             std::exit(1);
         }
         ++comparisons;
@@ -285,7 +286,28 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
         equal("WMMA output and canaries", result, expected, gfx1151 ? &bounds : nullptr);
 }
 
+__global__ void expand_bytes(const uint32_t* bytes, uint64_t* result) {
+#if defined(TESSERA_RDNA_GFX11)
+    result[threadIdx.x] = expand4(bytes[threadIdx.x]);
+#endif
+}
+
 static void fp8_products() {
+    if (gfx1151) {
+        std::vector<uint32_t> bytes(256);
+        std::vector<uint64_t> halves(256);
+        for (int i = 0; i < 256; ++i) for (int j = 0; j < 4; ++j) {
+            uint8_t b = (2 * j + 1) * i + 83 * j;
+            uint16_t h = (b & 127) == 127 ? 0x7e00 | ((b & 128) << 8) : __builtin_bit_cast(uint16_t, _Float16(fp8(b)));
+            bytes[i] |= uint32_t(b) << (8 * j);
+            halves[i] |= uint64_t(h) << (16 * j);
+        }
+        Buffer<uint32_t> src(bytes);
+        Buffer<uint64_t> dst(std::vector<uint64_t>(256, 0));
+        hipLaunchKernelGGL(expand_bytes, dim3(1), dim3(256), 0, nullptr, src.ptr, dst.ptr);
+        check(hipGetLastError());
+        equal("packed FP8 to FP16 bits", dst.read(), halves);
+    }
     // One K term isolates every pair of OCP bytes, including both NaNs and signed zeros.
     std::vector<uint8_t> table(1024), x(256 * 16, 0);
     std::vector<int32_t> words(4 * 8 * 32);

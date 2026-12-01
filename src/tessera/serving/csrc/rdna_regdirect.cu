@@ -50,6 +50,29 @@ __device__ __forceinline__ uint16_t output(const Params& p, float gate, float up
 }
 
 #if defined(TESSERA_RDNA_GFX11) || defined(TESSERA_RDNA_GFX12)
+// Compute four FP16 high bytes together. Only E4M3FN subnormals and NaNs need different exponent bits.
+__device__ __forceinline__ uint64_t expand4(uint32_t raw) {
+    constexpr uint32_t sign = 0x80808080;
+    uint32_t mag = raw & ~sign;
+    uint32_t normal = (mag + 0x78787878) & sign, nan = (mag + 0x01010101) & sign;
+    uint32_t sub = __builtin_amdgcn_perm(0x23222120, 0x1e1c1800, mag & 0x07070707);
+    uint32_t hi = ((mag & 0x7e7e7e7e) >> 1) + 0x20202020;
+    hi ^= (nan >> 7) * 0x21;  // Change 0x5f to the quiet NaN high byte.
+    uint32_t mask = (normal >> 7) * 255;
+    hi = (hi & mask) | (sub & ~mask) | (raw & sign);
+    uint32_t lo = (raw << 7) & (normal ^ nan);
+    return uint32_t(__builtin_amdgcn_perm(hi, lo, 0x05010400)) |
+           (uint64_t(__builtin_amdgcn_perm(hi, lo, 0x07030602)) << 32);
+}
+
+__device__ __forceinline__ auto expand16(Vec<uint8_t, 16> bytes) {
+    auto raw = __builtin_bit_cast(Vec<uint32_t, 4>, bytes);
+    Vec<uint64_t, 4> halves;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) halves[i] = expand4(raw[i]);
+    return halves;
+}
+
 #if defined(TESSERA_RDNA_GFX11)
 using TableEntry = uint16_t;
 using Activation = Vec<uint8_t, 16>;
@@ -66,10 +89,10 @@ __device__ __forceinline__ Operand weight_operand(Vec<uint32_t, 4> local, int la
 }
 template<bool UseLut>
 __device__ __forceinline__ Operand activation_operand(Activation bytes, const TableEntry* lut) {
+    if constexpr (!UseLut) return __builtin_bit_cast(Fp16Fragment, expand16(bytes));
     Vec<uint16_t, 16> halves;
     #pragma unroll
-    for (int i = 0; i < 16; ++i)
-        halves[i] = UseLut ? lut[bytes[i]] : e4m3fn_to_fp16_bits(bytes[i]);
+    for (int i = 0; i < 16; ++i) halves[i] = lut[bytes[i]];
     return __builtin_bit_cast(Fp16Fragment, halves);
 }
 #define RDNA_WMMA wmma_f32_fp16
@@ -204,13 +227,8 @@ __global__ __launch_bounds__(128) void kernel(Params p, unsigned items) {
         } else {
             Vec<uint8_t, 16> bytes;
             __builtin_memcpy(&bytes, __builtin_assume_aligned(src + i, 16), 16);
-            #pragma unroll
-            for (int half = 0; half < 2; ++half) {
-                Vec<uint16_t, 8> entries;
-                #pragma unroll
-                for (int j = 0; j < 8; ++j) entries[j] = e4m3fn_to_fp16_bits(bytes[half * 8 + j]);
-                __builtin_memcpy(__builtin_assume_aligned(table + i + half * 8, 16), &entries, 16);
-            }
+            auto halves = expand16(bytes);
+            __builtin_memcpy(__builtin_assume_aligned(table + i, 16), &halves, sizeof(halves));
         }
     }
     if constexpr (act_lut) {
