@@ -1106,3 +1106,14 @@ def test_span2_launch_uses_the_activation_device(monkeypatch, grouped, foreign_p
         else:
             launch()
             assert observed == [1] and current == 0
+
+
+def test_point_width_sets_the_a4_tile_limit():
+    from dataclasses import replace
+
+    unit = _small_a4_unit()
+    # Each column has 4096 three-bit points. The select and label planes fit.
+    cols = ((1 << 31) // (4096 * 3)) // 16 * 16
+    replace(unit, rows=8192, cols=cols)._check("geometry")
+    with pytest.raises(GrammarError, match="int32"):
+        replace(unit, rows=8192, cols=cols + 16)._check("geometry")
