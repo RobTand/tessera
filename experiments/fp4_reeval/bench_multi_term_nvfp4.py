@@ -133,29 +133,43 @@ def measure(call, flush, m, sampler):
                 tokens_per_joule=m*replays*reps/(power["seconds"]*power["power_w_mean"]), **power)
 
 
-def timing(n, k, record, save):
+def timing(n, k, record, save, experts=1):
     gen = torch.Generator(device="cuda").manual_seed(20261201)
-    w = torch.randn((n, k), device="cuda", dtype=torch.bfloat16, generator=gen)
+    w = torch.randn((experts*n, k), device="cuda", dtype=torch.bfloat16, generator=gen)
     weight = stock_planes(w, 2688 / w.float().abs().max())
+    if experts > 1:
+        q, sf, scale = weight
+        weight = q.reshape(experts, n, -1), sf.reshape(experts, n, -1), scale
     inputs = torch.randn((8, k), generator=gen, device="cuda", dtype=torch.bfloat16)
     props = torch.cuda.get_device_properties(0)
     flush = torch.ones(2*props.L2_cache_size // 4, device="cuda")
     sampler = Sampler()
     sampler.start()
-    record.update(seed=20261201, shape=[n, k], timing=[], l2_bytes=props.L2_cache_size, nvml=sampler.source)
+    record.update(seed=20261201, experts=experts, shape=[n, k], timing=[], l2_bytes=props.L2_cache_size, nvml=sampler.source)
     try:
         cells = [(m, t, scope) for m in (1, 2, 4, 8) for t in (1, 2, 3, 4)
                  for scope in ("quantize", "gemm", "combined")]
+        if experts > 1:
+            cells = [(1, t, "gemm") for t in (1, 2, 3, 4)]
+            weight_bytes = sum(p.numel()*p.element_size() for p in weight[:2])
+            source = torch.empty(weight_bytes, dtype=torch.uint8, device="cuda").fill_(1)
+            dest = torch.empty_like(source)
+            copy = measure(lambda: dest.copy_(source), flush, 1, sampler)
+            record.update(weight_bytes=weight_bytes, copy=copy,
+                          copy_read_write_gbs=2*weight_bytes/(copy["us"]*1000))
         for order in ("forward", "reverse"):
             for m, t, scope in cells if order == "forward" else reversed(cells):
                 used = packed_terms(t, m)
                 def quant():
-                    return quantize_nvfp4_multi_term_cuda(inputs[:m], used)
+                    return quantize_nvfp4_multi_term_cuda(inputs[:experts*m], used)
                 packed = quant()
                 calls = dict(quantize=quant, gemm=lambda: nvfp4_multi_term_gemm(packed, weight),
                              combined=lambda: nvfp4_multi_term_gemm(quant(), weight))
                 for cache in ("cold", "warm"):
                     row = measure(calls[scope], flush if cache == "cold" else None, m, sampler)
+                    if experts > 1:
+                        row["weight_gbs"] = weight_bytes/(row["us"]*1000)
+                        row["percent_copy"] = 100*row["weight_gbs"]/record["copy_read_write_gbs"]
                     record["timing"].append(dict(m=m, requested=t, used=used, scope=scope, cache=cache,
                                                  order=order, **row))
                 save()
@@ -170,6 +184,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("output", type=Path)
     p.add_argument("--shape", choices=("2048x4096", "4096x1024"))
+    p.add_argument("--experts", type=int, choices=(1, 8), default=1)
     p.add_argument("--model", type=Path, default=MODEL)
     p.add_argument("--capture", type=Path, default=CAPTURE)
     args = p.parse_args()
@@ -180,7 +195,7 @@ def main():
         tmp.replace(args.output)
     if args.shape:
         n, k = map(int, args.shape.split("x"))
-        timing(n, k, record, save)
+        timing(n, k, record, save, args.experts)
     else:
         record["accuracy"] = accuracy(args.model, args.capture)
     save()
