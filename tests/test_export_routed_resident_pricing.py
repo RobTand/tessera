@@ -6,8 +6,8 @@ executes a CPU serving substitute or reuses the owner's byte-counting walker.
 """
 from __future__ import annotations
 
+import fcntl
 import importlib
-
 import json
 from types import SimpleNamespace
 
@@ -31,7 +31,7 @@ moe_write = importlib.import_module("test_export_moe_write")
 safetensors_torch = pytest.importorskip("safetensors.torch")
 STACK = moe_write.STACK
 RATE_4 = 4
-HIDDEN, INTER, EXPERTS, FIT_TP = 128, 256, 2, 2
+HIDDEN, INTER, EXPERTS, FIT_TP = moe_write.HIDDEN, 256, 2, 2
 fused_routed_unit_shape_refusal = routed_fused.fused_routed_unit_shape_refusal
 
 routed_fused_unit_bytes = serving_parts.routed_fused_unit_bytes
@@ -407,24 +407,23 @@ def test_a_mixed_rate_stack_is_priced_with_the_fused_lane_tables(monkeypatch):
 
 
 @pytest.fixture(scope="module")
-def exported(tmp_path_factory):
+def exported(tmp_path_factory, request):
     """Export real E4M3 wires for two experts with native-valid TP2 cuts."""
-    root = tmp_path_factory.mktemp("routed-pricing")
-    saved = (moe_write.HIDDEN, moe_write.MOE_INTER)
-    moe_write.HIDDEN, moe_write.MOE_INTER = HIDDEN, INTER
-    try:
-        tensors = moe_write._checkpoint(experts=EXPERTS, inter=INTER)
-        config = moe_write._config()
-    finally:
-        moe_write.HIDDEN, moe_write.MOE_INTER = saved
-    config["text_config"].update(n_routed_experts=EXPERTS, moe_intermediate_size=INTER,
-                                 num_nextn_predict_layers=1)
-    plan = {STACK: {"grid": "E4M3", "q256": 1024}}
-
-    with pytest.MonkeyPatch.context() as monkeypatch:
-        monkeypatch.setenv(routed_fused.ENV_E4M3_MMA, "e4m3")
-        out = moe_write._export(root, monkeypatch, tensors, plan, "--device", "cpu",
-                                "--fit-tp-size", str(FIT_TP), config=config)
+    base = tmp_path_factory.getbasetemp()
+    root = base.parent if hasattr(request.config, "workerinput") else base
+    out = root / "routed-pricing"
+    tensors = moe_write._checkpoint(experts=EXPERTS, inter=INTER)
+    config = moe_write._config()
+    config["text_config"].update(hidden_size=HIDDEN, n_routed_experts=EXPERTS,
+                                 moe_intermediate_size=INTER, num_nextn_predict_layers=1)
+    with (root / "routed-pricing.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not out.exists():
+            with pytest.MonkeyPatch.context() as monkeypatch:
+                monkeypatch.setenv(routed_fused.ENV_E4M3_MMA, "e4m3")
+                moe_write._export(tmp_path_factory.mktemp("routed-pricing"), monkeypatch,
+                                  tensors, {STACK: {"grid": "E4M3", "q256": 1024}}, "--device", "cpu",
+                                  "--fit-tp-size", str(FIT_TP), config=config).rename(out)
     manifest = json.loads((out / "tessera_serving_manifest.json").read_text())
     with safetensors_torch.safe_open(str(out / "model.safetensors"), framework="pt") as handle:
         wires = {key: handle.get_tensor(key).numpy().tobytes()
