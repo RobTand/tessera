@@ -1,5 +1,30 @@
 # Tessera plan-to-serve architecture
 
+## Standalone RDNA window projections
+
+`tessera.rdna_window` consumes compact channel and group-16 LUT window units on gfx1201.
+The gfx1151 target is compile-only. Hardware has never executed this path on gfx1151.
+There are no gfx1151 numerical or performance measurements.
+Its Python entry points cover dense projections, routed gate/up, SwiGLU, routed down and both token sums.
+The vLLM plugin has a separate serving contract. These entry points have no served quality receipt.
+
+The reader uses 512 codes per tile. Each column at rate R occupies 16R dwords per tile.
+A group of 16 original K columns uses 33 int32 descriptor words.
+Without tile seeds, the reader takes history from the preceding word or the initial state.
+An optional seed plane replaces initial states and adds one dword per column per tile.
+For uniform R, this adds 1/(16R) of the body bytes.
+`resident_bytes` prices a unit before allocation. Preparation owns each mutable plane. A zero initial state costs zero bytes.
+`prepared_bytes` counts each backing allocation once. Preparation checks shared table bytes and all tile predecessors before it accepts them.
+Pass `gate.table` to share its storage with an up projection.
+
+Four wave32 waves compute 16 tokens by 64 output rows in K steps of 16. At most eight tokens select the scalar kernel.
+The L14 BF16 gate/up kernel shares one table or loads distinct tables in two sweeps.
+E4M3 uses native FP8 WMMA on gfx1201 and exact FP16 widening on gfx1151.
+Both A4 modes use original K order and apply the weight/input global ratio once after accumulation.
+`a4_mode="grouped"` scales each 16-product dot with a FP32 FMA.
+`a4_mode="folded"` folds each UE4M3 scale into the FP16 operand before WMMA.
+Those scaled E2M1 operands are exactly representable in FP16. The WMMA accumulation order can differ from NVIDIA FP4 MMA.
+
 Re-stamped 2026-11-17T12:42:09Z for retained native library loading.
 `TESSERA_LOAD_BUILT` names a build.json directory. Unset preserves native JIT.
 Set loads native extensions without compilation, locks or directory creation.

@@ -1,0 +1,352 @@
+"""Check the RDNA reader on CPU and the public window operations on HIP."""
+import os
+from pathlib import Path
+import subprocess
+from types import SimpleNamespace
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_host_reader_and_lds(tmp_path):
+    driver = ROOT / "tests/csrc/test_rdna_window.hip"
+    reader = ROOT / "src/tessera/serving/csrc/rdna_window_reader.cuh"
+    wmma = ROOT / "src/tessera/serving/csrc/rdna_wmma.cuh"
+    binary = tmp_path / "reader"
+    deps = tmp_path / "deps"
+    subprocess.run([os.environ.get("CXX", "c++"), "-std=c++17", "-O2", "-x", "c++",
+                    "-MMD", "-MF", str(deps), "-I", str(reader.parent), str(driver), "-o", str(binary)], check=True)
+    assert set(deps.read_text().replace("\\\n", "").split()[1:]) == set(map(str, (driver, reader, wmma)))
+    subprocess.run([str(binary)], check=True)
+
+
+def test_price_of_tile_history_and_shared_tables():
+    from tessera.rdna_window import resident_bytes
+
+    rates = (2, 3, 4, 7) * 8
+    for family, rows, table_width in (("TESSERA_BF16_K1", 516, 2), ("TESSERA_E4M3_K1", 516, 1),
+                                      ("TESSERA_E2M1_K2", 1028, 1)):
+        body = 2 * sum(512 * r // 8 for r in rates)
+        scale = 16 + rows if family == "TESSERA_E2M1_K2" else 4 * rows
+        base = body + 2 * 33 * 4 + scale
+        for bits in range(10, 15):
+            table = (1 << bits) * table_width
+            assert resident_bytes(family, rows, rates, bits) == base + table
+            assert resident_bytes(family, rows, rates, bits, has_init=True) == base + table + 128
+            assert resident_bytes(family, rows, rates, bits, tile_seeds=True) == base + table + 256
+            assert resident_bytes(family, rows, rates, bits, shared_table=True) == base
+    with pytest.raises(ValueError, match="rate"):
+        resident_bytes("TESSERA_BF16_K1", 516, (9,) * 16, 12, routed=True)
+
+
+@pytest.mark.parametrize("platform,retained,reason", [
+    ("cpu", False, "ROCm"), ("gfx90a", False, "gfx90a"), ("gfx1200", False, "gfx1200"),
+    ("gfx1201", True, "tessera_rdna_window: TESSERA_LOAD_BUILT"),
+])
+def test_refuse_before_jit(monkeypatch, platform, retained, reason):
+    torch = pytest.importorskip("torch")
+    from tessera import rdna_window as window
+
+    if retained:
+        monkeypatch.setenv("TESSERA_LOAD_BUILT", "")
+    monkeypatch.setattr(torch.version, "hip", None if platform == "cpu" else "7")
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: SimpleNamespace(gcnArchName=platform))
+    monkeypatch.setattr(window, "_load", lambda *args: pytest.fail("entered JIT"))
+    x = SimpleNamespace(is_cuda=platform != "cpu", device=torch.device("cpu" if platform == "cpu" else "cuda:0"))
+    with pytest.raises((ValueError, RuntimeError), match=reason):
+        window.token_sum(x, 2)
+
+
+@pytest.mark.parametrize("family", ["TESSERA_BF16_K1", "TESSERA_E4M3_K1", "TESSERA_E2M1_K2"])
+def test_public_operations_on_rdna(family):
+    torch = pytest.importorskip("torch")
+    if not torch.version.hip or not torch.cuda.is_available():
+        pytest.skip("requires a ROCm wave32 device")
+    if torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] not in ("gfx1151", "gfx1201"):
+        pytest.skip("requires gfx1151 or gfx1201")
+    from tessera import rdna_window as w
+    from window_pack_reference import pack_bitstream
+
+    n, k, bits = 20, 32, 10
+    pair = family == "TESSERA_E2M1_K2"
+    r = torch.arange(n // (2 if pair else 1))[:, None]
+    col = torch.arange(k)
+    rates = tuple(3 if i % 2 else 4 for i in range(k))
+    codes = (3 * r + col + 1) % 8
+    rep = pack_bitstream(codes, rates)
+    initial = (col * 13 + 5).int()
+    state = initial.long()
+    states = []
+    for row in codes:
+        state = ((state << torch.tensor(rates)) | row) % (1 << bits)
+        states.append(state)
+    idx = torch.stack(states)
+    values = (torch.arange(1 << bits) % 11 - 5).float()
+    channel = (1 + torch.arange(n) % 3).float()
+    common = dict(rep=rep, rows=n, cols=k, window_bits=bits, initial_state=initial, row_offset=2)
+    if pair:
+        table = ((torch.arange(1 << bits) % 3 + 1) * 16 + torch.arange(1 << bits) % 4 + 2).byte()
+        lut = torch.arange(16).add(48).byte()
+        plane = torch.arange(k // 16 * n // 2).mul(7).byte().reshape(k // 16, n // 2)
+        unit = SimpleNamespace(**common, arity=2, half=16, codes=table, scale_plane=plane,
+                               scale_lut=lut, global_scale=2.)
+        mag = torch.tensor([0., .5, 1., 1.5, 2., 3., 4., 6.])
+        weight = torch.stack((mag[(table[idx] >> 4).long()], mag[(table[idx] & 15).long()]), 1).reshape(n, k)
+        scale_codes = torch.stack((plane >> 4, plane & 15), -1).reshape(k // 16, n).T
+        weight *= lut.view(torch.float8_e4m3fn).float()[scale_codes.long()].repeat_interleave(16, 1)
+    else:
+        native = torch.arange(11).sub(5).float().to(torch.float8_e4m3fn).view(torch.uint8)
+        unit = SimpleNamespace(**common, family="value" if family == "TESSERA_BF16_K1" else "e4m3",
+                               scale=channel, table=values.bfloat16(), native=native,
+                               codes_of_state=(torch.arange(1 << bits) % 11).byte())
+        weight = values[idx] * channel[:, None]
+    for obj in (unit, rep):
+        for name, tensor in vars(obj).items():
+            if torch.is_tensor(tensor):
+                setattr(obj, name, tensor.cuda())
+    table = unit.codes if pair else unit.table if unit.family == "value" else unit.native[unit.codes_of_state.long()]
+    window = w.prepare_window(unit, table=table)
+    seeded = w.prepare_window(unit, table=table, tile_seeds=unit.initial_state.reshape(1, k).clone())
+    assert w.prepared_bytes(window) == w.resident_bytes(family, n, rates, bits, has_init=True)
+    assert w.prepared_bytes(seeded) == w.resident_bytes(family, n, rates, bits, tile_seeds=True)
+    assert w.prepared_bytes(window, seeded) == w.prepared_bytes(window) + w.prepared_bytes(seeded) - table.nbytes
+    # Compact intake can return a contiguous slice of a larger scratch allocation.
+    original = rep.words
+    scratch = original.new_empty(original.numel() + k)
+    rep.words = scratch[k:].copy_(original)
+    cut = w.prepare_window(unit, table=table)
+    rep.words = original
+    backing = {t.untyped_storage().data_ptr(): t.untyped_storage().nbytes() for t in cut._native.tensors()}
+    assert sum(backing.values()) == w.resident_bytes(family, n, rates, bits, has_init=True)
+    larger_table = torch.cat((table, table[:16]))
+    compact = w.prepare_window(unit, table=larger_table[:table.numel()])
+    assert compact.table.untyped_storage().nbytes() == table.nbytes
+    assert w.prepare_window(unit, table=compact.table).table.data_ptr() == compact.table.data_ptr()
+    for m in (*range(10), 17, 33):
+        rows = torch.arange(m)[:, None]
+        a = (rows + col) % 4
+        if pair:
+            q = (a[:, ::2] | a[:, 1::2] << 4).byte()
+            scales = (0x30 + 8 * ((rows + torch.arange(k // 16)) % 3)).byte()
+            real = mag[a] * scales.view(torch.float8_e4m3fn).float().repeat_interleave(16, 1) * .5
+        elif family == "TESSERA_E4M3_K1":
+            q = a.to(torch.float8_e4m3fn)
+            scales = ((rows % 3 + 1) * .5).float()
+            real = a * scales
+        else:
+            q, scales, real = a.bfloat16(), None, a.float()
+        args = dict(a_scale=scales.cuda() if scales is not None else None, input_global=4. if pair else 1.)
+        q = q.cuda()
+        expected = (real.float() @ weight.T).bfloat16()
+        with torch.cuda.stream(torch.cuda.Stream()):
+            torch.cuda.current_stream().wait_stream(torch.cuda.default_stream())
+            assert torch.equal(w.dense(q, window, **args).cpu(), expected)
+            if pair:
+                assert torch.equal(w.dense(q, seeded, a4_mode="folded", **args).cpu(), expected)
+            ids = ((rows % 2) * 2).expand(m, 2).contiguous()
+            routes = w.route_plan(ids.cuda(), 3)
+            experts = [window] * 3
+            flat = w.routed_gate_up(q, experts, experts, routes, fused=False, **args)
+            want = expected.repeat_interleave(2, 0)
+            assert torch.equal(flat.cpu(), torch.cat((want, want), 1))
+            order = torch.argsort(ids.flatten(), stable=True)
+            gate = want[order].float().clamp(max=2.)
+            act = (gate / (1 + (-gate).exp()) * want[order].float().clamp(-2., 2.)).bfloat16()
+            assert torch.equal(w.routed_gate_up(q, experts, experts, routes, limit=2., **args).cpu(), act)
+            gate = want[order].float()
+            unclamped = (gate / (1 + (-gate).exp()) * gate).bfloat16()
+            assert torch.equal(w.routed_gate_up(q, experts, experts, routes, limit=float("inf"), **args).cpu(), unclamped)
+            rw = torch.tensor([.5, -.25]).expand(m, 2).contiguous()
+            down_args = dict(args)
+            if scales is not None:
+                down_args["a_scale"] = scales.repeat_interleave(2, 0)[order].cuda()
+            down_x = q.view(torch.uint8) if q.dtype == torch.float8_e4m3fn else q
+            flat_x = down_x.repeat_interleave(2, 0)
+            flat_args = dict(args)
+            if scales is not None:
+                flat_args["a_scale"] = scales.repeat_interleave(2, 0).cuda()
+            flat_down = w.routed_down(flat_x.view(q.dtype), experts, routes, sorted_input=False,
+                                      route_weight=rw.cuda(), **flat_args)
+            down_x = flat_x[order.cuda()].view(q.dtype)
+            down = w.routed_down(down_x, experts, routes, route_weight=rw.cuda(), **down_args)
+            routed = (want.float() * rw.reshape(-1, 1)).bfloat16()
+            assert torch.equal(flat_down.cpu(), routed)
+            assert torch.equal(down.cpu(), routed)
+            total = routed.reshape(m, 2, n).float().sum(1).bfloat16()
+            assert torch.equal(w.token_sum(down, 2).cpu(), total)
+            assert torch.equal(w.token_sum_shared(down, 2, expected.cuda()).cpu(), (total + expected).bfloat16())
+
+    if family == "TESSERA_BF16_K1":
+        from tessera.alphabet import BF16_GRID
+        from tessera.compact_prep import parse_compact_wire, prepare_window_compact
+        from tessera.decode import materialize_bf16
+        from tessera.export import encode_linear_planes
+        from tessera.unit_artifact import parse_unit_artifact
+
+        source = torch.randn(32, 32, generator=torch.Generator().manual_seed(1861))
+        exported, _, _ = encode_linear_planes(source, grid=BF16_GRID, q256=896, name="weight", verify=False)
+        parsed = parse_unit_artifact(exported.blob, device="cpu")
+        values, channel = materialize_bf16(parsed.unit, parsed.forests, parsed.code)
+        compact = prepare_window_compact(parse_compact_wire(exported.blob), scratch={})
+        prepared = w.prepare_window(compact)
+        compact.rep.words.zero_()
+        x = torch.eye(compact.cols, device="cuda", dtype=torch.bfloat16)
+        assert torch.equal(w.dense(x, prepared).cpu(), (values.T.float() * channel).bfloat16())
+
+
+@pytest.fixture(scope="module")
+def host_prepare(tmp_path_factory):
+    """Load the production ATen preparation code with the CPU torch libraries."""
+    import importlib.util
+    import sysconfig
+
+    torch = pytest.importorskip("torch")
+    from torch.utils.cpp_extension import include_paths, library_paths
+
+    library, = library_paths()
+    driver = ROOT / "tests/csrc/rdna_window_prepare.cpp"
+    header = ROOT / "src/tessera/serving/csrc/rdna_window_prepare.cuh"
+    binary = tmp_path_factory.mktemp("prepare") / "rdna_window_host.so"
+    includes = [header.parent, sysconfig.get_path("include"), *include_paths()]
+    subprocess.run([os.environ.get("CXX", "c++"), "-std=c++17", "-shared", "-fPIC", "-O0", "-g0",
+                    *(f"-I{path}" for path in includes), str(driver), f"-L{library}", f"-Wl,-rpath,{library}",
+                    "-ltorch_python", "-ltorch_cpu", "-lc10", "-o", str(binary)], check=True)
+    spec = importlib.util.spec_from_file_location("rdna_window_host", binary)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture
+def compact_unit(monkeypatch, host_prepare):
+    import torch
+    from tessera import rdna_window
+    from window_pack_reference import pack_bitstream
+
+    monkeypatch.setattr(rdna_window, "_extension", lambda *_: host_prepare)
+    rows, cols = 1028, 16
+    rates = (2, 4, 1, 3) * 4
+    body = (torch.arange(rows)[:, None] + torch.arange(cols)) % (1 << torch.tensor(rates))
+    rep = pack_bitstream(body, rates)
+    return SimpleNamespace(rep=rep, family="value", rows=rows, cols=cols, window_bits=10,
+                           table=torch.arange(1024).bfloat16(), scale=torch.ones(rows),
+                           initial_state=torch.arange(1, cols + 1).int(), row_offset=4)
+
+
+def test_exact_size_scratch_is_owned(compact_unit):
+    import torch
+    from tessera.rdna_window import prepare_window
+
+    unit = compact_unit
+    assert unit.rep.words.untyped_storage().nbytes() == unit.rep.words.nbytes
+    window = prepare_window(unit)
+    captured = window._native.tensors()
+    before = [t.clone() for t in captured]
+    for t in (unit.rep.words, unit.scale, unit.table, unit.initial_state):
+        t.zero_()
+    prepare_window(unit)
+    for plane, old in zip(captured, before):
+        assert torch.equal(plane, old), "prepare_window retained mutable compact input"
+
+
+def test_shared_table_checks_all_bytes(compact_unit):
+    import torch
+    from tessera.errors import GrammarError
+    from tessera.rdna_window import prepare_window
+
+    unit = compact_unit
+    unit.table[-2] = float("nan")
+    shared = unit.table.clone()
+    assert prepare_window(unit, table=shared).table.data_ptr() == shared.data_ptr()
+    shared.view(torch.int16)[-1] ^= 1
+    with pytest.raises(GrammarError, match="table"):
+        prepare_window(unit, table=shared)
+    shared.copy_(unit.table)
+    shared[0] = -0.
+    with pytest.raises(GrammarError, match="table"):
+        prepare_window(unit, table=shared)
+
+
+@pytest.mark.parametrize("tile", [0, 1, 2])
+def test_tile_seeds_match_wire_history(compact_unit, tile):
+    import torch
+    from tessera.errors import GrammarError
+    from tessera.rdna_window import prepare_window
+
+    unit = compact_unit
+    rep = unit.rep
+    tiles = rep.words.reshape(3, rep.tile_words)
+    seeds = torch.zeros((3, unit.cols), dtype=torch.int32)
+    seeds[0] = unit.initial_state
+    offset = 0
+    for col in rep.perm.tolist():
+        offset += 16 * rep.rates[col]
+        seeds[1:, col] = tiles[:-1, offset - 1]
+    valid = prepare_window(unit, tile_seeds=seeds)
+    saved = seeds.clone()
+    seeds[tile, -1] ^= 1
+    with pytest.raises(GrammarError, match="tile_seeds"):
+        prepare_window(unit, tile_seeds=seeds)
+    assert torch.equal(valid._native.tensors()[-1], saved)
+
+
+def test_zero_start_costs_no_history(compact_unit):
+    from tessera.rdna_window import prepare_window, prepared_bytes, resident_bytes
+
+    unit = compact_unit
+    unit.initial_state.zero_()
+    assert prepared_bytes(prepare_window(unit)) == resident_bytes(
+        "TESSERA_BF16_K1", unit.rows, unit.rep.rates, unit.window_bits)
+
+
+@pytest.mark.parametrize("family", [0, 1])
+def test_channel_families_refuse_input_global(monkeypatch, family):
+    from tessera import rdna_window as w
+    from tessera.errors import GrammarError
+
+    monkeypatch.setattr(w, "_extension", lambda *_: SimpleNamespace(project=lambda *_: None))
+    with pytest.raises(GrammarError, match="input_global"):
+        w.dense(None, w.Window(family, None), input_global=2.)
+
+
+@pytest.mark.parametrize("limit", [0., -1., -float("inf"), float("nan")])
+def test_invalid_swiglu_limit(monkeypatch, limit):
+    from tessera import rdna_window as w
+    from tessera.errors import GrammarError
+
+    monkeypatch.setattr(w, "_extension", lambda *_: SimpleNamespace(project=lambda *_: None))
+    experts = [w.Window(0, None)]
+    with pytest.raises(GrammarError, match="limit"):
+        w.routed_gate_up(None, experts, experts, None, limit=limit)
+
+
+def test_loader_stages_sources_and_keeps_intermediates(monkeypatch, tmp_path):
+    pytest.importorskip("torch")
+    from torch.utils import cpp_extension
+    from tessera import rdna_window as w
+
+    build = tmp_path / ("window" + w.GUARDED_BUILD_SUFFIX)
+    build.mkdir()
+    directories, calls = [], []
+
+    def directory(name, verbose):
+        directories.append(name)
+        return str(build)
+
+    monkeypatch.setattr(cpp_extension, "_get_build_directory", directory)
+    monkeypatch.setattr(cpp_extension, "load", lambda **kwargs: calls.append(kwargs))
+    monkeypatch.setattr(w, "ensure_toolchain_on_path", lambda *_: None)
+    monkeypatch.setattr(w, "pin_build_arch", lambda *_: None)
+    w._load.cache_clear()
+    try:
+        w._load("gfx1201", 0)
+    finally:
+        w._load.cache_clear()
+    call, = calls
+    assert directories == [call["name"] + w.GUARDED_BUILD_SUFFIX]
+    assert call["sources"] == [str(build / "rdna_window.cu")]
+    assert call["build_directory"] == str(build)
+    assert call.get("keep_intermediates", True) is True
+    for name in ("rdna_window.cu", "rdna_window_reader.cuh", "rdna_window_prepare.cuh", "rdna_wmma.cuh", "rdna_quant.cuh"):
+        assert (build / name).read_bytes() == (ROOT / "src/tessera/serving/csrc" / name).read_bytes()
