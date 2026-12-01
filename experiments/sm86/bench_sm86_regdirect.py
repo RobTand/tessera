@@ -67,6 +67,7 @@ def energy(graph, power, m, us):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--routed", action="store_true", help="measure top-8 routing over 32 experts")
     args = parser.parse_args()
     device = torch.device("cuda:0")
     prop = torch.cuda.get_device_properties(device)
@@ -84,22 +85,33 @@ def main():
     data = dict(device=prop.name, sms=prop.multi_processor_count, torch=torch.__version__,
                 cuda=torch.version.cuda, copy_buffer_bytes=nbytes, copy_gbs=copy_gbs,
                 copy_us=times, results=[])
+    experts, top_k = (32, 8) if args.routed else (1, 1)
+    data.update(experts=experts, top_k=top_k)
     weights = {}
     for mode, rows, ks in [(0, 1024, 128), (2, 4096, 16)]:
-        weights[mode] = rd.prepare(**make_stack(mode, 1, rows, ks, [(3, 4, ks // 2)], 3080 + mode, device))
-    cells = [(mode, m, a) for m in (1, 4, 16, 64, 256) for mode in weights for a in ("fp16", "e4m3")]
+        weights[mode] = rd.prepare(**make_stack(mode, experts, rows, ks, [(3, 4, ks // 2)] * experts, 3080 + mode, device))
+    sizes = (1, 4, 8, 16, 64) if args.routed else (1, 4, 16, 64, 256)
+    formats = ("fp16", "e4m3", "two-term") if args.routed else ("fp16", "e4m3")
+    cells = [(mode, m, a) for m in sizes for mode in weights for a in formats]
     for direction, order in [("forward", cells), ("reverse", reversed(cells))]:
         for mode, m, a_mode in order:
             weight = weights[mode]
             k = 4096 if mode == 0 else 1024
-            values = torch.randint(-4, 5, (m, k), dtype=torch.int32, device=device).half()
+            ids = torch.arange(m * top_k).reshape(m, top_k) % experts
+            routing = rd.routes(ids, experts, device=device) if args.routed else None
+            arows = m * top_k if mode == 2 else m
+            values = torch.randint(-4, 5, (arows, k), dtype=torch.int32, device=device).half()
+            extra = {}
             scale = None
-            if a_mode == "e4m3":
+            if a_mode != "fp16":
                 values = values.to(torch.float8_e4m3fn).view(torch.uint8)
-                scale = torch.ones(m, device=device)
+                scale = torch.ones(arows, device=device)
+                if a_mode == "two-term":
+                    extra = dict(x_lo=with_zero_row(values.clone()), a_scale_lo=scale / 64)
             x = with_zero_row(values)
             def project():
-                return rd.forward(weight, x, a_mode=a_mode, a_scale=scale, limit=7.0)
+                return rd.forward(weight, x, a_mode="fp16" if scale is None else "e4m3",
+                                  a_scale=scale, routing=routing, limit=7.0, **extra)
             project()
             torch.cuda.synchronize()
             graph = torch.cuda.CUDAGraph()
@@ -109,9 +121,14 @@ def main():
                 graph.replay()
             warm = elapsed(graph.replay)
             cold = elapsed(graph.replay, before=lambda: dst.copy_(src))
-            logical = rd.resident_bytes(weight) + values.nbytes + out.nbytes + (0 if scale is None else scale.nbytes)
+            active = ids.unique().numel()
+            logical = rd.resident_bytes(weight) * active // experts + values.nbytes + out.nbytes
+            if scale is not None:
+                logical += scale.nbytes
+            if extra:
+                logical += values.nbytes + scale.nbytes
             warm_us, cold_us = statistics.median(warm), statistics.median(cold)
-            result = dict(direction=direction, mode=mode, m=m, a_mode=a_mode, logical_bytes=logical,
+            result = dict(direction=direction, mode=mode, m=m, a_mode=a_mode, active_experts=active, logical_bytes=logical,
                           warm_us=warm_us, cold_us=cold_us, warm_gbs=logical/(1000*warm_us),
                           cold_gbs=logical/(1000*cold_us), warm_samples_us=warm, cold_samples_us=cold,
                           **energy(graph, power, m, warm_us))
