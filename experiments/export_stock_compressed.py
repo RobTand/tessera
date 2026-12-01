@@ -57,6 +57,7 @@ from export_checkpoint_driver import BASES, build_plan  # noqa: E402
 from tessera.alphabet import E4M3_GRID, tuple_grid  # noqa: E402
 from tessera.export import DEFAULT_CODE, encode_linear_planes, wire_recipe  # noqa: E402
 from tessera.fused import shared_input_global_scale  # noqa: E402
+from tessera.serving.contract import require_stock_target_names  # noqa: E402
 from tessera.stock import (  # noqa: E402
     FLOAT_QUANTIZED, NVFP4_PACK_QUANTIZED, declared_format, materialize_stock,
     share_global, stock_bytes, stock_dequant, stock_kind, vllm_fp4_predicate,
@@ -141,6 +142,8 @@ def main():
     ap.add_argument("--no-verify", action="store_true")
     args = ap.parse_args()
 
+    config = json.loads((args.src / "config.json").read_text())
+    require_stock_target_names(config.get("architectures"))
     grid = grid_for(args.grid)
     default_plan, skipped = build_plan(args.src, args.q256, grid.arity)
     # The wire lane quantizes lm_head; the production comparators ignore it
@@ -365,7 +368,6 @@ def main():
             "the source shards never delivered tensors the plan and the source index name.")
 
     # --- config.json ---------------------------------------------------------
-    config = json.loads((args.src / "config.json").read_text())
     config_groups = {}
 
     def targets(modules):

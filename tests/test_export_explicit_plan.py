@@ -400,9 +400,10 @@ def test_main_and_twin_shards_are_readable_by_an_unprivileged_consumer(tmp_path,
     with tempfile.TemporaryDirectory(prefix="tessera-shard-handoff-", dir="/tmp") as directory:
         root = Path(directory)
         root.chmod(0o755)
-        name = BODY + "0.mlp.down_proj.weight"
+        name = "model.layers.0.mlp.down_proj.weight"
         out = _run(root, monkeypatch, {name: _tensor(32, 32, 0)},
-                   {name: "BF16"}, "--layers", "0", "--stock-twin", str(root / "twin"))
+                   {name: "BF16"}, "--layers", "0", "--stock-twin", str(root / "twin"),
+                   architecture="Qwen3ForCausalLM")
         for destination, digest in zip((out, root / "twin"), written, strict=True):
             path = destination / "model.safetensors"
             assert stat.S_IMODE(path.stat().st_mode) == 0o644
