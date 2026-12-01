@@ -524,7 +524,8 @@ def test_a_stack_and_a_stock_twin_together_are_refused(tmp_path, monkeypatch):
     """The twin has no per-channel FP8 expert writer, so it would silently lose them."""
     with pytest.raises(SystemExit) as caught:
         _export(tmp_path, monkeypatch, _checkpoint(), {STACK: {"grid": "E4M3", "q256": 896}},
-                "--stock-twin", str(tmp_path / "twin"))
+                "--stock-twin", str(tmp_path / "twin"),
+                config=dict(_config(), architectures=["FixtureMoeForCausalLM"]))
 
     assert "--stock-twin" in str(caught.value), str(caught.value)
 

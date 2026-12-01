@@ -9131,6 +9131,11 @@ that one may be.
 
 `--stock-twin` writes the same wires materialised for vanilla vLLM, so a
 served comparison is one encode under two servings rather than two encodes.
+Both `--stock-twin` and `experiments/export_stock_compressed.py` check the source
+architectures before they plan any shards. They refuse a stock export if a
+construction receipt records a non-identity `hf_to_vllm_mapper_unstacked` rule.
+Both writers use `re:` targets in checkpoint names. vLLM leaves those targets
+unchanged when it maps module names (#1835).
 
 ### 4.7 The verdict is served KL against the byte-matched control
 
