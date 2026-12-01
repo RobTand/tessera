@@ -536,7 +536,7 @@ At K = 1024 and 4096, eight lanes share each group of 16 register-resident resid
 
 Two terms fit eight routes per expert. Three and four terms fit four routes.
 Larger buckets use term zero. The kernel accepts dense weights and equal-sized expert buckets with row-major scale bytes.
-The experimental entry point returns BF16 projections. Its optional SwiGLU applies to stacked gate and up outputs. The JIT targets sm_120a or sm_121a according to the input device.
+The experimental entry point returns BF16 projections. The caller applies the activation function and its model-specific clipping limit. The JIT targets sm_120a or sm_121a according to the input device.
 The [GB10 measurement](measurements/2026-12-01-nvfp4-multi-term-reevaluation.md) evaluates this standalone path.
 
 ## Register-direct routed kernel (stage 1; not selected)
