@@ -1,0 +1,86 @@
+import pytest
+import torch
+
+from tessera.multi_term_nvfp4 import (
+    dequantize_nvfp4_multi_term, nvfp4_multi_term_gemm, nvfp4_multi_term_oracle,
+    quantize_nvfp4_multi_term, quantize_nvfp4_multi_term_cuda,
+)
+
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 1),
+                                reason="requires GB10 SM121 NVFP4 MMA")
+
+
+@pytest.mark.parametrize('k', [256, 1024, 4096])
+@pytest.mark.parametrize('m', [1, 2, 4, 5, 8, 16])
+@pytest.mark.parametrize('terms', [1, 2, 3, 4])
+def test_packed_gemm(m, k, terms):
+    rng = torch.Generator().manual_seed(m * k)
+    x = torch.randn(m, k, generator=rng).bfloat16()
+    cpu = quantize_nvfp4_multi_term(x, terms)
+    gpu = quantize_nvfp4_multi_term_cuda(x.cuda(), terms)
+    for actual, expected in zip(gpu, cpu):
+        assert torch.equal(actual.cpu(), expected)
+    w = torch.randn(13, k, generator=rng).bfloat16()
+    wq, ws, wa = quantize_nvfp4_multi_term(w, 1)
+    weight = wq[0], ws[0], wa[0].reciprocal()
+    actual = nvfp4_multi_term_gemm(gpu, tuple(p.cuda() for p in weight)).cpu()
+    used = terms if m <= {1: 16, 2: 8, 3: 4, 4: 4}[terms] else 1
+    active = tuple(p[:used] for p in cpu)
+    expected = nvfp4_multi_term_oracle(active, weight)
+    # Each chunk accumulates 64 products. Bound roundoff before the final BF16 conversion.
+    abs_w = dequantize_nvfp4_multi_term(wq, ws, wa, dtype=torch.float64).abs()
+    abs_a = sum(dequantize_nvfp4_multi_term(*(p[t:t+1] for p in cpu), dtype=torch.float64).abs()
+                for t in range(used))
+    delta = (abs_a @ abs_w.T) * (k + 8) * torch.finfo(torch.float32).eps
+    assert actual.dtype == torch.bfloat16
+    assert ((actual >= (expected - delta).bfloat16()) & (actual <= (expected + delta).bfloat16())).all()
+
+    # An impulse selects one component exactly at every requested geometry.
+    edge = torch.zeros(m, k, dtype=torch.bfloat16)
+    edge[:, :8] = torch.tensor([.25, -.75, 1.25, -1.75, 2.5, -3.5, 5., -6.])
+    edge[:, 16] = 2688
+    edge[1::2].neg_()
+    selector = torch.zeros(8, k//2, dtype=torch.uint8)
+    j = torch.arange(8)
+    selector[j, j//2] = (2 << (4*(j%2))).byte()
+    weights = selector, torch.full((8, k//16), 0x38, dtype=torch.uint8), torch.tensor(1.)
+    packed = quantize_nvfp4_multi_term_cuda(edge.cuda(), terms)
+    expected = nvfp4_multi_term_oracle(quantize_nvfp4_multi_term(edge, terms), weights)
+    assert torch.equal(nvfp4_multi_term_gemm(packed, tuple(p.cuda() for p in weights)).cpu(),
+                       expected.bfloat16())
+
+
+@pytest.mark.parametrize('terms', [1, 2, 3, 4])
+def test_batched_edges_and_swiglu(terms):
+    x = torch.zeros(8, 256, dtype=torch.bfloat16)
+    x[0, 0] = 2**-133
+    x[1, :16] = torch.tensor([.25, .75, 1.25, 1.75] * 4)
+    x[1, 16] = 2688
+    x[2:] = torch.arange(6)[:, None] + 1
+    a = quantize_nvfp4_multi_term_cuda(x.cuda(), terms)
+    cpu = quantize_nvfp4_multi_term(x, terms)
+    assert all(torch.equal(p.cpu(), ref) for p, ref in zip(a, cpu))
+    # Exact dyadic weight selects one input. Experts select different columns and signs.
+    w = torch.eye(16, 256).repeat(2, 1, 1)
+    w[1] = -w[1].roll(16, dims=1)
+    q, s, g = quantize_nvfp4_multi_term(w.view(32, 256), 1)
+    weight = q.reshape(2, 16, -1), s.reshape(2, 16, -1), g.reciprocal().reshape(2, 16)
+    expected = nvfp4_multi_term_oracle(cpu, weight).bfloat16()
+    weight = tuple(v.cuda() for v in weight)
+    actual = nvfp4_multi_term_gemm(a, weight)
+    assert torch.equal(actual.cpu(), expected)
+    gate, up = expected.float().chunk(2, dim=-1)
+    assert torch.equal(nvfp4_multi_term_gemm(a, weight, swiglu=True).cpu(),
+                       (torch.nn.functional.silu(gate) * up).bfloat16())
+
+
+def test_subnormal_epilogue_scale():
+    # With a subnormal quotient, rounding w_global/a_global first loses the whole dot.
+    x = torch.full((1, 64), 2.0**-90, dtype=torch.bfloat16)
+    a = quantize_nvfp4_multi_term_cuda(x.cuda(), 1)
+    weight = (torch.full((1, 32), 0x77, dtype=torch.uint8),
+              torch.full((1, 4), 0x7e, dtype=torch.uint8), torch.tensor(2.0**-60))
+    actual = nvfp4_multi_term_gemm(a, tuple(p.cuda() for p in weight)).cpu()
+    # Use an independently known exact power-of-two product above the minimum BF16 subnormal.
+    expected = torch.tensor([[64 * 2688 * 2.0**-150]], dtype=torch.bfloat16)
+    assert torch.equal(actual, expected)

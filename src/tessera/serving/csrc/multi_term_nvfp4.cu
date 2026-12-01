@@ -1,0 +1,211 @@
+#include <ATen/ATen.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAException.h>
+#include <torch/csrc/utils/pybind.h>
+#include <cuda_bf16.h>
+#include <cuda_fp4.h>
+#include <cuda_fp8.h>
+#include <cfloat>
+
+namespace {
+constexpr unsigned FULL = 0xffffffff;
+constexpr int THREADS = 256;
+
+template<int Width>
+__device__ float max_lanes(float v) {
+    #pragma unroll
+    for (int shift = Width / 2; shift; shift /= 2)
+        v = fmaxf(v, __shfl_xor_sync(FULL, v, shift, Width));
+    return v;
+}
+
+__global__ void quantize_row(const __nv_bfloat16 *x, uint8_t *q, uint8_t *sf,
+                             float *globals, int rows, int k, int terms) {
+    extern __shared__ float residual[];
+    __shared__ float maxima[THREADS/32];
+    const int lane = threadIdx.x, row = blockIdx.x;
+    for (int i = lane; i < k; i += THREADS) {
+        const float v = __bfloat162float(x[int64_t(row)*k + i]);
+        CUDA_KERNEL_ASSERT(isfinite(v) && "x must be finite");
+        residual[i] = v;
+    }
+    __syncthreads();
+    for (int term = 0; term < terms; ++term) {
+        float peak = 0;
+        for (int i = lane; i < k; i += THREADS)
+            peak = fmaxf(peak, fabsf(residual[i]));
+        peak = max_lanes<32>(peak);
+        if (lane % 32 == 0) maxima[lane/32] = peak;
+        __syncthreads();
+        if (lane < 32) {
+            peak = max_lanes<32>(lane < THREADS/32 ? maxima[lane] : 0.f);
+            if (lane == 0)
+                maxima[0] = __fdiv_rn(peak, 2688.f) == 0 ? 1.f : fminf(FLT_MAX, __fdiv_rn(2688.f, peak));
+        }
+        __syncthreads();
+        float a = maxima[0];
+        const int64_t index = int64_t(term)*rows + row;
+        if (lane == 0) globals[index] = a;
+        for (int i = 2*lane; i < k; i += 2*THREADS) {
+            float lo = residual[i], hi = residual[i+1];
+            float group = max_lanes<8>(fmaxf(fabsf(lo), fabsf(hi)));
+            __nv_fp8_e4m3 scale(__fdiv_rn(group, 6.f) * a);
+            if (lane % 8 == 0) sf[index*(k/16) + i/16] = scale.__x;
+            float s = float(scale);
+            auto encode = [=](float v) {
+                return __nv_cvt_float_to_fp4(s ? __fdiv_rn(v*a, s) : 0.f, __NV_E2M1, cudaRoundNearest);
+            };
+            uint8_t a0 = encode(lo), a1 = encode(hi);
+            q[index*(k/2) + i/2] = a0 | (a1 << 4);
+            if (term+1 < terms) {
+                auto decode = [=](uint8_t code) {
+                    __nv_fp4_e2m1 val;
+                    val.__x = code;
+                    return fmaxf(-FLT_MAX, fminf(FLT_MAX, __fdiv_rn(float(val)*s, a)));
+                };
+                residual[i] = lo - decode(a0);
+                residual[i+1] = hi - decode(a1);
+            }
+        }
+        __syncthreads();
+    }
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> quantize(at::Tensor x, int64_t terms) {
+    TORCH_CHECK(x.is_cuda() && x.scalar_type() == at::kBFloat16 && x.is_contiguous(),
+                "x must be contiguous CUDA BF16");
+    TORCH_CHECK(x.dim() == 2 && x.numel() && x.size(1)%64 == 0 && x.size(0) <= INT_MAX &&
+                terms >= 1 && terms <= 4, "invalid x shape or num_terms");
+    c10::cuda::CUDAGuard guard(x.device());
+    int max_shared = 0;
+    C10_CUDA_CHECK(cudaDeviceGetAttribute(&max_shared, cudaDevAttrMaxSharedMemoryPerBlockOptin, x.get_device()));
+    cudaFuncAttributes attr;
+    C10_CUDA_CHECK(cudaFuncGetAttributes(&attr, quantize_row));
+    TORCH_CHECK(x.size(1) <= (max_shared - attr.sharedSizeBytes)/sizeof(float),
+                "K exceeds the on-chip residual capacity on this device");
+    const int rows = x.size(0), k = x.size(1);
+    if (k*sizeof(float) > attr.maxDynamicSharedSizeBytes)
+        C10_CUDA_CHECK(cudaFuncSetAttribute(quantize_row, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                            max_shared - attr.sharedSizeBytes));
+    auto q = at::empty({terms, rows, k/2}, x.options().dtype(at::kByte));
+    auto sf = at::empty({terms, rows, k/16}, q.options());
+    auto a = at::empty({terms, rows}, x.options().dtype(at::kFloat));
+    quantize_row<<<rows, THREADS, k*sizeof(float), c10::cuda::getCurrentCUDAStream()>>>(
+        reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()), q.data_ptr<uint8_t>(), sf.data_ptr<uint8_t>(),
+        a.data_ptr<float>(), rows, k, terms);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return {q, sf, a};
+}
+
+__device__ uint32_t word(const uint8_t *p) {
+    uint32_t v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+template<int T>
+__global__ void projection(const uint8_t *q, const uint8_t *sf, const float *a,
+                           const uint8_t *wq, const uint8_t *ws, const float *wg,
+                           __nv_bfloat16 *out, int m, int n, int k, int experts,
+                           int64_t expert_stride, int64_t row_stride) {
+    constexpr int capacity = T == 1 ? 16 : T == 2 ? 8 : 4;
+    const int lane = threadIdx.x % 32, g = lane/4, sub = lane%4;
+    const int col = (blockIdx.x*(blockDim.x/32) + threadIdx.x/32)*8;
+    if (col >= n) return;
+    const int e = blockIdx.z, first = blockIdx.y*16;
+    // Each lane carries one fragment from each half of the 16-row tile.
+    int64_t act[2];
+    #pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        int r = g + 8*h, route = first + r%capacity, term = r/capacity;
+        act[h] = route < m && term < T ? (int64_t(term)*experts + e)*m + route : -1;
+    }
+    const int64_t weight = int64_t(e)*n + col+g;
+    float d[4] = {};
+    const uint16_t zero = 0;
+    for (int i = 0; i < k; i += 64) {
+        uint32_t av[4] = {}, bv[2] = {};
+        #pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            if (act[h] >= 0) {
+                const uint8_t *p = q + act[h]*(k/2) + i/2 + 4*sub;
+                av[h] = word(p);
+                av[h+2] = word(p+16);
+            }
+        }
+        if (col+g < n) {
+            const uint8_t *p = wq + weight*(k/2) + i/2 + 4*sub;
+            bv[0] = word(p);
+            bv[1] = word(p+16);
+        }
+        uint32_t sa = 0, sb = 0;
+        if (sub < 2 && act[sub] >= 0) sa = word(sf + act[sub]*(k/16) + i/16);
+        if (sub == 0 && col+g < n) sb = word(ws + weight*(k/16) + i/16);
+        asm volatile(
+            "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 "
+            "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},{%10},{%11,%12},{%13},{%14,%15};"
+            : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+            : "r"(av[0]), "r"(av[1]), "r"(av[2]), "r"(av[3]), "r"(bv[0]), "r"(bv[1]),
+              "r"(sa), "h"(zero), "h"(zero), "r"(sb), "h"(zero), "h"(zero));
+    }
+    #pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const int c = col + 2*sub + j;
+        float w = c < n ? wg[e*expert_stride + c*row_stride] : 0.f;
+        float v[2] = {};
+        #pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            if (act[h] >= 0) {
+                const float global = a[act[h]], factor = w/global;
+                // Round the product once if the quotient loses its FP32 exponent.
+                v[h] = isnormal(factor) ? d[2*h+j] * factor : float(double(d[2*h+j])*w/global);
+            }
+            if (T == 1 && act[h] >= 0 && c < n)
+                out[act[h]*n+c] = __float2bfloat16(v[h]);
+        }
+        if (T > 1) {
+            float sum = v[0] + v[1];
+            if (T >= 3) sum += __shfl_down_sync(FULL, sum, 16);
+            if (g < capacity && g < m && c < n)
+                out[(int64_t(e)*m+g)*n+c] = __float2bfloat16(sum);
+        }
+    }
+}
+
+at::Tensor gemm(at::Tensor q, at::Tensor sf, at::Tensor a, at::Tensor wq, at::Tensor ws,
+                at::Tensor wg, int terms) {
+    TORCH_CHECK(q.is_cuda() && q.dim() == 3 && q.numel() && q.size(2)%32 == 0 &&
+                (wq.dim() == 2 || wq.dim() == 3) && wq.size(-1) == q.size(2) && wq.numel(),
+                "invalid activation or weight codes");
+    for (const auto &p : {q, sf, wq, ws})
+        TORCH_CHECK(p.device() == q.device() && p.is_contiguous() && p.scalar_type() == at::kByte,
+                    "codes and scales must be contiguous CUDA bytes on the same device");
+    for (const auto &p : {a, wg})
+        TORCH_CHECK(p.device() == q.device() && p.scalar_type() == at::kFloat, "invalid FP32 global scales");
+    int64_t experts = wq.dim() == 3 ? wq.size(0) : 1, n = wq.size(-2), k = 2*q.size(2);
+    int64_t m = q.size(1)/experts, t = q.size(0);
+    TORCH_CHECK(q.size(1)%experts == 0 && t <= 4 && terms >= 1 && terms <= t &&
+                (terms == 1 || m <= (terms == 2 ? 8 : 4)), "invalid expert bucket or term count");
+    TORCH_CHECK(a.is_contiguous() && a.sizes() == q.sizes().slice(0, 2) &&
+                wg.sizes() == wq.sizes().slice(0, wq.dim()-1) &&
+                sf.sizes() == at::IntArrayRef({t, q.size(1), k/16}) && ws.dim() == wq.dim() &&
+                ws.sizes().slice(0, ws.dim()-1) == wg.sizes() && ws.size(-1) == k/16, "invalid scale shape");
+    TORCH_CHECK(experts <= 65535 && m <= 16*65535 && n <= INT_MAX-64 && k <= INT_MAX-64, "GEMM exceeds grid");
+    c10::cuda::CUDAGuard guard(q.device());
+    auto out = at::empty({experts, m, n}, a.options().dtype(at::kBFloat16));
+    dim3 grid((n+63)/64, (m+15)/16, experts);
+    auto kernel = terms == 1 ? projection<1> : terms == 2 ? projection<2> :
+                  terms == 3 ? projection<3> : projection<4>;
+    kernel<<<grid, THREADS, 0, c10::cuda::getCurrentCUDAStream()>>>(
+        q.data_ptr<uint8_t>(), sf.data_ptr<uint8_t>(), a.data_ptr<float>(), wq.data_ptr<uint8_t>(),
+        ws.data_ptr<uint8_t>(), wg.data_ptr<float>(), reinterpret_cast<__nv_bfloat16*>(out.data_ptr()),
+        m, n, k, experts, wq.dim() == 3 ? wg.stride(0) : 0, wg.stride(-1));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return wq.dim() == 2 ? out[0] : out;
+}
+} // namespace
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("quantize", &quantize);
+    m.def("gemm", &gemm);
+}

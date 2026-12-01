@@ -526,6 +526,19 @@ It is not numerical, native or serving qualification; those `*_qualification_inh
 Derived (inherited) timing, and tables without v3 scoped semantics, publish `menu_admitted` false.
 Held, failed, unsupported and pending results keep their refusal status and carry no `menu_admitted` key.
 
+## Experimental multi-term NVFP4 projection
+
+`tessera.multi_term_nvfp4` packs one to four activation terms into a Blackwell 16-row MMA tile.
+The fused quantizer reads a BF16 row once. Each term encodes the FP32 residual with E2M1 nibbles and one UE4M3 scale per 16 values.
+Each term and row has its own FP32 quantization multiplier.
+The activation storage per row is `T * (K/2 + K/16 + 4)` bytes.
+The kernel requires enough shared memory for one FP32 residual row.
+
+Two terms fit eight routes per expert. Three and four terms fit four routes.
+Larger buckets use term zero. The kernel accepts dense weights and equal-sized expert buckets with row-major scale bytes.
+The experimental entry point returns BF16 projections. Its optional SwiGLU applies to stacked gate and up outputs.
+The [GB10 measurement](measurements/2026-12-01-nvfp4-multi-term-reevaluation.md) evaluates this standalone path.
+
 ## Register-direct routed kernel (stage 1; not selected)
 
 `tessera.regdirect_routed` owns the register-direct routed T-8 kernel (`serving/csrc/regdirect_routed.cu`).
