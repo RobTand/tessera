@@ -25,10 +25,9 @@ def digest(tensor):
     return hashlib.sha256(tensor.contiguous().cpu().view(torch.uint8).numpy().tobytes()).hexdigest()
 
 
-def weight_planes(w):
+def stock_planes(w, a):
     from vllm import _custom_ops as ops
 
-    a = 2688 / w.float().abs().max()
     q, sf = ops.scaled_fp4_quant(w, a.reshape(1), is_sf_swizzled_layout=False)
     return q, sf.reshape(w.shape[0], -1).view(torch.uint8), a.reciprocal()
 
@@ -53,13 +52,19 @@ def accuracy(model, capture):
         down = (torch.nn.functional.silu(gate) * up).bfloat16()
         for proj, w in weights.items():
             inputs = down if proj == "down_proj" else x
-            weight = weight_planes(w)
+            weight = stock_planes(w, 2688 / w.float().abs().max())
             decoded = dequantize_nvfp4_weight(weight)
             bf16 = (inputs @ w.T).double()
             ceiling = (inputs.double() @ decoded.T).bfloat16().double()
             scale8 = inputs.float().abs().amax(-1, keepdim=True) / 448
             fp8 = (inputs / torch.where(scale8 == 0, 1., scale8)).clamp(-448, 448).to(torch.float8_e4m3fn)
             predictions = {"W4A16": ceiling, "W4A8": ((fp8.double()*scale8) @ decoded.T).bfloat16()}
+            # Use the static input multiplier from the routed E2M1 geometry benchmark.
+            static = torch.full((), 896., device=x.device)
+            aq, asc, _ = stock_planes(inputs, static)
+            predictions["stock"] = torch.cat([
+                nvfp4_multi_term_gemm((codes[None], scales[None], static.expand(1, 4).contiguous()), weight)
+                for codes, scales in zip(aq.split(4), asc.split(4))])
             # All arms see the same 256 captured rows in four-route buckets.
             for t in (1, 2, 3, 4):
                 predictions[f"T{t}"] = torch.cat([
@@ -131,7 +136,7 @@ def measure(call, flush, m, sampler):
 def timing(n, k, record, save):
     gen = torch.Generator(device="cuda").manual_seed(20261201)
     w = torch.randn((n, k), device="cuda", dtype=torch.bfloat16, generator=gen)
-    weight = weight_planes(w)
+    weight = stock_planes(w, 2688 / w.float().abs().max())
     inputs = torch.randn((8, k), generator=gen, device="cuda", dtype=torch.bfloat16)
     props = torch.cuda.get_device_properties(0)
     flush = torch.ones(2*props.L2_cache_size // 4, device="cuda")
