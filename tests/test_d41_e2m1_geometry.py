@@ -458,3 +458,9 @@ def test_a4_expert_base_products(a4_pointer_products):
               "lut_ptr", "label_lut_ptr", "code_ptr"), "wire": ("body", "codes", "initial", "nibbles", "lut")}
     for plane in planes[kind]:
         check(plane)
+
+
+@pytest.mark.parametrize("a4_pointer_products", ["dense", "grouped", "wire"], indirect=True)
+def test_a4_output_row_products(a4_pointer_products):
+    kind, check = a4_pointer_products
+    check({"dense": "out_ptr", "grouped": "partial_ptr", "wire": "out"}[kind])
