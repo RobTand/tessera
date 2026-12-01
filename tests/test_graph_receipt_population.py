@@ -1,13 +1,4 @@
-"""CPU population/independence regressions for #1258.
-
-Producer integrations use raw evidence; verifier attacks use an independent
-in-memory positive from test_graph_receipt_population_isolation (#1532).
-
-These are protocol fixtures, not GPU/compiled qualification. The legacy AST
-fallback reads the runner's own roster without executing its unsafe startup;
-after extraction the fixture reads CASES from the import-safe runner instead.
-No second case roster or receipt-supplied expected total lives in these tests.
-"""
+"""Use raw producer evidence and independent verifier receipts for #1258."""
 from __future__ import annotations
 
 import ast
@@ -65,8 +56,7 @@ def _pass(directory, name):
                 "index": index, "prompt_token_ids": list(range(offset, offset + length)),
                 "token_ids": [42] * tokens,
                 "logprobs": {"token_logprobs": [-0.5] * tokens,
-                             "top_logprobs": [{str(t): -float(t) for t in range(20)}
-                                              for _ in range(tokens)]},
+                             "top_logprobs": [{"0": -0.0}] * tokens},
             })
         _write(directory / f"{name}.eq.{case}.json", {"choices": choices})
         summary[case] = {"batch": len(specs), "lengths": [n for n, _ in specs],
@@ -101,8 +91,7 @@ def _arm(receipts, model, name, eager):
         _pass(directory, p)
 
 
-@pytest.fixture
-def inputs(tmp_path):
+def _new_inputs(tmp_path):
     model = tmp_path / "model"
     model.mkdir()
     _write(model / "config.json", {"index_topk": 2048})
@@ -113,6 +102,21 @@ def inputs(tmp_path):
     manifest = tmp_path / "manifest.json"
     _write(manifest, {n: {"flux_job_id": "fixture-" + n} for n in ("e1", "e2", "g")})
     return receipts, manifest, tmp_path / "receipt.json", model
+
+
+@pytest.fixture
+def inputs(tmp_path):
+    return _new_inputs(tmp_path)
+
+
+@pytest.fixture(scope="module")
+def complete_population(tmp_path_factory):
+    _valid(_new_inputs(tmp_path_factory.mktemp("graph-receipt")))
+
+
+@pytest.fixture
+def attack_inputs(complete_population, inputs):
+    return inputs
 
 
 def _produce(inputs, eager="e1,e2", graph="g"):
@@ -154,22 +158,20 @@ def _valid(inputs):
 
 
 def _text_keyed_maps_remain_valid(inputs):
-    # The live runner requests top-20 but not ID-keyed map keys. Decoded
-    # strings may collide; the sampled token may also add a 21st key. Do not
-    # reintroduce the historical repair's incompatible 20-key minimum.
-    for keys in (1, 19, 21, 20):
+    # Decoded strings can collide, and the sampled token can add a 21st key.
+    cases = _cases()
+    for keys in (19, 21, 20, 1):
+        top = {str(i): -float(i) for i in range(keys)}
         for arm in ("e1", "e2", "g"):
             directory = inputs[0] / arm
             for name in (arm, f"{arm}-r2"):
                 path = directory / f"{name}.eq.summary.json"
                 summary = json.loads(path.read_text())
-                for case in _cases():
+                for case in cases:
                     raw = directory / f"{name}.eq.{case}.json"
                     record = json.loads(raw.read_text())
                     for choice in record["choices"]:
-                        choice["logprobs"]["top_logprobs"] = [
-                            {str(i): -float(i) for i in range(keys)}
-                            for _ in choice["token_ids"]]
+                        choice["logprobs"]["top_logprobs"] = [top] * len(choice["token_ids"])
                     summary[case]["digests"] = [_digest(c) for c in record["choices"]]
                     _write(raw, record)
                 _write(path, summary)
@@ -244,12 +246,11 @@ def test_runner_exposes_its_population_without_startup_io(monkeypatch):
     "self-consistent-wrong-geometry",
 ])
 @pytest.mark.parametrize("role", ["g", "e1"])
-def test_producer_requires_complete_consistent_population(inputs, damage, role):
-    _valid(inputs)  # complete valid production and verify are exercised before every attack
+def test_producer_requires_complete_consistent_population(attack_inputs, damage, role):
     if damage == "positive-partial" and role == "g":
-        _text_keyed_maps_remain_valid(inputs)
-        _pooled_outcomes_remain_valid(inputs)
-    directory = inputs[0] / role
+        _text_keyed_maps_remain_valid(attack_inputs)
+        _pooled_outcomes_remain_valid(attack_inputs)
+    directory = attack_inputs[0] / role
     cases = _cases()
     for name in (role, f"{role}-r2"):
         path = directory / f"{name}.eq.summary.json"
@@ -292,35 +293,34 @@ def test_producer_requires_complete_consistent_population(inputs, damage, role):
         case = next(c for c, (specs, _) in cases.items() if len(specs) > 1)
         for arm in ("e1", "e2"):
             for suffix in ("", "-r2"):
-                (inputs[0] / arm / f"{arm}{suffix}.eq.{case}.json").write_bytes(
-                    (inputs[0] / "g" / f"g{suffix}.eq.{case}.json").read_bytes())
+                (attack_inputs[0] / arm / f"{arm}{suffix}.eq.{case}.json").write_bytes(
+                    (attack_inputs[0] / "g" / f"g{suffix}.eq.{case}.json").read_bytes())
                 if damage == "self-consistent-wrong-geometry":
-                    path = inputs[0] / arm / f"{arm}{suffix}.eq.summary.json"
+                    path = attack_inputs[0] / arm / f"{arm}{suffix}.eq.summary.json"
                     summary = json.loads(path.read_text())
                     summary[case]["lengths"][0] += 1
                     _write(path, summary)
     # A matching long screen cannot replace equality cases.
     for arm in ("e1", "e2", "g"):
-        directory = inputs[0] / arm
+        directory = attack_inputs[0] / arm
         _write(directory / f"{arm}-long.eq.summary.json", {
             "_admission": "paused", "screen": {"batch": 1}})
         _write(directory / f"{arm}-long.eq.screen.json", {"choices": [{
             "index": 0, "prompt_token_ids": [1] * 2100, "token_ids": [42],
             "logprobs": {"top_logprobs": [{"42": -0.5}]}}]})
-    _refused(inputs)
+    _refused(attack_inputs)
 
 
 @pytest.mark.parametrize("top", [
     {}, {str(i): -float(i) for i in range(22)}, {"text": float("inf")},
     {"text": True}, [],
 ], ids=["empty", "oversized", "nonfinite", "boolean", "nonmap"])
-def test_producer_requires_valid_matching_raw_logprobs(inputs, top):
-    _valid(inputs)
+def test_producer_requires_valid_matching_raw_logprobs(attack_inputs, top):
     # An invalid wire representation is not evidence even when every run agrees.
     # Recompute the digest to isolate raw validity from summary integrity.
     case = next(iter(_cases()))
     for arm in ("e1", "e2", "g"):
-        directory = inputs[0] / arm
+        directory = attack_inputs[0] / arm
         for name in (arm, f"{arm}-r2"):
             path = directory / f"{name}.eq.summary.json"
             summary = json.loads(path.read_text())
@@ -331,42 +331,39 @@ def test_producer_requires_valid_matching_raw_logprobs(inputs, top):
             summary[case]["digests"] = [_digest(c) for c in record["choices"]]
             _write(raw, record)
             _write(path, summary)
-    _refused(inputs)
+    _refused(attack_inputs)
 
 
-def test_producer_requires_both_eager_passes(inputs):
-    _valid(inputs)
+def test_producer_requires_both_eager_passes(attack_inputs):
     # Graph membership remains complete against e2. A missing eager pass still
     # invalidates the declared population; it must not be silently dropped.
-    (inputs[0] / "e1" / "e1-r2.eq.summary.json").unlink()
-    _refused(inputs)
+    (attack_inputs[0] / "e1" / "e1-r2.eq.summary.json").unlink()
+    _refused(attack_inputs)
 
 
 @pytest.mark.parametrize("attack", ["overlap", "duplicate-eager", "duplicate-graph", "pass-alias"])
-def test_producer_requires_independent_role_and_pass_names(inputs, attack):
-    _valid(inputs)
+def test_producer_requires_independent_role_and_pass_names(attack_inputs, attack):
     if attack == "pass-alias":
-        _arm(inputs[0], inputs[3], "g-r2", True)
-        _refused(inputs, eager="g-r2")
+        _arm(attack_inputs[0], attack_inputs[3], "g-r2", True)
+        _refused(attack_inputs, eager="g-r2")
     else:
         roles = {"overlap": {"graph": "e1"},
                  "duplicate-eager": {"eager": "e1,e1,e2"},
                  "duplicate-graph": {"graph": "g,g"}}[attack]
-        _refused(inputs, **roles)
+        _refused(attack_inputs, **roles)
 
 
 @pytest.mark.parametrize("reverse", [False, True])
-def test_producer_refuses_conflicting_equality_basenames_in_either_order(inputs, reverse):
-    _valid(inputs)
+def test_producer_refuses_conflicting_equality_basenames_in_either_order(attack_inputs, reverse):
     case = next(iter(_cases()))
     name = "g.eq.summary.json"
-    genuine = json.loads((inputs[0] / "g" / name).read_text())
-    _write(inputs[0] / "e2" / name, genuine)
-    _valid(inputs)  # byte-identical shared evidence is not a conflict
+    genuine = json.loads((attack_inputs[0] / "g" / name).read_text())
+    _write(attack_inputs[0] / "e2" / name, genuine)
+    _valid(attack_inputs)  # byte-identical shared evidence is not a conflict
     forged = copy.deepcopy(genuine)
     forged[case]["digests"][0] = "0" * 64
-    _write(inputs[0] / "e1" / name, forged)
-    _refused(inputs, eager="e2,e1" if reverse else "e1,e2")
+    _write(attack_inputs[0] / "e1" / name, forged)
+    _refused(attack_inputs, eager="e2,e1" if reverse else "e1,e2")
 
 
 @pytest.mark.parametrize("attack", [
