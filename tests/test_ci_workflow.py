@@ -124,6 +124,7 @@ def test_pure_job_runs_on_release_tags_and_fork_prs_only():
     assert [line.strip() for line in publish.splitlines() if "pip install " in line] == [
         "- run: python -m pip install -r tools/ci/gate_requirements.txt"
     ]
+    assert "cache:" not in publish, "publish runs with PyPI OIDC credentials and must not restore pip caches"
 
 
 def test_publish_gates_the_tag_before_it_builds_anything():
