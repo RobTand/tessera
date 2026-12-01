@@ -1,4 +1,5 @@
 """Run the fragment decode, both MMA operands and the epilogues on the RTX 3080."""
+import ctypes
 import functools
 
 import pytest
@@ -31,6 +32,18 @@ def case(mode, experts):
         reference.append(decode_fragment(wire, tab).reshape(p, rows, k))
     planes = fragment_stack(mode, blocks)
     return rd.prepare(**planes, device="cuda"), torch.stack(reference), planes
+
+
+def test_packed_widening_on_device():
+    from tessera import sm86_regdirect as rd
+    words = torch.empty(256, device="cuda", dtype=torch.int32)
+    probe = rd._native(words.device).sm86_widen_table
+    probe.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    torch.cuda.check_error(probe(words.data_ptr(), torch.cuda.current_stream().cuda_stream))
+    codes = torch.arange(256, dtype=torch.uint8)
+    bits = codes.view(torch.float8_e4m3fn).half().view(torch.int16).int() & 65535
+    bits[127], bits[255] = 0x7e00, 0xfe00
+    assert torch.equal(words.cpu(), bits | (bits.flip([0]) << 16))
 
 
 @pytest.mark.parametrize("mode", [0, 2])
@@ -72,7 +85,7 @@ def test_integer_products_against_fp64(m, experts, mode, mul, a_mode):
     gen = torch.Generator().manual_seed(m)
     x = torch.randint(-2, 3, (xrows, k), generator=gen).half()
     scale = (torch.arange(xrows) % 3 + 1).float() / 4 if a_mode == "e4m3" else None
-    # These quarter-integers exercise FP16 input precision beyond integer FP8 cases.
+    # The 1/128 offset exercises values between FP8 grid points.
     if a_mode == "fp16":
         x += 1 / 128
     packed = x.to(torch.float8_e4m3fn).view(torch.uint8) if scale is not None else x

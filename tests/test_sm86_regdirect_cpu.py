@@ -24,11 +24,13 @@ def test_all_widening_bits(tmp_path):
     lib = tmp_path / "widen.so"
     subprocess.run([os.environ.get("CXX", "c++"), "-std=c++17", "-x", "c++",
                     "-shared", "-fPIC", src, "-o", lib], check=True)
-    widen = ctypes.CDLL(str(lib)).sm86_widen
-    widen.argtypes, widen.restype = [ctypes.c_uint8], ctypes.c_uint16
+    widen = ctypes.CDLL(str(lib)).sm86_widen_pair
+    widen.argtypes, widen.restype = [ctypes.c_uint8, ctypes.c_uint8], ctypes.c_uint32
     codes = torch.arange(256, dtype=torch.uint8)
     finite = (codes & 127) != 127
-    actual = torch.tensor([widen(b) for b in range(256)])
+    packed = torch.tensor([widen(b, 255-b) for b in range(256)])
+    actual = packed & 65535
+    assert torch.equal(packed >> 16, actual.flip([0]))
     expected = codes.view(torch.float8_e4m3fn).half().view(torch.int16).int() & 65535
     assert finite.sum() == 254
     assert torch.equal(actual[finite], expected[finite])
