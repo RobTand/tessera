@@ -40,19 +40,19 @@ __global__ void peak(float* out, unsigned bits, int loops) {
 }
 
 template<class Launch>
-float median_ms(Launch launch) {
+float median_ms(void* out, Launch launch) {
     cudaEvent_t start, stop;
     CUDA(cudaEventCreate(&start));
     CUDA(cudaEventCreate(&stop));
-    launch();
-    CUDA(cudaDeviceSynchronize());
     float times[7];
-    for (float& ms : times) {
+    for (int sample = -1; sample < 7; ++sample) {
+        CUDA(cudaMemset(out, 0xff, sizeof(float)));
         CUDA(cudaEventRecord(start));
         launch();
+        CUDA(cudaGetLastError());
         CUDA(cudaEventRecord(stop));
         CUDA(cudaEventSynchronize(stop));
-        CUDA(cudaEventElapsedTime(&ms, start, stop));
+        if (sample >= 0) CUDA(cudaEventElapsedTime(&times[sample], start, stop));
     }
     CUDA(cudaEventDestroy(start));
     CUDA(cudaEventDestroy(stop));
@@ -66,7 +66,7 @@ void measure_mma(float* out, int sms) {
     const unsigned one = kind == F16 ? 0x3c003c00 : kind == BF16 ? 0x3f803f80 : 0x3f800000;
     for (int per_sm : {1, 2, 4}) {
         const int blocks = per_sm * sms;
-        float ms = median_ms([&] { peak<kind, chains><<<blocks, threads>>>(out, one, loops); });
+        float ms = median_ms(out, [&] { peak<kind, chains><<<blocks, threads>>>(out, one, loops); });
         float check;
         CUDA(cudaMemcpy(&check, out, sizeof(float), cudaMemcpyDeviceToHost));
         if (check != chains * loops * k * 4) std::exit(2);
@@ -141,12 +141,15 @@ int main() {
     }
     CUDA(cudaMalloc(&buffer, bytes));
     std::printf("{\"bandwidth_gpu_used_mib\":%d}\n", gpu_used_mib());
+    CUDA(cudaMemset(buffer, 0xff, sizeof(*buffer)));
     fill<<<blocks, threads>>>(buffer, bytes / 4);
-    float read_ms = median_ms([&] {
+    CUDA(cudaGetLastError());
+    float read_ms = median_ms(scratch, [&] {
         read_vectors<<<blocks, threads>>>(reinterpret_cast<uint4*>(buffer), bytes / 16, scratch);
     });
-    float copy_ms = median_ms([&] {
-        CUDA(cudaMemcpyAsync(buffer + bytes / 8, buffer, bytes / 2, cudaMemcpyDeviceToDevice));
+    auto* dest = buffer + bytes / 8;
+    float copy_ms = median_ms(dest, [&] {
+        CUDA(cudaMemcpyAsync(dest, buffer, bytes / 2, cudaMemcpyDeviceToDevice));
     });
     std::printf("{\"buffer_bytes\":%d,\"read_ms\":%.7g,\"copy_ms\":%.7g}\n", bytes, read_ms, copy_ms);
     CUDA(cudaFree(buffer));
@@ -163,8 +166,10 @@ int main() {
         if (n < 0 || n > 16) return 1;
         for (int i = 0; i < n; ++i) if (std::scanf("%f %f", &prod.a[i], &prod.b[i]) != 2) return 1;
         for (Kind kind : {F16, BF16}) {
+            CUDA(cudaMemset(out, 0xff, sizeof(float)));
             if (kind == F16) arithmetic<F16><<<1,32>>>(prod, out);
             else arithmetic<BF16><<<1,32>>>(prod, out);
+            CUDA(cudaGetLastError());
             float result;
             CUDA(cudaMemcpy(&result, out, sizeof(float), cudaMemcpyDeviceToHost));
             std::printf("{\"case\":\"%s\",\"kind\":\"%s\",\"result\":%.17g}\n", name, names[kind], result);
