@@ -48,7 +48,7 @@ int execute(Params p, int* info, int repeats) {
     info[3] = dynamic;
     info[4] = attr.localSizeBytes;
     const int grid = info[5] * info[0];
-    for (int i = 0; i < repeats; ++i) kernel<<<grid, THREADS>>>(p);
+    for (int i = 0; i < repeats; ++i) kernel<<<grid, THREADS, dynamic>>>(p);
     return cudaGetLastError();
 }
 
