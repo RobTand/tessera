@@ -108,6 +108,8 @@ ts_py_library(
         "csrc/check_rdna_wmma_arith.py",
     ],
     data = [
+        "//src/tessera:serving/csrc/rdna_quant.cuh",
+        "//src/tessera:serving/csrc/rdna_wmma.cuh",
         "csrc/test_rdna_wmma_arith.hip",
     ],
 )

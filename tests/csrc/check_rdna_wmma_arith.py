@@ -158,11 +158,14 @@ def validate(receipt, *, arch, mode):
     require(arch in ARCHES and mode in ("compile-only", "live"), "requested scope")
     require(mode != "live" or arch == "gfx1201", "gfx1151 is compile-only")
     live = mode == "live"
-    fields = {"schema", "mode", "arch", "compiler", "code_object_sha256", "quant_input_types", "kernels"}
+    fields = {"schema", "mode", "arch", "compiler", "code_object_sha256", "source_sha256", "quant_input_types", "kernels"}
     require(isinstance(receipt, dict) and set(receipt) == fields | ({"device", "probes"} if live else set()), "fields")
     require((receipt["schema"], receipt["arch"], receipt["mode"]) == (SCHEMA, arch, mode), "scope")
     require(isinstance(receipt["compiler"], str) and receipt["compiler"].strip(), "compiler")
     require(isinstance(receipt["code_object_sha256"], str) and re.fullmatch("[0-9a-f]{64}", receipt["code_object_sha256"]), "SHA-256")
+    sources = receipt["source_sha256"]
+    require(isinstance(sources, dict) and set(sources) == {"rdna_wmma.cuh", "rdna_quant.cuh", "test_rdna_wmma_arith.hip"}
+            and all(isinstance(h, str) and re.fullmatch("[0-9a-f]{64}", h) for h in sources.values()), "source SHA-256")
     require(receipt["quant_input_types"] in (["c10::BFloat16", "c10::Half"], ["hip_bfloat16", "_Float16"]), "quant input types")
     expected = kernels(arch)
     require(isinstance(receipt["kernels"], dict) and receipt["kernels"].keys() == expected.keys(), "kernel population")
@@ -250,8 +253,10 @@ def main():
             parser.error(f"{tool} is required with hipcc")
         return prog
 
+    sources = (here / "test_rdna_wmma_arith.hip", here.parents[1] / "src/tessera/serving/csrc/rdna_quant.cuh",
+               here.parents[1] / "src/tessera/serving/csrc/rdna_wmma.cuh")
     common = [hipcc, f"--offload-arch={args.arch}", "-std=c++17", "-O2", "-fno-fast-math",
-              "-I" + str(here.parents[1] / "src/tessera/serving/csrc"), str(here / "test_rdna_wmma_arith.hip")]
+              "-I" + str(sources[1].parent), sources[0]]
     include = args.torch_include
     if include is None and (spec := importlib.util.find_spec("torch")) is not None:
         include = Path(spec.origin).parent / "include"
@@ -263,6 +268,7 @@ def main():
         isa = subprocess.check_output([llvm("llvm-objdump"), "-d", f"--mcpu={args.arch}", obj], text=True)
         version = subprocess.check_output([hipcc, "--version"], text=True).splitlines()
         receipt = dict(schema=SCHEMA, arch=args.arch, mode="compile-only",
+                       source_sha256={p.name: sha256(p.read_bytes()).hexdigest() for p in sources},
                        quant_input_types=["c10::BFloat16", "c10::Half"] if include else ["hip_bfloat16", "_Float16"],
                        compiler="\n".join(line for line in version if "version" in line.lower()),
                        code_object_sha256=sha256(obj.read_bytes()).hexdigest(), kernels=inspect(args.arch, notes, isa))

@@ -27,6 +27,7 @@ def control(arch, live):
                                                 vgpr_spills=0, isa=isa)
     receipt = dict(schema="tessera.rdna-wmma-arith-receipt.v1", arch=arch,
                    mode="live" if live else "compile-only", compiler="AMD clang version 21.0.0",
+                   source_sha256=dict.fromkeys(("rdna_wmma.cuh", "rdna_quant.cuh", "test_rdna_wmma_arith.hip"), "03" * 32),
                    code_object_sha256="ab" * 32, quant_input_types=["hip_bfloat16", "_Float16"], kernels=kernels)
     if live:
         receipt["device"] = dict(arch=arch, name="RX 9070 XT", wave_size=32)

@@ -10340,7 +10340,9 @@ Its binding needs no hipBLASLt headers.
 The FP8 quantizer reads eight aligned inputs per lane and writes eight code bytes.
 It keeps up to 8,192 inputs per row in registers. Longer rows make two passes.
 Offset rows and partial vectors use scalar accesses. Four adjacent lanes quantize each E2M1 group.
-A full wave reads 256 consecutive input bytes and writes 64 packed bytes.
+Lane `t` reads bytes `8t` through `8t+7` from the wave base. A full wave writes 64 packed bytes.
+With a 128-byte-aligned base, the wave reads two 128-byte lines.
+A whole group per lane would space 16-byte loads 32 bytes apart and touch eight lines per instruction.
 
 `tests/csrc/check_rdna_wmma_arith.py` hashes the HIP code object and checks its instructions, registers and spills.
 On `gfx1201` it loads that object to measure FP8 subnormals, NaNs, folded FP16 products, rounding, alignment and K-group cancellation.
