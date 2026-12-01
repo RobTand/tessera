@@ -567,8 +567,11 @@ Adjacent blocks share the N tiles of one expert's M tile. Each block reads its t
 
 Dense down uses 16, 32 or 64 activation rows per tile. Dense gate/up uses 16 or 32.
 Each wave decodes a weight fragment once for all the activation rows in its tile.
-Routed down can also use 64 rows. Routed gate/up can use 32. The route count bounds how many 16-row subtiles one expert can use.
-The kernel uses the corresponding expert prefix and skips WMMA for empty 16-row subtiles.
+Routed down can also use 64 rows. Routed gate/up can use 32.
+For more than 16 routes, eager routing reads the largest expert count once when it constructs the route table.
+It widens the tile only if an expert needs another 16- or 32-row tile. Forward reuses this choice.
+Graph capture uses the average expert count to keep the launch width fixed across replays.
+The kernel skips activation loads and WMMA for empty 16-row subtiles.
 It dispatches once per contiguous rate run. Each half-wave reads one 16-byte seed vector at a common address.
 The lane's shift discards seed bits outside the window.
 At R4, three 16-lane shifts build the histories for all eight columns. Within each R4 run, forward prefetches the next group's wire and activations.

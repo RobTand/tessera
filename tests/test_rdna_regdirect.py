@@ -252,22 +252,33 @@ def test_cancelling_wmma_residual():
             check_projection(bad, *reference)
 
 
-def test_skewed_route_prefix_matches_projection(monkeypatch):
+@pytest.mark.parametrize("counts,down,gate", [
+    ([16] * 8, 16, 16), ([0] * 4 + [32] * 4, 32, 32), ([0] * 6 + [64] * 2, 64, 32),
+    ([0, 0, 65, 0, 0, 0, 0, 0], 64, 32),
+])
+def test_route_width_uses_live_expert_counts(monkeypatch, counts, down, gate):
     from tessera import rdna_regdirect as rd
     from tessera.rdna_fragment_wire import repack_codes
 
-    # All 65 routes use expert 2. Average occupancy is below 16.
-    ids = torch.full((65, 1), 2)
-    routing = rd.route(ids, torch.ones(65, 1), 8)
+    ids = torch.repeat_interleave(torch.arange(8), torch.tensor(counts))[:, None]
+    routing = rd.route(ids, torch.ones_like(ids).float(), 8)
     calls = []
     monkeypatch.setattr(rd, "_extension", lambda _: SimpleNamespace(run=lambda *args: calls.append(args)))
-    for p, group, width in ((1, "down", 64), (2, "gate_up", 32)):
+    for p, group, width in ((1, "down", down), (2, "gate_up", gate)):
         w = repack_codes(torch.zeros(8, p, 1, 16, dtype=torch.uint8), (1,) * 16,
                          projection_group=group, window_bits=10)
         rd.forward(w, torch.zeros(1024, dtype=torch.uint8), torch.ones(8, p, 1),
-                   torch.zeros(65, 16, dtype=torch.uint8), torch.ones(65), routing=routing)
+                   torch.zeros(ids.numel(), 16, dtype=torch.uint8), torch.ones(ids.numel()), routing=routing)
         assert calls[-1][-1] == width
-        assert calls[-1][2][2].tolist() == [0, 0, 0] + [(65 + width - 1) // width] * 6
+        tiles = torch.tensor([0, *((n + width - 1) // width for n in counts)])
+        assert torch.equal(calls[-1][2][2], tiles.cumsum(0))
+
+
+@pytest.mark.parametrize("bad", [-1, 8])
+def test_route_rejects_bad_expert_id(bad):
+    from tessera import rdna_regdirect as rd
+    with pytest.raises(GrammarError, match="expert_ids.*8"):
+        rd.route(torch.tensor([[7, bad]]), torch.ones(1, 2), 8)
 
 
 @pytest.mark.skipif(not torch.version.hip or not torch.cuda.is_available(), reason="requires a ROCm device")

@@ -249,6 +249,7 @@ __global__ __launch_bounds__(128) void kernel(Params p, unsigned items) {
     if constexpr (!Dump) {
         #pragma unroll
         for (int m = 0; m < MT; ++m) {
+            if (m && 16 * m >= available) continue;
             int offset = 16 * m + (lane & 15);
             // WMMA rows are independent. Discarded lanes can read the last valid row.
             int pos = begin + min(offset, available - 1), flat = p.sorted ? p.sorted[pos] : pos;
@@ -275,7 +276,7 @@ __global__ __launch_bounds__(128) void kernel(Params p, unsigned items) {
                     int64_t col;
                 };
                 auto load = [&](int step) {
-                    Group g;
+                    Group g{};
                     g.col = int64_t(p.kperm[int64_t(e) * p.groups + step]) * 16;
                     #pragma unroll
                     for (int proj = 0; proj < P; ++proj) {
@@ -286,8 +287,10 @@ __global__ __launch_bounds__(128) void kernel(Params p, unsigned items) {
                     }
                     if constexpr (!Dump) {
                         #pragma unroll
-                        for (int m = 0; m < MT; ++m)
+                        for (int m = 0; m < MT; ++m) {
+                            if (m && 16 * m >= available) continue;
                             __builtin_memcpy(&g.a[m], __builtin_assume_aligned(x[m] + g.col, sizeof(Activation)), sizeof(Activation));
+                        }
                     }
                     return g;
                 };

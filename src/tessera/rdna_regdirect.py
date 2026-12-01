@@ -60,11 +60,31 @@ def _extension(x):
 
 
 def route(expert_ids, routing_weights, experts):
-    """Build prefixes up to the largest tile that one expert can use."""
-    from .routed_fused import _routing_tables
+    """Choose tile widths from the largest live expert once per routing table."""
+    from dataclasses import replace
+    import torch
+    from .routed_fused import _item_off, _routing_tables
 
-    widths = tuple(bm for bm in (16, 32, 64) if bm == 16 or expert_ids.numel() > bm // 2)
-    return _routing_tables(expert_ids, routing_weights, experts, expert_ids.device, widths)
+    experts = _count(experts, "experts")
+    if experts < 1:
+        raise GrammarError("RDNA experts must be positive")
+    # Count invalid IDs in a separate bin. An invalid scatter index would abort the GPU context.
+    safe = expert_ids.masked_fill((expert_ids < 0) | (expert_ids >= experts), experts)
+    index = _routing_tables(safe, routing_weights, experts + 1, expert_ids.device, ())
+    offsets = index.offsets[:-1]
+    counts = offsets.diff()
+    valid = offsets[-1] == index.routes
+    msg = f"RDNA expert_ids must satisfy 0 <= expert_ids < {experts}"
+    if expert_ids.is_cuda and (index.routes <= 16 or torch.cuda.is_current_stream_capturing()):
+        torch._assert_async(valid, msg)
+        # A captured launch must keep the same kernel when later batches change their IDs.
+        peak = (index.routes + experts - 1) // experts
+    else:
+        peak = int(torch.where(valid, counts.max(), -1).item())
+        if peak < 0:
+            raise GrammarError(msg)
+    prefixes = {bm: _item_off(counts, bm) for bm in (16, 32, 64) if bm == 16 or peak > bm // 2}
+    return replace(index, offsets=offsets, prefixes=prefixes)
 
 
 def _weights(wire, tables):
