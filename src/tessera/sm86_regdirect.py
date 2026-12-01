@@ -11,7 +11,7 @@ from pathlib import Path
 import torch
 
 from .regdirect_routed import GROUPS, TABLES, TILE, KSTEP, STAGE1_RATES
-from .serving.backend import backend, offload_flags, platform_token, probed_platform_token
+from .serving.backend import backend, ensure_toolchain_on_path, offload_flags, platform_token, probed_platform_token
 from .jit_build_lock import GUARDED_BUILD_SUFFIX, jit_build_lock
 
 
@@ -89,7 +89,7 @@ def resident_bytes(weight):
 
 
 def _route_tiles(routes, experts):
-    return 1 if routes <= 8 * experts else 8
+    return min(4, 1 << ((routes - 1) // (8 * experts)).bit_length())
 
 
 def geometry(*, routes, experts, rows, ks, sms, splits=None, blocks_per_sm=1, items=None):
@@ -142,7 +142,7 @@ def routes(expert_ids, experts, *, device):
 
 
 _POINTERS = _WEIGHT + ("x", "a_scale", "sorted", "items", "rw", "out", "partial", "dump", "arrivals", "x_lo", "a_scale_lo")
-_INTS = ("ks", "rows", "experts", "routes", "top_k", "items_count", "splits", "input_order")
+_INTS = ("ks", "rows", "experts", "routes", "top_k", "items_count", "splits", "input_order", "workers")
 
 
 class _Params(ctypes.Structure):
@@ -154,12 +154,13 @@ class _Params(ctypes.Structure):
 def _library(token):
     from torch.utils.cpp_extension import _get_build_directory, load
 
+    ensure_toolchain_on_path(torch)
     name = "tessera_sm86_regdirect_" + token
     build = _get_build_directory(name, False) + GUARDED_BUILD_SUFFIX
     source = Path(__file__).parent / "serving/csrc/sm86_regdirect.cu"
     with jit_build_lock(build):
         so = load(name, [str(source)], build_directory=build, is_python_module=False,
-                  extra_cuda_cflags=["-O3", "-std=c++17", *offload_flags(token)])
+                  extra_cuda_cflags=["-O3", "-std=c++17", "-lineinfo", *offload_flags(token)])
     lib = ctypes.CDLL(so)
     launch = lib.sm86_launch
     launch.argtypes = [ctypes.POINTER(_Params), ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
@@ -203,7 +204,7 @@ def dump(weight):
     e, p, rows = weight.shape
     k = weight.ks * GROUPS[weight.mode] * KSTEP
     out = torch.empty((e, p, rows, k), device=weight.device, dtype=torch.uint8)
-    _launch(weight, (None,) * 7 + (out, None, None, None), (weight.ks, rows, e, 0, 1, e, 1, 0), 0., 1, False)
+    _launch(weight, (None,) * 7 + (out, None, None, None), (weight.ks, rows, e, 0, 1, e, 1, 0, 0), 0., 1, False)
     return out
 
 
@@ -263,13 +264,17 @@ def forward(weight, x, *, a_mode, a_scale=None, routing=None, route_weight=None,
     rt = 1 if x_lo is not None else _route_tiles(n, e)
     width = 4 if x_lo is not None else 8 * rt
     count = len(items) if items is not None else (n + width - 1) // width
+    sms = torch.cuda.get_device_properties(device).multi_processor_count
+    capacity = _capacity(device, weight.mode, rt, fp16)
     _, splits = geometry(routes=n, experts=e, rows=rows, ks=weight.ks, items=count, splits=splits,
-                         sms=torch.cuda.get_device_properties(device).multi_processor_count,
-                         blocks_per_sm=_capacity(device, weight.mode, rt, fp16))
-    partial = torch.empty((splits, (2 if x_lo is not None else 1) * p, n, rows), dtype=torch.float32, device=device) if splits > 1 else None
-    arrivals = torch.zeros(count * ((rows + TILE - 1) // TILE), dtype=torch.int32, device=device) if splits > 1 else None
+                         sms=sms, blocks_per_sm=capacity)
+    partial = arrivals = None
+    if splits > 1:
+        planes = (2 if x_lo is not None else 1) * p
+        partial = torch.empty((splits, planes, n, rows), dtype=torch.float32, device=device)
+        arrivals = torch.zeros(count * ((rows + TILE - 1) // TILE), dtype=torch.int32, device=device)
     out = torch.empty((n, rows), device=device, dtype=torch.bfloat16)
     _launch(weight, (x, a_scale, sorted_ids, items, route_weight, out, partial, None, arrivals, x_lo, a_scale_lo),
-            (weight.ks, rows, e, n, top_k, count, splits, ("token", "sorted", "flat").index(order)),
+            (weight.ks, rows, e, n, top_k, count, splits, ("token", "sorted", "flat").index(order), sms * capacity),
             limit, rt, fp16)
     return out
