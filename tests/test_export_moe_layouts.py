@@ -167,7 +167,7 @@ def test_a_routed_expert_is_never_a_dense_linear(tmp_path):
     assert len(shared) == 3, f"the shared experts must stay quantizable as dense Linears: {shared}"
 
 
-def test_lfm_expert_spellings_form_one_canonical_runtime_stack(tmp_path):
+def test_lfm_expert_spellings_form_one_canonical_runtime_stack(tmp_path, monkeypatch):
     """LFM names the same runtime shards ``w1``/``w3``/``w2`` on disk.
 
     The exporter must preserve those checkpoint spellings for vLLM's
@@ -190,9 +190,13 @@ def test_lfm_expert_spellings_form_one_canonical_runtime_stack(tmp_path):
     assert stacks[stack][0]["up_proj"][0].endswith(".0.w3.weight")
     assert stacks[stack][0]["down_proj"][0].endswith(".0.w2.weight")
 
+    monkeypatch.delenv("TESSERA_FUSED_E4M3_MMA", raising=False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *args: pytest.fail("export probed the GPU"))
     planned = export.plan_expert_stack(
         stack, stacks[stack], export.grid_for("E4M3"), 1024, config=config
     )
+    assert planned["native_library"] == "e4m3mma"
     by_role = {unit["projection"]: unit for unit in planned["units"]
                if unit["expert"] == 0}
     assert by_role["gate_proj"]["wire"].endswith(".0.w1.wire")
