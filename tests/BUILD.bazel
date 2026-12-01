@@ -8714,6 +8714,7 @@ ts_py_library(
         "//tools:ci/graph_impact.sha256",
     ],
     deps = [
+        "//src/tessera:__init___cycle",
         "//tools:ci/graph_impact",
         "//tools:ci/graph_impact_tessera",
     ],
