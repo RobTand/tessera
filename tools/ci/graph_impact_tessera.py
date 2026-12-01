@@ -22,6 +22,7 @@ core's exact diagnostic key, with its reason.
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ProcessPoolExecutor
 import importlib.util
 import io
 import json
@@ -137,10 +138,20 @@ def _at(root, commit, path):
         return None
 
 
+def _measure_pair(root, base_commit):
+    try:
+        with ProcessPoolExecutor(max_workers=2) as pool:
+            head = pool.submit(measure_tree, root)
+            base = pool.submit(measure_commit, root, base_commit)
+    except (OSError, NotImplementedError):
+        return measure_tree(root), measure_commit(root, base_commit)
+    # Read worker errors outside the fallback for pool startup.
+    return head.result(), base.result()
+
+
 def check(root, base_commit, head=None, *, write_baseline=False):
     """The core's check of the change from `base_commit` to the working tree; its exit code."""
-    head = head or measure_tree(root)
-    base = measure_commit(root, base_commit)
+    head, base = _measure_pair(root, base_commit) if head is None else (head, measure_commit(root, base_commit))
     changed = set(_git(root, 'diff', '--name-only', '--no-renames', base_commit).split())
     allowlist = root / ALLOWLIST
     stored = json.loads((root / BASELINE).read_text())
@@ -194,12 +205,12 @@ def main(argv=None):
     parser.add_argument('--write-baseline', action='store_true')
     parser.add_argument('--replay', type=int, metavar='N')
     args = parser.parse_args(argv)
-    live = measure_tree(ROOT)
     if args.command == 'check' or args.write_baseline and (ROOT / BASELINE).exists():
         base = merge_base(ROOT, args.base)
         if base is None:
             sys.exit('graph-impact: no merge base; pass --base')
-        return check(ROOT, base, live, write_baseline=args.write_baseline)
+        return check(ROOT, base, write_baseline=args.write_baseline)
+    live = measure_tree(ROOT)
     print(f"U {live['u_pct']:.1f}% (LOC-weighted {live['loc_u_pct']:.1f}%), largest cycle {live['scc_max']}, "
           f"test reach median {live['reach_median']} p90 {live['reach_p90']} max {live['reach_max']}; "
           f"conftest reaches {len(live['edge_groups']['conftest_source'])} source modules; "
