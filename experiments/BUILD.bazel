@@ -2597,6 +2597,13 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "sm86/probe_sm86",
+    srcs = [
+        "sm86/probe_sm86.py",
+    ],
+)
+
+ts_py_library(
     name = "step4_cache_preflight",
     srcs = [
         "step4_cache_preflight.py",
