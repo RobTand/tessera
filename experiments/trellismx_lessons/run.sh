@@ -4,6 +4,7 @@ set -euo pipefail
 repo=$OUT/repo
 img=localhost/prismaquant/spark-vllm-nccl230@sha256:5be13705acaecc7b4aaf342a84f80d67844c9970ff8375bf9fbeecc9c98ce84a
 export TESSERA_CONTAINER_ENGINE=podman
+export FLUX_MEMORY_GIB=16
 source "$repo/experiments/runtime_image.sh"
 runtime_image_require "$img"
 echo "$RUNTIME_IMAGE_JSON" > "$OUT/image.json"
