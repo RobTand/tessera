@@ -125,3 +125,29 @@ def test_launch_refusals():
             rd.forward(weight, bad, a_mode="fp16")
     with pytest.raises(ValueError, match="a_scale"):
         rd.forward(weight, x.to(torch.uint8), a_mode="e4m3")
+
+
+@pytest.mark.parametrize("mode", [0, 2])
+@pytest.mark.parametrize("splits", [1, 2])
+def test_residual_graph_replay(mode, splits):
+    from tessera import sm86_regdirect as rd
+
+    weight, decoded, _ = case(mode, 1)
+    gen = torch.Generator().manual_seed(86)
+    hi, lo = (torch.randint(-2, 3, (4, decoded.shape[-1]), generator=gen).half().cuda()
+              for _ in range(2))
+    pack = lambda t: with_zero_row(t.to(torch.float8_e4m3fn).view(torch.uint8))
+    x, x_lo = pack(hi), pack(lo)
+    scale = torch.ones(4, device="cuda")
+    scale_lo = torch.arange(1, 5, device="cuda") / 16
+    graph = torch.cuda.CUDAGraph()
+    rd.forward(weight, x, a_mode="e4m3", a_scale=scale, splits=splits)
+    with torch.cuda.graph(graph):
+        result = rd.forward(weight, x, x_lo=x_lo, a_scale_lo=scale_lo, a_mode="e4m3",
+                            a_scale=scale, splits=splits)
+    for sign in (1, -1, 1):
+        x_lo.copy_(pack(sign * lo))
+        graph.replay()
+        expected = rd.forward(weight, with_zero_row((hi + sign * lo * scale_lo[:, None]).half()),
+                              a_mode="fp16", splits=splits)
+        assert torch.equal(result, expected)
