@@ -266,6 +266,21 @@ def test_prequantized_empty_dense_input_keeps_supported_output_column_view():
     out = backing[:, :role.rows]
     assert fe.dense_forward_quantized(role, packed, scales, out=out) is out
 
+
+def test_empty_bf16_dense_input_checks_the_output_view():
+    from test_resident_tensor_protocol import _e2m1_role
+
+    role, _ = _e2m1_role(1)
+    x = torch.empty((0, role.cols), dtype=torch.bfloat16)
+    out = torch.empty((0, role.rows + 4), dtype=x.dtype)
+    view = out[:, :role.rows]
+    assert fe.dense_forward(role, x, out=view) is view
+    with pytest.raises(GrammarError, match="out"):
+        fe.dense_forward(role, x, out=out)
+    with pytest.raises(GrammarError, match="device"):
+        fe.dense_forward(role, x.to("meta"))
+
+
 @pytest.mark.parametrize("mode", [0, 1, 2])
 def test_every_routed_launch_receives_the_bm_route_superblock_prefix(monkeypatch, mode):
     """The routed launch reads its BM-route prefix from the one route sort.
@@ -440,6 +455,76 @@ def _check(got, ref, bound, exact, what):
 def _moe(q256, cut=None, gs13=1.0, gs2=1.0):
     (gate, up, down), _ = _stack(q256, cut)
     return fe.FusedRoutedE2M1MoE.from_bundles(gate, up, down, gs13=gs13, gs2=gs2)
+
+
+@gpu
+def test_captured_forwards_own_their_work_counters(monkeypatch):
+    moe = _moe(512)
+    ids, weights = _routing(51)
+    x = _x(ids.size(0), H, "onehot", 52)
+    expected = moe.gate_up(x, ids, weights)
+    lib = fe._ext()
+    launch = lib.routed_fused_forward_fp4
+    counters = []
+
+    def record(*args):
+        counters.append(args[28])
+        return launch(*args)
+
+    monkeypatch.setattr(lib, "routed_fused_forward_fp4", record)
+    graphs = []
+    for _ in range(2):
+        graph, stream = torch.cuda.CUDAGraph(), torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.graph(graph, stream=stream):
+            output = moe.gate_up(x, ids, weights)
+        graphs.append((graph, stream, output))
+    assert counters[0].data_ptr() != counters[1].data_ptr(), "captured forwards share a work counter"
+    assert dict(moe.named_tables())["routed_fused.counters"] is moe.counters
+    for _ in range(2):
+        for graph, stream, output in graphs:
+            with torch.cuda.stream(stream):
+                output.fill_(float("nan"))
+                graph.replay()
+        for _, stream, output in graphs:
+            torch.cuda.current_stream().wait_stream(stream)
+            assert torch.equal(output, expected)
+
+
+@gpu
+def test_dense_preparation_rejects_an_unordered_permutation():
+    unit = _unit(_blobs(512)[2][0])
+    bad = _replace(unit, rep=_replace(unit.rep, perm=unit.rep.perm.flip(0)))
+    with pytest.raises(GrammarError, match="ascending column order"):
+        fe.prepare_dense_role(bad, 1.0)
+
+
+@gpu
+def test_prepared_dense_global_owns_its_value():
+    unit = _unit(_blobs(512)[2][0])
+    scale = torch.tensor(2.0, device="cuda", requires_grad=True)
+    role = fe.prepare_dense_role(unit, scale)
+    with torch.no_grad():
+        scale.fill_(4.0)
+    assert role.gs.item() == 2.0, "the caller changed the prepared activation global"
+    assert not role.gs.requires_grad and not role.ratio.requires_grad
+
+
+@gpu
+@pytest.mark.parametrize("owner", ["dense", "gate", "up", "down"])
+@pytest.mark.parametrize("weight,activation", [(torch.finfo(torch.float32).max, 0.5),
+                                               (torch.finfo(torch.float32).tiny, 2.0**24 * 2)])
+def test_preparation_requires_a_finite_positive_fp32_ratio(owner, weight, activation):
+    if owner == "dense":
+        unit = _replace(_unit(_blobs(512)[2][0]), global_scale=weight)
+        with pytest.raises(GrammarError, match="ratio"):
+            fe.prepare_dense_role(unit, activation)
+    else:
+        bundles = dict(zip(("gate", "up", "down"), _stack(512)[0]))
+        b = bundles[owner]
+        bundles[owner] = _replace(b, global_all=torch.full_like(b.global_all, weight))
+        with pytest.raises(GrammarError, match=owner + ".*ratio"):
+            fe.FusedRoutedE2M1MoE.from_bundles(**bundles, gs13=activation, gs2=activation)
 
 
 # ----------------------------------------------------------------------------- the routed launches
