@@ -10,7 +10,9 @@ namespace tessera::rdna::window {
 constexpr int family = TESSERA_RDNA_FAMILY;
 static_assert(family >= 0 && family <= 2);
 using Code = Entry<family>;
-constexpr int ar = arity<family>;
+using Tuple = WeightTuple<family>;
+constexpr int a_per_entry = family == 2 ? 2 : 1;
+constexpr int code_k = Tuple::column(group_k);
 enum Op { down, flat_pair, swiglu };
 enum Row { token, sorted, flat };
 
@@ -76,26 +78,24 @@ __device__ inline uint8_t scale_pair(const Weight& w, int g, int n, int width) {
     return static_cast<const uint8_t*>(w.scale)[int64_t(g) * (width / 2) + n / 2];
 }
 __device__ inline Code activation(Code packed, int k) {
-    return ar == 2 ? (packed >> (4 * (k & 1))) & 15 : packed;
-}
-__device__ inline Code weight_code(Code packed, int n) {
-    return ar == 2 ? RowPair::nibble(packed, n) : packed;
+    return a_per_entry == 2 ? (packed >> (4 * (k & 1))) & 15 : packed;
 }
 
 template<int L, bool Fold> __device__ float scalar_dot(const Projection& p, const Weight& w, int pos, int n) {
-    int m = p.input(pos), row = n / ar;
+    int m = p.input(pos), row = Tuple::row(n);
     float acc = 0;
     for (int g = 0; g < p.k / 16; ++g) {
         float sa = 1, sw = 1, dot = 0;
         if constexpr (family == 2) {
             sa = e4m3fn_byte_to_f32(static_cast<const uint8_t*>(p.a_scale)[int64_t(m) * (p.k / 16) + g]);
-            sw = e4m3fn_byte_to_f32(w.lut[RowPair::nibble(scale_pair(w, g, n, p.n), n)]);
+            sw = e4m3fn_byte_to_f32(w.lut[row_nibble(scale_pair(w, g, n, p.n), n)]);
         }
         for (int i = 0; i < 16; ++i) {
             int k = g * 16 + i;
-            auto c = w.wire.groups[g].get(i);
-            float a = as_float(activation(p.x[(int64_t(m) * p.k + k) / ar], k));
-            float b = as_float(weight_code(w.table[state<L>(w.wire, c, row, k)], n));
+            int col = Tuple::column(k);
+            auto c = w.wire.column(col);
+            float a = as_float(activation(p.x[(int64_t(m) * p.k + k) / a_per_entry], k));
+            float b = as_float(Tuple::value(w.table[state<L>(w.wire, c, row, col)], n, k));
             if constexpr (family == 2 && !Fold) dot = fmaf(a, b, dot);
             else acc = fmaf(a * sa, b * sw, acc);
         }
@@ -117,9 +117,9 @@ void small_kernel(Projection p, Weight gate, Weight up) {
 
 #if defined(__HIP_DEVICE_COMPILE__)
 template<class S> __device__ void load_a(S& s, const Projection& p, int pos0, int end, int g) {
-    for (int i = threadIdx.x; i < tokens * group_k / ar; i += threads) {
-        int r = i / (16 / ar), j = i % (16 / ar);
-        s.a.x[r][j] = pos0 + r < end ? p.x[(int64_t(p.input(pos0 + r)) * p.k + 16 * g) / ar + j] : 0;
+    for (int i = threadIdx.x; i < tokens * group_k / a_per_entry; i += threads) {
+        int r = i / (16 / a_per_entry), j = i % (16 / a_per_entry);
+        s.a.x[r][j] = pos0 + r < end ? p.x[(int64_t(p.input(pos0 + r)) * p.k + 16 * g) / a_per_entry + j] : 0;
     }
     if constexpr (family == 2) {
         int r = threadIdx.x;
@@ -131,12 +131,13 @@ template<class S> __device__ void load_a(S& s, const Projection& p, int pos0, in
 template<int L, class Panel> __device__ void load_words(Panel& b, const Weight& w, int n0, int g, int width) {
     constexpr int stride = rate_cap<family, L> + 1;
     for (int i = threadIdx.x; i < int(sizeof(b.slabs) / sizeof(uint32_t)); i += threads) {
-        int j = i / stride, word = i % stride, k = j % 16, slab = j / 16;
-        Column c = w.wire.groups[g].get(k);
+        int j = i / stride, word = i % stride, k = j % code_k, slab = j / code_k;
+        int col = g * code_k + k;
+        Column c = w.wire.column(col);
         if (word <= c.rate) {
-            int row = n0 / ar + slab * slab_codes;
+            int row = Tuple::row(n0) + slab * slab_codes;
             auto* start = w.wire.slab(c, row);
-            b.slabs[slab][k][word] = word ? start[word - 1] : w.wire.seed(start, c, row, 16 * g + k);
+            b.slabs[slab][k][word] = word ? start[word - 1] : w.wire.seed(start, c, row, col);
         }
     }
     if constexpr (family == 2) {
@@ -146,9 +147,9 @@ template<int L, class Panel> __device__ void load_words(Panel& b, const Weight& 
 }
 
 template<int L, class Panel> __device__ void decode(Panel& b, const Weight& w, const Code* table, int g) {
-    for (int i = threadIdx.x; i < outputs / ar * 16; i += threads) {
-        int row = i / 16, k = i % 16;
-        int rate = w.wire.groups[g].get(k).rate;
+    for (int i = threadIdx.x; i < Tuple::row(outputs) * code_k; i += threads) {
+        int row = i / code_k, k = i % code_k;
+        int rate = w.wire.column(g * code_k + k).rate;
         b.codes[row][k] = table[staged_state<L>(b.slabs[row / 32][k], rate, row)];
     }
 }
@@ -193,15 +194,17 @@ template<bool Fold, class S> __device__ auto fragment_a(const S& s) {
     int row = threadIdx.x & 15;
     float scale = 1;
     if constexpr (Fold) scale = e4m3fn_byte_to_f32(s.a.scales[row]);
-    return Matrix<Fold>::fragment([&](int k) { return activation(s.a.x[row][k / ar], k); }, scale);
+    return Matrix<Fold>::fragment([&](int k) { return activation(s.a.x[row][k / a_per_entry], k); }, scale);
 }
 
 template<bool Fold, class S, class Panel> __device__ void multiply(
     F32Fragment& c, typename Matrix<Fold>::Fragment a, const S& s, const Panel& panel) {
     int lane = threadIdx.x % 32, n = (threadIdx.x / 32) * 16 + Wmma::wmma_c_col(lane);
     float sw = 1;
-    if constexpr (family == 2) sw = e4m3fn_byte_to_f32(panel.lut[RowPair::nibble(panel.plane[n / 2], n)]);
-    auto b = Matrix<Fold>::fragment([&](int k) { return weight_code(panel.codes[n / ar][k], n); }, sw);
+    if constexpr (family == 2) sw = e4m3fn_byte_to_f32(panel.lut[row_nibble(panel.plane[n / 2], n)]);
+    auto b = Matrix<Fold>::fragment([&](int k) {
+        return Tuple::value(panel.codes[Tuple::row(n)][Tuple::column(k)], n, k);
+    }, sw);
     if constexpr (family == 2 && !Fold) {
         auto dot = Matrix<Fold>::mma(a, b, F32Fragment{});
         #pragma unroll
@@ -358,7 +361,7 @@ struct Prepared {
     float global;
 
     Weight weight(float input_global) const {
-        return {{data<uint32_t>(words), data<uint32_t>(init), data<uint32_t>(seeds), data<Group>(groups), tile_words, k},
+        return {{data<uint32_t>(words), data<uint32_t>(init), data<uint32_t>(seeds), data<Group>(groups), tile_words, Tuple::column(k)},
                 data<Code>(table), scale.const_data_ptr(), data<uint8_t>(lut), global / input_global};
     }
     std::vector<Tensor> tensors() const {
@@ -376,12 +379,13 @@ Prepared prepare(Tensor words, const Tensor& perm, const Tensor& runs, Tensor ta
     TORCH_CHECK(n > 0 && n % 4 == 0, "N must be a positive multiple of 4");
     TORCH_CHECK(k > 0 && k % 16 == 0, "K must be a positive multiple of 16");
     TORCH_CHECK(std::isfinite(global) && global > 0, "weight_global must be finite and positive");
-    plane(perm, words, at::kInt, k, "perm");
-    TORCH_CHECK(runs.dim() == 2 && runs.size(1) == 4 && runs.size(0) <= k, "runs must have shape [runs,4]");
+    int cols = Tuple::column(k);
+    plane(perm, words, at::kInt, cols, "perm");
+    TORCH_CHECK(runs.dim() == 2 && runs.size(1) == 4 && runs.size(0) <= cols, "runs must have shape [runs,4]");
     plane(runs, words, at::kInt, runs.numel(), "runs");
     auto order = perm.cpu(), rows = runs.cpu();
-    auto meta = layout(data<int>(order), k, data<Run>(rows), int(runs.size(0)), family == 0 ? bits : 8);
-    int tiles = (n / ar - 1) / tile_codes + 1;
+    auto meta = layout(data<int>(order), cols, data<Run>(rows), int(runs.size(0)), family == 0 ? bits : 8);
+    int tiles = (Tuple::row(n) - 1) / tile_codes + 1;
     plane(words, words, at::kInt, int64_t(tiles) * meta.tile_words, "words");
     plane(table, words, family == 0 ? at::kBFloat16 : at::kByte, 1 << bits, "composed table");
     if constexpr (family == 2) {
@@ -392,14 +396,14 @@ Prepared prepare(Tensor words, const Tensor& perm, const Tensor& runs, Tensor ta
         TORCH_CHECK(!lut, "channel scales cannot have a scale_lut");
         plane(scale, words, at::kFloat, n, "weight channel scale");
     }
-    if (init) plane(*init, words, at::kInt, k, "initial_state");
+    if (init) plane(*init, words, at::kInt, cols, "initial_state");
     if (seeds) {
-        TORCH_CHECK(seeds->dim() == 2 && seeds->size(0) == tiles && seeds->size(1) == k,
+        TORCH_CHECK(seeds->dim() == 2 && seeds->size(0) == tiles && seeds->size(1) == cols,
                     "tile_seeds must have shape [tiles,K]");
-        plane(*seeds, words, at::kInt, int64_t(tiles) * k, "tile_seeds");
+        plane(*seeds, words, at::kInt, int64_t(tiles) * cols, "tile_seeds");
     }
     static_assert(sizeof(Group) == 33 * sizeof(int) && sizeof(Run) == 4 * sizeof(int));
-    auto groups = at::from_blob(meta.groups.data(), {k / 16, 33}, at::TensorOptions().dtype(at::kInt)).to(words.device());
+    auto groups = at::from_blob(meta.groups.data(), {cols / 16, 33}, at::TensorOptions().dtype(at::kInt)).to(words.device());
     return {words, groups, table, scale, lut, init, seeds, n, k, bits, meta.tile_words, meta.max_rate, global};
 }
 
@@ -411,7 +415,7 @@ Tensor project(const Tensor& x, const std::vector<Prepared*>& gate, const std::v
     TORCH_CHECK(!gate.empty() && ((op == down && up.empty()) || ((op == flat_pair || op == swiglu) && up.size() == gate.size())),
                 "gate/up expert count does not match the operation");
     int n = gate[0]->n, k = gate[0]->k;
-    TORCH_CHECK(x.dim() == 2 && x.size(1) == k / ar && x.size(0) <= INT_MAX, "x shape must be [M,K/arity]");
+    TORCH_CHECK(x.dim() == 2 && x.size(1) == k / a_per_entry && x.size(0) <= INT_MAX, "x shape must be [M,K/arity]");
     plane(x, x, family == 0 ? at::kBFloat16 : family == 1 ? at::kFloat8_e4m3fn : at::kByte, x.numel(), "x");
     TORCH_CHECK(source >= token && source <= flat && top_k > 0, "invalid route source or top_k");
     TORCH_CHECK(std::isfinite(input_global) && input_global > 0, "input_global must be finite and positive");

@@ -116,6 +116,7 @@ template<int L> static void host_checks() {
 }
 
 #ifdef __HIPCC__
+constexpr int ar = family == 2 ? 2 : 1;  // The compact test wire uses row pairs.
 static void hip(hipError_t rc) {
     if (rc != hipSuccess) { std::fprintf(stderr, "HIP: %s\n", hipGetErrorString(rc)); std::exit(1); }
 }

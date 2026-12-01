@@ -63,6 +63,7 @@ struct Wire {
     const Group* groups;
     int tile_words, k;
 
+    TESSERA_RDNA_HD Column column(int col) const { return groups[col / group_k].get(col % group_k); }
     TESSERA_RDNA_HD const uint32_t* slab(Column c, int row) const {
         return words + int64_t(row / tile_codes) * tile_words + c.offset + ((row % tile_codes) / slab_codes) * c.rate;
     }
@@ -91,23 +92,31 @@ template<int L> TESSERA_RDNA_HD inline unsigned staged_state(const uint32_t* see
     return funnel<L>(seed_and_words[q], seed_and_words[q + 1], end);
 }
 
-struct RowPair {
-    static TESSERA_RDNA_HD constexpr int code_row(int n) { return n / 2; }
-    static TESSERA_RDNA_HD constexpr uint8_t nibble(uint8_t pair, int n) {
-        return (pair >> ((1 - (n & 1)) * 4)) & 15;
-    }
-};
-
 template<int F> using Entry = std::conditional_t<F == 0, uint16_t, uint8_t>;
-template<int F> constexpr int arity = F == 2 ? 2 : 1;
+TESSERA_RDNA_HD constexpr uint8_t row_nibble(uint8_t pair, int n) {
+    return (pair >> ((1 - (n & 1)) * 4)) & 15;
+}
+
+// The tuple policy maps logical (output,K) to a wire code and its component.
+template<int Rows, int Cols> struct CodeCoordinates {
+    static TESSERA_RDNA_HD constexpr int row(int n) { return n / Rows; }
+    static TESSERA_RDNA_HD constexpr int column(int k) { return k / Cols; }
+};
+template<int F> struct WeightTuple : CodeCoordinates<1, 1> {
+    static TESSERA_RDNA_HD constexpr Entry<F> value(Entry<F> code, int, int) { return code; }
+};
+template<> struct WeightTuple<2> : CodeCoordinates<2, 1> {
+    static TESSERA_RDNA_HD constexpr uint8_t value(uint8_t code, int n, int) { return row_nibble(code, n); }
+};
 template<int F, int L> constexpr int rate_cap = F == 0 ? L : 8;
 enum class Tables { single, distinct, shared, sequential };
 
 template<int F> struct ActivationPanel { Entry<F> x[tokens][group_k]; };
 template<> struct ActivationPanel<2> { uint8_t x[tokens][group_k / 2], scales[tokens]; };
 template<int F, int L> struct DecodePanel {
-    uint32_t slabs[outputs / arity<F> / slab_codes][group_k][rate_cap<F, L> + 1];
-    Entry<F> codes[outputs / arity<F>][group_k];
+    using Tuple = WeightTuple<F>;
+    uint32_t slabs[Tuple::row(outputs) / slab_codes][Tuple::column(group_k)][rate_cap<F, L> + 1];
+    Entry<F> codes[Tuple::row(outputs)][Tuple::column(group_k)];
 };
 template<int L> struct PairPanel : DecodePanel<2, L> { uint8_t plane[outputs / 2], lut[16]; };
 template<int F, int L, Tables T> struct Storage {
