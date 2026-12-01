@@ -220,13 +220,13 @@ def _run_selected_exporter(tmp_path, site, repo):
     The driver declares the fixture ancestry and miniature output partitions.
     All identity checks, origin checks and receipt sealing use production code.
     """
-    src = _write(tmp_path, _checkpoint(1), _config(1))
+    src = _write(tmp_path, {n: w[:HIDDEN, :HIDDEN] for n, w in _checkpoint(1).items()}, _config(1, inter=HIDDEN))
     plan_path = tmp_path / "plan.json"
-    plan_path.write_text(json.dumps({STACK: {"grid": "E4M3", "q256": 896}}))
+    plan_path.write_text(json.dumps({STACK: {"grid": "E4M3", "q256": 768}}))
     out = tmp_path / "out"
     base = _fixture_ancestor(repo)
     driver = tmp_path / "driver.py"
-    sizes = _fixture_output_sizes()
+    sizes = _fixture_output_sizes(mlp_inter=HIDDEN, shared_inter=HIDDEN)
     driver.write_text(
         "from tessera import export_serving as export\n"
         "real = export.authenticate_producer_python\n"
@@ -241,7 +241,7 @@ def _run_selected_exporter(tmp_path, site, repo):
         "export.construction_entry = lambda architectures, contract=None: small\n"
         "export.main()\n")
     done = subprocess.run(
-        [sys.executable, str(driver), *_selected_export_argv(src, out, plan_path)],
+        [sys.executable, str(driver), *_selected_export_argv(src, out, plan_path, q256=256)],
         cwd=str(tmp_path), env=_selected_export_env(site, repo),
         capture_output=True, text=True, timeout=900)
     return done, out
