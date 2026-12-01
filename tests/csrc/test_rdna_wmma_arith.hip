@@ -5,7 +5,7 @@ struct Atom { uint16_t a[16], b[16]; float c; };
 struct Result { uint32_t bits, folded; };
 static_assert(sizeof(Atom) == 68 && sizeof(Result) == 8);
 
-#ifdef ARITH_DRIVER
+#if defined(ARITH_DRIVER) || !defined(__HIP_DEVICE_COMPILE__)
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -53,14 +53,23 @@ int main(int argc, char** argv) {
 }
 #else
 #include "rdna_quant.cuh"
+#ifdef ARITH_TORCH_TYPES
+#include <c10/util/BFloat16.h>
+#include <c10/util/Half.h>
+using ProbeBF16 = c10::BFloat16;
+using ProbeFP16 = c10::Half;
+#else
 #include <hip/hip_bfloat16.h>
+using ProbeBF16 = hip_bfloat16;
+using ProbeFP16 = _Float16;
+#endif
 
 using namespace tessera::rdna;
 namespace tessera::rdna {
-template __global__ void rdna_fp8_per_token_dynamic_kernel(const hip_bfloat16*, uint8_t*, float*, int64_t);
-template __global__ void rdna_fp8_per_token_dynamic_kernel(const _Float16*, uint8_t*, float*, int64_t);
-template __global__ void rdna_e2m1_group16_ue4m3_static_kernel(const hip_bfloat16*, uint8_t*, uint8_t*, int64_t, float);
-template __global__ void rdna_e2m1_group16_ue4m3_static_kernel(const _Float16*, uint8_t*, uint8_t*, int64_t, float);
+template __global__ void rdna_fp8_per_token_dynamic_kernel(const ProbeBF16*, uint8_t*, float*, int64_t);
+template __global__ void rdna_fp8_per_token_dynamic_kernel(const ProbeFP16*, uint8_t*, float*, int64_t);
+template __global__ void rdna_e2m1_group16_ue4m3_static_kernel(const ProbeBF16*, uint8_t*, uint8_t*, int64_t, float);
+template __global__ void rdna_e2m1_group16_ue4m3_static_kernel(const ProbeFP16*, uint8_t*, uint8_t*, int64_t, float);
 }
 
 #if defined(__HIP_DEVICE_COMPILE__)

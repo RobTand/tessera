@@ -1,4 +1,5 @@
 """Check the RDNA host implementation against the wire codecs and recorded groups."""
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -163,7 +164,7 @@ def test_python_quantizers_on_rdna_device():
         torch.cuda.synchronize()
 
 
-def test_vector_quantizers_match_all_bf16_encodings_and_row_edges():
+def test_vector_quantizers_match_all_bf16_encodings_and_row_edges(record_property):
     torch = pytest.importorskip("torch")
     if not torch.version.hip or not torch.cuda.is_available():
         pytest.skip("requires a ROCm wave32 device")
@@ -172,8 +173,15 @@ def test_vector_quantizers_match_all_bf16_encodings_and_row_edges():
     if torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] not in SUPPORTED_RDNA_ARCHS:
         pytest.skip("requires gfx1151 or gfx1201")
 
+    digest = sha256()
+
+    def record(tensor):
+        digest.update(tensor.view(torch.uint8).cpu().numpy().tobytes())
+
     def compare(cpu, x, scalar):
         q, s = fp8_per_token_dynamic(x)
+        record(q)
+        record(s)
         # The offset input takes the original scalar reduction order. Compare NaN payloads and signs, too.
         oq, oscale = fp8_per_token_dynamic(scalar)
         assert torch.equal(s.view(torch.int32), oscale.view(torch.int32))
@@ -200,6 +208,8 @@ def test_vector_quantizers_match_all_bf16_encodings_and_row_edges():
         want = (n[..., ::2] | (n[..., 1::2] << 4)).reshape(a.shape[0], -1)
         for source in (x, scalar):
             packed, scales = e2m1_group16_ue4m3_static(source, g)
+            record(packed)
+            record(scales)
             assert torch.equal(sb.view(torch.uint8), scales.cpu())
             assert torch.equal(want, packed.cpu())
 
@@ -226,3 +236,4 @@ def test_vector_quantizers_match_all_bf16_encodings_and_row_edges():
     for fn, args in [(fp8_per_token_dynamic, ()), (e2m1_group16_ue4m3_static, (1.,))]:
         with pytest.raises(RuntimeError, match="contiguous"):
             fn(gapped, *args)
+    record_property("rdna_quant_sha256", digest.hexdigest())

@@ -10345,6 +10345,7 @@ A full wave reads 256 consecutive input bytes and writes 64 packed bytes.
 `tests/csrc/check_rdna_wmma_arith.py` hashes the HIP code object and checks its instructions, registers and spills.
 On `gfx1201` it loads that object to measure FP8 subnormals, NaNs, folded FP16 products, rounding, alignment and K-group cancellation.
 The JSON receipt retains the observed cancellation mask for each instruction and exponent. A `gfx1151` receipt contains compile evidence only.
+The checker names the quantizer input types in each receipt. It uses the production types when Torch headers are available.
 `experiments/bench_rdna_suite.py` measures HIP event times and integrates board power over counted calls under a GPU allocator limit.
 
 The standalone driver (`tests/csrc/test_rdna_primitives.hip`) verifies every

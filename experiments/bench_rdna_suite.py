@@ -1,6 +1,7 @@
 """Measure standalone RDNA kernels with HIP events and the selected board's power sensor."""
 import argparse
 import ctypes
+from ctypes.util import find_library
 from dataclasses import replace
 from functools import partial
 from hashlib import sha256
@@ -21,7 +22,7 @@ PROJECT = ("rdna_regdirect", "rdna_window", "rdna_regdirect_a4", "rdna_regdirect
 
 def sensor(device):
     """Resolve HIP's visible device ordinal to its PCI device and board sensor."""
-    hip = ctypes.CDLL("libamdhip64.so")
+    hip = ctypes.CDLL(find_library("amdhip64") or "libamdhip64.so")
     buf = ctypes.create_string_buffer(32)
     if hip.hipDeviceGetPCIBusId(buf, len(buf), device) != 0:
         raise RuntimeError(f"HIP could not resolve the PCI address of device {device}")

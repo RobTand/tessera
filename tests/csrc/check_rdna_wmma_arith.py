@@ -2,6 +2,7 @@
 import argparse
 from hashlib import sha256
 from itertools import groupby, permutations, product
+import importlib.util
 import json
 import math
 import os
@@ -14,6 +15,7 @@ from tempfile import TemporaryDirectory
 
 ARCHES = ("gfx1151", "gfx1201")
 SCHEMA = "tessera.rdna-wmma-arith-receipt.v1"
+RNE_BITS = [0x4b800000, 0x4b800002, 0xcb800000, 0xcb800002]
 OPCODE = "v_wmma_f32_16x16x16_"
 TRIPLES = tuple(permutations(range(16), 3))
 EPS = (-10, -14, -18)
@@ -143,6 +145,7 @@ def summarize(kind, inputs, raw):
         else:
             out[label] = out.get(label, 0) + int(bits == want)
     if kind != "folded_f16":
+        out["rounding_mode"] = "rne" if out["rounding_f32_bits"] == RNE_BITS else "unknown"
         out["alignment_bits"] = len(out.get("retained_gaps", ()))
         out["cancellation_b"] = {p: dict(exact=m.bit_count(), mask=m.to_bytes(420, "little").hex())
                                  for p, m in masks.items()}
@@ -155,19 +158,22 @@ def validate(receipt, *, arch, mode):
     require(arch in ARCHES and mode in ("compile-only", "live"), "requested scope")
     require(mode != "live" or arch == "gfx1201", "gfx1151 is compile-only")
     live = mode == "live"
-    fields = {"schema", "mode", "arch", "compiler", "code_object_sha256", "kernels"}
+    fields = {"schema", "mode", "arch", "compiler", "code_object_sha256", "quant_input_types", "kernels"}
     require(isinstance(receipt, dict) and set(receipt) == fields | ({"device", "probes"} if live else set()), "fields")
     require((receipt["schema"], receipt["arch"], receipt["mode"]) == (SCHEMA, arch, mode), "scope")
     require(isinstance(receipt["compiler"], str) and receipt["compiler"].strip(), "compiler")
     require(isinstance(receipt["code_object_sha256"], str) and re.fullmatch("[0-9a-f]{64}", receipt["code_object_sha256"]), "SHA-256")
+    require(receipt["quant_input_types"] in (["c10::BFloat16", "c10::Half"], ["hip_bfloat16", "_Float16"]), "quant input types")
     expected = kernels(arch)
     require(isinstance(receipt["kernels"], dict) and receipt["kernels"].keys() == expected.keys(), "kernel population")
     for name, isa in expected.items():
         row = receipt["kernels"][name]
-        require(isinstance(row, dict) and row.get("isa") == isa, name + " ISA")
-        for field in ("vgprs", "sgprs", "private_bytes", "vgpr_spills", "sgpr_spills"):
+        fields = ("vgprs", "sgprs", "private_bytes", "vgpr_spills", "sgpr_spills")
+        require(isinstance(row, dict) and set(row) == {"isa", *fields}, name + " fields")
+        require(row["isa"] == isa, f"{name} ISA, found {row['isa']}, require {isa}")
+        for field in fields:
             n = row.get(field)
-            require(type(n) is int and (n > 0 if field in ("vgprs", "sgprs") else n == 0), name + " " + field)
+            require(type(n) is int and (n > 0 if field in ("vgprs", "sgprs") else n == 0), f"{name} {field}={n}")
     if not live:
         return
     device, probes = receipt["device"], receipt["probes"]
@@ -179,7 +185,7 @@ def validate(receipt, *, arch, mode):
     for kind in ("fp8_fp8", "f16", "bf16"):
         p = probes[kind]
         require(isinstance(p, dict), kind)
-        require(p.get("rounding_f32_bits") == [fbits(v) for v in (2**24, 2**24+4, -2**24, -2**24-4)], kind + " RNE")
+        require(p.get("rounding_mode") == "rne" and p.get("rounding_f32_bits") == RNE_BITS, kind + " RNE")
         require(p.get("alignment_bits") == 25 and p.get("retained_gaps") == list(range(25))
                 and p.get("lost_gaps") == list(range(25, 35)), kind + " alignment")
         width = 8 if kind == "fp8_fp8" else 4
@@ -201,7 +207,7 @@ def inspect(arch, notes, disassembly):
     bodies = dict(re.findall(r"(?ms)^[0-9a-f]+ <([^>]+)>:\n(.*?)(?=^[0-9a-f]+ <|\Z)", disassembly))
     require(re.search(r"amdhsa.target:\s+[\'\"]?amdgcn-amd-amdhsa--" + arch + r"\b", notes), "ELF target " + arch)
     result = {}
-    for entry in re.split(r"(?m)^  - ", notes.partition("amdhsa.kernels:")[2])[1:]:
+    for entry in re.split(r"(?m)^  - (?=\.)", notes.partition("amdhsa.kernels:")[2])[1:]:
         metadata = dict(re.findall(r"(?m)^    \.(\w+):\s+(\S+)", entry))
         symbol = metadata["name"]
         require(metadata.get("wavefront_size") == "32", symbol + " wave size")
@@ -227,6 +233,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("arch", choices=ARCHES)
     parser.add_argument("--compile-only", action="store_true")
+    parser.add_argument("--torch-include", type=Path, help="installed Torch headers for the production quantizer types")
     parser.add_argument("--json-out", type=Path, required=True)
     args = parser.parse_args()
     if args.arch == "gfx1151" and not args.compile_only:
@@ -245,13 +252,18 @@ def main():
 
     common = [hipcc, f"--offload-arch={args.arch}", "-std=c++17", "-O2", "-fno-fast-math",
               "-I" + str(here.parents[1] / "src/tessera/serving/csrc"), str(here / "test_rdna_wmma_arith.hip")]
+    include = args.torch_include
+    if include is None and (spec := importlib.util.find_spec("torch")) is not None:
+        include = Path(spec.origin).parent / "include"
+    quant_flags = [] if include is None else ["-I" + str(include), "-DARITH_TORCH_TYPES", "-DUSE_ROCM"]
     with TemporaryDirectory() as tmp:
         obj, exe = (Path(tmp) / f for f in ("arithmetic.hsaco", "run"))
-        subprocess.run([*common, "--genco", "--no-gpu-bundle-output", "-o", obj], check=True)
+        subprocess.run([*common, *quant_flags, "--genco", "--no-gpu-bundle-output", "-o", obj], check=True)
         notes = subprocess.check_output([llvm("llvm-readobj"), "--notes", obj], text=True)
         isa = subprocess.check_output([llvm("llvm-objdump"), "-d", f"--mcpu={args.arch}", obj], text=True)
         version = subprocess.check_output([hipcc, "--version"], text=True).splitlines()
         receipt = dict(schema=SCHEMA, arch=args.arch, mode="compile-only",
+                       quant_input_types=["c10::BFloat16", "c10::Half"] if include else ["hip_bfloat16", "_Float16"],
                        compiler="\n".join(line for line in version if "version" in line.lower()),
                        code_object_sha256=sha256(obj.read_bytes()).hexdigest(), kernels=inspect(args.arch, notes, isa))
         validate(receipt, arch=args.arch, mode="compile-only")

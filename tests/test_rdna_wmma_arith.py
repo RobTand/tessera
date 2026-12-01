@@ -27,7 +27,7 @@ def control(arch, live):
                                                 vgpr_spills=0, isa=isa)
     receipt = dict(schema="tessera.rdna-wmma-arith-receipt.v1", arch=arch,
                    mode="live" if live else "compile-only", compiler="AMD clang version 21.0.0",
-                   code_object_sha256="ab" * 32, kernels=kernels)
+                   code_object_sha256="ab" * 32, quant_input_types=["hip_bfloat16", "_Float16"], kernels=kernels)
     if live:
         receipt["device"] = dict(arch=arch, name="RX 9070 XT", wave_size=32)
         probes = receipt["probes"] = {}
@@ -35,7 +35,7 @@ def control(arch, live):
             group = 8 if kind == "fp8_fp8" else 4
             mask = sum(1 << n for n, (i, j, k) in enumerate(itertools.permutations(range(16), 3))
                        if k // group > max(i, j) // group).to_bytes(420, "little").hex()
-            probes[kind] = dict(rounding_f32_bits=[0x4b800000, 0x4b800002, 0xcb800000, 0xcb800002],
+            probes[kind] = dict(rounding_mode="rne", rounding_f32_bits=[0x4b800000, 0x4b800002, 0xcb800000, 0xcb800002],
                                 alignment_bits=25, retained_gaps=list(range(25)), lost_gaps=list(range(25, 35)),
                                 k_groups=[list(range(i, i + group)) for i in range(0, 16, group)],
                                 cancellation_a_exact=3360,
@@ -81,6 +81,10 @@ def test_receipt_scope_and_mutations():
     for arch in ("gfx1151", "gfx1201"):
         compiled = control(arch, False)
         validate(compiled, arch=arch, mode="compile-only")
+        scoped = copy.deepcopy(compiled)
+        scoped["kernels"]["bf16"]["executed"] = True
+        with pytest.raises(ValueError, match="fields"):
+            validate(scoped, arch=arch, mode="compile-only")
         for field in ("device", "probes"):
             with pytest.raises(ValueError):
                 validate({**compiled, field: live[field]}, arch=arch, mode="compile-only")
@@ -88,6 +92,34 @@ def test_receipt_scope_and_mutations():
             validate(compiled, arch=arch, mode="live")
     with pytest.raises(ValueError):
         validate(control("gfx1151", True), arch="gfx1151", mode="live")
+
+
+def test_llvm_metadata_binds_opcodes_to_each_kernel():
+    from csrc.check_rdna_wmma_arith import inspect, validate
+
+    receipt = control("gfx1151", False)
+    symbols = {"fp8_bf16": "rdna_fp8_per_token_dynamic_kernel_BFloat16",
+               "fp8_f16": "rdna_fp8_per_token_dynamic_kernel_Half",
+               "e2m1_bf16": "rdna_e2m1_group16_ue4m3_static_kernel_BFloat16",
+               "e2m1_f16": "rdna_e2m1_group16_ue4m3_static_kernel_Half"}
+    ops = {"load128": "global_load_b128", "load64": "global_load_b64",
+           "store64": "global_store_b64", "store16": "global_store_b16"}
+    metadata = "amdhsa.kernels:\n"
+    disassembly = ""
+    for i, (kernel, row) in enumerate(receipt["kernels"].items()):
+        symbol = symbols.get(kernel, kernel)
+        metadata += (f"  - .args: []\n    .name: {symbol}\n    .sgpr_count: 16\n    .vgpr_count: 12\n"
+                     "    .private_segment_fixed_size: 0\n    .wavefront_size: 32\n"
+                     "    .sgpr_spill_count: 0\n    .vgpr_spill_count: 0\n")
+        disassembly += f"{i:016x} <{symbol}>:\n" + "".join(ops.get(op, op) + "\n" for op in row["isa"])
+    metadata += "amdhsa.target: amdgcn-amd-amdhsa--gfx1151\namdhsa.version:\n  - 1\n  - 2\n"
+    receipt["kernels"] = inspect("gfx1151", metadata, disassembly)
+    validate(receipt, arch="gfx1151", mode="compile-only")
+    receipt["kernels"] = inspect("gfx1151", metadata, disassembly.replace("global_load_b128", "global_load_b32", 1))
+    with pytest.raises(ValueError, match="fp8_bf16 ISA"):
+        validate(receipt, arch="gfx1151", mode="compile-only")
+    with pytest.raises(ValueError, match="ELF target"):
+        inspect("gfx1201", metadata, disassembly)
 
 
 def test_binary_cases_and_scores_against_cpu_model():
