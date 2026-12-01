@@ -159,7 +159,7 @@ class _CudaTensor(torch.Tensor):
     device = torch.device("cuda:1")
 
 
-@pytest.mark.parametrize("name", ["x", "residual", "fn"])
+@pytest.mark.parametrize("name", ["x", "residual", "fn", "norm_weight"])
 def test_contiguous_vector_input_requires_16_byte_alignment(name):
     kernels, dg = _deps(None)
     args = _call_tensors(1)
