@@ -54,6 +54,10 @@ def main():
                                    for field in ("group_segment_fixed_size", "next_free_vgpr", "private_segment_fixed_size")]
             vgprs = int(re.search(rf"\.set {re.escape(name)}\.num_vgpr, (\d+)", text)[1])
             body = text[text.rindex(name + ":", 0, match.start()):match.start()]
+            if mt == "1" and dump == "0":
+                streaming = re.search(r"(?:global|flat)_load_(?:b32|dword)\b[^\n]*(?:TH_LOAD_NT|\bslc\s+dlc\b)", body)
+                if bool(streaming) != (args.arch == "gfx1201"):
+                    raise ValueError(f"{name} has the wrong R4 wire cache policy on {args.arch}")
             nbytes = int(tables) << int(window)
             if args.arch == "gfx1151" and dump == "0":
                 nbytes *= 2

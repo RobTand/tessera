@@ -571,7 +571,8 @@ Routed down can also use 64 rows. Routed gate/up can use 32. The route count bou
 The kernel uses the corresponding expert prefix and skips WMMA for empty 16-row subtiles.
 It dispatches once per contiguous rate run. Each half-wave reads one 16-byte seed vector at a common address.
 The lane's shift discards seed bits outside the window.
-At R4, three 16-lane shifts build the histories for all eight columns. Forward loads the next group's wire and activations before consuming the current group.
+At R4, three 16-lane shifts build the histories for all eight columns. Within each R4 run, forward prefetches the next group's wire and activations.
+The 16-row R4 kernel uses streaming wire loads on `gfx1201` and cached wire loads on `gfx1151`.
 
 The launcher queries HIP for the resident block count of the L14 single-table, 16-row forward kernel on the selected device.
 Dense calls with up to eight rows can use 2, 4, 8 or 16 K slices to fill twice that capacity.
@@ -590,6 +591,8 @@ Isolated products, non-cancelling dots, DUMP and ordered route sums require exac
 `token_sum_shared` rounds the ordered route sum to BF16 before adding the shared expert. `dump` decodes each expert independently.
 The serving plugin has no entry for this kernel. Flux submits the CPU tests to BuildBuddy.
 `tests/csrc/check_rdna_regdirect.py` checks compiler resources on both targets. Its device mode also checks the output on the selected GPU.
+At `a66ec3b8`, the coordinator ran the HIP fixture on both the RX 9070 XT and Strix Halo.
+The Strix Halo Python split test at that commit exposed an FP32 signed-zero residual. Hardware results apply to the measured commit.
 
 ## Register-direct fragment wire (stage 1; not a serving path)
 

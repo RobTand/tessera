@@ -108,7 +108,9 @@ template<bool> __device__ __forceinline__ Operand activation_operand(Activation 
 
 template<int R, bool Stream>
 __device__ __forceinline__ uint64_t wire_bits(const uint32_t* words, int wave) {
+#if defined(TESSERA_RDNA_GFX12)
     if constexpr (R == 4 && Stream) return __builtin_nontemporal_load(words);
+#endif
     unsigned offset = (wave * (8 * R)) & 31;
     uint64_t bits = words[0] >> offset;
     if (offset + 8 * R > 32) bits |= uint64_t(words[32]) << (32 - offset);
