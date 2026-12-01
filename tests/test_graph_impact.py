@@ -34,6 +34,7 @@ def head(tessera):
     ('tools/bazel/test_inputs.bzl\nsrc/example.py', 'graph', 2),
     ('tests/BUILD.bazel', 'graph', 0),
     ('rules/example.bzl', 'graph', 0),
+    ('notes/renamed BUILD.bazel\nsrc/example.py', 'graph', 2),
     ('BUILD.bazel\nsrc/example.py', 'global', 3),
     ('tools/bazel/build_files.py\nsrc/example.py', 'global', 3),
     ('tools/ci/remote_gate.py\nsrc/example.py', 'global', 3),
@@ -41,7 +42,12 @@ def head(tessera):
 def test_replay_uses_the_gate_fallback_for_each_merge(tessera, monkeypatch, diff, why, selected):
     from gate_fallback import fallback_files
 
-    monkeypatch.setattr(tessera, '_git', lambda root, command, *args: 'merge' if command == 'log' else diff)
+    def git(root, command, *args):
+        if command == 'log':
+            return 'merge'
+        return diff.replace('\n', '\0') + '\0' if '-z' in args else diff
+
+    monkeypatch.setattr(tessera, '_git', git)
     live = {'test_count': 3, 'selectors': {'src/example.py': ['a', 'b']}}
     row, = tessera.replay(ROOT, live, 1)['rows']
     assert (row['why'], row['selected']) == (why, selected)

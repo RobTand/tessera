@@ -26,6 +26,7 @@ import importlib.util
 import io
 import json
 import math
+import os
 from pathlib import Path
 import statistics
 import subprocess
@@ -80,7 +81,7 @@ def measure_tree(root: Path, files=None) -> dict:
 
 
 def _git(root, *args):
-    return subprocess.run(['git', *args], cwd=root, capture_output=True, text=True, check=True).stdout
+    return os.fsdecode(subprocess.run(['git', *args], cwd=root, capture_output=True, check=True).stdout)
 
 
 def merge_base(root, explicit=None):
@@ -173,7 +174,7 @@ def replay(root, live, count):
     population = live['test_count']
     rows = []
     for sha in merges:
-        changed = _git(root, 'diff', '--name-only', '--no-renames', f'{sha}^1', sha).split()
+        changed = _git(root, 'diff', '--name-only', '--no-renames', '-z', f'{sha}^1', sha).split('\0')[:-1]
         if fallback_files(changed):
             selected, why = population, 'global'
         else:
