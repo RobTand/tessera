@@ -1002,3 +1002,107 @@ def _check_partial_dump(monkeypatch):
     assert torch.all(va == 0x0707) and torch.all(vb == 0x0707)
     assert torch.all(scales.view(torch.uint8) == 0x38)
     assert (invalid, max(writes.values())) == (0, 1)
+
+
+def test_probe_caches_the_device_query_and_compiler_version(monkeypatch):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from tessera import kernel_a4 as a4
+
+    current = 1
+    attempts, queries = [], []
+
+    @contextmanager
+    def select_device(index):
+        nonlocal current
+        previous, current = current, index
+        try:
+            yield
+        finally:
+            current = previous
+
+    def capability(index):
+        queries.append(index)
+        return (12, index)
+
+    def refuse(*args, **kwargs):
+        attempts.append(current)
+        raise RuntimeError("probe allocation refused")
+
+    monkeypatch.setattr(a4, "_probe_cache", {})
+    monkeypatch.setattr(a4, "_TRITON_NAME", "test_backend")
+    monkeypatch.setattr(a4, "_TRITON", SimpleNamespace())
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: current)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", capability)
+    monkeypatch.setattr(torch.cuda, "device", select_device)
+    monkeypatch.setattr(torch, "full", refuse)
+    for version in ("a", "b"):
+        monkeypatch.setattr(a4, "_TRITON_VERSION", version, raising=False)
+        for _ in range(2):
+            with pytest.raises(GrammarError, match="probe allocation refused"):
+                require_native_fp4_mma("current device")
+    assert queries == attempts == [1, 1]
+    with pytest.raises(GrammarError, match="probe allocation refused"):
+        require_native_fp4_mma("explicit device", torch.device("cuda:0"))
+    assert current == 1 and queries == attempts == [1, 1, 0]
+
+
+def test_tokenspeed_can_load_without_a_version(monkeypatch):
+    from types import SimpleNamespace
+    from tessera import kernel_a4 as a4
+
+    backend, language = SimpleNamespace(), SimpleNamespace()
+    modules = {"tokenspeed_triton": backend, "tokenspeed_triton.language": language}
+    monkeypatch.setattr(a4.importlib, "import_module", modules.__getitem__)
+    assert a4._load_triton() == (backend, language, "tokenspeed_triton", None)
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+@pytest.mark.parametrize("foreign_plane", [False])
+def test_span2_launch_uses_the_activation_device(monkeypatch, grouped, foreign_plane):
+    from dataclasses import replace
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from tessera import kernel_a4 as a4
+
+    current = 0
+    observed = []
+    def exchange(index):
+        nonlocal current
+        previous, current = current, index
+        return previous
+
+    class Launch:
+        def __getitem__(self, grid):
+            return lambda *args, **kwargs: observed.append(current)
+
+    monkeypatch.setattr(a4, "require_native_fp4_mma", lambda *args: None)
+    monkeypatch.setattr(torch.cuda, "_exchange_device", exchange)
+    monkeypatch.setattr(torch.cuda, "_maybe_exchange_device", exchange)
+    name = "_a4_span2_grouped_kernel" if grouped else "_a4_span2_gemm_kernel"
+    monkeypatch.setattr(a4, name, Launch(), raising=False)
+    with FakeTensorMode():
+        device = torch.device("cuda:1")
+        unit = _small_a4_unit()
+        reader = A4UnitStack.stack([unit]) if grouped else unit
+        reader = replace(reader, **{name: torch.empty(t.shape, dtype=t.dtype, device=device)
+                                    for name, t in reader.named_tensors()})
+        if foreign_plane:
+            reader = replace(reader, point=torch.empty_like(reader.point, device="cuda:0"))
+        a = torch.empty((1, 8), dtype=torch.uint8, device=device)
+        scale = torch.empty((1, 1), dtype=torch.uint8, device=device)
+        ratio = torch.ones(1, device=device)
+        def launch():
+            if grouped:
+                ids = torch.zeros(1, dtype=torch.int32, device=device)
+                return a4_span2_grouped_gemm(a, scale, reader, ratio,
+                    expert_offsets=torch.arange(2, dtype=torch.int32, device=device), token_ids=ids,
+                    block_n=32, block_k=16)
+            return a4_span2_gemm(a, scale, reader, ratio, block_n=32, block_k=16)
+
+        if foreign_plane:
+            with pytest.raises(GrammarError, match="point.*cuda:1"):
+                launch()
+            assert not observed
+        else:
+            launch()
+            assert observed == [1] and current == 0
