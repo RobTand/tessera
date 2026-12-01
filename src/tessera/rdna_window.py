@@ -2,10 +2,12 @@
 from dataclasses import dataclass
 from functools import cache
 from hashlib import sha256
+from math import inf, isfinite
 from operator import index
 from pathlib import Path
 
 from .errors import GrammarError
+from .native_window_moe import checked_swiglu_limit
 from .rdna_quant import SUPPORTED_RDNA_ARCHS
 from .jit_build_lock import GUARDED_BUILD_SUFFIX, jit_build_lock
 from .load_built import refuse_build
@@ -155,10 +157,11 @@ def _project(x, gate, up, routes, op, source, a_scale, input_global, a4_mode, li
     if not gate or any(w.family != gate[0].family for w in (*gate, *up)):
         raise ValueError("provide at least one expert and use one family per launch")
     family = gate[0].family
+    if not (isinstance(input_global, (int, float)) and not isinstance(input_global, bool)
+            and isfinite(input_global) and input_global > 0):
+        raise GrammarError("input_global must be finite and positive")
     if family != 2 and input_global != 1.:
         raise GrammarError("input_global must equal 1 for BF16 and E4M3")
-    if op and not limit > 0:
-        raise GrammarError("swiglu_limit must be positive or +inf")
     if a4_mode not in ("grouped", "folded") or (a4_mode == "folded" and family != 2):
         raise ValueError("a4_mode must be grouped, or folded for E2M1")
     return _extension(x, family).project(x, [w._native for w in gate], [w._native for w in up], a_scale,
@@ -172,9 +175,11 @@ def dense(x, weight, *, a_scale=None, input_global=1., a4_mode="grouped"):
 
 
 def routed_gate_up(x, gates, ups, routes, *, a_scale=None, input_global=1., a4_mode="grouped",
-                   fused=True, limit=float("inf")):
+                   fused=True, limit=inf):
     """Return sorted SwiGLU rows, or flat [routes,2*N] gate/up projections with fused=False."""
-    return _project(x, gates, ups, routes, 2 if fused else 1, 0, a_scale, input_global, a4_mode, limit, None)
+    checked = checked_swiglu_limit(None if limit == inf else limit)
+    return _project(x, gates, ups, routes, 2 if fused else 1, 0, a_scale, input_global,
+                    a4_mode, inf if checked is None else checked, None)
 
 
 def routed_down(x, weights, routes, *, a_scale=None, input_global=1., a4_mode="grouped",

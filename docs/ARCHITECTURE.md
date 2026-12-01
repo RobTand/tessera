@@ -13,21 +13,27 @@ A group of 16 original K columns uses 33 int32 descriptor words.
 Without tile seeds, the reader takes history from the preceding word or the initial state.
 An optional seed plane replaces initial states and adds one dword per column per tile.
 For uniform R, this adds 1/(16R) of the body bytes.
-`resident_bytes` prices a unit before allocation. Preparation owns each mutable plane. A zero initial state costs zero bytes.
-`prepared_bytes` counts each backing allocation once. Preparation checks shared table bytes and all tile predecessors before it accepts them.
-Pass `gate.table` to share its storage with an up projection.
+`resident_bytes` prices a unit before allocation. Preparation clones each mutable plane. A zero initial state costs zero bytes.
+`prepared_bytes` counts each backing allocation once. Preparation verifies all tile predecessors.
+It checks a supplied `table=` against the composed table byte for byte.
+It retains an exact-size allocation by reference and copies a view backed by a larger allocation.
 
 Four wave32 waves compute 64 output columns in K steps of 16 for every batch size.
 Each wave reads adjacent wire words. Wave shuffles supply the two words for each lookup.
 The waves write decoded weights to an LDS panel with separate banks for distinct WMMA operands.
 Each lane reads activations from global memory. A block reuses each decoded panel for one, two or four 16-row tiles.
-Gate/up uses at most two tiles.
+Gate/up uses at most two tiles. Routed calls select the tile height from the largest expert row count.
 
 One grouped projection launch covers all active experts. The route plan gives the prefix of active blocks for each tile height.
+HIP reports workgroup processors (WGPs) on both targets. Each WGP has two CUs and 128 KiB of LDS.
+The grid budget allows at least two blocks per WGP and uses the block's LDS allocation to calculate higher counts.
+Dense projections allow at least eight blocks per WGP when enough tasks exist.
 A persistent block keeps the current expert's descriptors and tables in LDS across tasks.
 Distinct L14 BF16 gate/up tables cannot both fit beside the panels. The up lookup then reads from global memory.
 
-An underfilled projection can divide K into two or four slices. The reduction reads four adjacent FP32 outputs per lane.
+Each K part gets its own slice when all FP32 partials fit in 16 MiB.
+The byte count includes all routed rows and both gate/up projections.
+For larger buffers, the task count and K depth set the slice count. A block uses LDS carry when its slice contains multiple parts. The reduction reads four adjacent FP32 outputs per lane.
 It applies scales, the gate or route weight, and BF16 rounding after it combines the slices.
 The K partition boundaries and pairwise FP32 sum depend on N and K. They stay fixed across batch sizes and route counts.
 E4M3 uses native FP8 WMMA on gfx1201 and exact FP16 widening on gfx1151.

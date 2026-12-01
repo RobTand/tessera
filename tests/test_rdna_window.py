@@ -177,7 +177,7 @@ def test_public_operations_on_rdna(family):
             assert torch.equal(w.token_sum(down, 2).cpu(), total)
             assert torch.equal(w.token_sum_shared(down, 2, expected.cuda()).cpu(), (total + expected).bfloat16())
 
-    # A fixed wire exercises four, two and one physical K slices at the same K.
+    # The same four K parts expose changes to the pairwise FP32 sum.
     wide, depth = 2112, 512
     tiles = (wide + (1024 if pair else 512) - 1) // (1024 if pair else 512)
     words = torch.zeros(tiles * depth * 16, dtype=torch.int32, device="cuda")
@@ -193,6 +193,13 @@ def test_public_operations_on_rdna(family):
                                 table=words.new_ones((1024,)).bfloat16(), native=words.new_full((1,), 0x38).byte(),
                                 codes_of_state=words.new_zeros((1024,)).byte())
     prepared = w.prepare_window(fixed)
+    if pair:
+        fixed.codes.fill_(0x44)
+    elif family == "TESSERA_BF16_K1":
+        fixed.table.fill_(2.)
+    else:
+        fixed.native.fill_(0x40)
+    doubled = w.prepare_window(fixed)
     for m in (1, 65, 193):
         if pair:
             raw = words.new_zeros((m, depth // 2)).byte()
@@ -208,8 +215,34 @@ def test_public_operations_on_rdna(family):
                 raw[:, ::128] = raw.new_tensor([448., 2**-9, -448., 0.])
                 raw = raw.to(torch.float8_e4m3fn)
                 params, expected = dict(a_scale=words.new_ones((m,)).float()), 2**-9
+        routed = raw.clone()
+        routed.view(torch.uint8)[1::2].zero_()
         for mode in (("grouped", "folded") if pair else ("grouped",)):
             assert torch.all(w.dense(raw, prepared, a4_mode=mode, **params) == expected)
+            # At N=2112, the four paired partials fit for 2 and 130 slots.
+            # The 386-slot plan exceeds 16 MiB and puts all four K parts in one slice.
+            ids = (torch.arange(m)[:, None] + torch.arange(2)) % 2
+            routes = w.route_plan(ids.cuda(), 2)
+            gates, ups = [prepared, doubled], [doubled, prepared]
+            slot = ids.flatten()
+            value = (torch.arange(m) % 2 == 0).repeat_interleave(2) * expected
+            gate = (1 + slot) * value
+            up = (2 - slot) * value
+            torch.cuda.reset_peak_memory_stats()
+            before = torch.cuda.memory_allocated()
+            flat = w.routed_gate_up(routed, gates, ups, routes, fused=False, a4_mode=mode, **params).cpu()
+            peak = torch.cuda.max_memory_allocated() - before
+            slice_bytes = 2 * slot.numel() * wide * 4
+            if m == 193:
+                assert flat.nbytes + slice_bytes <= peak < flat.nbytes + 2 * slice_bytes
+            else:
+                assert peak >= flat.nbytes + 4 * slice_bytes
+            assert torch.all(flat[:, :wide] == gate[:, None])
+            assert torch.all(flat[:, wide:] == up[:, None])
+            order = slot.argsort(stable=True)
+            act = (torch.nn.functional.silu(gate) * up).bfloat16()[order]
+            fused = w.routed_gate_up(routed, gates, ups, routes, a4_mode=mode, **params).cpu()
+            assert torch.all(fused == act[:, None])
 
     if family == "TESSERA_BF16_K1":
         from tessera.alphabet import BF16_GRID
@@ -344,7 +377,26 @@ def test_channel_families_refuse_input_global(monkeypatch, family):
         w.dense(None, w.Window(family, None), input_global=2.)
 
 
-@pytest.mark.parametrize("limit", [0., -1., -float("inf"), float("nan")])
+@pytest.mark.parametrize("value", [0., float("nan"), -1., float("inf"), True, "1"])
+def test_e2m1_input_global(monkeypatch, value):
+    from tessera import rdna_window as w
+    from tessera.errors import GrammarError
+
+    monkeypatch.setenv("TESSERA_LOAD_BUILT", "")
+    with pytest.raises(GrammarError, match="input_global"):
+        w.dense(None, w.Window(2, None), input_global=value)
+
+
+@pytest.mark.parametrize("limit", [None, float("inf"), 2.])
+def test_native_swiglu_limit(monkeypatch, limit):
+    from tessera import rdna_window as w
+
+    monkeypatch.setattr(w, "_extension", lambda *_: SimpleNamespace(project=lambda *args: args[-3]))
+    experts = [w.Window(0, None)]
+    assert w.routed_gate_up(None, experts, experts, None, limit=limit) == (float("inf") if limit is None else limit)
+
+
+@pytest.mark.parametrize("limit", [0., -1., -float("inf"), float("nan"), "invalid"])
 def test_invalid_swiglu_limit(monkeypatch, limit):
     from tessera import rdna_window as w
     from tessera.errors import GrammarError

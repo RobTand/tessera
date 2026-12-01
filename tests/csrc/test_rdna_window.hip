@@ -313,7 +313,7 @@ static void projections(const Unit& g, const Unit& u, int m, Op op, bool shared,
     Device<int> offsets(prefix);
     work.experts = dense ? nullptr : desc.p;
     work.prefix = dense ? nullptr : offsets.p;
-    split_work(work, p);
+    split_work(work, p, op == down ? 1 : 2);
     Device<float> partials(std::vector<float>((work.slices > 1 || work.parts == 4) ? int64_t(work.slices) * rows * n * (op != down ? 2 : 1) : 0));
     p.partials = partials.p;
     if (fold) {

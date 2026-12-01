@@ -100,7 +100,6 @@ TESSERA_RDNA_HD constexpr uint8_t row_nibble(uint8_t pair, int n) {
 // The tuple policy maps logical (output,K) to a wire code and its component.
 template<int Rows> struct CodeCoordinates {
     static TESSERA_RDNA_HD constexpr int row(int n) { return n / Rows; }
-    static TESSERA_RDNA_HD constexpr int column(int k) { return k; }
 };
 template<int F> struct WeightTuple : CodeCoordinates<1> {
     static TESSERA_RDNA_HD constexpr Entry<F> value(Entry<F> code, int, int) { return code; }

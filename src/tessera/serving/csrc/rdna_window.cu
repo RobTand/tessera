@@ -346,7 +346,7 @@ __global__ __launch_bounds__(threads) void sum_kernel(const uint16_t* routed, co
     out[i] = shared ? round_bf16(widen(shared[i]) + widen(bits)) : bits;
 }
 
-template<Tables T, int MT, bool Fold> void launch_tiles(Projection p, Work work, int cus, hipStream_t stream) {
+template<Tables T, int MT, bool Fold> void launch_tiles(Projection p, Work work, int wgps, hipStream_t stream) {
     constexpr int P = T == Tables::single ? 1 : 2;
     size_t table_bytes = work.table_capacity * sizeof(Code);
     size_t carry = work.parts > work.slices ? P * MT * tokens * outputs * sizeof(float) : 0;
@@ -354,9 +354,10 @@ template<Tables T, int MT, bool Fold> void launch_tiles(Projection p, Work work,
     constexpr auto fixed = P * sizeof(DecodePanel<family>) + sizeof(Expert);
     constexpr auto max_tables = sizeof(Code) * table_entries<family>(14, P == 2, P == 2);
     static_assert(fixed + max_tables + P * MT * tokens * outputs * sizeof(float) <= lds_bytes);
-    int64_t resident = int64_t(cus) * (lds_bytes / (fixed + dynamic));
+    int64_t resident = int64_t(wgps) * std::max<int64_t>(2, (2 * lds_bytes) / (fixed + dynamic));
     int64_t tasks = int64_t(work.blocks) * blocks_for(p.n, outputs) * work.slices;
-    int grid = int(std::min(tasks, resident));
+    int64_t budget = work.experts ? resident : std::max(resident, int64_t(wgps) * 8);
+    int grid = int(std::min(tasks, budget));
     window_kernel<14, T, MT, Fold><<<grid, threads, dynamic, stream>>>(p, work, tasks);
     if (work.slices > 1) {
         int64_t quads = int64_t(p.rows) * (p.n / 4);
@@ -365,21 +366,25 @@ template<Tables T, int MT, bool Fold> void launch_tiles(Projection p, Work work,
     }
 }
 
-template<bool Fold> void launch(Projection p, Work work, int mt, int cus, hipStream_t stream) {
+template<bool Fold> void launch(Projection p, Work work, int mt, int wgps, hipStream_t stream) {
     if (!p.rows) return;
     if (p.op == down) {
-        if (mt == 4) return launch_tiles<Tables::single, 4, Fold>(p, work, cus, stream);
-        if (mt == 2) return launch_tiles<Tables::single, 2, Fold>(p, work, cus, stream);
-        return launch_tiles<Tables::single, 1, Fold>(p, work, cus, stream);
+        if (mt == 4) return launch_tiles<Tables::single, 4, Fold>(p, work, wgps, stream);
+        if (mt == 2) return launch_tiles<Tables::single, 2, Fold>(p, work, wgps, stream);
+        return launch_tiles<Tables::single, 1, Fold>(p, work, wgps, stream);
     }
-    if (mt == 2) return launch_tiles<Tables::pair, 2, Fold>(p, work, cus, stream);
-    return launch_tiles<Tables::pair, 1, Fold>(p, work, cus, stream);
+    if (mt == 2) return launch_tiles<Tables::pair, 2, Fold>(p, work, wgps, stream);
+    return launch_tiles<Tables::pair, 1, Fold>(p, work, wgps, stream);
 }
 
-inline void split_work(Work& work, const Projection& p) {
+inline void split_work(Work& work, const Projection& p, int projections) {
     int tiles = blocks_for(p.n, outputs), groups = p.k / 16;
     work.parts = split_count(tiles, groups);
-    work.slices = p.rows / p.top_k <= tokens || groups >= 32 ? split_count(int64_t(work.blocks) * tiles, groups) : 1;
+    constexpr int64_t partial_bytes = 16LL * 1024 * 1024;
+    if (int64_t(p.rows) * p.n <= partial_bytes / (work.parts * projections * sizeof(float)))
+        work.slices = work.parts;
+    else
+        work.slices = p.rows / p.top_k <= tokens || groups >= 32 ? split_count(int64_t(work.blocks) * tiles, groups) : 1;
 }
 }  // namespace tessera::rdna::window
 
@@ -439,7 +444,7 @@ Tensor project(const Tensor& x, const std::vector<Prepared*>& gate, const std::v
     TORCH_CHECK(rows <= INT_MAX && rows % top_k == 0 && x.size(0) == (source == token ? rows / top_k : rows),
                 "route count does not match x or top_k");
     TORCH_CHECK(gate.size() <= INT_MAX, "expert count exceeds int32");
-    int experts = int(gate.size()), mt = m_tiles(int(rows) / top_k, !up.empty());
+    int experts = int(gate.size()), mt;
     Work work{};
     work.count = experts;
     Tensor host, descriptors;
@@ -452,8 +457,15 @@ Tensor project(const Tensor& x, const std::vector<Prepared*>& gate, const std::v
                     bounds->is_contiguous() && bounds->sizes() == at::IntArrayRef({4, int64_t(experts) + 1}),
                     "route_plan must supply bounds and M-block prefixes");
         starts = data<int>(*bounds);
+        TORCH_CHECK(!starts[0] && starts[experts] == rows, "route_plan bounds differ from row count");
+        int max_rows = 0;
+        for (int e = 0; e < experts; ++e) {
+            TORCH_CHECK(starts[e] <= starts[e + 1], "route_plan expert bounds must be sorted");
+            max_rows = std::max(max_rows, starts[e + 1] - starts[e]);
+        }
+        mt = m_tiles(max_rows, !up.empty());
         prefix = starts + (mt == 4 ? 3LL : mt) * (int64_t(experts) + 1);
-        TORCH_CHECK(!starts[0] && !prefix[0] && starts[experts] == rows, "route_plan bounds differ from row count");
+        TORCH_CHECK(!prefix[0], "route_plan prefix must start at zero");
         work.blocks = prefix[experts];
         host = at::empty({int64_t(experts * sizeof(Expert) + (int64_t(experts) + 1) * sizeof(int))},
                          at::TensorOptions().dtype(at::kByte).pinned_memory(true));
@@ -461,6 +473,7 @@ Tensor project(const Tensor& x, const std::vector<Prepared*>& gate, const std::v
         std::memcpy(packed + experts, prefix, (int64_t(experts) + 1) * sizeof(int));
     } else {
         TORCH_CHECK(!bounds && experts == 1 && top_k == 1, "dense requires one unit");
+        mt = m_tiles(int(rows), !up.empty());
         work.blocks = blocks_for(int(rows), mt * tokens);
     }
     if (rw) plane(*rw, x, at::kFloat, rows, "route weights");
@@ -478,8 +491,7 @@ Tensor project(const Tensor& x, const std::vector<Prepared*>& gate, const std::v
         work.table_capacity = std::max(work.table_capacity, table_entries<family>(g.bits, !up.empty(),
                                                                                   desc.gate.table != desc.up.table));
         if (packed) {
-            TORCH_CHECK(desc.end >= desc.first && int64_t(prefix[e]) + blocks_for(desc.end - desc.first, mt * tokens)
-                        == prefix[e + 1], "route_plan prefix differs from expert bounds");
+            TORCH_CHECK(int64_t(prefix[e]) + blocks_for(desc.end - desc.first, mt * tokens) == prefix[e + 1], "route_plan prefix differs from expert bounds");
             std::memcpy(packed + e, &desc, sizeof(desc));
         } else work.dense = desc;
     }
@@ -491,18 +503,19 @@ Tensor project(const Tensor& x, const std::vector<Prepared*>& gate, const std::v
     }
     Projection p{data<Code>(x), data<char>(a_scale), data<int>(order), data<float>(rw),
                  static_cast<uint16_t*>(y.data_ptr()), nullptr, int(rows), n, k, top_k, Op(op), Row(source), limit};
-    split_work(work, p);
+    int projections = up.empty() ? 1 : 2;
+    split_work(work, p, projections);
     Tensor partials;
     if (work.slices > 1 || work.parts / work.slices == 4) {
-        partials = at::empty({work.slices, up.empty() ? 1 : 2, rows, n}, x.options().dtype(at::kFloat));
+        partials = at::empty({work.slices, projections, rows, n}, x.options().dtype(at::kFloat));
         p.partials = partials.data_ptr<float>();
     }
     auto stream = c10::hip::getCurrentHIPStream();
-    int cus = attribute(x, hipDeviceAttributeMultiprocessorCount);
+    int wgps = attribute(x, hipDeviceAttributeMultiprocessorCount);
     if constexpr (family == 2) {
-        if (fold) launch<true>(p, work, mt, cus, stream);
-        else launch<false>(p, work, mt, cus, stream);
-    } else launch<false>(p, work, mt, cus, stream);
+        if (fold) launch<true>(p, work, mt, wgps, stream);
+        else launch<false>(p, work, mt, wgps, stream);
+    } else launch<false>(p, work, mt, wgps, stream);
     C10_HIP_CHECK(hipGetLastError());
     return y;
 }
