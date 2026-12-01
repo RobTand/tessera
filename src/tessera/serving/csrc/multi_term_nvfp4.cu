@@ -158,7 +158,8 @@ __global__ void projection(const uint8_t *q, const uint8_t *sf, const float *a,
             if (act[h] >= 0) {
                 const float global = a[act[h]], factor = w/global;
                 // Round the product once if the quotient loses its FP32 exponent.
-                v[h] = isnormal(factor) ? d[2*h+j] * factor : float(double(d[2*h+j])*w/global);
+                const bool normal = fabsf(factor) >= FLT_MIN && fabsf(factor) <= FLT_MAX;
+                v[h] = normal ? d[2*h+j] * factor : float(double(d[2*h+j])*w/global);
             }
             if (T == 1 && act[h] >= 0 && c < n)
                 out[act[h]*n+c] = __float2bfloat16(v[h]);
