@@ -56,9 +56,14 @@ allocation counts and verbatim skip reasons for each lane.
 The torch lane installs CPU torch 2.11.0 and Triton 3.8.0 from pinned
 requirements. Triton is needed to import native owners for CPU metadata tests;
 it does not make these runs CUDA qualification. Both set `CUDA_VISIBLE_DEVICES`
-to the empty string. They use four xdist workers, `--dist loadgroup`, and one native thread per
-worker, within inherited CPU affinity. The collector groups consumers of module-scoped fixtures by file, so each
-shared fixture builds once. Cases without module fixtures can share all workers.
+to the empty string, disable pytest plugin autoload
+(`PYTEST_DISABLE_PLUGIN_AUTOLOAD=1`), and explicitly load `pytest_timeout`,
+`xdist.plugin`, and `gate_collect`. They use four xdist workers,
+`--dist loadgroup`, and one native thread per worker, within inherited CPU
+affinity. The collector groups connected consumers of module-scoped fixtures
+(within each file) and explicit `xdist_group` marks into components, so each
+shared fixture builds once while independent fixture groups can run on separate
+workers. Cases without module fixtures or group marks can share all workers.
 Files enter the scheduler longest first; `--no-loadscope-reorder` preserves
 that duration order instead of sorting files by their test counts.
 
