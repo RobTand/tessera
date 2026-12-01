@@ -192,12 +192,13 @@ class FragmentStack:
                sorted_routes: torch.Tensor, route_weight: torch.Tensor | None, item_off: torch.Tensor,
                e0: int, e1: int, out: torch.Tensor, part: torch.Tensor, arrive: torch.Tensor, *, top_k: int,
                a_row_mode: int, mul_weight: bool, limit: float, l2_hint: bool | None = None,
-               dump: torch.Tensor | None = None) -> None:
+               dump: torch.Tensor | None = None, x_lo: torch.Tensor | None = None,
+               a_scale_lo: torch.Tensor | None = None) -> None:
         """One launch over experts [e0, e1) on the current stream.  ``item_off`` must count
         superblocks of ``geom.superblock`` routes; ``x_zero_row`` is :func:`with_zero_row`."""
         forward(self.mode, self.planes() + (part, arrive), geom, x_zero_row, a_scale, offsets, sorted_routes,
                 route_weight, item_off, e0, e1, out, top_k=top_k, a_row_mode=a_row_mode, mul_weight=mul_weight,
-                limit=limit, l2_hint=l2_hint, dump=dump)
+                limit=limit, l2_hint=l2_hint, dump=dump, x_lo=x_lo, a_scale_lo=a_scale_lo)
 
 
 #: The tensor payload of one projection mode, the opaque operation's argument list: the
@@ -216,16 +217,20 @@ def payload_rows_ks(mode: int, payload) -> tuple[int, int, int]:
 def forward(mode: int, payload, geom: Geometry, x_zero_row: torch.Tensor, a_scale: torch.Tensor,
             offsets: torch.Tensor, sorted_routes: torch.Tensor, route_weight: torch.Tensor | None,
             item_off: torch.Tensor, e0: int, e1: int, out: torch.Tensor, *, top_k: int, a_row_mode: int,
-            mul_weight: bool, limit: float, l2_hint: bool | None = None, dump: torch.Tensor | None = None) -> None:
+            mul_weight: bool, limit: float, l2_hint: bool | None = None, dump: torch.Tensor | None = None,
+            x_lo: torch.Tensor | None = None, a_scale_lo: torch.Tensor | None = None) -> None:
     """One launch from a :data:`PAYLOAD_FIELDS` tensor payload, over experts [e0, e1)."""
     wire, w0, hist, h0, rate, kperm, table, wscale, zeros, part, arrive = payload
     _, _, ks = payload_rows_ks(mode, payload)
     hint = geom.prefill if l2_hint is None else l2_hint      # activation reuse exists at prefill only
     rw = route_weight if route_weight is not None else torch.empty(0, dtype=torch.float32, device=out.device)
     dbuf = dump if dump is not None else torch.empty(1, dtype=torch.uint8, device=out.device)
+    if (x_lo is None) != (a_scale_lo is None):
+        raise ValueError("supply x_lo and a_scale_lo together")
+    residual = () if x_lo is None else (x_lo, a_scale_lo)
     _ext().forward(mode, geom.route_tiles, dump is not None, wire, w0, hist, h0, rate, kperm, table, wscale,
                    x_zero_row, a_scale, offsets, sorted_routes, rw, item_off, e0, e1, out, part, arrive, dbuf, zeros,
-                   ks, top_k, geom.k_parts, a_row_mode, mul_weight, limit, hint, geom.grid)
+                   ks, top_k, geom.k_parts, a_row_mode, mul_weight, limit, hint, geom.grid, *residual)
 
 
 def reserve_scratch(mode: int, rows: int, ks: int, experts: int, top_k: int, max_tokens: int, sms: int,
@@ -253,7 +258,8 @@ class RegDirectClassKernel:
     work units are striped over a fixed grid.
     """
 
-    def __init__(self, experts: int, top_k: int, device):
+    def __init__(self, experts: int, top_k: int, device, *, two_term_act: bool = False):
+        self.two_term_act = two_term_act
         self.experts, self.top_k = experts, top_k
         self.sms = torch.cuda.get_device_properties(torch.device(device)).multi_processor_count
 
@@ -275,6 +281,14 @@ class RegDirectClassKernel:
         from .routed_fused import quantized_routed_input
         if family == "value":
             raise GrammarError("the register-direct kernel takes E4M3 activations, not the value family")
+        if self.two_term_act and x.dtype == torch.bfloat16 and a_scale is None:
+            from .two_term_fp8 import quantize_e4m3_two_term
+            hi, sh, lo, sl = quantize_e4m3_two_term(x)
+            # The dispatcher tracks the lifetime of these two buffers across class streams.
+            codes = hi.new_zeros((2, hi.shape[0] + 1, hi.shape[1]))
+            codes[0, :-1].copy_(hi)
+            codes[1, :-1].copy_(lo)
+            return codes, torch.stack((sh, sl))
         xq, scale = quantized_routed_input(x, a_scale, rows, family, device)
         return with_zero_row(xq), scale
 
@@ -290,9 +304,13 @@ class RegDirectClassKernel:
         if need[0].numel() > payload[-2].numel() or need[1].numel() > payload[-1].numel():
             raise GrammarError(f"{routing.tokens} tokens exceed the payload's reserved scratch; "
                                "reserve it for the serving max_tokens at load")
+        x_lo = a_scale_lo = None
+        if x.ndim == 3:
+            x, x_lo = x.unbind()
+            a_scale, a_scale_lo = a_scale.unbind()
         forward(mode, payload, g, x, a_scale, routing.offsets, routing.flat_sorted,
                 routing.rw_sorted if mul_weight else None, prefix, start, end, out, top_k=routing.top_k,
-                a_row_mode=a_row_mode, mul_weight=mul_weight, limit=limit)
+                a_row_mode=a_row_mode, mul_weight=mul_weight, limit=limit, x_lo=x_lo, a_scale_lo=a_scale_lo)
 
 
 # ---------------------------------------------------------------------------
@@ -397,7 +415,7 @@ def _field(c, name):
     return c[name] if isinstance(c, dict) else getattr(c, name)
 
 
-def build_layer(gate, up, down, classes, device, *, top_k: int, max_tokens: int):
+def build_layer(gate, up, down, classes, device, *, top_k: int, max_tokens: int, two_term_act: bool = False):
     """``(parameters, kernel)`` for ``routed_class_dispatch``: ``parameters["regdirect"]`` maps
     modes 0 and 2 to their :data:`PAYLOAD_FIELDS` tensor payloads, scratch reserved for
     ``max_tokens``; ``kernel`` is the tensor-free :class:`RegDirectClassKernel`.
@@ -417,5 +435,5 @@ def build_layer(gate, up, down, classes, device, *, top_k: int, max_tokens: int)
             rungs[e] = (int(q["w13"][0]), int(q["w13"][1]), int(q["w2"][0]))
     tables = tuple(compose_table8(b).to(device) for b in (gate, up, down))
     stacks = {mode: FragmentStack(**planes) for mode, planes in layer_stacks(gate, up, down, tables, rungs).items()}
-    kernel = RegDirectClassKernel(n, top_k, device)
+    kernel = RegDirectClassKernel(n, top_k, device, two_term_act=two_term_act)
     return {"regdirect": {mode: kernel.payload(mode, st, max_tokens) for mode, st in stacks.items()}}, kernel

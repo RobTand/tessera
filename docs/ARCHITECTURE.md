@@ -534,6 +534,12 @@ Today's LUT class kernel stays the default. This kernel is selected nowhere unti
 It returns `parameters["regdirect"]`, one tuple of tensors per mode in `PAYLOAD_FIELDS` order, and a tensor-free `RegDirectClassKernel`.
 The payload holds the fragment planes, the zero page, the K-part scratch and the arrival counters, sized for `max_tokens`.
 The binding plugs into `routed_class_dispatch` unchanged and does not use the claim counter.
+With `two_term_act=True`, the binding quantizes each BF16 row and its FP32 residual to E4M3.
+Each term has its own FP32 scale, the row maximum magnitude divided by 448.
+Decode superblocks with up to four routes use MMA columns four through seven for the residual.
+Split-K sums both terms in the existing eight-column scratch. The epilogue combines them before weight scaling and BF16 rounding.
+Larger superblocks and prefill use the high term. Inputs supplied as scaled FP8 have only that term.
+This experiment is off by default. Promotion requires served KL against BF16 at matched bytes.
 Each expert must spend exactly its class rung. A per-column (Bresenham) mixed rung splits k-steps and is refused by name.
 `kernel_window_gemv.unpack_tile_words` is the inverse of the tile-order repack that the bundles hold.
 The opaque operation `tessera::routed_regdirect_classes` (`tessera/regdirect_op.py`) takes every tensor explicitly:
