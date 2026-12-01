@@ -11,7 +11,7 @@ import pytest
 import torch
 
 from tessera.alphabet import E2M1_GRID, tuple_grid
-from tessera.compact_prep import parse_compact_wire
+from tessera.unit_artifact import parse_compact_wire
 from tessera.container import parse, plane_ranges
 from tessera.control import unit_wire_bits
 from tessera.export import encode_linear, served_recipe

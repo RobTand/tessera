@@ -606,7 +606,8 @@ def _tp2_rank1_role(grid_family, rows, cols, q256, seed, axis):
     from types import SimpleNamespace
 
     from tessera.alphabet import BF16_GRID, E4M3_GRID
-    from tessera.compact_prep import parse_compact_wire, prepare_window_compact
+    from tessera.compact_prep import prepare_window_compact
+    from tessera.unit_artifact import parse_compact_wire
     from tessera.export import encode_linear_planes
     from tessera.kernel_window_gemv import reference_states
     from tessera.serving.sharding import AXIS_ROWS, plan_shard

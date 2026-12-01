@@ -1730,7 +1730,7 @@ def _require_role_facts(actual: Mapping, expected: Mapping, target: str, name: s
 
     ONE home for the comparison: the materialising reader builds ``actual``
     off a ``ParsedUnit`` and the compact reader off ``ParsedMetadata``
-    (``compact_prep.CompactWire.role_facts``), and both come through here, so
+    (``unit_artifact.CompactWire.role_facts``), and both come through here, so
     the two can never describe one wire differently.  The sidecar carries no
     span field, so there is nothing to compare the wire's span against except
     the span the route itself reads: a span mismatch was refused nowhere until
@@ -1802,7 +1802,7 @@ def _parse_compact_container(blob: bytes, declared: Mapping, target: str,
     and the expert compact adapters, exactly as ``_parse_container`` is for
     the materialising ones.
     """
-    from tessera.compact_prep import parse_compact_wire
+    from tessera.unit_artifact import parse_compact_wire
 
     members = _declared_members(blob, declared, target, expect_bytes)
     out = []
@@ -1833,7 +1833,7 @@ def parse_compact_blob_for_scheme(blob: bytes, scheme: Mapping, target: str,
     container, validated against the scheme it declares, with no weight plane
     expanded and no reference decode.  ``[(role, CompactWire)]``.
 
-    (It imports ``compact_prep``, which imports torch, so it lives here as a
+    (It imports ``unit_artifact``, which imports torch, so it lives here as a
     function and the module stays torch-free at import.)
     """
     declared = validate_tessera_scheme(scheme, target)

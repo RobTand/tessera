@@ -39,7 +39,8 @@ def _tensor_bits(tensor):
 
 def _make_unit(device, q=896):
     from tessera.alphabet import grid_for_name
-    from tessera.compact_prep import parse_compact_wire, prepare_a4_wire_compact
+    from tessera.compact_prep import prepare_a4_wire_compact
+    from tessera.unit_artifact import parse_compact_wire
     from tessera.export import encode_linear, served_recipe
     from tessera.structure import STRUCTURE_DENSE
     from tessera.unit_artifact import parse_unit_artifact

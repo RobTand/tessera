@@ -6,7 +6,8 @@ import pytest
 torch = pytest.importorskip("torch")
 
 from tessera.alphabet import SERIALISABLE_GRIDS, grid_for_name
-from tessera.compact_prep import parse_compact_wire, prepare_span2_compact
+from tessera.compact_prep import prepare_span2_compact
+from tessera.unit_artifact import parse_compact_wire
 from tessera.errors import GrammarError
 from tessera.export import TCQ_RECIPE, encode_linear, served_recipe, wire_recipe
 from tessera.manifest import BodyKind, body_rate_cap
