@@ -1,0 +1,506 @@
+[
+  {
+    "variant": "r2p0",
+    "mode": 2,
+    "rt": 16,
+    "ptxas_registers": 249,
+    "stack_and_spills": [
+      0,
+      0,
+      0
+    ],
+    "SASS_LDS_U8": 128,
+    "SASS_MMA": 128,
+    "ptxas_entry": "_ZN38_GLOBAL__N__c9963af9_8_bench_cu_parity10rd_prefillILi2ELi16ELb0ELb0EEEvNS_6ParamsE' for 'sm_121'\nptxas info    : Function properties for _ZN38_GLOBAL__N__c9963af9_8_bench_cu_parity10rd_prefillILi2ELi16ELb0ELb0EEEvNS_6ParamsE\n    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\nptxas info    : Used 249 registers, used 1 barriers, 512 bytes smem\nptxas info    : Compile time = 232.860 ms\nptxas info    :"
+  },
+  {
+    "variant": "r2p0",
+    "mode": 0,
+    "rt": 16,
+    "ptxas_registers": 200,
+    "stack_and_spills": [
+      0,
+      0,
+      0
+    ],
+    "SASS_LDS_U8": 128,
+    "SASS_MMA": 128,
+    "ptxas_entry": "_ZN38_GLOBAL__N__c9963af9_8_bench_cu_parity10rd_prefillILi0ELi16ELb1ELb0EEEvNS_6ParamsE' for 'sm_121'\nptxas info    : Function properties for _ZN38_GLOBAL__N__c9963af9_8_bench_cu_parity10rd_prefillILi0ELi16ELb1ELb0EEEvNS_6ParamsE\n    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\nptxas info    : Used 200 registers, used 1 barriers, 512 bytes smem\nptxas info    : Compile time = 308.773 ms\nptxas info    :"
+  },
+  {
+    "variant": "r2p0",
+    "mode": 2,
+    "rt": 8,
+    "ptxas_registers": 184,
+    "stack_and_spills": [
+      0,
+      0,
+      0
+    ],
+    "SASS_LDS_U8": 128,
+    "SASS_MMA": 64,
+    "ptxas_entry": "_ZN38_GLOBAL__N__c9963af9_8_bench_cu_parity10rd_prefillILi2ELi8ELb0ELb0EEEvNS_6ParamsE' for 'sm_121'\nptxas info    : Function properties for _ZN38_GLOBAL__N__c9963af9_8_bench_cu_parity10rd_prefillILi2ELi8ELb0ELb0EEEvNS_6ParamsE\n    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\nptxas info    : Used 184 registers, used 1 barriers, 512 bytes smem\nptxas info    : Compile time = 120.465 ms\nptxas info    :"
+  },
+  {
+    "variant": "r2p0",
+    "mode": 0,
+    "rt": 8,
+    "ptxas_registers": 204,
+    "stack_and_spills": [
+      0,
+      0,
+      0
+    ],
+    "SASS_LDS_U8": 128,
+    "SASS_MMA": 64,
+    "ptxas_entry": "_ZN38_GLOBAL__N__c9963af9_8_bench_cu_parity10rd_prefillILi0ELi8ELb0ELb0EEEvNS_6ParamsE' for 'sm_121'\nptxas info    : Function properties for _ZN38_GLOBAL__N__c9963af9_8_bench_cu_parity10rd_prefillILi0ELi8ELb0ELb0EEEvNS_6ParamsE\n    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\nptxas info    : Used 204 registers, used 1 barriers, 512 bytes smem\nptxas info    : Compile time = 184.509 ms\nptxas info    :"
+  },
+  {
+    "variant": "r2p0",
+    "mode": 2,
+    "rt": 1,
+    "ptxas_registers": 126,
+    "stack_and_spills": [
+      0,
+      0,
+      0
+    ],
+    "SASS_LDS_U8": 128,
+    "SASS_MMA": 8,
+    "ptxas_entry": "_ZN38_GLOBAL__N__c9963af9_8_bench_cu_parity9rd_decodeILi2ELb0EEEvNS_6ParamsE' for 'sm_121'\nptxas info    : Function properties for _ZN38_GLOBAL__N__c9963af9_8_bench_cu_parity9rd_decodeILi2ELb0EEEvNS_6ParamsE\n    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\nptxas info    : Used 126 registers, used 1 barriers, 528 bytes smem\nptxas info    : Compile time = 62.865 ms\nptxas info    :"
+  },
+  {
+    "variant": "r2p0",
+    "mode": 0,
+    "rt": 1,
+    "ptxas_registers": 127,
+    "stack_and_spills": [
+      0,
+      0,
+      0
+    ],
+    "SASS_LDS_U8": 128,
+    "SASS_MMA": 8,
+    "ptxas_entry": "_ZN38_GLOBAL__N__c9963af9_8_bench_cu_parity9rd_decodeILi0ELb0EEEvNS_6ParamsE' for 'sm_121'\nptxas info    : Function properties for _ZN38_GLOBAL__N__c9963af9_8_bench_cu_parity9rd_decodeILi0ELb0EEEvNS_6ParamsE\n    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\nptxas info    : Used 127 registers, used 1 barriers, 528 bytes smem\nptxas info    : Compile time = 64.892 ms\nptxas info    :"
+  },
+  {
+    "variant": "r2p1",
+    "mode": 2,
+    "rt": 16,
+    "ptxas_registers": 244,
+    "stack_and_spills": [
+      0,
+      0,
+      0
+    ],
+    "SASS_LDS_U8": 0,
+    "SASS_MMA": 128,
+    "ptxas_entry": "_ZN38_GLOBAL__N__c9963af9_8_bench_cu_parity10rd_prefillILi2ELi16ELb0ELb0EEEvNS_6ParamsE' for 'sm_121'\nptxas info    : Function properties for _ZN38_GLOBAL__N__c9963af9_8_bench_cu_parity10rd_prefillILi2ELi16ELb0ELb0EEEvNS_6ParamsE\n    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\nptxas info    : Used 244 registers, used 1 barriers, 512 bytes smem\nptxas info    : Compile time = 283.201 ms\nptxas info    :"
+  },
+  {
+    "variant": "r2p1",
+    "mode": 0,
+    "rt": 16,
+    "ptxas_registers": 204,
+    "stack_and_spills": [
+      0,
+      0,
+      0
+    ],
+    "SASS_LDS_U8": 0,
+    "SASS_MMA": 128,
+    "ptxas_entry": "_ZN38_GLOBAL__N__c9963af9_8_bench_cu_parity10rd_prefillILi0ELi16ELb1ELb0EEEvNS_6ParamsE' for 'sm_121'\nptxas info    : Function properties for _ZN38_GLOBAL__N__c9963af9_8_bench_cu_parity10rd_prefillILi0ELi16ELb1ELb0EEEvNS_6ParamsE\n    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\nptxas info    : Used 204 registers, used 1 barriers, 512 bytes smem\nptxas info    : Compile time = 363.790 ms\nptxas info    :"
+  },
+  {
+    "variant": "r2p1",
+    "mode": 2,
+    "rt": 8,
+    "ptxas_registers": 175,
+    "stack_and_spills": [
+      0,
+      0,
+      0
+    ],
+    "SASS_LDS_U8": 0,
+    "SASS_MMA": 64,
+    "ptxas_entry": "_ZN38_GLOBAL__N__c9963af9_8_bench_cu_parity10rd_prefillILi2ELi8ELb0ELb0EEEvNS_6ParamsE' for 'sm_121'\nptxas info    : Function properties for _ZN38_GLOBAL__N__c9963af9_8_bench_cu_parity10rd_prefillILi2ELi8ELb0ELb0EEEvNS_6ParamsE\n    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\nptxas info    : Used 175 registers, used 1 barriers, 512 bytes smem\nptxas info    : Compile time = 158.668 ms\nptxas info    :"
+  },
+  {
+    "variant": "r2p1",
+    "mode": 0,
+    "rt": 8,
+    "ptxas_registers": 189,
+    "stack_and_spills": [
+      0,
+      0,
+      0
+    ],
+    "SASS_LDS_U8": 0,
+    "SASS_MMA": 64,
+    "ptxas_entry": "_ZN38_GLOBAL__N__c9963af9_8_bench_cu_parity10rd_prefillILi0ELi8ELb0ELb0EEEvNS_6ParamsE' for 'sm_121'\nptxas info    : Function properties for _ZN38_GLOBAL__N__c9963af9_8_bench_cu_parity10rd_prefillILi0ELi8ELb0ELb0EEEvNS_6ParamsE\n    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\nptxas info    : Used 189 registers, used 1 barriers, 512 bytes smem\nptxas info    : Compile time = 222.496 ms\nptxas info    :"
+  },
+  {
+    "variant": "r2p1",
+    "mode": 2,
+    "rt": 1,
+    "ptxas_registers": 125,
+    "stack_and_spills": [
+      0,
+      0,
+      0
+    ],
+    "SASS_LDS_U8": 0,
+    "SASS_MMA": 8,
+    "ptxas_entry": "_ZN38_GLOBAL__N__c9963af9_8_bench_cu_parity9rd_decodeILi2ELb0EEEvNS_6ParamsE' for 'sm_121'\nptxas info    : Function properties for _ZN38_GLOBAL__N__c9963af9_8_bench_cu_parity9rd_decodeILi2ELb0EEEvNS_6ParamsE\n    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\nptxas info    : Used 125 registers, used 1 barriers, 528 bytes smem\nptxas info    : Compile time = 93.661 ms\nptxas info    :"
+  },
+  {
+    "variant": "r2p1",
+    "mode": 0,
+    "rt": 1,
+    "ptxas_registers": 124,
+    "stack_and_spills": [
+      0,
+      0,
+      0
+    ],
+    "SASS_LDS_U8": 0,
+    "SASS_MMA": 8,
+    "ptxas_entry": "_ZN38_GLOBAL__N__c9963af9_8_bench_cu_parity9rd_decodeILi0ELb0EEEvNS_6ParamsE' for 'sm_121'\nptxas info    : Function properties for _ZN38_GLOBAL__N__c9963af9_8_bench_cu_parity9rd_decodeILi0ELb0EEEvNS_6ParamsE\n    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\nptxas info    : Used 124 registers, used 1 barriers, 528 bytes smem\nptxas info    : Compile time = 92.386 ms\nptxas info    :"
+  },
+  {
+    "variant": "r3p0",
+    "mode": 2,
+    "rt": 16,
+    "ptxas_registers": 251,
+    "stack_and_spills": [
+      0,
+      0,
+      0
+    ],
+    "SASS_LDS_U8": 128,
+    "SASS_MMA": 128,
+    "ptxas_entry": "_ZN38_GLOBAL__N__c9963af9_8_bench_cu_parity10rd_prefillILi2ELi16ELb0ELb0EEEvNS_6ParamsE' for 'sm_121'\nptxas info    : Function properties for _ZN38_GLOBAL__N__c9963af9_8_bench_cu_parity10rd_prefillILi2ELi16ELb0ELb0EEEvNS_6ParamsE\n    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\nptxas info    : Used 251 registers, used 1 barriers, 512 bytes smem\nptxas info    : Compile time = 253.968 ms\nptxas info    :"
+  },
+  {
+    "variant": "r3p0",
+    "mode": 0,
+    "rt": 16,
+    "ptxas_registers": 214,
+    "stack_and_spills": [
+      0,
+      0,
+      0
+    ],
+    "SASS_LDS_U8": 128,
+    "SASS_MMA": 128,
+    "ptxas_entry": "_ZN38_GLOBAL__N__c9963af9_8_bench_cu_parity10rd_prefillILi0ELi16ELb1ELb0EEEvNS_6ParamsE' for 'sm_121'\nptxas info    : Function properties for _ZN38_GLOBAL__N__c9963af9_8_bench_cu_parity10rd_prefillILi0ELi16ELb1ELb0EEEvNS_6ParamsE\n    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\nptxas info    : Used 214 registers, used 1 barriers, 512 bytes smem\nptxas info    : Compile time = 315.559 ms\nptxas info    :"
+  },
+  {
+    "variant": "r3p0",
+    "mode": 2,
+    "rt": 8,
+    "ptxas_registers": 196,
+    "stack_and_spills": [
+      0,
+      0,
+      0
+    ],
+    "SASS_LDS_U8": 128,
+    "SASS_MMA": 64,
+    "ptxas_entry": "_ZN38_GLOBAL__N__c9963af9_8_bench_cu_parity10rd_prefillILi2ELi8ELb0ELb0EEEvNS_6ParamsE' for 'sm_121'\nptxas info    : Function properties for _ZN38_GLOBAL__N__c9963af9_8_bench_cu_parity10rd_prefillILi2ELi8ELb0ELb0EEEvNS_6ParamsE\n    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\nptxas info    : Used 196 registers, used 1 barriers, 512 bytes smem\nptxas info    : Compile time = 121.891 ms\nptxas info    :"
+  },
+  {
+    "variant": "r3p0",
+    "mode": 0,
+    "rt": 8,
+    "ptxas_registers": 214,
+    "stack_and_spills": [
+      0,
+      0,
+      0
+    ],
+    "SASS_LDS_U8": 128,
+    "SASS_MMA": 64,
+    "ptxas_entry": "_ZN38_GLOBAL__N__c9963af9_8_bench_cu_parity10rd_prefillILi0ELi8ELb0ELb0EEEvNS_6ParamsE' for 'sm_121'\nptxas info    : Function properties for _ZN38_GLOBAL__N__c9963af9_8_bench_cu_parity10rd_prefillILi0ELi8ELb0ELb0EEEvNS_6ParamsE\n    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\nptxas info    : Used 214 registers, used 1 barriers, 512 bytes smem\nptxas info    : Compile time = 184.993 ms\nptxas info    :"
+  },
+  {
+    "variant": "r3p0",
+    "mode": 2,
+    "rt": 1,
+    "ptxas_registers": 126,
+    "stack_and_spills": [
+      0,
+      0,
+      0
+    ],
+    "SASS_LDS_U8": 128,
+    "SASS_MMA": 8,
+    "ptxas_entry": "_ZN38_GLOBAL__N__c9963af9_8_bench_cu_parity9rd_decodeILi2ELb0EEEvNS_6ParamsE' for 'sm_121'\nptxas info    : Function properties for _ZN38_GLOBAL__N__c9963af9_8_bench_cu_parity9rd_decodeILi2ELb0EEEvNS_6ParamsE\n    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\nptxas info    : Used 126 registers, used 1 barriers, 528 bytes smem\nptxas info    : Compile time = 64.650 ms\nptxas info    :"
+  },
+  {
+    "variant": "r3p0",
+    "mode": 0,
+    "rt": 1,
+    "ptxas_registers": 128,
+    "stack_and_spills": [
+      0,
+      0,
+      0
+    ],
+    "SASS_LDS_U8": 128,
+    "SASS_MMA": 8,
+    "ptxas_entry": "_ZN38_GLOBAL__N__c9963af9_8_bench_cu_parity9rd_decodeILi0ELb0EEEvNS_6ParamsE' for 'sm_121'\nptxas info    : Function properties for _ZN38_GLOBAL__N__c9963af9_8_bench_cu_parity9rd_decodeILi0ELb0EEEvNS_6ParamsE\n    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\nptxas info    : Used 128 registers, used 1 barriers, 528 bytes smem\nptxas info    : Compile time = 65.302 ms\nptxas info    :"
+  },
+  {
+    "variant": "r3p1",
+    "mode": 2,
+    "rt": 16,
+    "ptxas_registers": 245,
+    "stack_and_spills": [
+      0,
+      0,
+      0
+    ],
+    "SASS_LDS_U8": 0,
+    "SASS_MMA": 128,
+    "ptxas_entry": "_ZN38_GLOBAL__N__c9963af9_8_bench_cu_parity10rd_prefillILi2ELi16ELb0ELb0EEEvNS_6ParamsE' for 'sm_121'\nptxas info    : Function properties for _ZN38_GLOBAL__N__c9963af9_8_bench_cu_parity10rd_prefillILi2ELi16ELb0ELb0EEEvNS_6ParamsE\n    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\nptxas info    : Used 245 registers, used 1 barriers, 512 bytes smem\nptxas info    : Compile time = 283.604 ms\nptxas info    :"
+  },
+  {
+    "variant": "r3p1",
+    "mode": 0,
+    "rt": 16,
+    "ptxas_registers": 204,
+    "stack_and_spills": [
+      0,
+      0,
+      0
+    ],
+    "SASS_LDS_U8": 0,
+    "SASS_MMA": 128,
+    "ptxas_entry": "_ZN38_GLOBAL__N__c9963af9_8_bench_cu_parity10rd_prefillILi0ELi16ELb1ELb0EEEvNS_6ParamsE' for 'sm_121'\nptxas info    : Function properties for _ZN38_GLOBAL__N__c9963af9_8_bench_cu_parity10rd_prefillILi0ELi16ELb1ELb0EEEvNS_6ParamsE\n    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\nptxas info    : Used 204 registers, used 1 barriers, 512 bytes smem\nptxas info    : Compile time = 370.201 ms\nptxas info    :"
+  },
+  {
+    "variant": "r3p1",
+    "mode": 2,
+    "rt": 8,
+    "ptxas_registers": 183,
+    "stack_and_spills": [
+      0,
+      0,
+      0
+    ],
+    "SASS_LDS_U8": 0,
+    "SASS_MMA": 64,
+    "ptxas_entry": "_ZN38_GLOBAL__N__c9963af9_8_bench_cu_parity10rd_prefillILi2ELi8ELb0ELb0EEEvNS_6ParamsE' for 'sm_121'\nptxas info    : Function properties for _ZN38_GLOBAL__N__c9963af9_8_bench_cu_parity10rd_prefillILi2ELi8ELb0ELb0EEEvNS_6ParamsE\n    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\nptxas info    : Used 183 registers, used 1 barriers, 512 bytes smem\nptxas info    : Compile time = 160.252 ms\nptxas info    :"
+  },
+  {
+    "variant": "r3p1",
+    "mode": 0,
+    "rt": 8,
+    "ptxas_registers": 201,
+    "stack_and_spills": [
+      0,
+      0,
+      0
+    ],
+    "SASS_LDS_U8": 0,
+    "SASS_MMA": 64,
+    "ptxas_entry": "_ZN38_GLOBAL__N__c9963af9_8_bench_cu_parity10rd_prefillILi0ELi8ELb0ELb0EEEvNS_6ParamsE' for 'sm_121'\nptxas info    : Function properties for _ZN38_GLOBAL__N__c9963af9_8_bench_cu_parity10rd_prefillILi0ELi8ELb0ELb0EEEvNS_6ParamsE\n    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\nptxas info    : Used 201 registers, used 1 barriers, 512 bytes smem\nptxas info    : Compile time = 225.956 ms\nptxas info    :"
+  },
+  {
+    "variant": "r3p1",
+    "mode": 2,
+    "rt": 1,
+    "ptxas_registers": 124,
+    "stack_and_spills": [
+      0,
+      0,
+      0
+    ],
+    "SASS_LDS_U8": 0,
+    "SASS_MMA": 8,
+    "ptxas_entry": "_ZN38_GLOBAL__N__c9963af9_8_bench_cu_parity9rd_decodeILi2ELb0EEEvNS_6ParamsE' for 'sm_121'\nptxas info    : Function properties for _ZN38_GLOBAL__N__c9963af9_8_bench_cu_parity9rd_decodeILi2ELb0EEEvNS_6ParamsE\n    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\nptxas info    : Used 124 registers, used 1 barriers, 528 bytes smem\nptxas info    : Compile time = 92.137 ms\nptxas info    :"
+  },
+  {
+    "variant": "r3p1",
+    "mode": 0,
+    "rt": 1,
+    "ptxas_registers": 128,
+    "stack_and_spills": [
+      0,
+      0,
+      0
+    ],
+    "SASS_LDS_U8": 0,
+    "SASS_MMA": 8,
+    "ptxas_entry": "_ZN38_GLOBAL__N__c9963af9_8_bench_cu_parity9rd_decodeILi0ELb0EEEvNS_6ParamsE' for 'sm_121'\nptxas info    : Function properties for _ZN38_GLOBAL__N__c9963af9_8_bench_cu_parity9rd_decodeILi0ELb0EEEvNS_6ParamsE\n    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\nptxas info    : Used 128 registers, used 1 barriers, 528 bytes smem\nptxas info    : Compile time = 95.213 ms\nptxas info    :"
+  },
+  {
+    "variant": "r4p0",
+    "mode": 2,
+    "rt": 16,
+    "ptxas_registers": 254,
+    "stack_and_spills": [
+      0,
+      0,
+      0
+    ],
+    "SASS_LDS_U8": 128,
+    "SASS_MMA": 128,
+    "ptxas_entry": "_ZN38_GLOBAL__N__c9963af9_8_bench_cu_parity10rd_prefillILi2ELi16ELb0ELb0EEEvNS_6ParamsE' for 'sm_121'\nptxas info    : Function properties for _ZN38_GLOBAL__N__c9963af9_8_bench_cu_parity10rd_prefillILi2ELi16ELb0ELb0EEEvNS_6ParamsE\n    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\nptxas info    : Used 254 registers, used 1 barriers, 512 bytes smem\nptxas info    : Compile time = 235.617 ms\nptxas info    :"
+  },
+  {
+    "variant": "r4p0",
+    "mode": 0,
+    "rt": 16,
+    "ptxas_registers": 217,
+    "stack_and_spills": [
+      0,
+      0,
+      0
+    ],
+    "SASS_LDS_U8": 128,
+    "SASS_MMA": 128,
+    "ptxas_entry": "_ZN38_GLOBAL__N__c9963af9_8_bench_cu_parity10rd_prefillILi0ELi16ELb1ELb0EEEvNS_6ParamsE' for 'sm_121'\nptxas info    : Function properties for _ZN38_GLOBAL__N__c9963af9_8_bench_cu_parity10rd_prefillILi0ELi16ELb1ELb0EEEvNS_6ParamsE\n    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\nptxas info    : Used 217 registers, used 1 barriers, 512 bytes smem\nptxas info    : Compile time = 309.856 ms\nptxas info    :"
+  },
+  {
+    "variant": "r4p0",
+    "mode": 2,
+    "rt": 8,
+    "ptxas_registers": 206,
+    "stack_and_spills": [
+      0,
+      0,
+      0
+    ],
+    "SASS_LDS_U8": 128,
+    "SASS_MMA": 64,
+    "ptxas_entry": "_ZN38_GLOBAL__N__c9963af9_8_bench_cu_parity10rd_prefillILi2ELi8ELb0ELb0EEEvNS_6ParamsE' for 'sm_121'\nptxas info    : Function properties for _ZN38_GLOBAL__N__c9963af9_8_bench_cu_parity10rd_prefillILi2ELi8ELb0ELb0EEEvNS_6ParamsE\n    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\nptxas info    : Used 206 registers, used 1 barriers, 512 bytes smem\nptxas info    : Compile time = 116.465 ms\nptxas info    :"
+  },
+  {
+    "variant": "r4p0",
+    "mode": 0,
+    "rt": 8,
+    "ptxas_registers": 224,
+    "stack_and_spills": [
+      0,
+      0,
+      0
+    ],
+    "SASS_LDS_U8": 128,
+    "SASS_MMA": 64,
+    "ptxas_entry": "_ZN38_GLOBAL__N__c9963af9_8_bench_cu_parity10rd_prefillILi0ELi8ELb0ELb0EEEvNS_6ParamsE' for 'sm_121'\nptxas info    : Function properties for _ZN38_GLOBAL__N__c9963af9_8_bench_cu_parity10rd_prefillILi0ELi8ELb0ELb0EEEvNS_6ParamsE\n    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\nptxas info    : Used 224 registers, used 1 barriers, 512 bytes smem\nptxas info    : Compile time = 180.636 ms\nptxas info    :"
+  },
+  {
+    "variant": "r4p0",
+    "mode": 2,
+    "rt": 1,
+    "ptxas_registers": 128,
+    "stack_and_spills": [
+      0,
+      0,
+      0
+    ],
+    "SASS_LDS_U8": 128,
+    "SASS_MMA": 8,
+    "ptxas_entry": "_ZN38_GLOBAL__N__c9963af9_8_bench_cu_parity9rd_decodeILi2ELb0EEEvNS_6ParamsE' for 'sm_121'\nptxas info    : Function properties for _ZN38_GLOBAL__N__c9963af9_8_bench_cu_parity9rd_decodeILi2ELb0EEEvNS_6ParamsE\n    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\nptxas info    : Used 128 registers, used 1 barriers, 528 bytes smem\nptxas info    : Compile time = 50.242 ms\nptxas info    :"
+  },
+  {
+    "variant": "r4p0",
+    "mode": 0,
+    "rt": 1,
+    "ptxas_registers": 128,
+    "stack_and_spills": [
+      0,
+      0,
+      0
+    ],
+    "SASS_LDS_U8": 128,
+    "SASS_MMA": 8,
+    "ptxas_entry": "_ZN38_GLOBAL__N__c9963af9_8_bench_cu_parity9rd_decodeILi0ELb0EEEvNS_6ParamsE' for 'sm_121'\nptxas info    : Function properties for _ZN38_GLOBAL__N__c9963af9_8_bench_cu_parity9rd_decodeILi0ELb0EEEvNS_6ParamsE\n    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\nptxas info    : Used 128 registers, used 1 barriers, 528 bytes smem\nptxas info    : Compile time = 61.719 ms\nptxas info    :"
+  },
+  {
+    "variant": "r4p1",
+    "mode": 2,
+    "rt": 16,
+    "ptxas_registers": 252,
+    "stack_and_spills": [
+      0,
+      0,
+      0
+    ],
+    "SASS_LDS_U8": 0,
+    "SASS_MMA": 128,
+    "ptxas_entry": "_ZN38_GLOBAL__N__c9963af9_8_bench_cu_parity10rd_prefillILi2ELi16ELb0ELb0EEEvNS_6ParamsE' for 'sm_121'\nptxas info    : Function properties for _ZN38_GLOBAL__N__c9963af9_8_bench_cu_parity10rd_prefillILi2ELi16ELb0ELb0EEEvNS_6ParamsE\n    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\nptxas info    : Used 252 registers, used 1 barriers, 512 bytes smem\nptxas info    : Compile time = 312.764 ms\nptxas info    :"
+  },
+  {
+    "variant": "r4p1",
+    "mode": 0,
+    "rt": 16,
+    "ptxas_registers": 207,
+    "stack_and_spills": [
+      0,
+      0,
+      0
+    ],
+    "SASS_LDS_U8": 0,
+    "SASS_MMA": 128,
+    "ptxas_entry": "_ZN38_GLOBAL__N__c9963af9_8_bench_cu_parity10rd_prefillILi0ELi16ELb1ELb0EEEvNS_6ParamsE' for 'sm_121'\nptxas info    : Function properties for _ZN38_GLOBAL__N__c9963af9_8_bench_cu_parity10rd_prefillILi0ELi16ELb1ELb0EEEvNS_6ParamsE\n    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\nptxas info    : Used 207 registers, used 1 barriers, 512 bytes smem\nptxas info    : Compile time = 363.874 ms\nptxas info    :"
+  },
+  {
+    "variant": "r4p1",
+    "mode": 2,
+    "rt": 8,
+    "ptxas_registers": 193,
+    "stack_and_spills": [
+      0,
+      0,
+      0
+    ],
+    "SASS_LDS_U8": 0,
+    "SASS_MMA": 64,
+    "ptxas_entry": "_ZN38_GLOBAL__N__c9963af9_8_bench_cu_parity10rd_prefillILi2ELi8ELb0ELb0EEEvNS_6ParamsE' for 'sm_121'\nptxas info    : Function properties for _ZN38_GLOBAL__N__c9963af9_8_bench_cu_parity10rd_prefillILi2ELi8ELb0ELb0EEEvNS_6ParamsE\n    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\nptxas info    : Used 193 registers, used 1 barriers, 512 bytes smem\nptxas info    : Compile time = 156.139 ms\nptxas info    :"
+  },
+  {
+    "variant": "r4p1",
+    "mode": 0,
+    "rt": 8,
+    "ptxas_registers": 213,
+    "stack_and_spills": [
+      0,
+      0,
+      0
+    ],
+    "SASS_LDS_U8": 0,
+    "SASS_MMA": 64,
+    "ptxas_entry": "_ZN38_GLOBAL__N__c9963af9_8_bench_cu_parity10rd_prefillILi0ELi8ELb0ELb0EEEvNS_6ParamsE' for 'sm_121'\nptxas info    : Function properties for _ZN38_GLOBAL__N__c9963af9_8_bench_cu_parity10rd_prefillILi0ELi8ELb0ELb0EEEvNS_6ParamsE\n    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\nptxas info    : Used 213 registers, used 1 barriers, 512 bytes smem\nptxas info    : Compile time = 222.109 ms\nptxas info    :"
+  },
+  {
+    "variant": "r4p1",
+    "mode": 2,
+    "rt": 1,
+    "ptxas_registers": 128,
+    "stack_and_spills": [
+      0,
+      0,
+      0
+    ],
+    "SASS_LDS_U8": 0,
+    "SASS_MMA": 8,
+    "ptxas_entry": "_ZN38_GLOBAL__N__c9963af9_8_bench_cu_parity9rd_decodeILi2ELb0EEEvNS_6ParamsE' for 'sm_121'\nptxas info    : Function properties for _ZN38_GLOBAL__N__c9963af9_8_bench_cu_parity9rd_decodeILi2ELb0EEEvNS_6ParamsE\n    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\nptxas info    : Used 128 registers, used 1 barriers, 528 bytes smem\nptxas info    : Compile time = 84.946 ms\nptxas info    :"
+  },
+  {
+    "variant": "r4p1",
+    "mode": 0,
+    "rt": 1,
+    "ptxas_registers": 128,
+    "stack_and_spills": [
+      8,
+      8,
+      8
+    ],
+    "SASS_LDS_U8": 0,
+    "SASS_MMA": 8,
+    "ptxas_entry": "_ZN38_GLOBAL__N__c9963af9_8_bench_cu_parity9rd_decodeILi0ELb0EEEvNS_6ParamsE' for 'sm_121'\nptxas info    : Function properties for _ZN38_GLOBAL__N__c9963af9_8_bench_cu_parity9rd_decodeILi0ELb0EEEvNS_6ParamsE\n    8 bytes stack frame, 8 bytes spill stores, 8 bytes spill loads\nptxas info    : Used 128 registers, used 1 barriers, 8 bytes cumulative stack size, 528 bytes smem\nptxas info    : Compile time = 92.645 ms\nptxas info    :"
+  }
+]

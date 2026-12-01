@@ -1,0 +1,5950 @@
+[
+  {
+    "stage": "red",
+    "job": "f5qA5uWTUUw",
+    "dir": "/mnt/shared/flux-jobs/tessera-trellismx-red-iApHjunw",
+    "status": {
+      "id": 35877721477218304,
+      "exception_occurred": false,
+      "t_submit": 1796163281.8652234,
+      "t_run": 1796163281.97082,
+      "t_cleanup": 1796163282.558438,
+      "waitstatus": 256,
+      "result": 2
+    },
+    "exit": 1,
+    "resource": {
+      "version": 1,
+      "execution": {
+        "R_lite": [
+          {
+            "rank": "0",
+            "children": {
+              "core": "2"
+            }
+          }
+        ],
+        "nodelist": [
+          "dl380g10"
+        ],
+        "properties": {
+          "arch=x86_64": "0",
+          "dl380g10=yes": "0",
+          "perf_class=1": "0",
+          "ram-tier-access=yes": "0",
+          "shared-io-fast=yes": "0",
+          "x86_64=yes": "0"
+        },
+        "starttime": 1796163281,
+        "expiration": 1796165981
+      },
+      "scheduling": {
+        "graph": {
+          "nodes": [
+            {
+              "id": "10",
+              "metadata": {
+                "type": "memory",
+                "id": 6,
+                "rank": 0,
+                "properties": {
+                  "nic-sparklina": "yes",
+                  "numa-id": "0",
+                  "nvme-root": "yes",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/dl380g10/socket0/numanode0/memory6"
+                }
+              }
+            },
+            {
+              "id": "11",
+              "metadata": {
+                "type": "memory",
+                "id": 7,
+                "rank": 0,
+                "properties": {
+                  "nic-sparklina": "yes",
+                  "numa-id": "0",
+                  "nvme-root": "yes",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/dl380g10/socket0/numanode0/memory7"
+                }
+              }
+            },
+            {
+              "id": "30",
+              "metadata": {
+                "type": "core",
+                "id": 2,
+                "rank": 0,
+                "properties": {
+                  "nic-sparklina": "yes",
+                  "numa-id": "0",
+                  "nvme-root": "yes",
+                  "os-pus": "2,42",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/dl380g10/socket0/numanode0/core2"
+                }
+              }
+            },
+            {
+              "id": "3",
+              "metadata": {
+                "type": "numanode",
+                "id": 0,
+                "rank": 0,
+                "properties": {
+                  "nic-sparklina": "yes",
+                  "numa-id": "0",
+                  "nvme-root": "yes",
+                  "socket-id": "0"
+                },
+                "paths": {
+                  "containment": "/fleet/dl380g10/socket0/numanode0"
+                }
+              }
+            },
+            {
+              "id": "2",
+              "metadata": {
+                "type": "socket",
+                "id": 0,
+                "rank": 0,
+                "paths": {
+                  "containment": "/fleet/dl380g10/socket0"
+                }
+              }
+            },
+            {
+              "id": "1",
+              "metadata": {
+                "type": "node",
+                "name": "dl380g10",
+                "id": 0,
+                "rank": 0,
+                "properties": {
+                  "arch": "x86_64",
+                  "dl380g10": "yes",
+                  "perf_class": "1",
+                  "ram-tier-access": "yes",
+                  "shared-io-fast": "yes",
+                  "x86_64": "yes"
+                },
+                "paths": {
+                  "containment": "/fleet/dl380g10"
+                }
+              }
+            },
+            {
+              "id": "0",
+              "metadata": {
+                "type": "cluster",
+                "name": "fleet",
+                "id": 0,
+                "rank": -1,
+                "paths": {
+                  "containment": "/fleet"
+                }
+              }
+            }
+          ],
+          "edges": [
+            {
+              "source": "3",
+              "target": "10"
+            },
+            {
+              "source": "3",
+              "target": "11"
+            },
+            {
+              "source": "3",
+              "target": "30"
+            },
+            {
+              "source": "2",
+              "target": "3"
+            },
+            {
+              "source": "1",
+              "target": "2"
+            },
+            {
+              "source": "0",
+              "target": "1"
+            }
+          ]
+        }
+      }
+    },
+    "events": [
+      {
+        "timestamp": 1796163281.8652234,
+        "name": "submit",
+        "context": {
+          "userid": 1000,
+          "urgency": 16,
+          "flags": 0,
+          "version": 1
+        }
+      },
+      {
+        "timestamp": 1796163281.9051375,
+        "name": "validate"
+      },
+      {
+        "timestamp": 1796163281.9329493,
+        "name": "depend"
+      },
+      {
+        "timestamp": 1796163281.9331234,
+        "name": "priority",
+        "context": {
+          "priority": 16
+        }
+      },
+      {
+        "timestamp": 1796163281.97082,
+        "name": "alloc",
+        "context": {
+          "annotations": {
+            "sched": {
+              "selection_type": "immediate"
+            }
+          }
+        }
+      },
+      {
+        "timestamp": 1796163282.0062892,
+        "name": "start"
+      },
+      {
+        "timestamp": 1796163282.558438,
+        "name": "finish",
+        "context": {
+          "status": 256
+        }
+      },
+      {
+        "timestamp": 1796163282.5860827,
+        "name": "release",
+        "context": {
+          "ranks": "all",
+          "final": true
+        }
+      },
+      {
+        "timestamp": 1796163282.5863738,
+        "name": "free"
+      },
+      {
+        "timestamp": 1796163282.5864077,
+        "name": "clean"
+      }
+    ],
+    "test_evidence": []
+  },
+  {
+    "stage": "red2",
+    "job": "f5qAUy9XUk7",
+    "dir": "/mnt/shared/flux-jobs/tessera-trellismx-red2-amKOSnPh",
+    "status": {
+      "id": 35878599445708800,
+      "exception_occurred": false,
+      "t_submit": 1796163334.196418,
+      "t_run": 1796163334.3016682,
+      "t_cleanup": 1796163475.8154967,
+      "waitstatus": 256,
+      "result": 2
+    },
+    "exit": 1,
+    "resource": {
+      "version": 1,
+      "execution": {
+        "R_lite": [
+          {
+            "rank": "0",
+            "children": {
+              "core": "2"
+            }
+          }
+        ],
+        "nodelist": [
+          "dl380g10"
+        ],
+        "properties": {
+          "arch=x86_64": "0",
+          "dl380g10=yes": "0",
+          "perf_class=1": "0",
+          "ram-tier-access=yes": "0",
+          "shared-io-fast=yes": "0",
+          "x86_64=yes": "0"
+        },
+        "starttime": 1796163334,
+        "expiration": 1796166034
+      },
+      "scheduling": {
+        "graph": {
+          "nodes": [
+            {
+              "id": "10",
+              "metadata": {
+                "type": "memory",
+                "id": 6,
+                "rank": 0,
+                "properties": {
+                  "nic-sparklina": "yes",
+                  "numa-id": "0",
+                  "nvme-root": "yes",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/dl380g10/socket0/numanode0/memory6"
+                }
+              }
+            },
+            {
+              "id": "11",
+              "metadata": {
+                "type": "memory",
+                "id": 7,
+                "rank": 0,
+                "properties": {
+                  "nic-sparklina": "yes",
+                  "numa-id": "0",
+                  "nvme-root": "yes",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/dl380g10/socket0/numanode0/memory7"
+                }
+              }
+            },
+            {
+              "id": "30",
+              "metadata": {
+                "type": "core",
+                "id": 2,
+                "rank": 0,
+                "properties": {
+                  "nic-sparklina": "yes",
+                  "numa-id": "0",
+                  "nvme-root": "yes",
+                  "os-pus": "2,42",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/dl380g10/socket0/numanode0/core2"
+                }
+              }
+            },
+            {
+              "id": "3",
+              "metadata": {
+                "type": "numanode",
+                "id": 0,
+                "rank": 0,
+                "properties": {
+                  "nic-sparklina": "yes",
+                  "numa-id": "0",
+                  "nvme-root": "yes",
+                  "socket-id": "0"
+                },
+                "paths": {
+                  "containment": "/fleet/dl380g10/socket0/numanode0"
+                }
+              }
+            },
+            {
+              "id": "2",
+              "metadata": {
+                "type": "socket",
+                "id": 0,
+                "rank": 0,
+                "paths": {
+                  "containment": "/fleet/dl380g10/socket0"
+                }
+              }
+            },
+            {
+              "id": "1",
+              "metadata": {
+                "type": "node",
+                "name": "dl380g10",
+                "id": 0,
+                "rank": 0,
+                "properties": {
+                  "arch": "x86_64",
+                  "dl380g10": "yes",
+                  "perf_class": "1",
+                  "ram-tier-access": "yes",
+                  "shared-io-fast": "yes",
+                  "x86_64": "yes"
+                },
+                "paths": {
+                  "containment": "/fleet/dl380g10"
+                }
+              }
+            },
+            {
+              "id": "0",
+              "metadata": {
+                "type": "cluster",
+                "name": "fleet",
+                "id": 0,
+                "rank": -1,
+                "paths": {
+                  "containment": "/fleet"
+                }
+              }
+            }
+          ],
+          "edges": [
+            {
+              "source": "3",
+              "target": "10"
+            },
+            {
+              "source": "3",
+              "target": "11"
+            },
+            {
+              "source": "3",
+              "target": "30"
+            },
+            {
+              "source": "2",
+              "target": "3"
+            },
+            {
+              "source": "1",
+              "target": "2"
+            },
+            {
+              "source": "0",
+              "target": "1"
+            }
+          ]
+        }
+      }
+    },
+    "events": [
+      {
+        "timestamp": 1796163334.196418,
+        "name": "submit",
+        "context": {
+          "userid": 1000,
+          "urgency": 16,
+          "flags": 0,
+          "version": 1
+        }
+      },
+      {
+        "timestamp": 1796163334.2335489,
+        "name": "validate"
+      },
+      {
+        "timestamp": 1796163334.2631629,
+        "name": "depend"
+      },
+      {
+        "timestamp": 1796163334.2632375,
+        "name": "priority",
+        "context": {
+          "priority": 16
+        }
+      },
+      {
+        "timestamp": 1796163334.3016682,
+        "name": "alloc",
+        "context": {
+          "annotations": {
+            "sched": {
+              "selection_type": "immediate"
+            }
+          }
+        }
+      },
+      {
+        "timestamp": 1796163334.363381,
+        "name": "start"
+      },
+      {
+        "timestamp": 1796163475.8154967,
+        "name": "finish",
+        "context": {
+          "status": 256
+        }
+      },
+      {
+        "timestamp": 1796163475.8465016,
+        "name": "release",
+        "context": {
+          "ranks": "all",
+          "final": true
+        }
+      },
+      {
+        "timestamp": 1796163475.846776,
+        "name": "free"
+      },
+      {
+        "timestamp": 1796163475.8468113,
+        "name": "clean"
+      }
+    ],
+    "buildbuddy": "https://app.buildbuddy.io/invocation/013ef8b6-e528-466d-b932-dc0fc09a957d",
+    "test_evidence": [
+      "E       AttributeError: module 'experiments.trellismx_lessons.formats' has no attribute 'npk_bytes'",
+      "E       AttributeError: module 'experiments.trellismx_lessons.formats' has no attribute 'rotate'",
+      "E       AttributeError: module 'experiments.trellismx_lessons.formats' has no attribute 'rotate'",
+      "E       AttributeError: module 'experiments.trellismx_lessons.formats' has no attribute 'weight_scale'",
+      "E       AttributeError: module 'experiments.trellismx_lessons.formats' has no attribute 'weight_scale'",
+      "E       AttributeError: module 'experiments.trellismx_lessons.formats' has no attribute 'activation'",
+      "tessera surface: NO CUDA -- torch 2.11.0+cpu reports no CUDA device",
+      "tessera surface: 0 test(s) skipped, 0 module(s) not collected",
+      "tessera surface: this run did not exercise the CUDA-gated surface. Its pass count is not coverage of it.",
+      "tessera surface: 0 test(s) allocated on the device",
+      "tessera surface: population written to /bbs/r/4cbd8f88-5c7e-4631-981f-84673a688f29/_tmp/8a7b1569ec3a9ae987facf10437f54ee/surface.json sha256:29f056afe666f56f3b9db9f6c680bf2071cd54207365529d251cc3c1bfd9b783",
+      "FAILED tests/test_trellismx_lessons_cpu.py::test_npk_all_state_bytes - Attrib...",
+      "FAILED tests/test_trellismx_lessons_cpu.py::test_signed_hadamard_is_orthogonal[128]",
+      "FAILED tests/test_trellismx_lessons_cpu.py::test_signed_hadamard_is_orthogonal[512]",
+      "FAILED tests/test_trellismx_lessons_cpu.py::test_scale_storage[channel-12] - ...",
+      "FAILED tests/test_trellismx_lessons_cpu.py::test_scale_storage[mx-384] - Attr...",
+      "FAILED tests/test_trellismx_lessons_cpu.py::test_two_term_activation_error - ...",
+      "6 failed in 8.93s"
+    ]
+  },
+  {
+    "stage": "green",
+    "job": "f5qCg9dN5H9",
+    "dir": "/mnt/shared/flux-jobs/tessera-trellismx-green-bVZVkkC1",
+    "status": {
+      "id": 35883441048256512,
+      "exception_occurred": false,
+      "t_submit": 1796163622.7778134,
+      "t_run": 1796163622.92687,
+      "t_cleanup": 1796163900.5353847,
+      "waitstatus": 256,
+      "result": 2
+    },
+    "exit": 1,
+    "resource": {
+      "version": 1,
+      "execution": {
+        "R_lite": [
+          {
+            "rank": "0",
+            "children": {
+              "core": "0"
+            }
+          }
+        ],
+        "nodelist": [
+          "dl380g10"
+        ],
+        "properties": {
+          "arch=x86_64": "0",
+          "dl380g10=yes": "0",
+          "perf_class=1": "0",
+          "ram-tier-access=yes": "0",
+          "shared-io-fast=yes": "0",
+          "x86_64=yes": "0"
+        },
+        "starttime": 1796163622,
+        "expiration": 1796166322
+      },
+      "scheduling": {
+        "graph": {
+          "nodes": [
+            {
+              "id": "4",
+              "metadata": {
+                "type": "memory",
+                "id": 0,
+                "rank": 0,
+                "properties": {
+                  "nic-sparklina": "yes",
+                  "numa-id": "0",
+                  "nvme-root": "yes",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/dl380g10/socket0/numanode0/memory0"
+                }
+              }
+            },
+            {
+              "id": "5",
+              "metadata": {
+                "type": "memory",
+                "id": 1,
+                "rank": 0,
+                "properties": {
+                  "nic-sparklina": "yes",
+                  "numa-id": "0",
+                  "nvme-root": "yes",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/dl380g10/socket0/numanode0/memory1"
+                }
+              }
+            },
+            {
+              "id": "28",
+              "metadata": {
+                "type": "core",
+                "id": 0,
+                "rank": 0,
+                "properties": {
+                  "nic-sparklina": "yes",
+                  "numa-id": "0",
+                  "nvme-root": "yes",
+                  "os-pus": "0,40",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/dl380g10/socket0/numanode0/core0"
+                }
+              }
+            },
+            {
+              "id": "3",
+              "metadata": {
+                "type": "numanode",
+                "id": 0,
+                "rank": 0,
+                "properties": {
+                  "nic-sparklina": "yes",
+                  "numa-id": "0",
+                  "nvme-root": "yes",
+                  "socket-id": "0"
+                },
+                "paths": {
+                  "containment": "/fleet/dl380g10/socket0/numanode0"
+                }
+              }
+            },
+            {
+              "id": "2",
+              "metadata": {
+                "type": "socket",
+                "id": 0,
+                "rank": 0,
+                "paths": {
+                  "containment": "/fleet/dl380g10/socket0"
+                }
+              }
+            },
+            {
+              "id": "1",
+              "metadata": {
+                "type": "node",
+                "name": "dl380g10",
+                "id": 0,
+                "rank": 0,
+                "properties": {
+                  "arch": "x86_64",
+                  "dl380g10": "yes",
+                  "perf_class": "1",
+                  "ram-tier-access": "yes",
+                  "shared-io-fast": "yes",
+                  "x86_64": "yes"
+                },
+                "paths": {
+                  "containment": "/fleet/dl380g10"
+                }
+              }
+            },
+            {
+              "id": "0",
+              "metadata": {
+                "type": "cluster",
+                "name": "fleet",
+                "id": 0,
+                "rank": -1,
+                "paths": {
+                  "containment": "/fleet"
+                }
+              }
+            }
+          ],
+          "edges": [
+            {
+              "source": "3",
+              "target": "4"
+            },
+            {
+              "source": "3",
+              "target": "5"
+            },
+            {
+              "source": "3",
+              "target": "28"
+            },
+            {
+              "source": "2",
+              "target": "3"
+            },
+            {
+              "source": "1",
+              "target": "2"
+            },
+            {
+              "source": "0",
+              "target": "1"
+            }
+          ]
+        }
+      }
+    },
+    "events": [
+      {
+        "timestamp": 1796163622.7778134,
+        "name": "submit",
+        "context": {
+          "userid": 1000,
+          "urgency": 16,
+          "flags": 0,
+          "version": 1
+        }
+      },
+      {
+        "timestamp": 1796163622.8177466,
+        "name": "validate"
+      },
+      {
+        "timestamp": 1796163622.857487,
+        "name": "depend"
+      },
+      {
+        "timestamp": 1796163622.857596,
+        "name": "priority",
+        "context": {
+          "priority": 16
+        }
+      },
+      {
+        "timestamp": 1796163622.92687,
+        "name": "alloc",
+        "context": {
+          "annotations": {
+            "sched": {
+              "selection_type": "immediate"
+            }
+          }
+        }
+      },
+      {
+        "timestamp": 1796163622.998033,
+        "name": "start"
+      },
+      {
+        "timestamp": 1796163900.5353847,
+        "name": "finish",
+        "context": {
+          "status": 256
+        }
+      },
+      {
+        "timestamp": 1796163900.6077147,
+        "name": "release",
+        "context": {
+          "ranks": "all",
+          "final": true
+        }
+      },
+      {
+        "timestamp": 1796163900.608224,
+        "name": "free"
+      },
+      {
+        "timestamp": 1796163900.6082845,
+        "name": "clean"
+      }
+    ],
+    "buildbuddy": "https://app.buildbuddy.io/invocation/a221c0aa-3986-41d1-b500-656b5dbe1488",
+    "test_evidence": [
+      "__main__.py: error: unrecognized arguments: -n 2 --dist worksteal"
+    ]
+  },
+  {
+    "stage": "green2",
+    "job": "f5qDZX5njJw",
+    "dir": "/mnt/shared/flux-jobs/tessera-trellismx-green2-hLIRTtCV",
+    "status": {
+      "id": 35885396634107904,
+      "exception_occurred": false,
+      "t_submit": 1796163739.3401299,
+      "t_run": 1796163739.4388473,
+      "t_cleanup": 1796163881.5785813,
+      "waitstatus": 0,
+      "result": 1
+    },
+    "exit": 0,
+    "resource": {
+      "version": 1,
+      "execution": {
+        "R_lite": [
+          {
+            "rank": "0",
+            "children": {
+              "core": "1"
+            }
+          }
+        ],
+        "nodelist": [
+          "dl380g10"
+        ],
+        "properties": {
+          "arch=x86_64": "0",
+          "dl380g10=yes": "0",
+          "perf_class=1": "0",
+          "ram-tier-access=yes": "0",
+          "shared-io-fast=yes": "0",
+          "x86_64=yes": "0"
+        },
+        "starttime": 1796163739,
+        "expiration": 1796166439
+      },
+      "scheduling": {
+        "graph": {
+          "nodes": [
+            {
+              "id": "6",
+              "metadata": {
+                "type": "memory",
+                "id": 2,
+                "rank": 0,
+                "properties": {
+                  "nic-sparklina": "yes",
+                  "numa-id": "0",
+                  "nvme-root": "yes",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/dl380g10/socket0/numanode0/memory2"
+                }
+              }
+            },
+            {
+              "id": "7",
+              "metadata": {
+                "type": "memory",
+                "id": 3,
+                "rank": 0,
+                "properties": {
+                  "nic-sparklina": "yes",
+                  "numa-id": "0",
+                  "nvme-root": "yes",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/dl380g10/socket0/numanode0/memory3"
+                }
+              }
+            },
+            {
+              "id": "29",
+              "metadata": {
+                "type": "core",
+                "id": 1,
+                "rank": 0,
+                "properties": {
+                  "nic-sparklina": "yes",
+                  "numa-id": "0",
+                  "nvme-root": "yes",
+                  "os-pus": "1,41",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/dl380g10/socket0/numanode0/core1"
+                }
+              }
+            },
+            {
+              "id": "3",
+              "metadata": {
+                "type": "numanode",
+                "id": 0,
+                "rank": 0,
+                "properties": {
+                  "nic-sparklina": "yes",
+                  "numa-id": "0",
+                  "nvme-root": "yes",
+                  "socket-id": "0"
+                },
+                "paths": {
+                  "containment": "/fleet/dl380g10/socket0/numanode0"
+                }
+              }
+            },
+            {
+              "id": "2",
+              "metadata": {
+                "type": "socket",
+                "id": 0,
+                "rank": 0,
+                "paths": {
+                  "containment": "/fleet/dl380g10/socket0"
+                }
+              }
+            },
+            {
+              "id": "1",
+              "metadata": {
+                "type": "node",
+                "name": "dl380g10",
+                "id": 0,
+                "rank": 0,
+                "properties": {
+                  "arch": "x86_64",
+                  "dl380g10": "yes",
+                  "perf_class": "1",
+                  "ram-tier-access": "yes",
+                  "shared-io-fast": "yes",
+                  "x86_64": "yes"
+                },
+                "paths": {
+                  "containment": "/fleet/dl380g10"
+                }
+              }
+            },
+            {
+              "id": "0",
+              "metadata": {
+                "type": "cluster",
+                "name": "fleet",
+                "id": 0,
+                "rank": -1,
+                "paths": {
+                  "containment": "/fleet"
+                }
+              }
+            }
+          ],
+          "edges": [
+            {
+              "source": "3",
+              "target": "6"
+            },
+            {
+              "source": "3",
+              "target": "7"
+            },
+            {
+              "source": "3",
+              "target": "29"
+            },
+            {
+              "source": "2",
+              "target": "3"
+            },
+            {
+              "source": "1",
+              "target": "2"
+            },
+            {
+              "source": "0",
+              "target": "1"
+            }
+          ]
+        }
+      }
+    },
+    "events": [
+      {
+        "timestamp": 1796163739.3401299,
+        "name": "submit",
+        "context": {
+          "userid": 1000,
+          "urgency": 16,
+          "flags": 0,
+          "version": 1
+        }
+      },
+      {
+        "timestamp": 1796163739.3698578,
+        "name": "validate"
+      },
+      {
+        "timestamp": 1796163739.398698,
+        "name": "depend"
+      },
+      {
+        "timestamp": 1796163739.3987768,
+        "name": "priority",
+        "context": {
+          "priority": 16
+        }
+      },
+      {
+        "timestamp": 1796163739.4388473,
+        "name": "alloc",
+        "context": {
+          "annotations": {
+            "sched": {
+              "selection_type": "immediate"
+            }
+          }
+        }
+      },
+      {
+        "timestamp": 1796163739.4847982,
+        "name": "start"
+      },
+      {
+        "timestamp": 1796163881.5785813,
+        "name": "finish",
+        "context": {
+          "status": 0
+        }
+      },
+      {
+        "timestamp": 1796163881.6324854,
+        "name": "release",
+        "context": {
+          "ranks": "all",
+          "final": true
+        }
+      },
+      {
+        "timestamp": 1796163881.6328855,
+        "name": "free"
+      },
+      {
+        "timestamp": 1796163881.6329422,
+        "name": "clean"
+      }
+    ],
+    "buildbuddy": "https://app.buildbuddy.io/invocation/cb0780ca-1513-48db-8f8e-e9872145b949",
+    "test_evidence": [
+      "tessera surface: NO CUDA -- torch 2.11.0+cpu reports no CUDA device",
+      "tessera surface: 0 test(s) skipped, 0 module(s) not collected",
+      "tessera surface: this run did not exercise the CUDA-gated surface. Its pass count is not coverage of it.",
+      "tessera surface: 0 test(s) allocated on the device",
+      "tessera surface: population written to /bbs/r/1a78528e-9abd-4e98-9f7b-dc0fdaf697e6/_tmp/8a7b1569ec3a9ae987facf10437f54ee/surface.json sha256:15b96dabf0135b622dd0deeba3f3a6c6b07cb204ad758dede30290115837f24c",
+      "6 passed in 10.61s"
+    ]
+  },
+  {
+    "stage": "gpu2",
+    "job": "f5qDhNNtAs1",
+    "dir": "/mnt/shared/flux-jobs/tessera-trellismx-gpu-tizOWGlL",
+    "status": {
+      "id": 35885695469879296,
+      "exception_occurred": false,
+      "t_submit": 1796163757.1519845,
+      "t_run": 1796163862.6669831,
+      "t_cleanup": 1796163864.4075499,
+      "waitstatus": 512,
+      "result": 2
+    },
+    "exit": 2,
+    "resource": {
+      "version": 1,
+      "execution": {
+        "R_lite": [
+          {
+            "rank": "2",
+            "children": {
+              "core": "5-8",
+              "gpu": "0-3"
+            }
+          }
+        ],
+        "nodelist": [
+          "sparklina"
+        ],
+        "properties": {
+          "aarch64=yes": "2",
+          "arch=aarch64": "2",
+          "gb10=yes": "2",
+          "perf_class=2": "2",
+          "ram-tier-access=yes": "2",
+          "shared-io-fast=yes": "2",
+          "sparklina=yes": "2",
+          "unified-memory=yes": "2"
+        },
+        "starttime": 1796163862,
+        "expiration": 1796164462
+      },
+      "scheduling": {
+        "graph": {
+          "nodes": [
+            {
+              "id": "252",
+              "metadata": {
+                "type": "memory",
+                "id": 0,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory0"
+                }
+              }
+            },
+            {
+              "id": "253",
+              "metadata": {
+                "type": "memory",
+                "id": 1,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory1"
+                }
+              }
+            },
+            {
+              "id": "254",
+              "metadata": {
+                "type": "memory",
+                "id": 2,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory2"
+                }
+              }
+            },
+            {
+              "id": "255",
+              "metadata": {
+                "type": "memory",
+                "id": 3,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory3"
+                }
+              }
+            },
+            {
+              "id": "256",
+              "metadata": {
+                "type": "memory",
+                "id": 4,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory4"
+                }
+              }
+            },
+            {
+              "id": "257",
+              "metadata": {
+                "type": "memory",
+                "id": 5,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory5"
+                }
+              }
+            },
+            {
+              "id": "258",
+              "metadata": {
+                "type": "memory",
+                "id": 6,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory6"
+                }
+              }
+            },
+            {
+              "id": "259",
+              "metadata": {
+                "type": "memory",
+                "id": 7,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory7"
+                }
+              }
+            },
+            {
+              "id": "260",
+              "metadata": {
+                "type": "memory",
+                "id": 8,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory8"
+                }
+              }
+            },
+            {
+              "id": "261",
+              "metadata": {
+                "type": "memory",
+                "id": 9,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory9"
+                }
+              }
+            },
+            {
+              "id": "262",
+              "metadata": {
+                "type": "memory",
+                "id": 10,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory10"
+                }
+              }
+            },
+            {
+              "id": "263",
+              "metadata": {
+                "type": "memory",
+                "id": 11,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory11"
+                }
+              }
+            },
+            {
+              "id": "264",
+              "metadata": {
+                "type": "memory",
+                "id": 12,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory12"
+                }
+              }
+            },
+            {
+              "id": "265",
+              "metadata": {
+                "type": "memory",
+                "id": 13,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory13"
+                }
+              }
+            },
+            {
+              "id": "266",
+              "metadata": {
+                "type": "memory",
+                "id": 14,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory14"
+                }
+              }
+            },
+            {
+              "id": "267",
+              "metadata": {
+                "type": "memory",
+                "id": 15,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory15"
+                }
+              }
+            },
+            {
+              "id": "343",
+              "metadata": {
+                "type": "gpu",
+                "id": 0,
+                "rank": 2,
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/gpu0"
+                }
+              }
+            },
+            {
+              "id": "344",
+              "metadata": {
+                "type": "core",
+                "id": 5,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "os-pus": "5",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/core5"
+                }
+              }
+            },
+            {
+              "id": "345",
+              "metadata": {
+                "type": "core",
+                "id": 6,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "os-pus": "6",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/core6"
+                }
+              }
+            },
+            {
+              "id": "346",
+              "metadata": {
+                "type": "core",
+                "id": 7,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "os-pus": "7",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/core7"
+                }
+              }
+            },
+            {
+              "id": "347",
+              "metadata": {
+                "type": "core",
+                "id": 8,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "os-pus": "8",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/core8"
+                }
+              }
+            },
+            {
+              "id": "423",
+              "metadata": {
+                "type": "gpu",
+                "id": 1,
+                "rank": 2,
+                "properties": {
+                  "physical-gpu": "0",
+                  "virtual-share": "yes"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/gpu1"
+                }
+              }
+            },
+            {
+              "id": "424",
+              "metadata": {
+                "type": "gpu",
+                "id": 2,
+                "rank": 2,
+                "properties": {
+                  "physical-gpu": "0",
+                  "virtual-share": "yes"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/gpu2"
+                }
+              }
+            },
+            {
+              "id": "425",
+              "metadata": {
+                "type": "gpu",
+                "id": 3,
+                "rank": 2,
+                "properties": {
+                  "physical-gpu": "0",
+                  "virtual-share": "yes"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/gpu3"
+                }
+              }
+            },
+            {
+              "id": "251",
+              "metadata": {
+                "type": "numanode",
+                "id": 0,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0"
+                }
+              }
+            },
+            {
+              "id": "250",
+              "metadata": {
+                "type": "socket",
+                "id": 0,
+                "rank": 2,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0"
+                }
+              }
+            },
+            {
+              "id": "249",
+              "metadata": {
+                "type": "node",
+                "name": "sparklina",
+                "id": 2,
+                "rank": 2,
+                "properties": {
+                  "aarch64": "yes",
+                  "arch": "aarch64",
+                  "gb10": "yes",
+                  "perf_class": "2",
+                  "ram-tier-access": "yes",
+                  "shared-io-fast": "yes",
+                  "sparklina": "yes",
+                  "unified-memory": "yes"
+                },
+                "paths": {
+                  "containment": "/fleet/sparklina"
+                }
+              }
+            },
+            {
+              "id": "0",
+              "metadata": {
+                "type": "cluster",
+                "name": "fleet",
+                "id": 0,
+                "rank": -1,
+                "paths": {
+                  "containment": "/fleet"
+                }
+              }
+            }
+          ],
+          "edges": [
+            {
+              "source": "251",
+              "target": "252"
+            },
+            {
+              "source": "251",
+              "target": "253"
+            },
+            {
+              "source": "251",
+              "target": "254"
+            },
+            {
+              "source": "251",
+              "target": "255"
+            },
+            {
+              "source": "251",
+              "target": "256"
+            },
+            {
+              "source": "251",
+              "target": "257"
+            },
+            {
+              "source": "251",
+              "target": "258"
+            },
+            {
+              "source": "251",
+              "target": "259"
+            },
+            {
+              "source": "251",
+              "target": "260"
+            },
+            {
+              "source": "251",
+              "target": "261"
+            },
+            {
+              "source": "251",
+              "target": "262"
+            },
+            {
+              "source": "251",
+              "target": "263"
+            },
+            {
+              "source": "251",
+              "target": "264"
+            },
+            {
+              "source": "251",
+              "target": "265"
+            },
+            {
+              "source": "251",
+              "target": "266"
+            },
+            {
+              "source": "251",
+              "target": "267"
+            },
+            {
+              "source": "251",
+              "target": "343"
+            },
+            {
+              "source": "251",
+              "target": "344"
+            },
+            {
+              "source": "251",
+              "target": "345"
+            },
+            {
+              "source": "251",
+              "target": "346"
+            },
+            {
+              "source": "251",
+              "target": "347"
+            },
+            {
+              "source": "251",
+              "target": "423"
+            },
+            {
+              "source": "251",
+              "target": "424"
+            },
+            {
+              "source": "251",
+              "target": "425"
+            },
+            {
+              "source": "250",
+              "target": "251"
+            },
+            {
+              "source": "249",
+              "target": "250"
+            },
+            {
+              "source": "0",
+              "target": "249"
+            }
+          ]
+        }
+      }
+    },
+    "events": [
+      {
+        "timestamp": 1796163757.1519845,
+        "name": "submit",
+        "context": {
+          "userid": 1000,
+          "urgency": 0,
+          "flags": 0,
+          "version": 1
+        }
+      },
+      {
+        "timestamp": 1796163757.1773973,
+        "name": "validate"
+      },
+      {
+        "timestamp": 1796163757.2010245,
+        "name": "depend"
+      },
+      {
+        "timestamp": 1796163757.2011023,
+        "name": "priority",
+        "context": {
+          "priority": 0
+        }
+      },
+      {
+        "timestamp": 1796163804.7975357,
+        "name": "urgency",
+        "context": {
+          "userid": 1000,
+          "urgency": 2
+        }
+      },
+      {
+        "timestamp": 1796163804.7977002,
+        "name": "priority",
+        "context": {
+          "priority": 2
+        }
+      },
+      {
+        "timestamp": 1796163862.6669831,
+        "name": "alloc",
+        "context": {
+          "annotations": {
+            "sched": {
+              "selection_type": "reserved"
+            }
+          }
+        }
+      },
+      {
+        "timestamp": 1796163862.709731,
+        "name": "start"
+      },
+      {
+        "timestamp": 1796163864.4075499,
+        "name": "finish",
+        "context": {
+          "status": 512
+        }
+      },
+      {
+        "timestamp": 1796163864.4328856,
+        "name": "release",
+        "context": {
+          "ranks": "all",
+          "final": true
+        }
+      },
+      {
+        "timestamp": 1796163864.4332244,
+        "name": "free"
+      },
+      {
+        "timestamp": 1796163864.4332755,
+        "name": "clean"
+      }
+    ],
+    "commit": "f6268a1e29bf4d2a062b27cafed7e721c58aed1b",
+    "container": {
+      "job_id": "f5qDhNNtAs1",
+      "name": "tessera-f5qDhNNtAs1-8d80ea5b322343dab504cbe607d4c4e2",
+      "image": "localhost/prismaquant/spark-vllm-nccl230@sha256:5be13705acaecc7b4aaf342a84f80d67844c9970ff8375bf9fbeecc9c98ce84a",
+      "host_affinity": [
+        5,
+        6,
+        7,
+        8
+      ],
+      "scratch": "/tmp/trellismx-flux/f5qDhNNtAs1/tessera-f5qDhNNtAs1-8d80ea5b322343dab504cbe607d4c4e2",
+      "scratch_filesystem": "ext4",
+      "rootless": true,
+      "removed": true,
+      "scratch_removed": true,
+      "container_affinity": [
+        5,
+        6,
+        7,
+        8
+      ],
+      "returncode": 2,
+      "cleanup_errors": [],
+      "create_returncode": 0,
+      "cid": "b2b03a6fafa0390f29d161cd2b336c91d7dfd1a349c9a3859129f53f3efe9885",
+      "declared_memory_gib": 16,
+      "memory_peak_bytes": 464793600
+    }
+  },
+  {
+    "stage": "gpu3",
+    "job": "f5qEqCDJgto",
+    "dir": "/mnt/shared/flux-jobs/tessera-trellismx-gpu-8QNzJZ3V",
+    "status": {
+      "id": 35888201331638272,
+      "exception_occurred": false,
+      "t_submit": 1796163906.5129519,
+      "t_run": 1796163929.7287517,
+      "t_cleanup": 1796163945.7230377,
+      "waitstatus": 256,
+      "result": 2
+    },
+    "exit": 1,
+    "resource": {
+      "version": 1,
+      "execution": {
+        "R_lite": [
+          {
+            "rank": "2",
+            "children": {
+              "core": "5-6,8-9",
+              "gpu": "0-3"
+            }
+          }
+        ],
+        "nodelist": [
+          "sparklina"
+        ],
+        "properties": {
+          "aarch64=yes": "2",
+          "arch=aarch64": "2",
+          "gb10=yes": "2",
+          "perf_class=2": "2",
+          "ram-tier-access=yes": "2",
+          "shared-io-fast=yes": "2",
+          "sparklina=yes": "2",
+          "unified-memory=yes": "2"
+        },
+        "starttime": 1796163929,
+        "expiration": 1796164529
+      },
+      "scheduling": {
+        "graph": {
+          "nodes": [
+            {
+              "id": "252",
+              "metadata": {
+                "type": "memory",
+                "id": 0,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory0"
+                }
+              }
+            },
+            {
+              "id": "253",
+              "metadata": {
+                "type": "memory",
+                "id": 1,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory1"
+                }
+              }
+            },
+            {
+              "id": "254",
+              "metadata": {
+                "type": "memory",
+                "id": 2,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory2"
+                }
+              }
+            },
+            {
+              "id": "255",
+              "metadata": {
+                "type": "memory",
+                "id": 3,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory3"
+                }
+              }
+            },
+            {
+              "id": "256",
+              "metadata": {
+                "type": "memory",
+                "id": 4,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory4"
+                }
+              }
+            },
+            {
+              "id": "257",
+              "metadata": {
+                "type": "memory",
+                "id": 5,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory5"
+                }
+              }
+            },
+            {
+              "id": "258",
+              "metadata": {
+                "type": "memory",
+                "id": 6,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory6"
+                }
+              }
+            },
+            {
+              "id": "259",
+              "metadata": {
+                "type": "memory",
+                "id": 7,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory7"
+                }
+              }
+            },
+            {
+              "id": "260",
+              "metadata": {
+                "type": "memory",
+                "id": 8,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory8"
+                }
+              }
+            },
+            {
+              "id": "261",
+              "metadata": {
+                "type": "memory",
+                "id": 9,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory9"
+                }
+              }
+            },
+            {
+              "id": "262",
+              "metadata": {
+                "type": "memory",
+                "id": 10,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory10"
+                }
+              }
+            },
+            {
+              "id": "263",
+              "metadata": {
+                "type": "memory",
+                "id": 11,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory11"
+                }
+              }
+            },
+            {
+              "id": "264",
+              "metadata": {
+                "type": "memory",
+                "id": 12,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory12"
+                }
+              }
+            },
+            {
+              "id": "265",
+              "metadata": {
+                "type": "memory",
+                "id": 13,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory13"
+                }
+              }
+            },
+            {
+              "id": "266",
+              "metadata": {
+                "type": "memory",
+                "id": 14,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory14"
+                }
+              }
+            },
+            {
+              "id": "267",
+              "metadata": {
+                "type": "memory",
+                "id": 15,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory15"
+                }
+              }
+            },
+            {
+              "id": "343",
+              "metadata": {
+                "type": "gpu",
+                "id": 0,
+                "rank": 2,
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/gpu0"
+                }
+              }
+            },
+            {
+              "id": "344",
+              "metadata": {
+                "type": "core",
+                "id": 5,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "os-pus": "5",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/core5"
+                }
+              }
+            },
+            {
+              "id": "345",
+              "metadata": {
+                "type": "core",
+                "id": 6,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "os-pus": "6",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/core6"
+                }
+              }
+            },
+            {
+              "id": "347",
+              "metadata": {
+                "type": "core",
+                "id": 8,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "os-pus": "8",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/core8"
+                }
+              }
+            },
+            {
+              "id": "348",
+              "metadata": {
+                "type": "core",
+                "id": 9,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "os-pus": "9",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/core9"
+                }
+              }
+            },
+            {
+              "id": "423",
+              "metadata": {
+                "type": "gpu",
+                "id": 1,
+                "rank": 2,
+                "properties": {
+                  "physical-gpu": "0",
+                  "virtual-share": "yes"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/gpu1"
+                }
+              }
+            },
+            {
+              "id": "424",
+              "metadata": {
+                "type": "gpu",
+                "id": 2,
+                "rank": 2,
+                "properties": {
+                  "physical-gpu": "0",
+                  "virtual-share": "yes"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/gpu2"
+                }
+              }
+            },
+            {
+              "id": "425",
+              "metadata": {
+                "type": "gpu",
+                "id": 3,
+                "rank": 2,
+                "properties": {
+                  "physical-gpu": "0",
+                  "virtual-share": "yes"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/gpu3"
+                }
+              }
+            },
+            {
+              "id": "251",
+              "metadata": {
+                "type": "numanode",
+                "id": 0,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0"
+                }
+              }
+            },
+            {
+              "id": "250",
+              "metadata": {
+                "type": "socket",
+                "id": 0,
+                "rank": 2,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0"
+                }
+              }
+            },
+            {
+              "id": "249",
+              "metadata": {
+                "type": "node",
+                "name": "sparklina",
+                "id": 2,
+                "rank": 2,
+                "properties": {
+                  "aarch64": "yes",
+                  "arch": "aarch64",
+                  "gb10": "yes",
+                  "perf_class": "2",
+                  "ram-tier-access": "yes",
+                  "shared-io-fast": "yes",
+                  "sparklina": "yes",
+                  "unified-memory": "yes"
+                },
+                "paths": {
+                  "containment": "/fleet/sparklina"
+                }
+              }
+            },
+            {
+              "id": "0",
+              "metadata": {
+                "type": "cluster",
+                "name": "fleet",
+                "id": 0,
+                "rank": -1,
+                "paths": {
+                  "containment": "/fleet"
+                }
+              }
+            }
+          ],
+          "edges": [
+            {
+              "source": "251",
+              "target": "252"
+            },
+            {
+              "source": "251",
+              "target": "253"
+            },
+            {
+              "source": "251",
+              "target": "254"
+            },
+            {
+              "source": "251",
+              "target": "255"
+            },
+            {
+              "source": "251",
+              "target": "256"
+            },
+            {
+              "source": "251",
+              "target": "257"
+            },
+            {
+              "source": "251",
+              "target": "258"
+            },
+            {
+              "source": "251",
+              "target": "259"
+            },
+            {
+              "source": "251",
+              "target": "260"
+            },
+            {
+              "source": "251",
+              "target": "261"
+            },
+            {
+              "source": "251",
+              "target": "262"
+            },
+            {
+              "source": "251",
+              "target": "263"
+            },
+            {
+              "source": "251",
+              "target": "264"
+            },
+            {
+              "source": "251",
+              "target": "265"
+            },
+            {
+              "source": "251",
+              "target": "266"
+            },
+            {
+              "source": "251",
+              "target": "267"
+            },
+            {
+              "source": "251",
+              "target": "343"
+            },
+            {
+              "source": "251",
+              "target": "344"
+            },
+            {
+              "source": "251",
+              "target": "345"
+            },
+            {
+              "source": "251",
+              "target": "347"
+            },
+            {
+              "source": "251",
+              "target": "348"
+            },
+            {
+              "source": "251",
+              "target": "423"
+            },
+            {
+              "source": "251",
+              "target": "424"
+            },
+            {
+              "source": "251",
+              "target": "425"
+            },
+            {
+              "source": "250",
+              "target": "251"
+            },
+            {
+              "source": "249",
+              "target": "250"
+            },
+            {
+              "source": "0",
+              "target": "249"
+            }
+          ]
+        }
+      }
+    },
+    "events": [
+      {
+        "timestamp": 1796163906.5129519,
+        "name": "submit",
+        "context": {
+          "userid": 1000,
+          "urgency": 2,
+          "flags": 0,
+          "version": 1
+        }
+      },
+      {
+        "timestamp": 1796163906.5381174,
+        "name": "validate"
+      },
+      {
+        "timestamp": 1796163906.5693483,
+        "name": "depend"
+      },
+      {
+        "timestamp": 1796163906.569444,
+        "name": "priority",
+        "context": {
+          "priority": 2
+        }
+      },
+      {
+        "timestamp": 1796163929.7287517,
+        "name": "alloc",
+        "context": {
+          "annotations": {
+            "sched": {
+              "selection_type": "reserved"
+            }
+          }
+        }
+      },
+      {
+        "timestamp": 1796163929.7561352,
+        "name": "start"
+      },
+      {
+        "timestamp": 1796163945.7230377,
+        "name": "finish",
+        "context": {
+          "status": 256
+        }
+      },
+      {
+        "timestamp": 1796163945.7314398,
+        "name": "release",
+        "context": {
+          "ranks": "all",
+          "final": true
+        }
+      },
+      {
+        "timestamp": 1796163945.7317772,
+        "name": "free"
+      },
+      {
+        "timestamp": 1796163945.7318218,
+        "name": "clean"
+      }
+    ],
+    "commit": "aa493947a416e5bf7179291820593d8882cd695d",
+    "container": {
+      "job_id": "f5qEqCDJgto",
+      "name": "tessera-f5qEqCDJgto-e832257ff86948699d2b44fca6e41b23",
+      "image": "localhost/prismaquant/spark-vllm-nccl230@sha256:5be13705acaecc7b4aaf342a84f80d67844c9970ff8375bf9fbeecc9c98ce84a",
+      "host_affinity": [
+        5,
+        6,
+        8,
+        9
+      ],
+      "scratch": "/tmp/trellismx-flux/f5qEqCDJgto/tessera-f5qEqCDJgto-e832257ff86948699d2b44fca6e41b23",
+      "scratch_filesystem": "ext4",
+      "rootless": true,
+      "removed": true,
+      "scratch_removed": true,
+      "container_affinity": [
+        5,
+        6,
+        8,
+        9
+      ],
+      "returncode": 1,
+      "cleanup_errors": [],
+      "create_returncode": 0,
+      "cid": "6524ded72d8e021716a1dc14302f63fc77053a1f2037bbb2e2570ee7c08a00ca",
+      "declared_memory_gib": 16,
+      "memory_peak_bytes": 455553024
+    }
+  },
+  {
+    "stage": "gpu4",
+    "job": "f5qFKGMVxtw",
+    "dir": "/mnt/shared/flux-jobs/tessera-trellismx-gpu-9supC0FD",
+    "status": {
+      "id": 35889269973188608,
+      "exception_occurred": false,
+      "t_submit": 1796163970.2091017,
+      "t_run": 1796163970.296606,
+      "t_cleanup": 1796163986.717007,
+      "waitstatus": 256,
+      "result": 2
+    },
+    "exit": 1,
+    "resource": {
+      "version": 1,
+      "execution": {
+        "R_lite": [
+          {
+            "rank": "2",
+            "children": {
+              "core": "7-9,15",
+              "gpu": "0-3"
+            }
+          }
+        ],
+        "nodelist": [
+          "sparklina"
+        ],
+        "properties": {
+          "aarch64=yes": "2",
+          "arch=aarch64": "2",
+          "gb10=yes": "2",
+          "perf_class=2": "2",
+          "ram-tier-access=yes": "2",
+          "shared-io-fast=yes": "2",
+          "sparklina=yes": "2",
+          "unified-memory=yes": "2"
+        },
+        "starttime": 1796163970,
+        "expiration": 1796164570
+      },
+      "scheduling": {
+        "graph": {
+          "nodes": [
+            {
+              "id": "258",
+              "metadata": {
+                "type": "memory",
+                "id": 6,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory6"
+                }
+              }
+            },
+            {
+              "id": "259",
+              "metadata": {
+                "type": "memory",
+                "id": 7,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory7"
+                }
+              }
+            },
+            {
+              "id": "260",
+              "metadata": {
+                "type": "memory",
+                "id": 8,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory8"
+                }
+              }
+            },
+            {
+              "id": "261",
+              "metadata": {
+                "type": "memory",
+                "id": 9,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory9"
+                }
+              }
+            },
+            {
+              "id": "262",
+              "metadata": {
+                "type": "memory",
+                "id": 10,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory10"
+                }
+              }
+            },
+            {
+              "id": "263",
+              "metadata": {
+                "type": "memory",
+                "id": 11,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory11"
+                }
+              }
+            },
+            {
+              "id": "264",
+              "metadata": {
+                "type": "memory",
+                "id": 12,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory12"
+                }
+              }
+            },
+            {
+              "id": "265",
+              "metadata": {
+                "type": "memory",
+                "id": 13,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory13"
+                }
+              }
+            },
+            {
+              "id": "266",
+              "metadata": {
+                "type": "memory",
+                "id": 14,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory14"
+                }
+              }
+            },
+            {
+              "id": "267",
+              "metadata": {
+                "type": "memory",
+                "id": 15,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory15"
+                }
+              }
+            },
+            {
+              "id": "268",
+              "metadata": {
+                "type": "memory",
+                "id": 16,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory16"
+                }
+              }
+            },
+            {
+              "id": "269",
+              "metadata": {
+                "type": "memory",
+                "id": 17,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory17"
+                }
+              }
+            },
+            {
+              "id": "270",
+              "metadata": {
+                "type": "memory",
+                "id": 18,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory18"
+                }
+              }
+            },
+            {
+              "id": "271",
+              "metadata": {
+                "type": "memory",
+                "id": 19,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory19"
+                }
+              }
+            },
+            {
+              "id": "272",
+              "metadata": {
+                "type": "memory",
+                "id": 20,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory20"
+                }
+              }
+            },
+            {
+              "id": "273",
+              "metadata": {
+                "type": "memory",
+                "id": 21,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory21"
+                }
+              }
+            },
+            {
+              "id": "343",
+              "metadata": {
+                "type": "gpu",
+                "id": 0,
+                "rank": 2,
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/gpu0"
+                }
+              }
+            },
+            {
+              "id": "346",
+              "metadata": {
+                "type": "core",
+                "id": 7,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "os-pus": "7",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/core7"
+                }
+              }
+            },
+            {
+              "id": "347",
+              "metadata": {
+                "type": "core",
+                "id": 8,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "os-pus": "8",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/core8"
+                }
+              }
+            },
+            {
+              "id": "348",
+              "metadata": {
+                "type": "core",
+                "id": 9,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "os-pus": "9",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/core9"
+                }
+              }
+            },
+            {
+              "id": "349",
+              "metadata": {
+                "type": "core",
+                "id": 15,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "os-pus": "15",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/core15"
+                }
+              }
+            },
+            {
+              "id": "423",
+              "metadata": {
+                "type": "gpu",
+                "id": 1,
+                "rank": 2,
+                "properties": {
+                  "physical-gpu": "0",
+                  "virtual-share": "yes"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/gpu1"
+                }
+              }
+            },
+            {
+              "id": "424",
+              "metadata": {
+                "type": "gpu",
+                "id": 2,
+                "rank": 2,
+                "properties": {
+                  "physical-gpu": "0",
+                  "virtual-share": "yes"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/gpu2"
+                }
+              }
+            },
+            {
+              "id": "425",
+              "metadata": {
+                "type": "gpu",
+                "id": 3,
+                "rank": 2,
+                "properties": {
+                  "physical-gpu": "0",
+                  "virtual-share": "yes"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/gpu3"
+                }
+              }
+            },
+            {
+              "id": "251",
+              "metadata": {
+                "type": "numanode",
+                "id": 0,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0"
+                }
+              }
+            },
+            {
+              "id": "250",
+              "metadata": {
+                "type": "socket",
+                "id": 0,
+                "rank": 2,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0"
+                }
+              }
+            },
+            {
+              "id": "249",
+              "metadata": {
+                "type": "node",
+                "name": "sparklina",
+                "id": 2,
+                "rank": 2,
+                "properties": {
+                  "aarch64": "yes",
+                  "arch": "aarch64",
+                  "gb10": "yes",
+                  "perf_class": "2",
+                  "ram-tier-access": "yes",
+                  "shared-io-fast": "yes",
+                  "sparklina": "yes",
+                  "unified-memory": "yes"
+                },
+                "paths": {
+                  "containment": "/fleet/sparklina"
+                }
+              }
+            },
+            {
+              "id": "0",
+              "metadata": {
+                "type": "cluster",
+                "name": "fleet",
+                "id": 0,
+                "rank": -1,
+                "paths": {
+                  "containment": "/fleet"
+                }
+              }
+            }
+          ],
+          "edges": [
+            {
+              "source": "251",
+              "target": "258"
+            },
+            {
+              "source": "251",
+              "target": "259"
+            },
+            {
+              "source": "251",
+              "target": "260"
+            },
+            {
+              "source": "251",
+              "target": "261"
+            },
+            {
+              "source": "251",
+              "target": "262"
+            },
+            {
+              "source": "251",
+              "target": "263"
+            },
+            {
+              "source": "251",
+              "target": "264"
+            },
+            {
+              "source": "251",
+              "target": "265"
+            },
+            {
+              "source": "251",
+              "target": "266"
+            },
+            {
+              "source": "251",
+              "target": "267"
+            },
+            {
+              "source": "251",
+              "target": "268"
+            },
+            {
+              "source": "251",
+              "target": "269"
+            },
+            {
+              "source": "251",
+              "target": "270"
+            },
+            {
+              "source": "251",
+              "target": "271"
+            },
+            {
+              "source": "251",
+              "target": "272"
+            },
+            {
+              "source": "251",
+              "target": "273"
+            },
+            {
+              "source": "251",
+              "target": "343"
+            },
+            {
+              "source": "251",
+              "target": "346"
+            },
+            {
+              "source": "251",
+              "target": "347"
+            },
+            {
+              "source": "251",
+              "target": "348"
+            },
+            {
+              "source": "251",
+              "target": "349"
+            },
+            {
+              "source": "251",
+              "target": "423"
+            },
+            {
+              "source": "251",
+              "target": "424"
+            },
+            {
+              "source": "251",
+              "target": "425"
+            },
+            {
+              "source": "250",
+              "target": "251"
+            },
+            {
+              "source": "249",
+              "target": "250"
+            },
+            {
+              "source": "0",
+              "target": "249"
+            }
+          ]
+        }
+      }
+    },
+    "events": [
+      {
+        "timestamp": 1796163970.2091017,
+        "name": "submit",
+        "context": {
+          "userid": 1000,
+          "urgency": 2,
+          "flags": 0,
+          "version": 1
+        }
+      },
+      {
+        "timestamp": 1796163970.230516,
+        "name": "validate"
+      },
+      {
+        "timestamp": 1796163970.2569025,
+        "name": "depend"
+      },
+      {
+        "timestamp": 1796163970.256977,
+        "name": "priority",
+        "context": {
+          "priority": 2
+        }
+      },
+      {
+        "timestamp": 1796163970.296606,
+        "name": "alloc",
+        "context": {
+          "annotations": {
+            "sched": {
+              "selection_type": "immediate"
+            }
+          }
+        }
+      },
+      {
+        "timestamp": 1796163970.3408768,
+        "name": "start"
+      },
+      {
+        "timestamp": 1796163986.717007,
+        "name": "finish",
+        "context": {
+          "status": 256
+        }
+      },
+      {
+        "timestamp": 1796163986.7489321,
+        "name": "release",
+        "context": {
+          "ranks": "all",
+          "final": true
+        }
+      },
+      {
+        "timestamp": 1796163986.749192,
+        "name": "free"
+      },
+      {
+        "timestamp": 1796163986.7492228,
+        "name": "clean"
+      }
+    ],
+    "commit": "8466a3d220b2756c3a5290d8b2738417af2c2aeb",
+    "container": {
+      "job_id": "f5qFKGMVxtw",
+      "name": "tessera-f5qFKGMVxtw-7ce0400618b64ea2a28c1fa4dc358d9f",
+      "image": "localhost/prismaquant/spark-vllm-nccl230@sha256:5be13705acaecc7b4aaf342a84f80d67844c9970ff8375bf9fbeecc9c98ce84a",
+      "host_affinity": [
+        7,
+        8,
+        9,
+        15
+      ],
+      "scratch": "/tmp/trellismx-flux/f5qFKGMVxtw/tessera-f5qFKGMVxtw-7ce0400618b64ea2a28c1fa4dc358d9f",
+      "scratch_filesystem": "ext4",
+      "rootless": true,
+      "removed": true,
+      "scratch_removed": true,
+      "container_affinity": [
+        7,
+        8,
+        9,
+        15
+      ],
+      "returncode": 1,
+      "cleanup_errors": [],
+      "create_returncode": 0,
+      "cid": "fac73d1b722976e814b596c3259318dd8b9ed67b83510bebe04fe7311c477976",
+      "declared_memory_gib": 16,
+      "memory_peak_bytes": 517758976
+    }
+  },
+  {
+    "stage": "gpu5",
+    "job": "f5qFth4cnrj",
+    "dir": "/mnt/shared/flux-jobs/tessera-trellismx-gpu-VaUeJlaq",
+    "status": {
+      "id": 35890542457913344,
+      "exception_occurred": false,
+      "t_submit": 1796164046.0550396,
+      "t_run": 1796164046.1454787,
+      "t_cleanup": 1796164063.6660542,
+      "waitstatus": 256,
+      "result": 2
+    },
+    "exit": 1,
+    "resource": {
+      "version": 1,
+      "execution": {
+        "R_lite": [
+          {
+            "rank": "2",
+            "children": {
+              "core": "6,8-9,15",
+              "gpu": "0-3"
+            }
+          }
+        ],
+        "nodelist": [
+          "sparklina"
+        ],
+        "properties": {
+          "aarch64=yes": "2",
+          "arch=aarch64": "2",
+          "gb10=yes": "2",
+          "perf_class=2": "2",
+          "ram-tier-access=yes": "2",
+          "shared-io-fast=yes": "2",
+          "sparklina=yes": "2",
+          "unified-memory=yes": "2"
+        },
+        "starttime": 1796164046,
+        "expiration": 1796164646
+      },
+      "scheduling": {
+        "graph": {
+          "nodes": [
+            {
+              "id": "256",
+              "metadata": {
+                "type": "memory",
+                "id": 4,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory4"
+                }
+              }
+            },
+            {
+              "id": "257",
+              "metadata": {
+                "type": "memory",
+                "id": 5,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory5"
+                }
+              }
+            },
+            {
+              "id": "258",
+              "metadata": {
+                "type": "memory",
+                "id": 6,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory6"
+                }
+              }
+            },
+            {
+              "id": "259",
+              "metadata": {
+                "type": "memory",
+                "id": 7,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory7"
+                }
+              }
+            },
+            {
+              "id": "264",
+              "metadata": {
+                "type": "memory",
+                "id": 12,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory12"
+                }
+              }
+            },
+            {
+              "id": "265",
+              "metadata": {
+                "type": "memory",
+                "id": 13,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory13"
+                }
+              }
+            },
+            {
+              "id": "266",
+              "metadata": {
+                "type": "memory",
+                "id": 14,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory14"
+                }
+              }
+            },
+            {
+              "id": "267",
+              "metadata": {
+                "type": "memory",
+                "id": 15,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory15"
+                }
+              }
+            },
+            {
+              "id": "268",
+              "metadata": {
+                "type": "memory",
+                "id": 16,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory16"
+                }
+              }
+            },
+            {
+              "id": "269",
+              "metadata": {
+                "type": "memory",
+                "id": 17,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory17"
+                }
+              }
+            },
+            {
+              "id": "270",
+              "metadata": {
+                "type": "memory",
+                "id": 18,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory18"
+                }
+              }
+            },
+            {
+              "id": "271",
+              "metadata": {
+                "type": "memory",
+                "id": 19,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory19"
+                }
+              }
+            },
+            {
+              "id": "272",
+              "metadata": {
+                "type": "memory",
+                "id": 20,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory20"
+                }
+              }
+            },
+            {
+              "id": "273",
+              "metadata": {
+                "type": "memory",
+                "id": 21,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory21"
+                }
+              }
+            },
+            {
+              "id": "274",
+              "metadata": {
+                "type": "memory",
+                "id": 22,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory22"
+                }
+              }
+            },
+            {
+              "id": "275",
+              "metadata": {
+                "type": "memory",
+                "id": 23,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory23"
+                }
+              }
+            },
+            {
+              "id": "343",
+              "metadata": {
+                "type": "gpu",
+                "id": 0,
+                "rank": 2,
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/gpu0"
+                }
+              }
+            },
+            {
+              "id": "345",
+              "metadata": {
+                "type": "core",
+                "id": 6,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "os-pus": "6",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/core6"
+                }
+              }
+            },
+            {
+              "id": "347",
+              "metadata": {
+                "type": "core",
+                "id": 8,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "os-pus": "8",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/core8"
+                }
+              }
+            },
+            {
+              "id": "348",
+              "metadata": {
+                "type": "core",
+                "id": 9,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "os-pus": "9",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/core9"
+                }
+              }
+            },
+            {
+              "id": "349",
+              "metadata": {
+                "type": "core",
+                "id": 15,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "os-pus": "15",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/core15"
+                }
+              }
+            },
+            {
+              "id": "423",
+              "metadata": {
+                "type": "gpu",
+                "id": 1,
+                "rank": 2,
+                "properties": {
+                  "physical-gpu": "0",
+                  "virtual-share": "yes"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/gpu1"
+                }
+              }
+            },
+            {
+              "id": "424",
+              "metadata": {
+                "type": "gpu",
+                "id": 2,
+                "rank": 2,
+                "properties": {
+                  "physical-gpu": "0",
+                  "virtual-share": "yes"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/gpu2"
+                }
+              }
+            },
+            {
+              "id": "425",
+              "metadata": {
+                "type": "gpu",
+                "id": 3,
+                "rank": 2,
+                "properties": {
+                  "physical-gpu": "0",
+                  "virtual-share": "yes"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/gpu3"
+                }
+              }
+            },
+            {
+              "id": "251",
+              "metadata": {
+                "type": "numanode",
+                "id": 0,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0"
+                }
+              }
+            },
+            {
+              "id": "250",
+              "metadata": {
+                "type": "socket",
+                "id": 0,
+                "rank": 2,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0"
+                }
+              }
+            },
+            {
+              "id": "249",
+              "metadata": {
+                "type": "node",
+                "name": "sparklina",
+                "id": 2,
+                "rank": 2,
+                "properties": {
+                  "aarch64": "yes",
+                  "arch": "aarch64",
+                  "gb10": "yes",
+                  "perf_class": "2",
+                  "ram-tier-access": "yes",
+                  "shared-io-fast": "yes",
+                  "sparklina": "yes",
+                  "unified-memory": "yes"
+                },
+                "paths": {
+                  "containment": "/fleet/sparklina"
+                }
+              }
+            },
+            {
+              "id": "0",
+              "metadata": {
+                "type": "cluster",
+                "name": "fleet",
+                "id": 0,
+                "rank": -1,
+                "paths": {
+                  "containment": "/fleet"
+                }
+              }
+            }
+          ],
+          "edges": [
+            {
+              "source": "251",
+              "target": "256"
+            },
+            {
+              "source": "251",
+              "target": "257"
+            },
+            {
+              "source": "251",
+              "target": "258"
+            },
+            {
+              "source": "251",
+              "target": "259"
+            },
+            {
+              "source": "251",
+              "target": "264"
+            },
+            {
+              "source": "251",
+              "target": "265"
+            },
+            {
+              "source": "251",
+              "target": "266"
+            },
+            {
+              "source": "251",
+              "target": "267"
+            },
+            {
+              "source": "251",
+              "target": "268"
+            },
+            {
+              "source": "251",
+              "target": "269"
+            },
+            {
+              "source": "251",
+              "target": "270"
+            },
+            {
+              "source": "251",
+              "target": "271"
+            },
+            {
+              "source": "251",
+              "target": "272"
+            },
+            {
+              "source": "251",
+              "target": "273"
+            },
+            {
+              "source": "251",
+              "target": "274"
+            },
+            {
+              "source": "251",
+              "target": "275"
+            },
+            {
+              "source": "251",
+              "target": "343"
+            },
+            {
+              "source": "251",
+              "target": "345"
+            },
+            {
+              "source": "251",
+              "target": "347"
+            },
+            {
+              "source": "251",
+              "target": "348"
+            },
+            {
+              "source": "251",
+              "target": "349"
+            },
+            {
+              "source": "251",
+              "target": "423"
+            },
+            {
+              "source": "251",
+              "target": "424"
+            },
+            {
+              "source": "251",
+              "target": "425"
+            },
+            {
+              "source": "250",
+              "target": "251"
+            },
+            {
+              "source": "249",
+              "target": "250"
+            },
+            {
+              "source": "0",
+              "target": "249"
+            }
+          ]
+        }
+      }
+    },
+    "events": [
+      {
+        "timestamp": 1796164046.0550396,
+        "name": "submit",
+        "context": {
+          "userid": 1000,
+          "urgency": 2,
+          "flags": 0,
+          "version": 1
+        }
+      },
+      {
+        "timestamp": 1796164046.0832603,
+        "name": "validate"
+      },
+      {
+        "timestamp": 1796164046.1106923,
+        "name": "depend"
+      },
+      {
+        "timestamp": 1796164046.1107733,
+        "name": "priority",
+        "context": {
+          "priority": 2
+        }
+      },
+      {
+        "timestamp": 1796164046.1454787,
+        "name": "alloc",
+        "context": {
+          "annotations": {
+            "sched": {
+              "selection_type": "immediate"
+            }
+          }
+        }
+      },
+      {
+        "timestamp": 1796164046.190853,
+        "name": "start"
+      },
+      {
+        "timestamp": 1796164063.6660542,
+        "name": "finish",
+        "context": {
+          "status": 256
+        }
+      },
+      {
+        "timestamp": 1796164063.6912138,
+        "name": "release",
+        "context": {
+          "ranks": "all",
+          "final": true
+        }
+      },
+      {
+        "timestamp": 1796164063.69149,
+        "name": "free"
+      },
+      {
+        "timestamp": 1796164063.6915216,
+        "name": "clean"
+      }
+    ],
+    "commit": "1292c258542264d38b5294cfdd0a8342f57c7b0a",
+    "container": {
+      "job_id": "f5qFth4cnrj",
+      "name": "tessera-f5qFth4cnrj-32f2b6ed4dfb463a83d24c57049520b6",
+      "image": "localhost/prismaquant/spark-vllm-nccl230@sha256:5be13705acaecc7b4aaf342a84f80d67844c9970ff8375bf9fbeecc9c98ce84a",
+      "host_affinity": [
+        6,
+        8,
+        9,
+        15
+      ],
+      "scratch": "/tmp/trellismx-flux/f5qFth4cnrj/tessera-f5qFth4cnrj-32f2b6ed4dfb463a83d24c57049520b6",
+      "scratch_filesystem": "ext4",
+      "rootless": true,
+      "removed": true,
+      "scratch_removed": true,
+      "container_affinity": [
+        6,
+        8,
+        9,
+        15
+      ],
+      "returncode": 1,
+      "cleanup_errors": [],
+      "create_returncode": 0,
+      "cid": "11c8f80e7de505402b8e091e2a868a01a6f456f402b818041deac9733b03de2d",
+      "declared_memory_gib": 16,
+      "memory_peak_bytes": 529559552
+    }
+  },
+  {
+    "stage": "gpu6",
+    "job": "f5qGDkGuPeP",
+    "dir": "/mnt/shared/flux-jobs/tessera-trellismx-gpu-BgaUACkL",
+    "status": {
+      "id": 35891267871178752,
+      "exception_occurred": false,
+      "t_submit": 1796164089.2931585,
+      "t_run": 1796164089.3771307,
+      "t_cleanup": 1796164109.2222743,
+      "waitstatus": 256,
+      "result": 2
+    },
+    "exit": 1,
+    "resource": {
+      "version": 1,
+      "execution": {
+        "R_lite": [
+          {
+            "rank": "2",
+            "children": {
+              "core": "5-6,8-9",
+              "gpu": "0-3"
+            }
+          }
+        ],
+        "nodelist": [
+          "sparklina"
+        ],
+        "properties": {
+          "aarch64=yes": "2",
+          "arch=aarch64": "2",
+          "gb10=yes": "2",
+          "perf_class=2": "2",
+          "ram-tier-access=yes": "2",
+          "shared-io-fast=yes": "2",
+          "sparklina=yes": "2",
+          "unified-memory=yes": "2"
+        },
+        "starttime": 1796164089,
+        "expiration": 1796164689
+      },
+      "scheduling": {
+        "graph": {
+          "nodes": [
+            {
+              "id": "252",
+              "metadata": {
+                "type": "memory",
+                "id": 0,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory0"
+                }
+              }
+            },
+            {
+              "id": "253",
+              "metadata": {
+                "type": "memory",
+                "id": 1,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory1"
+                }
+              }
+            },
+            {
+              "id": "254",
+              "metadata": {
+                "type": "memory",
+                "id": 2,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory2"
+                }
+              }
+            },
+            {
+              "id": "255",
+              "metadata": {
+                "type": "memory",
+                "id": 3,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory3"
+                }
+              }
+            },
+            {
+              "id": "256",
+              "metadata": {
+                "type": "memory",
+                "id": 4,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory4"
+                }
+              }
+            },
+            {
+              "id": "257",
+              "metadata": {
+                "type": "memory",
+                "id": 5,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory5"
+                }
+              }
+            },
+            {
+              "id": "258",
+              "metadata": {
+                "type": "memory",
+                "id": 6,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory6"
+                }
+              }
+            },
+            {
+              "id": "259",
+              "metadata": {
+                "type": "memory",
+                "id": 7,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory7"
+                }
+              }
+            },
+            {
+              "id": "264",
+              "metadata": {
+                "type": "memory",
+                "id": 12,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory12"
+                }
+              }
+            },
+            {
+              "id": "265",
+              "metadata": {
+                "type": "memory",
+                "id": 13,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory13"
+                }
+              }
+            },
+            {
+              "id": "266",
+              "metadata": {
+                "type": "memory",
+                "id": 14,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory14"
+                }
+              }
+            },
+            {
+              "id": "267",
+              "metadata": {
+                "type": "memory",
+                "id": 15,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory15"
+                }
+              }
+            },
+            {
+              "id": "268",
+              "metadata": {
+                "type": "memory",
+                "id": 16,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory16"
+                }
+              }
+            },
+            {
+              "id": "269",
+              "metadata": {
+                "type": "memory",
+                "id": 17,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory17"
+                }
+              }
+            },
+            {
+              "id": "270",
+              "metadata": {
+                "type": "memory",
+                "id": 18,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory18"
+                }
+              }
+            },
+            {
+              "id": "271",
+              "metadata": {
+                "type": "memory",
+                "id": 19,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory19"
+                }
+              }
+            },
+            {
+              "id": "343",
+              "metadata": {
+                "type": "gpu",
+                "id": 0,
+                "rank": 2,
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/gpu0"
+                }
+              }
+            },
+            {
+              "id": "344",
+              "metadata": {
+                "type": "core",
+                "id": 5,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "os-pus": "5",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/core5"
+                }
+              }
+            },
+            {
+              "id": "345",
+              "metadata": {
+                "type": "core",
+                "id": 6,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "os-pus": "6",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/core6"
+                }
+              }
+            },
+            {
+              "id": "347",
+              "metadata": {
+                "type": "core",
+                "id": 8,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "os-pus": "8",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/core8"
+                }
+              }
+            },
+            {
+              "id": "348",
+              "metadata": {
+                "type": "core",
+                "id": 9,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "os-pus": "9",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/core9"
+                }
+              }
+            },
+            {
+              "id": "423",
+              "metadata": {
+                "type": "gpu",
+                "id": 1,
+                "rank": 2,
+                "properties": {
+                  "physical-gpu": "0",
+                  "virtual-share": "yes"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/gpu1"
+                }
+              }
+            },
+            {
+              "id": "424",
+              "metadata": {
+                "type": "gpu",
+                "id": 2,
+                "rank": 2,
+                "properties": {
+                  "physical-gpu": "0",
+                  "virtual-share": "yes"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/gpu2"
+                }
+              }
+            },
+            {
+              "id": "425",
+              "metadata": {
+                "type": "gpu",
+                "id": 3,
+                "rank": 2,
+                "properties": {
+                  "physical-gpu": "0",
+                  "virtual-share": "yes"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/gpu3"
+                }
+              }
+            },
+            {
+              "id": "251",
+              "metadata": {
+                "type": "numanode",
+                "id": 0,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0"
+                }
+              }
+            },
+            {
+              "id": "250",
+              "metadata": {
+                "type": "socket",
+                "id": 0,
+                "rank": 2,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0"
+                }
+              }
+            },
+            {
+              "id": "249",
+              "metadata": {
+                "type": "node",
+                "name": "sparklina",
+                "id": 2,
+                "rank": 2,
+                "properties": {
+                  "aarch64": "yes",
+                  "arch": "aarch64",
+                  "gb10": "yes",
+                  "perf_class": "2",
+                  "ram-tier-access": "yes",
+                  "shared-io-fast": "yes",
+                  "sparklina": "yes",
+                  "unified-memory": "yes"
+                },
+                "paths": {
+                  "containment": "/fleet/sparklina"
+                }
+              }
+            },
+            {
+              "id": "0",
+              "metadata": {
+                "type": "cluster",
+                "name": "fleet",
+                "id": 0,
+                "rank": -1,
+                "paths": {
+                  "containment": "/fleet"
+                }
+              }
+            }
+          ],
+          "edges": [
+            {
+              "source": "251",
+              "target": "252"
+            },
+            {
+              "source": "251",
+              "target": "253"
+            },
+            {
+              "source": "251",
+              "target": "254"
+            },
+            {
+              "source": "251",
+              "target": "255"
+            },
+            {
+              "source": "251",
+              "target": "256"
+            },
+            {
+              "source": "251",
+              "target": "257"
+            },
+            {
+              "source": "251",
+              "target": "258"
+            },
+            {
+              "source": "251",
+              "target": "259"
+            },
+            {
+              "source": "251",
+              "target": "264"
+            },
+            {
+              "source": "251",
+              "target": "265"
+            },
+            {
+              "source": "251",
+              "target": "266"
+            },
+            {
+              "source": "251",
+              "target": "267"
+            },
+            {
+              "source": "251",
+              "target": "268"
+            },
+            {
+              "source": "251",
+              "target": "269"
+            },
+            {
+              "source": "251",
+              "target": "270"
+            },
+            {
+              "source": "251",
+              "target": "271"
+            },
+            {
+              "source": "251",
+              "target": "343"
+            },
+            {
+              "source": "251",
+              "target": "344"
+            },
+            {
+              "source": "251",
+              "target": "345"
+            },
+            {
+              "source": "251",
+              "target": "347"
+            },
+            {
+              "source": "251",
+              "target": "348"
+            },
+            {
+              "source": "251",
+              "target": "423"
+            },
+            {
+              "source": "251",
+              "target": "424"
+            },
+            {
+              "source": "251",
+              "target": "425"
+            },
+            {
+              "source": "250",
+              "target": "251"
+            },
+            {
+              "source": "249",
+              "target": "250"
+            },
+            {
+              "source": "0",
+              "target": "249"
+            }
+          ]
+        }
+      }
+    },
+    "events": [
+      {
+        "timestamp": 1796164089.2931585,
+        "name": "submit",
+        "context": {
+          "userid": 1000,
+          "urgency": 2,
+          "flags": 0,
+          "version": 1
+        }
+      },
+      {
+        "timestamp": 1796164089.3161922,
+        "name": "validate"
+      },
+      {
+        "timestamp": 1796164089.3430965,
+        "name": "depend"
+      },
+      {
+        "timestamp": 1796164089.3431675,
+        "name": "priority",
+        "context": {
+          "priority": 2
+        }
+      },
+      {
+        "timestamp": 1796164089.3771307,
+        "name": "alloc",
+        "context": {
+          "annotations": {
+            "sched": {
+              "selection_type": "immediate"
+            }
+          }
+        }
+      },
+      {
+        "timestamp": 1796164089.4229019,
+        "name": "start"
+      },
+      {
+        "timestamp": 1796164109.2222743,
+        "name": "finish",
+        "context": {
+          "status": 256
+        }
+      },
+      {
+        "timestamp": 1796164109.2307682,
+        "name": "release",
+        "context": {
+          "ranks": "all",
+          "final": true
+        }
+      },
+      {
+        "timestamp": 1796164109.2310576,
+        "name": "free"
+      },
+      {
+        "timestamp": 1796164109.2311022,
+        "name": "clean"
+      }
+    ],
+    "commit": "55ddc493494f2ec1fd85d6553c576addbe99fd7f",
+    "container": {
+      "job_id": "f5qGDkGuPeP",
+      "name": "tessera-f5qGDkGuPeP-f20baa0bee46438fac8f9b340d70c9c9",
+      "image": "localhost/prismaquant/spark-vllm-nccl230@sha256:5be13705acaecc7b4aaf342a84f80d67844c9970ff8375bf9fbeecc9c98ce84a",
+      "host_affinity": [
+        5,
+        6,
+        8,
+        9
+      ],
+      "scratch": "/tmp/trellismx-flux/f5qGDkGuPeP/tessera-f5qGDkGuPeP-f20baa0bee46438fac8f9b340d70c9c9",
+      "scratch_filesystem": "ext4",
+      "rootless": true,
+      "removed": true,
+      "scratch_removed": true,
+      "container_affinity": [
+        5,
+        6,
+        8,
+        9
+      ],
+      "returncode": 1,
+      "cleanup_errors": [],
+      "create_returncode": 0,
+      "cid": "5c6478b475747a3559be171a68d6297e8607e8ab01ad7b17af3ce556d8cd79f8",
+      "declared_memory_gib": 16,
+      "memory_peak_bytes": 768397312
+    }
+  },
+  {
+    "stage": "gpu7",
+    "job": "f5qGSHA3GQF",
+    "dir": "/mnt/shared/flux-jobs/tessera-trellismx-gpu-jUAf526u",
+    "status": {
+      "id": 35891744964870144,
+      "exception_occurred": false,
+      "t_submit": 1796164117.7299805,
+      "t_run": 1796164117.7978418,
+      "t_cleanup": 1796164421.8394482,
+      "waitstatus": 0,
+      "result": 1
+    },
+    "exit": 0,
+    "resource": {
+      "version": 1,
+      "execution": {
+        "R_lite": [
+          {
+            "rank": "2",
+            "children": {
+              "core": "5-8",
+              "gpu": "0-3"
+            }
+          }
+        ],
+        "nodelist": [
+          "sparklina"
+        ],
+        "properties": {
+          "aarch64=yes": "2",
+          "arch=aarch64": "2",
+          "gb10=yes": "2",
+          "perf_class=2": "2",
+          "ram-tier-access=yes": "2",
+          "shared-io-fast=yes": "2",
+          "sparklina=yes": "2",
+          "unified-memory=yes": "2"
+        },
+        "starttime": 1796164117,
+        "expiration": 1796164717
+      },
+      "scheduling": {
+        "graph": {
+          "nodes": [
+            {
+              "id": "252",
+              "metadata": {
+                "type": "memory",
+                "id": 0,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory0"
+                }
+              }
+            },
+            {
+              "id": "253",
+              "metadata": {
+                "type": "memory",
+                "id": 1,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory1"
+                }
+              }
+            },
+            {
+              "id": "254",
+              "metadata": {
+                "type": "memory",
+                "id": 2,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory2"
+                }
+              }
+            },
+            {
+              "id": "255",
+              "metadata": {
+                "type": "memory",
+                "id": 3,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory3"
+                }
+              }
+            },
+            {
+              "id": "256",
+              "metadata": {
+                "type": "memory",
+                "id": 4,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory4"
+                }
+              }
+            },
+            {
+              "id": "257",
+              "metadata": {
+                "type": "memory",
+                "id": 5,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory5"
+                }
+              }
+            },
+            {
+              "id": "258",
+              "metadata": {
+                "type": "memory",
+                "id": 6,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory6"
+                }
+              }
+            },
+            {
+              "id": "259",
+              "metadata": {
+                "type": "memory",
+                "id": 7,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory7"
+                }
+              }
+            },
+            {
+              "id": "260",
+              "metadata": {
+                "type": "memory",
+                "id": 8,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory8"
+                }
+              }
+            },
+            {
+              "id": "261",
+              "metadata": {
+                "type": "memory",
+                "id": 9,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory9"
+                }
+              }
+            },
+            {
+              "id": "262",
+              "metadata": {
+                "type": "memory",
+                "id": 10,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory10"
+                }
+              }
+            },
+            {
+              "id": "263",
+              "metadata": {
+                "type": "memory",
+                "id": 11,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory11"
+                }
+              }
+            },
+            {
+              "id": "264",
+              "metadata": {
+                "type": "memory",
+                "id": 12,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory12"
+                }
+              }
+            },
+            {
+              "id": "265",
+              "metadata": {
+                "type": "memory",
+                "id": 13,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory13"
+                }
+              }
+            },
+            {
+              "id": "266",
+              "metadata": {
+                "type": "memory",
+                "id": 14,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory14"
+                }
+              }
+            },
+            {
+              "id": "267",
+              "metadata": {
+                "type": "memory",
+                "id": 15,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory15"
+                }
+              }
+            },
+            {
+              "id": "343",
+              "metadata": {
+                "type": "gpu",
+                "id": 0,
+                "rank": 2,
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/gpu0"
+                }
+              }
+            },
+            {
+              "id": "344",
+              "metadata": {
+                "type": "core",
+                "id": 5,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "os-pus": "5",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/core5"
+                }
+              }
+            },
+            {
+              "id": "345",
+              "metadata": {
+                "type": "core",
+                "id": 6,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "os-pus": "6",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/core6"
+                }
+              }
+            },
+            {
+              "id": "346",
+              "metadata": {
+                "type": "core",
+                "id": 7,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "os-pus": "7",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/core7"
+                }
+              }
+            },
+            {
+              "id": "347",
+              "metadata": {
+                "type": "core",
+                "id": 8,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "os-pus": "8",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/core8"
+                }
+              }
+            },
+            {
+              "id": "423",
+              "metadata": {
+                "type": "gpu",
+                "id": 1,
+                "rank": 2,
+                "properties": {
+                  "physical-gpu": "0",
+                  "virtual-share": "yes"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/gpu1"
+                }
+              }
+            },
+            {
+              "id": "424",
+              "metadata": {
+                "type": "gpu",
+                "id": 2,
+                "rank": 2,
+                "properties": {
+                  "physical-gpu": "0",
+                  "virtual-share": "yes"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/gpu2"
+                }
+              }
+            },
+            {
+              "id": "425",
+              "metadata": {
+                "type": "gpu",
+                "id": 3,
+                "rank": 2,
+                "properties": {
+                  "physical-gpu": "0",
+                  "virtual-share": "yes"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/gpu3"
+                }
+              }
+            },
+            {
+              "id": "251",
+              "metadata": {
+                "type": "numanode",
+                "id": 0,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0"
+                }
+              }
+            },
+            {
+              "id": "250",
+              "metadata": {
+                "type": "socket",
+                "id": 0,
+                "rank": 2,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0"
+                }
+              }
+            },
+            {
+              "id": "249",
+              "metadata": {
+                "type": "node",
+                "name": "sparklina",
+                "id": 2,
+                "rank": 2,
+                "properties": {
+                  "aarch64": "yes",
+                  "arch": "aarch64",
+                  "gb10": "yes",
+                  "perf_class": "2",
+                  "ram-tier-access": "yes",
+                  "shared-io-fast": "yes",
+                  "sparklina": "yes",
+                  "unified-memory": "yes"
+                },
+                "paths": {
+                  "containment": "/fleet/sparklina"
+                }
+              }
+            },
+            {
+              "id": "0",
+              "metadata": {
+                "type": "cluster",
+                "name": "fleet",
+                "id": 0,
+                "rank": -1,
+                "paths": {
+                  "containment": "/fleet"
+                }
+              }
+            }
+          ],
+          "edges": [
+            {
+              "source": "251",
+              "target": "252"
+            },
+            {
+              "source": "251",
+              "target": "253"
+            },
+            {
+              "source": "251",
+              "target": "254"
+            },
+            {
+              "source": "251",
+              "target": "255"
+            },
+            {
+              "source": "251",
+              "target": "256"
+            },
+            {
+              "source": "251",
+              "target": "257"
+            },
+            {
+              "source": "251",
+              "target": "258"
+            },
+            {
+              "source": "251",
+              "target": "259"
+            },
+            {
+              "source": "251",
+              "target": "260"
+            },
+            {
+              "source": "251",
+              "target": "261"
+            },
+            {
+              "source": "251",
+              "target": "262"
+            },
+            {
+              "source": "251",
+              "target": "263"
+            },
+            {
+              "source": "251",
+              "target": "264"
+            },
+            {
+              "source": "251",
+              "target": "265"
+            },
+            {
+              "source": "251",
+              "target": "266"
+            },
+            {
+              "source": "251",
+              "target": "267"
+            },
+            {
+              "source": "251",
+              "target": "343"
+            },
+            {
+              "source": "251",
+              "target": "344"
+            },
+            {
+              "source": "251",
+              "target": "345"
+            },
+            {
+              "source": "251",
+              "target": "346"
+            },
+            {
+              "source": "251",
+              "target": "347"
+            },
+            {
+              "source": "251",
+              "target": "423"
+            },
+            {
+              "source": "251",
+              "target": "424"
+            },
+            {
+              "source": "251",
+              "target": "425"
+            },
+            {
+              "source": "250",
+              "target": "251"
+            },
+            {
+              "source": "249",
+              "target": "250"
+            },
+            {
+              "source": "0",
+              "target": "249"
+            }
+          ]
+        }
+      }
+    },
+    "events": [
+      {
+        "timestamp": 1796164117.7299805,
+        "name": "submit",
+        "context": {
+          "userid": 1000,
+          "urgency": 2,
+          "flags": 0,
+          "version": 1
+        }
+      },
+      {
+        "timestamp": 1796164117.7489834,
+        "name": "validate"
+      },
+      {
+        "timestamp": 1796164117.7685344,
+        "name": "depend"
+      },
+      {
+        "timestamp": 1796164117.7686121,
+        "name": "priority",
+        "context": {
+          "priority": 2
+        }
+      },
+      {
+        "timestamp": 1796164117.7978418,
+        "name": "alloc",
+        "context": {
+          "annotations": {
+            "sched": {
+              "selection_type": "immediate"
+            }
+          }
+        }
+      },
+      {
+        "timestamp": 1796164117.8360922,
+        "name": "start"
+      },
+      {
+        "timestamp": 1796164421.8394482,
+        "name": "finish",
+        "context": {
+          "status": 0
+        }
+      },
+      {
+        "timestamp": 1796164421.8808532,
+        "name": "release",
+        "context": {
+          "ranks": "all",
+          "final": true
+        }
+      },
+      {
+        "timestamp": 1796164421.8812106,
+        "name": "free"
+      },
+      {
+        "timestamp": 1796164421.8812728,
+        "name": "clean"
+      }
+    ],
+    "commit": "919a176763c5b42ea4787ecf62806a6045dc5fda",
+    "container": {
+      "job_id": "f5qGSHA3GQF",
+      "name": "tessera-f5qGSHA3GQF-91bf819708e040aba7b1e624e5edb6a6",
+      "image": "localhost/prismaquant/spark-vllm-nccl230@sha256:5be13705acaecc7b4aaf342a84f80d67844c9970ff8375bf9fbeecc9c98ce84a",
+      "host_affinity": [
+        5,
+        6,
+        7,
+        8
+      ],
+      "scratch": "/tmp/trellismx-flux/f5qGSHA3GQF/tessera-f5qGSHA3GQF-91bf819708e040aba7b1e624e5edb6a6",
+      "scratch_filesystem": "ext4",
+      "rootless": true,
+      "removed": true,
+      "scratch_removed": true,
+      "container_affinity": [
+        5,
+        6,
+        7,
+        8
+      ],
+      "returncode": 0,
+      "cleanup_errors": [],
+      "create_returncode": 0,
+      "cid": "614cdf6637b47f4827142e4c2cfa06b68066f4cf1bb987f68e44f36853b888e2",
+      "declared_memory_gib": 16,
+      "memory_peak_bytes": 2396184576
+    }
+  },
+  {
+    "stage": "gpu8",
+    "job": "f5qKH3D21NP",
+    "dir": "/mnt/shared/flux-jobs/tessera-trellismx-gpu-eajfyIid",
+    "status": {
+      "id": 35898017143848960,
+      "exception_occurred": false,
+      "t_submit": 1796164491.5812743,
+      "t_run": 1796164517.3516724,
+      "t_cleanup": 1796165042.144837,
+      "waitstatus": 0,
+      "result": 1
+    },
+    "exit": 0,
+    "resource": {
+      "version": 1,
+      "execution": {
+        "R_lite": [
+          {
+            "rank": "2",
+            "children": {
+              "core": "15-16,18-19",
+              "gpu": "0-3"
+            }
+          }
+        ],
+        "nodelist": [
+          "sparklina"
+        ],
+        "properties": {
+          "aarch64=yes": "2",
+          "arch=aarch64": "2",
+          "gb10=yes": "2",
+          "perf_class=2": "2",
+          "ram-tier-access=yes": "2",
+          "shared-io-fast=yes": "2",
+          "sparklina=yes": "2",
+          "unified-memory=yes": "2"
+        },
+        "starttime": 1796164517,
+        "expiration": 1796165117
+      },
+      "scheduling": {
+        "graph": {
+          "nodes": [
+            {
+              "id": "272",
+              "metadata": {
+                "type": "memory",
+                "id": 20,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory20"
+                }
+              }
+            },
+            {
+              "id": "273",
+              "metadata": {
+                "type": "memory",
+                "id": 21,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory21"
+                }
+              }
+            },
+            {
+              "id": "274",
+              "metadata": {
+                "type": "memory",
+                "id": 22,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory22"
+                }
+              }
+            },
+            {
+              "id": "275",
+              "metadata": {
+                "type": "memory",
+                "id": 23,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory23"
+                }
+              }
+            },
+            {
+              "id": "277",
+              "metadata": {
+                "type": "memory",
+                "id": 25,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory25"
+                }
+              }
+            },
+            {
+              "id": "278",
+              "metadata": {
+                "type": "memory",
+                "id": 26,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory26"
+                }
+              }
+            },
+            {
+              "id": "279",
+              "metadata": {
+                "type": "memory",
+                "id": 27,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory27"
+                }
+              }
+            },
+            {
+              "id": "280",
+              "metadata": {
+                "type": "memory",
+                "id": 28,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory28"
+                }
+              }
+            },
+            {
+              "id": "281",
+              "metadata": {
+                "type": "memory",
+                "id": 29,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory29"
+                }
+              }
+            },
+            {
+              "id": "282",
+              "metadata": {
+                "type": "memory",
+                "id": 30,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory30"
+                }
+              }
+            },
+            {
+              "id": "283",
+              "metadata": {
+                "type": "memory",
+                "id": 31,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory31"
+                }
+              }
+            },
+            {
+              "id": "284",
+              "metadata": {
+                "type": "memory",
+                "id": 32,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory32"
+                }
+              }
+            },
+            {
+              "id": "285",
+              "metadata": {
+                "type": "memory",
+                "id": 33,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory33"
+                }
+              }
+            },
+            {
+              "id": "286",
+              "metadata": {
+                "type": "memory",
+                "id": 34,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory34"
+                }
+              }
+            },
+            {
+              "id": "287",
+              "metadata": {
+                "type": "memory",
+                "id": 35,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory35"
+                }
+              }
+            },
+            {
+              "id": "288",
+              "metadata": {
+                "type": "memory",
+                "id": 36,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/memory36"
+                }
+              }
+            },
+            {
+              "id": "343",
+              "metadata": {
+                "type": "gpu",
+                "id": 0,
+                "rank": 2,
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/gpu0"
+                }
+              }
+            },
+            {
+              "id": "349",
+              "metadata": {
+                "type": "core",
+                "id": 15,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "os-pus": "15",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/core15"
+                }
+              }
+            },
+            {
+              "id": "350",
+              "metadata": {
+                "type": "core",
+                "id": 16,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "os-pus": "16",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/core16"
+                }
+              }
+            },
+            {
+              "id": "352",
+              "metadata": {
+                "type": "core",
+                "id": 18,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "os-pus": "18",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/core18"
+                }
+              }
+            },
+            {
+              "id": "353",
+              "metadata": {
+                "type": "core",
+                "id": 19,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "os-pus": "19",
+                  "socket-id": "0"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/core19"
+                }
+              }
+            },
+            {
+              "id": "423",
+              "metadata": {
+                "type": "gpu",
+                "id": 1,
+                "rank": 2,
+                "properties": {
+                  "physical-gpu": "0",
+                  "virtual-share": "yes"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/gpu1"
+                }
+              }
+            },
+            {
+              "id": "424",
+              "metadata": {
+                "type": "gpu",
+                "id": 2,
+                "rank": 2,
+                "properties": {
+                  "physical-gpu": "0",
+                  "virtual-share": "yes"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/gpu2"
+                }
+              }
+            },
+            {
+              "id": "425",
+              "metadata": {
+                "type": "gpu",
+                "id": 3,
+                "rank": 2,
+                "properties": {
+                  "physical-gpu": "0",
+                  "virtual-share": "yes"
+                },
+                "exclusive": true,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0/gpu3"
+                }
+              }
+            },
+            {
+              "id": "251",
+              "metadata": {
+                "type": "numanode",
+                "id": 0,
+                "rank": 2,
+                "properties": {
+                  "numa-id": "0",
+                  "socket-id": "0"
+                },
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0/numanode0"
+                }
+              }
+            },
+            {
+              "id": "250",
+              "metadata": {
+                "type": "socket",
+                "id": 0,
+                "rank": 2,
+                "paths": {
+                  "containment": "/fleet/sparklina/socket0"
+                }
+              }
+            },
+            {
+              "id": "249",
+              "metadata": {
+                "type": "node",
+                "name": "sparklina",
+                "id": 2,
+                "rank": 2,
+                "properties": {
+                  "aarch64": "yes",
+                  "arch": "aarch64",
+                  "gb10": "yes",
+                  "perf_class": "2",
+                  "ram-tier-access": "yes",
+                  "shared-io-fast": "yes",
+                  "sparklina": "yes",
+                  "unified-memory": "yes"
+                },
+                "paths": {
+                  "containment": "/fleet/sparklina"
+                }
+              }
+            },
+            {
+              "id": "0",
+              "metadata": {
+                "type": "cluster",
+                "name": "fleet",
+                "id": 0,
+                "rank": -1,
+                "paths": {
+                  "containment": "/fleet"
+                }
+              }
+            }
+          ],
+          "edges": [
+            {
+              "source": "251",
+              "target": "272"
+            },
+            {
+              "source": "251",
+              "target": "273"
+            },
+            {
+              "source": "251",
+              "target": "274"
+            },
+            {
+              "source": "251",
+              "target": "275"
+            },
+            {
+              "source": "251",
+              "target": "277"
+            },
+            {
+              "source": "251",
+              "target": "278"
+            },
+            {
+              "source": "251",
+              "target": "279"
+            },
+            {
+              "source": "251",
+              "target": "280"
+            },
+            {
+              "source": "251",
+              "target": "281"
+            },
+            {
+              "source": "251",
+              "target": "282"
+            },
+            {
+              "source": "251",
+              "target": "283"
+            },
+            {
+              "source": "251",
+              "target": "284"
+            },
+            {
+              "source": "251",
+              "target": "285"
+            },
+            {
+              "source": "251",
+              "target": "286"
+            },
+            {
+              "source": "251",
+              "target": "287"
+            },
+            {
+              "source": "251",
+              "target": "288"
+            },
+            {
+              "source": "251",
+              "target": "343"
+            },
+            {
+              "source": "251",
+              "target": "349"
+            },
+            {
+              "source": "251",
+              "target": "350"
+            },
+            {
+              "source": "251",
+              "target": "352"
+            },
+            {
+              "source": "251",
+              "target": "353"
+            },
+            {
+              "source": "251",
+              "target": "423"
+            },
+            {
+              "source": "251",
+              "target": "424"
+            },
+            {
+              "source": "251",
+              "target": "425"
+            },
+            {
+              "source": "250",
+              "target": "251"
+            },
+            {
+              "source": "249",
+              "target": "250"
+            },
+            {
+              "source": "0",
+              "target": "249"
+            }
+          ]
+        }
+      }
+    },
+    "events": [
+      {
+        "timestamp": 1796164491.5812743,
+        "name": "submit",
+        "context": {
+          "userid": 1000,
+          "urgency": 2,
+          "flags": 0,
+          "version": 1
+        }
+      },
+      {
+        "timestamp": 1796164491.6185958,
+        "name": "validate"
+      },
+      {
+        "timestamp": 1796164491.6410382,
+        "name": "depend"
+      },
+      {
+        "timestamp": 1796164491.6411254,
+        "name": "priority",
+        "context": {
+          "priority": 2
+        }
+      },
+      {
+        "timestamp": 1796164517.3516724,
+        "name": "alloc",
+        "context": {
+          "annotations": {
+            "sched": {
+              "selection_type": "reserved"
+            }
+          }
+        }
+      },
+      {
+        "timestamp": 1796164517.4009118,
+        "name": "start"
+      },
+      {
+        "timestamp": 1796165042.144837,
+        "name": "finish",
+        "context": {
+          "status": 0
+        }
+      },
+      {
+        "timestamp": 1796165042.201326,
+        "name": "release",
+        "context": {
+          "ranks": "all",
+          "final": true
+        }
+      },
+      {
+        "timestamp": 1796165042.2016318,
+        "name": "free"
+      },
+      {
+        "timestamp": 1796165042.201663,
+        "name": "clean"
+      }
+    ],
+    "commit": "828349d57a2bb2f3059c1ba2bab85b8e555841f0",
+    "container": {
+      "job_id": "f5qKH3D21NP",
+      "name": "tessera-f5qKH3D21NP-5159b592e6774f789869bfede059ced6",
+      "image": "localhost/prismaquant/spark-vllm-nccl230@sha256:5be13705acaecc7b4aaf342a84f80d67844c9970ff8375bf9fbeecc9c98ce84a",
+      "host_affinity": [
+        15,
+        16,
+        18,
+        19
+      ],
+      "scratch": "/tmp/trellismx-flux/f5qKH3D21NP/tessera-f5qKH3D21NP-5159b592e6774f789869bfede059ced6",
+      "scratch_filesystem": "ext4",
+      "rootless": true,
+      "removed": true,
+      "scratch_removed": true,
+      "container_affinity": [
+        15,
+        16,
+        18,
+        19
+      ],
+      "returncode": 0,
+      "cleanup_errors": [],
+      "create_returncode": 0,
+      "cid": "946b1df0403a8b22fa98d20b3bfe01f067473240b4fea39647cd2c94667e249d",
+      "declared_memory_gib": 16,
+      "memory_peak_bytes": 1770708992
+    }
+  }
+]
