@@ -144,10 +144,13 @@ class MlaPrefillBuild:
         if Path(built).resolve() != self.library_path.resolve():
             raise RuntimeError('JIT returned a library outside the declared identity')
         ninja = Path(self.build_directory) / 'build.ninja'
+        ninja_bytes = ninja.read_bytes()
+        if self.name.encode('utf-8') not in ninja_bytes:
+            raise RuntimeError(f'build.ninja does not describe {self.name}; refusing stale recipe')
         # Torch writes one build.ninja per directory. Retain the recipe under
         # its existing build ID so another selector cannot invalidate this DSO.
         recipe = Path(self.build_directory) / f'{self.name}.ninja'
-        recipe.write_bytes(ninja.read_bytes())
+        recipe.write_bytes(ninja_bytes)
         manifest = {
             'schema': 'tessera.mla_prefill.build.v1',
             **self.inputs,

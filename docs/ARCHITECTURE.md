@@ -1927,6 +1927,10 @@ The corrected kernel passed the complete sixty-case integer-view probe on GB10
 including tile variants, deterministic reruns and graph replay. Eight random
 FP32/TF32-halfway native tests also passed; their containing action remained
 failed after a population-path error and an insufficient GPU-memory declaration.
+Subsequent host-only alignment, clock-buffer, and per-device shared-memory opt-in
+hardening moved `csrc/mhc_fused.cu` to source SHA256 `2fd0fc12`; on that source,
+only the 8 GB10 integer-view tests in `tests/test_mhc_fusion_cuda.py` re-ran
+(Flux `f5nT2pyjsKu`), and neither the sixty-case probe nor graph replay was re-run.
 Both the code table and packaged contract remove the obsolete value-equality
 receipt labelled bitwise. The metadata correction changes no kernel or default.
 Calls stock runs at split > 1 stay stock. The retained site
