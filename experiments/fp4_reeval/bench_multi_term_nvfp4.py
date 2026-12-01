@@ -11,7 +11,7 @@ import torch
 from safetensors import safe_open
 
 from tessera.multi_term_nvfp4 import (
-    dequantize_nvfp4_weight, nvfp4_multi_term_gemm, packed_terms, quantize_nvfp4_multi_term_cuda,
+    dequantize_nvfp4_weight, nvfp4_multi_term_gemm, nvfp4_multi_term_oracle, packed_terms, quantize_nvfp4_multi_term_cuda,
 )
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -133,14 +133,67 @@ def measure(call, flush, m, sampler):
                 tokens_per_joule=m*replays*reps/(power["seconds"]*power["power_w_mean"]), **power)
 
 
-def timing(n, k, record, save, experts=1):
+def routed_inputs(model, capture, n, k, experts, record):
+    config = json.loads((model / "config.json").read_text())["text_config"]
+    if (config["n_group"], config["topk_method"], config["scoring_func"],
+            config["num_experts_per_tok"]) != (1, "noaux_tc", "sigmoid", experts):
+        raise ValueError("the benchmark needs the single-group sigmoid top-k router")
+    index = json.loads((model / "model.safetensors.index.json").read_text())["weight_map"]
+    prefix = "model.language_model.layers.5.mlp"
+    def tensor(name):
+        key = f"{prefix}.{name}"
+        with safe_open(model / index[key], framework="pt") as handle:
+            return handle.get_tensor(key).cuda()
+
+    file = capture / (prefix.replace(".", "__") + "__experts.pt")
+    captured = torch.load(file, map_location="cpu", weights_only=True)["inputs"]
+    x = captured[-1:].cuda().bfloat16()
+    logits = x.float() @ tensor("gate.weight").float().T
+    scores = logits.sigmoid() + tensor("gate.e_score_correction_bias")
+    active = scores.topk(experts).indices.flatten().tolist()
+    down = (n, k) == (4096, 1024)
+    weights, inputs, hashes = [], [], []
+    for expert in active:
+        base = f"experts.{expert}"
+        gate = tensor(base + ".gate_proj.weight")
+        if down:
+            limit = config["swiglu_limit"]
+            gate_x = (x @ gate.T).float().clamp(max=limit)
+            up_x = (x @ tensor(base + ".up_proj.weight").T).float().clamp(-limit, limit)
+            inputs.append((torch.nn.functional.silu(gate_x)*up_x).bfloat16()[:, :k])
+            w = tensor(base + ".down_proj.weight")[:, :k].contiguous()
+        else:
+            inputs.append(x)
+            w = gate
+        if w.shape != (n, k):
+            raise ValueError(f"expert {expert} has weight shape {w.shape}, expected {(n, k)}")
+        weights.append(stock_planes(w, 2688/w.float().abs().max()))
+        hashes.append(digest(w))
+    inputs = torch.cat(inputs)
+    record.update(layer=5, checkpoint_experts=config["n_routed_experts"], active_experts=active,
+                  capture=file.name, capture_row=len(captured)-1, input_sha256=digest(inputs), weight_sha256=hashes)
+    return tuple(torch.stack(parts) for parts in zip(*weights)), inputs
+
+
+def timing(n, k, record, save, experts=1, model=MODEL, capture=CAPTURE):
     gen = torch.Generator(device="cuda").manual_seed(20261201)
-    w = torch.randn((experts*n, k), device="cuda", dtype=torch.bfloat16, generator=gen)
-    weight = stock_planes(w, 2688 / w.float().abs().max())
-    if experts > 1:
-        q, sf, scale = weight
-        weight = q.reshape(experts, n, -1), sf.reshape(experts, n, -1), scale
-    inputs = torch.randn((8, k), generator=gen, device="cuda", dtype=torch.bfloat16)
+    if experts == 1:
+        w = torch.randn((n, k), device="cuda", dtype=torch.bfloat16, generator=gen)
+        weight = stock_planes(w, 2688 / w.float().abs().max())
+        inputs = torch.randn((8, k), generator=gen, device="cuda", dtype=torch.bfloat16)
+    else:
+        weight, inputs = routed_inputs(model, capture, n, k, experts, record)
+        record["oracle"] = []
+        for terms in range(1, 5):
+            packed = quantize_nvfp4_multi_term_cuda(inputs, terms)
+            y = nvfp4_multi_term_gemm(packed, weight)
+            expected = nvfp4_multi_term_oracle(packed, weight).bfloat16()
+            def ordered(t):
+                bits = t.view(torch.int16).int()
+                return torch.where(bits < 0, -32768-bits, bits)
+            ulps = (ordered(y)-ordered(expected)).abs()
+            record["oracle"].append(dict(terms=terms, count=y.numel(), different=ulps.count_nonzero().item(),
+                                         max_bf16_ulp=ulps.max().item()))
     props = torch.cuda.get_device_properties(0)
     flush = torch.ones(2*props.L2_cache_size // 4, device="cuda")
     sampler = Sampler()
@@ -195,7 +248,7 @@ def main():
         tmp.replace(args.output)
     if args.shape:
         n, k = map(int, args.shape.split("x"))
-        timing(n, k, record, save, args.experts)
+        timing(n, k, record, save, args.experts, args.model, args.capture)
     else:
         record["accuracy"] = accuracy(args.model, args.capture)
     save()
