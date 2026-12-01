@@ -714,6 +714,7 @@ def fragment_hashes() -> dict:
     from tessera.encode import encode_unit
     from tessera.export import _plan_for
     from tessera.fragment_wire import decode_fragment, repack_fragment
+    from tessera.rdna_fragment_wire import decode_rdna_fragment, repack_fragment as repack_rdna
     from tessera.trellis import ConvCode
     from tessera.unit_artifact import build_unit_artifact, parse_unit_artifact
     from tessera.wire import pack_body
@@ -752,6 +753,10 @@ def fragment_hashes() -> dict:
                         "decode": decoded.numpy().tobytes(), "reference": expected.numpy().tobytes(),
                         "fragment_words": fragment.words.numpy().tobytes(),
                         "permutation": fragment.perm.numpy().tobytes()}
+            rdna = repack_rdna((body,) * count, rates, rows=256, cols=256, projection_group=group, window_bits=14)
+            payloads["rdna_decode"] = decode_rdna_fragment(rdna, table).numpy().tobytes()
+            codes = decode_rdna_fragment(rdna, identity[:1])[0] & ((1 << rate) - 1)
+            payloads["rdna_restored_body"] = b"".join(pack_body(plane, rates) for plane in codes)
             for key, payload in payloads.items():
                 result[label + "/" + key] = hashlib.sha256(payload).hexdigest()
     return result

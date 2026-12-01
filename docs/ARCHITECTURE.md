@@ -542,6 +542,30 @@ Its resource registry entry holds only streams, events and the tensor-free bindi
 they retire only with a serving default switch, after G3 v2, an end-to-end serve and Rob's approval.
 The module stays outside `tessera.serving` until serving selects it; the selecting call sites also declare its native library in `runtime_contract.json`.
 
+## Standalone RDNA register-direct W4A8
+
+`tessera.rdna_fragment_wire` repacks disk BODY codes at load time for `TESSERA_E4M3_K1`.
+It sorts original 16-column groups by rate within each W4A8 expert. A4 has no entry point here.
+Each group has one rate R from 1 through 8. The window width L ranges from 10 through 14.
+Each projection stores 32R dwords per 64×16 tile.
+Lane `u + 16h` stores row `16b + u` and column `8h + j` in field `8b + j`.
+Fields use low bits first. Word q is at `32q + lane`.
+Each wave starts from 16 uint16 column states. Four waves cost 128 seed bytes per tile, group and projection, including tail tiles.
+
+`tessera.rdna_regdirect.resident_bytes` prices words, seeds, permutations, rate prefixes, expert offsets, composed tables and FP32 row scales.
+Table axes of length one share storage across experts or projections. The caller can reuse one table tensor across layers.
+The kernel gathers table bytes into WMMA registers. Gfx1201 consumes E4M3FN directly.
+Gfx1151 widens each K half to FP16 and exchanges it with the opposite half-wave.
+The activation panel and physical tables use `256 + tables_per_expert * 2**L` LDS bytes per workgroup.
+At L=14 the one-table layout uses 16,640 bytes. Two tables use 33,024 bytes.
+A 64 KiB LDS budget holds three of the first layout or one of the second.
+
+`rdna_regdirect.route` builds sorted routes. Gate/up writes sorted BF16 rows after SwiGLU, and down writes weighted BF16 rows in flat route order.
+`token_sum_shared` rounds the ordered route sum to BF16 before adding the shared expert.
+`dump` decodes all experts independently of routing. The serving plugin has no entry for this standalone kernel.
+On celestia, run `python3 tests/csrc/check_rdna_regdirect.py gfx1201` for device comparisons and compiler resource counts.
+Run `python3 tests/csrc/check_rdna_regdirect.py gfx1151 --compile-only` for the FP16 instruction and per-kernel LDS and VGPR counts.
+
 ## Register-direct fragment wire (stage 1; not a serving path)
 
 The CPU fragment repack is available in `tessera.fragment_wire` for the register-direct routed build.

@@ -413,6 +413,8 @@ def test_resident_fragment_matrix_preserves_served_bytes():
             label = f"fragment-{group}-r{rate}"
             assert result[label + "/decode"] == result[label + "/reference"]
             assert result[label + "/body"] == result[label + "/restored_body"]
+            assert result[label + "/rdna_decode"] == result[label + "/reference"]
+            assert result[label + "/rdna_restored_body"] == result[label + "/body"]
 
 
 def test_the_batch_matrix_joins_the_exporter_shape(monkeypatch):
