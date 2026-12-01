@@ -208,8 +208,9 @@ def test_synthetic_decode_is_the_definition(rates_spec, rows):
 
 @cuda
 def test_native_gemv_refuses_rate_three_item():
-    # A device trap invalidates the context. Run this launch in its own process.
-    _require_toolchain()
+    # A device trap invalidates the context. Build in the parent so the child
+    # timeout bounds only the trap probe, never a cold extension compile.
+    _kg()._ext()
     probe = """
 import torch
 from tessera import kernel_window_gemv as kg

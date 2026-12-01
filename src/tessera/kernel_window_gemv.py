@@ -1221,8 +1221,10 @@ def window_gemv(unit: WindowGemvUnit, x: torch.Tensor, *, out: "torch.Tensor | N
     Without ``out`` this is the functional custom op ``tessera_window_gemv::gemv``
     -- the shape a compiled forward traces (module docstring).  ``out`` is the
     bench's instrument: a caller-owned zeroed fp32 ``[M_tile, rows]`` buffer
-    the launch accumulates into with atomics, run eagerly through the same
-    concrete launch; never a serving path, and not traceable.
+    the launch writes into eagerly through the same concrete launch (split-K
+    launches accumulate unscaled partials and rescale the whole slice in place,
+    so a buffer that is not zeroed holds no defined value); never a serving
+    path, and not traceable.
     ``ablation``: 0 the kernel; 1 no table gather; 2 no wire read; 3 no FMA;
     4 neither read -- the instruments behind the receipt, never a result.
     """
