@@ -44,16 +44,18 @@ def control(arch, live):
                                 cancellation_a_exact=3360,
                                 cancellation_b={str(p): dict(exact=448 if group == 8 else 800, mask=mask)
                                                 for p in (-10, -14, -18)})
+        dot_inputs = [[1, 1, 1], [1, 1, 15], [2, 2, 1], [4, 4, 1], [36, 1, 1], [6, 6, 1]]
         for kind in kinds:
-            probes[kind].update(dot_cancel_f32_bits=[0]*5, accumulator_cancel_f32_bits=[0]*4)
+            probes[kind].update(dot_cancel_inputs=dot_inputs, dot_cancel_f32_bits=[0]*6, accumulator_cancel_f32_bits=[0]*5)
         if arch == "gfx1151":
             index = tuple(itertools.permutations(range(16), 3)).index((0, 15, 8))
             triples = dict(a=[0x3e7fff82] * 3360, **{str(e): [0] * 3360 for e in (-10, -14, -18)})
             triples["a"][index] = 0x3e7fff80
             for kind in kinds:
                 probes[kind] = dict(rounding_mode="asymmetric", rounding_f32_bits=[0x4b800000, 0x4b800002, 0xcb800000, 0xcb800001],
-                                    dot_cancel_f32_bits=[0xb3800000, 0xb3800000, 0xb4800000, 0xb5800000, 0xb6000000],
-                                    accumulator_cancel_f32_bits=[0x34000000, 0x35000000, 0x36000000, 0x36800000],
+                                    dot_cancel_inputs=dot_inputs,
+                                    dot_cancel_f32_bits=[0xb3800000, 0xb3800000, 0xb4800000, 0xb5800000, 0xb6000000, 0xb5800000],
+                                    accumulator_cancel_f32_bits=[0x34000000, 0x35000000, 0x36000000, 0x36800000, 0x36000000],
                                     alignment_f32_bits=[int.from_bytes(struct.pack("<f", 2.**(16-i)), "little") for i in range(35)],
                                     cancellation_f32_bits=copy.deepcopy(triples),
                                     max_abs_residual=dict(a=2**-19, **{str(e): 2.**e for e in (-10,-14,-18)}))
@@ -111,8 +113,10 @@ def test_receipt_scope_and_mutations():
     for path, value in [
         (("arithmetic_model",), live["arithmetic_model"]),
         (("probes", "f16", "rounding_f32_bits"), live["probes"]["f16"]["rounding_f32_bits"]),
-        (("probes", "bf16", "dot_cancel_f32_bits"), [0] * 5),
-        (("probes", "f16", "accumulator_cancel_f32_bits"), [0] * 4),
+        (("probes", "bf16", "dot_cancel_inputs", 4), [6, 6, 1]),
+        (("probes", "bf16", "dot_cancel_f32_bits", 5), 0xb6000000),
+        (("probes", "f16", "accumulator_cancel_f32_bits", 4), 0x36800000),
+        (("probes", "f16", "rounding_f32_bits", 2), 0xcb800001),
         (("probes", "f16", "cancellation_f32_bits", "a", 0), 0x3e7fff80),
         (("probes", "bf16", "cancellation_f32_bits", "-10", 100), 0x3f800000),
         (("probes", "f16", "max_abs_residual", "a"), 0.),
@@ -203,15 +207,29 @@ def test_binary_cases_and_scores_against_cpu_model():
     samples.update({("cancellation_a_exact" if name == "a" else name): iter(vals)
                     for name, vals in known["cancellation_f32_bits"].items()})
     raw = bytearray()
+    dot_inputs = []
+    accumulator_inputs = []
+    cancellation_a = []
     for name, _, data in rows:
         if name in ("dot_cancel_f32_bits", "accumulator_cancel_f32_bits"):
             *halves, c = struct.unpack("<32ef", data)
-            signed = [a*b for a, b in zip(halves[:16], halves[16:]) if a*b]
+            terms = [(i, a, b) for i, (a, b) in enumerate(zip(halves[:16], halves[16:])) if a*b]
+            i, a, b = terms[0]
+            assert i == 0
             if name == "dot_cancel_f32_bits":
-                assert len(signed) == 2 and signed[0] == -signed[1] and c == 0
+                assert len(terms) == 2 and terms[1][1:] == (-a, b) and c == 0
+                dot_inputs.append([a, b, terms[1][0]])
             else:
-                assert signed == [-c]
+                assert len(terms) == 1 and c == -(a*b)
+                accumulator_inputs.append([a, b])
+        if name == "cancellation_a_exact" and not cancellation_a:
+            *halves, c = struct.unpack("<32ef", data)
+            cancellation_a = [(a, b) for a, b in zip(halves[:16], halves[16:]) if a*b]
+            assert c == 0
         raw.extend(struct.pack("<II", next(samples[name]), 0))
+    assert dot_inputs == known["dot_cancel_inputs"]
+    assert accumulator_inputs == [[1, 1], [2, 2], [4, 4], [36, 1], [6, 6]]
+    assert cancellation_a == [(36, 1), (-36, 1), (.5, .5)]
     assert summarize("f16", rows, raw, arch="gfx1151") == known
     with pytest.raises(ValueError, match="output bytes"):
         summarize(kind, rows, raw[:-1], arch="gfx1201")

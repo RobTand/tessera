@@ -10348,7 +10348,10 @@ A whole group per lane would space 16-byte loads 32 bytes apart and touch eight 
 On `gfx1201` it loads that object to measure FP8 subnormals, NaNs, folded FP16 products, rounding, alignment and K-group cancellation.
 The JSON receipt retains the observed cancellation mask for each instruction and exponent.
 On `gfx1151` the probe records the FP16 and BF16 cancellation residuals, including the sign of the accumulator bias.
-It checks positive folded products, the asymmetric rounding ties and the error bound on every cancellation triple.
+Strix Halo aligns the products by the sum of the two operand exponents before it normalizes the product.
+With cancelling terms, `36 × 1` gives `-2^-19` and `6 × 6` gives `-2^-20`.
+The receipt records both factors and the negative term's K index alongside each dot cancellation result.
+The probe checks positive folded products, the asymmetric rounding ties and the error bound on every cancellation triple.
 Each live receipt names the device and its arithmetic model. Compile-only receipts contain code object evidence for the selected target.
 The checker names the quantizer input types in each receipt. It uses the production types when Torch headers are available.
 `experiments/bench_rdna_suite.py` measures HIP event times and integrates board power over counted calls under a GPU allocator limit.

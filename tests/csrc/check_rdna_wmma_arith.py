@@ -16,6 +16,9 @@ from tempfile import TemporaryDirectory
 ARCHES = ("gfx1151", "gfx1201")
 SCHEMA = "tessera.rdna-wmma-arith-receipt.v1"
 RNE_BITS = [0x4b800000, 0x4b800002, 0xcb800000, 0xcb800002]
+STRIX_TIES = [0x4b800000, 0x4b800002, 0xcb800000, 0xcb800001]
+# Positive factors at K=0 and the K index of the negative product.
+BIAS_CASES = ((1, 1, 1), (1, 1, 15), (2, 2, 1), (4, 4, 1), (36, 1, 1), (6, 6, 1))
 MODELS = {"gfx1201": "gfx1201.wmma.rne.v1", "gfx1151": "gfx1151.wmma.ones_complement.v1"}
 OPCODE = "v_wmma_f32_16x16x16_"
 TRIPLES = tuple(permutations(range(16), 3))
@@ -89,10 +92,10 @@ def cases(kind):
     def dot(terms, c=0):
         return record([(k, encode(a), encode(b)) for k, a, b in terms], c)
 
-    for root, j in ((1, 1), (1, 15), (2, 1), (4, 1), (6, 1)):
-        yield "dot_cancel_f32_bits", None, dot([(0, root, root), (j, -root, root)])
-    for root in (1, 2, 4, 6):
-        yield "accumulator_cancel_f32_bits", None, dot([(0, root, root)], -(root**2))
+    for a, b, j in BIAS_CASES:
+        yield "dot_cancel_f32_bits", (a, b, j), dot([(0, a, b), (j, -a, b)])
+        if j == 1:
+            yield "accumulator_cancel_f32_bits", None, dot([(0, a, b)], -(a * b))
     for sign in (1, -1):
         for offset in (0, 2):
             yield "rounding_f32_bits", None, dot([(0, sign, 1)], sign * (2**24 + offset))
@@ -100,13 +103,13 @@ def cases(kind):
         exp = 16 - gap
         tiny = (2.**(exp // 2), 2.**(exp - exp // 2))
         yield "alignment", (gap, fbits(2.**exp)), dot([(0, 256, 256), (1, -256, 256), (2, *tiny)])
-    for label, large, small in [("cancellation_a_exact", 6, (.5, .5)),
-                                *((str(e), 256, (2.**(e // 2), 2.**(e // 2))) for e in EPS)]:
-        a, b = encode(large), encode(-large)
+    for label, left, right, small in [("cancellation_a_exact", 36, 1, (.5, .5)),
+                                       *((str(e), 256, 256, (2.**(e // 2), 2.**(e // 2))) for e in EPS)]:
+        a, neg, b = map(encode, (left, -left, right))
         u, v = map(encode, small)
         want = fbits(math.prod(small))
         for i, j, k in TRIPLES:
-            yield label, want, record([(i, a, a), (j, b, a), (k, u, v)])
+            yield label, want, record([(i, a, b), (j, neg, b), (k, u, v)])
 
 
 def quiet_nan(bits):
@@ -160,6 +163,8 @@ def summarize(kind, inputs, raw, *, arch):
                     out[key] = out.get(key, 0) + int(ok)
         elif label.endswith("_f32_bits"):
             out.setdefault(label, []).append(bits)
+            if label == "dot_cancel_f32_bits":
+                out.setdefault("dot_cancel_inputs", []).append(list(want))
         elif label == "alignment" or label == "cancellation_a_exact" or label in ("-10", "-14", "-18"):
             traces.setdefault("a" if label == "cancellation_a_exact" else label, []).append(bits)
         else:
@@ -167,7 +172,7 @@ def summarize(kind, inputs, raw, *, arch):
     if kind == "folded_f16":
         return out
     ties = out["rounding_f32_bits"]
-    out["rounding_mode"] = ("rne" if ties == RNE_BITS else "asymmetric" if ties[1::2] == [0x4b800002, 0xcb800001]
+    out["rounding_mode"] = ("rne" if ties == RNE_BITS else "asymmetric" if ties == STRIX_TIES
                             else "unclassified")
     alignment = traces.pop("alignment")
     if arch == "gfx1151":
@@ -232,13 +237,18 @@ def validate(receipt, *, arch, mode):
     for kind in native - {"folded_f16"}:
         p = probes[kind]
         require(isinstance(p, dict), kind)
-        dot_bits = [fbits(-2.**(m.bit_length()-1-24)) for m in (1, 1, 4, 16, 36)]
-        c_bits = [fbits(2.**(m.bit_length()-1-23)) for m in (1, 4, 16, 36)]
-        require(p.get("dot_cancel_f32_bits") == (dot_bits if arch == "gfx1151" else [0]*5), kind + " dot cancellation")
-        require(p.get("accumulator_cancel_f32_bits") == (c_bits if arch == "gfx1151" else [0]*4), kind + " C cancellation")
+        require(p.get("dot_cancel_inputs") == [list(case) for case in BIAS_CASES], kind + " dot cancellation inputs")
+        dot_bits, c_bits = [], []
+        for a, b, j in BIAS_CASES:
+            exponent = math.floor(math.log2(abs(a))) + math.floor(math.log2(abs(b)))
+            dot_bits.append(fbits(-2.**(exponent - 24)) if arch == "gfx1151" else 0)
+            if j == 1:
+                c_bits.append(fbits(2.**(exponent - 23)) if arch == "gfx1151" else 0)
+        require(p.get("dot_cancel_f32_bits") == dot_bits, kind + " dot cancellation")
+        require(p.get("accumulator_cancel_f32_bits") == c_bits, kind + " C cancellation")
         if arch == "gfx1151":
             float_words(p.get("rounding_f32_bits"), 4, kind + " rounding")
-            require(p.get("rounding_mode") == "asymmetric" and p["rounding_f32_bits"][1::2] == [0x4b800002, 0xcb800001],
+            require(p.get("rounding_mode") == "asymmetric" and p["rounding_f32_bits"] == STRIX_TIES,
                     kind + " asymmetric ties")
             for gap, value in enumerate(float_words(p.get("alignment_f32_bits"), 35, kind + " alignment")):
                 eps = 2.**(16-gap)
