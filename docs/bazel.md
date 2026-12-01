@@ -94,8 +94,14 @@ operationally by the migration leads. Mergify's 30-minute `checks_timeout` and m
 are unchanged. The controller encodes the fallback-only bound; it adds no
 scheduler.
 
-Mergify's `max_parallel_checks: 1` permits one draft gate at a time.
-One fallback can run six Remote Bazel shards. Per-PR workflow concurrency stays in place.
+Mergify uses `mode: serial` with `batch_size: 4`, `max_parallel_checks: 2`, and `max_checks_retries: 1`.
+It checks up to two drafts of up to four PRs each and retries failed checks once.
+Two concurrent fallback gates can run twelve Remote Bazel shards. Workflow concurrency still groups runs by PR.
+
+Bazel and Boundary use the same base and head from `remote_gate.py git-refs`.
+The command uses Git and the Python standard library to read the Mergify batch base from a Git note or draft body.
+Boundary checks the full set of changes in that batch.
+The workflow removes `Mergifyio/gha-mergify-ci` and `scopes-upload`, which could fail with HTTP 618 when they downloaded the CLI.
 
 Excess action demand queues on the executors. Six shards (Rob, 2026-11-06) aim for a slowest shard of at most 25 minutes
 inside the 30-minute queue timeout. If six shards exceed the
