@@ -578,6 +578,35 @@ Routed calls use one slice. Dense output is deterministic for one shape, but `M 
 The serving plugin has no entry for this kernel. Flux submits the CPU tests to BuildBuddy.
 The coordinator schedules the `gfx1201` device comparisons and the `gfx1151 --compile-only` check with `tests/csrc/check_rdna_regdirect.py`.
 
+## Standalone RDNA register-direct W4A16
+
+`tessera.rdna_regdirect_bf16` accepts value-family `WindowGemvUnit` weights for `TESSERA_BF16_K1`.
+It uses the W4A8 fragment wire described above, including the incoming state of a row cut.
+The table holds BF16 words and each output row has a separate FP32 scale.
+With the same symbols, `resident_bytes` charges
+`128*T*P*(sum(R[e,g]) + E*G) + 4*E*(2*G+1) + 8*(E+1) + 2*Et*Pt*2**L + 4*E*P*N` bytes.
+Use `Et=0` for a table already counted in another stack.
+`prepared_bytes(*stacks)` counts each backing allocation once.
+
+Each lane loads eight consecutive BF16 activations from global memory.
+On `gfx1201`, the half-waves exchange two dwords for the BF16 WMMA operand.
+On `gfx1151`, both half-waves use the same 16 BF16 values. Verification on this target is compile-only.
+The kernel decodes each weight fragment into registers and reuses it across the activation tiles.
+The K loop has no workgroup barrier or LDS weight panel.
+LDS holds only the physical tables. At L=14, one table needs 32,768 bytes and two need 65,536 bytes.
+At L=12, one table needs 8,192 bytes.
+These allocations fit 4, 2 and 16 workgroups respectively in 128 KiB per WGP, or half those counts per 64 KiB CU.
+The launch uses this LDS capacity and the device's WGP count. Actual occupancy also depends on other resources.
+
+Dense down uses 16, 32 or 64 activation rows per tile. Gate/up and routed calls use 16 or 32.
+Short dense batches with M ≤ 32, at least 32 K groups and fewer tiles than resident blocks use two or four K slices.
+The reduction adds FP32 partials in slice order before row scale, projection rounding, SwiGLU, route weight and output rounding.
+Routed calls use one slice. Split-K can change FP32 association across batch sizes.
+The parity tests use exactly representable dot products.
+Gate/up writes sorted BF16 routes. Down writes weighted BF16 outputs in flat slot order.
+The shared-expert sum adds its BF16 input after the routed sum rounds to BF16.
+This module has standalone entry points. It has no serving registration.
+
 ## Register-direct fragment wire (stage 1; not a serving path)
 
 The CPU fragment repack is available in `tessera.fragment_wire` for the register-direct routed build.

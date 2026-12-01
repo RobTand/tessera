@@ -103,6 +103,16 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "csrc/check_rdna_regdirect_bf16",
+    srcs = [
+        "csrc/check_rdna_regdirect_bf16.py",
+    ],
+    data = [
+        "csrc/test_rdna_regdirect_bf16.hip",
+    ],
+)
+
+ts_py_library(
     name = "data/legacy/generate_legacy_blobs",
     srcs = [
         "data/legacy/generate_legacy_blobs.py",
@@ -9511,6 +9521,7 @@ ts_py_library(
         "//src/tessera:rdna_fragment_wire.py",
         "//src/tessera:rdna_quant.py",
         "//src/tessera:rdna_regdirect.py",
+        "//src/tessera:rdna_regdirect_bf16.py",
         "//src/tessera:regdirect_op.py",
         "//src/tessera:regdirect_routed.py",
         "//src/tessera:residency_plan.py",
@@ -16063,11 +16074,17 @@ ts_py_library(
     srcs = [
         "test_rdna_regdirect_bf16.py",
     ],
+    data = [
+        "//src/tessera:serving/csrc/rdna_regdirect_bf16.cu",
+        "//src/tessera:serving/csrc/rdna_regdirect_bf16.cuh",
+        "csrc/test_rdna_regdirect_bf16.hip",
+    ],
     deps = [
         "//src/tessera:__init___cycle",
         "//src/tessera:bf16_route_cycle",
         "//src/tessera:errors",
         "//src/tessera:rdna_quant",
+        "//src/tessera:rdna_regdirect_bf16",
     ],
 )
 

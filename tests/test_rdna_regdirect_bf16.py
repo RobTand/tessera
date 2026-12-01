@@ -6,7 +6,6 @@ from pathlib import Path
 import subprocess
 import sys
 
-import numpy as np
 import pytest
 
 from tessera.errors import GrammarError
@@ -59,6 +58,7 @@ def test_launch_plan(rd, tmp_path):
 def make_unit(steps, n, window, seed, table=None):
     """Write MSB-first 512-row source chunks. Replay codes in original column order."""
     torch = pytest.importorskip("torch")
+    import numpy as np
     from tessera.kernel_window_gemv import Plan, Repacked, WindowGemvUnit
 
     rng = np.random.default_rng(seed)

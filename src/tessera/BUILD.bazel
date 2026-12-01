@@ -690,6 +690,21 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "rdna_regdirect_bf16",
+    srcs = [
+        "rdna_regdirect_bf16.py",
+    ],
+    deps = [
+        ":__init___cycle",
+        ":bf16_route_cycle",
+        ":errors",
+        ":rdna_fragment_wire",
+        ":rdna_quant",
+        ":serving/residency",
+    ],
+)
+
+ts_py_library(
     name = "regdirect_op",
     srcs = [
         "regdirect_op.py",
