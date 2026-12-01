@@ -10433,7 +10433,7 @@ extraction in a private cache for that machine and SHA256. Before reuse it
 authenticates the archive and checks installed files, permissions and links
 against its contents. It publishes a complete extraction before replacing
 the process in place. Scanner and bazel-diff downloads retry transient errors
-up to three times. A checksum mismatch fails immediately. Unknown machines fail closed. No installer child receives
+up to three times, including HTTP 408, 429 and 5xx responses. A checksum mismatch fails immediately. Unknown machines fail closed. No installer child receives
 a key. The byte-identical
 vendored scanner remains unchanged. Unscannable files are excluded with a
 diagnostic and the remaining set must pass a clean second scan; secret hits

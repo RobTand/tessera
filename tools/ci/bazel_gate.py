@@ -88,7 +88,7 @@ def _download_verified(url, expected_sha256, *, timeout=120, attempts=4, backoff
                 data = response.read()
         except (OSError, IncompleteRead) as error:
             if isinstance(error, urllib.error.HTTPError) and not (
-                    error.code in (408, 429, 618) or 500 <= error.code < 600):
+                    error.code in (408, 429) or 500 <= error.code < 600):
                 raise
             if attempt + 1 == attempts:
                 raise
@@ -354,7 +354,6 @@ class Workspace:
     def bazel_diff(self, base, head):
         """bazel-diff's impacted targets between two commits; it leaves each
         revision's dependency edges (deps.json) beside the hashes."""
-        directory = Path(tempfile.mkdtemp(prefix='tessera-bazel-diff-'))
         try:
             with _private_cache(f'bazel-diff-{BAZEL_DIFF_SHA256}') as cache:
                 executable = cache / 'bazel-diff'
@@ -368,6 +367,7 @@ class Workspace:
                         binary.replace(executable)
         except (OSError, IncompleteRead) as error:
             raise GateError(f'bazel-diff bootstrap failed: {type(error).__name__}') from error
+        directory = Path(tempfile.mkdtemp(prefix='tessera-bazel-diff-'))
         hashes = {name: directory / f'{name}-hashes.json' for name in ['base', 'head']}
         edges = {name: directory / f'{name}-deps.json' for name in ['base', 'head']}
         impacted = directory / 'impacted.json'

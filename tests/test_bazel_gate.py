@@ -825,7 +825,7 @@ def test_gate_builds_each_impacted_rule_in_one_bazel_command(monkeypatch, tmp_pa
     assert bazel_gate.passed(dict(result, mode='pr')) is (build_exit == 0)
 
 
-@pytest.mark.parametrize('http_status', [429, 503, 618])
+@pytest.mark.parametrize('http_status', [408, 429, 503])
 def test_verified_download_retries_only_transient_failures(monkeypatch, http_status):
     data = b'complete download'
     expected = hashlib.sha256(data).hexdigest()
@@ -839,7 +839,7 @@ def test_verified_download_retries_only_transient_failures(monkeypatch, http_sta
     with pytest.raises(bazel_gate.GateError, match='SHA256'):
         bazel_gate._download_verified('url', expected, sleep=waits.append)
     assert waits == [1, 2, 4]
-    open_url.side_effect = urllib.error.HTTPError('url', 404, '', {}, None)
+    open_url.side_effect = urllib.error.HTTPError('url', 618, '', {}, None)
     with pytest.raises(OSError):
         bazel_gate._download_verified('url', expected, sleep=waits.append)
     assert open_url.call_count == 6 and waits == [1, 2, 4]
