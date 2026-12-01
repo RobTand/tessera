@@ -902,3 +902,18 @@ def test_routed_claims_and_graph_replay(monkeypatch):
             captured.fill_(float("nan"))
             graph.replay()
             assert torch.equal(captured.view(torch.int16), baseline.view(torch.int16))
+
+
+@gpu
+def test_native_launch_refuses_a_short_word_slot(monkeypatch):
+    monkeypatch.delenv(fe.CROSS_M_ENV, raising=False)
+    # An empty M exercises host admission without decoding a weight.
+    role = fe.prepare_dense_role(_unit(_encode(32, 256, 1024, 1344)), 1.)
+    codes = torch.empty(0, role.cols // 2, device="cuda", dtype=torch.uint8)
+    scales = torch.empty(0, role.cols // 16, device="cuda", dtype=torch.uint8)
+    out = torch.empty(0, role.rows, device="cuda", dtype=torch.bfloat16)
+    counter = torch.zeros(1, device="cuda", dtype=torch.int32)
+    with pytest.raises(RuntimeError, match="slot_words"):
+        fe._ext().dense_forward_fp4(codes, scales, role.words, role.codes, role.init, role.has_init,
+                                    role.plane, role.lut, role.ratio, role.runs, role.desc, role.rows,
+                                    role.tile_words, 4, counter, 1, torch.empty(0, device="cuda"), out, 1)

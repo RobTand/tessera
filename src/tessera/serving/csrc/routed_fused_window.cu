@@ -2995,6 +2995,8 @@ void launch_pair(const Params& p, int grid, cudaStream_t stream) {
 template <int MODE, bool DENSE = false, bool SPLIT = false>
 void launch(const Params& p, int grid, cudaStream_t stream) {
     const PairKey k = pair_of(p.tile_words, p.K);
+    TORCH_CHECK(p.slot_words >= pair_slot_words(k.r_lo, k.two),
+                "slot_words ", p.slot_words, " is too small for the E2M1 run pair at tile_words ", p.tile_words);
     switch (k.two ? RATE_MAX + k.r_lo : k.r_lo) {
 #define TESSERA_ROUTED_FUSED_FP4_PAIR(R, T)                                                    \
         case (T ? RATE_MAX : 0) + R:                                                           \
