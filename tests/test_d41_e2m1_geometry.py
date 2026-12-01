@@ -382,3 +382,22 @@ def test_served_tuple_recipes_refuse_the_span2_tcq_preparer():
             assert refusal["owner"] == "tessera.compact_prep.prepare_span2_compact"
             assert refusal["actual_window_bits"] == recipe.window_bits
 
+
+
+@pytest.mark.parametrize("strided", ["expert_offsets", "route_ids"])
+def test_prepared_dispatch_requires_contiguous_indices(monkeypatch, strided):
+    from tessera import kernel_a4_wire as wire
+
+    plane = torch.zeros(16, dtype=torch.uint8)
+    unit = wire.A4WireUnit(plane, plane, plane, plane, plane, plane, plane, plane, plane,
+                           64, 128, 6, 14, "window", 1.0, {})
+    prepared = wire.PreparedA4Wire([unit], torch.ones(1))
+    monkeypatch.setattr(wire, "require_native_fp4_mma", lambda *args: None)
+    def quantize(*args):
+        pytest.fail("accepted a strided dispatch for a unit-stride kernel")
+    monkeypatch.setattr(wire, "a4_quantize_activation", quantize)
+    indices = dict(expert_offsets=torch.tensor([0, 2], dtype=torch.int32),
+                   route_ids=torch.tensor([0, 1], dtype=torch.int32))
+    indices[strided] = indices[strided].repeat_interleave(2)[::2]
+    with pytest.raises(GrammarError, match="contiguous"):
+        prepared(torch.zeros((2, 128), dtype=torch.bfloat16), **indices, num_routes=2)
