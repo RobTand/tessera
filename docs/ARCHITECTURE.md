@@ -571,7 +571,7 @@ The kernel dispatches once per contiguous rate run. Only lanes whose window incl
 
 Dense calls with at most 32 rows, at least 32 K groups and fewer than 256 output tiles split K into two or four slices.
 Each slice writes FP32 partials for each projection. A second kernel sums slices in order before scales, SwiGLU and BF16 rounding.
-Routed calls use one slice. The device tests compare both orders on exact dot products.
+Routed calls use one slice. Dense output is deterministic for one shape, but `M <= 32`, `M > 32` and routed calls use different FP32 summation orders, so non-exact outputs can differ across batch sizes; the device tests compare both orders on exact dot products.
 
 `route` sorts routes. Gate/up writes sorted BF16 rows after SwiGLU. Down writes weighted BF16 rows in flat route order.
 `token_sum_shared` rounds the ordered route sum to BF16 before adding the shared expert. `dump` decodes each expert independently.
