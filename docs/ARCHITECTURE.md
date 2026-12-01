@@ -10381,6 +10381,13 @@ stage and type, and interrupts propagate. A shallow or missing-object checkout
 fails before test execution. Budget overruns warn without changing the first
 verdict; assertions and hard TIMEOUTs fail without a rerun.
 
+After the final checkout, four input checks run alongside Bazel and print in
+command order. The PR gate also compares graph impact against a Git archive of
+the base. One Bazel test invocation builds the impacted rules and runs the
+selected tests. The gate requires both passing test summaries and a zero Bazel
+exit. A build-only selection uses `bazel build`. The controller waits three
+seconds between the first five polls and five seconds thereafter.
+
 Fallback and post-merge full populations are split into six committed target
 files per architecture, including non-test build rules. `gate_partition.py`
 balances test targets longest-first by measured per-target Bazel runtimes in
@@ -10395,7 +10402,7 @@ uses its 45-minute default; the post-merge workflow explicitly requests 55 minut
 Since 2026-11-16 the post-merge record runs every 6 hours when master moved, and on manual dispatch,
 over a 7-hour window of merges; a red window is bisected per merge with `--failed`.
 Only gate fallback permits six concurrent shard runs per controller,
-each with `--jobs=16`; all other paths stay serial.
+each with `--jobs=16`. Other controllers submit one run at a time.
 Mergify checks one draft at a time, with a 30-minute timeout and unchanged merge conditions.
 A fallback can run six shards. Excess demand queues on executors.
 Six shards (Rob, 2026-11-06) aim for at most 25 minutes per shard inside the 30-minute queue timeout. If six shards exceed 45 minutes, report completed/total targets, wall time and
@@ -10419,8 +10426,12 @@ runner's key before publishing it to the automatic artifact directory. A
 missing key fails without publishing. Python 3.14 provides the standard-library
 zstd decoder for native and hosted required-key scans. Native bootstrap needs
 no pip: it selects the x86_64 or aarch64 CPython 3.14.0 build 20251014 archive
-from Astral uv 0.9.5 metadata, verifies its pinned SHA256, and replaces the
-process in place. Unknown machines fail closed. No installer child receives
+from Astral uv 0.9.5 metadata. The runner keeps the pinned archive and its
+extraction in a private cache for that machine and SHA256. Before reuse it
+authenticates the archive and checks installed files, permissions and links
+against its contents. It publishes a complete extraction before replacing
+the process in place. Scanner and bazel-diff downloads retry transient errors
+up to three times. A checksum mismatch fails immediately. Unknown machines fail closed. No installer child receives
 a key. The byte-identical
 vendored scanner remains unchanged. Unscannable files are excluded with a
 diagnostic and the remaining set must pass a clean second scan; secret hits

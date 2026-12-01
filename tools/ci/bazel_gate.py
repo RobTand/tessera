@@ -14,14 +14,20 @@ verdict. Assertion failures and hard timeouts fail on their first attempt.
 There are no test reruns.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
+from contextvars import ContextVar
+import fcntl
+from functools import partial
 import hashlib
+from http.client import IncompleteRead
 import io
 import json
 import os
 from pathlib import Path
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -74,6 +80,126 @@ def child_environment(environ=None):
             if name not in SECRET_NAMES and not name.endswith(('_API_KEY', '_TOKEN'))}
 
 
+def _download_verified(url, expected_sha256, *, timeout=120, attempts=4, backoff=(1., 2., 4.), sleep=time.sleep):
+    for attempt in range(attempts):
+        try:
+            with urllib.request.urlopen(url, timeout=timeout) as response:
+                data = response.read()
+        except (OSError, IncompleteRead) as error:
+            if isinstance(error, urllib.error.HTTPError) and not (
+                    error.code in (408, 429, 618) or 500 <= error.code < 600):
+                raise
+            if attempt + 1 == attempts:
+                raise
+            sleep(backoff[min(attempt, len(backoff) - 1)])
+        else:
+            if hashlib.sha256(data).hexdigest() != expected_sha256:
+                raise GateError('download SHA256 mismatch')
+            return data
+    raise ValueError('a download needs at least one attempt')
+
+
+@contextlib.contextmanager
+def _private_cache(name):
+    directory = Path(tempfile.gettempdir(), f'tessera-{os.getuid()}-{name}')
+    directory.mkdir(mode=0o700, exist_ok=True)
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+            raise GateError('unsafe bootstrap cache owner or permissions')
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield directory
+    finally:
+        os.close(fd)
+
+
+def _regular(path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    return (stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_nlink == 1
+            and not info.st_mode & 0o7022)
+
+
+def _matches_archive(tree, archive):
+    """Compare every installed entry to the pinned archive, including symlink targets."""
+    entries = set(tree.rglob('*'))
+    directories = set()
+    for member in archive:
+        path = tree / member.name
+        if path not in entries:
+            return False
+        directories.update(path.parents)
+        if member.isdir():
+            directories.add(path)
+            continue
+        entries.remove(path)
+        if member.issym():
+            if not path.is_symlink() or os.readlink(path) != member.linkname:
+                return False
+        elif member.isfile() and _regular(path):
+            info = path.stat()
+            if (info.st_size != member.size or stat.S_IMODE(info.st_mode) != tarfile.data_filter(member, tree).mode
+                    or path.read_bytes() != archive.extractfile(member).read()):
+                return False
+        else:
+            return False
+    for path in entries:
+        info = path.lstat()
+        if (path not in directories or not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_mode & 0o7022):
+            return False
+    return True
+
+
+def _scanner_install(cache, url, expected):
+    install = cache / 'install'
+    marker, pinned = install / '.verified', install / 'archive.tar.gz'
+    staging = cache / 'staging'
+    if staging.exists():
+        shutil.rmtree(staging)  # The previous installer stopped while it held this lock.
+    data = None
+    if install.exists() or install.is_symlink():
+        info = install.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+                or stat.S_IMODE(info.st_mode) != 0o700):
+            raise GateError('unsafe scanner install directory')
+        if _regular(pinned):
+            candidate = pinned.read_bytes()
+            if hashlib.sha256(candidate).hexdigest() == expected:
+                data = candidate
+        tree = install / 'tree'
+        if (data is not None and _regular(marker) and marker.stat().st_size == len(expected)
+                and marker.read_bytes() == expected.encode() and not tree.is_symlink() and tree.is_dir()
+                and tree.stat().st_uid == os.getuid() and not tree.stat().st_mode & 0o7022):
+            with tarfile.open(fileobj=io.BytesIO(data), mode='r:gz') as archive:
+                if _matches_archive(tree, archive):
+                    return install
+    if data is None:
+        data = _download_verified(url, expected)
+    staging.mkdir(mode=0o700)
+    try:
+        staged = staging / 'install'
+        staged.mkdir(mode=0o700)
+        tree = staged / 'tree'
+        with tarfile.open(fileobj=io.BytesIO(data), mode='r:gz') as archive:
+            archive.extractall(tree, filter='data')
+        for directory, _, _ in os.walk(tree):
+            os.chmod(directory, 0o700)
+        for name, contents in ((pinned.name, data), (marker.name, expected.encode())):
+            path = staged / name
+            path.write_bytes(contents)
+            path.chmod(0o600)
+        if install.exists():
+            install.rename(staging / 'old')
+        staged.rename(install)
+    finally:
+        shutil.rmtree(staging)
+    return install
+
+
 def require_scan_python():
     """Keep the keyed scanner in-process, using Python's stdlib zstd decoder."""
     machine = os.uname().machine
@@ -83,18 +209,12 @@ def require_scan_python():
         return
     url, expected = SCANNER_PYTHONS[machine]
     try:
-        with urllib.request.urlopen(url, timeout=120) as response:
-            data = response.read()
-        if hashlib.sha256(data).hexdigest() != expected:
-            raise GateError('scanner bootstrap archive SHA256 mismatch')
-        # Keep the private directory alive across exec. The new gate process
-        # needs the interpreter's stdlib and shared libraries until it exits.
-        bootstrap = Path(tempfile.mkdtemp(prefix='tessera-scanner-'))
-        with tarfile.open(fileobj=io.BytesIO(data), mode='r:gz') as archive:
-            archive.extractall(bootstrap, filter='data')
-        python = str(bootstrap / 'python/bin/python3.14')
-        os.execv(python, [python, *sys.argv])
-    except (OSError, tarfile.TarError, ValueError) as error:
+        with _private_cache(f'scanner-{machine}-{expected}') as cache:
+            install = _scanner_install(cache, url, expected)
+            python = str(install / 'tree/python/bin/python3.14')
+            os.environ['PYTHONDONTWRITEBYTECODE'] = '1'
+            os.execv(python, [python, *sys.argv])
+    except (OSError, IncompleteRead, tarfile.TarError, ValueError) as error:
         raise GateError(f'scanner bootstrap failed: {type(error).__name__}') from error
 
 
@@ -233,15 +353,20 @@ class Workspace:
     def bazel_diff(self, base, head):
         """bazel-diff's impacted targets between two commits; it leaves each
         revision's dependency edges (deps.json) beside the hashes."""
-        executable = Path(tempfile.gettempdir(), 'bazel-diff-v70.0.2-linux-amd64')
-        if not executable.exists() or hashlib.sha256(executable.read_bytes()).hexdigest() != BAZEL_DIFF_SHA256:
-            with urllib.request.urlopen(BAZEL_DIFF_URL, timeout=120) as response:
-                data = response.read()
-            if hashlib.sha256(data).hexdigest() != BAZEL_DIFF_SHA256:
-                raise GateError('bazel-diff binary checksum mismatch')
-            executable.write_bytes(data)
-        executable.chmod(0o755)
         directory = Path(tempfile.mkdtemp(prefix='tessera-bazel-diff-'))
+        try:
+            with _private_cache(f'bazel-diff-{BAZEL_DIFF_SHA256}') as cache:
+                executable = cache / 'bazel-diff'
+                if not (_regular(executable) and executable.stat().st_mode & stat.S_IXUSR
+                        and hashlib.sha256(executable.read_bytes()).hexdigest() == BAZEL_DIFF_SHA256):
+                    data = _download_verified(BAZEL_DIFF_URL, BAZEL_DIFF_SHA256)
+                    with tempfile.TemporaryDirectory(dir=cache) as temporary:
+                        binary = Path(temporary) / 'bazel-diff'
+                        binary.write_bytes(data)
+                        binary.chmod(0o700)
+                        binary.replace(executable)
+        except (OSError, IncompleteRead) as error:
+            raise GateError(f'bazel-diff bootstrap failed: {type(error).__name__}') from error
         hashes = {name: directory / f'{name}-hashes.json' for name in ['base', 'head']}
         edges = {name: directory / f'{name}-deps.json' for name in ['base', 'head']}
         impacted = directory / 'impacted.json'
@@ -255,7 +380,7 @@ class Workspace:
         self.diff_files = {'hashes': hashes, 'edges': edges, 'executable': executable}
         return impacted_labels(impacted.read_text())
 
-    def test(self, targets, config, metadata, log_name, extra=(), pattern_file=None):
+    def test(self, targets, config, metadata, log_name, extra=(), pattern_file=None, *, build_targets=()):
         """Run targets; return (per-label status, per-test budget warnings)."""
         self.last_test_exit = 0
         if not targets and pattern_file is None:
@@ -263,6 +388,8 @@ class Workspace:
         patterns = pattern_file or Path(tempfile.gettempdir(), f'{log_name}-targets.txt')
         if pattern_file is None:
             patterns.write_text('\n'.join(targets) + '\n')
+        if build_targets:
+            extra = (*extra, '--build_tests_only=false')
         bep = Path(tempfile.gettempdir(), f'{log_name}-bep.json')
         bep.unlink(missing_ok=True)
         self.last_test_exit = self.run(self.bazel, 'test', f'--config={config}', '--config=ci',
@@ -271,10 +398,11 @@ class Workspace:
                  *diagnostic_logs(log_name), *extra,
                  *[f'--build_metadata={key}={value}' for key, value in metadata.items()],
                  capture=False, check=False)
-        return test_statuses(bep), self.budget_warnings(targets)
+        tests = sorted(set(targets).difference(build_targets)) if build_targets else targets
+        return test_statuses(bep), self.budget_warnings(tests)
 
     def full_plan(self, architectures):
-        xml = self.run(self.bazel, 'query', '//...', '--output=xml', '--keep_going=false')
+        xml = self.run(self.bazel, 'query', '//...', '--output=xml', '--keep_going=false', '--lockfile_mode=error')
         try:
             parts = {arch: [full_shards.validate(self.root, xml, arch, index)
                             for index in range(full_shards.COUNT)] for arch in architectures}
@@ -305,17 +433,18 @@ class Workspace:
     def inputs_check(self):
         """Generated files current, lock export current, population parity."""
         problems = []
-        for command in ([sys.executable, 'tools/bazel/build_files.py', '--check'],
-                        [sys.executable, 'tools/bazel/requirements.py', '--check'],
-                        [sys.executable, 'tools/ci/bazel_parity.py'],
-                        [sys.executable, 'tools/ci/full_shards.py', '--check']):
-            name = shlex.join(map(str, command))
-            print('$ ' + name, flush=True)
-            result = subprocess.run(command, cwd=self.root, text=True, stdout=subprocess.PIPE,
-                                    stderr=subprocess.STDOUT, env=child_environment())
-            print(result.stdout, end='', flush=True)
-            if result.returncode:
-                problems.append(f'{name} exited {result.returncode}: {result.stdout.strip()[-8192:]}')
+        commands = ([sys.executable, 'tools/bazel/build_files.py', '--check'],
+                    [sys.executable, 'tools/bazel/requirements.py', '--check'],
+                    [sys.executable, 'tools/ci/bazel_parity.py'],
+                    [sys.executable, 'tools/ci/full_shards.py', '--check'])
+        run = partial(subprocess.run, cwd=self.root, text=True, stdout=subprocess.PIPE,
+                      stderr=subprocess.STDOUT, env=child_environment())
+        with ThreadPoolExecutor(len(commands)) as pool:
+            for command, result in zip(commands, pool.map(run, commands)):
+                name = shlex.join(command)
+                print(f'$ {name}\n{result.stdout}', end='', file=_check_log.get(), flush=True)
+                if result.returncode:
+                    problems.append(f'{name} exited {result.returncode}: {result.stdout.strip()[-8192:]}')
         return problems
 
     def graph_impact(self, base):
@@ -325,7 +454,7 @@ class Workspace:
             return None
         result = subprocess.run([sys.executable, str(tool), 'check', '--base', base], cwd=self.root, text=True,
                                 capture_output=True, env=child_environment())
-        print(result.stdout + result.stderr, flush=True)
+        print(result.stdout + result.stderr, file=_check_log.get(), flush=True)
         return {'summary': result.stdout.strip().splitlines()[0] if result.stdout.strip() else '',
                 'failures': result.stderr.strip().splitlines(), 'exit': result.returncode}
 
@@ -451,6 +580,32 @@ def publish_artifacts(directory):
     return True
 
 
+_check_log = ContextVar('check_log', default=None)
+
+
+@contextlib.contextmanager
+def pending_checks(workspace, base=None):
+    """Join every check before returning or raising. Print check logs in submission order."""
+    checks = {'inputs': workspace.inputs_check}
+    if base is not None:
+        checks['graph_impact'] = partial(workspace.graph_impact, base)
+    logs = {name: io.StringIO() for name in checks}
+
+    def run(name):
+        _check_log.set(logs[name])
+        return checks[name]()
+
+    result = {}
+    try:
+        with ThreadPoolExecutor(len(checks)) as pool:
+            futures = {name: pool.submit(run, name) for name in checks}
+            yield result
+            result.update((name, future.result()) for name, future in futures.items())
+    finally:
+        for log in logs.values():
+            print(log.getvalue(), end='', flush=True)
+
+
 def gate_pr(workspace, base, head, metadata):
     started = time.monotonic()
     for sha in [base, head]:
@@ -467,21 +622,27 @@ def gate_pr(workspace, base, head, metadata):
     decision = gate_decision(changed, deleted, impacted, used, tests)
     selected_seconds = time.monotonic() - started
     if decision['selection'] == 'fallback':
-        return {**decision, 'full_populations': full_populations(workspace, ['amd64']),
-                'inputs': workspace.inputs_check(), 'graph_impact': workspace.graph_impact(base),
+        with pending_checks(workspace, base) as checks:
+            populations = full_populations(workspace, ['amd64'])
+        return {**decision, **checks, 'full_populations': populations,
                 'changed': sorted(changed | deleted), 'durations': {'selection': selected_seconds}}
-    statuses, warnings = workspace.test(decision['selected'], CONFIGS['amd64'], metadata, 'pr')
-    tested_seconds = time.monotonic() - started
-    verdict, failed = verdict_of(decision['selected'], statuses)
-    inputs = workspace.inputs_check()
-    if getattr(workspace, 'last_test_exit', 0):
-        inputs.append('bazel test exited nonzero')
-    if not workspace.build(decision['build'], CONFIGS['amd64'], metadata, 'pr'):
-        inputs.append('bazel build of impacted targets failed: ' + ' '.join(decision['build']))
-    return {**decision, 'verdict': verdict, 'failed': failed, 'budget_warnings': warnings, 'inputs': inputs,
-            'graph_impact': workspace.graph_impact(base), 'changed': sorted(changed | deleted),
-            'durations': {'selection': round(selected_seconds, 1),
-                          'tests': round(tested_seconds - selected_seconds, 1),
+    selected, build = decision['selected'], decision['build']
+    statuses, warnings, problems = {}, [], []
+    with pending_checks(workspace, base) as checks:
+        if selected:
+            options = {'build_targets': build} if build else {}
+            targets = sorted(set(selected).union(build)) if build else selected
+            statuses, warnings = workspace.test(targets, CONFIGS['amd64'], metadata, 'pr', **options)
+            if getattr(workspace, 'last_test_exit', 0):
+                problems.append('bazel test exited nonzero')
+        elif build and not workspace.build(build, CONFIGS['amd64'], metadata, 'pr'):
+            problems.append('bazel build of impacted targets failed: ' + ' '.join(build))
+        tested_seconds = time.monotonic() - started
+    verdict, failed = verdict_of(selected, statuses)
+    checks['inputs'].extend(problems)
+    return {**decision, **checks, 'verdict': verdict, 'failed': failed, 'budget_warnings': warnings,
+            'changed': sorted(changed | deleted),
+            'durations': {'selection': round(selected_seconds, 1), 'tests': round(tested_seconds - selected_seconds, 1),
                           'total': round(time.monotonic() - started, 1)}}
 
 
@@ -504,10 +665,12 @@ def gate_main(workspace, base, head, metadata):
         workspace.checkout(head)
         selection_error = str(error)
         selection = {'selection': 'error', 'reason': [selection_error], 'selected': []}
-    return {'selection': selection['selection'], 'reason': selection['reason'],
+    with pending_checks(workspace) as checks:
+        populations = full_populations(workspace, CONFIGS)
+    return {**checks, 'selection': selection['selection'], 'reason': selection['reason'],
             'selection_error': selection_error,
-            'selected': selection['selected'], 'full_populations': full_populations(workspace, CONFIGS),
-            'inputs': workspace.inputs_check(), 'changed': sorted(changed | deleted),
+            'selected': selection['selected'], 'full_populations': populations,
+            'changed': sorted(changed | deleted),
             'durations': {'total': round(time.monotonic() - started, 1)}}
 
 
