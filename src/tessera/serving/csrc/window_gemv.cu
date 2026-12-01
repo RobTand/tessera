@@ -299,7 +299,8 @@ __device__ __forceinline__ void run_item(
 
 template <int L, int RPL, int MT, typename TBL, bool ABL_GATHER, bool ABL_LOAD, bool ABL_FMA>
 __device__ __forceinline__ void dispatch_item(
-    const Params& p, const Item& it, const TBL* tbl, float* red, const float* xs,
+    const Params& p, const Item& it, const TBL* __restrict__ tbl,
+    float* __restrict__ red, const float* __restrict__ xs,
     int warp, int nwarps, int lane)
 {
 #define TESSERA_GEMV_RUN_CASE(R)                                                   \

@@ -222,7 +222,7 @@ kg.window_gemv(unit, x)
 torch.cuda.synchronize()
 """
     env = dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path))
-    result = subprocess.run([sys.executable, "-c", probe], env=env, capture_output=True, text=True)
+    result = subprocess.run([sys.executable, "-c", probe], env=env, capture_output=True, text=True, timeout=60)
     assert "launching rate 3" in result.stdout, result.stderr
     assert result.returncode != 0, "the native GEMV returned normally for a rate-3 item"
     assert any(message in result.stderr.lower() for message in (
