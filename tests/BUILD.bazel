@@ -1211,6 +1211,7 @@ ts_py_library(
     deps = [
         "//tools:ci/bazel_gate",
         "//tools:ci/bazel_parity",
+        "//tools:ci/full_shard_plan",
         "//tools:ci/remote_gate",
     ],
 )
@@ -1290,6 +1291,7 @@ ts_py_library(
         "//tools:ci/bazel_gate",
         "//tools:ci/bazel_parity",
         "//tools:ci/check_no_secret_leak",
+        "//tools:ci/full_shard_plan",
         "//tools:ci/gate_run",
         "//tools:ci/gate_select",
         "//tools:ci/remote_gate",

@@ -57,7 +57,9 @@ def test_runtime_plan_partitions_every_eligible_rule_and_test(tmp_path):
     assert plan['schema'] == 'tessera.full-shards.v2'
     encoded = json.dumps(plan['architectures'], sort_keys=True, separators=(',', ':')).encode()
     assert plan['plan_digest'] == hashlib.sha256(encoded).hexdigest()
-    assert plan == shards.planned(root, '\n'.join([XML.splitlines()[0], *reversed(XML.splitlines()[1:-1]), '</query>']))
+    lines = XML.splitlines()
+    reordered = '\n'.join([lines[0], *reversed(lines[1:-1]), lines[-1]])
+    assert shards.planned(root, reordered) == plan
     for arch in ['amd64', 'arm64']:
         parts = plan['architectures'][arch]
         assert [part['index'] for part in parts] == list(range(SHARDS))

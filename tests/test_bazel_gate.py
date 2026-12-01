@@ -137,11 +137,10 @@ def test_budget_warnings_preserve_the_first_verdict_without_rerunning(status, mo
                 for arch in ('amd64', 'arm64')])
     assert len(workspace.calls) == len(records)
     assert len(set(workspace.calls)) == len(records)
-    arches = iter(('amd64', 'arm64'))
-    for record in records:
+    for arch, record in zip(('amd64', 'arm64'), records):
         assert record['verdict'] == ('pass' if status == 'PASSED' else 'fail')
         if mode == 'main':
-            assert record['full_shard'] == {'architecture': next(arches), 'index': 0,
+            assert record['full_shard'] == {'architecture': arch, 'index': 0,
                                             'plan_digest': 'd' * 64, 'sha256': 'a' * 64}
         assert record['budget_warnings'] == [warning]
         assert 'budget_reruns' not in record
