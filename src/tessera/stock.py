@@ -34,6 +34,7 @@ from .decode import (_grid_and_forests, decode_codes_mixed, materialize_fp8,
                      require_untransformed)
 from .errors import GrammarError
 from .manifest import ScalePlaneKind
+from .metadata import MOE_ROUTER, fused_module
 from .wire import nvfp4_scale_bytes, nvfp4_scale_bytes_lut
 
 __all__ = [
@@ -509,9 +510,37 @@ FP8_INPUTS = {
 }
 
 
-def regex_target(module: str) -> str:
-    """The vLLM target list spelling that matches one module exactly."""
-    return f"re:^{module.replace('.', '[.]')}$"
+def _stock_path(path: str) -> str:
+    if path.startswith("re:") or "." not in path or not all(path.split(".")):
+        raise ValueError(f"Stock target {path!r} must be a bare dotted checkpoint path.")
+    return path
+
+
+def stock_targets(modules) -> list[str]:
+    """Return checkpoint paths for members and their complete fused groups."""
+    targets = {_stock_path(path) for path in modules}
+    weights = {path + ".weight" for path in targets}
+    for weight in weights:
+        group = fused_module(weight)
+        if group and weights.issuperset(group[1]):
+            targets.add(group[0])
+    paths = sorted(targets)
+    if len(paths) == 1 and paths[0].endswith("Attention"):
+        raise ValueError(f"vLLM skips a stock group whose sole target ends in Attention: {paths[0]!r}")
+    return paths
+
+
+def require_stock_linears(architectures, modules):
+    """Check target paths and the GLM stock constructor limits before writing shards."""
+    glm = "Glm5NextForConditionalGeneration" in architectures
+    unsupported = []
+    for module in modules:
+        _stock_path(module)
+        if glm and (".self_attn." in module or ".visual." in module or MOE_ROUTER.fullmatch(module + ".weight")):
+            unsupported.append(module)
+    if unsupported:
+        raise SystemExit(f"the stock consumer has no quantized constructor for {unsupported}; "
+                         "keep these modules at source precision for a stock export")
 
 
 def stock_quantization_config(config_groups, ignore):

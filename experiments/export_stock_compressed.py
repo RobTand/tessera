@@ -57,19 +57,13 @@ from export_checkpoint_driver import BASES, build_plan  # noqa: E402
 from tessera.alphabet import E4M3_GRID, tuple_grid  # noqa: E402
 from tessera.export import DEFAULT_CODE, encode_linear_planes, wire_recipe  # noqa: E402
 from tessera.fused import shared_input_global_scale  # noqa: E402
+from tessera.metadata import fused_module  # noqa: E402
 from tessera.serving.contract import require_stock_target_names  # noqa: E402
 from tessera.stock import (  # noqa: E402
     FLOAT_QUANTIZED, NVFP4_PACK_QUANTIZED, declared_format, materialize_stock,
     share_global, stock_bytes, stock_dequant, stock_kind, vllm_fp4_predicate,
-    FP8_INPUTS, FP8_WEIGHTS, NVFP4_INPUTS, NVFP4_WEIGHTS, regex_target,
-    stock_quantization_config)
-
-FUSED = (
-    (re.compile(r"^(.*\.self_attn\.)(q_proj|k_proj|v_proj)\.weight$"), "qkv_proj",
-     ("q_proj", "k_proj", "v_proj")),
-    (re.compile(r"^(.*\.mlp\.)(gate_proj|up_proj)\.weight$"), "gate_up_proj",
-     ("gate_proj", "up_proj")),
-)
+    FP8_INPUTS, FP8_WEIGHTS, NVFP4_INPUTS, NVFP4_WEIGHTS,
+    require_stock_linears, stock_quantization_config, stock_targets)
 
 FP8_MAX = 448.0
 
@@ -85,14 +79,6 @@ def grid_for(name: str):
 
 def module_of(tensor_name: str) -> str:
     return tensor_name[: -len(".weight")]
-
-
-def fused_key(tensor_name: str):
-    for pattern, fused, members in FUSED:
-        match = pattern.match(tensor_name)
-        if match:
-            return match.group(1) + fused, tuple(match.group(1) + m + ".weight" for m in members)
-    return None
 
 
 def fp8_rtn(weight: torch.Tensor) -> dict[str, torch.Tensor]:
@@ -167,6 +153,8 @@ def main():
     for name, shape in skipped:
         print(f"    passthrough (rows % arity) {name} {shape}")
 
+    require_stock_linears(config["architectures"], map(module_of, plan))
+
     # FUSED NVFP4 GROUPS, expected roster derived from the PLAN before the
     # first encode (#212).  vLLM serves q/k/v and gate/up as ONE Linear with
     # one weight_global_scale, so the group is complete when every PLANNED
@@ -180,7 +168,7 @@ def main():
     fused_expected: dict[str, set[str]] = {}
     if not args.fp8_rtn:
         for name, (unit_grid, _q) in sorted(plan.items()):
-            fused = fused_key(name)
+            fused = fused_module(name)
             if fused is None or unit_grid.name == "E4M3":
                 continue
             key, roster = fused
@@ -292,7 +280,7 @@ def main():
                 rows, cols = weight.shape
                 record.update({"rows": rows, "cols": cols})
                 module = module_of(name)
-                fused = fused_key(name)
+                fused = fused_module(name)
                 if record["kind"] == "nvfp4" and fused is not None:
                     key, _members = fused
                     groups.setdefault(key, {})[name] = tensors
@@ -370,31 +358,16 @@ def main():
     # --- config.json ---------------------------------------------------------
     config_groups = {}
 
-    def targets(modules):
-        found = sorted(set(modules))
-        fused_names = set()
-        by_prefix: dict[str, set[str]] = {}
-        for m in found:
-            for pattern, fused, member_names in FUSED:
-                match = pattern.match(m + ".weight")
-                if match:
-                    by_prefix.setdefault(match.group(1) + fused, set()).add(match.group(2))
-        for fused_module, present in by_prefix.items():
-            for pattern, fused, member_names in FUSED:
-                if fused_module.endswith(fused) and present == set(member_names):
-                    fused_names.add(fused_module)
-        return [regex_target(m) for m in sorted(set(found) | fused_names)]
-
     if nvfp4_modules:
         group = {"format": NVFP4_PACK_QUANTIZED, "weights": dict(NVFP4_WEIGHTS)}
         if input_scales is not None:
             group["input_activations"] = dict(NVFP4_INPUTS)
-        group["targets"] = targets(nvfp4_modules)
+        group["targets"] = stock_targets(nvfp4_modules)
         config_groups[f"group_{len(config_groups)}"] = group
     if fp8_modules:
         config_groups[f"group_{len(config_groups)}"] = {
             "format": FLOAT_QUANTIZED, "weights": dict(FP8_WEIGHTS),
-            "input_activations": dict(FP8_INPUTS), "targets": targets(fp8_modules),
+            "input_activations": dict(FP8_INPUTS), "targets": stock_targets(fp8_modules),
         }
     ignore = ["lm_head", "model.embed_tokens"] + sorted(set(ignored) - {"lm_head", "model.embed_tokens"})
     quantization_config, fp4_predicate = stock_quantization_config(config_groups, ignore)

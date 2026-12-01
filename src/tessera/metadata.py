@@ -622,6 +622,10 @@ def direct_consumer_activation_contract(module, role):
     return None
 
 
+MOE_OWNER = r"(?:mlp|feed_forward)"
+MOE_ROUTER = re.compile(rf"^(?P<moe>.*\.{MOE_OWNER})\.(?:gate|router)\.weight$")
+
+
 FUSED = (
     (re.compile(r"^(.*\.self_attn\.)(q_proj|k_proj|v_proj)\.weight$"), "qkv_proj", ("q_proj", "k_proj", "v_proj")),
     # NOT scoped to ``.mlp.``: a shared expert is its own MLP module

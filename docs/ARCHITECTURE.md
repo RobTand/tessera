@@ -9341,13 +9341,24 @@ that one may be.
 `--stock-twin` writes the same wires materialised for vanilla vLLM, so a
 served comparison is one encode under two servings rather than two encodes.
 
-Both `--stock-twin` and `experiments/export_stock_compressed.py` require a nonempty
-`architectures` list in the source `config.json`. Before they plan any shards,
-the exporters require a construction census for each listed name. Its
-`hf_to_vllm_mapper_unstacked` rules must preserve module names.
-Both writers use `re:` targets in checkpoint names. The pinned vLLM
-`compressed_tensors.py` source excludes these targets from its name mapper;
-live vLLM load verification of mapped targets remains open.
+Both stock exporters require a construction census for every architecture in
+the source `config.json`. They accept prefix, substring and suffix renames.
+They refuse unknown mapper rules and rules that discard a path. On GLM they
+also refuse compressed attention, vision and router Linears whose stock
+constructors suppress quantization.
+
+Both exporters write sorted, unique, bare dotted checkpoint paths. A group
+includes the fused target when it contains all its members. Stock targets
+must have a dot because vLLM also matches module class names. vLLM skips a
+group with a single target ending in `Attention`, so the exporters refuse it.
+
+On IMG-N, `CompressedTensorsConfig.apply_vllm_mapper` translated the GLM
+prefix and the LFM `.conv.` substring in dotted targets and ignore entries.
+It preserved checkpoint-space `re:` targets, which missed the mapped Linears.
+The mapped paths selected `CompressedTensorsW4A4Fp4` by exact name.
+The probe checked scheme selection and fused members on vLLM
+`0.30.1rc1.dev336` with compressed-tensors `0.17.0`.
+[Flux receipt f5psTXXyhC3](/mnt/shared/flux-jobs/tessera-1835-optionb-attest/REPORT.md)
 
 ### 4.7 The verdict is served KL against the byte-matched control
 

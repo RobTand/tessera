@@ -22570,6 +22570,9 @@ ts_py_test(
     name = "test_serving_name_mapping",
     path = "tests/test_serving_name_mapping.py",
     library = ":test_serving_name_mapping_lib",
+    deps = [
+        "//src/tessera:identity",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -22581,6 +22584,9 @@ ts_py_test(
     name = "test_serving_name_mapping.bytes",
     path = "tests/test_serving_name_mapping.py",
     library = ":test_serving_name_mapping_lib",
+    deps = [
+        "//src/tessera:identity",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -22599,6 +22605,7 @@ ts_py_library(
     deps = [
         "//src/tessera:__init___cycle",
         "//src/tessera:bf16_route_cycle",
+        "//src/tessera:export_serving",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/config_cycle",
         "//src/tessera:serving/weights_mapper",
