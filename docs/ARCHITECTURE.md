@@ -578,6 +578,52 @@ Routed calls use one slice. Dense output is deterministic for one shape, but `M 
 The serving plugin has no entry for this kernel. Flux submits the CPU tests to BuildBuddy.
 The coordinator schedules the `gfx1201` device comparisons and the `gfx1151 --compile-only` check with `tests/csrc/check_rdna_regdirect.py`.
 
+## Standalone RDNA register-direct W4A4
+
+`tessera.rdna_regdirect_a4` prepares `TESSERA_E2M1_K2` from one
+`WindowLutUnit` or an expert-by-projection stack. Each original K=16 group
+has one rate in 1..8. Both projections of a gate/up expert use the same
+schedule. A stable sort moves complete groups. All 16 columns retain their
+original positions within the group.
+
+A 64-row tile holds 32 pairs. At rate R, each column has exactly R dwords
+of MSB-first pair codes. The resident order within a group is
+`[four-column quartet, dword, column in quartet]`. An incoming int16 state
+per column supplies history across tile boundaries. Each wave owns 16 rows.
+Adjacent lanes look up complementary K quartets for the same row pair and
+exchange the results in registers. The even weight row uses the high nibble.
+On the activation side the even K column uses the low nibble.
+`gfx1201` uses the resulting eight FP16 values directly. The `gfx1151`
+compile-only target exchanges the two K halves for its duplicated operand.
+
+Both operands fold E2M1 values and their group-16 UE4M3 scales in FP16.
+Each projection applies its FP32 `weight_global / input_global` ratio after
+K accumulation. Gate/up rounds both projections to BF16 before SwiGLU.
+Down applies the route weight before BF16 rounding. `token_sum_shared`
+rounds the ordered route sum to BF16 before the shared add.
+
+The K loop dispatches once per rate run and has no workgroup barrier.
+LDS holds only the physical code tables. At L=14 the LDS capacity is eight
+single-table or four two-table workgroups per 128 KiB WGP. The scale LUT
+stays in wave registers. A persistent block replaces its LDS contents only
+when the physical table changes. Dense down reuses weights for 16, 32 or
+64 activation rows. Gate/up and routed down use 16 or 32. Routed calls use
+the prefix for their tile height. For M <= 32 with at least 32 groups, dense
+calls can split K into two, four or eight slices to fill the WGP budget.
+The reduction sums FP32 partials in slice order before the epilogue. A change
+in batch size or a switch to routed execution can change FP32 summation order.
+
+For E experts, P projections, G groups, T = ceil(rows/64), and physical table
+axes Et and Pt, `resident_bytes` charges
+`64*T*P*(sum(R[e,g])+E*G) + 4*E*(2*G+1) + 8*(E+1) + Et*Pt*2**L + 20*E*P`.
+The first term covers words, seeds and packed scale indices. The last term
+covers each projection's 16 scale bytes and FP32 global. Pass `tables=` to
+reuse checkpoint-wide table storage and Et=0 to price subsequent stacks.
+`prepared_bytes(*stacks)` counts physical backing allocations across stacks.
+`dump` returns E2M1 nibbles in original column order. The ISA checker and
+standalone HIP driver are in `tests/csrc/check_rdna_regdirect_a4.py` and
+`tests/csrc/test_rdna_regdirect_a4.hip`. Live comparisons target `gfx1201`.
+
 ## Register-direct fragment wire (stage 1; not a serving path)
 
 The CPU fragment repack is available in `tessera.fragment_wire` for the register-direct routed build.

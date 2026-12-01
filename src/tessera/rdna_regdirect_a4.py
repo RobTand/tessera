@@ -1,0 +1,140 @@
+"""Standalone folded-FP16 Wave32 projections for quantized E2M1 activations."""
+from math import inf
+
+from .errors import GrammarError
+from .rdna_fragment_wire_a4 import (
+    _geometry, _integer, _positive_fp32, decode_a4_fragment, prepared_bytes, repack_a4_stack,
+    repack_a4_unit, resident_bytes,
+)
+
+__all__ = ["decode_a4_fragment", "dense", "dense_gate_up", "dump", "prepared_bytes", "repack_a4_stack",
+           "repack_a4_unit", "resident_bytes", "route", "routed_down", "routed_gate_up", "token_sum",
+           "token_sum_shared"]
+
+
+def _extension(x):
+    from .rdna_quant import _extension as load_rdna_extension
+    return load_rdna_extension(x, ("rdna_regdirect_a4.cu", "rdna_regdirect_a4.cuh"), ("-ffp-contract=off",))
+
+
+def _tensor(x, shape, dtype, device, name):
+    if x.shape != shape or x.dtype != dtype or x.device != device or not x.is_contiguous():
+        raise GrammarError(f"{name} needs contiguous {dtype} {shape} on {device}")
+
+
+def _wire(w):
+    import torch
+
+    t = _geometry(w.rows, w.window_bits)
+    if w.seeds.ndim != 5 or w.tables.ndim != 3:
+        raise GrammarError("invalid seed or code table dimensions")
+    e, _, p, g, _ = w.seeds.shape
+    te, nt = w.tables.shape[:2]
+    if min(e, g) <= 0 or p not in (1, 2) or te not in (1, e) or nt not in (1, p):
+        raise GrammarError("invalid expert, group, projection or table dimensions")
+    device = w.words.device
+    for name, shape, dtype in (
+        ("words", (w.words.numel(),), torch.int32), ("seeds", (e, t, p, g, 16), torch.int16),
+        ("kperm", (e, g), torch.int32), ("rate_offsets", (e, g+1), torch.int32),
+        ("expert_offsets", (e+1,), torch.int64), ("tables", (te, nt, 1 << w.window_bits), torch.uint8),
+        ("scale_plane", (e, t, p, g, 32), torch.uint8), ("scale_lut", (e, p, 16), torch.uint8),
+        ("weight_global", (e, p), torch.float32),
+    ):
+        _tensor(getattr(w, name), shape, dtype, device, name)
+    if not (16*t*p*e*g <= w.words.numel() <= 128*t*p*e*g):
+        raise GrammarError("invalid fragment word count")
+    return e, p, g
+
+
+def route(expert_ids, routing_weights, experts):
+    """Build the sorted route index and the prefix for each supported tile height."""
+    from .rdna_regdirect import route as sort_routes
+
+    if _integer(experts, "experts") < 1 or expert_ids.ndim != 2 or expert_ids.size(1) < 1:
+        raise GrammarError("route requires positive experts and [tokens, top_k] expert IDs")
+    if not routing_weights.is_floating_point():
+        raise GrammarError("routing weights must be floating point")
+    return sort_routes(expert_ids, routing_weights, experts)
+
+
+def dump(wire):
+    """Return each E2M1 nibble in original [expert, projection, row, column] order."""
+    import torch
+
+    e, p, g = _wire(wire)
+    out = wire.words.new_empty((e, p, wire.rows, 16*g), dtype=torch.uint8)
+    _extension(wire.words).run(wire.planes(), (), (), out, wire.rows, wire.window_bits, 1, inf, 1., 0)
+    return out
+
+
+def _forward(wire, a_codes, a_scales, projections, routing, input_global, limit):
+    import torch
+    from .native_window_moe import checked_swiglu_limit
+
+    gs = _positive_fp32(input_global, "input_global")
+    limit = checked_swiglu_limit(limit)
+    if limit is not None:
+        limit = _positive_fp32(limit, "swiglu_limit")
+    e, p, g = _wire(wire)
+    if p != projections or (routing is None and e != 1):
+        raise GrammarError("projection or expert count differs from this operation")
+    if a_codes.ndim != 2:
+        raise GrammarError("activations need [rows, K/2] packed E2M1 bytes")
+    rows, device = a_codes.size(0), wire.words.device
+    _tensor(a_codes, (rows, 8*g), torch.uint8, device, "activation codes")
+    if a_scales.dtype == torch.float8_e4m3fn:
+        a_scales = a_scales.view(torch.uint8)
+    _tensor(a_scales, (rows, g), torch.uint8, device, "activation scales")
+    top, routes, bm, args = 1, rows, 0, []
+    if routing is not None:
+        top, routes = routing.top_k, routing.routes
+        if top < 1 or rows != (routing.tokens if p == 2 else routes):
+            raise GrammarError("activation rows differ from route index")
+        bm = 32 if 32 in routing.prefixes else 16
+        args = [routing.offsets, routing.flat_sorted, routing.superblocks(bm)]
+        for a, size in zip(args, (e+1, routes, e+1)):
+            _tensor(a, (size,), torch.int32, device, "route index")
+        if p == 1:
+            _tensor(routing.rw_sorted, (routes,), torch.float32, device, "route weights")
+            args.append(routing.rw_sorted)
+    out = a_codes.new_empty((routes, wire.rows), dtype=torch.bfloat16)
+    _extension(a_codes).run(wire.planes(), (a_codes, a_scales), args, out, wire.rows, wire.window_bits,
+                            top, inf if limit is None else limit, gs, bm)
+    return out
+
+
+def dense(wire, a_codes, a_scales, *, input_global=1.):
+    return _forward(wire, a_codes, a_scales, 1, None, input_global, None)
+
+
+def dense_gate_up(wire, a_codes, a_scales, *, input_global=1., limit=None):
+    return _forward(wire, a_codes, a_scales, 2, None, input_global, limit)
+
+
+def routed_gate_up(wire, a_codes, a_scales, routing, *, input_global=1., limit=None):
+    """Read token-order activations and write SwiGLU in sorted route order."""
+    return _forward(wire, a_codes, a_scales, 2, routing, input_global, limit)
+
+
+def routed_down(wire, a_codes, a_scales, routing, *, input_global=1.):
+    """Read sorted-route activations and scatter weighted outputs to flat route order."""
+    return _forward(wire, a_codes, a_scales, 1, routing, input_global, None)
+
+
+def token_sum(routed, top_k, *, shared=None):
+    import torch
+
+    top_k = _integer(top_k, "top_k")
+    if routed.ndim != 2 or top_k <= 0 or routed.size(0) % top_k:
+        raise GrammarError("routed needs [tokens * top_k, width] and positive top_k")
+    _tensor(routed, routed.shape, torch.bfloat16, routed.device, "routed")
+    shape = (routed.size(0) // top_k, routed.size(1))
+    if shared is not None:
+        _tensor(shared, shape, torch.bfloat16, routed.device, "shared")
+    out = routed.new_empty(shape)
+    _extension(routed).reduce(routed, () if shared is None else (shared,), out, top_k)
+    return out
+
+
+def token_sum_shared(routed, shared, top_k):
+    return token_sum(routed, top_k, shared=shared)
