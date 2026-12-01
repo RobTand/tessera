@@ -786,6 +786,18 @@ filegroup(
 )
 
 ts_py_library(
+    name = "fp4_reeval/bench_multi_term_nvfp4",
+    srcs = [
+        "fp4_reeval/bench_multi_term_nvfp4.py",
+    ],
+    deps = [
+        "//src/tessera:__init___cycle",
+        "//src/tessera:multi_term_nvfp4",
+        ":routed_census",
+    ],
+)
+
+ts_py_library(
     name = "fp8_band",
     srcs = [
         "fp8_band.py",
