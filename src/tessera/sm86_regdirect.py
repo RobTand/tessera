@@ -165,7 +165,7 @@ def _library(token):
     launch = lib.sm86_launch
     launch.argtypes = [ctypes.POINTER(_Params), ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
     launch.restype = ctypes.c_int
-    lib.sm86_capacity.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
+    lib.sm86_capacity.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
     lib.sm86_capacity.restype = ctypes.c_int
     return lib
 
@@ -180,10 +180,10 @@ def _native(device):
 
 
 @lru_cache(None)
-def _capacity(device, mode, rt, fp16):
+def _capacity(device, mode, rt, fp16, routed=False):
     blocks = ctypes.c_int()
     with torch.cuda.device(device):
-        torch.cuda.check_error(_native(device).sm86_capacity(mode, rt, fp16, ctypes.byref(blocks)))
+        torch.cuda.check_error(_native(device).sm86_capacity(mode, rt, fp16, routed, ctypes.byref(blocks)))
     return blocks.value
 
 
@@ -265,7 +265,7 @@ def forward(weight, x, *, a_mode, a_scale=None, routing=None, route_weight=None,
     width = 4 if x_lo is not None else 8 * rt
     count = len(items) if items is not None else (n + width - 1) // width
     sms = torch.cuda.get_device_properties(device).multi_processor_count
-    capacity = _capacity(device, weight.mode, rt, fp16)
+    capacity = _capacity(device, weight.mode, rt, fp16, routing is not None)
     _, splits = geometry(routes=n, experts=e, rows=rows, ks=weight.ks, items=count, splits=splits,
                          sms=sms, blocks_per_sm=capacity)
     partial = arrivals = None

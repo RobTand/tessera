@@ -557,7 +557,11 @@ the total is `4*(256*T+8)*S + 20*E + 2*E*G + 16384*E*P + 4*E*P*N` bytes.
 It uses FP16 Tensor Core MMA with FP16 or E4M3 activations. Each block owns
 128 output rows. Route tiles cover 8, 16 or 32 positions (RT of 1, 2 or 4).
 The launch fills one wave using the SM count, kernel occupancy and actual
-route-item count. Single-part blocks reuse their lookup table across
+route-item count. Prefill widens each E4M3 activation tile once for all
+warps. FP16 uses a shared tile at RT = 2 and vector loads at RT = 4.
+Routed down blocks widen the lookup table into FP16 shared memory.
+The other projections keep byte tables and select the finite fast path
+after checking the bytes. Single-part blocks reuse their lookup table across
 successive tiles of the same expert. The last block for a split tile sums
 FP32 partials in part order. Batch size and device can change the part
 count and the rounding of inexact sums. Callers can specify the part count.
