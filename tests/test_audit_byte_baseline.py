@@ -410,7 +410,7 @@ def test_resident_fragment_matrix_preserves_served_bytes():
     module = _load()
     result = module.fragment_hashes()
     for group in ("gate_up", "down"):
-        for rate in module.SUPPORTED_RATES:
+        for rate in module.FRAGMENT_RATES:
             label = f"fragment-{group}-r{rate}"
             assert result[label + "/decode"] == result[label + "/reference"]
             assert result[label + "/body"] == result[label + "/restored_body"]

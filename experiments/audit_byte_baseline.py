@@ -108,7 +108,7 @@ from tessera.export import (
     encode_linear,
     wire_recipe,
 )
-from tessera.fragment_wire import SUPPORTED_RATES, decode_fragment, history_lanes, repack_fragment
+from tessera.fragment_wire import FRAGMENT_RATES, decode_fragment, history_lanes, repack_fragment
 from tessera.manifest import ScalePlaneKind
 
 ARTIFACT_GLOBS = (
@@ -721,7 +721,7 @@ def fragment_hashes() -> dict:
     from tessera.wire import pack_body
 
     result = {}
-    for rate in SUPPORTED_RATES:
+    for rate in FRAGMENT_RATES:
         recipe = wire_recipe(E4M3_GRID, rate * 256)
         rates, forests = _plan_for(E4M3_GRID, rate * 256, 256, recipe.body, recipe.channel_sigma)
         generator = torch.Generator().manual_seed(rate + 731)

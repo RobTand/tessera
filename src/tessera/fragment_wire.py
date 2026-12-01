@@ -15,9 +15,9 @@ import torch
 from .errors import GrammarError
 from .wire import unpack_body
 
-__all__ = ["SUPPORTED_RATES", "history_lanes", "FragmentWire", "repack_codes", "repack_fragment", "decode_fragment"]
+__all__ = ["FRAGMENT_RATES", "history_lanes", "FragmentWire", "repack_codes", "repack_fragment", "decode_fragment"]
 
-SUPPORTED_RATES = (2, 3, 4, 5)
+FRAGMENT_RATES = (2, 3, 4, 5)
 _TILE_ROWS = 128
 _KSTEP = 32
 _WINDOW = 14
@@ -26,10 +26,11 @@ _WINDOW = 14
 def history_lanes(rate: int) -> int:
     """Return the trailing lanes that supply the first window's incoming bits.
 
-    Four lanes hold two rows. The wire reserves at least eight history lanes.
+    Four lanes hold two rows. R5 needs one such group. The eight-lane minimum
+    gives R5 the same four-row history layout as R3 and R4.
     """
-    if rate not in SUPPORTED_RATES:
-        raise GrammarError(f"unsupported fragment rate {rate}, expected one of {SUPPORTED_RATES}")
+    if rate not in FRAGMENT_RATES:
+        raise GrammarError(f"unsupported fragment rate {rate}, expected one of {FRAGMENT_RATES}")
     return max(8, 4 * ceil((_WINDOW - rate) / (2 * rate)))
 
 
@@ -88,7 +89,8 @@ def _step_rates(rates, cols: int) -> list[int]:
     step_rates = []
     for start in range(0, cols, _KSTEP):
         rate = rates[start]
-        history_lanes(rate)
+        if rate not in FRAGMENT_RATES:
+            raise GrammarError(f"rate {rate} is not in {FRAGMENT_RATES} at k-step {start // _KSTEP}")
         if any(r != rate for r in rates[start:start + _KSTEP]):
             raise GrammarError(f"rate changes inside k-step {start // _KSTEP}")
         step_rates.append(rate)
@@ -205,7 +207,7 @@ def repack_fragment(
 
     ``rows`` is the row count of each projection. Gate and up use two planes,
     in that order, with the same per-column ``rates``. Down uses one plane.
-    Each 32-column group must have one rate from ``SUPPORTED_RATES``.
+    Each 32-column group must have one rate from ``FRAGMENT_RATES``.
     The permutation sorts groups by rate and keeps their order within a rate.
     Down pairs successive sorted groups of the same rate. Each rate must
     therefore have an even group count. Down has cols / 64 unit k-steps.

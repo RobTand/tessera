@@ -7,15 +7,20 @@ from itertools import accumulate
 import pytest
 import torch
 
+from tessera import fragment_wire
 from tessera.decode import replay_window
 from tessera.errors import GrammarError
 from tessera.wire import pack_body
 
 
-def _api():
-    from tessera.fragment_wire import decode_fragment, repack_fragment
+def test_history_lanes_for_fragment_rates():
+    assert [fragment_wire.history_lanes(r) for r in (2, 3, 4, 5)] == [12, 8, 8, 8]
 
-    return repack_fragment, decode_fragment
+
+@pytest.mark.parametrize("rate", [-1, 0, 1, 6])
+def test_history_lanes_refuses_unsupported_rates(rate):
+    with pytest.raises(GrammarError, match=f"unsupported fragment rate {rate},"):
+        fragment_wire.history_lanes(rate)
 
 
 def _case(group, steps, rows=259, seed=71):
@@ -46,12 +51,11 @@ def _reference(bodies, rates, tables, states=None):
 @pytest.mark.parametrize("steps", [(2, 2), (3, 3), (4, 4), (5, 5), (4, 3) * 2, (5, 4) * 2,
                                    (3, 2, 2, 2) * 2, (3, 2) * 2, (3, 2, 3, 3) * 2])
 def test_fragment_bytes_equal_window_replay(group, steps):
-    repack, decode = _api()
     bodies, rates, tables = _case(group, steps)
-    packed = repack(tuple(pack_body(b, rates) for b in bodies), rates,
-                    rows=bodies[0].shape[0], cols=len(rates), projection_group=group,
-                    word_offset=3072)
-    assert torch.equal(decode(packed, tables), _reference(bodies, rates, tables))
+    packed = fragment_wire.repack_fragment(
+        tuple(pack_body(b, rates) for b in bodies), rates, rows=bodies[0].shape[0],
+        cols=len(rates), projection_group=group, word_offset=3072)
+    assert torch.equal(fragment_wire.decode_fragment(packed, tables), _reference(bodies, rates, tables))
     expected_perm = sorted(range(len(steps)), key=steps.__getitem__)
     assert packed.perm.dtype == torch.int16
     assert packed.perm.tolist() == expected_perm
@@ -59,7 +63,7 @@ def test_fragment_bytes_equal_window_replay(group, steps):
     groups = 1 if group == "gate_up" else 2
     slot_rates = sorted(steps)[::groups]
     assert packed.rates.tolist() == slot_rates
-    ends = list(accumulate(((12 if r == 2 else 8) * r for r in slot_rates), initial=3072))
+    ends = list(accumulate((fragment_wire.history_lanes(r) * r for r in slot_rates), initial=3072))
     assert packed.history_offsets.tolist() == ends[:-1]
     assert packed.unit_offsets.shape == (3, len(steps) // groups, 8)
     assert packed.unit_offsets[0, 0, 0] == ends[-1]
@@ -76,13 +80,12 @@ def _field(words, lane, bit, width, stride):
 
 
 @pytest.mark.parametrize("group", ["gate_up", "down"])
-@pytest.mark.parametrize("rate", [2, 3, 4, 5])
+@pytest.mark.parametrize("rate", fragment_wire.FRAGMENT_RATES)
 def test_fragment_pairs_follow_the_mma_lane_map(group, rate):
-    repack, _decode = _api()
     steps = (rate,) if group == "gate_up" else (rate, rate)
     bodies, rates, _tables = _case(group, steps, rows=256)
-    packed = repack(tuple(pack_body(b, rates) for b in bodies), rates,
-                    rows=256, cols=len(rates), projection_group=group)
+    packed = fragment_wire.repack_fragment(
+        tuple(pack_body(b, rates) for b in bodies), rates, rows=256, cols=len(rates), projection_group=group)
     warps = 8
     for tile in range(2):
         for warp in range(warps):
@@ -102,7 +105,6 @@ def test_fragment_pairs_follow_the_mma_lane_map(group, rate):
 @pytest.mark.parametrize("group", ["gate_up", "down"])
 @pytest.mark.parametrize("cut", [0, 1, 129])
 def test_tp_cut_history_preserves_nonzero_parent_state(group, cut):
-    repack, decode = _api()
     bodies, rates, tables = _case(group, (2, 5, 3, 4) * 2, rows=cut + 131)
     initial = torch.randint(1 << 14, (len(bodies), len(rates)), generator=torch.Generator().manual_seed(14))
     initial[:, :14] = 1 << torch.arange(14)
@@ -113,18 +115,18 @@ def test_tp_cut_history_preserves_nonzero_parent_state(group, cut):
             if cut:
                 states[p, columns] = replay_window(body[:cut, columns], 14, rate, initial[p, columns])[-1]
     local = [body[cut:] for body in bodies]
-    packed = repack(tuple(pack_body(b, rates) for b in local), rates,
-                    rows=131, cols=len(rates), projection_group=group,
-                    initial_state=initial, start_state=states)
+    packed = fragment_wire.repack_fragment(
+        tuple(pack_body(b, rates) for b in local), rates, rows=131, cols=len(rates),
+        projection_group=group, initial_state=initial, start_state=states)
     expected = _reference(bodies, rates, tables, initial).reshape(len(bodies), cut + 131, -1)[:, cut:].reshape(-1, len(rates))
-    assert torch.equal(decode(packed, tables), expected)
+    assert torch.equal(fragment_wire.decode_fragment(packed, tables), expected)
     assert not hasattr(packed, "initial_state")
     groups = 1 if group == "gate_up" else 2
     originals = packed.perm.reshape(-1, groups).tolist()
     for s, columns in enumerate(originals):
         rate = rates[columns[0] * 32]
         words = packed.words[int(packed.history_offsets[s]):]
-        lanes = 12 if rate == 2 else 8
+        lanes = fragment_wire.history_lanes(rate)
         for lane in range(lanes):
             g, t = lane >> 2, lane & 3
             for slot in range(2):
@@ -136,17 +138,19 @@ def test_tp_cut_history_preserves_nonzero_parent_state(group, cut):
                     assert pair == (state >> ((lanes // 4 - 1 - g) * 2 * rate)) & ((1 << (2 * rate)) - 1)
 
 
-@pytest.mark.parametrize("bad_rates", [(3, 4) * 32, (6,) * 64, (3,) * 32 + (4,) * 32])
-def test_fragment_refuses_unservable_rate_geometry(bad_rates):
-    repack, _decode = _api()
-    with pytest.raises(GrammarError, match="rate"):
-        repack((pack_body(torch.zeros((128, 64), dtype=torch.int64), bad_rates),),
-               bad_rates, rows=128, cols=64, projection_group="down")
+@pytest.mark.parametrize(("bad_rates", "reason"), [
+    ((3, 4) * 32, "rate changes inside k-step 0"),
+    ((3,) * 32 + (6,) * 32, "rate 6 .* at k-step 1"),
+    ((3,) * 32 + (4,) * 32, "even 32-column group count at each rate"),
+])
+def test_fragment_refuses_unservable_rate_geometry(bad_rates, reason):
+    with pytest.raises(GrammarError, match=reason):
+        fragment_wire.repack_fragment(pack_body(torch.zeros((128, 64), dtype=torch.int64), bad_rates),
+                                      bad_rates, rows=128, cols=64, projection_group="down")
 
 
 @pytest.mark.parametrize("group", ["gate_up", "down"])
 def test_real_glm53_export_matches_window_replay(group):
-    repack, decode = _api()
     import box_artifacts
     from safetensors import safe_open
     from tessera.fused import parse_fused
@@ -179,6 +183,6 @@ def test_real_glm53_export_matches_window_replay(group):
         tables.append(native[codes.long()])
         states.append(torch.zeros(metadata.columns, dtype=torch.int32) if metadata.shard_state is None else metadata.shard_state.int())
     tables, states = torch.stack(tables), torch.stack(states)
-    packed = repack(tuple(planes), rates, rows=259, cols=len(rates),
-                    projection_group=group, initial_state=states)
-    assert torch.equal(decode(packed, tables), _reference(bodies, rates, tables, states))
+    packed = fragment_wire.repack_fragment(tuple(planes), rates, rows=259, cols=len(rates),
+                                           projection_group=group, initial_state=states)
+    assert torch.equal(fragment_wire.decode_fragment(packed, tables), _reference(bodies, rates, tables, states))

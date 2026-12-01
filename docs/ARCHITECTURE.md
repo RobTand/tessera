@@ -598,14 +598,17 @@ Gate/up uses one int16 permutation entry per slot; down uses two entries at s*2+
 The permutation restores the original column order.
 
 Each k-step has one compact history unit before tile zero.
-R2 stores six incoming rows in lanes 20 through 31. R3 through R5 store four rows in lanes 24 through 31. The lane count gives the word stride.
+R2 stores six incoming rows in the last 12 lanes (20 through 31).
+R3 through R5 store four incoming rows in the last eight lanes (24 through 31).
+The lane count gives the word stride.
 An explicit TP-cut state takes precedence over the initial state.
 All unit and history offsets include the expert's absolute word base.
 
 The final tile contains zero codes outside the declared rows.
 The reference decode returns native E4M3 bytes, with gate rows before up rows.
 It does not apply row scales.
-The byte audit covers encoded R3 and R4 BODY bits, fragment words, history size, and decoded bytes.
+The byte audit covers encoded BODY bits, fragment words, history size, and decoded bytes for every rate in `FRAGMENT_RATES` (R2 through R5).
+The stage-1 `regdirect_routed` build accepts `STAGE1_RATES = (3, 4)` and refuses R2 and R5 before kernel launch.
 This module does not change the encoder, disk format, or selected serving path.
 
 Re-stamped 2026-10-07 for the producer correction in issue #1018.
