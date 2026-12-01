@@ -16094,6 +16094,7 @@ ts_py_library(
     deps = [
         "//experiments:bench_rdna_suite",
         "//src/tessera:__init___cycle",
+        "//src/tessera:bf16_route_cycle",
         ":csrc/check_rdna_wmma_arith",
     ],
 )

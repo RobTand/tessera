@@ -62,6 +62,15 @@ def power_window(call, sync, watts, seconds, clock=time.monotonic):
     return dict(seconds=last-start, calls=calls, samples=samples, joules=joules, mean_watts=joules/(last-start))
 
 
+def a4_unit(torch, rep, index, rng):
+    from tessera.compact_prep import WindowLutUnit
+
+    n, k = 2 * rep.rows, rep.cols
+    scales = torch.randint(256, (k//16, n//2), dtype=torch.uint8, generator=rng)
+    return WindowLutUnit(rep, index, scales, torch.arange(0x30, 0x40, dtype=torch.uint8),
+                         1., WINDOW_BITS, n, k, 2, 16, torch.zeros(k, dtype=torch.int32), 0)
+
+
 def workload(torch, name, m, k, n):
     from tessera import rdna_quant as quant
 
@@ -102,11 +111,7 @@ def workload(torch, name, m, k, n):
 
         rep = repack_window_body(codes, rates)
         if pair:
-            from tessera.compact_prep import WindowLutUnit
-
-            unit = WindowLutUnit(rep, index, torch.randint(256, (k//16, n//2), dtype=torch.uint8, generator=rng),
-                                 torch.arange(0x30, 0x40, dtype=torch.uint8), 1., WINDOW_BITS, n, k, 2, 16,
-                                 torch.zeros(k, dtype=torch.int32), 0)
+            unit = a4_unit(torch, rep, index, rng)
             wire = module.repack_a4_unit(unit, device="cuda")
             fn = partial(module.dense, wire, *inputs)
         elif name == "rdna_window":

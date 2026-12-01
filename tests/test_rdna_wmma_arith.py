@@ -217,6 +217,20 @@ def test_binary_cases_and_scores_against_cpu_model():
         summarize(kind, rows, raw[:-1], arch="gfx1201")
 
 
+def test_a4_benchmark_uses_the_packed_scale_plane():
+    torch = pytest.importorskip("torch")
+    from experiments.bench_rdna_suite import a4_unit
+    from tessera.kernel_window_gemv import repack_window_body
+    from tessera.lane_planes import pack_scale_nibbles
+
+    n, k = 12, 48
+    rep = repack_window_body(torch.zeros((n//2, k), dtype=torch.uint8), (4,) * k)
+    unit = a4_unit(torch, rep, torch.zeros(4096, dtype=torch.uint8), torch.Generator().manual_seed(7))
+    stored = pack_scale_nibbles(torch.zeros((n, k//16), dtype=torch.uint8), n, k)
+    assert unit.scale_plane.shape == stored.shape
+    assert unit.scale_plane.dtype == stored.dtype
+
+
 def test_benchmark_integrates_completed_work_and_enforces_peak():
     from experiments.bench_rdna_suite import memory, power_window
     from types import SimpleNamespace
