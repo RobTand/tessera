@@ -553,6 +553,9 @@ Fields use low bits first. Word q is at `32q + lane`.
 Each wave starts from 16 uint16 column states. Four waves cost 128 seed bytes per tile, group and projection, including tail tiles.
 
 `tessera.rdna_regdirect.resident_bytes` prices words, seeds, permutations, rate prefixes, expert offsets, composed tables and FP32 row scales.
+For E experts, P projections, G groups, N rows and T = ceil(N/64), the total in bytes is
+`128*T*P*(sum(R[e,g]) + E*G) + 4*E*(2*G+1) + 8*(E+1) + Et*Pt*2**L + 4*E*P*N`.
+Sum rates across all experts and groups. Et and Pt count the physical table axes.
 Table axes of length one share storage across experts or projections. The caller can reuse one table tensor across layers.
 The kernel gathers table bytes into WMMA registers. Gfx1201 consumes E4M3FN directly.
 Gfx1151 widens each K half to FP16 and exchanges it with the opposite half-wave.

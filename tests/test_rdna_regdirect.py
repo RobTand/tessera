@@ -108,11 +108,15 @@ def test_repack_refusals(change, error):
 
 
 def test_lds_budget():
-    from tessera.rdna_regdirect import lds_bytes
+    from tessera.rdna_regdirect import lds_bytes, resident_bytes
 
     for window in range(10, 15):
         for tables in (1, 2):
             assert lds_bytes(window, tables) == 16 * 16 + tables * 2 ** window
+    with pytest.raises(GrammarError, match="integer"):
+        resident_bytes(1.5, (4,) * 16, projection_group="down", window_bits=12)
+    with pytest.raises(GrammarError, match="tables"):
+        lds_bytes(14, 1.0)
 
 
 def test_build_refusals(monkeypatch):
@@ -172,18 +176,20 @@ def test_wheel_entry_points_on_rdna():
     sa = 0.15 + torch.arange(m) * 0.02
     ids = torch.tensor([[2, 0] if i % 3 else [0, 0] for i in range(m)])
     weight = (torch.arange(m * top).reshape(m, top) + 1) / 37
-    index = rd.route(ids.cuda(), weight.cuda(), 3)
+    index = rd.route(ids.cuda(), weight.cuda(), 4)
     order = torch.argsort(ids.flatten(), stable=True)
-    tab = torch.tensor([0.25, -0.5, 1., -1.5, 2.]).repeat(820)[:4096].to(torch.float8_e4m3fn).view(torch.uint8)
+    palette = torch.tensor([0.25, -0.5, 1., -1.5, 2.]).to(torch.float8_e4m3fn).view(torch.uint8)
     for p, group in [(1, "down"), (2, "gate_up")]:
-        cases = [sample(r, p, rows, 12) for r in [(1, 4), (8, 2), (6, 3)]]
+        window = 12 if p == 1 else 14
+        tab = palette.repeat((2**window + 4) // 5)[:2**window]
+        cases = [sample(r, p, rows, window) for r in [(1, 4), (8, 2), (6, 3), (5, 7)]]
         bodies, starts, _, rates = zip(*cases)
-        fw = repack_codes(torch.stack(bodies), rates, projection_group=group, window_bits=12, start_state=torch.stack(starts))
+        fw = repack_codes(torch.stack(bodies), rates, projection_group=group, window_bits=window, start_state=torch.stack(starts))
         gpu, t = fw.to("cuda"), tab.cuda()
         decoded = decode_rdna_fragment(fw, tab)
-        assert torch.equal(rd.dump(gpu, t.expand(3, p, -1)).cpu(), decoded)
+        assert torch.equal(rd.dump(gpu, t.expand(4, p, -1)).cpu(), decoded)
         w = decoded.view(torch.float8_e4m3fn).float()
-        sw = (0.7 + torch.arange(3 * p * rows).reshape(3, p, rows) * 0.017)
+        sw = 0.7 + torch.arange(4 * p * rows).reshape(4, p, rows) * 0.017
         y = rd.forward(gpu, t, sw.cuda(), a.cuda(), sa.cuda(), routing=index, a_row_mode=0, limit=1.73)
         want = torch.empty((m * top, rows), dtype=torch.bfloat16)
         for pos, flat in enumerate(order):
@@ -197,12 +203,13 @@ def test_wheel_entry_points_on_rdna():
                 want[pos] = (gate / (1 + (-gate).exp())) * up.clamp(-1.73, 1.73)
         assert torch.equal(y.cpu(), want)
         assert rd.forward(gpu, t, sw.cuda(), a.cuda()[:0], sa.cuda()[:0],
-                          routing=rd.route(ids.cuda()[:0], weight.cuda()[:0], 3), a_row_mode=0).shape == (0, rows)
+                          routing=rd.route(ids.cuda()[:0], weight.cuda()[:0], 4), a_row_mode=0).shape == (0, rows)
         if p == 1:
             total = want.reshape(m, top, rows).float().sum(1).bfloat16()
             assert torch.equal(rd.token_sum(y, top).cpu(), total)
             shared = torch.linspace(-2, 2, m * rows).reshape(m, rows).bfloat16()
             assert torch.equal(rd.token_sum_shared(y, shared.cuda(), top).cpu(), total + shared)
+    tab = tab[:4096]
     dense, state, _, rates = sample((3, 4), 1, rows, 12)
     one = repack_codes(dense, rates, projection_group="down", window_bits=12, start_state=state)
     scale = torch.ones(1, 1, rows, device="cuda")

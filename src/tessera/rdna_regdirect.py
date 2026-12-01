@@ -2,6 +2,7 @@
 from functools import cache
 from hashlib import sha256
 from math import inf, isfinite
+from operator import index
 from pathlib import Path
 
 import torch
@@ -13,8 +14,16 @@ from .rdna_fragment_wire import _group_rates, _projection_count, _window, table_
 from .serving.backend import ensure_toolchain_on_path, offload_flags, pin_build_arch, probed_platform_token
 
 
+def _count(value, field):
+    try:
+        return index(value)
+    except TypeError:
+        raise GrammarError(f"RDNA {field} must be an integer") from None
+
+
 def lds_bytes(window_bits, tables_per_expert):
     """Per workgroup, in bytes. The activation panel holds 16 rows of 16 E4M3FN bytes."""
+    tables_per_expert = _count(tables_per_expert, "tables_per_expert")
     if tables_per_expert not in (1, 2):
         raise GrammarError("RDNA LDS needs one or two tables per expert")
     return 256 + tables_per_expert * _window(window_bits)
@@ -30,10 +39,11 @@ def resident_bytes(rows, rates, *, projection_group, window_bits, experts=None, 
     the corresponding table axis. Activations, route indices and outputs belong to the request.
     """
     groups = _group_rates(rates)
-    e = len(groups) if experts is None else experts
+    rows = _count(rows, "rows")
+    e = len(groups) if experts is None else _count(experts, "experts")
     p = _projection_count(projection_group)
-    te = e if table_experts is None else table_experts
-    nt = p if tables_per_expert is None else tables_per_expert
+    te = e if table_experts is None else _count(table_experts, "table_experts")
+    nt = p if tables_per_expert is None else _count(tables_per_expert, "tables_per_expert")
     if rows <= 0 or e <= 0 or len(groups) not in (1, e) or te not in (1, e) or nt not in (1, p):
         raise GrammarError("invalid RDNA rows, expert schedules or physical table counts")
     g, tiles = groups.shape[1], (rows + 63) // 64
@@ -107,10 +117,10 @@ def forward(wire, tables, w_scale, x, a_scale, *, routing=None, a_row_mode=None,
     if x.ndim != 2 or x.dtype not in (torch.uint8, torch.float8_e4m3fn):
         raise GrammarError("RDNA W4A8 requires E4M3FN [rows, K] activations or their uint8 bytes")
     if routing is None:
-        routes, top, index = x.shape[0], 1, []
+        routes, top, route_index = x.shape[0], 1, []
     else:
         routes, top = routing.routes, routing.top_k
-        index = [routing.offsets, routing.flat_sorted, routing.superblocks(16)]
+        route_index = [routing.offsets, routing.flat_sorted, routing.superblocks(16)]
     if a_row_mode is None:
         a_row_mode = int(routing is not None and p == 1)
     if mul_weight is None:
@@ -118,9 +128,9 @@ def forward(wire, tables, w_scale, x, a_scale, *, routing=None, a_row_mode=None,
     if mul_weight:
         if routing is None or p != 1:
             raise GrammarError("route weights require routed down")
-        index.append(routing.rw_sorted)
+        route_index.append(routing.rw_sorted)
     out = torch.empty((routes, wire.rows), device=x.device, dtype=torch.bfloat16)
-    ext.run(_weights(wire, tables), (x.view(torch.uint8), a_scale, w_scale), index, out,
+    ext.run(_weights(wire, tables), (x.view(torch.uint8), a_scale, w_scale), route_index, out,
             wire.rows, wire.window_bits, top, a_row_mode, limit if isfinite(limit) else inf)
     return out
 
