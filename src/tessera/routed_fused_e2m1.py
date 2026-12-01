@@ -60,6 +60,7 @@ from .routed_fused import (
     _sm_count,
     build_library,
     pair_tile_words,
+    perm_reason,
     run_pair,
     slot_words_for_pair,
     words_by_expert,
@@ -308,13 +309,21 @@ def projection_tables(bundle) -> "tuple[torch.Tensor, torch.Tensor, int, int]":
             pair_tile_words(pair), slot_words_for_pair(pair))
 
 
+def _positive_scale(scale: torch.Tensor, what: str) -> torch.Tensor:
+    if not bool((torch.isfinite(scale) & (scale > 0)).all()):
+        raise GrammarError(f"{what} must have finite positive FP32 values")
+    return scale
+
+
 def _static_global(value, device: torch.device, what: str) -> torch.Tensor:
-    g = torch.as_tensor(value, dtype=torch.float32).to(device).reshape(-1)
+    g = torch.as_tensor(value, dtype=torch.float32, device=device).detach().clone()
     if g.numel() != 1:
         raise GrammarError(f"{what} is one static scalar per GEMM input; got {g.numel()} values")
-    if not bool(torch.isfinite(g).all()) or not bool((g > 0).all()):
-        raise GrammarError(f"{what} must be a finite positive scalar")
-    return g.reshape(())
+    return _positive_scale(g.reshape(()), what)
+
+
+def _ratio(weight: torch.Tensor, activation: torch.Tensor, part: str) -> torch.Tensor:
+    return _positive_scale((weight.detach() / activation).contiguous(), f"{part} ratio")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -381,9 +390,9 @@ class FusedRoutedE2M1MoE:
                    tile_words_gate_up=tw_gate, tile_words_down=tw_down,
                    slot_words_gate_up=max(sw_gate, sw_up), slot_words_down=sw_down,
                    gs13=g13, gs2=g2,
-                   ratio_gate=(gate.global_all / g13).contiguous(),
-                   ratio_up=(up.global_all / g13).contiguous(),
-                   ratio_down=(down.global_all / g2).contiguous(),
+                   ratio_gate=_ratio(gate.global_all, g13, "gate"),
+                   ratio_up=_ratio(up.global_all, g13, "up"),
+                   ratio_down=_ratio(down.global_all, g2, "down"),
                    counters=torch.zeros(2, dtype=torch.int32, device=device),
                    activation=activation)
 
@@ -458,8 +467,7 @@ class FusedRoutedE2M1MoE:
             d0, d1 = self.desc_gate, self.desc_up
             q0, q1 = self.ratio_gate, self.ratio_up
             tile_words, slot_words = self.tile_words_gate_up, self.slot_words_gate_up
-        slot = self.counters[counter:counter + 1]
-        slot.zero_()   # in-stream: a captured forward replays with a fresh work list
+        slot = torch.zeros_like(self.counters[counter:counter + 1])
         index = self.device.index if self.device.index is not None else torch.cuda.current_device()
         lib.routed_fused_forward_fp4(
             int(mode), xq, sfa, w0, w1, b0.codes_all, b1.codes_all,
@@ -602,7 +610,9 @@ def dense_role_reason(unit) -> "str | None":
     pair, why = run_pair(unit.rep.runs, unit.cols)
     if pair is None:
         return why
-    return None
+    if unit.rep.perm.numel() != unit.cols:
+        return f"perm must have {unit.cols} columns"
+    return perm_reason(unit.rep.perm, int(pair[2]), unit.cols)
 
 
 def prepare_dense_role(unit, gs) -> DenseE2M1Role:
@@ -628,7 +638,7 @@ def prepare_dense_role(unit, gs) -> DenseE2M1Role:
         plane=unit.scale_plane.reshape(1, -1).contiguous(),
         lut=unit.scale_lut.reshape(1, 16).contiguous(),
         gs=g,
-        ratio=(torch.tensor([unit.global_scale], dtype=torch.float32, device=device) / g).contiguous(),
+        ratio=_ratio(g.new_tensor([unit.global_scale]), g, "dense"),
         runs=pair.reshape(1, 8).to(device=device, dtype=torch.int32).contiguous(),
         desc=chunk_desc(unit.rep.perm.reshape(1, -1), int(pair[2]), cols).to(device),
         tile_words=pair_tile_words(pair), slot_words=slot_words_for_pair(pair))
@@ -641,6 +651,18 @@ def _checked_dense_split(role: DenseE2M1Role, k_split: int) -> int:
         raise GrammarError(f"k_split {k_split} is outside [1, {maximum}] at "
                            f"{role.cols} columns: every split item keeps two K chunks")
     return split
+
+
+def _dense_output(role, m, device, split, out):
+    if out is None:
+        return torch.empty((m, role.rows), dtype=torch.bfloat16, device=device)
+    if (out.dtype != torch.bfloat16 or tuple(out.shape) != (m, role.rows)
+            or out.device != device or out.stride(1) != 1 or out.stride(0) < role.rows
+            or out.stride(0) % (4 if split > 1 else 2)):
+        raise GrammarError(
+            f"out must be bf16 [{m}, {role.rows}] on {device} with unit column stride "
+            "and an even row stride (multiple of 4 for split-K)")
+    return out
 
 
 def dense_forward_quantized(role: DenseE2M1Role, packed: torch.Tensor, scales: torch.Tensor,
@@ -664,14 +686,7 @@ def dense_forward_quantized(role: DenseE2M1Role, packed: torch.Tensor, scales: t
     if device != role.gs.device or scales.device != device:
         raise GrammarError("packed activations, scales and the dense role must share one device")
     split = _checked_dense_split(role, k_split)
-    if out is None:
-        out = torch.empty((m, role.rows), dtype=torch.bfloat16, device=device)
-    elif (out.dtype != torch.bfloat16 or tuple(out.shape) != (m, role.rows)
-          or out.device != device or out.stride(1) != 1 or out.stride(0) < role.rows
-          or out.stride(0) % 2 or (split > 1 and out.stride(0) % 4)):
-        raise GrammarError(
-            f"out must be bf16 [{m}, {role.rows}] on {device} with unit column stride "
-            "and an even row stride (multiple of 4 for split-K)")
+    out = _dense_output(role, m, device, split, out)
     if m == 0:
         return out
     if device.type != "cuda":
@@ -693,10 +708,10 @@ def dense_forward(role: DenseE2M1Role, x: torch.Tensor, *, k_split: int = 1,
 
     if x.dtype != torch.bfloat16 or x.dim() != 2 or int(x.shape[1]) != role.cols:
         raise GrammarError(f"x must be bf16 [M, {role.cols}], got {x.dtype} {tuple(x.shape)}")
+    if x.device != role.gs.device:
+        raise GrammarError("x and the dense role must share one device")
     split = _checked_dense_split(role, k_split)
     if int(x.shape[0]) == 0:
-        if out is None:
-            return torch.empty((0, role.rows), dtype=torch.bfloat16, device=x.device)
-        return out
+        return _dense_output(role, 0, x.device, split, out)
     codes, scales = a4_quantize_activation(x.contiguous(), role.gs)
     return dense_forward_quantized(role, codes, scales, k_split=split, out=out)

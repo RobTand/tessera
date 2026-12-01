@@ -6229,14 +6229,15 @@ The required library is `tessera_routed_fused_e2m1`, built from
 `serving/csrc/routed_fused_window.cu` for sm_121a. It uses the block-scaled
 FP4 instruction `mma.sync.kind::mxf4nvf4.block_scale.scale_vec::4X`
 with E2M1 operands, UE4M3 group scales, and FP32 accumulation.
-Each projection's FP32 epilogue ratio is weight global / activation global.
+Preparation copies the activation global and checks that each FP32 weight global / activation global ratio is finite and positive.
+Each routed E2M1 launch creates its own zero counter on the caller's stream. The adapter retains its priced two-element counter table.
 The BF16, E4M3 and E2M1 SwiGLU clamps preserve NaN in either projection.
 The decoder reads the packed WINDOW words directly; no whole-weight stock
 tile or generic FP8/BF16 substitute exists on this route.
 
 Dense intake prepares `DenseE2M1Role` objects. The forward quantizes the
 activation once, then calls `dense_forward_quantized` for each role.
-Each role writes into its own output view and retains its own LUT/global.
+Dense preparation checks the column order within each rate run. Each role writes into its own output view, including empty batches.
 The shared `scheme.e2m1_shape_reason` rule checks whole and rank-local
 geometry before costly preparation. K is a multiple of 64 and at least
 256. Dense rows are a positive multiple of 32. Routed gate/up rows are a
