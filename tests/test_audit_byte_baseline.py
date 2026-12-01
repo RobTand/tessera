@@ -16,6 +16,7 @@ import pytest
 
 import tessera.export as export_module
 import tessera.scale_channel
+from tessera import encoder_identity
 from tessera.alphabet import SERIALISABLE_GRIDS
 from tessera.export import DEFAULT_LDLQ_SIGMA, encode_linear, wire_recipe
 from tessera.manifest import ScalePlaneKind
@@ -418,48 +419,46 @@ def test_resident_fragment_matrix_preserves_served_bytes():
             assert result[label + "/rdna_restored_body"] == result[label + "/body"]
 
 
-def test_the_batch_matrix_joins_the_exporter_shape(monkeypatch):
-    """The joined fresh encode (``--encode-batch``) is a condition neither
-    other encode matrix reaches: ``encode_linears_planes`` at B>1 with the
-    exporter's ``per_unit`` mappings.  Every batch case must arrive as ONE
-    joined call of more than one weight, and its row must hash exactly the
-    blobs that call returned -- otherwise the row hashes something else and
-    reads like proof of a path it never ran.
-    """
-    import hashlib as _hashlib
+def test_the_batch_matrix_joins_the_exporter_shape():
+    """Each batch row hashes the ordered blobs from one joined exporter call."""
+    from collections.abc import Mapping, Sequence
+    from hashlib import sha256
 
     module = _load()
-    observed = []
-
-    # Build the per-process encoder identity first, so the spy counts only batch calls.
-    export_module.stamped_fixture_id()
     real = export_module.encode_linears_planes
+    calls, returned = [], []
 
     def spy(weights, **kwargs):
+        if encoder_identity.building():
+            return real(weights, **kwargs)
+        size = len(weights)
+        per_unit = kwargs.get("per_unit")
+        mapped = (isinstance(per_unit, Sequence) and len(per_unit) == size
+                  and all(isinstance(item, Mapping) for item in per_unit))
+        calls.append((kwargs.get("grid"), kwargs.get("q256"), size, mapped))
         encoded = real(weights, **kwargs)
-        observed.append((len(weights), "per_unit" in kwargs,
-                         b"".join(unit.blob for unit, _u, _f in encoded)))
+        returned.append(sha256(b"".join(unit.blob for unit, _, _ in encoded)).hexdigest())
         return encoded
 
-    monkeypatch.setattr(export_module, "encode_linears_planes", spy)
-    digests = module.batch_hashes()
-    assert digests, "the batch matrix is empty, so the joined call is unreached"
-    assert len(observed) == len(digests), (
-        f"{len(digests)} batch rows but {len(observed)} joined calls: a row "
-        "hashed something other than one encode_linears_planes call")
-    for (label, digest), (size, per_unit, blobs) in zip(digests.items(), observed):
-        assert not digest.startswith("REFUSED"), f"{label}: {digest}"
-        assert size > 1 and per_unit, (
-            f"{label} reached the joined entry as {size} weight(s), "
-            f"per_unit={per_unit}: the exporter's shape is B>1 with per_unit")
-        assert digest == _hashlib.sha256(blobs).hexdigest(), (
-            f"{label}'s row is not the digest of the blobs the joined call returned")
+    # The first batch must build its own fixture ID, even after another test warmed it.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(encoder_identity, "_MEMO", [])
+        patch.setattr(export_module, "encode_linears_planes", spy)
+        digests = module.batch_hashes()
+    cases = module._batch_cases()
+    assert digests and list(digests) == [label for label, _, _ in cases]
+    assert len(calls) == len(digests), f"{len(digests)} batch rows but {len(calls)} joined calls"
+    for (label, grid, q256), (actual_grid, actual_q256, size, mapped) in zip(cases, calls, strict=True):
+        assert not digests[label].startswith("REFUSED"), f"{label}: {digests[label]}"
+        assert (actual_grid, actual_q256) == (grid, q256), label
+        assert size > 1 and mapped, f"{label} needs a mapping per weight in a joined batch"
+    assert list(digests.values()) == returned, "batch rows must hash the returned blobs in order"
 
 
 @pytest.fixture(scope="module")
 def roundtrip_source():
     import torch
-    from test_export_moe_write import HIDDEN, MOE_INTER, STACK
+    from test_export_moe_write import HIDDEN, MOE_INTER, STACK, _cpu_trellis_memo
 
     # The TP2 cut needs two superblocks in the down projection.
     projections = ("gate_proj", "up_proj", "down_proj")
@@ -467,19 +466,7 @@ def roundtrip_source():
     tensors = {f"{STACK}.{e}.{p}.weight": torch.randn(
         (HIDDEN, MOE_INTER) if p == "down_proj" else (MOE_INTER, HIDDEN), generator=generator) * 0.02
         for e in range(2) for p in projections}
-    solve = tessera.encode._viterbi_window_cpu
-    solutions = {}
-
-    def solve_once(tuples, weights, table, window_bits, rate, cols, chunk):
-        inputs = tuple(None if t is None else (t.shape, t.stride(), t.numpy().tobytes())
-                       for t in (tuples, weights, table))
-        key = (inputs, window_bits, rate, cols, chunk)
-        if key not in solutions:
-            solutions[key] = solve(tuples, weights, table, window_bits, rate, cols, chunk)
-        states, sse = solutions[key]
-        return states.clone(), sse
-
-    return tensors, {f"{STACK}.0.{p}": 1088 for p in projections}, solve_once
+    return tensors, {f"{STACK}.0.{p}": 1088 for p in projections}, _cpu_trellis_memo()[2]
 
 
 # Routed storage ordering is a byte-proof matrix condition, not another encoder.

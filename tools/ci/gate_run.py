@@ -204,7 +204,8 @@ def run_plan(plan: dict, *, root: Path, output: Path, junit: Path,
             environment['TESSERA_PRISMAQUANT_DIR'] = str(Path(prismaquant.origin).resolve().parent.parent)
         junit.parent.mkdir(parents=True, exist_ok=True)
         profile = ['-X', 'importtime'] if os.environ.get('GATE_PROFILE_STARTUP') == '1' else []
-        command = [sys.executable, *profile, '-m', 'pytest', '-n', str(workers), '--dist=loadgroup', '--no-loadscope-reorder',
+        command = [sys.executable, *profile, '-m', 'pytest', '-p', 'pytest_timeout', '-p', 'xdist.plugin',
+                   '-n', str(workers), '--dist=loadgroup', '--no-loadscope-reorder',
                    '-q', '-ra', '--durations=30', f'--timeout={PYTEST_TIMEOUT_SECONDS}', '-p', 'gate_collect', '--surface-json=' + str(output.with_name('surface.json')), '--rootdir=' + str(root), '--junitxml=' + str(junit), '-o', 'junit_family=xunit1',
                    str(root)]
         if lane == 'bytes':
@@ -218,6 +219,7 @@ def run_plan(plan: dict, *, root: Path, output: Path, junit: Path,
                 raise RuntimeError('boundary proof ended without a verdict')
             record['boundary']['status'] = 'pass'
         print('GATE_PYTEST_START', flush=True)
+        environment['PYTEST_DISABLE_PLUGIN_AUTOLOAD'] = '1'
         result = execute(command, cwd=root, env=environment, check=False)
         print('GATE_PYTEST_END', flush=True)
         record['pytest_exit_code'] = result.returncode

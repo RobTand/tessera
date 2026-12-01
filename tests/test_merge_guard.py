@@ -173,6 +173,12 @@ def bare_config(tmp_path_factory):
     return _export(tmp_path_factory.mktemp("bare"), extra=None)
 
 
+@pytest.fixture(scope="module")
+def driven_config(tmp_path_factory):
+    """What a driver export writes: exporter fields plus driver ``extra_config``."""
+    return _export(tmp_path_factory.mktemp("driven"))
+
+
 def test_two_bare_export_parts_are_a_legal_merge(bare_config):
     """The defect: the guard required three fields no exporter writes.
 
@@ -218,17 +224,16 @@ def test_the_guarded_set_is_exactly_the_encoding_half_of_the_config(bare_config)
     assert set(merge.shared_fields()) | set(merge.SHARED_WHEN_WRITTEN) == encoding
 
 
-def test_a_driver_field_only_one_part_carries_is_refused(bare_config, tmp_path):
+def test_a_driver_field_only_one_part_carries_is_refused(bare_config, driven_config):
     """Two drivers, two artifacts -- found by subtraction, named by nobody."""
-    driven = _export(tmp_path / "driven")
+    driven = copy.deepcopy(driven_config)
     with pytest.raises(SystemExit, match="different drivers"):
         merge.check_configs([("partA", driven), ("partB", copy.deepcopy(bare_config))])
 
 
-def test_parts_that_disagree_on_a_driver_field_are_refused(tmp_path):
+def test_parts_that_disagree_on_a_driver_field_are_refused(driven_config):
     """A driver field every part carries is compared like any other."""
-    a = _export(tmp_path / "a")
-    b = _export(tmp_path / "b")
+    a, b = copy.deepcopy(driven_config), copy.deepcopy(driven_config)
     b["source_model"] = "/models/somewhere-else"
     with pytest.raises(SystemExit, match="source_model"):
         merge.check_configs([("partA", a), ("partB", b)])
