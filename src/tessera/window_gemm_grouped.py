@@ -464,6 +464,8 @@ def prepare_grouped_window_gemm_from_soa(
                            ("has_init", has_init, (experts,))):
         if tuple(t.shape) != shape:
             raise GrammarError(f"{name} must be [{shape[0]}], got {tuple(t.shape)}")
+    if word_off.dtype not in (torch.int32, torch.int64):
+        raise GrammarError(f"word_off must hold int32 or int64 word offsets, got {word_off.dtype}")
     if words_all.dim() == 1:
         # A mixed per-unit stack (#967): one flat int32 word stream and one
         # flat run table, each expert's slice the exact place its loader
@@ -488,7 +490,7 @@ def prepare_grouped_window_gemm_from_soa(
             raise GrammarError("run_off must give every expert a positive, ordered run range")
     else:
         word_width = int(words_all.shape[1])
-        expected_off = torch.arange(experts, device=word_off.device, dtype=word_off.dtype) * word_width
+        expected_off = torch.arange(experts, device=word_off.device, dtype=torch.int64) * word_width
         if not bool((word_off == expected_off).all()):
             raise GrammarError("word_off must be the uniform per-expert word stride")
     shapes = [("perm_all", perm_all, (experts, cols)), ("init_all", init_all, (experts, cols))]
@@ -585,8 +587,10 @@ def prepare_grouped_window_gemm(
     device = first.device
     run_lengths = torch.tensor([p.runs.numel() // 4 for p in prepared], dtype=torch.int32)
     run_off = torch.cat([torch.zeros(1, dtype=torch.int32), torch.cumsum(run_lengths, 0)])
-    word_sizes = torch.tensor([p.words.numel() for p in prepared], dtype=torch.int32)
-    word_off = torch.cat([torch.zeros(1, dtype=torch.int32), torch.cumsum(word_sizes, 0)[:-1]])
+    word_sizes = [p.total_words for p in prepared]
+    if max(word_sizes) > torch.iinfo(torch.int32).max:
+        raise GrammarError("total_words exceeds the int32 word count for one expert")
+    word_off = torch.tensor([0, *word_sizes[:-1]], dtype=torch.int64).cumsum(0)
     return PreparedGroupedWindowGemm(
         words_all=torch.cat([p.words for p in prepared]).contiguous(),
         table_all=torch.stack([p.table for p in prepared]).contiguous(),
@@ -599,7 +603,7 @@ def prepare_grouped_window_gemm(
                               dtype=torch.int32, device=device),
         word_off=word_off.to(device),
         tile_words=torch.tensor([p.tile_words for p in prepared], dtype=torch.int32, device=device),
-        total_words=torch.tensor([p.total_words for p in prepared], dtype=torch.int32, device=device),
+        total_words=torch.tensor(word_sizes, dtype=torch.int32, device=device),
         run_off=run_off.to(device),
         perm_all=torch.stack([p.perm for p in prepared]).contiguous(),
         rows=first.rows,
