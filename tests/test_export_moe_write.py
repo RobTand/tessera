@@ -20,9 +20,9 @@ silent:
   as before, so every checkpoint written before this is byte-identical under
   the same command line.  That control is a test here, not an assurance.
 
-The refusals are all PLAN-TIME.  A routed stack on GLM-5.3-Flash is 864 units
-and roughly 75 minutes of GPU per layer; a refusal that arrives after the
-encode is not a refusal, it is a bill.
+Plan-time refusals run before encoding; a routed stack on GLM-5.3-Flash is
+864 units and ~75 min of GPU per layer, so post-encode refusal is a bill
+(per-key NVFP4 routed ``input_global_scale`` still checks per unit; #1829).
 """
 from __future__ import annotations
 
