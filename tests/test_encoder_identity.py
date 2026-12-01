@@ -244,11 +244,14 @@ def test_a_compatibility_witness_contributes_exactly_when_its_bytes_moved(
         assert (contribution == b"") is neutral, case.label
         if not neutral:
             assert contribution.endswith(encoded), case.label
-        assert not neutral, (
-            f"{case.label} encodes to its minor 0-6 compatibility baseline "
-            f"{computed} on the minor-7 wire: the baseline was advanced, or "
-            "the layout stopped moving the terminal record"
-        )
+        # The layout change (#144) and the refit fix (#360) moved these witnesses.
+        if case.label in {
+            "e4m3-1024/window-channel-unraised-boundary",
+            "e4m3-1024/window-channel-refit-cancellation",
+            "e2m1-768/s6b", "e2m1-768/diagonals", "e2m1-256/completion",
+            "e2m1-768/release", "e2m1-768/shard",
+        }:
+            assert not neutral, f"{case.label} matches its superseded baseline {computed}"
 
     payload = b"".join(contribution for _, contribution in contributions)
     assert identity == hashlib.sha256(ei._DOMAIN + payload).digest()

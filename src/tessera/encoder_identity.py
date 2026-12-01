@@ -83,8 +83,9 @@ below, and the rule the same paragraph states).
 
 The remaining four:
 
-* **Rate.**  Each structure is encoded at one declared rung, not at every rung
-  it covers.  ``window_bits`` varies with the rung on BF16 (L=14/15/16), and it
+* **Rate.**  The fixtures cover selected rungs. On E2M1x2 they cover both the
+  research recipes and the served WINDOW L14 recipe at q896.
+  ``window_bits`` varies with the rung on BF16 (L=14/15/16), and it
   is *bound in* ``encoder_profile_id`` -- two builds that disagree on it are
   already distinguishable -- so the fixtures exercise the shared code at one
   width instead of paying for a 65536-entry table.
@@ -109,12 +110,9 @@ The remaining four:
   at is the same encoder, looked at harder.  That preserves the identity of unchanged artifacts without hiding the
   newly-covered byte move.  The baseline is measured history and is never
   bumped; a true rollback removes the contribution again, so the identity
-  rolls back if and only if every other fixture output does too.  Since
-  schema minor 7 (tessera#144) every witness contributes: the plane layout
-  moved every fixture's terminal record, so no live contribution matches a
-  baseline measured under minors 0-6.  That is the encoder's output moving
-  for every artifact, which is what the identity is for; the baselines stay
-  as recorded.
+  rolls back if and only if every other fixture output does too. Schema
+  minor 7 changed the terminal records of every witness then present (#144).
+  Later witnesses record their own historical baselines.
 * **Device.**  The fixtures run on CPU by construction, so the digest is one
   value for the fleet rather than one per accelerator.  Nothing about that is
   left to the environment: every accelerated branch dispatches on the *tensor's*
@@ -306,6 +304,9 @@ _REFIT_CANCELLATION_BASELINE = (
     "3ff89553f9f28f2d0de3dbc0a76c4d62e76da574b29bd24892065a77df277a85"
 )
 
+# SHA-256 of the served A4 q896 fixture contribution at 22c6bf7e (#1840).
+_SERVED_A4_BASELINE = "676bfae2f8961870e9e982c1c217ccc79b18c5bd7e6fc1cd52669f02be8998b8"
+
 _DOMAIN = b"prismaquant.tessera.v1/encoder_fixture_id"
 
 _LOCK = threading.RLock()
@@ -482,6 +483,8 @@ class Fixture:
     #: bytes with ``slicing.slice_unit``, the way a rank does at load.  A second
     #: byte-producing path, and the only one that writes INITIAL_STATE.
     shard_rows: "tuple[int, int] | None" = None
+    #: Select the same recipe as the serving exporter for this grid and rung.
+    served: bool = False
 
     @property
     def grid(self):
@@ -497,15 +500,7 @@ class Fixture:
 
     @property
     def covers_wire(self) -> bool:
-        """Whether this fixture encodes its structure *as the recipe writes it*.
-
-        Derived from the fields, never declared beside the case: a fixture that
-        overrides the encode departs from the wire ``wire_recipe`` resolves, so
-        counting it as coverage of that structure would let the coverage rule
-        pass on a fixture that writes a different set of planes.  An S6b case
-        on the E2M1 wire covers SCALE_BASE and covers ``(E2M1, TCQ, LUT16)``
-        not at all.
-        """
+        """True when the fixture writes the planes of its selected recipe."""
         return (
             not self.encode
             and self.released_positions is None
@@ -513,34 +508,26 @@ class Fixture:
         )
 
     @property
+    def recipe(self):
+        from .export import served_recipe, wire_recipe
+
+        resolve = served_recipe if self.served else wire_recipe
+        return resolve(self.grid, self.q256)
+
+    @property
     def structure(self) -> tuple:
         """The ``(grid, body, scale plane)`` key this fixture covers."""
-        from .export import wire_recipe
-
-        recipe = wire_recipe(self.grid, self.q256)
+        recipe = self.recipe
         return (self.grid_name, recipe.body, recipe.scale_plane)
 
 
 def fixtures() -> "tuple[Fixture, ...]":
-    """The fixture set.
+    """Weight-only cases cover each shipping structure at a declared rung.
 
-    One weight-only case per shipping ``(grid, body, scale plane)`` structure,
-    plus one activation-aware case per *scale plane*: the plane is what decides
-    which refit runs, and running both planes' refits is what makes a change to
-    either move this digest. The final E4M3 case is issue #116's
-    baseline-neutral witness for the unraised half-ulp reach boundary inside an
-    already-covered structure.
-
-    The cases after those reach a surface the *wire* never selects: a plane
-    only a caller-facing override writes, or a second byte-producing path.
-    Each carries a ``compatibility_baseline`` for the reason the #116 witness
-    does -- the surface is not new, only newly watched, so covering it must not
-    re-label bytes already written by unchanged behaviour.
-
-    The rungs are declared inputs.  E4M3 at 1024 and E2M1x2 at 768 are the
-    rates those wires ship at; E2M1x2 at 896 is its coset-trellis cap (the
-    boundary ``wire_recipe`` switches bodies at); E2M1 and BF16 sit at 768 and
-    1024, inside the single range each grid's structure covers.
+    On E2M1x2, the research cases encode WINDOW L12 at q768 and TCQ at q896.
+    The served case encodes WINDOW L14 at q896 through ``served_recipe``.
+    Activation-aware cases exercise each scale plane's refit. Later witnesses
+    use a compatibility baseline when they add coverage of existing bytes.
     """
     from .manifest import ScalePlaneKind
 
@@ -627,6 +614,10 @@ def fixtures() -> "tuple[Fixture, ...]":
             shard_rows=FIXTURE_SHARD_ROWS,
             compatibility_baseline=_SHARD_BASELINE,
         ),
+        Fixture(
+            "e2m1x2-896/served-window-lut", "E2M1x2", 896, served=True,
+            compatibility_baseline=_SERVED_A4_BASELINE,
+        ),
     )
 
 
@@ -665,7 +656,7 @@ def _fixture_blob(case: Fixture) -> bytes:
     wrote off its own manifest, instead of a case declaring which plane it
     covers beside itself.
     """
-    from .export import ActivationSource, encode_linear, wire_recipe
+    from .export import ActivationSource, _recipe_kwargs, encode_linear
     from .manifest import ScalePlaneKind
 
     if case.shard_rows is not None:
@@ -682,7 +673,7 @@ def _fixture_blob(case: Fixture) -> bytes:
     if case.scale_refit is not None:
         kwargs["scale_refit"] = case.scale_refit
     if case.activation:
-        plane = wire_recipe(case.grid, case.q256).scale_plane
+        plane = case.recipe.scale_plane
         # Named by naming nothing: a case that spelled ``ldlq_sigma=1.0``
         # would stop tracking ``DEFAULT_LDLQ_SIGMA`` the moment that default
         # moved, and a moved default is a byte change this identity exists to
@@ -696,6 +687,8 @@ def _fixture_blob(case: Fixture) -> bytes:
             refit_reach_floor=plane is ScalePlaneKind.CHANNEL,
         )
         kwargs = source.for_unit("fixture.weight", FIXTURE_COLS, scale_plane=plane)
+    if case.served:
+        kwargs.update(_recipe_kwargs(case.recipe))
     exported = encode_linear(
         weight,
         grid=case.grid,
