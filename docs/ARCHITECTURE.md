@@ -10261,7 +10261,12 @@ ran. It is a build intermediate and never a tree artifact.
 
 The retained loader checks HIP targets against the exact `--offload-arch=<token>`
 argument and CUDA targets against a whole `code=<token>[a]` token through
-`backend.retained_flags_match`.
+`backend.retained_flags_match`. When system ROCm lives under a root whose
+`include/` contains `math.h` (such as `/usr` on Debian/Ubuntu),
+`ensure_toolchain_on_path` points `cpp_extension.ROCM_HOME` at a small private
+shim linking `bin/hipcc` and only the ROCm header subdirectories (leaving
+`ROCM_PATH` unset) so PyTorch does not pass `-isystem /usr/include` and break
+`#include_next <math.h>`.
 
 What this does **not** establish: that any Tessera family serves on any AMD
 device. The backend layer makes the build honest about which compiler and
