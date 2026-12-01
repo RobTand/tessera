@@ -20,7 +20,9 @@ The packaged mHC loader built its own library for compute_86/sm_86. A three-toke
 
 ## Population and limits
 
-The final strict-CUDA run exited 0. Five tests passed and allocated memory on the RTX 3080. Eight stock mHC comparisons skipped with the reason `needs vLLM's stock mHC kernels (the serving image)`. Zero modules went uncollected. Stock vLLM parity on Ampere remains unverified. Two separate integration cases reached the Triton comparator, which refused the fp8e4nv type on this architecture. Their original assertions remain in place. [Triton comparison issue](https://github.com/RobTand/tessera/issues/1922)
+The final strict-CUDA run exited 0. The synced source directory on trixie had no Git checkout. The population file `surface-final.json` records `source_identity.verification` as `unknown`. Three of the five passes came from `test_ampere_live.py` in the raw receipt directory. That file is outside the branch. The other two passes came from the repository tests for repeated and empty routed experts and repeatable dense output. Five tests passed and allocated memory on the RTX 3080. Eight stock mHC comparisons skipped with the reason `needs vLLM's stock mHC kernels (the serving image)`. Zero modules went uncollected. Stock vLLM parity on Ampere remains unverified. Two separate integration cases reached the Triton comparator, which refused the fp8e4nv type on this architecture. Their original assertions remain in place. [Triton comparison issue](https://github.com/RobTand/tessera/issues/1922)
+
+Before the software widen, the sm_86 assembly failed with `Feature 'cvt with .e4m3x2/.e5m2x2' requires .target sm_89 or higher`.
 
 All GPU runs used the device lock, a 2,100 MiB host-memory cap, one build job and one native math thread. The successful routed build peaked at 1,545,097,216 cgroup bytes. The final validation peaked at 786,886,656 cgroup bytes and 359 MiB of sampled device use. An earlier in-process rebuild hit the cap and exited 137. The successful rebuild released Python before Ninja compiled the kernel. The wrapper samples device use every 0.2 seconds.
 
@@ -34,4 +36,12 @@ BuildBuddy ran the CPU tests through Flux on amd64 with two xdist workers, work 
 - The routed, dense, E2M1 and issue-reference targets passed. Two isolated mHC loader checks failed because their simulated build lacked a device capability. Client exit 1. [First implementation](https://app.buildbuddy.io/invocation/2eae2e32-d0b3-4087-8745-18fbe8331f0c)
 - With a simulated capability in the loader fixture, all 35 mHC tests passed. Client exit 0. [mHC verification](https://app.buildbuddy.io/invocation/1a2ee3af-e872-452d-9357-4a46569ff6a2)
 
+- At implementation head `d0377c6f`, the combined routed, dense, E2M1, mHC and issue-reference run passed all five targets. Client exit 0. [Combined implementation verification](https://app.buildbuddy.io/invocation/73e80e87-364b-4ef3-b708-28f2412547fd)
+
 The CPU population used PyTorch 2.11.0+cpu with zero CUDA devices and zero uncollected modules. Routed and dense skipped 421 and 290 tests respectively with the reason `the lane is a CUDA kernel`. E2M1 skipped 42 with the reason `the block-scaled FP4 instruction is sm_121a`. The mHC CPU and issue-reference targets skipped zero.
+
+## Dispatch review
+
+Before the dispatch fix, the export test reported `Failed: export probed the GPU`. The explicit-token test reported `TypeError: library_for() got an unexpected keyword argument 'token'`. The sm_100, sm_103 and sm_110 FP4 cases each reported `Failed: DID NOT RAISE <class 'ValueError'>`. The sm_86 refusal incorrectly named sm_100 as a supported target. Client exit 1. [Pre-fix dispatch tests](https://app.buildbuddy.io/invocation/750b6955-9814-4adc-9a12-3a55d918b3eb)
+
+The simulated Ampere load device also exposed a layout error. Both intake cases reported `AssertionError: assert ('piece_major' == 'legacy'`. Client exit 1. [Pre-fix intake tests](https://app.buildbuddy.io/invocation/e4c77f6e-b980-46d6-b4cd-d68a2837a031)
