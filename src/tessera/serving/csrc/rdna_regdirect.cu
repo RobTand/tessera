@@ -360,14 +360,6 @@ __global__ __launch_bounds__(128) void kernel(Params p, unsigned items) {
 #endif
 }
 
-// HIP accounts for the kernel's VGPRs, LDS and the device's CU or WGP scheduling mode.
-inline hipError_t resident_workgroups(int processors, int& count) {
-    int active;
-    auto status = hipOccupancyMaxActiveBlocksPerMultiprocessor(&active, kernel<14, 1, 1, 1, false>, 128, 0);
-    if (status == hipSuccess) count = active * processors;
-    return status;
-}
-
 template<int P, int V>
 __global__ void reduce_splits(Params p, int splits, unsigned chunks) {
 #if defined(TESSERA_RDNA_GFX11) || defined(TESSERA_RDNA_GFX12)
@@ -403,27 +395,41 @@ __global__ void reduce_splits(Params p, int splits, unsigned chunks) {
 #endif
 }
 
+using Kernel = void (*)(Params, unsigned);
+
 template<int P, int NT, int MT, bool Dump>
-inline hipError_t launch_window(Params p, LaunchShape shape, hipStream_t stream) {
-    #define RDNA_WINDOW(L) case L: hipLaunchKernelGGL((kernel<L, P, NT, MT, Dump>), dim3(shape.blocks, shape.splits), dim3(128), \
-        0, stream, p, shape.items); break
-    switch (p.window) {
-        RDNA_WINDOW(10); RDNA_WINDOW(11); RDNA_WINDOW(12); RDNA_WINDOW(13); RDNA_WINDOW(14);
-        default: return hipErrorInvalidValue;
-    }
-    #undef RDNA_WINDOW
-    return hipGetLastError();
+inline Kernel window_kernel(int window) {
+    static constexpr Kernel variants[] = {kernel<10,P,NT,MT,Dump>, kernel<11,P,NT,MT,Dump>, kernel<12,P,NT,MT,Dump>,
+                                          kernel<13,P,NT,MT,Dump>, kernel<14,P,NT,MT,Dump>};
+    return variants[window - 10];
 }
 
 template<int P, int NT>
-inline hipError_t launch_tiles(Params p, LaunchShape shape, bool dump, hipStream_t stream) {
-    if (dump) return launch_window<P, NT, 1, true>(p, shape, stream);
-    hipError_t status;
-    if (shape.mt == 1) status = launch_window<P, NT, 1, false>(p, shape, stream);
-    else if (shape.mt == 2) status = launch_window<P, NT, 2, false>(p, shape, stream);
-    else if constexpr (P == 1) status = launch_window<1, NT, 4, false>(p, shape, stream);
-    else return hipErrorInvalidValue;
-    if (status != hipSuccess || shape.splits == 1) return status;
+inline Kernel tile_kernel(int window, int mt, bool dump) {
+    if (dump) return window_kernel<P, NT, 1, true>(window);
+    if (mt == 1) return window_kernel<P, NT, 1, false>(window);
+    if (mt == 2) return window_kernel<P, NT, 2, false>(window);
+    if constexpr (P == 1) if (mt == 4) return window_kernel<1, NT, 4, false>(window);
+    return nullptr;
+}
+
+inline Kernel kernel_for(int window, int projections, int tables, int mt, bool dump) {
+    if (window < 10 || window > 14) return nullptr;
+    if (projections == 1 && tables == 1) return tile_kernel<1, 1>(window, mt, dump);
+    if (projections == 2 && tables == 1) return tile_kernel<2, 1>(window, mt, dump);
+    if (projections == 2 && tables == 2) return tile_kernel<2, 2>(window, mt, dump);
+    return nullptr;
+}
+
+inline hipError_t resident_workgroups(Kernel entry, int processors, int& count) {
+    int active;
+    auto status = hipOccupancyMaxActiveBlocksPerMultiprocessor(&active, entry, 128, 0);
+    if (status == hipSuccess) count = active * processors;
+    return status;
+}
+
+template<int P>
+inline hipError_t launch_reducer(Params p, LaunchShape shape, hipStream_t stream) {
     auto reduce = [&](auto tag) {
         constexpr int V = decltype(tag)::value;
         unsigned chunks = (p.rows - 1) / 128 + 1;
@@ -440,10 +446,13 @@ inline hipError_t launch(Params p, int projections, int tables, bool dump, hipSt
                          LaunchShape shape) {
     if (!shape.tiles) return hipSuccess;
     p.workgroups = shape.workgroups;
-    if (projections == 1 && tables == 1) return launch_tiles<1, 1>(p, shape, dump, stream);
-    if (projections == 2 && tables == 1) return launch_tiles<2, 1>(p, shape, dump, stream);
-    if (projections == 2 && tables == 2) return launch_tiles<2, 2>(p, shape, dump, stream);
-    return hipErrorInvalidValue;
+    auto entry = kernel_for(p.window, projections, tables, shape.mt, dump);
+    if (!entry) return hipErrorInvalidValue;
+    void* args[] = {&p, &shape.items};
+    auto status = hipLaunchKernel(reinterpret_cast<const void*>(entry), dim3(shape.blocks, shape.splits),
+                                  dim3(128), args, 0, stream);
+    if (status != hipSuccess || shape.splits == 1) return status;
+    return projections == 1 ? launch_reducer<1>(p, shape, stream) : launch_reducer<2>(p, shape, stream);
 }
 
 __global__ void sum_kernel(const uint16_t* routed, const uint16_t* shared, uint16_t* out, int64_t count,
@@ -475,6 +484,7 @@ inline hipError_t sum_routes(const uint16_t* routed, const uint16_t* shared, uin
 #include <c10/hip/HIPStream.h>
 #include <torch/csrc/utils/pybind.h>
 #include <pybind11/stl.h>
+#include <unordered_map>
 
 namespace {
 using namespace tessera::rdna::regdirect;
@@ -490,16 +500,20 @@ at::Tensor aligned(const at::Tensor& t, uintptr_t bytes) {
     return reinterpret_cast<uintptr_t>(t.const_data_ptr()) % bytes ? t.clone() : t;
 }
 
-struct DeviceLimits { int groups, activation_alignment; };
+struct DeviceLimits {
+    int processors, activation_alignment;
+    std::unordered_map<Kernel, int> groups;
+};
 
-DeviceLimits device_limits(int device) {
+DeviceLimits& device_limits(int device) {
     thread_local int previous = -1;
     thread_local DeviceLimits limits{};
     if (device != previous) {
         hipDeviceProp_t props;
         C10_HIP_CHECK(hipGetDeviceProperties(&props, device));
         TORCH_CHECK(props.warpSize == 32, "RDNA requires wave32");
-        C10_HIP_CHECK(resident_workgroups(props.multiProcessorCount, limits.groups));
+        limits.processors = props.multiProcessorCount;
+        limits.groups.clear();
         limits.activation_alignment = __builtin_strncmp(props.gcnArchName, "gfx1151", 7) == 0 ? 16 : 8;
         previous = device;
     }
@@ -510,7 +524,7 @@ void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at:
          int rows, int window, int top_k, int a_mode, float limit, int routed_bm) {
     TORCH_CHECK(out.is_cuda() && out.is_contiguous(), "RDNA requires contiguous ROCm output");
     const c10::DeviceGuard guard(out.device());
-    auto limits = device_limits(out.device().index());
+    auto& limits = device_limits(out.device().index());
     require_planes(wire, out); require_planes(inputs, out); require_planes(routing, out);
     TORCH_CHECK(wire.size() == 6 && wire[1].dim() == 6 && wire[5].dim() == 3, "invalid RDNA wire or tables");
     const auto seeds = aligned(wire[1], 16);
@@ -559,7 +573,12 @@ void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at:
             }
         }
     }
-    auto shape = launch_shape(rows, p.routes, e, proj, groups, routing.empty() ? 0 : routed_bm, dump, limits.groups);
+    int bm = routing.empty() ? 0 : routed_bm;
+    auto entry = kernel_for(window, proj, tables.size(1), m_tiles(p.routes, proj, bm, dump), dump);
+    TORCH_CHECK(entry, "invalid RDNA kernel variant");
+    auto& workgroups = limits.groups[entry];
+    if (!workgroups) C10_HIP_CHECK(resident_workgroups(entry, limits.processors, workgroups));
+    auto shape = launch_shape(rows, p.routes, e, proj, groups, bm, dump, workgroups);
     if (shape.splits > 1) {
         partials = at::empty({shape.splits, proj, p.routes, rows}, out.options().dtype(at::kFloat));
         p.partials = partials.mutable_data_ptr<float>();

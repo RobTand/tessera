@@ -94,7 +94,7 @@ template<class T> struct Buffer {
 };
 
 static size_t comparisons;
-static int workgroups;
+static int processors;
 static bool gfx1151;
 struct Bounds { float lo = INFINITY, hi = -INFINITY; };
 static float f32(uint16_t x) { return __builtin_bit_cast(float, uint32_t(x) << 16); }
@@ -138,6 +138,9 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
     const int K = 16 * G;
     const int top = E == 1 ? 1 : 3, routes = M * top, size = 1 << L;
     int bm = E == 1 ? 0 : (routes > 32 && P == 1 ? 64 : routes > 16 ? 32 : 16);
+    int workgroups;
+    auto entry = kernel_for(L, P, NT, m_tiles(routes, P, bm, dump_only), dump_only);
+    check(resident_workgroups(entry, processors, workgroups));
     auto shape = launch_shape(N, routes, E, P, G, bm, dump_only, budget ? budget : workgroups);
     std::mt19937 gen(1049 + L);
     std::vector<int32_t> words, perm, sums;
@@ -344,6 +347,8 @@ static void fp8_products() {
     p.words = w.ptr; p.kperm = perm.ptr; p.rate_offsets = rates.ptr; p.seeds = seed.ptr; p.expert_offsets = pos.ptr;
     p.x = acts.ptr; p.tables = tab.ptr; p.a_scale = p.w_scale = scale.ptr; p.out = out.ptr;
     p.experts = p.table_experts = p.top_k = p.groups = 1; p.rows = p.routes = 256; p.window = 10;
+    int workgroups;
+    check(resident_workgroups(kernel<10, 1, 1, 4, false>, processors, workgroups));
     check(launch(p, 1, 1, false, nullptr, launch_shape(256, 256, 1, 1, 1, 0, false, workgroups)));
     equal("isolated OCP E4M3FN A x W", out.read(), want);
 }
@@ -361,9 +366,19 @@ int main() {
     hipDeviceProp_t prop{};
     check(hipGetDeviceProperties(&prop, 0));
     gfx1151 = std::strcmp(prop.gcnArchName, "gfx1151") == 0 || std::strncmp(prop.gcnArchName, "gfx1151:", 8) == 0;
-    check(resident_workgroups(prop.multiProcessorCount, workgroups));
-    std::printf("device=%s wave=%d workgroups=%d\n", prop.gcnArchName, prop.warpSize, workgroups);
+    processors = prop.multiProcessorCount;
+    std::printf("device=%s wave=%d processors=%d\n", prop.gcnArchName, prop.warpSize, processors);
     if (prop.warpSize != 32) return 1;
+    auto check_variant = [&](int l, int p, int nt, int mt, bool dump, Kernel expected) {
+        auto entry = kernel_for(l, p, nt, mt, dump);
+        int blocks, capacity;
+        check(hipOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, expected, 128, 0));
+        check(resident_workgroups(entry, processors, capacity));
+        if (entry != expected || capacity != blocks * processors) std::exit(1);
+    };
+    check_variant(10, 1, 1, 1, true, kernel<10, 1, 1, 1, true>);
+    check_variant(12, 1, 1, 4, false, kernel<12, 1, 1, 4, false>);
+    check_variant(14, 2, 2, 2, false, kernel<14, 2, 2, 2, false>);
     for (int L : {10, 11, 12, 13, 14}) for (int P : {1, 2})
         for (int tables = 1; tables <= P; ++tables) exercise(L, 4, P, tables, 0, 0, true);
     for (int M : {0, 1, 5, 16, 17, 33}) {

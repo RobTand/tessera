@@ -24,10 +24,14 @@ TESSERA_RDNA_HD inline int routed_slices(int64_t tiles, int workgroups, int cap)
     return tiles * 2 >= workgroups || cap == 2 ? 2 : 4;
 }
 
+inline int m_tiles(int routes, int projections, int routed_bm, bool dump) {
+    return dump ? 1 : routed_bm ? routed_bm / 16 :
+             routes <= 16 ? 1 : (projections == 2 || routes <= 32 ? 2 : 4);
+}
+
 inline LaunchShape launch_shape(int rows, int routes, int experts, int projections,
                                 int groups, int routed_bm, bool dump, int workgroups) {
-    int mt = dump ? 1 : routed_bm ? routed_bm / 16 :
-             routes <= 16 ? 1 : (projections == 2 || routes <= 32 ? 2 : 4);
+    int mt = m_tiles(routes, projections, routed_bm, dump);
     int bm = 16 * mt;
     int64_t items = (int64_t(routes) + bm - 1) / bm;
     if (dump) items = experts;

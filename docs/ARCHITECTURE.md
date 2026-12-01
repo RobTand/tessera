@@ -574,7 +574,8 @@ The lane's shift discards seed bits outside the window.
 At R4, three 16-lane shifts build the histories for all eight columns. Within each R4 run, forward prefetches the next group's wire and activations.
 The 16-row R4 kernel uses streaming wire loads on `gfx1201` and cached wire loads on `gfx1151`.
 
-The launcher queries HIP for the resident block count of the L14 single-table, 16-row forward kernel on the selected device.
+The launcher caches HIP's resident block count for each selected kernel on the current device.
+The query uses the actual window, projection count, table count, M tile width and DUMP mode.
 Dense calls with up to eight rows can use 2, 4, 8 or 16 K slices to fill twice that capacity.
 Other dense calls with up to 32 rows and routed calls can use two or four slices to fill one resident grid.
 The planner requires at least 32 K groups and eight groups per slice.
