@@ -30,7 +30,9 @@ def control(arch, live):
                    source_sha256=dict.fromkeys(("rdna_wmma.cuh", "rdna_quant.cuh", "test_rdna_wmma_arith.hip"), "03" * 32),
                    code_object_sha256="ab" * 32, quant_input_types=["hip_bfloat16", "_Float16"], kernels=kernels)
     if live:
-        receipt["device"] = dict(arch=arch, name="RX 9070 XT", wave_size=32)
+        receipt["arithmetic_model"] = ("gfx1201.wmma.rne.v1" if arch == "gfx1201" else
+                                       "gfx1151.wmma.ones_complement.v1")
+        receipt["device"] = dict(arch=arch, name="RX 9070 XT" if arch == "gfx1201" else "Radeon 8060S", wave_size=32)
         probes = receipt["probes"] = {}
         for kind in kinds:
             group = 8 if kind == "fp8_fp8" else 4
@@ -42,11 +44,24 @@ def control(arch, live):
                                 cancellation_a_exact=3360,
                                 cancellation_b={str(p): dict(exact=448 if group == 8 else 800, mask=mask)
                                                 for p in (-10, -14, -18)})
+        for kind in kinds:
+            probes[kind].update(dot_cancel_f32_bits=[0]*5, accumulator_cancel_f32_bits=[0]*4)
+        if arch == "gfx1151":
+            index = tuple(itertools.permutations(range(16), 3)).index((0, 15, 8))
+            triples = dict(a=[0x3e7fff82] * 3360, **{str(e): [0] * 3360 for e in (-10, -14, -18)})
+            triples["a"][index] = 0x3e7fff80
+            for kind in kinds:
+                probes[kind] = dict(rounding_mode="asymmetric", rounding_f32_bits=[0x4b800000, 0x4b800002, 0xcb800000, 0xcb800001],
+                                    dot_cancel_f32_bits=[0xb3800000, 0xb3800000, 0xb4800000, 0xb5800000, 0xb6000000],
+                                    accumulator_cancel_f32_bits=[0x34000000, 0x35000000, 0x36000000, 0x36800000],
+                                    alignment_f32_bits=[int.from_bytes(struct.pack("<f", 2.**(16-i)), "little") for i in range(35)],
+                                    cancellation_f32_bits=copy.deepcopy(triples),
+                                    max_abs_residual=dict(a=2**-19, **{str(e): 2.**e for e in (-10,-14,-18)}))
         if "fp8_fp8" in probes:
             probes["fp8_fp8"].update(subnormal_pairs_exact=196, subnormal_controls_exact=56,
                                      negative_zero_exact=508, nan_f32_bits=[0x7fc00001] * 8)
         probes["folded_f16"] = dict(unsigned_conversion_exact=2032, signed_conversion_exact=4064,
-                                    unsigned_wmma_exact=2032, signed_wmma_exact=4064, nan_cases=32)
+                                    unsigned_wmma_exact=2032, signed_wmma_exact=4064, positive_wmma_exact=1764, nan_cases=32)
     return receipt
 
 
@@ -91,8 +106,25 @@ def test_receipt_scope_and_mutations():
                 validate({**compiled, field: live[field]}, arch=arch, mode="compile-only")
         with pytest.raises(ValueError):
             validate(compiled, arch=arch, mode="live")
-    with pytest.raises(ValueError):
-        validate(control("gfx1151", True), arch="gfx1151", mode="live")
+    strix = control("gfx1151", True)
+    validate(strix, arch="gfx1151", mode="live")
+    for path, value in [
+        (("arithmetic_model",), live["arithmetic_model"]),
+        (("probes", "f16", "rounding_f32_bits"), live["probes"]["f16"]["rounding_f32_bits"]),
+        (("probes", "bf16", "dot_cancel_f32_bits"), [0] * 5),
+        (("probes", "f16", "accumulator_cancel_f32_bits"), [0] * 4),
+        (("probes", "f16", "cancellation_f32_bits", "a", 0), 0x3e7fff80),
+        (("probes", "bf16", "cancellation_f32_bits", "-10", 100), 0x3f800000),
+        (("probes", "f16", "max_abs_residual", "a"), 0.),
+        (("probes", "folded_f16", "positive_wmma_exact"), 1763),
+    ]:
+        bad = copy.deepcopy(strix)
+        node = bad
+        for key in path[:-1]:
+            node = node[key]
+        node[path[-1]] = value
+        with pytest.raises(ValueError):
+            validate(bad, arch="gfx1151", mode="live")
 
 
 def test_llvm_metadata_binds_opcodes_to_each_kernel():
@@ -187,7 +219,8 @@ def test_benchmark_integrates_completed_work_and_enforces_peak():
 
 @pytest.mark.parametrize("args,reason", [
     (["gfx1200", "--json-out", "receipt"], "invalid choice"),
-    (["gfx1151", "--json-out", "receipt"], "compile-only"),
+    (["--target", "gfx1151", "gfx1201", "--json-out", "receipt"], "target"),
+    (["--json-out", "receipt"], "required"),
     (["gfx1201"], "--json-out"),
 ])
 def test_probe_cli_refuses_invalid_scope(args, reason, tmp_path):
@@ -215,13 +248,14 @@ def test_compiled_code_object(arch, tmp_path):
     validate(json.loads(path.read_text()), arch=arch, mode="compile-only")
 
 
-def test_live_code_object(tmp_path):
+@pytest.mark.parametrize("arch", ["gfx1201", "gfx1151"])
+def test_live_code_object(arch, tmp_path):
     torch = pytest.importorskip("torch")
     if not torch.version.hip or not torch.cuda.is_available() or (
-            torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx1201"):
-        pytest.skip("requires live ROCm gfx1201 silicon")
+            torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != arch):
+        pytest.skip(f"requires live ROCm {arch} silicon")
     from csrc.check_rdna_wmma_arith import validate
 
     path = tmp_path / "receipt.json"
-    subprocess.run([sys.executable, DRIVER, "gfx1201", "--json-out", path], check=True)
-    validate(json.loads(path.read_text()), arch="gfx1201", mode="live")
+    subprocess.run([sys.executable, DRIVER, "--target", arch, "--json-out", path], check=True)
+    validate(json.loads(path.read_text()), arch=arch, mode="live")
