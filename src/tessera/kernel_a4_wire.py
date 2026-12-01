@@ -185,6 +185,7 @@ if _TL is not None:
             token = _TL.load(tokens + first + mi, mask=live_m, other=0)
         else:
             token = mi
+        token = token.to(_TL.int64)
         ni = pn * BN + _TL.arange(0, BN)
         pair_row = (pn * (BN // 2) + _TL.arange(0, BN // 2))[None, :]
         acc = _TL.zeros((BM, BN), _TL.float32)

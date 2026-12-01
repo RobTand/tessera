@@ -523,7 +523,7 @@ if _TL is not None:
         pairs = steps // 2
         pid_m = _TL.program_id(0)
         pid_n = _TL.program_id(1)
-        offs_m = pid_m * BM + _TL.arange(0, BM)
+        offs_m = pid_m.to(_TL.int64) * BM + _TL.arange(0, BM)
         offs_n = pid_n * BN + _TL.arange(0, BN)
         live_m = offs_m < M
         i = _TL.arange(0, BK // 2)
@@ -561,7 +561,7 @@ if _TL is not None:
                           other=0).to(_TL.float8e4nv, bitcast=True)
             acc = _TL.dot_scaled(a, sa, "e2m1", w, sw, "e2m1", acc)
         epilogue = _TL.load(epilogue_ptr)
-        _TL.store(out_ptr + offs_m[:, None].to(_TL.int64) * rows + offs_n[None, :],
+        _TL.store(out_ptr + offs_m[:, None] * rows + offs_n[None, :],
                   acc * epilogue, mask=live_m[:, None])
 
     @_TRITON.jit
@@ -599,7 +599,7 @@ if _TL is not None:
             return
         row_ids = m0 + _TL.arange(0, BM)
         live_m = row_ids < count
-        tokens = _TL.load(token_ids_ptr + start + row_ids, mask=live_m, other=0)
+        tokens = _TL.load(token_ids_ptr + start + row_ids, mask=live_m, other=0).to(_TL.int64)
         epilogue = _TL.load(epilogue_ptr + e)
 
         sel = select_ptr + e * SELECT_STRIDE
