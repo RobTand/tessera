@@ -157,12 +157,17 @@ __device__ uint32_t word(const uint8_t *p) {
     return v;
 }
 
+constexpr int capacity(int terms) {
+    constexpr int rows[] = {TESSERA_CAPACITIES};
+    return terms >= 1 && terms <= 4 ? rows[terms-1] : 0;
+}
+
 template<int T>
 __global__ void projection(const uint8_t *q, const uint8_t *sf, const float *a,
                            const uint8_t *wq, const uint8_t *ws, const float *wg,
                            __nv_bfloat16 *out, int m, int n, int k, int experts,
                            int64_t expert_stride, int64_t row_stride) {
-    constexpr int capacity = T == 1 ? 16 : T == 2 ? 8 : 4;
+    constexpr int routes = capacity(T);
     const int lane = threadIdx.x % 32, g = lane/4, sub = lane%4;
     const int col = (blockIdx.x*(blockDim.x/32) + threadIdx.x/32)*8;
     if (col >= n) return;
@@ -171,7 +176,7 @@ __global__ void projection(const uint8_t *q, const uint8_t *sf, const float *a,
     int64_t act[2];
     #pragma unroll
     for (int h = 0; h < 2; ++h) {
-        int r = g + 8*h, route = first + r%capacity, term = r/capacity;
+        int r = g + 8*h, route = first + r%routes, term = r/routes;
         act[h] = route < m && term < T ? (int64_t(term)*experts + e)*m + route : -1;
     }
     const int64_t scale_row = sub == 0 ? act[0] : sub == 1 ? act[1] : -1;
@@ -220,7 +225,7 @@ __global__ void projection(const uint8_t *q, const uint8_t *sf, const float *a,
         if (T > 1) {
             float sum = v[0] + v[1];
             if (T >= 3) sum += __shfl_down_sync(FULL, sum, 16);
-            if (g < capacity && g < m && c < n)
+            if (g < routes && g < m && c < n)
                 out[(int64_t(e)*m+g)*n+c] = __float2bfloat16(sum);
         }
     }
@@ -228,22 +233,28 @@ __global__ void projection(const uint8_t *q, const uint8_t *sf, const float *a,
 
 at::Tensor gemm(at::Tensor q, at::Tensor sf, at::Tensor a, at::Tensor wq, at::Tensor ws,
                 at::Tensor wg, int terms) {
-    TORCH_CHECK(q.is_cuda() && q.dim() == 3 && q.numel() && q.size(2)%32 == 0 &&
-                (wq.dim() == 2 || wq.dim() == 3) && wq.size(-1) == q.size(2) && wq.numel(),
-                "invalid activation or weight codes");
-    for (const auto &p : {q, sf, wq, ws})
+    TORCH_CHECK(q.is_cuda() && q.dim() == 3 && q.numel() && q.size(2)%32 == 0, "invalid q geometry");
+    TORCH_CHECK((wq.dim() == 2 || wq.dim() == 3) && wq.size(-1) == q.size(2) && wq.numel(),
+                "invalid wq geometry");
+    auto plane = [&](const at::Tensor &p, const char *name) {
         TORCH_CHECK(p.device() == q.device() && p.is_contiguous() && p.scalar_type() == at::kByte,
-                    "codes and scales must be contiguous CUDA bytes on the same device");
-    for (const auto &p : {a, wg})
-        TORCH_CHECK(p.device() == q.device() && p.scalar_type() == at::kFloat, "invalid FP32 global scales");
+                    name, " must contain contiguous CUDA bytes on the q device");
+    };
+    plane(q, "q");
+    plane(sf, "sf");
+    plane(wq, "wq");
+    plane(ws, "ws");
     int64_t experts = wq.dim() == 3 ? wq.size(0) : 1, n = wq.size(-2), k = 2*q.size(2);
     int64_t m = q.size(1)/experts, t = q.size(0);
-    TORCH_CHECK(q.size(1)%experts == 0 && t <= 4 && terms >= 1 && terms <= t &&
-                (terms == 1 || m <= (terms == 2 ? 8 : 4)), "invalid expert bucket or term count");
-    TORCH_CHECK(a.is_contiguous() && a.sizes() == q.sizes().slice(0, 2) &&
-                wg.sizes() == wq.sizes().slice(0, wq.dim()-1) &&
-                sf.sizes() == at::IntArrayRef({t, q.size(1), k/16}) && ws.dim() == wq.dim() &&
-                ws.sizes().slice(0, ws.dim()-1) == wg.sizes() && ws.size(-1) == k/16, "invalid scale shape");
+    TORCH_CHECK(t <= 4 && terms >= 1 && terms <= t, "invalid num_terms");
+    TORCH_CHECK(q.size(1)%experts == 0 && (terms == 1 || m <= capacity(terms)), "invalid expert bucket");
+    TORCH_CHECK(a.device() == q.device() && a.scalar_type() == at::kFloat && a.is_contiguous() &&
+                a.sizes() == q.sizes().slice(0, 2), "invalid a scale");
+    TORCH_CHECK(wg.device() == q.device() && wg.scalar_type() == at::kFloat &&
+                wg.sizes() == wq.sizes().slice(0, wq.dim()-1), "invalid wg scale");
+    TORCH_CHECK(sf.sizes() == at::IntArrayRef({t, q.size(1), k/16}), "invalid sf shape");
+    TORCH_CHECK(ws.dim() == wq.dim() && ws.sizes().slice(0, ws.dim()-1) == wg.sizes() &&
+                ws.size(-1) == k/16, "invalid ws shape");
     TORCH_CHECK(experts <= 65535 && m <= 16*65535 && n <= INT_MAX-64 && k <= INT_MAX-64, "GEMM exceeds grid");
     c10::cuda::CUDAGuard guard(q.device());
     auto out = at::empty({experts, m, n}, a.options().dtype(at::kBFloat16));
@@ -263,6 +274,7 @@ at::Tensor gemm(at::Tensor q, at::Tensor sf, at::Tensor a, at::Tensor wq, at::Te
 } // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("capacity", &capacity);
     m.def("quantize", &quantize);
     m.def("gemm", &gemm);
 }
