@@ -15,6 +15,7 @@ import stat
 import subprocess
 from pathlib import Path
 
+from . import DISTRIBUTION
 from .checkpoint_identity import (  # noqa: F401 -- this module's public names before #1588
     OUTPUT_PART_SCHEMA, SOURCE_PART_SCHEMA, SOURCE_ROSTER_FIELDS, _HashAhead, _leaf,
     output_part_identity, output_part_stamp, prove_source_part, read_serving_manifest,
@@ -93,21 +94,13 @@ def exporter_code_root() -> Path:
 
 
 def _installed_commit_id() -> "str | None":
-    """The commit the running Tessera was installed from, if recorded.
-
-    A non-editable pip install from git records ``direct_url.json`` with the
-    commit in its dist-info; an editable install is a checkout, so git
-    answers before this is ever asked.  The search is restricted to the
-    directory holding the imported ``tessera`` package: a global scan would
-    happily return some OTHER environment's install of Tessera, which is
-    the same provenance hole stamped as a value (#691 item 4).
-    """
+    """Read the Git commit of the local Tessera distribution."""
     holder = Path(__file__).resolve().parents[1]
     try:
         from importlib.metadata import distributions
     except ImportError:
         return None
-    for dist in distributions(path=[str(holder)]):
+    for dist in distributions(name=DISTRIBUTION, path=[str(holder)]):
         try:
             text = dist.read_text("direct_url.json")
         except Exception:
@@ -118,8 +111,9 @@ def _installed_commit_id() -> "str | None":
             info = json.loads(text)
         except ValueError:
             continue
-        commit = (info.get("vcs_info") or {}).get("commit_id")
-        if commit:
+        vcs = info.get("vcs_info") or {}
+        commit = vcs.get("commit_id")
+        if vcs.get("vcs") == "git" and commit:
             return commit
     return None
 
