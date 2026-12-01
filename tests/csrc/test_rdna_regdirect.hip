@@ -9,34 +9,36 @@ int main() {
     using tessera::rdna::regdirect::launch_shape;
     for (int m : {1, 2, 4, 8, 16, 17, 32, 33, 64, 128}) {
         for (int p : {1, 2}) {
-            auto shape = launch_shape(4096, m, 1, p, 256, 0, false);
+            auto shape = launch_shape(4096, m, 1, p, 256, 0, false, 256);
             int mt = m <= 16 ? 1 : (m <= 32 || p == 2 ? 2 : 4);
             assert(shape.mt == mt);
             assert(shape.splits == (m <= 8 ? 8 : m <= 32 ? 4 : 1));
             assert(shape.tiles == 64 * ((m + 16 * mt - 1) / (16 * mt)));
-            assert(shape.blocks() == shape.tiles);
+            assert(shape.blocks == shape.tiles);
         }
     }
-    assert(launch_shape(2048, 1, 1, 1, 256, 0, false).splits == 16);
-    assert(launch_shape(8192, 1, 1, 1, 32, 0, false).splits == 4);
-    assert(launch_shape(16384, 1, 1, 1, 32, 0, false).splits == 2);
-    assert(launch_shape(4096, 1, 1, 1, 31, 0, false).splits == 1);
-    assert(launch_shape(4096, 0, 1, 1, 32, 0, false).blocks() == 0);
-    assert(launch_shape(1024, 4, 16, 2, 128, 16, false).splits == 4);
-    assert(launch_shape(2048, 4, 16, 1, 64, 16, false).splits == 2);
+    assert(launch_shape(2048, 1, 1, 1, 256, 0, false, 256).splits == 16);
+    assert(launch_shape(8192, 1, 1, 1, 32, 0, false, 256).splits == 4);
+    assert(launch_shape(16384, 1, 1, 1, 32, 0, false, 256).splits == 2);
+    assert(launch_shape(4096, 1, 1, 1, 31, 0, false, 256).splits == 1);
+    assert(launch_shape(4096, 0, 1, 1, 32, 0, false, 256).blocks == 0);
+    assert(launch_shape(1024, 4, 16, 2, 128, 16, false, 256).splits == 4);
+    assert(launch_shape(2048, 4, 16, 1, 64, 16, false, 256).splits == 2);
+    assert(launch_shape(4096, 1, 1, 1, 256, 0, false, 160).splits == 4);
+    assert(launch_shape(1024, 4, 16, 2, 128, 16, false, 160).splits == 2);
     for (int bm : {16, 32, 64}) {
-        auto shape = launch_shape(4096, 2101, 3, 1, 64, bm, false);
+        auto shape = launch_shape(4096, 2101, 3, 1, 64, bm, false, 256);
         assert(shape.splits == 1 && shape.mt * 16 == bm);
         assert(shape.tiles >= 64 * ((2101 + bm - 1) / bm));
     }
-    auto shape = launch_shape(65, 0, 3, 2, 32, 0, true);
+    auto shape = launch_shape(65, 0, 3, 2, 32, 0, true, 256);
     assert(shape.mt == 1 && shape.splits == 1 && shape.tiles == 6);
     for (unsigned routes : {1, 6, 177, 261}) {
-        shape = launch_shape(17 * 64, routes, routes, 1, 128, 16, false);
+        shape = launch_shape(17 * 64, routes, routes, 1, 128, 16, false, 256);
         for (unsigned active : {1u, (routes + 1) / 2, routes}) {
             std::vector<int> visits(active * 17);
-            for (unsigned block = 0; block < shape.blocks(); ++block) {
-                auto r = tessera::rdna::regdirect::tile_range(block, shape.blocks(), active);
+            for (unsigned block = 0; block < shape.blocks; ++block) {
+                auto r = tessera::rdna::regdirect::tile_range(block, shape.blocks, active);
                 assert(r.item < active && r.stride);
                 for (unsigned n = r.first; n < 17; n += r.stride) ++visits[17 * r.item + n];
             }
@@ -52,6 +54,7 @@ int main() {
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <numeric>
 #include <random>
 #include <vector>
@@ -84,9 +87,15 @@ template<class T> struct Buffer {
 };
 
 static size_t comparisons;
-template<class T> void equal(const char* name, const std::vector<T>& actual, const std::vector<T>& want) {
+static int workgroups;
+static bool gfx1151;
+struct Bounds { float lo = INFINITY, hi = -INFINITY; };
+static float f32(uint16_t x) { return __builtin_bit_cast(float, uint32_t(x) << 16); }
+template<class T> void equal(const char* name, const std::vector<T>& actual, const std::vector<T>& want,
+                             const std::vector<Bounds>* bounds = nullptr) {
     for (size_t i = 0; i < want.size(); ++i) {
-        if (actual.at(i) != want[i]) {
+        if (actual.at(i) != want[i] && !(bounds && (*bounds)[i].lo < (*bounds)[i].hi &&
+                f32(actual[i]) >= (*bounds)[i].lo && f32(actual[i]) <= (*bounds)[i].hi)) {
             std::fprintf(stderr, "%s[%zu] got %#x expected %#x\n", name, i, unsigned(actual[i]), unsigned(want[i]));
             std::exit(1);
         }
@@ -106,8 +115,6 @@ static uint16_t bf16(float x) {
     uint32_t hi = bits >> 16, lo = uint16_t(bits);
     return hi + (lo > 0x8000 || (lo == 0x8000 && (hi & 1)));
 }
-static float f32(uint16_t x) { return __builtin_bit_cast(float, uint32_t(x) << 16); }
-
 // Sample only the device exponential. The CPU still computes every dot, scale, clamp and rounding.
 __global__ void reference_exp(float* values, float limit) {
     unsigned bits = blockIdx.x * blockDim.x + threadIdx.x;
@@ -118,12 +125,12 @@ static constexpr uint8_t palette[] = {0, 0xb8, 0x28, 0x32, 0xb0, 0x38, 0x3c, 0xb
 
 static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_only = false,
                      bool global_table = false, float limit = 2.117f, int G = 8, int N = 135,
-                     bool rate4 = false, int guard = 1) {
+                     bool rate4 = false, int guard = 1, bool positive = false) {
     const int T = (N + 63) / 64;
     const int K = 16 * G;
     const int top = E == 1 ? 1 : 3, routes = M * top, size = 1 << L;
     int bm = E == 1 ? 0 : (routes > 32 && P == 1 ? 64 : routes > 16 ? 32 : 16);
-    auto shape = launch_shape(N, routes, E, P, G, bm, dump_only);
+    auto shape = launch_shape(N, routes, E, P, G, bm, dump_only, workgroups);
     std::mt19937 gen(1049 + L);
     std::vector<int32_t> words, perm, sums;
     std::vector<int64_t> expert_offsets{0};
@@ -132,6 +139,7 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
     std::vector<uint8_t> tables(table_experts * NT * size), decoded(E * P * N * K);
     std::vector<float> scales(E * P * N);
     for (auto& x : tables) x = dump_only ? uint8_t(gen()) : palette[gen() % std::size(palette)];
+    if (positive) for (auto& x : tables) x &= 127;
     for (auto& x : scales) x = (int(gen() % 23) + 3) * .0713f;
     for (int e = 0; e < E; ++e) {
         constexpr int mixed[] = {8, 1, 4, 3, 7, 2, 6, 5};
@@ -202,6 +210,7 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
     std::vector<uint8_t> x(xrows * K);
     std::vector<float> as(xrows);
     for (auto& v : x) v = palette[gen() % std::size(palette)];
+    if (positive) for (auto& v : x) v &= 127;
     if (!x.empty()) x.back() = 0xff;
     for (auto& v : as) v = (1 + gen() % 17) * .03391f;
     for (auto& v : weights) v = (1 + gen() % 9) * .0931f;
@@ -217,13 +226,14 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
     Buffer<float> partials(std::vector<float>(shape.splits == 1 ? 0 : shape.splits * P * routes * N, NAN));
     a.partials = partials.ptr;
     check(launch(a, P, NT, false, nullptr, shape));
-    auto actual = out.read();
+    std::vector<std::vector<uint16_t>> outputs{out.read()};
     if (shape.splits > 1) {
         for (int slices = shape.splits / 2; slices; slices /= 2) {
             check(hipMemcpy(out.ptr, expected.data(), expected.size() * sizeof(uint16_t), hipMemcpyHostToDevice));
             shape.splits = slices;
             check(launch(a, P, NT, false, nullptr, shape));
-            equal("Split-K parity", out.read(), actual);
+            outputs.push_back(out.read());
+            if (!gfx1151) equal("Split-K parity", outputs.back(), outputs.front());
         }
     }
     std::vector<float> exps;
@@ -233,50 +243,73 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
         check(hipGetLastError());
         exps = device_exp.read();
     }
+    std::vector<Bounds> bounds(gfx1151 ? expected.size() : 0);
     for (int pos = 0; pos < routes; ++pos) {
         int flat = sorted[pos], e = ids[flat], m = a_mode == 0 ? flat / top : (a_mode == 1 ? pos : flat);
         for (int n = 0; n < N; ++n) {
-            float v[2] = {};
+            float v[2]{}, ends[2][2]{};
+            bool cancels = false;
             for (int p = 0; p < P; ++p) {
-                for (int k = 0; k < K; ++k)
-                    v[p] += fp8(x[m * K + k]) * fp8(decoded[((e * P + p) * N + n) * K + k]);
-                v[p] = (v[p] * as[m]) * scales[(e * P + p) * N + n];
+                float dot = 0, magnitude = 0;
+                for (int k = 0; k < K; ++k) {
+                    float term = fp8(x[m * K + k]) * fp8(decoded[((e * P + p) * N + n) * K + k]);
+                    dot += term;
+                    magnitude += std::abs(term);
+                }
+                float radius = gfx1151 && magnitude > std::abs(dot) ? std::max(1e-5f, 2e-6f * magnitude) : 0.f;
+                auto scaled = [&](float value) { return (value * as[m]) * scales[(e * P + p) * N + n]; };
+                v[p] = scaled(dot);
+                ends[p][0] = scaled(dot - radius);
+                ends[p][1] = scaled(dot + radius);
+                cancels |= radius > 0.f;
             }
-            if (P == 2) {
-                float gate = std::min(f32(bf16(v[0])), a.limit);
-                float up = std::clamp(f32(bf16(v[1])), -a.limit, a.limit);
-                v[0] = (gate / (1.f + exps[bf16(v[0])])) * up;
-            } else if (E > 1) v[0] *= weights[pos];
-            expected[guard + (P == 2 ? pos : flat) * N + n] = bf16(v[0]);
+            auto finish = [&](float gate, float exp_gate, float up) {
+                if (P == 1) return bf16(E > 1 ? gate * weights[pos] : gate);
+                gate = std::min(f32(bf16(gate)), a.limit);
+                up = std::clamp(f32(bf16(up)), -a.limit, a.limit);
+                return bf16((gate / (1.f + exps[bf16(exp_gate)])) * up);
+            };
+            int idx = guard + (P == 2 ? pos : flat) * N + n;
+            expected[idx] = finish(v[0], v[0], v[P-1]);
+            if (cancels && std::isfinite(f32(expected[idx]))) {
+                // The positive sigmoid denominator is monotone on the gate interval.
+                for (float gate : ends[0]) for (float exp_gate : ends[0]) for (float up : ends[P-1]) {
+                    float y = f32(finish(gate, exp_gate, up));
+                    bounds[idx].lo = std::min(bounds[idx].lo, y);
+                    bounds[idx].hi = std::max(bounds[idx].hi, y);
+                }
+            }
         }
     }
-    equal("WMMA output and canaries", actual, expected);
+    for (const auto& result : outputs)
+        equal("WMMA output and canaries", result, expected, gfx1151 ? &bounds : nullptr);
 }
 
 static void fp8_products() {
-    // One nonzero K term isolates each A x B pair, including subnormal x subnormal.
-    const uint8_t values[16] = {1, 2, 3, 4, 5, 6, 7, 0x00, 0x80, 0x38, 0x7e, 0xfe, 0x81, 0x87, 0xb8, 0x08};
-    std::vector<uint8_t> table(1024), x(256, 0);
-    std::vector<int32_t> words(32 * 8, 0);
-    std::vector<uint16_t> want(256);
-    for (int state = 0; state < 1024; ++state) table[state] = values[state & 15];
-    for (int lane = 0; lane < 32; ++lane)
-        for (int j = 0; j < 8; ++j) words[32 * (j / 4) + lane] |= uint32_t(lane & 15) << (8 * (j % 4));
-    for (int m = 0; m < 16; ++m) {
-        x[m * 16] = values[m];
-        for (int n = 0; n < 16; ++n) want[m * 16 + n] = bf16(0.f + fp8(values[m]) * fp8(values[n]));
+    // One K term isolates every pair of OCP bytes, including both NaNs and signed zeros.
+    std::vector<uint8_t> table(1024), x(256 * 16, 0);
+    std::vector<int32_t> words(4 * 8 * 32);
+    std::vector<uint16_t> want(256 * 256);
+    for (int state = 0; state < 1024; ++state) table[state] = uint8_t(state);
+    for (int i = 0; i < int(words.size()); ++i) {
+        unsigned n = 64 * (i / 256) + 16 * (i % 256 / 64) + i % 16;
+        words[i] = 0x01010101u * n;
+    }
+    for (int m = 0; m < 256; ++m) {
+        x[m * 16] = m;
+        for (int n = 0; n < 256; ++n) want[m * 256 + n] = bf16(0.f + fp8(m) * fp8(n));
     }
     Buffer<int32_t> w(words), perm({0}), rates({0, 8});
-    Buffer<int16_t> seed(std::vector<int16_t>(64, 0));
-    Buffer<int64_t> pos({0, 256});
+    Buffer<int16_t> seed(std::vector<int16_t>(4 * 64, 0));
+    Buffer<int64_t> pos({0, int64_t(words.size())});
     Buffer<uint8_t> acts(x), tab(table);
-    Buffer<float> scale(std::vector<float>(16, 1.f));
-    Buffer<uint16_t> out(std::vector<uint16_t>(256, 0xdead));
+    Buffer<float> scale(std::vector<float>(256, 1.f));
+    Buffer<uint16_t> out(std::vector<uint16_t>(want.size(), 0xdead));
     Params p{};
     p.words = w.ptr; p.kperm = perm.ptr; p.rate_offsets = rates.ptr; p.seeds = seed.ptr; p.expert_offsets = pos.ptr;
     p.x = acts.ptr; p.tables = tab.ptr; p.a_scale = p.w_scale = scale.ptr; p.out = out.ptr;
-    p.experts = p.table_experts = p.top_k = p.groups = 1; p.rows = p.routes = 16; p.window = 10;
-    check(launch(p, 1, 1, false, nullptr, launch_shape(16, 16, 1, 1, 1, 0, false)));
+    p.experts = p.table_experts = p.top_k = p.groups = 1; p.rows = p.routes = 256; p.window = 10;
+    check(launch(p, 1, 1, false, nullptr, launch_shape(256, 256, 1, 1, 1, 0, false, workgroups)));
     equal("isolated OCP E4M3FN A x W", out.read(), want);
 }
 
@@ -292,7 +325,9 @@ static void sums() {
 int main() {
     hipDeviceProp_t prop{};
     check(hipGetDeviceProperties(&prop, 0));
-    std::printf("device=%s wave=%d\n", prop.gcnArchName, prop.warpSize);
+    gfx1151 = std::strcmp(prop.gcnArchName, "gfx1151") == 0 || std::strncmp(prop.gcnArchName, "gfx1151:", 8) == 0;
+    check(resident_workgroups(prop.multiProcessorCount, workgroups));
+    std::printf("device=%s wave=%d workgroups=%d\n", prop.gcnArchName, prop.warpSize, workgroups);
     if (prop.warpSize != 32) return 1;
     for (int L : {10, 11, 12, 13, 14}) for (int P : {1, 2})
         for (int tables = 1; tables <= P; ++tables) exercise(L, 4, P, tables, 0, 0, true);
@@ -313,6 +348,7 @@ int main() {
         for (int n : {132, 135}) for (int mode : {0, 1, 2})
             exercise(14, 4, p, p, 66, mode, false, false, 1.75f, 37, n, false, mode == 1 ? 1 : 4);
     }
+    exercise(12, 1, 1, 1, 16, 0, false, true, INFINITY, 65, 132, true, 4, true);
     fp8_products();
     sums();
     std::printf("PASS %zu E4M3 bytes and BF16 outputs\n", comparisons);

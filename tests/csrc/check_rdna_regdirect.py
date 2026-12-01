@@ -54,8 +54,15 @@ def main():
                                    for field in ("group_segment_fixed_size", "next_free_vgpr", "private_segment_fixed_size")]
             vgprs = int(re.search(rf"\.set {re.escape(name)}\.num_vgpr, (\d+)", text)[1])
             body = text[text.rindex(name + ":", 0, match.start()):match.start()]
-            if lds != (int(tables) << int(window)) or (dump == "0" and opcode not in body):
-                raise ValueError(f"{name} has incorrect LDS or WMMA instruction")
+            nbytes = int(tables) << int(window)
+            if args.arch == "gfx1151" and dump == "0":
+                nbytes *= 2
+                if nbytes < 65536:
+                    nbytes += 512
+            if lds != nbytes:
+                raise ValueError(f"{name} uses {lds} LDS bytes, expected {nbytes}")
+            if dump == "0" and opcode not in body:
+                raise ValueError(f"{name} lacks {opcode}")
             if not re.search(r"ds_(?:store|write)_b128\b|global_load_lds_b128\b", body):
                 raise ValueError(f"{name} lacks a 16-byte LDS table copy")
             variant = tuple(map(int, (window, projections, tables, mt, dump)))

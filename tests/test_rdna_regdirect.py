@@ -115,6 +115,9 @@ def test_lds_budget(tmp_path):
     for window in range(10, 15):
         for tables in (1, 2):
             assert lds_bytes(window, tables) == tables * 2 ** window
+            assert lds_bytes(window, tables, arch="gfx1151", dump=True) == tables * 2 ** window
+            half = tables * 2 ** (window + 1)
+            assert lds_bytes(window, tables, arch="gfx1151") == min(65536, half + 512)
     with pytest.raises(GrammarError, match="integer"):
         resident_bytes(1.5, (4,) * 16, projection_group="down", window_bits=12)
     with pytest.raises(GrammarError, match="tables"):
@@ -195,6 +198,58 @@ def reference_swiglu(gate, up, limit):
     return ((gate / (1 + (-gate).exp())) * up).bfloat16().cpu()
 
 
+def dot_radius(dot, magnitude):
+    # The fixtures have exact binary products. A larger absolute sum requires both signs.
+    return torch.where(magnitude > dot.abs(), (2e-6 * magnitude).clamp_min(1e-5), 0.)
+
+
+def projection_reference(dot, magnitude, sa, sw, *, limit=None, weight=1.):
+    scaled = (dot * sa) * sw
+    want = ((scaled[0] * weight).bfloat16() if limit is None else
+            reference_swiglu(*scaled.bfloat16(), limit))
+    if magnitude is None:
+        return (want,)
+    radius = dot_radius(dot, magnitude)
+    ends = (torch.stack((dot - radius, dot + radius)) * sa) * sw
+    if limit is None:
+        bounds = (ends[:, 0] * weight).bfloat16()
+    else:
+        # Bound numerator, positive denominator and up independently across the two endpoints.
+        ends = ends.bfloat16().cuda().float()
+        gate = ends[:, 0].clamp(max=limit)
+        up = ends[:, 1].clamp(-limit, limit)
+        bounds = ((gate[:, None, None] / (1 + (-gate[None, :, None]).exp())) * up[None, None, :])
+        bounds = bounds.flatten(0, 2).bfloat16().cpu()
+    return want, bounds.amin(0), bounds.amax(0)
+
+
+def check_projection(got, want, *bounds):
+    got = got.cpu()
+    if not bounds:
+        assert torch.equal(got, want)
+        return
+    lo, hi = bounds
+    exact = got.view(torch.int16) == want.view(torch.int16)
+    assert (exact | ((lo < hi) & (got >= lo) & (got <= hi))).all()
+
+
+def test_cancelling_wmma_residual():
+    dot = torch.tensor([[0., 0., 32.]])
+    magnitude = torch.tensor([[2., 32., 32.]])
+    radius = dot_radius(dot, magnitude)
+    torch.testing.assert_close(radius, torch.tensor([[1e-5, 64e-6, 0.]]), rtol=0, atol=0)
+    residual = torch.tensor([-2.**-24, 2.**-23, 32.]).bfloat16()
+    reference = projection_reference(dot, magnitude, 1., 1.)
+    check_projection(residual, *reference)
+    with pytest.raises(AssertionError):
+        check_projection(residual, *projection_reference(dot, None, 1., 1.))
+    for idx in range(3):
+        bad = residual.clone()
+        bad[idx] = torch.nextafter(reference[-1][idx], torch.tensor(float("inf"), dtype=torch.bfloat16))
+        with pytest.raises(AssertionError):
+            check_projection(bad, *reference)
+
+
 def test_skewed_route_prefix_matches_projection(monkeypatch):
     from tessera import rdna_regdirect as rd
     from tessera.rdna_fragment_wire import repack_codes
@@ -218,7 +273,8 @@ def test_wheel_entry_points_on_rdna():
     from tessera import rdna_regdirect as rd
     from tessera.rdna_fragment_wire import decode_rdna_fragment, repack_codes
 
-    if rd.rdna_quant.probed_platform_token(0, torch) not in rd.rdna_quant.SUPPORTED_RDNA_ARCHS:
+    arch = rd.rdna_quant.probed_platform_token(0, torch)
+    if arch not in rd.rdna_quant.SUPPORTED_RDNA_ARCHS:
         pytest.skip("requires gfx1151 or gfx1201")
     rows, m, top = 79, 17, 2
     a = torch.arange(m * 32).reshape(m, 32).remainder(7).sub(3).to(torch.float8_e4m3fn)
@@ -240,23 +296,20 @@ def test_wheel_entry_points_on_rdna():
         w = decoded.view(torch.float8_e4m3fn).float()
         sw = 0.7 + torch.arange(4 * p * rows).reshape(4, p, rows) * 0.017
         y = rd.forward(gpu, t, sw.cuda(), a.cuda(), sa.cuda(), routing=index, a_row_mode=0, limit=1.73)
-        want = torch.empty((m * top, rows), dtype=torch.bfloat16)
-        if p == 2:
-            gate_up = torch.empty(2, m * top, rows, dtype=torch.bfloat16)
-        for pos, flat in enumerate(order):
-            e, token = ids.flatten()[flat], flat // top
-            dots = (w[e] @ a[token].float()) * sa[token] * sw[e]
-            if p == 1:
-                want[flat] = dots[0] * weight.flatten()[flat]
-            else:
-                gate_up[:, pos] = dots
-        if p == 2:
-            want = reference_swiglu(*gate_up, 1.73)
-        assert torch.equal(y.cpu(), want)
+        flat = order if p == 2 else torch.arange(m * top)
+        experts, tokens = ids.flatten()[flat], flat // top
+        act = a.float()[tokens, :, None]
+        mat = w[experts]
+        dot = (mat @ act[:, None]).squeeze(-1).transpose(0, 1)
+        mag = (mat.abs() @ act.abs()[:, None]).squeeze(-1).transpose(0, 1) if arch == "gfx1151" else None
+        reference = projection_reference(dot, mag, sa[tokens, None], sw[experts].transpose(0, 1),
+                                         limit=1.73 if p == 2 else None, weight=weight.flatten()[flat, None])
+        check_projection(y, *reference)
         assert rd.forward(gpu, t, sw.cuda(), a.cuda()[:0], sa.cuda()[:0],
                           routing=rd.route(ids.cuda()[:0], weight.cuda()[:0], 4), a_row_mode=0).shape == (0, rows)
         if p == 1:
-            total = want.reshape(m, top, rows).float().sum(1).bfloat16()
+            # The route sum must reproduce the actual BF16 inputs exactly on both targets.
+            total = y.cpu().reshape(m, top, rows).float().sum(1).bfloat16()
             assert torch.equal(rd.token_sum(y, top).cpu(), total)
             shared = torch.linspace(-2, 2, m * rows).reshape(m, rows).bfloat16()
             assert torch.equal(rd.token_sum_shared(y, shared.cuda(), top).cpu(), total + shared)
@@ -266,7 +319,8 @@ def test_wheel_entry_points_on_rdna():
     scale = torch.ones(1, 1, rows, device="cuda")
     actual = rd.forward(one.to("cuda"), tab.cuda(), scale, a.cuda(), sa.cuda())
     w = decode_rdna_fragment(one, tab)[0, 0].view(torch.float8_e4m3fn).float()
-    assert torch.equal(actual.cpu(), ((a.float() @ w.T) * sa[:, None]).bfloat16())
+    mag = (a.float().abs() @ w.T.abs())[None] if arch == "gfx1151" else None
+    check_projection(actual, *projection_reference((a.float() @ w.T)[None], mag, sa[:, None], 1.))
 
     tokens = 16 * 257
     ids = (torch.arange(tokens) % 2).reshape(-1, 1)
@@ -293,7 +347,8 @@ def test_dense_split_k_matches_one_slice_and_window_replay():
     from tessera import rdna_regdirect as rd
     from tessera.rdna_fragment_wire import decode_rdna_fragment, repack_codes
 
-    if rd.rdna_quant.probed_platform_token(0, torch) not in rd.rdna_quant.SUPPORTED_RDNA_ARCHS:
+    arch = rd.rdna_quant.probed_platform_token(0, torch)
+    if arch not in rd.rdna_quant.SUPPORTED_RDNA_ARCHS:
         pytest.skip("requires gfx1151 or gfx1201")
     class RecordPartials(TorchDispatchMode):
         def __torch_dispatch__(self, op, types, args=(), kwargs=None):
@@ -306,7 +361,11 @@ def test_dense_split_k_matches_one_slice_and_window_replay():
     k, n = 16 * len(steps), 67
     # A contiguous view with a one-byte offset exercises the direct-load alignment boundary.
     xbytes = torch.empty(65 * k + 1, dtype=torch.uint8, device="cuda")[1:].view(65, k)
-    x = (torch.arange(65 * k).reshape(65, k) % 5 - 2).to(torch.float8_e4m3fn)
+    x = torch.arange(65 * k).reshape(65, k) % 5 - 2
+    # One nonzero K term keeps this row exact even when other rows cancel.
+    x[0].zero_()
+    x[0, 0] = 1
+    x = x.to(torch.float8_e4m3fn)
     xbytes.copy_(x.view(torch.uint8))
     sa = torch.linspace(.125, .25, 65)
     for p, group in ((1, "down"), (2, "gate_up")):
@@ -318,12 +377,12 @@ def test_dense_split_k_matches_one_slice_and_window_replay():
         table = torch.empty(tables.numel() + 1, device="cuda", dtype=torch.uint8)[1:].view_as(tables)
         table.copy_(tables)
         sw = torch.linspace(.25, 1., p * n).reshape(1, p, n)
-        dots = ((x.float() @ w.transpose(1, 2)) * sa[:, None] * sw[0, :, None, :]).bfloat16()
-        if p == 2:
-            expected = reference_swiglu(*dots, float("inf"))
-        else:
-            expected = dots[0]
+        mat = w.transpose(1, 2)
+        mag = x.float().abs() @ mat.abs() if arch == "gfx1151" else None
+        reference = projection_reference(x.float() @ mat, mag, sa[:, None], sw[0, :, None, :],
+                                         limit=float("inf") if p == 2 else None)
         single = rd.forward(wire, table, sw.cuda(), xbytes, sa.cuda())
+        check_projection(single, *reference)
         for m in (1, 2, 4, 8, 16, 17, 32, 33, 64, 65):
             args = (wire, table, sw.cuda(), xbytes[:m], sa[:m].cuda())
             partials = []
@@ -337,13 +396,20 @@ def test_dense_split_k_matches_one_slice_and_window_replay():
                 for i in range(splits):
                     groups = perm[i * len(perm) // splits:(i + 1) * len(perm) // splits]
                     cols = (groups[:, None] * 16 + torch.arange(16)).flatten()
-                    want = x.float()[:m, cols] @ w[:, :, cols].transpose(1, 2)
-                    assert torch.equal(scratch[i].cpu(), want)
+                    act, mat_slice = x.float()[:m, cols], w[:, :, cols].transpose(1, 2)
+                    want, got = act @ mat_slice, scratch[i].cpu()
+                    if arch == "gfx1151":
+                        radius = dot_radius(want, act.abs() @ mat_slice.abs())
+                        assert ((got - want).abs() <= radius).all()
+                    else:
+                        assert torch.equal(got, want)
             else:
                 assert not partials
             ids = torch.zeros(m, 1, device="cuda", dtype=torch.int32)
             routed = rd.forward(*args, routing=rd.route(ids, torch.ones_like(ids).float(), 1),
                                 a_row_mode=0, mul_weight=False)
-            assert torch.equal(routed, single[:m])
-            assert torch.equal(dense, single[:m])
-            assert torch.equal(dense.cpu(), expected[:m])
+            if arch == "gfx1201":
+                assert torch.equal(routed, single[:m])
+                assert torch.equal(dense, single[:m])
+            for result in (dense, routed):
+                check_projection(result, *(v[:m] for v in reference))

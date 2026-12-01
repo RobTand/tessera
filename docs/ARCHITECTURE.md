@@ -557,13 +557,13 @@ Sum rates across experts and groups. Et and Pt count physical tables along each 
 A layer can pass Et=0 when an earlier layer already counted its checkpoint-wide table.
 
 The kernel uses the Wave32 primitives and JIT loader in §5.3.2.
-`gfx1201` consumes E4M3FN directly. `gfx1151` widens both K halves to FP16.
-Verification on `gfx1151` is compile-only. This kernel has never run on `gfx1151` hardware.
-Each lane loads eight activation bytes from global memory. The K loop uses registers and has no workgroup barriers.
-LDS holds only the physical tables, `Pt * 2**L` bytes per workgroup. At L=14 one table occupies 16,384 bytes.
-In 64 KiB per CU (128 KiB per WGP) LDS mode, four single-table workgroups fit per CU and eight per WGP.
-Two tables halve these counts. Adjacent blocks share the N tiles of one expert's M tile.
-Each block copies its physical tables into its own LDS allocation once, 16 bytes per thread per iteration.
+On `gfx1201`, each lane loads eight E4M3FN activation bytes. WMMA takes FP8 operands.
+On `gfx1151`, each lane loads the full 16-byte activation row. WMMA takes FP16 operands.
+The workgroup widens the weight table to FP16 once. A 256-entry LDS table widens activations.
+Two L14 weight tables fill the 64 KiB workgroup limit. This variant widens activations in registers.
+At L14, forward uses 16,384 or 32,768 LDS bytes on `gfx1201` and 33,280 or 65,536 on `gfx1151`.
+DUMP uses the original byte tables on both targets. The K loop has no workgroup barriers.
+Adjacent blocks share the N tiles of one expert's M tile. Each block reads its table once, 16 bytes per thread per iteration.
 
 Dense down uses 16, 32 or 64 activation rows per tile. Dense gate/up uses 16 or 32.
 Each wave decodes a weight fragment once for all the activation rows in its tile.
@@ -573,17 +573,21 @@ It dispatches once per contiguous rate run. Each half-wave reads one 16-byte see
 The lane's shift discards seed bits outside the window.
 At R4, three 16-lane shifts build the histories for all eight columns. Forward loads the next group's wire and activations before consuming the current group.
 
-Dense calls with up to eight rows can use 2, 4, 8 or 16 K slices to fill 512 workgroups.
-Other dense calls with up to 32 rows and routed calls can use two or four slices to fill 256 workgroups.
+The launcher queries HIP for the resident block count of the L14 single-table, 16-row forward kernel on the selected device.
+Dense calls with up to eight rows can use 2, 4, 8 or 16 K slices to fill twice that capacity.
+Other dense calls with up to 32 rows and routed calls can use two or four slices to fill one resident grid.
 The planner requires at least 32 K groups and eight groups per slice. For routing it bounds the tile count from the route and expert counts.
 Each slice writes FP32 partials in sorted route order. A second kernel sums slices in order before scales, SwiGLU and BF16 rounding.
 It processes four adjacent columns together when the row width and output alignment permit it.
-Different slice counts change the FP32 summation order. Device tests compare each count with one slice on exact dot products.
+Different slice counts change the FP32 summation order. Device tests compare each count with an independent scalar reference.
+On `gfx1201` the exact-product fixtures require bit parity. On `gfx1151`, signed cancellation in FP16 WMMA can leave a residual.
+For these dots the tests allow an FP32 error of `max(1e-5, 2e-6 * sum(abs(a*w)))` and propagate that interval through BF16 rounding.
+Isolated products, non-cancelling dots, DUMP and ordered route sums require exact results on both targets.
 
 `route` sorts routes. Gate/up writes sorted BF16 rows after SwiGLU. Down writes weighted BF16 rows in flat route order.
 `token_sum_shared` rounds the ordered route sum to BF16 before adding the shared expert. `dump` decodes each expert independently.
 The serving plugin has no entry for this kernel. Flux submits the CPU tests to BuildBuddy.
-The coordinator schedules the `gfx1201` device comparisons and the `gfx1151 --compile-only` check with `tests/csrc/check_rdna_regdirect.py`.
+`tests/csrc/check_rdna_regdirect.py` checks compiler resources on both targets. Its device mode also checks the output on the selected GPU.
 
 ## Register-direct fragment wire (stage 1; not a serving path)
 

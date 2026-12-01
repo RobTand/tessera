@@ -17,12 +17,19 @@ def _count(value, field):
         raise GrammarError(f"RDNA {field} must be an integer") from None
 
 
-def lds_bytes(window_bits, tables_per_expert):
-    """Return the LDS bytes occupied by the physical tables in one workgroup."""
+def lds_bytes(window_bits, tables_per_expert, *, arch="gfx1201", dump=False):
+    """Return the static LDS allocation for one workgroup."""
     tables_per_expert = _count(tables_per_expert, "tables_per_expert")
     if tables_per_expert not in (1, 2):
         raise GrammarError("RDNA LDS needs one or two tables per expert")
-    return tables_per_expert * _window(window_bits)
+    if arch not in rdna_quant.SUPPORTED_RDNA_ARCHS:
+        raise GrammarError(f"unsupported RDNA LDS architecture {arch}")
+    size = tables_per_expert * _window(window_bits)
+    if arch == "gfx1151" and not dump:
+        size *= 2
+        if size < 65536:
+            size += 512
+    return size
 
 
 def resident_bytes(rows, rates, *, projection_group, window_bits, experts=None, table_experts=None, tables_per_expert=None):

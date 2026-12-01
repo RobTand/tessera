@@ -51,22 +51,34 @@ __device__ __forceinline__ uint16_t output(const Params& p, float gate, float up
 
 #if defined(TESSERA_RDNA_GFX11) || defined(TESSERA_RDNA_GFX12)
 #if defined(TESSERA_RDNA_GFX11)
-__device__ __forceinline__ Fp16Fragment operand(uint64_t bytes, int lane) {
+using TableEntry = uint16_t;
+using Activation = Vec<uint8_t, 16>;
+using Operand = Fp16Fragment;
+__device__ __forceinline__ Operand weight_operand(Vec<uint32_t, 4> local, int lane) {
     Vec<uint32_t, 8> words;
     #pragma unroll
     for (int pair = 0; pair < 4; ++pair) {
-        uint32_t lo = e4m3fn_to_fp16_bits(bytes >> (16 * pair));
-        uint32_t hi = e4m3fn_to_fp16_bits(bytes >> (16 * pair + 8));
-        uint32_t local = lo | (hi << 16);
-        uint32_t other = __shfl_xor(local, 16, 32);
-        words[pair] = lane < 16 ? local : other;
-        words[pair + 4] = lane < 16 ? other : local;
+        uint32_t other = __shfl_xor(local[pair], 16, 32);
+        words[pair] = lane < 16 ? local[pair] : other;
+        words[pair + 4] = lane < 16 ? other : local[pair];
     }
     return __builtin_bit_cast(Fp16Fragment, words);
 }
+template<bool UseLut>
+__device__ __forceinline__ Operand activation_operand(Activation bytes, const TableEntry* lut) {
+    Vec<uint16_t, 16> halves;
+    #pragma unroll
+    for (int i = 0; i < 16; ++i)
+        halves[i] = UseLut ? lut[bytes[i]] : e4m3fn_to_fp16_bits(bytes[i]);
+    return __builtin_bit_cast(Fp16Fragment, halves);
+}
 #define RDNA_WMMA wmma_f32_fp16
 #else
-__device__ __forceinline__ uint64_t operand(uint64_t bytes, int) { return bytes; }
+using TableEntry = uint8_t;
+using Activation = uint64_t;
+using Operand = uint64_t;
+__device__ __forceinline__ Operand weight_operand(uint64_t bytes, int) { return bytes; }
+template<bool> __device__ __forceinline__ Operand activation_operand(Activation bytes, const TableEntry*) { return bytes; }
 #define RDNA_WMMA wmma_f32_fp8
 #endif
 
@@ -94,8 +106,8 @@ __device__ __forceinline__ unsigned window(unsigned x) {
 }
 
 using History = Vec<uint16_t, 8>;
-template<int L, int R>
-__device__ __forceinline__ uint64_t decode8(uint64_t bits, History history, const uint8_t* table, int lane) {
+template<int L, int R, class Entry>
+__device__ __forceinline__ auto decode8(uint64_t bits, History history, const Entry* table, int lane) {
     unsigned shift = min((1 + (lane & 15)) * R, 16);
     uint32_t pairs[2], older[2];
     if constexpr (R == 4) {
@@ -119,12 +131,19 @@ __device__ __forceinline__ uint64_t decode8(uint64_t bits, History history, cons
         state |= unsigned(history[j]) << shift;
         bytes[j] = table[state & ((1u << L) - 1)];
     }
-    auto pack = [&](int i) {
-        auto lo = __builtin_amdgcn_perm(bytes[i + 1], bytes[i], 0x0400);
-        auto hi = __builtin_amdgcn_perm(bytes[i + 3], bytes[i + 2], 0x0400);
-        return unsigned(__builtin_amdgcn_perm(hi, lo, 0x05040100));
-    };
-    return pack(0) | (uint64_t(pack(4)) << 32);
+    if constexpr (sizeof(Entry) == 2) {
+        Vec<uint32_t, 4> pairs;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) pairs[i] = bytes[2 * i] | (bytes[2 * i + 1] << 16);
+        return pairs;
+    } else {
+        auto pack = [&](int i) {
+            auto lo = __builtin_amdgcn_perm(bytes[i + 1], bytes[i], 0x0400);
+            auto hi = __builtin_amdgcn_perm(bytes[i + 3], bytes[i + 2], 0x0400);
+            return unsigned(__builtin_amdgcn_perm(hi, lo, 0x05040100));
+        };
+        return pack(0) | (uint64_t(pack(4)) << 32);
+    }
 }
 
 __device__ __forceinline__ int expert_for(const int* prefix, int experts, unsigned item) {
@@ -154,7 +173,9 @@ template<int L, int P, int NT, int MT, bool Dump>
 __global__ __launch_bounds__(128) void kernel(Params p, unsigned items) {
 #if defined(TESSERA_RDNA_GFX11) || defined(TESSERA_RDNA_GFX12)
     constexpr int size = 1 << L, bm = 16 * MT;
-    __shared__ __align__(16) uint8_t table[NT * size];
+    using Entry = std::conditional_t<Dump, uint8_t, TableEntry>;
+    constexpr bool act_lut = sizeof(Entry) == 2 && (NT * size + 256) * sizeof(Entry) <= 65536;
+    __shared__ __align__(16) Entry table[NT * size + (act_lut ? 256 : 0)];
     int tid = threadIdx.x, lane = tid % 32, wave = tid / 32;
     unsigned tiles = (unsigned(p.rows) + 63) / 64;
     int64_t k = int64_t(p.groups) * 16;
@@ -177,8 +198,25 @@ __global__ __launch_bounds__(128) void kernel(Params p, unsigned items) {
     int physical = p.table_experts == 1 ? 0 : e;
     auto src = p.tables + int64_t(physical) * NT * size;
     #pragma clang loop unroll(disable)
-    for (int i = tid * 16; i < NT * size; i += 128 * 16)
-        __builtin_memcpy(__builtin_assume_aligned(table + i, 16), __builtin_assume_aligned(src + i, 16), 16);
+    for (int i = tid * 16; i < NT * size; i += 128 * 16) {
+        if constexpr (sizeof(Entry) == 1) {
+            __builtin_memcpy(__builtin_assume_aligned(table + i, 16), __builtin_assume_aligned(src + i, 16), 16);
+        } else {
+            Vec<uint8_t, 16> bytes;
+            __builtin_memcpy(&bytes, __builtin_assume_aligned(src + i, 16), 16);
+            #pragma unroll
+            for (int half = 0; half < 2; ++half) {
+                Vec<uint16_t, 8> entries;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) entries[j] = e4m3fn_to_fp16_bits(bytes[half * 8 + j]);
+                __builtin_memcpy(__builtin_assume_aligned(table + i + half * 8, 16), &entries, 16);
+            }
+        }
+    }
+    if constexpr (act_lut) {
+        table[NT * size + tid] = e4m3fn_to_fp16_bits(tid);
+        table[NT * size + tid + 128] = e4m3fn_to_fp16_bits(tid + 128);
+    }
     __syncthreads();
     const int available = end - begin;
     const uint8_t* x[MT] = {};
@@ -188,7 +226,7 @@ __global__ __launch_bounds__(128) void kernel(Params p, unsigned items) {
             int offset = 16 * m + (lane & 15);
             // WMMA rows are independent. Discarded lanes can read the last valid row.
             int pos = begin + min(offset, available - 1), flat = p.sorted ? p.sorted[pos] : pos;
-            x[m] = p.x + arow(p, pos, flat) * k + wmma_k_fp8(lane, 0);
+            x[m] = p.x + arow(p, pos, flat) * k + (sizeof(Activation) == 8 ? wmma_k_fp8(lane, 0) : 0);
         }
     }
     const int* prefix = p.rate_offsets + int64_t(e) * (p.groups + 1);
@@ -205,7 +243,8 @@ __global__ __launch_bounds__(128) void kernel(Params p, unsigned items) {
                 constexpr int R = decltype(tag)::value;
                 const uint32_t* first = plane + (int64_t(prefix[s]) + wave * (8 * R) / 32) * 32 + lane;
                 struct Group {
-                    uint64_t bits[P], a[MT];
+                    uint64_t bits[P];
+                    Activation a[MT];
                     History history[P];
                     int64_t col;
                 };
@@ -222,12 +261,12 @@ __global__ __launch_bounds__(128) void kernel(Params p, unsigned items) {
                     if constexpr (!Dump) {
                         #pragma unroll
                         for (int m = 0; m < MT; ++m)
-                            __builtin_memcpy(&g.a[m], __builtin_assume_aligned(x[m] + g.col, 8), 8);
+                            __builtin_memcpy(&g.a[m], __builtin_assume_aligned(x[m] + g.col, sizeof(Activation)), sizeof(Activation));
                     }
                     return g;
                 };
                 auto consume = [&](const Group& g) {
-                    decltype(operand(0, lane)) b[P];
+                    Operand b[P];
                     #pragma unroll
                     for (int proj = 0; proj < P; ++proj) {
                         auto bytes = decode8<L, R>(g.bits[proj], g.history[proj],
@@ -237,13 +276,13 @@ __global__ __launch_bounds__(128) void kernel(Params p, unsigned items) {
                                 auto dest = p.dump + ((int64_t(e) * P + proj) * p.rows + n) * k;
                                 __builtin_memcpy(dest + g.col + wmma_k_fp8(lane, 0), &bytes, 8);
                             }
-                        } else b[proj] = operand(bytes, lane);
+                        } else b[proj] = weight_operand(bytes, lane);
                     }
                     if constexpr (!Dump) {
                         #pragma unroll
                         for (int m = 0; m < MT; ++m) {
                             if (m && 16 * m >= available) continue;
-                            auto a = operand(g.a[m], lane);
+                            auto a = activation_operand<act_lut>(g.a[m], table + NT * size);
                             #pragma unroll
                             for (int proj = 0; proj < P; ++proj)
                                 acc[proj][m] = RDNA_WMMA(a, b[proj], acc[proj][m]);
@@ -295,6 +334,14 @@ __global__ __launch_bounds__(128) void kernel(Params p, unsigned items) {
 #endif
 }
 
+// HIP accounts for the kernel's VGPRs, LDS and the device's CU or WGP scheduling mode.
+inline hipError_t resident_workgroups(int processors, int& count) {
+    int active;
+    auto status = hipOccupancyMaxActiveBlocksPerMultiprocessor(&active, kernel<14, 1, 1, 1, false>, 128, 0);
+    if (status == hipSuccess) count = active * processors;
+    return status;
+}
+
 template<int P, int V>
 __global__ void reduce_splits(Params p, int splits, unsigned chunks) {
 #if defined(TESSERA_RDNA_GFX11) || defined(TESSERA_RDNA_GFX12)
@@ -327,7 +374,7 @@ __global__ void reduce_splits(Params p, int splits, unsigned chunks) {
 
 template<int P, int NT, int MT, bool Dump>
 inline hipError_t launch_window(Params p, LaunchShape shape, hipStream_t stream) {
-    #define RDNA_WINDOW(L) case L: hipLaunchKernelGGL((kernel<L, P, NT, MT, Dump>), dim3(shape.blocks(), shape.splits), dim3(128), \
+    #define RDNA_WINDOW(L) case L: hipLaunchKernelGGL((kernel<L, P, NT, MT, Dump>), dim3(shape.blocks, shape.splits), dim3(128), \
         0, stream, p, shape.items); break
     switch (p.window) {
         RDNA_WINDOW(10); RDNA_WINDOW(11); RDNA_WINDOW(12); RDNA_WINDOW(13); RDNA_WINDOW(14);
@@ -411,13 +458,27 @@ at::Tensor aligned(const at::Tensor& t, uintptr_t bytes) {
     return reinterpret_cast<uintptr_t>(t.const_data_ptr()) % bytes ? t.clone() : t;
 }
 
+struct DeviceLimits { int groups, activation_alignment; };
+
+DeviceLimits device_limits(int device) {
+    thread_local int previous = -1;
+    thread_local DeviceLimits limits{};
+    if (device != previous) {
+        hipDeviceProp_t props;
+        C10_HIP_CHECK(hipGetDeviceProperties(&props, device));
+        TORCH_CHECK(props.warpSize == 32, "RDNA requires wave32");
+        C10_HIP_CHECK(resident_workgroups(props.multiProcessorCount, limits.groups));
+        limits.activation_alignment = __builtin_strncmp(props.gcnArchName, "gfx1151", 7) == 0 ? 16 : 8;
+        previous = device;
+    }
+    return limits;
+}
+
 void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at::Tensor out,
          int rows, int window, int top_k, int a_mode, float limit, int routed_bm) {
     TORCH_CHECK(out.is_cuda() && out.is_contiguous(), "RDNA requires contiguous ROCm output");
     const c10::DeviceGuard guard(out.device());
-    int wave;
-    C10_HIP_CHECK(hipDeviceGetAttribute(&wave, hipDeviceAttributeWarpSize, out.device().index()));
-    TORCH_CHECK(wave == 32, "RDNA requires wave32");
+    auto limits = device_limits(out.device().index());
     require_planes(wire, out); require_planes(inputs, out); require_planes(routing, out);
     TORCH_CHECK(wire.size() == 6 && wire[1].dim() == 6 && wire[5].dim() == 3, "invalid RDNA wire or tables");
     const auto seeds = aligned(wire[1], 16);
@@ -447,7 +508,7 @@ void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at:
         int a_rows = a_mode == 0 ? p.routes / top_k : p.routes;
         TORCH_CHECK(inputs[0].sizes() == at::IntArrayRef({a_rows, 16LL * groups}) && inputs[1].numel() == a_rows &&
                     inputs[2].sizes() == at::IntArrayRef({e, proj, rows}), "invalid RDNA activation or scale shape");
-        x = aligned(inputs[0], 8);
+        x = aligned(inputs[0], limits.activation_alignment);
         p.x = x.const_data_ptr<uint8_t>(); p.a_scale = inputs[1].const_data_ptr<float>();
         p.w_scale = inputs[2].const_data_ptr<float>();
         p.out = reinterpret_cast<uint16_t*>(out.mutable_data_ptr<at::BFloat16>());
@@ -466,7 +527,7 @@ void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at:
             }
         }
     }
-    auto shape = launch_shape(rows, p.routes, e, proj, groups, routing.empty() ? 0 : routed_bm, dump);
+    auto shape = launch_shape(rows, p.routes, e, proj, groups, routing.empty() ? 0 : routed_bm, dump, limits.groups);
     if (shape.splits > 1) {
         partials = at::empty({shape.splits, proj, p.routes, rows}, out.options().dtype(at::kFloat));
         p.partials = partials.mutable_data_ptr<float>();
