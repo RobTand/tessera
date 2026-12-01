@@ -1,4 +1,6 @@
 # Check PRs in queue order. Check up to two drafts of up to four PRs each.
+# PRs touching tools/ci/gate_quarantine.json run alone (batch_size: 1) so
+# quarantine-only policy checks are never combined with code PRs.
 # Each draft includes earlier batches and needs a passing "gate".
 # Add "queue" to enter the queue. Remove it to dequeue.
 # Mergify retries failed checks once. After dequeue, use "@mergifyio queue".
@@ -24,11 +26,27 @@ merge_queue:
   dequeued_label: dequeued
 
 queue_rules:
+  - name: quarantine
+    queue_conditions:
+      - base = master
+      - -draft
+      - label = queue
+      - files = tools/ci/gate_quarantine.json
+      - check-success = branch rule
+      - check-success = pr-gate
+    merge_conditions:
+      - check-success = gate
+    merge_method: merge
+    batch_size: 1
+    max_checks_retries: 1
+    checks_timeout: 30 minutes
+
   - name: default
     queue_conditions:
       - base = master
       - -draft
       - label = queue
+      - files != tools/ci/gate_quarantine.json
       - check-success = branch rule
       - check-success = pr-gate
     merge_conditions:

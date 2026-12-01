@@ -4,6 +4,7 @@ The merge gate runs on Bazel through BuildBuddy (#1589); [docs/bazel.md](bazel.m
 `.github/workflows/gate.yml` keeps the required check names: `pr-gate` on ordinary pull requests, needed to queue, and `gate` on Mergify's batch drafts, needed to merge. It has three working jobs.
 
 Mergify checks up to four PRs per batch (`batch_size: 4`) and up to two drafts at once (`max_parallel_checks: 2`).
+PRs touching `tools/ci/gate_quarantine.json` match the `quarantine` queue rule (`batch_size: 1`) ahead of `default` so quarantine-only policy checks are never combined with code PRs in one batch.
 In `mode: serial`, each draft includes all batches ahead of it.
 Mergify retries failed checks once (`max_checks_retries: 1`).
 

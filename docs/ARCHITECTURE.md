@@ -10405,7 +10405,7 @@ over a 7-hour window of merges; a red window is bisected per merge with `--faile
 Only gate fallback permits six concurrent shard runs per controller,
 each with `--jobs=16`; all other paths stay serial.
 Mergify uses `mode: serial` and checks up to two drafts (`max_parallel_checks: 2`).
-Each draft has up to four PRs (`batch_size: 4`) and includes earlier batches.
+Each default draft has up to four PRs (`batch_size: 4`) and includes earlier batches; PRs touching `tools/ci/gate_quarantine.json` use a preceding `quarantine` queue rule with `batch_size: 1` so quarantine-only policy checks stay isolated from code PRs.
 Mergify retries failed checks once (`max_checks_retries: 1`). Each check has a 30-minute timeout.
 Two fallback gates can run twelve shards. Excess demand queues on executors.
 Six shards (Rob, 2026-11-06) aim for at most 25 minutes per shard inside the 30-minute queue timeout. If six shards exceed 45 minutes, report completed/total targets, wall time and

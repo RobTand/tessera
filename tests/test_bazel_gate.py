@@ -340,10 +340,23 @@ def test_the_workflow_keeps_its_check_names_and_uses_local_git_refs():
 def test_mergify_checks_speculative_batches_and_keeps_the_tl3b_contract():
     text = (ROOT / '.mergify.yml').read_text()
     commands = text.split('\ncommands_restrictions:\n', 1)[1].split('\nmerge_queue:\n', 1)[0]
+    queue_rules = text.split('\nqueue_rules:\n', 1)[1].split('\npull_request_rules:\n', 1)[0]
     assert '\nscopes:' not in '\n' + text
-    for entry in ('mode: serial', 'max_parallel_checks: 2', 'batch_size: 4', 'max_checks_retries: 1',
-                  'label = queue', 'queued_label: queued', 'dequeued_label: dequeued',
-                  'check-success = branch rule', 'check-success = pr-gate', 'check-success = gate'):
+    # With skip_intermediate_results, a passing batch merges earlier batches whose diffs checking_base_sha omits.
+    assert 'skip_intermediate_results' not in text
+    assert queue_rules.startswith('  - name: quarantine\n')
+    assert '\n  - name: default\n' in queue_rules
+    quarantine_rule, default_rule = queue_rules.split('\n  - name: default\n', 1)
+    assert '      - files = tools/ci/gate_quarantine.json\n' in quarantine_rule
+    assert '    batch_size: 1\n' in quarantine_rule
+    assert '      - files != tools/ci/gate_quarantine.json\n' in default_rule
+    assert '    batch_size: 4\n' in default_rule
+    for rule in (quarantine_rule, default_rule):
+        for entry in ('label = queue', 'check-success = branch rule', 'check-success = pr-gate',
+                      'check-success = gate', 'max_checks_retries: 1', 'checks_timeout: 30 minutes'):
+            assert entry in rule
+    for entry in ('mode: serial', 'max_parallel_checks: 2',
+                  'queued_label: queued', 'dequeued_label: dequeued'):
         assert entry in text
     for command in ('queue', 'requeue'):
         assert f'  {command}:\n    conditions:\n      - or:\n' in commands
