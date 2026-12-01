@@ -412,7 +412,7 @@ class FusedRoutedE2M1MoE:
         return ROUTED_FUSED_WINDOW_E2M1_SYMBOL, DECODER_NATIVE_ROUTED_FUSED_WINDOW_E2M1
 
     def named_tensors(self):
-        """Every retained native input and work counter, by reference."""
+        """The retained native inputs and the priced two-element counter table."""
         for part in ("gate", "up", "down"):
             bundle = getattr(self, part)
             for field in dataclasses.fields(bundle):

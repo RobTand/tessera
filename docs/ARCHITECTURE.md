@@ -7540,7 +7540,8 @@ placement and its fixed-order output sum.
 
 The dense and routed owners declare every retained tensor by reference.
 Resident prices include code tables, packed words, scale planes, incoming
-state, run metadata, descriptors, epilogue ratios, and native work counters.
+state, run metadata, descriptors, and epilogue ratios. The routed E2M1 price
+includes its retained two-element counter table. Each launch allocates its own work counter.
 They do not charge a materialized whole weight or obsolete TCQ tables.
 Historical A4ExpertAxis destination and shared-LUT receipts remain history;
 they do not describe the current WINDOW owner.
