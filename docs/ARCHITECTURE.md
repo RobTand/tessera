@@ -611,9 +611,12 @@ when the physical table changes. Dense down reuses weights for 16, 32 or
 64 activation rows. Gate/up and routed down use 16 or 32. Routed calls use
 the prefix for their tile height. Dense down uses 32 rows when the 64-row
 grid would leave capacity idle. With at least 32 K groups, dense calls can
-split K into two, four or eight slices to fill the WGP budget.
-The reduction sums FP32 partials in slice order before the epilogue. A change
-in batch size or a switch to routed execution can change FP32 summation order.
+split K into two, four or eight slices. HIP reports how many blocks of the
+selected kernel fit on each WGP, including its register, wave and LDS limits.
+Batch size, L, Pt, WGP count and kernel occupancy determine the slice count.
+The reduction sums FP32 partials in slice order before the epilogue. Changes
+in batch size, routing or device can change that order. The same input can
+therefore round to different BF16 outputs on `gfx1151` and `gfx1201`.
 
 For E experts, P projections, G groups, T = ceil(rows/64), and physical table
 axes Et and Pt, `resident_bytes` charges

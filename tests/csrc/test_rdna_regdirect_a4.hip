@@ -6,10 +6,21 @@
 
 int main() {
     using tessera::rdna::a4::launch_shape;
+    // Supply hypothetical kernel occupancies for both WGP counts. Four
+    // Wave32 waves per block and 64 waves per WGP permit at most 16 blocks.
+    for (int wgps : {20, 32}) for (int L : {10, 12, 14}) {
+        const int resident = L == 14 ? 8 : 12;
+        auto occupancy = [=](int mt) { return mt == 4 ? 4 : resident; };
+        auto s = launch_shape(4096, 64, 1, 1, 256, 0, false, wgps, occupancy);
+        assert(s.mt == 2 && s.splits == (wgps * resident <= 256 ? 2 : 4));
+        assert(s.blocks * s.splits <= unsigned(wgps * resident));
+        auto wide = launch_shape(4096, 128, 1, 1, 256, 0, false, wgps, occupancy);
+        assert(wide.mt == 2 && wide.splits == (wgps * resident <= 256 ? 1 : 2));
+    }
     for (int nt : {1, 2}) {
         int budget = 32 * 8 / nt;
         auto plan = [&](int n, int m, int p, int g=32, int bm=0) {
-            return launch_shape(n, m, 1, p, g, bm, false, 32, 65536, nt * 16384);
+            return launch_shape(n, m, 1, p, g, bm, false, 32, [=](int) { return 8 / nt; });
         };
         for (int m : {0, 1, 16, 17, 32, 33, 64, 65}) for (int p : {1, 2}) {
             auto s = plan(66, m, p);
@@ -144,7 +155,10 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
     const int K = 16 * G;
     const int top = E == 1 ? 1 : 3, routes = M * top, size = 1 << L;
     int bm = E == 1 ? 0 : (routes > 16 * E ? 32 : 16);
-    auto shape = launch_shape(N, routes, E, P, G, bm, dump_only, 32, 65536, NT * size);
+    LaunchShape shape;
+    int device;
+    check(hipGetDevice(&device));
+    check(device_shape(device, L, NT, N, routes, E, P, G, bm, dump_only, shape));
     std::mt19937 gen(1049 + L);
     std::vector<int32_t> words, perm, sums;
     std::vector<int64_t> expert_offsets{0};
@@ -343,6 +357,11 @@ int main() {
     auto arch = std::string(prop.gcnArchName).substr(0, 7);
     rdna3 = arch == "gfx1151";
     if ((!rdna3 && arch != "gfx1201") || prop.warpSize != 32) return 1;
+    for (int L : {10, 12, 14}) for (int M : {64, 128}) {
+        LaunchShape s;
+        check(device_shape(0, L, 1, 4096, M, 1, 1, 256, 0, false, s));
+        std::printf("dense N=K=4096 L=%d M=%d BM=%d SK=%d blocks=%u\n", L, M, 16*s.mt, s.splits, s.blocks);
+    }
     for (int L : {10, 11, 12, 13, 14}) for (int P : {1, 2})
         for (int tables = 1; tables <= P; ++tables) exercise(L, 4, P, tables, 0, 0, true);
     for (int M : {0, 1, 5, 16, 17, 33}) {

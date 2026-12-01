@@ -309,39 +309,62 @@ __global__ void reduce_splits(Params p, int splits) {
 }
 
 template<int P, int NT, int MT, bool Dump>
-inline hipError_t launch_window(Params p, LaunchShape shape, hipStream_t stream) {
-    #define RDNA_WINDOW(L) case L: hipLaunchKernelGGL((kernel<L, P, NT, MT, Dump>), dim3(shape.blocks, shape.splits), dim3(128), \
-        0, stream, p, unsigned(shape.tiles / ((p.rows - 1) / 64 + 1))); break
-    switch (p.window) {
+inline const void* window_kernel(int window) {
+    #define RDNA_WINDOW(L) case L: return reinterpret_cast<const void*>(kernel<L, P, NT, MT, Dump>)
+    switch (window) {
         RDNA_WINDOW(10); RDNA_WINDOW(11); RDNA_WINDOW(12); RDNA_WINDOW(13); RDNA_WINDOW(14);
-        default: return hipErrorInvalidValue;
+        default: return nullptr;
     }
     #undef RDNA_WINDOW
-    return hipGetLastError();
 }
 
 template<int P, int NT>
-inline hipError_t launch_tiles(Params p, LaunchShape shape, bool dump, hipStream_t stream) {
-    if (dump) return launch_window<P, NT, 1, true>(p, shape, stream);
-    hipError_t status;
-    if (shape.mt == 1) status = launch_window<P, NT, 1, false>(p, shape, stream);
-    else if (shape.mt == 2) status = launch_window<P, NT, 2, false>(p, shape, stream);
-    else if constexpr (P == 1) status = launch_window<1, NT, 4, false>(p, shape, stream);
-    else return hipErrorInvalidValue;
-    if (status != hipSuccess || shape.splits == 1) return status;
-    auto blocks = (int64_t(p.routes) * p.rows + 127) / 128;
-    hipLaunchKernelGGL((reduce_splits<P>), dim3(unsigned(blocks < INT32_MAX ? blocks : INT32_MAX)), dim3(128),
-                       0, stream, p, shape.splits);
-    return hipGetLastError();
+inline const void* tile_kernel(int window, int mt, bool dump) {
+    if (dump) return window_kernel<P, NT, 1, true>(window);
+    if (mt == 1) return window_kernel<P, NT, 1, false>(window);
+    if (mt == 2) return window_kernel<P, NT, 2, false>(window);
+    if constexpr (P == 1) return window_kernel<1, NT, 4, false>(window);
+    return nullptr;
+}
+
+inline const void* selected_kernel(int window, int p, int nt, int mt, bool dump) {
+    if (p == 1 && nt == 1) return tile_kernel<1, 1>(window, mt, dump);
+    if (p == 2 && nt == 1) return tile_kernel<2, 1>(window, mt, dump);
+    if (p == 2 && nt == 2) return tile_kernel<2, 2>(window, mt, dump);
+    return nullptr;
+}
+
+inline hipError_t device_shape(int device, int window, int nt, int rows, int routes, int experts,
+                               int p, int groups, int bm, bool dump, LaunchShape& shape) {
+    int wgps;
+    hipError_t status = hipDeviceGetAttribute(&wgps, hipDeviceAttributeMultiprocessorCount, device);
+    if (status != hipSuccess) return status;
+    auto occupancy = [&](int mt) {
+        int blocks = 0;
+        if (status != hipSuccess) return blocks;
+        auto fn = selected_kernel(window, p, nt, mt, dump);
+        // The kernel declares the entire code table as static LDS.
+        status = hipOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, fn, 128, 0);
+        if (status == hipSuccess && blocks == 0) status = hipErrorInvalidConfiguration;
+        return blocks;
+    };
+    shape = launch_shape(rows, routes, experts, p, groups, bm, dump, wgps, occupancy);
+    return status;
 }
 
 inline hipError_t launch(Params p, int projections, int tables, bool dump, hipStream_t stream,
                          LaunchShape shape) {
     if (!shape.tiles) return hipSuccess;
-    if (projections == 1 && tables == 1) return launch_tiles<1, 1>(p, shape, dump, stream);
-    if (projections == 2 && tables == 1) return launch_tiles<2, 1>(p, shape, dump, stream);
-    if (projections == 2 && tables == 2) return launch_tiles<2, 2>(p, shape, dump, stream);
-    return hipErrorInvalidValue;
+    const void* fn = selected_kernel(p.window, projections, tables, shape.mt, dump);
+    unsigned items = shape.tiles / ((p.rows - 1) / 64 + 1);
+    void* args[] = {&p, &items};
+    auto status = hipLaunchKernel(fn, dim3(shape.blocks, shape.splits), dim3(128), args, 0, stream);
+    if (status != hipSuccess || shape.splits == 1) return status;
+    auto blocks = (int64_t(p.routes) * p.rows + 127) / 128;
+    dim3 grid(unsigned(blocks < INT32_MAX ? blocks : INT32_MAX));
+    if (projections == 1) hipLaunchKernelGGL((reduce_splits<1>), grid, dim3(128), 0, stream, p, shape.splits);
+    else hipLaunchKernelGGL((reduce_splits<2>), grid, dim3(128), 0, stream, p, shape.splits);
+    return hipGetLastError();
 }
 
 __global__ void sum_kernel(const uint16_t* routed, const uint16_t* shared, uint16_t* out, int64_t count,
@@ -392,12 +415,9 @@ void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at:
          int rows, int window, int top_k, float limit, float input_global, int routed_bm) {
     TORCH_CHECK(out.is_cuda() && out.is_contiguous(), "RDNA requires contiguous ROCm output");
     const c10::DeviceGuard guard(out.device());
-    auto attribute = [&](hipDeviceAttribute_t key) {
-        int value;
-        C10_HIP_CHECK(hipDeviceGetAttribute(&value, key, out.device().index()));
-        return value;
-    };
-    TORCH_CHECK(attribute(hipDeviceAttributeWarpSize) == 32, "RDNA requires Wave32");
+    int wave;
+    C10_HIP_CHECK(hipDeviceGetAttribute(&wave, hipDeviceAttributeWarpSize, out.device().index()));
+    TORCH_CHECK(wave == 32, "RDNA requires Wave32");
     require_planes(wire, out); require_planes(inputs, out); require_planes(routing, out);
     TORCH_CHECK(wire.size() == 9 && wire[1].dim() == 5 && wire[5].dim() == 3, "invalid W4A4 weights");
     const auto& seeds = wire[1];
@@ -439,9 +459,9 @@ void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at:
             if (proj == 1) p.route_weight = routing[3].const_data_ptr<float>();
         }
     }
-    auto shape = launch_shape(rows, p.routes, e, proj, groups, routed_bm, dump,
-                              attribute(hipDeviceAttributeMultiprocessorCount),
-                              attribute(hipDeviceAttributeMaxSharedMemoryPerBlock), nt << window);
+    LaunchShape shape;
+    C10_HIP_CHECK(device_shape(out.device().index(), window, nt, rows, p.routes, e, proj, groups,
+                               routed_bm, dump, shape));
     if (shape.splits > 1) {
         partials = at::empty({shape.splits, proj, p.routes, rows}, out.options().dtype(at::kFloat));
         p.partials = partials.mutable_data_ptr<float>();

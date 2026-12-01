@@ -1,6 +1,7 @@
 """Compare the RDNA W4A4 fragment to the original column streams and scale plane."""
 from dataclasses import replace
 from pathlib import Path
+import os
 import subprocess
 from types import SimpleNamespace
 
@@ -43,7 +44,7 @@ def test_price_refusals(rd, field, value, match):
 def test_launch_geometry(rd, tmp_path):
     root = Path(__file__).resolve().parents[1]
     exe = tmp_path / "launch_shape"
-    subprocess.run(["c++", "-std=c++17", "-x", "c++", "-I", root / "src/tessera/serving/csrc",
+    subprocess.run([os.environ.get("CXX", "c++"), "-std=c++17", "-x", "c++", "-I", root / "src/tessera/serving/csrc",
                     root / "tests/csrc/test_rdna_regdirect_a4.hip", "-o", exe], check=True)
     subprocess.run([exe], check=True)
 

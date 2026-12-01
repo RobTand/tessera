@@ -10,13 +10,16 @@ struct LaunchShape {
     unsigned blocks;
 };
 
+template<class Occupancy>
 inline LaunchShape launch_shape(int rows, int routes, int experts, int p, int groups, int routed_bm,
-                                bool dump, int wgps, int lds_per_cu, int bytes_per_block) {
-    const int capacity = wgps * (2 * lds_per_cu / bytes_per_block);
+                                bool dump, int wgps, Occupancy active_blocks_per_wgp) {
     const int row_tiles = (rows - 1) / 64 + 1;
     int mt = dump ? 1 : routed_bm ? routed_bm / 16 : routes <= 16 ? 1 : (p == 2 || routes <= 32 ? 2 : 4);
+    int capacity = wgps * active_blocks_per_wgp(mt == 4 ? 2 : mt);
     if (mt == 4 && int64_t(row_tiles) * ((int64_t(routes) + 63) / 64) < capacity)
         mt = 2;
+    else if (mt == 4)
+        capacity = wgps * active_blocks_per_wgp(mt);
     const int bm = 16 * mt;
     int64_t items = (int64_t(routes) + bm - 1) / bm;
     if (routed_bm) {
