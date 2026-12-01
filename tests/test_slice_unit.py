@@ -186,7 +186,7 @@ def units():
     return {label: _case(label) for label, *_rest in CASES}
 
 
-def _s6b_unit(device=DEVICE, rows=32):
+def _s6b_unit(device=DEVICE, rows=32, **build_kwargs):
     """A unit over the S6b plane: the older default, still a legal wire."""
     grid = GRIDS["E2M1"]
     torch.manual_seed(11)
@@ -197,7 +197,9 @@ def _s6b_unit(device=DEVICE, rows=32):
         weight, forests, rates, CODE, completion=0, span=2,
         scale_plane=ScalePlaneKind.S6B, body=BodyKind.TCQ, scale_refit=2,
     )
-    _m, _r, blob = build_unit_artifact(unit, "s6b", forests, q256 * grid.arity, CODE)
+    _m, _r, blob = build_unit_artifact(
+        unit, "s6b", forests, q256 * grid.arity, CODE, **build_kwargs
+    )
     return unit, forests, grid, blob
 
 
@@ -1624,7 +1626,8 @@ def test_the_release_element_width_is_one_number(monkeypatch, body, plane):
     assert int(unit.release_code.max()) < grid.size, "codes the grid can name"
 
     _m, _r, blob = build_unit_artifact(
-        unit, "widened-release", forest, q256 * grid.arity, code
+        unit, "widened-release", forest, q256 * grid.arity, code,
+        fixture_id=None,
     )
     parsed = parse_unit_artifact(blob)
     assert torch.equal(parsed.unit.release_code.cpu(), unit.release_code.cpu())
@@ -1654,7 +1657,7 @@ def test_the_block_scale_plane_widths_are_one_number(monkeypatch):
             planes_module.NORMATIVE_ELEMENT_BITS, kind,
             planes_module.NORMATIVE_ELEMENT_BITS[kind] + 1,
         )
-    unit, _forests, _grid, blob = _s6b_unit(device="cpu")
+    unit, _forests, _grid, blob = _s6b_unit(device="cpu", fixture_id=None)
     parsed = _cpu_parse(blob)
     assert unit.scale_base.numel() and unit.scale_refine.numel()
     assert torch.equal(parsed.unit.scale_base.cpu(), unit.scale_base.cpu())
