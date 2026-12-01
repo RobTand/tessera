@@ -149,13 +149,15 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> quantize(at::Tensor x, int64_t te
     return {q, sf, a};
 }
 
+template<bool Aligned>
 __device__ uint32_t word(const uint8_t *p) {
+    if constexpr (Aligned) p = static_cast<const uint8_t*>(__builtin_assume_aligned(p, 4));
     uint32_t v;
     memcpy(&v, p, sizeof(v));
     return v;
 }
 
-template<int T>
+template<int T, bool Aligned>
 __global__ void projection(const uint8_t *q, const uint8_t *sf, const float *a,
                            const uint8_t *wq, const uint8_t *ws, const float *wg,
                            __nv_bfloat16 *out, int m, int n, int k, int experts,
@@ -181,16 +183,16 @@ __global__ void projection(const uint8_t *q, const uint8_t *sf, const float *a,
         for (int h = 0; h < 2; ++h) {
             if (act[h] >= 0) {
                 const uint8_t *p = q + act[h]*(k/2) + i/2 + 4*sub;
-                av[h] = word(p);
-                av[h+2] = word(p+16);
+                av[h] = word<Aligned>(p);
+                av[h+2] = word<Aligned>(p+16);
             }
         }
         const uint8_t *p = wq + weight*(k/2) + i/2 + 4*sub;
-        bv[0] = word(p);
-        bv[1] = word(p+16);
+        bv[0] = word<Aligned>(p);
+        bv[1] = word<Aligned>(p+16);
         uint32_t sa = 0, sb = 0;
-        if (sub < 2 && act[sub] >= 0) sa = word(sf + act[sub]*(k/16) + i/16);
-        if (sub == 0) sb = word(ws + weight*(k/16) + i/16);
+        if (sub < 2 && act[sub] >= 0) sa = word<Aligned>(sf + act[sub]*(k/16) + i/16);
+        if (sub == 0) sb = word<Aligned>(ws + weight*(k/16) + i/16);
         asm volatile(
             "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 "
             "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},{%10},{%11,%12},{%13},{%14,%15};"
@@ -246,8 +248,14 @@ at::Tensor gemm(at::Tensor q, at::Tensor sf, at::Tensor a, at::Tensor wq, at::Te
     auto out = at::empty({experts, m, n}, a.options().dtype(at::kBFloat16));
     constexpr int warps = 4;
     dim3 grid((n+8*warps-1)/(8*warps), (m+15)/16, experts);
-    auto kernel = terms == 1 ? projection<1> : terms == 2 ? projection<2> :
-                  terms == 3 ? projection<3> : projection<4>;
+    bool aligned = ((uintptr_t(q.data_ptr()) | uintptr_t(sf.data_ptr()) |
+                     uintptr_t(wq.data_ptr()) | uintptr_t(ws.data_ptr())) & 3) == 0;
+    auto select = [terms](auto aligned_tag) {
+        constexpr bool aligned = decltype(aligned_tag)::value;
+        return terms == 1 ? projection<1, aligned> : terms == 2 ? projection<2, aligned> :
+               terms == 3 ? projection<3, aligned> : projection<4, aligned>;
+    };
+    auto kernel = aligned ? select(std::true_type{}) : select(std::false_type{});
     kernel<<<grid, 32*warps, 0, c10::cuda::getCurrentCUDAStream()>>>(
         q.data_ptr<uint8_t>(), sf.data_ptr<uint8_t>(), a.data_ptr<float>(), wq.data_ptr<uint8_t>(),
         ws.data_ptr<uint8_t>(), wg.data_ptr<float>(), reinterpret_cast<__nv_bfloat16*>(out.data_ptr()),
