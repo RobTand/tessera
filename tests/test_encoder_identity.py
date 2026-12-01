@@ -31,9 +31,25 @@ from tessera.unit_artifact import _resolve_fixture_id, build_unit_artifact
 
 
 @pytest.fixture(scope="module")
-def identity():
-    """The digest, computed once: the fixture encodes are the expensive part."""
-    return ei.encoder_fixture_id()
+def prior_identity():
+    """Simulate a test that cached an identity under different defaults."""
+    foreign = hashlib.sha256(b"a foreign encoder").digest()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(ei, "_MEMO", [foreign])
+        yield foreign
+
+
+@pytest.fixture(scope="module", autouse=True)
+def identity(prior_identity):
+    """Give this module its own memo, including tests that only stamp artifacts."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(ei, "_MEMO", [])
+        yield ei.encoder_fixture_id()
+
+
+def test_identity_ignores_a_foreign_memo(identity, prior_identity):
+    assert identity != prior_identity
+    assert ei.encoder_fixture_id() == identity
 
 
 # --------------------------------------------------------------------------
