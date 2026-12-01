@@ -34,9 +34,9 @@ __device__ __forceinline__ int arow(const Params& p, int pos, int flat) {
     return p.a_row_mode == 1 ? pos : (p.a_row_mode == 0 ? int(unsigned(flat) / unsigned(p.top_k)) : flat);
 }
 
-template<int P, bool Routed>
-__device__ __forceinline__ void write_output(const Params& p, float gate, float up, int e,
-                                             int pos, int flat, int n) {
+template<int P>
+__device__ __forceinline__ uint16_t output(const Params& p, float gate, float up, int e,
+                                             int pos, int n) {
     const float* scale = p.w_scale + int64_t(e) * P * p.rows + n;
     float y = __fmul_rn(gate, scale[0]);
     if constexpr (P == 2) {
@@ -45,10 +45,10 @@ __device__ __forceinline__ void write_output(const Params& p, float gate, float 
         gf = gf > p.limit ? p.limit : gf;
         uf = uf > p.limit ? p.limit : (uf < -p.limit ? -p.limit : uf);
         y = __fmul_rn(gf / (1.f + expf(-gf)), uf);
-    } else if constexpr (Routed) {
-        if (p.route_weight) y = __fmul_rn(y, p.route_weight[pos]);
+    } else if (p.route_weight) {
+        y = __fmul_rn(y, p.route_weight[pos]);
     }
-    p.out[int64_t(P == 2 ? pos : flat) * p.rows + n] = round_bf16(y);
+    return round_bf16(y);
 }
 
 #if defined(TESSERA_RDNA_GFX11) || defined(TESSERA_RDNA_GFX12)
@@ -80,15 +80,18 @@ __device__ __forceinline__ Bf16Fragment operand(Half half, int lane) {
 }
 
 template<int R>
-__device__ __forceinline__ Half decode8(const uint32_t* words, const int16_t* seed,
-        const uint16_t* table, unsigned offset, int lane, int window) {
+__device__ __forceinline__ uint64_t wire_bits(const uint32_t* words, int wave) {
+    unsigned offset = (wave * (8 * R)) & 31;
     uint64_t bits = words[0] >> offset;
     if (offset + 8 * R > 32) bits |= uint64_t(words[32]) << (32 - offset);
     if (offset + 8 * R > 64) bits |= uint64_t(words[64]) << (64 - offset);
+    return bits;
+}
+
+template<int R>
+__device__ __forceinline__ Half decode8(uint64_t bits, Half history, const uint16_t* table, int lane, int window) {
     unsigned u = lane & 15;
-    Half history{}, values;
-    if ((u + 1) * R < unsigned(window))
-        __builtin_memcpy(&history, __builtin_assume_aligned(seed + (lane >> 4) * 8, 16), sizeof(history));
+    Half values;
     unsigned mask = (1u << window) - 1, shift = ((u + 1) * R) & 31;
     #pragma unroll
     for (int j = 0; j < 8; ++j) {
@@ -176,37 +179,58 @@ __global__ __launch_bounds__(128) void kernel(Params p, unsigned items) {
         int s = first_group, last = last_group;
         while (s < last) {
             int r = prefix[s + 1] - prefix[s], stop = run_end(prefix, s, last, r);
-            unsigned bit = wave * 8 * r;
-            const uint32_t* first = plane + (int64_t(prefix[s]) + bit / 32) * 32 + lane;
             auto run = [&](auto tag) {
                 constexpr int R = decltype(tag)::value;
-                for (int step = s; step < stop; ++step) {
-                    int64_t col = int64_t(p.kperm[int64_t(e) * p.groups + step]) * 16;
-                    Bf16Fragment b[P];
+                const uint32_t* first = plane + (int64_t(prefix[s]) + wave * (8 * R) / 32) * 32 + lane;
+                struct Group {
+                    uint64_t bits[P];
+                    Half a[MT];
+                    Half history[P];
+                    int64_t col;
+                };
+                auto load = [&](int step) {
+                    Group g{};
+                    g.col = int64_t(p.kperm[int64_t(e) * p.groups + step]) * 16;
                     #pragma unroll
                     for (int proj = 0; proj < P; ++proj) {
-                        auto half = decode8<R>(first + proj * stride + int64_t(step - s) * (32 * R),
-                            seeds + (int64_t(proj) * p.groups + step) * 64,
-                            table + (NT == 1 ? 0 : proj * size), bit & 31, lane, p.window);
-                        if constexpr (Dump) {
-                            if (n < p.rows) {
-                                auto dest = p.dump + ((int64_t(e) * P + proj) * p.rows + n) * k + col + 8 * (lane >> 4);
-                                __builtin_memcpy(dest, &half, sizeof(half));
-                            }
-                        } else b[proj] = operand(half, lane);
+                        g.bits[proj] = wire_bits<R>(
+                            first + proj * stride + int64_t(step - s) * (32 * R), wave);
+                        auto seed = seeds + (int64_t(proj) * p.groups + step) * 64 + (lane >> 4) * 8;
+                        if (((lane & 15) + 1) * R < p.window)
+                            __builtin_memcpy(&g.history[proj], __builtin_assume_aligned(seed, 16), 16);
                     }
                     if constexpr (!Dump) {
                         #pragma unroll
                         for (int m = 0; m < MT; ++m) {
-                            Half half{};
-                            if (x[m]) half = __builtin_bit_cast(Half, *reinterpret_cast<const uint4*>(x[m] + col));
-                            auto a = operand(half, lane);
+                            if (x[m]) g.a[m] = __builtin_bit_cast(Half, *reinterpret_cast<const uint4*>(x[m] + g.col));
+                        }
+                    }
+                    return g;
+                };
+                auto consume = [&](const Group& g) {
+                    Bf16Fragment b[P];
+                    #pragma unroll
+                    for (int proj = 0; proj < P; ++proj) {
+                        auto bytes = decode8<R>(g.bits[proj], g.history[proj],
+                                                   table + (NT == 1 ? 0 : proj * size), lane, p.window);
+                        if constexpr (Dump) {
+                            if (n < p.rows) {
+                                auto dest = p.dump + ((int64_t(e) * P + proj) * p.rows + n) * k;
+                                __builtin_memcpy(dest + g.col + 8 * (lane >> 4), &bytes, sizeof(bytes));
+                            }
+                        } else b[proj] = operand(bytes, lane);
+                    }
+                    if constexpr (!Dump) {
+                        #pragma unroll
+                        for (int m = 0; m < MT; ++m) {
+                            auto a = operand(g.a[m], lane);
                             #pragma unroll
                             for (int proj = 0; proj < P; ++proj)
                                 acc[proj][m] = wmma_f32_bf16(a, b[proj], acc[proj][m]);
                         }
                     }
-                }
+                };
+                for (int step = s; step < stop; ++step) consume(load(step));
             };
             #define RDNA_RATE(R) case R: run(std::integral_constant<int, R>{}); break
             switch (r) {
@@ -229,8 +253,8 @@ __global__ __launch_bounds__(128) void kernel(Params p, unsigned items) {
                         for (int proj = 0; proj < P; ++proj)
                             p.partials[((int64_t(slice * P + proj) * p.routes + pos) * p.rows) + n] = acc[proj][m][i];
                     } else {
-                        write_output<P, Routed>(p, acc[0][m][i], acc[P-1][m][i], e, pos,
-                                        Routed ? p.sorted[pos] : pos, n);
+                        int row = Routed && P == 1 ? p.sorted[pos] : pos;
+                        p.out[int64_t(row) * p.rows + n] = output<P>(p, acc[0][m][i], acc[P-1][m][i], e, pos, n);
                     }
                 }
             }
@@ -253,7 +277,7 @@ __global__ void reduce_splits(Params p, int splits) {
                 acc[proj] = __fadd_rn(acc[proj], p.partials[(slice * P + proj) * count + i]);
         }
         int m = i / p.rows;
-        write_output<P, false>(p, acc[0], acc[P-1], 0, m, m, i % p.rows);
+        p.out[i] = output<P>(p, acc[0], acc[P-1], 0, m, i % p.rows);
     }
 }
 
