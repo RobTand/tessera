@@ -67,7 +67,7 @@ _FP4_TRITON_PREFERENCE = ("tokenspeed_triton", "triton")
 
 
 def _load_triton():
-    """``(triton, tl, name)`` of the first importable build, or ``None``."""
+    """``(triton, tl, name)`` of the first importable build, or three ``None`` values."""
     for name in _FP4_TRITON_PREFERENCE:
         try:
             triton = importlib.import_module(name)
@@ -75,11 +75,10 @@ def _load_triton():
         except Exception:  # noqa: BLE001 -- absence is the only signal
             continue
         return triton, tl, name
-    return None
+    return None, None, None
 
 
-_LOADED = _load_triton()
-_TRITON, _TL, _TRITON_NAME = _LOADED if _LOADED is not None else (None, None, None)
+_TRITON, _TL, _TRITON_NAME = _load_triton()
 
 #: ``{"error": str}`` after a refused probe, ``{"ok": True, ...}`` after a pass.
 _probe_cache: "dict" = {}
@@ -210,6 +209,18 @@ def build_code_nibbles(subset_nibbles: torch.Tensor, points: int, arity: int) ->
     return (sub[:, :, 0] | (sub[:, :, 1] << 4)).reshape(-1).to(torch.uint8).contiguous()
 
 
+def _check_span2_geometry(unit, context):
+    field = unit.rate - 1
+    stride = (unit.rows // unit.arity) * field
+    divisor = math.gcd(math.gcd(stride, 2 * field), 8)
+    worst = 0 if divisor >= 8 else 8 - divisor
+    if worst + 2 * field > 16:
+        raise GrammarError(
+            f"{context}: the point fields can start at bit {worst} mod 8 and "
+            f"two {field}-bit points need {worst + 2 * field} bits; the "
+            "span-2 decode reads 16 and does not widen silently")
+
+
 @dataclass(frozen=True)
 class A4UnitStack:
     """``E`` same-geometry span-2 bundles for the grouped operator.
@@ -281,15 +292,7 @@ class A4UnitStack:
             raise GrammarError(
                 f"{context}: the code table holds 4*points = "
                 f"{4 * (1 << (self.rate - 1))} entries")
-        field = self.rate - 1
-        stride = (self.rows // self.arity) * field
-        divisor = math.gcd(math.gcd(stride, 2 * field), 8)
-        worst = 0 if divisor >= 8 else 8 - divisor
-        if worst + 2 * field > 16:
-            raise GrammarError(
-                f"{context}: the point fields can start at bit {worst} mod 8 and "
-                f"two {field}-bit points need {worst + 2 * field} bits; the "
-                "span-2 decode reads 16 and does not widen silently")
+        _check_span2_geometry(self, context)
 
 
 @dataclass(frozen=True)
@@ -401,21 +404,7 @@ class A4Unit:
             raise GrammarError(
                 f"{context}: the code table holds 4*points = "
                 f"{4 * (1 << (self.rate - 1))} entries; got {self.code_nibbles.numel()}")
-        # The pair's two point fields are one 16-bit read in the kernel.  The
-        # fields start at absolute bit t and t + (rate-1) inside the column; the
-        # read opens on t's byte, so the pair must fit behind that byte's
-        # offset.  Both fields' shifts are absolute (never taken mod 8): a
-        # wrapped shift drops the carry of the second field.
-        field = self.rate - 1
-        stride = (self.rows // self.arity) * field
-        divisor = math.gcd(math.gcd(stride, 2 * field), 8)
-        worst = 0 if divisor >= 8 else 8 - divisor
-        if worst + 2 * field > 16:
-            raise GrammarError(
-                f"{context}: this column's point fields can start at bit {worst} "
-                f"mod 8 and two {field}-bit points need "
-                f"{worst + 2 * field} bits; the span-2 decode reads 16 and does "
-                "not widen silently")
+        _check_span2_geometry(self, context)
         if self.label_lut.numel() != (1 << (self.memory + 1)):
             raise GrammarError(
                 f"{context}: the label LUT holds 2^(memory+1) = "
