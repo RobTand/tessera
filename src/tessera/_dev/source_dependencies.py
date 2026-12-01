@@ -300,14 +300,6 @@ def _source_call(call, symbols):
     return False
 
 
-def _executes_python_source(tree):
-    """Whether this module can turn file bytes into Python it runs or parses."""
-    scanner = _Scanner(Path("source.py"))
-    scanner.visit(tree)
-    return any(_source_call(call, _possible_symbols(call.func, scope))
-               for call, scope in scanner.calls)
-
-
 #: A symlink chain longer than this is a loop for our purposes, and the walk
 #: below ends it the way the kernel's own ``ELOOP`` does rather than
 #: recursing forever.
@@ -1007,11 +999,10 @@ def _sole_plain_definitions(tree):
     or class.  A star import anywhere voids the proof for every name, since it
     can rebind any of them.  Anything this cannot prove keeps its warning.
     """
-    if any(isinstance(node, ast.ImportFrom) and any(alias.name == "*" for alias in node.names)
-           for node in ast.walk(tree)):
-        return set()
     count, plain = defaultdict(int), set()
     for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and any(alias.name == "*" for alias in node.names):
+            return set()
         names = []
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             names = [node.name]
@@ -1060,7 +1051,8 @@ def file_imports(tree, path, root, *, executes_source=None, unnamed=None):
     ``unplaced``, a base nothing names as neither (#923).
     """
     scanner, kind = _file_consumer_scan(tree, path)
-    executes = (_executes_python_source(tree) if executes_source is None
+    executes = (any(_source_call(call, _possible_symbols(call.func, scope)) for call, scope in scanner.calls)
+                if executes_source is None
                 else executes_source)
 
     def wildcard(reading):
@@ -1068,7 +1060,7 @@ def file_imports(tree, path, root, *, executes_source=None, unnamed=None):
         return executes or not reading
 
     found, unknown, unplaced = set(), False, False
-    own_definitions = _sole_plain_definitions(tree)
+    own_definitions = _sole_plain_definitions(tree) if unnamed is not None else set()
 
     def refuse(reading):
         """Record a target this resolver named and then declined to place.
