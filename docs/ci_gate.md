@@ -170,19 +170,13 @@ The remaining tests in those modules stay active. The T4 prepare-inputs tests
 validate their declared inputs with Tessera's own reader instead of being quarantined. Hosted failures must be investigated and assigned
 an open issue before exclusion. No exclusion claims CUDA coverage.
 
-## Branch protection transition
+## Branch protection
 
-`ci.yml` provides a separate `branch rule` job using the unchanged branch-rule
-script and legacy exemptions. Authenticated Mergify batch drafts bypass the
-PR naming step in the workflow. `pure` retains that step during rollout and
-runs its bytes tests with xdist. Its boundary and distribution proofs remain.
-Land in this order: merge [the gate PR](https://github.com/RobTand/tessera/pull/1573) through the current queue with `pure` still
-required; the lead lands the queue configuration in a fresh non-draft replacement
-for [the draft queue PR](https://github.com/RobTand/tessera/pull/1563); prove one real Mergify batch ran the full `gate`; only then the lead
-switches classic protection to `branch rule` alone. Check a fresh ordinary PR
-reports `pure`, `branch rule` and `pr-gate` first. Sweep open PRs lacking a
-`branch rule` check before switching protection. The queue judges its configured
-head and batch checks. This PR does not change repository protection or queue rules.
+`ci.yml` provides the required `branch rule` check on pull requests, including edits.
+Authenticated Mergify batch drafts bypass its PR naming step.
+`pure` runs before `publish` on `v*` tag pushes. It also runs when a fork PR opens, reopens or receives new commits.
+Fork PRs lack the BuildBuddy secret. For same-repo PRs and Mergify drafts, `gate.yml` runs the no-torch proofs in `Boundary` and the selected bytes tests in `Bazel`.
+Newer PR runs cancel older runs in the same group. PR edits use a separate group so a body edit lets an active code check finish.
 
 ## Qualification
 

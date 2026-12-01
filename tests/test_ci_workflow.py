@@ -6,11 +6,8 @@ protects: *what* code an ``uses:`` line actually runs, and *which* commit a
 publish is cut from.  Both are asserted here, from the file itself, so a
 regression is a red test rather than a supply-chain incident nobody sees.
 
-Torch-free and stdlib-only by construction -- no YAML parser either, because
-the bytes-only CI job installs pytest and nothing else, and a test that
-``conftest`` has to skip in the one place it could catch the regression is
-not a test.  The reads below are textual and fail closed: an anchor this file
-cannot find is a failure, never a silent pass.
+The bytes-only CI job has no YAML parser. These tests read workflow text and
+fail if a required field is missing.
 """
 from __future__ import annotations
 
@@ -95,6 +92,33 @@ def _job_block(text: str, name: str) -> str:
     return "\n".join(body)
 
 
+def test_ci_workflow_cancels_superseded_pr_runs_not_tag_publishes():
+    text = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
+    assert (
+        "\nconcurrency:\n"
+        "  group: ci-${{ github.event.action == 'edited' && 'edit' || 'run' }}-"
+        "${{ github.event.pull_request.number || github.ref }}\n"
+        "  cancel-in-progress: ${{ github.event_name == 'pull_request' }}\n"
+    ) in text, "PR edits must preserve active code checks and tag publishes must finish"
+
+
+def test_pure_job_runs_on_release_tags_and_fork_prs_only():
+    text = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
+    pure = _job_block(text, "pure")
+    guard = re.search(r"^    if: (.+(?:\n      .+)*)$", pure, re.M)
+    assert guard, "pure must have a job-level condition"
+    assert " ".join(guard[1].removeprefix(">-").split()) == (
+        "startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'pull_request' && "
+        "github.event.action != 'edited' && github.event.pull_request.head.repo.full_name != github.repository)"
+    )
+    setup, = (step for step in pure.split("\n      - ") if step.startswith("uses: actions/setup-python@"))
+    assert "          cache: pip" in setup.splitlines()
+    assert "          cache-dependency-path: tools/ci/gate_requirements.txt" in setup.splitlines()
+    assert [line.strip() for line in pure.splitlines() if "pip install " in line] == [
+        "- run: python -m pip install -r tools/ci/gate_requirements.txt"
+    ]
+
+
 def test_publish_gates_the_tag_before_it_builds_anything():
     """A ``v*`` tag is not a review gate, so the job needs one of its own.
 
@@ -102,8 +126,8 @@ def test_publish_gates_the_tag_before_it_builds_anything():
     is called at all; it runs before the build, so an unreviewable commit is
     refused rather than packaged and then refused; and the checkout is deep,
     because ``git merge-base --is-ancestor`` cannot answer reachability from
-    a shallow clone.  ``needs: pure`` is asserted here too -- it is what makes
-    the tag path run the same tests the branch path does.
+    a shallow clone.  ``needs: pure`` requires the bytes-only tests to pass
+    before the release can publish.
     """
     text = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
     publish = _job_block(text, "publish")
