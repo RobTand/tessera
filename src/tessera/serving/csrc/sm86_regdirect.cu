@@ -158,9 +158,13 @@ DEVICE uint4 widen8(const uint8_t* src) {
     return {pair16(v.x, v.x >> 8), pair16(v.x >> 16, v.x >> 24),
             pair16(v.y, v.y >> 8), pair16(v.y >> 16, v.y >> 24)};
 }
-template<int Proj, int RT, bool Half, bool Dump, int R, bool finite>
+template<bool Wide> using Entry = std::conditional_t<Wide, uint16_t, uint8_t>;
+
+template<int RT, bool Half> constexpr bool shared_act = RT > 1 && (!Half || RT == 2);
+
+template<int Proj, int RT, bool Half, bool Dump, int R, bool finite, bool Wide>
 __device__ __forceinline__ void segment(const Params& p, Item item, int nt, int step, int stop,
-        int step_word, int tile_words, const uint8_t* lut, uint16_t* staging,
+        int step_word, int tile_words, const Entry<Wide>* lut, uint16_t* staging,
         const int (&xrow)[RT], float (&acc)[Proj][RT][4]) {
     constexpr int groups = 3 - Proj;
     using T = typename std::conditional<Half, uint16_t, uint8_t>::type;
@@ -206,7 +210,7 @@ __device__ __forceinline__ void segment(const Params& p, Item item, int nt, int 
         }
         if constexpr (Half) asm volatile("cp.async.commit_group;" ::: "memory");
     };
-    if constexpr (RT > 1) prefetch(step * groups);
+    if constexpr (shared_act<RT,Half>) prefetch(step * groups);
     int first = step;
     for (int base = first; base < stop; base += depth) {
       #pragma unroll
@@ -224,7 +228,7 @@ __device__ __forceinline__ void segment(const Params& p, Item item, int nt, int 
             int proj = Proj == 2 ? pg : 0;
             int col = perm[step * groups + (Proj == 2 ? 0 : pg)] * 32 + 8 * t;
             if constexpr (!Dump) if (Proj == 1 || pg == 0) {
-                if constexpr (RT > 1) {
+                if constexpr (shared_act<RT,Half>) {
                     int slot = step * groups + (Proj == 2 ? 0 : pg);
                     if constexpr (Half) asm volatile("cp.async.wait_group 0;" ::: "memory");
                     __syncthreads();
@@ -233,12 +237,15 @@ __device__ __forceinline__ void segment(const Params& p, Item item, int nt, int 
                     for (int m = 0; m < RT; ++m)
                         activation[m] = reinterpret_cast<const uint4*>(staging)[((slot & 1) * RT + m) * 32 + lane];
                 } else {
-                    auto src = static_cast<const T*>(input) + int64_t(xrow[0]) * k + col;
-                    if constexpr (Half) activation[0] = keep4(src);
-                    else activation[0] = widen8(src);
+                    #pragma unroll
+                    for (int m = 0; m < RT; ++m) {
+                        auto src = static_cast<const T*>(input) + int64_t(xrow[m]) * k + col;
+                        if constexpr (Half) activation[m] = keep4(src);
+                        else activation[m] = widen8(src);
+                    }
                 }
             }
-            uint8_t bytes[2][8];
+            Entry<Wide> bytes[2][8];
             history.decode(pg, lut + proj * tab, bytes);
             if constexpr (Dump) {
                 #pragma unroll
@@ -257,7 +264,8 @@ __device__ __forceinline__ void segment(const Params& p, Item item, int nt, int 
                         int j = 4 * s + 2 * u;
                         #pragma unroll
                         for (int r = 0; r < 2; ++r) {
-                            if constexpr (finite) {
+                            if constexpr (Wide) a[2*u+r] = bytes[r][j] | (uint32_t(bytes[r][j+1]) << 16);
+                            else if constexpr (finite) {
                                 unsigned v = bytes[r][j] | (unsigned(bytes[r][j+1]) << 16);
                                 a[2*u+r] = ((v & 0x007f007f) << 7) | ((v & 0x00800080) << 8);
                             } else a[2*u+r] = pair16(bytes[r][j], bytes[r][j+1]);
@@ -319,14 +327,14 @@ __device__ void reduce(const Params& p) {
     }
 }
 
-template<int Proj, int RT, bool Half, bool Dump>
+template<int Proj, int RT, bool Half, bool Dump, bool Wide>
 __global__ __launch_bounds__(threads) void project(Params p) {
     extern __shared__ __align__(16) uint8_t smem[];
     int tiles = (p.rows + tile - 1) / tile;
     int64_t tasks = int64_t(tiles) * p.items_count;
     int last_expert = -1;
     bool finite = false;
-    auto lut = smem;
+    auto lut = reinterpret_cast<Entry<Wide>*>(smem);
     int64_t end_task = tasks * (blockIdx.x + 1) / gridDim.x;
     for (int64_t task = tasks * blockIdx.x / gridDim.x; task < end_task; ++task) {
         int item_id = task / tiles, nt = task % tiles;
@@ -337,12 +345,18 @@ __global__ __launch_bounds__(threads) void project(Params p) {
             auto src = p.tables + int64_t(item.expert) * Proj * tab;
             unsigned special = 0;
             for (int i = threadIdx.x; i < Proj * tab / 16; i += threads) {
-                auto v = keep4(src + i * 16);
-                reinterpret_cast<uint4*>(lut)[i] = v;
-                auto nan_bytes = [](unsigned w) { return ((w & 0x7f7f7f7f) + 0x01010101) & 0x80808080; };
-                special |= nan_bytes(v.x) | nan_bytes(v.y) | nan_bytes(v.z) | nan_bytes(v.w);
+                if constexpr (Wide) {
+                    reinterpret_cast<uint4*>(lut)[2*i] = widen8(src + 16*i);
+                    reinterpret_cast<uint4*>(lut)[2*i+1] = widen8(src + 16*i + 8);
+                } else {
+                    auto v = keep4(src + i * 16);
+                    reinterpret_cast<uint4*>(lut)[i] = v;
+                    auto nan_bytes = [](unsigned w) { return ((w & 0x7f7f7f7f) + 0x01010101) & 0x80808080; };
+                    special |= nan_bytes(v.x) | nan_bytes(v.y) | nan_bytes(v.z) | nan_bytes(v.w);
+                }
             }
-            finite = !__syncthreads_or(special != 0);
+            if constexpr (Wide) __syncthreads();
+            else finite = !__syncthreads_or(special != 0);
             last_expert = item.expert;
         }
         int lane = threadIdx.x % 32, g = lane / 4;
@@ -366,12 +380,12 @@ __global__ __launch_bounds__(threads) void project(Params p) {
         for (int start = first; start < end;) {
             int rate = start < ksa ? ra : rb, stop = start < ksa ? min(ksa, end) : end;
             int word = min(start, ksa) * ra + max(0, start - ksa) * rb;
-        #define SEG(R,F) segment<Proj,RT,Half,Dump,R,F>(p, item, nt, start, stop, word, tile_words, lut, staging, xrow, acc)
+        #define SEG(R,F) segment<Proj,RT,Half,Dump,R,F,Wide>(p, item, nt, start, stop, word, tile_words, lut, staging, xrow, acc)
         #define RATE(R) case R: if (finite) { SEG(R,true); } else { SEG(R,false); } break
             switch (rate) { RATE(3); RATE(4); default: asm volatile("trap;"); }
         #undef SEG
         #undef RATE
-            if constexpr (RT > 1) if (stop < end) __syncthreads();
+            if constexpr (shared_act<RT,Half>) if (stop < end) __syncthreads();
             start = stop;
         }
         if constexpr (!Dump) {
@@ -422,28 +436,28 @@ __global__ __launch_bounds__(threads) void project(Params p) {
     }
 }
 
-template<int Proj, int RT, bool Half, bool Dump = false>
+template<int Proj, int RT, bool Half, bool Dump = false, bool Wide = false>
 cudaError_t launch(const Params& p, cudaStream_t stream, int* capacity = nullptr) {
-    constexpr int smem = Proj * tab + (RT == 1 ? 0 : 2 * 32 * RT * 8 * sizeof(uint16_t));
+    constexpr int smem = sizeof(Entry<Wide>) * Proj * tab + (shared_act<RT,Half> ? 2 * 32 * RT * 8 * sizeof(uint16_t) : 0);
     if constexpr (smem > 48 * 1024) {
-        auto err = cudaFuncSetAttribute(project<Proj,RT,Half,Dump>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+        auto err = cudaFuncSetAttribute(project<Proj,RT,Half,Dump,Wide>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
         if (err != cudaSuccess) return err;
     }
     if (capacity)
-        return cudaOccupancyMaxActiveBlocksPerMultiprocessor(capacity, project<Proj,RT,Half,Dump>, threads, smem);
+        return cudaOccupancyMaxActiveBlocksPerMultiprocessor(capacity, project<Proj,RT,Half,Dump,Wide>, threads, smem);
     int64_t blocks = int64_t((p.rows + tile - 1) / tile) * p.items_count;
     if (blocks < 1 || blocks > INT32_MAX || p.splits < 1 || p.splits > p.ks) return cudaErrorInvalidValue;
     if (p.splits == 1 && !Dump && blocks > p.workers) blocks = p.workers;
-    project<Proj,RT,Half,Dump><<<dim3(blocks, p.splits), threads, smem, stream>>>(p);
+    project<Proj,RT,Half,Dump,Wide><<<dim3(blocks, p.splits), threads, smem, stream>>>(p);
     return cudaGetLastError();
 }
 
-template<int Proj>
+template<int Proj, bool Wide = false>
 cudaError_t dispatch(const Params& p, int rt, bool half, cudaStream_t stream, int* capacity = nullptr) {
     if (p.dump) return launch<Proj,1,false,true>(p, stream);
-    if (rt == 1) return half ? launch<Proj,1,true>(p, stream, capacity) : launch<Proj,1,false>(p, stream, capacity);
-    if (rt == 2) return half ? launch<Proj,2,true>(p, stream, capacity) : launch<Proj,2,false>(p, stream, capacity);
-    if (rt == 4) return half ? launch<Proj,4,true>(p, stream, capacity) : launch<Proj,4,false>(p, stream, capacity);
+    if (rt == 1) return half ? launch<Proj,1,true,false,Wide>(p, stream, capacity) : launch<Proj,1,false,false,Wide>(p, stream, capacity);
+    if (rt == 2) return half ? launch<Proj,2,true,false,Wide>(p, stream, capacity) : launch<Proj,2,false,false,Wide>(p, stream, capacity);
+    if (rt == 4) return half ? launch<Proj,4,true,false,Wide>(p, stream, capacity) : launch<Proj,4,false,false,Wide>(p, stream, capacity);
     return cudaErrorInvalidValue;
 }
 __global__ void widen_table(uint32_t* out) {
@@ -457,14 +471,16 @@ extern "C" int sm86_widen_table(uint32_t* out, cudaStream_t stream) {
     return cudaGetLastError();
 }
 
-extern "C" int sm86_capacity(int mode, int rt, int half, int* blocks) {
+extern "C" int sm86_capacity(int mode, int rt, int half, int routed, int* blocks) {
     if (mode == 0) return dispatch<2>({}, rt, half, nullptr, blocks);
+    if (mode == 2 && routed) return dispatch<1,true>({}, rt, half, nullptr, blocks);
     if (mode == 2) return dispatch<1>({}, rt, half, nullptr, blocks);
     return cudaErrorInvalidValue;
 }
 
 extern "C" int sm86_launch(const Params* p, int mode, int rt, int half, cudaStream_t stream) {
     if (mode == 0) return dispatch<2>(*p, rt, half, stream);
+    if (mode == 2 && p->items) return dispatch<1,true>(*p, rt, half, stream);
     if (mode == 2) return dispatch<1>(*p, rt, half, stream);
     return cudaErrorInvalidValue;
 }
