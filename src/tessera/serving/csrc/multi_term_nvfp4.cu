@@ -170,6 +170,14 @@ __global__ void projection(const uint8_t *q, const uint8_t *sf, const float *a,
     constexpr int routes = capacity(T);
     const int lane = threadIdx.x % 32, g = lane/4, sub = lane%4;
     const int col = (blockIdx.x*(blockDim.x/32) + threadIdx.x/32)*8;
+    if (experts > 1) {
+        const int cols = min(8, n-col);
+        const int64_t row = int64_t(blockIdx.z)*n + col;
+        for (int64_t off = lane*64; off < int64_t(cols)*(k/2); off += 32*64)
+            asm volatile("prefetch.global.L2 [%0];" :: "l"(wq + row*(k/2) + off));
+        for (int64_t off = lane*64; off < int64_t(cols)*(k/16); off += 32*64)
+            asm volatile("prefetch.global.L2 [%0];" :: "l"(ws + row*(k/16) + off));
+    }
     if (col >= n) return;
     const int e = blockIdx.z, first = blockIdx.y*16;
     // Each lane carries one fragment from each half of the 16-row tile.
@@ -258,7 +266,7 @@ at::Tensor gemm(at::Tensor q, at::Tensor sf, at::Tensor a, at::Tensor wq, at::Te
     TORCH_CHECK(experts <= 65535 && m <= 16*65535 && n <= INT_MAX-64 && k <= INT_MAX-64, "GEMM exceeds grid");
     c10::cuda::CUDAGuard guard(q.device());
     auto out = at::empty({experts, m, n}, a.options().dtype(at::kBFloat16));
-    constexpr int warps = 4;
+    const int warps = experts > 1 ? 1 : 4;
     dim3 grid((n+8*warps-1)/(8*warps), (m+15)/16, experts);
     for (auto *plane : {&q, &sf, &wq, &ws})
         if (uintptr_t(plane->data_ptr()) % alignof(uint32_t)) *plane = plane->clone();
