@@ -166,6 +166,7 @@ __all__ = [
     "construction_entry_from_receipt",
     "output_partitions",
     "normalise_module",
+    "require_stock_target_names",
     "vllm_module_name",
     "CONTRACT_FILENAME",
     "CONTRACT_SCHEMA",
@@ -3368,15 +3369,23 @@ def construction_entry(architectures, contract: Mapping[str, Any] | None = None)
 _MAPPER_FIELDS_REPLAYED = ("orig_to_new_substr", "orig_to_new_prefix", "orig_to_new_suffix")
 
 
-def require_stock_target_names(architectures) -> None:
-    """Refuse stock regex targets if a listed architecture has an attested rename."""
-    for entry in _construction_entries(architectures):
+def require_stock_target_names(architectures, *, contract: Mapping[str, Any] | None = None) -> None:
+    """Require a census with identity name mappings for every stock architecture."""
+    if (not isinstance(architectures, list) or not architectures
+            or not all(isinstance(name, str) and name.strip() for name in architectures)):
+        raise ValueError("Stock export requires 'architectures' in config.json to be a nonempty list "
+                         f"of model names, got {architectures!r} (#1835).")
+    entries = list(_construction_entries(architectures, contract))
+    missing = set(architectures) - {entry["architecture"] for entry in entries}
+    if missing:
+        raise ValueError(f"Stock export has no construction census for architectures {sorted(missing)} (#1835).")
+    for entry in entries:
         for field, rules in entry["hf_to_vllm_mapper_unstacked"].items():
             if not rules or (field in _MAPPER_FIELDS_REPLAYED and all(old == new for old, new in rules.items())):
                 continue
             raise ValueError(
                 f"Stock export for {entry['architecture']} cannot use {field}={rules!r}. "
-                "vLLM's hf_to_vllm_mapper does not translate re: stock targets (#1835).")
+                "The pinned vLLM compressed-tensors source excludes re: targets from hf_to_vllm_mapper (#1835).")
 
 
 def _require_replayable_mapper(table: Mapping[str, Any]) -> None:

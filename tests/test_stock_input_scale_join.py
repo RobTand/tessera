@@ -73,7 +73,7 @@ def _source(src: Path, shards: "dict[str, list[str]]") -> None:
     if len(shards) > 1:
         (src / "model.safetensors.index.json").write_text(json.dumps(
             {"metadata": {"total_size": 0}, "weight_map": weight_map}))
-    (src / "config.json").write_text(json.dumps({"model_type": "test"}))
+    (src / "config.json").write_text(json.dumps({"architectures": ["Qwen3ForCausalLM"]}))
 
 
 def _donor(path: Path, scales: "dict[str, float]") -> None:
