@@ -137,7 +137,7 @@ class MhcFusedLibrary:
 
         from .backend import probed_platform_token
 
-        self.flags = build_flags(probed_platform_token(torch.cuda.current_device(), torch))
+        self.flags = build_flags(probed_platform_token(None, torch))
         nvcc = ext._nvcc_for_build()
         if not nvcc or not ext.toolchain_report(torch)["complete"]:
             raise RuntimeError("mHC fusion build requires the complete resolved CUDA/ninja toolchain")

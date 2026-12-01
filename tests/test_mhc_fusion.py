@@ -262,6 +262,7 @@ def test_compiler_path_identity_uses_returned_library_or_refuses(monkeypatch, tm
     source.write_text("// source for the injected compiler result\n")
     returned = tmp_path / "compiler-selected.so"
     monkeypatch.setattr(mf, "source_path", lambda: source)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (12, 1))
     monkeypatch.setattr(ext, "_nvcc_for_build", lambda: "/nvcc")
     monkeypatch.setattr(ext, "toolchain_report", lambda torch: {"complete": True})
     monkeypatch.setattr(mf.subprocess, "check_output", lambda *a, **k: "nvcc test version")
