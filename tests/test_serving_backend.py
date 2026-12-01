@@ -180,14 +180,66 @@ def test_an_arch_specific_build_is_the_a_suffixed_pair_on_request_only():
 
 
 def test_the_hip_flags_are_one_explicit_offload_arch():
-    """Explicit, because torch's default is every architecture in the wheel.
-
-    It is also what makes ``PYTORCH_ROCM_ARCH`` unreachable from a loader --
-    torch skips that variable when an offload-arch flag is present -- and so
-    why ``TESSERA_PLATFORM_TOKEN`` is the way to build for an absent device.
-    """
+    """The explicit flag and torch's PYTORCH_ROCM_ARCH pin target one architecture."""
     assert backend_module.offload_flags("gfx1151") == ["--offload-arch=gfx1151"]
     assert backend_module.offload_flags("gfx1151", joined=True) == ["--offload-arch=gfx1151"]
+
+
+def test_retained_hip_flags_must_name_the_device(tmp_path, monkeypatch):
+    import hashlib
+    from importlib import util
+    from importlib.machinery import SourceFileLoader
+
+    from tessera import native_identity
+    from tessera.load_built import load_built
+
+    records = tmp_path / "records"
+    records.mkdir()
+    built = tmp_path / "built"
+    library = built / "hip_probe/hip_probe.so"
+    library.parent.mkdir(parents=True)
+    library.write_bytes(b"value = 42")
+    spec = util.spec_from_file_location
+    monkeypatch.setattr(util, "spec_from_file_location",
+                        lambda name, path: spec(name, path, loader=SourceFileLoader(name, str(path))))
+    digest = hashlib.sha256(library.read_bytes()).hexdigest()
+    monkeypatch.setattr(native_identity, "loaded_native_identity",
+                        lambda lib, *args, **kw: {"path": lib.__file__})
+    monkeypatch.setenv("TESSERA_LOAD_BUILT", str(built))
+    monkeypatch.setenv("NATIVE_LIBRARY_RECORD_DIR", str(records))
+
+    def load(device):
+        return load_built("hip_probe", torch=_hip_torch(device),
+                          platform_token=backend_module.platform_token,
+                          probed_platform_token=backend_module.probed_platform_token,
+                          retained_flags_match=backend_module.retained_flags_match)
+
+    for token in ("gfx1151", "gfx1201"):
+        row = dict(key="test", name="hip_probe", cflags=[f"--offload-arch={token}"],
+                   library_so_sha256=digest, library_canonical_code_sha256=digest,
+                   cubin_canonical_sha256s=[digest])
+        (built / "build.json").write_text(json.dumps({"libraries": [row]}))
+        assert load(token).value == 42
+        for device in (token[:-1], "gfx9999"):
+            with pytest.raises(RuntimeError, match="platform does not match"):
+                load(device)
+        bad_suffix = dict(row, cflags=[f"--offload-arch={token}:xnack-"])
+        (built / "build.json").write_text(json.dumps({"libraries": [bad_suffix]}))
+        with pytest.raises(RuntimeError, match="platform does not match"):
+            load(token)
+
+    bad_cflags = dict(key="test", name="hip_probe", cflags="--offload-arch=gfx1201",
+                      library_so_sha256=digest, library_canonical_code_sha256=digest,
+                      cubin_canonical_sha256s=[digest])
+    (built / "build.json").write_text(json.dumps({"libraries": [bad_cflags]}))
+    with pytest.raises(RuntimeError, match="incomplete cflags"):
+        load("gfx1201")
+
+    assert backend_module.retained_flags_match("sm_121", ["-gencode", "arch=compute_121,code=sm_121"])
+    assert backend_module.retained_flags_match("sm_121", ["-gencode=arch=compute_121a,code=sm_121a"])
+    assert not backend_module.retained_flags_match("sm_12", ["-gencode", "arch=compute_121,code=sm_121"])
+    assert not backend_module.retained_flags_match("gfx120", ["--offload-arch=gfx1201"])
+    assert not backend_module.retained_flags_match("gfx1201", ["--offload-arch", "gfx1201"])
 
 
 def test_no_nvcc_only_flag_reaches_hipcc():
@@ -385,6 +437,72 @@ def test_the_report_names_hipcc_on_hip(monkeypatch, tmp_path):
     assert "HIP version" in (report["hipcc_version"] or "")
     assert report["platform_token"] == "gfx1201"
     assert "nvcc" not in report
+
+
+def test_system_hipcc_uses_a_private_shim_without_math_h_and_preserves_opt_rocm(monkeypatch, tmp_path):
+    pytest.importorskip("torch")
+    from pathlib import Path
+    from torch.utils import cpp_extension
+
+    # 1. System /usr-style root containing include/math.h gets a private shim
+    #    under XDG_CACHE_HOME that never exposes the directory holding math.h
+    #    to -isystem, and leaves ROCM_PATH unset across repeated calls so hipcc
+    #    keeps Clang's built-in device-library search.
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    sys_root = tmp_path / "usr"
+    (sys_root / "bin").mkdir(parents=True)
+    (sys_root / "include" / "hip").mkdir(parents=True)
+    (sys_root / "include" / "math.h").write_text("/* system math.h */\n")
+    hipcc = sys_root / "bin" / "hipcc"
+    hipcc.write_text("#!/bin/sh\necho system-hipcc\n")
+    hipcc.chmod(0o755)
+    venv = tmp_path / "venv"
+    (venv / "bin").mkdir(parents=True)
+    (venv / "bin" / "ninja").touch(mode=0o755)
+    monkeypatch.setattr(sys, "prefix", str(venv))
+    monkeypatch.setitem(sys.modules, "ninja", None)
+    monkeypatch.setenv("PATH", str(sys_root / "bin"))
+    for name in ("ROCM_HOME", "ROCM_PATH", "HIP_PATH"):
+        monkeypatch.setenv(name, "")
+    for name, value in (("ROCM_HOME", None), ("HIP_HOME", None), ("IS_HIP_EXTENSION", False)):
+        monkeypatch.setattr(cpp_extension, name, value)
+
+    backend_module.ensure_toolchain_on_path(_hip_torch())
+    shim = Path(cpp_extension.ROCM_HOME)
+    assert shim != sys_root
+    assert os.environ["ROCM_HOME"] == str(shim)
+    assert os.environ["ROCM_PATH"] == ""
+    assert cpp_extension.IS_HIP_EXTENSION
+    assert (shim / "bin" / "hipcc").resolve() == hipcc.resolve()
+    assert (shim / "include" / "hip").resolve() == (sys_root / "include" / "hip").resolve()
+    assert not (shim / "include" / "math.h").exists()
+    # A second call in the same process (or a child inheriting ROCM_HOME=shim)
+    # must remain idempotent and keep ROCM_PATH unset.
+    backend_module.ensure_toolchain_on_path(_hip_torch())
+    assert cpp_extension.ROCM_HOME == str(shim)
+    assert os.environ["ROCM_HOME"] == str(shim)
+    assert os.environ["ROCM_PATH"] == ""
+    assert shim.is_relative_to(tmp_path / "cache")
+    assert backend_module.shutil.which("ninja") == str(venv / "bin" / "ninja")
+    report = backend_module.toolchain_report(_hip_torch())
+    assert report["complete"] and report["hipcc_version"] == "exit=0: system-hipcc"
+
+    # 2. Standard /opt/rocm-style root (no include/math.h) is adopted directly
+    #    and an explicit ROCM_PATH is never overwritten.
+    opt_rocm = tmp_path / "opt-rocm"
+    (opt_rocm / "bin").mkdir(parents=True)
+    (opt_rocm / "include" / "hip").mkdir(parents=True)
+    opt_hipcc = opt_rocm / "bin" / "hipcc"
+    opt_hipcc.write_text("#!/bin/sh\necho opt-hipcc\n")
+    opt_hipcc.chmod(0o755)
+    monkeypatch.setenv("ROCM_HOME", "")
+    monkeypatch.setenv("ROCM_PATH", str(opt_rocm))
+    for name, value in (("ROCM_HOME", None), ("HIP_HOME", None), ("IS_HIP_EXTENSION", False)):
+        monkeypatch.setattr(cpp_extension, name, value)
+    backend_module.ensure_toolchain_on_path(_hip_torch())
+    assert cpp_extension.ROCM_HOME == str(opt_rocm)
+    assert os.environ["ROCM_HOME"] == str(opt_rocm)
+    assert os.environ["ROCM_PATH"] == str(opt_rocm)
 
 
 def test_the_report_names_nvcc_on_cuda(monkeypatch, tmp_path):

@@ -72,7 +72,7 @@ from dataclasses import dataclass
 
 import torch
 
-from .window_viterbi import fused_available
+from .window_viterbi import _FUSED_UNAVAILABLE_REASON, _build_mul, fused_available
 
 __all__ = ["STATS", "SumPlan", "fused_available", "lut_swap_refusal", "position_costs",
            "sum_plan", "swap_passes_fused"]
@@ -210,7 +210,7 @@ def lut_swap_refusal(targets: torch.Tensor, weights: torch.Tensor, table: torch.
     if not targets.is_cuda:
         return f"targets are on {targets.device}"
     if not fused_available():
-        return "triton is absent, or this torch is a HIP build the NVPTX kernel cannot target"
+        return _FUSED_UNAVAILABLE_REASON
     if not torch.__version__.startswith(_VERIFIED_TORCH):
         return (f"torch {torch.__version__}: the replicated sum order is checked on "
                 f"{', '.join(v + 'x' for v in _VERIFIED_TORCH)} only")
@@ -269,16 +269,7 @@ def _build() -> _Kernels:
     import triton
     import triton.language as tl
 
-    @triton.jit
-    def _mul(a, b):
-        """A multiply no compiler may fold into the add that consumes it.
-
-        ``window_viterbi._mul`` records the measurement: on Blackwell the
-        packed ``mul.rn.f32x2`` / ``add.rn.f32x2`` pair is contracted into an
-        FMA even under ``enable_fp_fusion=False``.  Inline asm is opaque.
-        """
-        return tl.inline_asm_elementwise("mul.f32 $0, $1, $2;", "=f,f,f", [a, b],
-                                         dtype=tl.float32, is_pure=True, pack=1)
+    _mul = _build_mul()
 
     @triton.jit
     def _halve(h, TRIALS: tl.constexpr, HALF: tl.constexpr):

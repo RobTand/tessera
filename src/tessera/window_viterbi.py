@@ -203,23 +203,28 @@ def _device_l2_budget(device) -> int:
                    "L2_cache_size", 24 << 20) // 6
 
 
+#: Refusal message shared by ``tcq_fused`` and ``lut_fused`` when
+#: :func:`fused_available` returns ``False``.
+_FUSED_UNAVAILABLE_REASON = (
+    "triton is absent, or this torch is a HIP build whose fused encoder "
+    "bit-identity is not yet qualified"
+)
+
+
 def fused_available() -> bool:
     """Whether the fused CUDA path can run at all.
 
     ``torch.cuda`` is also how a ROCm build spells HIP, and ``import triton``
     succeeds there too, so those two questions alone answer "yes" on an AMD
-    board that cannot run this kernel: :func:`_build` emits NVPTX inline asm
-    (``mul.f32``), and the Triton JIT aborts on gfx1201 with ``couldn't
-    allocate output register for constraint 'f'`` -- a backend fatal, not a
-    Python exception, so a caller cannot catch it and fall back.  Measured on
-    an RX 9070 XT, ROCm 7.2.4 / Triton 3.7.0 (tessera#472).  A HIP spelling of
-    ``_mul`` now exists (see :func:`_mul_asm`), but it has no gfx1201
-    compile or bit-identity receipt -- wsl-gpu was offline when it was
-    written, so nothing has executed it -- and until one exists this reports
-    the honest answer and the reference Viterbi runs, which on that board is
-    byte-identical to the wire GB10 ships for a weights-only encode.
-    Removing this branch is gated on that receipt, not on the spelling's
-    existence (tessera#481).
+    board that cannot safely default to this kernel without a qualification
+    receipt: before #481, :func:`_build` emitted NVPTX inline asm (``mul.f32``),
+    and the Triton JIT aborted on gfx1201 with ``couldn't allocate output
+    register for constraint 'f'`` -- a backend fatal, not a Python exception,
+    so a caller could not catch it and fall back (RX 9070 XT, ROCm 7.2.4 /
+    Triton 3.7.0, tessera#472).  A shared HIP spelling of ``_mul`` now exists
+    for window Viterbi, TCQ, and LUT (see :func:`_mul_asm` and
+    :func:`_build_mul`), while default HIP dispatch stays gated until full
+    gfx1201 qualification lands (#481).
     """
     if not torch.cuda.is_available():
         return False
@@ -254,60 +259,54 @@ _MUL_ASM_HIP = ("v_mul_f32 $0, $1, $2;", "=v,v,v")
 
 
 def _mul_asm() -> "tuple[str, str]":
-    """The ``(template, constraints)`` pair :func:`_build` compiles for ``_mul``.
+    """The ``(template, constraints)`` pair :func:`_build_mul` compiles for ``_mul``.
 
-    One rule, one home: the backend question is answered here, and ``_build``
-    only splices the answer in.  ``torch.version.hip`` is read with
-    ``getattr`` because a non-ROCm torch may not define the attribute at all.
+    One rule, one home: the backend question is answered here, and
+    :func:`_build_mul` only splices the answer in for window Viterbi, TCQ, and
+    LUT.  ``torch.version.hip`` is read with ``getattr`` because a non-ROCm
+    torch may not define the attribute at all.
     """
     if getattr(torch.version, "hip", None):
         return _MUL_ASM_HIP
     return _MUL_ASM_NVPTX
 
 
-def _build():
+def _build_mul():
+    """Select the contraction-proof literal ``_mul`` before Triton traces a kernel.
+
+    Two spellings of ONE multiply, selected here -- at build time, in plain
+    Python -- and never inside the traced body: the Triton JIT refuses a call
+    to an ordinary function from inside a kernel (``RuntimeError: Unsupported
+    function referenced``), so :func:`_mul_asm` picks which literal-baked
+    definition exists and the encoder kernels close over that name.  On
+    Blackwell, ``enable_fp_fusion=False`` reaches ptxas as ``--fmad=false``
+    for scalar fp32, but NVPTX still contracts packed ``mul.rn.f32x2`` /
+    ``add.rn.f32x2`` into FMA (1 ulp apart on a third of arity-2 elements);
+    inline asm keeps each multiply opaque so downstream adds keep reference
+    rounding.
+    """
     import triton
     import triton.language as tl
 
-    # Two spellings of ONE multiply, selected here -- at build time, in plain
-    # Python -- and never inside the traced body: the Triton JIT refuses a
-    # call to an ordinary function from inside a kernel (``RuntimeError:
-    # Unsupported function referenced``), so the backend rule in ``_mul_asm``
-    # picks which literal-baked definition exists, and the kernels below close
-    # over that name exactly as they always did.  On an NVPTX build the HIP
-    # definition below never executes; on a HIP build the NVPTX one never
-    # does.  See ``_mul_asm`` for why the HIP spelling is still unverified.
     if _mul_asm() == _MUL_ASM_HIP:
         @triton.jit
         def _mul(a, b):
-            """A multiply no compiler may fold into the add that consumes it.
-
-            The AMDGCN lane multiply, opaque for the same reason the NVPTX
-            spelling is opaque (see the ``else`` branch): every add downstream
-            keeps its own rounding, which is the reference's rounding.
-            Whether the AMDGPU backend packs (and contracts) the same way
-            NVPTX does is not known here -- candidate awaiting its gfx1201
-            receipt (tessera#481).
-            """
             return tl.inline_asm_elementwise("v_mul_f32 $0, $1, $2;", "=v,v,v", [a, b],
                                              dtype=tl.float32, is_pure=True, pack=1)
     else:
         @triton.jit
         def _mul(a, b):
-            """A multiply no compiler may fold into the add that consumes it.
-
-            ``enable_fp_fusion=False`` reaches ptxas as ``--fmad=false``, and for
-            *scalar* fp32 that is enough.  It is not enough here: the NVPTX
-            backend packs this arithmetic into Blackwell's ``mul.rn.f32x2`` /
-            ``add.rn.f32x2``, and the packed pair is contracted anyway --
-            measured, the fused path returned exactly ``fma(d0, d0, e1)`` where
-            the reference returns ``(d0*d0) + e1``, one ulp apart on a third of
-            the elements at arity 2.  An inline-asm multiply is opaque, so every
-            add downstream of it keeps its own rounding, which is the
-            reference's rounding.
-            """
             return tl.inline_asm_elementwise("mul.f32 $0, $1, $2;", "=f,f,f", [a, b],
                                              dtype=tl.float32, is_pure=True, pack=1)
+
+    return _mul
+
+
+def _build():
+    import triton
+    import triton.language as tl
+
+    _mul = _build_mul()
 
     @triton.jit
     def _init(front, ctl, SIZE: tl.constexpr, BS: tl.constexpr, BC: tl.constexpr):
