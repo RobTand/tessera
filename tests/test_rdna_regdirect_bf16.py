@@ -335,7 +335,12 @@ def test_live_dense_and_split_k(rd):
     borrowed = rd.repack_bf16_unit(source, device="cuda", tables=prepared.tables, table_experts=0)
     assert rd.prepared_bytes(prepared, borrowed) == charge + rd.resident_bytes(
         source.rows, source.rep.rates, table_experts=0, **price)
-    assert torch.equal(rd.dump(prepared)[0, 0].cpu(), tile)
+    dumped = rd.dump(prepared)
+    assert torch.equal(dumped[0, 0].cpu().view(torch.int16), tile.view(torch.int16))
+    bad_tables = prepared.tables.repeat(1, 2, 1)
+    with pytest.raises(RuntimeError, match="invalid RDNA table projection count"):
+        rd._extension(dumped).run((*prepared.wire.planes(), bad_tables), (), (), dumped, source.rows,
+                                  source.window_bits, 1, 0, inf)
     eye = torch.eye(32, device="cuda", dtype=torch.bfloat16)
     got = rd.dense(eye, prepared).cpu()
     dot = tile.float()

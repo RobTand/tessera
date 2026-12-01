@@ -357,6 +357,7 @@ void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at:
                 wire[4].numel() == int64_t(e) + 1, "invalid RDNA fragment metadata shape");
     TORCH_CHECK((tables.size(0) == 1 || tables.size(0) == e) && tables.size(2) == (1 << window),
                 "invalid RDNA table shape");
+    TORCH_CHECK(tables.size(1) == 1 || tables.size(1) == proj, "invalid RDNA table projection count");
     Params p{};
     p.words = wire[0].const_data_ptr<int32_t>(); p.seeds = seeds.const_data_ptr<int16_t>();
     p.kperm = wire[2].const_data_ptr<int32_t>(); p.rate_offsets = wire[3].const_data_ptr<int32_t>();
