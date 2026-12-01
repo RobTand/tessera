@@ -16488,7 +16488,6 @@ ts_py_library(
         "//src/tessera:encode_cycle",
         "//src/tessera:errors",
         "//src/tessera:export_serving",
-        "//src/tessera:serving/__init__",
     ],
 )
 

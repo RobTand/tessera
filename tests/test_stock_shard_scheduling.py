@@ -54,7 +54,7 @@ def _write(src: Path, shards: dict[str, list[str]], tensors) -> None:
     if len(shards) > 1:
         (src / "model.safetensors.index.json").write_text(json.dumps(
             {"metadata": {"total_size": 0}, "weight_map": weight_map}))
-    (src / "config.json").write_text(json.dumps({"model_type": "test"}))
+    (src / "config.json").write_text(json.dumps({"architectures": ["Qwen3ForCausalLM"]}))
 
 
 def _export(tmp_path, monkeypatch, shards, tensors, out="out"):
@@ -103,7 +103,6 @@ def test_stock_export_refuses_mapped_architectures_before_planning(tmp_path, mon
 def test_stock_export_keeps_identity_mapper_targets(tmp_path, monkeypatch):
     src, out = tmp_path / "src", tmp_path / "out"
     _write(src, {"model.safetensors": [Q]}, _tensors())
-    (src / "config.json").write_text(json.dumps({"architectures": ["Qwen3ForCausalLM"]}))
     monkeypatch.setattr("sys.argv", ["export_stock_compressed.py", str(src), str(out), "--device", "cpu", "--fp8-rtn"])
     stock.main()
     config = json.loads((out / "config.json").read_text())

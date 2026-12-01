@@ -766,6 +766,7 @@ ts_py_library(
         "//src/tessera:bf16_route_cycle",
         "//src/tessera:cached_unit_cycle",
         "//src/tessera:fused",
+        "//src/tessera:serving/__init__",
         ":export_checkpoint_driver",
     ],
 )

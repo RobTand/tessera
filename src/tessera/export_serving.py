@@ -178,6 +178,7 @@ from types import SimpleNamespace
 from tessera.serving.contract import (  # noqa: E402
     PAYLOAD_FAMILY_BY_ROUTE, cell_covers_rung, classify_construction, construction_entry,
     format_entry, load_serving_contract, output_partitions, require_stock_target_names, vllm_module_name)
+from tessera.serving.head_geometry import require_head_geometry
 from tessera.metadata import FUSED, fused_module  # noqa: E402
 from tessera.serving.dense_ownership import (  # noqa: E402
     partition_members, source_padding_rows)
