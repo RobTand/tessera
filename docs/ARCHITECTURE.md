@@ -33,7 +33,7 @@ Distinct L14 BF16 gate/up tables cannot both fit beside the panels. The up looku
 
 Each K part gets its own slice when all FP32 partials fit in 16 MiB.
 The byte count includes all routed rows and both gate/up projections.
-For larger buffers, the task count and K depth set the slice count. A block uses LDS carry when its slice contains multiple parts. The reduction reads four adjacent FP32 outputs per lane.
+For larger buffers, the token count, task count and K depth set the slice count. A block uses LDS carry when its slice contains multiple parts. The reduction reads four adjacent FP32 outputs per lane.
 It applies scales, the gate or route weight, and BF16 rounding after it combines the slices.
 The K partition boundaries and pairwise FP32 sum depend on N and K. They stay fixed across batch sizes and route counts.
 E4M3 uses native FP8 WMMA on gfx1201 and exact FP16 widening on gfx1151.
