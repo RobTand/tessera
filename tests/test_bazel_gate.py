@@ -219,13 +219,11 @@ def test_selected_merge_rejects_incomplete_or_inconsistent_receipts(selected_rec
         merge(plan, parts)
 
 
-def test_selected_runs_overlap_and_retain_each_outcome(selected_receipts, tmp_path, monkeypatch):
+@pytest.fixture
+def execute_selected(tmp_path, monkeypatch, selected_receipts):
     import shlex
     import threading
     plan, parts = selected_receipts
-    warning = {'label': '//tests:b', 'nodeid': 't::b', 'seconds': 20, 'budget_seconds': 2}
-    parts[0].update(inputs=['bazel build of impacted targets failed: //src:lib'], verdict='fail')
-    parts[1].update(failed=['//tests:b'], bazel_exit=3, verdict='fail', budget_warnings=[warning])
     args = SelectedArgs()
     args.output_dir = tmp_path
     overlap = threading.Barrier(len(parts))
@@ -236,22 +234,42 @@ def test_selected_runs_overlap_and_retain_each_outcome(selected_receipts, tmp_pa
             index = argv[argv.index('--selected-shard') + 1] if '--selected-shard' in argv else 'plan'
             return {'invocationId': index}
 
+    def receipt(invocation_id):
+        return plan if invocation_id == 'plan' else parts[int(invocation_id)]
+
     def wait(client, invocation_id, deadline):
         if invocation_id != 'plan':
             overlap.wait(timeout=30)
-        return {'id': invocation_id, 'success': invocation_id == 'plan'}
+        return {'id': invocation_id, 'success': receipt(invocation_id).get('verdict') != 'fail'}
 
     monkeypatch.setattr(remote_gate, 'await_invocation', wait)
     monkeypatch.setattr(remote_gate, 'diagnostics', lambda *args: [])
-    monkeypatch.setattr(remote_gate, 'fetch', lambda client, run, name: json.dumps(
-        plan if run['id'] == 'plan' else parts[int(run['id'])]))
-    merged = remote_gate.execute(Client(), args)
+    monkeypatch.setattr(remote_gate, 'fetch', lambda client, run, name: json.dumps(receipt(run['id'])))
+    return lambda: remote_gate.execute(Client(), args)
+
+
+def test_selected_runs_overlap_and_retain_each_outcome(selected_receipts, execute_selected):
+    plan, parts = selected_receipts
+    warning = {'label': '//tests:b', 'nodeid': 't::b', 'seconds': 20, 'budget_seconds': 2}
+    parts[0].update(inputs=['bazel build of impacted targets failed: //src:lib'], verdict='fail')
+    parts[1].update(failed=['//tests:b'], bazel_exit=3, verdict='fail', budget_warnings=[warning])
+    merged = execute_selected()
     assert merged['verdict'] == 'fail' and merged['failed'] == ['//tests:b']
     assert merged['budget_warnings'] == [warning] and merged['inputs'] == parts[0]['inputs']
     assert [run['id'] for run in merged['invocations']] == ['plan', '0', '1']
     assert remote_gate.outputs(merged)['tests'] == 'failure'
     plan.update(inputs=['generated BUILD is stale'], verdict='fail')
-    assert len(remote_gate.execute(Client(), args)['invocations']) == 1
+    assert len(execute_selected()['invocations']) == 1
+
+
+def test_selected_shard_preserves_an_early_runner_error(selected_receipts, execute_selected):
+    plan, parts = selected_receipts
+    assert execute_selected()['verdict'] == 'pass'
+    parts[1] = {key: plan[key] for key in ('schema', 'mode', 'base', 'head')}
+    parts[1].update(error='git checkout exited 128', verdict='fail')
+    with pytest.raises(remote_gate.RemoteError) as caught:
+        execute_selected()
+    assert str(caught.value) == 'selected shard 1: git checkout exited 128'
 
 
 @pytest.mark.parametrize('mutation', [None, 'index', 'digest', 'base', 'mode'])

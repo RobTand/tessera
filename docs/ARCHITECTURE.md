@@ -10398,7 +10398,9 @@ A change to `tests/conftest.py` takes the full amd64 fallback because every CPU 
 Impacted PRs use the initial runner until the selected tests exceed one full shard's count or estimated duration.
 Larger selections use up to six duration-balanced shards with the PR cache settings.
 The plan binds the base, head and ordered assignments to one digest. Each impacted test and build label belongs to exactly one shard.
-The controller checks that coverage before it merges the verdicts. Each runner uses `--jobs=16`. Post-merge shards run in order.
+The controller checks that coverage before it merges the verdicts.
+If a selected runner fails before reporting its assignment, the controller reports its error with the requested shard index.
+Each runner uses `--jobs=16`. Post-merge shards run in order.
 Mergify checks one draft at a time, with a 30-minute timeout and unchanged merge conditions.
 A fallback can run six shards. Excess demand queues on executors.
 Six shards (Rob, 2026-11-06) aim for at most 25 minutes per shard inside the 30-minute queue timeout. If six shards exceed 45 minutes, report completed/total targets, wall time and

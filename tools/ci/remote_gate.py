@@ -499,6 +499,8 @@ def execute(client, args):
         record = {'id': invocation_id, 'full_shard': coordinates,
                   'success': invocation.get('success') is True}
         if selected_shard is not None:
+            if result.get('error'):
+                raise RemoteError(f"selected shard {selected_shard[0]}: {result['error']}")
             coordinate = result.get('selected_shard')
             if not isinstance(coordinate, dict) or coordinate.get('index') != selected_shard[0]:
                 raise RemoteError('remote result has the wrong selected shard index')
