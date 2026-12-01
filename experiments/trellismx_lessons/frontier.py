@@ -1,4 +1,5 @@
 """Encode real expert output-row tiles and score four activation contracts."""
+import argparse
 import hashlib
 import json
 import math
@@ -34,12 +35,12 @@ def weight(index, layer, proj):
     return t.cuda().float(), index[key]
 
 
-def encoded(w, book, rate, plane, sigma):
+def encoded(w, book, rate, plane, sigma, passes):
     L = int(math.log2(book.numel()))
     values = book.view(FP8).float()
     stored, scale = weight_scale(w, plane, sigma, values.abs().max())
     group = w.size(1) if plane == "channel" else 32
-    for _ in range(5):
+    for _ in range(passes):
         metric = (scale / scale.amax(dim=0)).square().expand_as(w).contiguous()
         states, _ = viterbi_window(w / scale, values[:, None], L, rate, weights=metric,
                                    impl="fused", want_sse=False)
@@ -72,6 +73,10 @@ def encoded(w, book, rate, plane, sigma):
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--row-tile", action="store_true", help="128-row sensitivity study with five scale fits")
+    tile = parser.parse_args().row_tile
+    passes = 5 if tile else 2
     torch.set_num_threads(1)
     torch.backends.cuda.matmul.allow_tf32 = False
     index = json.loads((MODEL/"model.safetensors.index.json").read_text())["weight_map"]
@@ -79,7 +84,7 @@ def main():
     sigma = default_channel_sigma(E4M3_GRID)
     lut = window_table(E4M3_GRID, 14, sigma=sigma).cuda()
     npk = npk_bytes().cuda()
-    raw = dict(inputs=[], scores=[], lut_sigma=sigma, lut_sha=digest(lut), npk_sha=digest(npk))
+    raw = dict(scope="first 128 rows" if tile else "full TP2 rank 0", max_passes=passes, inputs=[], scores=[], lut_sigma=sigma, lut_sha=digest(lut), npk_sha=digest(npk))
     for layer, proj in PROJECTIONS:
         capture_file = CAPTURE/f"model__language_model__layers__{layer}__mlp__experts.pt"
         captured = torch.load(capture_file, map_location="cpu", weights_only=True)["inputs"]
@@ -95,7 +100,13 @@ def main():
             gate = (x @ gate.T).bfloat16().float().clamp(max=limit)
             up = (x @ up.T).bfloat16().float().clamp(-limit,limit)
             x = (torch.nn.functional.silu(gate) * up).bfloat16().float()
-        w = full[:128].contiguous()
+        if tile:
+            w = full[:128].contiguous()
+        elif proj == "down_proj":
+            w = full[:, :full.shape[1]//2].contiguous()
+            x = x[:, :w.shape[1]].contiguous()
+        else:
+            w = full[:full.shape[0]//2].contiguous()
         y = x @ w.T
         meta.update(scored_shape=list(w.shape), x_sha=digest(x.bfloat16()), x_norm=x.norm().item())
         raw["inputs"].append(meta)
@@ -116,7 +127,7 @@ def main():
                 arm += "_had" if block else "_norot"
                 for rate in (2,3,4):
                     start = time.monotonic()
-                    hat, scale_bytes, sizes, body_sha = encoded(wr,book,rate,plane,spread)
+                    hat, scale_bytes, sizes, body_sha = encoded(wr,book,rate,plane,spread,passes)
                     sizes["sign"] = packed_signs.nbytes if block else 0
                     errors = {c:float((a @ hat.T - y).norm()/y.norm()) for c,a in acts.items()}
                     # All columns retain the full state history after eight rows even at R2/L16.
