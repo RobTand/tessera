@@ -605,7 +605,8 @@ It serves the e4m3 family at a 14-bit window with the row-scale epilogue, at R3,
 Today's LUT class kernel stays the default. This kernel is selected nowhere until it passes G3 v2 and an end-to-end serve.
 `build_layer(gate, up, down, classes, device, *, top_k, max_tokens)` reads the class build's full storage-ordered bundles.
 It returns `parameters["regdirect"]`, one tuple of tensors per mode in `PAYLOAD_FIELDS` order, and a tensor-free `RegDirectClassKernel`.
-The payload holds the fragment planes, the zero page, the K-part scratch and the arrival counters, sized for `max_tokens`.
+The layer owns the read-only fragment planes and the zero page. Each split-K class launch allocates private partials and counters on its stream.
+CUDA graph capture retains those allocations for replay. The last CTA resets its counter after all threads finish reading the partials.
 The binding plugs into `routed_class_dispatch` unchanged and does not use the claim counter.
 With `two_term_act=True`, the binding quantizes each BF16 row and its FP32 residual to E4M3.
 Each term uses an unfloored FP32 scale (`max(|row|) / 448`), so rows below the native scale floor (`< 1/512`) differ from default even on fallback routes.
@@ -615,8 +616,10 @@ Larger superblocks (`> 4` routes) and prefill use the high term only (so under u
 This experiment is off by default. Promotion requires served KL against BF16 at matched bytes.
 Each expert must spend exactly its class rung. A per-column (Bresenham) mixed rung splits k-steps and is refused by name.
 `kernel_window_gemv.unpack_tile_words` is the inverse of the tile-order repack that the bundles hold.
-The opaque operation `tessera::routed_regdirect_classes` (`tessera/regdirect_op.py`) takes every tensor explicitly:
-each mode's nine weight planes, and each mode's two scratch tensors, which `mutates_args` declares.
+The opaque operation `tessera::routed_regdirect_classes` takes nine planes per mode and accepts the two original scratch lists for call compatibility.
+Input weighting requires one route per token. The SwiGLU clamp preserves NaNs in both BF16-rounded projections.
+The native launch checks tensor devices, buffer sizes, strides, alignment and writable overlap before submitting work.
+Only the first route superblock of an active expert writes its decoded weight dump.
 Its resource registry entry holds only streams, events and the tensor-free binding. The LUT planes stay loaded:
 they retire only with a serving default switch, after G3 v2, an end-to-end serve and Rob's approval.
 The module stays outside `tessera.serving` until serving selects it; the selecting call sites also declare its native library in `runtime_contract.json`.
@@ -1159,7 +1162,7 @@ output tiles and K parts; the dispatcher never derives it from a kernel tile
 constant. The launch receives full device prefix/route vectors and absolute
 expert bounds. Its claim counter is optional. Kernel payloads may describe
 one or several classes, including per-expert rates and absolute word offsets.
-Packing permutations, persistent K-part scratch, sentinel activation rows,
+Packing permutations, K-part scratch, sentinel activation rows,
 grid and shared memory belong to kernel code.
 The route builder reads every requested mode and span width from the bound kernel.
 It builds each device prefix from one count vector before the stream fork.
