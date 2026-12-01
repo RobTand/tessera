@@ -11,6 +11,6 @@ ts_py_test(
     path = "tests/test_trellismx_lessons_cpu.py",
     library = ":subjects",
     lane = "torch",
-    args = ["-n", "2", "--dist", "worksteal", "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'"],
+    args = ["-p", "xdist.plugin", "-n", "2", "--dist", "worksteal", "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'"],
     timeout = "moderate",
 )

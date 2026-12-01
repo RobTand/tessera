@@ -1,0 +1,199 @@
+--- mainloop.cuh
++++ mainloop.cuh
+@@ -5,9 +5,10 @@
+ constexpr int BLOCK_ROWS = 16;
+ constexpr int TILE = WARPS * BLOCK_ROWS;        // 128 rows per task
+ constexpr int KSTEP = 32;                       // columns per pair group per unit k-step
+-constexpr int WIN = 14;
++constexpr int WIN = PROC ? 16 : 14;
++constexpr int PAST = (WIN + RATE - 1) / (2 * RATE);
+ constexpr int TAB = 1 << WIN;
+-constexpr int HIST_LANES = 8;                   // a history unit keeps lanes (6, t) and (7, t)
++constexpr int HIST_LANES = 4 * PAST;                   // a history unit keeps lanes (6, t) and (7, t)
+ constexpr int KS_MAX = 128;                     // unit k-steps per expert (K = 4096 gate/up)
+ constexpr int XKC = 4;                          // prefill: unit k-steps per staged activation chunk
+ constexpr uint32_t FULL = 0xffffffffu;
+@@ -96,7 +97,7 @@
+ // group's table.
+ template <int R, int PG>
+ __device__ __forceinline__ void decode_group(const uint32_t (&o)[R], const uint32_t (&p1)[R], const uint32_t (&pp)[R],
+-                                             const uint8_t* tab, uint32_t (&a)[4]) {
++                                             const uint32_t (&p3)[R], const uint32_t (&p4)[R], const uint8_t* tab, uint32_t (&a)[4]) {
+     uint32_t v0[8], v1[8];
+     #pragma unroll
+     for (int j = 0; j < 8; ++j) {
+@@ -110,8 +111,16 @@
+             const int off = q * 2 * R;
+             c = (field<R, 2 * R>(pp, off) << (4 * R)) | (field<R, 2 * R>(p1, off) << (2 * R)) | field<R, 2 * R>(o, off);
+         }
+-        v0[j] = tab[(c >> R) & (TAB - 1)];
+-        v1[j] = tab[c & (TAB - 1)];
++        if constexpr (PAST >= 3) c |= field<R, 2*R>(p3, q*2*R) << (6*R);
++        if constexpr (PAST >= 4) c |= field<R, 2*R>(p4, q*2*R) << (8*R);
++        const unsigned even = (c >> R) & (TAB - 1), odd = c & (TAB - 1);
++        if constexpr (PROC) {
++            v0[j] = npk(even);
++            v1[j] = npk(odd);
++        } else {
++            v0[j] = tab[even];
++            v1[j] = tab[odd];
++        }
+     }
+     a[0] = pack4(v0[0], v0[1], v0[2], v0[3]);
+     a[1] = pack4(v1[0], v1[1], v1[2], v1[3]);
+@@ -122,30 +131,22 @@
+ // The history pairs of one unit k-step: pp from lane g - 2 and p1 from lane
+ // g - 1, or (g < 2) from the boundary words bb, which hold the previous 16-row
+ // block's lane g + 6.
+-template <int R>
+-__device__ __forceinline__ void history(const uint32_t (&o)[R], const uint32_t (&bb)[R], int g,
+-                                        uint32_t (&p1)[R], uint32_t (&pp)[R]) {
+-    #pragma unroll
+-    for (int i = 0; i < R; ++i) {
+-        const uint32_t up4 = __shfl_up_sync(FULL, o[i], 4);
+-        const uint32_t up8 = __shfl_up_sync(FULL, o[i], 8);
+-        const uint32_t dn4 = __shfl_down_sync(FULL, bb[i], 4);
+-        pp[i] = g < 2 ? bb[i] : up8;
+-        p1[i] = g == 0 ? dn4 : up4;
+-    }
+-}
+-
+-// The same for words [W0, W1] only: a split warp's projection lies in those words.
++template <int H>
++__device__ __forceinline__ uint32_t previous(uint32_t own, uint32_t boundary, int g) {
++    const auto up = __shfl_up_sync(FULL, own, 4 * H);
++    const auto prev = __shfl_down_sync(FULL, boundary, 4 * (PAST - H));
++    return g < H ? prev : up;
++}
++
+ template <int R, int W0, int W1>
+ __device__ __forceinline__ void history_range(const uint32_t (&o)[R], const uint32_t (&bb)[R], int g,
+-                                              uint32_t (&p1)[R], uint32_t (&pp)[R]) {
++    uint32_t (&p1)[R], uint32_t (&pp)[R], uint32_t (&p3)[R], uint32_t (&p4)[R]) {
+     #pragma unroll
+     for (int i = W0; i <= W1; ++i) {
+-        const uint32_t up4 = __shfl_up_sync(FULL, o[i], 4);
+-        const uint32_t up8 = __shfl_up_sync(FULL, o[i], 8);
+-        const uint32_t dn4 = __shfl_down_sync(FULL, bb[i], 4);
+-        pp[i] = g < 2 ? bb[i] : up8;
+-        p1[i] = g == 0 ? dn4 : up4;
++        p1[i] = previous<1>(o[i], bb[i], g);
++        pp[i] = previous<2>(o[i], bb[i], g);
++        if constexpr (PAST >= 3) p3[i] = previous<3>(o[i], bb[i], g);
++        if constexpr (PAST >= 4) p4[i] = previous<4>(o[i], bb[i], g);
+     }
+ }
+ 
+@@ -166,8 +167,8 @@
+     s.bnd = reinterpret_cast<const uint32_t*>(p.zeros) + lane;
+     s.bstride = 0;
+     s.bistride = 32;
+-    if (g < 2) {
+-        const int bl = (g + 6) * 4 + t;
++    if (g < PAST) {
++        const int bl = (g + 8 - PAST) * 4 + t;
+         if (warp > 0) { s.bnd = seg + (long)T * seg_tile_words + (warp - 1) * R * 32 + bl; s.bstride = UNIT; }
+         else if (T > 0) { s.bnd = seg + (long)(T - 1) * seg_tile_words + (WARPS - 1) * R * 32 + bl; s.bstride = UNIT; }
+         else { s.bnd = hseg + g * 4 + t; s.bstride = R * HIST_LANES; s.bistride = HIST_LANES; }
+@@ -206,15 +207,16 @@
+             uint32_t o[R], p1[R], pp[R], bv[R];
+             #pragma unroll
+             for (int i = 0; i < R; ++i) { o[i] = wb[d][i]; bv[i] = bb[d][i]; }
+-            history<R>(o, bv, g, p1, pp);
++            uint32_t p3[R] = {}, p4[R] = {};
++            history_range<R, 0, R - 1>(o, bv, g, p1, pp, p3, p4);
+             uint2 xs[NG];
+             #pragma unroll
+             for (int pg = 0; pg < NG; ++pg) xs[pg] = xb[d][pg];
+             load(d, min(s + d + D, s1 - 1));
+             if (!live) continue;
+             uint32_t a[2][4];
+-            decode_group<R, 0>(o, p1, pp, tab, a[0]);
+-            decode_group<R, 1>(o, p1, pp, tab + (MODE == 0 ? TAB : 0), a[1]);
++            decode_group<R, 0>(o, p1, pp, p3, p4, tab, a[0]);
++            decode_group<R, 1>(o, p1, pp, p3, p4, tab + (MODE == 0 ? TAB : 0), a[1]);
+             if constexpr (DUMP) {
+                 #pragma unroll
+                 for (int pg = 0; pg < 2; ++pg) {
+@@ -298,7 +300,7 @@
+     const uint4* src = reinterpret_cast<const uint4*>(p.table + (long)e * NTAB * TAB);
+     uint4* dst = reinterpret_cast<uint4*>(smem_tab);
+     #pragma unroll 4
+-    for (int i = threadIdx.x; i < NTAB * TAB / 16; i += THREADS) dst[i] = __ldg(src + i);
++    for (int i = threadIdx.x; i < (PROC ? 0 : NTAB * TAB / 16); i += THREADS) dst[i] = __ldg(src + i);
+     for (int i = threadIdx.x; i < p.KS * NG; i += THREADS) smem_kp[i] = p.kperm[(long)e * p.KS * NG + i];
+ }
+ 
+@@ -354,16 +356,7 @@
+         };
+         {
+             const int a = ks0, b = min(ks1, ksa);
+-            if (ra == 4) run(std::integral_constant<int, 4>{}, w0, h0, a, b, 0);
+-            else run(std::integral_constant<int, 3>{}, w0, h0, a, b, 0);
+-        }
+-        if (ksa < p.KS) {
+-            const int a = max(ks0, ksa) - ksa, b = ks1 - ksa;
+-            const uint32_t* wB = w0 + tileA;
+-            const uint32_t* hB = h0 + (long)ksa * ra * HIST_LANES;
+-            if (rb == 4) run(std::integral_constant<int, 4>{}, wB, hB, a, b, ksa);
+-            else run(std::integral_constant<int, 3>{}, wB, hB, a, b, ksa);
+-        }
++            run(std::integral_constant<int, RATE>{}, w0, h0, 0, ksa, 0);
+ 
+         bool finish = true;
+         if (p.P > 1) {
+@@ -423,7 +416,7 @@
+     // (g, t) reads 8 bytes at row g, word 2t: bank 8g + 2t, which no two lanes of a half-warp
+     // share (a 16 B pad gave 4g + 2t: 2-way conflicts; NCU gpu-ncu-01, 450 M conflicts at M=4096).
+     static constexpr int ROW = XKC * NG * KSTEP + 32;
+-    static constexpr int TABB = Mode<MODE>::NTAB * TAB;
++    static constexpr int TABB = PROC ? 0 : Mode<MODE>::NTAB * TAB;
+     static constexpr int XBYTES = 2 * SB * ROW;
+     static constexpr int SMEM = TABB + XBYTES;
+     static_assert(!SPLIT || 4 * RT * 4 * 32 * 4 <= XBYTES, "the up exchange fits the staging buffers");
+@@ -461,7 +454,8 @@
+             uint32_t o[R] = {}, bv[R] = {}, p1[R] = {}, pp[R] = {};
+             #pragma unroll
+             for (int i = W0; i <= W1; ++i) { o[i] = wb[d][i]; bv[i] = bb[d][i]; }
+-            history_range<R, W0, W1>(o, bv, g, p1, pp);
++            uint32_t p3[R] = {}, p4[R] = {};
++            history_range<R, W0, W1>(o, bv, g, p1, pp, p3, p4);
+             load(d, min(s + d + D, s1 - 1));
+             if (!live) continue;
+             const int S = slot0 + s + d;
+@@ -470,7 +464,7 @@
+             if constexpr (SPLIT) {
+                 constexpr int PR = PRC < 0 ? 0 : PRC;
+                 uint32_t a[4];
+-                decode_group<R, PR>(o, p1, pp, tab + PR * TAB, a);
++                decode_group<R, PR>(o, p1, pp, p3, p4, tab + PR * TAB, a);
+                 if constexpr (DUMP) {
+                     const int cg = kp[S];
+                     uint8_t* row0 = p.dump + (((long)e * 2 + PR) * p.N + n0 + 2 * g) * p.Kx + cg * KSTEP + 8 * t;
+@@ -486,8 +480,8 @@
+                 }
+             } else {
+                 uint32_t a[2][4];
+-                decode_group<R, 0>(o, p1, pp, tab, a[0]);
+-                decode_group<R, 1>(o, p1, pp, tab + (MODE == 0 ? TAB : 0), a[1]);
++                decode_group<R, 0>(o, p1, pp, p3, p4, tab, a[0]);
++                decode_group<R, 1>(o, p1, pp, p3, p4, tab + (MODE == 0 ? TAB : 0), a[1]);
+                 if constexpr (DUMP) {
+                     #pragma unroll
+                     for (int pg = 0; pg < 2; ++pg) {
+@@ -606,14 +600,7 @@
+                                                            smem, rt_live, s_kp, acc);
+             }
+         };
+-        if (ra == 4) run(std::integral_constant<int, 4>{}, w0, h0, 0, ksa, 0);
+-        else run(std::integral_constant<int, 3>{}, w0, h0, 0, ksa, 0);
+-        if (ksa < p.KS) {
+-            const uint32_t* wB = w0 + tileA;
+-            const uint32_t* hB = h0 + (long)ksa * ra * HIST_LANES;
+-            if (rb == 4) run(std::integral_constant<int, 4>{}, wB, hB, 0, p.KS - ksa, ksa);
+-            else run(std::integral_constant<int, 3>{}, wB, hB, 0, p.KS - ksa, ksa);
+-        }
++        run(std::integral_constant<int, RATE>{}, w0, h0, 0, ksa, 0);
+         if constexpr (SPLIT) {
+             // up warps hand their accumulators to the gate warp of the same block
+             cp_async_wait_all();
