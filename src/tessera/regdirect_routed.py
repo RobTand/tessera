@@ -255,7 +255,9 @@ class RegDirectClassKernel:
     tensor payload holding every expert of the layer in storage order, so a span's absolute
     ``start``/``end`` index it directly.  The binding holds no tensor: the planes and the K-part
     scratch (by absolute work unit) are the caller's payload.  The claim counter is unused:
-    work units are striped over a fixed grid.
+    work units are striped over a fixed grid.  Set ``two_term_act=True`` (default ``False``)
+    to opt into two-term E4M3 activation residual packing on decode superblocks with ``<= 4``
+    routes.
     """
 
     def __init__(self, experts: int, top_k: int, device, *, two_term_act: bool = False):
@@ -422,7 +424,8 @@ def build_layer(gate, up, down, classes, device, *, top_k: int, max_tokens: int,
 
     ``gate``/``up``/``down`` are the full storage-ordered construction bundles before retirement
     (TP cut applied); ``classes`` give ``start``, ``end`` and ``q256`` (``w13``: gate, up;
-    ``w2``: down), and every expert's actual rates must spend exactly its class's rung."""
+    ``w2``: down), and every expert's actual rates must spend exactly its class's rung.
+    ``two_term_act`` (default ``False``) forwards to :class:`RegDirectClassKernel`."""
     from .errors import GrammarError
     from .routed_fused import compose_table8
     n = int(down.experts)
