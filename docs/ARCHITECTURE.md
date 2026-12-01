@@ -10381,8 +10381,9 @@ stage and type, and interrupts propagate. A shallow or missing-object checkout
 fails before test execution. Budget overruns warn without changing the first
 verdict; assertions and hard TIMEOUTs fail without a rerun.
 
-After the final checkout, four input checks run alongside Bazel and print in
-command order. The PR gate also compares graph impact against a Git archive of
+After checkout, the BUILD file, lock export and parity checks run alongside
+Bazel. The shard-list query waits for the foreground test, build or full plan
+to release the Bazel server. Input checks print in command order. The PR gate also compares graph impact against a Git archive of
 the base. One Bazel test invocation builds the impacted rules.
 It excludes manual tests from execution, including explicitly named targets. The gate requires both passing test summaries and a zero Bazel
 exit. A build-only selection uses `bazel build`. The controller waits three

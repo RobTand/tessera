@@ -125,7 +125,7 @@ def test_budget_warnings_preserve_the_first_verdict_without_rerunning(status, mo
         def used_sources(self): return USED
         def bazel_diff(self, base, head): return {'//tests:test_wire'}
         def tests(self, architecture): return {'//tests:test_wire'}
-        def inputs_check(self): return []
+        def inputs_check(self, wait_for_bazel): return []
         def graph_impact(self, base): return None
         def build(self, *args): return True
         def full_plan(self, architectures):
@@ -220,7 +220,7 @@ def test_postmerge_retains_detection_failure_without_fabricating_selection():
         def changes(self, base, head): return {'src/fixture/wire.py'}, set()
         def used_sources(self): raise bazel_gate.GateError('fixture graph unavailable')
         def tests(self, architecture): return TESTS
-        def inputs_check(self): return []
+        def inputs_check(self, wait_for_bazel): return []
         def full_plan(self, architectures):
             return {arch: [{'tests': sorted(TESTS), 'rules': sorted(TESTS)}]
                     for arch in architectures}
@@ -712,18 +712,22 @@ def test_generated_input_failure_matches_final_verdict(
         assert result['full_populations']['amd64']['tests'] == ['//tests:test_wire']
 
 
-def test_input_commands_overlap_and_report_in_command_order(monkeypatch, capsys):
-    ready = threading.Barrier(4)
+def test_input_commands_overlap_and_the_shard_query_waits_for_bazel(monkeypatch, capsys):
+    ready = threading.Barrier(3)
+    finished = threading.Event()
     names = ['build_files.py', 'requirements.py', 'bazel_parity.py', 'full_shards.py']
 
     def run(command, **kwargs):
         name = Path(command[1]).name
         assert kwargs['stderr'] == bazel_gate.subprocess.STDOUT
-        ready.wait(timeout=8)
+        if name == 'full_shards.py':
+            assert finished.is_set(), 'shard query started before foreground Bazel finished'
+        else:
+            ready.wait(timeout=8)
         return bazel_gate.subprocess.CompletedProcess(command, 1, stdout=f'{name} diagnostic\n')
 
     monkeypatch.setattr(bazel_gate.subprocess, 'run', run)
-    problems = bazel_gate.Workspace().inputs_check()
+    problems = bazel_gate.Workspace().inputs_check(finished.set)
     assert [row.splitlines()[-1] for row in capsys.readouterr().out.split('$ ') if row] == [
         f'{name} diagnostic' for name in names]
     assert [row.split(' exited 1: ')[1] for row in problems] == [f'{name} diagnostic' for name in names]
@@ -762,7 +766,13 @@ def test_gate_joins_concurrent_work_at_head(mode, failure):
             return result
         return run
 
-    workspace.inputs_check.side_effect = stage('inputs', [])
+    def inputs(wait_for_bazel):
+        stage('inputs', [])()
+        wait_for_bazel()
+        assert 'work' in finished
+        return []
+
+    workspace.inputs_check.side_effect = inputs
     workspace.graph_impact.side_effect = stage('graph check', {'exit': 0})
     workspace.test.side_effect = stage('work', ({'//tests:test_wire': 'PASSED'}, []))
     workspace.full_plan.side_effect = stage('work', {

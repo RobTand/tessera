@@ -372,7 +372,7 @@ def test_fallback_returns_a_plan_without_running_tests_or_builds():
         def changes(self, base, head): return {'.bazelrc'}, set()
         def used_sources(self): return set()
         def tests(self, architecture): return {'//tests:a'}
-        def inputs_check(self): return []
+        def inputs_check(self, wait_for_bazel): return []
         def graph_impact(self, base): return None
         def full_plan(self, architectures):
             return {'amd64': [{'rules': ['//tests:a', '//src:library'], 'tests': ['//tests:a']}]}

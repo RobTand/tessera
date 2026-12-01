@@ -32,6 +32,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+from threading import Event
 import time
 import urllib.request
 import urllib.error
@@ -430,17 +431,21 @@ class Workspace:
                             *[f'--build_metadata={key}={value}' for key, value in metadata.items()],
                             capture=False, check=False)
 
-    def inputs_check(self):
+    def inputs_check(self, wait_for_bazel=lambda: None):
         """Generated files current, lock export current, population parity."""
         problems = []
         commands = ([sys.executable, 'tools/bazel/build_files.py', '--check'],
                     [sys.executable, 'tools/bazel/requirements.py', '--check'],
-                    [sys.executable, 'tools/ci/bazel_parity.py'],
-                    [sys.executable, 'tools/ci/full_shards.py', '--check'])
+                    [sys.executable, 'tools/ci/bazel_parity.py'])
+        shards = [sys.executable, 'tools/ci/full_shards.py', '--check']
         run = partial(subprocess.run, cwd=self.root, text=True, stdout=subprocess.PIPE,
                       stderr=subprocess.STDOUT, env=child_environment())
         with ThreadPoolExecutor(len(commands)) as pool:
-            for command, result in zip(commands, pool.map(run, commands)):
+            futures = [pool.submit(run, command) for command in commands]
+            wait_for_bazel()  # The shard query uses the foreground command's Bazel server.
+            futures.append(pool.submit(run, shards))
+            for command, future in zip((*commands, shards), futures):
+                result = future.result()
                 name = shlex.join(command)
                 print(f'$ {name}\n{result.stdout}', end='', file=_check_log.get(), flush=True)
                 if result.returncode:
@@ -586,7 +591,8 @@ _check_log = ContextVar('check_log', default=None)
 @contextlib.contextmanager
 def pending_checks(workspace, base=None):
     """Join every check before returning or raising. Print check logs in submission order."""
-    checks = {'inputs': workspace.inputs_check}
+    bazel_done = Event()
+    checks = {'inputs': partial(workspace.inputs_check, bazel_done.wait)}
     if base is not None:
         checks['graph_impact'] = partial(workspace.graph_impact, base)
     logs = {name: io.StringIO() for name in checks}
@@ -599,7 +605,10 @@ def pending_checks(workspace, base=None):
     try:
         with ThreadPoolExecutor(len(checks)) as pool:
             futures = {name: pool.submit(run, name) for name in checks}
-            yield result
+            try:
+                yield result
+            finally:
+                bazel_done.set()
             result.update((name, future.result()) for name, future in futures.items())
     finally:
         for log in logs.values():
