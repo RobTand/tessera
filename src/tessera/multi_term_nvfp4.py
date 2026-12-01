@@ -5,8 +5,10 @@ from pathlib import Path
 import torch
 
 from .alphabet import E2M1_VALUES
+from .serving.backend import offload_flags, probed_platform_token
 
 _PEAK = 6 * torch.finfo(torch.float8_e4m3fn).max
+_CAPACITIES = (16, 8, 4, 4)
 _FP32_MAX = torch.finfo(torch.float32).max
 
 
@@ -18,7 +20,7 @@ def _terms(num_terms):
 def packed_terms(num_terms, routes):
     """Return the term count that fits one tile at this expert's route count."""
     _terms(num_terms)
-    return num_terms if routes <= (16, 8, 4, 4)[num_terms - 1] else 1
+    return num_terms if routes <= _CAPACITIES[num_terms - 1] else 1
 
 
 def _input(x, num_terms):
@@ -85,13 +87,21 @@ def dequantize_nvfp4_multi_term(q, sf, a_global, *, dtype=torch.float32):
     return decoded.clamp(-torch.finfo(dtype).max, torch.finfo(dtype).max).sum(0)
 
 
+def _extension(device=None):
+    token = probed_platform_token(device, torch)
+    if token not in ("sm_120", "sm_121"):
+        raise ValueError(f"{token} cannot run multi-term NVFP4. It requires sm_120a or sm_121a")
+    return _load(token)
+
+
 @cache
-def _extension():
+def _load(token):
     from torch.utils.cpp_extension import load
 
-    return load("tessera_multi_term_nvfp4",
-                [str(Path(__file__).parent / "serving/csrc/multi_term_nvfp4.cu")],
-                extra_cuda_cflags=["-O3", "--fmad=false", "-gencode=arch=compute_121a,code=sm_121a"])
+    name = "tessera_multi_term_nvfp4" if token == "sm_121" else "tessera_multi_term_nvfp4_sm120"
+    return load(name, [str(Path(__file__).parent / "serving/csrc/multi_term_nvfp4.cu")],
+                extra_cuda_cflags=["-O3", "--fmad=false", "-DTESSERA_CAPACITIES=" + ",".join(map(str, _CAPACITIES)),
+                                   *offload_flags(token, joined=True, arch_specific=True)])
 
 
 def quantize_nvfp4_multi_term_cuda(x, num_terms):
@@ -99,7 +109,7 @@ def quantize_nvfp4_multi_term_cuda(x, num_terms):
     _input(x, num_terms)
     if not x.is_cuda or x.dtype != torch.bfloat16:
         raise ValueError("x must be CUDA BF16")
-    return _extension().quantize(x, num_terms)
+    return _extension(x.device).quantize(x, num_terms)
 
 
 def _weights(weight):
@@ -143,7 +153,7 @@ def nvfp4_multi_term_gemm(activation, weight, *, swiglu=False):
     if swiglu and q.shape[-2] % 2:
         raise ValueError("SwiGLU requires equal gate and up widths")
     used = packed_terms(activation[0].shape[0], activation[0].shape[1] // experts)
-    result = _extension().gemm(*activation, q, sf, wg, used)
+    result = _extension(q.device).gemm(*activation, q, sf, wg, used)
     if swiglu:
         gate, up = result.float().chunk(2, dim=-1)
         return (torch.nn.functional.silu(gate) * up).bfloat16()
