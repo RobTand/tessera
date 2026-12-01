@@ -561,7 +561,7 @@ if _TL is not None:
                           other=0).to(_TL.float8e4nv, bitcast=True)
             acc = _TL.dot_scaled(a, sa, "e2m1", w, sw, "e2m1", acc)
         epilogue = _TL.load(epilogue_ptr)
-        _TL.store(out_ptr + offs_m[:, None] * rows + offs_n[None, :],
+        _TL.store(out_ptr + offs_m[:, None].to(_TL.int64) * rows + offs_n[None, :],
                   acc * epilogue, mask=live_m[:, None])
 
     @_TRITON.jit
@@ -642,7 +642,7 @@ if _TL is not None:
                           + (k0 // 16 + g)[None, :], mask=live_m[:, None],
                           other=0).to(_TL.float8e4nv, bitcast=True)
             acc = _TL.dot_scaled(a, sa, "e2m1", w_tile, sw, "e2m1", acc)
-        _TL.store(partial_ptr + (start + row_ids)[:, None] * rows + offs_n[None, :],
+        _TL.store(partial_ptr + (start.to(_TL.int64) + row_ids)[:, None] * rows + offs_n[None, :],
                   acc * epilogue, mask=live_m[:, None])
 
     @_TRITON.jit
