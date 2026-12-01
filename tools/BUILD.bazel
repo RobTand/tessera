@@ -101,10 +101,9 @@ ts_py_library(
         "ci/bazel_gate.py",
     ],
     data = [
-        "//:.github/workflows/gate.yml",
         "//tools/bazel:build_files.py",
+        "//tools/bazel:gate_fallback.py",
         "//tools/bazel:requirements.py",
-        "//tools/bazel:test_inputs.bzl",
     ],
     deps = [
         ":ci/check_no_secret_leak",
@@ -278,6 +277,7 @@ ts_py_library(
     ],
     data = [
         "//tests:fixtures/graph_impact_baseline.json",
+        "//tools/bazel:gate_fallback.py",
     ],
 )
 

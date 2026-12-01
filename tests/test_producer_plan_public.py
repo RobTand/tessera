@@ -1,16 +1,19 @@
 """Public producer geometry requires the declared scientific dependencies."""
+import copy
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 
 import torch
 import pytest
+from safetensors.torch import load_file, save_file
 
 
 @pytest.mark.parametrize("packed", [False, True])
-def test_substack_projection_keeps_uniform_plan_and_prices_units(packed, tmp_path):
-    from tessera.export_serving import project_expert_plan, expert_work_units
+def test_substack_projection_keeps_uniform_plan_and_prices_units(packed, tmp_path, monkeypatch):
+    from tessera.export_serving import project_expert_plan, expert_work_units, main
 
     stack = "model.layers.2.mlp.experts"
     config = {"num_experts": 2, "hidden_size": 128, "moe_intermediate_size": 128}
@@ -29,8 +32,7 @@ def test_substack_projection_keeps_uniform_plan_and_prices_units(packed, tmp_pat
     uniform = project_expert_plan(shapes, config, {stack: dict(
         choice, unit_q256=dict.fromkeys(names, 1024))})
     assert uniform == original
-    picked = names[:2]
-    assignments = dict.fromkeys(picked, 1088)
+    assignments = dict.fromkeys(names[:2], 1088)
     mixed = project_expert_plan(shapes, config, {stack: dict(
         choice, unit_q256=assignments)})["stacks"][stack]
     work = expert_work_units(stack, mixed)
@@ -51,7 +53,6 @@ def test_substack_projection_keeps_uniform_plan_and_prices_units(packed, tmp_pat
             choice, unit_q256={stack + ".999.up_proj": 1088})})
     from tessera.serving.contract import load_serving_contract, validate_serving_contract
     from tessera.serving_plan import ROUTED_UNIT_ASSIGNMENT
-    import copy
     contract = load_serving_contract()
     assert contract["contract_version"] >= 57
     assert contract["producer_interface"]["routed_units"] == ROUTED_UNIT_ASSIGNMENT
@@ -63,8 +64,6 @@ def test_substack_projection_keeps_uniform_plan_and_prices_units(packed, tmp_pat
     del missing["producer_interface"]["routed_units"]
     with pytest.raises(ValueError, match="routed_units"):
         validate_serving_contract(missing)
-    import subprocess
-    from safetensors.torch import save_file, load_file
     from tessera.fused import parse_fused
     from tessera.unit_artifact import read_unit_artifact
     source = tmp_path / "source"
@@ -75,22 +74,26 @@ def test_substack_projection_keeps_uniform_plan_and_prices_units(packed, tmp_pat
     (source / "config.json").write_text(json.dumps(dict(
         config, architectures=["Glm5NextForConditionalGeneration"])))
     root = Path(__file__).resolve().parents[1]
-    env = dict(os.environ, PYTHONPATH=str(root / "src"))
     artifacts = {}
     for label, spec in [("r1024", choice), ("r1088", dict(choice, q256=1088)),
                         ("mixed", dict(choice, unit_q256=assignments))]:
         plan = tmp_path / (label + ".json")
         plan.write_text(json.dumps({stack: spec}))
         out = tmp_path / label
-        command = [sys.executable, "-m", "tessera.export_serving", str(source), str(out),
-                   "--grid", "E4M3", "--q256", "1024", "--device", "cpu",
-                   "--no-verify", "--plan-json", str(plan), "--allow-unrouted"]
-        proc = subprocess.run(command, cwd=root, env=env, capture_output=True, text=True, timeout=600)
-        assert proc.returncode == 0, proc.stderr[-4000:]
+        args = [str(source), str(out), "--grid", "E4M3", "--q256", "1024",
+                "--device", "cpu", "--no-verify", "--plan-json", str(plan), "--allow-unrouted"]
+        if label == "mixed":
+            proc = subprocess.run([sys.executable, "-m", "tessera.export_serving", *args],
+                                  cwd=root, env=dict(os.environ, PYTHONPATH=str(root / "src")),
+                                  capture_output=True, text=True, timeout=600)
+            assert proc.returncode == 0, proc.stderr[-4000:]
+        else:
+            monkeypatch.setattr(sys, "argv", ["tessera.export_serving", *args])
+            main()
         artifacts[label] = {key: value for shard in out.glob("*.safetensors")
                             for key, value in load_file(str(shard)).items()}
     for unit in units:
-        label = "r1088" if unit["tensor"].removesuffix(".weight") in picked else "r1024"
+        label = "r1088" if unit["tensor"].removesuffix(".weight") in assignments else "r1024"
         emitted = next(u for u in work if u["tensor"] == unit["tensor"])
         mixed_blob = artifacts["mixed"][emitted["wire"]].numpy().tobytes()
         uniform_blob = artifacts[label][unit["wire"]].numpy().tobytes()
@@ -117,9 +120,6 @@ def test_mixed_rank_layout_refuses_unpredictable_cut_before_write():
 def test_public_producer_api_and_safe_path_cli_use_real_expert_geometry(tmp_path):
     """An installed producer needs no experiment/sibling repository imports."""
     import hashlib
-    import subprocess
-    import torch
-    from safetensors.torch import save_file
     from tessera import producer_plan
 
     stack = "model.layers.2.feed_forward.experts"
