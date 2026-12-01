@@ -731,14 +731,10 @@ if _TL is not None:
         _TL.store(scale_ptr + (idx % rows) * groups + idx // rows, scale, mask=live)
 
 
-def _require_unit_tensor(unit: A4Unit, context: str) -> None:
-    for name in ("select", "label", "point", "nibbles", "lut_bytes", "label_lut",
-                 "subset_nibbles", "code_nibbles"):
-        tensor = getattr(unit, name)
-        if not tensor.is_cuda:
-            raise GrammarError(f"{context}: the bundle's {name} is not on a CUDA device")
-        if not tensor.is_contiguous():
-            raise GrammarError(f"{context}: the bundle's {name} is not contiguous")
+def _require_unit_tensor(unit, context, device):
+    for name, tensor in unit.named_tensors():
+        if not tensor.is_cuda or tensor.device != device or not tensor.is_contiguous():
+            raise GrammarError(f"{context}: {name} must be contiguous CUDA on {device}")
 
 
 def a4_span2_gemm(
@@ -765,11 +761,13 @@ def a4_span2_gemm(
     """
     require_native_fp4_mma("a4_span2_gemm", a_packed.device)
     unit._check("a4_span2_gemm")
-    _require_unit_tensor(unit, "a4_span2_gemm")
+    _require_unit_tensor(unit, "a4_span2_gemm", a_packed.device)
     if a_packed.dim() != 2 or a_packed.shape[1] * 2 != unit.cols:
         raise GrammarError(
             f"a4_span2_gemm: activation is {tuple(a_packed.shape)}, which is not "
             f"[M, {unit.cols // 2}] packed codes for {unit.cols} columns")
+    if a_scale.device != a_packed.device:
+        raise GrammarError(f"a4_span2_gemm: activation scales must be on {a_packed.device}")
     if a_scale.shape != (a_packed.shape[0], unit.cols // 16):
         raise GrammarError(
             f"a4_span2_gemm: activation scales are {tuple(a_scale.shape)}, not "
@@ -841,16 +839,13 @@ def a4_span2_grouped_gemm(
     """
     require_native_fp4_mma("a4_span2_grouped_gemm", a_packed.device)
     stack._check("a4_span2_grouped_gemm")
-    for name in ("select", "label", "point", "nibbles", "lut_bytes", "label_lut",
-                 "code_nibbles", "globals"):
-        tensor = getattr(stack, name)
-        if not tensor.is_cuda or not tensor.is_contiguous():
-            raise GrammarError(
-                f"a4_span2_grouped_gemm: the stack's {name} must be contiguous CUDA")
+    _require_unit_tensor(stack, "a4_span2_grouped_gemm", a_packed.device)
     if a_packed.dim() != 2 or a_packed.shape[1] * 2 != stack.cols:
         raise GrammarError(
             f"a4_span2_grouped_gemm: activation is {tuple(a_packed.shape)}, not "
             f"[T, {stack.cols // 2}]")
+    if a_scale.device != a_packed.device:
+        raise GrammarError(f"a4_span2_grouped_gemm: activation scales must be on {a_packed.device}")
     if a_scale.shape != (a_packed.shape[0], stack.cols // 16):
         raise GrammarError(
             f"a4_span2_grouped_gemm: activation scales are {tuple(a_scale.shape)}")
@@ -925,7 +920,7 @@ def a4_decode_states_at(unit: A4Unit, ks: torch.Tensor, ps: torch.Tensor):
     """
     require_native_fp4_mma("a4_decode_states_at", unit.select.device)
     unit._check("a4_decode_states_at")
-    _require_unit_tensor(unit, "a4_decode_states_at")
+    _require_unit_tensor(unit, "a4_decode_states_at", unit.select.device)
     if ks.numel() != ps.numel():
         raise GrammarError("a4_decode_states_at takes one pair index per column index")
     ks = ks.to(torch.int32).contiguous()
@@ -957,7 +952,7 @@ def a4_decode_span2_tile(unit: A4Unit, *, block: int = 64):
     """
     require_native_fp4_mma("a4_decode_span2_tile", unit.select.device)
     unit._check("a4_decode_span2_tile")
-    _require_unit_tensor(unit, "a4_decode_span2_tile")
+    _require_unit_tensor(unit, "a4_decode_span2_tile", unit.select.device)
     pairs = unit.rows // unit.arity // 2
     half = unit.cols // 2
     va = torch.empty((half, pairs), dtype=torch.uint16, device=unit.select.device)
