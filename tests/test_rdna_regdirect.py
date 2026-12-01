@@ -112,16 +112,18 @@ def test_repack_refusals(change, error):
 def test_lds_budget(tmp_path):
     from tessera.rdna_regdirect import lds_bytes, resident_bytes
 
+    with pytest.raises(TypeError, match="arch"):
+        lds_bytes(14, 1)
     for window in range(10, 15):
         for tables in (1, 2):
-            assert lds_bytes(window, tables) == tables * 2 ** window
+            assert lds_bytes(window, tables, arch="gfx1201") == tables * 2 ** window
             assert lds_bytes(window, tables, arch="gfx1151", dump=True) == tables * 2 ** window
             half = tables * 2 ** (window + 1)
             assert lds_bytes(window, tables, arch="gfx1151") == min(65536, half + 512)
     with pytest.raises(GrammarError, match="integer"):
         resident_bytes(1.5, (4,) * 16, projection_group="down", window_bits=12)
     with pytest.raises(GrammarError, match="tables"):
-        lds_bytes(14, 1.0)
+        lds_bytes(14, 1.0, arch="gfx1201")
 
     root = Path(__file__).resolve().parents[1]
     binary = tmp_path / "launch_plan"

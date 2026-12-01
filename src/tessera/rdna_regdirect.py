@@ -2,12 +2,8 @@
 from math import inf
 from operator import index
 
-import torch
-
 from .errors import GrammarError
 from . import rdna_quant
-from .native_window_moe import checked_swiglu_limit
-from .rdna_fragment_wire import _group_rates, _projection_count, _window, table_view
 
 
 def _count(value, field):
@@ -17,14 +13,16 @@ def _count(value, field):
         raise GrammarError(f"RDNA {field} must be an integer") from None
 
 
-def lds_bytes(window_bits, tables_per_expert, *, arch="gfx1201", dump=False):
+def lds_bytes(window_bits, tables_per_expert, *, arch, dump=False):
     """Return the static LDS allocation for one workgroup."""
     tables_per_expert = _count(tables_per_expert, "tables_per_expert")
     if tables_per_expert not in (1, 2):
         raise GrammarError("RDNA LDS needs one or two tables per expert")
     if arch not in rdna_quant.SUPPORTED_RDNA_ARCHS:
         raise GrammarError(f"unsupported RDNA LDS architecture {arch}")
-    size = tables_per_expert * _window(window_bits)
+    if type(window_bits) is not int or not 10 <= window_bits <= 14:
+        raise GrammarError(f"RDNA window_bits must be an integer from 10 to 14, got {window_bits!r}")
+    size = tables_per_expert << window_bits
     if arch == "gfx1151" and not dump:
         size *= 2
         if size < 65536:
@@ -41,6 +39,8 @@ def resident_bytes(rows, rates, *, projection_group, window_bits, experts=None, 
     Add Et*Pt*2**L table bytes and 4*E*P*N scale bytes. Et=1 or Pt=1 shares
     the corresponding table axis. Et=0 charges a table already counted in another layer.
     """
+    from .rdna_fragment_wire import _group_rates, _projection_count, _window
+
     groups = _group_rates(rates)
     rows = _count(rows, "rows")
     e = len(groups) if experts is None else _count(experts, "experts")
@@ -68,12 +68,16 @@ def route(expert_ids, routing_weights, experts):
 
 
 def _weights(wire, tables):
+    from .rdna_fragment_wire import table_view
+
     e, _, p = wire.seeds.shape[:3]
     return (*wire.planes(), table_view(tables, e, p, wire.window_bits))
 
 
 def dump(wire, tables):
     """Decode every expert to E4M3FN bytes in original [E,P,N,K] order."""
+    import torch
+
     ext = _extension(wire.words)
     e, _, p, g = wire.seeds.shape[:4]
     out = torch.empty((e, p, wire.rows, 16 * g), device=wire.words.device, dtype=torch.uint8)
@@ -88,6 +92,9 @@ def forward(wire, tables, w_scale, x, a_scale, *, routing=None, a_row_mode=None,
     Down writes flat routes and by default multiplies their sorted route weights.
     Activation row modes 0, 1 and 2 read token, sorted-route and flat-route rows respectively.
     """
+    import torch
+    from .native_window_moe import checked_swiglu_limit
+
     limit = checked_swiglu_limit(None if limit == inf else limit)
     ext = _extension(x)
     p = wire.seeds.shape[2]

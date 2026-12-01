@@ -3,6 +3,7 @@ import argparse
 from pathlib import Path
 import re
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 
 
@@ -13,6 +14,9 @@ def main():
     parser.add_argument("--save-isa", type=Path, help="write the assembly used for the checks")
     args = parser.parse_args()
     here = Path(__file__).resolve().parent
+    sys.path.insert(0, str(here.parents[1] / "src"))
+    from tessera import rdna_regdirect
+
     common = ["hipcc", f"--offload-arch={args.arch}", "-std=c++17", "-O2", "-fno-fast-math", "-ffp-contract=off",
               "-I" + str(here.parents[1] / "src/tessera/serving/csrc"), str(here / "test_rdna_regdirect.hip")]
     with TemporaryDirectory() as tmp:
@@ -58,11 +62,7 @@ def main():
                 streaming = re.search(r"(?:global|flat)_load_(?:b32|dword)\b[^\n]*(?:TH_LOAD_NT|\bslc\s+dlc\b)", body)
                 if bool(streaming) != (args.arch == "gfx1201"):
                     raise ValueError(f"{name} has the wrong R4 wire cache policy on {args.arch}")
-            nbytes = int(tables) << int(window)
-            if args.arch == "gfx1151" and dump == "0":
-                nbytes *= 2
-                if nbytes < 65536:
-                    nbytes += 512
+            nbytes = rdna_regdirect.lds_bytes(int(window), int(tables), arch=args.arch, dump=dump == "1")
             if lds != nbytes:
                 raise ValueError(f"{name} uses {lds} LDS bytes, expected {nbytes}")
             if dump == "0" and opcode not in body:
