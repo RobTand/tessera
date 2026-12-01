@@ -60,6 +60,7 @@ python3 "$CHECKOUT/tools/_flux_gpu_jobspec.py" run --cpu-only --out "$BUILD_WORK
   -e TESSERA_ROUTED_FUSED_MMA8_GATE_UP_B_PREFETCH="${TESSERA_ROUTED_FUSED_MMA8_GATE_UP_B_PREFETCH-0}" \
   -e TESSERA_ROUTED_FUSED_PAIRED_K32="${TESSERA_ROUTED_FUSED_PAIRED_K32-0}" \
   -e TESSERA_ROUTED_FUSED_MMA8_A_RING="${TESSERA_ROUTED_FUSED_MMA8_A_RING-0}" \
+  -e TESSERA_ROUTED_FUSED_FP4_CROSS_M="${TESSERA_ROUTED_FUSED_FP4_CROSS_M-0}" \
   "${IMAGE_ENV[@]}" --entrypoint python3 -w /work "$IMAGE_REF" -c "$(cat <<'PY'
 import glob, hashlib, json, os, sys, time
 if len(sys.argv) < 2:
@@ -74,7 +75,8 @@ libraries = []
 for lib in sys.argv[1:]:
     if lib == "e2m1":
         from tessera import routed_fused_e2m1 as fe
-        module = fe.MODULE_NAME + ("_apf4" if fe.activation_prefetch() else "")
+        module = fe.MODULE_NAME + ("_apf4" if fe.activation_prefetch() else "") + (
+            "_cross_m" if fe.cross_m_rows() == fe.BM_WIDE else "")
         source_module, build = fe.MODULE_NAME_VALUE, fe._ext
     else:
         module = source_module = rf.LIBRARIES[lib][0]
@@ -105,7 +107,7 @@ record = dict(schema="tessera.native_build_cohort.v2", flux_job_id=os.environ["F
               source_path=str(source), source_sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
               selectors={key: os.environ.get(key, "0") for key in (
                   "TESSERA_ROUTED_FUSED_VALUE_A_PREFETCH", "TESSERA_ROUTED_FUSED_FP4_A_PREFETCH",
-                  "TESSERA_ROUTED_FUSED_MMA8_GATE_UP_B_PREFETCH")}, libraries=libraries)
+                  "TESSERA_ROUTED_FUSED_FP4_CROSS_M", "TESSERA_ROUTED_FUSED_MMA8_GATE_UP_B_PREFETCH")}, libraries=libraries)
 with (Path(root) / "native-build-record.json").open("x") as stream:
     json.dump(record, stream, indent=2); stream.write("\n")
 PY

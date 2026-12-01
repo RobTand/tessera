@@ -151,41 +151,59 @@ def extension_boundary(monkeypatch):
 
     monkeypatch.setattr(cpp_extension, "load", compile_boundary)
     monkeypatch.setattr(fe, "build_library", build_boundary)
+    monkeypatch.delenv(fe.CROSS_M_ENV, raising=False)
     monkeypatch.setattr(fe, "_LIB", None)
+    monkeypatch.setattr(fe, "_WIDE_LIB", None)
     monkeypatch.setattr(fe, "_LIB_PREFETCH", None)
     return compiled, builds, loads
 
 
 @pytest.mark.parametrize("arm", [0, 4])
+@pytest.mark.parametrize("cross_m", ["0", "1"])
 @pytest.mark.parametrize("value_prefetch", ["0", "4"])
-def test_extension_consumer_freezes_distinct_compiled_arm(monkeypatch, extension_boundary, arm, value_prefetch):
+def test_extension_consumer_freezes_distinct_compiled_arm(monkeypatch, extension_boundary, arm, cross_m, value_prefetch):
     compiled, builds, loads = extension_boundary
     compiled.A_PREFETCH = arm
+    bm = fe.BM_WIDE if cross_m == "1" else fe.BM
+    compiled.BM = bm
+    compiled.SMEM_FIXED_GATE_UP = fe._smem_fixed(0, bm)
+    compiled.SMEM_FIXED_DOWN = fe._smem_fixed(2, bm)
     monkeypatch.setenv(fe.PREFETCH_ENV, str(arm))
+    monkeypatch.setenv(fe.CROSS_M_ENV, cross_m)
     monkeypatch.setenv("TESSERA_ROUTED_FUSED_VALUE_A_PREFETCH", value_prefetch)
     assert fe._ext() is compiled
-    module = fe.MODULE_NAME + ("_apf4" if arm else "")
+    module = fe.MODULE_NAME + ("_apf4" if arm else "") + ("_cross_m" if cross_m == "1" else "")
     assert builds == [(module, fe.MODULE_NAME_VALUE)]
     assert loads[0]["name"] == module and loads[0]["build_directory"] == f"owner-build/{module}"
     flags = loads[0]["extra_cuda_cflags"]
     assert "-DTESSERA_ROUTED_FUSED_FP4=1" in flags
     assert [f for f in flags if "FP4_A_PREFETCH" in f] == (
         ["-DTESSERA_ROUTED_FUSED_FP4_A_PREFETCH=4"] if arm else [])
+    assert [f for f in flags if "FP4_CROSS_M" in f] == (
+        ["-DTESSERA_ROUTED_FUSED_FP4_CROSS_M=1"] if cross_m == "1" else [])
     assert fe._ext() is compiled and len(builds) == len(loads) == 1
+    assert (fe._WIDE_LIB is compiled and fe._LIB is None) if cross_m == "1" else (
+        fe._LIB is compiled and fe._WIDE_LIB is None)
     monkeypatch.setenv(fe.PREFETCH_ENV, str(4 if arm == 0 else 0))
     with pytest.raises(GrammarError, match="changed after"):
         fe._ext()
     assert len(builds) == len(loads) == 1
 
 
-@pytest.mark.parametrize("field,value", [("A_PREFETCH", 4), ("BK", 32), ("FAMILY_FP4", False)])
-def test_extension_consumer_refuses_incompatible_binary(monkeypatch, extension_boundary, field, value):
+@pytest.mark.parametrize("cross_m", ["0", "1"])
+@pytest.mark.parametrize("field,value", [("A_PREFETCH", 4), ("BM", 32), ("BK", 32), ("FAMILY_FP4", False)])
+def test_extension_consumer_refuses_incompatible_binary(monkeypatch, extension_boundary, cross_m, field, value):
     compiled, builds, loads = extension_boundary
+    bm = fe.BM_WIDE if cross_m == "1" else fe.BM
+    compiled.BM = bm
+    compiled.SMEM_FIXED_GATE_UP = fe._smem_fixed(0, bm)
+    compiled.SMEM_FIXED_DOWN = fe._smem_fixed(2, bm)
     monkeypatch.setenv(fe.PREFETCH_ENV, "0")
+    monkeypatch.setenv(fe.CROSS_M_ENV, cross_m)
     setattr(compiled, field, value)
     with pytest.raises(GrammarError, match=f"built with {field}"):
         fe._ext()
-    assert fe._LIB is None and len(builds) == len(loads) == 1
+    assert fe._LIB is None and fe._WIDE_LIB is None and len(builds) == len(loads) == 1
 
 
 def _brute_desc(perm: torch.Tensor, n_lo: int, cols: int) -> torch.Tensor:
@@ -278,6 +296,8 @@ def test_every_routed_launch_receives_the_bm_route_superblock_prefix(monkeypatch
     seen = []
 
     class Recorder:
+        BM = fe.BM
+
         def routed_fused_forward_fp4(self, *args):
             seen.append(args)
 
@@ -759,3 +779,126 @@ def _replace(bundle, **changes):
     import dataclasses
 
     return dataclasses.replace(bundle, **changes)
+
+
+# ----------------------------------------------------------------------------- opt-in 128-row cross-M reuse (#1344)
+
+
+def test_routed_work_list_uses_the_selected_width(monkeypatch):
+    from types import SimpleNamespace
+
+    moe = SimpleNamespace(experts=4, device=torch.device("cpu"))
+    ids = torch.tensor([1] * 128 + [3] * 129).reshape(-1, 1)
+    weights = torch.ones_like(ids, dtype=torch.float32)
+    monkeypatch.delenv(fe.CROSS_M_ENV, raising=False)
+    for width, prefix in ((64, [0, 0, 2, 2, 5]), (128, [0, 0, 1, 1, 3])):
+        routing = fe.FusedRoutedE2M1MoE._routing(moe, ids, weights)
+        assert routing.superblocks(width).tolist() == prefix
+        monkeypatch.setenv(fe.CROSS_M_ENV, "1")
+    monkeypatch.setenv(fe.CROSS_M_ENV, "auto")
+    with pytest.raises(GrammarError, match=fe.CROSS_M_ENV):
+        fe.FusedRoutedE2M1MoE._routing(moe, ids, weights)
+
+
+def test_cold_wide_library_refuses_graph_capture(monkeypatch):
+    monkeypatch.setenv(fe.CROSS_M_ENV, "1")
+    monkeypatch.setattr(fe, "_WIDE_LIB", None, raising=False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    monkeypatch.setattr(fe, "build_library", lambda *args: pytest.fail("JIT started during graph capture"))
+    with pytest.raises(GrammarError, match="before CUDA graph capture"):
+        fe._ext()
+
+
+@gpu
+def test_wide_shared_memory_fits_the_device(monkeypatch):
+    monkeypatch.setenv(fe.CROSS_M_ENV, "1")
+    lib = fe._ext()
+    assert (lib.BM, lib.THREADS) == (128, 768)
+    for mode in (0, 1, 2):
+        for sw in range(4, fe.SLOT_WORDS_MAX + 1, 4):
+            need = lib.smem_bytes(mode, sw)
+            assert need == fe.smem_bytes(mode, sw)
+            assert need <= lib.max_dynamic_smem_bytes(torch.cuda.current_device())
+
+
+@gpu
+@pytest.mark.parametrize("q256", range(128, 1025, 64))
+def test_dense_claims_and_encoded_output(monkeypatch, q256):
+    import math
+    from tessera.kernel_a4 import a4_quantize_activation
+
+    monkeypatch.setenv(fe.CROSS_M_ENV, "1")
+    wide = fe._ext().dense_forward_fp4
+    # Exercise every pure and adjacent rate. The second rank starts within a wire tile.
+    cut = (256, 544) if q256 % 128 else None
+    cols = 320 if q256 == 512 else 512
+    blob = _encode(576, cols, q256, q256)
+    weight = _ref_weight(blob, cut)
+    for m in ((1, 17, 64, 65, 128, 129, 2049, 8192) if q256 == 448 else (129,)):
+        x = _x(m, cols, "onehot", q256 + m)
+        gs = _gs(x)
+        role = fe.prepare_dense_role(_unit(blob, **({"rows": cut} if cut else {})), gs)
+        assert int(role.has_init.item()) == int(cut is not None)
+        packed, scales = a4_quantize_activation(x, role.gs)
+        a = _a_deq(x, gs)
+        # Only one product contributes per row. Gather it without a dense FP64 GEMM.
+        col = a.abs().argmax(1)
+        ref = (weight[:, col].T * a.gather(1, col[:, None])).float().mul(role.ratio).bfloat16()
+        for split in (1, min(3, fe.dense_split_max(cols))):
+            monkeypatch.setenv(fe.CROSS_M_ENV, "0")
+            base = fe.dense_forward_quantized(role, packed, scales, k_split=split)
+            monkeypatch.setenv(fe.CROSS_M_ENV, "1")
+            backing = torch.full((m, role.rows + 32), -7., dtype=torch.bfloat16, device=x.device)
+            got = fe.dense_forward_quantized(role, packed, scales, k_split=split, out=backing[:, :role.rows])
+            assert torch.equal(got.view(torch.int16), base.view(torch.int16))
+            assert torch.equal(got, ref)
+            assert (backing[:, role.rows:] == -7.).all()
+            if m != 129:
+                continue
+            # Each persistent CTA claims one terminal item. Each work item decodes
+            # one B tile per K chunk for all its M rows.
+            counter = torch.zeros(1, dtype=torch.int32, device=x.device)
+            partial = torch.empty(split * m * role.rows, device=x.device)
+            grid = 1
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                counter.zero_()
+                wide(packed, scales.view(torch.uint8), role.words, role.codes, role.init, role.has_init,
+                     role.plane, role.lut, role.ratio, role.runs, role.desc, role.rows, role.tile_words,
+                     role.slot_words, counter, split, partial, got, grid)
+            for _ in range(2):
+                got.fill_(float("nan"))
+                graph.replay()
+                assert counter.item() == grid + math.ceil(m / 128) * math.ceil(role.rows / 256) * split
+                assert torch.equal(got.view(torch.int16), base.view(torch.int16))
+
+
+@gpu
+def test_routed_claims_and_graph_replay(monkeypatch):
+    blobs = [_encode(256, 256, 960, seed) for seed in (11, 12, 13)]
+    gate = _bundle(blobs, "gate_proj")
+    up = _bundle(blobs[::-1], "up_proj")
+    down = _bundle(blobs, "down_proj")
+    # Expert counts: e0=133 (3/2 items), e1=100 (2/1 items, 65-127 tail), e2=129 (3/2 items).
+    x = _x(181, 256, "random", 40)
+    moe = fe.FusedRoutedE2M1MoE.from_bundles(gate, up, down, gs13=_gs(x), gs2=512.)
+    ids = torch.tensor([[0, 2]] * 129 + [[1, 1]] * 50 + [[0, 0], [0, 0]], device=x.device)
+    rw = torch.linspace(.25, 1., ids.numel(), device=x.device).reshape_as(ids)
+    grid = torch.cuda.get_device_properties(x.device).multi_processor_count
+    for run, counter, nblocks in ((lambda: moe.gate_up(x, ids, rw), 0, 2),
+                                  (lambda: moe(x, ids, rw, swiglu_limit=1.), 1, 1)):
+        monkeypatch.setenv(fe.CROSS_M_ENV, "0")
+        baseline = run()
+        assert moe.counters[counter].item() == grid + 8 * nblocks
+        monkeypatch.setenv(fe.CROSS_M_ENV, "1")
+        eager = run()
+        assert moe.counters[counter].item() == grid + 5 * nblocks
+        assert torch.equal(eager.view(torch.int16), baseline.view(torch.int16))
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = run()
+        for _ in range(2):
+            captured.fill_(float("nan"))
+            graph.replay()
+            assert torch.equal(captured.view(torch.int16), baseline.view(torch.int16))

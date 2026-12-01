@@ -23,13 +23,13 @@ dense identity (E = 1) with an optional K split.
 
 Geometry.  A chunk is one instruction's K (64 columns); an item is 256
 output rows (gate/up: 128 gate rows and the same 128 up rows); a superblock
-is 64 routes.  Columns must be a multiple of 64 and at least 256, the
+is 64 routes by default.  Columns must be a multiple of 64 and at least 256, the
 intermediate size a multiple of 128 and the hidden size of 256; a dense
 projection's rows a multiple of 32 (the last block is decoded whole from the
 wire's padded tile and written only below its rows).  Every
 column rate 1..8 and every adjacent two-run table is instantiated at three
-word stages; the largest launch (gate/up, rate 8) needs 93,648 B of shared
-memory.
+word stages; the 64-row gate/up launch needs 93,648 B at rate 8.
+The opt-in 128-row launch uses 100,816 B at that rate.
 
 The production NVFP4 routes load this native WINDOW owner for dense and routed units.
 The serving contract publishes its extension and launch identities.
@@ -53,6 +53,7 @@ from .routed_fused import (
     TABLE_ENTRIES,
     WINDOW_BITS,
     BM,
+    BM_WIDE,
     _Routing,
     _cflags,
     _routing_tables,
@@ -105,12 +106,29 @@ DENSE_ROWS = 32
 SMEM_FIXED = {0: 62_160, 1: 62_160, 2: 45_712}
 
 
+CROSS_M_ENV = "TESSERA_ROUTED_FUSED_FP4_CROSS_M"
+
+
+def cross_m_rows() -> int:
+    """Select the FP4 work item width before building its routing prefix."""
+    flag = os.environ.get(CROSS_M_ENV, "0")
+    if flag not in ("0", "1"):
+        raise GrammarError(f"{CROSS_M_ENV} must be 0 or 1")
+    return BM_WIDE if flag == "1" else BM
+
+
+def _smem_fixed(mode: int, bm: int) -> int:
+    # The wide A slots hold codes. Their scales use the word slots' alignment padding.
+    extra = 4 * (BM_WIDE * (BK // 2) - BM * (BK // 2 + BK // 16)) if bm == BM_WIDE else 0
+    return SMEM_FIXED[mode] + extra
+
+
 def smem_bytes(mode: int, slot_words: int) -> int:
     """Dynamic shared memory the launch of ``mode`` needs at
     ``slot_words``-word slots (``fp4::smem_bytes``): three word stages of
     ``2 * 4`` 16-column groups, ``16 * (slot_words + 4) + 8`` words each."""
     group_ints = 16 * (int(slot_words) + 4) + 8
-    return SMEM_FIXED[int(mode)] + WORD_STAGES * 2 * (BK // 16) * group_ints * 4
+    return _smem_fixed(mode, cross_m_rows()) + WORD_STAGES * 2 * (BK // 16) * group_ints * 4
 
 
 def dense_split_max(cols: int) -> int:
@@ -137,13 +155,13 @@ def activation_prefetch() -> int:
     return int(value)
 
 
-def _check_library(lib, prefetch: int) -> None:
+def _check_library(lib, prefetch: int, bm: int = BM) -> None:
     """The producer owner's single ABI rule, including retained diagnostic banks."""
-    for name, want in (("BM", BM), ("BN", BN), ("HALF_ROWS", HALF_ROWS), ("BK", BK),
+    for name, want in (("BM", bm), ("BN", BN), ("HALF_ROWS", HALF_ROWS), ("BK", BK),
                        ("RATE_MIN", RATE_MIN), ("RATE_MAX", RATE_MAX), ("SLOT_WORDS_MAX", SLOT_WORDS_MAX),
                        ("WORD_STAGES", WORD_STAGES), ("DESC_WORDS", DESC_WORDS),
-                       ("WINDOW_BITS", WINDOW_BITS), ("SMEM_FIXED_GATE_UP", SMEM_FIXED[0]),
-                       ("SMEM_FIXED_DOWN", SMEM_FIXED[2]), ("FAMILY_FP8", False),
+                       ("WINDOW_BITS", WINDOW_BITS), ("SMEM_FIXED_GATE_UP", _smem_fixed(0, bm)),
+                       ("SMEM_FIXED_DOWN", _smem_fixed(2, bm)), ("FAMILY_FP8", False),
                        ("FAMILY_MMA8", False), ("FAMILY_FP4", True), ("A_PREFETCH", prefetch)):
         if getattr(lib, name) != want:
             raise GrammarError(
@@ -153,18 +171,34 @@ def _check_library(lib, prefetch: int) -> None:
 def _ext():
     """The library, built on first use from the source the contract publishes
     for the fused window libraries."""
-    global _LIB, _LIB_PREFETCH
+    global _LIB, _WIDE_LIB, _LIB_PREFETCH
     prefetch = activation_prefetch()
-    if _LIB is not None:
-        if prefetch != _LIB_PREFETCH:
-            raise GrammarError(f"{PREFETCH_ENV} changed after the E2M1 library was loaded")
-        return _LIB
+    bm = cross_m_rows()
+    cached = _WIDE_LIB if bm == BM_WIDE else _LIB
+    if _LIB_PREFETCH is not None and prefetch != _LIB_PREFETCH:
+        raise GrammarError(f"{PREFETCH_ENV} changed after the E2M1 library was loaded")
+    if cached is not None:
+        return cached
+    if bm == BM_WIDE and torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        raise GrammarError(f"load the {CROSS_M_ENV}=1 library before CUDA graph capture")
     from torch.utils.cpp_extension import load
 
     def compile_fn(src, build, token, verbose):
         flags = _cflags(token, False, False, True)
         if prefetch:
             flags.append(f"-DTESSERA_ROUTED_FUSED_FP4_A_PREFETCH={prefetch}")
+        if bm == BM_WIDE:
+            flags.append("-DTESSERA_ROUTED_FUSED_FP4_CROSS_M=1")
+            if prefetch:
+                return load(
+                    name="tessera_routed_fused_e2m1_apf4_cross_m",
+                    sources=[src], build_directory=build,
+                    extra_cuda_cflags=flags, verbose=verbose)
+            return load(
+                name="tessera_routed_fused_e2m1_cross_m",
+                sources=[src], build_directory=build,
+                extra_cuda_cflags=flags, verbose=verbose)
+        if prefetch:
             return load(
                 name="tessera_routed_fused_e2m1_apf4",
                 sources=[src], build_directory=build,
@@ -175,14 +209,20 @@ def _ext():
             extra_cuda_cflags=flags, verbose=verbose)
 
     module = MODULE_NAME + ("_apf4" if prefetch else "")
+    if bm == BM_WIDE:
+        module += "_cross_m"
     lib = build_library(module, MODULE_NAME_VALUE, compile_fn)
-    _check_library(lib, prefetch)
-    _LIB = lib
+    _check_library(lib, prefetch, bm)
+    if bm == BM_WIDE:
+        _WIDE_LIB = lib
+    else:
+        _LIB = lib
     _LIB_PREFETCH = prefetch
     return lib
 
 
 _LIB = None
+_WIDE_LIB = None
 _LIB_PREFETCH = None
 
 
@@ -431,7 +471,7 @@ class FusedRoutedE2M1MoE:
         return resident_storage_bytes(self.named_tensors())
 
     def _routing(self, expert_ids: torch.Tensor, routing_weights: torch.Tensor) -> _Routing:
-        return _routing_tables(expert_ids, routing_weights, self.experts, self.device, (BM,))
+        return _routing_tables(expert_ids, routing_weights, self.experts, self.device, (cross_m_rows(),))
 
     def _quantized(self, x: torch.Tensor, gs: torch.Tensor):
         from .kernel_a4 import a4_quantize_activation
@@ -458,6 +498,7 @@ class FusedRoutedE2M1MoE:
             d0, d1 = self.desc_gate, self.desc_up
             q0, q1 = self.ratio_gate, self.ratio_up
             tile_words, slot_words = self.tile_words_gate_up, self.slot_words_gate_up
+        prefix = routing.superblocks(int(lib.BM))
         slot = self.counters[counter:counter + 1]
         slot.zero_()   # in-stream: a captured forward replays with a fresh work list
         index = self.device.index if self.device.index is not None else torch.cuda.current_device()
@@ -467,7 +508,7 @@ class FusedRoutedE2M1MoE:
             b0.scale_plane_all, b1.scale_plane_all, b0.scale_lut_all, b1.scale_lut_all,
             q0, q1, r0, r1, d0, d1,
             int(b0.rows), int(tile_words), int(slot_words),
-            routing.offsets, routing.flat_sorted, routing.rw_sorted, routing.superblocks(BM), slot,
+            routing.offsets, routing.flat_sorted, routing.rw_sorted, prefix, slot,
             int(routing.top_k), int(a_row_mode), bool(mul_weight), float(limit),
             out, _sm_count(index))
 

@@ -39,7 +39,7 @@ HARNESS = r'''
 #include <cstdlib>
 #include <iostream>
 #include <stdexcept>
-constexpr int BAR_FULL0 = 1, BAR_EMPTY0 = 3, THREADS = 512;
+constexpr int BAR_FULL0 = 1, BAR_EMPTY0 = 3, THREADS = 512, BLOCK_THREADS = THREADS;
 struct Waiting {};
 bool full_pending[2] = {}, empty_released[2] = {};
 int32_t desc[16];
@@ -115,10 +115,11 @@ def terminal_build(tmp_path_factory):
         key = family, mutation
         if key not in binaries:
             branches = terminal_branches()
-            guard = 'if (gc >= 2) bar_sync(BAR_EMPTY0 + (gc & 1), THREADS);'
+            threads = 'BLOCK_THREADS' if family == 1 else 'THREADS'
+            guard = f'if (gc >= 2) bar_sync(BAR_EMPTY0 + (gc & 1), {threads});'
             if mutation:
                 assert guard in branches[family]
-                replacement = '' if mutation == 'missing-wait' else 'bar_sync(BAR_EMPTY0 + (gc & 1), THREADS);'
+                replacement = '' if mutation == 'missing-wait' else f'bar_sync(BAR_EMPTY0 + (gc & 1), {threads});'
                 branches[family] = branches[family].replace(guard, replacement, 1)
             functions = '\n'.join(
                 f'void terminal{i}(unsigned gc, int slot) {{ const int tid = 0;\n{body}\n}}'

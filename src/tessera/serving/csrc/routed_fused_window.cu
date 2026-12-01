@@ -2194,7 +2194,6 @@ constexpr int A_SF = BK / 16;
 // of four slots: chunk c's slot is (c & 3), written only once the consumers
 // have released chunk c - 4's B stage (``issue_a`` below).
 constexpr int A_SLOTS = 4;
-constexpr int A_SLOT = BM * (A_ROW + A_SF);     // 2304: 64 rows of codes, then their scales
 constexpr int PLANE_STAGE = 4 * 2 * (HALF_ROWS / 2);   // 4 groups x 2 halves x 64 nibble bytes
 constexpr int DESC_WORDS = 4;                   // per chunk per projection (``col_map4``)
 // A column's word slot: SLOT_PAD words, the last of them the staged history
@@ -2208,6 +2207,25 @@ __host__ __device__ constexpr int slot_stride(int sw) { return sw + SLOT_PAD; }
 __host__ __device__ constexpr int group_ints(int sw) { return 16 * slot_stride(sw) + GROUP_PAD; }
 __host__ __device__ constexpr int w_stage_ints(int sw) { return 2 * (BK / 16) * group_ints(sw); }
 
+#ifndef TESSERA_ROUTED_FUSED_FP4_CROSS_M
+#define TESSERA_ROUTED_FUSED_FP4_CROSS_M 0
+#endif
+constexpr int BMT = TESSERA_ROUTED_FUSED_FP4_CROSS_M ? BM_WIDE : BM;
+constexpr int BLOCK_THREADS = PRODUCER_THREADS + (THREADS - PRODUCER_THREADS) * (BMT / BM);
+
+// Store the wide tile's four scale slots in two word stages. Each column's
+// pad[0] can be read by the previous window and pad[3] holds history.
+// Only activation scales use pad[1] and pad[2].
+template <int SW>
+__device__ __forceinline__ uint32_t* wide_a_scale(int32_t* words, int slot, int row) {
+    static_assert(A_SLOTS == 4 && WSTAGES >= 2 && SLOT_PAD == 4 && BM_WIDE == 2 * BK);
+    return reinterpret_cast<uint32_t*>(words + (slot >> 1) * w_stage_ints(SW)
+                                       + (row >> 4) * group_ints(SW) + (row & 15) * slot_stride(SW)
+                                       + 1 + (slot & 1));
+}
+
+constexpr int A_SLOT = BMT * (A_ROW + (BMT == BM ? A_SF : 0));
+
 template <int MODE> struct Layout {
     static constexpr int TABLES = (MODE == 2) ? 1 : 2;
     static constexpr int PROJ = TABLES;
@@ -2220,7 +2238,7 @@ template <int MODE> struct Layout {
     static constexpr int OFF_DRING = OFF_CLAIM + 16;
     static constexpr int DRING_STAGE = PROJ * DESC_WORDS;         // int32 per ring slot
     static constexpr int OFF_PLANE = OFF_DRING + DRING_STAGES * DRING_STAGE * 4;
-    static constexpr int OFF_W = OFF_PLANE + WSTAGES * PLANE_STAGE;  // 62,160 (two tables) / 45,712 (one)
+    static constexpr int OFF_W = OFF_PLANE + WSTAGES * PLANE_STAGE;
     static_assert(OFF_A % 16 == 0 && OFF_DRING % 16 == 0 && OFF_PLANE % 16 == 0 && OFF_W % 16 == 0,
                   "the staged regions take 16-byte copies");
 };
@@ -2228,7 +2246,7 @@ __host__ __device__ constexpr int smem_bytes(int mode, int slot_words) {
     return (mode == 2 ? Layout<2>::OFF_W : Layout<0>::OFF_W) + WSTAGES * w_stage_ints(slot_words) * 4;
 }
 // Every pair of rates 1..8 fits sm_121's block at three word stages
-// (93,648 B for gate/up at the 16-word slot of rates 7 and 8).
+// (gate/up at 16 words needs 93,648 B for 64 rows and 100,816 B for 128).
 __host__ __device__ constexpr bool launch_decodes(int mode, int r_lo, bool two) {
     return r_lo >= RATE_MIN && r_lo + (two ? 1 : 0) <= RATE_MAX
         && smem_bytes(mode, pair_slot_words(r_lo, two)) <= SM121_SMEM_OPTIN;
@@ -2353,7 +2371,7 @@ struct Params {
     const int32_t* offsets;        // [E + 1]
     const int32_t* flat_sorted;    // [P]
     const float* rw_sorted;        // [P]
-    const int32_t* item_off;       // [E + 1] cumulative 64-route superblocks
+    const int32_t* item_off;       // [E + 1] cumulative BMT-route superblocks
     int32_t* counter;
     int n_blocks;                  // items per superblock
     int top_k;
@@ -2369,7 +2387,7 @@ struct Params {
 };
 
 template <int MODE, bool DENSE, bool SPLIT, int RL, bool TWO>
-__global__ void __launch_bounds__(THREADS, 1) routed_fused_fp4_kernel(const Params p) {
+__global__ void __launch_bounds__(BLOCK_THREADS, 1) routed_fused_fp4_kernel(const Params p) {
     static_assert(!DENSE || MODE == 2, "the dense case is the single-projection (down) mode");
     static_assert(!SPLIT || DENSE, "a K split is a dense scheduling device");
     static_assert(launch_decodes(MODE, RL, TWO), "only the pairs the launch decodes are instantiated");
@@ -2394,7 +2412,7 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_fp4_kernel(const Para
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int nk = p.K / BK;
-    const int dense_nsb = (p.rows_x + BM - 1) / BM;
+    const int dense_nsb = (p.rows_x + BMT - 1) / BMT;
     const int total_items = DENSE ? dense_nsb * p.k_split * p.n_blocks : p.item_off[p.E] * p.n_blocks;
     unsigned gc = 0;          // global chunk counter: the B stage is gc & 1, the A slot gc & 3
     unsigned item_idx = 0;    // the descriptor slot is item_idx & 1
@@ -2422,10 +2440,10 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_fp4_kernel(const Para
             if (item >= total_items) {
                 // Drain this reused FULL phase before publishing termination,
                 // as the value/E4M3 persistent producer does (#855).
-                if (gc >= 2) bar_sync(BAR_EMPTY0 + (gc & 1), THREADS);
+                if (gc >= 2) bar_sync(BAR_EMPTY0 + (gc & 1), BLOCK_THREADS);
                 if (tid == 0) desc[slot * 8 + 0] = -1;
                 __threadfence_block();
-                bar_arrive(BAR_FULL0 + (gc & 1), THREADS);
+                bar_arrive(BAR_FULL0 + (gc & 1), BLOCK_THREADS);
                 return;
             }
             int e, nb, sb, pos0, mb, kc0, nkc, ks;
@@ -2436,8 +2454,8 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_fp4_kernel(const Para
                 sb = rem / p.k_split;
                 ks = rem - sb * p.k_split;
                 e = 0;
-                pos0 = sb * BM;
-                mb = min(BM, p.rows_x - pos0);
+                pos0 = sb * BMT;
+                mb = min(BMT, p.rows_x - pos0);
                 kc0 = (int)(((long)ks * nk) / p.k_split);
                 nkc = (int)(((long)(ks + 1) * nk) / p.k_split) - kc0;
             } else {
@@ -2452,8 +2470,8 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_fp4_kernel(const Para
                 const int local = item - p.item_off[e] * p.n_blocks;
                 nb = local / nsb;
                 sb = local - nb * nsb;
-                pos0 = p.offsets[e] + sb * BM;
-                mb = min(BM, p.offsets[e + 1] - pos0);
+                pos0 = p.offsets[e] + sb * BMT;
+                mb = min(BMT, p.offsets[e + 1] - pos0);
                 kc0 = 0;
                 nkc = nk;
                 ks = 0;
@@ -2528,14 +2546,12 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_fp4_kernel(const Para
             }
             const int n_lo = rp_h[0].n_lo;
             const int w_hi = rp_h[0].w_hi;
-            // The A rows this thread copies: threads 0..127 one 16-byte half of
-            // row tid >> 1's codes, threads 128..191 row tid - 128's scales.
-            // A row past the superblock is not copied: its accumulator row is
-            // never stored, and rows of the instruction are independent.
+            // Two producers copy each row's codes. The narrow tile has a separate
+            // group of scale producers. The wide tile assigns scales to even lanes.
             long arow = -1;
             {
-                const int r = (tid < 128) ? (tid >> 1) : (tid - 128);
-                if (tid < 192 && r < mb) {
+                const int r = (tid < 2 * BMT) ? (tid >> 1) : (tid - 2 * BMT);
+                if (tid < 3 * BMT && r < mb) {
                     const int pos = pos0 + r;
                     if constexpr (DENSE) {
                         arow = pos;
@@ -2615,11 +2631,15 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_fp4_kernel(const Para
                 auto issue_a = [&](int kc, int aslot) {
                     if (arow < 0) return;
                     uint8_t* A = As + aslot * A_SLOT;
-                    if (tid < 128) {
+                    if (tid < 2 * BMT) {
                         const int row = tid >> 1, part = tid & 1;
                         cp_async16(A + row * A_ROW + ((part ^ ((row >> 2) & 1)) << 4),
                                    p.x + arow * (long)(p.K >> 1) + kc * A_ROW + 16 * part);
-                    } else {
+#if TESSERA_ROUTED_FUSED_FP4_CROSS_M
+                        if (!part)
+                            cp_async4(wide_a_scale<SW>(Ws, aslot, row), p.sfa + arow * (long)(p.K >> 4) + kc * A_SF);
+#endif
+                    } else if constexpr (BMT == BM) {
                         cp_async4(A + BM * A_ROW + (tid - 128) * A_SF, p.sfa + arow * (long)(p.K >> 4) + kc * A_SF);
                     }
                 };
@@ -2629,9 +2649,12 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_fp4_kernel(const Para
                 // pointer beyond the launch, and do not change cp.async timing.
                 auto prefetch_a = [&](int kc) {
                     if (arow < 0) return;
-                    if (tid < 128)
+                    if (tid < 2 * BMT) {
                         prefetch_l1(p.x + arow * (long)(p.K >> 1) + kc * A_ROW + 16 * (tid & 1));
-                    else
+#if TESSERA_ROUTED_FUSED_FP4_CROSS_M
+                        if (!(tid & 1)) prefetch_l1(p.sfa + arow * (long)(p.K >> 4) + kc * A_SF);
+#endif
+                    } else if constexpr (BMT == BM)
                         prefetch_l1(p.sfa + arow * (long)(p.K >> 4) + kc * A_SF);
                 };
                 // Chunk kc's decode into B stage ``stage``: two tuples (rows
@@ -2775,11 +2798,11 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_fp4_kernel(const Para
                     if (ic + 2 < nkc) issue_words(kc + 2, TWO);
                     if (ic + 4 < nkc) issue_desc(kc + 4);
                     const int stage = gc & 1;
-                    if (gc >= 2) bar_sync(BAR_EMPTY0 + stage, THREADS);   // chunk gc - 2 consumed
+                    if (gc >= 2) bar_sync(BAR_EMPTY0 + stage, BLOCK_THREADS);   // chunk gc - 2 consumed
                     if (ic + 2 < nkc) issue_a(kc + 2, (gc + 2) & 3);     // chunk gc - 2's A slot
                     cp_async_commit();
                     decode_chunk(kc, stage, m_cur);
-                    bar_arrive(BAR_FULL0 + stage, THREADS);
+                    bar_arrive(BAR_FULL0 + stage, BLOCK_THREADS);
                     m_cur = m_nxt;
                 }
             };
@@ -2796,7 +2819,7 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_fp4_kernel(const Para
         for (;;) {
             const int slot = item_idx & 1;
             int stage = gc & 1;
-            bar_sync(BAR_FULL0 + stage, THREADS);
+            bar_sync(BAR_FULL0 + stage, BLOCK_THREADS);
             const int e = desc[slot * 8 + 0];
             if (e < 0) return;
             const int nb = desc[slot * 8 + 1];
@@ -2817,7 +2840,7 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_fp4_kernel(const Para
                     for (int i = 0; i < 4; ++i) acc[mi][t][i] = 0.f;
             for (int ic = 0; ic < nkc; ++ic, ++gc) {
                 stage = gc & 1;
-                if (ic > 0) bar_sync(BAR_FULL0 + stage, THREADS);
+                if (ic > 0) bar_sync(BAR_FULL0 + stage, BLOCK_THREADS);
                 if (live > 0) {
                     const uint8_t* A = As + (gc & 3) * A_SLOT;
                     const uint8_t* B = Bs + stage * B_STAGE;
@@ -2828,8 +2851,12 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_fp4_kernel(const Para
                         if (mi >= live) break;
                         const int row = WROWS * mw + 16 * mi + 8 * ((lane >> 3) & 1) + (lane & 7);
                         ldmatrix_x4(a[mi], A + row * A_ROW + (((lane >> 4) ^ ((row >> 2) & 1)) << 4));
+#if TESSERA_ROUTED_FUSED_FP4_CROSS_M
+                        sfa[mi] = *wide_a_scale<SW>(Ws, gc & 3, WROWS * mw + 16 * mi + (lane >> 2) + 8 * (lane & 1));
+#else
                         sfa[mi] = *reinterpret_cast<const uint32_t*>(
                             A + BM * A_ROW + (WROWS * mw + 16 * mi + (lane >> 2) + 8 * (lane & 1)) * A_SF);
+#endif
                     }
                     #pragma unroll
                     for (int tp = 0; tp < 4; ++tp) {
@@ -2851,7 +2878,7 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_fp4_kernel(const Para
                         }
                     }
                 }
-                bar_arrive(BAR_EMPTY0 + stage, THREADS);
+                bar_arrive(BAR_EMPTY0 + stage, BLOCK_THREADS);
             }
             // ------------------------------------------------------ epilogue
             // acc[mi][t][2 hr + c]: route row 32 mw + 16 mi + 8 hr + (lane >> 2),
@@ -2961,7 +2988,7 @@ void launch_pair(const Params& p, int grid, cudaStream_t stream) {
                                             cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
         attributed = smem;
     }
-    routed_fused_fp4_kernel<MODE, DENSE, SPLIT, RL, TWO><<<grid, THREADS, smem, stream>>>(p);
+    routed_fused_fp4_kernel<MODE, DENSE, SPLIT, RL, TWO><<<grid, BLOCK_THREADS, smem, stream>>>(p);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -3750,7 +3777,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     // The E2M1 family's library: its own entries and geometry.
     m.def("routed_fused_forward_fp4", &routed_fused_forward_fp4);
     m.def("dense_forward_fp4", &dense_forward_fp4);
-    m.attr("BM") = BM;
+    m.attr("BM") = fp4::BMT;
     m.attr("BN") = fp4::BN;
     m.attr("HALF_ROWS") = fp4::HALF_ROWS;
     m.attr("BK") = fp4::BK;
@@ -3771,7 +3798,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "whether the launch of ``mode`` instantiates the run pair (r_lo; two: a second run at r_lo + 1)");
     m.def("max_dynamic_smem_bytes", [](int64_t device) { return (int64_t)max_dynamic_smem_bytes((int)device); },
           "cudaDevAttrMaxSharedMemoryPerBlockOptin of the device");
-    m.attr("THREADS") = THREADS;
+    m.attr("THREADS") = fp4::BLOCK_THREADS;
     m.attr("FAMILY_FP8") = FAMILY_FP8;
     m.attr("FAMILY_MMA8") = FAMILY_MMA8;
     m.attr("FAMILY_FP4") = FAMILY_FP4;

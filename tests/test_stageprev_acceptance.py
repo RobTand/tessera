@@ -134,7 +134,8 @@ def test_actual_kernel_guards_mixed_history_without_changing_layout():
     assert 'if (PREV_STAGED ||' not in kernel
     assert 'if constexpr (!PREV_STAGED)' not in kernel
     assert 'constexpr int PREV_REGION_BYTES = PREV_STAGED ? WORD_STAGES * PREV_STAGE_INTS * 4 : 0;' in source
-    assert source.count('if (gc >= 2) bar_sync(BAR_EMPTY0 + (gc & 1), THREADS);') == 2
+    assert source.count('if (gc >= 2) bar_sync(BAR_EMPTY0 + (gc & 1), THREADS);') == 1
+    assert source.count('if (gc >= 2) bar_sync(BAR_EMPTY0 + (gc & 1), BLOCK_THREADS);') == 1
 
 
 @pytest.mark.parametrize("defect", ["missing", "duplicate"])

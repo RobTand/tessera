@@ -6208,8 +6208,10 @@ Old TCQ cells and T4 attestations remain withdrawn. Contract v68 adds one new IM
 Dispatch support does not prove a serving cell, D41 eligibility, performance,
 or end-to-end quality. The shared qualification harness owns independent
 numerical references, required populations, raw timings, and graph checks.
-The current mainloop still decodes weights per 64-route superblock; this
-cutover does not claim decode-once speed or the projected twofold FP4 gain.
+The default FP4 launch decodes each weight tile for 64 activation rows; this cutover does not claim decode-once speed or the projected twofold FP4 gain.
+Setting `TESSERA_ROUTED_FUSED_FP4_CROSS_M=1` switches any process that loads the E2M1 extension (a serve included) to a separate `_cross_m` extension that decodes each weight tile for 128 activation rows across 16 consumer warps on dense and routed projections.
+Routed groups stop at expert boundaries, dense K splits keep the same FP32 partial buffers and reduction order, and the widest gate/up launch uses 100,816 bytes of dynamic shared memory.
+Not promoted (64-row remains default): across both GB10s, the 128-row build was faster in 9 of 40 native-projection cells, higher work per joule in 4 of 40, and peaked at 79.28 TFLOPS (24.94% of the 317.85 TFLOPS target); D41 geometry qualification, served KL, and full-model throughput were not measured.
 
 The graph helper copies each eager output before warmup, capture and replay.
 The reference snapshot must remain independent of any persistent output buffer.

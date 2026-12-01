@@ -256,6 +256,7 @@ def test_direct_pm_requires_qualification_of_legacy_container_limits(tmp_path, p
     ("TESSERA_ROUTED_FUSED_MMA8_A_RING", "1", "e4m3mma"),
     ("TESSERA_ROUTED_FUSED_VALUE_A_PREFETCH", "4", "value"),
     ("TESSERA_ROUTED_FUSED_FP4_A_PREFETCH", "4", "e2m1"),
+    ("TESSERA_ROUTED_FUSED_FP4_CROSS_M", "1", "e2m1"),
     ("TESSERA_ROUTED_FUSED_PAIRED_K32", "1", "e4m3mma")])
 @pytest.mark.parametrize('kind', ['build', 'benchmark'])
 @pytest.mark.parametrize('selection', [None, '', '0', 'on', 'bad'],
