@@ -138,7 +138,7 @@ def routes(expert_ids, experts, *, device):
                    torch.tensor(tasks, device=device, dtype=torch.int32))
 
 
-_POINTERS = _WEIGHT + ("x", "a_scale", "sorted", "items", "rw", "out", "partial", "dump")
+_POINTERS = _WEIGHT + ("x", "a_scale", "sorted", "items", "rw", "out", "partial", "dump", "arrivals")
 _INTS = ("ks", "rows", "experts", "routes", "top_k", "items_count", "splits", "input_order")
 
 
@@ -200,7 +200,7 @@ def dump(weight):
     e, p, rows = weight.shape
     k = weight.ks * GROUPS[weight.mode] * KSTEP
     out = torch.empty((e, p, rows, k), device=weight.device, dtype=torch.uint8)
-    _launch(weight, (None,) * 7 + (out,), (weight.ks, rows, e, 0, 1, e, 1, 0), 0., 1, False)
+    _launch(weight, (None,) * 7 + (out, None), (weight.ks, rows, e, 0, 1, e, 1, 0), 0., 1, False)
     return out
 
 
@@ -254,8 +254,9 @@ def forward(weight, x, *, a_mode, a_scale=None, routing=None, route_weight=None,
                          sms=torch.cuda.get_device_properties(device).multi_processor_count,
                          blocks_per_sm=_capacity(device, weight.mode, rt, fp16))
     partial = torch.empty((splits, p, n, rows), dtype=torch.float32, device=device) if splits > 1 else None
+    arrivals = torch.zeros(count * ((rows + TILE - 1) // TILE), dtype=torch.int32, device=device) if splits > 1 else None
     out = torch.empty((n, rows), device=device, dtype=torch.bfloat16)
-    _launch(weight, (x, a_scale, sorted_ids, items, route_weight, out, partial, None),
+    _launch(weight, (x, a_scale, sorted_ids, items, route_weight, out, partial, None, arrivals),
             (weight.ks, rows, e, n, top_k, count, splits, ("token", "sorted", "flat").index(order)),
             limit, rt, fp16)
     return out

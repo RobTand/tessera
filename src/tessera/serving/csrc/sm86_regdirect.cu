@@ -3,6 +3,7 @@
 
 #ifdef __CUDACC__
 #include <cuda_runtime.h>
+#include <cuda/atomic>
 #include <cuda_bf16.h>
 #define DEVICE __device__ __forceinline__
 #else
@@ -51,6 +52,7 @@ struct Params {
     __nv_bfloat16* out;
     float* partial;
     uint8_t* dump;
+    int* arrivals;
     int ks, rows, experts, routes, top_k, items_count, splits, input_order;
     float limit;
 };
@@ -228,6 +230,25 @@ __device__ void output(const Params& p, Item item, int pos, int n, float gate, f
     p.out[int64_t(Proj == 2 ? pos : flat) * p.rows + n] = __float2bfloat16_rn(y);
 }
 
+template<int Proj, int RT>
+__device__ void reduce(const Params& p) {
+    int tiles = (p.rows + tile - 1) / tile, nt = blockIdx.x % tiles;
+    Item item = item_at<RT>(p, blockIdx.x / tiles);
+    int n = nt * tile + threadIdx.x % tile;
+    if (n >= p.rows) return;
+    for (int offset = threadIdx.x / tile; offset < item.end - item.first; offset += threads / tile) {
+        int pos = item.first + offset;
+        const float* base = p.partial + int64_t(pos) * p.rows + n;
+        float sum[Proj] = {};
+        for (int s = 0; s < p.splits; ++s) {
+            #pragma unroll
+            for (int a = 0; a < Proj; ++a)
+                sum[a] = __fadd_rn(sum[a], base[(int64_t(s) * Proj + a) * p.routes * p.rows]);
+        }
+        output<Proj>(p, item, pos, n, sum[0], sum[Proj-1]);
+    }
+}
+
 template<int Proj, int RT, bool Half, bool Dump>
 __global__ __launch_bounds__(threads) void project(Params p) {
     extern __shared__ __align__(16) uint8_t smem[];
@@ -283,25 +304,17 @@ __global__ __launch_bounds__(threads) void project(Params p) {
                 }
             }
         }
-    }
-}
-
-template<int Proj, int RT>
-__global__ void reduce(Params p) {
-    int tiles = (p.rows + tile - 1) / tile, nt = blockIdx.x % tiles;
-    Item item = item_at<RT>(p, blockIdx.x / tiles);
-    int n = nt * tile + threadIdx.x % tile;
-    if (n >= p.rows) return;
-    for (int offset = threadIdx.x / tile; offset < item.end - item.first; offset += threads / tile) {
-        int pos = item.first + offset;
-        const float* base = p.partial + int64_t(pos) * p.rows + n;
-        float sum[Proj] = {};
-        for (int s = 0; s < p.splits; ++s) {
-            #pragma unroll
-            for (int a = 0; a < Proj; ++a)
-                sum[a] = __fadd_rn(sum[a], base[(int64_t(s) * Proj + a) * p.routes * p.rows]);
+        if (p.splits > 1) {
+            __shared__ int last;
+            __syncthreads();
+            if (!threadIdx.x) {
+                cuda::atomic_ref<int, cuda::thread_scope_device> count(p.arrivals[blockIdx.x]);
+                last = count.fetch_add(1, cuda::memory_order_acq_rel) == p.splits - 1;
+                if (last) count.store(0, cuda::memory_order_relaxed);
+            }
+            __syncthreads();
+            if (last) reduce<Proj,RT>(p);
         }
-        output<Proj>(p, item, pos, n, sum[0], sum[Proj-1]);
     }
 }
 
@@ -317,9 +330,6 @@ cudaError_t launch(const Params& p, cudaStream_t stream, int* capacity = nullptr
     int64_t blocks = int64_t((p.rows + tile - 1) / tile) * p.items_count;
     if (blocks < 1 || blocks > INT32_MAX || p.splits < 1 || p.splits > p.ks) return cudaErrorInvalidValue;
     project<Proj,RT,Half,Dump><<<dim3(blocks, p.splits), threads, smem, stream>>>(p);
-    auto err = cudaGetLastError();
-    if (err != cudaSuccess || p.splits == 1) return err;
-    reduce<Proj,RT><<<blocks, threads, 0, stream>>>(p);
     return cudaGetLastError();
 }
 
