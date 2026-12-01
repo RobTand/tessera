@@ -241,7 +241,20 @@ def test_live_dense_and_split_k(rd):
     prepared = rd.repack_bf16_unit(source, device="cuda")
     assert torch.equal(rd.dump(prepared)[0, 0].cpu(), tile)
     eye = torch.eye(32, device="cuda", dtype=torch.bfloat16)
-    assert torch.equal(rd.dense(eye, prepared).cpu(), (tile.float() * scales[:, None]).T.bfloat16())
+    got = rd.dense(eye, prepared).cpu()
+    dot = tile.float()
+    exact = dot * scales[:, None]
+    if arch == "gfx1151":
+        # Zero times a negative weight contributes -0. One residual can tip an exact BF16 tie.
+        signs = dot.signbit()
+        mixed = signs.any(1) & ~signs.all(1)
+        tie = (exact.view(torch.int32) & 0xffff) == 0x8000
+        residual = torch.ldexp(torch.ones_like(dot), torch.frexp(dot.abs()).exponent - 25)
+        delta = torch.where(tie & mixed[:, None] & (dot != 0), residual, 0.)
+        check_bounds(torch, got, ((dot - delta) * scales[:, None]).T.bfloat16(),
+                     ((dot + delta) * scales[:, None]).T.bfloat16())
+    else:
+        assert torch.equal(got, exact.T.bfloat16())
 
     n, m = 65, 65
     steps = (8, 1, 3, 7, 2, 5, 4, 6) * 4 + (3,)
