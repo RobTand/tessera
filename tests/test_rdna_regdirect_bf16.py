@@ -1,0 +1,229 @@
+"""Check BF16 fragment storage, independent window replay and the Wave32 entry points."""
+from dataclasses import replace
+from math import inf
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+import numpy as np
+import pytest
+
+from tessera.errors import GrammarError
+
+
+@pytest.fixture
+def rd():
+    from tessera import rdna_regdirect_bf16
+    return rdna_regdirect_bf16
+
+
+def rates(steps):
+    return tuple(rate for rate in steps for _ in range(16))
+
+
+def test_torch_free_price(rd):
+    script = """
+import sys
+from tessera.rdna_regdirect_bf16 import resident_bytes
+r = [8]*16 + [3]*16
+assert resident_bytes(65, r, experts=2, projection_group='gate_up', window_bits=14,
+                      table_experts=0) == 128*2*2*(22+4) + 4*2*5 + 8*3 + 4*2*2*65
+assert 'torch' not in sys.modules
+"""
+    subprocess.run([sys.executable, "-c", script], check=True)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("window_bits", 9), ("window_bits", 15), ("rows", 0), ("rows", 1.5),
+    ("rates", [3] * 15), ("rates", [1] * 15 + [2]), ("rates", [0] * 16),
+    ("rates", [9] * 16), ("rates", [4.] * 16), ("projection_group", "other"),
+    ("table_experts", 3), ("tables_per_expert", 3), ("experts", -1),
+])
+def test_price_refusals(rd, field, value):
+    args = dict(rows=1, rates=[4]*16, projection_group="down", window_bits=12)
+    args[field] = value
+    with pytest.raises(GrammarError):
+        rd.resident_bytes(**args)
+
+
+def test_launch_plan(rd, tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    binary = tmp_path / "launch_plan"
+    subprocess.run([os.environ.get("CXX", "c++"), "-std=c++17", "-x", "c++", "-I",
+                    root / "src/tessera/serving/csrc", root / "tests/csrc/test_rdna_regdirect_bf16.hip",
+                    "-o", binary], check=True)
+    subprocess.run([binary], check=True)
+
+
+def make_unit(steps, n, window, seed, table=None):
+    """Write MSB-first 512-row source chunks. Replay codes in original column order."""
+    torch = pytest.importorskip("torch")
+    from tessera.kernel_window_gemv import Plan, Repacked, WindowGemvUnit
+
+    rng = np.random.default_rng(seed)
+    schedule = rates(steps)
+    k = len(schedule)
+    body = rng.integers(0, 256, (n, k), dtype=np.uint16) % (1 << np.array(schedule))
+    start = rng.integers(1, 1 << window, k, dtype=np.int32)
+    perm = np.argsort(schedule, kind="stable")
+    words, runs, cursor = [], [], 0
+    tiles = (n + 511) // 512
+    for r in sorted(set(steps)):
+        columns = np.flatnonzero(np.array(schedule) == r)
+        data = np.zeros((tiles * 512, len(columns)), dtype=np.int32)
+        data[:n] = body[:, columns]
+        bits = (data.reshape(tiles, 512, -1).transpose(0, 2, 1)[..., None] >> np.arange(r-1, -1, -1)) & 1
+        packed = np.packbits(bits.reshape(tiles, len(columns), -1), axis=-1)
+        words.append(packed.view(">i4").astype(np.int32).reshape(tiles, -1))
+        runs.append([r, cursor, len(columns), sum(w.shape[1] for w in words[:-1])])
+        cursor += len(columns)
+    rep = Repacked(torch.from_numpy(np.concatenate(words, axis=1).ravel()), sum(w.shape[1] for w in words),
+                   tiles, n, k, 512*tiles, torch.from_numpy(perm.astype(np.int32)),
+                   torch.tensor(runs, dtype=torch.int32), schedule)
+    if table is None:
+        table = torch.from_numpy(rng.integers(-8, 9, 1 << window)).bfloat16() * .25
+    scale = torch.linspace(.125, 1., n) + seed / 2048
+    unit = WindowGemvUnit(rep, table, scale, window, Plan(), family="value",
+                          initial_state=torch.from_numpy(start), row_offset=7)
+    states = np.empty((n, k), dtype=np.int32)
+    state = start
+    for i in range(n):
+        state = ((state << schedule) | body[i]) & ((1 << window) - 1)
+        states[i] = state
+    return unit, table.view(torch.bfloat16)[torch.from_numpy(states).long()]
+
+
+@pytest.mark.parametrize("window", range(10, 15))
+@pytest.mark.parametrize("shared", [True, False])
+def test_window_stack_roundtrip(rd, window, shared):
+    torch = pytest.importorskip("torch")
+    n = 67
+    tables = torch.arange(1 << window, dtype=torch.int32).to(torch.uint16)
+    steps = (8, 1, 7, 3, 6, 4, 2, 5)
+    experts, want = [], []
+    for e in range(2):
+        pair = [make_unit(steps[e:]+steps[:e], n, window, e*2+p, tables if shared else None) for p in range(2)]
+        experts.append(tuple(unit for unit, _ in pair))
+        want.append(torch.stack([w for _, w in pair]))
+    weight = rd.repack_bf16_stack(experts)
+    assert torch.equal(rd.dump(weight).view(torch.int16), torch.stack(want).view(torch.int16))
+    et = pt = 1 if shared else 2
+    assert weight.tables.shape == (et, pt, 1 << window)
+    schedules = [pair[0].rep.rates for pair in experts]
+    assert rd.prepared_bytes(weight) == rd.resident_bytes(n, schedules, projection_group="gate_up",
+                        window_bits=window, table_experts=et, tables_per_expert=pt)
+    if shared:
+        other = rd.repack_bf16_unit(experts[0][0])
+        assert rd.prepared_bytes(weight, other) - rd.prepared_bytes(weight) == rd.resident_bytes(
+            n, schedules[0], projection_group="down", window_bits=window, table_experts=0)
+    assert torch.equal(weight.scales, torch.stack([torch.stack([u.scale for u in pair]) for pair in experts]))
+
+
+def test_preparation_refusals(rd):
+    torch = pytest.importorskip("torch")
+    unit, _ = make_unit((4, 2), 17, 12, 1)
+    for field, value in [("family", "e4m3"), ("table", unit.table.float()), ("table", unit.table[:-1]),
+                         ("window_bits", 9), ("scale", unit.scale[:-1]), ("scale", unit.scale.bfloat16()),
+                         ("scale", torch.ones(34)[::2])]:
+        with pytest.raises(GrammarError, match="window_bits|family|scale|table"):
+            rd.repack_bf16_unit(replace(unit, **{field: value}))
+    other, _ = make_unit((1, 4), 17, 12, 2)
+    with pytest.raises(GrammarError, match="rates"):
+        rd.repack_bf16_stack([(unit, other)])
+
+
+def test_loader_and_input_boundary(rd, monkeypatch):
+    torch = pytest.importorskip("torch")
+    from tessera import rdna_quant
+    from types import SimpleNamespace
+
+    unit, _ = make_unit((1,), 3, 10, 2)
+    wt = rd.repack_bf16_unit(unit)
+    pair = rd.repack_bf16_stack([(unit, unit)])
+    x = torch.ones(1, 16, dtype=torch.bfloat16)
+    monkeypatch.delenv("TESSERA_LOAD_BUILT", raising=False)
+    with pytest.raises(ValueError, match="ROCm"):
+        rd.dense(x, wt)
+    with pytest.raises(ValueError, match="ROCm"):
+        rd.token_sum(x, 1)
+    monkeypatch.setattr(torch.version, "hip", "7.1")
+    fake = SimpleNamespace(is_cuda=True, device="cuda:0")
+    monkeypatch.setattr(rdna_quant, "probed_platform_token", lambda *_: "gfx1100")
+    with pytest.raises(ValueError, match="gfx1100"):
+        rd._extension(fake)
+    monkeypatch.setattr(rdna_quant, "probed_platform_token", lambda *_: "gfx1151")
+    monkeypatch.setattr(rdna_quant, "_load", lambda *args: args)
+    arch, sources, flags = rd._extension(fake)
+    assert arch == "gfx1151" and sources[:2] == ("rdna_regdirect_bf16.cu", "rdna_regdirect_bf16.cuh")
+    assert "-ffp-contract=off" in flags
+    monkeypatch.setattr(rd, "_extension", lambda *_: pytest.fail("loaded before validation"))
+    for limit in (-inf, 0, -1., float("nan")):
+        with pytest.raises(GrammarError, match="limit"):
+            rd.dense_gate_up(x, pair, limit=limit)
+    for bad in (x.float(), x[:, :2], x.expand(3, -1)):
+        with pytest.raises(GrammarError):
+            rd.dense(bad, wt)
+    with pytest.raises(GrammarError, match="scale"):
+        rd.dense(x, replace(wt, scales=wt.scales[..., :1]))
+    with pytest.raises(GrammarError):
+        rd.token_sum_shared(x, x.float(), 1)
+
+
+def live():
+    torch = pytest.importorskip("torch")
+    from tessera.rdna_quant import probed_platform_token
+    if not torch.version.hip or not torch.cuda.is_available() or probed_platform_token(0, torch) != "gfx1201":
+        pytest.skip("requires live ROCm gfx1201")
+    return torch
+
+
+def swiglu(gate, up, limit):
+    gate = gate.bfloat16().float().clamp(max=limit)
+    up = up.bfloat16().float().clamp(-limit, limit)
+    return (gate / (1 + (-gate).exp()) * up).bfloat16()
+
+
+def test_live_routes(rd):
+    torch = live()
+    n, m, top = 67, 33, 2
+    experts = [[make_unit((8, 2), n, 14, 2*e+p) for p in range(2)] for e in range(3)]
+    gates = rd.repack_bf16_stack([tuple(u for u, _ in pair) for pair in experts], device="cuda")
+    down = rd.repack_bf16_stack([pair[0][0] for pair in experts], device="cuda")
+    xs = (torch.arange(m*32).reshape(m, 32) % 5 - 2).bfloat16()
+    ids = (torch.arange(m*top).reshape(m, top) % 3 != 0).long() * 2
+    weights = torch.linspace(.125, 1., m*top).reshape(m, top)
+    slots = rd.route(ids.cuda(), weights.cuda(), len(experts))
+    order = ids.flatten().argsort(stable=True)
+    dots = torch.stack([torch.stack([(w.float() @ xs[f//top].float()) * u.scale for u, w in experts[e]])
+                        for f, e in enumerate(ids.flatten())])
+    assert torch.equal(rd.dump(gates).cpu(), torch.stack([torch.stack([w for _, w in pair]) for pair in experts]))
+    y = rd.routed_gate_up(xs.cuda(), gates, slots, limit=2.)
+    assert torch.equal(y, swiglu(dots[order, 0].cuda(), dots[order, 1].cuda(), 2.))
+    vals = rd.routed_down(xs[order//top].cuda(), down, slots)
+    want = (dots[:, 0] * weights.reshape(-1, 1)).bfloat16()
+    assert torch.equal(vals.cpu(), want)
+    total = want.reshape(m, top, n).float().sum(1).bfloat16()
+    assert torch.equal(rd.token_sum(vals, top).cpu(), total)
+    assert torch.equal(rd.token_sum_shared(vals, total.cuda(), top).cpu(), total + total)
+
+
+def test_live_dense_and_split_k(rd):
+    torch = live()
+    n, m = 65, 65
+    steps = (8, 1, 3, 7, 2, 5, 4, 6) * 4 + (3,)
+    k = 16 * len(steps)
+    cases = [make_unit(steps, n, 14, p) for p in range(2)]
+    # This contiguous view starts two bytes into its allocation.
+    x = torch.empty(m*k+1, device="cuda", dtype=torch.bfloat16)[1:].view(m, k)
+    x.copy_((torch.arange(m*k).view(m, k) % 7 - 3).bfloat16())
+    for p in (1, 2):
+        wt = rd.repack_bf16_stack([tuple(unit for unit, _ in cases[:p])], device="cuda")
+        dots = [(x.cpu().float() @ w.float().T) * unit.scale for unit, w in cases[:p]]
+        want = dots[0].bfloat16().cuda() if p == 1 else swiglu(dots[0].cuda(), dots[1].cuda(), inf)
+        for batch in (0, 1, 16, 17, 32, 33, 65):
+            got = (rd.dense if p == 1 else rd.dense_gate_up)(x[:batch], wt)
+            ids = torch.zeros(batch, 1, device="cuda", dtype=torch.int32)
+            route = rd.route(ids, torch.ones_like(ids).float(), 1)
+            single = (rd.routed_down if p == 1 else rd.routed_gate_up)(x[:batch], wt, route)
+            assert torch.equal(got, single) and torch.equal(got, want[:batch])

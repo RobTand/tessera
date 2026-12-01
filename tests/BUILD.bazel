@@ -2120,6 +2120,7 @@ ts_py_library(
         "test_rate_menu.py",
         "test_rdna_quant_contract.py",
         "test_rdna_regdirect.py",
+        "test_rdna_regdirect_bf16.py",
         "test_recipe_table.py",
         "test_refit_trailing.py",
         "test_refit_trailing_bytes.py",
@@ -9967,6 +9968,7 @@ ts_py_library(
         "test_rate_menu.py",
         "test_rdna_quant_contract.py",
         "test_rdna_regdirect.py",
+        "test_rdna_regdirect_bf16.py",
         "test_recipe_table.py",
         "test_refit_trailing.py",
         "test_refit_trailing_bytes.py",
@@ -16026,6 +16028,47 @@ ts_py_test(
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
     ],
     timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_rdna_regdirect_bf16",
+    path = "tests/test_rdna_regdirect_bf16.py",
+    library = ":test_rdna_regdirect_bf16_lib",
+    data = [
+        "//src/tessera:files/serving/csrc",
+    ],
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_rdna_regdirect_bf16.bytes",
+    path = "tests/test_rdna_regdirect_bf16.py",
+    library = ":test_rdna_regdirect_bf16_lib",
+    data = [
+        "//src/tessera:files/serving/csrc",
+    ],
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_rdna_regdirect_bf16_lib",
+    srcs = [
+        "test_rdna_regdirect_bf16.py",
+    ],
+    deps = [
+        "//src/tessera:__init___cycle",
+        "//src/tessera:bf16_route_cycle",
+        "//src/tessera:errors",
+        "//src/tessera:rdna_quant",
+    ],
 )
 
 ts_py_library(
