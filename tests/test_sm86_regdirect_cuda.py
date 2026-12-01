@@ -70,7 +70,7 @@ def test_identity_reaches_every_k_column(a_mode):
 @pytest.mark.parametrize("m", [1, 4, 8, 16, 64, 128])
 @pytest.mark.parametrize("experts", [1, 3])
 @pytest.mark.parametrize("mode,mul", [(0, False), (2, False), (2, True)])
-@pytest.mark.parametrize("a_mode", ["fp16", "e4m3"])
+@pytest.mark.parametrize("a_mode", ["fp16", "e4m3", "two-term"])
 def test_integer_products_against_fp64(m, experts, mode, mul, a_mode):
     from tessera import sm86_regdirect as rd
 
@@ -84,20 +84,29 @@ def test_integer_products_against_fp64(m, experts, mode, mul, a_mode):
     xrows = m if mode == 0 else len(order)
     gen = torch.Generator().manual_seed(m)
     x = torch.randint(-2, 3, (xrows, k), generator=gen).half()
-    scale = (torch.arange(xrows) % 3 + 1).float() / 4 if a_mode == "e4m3" else None
+    scale = (torch.arange(xrows) % 3 + 1).float() / 4 if a_mode != "fp16" else None
     # The 1/128 offset exercises values between FP8 grid points.
     if a_mode == "fp16":
         x += 1 / 128
     packed = x.to(torch.float8_e4m3fn).view(torch.uint8) if scale is not None else x
     xbuf = with_zero_row(packed.cuda())
-    args = dict(a_mode=a_mode, a_scale=None if scale is None else scale.cuda(), routing=index,
+    args = dict(a_mode="fp16" if scale is None else "e4m3", a_scale=None if scale is None else scale.cuda(), routing=index,
                 route_weight=route_weights.cuda() if mul else None, limit=3.5)
+    if a_mode == "two-term":
+        low = torch.randint(-2, 3, x.shape, generator=gen).half()
+        scale_lo = (torch.arange(xrows) % 5 + 1).float() / 32
+        args.update(x_lo=with_zero_row(low.to(torch.float8_e4m3fn).view(torch.uint8).cuda()),
+                    a_scale_lo=scale_lo.cuda())
     expected = torch.empty(len(order), rows, dtype=torch.bfloat16)
     for pos, flat in enumerate(order.tolist()):
         e = int(ids.flatten()[flat])
         arow = flat // top_k if mode == 0 else pos
         dots = decoded[e].view(torch.float8_e4m3fn).double() @ x[arow].double()
-        values = dots.float() * (1 if scale is None else scale[arow]) * planes["wscale"][e]
+        values = dots.float() * (1 if scale is None else scale[arow])
+        if a_mode == "two-term":
+            low_dots = decoded[e].view(torch.float8_e4m3fn).double() @ low[arow].double()
+            values += low_dots.float() * scale_lo[arow]
+        values *= planes["wscale"][e]
         if mode == 0:
             gate, up = values.bfloat16().float()
             gate = gate.clamp(max=3.5)
