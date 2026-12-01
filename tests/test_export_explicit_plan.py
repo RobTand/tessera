@@ -98,6 +98,18 @@ def _tensor(rows, cols, seed):
     return torch.randn(rows, cols, generator=g).bfloat16()
 
 
+def test_stock_twin_refuses_mapped_dense_mlp_before_planning(tmp_path, monkeypatch):
+    name = BODY + "0.mlp.down_proj.weight"
+    twin = tmp_path / "twin"
+    monkeypatch.setattr(exporter, "quantizable", lambda *a, **kw: pytest.fail("stock twin reached shard planning"))
+    with pytest.raises(ValueError) as caught:
+        _run(tmp_path, monkeypatch, {name: _tensor(32, 32, 0)}, {name: {"grid": "E4M3", "q256": 1024}},
+             "--stock-twin", str(twin))
+    for detail in ("Glm5NextForConditionalGeneration", "model.language_model.", "re:", "hf_to_vllm_mapper", "#1835"):
+        assert detail in str(caught.value)
+    assert not twin.exists() and not (tmp_path / "out").exists()
+
+
 def _rewrite_plan_at_first_encode(monkeypatch, plan_path: Path, replacement):
     """Model an independent planner replacing its output mid-export.
 
