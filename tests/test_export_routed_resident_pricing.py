@@ -406,13 +406,6 @@ def test_a_mixed_rate_stack_is_priced_with_the_fused_lane_tables(monkeypatch):
         family, EXPERTS, layouts, expert_classes=metadata["expert_classes"], native_library=library) == priced
 
 
-def _accepts_fit_flag() -> bool:
-    """Whether this exporter's argument parser (built inside ``main``) knows
-    ``--fit-tp-size``; read off the source since the parser is not exported."""
-    return "--fit-tp-size" in inspect.getsource(export)
-
-
-
 @pytest.fixture(scope="module")
 def exported(tmp_path_factory):
     """Export real E4M3 wires for two experts with native-valid TP2 cuts."""
