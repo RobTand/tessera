@@ -1117,3 +1117,17 @@ def test_point_width_sets_the_a4_tile_limit():
     replace(unit, rows=8192, cols=cols)._check("geometry")
     with pytest.raises(GrammarError, match="int32"):
         replace(unit, rows=8192, cols=cols + 16)._check("geometry")
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+def test_span2_memory_fits_the_select_pad(grouped):
+    from dataclasses import replace
+
+    for memory in (8, 9):
+        unit = replace(_small_a4_unit(), memory=memory, label_lut=torch.zeros(1 << (memory + 1)))
+        reader = A4UnitStack.stack([unit]) if grouped else unit
+        if memory == 8:
+            reader._check("geometry")
+        else:
+            with pytest.raises(GrammarError, match="memory.*8"):
+                reader._check("geometry")
