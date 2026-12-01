@@ -6,8 +6,10 @@ its per-test timeouts. The per-test budgets in tools/ci/gate_budget.json apply
 with gate_run's tolerance. A file Bazel shards runs one share of its tests,
 keeping the tests that share a module-scoped fixture together. After the run,
 test.outputs/inventory.json records each node's outcome for parity, and the
-file's seconds. Per-test time budgets produce budget_warnings.json and never
-change a verdict. Assertion failures and hard timeouts are not rerun.
+file's seconds; test.outputs/tl3b_outcomes.json records the native pytest
+outcomes envelope (prismaquant.tl3b_outcomes.v1) for TL3b. Per-test time
+budgets produce budget_warnings.json and never change a verdict. Assertion
+failures and hard timeouts are not rerun.
 
 With TS_TRACE=1 (`--test_env=TS_TRACE=1`), every Python process the test
 starts records the repository files it imports or opens, and the inventory
@@ -113,6 +115,7 @@ def install_tl3b_outcomes(config, snapshot):
         selected = None
         deselected = 0
         collection_error = False
+        timed_out = False
         torch_import_phase = 'none'
 
         def note_torch(self, phase):
@@ -165,7 +168,8 @@ def install_tl3b_outcomes(config, snapshot):
             self.note_torch('call')
             exc = call.excinfo
             if report.skipped:
-                gpu = call.when == 'setup' and exc is not None and exc.value in device_skips
+                gpu = (call.when == 'setup' and exc is not None
+                       and exc.errisinstance(pytest.skip.Exception) and exc.value in device_skips)
                 report.tl3b_outcome = 'gpu-skip' if gpu else 'skip'
             elif report.failed:
                 assertion = exc is None or exc.errisinstance((AssertionError, pytest.fail.Exception))
@@ -190,7 +194,16 @@ def install_tl3b_outcomes(config, snapshot):
 
         def reason(self, report, node, phase):
             xfail = getattr(report, 'wasxfail', None)
-            if len(reasons) >= 100 or report.passed and xfail is None:
+            if report.passed and xfail is None:
+                return
+            why = report.longrepr
+            detail = why[-1] if isinstance(why, tuple) else getattr(getattr(why, 'reprcrash', None), 'message', why)
+            line = str(detail or xfail or '').partition('\n')[0][:512]
+            printable = ''.join(char if char.isprintable() else ' ' for char in line)
+            text = ' '.join(printable.split())
+            if 'timeout' in text.lower():
+                self.timed_out = True
+            if len(reasons) >= 100:
                 return
             if report.failed:
                 kind = 'failed' if phase == 'call' else 'error'
@@ -198,11 +211,7 @@ def install_tl3b_outcomes(config, snapshot):
                 kind = 'skipped' if xfail is None else 'xfailed'
             else:
                 kind = 'xpassed'
-            why = report.longrepr
-            detail = why[-1] if isinstance(why, tuple) else getattr(getattr(why, 'reprcrash', None), 'message', why)
-            line = str(detail or xfail or '').partition('\n')[0][:512]
-            printable = ''.join(char if char.isprintable() else ' ' for char in line)
-            reasons.append([node, phase, kind, ' '.join(printable.split())])
+            reasons.append([node, phase, kind, text])
 
         def pytest_sessionfinish(self, session):
             files = defaultdict(lambda: {'collect_s': 0.0, **dict.fromkeys(phase_names, 0.0), 'cases': 0})
@@ -218,12 +227,15 @@ def install_tl3b_outcomes(config, snapshot):
             slowest = nlargest(20, cases, key=lambda node: sum(cases[node].values()))
             complete = (self.selected is not None and not (session.shouldstop or session.shouldfail or self.collection_error)
                         and len(self.selected) == len(outcomes) and set(self.selected) == terminal == outcomes.keys())
-            _atomic_json(Path(snapshot), {
+            payload = {
                 'outcomes': outcomes, 'reasons': reasons, 'deselected': self.deselected,
                 'durations': {'files': files, 'slowest_cases': [
                     {'nodeid': node, **cases[node], 'total_s': sum(cases[node].values())} for node in slowest]},
                 'torch_import_phase': self.torch_import_phase, 'session_complete': complete, 'cpu_check': cpu_check,
-            })
+            }
+            if self.timed_out:
+                payload['timed_out'] = True
+            _atomic_json(Path(snapshot), payload)
 
     config.pluginmanager.register(Recorder(), 'bazel-tl3b-outcomes')
 

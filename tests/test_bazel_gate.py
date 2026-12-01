@@ -779,6 +779,46 @@ def test_tl3b_only_publishes_in_bazel_outputs(tl3b_run, monkeypatch, tmp_path):
     assert not receipt.exists() and not (tmp_path / 'private' / receipt.name).exists()
 
 
+def test_tl3b_unhashable_xfail_setup_exception_does_not_crash(tl3b_run):
+    path, receipt, run = tl3b_run
+    assert run("""
+        from dataclasses import dataclass
+        import pytest
+
+        @dataclass(eq=True)
+        class UnhashableError(Exception):
+            code: int
+
+        @pytest.fixture
+        def broken():
+            raise UnhashableError(1)
+
+        @pytest.mark.xfail(raises=UnhashableError)
+        def test_xfail_setup(broken):
+            pass
+    """) == 0
+    doc = json.loads(receipt.read_text())
+    assert doc['session_complete'] is True and doc['outcomes'] == {path + '::test_xfail_setup': 'skip'}
+
+
+def test_tl3b_timeout_past_reason_cap_sets_timed_out(tl3b_run):
+    path, receipt, run = tl3b_run
+    assert run("""
+        import pytest
+
+        @pytest.mark.parametrize('i', range(105))
+        def test_many_skips(i):
+            pytest.skip('skip')
+
+        def test_late_timeout():
+            pytest.fail('Timeout (>300.0s) from pytest-timeout')
+    """) == 1
+    doc = json.loads(receipt.read_text())
+    assert len(doc['reasons']) == 100
+    assert doc.get('timed_out') is True
+    assert doc['outcomes'][path + '::test_late_timeout'] == 'fail'
+
+
 @pytest.mark.parametrize('mode', ['pr', 'main', 'fallback'])
 @pytest.mark.parametrize('checker,message', [
     ('full_shards.py', 'full target lists differ from live query; regenerate full_shards.py'),
