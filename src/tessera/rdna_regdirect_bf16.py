@@ -171,8 +171,7 @@ def repack_bf16_unit(unit, *, device=None, tables=None):
 def _extension(x):
     from . import rdna_quant
 
-    load = getattr(rdna_quant, "load_rdna_extension", None) or rdna_quant._extension
-    return load(x, ("rdna_regdirect_bf16.cu", "rdna_regdirect_bf16.cuh"), ("-ffp-contract=off",))
+    return rdna_quant._extension(x, ("rdna_regdirect_bf16.cu", "rdna_regdirect_bf16.cuh"), ("-ffp-contract=off",))
 
 
 def _weight_shape(weight):
