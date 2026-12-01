@@ -144,7 +144,7 @@ __device__ __forceinline__ void stage(T* dst, const T* src) {
 
 template<int Proj, int RT, bool Half, bool Dump, int R>
 __device__ __forceinline__ void segment(const Params& p, Item item, int nt, int step, int stop,
-        int step_word, int tile_words, const uint8_t* lut, typename Act<Half>::T* staging,
+        int step_word, int tile_words, const uint8_t* lut, uint16_t* staging,
         const int (&xrow)[RT], float (&acc)[Proj][RT][4]) {
     constexpr int groups = 3 - Proj;
     using A = Act<Half>;
@@ -155,7 +155,8 @@ __device__ __forceinline__ void segment(const Params& p, Item item, int nt, int 
     for (; step < stop; ++step, step_word += R) {
         History<R> history;
         history.load(p, item.expert, nt, warp, lane, step_word, tile_words);
-        const T* b[RT];
+        using B = typename Act<Half || RT != 1>::T;
+        const B* b[RT];
         #pragma unroll
         for (int pg = 0; pg < 2; ++pg) {
             int proj = Proj == 2 ? pg : 0;
@@ -165,13 +166,19 @@ __device__ __forceinline__ void segment(const Params& p, Item item, int nt, int 
                 for (int m = 0; m < RT; ++m) {
                     auto src = static_cast<const T*>(p.x) + int64_t(xrow[m]) * k + col;
                     if constexpr (RT > 1) {
-                        // A lane reads its own cp.async destinations. No cross-warp handoff.
-                        T* dst = staging + (m * threads + threadIdx.x) * 8;
-                        stage(dst, src);
+                        auto dst = staging + (m * 32 + lane) * 8;
+                        if (warp == m) {
+                            if constexpr (Half) stage(dst, src);
+                            else {
+                                #pragma unroll
+                                for (int u = 0; u < 4; ++u)
+                                    reinterpret_cast<unsigned*>(dst)[u] = A::pair(src + 2*u);
+                            }
+                        }
                         b[m] = dst;
                     } else b[m] = src;
                 }
-                if constexpr (RT > 1) asm volatile("cp.async.commit_group;" ::: "memory");
+                if constexpr (RT > 1 && Half) asm volatile("cp.async.commit_group;" ::: "memory");
             }
             uint8_t bytes[2][8];
             history.decode(pg, lut + proj * tab, bytes);
@@ -183,7 +190,10 @@ __device__ __forceinline__ void segment(const Params& p, Item item, int nt, int 
                     for (int j = 0; j < 8; ++j) dst[j] = bytes[r][j];
                 }
             } else {
-                if constexpr (RT > 1) asm volatile("cp.async.wait_group 0;" ::: "memory");
+                if constexpr (RT > 1) {
+                    if constexpr (Half) asm volatile("cp.async.wait_group 0;" ::: "memory");
+                    __syncthreads();
+                }
                 // Physical MMA K = 2t + h + 8u. Both operands read wire K = 8t + 4s + 2u + h.
                 #pragma unroll
                 for (int s = 0; s < 2; ++s) {
@@ -196,8 +206,9 @@ __device__ __forceinline__ void segment(const Params& p, Item item, int nt, int 
                     }
                     #pragma unroll
                     for (int m = 0; m < RT; ++m)
-                        mma(acc[proj][m], a, A::pair(b[m] + 4*s), A::pair(b[m] + 4*s + 2));
+                        mma(acc[proj][m], a, Act<Half || RT != 1>::pair(b[m] + 4*s), Act<Half || RT != 1>::pair(b[m] + 4*s + 2));
                 }
+                if constexpr (RT > 1) __syncthreads();
             }
         }
     }
@@ -244,7 +255,7 @@ __global__ __launch_bounds__(threads) void project(Params p) {
     int first = int(int64_t(p.ks) * blockIdx.y / p.splits);
     int end = int(int64_t(p.ks) * (blockIdx.y + 1) / p.splits);
     int tile_words = (ksa * ra + (p.ks - ksa) * rb) * threads;
-    auto staging = reinterpret_cast<typename Act<Half>::T*>(smem + Proj * tab);
+    auto staging = reinterpret_cast<uint16_t*>(smem + Proj * tab);
     float acc[Proj][RT][4] = {};
     for (int start = first; start < end;) {
         int rate = start < ksa ? ra : rb, stop = start < ksa ? min(ksa, end) : end;
@@ -296,7 +307,7 @@ __global__ void reduce(Params p) {
 
 template<int Proj, int RT, bool Half, bool Dump = false>
 cudaError_t launch(const Params& p, cudaStream_t stream, int* capacity = nullptr) {
-    constexpr int smem = Proj * tab + (RT == 1 ? 0 : threads * RT * 8 * sizeof(typename Act<Half>::T));
+    constexpr int smem = Proj * tab + (RT == 1 ? 0 : 32 * RT * 8 * sizeof(uint16_t));
     if constexpr (smem > 48 * 1024) {
         auto err = cudaFuncSetAttribute(project<Proj,RT,Half,Dump>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
         if (err != cudaSuccess) return err;
