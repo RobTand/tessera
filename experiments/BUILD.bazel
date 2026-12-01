@@ -1125,9 +1125,6 @@ ts_py_library(
     srcs = [
         "glm53_508_graph_qual/digest/usercustomize.py",
     ],
-    data = [
-        "//src/tessera:serving/glm53_graphs.py",
-    ],
 )
 
 ts_py_library(
@@ -3422,11 +3419,6 @@ ts_py_library(
     name = "t8r_speed/rung_allowability_table",
     srcs = [
         "t8r_speed/rung_allowability_table.py",
-    ],
-    data = [
-        "//src/tessera:kernel_a4.py",
-        "//src/tessera:window_gemm.py",
-        "//src/tessera:window_gemm_grouped.py",
     ],
     deps = [
         "//src/tessera:__init___cycle",

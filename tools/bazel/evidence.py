@@ -463,9 +463,8 @@ class Evidence:
         whether it imports by a name it computes (`import_module(builder[0])`).
         Only a dynamic importer imports a table's modules: its own, or one a
         module it imports holds (lane.py reads scheme.py's route builders).
-        Elsewhere a table only needs the named file to exist (find_spec of
-        ext.py's loaders). In production code only full `tessera.` names
-        count; a bare word is too often not a module."""
+        Elsewhere a table is names, not inputs. In production code only full
+        `tessera.` names count; a bare word is too often not a module."""
         dynamic = any(isinstance(call, ast.Call) and callee(call) in NAME_IMPORTERS and call.args
                       and not isinstance(call.args[0], ast.Constant) for call in walk(tree))
         if is_test_side(path) and not dynamic:
@@ -611,7 +610,6 @@ class Evidence:
         imports = self.edges(path) | self.programs(path)
         files = {file for file in facts.paths if file not in imports}
         files |= self.package_data.get(path, set()) | self.package_loaders.get(path, set())
-        files |= {module for name in facts.tabled for module in self.aliases[name]} - imports
         # conftest enumerates import roots for their names (which top-level
         # names are this tree's own); the files under them are not inputs.
         if is_test_side(path) and PurePosixPath(path).name != 'conftest.py':

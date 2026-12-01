@@ -204,7 +204,7 @@ def test_a_package_function_import_is_an_edge_of_its_callers_not_its_submodules(
     assert max(map(len, tessera.graph.strongly_connected(built.evidence.modules, built.edges))) == 1
 
 
-def test_a_name_table_is_an_edge_of_its_dynamic_importer_and_a_file_of_its_holder(tessera, tmp_path):
+def test_a_name_table_is_an_edge_only_of_its_dynamic_importer(tessera, tmp_path):
     """A string table of module names (scheme.py's route builders, ext.py's
     loaders) is imported only where a module imports by a computed name, and
     is no input elsewhere. runtime_contract.json's loaders are files of their

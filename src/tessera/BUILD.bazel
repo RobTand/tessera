@@ -841,14 +841,6 @@ ts_py_library(
     srcs = [
         "rung_allowability.py",
     ],
-    data = [
-        "fragment_wire.py",
-        "kernel_a4.py",
-        "regdirect_routed.py",
-        "routed_fused.py",
-        "window_gemm.py",
-        "window_gemm_grouped.py",
-    ],
     deps = [
         ":__init___cycle",
         ":structure",
@@ -1123,11 +1115,6 @@ ts_py_library(
         "//experiments:results/glm53_r768_stub_base_tp2_eager_census.json",
         "//experiments:results/glm53_requal_v68_bf16_census.json",
         "//experiments:results/glm53_requal_v68_e2m1_census.json",
-        "serving/bf16_route.py",
-        "serving/fp8_route.py",
-        "serving/moe_route.py",
-        "serving/nvfp4_moe_route.py",
-        "serving/nvfp4_route.py",
         "serving/runtime_contract.json",
     ],
     deps = [
@@ -1192,11 +1179,6 @@ ts_py_library(
         "serving/csrc/mla_prefill_mg.cu",
         "serving/csrc/routed_fused_window.cu",
         "serving/csrc/window_gemv.cu",
-        "serving/fp8_gemv.py",
-        "serving/mhc_fusion.py",
-        "serving/mla_sparse_sm120.py",
-        "serving/moe_route.py",
-        "serving/nvfp4_moe_route.py",
     ],
     deps = [
         ":__init___cycle",
@@ -1575,14 +1557,6 @@ ts_py_library(
     name = "serving/timing_panel",
     srcs = [
         "serving/timing_panel.py",
-    ],
-    data = [
-        "serving/backend.py",
-        "serving/ext.py",
-        "serving/lane.py",
-        "serving/runtime_image.py",
-        "serving/source_identity.py",
-        "serving/telemetry.py",
     ],
     deps = [
         ":__init___cycle",
