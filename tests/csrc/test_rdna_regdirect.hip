@@ -172,11 +172,20 @@ static constexpr uint8_t palette[] = {0, 0xb8, 0x28, 0x32, 0xb0, 0x38, 0x3c, 0xb
 
 static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_only = false,
                      bool global_table = false, float limit = 2.117f, int G = 8, int N = 135,
-                     bool rate4 = false, int guard = 1, bool positive = false, int budget = 0) {
+                     bool rate4 = false, int guard = 1, bool positive = false, int budget = 0,
+                     bool last_expert = false) {
     const int T = (N + 63) / 64;
     const int K = 16 * G;
     const int top = E == 1 ? 1 : 3, routes = M * top, size = 1 << L;
-    int bm = E == 1 ? 0 : (routes > 32 && P == 1 ? 64 : routes > 16 ? 32 : 16);
+    std::vector<int> ids(routes), sorted(routes), offsets(E + 1, 0), prefix(E + 1, 0);
+    for (int i = 0; i < routes; ++i) {
+        // Repeated IDs within a token are independent routes. The mixed case leaves expert 1 empty.
+        int mixed = (i / top + (i % top == 2)) % 3 == 0 ? 0 : 2 + i / top % 2;
+        ids[i] = last_expert ? E - 1 : E == 1 ? 0 : mixed;
+        ++offsets[ids[i] + 1];
+    }
+    int peak = *std::max_element(offsets.begin(), offsets.end());
+    int bm = E == 1 ? 0 : (peak > 32 && P == 1 ? 64 : peak > 16 ? 32 : 16);
     int workgroups;
     auto entry = kernel_for(L, P, NT, m_tiles(routes, P, bm, dump_only), dump_only);
     check(resident_workgroups(entry, processors, workgroups));
@@ -242,13 +251,7 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
         return;
     }
 
-    std::vector<int> ids(routes), sorted(routes), offsets(E + 1, 0), prefix(E + 1, 0);
     std::vector<float> weights(routes);
-    for (int i = 0; i < routes; ++i) {
-        // Repeated expert IDs within a token are independent flat routes. Expert 1 is empty.
-        ids[i] = E == 1 ? 0 : ((i / top + (i % top == 2)) % 3 == 0 ? 0 : 2 + (i / top % 2));
-        ++offsets[ids[i] + 1];
-    }
     std::iota(sorted.begin(), sorted.end(), 0);
     std::stable_sort(sorted.begin(), sorted.end(), [&](int i, int j) { return ids[i] < ids[j]; });
     for (int e = 0; e < E; ++e) {
@@ -256,12 +259,19 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
         prefix[e + 1] = prefix[e] + (offsets[e + 1] + width - 1) / width;
         offsets[e + 1] += offsets[e];
     }
+    if (positive && E > 1) {
+        int splits = routed_slices(int64_t(prefix.back()) * T, shape.workgroups, shape.splits);
+        if (splits != 4 || (last_expert && (bm != 64 || prefix[E-1] != 0))) {
+            std::fprintf(stderr, "positive routed fixture missed its four-slice tile\n");
+            std::exit(1);
+        }
+    }
     const int xrows = a_mode == 0 ? M : routes;
     std::vector<uint8_t> x(xrows * K);
     std::vector<float> as(xrows);
     for (auto& v : x) v = palette[gen() % std::size(palette)];
     if (positive) for (auto& v : x) v &= 127;
-    if (!x.empty()) x.back() = 0xff;
+    if (!positive && !x.empty()) x.back() = 0xff;
     for (auto& v : as) v = (1 + gen() % 17) * .03391f;
     for (auto& v : weights) v = (1 + gen() % 9) * .0931f;
     // Canaries surround the output. In particular M=0 must leave both intact.
@@ -290,7 +300,7 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
             shape.splits = slices;
             check(launch(a, P, NT, false, nullptr, shape));
             outputs.push_back(out.read());
-            if (!gfx1151) equal("Split-K parity", outputs.back(), outputs.front());
+            if (positive || !gfx1151) equal("Split-K parity", outputs.back(), outputs.front());
         }
     }
     std::vector<float> exps;
@@ -300,7 +310,8 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
         check(hipGetLastError());
         exps = device_exp.read();
     }
-    std::vector<std::vector<Bounds>> bounds(outputs.size(), std::vector<Bounds>(gfx1151 ? expected.size() : 0));
+    const bool banded = gfx1151 && !positive;
+    std::vector<std::vector<Bounds>> bounds(outputs.size(), std::vector<Bounds>(banded ? expected.size() : 0));
     for (int pos = 0; pos < routes; ++pos) {
         int flat = sorted[pos], e = ids[flat], m = a_mode == 0 ? flat / top : (a_mode == 1 ? pos : flat);
         for (int n = 0; n < N; ++n) {
@@ -324,7 +335,7 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
             };
             int idx = guard + (P == 2 ? pos : flat) * N + n;
             expected[idx] = finish(v[0], v[0], v[P-1]);
-            for (size_t j = 0; gfx1151 && j < outputs.size(); ++j) {
+            for (size_t j = 0; banded && j < outputs.size(); ++j) {
                 if (outputs[j][idx] == expected[idx] || !std::isfinite(f32(expected[idx]))) continue;
                 int cap = reserved >> j;
                 int splits = E == 1 ? cap : routed_slices(int64_t(prefix.back()) * T, shape.workgroups, cap);
@@ -344,7 +355,7 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
         }
     }
     for (size_t j = 0; j < outputs.size(); ++j)
-        equal("WMMA output and canaries", outputs[j], expected, gfx1151 ? &bounds[j] : nullptr);
+        equal("WMMA output and canaries", outputs[j], expected, banded ? &bounds[j] : nullptr);
 }
 
 __global__ void expand_bytes(const uint32_t* bytes, uint64_t* result) {
@@ -446,6 +457,8 @@ int main() {
     exercise(12, 1, 1, 1, 16, 0, false, true, INFINITY, 65, 132, true, 4, true);
     for (int budget : {8, 16, 32})
         exercise(14, 4, 2, 2, 4, 0, false, false, 1.75f, 32, 132, true, 4, false, budget);
+    exercise(14, 4, 2, 2, 4, 0, false, false, 1.75f, 32, 132, true, 4, true, 64);
+    exercise(14, 4, 1, 1, 20, 1, false, false, INFINITY, 32, 132, true, 4, true, 64, true);
     fp8_products();
     sums();
     std::printf("PASS exact_comparisons=%zu banded_comparisons=%zu peak_bf16_ulps=%d\n",
