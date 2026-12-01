@@ -93,6 +93,16 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "csrc/check_rdna_regdirect",
+    srcs = [
+        "csrc/check_rdna_regdirect.py",
+    ],
+    data = [
+        "csrc/test_rdna_regdirect.hip",
+    ],
+)
+
+ts_py_library(
     name = "data/legacy/generate_legacy_blobs",
     srcs = [
         "data/legacy/generate_legacy_blobs.py",
@@ -130,6 +140,11 @@ ts_py_library(
         "//src/tessera:export_serving",
         "//src/tessera:source_profiles",
     ],
+)
+
+filegroup(
+    name = "files/csrc",
+    srcs = glob(["csrc/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", ".pytest_cache/**", "**/__pycache__/**", "**/*.pyc"]),
 )
 
 filegroup(
@@ -1735,6 +1750,7 @@ ts_py_library(
         "test_box_artifacts.py",
     ],
     data = [
+        ":files/csrc",
         ":files/data",
         ":files/fixtures",
         "_endpoint_fixture.py",
@@ -2102,6 +2118,7 @@ ts_py_library(
         "test_provenance.py",
         "test_r768_tp2_census.py",
         "test_rate_menu.py",
+        "test_rdna_regdirect.py",
         "test_recipe_table.py",
         "test_refit_trailing.py",
         "test_refit_trailing_bytes.py",
@@ -9489,6 +9506,8 @@ ts_py_library(
         "//src/tessera:producer_plan.py",
         "//src/tessera:projection.py",
         "//src/tessera:provenance.py",
+        "//src/tessera:rdna_fragment_wire.py",
+        "//src/tessera:rdna_regdirect.py",
         "//src/tessera:regdirect_op.py",
         "//src/tessera:regdirect_routed.py",
         "//src/tessera:residency_plan.py",
@@ -9944,6 +9963,7 @@ ts_py_library(
         "test_provenance.py",
         "test_r768_tp2_census.py",
         "test_rate_menu.py",
+        "test_rdna_regdirect.py",
         "test_recipe_table.py",
         "test_refit_trailing.py",
         "test_refit_trailing_bytes.py",
@@ -15933,6 +15953,52 @@ ts_py_library(
         "//src/tessera:cached_unit_cycle",
         "//src/tessera:calculator",
         "//src/tessera:errors",
+    ],
+)
+
+ts_py_test(
+    name = "test_rdna_regdirect",
+    path = "tests/test_rdna_regdirect.py",
+    library = ":test_rdna_regdirect_lib",
+    data = [
+        "//src/tessera:serving/csrc/rdna_regdirect.cu",
+        "//src/tessera:serving/csrc/rdna_wmma.cuh",
+    ],
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_rdna_regdirect.bytes",
+    path = "tests/test_rdna_regdirect.py",
+    library = ":test_rdna_regdirect_lib",
+    data = [
+        "//src/tessera:serving/csrc/rdna_regdirect.cu",
+        "//src/tessera:serving/csrc/rdna_wmma.cuh",
+    ],
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_rdna_regdirect_lib",
+    srcs = [
+        "test_rdna_regdirect.py",
+    ],
+    deps = [
+        "//src/tessera:__init___cycle",
+        "//src/tessera:decode",
+        "//src/tessera:errors",
+        "//src/tessera:jit_build_lock",
+        "//src/tessera:rdna_fragment_wire",
+        "//src/tessera:rdna_regdirect",
+        "//src/tessera:wire",
     ],
 )
 
