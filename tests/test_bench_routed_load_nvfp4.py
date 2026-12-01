@@ -15,13 +15,13 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-from tessera.serving import nvfp4_moe_route                        # noqa: E402
-from tessera.serving.scheme import MOE_GROUP_SHARDS                # noqa: E402
+from tessera.serving import nvfp4_moe_route  # noqa: E402
 
-cuda = pytest.mark.skipif(not torch.cuda.is_available(),
-                          reason="the route prepares wires with CUDA packers")
+CUDA = torch.cuda.is_available()
+cuda = pytest.mark.skipif(not CUDA, reason="the route prepares wires with CUDA packers")
 
-HIDDEN, INTER, EXPERTS, Q256 = 256, 512, 2, 896
+# CPU reads the full non-square stack. CUDA TP2 needs 256 columns in each down projection cut.
+HIDDEN, INTER, EXPERTS, Q256 = 256, 512 if CUDA else 384, 2, 896
 LAYER = 1
 TARGET = f"model.language_model.layers.{LAYER}.mlp.experts"
 PROJECTIONS = (("gate_proj", INTER, HIDDEN), ("up_proj", INTER, HIDDEN),
@@ -54,7 +54,7 @@ def _encode(rows, cols, name, seed):
     grid = alphabet.tuple_grid(alphabet.E2M1_GRID, 2)
     recipe = export.served_recipe(grid, Q256, "routed_moe")
     weight = torch.randn(rows, cols, generator=torch.Generator().manual_seed(seed)) * 0.02
-    if torch.cuda.is_available():
+    if CUDA:
         weight = weight.cuda()
     exported, _unit, _forests = export.encode_linear_planes(
         weight.contiguous(), grid=grid, q256=Q256, name=name, verify=False,
@@ -104,8 +104,6 @@ def checkpoint(tmp_path_factory):
                 "format": "TESSERA", "targets": [TARGET], "scheme": scheme}},
             "ignore": []}}))
     return tmp_path, scheme
-
-
 
 
 def test_the_helpers_read_a_parts_directory(checkpoint):
