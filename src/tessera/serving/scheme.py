@@ -178,23 +178,10 @@ TESSERA_SCHEME_KEY = "family"
 #: method that would read the wrong tensor rank.
 #: The names live in the core ``tessera.structure`` module, which ``export`` and
 #: ``cached_unit`` read without importing this plugin layer.
-from ..structure import STRUCTURE_DENSE, STRUCTURE_ROUTED_MOE, STRUCTURES  # noqa: E402,F401
+#: The expert groups live there too: ``expert_classes`` reads them below this layer.
+from ..structure import (  # noqa: E402,F401
+    MOE_GROUP_ROLES, MOE_GROUP_SHARDS, MOE_GROUPS, STRUCTURE_DENSE, STRUCTURE_ROUTED_MOE, STRUCTURES)
 
-#: THE TWO EXPERT GROUPS, AND WHY THERE ARE EXACTLY TWO.  vLLM's
-#: ``RoutedExperts`` holds an expert's gate and up in ONE ``w13`` matrix
-#: (gate at rows ``[0:N]``, up at ``[N:2N]`` -- ``RoutedExperts._load_w13``
-#: narrows on ``shard_id``) and its down alone in ``w2``.  A Tessera MoE
-#: checkpoint therefore writes one fused container per projection per expert.
-#: The group's containers stack into the tile the kernel reads, with the same
-#: members in the same order.  ``MOE_GROUP_SHARDS`` is the runtime's own
-#: shard vocabulary for each group, in the row order the group stacks; a
-#: producer reads the order off this table instead of restating it.
-MOE_GROUPS = ("w13", "w2")
-MOE_GROUP_SHARDS: dict[str, tuple[str, ...]] = {"w13": ("w1", "w3"), "w2": ("w2",)}
-#: How many projection containers each group holds. DERIVED from the shard table,
-#: never a second literal: the members of a group are exactly the shards the
-#: runtime loads into it.
-MOE_GROUP_ROLES: dict[str, int] = {g: len(s) for g, s in MOE_GROUP_SHARDS.items()}
 #: The canonical wire role for each runtime shard. Source checkpoints may
 #: spell their tensors with either vocabulary, but wire roles are descriptive.
 #: The exporter and sidecar reader share this table so a self-consistent pair

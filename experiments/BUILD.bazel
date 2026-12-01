@@ -3079,7 +3079,7 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init___cycle",
-        "//src/tessera:bf16_route_cycle",
+        "//src/tessera:expert_classes",
         "//src/tessera:native_window_moe_cycle",
         "//src/tessera:serving/__init__",
         ":t8r_speed/bench_geometry",
@@ -3199,6 +3199,7 @@ ts_py_library(
     deps = [
         "//src/tessera:__init___cycle",
         "//src/tessera:bf16_route_cycle",
+        "//src/tessera:expert_classes",
         "//src/tessera:native_window_moe_cycle",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/lane",
@@ -3248,7 +3249,7 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init___cycle",
-        "//src/tessera:bf16_route_cycle",
+        "//src/tessera:expert_classes",
         "//src/tessera:native_window_moe_cycle",
         "//src/tessera:window_gemm_grouped",
         ":t8r_speed/bench_rates",

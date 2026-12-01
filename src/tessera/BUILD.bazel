@@ -78,7 +78,6 @@ ts_py_library(
     srcs = [
         "bf16_route.py",
         "compact_prep.py",
-        "expert_classes.py",
         "kernel_window_gemv.py",
         "lane_planes.py",
         "serving/backend.py",
@@ -108,6 +107,7 @@ ts_py_library(
         ":dev_mode",
         ":encode_cycle",
         ":errors",
+        ":expert_classes",
         ":fused",
         ":image_metadata",
         ":jit_build_lock",
@@ -300,6 +300,17 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "expert_classes",
+    srcs = [
+        "expert_classes.py",
+    ],
+    deps = [
+        ":__init___cycle",
+        ":structure",
+    ],
+)
+
+ts_py_library(
     name = "export_serving",
     srcs = [
         "export_serving.py",
@@ -314,6 +325,7 @@ ts_py_library(
         ":cached_unit_cycle",
         ":container",
         ":errors",
+        ":expert_classes",
         ":fused",
         ":historical_producer",
         ":metadata",
@@ -621,6 +633,7 @@ ts_py_library(
         ":__init___cycle",
         ":bf16_route_cycle",
         ":errors",
+        ":expert_classes",
         ":jit_build_lock",
         ":load_built",
         ":routed_class_dispatch",
@@ -1310,6 +1323,7 @@ ts_py_library(
         ":bf16_route_cycle",
         ":decode",
         ":errors",
+        ":expert_classes",
         ":moe_execution",
         ":moe_layout",
         ":native_window_moe_cycle",
@@ -1533,6 +1547,7 @@ ts_py_library(
         ":__init___cycle",
         ":bf16_route_cycle",
         ":checkpoint_identity",
+        ":expert_classes",
         ":moe_execution",
         ":serving/__init__",
         ":shared_candidate",

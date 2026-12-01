@@ -5708,6 +5708,7 @@ ts_py_library(
     deps = [
         "//src/tessera:__init___cycle",
         "//src/tessera:bf16_route_cycle",
+        "//src/tessera:expert_classes",
         "//src/tessera:export_serving",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving_parts",
@@ -6248,6 +6249,7 @@ ts_py_library(
     deps = [
         "//src/tessera:__init___cycle",
         "//src/tessera:bf16_route_cycle",
+        "//src/tessera:expert_classes",
         "//src/tessera:export_serving",
         "//src/tessera:native_window_moe_cycle",
         "//src/tessera:serving/__init__",
@@ -14760,6 +14762,7 @@ ts_py_library(
         "//src/tessera:bf16_route_cycle",
         "//src/tessera:cached_unit_cycle",
         "//src/tessera:errors",
+        "//src/tessera:expert_classes",
         "//src/tessera:native_window_moe_cycle",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/flags",
