@@ -412,9 +412,9 @@ def check_assembly(parts, source, blob_suffix, arity):
 
     from tessera.container import parse
     from tessera.errors import TesseraError
-    from tessera.serving_parts import (OUTPUT_PART_SCHEMA, SOURCE_PART_SCHEMA,
-                                       sha256_file, source_part_identity,
-                                       tensor_names)
+    from tessera.checkpoint_identity import (OUTPUT_PART_SCHEMA, SOURCE_PART_SCHEMA,
+                                             sha256_file, source_part_identity,
+                                             tensor_names)
 
     # --- every part was cut from --source ------------------------------------
     for part, _, config in parts:
@@ -595,7 +595,7 @@ def _install_verified_file(source, target, digest, *, move=False):
     Check the transferred bytes before installing them, rather than assuming a
     successful transfer preserved the digest check_assembly proved (#352).
     """
-    from tessera.serving_parts import sha256_file
+    from tessera.checkpoint_identity import sha256_file
 
     staging = Path(tempfile.mkdtemp(prefix=".tessera-merge-", dir=target.parent))
     staged = staging / target.name
@@ -652,7 +652,7 @@ def main():
               f"{manifest['totals']['modules']} modules, {manifest['totals']['wire_bytes']} wire bytes")
         return
 
-    from tessera.serving_parts import output_part_stamp, sha256_file
+    from tessera.checkpoint_identity import output_part_stamp, sha256_file
 
     loaded = [load(p) for p in args.parts]
     out = Path(args.out)

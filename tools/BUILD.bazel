@@ -163,7 +163,7 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init___cycle",
-        "//src/tessera:bf16_route_cycle",
+        "//src/tessera:cached_unit_cycle",
         "//src/tessera:errors",
         "//src/tessera:provenance",
         "//tests:conftest",
@@ -338,7 +338,7 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init___cycle",
-        "//src/tessera:bf16_route_cycle",
+        "//src/tessera:cached_unit_cycle",
         "//src/tessera:export_serving",
         "//src/tessera:fused",
         "//src/tessera:historical_producer",
@@ -428,6 +428,8 @@ ts_py_library(
     deps = [
         "//src/tessera:__init___cycle",
         "//src/tessera:bf16_route_cycle",
+        "//src/tessera:cached_unit_cycle",
+        "//src/tessera:checkpoint_identity",
         "//src/tessera:serving/source_identity",
         ":__init__",
         ":pq2459_fixture_workloads",
@@ -471,6 +473,7 @@ ts_py_library(
     deps = [
         "//src/tessera:__init___cycle",
         "//src/tessera:bf16_route_cycle",
+        "//src/tessera:cached_unit_cycle",
         "//src/tessera:serving/source_identity",
     ],
 )
@@ -589,6 +592,8 @@ ts_py_library(
     deps = [
         "//src/tessera:__init___cycle",
         "//src/tessera:bf16_route_cycle",
+        "//src/tessera:cached_unit_cycle",
+        "//src/tessera:checkpoint_identity",
         "//src/tessera:fused",
     ],
 )
@@ -602,6 +607,7 @@ ts_py_library(
     deps = [
         "//src/tessera:__init___cycle",
         "//src/tessera:bf16_route_cycle",
+        "//src/tessera:cached_unit_cycle",
         "//src/tessera:encode_cycle",
         "//src/tessera:fused",
         "//src/tessera:metadata",
@@ -621,6 +627,8 @@ ts_py_library(
     deps = [
         "//src/tessera:__init___cycle",
         "//src/tessera:bf16_route_cycle",
+        "//src/tessera:cached_unit_cycle",
+        "//src/tessera:checkpoint_identity",
         "//src/tessera:fused",
     ],
 )
@@ -646,6 +654,7 @@ ts_py_library(
     deps = [
         "//src/tessera:__init___cycle",
         "//src/tessera:bf16_route_cycle",
+        "//src/tessera:checkpoint_identity",
         "//src/tessera:serving/config_cycle",
         "//src/tessera:serving/endpoint_runtime",
         "//src/tessera:serving/flags",

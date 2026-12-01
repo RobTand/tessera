@@ -10,7 +10,7 @@ from types import ModuleType
 
 import pytest
 
-from tessera import serving_parts
+from tessera import checkpoint_identity
 from tessera import source_digest_cache
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -73,13 +73,13 @@ def quiescent_clock(source, monkeypatch):
 @pytest.fixture
 def hash_reads(monkeypatch):
     reads = []
-    original = serving_parts.sha256_file
+    original = checkpoint_identity.sha256_file
 
     def counted(path):
         reads.append(Path(path).name)
         return original(path)
 
-    monkeypatch.setattr(serving_parts, "sha256_file", counted)
+    monkeypatch.setattr(checkpoint_identity, "sha256_file", counted)
     return reads
 
 
@@ -104,13 +104,13 @@ def _producer_child(mode, source, cache, output, report):
     source_digest_cache.time.time_ns = lambda: max(timestamps) + int(
         source_digest_cache.DEFAULT_QUIESCENT_SECONDS * 1e9)
     reads = []
-    original = serving_parts.sha256_file
+    original = checkpoint_identity.sha256_file
 
     def counted(path):
         reads.append(Path(path).name)
         return original(path)
 
-    serving_parts.sha256_file = counted
+    checkpoint_identity.sha256_file = counted
     plan = source.parent / "stack-plan.json"
     receipt = None
     if mode == "cli":
@@ -198,7 +198,7 @@ def test_producer_cache_survives_fresh_interpreters(mode, source, tmp_path, cach
 
 
 def test_cli_without_cache_keeps_legacy_output_bytes(producer, source, tmp_path):
-    expected = {"projection": "control", "source": serving_parts.source_identity(source)}
+    expected = {"projection": "control", "source": checkpoint_identity.source_identity(source)}
     _call(producer, source, tmp_path)
     assert (tmp_path / "projection.json").read_bytes() == (json.dumps(expected, indent=2) + "\n").encode()
 

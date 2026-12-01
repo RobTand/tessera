@@ -21,7 +21,7 @@ import export_tessera_serving as exporter
 from tessera.cached_unit import encoder_source_sha256
 from tessera.fused import parse_fused
 from tessera.moe_execution import ResearchSelectedMoeInput
-from tessera.serving_parts import source_identity, sha256_file
+from tessera.checkpoint_identity import source_identity, sha256_file
 
 SRC = Path('/mnt/shared/models/LFM2.5-8B-A1B-BF16')
 MERGED = Path('/mnt/shared/tessera-measurements/first-model-20260907/full-model-anchors-merged-01')

@@ -15,7 +15,7 @@ from pathlib import Path
 
 from tessera.export_serving import project_expert_plan, quantizable
 from tessera.cached_unit import read_manifest
-from tessera.serving_parts import source_identity
+from tessera.checkpoint_identity import source_identity
 from tessera.source_digest_cache import SourceDigestCache
 
 

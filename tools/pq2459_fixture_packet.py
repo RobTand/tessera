@@ -16,7 +16,7 @@ SCOPE = ROOT / "experiments/pq2459/scope.json"
 
 
 def bound_file(path):
-    from tessera.serving_parts import sha256_file
+    from tessera.checkpoint_identity import sha256_file
     return {"path": str(path), "bytes": path.stat().st_size, "sha256": sha256_file(path)}
 
 
@@ -63,7 +63,7 @@ def wire_record(artifact, target, tensor, blob, rung, ranks, *, projection=None)
 
 
 def artifact_wires(key, root, scope):
-    from tessera.serving_parts import source_inventory, read_serving_manifest
+    from tessera.checkpoint_identity import source_inventory, read_serving_manifest
     from tessera.serving.contract import PAYLOAD_FAMILY_BY_ROUTE
     from tessera.serving.scheme import (
         validate_tessera_scheme, parse_compact_blob_for_scheme,
@@ -132,7 +132,7 @@ def build_packet(artifacts, *, export_requests, historical_package, historical_c
                  source_info, threads):
     from tessera.cached_unit import encoder_source_sha256
     from tessera.serving.source_identity import serving_source_sha256
-    from tessera.serving_parts import sha256_files
+    from tessera.checkpoint_identity import sha256_files
     scope = json.loads(SCOPE.read_bytes())
     packet = {"schema": "tessera.qualification.fixture_inputs.v1", **scope,
               "scope_sha256": bound_file(SCOPE)["sha256"], "artifacts": {}, "cells": []}

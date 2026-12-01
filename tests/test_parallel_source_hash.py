@@ -8,6 +8,7 @@ import threading
 import pytest
 
 from tessera import encoder_identity as ei
+from tessera import checkpoint_identity
 from tessera import serving_parts as parts
 
 SHARDS = [f"model-0000{i}-of-00004.safetensors" for i in range(1, 5)]
@@ -61,7 +62,7 @@ def test_sha256_files_returns_each_digest_in_its_path_slot(tmp_path):
 def test_default_workers_hash_concurrently_up_to_the_affinity(tmp_path, monkeypatch):
     source = _source(tmp_path)
     paths = [source / name for name in SHARDS]
-    monkeypatch.setattr(parts.os, "sched_getaffinity", lambda pid: {0, 1, 2, 3}, raising=False)
+    monkeypatch.setattr(checkpoint_identity.os, "sched_getaffinity", lambda pid: {0, 1, 2, 3}, raising=False)
     barrier = threading.Barrier(len(paths), timeout=30)
     real = parts.sha256_file
 
@@ -69,7 +70,7 @@ def test_default_workers_hash_concurrently_up_to_the_affinity(tmp_path, monkeypa
         barrier.wait()  # breaks, and raises, unless all four run at once
         return real(path)
 
-    monkeypatch.setattr(parts, "sha256_file", gated)
+    monkeypatch.setattr(checkpoint_identity, "sha256_file", gated)
     assert parts.sha256_files(paths) == [real(p) for p in paths]
 
 
@@ -80,7 +81,7 @@ def test_unreadable_shard_refuses_with_the_serial_exception(tmp_path, monkeypatc
     source = _source(tmp_path)
     inventory = parts.source_inventory(source)
     # The inventory reads shard headers first; hold it so the refusal is the hash's.
-    monkeypatch.setattr(parts, "source_inventory", lambda _source: inventory)
+    monkeypatch.setattr(checkpoint_identity, "source_inventory", lambda _source: inventory)
     for name in (SHARDS[3], SHARDS[1]):
         (source / name).chmod(0)
     try:

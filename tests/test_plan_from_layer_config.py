@@ -529,7 +529,7 @@ def test_rung_grammar_refuses_trailing_newlines(entry):
 def _moe_plan_source(tmp_path, *, packed=False):
     import torch
     from safetensors.torch import save_file
-    from tessera.serving_parts import source_identity
+    from tessera.checkpoint_identity import source_identity
     import tessera.export_serving as export  # the running module
 
     src = tmp_path / "source"
@@ -682,7 +682,7 @@ def test_carried_projection_plans_without_hashing_shard_payloads(tmp_path, monke
     nothing it writes.  Hashing them cost 1,424+ s and 334 GB of NFS reads on
     GLM-5.3-Flash before the plan could start.
     """
-    from tessera import serving_parts
+    from tessera import checkpoint_identity
 
     src, stack, units, carried = _moe_plan_source(tmp_path, packed=packed)
     path = _carried_assignment(tmp_path, src, units, carried)
@@ -698,8 +698,8 @@ def test_carried_projection_plans_without_hashing_shard_payloads(tmp_path, monke
             return original(*args, **kwargs)
         return guarded
 
-    monkeypatch.setattr(serving_parts, "sha256_file", no_shard_payload(serving_parts.sha256_file))
-    monkeypatch.setattr(serving_parts, "sha256_files", no_shard_payload(serving_parts.sha256_files))
+    monkeypatch.setattr(checkpoint_identity, "sha256_file", no_shard_payload(checkpoint_identity.sha256_file))
+    monkeypatch.setattr(checkpoint_identity, "sha256_files", no_shard_payload(checkpoint_identity.sha256_files))
     out = tmp_path / "plan.json"
     PLAN.main([str(path), str(src), str(out), "--no-uniform-control"])
     assert out.read_bytes() == expected_out.read_bytes()
@@ -712,7 +712,7 @@ def test_research_moe_refusal_precedes_any_source_read(tmp_path, monkeypatch):
     and only then refused: every routed stack was E2M1, which the research
     selected owner does not serve (tessera#523).
     """
-    from tessera import serving_parts
+    from tessera import checkpoint_identity
 
     src, stack, units, carried = _moe_plan_source(tmp_path, packed=True)
     assignment = {name: tessera("TESSERA_E2M1_K2_R896") for name in units}
@@ -730,8 +730,8 @@ def test_research_moe_refusal_precedes_any_source_read(tmp_path, monkeypatch):
         raise AssertionError("planner read the source before an input-only refusal")
 
     monkeypatch.setattr(PLAN, "quantizable", source_read)
-    monkeypatch.setattr(serving_parts, "tensor_names", source_read)
-    monkeypatch.setattr(serving_parts, "sha256_file", source_read)
+    monkeypatch.setattr(checkpoint_identity, "tensor_names", source_read)
+    monkeypatch.setattr(checkpoint_identity, "sha256_file", source_read)
     with pytest.raises(PLAN.PlanError, match="names no routed target it serves"):
         PLAN.main([str(path), str(src), str(out), "--no-uniform-control",
                    "--research-selected-moe-json", str(execution)])

@@ -121,7 +121,7 @@ from export_tessera_serving import (  # noqa: E402
     packed_expert_stacks, project_expert_plan, quantizable,
 )
 from tessera.metadata import fused_module  # noqa: E402
-from tessera.serving_parts import SOURCE_ROSTER_FIELDS, source_roster_identity  # noqa: E402
+from tessera.checkpoint_identity import SOURCE_ROSTER_FIELDS, source_roster_identity  # noqa: E402
 
 #: ``TESSERA_<BASE>_K<arity>_R<rung>`` -- the allocator's format spelling.
 FORMAT = re.compile(r"^TESSERA_(?P<base>[A-Z0-9]+)_K(?P<arity>\d+)_R(?P<rung>\d+)$")
