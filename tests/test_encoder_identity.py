@@ -40,11 +40,39 @@ def prior_identity():
 
 
 @pytest.fixture(scope="module", autouse=True)
-def identity(prior_identity):
-    """Give this module its own memo, including tests that only stamp artifacts."""
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(ei, "_MEMO", [])
-        yield ei.encoder_fixture_id()
+def fixture_blobs(prior_identity):
+    """Give this module its own memo and retain the blobs from its first build."""
+    blobs = {}
+    build_blob = ei._fixture_blob
+
+    def record_blob(case):
+        blob = build_blob(case)
+        blobs[case.label] = (case, blob)
+        return blob
+
+    with pytest.MonkeyPatch.context() as memo_patch:
+        memo_patch.setattr(ei, "_MEMO", [])
+        with pytest.MonkeyPatch.context() as blob_patch:
+            blob_patch.setattr(ei, "_fixture_blob", record_blob)
+            ei.encoder_fixture_id()
+        yield blobs
+
+
+@pytest.fixture(scope="module")
+def identity(fixture_blobs):
+    return ei.encoder_fixture_id()
+
+
+@pytest.fixture
+def reuse_fixture_blobs(monkeypatch, fixture_blobs):
+    """Reuse the bytes while the real digest and contribution functions run."""
+
+    def read_blob(case):
+        recorded_case, blob = fixture_blobs[case.label]
+        assert recorded_case == case
+        return blob
+
+    monkeypatch.setattr(ei, "_fixture_blob", read_blob)
 
 
 def test_identity_ignores_a_foreign_memo(identity, prior_identity):
@@ -194,32 +222,25 @@ def test_unraised_boundary_fixture_reaches_the_exact_residual_branch():
     assert float(stored[0]) == 1.0
 
 
-def test_a_compatibility_witness_contributes_exactly_when_its_bytes_moved(identity):
-    """The mechanism, pinned: a witness contributes the empty string while its
-    encoded contribution matches the baseline it recorded, and its
-    self-delimiting bytes otherwise -- and the identity is the digest of
-    exactly those contributions, in fixture order.
+def test_a_compatibility_witness_contributes_exactly_when_its_bytes_moved(
+        identity, reuse_fixture_blobs):
+    """Check each witness against its historical baseline and hash in fixture order.
 
-    Every witness, not the first one: a set membership test would pass with a
-    wrong constant on any case it did not reach.
-
-    The schema-minor-7 transition (tessera#144) moved every witness then
-    present by reordering its terminal record. Later witnesses, including the
-    refit boundary (#360), record their own historical baseline once. The
-    baselines are measured history and are **not** advanced to bless new bytes
-    (``encoder_identity`` docstring, schema §1g). A witness contributes whenever
-    its current bytes differ from its own baseline.
+    Minor 7 reordered the terminal record (#144). Later witnesses, including
+    the refit boundary (#360), record their own fixed baselines. See schema §1g.
     """
+    contributions = [
+        (case, ei._identity_contribution(case)) for case in ei.fixtures()
+    ]
     witnesses = [
-        case for case in ei.fixtures()
+        (case, contribution) for case, contribution in contributions
         if case.compatibility_baseline is not None
     ]
     assert witnesses
-    for case in witnesses:
+    for case, contribution in witnesses:
         encoded = ei._encode_fixture(case)
         computed = hashlib.sha256(encoded).hexdigest()
         neutral = computed == case.compatibility_baseline
-        contribution = ei._identity_contribution(case)
         assert (contribution == b"") is neutral, case.label
         if not neutral:
             assert contribution.endswith(encoded), case.label
@@ -229,7 +250,7 @@ def test_a_compatibility_witness_contributes_exactly_when_its_bytes_moved(identi
             "the layout stopped moving the terminal record"
         )
 
-    payload = b"".join(ei._identity_contribution(case) for case in ei.fixtures())
+    payload = b"".join(contribution for _, contribution in contributions)
     assert identity == hashlib.sha256(ei._DOMAIN + payload).digest()
 
 
@@ -259,42 +280,33 @@ def test_the_identity_sees_the_s6b_scale_plane(identity, monkeypatch):
     assert moved != identity
 
 
-def _written_planes(case):
-    """The plane kinds one fixture's artifact actually carries.
+@pytest.fixture(scope="module")
+def written_planes(fixture_blobs):
+    """Read each fixture's occupied planes from its manifest and terminal."""
+    written = {}
+    for case in ei.fixtures():
+        recorded_case, blob = fixture_blobs[case.label]
+        assert recorded_case == case
+        art = parse(blob)
+        written[case.label] = frozenset(
+            kind for kind, count in zip(art.manifest.plane_order, art.terminal.plane_elements)
+            if count
+        )
+    return written
 
-    Read off the artifact's own ``plane_order`` zipped against its terminal's
-    ``plane_elements`` -- the pair every reader indexes -- so what a case
-    covers is measured on its bytes and never declared beside it.
-    """
-    with ei._fixture_build():
-        art = parse(ei._fixture_blob(case))
-    return frozenset(
-        kind
-        for kind, count in zip(art.manifest.plane_order, art.terminal.plane_elements)
-        if count
-    )
 
-
-def test_every_override_fixture_writes_a_plane_the_wire_cases_do_not():
-    """Non-vacuity, derived: a case off the wire has to earn its place.
-
-    A fixture that overrides the encode is in the set for one reason -- it
-    reaches a plane ``wire_recipe`` never writes -- so if every plane it
-    carries is already carried by a wire case, it costs an encode and watches
-    nothing. Measured off each artifact's own manifest rather than declared,
-    and stated over whatever ``fixtures()`` holds, so it covers the next such
-    case without being edited.
-    """
+def test_every_override_fixture_writes_a_plane_the_wire_cases_do_not(written_planes):
+    """Each override must add a plane that no wire case writes."""
     off_wire = [case for case in ei.fixtures() if not case.covers_wire]
     assert off_wire
     on_wire = frozenset().union(
-        *(_written_planes(case) for case in ei.fixtures() if case.covers_wire)
+        *(written_planes[case.label] for case in ei.fixtures() if case.covers_wire)
     )
     for case in off_wire:
-        earned = _written_planes(case) - on_wire
+        earned = written_planes[case.label] - on_wire
         assert earned, (
             f"{case.label} writes only planes the wire cases already write "
-            f"({sorted(k.name for k in _written_planes(case))}), so it is an "
+            f"({sorted(k.name for k in written_planes[case.label])}), so it is an "
             f"encode that watches nothing"
         )
 
@@ -480,12 +492,12 @@ def test_the_release_fixture_follows_a_moved_export_trellis_default(
     )
 
 
-def test_the_release_fixture_actually_places_releases():
+def test_the_release_fixture_actually_places_releases(written_planes):
     """Non-vacuity: zero releases would make the perturbation above a no-op."""
     from tessera.planes import PlaneKind
 
     case = next(c for c in ei.fixtures() if c.released_positions is not None)
-    assert PlaneKind.RELEASE in _written_planes(case)
+    assert PlaneKind.RELEASE in written_planes[case.label]
 
 
 def test_the_identity_sees_the_shard_state_replay(identity, monkeypatch):
@@ -521,22 +533,15 @@ def test_the_identity_sees_the_shard_state_replay(identity, monkeypatch):
     assert moved != identity
 
 
-def test_the_fixture_set_writes_every_plane_a_reader_reads():
-    """Coverage over planes, derived the way the structure rule is derived.
+def test_the_fixture_set_writes_every_plane_a_reader_reads(written_planes):
+    """Cover each plane in the reader's order with a fixture artifact.
 
-    ``planes.SHARD_PLANE_ORDER`` is the wire order every reader indexes
-    ``plane_elements`` by, so it is the set of planes an artifact can carry. A
-    plane no fixture writes is a plane whose packing can move at an unmoved
-    identity -- which is what SCALE_BASE, DIAG_SU, COMPLETION, RELEASE and
-    INITIAL_STATE each were (tessera#143). Occupancy is measured off each
-    artifact's own manifest, never declared beside the case, and the expected
-    set comes from the module that owns it, so a plane added to the wire fails
-    here until a fixture writes it.
+    #143 found gaps for SCALE_BASE, DIAG_SU, COMPLETION, RELEASE and INITIAL_STATE.
     """
     from tessera.planes import SHARD_PLANE_ORDER
 
     written = frozenset().union(
-        *(_written_planes(case) for case in ei.fixtures())
+        *(written_planes[case.label] for case in ei.fixtures())
     )
     missing = frozenset(SHARD_PLANE_ORDER) - written
     assert not missing, (
@@ -546,25 +551,16 @@ def test_the_fixture_set_writes_every_plane_a_reader_reads():
     )
 
 
-def test_an_override_fixture_is_not_counted_as_wire_coverage():
-    """A case that overrides the encode writes different planes than the wire.
-
-    ``e2m1-768/s6b`` resolves to a *shipping* structure -- it would be counted
-    -- and writes SCALE_BASE where the wire writes SCALE_REFINE, so counting
-    it would let the coverage rule above be satisfied by a fixture that never
-    encodes the plane the rule is about.
-    """
+def test_an_override_fixture_is_not_counted_as_wire_coverage(written_planes):
+    """The S6b override writes SCALE_BASE where the wire writes SCALE_REFINE."""
     s6b = next(c for c in ei.fixtures() if c.label == "e2m1-768/s6b")
     assert s6b.structure in ei.shipping_structures()
     assert not s6b.covers_wire
-    # And it is a different encode, measured: the wire case at the same
-    # structure writes a different set of planes, which is the whole reason
-    # one cannot stand in for the other.
     wire_case = next(
         c for c in ei.fixtures()
         if c.covers_wire and c.structure == s6b.structure
     )
-    assert _written_planes(s6b) != _written_planes(wire_case)
+    assert written_planes[s6b.label] != written_planes[wire_case.label]
 
 
 def test_the_structure_set_is_read_off_the_owning_modules():
@@ -585,7 +581,7 @@ def test_the_structure_set_is_read_off_the_owning_modules():
     )
 
 
-def test_each_fixture_contributes_its_own_bytes(identity):
+def test_each_fixture_contributes_its_own_bytes(reuse_fixture_blobs):
     """Per-case digests exist and differ, so a bisect can say which plane moved
     rather than only that the encoder did."""
     per_case = ei.fixture_digests()
