@@ -1,0 +1,16 @@
+load("//tools/bazel:python.bzl", "ts_py_library", "ts_py_test")
+
+ts_py_library(
+    name = "subjects",
+    srcs = ["formats.py", "//tests:test_trellismx_lessons_cpu.py"],
+    deps = ["//src/tessera:diagonals"],
+)
+
+ts_py_test(
+    name = "cpu",
+    path = "tests/test_trellismx_lessons_cpu.py",
+    library = ":subjects",
+    lane = "torch",
+    args = ["--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'"],
+    timeout = "moderate",
+)
