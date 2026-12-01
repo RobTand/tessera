@@ -343,6 +343,12 @@ def test_route_rejects_bad_expert_id(bad):
         rd.route(torch.tensor([[7, bad]]), torch.ones(1, 2), 8)
 
 
+def test_route_rejects_narrow_ids_before_sentinel():
+    from tessera import rdna_regdirect as rd
+    with pytest.raises(GrammarError, match="expert_ids must be int32 or int64"):
+        rd.route(torch.tensor([[0]], dtype=torch.int8), torch.ones(1, 1), 128)
+
+
 @pytest.mark.parametrize("field", ["x", "a_scale", "w_scale", "routed", "shared"])
 def test_dtype_refusal_precedes_jit(monkeypatch, field):
     from tessera import rdna_regdirect as rd

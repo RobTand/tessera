@@ -69,7 +69,9 @@ def route(expert_ids, routing_weights, experts):
     if experts < 1:
         raise GrammarError("RDNA experts must be positive")
     # Count invalid IDs in a separate bin. An invalid scatter index would abort the GPU context.
-    safe = expert_ids.masked_fill((expert_ids < 0) | (expert_ids >= experts), experts)
+    safe = expert_ids
+    if safe.dtype in (torch.int32, torch.int64):
+        safe = safe.masked_fill((safe < 0) | (safe >= experts), experts)
     index = _routing_tables(safe, routing_weights, experts + 1, expert_ids.device, ())
     offsets = index.offsets[:-1]
     counts = offsets.diff()
