@@ -173,11 +173,20 @@ def live():
     return torch, arch
 
 
-def projection_bounds(torch, arch, dots, mass, limit=inf):
+def wmma_bounds(torch, arch, dot, mass, groups, *, signed_zero=None):
+    if arch != "gfx1151":
+        return dot, dot
+    if signed_zero is None:
+        error = 1e-5 * mass * (mass > dot.abs())
+    else:
+        residual = torch.ldexp(torch.ones_like(dot), torch.frexp(dot.abs()).exponent - 25)
+        error = torch.where(signed_zero & (dot != 0), residual, 0.)
+    return dot - error, dot + error
+
+
+def projection_bounds(torch, arch, dots, mass, groups, limit=inf):
     """Bound signed WMMA cancellation before each BF16 rounding and the SwiGLU epilogue."""
-    # The gfx1151 hardware probe measured a residual for opposite signs.
-    error = (1e-5 * mass * (mass > dots.abs())) if arch == "gfx1151" else 0
-    low, high = (dots - error).cuda().bfloat16(), (dots + error).cuda().bfloat16()
+    low, high = (v.cuda().bfloat16() for v in wmma_bounds(torch, arch, dots, mass, groups))
     if len(dots) == 1:
         return low[0], high[0]
     gates = [v[0].float().clamp(max=limit) for v in (low, high)]
@@ -213,10 +222,10 @@ def test_live_routes(rd):
     dots, mass = products(False), products(True)
     assert torch.equal(rd.dump(gates).cpu(), torch.stack([torch.stack([w for _, w in pair]) for pair in experts]))
     y = rd.routed_gate_up(xs.cuda(), gates, slots, limit=2.)
-    check_bounds(torch, y, *projection_bounds(torch, arch, dots[:, order], mass[:, order], 2.))
+    check_bounds(torch, y, *projection_bounds(torch, arch, dots[:, order], mass[:, order], xs.shape[1] // 16, 2.))
     vals = rd.routed_down(xs[order//top].cuda(), down, slots)
     rw = weights.reshape(-1, 1)
-    check_bounds(torch, vals, *projection_bounds(torch, arch, dots[:1]*rw, mass[:1]*rw))
+    check_bounds(torch, vals, *projection_bounds(torch, arch, dots[:1]*rw, mass[:1]*rw, xs.shape[1] // 16))
     total = vals.cpu().reshape(m, top, n).float().sum(1).bfloat16()
     assert torch.equal(rd.token_sum(vals, top).cpu(), total)
     assert torch.equal(rd.token_sum_shared(vals, total.cuda(), top).cpu(), total + total)
@@ -249,10 +258,9 @@ def test_live_dense_and_split_k(rd):
         signs = dot.signbit()
         mixed = signs.any(1) & ~signs.all(1)
         tie = (exact.view(torch.int32) & 0xffff) == 0x8000
-        residual = torch.ldexp(torch.ones_like(dot), torch.frexp(dot.abs()).exponent - 25)
-        delta = torch.where(tie & mixed[:, None] & (dot != 0), residual, 0.)
-        check_bounds(torch, got, ((dot - delta) * scales[:, None]).T.bfloat16(),
-                     ((dot + delta) * scales[:, None]).T.bfloat16())
+        lo, hi = wmma_bounds(torch, arch, dot, dot.abs(), dot.shape[1] // 16,
+                             signed_zero=tie & mixed[:, None])
+        check_bounds(torch, got, (lo * scales[:, None]).T.bfloat16(), (hi * scales[:, None]).T.bfloat16())
     else:
         assert torch.equal(got, exact.T.bfloat16())
 
@@ -268,7 +276,7 @@ def test_live_dense_and_split_k(rd):
         acts = x.cpu().float()
         dots = torch.stack([(acts @ w.float().T) * unit.scale for unit, w in cases[:p]])
         mass = torch.stack([(acts.abs() @ w.float().abs().T) * unit.scale for unit, w in cases[:p]])
-        low, high = projection_bounds(torch, arch, dots, mass)
+        low, high = projection_bounds(torch, arch, dots, mass, len(steps))
         for batch in (0, 1, 16, 17, 32, 33, 65):
             got = (rd.dense if p == 1 else rd.dense_gate_up)(x[:batch], wt)
             ids = torch.zeros(batch, 1, device="cuda", dtype=torch.int32)
