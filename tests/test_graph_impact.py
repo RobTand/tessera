@@ -30,7 +30,7 @@ def head(tessera):
 @pytest.mark.parametrize(('diff', 'why', 'selected'), [
     ('src/tessera/BUILD.bazel\nsrc/example.py', 'graph', 2),
     ('tests/BUILD.bazel\nsrc/example.py', 'graph', 2),
-    ('tools/bazel/full_targets/example.targets\nsrc/example.py', 'graph', 2),
+    ('tools/ci/full_shard_plan.py\nsrc/example.py', 'global', 3),
     ('tools/bazel/test_inputs.bzl\nsrc/example.py', 'graph', 2),
     ('tests/BUILD.bazel', 'graph', 0),
     ('rules/example.bzl', 'graph', 0),
