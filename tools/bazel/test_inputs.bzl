@@ -33,6 +33,14 @@ TEST_INPUTS = {
         ],
         reason = "The scope manifest names the exact v68 receipts and configs at run time.",
     ),
+    "//tests:test_cached_producer": struct(
+        data = ["//src/tessera:files"],
+        reason = "The fixture copies the package through an imported root and hashes every native and Python source.",
+    ),
+    "//tests:test_source_profiles": struct(
+        data = ["//src/tessera:files"],
+        reason = "The encoder profile hashes the installed package through its default source root.",
+    ),
     "//tests:test_projection": struct(
         data = ["//tests:data/legacy/bf16-1024-window-channel-256c.tessera"],
         reason = "the child decoder reads this fixture through its computed legacy directory.",

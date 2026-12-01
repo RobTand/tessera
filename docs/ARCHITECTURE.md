@@ -10134,6 +10134,9 @@ Default-on promotion requires a separate decision after served evidence.
 The wheel ships the runtime contract and the native sources under
 `tessera/serving/csrc/`. The package-data table in `pyproject.toml` names
 `runtime_contract.json`, `csrc/*.cu` and `csrc/*.cuh`.
+Bazel gives packaging checks that full inventory. Each native loader gets its
+named sources and their local headers. The contract validator gets the JSON
+and the sources it checks in the extension and stock override tables.
 
 The plugin and producer read the same `runtime_contract.json` through
 `contract.contract_path()`. The window GEMV loader resolves its published
