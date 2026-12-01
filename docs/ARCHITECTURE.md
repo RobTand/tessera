@@ -10095,21 +10095,20 @@ Default-on promotion requires a separate decision after served evidence.
 
 ### 5.2 What the wheel ships besides Python
 
-Two non-Python files are opened at run time, and each is declared in
-`[tool.setuptools.package-data]` because an editable install reads the tree
-and would never notice one missing:
+The wheel ships the runtime contract and the native sources under
+`tessera/serving/csrc/`. The package-data table in `pyproject.toml` names
+`runtime_contract.json`, `csrc/*.cu` and `csrc/*.cuh`.
 
-| File | Opened by | Why it is in the wheel |
-|---|---|---|
-| `tessera/serving/runtime_contract.json` | `contract.contract_path()` through `importlib.resources`, by the plugin at load and by the producer preflight | the attested-cell table (§3, §4.4d); repo-root arithmetic is refused so a wheel, an editable install and a checkout read the same bytes |
-| `tessera/serving/csrc/window_gemv.cu` | `tessera.kernel_window_gemv._ext`, which `serving/fp8_gemv.py` and `bf16_route.py` load through; the loader resolves the path from `ext.NATIVE_EXTENSIONS[].source` via `ext.native_source_path`, so the published `source` and the compiled file are one inode | the window-body GEMV. Until #134 a second, byte-identical copy at `tessera/csrc/window_gemv.cu` was the one compiled while this one was the one published; `tests/test_serving_fp8_gemv.py::test_the_published_source_is_the_file_the_loader_compiles` now captures the JIT call and asserts `samefile` |
+The plugin and producer read the same `runtime_contract.json` through
+`contract.contract_path()`. The window GEMV loader resolves its published
+source through `ext.native_source_path`. The standalone RDNA quantizers
+compile `rdna_quant.cu` with `rdna_quant.cuh` and `rdna_wmma.cuh` for
+`gfx1151` or `gfx1201`. The package source digest covers all three files.
 
-`tests/test_packaging.py` refuses either half of that table on its own: a
-glob that matches no file, and a runtime data file no glob covers.
-`tools/check_wheel.py` asserts the same on a *built* wheel, installed with no
-dependencies into an empty directory and imported with the source tree off
-the path, and prints the wheel's own file list; CI runs it on every push and
-the publish job runs it on the bytes it is about to upload.
+`tests/test_packaging.py` checks that each package-data glob matches a file
+and that the globs cover every runtime data file in the tree.
+`tools/check_wheel.py` installs the wheel into an empty directory and checks
+the plugin entry point, runtime contract and published native extension sources.
 
 **What the wheel deliberately does not ship.** `src/tessera/_dev/` is the
 repository's own tooling -- the merge-suite deadline helper

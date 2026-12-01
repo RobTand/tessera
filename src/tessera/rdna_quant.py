@@ -4,32 +4,39 @@ from hashlib import sha256
 from pathlib import Path
 
 from .jit_build_lock import GUARDED_BUILD_SUFFIX, jit_build_lock
-from .serving.backend import offload_flags, pin_build_arch, probed_platform_token
+from .load_built import refuse_build
+from .serving.backend import ensure_toolchain_on_path, offload_flags, pin_build_arch, probed_platform_token
 
 
 @cache
 def _load(arch):
+    import torch
     from torch.utils.cpp_extension import _get_build_directory, load
 
     csrc = Path(__file__).resolve().parent / "serving" / "csrc"
-    source = csrc / "rdna_quant.hip"
+    source = csrc / "rdna_quant.cu"
     contents = (source.read_bytes(), (csrc / "rdna_quant.cuh").read_bytes(),
                 (csrc / "rdna_wmma.cuh").read_bytes())
     digest = sha256(b"".join(sha256(data).digest() for data in contents)).hexdigest()
     name = f"tessera_rdna_quant_{arch}_{digest}"
     build = _get_build_directory(name + GUARDED_BUILD_SUFFIX, verbose=False)
     with jit_build_lock(build):
-        pin_build_arch(arch)
-        return load(name=name, sources=[str(source)], build_directory=build,
+        ensure_toolchain_on_path(torch)
+        pin_build_arch(arch, torch)
+        return load(name=name, sources=[str(source)], build_directory=build, keep_intermediates=False,
                     extra_cuda_cflags=[*offload_flags(arch), "-O2", "-fno-fast-math"])
 
 
 def _extension(x):
     import torch
 
+    refuse_build("tessera_rdna_quant")
     if not x.is_cuda or not torch.version.hip:
-        raise ValueError("RDNA quantization requires a ROCm tensor")
-    return _load(probed_platform_token(x.device, torch))
+        raise ValueError(f"RDNA quantization requires a ROCm tensor, got {x.device} with HIP={torch.version.hip}")
+    arch = probed_platform_token(x.device, torch)
+    if arch not in {"gfx1151", "gfx1201"}:
+        raise ValueError(f"RDNA quantization requires gfx1151 or gfx1201, got {arch}")
+    return _load(arch)
 
 
 def fp8_per_token_dynamic(x):

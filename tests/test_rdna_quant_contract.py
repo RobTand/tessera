@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import struct
 import subprocess
+from types import SimpleNamespace
 
 import pytest
 
@@ -58,12 +59,30 @@ def test_python_interface_refuses_cpu_inputs():
             func(x, *args)
 
 
+@pytest.mark.parametrize("arch,retained,error,message", [
+    ("gfx1200", False, ValueError, "gfx1200"),
+    ("gfx90a", False, ValueError, "gfx90a"),
+    ("gfx1201", True, RuntimeError, "tessera_rdna_quant: TESSERA_LOAD_BUILT"),
+])
+def test_loader_refuses_before_jit(monkeypatch, arch, retained, error, message):
+    torch = pytest.importorskip("torch")
+    from tessera import rdna_quant
+
+    monkeypatch.setattr(torch.version, "hip", "7")
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: SimpleNamespace(gcnArchName=arch))
+    monkeypatch.setattr(rdna_quant, "_load", lambda *args: pytest.fail(f"entered JIT for {arch}"))
+    if retained:
+        monkeypatch.setenv("TESSERA_LOAD_BUILT", "")
+    with pytest.raises(error, match=message):
+        rdna_quant.fp8_per_token_dynamic(SimpleNamespace(is_cuda=True, device=torch.device("cuda", 0)))
+
+
 def test_python_quantizers_on_rdna_device():
     torch = pytest.importorskip("torch")
     if not torch.version.hip or not torch.cuda.is_available():
         pytest.skip("requires a ROCm wave32 device")
     device = torch.cuda.get_device_properties(torch.cuda.current_device())
-    if device.gcnArchName.split(":", 1)[0] not in {"gfx1151", "gfx1200", "gfx1201"}:
+    if device.gcnArchName.split(":", 1)[0] not in {"gfx1151", "gfx1201"}:
         pytest.skip(f"RDNA quantizer test does not target {device.gcnArchName}")
     from experiments.routed_pair_oracle import e2m1_table
     from tessera.rdna_quant import e2m1_group16_ue4m3_static, fp8_per_token_dynamic
@@ -89,6 +108,12 @@ def test_python_quantizers_on_rdna_device():
             expected = (x.double() / scale.double()).float().clamp(-448, 448).to(torch.float8_e4m3fn)
             q, s = fp8_per_token_dynamic(x.cuda())
             assert torch.equal(scale, s.cpu()) and torch.equal(expected.view(torch.uint8), q.cpu().view(torch.uint8))
+            x = torch.tensor([[1., float("nan")], [-2., float("inf")]], device="cuda", dtype=dtype)
+            q, s = fp8_per_token_dynamic(x)
+            assert s.isnan().tolist() == [[True], [False]]
+            assert s.isposinf().tolist() == [[False], [True]]
+            assert q.float().isnan().tolist() == [[True, True], [False, True]]
+            assert q.view(torch.uint8)[1, 0].item() == 128
         for v in vectors:
             x = torch.tensor([int(s, 16) for s in v["input"]], dtype=torch.uint16).view(torch.bfloat16)
             g = struct.unpack(">f", bytes.fromhex(v["global_scale"][2:]))[0]
