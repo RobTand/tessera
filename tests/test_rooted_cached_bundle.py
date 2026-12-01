@@ -7,9 +7,7 @@ import pytest
 from tessera.cached_unit import CachedUnitBundle
 import reuse_authority_fixture as fixture
 from reuse_authority_fixture import AUTHORITY
-from rooted_cached_bundle_support import (
-    rooted,
-)
+from rooted_cached_bundle_support import rooted
 
 
 def test_roots_allow_same_leaf_without_copying_or_relabeling(tmp_path):
@@ -72,32 +70,23 @@ def test_root_and_wire_symlink_changes_refuse(tmp_path):
         bundle.read('expert')
 
 
-@pytest.mark.parametrize('composed', [False, True])
-@pytest.mark.parametrize('proof_mode', ['strict', 'permissive'])
-def test_actual_mixed_producers_export_complete_dense_and_expert_roster(tmp_path, monkeypatch, composed, proof_mode):
-    """Real historical factories and exporter consume both roots, never encode."""
+@pytest.fixture(scope='module')
+def mixed_producer_inputs(tmp_path_factory):
     import torch
     from safetensors.torch import save_file
-    from safetensors import safe_open
     from tessera.alphabet import E4M3_GRID
     from tessera.export import encode_linear
-    from tessera.fused import parse_fused
     from tessera.historical_producer import load_historical_producer
     from tessera.serving_parts import source_identity
     from test_cached_producer import _distinct_producer
     from cached_producer_support import _exporter, STACK, DIM
 
     exporter = _exporter()
-    source = tmp_path / 'checkpoint'; source.mkdir()
-    roots = {key: tmp_path / key for key in ('old', 'added')}
-    producers, packages = {}, {}
-    for key in roots:
-        roots[key].mkdir()
-        parent = tmp_path / ('producer-' + key + '-' + proof_mode + ('-composed' if composed else ''))
-        parent.mkdir()
-        package, seal = _distinct_producer(parent)
-        producers[key] = load_historical_producer(package, seal)
-        packages[seal] = {'path': str(package), 'sha256': seal}
+    root = tmp_path_factory.mktemp('mixed-producer-inputs')
+    source = root / 'checkpoint'; source.mkdir()
+    sealed = {key: _distinct_producer(root / f'{root.name}-{key}') for key in ('old', 'added')}
+    producers = {key: load_historical_producer(*package) for key, package in sealed.items()}
+    packages = {seal: {'path': str(package), 'sha256': seal} for package, seal in sealed.values()}
     weight = torch.randn(DIM, DIM, generator=torch.Generator().manual_seed(74)).bfloat16()
     blob = encode_linear(weight.float(), grid=E4M3_GRID, q256=1024,
                          name='TESSERA_E4M3_K1_R1024', verify=False).blob
@@ -113,13 +102,11 @@ def test_actual_mixed_producers_export_complete_dense_and_expert_roster(tmp_path
                                              config, {STACK: choices[STACK]})
     units = [(name, None, 'old') for name in dense]
     units += [(unit['tensor'], unit, 'added') for unit in projected['stacks'][STACK]['units']]
-    records, owners, adoptions, identities = {}, {}, {}, {}
+    records, owners, adoptions = {}, {}, {}
     for index, (name, unit, owner) in enumerate(units):
         identity = exporter.cached_input_identity(producers[owner], weight, name, unit, E4M3_GRID, 1024)
-        key = identity['unit']; identities[owner] = identity
-        filename = f'unit-{index % 3}.tessera'  # same leaves in independent immutable roots
-        (roots[owner] / filename).write_bytes(blob)
-        records[key] = {'file': filename, 'blob_bytes': len(blob),
+        key = identity['unit']
+        records[key] = {'file': f'unit-{index % 3}.tessera', 'blob_bytes': len(blob),
                         'blob_sha256': hashlib.sha256(blob).hexdigest(), 'identity': identity}
         owners[key] = owner
         if owner == 'added':
@@ -127,26 +114,40 @@ def test_actual_mixed_producers_export_complete_dense_and_expert_roster(tmp_path
             adoptions[key] = {'schema': fixture.ADOPTION_SCHEMA,
                 'reference_pair': [key, 'old-format'], 'reference_encoding_identity': reference,
                 'candidate_encoding_identity': identity}
-    def bound(name, value):
-        path = tmp_path / (name + '.json'); path.write_text(json.dumps(value))
+    old, new = (sealed[key][1] for key in ('old', 'added'))
+    fixture_id = next(iter(records.values()))['identity']['encoder_fixture_id']
+    manifest = {'schema': 'tessera.cached_units.v2', 'source': source_identity(source),
+        'units': records, 'unit_roots': owners, 'producer_packages': packages,
+        'served_activation_policy': None, 'served_activations': {}, 'encoder_adoptions': adoptions}
+    return source, tuple(tensors), choices, blob, manifest, (old, new, fixture_id)
+
+
+@pytest.mark.parametrize('composed', [False, True])
+@pytest.mark.parametrize('proof_mode', ['strict', 'permissive'])
+def test_actual_mixed_producers_export_complete_dense_and_expert_roster(
+        tmp_path, monkeypatch, composed, proof_mode, mixed_producer_inputs):
+    """Real historical factories and exporter consume both roots, never encode."""
+    from safetensors import safe_open
+    from tessera.fused import parse_fused
+    from cached_producer_support import _exporter, DIM
+
+    source, tensors, choices, blob, template, (old, new, fixture_id) = mixed_producer_inputs
+    records, owners, packages = (template[k] for k in ('units', 'unit_roots', 'producer_packages'))
+    roots = {key: tmp_path / key for key in ('old', 'added')}
+    for root in roots.values(): root.mkdir()
+    for key, record in records.items(): (roots[owners[key]] / record['file']).write_bytes(blob)
+    def bound(name, value, root=tmp_path):
+        path = root / (name + '.json'); path.write_text(json.dumps(value))
         return {'path': str(path), 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
-    old, new = (identities[key]['encoder_source_sha256'] for key in ('old', 'added'))
-    fixture_id = identities['old']['encoder_fixture_id']
-    proof = bound('proof', {'schema': fixture.PROOF_SCHEMA, 'ok': True,
-        'encoder_fixture_id_equal': True, 'pins': {'old': {'encoder_source_sha256': old},
-        'new': {'encoder_source_sha256': new}}, 'fixture_id': {'ids': {'old': fixture_id, 'new': fixture_id}}})
-    for adoption in adoptions.values(): adoption['encoder_source_proof'] = proof
+    proof = bound('proof', {'schema': fixture.PROOF_SCHEMA, 'ok': True, 'encoder_fixture_id_equal': True,
+        'pins': {'old': {'encoder_source_sha256': old}, 'new': {'encoder_source_sha256': new}},
+        'fixture_id': {'ids': {'old': fixture_id, 'new': fixture_id}}}) if proof_mode == 'strict' else None
+    adoptions = {k: {**a, 'encoder_source_proof': proof} for k, a in template['encoder_adoptions'].items()}
     authority = {'catalog_extension': bound('extension', {'schema': fixture.CATALOG_EXTENSION_SCHEMA}),
         'candidate_overlay': bound('overlay', {'schema': fixture.CANDIDATE_OVERLAY_SCHEMA}),
-        'checkpoint_encoder_source_sha256': old, 'encoder_source_proofs': [proof]}
-    manifest = {'schema': 'tessera.cached_units.v2', 'source': source_identity(source), 'units': records,
-        'wire_roots': {key: str(path) for key, path in roots.items()}, 'unit_roots': owners,
-        'producer_packages': packages, 'reuse_authority': authority, 'encoder_adoptions': adoptions,
-        'served_activation_policy': None, 'served_activations': {}}
-    if proof_mode == 'permissive':
-        authority['encoder_source_proofs'] = []
-        for adoption in adoptions.values():
-            adoption['encoder_source_proof'] = None
+        'checkpoint_encoder_source_sha256': old, 'encoder_source_proofs': [proof] if proof else []}
+    manifest = {**template, 'wire_roots': {key: str(path) for key, path in roots.items()},
+                'reuse_authority': authority, 'encoder_adoptions': adoptions}
     if composed:
         # The expert cohort was independently priced and never had an old
         # checkpoint-encoder reference. Keep each original receipt unchanged.
@@ -158,17 +159,15 @@ def test_actual_mixed_producers_export_complete_dense_and_expert_roster(tmp_path
                 'encoder_adoptions': {}}
         mtp = {'schema': 'tessera.cached_units.v1', 'source': manifest['source'],
                'units': {k: v for k, v in records.items() if owners[k] == 'added'}}
-        body_bound = bound('body-child', body)
-        mtp_path = roots['added'] / 'mtp-child.json'
-        mtp_path.write_text(json.dumps(mtp))
-        mtp_bound = {'path': str(mtp_path), 'sha256': hashlib.sha256(mtp_path.read_bytes()).hexdigest()}
         manifest = {'schema': 'tessera.cached_units.v3', 'source': manifest['source'],
-                    'children': [{'manifest': body_bound, 'producer_package': None},
-                                 {'manifest': mtp_bound, 'producer_package': packages[new]}]}
+                    'children': [{'manifest': bound('body-child', body), 'producer_package': None},
+                                 {'manifest': bound('mtp-child', mtp, roots['added']),
+                                  'producer_package': packages[new]}]}
     manifest_path = tmp_path / 'manifest.json'; manifest_path.write_text(json.dumps(manifest))
     plan_path = tmp_path / 'plan.json'; plan_path.write_text(json.dumps(choices))
     before = {p: (p.stat().st_ino, p.stat().st_ctime_ns) for root in roots.values() for p in root.iterdir()}
     def forbidden(*args, **kwargs): raise AssertionError('mixed cached export encoded a wire')
+    exporter = _exporter()
     monkeypatch.setattr(exporter, 'encode_linear_planes', forbidden)
     monkeypatch.setattr(exporter, 'output_partitions', lambda census, module: [DIM, DIM] if module.endswith('.w13') else [DIM])
     out = tmp_path / 'out'
