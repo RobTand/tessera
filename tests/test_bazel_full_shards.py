@@ -392,7 +392,7 @@ def test_postmerge_without_both_architectures_is_never_a_pass():
 
 
 @pytest.mark.parametrize('case', ['fallback', 'selected', 'postmerge'])
-def test_only_gate_fallback_overlaps_and_never_exceeds_six_runs(tmp_path, monkeypatch, case):
+def test_fallback_overlaps_while_inline_and_postmerge_runs_stay_serial(tmp_path, monkeypatch, case):
     remote = load('remote_gate')
     mode = 'main' if case == 'postmerge' else 'pr'
     plan, parts = results(mode)

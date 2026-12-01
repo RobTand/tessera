@@ -10394,8 +10394,11 @@ each with `--target_pattern_file` in a separate Remote Bazel run. The PR gate
 uses its 45-minute default; the post-merge workflow explicitly requests 55 minutes.
 Since 2026-11-16 the post-merge record runs every 6 hours when master moved, and on manual dispatch,
 over a 7-hour window of merges; a red window is bisected per merge with `--failed`.
-Only gate fallback permits six concurrent shard runs per controller,
-each with `--jobs=16`; all other paths stay serial.
+A change to `tests/conftest.py` takes the full amd64 fallback because every CPU test reads it.
+Impacted PRs use the initial runner until the selected tests exceed one full shard's count or estimated duration.
+Larger selections use up to six duration-balanced shards with the PR cache settings.
+The plan binds the base, head and ordered assignments to one digest. Each impacted test and build label belongs to exactly one shard.
+The controller checks that coverage before it merges the verdicts. Each runner uses `--jobs=16`. Post-merge shards run in order.
 Mergify checks one draft at a time, with a 30-minute timeout and unchanged merge conditions.
 A fallback can run six shards. Excess demand queues on executors.
 Six shards (Rob, 2026-11-06) aim for at most 25 minutes per shard inside the 30-minute queue timeout. If six shards exceed 45 minutes, report completed/total targets, wall time and

@@ -1300,6 +1300,7 @@ ts_py_library(
         "//tools:ci/gate_run",
         "//tools:ci/gate_select",
         "//tools:ci/remote_gate",
+        ":conftest",
         ":test_wire_lib",
     ],
 )

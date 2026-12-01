@@ -103,6 +103,188 @@ def test_every_selected_test_must_pass_and_a_missing_status_fails():
 
 
 
+class SelectedWorkspace(bazel_gate.Workspace):
+    population = [f'//tests:t{i:02}' for i in range(2 * bazel_gate.full_shards.COUNT)]
+
+    def __init__(self, root, selected, costs=None):
+        super().__init__(root)
+        self.impacted = {*self.population[:selected], '//pkg:lib', '//pkg:bin'}
+        path = root / 'tools/ci/full_target_durations.json'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({'seconds': costs or {}}))
+        self.checks, self.commands = [], []
+
+    def ensure_commit(self, sha): pass
+    def checkout(self, sha): pass
+    def ensure_history(self, sha): pass
+    def changes(self, base, head): return {'src/fixture/wire.py'}, set()
+    def used_sources(self): return USED
+    def bazel_diff(self, base, head): return self.impacted
+    def tests(self, architecture): return set(self.population)
+    def inputs_check(self):
+        self.checks.append('inputs')
+        return []
+    def graph_impact(self, base):
+        self.checks.append(base)
+        return {'exit': 0}
+    def budget_warnings(self, targets): return []
+    def run(self, *command, **kwargs):
+        flags = dict(arg.split('=', 1) for arg in command if '=' in arg)
+        targets = Path(flags['--target_pattern_file']).read_text().splitlines()
+        self.commands.append((command[1], targets, command))
+        if command[1] == 'test':
+            Path(flags['--build_event_json_file']).write_text('\n'.join(json.dumps({
+                'id': {'testSummary': {'label': label}}, 'testSummary': {'overallStatus': 'PASSED'}})
+                for label in targets))
+        return 0
+
+
+class SelectedArgs:
+    mode, base, head, checkout, branch = 'pr', 'a' * 40, 'b' * 40, '', 'feature'
+    repo, cpu, memory, timeout, failed = remote_gate.REPOSITORY, 4, '8GB', 45, ''
+
+
+def test_conftest_is_a_full_fallback_input():
+    assert bazel_gate.fallback_files(['tests/conftest.py']) == ['tests/conftest.py']
+
+
+@pytest.mark.parametrize('selected,overrides,default,count', [
+    (2, [], 0.1, 1), (3, [], 1, 2), (2, [50, 50], 1, 2), (4, [40, 1, 1, 1], 20, 2),
+    (3, [], 0, 2), (len(SelectedWorkspace.population), [], 1, bazel_gate.full_shards.COUNT),
+])
+def test_selected_plan_uses_the_full_shard_count_and_time_budgets(tmp_path, monkeypatch, selected, overrides,
+                                                                 default, count):
+    monkeypatch.setattr(bazel_gate.tempfile, 'tempdir', str(tmp_path))
+    costs = dict.fromkeys(SelectedWorkspace.population, default)
+    costs.update(zip(SelectedWorkspace.population, overrides))
+    ws = SelectedWorkspace(tmp_path, selected, costs)
+    result = bazel_gate.gate_pr(ws, SelectedArgs.base, SelectedArgs.head, {})
+    assert ws.checks == ['inputs', SelectedArgs.base]
+    if count == 1:
+        assert result['verdict'] == 'pass' and 'selected_plan' not in result
+        assert [labels for _, labels, _ in ws.commands] == [ws.population[:2], ['//pkg:bin', '//pkg:lib']]
+        return
+    assert 'selected_plan' in result, 'large impacted selection ran on one runner'
+    assert ws.commands == []
+    plan = result['selected_plan']
+    assert bazel_gate.passed(dict(result, mode='pr'))
+    assert len(plan['shards']) == count and len(plan['digest']) == 64
+    assert sorted(t for shard in plan['shards'] for t in shard['selected']) == ws.population[:selected]
+    assert sorted(t for shard in plan['shards'] for t in shard['build']) == ['//pkg:bin', '//pkg:lib']
+    assert max(len(part['selected']) for part in plan['shards']) <= 2
+    assert bazel_gate.gate_pr(ws, SelectedArgs.base, SelectedArgs.head, {})['selected_plan'] == plan
+    assert all(part['selected'] for part in plan['shards'])
+
+
+@pytest.fixture
+def selected_receipts():
+    # The verifier consumes an independent two-shard plan and matching test/build receipts.
+    shards = [{'selected': ['//tests:a'], 'build': ['//src:lib']}, {'selected': ['//tests:b'], 'build': []}]
+    digest = remote_gate.full_shards.selected_digest(SelectedArgs.base, SelectedArgs.head, shards)
+    common = {'schema': remote_gate.SCHEMA, 'head': SelectedArgs.head, 'base': SelectedArgs.base,
+              'mode': 'pr', 'error': None, 'inputs': []}
+    plan = dict(common, selection='impacted', selected=['//tests:a', '//tests:b'], build=['//src:lib'],
+                selected_plan={'shards': shards, 'digest': digest}, graph_impact={'exit': 0})
+    parts = [dict(common, **shard, failed=[], verdict='pass', bazel_exit=0, budget_warnings=[],
+                  selected_shard={'index': i, 'count': len(shards), 'digest': digest})
+             for i, shard in enumerate(shards)]
+    return plan, parts
+
+
+@pytest.mark.parametrize('mutation', ['missing', 'duplicate', 'boolean index', 'count', 'mode', 'base', 'head',
+                                      'digest', 'plan digest', 'test union', 'build union', 'duplicate label',
+                                      'swapped slices', 'error', 'verdict', 'exit', 'failed', 'pass with failure'])
+def test_selected_merge_rejects_incomplete_or_inconsistent_receipts(selected_receipts, mutation):
+    plan, parts = selected_receipts
+    merge = remote_gate.merge_selected_shards
+    assert merge(plan, parts)['verdict'] == 'pass'
+    row = parts[1]
+    if mutation == 'missing': parts.pop()
+    elif mutation == 'duplicate': parts[1] = parts[0]
+    elif mutation == 'boolean index': row['selected_shard']['index'] = True
+    elif mutation == 'count': row['selected_shard']['count'] += 1
+    elif mutation in ('mode', 'base', 'head', 'error'): row[mutation] = 'wrong'
+    elif mutation == 'digest': row['selected_shard']['digest'] = '0' * 64
+    elif mutation == 'plan digest': plan['selected_plan']['digest'] = '0' * 64
+    elif mutation == 'test union': plan['selected'].append('//tests:extra')
+    elif mutation == 'build union': parts[0]['build'] = []
+    elif mutation == 'duplicate label': row['selected'] = parts[0]['selected']
+    elif mutation == 'swapped slices':
+        parts[0]['selected'], row['selected'] = row['selected'], parts[0]['selected']
+    elif mutation == 'verdict': row['verdict'] = 'skipped'
+    elif mutation == 'exit': row['bazel_exit'] = False
+    elif mutation == 'failed': row.update(verdict='fail', bazel_exit=3, failed=['//tests:a'])
+    else: row.update(bazel_exit=3, failed=row['selected'])
+    with pytest.raises(remote_gate.RemoteError):
+        merge(plan, parts)
+
+
+def test_selected_runs_overlap_and_retain_each_outcome(selected_receipts, tmp_path, monkeypatch):
+    import shlex
+    import threading
+    plan, parts = selected_receipts
+    warning = {'label': '//tests:b', 'nodeid': 't::b', 'seconds': 20, 'budget_seconds': 2}
+    parts[0].update(inputs=['bazel build of impacted targets failed: //src:lib'], verdict='fail')
+    parts[1].update(failed=['//tests:b'], bazel_exit=3, verdict='fail', budget_warnings=[warning])
+    args = SelectedArgs()
+    args.output_dir = tmp_path
+    overlap = threading.Barrier(len(parts))
+
+    class Client:
+        def call(self, method, request, **kwargs):
+            argv = shlex.split(request['steps'][0]['run'])
+            index = argv[argv.index('--selected-shard') + 1] if '--selected-shard' in argv else 'plan'
+            return {'invocationId': index}
+
+    def wait(client, invocation_id, deadline):
+        if invocation_id != 'plan':
+            overlap.wait(timeout=30)
+        return {'id': invocation_id, 'success': invocation_id == 'plan'}
+
+    monkeypatch.setattr(remote_gate, 'await_invocation', wait)
+    monkeypatch.setattr(remote_gate, 'diagnostics', lambda *args: [])
+    monkeypatch.setattr(remote_gate, 'fetch', lambda client, run, name: json.dumps(
+        plan if run['id'] == 'plan' else parts[int(run['id'])]))
+    merged = remote_gate.execute(Client(), args)
+    assert merged['verdict'] == 'fail' and merged['failed'] == ['//tests:b']
+    assert merged['budget_warnings'] == [warning] and merged['inputs'] == parts[0]['inputs']
+    assert [run['id'] for run in merged['invocations']] == ['plan', '0', '1']
+    assert remote_gate.outputs(merged)['tests'] == 'failure'
+    plan.update(inputs=['generated BUILD is stale'], verdict='fail')
+    assert len(remote_gate.execute(Client(), args)['invocations']) == 1
+
+
+@pytest.mark.parametrize('mutation', [None, 'index', 'digest', 'base', 'mode'])
+def test_selected_shard_cli_checks_its_assignment_before_cached_bazel(
+        tmp_path, monkeypatch, selected_receipts, mutation):
+    import shlex
+    plan, _ = selected_receipts
+    ws = SelectedWorkspace(tmp_path, 0)
+    monkeypatch.setattr(bazel_gate, 'ROOT', tmp_path)
+    monkeypatch.setenv('BBRUN_FINAL_SCAN', '1')
+    monkeypatch.delenv('BUILDBUDDY_ARTIFACTS_DIRECTORY', raising=False)
+    request = remote_gate.run_request(SelectedArgs, selected_shard=(0, plan['selected_plan']))
+    argv = shlex.split(request['steps'][0]['run'])[2:]
+    start = argv.index('--selected-shard')
+    monkeypatch.setattr(bazel_gate.tempfile, 'tempdir', str(tmp_path))
+    if mutation == 'index': argv[start + 1] = '2'
+    if mutation == 'digest': argv[start + 2] = '1' * 64
+    if mutation == 'base': argv[argv.index('--base') + 1] = 'c' * 40
+    if mutation == 'mode': argv[0] = 'main'
+    code = bazel_gate.main(argv, workspace=ws)
+    result = json.loads((tmp_path / 'gate-artifacts/gate-result.json').read_text())
+    assert code == int(bool(mutation))
+    if mutation:
+        assert result['error'] and ws.commands == []
+    else:
+        assert result['selected_shard'] == {'index': 0, 'count': 2, 'digest': plan['selected_plan']['digest']}
+        assert [(kind, labels) for kind, labels, _ in ws.commands] == [
+            ('test', ['//tests:a']), ('build', ['//src:lib'])]
+        assert all('--nocache_test_results' not in cmd and '--noremote_accept_cached' not in cmd
+                   for _, _, cmd in ws.commands)
+        assert ws.checks == []
+
+
 @pytest.mark.parametrize('status', ['PASSED', 'FAILED', 'TIMEOUT'])
 @pytest.mark.parametrize('mode', ['pr', 'main'])
 def test_budget_warnings_preserve_the_first_verdict_without_rerunning(status, mode):

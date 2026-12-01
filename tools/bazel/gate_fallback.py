@@ -6,7 +6,7 @@ from fnmatch import fnmatch
 FALLBACK = [
     'MODULE.bazel', 'MODULE.bazel.lock', '.bazelrc', '.bazelversion', '.bazelignore', 'BUILD.bazel',
     'tools/bazel/*', '.github/workflows/gate.yml', 'tools/ci/bazel_gate.py', 'tools/ci/remote_gate.py',
-    'tools/ci/full_shards.py',
+    'tools/ci/full_shards.py', 'tests/conftest.py',
 ]
 
 # fnmatch's * also crosses '/', so 'tools/bazel/*' covers the whole tree. These two only add data to

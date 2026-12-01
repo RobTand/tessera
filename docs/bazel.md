@@ -86,16 +86,19 @@ build rules fill the smallest rule populations by count. The manifest records su
 test seconds, not shard wall time. The <=25-minute wall target needs a real
 gate measurement.
 
-Only the fail-closed gate `//...` fallback may execute its six shard Runs in
-parallel, at most six concurrent Remote Bazel runs per gate controller with
-`--jobs=16` each. Actions use the amd64 pool or hosted arm64 executors. Selected gates and post-merge controllers each run one invocation at
-a time. Agent/development runs stay at one per repository, enforced
-operationally by the migration leads. Mergify's 30-minute `checks_timeout` and merge conditions
-are unchanged. The controller encodes the fallback-only bound; it adds no
-scheduler.
+A change to `tests/conftest.py` goes directly to the six full amd64 shards.
+Every CPU test reads this file. Other PRs use the bazel-diff selection unless another fallback rule applies.
 
+The PR gate fits a small selection into the planning run. A larger selection uses up to six concurrent runs.
+Each shard can take at most one sixth of the eligible amd64 test count, rounded up.
+The gate also divides the selected test seconds by one sixth of the full population's estimated seconds.
+It rounds each count up and uses the larger one, limited by six and the number of selected tests.
+An individual test stays on one runner. The planner balances the tests by duration and assigns each impacted build rule once.
+Selected shards accept cached results. Full shards run uncached.
+
+Each PR controller permits up to six runs with `--jobs=16` each. Post-merge runs stay serial.
+Development runs keep their separate limit of one invocation per repository.
 Mergify's `max_parallel_checks: 1` permits one draft gate at a time.
-One fallback can run six Remote Bazel shards. Per-PR workflow concurrency stays in place.
 
 Excess action demand queues on the executors. Six shards (Rob, 2026-11-06) aim for a slowest shard of at most 25 minutes
 inside the 30-minute queue timeout. If six shards exceed the
