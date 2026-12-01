@@ -43,6 +43,7 @@ Both A4 modes use original K order and apply the weight/input global ratio once 
 Those scaled E2M1 operands are exactly representable in FP16. The WMMA accumulation order can differ from NVIDIA FP4 MMA.
 
 On Ampere, routed and dense E4M3 window kernels widen E4M3FN operands to FP16 before MMA. Automatic selection uses native E4M3 MMA from sm_89. Block-scaled E2M1 requires sm_100 or later.
+The mHC loader targets the active CUDA device from sm_80 and keeps the sm_121a target on GB10.
 
 Re-stamped 2026-11-17T12:42:09Z for retained native library loading.
 `TESSERA_LOAD_BUILT` names a build.json directory. Unset preserves native JIT.
