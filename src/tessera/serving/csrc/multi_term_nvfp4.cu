@@ -19,6 +19,58 @@ __device__ float max_lanes(float v) {
     return v;
 }
 
+__device__ uint8_t encode(float v, float s, float a) {
+    return __nv_cvt_float_to_fp4(s ? __fdiv_rn(v*a, s) : 0.f, __NV_E2M1, cudaRoundNearest);
+}
+
+__device__ float decode(uint8_t code, float s, float a) {
+    __nv_fp4_e2m1 val;
+    val.__x = code;
+    return fmaxf(-FLT_MAX, fminf(FLT_MAX, __fdiv_rn(float(val)*s, a)));
+}
+
+template<int Groups>
+__global__ void quantize_groups(const __nv_bfloat16 *x, uint8_t *q, uint8_t *sf,
+                                float *globals, int rows, int terms) {
+    const int group = threadIdx.x;
+    const int64_t input_group = int64_t(blockIdx.x)*Groups + group;
+    alignas(16) __nv_bfloat16 input[16];
+    memcpy(input, x + input_group*16, sizeof(input));
+    float residual[16], peak = 0;
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        residual[j] = __bfloat162float(input[j]);
+        CUDA_KERNEL_ASSERT(isfinite(residual[j]) && "x must be finite");
+        peak = fmaxf(peak, fabsf(residual[j]));
+    }
+    __shared__ float maxima[Groups/32];
+    for (int term = 0; term < terms; ++term) {
+        float warp_peak = max_lanes<32>(peak);
+        if (group%32 == 0) maxima[group/32] = warp_peak;
+        __syncthreads();
+        float row_peak = max_lanes<32>(group%32 < Groups/32 ? maxima[group%32] : 0.f);
+        __syncthreads();
+        float a = __fdiv_rn(row_peak, 2688.f) == 0 ? 1.f : fminf(FLT_MAX, __fdiv_rn(2688.f, row_peak));
+        const int64_t row = int64_t(term)*rows + blockIdx.x;
+        if (group == 0) globals[row] = a;
+        __nv_fp8_e4m3 scale(__fdiv_rn(peak, 6.f)*a);
+        sf[row*Groups+group] = scale.__x;
+        float s = float(scale);
+        uint64_t packed = 0;
+        peak = 0;
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            uint8_t code = encode(residual[j], s, a);
+            packed |= uint64_t(code) << (4*j);
+            if (term+1 < terms) {
+                residual[j] -= decode(code, s, a);
+                peak = fmaxf(peak, fabsf(residual[j]));
+            }
+        }
+        memcpy(q + (row*Groups+group)*8, &packed, sizeof(packed));
+    }
+}
+
 __global__ void quantize_row(const __nv_bfloat16 *x, uint8_t *q, uint8_t *sf,
                              float *globals, int rows, int k, int terms) {
     extern __shared__ float residual[];
@@ -52,19 +104,11 @@ __global__ void quantize_row(const __nv_bfloat16 *x, uint8_t *q, uint8_t *sf,
             __nv_fp8_e4m3 scale(__fdiv_rn(group, 6.f) * a);
             if (lane % 8 == 0) sf[index*(k/16) + i/16] = scale.__x;
             float s = float(scale);
-            auto encode = [=](float v) {
-                return __nv_cvt_float_to_fp4(s ? __fdiv_rn(v*a, s) : 0.f, __NV_E2M1, cudaRoundNearest);
-            };
-            uint8_t a0 = encode(lo), a1 = encode(hi);
+            uint8_t a0 = encode(lo, s, a), a1 = encode(hi, s, a);
             q[index*(k/2) + i/2] = a0 | (a1 << 4);
             if (term+1 < terms) {
-                auto decode = [=](uint8_t code) {
-                    __nv_fp4_e2m1 val;
-                    val.__x = code;
-                    return fmaxf(-FLT_MAX, fminf(FLT_MAX, __fdiv_rn(float(val)*s, a)));
-                };
-                residual[i] = lo - decode(a0);
-                residual[i+1] = hi - decode(a1);
+                residual[i] = lo - decode(a0, s, a);
+                residual[i+1] = hi - decode(a1, s, a);
                 peak = fmaxf(peak, fmaxf(fabsf(residual[i]), fabsf(residual[i+1])));
             }
         }
@@ -91,9 +135,16 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> quantize(at::Tensor x, int64_t te
     auto q = at::empty({terms, rows, k/2}, x.options().dtype(at::kByte));
     auto sf = at::empty({terms, rows, k/16}, q.options());
     auto a = at::empty({terms, rows}, x.options().dtype(at::kFloat));
-    quantize_row<<<rows, THREADS, k*sizeof(float), c10::cuda::getCurrentCUDAStream()>>>(
-        reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()), q.data_ptr<uint8_t>(), sf.data_ptr<uint8_t>(),
-        a.data_ptr<float>(), rows, k, terms);
+    auto stream = c10::cuda::getCurrentCUDAStream();
+    auto input = reinterpret_cast<const __nv_bfloat16*>(x.data_ptr());
+    if (k == 1024 || k == 4096) {
+        auto kernel = k == 1024 ? quantize_groups<64> : quantize_groups<256>;
+        kernel<<<rows, k/16, 0, stream>>>(input, q.data_ptr<uint8_t>(), sf.data_ptr<uint8_t>(),
+                                          a.data_ptr<float>(), rows, terms);
+    } else {
+        quantize_row<<<rows, THREADS, k*sizeof(float), stream>>>(input, q.data_ptr<uint8_t>(),
+            sf.data_ptr<uint8_t>(), a.data_ptr<float>(), rows, k, terms);
+    }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return {q, sf, a};
 }
