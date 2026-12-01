@@ -2286,6 +2286,7 @@ ts_py_library(
         "test_shared_candidate_pricing.py",
         "test_shipped_checkpoint_minor7.py",
         "test_slice_unit.py",
+        "test_sm86_probe_cpu.py",
         "test_source_dependencies.py",
         "test_source_digest_cache.py",
         "test_source_profiles.py",
@@ -10185,6 +10186,7 @@ ts_py_library(
         "test_shared_candidate_pricing.py",
         "test_shipped_checkpoint_minor7.py",
         "test_slice_unit.py",
+        "test_sm86_probe_cpu.py",
         "test_source_dependencies.py",
         "test_source_digest_cache.py",
         "test_source_profiles.py",
@@ -23051,6 +23053,38 @@ ts_py_library(
         "//src/tessera:wire",
         ":box_artifacts",
         ":conftest",
+    ],
+)
+
+ts_py_test(
+    name = "test_sm86_probe_cpu",
+    path = "tests/test_sm86_probe_cpu.py",
+    library = ":test_sm86_probe_cpu_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_sm86_probe_cpu.bytes",
+    path = "tests/test_sm86_probe_cpu.py",
+    library = ":test_sm86_probe_cpu_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_sm86_probe_cpu_lib",
+    srcs = [
+        "test_sm86_probe_cpu.py",
+    ],
+    deps = [
+        "//experiments:sm86/probe_sm86",
     ],
 )
 
