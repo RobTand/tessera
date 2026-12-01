@@ -64,6 +64,31 @@ def energy(graph, power, m, us):
                 launches=count, seconds=samples[-1][0] - start, power_samples=samples)
 
 
+def residual_error(weights, device):
+    generator = torch.Generator(device=device).manual_seed(86)
+    results = []
+    for mode, weight in weights.items():
+        k = weight.ks * rd.GROUPS[mode] * rd.KSTEP
+        x = torch.randn(4, k, device=device, generator=generator).bfloat16().float()
+
+        def encode(values):
+            scale = values.abs().amax(1) / 448
+            codes = (values / scale[:, None]).to(torch.float8_e4m3fn)
+            return with_zero_row(codes.view(torch.uint8)), scale, values - codes.float() * scale[:, None]
+
+        hi, scale, residual = encode(x)
+        lo, scale_lo, _ = encode(residual)
+        ref = rd.forward(weight, with_zero_row(x.half()), a_mode="fp16", limit=7).float()
+        high = rd.forward(weight, hi, a_mode="e4m3", a_scale=scale, limit=7)
+        both = rd.forward(weight, hi, a_mode="e4m3", a_scale=scale, x_lo=lo, a_scale_lo=scale_lo, limit=7)
+
+        def relative_rmse(out):
+            return ((out.float() - ref).square().mean() / ref.square().mean()).sqrt().item()
+
+        results.append(dict(mode=mode, one_term=relative_rmse(high), two_term=relative_rmse(both)))
+    return results
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
@@ -90,6 +115,8 @@ def main():
     weights = {}
     for mode, rows, ks in [(0, 1024, 128), (2, 4096, 16)]:
         weights[mode] = rd.prepare(**make_stack(mode, experts, rows, ks, [(3, 4, ks // 2)] * experts, 3080 + mode, device))
+    if not args.routed:
+        data["bf16_input_relative_rmse"] = residual_error(weights, device)
     sizes = (1, 4, 8, 16, 64) if args.routed else (1, 4, 16, 64, 256)
     formats = ("fp16", "e4m3", "two-term") if args.routed else ("fp16", "e4m3")
     cells = [(mode, m, a) for m in sizes for mode in weights for a in formats]
