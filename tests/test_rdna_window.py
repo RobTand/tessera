@@ -12,10 +12,32 @@ ROOT = Path(__file__).resolve().parents[1]
 def test_host_reader_and_lds(tmp_path):
     driver = ROOT / "tests/csrc/test_rdna_window.hip"
     reader = ROOT / "src/tessera/serving/csrc/rdna_window_reader.cuh"
+    wmma = ROOT / "src/tessera/serving/csrc/rdna_wmma.cuh"
     binary = tmp_path / "reader"
+    deps = tmp_path / "deps"
     subprocess.run([os.environ.get("CXX", "c++"), "-std=c++17", "-O2", "-x", "c++",
-                    "-I", str(reader.parent), str(driver), "-o", str(binary)], check=True)
+                    "-MMD", "-MF", str(deps), "-I", str(reader.parent), str(driver), "-o", str(binary)], check=True)
+    assert set(deps.read_text().replace("\\\n", "").split()[1:]) == set(map(str, (driver, reader, wmma)))
     subprocess.run([str(binary)], check=True)
+
+
+def test_price_of_tile_history_and_shared_tables():
+    from tessera.rdna_window import resident_bytes
+
+    rates = (2, 3, 4, 7) * 8
+    for family, rows, table_width in (("TESSERA_BF16_K1", 516, 2), ("TESSERA_E4M3_K1", 516, 1),
+                                      ("TESSERA_E2M1_K2", 1028, 1)):
+        body = 2 * sum(512 * r // 8 for r in rates)
+        scale = 16 + rows if family == "TESSERA_E2M1_K2" else 4 * rows
+        base = body + 2 * 33 * 4 + scale
+        for bits in range(10, 15):
+            table = (1 << bits) * table_width
+            assert resident_bytes(family, rows, rates, bits) == base + table
+            assert resident_bytes(family, rows, rates, bits, has_init=True) == base + table + 128
+            assert resident_bytes(family, rows, rates, bits, tile_seeds=True) == base + table + 256
+            assert resident_bytes(family, rows, rates, bits, shared_table=True) == base
+    with pytest.raises(ValueError, match="rate"):
+        resident_bytes("TESSERA_BF16_K1", 516, (9,) * 16, 12, routed=True)
 
 
 @pytest.mark.parametrize("platform,retained,reason", [
@@ -83,8 +105,13 @@ def test_public_operations_on_rdna(family):
         for name, tensor in vars(obj).items():
             if torch.is_tensor(tensor):
                 setattr(obj, name, tensor.cuda())
-    window = w.prepare_window(unit)
-    for m in (0, 1, 5, 8, 9, 17, 33):
+    table = unit.codes if pair else unit.table if unit.family == "value" else unit.native[unit.codes_of_state.long()]
+    window = w.prepare_window(unit, table=table)
+    seeded = w.prepare_window(unit, table=table, tile_seeds=unit.initial_state.reshape(1, k).clone())
+    assert w.prepared_bytes(window) == w.resident_bytes(family, n, rates, bits, has_init=True)
+    assert w.prepared_bytes(seeded) == w.resident_bytes(family, n, rates, bits, tile_seeds=True)
+    assert w.prepared_bytes(window, seeded) == w.prepared_bytes(window) + 4 * k + (k // 16) * 33 * 4
+    for m in (*range(10), 17, 33):
         rows = torch.arange(m)[:, None]
         a = (rows + col) % 4
         if pair:
@@ -103,6 +130,8 @@ def test_public_operations_on_rdna(family):
         with torch.cuda.stream(torch.cuda.Stream()):
             torch.cuda.current_stream().wait_stream(torch.cuda.default_stream())
             assert torch.equal(w.dense(q, window, **args).cpu(), expected)
+            if pair:
+                assert torch.equal(w.dense(q, seeded, a4_mode="folded", **args).cpu(), expected)
             ids = ((rows % 2) * 2).expand(m, 2).contiguous()
             routes = w.route_plan(ids.cuda(), 3)
             experts = [window] * 3
