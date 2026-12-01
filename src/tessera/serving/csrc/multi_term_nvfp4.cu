@@ -121,7 +121,7 @@ __global__ void projection(const uint8_t *q, const uint8_t *sf, const float *a,
         int r = g + 8*h, route = first + r%capacity, term = r/capacity;
         act[h] = route < m && term < T ? (int64_t(term)*experts + e)*m + route : -1;
     }
-    const int64_t weight = int64_t(e)*n + col+g;
+    const int64_t weight = int64_t(e)*n + min(col+g, n-1);
     float d[4] = {};
     const uint16_t zero = 0;
     for (int i = 0; i < k; i += 64) {
@@ -134,14 +134,12 @@ __global__ void projection(const uint8_t *q, const uint8_t *sf, const float *a,
                 av[h+2] = word(p+16);
             }
         }
-        if (col+g < n) {
-            const uint8_t *p = wq + weight*(k/2) + i/2 + 4*sub;
-            bv[0] = word(p);
-            bv[1] = word(p+16);
-        }
+        const uint8_t *p = wq + weight*(k/2) + i/2 + 4*sub;
+        bv[0] = word(p);
+        bv[1] = word(p+16);
         uint32_t sa = 0, sb = 0;
         if (sub < 2 && act[sub] >= 0) sa = word(sf + act[sub]*(k/16) + i/16);
-        if (sub == 0 && col+g < n) sb = word(ws + weight*(k/16) + i/16);
+        if (sub == 0) sb = word(ws + weight*(k/16) + i/16);
         asm volatile(
             "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 "
             "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},{%10},{%11,%12},{%13},{%14,%15};"
@@ -195,10 +193,11 @@ at::Tensor gemm(at::Tensor q, at::Tensor sf, at::Tensor a, at::Tensor wq, at::Te
     TORCH_CHECK(experts <= 65535 && m <= 16*65535 && n <= INT_MAX-64 && k <= INT_MAX-64, "GEMM exceeds grid");
     c10::cuda::CUDAGuard guard(q.device());
     auto out = at::empty({experts, m, n}, a.options().dtype(at::kBFloat16));
-    dim3 grid((n+63)/64, (m+15)/16, experts);
+    constexpr int warps = 4;
+    dim3 grid((n+8*warps-1)/(8*warps), (m+15)/16, experts);
     auto kernel = terms == 1 ? projection<1> : terms == 2 ? projection<2> :
                   terms == 3 ? projection<3> : projection<4>;
-    kernel<<<grid, THREADS, 0, c10::cuda::getCurrentCUDAStream()>>>(
+    kernel<<<grid, 32*warps, 0, c10::cuda::getCurrentCUDAStream()>>>(
         q.data_ptr<uint8_t>(), sf.data_ptr<uint8_t>(), a.data_ptr<float>(), wq.data_ptr<uint8_t>(),
         ws.data_ptr<uint8_t>(), wg.data_ptr<float>(), reinterpret_cast<__nv_bfloat16*>(out.data_ptr()),
         m, n, k, experts, wq.dim() == 3 ? wg.stride(0) : 0, wg.stride(-1));
