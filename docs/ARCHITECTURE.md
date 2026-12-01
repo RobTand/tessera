@@ -10259,6 +10259,10 @@ after the build, and `.gitignore` carries
 `src/tessera/serving/csrc/*.hip` for the build that died before the cleanup
 ran. It is a build intermediate and never a tree artifact.
 
+The retained loader checks HIP targets against the exact `--offload-arch=<token>`
+argument and CUDA targets against a whole `code=<token>[a]` token through
+`backend.retained_flags_match`.
+
 What this does **not** establish: that any Tessera family serves on any AMD
 device. The backend layer makes the build honest about which compiler and
 which architecture; whether a route is backed is decided by the contract

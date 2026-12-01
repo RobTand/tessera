@@ -56,7 +56,7 @@ import os
 import re
 import shutil
 import subprocess
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 __all__ = [
@@ -74,6 +74,7 @@ __all__ = [
     "platform_token",
     "probed_platform_token",
     "require_platform_backs",
+    "retained_flags_match",
     "toolchain_report",
 ]
 
@@ -244,6 +245,20 @@ def offload_flags(token: str, *, joined: bool = False, arch_specific: bool = Fal
     digits = token[len("sm_"):] + ("a" if arch_specific else "")
     arch = f"arch=compute_{digits},code=sm_{digits}"
     return [f"-gencode={arch}"] if joined else ["-gencode", arch]
+
+
+def retained_flags_match(token: str, flags: Sequence[str]) -> bool:
+    """Whether ``flags`` recorded in a retained ``build.json`` target ``token``.
+
+    HIP matches the exact ``--offload-arch=<token>`` argument so a prefix token
+    or feature-suffixed target cannot match.  CUDA matches a whole
+    ``code=<token>`` (or its architecture-specific ``code=<token>a``) token so
+    a shorter prefix like ``sm_12`` cannot match ``sm_121``.
+    """
+    _validate_token(token, "retained_flags_match(token)")
+    if token.startswith("gfx"):
+        return offload_flags(token)[0] in flags
+    return re.search(rf"(?:^|[\s,])code={re.escape(token)}a?(?:$|[\s,])", " ".join(flags)) is not None
 
 
 def pin_build_arch(token: str, torch=None) -> None:
