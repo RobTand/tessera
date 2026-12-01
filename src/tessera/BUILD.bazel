@@ -651,6 +651,19 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "rdna_quant",
+    srcs = [
+        "rdna_quant.py",
+    ],
+    deps = [
+        ":__init___cycle",
+        ":bf16_route_cycle",
+        ":jit_build_lock",
+        ":load_built",
+    ],
+)
+
+ts_py_library(
     name = "regdirect_op",
     srcs = [
         "regdirect_op.py",

@@ -31,7 +31,7 @@ SRC = ROOT / "src"
 #: Every non-Python file a route or a producer opens at run time.  A new one
 #: belongs in this list AND in pyproject's package-data table; the tests below
 #: refuse either half on its own.
-RUNTIME_DATA_SUFFIXES = (".cu", ".json")
+RUNTIME_DATA_SUFFIXES = (".cu", ".cuh", ".json")
 
 
 def _pyproject() -> dict:

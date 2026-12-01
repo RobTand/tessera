@@ -50,13 +50,6 @@ except ModuleNotFoundError:  # Python 3.10; declared conditional dependency.
 
 ROOT = Path(__file__).resolve().parent.parent
 
-#: Files the wheel must contain, by path inside the wheel.  A route that
-#: JIT-builds a kernel opens the .cu; the producer preflight opens the contract.
-REQUIRED = (
-    "tessera/serving/csrc/window_gemv.cu",
-    "tessera/serving/runtime_contract.json",
-)
-
 #: Substituted into CHECK below: what pyproject declares, carried into the
 #: subprocess that has only the installed wheel to read.
 CHECK = r"""
@@ -96,6 +89,15 @@ print("wheel check passed:", tessera.__file__, tessera.__version__)
 
 def _pyproject() -> dict:
     return tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+
+
+def required_data() -> set[str]:
+    """Return the wheel paths selected by the package-data table."""
+    src = ROOT / "src"
+    table = _pyproject()["tool"]["setuptools"]["package-data"]
+    return {path.relative_to(src).as_posix()
+            for package, patterns in table.items() for pattern in patterns
+            for path in src.joinpath(*package.split(".")).glob(pattern) if path.is_file()}
 
 
 def declared() -> dict[str, str]:
@@ -233,7 +235,7 @@ def main(argv: list[str]) -> int:
             line.split(": ", 1)[1]
             for line in archive.read(metadata[0]).decode().splitlines()
             if line.startswith("Version: ")]
-    missing = [name for name in REQUIRED if name not in names]
+    missing = sorted(required_data() - names)
     if missing:
         print(f"{wheel.name} is missing: {missing}", file=sys.stderr)
         return 1
