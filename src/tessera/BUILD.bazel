@@ -737,6 +737,7 @@ ts_py_library(
         ":jit_build_lock",
         ":load_built",
         ":serving/__init__",
+        ":two_term_fp8",
         ":window_geometry",
     ],
 )
@@ -1269,6 +1270,13 @@ ts_py_library(
     deps = [
         ":__init___cycle",
         ":errors",
+    ],
+)
+
+ts_py_library(
+    name = "two_term_fp8",
+    srcs = [
+        "two_term_fp8.py",
     ],
 )
 
