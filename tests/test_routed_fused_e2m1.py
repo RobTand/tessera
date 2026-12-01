@@ -953,6 +953,21 @@ def test_raw_window_launch_contract(library, routed, field):
 
 
 @gpu
+def test_dense_output_allows_a_row_gap_and_refuses_an_overlapping_second_row():
+    op, args = _raw_window("value", routed=False)
+    m, n = args["out"].shape
+    backing = args["out"].new_full((m, 3 * n), float("nan"))
+    args["out"] = backing[:, :n]
+    args["wscale"] = backing[0, n:].view(torch.float32).reshape(1, n).fill_(1)
+    op(*args.values())
+    assert torch.all(args["out"] == 0)
+    assert torch.all(args["wscale"] == 1)
+    args["counter"].zero_()
+    args["wscale"] = backing[1, :2 * n].view(torch.float32).reshape(1, n)
+    _check_raw_refusal(op, args, "out.*overlap.*wscale")
+
+
+@gpu
 @pytest.mark.parametrize("library", [*rf.LIBRARIES, "e2m1"])
 @pytest.mark.parametrize("field", ["words", "has_init", "a_row_mode", "top_k", "token_rows", "sorted_rows", "flat_rows"])
 def test_raw_routed_metadata(library, field):
