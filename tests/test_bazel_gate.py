@@ -889,7 +889,7 @@ def test_cached_scanner_checks_the_extracted_tree_before_each_exec(monkeypatch, 
     assert len(processes) == 6
 
 
-@pytest.mark.parametrize('interval,expected', [(None, [3]*5 + [5]*2), (0.25, [0.25]*7)])
+@pytest.mark.parametrize('interval,expected', [(None, [3, 15, 3, 3, 3, 5, 5]), (0.25, [0.25]*7)])
 def test_invocation_poll_schedule_counts_transient_errors(interval, expected):
     client = Mock()
     done = {'invocationStatus': remote_gate.DONE}
@@ -899,3 +899,34 @@ def test_invocation_poll_schedule_counts_transient_errors(interval, expected):
     assert remote_gate.await_invocation(client, 'id', 200, clock=lambda: sum(waits), sleep=waits.append,
                                         **kwargs) == done
     assert waits == expected
+
+
+@pytest.mark.parametrize('recovers', [False, True])
+def test_poll_tolerates_45_seconds_of_consecutive_api_errors(recovers):
+    elapsed = []
+    client = Mock()
+    outage = remote_gate.RemoteError('HTTP 503')
+    done = {'invocationStatus': remote_gate.DONE}
+
+    def poll(*args):
+        if recovers and sum(elapsed) >= 45:
+            return {'invocation': [done]}
+        raise outage
+
+    client.call.side_effect = poll
+    options = dict(clock=lambda: sum(elapsed), sleep=elapsed.append)
+    if recovers:
+        assert remote_gate.await_invocation(client, 'id', 120, **options) == done
+    else:
+        with pytest.raises(remote_gate.RemoteError) as caught:
+            remote_gate.await_invocation(client, 'id', 120, **options)
+        assert caught.value is outage
+    assert sum(elapsed) == 45
+    elapsed.clear()
+    with pytest.raises(remote_gate.RemoteError):
+        remote_gate.await_invocation(client, 'id', 8, **options)
+    assert sum(elapsed) == 8
+    elapsed.clear()
+    with pytest.raises(remote_gate.RemoteError):
+        remote_gate.await_invocation(client, 'id', 120, interval=2, retries=1, **options)
+    assert elapsed == [2]

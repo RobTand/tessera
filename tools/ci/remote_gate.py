@@ -188,7 +188,7 @@ def run_request(args, full_shard=None):
 
 
 def await_invocation(client, invocation_id, deadline, interval=None, clock=time.monotonic, sleep=time.sleep,
-         retries=3):
+                     retries=3):
     """Wait for the run's own terminal status. Returns the invocation record."""
     errors = 0
     polls = 0
@@ -202,9 +202,11 @@ def await_invocation(client, invocation_id, deadline, interval=None, clock=time.
         except RemoteError:
             # One API blip must not fail a whole merge-queue batch.
             errors += 1
-            if errors > retries or clock() > deadline:
+            remaining = deadline - clock()
+            if errors > retries or remaining <= 0:
                 raise
-            sleep(delay)
+            # Keep the original three 15-second retry waits on API errors.
+            sleep(min(15, remaining) if interval is None else interval)
             continue
         invocation = found[0] if found else {}
         status = invocation.get('invocationStatus')

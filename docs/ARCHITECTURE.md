@@ -10387,8 +10387,9 @@ to release the Bazel server. Input checks print in command order. The PR gate al
 the base. One Bazel test invocation builds the impacted rules.
 It excludes manual tests from execution, including explicitly named targets. The gate requires both passing test summaries and a zero Bazel
 exit. On a combined command failure, `inputs` lists the impacted build targets.
-A build-only selection uses `bazel build`. The controller waits three
-seconds between the first five polls and five seconds thereafter.
+A build-only selection uses `bazel build`. The controller polls immediately. A pending response on
+polls 1 through 5 starts a three-second wait. Later pending responses start a
+five-second wait. API errors allow three 15-second waits within the run deadline.
 
 Fallback and post-merge full populations are split into six committed target
 files per architecture, including non-test build rules. `gate_partition.py`
