@@ -73,6 +73,7 @@
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <cstdint>
 #include <type_traits>
 #include <cmath>
@@ -499,9 +500,14 @@ __device__ __forceinline__ void mma16816(float (&d)[4], const uint32_t (&a)[4],
     }
 }
 __device__ __forceinline__ uint32_t e4m3x2_to_f16x2(uint16_t v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     uint32_t r;
     asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(r) : "h"(v));
     return r;
+#else
+    const __half2_raw halves = __nv_cvt_fp8x2_to_halfraw2(v, __NV_E4M3);
+    return uint32_t(halves.x) | (uint32_t(halves.y) << 16);
+#endif
 }
 __device__ __forceinline__ uint16_t bf16_bits_rn(float f) {
     return __bfloat16_as_ushort(__float2bfloat16_rn(f));
