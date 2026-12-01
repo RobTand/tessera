@@ -241,7 +241,7 @@ def decline_reason(x: Any, residual: Any, post_layer_mix: Any, comb_res_mix: Any
         if not tensor.is_cuda or tensor.dtype != dtype or tensor.numel() != numel \
                 or not tensor.is_contiguous() or tensor.device != residual.device:
             return "dtype, device, layout or size is not the kernel's"
-    for name, tensor in (("x", x), ("residual", residual), ("fn", fn)):
+    for name, tensor in (("x", x), ("residual", residual), ("fn", fn), ("norm_weight", norm_weight)):
         if tensor.data_ptr() % 16:
             return f"{name} requires 16-byte alignment"
     return None
