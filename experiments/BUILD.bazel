@@ -186,6 +186,7 @@ ts_py_library(
         "//src/tessera:bf16_route_cycle",
         "//src/tessera:fused",
         "//src/tessera:image_metadata",
+        "//src/tessera:serving/config_cycle",
         ":native_operator_resources",
     ],
 )
@@ -1076,6 +1077,7 @@ ts_py_library(
     deps = [
         "//src/tessera:__init___cycle",
         "//src/tessera:bf16_route_cycle",
+        "//src/tessera:serving/glm53_graphs",
     ],
 )
 
@@ -1233,6 +1235,7 @@ ts_py_library(
     deps = [
         "//src/tessera:__init___cycle",
         "//src/tessera:bf16_route_cycle",
+        "//src/tessera:serving/config_cycle",
         "//tools:__init__",
         "//tools:tessera_construction_census_cycle",
         ":original_wire_generation",
@@ -1257,6 +1260,10 @@ ts_py_library(
         "//src/tessera:bf16_route_cycle",
         "//src/tessera:container",
         "//src/tessera:fused",
+        "//src/tessera:serving/config_cycle",
+        "//src/tessera:serving/endpoint_runtime",
+        "//src/tessera:serving/flags",
+        "//src/tessera:serving/glm53_graphs",
         "//tools:__init__",
         "//tools:tessera_construction_census_cycle",
         ":glm_native_construction",
@@ -1276,6 +1283,7 @@ ts_py_library(
         "//src/tessera:__init___cycle",
         "//src/tessera:bf16_route_cycle",
         "//src/tessera:fused",
+        "//src/tessera:serving/config_cycle",
         "//tools:__init__",
         "//tools:tessera_construction_census_cycle",
         ":glm_native_construction",
@@ -1848,6 +1856,7 @@ ts_py_library(
         "//src/tessera:__init___cycle",
         "//src/tessera:bf16_route_cycle",
         "//src/tessera:fused",
+        "//src/tessera:serving/config_cycle",
     ],
 )
 
@@ -1969,6 +1978,7 @@ ts_py_library(
         "//src/tessera:__init___cycle",
         "//src/tessera:bf16_route_cycle",
         "//src/tessera:fused",
+        "//src/tessera:serving/config_cycle",
     ],
 )
 
@@ -3114,6 +3124,7 @@ ts_py_library(
     deps = [
         "//src/tessera:__init___cycle",
         "//src/tessera:bf16_route_cycle",
+        "//src/tessera:serving/glm53_empty_rope",
     ],
 )
 

@@ -3,7 +3,7 @@
   "figures": {
     "u_pct": 16.319517620887485,
     "loc_u_pct": 28.87724019816564,
-    "scc_max": 55
+    "scc_max": 48
   },
   "tolerances": {
     "u_pct": 1.0,

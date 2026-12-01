@@ -35,9 +35,9 @@ from __future__ import annotations
 
 # The version is re-exported from the library, which reads it from the one
 # declaration in pyproject.toml (see tessera/__init__.py).  It is not a copy:
-# the route census publishes both names and compile_identity folds this one
-# into vLLM's compile-cache key, so they are the same string by construction
-# rather than by review.
+# the route census publishes both names and compile_identity folds the
+# library's into vLLM's compile-cache key, so they are the same string by
+# construction rather than by review.
 from .. import __version__ as __version__
 
 __all__ = ["__version__", "QUANT_METHOD", "register"]
