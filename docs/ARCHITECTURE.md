@@ -1,6 +1,8 @@
 # Tessera plan-to-serve architecture
 
-On Ampere, routed and dense E4M3 window kernels widen E4M3FN operands to FP16 before MMA. Automatic selection uses native E4M3 MMA from sm_89. Block-scaled E2M1 requires sm_100 or later.
+Re-stamped 2026-12-01 for Ampere window dispatch and mHC build targets.
+
+On Ampere, routed and dense E4M3 window kernels widen E4M3FN operands to FP16 before MMA. Automatic selection uses native E4M3 MMA from sm_89. Block-scaled E2M1 requires sm_120a or sm_121a. Offline export uses the native E4M3 MMA price by default. Set `TESSERA_FUSED_E4M3_MMA=f16` at export to price the widened tables for Ampere.
 The mHC loader targets the active CUDA device from sm_80 and keeps the sm_121a target on GB10.
 
 Re-stamped 2026-11-17T12:42:09Z for retained native library loading.
