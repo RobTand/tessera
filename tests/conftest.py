@@ -165,7 +165,8 @@ def artifact():
 
 # --- what a torch-free interpreter can collect -----------------------------
 #
-# The `pure` CI job installs pytest and nothing else, to prove structurally
+# The `pure` CI job installs only the pinned no-torch gate requirements
+# (`tools/ci/gate_requirements.txt`), to prove structurally
 # that the byte layer needs no torch.  Most test modules DO need torch, and
 # they cannot be collected there.
 #

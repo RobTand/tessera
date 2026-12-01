@@ -1,6 +1,7 @@
 """The torch-free collection probe (tests/conftest.py) and its classifier.
 
-The ``pure`` CI job has pytest and nothing else.  Which test modules it can
+The ``pure`` CI job installs only the pinned no-torch gate requirements (no
+torch).  Which test modules it can
 collect is a question each module answers by importing; the probe asks in ONE
 child interpreter so the collecting process executes no test module before
 collection, and it classifies a failed import by whether the missing name is
