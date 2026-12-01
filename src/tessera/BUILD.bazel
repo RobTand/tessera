@@ -87,21 +87,12 @@ ts_py_library(
         "native_window_moe.py",
         "routed_fused.py",
         "routed_fused_e2m1.py",
-        "serving/__init__.py",
         "serving/backend.py",
         "serving/bf16_route.py",
         "serving/census.py",
         "serving/contract.py",
-        "serving/e4m3_prefill.py",
-        "serving/ext.py",
-        "serving/fp8_gemv.py",
         "serving/fp8_route.py",
-        "serving/glm53_prefill.py",
-        "serving/glm53_shared_fold.py",
         "serving/lane.py",
-        "serving/mhc_fusion.py",
-        "serving/mla_prefill.py",
-        "serving/mla_sparse_sm120.py",
         "serving/moe_route.py",
         "serving/native_ops.py",
         "serving/native_window.py",
@@ -122,7 +113,6 @@ ts_py_library(
         "//experiments:results/glm53_r768_stub_base_tp2_eager_census.json",
         "//experiments:results/glm53_requal_v68_bf16_census.json",
         "//experiments:results/glm53_requal_v68_e2m1_census.json",
-        ":files/serving/csrc",
         "serving/runtime_contract.json",
     ],
     deps = [
@@ -144,13 +134,15 @@ ts_py_library(
         ":metadata",
         ":routed_class_dispatch",
         ":scale_channel",
+        ":serving/__init__",
         ":serving/activation_attestation",
         ":serving/compile_identity",
+        ":serving/e4m3_prefill",
+        ":serving/ext",
         ":serving/flags",
-        ":serving/method_rebuild",
+        ":serving/glm53_shared_fold",
         ":serving/residency",
         ":serving/source_identity",
-        ":serving/stock_interface",
         ":structure",
         ":trellis",
         ":window_geometry",
@@ -348,6 +340,7 @@ ts_py_library(
         ":historical_producer",
         ":metadata",
         ":producer_authority",
+        ":serving/__init__",
         ":serving/dense_ownership",
         ":serving_parts",
         ":source_digest_cache",
@@ -609,6 +602,7 @@ ts_py_library(
         ":bf16_route_cycle",
         ":cached_unit_cycle",
         ":checkpoint_identity",
+        ":serving/__init__",
     ],
 )
 
@@ -672,6 +666,7 @@ ts_py_library(
         ":bf16_route_cycle",
         ":jit_build_lock",
         ":load_built",
+        ":serving/__init__",
     ],
 )
 
@@ -714,6 +709,7 @@ ts_py_library(
         ":fragment_wire",
         ":jit_build_lock",
         ":load_built",
+        ":serving/__init__",
         ":window_geometry",
     ],
 )
@@ -743,12 +739,16 @@ ts_py_library(
     srcs = [
         "rung_allowability.py",
     ],
+    data = [
+        "fragment_wire.py",
+        "kernel_a4.py",
+        "regdirect_routed.py",
+        "routed_fused.py",
+        "window_gemm.py",
+        "window_gemm_grouped.py",
+    ],
     deps = [
         ":__init___cycle",
-        ":bf16_route_cycle",
-        ":fragment_wire",
-        ":kernel_a4",
-        ":regdirect_routed",
         ":structure",
     ],
 )
@@ -868,6 +868,25 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "serving/__init__",
+    srcs = [
+        "serving/__init__.py",
+    ],
+    data = [
+        ":files/serving/csrc",
+        "serving/fp8_gemv.py",
+        "serving/mhc_fusion.py",
+        "serving/mla_sparse_sm120.py",
+        "serving/moe_route.py",
+        "serving/nvfp4_moe_route.py",
+        "serving/runtime_contract.json",
+    ],
+    deps = [
+        ":__init___cycle",
+    ],
+)
+
+ts_py_library(
     name = "serving/activation_attestation",
     srcs = [
         "serving/activation_attestation.py",
@@ -896,6 +915,7 @@ ts_py_library(
     deps = [
         ":__init___cycle",
         ":bf16_route_cycle",
+        ":serving/__init__",
     ],
 )
 
@@ -921,9 +941,13 @@ ts_py_library(
         ":bf16_route_cycle",
         ":kernel_a4",
         ":metadata",
+        ":serving/__init__",
         ":serving/compile_identity",
+        ":serving/e4m3_prefill",
         ":serving/glm53_empty_rope",
         ":serving/glm53_graphs",
+        ":serving/glm53_prefill_cycle",
+        ":serving/glm53_shared_fold",
         ":serving/head_route",
         ":serving/mtp_draft_shards",
         ":serving/weights_mapper",
@@ -942,6 +966,18 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "serving/e4m3_prefill",
+    srcs = [
+        "serving/e4m3_prefill.py",
+    ],
+    deps = [
+        ":__init___cycle",
+        ":serving/__init__",
+        ":serving/flags",
+    ],
+)
+
+ts_py_library(
     name = "serving/endpoint_runtime",
     srcs = [
         "serving/endpoint_runtime.py",
@@ -954,9 +990,44 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "serving/ext",
+    srcs = [
+        "serving/ext.py",
+    ],
+    data = [
+        "serving/csrc/mhc_fused.cu",
+        "serving/csrc/mla_prefill_mg.cu",
+        "serving/csrc/routed_fused_window.cu",
+        "serving/csrc/window_gemv.cu",
+        "serving/fp8_gemv.py",
+        "serving/mhc_fusion.py",
+        "serving/mla_sparse_sm120.py",
+        "serving/moe_route.py",
+        "serving/nvfp4_moe_route.py",
+    ],
+    deps = [
+        ":__init___cycle",
+        ":kernel_roster",
+    ],
+)
+
+ts_py_library(
     name = "serving/flags",
     srcs = [
         "serving/flags.py",
+    ],
+)
+
+ts_py_library(
+    name = "serving/fp8_gemv",
+    srcs = [
+        "serving/fp8_gemv.py",
+    ],
+    deps = [
+        ":__init___cycle",
+        ":bf16_route_cycle",
+        ":serving/__init__",
+        ":serving/ext",
     ],
 )
 
@@ -967,7 +1038,7 @@ ts_py_library(
     ],
     deps = [
         ":__init___cycle",
-        ":bf16_route_cycle",
+        ":serving/__init__",
         ":serving/flags",
         ":serving/stock_interface",
     ],
@@ -980,7 +1051,8 @@ ts_py_library(
     ],
     deps = [
         ":__init___cycle",
-        ":bf16_route_cycle",
+        ":serving/__init__",
+        ":serving/glm53_prefill_cycle",
         ":serving/graph_equivalence",
         ":serving/stock_interface",
     ],
@@ -994,7 +1066,40 @@ ts_py_library(
     deps = [
         ":__init___cycle",
         ":bf16_route_cycle",
+        ":serving/__init__",
         ":serving/graph_equivalence",
+    ],
+)
+
+ts_py_library(
+    name = "serving/glm53_prefill_cycle",
+    srcs = [
+        "serving/glm53_prefill.py",
+        "serving/mhc_fusion.py",
+    ],
+    deps = [
+        ":__init___cycle",
+        ":bf16_route_cycle",
+        ":dev_mode",
+        ":load_built",
+        ":serving/__init__",
+        ":serving/ext",
+        ":serving/flags",
+        ":serving/method_rebuild",
+        ":serving/stock_interface",
+    ],
+)
+
+ts_py_library(
+    name = "serving/glm53_shared_fold",
+    srcs = [
+        "serving/glm53_shared_fold.py",
+    ],
+    deps = [
+        ":__init___cycle",
+        ":serving/__init__",
+        ":serving/flags",
+        ":serving/stock_interface",
     ],
 )
 
@@ -1013,6 +1118,7 @@ ts_py_library(
     deps = [
         ":__init___cycle",
         ":bf16_route_cycle",
+        ":serving/__init__",
     ],
 )
 
@@ -1020,6 +1126,33 @@ ts_py_library(
     name = "serving/method_rebuild",
     srcs = [
         "serving/method_rebuild.py",
+    ],
+)
+
+ts_py_library(
+    name = "serving/mla_prefill",
+    srcs = [
+        "serving/mla_prefill.py",
+    ],
+    deps = [
+        ":__init___cycle",
+        ":load_built",
+        ":serving/__init__",
+        ":serving/ext",
+    ],
+)
+
+ts_py_library(
+    name = "serving/mla_sparse_sm120",
+    srcs = [
+        "serving/mla_sparse_sm120.py",
+    ],
+    deps = [
+        ":__init___cycle",
+        ":bf16_route_cycle",
+        ":serving/__init__",
+        ":serving/flags",
+        ":serving/mla_prefill",
     ],
 )
 
@@ -1055,6 +1188,7 @@ ts_py_library(
     deps = [
         ":__init___cycle",
         ":bf16_route_cycle",
+        ":serving/__init__",
         ":serving/timing_panel",
     ],
 )
@@ -1084,7 +1218,8 @@ ts_py_library(
     ],
     deps = [
         ":__init___cycle",
-        ":bf16_route_cycle",
+        ":serving/__init__",
+        ":serving/glm53_prefill_cycle",
         ":serving/stock_interface",
     ],
 )
@@ -1101,6 +1236,14 @@ ts_py_library(
     srcs = [
         "serving/timing_panel.py",
     ],
+    data = [
+        "serving/backend.py",
+        "serving/ext.py",
+        "serving/lane.py",
+        "serving/runtime_image.py",
+        "serving/source_identity.py",
+        "serving/telemetry.py",
+    ],
     deps = [
         ":__init___cycle",
         ":bf16_route_cycle",
@@ -1108,8 +1251,8 @@ ts_py_library(
         ":dev_mode",
         ":errors",
         ":fused_frame",
+        ":serving/__init__",
         ":serving/census_plan",
-        ":serving/source_identity",
     ],
 )
 
@@ -1139,6 +1282,7 @@ ts_py_library(
         ":__init___cycle",
         ":bf16_route_cycle",
         ":checkpoint_identity",
+        ":serving/__init__",
         ":shared_candidate",
     ],
 )
@@ -1187,6 +1331,7 @@ ts_py_library(
     deps = [
         ":__init___cycle",
         ":bf16_route_cycle",
+        ":serving/__init__",
         ":structure",
     ],
 )

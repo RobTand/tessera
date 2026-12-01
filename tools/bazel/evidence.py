@@ -244,6 +244,8 @@ class Facts:
     bases: set = field(default_factory=set)        # repository directories paths are built on
     weak: set = field(default_factory=set)         # files a name-only pattern may read: data, never imports
     deferred: set = field(default_factory=set)     # a package's names imported only inside its functions
+    tabled: set = field(default_factory=set)       # module names kept in strings
+    dynamic: bool = False                          # imports by a name it computes
     launches: bool = False
 
 
@@ -264,7 +266,7 @@ class Evidence:
         self.facts = {path: self.read(path) for path in self.modules}
         self.scripts = {path: self.read_script(path) for path in self.files if path.endswith('.sh')}
         self.package_data = package_data(self.root, self.files)
-        self.package_imports = {init: set().union(set(), *(self.named_in_json(file) for file in files))
+        self.package_loaders = {init: set().union(set(), *(self.named_in_json(file) for file in files))
                                 for init, files in self.package_data.items()}
 
     def place(self, value, path):
@@ -309,7 +311,7 @@ class Evidence:
         facts = Facts(launches=launches(tree))
         for each in trees:
             facts.names |= statement_imports(each, path) | named_imports(each)
-        facts.names |= self.tabled_imports(tree, path)
+        facts.tabled, facts.dynamic = self.tabled_imports(tree, path)
         if PurePosixPath(path).name == '__init__.py':
             facts.deferred = deferred_imports(tree, path)
         absolute = self.root / path
@@ -457,21 +459,21 @@ class Evidence:
         return found
 
     def tabled_imports(self, tree, path):
-        """Module names a file keeps in strings when it imports by a name it
-        computes (`import_module(builder[0])`): scheme.py's route builders, a
-        test's `_INTAKE = "test_x"`. In production code only full `tessera.`
-        names count; a bare word is too often not a module."""
+        """(names, dynamic): the module names a file keeps in strings, and
+        whether it imports by a name it computes (`import_module(builder[0])`).
+        Only a dynamic importer imports a table's modules: its own, or one a
+        module it imports holds (lane.py reads scheme.py's route builders).
+        Elsewhere a table only needs the named file to exist (find_spec of
+        ext.py's loaders). In production code only full `tessera.` names
+        count; a bare word is too often not a module."""
         dynamic = any(isinstance(call, ast.Call) and callee(call) in NAME_IMPORTERS and call.args
                       and not isinstance(call.args[0], ast.Constant) for call in walk(tree))
         if is_test_side(path) and not dynamic:
-            return set()
-        # Production tables and their importers are often different modules
-        # (scheme.py's builders, config.py's import_module), so there a string
-        # that is exactly a tessera module's full name counts wherever it is.
+            return set(), False
         return {node.value for node in walk(tree)
                 if isinstance(node, ast.Constant) and isinstance(node.value, str)
                 and MODULE_NAME.fullmatch(node.value) and node.value in self.aliases
-                and (dynamic if is_test_side(path) else node.value.startswith('tessera.'))}
+                and (dynamic if is_test_side(path) else node.value.startswith('tessera.'))}, dynamic
 
     def tabled(self, tree, bases):
         """Files a table names by bare file name, under a directory this file
@@ -550,7 +552,8 @@ class Evidence:
 
     def named_in_json(self, file):
         """Modules a packaged JSON table names in full: runtime_contract.json's
-        loaders, which tessera.serving.contract finds with find_spec."""
+        loaders, which tessera.serving.contract finds with find_spec: files the
+        package holds, not imports."""
         if not file.endswith('.json'):
             return set()
         found = set()
@@ -581,7 +584,9 @@ class Evidence:
         module the modules it names by path (it runs or loads them)."""
         facts = self.facts[path]
         modules = set().union(set(), *(self.imported(name) for name in facts.names - facts.deferred))
-        modules |= self.package_imports.get(path, set())
+        if facts.dynamic:
+            tables = facts.tabled.union(*(self.facts[module].tabled for module in modules))
+            modules |= set().union(set(), *(self.imported(name) for name in tables))
         if is_test_side(path):
             modules |= {file for file in facts.paths if is_module(file)}
             if facts.launches:
@@ -605,7 +610,8 @@ class Evidence:
         facts = self.facts[path]
         imports = self.edges(path) | self.programs(path)
         files = {file for file in facts.paths if file not in imports}
-        files |= self.package_data.get(path, set())
+        files |= self.package_data.get(path, set()) | self.package_loaders.get(path, set())
+        files |= {module for name in facts.tabled for module in self.aliases[name]} - imports
         # conftest enumerates import roots for their names (which top-level
         # names are this tree's own); the files under them are not inputs.
         if is_test_side(path) and PurePosixPath(path).name != 'conftest.py':
