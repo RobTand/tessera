@@ -1,0 +1,383 @@
+#include "rdna_quant.cuh"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <vector>
+
+#ifdef __HIPCC__
+#include <hip/hip_bfloat16.h>
+#endif
+
+using namespace tessera::rdna;
+
+static size_t checks;
+
+static void equal(const char* name, size_t i, uint64_t got, uint64_t want) {
+    ++checks;
+    if (got != want) {
+        std::fprintf(stderr, "%s[%zu] got 0x%llx, expected 0x%llx\n", name, i,
+                     (unsigned long long)got, (unsigned long long)want);
+        std::exit(1);
+    }
+}
+
+static float e4_value(int b) {
+    int mag = b & 127, exp = mag >> 3, frac = mag & 7;
+    float value = mag == 127 ? std::numeric_limits<float>::quiet_NaN()
+                  : exp ? std::ldexp(float(8 + frac), exp - 10) : std::ldexp(float(frac), -9);
+    return std::copysign(value, b & 128 ? -1.f : 1.f);
+}
+
+static constexpr std::array<float, 8> e2 = {0, .5f, 1, 1.5f, 2, 3, 4, 6};
+static const auto e4 = [] {
+    std::array<float, 127> grid{};
+    for (int i = 0; i < 127; ++i) grid[i] = e4_value(i);
+    return grid;
+}();
+
+template<size_t N>
+static uint8_t nearest(float x, const std::array<float, N>& grid) {
+    const int sign = std::signbit(x) ? (N == 8 ? 8 : 128) : 0;
+    if (std::isnan(x)) return sign | (N == 8 ? 0 : 127);
+    double a = std::fabs(x);
+    for (size_t i = 1; i < N; ++i) {
+        double mid = (grid[i - 1] + grid[i]) * .5;
+        if (a < mid || (a == mid && i % 2)) return sign | (i - 1);
+    }
+    return sign | (N - 1);
+}
+
+struct Observation {
+    uint16_t half, nib_half;
+    uint32_t single, four;
+    uint64_t eight, four_half, lo_half, hi_half;
+    uint8_t nib_byte, fp8, fp4, scale;
+};
+
+static TESSERA_RDNA_HD Observation observe(uint8_t b, float x, uint32_t word) {
+    auto h = unpack8_e2m1_to_fp16(word);
+    return {e4m3fn_to_fp16_bits(b), e2m1_to_fp16_bits(b),
+            __builtin_bit_cast(uint32_t, e4m3fn_byte_to_f32(b)), unpack4_e2m1_to_e4m3fn(word),
+            unpack8_e2m1_to_e4m3fn(word), unpack4_e2m1_to_fp16(word), h.lo, h.hi,
+            e2m1_to_e4m3fn_byte(b), f32_to_ocp_e4m3fn_rne(x), f32_to_e2m1_rne(x),
+            f32_to_ue4m3_rne(x)};
+}
+
+static float nib_value(unsigned n) {
+    return std::copysign(e2[n & 7], n & 8 ? -1.f : 1.f);
+}
+
+static void check_observation(const Observation& y, size_t i, float x, uint32_t word) {
+    uint8_t b = i;
+    float value = e4_value(b), nibble = nib_value(b);
+    equal("decode-half", b, y.half, __builtin_bit_cast(uint16_t, (_Float16)value));
+    equal("decode-single", b, y.single, __builtin_bit_cast(uint32_t, value));
+    equal("nib-half", b, y.nib_half, __builtin_bit_cast(uint16_t, (_Float16)nibble));
+    equal("nib-byte", b, y.nib_byte, nearest(nibble, e4));
+    equal("encode-fp8", i, y.fp8, nearest(x, e4));
+    equal("encode-fp4", i, y.fp4, nearest(x, e2));
+    equal("encode-scale", i, y.scale, nearest(x > 0.f ? x : 0.f, e4));
+    for (int j = 0; j < 8; ++j) {
+        float n = nib_value(word >> (4 * j));
+        uint16_t half = __builtin_bit_cast(uint16_t, (_Float16)n);
+        if (j < 4) {
+            equal("four bytes", i, uint8_t(y.four >> (8 * j)), nearest(n, e4));
+            equal("four halves", i, uint16_t(y.four_half >> (16 * j)), half);
+        }
+        equal("eight bytes", i, uint8_t(y.eight >> (8 * j)), nearest(n, e4));
+        equal("eight halves", i, uint16_t((j < 4 ? y.lo_half : y.hi_half) >> (16 * (j % 4))), half);
+    }
+}
+
+template<size_t N>
+static void add_edges(std::vector<float>& xs, const std::array<float, N>& grid) {
+    for (size_t i = 0; i < N; ++i) {
+        float mid = i ? (grid[i - 1] + grid[i]) * .5f : 0.f;
+        for (float a : {grid[i], mid, std::nextafter(mid, 0.f), std::nextafter(mid, INFINITY)})
+            for (float sign : {1.f, -1.f}) xs.push_back(std::copysign(a, sign));
+    }
+}
+
+static constexpr int strided_k[2][8] = {{0, 1, 2, 3, 8, 9, 10, 11}, {4, 5, 6, 7, 12, 13, 14, 15}};
+
+template<int Arch, int Bits>
+static void check_panel() {
+    using Layout = WmmaLayout<Arch>;
+    // Each word is shared by 32/Bits consecutive values. LDS has 32 four-byte banks.
+    bool slot[256] = {};
+    for (int row = 0; row < 16; ++row) for (int k = 0; k < 16; ++k) {
+        int w = lds_panel_word<Bits>(row, k), shift = lds_panel_shift<Bits>(k);
+        equal("panel bounds", k, w >= 0 && w < 8 * Bits && shift == k % (32 / Bits) * Bits, 1);
+        int index = w * (32 / Bits) + shift / Bits;
+        equal("unique panel element", index, slot[index], 0);
+        slot[index] = true;
+    }
+    for (bool fp8 : {false, true}) {
+        if (Arch == 11 && fp8) continue;
+        for (int e = 0; e < (Arch == 11 ? 16 : 8); ++e) {
+            int bank_word[32];
+            std::fill_n(bank_word, 32, -1);
+            for (int lane = 0; lane < 32; ++lane) {
+                int h = lane / 16, u = lane % 16;
+                int k = fp8 ? wmma_k_fp8(lane, e) : Layout::wmma_k_bf16(lane, e);
+                int want = Arch == 11 ? e : fp8 ? 8 * h + e : strided_k[h][e];
+                equal("K", lane, k, want);
+                if (!fp8) equal("FP16 K", lane, Layout::wmma_k_fp16(lane, e), want);
+                if (e < 8) {
+                    equal("C row", lane, Layout::wmma_c_row(lane, e), Arch == 11 ? 2 * e + h : 8 * h + e);
+                    equal("C column", lane, Layout::wmma_c_col(lane), u);
+                }
+                int word = lds_panel_word<Bits>(u, k);
+                int& seen = bank_word[word % 32];
+                equal("LDS bank or broadcast", lane, seen == -1 || seen == word, 1);
+                seen = word;
+            }
+        }
+    }
+}
+
+#ifdef __HIPCC__
+static void hip_ok(hipError_t status) {
+    if (status != hipSuccess) {
+        std::fprintf(stderr, "HIP: %s\n", hipGetErrorString(status));
+        std::exit(1);
+    }
+}
+
+template<class T> struct Buffer {
+    std::vector<T> host;
+    T* device = nullptr;
+    explicit Buffer(size_t n) : host(n) { if (n) hip_ok(hipMalloc(&device, n * sizeof(T))); }
+    ~Buffer() { if (device) hip_ok(hipFree(device)); }
+    void put() { if (device) hip_ok(hipMemcpy(device, host.data(), host.size() * sizeof(T), hipMemcpyHostToDevice)); }
+    void get() { if (device) hip_ok(hipMemcpy(host.data(), device, host.size() * sizeof(T), hipMemcpyDeviceToHost)); }
+};
+
+__global__ void inspect(const float* x, Observation* y, unsigned size) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < size) y[i] = observe(i, x[i], i * 0x7654321u);
+}
+
+__global__ void shifts(unsigned* out) {
+    unsigned lane = threadIdx.x, delta = blockIdx.x;
+    out[64 * delta + lane] = wave32_shfl_up(lane, delta);
+    out[64 * delta + 32 + lane] = halfwave16_shfl_up(lane, delta % 16);
+}
+
+enum class Kind { bf16, fp16, fp8 };
+
+template<Kind kind>
+__global__ void one_hot(float* out) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    unsigned lane = threadIdx.x, u = lane % 16, h = lane / 16;
+    unsigned triple = blockIdx.x, m = triple >> 8, n = (triple >> 4) & 15, k = triple & 15;
+    F32Fragment d{};
+    for (int e = 0; e < 8; ++e) {
+#if defined(TESSERA_RDNA_GFX12)
+        unsigned row = 8 * h + e;
+#else
+        unsigned row = 2 * e + h;
+#endif
+        d[e] = float(16 * row + u);
+    }
+    if constexpr (kind == Kind::fp8) {
+#if defined(TESSERA_RDNA_GFX12)
+        uint64_t a = 0, b = 0;
+        for (int e = 0; e < 8; ++e) {
+            if (u == m && wmma_k_fp8(lane, e) == k) a |= uint64_t(0x38) << (e * 8);
+            if (u == n && h * 8 + e == k) b |= uint64_t(0x38) << (e * 8);
+        }
+        d = wmma_f32_fp8(a, b, d);
+#else
+        return;
+#endif
+    } else {
+        Bf16Fragment ab{}, bb{};
+        Fp16Fragment af{}, bf{};
+        for (int e = 0; e < Wmma::input_elements; ++e) {
+#if defined(TESSERA_RDNA_GFX12)
+            constexpr int physical[2][8] = {{0, 1, 2, 3, 8, 9, 10, 11}, {4, 5, 6, 7, 12, 13, 14, 15}};
+            int anchor = physical[h][e];
+#else
+            int anchor = e;
+#endif
+            bool rhs = u == n && anchor == k;
+            if constexpr (kind == Kind::bf16) {
+                ab[e] = u == m && Wmma::wmma_k_bf16(lane, e) == k ? 0x3f80 : 0;
+                bb[e] = rhs ? 0x3f80 : 0;
+            } else {
+                af[e] = u == m && Wmma::wmma_k_fp16(lane, e) == k;
+                bf[e] = rhs;
+            }
+        }
+        if constexpr (kind == Kind::bf16) d = wmma_f32_bf16(ab, bb, d);
+        else d = wmma_f32_fp16(af, bf, d);
+    }
+    for (int e = 0; e < 8; ++e) {
+        int row = Wmma::wmma_c_row(lane, e), col = Wmma::wmma_c_col(lane);
+        out[triple * 256 + row * 16 + col] = d[e];
+    }
+#endif
+}
+
+template<Kind kind>
+static void check_wmma() {
+    Buffer<float> out(4096 * 256);
+    hip_ok(hipMemset(out.device, 0xff, out.host.size() * sizeof(float)));
+    one_hot<kind><<<4096, 32>>>(out.device);
+    hip_ok(hipGetLastError());
+    out.get();
+    for (int t = 0; t < 4096; ++t)
+        for (int c = 0; c < 256; ++c)
+            equal("one-hot WMMA", t * 256 + c, out.host[t * 256 + c] == c + (c == t / 16), true);
+}
+
+template<class T>
+static void check_fp8_rows(int k) {
+    constexpr int rows = 8;
+    Buffer<T> x(rows * k);
+    Buffer<uint8_t> q(rows * k);
+    Buffer<float> scale(rows);
+    for (int r = 0; r < rows; ++r) for (int j = 0; j < k; ++j) {
+        int i = j % 126;
+        float v = r == 0 ? 0.f : r == 1 ? std::ldexp(float(j % 9), -22)
+                  : r == 2 ? std::ldexp(float(j % 7), -11)
+                  : r == 3 ? (e4[i] + e4[i + 1]) * .375f
+                  : float((j * 37) % 315) * (r == 4 ? 1.25f : .75f);
+        if (r == 3 && j == k - 1) v = 336.f;
+        if (j == k / 2 && r >= 6) v = r == 6 ? NAN : INFINITY;
+        x.host[r * k + j] = T(std::copysign(v, j % 2 ? -1.f : 1.f));
+    }
+    x.put();
+    rdna_fp8_per_token_dynamic_kernel<T><<<rows, 256>>>(x.device, q.device, scale.device, k);
+    hip_ok(hipGetLastError());
+    scale.get();
+    q.get();
+    for (int r = 0; r < rows; ++r) {
+        float a = 0;
+        for (int j = 0; j < k; ++j) a = std::max(a, std::fabs(float(x.host[r * k + j])));
+        if (r == 6 && k) {
+            equal("FP8 NaN row scale", r, std::isnan(scale.host[r]), true);
+            for (int j = 0; j < k; ++j) equal("FP8 NaN row code", j, q.host[r * k + j] & 127, 127);
+            continue;
+        }
+        float s = std::max(float(double(a) / 448.), float(1. / (448. * 512.)));
+        equal("FP8 row scale", r, __builtin_bit_cast(uint32_t, scale.host[r]), __builtin_bit_cast(uint32_t, s));
+        for (int j = 0; j < k; ++j) {
+            float norm = float(double(float(x.host[r * k + j])) / s);
+            if (std::isnan(norm)) equal("FP8 NaN code", j, q.host[r * k + j] & 127, 127);
+            else equal("FP8 row codes", j, q.host[r * k + j], nearest(norm, e4));
+        }
+    }
+}
+
+template<class T>
+static void check_fp4_rows(float global) {
+    constexpr int rows = 3, groups = 19, k = groups * 16;
+    Buffer<T> x(rows * k);
+    Buffer<uint8_t> q(rows * k / 2), scales(rows * groups);
+    for (int g = 0; g < rows * groups; ++g) for (int j = 0; j < 16; ++j) {
+        constexpr float factors[] = {0.f, 0x1p-10f, 0x1.02p-10f, 1.f, 1.5f, 1.75f, 512.f};
+        int i = j % 7;
+        float v = (j == 0 ? 6.f : (e2[i] + e2[i + 1]) * .5f) * factors[g % 7];
+        if (j == 11 && g == groups) v = NAN;
+        if (j == 7 && g == 2 * groups) v = INFINITY;
+        x.host[g * 16 + j] = T(std::copysign(v, j % 2 ? -1.f : 1.f));
+    }
+    x.put();
+    rdna_e2m1_group16_ue4m3_static_kernel<T><<<rows, 256>>>(x.device, q.device, scales.device, k, global);
+    hip_ok(hipGetLastError());
+    q.get();
+    scales.get();
+    for (int g = 0; g < rows * groups; ++g) {
+        float a = 0;
+        for (int j = 0; j < 16; ++j) a = std::max(a, std::fabs(float(x.host[g * 16 + j])));
+        uint8_t sb = g == groups ? 0 : nearest(float(double(float(double(a) / 6.)) * global), e4);
+        equal("group scale", g, scales.host[g], sb);
+        float step = float(double(e4[sb]) / global);
+        for (int j = 0; j < 16; ++j) {
+            float v = float(x.host[g * 16 + j]);
+            float norm = sb ? float(double(v) / step) : std::copysign(0.f, v);
+            equal("packed group code", g * 16 + j, (q.host[g * 8 + j / 2] >> (4 * (j % 2))) & 15,
+                  nearest(norm, e2));
+        }
+    }
+}
+
+static void run_gpu(const std::vector<float>& xs) {
+    hipDeviceProp_t props{};
+    hip_ok(hipGetDeviceProperties(&props, 0));
+    equal("wave size", 0, props.warpSize, 32);
+    Buffer<unsigned> exchanged(32 * 64);
+    shifts<<<32, 32>>>(exchanged.device);
+    hip_ok(hipGetLastError());
+    exchanged.get();
+    for (int d = 0; d < 32; ++d) for (int l = 0; l < 32; ++l) {
+        equal("wave shift", d * 32 + l, exchanged.host[64 * d + l], l < d ? l : l - d);
+        equal("half-wave shift", d * 32 + l, exchanged.host[64 * d + 32 + l],
+              l % 16 < d % 16 ? l : l - d % 16);
+    }
+    Buffer<float> input(xs.size());
+    input.host = xs;
+    input.put();
+    Buffer<Observation> values(xs.size());
+    inspect<<<(xs.size() + 255) / 256, 256>>>(input.device, values.device, xs.size());
+    hip_ok(hipGetLastError());
+    values.get();
+    for (size_t i = 0; i < xs.size(); ++i) check_observation(values.host[i], i, xs[i], i * 0x7654321u);
+    for (int k : {0, 1, 17, 503}) {
+        check_fp8_rows<hip_bfloat16>(k);
+        check_fp8_rows<_Float16>(k);
+    }
+    for (float g : {1.f, 1.5f, 1.75f, 896.f}) {
+        check_fp4_rows<hip_bfloat16>(g);
+        check_fp4_rows<_Float16>(g);
+    }
+    check_wmma<Kind::fp16>();
+    check_wmma<Kind::bf16>();
+    if (!std::strncmp(props.gcnArchName, "gfx12", 5)) check_wmma<Kind::fp8>();
+    std::fprintf(stderr, "%s %s wave%d\n", props.name, props.gcnArchName, props.warpSize);
+}
+#endif
+
+int main(int argc, char** argv) {
+    std::vector<float> xs = {INFINITY, -INFINITY, NAN, -NAN, 449.f, -449.f};
+    add_edges(xs, e4);
+    add_edges(xs, e2);
+    for (uint32_t h = 0; h < 65536u; ++h)
+        xs.push_back(__builtin_bit_cast(float, h << 16));
+    for (size_t i = 0; i < xs.size(); ++i)
+        check_observation(observe(i, xs[i], i * 0x7654321u), i, xs[i], i * 0x7654321u);
+    check_panel<11, 4>(); check_panel<11, 8>(); check_panel<11, 16>();
+    check_panel<12, 4>(); check_panel<12, 8>(); check_panel<12, 16>();
+    if (argc == 2 && std::strcmp(argv[1], "--dump") == 0) {
+        for (int i = 0; i < 256; ++i) {
+            auto r = observe(i, 0, 0);
+            std::printf("%u %u %u %u\n", r.half, r.single, r.nib_byte, r.nib_half);
+        }
+        uint32_t bits;
+        while (std::scanf("%x", &bits) == 1) {
+            float g = __builtin_bit_cast(float, bits), a = 0;
+            float x[16];
+            for (float& v : x) {
+                if (std::scanf("%x", &bits) != 1) return 2;
+                v = __builtin_bit_cast(float, uint32_t(bits << 16));
+                a = std::max(a, std::fabs(v));
+            }
+            uint8_t sb = group16_scale_byte(a, g);
+            std::printf("%u", sb);
+            for (float v : x) std::printf(" %u", group16_code(v, sb, g));
+            std::puts("");
+        }
+    } else {
+#ifdef __HIPCC__
+        run_gpu(xs);
+#endif
+        std::printf("%zu checks passed\n", checks);
+    }
+}
