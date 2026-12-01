@@ -66,7 +66,7 @@ def a4_unit(torch, rep, index, rng):
     from tessera.compact_prep import WindowLutUnit
 
     n, k = 2 * rep.rows, rep.cols
-    scales = torch.randint(256, (k//16, n//2), dtype=torch.uint8, generator=rng)
+    scales = torch.randint(256, (rep.rows * (k // 16),), dtype=torch.uint8, generator=rng)
     return WindowLutUnit(rep, index, scales, torch.arange(0x30, 0x40, dtype=torch.uint8),
                          1., WINDOW_BITS, n, k, 2, 16, torch.zeros(k, dtype=torch.int32), 0)
 
