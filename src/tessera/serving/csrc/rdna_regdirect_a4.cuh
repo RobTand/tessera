@@ -31,7 +31,10 @@ inline LaunchShape launch_shape(int rows, int routes, int experts, int p, int gr
     if (!dump && !routed_bm && routes > 0 && groups >= 32)
         while (splits < 8 && tiles * splits < capacity) splits *= 2;
     const int cap = capacity / splits > 0 ? capacity / splits : 1;
-    return {mt, splits, tiles, unsigned(tiles < cap ? tiles : cap)};
+    // A dense grid shorter than two resident waves gives each block one tile.
+    // Capping it here leaves some persistent blocks with a second full K loop.
+    const bool full_grid = tiles <= cap || (!dump && !routed_bm && tiles < 2LL * cap);
+    return {mt, splits, tiles, unsigned(full_grid ? tiles : cap)};
 }
 
 }  // namespace tessera::rdna::a4

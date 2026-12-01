@@ -6,6 +6,8 @@
 
 int main() {
     using tessera::rdna::a4::launch_shape;
+    auto tail = launch_shape(4096, 128, 1, 1, 256, 0, false, 32, [](int) { return 14; });
+    assert(tail.mt == 2 && tail.splits == 2 && tail.blocks == 256);
     // Supply hypothetical kernel occupancies for both WGP counts. Four
     // Wave32 waves per block and 64 waves per WGP permit at most 16 blocks.
     for (int wgps : {20, 32}) for (int L : {10, 12, 14}) {
@@ -13,7 +15,7 @@ int main() {
         auto occupancy = [=](int mt) { return mt == 4 ? 4 : resident; };
         auto s = launch_shape(4096, 64, 1, 1, 256, 0, false, wgps, occupancy);
         assert(s.mt == 2 && s.splits == (wgps * resident <= 256 ? 2 : 4));
-        assert(s.blocks * s.splits <= unsigned(wgps * resident));
+        assert(s.blocks == 128);
         auto wide = launch_shape(4096, 128, 1, 1, 256, 0, false, wgps, occupancy);
         assert(wide.mt == 2 && wide.splits == (wgps * resident <= 256 ? 1 : 2));
     }

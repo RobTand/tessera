@@ -613,6 +613,7 @@ the prefix for their tile height. Dense down uses 32 rows when the 64-row
 grid would leave capacity idle. With at least 32 K groups, dense calls can
 split K into two, four or eight slices. HIP reports how many blocks of the
 selected kernel fit on each WGP, including its register, wave and LDS limits.
+A dense grid shorter than two resident waves launches one block per tile and slice.
 Batch size, L, Pt, WGP count and kernel occupancy determine the slice count.
 The reduction sums FP32 partials in slice order before the epilogue. Changes
 in batch size, routing or device can change that order. The same input can
