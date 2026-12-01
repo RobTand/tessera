@@ -8499,7 +8499,8 @@ which way an exact midpoint of the code lattice breaks, whether an over-range
 block scale saturates to 448 or becomes an E4M3 NaN, whether the element path
 carries an intermediate coarser than F32. The document carried no `round`,
 `rcp`, `saturate`, `clamp` or `amax` anywhere. And the answer is not ours to
-give: `nvfp4_route.apply` hands the artifact's `trellis_input_global_scale` to
+give: `nvfp4_route.apply` hands the frozen copy of the artifact's
+`trellis_input_global_scale` (shared by the prepared roles) to
 vLLM's compiled `torch.ops._C.scaled_fp4_quant` (`native_ops.native_fp4_quant`),
 so the rounding belongs to the pinned runtime.
 
