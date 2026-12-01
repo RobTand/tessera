@@ -1,27 +1,8 @@
-"""The byte-proof harness must cover every grid a reader can decode.
+"""Check the byte-proof matrix against the wire grammar and encoder.
 
-``experiments/audit_byte_baseline.py`` is how a change proves its byte claim
-instead of asserting it: hash the encode matrix before and after, and
-``--diff``.  A proof is only as wide as its matrix, and the matrix is a
-hand-written list.  It covered E2M1, E2M1x2 and E4M3 and not ``BF16``, which
-joined ``SERIALISABLE_GRIDS`` after the list was written -- so a change to
-``BF16_WINDOW_BITS`` or ``BF16_CHANNEL_SIGMA`` moved real bytes and the harness
-reported ``0 changed``.  That is worse than no proof, because it reads like
-one.
-
-These tests are the guard that makes the next hole noisy rather than silent.
-Two holes are pinned here, because the matrix had both:
-
-* A **grid** a reader will accept but the baseline never encodes (the BF16 hole
-  above).
-* A **condition** the baseline never reaches (issue #39).  The shape matrix is
-  ``randn`` weights with no refit metric, no LDL factor and no completion, so it
-  proves shape arithmetic and nothing else: reverting the CHANNEL refit's
-  ``B > 0`` hold leaves all eighteen of its digests where they were.  The value
-  matrix encodes a real weight slice against a real Hessian, and the same revert
-  moves it.  ``test_the_value_matrix_catches_the_channel_refit_mutation`` runs
-  that mutation rather than describing it, so the corpus cannot shrink back to
-  a blind one while still printing a total.
+The grid checks catch missing rows such as BF16. The mutation checks keep
+the real weight and Hessian slice sensitive to the CHANNEL refit (issue #39).
+The tests also check plane coverage, shard decode, and routed export bytes.
 """
 from __future__ import annotations
 
@@ -33,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+import tessera.export as export_module
 import tessera.scale_channel
 from tessera.alphabet import SERIALISABLE_GRIDS
 from tessera.export import DEFAULT_LDLQ_SIGMA, encode_linear, wire_recipe
@@ -47,15 +29,9 @@ HARNESS = Path(__file__).resolve().parents[1] / "experiments" / "audit_byte_base
 CHANNEL_HOLD = "valid = (A > 0) & (B > 0)"
 
 
+@cache
 def _load():
-    """Import the harness without leaving its CPU pin on this process.
-
-    The module does ``os.environ.setdefault("CUDA_VISIBLE_DEVICES", "")`` at
-    import so it can run beside a GPU measurement.  Importing it from a test
-    session would pin the *whole* session to CPU and quietly skip every
-    ``cuda`` test that follows, so the variable is restored to whatever it was.
-    """
-    had = "CUDA_VISIBLE_DEVICES" in os.environ
+    """Load the audit once and restore the session's CUDA device selection."""
     prior = os.environ.get("CUDA_VISIBLE_DEVICES")
     try:
         spec = importlib.util.spec_from_file_location("audit_byte_baseline", HARNESS)
@@ -63,10 +39,10 @@ def _load():
         spec.loader.exec_module(module)
         return module
     finally:
-        if had:
-            os.environ["CUDA_VISIBLE_DEVICES"] = prior
-        else:
+        if prior is None:
             os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+        else:
+            os.environ["CUDA_VISIBLE_DEVICES"] = prior
 
 
 def test_the_encode_matrix_covers_every_serialisable_grid():
@@ -449,8 +425,6 @@ def test_the_batch_matrix_joins_the_exporter_shape(monkeypatch):
     """
     import hashlib as _hashlib
 
-    import tessera.export as export_module
-
     module = _load()
     observed = []
 
@@ -490,7 +464,19 @@ def roundtrip_source():
     tensors = {f"{STACK}.{e}.{p}.weight": torch.randn(
         (HIDDEN, MOE_INTER) if p == "down_proj" else (MOE_INTER, HIDDEN), generator=generator) * 0.02
         for e in range(2) for p in projections}
-    return tensors, {f"{STACK}.0.{p}": 1088 for p in projections}, cache(encode_linear)
+    solve = tessera.encode._viterbi_window_cpu
+    solutions = {}
+
+    def solve_once(tuples, weights, table, window_bits, rate, cols, chunk):
+        inputs = tuple(None if t is None else (t.shape, t.stride(), t.numpy().tobytes())
+                       for t in (tuples, weights, table))
+        key = (inputs, window_bits, rate, cols, chunk)
+        if key not in solutions:
+            solutions[key] = solve(tuples, weights, table, window_bits, rate, cols, chunk)
+        states, sse = solutions[key]
+        return states.clone(), sse
+
+    return tensors, {f"{STACK}.0.{p}": 1088 for p in projections}, solve_once
 
 
 # Routed storage ordering is a byte-proof matrix condition, not another encoder.
@@ -505,7 +491,10 @@ def test_cpu_class_export_read_roundtrip_preserves_source_wire_bytes(tmp_path, m
                                         parse_tessera_expert_blob)
     from tessera.serving_parts import validate_explicit_plan
 
-    tensors, overrides, encode_reference = roundtrip_source
+    tensors, overrides, solve_once = roundtrip_source
+    # Both paths still encode and verify bytes. Share the CPU trellis results by input.
+    export_module.stamped_fixture_id()
+    monkeypatch.setattr(tessera.encode, "_viterbi_window_cpu", solve_once)
     config = _config()
     config["text_config"]["n_routed_experts"] = 2
     plan = {STACK: {"grid": "E4M3", "q256": 1024, "unit_q256": overrides if mixed else {}}}
@@ -546,8 +535,8 @@ def test_cpu_class_export_read_roundtrip_preserves_source_wire_bytes(tmp_path, m
                     "e4m3", projection.removesuffix("_proj"), rows=cut["rows"], cols=cut["cols"],
                     rates=cut["rates"], window_bits=int(meta.manifest.window_bits)) is None
             name = role["tensor"]
-            reference = encode_reference(tensors[name].float().contiguous(), grid=export.grid_for("E4M3"),
-                                         q256=role["q256"], name=name, verify=True)
+            reference = encode_linear(tensors[name].float().contiguous(), grid=export.grid_for("E4M3"),
+                                      q256=role["q256"], name=name, verify=True)
             assert blob == pack_fused([(projection, reference.rows, reference.blob)])
             wrong = dict(declaration, q256=896, role_q256=[896])
             with pytest.raises(ValueError):
@@ -564,7 +553,6 @@ def test_served_window_matrix_covers_both_structures_and_all_pure_classes():
 
 def test_served_window_matrix_records_actual_bytes_and_detects_table_changes(monkeypatch):
     from dataclasses import replace
-    import tessera.export as export_module
     from tessera.container import parse, plane_ranges
     from tessera.planes import PlaneKind
     module = _load()
