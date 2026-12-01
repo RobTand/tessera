@@ -77,6 +77,11 @@ def library_for_device(device):
         return MlaPrefillLibrary(None, p0_buffers=True)
 
 
+def _capturing(device):
+    with torch.cuda.device(device):
+        return torch.cuda.is_current_stream_capturing()
+
+
 class TesseraMLASparseSM120Backend(FlashInferMLASparseSM120Backend):
     # Inherited get_name retains stock identity for KV layout and warmup.
     @staticmethod
@@ -106,7 +111,9 @@ class TesseraMLASparseSM120Impl(FlashInferMLASparseSM120Impl):
             return "decode, mixed or staged prefill uses stock"
         if torch.compiler.is_compiling():
             return "Torch compilation uses stock; eager prefill only"
-        if torch.cuda.is_current_stream_capturing():
+        if not q.is_cuda:
+            return "unqualified query device"
+        if _capturing(q.device):
             return "CUDA graph capture uses stock; eager prefill only"
         if not flags.latched_bool(FLAG, meaning="eager pure-prefill sparse MLA masked-tile override"):
             return "override is disabled"
@@ -116,7 +123,7 @@ class TesseraMLASparseSM120Impl(FlashInferMLASparseSM120Impl):
                 self.qk_rope_head_dim, self.kv_scale_format, self.scale) != (32,512,256,0,"arbitrary_fp32",1/16):
             return "unqualified model geometry or scale"
         if (q.ndim != 3 or q.shape[0] <= 64 or q.shape[1:] != (32,512)
-                or q.dtype != torch.bfloat16 or not q.is_cuda or not q.is_contiguous()
+                or q.dtype != torch.bfloat16 or not q.is_contiguous()
                 or kv.ndim != 3 or kv.shape[1:] != (64,656) or kv.dtype != torch.uint8
                 or not kv.is_contiguous() or kv.device != q.device
                 or indices.shape != (q.shape[0],2176) or indices.dtype != torch.int32
@@ -130,7 +137,7 @@ class TesseraMLASparseSM120Impl(FlashInferMLASparseSM120Impl):
     def _emit(self, q, symbol, reason=None):
         # These are eager HOST dispatch counts. Graph replays are never claimed.
         context = getattr(self, "_tessera_mla_context", None)
-        if not context or torch.compiler.is_compiling() or torch.cuda.is_current_stream_capturing():
+        if not context or torch.compiler.is_compiling() or (q.is_cuda and _capturing(q.device)):
             return
         telemetry.emit_route(context[1], kind="attention_backend",
             policy="mla_mask_skip_eager_dispatch", symbol=symbol,
