@@ -506,7 +506,7 @@ from their public owners. No serving compatibility decoder is retained.
 Re-stamped 2026-10-07 for dec-1007-074543-94b8 (D41 schema for the register-direct kernel).
 The v2 and v3 tables accept decoder kind `register_direct`, owned by `tessera.regdirect_routed`.
 Its execution scope is `register_direct_fragment` and its word ring is `register`.
-A cell states fragment-order units from `tessera.fragment_wire`: 32 lanes, 8 history lanes and 32 R words per unit.
+A cell states fragment-order units from `tessera.fragment_wire`: 32 lanes, 8 history lanes (the R3 through R5 width; R2 fragment units use 12, and the allowability schema does not accept them yet) and 32 R words per unit.
 It states one rate or two adjacent rates, the k-step width, prefetch depth, superblock routes, K parts and compiler resources.
 The decoder is routed only.
 A table scope may give a shape its own rung step in `grid_steps_q256`, as a multiple of the table step.
@@ -580,7 +580,7 @@ The coordinator schedules the `gfx1201` device comparisons and the `gfx1151 --co
 
 ## Register-direct fragment wire (stage 1; not a serving path)
 
-The CPU fragment repack is available in `tessera.fragment_wire` for the register-direct routed build.
+The CPU fragment repack is available in `tessera.fragment_wire` for the register-direct routed build; it accepts rates in `FRAGMENT_RATES` (R2 through R5).
 Each original 32-column group has one rate.
 The repack sorts these groups by rate and preserves their order within each rate.
 Down pairs successive groups of one rate, so each rate needs an even group count.
