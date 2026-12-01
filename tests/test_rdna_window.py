@@ -177,6 +177,40 @@ def test_public_operations_on_rdna(family):
             assert torch.equal(w.token_sum(down, 2).cpu(), total)
             assert torch.equal(w.token_sum_shared(down, 2, expected.cuda()).cpu(), (total + expected).bfloat16())
 
+    # A fixed wire exercises four, two and one physical K slices at the same K.
+    wide, depth = 2112, 512
+    tiles = (wide + (1024 if pair else 512) - 1) // (1024 if pair else 512)
+    words = torch.zeros(tiles * depth * 16, dtype=torch.int32, device="cuda")
+    rep = SimpleNamespace(words=words, perm=torch.arange(depth, dtype=torch.int32, device="cuda"),
+                          runs=torch.tensor([[1, 0, depth, 0]], dtype=torch.int32, device="cuda"))
+    common = dict(rep=rep, rows=wide, cols=depth, initial_state=None, row_offset=0, window_bits=10)
+    if pair:
+        fixed = SimpleNamespace(**common, arity=2, half=16, codes=words.new_full((1024,), 0x22).byte(),
+                                scale_plane=words.new_zeros((depth // 16, wide // 2)).byte(),
+                                scale_lut=words.new_full((16,), 0x38).byte(), global_scale=1.)
+    else:
+        fixed = SimpleNamespace(**common, family=unit.family, scale=words.new_ones((wide,)).float(),
+                                table=words.new_ones((1024,)).bfloat16(), native=words.new_full((1,), 0x38).byte(),
+                                codes_of_state=words.new_zeros((1024,)).byte())
+    prepared = w.prepare_window(fixed)
+    for m in (1, 65, 193):
+        if pair:
+            raw = words.new_zeros((m, depth // 2)).byte()
+            raw[:, ::64] = raw.new_tensor([7, 1, 15, 0])
+            params = dict(a_scale=words.new_full((m, depth // 16), 0x38).byte())
+            expected = .5
+        else:
+            raw = words.new_zeros((m, depth)).float()
+            if family == "TESSERA_BF16_K1":
+                raw[:, ::128] = raw.new_tensor([2**24, 1., 1., -2**24])
+                raw, params, expected = raw.bfloat16(), {}, 1.
+            else:
+                raw[:, ::128] = raw.new_tensor([448., 2**-9, -448., 0.])
+                raw = raw.to(torch.float8_e4m3fn)
+                params, expected = dict(a_scale=words.new_ones((m,)).float()), 2**-9
+        for mode in (("grouped", "folded") if pair else ("grouped",)):
+            assert torch.all(w.dense(raw, prepared, a4_mode=mode, **params) == expected)
+
     if family == "TESSERA_BF16_K1":
         from tessera.alphabet import BF16_GRID
         from tessera.compact_prep import parse_compact_wire, prepare_window_compact
@@ -348,5 +382,24 @@ def test_loader_stages_sources_and_keeps_intermediates(monkeypatch, tmp_path):
     assert call["sources"] == [str(build / "rdna_window.cu")]
     assert call["build_directory"] == str(build)
     assert call.get("keep_intermediates", True) is True
-    for name in ("rdna_window.cu", "rdna_window_reader.cuh", "rdna_window_prepare.cuh", "rdna_wmma.cuh", "rdna_quant.cuh"):
+    for name in ("rdna_window.cu", "rdna_window_reader.cuh", "rdna_window_prepare.cuh", "rdna_wmma.cuh"):
         assert (build / name).read_bytes() == (ROOT / "src/tessera/serving/csrc" / name).read_bytes()
+
+
+def test_route_plan_only_schedules_active_blocks():
+    torch = pytest.importorskip("torch")
+    from tessera.rdna_window import route_plan
+
+    ids = torch.tensor([[1, 3]] * 65 + [[3, 3]] * 2)
+    plan = route_plan(ids, 5)
+    assert plan._bounds.tolist() == [0, 0, 65, 65, 134, 134]
+    slots = plan._order.tolist()
+    for prefix, block in zip(plan._schedule[1:].tolist(), (16, 32, 64)):
+        items = []
+        for expert, (left, right) in enumerate(zip(prefix, prefix[1:])):
+            for item in range(left, right):
+                first = plan._bounds[expert].item() + (item - left) * block
+                rows = slots[first:min(first + block, plan._bounds[expert + 1].item())]
+                assert rows and all(ids.flatten()[slot].item() == expert for slot in rows)
+                items.extend(rows)
+        assert sorted(items) == list(range(ids.numel()))

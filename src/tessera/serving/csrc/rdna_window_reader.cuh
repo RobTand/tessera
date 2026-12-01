@@ -82,15 +82,14 @@ template<int L> TESSERA_RDNA_HD inline unsigned funnel(uint32_t prev, uint32_t w
     return (((uint64_t(prev) << 32) | word) >> ((-end) & 31)) & ((1u << L) - 1);
 }
 
-template<int L> TESSERA_RDNA_HD inline unsigned state(const Wire& w, Column c, int row, int k) {
-    const auto* words = w.slab(c, row);
-    int end = (row % slab_codes + 1) * c.rate, q = (end - 1) >> 5;
-    return funnel<L>(q ? words[q - 1] : w.seed(words, c, row, k), words[q], end);
+template<int L, class Word> TESSERA_RDNA_HD inline unsigned slab_state(int lane, int rate, Word word) {
+    int end = (lane + 1) * rate, q = (end - 1) / 32;
+    return funnel<L>(word(q - 1), word(q), end);
 }
 
-template<int L> TESSERA_RDNA_HD inline unsigned staged_state(const uint32_t* seed_and_words, int rate, int row) {
-    int end = (row % slab_codes + 1) * rate, q = (end - 1) >> 5;
-    return funnel<L>(seed_and_words[q], seed_and_words[q + 1], end);
+template<int L> TESSERA_RDNA_HD inline unsigned state(const Wire& w, Column c, int row, int k) {
+    const auto* words = w.slab(c, row);
+    return slab_state<L>(row % slab_codes, c.rate, [&](int i) { return i < 0 ? w.seed(words, c, row, k) : words[i]; });
 }
 
 template<int F> using Entry = std::conditional_t<F == 0, uint16_t, uint8_t>;
@@ -109,23 +108,38 @@ template<int F> struct WeightTuple : CodeCoordinates<1> {
 template<> struct WeightTuple<2> : CodeCoordinates<2> {
     static TESSERA_RDNA_HD constexpr uint8_t value(uint8_t code, int n, int) { return row_nibble(code, n); }
 };
-template<int F, int L> constexpr int rate_cap = F == 0 ? L : 8;
-enum class Tables { single, distinct, shared, sequential };
+enum class Tables { single, pair };
 
-template<int F> struct ActivationPanel { Entry<F> x[tokens][group_k]; };
-template<> struct ActivationPanel<2> { uint8_t x[tokens][group_k / 2], scales[tokens]; };
-template<int F, int L> struct DecodePanel {
-    using Tuple = WeightTuple<F>;
-    uint32_t slabs[Tuple::row(outputs) / slab_codes][Tuple::column(group_k)][rate_cap<F, L> + 1];
-    Entry<F> codes[Tuple::row(outputs)][Tuple::column(group_k)];
+template<int F> struct DecodePanel {
+    using Code = Entry<F>;
+    Code codes[WeightTuple<F>::row(outputs) * group_k];
+
+    static TESSERA_RDNA_HD constexpr int index(int row, int k) {
+        constexpr int bits = 8 * sizeof(Code), per_word = 32 / bits;
+        return (row / 16) * 16 * group_k + lds_panel_word<bits>(row % 16, k) * per_word + k % per_word;
+    }
 };
-template<int L> struct PairPanel : DecodePanel<2, L> { uint8_t plane[outputs / 2], lut[16]; };
-template<int F, int L, Tables T> struct Storage {
-    static constexpr bool pair = T == Tables::distinct || T == Tables::shared;
-    static constexpr int panels = pair && (F != 0 || L <= 12) ? 2 : 1;
-    Entry<F> tables[T == Tables::distinct ? 2 : 1][1 << L];
-    std::conditional_t<F == 2, PairPanel<L>, DecodePanel<F, L>> b[panels];
-    ActivationPanel<F> a;
-};
+
+template<int F> constexpr int table_entries(int bits, bool pair, bool distinct) {
+    int size = 1 << bits;
+    int panels = pair ? 2 : 1;
+    return distinct && 2 * size * sizeof(Entry<F>) + panels * sizeof(DecodePanel<F>) <= lds_bytes ? 2 * size : size;
+}
+
+constexpr int m_tiles(int rows, bool pair) { return rows <= 16 ? 1 : (pair || rows <= 32 ? 2 : 4); }
+constexpr int blocks_for(int rows, int block) { return rows ? (rows - 1) / block + 1 : 0; }
+constexpr int split_count(int64_t tasks, int groups) {
+    return tasks <= 64 && groups >= 4 ? 4 : tasks <= 128 && groups >= 2 ? 2 : 1;
+}
+
+TESSERA_RDNA_HD inline int expert_for(const int* prefix, int experts, int item) {
+    int lo = 0;
+    while (lo + 1 < experts) {
+        int mid = lo + (experts - lo) / 2;
+        if (prefix[mid] <= item) lo = mid;
+        else experts = mid;
+    }
+    return lo;
+}
 
 }  // namespace tessera::rdna::window

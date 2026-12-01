@@ -78,14 +78,29 @@ struct Stream {
     }
 };
 
-template<int F, int L, Tables T> static void budget() {
-    constexpr bool pair = (T == Tables::shared || T == Tables::distinct);
-    int panels = pair && (F != 0 || L <= 12) ? 2 : 1;
-    int e = F == 0 ? 2 : 1, a = F == 2 ? 2 : 1, r = F == 0 ? L : 8;
-    int bytes = (1 << L) * e * (T == Tables::distinct ? 2 : 1)
-        + 16 * 16 * e / a + (F == 2 ? 16 : 0)
-        + panels * (64 / a / 32 * 16 * (r + 1) * 4 + 64 * 16 * e / a + (F == 2 ? 32 + 16 : 0));
-    check(sizeof(Storage<F, L, T>) == size_t(bytes) && bytes <= lds_bytes, "static LDS allocation");
+template<int F, int L> static void budget() {
+    for (bool pair : {false, true}) for (bool distinct : {false, true}) {
+        int entries = table_entries<F>(L, pair, distinct && pair);
+        size_t bytes = entries * sizeof(Entry<F>) + (pair ? 2 : 1) * sizeof(DecodePanel<F>);
+        check(bytes <= lds_bytes, "tables and decoded panels fit in LDS");
+        if (pair && distinct && entries == 1 << L)
+            check(bytes + entries * sizeof(Entry<F>) > lds_bytes, "distinct table fits only in global memory");
+    }
+}
+
+template<int F, int Gfx> static void banks() {
+    using W = tessera::rdna::WmmaLayout<Gfx>;
+    for (bool fp8 : {false, true}) for (int e = 0; e < (fp8 ? 8 : W::input_elements); ++e) {
+        int words[32];
+        std::fill_n(words, 32, -1);
+        for (int lane = 0; lane < 32; ++lane) {
+            int k = fp8 ? tessera::rdna::wmma_k_fp8(lane, e) : W::wmma_k_bf16(lane, e);
+            int row = WeightTuple<F>::row(W::wmma_c_col(lane));
+            int word = DecodePanel<F>::index(row, k) * sizeof(Entry<F>) / 4, bank = word % 32;
+            check(words[bank] == -1 || words[bank] == word, "WMMA LDS read conflicts with another word");
+            words[bank] = word;
+        }
+    }
 }
 template<int L> static void host_checks() {
     for (int rate = 1; rate <= L; ++rate) {
@@ -99,20 +114,11 @@ template<int L> static void host_checks() {
                 for (int row = 0; row < s.rows; ++row) {
                     auto want = s.expected[row * s.k + k];
                     check(state<L>(w, c, row, k) == want, "global reader vs serial raw bits");
-                    uint32_t staged[15];
-                    auto* base = w.slab(c, row);
-                    staged[0] = w.seed(base, c, row, k);
-                    std::copy_n(base, c.rate, staged + 1);
-                    check(staged_state<L>(staged, c.rate, row) == want, "LDS reader vs serial raw bits");
                 }
             }
         }
     }
-    budget<0, L, Tables::single>(); budget<0, L, Tables::shared>();
-    if constexpr (L == 14) budget<0, L, Tables::sequential>();
-    else budget<0, L, Tables::distinct>();
-    budget<1, L, Tables::single>(); budget<1, L, Tables::shared>(); budget<1, L, Tables::distinct>();
-    budget<2, L, Tables::single>(); budget<2, L, Tables::shared>(); budget<2, L, Tables::distinct>();
+    budget<0, L>(); budget<1, L>(); budget<2, L>();
 }
 
 #ifdef __HIPCC__
@@ -263,20 +269,26 @@ static void projections(const Unit& g, const Unit& u, int m, Op op, bool shared,
     Device<Code> x(a.x);
     Device<float> a_scale(a.scales), weight(rw);
     Device<uint8_t> a_groups(a.gs);
-    Device<int> slots(order), starts(bounds);
+    Device<int> slots(order);
     std::vector<uint16_t> want(rows * width, 0x7fc1);
     Device<uint16_t> out(want);
-    Projection p{x.p, family == 2 ? static_cast<void*>(a_groups.p) : static_cast<void*>(a_scale.p),
-                 dense ? nullptr : slots.p, dense ? nullptr : starts.p, !dense && op == down ? weight.p : nullptr,
-                 out.p, rows, n, k, 0, tk, op, op == down && !dense ? sorted : token, 1.75f};
-    for (int e = 0; e < (dense ? 1 : 3); ++e) {
-        p.expert = e;
+    Projection p{x.p, family == 2 ? static_cast<const void*>(a_groups.p) : static_cast<const void*>(a_scale.p),
+                 dense ? nullptr : slots.p, !dense && op == down ? weight.p : nullptr, out.p, nullptr,
+                 rows, n, k, tk, op, op == down && !dense ? sorted : token, 1.75f};
+    int mt = m_tiles(m, op != down);
+    Work work{};
+    work.count = dense ? 1 : 3;
+    std::vector<Expert> experts(work.count);
+    std::vector<int> prefix{0};
+    for (int e = 0; e < work.count; ++e) {
         auto& gate = e == 2 ? u : g;
         auto& up = e == 2 ? g : u;
         auto& upt = shared ? gate : up;
-        if (family == 2 && fold) {
-            if constexpr (family == 2) launch<true>(g.s.bits, p, gate.weight(gate, a.global), up.weight(upt, a.global), m <= 8, nullptr);
-        } else launch<false>(g.s.bits, p, gate.weight(gate, a.global), up.weight(upt, a.global), m <= 8, nullptr);
+        int first = dense ? 0 : bounds[e], end = dense ? rows : bounds[e + 1];
+        experts[e] = {gate.weight(gate, a.global), up.weight(upt, a.global), first, end, 1 << gate.s.bits};
+        work.table_capacity = std::max(work.table_capacity, table_entries<family>(gate.s.bits, op != down,
+                                                                                  op != down && !shared));
+        prefix.push_back(prefix.back() + (end - first + mt * 16 - 1) / (mt * 16));
         for (int pos = dense ? 0 : bounds[e]; pos < (dense ? rows : bounds[e + 1]); ++pos) {
             int slot = dense ? pos : order[pos], in = p.source == sorted ? pos : slot / tk;
             for (int j = 0; j < n; ++j) {
@@ -295,6 +307,18 @@ static void projections(const Unit& g, const Unit& u, int m, Op op, bool shared,
             }
         }
     }
+    work.blocks = prefix.back();
+    work.dense = experts.front();
+    Device<Expert> desc(experts);
+    Device<int> offsets(prefix);
+    work.experts = dense ? nullptr : desc.p;
+    work.prefix = dense ? nullptr : offsets.p;
+    split_work(work, p);
+    Device<float> partials(std::vector<float>((work.slices > 1 || work.parts == 4) ? int64_t(work.slices) * rows * n * (op != down ? 2 : 1) : 0));
+    p.partials = partials.p;
+    if (fold) {
+        if constexpr (family == 2) launch<true>(p, work, mt, 1, nullptr);
+    } else launch<false>(p, work, mt, 1, nullptr);
     hip(hipGetLastError());
     equal("projection", out.read(want.size()), want);
 }
@@ -379,6 +403,8 @@ static void hardware() {
     sums();
     arithmetic_probes();
     const std::vector<int> ms{0, 1, 5, 8, 9, 17, 33};
+    Unit narrow(10, 516, std::vector<int>(32, 3), 1), wide(14, 516, std::vector<int>(32, 4), 2);
+    projections(narrow, wide, 33, down, false, false, false);
     for (int l : {10, 11, 12, 13, 14}) {
         const bool full = l == 12 || l == 14;
         for (int pattern = 0; pattern < (full ? 8 : 1); ++pattern) {
@@ -415,6 +441,7 @@ static void hardware() {
 #endif
 
 int main() {
+    banks<0, 11>(); banks<0, 12>(); banks<1, 11>(); banks<1, 12>(); banks<2, 11>(); banks<2, 12>();
     host_checks<10>(); host_checks<11>(); host_checks<12>(); host_checks<13>(); host_checks<14>();
 #ifdef __HIPCC__
     hardware();

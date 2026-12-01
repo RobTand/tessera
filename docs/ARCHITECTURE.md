@@ -17,8 +17,19 @@ For uniform R, this adds 1/(16R) of the body bytes.
 `prepared_bytes` counts each backing allocation once. Preparation checks shared table bytes and all tile predecessors before it accepts them.
 Pass `gate.table` to share its storage with an up projection.
 
-Four wave32 waves compute 16 tokens by 64 output rows in K steps of 16. At most eight tokens select the scalar kernel.
-The L14 BF16 gate/up kernel shares one table or loads distinct tables in two sweeps.
+Four wave32 waves compute 64 output columns in K steps of 16 for every batch size.
+Each wave reads adjacent wire words. Wave shuffles supply the two words for each lookup.
+The waves write decoded weights to an LDS panel with separate banks for distinct WMMA operands.
+Each lane reads activations from global memory. A block reuses each decoded panel for one, two or four 16-row tiles.
+Gate/up uses at most two tiles.
+
+One grouped projection launch covers all active experts. The route plan gives the prefix of active blocks for each tile height.
+A persistent block keeps the current expert's descriptors and tables in LDS across tasks.
+Distinct L14 BF16 gate/up tables cannot both fit beside the panels. The up lookup then reads from global memory.
+
+An underfilled projection can divide K into two or four slices. The reduction reads four adjacent FP32 outputs per lane.
+It applies scales, the gate or route weight, and BF16 rounding after it combines the slices.
+The K partition boundaries and pairwise FP32 sum depend on N and K. They stay fixed across batch sizes and route counts.
 E4M3 uses native FP8 WMMA on gfx1201 and exact FP16 widening on gfx1151.
 Both A4 modes use original K order and apply the weight/input global ratio once after accumulation.
 `a4_mode="grouped"` scales each 16-product dot with a FP32 FMA.

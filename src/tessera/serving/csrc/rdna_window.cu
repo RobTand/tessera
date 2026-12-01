@@ -1,5 +1,4 @@
 #include "rdna_window_reader.cuh"
-#include "rdna_quant.cuh"
 #include <hip/hip_runtime.h>
 
 #ifndef TESSERA_RDNA_FAMILY
@@ -12,7 +11,6 @@ static_assert(family >= 0 && family <= 2);
 using Code = Entry<family>;
 using Tuple = WeightTuple<family>;
 constexpr int a_per_entry = family == 2 ? 2 : 1;
-constexpr int code_k = Tuple::column(group_k);
 enum Op { down, flat_pair, swiglu };
 enum Row { token, sorted, flat };
 
@@ -23,19 +21,30 @@ struct Weight {
     const uint8_t* lut;
     float ratio;
 };
+struct Expert {
+    Weight gate, up;
+    int first, end, entries;
+};
+struct Work {
+    Expert dense;
+    const Expert* experts;
+    const int* prefix;
+    int count, blocks, slices, parts, table_capacity;
+
+    __device__ const Expert& get(int e) const { return experts ? experts[e] : dense; }
+};
 struct Projection {
     const Code* x;
     const void* a_scale;
-    const int *order, *bounds;
+    const int* order;
     const float* route_weight;
     uint16_t* out;
-    int rows, n, k, expert, top_k;
+    float* partials;
+    int rows, n, k, top_k;
     Op op;
     Row source;
     float limit;
 
-    __device__ int first() const { return bounds ? bounds[expert] : 0; }
-    __device__ int end() const { return bounds ? bounds[expert + 1] : rows; }
     __device__ int slot(int pos) const { return order ? order[pos] : pos; }
     __device__ int input(int pos) const {
         return source == sorted ? pos : (source == token ? slot(pos) / top_k : slot(pos));
@@ -47,11 +56,6 @@ __device__ inline uint16_t round_bf16(float x) {
     uint32_t b = __builtin_bit_cast(uint32_t, x);
     if ((b & 0x7fffffffu) > 0x7f800000u) return (b >> 16) | 0x40;
     return (b + 0x7fffu + ((b >> 16) & 1)) >> 16;
-}
-__device__ inline float as_float(Code code) {
-    if constexpr (family == 0) return widen(code);
-    if constexpr (family == 2) return e4m3fn_byte_to_f32(e2m1_to_e4m3fn_byte(code));
-    return e4m3fn_byte_to_f32(code);
 }
 __device__ inline float scaled(const Projection& p, const Weight& w, float dot, int pos, int n) {
     if constexpr (family == 2) return dot * w.ratio;
@@ -77,82 +81,35 @@ __device__ inline void write(const Projection& p, int pos, int n, uint16_t gate,
 __device__ inline uint8_t scale_pair(const Weight& w, int g, int n, int width) {
     return static_cast<const uint8_t*>(w.scale)[int64_t(g) * (width / 2) + n / 2];
 }
-__device__ inline Code activation(Code packed, int k) {
-    return a_per_entry == 2 ? (packed >> (4 * (k & 1))) & 15 : packed;
-}
-
-template<int L, bool Fold> __device__ float scalar_dot(const Projection& p, const Weight& w, int pos, int n) {
-    int m = p.input(pos), row = Tuple::row(n);
-    float acc = 0;
-    for (int g = 0; g < p.k / 16; ++g) {
-        float sa = 1, sw = 1, dot = 0;
-        if constexpr (family == 2) {
-            sa = e4m3fn_byte_to_f32(static_cast<const uint8_t*>(p.a_scale)[int64_t(m) * (p.k / 16) + g]);
-            sw = e4m3fn_byte_to_f32(w.lut[row_nibble(scale_pair(w, g, n, p.n), n)]);
-        }
-        for (int i = 0; i < 16; ++i) {
-            int k = g * 16 + i;
-            int col = Tuple::column(k);
-            auto c = w.wire.column(col);
-            float a = as_float(activation(p.x[(int64_t(m) * p.k + k) / a_per_entry], k));
-            float b = as_float(Tuple::value(w.table[state<L>(w.wire, c, row, col)], n, k));
-            if constexpr (family == 2 && !Fold) dot = fmaf(a, b, dot);
-            else acc = fmaf(a * sa, b * sw, acc);
-        }
-        if constexpr (family == 2 && !Fold) acc = fmaf(dot, sa * sw, acc);
-    }
-    return scaled(p, w, acc, pos, n);
-}
-
-// One writer per output. Small M needs no split-K workspace or route atomics.
-template<int L, bool Fold> __global__ __launch_bounds__(threads)
-void small_kernel(Projection p, Weight gate, Weight up) {
-    int n = int(blockIdx.x) * threads + threadIdx.x;
-    int pos = p.first() + int(blockIdx.y);
-    if (pos >= p.end() || n >= p.n) return;
-    float g = scalar_dot<L, Fold>(p, gate, pos, n);
-    if (p.op == down) write(p, pos, n, 0, g);
-    else write(p, pos, n, round_bf16(g), scalar_dot<L, Fold>(p, up, pos, n));
-}
-
 #if defined(__HIP_DEVICE_COMPILE__)
-template<class S> __device__ void load_a(S& s, const Projection& p, int pos0, int end, int g) {
-    for (int i = threadIdx.x; i < tokens * group_k / a_per_entry; i += threads) {
-        int r = i / (16 / a_per_entry), j = i % (16 / a_per_entry);
-        s.a.x[r][j] = pos0 + r < end ? p.x[(int64_t(p.input(pos0 + r)) * p.k + 16 * g) / a_per_entry + j] : 0;
-    }
-    if constexpr (family == 2) {
-        int r = threadIdx.x;
-        if (r < tokens) s.a.scales[r] = pos0 + r < end ? static_cast<const uint8_t*>(p.a_scale)[
-            int64_t(p.input(pos0 + r)) * (p.k / 16) + g] : 0;
-    }
-}
-
-template<int L, class Panel> __device__ void load_words(Panel& b, const Weight& w, int n0, int g, int width) {
-    constexpr int stride = rate_cap<family, L> + 1;
-    for (int i = threadIdx.x; i < int(sizeof(b.slabs) / sizeof(uint32_t)); i += threads) {
-        int j = i / stride, word = i % stride, k = j % code_k, slab = j / code_k;
-        int col = g * code_k + k;
+// One wave reads adjacent dwords from a column. Each lane decodes one row.
+template<int L> __device__ __forceinline__ void decode(DecodePanel<family>& b, const Weight& w,
+                                                       const Code* table, int mask, int n0, int g) {
+    int lane = threadIdx.x % 32, wave = threadIdx.x / 32;
+    #pragma clang loop unroll(disable)
+    for (int k = wave; k < group_k; k += threads / 32) {
+        int col = g * group_k + k;
         Column c = w.wire.column(col);
-        if (word <= c.rate) {
+        #pragma clang loop unroll(disable)
+        for (int slab = 0; slab < Tuple::row(outputs) / slab_codes; ++slab) {
             int row = Tuple::row(n0) + slab * slab_codes;
             auto* start = w.wire.slab(c, row);
-            b.slabs[slab][k][word] = word ? start[word - 1] : w.wire.seed(start, c, row, col);
+            uint32_t word = lane < c.rate ? start[lane] : 0;
+            if (lane == 31) word = w.wire.seed(start, c, row, col);
+            unsigned state = slab_state<L>(lane, c.rate, [&](int i) { return __shfl(word, i & 31); });
+            b.codes[b.index(slab * slab_codes + lane, k)] = table[state & mask];
         }
-    }
-    if constexpr (family == 2) {
-        int i = threadIdx.x;
-        if (i < outputs / 2) b.plane[i] = n0 + 2 * i < width ? scale_pair(w, g, n0 + 2 * i, width) : 0;
     }
 }
 
-template<int L, class Panel> __device__ void decode(Panel& b, const Weight& w, const Code* table, int g) {
-    for (int i = threadIdx.x; i < Tuple::row(outputs) * code_k; i += threads) {
-        int row = i / code_k, k = i % code_k;
-        int rate = w.wire.column(g * code_k + k).rate;
-        b.codes[row][k] = table[staged_state<L>(b.slabs[row / 32][k], rate, row)];
+template<int F> struct HalfTable {
+    uint16_t bits[F == 2 ? 16 : 256]{};
+    constexpr HalfTable() {
+        for (unsigned i = 0; i < sizeof(bits) / sizeof(bits[0]); ++i)
+            bits[i] = F == 2 ? e2m1_to_fp16_bits(i) : e4m3fn_to_fp16_bits(i);
     }
-}
+};
+template<int F> __device__ __constant__ constexpr HalfTable<F> halves{};
 
 template<bool Fold, int F = family> struct Matrix {
 #if defined(TESSERA_RDNA_GFX12)
@@ -174,7 +131,7 @@ template<bool Fold, int F = family> struct Matrix {
                 f |= uint64_t(b) << (8 * e);
             } else if constexpr (F == 0) f[e] = v;
             else {
-                uint16_t h = F == 2 ? e2m1_to_fp16_bits(v) : e4m3fn_to_fp16_bits(v);
+                uint16_t h = halves<F>.bits[uint8_t(v)];
                 _Float16 half = __builtin_bit_cast(_Float16, h);
                 f[e] = Fold ? static_cast<_Float16>(float(half) * scale) : half;
             }
@@ -190,99 +147,192 @@ template<bool Fold, int F = family> struct Matrix {
     }
 };
 
-template<bool Fold, class S> __device__ auto fragment_a(const S& s) {
-    int row = threadIdx.x & 15;
-    float scale = 1;
-    if constexpr (Fold) scale = e4m3fn_byte_to_f32(s.a.scales[row]);
-    return Matrix<Fold>::fragment([&](int k) { return activation(s.a.x[row][k / a_per_entry], k); }, scale);
+template<bool Fold, int F = family>
+__device__ __forceinline__ typename Matrix<Fold, F>::Fragment fragment_a(const Projection& p, int row, int g, float sa) {
+    using M = Matrix<Fold, F>;
+    typename M::Fragment a{};
+    if (row < 0) return a;
+    const auto* src = p.x + (int64_t(row) * p.k + 16 * g) / a_per_entry;
+    int h = (threadIdx.x % 32) / 16;
+    if constexpr (F == 0) {
+        if constexpr (Wmma::input_elements == 16) __builtin_memcpy(&a, src, sizeof(a));
+        else {
+            uint64_t words[2];
+            __builtin_memcpy(&words[0], src + 4 * h, 8);
+            __builtin_memcpy(&words[1], src + 4 * h + 8, 8);
+            a = __builtin_bit_cast(typename M::Fragment, words);
+        }
+    } else if constexpr (M::fp8 && F == 1) {
+        __builtin_memcpy(&a, src + 8 * h, 8);
+    } else if constexpr (F == 2) {
+        uint64_t packed;
+        __builtin_memcpy(&packed, src, sizeof(packed));
+        if constexpr (M::fp8) a = unpack8_e2m1_to_e4m3fn(uint32_t(packed >> (32 * h)));
+        else a = M::fragment([&](int k) { return uint8_t((packed >> (4 * k)) & 15); }, sa);
+    } else {
+        Vec<uint8_t, 16> packed;
+        __builtin_memcpy(&packed, src, sizeof(packed));
+        a = M::fragment([&](int k) { return packed[k]; }, sa);
+    }
+    return a;
 }
 
-template<bool Fold, class S, class Panel> __device__ void multiply(
-    F32Fragment& c, typename Matrix<Fold>::Fragment a, const S& s, const Panel& panel) {
-    int lane = threadIdx.x % 32, n = (threadIdx.x / 32) * 16 + Wmma::wmma_c_col(lane);
-    float sw = 1;
-    if constexpr (family == 2) sw = e4m3fn_byte_to_f32(panel.lut[row_nibble(panel.plane[n / 2], n)]);
-    auto b = Matrix<Fold>::fragment([&](int k) {
-        return Tuple::value(panel.codes[Tuple::row(n)][Tuple::column(k)], n, k);
-    }, sw);
+template<bool Fold> __device__ __forceinline__ void multiply(F32Fragment& c, typename Matrix<Fold>::Fragment a,
+                                                              typename Matrix<Fold>::Fragment b, float sa, float sw) {
     if constexpr (family == 2 && !Fold) {
         auto dot = Matrix<Fold>::mma(a, b, F32Fragment{});
         #pragma unroll
         for (int e = 0; e < 8; ++e) {
-            float sa = e4m3fn_byte_to_f32(s.a.scales[Wmma::wmma_c_row(lane, e)]);
-            c[e] = fmaf(dot[e], sa * sw, c[e]);
+            float row_scale = __shfl(sa, Wmma::wmma_c_row(threadIdx.x % 32, e));
+            c[e] = fmaf(dot[e], row_scale * sw, c[e]);
         }
     } else c = Matrix<Fold>::mma(a, b, c);
 }
 
-template<int L, Tables T, bool Fold> __device__ __forceinline__ void sweep(
-    Storage<family, L, T>& s, const Projection& p, const Weight& w, const Weight& up,
-    F32Fragment& c, F32Fragment& u, int pos, int end, int n0) {
-    using S = Storage<family, L, T>;
-    for (int i = threadIdx.x; i < (1 << L); i += threads) {
-        s.tables[0][i] = w.table[i];
-        if constexpr (T == Tables::distinct) s.tables[1][i] = up.table[i];
-    }
-    if constexpr (family == 2) {
-        if (threadIdx.x < 16) {
-            s.b[0].lut[threadIdx.x] = w.lut[threadIdx.x];
-            if constexpr (S::pair) s.b[1].lut[threadIdx.x] = up.lut[threadIdx.x];
-        }
-    }
-    for (int g = 0; g < p.k / 16; ++g) {
-        load_a(s, p, pos, end, g);
-        load_words<L>(s.b[0], w, n0, g, p.n);
-        if constexpr (S::panels == 2) load_words<L>(s.b[1], up, n0, g, p.n);
+template<int L, int P, int MT, bool Fold>
+__device__ __forceinline__ void sweep(DecodePanel<family> (&panels)[P], const Code* table, const Code* up_table,
+                                     const Projection& p, const Expert& w, const int (&rows)[MT], int n0,
+                                     int begin, int end, F32Fragment (&c)[P][MT]) {
+    int col = threadIdx.x / 32 * 16 + (threadIdx.x & 15), n = n0 + col;
+    for (int g = begin; g < end; ++g) {
+        decode<L>(panels[0], w.gate, table, w.entries - 1, n0, g);
+        if constexpr (P == 2) decode<L>(panels[1], w.up, up_table, w.entries - 1, n0, g);
         __syncthreads();
-        decode<L>(s.b[0], w, s.tables[0], g);
-        if constexpr (S::panels == 2) decode<L>(s.b[1], up, s.tables[T == Tables::distinct], g);
-        __syncthreads();
-        auto a = fragment_a<Fold>(s);
-        multiply<Fold>(c, a, s, s.b[0]);
-        if constexpr (S::pair && S::panels == 1) {
-            __syncthreads();
-            load_words<L>(s.b[0], up, n0, g, p.n);
-            __syncthreads();
-            decode<L>(s.b[0], up, s.tables[T == Tables::distinct], g);
-            __syncthreads();
+        typename Matrix<Fold>::Fragment b[P];
+        float sw[P];
+        #pragma unroll
+        for (int i = 0; i < P; ++i) {
+            auto& weight = i ? w.up : w.gate;
+            sw[i] = 1;
+            if constexpr (family == 2)
+                sw[i] = n < p.n ? e4m3fn_byte_to_f32(weight.lut[row_nibble(scale_pair(weight, g, n, p.n), n)]) : 0;
+            b[i] = Matrix<Fold>::fragment([&](int k) {
+                return Tuple::value(panels[i].codes[DecodePanel<family>::index(Tuple::row(col), k)], col, k);
+            }, sw[i]);
         }
-        if constexpr (S::pair) multiply<Fold>(u, a, s, s.b[S::panels - 1]);
+        #pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            float sa = 1;
+            if constexpr (family == 2)
+                sa = rows[m] >= 0 ? e4m3fn_byte_to_f32(static_cast<const uint8_t*>(p.a_scale)[
+                    int64_t(rows[m]) * (p.k / 16) + g]) : 0;
+            auto a = fragment_a<Fold>(p, rows[m], g, sa);
+            #pragma unroll
+            for (int i = 0; i < P; ++i) multiply<Fold>(c[i][m], a, b[i], sa, sw[i]);
+        }
         __syncthreads();
     }
 }
 #endif
 
-template<int L, Tables T, bool Fold> __global__ __launch_bounds__(threads)
-void window_kernel(Projection p, Weight gate, Weight up) {
+template<int P> __device__ inline void finish(const Projection& p, const Expert& w, int r, int n,
+                                               float gate, float up) {
+    gate = scaled(p, w.gate, gate, r, n);
+    if constexpr (P == 1) write(p, r, n, 0, gate);
+    else write(p, r, n, round_bf16(gate), scaled(p, w.up, up, r, n));
+}
+
+template<int L, Tables T, int MT, bool Fold> __global__ __launch_bounds__(threads)
+void window_kernel(Projection p, Work work, int64_t tasks) {
 #if defined(__HIP_DEVICE_COMPILE__)
-    __shared__ Storage<family, L, T> s;
-    static_assert(sizeof(s) <= lds_bytes);
-    int pos = p.first() + int(blockIdx.y) * tokens, end = p.end();
-    if (pos >= end) return;
-    int n0 = int(blockIdx.x) * outputs, lane = threadIdx.x % 32;
-    int n = n0 + 16 * (threadIdx.x / 32) + Wmma::wmma_c_col(lane);
-    F32Fragment g{}, u{};
-    sweep<L, T, Fold>(s, p, gate, up, g, u, pos, end, n0);
-    using Packed = Vec<uint16_t, 8>;
-    Packed saved{};
-    if constexpr (T != Tables::single) {
-        #pragma unroll
-        for (int e = 0; e < 8; ++e) {
-            int r = pos + Wmma::wmma_c_row(lane, e);
-            if (r < end && n < p.n) saved[e] = round_bf16(scaled(p, gate, g[e], r, n));
-        }
-        if constexpr (T == Tables::sequential) {
+    constexpr int P = T == Tables::single ? 1 : 2;
+    __shared__ DecodePanel<family> panels[P];
+    __shared__ Expert current;
+    extern __shared__ uint32_t storage[];
+    Code* table = reinterpret_cast<Code*>(storage);
+    int tiles = (p.n - 1) / outputs + 1, lane = threadIdx.x % 32, loaded_expert = -1;
+    int groups = p.k / 16, per_slice = work.parts / work.slices;
+    for (int64_t task = blockIdx.x; task < tasks; task += gridDim.x) {
+        int n0 = int(task % tiles) * outputs, slice = (task / tiles) % work.slices;
+        int item = int(task / tiles / work.slices);
+        int e = work.experts ? expert_for(work.prefix, work.count, item) : 0;
+        if (e != loaded_expert) {
+            if (loaded_expert >= 0) __syncthreads();
+            const auto& src = work.get(e);
+            if (threadIdx.x == 0) current = src;
+            for (int i = threadIdx.x; i < src.entries; i += threads) {
+                table[i] = src.gate.table[i];
+                if constexpr (P == 2)
+                    if (src.up.table != src.gate.table && 2 * src.entries <= work.table_capacity)
+                        table[src.entries + i] = src.up.table[i];
+            }
             __syncthreads();
-            sweep<L, T, Fold>(s, p, up, up, u, g, pos, end, n0);
+            loaded_expert = e;
         }
-    }
-    #pragma unroll
-    for (int e = 0; e < 8; ++e) {
-        int r = pos + Wmma::wmma_c_row(lane, e);
-        if (r < end && n < p.n) write(p, r, n, saved[e], T == Tables::single
-            ? scaled(p, gate, g[e], r, n) : scaled(p, up, u[e], r, n));
+        const Expert& w = current;
+        const Code* up_table = table;
+        if constexpr (P == 2)
+            if (w.up.table != w.gate.table)
+                up_table = 2 * w.entries <= work.table_capacity ? table + w.entries : w.up.table;
+        int pos = w.first + (item - (work.prefix ? work.prefix[e] : 0)) * (tokens * MT);
+        int n = n0 + 16 * (threadIdx.x / 32) + Wmma::wmma_c_col(lane);
+        int rows[MT];
+        #pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            int64_t r = int64_t(pos) + m * tokens + (lane & 15);
+            rows[m] = r < w.end ? p.input(int(r)) : -1;
+        }
+        // Keep the same pairwise FP32 tree when one block owns two or four K parts.
+        float* carry = reinterpret_cast<float*>(table + work.table_capacity);
+        for (int j = 0; j < per_slice; ++j) {
+            F32Fragment c[P][MT]{};
+            int part = slice * per_slice + j;
+            sweep<L, P, MT, Fold>(panels, table, up_table, p, w, rows, n0,
+                                  int(int64_t(groups) * part / work.parts),
+                                  int(int64_t(groups) * (part + 1) / work.parts), c);
+            #pragma unroll
+            for (int m = 0; m < MT; ++m) {
+                #pragma clang loop unroll(disable)
+                for (int v = 0; v < 8; ++v) {
+                    int64_t r = int64_t(pos) + m * tokens + Wmma::wmma_c_row(lane, v);
+                    if (r >= w.end || n >= p.n) continue;
+                    float result[P];
+                    #pragma unroll
+                    for (int i = 0; i < P; ++i) {
+                        float value = c[i][m][v];
+                        int slot = ((i * MT + m) * 8 + v) * threads + threadIdx.x;
+                        int64_t idx = (int64_t(slice * P + i) * p.rows + r) * p.n + n;
+                        if (j & 1) value = carry[slot] + value;
+                        if (j == 3) value = p.partials[idx] + value;
+                        result[i] = value;
+                        if (j + 1 == per_slice) {
+                            if (work.slices > 1) p.partials[idx] = value;
+                        } else if (j & 1) p.partials[idx] = value;
+                        else carry[slot] = value;
+                    }
+                    if (work.slices == 1 && j + 1 == per_slice)
+                        finish<P>(p, w, int(r), n, result[0], result[P - 1]);
+                }
+            }
+        }
     }
 #endif
+}
+
+// N is a multiple of four. Each lane reads four adjacent columns from each partial.
+template<int P> __global__ __launch_bounds__(threads) void reduce_kernel(Projection p, Work work) {
+    using Quad = float __attribute__((ext_vector_type(4)));
+    int64_t stride = int64_t(p.rows) * (p.n / 4);
+    auto* parts = reinterpret_cast<const Quad*>(p.partials);
+    for (int64_t idx = int64_t(blockIdx.x) * threads + threadIdx.x; idx < stride; idx += int64_t(gridDim.x) * threads) {
+        int row = int(idx / (p.n / 4)), n = int(idx % (p.n / 4)) * 4;
+        // The descriptor ends are sorted, including empty experts.
+        int lo = 0, hi = work.count;
+        if (work.experts) while (lo < hi) {
+            int mid = lo + (hi - lo) / 2;
+            if (work.experts[mid].end <= row) lo = mid + 1;
+            else hi = mid;
+        }
+        Quad sum[P];
+        #pragma unroll
+        for (int i = 0; i < P; ++i) {
+            auto* a = parts + i * stride + idx;
+            sum[i] = a[0] + a[P * stride];
+            if (work.slices == 4) sum[i] += a[2 * P * stride] + a[3 * P * stride];
+        }
+        #pragma unroll
+        for (int col = 0; col < 4; ++col) finish<P>(p, work.get(lo), row, n + col, sum[0][col], sum[P - 1][col]);
+    }
 }
 
 __global__ __launch_bounds__(threads) void sum_kernel(const uint16_t* routed, const uint16_t* shared,
@@ -296,34 +346,40 @@ __global__ __launch_bounds__(threads) void sum_kernel(const uint16_t* routed, co
     out[i] = shared ? round_bf16(widen(shared[i]) + widen(bits)) : bits;
 }
 
-template<int L, bool Fold> void launch_width(Projection p, Weight g, Weight u, bool small, hipStream_t stream) {
-    if (small) {
-        dim3 grid((p.n - 1) / threads + 1, p.rows);
-        small_kernel<L, Fold><<<grid, threads, 0, stream>>>(p, g, u);
-    } else {
-        dim3 grid((p.n - 1) / outputs + 1, (p.rows - 1) / tokens + 1);
-        if (p.op == down) {
-            window_kernel<L, Tables::single, Fold><<<grid, threads, 0, stream>>>(p, g, u);
-        } else if (g.table == u.table) {
-            window_kernel<L, Tables::shared, Fold><<<grid, threads, 0, stream>>>(p, g, u);
-        } else if constexpr (family == 0 && L == 14) {
-            window_kernel<L, Tables::sequential, Fold><<<grid, threads, 0, stream>>>(p, g, u);
-        } else {
-            window_kernel<L, Tables::distinct, Fold><<<grid, threads, 0, stream>>>(p, g, u);
-        }
+template<Tables T, int MT, bool Fold> void launch_tiles(Projection p, Work work, int cus, hipStream_t stream) {
+    constexpr int P = T == Tables::single ? 1 : 2;
+    size_t table_bytes = work.table_capacity * sizeof(Code);
+    size_t carry = work.parts > work.slices ? P * MT * tokens * outputs * sizeof(float) : 0;
+    size_t dynamic = table_bytes + carry;
+    constexpr auto fixed = P * sizeof(DecodePanel<family>) + sizeof(Expert);
+    constexpr auto max_tables = sizeof(Code) * table_entries<family>(14, P == 2, P == 2);
+    static_assert(fixed + max_tables + P * MT * tokens * outputs * sizeof(float) <= lds_bytes);
+    int64_t resident = int64_t(cus) * (lds_bytes / (fixed + dynamic));
+    int64_t tasks = int64_t(work.blocks) * blocks_for(p.n, outputs) * work.slices;
+    int grid = int(std::min(tasks, resident));
+    window_kernel<14, T, MT, Fold><<<grid, threads, dynamic, stream>>>(p, work, tasks);
+    if (work.slices > 1) {
+        int64_t quads = int64_t(p.rows) * (p.n / 4);
+        int blocks = int(std::min(resident, (quads + threads - 1) / threads));
+        reduce_kernel<P><<<blocks, threads, 0, stream>>>(p, work);
     }
 }
 
-template<bool Fold> void launch(int bits, Projection p, Weight g, Weight u, bool small, hipStream_t stream) {
+template<bool Fold> void launch(Projection p, Work work, int mt, int cus, hipStream_t stream) {
     if (!p.rows) return;
-    switch (bits) {
-        case 10: return launch_width<10, Fold>(p, g, u, small, stream);
-        case 11: return launch_width<11, Fold>(p, g, u, small, stream);
-        case 12: return launch_width<12, Fold>(p, g, u, small, stream);
-        case 13: return launch_width<13, Fold>(p, g, u, small, stream);
-        case 14: return launch_width<14, Fold>(p, g, u, small, stream);
-        default: throw std::invalid_argument("window_bits must be in 10..14");
+    if (p.op == down) {
+        if (mt == 4) return launch_tiles<Tables::single, 4, Fold>(p, work, cus, stream);
+        if (mt == 2) return launch_tiles<Tables::single, 2, Fold>(p, work, cus, stream);
+        return launch_tiles<Tables::single, 1, Fold>(p, work, cus, stream);
     }
+    if (mt == 2) return launch_tiles<Tables::pair, 2, Fold>(p, work, cus, stream);
+    return launch_tiles<Tables::pair, 1, Fold>(p, work, cus, stream);
+}
+
+inline void split_work(Work& work, const Projection& p) {
+    int tiles = blocks_for(p.n, outputs), groups = p.k / 16;
+    work.parts = split_count(tiles, groups);
+    work.slices = p.rows / p.top_k <= tokens || groups >= 32 ? split_count(int64_t(work.blocks) * tiles, groups) : 1;
 }
 }  // namespace tessera::rdna::window
 
@@ -335,6 +391,7 @@ template<bool Fold> void launch(int bits, Projection p, Weight g, Weight u, bool
 #include <torch/csrc/utils/pybind.h>
 #include <pybind11/stl.h>
 #include <cmath>
+#include <cstring>
 
 namespace {
 using namespace tessera::rdna::window;
@@ -381,19 +438,34 @@ Tensor project(const Tensor& x, const std::vector<Prepared*>& gate, const std::v
     int64_t rows = order ? order->numel() : x.size(0);
     TORCH_CHECK(rows <= INT_MAX && rows % top_k == 0 && x.size(0) == (source == token ? rows / top_k : rows),
                 "route count does not match x or top_k");
+    TORCH_CHECK(gate.size() <= INT_MAX, "expert count exceeds int32");
+    int experts = int(gate.size()), mt = m_tiles(int(rows) / top_k, !up.empty());
+    Work work{};
+    work.count = experts;
+    Tensor host, descriptors;
+    Expert* packed = nullptr;
+    const int* starts = nullptr;
+    const int* prefix = nullptr;
     if (order) {
-        TORCH_CHECK(bounds, "expert bounds are required");
         plane(*order, x, at::kInt, rows, "sorted route slots");
-        plane(*bounds, x, at::kInt, int64_t(gate.size()) + 1, "expert bounds");
-    } else TORCH_CHECK(!bounds && gate.size() == 1 && top_k == 1, "dense requires one unit");
+        TORCH_CHECK(bounds && bounds->device().is_cpu() && bounds->scalar_type() == at::kInt &&
+                    bounds->is_contiguous() && bounds->sizes() == at::IntArrayRef({4, int64_t(experts) + 1}),
+                    "route_plan must supply bounds and M-block prefixes");
+        starts = data<int>(*bounds);
+        prefix = starts + (mt == 4 ? 3LL : mt) * (int64_t(experts) + 1);
+        TORCH_CHECK(!starts[0] && !prefix[0] && starts[experts] == rows, "route_plan bounds differ from row count");
+        work.blocks = prefix[experts];
+        host = at::empty({int64_t(experts * sizeof(Expert) + (int64_t(experts) + 1) * sizeof(int))},
+                         at::TensorOptions().dtype(at::kByte).pinned_memory(true));
+        packed = static_cast<Expert*>(host.data_ptr());
+        std::memcpy(packed + experts, prefix, (int64_t(experts) + 1) * sizeof(int));
+    } else {
+        TORCH_CHECK(!bounds && experts == 1 && top_k == 1, "dense requires one unit");
+        work.blocks = blocks_for(int(rows), mt * tokens);
+    }
     if (rw) plane(*rw, x, at::kFloat, rows, "route weights");
-    bool small = rows / top_k <= 8;
-    TORCH_CHECK(!rows || (small ? rows : (rows - 1) / 16 + 1) <= attribute(x, hipDeviceAttributeMaxGridDimY), "rows exceed device grid Y");
     Tensor y = at::empty({rows, int64_t(n) * (op == flat_pair ? 2 : 1)}, x.options().dtype(at::kBFloat16));
-    Projection p{data<Code>(x), data<char>(a_scale), data<int>(order), data<int>(bounds), data<float>(rw),
-                 static_cast<uint16_t*>(y.data_ptr()), int(rows), n, k, 0, top_k, Op(op), Row(source), limit};
-    hipStream_t stream = c10::hip::getCurrentHIPStream();
-    for (size_t e = 0; e < gate.size(); ++e) {
+    for (int e = 0; e < experts; ++e) {
         const auto& g = *gate[e];
         const auto& u = up.empty() ? g : *up[e];
         for (const auto* w : {&g, &u}) {
@@ -401,11 +473,36 @@ Tensor project(const Tensor& x, const std::vector<Prepared*>& gate, const std::v
                         "expert projection shapes, device or paired window_bits differ");
             TORCH_CHECK(!order || w->max_rate <= 8, "routed window rate exceeds 8");
         }
-        p.expert = int(e);
-        if (family == 2 && fold) {
-            if constexpr (family == 2) launch<true>(g.bits, p, weight(g, input_global), weight(u, input_global), small, stream);
-        } else launch<false>(g.bits, p, weight(g, input_global), weight(u, input_global), small, stream);
+        Expert desc{weight(g, input_global), weight(u, input_global),
+                    starts ? starts[e] : 0, starts ? starts[e + 1] : int(rows), 1 << g.bits};
+        work.table_capacity = std::max(work.table_capacity, table_entries<family>(g.bits, !up.empty(),
+                                                                                  desc.gate.table != desc.up.table));
+        if (packed) {
+            TORCH_CHECK(desc.end >= desc.first && int64_t(prefix[e]) + blocks_for(desc.end - desc.first, mt * tokens)
+                        == prefix[e + 1], "route_plan prefix differs from expert bounds");
+            std::memcpy(packed + e, &desc, sizeof(desc));
+        } else work.dense = desc;
     }
+    if (!rows) return y;
+    if (packed) {
+        descriptors = host.to(x.device(), true);
+        work.experts = data<Expert>(descriptors);
+        work.prefix = reinterpret_cast<const int*>(work.experts + experts);
+    }
+    Projection p{data<Code>(x), data<char>(a_scale), data<int>(order), data<float>(rw),
+                 static_cast<uint16_t*>(y.data_ptr()), nullptr, int(rows), n, k, top_k, Op(op), Row(source), limit};
+    split_work(work, p);
+    Tensor partials;
+    if (work.slices > 1 || work.parts / work.slices == 4) {
+        partials = at::empty({work.slices, up.empty() ? 1 : 2, rows, n}, x.options().dtype(at::kFloat));
+        p.partials = partials.data_ptr<float>();
+    }
+    auto stream = c10::hip::getCurrentHIPStream();
+    int cus = attribute(x, hipDeviceAttributeMultiprocessorCount);
+    if constexpr (family == 2) {
+        if (fold) launch<true>(p, work, mt, cus, stream);
+        else launch<false>(p, work, mt, cus, stream);
+    } else launch<false>(p, work, mt, cus, stream);
     C10_HIP_CHECK(hipGetLastError());
     return y;
 }

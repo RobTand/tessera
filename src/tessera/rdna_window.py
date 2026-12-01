@@ -19,7 +19,7 @@ def _load(arch, family):
 
     root = Path(__file__).resolve().parent / "serving" / "csrc"
     files = {name: (root / name).read_bytes() for name in
-             ("rdna_window.cu", "rdna_window_reader.cuh", "rdna_window_prepare.cuh", "rdna_quant.cuh", "rdna_wmma.cuh")}
+             ("rdna_window.cu", "rdna_window_reader.cuh", "rdna_window_prepare.cuh", "rdna_wmma.cuh")}
     digest = sha256(b"".join(sha256(data).digest() for data in files.values())).hexdigest()
     name = f"tessera_rdna_window_{arch}_{family}_{digest}"
     build = _get_build_directory(name + GUARDED_BUILD_SUFFIX, verbose=False)
@@ -122,8 +122,12 @@ def prepared_bytes(*windows):
 @dataclass(frozen=True)
 class Routes:
     _order: object
-    _bounds: object
+    _schedule: object
     top_k: int
+
+    @property
+    def _bounds(self):
+        return self._schedule[0]
 
 
 def route_plan(expert_ids, num_experts):
@@ -135,10 +139,16 @@ def route_plan(expert_ids, num_experts):
     if expert_ids.dtype not in (torch.int32, torch.int64) or expert_ids.numel() > 2**31 - 1:
         raise ValueError("expert_ids must contain int32 or int64 indices and fit int32 slot counts")
     ids, order = expert_ids.flatten().sort(stable=True)
-    if ids.numel() and (int(ids[0]) < 0 or int(ids[-1]) >= num_experts):
-        raise ValueError("expert_ids outside [0,num_experts)")
     keys = torch.arange(num_experts + 1, dtype=ids.dtype, device=ids.device)
-    return Routes(order.int(), torch.searchsorted(ids, keys, out_int32=True), expert_ids.size(1))
+    bounds = torch.searchsorted(ids, keys, out_int32=True).cpu()
+    if int(bounds[0]) or int(bounds[-1]) != ids.numel():
+        raise ValueError("expert_ids outside [0,num_experts)")
+    # The grouped launch copies one prefix with its expert descriptors. Empty experts add no blocks.
+    sizes = torch.tensor([16, 32, 64], dtype=torch.int64, device="cpu")[:, None]
+    schedule = bounds.new_zeros((4, num_experts + 1))
+    schedule[0] = bounds
+    schedule[1:, 1:] = ((bounds.diff() + sizes - 1) // sizes).cumsum(1)
+    return Routes(order.int(), schedule, expert_ids.size(1))
 
 
 def _project(x, gate, up, routes, op, source, a_scale, input_global, a4_mode, limit, route_weight):
@@ -152,7 +162,7 @@ def _project(x, gate, up, routes, op, source, a_scale, input_global, a4_mode, li
     if a4_mode not in ("grouped", "folded") or (a4_mode == "folded" and family != 2):
         raise ValueError("a4_mode must be grouped, or folded for E2M1")
     return _extension(x, family).project(x, [w._native for w in gate], [w._native for w in up], a_scale,
-        routes._order if routes else None, routes._bounds if routes else None, route_weight,
+        routes._order if routes else None, routes._schedule if routes else None, route_weight,
         routes.top_k if routes else 1, op, source, limit, input_global, a4_mode == "folded")
 
 

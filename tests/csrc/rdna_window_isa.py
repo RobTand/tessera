@@ -18,36 +18,39 @@ def audit(assembly, arch, family, lds_bytes):
             continue
         decoded = subprocess.check_output(["c++filt", name], text=True).strip()
         if "window_kernel<" in decoded:
-            bits, strategy, fold = re.search(r"window_kernel<(\d+), \([^)]*\)(\d+), (true|false)>", decoded).groups()
-            kind = ["single", "distinct", "shared", "sequential"][int(strategy)]
-        elif "small_kernel<" in decoded:
-            bits, fold = re.search(r"small_kernel<(\d+), (true|false)>", decoded).groups()
-            kind = "small"
+            bits, strategy, mt, fold = re.search(r"window_kernel<(\d+), \([^)]*\)(\d+), (\d+), (true|false)>", decoded).groups()
+            kind = ["single", "pair"][int(strategy)]
+        elif "reduce_kernel<" in decoded:
+            bits, kind, mt, fold = "0", "reduce", re.search(r"reduce_kernel<(\d+)>", decoded)[1], "false"
         elif "::sum_kernel(" in decoded:
-            bits, kind, fold = "0", "sum", "false"
+            bits, kind, mt, fold = "0", "sum", "0", "false"
         else:
             raise ValueError(f"unexpected kernel {decoded}")
         folded = fold == "true"
-        key = (int(bits), kind, folded)
+        key = (int(bits), kind, int(mt), folded)
         body = assembly.split(f"\n{name}:", 1)[1].split(f"\n\t.size\t{name},", 1)[0]
         ops = set(re.findall(r"^\s+(v_wmma_\w+)\s", body, re.M))
         expected = set()
-        if kind not in ("small", "sum"):
+        if kind in ("single", "pair"):
             dtype = "bf16" if family == 0 else "f16" if folded or arch == "gfx1151" else "fp8_fp8"
             expected.add("v_wmma_f32_16x16x16_" + dtype)
         lds = int(fields["group_segment_fixed_size"])
+        if expected:
+            # Add the largest dynamic table allocation permitted for this compiled panel.
+            sizes = [2 ** width * (2 if family == 0 else 1) for width in range(10, int(bits) + 1)]
+            lds += max(size * (2 if kind == "pair" and lds + 2 * size <= lds_bytes else 1) for size in sizes)
+            lds += (2 if kind == "pair" else 1) * int(mt) * 16 * 64 * 4
         spills = int(fields["vgpr_spill_count"]) + int(fields["sgpr_spill_count"])
         if (key in found or ops != expected or lds > lds_bytes or spills or
                 fields["private_segment_fixed_size"] != "0" or fields["wavefront_size"] != "32"):
             raise ValueError(f"{decoded}: instructions={ops}, LDS={lds}, spills={spills}, private={fields['private_segment_fixed_size']}")
         found.add(key)
-        print(arch, family, bits, kind, fold, lds, fields["vgpr_count"], fields["sgpr_count"], spills,
+        print(arch, family, bits, kind, mt, fold, lds, fields["vgpr_count"], fields["sgpr_count"], spills,
               ",".join(sorted(ops)) or "-", sep="\t")
-    required = {(0, "sum", False)}
-    for L in range(10, 15):
-        for fold in ([False, True] if family == 2 else [False]):
-            for kind in ("small", "single", "shared", "sequential" if family == 0 and L == 14 else "distinct"):
-                required.add((L, kind, fold))
+    required = {(0, "sum", 0, False), (0, "reduce", 1, False), (0, "reduce", 2, False)}
+    for fold in ([False, True] if family == 2 else [False]):
+        for kind, tiles in (("single", (1, 2, 4)), ("pair", (1, 2))):
+            required.update((14, kind, mt, fold) for mt in tiles)
     if found != required:
         raise ValueError(f"missing or unexpected kernels: {found ^ required}")
 
@@ -60,7 +63,7 @@ def main():
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[2]
     args.out.mkdir(exist_ok=True, parents=True)
-    print("arch\tfamily\tL\tkernel\tfolded\tLDS_B\tVGPR\tSGPR\tspills\tWMMA")
+    print("arch\tfamily\tL\tkernel\tMT\tfolded\tLDS_B\tVGPR\tSGPR\tspills\tWMMA")
     for family in range(3):
         flags = ["hipcc", f"--offload-arch={args.arch}", "-std=c++17", "-O2", "-fno-fast-math", "-ffp-contract=off",
                  f"-DTESSERA_RDNA_FAMILY={family}", "-I", str(root / "src/tessera/serving/csrc"),
