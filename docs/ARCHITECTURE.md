@@ -575,6 +575,7 @@ The kernel skips activation loads and WMMA for empty 16-row subtiles.
 It dispatches once per contiguous rate run. Each half-wave reads one 16-byte seed vector at a common address.
 The lane's shift discards seed bits outside the window.
 At R4, three 16-lane shifts build the histories for all eight columns. Within each R4 run, forward prefetches the next group's wire and activations.
+The 64-row `gfx1151` tile prefetches the first 16 activation rows and loads the other live subtiles at WMMA.
 The 16-row R4 kernel uses streaming wire loads on `gfx1201` and cached wire loads on `gfx1151`.
 
 The launcher caches HIP's resident block count for each selected kernel on the current device.

@@ -256,6 +256,13 @@ __global__ __launch_bounds__(128) void kernel(Params p, unsigned items) {
             x[m] = p.x + arow(p, pos, flat) * k + (sizeof(Activation) == 8 ? wmma_k_fp8(lane, 0) : 0);
         }
     }
+    // Each prefetched 16-byte activation costs four VGPRs per lane on gfx1151.
+    constexpr int prefetched = sizeof(Activation) == 16 && MT == 4 ? 1 : MT;
+    auto load_activation = [&](int m, int64_t col) {
+        Activation a;
+        __builtin_memcpy(&a, __builtin_assume_aligned(x[m] + col, sizeof(a)), sizeof(a));
+        return a;
+    };
     const int* prefix = p.rate_offsets + int64_t(e) * (p.groups + 1);
     const int64_t stride = int64_t(prefix[p.groups]) * 32;
     for (unsigned tile = range.first; tile < tiles; tile += range.stride) {
@@ -271,7 +278,7 @@ __global__ __launch_bounds__(128) void kernel(Params p, unsigned items) {
                 const uint32_t* first = plane + (int64_t(prefix[s]) + wave * (8 * R) / 32) * 32 + lane;
                 struct Group {
                     uint64_t bits[P];
-                    Activation a[MT];
+                    Activation a[prefetched];
                     History history[P];
                     int64_t col;
                 };
@@ -287,9 +294,9 @@ __global__ __launch_bounds__(128) void kernel(Params p, unsigned items) {
                     }
                     if constexpr (!Dump) {
                         #pragma unroll
-                        for (int m = 0; m < MT; ++m) {
+                        for (int m = 0; m < prefetched; ++m) {
                             if (m && 16 * m >= available) continue;
-                            __builtin_memcpy(&g.a[m], __builtin_assume_aligned(x[m] + g.col, sizeof(Activation)), sizeof(Activation));
+                            g.a[m] = load_activation(m, g.col);
                         }
                     }
                     return g;
@@ -311,7 +318,8 @@ __global__ __launch_bounds__(128) void kernel(Params p, unsigned items) {
                         #pragma unroll
                         for (int m = 0; m < MT; ++m) {
                             if (m && 16 * m >= available) continue;
-                            auto a = activation_operand<act_lut>(g.a[m], table + NT * size);
+                            auto bytes = m < prefetched ? g.a[m] : load_activation(m, g.col);
+                            auto a = activation_operand<act_lut>(bytes, table + NT * size);
                             #pragma unroll
                             for (int proj = 0; proj < P; ++proj)
                                 acc[proj][m] = RDNA_WMMA(a, b[proj], acc[proj][m]);
