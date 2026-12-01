@@ -129,3 +129,23 @@ def test_a_bresenham_mixed_unit_is_refused_by_name():
     down = _bundle("down", [_rates(128, 64, 20 + e) for e in range(E)], 3)[0]
     with pytest.raises(GrammarError, match="k-step"):
         rr.layer_stacks(gate, up, down, tuple(_table(b) for b in (gate, up, down)))
+
+
+def test_with_zero_row_copies_live_bytes_and_clears_only_the_sentinel():
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    cleared = []
+
+    class TraceZeros(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            result = func(*args, **(kwargs or {}))
+            if func in (torch.ops.aten.zeros.default, torch.ops.aten.zero_.default):
+                cleared.append(result.numel())
+            return result
+
+    x = torch.arange(24, dtype=torch.uint8).reshape(4, 6)[:, ::2]
+    with TraceZeros():
+        actual = rr.with_zero_row(x)
+    assert torch.equal(actual[:-1], x)
+    assert torch.equal(actual[-1], torch.zeros_like(x[0]))
+    assert cleared == [x.shape[1]]

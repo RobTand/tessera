@@ -16339,6 +16339,7 @@ ts_py_library(
         "//experiments:regdirect_stage1/fragment_synth",
         "//src/tessera:__init___cycle",
         "//src/tessera:bf16_route_cycle",
+        "//src/tessera:errors",
         "//src/tessera:regdirect_op",
         "//src/tessera:regdirect_routed",
         "//src/tessera:routed_class_dispatch",
