@@ -55,9 +55,9 @@ __device__ __forceinline__ void write_output(const Args& p, float gate, float up
 // hoisting every phase's pointers into SGPRs for the whole persistent loop.
 using KernargParams = const Params __attribute__((address_space(4)));
 __device__ __forceinline__ KernargParams* phase_args() {
-    auto* args = reinterpret_cast<KernargParams*>(__builtin_amdgcn_kernarg_segment_ptr());
-    asm volatile("" : "+s"(args));
-    return args;
+    uintptr_t address = reinterpret_cast<uintptr_t>(__builtin_amdgcn_kernarg_segment_ptr());
+    asm volatile("" : "+s"(address));
+    return reinterpret_cast<KernargParams*>(address);
 }
 
 using Quad = Vec<uint32_t, 4>;
