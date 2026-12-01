@@ -18532,6 +18532,7 @@ ts_py_library(
     deps = [
         "//src/tessera:__init___cycle",
         "//src/tessera:bf16_route_cycle",
+        "//src/tessera:serving/__init__",
         ":routed_fused_window_support",
         ":window_gemm_grouped_support",
     ],
