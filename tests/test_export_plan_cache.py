@@ -18,6 +18,8 @@ and the bound must move when the space moves.
 """
 from __future__ import annotations
 
+from functools import cache
+
 import pytest
 
 from tessera import export
@@ -54,12 +56,7 @@ def _key_space():
 
 @pytest.fixture()
 def counted_forests(monkeypatch):
-    """``build_forest`` replaced by a counter.
-
-    The memo's rule is what is under test, not the forest search: the real
-    search is ~0.1 s per rate, which over the whole rung space is tens of
-    minutes and would price this test out of the gate set.
-    """
+    """Count forest builds and share deterministic samples across plan keys."""
     calls = []
 
     def build_forest(rate, samples=None, grid=None):
@@ -67,6 +64,7 @@ def counted_forests(monkeypatch):
         return ("forest", rate, grid)
 
     monkeypatch.setattr(export, "build_forest", build_forest)
+    monkeypatch.setattr(export, "GAUSSIAN_SOURCE", cache(export.GAUSSIAN_SOURCE))
     return calls
 
 
