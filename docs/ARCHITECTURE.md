@@ -10105,6 +10105,12 @@ source through `ext.native_source_path`. The standalone RDNA quantizers
 compile `rdna_quant.cu` with `rdna_quant.cuh` and `rdna_wmma.cuh` for
 `gfx1151` or `gfx1201`. The package source digest covers all three files.
 
+The one-hot WMMA test checks the accumulator coordinates and that both operands
+use the same K coordinates. A common permutation of K preserves the dot product.
+The LDS panel maps one 32-bit word per read. Consecutive words of one row
+lie at least 16 words apart. A contiguous 64-bit or 128-bit read of that
+row needs a different layout.
+
 `tests/test_packaging.py` checks that each package-data glob matches a file
 and that the globs cover every runtime data file in the tree.
 `tools/check_wheel.py` installs the wheel into an empty directory and checks
