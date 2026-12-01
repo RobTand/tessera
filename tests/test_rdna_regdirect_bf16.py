@@ -189,6 +189,10 @@ def test_loader_and_input_boundary(rd, monkeypatch):
     assert arch == "gfx1151" and sources[:2] == ("rdna_regdirect_bf16.cu", "rdna_regdirect_bf16.cuh")
     assert "-ffp-contract=off" in flags
     monkeypatch.setattr(rd, "_extension", lambda *_: pytest.fail("loaded before validation"))
+    with pytest.raises(GrammarError, match="routing_weights"):
+        rd.route(torch.zeros(1, 1, dtype=torch.int32), torch.ones(1, 1, dtype=torch.bfloat16), 1)
+    with pytest.raises(GrammarError, match="kperm"):
+        rd.dense(x, replace(wt, wire=replace(wt.wire, kperm=wt.wire.kperm.long())))
     for limit in (-inf, 0, -1., float("nan")):
         with pytest.raises(GrammarError, match="limit"):
             rd.dense_gate_up(x, pair, limit=limit)
@@ -322,6 +326,18 @@ def test_live_routes(rd):
     check_bounds(torch, unweighted, *projection_bounds(torch, arch, dots[:1], mass[:1], groups, scales[:1]))
     rw = weights.reshape(-1, 1)
     check_bounds(torch, vals, *projection_bounds(torch, arch, dots[:1], mass[:1], groups, scales[:1], weights=rw))
+    # Capture rejects a synchronous device-to-host transfer. Prepare all inputs before capture.
+    acts = xs.cuda()
+    with torch.inference_mode(), torch.cuda.device(acts.device):
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            sorted_y = rd.routed_gate_up(acts, gates, slots, limit=2.)
+            flat_y = rd.routed_down(acts.repeat_interleave(top, dim=0), down, slots, sorted_input=False)
+            summed = rd.token_sum(flat_y, top)
+        graph.replay()
+        assert torch.equal(sorted_y, y)
+        assert torch.equal(flat_y, vals)
+        assert torch.equal(summed, rd.token_sum(vals, top))
     total = vals.cpu().reshape(m, top, n).float().sum(1).bfloat16()
     assert torch.equal(rd.token_sum(vals, top).cpu(), total)
     assert torch.equal(rd.token_sum_shared(vals, total.cuda(), top).cpu(), total + total)

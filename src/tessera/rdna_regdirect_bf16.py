@@ -1,7 +1,7 @@
 """Standalone Wave32 BF16 window projections. Pricing uses the standard library."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import inf
 from operator import index
 from typing import TYPE_CHECKING
@@ -210,14 +210,14 @@ def _weight_shape(weight):
     if w.seeds.ndim != 6 or w.rows <= 0:
         raise GrammarError("invalid fragment seed shape or row count")
     e, tiles, p, g, waves, cols = w.seeds.shape
-    if (e < 1 or p not in (1, 2) or g < 1 or (tiles, waves, cols) != ((w.rows+63)//64, 4, 16)
-            or w.words.ndim != 1 or w.kperm.shape != (e, g) or w.rate_offsets.shape != (e, g+1)
-            or w.expert_offsets.shape != (e+1,)):
-        raise GrammarError("invalid fragment plane shapes")
-    types = (torch.int32, torch.int16, torch.int32, torch.int32, torch.int64)
-    if any(t.dtype != dtype or t.device != w.words.device or not t.is_contiguous()
-           for t, dtype in zip(w.planes(), types)):
-        raise GrammarError("fragment planes need contiguous storage with matching types and devices")
+    if e < 1 or p not in (1, 2) or g < 1 or (tiles, waves, cols) != ((w.rows+63)//64, 4, 16):
+        raise GrammarError("invalid fragment seeds shape")
+    for name, shape, dtype in (("words", (w.words.numel(),), torch.int32), ("seeds", w.seeds.shape, torch.int16),
+                               ("kperm", (e, g), torch.int32), ("rate_offsets", (e, g+1), torch.int32),
+                               ("expert_offsets", (e+1,), torch.int64)):
+        t = getattr(w, name)
+        if t.shape != shape or t.dtype != dtype or t.device != w.words.device or not t.is_contiguous():
+            raise GrammarError(f"{name} requires contiguous {dtype} {tuple(shape)} on the BODY device")
     if (tab.ndim != 3 or tab.shape[0] not in (1, e) or tab.shape[1] not in (1, p)
             or tab.shape[2] != _size(w.window_bits) or tab.device != w.words.device
             or tab.dtype != torch.bfloat16 or not tab.is_contiguous()):
@@ -246,25 +246,50 @@ def dump(weight):
     return out
 
 
-def route(expert_ids, routing_weights, experts):
-    """Build stable expert order and the prefix for its 16- or 32-row blocks."""
+def _route_index(expert_ids, routing_weights, experts, *, capture):
     import torch
-    from .routed_fused import _routing_tables
+    from .routed_fused import _item_off, _routing_tables
+
+    # A sentinel bin keeps invalid indices out of the scatter operation.
+    ids = expert_ids.masked_fill((expert_ids < 0) | (expert_ids >= experts), experts)
+    index = _routing_tables(ids, routing_weights, experts + 1, ids.device, ())
+    offsets = index.offsets[:-1]
+    counts = offsets.diff()
+    valid = offsets[-1] == index.routes
+    message = "expert_ids must lie within the expert stack"
+    if capture or index.routes <= 16:
+        torch._assert_async(valid, message)
+        peak = (index.routes + experts - 1) // experts
+    else:
+        peak = int(torch.where(valid, counts.max(), -1).item())
+        if peak < 0:
+            raise GrammarError(message)
+    if index.routes > 2**31 - 64:
+        counts = counts.long()  # Leave room for the ceiling division in _item_off.
+    prefixes = {bm: _item_off(counts, bm) for bm in (16, 32, 64) if bm == 16 or peak > bm // 2}
+    return replace(index, offsets=offsets, prefixes=prefixes)
+
+
+def route(expert_ids, routing_weights, experts):
+    """Sort routes once and choose block widths for both projections."""
+    import torch
     from .rdna_quant import SUPPORTED_RDNA_ARCHS, probed_platform_token
 
     e = _count(experts, "experts")
-    if (expert_ids.ndim != 2 or not expert_ids.shape[1] or e <= 0 or expert_ids.numel() > 2**31-1
-            or expert_ids.dtype not in (torch.int64, torch.int32) or routing_weights.dtype != torch.float32
-            or routing_weights.shape != expert_ids.shape or routing_weights.device != expert_ids.device):
-        raise GrammarError("route needs integer expert_ids and FP32 weights of shape [tokens, positive top_k]")
+    if not 0 < e <= 2**31-1:
+        raise GrammarError("experts must fit a positive int32")
+    if (expert_ids.ndim != 2 or not expert_ids.shape[1] or expert_ids.numel() > 2**31-1
+            or expert_ids.dtype not in (torch.int64, torch.int32)):
+        raise GrammarError("expert_ids must be int32 or int64 [tokens, positive top_k] with at most INT32_MAX routes")
+    if (routing_weights.dtype != torch.float32 or routing_weights.shape != expert_ids.shape
+            or routing_weights.device != expert_ids.device):
+        raise GrammarError("routing_weights must be FP32 with the expert_ids shape and device")
     if not expert_ids.is_cuda or not torch.version.hip:
         raise ValueError("route needs a ROCm device")
     if probed_platform_token(expert_ids.device, torch) not in SUPPORTED_RDNA_ARCHS:
         raise ValueError("route needs gfx1151 or gfx1201")
-    if expert_ids.numel() and not torch.all((expert_ids >= 0) & (expert_ids < e)).item():
-        raise GrammarError("expert_ids must lie within the expert stack")
-    bm = 32 if expert_ids.numel() > 16*e else 16
-    return _routing_tables(expert_ids, routing_weights, e, expert_ids.device, (bm,))
+    with torch.cuda.device(expert_ids.device):
+        return _route_index(expert_ids, routing_weights, e, capture=torch.cuda.is_current_stream_capturing())
 
 
 def _project(x, weight, p, routing, mode, limit, mul_weight):
@@ -288,16 +313,18 @@ def _project(x, weight, p, routing, mode, limit, mul_weight):
     else:
         count, top = routing.routes, routing.top_k
         m = count if mode else routing.tokens
-        bm = 32 if 32 in routing.prefixes else 16
+        bm = 64 if p == 1 and 64 in routing.prefixes else 32 if 32 in routing.prefixes else 16
         routes = [routing.offsets, routing.flat_sorted, routing.superblocks(bm)]
         if mul_weight:
             routes.append(routing.rw_sorted)
-        if (top <= 0 or top > 2**31-1 or routes[0].shape != (e+1,) or routes[1].shape != (count,)
-                or routes[2].shape != (e+1,) or (mul_weight and routes[3].shape != (count,))
-                or any(t.device != x.device or not t.is_contiguous() for t in routes)
-                or any(t.dtype != torch.int32 for t in routes[:3])
-                or (mul_weight and routes[3].dtype != torch.float32)):
-            raise GrammarError("route index must match the expert stack and activation device")
+        if not 0 < top <= 2**31-1 or routing.tokens < 0:
+            raise GrammarError("route index requires positive top_k and nonnegative tokens")
+        fields = (("offsets", e+1, torch.int32), ("flat_sorted", count, torch.int32),
+                  ("superblocks", e+1, torch.int32), ("rw_sorted", count, torch.float32))
+        for tensor, (name, length, dtype) in zip(routes, fields):
+            if (tensor.shape != (length,) or tensor.dtype != dtype or tensor.device != x.device
+                    or not tensor.is_contiguous()):
+                raise GrammarError(f"{name} requires contiguous {dtype} [{length}] on the activation device")
     if count > 2**31-1 or x.dtype != torch.bfloat16 or not x.is_contiguous() or x.shape != (m, 16*g):
         raise GrammarError("activations must be contiguous BF16 [M,K] with matching rows and columns")
     ext = _extension(x)
