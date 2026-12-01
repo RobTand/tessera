@@ -1,9 +1,16 @@
 """Standalone Wave32 BF16 window projections. Pricing uses the standard library."""
+from __future__ import annotations
+
 from dataclasses import dataclass
 from math import inf
 from operator import index
+from typing import TYPE_CHECKING
 
 from .errors import GrammarError
+
+if TYPE_CHECKING:
+    import torch
+    from .rdna_fragment_wire import RDNAFragmentWire
 
 
 def _count(value, name):
@@ -65,9 +72,9 @@ def resident_bytes(rows, rates, *, projection_group, window_bits, experts=None,
 
 @dataclass(frozen=True)
 class BF16Stack:
-    wire: object
-    tables: object  # BF16 [physical experts, physical projections, 2**L]
-    scales: object  # FP32 [experts, projections, rows]
+    wire: RDNAFragmentWire
+    tables: torch.Tensor  # BF16 [physical experts, physical projections, 2**L]
+    scales: torch.Tensor  # FP32 [experts, projections, rows]
 
     def named_tensors(self):
         for name, plane in zip(("words", "seeds", "kperm", "rate_offsets", "expert_offsets"), self.wire.planes()):
@@ -83,13 +90,25 @@ def prepared_bytes(*stacks):
     return resident_storage_bytes(entry for stack in stacks for entry in stack.named_tensors())
 
 
-def _pack_tables(experts, device):
+def _pack_tables(experts, device, shared):
     import torch
 
     def key(table):
         return table.device, table.data_ptr()
 
     tables = [[u.table.view(torch.bfloat16) for u in pair] for pair in experts]
+    if shared is not None:
+        e, p, size = len(tables), len(tables[0]), tables[0][0].numel()
+        if (shared.device != device or shared.ndim != 3 or shared.shape[0] not in (1, e)
+                or shared.shape[1] not in (1, p) or shared.shape[2] != size or not shared.is_contiguous()
+                or shared.dtype != torch.bfloat16 or shared.nbytes != shared.untyped_storage().nbytes()):
+            raise GrammarError("shared tables require full contiguous BF16 storage [1 or E, 1 or P, 2**L] on the target")
+        for i, pair in enumerate(tables):
+            for j, source in enumerate(pair):
+                target = shared[i % shared.shape[0], j % shared.shape[1]]
+                if not torch.equal(target.view(torch.int16), source.to(device).view(torch.int16)):
+                    raise GrammarError("shared table words differ from the source unit")
+        return shared
     if all(all(key(t) == key(ref) for t, ref in zip(pair, tables[0])) for pair in tables):
         tables = tables[:1]
     if all(all(key(t) == key(pair[0]) for t in pair) for pair in tables):
@@ -102,8 +121,8 @@ def _pack_tables(experts, device):
     return torch.stack([t.to(device) for pair in tables for t in pair]).view(len(tables), len(tables[0]), -1)
 
 
-def repack_bf16_stack(experts, *, device=None):
-    """Pack down units or (gate, up) pairs. Shared table views retain their physical axes."""
+def repack_bf16_stack(experts, *, device=None, tables=None):
+    """Pack down units or (gate, up) pairs. Pass a prepared stack's tables to share its allocation."""
     import torch
     from .kernel_window_gemv import unpack_tile_words
     from .rdna_fragment_wire import repack_codes
@@ -142,11 +161,11 @@ def repack_bf16_stack(experts, *, device=None):
     wire = repack_codes(codes, schedules, projection_group="down" if len(pairs[0]) == 1 else "gate_up",
                         window_bits=window, start_state=starts)
     scales = torch.stack([u.scale.to(device) for pair in pairs for u in pair]).view(len(pairs), -1, n)
-    return BF16Stack(wire.to(device), _pack_tables(pairs, device), scales)
+    return BF16Stack(wire.to(device), _pack_tables(pairs, scales.device, tables), scales)
 
 
-def repack_bf16_unit(unit, *, device=None):
-    return repack_bf16_stack([unit], device=device)
+def repack_bf16_unit(unit, *, device=None, tables=None):
+    return repack_bf16_stack([unit], device=device, tables=tables)
 
 
 def _extension(x):
@@ -156,13 +175,38 @@ def _extension(x):
     return load(x, ("rdna_regdirect_bf16.cu", "rdna_regdirect_bf16.cuh"), ("-ffp-contract=off",))
 
 
+def _weight_shape(weight):
+    import torch
+
+    w, tab, scale = weight.wire, weight.tables, weight.scales
+    if w.seeds.ndim != 6 or w.rows <= 0:
+        raise GrammarError("invalid fragment seed shape or row count")
+    e, tiles, p, g, waves, cols = w.seeds.shape
+    if (e < 1 or p not in (1, 2) or g < 1 or (tiles, waves, cols) != ((w.rows+63)//64, 4, 16)
+            or w.words.ndim != 1 or w.kperm.shape != (e, g) or w.rate_offsets.shape != (e, g+1)
+            or w.expert_offsets.shape != (e+1,)):
+        raise GrammarError("invalid fragment plane shapes")
+    types = (torch.int32, torch.int16, torch.int32, torch.int32, torch.int64)
+    if any(t.dtype != dtype or t.device != w.words.device or not t.is_contiguous()
+           for t, dtype in zip(w.planes(), types)):
+        raise GrammarError("fragment planes need contiguous storage with matching types and devices")
+    if (tab.ndim != 3 or tab.shape[0] not in (1, e) or tab.shape[1] not in (1, p)
+            or tab.shape[2] != _size(w.window_bits) or tab.device != w.words.device
+            or tab.dtype != torch.bfloat16 or not tab.is_contiguous()):
+        raise GrammarError("invalid BF16 table shape, dtype or device")
+    if (scale.shape != (e, p, w.rows) or scale.device != w.words.device
+            or scale.dtype != torch.float32 or not scale.is_contiguous()):
+        raise GrammarError("scale must be contiguous FP32 [experts, projections, rows] on the BODY device")
+    return e, p, g
+
+
 def dump(weight):
     """Return unscaled BF16 table values in original [E,P,N,K] order."""
     import torch
     from .rdna_fragment_wire import decode_rdna_fragment
 
     w, tab = weight.wire, weight.tables
-    e, _, p, g = w.seeds.shape[:4]
+    e, p, g = _weight_shape(weight)
     if w.words.device.type == "cpu":
         # Replay both bytes through the same Wave32 reference decoder.
         octets = tab.view(torch.uint8).reshape(*tab.shape, 2)
@@ -203,16 +247,10 @@ def _project(x, weight, p, routing, mode, limit, mul_weight):
     if limit is None:
         raise GrammarError("swiglu_limit must be positive or +inf")
     w = weight.wire
-    e, _, actual_p, g = w.seeds.shape[:4]
+    e, actual_p, g = _weight_shape(weight)
     scales, tables = weight.scales, weight.tables
-    if (scales.shape != (e, p, w.rows) or scales.dtype != torch.float32
-            or not scales.is_contiguous() or scales.device != x.device):
-        raise GrammarError("scale must be contiguous FP32 [experts, projections, rows] on the activation device")
-    if (actual_p != p or tables.dtype != torch.bfloat16 or tables.ndim != 3
-            or tables.shape[0] not in (1, e) or tables.shape[1] not in (1, p)
-            or tables.shape[2] != _size(w.window_bits) or not tables.is_contiguous()
-            or tables.device != x.device or w.words.device != x.device):
-        raise GrammarError("invalid BF16 projection stack, table or device")
+    if p != actual_p or w.words.device != x.device:
+        raise GrammarError("activation device and projection count must match the prepared stack")
     routes = []
     bm, top = 16, 1
     if routing is None:

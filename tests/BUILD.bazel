@@ -16082,9 +16082,11 @@ ts_py_library(
     deps = [
         "//src/tessera:__init___cycle",
         "//src/tessera:bf16_route_cycle",
+        "//src/tessera:cached_unit_cycle",
         "//src/tessera:errors",
         "//src/tessera:rdna_quant",
         "//src/tessera:rdna_regdirect_bf16",
+        ":window_pack_reference",
     ],
 )
 

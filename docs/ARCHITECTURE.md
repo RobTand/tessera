@@ -585,7 +585,7 @@ It uses the W4A8 fragment wire described above, including the incoming state of 
 The table holds BF16 words and each output row has a separate FP32 scale.
 With the same symbols, `resident_bytes` charges
 `128*T*P*(sum(R[e,g]) + E*G) + 4*E*(2*G+1) + 8*(E+1) + 2*Et*Pt*2**L + 4*E*P*N` bytes.
-Use `Et=0` for a table already counted in another stack.
+Pass `tables=stack.tables` to share a prepared table allocation across stacks. Price subsequent uses with `Et=0`.
 `prepared_bytes(*stacks)` counts each backing allocation once.
 
 Each lane loads eight consecutive BF16 activations from global memory.

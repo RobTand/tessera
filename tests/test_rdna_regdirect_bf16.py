@@ -59,28 +59,15 @@ def make_unit(steps, n, window, seed, table=None):
     """Write MSB-first 512-row source chunks. Replay codes in original column order."""
     torch = pytest.importorskip("torch")
     import numpy as np
-    from tessera.kernel_window_gemv import Plan, Repacked, WindowGemvUnit
+    from tessera.kernel_window_gemv import Plan, WindowGemvUnit
+    from window_pack_reference import pack_bitstream
 
     rng = np.random.default_rng(seed)
     schedule = rates(steps)
     k = len(schedule)
     body = rng.integers(0, 256, (n, k), dtype=np.uint16) % (1 << np.array(schedule))
     start = rng.integers(1, 1 << window, k, dtype=np.int32)
-    perm = np.argsort(schedule, kind="stable")
-    words, runs, cursor = [], [], 0
-    tiles = (n + 511) // 512
-    for r in sorted(set(steps)):
-        columns = np.flatnonzero(np.array(schedule) == r)
-        data = np.zeros((tiles * 512, len(columns)), dtype=np.int32)
-        data[:n] = body[:, columns]
-        bits = (data.reshape(tiles, 512, -1).transpose(0, 2, 1)[..., None] >> np.arange(r-1, -1, -1)) & 1
-        packed = np.packbits(bits.reshape(tiles, len(columns), -1), axis=-1)
-        words.append(packed.view(">i4").astype(np.int32).reshape(tiles, -1))
-        runs.append([r, cursor, len(columns), sum(w.shape[1] for w in words[:-1])])
-        cursor += len(columns)
-    rep = Repacked(torch.from_numpy(np.concatenate(words, axis=1).ravel()), sum(w.shape[1] for w in words),
-                   tiles, n, k, 512*tiles, torch.from_numpy(perm.astype(np.int32)),
-                   torch.tensor(runs, dtype=torch.int32), schedule)
+    rep = pack_bitstream(torch.from_numpy(body), schedule)
     if table is None:
         table = torch.from_numpy(rng.integers(-8, 9, 1 << window)).bfloat16() * .25
     scale = torch.linspace(.125, 1., n) + seed / 2048
@@ -114,7 +101,9 @@ def test_window_stack_roundtrip(rd, window, shared):
     assert rd.prepared_bytes(weight) == rd.resident_bytes(n, schedules, projection_group="gate_up",
                         window_bits=window, table_experts=et, tables_per_expert=pt)
     if shared:
-        other = rd.repack_bf16_unit(experts[0][0])
+        unit = experts[0][0]
+        other = rd.repack_bf16_unit(replace(unit, table=unit.table.clone()), tables=weight.tables)
+        assert other.tables.data_ptr() == weight.tables.data_ptr()
         assert rd.prepared_bytes(weight, other) - rd.prepared_bytes(weight) == rd.resident_bytes(
             n, schedules[0], projection_group="down", window_bits=window, table_experts=0)
     assert torch.equal(weight.scales, torch.stack([torch.stack([u.scale for u in pair]) for pair in experts]))
@@ -128,6 +117,8 @@ def test_preparation_refusals(rd):
                          ("scale", torch.ones(34)[::2])]:
         with pytest.raises(GrammarError, match="window_bits|family|scale|table"):
             rd.repack_bf16_unit(replace(unit, **{field: value}))
+    with pytest.raises(GrammarError, match="table words"):
+        rd.repack_bf16_unit(unit, tables=torch.full((1, 1, 4096), 3., dtype=torch.bfloat16))
     other, _ = make_unit((1, 4), 17, 12, 2)
     with pytest.raises(GrammarError, match="rates"):
         rd.repack_bf16_stack([(unit, other)])
@@ -142,7 +133,10 @@ def test_loader_and_input_boundary(rd, monkeypatch):
     wt = rd.repack_bf16_unit(unit)
     pair = rd.repack_bf16_stack([(unit, unit)])
     x = torch.ones(1, 16, dtype=torch.bfloat16)
-    monkeypatch.delenv("TESSERA_LOAD_BUILT", raising=False)
+    monkeypatch.setenv("TESSERA_LOAD_BUILT", "1")
+    with pytest.raises(RuntimeError, match="TESSERA_LOAD_BUILT"):
+        rd.dense(x, wt)
+    monkeypatch.delenv("TESSERA_LOAD_BUILT")
     with pytest.raises(ValueError, match="ROCm"):
         rd.dense(x, wt)
     with pytest.raises(ValueError, match="ROCm"):
@@ -210,6 +204,25 @@ def test_live_routes(rd):
 
 def test_live_dense_and_split_k(rd):
     torch = live()
+    from tessera.alphabet import BF16_GRID
+    from tessera.bf16_route import prepare_bf16_unit, stream_bf16
+    from tessera.export import encode_linear_planes
+    from tessera.kernel_window_gemv import Plan, WindowGemvUnit, repack_window_body
+    from tessera.unit_artifact import parse_unit_artifact
+
+    fixture = torch.randn((32, 32), generator=torch.Generator().manual_seed(67))
+    exported, _, _ = encode_linear_planes(fixture, grid=BF16_GRID, q256=1024, window_bits=10,
+                                           name="rdna-bf16", verify=False)
+    parsed = parse_unit_artifact(exported.blob, device="cpu").unit
+    streamed = prepare_bf16_unit(parsed)
+    tile, scales = stream_bf16(streamed)
+    source = WindowGemvUnit(repack_window_body(parsed.body_bits, parsed.rates), streamed.table,
+                            scales, parsed.window_bits, Plan(), family="value")
+    prepared = rd.repack_bf16_unit(source, device="cuda")
+    assert torch.equal(rd.dump(prepared)[0, 0].cpu(), tile)
+    eye = torch.eye(32, device="cuda", dtype=torch.bfloat16)
+    assert torch.equal(rd.dense(eye, prepared).cpu(), (tile.float() * scales[:, None]).T.bfloat16())
+
     n, m = 65, 65
     steps = (8, 1, 3, 7, 2, 5, 4, 6) * 4 + (3,)
     k = 16 * len(steps)
