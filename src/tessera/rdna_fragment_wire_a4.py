@@ -165,7 +165,12 @@ def _pack_unit(u, groups, order, dest, seeds, scale):
         raw = raw.reshape(source_tiles, 8, k, -1).transpose(1, 2).reshape(source_tiles, -1)
     elif rep.word_layout != WORD_LAYOUT_LEGACY:
         raise GrammarError(f"unsupported Repacked word_layout {rep.word_layout!r}")
-    state = u.initial_state.cpu()
+    if u.initial_state is None:
+        if u.row_offset != 0:
+            raise GrammarError("initial_state is required for a nonzero row_offset")
+        state = torch.zeros(k, dtype=torch.int32)
+    else:
+        state = u.initial_state.cpu()
     if (state.shape != (k,) or state.dtype not in (torch.int16, torch.int32, torch.int64)
             or torch.any((state < 0) | (state >= 1 << u.window_bits))):
         raise GrammarError("initial_state needs one valid window state per original column")

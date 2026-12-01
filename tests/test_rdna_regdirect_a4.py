@@ -263,3 +263,21 @@ def test_gfx1201_gfx1151_signed_cancellation(rd):
             assert torch.all((result >= -(2. ** -24)) & (result <= 0))
         else:
             assert torch.equal(result, torch.zeros_like(result))
+
+
+def test_initial_state_omitted_at_origin(rd):
+    torch = pytest.importorskip("torch")
+    from tessera.decode import replay_window
+    from tessera.kernel_window_gemv import unpack_tile_words
+
+    unit, _, _ = sample((7, 1), n=70)
+    unit = replace(unit, initial_state=None)
+    wire = rd.repack_a4_unit(unit)
+    assert wire.seeds[0, 0].count_nonzero() == 0
+    body = unpack_tile_words(unit.rep)
+    pairs = torch.cat([unit.codes[replay_window(group, unit.window_bits, r)]
+                       for group, r in zip(body.split(16, dim=1), (7, 1))], dim=1)
+    expected = torch.stack((pairs >> 4, pairs & 15), dim=1).reshape(unit.rows, unit.cols)
+    assert torch.equal(rd.decode_a4_fragment(wire)[0, 0], expected)
+    with pytest.raises(GrammarError, match="initial_state.*row_offset"):
+        rd.repack_a4_unit(replace(unit, row_offset=64))
