@@ -230,3 +230,23 @@ def test_a_name_table_is_an_edge_only_of_its_dynamic_importer(tessera, tmp_path)
     assert 'src/tessera/route.py' in built.data['src/tessera/__init__.py']
     assert 'src/tessera/route.py' not in built.data['src/tessera/table.py']
     assert max(map(len, tessera.graph.strongly_connected(built.evidence.modules, built.edges))) == 1
+
+
+def test_a_module_a_launcher_runs_with_dash_m_is_its_program(tessera, tmp_path):
+    """`[sys.executable, "-m", "tessera.leaf"]` runs tessera.leaf as a program,
+    as `python tools/x.py` runs a file: the tests that reach the launcher need
+    it, and a test that launches it needs its imports."""
+    launcher = 'import subprocess\nimport sys\ndef run():\n    subprocess.run([sys.executable, "-m", "tessera.leaf"])\n'
+    sources = {
+        'src/tessera/__init__.py': '',
+        'src/tessera/leaf.py': 'from .stem import Y\n',
+        'src/tessera/stem.py': 'Y = 1\n',
+        'src/tessera/launcher.py': launcher,
+        'tests/test_launch.py': launcher,
+    }
+    for path, text in {**sources, 'pyproject.toml': '[project]\nname = "x"\n'}.items():
+        (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / path).write_text(text)
+    built = tessera.graph.Graph(tessera.evidence.Evidence(tmp_path, sorted(sources) + ['pyproject.toml']))
+    assert 'src/tessera/leaf.py' in built.evidence.programs('src/tessera/launcher.py')
+    assert 'src/tessera/stem.py' in built.reach('tests/test_launch.py')
