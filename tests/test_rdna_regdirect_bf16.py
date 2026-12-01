@@ -265,6 +265,9 @@ def test_live_routes(rd):
     y = rd.routed_gate_up(xs.cuda(), gates, slots, limit=2.)
     check_bounds(torch, y, *projection_bounds(torch, arch, dots[:, order], mass[:, order], groups, scales[:, order], limit=2.))
     vals = rd.routed_down(xs[order//top].cuda(), down, slots)
+    unweighted = rd.routed_down(xs.repeat_interleave(top, dim=0).cuda(), down, slots,
+                                sorted_input=False, mul_weight=False)
+    check_bounds(torch, unweighted, *projection_bounds(torch, arch, dots[:1], mass[:1], groups, scales[:1]))
     rw = weights.reshape(-1, 1)
     check_bounds(torch, vals, *projection_bounds(torch, arch, dots[:1], mass[:1], groups, scales[:1], weights=rw))
     total = vals.cpu().reshape(m, top, n).float().sum(1).bfloat16()

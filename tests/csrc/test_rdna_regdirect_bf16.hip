@@ -221,6 +221,14 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
             results.push_back(out.read());
         }
     }
+    std::vector<uint16_t> unweighted;
+    if (a.route_weight) {
+        a.route_weight = nullptr;
+        check(hipMemcpy(out.ptr, expected.data(), expected.size() * sizeof(uint16_t), hipMemcpyHostToDevice));
+        check(launch(a, P, NT, false, nullptr, shape));
+        unweighted = out.read();
+        equal<uint16_t>("unweighted canaries", {unweighted.front(), unweighted.back()}, {0xdead, 0xdead});
+    }
     std::vector<float> exps;
     if (P == 2) {
         Buffer<float> device_exp(std::vector<float>(65536, 0));
@@ -244,6 +252,7 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
                 lo[p] = (dot - error) * scale;
                 hi[p] = (dot + error) * scale;
             }
+            int slot = 1 + (P == 2 ? pos : flat) * N + n;
             float low = lo[0], high = hi[0];
             if (P == 2) {
                 auto value = [&](float gate, float exp_gate, float up) {
@@ -260,10 +269,10 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
                     }
                 }
             } else if (E > 1) {
+                check_bf16("unweighted down", slot, unweighted[slot], low, high);
                 low *= weights[pos];
                 high *= weights[pos];
             }
-            int slot = 1 + (P == 2 ? pos : flat) * N + n;
             for (const auto& result : results) check_bf16("projection", slot, result[slot], low, high);
         }
     }
