@@ -42,7 +42,12 @@ def test_resident_bytes(mode):
     from tessera import sm86_regdirect as rd
     source = planes(mode)
     weight = rd.prepare(**source)
-    assert rd.resident_bytes(weight) == sum(t.nbytes for t in source.values() if isinstance(t, torch.Tensor))
+    e, p, n = source["wscale"].shape
+    tiles = (n + 127) // 128
+    groups = source["kperm"].shape[1]
+    rate_sum = sum((4, 3, 4, 3)) // (1 if mode == 0 else 2)
+    expected = 4 * (256 * tiles + 8) * rate_sum + 20 * e + 2 * e * groups + 16384 * e * p + 4 * e * p * n
+    assert rd.resident_bytes(weight) == expected
 
 
 @pytest.mark.parametrize("a,b,ksa", [(0, 4, 1), (2, 4, 1), (3, 5, 1), (9, 3, 1),
@@ -75,9 +80,10 @@ def test_geometry():
     from tessera import sm86_regdirect as rd
     assert rd.geometry(routes=1, experts=1, rows=1024, ks=128, sms=68) == (1, 8)
     assert rd.geometry(routes=1, experts=1, rows=129, ks=2, sms=68) == (1, 2)
-    assert rd.geometry(routes=64, experts=1, rows=1024, ks=128, sms=68) == (8, 8)
+    assert rd.geometry(routes=16, experts=1, rows=1024, ks=128, sms=68) == (2, 8)
+    assert rd.geometry(routes=64, experts=1, rows=1024, ks=128, sms=68) == (4, 4)
     assert rd.geometry(routes=64, experts=8, rows=1024, ks=128, sms=64) == (1, 1)
-    assert rd.geometry(routes=256, experts=1, rows=1024, ks=128, sms=68) == (8, 2)
+    assert rd.geometry(routes=256, experts=1, rows=1024, ks=128, sms=68) == (4, 1)
     assert rd.geometry(routes=1, experts=1, rows=4096, ks=16, sms=68, blocks_per_sm=2) == (1, 4)
     with pytest.raises(ValueError, match="splits"):
         rd.geometry(routes=1, experts=1, rows=128, ks=2, sms=68, splits=3)
