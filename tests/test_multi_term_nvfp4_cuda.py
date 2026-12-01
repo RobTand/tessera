@@ -79,3 +79,42 @@ def test_subnormal_epilogue_scale():
     # Use an independently known exact power-of-two product above the minimum BF16 subnormal.
     expected = torch.tensor([[64 * 2688 * 2.0**-150]], dtype=torch.bfloat16)
     assert torch.equal(actual, expected)
+
+
+def test_aligned_fragment_loads_and_offset_views():
+    import re
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    from torch.utils.cpp_extension import CUDA_HOME
+    from tessera.multi_term_nvfp4 import _extension
+
+    rng = torch.Generator().manual_seed(8)
+    def offset(tensor, shift):
+        data = torch.empty(tensor.numel()+shift, dtype=tensor.dtype, device="cuda")
+        return data[shift:].view(tensor.shape).copy_(tensor)
+
+    for k in (960, 1024, 1088, 4032, 4096, 4160):
+        x = torch.randn(8, k, generator=rng).bfloat16()
+        w = torch.randn(8*13, k, generator=rng).bfloat16()
+        wq, ws, wa = quantize_nvfp4_multi_term(w, 1)
+        weight = wq.view(8, 13, -1), ws.view(8, 13, -1), wa.view(8, 13).reciprocal()
+        for t in range(1, 5):
+            cpu = quantize_nvfp4_multi_term(x, t)
+            expected = nvfp4_multi_term_oracle(cpu, weight).bfloat16()
+            for shift in (0, 1):
+                packed = quantize_nvfp4_multi_term_cuda(offset(x, shift), t)
+                assert all(torch.equal(a.cpu(), b) for a, b in zip(packed, cpu))
+                planes = tuple(offset(p, shift) for p in packed)
+                actual = nvfp4_multi_term_gemm(planes, tuple(offset(p, shift) for p in weight))
+                assert torch.equal(actual.cpu(), expected)
+
+    dump = shutil.which("cuobjdump") or str(Path(CUDA_HOME) / "bin/cuobjdump")
+    sass = subprocess.check_output([dump, "-sass", _extension().__file__], text=True)
+    kernels = [s for s in sass.split("Function : ")[1:]
+               if "projectionI" in s.splitlines()[0] and "Lb0E" not in s.splitlines()[0]]
+    assert kernels
+    for kernel in kernels:
+        assert "OMMA.SF.16864" in kernel
+        assert not re.search(r"\bLDG\.E\.U8\b", kernel), "aligned GEMM compiled byte loads for packed words"
