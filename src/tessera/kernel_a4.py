@@ -589,7 +589,7 @@ if _TL is not None:
         POINTS: _TL.constexpr = 1 << (RATE - 1)
         steps = rows // 2
         pairs = steps // 2
-        e = _TL.program_id(0)
+        e = _TL.program_id(0).to(_TL.int64)
         pid_m = _TL.program_id(1)
         pid_n = _TL.program_id(2)
         start = _TL.load(expert_start_ptr + e)
