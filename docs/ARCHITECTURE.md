@@ -217,7 +217,7 @@ Documentation-only gate changes run the fast standalone, packaging and provenanc
 
 The workflow executes the tested Python event-identity decision before planning and uses its output for both final check names. Torch lanes require a CPU torch installation and zero uncollected modules at both runner and aggregate boundaries.
 
-The Bazel build described in `docs/bazel.md` derives one target per test file and CPU lane from dependency evidence (#1589). It shares the hosted pins and collection policy, including file inputs validated by the flaky-node table. Repository-wide Git checks use the uncached amd64 runner lane; hermetic actions use the amd64 pool or BuildBuddy hosted arm64 executors. The hosted gate remains active until the separate cutover.
+The Bazel build described in `docs/bazel.md` derives one target per test file and CPU lane from dependency evidence (#1589). It shares the hosted pins and collection policy, including file inputs validated by the flaky-node table. Repository-wide Git checks use the uncached amd64 runner lane; hermetic actions use the amd64 pool or BuildBuddy hosted arm64 executors.
 
 Final gate summaries report each CPU lane’s pass, failure, skip and uncollected counts, verbatim skip reasons, device details and zero CUDA allocation. CPU passes do not cover CUDA.
 
@@ -10367,7 +10367,7 @@ fallback one. A census (`tools/tessera_route_census.py`) that reads
 `gate` on authenticated Mergify batch drafts. Both run the tests bazel-diff
 selects on BuildBuddy, through Bazel (#1589): one target per test file and
 hosted lane, bytes-only and torch CPU, on amd64 per pull request and on amd64
-and arm64 after every merge. A hosted boundary job keeps the no-torch proofs
+and arm64 in the post-merge record. A hosted boundary job keeps the no-torch proofs
 and the budget and quarantine policies. Neither covers CUDA-gated tests.
 Bazel and hosted xdist group tests by the module fixtures they request during collection and by their `xdist_group` marks. Fixture groups are local to each file. One mark name joins its tests across files. Independent groups can run on separate shards or workers. Tests without module fixtures or group marks remain independent.
 Both runners disable pytest plugin autoload. Bazel loads the collector and timeout plugins. The hosted runner also loads xdist.
