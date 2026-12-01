@@ -79,26 +79,6 @@ def traced(trace, root):
                 found.add(line[len(str(root)) + 1:])
     return sorted(found)
 
-SHARD_PLUGIN = '''
-import os
-import zlib
-
-def _group(item):
-    fixtures = item._fixtureinfo.name2fixturedefs.values()
-    if any(definition.scope == 'module' for definitions in fixtures for definition in definitions):
-        return item.path.name
-    return item.nodeid
-
-def pytest_collection_modifyitems(config, items):
-    index, total = int(os.environ['TS_SHARD_INDEX']), int(os.environ['TS_TOTAL_SHARDS'])
-    groups = sorted({_group(item) for item in items})
-    mine = {group for position, group in enumerate(groups) if position % total == index}
-    keep = [item for item in items if _group(item) in mine]
-    config.hook.pytest_deselected(items=[item for item in items if _group(item) not in mine])
-    items[:] = keep
-'''
-
-
 def outcomes(junit):
     """Node ID to passed, skipped or failed, from an xunit1 report."""
     found = {}
@@ -148,11 +128,7 @@ def main():
     plugins = ['-p', 'gate_collect']
     if os.environ.get('TEST_TOTAL_SHARDS'):
         Path(os.environ['TEST_SHARD_STATUS_FILE']).touch()
-        (private / 'bazel_shard.py').write_text(SHARD_PLUGIN)
-        environment['PYTHONPATH'] = str(private) + os.pathsep + environment['PYTHONPATH']
-        environment['TS_SHARD_INDEX'] = os.environ['TEST_SHARD_INDEX']
-        environment['TS_TOTAL_SHARDS'] = os.environ['TEST_TOTAL_SHARDS']
-        plugins += ['-p', 'bazel_shard']
+        plugins += ['--gate-shard', os.environ['TEST_SHARD_INDEX'], os.environ['TEST_TOTAL_SHARDS']]
     # The repository root, as gate_run passes it: gate_collect keeps only the
     # assigned file, and tests/conftest.py's collect_ignore applies, which a
     # file named on the command line would bypass.

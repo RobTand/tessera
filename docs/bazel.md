@@ -13,6 +13,9 @@ The hosted gate's own files stay the sources of truth:
 - `tools/ci/gate_budget.json` sets per-test budgets.
 - `tools/ci/gate_durations.json` gives per-file times; a file over 40 s is split into Bazel test shards.
 
+Bazel assigns the consumers of each module fixture to one shard. Tests that use two module fixtures connect their consumers into one group.
+Bazel assigns fixture groups to shards in turn before it assigns individual tests.
+
 ## Running tests
 
 Run Bazel through the approved shared `bbrun.py` client. It keeps credentials in request headers and routes amd64 actions to `selfhosted-amd64` and arm64 actions to BuildBuddy hosted executors, with no fallback. Use a pushed commit on an approved scratch ref that triggers no workflow; delete the ref after the run is terminal.

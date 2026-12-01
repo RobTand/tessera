@@ -1,6 +1,7 @@
 """Collect an exact gate assignment with one traversal of each directory."""
 from __future__ import annotations
 
+from collections import defaultdict
 from fnmatch import fnmatch
 from copy import copy
 import json
@@ -9,9 +10,77 @@ from pathlib import Path, PurePosixPath
 
 import pytest
 from _pytest.runner import runtestprotocol
+from _pytest.scope import Scope
 
 from gate_flaky import read_table
 from gate_junit import test_name
+
+
+def pytest_addoption(parser):
+    parser.addoption('--gate-shard', nargs=2, type=int, metavar=('INDEX', 'COUNT'))
+
+
+def _module_fixtures(item):
+    """Follow static requests, including an override that requests its parent."""
+    info = item._fixtureinfo
+    scopes = getattr(getattr(item, 'callspec', None), '_arg2scope', {})
+
+    def visit(name, parents):
+        definitions = info.name2fixturedefs.get(name, ())
+        depth = parents.count(name)
+        if depth < len(definitions):
+            definition = definitions[-1 - depth]
+            if scopes.get(name, definition._scope) == Scope.Module:
+                yield name
+            for dependency in definition.argnames:
+                yield from visit(dependency, (*parents, name))
+
+    return {name for root in info.initialnames for name in visit(root, ())}
+
+
+def _fixture_components(items):
+    """Yield connected fixture consumers first, then individual tests."""
+    users = defaultdict(list)
+    fixtures = {}
+    for item in items:
+        fixtures[item] = [(item.path, name) for name in _module_fixtures(item)]
+        for fixture in fixtures[item]:
+            users[fixture].append(item)
+    for fixture in sorted(users):
+        if fixture in users:
+            group = []
+            pending = [fixture]
+            while pending:
+                for item in users.pop(pending.pop(), ()):
+                    if item in fixtures:
+                        pending.extend(fixtures.pop(item))
+                        group.append(item)
+            yield True, group
+    for item in sorted(fixtures, key=lambda item: item.nodeid):
+        yield False, [item]
+
+
+def _schedule(config, items):
+    shard = config.getoption('--gate-shard')
+    if shard:
+        index, count = shard
+        if not 0 <= index < count:
+            raise pytest.UsageError('--gate-shard needs 0 <= INDEX < COUNT')
+        removed = {item for i, (_, group) in enumerate(_fixture_components(items))
+                   if i % count != index for item in group}
+        config.hook.pytest_deselected(items=[item for item in items if item in removed])
+        items[:] = [item for item in items if item not in removed]
+    elif getattr(config.option, 'loadgroup', False):
+        for i, (shared, group) in enumerate(_fixture_components(items)):
+            if not shared:
+                break
+            # xdist joins every mark on an item. Give all consumers the same set.
+            names = {str(mark.args[0] if mark.args else mark.kwargs.get('name', 'default'))
+                     for item in group for mark in item.iter_markers('xdist_group')}
+            names.add(f'tessera_fixture_{i}')
+            for item in group:
+                for name in sorted(names):
+                    item.add_marker(pytest.mark.xdist_group(name=name))
 
 
 class GateCollection:
@@ -75,11 +144,7 @@ class GateCollection:
         for item in items:
             if item.nodeid in timeouts:
                 item.add_marker(pytest.mark.timeout(timeouts[item.nodeid]), append=False)
-            fixtures = item._fixtureinfo.name2fixturedefs.values()
-            if any(definition.scope == 'module'
-                   for definitions in fixtures for definition in definitions):
-                group = 'module_' + item.path.relative_to(self.root).as_posix().replace('/', '.')
-                item.add_marker(pytest.mark.xdist_group(name=group))
+        _schedule(config, items)
         yield
 
     @pytest.hookimpl(tryfirst=True)
