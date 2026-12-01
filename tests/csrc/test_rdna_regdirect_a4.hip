@@ -303,11 +303,11 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
                 }
                 if (!signed_reference.empty()) {
                     float reference = signed_reference[(pos*P+p)*N+n];
-                    // Each K=16 instruction aligns at most 16 products and one
-                    // accumulator. One FP32 ulp at their absolute-sum exponent
-                    // bounds each lost low part. Same-sign fixture sums are exact.
+                    // Each of G instructions aligns 16 products and its accumulator,
+                    // then rounds its output. One FP32 ulp at the absolute-sum
+                    // exponent bounds each loss. Same-sign fixture sums are exact.
                     float norm = positive + negative;
-                    float bound = positive && negative ? (K+G)*std::ldexp(1.f, std::ilogb(norm)-23) : 0.f;
+                    float bound = positive && negative ? (K+2*G)*std::ldexp(1.f, std::ilogb(norm)-23) : 0.f;
                     if (!(std::abs(reference-v[p]) <= bound)) {
                         std::fprintf(stderr, "reference dot %g, scalar %g, bound %g\n", reference, v[p], bound);
                         std::exit(1);

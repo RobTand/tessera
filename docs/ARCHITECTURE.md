@@ -580,7 +580,8 @@ The coordinator schedules the `gfx1201` device comparisons and the `gfx1151 --co
 
 ## Standalone RDNA register-direct W4A4
 
-`tessera.rdna_regdirect_a4` prepares `TESSERA_E2M1_K2` from one
+The entry points in `tessera.rdna_regdirect_a4` run standalone. The serving
+plugin has no registration for them. The module prepares `TESSERA_E2M1_K2` from one
 `WindowLutUnit` or an expert-by-projection stack. Each original K=16 group
 has one rate in 1..8. Both projections of a gate/up expert use the same
 schedule. A stable sort moves complete groups. All 16 columns retain their
@@ -621,12 +622,13 @@ The first term covers words, seeds and packed scale indices. The last term
 covers each projection's 16 scale bytes and FP32 global. Pass `tables=` to
 reuse checkpoint-wide table storage and Et=0 to price subsequent stacks.
 `prepared_bytes(*stacks)` counts physical backing allocations across stacks.
-`dump` returns E2M1 nibbles in original column order. The ISA checker and
-standalone HIP driver are in `tests/csrc/check_rdna_regdirect_a4.py` and
-`tests/csrc/test_rdna_regdirect_a4.hip`. RDNA3.5 WMMA can leave a signed
+`dump` returns E2M1 nibbles in original column order. The coordinator schedules
+live runs on both devices with `tests/csrc/check_rdna_regdirect_a4.py`. It audits
+the ISA and runs `tests/csrc/test_rdna_regdirect_a4.hip`. RDNA3.5 WMMA can leave a signed
 residual when products cancel. Its standalone test checks signed dots against
 a separate WMMA kernel that reads materialized FP16 operands. Both targets
-compare decoded nibbles and nonnegative test outputs exactly.
+compare decoded nibbles and nonnegative test outputs exactly. Split-K parity
+uses nonnegative inputs on `gfx1151` and includes signed inputs on `gfx1201`.
 
 ## Register-direct fragment wire (stage 1; not a serving path)
 
