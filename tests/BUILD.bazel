@@ -12730,6 +12730,7 @@ ts_py_library(
         "test_multi_term_nvfp4.py",
     ],
     deps = [
+        "//experiments:fp4_reeval/eval_nvfp4_kl",
         "//src/tessera:__init___cycle",
         "//src/tessera:multi_term_nvfp4",
     ],
