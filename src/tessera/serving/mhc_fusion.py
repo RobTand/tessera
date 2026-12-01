@@ -66,6 +66,7 @@ def build_flags(token: str) -> tuple[str, ...]:
 
     if not token.startswith("sm_") or int(token[3:]) < 80:
         raise ValueError(f"mHC TF32 MMA and cp.async require sm_80 or later, got {token}")
+    # Keep the original GB10 flags so its build ID and cache key stay identical.
     return ("-O3", "-std=c++17", "--threads", "1",
             *offload_flags(token, joined=True, arch_specific=token == "sm_121"))
 
@@ -137,10 +138,10 @@ class MhcFusedLibrary:
 
         from .backend import probed_platform_token
 
-        self.flags = build_flags(probed_platform_token(None, torch))
         nvcc = ext._nvcc_for_build()
         if not nvcc or not ext.toolchain_report(torch)["complete"]:
             raise RuntimeError("mHC fusion build requires the complete resolved CUDA/ninja toolchain")
+        self.flags = build_flags(probed_platform_token(None, torch))
         self.nvcc_version = subprocess.check_output([nvcc, "--version"], text=True)
         source = source_path()
         self.source_sha256 = hashlib.sha256(source.read_bytes()).hexdigest()
