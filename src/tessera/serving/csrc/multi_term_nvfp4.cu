@@ -24,16 +24,15 @@ __global__ void quantize_row(const __nv_bfloat16 *x, uint8_t *q, uint8_t *sf,
     extern __shared__ float residual[];
     __shared__ float maxima[THREADS/32];
     const int lane = threadIdx.x, row = blockIdx.x;
+    float peak = 0;
     for (int i = lane; i < k; i += THREADS) {
         const float v = __bfloat162float(x[int64_t(row)*k + i]);
         CUDA_KERNEL_ASSERT(isfinite(v) && "x must be finite");
         residual[i] = v;
+        peak = fmaxf(peak, fabsf(v));
     }
     __syncthreads();
     for (int term = 0; term < terms; ++term) {
-        float peak = 0;
-        for (int i = lane; i < k; i += THREADS)
-            peak = fmaxf(peak, fabsf(residual[i]));
         peak = max_lanes<32>(peak);
         if (lane % 32 == 0) maxima[lane/32] = peak;
         __syncthreads();
@@ -44,6 +43,7 @@ __global__ void quantize_row(const __nv_bfloat16 *x, uint8_t *q, uint8_t *sf,
         }
         __syncthreads();
         float a = maxima[0];
+        peak = 0;
         const int64_t index = int64_t(term)*rows + row;
         if (lane == 0) globals[index] = a;
         for (int i = 2*lane; i < k; i += 2*THREADS) {
@@ -65,6 +65,7 @@ __global__ void quantize_row(const __nv_bfloat16 *x, uint8_t *q, uint8_t *sf,
                 };
                 residual[i] = lo - decode(a0);
                 residual[i+1] = hi - decode(a1);
+                peak = fmaxf(peak, fmaxf(fabsf(residual[i]), fabsf(residual[i+1])));
             }
         }
         __syncthreads();
