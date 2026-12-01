@@ -1131,3 +1131,23 @@ def test_span2_memory_fits_the_select_pad(grouped):
         else:
             with pytest.raises(GrammarError, match="memory.*8"):
                 reader._check("geometry")
+
+
+def test_grouped_route_extent_matches_dispatch(monkeypatch):
+    from tessera import kernel_a4 as a4
+
+    unit = _small_a4_unit()
+    stack = A4UnitStack.stack([unit])
+    monkeypatch.setattr(a4, "require_native_fp4_mma", lambda *args: None)
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda tensor: True))
+    # Stop at launch. A mismatched dispatch must fail before this point.
+    class Launch:
+        def __getitem__(self, grid):
+            pytest.fail("accepted two output rows for one dispatch entry")
+
+    monkeypatch.setattr(a4, "_a4_span2_grouped_kernel", Launch(), raising=False)
+    with pytest.raises(GrammarError, match="route axis"):
+        a4_span2_grouped_gemm(
+            torch.zeros((1, 8), dtype=torch.uint8), torch.ones((1, 1), dtype=torch.uint8),
+            stack, torch.ones(1), expert_offsets=torch.tensor([0, 1]),
+            token_ids=torch.tensor([0]), num_routes=2, block_n=32, block_k=16)
