@@ -27,7 +27,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import platform
 import shutil
 import subprocess
@@ -45,7 +44,7 @@ from tessera import serving_parts as parts
 from tessera import source_profiles
 
 from export_serving_support import (
-    EXPERTS, HIDDEN, LAYER, MOE_INTER, PART_ARGV, ROOT, STACK,
+    EXPERTS, HIDDEN, PART_ARGV, ROOT, STACK,
     _checkpoint, _config, _declare_fixture_geometry, _fixture_install,
     _fixture_output_sizes, _git, _selected_export_argv, _selected_export_env, _write,
 )
@@ -215,41 +214,40 @@ def _fixture_ancestor(root):
 # --------------------------------------------------------------------------
 
 
-def _run_selected_exporter(tmp_path, site, repo, out_name="out"):
+def _run_selected_exporter(tmp_path, site, repo):
     """Run the real exporter under the fixture install.
 
     The driver declares the fixture ancestry and miniature output partitions.
     All identity checks, origin checks and receipt sealing use production code.
     """
-    src = _write(tmp_path, _checkpoint(1), _config(1))
+    src = _write(tmp_path, {n: w[:HIDDEN, :HIDDEN] for n, w in _checkpoint(1).items()}, _config(1, inter=HIDDEN))
     plan_path = tmp_path / "plan.json"
-    plan_path.write_text(json.dumps({STACK: {"grid": "E4M3", "q256": 896}}))
-    out = tmp_path / out_name
+    plan_path.write_text(json.dumps({STACK: {"grid": "E4M3", "q256": 768}}))
+    out = tmp_path / "out"
     base = _fixture_ancestor(repo)
     driver = tmp_path / "driver.py"
-    sizes = _fixture_output_sizes()
+    sizes = _fixture_output_sizes(mlp_inter=HIDDEN, shared_inter=HIDDEN)
     driver.write_text(
-        "import sys\n"
         "from tessera import export_serving as export\n"
         "real = export.authenticate_producer_python\n"
-        f"export.authenticate_producer_python = "
+        "export.authenticate_producer_python = "
         f"lambda *a, **k: real(*a, descends_from={base!r}, **k)\n"
         # The fixture is a miniature; state its own partition lists here,
         # inside the subprocess, beside the ancestry binding above.
         "import copy\n"
         "from tessera.serving.contract import construction_entry as live_entry\n"
-        f"small = copy.deepcopy(live_entry(['Glm5NextForConditionalGeneration']))\n"
+        "small = copy.deepcopy(live_entry(['Glm5NextForConditionalGeneration']))\n"
         f"small['output_sizes'].update({sizes!r})\n"
         "export.construction_entry = lambda architectures, contract=None: small\n"
         "export.main()\n")
     done = subprocess.run(
-        [sys.executable, str(driver), *_selected_export_argv(src, out, plan_path)],
+        [sys.executable, str(driver), *_selected_export_argv(src, out, plan_path, q256=256)],
         cwd=str(tmp_path), env=_selected_export_env(site, repo),
         capture_output=True, text=True, timeout=900)
     return done, out
 
 
-def test_a_selected_producer_seals_its_receipt_and_commit(tmp_path, monkeypatch):
+def test_a_selected_producer_seals_its_receipt_and_commit(tmp_path):
     """The one full-authentication path in this suite, end to end.
 
     The subprocess runs under the fixture install (its tessera is an
@@ -261,7 +259,6 @@ def test_a_selected_producer_seals_its_receipt_and_commit(tmp_path, monkeypatch)
     """
     repo, _base = _source_reference(tmp_path)
     site = _fixture_install(tmp_path / "site")
-    monkeypatch.chdir(tmp_path)
     done, out = _run_selected_exporter(tmp_path, site, repo)
     assert done.returncode == 0, done.stderr[-4000:]
     manifest = _part_manifest(out)
@@ -292,27 +289,25 @@ def test_a_selected_producer_seals_its_receipt_and_commit(tmp_path, monkeypatch)
     # in the environment, and the stamp names the fixture's own HEAD.
 
 
-def test_an_installed_payload_that_drifts_from_the_source_refuses(tmp_path, monkeypatch):
+def test_an_installed_payload_that_drifts_from_the_source_refuses(tmp_path):
     """Installed-vs-source equality is checked on the bytes: a transient
     mismatch (an install one edit behind its checkout) refuses by name."""
     repo, _base = _source_reference(tmp_path)
     site = _fixture_install(tmp_path / "site")
     drifted = site / "tessera" / "exact.py"
     drifted.write_text(drifted.read_text() + "\n# one edit behind\n")
-    monkeypatch.chdir(tmp_path)
     done, out = _run_selected_exporter(tmp_path, site, repo)
     assert done.returncode != 0
     assert "TESSERA_PRODUCER_SOURCE" in done.stderr
     assert not out.exists() or not (out / "tessera_serving_manifest.json").exists()
 
 
-def test_an_installed_payload_with_an_extra_file_refuses_by_roster(tmp_path, monkeypatch):
+def test_an_installed_payload_with_an_extra_file_refuses_by_roster(tmp_path):
     """The roster is compared before any byte: a file the source never shipped
     refuses by name, with the file in the message."""
     repo, _base = _source_reference(tmp_path)
     site = _fixture_install(tmp_path / "site")
     (site / "tessera" / "unshipped_module.py").write_text("# not in the source\n")
-    monkeypatch.chdir(tmp_path)
     done, out = _run_selected_exporter(tmp_path, site, repo)
     assert done.returncode != 0
     assert "TESSERA_PRODUCER_PYTHON" in done.stderr
