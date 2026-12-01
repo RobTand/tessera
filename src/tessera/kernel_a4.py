@@ -484,7 +484,7 @@ if _TL is not None:
     def _decode_pair_states(select_ptr, label_ptr, point_ptr, code_ptr, label_lut_ptr,
                             k, p, pairs, steps,
                             MEMORY: _TL.constexpr, PAD: _TL.constexpr,
-                            RATE: _TL.constexpr, POINTS: _TL.constexpr):
+                            RATE: _TL.constexpr, POINTS: _TL.constexpr, live=True):
         """Every intermediate of one (column, row-pair) span-2 decode.
 
         ``k`` is the column (broadcast against ``p``, the pair index).  The
@@ -505,40 +505,43 @@ if _TL is not None:
         # pad in and build_span2_luts reads a window in (newest bit on top).
         q = k * (pairs + PAD) + PAD - MEMORY + p
         byte = q // 8
-        b0 = _TL.load(select_ptr + byte).to(_TL.int32)
+        shift = (q % 8).to(_TL.int32)
+        b0 = _TL.load(select_ptr + byte, mask=live, other=0).to(_TL.int32)
         b1 = _TL.load(select_ptr + byte + 1,
-                      mask=(q % 8) + MEMORY + 1 > 8, other=0).to(_TL.int32)
-        window = (((b0 << 8) | b1) >> (15 - MEMORY - (q % 8))) & ((1 << (MEMORY + 1)) - 1)
-        ell = _TL.load(label_lut_ptr + window).to(_TL.int32)
-        lab_byte = _TL.load(label_ptr + (k * (pairs * 2) + p * 2) // 8).to(_TL.int32)
-        stored = (lab_byte >> (6 - (p * 2) % 8)) & 3
+                      mask=live & (shift + MEMORY + 1 > 8), other=0).to(_TL.int32)
+        window = (((b0 << 8) | b1) >> (15 - MEMORY - shift)) & ((1 << (MEMORY + 1)) - 1)
+        ell = _TL.load(label_lut_ptr + window, mask=live, other=0).to(_TL.int32)
+        lab_bit = (k * pairs + p) * 2
+        lab_byte = _TL.load(label_ptr + lab_bit // 8, mask=live, other=0).to(_TL.int32)
+        stored = (lab_byte >> (6 - (lab_bit % 8).to(_TL.int32))) & 3
         lab0 = (ell - stored) & 3
         if RATE > 1:
             field = RATE - 1
-            t = k * (steps * field) + p * (2 * field)
-            p0 = _TL.load(point_ptr + t // 8).to(_TL.int32)
+            t = (k * steps + 2 * p) * field
+            shift = (t % 8).to(_TL.int32)
+            p0 = _TL.load(point_ptr + t // 8, mask=live, other=0).to(_TL.int32)
             p1 = _TL.load(point_ptr + t // 8 + 1,
-                          mask=(t % 8) + 2 * field > 8, other=0).to(_TL.int32)
+                          mask=live & (shift + 2 * field > 8), other=0).to(_TL.int32)
             u = (p0 << 8) | p1
-            pt0 = (u >> (16 - field - (t % 8))) & (POINTS - 1)
-            pt1 = (u >> (16 - 2 * field - (t % 8))) & (POINTS - 1)
+            pt0 = (u >> (16 - field - shift)) & (POINTS - 1)
+            pt1 = (u >> (16 - 2 * field - shift)) & (POINTS - 1)
         else:
             pt0 = 0
             pt1 = 0
         lab1 = stored
-        code0 = _TL.load(code_ptr + lab0 * POINTS + pt0)
-        code1 = _TL.load(code_ptr + lab1 * POINTS + pt1)
+        code0 = _TL.load(code_ptr + lab0 * POINTS + pt0, mask=live, other=0)
+        code1 = _TL.load(code_ptr + lab1 * POINTS + pt1, mask=live, other=0)
         return window, ell, stored, lab0, lab1, pt0, pt1, code0, code1
 
     @_TRITON.jit
     def _decode_pair_column(select_ptr, label_ptr, point_ptr, code_ptr, label_lut_ptr,
                             k, p, pairs, steps,
                             MEMORY: _TL.constexpr, PAD: _TL.constexpr,
-                            RATE: _TL.constexpr, POINTS: _TL.constexpr):
+                            RATE: _TL.constexpr, POINTS: _TL.constexpr, live=True):
         """``([.., P] uint8, [.., P] uint8)``: a column pair's two code bytes."""
         _w, _e, _s, _l0, _l1, _p0, _p1, code0, code1 = _decode_pair_states(
             select_ptr, label_ptr, point_ptr, code_ptr, label_lut_ptr, k, p, pairs,
-            steps, MEMORY=MEMORY, PAD=PAD, RATE=RATE, POINTS=POINTS)
+            steps, MEMORY=MEMORY, PAD=PAD, RATE=RATE, POINTS=POINTS, live=live)
         return code0, code1
 
     @_TRITON.jit
@@ -692,7 +695,7 @@ if _TL is not None:
         p = _TL.load(p_ptr + idx, mask=live, other=0)
         window, ell, stored, lab0, lab1, pt0, pt1, code0, code1 = _decode_pair_states(
             select_ptr, label_ptr, point_ptr, code_ptr, label_lut_ptr, k, p, pairs,
-            steps, MEMORY=MEMORY, PAD=PAD, RATE=RATE, POINTS=POINTS)
+            steps, MEMORY=MEMORY, PAD=PAD, RATE=RATE, POINTS=POINTS, live=live)
         _TL.store(window_ptr + idx, window.to(_TL.int32), mask=live)
         _TL.store(ell_ptr + idx, ell, mask=live)
         _TL.store(stored_ptr + idx, stored, mask=live)
@@ -705,17 +708,12 @@ if _TL is not None:
 
     @_TRITON.jit
     def _a4_decode_dump_kernel(
-        select_ptr, label_ptr, point_ptr, nibbles_ptr, lut_ptr, label_lut_ptr, code_ptr,
-        va_ptr, vb_ptr, scale_ptr, rows, cols,
+        select_ptr, label_ptr, point_ptr, label_lut_ptr, code_ptr, va_ptr, vb_ptr,
+        rows, cols,
         MEMORY: _TL.constexpr, PAD: _TL.constexpr, RATE: _TL.constexpr,
         KP: _TL.constexpr, PP: _TL.constexpr,
     ):
-        """Test oracle: the pair decode as columns of nibble pairs, plus scales.
-
-        ``va``/``vb`` are ``[cols // 2, pairs]`` uint16 (columns 2i and 2i+1);
-        ``scale`` is ``[rows, cols // 16]`` E4M3 bytes, the zero-padded stock
-        layout ``materialize_stock`` writes.
-        """
+        """Write one pair of four-nibble codes for columns 2i and 2i+1."""
         POINTS: _TL.constexpr = 1 << (RATE - 1)
         steps = rows // 2
         pairs = steps // 2
@@ -730,28 +728,23 @@ if _TL is not None:
         mask = live_i[:, None] & live_p[None, :]
         na0, na1 = _decode_pair_column(select_ptr, label_ptr, point_ptr, code_ptr,
                                        label_lut_ptr, kA, pv, pairs, steps,
-                                       MEMORY=MEMORY, PAD=PAD, RATE=RATE, POINTS=POINTS)
+                                       MEMORY=MEMORY, PAD=PAD, RATE=RATE, POINTS=POINTS, live=mask)
         nb0, nb1 = _decode_pair_column(select_ptr, label_ptr, point_ptr, code_ptr,
                                        label_lut_ptr, kA + 1, pv, pairs, steps,
-                                       MEMORY=MEMORY, PAD=PAD, RATE=RATE, POINTS=POINTS)
+                                       MEMORY=MEMORY, PAD=PAD, RATE=RATE, POINTS=POINTS, live=mask)
         va = na0.to(_TL.uint16) | (na1.to(_TL.uint16) << 8)
         vb = nb0.to(_TL.uint16) | (nb1.to(_TL.uint16) << 8)
         _TL.store(va_ptr + i[:, None] * pairs + p[None, :], va, mask=mask)
         _TL.store(vb_ptr + i[:, None] * pairs + p[None, :], vb, mask=mask)
-        groups = cols // 16
-        pid_g = _TL.program_id(2)
-        n = pid_g * KP + _TL.arange(0, KP)
-        live_n = n < rows
-        # The group axis is walked in PP-wide steps: the grid's third axis
-        # covers ROWS, not groups, and a unit has more groups than PP.
-        for g0 in range(0, groups, PP):
-            g = g0 + _TL.arange(0, PP)
-            live = live_n[:, None] & (g[None, :] < groups)
-            gn = g[None, :] * rows + n[:, None]
-            nb = _TL.load(nibbles_ptr + gn // 2, mask=live, other=0).to(_TL.int32)
-            nib = (nb >> (4 * (1 - (gn & 1)))).to(_TL.int32) & 0xF
-            sc = _TL.load(lut_ptr + nib, mask=live, other=0).to(_TL.float8e4nv, bitcast=True)
-            _TL.store(scale_ptr + n[:, None] * groups + g[None, :], sc, mask=live)
+
+    @_TRITON.jit
+    def _a4_dump_scales_kernel(nibbles_ptr, lut_ptr, scale_ptr, rows, groups, BLOCK: _TL.constexpr):
+        idx = _TL.program_id(0) * BLOCK + _TL.arange(0, BLOCK)
+        live = idx < rows * groups
+        byte = _TL.load(nibbles_ptr + idx // 2, mask=live, other=0).to(_TL.int32)
+        nib = (byte >> (4 * (1 - (idx & 1)))) & 15
+        scale = _TL.load(lut_ptr + nib, mask=live, other=0)
+        _TL.store(scale_ptr + (idx % rows) * groups + idx // rows, scale, mask=live)
 
 
 def _require_unit_tensor(unit: A4Unit, context: str) -> None:
@@ -984,13 +977,15 @@ def a4_decode_span2_tile(unit: A4Unit, *, block: int = 64):
     vb = torch.empty_like(va)
     scale = torch.empty((unit.rows, unit.cols // unit.half),
                         dtype=torch.float8_e4m3fn, device=unit.select.device)
-    grid = (-(-half // block), -(-pairs // block), -(-unit.rows // block))
+    grid = (-(-half // block), -(-pairs // block))
     _a4_decode_dump_kernel[grid](
-        unit.select, unit.label, unit.point, unit.nibbles,
-        unit.lut_bytes.view(torch.uint8),
-        unit.label_lut, unit.code_nibbles, va, vb, scale,
+        unit.select, unit.label, unit.point, unit.label_lut, unit.code_nibbles, va, vb,
         unit.rows, unit.cols,
         MEMORY=unit.memory, PAD=8, RATE=unit.rate, KP=block, PP=block,
         num_warps=4,
     )
+    groups = unit.cols // unit.half
+    _a4_dump_scales_kernel[(triton_cdiv(unit.rows * groups, block),)](
+        unit.nibbles, unit.lut_bytes.view(torch.uint8), scale.view(torch.uint8),
+        unit.rows, groups, BLOCK=block)
     return va, vb, scale
