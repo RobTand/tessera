@@ -192,10 +192,29 @@ def test_binary_cases_and_scores_against_cpu_model():
                     c = sum(math.trunc(t / quantum) * quantum for t in terms)
                     c = struct.unpack("<f", struct.pack("<f", c))[0]
             raw.extend(struct.pack("<fI", c, folded))
-        live["probes"][kind] = summarize(kind, rows, raw)
+        live["probes"][kind] = summarize(kind, rows, raw, arch="gfx1201")
     validate(live, arch="gfx1201", mode="live")
+
+    strix = control("gfx1151", True)
+    known = strix["probes"]["f16"]
+    rows = list(cases("f16"))
+    samples = {name: iter(values) for name, values in known.items() if name.endswith("_f32_bits") and isinstance(values, list)}
+    samples["alignment"] = samples.pop("alignment_f32_bits")
+    samples.update({("cancellation_a_exact" if name == "a" else name): iter(vals)
+                    for name, vals in known["cancellation_f32_bits"].items()})
+    raw = bytearray()
+    for name, _, data in rows:
+        if name in ("dot_cancel_f32_bits", "accumulator_cancel_f32_bits"):
+            *halves, c = struct.unpack("<32ef", data)
+            signed = [a*b for a, b in zip(halves[:16], halves[16:]) if a*b]
+            if name == "dot_cancel_f32_bits":
+                assert len(signed) == 2 and signed[0] == -signed[1] and c == 0
+            else:
+                assert signed == [-c]
+        raw.extend(struct.pack("<II", next(samples[name]), 0))
+    assert summarize("f16", rows, raw, arch="gfx1151") == known
     with pytest.raises(ValueError, match="output bytes"):
-        summarize(kind, rows, raw[:-1])
+        summarize(kind, rows, raw[:-1], arch="gfx1201")
 
 
 def test_benchmark_integrates_completed_work_and_enforces_peak():

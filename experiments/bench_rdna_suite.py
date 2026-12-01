@@ -194,8 +194,8 @@ def main():
     device = torch.cuda.current_device()
     props = torch.cuda.get_device_properties(device)
     arch = props.gcnArchName.split(":")[0]
-    if arch != "gfx1201":
-        parser.error(f"live benchmarks require gfx1201, found {arch}")
+    if arch not in rdna_quant.SUPPORTED_RDNA_ARCHS:
+        parser.error(f"unsupported RDNA benchmark target {arch}")
     limit = int(args.max_live_mib * 2**20)
     torch.cuda.set_per_process_memory_fraction(limit / props.total_memory, device)
     path = sensor(device)

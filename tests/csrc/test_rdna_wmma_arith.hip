@@ -20,11 +20,13 @@ static void check(hipError_t rc) {
 
 // Read one binary batch. Load the exact code object that the checker disassembled.
 int main(int argc, char** argv) {
-    if (argc != 3) return 2;
+    if (argc != 4) return 2;
     hipDeviceProp_t prop{};
     check(hipGetDeviceProperties(&prop, 0));
-    if (std::strcspn(prop.gcnArchName, ":") != 7 || std::strncmp(prop.gcnArchName, "gfx1201", 7) || prop.warpSize != 32) {
-        std::fprintf(stderr, "live probe requires gfx1201 wave32, got %s wave%d\n", prop.gcnArchName, prop.warpSize);
+    const char* target = argv[3];
+    if ((std::strcmp(target, "gfx1151") && std::strcmp(target, "gfx1201")) || prop.warpSize != 32 ||
+        std::strcspn(prop.gcnArchName, ":") != std::strlen(target) || std::strncmp(prop.gcnArchName, target, std::strlen(target))) {
+        std::fprintf(stderr, "live probe requires %s wave32, got %s wave%d\n", target, prop.gcnArchName, prop.warpSize);
         return 1;
     }
     check(hipSetDevice(0));
