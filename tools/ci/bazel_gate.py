@@ -604,8 +604,8 @@ def pending_checks(workspace, base=None):
     result = {}
     try:
         with ThreadPoolExecutor(len(checks)) as pool:
-            futures = {name: pool.submit(run, name) for name in checks}
             try:
+                futures = {name: pool.submit(run, name) for name in checks}
                 yield result
             finally:
                 bazel_done.set()

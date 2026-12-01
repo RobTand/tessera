@@ -930,3 +930,30 @@ def test_poll_tolerates_45_seconds_of_consecutive_api_errors(recovers):
     with pytest.raises(remote_gate.RemoteError):
         remote_gate.await_invocation(client, 'id', 120, interval=2, retries=1, **options)
     assert elapsed == [2]
+
+
+def test_gate_releases_the_shard_wait_if_graph_submission_fails(monkeypatch):
+    done = threading.Event()
+    released_before_join = []
+    error = RuntimeError('cannot start a second worker')
+
+    class OneWorker(bazel_gate.ThreadPoolExecutor):
+        def submit(self, run, name):
+            if name == 'graph_impact':
+                raise error
+            return super().submit(run, name)
+
+        def shutdown(self, wait=True):
+            released_before_join.append(done.is_set())
+            done.set()  # Let the pre-fix executor finish the test.
+            super().shutdown(wait)
+
+    monkeypatch.setattr(bazel_gate, 'Event', lambda: done)
+    monkeypatch.setattr(bazel_gate, 'ThreadPoolExecutor', OneWorker)
+    workspace = pipeline_workspace()
+    workspace.inputs_check.side_effect = lambda wait_for_bazel: wait_for_bazel()
+    with pytest.raises(RuntimeError) as caught:
+        with bazel_gate.pending_checks(workspace, 'base'):
+            pytest.fail('foreground work started after submission failed')
+    assert caught.value is error
+    assert released_before_join == [True], 'executor joined while the shard check still waited for Bazel'
