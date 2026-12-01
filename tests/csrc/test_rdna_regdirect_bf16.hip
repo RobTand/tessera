@@ -6,6 +6,7 @@
 
 int main() {
     using namespace tessera::rdna::regdirect_bf16;
+    assert(launch_shape(64, 1, 1, 1, 128, 0, false, 14, 1, 32).splits == 16);
     for (int window = 10; window <= 14; ++window) for (int p : {1, 2}) for (int nt = 1; nt <= p; ++nt) {
         for (int m : {0, 1, 16, 17, 32, 33, 64, 128}) {
             auto shape = launch_shape(67, m, 1, p, 35, 0, false, window, nt, 32);

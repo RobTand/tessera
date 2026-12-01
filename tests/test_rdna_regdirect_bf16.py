@@ -201,6 +201,21 @@ def test_loader_and_input_boundary(rd, monkeypatch):
         rd.token_sum_shared(x, x.float(), 1)
 
 
+def test_routing_peak_and_capture(rd):
+    torch = pytest.importorskip("torch")
+    ids = torch.full((64, 1), 2, dtype=torch.int32)
+    weights = torch.ones_like(ids, dtype=torch.float32)
+    with torch.inference_mode():
+        eager = rd._route_index(ids, weights, 8, capture=False)
+        assert eager.superblocks(64).tolist() == [0, 0, 0, 1, 1, 1, 1, 1, 1]
+        assert eager.superblocks(32)[-1].item() == 2
+        captured = rd._route_index(ids, weights, 8, capture=True)
+        assert set(captured.prefixes) == {16}
+        ids[0] = -1
+        with pytest.raises(GrammarError, match="expert_ids"):
+            rd._route_index(ids, weights, 8, capture=False)
+
+
 def live():
     torch = pytest.importorskip("torch")
     from tessera.rdna_quant import SUPPORTED_RDNA_ARCHS, probed_platform_token
