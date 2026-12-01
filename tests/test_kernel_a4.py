@@ -937,3 +937,68 @@ if __name__ == "__main__":
                       only=args.only,
                       report_path=args.report)
     raise SystemExit(0 if result["ok"] else 1)
+
+
+def _small_a4_unit():
+    # 24 pairs and eight column pairs both leave a partial 16-lane block.
+    rows, cols = 96, 16
+    pairs = rows // 4
+    def plane(size, byte=0):
+        return torch.full((size,), byte, dtype=torch.uint8)
+
+    return A4Unit(
+        rows=rows, cols=cols, arity=2, rate=4, memory=6, half=16, global_scale=1.0,
+        select=plane(cols * (pairs + 8) // 8), label=plane(cols * pairs // 4),
+        point=plane(cols * pairs * 6 // 8, 255), nibbles=plane(rows // 2),
+        lut_bytes=plane(16, 0x38), label_lut=torch.zeros(128, dtype=torch.int32),
+        code_nibbles=torch.arange(32, dtype=torch.uint8), subset_nibbles=plane(64))
+
+
+def test_partial_dump_reads_live_pairs_and_writes_each_element_once():
+    import subprocess
+    import sys
+
+    pytest.importorskip("triton")
+    command = ("import runpy, sys, pytest; from pathlib import Path; "
+               "sys.modules['tokenspeed_triton'] = None; sys.path.insert(0, str(Path(sys.argv[1]).parent)); "
+               "runpy.run_path(sys.argv[1])['_check_partial_dump'](pytest.MonkeyPatch())")
+    subprocess.run([sys.executable, "-c", command, __file__],
+                   env={**os.environ, "TRITON_INTERPRET": "1"}, check=True)
+
+
+def _check_partial_dump(monkeypatch):
+    from collections import Counter
+    from inspect import get_annotations
+    from tessera import kernel_a4 as a4
+    from triton.runtime.interpreter import InterpretedFunction, _interpreter
+
+    for fn in vars(a4).copy().values():
+        if isinstance(fn, InterpretedFunction) and hasattr(fn, "rewrite"):
+            # The interpreter needs the type behind the postponed _TL.constexpr alias.
+            monkeypatch.setattr(fn.rewrite(), "__annotations__", get_annotations(fn.fn, eval_str=True))
+    monkeypatch.setattr(a4, "require_native_fp4_mma", lambda *args: None)
+    monkeypatch.setattr(a4, "_require_unit_tensor", lambda *args: None)
+    unit = _small_a4_unit()
+    inputs = [t for _, t in unit.named_tensors()]
+    load, store = _interpreter.load, _interpreter.store
+    invalid = 0
+    writes = Counter()
+
+    def checked_load(address, mask, other, dtype):
+        nonlocal invalid
+        valid = np.zeros_like(mask, dtype=bool)
+        for t in inputs:
+            valid |= (address >= t.data_ptr()) & (address < t.data_ptr() + t.nbytes)
+        invalid += np.count_nonzero(mask & ~valid)
+        return load(address, mask & valid, other, dtype)
+
+    def counted_store(address, value, mask):
+        writes.update(address[mask].tolist())
+        return store(address, value, mask)
+
+    monkeypatch.setattr(_interpreter, "load", checked_load)
+    monkeypatch.setattr(_interpreter, "store", counted_store)
+    va, vb, scales = a4_decode_span2_tile(unit, block=16)
+    assert torch.all(va == 0x0707) and torch.all(vb == 0x0707)
+    assert torch.all(scales.view(torch.uint8) == 0x38)
+    assert (invalid, max(writes.values())) == (0, 1)
