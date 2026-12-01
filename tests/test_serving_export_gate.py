@@ -8,6 +8,8 @@ Explicit research TCQ retains its own smaller payload cap.
 from __future__ import annotations
 
 import importlib.util
+from fractions import Fraction
+from math import lcm
 from pathlib import Path
 
 import pytest
@@ -19,7 +21,8 @@ from tessera.alphabet import PayloadGrid
 from tessera.control import GRID_NAMES, grid_for_name
 from tessera.errors import GrammarError
 from tessera.export import (
-    encode_linear_planes, recipe_table, rung_ceiling, served_recipe, tcq_cap_q256, wire_recipe)
+    DEFAULT_GROUP, encode_linear_planes, recipe_table, rung_ceiling, served_recipe, tcq_cap_q256,
+    wire_recipe)
 from tessera.fused import pack_fused
 from tessera.manifest import BodyKind
 from tessera.serving.contract import reader_accepts, reader_rate_grid
@@ -215,7 +218,10 @@ def test_the_published_range_is_inside_what_the_encoder_can_build(name):
     if found is None:
         pytest.skip(f"{name} publishes no reader range")
     _family, low, high, _step = found
-    weight = torch.randn(64, 256, generator=torch.Generator().manual_seed(1)).float()
+    # Two DEFAULT_GROUP (32-weight) scale groups per row, even rows for paired
+    # codes, and exact rate quotas. The wire accepts a final partial superblock.
+    periods = (Fraction(q256 * grid.arity, 256).denominator for q256 in (low, high))
+    weight = torch.randn(32, lcm(2 * DEFAULT_GROUP, *periods), generator=torch.Generator().manual_seed(1)).float()
     for q256 in {low, high}:
         recipe = served_recipe(grid, q256)
         exported, _unit, _forests = encode_linear_planes(

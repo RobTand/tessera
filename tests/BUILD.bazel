@@ -5878,8 +5878,10 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init___cycle",
+        "//src/tessera:encode_cycle",
         "//src/tessera:errors",
         "//src/tessera:export_serving",
+        "//src/tessera:fixture_build",
     ],
 )
 
@@ -22296,7 +22298,9 @@ ts_py_library(
     deps = [
         "//src/tessera:__init___cycle",
         "//src/tessera:checkpoint_identity",
+        "//src/tessera:encode_cycle",
         "//src/tessera:export_serving",
+        "//src/tessera:fixture_build",
         "//src/tessera:serving_parts",
         ":reuse_authority_fixture",
     ],
