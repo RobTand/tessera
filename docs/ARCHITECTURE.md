@@ -10294,13 +10294,12 @@ code path, never gfx1151 numerics or any performance number.
 `src/tessera/serving/csrc/rdna_wmma.cuh`, `rdna_quant.cuh`, `rdna_quant.cu` and
 `src/tessera/rdna_quant.py` provide standalone Wave32 RDNA3.5 (`gfx1151`) and
 RDNA4 (`gfx1201`) WMMA/LDS primitives and activation quantizers
-(`fp8_per_token_dynamic`, `e2m1_group16_ue4m3_static`). Because torch hipifies
-beside its input paths, `rdna_quant._load` stages hashed copies of those three
-files inside its guarded JIT build directory so read-only installed wheels stay
-unmodified, `src/tessera/serving/csrc/*.hip` remains empty, and warm-cache
-processes reuse the compiled `.so` without rebuilding on every start. The
-loader checks `refuse_build("tessera_rdna_quant")` and `SUPPORTED_RDNA_ARCHS`
-before touching JIT.
+(`fp8_per_token_dynamic`, `e2m1_group16_ue4m3_static`). The shared loader in
+`rdna_quant.py` checks the build policy and `SUPPORTED_RDNA_ARCHS` before JIT.
+It stages the source and headers under the build lock. Torch hipifies these copies
+and keeps its build files for warm-cache loads. The installed files stay read-only.
+The quantizer uses HIP device attributes and the current PyTorch HIP stream.
+Its binding needs no hipBLASLt headers.
 
 The standalone driver (`tests/csrc/test_rdna_primitives.hip`) verifies every
 BF16 bit pattern (all 65,536 values), codebook edge values, the 32-bit

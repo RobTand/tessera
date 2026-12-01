@@ -11,17 +11,19 @@ SUPPORTED_RDNA_ARCHS = frozenset({"gfx1151", "gfx1201"})
 __all__ = ["SUPPORTED_RDNA_ARCHS", "e2m1_group16_ue4m3_static", "fp8_per_token_dynamic"]
 
 
+_QUANT_SOURCES = ("rdna_quant.cu", "rdna_quant.cuh")
+
+
 @cache
-def _load(arch):
+def _load(arch, sources=_QUANT_SOURCES, flags=()):
     import torch
     from torch.utils.cpp_extension import _get_build_directory, load
 
     csrc = Path(__file__).resolve().parent / "serving" / "csrc"
-    source = csrc / "rdna_quant.cu"
-    files = (source, csrc / "rdna_quant.cuh", csrc / "rdna_wmma.cuh")
+    files = [csrc / name for name in (*sources, "rdna_wmma.cuh")]
     contents = [path.read_bytes() for path in files]
     digest = sha256(b"".join(sha256(data).digest() for data in contents)).hexdigest()
-    name = f"tessera_rdna_quant_{arch}_{digest}"
+    name = f"tessera_{files[0].stem}_{arch}_{digest}"
     build = _get_build_directory(name + GUARDED_BUILD_SUFFIX, verbose=False)
     with jit_build_lock(build):
         # Hipify writes beside its inputs. Give each build its own writable copies so
@@ -32,21 +34,22 @@ def _load(arch):
                 local.write_bytes(data)
         ensure_toolchain_on_path(torch)
         pin_build_arch(arch, torch)
-        return load(name=name, sources=[str(Path(build) / source.name)], build_directory=build,
-                    extra_cuda_cflags=[*offload_flags(arch), "-O2", "-fno-fast-math"])
+        return load(name=name, sources=[str(Path(build) / files[0].name)], build_directory=build,
+                    extra_cuda_cflags=[*offload_flags(arch), "-O2", "-fno-fast-math", *flags])
 
 
-def _extension(x):
+def _extension(x, sources=_QUANT_SOURCES, flags=()):
     import torch
 
-    refuse_build("tessera_rdna_quant")
+    module = Path(sources[0]).stem
+    refuse_build(f"tessera_{module}")
     if not x.is_cuda or not torch.version.hip:
-        raise ValueError(f"RDNA quantization requires a ROCm tensor, got {x.device} with HIP={torch.version.hip}")
+        raise ValueError(f"{module} requires a ROCm tensor, got {x.device} with HIP={torch.version.hip}")
     arch = probed_platform_token(x.device, torch)
     if arch not in SUPPORTED_RDNA_ARCHS:
         allowed = ", ".join(sorted(SUPPORTED_RDNA_ARCHS))
-        raise ValueError(f"RDNA quantization requires one of {{{allowed}}}, got {arch}")
-    return _load(arch)
+        raise ValueError(f"{module} requires one of {{{allowed}}}, got {arch}")
+    return _load(arch, sources, flags)
 
 
 def fp8_per_token_dynamic(x):
