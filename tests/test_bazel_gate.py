@@ -47,7 +47,7 @@ def test_impacted_tests_are_selected_and_packages_become_scopes():
 @pytest.mark.parametrize('path', ['MODULE.bazel', 'MODULE.bazel.lock', '.bazelrc', '.bazelversion',
                                   '.bazelignore', 'BUILD.bazel', 'tools/bazel/python.bzl',
                                   'tools/bazel/requirements.txt', '.github/workflows/gate.yml',
-                                  'tools/ci/bazel_gate.py', 'tools/ci/remote_gate.py'])
+                                  'tools/ci/bazel_gate.py', 'tools/ci/remote_gate.py', 'tools/ci/full_shard_plan.py'])
 def test_build_lock_and_gate_workflow_changes_test_everything(path):
     decision = plan([path, 'src/fixture/wire.py'])
     assert decision['selection'] == 'fallback'
@@ -55,9 +55,8 @@ def test_build_lock_and_gate_workflow_changes_test_everything(path):
     assert decision['build'] == ['//...'] and decision['all_scopes']
 
 
-@pytest.mark.parametrize('path', ['tools/bazel/full_targets/amd64-0.targets', 'tools/bazel/test_inputs.bzl'])
-def test_shard_lists_and_test_inputs_select_by_impact(path):
-    decision = plan([path], ['//tests:test_export'])
+def test_declared_test_inputs_select_by_impact():
+    decision = plan(['tools/bazel/test_inputs.bzl'], ['//tests:test_export'])
     assert decision['selection'] == 'impacted' and decision['selected'] == ['//tests:test_export']
 
 
@@ -123,11 +122,12 @@ def test_budget_warnings_preserve_the_first_verdict_without_rerunning(status, mo
         def inputs_check(self): return []
         def graph_impact(self, base): return None
         def build(self, *args): return True
-        def full_plan(self, architectures):
-            return {arch: [{"tests": ["//tests:test_wire"],
-                            "rules": ["//tests:test_wire"], "path": "/committed/targets"}]
-                    for arch in architectures}
+        def full_shard_target(self, architecture, index):
+            return {'tests': ['//tests:test_wire'], 'rules': ['//tests:test_wire'], 'path': '/tmp/wire.targets',
+                    'plan_digest': 'd' * 64, 'sha256': 'a' * 64}
         def test(self, targets, config, metadata, log_name, extra=(), pattern_file=None):
+            if mode == 'main':
+                assert pattern_file == Path('/tmp/wire.targets')
             self.calls.append(config)
             return {'//tests:test_wire': status}, [warning]
 
@@ -137,8 +137,12 @@ def test_budget_warnings_preserve_the_first_verdict_without_rerunning(status, mo
                 for arch in ('amd64', 'arm64')])
     assert len(workspace.calls) == len(records)
     assert len(set(workspace.calls)) == len(records)
+    arches = iter(('amd64', 'arm64'))
     for record in records:
         assert record['verdict'] == ('pass' if status == 'PASSED' else 'fail')
+        if mode == 'main':
+            assert record['full_shard'] == {'architecture': next(arches), 'index': 0,
+                                            'plan_digest': 'd' * 64, 'sha256': 'a' * 64}
         assert record['budget_warnings'] == [warning]
         assert 'budget_reruns' not in record
 
@@ -217,10 +221,11 @@ def test_postmerge_retains_detection_failure_without_fabricating_selection():
         def tests(self, architecture): return TESTS
         def inputs_check(self): return []
         def full_plan(self, architectures):
-            return {arch: [{'tests': sorted(TESTS), 'rules': sorted(TESTS)}]
-                    for arch in architectures}
+            return {'plan_digest': 'd' * 64, 'architectures': {
+                arch: [{'tests': sorted(TESTS), 'rules': sorted(TESTS)}] for arch in architectures}}
 
     result = bazel_gate.gate_main(Workspace(), 'base', 'head', {})
+    assert result['full_plan_digest'] == 'd' * 64
     assert result['selection_error'] == 'fixture graph unavailable'
     assert result['selection'] == 'error' and result['selected'] == []
     assert set(result['full_populations']) == {'amd64', 'arm64'}
@@ -620,7 +625,7 @@ def test_python_runner_warns_without_overriding_assertions_or_timeouts(
 
 @pytest.mark.parametrize('mode', ['pr', 'main', 'fallback'])
 @pytest.mark.parametrize('checker,message', [
-    ('full_shards.py', 'full target lists differ from live query; regenerate full_shards.py'),
+    ('requirements.py', 'Bazel requirements drifted'),
     ('bazel_parity.py', 'tests/test_wire.py: no bytes target //tests:test_wire.bytes'),
 ])
 @pytest.mark.parametrize('stale', [False, True])
@@ -633,11 +638,12 @@ def test_generated_input_failure_matches_final_verdict(
     (root / 'tools/ci').mkdir(parents=True)
     (root / 'tools/bazel').mkdir()
     (root / 'tests').mkdir()
-    sources = [ROOT / 'tools/ci/full_shards.py', ROOT / 'tools/ci/bazel_parity.py',
-               ROOT / 'tools/ci/gate_select.py', ROOT / 'tools/ci/gate_partition.py',
-               ROOT / 'tools/ci/full_target_durations.json']
+    sources = [ROOT / 'tools/ci/bazel_parity.py', ROOT / 'tools/ci/gate_select.py',
+               ROOT / 'tools/bazel/requirements.py', ROOT / 'tools/bazel/requirements.txt',
+               ROOT / 'tools/ci/gate_requirements.txt', ROOT / 'tools/ci/gate_torch_requirements.txt',
+               ROOT / 'tools/ci/gate_prismaquant_requirements.txt']
     for source in sources:
-        shutil.copyfile(source, root / 'tools/ci' / source.name)
+        shutil.copyfile(source, root / source.relative_to(ROOT))
     for name in ('nonhermetic.bzl', 'test_inputs.bzl'):
         (root / 'tools/bazel' / name).write_text('')
     (root / 'tools/ci/gate_quarantine.json').write_text('{"lanes": {"bytes": [], "torch": []}}')
@@ -646,13 +652,9 @@ def test_generated_input_failure_matches_final_verdict(
                     '    path = "tests/test_wire.py",\n)\n'
                     for name in ('test_wire', 'test_wire.bytes'))
     (root / 'tests/BUILD.bazel').write_text(build)
-    xml = '<query><rule class="py_test" name="//tests:test_wire"/></query>'
-    bazel_gate.full_shards.generate(root, xml)
-    query = root / 'query.xml'
-    query.write_text(xml)
     subprocess.run(['git', 'init', '--quiet', str(root)], check=True)
-    if stale and checker == 'full_shards.py':
-        query.write_text(xml.replace('</query>', '<rule class="py_test" name="//tests:test_added"/></query>'))
+    if stale and checker == 'requirements.py':
+        (root / 'tools/bazel/requirements.txt').write_text('')
     if stale and checker == 'bazel_parity.py':
         (root / 'tests/BUILD.bazel').write_text(build[:build.index('ts_py_test(', 1)])
     run = subprocess.run
@@ -663,8 +665,6 @@ def test_generated_input_failure_matches_final_verdict(
         if len(command) > 1 and str(command[1]).startswith(('tools/bazel/', 'tools/ci/')):
             if Path(command[1]).name != checker:
                 return subprocess.CompletedProcess(command, 0, stdout='', stderr='')
-            if checker == 'full_shards.py':
-                command = [*command, '--query-xml', str(query)]
         return run(command, **kwargs)
 
     monkeypatch.setattr(bazel_gate.subprocess, 'run', transport)
@@ -687,8 +687,8 @@ def test_generated_input_failure_matches_final_verdict(
         def build(self, *args): return True
         def test(self, *args): return {'//tests:test_wire': 'PASSED'}, [warning]
         def full_plan(self, architectures):
-            return {arch: [{'rules': ['//tests:test_wire'], 'tests': ['//tests:test_wire']}]
-                    for arch in architectures}
+            return {'plan_digest': 'd' * 64, 'architectures': {
+                arch: [{'rules': ['//tests:test_wire'], 'tests': ['//tests:test_wire']}] for arch in architectures}}
 
     exit_code = bazel_gate.main([mode if mode != 'fallback' else 'pr', '--base', 'a'*40, '--head', 'b'*40],
                                workspace=Workspace(root))
