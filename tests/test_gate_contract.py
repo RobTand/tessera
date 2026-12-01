@@ -140,8 +140,18 @@ def test_fork_prs_skip_artifact_scans_and_uploads_with_a_reason():
     assert text.count('fork PR: no secrets, artifact upload skipped') == 2
 
 
+def install_unrequested_plugin(root):
+    dist = root / 'unrequested-1.dist-info'
+    dist.mkdir()
+    (dist / 'METADATA').write_text('Name: unrequested\nVersion: 1\n')
+    (dist / 'entry_points.txt').write_text('[pytest11]\nunrequested = unrequested\n')
+    (root / 'unrequested.py').write_text("raise AssertionError('unrequested pytest11 plugin loaded')")
+
+
 @pytest.mark.parametrize('grouped', [True, False])
 def test_gate_builds_a_module_fixture_once_across_workers(tmp_path, monkeypatch, grouped):
+    install_unrequested_plugin(tmp_path)
+    monkeypatch.delenv('PYTEST_DISABLE_PLUGIN_AUTOLOAD', raising=False)
     runner = load('gate_run')
     tests = tmp_path / 'tests'
     tests.mkdir()
@@ -239,11 +249,11 @@ def test_collector_applies_the_measured_timeout_to_the_exact_node(tmp_path):
         '    assert request.node.get_closest_marker("timeout").args == (535.5,)\n'
         'def test_ordinary(request):\n'
         '    assert request.node.get_closest_marker("timeout") is None\n')
-    env = dict(os.environ, PYTHONPATH=str(ROOT/'tools/ci'),
+    env = dict(os.environ, PYTHONPATH=str(ROOT/'tools/ci'), PYTEST_DISABLE_PLUGIN_AUTOLOAD='1',
                GATE_COLLECTION_DIR=str(tmp_path/'collection'),
                GATE_ASSIGNED_FILES=json.dumps(['tests/test_a.py']), GATE_DESELECT='[]',
                GATE_TEST_TIMEOUTS=json.dumps({'tests/test_a.py::test_slow':535.5}))
-    result = subprocess.run([sys.executable, '-m', 'pytest', '-q', '-p', 'gate_collect',
+    result = subprocess.run([sys.executable, '-m', 'pytest', '-q', '-p', 'gate_collect', '-p', 'pytest_timeout',
                              '--timeout=300', '--rootdir', str(tmp_path), str(tmp_path/'tests')],
                             cwd=tmp_path, env=env, capture_output=True, text=True)
     assert result.returncode == 0, result.stdout + result.stderr
@@ -426,3 +436,18 @@ def test_free(shadow, indirect): pass
     assert sorted(name for name, _ in events) == sorted(expected)
     if scheduler == 'bazel':
         assert owners[free[0]] != owners[free[1]]
+
+
+def test_bazel_loads_only_the_required_pytest_plugins(tmp_path, probe_project):
+    install_unrequested_plugin(tmp_path)
+    probe_project.write_text("""import sys
+import pytest
+
+@pytest.mark.xdist_group(name='parallel')
+def test_plugins(pytestconfig):
+    assert pytestconfig.getoption('timeout') == 300
+    assert 'xdist.plugin' not in sys.modules
+""")
+    path = probe_project.relative_to(tmp_path).as_posix()
+    nodes = run_bazel_probe(tmp_path, tmp_path / 'action', path, PYTEST_ADDOPTS='--strict-markers')
+    assert nodes == {path + '::test_plugins': 'passed'}

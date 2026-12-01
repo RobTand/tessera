@@ -13,7 +13,9 @@ The hosted gate's own files stay the sources of truth:
 - `tools/ci/gate_budget.json` sets per-test budgets.
 - `tools/ci/gate_durations.json` gives per-file times; a file over 40 s is split into Bazel test shards.
 
-Bazel assigns the consumers of each module fixture to one shard. Tests that use two module fixtures connect their consumers into one group.
+Bazel disables pytest plugin autoload. It loads `gate_collect` and `pytest_timeout` explicitly. The hosted xdist runner also loads `xdist.plugin`.
+
+Bazel assigns tests that request the same module fixture during collection to one shard. Tests that use two module fixtures connect their consumers into one group.
 Bazel assigns fixture groups to shards in turn before it assigns individual tests.
 
 ## Running tests

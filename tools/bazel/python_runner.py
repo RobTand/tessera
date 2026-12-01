@@ -125,17 +125,18 @@ def main():
     environment['GATE_TEST_TIMEOUTS'] = json.dumps({
         node: limit * gate_run.BUDGET_ENFORCEMENT_TOLERANCE for node, limit in config['slow'].items()
         if node.split('::', 1)[0] == path and limit * gate_run.BUDGET_ENFORCEMENT_TOLERANCE > PYTEST_TIMEOUT_SECONDS})
-    plugins = ['-p', 'gate_collect']
+    environment['PYTEST_DISABLE_PLUGIN_AUTOLOAD'] = '1'
+    pytest_options = ['-p', 'gate_collect', '-p', 'pytest_timeout']
     if os.environ.get('TEST_TOTAL_SHARDS'):
         Path(os.environ['TEST_SHARD_STATUS_FILE']).touch()
-        plugins += ['--gate-shard', os.environ['TEST_SHARD_INDEX'], os.environ['TEST_TOTAL_SHARDS']]
+        pytest_options += ['--gate-shard', os.environ['TEST_SHARD_INDEX'], os.environ['TEST_TOTAL_SHARDS']]
     # The repository root, as gate_run passes it: gate_collect keeps only the
     # assigned file, and tests/conftest.py's collect_ignore applies, which a
     # file named on the command line would bypass.
     command = [sys.executable, '-m', 'pytest', str(root), '-q', '-ra', '--durations=10',
                f'--timeout={PYTEST_TIMEOUT_SECONDS}', '--surface-json=' + str(surface),
                '--rootdir=' + str(root), '--junitxml=' + str(junit), '-o', 'junit_family=xunit1',
-               '-o', 'cache_dir=' + str(private / 'pytest-cache'), *plugins, *extra]
+               '-o', 'cache_dir=' + str(private / 'pytest-cache'), *pytest_options, *extra]
     trace = None
     if os.environ.get('TS_TRACE') == '1':
         trace, site = private / 'trace', private / 'trace-site'

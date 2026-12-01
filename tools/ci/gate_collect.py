@@ -224,4 +224,6 @@ def pytest_gate_configure(config):
     for filename in sorted({Path(path).name for path in files}):
         if not any(fnmatch(filename, pattern) for pattern in config.getini('python_files')):
             config.addinivalue_line('python_files', filename)
+    if not hasattr(config.option, 'numprocesses'):
+        config.addinivalue_line('markers', 'xdist_group(name): keep these tests on one xdist worker')
     config.pluginmanager.register(GateCollection(root, files, config), 'gate-assigned-collection')
