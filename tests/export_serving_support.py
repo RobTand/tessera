@@ -33,9 +33,9 @@ PART_ARGV = ("--partition", "0/1", "--partition-runtime-image",
              "test/image@sha256:" + "a" * 64)
 
 
-def _config(experts=EXPERTS):
+def _config(experts=EXPERTS, inter=MOE_INTER):
     return {"architectures": ["Glm5NextForConditionalGeneration"],
-            "text_config": {"hidden_size": HIDDEN, "moe_intermediate_size": MOE_INTER,
+            "text_config": {"hidden_size": HIDDEN, "moe_intermediate_size": inter,
                             "num_hidden_layers": 2, "n_routed_experts": experts}}
 
 
@@ -127,9 +127,9 @@ def _fixture_install(target: Path) -> Path:
     return target
 
 
-def _selected_export_argv(src, out, plan_path):
+def _selected_export_argv(src, out, plan_path, q256=1024):
     return [str(src), str(out), "--device", "cpu",
-            "--grid", "E4M3", "--q256", "1024", "--passthrough-unrouted",
+            "--grid", "E4M3", "--q256", str(q256), "--passthrough-unrouted",
             "--plan-json", str(plan_path), *PART_ARGV]
 
 

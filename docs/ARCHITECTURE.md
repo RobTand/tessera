@@ -10434,6 +10434,8 @@ selects on BuildBuddy, through Bazel (#1589): one target per test file and
 hosted lane, bytes-only and torch CPU, on amd64 per pull request and on amd64
 and arm64 after every merge. A hosted boundary job keeps the no-torch proofs
 and the budget and quarantine policies. Neither covers CUDA-gated tests.
+Bazel and hosted xdist group tests by the module fixtures they request during collection and by their `xdist_group` marks. Fixture groups are local to each file. One mark name joins its tests across files. Independent groups can run on separate shards or workers. Tests without module fixtures or group marks remain independent.
+Both runners disable pytest plugin autoload. Bazel loads the collector and timeout plugins. The hosted runner also loads xdist.
 [The gate reference](ci_gate.md) describes selection, its fail-closed rules,
 budget warnings and the secret rules; [docs/bazel.md](bazel.md) the
 build. The remote client hydrates all origin history and blobs before the
