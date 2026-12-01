@@ -120,6 +120,27 @@ def test_grouped_block_sizes(cpu_stack, prepare, field, value):
         prepare(**(args | {field: value}))
 
 
+@pytest.mark.parametrize("invalid_dtype", [torch.int32, torch.float32])
+def test_grouped_word_offsets_do_not_wrap(cpu_stack, invalid_dtype):
+    width = 1 << 30
+    offsets = torch.tensor([0, width, 2 * width], dtype=torch.int64)
+    # Only the rectangular shape matters. Keep the 12 GiB payload off the CPU.
+    args = dict(vars(cpu_stack), words_all=torch.empty((3, width), dtype=torch.int32,
+                                                       device="meta"),
+                total_words=torch.full((3,), width, dtype=torch.int32), word_off=offsets)
+    prepare = wgg.prepare_grouped_window_gemm_from_soa
+    assert torch.equal(prepare(**args).word_off, offsets)
+    with pytest.raises(GrammarError, match="word_off"):
+        prepare(**(args | {"word_off": offsets.to(invalid_dtype)}))
+
+
+def test_grouped_expert_word_count_fits_its_header():
+    unit = Expert(16, 16, (4,) * 16, 7, device="cpu").unit
+    unit.rep.words = torch.empty(1 << 31, dtype=torch.int32, device="meta")
+    with pytest.raises(GrammarError, match="total_words"):
+        wgg.prepare_grouped_window_gemm([unit])
+
+
 @cuda
 def test_grouped_bf16_matches_the_per_expert_oracle():
     rows, cols, experts = 768, 192, 4
