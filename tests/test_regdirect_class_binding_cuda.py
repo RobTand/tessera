@@ -289,6 +289,23 @@ def _native_two_expert_case():
     return st, args
 
 
+@pytest.mark.parametrize("kind", ["negative", "upper_bound", "duplicate", "device"])
+def test_validate_planes_refuses_forged_kperm_and_preserves_cuda_context(kind):
+    st, good_args = _native_two_expert_case()
+    rr.validate_planes(0, good_args["payload"])
+    kperm = st["kperm"].clone()
+    if kind == "device":
+        kperm = kperm.cpu()
+    else:
+        kperm[-1, 0] = {"negative": -1, "upper_bound": kperm.shape[1], "duplicate": kperm[-1, 1]}[kind]
+    planes = list(good_args["payload"])
+    planes[rr.PAYLOAD_FIELDS.index("kperm")] = kperm
+    with pytest.raises(rr.GrammarError, match="kperm"):
+        rr.validate_planes(0, planes)
+    rr.forward(**good_args)
+    torch.cuda.synchronize()
+
+
 @pytest.mark.parametrize("field,kind", [
     ("expert_word0", "negative"),
     ("expert_word0", "out_of_range"),
