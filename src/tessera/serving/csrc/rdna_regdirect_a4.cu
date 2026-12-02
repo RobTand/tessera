@@ -39,7 +39,8 @@ __device__ __forceinline__ int arow(const Args& p, int pos, int flat) {
 template<int P> struct Ratios {
     float values[P];
     template<class Args>
-    __device__ Ratios(const Args& p, int e) {
+    __device__ Ratios(const Args& p, int e, bool apply = true) {
+        if (!apply) return;
         #pragma unroll
         for (int proj = 0; proj < P; ++proj)
             values[proj] = __fdiv_rn(p.weight_global[int64_t(e) * P + proj], p.input_global);
@@ -188,12 +189,12 @@ __global__ __launch_bounds__(128) void kernel(Params launch, unsigned items) {
     if constexpr (!Dump) if (launch.prefix) {
         items = launch.prefix[launch.experts];
         splits = slice_count(int64_t(items) * tiles, launch.capacity, splits);
-        if (blockIdx.y >= splits) return;
     }
     if (!items) return;
-    auto range = tile_range(blockIdx.x, gridDim.x, items);
+    const unsigned shift = __ffs(splits) - 1, slice = blockIdx.y & (splits - 1);
+    const bool flat = !Dump && !launch.prefix;
+    auto range = work_range(blockIdx.x, gridDim.x, blockIdx.y, gridDim.y, splits, items, tiles, flat);
     if (range.first >= tiles) return;
-    const unsigned slice = blockIdx.y, shift = __ffs(splits) - 1;
     const int first_group = (uint64_t(launch.groups) * slice) >> shift;
     const int last_group = (uint64_t(launch.groups) * (slice + 1)) >> shift;
     const auto& setup = *phase_args();
@@ -203,21 +204,24 @@ __global__ __launch_bounds__(128) void kernel(Params launch, unsigned items) {
         e = expert_for(setup.prefix, setup.experts, range.item);
         begin = setup.offsets[e] + (range.item - setup.prefix[e]) * bm;
         end = setup.offsets[e + 1];
-    } else begin = range.item * bm;
+    }
     int physical_expert = setup.table_experts == 1 ? 0 : e;
     auto src = setup.tables + int64_t(physical_expert) * NT * size;
     for (int i = tid * 16; i < NT * size; i += 128 * 16)
         __builtin_memcpy(__builtin_assume_aligned(table + i, 16), __builtin_assume_aligned(src + i, 16), 16);
     __syncthreads();
-    const int available = end - begin;
-    for (unsigned tile = range.first; tile < tiles; tile += range.stride) {
-        const int n = tile * 64 + wave * 16 + (lane & 15);
+    uint16_t lut[P];
+    const Ratios<P> scale(setup, e, !Dump && splits == 1);
+    if constexpr (!Dump) {
+        #pragma unroll
+        for (int proj = 0; proj < P; ++proj)
+            lut[proj] = e4m3fn_to_fp16_bits(setup.scale_lut[(int64_t(e) * P + proj) * 16 + (lane & 15)]);
+    }
+    while (range.item < items) {
+        if (flat) begin = range.item * bm;
+        const int available = end - begin;
         int a_rows[MT];
-        uint16_t lut[P];
         if constexpr (!Dump) {
-            #pragma unroll
-            for (int proj = 0; proj < P; ++proj)
-                lut[proj] = e4m3fn_to_fp16_bits(setup.scale_lut[(int64_t(e) * P + proj) * 16 + (lane & 15)]);
             #pragma unroll
             for (int m = 0; m < MT; ++m) {
                 if (m && 16 * m >= available) continue;
@@ -226,117 +230,123 @@ __global__ __launch_bounds__(128) void kernel(Params launch, unsigned items) {
                 a_rows[m] = arow(setup, pos, setup.sorted ? setup.sorted[pos] : pos);
             }
         }
-        const auto& weights = *phase_args();
-        const int* prefix = weights.rate_offsets + int64_t(e) * (weights.groups + 1);
-        const int64_t stride = int64_t(prefix[weights.groups]) * 16;
-        const auto* plane = reinterpret_cast<const uint32_t*>(weights.words) + weights.expert_offsets[e] + tile * P * stride;
-        const int64_t tile_group = (int64_t(e) * tiles + tile) * P * weights.groups;
-        const int pair = wave * 8 + ((lane & 15) >> 1);
-        const int parity = lane & 1, quartet = 2 * parity + (lane >> 4);
-        F32Fragment acc[P][MT] = {};
-        int s = first_group, last = last_group;
-        while (s < last) {
-            int r = prefix[s + 1] - prefix[s], stop = run_end(prefix, s, last, r);
-            const uint32_t* first = plane + int64_t(prefix[s]) * 16;
-            ReadPosition pos = run_position<L>(r, pair, quartet);
-            struct Group {
-                Quad words[P], before[P];
-                uint8_t scale[P], a_scale[MT];
-                uint64_t x[MT];
-                int original;
-            };
-            auto load = [&](int step) {
-                const auto& w = *phase_args();
-                Group g{};
-                g.original = w.kperm[int64_t(e) * w.groups + step];
-                #pragma unroll
-                for (int proj = 0; proj < P; ++proj) {
-                    const uint32_t* src = first + int64_t(step - s) * pos.stride + proj * stride + pos.word;
-                    int64_t slot = tile_group + int64_t(proj) * w.groups + step;
-                    g.words[proj] = load_words<MT == 1 && !Dump>(src);
-                    if (pos.use_seed) {
-                        Vec<uint16_t, 4> incoming;
-                        __builtin_memcpy(&incoming, w.seeds + slot * 16 + 4 * quartet, sizeof(incoming));
-                        g.before[proj] = __builtin_convertvector(incoming, Quad);
-                    } else if (pos.need_before) g.before[proj] = load_words<MT == 1 && !Dump>(src - 4);
-                    if constexpr (!Dump) g.scale[proj] = w.scale_plane[slot * 32 + pair];
-                }
-                if constexpr (!Dump) {
+        unsigned tile = range.first;
+        for (; tile < tiles; tile += range.stride) {
+            const int n = tile * 64 + wave * 16 + (lane & 15);
+            const auto& weights = *phase_args();
+            const int* prefix = weights.rate_offsets + int64_t(e) * (weights.groups + 1);
+            const int64_t stride = int64_t(prefix[weights.groups]) * 16;
+            const auto* plane = reinterpret_cast<const uint32_t*>(weights.words) + weights.expert_offsets[e] + tile * P * stride;
+            const int64_t tile_group = (int64_t(e) * tiles + tile) * P * weights.groups;
+            const int pair = wave * 8 + ((lane & 15) >> 1);
+            const int parity = lane & 1, quartet = 2 * parity + (lane >> 4);
+            F32Fragment acc[P][MT] = {};
+            int s = first_group, last = last_group;
+            while (s < last) {
+                int r = prefix[s + 1] - prefix[s], stop = run_end(prefix, s, last, r);
+                const uint32_t* first = plane + int64_t(prefix[s]) * 16;
+                ReadPosition pos = run_position<L>(r, pair, quartet);
+                struct Group {
+                    Quad words[P], before[P];
+                    uint8_t scale[P], a_scale[MT];
+                    uint64_t x[MT];
+                    int original;
+                };
+                auto load = [&](int step) {
+                    const auto& w = *phase_args();
+                    Group g{};
+                    g.original = w.kperm[int64_t(e) * w.groups + step];
                     #pragma unroll
-                    for (int m = 0; m < MT; ++m) {
-                        if (m && 16 * m >= available) continue;
-                        int64_t index = int64_t(a_rows[m]) * w.groups + g.original;
-                        __builtin_memcpy(&g.x[m], __builtin_assume_aligned(w.x + 8 * index, 8), 8);
-                        g.a_scale[m] = w.a_scale[index];
+                    for (int proj = 0; proj < P; ++proj) {
+                        const uint32_t* src = first + int64_t(step - s) * pos.stride + proj * stride + pos.word;
+                        int64_t slot = tile_group + int64_t(proj) * w.groups + step;
+                        g.words[proj] = load_words<MT == 1 && !Dump>(src);
+                        if (pos.use_seed) {
+                            Vec<uint16_t, 4> incoming;
+                            __builtin_memcpy(&incoming, w.seeds + slot * 16 + 4 * quartet, sizeof(incoming));
+                            g.before[proj] = __builtin_convertvector(incoming, Quad);
+                        } else if (pos.need_before) g.before[proj] = load_words<MT == 1 && !Dump>(src - 4);
+                        if constexpr (!Dump) g.scale[proj] = w.scale_plane[slot * 32 + pair];
                     }
-                }
-                return g;
-            };
-            auto current = load(s);
-            for (int step = s; step < stop; ++step) {
-                Group next;
-                if (step + 1 < stop) next = load(step + 1);
-                __builtin_amdgcn_sched_barrier(0);
-                Fp16Fragment b[P];
-                #pragma unroll
-                for (int proj = 0; proj < P; ++proj) {
-                    uint32_t mine = lookup<L>(current.words[proj], current.before[proj], pos.shift, table + (NT == 1 ? 0 : proj * size));
-                    if constexpr (Dump) {
-                        const int64_t k = int64_t(weights.groups) * 16;
-                        if (n < weights.rows) {
-                            auto* out = weights.dump + ((int64_t(e) * P + proj) * weights.rows + (n & ~1)) * k
-                                        + int64_t(current.original) * 16 + quartet * 4;
-                            uint32_t hi = (mine >> 4) & 0x0f0f0f0f, lo = mine & 0x0f0f0f0f;
-                            __builtin_memcpy(out, &hi, 4);
-                            __builtin_memcpy(out + k, &lo, 4);
+                    if constexpr (!Dump) {
+                        #pragma unroll
+                        for (int m = 0; m < MT; ++m) {
+                            if (m && 16 * m >= available) continue;
+                            int64_t index = int64_t(a_rows[m]) * w.groups + g.original;
+                            __builtin_memcpy(&g.x[m], __builtin_assume_aligned(w.x + 8 * index, 8), 8);
+                            g.a_scale[m] = w.a_scale[index];
                         }
-                    } else {
-                        uint32_t peer = __shfl_xor(mine, 1, 32);
-                        int shift = parity ? 0 : 4;
-                        uint32_t low = pack_quartet(parity ? peer : mine, shift);
-                        uint32_t high = pack_quartet(parity ? mine : peer, shift);
-                        int si = (current.scale[proj] >> shift) & 15;
-                        auto sb = __shfl(int(lut[proj]), si, 16);
-                        b[proj] = operand(low | (high << 16), sb, lane);
                     }
-                }
-                if constexpr (!Dump) {
+                    return g;
+                };
+                auto current = load(s);
+                for (int step = s; step < stop; ++step) {
+                    Group next;
+                    if (step + 1 < stop) next = load(step + 1);
+                    __builtin_amdgcn_sched_barrier(0);
+                    Fp16Fragment b[P];
                     #pragma unroll
-                    for (int m = 0; m < MT; ++m) {
-                        if (m && 16 * m >= available) continue;
-                        uint8_t sb = current.a_scale[m];
-                        uint64_t bytes = current.x[m] >> (16 * (lane >> 4));
-                        auto a = operand((bytes & 0xffff) | ((bytes >> 16) & 0xffff0000), e4m3fn_to_fp16_bits(sb), lane);
+                    for (int proj = 0; proj < P; ++proj) {
+                        uint32_t mine = lookup<L>(current.words[proj], current.before[proj], pos.shift, table + (NT == 1 ? 0 : proj * size));
+                        if constexpr (Dump) {
+                            const int64_t k = int64_t(weights.groups) * 16;
+                            if (n < weights.rows) {
+                                auto* out = weights.dump + ((int64_t(e) * P + proj) * weights.rows + (n & ~1)) * k
+                                            + int64_t(current.original) * 16 + quartet * 4;
+                                uint32_t hi = (mine >> 4) & 0x0f0f0f0f, lo = mine & 0x0f0f0f0f;
+                                __builtin_memcpy(out, &hi, 4);
+                                __builtin_memcpy(out + k, &lo, 4);
+                            }
+                        } else {
+                            uint32_t peer = __shfl_xor(mine, 1, 32);
+                            int shift = parity ? 0 : 4;
+                            uint32_t low = pack_quartet(parity ? peer : mine, shift);
+                            uint32_t high = pack_quartet(parity ? mine : peer, shift);
+                            int si = (current.scale[proj] >> shift) & 15;
+                            auto sb = __shfl(int(lut[proj]), si, 16);
+                            b[proj] = operand(low | (high << 16), sb, lane);
+                        }
+                    }
+                    if constexpr (!Dump) {
                         #pragma unroll
-                        for (int proj = 0; proj < P; ++proj)
-                            acc[proj][m] = wmma_f32_fp16(a, b[proj], acc[proj][m]);
+                        for (int m = 0; m < MT; ++m) {
+                            if (m && 16 * m >= available) continue;
+                            uint8_t sb = current.a_scale[m];
+                            uint64_t bytes = current.x[m] >> (16 * (lane >> 4));
+                            auto a = operand((bytes & 0xffff) | ((bytes >> 16) & 0xffff0000), e4m3fn_to_fp16_bits(sb), lane);
+                            #pragma unroll
+                            for (int proj = 0; proj < P; ++proj)
+                                acc[proj][m] = wmma_f32_fp16(a, b[proj], acc[proj][m]);
+                        }
+                    }
+                    if (step + 1 < stop) current = next;
+                }
+                s = stop;
+            }
+            if constexpr (!Dump) if (n < setup.rows) {
+                const auto& out = *phase_args();
+                #pragma unroll
+                for (int m = 0; m < MT; ++m) {
+                    #pragma clang loop unroll(disable)
+                    for (int i = 0; i < 8; ++i) {
+                        int offset = 16 * m + Wmma::wmma_c_row(lane, i);
+                        if (offset >= available) continue;
+                        int pos = begin + offset;
+                        if (splits > 1) {
+                            #pragma unroll
+                            for (int proj = 0; proj < P; ++proj)
+                                out.partials[((int64_t(slice * P + proj) * out.routes + pos) * out.rows) + n] = acc[proj][m][i];
+                        } else {
+                            int row = P == 1 && out.sorted ? out.sorted[pos] : pos;
+                            out.out[int64_t(row) * out.rows + n] = output<P>(out, acc[0][m][i], acc[P-1][m][i], scale, pos);
+                        }
                     }
                 }
-                if (step + 1 < stop) current = next;
-            }
-            s = stop;
-        }
-        if constexpr (!Dump) if (n < setup.rows) {
-            const auto& out = *phase_args();
-            const Ratios<P> scale(out, e);
-            #pragma unroll
-            for (int m = 0; m < MT; ++m) {
-                #pragma clang loop unroll(disable)
-                for (int i = 0; i < 8; ++i) {
-                    int offset = 16 * m + Wmma::wmma_c_row(lane, i);
-                    if (offset >= available) continue;
-                    int pos = begin + offset;
-                    if (splits > 1) {
-                        #pragma unroll
-                        for (int proj = 0; proj < P; ++proj)
-                            out.partials[((int64_t(slice * P + proj) * out.routes + pos) * out.rows) + n] = acc[proj][m][i];
-                    } else {
-                        int row = P == 1 && out.sorted ? out.sorted[pos] : pos;
-                        out.out[int64_t(row) * out.rows + n] = output<P>(out, acc[0][m][i], acc[P-1][m][i], scale, pos);
-                    }
-                }
             }
         }
+        if (!flat) break;
+        range.item += tile / tiles;
+        range.first = tile % tiles;
     }
 #endif
 }
@@ -456,7 +466,7 @@ inline hipError_t launch(Params p, int projections, int tables, bool dump, hipSt
         void* args[] = {&p, &shape.splits, &chunks};
         return hipLaunchKernel(reinterpret_cast<const void*>(fn), grid, dim3(128 / V), args, 0, stream);
     };
-    if (p.rows % 4 == 0 && uintptr_t(p.out) % 8 == 0) return reduce(std::integral_constant<int, 4>{});
+    if (p.rows % 4 == 0 && uintptr_t(p.out) % 8 == 0 && uintptr_t(p.partials) % 16 == 0) return reduce(std::integral_constant<int, 4>{});
     return reduce(std::integral_constant<int, 1>{});
 }
 

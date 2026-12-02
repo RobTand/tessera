@@ -7,7 +7,7 @@
 int main() {
     using tessera::rdna::a4::launch_shape;
     auto tail = launch_shape(4096, 128, 1, 1, 256, 0, false, 32, [](int) { return 14; });
-    assert(tail.mt == 4 && tail.splits == 4 && tail.blocks == 128);
+    assert(tail.mt == 4 && tail.splits == 1 && tail.blocks == 128);
     // Supply hypothetical kernel occupancies for both WGP counts. Four
     // Wave32 waves per block and 64 waves per WGP permit at most 16 blocks.
     for (int wgps : {20, 32}) for (int L : {10, 12, 14}) {
@@ -23,6 +23,21 @@ int main() {
         auto wide = launch_shape(4096, 128, 1, 1, 256, 0, false, wgps, occupancy);
         assert(wide.mt == 4 && wide.splits == 1);
     }
+    using namespace tessera::rdna::a4;
+    for (unsigned splits : {1u, 2u}) {
+        int seen[2][3][4] = {};
+        for (unsigned y = 0; y < 4; ++y) for (unsigned x = 0; x < 3; ++x) {
+            auto range = work_range(x, 3, y, 4, splits, 3, 4, false);
+            assert(range.item < 3 && range.first < 4);
+            for (unsigned n = range.first; n < 4; n += range.stride) ++seen[y % splits][range.item][n];
+        }
+        for (unsigned slice = 0; slice < splits; ++slice)
+            for (auto& item : seen[slice]) for (int visits : item) assert(visits == 1);
+    }
+    for (unsigned x = 0; x < 12; ++x) {
+        auto range = work_range(x, 12, 0, 1, 1, 7, 6, true);
+        assert(range.item * 6 + range.first == x && range.stride == 12);
+    }
     for (int nt : {1, 2}) {
         int budget = 32 * 8 / nt;
         auto plan = [&](int n, int m, int p, int g=32, int bm=0) {
@@ -31,7 +46,7 @@ int main() {
         for (int m : {0, 1, 16, 17, 32, 33, 64, 65}) for (int p : {1, 2}) {
             auto s = plan(66, m, p);
             assert(s.mt == (m <= 16 ? 1 : (m <= 32 || p == 2 ? 2 : 4)));
-            assert(s.splits == (m > 0 ? 4 : 1));
+            assert(s.splits == (m == 0 || m > 64 ? 1 : m <= 8 ? 4 : 2));
             assert(s.blocks * s.splits <= unsigned(budget));
         }
         for (int split : {1, 2, 4, 8}) assert(plan(64 * budget / split, 1, 1, 256).splits == split);
@@ -41,7 +56,11 @@ int main() {
         assert(plan(64 * budget, 128, 1).mt == 4);
         for (int m : {64, 128}) {
             auto dense = plan(4096, m, 1);
-            assert(dense.blocks * dense.splits >= unsigned(budget));
+            assert(dense.splits == (m == 64 ? 2 : 1));
+        }
+        for (int routes : {8, 64}) {
+            auto balanced = launch_shape(2048, routes, 8, 1, 256, 16, false, 32, [](int) { return 12; });
+            assert(balanced.splits == 1 && balanced.capacity == 128);
         }
         for (int bm : {16, 32, 64}) {
             auto s = plan(66, 257, 1, 35, bm);
@@ -158,7 +177,8 @@ __global__ void reference_dots(const uint16_t* acts, const uint16_t* weights, co
 #endif
 }
 
-static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_only = false, bool global_table = false, float limit = 2.117f, int G = 8, int N = 70) {
+static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_only = false, bool global_table = false, float limit = 2.117f, int G = 8, int N = 70,
+                     int live_slices = 0, int guard = 0, int partial_offset = 0) {
     const int T = (N + 63) / 64;
     const int K = 16 * G;
     const int top = E == 1 ? 1 : 3, routes = M * top, size = 1 << L;
@@ -167,6 +187,7 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
     int device;
     check(hipGetDevice(&device));
     check(device_shape(device, L, NT, N, routes, E, P, G, bm, dump_only, shape));
+    if (live_slices) shape.splits = 4;
     std::mt19937 gen(1049 + L);
     std::vector<int32_t> words, perm, sums;
     std::vector<int64_t> expert_offsets{0};
@@ -257,7 +278,7 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
     for (auto& v : as) v = 0x30 + gen() % 16;
     for (auto& v : weights) v = (1 + gen() % 9) * .0931f;
     // Canaries surround the output. In particular M=0 must leave both intact.
-    int guard = N % 4 == 0 ? 4 : 1;
+    if (!guard) guard = N % 4 == 0 ? 4 : 1;
     std::vector<uint16_t> expected(routes * N + guard + 1, 0xdead);
     Buffer<uint16_t> out(expected);
     Buffer<float> globals(scales), rw(weights);
@@ -266,10 +287,23 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
     a.weight_global = globals.ptr; a.scale_plane = pl.ptr; a.scale_lut = sl.ptr; a.input_global = 1.75f; a.a_scale = axs.ptr; a.route_weight = E > 1 && P == 1 ? rw.ptr : nullptr;
     a.x = ax.ptr; a.out = out.ptr + guard;
     if (E > 1) { a.offsets = off.ptr; a.sorted = sort.ptr; a.prefix = pre.ptr; }
-    Buffer<float> partials(std::vector<float>(shape.splits == 1 ? 0 : shape.splits * P * routes * N, NAN));
-    a.partials = partials.ptr;
+    if (live_slices) {
+        shape.blocks = prefix.back();
+        shape.capacity = live_slices * prefix.back() * T;
+    }
+    Buffer<float> partials(std::vector<float>(shape.splits == 1 ? 0 : partial_offset + shape.splits * P * routes * N, NAN));
+    if (partials.size) a.partials = partials.ptr + partial_offset;
     check(launch(a, P, NT, false, nullptr, shape));
     auto actual = out.read();
+    if (live_slices) {
+        auto values = partials.read();
+        int written = live_slices == 1 ? 0 : live_slices * P * routes * N;
+        for (int i = 0; i < int(values.size()); ++i)
+            if (std::isfinite(values[i]) != (i >= partial_offset && i < partial_offset + written)) {
+                std::fprintf(stderr, "live slices %d wrote unexpected partial at %d\n", live_slices, i);
+                std::exit(1);
+            }
+    }
     if (shape.splits > 1) {
         for (int slices : {2, 1}) {
             check(hipMemcpy(out.ptr, expected.data(), expected.size() * sizeof(uint16_t), hipMemcpyHostToDevice));
@@ -385,6 +419,12 @@ int main() {
     for (int m : {1, 2, 4, 8, 16, 32, 64, 128})
         for (int p : {1, 2}) exercise(14, 1, p, 1, m, 0, false, true, INFINITY, 35);
     for (int p : {1, 2}) exercise(14, 4, p, p, 65, p == 1, false, false, INFINITY, 64, 132);
+    for (int live : {1, 2}) exercise(12, 4, 2, 2, 2, 0, false, false, INFINITY, 32, 256, live);
+    for (int p : {1, 2}) {
+        exercise(12, 1, p, 1, 4, 0, false, true, INFINITY, 32, 132);
+        exercise(12, 1, p, 1, 4, 0, false, true, INFINITY, 32, 132, 0, 1);
+        exercise(12, 1, p, 1, 4, 0, false, true, INFINITY, 32, 132, 0, 4, 1);
+    }
     sums();
     std::printf("PASS %zu E2M1 nibbles and BF16 outputs\n", comparisons);
 }

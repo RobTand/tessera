@@ -40,12 +40,21 @@ A4_HD constexpr TileRange tile_range(unsigned block, unsigned blocks, unsigned i
     unsigned stride = per + first, local = first ? block : block - wide;
     return {(first ? 0 : extra) + local / stride, local % stride, stride};
 }
+
+A4_HD constexpr TileRange work_range(unsigned x, unsigned blocks, unsigned y, unsigned planned,
+                                     unsigned splits, unsigned items, unsigned tiles, bool flat) {
+    const unsigned shift = __builtin_ctz(splits);
+    x += blocks * (y >> shift);
+    blocks *= planned >> shift;
+    return flat ? TileRange{x / tiles, x % tiles, blocks} : tile_range(x, blocks, items);
+}
 #undef A4_HD
 
 template<class Occupancy>
 inline LaunchShape launch_shape(int rows, int routes, int experts, int p, int groups, int routed_bm,
                                 bool dump, int wgps, Occupancy active_blocks_per_wgp) {
     const int row_tiles = (rows - 1) / 64 + 1;
+    // Eager routing offers bm when peak > bm / 2: a half-width tile cannot hold that expert.
     const int mt = dump ? 1 : routed_bm ? routed_bm / 16 : routes <= 16 ? 1 : (p == 2 || routes <= 32 ? 2 : 4);
     const int capacity = wgps * active_blocks_per_wgp(mt);
     const int bm = 16 * mt;
@@ -53,12 +62,20 @@ inline LaunchShape launch_shape(int rows, int routes, int experts, int p, int gr
     int active = routes < experts ? routes : experts;
     int64_t items = dump ? experts : routed_bm ? active + (routes - active) / bm : minimum;
     const int64_t tiles = items * row_tiles;
-    const int max_slices = !routed_bm && routes <= 8 ? 16 : 8;
+    // Four 128-thread blocks place four Wave32 waves on each SIMD of a four-SIMD WGP.
+    const int target = capacity < 4 * wgps ? capacity : 4 * wgps;
+    // Per output column, FP32 partials cost 8*M bytes and packed weights cost K_slice*R/16.
+    // Their traffic ratio is 128*M/(K_slice*R).
+    const int max_slices = routed_bm ? 8 : routes <= 8 ? 16 : routes <= 64 ? 2 : 1;
     const int limit = groups / 8 < max_slices ? groups / 8 : max_slices;
-    const int splits = dump || !routes ? 1 : slice_count(minimum * row_tiles, capacity, limit);
-    int64_t cap = routed_bm ? capacity : capacity / splits;
-    if (cap < items) cap = items;
-    return {mt, splits, capacity, tiles, unsigned(tiles < (routed_bm ? cap : 2 * cap) ? tiles : cap)};
+    const bool refine = routed_bm && routes <= bm && tiles < target;
+    const int64_t plan_tiles = refine ? minimum * row_tiles : tiles;
+    const int splits = dump || !routes ? 1 : slice_count(plan_tiles, !routed_bm && routes <= 8 ? capacity : target, limit);
+    int64_t cap = (refine ? target : capacity) / splits;
+    if (routed_bm || dump) {
+        if (cap < items) cap = items;
+    } else if (tiles < 2 * cap) cap = tiles;
+    return {mt, splits, target, tiles, unsigned(tiles < cap ? tiles : cap)};
 }
 
 }  // namespace tessera::rdna::a4

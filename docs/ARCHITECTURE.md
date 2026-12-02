@@ -610,23 +610,37 @@ before it consumes the current group. Single-M-tile compute kernels on
 `gfx1201` use non-temporal word loads. `gfx1151` uses cached loads.
 
 Dense and routed down use 16, 32 or 64 activation rows per tile. Gate/up uses
-16 or 32. Eager routing uses the largest expert count. Graph capture chooses
+16 or 32. Eager routing adds width `bm` when `peak > bm // 2`. The largest
+expert then needs more than one tile at half that width. Graph capture chooses
 a fixed width from the route and expert counts. Eager calls and graph replays
 both compute the live prefix on the device. The input word plane needs 16-byte
 alignment. A routed call must supply a prefix for a supported width.
-Adjacent blocks share one route tile. Each block keeps its expert table across
-its assigned output tiles and skips empty groups of 16 activation rows.
 
-HIP reports the register and wave limit of the selected kernel with zero dynamic
-LDS. Each launch supplies exactly `Pt * 2**L` bytes of dynamic LDS. The block
-budget uses the smaller of the HIP limit and the number of tablesets that fit
-in a WGP. The launcher caches this limit per device and kernel.
-Split-K fills unused block capacity in powers of two, with at least eight K
-groups per slice. Dense calls with at most eight rows can use 16 slices.
-Other calls can use eight. Routed kernels read the live tile count from the
-device prefix. A single slice writes the output directly.
-Aligned four-column reductions sum four adjacent partials per lane. Both
-reduction widths apply the expert's rounded FP32 scale ratios before BF16 output.
+The block capacity is the WGP count times the smaller of two limits. HIP reports
+the kernel's register and wave limit with zero dynamic LDS. The LDS limit is
+`floor(2 * CU_LDS / (Pt * 2**L))` blocks per WGP.
+
+For each output column, a slice writes and rereads an FP32 partial for each
+of M activation rows (8 * M bytes). Its packed weights use R bits per pair
+of outputs, or `K_slice * R / 16` bytes per output column. The ratio of
+partial traffic to packed weight traffic is `128 * M / (K_slice * R)`.
+Here K_slice counts input columns per slice. Dense calls with 9..64 rows use at most two slices. Larger calls
+use one. Calls with up to eight rows can use 16 slices to reach resident
+capacity. Each split leaves at least eight K groups per slice.
+For larger dense calls and routed calls, the target is the smaller of capacity
+and four blocks per WGP. Four 128-thread blocks give four Wave32 waves per
+SIMD on a four-SIMD WGP.
+
+Dense blocks stride over the flat grid of activation and output tiles. A grid
+shorter than twice the resident capacity per slice launches one block per tile.
+Routed blocks keep one activation tile and its expert table. The host plans from
+the routed tile bound. If that bound is below the target and all routes fit
+one activation tile, it can plan extra slices for a single live expert. The
+device recomputes the split count from the live prefix. Surplus Y groups
+supply more X blocks per live slice. A planned single slice needs
+no partial buffer or reducer. A live single slice writes output directly.
+The reducer uses four columns when the row width and both pointers permit
+aligned vector access. It uses one column otherwise.
 The reduction sums FP32 partials in slice order before the epilogue. Changes
 in batch size, routing or device can change that order. The same input can
 therefore round to different BF16 outputs on `gfx1151` and `gfx1201`.
