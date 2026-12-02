@@ -10,6 +10,7 @@ from __future__ import annotations
 import importlib.util
 import json
 from pathlib import Path
+import subprocess
 
 import pytest
 
@@ -190,22 +191,117 @@ def test_the_remote_run_targets_tessera_on_the_pinned_image():
     assert 'BUILDBUDDY_API_KEY' not in json.dumps(request)
 
 
-def test_the_required_checks_need_scopes_bazel_and_the_boundary():
-    good = {'bazel': {'result': 'success', 'outputs': {'scopes_uploaded': 'true', 'tests': 'success'}},
+@pytest.mark.parametrize('metadata', [
+    'checking_base_sha: {sha}\n',
+    '---\ndraft_pr_number: 42\nchecking_base_sha: "{sha}"\n...\n',
+    "batch_pr_number: 42\nchecking_base_sha: '{sha}'\n",
+])
+def test_batch_refs_use_the_checking_base_in_the_first_yaml_block(metadata):
+    base, head = 'a' * 40, 'b' * 40
+    body = f"Batch\n```yaml\n{metadata.format(sha=base)}```\n```yaml\nchecking_base_sha: {'c' * 40}\n```\n"
+    event = batch_event(head, body)
+    assert remote_gate.extract_checking_base_sha(metadata.format(sha=base)) == base
+    assert remote_gate.resolve_git_refs(event, batch_draft=True, merge_sha='',
+                                        notes_reader=lambda *_: '') == (base, head)
+
+
+def batch_event(head, body):
+    return {'pull_request': {'head': {'sha': head, 'ref': 'mergify/merge-queue/master/42'},
+                             'base': {'sha': 'd' * 40}, 'body': body}}
+
+
+@pytest.fixture
+def merge_history(tmp_path):
+    origin = tmp_path / 'origin'
+    checkout = tmp_path / 'checkout'
+    origin.mkdir()
+
+    def git(*args, root=origin):
+        return subprocess.check_output(['git', '-c', 'user.name=Gate Test', '-c', 'user.email=gate@example.invalid',
+                                        '-c', 'commit.gpgsign=false', *args],
+                                       cwd=root, text=True).strip()
+
+    git('init', '-q', '-b', 'master')
+    git('commit', '-q', '--allow-empty', '-m', 'base')
+    git('switch', '-q', '-c', 'feature')
+    git('commit', '-q', '--allow-empty', '-m', 'feature')
+    git('switch', '-q', 'master')
+    git('commit', '-q', '--allow-empty', '-m', 'current master')
+    base = git('rev-parse', 'HEAD')
+    git('clone', '-q', '--branch', 'feature', str(origin), str(checkout))
+    git('merge', '-q', '--no-ff', '-m', 'merge the feature', 'feature')
+    return git, checkout, base, git('rev-parse', 'HEAD')
+
+
+def test_batch_refs_fetch_the_git_note_and_prefer_it_to_the_body(merge_history):
+    git, checkout, base, head = merge_history
+    event = batch_event(head, f"```yaml\nchecking_base_sha: {'c' * 40}\n```\n")
+    ref = event['pull_request']['head']['ref']
+    git('notes', f'--ref=mergify/{ref}', 'add', '-m', f'checking_base_sha: {base}', head)
+    git('fetch', '-q', 'origin', head, root=checkout)
+    assert remote_gate.resolve_git_refs(event, batch_draft=True, merge_sha='', root=checkout) == (base, head)
+
+
+@pytest.mark.parametrize('body', [None, 'No metadata', '```yaml\ndraft_pr_number: 42\n```',
+                                  '```yaml\nchecking_base_sha: "123"\n```',
+                                  f"```yaml\nchecking_base_sha: '{'a' * 40}\"\n```",
+                                  f"```yaml\nother:\n  checking_base_sha: {'a' * 40}\n```"])
+def test_batch_refs_refuse_missing_or_invalid_checking_base(body):
+    with pytest.raises(remote_gate.RemoteError, match='checking_base_sha'):
+        remote_gate.resolve_git_refs(batch_event('b' * 40, body), batch_draft=True, merge_sha='',
+                                     notes_reader=lambda *_: 'checking_base_sha: invalid')
+
+
+def test_batch_refs_refuse_an_invalid_head():
+    with pytest.raises(remote_gate.RemoteError, match=r'pull_request\.head\.sha'):
+        remote_gate.resolve_git_refs(batch_event('B' * 40, None), batch_draft=True, merge_sha='')
+
+
+def test_ordinary_refs_fetch_the_merge_commit_and_use_its_first_parent(merge_history):
+    git, checkout, base, merge = merge_history
+    feature = git('rev-parse', 'HEAD', root=checkout)
+    assert base != feature
+    with pytest.raises(subprocess.CalledProcessError):
+        git('cat-file', '-e', merge, root=checkout)
+    assert remote_gate.resolve_git_refs({}, batch_draft=False, merge_sha=merge, root=checkout) == (base, merge)
+    git('remote', 'remove', 'origin', root=checkout)
+    assert remote_gate.resolve_git_refs({}, batch_draft=False, merge_sha=merge, root=checkout) == (base, merge)
+    assert git('rev-parse', 'HEAD', root=checkout) == feature
+
+
+@pytest.mark.parametrize('merge_sha', ['HEAD', 'F' * 40, 'f' * 39])
+def test_ordinary_refs_refuse_an_invalid_merge_sha(merge_sha):
+    with pytest.raises(remote_gate.RemoteError, match='--merge-sha'):
+        remote_gate.resolve_git_refs({}, batch_draft=False, merge_sha=merge_sha)
+
+
+def test_git_refs_cli_writes_base_and_head(merge_history, monkeypatch, capsys, tmp_path):
+    _, checkout, base, merge = merge_history
+    event = tmp_path / 'event.json'
+    event.write_text('{}')
+    output = tmp_path / 'github-output'
+    monkeypatch.setenv('GITHUB_EVENT_PATH', str(event))
+    monkeypatch.setenv('GITHUB_OUTPUT', str(output))
+    monkeypatch.setattr(remote_gate, 'ROOT', checkout)
+    assert remote_gate.main(['git-refs', '--batch-draft', 'false', '--merge-sha', merge]) == 0
+    assert output.read_text() == capsys.readouterr().out == f'base={base}\nhead={merge}\n'
+
+
+def test_the_required_checks_need_bazel_and_the_boundary():
+    good = {'bazel': {'result': 'success', 'outputs': {'tests': 'success'}},
             'boundary': {'result': 'success'}}
     remote_gate.aggregate(good)
     for broken in ({**good, 'boundary': {'result': 'failure'}},
-                   {**good, 'bazel': {'result': 'success', 'outputs': {'scopes_uploaded': 'false', 'tests': 'success'}}},
-                   {**good, 'bazel': {'result': 'success', 'outputs': {'scopes_uploaded': 'true', 'tests': 'failure'}}}):
+                   {**good, 'bazel': {'result': 'success', 'outputs': {'tests': 'failure'}}},
+                   {**good, 'bazel': {'result': 'success'}}):
         with pytest.raises(RuntimeError):
             remote_gate.aggregate(broken)
 
 
-def test_required_checks_reject_a_failed_final_scan_after_tests_and_scopes_pass():
-    needs = {'bazel': {'result': 'failure',
-                       'outputs': {'scopes_uploaded': 'true', 'tests': 'success'}},
+def test_required_checks_reject_a_failed_final_scan_after_tests_pass():
+    needs = {'bazel': {'result': 'failure', 'outputs': {'tests': 'success'}},
              'boundary': {'result': 'success'}}
-    with pytest.raises(RuntimeError):
+    with pytest.raises(RuntimeError, match='Bazel job failed'):
         remote_gate.aggregate(needs)
 
 
@@ -231,14 +327,44 @@ def test_postmerge_retains_detection_failure_without_fabricating_selection():
     assert all(set(row['tests']) == TESTS for row in result['full_populations'].values())
 
 
-def test_the_workflow_keeps_its_check_names_refs_and_scopes():
+def test_the_workflow_keeps_its_check_names_and_uses_local_git_refs():
     text = (ROOT / '.github/workflows/gate.yml').read_text()
     assert '    name: pr-gate\n' in text and '    name: gate\n' in text
-    assert 'action: scopes-git-refs' in text and 'action: scopes-upload' in text
+    for job, next_job in [('bazel', 'boundary'), ('boundary', 'pr-gate')]:
+        steps = text.split(f'\n  {job}:\n', 1)[1].split(f'\n  {next_job}:\n', 1)[0]
+        assert 'python3 tools/ci/remote_gate.py git-refs --event "$GITHUB_EVENT_PATH"' in steps
+    for removed in ('Mergifyio/gha-mergify-ci', 'scopes-upload', 'MERGIFY_TOKEN'):
+        assert removed not in text
     assert 'schedule:' not in text and 'workflow_dispatch:' in text  # a timer on dl380g10 starts the record (#1739)
     assert "    if: github.event_name == 'workflow_dispatch'\n    runs-on: ubuntu-24.04\n    timeout-minutes: 335" in text
     assert 'labeled' not in text
     assert 'check_no_secret_leak.py' in text or 'check-no-secret-leak' in text
+
+
+def test_mergify_checks_speculative_batches_and_keeps_the_tl3b_contract():
+    text = (ROOT / '.mergify.yml').read_text()
+    commands = text.split('\ncommands_restrictions:\n', 1)[1].split('\nmerge_queue:\n', 1)[0]
+    queue_rules = text.split('\nqueue_rules:\n', 1)[1].split('\npull_request_rules:\n', 1)[0]
+    assert '\nscopes:' not in '\n' + text
+    # With skip_intermediate_results, a passing batch merges earlier batches whose diffs checking_base_sha omits.
+    assert 'skip_intermediate_results' not in text
+    assert queue_rules.startswith('  - name: quarantine\n')
+    assert '\n  - name: default\n' in queue_rules
+    quarantine_rule, default_rule = queue_rules.split('\n  - name: default\n', 1)
+    assert '      - files = tools/ci/gate_quarantine.json\n' in quarantine_rule
+    assert '    batch_size: 1\n' in quarantine_rule
+    assert '      - files != tools/ci/gate_quarantine.json\n' in default_rule
+    assert '    batch_size: 4\n' in default_rule
+    for rule in (quarantine_rule, default_rule):
+        for entry in ('label = queue', 'check-success = branch rule', 'check-success = pr-gate',
+                      'check-success = gate', 'max_checks_retries: 1', 'checks_timeout: 30 minutes'):
+            assert entry in rule
+    for entry in ('mode: serial', 'max_parallel_checks: 2',
+                  'queued_label: queued', 'dequeued_label: dequeued'):
+        assert entry in text
+    for command in ('queue', 'requeue'):
+        assert f'  {command}:\n    conditions:\n      - or:\n' in commands
+    assert commands.count('sender=tl3-robtand[bot]') == commands.count('sender-permission>=write') == 2
 
 
 def test_impacted_output_is_read_in_either_form():
@@ -631,7 +757,6 @@ def test_python_runner_warns_without_overriding_assertions_or_timeouts(
 def test_generated_input_failure_matches_final_verdict(
         tmp_path, monkeypatch, mode, checker, message, stale):
     import shutil
-    import subprocess
 
     root = tmp_path / 'workspace'
     (root / 'tools/ci').mkdir(parents=True)
