@@ -174,21 +174,23 @@ def main():
             print(arm, i, flush=True)
         if arm == "BF16" and args.prefill_control:
             diagnostic = dict(bos_id=dst.bos_token_id, first_tokens=[seq[0] for seq in seqs])
-            bos_losses = []
+            bos_losses, full_losses = [], []
             for i, seq in enumerate(seqs):
                 ids = torch.tensor([seq], device="cuda")
                 targets = ids[:, 129:].T
                 with_bos = torch.cat((ids.new_tensor([[dst.bos_token_id]]), ids[:, :-1]), dim=1)
                 logits = model(with_bos, use_cache=False, logits_to_keep=64).logits[0]
                 bos_losses.extend((-logits.double().log_softmax(-1).gather(1, targets)).flatten().tolist())
+                full = model(ids[:, :-1], use_cache=False, logits_to_keep=64).logits[0]
+                full_losses.extend((-full.double().log_softmax(-1).gather(1, targets)).flatten().tolist())
                 if i == 0:
-                    full = model(ids[:, :-1], use_cache=False, logits_to_keep=64).logits[0]
                     cached = torch.cat([teacher[i, j] for j in range(128, 192)]).cuda()
                     kl, agreement, loss = score(full, cached, targets)
                     diagnostic.update(max_abs_logit_delta=(full.float()-cached.float()).abs().max().item(),
                                       mean_kl_full_to_cached=kl.mean().item(), top1_matches=agreement.sum().item(),
                                       cached_ppl=loss.mean().exp().item(),
                                       full_ppl=score(full, full, targets)[2].mean().exp().item())
+            diagnostic["full_no_bos_ppl"] = math.exp(sum(full_losses) / len(full_losses))
             diagnostic["full_bos_ppl"] = math.exp(sum(bos_losses) / len(bos_losses))
             record["bf16_diagnostic"] = diagnostic
         stats = summary([row for prompt in positions for row in prompt])
