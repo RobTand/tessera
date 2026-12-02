@@ -502,3 +502,32 @@ def test_both_scan_spellings_are_one_answer(rate, monkeypatch):
 
     assert torch.equal(flat_states, loop_states) and flat_sse == loop_sse
     assert torch.equal(loop_states, ref_states) and loop_sse == ref_sse
+
+
+def test_fused_skips_sse_work_when_only_states_are_requested(monkeypatch):
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    class SseWork(TorchDispatchMode):
+        def __init__(self):
+            super().__init__()
+            self.ops = []
+
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            result = func(*args, **(kwargs or {}))
+            if (func.overloadpacket == torch.ops.aten.sum
+                    or isinstance(result, torch.Tensor) and result.dtype == torch.float64):
+                self.ops.append(str(func))
+            return result
+
+    monkeypatch.setenv("TESSERA_WINDOW_GRAPH", "0")
+    targets = torch.tensor([[4096., 1., 1.]], device="cuda")
+    vectors = torch.zeros(16, 1, device="cuda")
+    with SseWork() as scored:
+        states, sse = viterbi_window(targets, vectors, 4, 2, chunk=2, impl="fused")
+    # The first chunk rounds 2**24 + 1 to 2**24 in fp32. The fp64 sum keeps the last 1.
+    assert sse == 2**24 + 1
+    assert scored.ops.count("aten.sum.default") == 2
+    with SseWork() as unscored:
+        got, cost = viterbi_window(targets, vectors, 4, 2, chunk=2, impl="fused", want_sse=False)
+    assert torch.equal(got, states) and cost is None
+    assert not unscored.ops, ", ".join(unscored.ops)

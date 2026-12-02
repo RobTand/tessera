@@ -92,7 +92,7 @@ GEMM_SYMBOL = ROUTES[TESSERA_FP8]["gemm_symbol"]
 #: admits unless ``TESSERA_DENSE_FUSED=0``.
 DENSE_LAUNCH = (WINDOW_GEMM_SYMBOL, DECODER_NATIVE_WINDOW_GEMM)
 #: ``DENSE_FUSED_MMA_E4M3_LAUNCH`` is the same identity on the E4M3
-#: instruction's library (the default; ``TESSERA_FUSED_E4M3_MMA=f16`` takes
+#: instruction's library (the default on sm_89 and later; ``TESSERA_FUSED_E4M3_MMA=f16`` takes
 #: the 16-bit library's pair instead), a third pair; it entered
 #: ``scheme.EXPERIMENTAL_LAUNCHES`` at contract v46 and left it at v47, when
 #: served censuses on both E4M3 cell images earned it the dense cells.

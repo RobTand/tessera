@@ -70,13 +70,40 @@ def impl(monkeypatch):
 def test_decode_mixed_or_capture_never_enters_native(impl,monkeypatch,scope,capturing):
     import torch
     module,instance=impl;instance._tessera_mla_context=(scope,object())
-    monkeypatch.setattr(torch.cuda,'is_current_stream_capturing',lambda:capturing)
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    current = torch.device('cuda:0')
+    q = SimpleNamespace(shape=(2048,32,512), is_cuda=capturing,
+                        device=torch.device('cuda:1' if capturing else 'cpu'))
+
+    @contextmanager
+    def device(selected):
+        nonlocal current
+        previous, current = current, selected
+        try:
+            yield
+        finally:
+            current = previous
+
+    def capture():
+        assert current == q.device, f'capture query on {current} for {q.device}'
+        return True
+
+    monkeypatch.setattr(torch.cuda, 'device', device)
+    monkeypatch.setattr(torch.cuda, 'is_current_stream_capturing', capture)
     sentinel=object();calls=[]
     monkeypatch.setattr(module.FlashInferMLASparseSM120Impl,'_run_mqa_kernel',lambda self,*args:calls.append(args) or sentinel)
     monkeypatch.setattr(module,'library_for_device',lambda *args:pytest.fail('unsupported route entered native'))
-    q=torch.empty(2048,32,512,dtype=torch.bfloat16)
+    if capturing:
+        assert 'capture' in instance._refusal(q, object(), object())
+    else:
+        instance._tessera_mla_context = (True, object())
+        assert 'device' in instance._refusal(q, object(), object())
+        instance._tessera_mla_context = (scope, object())
     assert instance._run_mqa_kernel(q,object(),object()) is sentinel
     assert len(calls)==1 and calls[0][0] is q
+    assert current == torch.device('cuda:0')
 
 
 def test_unknown_stock_source_stays_stock(impl,monkeypatch):
@@ -86,7 +113,15 @@ def test_unknown_stock_source_stays_stock(impl,monkeypatch):
     monkeypatch.setattr(module,'qualified_source_refusal',lambda:'unknown source')
     sentinel=object()
     monkeypatch.setattr(module.FlashInferMLASparseSM120Impl,'_run_mqa_kernel',lambda self,*args:sentinel)
-    assert instance._run_mqa_kernel(torch.empty(512,32,512),object(),object()) is sentinel
+    class Query:
+        shape = (512,32,512)
+        device = torch.device('cuda:1')
+        is_cuda = True
+
+    from contextlib import nullcontext
+    monkeypatch.setattr(torch.cuda, 'device', lambda dev: nullcontext())
+    assert instance._refusal(Query(), object(), object()) == 'unknown source'
+    assert instance._run_mqa_kernel(Query(),object(),object()) is sentinel
 
 
 def test_stock_calibrated_non_mg_plan_never_enters_native(impl,monkeypatch):
@@ -177,6 +212,6 @@ def test_dispatch_identifies_selected_schedule(impl,monkeypatch,reason,schedule)
     monkeypatch.setattr(module.torch.compiler,'is_compiling',lambda:False)
     monkeypatch.setattr(module.torch.cuda,'is_current_stream_capturing',lambda:False)
     monkeypatch.setattr(module.telemetry,'emit_route',lambda *a,**kw:rows.append(kw))
-    instance._emit(SimpleNamespace(shape=(512,32,512)),'stock' if reason else 'tessera_mla_prefill_mg_l0',reason)
+    instance._emit(SimpleNamespace(shape=(512,32,512), is_cuda=False),'stock' if reason else 'tessera_mla_prefill_mg_l0',reason)
     assert len(rows)==1
     assert rows[0]['kernel_schedule']==schedule

@@ -601,6 +601,21 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "multi_term_nvfp4",
+    srcs = [
+        "multi_term_nvfp4.py",
+    ],
+    data = [
+        "serving/csrc/multi_term_nvfp4.cu",
+    ],
+    deps = [
+        ":__init___cycle",
+        ":bf16_route_cycle",
+        ":serving/__init__",
+    ],
+)
+
+ts_py_library(
     name = "native_identity",
     srcs = [
         "native_identity.py",
@@ -763,6 +778,7 @@ ts_py_library(
         ":jit_build_lock",
         ":load_built",
         ":serving/__init__",
+        ":two_term_fp8",
         ":window_geometry",
     ],
 )
@@ -1263,6 +1279,23 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "sm86_regdirect",
+    srcs = [
+        "sm86_regdirect.py",
+    ],
+    data = [
+        "serving/csrc/sm86_regdirect.cu",
+    ],
+    deps = [
+        ":__init___cycle",
+        ":bf16_route_cycle",
+        ":jit_build_lock",
+        ":regdirect_routed",
+        ":serving/__init__",
+    ],
+)
+
+ts_py_library(
     name = "source_digest_cache",
     srcs = [
         "source_digest_cache.py",
@@ -1308,6 +1341,13 @@ ts_py_library(
     deps = [
         ":__init___cycle",
         ":errors",
+    ],
+)
+
+ts_py_library(
+    name = "two_term_fp8",
+    srcs = [
+        "two_term_fp8.py",
     ],
 )
 

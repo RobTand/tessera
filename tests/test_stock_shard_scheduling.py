@@ -54,7 +54,7 @@ def _write(src: Path, shards: dict[str, list[str]], tensors) -> None:
     if len(shards) > 1:
         (src / "model.safetensors.index.json").write_text(json.dumps(
             {"metadata": {"total_size": 0}, "weight_map": weight_map}))
-    (src / "config.json").write_text(json.dumps({"model_type": "test"}))
+    (src / "config.json").write_text(json.dumps({"architectures": ["Qwen3ForCausalLM"]}))
 
 
 def _export(tmp_path, monkeypatch, shards, tensors, out="out"):
@@ -82,6 +82,43 @@ def _stock_tensors(out: Path) -> dict[str, torch.Tensor]:
         with safe_open(str(out / shard), framework="pt") as handle:
             tensors[name] = handle.get_tensor(name)
     return tensors
+
+
+@pytest.mark.parametrize("architecture,rule", [
+    ("Glm5NextForConditionalGeneration", "model.language_model."),
+    ("Lfm2MoeForCausalLM", ".conv."),
+])
+def test_stock_export_refuses_mapped_architectures_before_planning(tmp_path, monkeypatch, architecture, rule):
+    (tmp_path / "config.json").write_text(json.dumps({"architectures": ["Qwen3ForCausalLM", architecture]}))
+    out = tmp_path / "out"
+    monkeypatch.setattr("sys.argv", ["export_stock_compressed.py", str(tmp_path), str(out)])
+    monkeypatch.setattr(stock, "build_plan", lambda *a: pytest.fail("stock export reached shard planning"))
+    with pytest.raises(ValueError) as caught:
+        stock.main()
+    for detail in (architecture, rule, "re:", "hf_to_vllm_mapper", "#1835"):
+        assert detail in str(caught.value)
+    assert not out.exists()
+
+
+def test_stock_export_keeps_identity_mapper_targets(tmp_path, monkeypatch):
+    src, out = tmp_path / "src", tmp_path / "out"
+    _write(src, {"model.safetensors": [Q]}, _tensors())
+    monkeypatch.setattr("sys.argv", ["export_stock_compressed.py", str(src), str(out), "--device", "cpu", "--fp8-rtn"])
+    stock.main()
+    config = json.loads((out / "config.json").read_text())
+    assert config["quantization_config"]["config_groups"]["group_0"]["targets"] == [
+        "re:^model[.]layers[.]0[.]self_attn[.]q_proj$"]
+    assert set(_stock_tensors(out)) == {Q, Q + "_scale"}
+
+
+def test_stock_export_requires_source_architectures(tmp_path, monkeypatch):
+    src, out = tmp_path / "src", tmp_path / "out"
+    _write(src, {"model.safetensors": [Q]}, _tensors())
+    (src / "config.json").write_text("{}")
+    monkeypatch.setattr("sys.argv", ["export_stock_compressed.py", str(src), str(out), "--device", "cpu", "--fp8-rtn"])
+    with pytest.raises(ValueError, match="architectures"):
+        stock.main()
+    assert not out.exists()
 
 
 def test_siblings_straddling_source_shards_export_the_single_shard_bytes(tmp_path, monkeypatch):
