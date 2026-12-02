@@ -147,8 +147,17 @@ def test_api_validation_and_loader(rd, monkeypatch):
         rd._extension(faux)
     monkeypatch.setattr(rdna_quant, "probed_platform_token", lambda *_: "gfx1151")
     monkeypatch.setattr(rdna_quant, "_load", lambda *args: args)
-    assert rd._extension(faux) == ("gfx1151", ("rdna_regdirect_a4.cu", "rdna_regdirect_a4.cuh"),
-                                   ("-ffp-contract=off",))
+    assert rd._extension(faux) == (
+        "gfx1151",
+        ("rdna_regdirect_a4.cu", "rdna_regdirect_a4.cuh", "rdna_regdirect_common.cuh"),
+        ("-ffp-contract=off",),
+    )
+
+
+def test_read_only_source_staging(rd, monkeypatch, tmp_path):
+    from _rdna_staging_check import assert_stages_and_hashes_transitive_includes
+
+    assert_stages_and_hashes_transitive_includes(rd, monkeypatch, tmp_path)
 
 
 def live():

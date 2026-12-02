@@ -200,7 +200,8 @@ def repack_bf16_unit(unit, *, device=None, tables=None, table_experts=None, tabl
 def _extension(x):
     from . import rdna_quant
 
-    return rdna_quant._extension(x, ("rdna_regdirect_bf16.cu", "rdna_regdirect_bf16.cuh"), ("-ffp-contract=off",))
+    return rdna_quant._extension(
+        x, ("rdna_regdirect_bf16.cu", "rdna_regdirect_bf16.cuh", "rdna_regdirect_common.cuh"), ("-ffp-contract=off",))
 
 
 def _weight_shape(weight):
