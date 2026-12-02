@@ -342,6 +342,37 @@ def test_worker_refusal_reports_the_measurement_reason():
     assert f"gw0 {verdict}" in refused["reason"], refused
 
 
+def test_controller_refusal_preserves_its_reason_over_verified_workers():
+    """An unverified controller must keep its own refusal reason instead of blaming verified workers."""
+    module = _module()
+    verified = {"verification": "verified", "sha256": "a" * 64,
+                "measurement_span": {"agrees": True}}
+    controller = {"verification": "unknown", "sha256": None,
+                  "measurement_span": {"agrees": False},
+                  "reason": "  source checkout is dirty\n"}
+
+    assert module.agreed_source(verified, {"gw0": verified, "gw1": verified})["verification"] == "verified"
+
+    refused = module.agreed_source(controller, {"gw0": verified, "gw1": verified})
+    assert refused["verification"] == "unknown", refused
+    assert refused["sha256"] is None, refused
+    assert refused["workers"] == {"gw0": "measured aaaaaaaaaaaa", "gw1": "measured aaaaaaaaaaaa"}
+    assert "controller did not establish a verified source identity. source checkout is dirty" in refused["reason"]
+    assert "did not agree on its source" not in refused["reason"]
+    assert "gw0 measured aaaaaaaaaaaa" in refused["reason"]
+    assert "gw1 measured aaaaaaaaaaaa" in refused["reason"]
+
+    # Non-string / missing controller reason plus a refused worker: no crash, no stray punctuation, both causes kept.
+    bad_worker = {"verification": "unknown", "sha256": None,
+                  "measurement_span": {"agrees": False}, "reason": "untracked file"}
+    bare_controller = {"verification": "unknown", "sha256": None,
+                       "measurement_span": {"agrees": False}, "reason": 123}
+    mixed = module.agreed_source(bare_controller, {"gw0": verified, "gw1": bad_worker})
+    assert mixed["reason"].startswith("controller did not establish a verified source identity; "), mixed
+    assert "gw1 did not establish a verified source identity. untracked file" in mixed["reason"]
+    assert "gw0 measured aaaaaaaaaaaa" in mixed["reason"]
+
+
 def test_a_worker_that_reports_only_its_entry_identity_establishes_nothing(tmp_path):
     """An entry identity is a seed; it was taken before the worker ran (#291).
 
