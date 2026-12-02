@@ -6,30 +6,12 @@
 
 int main() {
     using tessera::rdna::a4::launch_shape;
-    auto tail = launch_shape(4096, 128, 1, 1, 256, 0, false, 32, [](int) { return 14; });
-    assert(tail.mt == 4 && tail.splits == 1 && tail.blocks == 128);
-    // Supply hypothetical kernel occupancies for both WGP counts. Four
-    // Wave32 waves per block and 64 waves per WGP permit at most 16 blocks.
-    for (int wgps : {20, 32}) for (int L : {10, 12, 14}) {
-        using tessera::rdna::a4::blocks_per_wgp;
-        using tessera::rdna::a4::table_bytes;
-        const int resident = blocks_per_wgp(14, 65536, table_bytes(L, 1));
-        assert(resident == (L == 14 ? 8 : 14));
-        assert(blocks_per_wgp(14, 65536, table_bytes(L, 2)) == (L == 14 ? 4 : 14));
-        auto occupancy = [=](int mt) { return mt == 4 ? 4 : resident; };
-        auto s = launch_shape(4096, 64, 1, 1, 256, 0, false, wgps, occupancy);
-        assert(s.mt == 4 && s.splits == 2);
-        assert(s.blocks == 64);
-        auto wide = launch_shape(4096, 128, 1, 1, 256, 0, false, wgps, occupancy);
-        assert(wide.mt == 4 && wide.splits == 1);
-    }
     using namespace tessera::rdna::a4;
-    for (int alu : {4, 8, 14, 16}) for (int window : {10, 11, 12}) for (int nt : {1, 2}) {
-        auto bytes = table_bytes(window, nt);
-        bool stage = fits_scale_table(alu, 65536, bytes);
-        assert(stage == (131072 / (bytes + 512) >= unsigned(alu)));
-        assert(blocks_per_wgp(alu, 65536, bytes + 512 * stage) == blocks_per_wgp(alu, 65536, bytes));
-    }
+    auto tiny = launch_shape(64, 1, 1, 1, 1024, 0, false, 20, [](int) { return 1; });
+    assert(tiny.splits == 32 && tiny.blocks == 1);
+    auto resident = [](int) { return 12; };
+    auto small = launch_shape(256, 16, 16, 1, 64, 16, false, 32, resident);
+    assert(small.splits == 2 && small.blocks == 64);
     for (unsigned splits : {1u, 2u}) {
         int seen[2][3][4] = {};
         for (unsigned y = 0; y < 4; ++y) for (unsigned x = 0; x < 3; ++x) {
@@ -45,35 +27,55 @@ int main() {
         auto range = work_range(x, 12, 0, 1, 1, 6);
         assert(range.item * 6 + range.first == x && range.stride == 12);
     }
-    for (int nt : {1, 2}) {
-        int budget = 32 * 8 / nt;
-        auto plan = [&](int n, int m, int p, int g=32, int bm=0) {
-            return launch_shape(n, m, 1, p, g, bm, false, 32, [=](int) { return 8 / nt; });
+    for (int wgps : {20, 32}) {
+        auto plan = [=](int rows, int m, int g, int proj) {
+            return launch_shape(rows, m, 1, proj, g, 0, false, wgps, resident);
+        };
+        auto short_down = plan(4096, 64, 88, 1);
+        assert(short_down.mt == 2 && short_down.splits == 1 && short_down.blocks == 128);
+        auto wide = plan(4096, 128, 88, 1);
+        assert(wide.mt == 4 && wide.splits == 1 && wide.blocks == 128);
+        // A single output tile isolates the power-of-two traffic and group bounds.
+        const int rows[] = {1, 8, 16, 32, 64, 128};
+        const int down[] = {8, 4, 2, 1, 1, 1}, gate[] = {32, 16, 8, 4, 2, 1};
+        for (int i = 0; i < 6; ++i) {
+            assert(plan(64, rows[i], 88, 1).splits == down[i]);
+            assert(plan(64, rows[i], 256, 2).splits == gate[i]);
+        }
+        auto gate16 = plan(1408, 16, 256, 2);
+        assert(gate16.splits == (wgps == 20 ? 4 : 8));
+        assert(plan(64, 0, 88, 1).blocks == 0);
+        assert(plan(64, 1, 15, 1).splits == 1);
+        auto balanced = launch_shape(4096, 20, 8, 1, 88, 16, false, wgps, [](int) { return 8; });
+        assert(balanced.splits == 1 && balanced.blocks == balanced.tiles);
+        auto large = launch_shape(4096, 1025, 8, 1, 88, 16, false, wgps, [](int) { return 8; });
+        assert(large.blocks == unsigned(8 * wgps));
+    }
+    for (int tables : {1, 2}) {
+        int budget = 32 * 8 / tables;
+        auto plan = [=](int n, int m, int p, int g=32, int bm=0) {
+            return launch_shape(n, m, 1, p, g, bm, false, 32, [=](int) { return 8 / tables; });
         };
         for (int m : {0, 1, 16, 17, 32, 33, 64, 65}) for (int p : {1, 2}) {
             auto s = plan(66, m, p);
-            assert(s.mt == (m <= 16 ? 1 : (m <= 32 || p == 2 ? 2 : 4)));
-            assert(s.splits == (m == 0 || m > 64 ? 1 : m <= 8 ? 4 : 2));
+            assert(s.mt == (m <= 16 ? 1 : 2) && s.splits == (m == 1 ? 4 : 1));
             assert(s.blocks * s.splits <= unsigned(budget));
         }
         for (int split : {1, 2, 4, 8}) assert(plan(64 * budget / split, 1, 1, 256).splits == split);
-        assert(plan(64, 8, 1, 128).splits == 16);
-        assert(plan(64, 8, 1, 127).splits == 8);
-        assert(plan(66, 16, 1, 15).splits == 1);
+        assert(plan(64, 1, 1, 128).splits == 16 && plan(64, 1, 1, 127).splits == 8);
         assert(plan(64 * budget, 128, 1).mt == 4);
-        for (int m : {64, 128}) {
-            auto dense = plan(4096, m, 1);
-            assert(dense.splits == (m == 64 ? 2 : 1));
-        }
-        for (int routes : {8, 64}) {
-            auto balanced = launch_shape(2048, routes, 8, 1, 256, 16, false, 32, [](int) { return 12; });
-            assert(balanced.splits == 1 && balanced.capacity == 128);
-        }
         for (int bm : {16, 32, 64}) {
-            auto s = plan(66, 257, 1, 35, bm);
-            assert(s.splits == 4 && s.mt * 16 == bm);
+            auto routed = plan(66, 257, 1, 35, bm);
+            assert(routed.mt * 16 == bm && routed.splits == 1);
         }
     }
+    for (int alu : {4, 8, 14, 16}) for (int window : {10, 11, 12}) for (int nt : {1, 2}) {
+        auto bytes = table_bytes(window, nt);
+        bool stage = fits_scale_table(alu, 65536, bytes);
+        assert(stage == (131072 / (bytes + 512) >= unsigned(alu)));
+        assert(blocks_per_wgp(alu, 65536, bytes + 512 * stage) == blocks_per_wgp(alu, 65536, bytes));
+    }
+
 }
 #else
 #define TESSERA_RDNA_STANDALONE

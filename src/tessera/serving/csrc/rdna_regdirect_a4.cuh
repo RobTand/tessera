@@ -54,27 +54,31 @@ inline LaunchShape launch_shape(int rows, int routes, int experts, int p, int gr
                                 bool dump, int wgps, Occupancy active_blocks_per_wgp) {
     const int row_tiles = (rows - 1) / 64 + 1;
     // Eager routing offers bm when peak > bm / 2: a half-width tile cannot hold that expert.
-    const int mt = dump ? 1 : routed_bm ? routed_bm / 16 : routes <= 16 ? 1 : (p == 2 || routes <= 32 ? 2 : 4);
+    int mt = dump ? 1 : routed_bm ? routed_bm / 16 : routes <= 16 ? 1 : (p == 2 || routes <= 32 ? 2 : 4);
+    // A four-SIMD WGP needs four 128-thread blocks for four waves per SIMD.
+    constexpr int simds_per_wgp = 4;
+    const int saturation = simds_per_wgp * wgps;
+    if (!routed_bm && mt == 4 && ((int64_t(routes) + 63) / 64) * row_tiles < saturation) mt = 2;
     const int capacity = wgps * active_blocks_per_wgp(mt);
     const int bm = 16 * mt;
     const int64_t minimum = (int64_t(routes) + bm - 1) / bm;
     int active = routes < experts ? routes : experts;
     int64_t items = dump ? experts : routed_bm ? active + (routes - active) / bm : minimum;
     const int64_t tiles = items * row_tiles;
-    // Four 128-thread blocks place four Wave32 waves on each SIMD of a four-SIMD WGP.
-    const int target = capacity < 4 * wgps ? capacity : 4 * wgps;
-    // Per output column, FP32 partials cost 8*M bytes and packed weights cost K_slice*R/16.
-    // Their traffic ratio is 128*M/(K_slice*R).
-    const int max_slices = routed_bm ? 8 : routes <= 8 ? 16 : routes <= 64 ? 2 : 1;
-    const int limit = groups / 8 < max_slices ? groups / 8 : max_slices;
-    const bool refine = routed_bm && routes <= bm && tiles < target;
-    const int64_t plan_tiles = refine ? minimum * row_tiles : tiles;
-    const int splits = dump || !routes ? 1 : slice_count(plan_tiles, !routed_bm && routes <= 8 ? capacity : target, limit);
-    int64_t cap = (refine ? target : capacity) / splits;
-    if (routed_bm || dump) {
-        if (cap < items) cap = items;
-    } else if (tiles < 2 * cap) cap = tiles;
-    return {mt, splits, target, tiles, unsigned(tiles < cap ? tiles : cap)};
+    const int target = capacity < saturation ? capacity : saturation;
+    int splits = 1;
+    if (!dump && routes) {
+        // At rate four each group reads four bytes of words and one byte of seeds and scales
+        // per output column. A partial costs eight bytes per activation row for write + read.
+        int effective_rows = routed_bm && routes > bm ? bm : routes;
+        int traffic_limit = (5LL * groups) / (8LL * effective_rows);
+        int limit = traffic_limit < groups / 8 ? traffic_limit : groups / 8;
+        int64_t plan_tiles = routed_bm && routes <= bm ? minimum * row_tiles : tiles;
+        splits = slice_count(plan_tiles, !routed_bm && routes <= 8 ? capacity : target, limit);
+    }
+    // Give each tile a block for grids within four times resident capacity per slice.
+    int64_t cap = capacity < splits ? 1 : capacity / splits;
+    return {mt, splits, target, tiles, unsigned(tiles <= simds_per_wgp * cap ? tiles : cap)};
 }
 
 }  // namespace tessera::rdna::a4

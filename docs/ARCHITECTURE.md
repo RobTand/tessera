@@ -618,6 +618,9 @@ expert then needs more than one tile at half that width. Graph capture chooses
 a fixed width from the route and expert counts. Eager calls and graph replays
 both compute the live prefix on the device. The input word plane needs 16-byte
 alignment. A routed call must supply a prefix for a supported width.
+An invalid expert ID in eager mode raises a grammar error. During ROCm graph
+replay it trips a device assertion. The error can surface at the next stream
+synchronization, and the process may need to restart before further GPU work.
 
 The block capacity is the WGP count times the smaller of two limits. HIP reports
 the kernel's register and wave limit with zero dynamic LDS. The LDS limit is
@@ -625,28 +628,36 @@ the kernel's register and wave limit with zero dynamic LDS. The LDS limit is
 block stages the 512-byte FP16 activation-scale table when the extra LDS
 preserves the block count. A dump allocates only its code tables.
 
-For each output column, a slice writes and rereads an FP32 partial for each
-of M activation rows (8 * M bytes). Its packed weights use R bits per pair
-of outputs, or `K_slice * R / 16` bytes per output column. The ratio of
-partial traffic to packed weight traffic is `128 * M / (K_slice * R)`.
-Here K_slice counts input columns per slice. Dense calls with 9..64 rows use at most two slices. Larger calls
-use one. Calls with up to eight rows can use 16 slices to reach resident
-capacity. Each split leaves at least eight K groups per slice.
-For larger dense calls and routed calls, the target is the smaller of capacity
-and four blocks per WGP. Four 128-thread blocks give four Wave32 waves per
-SIMD on a four-SIMD WGP.
+The planner prices split traffic per output column and projection. At nominal
+rate four, each of the G groups reads four bytes of words, half a byte of
+seeds and half a byte of scale indices. S slices write and reread FP32
+partials for each effective activation row. The planner requires
+`8 * M_eff * S <= 5 * G` and at least eight groups per slice
+(`S <= floor(G / 8)`) before splitting. Dense calls use `M_eff = routes`.
+Routed calls use `M_eff = min(routes, tile_width)`. Both projections incur
+the same factor, so their count cancels from the bound.
+
+The target is the smaller of resident capacity and four blocks per WGP.
+Four 128-thread blocks supply four Wave32 waves per SIMD on a four-SIMD WGP.
+Dense down halves a 64-row tile when its unsplit grid falls below four blocks
+per WGP. Dense calls with at most eight rows target resident capacity. When
+all routes fit one tile, the host plans for a single active expert and the
+device chooses the slice count from the actual number of tiles.
 
 Dense, routed and dump blocks stride over the flat grid of activation and
-output tiles. A block copies a new physical code table only when its expert
-changes. Shared code tables and the activation-scale table load once per block.
+output tiles. The grid launches one block per tile up to four resident block
+rounds per slice. Larger grids reuse blocks at resident capacity per slice.
+A block copies a new physical code table only when its expert changes.
+Shared code tables and the activation-scale table load once per block.
 The device reads the live prefix before any shared-memory barrier. Surplus Y
 groups supply more X blocks per live slice. A planned single slice needs
 no partial buffer or reducer. A live single slice writes output directly.
 The reducer uses four columns when the row width and both pointers permit
 aligned vector access. It uses one column otherwise.
-The reduction sums FP32 partials in slice order before the epilogue. Changes
-in batch size, routing or device can change that order. The same input can
-therefore round to different BF16 outputs on `gfx1151` and `gfx1201`.
+The reduction sums FP32 partials in slice order before the epilogue. Eager
+calls and graph replays can choose different tile widths and slice counts.
+Batch size, routing and device can also change the order of the FP32 sum.
+These changes can round the same input to different BF16 outputs.
 
 For E experts, P projections, G groups, T = ceil(rows/64), and physical table
 axes Et and Pt, `resident_bytes` charges
