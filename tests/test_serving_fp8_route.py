@@ -24,10 +24,9 @@ torch = pytest.importorskip("torch")
 from tessera.serving import fp8_route as route                       # noqa: E402
 from tessera.serving import lane as serving_lane                     # noqa: E402
 from tessera.serving import native_ops, telemetry                    # noqa: E402
-from tessera.serving.lane import (                                   # noqa: E402
-    MODE_RESIDENT, MODE_STREAMED, TESSERA_MODE_ENV, build_tessera_method)
+from tessera.serving.lane import build_tessera_method  # noqa: E402
 from tessera.serving.scheme import (                                 # noqa: E402
-    TESSERA_FP8, TESSERA_NVFP4, validate_tessera_scheme)
+    MODE_RESIDENT, MODE_STREAMED, TESSERA_MODE_ENV, TESSERA_FP8, TESSERA_NVFP4, validate_tessera_scheme)
 from serving_fp8_route_support import (
     requires_cuda, _scheme, _install_vllm_stubs, _LAST_A,
     _reference_fp8_quant, _Layer, _encode_module,

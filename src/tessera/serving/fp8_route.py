@@ -37,7 +37,7 @@ import torch
 
 from ..alphabet import require_hardware_byte_grid
 from .compile_identity import declared_forward_is_compiled, note_traced_dispatch
-from .lane import MODES
+from .scheme import MODES
 from . import e4m3_prefill
 from .native_window import prepare_dense_native_module
 from .residency import layer_resident_tensors

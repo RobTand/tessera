@@ -19,10 +19,9 @@ torch = pytest.importorskip("torch")
 from tessera.serving import bf16_route as route                      # noqa: E402
 from tessera.serving import lane as serving_lane                     # noqa: E402
 from tessera.serving import telemetry                                # noqa: E402
-from tessera.serving.lane import (                                   # noqa: E402
-    MODE_RESIDENT, MODE_STREAMED, TESSERA_MODE_ENV, build_tessera_method)
+from tessera.serving.lane import build_tessera_method  # noqa: E402
 from tessera.serving.scheme import (                                 # noqa: E402
-    TESSERA_BF16, TESSERA_FP8, TESSERA_NVFP4, validate_tessera_scheme)
+    MODE_RESIDENT, MODE_STREAMED, TESSERA_MODE_ENV, TESSERA_BF16, TESSERA_FP8, TESSERA_NVFP4, validate_tessera_scheme)
 
 CUDA = torch.cuda.is_available()
 requires_cuda = pytest.mark.skipif(not CUDA, reason="needs a CUDA device")

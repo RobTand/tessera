@@ -45,7 +45,8 @@ ROOT = HERE.parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
 from tessera import routed_fused as rf                                          # noqa: E402
-from tessera.compact_prep import parse_compact_wire, prepare_window_lut_compact  # noqa: E402
+from tessera.compact_prep import prepare_window_lut_compact  # noqa: E402
+from tessera.unit_artifact import parse_compact_wire  # noqa: E402
 from tessera.decode import _decode_window                                       # noqa: E402
 from tessera.export import encode_linear                                        # noqa: E402
 from tessera.lane_planes import lut_scale_bytes                                 # noqa: E402

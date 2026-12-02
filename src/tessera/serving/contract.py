@@ -1127,8 +1127,7 @@ def _validate_native_extensions(entries: Any, where: str) -> None:
     """
     from .ext import FALLBACK_REFUSED, FALLBACK_STATUSES, LANE_FIELDS, \
         LANE_REQUIREMENT_FIELDS, NATIVE_EXTENSIONS
-    from .lane import MODES
-    from .scheme import ROUTES
+    from .scheme import MODES, ROUTES
 
     if not isinstance(entries, list):
         raise ValueError(f"{where} must be a JSON array")
@@ -1496,12 +1495,9 @@ def validate_serving_contract(contract: Mapping[str, Any], *,
         # typo -- would otherwise validate green while letting a producer
         # under-price or over-attest a residency.  Membership, not equality:
         # a family served in one residency only is an honest row.
-        # Imported here rather than at module scope for the reason
-        # ``loader_axes`` gives: this module is read by a producer with no
-        # torch, and ``lane`` is torch-free, but keeping the contract
-        # reader's module-level dependencies to ``json`` is the property that
-        # keeps that true.
-        from .lane import MODES
+        # Keep the scheme import local so producers can read this module
+        # without loading the serving dependencies.
+        from .scheme import MODES
 
         modes = entry["residency_modes"]
         if (not isinstance(modes, list) or not modes
@@ -1511,7 +1507,7 @@ def validate_serving_contract(contract: Mapping[str, Any], *,
             raise ValueError(
                 f"{where}.residency_modes must be the residencies this build serves: a "
                 f"non-empty list of distinct modes from {list(MODES)} "
-                "(tessera.serving.lane.MODES -- the set lane.serve_mode and "
+                "(tessera.serving.scheme.MODES -- the set lane.serve_mode and "
                 f"build_tessera_method gate on). Got {modes!r}.")
         # The STRUCTURES the plugin dispatches for this family (v27,
         # tessera#492), where a gate can read them.  A dispatch fact and not
@@ -2187,7 +2183,7 @@ def lane_requirements(module_name_prefix: str,
 
 
 #: How a cell's ``requires_serve_flags`` names a residency.  The env var is
-#: ``lane.TESSERA_MODE_ENV``'s and the values are ``lane.MODES``'; the pipe is
+#: ``scheme.TESSERA_MODE_ENV``'s and the values are ``scheme.MODES``'; the pipe is
 #: an OR, so ``TESSERA_SERVE_MODE=resident|streamed`` is a cell that covers
 #: both.  Parsed rather than pattern-matched because since schema v4 the
 #: residency is a CONDITION on the cell, not decoration: two cells of one
@@ -2207,7 +2203,7 @@ def cell_residency_modes(cell: Mapping[str, Any],
     always in the cell -- as a string a reader had to pattern-match.  This is
     the same string, read.
     """
-    from .lane import MODES, TESSERA_MODE_ENV
+    from .scheme import MODES, TESSERA_MODE_ENV
 
     head = f"{TESSERA_MODE_ENV}="
     named = [f for f in cell.get("requires_serve_flags", ()) if str(f).startswith(head)]
@@ -2220,14 +2216,14 @@ def cell_residency_modes(cell: Mapping[str, Any],
     if not modes or len(set(modes)) != len(modes) or any(m not in MODES for m in modes):
         raise ValueError(
             f"{where}.requires_serve_flags names residencies {list(modes)}; they must be "
-            f"distinct values of {list(MODES)} (tessera.serving.lane.MODES, the set "
+            f"distinct values of {list(MODES)} (tessera.serving.scheme.MODES, the set "
             "lane.serve_mode gates on)")
     return modes
 
 
 def _all_modes() -> tuple:
-    """``lane.MODES``, imported lazily so this module stays torch-free to read."""
-    from .lane import MODES
+    """``scheme.MODES``, imported lazily so this module stays torch-free to read."""
+    from .scheme import MODES
 
     return MODES
 

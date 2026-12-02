@@ -14,7 +14,7 @@ import pytest
 import torch
 
 from tessera import compact_prep
-from tessera.compact_prep import parse_compact_wire
+from tessera.unit_artifact import parse_compact_wire
 from tessera.errors import GrammarError
 from tessera.fused import pack_fused
 from tessera.native_window_moe import WindowUnitAxis

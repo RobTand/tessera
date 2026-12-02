@@ -262,11 +262,14 @@ def package_data(root, files):
 class Facts:
     names: set = field(default_factory=set)        # module names imported
     paths: set = field(default_factory=set)        # repository files named exactly
+    spec_files: set = field(default_factory=set)   # module files checked with find_spec
     directories: set = field(default_factory=set)  # repository directories read whole
     patterns: set = field(default_factory=set)     # repository files a built path may name
     bases: set = field(default_factory=set)        # repository directories paths are built on
     weak: set = field(default_factory=set)         # files a name-only pattern may read: data, never imports
     deferred: set = field(default_factory=set)     # a package's names imported only inside its functions
+    tabled: set = field(default_factory=set)       # module names kept in strings
+    dynamic: bool = False                          # imports by a name it computes
     launches: bool = False
 
 
@@ -304,7 +307,8 @@ class Evidence:
             libraries = [*extensions, *(entry['library'] for entry in overrides if entry['library'])]
             reader.paths.add(CONTRACT)
             reader.paths.update(self.file_set.intersection(SERVING + library['source'] for library in libraries))
-            reader.names.update(entry['loaded_by'] for entry in [*extensions, *overrides])
+            for entry in [*extensions, *overrides]:
+                reader.spec_files.update(self.aliases.get(entry['loaded_by'], ()))
 
     def place(self, value, path):
         """A repository-relative file or directory for one resolved value, or None."""
@@ -351,7 +355,7 @@ class Evidence:
         tree = ast.parse(source)
         nodes = walk(tree)
         facts = Facts(launches=launches(tree), names=statement_imports(tree, path) | named_imports(tree))
-        facts.names |= self.tabled_imports(tree, path)
+        facts.tabled, facts.dynamic = self.tabled_imports(tree, path)
         if PurePosixPath(path).name == '__init__.py':
             facts.deferred = deferred_imports(tree, path)
         absolute = self.root / path
@@ -420,6 +424,13 @@ class Evidence:
                                  else SERVING + node.value.removeprefix('serving/'))
                     if candidate in self.native:
                         facts.paths.add(candidate)
+        # `[sys.executable, "-m", "tessera.x"]` runs a module as a path runs a file.
+        for node in nodes:
+            if isinstance(node, (ast.List, ast.Tuple)):
+                for flag, name in zip(node.elts, node.elts[1:]):
+                    if (isinstance(flag, ast.Constant) and flag.value == '-m'
+                            and isinstance(name, ast.Constant) and name.value in self.aliases):
+                        facts.paths |= self.aliases[name.value]
         self._bases, self._weak = facts.bases, set()
         facts.patterns = (self.built_paths(tree, scanner) | self.siblings(tree)
                           | self.tabled(tree, facts.bases)) - facts.paths
@@ -519,21 +530,20 @@ class Evidence:
         return found
 
     def tabled_imports(self, tree, path):
-        """Module names a file keeps in strings when it imports by a name it
-        computes (`import_module(builder[0])`): scheme.py's route builders, a
-        test's `_INTAKE = "test_x"`. In production code only full `tessera.`
-        names count; a bare word is too often not a module."""
+        """(names, dynamic): the module names a file keeps in strings, and
+        whether it imports by a name it computes (`import_module(builder[0])`).
+        Only a dynamic importer imports a table's modules: its own, or one a
+        module it imports holds (lane.py reads scheme.py's route builders).
+        Elsewhere a table is names, not inputs. In production code only full
+        `tessera.` names count; a bare word is too often not a module."""
         dynamic = any(isinstance(call, ast.Call) and callee(call) in NAME_IMPORTERS and call.args
                       and not isinstance(call.args[0], ast.Constant) for call in walk(tree))
         if is_test_side(path) and not dynamic:
-            return set()
-        # Production tables and their importers are often different modules
-        # (scheme.py's builders, config.py's import_module), so there a string
-        # that is exactly a tessera module's full name counts wherever it is.
+            return set(), False
         return {node.value for node in walk(tree)
                 if isinstance(node, ast.Constant) and isinstance(node.value, str)
                 and MODULE_NAME.fullmatch(node.value) and node.value in self.aliases
-                and (dynamic if is_test_side(path) else node.value.startswith('tessera.'))}
+                and (dynamic if is_test_side(path) else node.value.startswith('tessera.'))}, dynamic
 
     def tabled(self, tree, bases):
         """Files a table names by bare file name, under a directory this file
@@ -631,6 +641,9 @@ class Evidence:
         module the modules it names by path (it runs or loads them)."""
         facts = self.facts[path]
         modules = set().union(set(), *(self.imported(name) for name in facts.names - facts.deferred))
+        if facts.dynamic:
+            tables = facts.tabled.union(*(self.facts[module].tabled for module in modules))
+            modules |= set().union(set(), *(self.imported(name) for name in tables))
         if is_test_side(path):
             modules |= {file for file in facts.paths if is_module(file)}
             if facts.launches:
@@ -669,12 +682,12 @@ class Evidence:
         return found
 
     def data(self, path):
-        """Repository files `path` reads: every exact file it names that is
-        not one of its imports, and for tests every directory it enumerates
-        and every file a built path may name."""
+        """Read inputs include exact paths outside imports and programs, plus
+        `spec_files` for `find_spec` checks. For tests, include enumerated
+        directories and files that constructed paths can name."""
         facts = self.facts[path]
         imports = self.edges(path) | self.programs(path)
-        files = {file for file in facts.paths if file not in imports}
+        files = (facts.paths - imports) | facts.spec_files
         # conftest enumerates import roots for their names (which top-level
         # names are this tree's own); the files under them are not inputs.
         if is_test_side(path) and PurePosixPath(path).name != 'conftest.py':

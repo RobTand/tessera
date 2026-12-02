@@ -1,4 +1,4 @@
-"""The unit structure: a dense Linear or a routed MoE projection.
+"""The unit structure: a dense Linear or a routed MoE projection, and its expert groups.
 
 Both structures use the same served E2M1x2 recipe. These core names let
 ``export`` and ``cached_unit`` select the recipe without a serving import.
@@ -9,3 +9,19 @@ from __future__ import annotations
 STRUCTURE_DENSE = "dense"
 STRUCTURE_ROUTED_MOE = "routed_moe"
 STRUCTURES = (STRUCTURE_DENSE, STRUCTURE_ROUTED_MOE)
+
+#: THE TWO EXPERT GROUPS, AND WHY THERE ARE EXACTLY TWO.  vLLM's
+#: ``RoutedExperts`` holds an expert's gate and up in ONE ``w13`` matrix
+#: (gate at rows ``[0:N]``, up at ``[N:2N]`` -- ``RoutedExperts._load_w13``
+#: narrows on ``shard_id``) and its down alone in ``w2``.  A Tessera MoE
+#: checkpoint therefore writes one fused container per projection per expert.
+#: The group's containers stack into the tile the kernel reads, with the same
+#: members in the same order.  ``MOE_GROUP_SHARDS`` is the runtime's own
+#: shard vocabulary for each group, in the row order the group stacks; a
+#: producer reads the order off this table instead of restating it.
+MOE_GROUPS = ("w13", "w2")
+MOE_GROUP_SHARDS: dict[str, tuple[str, ...]] = {"w13": ("w1", "w3"), "w2": ("w2",)}
+#: How many projection containers each group holds. DERIVED from the shard table,
+#: never a second literal: the members of a group are exactly the shards the
+#: runtime loads into it.
+MOE_GROUP_ROLES: dict[str, int] = {g: len(s) for g, s in MOE_GROUP_SHARDS.items()}

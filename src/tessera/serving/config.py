@@ -97,8 +97,8 @@ from vllm.model_executor.layers.quantization.base_config import (
 )
 
 from .compile_identity import declare_compile_identity
-from .lane import TESSERA_MODE_ENV, build_tessera_method, serve_mode
-from .scheme import (STRUCTURE_DENSE, STRUCTURE_ROUTED_MOE, is_tessera_scheme,
+from .lane import build_tessera_method, serve_mode
+from .scheme import (STRUCTURE_DENSE, STRUCTURE_ROUTED_MOE, TESSERA_MODE_ENV, is_tessera_scheme,
                      validate_tessera_scheme)
 from .sharding import require_a_cutter, require_a_cuttable_artifact
 

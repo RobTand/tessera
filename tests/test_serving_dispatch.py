@@ -30,9 +30,8 @@ import pytest
 torch = pytest.importorskip("torch")
 
 from tessera.serving import lane                                    # noqa: E402
-from tessera.serving.lane import TESSERA_MODE_ENV                   # noqa: E402
 from tessera.serving.scheme import (                               # noqa: E402
-    TESSERA_BF16, TESSERA_FP8, TESSERA_NVFP4, validate_tessera_scheme)
+    TESSERA_BF16, TESSERA_FP8, TESSERA_MODE_ENV, TESSERA_NVFP4, validate_tessera_scheme)
 
 
 def _install_vllm_stubs():
