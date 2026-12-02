@@ -236,6 +236,14 @@ def pytest_addoption(parser):
     )
 
 
+def pytest_configure(config):
+    if destination := config.getoption("--surface-json"):
+        path = Path(destination).resolve()
+        if path.is_relative_to(CHECKOUT):
+            raise pytest.UsageError(f"--surface-json must resolve outside the checkout at {CHECKOUT}.")
+        config.option.surface_json = str(path)
+
+
 #: The two ways to spell the environment switch, and nothing else.  The first
 #: reading of it treated only ``("", "0", "false")`` as off, so ``False``,
 #: ``FALSE`` and ``no`` all armed the gate and so did every typo -- a gate that
