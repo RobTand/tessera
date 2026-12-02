@@ -653,7 +653,7 @@ Let E count experts, P projections, N output rows and G column groups per expert
 Each slot at rate `r` contributes `r * (256 * ceil(N/128) + history_lanes(r))` words.
 Let W sum these words across all slots and experts.
 The eight allocations occupy `4*W + 20*E + 2*E*G + 16384*E*P + 4*E*P*N` bytes.
-`resident_bytes` sums their actual tensor sizes.
+`resident_bytes` sums their actual tensor sizes. The byte audit compares this sum with the price for each fragment rate and both projection groups.
 
 `forward` accepts NVIDIA sm_80+ and has live validation on sm_86.
 It uses FP16 Tensor Core MMA with FP16 or E4M3 activations. Each block owns

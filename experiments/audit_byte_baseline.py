@@ -764,11 +764,13 @@ def _bf16_fragment_hashes() -> dict:
 
 def fragment_hashes() -> dict:
     """Preserve serialized BODY bytes and decoded E4M3 and BF16 words."""
+    from tessera import sm86_regdirect
     from tessera.decode import replay_window
     from tessera.encode import encode_unit
     from tessera.export import _plan_for
     from tessera.rdna_fragment_wire import decode_rdna_fragment, repack_fragment as repack_rdna
     from tessera.rdna_regdirect import resident_bytes
+    from tessera.regdirect_routed import KSTEP, MODES, fragment_stack
     from tessera.trellis import ConvCode
     from tessera.unit_artifact import build_unit_artifact, parse_unit_artifact
     from tessera.wire import pack_body
@@ -811,6 +813,11 @@ def fragment_hashes() -> dict:
                         "permutation": fragment.perm.numpy().tobytes()}
             rdna = repack_rdna((body,) * count, rates, rows=256, cols=256, projection_group=group, window_bits=14)
             scales = (parsed.unit.scale_rows.float() * parsed.unit.scale_global).repeat(1, count, 1)
+            expert = (parsed.unit.body_bits.expand(count, -1, -1), rates, None, table.repeat(count, 1), scales[0])
+            weight = sm86_regdirect.prepare(**fragment_stack(MODES[group], [expert]))
+            result[label + "/sm86_resident_bytes"] = sm86_regdirect.resident_bytes(weight)
+            result[label + "/sm86_priced_bytes"] = (4 * expected_words + 20 + 2 * (len(rates) // KSTEP)
+                                                    + count * table.nbytes + scales.nbytes)
             actual = rdna.residency_bytes() + table.nbytes + scales.nbytes
             priced = resident_bytes(256, rates, projection_group=group, window_bits=14,
                                     table_experts=1, tables_per_expert=1)
