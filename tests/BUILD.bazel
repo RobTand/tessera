@@ -1969,6 +1969,7 @@ ts_py_library(
         "test_export_progress_contract.py",
         "test_export_routed_resident_pricing.py",
         "test_export_serving.py",
+        "test_export_serving_glm_head.py",
         "test_f16_prefetch_probe.py",
         "test_f16_prefetch_sass.py",
         "test_footprint.py",
@@ -4584,6 +4585,7 @@ ts_py_library(
         "//src/tessera:serving/glm53_nope",
         "//src/tessera:serving/glm53_shared_fold",
         "//src/tessera:serving/graph_equivalence",
+        "//src/tessera:serving/head_geometry",
         "//src/tessera:serving/head_route",
         "//src/tessera:serving/method_rebuild",
         "//src/tessera:serving/mtp_draft_shards",
@@ -6283,6 +6285,51 @@ ts_py_test(
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{\"tests/test_export_serving.py::test_a_selected_producer_seals_its_receipt_and_commit\":286,\"tests/test_export_serving.py::test_joined_expert_encodes_group_across_names_and_write_the_one_unit_bytes[2]\":527,\"tests/test_export_serving.py::test_joined_expert_encodes_group_across_names_and_write_the_one_unit_bytes[5]\":357}}'",
     ],
     timeout = "eternal",
+)
+
+ts_py_test(
+    name = "test_export_serving_glm_head",
+    path = "tests/test_export_serving_glm_head.py",
+    library = ":test_export_serving_glm_head_lib",
+    deps = [
+        "//src/tessera:identity",
+    ],
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_export_serving_glm_head.bytes",
+    path = "tests/test_export_serving_glm_head.py",
+    library = ":test_export_serving_glm_head_lib",
+    deps = [
+        "//src/tessera:identity",
+    ],
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_export_serving_glm_head_lib",
+    srcs = [
+        "test_export_serving_glm_head.py",
+    ],
+    deps = [
+        "//src/tessera:__init___cycle",
+        "//src/tessera:bf16_route_cycle",
+        "//src/tessera:export_serving",
+        "//src/tessera:fused",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/head_route",
+        "//src/tessera:serving_parts",
+        ":export_serving_support",
+    ],
 )
 
 ts_py_library(
@@ -9873,6 +9920,7 @@ ts_py_library(
         "test_export_progress_contract.py",
         "test_export_routed_resident_pricing.py",
         "test_export_serving.py",
+        "test_export_serving_glm_head.py",
         "test_f16_prefetch_probe.py",
         "test_f16_prefetch_sass.py",
         "test_footprint.py",
@@ -10827,6 +10875,7 @@ ts_py_library(
         "//src/tessera:serving/glm53_prefill.py",
         "//src/tessera:serving/glm53_shared_fold.py",
         "//src/tessera:serving/graph_equivalence.py",
+        "//src/tessera:serving/head_geometry.py",
         "//src/tessera:serving/head_route.py",
         "//src/tessera:serving/lane.py",
         "//src/tessera:serving/method_rebuild.py",
@@ -13891,6 +13940,7 @@ ts_py_library(
         "//src/tessera:serving/glm53_prefill.py",
         "//src/tessera:serving/glm53_shared_fold.py",
         "//src/tessera:serving/graph_equivalence.py",
+        "//src/tessera:serving/head_geometry.py",
         "//src/tessera:serving/head_route.py",
         "//src/tessera:serving/lane.py",
         "//src/tessera:serving/method_rebuild.py",
@@ -22678,6 +22728,7 @@ ts_py_library(
         "//src/tessera:serving/glm53_prefill.py",
         "//src/tessera:serving/glm53_shared_fold.py",
         "//src/tessera:serving/graph_equivalence.py",
+        "//src/tessera:serving/head_geometry.py",
         "//src/tessera:serving/head_route.py",
         "//src/tessera:serving/method_rebuild.py",
         "//src/tessera:serving/mhc_fusion.py",

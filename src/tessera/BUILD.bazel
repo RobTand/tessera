@@ -353,6 +353,7 @@ ts_py_library(
         ":producer_authority",
         ":serving/__init__",
         ":serving/dense_ownership",
+        ":serving/head_geometry",
         ":serving_parts",
         ":source_digest_cache",
         ":source_profiles",
@@ -1095,6 +1096,18 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "serving/head_geometry",
+    srcs = [
+        "serving/head_geometry.py",
+    ],
+    deps = [
+        ":__init___cycle",
+        ":bf16_route_cycle",
+        ":serving/__init__",
+    ],
+)
+
+ts_py_library(
     name = "serving/head_route",
     srcs = [
         "serving/head_route.py",
@@ -1103,6 +1116,7 @@ ts_py_library(
         ":__init___cycle",
         ":bf16_route_cycle",
         ":serving/__init__",
+        ":serving/head_geometry",
     ],
 )
 
