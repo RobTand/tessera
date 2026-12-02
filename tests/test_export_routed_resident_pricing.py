@@ -501,6 +501,7 @@ def test_mtp_duplicate_is_its_own_line_item_and_the_total_is_the_sum(exported, a
         else:
             routed = _native_reference_bytes(units, EXPERTS, metadata, library)
         assert row["items"] == {"routed_moe_resident_mode_bytes": routed,
+                                "dense_static_input_scale_bytes": 0,
                                 "mtp_draft_embed_head_duplicate_bytes": duplicate}
         assert row["total_bytes"] == sum(row["items"].values())
         assert routed != record["resident_bytes_resident_mode"] // FIT_TP
@@ -610,3 +611,12 @@ def test_e2m1_routed_owner_matches_exported_accounting(monkeypatch, q256, tp_siz
     )
     assert priced[1] == expected_tables
     assert sum(priced) == actual
+    from tessera.metadata import NVFP4_T2
+    weight_storage = _distinct_storage_bytes([
+        tensor for name, tensor in owner.named_tensors()
+        if name not in ("gs13", "gs2") and not name.startswith("ratio_")])
+    t2 = export.routed_stack_resident_bytes(
+        "TESSERA_NVFP4", experts, layouts, expert_classes=classes, native_library=None,
+        activation_contract=NVFP4_T2, tp_size=tp_size, tp_rank=0)
+    assert t2[0] == priced[0]
+    assert sum(t2) == weight_storage == actual - 4 * (2 + 3 * experts)

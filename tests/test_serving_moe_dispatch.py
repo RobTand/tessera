@@ -119,7 +119,8 @@ def test_ordinary_checkpoint_retains_builder_and_compile_identity(monkeypatch):
     monkeypatch.setattr(moe_route, "build_tessera_moe_method", lambda *a, **kw: calls.append((a, kw)))
     config.get_quant_method(moe.RoutedExperts(), "model.layers.1.mlp.experts")
     assert calls[0][1] == {}
-    assert facts == [{"serve_mode": "resident"}]
+    assert facts == [{"serve_mode": "resident", "activation_contracts": {
+        "model.layers.1.mlp.experts": "fp8_per_token_dynamic"}}]
 
 
 def test_checkpoint_protocol_identity_preserves_topology_and_bounds(monkeypatch):
@@ -488,7 +489,8 @@ def test_native_checkpoint_control_uses_registered_ordinary_config(monkeypatch, 
     binding = _bound_checkpoint(tmp_path, expected)
     quant, evidence = checkpoint_quant_config(binding, expected)
     assert type(quant) is TesseraConfig
-    assert registered == {'tessera': TesseraConfig}
+    from tessera.metadata import SUPPORTED_QUANT_METHODS
+    assert registered == dict.fromkeys(SUPPORTED_QUANT_METHODS, TesseraConfig)
     assert evidence['checkpoint_config'] == binding
     assert evidence['research_selected_moe'] == expected['research_selected_moe']
     assert evidence['config_class'] == 'tessera.serving.config.TesseraConfig'

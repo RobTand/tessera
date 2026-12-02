@@ -612,6 +612,34 @@ ROUTES: dict[str, dict] = {
 TESSERA_FAMILIES = tuple(ROUTES)
 
 
+def module_activation_contract(family: str, fields: Mapping, target: str) -> str:
+    """Resolve a legacy omission and require a compatible operator."""
+    if family not in ROUTES:
+        raise ValueError(f"{target}: unknown activation_contract family {family!r}")
+    route = ROUTES[family]
+    operator = fields.get("activation_contract", route["activation_contract"])
+    if operator not in route["activation_contracts"]:
+        raise ValueError(f"{target}: activation_contract {operator!r} is invalid for {family}; "
+                         f"expected one of {route['activation_contracts']}")
+    groups = fields.get("groups", {})
+    if isinstance(groups, Mapping):
+        for name, group in groups.items():
+            if isinstance(group, Mapping) and group.get("activation_contract", operator) != operator:
+                raise ValueError(f"{target} group {name!r}: activation_contract={group['activation_contract']!r} "
+                                 f"disagrees with the stack's {operator!r}")
+    return operator
+
+
+def requires_input_global_scale(operator: str) -> bool:
+    return operator != BF16_ACTIVATION_CONTRACT and ACTIVATION_OPERATORS[operator]["requires_input_global_scale"]
+
+
+def activation_quant_method(operator: str) -> str:
+    if operator == BF16_ACTIVATION_CONTRACT:
+        return SUPPORTED_QUANT_METHODS[0]
+    return ACTIVATION_OPERATORS[operator]["required_quant_method"]
+
+
 def route_family_for_grid(grid: str) -> str:
     """Return the first declared route family that holds a producer grid."""
     for family, route in ROUTES.items():

@@ -6685,6 +6685,28 @@ The identity pass-through has the ID `bf16_unquantized`.
 | E2M1x2 | `e2m1_group16_ue4m3_static` | `e2m1_group16_ue4m3_dynamic_t2` |
 | E4M3 | `fp8_per_token_dynamic` | `e4m3_per_row_unfloored_t2` |
 
+**Checkpoint selection (contract v73).** A quantized entry in
+`tessera.serving_plan.v1` can set `activation_contract`. Fused q/k/v and gate/up
+members must agree. Each routed stack selects one operator for both GEMMs.
+The exporter writes the resolved ID into the module manifest and the config group.
+The loader supplies the family's legacy ID when an older scheme omits the field.
+The compile identity records the operator for each checkpoint target.
+
+A checkpoint that selects either T2 operator uses the vLLM quantization method
+`tessera_activation_v1`. T1-only checkpoints use `tessera`. vLLM registers both
+names with `TesseraConfig`. A reader registered only for `tessera` rejects a T2
+checkpoint. The current dense and routed builders refuse T2 execution by operator ID.
+
+Cached export verifies the same original weight and calibration identities for
+both choices. Changing only the activation contract reuses every dense
+`.wire_bytes` and expert `.wire` payload. Static NVFP4 writes one FP32
+`trellis_input_global_scale` per dense module and one `input_global_scale` per
+expert projection. Dynamic NVFP4 omits these tensors and their donor requirements.
+For the same weight layout, each dense rank keeps one FP32 weight multiplier per
+role and saves the shared 4-byte activation scale. Each routed rank keeps its
+weight globals and saves two FP32 activation scales plus three FP32 ratios per
+expert. These are layout prices. T2 device residency requires an execution owner.
+
 Legacy FP8 computes its row scale over the K columns on each TP rank.
 Both T2 operators take a full logical K row and quantize its FP32 residual for term two.
 Each active row receives both terms. A K-sharded implementation needs the full-row peak

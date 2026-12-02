@@ -78,8 +78,9 @@ import time
 import torch
 
 from .flags import latched_path
+from ..metadata import ACTIVATION_OPERATORS
 from .scheme import (
-    BF16_ACTIVATION_CONTRACT, FP8_ACTIVATION_CONTRACT, NVFP4_ACTIVATION_CONTRACT, ROUTES)
+    BF16_ACTIVATION_CONTRACT, FP8_ACTIVATION_CONTRACT, NVFP4_ACTIVATION_CONTRACT)
 
 __all__ = [
     "ROUTE_FIELDS",
@@ -128,13 +129,8 @@ __all__ = [
     "IDENTITY_VERSION",
 ]
 
-#: Stamped on every record so a served route can be compared against a priced
-#: one instead of assumed equal.  DERIVED from ``ROUTES``, like the family
-#: list: a hand-written tuple here was a place a third family could be added
-#: and then emit a contract this set did not contain, so a census reading the
-#: record against it would call a served route unrecognised.  The strings
-#: themselves live in ``scheme``, which is torch-free.
-ROUTE_CONTRACTS = frozenset(route["activation_contract"] for route in ROUTES.values())
+#: Each trace records the quantizer ID or the BF16 pass-through ID.
+ROUTE_CONTRACTS = frozenset(ACTIVATION_OPERATORS) | {BF16_ACTIVATION_CONTRACT}
 ROUTE_STATES = frozenset(("served", "fallback", "error"))
 
 #: Which implementation produced the weight tile this route multiplied.  A

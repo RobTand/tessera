@@ -89,3 +89,16 @@ def test_registration_latches_the_first_normalized_value(registry, monkeypatch, 
     assert "restart" in str(error.value)
     assert calls == before, "a changed flag must be refused before backend registration"
     assert backend.path == (BACKEND_PATH if enabled else None)
+
+
+def test_versioned_activation_method_registration(registry, monkeypatch):
+    from tessera.metadata import SUPPORTED_QUANT_METHODS
+    from tessera.serving.config import TesseraConfig
+
+    configs = {}
+    def register_method(name):
+        return lambda config: configs.setdefault(name, config)
+    monkeypatch.setattr(sys.modules["vllm.model_executor.layers.quantization"],
+                        "register_quantization_config", register_method)
+    register()
+    assert configs == dict.fromkeys(SUPPORTED_QUANT_METHODS, TesseraConfig)

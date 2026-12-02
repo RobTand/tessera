@@ -30,7 +30,7 @@ from .scheme import (MODE_RESIDENT, MODES, MOE_GROUP_SHARDS, MOE_GROUPS, ROUTES,
                      expert_rungs_mixed, expert_role_declarations,
                      stack_effective_rungs,
                      parse_tessera_expert_blob,
-                     validate_tessera_moe_scheme)
+                     require_activation_execution, validate_tessera_moe_scheme)
 from .telemetry import emit_route, route_shape
 
 #: Default on for an eligible uniform R4 stack with the E4M3 MMA reader.
@@ -695,6 +695,7 @@ def build_tessera_moe_method(scheme: Mapping, prefix: str, mode: str, layer, *,
     if research_selected is not None and not isinstance(research_selected, ResearchSelectedMoeConfig):
         raise ValueError("research_selected requires an explicit ResearchSelectedMoeConfig")
     declared = validate_tessera_moe_scheme(scheme, prefix)
+    require_activation_execution(declared, prefix)
     family = declared["family"]
     from .scheme import refuse_a_family_with_no_expert_route
     refuse_a_family_with_no_expert_route(family, prefix)
@@ -799,7 +800,7 @@ def build_tessera_moe_method(scheme: Mapping, prefix: str, mode: str, layer, *,
             layer.w13_input_scale = layer.w2_input_scale = None
             layer.tessera_mode, layer.tessera_family = self._mode, family
             layer.tessera_structure = declared["structure"]
-            layer.tessera_activation_contract = ROUTES[family]["activation_contract"]
+            layer.tessera_activation_contract = declared["activation_contract"]
             layer.tessera_rows, layer.tessera_columns = 2 * n_cols, int(hidden_size)
             self._research_phase = 'loading'
 

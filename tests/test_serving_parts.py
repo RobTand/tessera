@@ -838,3 +838,39 @@ def test_native_routed_fused_table_and_unit_pricing_accept_l14():
         (1 << 14) + 4 * parts.ROUTED_FUSED_RUN_PAIR_INTS + 4 * parts.ROUTED_FUSED_BDESC_INTS * 4
     )
     assert parts.routed_fused_unit_bytes(14, 256, family="TESSERA_NVFP4") == 32 + 16 * 4 + 4
+
+
+@pytest.mark.parametrize("tamper", [None, "method", "manifest", "plan", "group"])
+def test_part_activation_agrees_with_its_plan_and_method(tmp_path, tamper):
+    from tessera.metadata import FP8_T2
+
+    source, paths, plan = _moe_plan_parts(tmp_path)
+    stack = list(plan)[1]
+    for path in paths:
+        _change(path, lambda m: m["export_partition"]["identity"]["options"]["plan"][stack].update(
+            {} if tamper == "plan" else {"activation_contract": FP8_T2}))
+    path = paths[1]
+    config_path = path / "tessera_part_config.json"
+    config = json.loads(config_path.read_text())
+    qconfig = config["quantization_config"]
+    qconfig["config_groups"]["stack1"]["scheme"]["activation_contract"] = FP8_T2
+    if tamper == "group":
+        qconfig["config_groups"]["stack1"]["scheme"]["groups"]["w2"]["activation_contract"] = "fp8_per_token_dynamic"
+    if tamper != "method":
+        qconfig["quant_method"] = "tessera_activation_v1"
+    config_path.write_text(json.dumps(config))
+    if tamper != "manifest":
+        _change(path, lambda m: m["modules"][stack].update(activation_contract=FP8_T2))
+    out = tmp_path / "merged"
+    if tamper:
+        reason = {"method": "activation_contract selections require quant_method 'tessera_activation_v1'",
+                  "group": "activation_contract=.*fp8_per_token_dynamic"}.get(tamper, "activation_contract")
+        with pytest.raises(ValueError, match=reason):
+            parts.merge_serving_parts(paths, out, source)
+        assert not out.exists()
+    else:
+        parts.validate_serving_part(path, source)
+        parts.merge_serving_parts(paths, out, source)
+        merged = json.loads((out / "config.json").read_text())["quantization_config"]
+        assert merged["quant_method"] == "tessera_activation_v1"
+        assert merged["config_groups"]["stack1"]["scheme"]["activation_contract"] == FP8_T2

@@ -1398,6 +1398,7 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
+        ":metadata",
     ],
 )
 
@@ -1503,6 +1504,7 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
+        ":metadata",
         ":serving/__init__",
         ":serving/compile_identity",
         ":serving/glm53_empty_rope",
@@ -1685,6 +1687,7 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
+        ":metadata",
         ":serving/__init__",
         ":serving/glm53_interface",
         ":serving/graph_equivalence",
@@ -2133,6 +2136,7 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
+        ":metadata",
         ":serving/__init__",
         ":serving/backend",
         ":serving/flags",
@@ -2200,6 +2204,7 @@ ts_py_library(
         ":__init__",
         ":checkpoint_identity",
         ":expert_classes",
+        ":metadata",
         ":moe_execution",
         ":serving/__init__",
         ":serving/scheme",

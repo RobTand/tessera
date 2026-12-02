@@ -23,6 +23,7 @@ import json
 import re
 import sys
 import types
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -970,9 +971,9 @@ def test_the_config_declares_its_resolved_mode_once(monkeypatch):
                         lambda **facts: seen.append(facts))
     config = _resolved()
     config.get_quant_method(_layer(), TARGET)
-    assert seen == [{"serve_mode": "streamed"}]
+    assert seen == [{"serve_mode": "streamed", "activation_contracts": {TARGET: "e2m1_group16_ue4m3_static"}}]
     config.get_quant_method(_layer(), TARGET)
-    assert seen == [{"serve_mode": "streamed"}]
+    assert seen == [{"serve_mode": "streamed", "activation_contracts": {TARGET: "e2m1_group16_ue4m3_static"}}]
 
 
 # --- refusals at config parse ------------------------------------------------
@@ -1273,3 +1274,35 @@ def test_the_body_is_checked_against_the_route_not_the_vocabulary(monkeypatch, h
     other = next(b for b in ("TCQ", "WINDOW") if b != route["body"])
     with pytest.raises(ValueError, match=f"serves {route['body']} bodies"):
         validate_tessera_scheme(helper(body=other), "m.otherbody")
+
+
+@pytest.mark.parametrize("factory,operator,layer", [
+    (_fp8_scheme, "e4m3_per_row_unfloored_t2", "linear"),
+    (_scheme, "e2m1_group16_ue4m3_dynamic_t2", "linear"),
+    (_moe_scheme, "e4m3_per_row_unfloored_t2", "routed"),
+    (partial(_moe_scheme, hidden=256, inter=256, family=TESSERA_NVFP4, grid="E2M1x2",
+             plane="LUT", q256=896), "e2m1_group16_ue4m3_dynamic_t2", "routed"),
+])
+def test_versioned_activation_dispatch(monkeypatch, factory, operator, layer):
+    monkeypatch.setenv(TESSERA_MODE_ENV, "resident")
+    config = _config(factory(activation_contract=operator))
+    with pytest.raises(ValueError, match=operator):
+        TesseraConfig.from_config(config)
+    config["quant_method"] = "tessera_activation_v1"
+    parsed = TesseraConfig.from_config(config)
+    assert parsed.target_scheme[TARGET]["activation_contract"] == operator
+    current = types.SimpleNamespace(additional_config={})
+    monkeypatch.setattr(sys.modules["vllm.config"], "get_current_vllm_config_or_none", lambda: current)
+    parsed._declare_once()
+    assert operator in json.dumps(current.additional_config["tessera"])
+    module = (sys.modules["vllm.model_executor.layers.linear"].LinearBase() if layer == "linear"
+              else sys.modules["vllm.model_executor.layers.fused_moe"].RoutedExperts())
+    with pytest.raises(ValueError, match=operator):
+        parsed.get_quant_method(module, TARGET)
+
+
+def test_stack_activation_cannot_change_between_gemms():
+    scheme = _moe_scheme(activation_contract="e4m3_per_row_unfloored_t2")
+    scheme["groups"]["w2"]["activation_contract"] = "fp8_per_token_dynamic"
+    with pytest.raises(ValueError, match="activation_contract.*fp8_per_token_dynamic"):
+        validate_tessera_scheme(scheme, TARGET)

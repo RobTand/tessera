@@ -730,6 +730,7 @@ FUSED_MODULE_FIELDS: dict[str, str] = {
     "body": "shared",
     "plane": "shared",
     "columns": "shared",
+    "activation_contract": "shared",
     "q256": "per_member",
     "rows": "per_member",
 }

@@ -99,7 +99,7 @@ def _forward_is_compiled(config: Any) -> bool:
     return name is not None and name != "NONE"
 
 
-def declare_compile_identity_in(config: Any, **facts: str) -> dict | None:
+def declare_compile_identity_in(config: Any, **facts: Any) -> dict | None:
     """Record ``facts`` under ``config.additional_config["tessera"]``.
 
     Returns the record.  Returns None, declaring nothing, when the config's
@@ -228,7 +228,7 @@ def declared_forward_is_compiled() -> bool:
     return _STATE["compiled"]
 
 
-def declare_compile_identity(**facts: str) -> dict | None:
+def declare_compile_identity(**facts: Any) -> dict | None:
     """``declare_compile_identity_in`` on vLLM's current config.
 
     None when vLLM is absent or no config is current (methods built bare in
