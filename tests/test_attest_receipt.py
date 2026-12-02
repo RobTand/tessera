@@ -345,6 +345,50 @@ def test_cli_refuses_a_masked_probe_failure_with_a_prior_receipt(tmp_path):
     assert not out.exists()
 
 
+@pytest.mark.parametrize('boundary', ['before', 'after'])
+def test_attestation_signal_at_receipt_publish(tmp_path, monkeypatch, boundary):
+    (tmp_path / "torch.py").write_text(
+        "from types import SimpleNamespace\n"
+        "cuda = SimpleNamespace(is_available=lambda: False)\n")
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join((str(tmp_path), os.environ.get("PYTHONPATH", ""))))
+    out = tmp_path / "receipt.json"
+    original_loads, original_replace = json.loads, Path.replace
+    delivered = []
+
+    def interrupt():
+        delivered.append(boundary)
+        signal.raise_signal(signal.SIGTERM)
+
+    class Receipt(dict):
+        def __getitem__(self, key):
+            if key == 'problems':
+                interrupt()
+            return super().__getitem__(key)
+
+    def loads(data, **kwargs):
+        receipt = original_loads(data, **kwargs)
+        if boundary == 'before' and isinstance(receipt, dict) and receipt.get('schema') == attest.SCHEMA:
+            return Receipt(receipt)
+        return receipt
+
+    def replace(path, target):
+        destination = original_replace(path, target)
+        if boundary == 'after' and target == out:
+            interrupt()
+        return destination
+
+    monkeypatch.setattr(json, 'loads', loads)
+    monkeypatch.setattr(Path, 'replace', replace)
+    status = attest.main(["--out", str(out), "--no-power"])
+    assert delivered == [boundary]
+    if boundary == 'before':
+        assert status == 128 + signal.SIGTERM
+        assert not out.exists()
+    else:
+        assert status == 0
+        assert json.loads(out.read_text())['schema'] == attest.SCHEMA
+
+
 @pytest.mark.parametrize('stop', ['sigterm', 'stubborn-descendant', 'sigkill'])
 def test_cli_forwards_sigterm_and_removes_staging(tmp_path, stop):
     ready, stopped = tmp_path / "ready.json", tmp_path / "stopped"

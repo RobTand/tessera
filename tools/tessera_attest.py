@@ -946,6 +946,7 @@ def main(argv=None) -> int:
 def _attest(args, argv, out):
     child = interrupted = None
     cancellable = False
+    published = False
 
     def interrupt(signum, _frame):
         nonlocal interrupted
@@ -985,7 +986,11 @@ def _attest(args, argv, out):
                            f"platform {header['platform']} (measured {header['measured_platform']}), "
                            f"qualification {header['qualification']}")
                 problems = [f"  problem: {problem}" for problem in receipt["problems"]]
+                cancellable = False
+                if interrupted is not None:
+                    raise _ProbeCancelled
                 staged.replace(out)
+                published = True
             except _ProbeCancelled:
                 with suppress(ProcessLookupError):
                     os.killpg(child.pid, interrupted)
@@ -997,11 +1002,13 @@ def _attest(args, argv, out):
                 cancellable = False
                 if child is not None:
                     child.wait()
+        print(summary, *problems, sep="\n")
+        return 0
     finally:
-        for sig, handler in previous.items():
-            signal.signal(sig, handler)
-    print(summary, *problems, sep="\n")
-    return 0
+        # Keep termination disarmed until the CLI exits after publication.
+        if not published or __name__ != "__main__":
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
 
 
 class _NullContext:

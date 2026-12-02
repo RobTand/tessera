@@ -22,8 +22,8 @@ SOURCE_DIR = TOOL_DIR.parents[1] / 'src'
 sys.path[:0] = [str(TOOL_DIR), str(SOURCE_DIR)]
 from gate_junit import test_name
 from tessera._dev.pytest_population import (
-    JUNIT_READ_ERRORS, configure_attempt, decode_controller, has_test_failures, junit_testcases,
-    publish_report, pytest_command, require_counts, session_status, testcase_outcome,
+    JUNIT_READ_ERRORS, configure_attempt, decode_controller, has_test_failures, junit_outcomes,
+    publish_report, pytest_command, require_counts, session_status,
 )
 
 
@@ -261,8 +261,7 @@ def run_plan(plan: dict, *, root: Path, output: Path, junit: Path,
         try:
             # Preserve a recorded failure even if pytest subsequently interrupts
             # or leaves a truncated report during an internal error.
-            for case in junit_testcases(junit):
-                outcome = testcase_outcome(case)
+            for _, outcome in junit_outcomes(junit):
                 executed |= outcome != 'skipped'
                 if outcome == 'failed':
                     record['verdict'] = 'fail'

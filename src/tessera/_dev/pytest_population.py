@@ -16,20 +16,29 @@ FAILURE_COUNTS = ("failed", "error")
 JUNIT_READ_ERRORS = (OSError, ET.ParseError, LookupError, ValueError)
 
 
-def junit_testcases(path):
+def junit_outcomes(path):
+    """Yield each testcase once, as soon as its failure or outcome is complete."""
     events = iter(ET.iterparse(path, events=("start", "end")))
     _, root = next(events)
     if root.tag not in ("testsuite", "testsuites"):
         raise ValueError("expected a JUnit report")
+    ancestors = [root]
+    reported = set()
     for event, element in events:
-        if event == "end" and element.tag == "testcase":
-            yield element
-
-
-def testcase_outcome(case):
-    if case.find("failure") is not None or case.find("error") is not None:
-        return "failed"
-    return "passed" if case.find("skipped") is None else "skipped"
+        if event == "start":
+            ancestors.append(element)
+            continue
+        ancestors.pop()
+        if element.tag == "testcase":
+            if element in reported:
+                reported.remove(element)
+            else:
+                yield element, "passed" if element.find("skipped") is None else "skipped"
+        elif element.tag in ("failure", "error") and ancestors:
+            case = ancestors[-1]
+            if case.tag == "testcase" and case not in reported:
+                reported.add(case)
+                yield case, "failed"
 
 
 def _counts(population):

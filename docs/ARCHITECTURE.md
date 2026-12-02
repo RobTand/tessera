@@ -5158,15 +5158,17 @@ the process and the entrypoint, and
 integer zeros for both failure counts in the controller report. The CPU gates
 require a JUnit report with zero executed testcases to accept matching exit 5.
 A positive failure count in a new controller report stays final if the other
-count is missing. Native receipt directories retain each attempt's reports
-and worker shares. The parent publishes the controller report at the path
-named in the launch and announces the digest of the published bytes.
+count is missing. A closed JUnit failure or error element also stays final if
+the rest of the report is truncated. Native receipt directories retain each
+attempt's reports and worker shares. The parent publishes the controller report
+at the path named in the launch and announces the digest of the published bytes.
 
 The standalone attestation CLI locks a sibling file and creates a staging
 directory for the attempt. The kernel releases the lock when the parent exits.
 The parent forwards termination to the probe process group and gives it time
 to stop. It then kills any remaining group members before it reaps the leader.
-On success, the parent checks the new receipt before publication.
+The parent checks the new receipt and cancellation before the atomic rename.
+After that check, termination signals cannot cancel publication.
 
 That publication line has **one home**, `tessera._dev.surface_publication`:
 `tests/conftest.py` writes it from there and `tools/merge_suite.py` reads it

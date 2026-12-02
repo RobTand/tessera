@@ -34,8 +34,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'src'))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from runtime import checkout_of, prepare_remote_test  # noqa: E402
 from tessera._dev.pytest_population import (  # noqa: E402
-    JUNIT_READ_ERRORS, configure_attempt, decode_controller, has_test_failures, junit_testcases,
-    publish_report, pytest_command, require_counts, session_status, testcase_outcome,
+    JUNIT_READ_ERRORS, configure_attempt, decode_controller, has_test_failures, junit_outcomes,
+    publish_report, pytest_command, require_counts, session_status,
 )
 sys.path.pop(0)
 
@@ -267,12 +267,11 @@ def outcomes(junit):
     """Return node outcomes and whether any testcase ran."""
     found = {}
     executed = False
-    for case in junit_testcases(junit):
+    for case, outcome in junit_outcomes(junit):
         filename = case.get('file', '').removeprefix('./')
         module = filename.removesuffix('.py').replace('/', '.')
         classes = case.get('classname', '')[len(module):].lstrip('.').replace('.', '::')
         node = filename + '::' + (classes + '::' if classes else '') + case.get('name', '')
-        outcome = testcase_outcome(case)
         executed |= outcome != 'skipped'
         if outcome == 'passed':
             found.setdefault(node, outcome)
