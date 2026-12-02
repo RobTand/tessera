@@ -18278,6 +18278,8 @@ ts_py_library(
         "//src/tessera:regdirect_routed",
         "//src/tessera:routed_class_dispatch",
         "//src/tessera:routed_fused",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/native_ops",
     ],
 )
 
