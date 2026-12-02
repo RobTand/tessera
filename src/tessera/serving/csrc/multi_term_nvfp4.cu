@@ -167,7 +167,7 @@ constexpr int capacity(int terms) {
     return terms >= 1 && terms <= 4 ? rows[terms-1] : 0;
 }
 
-template<int T>
+template<int T, bool bulk = false>
 __global__ void projection(const uint8_t *q, const uint8_t *sf, const float *a,
                            const uint8_t *wq, const uint8_t *ws, const float *wg,
                            __nv_bfloat16 *out, int m, int n, int k, int experts,
@@ -175,24 +175,23 @@ __global__ void projection(const uint8_t *q, const uint8_t *sf, const float *a,
     constexpr int routes = capacity(T);
     const int lane = threadIdx.x % 32, g = lane/4, sub = lane%4;
     const int col = (blockIdx.x*(blockDim.x/32) + threadIdx.x/32)*8;
-    if (col >= n) return;
-    if (experts > 1) {
+    if constexpr (bulk) {
+        if (lane == 0) {
+            int cols = min(8, n-col);
+            int64_t row = int64_t(blockIdx.z)*n + col;
+            asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" :: "l"(wq+row*(k/2)), "r"(cols*(k/2)));
+            asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" :: "l"(ws+row*(k/16)), "r"(cols*(k/16)));
+        }
+    } else if (experts > 1) {
+        constexpr int sector_bytes = 32, prefetch_bytes = 2*sector_bytes;
         const int cols = min(8, n-col);
         const int64_t row = int64_t(blockIdx.z)*n + col;
-        const uint8_t *codes = wq + row*(k/2), *scales = ws + row*(k/16);
-        if (k == 4096 && ((uintptr_t(codes) | uintptr_t(scales)) % 16 == 0)) {
-            if (lane == 0) {
-                asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" :: "l"(codes), "r"(cols*(k/2)));
-                asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" :: "l"(scales), "r"(cols*(k/16)));
-            }
-        } else {
-            constexpr int sector_bytes = 32, prefetch_bytes = 2*sector_bytes;
-            for (int64_t off = lane*prefetch_bytes; off < int64_t(cols)*(k/2); off += 32*prefetch_bytes)
-                asm volatile("prefetch.global.L2 [%0];" :: "l"(codes + off));
-            for (int64_t off = lane*prefetch_bytes; off < int64_t(cols)*(k/16); off += 32*prefetch_bytes)
-                asm volatile("prefetch.global.L2 [%0];" :: "l"(scales + off));
-        }
+        for (int64_t off = lane*prefetch_bytes; off < int64_t(cols)*(k/2); off += 32*prefetch_bytes)
+            asm volatile("prefetch.global.L2 [%0];" :: "l"(wq + row*(k/2) + off));
+        for (int64_t off = lane*prefetch_bytes; off < int64_t(cols)*(k/16); off += 32*prefetch_bytes)
+            asm volatile("prefetch.global.L2 [%0];" :: "l"(ws + row*(k/16) + off));
     }
+    if (col >= n) return;
     const int e = blockIdx.z, first = blockIdx.y*16;
     // Each lane carries one fragment from each half of the 16-row tile.
     int64_t act[2];
@@ -291,6 +290,9 @@ at::Tensor gemm(at::Tensor q, at::Tensor sf, at::Tensor a, at::Tensor wq, at::Te
         if (uintptr_t(plane->data_ptr()) % alignof(uint32_t)) *plane = plane->clone();
     auto kernel = terms == 1 ? projection<1> : terms == 2 ? projection<2> :
                   terms == 3 ? projection<3> : projection<4>;
+    if (experts > 1 && k == 4096 && terms <= 2 &&
+        ((uintptr_t(wq.data_ptr()) | uintptr_t(ws.data_ptr())) % 16 == 0))
+        kernel = terms == 1 ? projection<1, true> : projection<2, true>;
     kernel<<<grid, 32*warps, 0, c10::cuda::getCurrentCUDAStream()>>>(
         q.data_ptr<uint8_t>(), sf.data_ptr<uint8_t>(), a.data_ptr<float>(), wq.data_ptr<uint8_t>(),
         ws.data_ptr<uint8_t>(), wg.data_ptr<float>(), reinterpret_cast<__nv_bfloat16*>(out.data_ptr()),
