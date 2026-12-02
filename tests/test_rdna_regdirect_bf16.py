@@ -186,7 +186,9 @@ def test_loader_and_input_boundary(rd, monkeypatch):
     monkeypatch.setattr(rdna_quant, "probed_platform_token", lambda *_: "gfx1151")
     monkeypatch.setattr(rdna_quant, "_load", lambda *args: args)
     arch, sources, flags = rd._extension(fake)
-    assert arch == "gfx1151" and sources[:2] == ("rdna_regdirect_bf16.cu", "rdna_regdirect_bf16.cuh")
+    assert arch == "gfx1151" and sources == (
+        "rdna_regdirect_bf16.cu", "rdna_regdirect_bf16.cuh", "rdna_regdirect_common.cuh"
+    )
     assert "-ffp-contract=off" in flags
     monkeypatch.setattr(rd, "_extension", lambda *_: pytest.fail("loaded before validation"))
     with pytest.raises(GrammarError, match="routing_weights"):
@@ -203,6 +205,12 @@ def test_loader_and_input_boundary(rd, monkeypatch):
         rd.dense(x, replace(wt, scales=wt.scales[..., :1]))
     with pytest.raises(GrammarError):
         rd.token_sum_shared(x, x.float(), 1)
+
+
+def test_read_only_source_staging(rd, monkeypatch, tmp_path):
+    from _rdna_staging_check import assert_stages_and_hashes_transitive_includes
+
+    assert_stages_and_hashes_transitive_includes(rd, monkeypatch, tmp_path)
 
 
 def test_routing_peak_and_capture(rd):

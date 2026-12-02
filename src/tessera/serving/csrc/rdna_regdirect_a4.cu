@@ -1,5 +1,4 @@
 // Standalone Wave32 W4A4. Each wave decodes 16 output rows into its WMMA B operand.
-#include "rdna_wmma.cuh"
 #include "rdna_regdirect_a4.cuh"
 
 #include <unordered_map>
@@ -19,8 +18,9 @@ struct Params {
     const int32_t *offsets, *sorted, *prefix;
     uint8_t* dump;
     uint16_t* out;
-    int experts, table_experts, rows, groups, window, routes, top_k, a_row_mode, capacity;
+    int experts, table_experts, rows, groups, window, routes, top_k, a_row_mode;
     float limit, input_global;
+    int split_capacity, wgps, lds_bytes;
     float* partials;
 };
 
@@ -193,7 +193,8 @@ __global__ __launch_bounds__(128) void kernel(Params launch, unsigned items) {
     int splits = gridDim.y;
     if constexpr (!Dump) if (launch.prefix) {
         items = launch.prefix[launch.experts];
-        splits = slice_count(int64_t(items) * tiles, launch.capacity, splits);
+        if (splits > 1)
+            splits = tessera::rdna::routed_live_splits<P>(launch, items, tiles, splits);
     }
     const unsigned shift = __ffs(splits) - 1, slice = blockIdx.y & (splits - 1);
     auto range = work_range(blockIdx.x, gridDim.x, blockIdx.y, gridDim.y, splits, tiles);
@@ -355,8 +356,8 @@ __global__ __launch_bounds__(128) void kernel(Params launch, unsigned items) {
 template<int P, int V>
 __global__ void reduce_splits(Params p, int splits, unsigned chunks) {
 #if defined(TESSERA_RDNA_GFX11) || defined(TESSERA_RDNA_GFX12)
-    if (p.prefix) {
-        splits = slice_count(int64_t(p.prefix[p.experts]) * ((unsigned(p.rows) + 63) / 64), p.capacity, splits);
+    if (p.prefix && splits > 1) {
+        splits = tessera::rdna::routed_live_splits<P>(p, p.prefix[p.experts], (unsigned(p.rows) + 63) / 64, splits);
         if (splits == 1) return;
     }
     int64_t count = int64_t(p.routes) * p.rows;
@@ -416,43 +417,48 @@ inline hipError_t device_shape(int device, int window, int nt, int rows, int rou
                                int p, int groups, int bm, bool dump, LaunchShape& shape) {
     struct Device {
         int wgps = 0, lds_per_cu = 0;
+        bool gfx11 = false;
         std::unordered_map<const void*, int> alu;
     };
     static thread_local std::unordered_map<int, Device> devices;
     auto& info = devices[device];
     hipError_t status = hipSuccess;
     if (!info.wgps) {
-        int wave;
-        status = hipDeviceGetAttribute(&wave, hipDeviceAttributeWarpSize, device);
+        hipDeviceProp_t props{};
+        status = hipGetDeviceProperties(&props, device);
         if (status != hipSuccess) return status;
-        if (wave != 32) return hipErrorInvalidDevice;
-        status = hipDeviceGetAttribute(&info.lds_per_cu, hipDeviceAttributeMaxSharedMemoryPerBlock, device);
-        if (status != hipSuccess) return status;
-        status = hipDeviceGetAttribute(&info.wgps, hipDeviceAttributeMultiprocessorCount, device);
-        if (status != hipSuccess) return status;
+        if (props.warpSize != 32) return hipErrorInvalidDevice;
+        info.lds_per_cu = props.sharedMemPerBlock;
+        info.wgps = props.multiProcessorCount;
+        info.gfx11 = is_gfx1151(props.gcnArchName);
     }
     auto occupancy = [&](int mt) {
         const void* fn = selected_kernel(window, p, nt, mt, dump);
+        if (!fn) { status = hipErrorInvalidValue; return 0; }
         int& alu = info.alu[fn];
         if (!alu) {
             status = hipOccupancyMaxActiveBlocksPerMultiprocessor(&alu, fn, 128, 0);
             if (status != hipSuccess) return 0;
         }
-        int blocks = blocks_per_wgp(alu, info.lds_per_cu, dynamic_lds_bytes(window, nt, mt, dump));
+        int blocks = blocks_per_wgp(alu, info.lds_per_cu, int(dynamic_lds_bytes(window, nt, mt, dump)));
         if (!blocks) status = hipErrorInvalidConfiguration;
         return blocks;
     };
-    shape = launch_shape(rows, routes, experts, p, groups, bm, dump, info.wgps, occupancy);
+    shape = launch_shape(rows, routes, experts, p, groups, bm, dump, info.wgps, window, nt, info.gfx11, occupancy);
     return status;
 }
 
 inline hipError_t launch(Params p, int projections, int tables, bool dump, hipStream_t stream,
                          LaunchShape shape) {
     if (!shape.tiles) return hipSuccess;
+    if (shape.splits > 1 && !p.partials) return hipErrorInvalidValue;
     const void* fn = selected_kernel(p.window, projections, tables, shape.mt, dump);
+    if (!fn) return hipErrorInvalidValue;
     unsigned items = shape.tiles / ((p.rows - 1) / 64 + 1);
-    p.capacity = shape.capacity;
     unsigned bytes = dynamic_lds_bytes(p.window, tables, shape.mt, dump);
+    p.split_capacity = shape.split_capacity;
+    p.wgps = shape.wgps;
+    p.lds_bytes = int(bytes);
     void* args[] = {&p, &items};
     auto status = hipLaunchKernel(fn, dim3(shape.blocks, shape.splits), dim3(128), args, bytes, stream);
     if (status != hipSuccess || shape.splits == 1) return status;
@@ -465,7 +471,7 @@ inline hipError_t launch(Params p, int projections, int tables, bool dump, hipSt
         void* args[] = {&p, &shape.splits, &chunks};
         return hipLaunchKernel(reinterpret_cast<const void*>(fn), grid, dim3(128 / V), args, 0, stream);
     };
-    if (p.rows % 4 == 0 && uintptr_t(p.out) % 8 == 0 && uintptr_t(p.partials) % 16 == 0) return reduce(std::integral_constant<int, 4>{});
+    if (reducer_vec_width(p.rows, uintptr_t(p.out), uintptr_t(p.partials)) == 4) return reduce(std::integral_constant<int, 4>{});
     return reduce(std::integral_constant<int, 1>{});
 }
 
