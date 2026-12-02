@@ -458,11 +458,22 @@ cudaError_t dispatch(const Params& p, int rt, bool half, cudaStream_t stream, in
     if (rt == 4) return half ? launch<Proj,4,true,false,Wide>(p, stream, capacity) : launch<Proj,4,false,false,Wide>(p, stream, capacity);
     return cudaErrorInvalidValue;
 }
+__global__ void widen_rows(const uint8_t* input, uint4* output, int64_t vectors) {
+    int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < vectors) output[i] = widen8(input + i * 8);
+}
+
 __global__ void widen_table(uint32_t* out) {
     int i = threadIdx.x;
     out[i] = pair16(i, 255-i);
 }
 }  // namespace
+
+extern "C" int sm86_widen_rows(const uint8_t* input, uint4* output, int64_t vectors, cudaStream_t stream) {
+    if (vectors <= 0 || (vectors - 1) / threads >= INT32_MAX) return cudaErrorInvalidValue;
+    widen_rows<<<1 + (vectors - 1) / threads, threads, 0, stream>>>(input, output, vectors);
+    return cudaGetLastError();
+}
 
 extern "C" int sm86_widen_table(uint32_t* out, cudaStream_t stream) {
     widen_table<<<1, 256, 0, stream>>>(out);

@@ -245,3 +245,13 @@ def test_all_e4m3_weights_through_mma(nan_codes, routed):
     result = rd.forward(weight, with_zero_row(x.cuda()), a_mode="fp16", routing=routing)
     expected = ((x.double() @ decoded.double().T).float() * scale).bfloat16()
     torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0, equal_nan=True)
+
+
+def test_dense_activation_widening_bits():
+    from tessera import sm86_regdirect as rd
+
+    codes = torch.arange(256, dtype=torch.uint8).repeat(9).roll(3).reshape(18, 128)
+    expected = codes.view(torch.float8_e4m3fn).half().view(torch.int16).int() & 65535
+    expected[codes == 127], expected[codes == 255] = 0x7e00, 0xfe00
+    bits = rd._widen_rows(codes.cuda()).cpu().view(torch.int16).int() & 65535
+    assert torch.equal(bits, expected)

@@ -164,6 +164,8 @@ def _library(token):
     launch.restype = ctypes.c_int
     lib.sm86_capacity.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
     lib.sm86_capacity.restype = ctypes.c_int
+    lib.sm86_widen_rows.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64, ctypes.c_void_p]
+    lib.sm86_widen_rows.restype = ctypes.c_int
     return lib
 
 
@@ -182,6 +184,16 @@ def _capacity(device, mode, rt, fp16, routed=False):
     with torch.cuda.device(device):
         torch.cuda.check_error(_native(device).sm86_capacity(mode, rt, fp16, routed, ctypes.byref(blocks)))
     return blocks.value
+
+
+def _widen_rows(x):
+    out = torch.empty_like(x, dtype=torch.float16)
+    with torch.cuda.device(x.device):
+        stream = torch.cuda.current_stream(x.device)
+        torch.cuda.check_error(_native(x.device).sm86_widen_rows(
+            x.data_ptr(), out.data_ptr(), x.numel() // 8, stream.cuda_stream))
+        x.record_stream(stream)
+    return out
 
 
 def _launch(weight, tensors, dimensions, limit, rt, fp16):
@@ -259,6 +271,8 @@ def forward(weight, x, *, a_mode, a_scale=None, routing=None, route_weight=None,
     rt = _route_tiles(n, e)
     if rt > 1:
         x_lo = a_scale_lo = None
+    if routing is None and weight.mode == 0 and rt == 4 and not fp16:
+        x, fp16 = _widen_rows(x), True
     width = 8 * rt
     count = len(items) if items is not None else (n + width - 1) // width
     sms = torch.cuda.get_device_properties(device).multi_processor_count
