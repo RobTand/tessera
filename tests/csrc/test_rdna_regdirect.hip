@@ -154,17 +154,40 @@ extern "C" int rdna_launch_checks(char* out, size_t cap) {
     check_eq("routed_collapse_plan", launch_shape(132, 12, 4, 2, 32, 16, false, 9, 32, 32768, false, false).splits, 2);
 
     check_eq("persistent_160", launch_shape(160 * 64, 16, 1, 1, 32, 0, false, 128, 32, 0, false, false).blocks, 160);
-    check_eq("persistent_256", launch_shape(256 * 64, 16, 1, 1, 32, 0, false, 128, 32, 0, false, false).blocks, 128);
+    check_eq("persistent_256", launch_shape(256 * 64, 16, 1, 1, 32, 0, false, 128, 32, 0, false, false).blocks, 256);
+    check_eq("dense_L12_M384.blocks", launch_shape(1408, 384, 1, 2, 256, 0, false, 120, 20, 8192, true, false).blocks, 264);
+    check_eq("dense_L12_M512.blocks", launch_shape(1408, 512, 1, 2, 256, 0, false, 256, 32, 8192, false, false).blocks, 352);
     for (int bm : {16, 32, 64}) {
         auto shape = launch_shape(4096, 2101, 3, 1, 64, bm, false, 256, 32, 0, false, false);
         check_eq("large_routed.splits", shape.splits, 1);
         check_eq("large_routed.bm", shape.mt * 16, bm);
         assert(shape.tiles >= 64 * ((2101 + bm - 1) / bm));
+        check_eq("large_routed.blocks", shape.blocks, shape.tiles);
     }
+    auto overflow = launch_shape(INT32_MAX, 4097, 1, 1, 8, 0, false, 32, 32, 0, false, false);
+    check_eq("overflow.splits", overflow.splits, 1);
+    check_eq("overflow.tiles exceed limit", overflow.tiles > INT32_MAX, true);
+    check_eq("overflow.blocks", overflow.blocks, 65);
+    check_eq("overflow.items", overflow.items, 65);
+    // Synthetic capacity lets the planner choose two slices even for this grid.
+    auto split = launch_shape(INT32_MAX, 2049, 1, 1, 256, 0, false, 3 << 28, 1 << 28, 8192, false, false);
+    check_eq("overflow_split.splits", split.splits, 2);
+    check_eq("overflow_split.tiles exceed limit", split.tiles > INT32_MAX / 2, true);
+    check_eq("overflow_split.blocks", split.blocks, 3 << 28);
+    check_eq("overflow_split.blocks fit", split.blocks >= split.items && split.blocks <= INT32_MAX / 2, true);
+    auto oversized_cap = launch_shape(INT32_MAX, 2049, 1, 1, 256, 0, false, 1 << 30, 1 << 28, 8192, false, false);
+    check_eq("oversized_cap.splits", oversized_cap.splits, 1);
+    check_eq("oversized_cap.blocks", oversized_cap.blocks, oversized_cap.tiles);
     auto shape = launch_shape(65, 0, 3, 2, 32, 0, true, 256, 32, 0, false, false);
     check_eq("dump.mt", shape.mt, 1);
     check_eq("dump.splits", shape.splits, 1);
     check_eq("dump.tiles", shape.tiles, 6);
+    check_eq("dump.blocks", shape.blocks, shape.tiles);
+    shape = launch_shape(INT32_MAX - 63, 0, 64, 1, 32, 0, true, 128, 32, 0, false, false);
+    check_eq("dump_near_limit.blocks", shape.blocks, int64_t(INT32_MAX) - 63);
+    shape = launch_shape(INT32_MAX, 0, 64, 1, 32, 0, true, 128, 32, 0, false, false);
+    check_eq("dump_overflow.tiles", shape.tiles, int64_t(INT32_MAX) + 1);
+    check_eq("dump_overflow.blocks", shape.blocks, 128);
     for (unsigned routes : {1, 6, 177, 261}) {
         shape = launch_shape(17 * 64, routes, routes, 1, 128, 16, false, 256, 32, 0, false, false);
         for (unsigned active : {1u, (routes + 1) / 2, routes}) {
