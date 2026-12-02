@@ -177,7 +177,7 @@ from tessera.fused import pack_fused, shared_input_global_scale  # noqa: E402
 from types import SimpleNamespace
 from tessera.serving.contract import (  # noqa: E402
     PAYLOAD_FAMILY_BY_ROUTE, cell_covers_rung, classify_construction, construction_entry,
-    format_entry, load_serving_contract, output_partitions, vllm_module_name)
+    format_entry, load_serving_contract, output_partitions, require_stock_target_names, vllm_module_name)
 from tessera.serving.head_geometry import require_head_geometry
 from tessera.metadata import FUSED, fused_module  # noqa: E402
 from tessera.serving.dense_ownership import (  # noqa: E402
@@ -2550,6 +2550,8 @@ def main():
                  allow_unserveable=args.allow_unserveable, overrides=gate_overrides)
     check_lanes(required_lanes, default_grid, args.q256)
     src_config = json.loads((args.src / "config.json").read_text())
+    if args.stock_twin is not None:
+        require_stock_target_names(src_config.get("architectures"))
     # The HF architecture name keys the dense-owner rule's per-architecture
     # data (``SEPARATE_QKV_ARCHITECTURES``, tessera#706); derived once here
     # and threaded to every ``fused_module``/``ignored_modules`` call below.
@@ -3826,7 +3828,7 @@ def main():
                                for m in ignored_modules(name, shape, architecture, config=src_config,
                                                         tensor_names=source_tensor_names)
                                if m not in stack_plan}
-    config = src_config
+    config = src_config.copy()
     source_quantization_config = config.get("quantization_config")
     config["quantization_config"] = {
         # The field that selects Tessera's own vLLM plugin (entry point
@@ -4076,7 +4078,7 @@ def main():
             twin_groups[f"group_{len(twin_groups)}"] = {
                 "format": FLOAT_QUANTIZED, "weights": dict(FP8_WEIGHTS),
                 "input_activations": dict(FP8_INPUTS), "targets": stock_targets(twin_modules[FP8])}
-        twin_config = json.loads((args.src / "config.json").read_text())
+        twin_config = src_config.copy()
         # A BF16 module is in no group: its twin tensor is the ordinary
         # ``<module>.weight``, so it is ignored by the quantization config
         # like an unselected LM head.  And when every module decoded to a plain
