@@ -201,6 +201,34 @@ def test_producer_validates_every_recorded_launch_command(inputs, damage):
     _refused(inputs)
 
 
+@pytest.mark.parametrize("damage", ["underscore-duplicate", "rank-option-fragment"])
+def test_producer_requires_unambiguous_complete_rank_commands(inputs, damage):
+    _valid(inputs)
+    args = inputs[0] / "g" / "engine-args-g.txt"
+    text = args.read_text()
+    serve = next(line.removeprefix("serve_args=") for line in text.splitlines() if line.startswith("serve_args="))
+    if damage == "underscore-duplicate":
+        secondary = f"{serve} --max_num_seqs 4"
+    else:
+        _, flag, options = serve.partition("--tensor-parallel-size")
+        secondary = flag + options
+    args.write_text(text + f"serve_rank1={secondary}\n")
+    _refused(inputs)
+
+
+@pytest.mark.parametrize("override", [
+    "-tp 2", """-cc '{"mode":"NONE"}'""", "--compilation_config.cudagraph_mode=FULL",
+    "--spec_tokens 1", "--max-num-seq 4", "--config launch.yaml",
+])
+def test_producer_refuses_unverified_scope_overrides(inputs, override):
+    _valid(inputs)
+    args = inputs[0] / "g" / "engine-args-g.txt"
+    text = args.read_text()
+    serve = next(line.removeprefix("serve_args=") for line in text.splitlines() if line.startswith("serve_args="))
+    args.write_text(text + f"serve_rank1={serve} {override}\n")
+    _refused(inputs)
+
+
 @pytest.mark.parametrize("field, original, changed", [
     ("--max-num-seqs", "8", "4"),
     ("--max-model-len", "8448", "4096"),

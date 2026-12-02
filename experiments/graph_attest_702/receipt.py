@@ -133,10 +133,14 @@ SHARED_SETUP = ("equal_script_sha256", "hooks_sha256", "serve_flags", "kernel_co
 #: What NCCL's banner says per fabric (archive/flux-migration/R-CONTESTED/experiments/graph_attest_702/arm_tp2.sh records ``fabric_observed`` from both ranks).
 _BANNER = {"roce": "Using network IB", "socket": "Using network Socket"}
 #: The flags that are the execution mode under test, or compared on their own.
-_MODE_FLAGS = {"--enforce-eager": 0, "--compilation-config": 1, "--kernel-config": 1}
+_MODE_FLAGS = {"--enforce-eager": 0, "--no-enforce-eager": 0, "--compilation-config": 1, "--kernel-config": 1}
 _SCOPE_FLAGS = {"tensor_parallel_size": "--tensor-parallel-size",
                 "max_model_len": "--max-model-len", "max_num_seqs": "--max-num-seqs"}
-_LAUNCH_VALUE_FLAGS = {*_SCOPE_FLAGS.values(), "--compilation-config", "--speculative-config", "--model"}
+_LAUNCH_VALUE_FLAGS = {*_SCOPE_FLAGS.values(), "--compilation-config", "--kernel-config",
+                       "--speculative-config", "--model"}
+_LAUNCH_ALIASES = {"-tp": "--tensor-parallel-size", "-cc": "--compilation-config", "-sc": "--speculative-config"}
+_UNVERIFIED_SCOPE_FLAGS = {"--config", "--spec-method", "--spec-model", "--spec-tokens"}
+_LAUNCH_SCOPE_FLAGS = _LAUNCH_VALUE_FLAGS | _MODE_FLAGS.keys() | _UNVERIFIED_SCOPE_FLAGS
 _REFERENCE = re.compile(r"[a-z0-9./:_-]+@sha256:[0-9a-f]{64}")
 
 
@@ -147,6 +151,27 @@ def _flag(argv: list[str], name: str, source: str) -> str | None:
     if argv.count(name) != 1 or index == len(argv):
         raise SystemExit(f"{source}: invalid {name} in the launch argv")
     return argv[index]
+
+
+def _launch_words(words: list[str], source: str) -> list[str]:
+    argv = []
+    for word in words:
+        name, separator, value = word.partition("=")
+        if not name.startswith("-"):
+            argv.append(word)
+            continue
+        base, dot, suffix = name.partition(".")
+        base = base.replace("_", "-") if base.startswith("--") else _LAUNCH_ALIASES.get(base, base)
+        if (base in _UNVERIFIED_SCOPE_FLAGS or (dot and base in _LAUNCH_SCOPE_FLAGS)
+                or (separator and _MODE_FLAGS.get(base) == 0)
+                or (base.startswith("--") and base not in _LAUNCH_SCOPE_FLAGS
+                    and any(flag.startswith(base) for flag in _LAUNCH_SCOPE_FLAGS))):
+            raise SystemExit(f"{source}: unverified launch option {name}")
+        if separator and not dot and base in _LAUNCH_VALUE_FLAGS:
+            argv.extend((base, value))
+        else:
+            argv.append(base + dot + suffix + separator + value)
+    return argv
 
 
 def _launch_records(args: dict[str, str], arm: str) -> dict[str, list[str]]:
@@ -160,8 +185,7 @@ def _launch_records(args: dict[str, str], arm: str) -> dict[str, list[str]]:
             raise SystemExit(f"{arm}: invalid {key} launch record ({exc})") from exc
         if not words:
             raise SystemExit(f"{arm}: empty {key} launch record")
-        records[key] = [part for word in words for part in
-                        (word.split("=", 1) if word.partition("=")[0] in _LAUNCH_VALUE_FLAGS else (word,))]
+        records[key] = _launch_words(words, f"{arm} {key}")
     return records
 
 
@@ -193,7 +217,10 @@ def _speculative_config(value: str | None, source: str) -> dict | None:
     return config
 
 
-def _command_scope(argv: list[str], args: dict[str, str], source: str) -> dict:
+def _command_scope(argv: list[str], args: dict[str, str], source: str, *, allow_option_fragment: bool) -> dict:
+    option_fragment = argv[0].startswith("--")
+    if option_fragment and not allow_option_fragment:
+        raise SystemExit(f"{source}: expected a full rank command")
     scope = {}
     for field, flag in _SCOPE_FLAGS.items():
         try:
@@ -203,7 +230,6 @@ def _command_scope(argv: list[str], args: dict[str, str], source: str) -> dict:
         if scope[field] < 1:
             raise SystemExit(f"{source}: {flag} requires a positive integer")
     model_flag = _flag(argv, "--model", source)
-    option_fragment = argv[0].startswith("--")
     model = args.get("model") if option_fragment else model_flag
     if not option_fragment and "serve" in argv:
         position = argv.index("serve") + 1
@@ -249,7 +275,8 @@ def arm_scope(args: dict[str, str], arm: str, legacy_scripts: dict | None = None
     if primary not in launches:
         raise SystemExit(f"{arm}: no serve_args or serve_rank0 launch record")
     argv = launches[primary]
-    scopes = {key: _command_scope(launch, args, f"{arm} {key}") for key, launch in launches.items()}
+    scopes = {key: _command_scope(launch, args, f"{arm} {key}", allow_option_fragment=(key == "serve_args"))
+              for key, launch in launches.items()}
     values = scopes[primary]
     for key, scope in scopes.items():
         differ = [field for field in values if graph_receipt.canonical(scope[field]) != graph_receipt.canonical(values[field])]
@@ -323,7 +350,8 @@ def arm_record(receipts, manifest, runs, screens, arm, pool, legacy_scripts=None
     role = "eager" if eager else "graph"
     launches = scope["launch_records"]
     if args.get("eager") != str(int(eager)) or any(
-            ("--enforce-eager" in launch) != eager for launch in launches.values()):
+            ("--enforce-eager" in launch) != eager or
+            (eager and "--no-enforce-eager" in launch) for launch in launches.values()):
         raise SystemExit(f"{arm}: recorded eager mode conflicts with its declared {role} role")
     configs = {key: compilation_from_launch(launch, args.get("compilation_json"), f"{arm} {key}", eager=eager)
                for key, launch in launches.items()}

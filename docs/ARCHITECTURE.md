@@ -10366,6 +10366,12 @@ rejects an untagged shared prefix for TP2 or more.
 The producer checks the declared arm role against every recorded launch command.
 It rejects missing separators and empty commands. Commands must agree on the
 model, tensor parallel size, sequence limits, and speculative configuration.
+The producer normalizes underscores and short aliases before it checks scope
+options. It rejects abbreviations of scope option names. Use whole JSON objects
+for compilation and speculative settings. The producer refuses config files
+because it cannot read their effects from the recorded command.
+Only the archived `serve_args` option fragment can use separate model and
+speculative metadata. Each `serve_rank<N>` record requires a full command.
 The producer checks their `--compilation-config` values against `compilation_json`.
 Graph arms require both values. The producer checks the worker rank and
 process ID against the filename and the attempt against the launch records.
