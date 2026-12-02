@@ -605,7 +605,9 @@ rounds the ordered route sum to BF16 before the shared add.
 
 Each block copies its physical tables to dynamic LDS in aligned 16-byte units.
 The weight scale LUT stays in wave registers. The K loop selects the word stride
-and history conditions once per rate run. It decodes one group at a time.
+and history conditions once per rate run. Gate/up issues the word, history and
+scale-index loads for both projections in the same K step. It unpacks the
+activation once and updates each projection's own FP32 accumulator.
 Only the current word load in single-M-tile compute kernels on `gfx1201` uses
 the non-temporal hint. Both devices cache history loads. On `gfx1151`, each lane
 unpacks all 16 activation nibbles in K order from its eight input bytes.
@@ -619,9 +621,9 @@ alignment. A routed call must supply a prefix for a supported width.
 
 The block capacity is the WGP count times the smaller of two limits. HIP reports
 the kernel's register and wave limit with zero dynamic LDS. The LDS limit is
-`floor(2 * CU_LDS / (Pt * 2**L))` blocks per WGP. For L=10..12, a compute
-block adds a 512-byte FP16 activation-scale LUT only when both sizes permit
-the same block count. L=13..14 and dump kernels allocate only the code tables.
+`floor(2 * CU_LDS / (Pt * 2**L))` blocks per WGP. For every supported window, a compute
+block stages the 512-byte FP16 activation-scale table when the extra LDS
+preserves the block count. A dump allocates only its code tables.
 
 For each output column, a slice writes and rereads an FP32 partial for each
 of M activation rows (8 * M bytes). Its packed weights use R bits per pair
@@ -634,13 +636,11 @@ For larger dense calls and routed calls, the target is the smaller of capacity
 and four blocks per WGP. Four 128-thread blocks give four Wave32 waves per
 SIMD on a four-SIMD WGP.
 
-Dense blocks stride over the flat grid of activation and output tiles. A grid
-shorter than twice the resident capacity per slice launches one block per tile.
-Routed blocks keep one activation tile and its expert table. The host plans from
-the routed tile bound. If that bound is below the target and all routes fit
-one activation tile, it can plan extra slices for a single live expert. The
-device recomputes the split count from the live prefix. Surplus Y groups
-supply more X blocks per live slice. A planned single slice needs
+Dense, routed and dump blocks stride over the flat grid of activation and
+output tiles. A block copies a new physical code table only when its expert
+changes. Shared code tables and the activation-scale table load once per block.
+The device reads the live prefix before any shared-memory barrier. Surplus Y
+groups supply more X blocks per live slice. A planned single slice needs
 no partial buffer or reducer. A live single slice writes output directly.
 The reducer uses four columns when the row width and both pointers permit
 aligned vector access. It uses one column otherwise.

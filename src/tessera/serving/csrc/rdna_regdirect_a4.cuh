@@ -20,8 +20,6 @@ constexpr int blocks_per_wgp(int alu_blocks, int lds_per_cu, unsigned bytes) {
     return alu_blocks < lds_blocks ? alu_blocks : lds_blocks;
 }
 
-constexpr bool can_stage_scales(int window) { return window <= 12; }
-
 constexpr unsigned scale_table_bytes = 256 * sizeof(uint16_t);
 
 constexpr bool fits_scale_table(int alu, int cu_lds, unsigned bytes) {
@@ -42,20 +40,12 @@ A4_HD constexpr int slice_count(int64_t tiles, int capacity, int limit) {
 
 struct TileRange { unsigned item, first, stride; };
 
-// Give every item one or more adjacent blocks, including the remainder.
-A4_HD constexpr TileRange tile_range(unsigned block, unsigned blocks, unsigned items) {
-    unsigned per = blocks / items, extra = blocks % items, wide = (per + 1) * extra;
-    bool first = block < wide;
-    unsigned stride = per + first, local = first ? block : block - wide;
-    return {(first ? 0 : extra) + local / stride, local % stride, stride};
-}
-
+// Extra Y groups extend the same flat walk when the live prefix needs fewer slices.
 A4_HD constexpr TileRange work_range(unsigned x, unsigned blocks, unsigned y, unsigned planned,
-                                     unsigned splits, unsigned items, unsigned tiles, bool flat) {
+                                     unsigned splits, unsigned tiles) {
     const unsigned shift = __builtin_ctz(splits);
     x += blocks * (y >> shift);
-    blocks *= planned >> shift;
-    return flat ? TileRange{x / tiles, x % tiles, blocks} : tile_range(x, blocks, items);
+    return {x / tiles, x % tiles, blocks * (planned >> shift)};
 }
 #undef A4_HD
 

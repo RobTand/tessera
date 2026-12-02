@@ -33,15 +33,16 @@ int main() {
     for (unsigned splits : {1u, 2u}) {
         int seen[2][3][4] = {};
         for (unsigned y = 0; y < 4; ++y) for (unsigned x = 0; x < 3; ++x) {
-            auto range = work_range(x, 3, y, 4, splits, 3, 4, false);
+            auto range = work_range(x, 3, y, 4, splits, 4);
             assert(range.item < 3 && range.first < 4);
-            for (unsigned n = range.first; n < 4; n += range.stride) ++seen[y % splits][range.item][n];
+            for (unsigned idx = 4 * range.item + range.first; idx < 12; idx += range.stride)
+                ++seen[y % splits][idx / 4][idx % 4];
         }
         for (unsigned slice = 0; slice < splits; ++slice)
             for (auto& item : seen[slice]) for (int visits : item) assert(visits == 1);
     }
     for (unsigned x = 0; x < 12; ++x) {
-        auto range = work_range(x, 12, 0, 1, 1, 7, 6, true);
+        auto range = work_range(x, 12, 0, 1, 1, 6);
         assert(range.item * 6 + range.first == x && range.stride == 12);
     }
     for (int nt : {1, 2}) {
