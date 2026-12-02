@@ -259,7 +259,7 @@ def test_native_fp4_qdq_inverts_blocked_scales_and_global_scale(monkeypatch, m, 
     blocked = blocked_scales(scales)
     x = torch.full((m, k), 9.0, dtype=torch.bfloat16)
     layer = SimpleNamespace(tessera_family="TESSERA_NVFP4",
-                            trellis_input_global_scale=torch.tensor(global_scale, dtype=torch.float32))
+                            tessera_a4_roles=[SimpleNamespace(gs=torch.tensor(global_scale, dtype=torch.float32))])
     calls = []
 
     def quant(actual_x, actual_g):
