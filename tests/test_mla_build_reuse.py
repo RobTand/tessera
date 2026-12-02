@@ -1,5 +1,6 @@
 """Retained native build identity must be checked before compiler or dlopen."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
 import sys
 import threading
@@ -8,6 +9,7 @@ from types import ModuleType, SimpleNamespace
 import pytest
 
 pytest.importorskip('torch')
+from tessera.errors import GrammarError
 from tessera.serving import mla_prefill as mla
 
 
@@ -199,6 +201,14 @@ def test_stale_build_ninja_from_another_selector_is_refused(native_build, monkey
     assert not list(native_build.root.glob('*.manifest.json'))
 
 
+def _launch_tensors(device):
+    class DeviceTensor(mla.torch.Tensor):
+        @property
+        def device(self):
+            return device
+    return [mla.torch.ones(2, 2).as_subclass(DeviceTensor) for _ in range(5)]
+
+
 def test_retained_launch_configures_on_query_device(native_build, monkeypatch):
     from contextlib import contextmanager
 
@@ -219,16 +229,12 @@ def test_retained_launch_configures_on_query_device(native_build, monkeypatch):
     lib = mla.MlaPrefillLibrary(native_build.root)
     seen = []
     lib.launch = lambda *args: seen.append(current) or 0
-    tensor = SimpleNamespace(device=query_device, shape=(65,2176), data_ptr=lambda: 16,
-                             stride=lambda dim: 1, element_size=lambda: 1)
-    lib.call(1, tensor, tensor, tensor, tensor, tensor)
+    lib.call(1, *_launch_tensors(query_device))
     assert seen == [query_device]
     assert current == mla.torch.device('cuda:0')
 
 
 def test_retained_handles_serialize_native_configuration(native_build, monkeypatch):
-    from contextlib import nullcontext
-
     device = mla.torch.device('cuda:0')
     monkeypatch.setattr(mla.torch.cuda, 'device', lambda dev: nullcontext())
     monkeypatch.setattr(mla.torch.cuda, 'current_stream', lambda dev: SimpleNamespace(cuda_stream=1))
@@ -261,11 +267,30 @@ def test_retained_handles_serialize_native_configuration(native_build, monkeypat
         return 0
 
     first.launch, second.launch = initialize, reuse
-    tensor = SimpleNamespace(device=device, shape=(65,2176), data_ptr=lambda: 16,
-                             stride=lambda dim: 1, element_size=lambda: 1)
+    tensors = _launch_tensors(device)
     with ThreadPoolExecutor(2) as pool:
-        one = pool.submit(first.call, 1, *[tensor] * 5)
+        one = pool.submit(first.call, 1, *tensors)
         assert active.wait(30)
-        two = pool.submit(second.call, 1, *[tensor] * 5)
+        two = pool.submit(second.call, 1, *tensors)
         one.result()
         two.result()
+
+
+@pytest.mark.parametrize("field", ["q", "kv", "indices", "out", "lse"])
+def test_library_refuses_negative_view_before_launch(field, monkeypatch):
+    torch = mla.torch
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    args = dict(q=torch.ones(1, dtype=torch.bfloat16, device=device), kv=torch.ones(1, dtype=torch.uint8, device=device),
+                indices=torch.zeros(1, 1, dtype=torch.int32, device=device), out=torch.ones(1, dtype=torch.bfloat16, device=device),
+                lse=torch.ones(1, device=device))
+    monkeypatch.setattr(torch.cuda, "device", lambda dev: nullcontext())
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda dev: SimpleNamespace(cuda_stream=1))
+    calls = []
+    lib = object.__new__(mla.MlaPrefillLibrary)
+    lib.launch = lambda *pointers: calls.append(pointers) or 0
+    lib.call(1, **args)
+    assert len(calls) == 1
+    args[field] = args[field]._neg_view()
+    with pytest.raises(GrammarError, match=rf"^{field} .*negative view"):
+        lib.call(1, **args)
+    assert len(calls) == 1

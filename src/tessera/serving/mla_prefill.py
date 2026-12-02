@@ -21,6 +21,7 @@ import subprocess
 import threading
 import torch
 from torch.utils.cpp_extension import load
+from tessera.kernel_buffers import require_kernel_buffers
 from tessera.serving import ext
 
 FLAGS = ['-std=c++17','--threads','1','-use_fast_math','-DTESSERA_MLA_DECLARED_FAST_MATH=1','-O3',
@@ -240,7 +241,7 @@ class MlaPrefillLibrary:
         self.launch.restype=ctypes.c_int
 
     def call(self,variant,q,kv,indices,out,lse):
-        # The qualification harness supplies contiguous, resident tensors.
+        require_kernel_buffers(dict(q=q, kv=kv, indices=indices), out=out, lse=lse)
         lock = self._launch_locks.setdefault((q.device, variant), threading.Lock())
         with torch.cuda.device(q.device), lock:
             rc = self.launch(variant, q.data_ptr(), kv.data_ptr(), indices.data_ptr(), out.data_ptr(),

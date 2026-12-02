@@ -1196,3 +1196,62 @@ def test_the_shared_memory_opt_in_is_granted_per_device():
         y = kg.window_gemv(unit, x)
         ref = (w * scale[:, None]).double() @ x.double().t()
         assert bool(((y.double() - ref.t()).abs() <= _bound(w, scale, x).to(y.device)).all()), device
+
+
+@cuda
+@pytest.mark.parametrize("field", ["words", "items", "perm", "table", "scale", "x", "out"])
+@pytest.mark.parametrize("m", [0, 1])
+def test_native_gemv_negative_view(field, m):
+    kg = _kg()
+    body = torch.zeros(1, 2, dtype=torch.uint8, device="cuda")
+    unit = kg.prepare_value_unit(body, (4, 4), L, torch.ones(1 << L, device="cuda"))
+    items, cap = unit.items_for(1)
+    args = dict(words=unit.rep.words, items=items, perm=unit.rep.perm, table=unit.table,
+                scale=unit.scale, x=torch.ones(m, 2, dtype=torch.bfloat16, device="cuda"), out=torch.zeros(m, 1, device="cuda"))
+
+    def launch(words, items, perm, table, scale, x, out):
+        kg._ext().window_gemv(words, items, unit.rep.tile_words, perm, table, scale, x, out,
+                              L, unit.plan.rpl, unit.plan.warps, unit.plan.blocks, cap, 0)
+    if m:
+        launch(**args)
+        assert args["out"].item() == 2
+        args["out"].zero_()
+    with pytest.raises(RuntimeError, match=rf"^{field} .*negative view"):
+        launch(**(args | {field: args[field]._neg_view()}))
+    assert torch.count_nonzero(args["out"]) == 0
+
+
+@cuda
+@pytest.mark.parametrize("field", ["words", "runs", "perm", "of_state", "out"])
+def test_native_decode_negative_view(field):
+    kg = _kg()
+    body = torch.zeros(1, 2, dtype=torch.uint8, device="cuda")
+    rep = kg.repack_window_body(body, (4, 4))
+    args = dict(words=rep.words, runs=rep.runs.cpu(), perm=rep.perm,
+                of_state=torch.ones(1 << L, dtype=torch.bfloat16, device="cuda"),
+                out=torch.zeros_like(body, dtype=torch.bfloat16))
+
+    def launch(words, runs, perm, of_state, out):
+        kg._ext().window_decode(words, rep.tile_words, rep.n_tiles, runs, perm, of_state, L, out)
+    launch(**args)
+    assert torch.all(args["out"] == 1)
+    args["out"].zero_()
+    with pytest.raises(RuntimeError, match=rf"^{field} .*negative view"):
+        launch(**(args | {field: args[field]._neg_view()}))
+    assert torch.count_nonzero(args["out"]) == 0
+
+
+@cuda
+def test_native_window_alias_precedes_negative_view():
+    kg = _kg()
+    body = torch.zeros(1, 2, dtype=torch.uint8, device="cuda")
+    unit = kg.prepare_value_unit(body, (4, 4), L, torch.ones(1 << L, device="cuda"))
+    rep = unit.rep
+    items, cap = unit.items_for(1)
+    with pytest.raises(RuntimeError, match="^out overlaps scale"):
+        kg._ext().window_gemv(rep.words, items, rep.tile_words, rep.perm, unit.table,
+                              unit.scale._neg_view(), body.to(torch.bfloat16), unit.scale.view(1, 1),
+                              L, unit.plan.rpl, unit.plan.warps, unit.plan.blocks, cap, 0)
+    with pytest.raises(RuntimeError, match="^out overlaps of_state"):
+        kg._ext().window_decode(rep.words, rep.tile_words, rep.n_tiles, rep.runs.cpu(), rep.perm,
+                                unit.table._neg_view(), L, unit.table[:2].view(1, 2))

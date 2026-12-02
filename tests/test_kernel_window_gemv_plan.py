@@ -458,3 +458,11 @@ def test_no_tile_fits_and_the_refusal_names_the_budget():
         kg.tile_for_budget(8, 43071, table_dtype=BF16, window_bits=L14)
     said = str(raised.value)
     assert "43071" in said and str(kg.plan_smem_bytes(1, table_dtype=BF16)) in said
+
+
+@pytest.mark.parametrize("m", [0, 1])
+def test_gemv_negative_view_out_precedes_dispatch(monkeypatch, m):
+    backing = torch.ones(m, _ROWS)
+    with pytest.raises(GrammarError, match="^out .*negative view"):
+        _dispatch(monkeypatch, m, out=backing._neg_view())
+    assert torch.all(backing == 1)

@@ -30,6 +30,7 @@
 // so the staging is paid ~once per SM, not once per tile.
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
+#include <ATen/EmptyTensor.h>
 #include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <cuda_runtime.h>
@@ -592,6 +593,22 @@ void require_alignment(const torch::Tensor& t, size_t alignment, const char* nam
                 name, " must be ", alignment, "-byte aligned");
 }
 
+void require_buffers(const torch::Tensor& out,
+                     std::initializer_list<std::pair<const char*, const torch::Tensor&>> inputs) {
+    TORCH_CHECK(!out.is_neg(), "out must not be a negative view");
+    for (const auto& [name, t] : inputs) {
+        if (out.numel() && t.numel() && out.device() == t.device()) {
+            const auto start = reinterpret_cast<uintptr_t>(out.data_ptr());
+            const auto first = reinterpret_cast<uintptr_t>(t.data_ptr());
+            const auto bytes = t.is_contiguous() ? t.nbytes() :
+                at::detail::computeStorageNbytes(t.sizes(), t.strides(), t.element_size());
+            TORCH_CHECK(start + out.nbytes() <= first || first + bytes <= start, "out overlaps ", name);
+        }
+    }
+    for (const auto& [name, t] : inputs)
+        TORCH_CHECK(!t.is_neg(), name, " must not be a negative view");
+}
+
 const uint32_t* checked_words(const torch::Tensor& words) {
     TORCH_CHECK(words.is_cuda() && words.dtype() == torch::kInt32 && words.is_contiguous(),
                 "words must be a contiguous CUDA int32 tensor");
@@ -614,6 +631,8 @@ void window_gemv(
     TORCH_CHECK(out.is_cuda() && out.dtype() == torch::kFloat32 && out.is_contiguous() && out.dim() == 2);
     TORCH_CHECK(scale.is_cuda() && scale.dtype() == torch::kFloat32 && scale.is_contiguous());
     TORCH_CHECK(table.is_cuda() && table.is_contiguous() && table.numel() == (1L << window_bits));
+    require_buffers(out, {{"words", words}, {"items", items}, {"perm", perm},
+                          {"table", table}, {"scale", scale}, {"x", x}});
     require_alignment(items, alignof(Item), "items");
     require_alignment(table, alignof(uint4), "table");
     // The unit's device owns the launch: every tensor on it, the guard on it,
@@ -689,6 +708,7 @@ void window_decode(
     TORCH_CHECK(window_bits == TESSERA_GEMV_WINDOW_BITS,
                 "this build instantiates L=", TESSERA_GEMV_WINDOW_BITS, " only");
     TORCH_CHECK(runs.dtype() == torch::kInt32 && runs.dim() == 2 && runs.size(1) == 4);
+    require_buffers(out, {{"words", words}, {"runs", runs}, {"perm", perm}, {"of_state", of_state}});
     // Same ownership rule as window_gemv above (issue #241).
     const auto device = words.device();
     TORCH_CHECK(out.device() == device && of_state.device() == device
