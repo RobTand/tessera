@@ -244,11 +244,14 @@ def test_a_compatibility_witness_contributes_exactly_when_its_bytes_moved(
         assert (contribution == b"") is neutral, case.label
         if not neutral:
             assert contribution.endswith(encoded), case.label
-        assert not neutral, (
-            f"{case.label} encodes to its minor 0-6 compatibility baseline "
-            f"{computed} on the minor-7 wire: the baseline was advanced, or "
-            "the layout stopped moving the terminal record"
-        )
+        # The layout change (#144) and the refit fix (#360) moved these witnesses.
+        if case.label in {
+            "e4m3-1024/window-channel-unraised-boundary",
+            "e4m3-1024/window-channel-refit-cancellation",
+            "e2m1-768/s6b", "e2m1-768/diagonals", "e2m1-256/completion",
+            "e2m1-768/release", "e2m1-768/shard",
+        }:
+            assert not neutral, f"{case.label} matches its superseded baseline {computed}"
 
     payload = b"".join(contribution for _, contribution in contributions)
     assert identity == hashlib.sha256(ei._DOMAIN + payload).digest()
@@ -787,3 +790,43 @@ def test_identity_sees_refit_improvements_below_the_rounded_loss_ulp(identity, m
     monkeypatch.setattr(sc, "refit_channel_scale", rounded_loss_guard)
     monkeypatch.setattr(ei, "_MEMO", [])
     assert ei.encoder_fixture_id() != identity
+
+
+def test_the_served_a4_witness_encodes_the_served_wire():
+    """Issue #1840. Verify the witness encodes through served_recipe and pins its §1g baseline."""
+    from tessera.alphabet import grid_for_name
+    from tessera.export import served_recipe
+
+    cases = ei.fixtures()
+    witness = next((c for c in cases if c.label == "e2m1x2-896/served-window-lut"), None)
+    assert witness is not None, "missing served E2M1x2 WINDOW L14 q896 witness"
+    grid = grid_for_name("E2M1x2")
+    recipe = served_recipe(grid, 896)
+    with ei._fixture_build():
+        expected = encode_linear(
+            ei._fixture_weight(), name=witness.label, grid=grid, q256=896,
+            **dataclasses.asdict(recipe),
+        ).blob
+        assert ei._fixture_blob(witness) == expected
+        manifest = parse(expected).manifest
+        assert (manifest.body, manifest.window_bits) == (recipe.body, recipe.window_bits)
+        assert witness.structure == (grid.name, manifest.body, manifest.scale_plane.kind)
+
+    # SHA-256 of the served contribution at 22c6bf7e (proven neutral at addition; never advance).
+    baseline = "676bfae2f8961870e9e982c1c217ccc79b18c5bd7e6fc1cd52669f02be8998b8"
+    assert witness.compatibility_baseline == baseline
+
+
+def test_the_identity_sees_a_served_a4_l14_table_change(identity, monkeypatch):
+    """Issue #1840. Rotate only the E2M1x2 L14 table before the encoder uses it."""
+    import tessera.encode as enc
+
+    original = enc.window_table
+
+    def roll_a4_l14(grid, window_bits, **kwargs):
+        table = original(grid, window_bits, **kwargs)
+        return table.roll(1) if grid.name == "E2M1x2" and window_bits == 14 else table
+
+    monkeypatch.setattr(enc, "window_table", roll_a4_l14)
+    monkeypatch.setattr(ei, "_MEMO", [])
+    assert ei.encoder_fixture_id() != identity, "the identity missed the E2M1x2 L14 table change"
