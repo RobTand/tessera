@@ -46,7 +46,8 @@ Re-stamped 2026-12-02 for Ampere E4M3 Triton window operands ([issue 1922](https
 
 On NVIDIA CUDA devices below compute capability `(8, 9)` (including Ampere `sm_80` and `sm_86`), the compact Triton dense (`tessera.window_gemm`) and grouped (`tessera.window_gemm_grouped`) E4M3 kernels compile with `FP8_AS_F16=True`.
 Activations pass as `uint8` views with no `fp8e4nv` kernel argument.
-Both operands decode to exact `float16` values through a process-cached 256-entry per-device lookup table (`e4m3_to_fp16_table`), preserving signed zeros, all 14 subnormals, normals up to `+-448`, and `0x7F`/`0xFF` NaNs before `tl.dot(..., out_dtype=tl.float32)`.
+Both kernels decode E4M3 operands to exact `float16` values through the process-cached 256-entry per-device table (`e4m3_fp16_lut`, built by `e4m3_to_fp16_table`) ([issue 2050](https://github.com/RobTand/tessera/issues/2050)).
+The lookup preserves signed zeros, all 14 subnormals, normals up to `+-448`, and `0x7F`/`0xFF` NaNs before `tl.dot(..., out_dtype=tl.float32)`.
 FP16 MMA accumulation order can differ from native E4M3 MMA.
 On `sm_89+` (including GB10 `sm_121a`), `FP8_AS_F16=False` keeps the native `tl.float8e4nv` decode and `tl.dot` path and allocates no LUT (passing a dummy pointer for the unused LUT argument).
 `uses_fp16_e4m3_operands` reads `tessera.serving.backend.E4M3_MMA_MIN_CAPABILITY` and does not query `get_device_capability` on HIP or non-CUDA devices.
