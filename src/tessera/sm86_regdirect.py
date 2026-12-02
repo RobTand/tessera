@@ -10,7 +10,7 @@ from pathlib import Path
 
 import torch
 
-from .regdirect_routed import GROUPS, TABLES, TILE, KSTEP, validate_rate_offsets
+from .regdirect_routed import GROUPS, TABLES, TILE, KSTEP, validate_kperm, validate_rate_offsets
 from .serving.backend import backend, ensure_toolchain_on_path, offload_flags, platform_token, probed_platform_token
 from .jit_build_lock import GUARDED_BUILD_SUFFIX, jit_build_lock
 
@@ -62,7 +62,7 @@ def prepare(*, mode, ks, wire, expert_word0, hist, expert_hist0, rate, kperm, ta
     _plane("rate", rate, torch.int32, (e,))
     _plane("expert_word0", expert_word0, torch.int64, (e,))
     _plane("expert_hist0", expert_hist0, torch.int64, (e,))
-    _plane("kperm", kperm, torch.int16, (e, groups))
+    validate_kperm(kperm, experts=e, groups=groups, error_cls=ValueError)
     _plane("table", table, torch.uint8, (e, p, 16384), 16)
     _plane("wscale", wscale, torch.float32, (e, p, rows))
     wo, ho = validate_rate_offsets(
@@ -72,8 +72,6 @@ def prepare(*, mode, ks, wire, expert_word0, hist, expert_hist0, rate, kperm, ta
     )
     _plane("wire", wire, torch.int32, (wo,))
     _plane("hist", hist, torch.int32, (ho,))
-    if not torch.equal(kperm.cpu().sort().values, torch.arange(groups, dtype=torch.int16).expand(e, -1)):
-        raise ValueError("kperm must contain every column group once per expert")
     device = wire.device if device is None else torch.device(device)
     tensors = wire, expert_word0, hist, expert_hist0, rate, kperm, table, wscale
     return Weights(mode, ks, tuple(t.detach().to(device=device, copy=True) for t in tensors))

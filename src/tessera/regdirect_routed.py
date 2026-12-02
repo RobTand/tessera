@@ -81,6 +81,30 @@ def _require_plane(
         raise GrammarError(f"{name} requires {dtype_name} {want}, got {tensor.dtype} {tuple(tensor.shape)}")
 
 
+def validate_kperm(
+    kperm: torch.Tensor,
+    *,
+    experts: int,
+    groups: int,
+    device: torch.device | None = None,
+    error_cls: type[Exception] = GrammarError,
+) -> None:
+    """Check the column-group permutation for each expert on the host."""
+    if not isinstance(kperm, torch.Tensor):
+        raise error_cls(f"kperm must be a torch.Tensor, got {type(kperm).__name__}")
+    if device is not None and kperm.device != device:
+        raise error_cls(f"kperm must be on {device}, got {kperm.device}")
+    if kperm.dtype != torch.int16 or kperm.layout != torch.strided:
+        raise error_cls(f"kperm must be strided int16, got {kperm.layout} {kperm.dtype}")
+    if not kperm.is_contiguous():
+        raise error_cls("kperm must be contiguous")
+    if kperm.shape != (experts, groups):
+        raise error_cls(f"kperm must have shape {(experts, groups)}, got {tuple(kperm.shape)}")
+    expected = torch.arange(groups, dtype=torch.int16, device="cpu").expand(experts, -1)
+    if not torch.equal(kperm.cpu().sort().values, expected):
+        raise error_cls("kperm must contain every column group once per expert")
+
+
 def validate_rate_offsets(
     rate: torch.Tensor,
     expert_word0: torch.Tensor,
