@@ -2076,6 +2076,7 @@ ts_py_library(
         "test_native_window_moe_method.py",
         "test_no_gridbook_import.py",
         "test_nope_execution_identity.py",
+        "test_nvfp4_vllm_http.py",
         "test_original_wire_generation_origins.py",
         "test_p0_buffers_runner_cache_record.py",
         "test_pack_levels_device.py",
@@ -2965,6 +2966,7 @@ ts_py_test(
         "//experiments:dense4_block_byte_identity_pair.sh",
         "//experiments:dense4_comparator_one_teacher.sh",
         "//experiments:dense_fused_oracle.sh",
+        "//experiments:fp4_reeval/serve_live.sh",
         "//experiments:gemv_chain.sh",
         "//experiments:gemv_pf_chain.sh",
         "//experiments:glm53_508_graph_qual/mhc_split_run.sh",
@@ -3134,6 +3136,7 @@ ts_py_test(
         "//experiments:dense4_block_byte_identity_pair.sh",
         "//experiments:dense4_comparator_one_teacher.sh",
         "//experiments:dense_fused_oracle.sh",
+        "//experiments:fp4_reeval/serve_live.sh",
         "//experiments:gemv_chain.sh",
         "//experiments:gemv_pf_chain.sh",
         "//experiments:glm53_508_graph_qual/mhc_split_run.sh",
@@ -5212,6 +5215,7 @@ ts_py_test(
         "//experiments:dense4_block_byte_identity_pair.sh",
         "//experiments:dense4_comparator_one_teacher.sh",
         "//experiments:dense_fused_oracle.sh",
+        "//experiments:fp4_reeval/serve_live.sh",
         "//experiments:gemv_chain.sh",
         "//experiments:gemv_pf_chain.sh",
         "//experiments:glm53_508_graph_qual/mhc_split_run.sh",
@@ -5379,6 +5383,7 @@ ts_py_test(
         "//experiments:dense4_block_byte_identity_pair.sh",
         "//experiments:dense4_comparator_one_teacher.sh",
         "//experiments:dense_fused_oracle.sh",
+        "//experiments:fp4_reeval/serve_live.sh",
         "//experiments:gemv_chain.sh",
         "//experiments:gemv_pf_chain.sh",
         "//experiments:glm53_508_graph_qual/mhc_split_run.sh",
@@ -9929,6 +9934,7 @@ ts_py_library(
         "test_native_window_moe_method.py",
         "test_no_gridbook_import.py",
         "test_nope_execution_identity.py",
+        "test_nvfp4_vllm_http.py",
         "test_original_wire_generation_origins.py",
         "test_p0_buffers_runner_cache_record.py",
         "test_pack_levels_device.py",
@@ -13874,6 +13880,39 @@ ts_py_library(
 )
 
 ts_py_test(
+    name = "test_nvfp4_vllm_http",
+    path = "tests/test_nvfp4_vllm_http.py",
+    library = ":test_nvfp4_vllm_http_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_nvfp4_vllm_http.bytes",
+    path = "tests/test_nvfp4_vllm_http.py",
+    library = ":test_nvfp4_vllm_http_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_nvfp4_vllm_http_lib",
+    srcs = [
+        "test_nvfp4_vllm_http.py",
+    ],
+    deps = [
+        "//experiments:fp4_reeval/live_http",
+        "//experiments:fp4_reeval/route_counts",
+    ],
+)
+
+ts_py_test(
     name = "test_original_wire_generation_origins",
     path = "tests/test_original_wire_generation_origins.py",
     library = ":test_original_wire_generation_origins_lib",
@@ -15303,6 +15342,7 @@ ts_py_test(
         "//experiments:dense4_block_byte_identity_pair.sh",
         "//experiments:dense4_comparator_one_teacher.sh",
         "//experiments:dense_fused_oracle.sh",
+        "//experiments:fp4_reeval/serve_live.sh",
         "//experiments:gemv_chain.sh",
         "//experiments:gemv_pf_chain.sh",
         "//experiments:glm53_508_graph_qual/mhc_split_run.sh",
@@ -15475,6 +15515,7 @@ ts_py_test(
         "//experiments:dense4_block_byte_identity_pair.sh",
         "//experiments:dense4_comparator_one_teacher.sh",
         "//experiments:dense_fused_oracle.sh",
+        "//experiments:fp4_reeval/serve_live.sh",
         "//experiments:gemv_chain.sh",
         "//experiments:gemv_pf_chain.sh",
         "//experiments:glm53_508_graph_qual/mhc_split_run.sh",
@@ -18663,6 +18704,7 @@ ts_py_test(
         "//experiments:dense4_block_byte_identity_pair.sh",
         "//experiments:dense4_comparator_one_teacher.sh",
         "//experiments:dense_fused_oracle.sh",
+        "//experiments:fp4_reeval/serve_live.sh",
         "//experiments:gemv_chain.sh",
         "//experiments:gemv_pf_chain.sh",
         "//experiments:glm53_508_graph_qual/mhc_split_run.sh",
@@ -18832,6 +18874,7 @@ ts_py_test(
         "//experiments:dense4_block_byte_identity_pair.sh",
         "//experiments:dense4_comparator_one_teacher.sh",
         "//experiments:dense_fused_oracle.sh",
+        "//experiments:fp4_reeval/serve_live.sh",
         "//experiments:gemv_chain.sh",
         "//experiments:gemv_pf_chain.sh",
         "//experiments:glm53_508_graph_qual/mhc_split_run.sh",
@@ -19348,6 +19391,7 @@ ts_py_test(
         "//experiments:dense4_block_byte_identity_pair.sh",
         "//experiments:dense4_comparator_one_teacher.sh",
         "//experiments:dense_fused_oracle.sh",
+        "//experiments:fp4_reeval/serve_live.sh",
         "//experiments:gemv_chain.sh",
         "//experiments:gemv_pf_chain.sh",
         "//experiments:glm53_508_graph_qual/mhc_split_run.sh",
@@ -19515,6 +19559,7 @@ ts_py_test(
         "//experiments:dense4_block_byte_identity_pair.sh",
         "//experiments:dense4_comparator_one_teacher.sh",
         "//experiments:dense_fused_oracle.sh",
+        "//experiments:fp4_reeval/serve_live.sh",
         "//experiments:gemv_chain.sh",
         "//experiments:gemv_pf_chain.sh",
         "//experiments:glm53_508_graph_qual/mhc_split_run.sh",
@@ -23475,6 +23520,7 @@ ts_py_test(
         "//experiments:dense4_block_byte_identity_pair.sh",
         "//experiments:dense4_comparator_one_teacher.sh",
         "//experiments:dense_fused_oracle.sh",
+        "//experiments:fp4_reeval/serve_live.sh",
         "//experiments:gemv_chain.sh",
         "//experiments:gemv_pf_chain.sh",
         "//experiments:glm53_508_graph_qual/mhc_split_run.sh",
@@ -23644,6 +23690,7 @@ ts_py_test(
         "//experiments:dense4_block_byte_identity_pair.sh",
         "//experiments:dense4_comparator_one_teacher.sh",
         "//experiments:dense_fused_oracle.sh",
+        "//experiments:fp4_reeval/serve_live.sh",
         "//experiments:gemv_chain.sh",
         "//experiments:gemv_pf_chain.sh",
         "//experiments:glm53_508_graph_qual/mhc_split_run.sh",
