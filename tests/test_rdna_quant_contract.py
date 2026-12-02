@@ -129,6 +129,12 @@ def test_python_quantizers_on_rdna_device():
     vectors = _static_vectors()
     with torch.cuda.stream(torch.cuda.Stream()):
         for dtype in (torch.bfloat16, torch.float16):
+            physical = torch.linspace(-3, 5, 48, device="cuda", dtype=dtype).view(3, 16)
+            for fn, args in ((fp8_per_token_dynamic, ()), (e2m1_group16_ue4m3_static, (1.,))):
+                lazy = fn(physical._neg_view(), *args)
+                materialized = fn(-physical, *args)
+                for actual, expected in zip(lazy, materialized):
+                    assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
             for m, k in ((0, 32), (3, 0)):
                 x = torch.empty((m, k), device="cuda", dtype=dtype)
                 q, scale = fp8_per_token_dynamic(x)

@@ -368,6 +368,64 @@ def test_dtype_refusal_precedes_jit(monkeypatch, field):
                        torch.ones(1, dtype=torch.int32 if field == "a_scale" else torch.float32))
 
 
+@pytest.mark.parametrize("field", ["x", "x_lo", "a_scale", "a_scale_lo", "w_scale", "rw_sorted", "routed", "shared"])
+def test_lazy_negative_input_reaches_native_as_physical_bytes(monkeypatch, field):
+    from dataclasses import replace
+    from tessera import rdna_regdirect as rd
+    from tessera.rdna_fragment_wire import repack_codes
+
+    calls = []
+    monkeypatch.setattr(rd, "_extension", lambda _: SimpleNamespace(
+        run=lambda *args: calls.append(args), reduce=lambda *args: calls.append(args)))
+    if field in ("routed", "shared"):
+        args = {name: torch.tensor([[1., -0.]], dtype=torch.bfloat16) for name in ("routed", "shared")}
+        source = args[field]
+        args[field] = source._neg_view()
+        rd.token_sum(**args, top_k=1)
+        actual = calls[0][0] if field == "routed" else calls[0][1][0]
+    else:
+        wire = repack_codes(torch.zeros(1, 1, 1, 16, dtype=torch.uint8), [1] * 16,
+                            projection_group="down", window_bits=10)
+        q = torch.tensor([[1., -0.] * 8]).to(torch.float8_e4m3fn)
+        args = dict(x=q, x_lo=q, a_scale=torch.ones(1), a_scale_lo=torch.ones(1), w_scale=torch.ones(1, 1, 1))
+        routing = rd.route(torch.zeros(1, 1, dtype=torch.int64), torch.ones(1, 1), 1)
+        if field == "rw_sorted":
+            source = routing.rw_sorted
+            routing = replace(routing, rw_sorted=source._neg_view())
+        else:
+            source = args[field]
+            args[field] = source._neg_view()
+        rd.forward(wire, torch.zeros(1024, dtype=torch.uint8), **args, routing=routing)
+        actual = calls[0][2][-1] if field == "rw_sorted" else dict(zip(
+            ("x", "a_scale", "w_scale", "x_lo", "a_scale_lo"), calls[0][1]))[field]
+    assert not actual.is_neg()
+    if source.dtype == torch.float8_e4m3fn:
+        expected = source.view(torch.uint8) ^ 0x80
+    else:
+        expected = (-source).view(torch.uint8)
+    assert torch.equal(actual.view(torch.uint8), expected)
+
+
+@pytest.mark.skipif(not torch.version.hip or not torch.cuda.is_available(), reason="requires a ROCm device")
+def test_lazy_negative_forward_and_token_sum_on_rdna():
+    from tessera import rdna_regdirect as rd
+    from tessera.rdna_fragment_wire import repack_codes
+
+    if rd.rdna_quant.probed_platform_token(0, torch) not in rd.rdna_quant.SUPPORTED_RDNA_ARCHS:
+        pytest.skip("requires gfx1151 or gfx1201")
+    wire = repack_codes(torch.zeros(1, 1, 5, 16, dtype=torch.uint8), [1] * 16,
+                        projection_group="down", window_bits=10).to("cuda")
+    q = torch.ones(2, 16, device="cuda").to(torch.float8_e4m3fn)
+    table = q.view(torch.uint8)[0, 0].expand(1024).contiguous()
+    sw, sa = torch.ones(1, 1, 5, device="cuda"), torch.ones(2, device="cuda")
+    y = rd.forward(wire, table, sw, q, sa)
+    neg = rd.forward(wire, table, sw, q._neg_view(), sa)
+    assert torch.equal(neg, -y)
+    shared = torch.full((1, 5), 3., device="cuda", dtype=torch.bfloat16)
+    actual = rd.token_sum(y._neg_view(), 2, shared=shared._neg_view())
+    assert torch.equal(actual, -rd.token_sum(y, 2, shared=shared))
+
+
 @pytest.mark.skipif(not torch.version.hip or not torch.cuda.is_available(), reason="requires a ROCm device")
 def test_wheel_entry_points_on_rdna(host_oracle, comparisons):
     from tessera import rdna_regdirect as rd
