@@ -664,6 +664,18 @@ static void dense_mt4() {
     }
 }
 
+static void dense_gate_quant_mt4() {
+    constexpr int n = 80, groups = 64;
+    for (int l : {10, 12, 14}) for (int nt : {1, 2})
+        for (int m : {1, 33, 63, 64, 65, 128}) for (int splits : {1, 2, 4}) {
+            unsigned blocks = ((m + 63) / 64) * ((n + 63) / 64);
+            LaunchShape shape{4, splits, 0, 0, blocks, blocks};
+            int partial_offset = m == 65 && splits == 4;
+            exercise(l, 1, 2, nt, m, 0, false, false, 2.125f, groups, n,
+                     0, 0, partial_offset, false, 0, 0, 0, {1, splits}, shape);
+        }
+}
+
 static void sums() {
     const std::vector<uint16_t> routed{bf16(1.f), bf16(16777216.f), bf16(1.f/256), bf16(1.f), 0, bf16(-16777216.f)};
     Buffer<uint16_t> r(routed), s({bf16(-1.f), bf16(2.f)}), o({0xdead, 0xdead});
@@ -714,6 +726,7 @@ int main() {
         exercise(12, 1, p, 1, 4, 0, false, true, INFINITY, 32, 132, 0, 4, 1);
     }
     dense_mt4();
+    dense_gate_quant_mt4();
     sums();
     for (int L : {10, 12, 14}) for (int planned : {1, 4}) {
         for (int m : {8, 33}) for (int e : {1, 4}) {
