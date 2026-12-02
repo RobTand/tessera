@@ -302,3 +302,24 @@ def test_gate_nan():
     expected = (g / (1 + (-g).exp()) * up.clamp(-3.5, 3.5)).bfloat16()
     out = rd.forward(weight, with_zero_row(x.cuda()), a_mode="fp16", limit=3.5)
     torch.testing.assert_close(out[0].cpu(), expected, rtol=0, atol=0, equal_nan=True)
+
+
+@pytest.mark.parametrize("field", ["x", "a_scale", "route_weight"])
+def test_negative_input_views(field):
+    from tessera import sm86_regdirect as rd
+
+    weight, ref, planes = case(2, 1)
+    x = with_zero_row(torch.eye(1, ref.size(-1), dtype=torch.float16, device="cuda"))
+    scale = torch.ones(1, device="cuda")
+    args = dict(a_mode="fp16", route_weight=scale)
+    expected = -(ref[0, 0, :, 0].view(torch.float8_e4m3fn).float() * planes["wscale"][0, 0])
+    if field == "x":
+        x = x._neg_view()
+    elif field == "a_scale":
+        x = x.to(torch.float8_e4m3fn)
+        args.update(a_mode="e4m3", a_scale=scale._neg_view())
+    else:
+        args["route_weight"] = scale._neg_view()
+    actual = rd.forward(weight, x, **args)[0].cpu()
+    different = (actual != expected.bfloat16()).count_nonzero().item()
+    assert different == 0

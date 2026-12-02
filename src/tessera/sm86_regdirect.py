@@ -288,6 +288,9 @@ def forward(weight, x, *, a_mode, a_scale=None, routing=None, route_weight=None,
     rt = _route_tiles(n, e)
     if rt > 1:
         x_lo = a_scale_lo = None
+    # A raw CUDA pointer reads physical storage, including for PyTorch negative views.
+    x, a_scale, route_weight, x_lo, a_scale_lo = (
+        t.resolve_neg() if t is not None else None for t in (x, a_scale, route_weight, x_lo, a_scale_lo))
     if routing is None and weight.mode == 0 and rt == 4 and not fp16:
         x, fp16 = _widen_rows(x), True
     width = 8 * rt
