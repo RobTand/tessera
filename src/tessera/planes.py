@@ -90,7 +90,7 @@ class PlaneLayout(IntEnum):
 #: precedes COMPLETION, so cutting the completion axis short keeps every one
 #: of them.  RELEASE follows COMPLETION and nothing else could: §9 places
 #: releases by ranking the pre-release decode at the *written* depth
-#: (``unit_artifact._release_placement``), so a shallower COMPLETION reading
+#: (``unit_codec._release_placement``), so a shallower COMPLETION reading
 #: moves the positions the RELEASE codes land on, and a rung that shortens
 #: COMPLETION cannot keep RELEASE.  The prefix rule then forces RELEASE last.
 #:

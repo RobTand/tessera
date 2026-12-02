@@ -29,7 +29,7 @@ import pytest
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
-from tessera import cached_unit as cached_unit_module
+from tessera import tensor_digest
 from tessera.cached_unit import digest_host_tensor, host_fingerprint, tensor_identity
 from tessera.errors import GrammarError
 from tessera.export import (ActivationSource, _SEAL_PREFETCH_ENV, _prefetch_seal_digests,
@@ -90,7 +90,7 @@ def test_a_plain_mapping_is_consumed_from_its_own_seal(monkeypatch):
     memo = source._seal_memo
     assert {name: entry.sha256 for name, entry in memo.items()} == \
         {name: tensor_identity(v)["sha256"] for name, v in H.items()}
-    digests = counted(monkeypatch, cached_unit_module, "tensor_identity")
+    digests = counted(monkeypatch, tensor_digest, "tensor_identity")
     kwargs = _consume(source)
     assert kwargs["refit_metric"].equal(H["a"])
     assert digests == [], "a unit the seal digested must not be digested again at consumption"
@@ -122,7 +122,7 @@ def test_a_rewrite_with_equal_bytes_is_redigested_and_served(monkeypatch):
     source = _plain(H)
     source.capture_sha256()
     H["a"].copy_(H["a"].clone())
-    digests = counted(monkeypatch, cached_unit_module, "tensor_identity")
+    digests = counted(monkeypatch, tensor_digest, "tensor_identity")
     _consume(source)
     assert len(digests) == 1
     _consume(source)
@@ -135,7 +135,7 @@ def test_prefetch_off_is_the_inline_digest(monkeypatch):
     source = _plain(H)
     source.capture_sha256()
     assert getattr(source, "_seal_memo", None) is None
-    digests = counted(monkeypatch, cached_unit_module, "tensor_identity")
+    digests = counted(monkeypatch, tensor_digest, "tensor_identity")
     _consume(source)
     assert len(digests) == 1
 
@@ -162,7 +162,7 @@ def test_a_bound_roster_is_digested_ahead_and_consumed_without_a_digest(resident
     source.wait_seal_prefetch()
     assert {n: e.sha256 for n, e in source._seal_memo.items()} == \
         {n: tensor_identity(v)["sha256"] for n, v in H.items()}
-    digests = counted(monkeypatch, cached_unit_module, "tensor_identity")
+    digests = counted(monkeypatch, tensor_digest, "tensor_identity")
     kwargs = encode_kwargs(source)
     assert kwargs["refit_metric"] is H["a"]
     assert digests == []
@@ -211,7 +211,7 @@ def test_a_resident_cuda_roster_is_digested_through_pinned_memory(resident, monk
     source.wait_seal_prefetch()
     assert {n: e.sha256 for n, e in source._seal_memo.items()} == \
         {n: tensor_identity(v)["sha256"] for n, v in H.items()}
-    digests = counted(monkeypatch, cached_unit_module, "tensor_identity")
+    digests = counted(monkeypatch, tensor_digest, "tensor_identity")
     kwargs = encode_kwargs(source, device="cuda")
     assert kwargs["refit_metric"] is device["a"]
     assert digests == []

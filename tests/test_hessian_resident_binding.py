@@ -16,7 +16,7 @@ import pytest
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
-from tessera import cached_unit as cached_unit_module
+from tessera import tensor_digest
 from tessera.alphabet import E4M3_GRID
 from tessera.cached_unit import encoding_input_identity, tensor_identity
 from tessera.errors import GrammarError
@@ -79,7 +79,7 @@ def test_sealing_a_resident_binding_digests_no_unit(resident, monkeypatch):
     reference document, and sealing recomputed them over the same tensors.
     """
     handoff, payload, H = resident
-    digests = counted(monkeypatch, cached_unit_module, 'tensor_identity')
+    digests = counted(monkeypatch, tensor_digest, 'tensor_identity')
     source = bound_source(handoff, H)
     assert source.capture_sha256() == payload['capture_sha256']
     assert digests == [], (
@@ -117,13 +117,13 @@ def test_the_checkpoint_identity_path_sees_the_same_object(resident, monkeypatch
     loads = counted(monkeypatch, torch, 'load')
     source = bound_source(handoff, H)
     seen = []
-    original = cached_unit_module.tensor_identity
+    original = tensor_digest.tensor_identity
 
     def observed(tensor):
         seen.append(tensor)
         return original(tensor)
 
-    monkeypatch.setattr(cached_unit_module, 'tensor_identity', observed)
+    monkeypatch.setattr(tensor_digest, 'tensor_identity', observed)
     identity = encoding_input_identity(
         torch.zeros(8, 4), 'a.weight', E4M3_GRID, 1024, activation=source)
     assert identity['calibration'] is not None

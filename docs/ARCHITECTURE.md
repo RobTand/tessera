@@ -4474,7 +4474,7 @@ serves is captured on CUDA on GB10 and is bound and served there, unstaged;
 what binding removes is the whole population's seal, not the per-unit host copy
 the consumption digest still takes. It does not re-digest. The authenticating comparison against the
 commitment is unmoved: `ActivationSource._require_sealed_unit` takes it at
-every unit the encoder consumes and `cached_unit.tensor_identity` on the
+every unit the encoder consumes and `tensor_digest.tensor_identity` on the
 identity path, so an H edited in place after binding is refused before it
 shapes a byte. Since 2026-09-11 that per-unit digest need not run on the
 encode thread at consumption: sealing a bound source starts a daemon helper
@@ -4482,7 +4482,7 @@ that walks `resident_mapping()` (a read that observes nothing) in roster
 order, stages each CUDA unit through a pinned buffer on its own stream and
 digests it, keeping the digest beside the tensor's signature and an exact
 integer fingerprint of the bytes hashed. At consumption the unit's bytes are
-re-read on the device (`export.device_fingerprint`, one pass and one round
+re-read on the device (`activation_source.device_fingerprint`, one pass and one round
 trip) and the memo is accepted only when signature and fingerprint both
 match; otherwise the unit is digested inline as before. Either way the
 comparison against the commitment is the same comparison. Sealing a bound
@@ -5180,7 +5180,7 @@ field the exporter declares and, for an activation-aware part, the capture's
 identity: the three `HESSIAN_IDENTITY` token fields, the model and sequence
 layout by name, and `activation_aware.hessian.capture_sha256` (tessera#214) --
 `ActivationSource`'s digest of the identity fields, the `CAPTURE_CONTEXT`
-provenance and the per-unit H content through `cached_unit.tensor_identity`.
+provenance and the per-unit H content through `tensor_digest.tensor_identity`.
 
 That seal is memoised (the cache intake asks for `config_block` per unit),
 but the source owns neither the mapping nor the tensors: both are the
@@ -5979,7 +5979,7 @@ completion rung is a byte prefix (`docs/schema/prismaquant.tessera.v1.md`
 bytes and reads it back), and the reader reads every plane at the terminal's
 count -- a shorter S6b refinement, completion depth or release plane means
 what schema §3c item 3 says, every other plane is whole or refused by name
-(`unit_artifact._refuse_partial_planes`). Whether the exporter writes a ladder is a separate
+(`unit_codec._refuse_partial_planes`). Whether the exporter writes a ladder is a separate
 decision, and on today's recipe table (every default rung at `completion=0`)
 there is no rung to shorten: no release note may claim truncatable artifacts,
 and nothing has measured that truncation is worth bytes anywhere
@@ -6028,6 +6028,12 @@ memory-3 `(0o5, 0o7)` — still writes and reads back, research encode/decode of
 any legal pair is untouched (only *publishing* is gated), a WINDOW body binds
 no code and is not checked, and no wire field was added: the eleven legacy
 artifacts under `tests/data/legacy/` re-serialise to identical bytes.
+
+The producer and the fixture encoder use the same linear encoding functions
+in `linear_encoding`. The identity resolver supplies the stamp when
+`unit_codec` builds the manifest. During a fixture build it supplies
+`None`. Control pricing reads the same `wire_recipes` table as the encoder.
+Hessian captures and cached units share the tensor digest in `tensor_digest`.
 
 The third identity is `tessera.encoder_identity.encoder_fixture_id`, and it is
 **derived from behaviour, not declared**: a fixed, tiny fixture set is encoded
@@ -7015,7 +7021,7 @@ per-superblock counts are `grammar.release_quota` of its plane extent -- that to
 at a uniform release density -- which the reader regenerates and the wire
 therefore does not carry. A shard's are the *restriction* of its parent's,
 which no quota reproduces, so they travel as the RELEASE descriptor's
-`PER_SUPERBLOCK` counts. `unit_artifact._as_unit` restored a shard's origin
+`PER_SUPERBLOCK` counts. `unit_codec._as_unit` restored a shard's origin
 and start state and left that vector at its empty default, so a parsed shard
 written out again declared its total at `WHOLE_PLANE` granularity and the
 reader respread it: on the committed 16x512 S6b fixture cut to rows [8, 16) a
@@ -7023,13 +7029,13 @@ descriptor of `(19, 17)` was rewritten as `(36,)`, read back as the quota
 `(18, 18)`, and 19 of 4096 weights moved by up to 0.10546875 -- with **both**
 artifacts parsing clean, which is what made it a wrong-artifact defect and not
 a crash. The reader now restores the vector at the terminal's own boundary
-(`unit_artifact._shard_release_counts`: a terminal is a prefix of the declared
+(`unit_codec._shard_release_counts`: a terminal is a prefix of the declared
 extent, so what it selects is the descriptor's vector with every superblock
 past the cut at zero, never the larger full-extent copy), and the writer
 derives the counts from the `release_index` it is about to write and refuses,
 by name, a shard whose declaration disagrees with that placement or that
 carries releases and declares no counts at all
-(`unit_artifact._release_counts_on_the_wire`) -- refused where the bytes are
+(`unit_codec._release_counts_on_the_wire`) -- refused where the bytes are
 decided, rather than respread by whoever reads them. One rule at both ends:
 the reader refuses the same byte string, so a released shard written at
 `WHOLE_PLANE` granularity by the unfixed path is rejected at acceptance and

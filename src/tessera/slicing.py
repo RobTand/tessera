@@ -39,8 +39,10 @@ import torch
 from .encode import EncodedUnit
 from .errors import GrammarError
 from .grammar import superblock_count
-from .manifest import BodyKind, RotationState, ScalePlaneKind, scale_block_columns
+from .manifest import BodyKind, Manifest, RotationState, ScalePlaneKind, scale_block_columns
 from .planes import PlaneKind
+from .trellis import ConvCode
+from .unit_types import ParsedUnit, SlicedUnit
 
 __all__ = [
     "SlicedUnit",
@@ -86,38 +88,6 @@ def tp_agnostic_at_minor(schema_minor: int) -> bool:
     load-time gate it promised did not exist).
     """
     return int(schema_minor) >= SLICEABLE_SCHEMA_MINOR
-
-
-@dataclass
-class SlicedUnit(EncodedUnit):
-    """An ``EncodedUnit`` that is a window of another one.
-
-    The extra fields are the shard record's (``manifest.ShardOrigin``) plus
-    the start state itself.  It is a subclass rather than new fields on
-    ``EncodedUnit`` because the encoder never produces one: a shard is made by
-    cutting, at load, and every decoder path reads the state through
-    ``getattr(unit, "initial_state", None)`` -- so a whole unit takes exactly
-    the path it always did.
-
-    ``release_counts`` is the per-superblock release count vector.  A whole
-    unit does not carry one (its counts are ``grammar.release_quota`` of the
-    total, which the reader regenerates); a shard must, because its counts are
-    the *restriction* of its parent's and no quota reproduces them.
-    """
-
-    row_offset: int = 0
-    col_offset: int = 0
-    #: ``[cols]`` int64: the trellis state column ``j`` starts from.  ``None``
-    #: when ``row_offset == 0`` -- the pinned zero start the decoder assumes.
-    initial_state: "torch.Tensor | None" = None
-    parent_rows: int = 0
-    parent_columns: int = 0
-    parent_digest: bytes = b""
-    release_counts: "tuple[int, ...]" = ()
-    #: The INITIAL_STATE plane's element width: the window width under a
-    #: WINDOW body, the convolutional code's memory under TCQ.  Zero exactly
-    #: when there is no state plane.
-    state_bits: int = 0
 
 
 def _lcm(a: int, b: int) -> int:
@@ -243,7 +213,6 @@ def shard_granularity(unit, superblock: int = 256, arity: int = 1,
     whose quota ``sum(rates) == root * columns`` is only exact on whole
     superblocks.
     """
-    from .manifest import BodyKind, Manifest
 
     if isinstance(unit, Manifest):
         return _manifest_granularity(unit, memo)
@@ -262,7 +231,6 @@ def shard_granularity(unit, superblock: int = 256, arity: int = 1,
 
 def _manifest_granularity(manifest, memo: "dict | None" = None):
     """``shard_granularity`` for a manifest -- what a reader holding bytes has."""
-    from .manifest import BodyKind
 
     geometry = manifest.geometry
     block = scale_block_columns(
@@ -279,7 +247,6 @@ def _manifest_granularity(manifest, memo: "dict | None" = None):
 
 def _released_positions(unit) -> int:
     """The release extent used by the capability checks, from either view."""
-    from .manifest import Manifest
 
     if isinstance(unit, Manifest):
         index = unit.plane_order.index(PlaneKind.RELEASE)
@@ -421,7 +388,6 @@ def _slicing_facts(unit, superblock: int, arity: int):
     unit: the two used to be one function, and a second copy of this stanza
     beside the other is how a predicate and a reason drift apart.
     """
-    from .manifest import Manifest
 
     if isinstance(unit, Manifest):
         rows, cols = unit.geometry.rows, unit.geometry.columns
@@ -470,7 +436,6 @@ def _unwrap(unit, superblock: int, arity: int):
     for a k-tuple grid -- so reading them off the parse is what keeps
     ``can_shard`` and ``slice_unit`` answering about the same unit.
     """
-    from .unit_artifact import ParsedUnit
 
     if not isinstance(unit, ParsedUnit):
         return unit, superblock, arity
@@ -597,8 +562,6 @@ def slice_unit(unit, rows=None, cols=None, *, arity: int = 1, code=None,
     would break silently -- through ``_unsliceable_reason``, so ``can_shard``
     answers ``False`` for exactly the units this raises on (tessera#304).
     """
-    from .trellis import ConvCode
-    from .unit_artifact import ParsedUnit
 
     if isinstance(unit, ParsedUnit):
         manifest = unit.manifest

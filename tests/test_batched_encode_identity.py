@@ -201,12 +201,12 @@ def test_a_shared_setting_missing_from_one_mapping_is_refused(
     Refuse before fixture work or CUDA allocation; neither is needed to
     diagnose a batch whose mappings disagree about its shared schedule.
     """
-    import tessera.export as export
+    from tessera import encoder_identity
 
     def reached_encode():
         pytest.fail("incomplete per_unit settings reached encoder fixture")
 
-    monkeypatch.setattr(export, "stamped_fixture_id", reached_encode)
+    monkeypatch.setattr(encoder_identity, "stamped_fixture_id", reached_encode)
     mappings = [{}, {}]
     mappings[specified_unit][key] = value
     with pytest.raises(GrammarError, match=key):

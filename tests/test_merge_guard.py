@@ -890,18 +890,18 @@ def test_an_unchanged_source_keeps_its_cached_seal_and_hashes_one_unit_per_unit(
     and since the seal keeps what it digested (``tests/test_seal_prefetch``),
     proving an unchanged unit costs no digest at all; the inline digest is
     the ``TESSERA_SEAL_PREFETCH=0`` control."""
-    import tessera.cached_unit as cached_unit
+    from tessera import tensor_digest
     import tessera.export as export_module
 
     monkeypatch.setenv("TESSERA_SEAL_PREFETCH", prefetch)
     calls = []
-    real = cached_unit.tensor_identity
+    real = tensor_digest.tensor_identity
 
     def counted(tensor):
         calls.append(tensor.shape)
         return real(tensor)
 
-    monkeypatch.setattr(cached_unit, "tensor_identity", counted)
+    monkeypatch.setattr(tensor_digest, "tensor_identity", counted)
     names = ("a.weight", "b.weight", "c.weight")
     source = ActivationSource(hessians=_hessians(list(names), seed=1, cols=8),
                               provenance=_provenance(), ldlq_sigma=None,

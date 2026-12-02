@@ -76,6 +76,23 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "activation_source",
+    srcs = [
+        "activation_source.py",
+    ],
+    deps = [
+        ":__init__",
+        ":compensate",
+        ":diagonals",
+        ":errors",
+        ":hessian_capture",
+        ":manifest",
+        ":tensor_digest",
+        ":wire_recipes",
+    ],
+)
+
+ts_py_library(
     name = "alphabet",
     srcs = [
         "alphabet.py",
@@ -104,39 +121,28 @@ ts_py_library(
 )
 
 ts_py_library(
-    name = "cached_unit_cycle",
+    name = "cached_unit",
     srcs = [
         "cached_unit.py",
-        "control.py",
-        "encoder_identity.py",
-        "export.py",
-        "hessian_capture.py",
-        "slicing.py",
-        "unit_artifact.py",
     ],
     deps = [
         ":__init__",
+        ":activation_source",
         ":alphabet",
-        ":calculator",
-        ":canonical",
         ":checkpoint_identity",
-        ":compensate",
         ":container",
-        ":decode",
-        ":diagonals",
-        ":encode",
+        ":encoder_identity",
         ":errors",
-        ":fixture_build",
         ":grammar",
-        ":layout",
+        ":hessian_capture",
+        ":linear_encoding",
         ":manifest",
         ":planes",
-        ":scale_channel",
-        ":scale_codec",
         ":source_profiles",
         ":structure",
-        ":trellis",
-        ":wire",
+        ":tensor_digest",
+        ":unit_artifact",
+        ":wire_recipes",
     ],
 )
 
@@ -194,9 +200,9 @@ ts_py_library(
         ":__init__",
         ":alphabet",
         ":bf16_route",
-        ":cached_unit_cycle",
         ":decode",
         ":errors",
+        ":export",
         ":fused",
         ":kernel_a4",
         ":kernel_a4_wire",
@@ -205,7 +211,9 @@ ts_py_library(
         ":lane_planes",
         ":manifest",
         ":planes",
+        ":slicing",
         ":stock",
+        ":unit_artifact",
         ":window_geometry",
         ":wire",
     ],
@@ -234,6 +242,23 @@ ts_py_library(
         ":footprint",
         ":manifest",
         ":planes",
+    ],
+)
+
+ts_py_library(
+    name = "control",
+    srcs = [
+        "control.py",
+    ],
+    deps = [
+        ":__init__",
+        ":alphabet",
+        ":calculator",
+        ":checkpoint_identity",
+        ":encode",
+        ":errors",
+        ":manifest",
+        ":wire_recipes",
     ],
 )
 
@@ -301,6 +326,28 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "encoder_identity",
+    srcs = [
+        "encoder_identity.py",
+    ],
+    deps = [
+        ":__init__",
+        ":activation_source",
+        ":alphabet",
+        ":canonical",
+        ":container",
+        ":encode",
+        ":fixture_build",
+        ":linear_encoding",
+        ":manifest",
+        ":scale_channel",
+        ":slicing",
+        ":unit_codec",
+        ":wire_recipes",
+    ],
+)
+
+ts_py_library(
     name = "endpoint_observer",
     srcs = [
         "endpoint_observer.py",
@@ -345,6 +392,29 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "export",
+    srcs = [
+        "export.py",
+    ],
+    deps = [
+        ":__init__",
+        ":activation_source",
+        ":alphabet",
+        ":checkpoint_identity",
+        ":container",
+        ":encoder_identity",
+        ":errors",
+        ":hessian_capture",
+        ":linear_encoding",
+        ":manifest",
+        ":slicing",
+        ":trellis",
+        ":unit_artifact",
+        ":wire_recipes",
+    ],
+)
+
+ts_py_library(
     name = "export_serving",
     srcs = [
         "export_serving.py",
@@ -357,12 +427,16 @@ ts_py_library(
         ":__init__",
         ":alphabet",
         ":bf16_route",
-        ":cached_unit_cycle",
+        ":cached_unit",
         ":container",
+        ":control",
+        ":encoder_identity",
         ":errors",
         ":expert_classes",
+        ":export",
         ":fused",
         ":grammar",
+        ":hessian_capture",
         ":historical_producer",
         ":manifest",
         ":metadata",
@@ -374,9 +448,11 @@ ts_py_library(
         ":serving/dense_ownership",
         ":serving/head_geometry",
         ":serving_parts",
+        ":slicing",
         ":source_digest_cache",
         ":source_profiles",
         ":stock",
+        ":unit_artifact",
         ":window_geometry",
     ],
 )
@@ -497,6 +573,18 @@ ts_py_library(
     deps = [
         ":__init__",
         ":graph_equality",
+    ],
+)
+
+ts_py_library(
+    name = "hessian_capture",
+    srcs = [
+        "hessian_capture.py",
+    ],
+    deps = [
+        ":__init__",
+        ":grammar",
+        ":tensor_digest",
     ],
 )
 
@@ -689,6 +777,26 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "linear_encoding",
+    srcs = [
+        "linear_encoding.py",
+    ],
+    deps = [
+        ":__init__",
+        ":activation_source",
+        ":alphabet",
+        ":decode",
+        ":encode",
+        ":errors",
+        ":grammar",
+        ":manifest",
+        ":trellis",
+        ":unit_codec",
+        ":wire_recipes",
+    ],
+)
+
+ts_py_library(
     name = "load_built",
     srcs = [
         "load_built.py",
@@ -798,7 +906,6 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
-        ":cached_unit_cycle",
         ":compact_prep",
         ":errors",
         ":expert_classes",
@@ -815,6 +922,7 @@ ts_py_library(
         ":serving/native_ops",
         ":serving/residency",
         ":serving/telemetry",
+        ":unit_artifact",
         ":window_gemm",
         ":window_gemm_grouped",
         ":window_geometry",
@@ -842,8 +950,9 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
-        ":cached_unit_cycle",
+        ":cached_unit",
         ":checkpoint_identity",
+        ":hessian_capture",
         ":serving/__init__",
         ":serving/contract_cycle",
     ],
@@ -856,7 +965,7 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
-        ":cached_unit_cycle",
+        ":cached_unit",
         ":checkpoint_identity",
         ":export_serving",
         ":source_digest_cache",
@@ -870,9 +979,9 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
-        ":cached_unit_cycle",
         ":decode",
         ":metadata",
+        ":unit_artifact",
     ],
 )
 
@@ -1388,10 +1497,10 @@ ts_py_library(
     deps = [
         ":__init__",
         ":alphabet",
-        ":cached_unit_cycle",
         ":dev_mode",
         ":errors",
         ":expert_classes",
+        ":export",
         ":fused",
         ":grammar",
         ":image_metadata",
@@ -1400,8 +1509,11 @@ ts_py_library(
         ":serving/__init__",
         ":serving/activation_attestation",
         ":serving/ext",
+        ":slicing",
         ":structure",
         ":trellis",
+        ":unit_artifact",
+        ":unit_codec",
     ],
 )
 
@@ -1948,6 +2060,26 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "slicing",
+    srcs = [
+        "slicing.py",
+    ],
+    deps = [
+        ":__init__",
+        ":alphabet",
+        ":decode",
+        ":diagonals",
+        ":encode",
+        ":errors",
+        ":grammar",
+        ":manifest",
+        ":planes",
+        ":trellis",
+        ":unit_types",
+    ],
+)
+
+ts_py_library(
     name = "sm86_regdirect",
     srcs = [
         "sm86_regdirect.py",
@@ -2035,6 +2167,13 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "tensor_digest",
+    srcs = [
+        "tensor_digest.py",
+    ],
+)
+
+ts_py_library(
     name = "trellis",
     srcs = [
         "trellis.py",
@@ -2077,9 +2216,60 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
-        ":cached_unit_cycle",
+        ":control",
         ":errors",
         ":export_serving",
+    ],
+)
+
+ts_py_library(
+    name = "unit_artifact",
+    srcs = [
+        "unit_artifact.py",
+    ],
+    deps = [
+        ":__init__",
+        ":encoder_identity",
+        ":unit_codec",
+    ],
+)
+
+ts_py_library(
+    name = "unit_codec",
+    srcs = [
+        "unit_codec.py",
+    ],
+    deps = [
+        ":__init__",
+        ":alphabet",
+        ":container",
+        ":decode",
+        ":diagonals",
+        ":encode",
+        ":errors",
+        ":grammar",
+        ":layout",
+        ":manifest",
+        ":planes",
+        ":scale_channel",
+        ":scale_codec",
+        ":trellis",
+        ":unit_types",
+        ":wire",
+    ],
+)
+
+ts_py_library(
+    name = "unit_types",
+    srcs = [
+        "unit_types.py",
+    ],
+    deps = [
+        ":__init__",
+        ":alphabet",
+        ":encode",
+        ":manifest",
+        ":trellis",
     ],
 )
 
@@ -2145,5 +2335,20 @@ ts_py_library(
         ":fp8",
         ":kernel_wire",
         ":trellis",
+    ],
+)
+
+ts_py_library(
+    name = "wire_recipes",
+    srcs = [
+        "wire_recipes.py",
+    ],
+    deps = [
+        ":__init__",
+        ":alphabet",
+        ":errors",
+        ":manifest",
+        ":scale_channel",
+        ":structure",
     ],
 )

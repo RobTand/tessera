@@ -20,6 +20,30 @@ from types import MappingProxyType
 
 from .grammar import GrammarError
 
+#: The three provenance fields that name *which* token prefix a Hessian was
+#: fit on.  ``capture_h_full.py`` writes all three: the sha of the calibration
+#: text, the number of fit tokens, and the sha of the token ids themselves.
+#: Two captures that differ on any of them are different Hessians -- but
+#: agreement does NOT make them the same capture: the ids are hashed FLAT (no
+#: shape) and then reshaped to ``[-1, seqlen]``, so captures of one prefix at
+#: two sequence lengths agree on all three while running different attention
+#: contexts (tessera#214).  Capture identity is the sealed
+#: ``capture_sha256`` in :meth:`ActivationSource.config_block` -- the H
+#: content plus model/source identity and the sequence layout -- with these
+#: three beside it so a refusal can name the field that moved.  Required at
+#: construction rather than read with ``.get`` -- an identity of ``None``
+#: compares equal to another ``None``, which is exactly how a merge guard
+#: goes vacuous.
+HESSIAN_IDENTITY = ("text_sha256", "fit_tokens", "fit_ids_sha256")
+
+#: Ride-along provenance sealed into ``capture_sha256`` beside the content:
+#: which model produced the activations, on what source text, laid out at
+#: which sequence length.  Read with ``.get`` for the seal (an old capture
+#: without one seals ``None`` and its content still separates it), but the
+#: legacy merge guard compares ``model`` and ``seqlen`` by name as well.
+CAPTURE_CONTEXT = ("model", "seqlen", "source")
+
+
 REFERENCE_SCHEMA = 'tessera.hessian_capture.references.v1'
 LOAD_SCHEMA = 'tessera.hessian_reference_load.v1'
 BINDING_SCHEMA = 'tessera.canonical_hessian_binding.v1'
@@ -183,7 +207,6 @@ def v1_seal_header(identity: dict) -> bytes:
 
 def capture_sha256_from_units(provenance, units):
     """The existing v1 seal, given already bound per-unit tensor commitments."""
-    from .export import CAPTURE_CONTEXT, HESSIAN_IDENTITY
     identity = {field: provenance.get(field) for field in (*HESSIAN_IDENTITY, *CAPTURE_CONTEXT)}
     digest = hashlib.sha256()
     digest.update(v1_seal_header(identity))
@@ -533,7 +556,7 @@ class ReferenceHessians(Mapping):
 
     def __getitem__(self, name):
         import torch
-        from .cached_unit import tensor_identity
+        from .tensor_digest import tensor_identity
         with self._lock:
             self.require_current()
             expected = self._document['hessians'][name]
