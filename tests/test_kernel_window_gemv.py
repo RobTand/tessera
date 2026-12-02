@@ -206,11 +206,21 @@ def test_synthetic_decode_is_the_definition(rates_spec, rows):
         assert bool(((y.double() - ref.t()).abs() <= _bound(w, scale, x)).all())
 
 
-@cuda
-def test_native_gemv_refuses_rate_three_item():
+def _assert_native_gemv_traps(probe: str, sentinel: str, message: str) -> None:
     # A device trap invalidates the context. Build in the parent so the child
     # timeout bounds only the trap probe, never a cold extension compile.
     _kg()._ext()
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path))
+    result = subprocess.run([sys.executable, "-c", probe], env=env, capture_output=True, text=True, timeout=60)
+    assert sentinel in result.stdout, result.stderr
+    assert result.returncode != 0, message
+    assert any(trap in result.stderr.lower() for trap in (
+        "illegal instruction", "launch failure", "device-side assert", "queue error",
+    )), result.stderr
+
+
+@cuda
+def test_native_gemv_refuses_rate_three_item():
     probe = """
 import torch
 from tessera import kernel_window_gemv as kg
@@ -222,13 +232,9 @@ print("launching rate 3", flush=True)
 kg.window_gemv(unit, x)
 torch.cuda.synchronize()
 """
-    env = dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path))
-    result = subprocess.run([sys.executable, "-c", probe], env=env, capture_output=True, text=True, timeout=60)
-    assert "launching rate 3" in result.stdout, result.stderr
-    assert result.returncode != 0, "the native GEMV returned normally for a rate-3 item"
-    assert any(message in result.stderr.lower() for message in (
-        "illegal instruction", "launch failure", "device-side assert", "queue error",
-    )), result.stderr
+    _assert_native_gemv_traps(
+        probe, "launching rate 3", "the native GEMV returned normally for a rate-3 item",
+    )
 
 
 @cuda

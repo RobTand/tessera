@@ -122,6 +122,15 @@ __device__ __forceinline__ uint32_t shfl_up_one(uint32_t v) {
 #endif
 }
 
+// Abort the kernel on a corrupted device descriptor.
+__device__ __forceinline__ void device_trap() {
+#if defined(__HIP_PLATFORM_AMD__)
+    __builtin_trap();
+#else
+    __trap();
+#endif
+}
+
 struct __align__(16) Item {
     int tile;    // 512-row tile index
     int rate;    // bits per code for every column of the item
@@ -317,11 +326,7 @@ __device__ __forceinline__ void dispatch_item(
     }
 #undef TESSERA_GEMV_RUN_CASE
     // The item table lives on the device. Reject any rate with no lane for this RPL.
-#if defined(__HIP_PLATFORM_AMD__)
-    __builtin_trap();
-#else
-    __trap();
-#endif
+    device_trap();
 }
 
 template <int L, int RPL, int MT, typename TBL, bool ABL_GATHER, bool ABL_LOAD, bool ABL_FMA>
