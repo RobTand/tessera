@@ -242,15 +242,19 @@ def test_window_dispatch_checks_packed_views(op, bad_field, compiled):
     if op in ("decode_fp8_tile", "window_linear"):
         args["code_table"] = torch.ones(2, device="cuda", dtype=torch.uint8)
     if op != "decode_fp8_tile":
-        args["value_table"] = (-unit.value_table)._neg_view()
+        args["value_table"] = unit.value_table
     if op.startswith("window_"):
-        args.update(x=torch.full((1, 1), -1., device="cuda")._neg_view(), row_scale=(-unit.row_scale)._neg_view())
+        args.update(x=torch.ones(1, 1, device="cuda"), row_scale=unit.row_scale)
 
     public_op = getattr(torch.ops.tessera_window, op)
     if compiled:
         torch.compiler.reset()
         public_op = torch.compile(public_op, fullgraph=True, dynamic=False)
     assert public_op(**args).flatten().tolist() == [1.] * 8
+    for field in ("value_table", "x", "row_scale"):
+        if field in args:
+            flagged = dict(args, **{field: args[field]._neg_view()})
+            assert public_op(**flagged).flatten().tolist() == [-1.] * 8, field
     args[bad_field] = args[bad_field]._neg_view()
     with pytest.raises(GrammarError, match=bad_field + ".*neg"):
         public_op(**args)

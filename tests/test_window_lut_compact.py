@@ -163,6 +163,13 @@ def test_window_lut_preserves_repack_before_scale_staging():
     words = scratch["window_repack"]
     size = scratch["scale_refine"].numel()
     assert unit.rep.words.data_ptr() == words.data_ptr() and 0 < size <= words.numel()
+    shared = words.new_empty(size + words.numel())
+    scratch.update(scale_refine=shared, window_repack=shared[size:])
+    disjoint = prepare_window_lut_compact(wire, scratch=scratch)
+    assert torch.equal(disjoint.rep.words, unit.rep.words)
+    assert torch.equal(disjoint.scale_plane, unit.scale_plane)
+
+    words = scratch["window_repack"]
     words.fill_(73)
     scratch["scale_refine"] = words[:size]
     with pytest.raises(GrammarError, match="window_repack overlaps scale_refine"):
