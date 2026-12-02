@@ -1,14 +1,14 @@
 # RDNA Register-Direct W4A16 (`bf16`) & W4A4 (`a4`) Shared Split-K Measurements
 
 Tracking issue: https://github.com/RobTand/tessera/issues/2041 (`[P2]`)  
-Shared planner: `src/tessera/serving/csrc/rdna_regdirect_common.cuh` (introduced in https://github.com/RobTand/tessera/issues/1949; extended with `slice_block` and `work_range` in `#2041`).  
+Shared planner: `src/tessera/serving/csrc/rdna_regdirect_common.cuh` (introduced in https://github.com/RobTand/tessera/issues/1949; extended with `slice_block` and `work_range` in https://github.com/RobTand/tessera/issues/2041).  
 Wired consumers (Wave 6B): `tessera.rdna_regdirect_bf16` (W4A16) and `tessera.rdna_regdirect_a4` (W4A4).  
 Follow-up:
 - W4A4 (`a4`) partial-cost calibration trade-off (`celestia` `down/M32`, `void` `gate_up/M128`): https://github.com/RobTand/tessera/issues/2077 (`[P2]`, `needs-decision`, `measurement-needed`).
 
 ## 1. Environments & Commit Scope
 
-Live dual-GPU verification and counterbalanced 58-case ABBA A/B sweeps were executed at candidate commit `e8566907d39ae0d25f11881c8b9cee8127f5221e` against Wave 6A baseline `2ea5a66ee44f8876ada81d92557d46ffe0510a93` (subsequent merge of Wave 6A `4c5906d2a` into the `#2041` branch carried only comment, documentation, and Bazel updates plus `origin/master` `c3420d9b6`, with zero functional diff to `rdna_regdirect_common.cuh`, `rdna_regdirect_bf16.{cu,cuh}`, or `rdna_regdirect_a4.{cu,cuh}`).
+Live dual-GPU verification and counterbalanced 58-case ABBA A/B sweeps were executed at candidate commit `e8566907d39ae0d25f11881c8b9cee8127f5221e` against Wave 6A baseline `2ea5a66ee44f8876ada81d92557d46ffe0510a93` (subsequent merge of Wave 6A `4c5906d2a` into the Wave 6B branch carried only comment, documentation, and Bazel updates plus `origin/master` `c3420d9b6`, with zero functional diff to `rdna_regdirect_common.cuh`, `rdna_regdirect_bf16.{cu,cuh}`, or `rdna_regdirect_a4.{cu,cuh}`).
 
 | Property | `void` (`gfx1151`, Strix Halo Radeon 8060S) | `celestia` (`gfx1201`, Radeon RX 9070 XT) |
 | --- | --- | --- |
