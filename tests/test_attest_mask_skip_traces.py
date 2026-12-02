@@ -84,10 +84,19 @@ def test_cli_accepts_both_ranks(attest, traces, tmp_path, capsys):
     pytest.param(("world_size",), None, "world_size", id="missing-world"),
     pytest.param(("dispatch_coverage", "cuda_graph_replays_counted"), True,
                  "graph replays", id="counted-graph-replays"),
-    pytest.param(("dispatch_coverage",), {"torch_compile_tracing_counted": False},
+    pytest.param(("dispatch_coverage",), {"torch_compile_tracing_counted": False,
+                                          "python_dispatches_counted": True},
                  "graph replays", id="unknown-graph-coverage"),
-    pytest.param(("dispatch_coverage",), {"cuda_graph_replays_counted": False},
+    pytest.param(("dispatch_coverage",), {"cuda_graph_replays_counted": False,
+                                          "python_dispatches_counted": True},
                  "compile tracing", id="unknown-compile-coverage"),
+    pytest.param(("dispatch_coverage",), {"cuda_graph_replays_counted": False,
+                                          "torch_compile_tracing_counted": False},
+                 "python_dispatches_counted", id="absent-python-coverage"),
+    pytest.param(("dispatch_coverage", "python_dispatches_counted"), False,
+                 "python_dispatches_counted", id="false-python-coverage"),
+    pytest.param(("dispatch_coverage", "python_dispatches_counted"), 1,
+                 "python_dispatches_counted", id="integer-python-coverage"),
     pytest.param(("entries", 0, "decoder"), "foreign", "decoder 'foreign'", id="unknown-decoder"),
     pytest.param(("entries", 0, "symbol"), "stock", "native entry", id="wrong-native-symbol"),
     pytest.param(("entries", 1, "symbol"), "foreign", "stock entry", id="wrong-stock-symbol"),
@@ -109,6 +118,84 @@ def test_audit_names_bad_trace(attest, traces, keys, value, problem):
     record = attest.audit_mla_mask_skip_traces(traces, world_size=2)
     assert record["passed"] is False
     assert any(str(path) in item and problem in item for item in record["problems"])
+
+
+@pytest.mark.parametrize("case", ["duplicate-key", "deep-nesting"])
+def test_audit_refuses_ambiguous_or_deep_json(attest, traces, tmp_path, case):
+    path = traces[1]
+    if case == "duplicate-key":
+        key = '"cuda_graph_replays_counted": false'
+        path.write_text(path.read_text().replace(key, '"cuda_graph_replays_counted": true, ' + key))
+        detail = "duplicate JSON object key: cuda_graph_replays_counted"
+    else:
+        depth = 10_000
+        path.write_text("[" * depth + "null" + "]" * depth)
+        detail = "recursion"
+    out = tmp_path / "audit.json"
+    assert attest.main([
+        "--mask-skip-traces", ",".join(map(str, traces)),
+        "--expect-world-size", "2", "--audit-out", str(out),
+    ]) == 1
+    record = json.loads(out.read_text())
+    assert record["passed"] is False
+    assert any(str(path) in item and detail in item for item in record["problems"])
+
+
+@pytest.mark.parametrize("alias", ["same-path", "symlink", "linked-parent", "hardlink"])
+def test_cli_protects_input_trace(attest, traces, tmp_path, capsys, alias):
+    trace = traces[1]
+    original = trace.read_bytes()
+    out = tmp_path / "alias"
+    if alias == "same-path":
+        out = trace
+    elif alias == "hardlink":
+        out.hardlink_to(trace)
+    elif alias == "symlink":
+        out.symlink_to(trace)
+    else:
+        out.symlink_to(tmp_path, target_is_directory=True)
+        out = out / trace.name
+    assert attest.main([
+        "--mask-skip-traces", ",".join(map(str, traces)),
+        "--expect-world-size", "2", "--audit-out", str(out),
+    ]) == 2
+    assert "--audit-out aliases input trace" in capsys.readouterr().err
+    assert trace.read_bytes() == out.read_bytes() == original
+
+
+@pytest.mark.parametrize("failure", ["partial-write", "replace"])
+def test_cli_keeps_previous_report_on_output_failure(
+    attest, traces, tmp_path, monkeypatch, capsys, failure,
+):
+    out = tmp_path / "audit.json"
+    original = b'{"previous": true}\n'
+    out.write_bytes(original)
+    temporary = []
+
+    def interrupted_dump(record, handle, **kwargs):
+        temporary.append(Path(handle.name))
+        handle.write('{"partial":')
+        raise OSError("injected output failure")
+
+    def refused_replace(source, target):
+        temporary.append(Path(source))
+        assert Path(target) == out
+        assert json.loads(Path(source).read_text())["passed"] is True
+        assert out.read_bytes() == original
+        raise OSError("injected output failure")
+
+    if failure == "partial-write":
+        monkeypatch.setattr(attest.json, "dump", interrupted_dump)
+    else:
+        monkeypatch.setattr(attest.os, "replace", refused_replace)
+    assert attest.main([
+        "--mask-skip-traces", ",".join(map(str, traces)),
+        "--expect-world-size", "2", "--audit-out", str(out),
+    ]) == 2
+    assert "injected output failure" in capsys.readouterr().err
+    assert out.read_bytes() == original
+    path, = temporary
+    assert path.parent == out.parent and not path.exists()
 
 
 @pytest.mark.parametrize(("case", "problem"), [
@@ -185,6 +272,13 @@ def _assert_emitter_roles(attest, source):
         assert ast.literal_eval(choice.body) == stock
         assert ast.literal_eval(choice.orelse) == native
     dispatches = calls("_run_mqa_kernel", "self", "_emit")
+    for call in dispatches:
+        assert not call.keywords and len(call.args) in (2, 3)
+        if len(call.args) == 3:
+            reason = call.args[2]
+            assert (isinstance(reason, ast.Name) and reason.id == "refusal"
+                    or isinstance(reason, ast.Constant)
+                    and isinstance(reason.value, str) and reason.value)
     assert {ast.literal_eval(call.args[1]) for call in dispatches if len(call.args) == 3} == {
         attest.STOCK_SYMBOL,
     }
@@ -217,3 +311,15 @@ def test_source_pin_refuses_emitter_role_changes(attest, role):
     assert source.count(role) == 1
     with pytest.raises(AssertionError):
         _assert_emitter_roles(attest, source.replace(role, changed))
+
+
+@pytest.mark.parametrize("reason", [
+    '"stock", refusal',
+    '"stock","stock resolver selected another numerical route"',
+])
+def test_source_pin_refuses_missing_fallback_reason(attest, reason):
+    source = EMITTER.read_text()
+    _assert_emitter_roles(attest, source)
+    assert source.count(reason + ")") == 1
+    with pytest.raises(AssertionError):
+        _assert_emitter_roles(attest, source.replace(reason + ")", '"stock", None)'))

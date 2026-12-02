@@ -71,15 +71,17 @@ import platform as platform_module
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
 from datetime import datetime, timezone
+from pathlib import Path
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src"))
 
 from tessera.serving.backend import capability_token, gcn_arch_token  # noqa: E402
-from tessera.checkpoint_identity import read_serving_manifest  # noqa: E402
+from tessera.checkpoint_identity import read_serving_manifest, unique_json_pairs  # noqa: E402
 
 #: Bumped when the receipt's shape changes.  A consumer keys on it, and #460
 #: mints cells from receipts that carry it.
@@ -696,8 +698,8 @@ def audit_mla_mask_skip_traces(paths, *, world_size) -> dict:
     for path in paths:
         try:
             with open(path, encoding="utf-8") as handle:
-                payload = json.load(handle)
-        except (OSError, ValueError) as exc:
+                payload = json.load(handle, object_pairs_hook=unique_json_pairs)
+        except (OSError, ValueError, RecursionError) as exc:
             problems.append(f"{path}: unreadable trace: {exc}")
             continue
         if not isinstance(payload, dict):
@@ -730,6 +732,9 @@ def audit_mla_mask_skip_traces(paths, *, world_size) -> dict:
         coverage = payload.get("dispatch_coverage")
         if not isinstance(coverage, dict):
             problems.append(f"{path}: trace names no dispatch coverage")
+            continue
+        if coverage.get("python_dispatches_counted") is not True:
+            problems.append(f"{path}: python_dispatches_counted must be true for an eager-only audit")
             continue
         if coverage.get("cuda_graph_replays_counted") is not False:
             problems.append(f"{path}: dispatch coverage must explicitly "
@@ -790,6 +795,36 @@ def audit_mla_mask_skip_traces(paths, *, world_size) -> dict:
     ranks.sort(key=lambda row: row["rank"])
     record["passed"] = not problems
     return record
+
+
+def _aliased_trace(out, paths):
+    resolved = os.path.realpath(out)
+    for path in paths:
+        if os.path.realpath(path) == resolved:
+            return path
+        try:
+            if os.path.samefile(out, path):
+                return path
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+    return None
+
+
+def _write_mask_skip_audit(out, record):
+    directory = os.path.dirname(out)
+    os.makedirs(directory, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=directory, delete=False,
+        ) as handle:
+            temporary = Path(handle.name)
+            json.dump(record, handle, indent=2)
+            handle.write("\n")
+        os.replace(temporary, out)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 # --- the served half: tok/s over an endpoint the tester serves -------------
@@ -985,13 +1020,14 @@ def main(argv=None) -> int:
                   file=sys.stderr)
             return 2
         paths = [path for group in args.mask_skip_traces for path in group.split(",")]
-        record = audit_mla_mask_skip_traces(paths, world_size=args.expect_world_size)
         out = os.path.abspath(args.audit_out)
         try:
-            os.makedirs(os.path.dirname(out), exist_ok=True)
-            with open(out, "w", encoding="utf-8") as handle:
-                json.dump(record, handle, indent=2)
-                handle.write("\n")
+            alias = _aliased_trace(out, paths)
+            if alias is not None:
+                print(f"refusing: --audit-out aliases input trace {alias}", file=sys.stderr)
+                return 2
+            record = audit_mla_mask_skip_traces(paths, world_size=args.expect_world_size)
+            _write_mask_skip_audit(out, record)
         except OSError as exc:
             print(f"refusing: --audit-out {out}: {exc}", file=sys.stderr)
             return 2
