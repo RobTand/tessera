@@ -649,10 +649,11 @@ template<bool Extended>
 cudaError_t select(const Params& p, int mode, int rt, bool half, bool routed, int single_ks, bool scaled,
                    cudaStream_t stream, int* capacity) {
     if (single_ks) return launch<2,1,true,false,false,Extended,true>(p, stream, capacity);
-    if (mode == 0 && rt == 1 && half && !routed && p.splits > 1)
-        return launch<2,1,true,false,false,Extended,false,true>(p, stream, capacity);
-    if (mode == 0 && rt == 4 && half && !routed && p.splits > 1 && (!Extended || scaled))
-        return launch<2,4,true,false,false,Extended,false,true>(p, stream, capacity);
+    if (mode == 0 && half && !routed && p.splits > 1) {
+        if (rt == 1) return launch<2,1,true,false,false,Extended,false,true>(p, stream, capacity);
+        if (rt == 2) return launch<2,2,true,false,false,Extended,false,true>(p, stream, capacity);
+        if (rt == 4 && (!Extended || scaled)) return launch<2,4,true,false,false,Extended,false,true>(p, stream, capacity);
+    }
     if (mode == 0) return dispatch<2,false,Extended>(p, rt, half, stream, capacity);
     if (mode == 2 && routed) return dispatch<1,true,Extended>(p, rt, half, stream, capacity);
     if (mode == 2) return dispatch<1,false,Extended>(p, rt, half, stream, capacity);
