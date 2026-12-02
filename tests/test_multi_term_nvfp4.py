@@ -73,3 +73,62 @@ def test_direct_bf16_rounding_at_midpoints():
                             dtype=torch.bfloat16)
     for sign in (-1, 1):
         assert torch.equal(round_fp64_to_bf16(sign*values), sign*expected)
+
+
+def test_routed_moe_reference_and_padding_mask():
+    from tessera.multi_term_nvfp4 import (
+        nvfp4_multi_term_oracle, nvfp4_multi_term_routed_moe_reference, round_fp64_to_bf16,
+    )
+
+    rng = torch.Generator().manual_seed(101)
+    m, k, n, experts, top_k = 4, 128, 64, 5, 2
+    x = torch.randn(m, k, generator=rng).bfloat16()
+    topk_ids = torch.tensor([[0, 2], [2, 4], [0, 0], [1, 3]], dtype=torch.int32)
+    topk_weights = torch.tensor([[0.6, 0.4], [0.3, 0.7], [0.5, 0.5], [0.2, 0.8]], dtype=torch.float32)
+
+    w13_raw = torch.randn(experts * 2 * n, k, generator=rng).bfloat16()
+    w13_q, w13_s, w13_a = quantize_nvfp4_multi_term(w13_raw, 1)
+    w13 = (w13_q[0].view(experts, 2 * n, -1), w13_s[0].view(experts, 2 * n, -1),
+           w13_a[0].view(experts, 2 * n).reciprocal())
+
+    w2_raw = torch.randn(experts * k, n, generator=rng).bfloat16()
+    w2_q, w2_s, w2_a = quantize_nvfp4_multi_term(w2_raw, 1)
+    w2 = (w2_q[0].view(experts, k, -1), w2_s[0].view(experts, k, -1),
+          w2_a[0].view(experts, k).reciprocal())
+
+    is_padding = torch.tensor([False, False, False, True], dtype=torch.bool)
+    x_pad = x.clone()
+    x_pad[3] = float("nan")
+    w_pad = topk_weights.clone()
+    w_pad[3] = float("nan")
+
+    actual = nvfp4_multi_term_routed_moe_reference(
+        x_pad, topk_ids, w_pad, w13, w2, 2, is_padding=is_padding,
+    )
+    assert actual.shape == (m, k) and actual.dtype == torch.bfloat16
+    assert torch.equal(actual[3], torch.zeros(k, dtype=torch.bfloat16))
+
+    # Independently check each active row through single-expert FP64 oracles and FP32 accumulation.
+    for row in range(3):
+        acc = torch.zeros(k, dtype=torch.float32)
+        px = quantize_nvfp4_multi_term(x[row:row + 1], 2)
+        for slot in range(top_k):
+            e = int(topk_ids[row, slot])
+            w13_e = tuple(p[e] for p in w13)
+            w2_e = tuple(p[e] for p in w2)
+            gu = round_fp64_to_bf16(nvfp4_multi_term_oracle(px, w13_e))
+            gate, up = gu.chunk(2, dim=-1)
+            inter = (gate.float() / (1.0 + torch.exp(-gate.float())) * up.float()).bfloat16()
+            pi = quantize_nvfp4_multi_term(inter, 2)
+            y = round_fp64_to_bf16(nvfp4_multi_term_oracle(pi, w2_e))
+            acc += topk_weights[row, slot].float() * y[0].float()
+        assert torch.equal(actual[row], acc.bfloat16())
+
+    with pytest.raises(ValueError, match="finite"):
+        nvfp4_multi_term_routed_moe_reference(x_pad, topk_ids, topk_weights, w13, w2, 2)
+    with pytest.raises(ValueError, match="activation"):
+        nvfp4_multi_term_routed_moe_reference(x, topk_ids, topk_weights, w13, w2, 2, activation="gelu")
+    with pytest.raises(ValueError, match="is_padding"):
+        nvfp4_multi_term_routed_moe_reference(x, topk_ids, topk_weights, w13, w2, 2,
+                                              is_padding=torch.zeros(m, dtype=torch.int32))
+

@@ -47,7 +47,7 @@ def test_packed_gemm(m, k, terms):
 
 
 @pytest.mark.parametrize('terms', [1, 2, 3, 4])
-@pytest.mark.parametrize("k", [256, 1024, 4096])
+@pytest.mark.parametrize("k", [256, 1024, 1792, 2048, 4096])
 def test_batched_edges(terms, k):
     x = torch.zeros(8, k, dtype=torch.bfloat16)
     x[0, 1] = -0.0
@@ -159,7 +159,7 @@ def test_sum_above_bf16_midpoint(terms):
     assert y.item() == 1 + 1/128
 
 
-@pytest.mark.parametrize("k", [1024, 4096])
+@pytest.mark.parametrize("k", [1024, 1792, 2048, 4096])
 @pytest.mark.parametrize("value", ["nan", "inf", "-inf"])
 @pytest.mark.parametrize("index", [0, 1], ids=["even", "odd"])
 def test_pairs_reject_nonfinite(k, value, index):
@@ -180,3 +180,261 @@ torch.cuda.synchronize()
     assert run.returncode != 0
     assert any("quantize_pairs" in line and "x must be finite" in line
                for line in run.stderr.splitlines()), run.stderr
+
+
+def _make_routed_weights(experts, k, n, rng, *, per_expert_scale=True):
+    w13_raw = torch.randn(experts * 2 * n, k, generator=rng).bfloat16()
+    w13_q, w13_s, w13_a = quantize_nvfp4_multi_term(w13_raw, 1)
+    if per_expert_scale:
+        w13_g = (1.0 / (2688.0 / w13_raw.view(experts, -1).abs().amax(-1).float().clamp_min(1e-6)))
+    else:
+        w13_g = w13_a[0].view(experts, 2 * n).reciprocal()
+    w13 = (w13_q[0].view(experts, 2 * n, -1).cuda(),
+           w13_s[0].view(experts, 2 * n, -1).cuda(),
+           w13_g.cuda())
+
+    w2_raw = torch.randn(experts * k, n, generator=rng).bfloat16()
+    w2_q, w2_s, w2_a = quantize_nvfp4_multi_term(w2_raw, 1)
+    if per_expert_scale:
+        w2_g = (1.0 / (2688.0 / w2_raw.view(experts, -1).abs().amax(-1).float().clamp_min(1e-6)))
+    else:
+        w2_g = w2_a[0].view(experts, k).reciprocal()
+    w2 = (w2_q[0].view(experts, k, -1).cuda(),
+          w2_s[0].view(experts, k, -1).cuda(),
+          w2_g.cuda())
+    return w13, w2
+
+
+def _cuda_unfused_routed_moe(x, topk_ids, topk_weights, w13, w2, terms, is_padding=None):
+    m, k = x.shape
+    top_k = topk_ids.shape[1]
+    out = torch.zeros((m, k), dtype=torch.bfloat16, device=x.device)
+    pad = is_padding.cpu().tolist() if is_padding is not None else [False] * m
+    ids = topk_ids.cpu().tolist()
+    weights = topk_weights.float()
+    for row in range(m):
+        if pad[row]:
+            continue
+        px = quantize_nvfp4_multi_term_cuda(x[row:row + 1].contiguous(), terms)
+        acc = torch.zeros(k, dtype=torch.float32, device=x.device)
+        for slot in range(top_k):
+            e = ids[row][slot]
+            w13_e = tuple(p[e] for p in w13)
+            w2_e = tuple(p[e] for p in w2)
+            gu = nvfp4_multi_term_gemm(px, w13_e)
+            gate, up = gu.chunk(2, dim=-1)
+            gf, uf = gate.float(), up.float()
+            inter = (gf / (1.0 + torch.exp(-gf)) * uf).bfloat16()
+            pi = quantize_nvfp4_multi_term_cuda(inter.contiguous(), terms)
+            y = nvfp4_multi_term_gemm(pi, w2_e)
+            acc = acc + weights[row, slot] * y[0].float()
+        out[row] = acc.bfloat16()
+    return out
+
+
+@pytest.mark.parametrize("m,k,n,experts,top_k", [
+    (1, 2048, 1792, 8, 4),
+    (4, 2048, 1792, 8, 4),
+    (8, 2048, 1792, 8, 4),
+    (17, 256, 256, 2, 2),
+    (5, 1024, 1024, 4, 2),
+    (1, 4096, 1024, 4, 4),
+])
+@pytest.mark.parametrize("terms", [1, 2, 3, 4])
+def test_routed_moe_exact_parity(m, k, n, experts, top_k, terms):
+    from tessera.multi_term_nvfp4 import nvfp4_multi_term_routed_moe
+
+    rng = torch.Generator().manual_seed(m * 1000 + k + n + terms)
+    x = torch.randn(m, k, generator=rng).bfloat16().cuda()
+    if m == 17:
+        # Force multi-chunk splitting (>16 routes to expert 0).
+        topk_ids = torch.zeros((m, top_k), dtype=torch.int32, device="cuda")
+        topk_ids[1::3, 1] = 1
+    elif m == 1 and k == 4096:
+        # Duplicate expert within a single token and int64/bf16 routing inputs.
+        topk_ids = torch.tensor([[1, 1, 3, 0]], dtype=torch.int64, device="cuda")
+    else:
+        topk_ids = torch.randint(0, experts, (m, top_k), generator=rng, dtype=torch.int32).cuda()
+    w_dtype = torch.bfloat16 if (m == 1 and k == 4096) else torch.float32
+    topk_weights = torch.softmax(torch.randn(m, top_k, generator=rng), dim=-1).to(w_dtype).cuda()
+    w13, w2 = _make_routed_weights(experts, k, n, rng, per_expert_scale=(m != 5))
+
+    actual = nvfp4_multi_term_routed_moe(x, topk_ids, topk_weights, w13, w2, terms)
+    expected = _cuda_unfused_routed_moe(x, topk_ids, topk_weights, w13, w2, terms)
+    assert actual.shape == (m, k) and actual.dtype == torch.bfloat16
+    assert torch.equal(actual, expected)
+
+
+@pytest.mark.parametrize("m", [1, 4, 8])
+@pytest.mark.parametrize("terms", [1, 2])
+def test_routed_moe_padding_mask_and_active_nonfinite(m, terms):
+    import subprocess
+    import sys
+    from tessera.multi_term_nvfp4 import nvfp4_multi_term_routed_moe
+
+    rng = torch.Generator().manual_seed(300 + m * 10 + terms)
+    k, n, experts, top_k = 2048, 1792, 6, 4
+    x = torch.randn(m, k, generator=rng).bfloat16().cuda()
+    topk_ids = torch.randint(0, experts, (m, top_k), generator=rng, dtype=torch.int32).cuda()
+    topk_weights = torch.softmax(torch.randn(m, top_k, generator=rng), dim=-1).cuda()
+    w13, w2 = _make_routed_weights(experts, k, n, rng)
+
+    # All-padded capture buffer with NaN/Inf must succeed and output exact zeros.
+    x_all_nan = torch.full_like(x, float("nan"))
+    w_all_nan = torch.full_like(topk_weights, float("nan"))
+    all_pad = torch.ones(m, dtype=torch.bool, device="cuda")
+    out_all = nvfp4_multi_term_routed_moe(x_all_nan, topk_ids, w_all_nan, w13, w2, terms, is_padding=all_pad)
+    assert torch.equal(out_all, torch.zeros_like(x))
+
+    if m > 1:
+        # Partially padded replay: active rows match unfused reference bit-for-bit, padded rows are zero.
+        part_pad = torch.zeros(m, dtype=torch.bool, device="cuda")
+        part_pad[m // 2:] = True
+        x_mix = x.clone()
+        x_mix[m // 2:] = float("inf")
+        w_mix = topk_weights.clone()
+        w_mix[m // 2:] = float("nan")
+        out_mix = nvfp4_multi_term_routed_moe(x_mix, topk_ids, w_mix, w13, w2, terms, is_padding=part_pad)
+        expected = _cuda_unfused_routed_moe(x_mix, topk_ids, w_mix, w13, w2, terms, is_padding=part_pad)
+        assert torch.equal(out_mix, expected)
+        assert torch.equal(out_mix[m // 2:], torch.zeros_like(out_mix[m // 2:]))
+
+    if m == 4 and terms == 2:
+        # Active row (is_padding=False) with NaN MUST still abort fail-closed.
+        script = """
+import torch
+from tessera.multi_term_nvfp4 import nvfp4_multi_term_routed_moe, quantize_nvfp4_multi_term
+x = torch.ones(4, 2048, dtype=torch.bfloat16, device="cuda")
+x[1, 17] = float("nan")
+pad = torch.tensor([False, False, True, True], dtype=torch.bool, device="cuda")
+ids = torch.zeros(4, 4, dtype=torch.int32, device="cuda")
+weights = torch.full((4, 4), 0.25, dtype=torch.float32, device="cuda")
+wq13 = torch.zeros(2, 128, 1024, dtype=torch.uint8, device="cuda")
+ws13 = torch.zeros(2, 128, 128, dtype=torch.uint8, device="cuda")
+wg13 = torch.ones(2, dtype=torch.float32, device="cuda")
+wq2 = torch.zeros(2, 2048, 32, dtype=torch.uint8, device="cuda")
+ws2 = torch.zeros(2, 2048, 4, dtype=torch.uint8, device="cuda")
+wg2 = torch.ones(2, dtype=torch.float32, device="cuda")
+nvfp4_multi_term_routed_moe(x, ids, weights, (wq13, ws13, wg13), (wq2, ws2, wg2), 2, is_padding=pad)
+torch.cuda.synchronize()
+"""
+        run = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=120)
+        assert run.returncode != 0
+        assert "x must be finite" in run.stderr, run.stderr
+
+
+@pytest.mark.parametrize("m", [1, 4, 8])
+@pytest.mark.parametrize("terms", [1, 2])
+def test_routed_moe_cudagraph_capture_and_replay(m, terms):
+    from tessera.multi_term_nvfp4 import nvfp4_multi_term_routed_moe
+
+    rng = torch.Generator().manual_seed(700 + m * 10 + terms)
+    k, n, experts, top_k = 2048, 1792, 8, 4
+    w13, w2 = _make_routed_weights(experts, k, n, rng)
+
+    x_buf = torch.full((m, k), float("nan"), dtype=torch.bfloat16, device="cuda")
+    ids_buf = torch.zeros((m, top_k), dtype=torch.int32, device="cuda")
+    w_buf = torch.full((m, top_k), float("nan"), dtype=torch.float32, device="cuda")
+    pad_buf = torch.ones(m, dtype=torch.bool, device="cuda")
+
+    # Warmup on side stream before capture, matching vLLM capture protocol with all-padded NaN buffers.
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        _ = nvfp4_multi_term_routed_moe(x_buf, ids_buf, w_buf, w13, w2, terms, is_padding=pad_buf)
+    torch.cuda.current_stream().wait_stream(stream)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out_buf = nvfp4_multi_term_routed_moe(x_buf, ids_buf, w_buf, w13, w2, terms, is_padding=pad_buf)
+
+    # Replay 1: all active tokens with fresh inputs and varied expert assignments.
+    x1 = torch.randn(m, k, generator=rng).bfloat16().cuda()
+    ids1 = torch.randint(0, experts, (m, top_k), generator=rng, dtype=torch.int32).cuda()
+    w1 = torch.softmax(torch.randn(m, top_k, generator=rng), dim=-1).cuda()
+    pad1 = torch.zeros(m, dtype=torch.bool, device="cuda")
+    x_buf.copy_(x1)
+    ids_buf.copy_(ids1)
+    w_buf.copy_(w1)
+    pad_buf.copy_(pad1)
+    graph.replay()
+    expected1 = nvfp4_multi_term_routed_moe(x1, ids1, w1, w13, w2, terms, is_padding=pad1)
+    assert torch.equal(out_buf, expected1)
+
+    # Replay 2: different experts + partial padding (with NaNs in padded tail).
+    x2 = torch.randn(m, k, generator=rng).bfloat16().cuda()
+    ids2 = torch.randint(0, experts, (m, top_k), generator=rng, dtype=torch.int32).cuda()
+    w2_in = torch.softmax(torch.randn(m, top_k, generator=rng), dim=-1).cuda()
+    pad2 = torch.zeros(m, dtype=torch.bool, device="cuda")
+    if m > 1:
+        pad2[-1] = True
+        x2[-1] = float("nan")
+        w2_in[-1] = float("nan")
+    x_buf.copy_(x2)
+    ids_buf.copy_(ids2)
+    w_buf.copy_(w2_in)
+    pad_buf.copy_(pad2)
+    graph.replay()
+    expected2 = nvfp4_multi_term_routed_moe(x2, ids2, w2_in, w13, w2, terms, is_padding=pad2)
+    assert torch.equal(out_buf, expected2)
+
+
+def test_routed_moe_sass_zero_spills():
+    import re
+    import shutil
+    import subprocess
+    from pathlib import Path
+    from torch.utils.cpp_extension import CUDA_HOME
+    from tessera.multi_term_nvfp4 import _extension
+
+    dump = shutil.which("cuobjdump") or str(Path(CUDA_HOME) / "bin/cuobjdump")
+    sass = subprocess.check_output([dump, "-sass", _extension().__file__], text=True)
+    routed = [s for s in sass.split("Function : ")[1:]
+              if "routed_w13_swiglu" in s.splitlines()[0] or "routed_w2" in s.splitlines()[0]]
+    assert routed, "no routed MoE projection kernels found in SASS"
+    for kernel in routed:
+        header = kernel.splitlines()[0]
+        assert not re.search(r"\b(?:LDL|STL)\b", kernel), f"{header} spills to local memory"
+        assert "OMMA.SF.16864" in kernel, f"{header} missing OMMA.SF.16864"
+        assert not re.search(r"\bLDG\.E\.U8\b", kernel), f"{header} compiled byte loads for packed words"
+
+
+@pytest.mark.parametrize("bad_arg,match", [
+    ("activation", "activation"),
+    ("num_terms", "num_terms"),
+    ("is_padding", "is_padding"),
+    ("topk_ids", "topk_ids"),
+    ("topk_weights", "topk_weights"),
+    ("w13", "w13"),
+    ("w2", "w2"),
+])
+def test_routed_moe_refuses_invalid_inputs(bad_arg, match):
+    from tessera.multi_term_nvfp4 import nvfp4_multi_term_routed_moe
+
+    x = torch.ones(2, 64, dtype=torch.bfloat16, device="cuda")
+    topk_ids = torch.zeros(2, 2, dtype=torch.int32, device="cuda")
+    topk_weights = torch.full((2, 2), 0.5, dtype=torch.float32, device="cuda")
+    w13 = (torch.zeros(2, 128, 32, dtype=torch.uint8, device="cuda"),
+           torch.zeros(2, 128, 4, dtype=torch.uint8, device="cuda"),
+           torch.ones(2, dtype=torch.float32, device="cuda"))
+    w2 = (torch.zeros(2, 64, 32, dtype=torch.uint8, device="cuda"),
+          torch.zeros(2, 64, 4, dtype=torch.uint8, device="cuda"),
+          torch.ones(2, dtype=torch.float32, device="cuda"))
+    kw = dict(is_padding=None, activation="silu")
+    terms = 2
+    if bad_arg == "activation":
+        kw["activation"] = "gelu"
+    elif bad_arg == "num_terms":
+        terms = 5
+    elif bad_arg == "is_padding":
+        kw["is_padding"] = torch.zeros(3, dtype=torch.bool, device="cuda")
+    elif bad_arg == "topk_ids":
+        topk_ids = topk_ids.float()
+    elif bad_arg == "topk_weights":
+        topk_weights = topk_weights.double()
+    elif bad_arg == "w13":
+        w13 = (w13[0][:, :64, :], w13[1][:, :64, :], w13[2])
+    elif bad_arg == "w2":
+        w2 = (w2[0][:, :32, :], w2[1][:, :32, :], w2[2])
+    with pytest.raises((ValueError, RuntimeError), match=match):
+        nvfp4_multi_term_routed_moe(x, topk_ids, topk_weights, w13, w2, terms, **kw)
+
