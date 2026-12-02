@@ -81,6 +81,30 @@ def _require_plane(
         raise GrammarError(f"{name} requires {dtype_name} {want}, got {tensor.dtype} {tuple(tensor.shape)}")
 
 
+def validate_kperm(
+    kperm: torch.Tensor,
+    *,
+    experts: int,
+    groups: int,
+    device: torch.device | None = None,
+    error_cls: type[Exception] = GrammarError,
+) -> None:
+    """Check the column-group permutation for each expert on the host."""
+    if not isinstance(kperm, torch.Tensor):
+        raise error_cls(f"kperm must be a torch.Tensor, got {type(kperm).__name__}")
+    if device is not None and kperm.device != device:
+        raise error_cls(f"kperm must be on {device}, got {kperm.device}")
+    if kperm.dtype != torch.int16 or kperm.layout != torch.strided:
+        raise error_cls(f"kperm must be strided int16, got {kperm.layout} {kperm.dtype}")
+    if not kperm.is_contiguous():
+        raise error_cls("kperm must be contiguous")
+    if kperm.shape != (experts, groups):
+        raise error_cls(f"kperm must have shape {(experts, groups)}, got {tuple(kperm.shape)}")
+    expected = torch.arange(groups, dtype=torch.int16, device="cpu").expand(experts, -1)
+    if not torch.equal(kperm.cpu().sort().values, expected):
+        raise error_cls("kperm must contain every column group once per expert")
+
+
 def validate_rate_offsets(
     rate: torch.Tensor,
     expert_word0: torch.Tensor,
@@ -243,12 +267,10 @@ class FragmentStack:
             raise ValueError(f"mode is 0 (gate/up) or 2 (down), got {self.mode}")
         if not 1 <= self.ks <= KS_MAX:
             raise GrammarError(f"ks {self.ks} outside [1, {KS_MAX}]")
-        if not isinstance(self.kperm, torch.Tensor) or self.kperm.ndim != 2 or self.kperm.shape[1] != self.ks * GROUPS[self.mode]:
-            raise GrammarError(f"kperm width does not match ks {self.ks}")
         validate_planes(self.mode, (
             self.wire, self.expert_word0, self.hist, self.expert_hist0,
             self.rate, self.kperm, self.table, self.wscale,
-        ))
+        ), ks=self.ks)
         self.zeros = torch.zeros(4096, dtype=torch.uint8, device=self.wire.device)
 
     @property
@@ -290,8 +312,8 @@ def payload_rows_ks(mode: int, payload) -> tuple[int, int, int]:
     return int(wscale.shape[0]), int(wscale.shape[2]), int(kperm.shape[1]) // GROUPS[mode]
 
 
-def validate_planes(mode: int, payload) -> tuple[int, int]:
-    """Validate packed expert rates, prefix offsets, and wire/hist sizes once on host."""
+def validate_planes(mode: int, payload, *, ks: int | None = None) -> tuple[int, int]:
+    """Validate expert permutations, rates, prefix offsets, and plane sizes on the host."""
     if mode not in GROUPS:
         raise ValueError(f"mode is 0 (gate/up) or 2 (down), got {mode}")
     if len(payload) < len(PAYLOAD_FIELDS) - 1:
@@ -306,11 +328,14 @@ def validate_planes(mode: int, payload) -> tuple[int, int]:
         raise GrammarError("table must be a 3D tensor [E, NTAB, 16384]")
     if not isinstance(wscale, torch.Tensor) or wscale.ndim != 3:
         raise GrammarError("wscale must be a 3D tensor [E, NTAB, rows]")
-    if not isinstance(kperm, torch.Tensor) or kperm.ndim != 2 or kperm.shape[1] % GROUPS[mode] != 0:
-        raise GrammarError("kperm must be a 2D tensor [E, ks * groups]")
-    experts, rows, ks = payload_rows_ks(mode, payload)
-    if int(table.shape[0]) != experts or int(kperm.shape[0]) != experts:
-        raise GrammarError(f"expert count mismatch: table {table.shape[0]}, kperm {kperm.shape[0]}, wscale {experts}")
+    groups_per_step = GROUPS[mode]
+    if ks is None:
+        if not isinstance(kperm, torch.Tensor) or kperm.ndim != 2 or kperm.shape[1] % groups_per_step:
+            raise GrammarError("kperm must be a 2D tensor [E, ks * groups]")
+        ks = kperm.shape[1] // groups_per_step
+    experts, _, rows = wscale.shape
+    if table.shape[0] != experts:
+        raise GrammarError(f"expert count mismatch: table {table.shape[0]}, wscale {experts}")
     if rows <= 0 or rows % TILE != 0:
         raise GrammarError(f"rows must be a positive multiple of {TILE}, got {rows}")
     if not 1 <= ks <= KS_MAX:
@@ -322,6 +347,7 @@ def validate_planes(mode: int, payload) -> tuple[int, int]:
         with torch.cuda.device(device):
             if torch.cuda.is_current_stream_capturing():
                 raise GrammarError("validate_planes cannot run during CUDA graph capture")
+    validate_kperm(kperm, experts=experts, groups=ks * groups_per_step, device=device)
     need_wire, need_hist = validate_rate_offsets(rate, w0, h0, rows=rows, ks=ks)
     if wire.numel() < need_wire:
         raise GrammarError(f"wire has {wire.numel()} words, rate profile requires at least {need_wire}")
