@@ -61,8 +61,10 @@ __global__ void quantize_pairs(const __nv_bfloat16 *x, uint8_t *q, uint8_t *sf,
             __nv_fp8_e4m3 scale(__fdiv_rn(group,6.f)*a);
             float s = float(scale);
             if (lane%8 == 0) sf[index/8] = scale.__x;
-            uint8_t l = encode(lo[j], s, a), h = encode(hi[j], s, a);
-            q[index] = l | (h<<4);
+            float2 v = s ? make_float2(__fdiv_rn(lo[j]*a, s), __fdiv_rn(hi[j]*a, s)) : make_float2(0, 0);
+            uint8_t bits = __nv_cvt_float2_to_fp4x2(v, __NV_E2M1, cudaRoundNearest);
+            uint8_t l = bits & 15, h = bits >> 4;
+            q[index] = bits;
             if (term+1 < terms) {
                 float magnitude = decode(lane%8, s, a);
                 float low = __shfl_sync(FULL, magnitude, l & 7, 8);
