@@ -1876,6 +1876,7 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
+        ":errors",
         ":kernel_buffers",
         ":load_built",
         ":serving/__init__",

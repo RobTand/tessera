@@ -393,6 +393,8 @@ it stores each word count in int32 and each starting offset in int64.
 The native window GEMV and decoder reject lazy-negative tensor views by argument name.
 The dense and grouped Triton window GEMMs check the original operands before the empty-batch return or an output write.
 The direct sparse MLA launcher checks query, cache, indices, output and log-sum-exp tensors before it passes their addresses to the DSO.
+It requires contiguous BF16 query and output tensors of shape `[tokens, 32, 512]`, packed byte cache pages of shape `[pages, 64, 656]`, and contiguous int32 index rows.
+The FP32 log-sum-exp output has 32 adjacent heads per token and a row pitch of at least 32 elements.
 Caller-owned output buffers must be disjoint from live inputs and from each other.
 A contiguous window GEMV output can occupy gaps between the elements of a strided activation.
 
