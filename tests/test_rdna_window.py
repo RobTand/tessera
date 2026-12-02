@@ -131,6 +131,8 @@ def test_window_cancellation_bounds():
         _check_bounds(observed, bounds)
         _check_bounds(observed[:0], bounds[:, :0])
         assert bounds[:, 0, 0].tolist() == [-bound, bound]
+        assert bounds[:, 0, 1].tolist() == [110 * scale, 110 * scale]
+        assert bounds[:, 0, 2].tolist() == [0., 0.]
         for column, invalid in [(0, -2 * bound), (0, 2 * bound), (1, 111 * scale), (2, residual)]:
             bad = observed.clone()
             bad[0, column] = invalid
