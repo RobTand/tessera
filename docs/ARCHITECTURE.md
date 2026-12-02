@@ -610,7 +610,7 @@ It returns `parameters["regdirect"]`, one tuple of tensors per mode in `PAYLOAD_
 The layer owns the read-only fragment planes and the zero page. Each split-K class launch allocates private partials and counters on its stream.
 CUDA graph capture retains those allocations for replay. The last CTA resets its counter after all threads finish reading the partials.
 The binding plugs into `routed_class_dispatch` unchanged and does not use the claim counter.
-With `two_term_act=True`, the binding quantizes each BF16 row and its FP32 residual to E4M3.
+With `two_term_act=True`, the binding quantizes each BF16 row and its FP32 residual to E4M3; non-empty 2-D NVIDIA CUDA BF16 inputs route through the fused `tessera.two_term_fp8_cuda.quantize_e4m3_two_term_packed(..., pad_zero_row=True)` kernel, while non-CUDA, HIP, and zero-row inputs retain the eager `tessera.two_term_fp8.quantize_e4m3_two_term` fallback.
 Each term uses an unfloored FP32 scale (`max(|row|) / 448`), so rows below the native scale floor (`< 1/512`) differ from default even on fallback routes.
 Decode superblocks with up to four routes use MMA columns four through seven for the residual.
 Split-K sums both terms in the existing eight-column scratch. The epilogue combines them before weight scaling and BF16 rounding.

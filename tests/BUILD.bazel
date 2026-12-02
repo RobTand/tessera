@@ -17140,6 +17140,8 @@ ts_py_library(
         "//src/tessera:regdirect_routed",
         "//src/tessera:routed_class_dispatch",
         "//src/tessera:serving/__init__",
+        "//src/tessera:two_term_fp8",
+        "//src/tessera:two_term_fp8_cuda",
     ],
 )
 
@@ -17240,6 +17242,7 @@ ts_py_library(
         "//src/tessera:regdirect_routed",
         "//src/tessera:routed_class_dispatch",
         "//src/tessera:two_term_fp8",
+        "//src/tessera:two_term_fp8_cuda",
     ],
 )
 

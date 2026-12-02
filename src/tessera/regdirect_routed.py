@@ -288,6 +288,9 @@ class RegDirectClassKernel:
         if family == "value":
             raise GrammarError("the register-direct kernel takes E4M3 activations, not the value family")
         if self.two_term_act and x.dtype == torch.bfloat16 and a_scale is None:
+            if x.is_cuda and not torch.version.hip and x.ndim == 2 and min(x.shape) > 0:
+                from .two_term_fp8_cuda import quantize_e4m3_two_term_packed
+                return quantize_e4m3_two_term_packed(x.contiguous(), pad_zero_row=True)
             from .two_term_fp8 import quantize_e4m3_two_term
             hi, sh, lo, sl = quantize_e4m3_two_term(x)
             # The dispatcher tracks the lifetime of these two buffers across class streams.

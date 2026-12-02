@@ -231,3 +231,101 @@ def test_r2_through_r5_dump_and_gemm_parity(mode, route_tiles, parts, two_term):
                 err = 6 * torch.finfo(torch.float32).eps * want.abs()
                 assert (out[yrow] >= (want - err).float().bfloat16()).all()
                 assert (out[yrow] <= (want + err).float().bfloat16()).all()
+
+
+def test_prepare_input_routes_cuda_bf16_through_fused_packed_quantizer(monkeypatch):
+    from tessera import two_term_fp8, two_term_fp8_cuda
+
+    device = torch.device("cuda")
+    kernel = rr.RegDirectClassKernel(3, 2, device, two_term_act=True)
+    orig_eager = two_term_fp8.quantize_e4m3_two_term
+    orig_packed = two_term_fp8_cuda.quantize_e4m3_two_term_packed
+    packed_calls = []
+
+    def spy_packed(x, *, pad_zero_row=False):
+        packed_calls.append((tuple(x.shape), x.is_contiguous(), pad_zero_row))
+        return orig_packed(x, pad_zero_row=pad_zero_row)
+
+    def forbid_eager(x):
+        raise AssertionError("eager quantize_e4m3_two_term must not be called for non-empty NVIDIA CUDA BF16 input")
+
+    monkeypatch.setattr(two_term_fp8_cuda, "quantize_e4m3_two_term_packed", spy_packed)
+    monkeypatch.setattr(two_term_fp8, "quantize_e4m3_two_term", forbid_eager)
+
+    gen = torch.Generator(device=device).manual_seed(20261202)
+    x_contig = torch.randn(5, 256, device=device, generator=gen).bfloat16()
+    x_noncontig = torch.randn(256, 5, device=device, generator=gen).T.bfloat16()
+    assert not x_noncontig.is_contiguous()
+    for x in (x_contig, x_noncontig):
+        codes, scales = kernel.prepare_input(x, None, x.shape[0], "e4m3", device)
+        hi, sh, lo, sl = orig_eager(x)
+        want_codes = hi.new_zeros((2, x.shape[0] + 1, x.shape[1]))
+        want_codes[0, :-1].copy_(hi)
+        want_codes[1, :-1].copy_(lo)
+        want_scales = torch.stack((sh, sl))
+        assert torch.equal(codes.view(torch.uint8), want_codes.view(torch.uint8))
+        assert torch.equal(scales.view(torch.int32), want_scales.view(torch.int32))
+    assert packed_calls == [((5, 256), True, True), ((5, 256), True, True)]
+
+    # Zero-row CUDA BF16 and CPU BF16 inputs fall back cleanly to eager without calling the CUDA packed kernel.
+    monkeypatch.setattr(two_term_fp8, "quantize_e4m3_two_term", orig_eager)
+    packed_calls.clear()
+    z_codes, z_scales = kernel.prepare_input(torch.empty(0, 128, dtype=torch.bfloat16, device=device), None, 0, "e4m3", device)
+    assert z_codes.shape == (2, 1, 128) and z_codes.view(torch.uint8).count_nonzero() == 0
+    assert z_scales.shape == (2, 0)
+    c_codes, c_scales = kernel.prepare_input(x_contig.cpu(), None, 5, "e4m3", torch.device("cpu"))
+    assert c_codes.shape == (2, 6, 256) and c_scales.shape == (2, 5)
+    assert packed_calls == []
+
+
+def test_prepare_input_two_term_cuda_graph_capture_and_replay(operands, monkeypatch):
+    from tessera import routed_fused as rf
+    from tessera import two_term_fp8
+    from tessera.routed_class_dispatch import dispatch_class_projection
+
+    stack, _, weighted = operands
+    device, mode = stack.wire.device, stack.mode
+    kernel = rr.RegDirectClassKernel(3, 2, device, two_term_act=True)
+    orig_eager = two_term_fp8.quantize_e4m3_two_term
+
+    def forbid_eager(t):
+        raise AssertionError("eager quantize_e4m3_two_term must not run during CUDA graph capture")
+
+    monkeypatch.setattr(two_term_fp8, "quantize_e4m3_two_term", forbid_eager)
+    gen = torch.Generator(device=device).manual_seed(42)
+    ids = torch.tensor([[2, 1], [0, 2]], dtype=torch.int32, device=device)
+    rw = torch.rand(ids.shape, generator=gen, device=device)
+    rows = ids.shape[0] if mode == 0 else ids.numel()
+    x = torch.randn(rows, stack.k, device=device, generator=gen).bfloat16()
+    planes = stack.planes()
+    params = {"regdirect": {mode: planes}}
+    geom = kernel.geometry(mode, len(ids), planes)
+    routing = rf._routing_tables(ids, rw, 3, device, (geom.superblock,))
+    options = dict(a_row_mode=int(mode == 2), mul_weight=weighted, limit=1.5)
+    out = torch.empty(routing.routes, stack.rows, dtype=torch.bfloat16, device=device)
+    resources = rf._make_dispatch_resources(device, kernel)
+
+    def step():
+        xz, sc = kernel.prepare_input(x, None, rows, "e4m3", device)
+        dispatch_class_projection(mode, xz, sc, routing, parameters=params, starts=[0, 1], ends=[1, 3],
+                                  issue_order=[1, 0], counters=None, resources=resources, out=out, **options)
+
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        step()
+    torch.cuda.current_stream().wait_stream(side)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        step()
+
+    x.copy_(torch.randn(rows, stack.k, device=device, generator=gen).bfloat16())
+    graph.replay()
+    torch.cuda.synchronize()
+    hi, sh, lo, sl = orig_eager(x)
+    want = torch.empty_like(out)
+    stack.launch(geom, rr.with_zero_row(hi), sh, routing.offsets, routing.flat_sorted, routing.rw_sorted,
+                 routing.superblocks(geom.superblock), 0, 3, want, *rr.scratch(geom, 3, routing.routes, device),
+                 top_k=2, x_lo=rr.with_zero_row(lo), a_scale_lo=sl, **options)
+    torch.cuda.synchronize()
+    assert torch.equal(out, want)

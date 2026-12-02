@@ -780,6 +780,7 @@ ts_py_library(
         ":load_built",
         ":serving/__init__",
         ":two_term_fp8",
+        ":two_term_fp8_cuda",
         ":window_geometry",
     ],
 )
