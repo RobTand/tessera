@@ -6674,7 +6674,7 @@ The four IMG-G cells cover only R896, where the run table is `[7]`. Their grade 
 **Activation operators (contract v72).** The `activation_operators` registry describes two
 operators for each quantized family. A format lists compatible IDs in `activation_contracts`.
 The v72 reader also checks each activation field that an older document supplies.
-The format’s singular `activation_contract` field selects the legacy default. A platform lists its implemented IDs by family.
+The format's singular `activation_contract` field selects the legacy default. A platform lists its implemented IDs by family.
 The operator registry and `supported_quant_methods` describe compatibility.
 Serving admission requires a matching qualification cell.
 The BF16 route passes its input through unchanged. The registry lists only quantized operators.
@@ -6693,6 +6693,11 @@ codes, linear group-16 UE4M3 scales and one FP32 quantization multiplier per ter
 FP8 returns E4M3FN codes and unfloored FP32 dequantization scales.
 `two_term_fp8.dequantize_e4m3_two_term` reconstructs the FP32 row for PACT's input error.
 Projection replay keeps both terms separate.
+
+The normative NVFP4 T2 epilogue for two active terms is
+`__double2bfloat16(double(d0)*double(w)*(1.0/double(a0)) + double(d1)*double(w)*(1.0/double(a1)))`.
+Here `d0` and `d1` are term dots, `w` is the weight scale, and `a0` and `a1` are activation multipliers.
+An absent term contributes zero. The FP32 interval path must produce the same BF16 bits.
 
 The `tessera.activation-quantizer.v3` block retains v2 static tables.
 Each T2 operator has one receipt per platform and backend, across images.

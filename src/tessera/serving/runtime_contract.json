@@ -4406,7 +4406,7 @@
   {
    "contract_version": 72,
    "date": "2026-12-02",
-   "change": "Publish compatible activation operators, scoped cell lookup, and row_terms_v1 quantizer vectors."
+   "change": "Publish four quantizers in activation_operators and their checkpoint methods in supported_quant_methods. Extend cell_kernel_key with the activation contract and graph_mode. Move activation_quantizers from tessera.activation-quantizer.v2 to tessera.activation-quantizer.v3. Preserve static tables and add row_terms_v1 device vectors. Add the empty stock_activation_overrides registry for runtime-qualified stock checkpoint overrides."
   },
   {
    "contract_version": 71,
