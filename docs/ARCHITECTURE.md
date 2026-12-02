@@ -2283,8 +2283,7 @@ exists, the route refuses a family no test has served as a head (only
 `TESSERA_FP8` today), a structure other than dense, a padded or extended
 vocabulary, and a tie. It also binds the head's prefix so the route trace can
 name it. `serving.mtp_draft_lifetime` accepts a prepared Tessera head as the
-target head the fd4a15126 draft shares. The exporter does not write a head
-yet, and no contract field changes, so no shipped artifact changes.
+target head the fd4a15126 draft shares.
 
 Re-stamped 2026-09-30 for one dense launch per module on the E4M3 libraries
 (tessera#750 WP2). `routed_fused.dense_forward_roles` launches all of a merged
@@ -10749,6 +10748,15 @@ The exporter preserves its source range and records the added zero rows separate
 BF16 passthrough keeps every original tensor and bias unchanged.
 An explicit plan can select the router and vision Linear units without a default change.
 The selected vision qkv target keeps the stock prefix.
+
+For GLM (`Glm5NextForConditionalGeneration`), `quantizable(src, selected={"lm_head.weight"})` includes the independent output head and its checkpoint shape.
+A plan can select the E4M3 grid (`TESSERA_FP8`) and a supported dense rung for this tensor.
+The exporter refuses missing or true `tie_word_embeddings`, padded vocabularies, unsupported families or architectures (delegating family/padding checks to `head_route.require_head_geometry`), and does not let `--allow-unserveable` bypass head recipe validation.
+Because GLM's weight mapper requires the dot after `lm_head.`, the exporter writes `language_model.lm_head.wire_bytes` and declares the target `language_model.lm_head` in the runtime namespace in `config_groups`.
+Its manifest records the source name, shape, grid, rung, and container bytes, while MTP draft accounting still counts a planned head at its source precision size.
+When `--stock-twin` is requested, the twin declares the head in an FP8 `compressed-tensors` group.
+Decoder `--layers` limits apply independently of this head selection.
+An omitted head or a plan entry of `"BF16"` or `"PASSTHROUGH"` keeps the source weight.
 
 The direct consumer byte rule belongs to tessera.metadata.
 The DSA head tail uses its stock FP32 cache.
