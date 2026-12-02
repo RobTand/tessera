@@ -496,8 +496,6 @@ def prepare_span2_compact(wire: CompactWire, *, rows=None, cols=None,
         ):
             slot = out_factory(field, size, dtype)
             kw.require_destination(field, slot, size, dtype, device, **inputs, **slots)
-            if slot.ndim != 1:
-                raise GrammarError(f"{field}: the expert slot must be flat")
             slots[field] = slot
 
     body = _plane_u8(metadata.chunks[PlaneKind.BODY], device, scratch, "body")
@@ -508,7 +506,7 @@ def prepare_span2_compact(wire: CompactWire, *, rows=None, cols=None,
         scratch=scratch, words=words, out=slots.get("select"))
     state = _tcq_cut_state(metadata, s0, c0, c1, device, scratch)
     if state is not None:
-        _write_select_pad(select, state, cols_local, pairs_local, code.memory)
+        _write_select_pad(select.view(-1), state, cols_local, pairs_local, code.memory)
     label = kw.pack_span2_label_cuda(
         body, cols=cols_local, groups_per_col=label_groups, col0=c0,
         col_bits=col_bits, pair0=s0 // span, per=per, label_off=rate,
@@ -520,10 +518,10 @@ def prepare_span2_compact(wire: CompactWire, *, rows=None, cols=None,
     nibbles = _compact_scale_nibbles(
         metadata, r0=r0, r1=r1, c0=c0, c1=c1, device=device, scratch=scratch)
     if slots:
-        nibbles = slots["nibbles"].copy_(nibbles)
-        lut_bytes = slots["lut_bytes"].copy_(lut_bytes.view(torch.float8_e4m3fn))
-        label_lut = slots["label_lut"].copy_(label_lut)
-        code_nibbles = slots["code_nibbles"].copy_(code_nibbles)
+        nibbles = slots["nibbles"].copy_(nibbles.view_as(slots["nibbles"]))
+        lut_bytes = slots["lut_bytes"].copy_(lut_bytes.view(torch.float8_e4m3fn).view_as(slots["lut_bytes"]))
+        label_lut = slots["label_lut"].copy_(label_lut.view_as(slots["label_lut"]))
+        code_nibbles = slots["code_nibbles"].copy_(code_nibbles.view_as(slots["code_nibbles"]))
     return {
         "kind": "span2",
         "select": select, "label": label, "point": point,
