@@ -11,7 +11,6 @@ import torch
 from bench_stage1 import (EXPERTS, SHAPES, SWIGLU_LIMIT, TOP_K, RegDirect, balanced_routing,
                           graph_of, time_graph)
 from fragment_synth import reference_decode
-from tessera import regdirect_routed as rr
 from tessera.regdirect_binding import RegDirectClassKernel
 from tessera.routed_fused import _routing_tables
 from tessera.serving.native_ops import require_native_fp8_quant
@@ -77,16 +76,18 @@ def run(path):
         for m in ms:
             routes = m * TOP_K
             xb = x[:m if mode == 0 else routes]
-            geom = rr.geometry(mode, m, TOP_K, n, EXPERTS, arm.stack.ks, sms)
-            routing = _routing_tables(balanced_routing(m, dev), rw[:routes].view(m, TOP_K), EXPERTS, dev,
-                                      (geom.superblock,))
-            items = routing.superblocks(geom.superblock)
-            payload = arm.stack.planes() + rr.scratch(geom, EXPERTS, routes, dev)
             out = torch.empty(routes, n, dtype=torch.bfloat16, device=dev)
-            record = dict(mode=mode, M=m, P=geom.k_parts, error={}, timings=[])
-            graphs, operands = {}, {}
+            record = dict(mode=mode, M=m, parts={}, error={}, timings=[])
+            graphs, operands, routings = {}, {}, []
             for enabled in (False, True):
                 kernel = RegDirectClassKernel(EXPERTS, TOP_K, dev, two_term_act=enabled)
+                geom = kernel.geometry(mode, m, arm.stack.planes())
+                routing = _routing_tables(balanced_routing(m, dev), rw[:routes].view(m, TOP_K), EXPERTS, dev,
+                                          (geom.superblock,))
+                routings.append(routing)
+                items = routing.superblocks(geom.superblock)
+                payload = arm.stack.planes()
+                record["parts"][str(enabled)] = geom.k_parts
                 def prepare():
                     return kernel.prepare_input(xb, None, len(xb), "e4m3", dev)
                 def execute(args):
@@ -107,7 +108,7 @@ def run(path):
                                                   **measure(graphs[enabled, scope], sampler, flush)))
             receipt["rows"].append(record)
             path.write_text(json.dumps(receipt, indent=2) + "\n")
-            print(f"mode={mode} M={m} P={geom.k_parts} relative errors={record['error']}", flush=True)
+            print(f"mode={mode} M={m} parts={record['parts']} relative errors={record['error']}", flush=True)
             del graphs, operands
     sampler.stop_flag = True
     sampler.join()
