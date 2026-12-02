@@ -1161,6 +1161,12 @@ Unrouted down also requires a null route weight pointer. For `dense_kernel`,
 `launch` checks that the tile count equals the product of the activation tile and output tile counts.
 `dense_strip_421` visits groups of four activation tiles, then a pair and a
 single tile if needed. Each block loads the code tables and executes one tile.
+Dual-GPU ISA baseline identity (`60/60`), 25-case bit-exact ABBA latency (`1.0944×`
+geomean on `gfx1151`, `1.06253×` on `gfx1201`), `0/25` plan changes in the 25 measured shapes,
+and `PPT` work-per-joule receipts (`+13.984%` on `gfx1151`, `+8.46%` on
+`gfx1201`) were measured on pre-rebase `ae5554341` against `d36310214` and are recorded alongside
+the post-rebase receipts (`7d06acb60` base, `gfx1201` live and `gfx1151` compile-only) in
+[RDNA W4A4 Dense 4-2-1 Strip Kernel Measurements](measurements/2026-12-02-rdna-w4a4-dense-421.md).
 Persistent blocks use `work_range` to stride over activation and output tiles.
 Each persistent block loads a new code table when its physical expert changes.
 Each block stages the activation-scale table once when its kernel uses the table.
