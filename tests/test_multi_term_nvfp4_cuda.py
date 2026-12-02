@@ -1011,3 +1011,52 @@ torch.cuda.synchronize()
     if expected_kernel is not None:
         assert expected_kernel in run.stderr, run.stderr
 
+
+
+@pytest.mark.parametrize("m,width", [(1, 64), (5, 64), (23, 128), (209, 256)])
+def test_projection_counts_consumed_rows(m, width):
+    from tessera.multi_term_nvfp4 import nvfp4_multi_term_routed_moe
+
+    rng = torch.Generator().manual_seed(29)
+    w13, w2 = _make_routed_weights(2, width, width, rng)
+    x = torch.ones(m, width, dtype=torch.bfloat16, device="cuda")
+    ids = torch.zeros(m, 2, dtype=torch.int32, device="cuda")
+    weights = torch.full((m, 2), .5, device="cuda")
+    pad = torch.arange(m, device="cuda") % 3 == 2
+    counts = torch.zeros(4, dtype=torch.int64, device="cuda")
+    graph = torch.cuda.CUDAGraph()
+    for capture in (False, True):
+        if capture:
+            with torch.cuda.graph(graph):
+                nvfp4_multi_term_routed_moe(x, ids, weights, w13, w2, 2,
+                                            is_padding=pad, stage_counter=counts)
+            counts.zero_()
+            graph.replay()
+        else:
+            nvfp4_multi_term_routed_moe(x, ids, weights, w13, w2, 2,
+                                        is_padding=pad, stage_counter=counts)
+        expected = 2 * (m - m // 3)
+        hi13, lo13, hi2, lo2 = counts.tolist()
+        assert hi13 == hi2 == expected
+        assert lo13 == lo2 == expected
+    pad.fill_(True)
+    counts.zero_()
+    graph.replay()
+    assert counts.tolist() == [0] * 4
+
+
+@pytest.mark.parametrize("index,name", [(0, "x"), (1, "topk_ids"), (2, "topk_weights"),
+                                        (3, "w13"), (4, "w13"), (5, "w13"),
+                                        (6, "w2"), (7, "w2"), (8, "w2"), (11, "call_counter")])
+def test_native_routed_refuses_lazy_negative(index, name):
+    from tessera.multi_term_nvfp4 import _extension
+
+    w13, w2 = _make_routed_weights(1, 64, 64, torch.Generator().manual_seed(38),
+                                   per_expert_scale=False)
+    args = [torch.ones(1, 64, device="cuda", dtype=torch.bfloat16),
+            torch.zeros(1, 1, device="cuda", dtype=torch.int32), torch.ones(1, 1, device="cuda"),
+            *w13, *w2, 2, torch.zeros(1, device="cuda", dtype=torch.bool),
+            torch.zeros(4, device="cuda", dtype=torch.int64)]
+    args[index] = torch._neg_view(args[index])
+    with pytest.raises(RuntimeError, match=name):
+        _extension().routed_moe(*args)
