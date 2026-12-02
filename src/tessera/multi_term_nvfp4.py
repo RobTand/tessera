@@ -129,6 +129,18 @@ def dequantize_nvfp4_weight(weight, *, dtype=torch.float64):
     return _decode(q, sf, dtype) * wg.to(dtype).unsqueeze(-1)
 
 
+def round_fp64_to_bf16(value):
+    """Round an FP64 reference directly, including values beside a BF16 midpoint."""
+    if value.dtype != torch.float64:
+        raise ValueError("value must be FP64")
+    f32 = value.float()
+    midpoint = (f32.contiguous().view(torch.int32) & 0xffff) == 0x8000
+    rounded = f32.double()
+    direction = torch.where(value > rounded, torch.inf, -torch.inf).to(torch.float32)
+    corrected = torch.where(midpoint & (value != rounded), torch.nextafter(f32, direction), f32)
+    return corrected.bfloat16()
+
+
 def nvfp4_multi_term_oracle(activation, weight):
     """Multiply the decoded operands in FP64. Use the same route capacity as the MMA."""
     q, sf, wg = _weights(weight)
