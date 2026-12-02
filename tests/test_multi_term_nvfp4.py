@@ -80,10 +80,10 @@ def test_decode_kl_and_weight_identity():
     teacher = torch.tensor([[.75, .25]], dtype=torch.float64).log()
     target = torch.tensor([1])
     assert score(teacher, teacher, target)[0].item() == 0
-    kl, agreement, nll = score(teacher, teacher.flip(-1), target)
-    assert kl.item() == pytest.approx(.5 * math.log(3))
+    kl, agreement, nll = score(teacher, torch.tensor([[.4, .6]], dtype=torch.float64).log(), target)
+    assert kl.item() == pytest.approx(.75 * math.log(.75 / .4) + .25 * math.log(.25 / .6))
     assert agreement.item() == 0
-    assert nll.item() == pytest.approx(-math.log(.75))
+    assert nll.item() == pytest.approx(-math.log(.6))
     planes = (torch.tensor([[1]], dtype=torch.uint8), torch.tensor([[2]], dtype=torch.uint8), torch.tensor([1.]))
     assert weight_digest(planes) == weight_digest(tuple(x.clone() for x in planes))
     for index in range(3):
