@@ -80,7 +80,7 @@ def dispatch_class_projection(mode, x, a_scale, routing, *, parameters, starts,
     for stream, finished in zip(streams, resources.finished):
         finished.record(stream)
         caller.wait_event(finished)
-    for tensor in (x, a_scale, routing.offsets, routing.flat_sorted, routing.rw_sorted, out, resources.empty):
+    for tensor in (x, a_scale, routing.offsets, routing.flat_sorted, routing.rw_sorted, out, counters, resources.empty):
         if tensor is not None:
             for stream in streams:
                 tensor.record_stream(stream)
