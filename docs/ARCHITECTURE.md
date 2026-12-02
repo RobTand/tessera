@@ -4751,7 +4751,8 @@ allocator sees is `docs/tessera-one-format.md` §5.
 `tests/test_no_tautological_tests.py` checks the Python sources listed in the
 generated `tests/BUILD.bazel`. In a Git checkout, it also checks the Python
 sources listed by Git. Both Bazel lanes include the inventory and test tree.
-The guard fails if an expected source is missing, unreadable, or invalid.
+The guard fails if the BUILD inventory is empty or an expected source is
+missing, unreadable, or fails Python compilation.
 It also fails if SB156 skips an expected `test_*.py` or `*_test.py` file.
 SB156 parses these files without importing them and reports its findings as
 `path:line: test: rule`.

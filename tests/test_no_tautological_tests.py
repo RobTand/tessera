@@ -22,6 +22,8 @@ def _source_paths(root):
         for path in ast.literal_eval(field.value)
         if path.endswith(".py")
     }
+    if not paths:
+        pytest.fail("tests/BUILD.bazel: empty Python source inventory", pytrace=False)
     if (root.parent / ".git").exists():
         listed = subprocess.check_output(
             ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "tests"],
@@ -29,14 +31,14 @@ def _source_paths(root):
         )
         paths.update(os.fsdecode(path).removeprefix("tests/") for path in listed.split(b"\0")
                      if path.endswith(b".py"))
-    if not paths:
-        pytest.fail("tests/BUILD.bazel: empty Python source inventory", pytrace=False)
     return paths
 
 
 def _parse_source(source, path):
+    filename = f"tests/{path}"
     try:
-        return ast.parse(source, filename=f"tests/{path}")
+        compile(source, filename, "exec", dont_inherit=True)
+        return ast.parse(source, filename=filename)
     except (SyntaxError, ValueError) as error:
         pytest.fail(f"tests/{path}: {type(error).__name__}: {error}", pytrace=False)
 
@@ -87,9 +89,11 @@ def test_suite_has_no_tautologies():
     ("missing", r"tests/test_probe\.py: missing"),
     ("skipped", r"tests/test_probe\.py: not scanned"),
     ("syntax", r"tests/test_probe\.py: SyntaxError"),
+    ("compile", r"tests/test_probe\.py: SyntaxError: 'break' outside loop"),
     ("encoding", r"tests/test_probe\.py: UnicodeDecodeError"),
     ("unreadable", r"tests/test_probe\.py: PermissionError"),
     ("empty", r"empty Python source inventory"),
+    ("empty_checkout", r"empty Python source inventory"),
 ])
 def test_suite_guard_requires_complete_source(tmp_path, monkeypatch, defect, message):
     root = tmp_path / "tests"
@@ -98,6 +102,9 @@ def test_suite_guard_requires_complete_source(tmp_path, monkeypatch, defect, mes
     build.write_text('ts_py_library(name="probe", srcs=["test_probe.py"])\n')
     source = root / "test_probe.py"
     source.write_text("def test_probe():\n    assert int('1') == 1\n")
+    if defect == "empty_checkout":
+        subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+        subprocess.run(["git", "add", "--", "tests/test_probe.py"], cwd=tmp_path, check=True)
     monkeypatch.setitem(globals(), "__file__", str(root / Path(__file__).name))
     test_suite_has_no_tautologies()
 
@@ -110,6 +117,8 @@ def test_suite_guard_requires_complete_source(tmp_path, monkeypatch, defect, mes
         monkeypatch.setitem(globals(), "__file__", str(root / Path(__file__).name))
     elif defect == "syntax":
         source.write_text("def test_probe(:\n")
+    elif defect == "compile":
+        source.write_text("def test_probe():\n    break\n")
     elif defect == "encoding":
         source.write_bytes(b"\xff")
     elif defect == "unreadable":
