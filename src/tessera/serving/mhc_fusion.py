@@ -107,11 +107,14 @@ def enabled() -> bool:
 # ------------------------------------------------------------------ build and load
 
 
+_INPUT_NAMES = ("x", "residual", "post", "comb", "fn", "scale", "base", "norm_w")
+
+
 class _Params(ctypes.Structure):
     """``tessera_mhc::Params`` field for field."""
 
     _fields_ = [(name, ctypes.c_void_p) for name in (
-        "x", "residual", "post", "comb", "fn", "scale", "base", "norm_w",
+        *_INPUT_NAMES,
         "residual_out", "post_mix", "comb_mix", "layer_input", "part", "sqrsum")] + [
         ("tokens", ctypes.c_int), ("splits", ctypes.c_int),
         ("rms_eps", ctypes.c_float), ("pre_eps", ctypes.c_float), ("sinkhorn_eps", ctypes.c_float),
@@ -217,6 +220,13 @@ def tile_tokens(tokens: int, ctas: int) -> int:
 # ------------------------------------------------------------------ the call
 
 
+def _negative_view_reason(inputs) -> str | None:
+    for name, tensor in zip(_INPUT_NAMES, inputs, strict=True):
+        if tensor.is_neg():
+            return f"{name} is a negative view"
+    return None
+
+
 def decline_reason(x: Any, residual: Any, post_layer_mix: Any, comb_res_mix: Any, fn: Any,
                    hc_scale: Any, hc_base: Any, sinkhorn_repeat: int, norm_weight: Any,
                    kernels: Any, deep_gemm: Any) -> str | None:
@@ -255,7 +265,7 @@ def decline_reason(x: Any, residual: Any, post_layer_mix: Any, comb_res_mix: Any
     for name, tensor in (("x", x), ("residual", residual), ("fn", fn), ("norm_weight", norm_weight)):
         if tensor.data_ptr() % 16:
             return f"{name} requires 16-byte alignment"
-    return None
+    return _negative_view_reason(tensor for tensor, _, _ in expect)
 
 
 def fused_post_pre(lib: MhcFusedLibrary, kernels: Any, x: Any, residual: Any, post_layer_mix: Any,
@@ -272,6 +282,10 @@ def fused_post_pre(lib: MhcFusedLibrary, kernels: Any, x: Any, residual: Any, po
     """
     import torch
 
+    inputs = (x, residual, post_layer_mix, comb_res_mix, fn, hc_scale, hc_base, norm_weight)
+    reason = _negative_view_reason(inputs)
+    if reason:
+        raise ValueError(reason)
     outer = residual.shape[:-2]
     tokens = residual.numel() // (HC_MULT * HIDDEN)
     # The stock rule, read now: under SplitForcer.full_batch this is the full batch's split.
@@ -284,8 +298,7 @@ def fused_post_pre(lib: MhcFusedLibrary, kernels: Any, x: Any, residual: Any, po
     part = torch.empty((splits, tokens, NMIX), dtype=torch.float32, device=dev)
     sqrsum = torch.empty((splits, tokens), dtype=torch.float32, device=dev)
     params = _Params(
-        x.data_ptr(), residual.data_ptr(), post_layer_mix.data_ptr(), comb_res_mix.data_ptr(),
-        fn.data_ptr(), hc_scale.data_ptr(), hc_base.data_ptr(), norm_weight.data_ptr(),
+        *(tensor.data_ptr() for tensor in inputs),
         residual_cur.data_ptr(), post_mix.data_ptr(), comb_mix.data_ptr(), layer_input.data_ptr(),
         part.data_ptr(), sqrsum.data_ptr(), tokens, int(splits),
         rms_eps, hc_pre_eps, hc_sinkhorn_eps, hc_post_mult_value, norm_eps, int(sinkhorn_repeat),
@@ -299,6 +312,8 @@ def fused_post_pre(lib: MhcFusedLibrary, kernels: Any, x: Any, residual: Any, po
                 or clocks.numel() < tiles * 5 or clocks.data_ptr() % 8):
             raise ValueError(f"clocks requires at least {tiles * 5} contiguous int64 elements "
                              f"on {dev} with 8-byte alignment")
+        if clocks.is_neg():
+            raise ValueError("clocks is a negative view")
         params.clocks = clocks.data_ptr()
     with torch.cuda.device(dev):
         lib.launch(params, min(tiles, ctas), torch.cuda.current_stream(dev).cuda_stream)

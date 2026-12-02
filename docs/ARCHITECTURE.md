@@ -2305,7 +2305,9 @@ incompatible method or dispatch interface, and a layer whose op is not on
 `forward_cuda` stay stock. Recorded source and predicted library-path
 differences stamp and continue in development mode under D32; actual
 interface, shape, launch and safety checks remain active. The fused path requires
-16-byte alignment for vector inputs. The launcher configures shared memory on
+16-byte alignment for vector inputs. A PyTorch negative view on any input sends
+the call to the stock method. The direct launcher refuses negative views on inputs
+and on the clock buffer before launch. The launcher configures shared memory on
 the residual device. An optional clock buffer on that device must hold five
 contiguous, 8-byte-aligned int64 timestamps per tile. Required identity
 `bitwise_vs_stock` uses integer-view comparisons in

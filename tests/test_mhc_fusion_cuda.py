@@ -10,20 +10,22 @@ from __future__ import annotations
 import importlib.util
 import runpy
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
 
 CUDA = torch.cuda.is_available()
 VLLM = importlib.util.find_spec("vllm") is not None
-pytestmark = [pytest.mark.skipif(not CUDA, reason="needs a CUDA device"),
-              pytest.mark.skipif(not VLLM, reason="needs vLLM's stock mHC kernels (the serving image)")]
+pytestmark = pytest.mark.skipif(not CUDA, reason="needs a CUDA device")
 
 RMS_EPS, HC_EPS, POST_MULT, SINKHORN = 1e-5, 1e-6, 2.0, 20
 
 
 @pytest.fixture(scope="module")
 def stack():
+    if not VLLM:
+        pytest.skip("needs vLLM's stock mHC kernels (the serving image)")
     import vllm.model_executor.kernels.mhc.tilelang_kernels as tk
     from vllm.model_executor.kernels.mhc.tilelang import mhc_fused_post_pre_tilelang
     from vllm.utils.deep_gemm import is_deep_gemm_supported
@@ -62,6 +64,49 @@ def _inputs(tokens, seed):
     base = torch.randn(24, device="cuda", generator=g) * 0.1
     norm = (torch.rand(4096, device="cuda", generator=g) + 0.5).bfloat16()
     return x, res, post, comb, fn, scale, base, norm
+
+
+def test_wrapped_negative_view_x_preserves_sign(stack):
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor.layers.mhc import MHCFusedPostPreOp
+    from vllm.models.glm5next.common.model import Glm5NextDecoderLayer
+    from vllm.utils import deep_gemm
+
+    with set_current_vllm_config(VllmConfig()):
+        op = MHCFusedPostPreOp()
+    assert op._forward_method.__func__ is MHCFusedPostPreOp.forward_cuda
+    layer = SimpleNamespace(mhc_fused_post_pre_op=op, rms_norm_eps=RMS_EPS, hc_eps=HC_EPS,
+                            mhc_post_mult_value=POST_MULT, mhc_sinkhorn_iterations=SINKHORN)
+    x, res, post, comb, fn, scale, base, norm = _inputs(2048, 2112)
+    x.fill_(1)
+    res.zero_()
+    post.fill_(1)
+    assert stack.mf.decline_reason(x, res, post, comb, fn, scale, base, SINKHORN, norm,
+                                   stack.tk, deep_gemm) is None
+    wrapped = stack.mf.make_hc_fused_post_pre(Glm5NextDecoderLayer.hc_fused_post_pre, MHCFusedPostPreOp,
+                                              lambda: stack.lib, stack.tk, deep_gemm)
+    residual, *_ = wrapped(layer, torch._neg_view(x), res, post, comb, fn, scale, base, norm, RMS_EPS)
+    torch.testing.assert_close(residual, torch.full_like(residual, -1), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("field", ["x", "clocks"])
+def test_direct_launch_refuses_negative_view(field):
+    from tessera.serving import mhc_fusion as mf
+
+    x, res, post, comb, fn, scale, base, norm = _inputs(1, 2112)
+    x.fill_(1)
+    res.zero_()
+    post.fill_(1)
+    clocks = torch.zeros(5, device="cuda", dtype=torch.int64)
+    if field == "x":
+        x = torch._neg_view(x)
+    else:
+        clocks = torch._neg_view(clocks)
+    kernels = SimpleNamespace(compute_num_split=lambda *_: 1)
+    with pytest.raises(ValueError, match="negative view"):
+        mf.fused_post_pre(mf.library(), kernels, x, res, post, comb, fn, scale, base,
+                          RMS_EPS, HC_EPS, HC_EPS, POST_MULT, SINKHORN, norm, RMS_EPS, clocks=clocks)
+    assert torch.all(clocks == 0)
 
 
 @pytest.mark.parametrize("tokens,full_batch", [(33, 33), (1024, 2048), (2048, 2048), (2049, 2049)])
