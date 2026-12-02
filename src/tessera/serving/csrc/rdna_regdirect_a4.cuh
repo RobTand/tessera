@@ -4,15 +4,13 @@
 
 namespace tessera::rdna::a4 {
 
-using tessera::rdna::SliceBlock;
-using tessera::rdna::SplitCostSpec;
-using tessera::rdna::TileRange;
 using tessera::rdna::blocks_per_wgp;
 using tessera::rdna::choose_splits;
+using tessera::rdna::is_gfx1151;
 using tessera::rdna::m_tiles;
 using tessera::rdna::make_split_cost_spec;
-using tessera::rdna::partial_cost_den;
-using tessera::rdna::slice_block;
+using tessera::rdna::plan_splits;
+using tessera::rdna::reducer_vec_width;
 using tessera::rdna::work_range;
 
 struct LaunchShape {
@@ -58,10 +56,8 @@ inline LaunchShape launch_shape(int rows, int routes, int experts, int p, int gr
         // When all routes fit one M tile, reserve for the single-expert minimum and let
         // device code collapse slices from the live expert prefix.
         int64_t plan_tiles = routed_bm && routes <= bm ? minimum * row_tiles : tiles;
-        auto spec = make_split_cost_spec(groups, p, rows, routes, wgps, split_capacity,
-                                         32, lds_bytes, gfx11, false);
-        splits = routed_bm ? choose_splits<true>(plan_tiles, spec)
-                           : choose_splits<false>(plan_tiles, spec);
+        splits = plan_splits(groups, p, rows, routes, wgps, split_capacity,
+                             lds_bytes, gfx11, routed_bm != 0, plan_tiles);
     }
     // The command processor assigns each tile until the X grid exceeds the HIP limit.
     int64_t cap = split_capacity < splits ? 1 : split_capacity / splits;

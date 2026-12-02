@@ -33,6 +33,12 @@ int main() {
     static_assert(resident_workgroups(16, 0, 65536, 12, 1) == 0);
     static_assert(resident_workgroups(0, 32, 65536, 12, 1) == 0);
     static_assert(resident_workgroups(16, 32, 0, 12, 1) == 0);
+    static_assert(reducer_vec_width(64, 16, 16) == 4);
+    static_assert(reducer_vec_width(64, 8, 32) == 4);
+    static_assert(reducer_vec_width(66, 16, 16) == 1);
+    static_assert(reducer_vec_width(64, 4, 16) == 1);
+    static_assert(reducer_vec_width(64, 16, 8) == 1);
+    static_assert(reducer_vec_width(64, 16, 4) == 1);
 
     auto cap12 = [](int alu, int l, int nt) { return resident_workgroups(alu, 32, 65536, l, nt); };
     auto cap11 = [](int alu, int l, int nt) { return resident_workgroups(alu, 20, 65536, l, nt); };

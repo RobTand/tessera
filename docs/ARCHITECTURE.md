@@ -810,7 +810,7 @@ and `partial_cost_den(gfx11)`). When all routes fit one activation tile (`routes
 the host plans a routed call for one active expert; for `routes > bm`, the host plans
 on the upper tile bound. Both the projection kernel and `reduce_splits` invoke
 `routed_live_splits` (guarded by `splits > 1`, calling division-free `choose_splits<true>`
-with the exact host `make_split_cost_spec` parameters) on the live expert prefix.
+with the host `make_split_cost_spec` parameters capped at `max_splits = planned_splits`) on the live expert prefix.
 `tessera.rdna_regdirect_a4` stages and SHA-256 hashes `rdna_regdirect_common.cuh`
 alongside `rdna_regdirect_a4.{cu,cuh}` and `rdna_wmma.cuh`. Dual-silicon 58-case
 ABBA A/B sweeps against the pre-unification heuristic measured `1.0483×` speedup
@@ -899,7 +899,7 @@ Stream capture uses the average count and checks the IDs on the device.
 These policies can select different tile widths and slice counts, changing the FP32 summation order.
 Gate/up and down reuse these prefixes.
 When all routes fit one M tile (`routes <= bm`), the host plans for one live expert; for `routes > bm`, the host plans on the upper tile bound.
-Both the routed projection kernel and `reduce_splits` invoke `routed_live_splits` (guarded by `splits > 1`, calling division-free `choose_splits<true>` with the exact host `make_split_cost_spec` parameters) on the live expert prefix.
+Both the routed projection kernel and `reduce_splits` invoke `routed_live_splits` (guarded by `splits > 1`, calling division-free `choose_splits<true>` with the host `make_split_cost_spec` parameters capped at `max_splits = planned_splits`) on the live expert prefix.
 Blocks from surplus Y groups then share the output columns of each active slice via `slice_block` and `tile_range` from `rdna_regdirect_common.cuh`.
 `tessera.rdna_regdirect_bf16` stages and SHA-256 hashes `rdna_regdirect_common.cuh` alongside `rdna_regdirect_bf16.{cu,cuh}` and `rdna_wmma.cuh`. Dual-silicon 58-case ABBA A/B sweeps against the pre-unification heuristic measured `1.0462×` speedup geomean (`+2.64%` GFLOP/J) on `gfx1201` and `1.0386×` (`+3.77%` GFLOP/J) on `gfx1151` ([RDNA W4A16 & W4A4 Split-K Measurements](measurements/2026-12-02-rdna-splitk-bf16-a4.md)).
 A single slice writes output directly. With multiple slices, the reducer adds FP32 partials in slice order before applying the epilogue.

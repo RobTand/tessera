@@ -181,18 +181,6 @@ __device__ __forceinline__ int run_end(const int* prefix, int s, int last, int r
     }
     return lo;
 }
-
-template<int P>
-__device__ __forceinline__ int routed_live_splits(const Params& p, unsigned items, unsigned tiles, int planned_splits) {
-#if defined(TESSERA_RDNA_GFX11)
-    constexpr bool kGfx11 = true;
-#else
-    constexpr bool kGfx11 = false;
-#endif
-    auto spec = make_split_cost_spec(p.groups, P, p.rows, p.routes, p.wgps, p.split_capacity,
-                                     planned_splits, p.lds_bytes, kGfx11, false);
-    return choose_splits<true>(int64_t(items) * tiles, spec);
-}
 #endif
 
 template<int L, int P, int NT, int MT, bool Dump>
@@ -206,7 +194,7 @@ __global__ __launch_bounds__(128) void kernel(Params launch, unsigned items) {
     if constexpr (!Dump) if (launch.prefix) {
         items = launch.prefix[launch.experts];
         if (splits > 1)
-            splits = routed_live_splits<P>(launch, items, tiles, splits);
+            splits = tessera::rdna::routed_live_splits<P>(launch, items, tiles, splits);
     }
     const unsigned shift = __ffs(splits) - 1, slice = blockIdx.y & (splits - 1);
     auto range = work_range(blockIdx.x, gridDim.x, blockIdx.y, gridDim.y, splits, tiles);
@@ -369,7 +357,7 @@ template<int P, int V>
 __global__ void reduce_splits(Params p, int splits, unsigned chunks) {
 #if defined(TESSERA_RDNA_GFX11) || defined(TESSERA_RDNA_GFX12)
     if (p.prefix && splits > 1) {
-        splits = routed_live_splits<P>(p, p.prefix[p.experts], (unsigned(p.rows) + 63) / 64, splits);
+        splits = tessera::rdna::routed_live_splits<P>(p, p.prefix[p.experts], (unsigned(p.rows) + 63) / 64, splits);
         if (splits == 1) return;
     }
     int64_t count = int64_t(p.routes) * p.rows;
@@ -442,7 +430,7 @@ inline hipError_t device_shape(int device, int window, int nt, int rows, int rou
         if (props.warpSize != 32) return hipErrorInvalidDevice;
         info.lds_per_cu = props.sharedMemPerBlock;
         info.wgps = props.multiProcessorCount;
-        info.gfx11 = __builtin_strncmp(props.gcnArchName, "gfx1151", 7) == 0;
+        info.gfx11 = is_gfx1151(props.gcnArchName);
     }
     auto occupancy = [&](int mt) {
         const void* fn = selected_kernel(window, p, nt, mt, dump);
@@ -483,7 +471,7 @@ inline hipError_t launch(Params p, int projections, int tables, bool dump, hipSt
         void* args[] = {&p, &shape.splits, &chunks};
         return hipLaunchKernel(reinterpret_cast<const void*>(fn), grid, dim3(128 / V), args, 0, stream);
     };
-    if (p.rows % 4 == 0 && uintptr_t(p.out) % 8 == 0 && uintptr_t(p.partials) % 16 == 0) return reduce(std::integral_constant<int, 4>{});
+    if (reducer_vec_width(p.rows, uintptr_t(p.out), uintptr_t(p.partials)) == 4) return reduce(std::integral_constant<int, 4>{});
     return reduce(std::integral_constant<int, 1>{});
 }
 

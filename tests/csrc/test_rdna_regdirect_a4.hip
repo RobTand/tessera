@@ -36,6 +36,12 @@ int main() {
     static_assert(blocks_per_wgp(3, 65536, int(dynamic_lds_bytes(14, 2, 2, false))) == 3);
     static_assert(blocks_per_wgp(16, 65536, 65537) == 0 && blocks_per_wgp(16, 65536, 0) == 0);
     static_assert(blocks_per_wgp(0, 65536, 4096) == 0 && blocks_per_wgp(16, 0, 4096) == 0);
+    static_assert(reducer_vec_width(64, 16, 16) == 4);
+    static_assert(reducer_vec_width(64, 8, 32) == 4);
+    static_assert(reducer_vec_width(66, 16, 16) == 1);
+    static_assert(reducer_vec_width(64, 4, 16) == 1);
+    static_assert(reducer_vec_width(64, 16, 8) == 1);
+    static_assert(reducer_vec_width(64, 16, 4) == 1);
 
     auto occ = [](int alu, int l, int nt, bool dump = false) {
         return [=](int mt) { return blocks_per_wgp(alu, 65536, int(dynamic_lds_bytes(l, nt, mt, dump))); };
@@ -544,8 +550,8 @@ int main() {
     // Routed routes <= bm Split-K and real device_shape live collapse (L=14 NT=2: 4->1 gfx1151, 8->2 gfx1201).
     exercise(12, 4, 2, 2, 5, 0, false, false, INFINITY, 64, 1024);
     exercise(14, 4, 2, 2, 5, 0, false, false, INFINITY, 64, 1024, 0, 0, 0, true, 0, rdna3 ? 4 : 8, rdna3 ? 1 : 2);
-    // L-3: Live routed routes > bm (routes=21 > bm=16) Split-K: real device_shape upper-bound planning
-    // plus live device collapse (planned=4 -> live=2 on both gfx1151 and gfx1201).
+    // L-3: Live routed routes > bm (routes=21 > bm=16) Split-K: upper-bound planning via bpw_override
+    // (skipping device_shape to pin capacity = 120/128) plus live device collapse (planned=4 -> live=2).
     for (int p : {1, 2}) exercise(12, 4, p, p, 7, p == 1, false, false, INFINITY, 128, 256);
     exercise(12, 4, 2, 2, 7, 0, false, false, INFINITY, 128, 1024, 0, 0, 0, true, rdna3 ? 6 : 4, 4, 2);
     for (int live : {1, 2}) exercise(12, 4, 2, 2, 2, 0, false, false, INFINITY, 32, 256, live);

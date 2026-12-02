@@ -5,13 +5,13 @@
 namespace tessera::rdna::regdirect_bf16 {
 
 using tessera::rdna::SliceBlock;
-using tessera::rdna::SplitCostSpec;
-using tessera::rdna::TileRange;
 using tessera::rdna::blocks_per_wgp;
 using tessera::rdna::choose_splits;
+using tessera::rdna::is_gfx1151;
 using tessera::rdna::m_tiles;
 using tessera::rdna::make_split_cost_spec;
-using tessera::rdna::partial_cost_den;
+using tessera::rdna::plan_splits;
+using tessera::rdna::reducer_vec_width;
 using tessera::rdna::slice_block;
 using tessera::rdna::tile_range;
 
@@ -48,10 +48,8 @@ inline LaunchShape launch_shape(int rows, int routes, int experts, int projectio
         // When all routes fit one M tile, reserve for the single-expert minimum and let
         // device code collapse slices from the live expert prefix.
         int64_t plan_tiles = routed_bm && routes <= bm ? ntiles : tiles;
-        auto spec = make_split_cost_spec(groups, projections, rows, routes, processors, workgroups,
-                                         32, lds_bytes, gfx11, false);
-        splits = routed_bm ? choose_splits<true>(plan_tiles, spec)
-                           : choose_splits<false>(plan_tiles, spec);
+        splits = plan_splits(groups, projections, rows, routes, processors, workgroups,
+                             lds_bytes, gfx11, routed_bm != 0, plan_tiles);
     }
     int64_t cap = workgroups / splits;
     if (items > cap) cap = items;

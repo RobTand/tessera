@@ -56,6 +56,14 @@ TESSERA_RDNA_HD constexpr int m_tiles(int routes, int projections, int routed_bm
            routes <= 16 ? 1 : (projections == 2 || routes <= 32 ? 2 : 4);
 }
 
+TESSERA_RDNA_HD constexpr int reducer_vec_width(int rows, uintptr_t out_addr, uintptr_t partials_addr) {
+    return (rows % 4 == 0 && out_addr % 8 == 0 && partials_addr % 16 == 0) ? 4 : 1;
+}
+
+inline bool is_gfx1151(const char* gcn_arch_name) {
+    return gcn_arch_name != nullptr && __builtin_strncmp(gcn_arch_name, "gfx1151", 7) == 0;
+}
+
 struct SplitCostSpec {
     int groups;
     int projections;
@@ -238,5 +246,31 @@ TESSERA_RDNA_HD constexpr int choose_splits(int64_t tiles, const SplitCostSpec& 
         return best_s;
     }
 }
+
+// Host Split-K selector shared across RDNA register-direct lanes (standard max_splits = 32 cap).
+TESSERA_RDNA_HD constexpr int plan_splits(
+    int groups, int projections, int rows, int routes, int wgps, int split_capacity,
+    int lds_bytes, bool gfx11, bool routed, int64_t plan_tiles, bool paired = false) {
+    auto spec = make_split_cost_spec(groups, projections, rows, routes, wgps, split_capacity,
+                                     32, lds_bytes, gfx11, paired);
+    return routed ? choose_splits<true>(plan_tiles, spec) : choose_splits<false>(plan_tiles, spec);
+}
+
+#if defined(TESSERA_RDNA_GFX11) || defined(TESSERA_RDNA_GFX12)
+// Device live-collapse selector shared by routed projection and split-reduction kernels.
+// Uses the host make_split_cost_spec parameters capped at max_splits = planned_splits.
+template <int P, bool Paired = false, class Params>
+__device__ __forceinline__ int routed_live_splits(const Params& p, unsigned items, unsigned tiles,
+                                                  int planned_splits) {
+#if defined(TESSERA_RDNA_GFX11)
+    constexpr bool kGfx11 = true;
+#else
+    constexpr bool kGfx11 = false;
+#endif
+    auto spec = make_split_cost_spec(p.groups, P, p.rows, p.routes, p.wgps, p.split_capacity,
+                                     planned_splits, p.lds_bytes, kGfx11, Paired);
+    return choose_splits<true>(int64_t(items) * tiles, spec);
+}
+#endif
 
 }  // namespace tessera::rdna

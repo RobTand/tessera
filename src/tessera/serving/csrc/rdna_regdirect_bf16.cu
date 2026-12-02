@@ -152,18 +152,6 @@ __device__ __forceinline__ int run_end(const int* prefix, int s, int last, int r
     }
     return lo;
 }
-
-template<int P>
-__device__ __forceinline__ int routed_live_splits(const Params& p, unsigned items, unsigned tiles, int planned_splits) {
-#if defined(TESSERA_RDNA_GFX11)
-    constexpr bool kGfx11 = true;
-#else
-    constexpr bool kGfx11 = false;
-#endif
-    auto spec = make_split_cost_spec(p.groups, P, p.rows, p.routes, p.wgps, p.split_capacity,
-                                     planned_splits, p.lds_bytes, kGfx11, false);
-    return choose_splits<true>(int64_t(items) * tiles, spec);
-}
 #endif
 
 template<int P, int NT, int MT, bool Dump, bool Routed>
@@ -180,7 +168,7 @@ __global__ __launch_bounds__(128) void kernel(Params p, unsigned items) {
     if constexpr (Routed) {
         items = p.prefix[p.experts];
         if (splits > 1) {
-            splits = routed_live_splits<P>(p, items, tiles, splits);
+            splits = tessera::rdna::routed_live_splits<P>(p, items, tiles, splits);
             block = slice_block(block.x, block.width, block.slice, gridDim.y, splits);
         }
     }
@@ -332,7 +320,7 @@ template<int P, int V>
 __global__ void reduce_splits(Params p, int splits, unsigned chunks) {
 #if defined(TESSERA_RDNA_GFX11) || defined(TESSERA_RDNA_GFX12)
     if (p.prefix && splits > 1) {
-        splits = routed_live_splits<P>(p, p.prefix[p.experts], (unsigned(p.rows) + 63) / 64, splits);
+        splits = tessera::rdna::routed_live_splits<P>(p, p.prefix[p.experts], (unsigned(p.rows) + 63) / 64, splits);
         if (splits == 1) return;
     }
     int64_t count = int64_t(p.routes) * p.rows;
@@ -394,7 +382,7 @@ inline hipError_t launch_reducer(Params p, LaunchShape shape, hipStream_t stream
         hipLaunchKernelGGL((reduce_splits<P, V>), dim3(unsigned(blocks < INT32_MAX ? blocks : INT32_MAX)),
                            dim3(128 / V), 0, stream, p, shape.splits, chunks);
     };
-    if (p.rows % 4 == 0 && uintptr_t(p.out) % 8 == 0 && uintptr_t(p.partials) % 16 == 0)
+    if (reducer_vec_width(p.rows, uintptr_t(p.out), uintptr_t(p.partials)) == 4)
         reduce(std::integral_constant<int, 4>{});
     else reduce(std::integral_constant<int, 1>{});
     return hipGetLastError();
@@ -476,7 +464,7 @@ LaunchShape plan(const Params& p, int device, int projections, int tables, int b
         TORCH_CHECK(props.warpSize == 32, "RDNA requires wave32");
         limits.wgps = props.multiProcessorCount;
         limits.cu_lds = props.sharedMemPerBlock;
-        limits.gfx11 = __builtin_strncmp(props.gcnArchName, "gfx1151", 7) == 0;
+        limits.gfx11 = is_gfx1151(props.gcnArchName);
     }
     int mt = m_tiles(p.routes, projections, bm, dump);
     auto entry = kernel_for(projections, tables, mt, dump, p.prefix != nullptr);
@@ -486,10 +474,8 @@ LaunchShape plan(const Params& p, int device, int projections, int tables, int b
     int bytes = table_bytes(p.window, tables);
     int workgroups = resident_workgroups(alu, limits.wgps, limits.cu_lds, p.window, tables);
     TORCH_CHECK(workgroups > 0, "RDNA kernel has zero resident workgroups");
-    auto shape = launch_shape(p.rows, p.routes, p.experts, projections, p.groups, bm, dump,
-                              workgroups, limits.wgps, bytes, limits.gfx11);
-    TORCH_CHECK(shape.mt == mt, "RDNA launch_shape mt disagrees with selected kernel");
-    return shape;
+    return launch_shape(p.rows, p.routes, p.experts, projections, p.groups, bm, dump,
+                        workgroups, limits.wgps, bytes, limits.gfx11);
 }
 
 void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at::Tensor out,
