@@ -414,9 +414,7 @@ def represented_native_input(layer, x):
         raise ValueError("unknown native activation owner")
     from tessera.alphabet import E2M1_VALUES
     from tessera.serving.nvfp4_route import blocked_scales, GROUP_SIZE
-    scale = (layer.trellis_input_global_scale if hasattr(layer, "trellis_input_global_scale")
-             else layer.tessera_routed_fused.gs13)
-    g = scale.data.reshape(())
+    g = layer.tessera_a4_roles[0].gs if hasattr(layer, "tessera_a4_roles") else layer.tessera_routed_fused.gs13
     packed, blocked = native_ops.native_fp4_quant(x.contiguous(), g)
     m, k = x.shape
     # Ask the existing owner for the permutation; do not restate its layout.
@@ -585,7 +583,7 @@ def prepare_native_operator(blob, record, source_weight, rendered_weight, *, uni
     if len(candidates) != 1:
         raise ValueError("loaded owner does not identify one declared native route")
     declared_symbol, declared_decoder = next(iter(candidates))
-    actual_g = float(layer.trellis_input_global_scale.reshape(())) if family == TESSERA_NVFP4 else None
+    actual_g = float(layer.tessera_a4_roles[0].gs) if family == TESSERA_NVFP4 else None
     operator = {"wire_sha256": hashlib.sha256(blob).hexdigest(), "wire_record_sha256": identity_sha256(record),
                 "rendered_weight": tensor_identity(rank_weight(decoded, execution, rank)), "activation_contract": layer.tessera_activation_contract,
                 "input_global_scale": actual_g, "clip_enabled": False,

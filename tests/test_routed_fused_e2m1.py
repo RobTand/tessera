@@ -266,6 +266,21 @@ def test_prequantized_empty_dense_input_keeps_supported_output_column_view():
     out = backing[:, :role.rows]
     assert fe.dense_forward_quantized(role, packed, scales, out=out) is out
 
+
+def test_empty_bf16_dense_input_checks_the_output_view():
+    from test_resident_tensor_protocol import _e2m1_role
+
+    role, _ = _e2m1_role(1)
+    x = torch.empty((0, role.cols), dtype=torch.bfloat16)
+    out = torch.empty((0, role.rows + 4), dtype=x.dtype)
+    view = out[:, :role.rows]
+    assert fe.dense_forward(role, x, out=view) is view
+    with pytest.raises(GrammarError, match="out"):
+        fe.dense_forward(role, x, out=out)
+    with pytest.raises(GrammarError, match="device"):
+        fe.dense_forward(role, x.to("meta"))
+
+
 @pytest.mark.parametrize("mode", [0, 1, 2])
 def test_every_routed_launch_receives_the_bm_route_superblock_prefix(monkeypatch, mode):
     """The routed launch reads its BM-route prefix from the one route sort.
@@ -442,6 +457,76 @@ def _moe(q256, cut=None, gs13=1.0, gs2=1.0):
     return fe.FusedRoutedE2M1MoE.from_bundles(gate, up, down, gs13=gs13, gs2=gs2)
 
 
+@gpu
+def test_captured_forwards_own_their_work_counters(monkeypatch):
+    moe = _moe(512)
+    ids, weights = _routing(51)
+    x = _x(ids.size(0), H, "onehot", 52)
+    expected = moe.gate_up(x, ids, weights)
+    lib = fe._ext()
+    launch = lib.routed_fused_forward_fp4
+    counters = []
+
+    def record(*args):
+        counters.append(args[28])
+        return launch(*args)
+
+    monkeypatch.setattr(lib, "routed_fused_forward_fp4", record)
+    graphs = []
+    for _ in range(2):
+        graph, stream = torch.cuda.CUDAGraph(), torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.graph(graph, stream=stream):
+            output = moe.gate_up(x, ids, weights)
+        graphs.append((graph, stream, output))
+    assert counters[0].data_ptr() != counters[1].data_ptr(), "captured forwards share a work counter"
+    assert dict(moe.named_tables())["routed_fused.counters"] is moe.counters
+    for _ in range(2):
+        for graph, stream, output in graphs:
+            with torch.cuda.stream(stream):
+                output.fill_(float("nan"))
+                graph.replay()
+        for _, stream, output in graphs:
+            torch.cuda.current_stream().wait_stream(stream)
+            assert torch.equal(output, expected)
+
+
+@gpu
+def test_dense_preparation_rejects_an_unordered_permutation():
+    unit = _unit(_blobs(512)[2][0])
+    bad = _replace(unit, rep=_replace(unit.rep, perm=unit.rep.perm.flip(0)))
+    with pytest.raises(GrammarError, match="ascending column order"):
+        fe.prepare_dense_role(bad, 1.0)
+
+
+@gpu
+def test_prepared_dense_global_owns_its_value():
+    unit = _unit(_blobs(512)[2][0])
+    scale = torch.tensor(2.0, device="cuda", requires_grad=True)
+    role = fe.prepare_dense_role(unit, scale)
+    with torch.no_grad():
+        scale.fill_(4.0)
+    assert role.gs.item() == 2.0, "the caller changed the prepared activation global"
+    assert not role.gs.requires_grad and not role.ratio.requires_grad
+
+
+@gpu
+@pytest.mark.parametrize("owner", ["dense", "gate", "up", "down"])
+@pytest.mark.parametrize("weight,activation", [(torch.finfo(torch.float32).max, 0.5),
+                                               (torch.finfo(torch.float32).tiny, 2.0**24 * 2)])
+def test_preparation_requires_a_finite_positive_fp32_ratio(owner, weight, activation):
+    if owner == "dense":
+        unit = _replace(_unit(_blobs(512)[2][0]), global_scale=weight)
+        with pytest.raises(GrammarError, match="ratio"):
+            fe.prepare_dense_role(unit, activation)
+    else:
+        bundles = dict(zip(("gate", "up", "down"), _stack(512)[0]))
+        b = bundles[owner]
+        bundles[owner] = _replace(b, global_all=torch.full_like(b.global_all, weight))
+        with pytest.raises(GrammarError, match=owner + ".*ratio"):
+            fe.FusedRoutedE2M1MoE.from_bundles(**bundles, gs13=activation, gs2=activation)
+
+
 # ----------------------------------------------------------------------------- the routed launches
 @gpu
 @pytest.mark.parametrize("kind", ["onehot", "random"])
@@ -500,13 +585,26 @@ def test_a_rank_cut_is_the_whole_units_rows_and_columns(q256, cut):
     _reduced_check(out, ref, bound, ids.shape[0], f"down cols {cut} q256={q256}")
 
 
-def _mode0(moe, x, ids, rw):
+def _mode0(moe, x, ids, rw, limit=float("inf")):
     """The gate/up launch with the SwiGLU epilogue into route-sorted rows."""
     routing = moe._routing(ids, rw)
     xq, sfa = moe._quantized(x, moe.gs13)
     act = torch.empty((routing.routes, I), dtype=torch.bfloat16, device="cuda")
-    moe._launch(0, xq, sfa, routing, a_row_mode=0, mul_weight=False, limit=float("inf"), out=act, counter=0)
+    moe._launch(0, xq, sfa, routing, a_row_mode=0, mul_weight=False, limit=limit, out=act, counter=0)
     return act, routing
+
+
+@gpu
+def test_swiglu_preserves_nan_expert_scales():
+    moe = _moe(512)
+    moe.ratio_gate[0] = float("nan")
+    moe.ratio_up[1] = float("nan")
+    ids = torch.arange(E, dtype=torch.int32, device="cuda").view(-1, 1)
+    x = _x(E, H, "onehot", 41)
+    expected = (ids < 2).expand(-1, I)
+    for limit in (0.5, float("inf")):
+        out, _ = _mode0(moe, x, ids, torch.ones_like(ids, dtype=torch.float32), limit)
+        assert torch.equal(out.isnan(), expected), "SwiGLU must preserve both NaN expert scales"
 
 
 @gpu
@@ -759,3 +857,250 @@ def _replace(bundle, **changes):
     import dataclasses
 
     return dataclasses.replace(bundle, **changes)
+
+
+def _raw_window(library, *, routed, m=4, split=1):
+    """One rate-4, all-zero projection with a valid prefix for each native ABI."""
+    fp4 = library == "e2m1"
+    lib = fe._ext() if fp4 else rf._ext(library)
+    fp8 = lib.FAMILY_FP8
+    k, n, e = 256, 1280 if routed else 256, 2 if routed else 1
+    tile_words = 16 * k * 4
+    tile_rows = 1024 if fp4 else 512
+    with torch.device("cuda"):
+        def zeros(shape, dtype=torch.int32):
+            return torch.zeros(shape, dtype=dtype)
+
+        x = zeros((m, k // 2 if fp4 else k),
+                  torch.uint8 if fp4 else torch.float8_e4m3fn if fp8 else torch.bfloat16)
+        args = {"mode": 0} if routed else {}
+        if not fp4:
+            args["fp8"] = fp8
+        args["x"] = x
+        args["a_scale"] = zeros((m, k // 16), torch.uint8) if fp4 else zeros(m, torch.float32)
+        projection = dict(words=zeros((e, ((n + tile_rows - 1) // tile_rows) * tile_words)),
+                          table=zeros((e, rf.TABLE_ENTRIES), torch.uint8 if fp4 or lib.FAMILY_MMA8 else torch.int16),
+                          init=zeros((e, k)), has_init=zeros(e))
+        if fp4:
+            projection.update(plane=zeros((e, n * k // 32), torch.uint8), lut=zeros((e, 16), torch.uint8),
+                              ratio=torch.ones(e))
+        else:
+            projection["wscale"] = torch.ones((e, n))
+        projection["runs"] = torch.tensor([[4, 0, k, 0, 0, k, 0, tile_words]], dtype=torch.int32).repeat(e, 1)
+        projection["desc"] = zeros((e, k // lib.BK, fe.DESC_WORDS if fp4 else rf.BDESC_INTS))
+        for field, tensor in projection.items():
+            for suffix in (("0", "1") if routed else ("",)):
+                args[field + suffix] = tensor
+        if fp4:
+            args["N"] = n
+        args.update(tile_words=tile_words, slot_words=8)
+        if routed:
+            if not fp4:
+                args["piece_major"] = False
+            args.update(offsets=torch.tensor([0, m // 2, m], dtype=torch.int32),
+                        flat_sorted=torch.arange(m, dtype=torch.int32), rw_sorted=torch.ones(m),
+                        item_off=torch.tensor([0, 1, 2], dtype=torch.int32))
+        args["counter"] = zeros(1)
+        if routed:
+            args.update(top_k=1, a_row_mode=0, mul_weight=False, limit=1.0)
+        else:
+            args.update(k_split=split, partial=zeros((split, m, n) if split > 1 else 0, torch.float32))
+        args.update(out=torch.full((m, n), float("nan"), dtype=torch.bfloat16), grid=1)
+        if not fp4:
+            args["bm"] = rf.BM
+    name = ("routed_fused_forward" if routed else "dense_forward") + ("_fp4" if fp4 else "")
+    return getattr(lib, name), args
+
+
+def _offset_tensor(tensor, elements):
+    return tensor.new_empty(tensor.numel() + elements)[elements:].view_as(tensor)
+
+
+def _check_raw_refusal(op, args, message):
+    # Record launches without replay. Invalid buffer arguments never reach a running kernel.
+    with torch.cuda.graph(torch.cuda.CUDAGraph()):
+        with pytest.raises(RuntimeError, match=message):
+            op(*args.values())
+
+
+@gpu
+@pytest.mark.parametrize("library", [*rf.LIBRARIES, "e2m1"])
+@pytest.mark.parametrize("routed", [True, False], ids=["routed", "dense"])
+@pytest.mark.parametrize("field", ["small_slot", "large_slot", "device", "out_offset", "out_alias", "runs", "claims"])
+def test_raw_window_launch_contract(library, routed, field):
+    op, args = _raw_window(library, routed=routed)
+    op(*args.values())
+    assert torch.all(args["out"] == 0)
+    args["counter"].zero_()
+    if field.endswith("slot"):
+        args["slot_words"] = 4 if field == "small_slot" else 16
+        message = "slot_words"
+    elif field == "device":
+        key = "init1" if routed else "init"
+        args[key] = args[key].cpu()
+        message = "init.*device"
+    elif field == "out_offset":
+        args["out"] = _offset_tensor(args["out"], 1)
+        message = "out.*4-byte"
+    elif field == "out_alias":
+        x, out = args["x"], args["out"]
+        args["x"] = out.view(x.dtype).flatten()[:x.numel()].view_as(x)
+        message = "out.*overlap"
+    elif field == "runs":
+        key = "runs1" if routed else "runs"
+        args[key] = _offset_tensor(args[key], 1).copy_(args[key])
+        message = "runs.*16-byte"
+    else:
+        args["grid"] = torch.iinfo(torch.int32).max
+        message = "work items"
+    _check_raw_refusal(op, args, message)
+
+
+@gpu
+def test_dense_output_allows_a_row_gap_and_refuses_an_overlapping_second_row():
+    op, args = _raw_window("value", routed=False)
+    m, n = args["out"].shape
+    backing = args["out"].new_full((m, 3 * n), float("nan"))
+    args["out"] = backing[:, :n]
+    args["wscale"] = backing[0, n:].view(torch.float32).reshape(1, n).fill_(1)
+    op(*args.values())
+    assert torch.all(args["out"] == 0)
+    assert torch.all(args["wscale"] == 1)
+    args["counter"].zero_()
+    args["wscale"] = backing[1, :2 * n].view(torch.float32).reshape(1, n)
+    _check_raw_refusal(op, args, "out.*overlap.*wscale")
+
+
+@gpu
+@pytest.mark.parametrize("library", [*rf.LIBRARIES, "e2m1"])
+@pytest.mark.parametrize("field", ["words", "has_init", "a_row_mode", "top_k", "token_rows", "sorted_rows", "flat_rows"])
+def test_raw_routed_metadata(library, field):
+    op, args = _raw_window(library, routed=True)
+    if field == "words":
+        w = args["words0"]
+        args["words0"] = args["words1"] = w.new_empty((w.size(0), w.size(1) - 4))
+    elif field == "has_init":
+        args["has_init1"] = args["has_init1"].repeat_interleave(2)[::2]
+    elif field in ("a_row_mode", "top_k"):
+        args[field] = 3 if field == "a_row_mode" else 0
+    else:
+        args["a_row_mode"] = ("token_rows", "sorted_rows", "flat_rows").index(field)
+        args["top_k"] = 2
+    if field in ("sorted_rows", "flat_rows"):
+        args["x"], args["a_scale"] = args["x"][:2], args["a_scale"][:2]
+    _check_raw_refusal(op, args, "x rows" if field.endswith("rows") else field)
+
+
+@gpu
+@pytest.mark.parametrize("library", list(rf.LIBRARIES))
+@pytest.mark.parametrize("routed", [True, False], ids=["routed", "dense"])
+def test_raw_activation_requires_vector_alignment(library, routed):
+    op, args = _raw_window(library, routed=routed)
+    args["x"] = _offset_tensor(args["x"], 1)
+    _check_raw_refusal(op, args, "x.*16-byte")
+
+
+@gpu
+@pytest.mark.parametrize("library", [*rf.LIBRARIES, "e2m1"])
+@pytest.mark.parametrize("field", ["out", "partial"])
+def test_raw_split_reduce_requires_vector_alignment(library, field):
+    op, args = _raw_window(library, routed=False, split=2)
+    args[field] = _offset_tensor(args[field], 2 if field == "out" else 1)
+    _check_raw_refusal(op, args, field + ".*" + ("8-byte" if field == "out" else "16-byte"))
+
+
+@gpu
+@pytest.mark.parametrize("library", [*rf.LIBRARIES, "e2m1"])
+@pytest.mark.parametrize("routed", [True, False], ids=["routed", "dense"])
+def test_raw_last_int32_claim_is_reserved_for_the_grid(library, routed):
+    lib = fe._ext() if library == "e2m1" else rf._ext(library)
+    if routed:
+        # Each expert has one route and one superblock.
+        op, args = _raw_window(library, routed=True, m=2)
+        half = fe.HALF_ROWS if library == "e2m1" else rf.HALF
+        items = 2 * (args["out"].size(1) // half)
+    else:
+        op, args = _raw_window(library, routed=False, m=rf.BM + 1, split=2)
+        items = 2 * 2 * (args["out"].size(1) // lib.BN)
+    args["grid"] = torch.iinfo(torch.int32).max - items
+    with torch.cuda.graph(torch.cuda.CUDAGraph()):
+        op(*args.values())
+    args["grid"] += 1
+    _check_raw_refusal(op, args, "work items")
+
+
+@gpu
+@pytest.mark.parametrize("library", [*rf.LIBRARIES, "e2m1"])
+def test_raw_empty_dense_split_counts_terminal_claims(library):
+    op, args = _raw_window(library, routed=False, split=2, m=0)
+    op(*args.values())
+    assert args["counter"].item() == args["grid"]
+    args["grid"] = 0
+    with pytest.raises(RuntimeError, match="grid"):
+        op(*args.values())
+
+
+@gpu
+@pytest.mark.parametrize("field", ["routed", "out", "overlap"])
+def test_raw_token_sum_checks_vector_storage(field):
+    op = rf._ext("value").token_sum
+    routed = torch.ones((4, 8), device="cuda", dtype=torch.bfloat16)
+    out = torch.empty_like(routed[:2])
+    op(routed, out, 2)
+    assert torch.all(out == 2)
+    if field == "overlap":
+        out = routed[:2]
+    elif field == "routed":
+        routed = _offset_tensor(routed, 1)
+    else:
+        out = _offset_tensor(out, 1)
+    _check_raw_refusal(op, dict(routed=routed, out=out, top_k=2),
+                       "out.*overlap" if field == "overlap" else field + ".*16-byte")
+
+
+def test_shared_memory_opt_in_follows_the_device(tmp_path):
+    """Run both production launchers with two modeled CUDA devices."""
+    import os
+    import re
+    import shutil
+    import subprocess
+
+    source = (Path(fe.__file__).parent / "serving/csrc/routed_fused_window.cu").read_text()
+    start = source.index("\n}", source.index("int max_dynamic_smem_bytes(")) + 2
+    variant = source[start:source.index("\n}", source.index("void launch_variant(", start)) + 2]
+    start = source.index("template <int MODE, bool DENSE, bool SPLIT, int RL, bool TWO>\nvoid launch_pair(")
+    pair = source[start:source.index("\n}", start) + 2]
+    launchers = re.sub(r"^    .*<<<.*>>>\(p\);", "", variant + "\n" + pair, flags=re.MULTILINE)
+    program = r"""
+#include <cstdio>
+#include <mutex>
+#include <vector>
+int device = 0, calls[2] = {};
+namespace c10::cuda { int current_device() { return device; } int device_count() { return 2; } }
+using cudaStream_t = int;
+struct Params { int slot_words; };
+constexpr int cudaFuncAttributeMaxDynamicSharedMemorySize = 0;
+template <auto...> void routed_fused_kernel() {}
+template <auto...> void routed_fused_fp4_kernel() {}
+int cudaFuncSetAttribute(void(*)(), int, int) { ++calls[device]; return 0; }
+#define C10_CUDA_CHECK(call) (void)(call)
+#define C10_CUDA_KERNEL_LAUNCH_CHECK()
+int launch_smem_bytes(int, int, int, bool) { return 65536; }
+int smem_bytes(int, int) { return 65536; }
+""" + launchers + r"""
+int main() {
+    for (int d : {0, 1, 0, 1}) {
+        device = d;
+        launch_variant<false,0,false,false,4,false,64,false>({8}, 1, 0);
+        launch_pair<0,false,false,4,false>({8}, 1, 0);
+    }
+    std::printf("%d %d", calls[0], calls[1]);
+}
+"""
+    binary = tmp_path / "opt-in"
+    compiler = shutil.which(os.environ.get("CXX", "c++"))
+    assert compiler, "the shared-memory opt-in test requires a C++ compiler"
+    subprocess.run([compiler, "-std=c++17", "-pthread", "-x", "c++", "-", "-o", str(binary)],
+                   input=program, text=True, check=True)
+    calls = subprocess.check_output([str(binary)], text=True)
+    assert calls == "2 2", f"expected both kernels to opt in once on each device, got {calls}"
