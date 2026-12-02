@@ -130,7 +130,7 @@ def _collect(tmp_path, symbol, mode, consumer):
 
 @pytest.mark.parametrize("consumer,expected_count", [
     ("test_serving_mla_mask_runtime_gpu.py", 2),
-    ("test_serving_mla_mask_registration.py", 15),
+    ("test_serving_mla_mask_registration.py", 19),
 ])
 @pytest.mark.parametrize("symbol", ["HiSparseMLAIndexGroup", "FlashInferMLASparseSM120Impl"])
 def test_runtime_collection_handles_partial_vllm(tmp_path, symbol, consumer, expected_count):

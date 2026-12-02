@@ -128,7 +128,7 @@ class TesseraMLASparseSM120Impl(FlashInferMLASparseSM120Impl):
                 or not kv.is_contiguous() or kv.device != q.device
                 or indices.shape != (q.shape[0],2176) or indices.dtype != torch.int32
                 or indices.device != q.device or not indices.is_contiguous()
-                or indices.data_ptr() % 16):
+                or q.data_ptr() % 16 or kv.data_ptr() % 16 or indices.data_ptr() % 16):
             return "unqualified tensor geometry, dtype, device or alignment"
         if torch.cuda.get_device_capability(q.device) != (12,1):
             return "unqualified GPU capability"
