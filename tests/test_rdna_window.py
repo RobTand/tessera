@@ -133,7 +133,7 @@ def test_window_cancellation_bounds():
     for scale in (1., 1.5):
         # Window output [2, 0] has zero dot, mass 110 and two WMMA groups.
         residual = -9 * 2.**-24 * scale
-        bound = 3 * 110 * 2.**-22 * scale
+        outside = 3 * 110 * 2.**-22 * scale
         observed = torch.tensor([[residual, 110 * scale, 0.]]).bfloat16()
         exact = _window_bounds("gfx1201", x, weight, scale)
         _check_bounds(torch.tensor([[0., 110 * scale, 0.]]).bfloat16(), exact)
@@ -142,13 +142,13 @@ def test_window_cancellation_bounds():
         bounds = _window_bounds("gfx1151", x, weight, scale)
         _check_bounds(observed, bounds)
         _check_bounds(observed[:0], bounds[:, :0])
-        # This residual exceeds the shared two-atom bound.
+        # Value halfway between the shared two-atom bound and the old three-atom bound.
         gap = torch.tensor(5 * 110 * 2.**-23 * scale).bfloat16()
         assert bounds[1, 0, 0].bfloat16() < gap
         assert bounds[0, 0, 0].bfloat16() > -gap
         assert bounds[:, 0, 1].tolist() == [110 * scale, 110 * scale]
         assert bounds[:, 0, 2].tolist() == [0., 0.]
-        for column, invalid in [(0, -2 * bound), (0, 2 * bound), (1, 111 * scale), (2, residual)]:
+        for column, invalid in [(0, -2 * outside), (0, 2 * outside), (1, 111 * scale), (2, residual)]:
             bad = observed.clone()
             bad[0, column] = invalid
             with pytest.raises(AssertionError):
@@ -158,7 +158,7 @@ def test_window_cancellation_bounds():
             fused = _swiglu_bounds(bounds, limit)
             want = torch.tensor([[residual**2 / 2, positive, 0.]]).bfloat16()
             _check_bounds(want, fused)
-            for invalid in (-want[0, 0].item(), bound**2):
+            for invalid in (-want[0, 0].item(), outside**2):
                 want[0, 0] = invalid
                 with pytest.raises(AssertionError):
                     _check_bounds(want, fused)

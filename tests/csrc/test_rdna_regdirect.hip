@@ -17,7 +17,6 @@ static constexpr PairedCollapseCase paired_width_boundary(bool gfx11) {
     return {1, 132, 16, 4, 1, gfx11 ? 20 : 32, gfx11 ? 116 : 84, 3};
 }
 
-// probe_atoms checks two FP32 epsilons per unit of absolute product mass on the actual GPU.
 #include "rdna_wmma_bounds.h"
 
 static Bounds wmma_bounds(float dot, float mass, bool negative_zero, int k, int splits) {
@@ -31,7 +30,7 @@ static Bounds wmma_bounds(float dot, float mass, bool negative_zero, int k, int 
 #include <initializer_list>
 #include <vector>
 
-// The Python device fixtures use this same host oracle for their CPU window replay.
+// The register-direct FP8 Python fixtures load this export alongside rdna_launch_checks.
 extern "C" void rdna_wmma_bounds(size_t n, int k, int splits, const float* dot, const float* mass,
                                  const uint8_t* negative_zero, float* low, float* high) {
     for (size_t i = 0; i < n; ++i) {
