@@ -1,11 +1,13 @@
 """Read an explicitly exported vocabulary through the rank-local gather."""
 import json
 import sys
+from types import SimpleNamespace
 
 import pytest
 import torch
 from safetensors.torch import load_file, save_file
 
+from serving_dispatch_support import runtime_modules
 from tessera import export_serving
 from tessera.fused import parse_fused
 from tessera.unit_artifact import read_unit_artifact
@@ -32,7 +34,7 @@ def export_vocab(path, monkeypatch, plan, **fields):
 
 
 @pytest.mark.parametrize(("grid", "q256"), [("E4M3", 960), ("BF16", 1792), ("E2M1x2", 896)])
-def test_embedding_wire_gather(tmp_path, monkeypatch, grid, q256):
+def test_embedding_wire_gather(tmp_path, monkeypatch, grid, q256, runtime_modules):
     out = export_vocab(tmp_path, monkeypatch, {KEY: {"grid": grid, "q256": q256}})
     from tessera.serving.embedding import prepare_embedding
     payload = load_file(out / "model.safetensors")
@@ -71,6 +73,43 @@ def test_embedding_wire_gather(tmp_path, monkeypatch, grid, q256):
             graph.replay()
             assert torch.equal(result.cpu(), reference[ids.flip([1]).long() + start])
 
+    from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead, VocabParallelEmbedding
+    from vllm import distributed
+
+    class Rank(torch.nn.Module, VocabParallelEmbedding):
+        def __init__(self, start, stop):
+            super().__init__()
+            self.org_vocab_size = self.num_embeddings = 96
+            self.num_embeddings_padded = 128
+            self.num_embeddings_per_partition = self.embedding_dim = 64
+            self.shard_indices = SimpleNamespace(org_vocab_start_index=start, org_vocab_end_index=stop)
+
+        def forward(self, input_):
+            start = self.shard_indices.org_vocab_start_index
+            stop = self.shard_indices.org_vocab_end_index
+            local = (start <= input_) & (input_ < stop)
+            ids = torch.where(local, input_ - start, 0)
+            return self.quant_method.embedding(self, ids).masked_fill(~local[..., None], 0)
+
+    monkeypatch.setattr(distributed, "get_tensor_model_parallel_world_size", lambda: 2)
+    dispatch = runtime_modules.from_config(config)
+    with pytest.raises(ValueError, match="input VocabParallelEmbedding"):
+        dispatch.get_quant_method(ParallelLMHead(), TARGET)
+    ids = torch.tensor([95, 63, 0, 64, 64, 1])
+    outputs = []
+    for start, stop in ((0, 64), (64, 96)):
+        rank = Rank(start, stop)
+        method = rank.quant_method = dispatch.get_quant_method(rank, TARGET)
+        method.create_weights(rank, 64, [64], 64, 128, torch.bfloat16, torch.Tensor.copy_)
+        rank.wire_bytes.weight_loader(rank.wire_bytes, payload[TARGET + ".wire_bytes"])
+        method.process_weights_after_loading(rank)
+        assert not list(rank.parameters())
+        outputs.append(rank(input_=ids))
+        for invalid in (-1, 96, 127):
+            with pytest.raises(RuntimeError, match="embedding token ID"):
+                rank(torch.tensor([invalid]))
+    assert torch.equal(sum(outputs), reference[ids])
+
 
 @pytest.mark.parametrize(("fields", "reason"), [
     ({"tie_word_embeddings": True}, "tie_word_embeddings"),
@@ -81,3 +120,10 @@ def test_refuse_embedding_before_write(tmp_path, monkeypatch, fields, reason):
     with pytest.raises(SystemExit, match=reason):
         export_vocab(tmp_path, monkeypatch, {KEY: {"grid": "E4M3", "q256": 1024}}, **fields)
     assert not (tmp_path / "out").exists()
+    if fields.get("tie_word_embeddings"):
+        control = tmp_path / "control"
+        control.mkdir()
+        out = export_vocab(control, monkeypatch, {KEY: "PASSTHROUGH"}, **fields)
+        assert torch.equal(load_file(out / "model.safetensors")[KEY],
+                           load_file(control / "source" / "model.safetensors")[KEY])
+        assert "quantization_config" not in json.loads((out / "config.json").read_text())
