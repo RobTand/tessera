@@ -642,14 +642,18 @@ The module stays outside `tessera.serving` until serving selects it; the selecti
 
 ## Standalone Ampere register-direct
 
-`tessera.sm86_regdirect.prepare` owns copies of eight fragment-stack planes:
-wire words, expert word offsets, boundary history, expert history offsets,
-packed rates, column permutation, E4M3 lookup tables and FP32 row scales.
-Preparation checks mode, R3/R4 rates, rate boundaries, offsets, permutation,
-dtype, shape, alignment and contiguity. `resident_bytes` sums the eight allocations.
-For E experts, P projections, N output rows, T = ceil(N/128) wire tiles,
-G column groups per expert and S the sum of the per-slot rates across all experts,
-the total is `4*(256*T+8)*S + 20*E + 2*E*G + 16384*E*P + 4*E*P*N` bytes.
+`tessera.sm86_regdirect.prepare` owns eight fragment-stack planes.
+They hold wire words, expert word offsets, boundary history, expert history offsets,
+packed rates, column permutations, E4M3 lookup tables and FP32 row scales.
+Preparation checks the mode, both rates, the rate boundary, offsets, permutations, dtypes, shapes, alignment and contiguity.
+Each expert can use any two fragment rates from R2 through R5 in either order.
+Each R2 slot stores 12 history lanes. R3, R4 and R5 store eight lanes per slot.
+
+Let E count experts, P projections, N output rows and G column groups per expert.
+Each slot at rate `r` contributes `r * (256 * ceil(N/128) + history_lanes(r))` words.
+Let W sum these words across all slots and experts.
+The eight allocations occupy `4*W + 20*E + 2*E*G + 16384*E*P + 4*E*P*N` bytes.
+`resident_bytes` sums their actual tensor sizes.
 
 `forward` accepts NVIDIA sm_80+ and has live validation on sm_86.
 It uses FP16 Tensor Core MMA with FP16 or E4M3 activations. Each block owns
@@ -662,6 +666,8 @@ The launch fills one wave using the SM count, kernel occupancy and actual
 route-item count. Dense RT = 4 gate/up widens the E4M3 input once into an
 FP16 scratch tensor. The epilogue still applies the FP32 activation scale.
 Other E4M3 prefill kernels widen each tile in shared memory. FP16 uses a shared tile at RT = 2 and vector loads at RT = 4.
+Preparation selects the R3/R4 kernel when all active slots use those rates.
+The four-rate kernel uses a widened table for RT = 4 FP16 down.
 At RT = 2, FP16 and down kernels prefetch one wire slot. Other kernels
 prefetch two slots. Routed down blocks widen the lookup table into FP16 shared memory.
 The other projections keep byte tables and select the finite fast path

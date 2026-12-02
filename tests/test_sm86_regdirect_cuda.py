@@ -8,12 +8,15 @@ torch = pytest.importorskip("torch")
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip
                                 or torch.cuda.get_device_capability() < (8, 0), reason="requires NVIDIA sm_80+")
 
-from tessera.fragment_wire import decode_fragment, repack_codes
+from tessera.fragment_wire import FRAGMENT_RATES, decode_fragment, history_lanes, repack_codes
 from tessera.regdirect_routed import fragment_stack, with_zero_row
 
 
+PAIRS = [(a, b) for a in FRAGMENT_RATES for b in FRAGMENT_RATES if a <= b]
+
+
 @functools.lru_cache(None)
-def case(mode, experts):
+def case(mode, experts, pair=None):
     from tessera import sm86_regdirect as rd
 
     p = 2 if mode == 0 else 1
@@ -21,9 +24,10 @@ def case(mode, experts):
     gen = torch.Generator().manual_seed(812 + mode)
     blocks, reference = [], []
     for e in range(experts):
-        steps = [(4, 3, 4, 3), (3,) * 4, (4,) * 4][e]
+        a, b = pair or (4, 3)
+        steps = [(a, b) * 2, (b,) * 4, (a,) * 4][e]
         rates = tuple(r for r in steps for _ in range(32))
-        body = torch.randint(16, (p, rows, k), generator=gen) % (1 << torch.tensor(rates))
+        body = torch.randint(1 << max(steps), (p, rows, k), generator=gen) % (1 << torch.tensor(rates))
         start = torch.randint(16384, (p, k), generator=gen)
         tab = torch.randint(-2, 3, (p, 16384), generator=gen).to(torch.float8_e4m3fn).view(torch.uint8)
         scale = torch.randint(1, 5, (p, rows), generator=gen).float() / 8
@@ -47,10 +51,27 @@ def test_packed_widening_on_device():
 
 
 @pytest.mark.parametrize("mode", [0, 2])
-def test_dump(mode):
+@pytest.mark.parametrize("pair", PAIRS)
+def test_dump(mode, pair):
     from tessera import sm86_regdirect as rd
-    weight, expected, _ = case(mode, 3)
+    weight, expected, _ = case(mode, 3, pair)
     assert torch.equal(rd.dump(weight).cpu(), expected)
+
+
+@pytest.mark.parametrize("mode", [0, 2])
+@pytest.mark.parametrize("pair", [(a, b) for a, b in PAIRS if a < b])
+def test_descending_segments(mode, pair):
+    from tessera import sm86_regdirect as rd
+
+    _, expected, planes = case(mode, 1, pair)
+    a, b = pair
+    half = planes["ks"] // 2
+    tiles = (expected.size(-2) + rd.TILE - 1) // rd.TILE
+    changed = dict(planes, rate=torch.full_like(planes["rate"], b | a << 4 | half << 8),
+                   wire=planes["wire"].view(tiles, -1).roll(-half * a * 256, 1).flatten(),
+                   hist=planes["hist"].roll(-half * a * history_lanes(a)),
+                   kperm=planes["kperm"].roll(-half * rd.GROUPS[mode], 1))
+    assert torch.equal(rd.dump(rd.prepare(**changed, device="cuda")).cpu(), expected)
 
 
 @pytest.mark.parametrize("a_mode", ["fp16", "e4m3"])
@@ -67,14 +88,15 @@ def test_identity_reaches_every_k_column(a_mode):
     assert torch.equal(out.cpu(), (ref[0, 0].view(torch.float8_e4m3fn).float().T * planes["wscale"][0, 0]).bfloat16())
 
 
-@pytest.mark.parametrize("m", [1, 4, 8, 16, 64, 128])
+@pytest.mark.parametrize("m,pair", [(m, None) for m in (1, 4, 8, 16, 64, 128)] +
+                         [(4, pair) for pair in PAIRS] + [(16, (2, 5)), (64, (2, 5))])
 @pytest.mark.parametrize("experts", [1, 3])
 @pytest.mark.parametrize("mode,mul", [(0, False), (2, False), (2, True)])
 @pytest.mark.parametrize("a_mode", ["fp16", "e4m3", "two-term"])
-def test_integer_products_against_fp64(m, experts, mode, mul, a_mode):
+def test_integer_products_against_fp64(m, pair, experts, mode, mul, a_mode):
     from tessera import sm86_regdirect as rd
 
-    weight, decoded, planes = case(mode, experts)
+    weight, decoded, planes = case(mode, experts, pair)
     _, p, rows, k = decoded.shape
     top_k = min(2, experts)
     ids = (torch.arange(m * top_k).reshape(m, top_k) * 2 + 1) % experts
@@ -98,13 +120,12 @@ def test_integer_products_against_fp64(m, experts, mode, mul, a_mode):
         args.update(x_lo=with_zero_row(low.to(torch.float8_e4m3fn).view(torch.uint8).cuda()),
                     a_scale_lo=scale_lo.cuda())
     expected = torch.empty(len(order), rows, dtype=torch.bfloat16)
-    residual = rd.residual_positions(index, len(order)) if a_mode == "two-term" else ()
     for pos, flat in enumerate(order.tolist()):
         e = int(ids.flatten()[flat])
         arow = flat // top_k if mode == 0 else pos
         dots = decoded[e].view(torch.float8_e4m3fn).double() @ x[arow].double()
         values = dots.float() * (1 if scale is None else scale[arow])
-        if pos in residual:
+        if a_mode == "two-term" and m <= 4:
             low_dots = decoded[e].view(torch.float8_e4m3fn).double() @ low[arow].double()
             values += low_dots.float() * scale_lo[arow]
         values *= planes["wscale"][e]
@@ -116,7 +137,7 @@ def test_integer_products_against_fp64(m, experts, mode, mul, a_mode):
             expected[flat] = values[0] * (route_weights[pos] if mul else 1)
     for splits in (*range(1, weight.ks + 1), None):
         out = rd.forward(weight, xbuf, splits=splits, **args)
-        assert torch.equal(out.cpu(), expected)
+        assert torch.equal(out.cpu().view(torch.int16), expected.view(torch.int16))
 
 
 def test_launch_refusals():
@@ -124,7 +145,7 @@ def test_launch_refusals():
     weight, ref, planes = case(2, 1)
     x = torch.zeros(2, ref.size(-1), device="cuda", dtype=torch.float16)
     assert rd.forward(weight, x, a_mode="fp16").shape == (1, ref.size(-2))
-    for rate in (0, 2, 5, 9):
+    for rate in (0, 1, 6, 9):
         bad = dict(planes, rate=torch.tensor([3 | rate << 4 | 1 << 8], dtype=torch.int32, device="cuda"))
         with pytest.raises(ValueError, match="rate"):
             rd.prepare(**bad, device="cuda")
@@ -219,7 +240,7 @@ def test_residual_in_short_tail_of_same_expert(mode, splits):
     assert torch.equal(result, reference)
 
 
-def all_code_down(nan_codes):
+def all_code_down(nan_codes, pair=(4, 3)):
     from tessera import sm86_regdirect as rd
 
     rows, k = 131, 128
@@ -227,9 +248,9 @@ def all_code_down(nan_codes):
     if not nan_codes:
         codes[[127, 255]] -= 1
     table = codes.repeat(64).reshape(1, -1)
-    rates = tuple(r for r in (4, 3, 4, 3) for _ in range(32))
+    rates = tuple(r for r in pair * 2 for _ in range(32))
     gen = torch.Generator().manual_seed(814)
-    body = torch.randint(16, (1, rows, k), generator=gen) % (1 << torch.tensor(rates))
+    body = torch.randint(1 << max(pair), (1, rows, k), generator=gen) % (1 << torch.tensor(rates))
     start = torch.randint(16384, (1, k), generator=gen)
     wire = repack_codes(body, rates, projection_group="down", start_state=start)
     raw = decode_fragment(wire, table).reshape(rows, k)
@@ -243,10 +264,11 @@ def all_code_down(nan_codes):
 
 @pytest.mark.parametrize("nan_codes", [False, True])
 @pytest.mark.parametrize("routed", [False, True])
-def test_all_e4m3_weights_through_mma(nan_codes, routed):
+@pytest.mark.parametrize("pair", [(2, 5), (3, 4)])
+def test_all_e4m3_weights_through_mma(nan_codes, routed, pair):
     from tessera import sm86_regdirect as rd
 
-    weight, decoded, scale = all_code_down(nan_codes)
+    weight, decoded, scale = all_code_down(nan_codes, pair)
     k = decoded.size(-1)
     routing = rd.routes(torch.zeros(k, 1, dtype=torch.int32), 1, device="cuda") if routed else None
     x = torch.eye(k, dtype=torch.float16)
@@ -257,13 +279,14 @@ def test_all_e4m3_weights_through_mma(nan_codes, routed):
 
 @pytest.mark.parametrize("all_codes", [False, True])
 @pytest.mark.parametrize("weighted", [False, True])
-def test_full_down_tails(monkeypatch, all_codes, weighted):
+@pytest.mark.parametrize("pair", [(3, 4), (2, 5)])
+def test_full_down_tails(monkeypatch, all_codes, weighted, pair):
     from tessera import sm86_regdirect as rd
 
     if all_codes:
-        weight, decoded, scale = all_code_down(True)
+        weight, decoded, scale = all_code_down(True, pair)
     else:
-        weight, ref, planes = case(2, 1)
+        weight, ref, planes = case(2, 1, pair)
         decoded, scale = ref[0, 0].view(torch.float8_e4m3fn), planes["wscale"][0, 0]
     x = torch.eye(decoded.size(-1), dtype=torch.float16)[:100]
     rw = (torch.arange(100) % 7 + 1).float() / 8 if weighted else None
