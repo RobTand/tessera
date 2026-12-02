@@ -190,25 +190,24 @@ __global__ void projection(const uint8_t *q, const uint8_t *sf, const float *a,
         int r = g + 8*h, route = first + r%routes, term = r/routes;
         act[h] = route < m && term < T ? (int64_t(term)*experts + e)*m + route : -1;
     }
-    const int64_t scale_row = sub == 0 ? act[0] : sub == 1 ? act[1] : -1;
+    const int64_t base = int64_t(e)*m + first;
+    const int64_t low = act[0] >= 0 ? act[0] : base;
+    const int64_t high = act[1] >= 0 ? act[1] : low;
+    const int64_t scale_row = sub == 0 ? low : high;
     const int64_t weight = int64_t(e)*n + min(col+g, n-1);
     float d[4] = {};
     const uint16_t zero = 0;
     for (int i = 0; i < k; i += 64) {
         uint32_t av[4] = {}, bv[2] = {};
-        #pragma unroll
-        for (int h = 0; h < 2; ++h) {
-            if (act[h] >= 0) {
-                const uint8_t *p = q + act[h]*(k/2) + i/2 + 4*sub;
-                av[h] = word(p);
-                av[h+2] = word(p+16);
-            }
-        }
+        const uint8_t *lo = q + low*(k/2) + i/2 + 4*sub;
+        const uint8_t *hi = q + high*(k/2) + i/2 + 4*sub;
+        av[0] = word(lo); av[2] = word(lo+16);
+        av[1] = word(hi); av[3] = word(hi+16);
         const uint8_t *p = wq + weight*(k/2) + i/2 + 4*sub;
         bv[0] = word(p);
         bv[1] = word(p+16);
         uint32_t sa = 0, sb = 0;
-        if (scale_row >= 0) sa = word(sf + scale_row*(k/16) + i/16);
+        if (sub < 2) sa = word(sf + scale_row*(k/16) + i/16);
         if (sub == 0) sb = word(ws + weight*(k/16) + i/16);
         asm volatile(
             "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 "
