@@ -1,0 +1,54 @@
+"""Exercise the measured activation ABI at native kernel dispatch boundaries."""
+import hashlib
+from functools import cache
+
+import pytest
+
+torch = pytest.importorskip("torch", reason="the device quantizers require torch")
+
+
+@cache
+def _width64(contract):
+    from experiments import attest_activation_quantizer as generator
+
+    return generator.row_term_vectors(contract)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip is not None, reason="requires an NVIDIA CUDA device")
+@pytest.mark.parametrize("contract,source,digest", [
+    ("e2m1_group16_ue4m3_dynamic_t2", "multi_term_nvfp4.cu",
+     "0d9fcbb3ba1bf0acf8692a458ef0df9ad3ebe44b742cd7052402ceb6523c7f62"),
+    ("e4m3_per_row_unfloored_t2", "two_term_fp8_quant.cu",
+     "bba0afed7a28bdd7178aa5704b4d125de466351ee1ad6197ff603d1018caec67"),
+])
+def test_gb10_reproduces_packaged_row_terms(contract, source, digest):
+    from tessera.serving.contract import contract_path, load_serving_contract
+
+    if torch.cuda.get_device_capability() != (12, 1):
+        pytest.skip("requires the SM121 packaged row-term receipt")
+    assert hashlib.sha256(contract_path().parent.joinpath("csrc", source).read_bytes()).hexdigest() == digest
+    entries = load_serving_contract()["activation_quantizers"]["platforms"]["sm_121"]
+    [published] = [e["contracts"][contract]["vectors"] for e in entries if contract in e["contracts"]]
+    for live, expected in zip(_width64(contract), published, strict=True):
+        assert live.keys() == expected.keys()
+        for field in expected.keys() - {"kernel_build"}:
+            assert live[field] == expected[field], (contract, expected["id"], field)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip is not None, reason="requires an NVIDIA CUDA device")
+@pytest.mark.parametrize("contract", ["e2m1_group16_ue4m3_dynamic_t2", "e4m3_per_row_unfloored_t2"])
+@pytest.mark.parametrize("width", [64, 1024, 1792, 2048, 4096])
+def test_native_row_terms_batch_invariance(contract, width):
+    from experiments import attest_activation_quantizer as generator
+
+    if contract.startswith("e2m1") and torch.cuda.get_device_capability() not in ((12, 0), (12, 1)):
+        pytest.skip("NVFP4 requires SM120 or SM121")
+    vectors = _width64(contract) if width == 64 else generator.row_term_vectors(contract, width)
+    singles = {v["id"]: v["terms"] for v in vectors if v["shape"] == [1, width]}
+    narrow = {v["id"]: v["terms"] for v in _width64(contract) if v["shape"][0] == 1}
+    assert singles.keys() == narrow.keys()
+    for row, terms in singles.items():
+        for actual, ref in zip(terms, narrow[row], strict=True):
+            assert actual["row_scale_f32_bits"] == ref["row_scale_f32_bits"], row
+            for field in ref.keys() - {"row_scale_f32_bits"}:
+                assert actual[field] == ref[field].ljust(len(ref[field]) * (width // 64), "0"), (row, field)

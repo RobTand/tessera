@@ -13,6 +13,7 @@ from .structure import STRUCTURES, STRUCTURE_ROUTED_MOE
 METADATA_API_VERSION = "tessera.producer-metadata.v1"
 
 __all__ = [
+    "ACTIVATION_OPERATORS", "SUPPORTED_QUANT_METHODS",
     "fused_module", "role_name", "glm_fused_groups",
     "METADATA_API_VERSION", "parse_smoke_record", "smoke_status_is_derived",
     "derive_smoke_status", "derive_smoke_attribution", "decide_lane_requirements",
@@ -527,7 +528,35 @@ NVFP4_ACTIVATION_CONTRACT = "e2m1_group16_ue4m3_static"
 
 FP8_ACTIVATION_CONTRACT = "fp8_per_token_dynamic"
 
+# BF16 passes the input through unchanged. ACTIVATION_OPERATORS lists only quantizers.
 BF16_ACTIVATION_CONTRACT = "bf16_unquantized"
+
+NVFP4_T2 = "e2m1_group16_ue4m3_dynamic_t2"
+FP8_T2 = "e4m3_per_row_unfloored_t2"
+SUPPORTED_QUANT_METHODS = ("tessera", "tessera_activation_v1")
+
+
+def _activation_operator(grid, row_scale, scope, terms, required_quant_method, static=False):
+    grouped = grid == "E2M1"
+    return dict(grid=grid, group_size=16 if grouped else None,
+                block_scale_dtype="UE4M3" if grouped else None,
+                row_scale=row_scale, scale_scope=scope,
+                residual_dtype="float32" if terms == 2 else None,
+                num_terms=terms, term_policy="all_active_rows",
+                requires_input_global_scale=static,
+                required_quant_method=required_quant_method)
+
+
+ACTIVATION_OPERATORS = {
+    NVFP4_ACTIVATION_CONTRACT: _activation_operator(
+        "E2M1", "fp32_static_per_module", "static_per_module", 1, "tessera", static=True),
+    FP8_ACTIVATION_CONTRACT: _activation_operator(
+        "E4M3FN", "fp32_floored_dequant_multiplier", "per_row_rank_local_k", 1, "tessera"),
+    NVFP4_T2: _activation_operator(
+        "E2M1", "fp32_quant_multiplier", "per_term_per_row_full_logical_k", 2, "tessera_activation_v1"),
+    FP8_T2: _activation_operator(
+        "E4M3FN", "fp32_unfloored_dequant_multiplier", "per_term_per_row_full_logical_k", 2, "tessera_activation_v1"),
+}
 
 TESSERA_NVFP4 = "TESSERA_NVFP4"
 
@@ -544,6 +573,7 @@ ROUTES: dict[str, dict] = {
         "tile": "native E2M1x2 window words, LUT16 group-16 scales and per-role global",
         "columns_multiple": 64,
         "activation_contract": NVFP4_ACTIVATION_CONTRACT,
+        "activation_contracts": (NVFP4_ACTIVATION_CONTRACT, NVFP4_T2),
     },
     TESSERA_FP8: {
         "grids": ("E4M3",), "plane": "CHANNEL",
@@ -553,6 +583,7 @@ ROUTES: dict[str, dict] = {
         "tile": "fp8 per-channel (E4M3 bytes, one fp32 scale per row)",
         "columns_multiple": 16,
         "activation_contract": FP8_ACTIVATION_CONTRACT,
+        "activation_contracts": (FP8_ACTIVATION_CONTRACT, FP8_T2),
     },
     TESSERA_BF16: {
         "grids": ("BF16",), "plane": "CHANNEL",
@@ -574,6 +605,7 @@ ROUTES: dict[str, dict] = {
         # this route serves.
         "columns_multiple": 1,
         "activation_contract": BF16_ACTIVATION_CONTRACT,
+        "activation_contracts": (BF16_ACTIVATION_CONTRACT,),
     },
 }
 

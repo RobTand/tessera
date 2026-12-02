@@ -18049,6 +18049,10 @@
     "state": "CLOSED",
     "title": "core: encoder calls E4M3+RELEASE undefined while both readers accept it"
    },
+   "1805": {
+    "state": "OPEN",
+    "title": "[P1] Publish allowable_rungs on TESSERA_E2M1_K2 in runtime_contract.json to unblock PrismaQuant PACT W4A4"
+   },
    "181": {
     "state": "CLOSED",
     "title": "serving: host paths ship inside the packaged contract"

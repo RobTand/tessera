@@ -15,6 +15,15 @@ from tessera.fp8 import E4M3FN_NAN_BYTES, e4m3fn_decode
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def _static_vectors():
+    contract = json.loads((ROOT / "src/tessera/serving/runtime_contract.json").read_text())
+    records = contract["activation_quantizers"]["platforms"]["sm_121"]
+    operator = "e2m1_group16_ue4m3_static"
+    vectors = [v for r in records if operator in r["contracts"] for v in r["contracts"][operator]["vectors"]]
+    assert vectors, "the host and RDNA checks need a measured static NVFP4 table"
+    return vectors
+
+
 def test_host_primitives_match_codebooks_and_published_groups(tmp_path):
     driver = ROOT / "tests/csrc/test_rdna_primitives.hip"
     quant = ROOT / "src/tessera/serving/csrc/rdna_quant.cuh"
@@ -28,10 +37,7 @@ def test_host_primitives_match_codebooks_and_published_groups(tmp_path):
     assert set(deps.read_text().replace("\\\n", "").split()[1:]) == {
         str(driver), str(quant), str(wmma)}
 
-    contract = json.loads((ROOT / "src/tessera/serving/runtime_contract.json").read_text())
-    records = contract["activation_quantizers"]["platforms"]["sm_121"]
-    vectors = [v for record in records
-               for v in record["contracts"]["e2m1_group16_ue4m3_static"]["vectors"]]
+    vectors = _static_vectors()
     inputs = "\n".join(" ".join([v["global_scale"], *v["input"]]) for v in vectors)
     run = subprocess.run([str(executable), "--dump"], input=inputs, capture_output=True, text=True)
     assert run.returncode == 0, run.stderr
@@ -120,9 +126,7 @@ def test_python_quantizers_on_rdna_device():
 
     table = e2m1_table("cpu")
     assert table.tolist() == list(E2M1_VALUES)
-    contract = json.loads((ROOT / "src/tessera/serving/runtime_contract.json").read_text())
-    records = contract["activation_quantizers"]["platforms"]["sm_121"]
-    vectors = [v for r in records for v in r["contracts"]["e2m1_group16_ue4m3_static"]["vectors"]]
+    vectors = _static_vectors()
     with torch.cuda.stream(torch.cuda.Stream()):
         for dtype in (torch.bfloat16, torch.float16):
             for m, k in ((0, 32), (3, 0)):

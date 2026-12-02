@@ -1304,6 +1304,7 @@ filegroup(
         "//:docs/measurements/2026-10-01-t8-dense-census.md",
         "//:docs/measurements/2026-10-04-e4m3-decode-once-prefill.md",
         "//:docs/measurements/2026-11-15-cell-requalification-v68.md",
+        "//:docs/measurements/2026-12-02-e2m1-window-run-tables.md",
         "//:docs/measurements/census/lfm25-8b-a1b-served-r4.json",
         "//:docs/measurements/construction/2026-10-07/glm53-flash-4layer-selected-t8.json",
         "//:docs/measurements/construction/lfm25-8b-a1b-eugr-0281rc1.json",
@@ -1434,6 +1435,7 @@ ts_py_library(
     deps = [
         ":__init__",
         ":alphabet",
+        ":metadata",
     ],
 )
 
