@@ -6,7 +6,7 @@ from fnmatch import fnmatch
 FALLBACK = [
     'MODULE.bazel', 'MODULE.bazel.lock', '.bazelrc', '.bazelversion', '.bazelignore', 'BUILD.bazel',
     'tools/bazel/*', '.github/workflows/gate.yml', 'tools/ci/bazel_gate.py', 'tools/ci/remote_gate.py',
-    'tools/ci/full_shard_plan.py',
+    'tools/ci/full_shard_plan.py', 'tests/conftest.py',
 ]
 
 # bazel-diff can select the rules whose declared test inputs changed.

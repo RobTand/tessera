@@ -617,6 +617,23 @@ def pending_checks(workspace, base=None):
             print(log.getvalue(), end='', flush=True)
 
 
+def run_impacted(workspace, selected, build, metadata, log_name):
+    inputs, statuses, warnings, bazel_exit = [], {}, [], 0
+    if selected:
+        targets = sorted([*selected, *build])
+        options = {'build_targets': build} if build else {}
+        statuses, warnings = workspace.test(targets, CONFIGS['amd64'], metadata, log_name, **options)
+        bazel_exit = getattr(workspace, 'last_test_exit', 0)
+        if bazel_exit:
+            detail = ' with impacted build targets: ' + ' '.join(build) if build else ''
+            inputs.append('bazel test exited nonzero' + detail)
+    elif build and not workspace.build(build, CONFIGS['amd64'], metadata, log_name):
+        inputs.append('bazel build of impacted targets failed: ' + ' '.join(build))
+    verdict, failed = verdict_of(selected, statuses)
+    return {'verdict': 'fail' if inputs else verdict, 'failed': failed, 'bazel_exit': bazel_exit,
+            'inputs': inputs, 'budget_warnings': warnings}
+
+
 def gate_pr(workspace, base, head, metadata):
     started = time.monotonic()
     for sha in [base, head]:
@@ -624,38 +641,35 @@ def gate_pr(workspace, base, head, metadata):
     workspace.checkout(head)
     workspace.ensure_history(head)
     changed, deleted = workspace.changes(base, head)
-    used = workspace.used_sources()
     forced = fallback_files(changed | deleted)
+    used = set() if forced else workspace.used_sources()
     reads = {path for path in changed | deleted if path in used or path in deleted}
     impacted = set() if forced or not reads else workspace.bazel_diff(base, head)
     workspace.checkout(head)
     tests = workspace.tests('amd64')
     decision = gate_decision(changed, deleted, impacted, used, tests)
-    selected_seconds = time.monotonic() - started
-    if decision['selection'] == 'fallback':
-        with pending_checks(workspace, base) as checks:
-            plan = full_populations(workspace, ['amd64'])
-        return {**decision, **checks, **plan,
-                'changed': sorted(changed | deleted), 'durations': {'selection': selected_seconds}}
+    durations = {'selection': round(time.monotonic() - started, 1)}
     selected, build = decision['selected'], decision['build']
-    statuses, warnings, problems = {}, [], []
     with pending_checks(workspace, base) as checks:
-        if selected:
-            options = {'build_targets': build} if build else {}
-            targets = sorted(set(selected).union(build)) if build else selected
-            statuses, warnings = workspace.test(targets, CONFIGS['amd64'], metadata, 'pr', **options)
-            if getattr(workspace, 'last_test_exit', 0):
-                detail = ' with impacted build targets: ' + ' '.join(build) if build else ''
-                problems.append('bazel test exited nonzero' + detail)
-        elif build and not workspace.build(build, CONFIGS['amd64'], metadata, 'pr'):
-            problems.append('bazel build of impacted targets failed: ' + ' '.join(build))
-        tested_seconds = time.monotonic() - started
-    verdict, failed = verdict_of(selected, statuses)
-    checks['inputs'].extend(problems)
-    return {**decision, **checks, 'verdict': verdict, 'failed': failed, 'budget_warnings': warnings,
-            'changed': sorted(changed | deleted),
-            'durations': {'selection': round(selected_seconds, 1), 'tests': round(tested_seconds - selected_seconds, 1),
-                          'total': round(time.monotonic() - started, 1)}}
+        if decision['selection'] == 'fallback':
+            result = full_populations(workspace, ['amd64'])
+        else:
+            plan = None
+            if len(selected) > 1:
+                try:
+                    plan = full_shard_plan.selected_plan(
+                        base, head, tests, selected, build, full_shard_plan.target_durations(workspace.root))
+                except (OSError, ValueError, KeyError, TypeError) as error:
+                    raise GateError(f'invalid impacted shard plan: {error}') from error
+            if plan:
+                result = {'selected_plan': plan}
+            else:
+                test_started = time.monotonic()
+                result = run_impacted(workspace, selected, build, metadata, 'pr')
+                durations['tests'] = round(time.monotonic() - test_started, 1)
+    checks['inputs'].extend(result.get('inputs', []))
+    durations['total'] = round(time.monotonic() - started, 1)
+    return {**decision, **result, **checks, 'changed': sorted(changed | deleted), 'durations': durations}
 
 
 def gate_main(workspace, base, head, metadata):
@@ -715,6 +729,8 @@ def gate_full_shard(workspace, head, metadata, architecture, index):
 def passed(result):
     if result.get('error') or result.get('inputs'):
         return False
+    if result.get('selected_plan'):
+        return not (result.get('graph_impact') or {}).get('exit')
     if result.get('full_populations'):
         return True  # A plan is not a test verdict; remote_gate requires every shard.
     if result.get('full_shard'):
@@ -739,14 +755,29 @@ def main(argv=None, workspace=None):
     parser.add_argument('--base', required=True)
     parser.add_argument('--head', required=True)
     parser.add_argument('--branch', default='')
-    parser.add_argument('--plan-full', action='store_true', help='return full plans for separate Run requests')
-    parser.add_argument('--full-shard', help='architecture:index of a runtime-planned full shard')
+    operation = parser.add_mutually_exclusive_group()
+    operation.add_argument('--selected-shard', nargs=3, metavar=('INDEX', 'DIGEST', 'ASSIGNMENT'))
+    operation.add_argument('--plan-full', action='store_true', help='return full plans for separate Run requests')
+    operation.add_argument('--full-shard', help='architecture:index of a runtime-planned full shard')
     args = parser.parse_args(argv)
     output = ROOT / 'gate-artifacts'
     metadata = {'COMMIT_SHA': args.head, 'BRANCH_NAME': args.branch}
     result = {'schema': SCHEMA, 'mode': args.mode, 'base': args.base, 'head': args.head}
     try:
-        if args.full_shard:
+        if args.selected_shard:
+            if args.mode != 'pr':
+                raise GateError('selected shards require PR mode')
+            try:
+                part, coordinate = full_shard_plan.selected_assignment(args.base, args.head, *args.selected_shard)
+            except ValueError as error:
+                raise GateError(str(error)) from error
+            workspace = workspace or Workspace()
+            workspace.ensure_commit(args.head)
+            workspace.checkout(args.head)
+            workspace.ensure_history(args.head)
+            tested = run_impacted(workspace, part['selected'], part['build'], metadata, f"pr-{coordinate['index']}")
+            result.update(part, **tested, selected_shard=coordinate)
+        elif args.full_shard:
             try:
                 architecture, number = args.full_shard.split(':')
                 index = int(number)

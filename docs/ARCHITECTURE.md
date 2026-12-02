@@ -10138,6 +10138,9 @@ Default-on promotion requires a separate decision after served evidence.
 The wheel ships the runtime contract and the native sources under
 `tessera/serving/csrc/`. The package-data table in `pyproject.toml` names
 `runtime_contract.json`, `csrc/*.cu` and `csrc/*.cuh`.
+Bazel gives packaging checks that full inventory. Each native loader gets its
+named sources and their local headers. The contract validator gets the JSON
+and the sources it checks in the extension and stock override tables.
 
 The plugin and producer read the same `runtime_contract.json` through
 `contract.contract_path()`. The window GEMV loader resolves its published
@@ -10398,10 +10401,10 @@ verdict; assertions and hard TIMEOUTs fail without a rerun.
 After checkout, three Python checks run alongside Bazel. They check generated
 BUILD files, the lock export and population parity. The gate prints their output
 in command order. The PR gate also checks graph impact against a Git archive of
-the base. When a PR selects tests and build targets, one Bazel command builds all
-selected targets and runs the eligible tests. Explicitly named manual tests only
-build. The gate requires passing test summaries and a zero Bazel exit code.
-On failure, `inputs` lists the requested build targets. A build-only selection
+the base. The initial PR runner and each selected shard use one Bazel command
+for their assigned tests and build targets. Bazel builds explicitly named manual
+tests and excludes them from execution. Each selected test must report a pass.
+On a nonzero Bazel exit, `inputs` lists the requested build targets. A build-only selection
 uses `bazel build`.
 
 The controller polls immediately. Pending responses on polls 1 through 5 start
@@ -10426,12 +10429,18 @@ initial plan.
 PR runs use 45 minutes and post-merge runs use 55 minutes.
 Since 2026-11-16 the post-merge record runs every 6 hours when master moved, and on manual dispatch,
 over a 7-hour window of merges; a red window is bisected per merge with `--failed`.
-Only gate fallback permits six concurrent shard runs per controller,
-each with `--jobs=16`. Other controllers submit one run at a time.
+A change to `tests/conftest.py` takes the full amd64 fallback because every CPU test reads it.
+Impacted PRs use the initial runner until the selected tests exceed one full shard's count or estimated duration.
+Larger selections use up to six duration-balanced shards with the PR cache settings.
+The plan binds the base, head and ordered assignments to one digest. Each impacted test and build label belongs to exactly one shard.
+The controller checks that coverage before it merges the verdicts.
+If a selected runner fails before reporting its assignment, the controller reports its error with the requested shard index.
+Each runner uses `--jobs=16`. Post-merge shards run in order.
 Mergify uses `mode: serial` and checks up to two drafts (`max_parallel_checks: 2`).
-Each default draft has up to four PRs (`batch_size: 4`) and includes earlier batches; PRs touching `tools/ci/gate_quarantine.json` use a preceding `quarantine` queue rule with `batch_size: 1` so quarantine-only policy checks stay isolated from code PRs.
+Each draft includes earlier batches. A default batch has up to four PRs (`batch_size: 4`).
+PRs that change `tools/ci/gate_quarantine.json` match the preceding `quarantine` queue rule and form one-PR batches (`batch_size: 1`).
 Mergify retries failed checks once (`max_checks_retries: 1`). Each check has a 30-minute timeout.
-Two fallback gates can run twelve shards. Excess demand queues on executors.
+Two parallel batch checks can run up to twelve shards. Excess demand queues on executors.
 Six shards (Rob, 2026-11-06) aim for at most 25 minutes per shard inside the 30-minute queue timeout. If six shards exceed 45 minutes, report completed/total targets, wall time and
 scheduling-wait share per shard; do not raise the timeout or rerun. Agent/development admission stays
 operationally limited to one run per repo. No shared GitHub job group is added.

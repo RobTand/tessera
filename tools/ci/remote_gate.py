@@ -33,7 +33,7 @@ GIT_SHA = r'[0-9a-f]{40}'
 DIAGNOSTICS = ('bazel-remote-grpc.log', 'execution_log.binpb.zst')
 DONE = 'COMPLETE_INVOCATION_STATUS'
 LOST = 'DISCONNECTED_INVOCATION_STATUS'
-GATE_FALLBACK_CONCURRENCY = full_shard_plan.COUNT
+GATE_SHARD_CONCURRENCY = full_shard_plan.COUNT
 
 
 class RemoteError(RuntimeError):
@@ -215,20 +215,26 @@ def prepare_full_history(expected_commit, root=None):
     finally:
         print('full history: ' + json.dumps(facts, sort_keys=True), flush=True)
 
-def run_request(args, full_shard=None):
+def run_request(args, full_shard=None, selected_shard=None):
     if not args.base or not args.head:
         raise RemoteError('empty base or head: the queue-aware refs were unavailable')
     command = ['tools/ci/bazel_gate.py', args.mode, '--base', args.base,
                '--head', args.head, '--branch', args.branch]
-    if full_shard is None:
-        command.append('--plan-full')
-    else:
+    if selected_shard is not None:
+        index, plan = selected_shard
+        if (args.mode != 'pr' or full_shard is not None or type(index) is not int
+                or index not in range(len(plan['shards']))):
+            raise RemoteError('invalid selected-shard coordinates')
+        command.extend(['--selected-shard', *full_shard_plan.selected_arguments(plan, index)])
+    elif full_shard is not None:
         arch, index = full_shard
         try:
             full_shard_plan.require_coordinates(arch, index)
         except ValueError as error:
             raise RemoteError(str(error)) from error
         command.extend(['--full-shard', f'{arch}:{index}'])
+    else:
+        command.append('--plan-full')
     return {
         'repo': args.repo,
         'branch': args.branch,
@@ -310,7 +316,7 @@ def parse_result(raw, head):
     if result.get('mode') not in ('pr', 'main'):
         raise RemoteError(f'{RESULT} has the wrong mode')
     if (result.get('error') is None and result.get('mode') == 'pr'
-            and 'full_populations' not in result and result.get('verdict') not in (
+            and 'full_populations' not in result and 'selected_plan' not in result and result.get('verdict') not in (
             'pass', 'fail', 'skipped')):
         raise RemoteError(f'{RESULT} has no verdict')
     if (result.get('error') is None and result['mode'] == 'main'
@@ -318,6 +324,73 @@ def parse_result(raw, head):
             and set(result.get('architectures', {})) != {'amd64', 'arm64'}):
         raise RemoteError(f'{RESULT} has no complete post-merge verdict')
     return result
+
+
+def selected_parts(plan):
+    """Verify the plan before submission and again when merging independent receipts."""
+    try:
+        manifest = plan['selected_plan']
+        parts = manifest['shards']
+        impact = plan['graph_impact']
+        if (plan['schema'] != SCHEMA or plan['mode'] != 'pr' or plan['selection'] != 'impacted'
+                or plan['error'] is not None or 'full_populations' in plan
+                or not isinstance(plan['inputs'], list)
+                or (impact is not None and (not isinstance(impact, dict) or type(impact.get('exit')) is not int))
+                or not isinstance(parts, list) or not 2 <= len(parts) <= full_shard_plan.COUNT
+                or any(not isinstance(part, dict) or set(part) != {'selected', 'build'} for part in parts)
+                or manifest['digest'] != full_shard_plan.selected_digest(plan['base'], plan['head'], parts)):
+            raise ValueError
+        for field in ('selected', 'build'):
+            labels = [label for part in parts for label in part[field]]
+            if (any(not isinstance(part[field], list) for part in parts)
+                    or any(not isinstance(label, str) or not label or any(c.isspace() for c in label)
+                           for label in labels)
+                    or sorted(labels) != plan[field] or len(labels) != len(set(labels))):
+                raise ValueError
+        if set(plan['selected']).intersection(plan['build']) or any(not part['selected'] for part in parts):
+            raise ValueError
+    except (KeyError, TypeError, ValueError) as error:
+        raise RemoteError('invalid impacted shard plan or target union') from error
+    return parts
+
+
+def merge_selected_shards(plan, parts):
+    assignments = selected_parts(plan)
+    count = len(assignments)
+    if len(parts) != count:
+        raise RemoteError('impacted run is missing shard records')
+    seen, failed, warnings, inputs = set(), [], [], list(plan['inputs'])
+    for row in parts:
+        try:
+            shard = row['selected_shard']
+            index = shard['index']
+            if (type(index) is not int or index not in range(count) or index in seen
+                    or type(shard['count']) is not int or shard['count'] != count
+                    or shard['digest'] != plan['selected_plan']['digest'] or row['error'] is not None
+                    or any(row[key] != plan[key] for key in ('schema', 'head', 'mode', 'base'))
+                    or any(row[key] != assignments[index][key] for key in ('selected', 'build'))):
+                raise ValueError
+            seen.add(index)
+            if (type(row['bazel_exit']) is not int or not isinstance(row['failed'], list)
+                    or not set(row['failed']) <= set(row['selected'])
+                    or len(row['failed']) != len(set(row['failed']))
+                    or not isinstance(row['inputs'], list) or not all(isinstance(s, str) for s in row['inputs'])
+                    or not isinstance(row['budget_warnings'], list)):
+                raise ValueError
+            bad = row['bazel_exit'] or row['failed'] or row['inputs']
+            if row['verdict'] != ('fail' if bad else 'pass'):
+                raise ValueError
+        except (KeyError, TypeError, ValueError) as error:
+            raise RemoteError('invalid impacted shard assignment or test/build verdict') from error
+        failed.extend(row['failed'])
+        warnings.extend(row['budget_warnings'])
+        inputs.extend(row['inputs'])
+        if row['bazel_exit']:
+            inputs.append(f"bazel impacted shard {index} exited {row['bazel_exit']}")
+    verdict = 'fail' if failed or inputs or (plan['graph_impact'] or {}).get('exit') else 'pass'
+    merged = dict(plan, failed=sorted(failed), inputs=inputs, budget_warnings=warnings, verdict=verdict)
+    del merged['selected_plan']
+    return merged
 
 
 def merge_full_shards(plan, parts):
@@ -381,7 +454,7 @@ def outputs(result):
         return {}
     impact = result.get('graph_impact') or {}
     ok = (not result.get('error') and not result.get('inputs') and not impact.get('exit')
-          and result.get('verdict') in ('pass', 'skipped'))
+          and 'selected_plan' not in result and result.get('verdict') in ('pass', 'skipped'))
     return {'tests': 'success' if ok else 'failure'}
 
 
@@ -495,10 +568,10 @@ def git_refs_main(argv):
 
 
 def execute(client, args):
-    """Only gate fallback may overlap its six shard Runs; selected and main stay serial."""
+    """Run PR shards concurrently. Run post-merge shards in order."""
 
-    def run(coordinates=None):
-        request = run_request(args, full_shard=coordinates)
+    def run(coordinates=None, *, selected_shard=None):
+        request = run_request(args, full_shard=coordinates, selected_shard=selected_shard)
         invocation_id = client.call('Run', request, timeout=600).get('invocationId')
         if not invocation_id:
             raise RemoteError('BuildBuddy Run returned no invocation id')
@@ -514,14 +587,36 @@ def execute(client, args):
         (args.output_dir / f'{invocation_id}-{RESULT}').write_text(json.dumps(result, indent=2))
         record = {'id': invocation_id, 'full_shard': coordinates,
                   'success': invocation.get('success') is True}
+        if selected_shard is not None:
+            if result.get('error'):
+                raise RemoteError(f"selected shard {selected_shard[0]}: {result['error']}")
+            coordinate = result.get('selected_shard')
+            if not isinstance(coordinate, dict) or coordinate.get('index') != selected_shard[0]:
+                raise RemoteError('remote result has the wrong selected shard index')
+            record['selected_shard'] = result['selected_shard']
+        elif 'selected_shard' in result:
+            raise RemoteError('unexpected selected shard result')
         if (invocation.get('success') is not True and result.get('verdict') != 'fail'
                 and not result.get('error') and not result.get('inputs')):
             result.setdefault('inputs', []).append('remote runner did not succeed: ' + invocation_id)
+            result['verdict'] = 'fail'
         return result, record
 
     plan, initial = run()
     runs = [initial]
-    if args.failed and not plan.get('error') and not plan.get('inputs'):
+    if 'selected_plan' in plan and not plan.get('error') and not plan.get('inputs'):
+        parts = selected_parts(plan)
+        if (plan['graph_impact'] or {}).get('exit') or plan.get('verdict') == 'fail':
+            result = dict(plan, verdict='fail')
+        else:
+            def submit(index):
+                return run(selected_shard=(index, plan['selected_plan']))
+
+            with ThreadPoolExecutor(max_workers=min(GATE_SHARD_CONCURRENCY, len(parts))) as workers:
+                completed = list(workers.map(submit, range(len(parts))))
+            runs.extend(record for _, record in completed)
+            result = merge_selected_shards(plan, [part for part, _ in completed])
+    elif args.failed and not plan.get('error') and not plan.get('inputs'):
         result = bisect_verdict(plan, args.failed.split(','))
     elif 'full_populations' in plan and not plan.get('error') and not plan.get('inputs'):
         arches = ['amd64'] if args.mode == 'pr' else ['amd64', 'arm64']
@@ -529,7 +624,7 @@ def execute(client, args):
         if args.mode == 'pr':
             if plan.get('selection') != 'fallback':
                 raise RemoteError('only gate fallback may submit parallel full shards')
-            with ThreadPoolExecutor(max_workers=GATE_FALLBACK_CONCURRENCY) as workers:
+            with ThreadPoolExecutor(max_workers=GATE_SHARD_CONCURRENCY) as workers:
                 completed = list(workers.map(run, coordinates))
         else:
             completed = [run(coordinate) for coordinate in coordinates]
