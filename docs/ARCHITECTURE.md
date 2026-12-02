@@ -2690,9 +2690,10 @@ method must declare at least one resident tensor, and every declared tensor
 must be on the input embedding's device.
 
 The GLM producer still selects only explicit T8 heads. PrismaQuant's head
-allocation decision remains with the owner of #750. Head integration tests use
-sampled rows and compare logits with decoded wire values. Performance
-qualification requires the 77440 × 4096 TP2 rank shape, eager and graph replay,
+allocation decision remains with the owner of #750. The T16 and T4 head tests
+check sampled-row logits on both TP2 ranks. T16 uses decoded weights as its
+reference. T4 uses the stock W4A4 product with vLLM's FP4 activation quantizer.
+Performance qualification requires the 77440 × 4096 TP2 rank shape, eager and graph replay,
 matched-byte D41 timing, and measured power and work per joule.
 
 Re-stamped 2026-09-30 for one dense launch per module on the E4M3 libraries
