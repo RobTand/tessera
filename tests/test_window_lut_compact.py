@@ -151,3 +151,20 @@ def test_refuses_what_it_does_not_read():
     fp8, _u, _f = encode_linear_planes(weight, grid=E4M3_GRID, q256=1024, name="w", verify=False)
     with pytest.raises(GrammarError, match="LUT scale plane"):
         prepare_window_lut_compact(parse_compact_wire(fp8.blob, device="cuda"), device="cuda")
+
+
+@cuda
+def test_window_lut_preserves_repack_before_scale_staging():
+    from tessera.compact_prep import prepare_window_lut_compact
+
+    wire = parse_compact_wire(_encoded(512, 12, seed=37), device="cuda", name="w")
+    scratch = {}
+    unit = prepare_window_lut_compact(wire, scratch=scratch)
+    words = scratch["window_repack"]
+    size = scratch["scale_refine"].numel()
+    assert unit.rep.words.data_ptr() == words.data_ptr() and 0 < size <= words.numel()
+    words.fill_(73)
+    scratch["scale_refine"] = words[:size]
+    with pytest.raises(GrammarError, match="window_repack overlaps scale_refine"):
+        prepare_window_lut_compact(wire, scratch=scratch)
+    assert bool((words == 73).all())

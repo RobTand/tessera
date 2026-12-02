@@ -28,7 +28,8 @@ def test_nvfp4_negative_activation():
 
 
 @cuda
-def test_selected_window_reads_logical_expert_ids():
+@pytest.mark.parametrize("one_shot", [False, True])
+def test_selected_window_reads_logical_expert_ids(monkeypatch, one_shot):
     from tessera.kernel_window import decode_selected_windows
 
     zero = torch.zeros(1, dtype=torch.int32, device="cuda")
@@ -36,7 +37,9 @@ def test_selected_window_reads_logical_expert_ids():
                             gather=zero.repeat(4), which=zero, shift=zero)
     table = torch.tensor([[3., 3.], [7., 7.]], device="cuda")
     ids = torch.tensor([-1, 0], device="cuda")
-    result = decode_selected_windows([group], table, ids._neg_view(), 1, 1, 1, 2)
+    groups = iter([group]) if one_shot else [group]
+    monkeypatch.setattr(torch.Tensor, "new_empty", lambda t, shape: t.new_full(shape, float("nan")))
+    result = decode_selected_windows(groups, table, ids._neg_view(), 1, 1, 1, 1)
     assert result.flatten().tolist() == [7., 3.]
 
 
@@ -228,7 +231,8 @@ def test_swap_reads_logical_grid_values():
     ("window_gemv", "plane_words"), ("window_linear", "code_table"),
     ("window_value_linear", "plane_words"),
 ])
-def test_window_dispatch_checks_packed_views(op, bad_field):
+@pytest.mark.parametrize("compiled", [False, True], ids=["eager", "fullgraph"])
+def test_window_dispatch_checks_packed_views(op, bad_field, compiled):
     from tessera import kernel_window as kw
 
     unit = kw.prepare_window_values(torch.ones((8, 1), device="cuda", dtype=torch.uint8),
@@ -240,9 +244,12 @@ def test_window_dispatch_checks_packed_views(op, bad_field):
     if op != "decode_fp8_tile":
         args["value_table"] = (-unit.value_table)._neg_view()
     if op.startswith("window_"):
-        args.update(x=torch.full((1, 1), -1., device="cuda")._neg_view(), row_scale=unit.row_scale)
+        args.update(x=torch.full((1, 1), -1., device="cuda")._neg_view(), row_scale=(-unit.row_scale)._neg_view())
 
     public_op = getattr(torch.ops.tessera_window, op)
+    if compiled:
+        torch.compiler.reset()
+        public_op = torch.compile(public_op, fullgraph=True, dynamic=False)
     assert public_op(**args).flatten().tolist() == [1.] * 8
     args[bad_field] = args[bad_field]._neg_view()
     with pytest.raises(GrammarError, match=bad_field + ".*neg"):
@@ -272,6 +279,7 @@ def test_select_packer_reads_strided_words():
 
     plane = torch.zeros(16, device="cuda", dtype=torch.uint8)
     words = torch.tensor([0, 0, -1, 0, 0, 0], device="cuda")[::2]
+    assert words.numel() == plane.nbytes // words.element_size() + 2
     result = pack_span2_select_cuda(plane, words=words, cols=1, groups_per_col=1,
                                     col0=1, col_bits=64, pair0=0, per=3, device=plane.device)
     assert result.tolist() == [0, 255] + [0] * 8

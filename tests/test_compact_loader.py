@@ -869,3 +869,15 @@ def test_compact_plane_staging_checks_scratch_before_copy():
     with pytest.raises(GrammarError, match="body.*neg"):
         _plane_u8(bytes([1, 2, 3, 4]), "cpu", {"body": backing._neg_view()}, "body")
     assert backing.tolist() == [73] * 4
+
+
+@pytest.mark.parametrize("field", ["body", "scale_refine"])
+def test_compact_staging_preserves_cached_reversal(field):
+    from tessera.compact_prep import _plane_u8
+
+    rev = torch.arange(7, -1, -1)
+    byte = torch.zeros(64, dtype=torch.uint8)
+    scratch = {"plane_words": (byte, byte.clone(), rev), field: rev.view(torch.uint8)[8:16]}
+    with pytest.raises(GrammarError, match=f"{field} overlaps rev"):
+        _plane_u8(bytes(8), "cpu", scratch, field)
+    assert rev.tolist() == list(range(7, -1, -1))
