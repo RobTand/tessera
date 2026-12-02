@@ -489,11 +489,13 @@ def _expected_outputs(owned: set[str], modules: dict) -> set[str]:
                 stem = role["tensor"].removesuffix(".weight")
                 outputs.add(stem + ".wire")
                 # The NVFP4 routed builder reads one A-side scale per expert
-                # projection, ``experts.{e}.{proj}.input_global_scale`` -- the
-                # same quantity the dense route reads as
-                # ``trellis_input_global_scale`` (``nvfp4_moe_route``
-                # :107-109, :328-331), written beside each wire by
-                # ``tessera.export_serving`` (:2413-2429).  The role declares
+                # projection, ``experts.{e}.{proj}.input_global_scale``
+                # (``nvfp4_moe_route._load_input_global_scale``) -- the same
+                # quantity the dense route reads as
+                # ``trellis_input_global_scale`` (``nvfp4_route``), written
+                # beside each wire by ``tessera.export_serving`` (NVFP4 routed
+                # write loop, validated by
+                # ``validate_nvfp4_routed_input_scales``).  The role declares
                 # the scale exactly when the export wrote one, so expect it
                 # from the declaration rather than from the family: a role
                 # that declares a scale and wrote none is as broken as a

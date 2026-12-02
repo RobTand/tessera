@@ -893,6 +893,92 @@ def test_an_nvfp4_stack_invalid_input_scale_is_refused_before_encoding(
         assert not (tmp_path / "out").exists()
 
 
+def test_an_nvfp4_stack_pairs_logical_input_scales_with_storage_wires(
+        tmp_path, monkeypatch, cpu_trellis_patch):
+    """Under a non-identity expert permutation (storage_expert != expert), each
+    storage-indexed wire carries its logical expert's donor input_global_scale
+    beside it and in the manifest."""
+    from tessera.serving import scheme as serving_scheme
+
+    monkeypatch.setattr(*cpu_trellis_patch)
+    monkeypatch.setattr(export, "encode_linear_planes", partial(export.encode_linear_planes, scale_refit=0))
+    monkeypatch.setattr(serving_scheme, "e2m1_expert_rate_reason", lambda _rungs: None)
+    monkeypatch.setattr(export, "_e2m1_stack_resident_bytes", lambda *_args, **_kwargs: (0, 0))
+    plan = {STACK: {
+        "grid": "E2M1x2",
+        "q256": 896,
+        "unit_q256": {f"{STACK}.1.{p}": 768 for p in export.EXPERT_PROJECTIONS},
+    }}
+    scales = _nvfp4_scales(experts=2)
+    donor = _input_scales_file(tmp_path, scales)
+    after = _export(tmp_path, monkeypatch, _nvfp4_stack_tensors(experts=2),
+                    plan, "--device", "cpu", "--input-scales", str(donor),
+                    "--allow-unserveable", config=_nvfp4_config(experts=2))
+    qconfig = json.loads((after / "config.json").read_text())["quantization_config"]
+    (group,) = [g for g in qconfig["config_groups"].values() if STACK in g["targets"]]
+    declared = validate_tessera_moe_scheme(group["scheme"], STACK)
+    assert declared["expert_ids"] == [1, 0]
+
+    manifest = json.loads((after / "tessera_serving_manifest.json").read_text())
+    stack_record = manifest["modules"][STACK]
+    assert stack_record["expert_ids"] == [1, 0]
+    with safetensors_torch.safe_open(str(after / "model.safetensors"), framework="pt") as handle:
+        for record in stack_record["roles"]:
+            logical, storage, projection = record["expert"], record["storage_expert"], record["role"]
+            assert storage != logical and declared["expert_ids"][storage] == logical
+            expected_scale = scales[f"{STACK}.{logical}.{projection}.input_global_scale"]
+            assert record["input_global_scale"] == expected_scale
+            assert handle.get_tensor(f"{STACK}.{storage}.{projection}.input_global_scale").tolist() == [expected_scale]
+
+
+def test_validate_nvfp4_routed_input_scales_uses_logical_expert_and_source_projection():
+    """Preflight resolves logical donor keys (including LFM w1/w3/w2 spellings)
+    to storage sidecar keys and refuses missing or non-finite/non-positive donor scales."""
+    lfm_stack = "model.layers.2.feed_forward.experts"
+    stack_plan = {
+        STACK: {
+            "family": export.NVFP4,
+            "units": [{
+                "tensor": f"{STACK}.0.gate_proj.weight",
+                "wire": f"{STACK}.1.gate_proj.wire",
+                "expert": 0,
+                "storage_expert": 1,
+                "projection": "gate_proj",
+            }],
+        },
+        lfm_stack: {
+            "family": export.NVFP4,
+            "units": [{
+                "tensor": f"{lfm_stack}.0.w1.weight",
+                "wire": f"{lfm_stack}.2.w1.wire",
+                "expert": 0,
+                "storage_expert": 2,
+                "projection": "gate_proj",
+            }],
+        },
+    }
+    donor_scales = {
+        f"{STACK}.0.gate_proj.input_global_scale": 11.5,
+        f"{lfm_stack}.0.w1.input_global_scale": 19.25,
+    }
+    assert export.validate_nvfp4_routed_input_scales(
+        stack_plan, donor_scales, "donor.safetensors"
+    ) == {
+        f"{STACK}.1.gate_proj.wire": (f"{STACK}.1.gate_proj.input_global_scale", 11.5),
+        f"{lfm_stack}.2.w1.wire": (f"{lfm_stack}.2.w1.input_global_scale", 19.25),
+    }
+    missing_key = f"{STACK}.0.gate_proj.input_global_scale"
+    with pytest.raises(SystemExit) as caught:
+        export.validate_nvfp4_routed_input_scales(
+            stack_plan, {f"{lfm_stack}.0.w1.input_global_scale": 19.25}, "donor.safetensors")
+    assert missing_key in str(caught.value) and "expert 0 gate_proj" in str(caught.value)
+    for bad in (float("nan"), float("inf"), float("-inf"), 0.0, -1.0):
+        with pytest.raises(SystemExit) as caught:
+            export.validate_nvfp4_routed_input_scales(
+                stack_plan, {**donor_scales, missing_key: bad}, "donor.safetensors")
+        assert missing_key in str(caught.value) and "finite positive" in str(caught.value)
+
+
 def test_unservable_gate_up_plan_refuses_before_encoding(tmp_path, monkeypatch):
     def forbidden(*_args, **_kwargs):
         pytest.fail("gate/up schedule refusal arrived after encoding")
