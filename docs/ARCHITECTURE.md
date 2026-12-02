@@ -837,8 +837,8 @@ register spills. It reports SGPR and VGPR use for each compiled kernel and reduc
 Dense and routed down use 16, 32 or 64 activation rows per tile. Automatic
 gate/up dispatch uses 16 or 32. A C++ caller of `launch` can pass
 `LaunchShape.mt = 4` for dense gate/up with one or two code tables.
-Both BF16 and quantized gate/up kernels decode both weight operands before
-they stream one activation operand at a time through both projections.
+The BF16 and quantized `MT=4` gate/up kernels decode both weight operands.
+They stream one activation operand at a time through both projections.
 Eager routing adds width `bm` when `peak > bm // 2`. The largest
 expert then needs more than one tile at half that width. Graph capture chooses
 a fixed width from the route and expert counts. Eager calls and graph replays
@@ -880,7 +880,9 @@ A block copies a new physical code table only when its expert changes.
 Shared code tables and the activation-scale table load once per block.
 The device reads the live prefix before any shared-memory barrier. Surplus Y
 groups supply more X blocks per live slice via `work_range`. A planned single slice needs
-no partial buffer or reducer. A live single slice writes output directly.
+no Split-K partial buffer. A live single slice writes BF16 or quantized projection output directly.
+When `routed_down_sum` plans multiple slices, it writes slice-zero partials and runs the
+token reducer even when only one slice remains live.
 The reducer uses four columns when the row width (`rows % 4 == 0`), output pointer (8 B),
 and partials pointer (16 B) permit aligned vector access. It uses one column otherwise.
 The reduction sums FP32 partials in slice order before the epilogue. Eager

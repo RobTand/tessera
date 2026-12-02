@@ -575,10 +575,10 @@ inline hipError_t launch(Params p, int projections, int tables, bool dump, hipSt
     if ((quant.codes || quant.scales) && (!quant.codes || !quant.scales || quant_error(projections, p.rows, quant.global) ||
                                          (tables != 1 && tables != 2) || dump || token.out))
         return hipErrorInvalidValue;
-    if (!shape.tiles) return hipSuccess;
     if (token.out && (projections != 1 || tables != 1 || !p.prefix || !p.sorted || !p.offsets || !p.route_weight ||
                       p.top_k < 1 || p.routes % p.top_k || dump ||
                       (shape.splits > 1 ? !token.inverse : !p.out))) return hipErrorInvalidValue;
+    if (!shape.tiles) return hipSuccess;
     if (shape.splits > 1 && !p.partials) return hipErrorInvalidValue;
     const bool split_tokens = token.out && shape.splits > 1;
     const void* fn;
