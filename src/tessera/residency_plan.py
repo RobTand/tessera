@@ -15,9 +15,9 @@ from pathlib import Path
 
 from .errors import GrammarError
 from .serving_parts import (
+    NATIVE_WINDOW_BITS,
     dense_resident_bytes_resident_mode,
     routed_fused_unit_bytes,
-
     routed_window_unit_resident_bytes,
 )
 
@@ -146,11 +146,13 @@ def _storage_layout(raw, global_shape: tuple, field: str) -> Mapping:
     if storage["tile_rows"] != TILE_ROWS:
         _refuse("invalid_storage", field + ".tile_rows",
                 f"{field}.tile_rows must match the compact loader row tile {TILE_ROWS}")
+    if storage["window_bits"] != NATIVE_WINDOW_BITS:
+        _refuse("invalid_storage", field + ".window_bits",
+                f"{field}.window_bits must match the native window width {NATIVE_WINDOW_BITS}")
     try:
         require_window_geometry(storage["window_bits"], rates)
     except GrammarError as exc:
-        key = ".rates" if max(rates) > storage["window_bits"] else ".window_bits"
-        _refuse("invalid_storage", field + key, f"{field}{key}: {exc}")
+        _refuse("invalid_storage", field + ".rates", f"{field}.rates: {exc}")
     if kind != "dense_a4" and storage.get("family") not in ("TESSERA_BF16", "TESSERA_FP8"):
         _refuse("invalid_storage", field + ".family", f"{field}.family has no window byte accountant")
     if kind == "routed_window":
