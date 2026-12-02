@@ -64,7 +64,6 @@ silently dropped (``scatter_add_`` refuses it on device).
 from __future__ import annotations
 
 import dataclasses
-from numbers import Integral
 from typing import Sequence
 
 import torch
@@ -73,9 +72,8 @@ import triton.language as tl
 
 from .errors import GrammarError
 from .kernel_window_gemv import WindowGemvUnit
-from .window_geometry import TILE_ROWS
+from .window_geometry import TILE_ROWS, require_block_sizes
 from .window_gemm import (
-    MIN_BLOCK,
     _e4m3_fp16_lut,
     prepare_window_gemm,
     uses_fp16_e4m3_operands,
@@ -270,12 +268,7 @@ class PreparedGroupedWindowGemm:
     global_all: "torch.Tensor | None" = None
 
     def __post_init__(self):
-        for name in ("block_m", "block_n", "block_k"):
-            size = getattr(self, name)
-            if not isinstance(size, Integral) or size < MIN_BLOCK or size & (size - 1):
-                raise GrammarError(f"{name}={size} must be a power of two >= {MIN_BLOCK}")
-        if TILE_ROWS % self.block_n:
-            raise GrammarError(f"block_n={self.block_n} must divide the {TILE_ROWS}-row wire tile")
+        require_block_sizes(self.block_m, self.block_n, self.block_k)
 
     @property
     def device(self) -> torch.device:
