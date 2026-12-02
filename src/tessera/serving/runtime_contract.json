@@ -30,7 +30,7 @@
    "group_size": null,
    "block_scale_dtype": null,
    "row_scale": "fp32_floored_dequant_multiplier",
-   "scale_scope": "per_row_full_logical_k",
+   "scale_scope": "per_row_rank_local_k",
    "residual_dtype": null,
    "num_terms": 1,
    "term_policy": "all_active_rows",

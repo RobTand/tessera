@@ -6676,12 +6676,15 @@ operators for each quantized family. A format lists compatible IDs in `activatio
 Its singular field selects the legacy default. A platform lists its implemented IDs by family.
 The operator registry and `supported_quant_methods` describe compatibility.
 Serving admission requires a matching qualification cell.
+The BF16 route passes its input through unchanged. The registry lists only quantized operators.
+The identity pass-through has the ID `bf16_unquantized`.
 
 | Weight grid | Legacy activation under `tessera` | Two-term activation under `tessera_activation_v1` |
 | --- | --- | --- |
 | E2M1x2 | `e2m1_group16_ue4m3_static` | `e2m1_group16_ue4m3_dynamic_t2` |
 | E4M3 | `fp8_per_token_dynamic` | `e4m3_per_row_unfloored_t2` |
 
+Legacy FP8 computes its row scale over the K columns on each TP rank.
 Both T2 operators take a full logical K row and quantize its FP32 residual for term two.
 Each active row receives both terms. A K-sharded implementation needs the full-row peak
 for each term, including values on remote ranks. NVFP4 returns packed low-nibble-first

@@ -160,7 +160,7 @@ def test_census_matches_the_operator_on_each_observed_launch():
 
 @pytest.mark.parametrize("operator,grid,row_scale,scope,terms,static", [
     ("e2m1_group16_ue4m3_static", "E2M1", "fp32_static_per_module", "static_per_module", 1, True),
-    ("fp8_per_token_dynamic", "E4M3FN", "fp32_floored_dequant_multiplier", "per_row_full_logical_k", 1, False),
+    ("fp8_per_token_dynamic", "E4M3FN", "fp32_floored_dequant_multiplier", "per_row_rank_local_k", 1, False),
     ("e2m1_group16_ue4m3_dynamic_t2", "E2M1", "fp32_quant_multiplier", "per_term_per_row_full_logical_k", 2, False),
     ("e4m3_per_row_unfloored_t2", "E4M3FN", "fp32_unfloored_dequant_multiplier", "per_term_per_row_full_logical_k", 2, False),
 ])
