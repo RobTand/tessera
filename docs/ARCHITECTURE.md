@@ -630,7 +630,7 @@ The earlier Wave 6 serve beat the candidate on tokens per joule in all four batc
 Each warp decodes its own MMA A fragment from the fragment wire and never stages decoded weights in shared memory.
 It serves the e4m3 family at a 14-bit window with the row-scale epilogue, at R2 through R5 (`tessera.fragment_layout.FRAGMENT_RATES`) and any two-rate k-step mix. History lane widths come from `tessera.fragment_layout.history_lanes` (12 lanes for R2 and 8 for R3 through R5).
 Today's LUT class kernel stays the default. This kernel is selected nowhere until it passes G3 v2 and an end-to-end serve.
-`build_layer(gate, up, down, classes, device, *, top_k, max_tokens)` reads the class build's full storage-ordered bundles.
+`tessera.regdirect_binding.build_layer` reads the class build's full storage-ordered bundles.
 It returns `parameters["regdirect"]`, one tuple of tensors per mode in `PAYLOAD_FIELDS` order, and a tensor-free `RegDirectClassKernel`.
 The layer owns the read-only fragment planes and the zero page. Each split-K class launch allocates private partials and counters on its stream.
 CUDA graph capture retains those allocations for replay. The last CTA resets its counter after all threads finish reading the partials.

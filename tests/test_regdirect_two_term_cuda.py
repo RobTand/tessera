@@ -6,6 +6,7 @@ import pytest
 import torch
 
 from tessera import regdirect_routed as rr
+from tessera.regdirect_binding import RegDirectClassKernel
 
 if not torch.cuda.is_available():
     pytest.skip("CUDA device required for the register-direct kernel", allow_module_level=True)
@@ -105,7 +106,7 @@ def test_class_dispatch_consumes_both_terms(operands):
 
     stack, _, weighted = operands
     device, mode = stack.wire.device, stack.mode
-    kernel = rr.RegDirectClassKernel(3, 2, device, two_term_act=True)
+    kernel = RegDirectClassKernel(3, 2, device, two_term_act=True)
     gen = torch.Generator(device=device).manual_seed(28)
     ids = torch.tensor([[2, 1], [0, 2]], dtype=torch.int32, device=device)
     rw = torch.rand(ids.shape, generator=gen, device=device)
