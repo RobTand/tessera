@@ -363,7 +363,7 @@ def test_eager_forward_and_class_dispatch_have_zero_host_sync():
     stacks = _stacks(device)
     kernel = rr.RegDirectClassKernel(E, TOP_K, device)
     parameters = {"regdirect": {m: st.planes() for m, st in stacks.items()}}
-    resources = _Resources(kernel, device)
+    resources = _make_dispatch_resources(device, kernel)
     ids, w = _ids(4, 77, device)
     routing = _routing(kernel, parameters, ids, w)
     x0, s0 = _inputs(4, 0, 78, device)
