@@ -302,14 +302,17 @@ def test_full_down_tails(monkeypatch, all_codes, weighted, pair):
         torch.testing.assert_close(full, reference, rtol=0, atol=0, equal_nan=True)
 
 
-def test_dense_activation_widening_bits():
+@pytest.mark.parametrize("count", [0, 1, 513])
+def test_dense_activation_widening_bits(count):
     from tessera import sm86_regdirect as rd
 
     codes = torch.arange(256, dtype=torch.uint8).repeat(9).roll(3).reshape(18, 128)
     expected = codes.view(torch.float8_e4m3fn).half().view(torch.int16).int() & 65535
     expected[codes == 127], expected[codes == 255] = 0x7e00, 0xfe00
-    bits = rd._widen_rows(codes.cuda()).cpu().view(torch.int16).int() & 65535
+    arrivals = torch.full((count,), -1, device="cuda", dtype=torch.int32)
+    bits = rd._widen_rows(codes.cuda(), arrivals).cpu().view(torch.int16).int() & 65535
     assert torch.equal(bits, expected)
+    assert not arrivals.count_nonzero().item()
 
 
 def test_gate_nan():

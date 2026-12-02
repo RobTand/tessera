@@ -664,7 +664,8 @@ least one CTA per SM in one resident wave. Each lane stages its own FP16
 fragments and the CTA writes its output directly.
 The launch fills one wave using the SM count, kernel occupancy and actual
 route-item count. Dense RT = 4 gate/up widens the E4M3 input once into an
-FP16 scratch tensor. The epilogue still applies the FP32 activation scale.
+FP16 scratch tensor. The widening kernel also clears the split arrival counters.
+The epilogue still applies the FP32 activation scale.
 Other E4M3 prefill kernels widen each tile in shared memory. FP16 uses a shared tile at RT = 2 and vector loads at RT = 4.
 Preparation selects the R3/R4 kernel when all active slots use those rates.
 The four-rate kernel uses a widened table for RT = 4 FP16 down.

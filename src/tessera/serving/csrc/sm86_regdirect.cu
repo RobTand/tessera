@@ -608,9 +608,10 @@ cudaError_t select(const Params& p, int mode, int rt, bool half, bool routed, cu
     return cudaErrorInvalidValue;
 }
 
-__global__ void widen_rows(const uint8_t* input, uint4* output, int64_t vectors) {
+__global__ void widen_rows(const uint8_t* input, uint4* output, int64_t vectors, int* arrivals, int64_t count) {
     int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < vectors) output[i] = widen8(input + i * 8);
+    if (i < count) arrivals[i] = 0;
 }
 
 __global__ void widen_table(uint32_t* out) {
@@ -619,9 +620,10 @@ __global__ void widen_table(uint32_t* out) {
 }
 }  // namespace
 
-extern "C" int sm86_widen_rows(const uint8_t* input, uint4* output, int64_t vectors, cudaStream_t stream) {
-    if (vectors <= 0 || (vectors - 1) / threads >= INT32_MAX) return cudaErrorInvalidValue;
-    widen_rows<<<1 + (vectors - 1) / threads, threads, 0, stream>>>(input, output, vectors);
+extern "C" int sm86_widen_rows(const uint8_t* input, uint4* output, int64_t vectors, int* arrivals, int64_t count, cudaStream_t stream) {
+    int64_t size = vectors > count ? vectors : count;
+    if (vectors <= 0 || (size - 1) / threads >= INT32_MAX) return cudaErrorInvalidValue;
+    widen_rows<<<1 + (size - 1) / threads, threads, 0, stream>>>(input, output, vectors, arrivals, count);
     return cudaGetLastError();
 }
 
