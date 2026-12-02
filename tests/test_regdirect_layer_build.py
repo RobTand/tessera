@@ -220,6 +220,95 @@ def test_fragment_stack_post_init_refuses_undersized_wire_or_hist():
         rr.FragmentStack(**short_hist)
 
 
+def _two_expert_planes(mode: int = 0, pairs: tuple[tuple[int, int], tuple[int, int]] = ((2, 5), (3, 4))):
+    projs = rr.TABLES[mode]
+    ng = rr.GROUPS[mode]
+    rows = rr.TILE * 2
+    cols = 4 * ng * rr.KSTEP
+    half = cols // 2
+    expert_inputs = []
+    for ra, rb in pairs:
+        rates = (ra,) * half + (rb,) * (cols - half)
+        codes = torch.zeros(projs, rows, cols, dtype=torch.int64)
+        table = torch.zeros(projs, 1 << 14, dtype=torch.uint8)
+        scale = torch.ones(projs, rows, dtype=torch.float32)
+        expert_inputs.append((codes, rates, None, table, scale))
+    return rr.fragment_stack(mode, expert_inputs)
+
+
+@pytest.mark.parametrize("mode,pairs", [
+    (0, ((2, 2), (5, 5))),
+    (0, ((2, 5), (3, 4))),
+    (2, ((2, 3), (4, 5))),
+])
+def test_fragment_stack_post_init_accepts_valid_prefix_offsets_across_r2_to_r5(mode, pairs):
+    planes = _two_expert_planes(mode, pairs)
+    stack = rr.FragmentStack(**planes)
+    assert stack.expert_word0[0].item() == 0
+    assert stack.expert_hist0[0].item() == 0
+    assert stack.expert_word0[1].item() > 0
+    assert stack.expert_hist0[1].item() > 0
+
+
+@pytest.mark.parametrize("field,bad_fn", [
+    ("expert_word0", lambda off, total: torch.tensor([-1, int(off[1])], dtype=torch.int64)),
+    ("expert_word0", lambda off, total: torch.tensor([0, -1], dtype=torch.int64)),
+    ("expert_word0", lambda off, total: torch.tensor([0, total], dtype=torch.int64)),
+    ("expert_word0", lambda off, total: torch.tensor([0, total + 1024], dtype=torch.int64)),
+    ("expert_hist0", lambda off, total: torch.tensor([-1, int(off[1])], dtype=torch.int64)),
+    ("expert_hist0", lambda off, total: torch.tensor([0, -1], dtype=torch.int64)),
+    ("expert_hist0", lambda off, total: torch.tensor([0, total], dtype=torch.int64)),
+    ("expert_hist0", lambda off, total: torch.tensor([0, total + 64], dtype=torch.int64)),
+])
+def test_fragment_stack_post_init_refuses_negative_and_out_of_range_offsets(field, bad_fn):
+    planes = _two_expert_planes(0, ((2, 5), (3, 4)))
+    rr.FragmentStack(**planes)
+    total = planes["wire" if field == "expert_word0" else "hist"].numel()
+    bad = dict(planes)
+    bad[field] = bad_fn(planes[field], total)
+    with pytest.raises(GrammarError, match=field):
+        rr.FragmentStack(**bad)
+
+
+@pytest.mark.parametrize("field,bad_fn", [
+    ("expert_word0", lambda off: torch.tensor([int(off[1]), 0], dtype=torch.int64)),
+    ("expert_word0", lambda off: torch.tensor([0, 0], dtype=torch.int64)),
+    ("expert_word0", lambda off: torch.tensor([0, int(off[1]) - 1], dtype=torch.int64)),
+    ("expert_word0", lambda off: torch.tensor([0, int(off[1]) + 1], dtype=torch.int64)),
+    ("expert_word0", lambda off: torch.tensor([1, int(off[1])], dtype=torch.int64)),
+    ("expert_hist0", lambda off: torch.tensor([int(off[1]), 0], dtype=torch.int64)),
+    ("expert_hist0", lambda off: torch.tensor([0, 0], dtype=torch.int64)),
+    ("expert_hist0", lambda off: torch.tensor([0, int(off[1]) - 1], dtype=torch.int64)),
+    ("expert_hist0", lambda off: torch.tensor([0, int(off[1]) + 1], dtype=torch.int64)),
+    ("expert_hist0", lambda off: torch.tensor([1, int(off[1])], dtype=torch.int64)),
+])
+def test_fragment_stack_post_init_refuses_non_prefix_sum_offsets_with_matching_totals(field, bad_fn):
+    planes = _two_expert_planes(0, ((2, 5), (3, 4)))
+    rr.FragmentStack(**planes)
+    bad = dict(planes)
+    bad[field] = bad_fn(planes[field])
+    assert bad["wire"].numel() == planes["wire"].numel()
+    assert bad["hist"].numel() == planes["hist"].numel()
+    with pytest.raises(GrammarError, match=field):
+        rr.FragmentStack(**bad)
+
+
+@pytest.mark.parametrize("field", ["expert_word0", "expert_hist0"])
+@pytest.mark.parametrize("bad_fn", [
+    lambda t: t.to(torch.int32),
+    lambda t: t.unsqueeze(1),
+    lambda t: t[:-1],
+    lambda t: torch.cat([t, t[:1]]),
+])
+def test_fragment_stack_post_init_refuses_bad_offset_dtype_or_shape(field, bad_fn):
+    planes = _two_expert_planes(0, ((2, 5), (3, 4)))
+    rr.FragmentStack(**planes)
+    bad = dict(planes)
+    bad[field] = bad_fn(planes[field])
+    with pytest.raises(GrammarError, match=field):
+        rr.FragmentStack(**bad)
+
+
 def test_a_bresenham_mixed_unit_is_refused_by_name():
     """A mixed rung placed per column (Bresenham) splits k-steps; the fragment wire needs one
     rate per 32-column k-step, so the layer build refuses it before any launch."""

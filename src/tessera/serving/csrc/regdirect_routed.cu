@@ -890,7 +890,9 @@ void forward(int64_t mode, int64_t route_tiles, bool dump,
     TORCH_CHECK(table.dim() == 3 && table.size(1) == ntab && table.size(2) == TAB, "table [E, NTAB, 16384]");
     const auto E = table.size(0), routes = sorted.numel();
     TORCH_CHECK(E < INT_MAX && 0 <= e0 && e0 <= e1 && e1 <= E, "expert range");
-    TORCH_CHECK(expert_word0.numel() == E && expert_hist0.numel() == E && rate.numel() == E, "expert offsets and rate [E]");
+    TORCH_CHECK(expert_word0.dim() == 1 && expert_word0.size(0) == E &&
+                expert_hist0.dim() == 1 && expert_hist0.size(0) == E &&
+                rate.dim() == 1 && rate.size(0) == E, "expert offsets and rate [E]");
     TORCH_CHECK(wscale.dim() == 3 && wscale.size(0) == E && wscale.size(1) == ntab, "wscale [E, NTAB, N]");
     const auto N = wscale.size(2), Kx = KS * ng * KSTEP;
     TORCH_CHECK(N > 0 && N <= INT_MAX && N % TILE == 0, "rows must be a positive multiple of ", TILE);
@@ -965,14 +967,28 @@ void forward(int64_t mode, int64_t route_tiles, bool dump,
     C10_CUDA_CHECK(cudaStreamIsCapturing(st, &cap));
     if (cap == cudaStreamCaptureStatusNone && E > 0) {
         int32_t stack_rates[512];
+        int64_t stack_word0[512];
+        int64_t stack_hist0[512];
         std::vector<int32_t> heap_rates;
+        std::vector<int64_t> heap_word0;
+        std::vector<int64_t> heap_hist0;
         int32_t* host_rates = stack_rates;
+        int64_t* host_word0 = stack_word0;
+        int64_t* host_hist0 = stack_hist0;
         if (E > 512) {
             heap_rates.resize(E);
+            heap_word0.resize(E);
+            heap_hist0.resize(E);
             host_rates = heap_rates.data();
+            host_word0 = heap_word0.data();
+            host_hist0 = heap_hist0.data();
         }
         C10_CUDA_CHECK(cudaMemcpyAsync(host_rates, rate.data_ptr<int32_t>(),
                                        E * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+        C10_CUDA_CHECK(cudaMemcpyAsync(host_word0, expert_word0.data_ptr<int64_t>(),
+                                       E * sizeof(int64_t), cudaMemcpyDeviceToHost, st));
+        C10_CUDA_CHECK(cudaMemcpyAsync(host_hist0, expert_hist0.data_ptr<int64_t>(),
+                                       E * sizeof(int64_t), cudaMemcpyDeviceToHost, st));
         C10_CUDA_CHECK(cudaStreamSynchronize(st));
         int64_t need_wire = 0, need_hist = 0;
         const int64_t nt = N / TILE;
@@ -984,6 +1000,12 @@ void forward(int64_t mode, int64_t route_tiles, bool dump,
                         "); expected rates in [", MIN_RATE, ", ", MAX_RATE, "]");
             TORCH_CHECK(ksa >= 0 && ksa <= KS,
                         "rate[", e, "] has ksa=", ksa, " outside [0, ", KS, "]");
+            TORCH_CHECK(host_word0[e] == need_wire,
+                        "expert_word0[", e, "]=", host_word0[e],
+                        " does not match rate-implied prefix offset ", need_wire);
+            TORCH_CHECK(host_hist0[e] == need_hist,
+                        "expert_hist0[", e, "]=", host_hist0[e],
+                        " does not match rate-implied prefix offset ", need_hist);
             need_wire += nt * ((int64_t)ksa * ra + (KS - ksa) * rb) * WARPS * 32;
             need_hist += (int64_t)ksa * ra * hist_lanes_of(ra) + (KS - ksa) * rb * hist_lanes_of(rb);
         }
