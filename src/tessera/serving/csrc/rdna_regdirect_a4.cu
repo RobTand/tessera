@@ -290,8 +290,9 @@ __global__ __launch_bounds__(128) void kernel(Params launch, unsigned items) {
                         uint16_t scale = use_scale_table ? scale_table[sb] : e4m3fn_to_fp16_bits(sb);
                         return activation_operand(bytes, scale, lane);
                     };
-                    Fp16Fragment acts[MT];
-                    if constexpr (!Dump && P == 2) {
+                    constexpr bool stream_acts = !Dump && P == 2 && MT == 4;
+                    Fp16Fragment acts[MT], bs[P];
+                    if constexpr (!Dump && P == 2 && !stream_acts) {
                         #pragma unroll
                         for (int m = 0; m < MT; ++m) acts[m] = activation(m);
                     }
@@ -315,12 +316,23 @@ __global__ __launch_bounds__(128) void kernel(Params launch, unsigned items) {
                             int si = (scale_index[proj] >> shift) & 15;
                             auto sb = __shfl(int(lut[proj]), si, 16);
                             auto b = operand(low | (high << 16), sb, lane);
-                            #pragma unroll
-                            for (int m = 0; m < MT; ++m) {
-                                if (P == 1 && m && 16 * m >= available) continue;
-                                auto a = P == 2 ? acts[m] : activation(m);
-                                acc[proj][m] = wmma_f32_fp16(a, b, acc[proj][m]);
+                            if constexpr (stream_acts) bs[proj] = b;
+                            else {
+                                #pragma unroll
+                                for (int m = 0; m < MT; ++m) {
+                                    if (P == 1 && m && 16 * m >= available) continue;
+                                    auto a = P == 2 ? acts[m] : activation(m);
+                                    acc[proj][m] = wmma_f32_fp16(a, b, acc[proj][m]);
+                                }
                             }
+                        }
+                    }
+                    if constexpr (stream_acts) {
+                        #pragma unroll
+                        for (int m = 0; m < MT; ++m) {
+                            auto a = activation(m);
+                            acc[0][m] = wmma_f32_fp16(a, bs[0], acc[0][m]);
+                            acc[1][m] = wmma_f32_fp16(a, bs[1], acc[1][m]);
                         }
                     }
                 }
@@ -402,7 +414,9 @@ inline const void* tile_kernel(int window, int mt, bool dump) {
     if (dump) return window_kernel<P, NT, 1, true>(window);
     if (mt == 1) return window_kernel<P, NT, 1, false>(window);
     if (mt == 2) return window_kernel<P, NT, 2, false>(window);
-    if constexpr (P == 1) return window_kernel<1, NT, 4, false>(window);
+    if constexpr (has_mt4_kernel(P, NT)) {
+        if (mt == 4) return window_kernel<P, NT, 4, false>(window);
+    }
     return nullptr;
 }
 
