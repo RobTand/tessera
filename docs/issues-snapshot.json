@@ -18221,6 +18221,10 @@
     "state": "CLOSED",
     "title": "P1: Receipt resume can borrow a successful reader action as the suite exit status"
    },
+   "2189": {
+    "state": "OPEN",
+    "title": "[P1] Promote mainline stock NVFP4 T=2 serving adapter with stage counters and contract v73 stock_activation_overrides entry (Order 4)"
+   },
    "219": {
     "state": "CLOSED",
     "title": "P2: Suite source identity is sampled after execution and is not bound to the measured run"
