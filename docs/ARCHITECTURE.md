@@ -6238,7 +6238,7 @@ All states and SSE matched. Each timing block had power samples at both ends.
 | Batch-1 LDLQ | 5 | 1.14727 | 0.67483 | 1.70× | 1.78× |
 | Batch-1 LDLQ | 7 | 1.71445 | 0.91948 | 1.86× | 2.71× |
 
-Flux `f5zmKfDB8wy` recorded these default-path runs.
+Flux `f5zmKfDB8wy` recorded these sparky default-path runs (kernel/encoder code identical to `420532479`), confirmed on sparklina by `f5ztcYBVUxX` at `420532479` (LDLQ 1.97×/1.71×/1.86× speed and 1.74×/1.81×/2.74× Work/J; wide R7 6.34× speed and 5.49× Work/J).
 [Tile screen and method](measurements/tessera-window-viterbi-tiles-2026-12-02.md)
 
 The batch made two changes necessary. The encoder computes the per-(block, rate) column index once

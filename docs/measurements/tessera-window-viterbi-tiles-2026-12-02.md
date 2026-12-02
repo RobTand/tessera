@@ -20,10 +20,14 @@ The Viterbi chunk held up to 512 columns.
 | Batch-1 LDLQ | 5 | 1.14916 | 0.67438 | 1.70× | 1.80× |
 | Batch-1 LDLQ | 7 | 1.71373 | 0.92063 | 1.86× | 2.71× |
 
-The narrow screen used one warp for 32 adjacent classes and one column.
-The wide screen used four warps for 32 classes and eight columns.
+The narrow screen tested 13 candidate tiles and the wide screen tested 6 candidate tiles;
+the table rows above report the derived tile (one warp for 32 adjacent classes and one column
+on narrow calls; four warps for 32 classes and eight columns on wide calls).
 All screened tiles matched the front-form states and hexadecimal SSE.
-The direct Viterbi screens used two timed blocks per tile and group-relative front controls.
+The direct Viterbi screens used two ~0.5 s timed blocks per tile and group-relative front controls.
+Because each 0.5 s narrow block spans only 1–2 power-sensor hold intervals, the narrow direct-Viterbi
+screen Work/J values (e.g., R5 1.15×, R7 1.33×) are indicative only; the dedicated matched A/B runs
+(`f5zmKfDB8wy` on sparky and `f5ztcYBVUxX` on sparklina) measure 1.73×–1.75× at R5 and 2.57×–2.63× at R7.
 
 The LDLQ comparison used `encode_unit` with a 1,792 × 1,024 BF16 weight,
 an E4M3 window table, a synthetic Hessian, and four scale-refit passes.
