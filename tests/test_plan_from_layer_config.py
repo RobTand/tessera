@@ -838,3 +838,13 @@ def test_broadcast_main_refuses_glm_head_and_allows_as_allocated(tmp_path):
         body1 + ".weight": "BF16",
         head + ".weight": {"grid": "E4M3", "q256": 768},
     }
+
+
+def test_broadcast_refuses_multimodal_layer_shape_mismatch():
+    """Shape mismatch detection works on multimodal model.language_model.layers.* prefixes too."""
+    body0 = "model.language_model.layers.0.mlp.down_proj"
+    body1 = "model.language_model.layers.1.mlp.down_proj"
+    shapes = {body0 + ".weight": (32, 32), body1 + ".weight": (64, 32)}
+    with pytest.raises(PLAN.PlanError, match="different rate"):
+        build({body0: "TESSERA_E4M3_K1_R768"}, shapes,
+              cover="broadcast-by-role", with_control=False)

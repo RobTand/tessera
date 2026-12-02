@@ -443,18 +443,14 @@ def build(config: dict, shapes: dict, *, cover: str, allow_disagreement: bool,
                 f"have to invent a rule for which layer's rate wins.")
         broadcast_from = priced_layers[0]
         by_role = {role_of(q): payload for q, payload in tessera.items()}
-        bf16_roles = {role_of(q) for q in bf16}
+        source_by_role = {role_of(q): q + ".weight" for q in tessera}
         chosen = {}
         for tensor, shape in shapes.items():
             qname = tensor[: -len(".weight")]
             role = role_of(qname)
-            source = f"model.layers.{broadcast_from}.{qname.split('.', 3)[3]}.weight"
-            if role in bf16_roles and role not in by_role:
-                plan[tensor] = "BF16"
-                continue
             if role not in by_role:
-                plan[tensor] = "BF16"        # unpriced role: say BF16, do not assume it
                 continue
+            source = source_by_role[role]
             if source in shapes and shapes[source] != shape:
                 raise PlanError(
                     f"{qname} is {shape} but the priced {source} is {shapes[source]}; a rung is "
