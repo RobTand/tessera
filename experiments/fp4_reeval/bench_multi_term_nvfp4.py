@@ -57,10 +57,10 @@ def accuracy(model, capture):
             weight = stock_planes(w, 2688 / w.float().abs().max())
             decoded = dequantize_nvfp4_weight(weight)
             bf16 = (inputs @ w.T).double()
-            ceiling = (inputs.double() @ decoded.T).bfloat16().double()
+            ceiling = round_fp64_to_bf16(inputs.double() @ decoded.T).double()
             scale8 = inputs.float().abs().amax(-1, keepdim=True) / 448
             fp8 = (inputs / torch.where(scale8 == 0, 1., scale8)).clamp(-448, 448).to(torch.float8_e4m3fn)
-            predictions = {"W4A16": ceiling, "W4A8": ((fp8.double()*scale8) @ decoded.T).bfloat16()}
+            predictions = {"W4A16": ceiling, "W4A8": round_fp64_to_bf16((fp8.double()*scale8) @ decoded.T)}
             # Use the static input multiplier from the routed E2M1 geometry benchmark.
             static = torch.full((), 896., device=x.device)
             aq, asc, _ = stock_planes(inputs, static)
