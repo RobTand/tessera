@@ -268,22 +268,50 @@ struct Fusion {
     int top = 0, planned = 0;
 };
 
-static void fused_quant_parity(Params a, int NT, LaunchShape shape, const std::vector<float>& unwritten, int partial_offset) {
-    const int width = a.rows, routes = a.routes;
+static void fused_parity(Params a, int P, int NT, LaunchShape shape, int guard,
+                         const std::vector<int>& sorted, const std::vector<float>& unwritten, int partial_offset) {
+    const int width = a.rows, routes = a.routes, tokens = routes / a.top_k;
     Buffer<float> fresh(unwritten);
     a.partials = fresh.size ? fresh.ptr + partial_offset : nullptr;
     auto* reference = a.out;
     a.out = nullptr;
-    using namespace tessera::rdna;
-    constexpr float global = 1.75f;
-    std::vector<uint8_t> codes(routes * width / 2 + 16, 0xd3), scales(routes * width / 16 + 2, 0xa5);
-    Buffer<uint8_t> rq(codes), rs(scales), q(codes), s(scales);
-    hipLaunchKernelGGL(rdna_e2m1_group16_ue4m3_static_kernel<hip_bfloat16>, dim3(routes), dim3(quant_threads),
-                       0, nullptr, reinterpret_cast<const hip_bfloat16*>(reference), rq.ptr + 8, rs.ptr + 1, width, global);
-    check(hipGetLastError());
-    check(launch(a, 2, NT, false, nullptr, shape, {q.ptr + 8, s.ptr + 1, global}));
-    equal("fused gate/up codes and canaries", q.read(), rq.read());
-    equal("fused gate/up scales and canaries", s.read(), rs.read());
+    if (P == 2) {
+        using namespace tessera::rdna;
+        constexpr float global = 1.75f;
+        std::vector<uint8_t> codes(routes * width / 2 + 16, 0xd3), scales(routes * width / 16 + 2, 0xa5);
+        Buffer<uint8_t> rq(codes), rs(scales), q(codes), s(scales);
+        hipLaunchKernelGGL(rdna_e2m1_group16_ue4m3_static_kernel<hip_bfloat16>, dim3(routes), dim3(quant_threads),
+                           0, nullptr, reinterpret_cast<const hip_bfloat16*>(reference), rq.ptr + 8, rs.ptr + 1, width, global);
+        check(hipGetLastError());
+        check(launch(a, P, NT, false, nullptr, shape, {q.ptr + 8, s.ptr + 1, global}));
+        equal("fused gate/up codes and canaries", q.read(), rq.read());
+        equal("fused gate/up scales and canaries", s.read(), rs.read());
+    } else {
+        std::vector<uint16_t> want(tokens * width + guard + 1, 0xdead), shared(tokens * width + 1);
+        for (size_t i = 0; i < shared.size(); ++i) shared[i] = bf16((int(i % 71) - 35) / 8.f);
+        if (a.top_k == 4) std::fill_n(shared.begin() + 1, shared.size() - 1, bf16(-1.f));
+        Buffer<uint16_t> ref(want), h(shared);
+        std::vector<int> index(routes, -1);
+        Buffer<int> inverse(shape.splits > 1 ? index : std::vector<int>{});
+        Buffer<uint16_t> scratch(std::vector<uint16_t>(shape.splits == 1 ? routes * width : 0, 0x7fff));
+        a.out = scratch.ptr;
+        for (auto* add : {static_cast<uint16_t*>(nullptr), h.ptr + 1}) {
+            Buffer<uint16_t> dest(want);
+            check(sum_routes(reference, add, ref.ptr + guard, tokens, a.top_k, width, nullptr));
+            check(launch(a, 1, NT, false, nullptr, shape, {}, {dest.ptr + guard, add, inverse.ptr}));
+            equal("fused token sum and canaries", dest.read(), ref.read());
+            if (a.top_k == 4) {
+                auto result = dest.read();
+                std::vector<uint16_t> first{result[guard], result[guard + width], result[guard + 2*width]};
+                equal("top-k order, shared rounding, route rounding", first,
+                      {bf16(add ? 0.f : 1.f), bf16(add ? 0.f : 1.f), bf16(add ? -1.f : 0.f)});
+            }
+        }
+        if (shape.splits > 1) {
+            for (int pos = 0; pos < routes; ++pos) index[sorted[pos]] = pos;
+            equal("producer inverse permutation", inverse.read(), index);
+        }
+    }
 }
 
 // One reference wave computes 16 output columns for a single activation row.
@@ -357,6 +385,12 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
     const bool positive_splits = expect_collapse || (rdna3 && shape.splits > 1 && !forced.mt && !fusion.top);
     for (auto& x : tables) x = uint8_t(gen()) & (positive_splits ? 0x77 : 0xff);
     for (auto& x : scales) x = (int(gen() % 23) + 3) * .0713f;
+    bool ordered = P == 1 && fusion.top == 4;
+    if (ordered) {
+        std::fill(tables.begin(), tables.end(), 0x22);
+        std::fill(lut.begin(), lut.end(), 0x38);
+        std::fill(scales.begin(), scales.end(), 1.75f);
+    }
     bool edges = fusion.top && P == 2 && NT == 2;
     if (edges) {
         for (int e = 0; e < E; ++e) {
@@ -458,6 +492,18 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
         std::fill_n(x.begin(), K/2, 0xaa);
         std::fill_n(as.begin(), G, 0x38);
     }
+    if (fusion.top && P == 1)
+        for (int pos = 0; pos < routes; ++pos) if (sorted[pos] & 1) weights[pos] = -weights[pos];
+    if (ordered) {
+        std::fill(x.begin(), x.end(), 0x22);
+        std::fill(as.begin(), as.end(), 0x38);
+        const float sums[][4] = {{16777216.f, 1.f, -16777216.f, 1.f}, {1.f, 1.f/256, 0, 0},
+                                 {1.f + 1.f/512, -1.f, 0, 0}};
+        for (int pos = 0; pos < routes; ++pos) {
+            int f = sorted[pos];
+            if (f / top < 3) weights[pos] = sums[f / top][f % top] / K;
+        }
+    }
     // Canaries surround the output. In particular M=0 must leave both intact.
     if (!guard) guard = N % 4 == 0 ? 4 : 1;
     std::vector<uint16_t> expected(routes * N + guard + 1, 0xdead);
@@ -498,7 +544,7 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
                 std::exit(1);
             }
         }
-        fused_quant_parity(a, NT, shape, unwritten, partial_offset);
+        fused_parity(a, P, NT, shape, guard, sorted, unwritten, partial_offset);
         return;
     }
     if (expect_collapse) {
@@ -674,6 +720,11 @@ int main() {
             int live = e == 4 && planned > 1 ? 2 : 0;
             exercise(L, e, 2, m == 8 ? 2 : 1, m, 0, false, false, 2.125f, 64, m == 8 ? 80 : 144,
                      live, 0, m == 8 && L == 14 ? 1 : 0, false, 0, 0, 0, {e == 1 ? 1 : 2, planned});
+        }
+        for (int top : {1, 2, 4}) for (int live : {1, 2}) {
+            if (planned == 1 && live == 2) continue;
+            exercise(L, 4, 1, 1, 5, 1, false, false, INFINITY, 64, top == 1 ? 78 : 80,
+                     planned == 1 ? 0 : live, 0, 0, false, 0, 0, 0, {top, planned});
         }
     }
     std::printf("PASS %zu E2M1 nibbles and BF16 outputs\n", comparisons);

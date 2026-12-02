@@ -18,7 +18,7 @@ struct Params {
     const float* weight_global;
     union { const float* route_weight; float output_global; };
     const int32_t *offsets, *sorted, *prefix;
-    union { uint8_t* dump; uint8_t* out_scales; };
+    union { uint8_t* dump; uint8_t* out_scales; int* inverse; };
     union { uint16_t* out; uint8_t* out_codes; };
     int experts, table_experts, rows, groups, window, routes, top_k, a_row_mode;
     float limit, input_global;
@@ -36,12 +36,23 @@ __device__ __forceinline__ QuantOutput quant_output(const Args& p) {
     return {p.out_codes, p.out_scales, p.output_global};
 }
 
+struct TokenOutput {
+    uint16_t* out;
+    const uint16_t* shared;
+    int* inverse;
+};
+
 __device__ __forceinline__ uint16_t round_bf16(float x) {
     uint32_t u = __float_as_uint(x);
     if ((u & 0x7fffffff) > 0x7f800000) return 0x7fff;
     return (u + 0x7fff + ((u >> 16) & 1)) >> 16;
 }
 __device__ __forceinline__ float widen(uint16_t x) { return __uint_as_float(uint32_t(x) << 16); }
+
+__device__ __forceinline__ uint16_t finish_sum(float acc, const uint16_t* shared, int64_t at) {
+    uint16_t sum = round_bf16(acc);
+    return shared ? round_bf16(__fadd_rn(widen(shared[at]), widen(sum))) : sum;
+}
 
 template<class Args>
 __device__ __forceinline__ int arow(const Args& p, int pos, int flat) {
@@ -216,15 +227,15 @@ __device__ __forceinline__ int run_end(const int* prefix, int s, int last, int r
 #endif
 
 // The two BF16 operations retain their projection counts in the kernel ABI.
-enum Operation { Down = 1, GateUp, GateQuant };
+enum Operation { Down = 1, GateUp, GateQuant, DownPartials };
 
-constexpr int projection_count(int op) { return op == GateQuant ? GateUp : op; }
+constexpr int projection_count(int op) { return op == GateUp || op == GateQuant ? 2 : 1; }
 
 template<int L, int Op, int NT, int MT, bool Dump>
 __global__ __launch_bounds__(128) void kernel(Params launch, unsigned items) {
 #if defined(TESSERA_RDNA_GFX11) || defined(TESSERA_RDNA_GFX12)
     constexpr int P = projection_count(Op);
-    static_assert(!Dump || Op != GateQuant);
+    static_assert(!Dump || Op == Down || Op == GateUp);
     constexpr int size = 1 << L, bm = 16 * MT;
     extern __shared__ __align__(16) uint8_t table[];
     int tid = threadIdx.x, lane = tid % 32, wave = tid / 32;
@@ -265,9 +276,14 @@ __global__ __launch_bounds__(128) void kernel(Params launch, unsigned items) {
             __syncthreads();
             loaded_expert = physical_expert;
         }
-        const Ratios<P> scale(setup, e, !Dump && splits == 1);
+        const Ratios<P> scale(setup, e, !Dump && Op != DownPartials && splits == 1);
         uint16_t lut[P];
         const int available = end - begin;
+        if constexpr (Op == DownPartials) {
+            // Tile zero of slice zero visits each sorted route once, including after live collapse.
+            if (!slice && !range.first && tid < bm && tid < available)
+                setup.inverse[setup.sorted[begin + tid]] = begin + tid;
+        }
         int a_rows[MT];
         if constexpr (!Dump) {
             #pragma unroll
@@ -386,7 +402,7 @@ __global__ __launch_bounds__(128) void kernel(Params launch, unsigned items) {
                         int offset = 16 * m + Wmma::wmma_c_row(lane, i);
                         if (offset >= available) continue;
                         int pos = begin + offset;
-                        if (splits > 1) {
+                        if (Op == DownPartials || splits > 1) {
                             #pragma unroll
                             for (int proj = 0; proj < P; ++proj)
                                 out.partials[((int64_t(slice * P + proj) * out.routes + pos) * out.rows) + n] = acc[proj][m][i];
@@ -407,6 +423,31 @@ __global__ __launch_bounds__(128) void kernel(Params launch, unsigned items) {
 #endif
 }
 
+#if defined(TESSERA_RDNA_GFX11) || defined(TESSERA_RDNA_GFX12)
+template<int P, int V, bool Token>
+__device__ __forceinline__ Vec<uint16_t, V> reduce_route(const Params& p, int splits, int pos, unsigned n) {
+    int64_t count = int64_t(p.routes) * p.rows;
+    Vec<float, V> acc[P] = {};
+    for (int slice = 0; slice < splits; ++slice) {
+        #pragma unroll
+        for (int proj = 0; proj < P; ++proj) {
+            auto src = p.partials + (slice * P + proj) * count + int64_t(pos) * p.rows + n;
+            Vec<float, V> v;
+            __builtin_memcpy(&v, __builtin_assume_aligned(src, sizeof(v)), sizeof(v));
+            // A collapsed producer passes its WMMA result directly to the BF16 epilogue.
+            if (Token && splits == 1) acc[proj] = v;
+            else acc[proj] += v;
+        }
+    }
+    int e = p.offsets ? expert_for(p.offsets, p.experts, pos) : 0;
+    const Ratios<P> scale(p, e);
+    Vec<uint16_t, V> result;
+    #pragma unroll
+    for (int j = 0; j < V; ++j) result[j] = output<P>(p, acc[0][j], acc[P-1][j], scale, pos);
+    return result;
+}
+#endif
+
 template<int P, int V, bool Quant>
 __device__ __forceinline__ void reduce_rows(Params p, int splits, unsigned chunks) {
 #if defined(TESSERA_RDNA_GFX11) || defined(TESSERA_RDNA_GFX12)
@@ -418,22 +459,7 @@ __device__ __forceinline__ void reduce_rows(Params p, int splits, unsigned chunk
         int pos = block / chunks;
         unsigned n = ((block % chunks) * blockDim.x + threadIdx.x) * V;
         if (n >= p.rows) continue;
-        int64_t count = int64_t(p.routes) * p.rows;
-        Vec<float, V> acc[P] = {};
-        for (int slice = 0; slice < splits; ++slice) {
-            #pragma unroll
-            for (int proj = 0; proj < P; ++proj) {
-                auto src = p.partials + (slice * P + proj) * count + int64_t(pos) * p.rows + n;
-                Vec<float, V> v;
-                __builtin_memcpy(&v, __builtin_assume_aligned(src, sizeof(v)), sizeof(v));
-                acc[proj] += v;
-            }
-        }
-        int e = p.offsets ? expert_for(p.offsets, p.experts, pos) : 0;
-        const Ratios<P> scale(p, e);
-        Vec<uint16_t, V> result;
-        #pragma unroll
-        for (int j = 0; j < V; ++j) result[j] = output<P>(p, acc[0][j], acc[P-1][j], scale, pos);
+        auto result = reduce_route<P, V, false>(p, splits, pos, n);
         if constexpr (Quant) {
             write_quant<V>(quant_output(p), int64_t(pos) * p.rows + n, result);
         } else {
@@ -455,6 +481,30 @@ __global__ void reduce_splits_quant(Params p, int splits, unsigned chunks) {
     reduce_rows<2, V, true>(p, splits, chunks);
 }
 
+template<int V>
+__global__ void reduce_splits_token_sum(Params p, int splits, unsigned chunks, TokenOutput token) {
+#if defined(TESSERA_RDNA_GFX11) || defined(TESSERA_RDNA_GFX12)
+    splits = routed_live_splits<1>(p, p.prefix[p.experts], (unsigned(p.rows) + 63) / 64, splits);
+    unsigned tokens = unsigned(p.routes) / unsigned(p.top_k);
+    for (uint64_t block = blockIdx.x; block < uint64_t(tokens) * chunks; block += gridDim.x) {
+        unsigned t = block / chunks, n = ((block % chunks) * blockDim.x + threadIdx.x) * V;
+        if (n >= p.rows) continue;
+        Vec<float, V> acc{};
+        for (int k = 0; k < p.top_k; ++k) {
+            int pos = token.inverse[t * p.top_k + k];
+            auto route = reduce_route<1, V, true>(p, splits, pos, n);
+            #pragma unroll
+            for (int j = 0; j < V; ++j) acc[j] = __fadd_rn(acc[j], widen(route[j]));
+        }
+        int64_t at = int64_t(t) * p.rows + n;
+        Vec<uint16_t, V> result;
+        #pragma unroll
+        for (int j = 0; j < V; ++j) result[j] = finish_sum(acc[j], token.shared, at + j);
+        __builtin_memcpy(__builtin_assume_aligned(token.out + at, sizeof(result)), &result, sizeof(result));
+    }
+#endif
+}
+
 template<int Op, int NT, int MT, bool Dump>
 inline const void* window_kernel(int window) {
     #define RDNA_WINDOW(L) case L: return reinterpret_cast<const void*>(kernel<L, Op, NT, MT, Dump>)
@@ -467,7 +517,7 @@ inline const void* window_kernel(int window) {
 
 template<int Op, int NT>
 inline const void* tile_kernel(int window, int mt, bool dump) {
-    if constexpr (Op != GateQuant)
+    if constexpr (Op == Down || Op == GateUp)
         if (dump) return window_kernel<Op, NT, 1, true>(window);
     if (mt == 1) return window_kernel<Op, NT, 1, false>(window);
     if (mt == 2) return window_kernel<Op, NT, 2, false>(window);
@@ -518,18 +568,27 @@ inline hipError_t device_shape(int device, int window, int nt, int rows, int rou
     return status;
 }
 
+inline hipError_t sum_routes(const uint16_t*, const uint16_t*, uint16_t*, int, int, int, hipStream_t);
+
 inline hipError_t launch(Params p, int projections, int tables, bool dump, hipStream_t stream,
-                         LaunchShape shape, QuantOutput quant = {}) {
+                         LaunchShape shape, QuantOutput quant = {}, TokenOutput token = {}) {
     if ((quant.codes || quant.scales) && (!quant.codes || !quant.scales || quant_error(projections, p.rows, quant.global) ||
-                                         (tables != 1 && tables != 2) || dump))
+                                         (tables != 1 && tables != 2) || dump || token.out))
         return hipErrorInvalidValue;
     if (!shape.tiles) return hipSuccess;
+    if (token.out && (projections != 1 || tables != 1 || !p.prefix || !p.sorted || !p.offsets || !p.route_weight ||
+                      p.top_k < 1 || p.routes % p.top_k || dump ||
+                      (shape.splits > 1 ? !token.inverse : !p.out))) return hipErrorInvalidValue;
     if (shape.splits > 1 && !p.partials) return hipErrorInvalidValue;
+    const bool split_tokens = token.out && shape.splits > 1;
     const void* fn;
     if (quant.codes) {
         p.out_codes = quant.codes; p.out_scales = quant.scales; p.output_global = quant.global;
         fn = tables == 1 ? tile_kernel<GateQuant, 1>(p.window, shape.mt, false)
                          : tile_kernel<GateQuant, 2>(p.window, shape.mt, false);
+    } else if (split_tokens) {
+        p.inverse = token.inverse;
+        fn = tile_kernel<DownPartials, 1>(p.window, shape.mt, false);
     } else fn = selected_kernel(p.window, projections, tables, shape.mt, dump);
     if (!fn) return hipErrorInvalidValue;
     unsigned items = shape.tiles / ((p.rows - 1) / 64 + 1);
@@ -539,19 +598,22 @@ inline hipError_t launch(Params p, int projections, int tables, bool dump, hipSt
     p.lds_bytes = int(bytes);
     void* args[] = {&p, &items};
     auto status = hipLaunchKernel(fn, dim3(shape.blocks, shape.splits), dim3(128), args, bytes, stream);
+    if (status == hipSuccess && token.out && !split_tokens)
+        return sum_routes(p.out, token.shared, token.out, p.routes / p.top_k, p.top_k, p.rows, stream);
     if (status != hipSuccess || shape.splits == 1) return status;
     unsigned chunks = (unsigned(p.rows) + 127) / 128;
-    auto blocks = int64_t(p.routes) * chunks;
+    auto blocks = int64_t(split_tokens ? p.routes / p.top_k : p.routes) * chunks;
     dim3 grid(unsigned(blocks < INT32_MAX ? blocks : INT32_MAX));
     auto reduce = [&](auto tag) {
         constexpr int V = decltype(tag)::value;
         const void* fn;
-        if (quant.codes) fn = reinterpret_cast<const void*>(reduce_splits_quant<V>);
+        if (split_tokens) fn = reinterpret_cast<const void*>(reduce_splits_token_sum<V>);
+        else if (quant.codes) fn = reinterpret_cast<const void*>(reduce_splits_quant<V>);
         else fn = reinterpret_cast<const void*>(projections == 1 ? reduce_splits<1, V> : reduce_splits<2, V>);
-        void* args[] = {&p, &shape.splits, &chunks};
+        void* args[] = {&p, &shape.splits, &chunks, &token};
         return hipLaunchKernel(fn, grid, dim3(128 / V), args, 0, stream);
     };
-    uintptr_t dest = quant.codes ? uintptr_t(quant.codes) : uintptr_t(p.out);
+    uintptr_t dest = quant.codes ? uintptr_t(quant.codes) : uintptr_t(split_tokens ? token.out : p.out);
     if (reducer_vec_width(p.rows, dest, uintptr_t(p.partials)) == 4) return reduce(std::integral_constant<int, 4>{});
     return reduce(std::integral_constant<int, 1>{});
 }
@@ -562,8 +624,7 @@ __global__ void sum_kernel(const uint16_t* routed, const uint16_t* shared, uint1
         const uint16_t* row = routed + i / width * top_k * width + i % width;
         float acc = 0;
         for (int j = 0; j < top_k; ++j) acc = __fadd_rn(acc, widen(row[int64_t(j) * width]));
-        uint16_t sum = round_bf16(acc);
-        out[i] = shared ? round_bf16(__fadd_rn(widen(shared[i]), widen(sum))) : sum;
+        out[i] = finish_sum(acc, shared, i);
     }
 }
 
@@ -603,7 +664,8 @@ at::Tensor aligned(const at::Tensor& t, uintptr_t bytes) {
 
 void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at::Tensor out,
          int rows, int window, int top_k, float limit, float input_global, int routed_bm,
-         const std::optional<at::Tensor>& out_scales, float output_global) {
+         const std::optional<at::Tensor>& out_scales, float output_global, bool sum_tokens,
+         const std::optional<at::Tensor>& shared) {
     TORCH_CHECK(out.is_cuda() && out.is_contiguous(), "RDNA requires contiguous ROCm output");
     const c10::DeviceGuard guard(out.device());
     require_planes(wire, out); require_planes(inputs, out); require_planes(routing, out);
@@ -614,8 +676,11 @@ void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at:
     if (out_scales) {
         const char* error = quant_error(proj, rows, output_global);
         TORCH_CHECK(!error, error);
-        TORCH_CHECK(!inputs.empty(), "quantized SwiGLU requires gate/up activations");
+        TORCH_CHECK(!inputs.empty() && !sum_tokens, "quantized SwiGLU requires gate/up activations");
     }
+    TORCH_CHECK(!sum_tokens || (proj == 1 && !routing.empty() && !inputs.empty()),
+                "routed_down_sum requires one projection and a route index");
+    TORCH_CHECK(!shared || sum_tokens, "shared requires a token sum");
     TORCH_CHECK(std::isfinite(input_global) && input_global > 0, "input_global must be finite and positive in FP32");
     TORCH_CHECK(rows > 0 && rows % 2 == 0 && window >= 10 && window <= 14 && groups > 0 && e > 0 &&
                 top_k > 0 && (proj == 1 || proj == 2) && (nt == 1 || nt == proj), "invalid W4A4 dimensions");
@@ -628,8 +693,9 @@ void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at:
     p.weight_global = wire[8].const_data_ptr<float>();
     p.experts = e; p.table_experts = tables.size(0); p.groups = groups; p.rows = rows; p.window = window;
     p.top_k = top_k; p.a_row_mode = !routing.empty() && proj == 1; p.limit = limit; p.input_global = input_global;
-    at::Tensor x, partials;
+    at::Tensor x, partials, inverse, routed;
     QuantOutput quant{};
+    TokenOutput token{};
     bool dump = inputs.empty();
     if (dump) {
         TORCH_CHECK(out.sizes() == at::IntArrayRef({e, proj, rows, 16LL*groups}), "invalid dump shape");
@@ -637,8 +703,10 @@ void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at:
     } else {
         TORCH_CHECK(inputs.size() == 2 && out.dim() == 2 && out.size(1) == (out_scales ? rows / 2 : rows),
                     "invalid W4A4 output shape");
-        TORCH_CHECK(out.size(0) <= INT32_MAX && out.size(0) % top_k == 0, "invalid W4A4 route count");
-        p.routes = out.size(0);
+        const int factor = sum_tokens ? top_k : 1;
+        TORCH_CHECK(out.size(0) <= INT32_MAX / factor && (sum_tokens || out.size(0) % top_k == 0),
+                    "invalid W4A4 route count");
+        p.routes = out.size(0) * factor;
         int m = p.a_row_mode ? p.routes : p.routes / top_k;
         TORCH_CHECK(inputs[0].sizes() == at::IntArrayRef({m, 8LL*groups}) && inputs[0].scalar_type() == at::kByte,
                     "activation codes require uint8 [input rows, K/2]");
@@ -653,28 +721,43 @@ void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at:
                         out_scales->sizes() == at::IntArrayRef({p.routes, rows / 16}), "invalid output scales");
             quant = {out.mutable_data_ptr<uint8_t>(), out_scales->mutable_data_ptr<uint8_t>(), output_global};
         } else {
-            p.out = reinterpret_cast<uint16_t*>(out.mutable_data_ptr<at::BFloat16>());
+            auto dest = reinterpret_cast<uint16_t*>(out.mutable_data_ptr<at::BFloat16>());
+            if (sum_tokens) token.out = dest;
+            else p.out = dest;
+        }
+        if (shared) {
+            TORCH_CHECK(shared->device() == out.device() && shared->is_contiguous() &&
+                        shared->scalar_type() == at::kBFloat16 && shared->sizes() == out.sizes(),
+                        "shared requires contiguous BF16 [tokens, rows] on the output device");
+            token.shared = reinterpret_cast<const uint16_t*>(shared->const_data_ptr<at::BFloat16>());
         }
         if (routing.empty()) {
             TORCH_CHECK(e == 1 && top_k == 1 && !routed_bm, "dense needs one expert");
         } else {
             TORCH_CHECK((routed_bm == 16 || routed_bm == 32 || (proj == 1 && routed_bm == 64)) && routing.size() == (proj == 1 ? 4 : 3)
                         && routing[0].numel() == e+1 && routing[1].numel() == p.routes &&
-                        routing[2].numel() == e+1, "invalid route index");
+                        routing[2].numel() == e+1 && (proj != 1 || routing[3].numel() == p.routes), "invalid route index");
             p.offsets = routing[0].const_data_ptr<int32_t>(); p.sorted = routing[1].const_data_ptr<int32_t>();
             p.prefix = routing[2].const_data_ptr<int32_t>();
             if (proj == 1) p.route_weight = routing[3].const_data_ptr<float>();
         }
     }
     LaunchShape shape;
-    // The BF16 producer sets the split order for quantized SwiGLU.
+    // The BF16 producer sets the split order for both fused outputs.
     C10_HIP_CHECK(device_shape(out.device().index(), window, nt, rows, p.routes, e, proj, groups,
                                routed_bm, dump, shape));
     if (shape.splits > 1) {
         partials = at::empty({shape.splits, proj, p.routes, rows}, out.options().dtype(at::kFloat));
         p.partials = partials.mutable_data_ptr<float>();
+        if (sum_tokens) {
+            inverse = at::empty({p.routes}, out.options().dtype(at::kInt));
+            token.inverse = inverse.mutable_data_ptr<int>();
+        }
+    } else if (sum_tokens) {
+        routed = at::empty({p.routes, rows}, out.options());
+        p.out = reinterpret_cast<uint16_t*>(routed.mutable_data_ptr<at::BFloat16>());
     }
-    C10_HIP_CHECK(launch(p, proj, nt, dump, c10::hip::getCurrentHIPStream(), shape, quant));
+    C10_HIP_CHECK(launch(p, proj, nt, dump, c10::hip::getCurrentHIPStream(), shape, quant, token));
 }
 
 void reduce(const at::Tensor& routed, const Tensors& shared, at::Tensor out, int top_k) {
@@ -695,7 +778,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     using pybind11::arg;
     m.def("run", &run, arg("wire"), arg("inputs"), arg("routing"), arg("out"), arg("rows"), arg("window"),
           arg("top_k"), arg("limit"), arg("input_global"), arg("routed_bm"), arg("out_scales") = pybind11::none(),
-          arg("output_global") = 1.f);
+          arg("output_global") = 1.f, arg("sum_tokens") = false, arg("shared") = pybind11::none());
     m.def("reduce", &reduce);
 }
 #endif

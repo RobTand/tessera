@@ -65,21 +65,21 @@ def main():
                 reducers.add(("bf16", p, width))
                 print(f"reducer {args.target} P={p} V={width} VGPRs={regs} SGPRs={scalar_regs} LDS={lds} private={private} "
                       f"SGPR_spills={sgprs} VGPR_spills={vgprs}", flush=True)
-            fused = re.search(r"reduce_splits_(quant)ILi(\d+)E", name)
+            fused = re.search(r"reduce_splits_(quant|token_sum)ILi(\d+)E", name)
             if fused:
                 mode, width = fused.groups()
-                reducers.add((mode, 2, int(width)))
+                reducers.add((mode, 2 if mode == "quant" else 1, int(width)))
                 print(f"{mode} reducer {args.target} V={width} VGPRs={regs} SGPRs={scalar_regs} LDS={lds}", flush=True)
-        if reducers != {(mode, p, v) for mode, p in (("bf16", 1), ("bf16", 2), ("quant", 2))
+        if reducers != {(mode, p, v) for mode, p in (("bf16", 1), ("bf16", 2), ("quant", 2), ("token_sum", 1))
                         for v in (1, 4)}:
             failures.append(f"unexpected reducers {reducers}")
-        variants, fused_tiles = set(), set()
+        variants = {output: set() for output in ("bf16", "quant", "partials")}
         print("arch,L,projections,tables,M_tiles,dump,static_LDS_bytes,VGPRs_used,next_free_VGPR,private_bytes,SGPR_spills,VGPR_spills,SGPRs_used,output", flush=True)
         for match in re.finditer(r"\.amdhsa_kernel (\w*2a46kernelILi(\d+)ELi(\d+)ELi(\d+)ELi(\d+)ELb([01])\w*)\n"
                                  r"(.*?)\.end_amdhsa_kernel", text, re.S):
             name, window, op, tables, mt, dump, metadata = match.groups()
             projections, output = {"1": (1, "bf16"), "2": (2, "bf16"),
-                                   "3": (2, "quant")}[op]
+                                   "3": (2, "quant"), "4": (1, "partials")}[op]
             fused, dump = output != "bf16", int(dump)
             lds, next_free, private = [int(re.search(rf"\.amdhsa_{field} (\d+)", metadata)[1])
                                    for field in ("group_segment_fixed_size", "next_free_vgpr", "private_segment_fixed_size")]
@@ -93,7 +93,7 @@ def main():
             stream = args.target == "gfx1201" and mt == "1" and not dump
             if bool(nt) != stream or len(nt) > int(projections) or set(nt) - {"b128", "dwordx4"}:
                 failures.append(f"{variant}: unexpected non-temporal loads {nt}")
-            (fused_tiles if fused else variants).add(variant)
+            variants[output].add(variant)
             if args.baseline and not fused and baseline.pop(name, None) != (isa(text, name, match.start()), next_free):
                 failures.append(f"{variant}: BF16/dump producer ISA or VGPR allocation changed")
             print(args.target, *variant, lds, vgprs, next_free, private, sgpr_spills, vgpr_spills, sgprs,
@@ -101,17 +101,17 @@ def main():
         expected = {(l, p, nt, mt, d) for l in range(10, 15) for p in (1, 2)
                     for nt in range(1, p + 1) for d in (0, 1)
                     for mt in ((1,) if d else (1, 2, 4))}
-        if variants != expected:
-            raise ValueError(f"missing or unexpected RDNA kernel variants: {expected ^ variants}")
+        for output, roster in variants.items():
+            wanted = expected if output == "bf16" else {
+                v for v in expected if v[1] == (2 if output == "quant" else 1) and not v[-1]}
+            if roster != wanted:
+                failures.append(f"missing or unexpected {output} producers: {wanted ^ roster}")
         if baseline:
             failures.append(f"missing baseline kernels {sorted(baseline)}")
-        expected_fused = {v for v in expected if v[1] == 2 and not v[-1]}
-        if fused_tiles != expected_fused:
-            failures.append(f"missing or unexpected fused producers {expected_fused ^ fused_tiles}")
         if failures:
             raise ValueError("\n".join(failures))
         if args.baseline:
-            print(f"PASS {args.target}: {len(variants)} identical BF16/dump producer instruction streams and VGPR allocations")
+            print(f"PASS {args.target}: {len(variants['bf16'])} identical BF16/dump producer instruction streams and VGPR allocations")
         if not args.compile_only:
             binary = Path(tmp) / "test_rdna_regdirect_a4"
             subprocess.run([*common, "-o", binary], check=True)
