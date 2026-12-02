@@ -12,6 +12,11 @@ import pytest
 
 torch = pytest.importorskip("torch")
 from tessera.regdirect_routed import SUPPORTED_RATES, fragment_stack, history_lanes
+from tessera.sm86_regdirect import Routing
+
+
+class SlottedRouting(Routing):
+    __slots__ = ("marker",)
 
 
 def planes(mode=2, rates=(4, 3, 4, 3), rows=129):
@@ -188,3 +193,27 @@ def test_routing_copy_restores_independent_lock(paired, restore):
         assert torch.equal(restored._sorted, routing._sorted)
         assert torch.equal(restored._items, routing._items)
         assert restored._paired_items.tolist() == [[0, 0, 16], [0, 16, 32], [0, 32, 33]]
+
+
+def restore_legacy_slots(routing):
+    state = vars(routing).copy()
+    del state["_paired_lock"], state["_spans"]
+    state["_paired_items"] = routing._paired_items
+    restored = object.__new__(type(routing))
+    restored.__setstate__((state, {"marker": routing.marker}))
+    return restored
+
+
+@pytest.mark.parametrize("restore", [copy, deepcopy, lambda r: pickle.loads(pickle.dumps(r)), restore_legacy_slots],
+                         ids=["copy", "deepcopy", "pickle", "legacy"])
+def test_routing_copy_preserves_subclass_slots(restore):
+    from tessera import sm86_regdirect as rd
+
+    base = rd.routes(torch.zeros((33, 1), dtype=torch.int32), 1, device="cpu")
+    routing = SlottedRouting(base.experts, base.tokens, base.top_k, base._sorted, base._items, base._spans)
+    object.__setattr__(routing, "marker", ["slot state"])
+    restored = restore(routing)
+    assert type(restored) is SlottedRouting
+    assert restored.marker == ["slot state"]
+    assert restored._paired_lock is not routing._paired_lock
+    assert restored._paired_items.tolist() == [[0, 0, 16], [0, 16, 32], [0, 32, 33]]

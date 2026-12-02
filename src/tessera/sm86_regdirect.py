@@ -1,6 +1,7 @@
 """Ampere FP16 MMA over the T-8 fragment wire. Preparation owns all index planes."""
 from __future__ import annotations
 
+from copyreg import _slotnames
 import ctypes
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -130,14 +131,25 @@ class Routing:
 
     def __getstate__(self):
         state = vars(self).copy()
-        del state["_paired_lock"]
-        return state
+        state.pop("_paired_lock", None)
+        slots = {}
+        for name in _slotnames(type(self)):
+            if name != "_paired_lock":
+                try:
+                    slots[name] = object.__getattribute__(self, name)
+                except AttributeError:
+                    pass
+        return (state, slots) if slots else state
 
     def __setstate__(self, state):
-        self.__dict__.update(state, _paired_lock=Lock())
-        if "_paired_items" in state:
+        attrs, slots = state if isinstance(state, tuple) else (state, {})
+        self.__dict__.update(attrs or {})
+        if "_paired_items" in self.__dict__:
             self.__dict__["_paired"] = self.__dict__.pop("_paired_items")
             self.__dict__.setdefault("_spans", ())
+        for name, value in slots.items():
+            object.__setattr__(self, name, value)
+        object.__setattr__(self, "_paired_lock", Lock())
 
     @property
     def _paired_items(self):
