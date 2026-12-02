@@ -196,6 +196,7 @@ def test_subsequent_sigterm_reaches_previous_handler_in_subprocess(tmp_path):
     # A real signal must never risk interrupting the pytest runner on regression.
     code = r'''
 import os
+import threading
 from pathlib import Path
 import runpy
 import signal
@@ -205,13 +206,17 @@ import pytest
 helpers = runpy.run_path(sys.argv[1])
 patch = pytest.MonkeyPatch()
 seen = []
+received = threading.Event()
 def prior(signum, frame):
     seen.append(signum)
+    received.set()
 original = signal.signal(signal.SIGTERM, prior)
 try:
     owner, evidence, out, calls = helpers['_inert_controller'](Path(sys.argv[2]), patch)
     assert owner.main() == 1
+    assert signal.getsignal(signal.SIGTERM) is prior
     os.kill(os.getpid(), signal.SIGTERM)
+    assert received.wait(10), 'previous handler did not publish its receipt'
     assert seen == [signal.SIGTERM], seen
     assert signal.getsignal(signal.SIGTERM) is prior
     print('previous SIGTERM handler received signal', flush=True)
