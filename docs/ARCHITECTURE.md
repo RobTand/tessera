@@ -1295,7 +1295,10 @@ The producer accepts stack plans with `unit_q256` keyed by canonical original
 projection name without `.weight`. It writes class-ordered checkpoint wires
 and storage-indexed group rung matrices. Export-record `tensor`, `source_tensor`,
 `source_slice.expert` and `expert` retain original-global coordinates;
-`storage_expert` and `wire` name emitted storage. Explicit-plan validation maps
+`storage_expert` and `wire` name emitted storage. For NVFP4 routed stacks,
+`export_serving.py` derives donor `input_global_scale` lookup keys from the
+logical `expert` coordinate and writes each sidecar `input_global_scale`
+tensor beside its storage `wire`. Explicit-plan validation maps
 stored declarations back to the original plan. Source tensor slicing and each
 unit payload/container remain unchanged.
 

@@ -675,10 +675,12 @@ def validate_nvfp4_routed_input_scales(
 ) -> "dict[str, tuple[str, float]]":
     """Validate every planned NVFP4 routed expert projection's static A-side scale.
 
-    The plugin's NVFP4 expert route reads ``experts.{e}.{proj}.input_global_scale``
-    beside each wire and refuses a stack missing any or carrying a non-finite or
-    non-positive value. Runs before output directories are created or any expert is
-    encoded, returning ``{unit['wire']: (scale_key, a_scale)}`` for the write loop.
+    Donor ``--input-scales`` files are keyed by logical expert tensor stem while
+    the plugin's NVFP4 expert route reads ``experts.{storage}.{proj}.input_global_scale``
+    beside each emitted wire and refuses a stack missing any or carrying a
+    non-finite or non-positive value. Runs before output directories are created
+    or any expert is encoded, returning ``{unit['wire']: (scale_key, a_scale)}``
+    for the write loop.
     """
     resolved: dict[str, tuple[str, float]] = {}
     for stack, record in sorted(stack_plan.items()):
@@ -686,18 +688,18 @@ def validate_nvfp4_routed_input_scales(
             continue
         for unit in expert_work_units(stack, record):
             wire = unit["wire"]
-            scale_key = wire[: -len(".wire")] + ".input_global_scale"
-            if scale_key not in input_scales:
+            donor_key = unit["tensor"].removesuffix(".weight") + ".input_global_scale"
+            if donor_key not in input_scales:
                 raise SystemExit(
-                    f"no {scale_key} in {input_scales_source}; W4A4 cannot serve "
+                    f"no {donor_key} in {input_scales_source}; W4A4 cannot serve "
                     f"{unit['stack']} expert {unit['expert']} {unit['projection']} "
                     "(one static input scale per expert projection)")
-            a_scale = input_scales[scale_key]
+            a_scale = input_scales[donor_key]
             if not (math.isfinite(a_scale) and a_scale > 0.0):
                 raise SystemExit(
-                    f"{scale_key} = {a_scale!r} in {input_scales_source} is not a finite positive scale; "
+                    f"{donor_key} = {a_scale!r} in {input_scales_source} is not a finite positive scale; "
                     f"W4A4 cannot serve {unit['stack']} expert {unit['expert']} {unit['projection']}")
-            resolved[wire] = (scale_key, a_scale)
+            resolved[wire] = (wire.removesuffix(".wire") + ".input_global_scale", a_scale)
     return resolved
 
 
