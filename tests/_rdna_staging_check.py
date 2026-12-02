@@ -31,10 +31,12 @@ def assert_stages_and_hashes_transitive_includes(mod, monkeypatch, tmp_path) -> 
     csrc = Path(rdna_quant.__file__).resolve().parent / "serving" / "csrc"
     shadow_pkg = tmp_path / "shadow_pkg"
     shadow_csrc = shadow_pkg / "serving" / "csrc"
-    shutil.copytree(csrc, shadow_csrc)
-    for p in shadow_csrc.iterdir():
-        if p.is_file():
-            p.chmod(0o644)
+    def _copy_writable(src: str, dst: str) -> str:
+        out = shutil.copy2(src, dst)
+        Path(out).chmod(0o644)
+        return out
+
+    shutil.copytree(csrc, shadow_csrc, copy_function=_copy_writable)
 
     build = tmp_path / f"{module_name}{rdna_quant.GUARDED_BUILD_SUFFIX}"
     build.mkdir()
@@ -56,8 +58,8 @@ def assert_stages_and_hashes_transitive_includes(mod, monkeypatch, tmp_path) -> 
         assert call["sources"] == [str(build / entry)]
         assert "--offload-arch=gfx1151" in call["extra_cuda_cflags"]
         expected = local_include_closure(shadow_csrc, entry)
-        staged = {p.name for p in build.iterdir() if p.is_file()}
-        assert expected <= staged, f"{module_name}: missing transitive headers: {expected - staged}"
+        missing = {name for name in expected if not (build / name).is_file()}
+        assert not missing, f"{module_name}: missing transitive headers: {missing}"
         for name in expected:
             assert (build / name).read_bytes() == (shadow_csrc / name).read_bytes()
         # Mutating any file in the transitive include closure must change the cache key.
