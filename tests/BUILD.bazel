@@ -5687,6 +5687,7 @@ ts_py_library(
         "//src/tessera:fused",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/embedding",
+        "//src/tessera:serving/lane",
         "//src/tessera:unit_artifact",
         ":serving_dispatch_support",
     ],

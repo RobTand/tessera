@@ -193,7 +193,7 @@ def _looks_like_moe_layer(layer: torch.nn.Module) -> bool:
 
 
 class TesseraConfig(QuantizationConfig):
-    """``quant_method: "tessera"`` -- the dense routes and the expert route."""
+    """Dispatch declared projections, routed experts and input embeddings."""
 
     def __init__(self, config_groups: Mapping[str, Any], ignore: tuple[str, ...],
                  full_config: Mapping[str, Any]):

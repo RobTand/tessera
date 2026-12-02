@@ -7,7 +7,8 @@ import pytest
 import torch
 from safetensors.torch import load_file, save_file
 
-from serving_dispatch_support import runtime_modules
+from serving_dispatch_support import TESSERA_MODE_ENV, runtime_modules
+from tessera.serving import lane
 from tessera import export_serving
 from tessera.fused import parse_fused
 from tessera.unit_artifact import read_unit_artifact
@@ -33,8 +34,16 @@ def export_vocab(path, monkeypatch, plan, **fields):
     return out
 
 
+@pytest.fixture
+def resident_config(monkeypatch, runtime_modules):
+    lane.reset_for_tests()
+    monkeypatch.setenv(TESSERA_MODE_ENV, "resident")
+    yield runtime_modules
+    lane.reset_for_tests()
+
+
 @pytest.mark.parametrize(("grid", "q256"), [("E4M3", 960), ("BF16", 1792), ("E2M1x2", 896)])
-def test_embedding_wire_gather(tmp_path, monkeypatch, grid, q256, runtime_modules):
+def test_embedding_wire_gather(tmp_path, monkeypatch, grid, q256, resident_config):
     out = export_vocab(tmp_path, monkeypatch, {KEY: {"grid": grid, "q256": q256},
                                                "lm_head.weight": "PASSTHROUGH"})
     from tessera.serving.embedding import prepare_embedding
@@ -55,6 +64,7 @@ def test_embedding_wire_gather(tmp_path, monkeypatch, grid, q256, runtime_module
         price = (totals["per_rank"]["ranks"][index]["items"]["embedding_gather_bytes"]
                  if index < 2 else totals["resident_mode_bytes"])
         assert actual == price
+        assert torch.equal(shard(torch.arange(stop - start)), reference[start:stop])
         assert all(t.shape != reference.shape for t in shard.buffers())
         ids = torch.tensor([[stop - start - 1, 0, 1], [1, 2, 0]], dtype=torch.int32)
         assert torch.equal(shard(ids), reference[ids.long() + start])
@@ -93,7 +103,7 @@ def test_embedding_wire_gather(tmp_path, monkeypatch, grid, q256, runtime_module
             return self.quant_method.embedding(self, ids).masked_fill(~local[..., None], 0)
 
     monkeypatch.setattr(distributed, "get_tensor_model_parallel_world_size", lambda: 2)
-    dispatch = runtime_modules.from_config(config)
+    dispatch = resident_config.from_config(config)
     with pytest.raises(ValueError, match="input VocabParallelEmbedding"):
         dispatch.get_quant_method(ParallelLMHead(), TARGET)
     ids = torch.tensor([95, 63, 0, 64, 64, 1])
