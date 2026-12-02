@@ -727,6 +727,11 @@ int main() {
                      planned == 1 ? 0 : live, 0, 0, false, 0, 0, 0, {top, planned});
         }
     }
+    for (int m : {22, 65}) for (int live : {1, 2, 4}) {
+        // routes = 66 (> 16*4 -> bm=32, MT=2) and 195 (> 32*4 -> bm=64, MT=4, multi-tile/multi-warp inverse map).
+        exercise(12, 4, 1, 1, m, 1, false, false, INFINITY, 64, m == 22 ? 78 : 80,
+                 live, 0, 0, false, 0, 0, 0, {3, 4});
+    }
     std::printf("PASS %zu E2M1 nibbles and BF16 outputs\n", comparisons);
 }
 
