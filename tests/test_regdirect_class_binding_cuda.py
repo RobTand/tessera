@@ -249,3 +249,121 @@ def test_split_k_graphs_share_weights_and_keep_private_partials(two_term_act):
         assert torch.equal(out, torch.full_like(out, value * factor))
     assert part.isnan().all()
     assert not arrive.any()
+
+
+@pytest.mark.parametrize("label,packed", [
+    ("ra_1", 1 | (3 << 4) | (2 << 8)),
+    ("ra_6", 6 | (3 << 4) | (2 << 8)),
+    ("rb_1", 3 | (1 << 4) | (2 << 8)),
+    ("rb_6", 3 | (6 << 4) | (2 << 8)),
+    ("ksa_neg", 3 | (4 << 4) | (-1 << 8)),
+    ("ksa_gt_ks", 3 | (4 << 4) | (5 << 8)),
+])
+@pytest.mark.parametrize("empty_span", [False, True])
+def test_native_forward_refuses_forged_rate_and_preserves_cuda_context(label, packed, empty_span):
+    _, good_args = _native_case(rt=1, parts=1)
+    bad_args = dict(good_args)
+    planes = list(bad_args["payload"])
+    planes[rr.PAYLOAD_FIELDS.index("rate")] = torch.tensor([packed], dtype=torch.int32, device="cuda")
+    bad_args["payload"] = planes
+    if empty_span:
+        bad_args["e1"] = bad_args["e0"]
+    with pytest.raises(RuntimeError, match="rate|ksa"):
+        rr.forward(**bad_args)
+    # The refusal happened on host before launch, so the CUDA context stays clean and usable.
+    rr.forward(**good_args)
+    torch.cuda.synchronize()
+
+
+def test_native_forward_refuses_r3_sized_wire_with_r5_rate():
+    rows, ks, routes = rr.TILE, 4, 4
+    st = make_stack(0, 1, rows, ks, [(3, 3, 4)], 91, "cuda")
+    geom = rr.Geometry(1, 8, 1, 1, 4)
+    part, arrive = rr.scratch(geom, 1, routes, "cuda")
+    x = torch.ones((routes, ks * rr.KSTEP), device="cuda").to(torch.float8_e4m3fn)
+    zeros = torch.zeros(4096, dtype=torch.uint8, device="cuda")
+    planes = [st[name] for name in rr.PAYLOAD_FIELDS[:-1]] + [zeros, part, arrive]
+    planes[rr.PAYLOAD_FIELDS.index("rate")] = torch.tensor([5 | (5 << 4) | (4 << 8)], dtype=torch.int32, device="cuda")
+    with pytest.raises(RuntimeError, match="wire|history"):
+        rr.forward(0, planes, geom, rr.with_zero_row(x), torch.ones(routes, device="cuda"),
+                   torch.tensor([0, routes], dtype=torch.int32, device="cuda"),
+                   torch.arange(routes, dtype=torch.int32, device="cuda"), None,
+                   torch.tensor([0, 1], dtype=torch.int32, device="cuda"), 0, 1,
+                   torch.empty(routes, rows, dtype=torch.bfloat16, device="cuda"),
+                   top_k=1, a_row_mode=0, mul_weight=False, limit=LIMIT)
+    torch.cuda.synchronize()
+
+
+@pytest.mark.parametrize("mode", [0, 2])
+def test_r2_through_r5_graph_capture_and_replay(mode):
+    from fragment_synth import reference_decode
+
+    device = torch.device("cuda")
+    gu_profiles = [(2, 2, 16), (5, 5, 16), (2, 3, 8), (3, 4, 8), (4, 5, 8), (2, 5, 8)]
+    dn_profiles = [(2, 2, 4), (5, 5, 4), (2, 3, 2), (3, 4, 2), (4, 5, 2), (2, 5, 2)]
+    raw = {
+        0: make_stack(0, E, INTER, HIDDEN // 32, gu_profiles, 41, device),
+        2: make_stack(2, E, HIDDEN, INTER // 64, dn_profiles, 42, device),
+    }
+    for st in raw.values():
+        st["table"] = (st["table"].int() % 9 - 4).to(torch.float8_e4m3fn).view(torch.uint8)
+        st["wscale"] = (st["wscale"] * 1024).ceil() / 256
+    stacks = {k: rr.FragmentStack(**st) for k, st in raw.items()}
+    kernel = rr.RegDirectClassKernel(E, TOP_K, device)
+    parameters = {"regdirect": {k: st.planes() for k, st in stacks.items()}}
+    resources = _Resources(kernel, device)
+    stack = stacks[mode]
+    weights = [reference_decode(raw[mode], e).view(torch.float8_e4m3fn).double() for e in range(E)]
+    m = 8
+    ids, w = _ids(m, 51, device)
+    routing = _routing(kernel, parameters, ids, w)
+    g = torch.Generator(device=device).manual_seed(52)
+    arows = m if mode == 0 else m * TOP_K
+    x = torch.randint(-4, 5, (arows, stack.k), device=device, generator=g).to(torch.float8_e4m3fn)
+    a_scale = (torch.arange(arows, device=device) % 5 + 1).float() / 4.0
+    out = torch.zeros(m * TOP_K, stack.rows, dtype=torch.bfloat16, device=device)
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        _run(kernel, resources, parameters, mode, x, a_scale, routing, out, classes=CLASSES)
+    torch.cuda.current_stream().wait_stream(side)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        _run(kernel, resources, parameters, mode, x, a_scale, routing, out, classes=CLASSES)
+    ids2, w2 = _ids(m, 53, device)
+    fresh = _routing(kernel, parameters, ids2, w2)
+    for name in ("offsets", "flat_sorted", "rw_sorted"):
+        getattr(routing, name).copy_(getattr(fresh, name))
+    for bm, prefix in fresh.prefixes.items():
+        routing.prefixes[bm].copy_(prefix)
+    g2 = torch.Generator(device=device).manual_seed(54)
+    x2 = torch.randint(-4, 5, (arows, stack.k), device=device, generator=g2).to(torch.float8_e4m3fn)
+    s2 = (torch.arange(arows, device=device) % 3 + 1).float() / 4.0
+    x.copy_(x2)
+    a_scale.copy_(s2)
+    graph.replay()
+    want = torch.zeros_like(out)
+    _run(kernel, resources, parameters, mode, x, a_scale, fresh, want, classes=CLASSES)
+    torch.cuda.synchronize()
+    assert out.abs().sum() > 0
+    assert torch.equal(out, want)
+    # Independently verify replayed outputs against FP64 reference decode (not just eager self-match).
+    off = fresh.offsets.tolist()
+    for e in range(E):
+        if off[e] == off[e + 1]:
+            continue
+        pos = torch.arange(off[e], off[e + 1], device=device)
+        flat = fresh.flat_sorted[pos].long()
+        arow = flat // TOP_K if mode == 0 else pos
+        yrow = pos if mode == 0 else flat
+        z = (x2.double()[arow] * s2[arow, None] @ weights[e].transpose(1, 2)) * stack.wscale[e, :, None, :]
+        if mode == 2:
+            ref = (z[0] * fresh.rw_sorted[pos, None]).bfloat16()
+            assert torch.equal(out[yrow], ref)
+        else:
+            gate, up = z.bfloat16().double()
+            gate = gate.clamp(max=LIMIT)
+            ref = gate.sigmoid() * gate * up.clamp(-LIMIT, LIMIT)
+            err = 6 * torch.finfo(torch.float32).eps * ref.abs()
+            assert (out[yrow] >= (ref - err).float().bfloat16()).all()
+            assert (out[yrow] <= (ref + err).float().bfloat16()).all()

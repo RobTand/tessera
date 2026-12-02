@@ -4,8 +4,8 @@ A random wire in the layout ``tessera.regdirect_routed`` reads (design note sect
 per expert, per 128-row tile, the units of rate segment A (slots [0, ksa)) then segment B; a unit
 is 8 warps x R words x 32 lanes, word i of lane L at i * 32 + L; lane (g, t) holds pair q = p * 8 + j
 at bit q * 2R (MSB-first), rows 2g and 2g + 1 of the warp's 16 rows, column 8t + j of group p's
-32-column group.  The history block holds, per slot, R words x 8 lanes: lanes (6, t) and (7, t) of a
-block before row 0, i.e. the codes of rows -4..-1 that the column's start state implies.
+32-column group.  The history block holds, per slot, R words x ``history_lanes(R)`` lanes:
+12 lanes (rows -6..-1) for R2, and 8 lanes (rows -4..-1) for R3 through R5.
 
 ``reference_decode`` reads only these planes and the window rule; it does not share code with the
 kernel.  When ``tessera.fragment_wire`` lands, the disk-to-fragment tests replace this generator.
@@ -14,7 +14,9 @@ from __future__ import annotations
 
 import torch
 
-WARPS, TILE, KSTEP, HIST_LANES, WIN = 8, 128, 32, 8, 14
+from tessera.fragment_wire import history_lanes
+
+WARPS, TILE, KSTEP, WIN = 8, 128, 32, 14
 GROUPS = {0: 1, 2: 2}
 TABLES = {0: 2, 2: 1}
 
@@ -34,7 +36,8 @@ def make_stack(mode, experts, rows, ks, profiles, seed, device):
         ra, rb, ksa = profiles[e]
         tile_words = ksa * WARPS * ra * 32 + (ks - ksa) * WARPS * rb * 32
         w = torch.randint(-2**31, 2**31 - 1, (nt * tile_words,), generator=g, device=device, dtype=torch.int32)
-        h = torch.randint(-2**31, 2**31 - 1, (ksa * ra * HIST_LANES + (ks - ksa) * rb * HIST_LANES,),
+        h = torch.randint(-2**31, 2**31 - 1,
+                          (ksa * ra * history_lanes(ra) + (ks - ksa) * rb * history_lanes(rb),),
                           generator=g, device=device, dtype=torch.int32)
         words.append(w); hist.append(h); w0.append(wo); h0.append(ho)
         wo += w.numel(); ho += h.numel()
@@ -71,23 +74,28 @@ def reference_decode(st, e):
     w0, h0 = int(st["expert_word0"][e]), int(st["expert_hist0"][e])
     tile_words = ksa * WARPS * ra * 32 + (ks - ksa) * WARPS * rb * 32
     tiles = st["wire"][w0:w0 + nt * tile_words].reshape(nt, tile_words)
-    for r, lo, n, woff, hoff in ((ra, 0, ksa, 0, h0), (rb, ksa, ks - ksa, ksa * WARPS * ra * 32, h0 + ksa * ra * HIST_LANES)):
+    for r, lo, n, woff, hoff in (
+        (ra, 0, ksa, 0, h0),
+        (rb, ksa, ks - ksa, ksa * WARPS * ra * 32, h0 + ksa * ra * history_lanes(ra)),
+    ):
         if n == 0:
             continue
         seg = tiles[:, woff:woff + n * WARPS * r * 32].reshape(nt, n, WARPS, r, 32)
         f = _lane_fields(seg, r)                         # [T, slot, w, g, t, p, j, row]
         f = f.permute(1, 5, 0, 2, 3, 7, 4, 6)              # slot, p, T, w, g, row, t, j
         f = f.reshape(n, 2, rows, KSTEP)                  # rows n = T*128 + w*16 + 2g + row; col 8t + j
-        hseg = st["hist"][hoff:hoff + n * r * HIST_LANES].reshape(n, r, HIST_LANES)
-        hb = (hseg.to(torch.int64) & 0xFFFFFFFF).movedim(-1, -2)                  # [slot, 8 lanes, R]
+        hl = history_lanes(r)
+        h_groups, h_rows = hl // 4, hl // 2
+        hseg = st["hist"][hoff:hoff + n * r * hl].reshape(n, r, hl)
+        hb = (hseg.to(torch.int64) & 0xFFFFFFFF).movedim(-1, -2)                  # [slot, hl lanes, R]
         sh = 31 - torch.arange(32, device=hb.device)
-        bits = ((hb.unsqueeze(-1) >> sh) & 1).to(torch.int32).flatten(-2).reshape(n, 2, 4, 2, 8, 2, r)
+        bits = ((hb.unsqueeze(-1) >> sh) & 1).to(torch.int32).flatten(-2).reshape(n, h_groups, 4, 2, 8, 2, r)
         hf = (bits * (1 << (r - 1 - torch.arange(r, device=hb.device))).to(torch.int32)).sum(-1)
-        hf = hf.permute(0, 3, 1, 5, 2, 4).reshape(n, 2, 4, KSTEP)   # slot, p, rows -4..-1, col
-        full = torch.cat([hf, f], 2).to(torch.int64)                # [slot, p, 4 + rows, 32]
+        hf = hf.permute(0, 3, 1, 5, 2, 4).reshape(n, 2, h_rows, KSTEP)   # slot, p, rows -h_rows..-1, col
+        full = torch.cat([hf, f], 2).to(torch.int64)                # [slot, p, h_rows + rows, 32]
         state = torch.zeros(n, 2, rows, KSTEP, dtype=torch.int64, device=full.device)
         for i in range(-(-WIN // r)):
-            state |= full[:, :, 4 - i:4 - i + rows, :] << (i * r)
+            state |= full[:, :, h_rows - i:h_rows - i + rows, :] << (i * r)
         state &= (1 << WIN) - 1
         for p in range(2):
             proj = p if mode == 0 else 0
