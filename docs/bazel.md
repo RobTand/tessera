@@ -74,21 +74,24 @@ The C++ that CPU tests compile at run time (torch's `cpp_extension`, Inductor's 
 
 The same applies after you add a module or an import, or a fixture a test reads. `tests/test_bazel_build.py` fails when a generated file is stale, when a gate file lacks a target in a lane, or when a target the cloud gate leaves out has no reason.
 
-After changing target names, tags or `tools/ci/full_target_durations.json`, run `python3 tools/ci/full_shards.py` and
-commit `tools/bazel/full_targets/`. This performs only a Bazel query. Its six
-lists per architecture must be disjoint and cover every eligible rule and
-test. The gate checks them against a live query and uses each committed file
-with `--target_pattern_file` in a separate Remote Bazel run. The PR gate uses
-its 45-minute default; the post-merge workflow explicitly requests 55 minutes.
-The lists avoid the Run action's single-argument size limit. Test targets are
-balanced longest-first by measured per-target runtimes in the flat `seconds`
-map in `tools/ci/full_target_durations.json`, reusing `gate_partition.py`.
-Both architectures use that inventory; it has no per-lane timing maps.
-Unknown targets use its nearest-rank p90, or one second when that value is
-zero or the inventory is empty, giving count balance without timings. Non-test
-build rules fill the smallest rule populations by count. The manifest records summed estimated
-test seconds, not shard wall time. The <=25-minute wall target needs a real
-gate measurement.
+## Full shard plans
+
+For fallback and post-merge runs, `tools/ci/full_shard_plan.py` reads the live
+Bazel query at the tested commit. It partitions all eligible rules and tests
+into six disjoint shards per architecture. Both architectures use the
+`seconds` map in `tools/ci/full_target_durations.json`.
+`gate_partition.py` assigns the longest tests first. For unmeasured tests, it
+uses the nearest-rank p90, or one second if the inventory is empty or its p90
+is zero. Non-test rules go to the shard with the fewest rules.
+Each shard records the sum of its estimated test seconds. The 25-minute wall
+time target requires a gate measurement.
+
+The planner hashes the complete plan for both architectures into `plan_digest`.
+Each Remote Bazel runner repeats the query, writes only its shard to a fresh
+temporary `--target_pattern_file`, and returns its `plan_digest`. Git holds no
+shard lists or manifest. The controller rejects a shard if its `plan_digest`
+differs from the initial plan or the combined population is incomplete or
+overlaps. PR runs use a 45-minute limit. Post-merge runs use 55 minutes.
 
 Only the fail-closed gate `//...` fallback may execute its six shard Runs in
 parallel, at most six concurrent Remote Bazel runs per gate controller with
