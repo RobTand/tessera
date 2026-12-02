@@ -10,7 +10,7 @@ from .rdna_fragment_wire_a4 import (
 
 __all__ = ["decode_a4_fragment", "dense", "dense_gate_up", "dense_gate_up_quant", "dump", "physical_table_counts",
            "prepared_bytes", "repack_a4_stack", "repack_a4_unit", "resident_bytes", "route", "routed_down",
-           "routed_gate_up", "routed_gate_up_quant", "token_sum", "token_sum_shared"]
+           "routed_down_sum", "routed_gate_up", "routed_gate_up_quant", "token_sum", "token_sum_shared"]
 
 
 def _extension(x):
@@ -110,7 +110,7 @@ def dump(wire):
 
 
 def _forward(wire, a_codes, a_scales, projections, routing, input_global, limit, *,
-             output_global=None):
+             output_global=None, sum_tokens=False, shared=None):
     import torch
 
     gs = _positive_fp32(input_global, "input_global")
@@ -146,15 +146,20 @@ def _forward(wire, a_codes, a_scales, projections, routing, input_global, limit,
         if p == 1:
             _tensor(routing.rw_sorted, (routes,), torch.float32, device, "route weights")
             args.append(routing.rw_sorted)
+    if sum_tokens and routing is None:
+        raise GrammarError("routed_down_sum requires a route index")
     scales = None
     if output_global is not None:
         out = a_codes.new_empty((routes, wire.rows // 2))
         scales = a_codes.new_empty((routes, wire.rows // 16))
     else:
-        out = a_codes.new_empty((routes, wire.rows), dtype=torch.bfloat16)
+        shape = (routes // top if sum_tokens else routes, wire.rows)
+        if shared is not None:
+            _tensor(shared, shape, torch.bfloat16, device, "shared")
+        out = a_codes.new_empty(shape, dtype=torch.bfloat16)
     _extension(a_codes).run(wire.planes(), (a_codes, a_scales), args, out, wire.rows, wire.window_bits,
                             top, inf if limit is None else limit, gs, bm, scales,
-                            1. if output_global is None else output_global)
+                            1. if output_global is None else output_global, sum_tokens, shared)
     return out if scales is None else (out, scales)
 
 
@@ -188,6 +193,11 @@ def routed_gate_up_quant(wire, a_codes, a_scales, routing, *, input_global=1., o
 def routed_down(wire, a_codes, a_scales, routing, *, input_global=1.):
     """Read sorted-route activations and scatter weighted outputs to flat route order."""
     return _forward(wire, a_codes, a_scales, 1, routing, input_global, None)
+
+
+def routed_down_sum(wire, a_codes, a_scales, routing, *, input_global=1., shared=None):
+    """Sum weighted BF16 routes in top-k order, then add the optional shared BF16 row."""
+    return _forward(wire, a_codes, a_scales, 1, routing, input_global, None, sum_tokens=True, shared=shared)
 
 
 def token_sum(routed, top_k, *, shared=None):

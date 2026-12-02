@@ -788,6 +788,13 @@ Each half-wave quantizes one group with the same rounding functions as `e2m1_gro
 With multiple live slices, the reducer applies those functions after summing the FP32 partials.
 Both calls use the BF16 producer's split plan to preserve its arithmetic order.
 
+`routed_down_sum` returns BF16 `[tokens, rows]`. A planned one-slice launch uses flat BF16 route scratch and the ordered sum kernel.
+With multiple planned slices, the producer writes FP32 partials and the inverse route permutation.
+It writes slice zero even when the live route prefix selects one slice.
+Each reducer thread owns a token and one or four output columns.
+It rounds each weighted route to BF16, adds the routes in top-k order and rounds the sum to BF16.
+The reducer then adds the optional shared BF16 row and rounds the result to BF16.
+
 Each block copies its physical tables to dynamic LDS in aligned 16-byte units.
 The weight scale LUT stays in wave registers. The K loop selects the word stride
 and history conditions once per rate run. Gate/up issues the word, history and

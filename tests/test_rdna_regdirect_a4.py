@@ -184,6 +184,29 @@ def test_gate_quant_refusals(rd, monkeypatch, routed):
         op(wire, x, s.float(), *args)
 
 
+def test_down_sum_refusals(rd, monkeypatch):
+    op = rd.routed_down_sum
+    torch = pytest.importorskip("torch")
+    unit, _, _ = sample((4,), n=18, l=10)
+    down = rd.repack_a4_unit(unit)
+    routing = rd.route(torch.zeros(2, 4, dtype=torch.int32), torch.ones(2, 4), 1)
+    x = torch.zeros((8, 8), dtype=torch.uint8)
+    s = torch.ones((8, 1), dtype=torch.uint8)
+    monkeypatch.delenv("TESSERA_LOAD_BUILT", raising=False)
+    with pytest.raises(ValueError, match="ROCm"):
+        op(down, x, s, routing, shared=torch.zeros(2, 18, dtype=torch.bfloat16))
+    monkeypatch.setattr(rd, "_extension", lambda *_: pytest.fail("loaded before validation"))
+    for shared in (torch.zeros(8, 18, dtype=torch.bfloat16), torch.zeros(2, 18),
+                   torch.zeros(2, 36, dtype=torch.bfloat16)[:, ::2],
+                   torch.empty(2, 18, device="meta", dtype=torch.bfloat16)):
+        with pytest.raises(GrammarError, match="shared"):
+            op(down, x, s, routing, shared=shared)
+    with pytest.raises(GrammarError, match="projection"):
+        op(rd.repack_a4_stack([(unit, unit)]), x, s, routing)
+    with pytest.raises(GrammarError, match="route"):
+        op(down, x[:2], s[:2], routing)
+
+
 def live():
     torch = pytest.importorskip("torch")
     from tessera.rdna_quant import probed_platform_token
@@ -199,7 +222,7 @@ def e2m1(nib):
 
 
 def test_fused_graph_parity(rd):
-    dense, gate = rd.dense_gate_up_quant, rd.routed_gate_up_quant
+    dense, gate, down = rd.dense_gate_up_quant, rd.routed_gate_up_quant, rd.routed_down_sum
     torch = live()
     from tessera.rdna_quant import e2m1_group16_ue4m3_static as quant
 
@@ -215,6 +238,7 @@ def test_fused_graph_parity(rd):
     s[1, 0] = 0x7f
     ids = torch.zeros((4, 2), dtype=torch.int32, device="cuda")
     rw = torch.tensor([[.5, -.25], [.125, 2.], [-1., .25], [.75, -.5]], device="cuda")
+    shared = torch.randn((4, 80), generator=gen).bfloat16().cuda()
     ext = rd._extension(x)
     q, sb = x.new_empty((8, 40)), s.new_empty((8, 5))
     for wire, n, global_scale, reason in ((dn, 80, 1., "projection"), (single, 78, 1., "rows.*16"),
@@ -223,6 +247,8 @@ def test_fused_graph_parity(rd):
             ext.run(wire.planes(), (x, s), (), q, n, 12, 1, float("inf"), 1., 0, sb, global_scale)
     with pytest.raises(RuntimeError, match="output scales"):
         ext.run(single.planes(), (x, s), (), q, 80, 12, 1, float("inf"), 1., 0, sb.float(), 1.)
+    empty = rd.route(ids[:0], rw[:0], len(experts))
+    assert down(dn, x[:0], s[:0], empty, shared=shared[:0]).shape == (0, 80)
     for m in (0, 4):
         got = dense(single, x[:m], s[:m], output_global=1.75, limit=2.125)
         want = quant(rd.dense_gate_up(single, x[:m], s[:m], limit=2.125), 1.75)
@@ -232,7 +258,9 @@ def test_fused_graph_parity(rd):
         r = rd.route(ids, rw, len(experts))
         gc, gs = gate(gu, x[:4], s[:4], r, output_global=1.75, limit=2.125)
         rc, rs = quant(rd.routed_gate_up(gu, x[:4], s[:4], r, limit=2.125), 1.75)
-        return ((gc, rc), (gs, rs))
+        flat = rd.routed_down(dn, x, s, r)
+        return ((gc, rc), (gs, rs), *((down(dn, x, s, r, shared=h), rd.token_sum(flat, 2, shared=h))
+                                     for h in (None, shared)))
 
     project()
     graph = torch.cuda.CUDAGraph()
