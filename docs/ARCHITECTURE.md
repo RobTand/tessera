@@ -394,6 +394,7 @@ The native window GEMV and decoder reject lazy-negative tensor views by argument
 The dense and grouped Triton window GEMMs check the original operands before the empty-batch return or an output write.
 The direct sparse MLA launcher checks query, cache, indices, output and log-sum-exp tensors before it passes their addresses to the DSO.
 Caller-owned output buffers must be disjoint from live inputs and from each other.
+A contiguous window GEMV output can occupy gaps between the elements of a strided activation.
 
 Re-stamped 2026-10-08 for the graph witness rank correction (issue #1062).
 

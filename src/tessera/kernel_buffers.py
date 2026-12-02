@@ -13,6 +13,33 @@ def _span(tensor):
     ))
 
 
+def _overlaps(out, tensor):
+    if not out.is_contiguous() and tensor.is_contiguous():
+        out, tensor = tensor, out
+    start, first = out.data_ptr(), tensor.data_ptr()
+    end = start + _span(out)
+    if first >= end or first + _span(tensor) <= start:
+        return False
+    if tensor.is_contiguous() or tensor.ndim != 2:
+        return True
+
+    # Check the last element before end in each row. Earlier elements end sooner.
+    rows, cols = tensor.shape
+    row_stride, col_stride = tensor.stride()
+    if rows > cols:
+        rows, cols, row_stride, col_stride = cols, rows, col_stride, row_stride
+    width = tensor.element_size()
+    if col_stride == 0:
+        cols, col_stride = 1, 1
+    step = col_stride * width
+    for row in range(rows):
+        address = first + row * row_stride * width
+        last = min(cols - 1, (end - 1 - address) // step)
+        if last >= 0 and address + last * step + width > start:
+            return True
+    return False
+
+
 def require_kernel_buffers(inputs, **outputs):
     tensors = {name: t for name, t in inputs.items() if isinstance(t, torch.Tensor)}
     for name, out in outputs.items():
@@ -21,13 +48,10 @@ def require_kernel_buffers(inputs, **outputs):
         if out.is_neg():
             raise GrammarError(f"{name} must not be a negative view")
         if out.numel():
-            start = out.data_ptr()
-            end = start + _span(out)
             for field, tensor in tensors.items():
                 if tensor.device != out.device or not tensor.numel():
                     continue
-                first = tensor.data_ptr()
-                if first < end and start < first + _span(tensor):
+                if _overlaps(out, tensor):
                     raise GrammarError(f"{name} overlaps {field}")
         tensors[name] = out
     for name, tensor in tensors.items():

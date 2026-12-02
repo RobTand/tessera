@@ -1263,3 +1263,29 @@ def test_native_decode_alias_precedes_negative_view():
     with pytest.raises(RuntimeError, match="^out overlaps of_state"):
         kg._ext().window_decode(rep.words, rep.tile_words, rep.n_tiles, rep.runs.cpu(), rep.perm,
                                 table._neg_view(), L, table[-2:].view(1, 2))
+
+
+@cuda
+def test_gemv_interleaved_input_and_output():
+    kg = _kg()
+    body = torch.zeros(1, 2, dtype=torch.uint8, device="cuda")
+    unit = kg.prepare_value_unit(body, (4, 4), L, torch.ones(1 << L, device="cuda"))
+    backing = torch.zeros(8, dtype=torch.bfloat16, device="cuda")
+    x = backing[::4].view(1, 2)
+    x.fill_(3)
+    out = backing[2:4].view(torch.float32).view(1, 1)
+    assert kg.window_gemv(unit, x, out=out).item() == 6
+    assert x.tolist() == [[3, 3]]
+
+
+@cuda
+def test_gemv_refuses_strided_input_overlapping_output(monkeypatch):
+    kg = _kg()
+    body = torch.zeros(1, 2, dtype=torch.uint8, device="cuda")
+    unit = kg.prepare_value_unit(body, (4, 4), L, torch.ones(1 << L, device="cuda"))
+    backing = torch.zeros(8, dtype=torch.bfloat16, device="cuda")
+    x = backing[::4].view(1, 2)
+    out = backing[4:6].view(torch.float32).view(1, 1)
+    monkeypatch.setattr(kg, "_ext", lambda: pytest.fail("overlap reached the extension"))
+    with pytest.raises(GrammarError, match="^out overlaps x"):
+        kg.window_gemv(unit, x, out=out)
