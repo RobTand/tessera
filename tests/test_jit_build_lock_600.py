@@ -1,39 +1,11 @@
-"""#600: a builder killed while it holds torch's build lock must not leave
-every later ``kernel_window_gemv._ext()`` load waiting forever.
+"""CPU tests for JIT lock recovery (#600) and mapped libraries (#1161).
 
-Root cause (mirrors PrismaQuant's own #1174, fixed independently here --
-tessera#599, ``AGENTS.md``: Tessera imports nothing from PrismaQuant):
-``torch.utils.cpp_extension.load`` serializes concurrent builds of one
-extension with a ``lock`` file in its build directory.  In the torch releases
-this fleet runs that file is a ``FileBaton``: an ``O_EXCL`` file the builder
-deletes on completion, and a waiter polls for it to disappear with no
-timeout and no owner check.  A builder killed mid-build never deletes it, and
-every later ``_ext()`` call then waits on a corpse.
+A child takes Tessera's flock and torch's FileBaton in the guarded directory.
+SIGKILL releases the flock. Tessera must clear the baton before the next load.
+The pre-fix loader raised Wedged after WAIT_DEADLINE_S.
 
-CPU-only throughout.  ``torch.utils.cpp_extension.load`` is replaced by
-:func:`_baton_load`, a stand-in that serializes exactly as torch's
-``FileBaton`` does (``O_EXCL`` create, poll for the file to vanish, delete on
-release) with a deadline, so a wedge FAILS the test instead of hanging the
-suite.  ``_cuda_torch`` is the same fake-device object
-``tests/test_serving_backend.py`` drives ``_ext()`` with -- a
-``types.SimpleNamespace`` answering ``get_device_capability``/
-``get_device_properties`` -- so the platform-token and toolchain machinery
-``_ext()`` calls on its way to ``load`` never reaches a real device.
-
-:func:`test_ext_survives_a_killed_builder` is the fix's own proof and the one
-that matters: a real child process takes :func:`tessera.jit_build_lock`'s
-guard and torch's baton on the EXACT directory ``_ext()`` will build in, and
-is SIGKILLed while holding both. Verified by hand against the pre-fix
-``_ext()`` (the ``with jit_build_lock(build):`` line in
-``kernel_window_gemv.py`` reverted to a bare call): this test then raises
-``Wedged`` after ``WAIT_DEADLINE_S`` instead of returning -- a regression
-fails in five seconds rather than hanging the run. With the guard wired in,
-``_ext()`` clears the dead baton itself before calling ``load`` and the test
-returns immediately.
-
-The remaining tests mirror PrismaQuant's ``test_jit_build_lock_1174.py``
-directly against :mod:`tessera.jit_build_lock`, since the guard module is
-its own unit with its own contract, not only ``_ext()``'s plumbing.
+Two workers build under one cache root and hold both file mappings open.
+The loader double uses atomic rename to model the linker's output.
 """
 from __future__ import annotations
 
@@ -41,6 +13,8 @@ import fcntl
 import hashlib
 import importlib.util
 import json
+import mmap
+import multiprocessing
 import os
 from pathlib import Path
 import shutil
@@ -138,13 +112,7 @@ def _cuda_torch(capability=(12, 1)):
 
 @pytest.fixture
 def ext_build_directory(tmp_path, monkeypatch):
-    """Point ``kernel_window_gemv._ext()`` at ``tmp_path`` on a fake sm_121
-    device, and hand back the exact build directory it will use.
-
-    Everything that would touch a real device or a real compiler is stubbed;
-    only ``cpp_extension.load`` and the JIT-lock wiring are left real, which
-    is the point (see the module docstring).
-    """
+    """Give the fake sm_121 loader a shared cache root and return its guard path."""
     import tessera.kernel_window_gemv as kg
     from tessera.serving import backend as backend_module
 
@@ -213,7 +181,7 @@ def test_ext_does_not_steal_a_live_legacy_builders_baton(
         kg._ext()
         assert seen["calls"] == ["tessera_window_gemv"]
         assert seen["legacy_still_building"]
-        assert seen["directory"] != legacy, "two live builders entered the legacy directory"
+        assert seen["directory"] != legacy
         assert (legacy / jbl.TORCH_BATON_NAME).exists(), "live legacy baton was removed"
     finally:
         child.kill()
@@ -228,7 +196,7 @@ def test_ext_holds_the_guard_while_load_runs(ext_build_directory, monkeypatch):
 
     held_during_load = {}
 
-    def fake_load(name, **_kwargs):
+    def fake_load(name, *, build_directory, **_kwargs):
         guard = os.open(Path(ext_build_directory) / jbl.GUARD_NAME, os.O_RDWR)
         try:
             fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -239,12 +207,70 @@ def test_ext_holds_the_guard_while_load_runs(ext_build_directory, monkeypatch):
             fcntl.flock(guard, fcntl.LOCK_UN)
         finally:
             os.close(guard)
-        (Path(ext_build_directory) / "tessera_window_gemv.so").write_bytes(b"")
+        (Path(build_directory) / f"{name}.so").write_bytes(b"")
         return "module"
 
     monkeypatch.setattr(cpp_extension, "load", fake_load)
     kg._ext()
     assert held_during_load == {"locked": True}
+
+
+@pytest.mark.parametrize("loader", ["window", "routed"])
+def test_concurrent_loads_preserve_mapped_inode(loader, ext_build_directory, monkeypatch):
+    from tessera import kernel_window_gemv as kg
+
+    def link(name, *, build_directory, **_kwargs):
+        library = Path(build_directory) / f"{name}.so"
+        output = library.with_suffix(".link")
+        output.write_bytes(b"library")
+        output.replace(library)
+        with library.open("rb") as handle:
+            mapped = mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ)
+            return library, os.fstat(handle.fileno()).st_ino, mapped
+
+    monkeypatch.setattr(cpp_extension, "load", link)
+    monkeypatch.setattr(routed_fused, "torch", kg.torch)
+    monkeypatch.setattr(backend, "ensure_toolchain_on_path", lambda *_: None)
+    context = multiprocessing.get_context("fork")
+    start, linked = context.Barrier(2), context.Barrier(2)
+    results = context.Queue()
+
+    def load():
+        if loader == "window":
+            return kg._ext()
+        name = "tessera_routed_fused_value"
+        return routed_fused.build_library(
+            name, name, lambda _source, directory, *_: link(name, build_directory=directory))
+
+    def worker():
+        start.wait(timeout=30)
+        path, inode, mapped = load()
+        with mapped:
+            linked.wait(timeout=30)
+            results.put((str(path), inode, path.stat().st_ino, mapped[:]))
+
+    workers = [context.Process(target=worker) for _ in range(2)]
+    try:
+        for process in workers:
+            process.start()
+        observed = [results.get(timeout=60) for _ in workers]
+        for process in workers:
+            process.join(timeout=30)
+            assert process.exitcode == 0
+    finally:
+        for process in workers:
+            if process.is_alive():
+                process.kill()
+                process.join()
+        results.close()
+    for path, mapped_inode, current_inode, contents in observed:
+        assert mapped_inode == current_inode, f"a later link replaced the mapped library at {path}"
+        assert contents == b"library"
+    paths = {record[0] for record in observed}
+    assert len(paths) == 2
+    path, _, mapped = load()
+    with mapped:
+        assert str(path) in paths
 
 
 # --------------------------------------------------------------------------

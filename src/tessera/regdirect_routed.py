@@ -226,7 +226,7 @@ def _ext():
         offload_flags,
         retained_flags_match,
     )
-    from .jit_build_lock import GUARDED_BUILD_SUFFIX, jit_build_lock
+    from .jit_build_lock import GUARDED_BUILD_SUFFIX, jit_build_directory
     from .load_built import load_built
     if (retained := load_built("tessera_regdirect_routed", torch=torch, platform_token=platform_token,
                                probed_platform_token=probed_platform_token,
@@ -240,10 +240,9 @@ def _ext():
     token = platform_token(torch=torch)
     root = os.environ.get("TORCH_EXTENSIONS_DIR") or os.path.expanduser("~/tmp/torch-ext-routed-fused")
     build = os.path.join(root, f"tessera_regdirect_routed_{token}") + GUARDED_BUILD_SUFFIX
-    os.makedirs(build, exist_ok=True)
     pin_build_arch(token, torch)
     flags = ["-O3", "-lineinfo", "-std=c++17", *offload_flags(token)]
-    with jit_build_lock(build):
+    with jit_build_directory(build) as build:
         return load(name="tessera_regdirect_routed", sources=[src], build_directory=build,
                     extra_cuda_cflags=flags, verbose=bool(os.environ.get("TESSERA_ROUTED_FUSED_VERBOSE")))
 

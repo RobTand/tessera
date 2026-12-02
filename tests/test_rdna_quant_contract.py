@@ -108,9 +108,11 @@ def test_loader_stages_sources_and_keeps_cache_intermediates(monkeypatch, tmp_pa
         rdna_quant._load.cache_clear()
     assert len(calls) == 1
     assert calls[0].get("keep_intermediates", True) is True
-    assert Path(calls[0]["sources"][0]).parent == build_dir
+    workspace = Path(calls[0]["build_directory"])
+    assert workspace.parent == build_dir.parent
+    assert Path(calls[0]["sources"][0]).parent == workspace
     for name in ("rdna_quant.cu", "rdna_quant.cuh", "rdna_wmma.cuh"):
-        assert (build_dir / name).is_file()
+        assert (workspace / name).is_file()
 
 
 def test_python_quantizers_on_rdna_device():

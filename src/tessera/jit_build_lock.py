@@ -1,52 +1,30 @@
-"""Serialize a JIT extension build with a lock the kernel releases (#600).
+"""Guard JIT builds and reserve their output paths (#600, #1161).
 
-``kernel_window_gemv._ext`` builds ``tessera_window_gemv`` through
-``torch.utils.cpp_extension.load``, which serializes concurrent builds of one
-extension with a ``lock`` file in its build directory. In the torch releases
-this fleet runs that file is a ``FileBaton``: an ``O_EXCL`` file the builder
-deletes on completion, and every waiter polls for it to disappear with no
-timeout and no owner check. A builder killed mid-build -- an OOM kill, a
-withdrawn run, a container torn down under it -- never deletes it, and every
-later load of the extension then waits forever: the observed failure mode is
-a build directory holding a 0-byte ``lock`` with no process behind it, and
-``_ext()`` wedged on the next serve. Later torch releases hold an advisory
-``flock`` on the same path instead (pytorch#189245), which the kernel
-releases when its holder dies; a leftover file there blocks nobody.
+Torch's FileBaton can survive a killed builder. The kernel releases Tessera's
+flock when the builder exits. In the guarded namespace, a held Tessera flock
+lets the next builder remove an abandoned torch baton. A live torch flock
+holder on the baton still has priority.
 
-:func:`jit_build_lock` holds an ``fcntl.flock`` on a separate file,
-``tessera.build.flock``, around ``load``. Its build directory has a fresh,
-guarded namespace: pre-upgrade builders use the legacy directory and do not
-hold our flock. Only guarded builders can enter the new directory, so a
-``lock`` file found there under the guard is a dead builder's baton and can
-be removed without an age threshold. A non-blocking ``flock`` on ``lock``
-also protects a live torch release that owns that file directly.
-
-This module is Tessera's own copy of the mechanism PrismaQuant carries at
-``prismaquant/kernels/jit_build_lock.py`` (PQ #1174) -- not imported from
-there. Tessera stands alone (tessera#599, ``AGENTS.md``): a wire, encoder,
-decoders, kernels and a vLLM plugin that a served process loads have no
-business depending on a sibling repository's package to build their own
-extension. The two copies share a hazard, not a dependency.
-
-Kept stdlib-only on purpose: a build-lock guard is exactly the kind of thing
-a producer with no torch installed -- or a test proving this module's own
-correctness on CPU -- needs to reach without paying for a torch import (see
-the byte-layer proof in ``.github/workflows/ci.yml``). The caller names the
-build directory; ``_ext`` already computes its own.
+The build flock serializes source conversion and links. A second flock
+reserves the output until the process exits. Other processes get private
+output directories.
 """
 from __future__ import annotations
 
 from contextlib import contextmanager
 import errno
 import fcntl
+from functools import cache
 import os
 from pathlib import Path
+from tempfile import mkdtemp
 
 __all__ = [
     "GUARD_NAME",
     "GUARDED_BUILD_SUFFIX",
     "TORCH_BATON_NAME",
     "clear_stale_baton",
+    "jit_build_directory",
     "jit_build_lock",
 ]
 
@@ -57,6 +35,7 @@ GUARD_NAME = "tessera.build.flock"
 GUARDED_BUILD_SUFFIX = "_tessera_guarded_v1"
 #: The file ``torch.utils.cpp_extension`` serializes a build with.
 TORCH_BATON_NAME = "lock"
+_BUILDING = "tessera.building"
 
 
 def clear_stale_baton(build_directory) -> bool:
@@ -109,3 +88,39 @@ def jit_build_lock(build_directory):
         yield removed
     finally:
         os.close(fd)  # closing the only descriptor releases the flock
+
+
+@cache
+def _worker_directory(directory: Path, pid: int):
+    stem = directory.name.removesuffix(GUARDED_BUILD_SUFFIX)
+    reusable = directory.with_name(f"{stem}_leased{GUARDED_BUILD_SUFFIX}")
+    reusable.mkdir(exist_ok=True)
+    # A killed builder can leave a compiler running in this directory.
+    if not (reusable / _BUILDING).exists():
+        lease = (reusable / "tessera.library.flock").open("a")
+        try:
+            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            lease.close()
+        except BaseException:
+            lease.close()
+            raise
+        else:
+            return reusable, lease  # The cache holds the lease while the library can be mapped.
+    private = mkdtemp(prefix=f"{stem}_worker-{pid}-", suffix=GUARDED_BUILD_SUFFIX, dir=directory.parent)
+    return Path(private), None
+
+
+@contextmanager
+def jit_build_directory(build_directory):
+    """Hold the shared guard and yield a build directory owned by this process."""
+    directory = Path(build_directory).resolve()
+    with jit_build_lock(directory):
+        workspace, _lease = _worker_directory(directory, os.getpid())
+        with jit_build_lock(workspace):
+            marker = workspace / _BUILDING
+            marker.touch(exist_ok=False)
+            try:
+                yield str(workspace)
+            finally:
+                marker.unlink()
