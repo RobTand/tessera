@@ -341,12 +341,3 @@ def test_a4_transfer_checks_planes_before_device_copy():
     assert unit.to("cuda").code_nibbles.tolist() == [1] * 4
     with pytest.raises(GrammarError, match="code_nibbles.*neg"):
         replace(unit, code_nibbles=unit.code_nibbles._neg_view()).to("cuda")
-
-
-def test_compact_plane_staging_checks_scratch_before_copy():
-    from tessera.compact_prep import _plane_u8
-
-    backing = torch.full((4,), 73, dtype=torch.uint8)
-    with pytest.raises(GrammarError, match="body.*neg"):
-        _plane_u8(bytes([1, 2, 3, 4]), "cpu", {"body": backing._neg_view()}, "body")
-    assert backing.tolist() == [73] * 4

@@ -860,3 +860,12 @@ def test_window_scratch_refuses_negative_destination_before_staging():
     with pytest.raises(GrammarError, match="window_repack.*neg"):
         _repack_destination(8, "cpu", scratch)
     assert backing.tolist() == [73] * 8
+
+
+def test_compact_plane_staging_checks_scratch_before_copy():
+    from tessera.compact_prep import _plane_u8
+
+    backing = torch.full((4,), 73, dtype=torch.uint8)
+    with pytest.raises(GrammarError, match="body.*neg"):
+        _plane_u8(bytes([1, 2, 3, 4]), "cpu", {"body": backing._neg_view()}, "body")
+    assert backing.tolist() == [73] * 4
