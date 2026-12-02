@@ -787,6 +787,10 @@ def test_native_routed_fused_table_and_unit_pricing_accept_l14():
     assert parts.routed_fused_unit_bytes(14, 256, family="TESSERA_NVFP4") == 32 + 16 * 4 + 4
 
 
+class _StrSub(str):
+    pass
+
+
 @pytest.mark.parametrize("price,args,layout,expected", [
     (parts.dense_resident_bytes_resident_mode, ("TESSERA_FP8", 64, 32),
      {"native_roles": [{"rows": 64, "cols": 32, "rates": [4] * 32,
@@ -805,7 +809,7 @@ def test_native_routed_fused_table_and_unit_pricing_accept_l14():
 def test_resident_pricing_requires_a_supported_backend(price, args, layout, expected):
     assert price(*args, **layout) == expected
     for backend in ("rocm", "amd", "hip", "metal", "unknown", None, True, False,
-                    "", " cuda ", "CUDA", UserString("cuda")):
+                    "", " cuda ", "CUDA", UserString("cuda"), _StrSub("cuda")):
         with pytest.raises(ValueError, match=rf"backend {backend!r}.*cuda"):
             price(*args, **layout, backend=backend)
     assert price(*args, **layout, backend="cuda") == expected

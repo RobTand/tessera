@@ -119,9 +119,14 @@ def test_native_dense_uses_rank_local_padding_and_tables(planner):
     assert expected == 25360
 
 
+class _StrSub(str):
+    pass
+
+
 @pytest.mark.parametrize("backend", [
     "rocm", None, True, False, "", " cuda ", "CUDA",
     pytest.param(UserString("cuda"), id="user-string"),
+    pytest.param(_StrSub("cuda"), id="str-subclass"),
 ])
 def test_native_storage_prices_only_the_declared_supported_backend(planner, backend):
     storage = {"kind": "dense_window", "family": "TESSERA_FP8", "rates": [4] * 32,
