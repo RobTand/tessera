@@ -202,12 +202,14 @@ Each draft checks one PR on the newest master, in `queue` label order.
 The batch draft requires `gate`. The retired TL3 approval path is removed.
 
 The hosted `branch rule` check enforces branch rule 12 for pull requests.
-`pure` retains the same step during the required-check transition.
 The branch must match `tessera-<issue>` or `tessera-<issue>-<word>` and link that issue in the body.
 The suffix follows `[a-z0-9][a-z0-9-]*`. The script reads local references and GitHub issue URLs from the event JSON.
 Branches with `ig/`, `tl/` or `release` prefixes are exempt. TrustLadder releases from `tl/release-<operation>` branches. Pull requests created before `2026-10-09T17:00:00Z` are also exempt.
 The workflow checks new commits and body edits. The cutoff itself requires the check.
 The script uses only the Python standard library and never treats pull request fields as shell source.
+
+`ci.yml` runs `pure` before publishing a `v*` tag and on fork PRs when they open, reopen or receive commits.
+Same-repo PRs and Mergify drafts use `Boundary` for the no-torch proofs and `Bazel` for the selected bytes tests in `gate.yml`.
 
 The hosted gate compares quarantine with its PR base. Growth requires a change limited to quarantine and documentation; the initial policy is reviewed with the gate. The plan rejects files outside its tracked test population. Runtime collection matches whole files or exact nodes, and authenticated owner checks refuse closed issues and PRs. GitHub unavailability gives no verdict.
 
@@ -4508,7 +4510,7 @@ carrying a `measurement_span`, which `suite_source.is_entry_bound` is the one
 home for -- counts, and a worker that supplies only the seed, or no identity at
 all, is named and refused. The controller-side hook that collects those reports
 (`pytest_testnodedown`) is xdist's, so the conftest declares it optional: a
-run without xdist -- the `pure` CI job -- loads the conftest and sees an empty
+run without xdist -- such as the Bazel test lane -- loads the conftest and sees an empty
 worker set, as a serial run always did, instead of pluggy refusing the file at
 collection (#290). The `tessera.suite_source.v1` receipt string is unchanged: the
 span and worker fields are additive, and `verified` became harder to earn, never
@@ -10467,8 +10469,8 @@ and both attempts' timing. Closed or missing owners and nonexistent nodes
 fail the gate. Remove each mark with its deflake fix; never rerun the gate
 to obtain a pass.
 
-**`pure`** runs on every pull request push and on release tags (not on master pushes or PR body edits, since 2026-11-16), in an
-interpreter with pytest, xdist, pytest-timeout, and jsonschema, without torch: the bytes-only tests (whatever
+**`pure`** installs the pinned packages from `tools/ci/gate_requirements.txt` in an interpreter without torch.
+It runs the bytes-only tests (whatever
 `tests/conftest.py` can collect without torch, reported with the modules it
 could not -- the collector reads a module's *import*, so a test body that
 reaches torch inside a torch-free module says `pytest.importorskip("torch")`,

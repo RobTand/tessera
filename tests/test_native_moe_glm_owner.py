@@ -16,7 +16,7 @@ import copy
 import pytest
 
 # The bench modules below reach the native wire, which needs torch.  The
-# bytes-only CI job installs pytest alone, so this module refuses collection
+# bytes-only CI job has no torch, so this module refuses collection
 # there rather than running a test whose subject cannot be imported; the
 # sibling owner-runtime and operator-receipt modules carry the same guard.
 torch = pytest.importorskip("torch")
