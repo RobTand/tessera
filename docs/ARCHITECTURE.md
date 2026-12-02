@@ -646,14 +646,18 @@ The module stays outside `tessera.serving` until serving selects it; the selecti
 
 ## Standalone Ampere register-direct
 
-`tessera.sm86_regdirect.prepare` owns copies of eight fragment-stack planes:
-wire words, expert word offsets, boundary history, expert history offsets,
-packed rates, column permutation, E4M3 lookup tables and FP32 row scales.
-Preparation checks mode, R3/R4 rates, rate boundaries, offsets, permutation,
-dtype, shape, alignment and contiguity. `resident_bytes` sums the eight allocations.
-For E experts, P projections, N output rows, T = ceil(N/128) wire tiles,
-G column groups per expert and S the sum of the per-slot rates across all experts,
-the total is `4*(256*T+8)*S + 20*E + 2*E*G + 16384*E*P + 4*E*P*N` bytes.
+`tessera.sm86_regdirect.prepare` owns eight fragment-stack planes.
+They hold wire words, expert word offsets, boundary history, expert history offsets,
+packed rates, column permutations, E4M3 lookup tables and FP32 row scales.
+Preparation checks the mode, both rates, the rate boundary, offsets, permutations, dtypes, shapes, alignment and contiguity.
+Each expert can use any two fragment rates from R2 through R5 in either order.
+Each R2 slot stores 12 history lanes. R3, R4 and R5 store eight lanes per slot.
+
+Let E count experts, P projections, N output rows and G column groups per expert.
+Each slot at rate `r` contributes `r * (256 * ceil(N/128) + history_lanes(r))` words.
+Let W sum these words across all slots and experts.
+The eight allocations occupy `4*W + 20*E + 2*E*G + 16384*E*P + 4*E*P*N` bytes.
+`resident_bytes` sums their actual tensor sizes. The byte audit compares this sum with the price for each fragment rate and both projection groups.
 
 `forward` accepts NVIDIA sm_80+ and has live validation on sm_86.
 It uses FP16 Tensor Core MMA with FP16 or E4M3 activations. Each block owns
@@ -662,10 +666,19 @@ Dense FP16 down can use 64 positions at RT = 8 without a K split. It does
 so when the smaller tiles need multiple waves and the larger tiles fill at
 least one CTA per SM in one resident wave. Each lane stages its own FP16
 fragments and the CTA writes its output directly.
-The launch fills one wave using the SM count, kernel occupancy and actual
-route-item count. Dense RT = 4 gate/up widens the E4M3 input once into an
-FP16 scratch tensor. The epilogue still applies the FP32 activation scale.
+The planner uses the SM count, kernel occupancy and route-item count to choose K parts.
+Dense RT = 4 gate/up widens E4M3 input once into an FP16 scratch tensor.
+The widening kernel also clears the split arrival counters.
+The epilogue still applies the FP32 activation scale.
 Other E4M3 prefill kernels widen each tile in shared memory. FP16 uses a shared tile at RT = 2 and vector loads at RT = 4.
+Preparation selects the R3/R4 kernel when all active slots use those rates.
+Dense split RT = 4 gate/up uses one block per output tile and K part on this path.
+The four-rate kernel also uses this split schedule for widened dense E4M3.
+Dense split FP16 gate/up uses this schedule for every rate pair at RT = 1 and RT = 2.
+The planner uses the full-K kernel capacity to choose the part count.
+The four-rate kernel uses a widened table for RT = 4 FP16 down.
+When each active expert has one route, FP16 gate/up can stage its permuted input row with its lookup table.
+Each worker then processes tiles from one expert. Rows that exceed the shared memory limit use direct loads.
 At RT = 2, FP16 and down kernels prefetch one wire slot. Other kernels
 prefetch two slots. Routed down blocks widen the lookup table into FP16 shared memory.
 The other projections keep byte tables and select the finite fast path
@@ -679,7 +692,9 @@ keep their single-term grouping. A one-tile superblock with up to four routes
 uses both terms. All other superblocks use the high term. The same MMA computes both terms
 in separate columns. Each term accumulates in FP32 through split reduction.
 The epilogue combines the scaled terms before applying the weight scale,
-SwiGLU or route weight, and BF16 rounding. This module has no serving-plugin entry.
+SwiGLU or route weight, and BF16 rounding. Gate/up clipping preserves NaNs.
+The launcher resolves negative input views before passing storage pointers to CUDA.
+The module runs as a standalone kernel. [RTX 3080 timing and occupancy](measurements/2026-12-02-sm86-regdirect-wave4-rtx3080.md#final-branch-measurements)
 
 ## Standalone RDNA register-direct W4A8
 
