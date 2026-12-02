@@ -1203,8 +1203,8 @@ The equality-population repair adds one class-2 runtime-base read:
 `graph_equality.load_arm(directory, arm)` enumerates caller-supplied receipt
 evidence to reject extra raw cases as well as missing ones. Its base is not a
 fixed checkout path. The selector continues to report the site without guessing
-a dependency; the census test accounts for this justified increment
-with ceilings of 115 modules and 169 sites. The census report records the new
+a dependency; the census test accounted for that justified increment
+by raising its ceilings to 115 modules and 169 sites (current limits are 116 modules and 168 sites; see the Bazel gate section below). The census report records the new
 site separately from its historical baseline.
 The merge-base smoke on master `572539ad224c` confirmed the same census and all 35 runtime-module consumer counts.
 The report records its PrismaBuild action and source evidence.
