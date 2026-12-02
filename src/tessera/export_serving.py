@@ -200,7 +200,8 @@ from tessera.serving_parts import (  # noqa: E402
     mtp_draft_embed_head_duplicate_bytes, parse_partition, make_artifact_readable,
     partition_owner, per_rank_fit_items, require_json, routed_fused_unit_bytes,
     routed_window_part_resident_bytes, routed_window_unit_resident_bytes, sha256_file,
-    static_input_scale_bytes, summarize_modules, validate_explicit_plan, vocab_parallel_rows, write_serving_manifest)
+    static_input_scale_bytes, summarize_modules, validate_explicit_plan, vocab_parallel_rows, wire_input_scale_key,
+    write_serving_manifest)
 from tessera.serving_plan import (  # noqa: E402
     SERVING_PLAN_SCHEMA, family_for, module_scheme_key, validate_serving_plan)
 
@@ -700,7 +701,7 @@ def validate_nvfp4_routed_input_scales(
                 raise SystemExit(
                     f"{donor_key} = {a_scale!r} in {input_scales_source} is not a finite positive scale; "
                     f"W4A4 cannot serve {unit['stack']} expert {unit['expert']} {unit['projection']}")
-            resolved[wire] = (wire.removesuffix(".wire") + ".input_global_scale", a_scale)
+            resolved[wire] = (wire_input_scale_key(wire), a_scale)
     return resolved
 
 
@@ -3217,6 +3218,14 @@ def main():
         print(f"partition {index}/{count}: {len(selected)} source tensors, "
               f"{len(stack_plan)} routed stacks, {len(modules)} dense modules", flush=True)
 
+    # The export owns these sidecars even when a source shard carries an older value.
+    source_scales = {wire_input_scale_key(module + ".wire_bytes") for module in modules}
+    source_scales.update(wire_input_scale_key(unit["wire"]) for spec in stack_plan.values()
+                         for unit in spec["units"])
+    sharded_source = len(shards) > 1
+    shards = {shard: kept for shard, names in shards.items()
+              if (kept := [name for name in names if name not in source_scales])}
+
     cached_units = None
     historical_producer = None
     cached_identity = None
@@ -3669,7 +3678,7 @@ def main():
             if family == NVFP4:
                 if module in dense_input_scales:
                     a_scale = dense_input_scales[module]
-                    shard_payload[f"{module}.trellis_input_global_scale"] = torch.tensor([a_scale], dtype=torch.float32)
+                    shard_payload[wire_input_scale_key(module + ".wire_bytes")] = torch.tensor([a_scale], dtype=torch.float32)
                     record["input_global_scale"] = a_scale
                 record["resident_bytes_resident_mode"] = dense_resident_bytes_resident_mode(
                     family, rows_total, cols, native_roles=native_a4_roles, activation_contract=operator)
@@ -3882,7 +3891,7 @@ def main():
     tessera_fp4_predicate = vllm_fp4_predicate("tessera", MIXED_PRECISION)
     config_name = "tessera_part_config.json" if args.partition else "config.json"
     (args.out / config_name).write_text(json.dumps(config, indent=2))
-    if len(shards) > 1 or args.partition:
+    if sharded_source or args.partition:
         size = sum((args.out / s).stat().st_size for s in shards)
         (args.out / "model.safetensors.index.json").write_text(
             json.dumps({"metadata": {"total_size": size}, "weight_map": new_weight_map}, indent=2))
@@ -4114,7 +4123,7 @@ def main():
         else:
             twin_config.pop("quantization_config", None)
         (twin / "config.json").write_text(json.dumps(twin_config, indent=2))
-        if len(shards) > 1:
+        if sharded_source:
             size = sum((twin / s).stat().st_size for s in shards)
             (twin / "model.safetensors.index.json").write_text(
                 json.dumps({"metadata": {"total_size": size}, "weight_map": twin_weight_map}, indent=2))

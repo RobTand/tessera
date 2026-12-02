@@ -66,7 +66,9 @@ def test_mixed_export_reuses_every_dense_and_routed_wire(tmp_path, monkeypatch):
     shapes = {name: (hidden, hidden) if name.startswith(dense) else
               (hidden, inter) if name.endswith(".w2.weight") else (inter, hidden) for name in names}
     weights = {name: torch.randn(shape, generator=generator).bfloat16() for name, shape in shapes.items()}
-    save_file(weights, str(src / "model.safetensors"))
+    source_scales = {dense + ".w2.trellis_input_global_scale": torch.tensor([-1.]),
+                     stack + ".0.w2.input_global_scale": torch.tensor([-1.])}
+    save_file({**weights, **source_scales}, str(src / "model.safetensors"))
     config = {"architectures": ["Lfm2MoeForCausalLM"], "hidden_size": hidden,
               "moe_intermediate_size": inter, "num_experts": 1}
     (src / "config.json").write_text(json.dumps(config))
@@ -153,6 +155,7 @@ def test_mixed_export_reuses_every_dense_and_routed_wire(tmp_path, monkeypatch):
             expected_scales.update(key.removesuffix(".wire") + ".input_global_scale"
                                    for key in wires if key.endswith(".wire"))
         assert set(tensors) - wires.keys() == expected_scales
+        assert all(tensors[key].item() == 2. for key in expected_scales)
         for group in qconfig["config_groups"].values():
             name, = group["targets"]
             expected = NVFP4_T2 if mixed and name in (stack, dense + ".w2") else "e2m1_group16_ue4m3_static"

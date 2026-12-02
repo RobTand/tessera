@@ -546,26 +546,28 @@ def _validate_part_schemes(qconfig, modules, rank):
             raise ValueError(f"partition {rank}: {target} activation_contract disagrees with manifest")
 
 
+def wire_input_scale_key(wire: str) -> str:
+    stem, suffix = wire.rsplit(".", 1)
+    return stem + {"wire": ".input_global_scale", "wire_bytes": ".trellis_input_global_scale"}[suffix]
+
+
 def _expected_outputs(owned: set[str], modules: dict) -> set[str]:
     consumed, outputs = set(), set()
     for name, module in modules.items():
         static = requires_input_global_scale(module_activation_contract(module["family"], module, name))
         for role in module["roles"]:
             consumed.add(role.get("source_tensor", role["tensor"]))
-        if module.get("structure") == "routed_moe":
-            for role in module["roles"]:
-                stem = role["tensor"].removesuffix(".weight")
-                outputs.add(stem + ".wire")
-                if static != ("input_global_scale" in role):
-                    raise ValueError(f"{stem}: input_global_scale disagrees with activation_contract")
-                if static:
-                    outputs.add(stem + ".input_global_scale")
-        else:
-            if static != ("input_global_scale" in module):
-                raise ValueError(f"{name}: input_global_scale disagrees with activation_contract")
-            outputs.add(name + ".wire_bytes")
+        wires = ([(r["tensor"].removesuffix(".weight") + ".wire", r) for r in module["roles"]]
+                 if module.get("structure") == "routed_moe" else [(name + ".wire_bytes", module)])
+        for wire, record in wires:
+            scale = wire_input_scale_key(wire)
+            if static != ("input_global_scale" in record):
+                raise ValueError(f"{wire}: input_global_scale disagrees with activation_contract")
+            outputs.add(wire)
+            if scale in owned:
+                consumed.add(scale)
             if static:
-                outputs.add(name + ".trellis_input_global_scale")
+                outputs.add(scale)
     if not consumed <= owned:
         raise ValueError(f"module consumes source tensors outside its partition: {sorted(consumed - owned)[:3]}")
     return (owned - consumed) | outputs
@@ -675,7 +677,9 @@ def validate_explicit_plan(plan, modules: dict, config_groups: dict, *, source_t
             if source_tensors is not None:
                 expected_sources = {n for n in source_tensors if n.startswith(name + ".")}
                 consumed = {r.get("source_tensor", r["tensor"]) for r in roles}
-                if consumed != expected_sources:
+                source_scales = {wire_input_scale_key(r["tensor"].removesuffix(".weight") + ".wire")
+                                 for r in roles if "tensor" in r}
+                if consumed != expected_sources - source_scales:
                     raise ValueError(f"explicit plan stack {name}: source projection coverage differs")
             if record.get("grid") != wanted_grid or scheme.get("grid") != wanted_grid:
                 raise ValueError(f"explicit plan stack {name}: manifest/declared grid differs from plan")

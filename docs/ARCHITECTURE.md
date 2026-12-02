@@ -6702,6 +6702,8 @@ both choices. Changing only the activation contract reuses every dense
 `.wire_bytes` and expert `.wire` payload. Static NVFP4 writes one FP32
 `trellis_input_global_scale` per dense module and one `input_global_scale` per
 expert projection. Dynamic NVFP4 omits these tensors and their donor requirements.
+If the source checkpoint contains a scale with the same name, the exporter
+takes the static value from the calibrated donor or omits the dynamic sidecar.
 For the same weight layout, each dense rank keeps one FP32 weight multiplier per
 role and saves the shared 4-byte activation scale. Each routed rank keeps its
 weight globals and saves two FP32 activation scales plus three FP32 ratios per
