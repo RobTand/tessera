@@ -600,6 +600,48 @@ It is not numerical, native or serving qualification; those `*_qualification_inh
 Derived (inherited) timing, and tables without v3 scoped semantics, publish `menu_admitted` false.
 Held, failed, unsupported and pending results keep their refusal status and carry no `menu_admitted` key.
 
+## Standalone Rust alphabet engine (tessera-alphabet-rs, #2238)
+
+`rust/crates/tessera-alphabet-rs` is a standalone crate (empty `[workspace]`, committed `Cargo.lock`, `sha2` the
+only dependency). It builds a cdylib with a C ABI. `tessera._alphabet_rs` loads it with `ctypes` when
+`TESSERA_ALPHABET_RS` names the library. When that variable is unset, `tessera.alphabet` runs its Python reference.
+The reference stays in `alphabet.py`. It is the fallback and the differential oracle.
+
+The engine owns the CPU-bound Stage-C work. That work was more than 90% of a forest build in the profile.
+- `GAUSSIAN_SOURCE` (the erf bisection) and `GROUP_SCALED_SOURCE`.
+- `_lloyd_levels`, and through it `lloyd_max_grid`.
+- The scalar `build_forest` body below the cap: the contiguous and mass-balanced candidates, the Lloyd routing of
+  `_partition_cost`, `_order_block` and the `_emitted_cost` choice.
+- `_build_forest_kd` for k-tuple grids.
+- The SHA-256 payload of `grid_digest`.
+
+Python keeps these items:
+- the grid objects and their validation, `value_order`, `tuple_grid` and the registry;
+- the `require_*` refusals and the registered-digest cache;
+- the tree-partition forest;
+- `AnchorForest` validation, `reachable`, `decode`, `alphabet_plane` and `descendant_plane`.
+
+Each kept item costs less per call than one FFI marshal. No wire byte, plane layout or digest changes.
+
+**Parity contract.** The engine returns the reference's bits, or it refuses and the reference runs. It reproduces the
+compensated `sum()` of CPython 3.12 and later and `float_pow`'s special cases. It calls `erf`, `exp` and `pow` from the
+libm of the same process, and the exponent of `pow` is opaque to LLVM. It uses Python's first-extremum `min`/`max`,
+stable `<`-only sorts and `bisect_right`. It refuses an element that is not an exact `float`, a non-finite value, and
+any `x ** 2` that CPython could raise on (overflow or underflow). When `TESSERA_ALPHABET_RS` is set, the import
+fails if the library cannot load, if its ABI version is wrong, or if `sum()` is not compensated (CPython older than
+3.12). A silent fallback is not possible.
+
+**Evidence.** `tests/test_alphabet_rs_parity.py` runs each case with the engine and with the reference, and compares
+type and bit pattern. It also asserts that the engine accepted every call. The cases are: every rung of every
+registered grid that has a forest body, the call shape of `linear_encoding`, 40 random seeds, k-tuple grids of
+arity 2 (both partitions) and 3, Lloyd fits, both sources, every registered digest and refused inputs. Without the
+library the file skips with that reason, so BuildBuddy proves the fallback only. The engine population runs on Flux.
+Crate mutants (plain sum, left bisect, last-minimum ties, last-maximum axis, big-endian digest) fail the file.
+`pow(x, 2.0)` against `x * x`, and stable `<` against `total_cmp` sorting, show no difference on these inputs. The
+Python reference makes these choices, so the engine keeps them. Measured before and after:
+`docs/measurements/2026-12-02-tessera-alphabet-rs-benchmark.md`. Open item: nothing ships the cdylib yet. To make
+the engine the default, a build or packaging step must put the library beside the package.
+
 ## Experimental multi-term NVFP4 projection
 
 `tessera.multi_term_nvfp4` packs one to four activation terms into a Blackwell 16-row MMA tile.

@@ -1311,6 +1311,41 @@ ts_py_library(
 )
 
 ts_py_test(
+    name = "test_alphabet_rs_parity",
+    path = "tests/test_alphabet_rs_parity.py",
+    library = ":test_alphabet_rs_parity_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_alphabet_rs_parity.bytes",
+    path = "tests/test_alphabet_rs_parity.py",
+    library = ":test_alphabet_rs_parity_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_alphabet_rs_parity_lib",
+    srcs = [
+        "test_alphabet_rs_parity.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:_alphabet_rs",
+        "//src/tessera:alphabet",
+        "//src/tessera:errors",
+    ],
+)
+
+ts_py_test(
     name = "test_attest_receipt",
     path = "tests/test_attest_receipt.py",
     library = ":test_attest_receipt_lib",
@@ -2469,6 +2504,7 @@ ts_py_library(
         "test_activation_attestation_runtime.py",
         "test_allowable_rungs.py",
         "test_alphabet.py",
+        "test_alphabet_rs_parity.py",
         "test_attest_receipt.py",
         "test_audit_byte_baseline.py",
         "test_audit_container_accounting.py",
@@ -10503,6 +10539,7 @@ ts_py_library(
     ],
     data = [
         "//src/tessera:__init__.py",
+        "//src/tessera:_alphabet_rs.py",
         "//src/tessera:_encode_tables.py",
         "//src/tessera:activation_source.py",
         "//src/tessera:alphabet.py",
@@ -10753,6 +10790,7 @@ ts_py_library(
         "test_activation_attestation_runtime.py",
         "test_allowable_rungs.py",
         "test_alphabet.py",
+        "test_alphabet_rs_parity.py",
         "test_attest_receipt.py",
         "test_audit_byte_baseline.py",
         "test_audit_container_accounting.py",

@@ -54,12 +54,20 @@ the fixture's snap is recorded as the ablation it is.
 That number is a **synthetic screen at c=0**, not a served result: one
 source distribution, one completion level, no end-to-end KL.  It justifies the
 construction; it does not promote it.
+
+**The Rust engine.**  When ``TESSERA_ALPHABET_RS`` names the cdylib of
+``rust/crates/tessera-alphabet-rs``, the sources, the Lloyd fit, the scalar
+and k-d forest builders and the digest payload run there (``_alphabet_rs``).
+They return these functions' bits or refuse, and on a refusal the Python
+below runs.  This Python is the reference and the differential oracle
+(``tests/test_alphabet_rs_parity.py``); keep the two in step.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 
+from . import _alphabet_rs as _rs
 from .errors import GrammarError
 from .grammar import alphabet_size, completion_capacity
 
@@ -495,9 +503,11 @@ def grid_digest(grid: PayloadGrid) -> str:
     import hashlib
     import struct
 
-    hasher = hashlib.sha256()
-    hasher.update(f"tessera-grid-v1|{grid.name}|{grid.arity}|{grid.size}|".encode())
-    hasher.update(grid.partition.encode())
+    prefix = f"tessera-grid-v1|{grid.name}|{grid.arity}|{grid.size}|".encode() + grid.partition.encode()
+    fast = _rs.grid_digest(prefix, grid.values, grid.native, grid.keys)
+    if fast is not None:
+        return fast
+    hasher = hashlib.sha256(prefix)
     for value in grid.values:
         hasher.update(struct.pack("<d", value))
     hasher.update(b"|native|")
@@ -644,6 +654,9 @@ def GAUSSIAN_SOURCE(count: int = 1 << 14, sigma: float = 1.0) -> tuple[float, ..
     is the honest default source.  Deterministic, because an alphabet that
     changed run to run would make artifacts irreproducible.
     """
+    fast = _rs.gaussian_source(count, sigma)
+    if fast is not None:
+        return fast
     from math import erf, sqrt
 
     # Inverse CDF by bisection: no scipy, and exactness beats speed at 16k.
@@ -1007,6 +1020,9 @@ def build_forest(
         return AnchorForest(
             rate=rate, blocks=tuple((code,) for code in order), grid=grid
         )
+    fast = _rs.scalar_blocks(grid.values, order, samples, anchors, width, depth)
+    if fast is not None:
+        return AnchorForest(rate=rate, blocks=fast, grid=grid)
     # Two candidate partitions, and the SOURCE picks between them.
     #
     # The contiguous rule is right whenever the grid's codes are spread like the
@@ -1052,6 +1068,9 @@ def _lloyd_levels(
     ``iterations`` is only the safety backstop bounding the pass count; every
     forest-build source tried reaches the fixed point in the low hundreds.
     """
+    fast = _rs.lloyd_levels(source, size, iterations)
+    if fast is not None:
+        return fast
     from bisect import bisect
 
     lo, hi = source[0], source[-1]
@@ -1097,6 +1116,9 @@ def GROUP_SCALED_SOURCE(
     that groups are representative rather than sorted runs, and nothing here
     reads a seed from the environment or the clock.
     """
+    fast = _rs.group_scaled_source(peak, group, count)
+    if fast is not None:
+        return fast
     base = list(GAUSSIAN_SOURCE(count))
     state = 0x2545F491
     for index in range(len(base) - 1, 0, -1):
@@ -1405,6 +1427,9 @@ def _build_forest_kd(
     value order" replaced by "compact under k-d bisection", which is the only
     part of it that assumed one dimension.
     """
+    fast = _rs.kd_blocks(grid.values, grid.arity, grid.keys, anchors, width, depth)
+    if fast is not None:
+        return AnchorForest(rate=rate, blocks=fast, grid=grid)
     density = _code_density(grid)
     blocks: "list[tuple[int, ...]]" = [tuple(range(grid.size))]
     while len(blocks) < anchors:
