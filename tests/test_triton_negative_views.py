@@ -220,3 +220,87 @@ def test_swap_reads_logical_grid_values():
     assert result is not None
     assert result[0].item() == 3.
     assert result[1].item() == first + 2
+
+
+@cuda
+@pytest.mark.parametrize(("op", "bad_field"), [
+    ("decode_fp8_tile", "code_table"), ("decode_value_tile", "plane_words"),
+    ("window_gemv", "plane_words"), ("window_linear", "code_table"),
+    ("window_value_linear", "plane_words"),
+])
+def test_window_dispatch_checks_packed_views(op, bad_field):
+    from tessera import kernel_window as kw
+
+    unit = kw.prepare_window_values(torch.ones((8, 1), device="cuda", dtype=torch.uint8),
+                                    (1,), 1, torch.ones(2), torch.ones(8))
+    args = {name: getattr(unit, name) for name in
+            ("plane_words", "offsets", "rates", "initial", "rows", "cols", "window_bits", "max_rate")}
+    if op in ("decode_fp8_tile", "window_linear"):
+        args["code_table"] = torch.ones(2, device="cuda", dtype=torch.uint8)
+    if op != "decode_fp8_tile":
+        args["value_table"] = (-unit.value_table)._neg_view()
+    if op.startswith("window_"):
+        args.update(x=torch.full((1, 1), -1., device="cuda")._neg_view(), row_scale=unit.row_scale)
+
+    public_op = getattr(torch.ops.tessera_window, op)
+    assert public_op(**args).flatten().tolist() == [1.] * 8
+    args[bad_field] = args[bad_field]._neg_view()
+    with pytest.raises(GrammarError, match=bad_field + ".*neg"):
+        public_op(**args)
+
+
+@cuda
+@pytest.mark.parametrize("field", ["perm", "col_starts"])
+def test_window_packer_reads_strided_indices(field):
+    from tessera.kernel_wire import window_repack_stream_cuda
+
+    plane = torch.tensor([11, 12, 13, 14, 21, 22, 23, 24], device="cuda", dtype=torch.uint8)
+    indices = dict(perm=torch.tensor([0, 1], device="cuda"),
+                   col_starts=torch.tensor([0, 32], device="cuda"))
+    backing = plane.new_zeros(4, dtype=torch.int64)
+    backing[::2] = indices[field]
+    indices[field] = backing[::2]
+    result = window_repack_stream_cuda(plane, **indices, row0=0, rows_local=32, rate=1,
+                                       group_col0=0, group_byte0=0, n_cols=2, n_tiles=1,
+                                       chunk_bytes=4, tile_bytes=8, device=plane.device)
+    assert result.tolist() == [14, 13, 12, 11, 24, 23, 22, 21]
+
+
+@cuda
+def test_select_packer_reads_strided_words():
+    from tessera.kernel_wire import pack_span2_select_cuda
+
+    plane = torch.zeros(16, device="cuda", dtype=torch.uint8)
+    words = torch.tensor([0, 0, -1, 0, 0, 0], device="cuda")[::2]
+    result = pack_span2_select_cuda(plane, words=words, cols=1, groups_per_col=1,
+                                    col0=1, col_bits=64, pair0=0, per=3, device=plane.device)
+    assert result.tolist() == [0, 255] + [0] * 8
+
+
+@cuda
+def test_select_can_write_a_gap_between_input_bytes():
+    from tessera.kernel_wire import pack_span2_select_cuda
+
+    backing = torch.full((48,), 37, device="cuda", dtype=torch.uint8)
+    plane = backing[::16]
+    plane.fill_(255)
+    kwargs = dict(cols=1, groups_per_col=1, col0=0, col_bits=24, pair0=0, per=3, device=plane.device)
+    with pytest.raises(GrammarError, match="select overlaps plane"):
+        pack_span2_select_cuda(plane, out=backing[7:17], **kwargs)
+    assert backing[7:16].tolist() == [37] * 9
+    pack_span2_select_cuda(plane, out=backing[1:11], **kwargs)
+    assert backing[1:11].tolist() == [0, 255] + [0] * 8
+    assert plane.tolist() == [255] * 3
+
+
+def test_a4_stack_checks_each_unit_before_stacking():
+    from tessera.kernel_a4 import A4Unit, A4UnitStack
+
+    b = torch.ones(4, dtype=torch.uint8)
+    unit = A4Unit(b, b, b, b, b.view(torch.float8_e4m3fn), b.int(), b, b,
+                  16, 16, 4, 2, 6, 16, 1.)
+    assert A4UnitStack.stack([unit, unit]).code_nibbles.tolist() == [[1] * 4] * 2
+    for field in ("select", "label", "point", "nibbles", "lut_bytes", "label_lut", "code_nibbles"):
+        flagged = replace(unit, **{field: getattr(unit, field)._neg_view()})
+        with pytest.raises(GrammarError, match=field + ".*neg"):
+            A4UnitStack.stack([unit, flagged])

@@ -268,11 +268,9 @@ def _old_whole(blob, name, device="cuda"):
     return prepare_span2_planes(parse_unit_artifact(blob, device=device), device=device)
 
 
-@cuda
-def test_encoded_span2_unit_matches_the_packer_whole():
-    """The whole unit, no cut: the rank-0 identity case (no INITIAL_STATE)."""
+@pytest.fixture(scope="module")
+def span2_blob():
     from tessera.alphabet import E2M1_GRID, tuple_grid
-    from tessera.compact_prep import prepare_span2_compact
     from tessera.export import encode_linear_planes
 
     rows, cols = 128, 512
@@ -281,10 +279,35 @@ def test_encoded_span2_unit_matches_the_packer_whole():
     exported, _unit, _forests = encode_linear_planes(
         weight, grid=tuple_grid(E2M1_GRID, 2), q256=896, name="compact-me",
         verify=False)
-    wire = parse_compact_wire(exported.blob, device="cuda", name="w")
-    _assert_planes_equal(
-        prepare_span2_compact(wire, device="cuda"),
-        _old_whole(exported.blob, "w"))
+    return exported.blob
+
+
+@cuda
+def test_encoded_span2_unit_matches_the_packer_whole(span2_blob):
+    from tessera.compact_prep import prepare_span2_compact
+
+    wire = parse_compact_wire(span2_blob, device="cuda", name="w")
+    _assert_planes_equal(prepare_span2_compact(wire), _old_whole(span2_blob, "w"))
+
+
+@cuda
+@pytest.mark.parametrize("field", ["label", "point", "nibbles", "lut_bytes", "label_lut", "code_nibbles"])
+def test_span2_factory_refuses_before_writing_any_slot(span2_blob, field):
+    from tessera.compact_prep import prepare_span2_compact
+
+    wire = parse_compact_wire(span2_blob, device="cuda", name="w")
+    slots = {}
+
+    def factory(name, size, dtype):
+        slot = torch.empty(size, device="cuda", dtype=dtype)
+        slot.view(torch.uint8).fill_(73)
+        slots[name] = slot
+        return slot._neg_view() if name == field else slot
+
+    with pytest.raises(GrammarError, match=field + ".*neg"):
+        prepare_span2_compact(wire, out_factory=factory)
+    assert field in slots
+    assert all((slot.view(torch.uint8) == 73).all() for slot in slots.values())
 
 
 def _a4_wire_blob(projection: str) -> bytes:
