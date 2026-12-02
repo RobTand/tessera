@@ -41,8 +41,6 @@ a table the reference decoder builds, so the two cannot drift.
 
 from __future__ import annotations
 
-from inspect import signature
-
 import torch
 import triton
 import triton.language as tl
@@ -476,6 +474,7 @@ def decode_selected_windows(groups, table, expert_ids, steps, cols, window_bits,
     """
     expert_ids = expert_ids.resolve_neg()
     require_physical(table=table)
+    groups = tuple(groups)
     for group in groups:
         require_physical(plane=group.plane, gather=group.gather, shift=group.shift, which=group.which)
     torch._assert_async(torch.all((expert_ids >= 0) & (expert_ids < table.shape[0])),
@@ -739,21 +738,9 @@ _negative_dispatch = torch.library.Library("tessera_window", "IMPL", "Negative")
 
 
 def _window_op(fn):
-    """Keep PyTorch's Negative fallback from materializing packed wire fields."""
+    """Pass sign flags through tracing so the kernel boundary sees the original views."""
     op = torch.library.custom_op("tessera_window::" + fn.__name__, fn, mutates_args=())
-    params = signature(fn)
-
-    def negative(*args, **kwargs):
-        bound = params.bind(*args, **kwargs)
-        for name, tensor in bound.arguments.items():
-            if isinstance(tensor, torch.Tensor) and tensor.is_neg():
-                if name in ("x", "value_table", "row_scale"):
-                    bound.arguments[name] = tensor.resolve_neg()
-                else:
-                    require_physical(**{name: tensor})
-        return op(*bound.args, **bound.kwargs)
-
-    _negative_dispatch.impl(fn.__name__, negative)
+    _negative_dispatch.impl(fn.__name__, torch.library.fallthrough_kernel)
     return op
 
 
@@ -920,6 +907,7 @@ def window_linear(
     its route record (principle 14).  ``gemv_max=0`` disables the GEMV and
     leaves one contract on the path.
     """
+    require_physical(code_table=code_table)
     orig = x.shape
     x2 = x.reshape(-1, int(cols))
     if x2.dtype != torch.bfloat16:

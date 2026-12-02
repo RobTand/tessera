@@ -278,7 +278,7 @@ def test_select_packer_reads_strided_words():
     from tessera.kernel_wire import pack_span2_select_cuda
 
     plane = torch.zeros(16, device="cuda", dtype=torch.uint8)
-    words = torch.tensor([0, 0, -1, 0, 0, 0], device="cuda")[::2]
+    words = torch.tensor([0, 0, -1, 0, 0, 0, 0, 0], device="cuda")[::2]
     assert words.numel() == plane.nbytes // words.element_size() + 2
     result = pack_span2_select_cuda(plane, words=words, cols=1, groups_per_col=1,
                                     col0=1, col_bits=64, pair0=0, per=3, device=plane.device)

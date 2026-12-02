@@ -7328,8 +7328,10 @@ Triton reads physical storage. The GEMV and GEMM oracles resolve the activation'
 The fused LUT, TCQ and window encoders also give Triton the logical values of borrowed inputs.
 Window and A4 readers reject lazy negative packed metadata by field name.
 A4 checks the source fields before label conversion, device copies and expert stacking.
-The five public window operators handle PyTorch's Negative dispatch key before its fallback can copy packed fields.
+The five public window operators pass the Negative dispatch key through to their implementations.
+This keeps sign handling inside the opaque operator during full-graph compilation.
 They resolve numeric activations, value tables and row scales. Direct FP8 tile decode also checks its packed code table.
+Selected-expert decode retains the groups it validates for every launch chunk.
 Wire packers check the destination against the original input views before word preparation.
 A destination may use a gap between strided input elements. It cannot overlap any occupied byte.
 They give Triton contiguous words, column offsets and permutations after the overlap check.
