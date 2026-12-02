@@ -1,4 +1,4 @@
-"""Standalone RDNA activation quantizers for contiguous BF16 and FP16 matrices."""
+"""Standalone RDNA activation quantizers for contiguous matrices."""
 from functools import cache
 from hashlib import sha256
 from pathlib import Path
@@ -9,7 +9,10 @@ from .load_built import refuse_build
 from .serving.backend import ensure_toolchain_on_path, offload_flags, pin_build_arch, probed_platform_token
 
 SUPPORTED_RDNA_ARCHS = frozenset({"gfx1151", "gfx1201"})
-__all__ = ["SUPPORTED_RDNA_ARCHS", "e2m1_group16_ue4m3_static", "fp8_per_token_dynamic"]
+__all__ = [
+    "SUPPORTED_RDNA_ARCHS", "e2m1_group16_ue4m3_static", "fp8_per_token_dynamic",
+    "e4m3_per_row_unfloored_t2", "e4m3_per_row_unfloored_t2_packed",
+]
 
 
 _QUANT_SOURCES = ("rdna_quant.cu", "rdna_quant.cuh")
@@ -42,7 +45,7 @@ def _load(arch, sources=_QUANT_SOURCES, flags=()):
         ensure_toolchain_on_path(torch)
         pin_build_arch(arch, torch)
         return load(name=name, sources=[str(Path(build) / files[0].name)], build_directory=build,
-                    extra_cuda_cflags=[*offload_flags(arch), "-O2", "-fno-fast-math", *flags])
+                    extra_cuda_cflags=[*offload_flags(arch), "-O2", "-fno-fast-math", "-ffp-contract=off", *flags])
 
 
 def _extension(x, sources=_QUANT_SOURCES, flags=()):
@@ -67,3 +70,29 @@ def fp8_per_token_dynamic(x):
 def e2m1_group16_ue4m3_static(x, global_scale: float):
     """Return packed E2M1 bytes [M, K/2] and linear UE4M3 scale bytes [M, K/16]."""
     return _extension(x).e2m1_group16_ue4m3_static(x, global_scale)
+
+
+def e4m3_per_row_unfloored_t2_packed(x, *, pad_zero_row: bool = False):
+    """Return E4M3FN codes [2, rows + pad, K] and FP32 scales [2, rows]."""
+    import torch
+
+    if x.ndim != 2:
+        raise ValueError("expected a 2-D activation")
+    rows, columns = x.shape
+    if rows == 0 or columns == 0:
+        raise ValueError("rows and columns must be positive")
+    if rows + pad_zero_row > 2**31 - 1:
+        raise ValueError("padded rows exceed the device grid limit")
+    if x.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+        raise ValueError("expected BF16, FP16 or FP32 dtype")
+    if x.layout != torch.strided or not x.is_contiguous():
+        raise ValueError("expected a strided, contiguous activation")
+    return _extension(x).e4m3_per_row_unfloored_t2_packed(x, pad_zero_row)
+
+
+def e4m3_per_row_unfloored_t2(x, *, pad_zero_row: bool = False):
+    """Return high codes, high scales, low codes and low scales. Pad only the codes."""
+    codes, scales = e4m3_per_row_unfloored_t2_packed(x, pad_zero_row=pad_zero_row)
+    hi, lo = codes.unbind()
+    sh, sl = scales.unbind()
+    return hi, sh, lo, sl

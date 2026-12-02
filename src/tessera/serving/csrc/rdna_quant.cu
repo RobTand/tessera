@@ -10,21 +10,23 @@
 
 #include <cmath>
 #include <tuple>
+#include <type_traits>
 
 namespace {
 using namespace tessera::rdna;
 using Outputs = std::tuple<at::Tensor, at::Tensor>;
 
-void require_wave32(const at::Tensor& x) {
+void require_wave32(const at::Tensor& x, bool two_term = false, bool pad = false) {
     TORCH_CHECK(x.is_cuda(), "RDNA quantization requires a ROCm tensor");
     TORCH_CHECK(x.dim() == 2 && x.is_contiguous(), "x must be a contiguous [M, K] tensor");
-    TORCH_CHECK(x.scalar_type() == at::kBFloat16 || x.scalar_type() == at::kHalf,
-                "x must have BF16 or FP16 dtype");
+    TORCH_CHECK(x.scalar_type() == at::kBFloat16 || x.scalar_type() == at::kHalf ||
+                (two_term && x.scalar_type() == at::kFloat),
+                "x must have ", two_term ? "BF16, FP16 or FP32" : "BF16 or FP16", " dtype");
     int wave, max_grid_x;
     C10_HIP_CHECK(hipDeviceGetAttribute(&wave, hipDeviceAttributeWarpSize, x.device().index()));
     C10_HIP_CHECK(hipDeviceGetAttribute(&max_grid_x, hipDeviceAttributeMaxGridDimX, x.device().index()));
     TORCH_CHECK(wave == 32, "RDNA quantization requires wave32 on ", x.device());
-    TORCH_CHECK(x.size(0) <= max_grid_x, "M exceeds the device grid limit");
+    TORCH_CHECK(x.size(0) <= max_grid_x - int(pad), "rows exceed the device grid limit");
 }
 
 Outputs fp8_per_token_dynamic(const at::Tensor& x) {
@@ -68,11 +70,51 @@ Outputs e2m1_group16_ue4m3_static(const at::Tensor& x, float global_scale) {
     }
     return {q, s};
 }
+
+template<class T, int n>
+void launch_two_term(const at::Tensor& x, const at::Tensor& codes, const at::Tensor& scales) {
+    const auto k = x.size(1), output_rows = codes.size(1);
+    const auto* input = x.const_data_ptr<T>();
+    auto* output = static_cast<uint8_t*>(codes.data_ptr());
+    auto* scales_out = scales.data_ptr<float>();
+    const unsigned sign = x.is_neg() ? 0x80000000u : 0u;
+    hipStream_t stream = c10::hip::getCurrentHIPStream();
+    if (k <= two_term_cached_columns) {
+        hipLaunchKernelGGL((rdna_e4m3_two_term_kernel<T, n, true>), dim3(output_rows), dim3(quant_threads),
+                          k * sizeof(float), stream, input, x.size(0), k, output_rows, output, scales_out, sign);
+    } else {
+        hipLaunchKernelGGL((rdna_e4m3_two_term_kernel<T, n, false>), dim3(output_rows), dim3(quant_threads),
+                          0, stream, input, x.size(0), k, output_rows, output, scales_out, sign);
+    }
+}
+
+Outputs e4m3_per_row_unfloored_t2_packed(const at::Tensor& x, bool pad) {
+    require_wave32(x, true, pad);
+    const auto rows = x.size(0), k = x.size(1);
+    TORCH_CHECK(rows > 0 && k > 0, "rows and columns must be positive");
+    const c10::DeviceGuard guard(x.device());
+    auto codes = at::empty({2, rows + pad, k}, x.options().dtype(at::kFloat8_e4m3fn));
+    auto scales = at::empty({2, rows}, x.options().dtype(at::kFloat));
+    auto dispatch = [&](auto* tag) {
+        using T = std::remove_pointer_t<decltype(tag)>;
+        constexpr int n = 16 / sizeof(T);
+        if (k % n == 0 && uintptr_t(x.const_data_ptr()) % 16 == 0 && uintptr_t(codes.data_ptr()) % n == 0)
+            launch_two_term<T, n>(x, codes, scales);
+        else
+            launch_two_term<T, 1>(x, codes, scales);
+    };
+    if (x.scalar_type() == at::kBFloat16) dispatch(static_cast<at::BFloat16*>(nullptr));
+    else if (x.scalar_type() == at::kHalf) dispatch(static_cast<at::Half*>(nullptr));
+    else dispatch(static_cast<float*>(nullptr));
+    C10_HIP_CHECK(hipGetLastError());
+    return {codes, scales};
+}
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("fp8_per_token_dynamic", &fp8_per_token_dynamic);
     m.def("e2m1_group16_ue4m3_static", &e2m1_group16_ue4m3_static);
+    m.def("e4m3_per_row_unfloored_t2_packed", &e4m3_per_row_unfloored_t2_packed);
 }
 #else
 #error "RDNA quantization requires AMD HIP"
