@@ -33,20 +33,29 @@ int main() {
     assert(routed.routed_target == 4);
     assert(routed_slices(2, routed.routed_target, routed.splits) == 2);
     assert(routed_slices(4, routed.routed_target, routed.splits) == 1);
-    // Three live experts occupy one M tile each. Count work for every launched block.
-    for (int capacity : {128, 256}) for (unsigned columns : {43u, 22u, 15u}) {
+    // Three live experts occupy one M tile each. Check single coverage and full workgroup use.
+    for (int capacity : {128, 256}) for (unsigned columns : {86u, 43u, 22u, 15u}) {
         auto plan = launch_shape(64 * columns, 15, 4, 1, 32, 16, false, capacity, 32);
+        unsigned expected_plan = columns == 86 ? 2 : 4;
         unsigned splits = routed_slices(3 * columns, plan.routed_target, plan.splits);
-        assert(plan.splits == 4 && splits == (columns == 43 ? 1 : columns == 22 ? 2 : 4));
-        unsigned visits[4][3][43]{};
-        for (unsigned y = 0; y < 4; ++y) for (unsigned x = 0; x < plan.blocks; ++x) {
+        assert(plan.splits == expected_plan && splits == (columns >= 43 ? 1 : columns == 22 ? 2 : 4));
+        int64_t expected_blocks = capacity / plan.splits;
+        if (plan.tiles < expected_blocks) expected_blocks = plan.tiles;
+        assert(plan.blocks == unsigned(expected_blocks));
+        unsigned visits[4][3][86]{};
+        unsigned active = 0;
+        for (unsigned y = 0; y < unsigned(plan.splits); ++y) for (unsigned x = 0; x < plan.blocks; ++x) {
             auto block = slice_block(x, plan.blocks, y, plan.splits, splits);
             assert(block.width >= 3 && block.slice < splits);
             auto range = tile_range(block.x, block.width, 3);
-            assert(range.item < 3 && range.first < columns);
+            assert(range.item < 3);
+            if (range.first >= columns) continue;
+            ++active;
             for (unsigned t = range.first; t < columns; t += range.stride)
                 ++visits[block.slice][range.item][t];
         }
+        unsigned launched = plan.blocks * unsigned(plan.splits), live = 3 * columns * splits;
+        assert(active == (launched < live ? launched : live));
         for (unsigned k = 0; k < splits; ++k) for (auto& row : visits[k])
             for (unsigned t = 0; t < columns; ++t) assert(row[t] == 1);
     }

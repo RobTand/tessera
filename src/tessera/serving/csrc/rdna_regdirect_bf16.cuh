@@ -80,9 +80,7 @@ inline LaunchShape launch_shape(int rows, int routes, int experts, int projectio
         while (splits < (short_dense ? 16 : 4) && tiles * splits * 2 <= target && groups >= 16 * splits)
             splits *= 2;
     }
-    // Bound the speculative grid by the same target used to refine its slices.
-    bool refine = routed_bm && routes <= bm && splits > 1;
-    int64_t cap = (refine ? routed_target : workgroups) / splits;
+    int64_t cap = workgroups / splits;
     if (items > cap) cap = items;
     if (!dump && !routed_bm && tiles < 2 * cap) cap = tiles;
     return {mt, splits, routed_target, tiles, unsigned(items), unsigned(tiles < cap ? tiles : cap)};
