@@ -2333,6 +2333,93 @@ def load_producer_authority(path):
     return load(path)
 
 
+def dense_role_weight(weight, part):
+    start = part.row_offset
+    weight = weight[start:start + part.source_rows]
+    if part.padding_rows:
+        weight = torch.nn.functional.pad(weight, (0, 0, 0, part.padding_rows))
+    return weight
+
+
+def encode_dense_role(weight, tensor, name, grid, q256, *, activation, device, verify):
+    recipe = served_recipe(grid, q256)
+    weight = weight.to(device, torch.float32).contiguous()
+    # Row slices share the source tensor's input Hessian.
+    extra = ({} if activation is None else
+             activation.for_unit(tensor, weight.shape[1], device, scale_plane=recipe.scale_plane))
+    return encode_linear_planes(
+        weight, grid=grid, q256=q256, name=name,
+        body=recipe.body, span=recipe.span,
+        scale_plane=recipe.scale_plane, window_bits=recipe.window_bits,
+        window_seed=recipe.window_seed, window_sigma=recipe.window_sigma,
+        channel_sigma=recipe.channel_sigma, verify=verify, **extra)
+
+
+def dense_role_name(part, source_rows):
+    if part.row_offset == 0 and part.source_rows == source_rows:
+        return part.tensor
+    return dense_cache_key(part)
+
+
+def dense_cache_key(part):
+    return f"{part.tensor}[{part.row_offset}:{part.row_offset + part.source_rows}]"
+
+
+def dense_cache_identity(derive, weight, module, part, grid, q256, binding):
+    identity = derive(weight, part.tensor, None, grid, q256)
+    return dict(identity, unit=dense_cache_key(part),
+                dense_role={"module": module, "role": part.role, "tensor": part.tensor,
+                            "row_offset": part.row_offset, "source_rows": part.source_rows,
+                            "padding_rows": part.padding_rows}, export_inputs=binding)
+
+
+def write_dense_cache(args, shards, roles_by_tensor, plan, source, identity_for, activation):
+    from tessera.cached_unit import CACHE_SCHEMA, make_unit_record
+
+    args.out.mkdir(parents=True)
+    records = {}
+    for shard, names in sorted(shards.items()):
+        selected = roles_by_tensor.keys() & set(names)
+        if not selected:
+            continue
+        with safe_open(str(args.src / shard), framework="pt") as handle:
+            for tensor in sorted(selected):
+                weight = handle.get_tensor(tensor)
+                grid, q256, source_rows, _ = plan[tensor]
+                for module, part in roles_by_tensor[tensor]:
+                    role_weight = dense_role_weight(weight, part)
+                    identity = identity_for(role_weight, module, part, grid, q256)
+                    exported, _, _ = encode_dense_role(
+                        role_weight, tensor, dense_role_name(part, source_rows), grid, q256,
+                        activation=activation, device=args.device, verify=not args.no_verify)
+                    filename = f"unit-{len(records)}.tessera"
+                    record = make_unit_record(exported.blob, identity, filename=filename)
+                    with (args.out / filename).open("xb") as wire:
+                        wire.write(exported.blob)
+                        wire.flush()
+                        os.fsync(wire.fileno())
+                    records[identity["unit"]] = record
+    if len(records) != sum(map(len, roles_by_tensor.values())):
+        raise ValueError("dense cache coverage differs from the complete dense role plan")
+    staging = args.out / ".manifest.json.partial"
+    with staging.open("x", encoding="utf-8") as manifest:
+        json.dump({"schema": CACHE_SCHEMA, "source": source, "units": records}, manifest)
+        manifest.flush()
+        os.fsync(manifest.fileno())
+    directory = os.open(args.out, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+        staging.replace(args.out / "manifest.json")
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+    parent = os.open(args.out.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(parent)
+    finally:
+        os.close(parent)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("src", type=Path)
@@ -2364,6 +2451,11 @@ def main():
     cache_options.add_argument("--cached-units", type=Path, default=None,
                     help="closed exact-unit cache manifest for every planned dense and expert unit; "
                          "requires whole source tensors for dense roles, with no re-encode fallback")
+    cache_options.add_argument("--encode-dense-only", action="store_true",
+                    help="write a dense role cache to a fresh output directory, then exit")
+    ap.add_argument("--dense-cache", type=Path,
+                    help="pack a completed dense role cache on CPU, with --cached-expert-units "
+                         "for any planned experts")
     ap.add_argument("--cached-encoder-source-proof-mode", choices=("strict", "permissive"),
                     default="strict",
                     help="strict requires each encoder adoption's covering source proof; "
@@ -2485,6 +2577,13 @@ def main():
                          "serving_gate block. Admission depends on the selected recipe's "
                          "published runtime contract, including BF16 recipes.")
     args = ap.parse_args()
+    dense_phase = args.encode_dense_only or args.dense_cache is not None
+    if dense_phase and (args.partition or args.encode_batch != 1):
+        ap.error("dense cache phases require a whole source and --encode-batch 1")
+    if args.encode_dense_only and (args.dense_cache is not None or args.stock_twin is not None):
+        ap.error("--encode-dense-only writes only the dense cache")
+    if args.dense_cache is not None and (args.device != "cpu" or args.cached_units is not None):
+        ap.error("--dense-cache requires --device cpu and excludes --cached-units")
     if bool(args.cached_producer_package) != bool(args.cached_producer_source_sha256):
         ap.error("historical cached producer package and source SHA256 must be paired")
     if args.cached_producer_package is not None and not (args.cached_units or args.cached_expert_units):
@@ -2796,10 +2895,10 @@ def main():
     # Complete cached intake verifies each logical source slice and its exact H
     # against the original wire receipt below; it never calls the encoder.
     # Keep the packed-H encode path closed, including expert-only cache mode.
-    if activation is not None and packed_plans and args.cached_units is None:
+    if activation is not None and packed_plans and args.cached_units is None and not dense_phase:
         raise SystemExit(
             f"--hessian was given with packed expert stack(s) {packed_plans}. Only complete "
-            "--cached-units intake accepts logical per-expert Hessians with authenticated "
+            "cache intake accepts logical per-expert Hessians with authenticated "
             "source slices and original-wire receipts. Packed-H encoding is not attested; "
             "refusing rather than silently encoding those experts weights-only.")
     if stack_plan and args.stock_twin is not None:
@@ -3106,6 +3205,8 @@ def main():
 
     cache_unit_names = {ActivationSource.unit_name(unit["tensor"])
                         for record in stack_plan.values() for unit in record["units"]}
+    if args.dense_cache is not None and cache_unit_names and args.cached_expert_units is None:
+        raise SystemExit("--dense-cache requires --cached-expert-units for the planned experts")
     if args.cached_expert_units is not None and not cache_unit_names:
         raise SystemExit("--cached-expert-units requires a nonempty explicit expert stack plan")
     if args.cached_units is not None:
@@ -3121,12 +3222,12 @@ def main():
     cache_scope = "cached_units" if args.cached_units is not None else "cached_expert_units"
     if cache_path is not None and not cache_unit_names:
         raise SystemExit("cached export requires a nonempty planned unit roster")
-    if cache_path is not None and args.out.exists():
+    if (cache_path is not None or dense_phase) and args.out.exists():
         raise SystemExit("cached export requires a fresh output directory")
     partition_record = None
     source_digest_cache = None
     if args.source_digest_cache is not None:
-        if not args.partition and cache_path is None:
+        if not args.partition and cache_path is None and not dense_phase:
             raise SystemExit("--source-digest-cache requires cached units or a partition source stamp")
         from tessera.source_digest_cache import SourceDigestCache
         try:
@@ -3139,6 +3240,7 @@ def main():
                    if key not in {"src", "out", "partition", "partition_runtime_image",
                                   "device", "stock_twin", "plan_json", "hessian", "input_scales",
                                   "cached_expert_units", "cached_units", "priced_inputs", "priced_inputs_sha256",
+                                  "encode_dense_only", "dense_cache",
                                   "research_selected_moe_json", "cached_producer_package",
                                   # How fast the intake ran and where H identity came
                                   # from change no accepted byte; they are receipt
@@ -3228,12 +3330,44 @@ def main():
     cached_units = None
     historical_producer = None
     cached_identity = None
-    if cache_path is not None:
-        from tessera.cached_unit import CachedUnitBundle, read_manifest
+    dense_cache = None
+    if cache_path is not None or dense_phase:
+        from tessera.cached_unit import CACHE_SCHEMA, CachedUnitBundle, read_manifest
         from tessera.serving_parts import source_identity
         source = (partition_record["identity"]["source"] if partition_record is not None
                   else (source_identity(args.src, digest_cache=source_digest_cache)
                         if source_digest_cache is not None else source_identity(args.src)))
+    if dense_phase:
+        roles_by_tensor = {}
+        dense_keys = set()
+        for module, parts in partitions.items():
+            for part in parts:
+                key = dense_cache_key(part)
+                if key in dense_keys:
+                    raise ValueError(f"duplicate dense cache role: {key}")
+                dense_keys.add(key)
+                roles_by_tensor.setdefault(part.tensor, []).append((module, part))
+        if not dense_keys:
+            raise SystemExit("dense cache requires a nonempty dense role plan")
+        binding = {"plan_sha256": plan_snapshot.sha256 if plan_snapshot is not None else None,
+                   "input_scales_sha256": input_scales_sha256, "layers": args.layers,
+                   "default_grid": default_grid.name, "default_q256": args.q256}
+        dense_identity = CachedUnitIdentity(
+            lambda weight, name, unit, grid, q256, *, activation: cached_input_identity(
+                None, weight, name, unit, grid, q256, activation=activation),
+            activation, mode=args.cached_hessian_identity)
+
+        def identity_for(weight, module, part, grid, q256):
+            return dense_cache_identity(dense_identity, weight, module, part, grid, q256, binding)
+
+        if args.dense_cache is not None:
+            if args.dense_cache.name != "manifest.json" or args.dense_cache.is_symlink():
+                raise ValueError("--dense-cache requires the published manifest.json")
+            document = read_manifest(args.dense_cache)
+            if not isinstance(document, dict) or document.get("schema") != CACHE_SCHEMA:
+                raise ValueError("--dense-cache requires a local dense role cache")
+            dense_cache = CachedUnitBundle(document, args.dense_cache.parent, dense_keys, source)
+    if cache_path is not None:
         cached_units = CachedUnitBundle(read_manifest(cache_path),
                                         cache_path.parent, cache_unit_names, source,
                                         encoder_source_proof_mode=args.cached_encoder_source_proof_mode,
@@ -3285,6 +3419,10 @@ def main():
         stack_plan, input_scales, args.input_scales)
     dense_input_scales = validate_nvfp4_dense_input_scales(
         modules, plan, input_scales, args.input_scales)
+
+    if args.encode_dense_only:
+        write_dense_cache(args, shards, roles_by_tensor, plan, source, identity_for, activation)
+        return
 
     args.out.mkdir(parents=True, exist_ok=True)
     twin = args.stock_twin
@@ -3607,38 +3745,27 @@ def main():
             for part in partitions[module]:
                 member = part.tensor
                 member_grid, q256, source_rows, _mc = plan[member]
-                member_recipe = served_recipe(member_grid, q256)
-                whole = part.row_offset == 0 and part.source_rows == source_rows
-                unit_name = member if whole else f"{member}[{part.row_offset}:{part.row_offset + part.source_rows}]"
-                weight = weights_cache[member][part.row_offset: part.row_offset + part.source_rows]
-                if part.padding_rows:
-                    weight = torch.nn.functional.pad(weight, (0, 0, 0, part.padding_rows))
-                # A missing key renders RTN and raises nothing; ``for_unit``
-                # refuses instead, and is the same call the library exporters make.
-                # Keyed by the TENSOR: the input side is one width for every
-                # row slice, so the slices share the source tensor's Hessian.
+                unit_name = dense_role_name(part, source_rows)
+                weight = dense_role_weight(weights_cache[member], part)
                 cache_record = None
-                if args.cached_units is None:
-                    weight = weight.to(args.device, torch.float32).contiguous()
-                    extra = ({} if activation is None else
-                             activation.for_unit(member, weight.shape[1], args.device,
-                                                 scale_plane=member_recipe.scale_plane))
-                    exported, unit, forests = encode_linear_planes(
-                        weight, grid=member_grid, q256=q256, name=unit_name,
-                        body=member_recipe.body, span=member_recipe.span,
-                        scale_plane=member_recipe.scale_plane, window_bits=member_recipe.window_bits,
-                        window_seed=member_recipe.window_seed, window_sigma=member_recipe.window_sigma,
-                        channel_sigma=member_recipe.channel_sigma, verify=not args.no_verify, **extra)
-                    extra.clear()
+                if args.cached_units is None and dense_cache is None:
+                    exported, unit, forests = encode_dense_role(
+                        weight, member, unit_name, member_grid, q256, activation=activation,
+                        device=args.device, verify=not args.no_verify)
                     parsed = parse_unit_artifact(exported.blob, device=args.device)
                     stock_code = DEFAULT_CODE
                 else:
                     from tessera.cached_unit import parse_accepted_unit, verify_cached_unit
                     from tessera.export import ExportedUnit
-                    expected = cached_identity(weight, member, None, member_grid, q256)
-                    cached_blob, cache_record = cached_units.read(expected["unit"])
-                    producer = (cached_identity.producer_for(expected["unit"])
-                                if cached_units.producer_packages else historical_producer)
+                    if dense_cache is not None:
+                        expected = identity_for(weight, module, part, member_grid, q256)
+                        cached_blob, cache_record = dense_cache.read(expected["unit"])
+                        producer = None
+                    else:
+                        expected = cached_identity(weight, member, None, member_grid, q256)
+                        cached_blob, cache_record = cached_units.read(expected["unit"])
+                        producer = (cached_identity.producer_for(expected["unit"])
+                                    if cached_units.producer_packages else historical_producer)
                     if producer is not None:
                         producer.verify(cached_blob, cache_record, expected)
                     accepted = verify_cached_unit(cached_blob, cache_record, expected)
@@ -3997,6 +4124,12 @@ def main():
                                        if cached_units.producer_packages else {}),
                                     "intake": None if intake is None else intake.record()}}
            if cached_units is not None else {}),
+        **({"dense_cache": {"manifest_sha256": dense_cache.manifest_sha256,
+                            "planned_units": len(dense_keys),
+                            "hessian_identity": dense_identity.record(),
+                            **({"source_digest_receipt": source_digest_cache.receipt()}
+                               if source_digest_cache is not None else {})}}
+           if dense_cache is not None else {}),
         "arm": f"tessera {default_grid.name} q256={args.q256}" + (f" + plan {args.plan_json}" if args.plan_json else "")
                + f" -> tessera.serving {'+'.join(families)}",
         "default": {"grid": default_grid.name, "q256": args.q256}, "plan_json": str(args.plan_json) if args.plan_json else None,
