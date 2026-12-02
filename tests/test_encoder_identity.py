@@ -14,6 +14,7 @@ the coverage set is derived from the modules that own it, and the field
 round-trips.
 """
 
+import copy
 import dataclasses
 import hashlib
 
@@ -61,6 +62,16 @@ def fixture_blobs(prior_identity):
 @pytest.fixture(scope="module")
 def identity(fixture_blobs):
     return ei.encoder_fixture_id()
+
+
+@pytest.fixture(scope="module")
+def manifest_planes(fixture_blobs):
+    return encode_linear_planes(ei._fixture_weight(), grid=E4M3_GRID, q256=1024)[1:]
+
+
+@pytest.fixture
+def manifest_inputs(manifest_planes):
+    return copy.deepcopy(manifest_planes)
 
 
 @pytest.fixture
@@ -651,17 +662,14 @@ def test_the_field_is_absent_exactly_when_it_is_the_untagged_encoder():
         assert manifest.encoder_fixture_id == ei.encoder_fixture_id()
 
 
-def test_the_field_moves_no_plane_byte():
+def test_the_field_moves_no_plane_byte(manifest_inputs):
     """Stamping an identity changes the manifest and nothing the decoder reads.
 
     A minor bump that moved the plane region would make every byte comparison
     across the bump meaningless, which is the opposite of what this field is
     for.
     """
-    weight = ei._fixture_weight()
-    _exported, unit, forests = encode_linear_planes(
-        weight, grid=E4M3_GRID, q256=1024
-    )
+    unit, forests = manifest_inputs
     # On the LEGACY layout the field is what moves the minor, so the envelope
     # is visible; on the current layout both sides are minor 7 and the field
     # still moves no plane byte.
@@ -686,11 +694,8 @@ def test_the_field_moves_no_plane_byte():
 # --------------------------------------------------------------------------
 
 
-def test_the_identity_round_trips_through_the_container():
-    weight = ei._fixture_weight()
-    _exported, unit, forests = encode_linear_planes(
-        weight, grid=E4M3_GRID, q256=1024
-    )
+def test_the_identity_round_trips_through_the_container(manifest_inputs):
+    unit, forests = manifest_inputs
     stamp = hashlib.sha256(b"a foreign encoder").digest()
     _m, _r, blob = build_unit_artifact(unit, "u", forests, 1024, fixture_id=stamp)
     assert blob[10] == SCHEMA_MINOR
@@ -713,12 +718,9 @@ def test_the_identity_minor_is_readable_and_the_current_one_carries_it():
     assert tuple(SCHEMA_MINORS_READ) == tuple(range(MX_SCHEMA_MINOR + 1))
 
 
-def test_a_malformed_identity_is_refused():
+def test_a_malformed_identity_is_refused(manifest_inputs):
     """A width no reader can step over is refused where the field has a name."""
-    weight = ei._fixture_weight()
-    _exported, unit, forests = encode_linear_planes(
-        weight, grid=E4M3_GRID, q256=1024
-    )
+    unit, forests = manifest_inputs
     manifest = build_unit_artifact(unit, "u", forests, 1024, fixture_id=None)[0]
     with pytest.raises(ManifestError, match="encoder_fixture_id"):
         dataclasses.replace(manifest, encoder_fixture_id=b"\x00" * 8)
@@ -749,15 +751,12 @@ def test_resumable_reads_absent_as_the_untagged_encoder():
     assert ei.resumable(_Mine()) is True
 
 
-def test_a_presence_flag_that_is_not_a_bool_is_refused():
+def test_a_presence_flag_that_is_not_a_bool_is_refused(manifest_inputs):
     """The shard, reach and fixture records are flagged present with one
     canonical bool.  A flag byte of 2 is not a bool, and a reader that treats
     it as "present" would accept two byte strings for one manifest -- the
     canonical encoding's one rule.  The reader has to refuse it, not truthy it."""
-    weight = ei._fixture_weight()
-    _exported, unit, forests = encode_linear_planes(
-        weight, grid=E4M3_GRID, q256=1024
-    )
+    unit, forests = manifest_inputs
     manifest = build_unit_artifact(
         unit, "u", forests, 1024, fixture_id=bytes(range(32))
     )[0]
