@@ -821,7 +821,9 @@ Re-stamped 2026-10-10 for issue #1182 and the packed-stock acceptance gate.
 outside a derived packed-stock bound receipt for the measured device. A fixed
 tolerance carries no bound schema or device evidence and never qualifies.
 `check_packed_stock_arithmetic` runs this gate on its derived receipt before it
-compares. The receipt now stamps the measured device beside the physical device.
+compares. Qualification requires whole 64-column atoms. Packed-stock receipts
+also require whole 128-column blocks. The verifier reconstructs the FP64 kernel
+contract and the exact stock bound. These receipts keep both qualification flags false.
 
 Re-stamped 2026-10-06 for issue #1002 and the CEO 09:50 bounded diagnostic
 directive. Two explicit opt-in scopes extend the existing managed rank
@@ -1058,16 +1060,22 @@ router ids once per invocation without reordering weights or top-k positions.
 The layer's EP `expert_map` remains EP-owned and is not rewritten.
 The native WINDOW builder refuses expert bias before it binds or loads the layer.
 
+Each class projection must hold every padded tile for every expert.
+BF16 and E4M3 tiles cover 512 weight rows. E2M1 tiles cover 512 pairs of weight rows.
+The loader checks expert starts before it writes the priced int32 word offsets.
+Experts with the same run counts and strides can place high-rate columns at different positions.
+Each expert supplies its own permutation.
+
 Class projection views alias retained words, scales and initial-state planes.
 Composed tables, run pairs and descriptors are prepared once.
-For mixed layers, device counters derive each class start from the live route prefix on every call and captured replay.
+The adapter retains two int32 zero seeds per class. Each invocation takes private counter storage.
+For mixed layers, each replay sets its class counters from the live route prefix.
 No host route-count read occurs. Fixed full-SM grids use two load-time streams, with fork/join events and an empty scale tensor.
 Gate/up joins precede activation quantization. Down joins precede the fixed-order token reduction.
 The mixed opaque operation is `tessera::routed_window_classes`; its resource registry retains no weights.
 
 For one class, the loader binds the complete stack to the direct old native launch.
-Every forward uses full device route vectors and zeroes each projection counter before its launch.
-Captured replay repeats those counter resets.
+Each direct launch copies its zero seed on the caller stream. Graph capture records this copy before the kernel.
 The uniform forward does not read class tables or class-prefix starts, and it does not fork dispatch streams.
 The mandatory artifact metadata and inverse remap remain. The decoder and resident byte price do not change.
 
