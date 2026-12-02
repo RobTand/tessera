@@ -4,8 +4,9 @@ A unit's wire does not record the source weight or calibration Hessian. Those
 inputs belong to this receipt; the wire still owns geometry, recipe and encoder
 identity. Acceptance compares both against freshly supplied producer inputs.
 This is an intake gate, not evidence that a serving runtime supports the unit.
-The capabilities trust Python code in this process that can inspect closures
-or replace functions. The readers check capability identity in private state.
+The capabilities trust Python code in this process that can inspect closures,
+replace functions, or change shared enum constants such as scale kinds. The
+readers check capability identity in private state.
 """
 from __future__ import annotations
 
@@ -507,12 +508,20 @@ def _accepted_wire_readers():
         return accepted
 
     def parse_accepted_unit(accepted: AcceptedUnit, device="cpu") -> ParsedUnit:
-        """Read the weight planes of a wire accepted by this verifier."""
-        binding = bindings.get(id(accepted))
-        if (binding is None or binding[0]() is not accepted
-                or binding[1] is not getattr(accepted, "blob", None)):
-            raise TypeError("expected an accepted wire from verify_cached_unit")
-        return _parse_container_artifact(_copy_checked_artifact(binding[2]), device)
+        """Read the weight planes. A failed decode releases the binding."""
+        key = id(accepted)
+        binding = bindings.get(key) if type(accepted) is AcceptedUnit else None
+        try:
+            if (binding is None or binding[0]() is not accepted
+                    or binding[1] is not getattr(accepted, "blob", None)):
+                raise TypeError("expected an accepted wire from verify_cached_unit")
+            return _parse_container_artifact(_copy_checked_artifact(binding[2]), device)
+        except BaseException:
+            if binding is not None:
+                bindings.pop(key, None)
+            raise
+        finally:
+            del accepted, binding
 
     return verify_cached_unit, parse_accepted_unit
 

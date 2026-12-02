@@ -3605,11 +3605,13 @@ def main():
                     if producer is not None:
                         producer.verify(cached_blob, cache_record, expected)
                     accepted = verify_cached_unit(cached_blob, cache_record, expected)
-                    parsed = parse_accepted_unit(accepted, device=args.device)
+                    try:
+                        parsed = parse_accepted_unit(accepted, device=args.device)
+                        exported = ExportedUnit(unit_name, accepted.blob, part.rows, weight.shape[1],
+                                                q256, accepted.wire_bytes)
+                    finally:
+                        del accepted
                     unit, forests, stock_code = parsed.unit, parsed.forests, parsed.code
-                    exported = ExportedUnit(unit_name, accepted.blob, part.rows, weight.shape[1],
-                                            q256, accepted.wire_bytes)
-                    del accepted
                 role = part.role
                 roles.append((role, exported.rows, exported.blob, unit, forests))
                 if family == NVFP4:

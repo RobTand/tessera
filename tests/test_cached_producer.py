@@ -148,6 +148,9 @@ def test_accepted_wire_checks_malformed_decoder_metadata(encoded):
     with pytest.raises(GrammarError, match="ALPHABET plane disagrees") as cached:
         api.parse_accepted_unit(accepted)
     assert str(cached.value) == str(ordinary.value)
+    assert cached.value.__traceback__ is not None
+    with pytest.raises(TypeError, match="accepted wire"):
+        api.parse_accepted_unit(accepted)
 
 
 def test_accepted_wire_refuses_caller_supplied_parse(encoded):
@@ -158,6 +161,19 @@ def test_accepted_wire_refuses_caller_supplied_parse(encoded):
     object.__setattr__(forged, "_wire", (blob, artifact))
     with pytest.raises(TypeError, match="accepted wire"):
         api.parse_accepted_unit(forged)
+
+
+def test_accepted_wire_refuses_reclassified_handle(encoded):
+    class Reclassified:
+        pass
+
+    api = _api()
+    record, identity = _record(encoded)
+    accepted = api.verify_cached_unit(encoded[1], record, identity)
+    assert api.parse_accepted_unit(accepted).manifest == accepted.manifest
+    object.__setattr__(accepted, "__class__", Reclassified)
+    with pytest.raises(TypeError, match="accepted wire"):
+        api.parse_accepted_unit(accepted)
 
 
 def test_accepted_wire_keeps_its_verified_manifest_private(encoded):
@@ -508,6 +524,9 @@ def test_export_consumes_complete_bundle_without_encoder(tmp_path, encoded, monk
 @pytest.mark.parametrize("omit_dense", [False, True])
 def test_complete_cached_export_preserves_dense_and_expert_originals(
         tmp_path, encoded, monkeypatch, include_experts, omit_dense, partition):
+    import sys
+    from weakref import ref
+
     from safetensors import safe_open
     from safetensors.torch import save_file
     from tessera.serving_parts import source_identity
@@ -584,6 +603,27 @@ def test_complete_cached_export_preserves_dense_and_expert_originals(
     assert receipt["cached_units"]["planned_units"] == len(tensors)
     assert all(role["cached_blob_sha256"] for module in receipt["modules"].values()
                for role in module["roles"])
+
+    if not include_experts and not partition:
+        verify = api.verify_cached_unit
+        handles = []
+
+        def track(*args, **kwargs):
+            accepted = verify(*args, **kwargs)
+            handles.append(ref(accepted))
+            return accepted
+
+        def fail_decode(artifact, device):
+            raise GrammarError("dense decode failure")
+
+        monkeypatch.setattr(api, "verify_cached_unit", track)
+        monkeypatch.setattr(api, "_parse_container_artifact", fail_decode)
+        monkeypatch.setattr(sys, "argv", [*sys.argv[:2], str(tmp_path / "failed"), *sys.argv[3:]])
+        with pytest.raises(GrammarError, match="dense decode failure") as failure:
+            exporter.main()
+        assert failure.value.__traceback__ is not None
+        assert len(handles) == 1
+        assert handles[0]() is None
 
 
 def test_projection_packed_layout_is_explicit_and_serialized():
