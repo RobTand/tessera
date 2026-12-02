@@ -10544,6 +10544,26 @@ and keeps its build files for warm-cache loads. The installed files stay read-on
 The quantizer uses HIP device attributes and the current PyTorch HIP stream.
 Its binding needs no hipBLASLt headers.
 
+The FP8 quantizer reads eight aligned inputs per lane and writes eight code bytes.
+It keeps up to 8,192 inputs per row in registers. Longer rows make two passes.
+Offset rows and partial vectors use scalar accesses. Four adjacent lanes quantize each E2M1 group.
+Lane `t` reads bytes `8t` through `8t+7` from the wave base. A full wave writes 64 packed bytes.
+With a 128-byte-aligned base, the wave reads two 128-byte lines.
+A whole group per lane would space 16-byte loads 32 bytes apart and touch eight lines per instruction.
+
+`tests/csrc/check_rdna_wmma_arith.py` hashes the HIP code object and checks its instructions, registers and spills.
+All 32 lanes consume the WMMA result before lane zero writes it. The checker rejects an EXEC mask before WMMA in instruction order.
+On `gfx1201` it loads that object to measure FP8 subnormals, NaNs, folded FP16 products, rounding, alignment and K-group cancellation.
+The JSON receipt retains the observed cancellation mask for each instruction and exponent.
+On `gfx1151` the probe records the FP16 and BF16 cancellation residuals, including the sign of the accumulator bias.
+Strix Halo aligns the products by the sum of the two operand exponents before it normalizes the product.
+With cancelling terms, `36 × 1` gives `-2^-19` and `6 × 6` gives `-2^-20`.
+The receipt records both factors and the negative term's K index alongside each dot cancellation result.
+On `gfx1151`, the probe pins the 11 exact dot/accumulator cancellation outputs, the asymmetric rounding ties, exact cancellation-A words at `(0,1,2)` and `(0,15,8)`, and folded FP16 products; the 35-gap alignment and `2^-10`/`2^-14`/`2^-18` cancellation traces are recorded under the `2^-22 * sum(|terms|)` bound rather than checked for exact retention because the `-2^-8` one's-complement residual from `256 × 256` exceeds `2^-10`.
+Each live receipt names the device and its arithmetic model. Compile-only receipts contain code object evidence for the selected target.
+The checker names the quantizer input types in each receipt. It uses the production types when Torch headers are available.
+`experiments/bench_rdna_suite.py` measures HIP event times and integrates board power over counted calls under a GPU allocator limit.
+
 The standalone driver (`tests/csrc/test_rdna_primitives.hip`) verifies every
 BF16 bit pattern (all 65,536 values), codebook edge values, the 32-bit
 bank-free LDS panel layout (contiguous 64- or 128-bit row reads require a
