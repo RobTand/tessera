@@ -525,6 +525,16 @@ class Repacked:
         return self.words.numel() * 4
 
     @property
+    def distinct_rates(self) -> "frozenset[int]":
+        """Distinct column rates, cached per ``rates`` tuple identity."""
+        cached = getattr(self, "_distinct_rates_cache", None)
+        if cached is not None and cached[0] is self.rates:
+            return cached[1]
+        rs = frozenset(self.rates)
+        object.__setattr__(self, "_distinct_rates_cache", (self.rates, rs))
+        return rs
+
+    @property
     def layout(self) -> "tuple[tuple[str, object], ...]":
         """What an item table is a function of, and nothing else.
 
@@ -887,7 +897,7 @@ class WindowGemvUnit:
 
     @property
     def uniform(self) -> bool:
-        return len(set(self.rep.rates)) == 1
+        return len(self.rep.distinct_rates) == 1
 
     @staticmethod
     def items_key(mt: int) -> int:
@@ -899,7 +909,7 @@ class WindowGemvUnit:
     def serveable_keys(self) -> "tuple[int, ...]":
         """The item keys this unit can run: the 4-key table needs 8 rows per
         lane, which a rate-1 column does not have (``window_gemv`` refuses it)."""
-        return (1,) if 1 in self.rep.rates else (1, 4)
+        return (1,) if 1 in self.rep.distinct_rates else (1, 4)
 
     def items_for(self, mt: int) -> "tuple[torch.Tensor, int]":
         """``(items, max_cols)`` for an M tile, planned at preparation and kept."""
@@ -938,34 +948,29 @@ class WindowGemvUnit:
         return dataclasses.replace(self, plan=plan, table=table.contiguous(), items_by_mt=shared)
 
 
-#: What ``prepare_value_unit`` says when handed a start state.  The RULE --
-#: the lane reads no shard start state -- has ONE home, the published
-#: predicate (``ext.WINDOW_GEMV_LANE["requires"]["start_state"]``) decided by
-#: ``scheme.decide_lane_requirements``, which ``prepare_from_parsed`` runs;
-#: this text is the raw-bits entry point's spelling of the same class,
-#: because that entry point takes body bits rather than a unit and has no
-#: wire facts to hand the core.
-_NO_START_STATE = (
-    "this unit carries a shard start state (INITIAL_STATE, slicing.slice_unit), "
-    "and the window GEMV does not take a start state: serving/csrc/window_gemv.cu "
-    "supplies state_{-1} = 0 itself -- the L-bit pad that opens a wire column "
-    "is not stored, and lane 0 of tile 0 reads its history from that zero pad. "
-    "Taking one is a kernel change, not a packing change. Serve this shard "
-    "through tessera.kernel_window (the Triton lane, which threads the state) "
-    "or through the materialised FP8 path"
-)
+def _require_legacy_metadata(rates, window_bits, initial_state) -> None:
+    """Check the published requirements that survive preparation."""
+    from .metadata import decide_lane_requirements
+    from .serving.ext import WINDOW_GEMV_LANE, WINDOW_GEMV_MODULE_NAME
+
+    requires = WINDOW_GEMV_LANE["requires"]
+    refusals = decide_lane_requirements(
+        WINDOW_GEMV_MODULE_NAME,
+        {key: requires[key] for key in ("column_rates", "window_bits", "start_state")},
+        {"rates": rates, "window_bits": window_bits, "start_state": initial_state is not None},
+    )
+    if refusals:
+        raise GrammarError("; ".join(refusals))
 
 
-def _refuse_start_state(initial_state) -> None:
-    """Fail closed on a TP shard rather than decode it from zero.
-
-    The same answer ``lane_planes.pack_unit_for_kernel`` already gives a
-    span-2 TCQ shard, and for the same reason: a shard packed against the
-    pinned start decodes its first ``ceil(L/R)`` rows to plausible wrong
-    weights, and a wrong weight raises nothing.
-    """
-    if initial_state is not None:
-        raise GrammarError(_NO_START_STATE)
+def _require_legacy_unit(unit: WindowGemvUnit, reader: str) -> None:
+    distinct = unit.rep.distinct_rates
+    key = (unit.rep.word_layout, distinct, unit.window_bits, unit.initial_state is not None)
+    if getattr(unit, "_legacy_validated_key", None) == key:
+        return
+    require_legacy_word_layout(unit.rep.word_layout, reader)
+    _require_legacy_metadata(tuple(sorted(distinct)), unit.window_bits, unit.initial_state)
+    object.__setattr__(unit, "_legacy_validated_key", key)
 
 
 def lane_refusal_for_parsed(parsed) -> "str | None":
@@ -1076,8 +1081,7 @@ def prepare_value_unit(body_bits: torch.Tensor, rates: "tuple[int, ...]", window
     otherwise pass ``unit.body_bits`` and drop the shard's start state with
     nowhere for the lane to say so; the keyword is the place it says so.
     """
-    _refuse_start_state(initial_state)
-    _check_window_bits(window_bits)
+    _require_legacy_metadata(rates, window_bits, initial_state)
     if values.numel() != 1 << window_bits:
         raise GrammarError(f"{values.numel()} table values for window_bits {window_bits}")
     device = body_bits.device if body_bits.is_cuda else torch.device("cuda")
@@ -1141,8 +1145,7 @@ def _gemv_concrete(x: torch.Tensor, words: torch.Tensor, items_1: torch.Tensor, 
     if rate_one and rpl != 16:
         # One gate for BOTH ways an 8-row launch reaches a rate-1 column:
         # M > 2 forces rpl=8, and at M <= 2 the plan's own rpl survives --
-        # where ``run_item_if_lane<RPL=8, R=1>`` is compiled out and would
-        # accumulate NOTHING, silently (issue #240).  The gate reads the
+        # where the kernel has no rate-1 lane (issue #240). The gate reads the
         # resolved rpl, so a supplied Plan(rpl=8) -- or default_plan(M=4)'s --
         # is refused by name at M=1/2 instead of dropping the columns.
         why = (f"M={M} runs 8 rows per lane" if mt >= 4
@@ -1196,8 +1199,7 @@ def _op_args(unit: WindowGemvUnit) -> tuple:
     """The unit as the op's arguments: tensors and Python scalars, nothing
     the trace has to look inside."""
     # Serving holders also use this boundary directly, bypassing window_gemv.
-    # Refuse before the tag is erased into the legacy custom-op arguments.
-    require_legacy_word_layout(unit.rep.word_layout, "the window GEMV argument boundary")
+    _require_legacy_unit(unit, "the window GEMV argument boundary")
     items_1, max_cols_1 = unit.items_for(1)
     if 4 in unit.items_by_mt:
         items_4, max_cols_4 = unit.items_for(4)
@@ -1208,7 +1210,7 @@ def _op_args(unit: WindowGemvUnit) -> tuple:
         unit.rep.words, items_1, items_4, unit.rep.perm, unit.table, unit.scale,
         int(unit.rep.tile_words), int(unit.rows), int(unit.window_bits), int(plan.rpl),
         int(plan.warps), int(plan.blocks), int(max_cols_1), int(max_cols_4),
-        1 in unit.rep.rates, unit.uniform,
+        1 in unit.rep.distinct_rates, unit.uniform,
     )
 
 
@@ -1219,8 +1221,10 @@ def window_gemv(unit: WindowGemvUnit, x: torch.Tensor, *, out: "torch.Tensor | N
     Without ``out`` this is the functional custom op ``tessera_window_gemv::gemv``
     -- the shape a compiled forward traces (module docstring).  ``out`` is the
     bench's instrument: a caller-owned zeroed fp32 ``[M_tile, rows]`` buffer
-    the launch accumulates into with atomics, run eagerly through the same
-    concrete launch; never a serving path, and not traceable.
+    the launch writes into eagerly through the same concrete launch (split-K
+    launches accumulate unscaled partials and rescale the whole slice in place,
+    so a buffer that is not zeroed holds no defined value); never a serving
+    path, and not traceable.
     ``ablation``: 0 the kernel; 1 no table gather; 2 no wire read; 3 no FMA;
     4 neither read -- the instruments behind the receipt, never a result.
     """
@@ -1228,8 +1232,6 @@ def window_gemv(unit: WindowGemvUnit, x: torch.Tensor, *, out: "torch.Tensor | N
         raise GrammarError("x must be a CUDA bf16 [M, K] tensor")
     if x.shape[1] != unit.cols:
         raise GrammarError(f"x has {x.shape[1]} features, the unit {unit.cols} columns")
-    require_legacy_word_layout(getattr(unit.rep, "word_layout", WORD_LAYOUT_LEGACY),
-                               "the window_gemv lane")
     if out is None:
         return _gemv_op(x, *_op_args(unit), int(ablation))
     return _gemv_concrete(x, *_op_args(unit), int(ablation), out=out)
@@ -1247,8 +1249,7 @@ def decode_codes(unit: WindowGemvUnit) -> torch.Tensor:
     repacked words through the kernel's own state extraction."""
     if unit.codes_of_state is None:
         raise GrammarError("the value family has no grid codes to decode")
-    require_legacy_word_layout(getattr(unit.rep, "word_layout", WORD_LAYOUT_LEGACY),
-                               "window_decode")
+    _require_legacy_unit(unit, "window_decode")
     out = torch.empty(unit.rows, unit.cols, dtype=torch.uint8, device=unit.rep.words.device)
     _ext().window_decode(
         unit.rep.words, int(unit.rep.tile_words), int(unit.rep.n_tiles), unit.rep.runs,
@@ -1276,8 +1277,7 @@ def decode_values(unit: WindowGemvUnit) -> torch.Tensor:
     """
     if unit.family != "value":
         raise GrammarError("decode_values is the value family's tile; use decode_fp8 for E4M3")
-    require_legacy_word_layout(getattr(unit.rep, "word_layout", WORD_LAYOUT_LEGACY),
-                               "window_decode")
+    _require_legacy_unit(unit, "window_decode")
     table = unit.table if unit.table.dtype == torch.bfloat16 else unit.table.to(torch.bfloat16)
     out = torch.empty(unit.rows, unit.cols, dtype=torch.bfloat16, device=unit.rep.words.device)
     _ext().window_decode(

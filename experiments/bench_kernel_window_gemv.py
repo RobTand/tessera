@@ -344,7 +344,7 @@ def arm_gemv(out: dict, models, batches, plan_spec=None, seconds=2.5, quick=Fals
             scratch = torch.zeros(m, r, dtype=torch.float32, device="cuda")
 
             def kernel_only():
-                return kg.window_gemv(urot.next(), x, out=scratch)     # accumulates; timing only
+                return kg.window_gemv(urot.next(), x, out=scratch)     # timing only; split-K rescales out in place, value undefined without zeroing
 
             def fused_op():
                 return kg.window_gemv(urot.next(), x).to(torch.bfloat16)
