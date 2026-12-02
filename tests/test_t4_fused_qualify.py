@@ -408,3 +408,32 @@ def test_capture_keeps_eager_snapshot_independent_from_persistent_output():
     graph.replay()
     torch.cuda.synchronize()
     assert torch.equal(eager, torch.ones_like(eager))
+
+
+def test_qualification_harness_launch_calls_match_native_owner_signatures():
+    """Every direct owner._launch call in the T4/T8 harnesses must bind to its owner's real signature."""
+    import ast
+    import inspect
+    from tessera.routed_fused import FusedRoutedWindowMoE
+    from tessera.routed_fused_e2m1 import FusedRoutedE2M1MoE
+
+    pairs = (
+        (ROOT / "experiments/t4_code/t4_fused_qualify.py", FusedRoutedE2M1MoE._launch),
+        (ROOT / "experiments/t4_code/t4_t8_baseline.py", FusedRoutedWindowMoE._launch),
+    )
+    for path, method in pairs:
+        tree = ast.parse(path.read_text(), filename=str(path))
+        calls = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "_launch"
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "owner"
+        ]
+        assert calls, f"no owner._launch calls found in {path}"
+        sig = inspect.signature(method)
+        for call in calls:
+            assert all(not isinstance(a, ast.Starred) for a in call.args)
+            assert all(kw.arg is not None for kw in call.keywords)
+            sig.bind(object(), *([object()] * len(call.args)), **{kw.arg: object() for kw in call.keywords})

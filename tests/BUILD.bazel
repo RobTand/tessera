@@ -25103,6 +25103,8 @@ ts_py_library(
     deps = [
         "//experiments:t4_code/t4_fused_qualify_cycle",
         "//experiments:t8r_speed/declared_inputs",
+        "//src/tessera:__init___cycle",
+        "//src/tessera:bf16_route_cycle",
     ],
 )
 
