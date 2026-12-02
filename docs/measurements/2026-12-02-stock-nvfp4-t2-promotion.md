@@ -1,0 +1,88 @@
+# Stock-layout NVFP4 T2 on GB10, 2026-12-02
+
+The packaged Tessera plugin selected all 22 routed expert layers of `LFM2.5-8B-A1B` in IMG-N.
+The eager and full CUDA graph runs generated the same six tokens for one prompt.
+The largest absolute difference in sampled-token log probability was 0.190853.
+These runs measured token parity and execution counts. They did not measure BF16-teacher KL, latency, or tokens per joule.
+
+## Live execution
+
+Both runs used commit `239b81ee99bcf783f6519cec5e357726b88c7b68` on `sparklina`.
+The image digest was `sha256:5be13705acaecc7b4aaf342a84f80d67844c9970ff8375bf9fbeecc9c98ce84a`.
+The checkpoint was `/mnt/shared/flux-jobs/tessera-nvfp4-vllm-4Q4qCNlO/stock2/lfm-nvfp4`.
+Each process loaded the installed `vllm.general_plugins` entry point with no Tessera environment variables or experiment hook.
+The smoke worker enabled counters after model load and before capture.
+
+The prompt contained four token IDs. Generation added six tokens.
+Four prefill tokens and five decode tokens passed through each layer, each with four expert routes.
+The expected count for each stage and term was therefore 36.
+Counters below are request deltas. The snapshot before generation excludes startup and capture.
+
+| Execution | Full graph replays | Layers | W13 high | W13 low | W2 high | W2 low | Flux job |
+|---|---:|---:|---:|---:|---:|---:|---|
+| Eager | 0 | 22 | 36 | 36 | 36 | 36 | `ƒ5zSyt5YBhH` |
+| CUDA graph | 5 | 22 | 36 | 36 | 36 | 36 | `ƒ5zVMBAJcRm` |
+
+Every layer reported `tessera::stock_nvfp4_routed_moe_t2`, `stock_nvfp4_multi_term_t2`, `e2m1_group16_ue4m3_dynamic_t2`, and two terms.
+Both modes returned `[672, 1024, 57, 672, 1024, 57]`. Both Flux jobs exited 0 and released their fv1e drains.
+
+## Consumer counters and assembly
+
+The pre-fix strict-CUDA run had 28 failures on one NVIDIA GB10 with Torch 2.13.0+cu130 and two xdist workers.
+It skipped zero tests and omitted zero modules. Fourteen tests allocated on the device.
+`red/stdout` records these failure lines.
+
+```text
+ImportError: cannot import name 'stock_nvfp4_t2' from 'tessera.serving' (/work/src/tessera/serving/__init__.py)
+TypeError: nvfp4_multi_term_routed_moe() got an unexpected keyword argument 'stage_counter'
+Failed: DID NOT RAISE <class 'RuntimeError'>
+```
+
+The last line came from ten native lazy-negative input cases.
+The separate CPU pre-fix run also failed to import the adapter in the stock-converter test.
+
+The mutation removed the low-term row from each consuming projection and retained `num_terms=2`.
+The high-term assertions passed. The low-term assertions failed with `0 == 2`, `0 == 8`, `0 == 32`, and `0 == 280`.
+The four cases covered decode, the generic routed kernel, and both grouped kernels.
+The mutation verifier accepted the four expected failures and exited 0.
+
+The raw assembly run compiled CUDA source blob `b97ff28d66d02c237cedf311398ffea3ffbedec0` for SM121a.
+`ptxas` reported zero warnings and zero bytes for stack frames, spill stores, and spill loads in all 76 kernels.
+`cuobjdump --dump-sass` found zero `LDL` and zero `STL` instructions.
+The 66 existing variants and ten counter-enabled variants appear in both tool outputs.
+All 24 uninstrumented projection variants retained their Wave 6 instruction counts. Twenty retained identical instruction text.
+
+## Test population and contract publication
+
+The first full CUDA test run stopped at `expected 4 routed_proj_grouped_bk256 kernels, found 6`.
+The updated test checks the term count, projection stage and instrumentation mode of each required specialization.
+On commit `5f00ee0ed35db144fa835f2053791ba9439b8e02`, all 269 selected tests passed on one GB10 in strict-CUDA mode.
+Torch 2.13.0+cu130 recorded device allocations in 216 tests. Two xdist workers ran with work stealing.
+The controller recorded zero skips, zero uncollected modules, and agreement on the source digest.
+
+The CPU graph check passed against base `7990e5fb7`. Every import component containing a `src/tessera` module had one member.
+The directory census counted 116 modules and 168 sites. The generated Bazel files passed `--check`.
+
+On the live-serving commit, the amd64 BuildBuddy run passed 14 of 16 targets.
+The Torch and bytes-only native-extension census targets both reported the reachable, undeclared `tessera_multi_term_nvfp4` library.
+The packaged serving-contract tests passed in both targets. [BuildBuddy log](https://app.buildbuddy.io/invocation/87023f11-1e85-46b5-abff-8c8d440b2d5c)
+
+The registry publication belongs to Order 2. Its v72 snapshot was `1abaa67aae10a1eb983c8f394a66594d6dfa9b29`.
+A scratch checkout combined that snapshot, the Order 4 serving files, and the proposed entry in both v72 registries.
+All 164 serving-contract and native-extension tests passed with Torch 2.10.0+cpu, zero skips and zero uncollected modules.
+The Order 4 branch alone still requires that registry entry at integration.
+
+## Receipts
+
+Flux saved the inputs, job scripts, job IDs, allocation records, logs and verdicts under
+`/mnt/shared/flux-jobs/prismaquant-tessera-stock-t2-e051E2RZ/`.
+
+| Evidence | Files relative to the receipt directory |
+|---|---|
+| Per-layer counts and sampled log probabilities | `live-eager/live.json`, `live-graph/live.json`, `parity/parity.json` |
+| Pre-fix failures | `red/stdout`, `red/surface.json`, `cpu-red/stdout` |
+| Low-term mutation | `mutation/mutation.patch`, `mutation/pytest.log` |
+| Assembly and comparison with Wave 6 | `assembly/ptxas.log`, `assembly/sass.txt`, `asm-compare/diff.json` |
+| Strict-CUDA tests | `final-gpu/surface.json`, `final-gpu/status.json` |
+| CPU checks | `final-cpu/stdout`, `bb2/buildbuddy.log` |
+| Proposed Order 2 registry entry and test | `v72-join/row.json`, `v72-join/run.sh`, `v72-join/surface.json` |

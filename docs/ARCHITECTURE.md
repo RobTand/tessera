@@ -631,6 +631,7 @@ An observer can enable per-layer counters before capture. The reducer reports ca
 The two projection kernels report `[w13_hi, w13_lo, w2_hi, w2_lo]` for active logical routes.
 Each instrumented epilogue counts its live accumulator rows in one output tile.
 The uninstrumented kernels omit the votes and atomic additions.
+The [GB10 promotion receipt](measurements/2026-12-02-stock-nvfp4-t2-promotion.md) records each layer's counts during eager execution and full graph replay.
 
 ## Register-direct routed kernel (stage 1; not selected)
 
