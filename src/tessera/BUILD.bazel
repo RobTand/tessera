@@ -890,14 +890,11 @@ ts_py_library(
     srcs = [
         "multi_term_nvfp4.py",
     ],
-    data = [
-        "serving/csrc/multi_term_nvfp4.cu",
-    ],
     deps = [
         ":__init__",
         ":alphabet",
         ":serving/__init__",
-        ":serving/backend",
+        ":serving/stock_nvfp4_native",
     ],
 )
 
@@ -2121,6 +2118,36 @@ ts_py_library(
     name = "serving/stock_interface",
     srcs = [
         "serving/stock_interface.py",
+    ],
+)
+
+ts_py_library(
+    name = "serving/stock_nvfp4_native",
+    srcs = [
+        "serving/stock_nvfp4_native.py",
+    ],
+    data = [
+        "serving/csrc/multi_term_nvfp4.cu",
+    ],
+    deps = [
+        ":__init__",
+        ":serving/__init__",
+        ":serving/backend",
+    ],
+)
+
+ts_py_library(
+    name = "serving/stock_nvfp4_t2",
+    srcs = [
+        "serving/stock_nvfp4_t2.py",
+    ],
+    deps = [
+        ":__init__",
+        ":serving/__init__",
+        ":serving/backend",
+        ":serving/stock_interface",
+        ":serving/stock_nvfp4_native",
+        ":serving/telemetry",
     ],
 )
 
