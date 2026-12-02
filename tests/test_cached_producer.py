@@ -150,6 +150,47 @@ def test_accepted_wire_checks_malformed_decoder_metadata(encoded):
     assert str(cached.value) == str(ordinary.value)
 
 
+def test_accepted_wire_refuses_caller_supplied_parse(encoded):
+    api = _api()
+    blob = encoded[1]
+    artifact = container.parse(blob)
+    forged = api.AcceptedUnit(blob, artifact.manifest, artifact.terminal.exact_bytes)
+    object.__setattr__(forged, "_wire", (blob, artifact))
+    with pytest.raises(TypeError, match="accepted wire"):
+        api.parse_accepted_unit(forged)
+
+
+def test_accepted_wire_keeps_its_verified_manifest_private(encoded):
+    api = _api()
+    record, identity = _record(encoded)
+    accepted = api.verify_cached_unit(encoded[1], record, identity)
+    original_name = accepted.manifest.branch.unit_id
+    accepted.manifest.branch.__dict__["unit_id"] = "changed by caller"
+    parsed = api.parse_accepted_unit(accepted)
+    assert parsed.manifest.branch.unit_id == original_name
+    parsed.manifest.branch.__dict__["unit_id"] = "changed after decode"
+    assert api.parse_accepted_unit(accepted).manifest.branch.unit_id == original_name
+
+
+@pytest.mark.parametrize("field", ["global_scale", "exact_bpp"])
+def test_accepted_wire_keeps_its_verified_ratios_private(encoded, field):
+    from fractions import Fraction
+
+    def ratio(manifest):
+        return (manifest.scale_plane.global_scale if field == "global_scale"
+                else manifest.terminals[0].exact_bpp)
+
+    api = _api()
+    record, identity = _record(encoded)
+    accepted = api.verify_cached_unit(encoded[1], record, identity)
+    original = ratio(accepted.manifest)
+    expected = Fraction(original.numerator, original.denominator)
+    for manifest in (accepted.manifest, api.parse_accepted_unit(accepted).manifest):
+        public = ratio(manifest)
+        object.__setattr__(public, "_numerator", public.numerator * 2)
+        assert ratio(api.parse_accepted_unit(accepted).manifest) == expected
+
+
 def test_observed_wire_reuses_only_one_whole_wire_hash(encoded, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Barrier
@@ -519,7 +560,17 @@ def test_complete_cached_export_preserves_dense_and_expert_originals(
             exporter.main()
         assert not out.exists()
         return
+    ordinary_reads = []
+    parse = exporter.parse_unit_artifact
+
+    def count_ordinary_reads(blob, device):
+        if blob == encoded[1]:
+            ordinary_reads.append(blob)
+        return parse(blob, device)
+
+    monkeypatch.setattr(exporter, "parse_unit_artifact", count_ordinary_reads)
     exporter.main()
+    assert len(ordinary_reads) == 0
     with safe_open(str(out / "model.safetensors"), framework="pt") as handle:
         members = [unit for name in handle.keys() if name.endswith((".wire", ".wire_bytes"))
                    for unit in parse_fused(handle.get_tensor(name).numpy().tobytes())]

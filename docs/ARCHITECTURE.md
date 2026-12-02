@@ -6465,6 +6465,11 @@ research `wire_recipe` spelling unchanged (tessera#662).
 Both use the same unit-record construction and wire verifier. Expert export
 requires the projected identity; dense export uses the common encoding identity.
 Both require exact field equality against freshly supplied source and capture.
+For immutable bytes, the verifier keeps the parsed container while its
+`AcceptedUnit` handle lives. The accepted-wire reader checks the handle and
+the bytes object against private verifier state. It isolates the checked
+metadata from caller changes and shares the immutable plane bytes. Dense
+export uses this reader and releases the handle after decoding.
 `tessera.export_serving --cached-expert-units MANIFEST` requires exact
 coverage of the planned experts and the full source checkpoint seal. It
 checks those receipts against the actual source slices and capture, validates

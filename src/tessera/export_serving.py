@@ -3596,7 +3596,7 @@ def main():
                     parsed = parse_unit_artifact(exported.blob, device=args.device)
                     stock_code = DEFAULT_CODE
                 else:
-                    from tessera.cached_unit import verify_cached_unit
+                    from tessera.cached_unit import parse_accepted_unit, verify_cached_unit
                     from tessera.export import ExportedUnit
                     expected = cached_identity(weight, member, None, member_grid, q256)
                     cached_blob, cache_record = cached_units.read(expected["unit"])
@@ -3605,10 +3605,11 @@ def main():
                     if producer is not None:
                         producer.verify(cached_blob, cache_record, expected)
                     accepted = verify_cached_unit(cached_blob, cache_record, expected)
-                    parsed = parse_unit_artifact(accepted.blob, device=args.device)
+                    parsed = parse_accepted_unit(accepted, device=args.device)
                     unit, forests, stock_code = parsed.unit, parsed.forests, parsed.code
                     exported = ExportedUnit(unit_name, accepted.blob, part.rows, weight.shape[1],
                                             q256, accepted.wire_bytes)
+                    del accepted
                 role = part.role
                 roles.append((role, exported.rows, exported.blob, unit, forests))
                 if family == NVFP4:

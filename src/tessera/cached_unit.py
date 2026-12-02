@@ -7,7 +7,8 @@ This is an intake gate, not evidence that a serving runtime supports the unit.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from copy import deepcopy
+from dataclasses import dataclass
 from fractions import Fraction
 from functools import lru_cache
 import hashlib
@@ -15,7 +16,7 @@ import inspect
 import json
 from pathlib import Path
 from typing import Protocol, runtime_checkable
-from weakref import WeakKeyDictionary
+from weakref import ReferenceType, WeakKeyDictionary, ref
 
 from .alphabet import grid_for_name
 from .container import ParsedArtifact, parse
@@ -329,21 +330,11 @@ def _local_filename(name: str) -> str:
     return name
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class AcceptedUnit:
     blob: bytes
     manifest: object
     wire_bytes: int
-    _wire: tuple[bytes, ParsedArtifact] | None = field(default=None, init=False,
-                                                      repr=False, compare=False)
-
-
-def parse_accepted_unit(accepted: AcceptedUnit, device="cpu") -> ParsedUnit:
-    """Read the weight planes of a wire accepted by this verifier."""
-    wire = getattr(accepted, "_wire", None) if type(accepted) is AcceptedUnit else None
-    if wire is None or type(accepted.blob) is not bytes or wire[0] is not accepted.blob:
-        raise TypeError("expected an accepted wire from verify_cached_unit")
-    return _parse_container_artifact(wire[1], device)
 
 
 def _check_wire(blob: bytes, identity: dict) -> ParsedArtifact:
@@ -457,8 +448,8 @@ class ObservedWire:
         return _observed_wires[self][1]
 
 
-def verify_cached_unit(blob: bytes, record: dict, expected_identity: dict, *,
-                       observed_wire: ObservedWire | None = None) -> AcceptedUnit:
+def _verify_cached_wire(blob: bytes, record: dict, expected_identity: dict,
+                        observed_wire: ObservedWire | None) -> ParsedArtifact:
     if set(record) != {"file", "blob_sha256", "blob_bytes", "identity"}:
         raise ValueError("cached unit record has missing or unknown fields")
     _local_filename(record["file"])
@@ -477,10 +468,47 @@ def verify_cached_unit(blob: bytes, record: dict, expected_identity: dict, *,
     for key, value in expected_identity.items():
         if observed[key] != value:
             raise ValueError(f"cached unit {key} identity mismatch")
-    artifact = _check_wire(blob, expected_identity)
-    accepted = AcceptedUnit(blob, artifact.manifest, artifact.terminal.exact_bytes)
-    object.__setattr__(accepted, "_wire", (blob, artifact))
-    return accepted
+    return _check_wire(blob, expected_identity)
+
+
+def _copy_checked_artifact(artifact: ParsedArtifact) -> ParsedArtifact:
+    # Fraction reuses its instance in deepcopy. Copy its two wire fields so
+    # public metadata cannot expose the ratios kept by the verifier.
+    ratios = (artifact.manifest.scale_plane.global_scale, artifact.terminal.exact_bpp)
+    memo = {id(value): Fraction(value.numerator, value.denominator) for value in ratios}
+    memo[id(artifact.plane_region)] = artifact.plane_region
+    return deepcopy(artifact, memo)
+
+
+def _accepted_wire_readers():
+    bindings: dict[int, tuple[ReferenceType[AcceptedUnit], bytes, ParsedArtifact]] = {}
+
+    def verify_cached_unit(blob: bytes, record: dict, expected_identity: dict, *,
+                           observed_wire: ObservedWire | None = None) -> AcceptedUnit:
+        artifact = _verify_cached_wire(blob, record, expected_identity, observed_wire)
+        accepted = AcceptedUnit(blob, _copy_checked_artifact(artifact).manifest,
+                                artifact.terminal.exact_bytes)
+        if type(blob) is bytes:
+            key = id(accepted)
+
+            def release(_):
+                bindings.pop(key, None)
+
+            bindings[key] = ref(accepted, release), blob, _copy_checked_artifact(artifact)
+        return accepted
+
+    def parse_accepted_unit(accepted: AcceptedUnit, device="cpu") -> ParsedUnit:
+        """Read the weight planes of a wire accepted by this verifier."""
+        binding = bindings.get(id(accepted))
+        if (binding is None or binding[0]() is not accepted
+                or binding[1] is not getattr(accepted, "blob", None)):
+            raise TypeError("expected an accepted wire from verify_cached_unit")
+        return _parse_container_artifact(_copy_checked_artifact(binding[2]), device)
+
+    return verify_cached_unit, parse_accepted_unit
+
+
+verify_cached_unit, parse_accepted_unit = _accepted_wire_readers()
 
 
 def _manifest_sha256(manifest: dict) -> str:
