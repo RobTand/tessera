@@ -12,6 +12,7 @@ from bench_stage1 import (EXPERTS, SHAPES, SWIGLU_LIMIT, TOP_K, RegDirect, balan
                           graph_of, time_graph)
 from fragment_synth import reference_decode
 from tessera import regdirect_routed as rr
+from tessera.regdirect_binding import RegDirectClassKernel
 from tessera.routed_fused import _routing_tables
 from tessera.serving.native_ops import require_native_fp8_quant
 
@@ -85,7 +86,7 @@ def run(path):
             record = dict(mode=mode, M=m, P=geom.k_parts, error={}, timings=[])
             graphs, operands = {}, {}
             for enabled in (False, True):
-                kernel = rr.RegDirectClassKernel(EXPERTS, TOP_K, dev, two_term_act=enabled)
+                kernel = RegDirectClassKernel(EXPERTS, TOP_K, dev, two_term_act=enabled)
                 def prepare():
                     return kernel.prepare_input(xb, None, len(xb), "e4m3", dev)
                 def execute(args):

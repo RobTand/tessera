@@ -6,6 +6,7 @@ import pytest
 import torch
 
 from tessera import regdirect_routed as rr
+from tessera.regdirect_binding import RegDirectClassKernel
 
 if not torch.cuda.is_available():
     pytest.skip("CUDA device required for the register-direct kernel", allow_module_level=True)
@@ -105,7 +106,7 @@ def test_class_dispatch_consumes_both_terms(operands):
 
     stack, _, weighted = operands
     device, mode = stack.wire.device, stack.mode
-    kernel = rr.RegDirectClassKernel(3, 2, device, two_term_act=True)
+    kernel = RegDirectClassKernel(3, 2, device, two_term_act=True)
     gen = torch.Generator(device=device).manual_seed(28)
     ids = torch.tensor([[2, 1], [0, 2]], dtype=torch.int32, device=device)
     rw = torch.rand(ids.shape, generator=gen, device=device)
@@ -141,7 +142,7 @@ def test_class_dispatch_consumes_both_terms(operands):
     (16, 1, False),
 ])
 def test_r2_through_r5_dump_and_gemm_parity(mode, route_tiles, parts, two_term):
-    from tessera import fragment_wire
+    from tessera import fragment_layout
 
     device = torch.device("cuda")
     # 6 experts covering pure R2/R5 and mixed (2,3), (3,4), (4,5), (2,5), across 2 row tiles (256 rows)
@@ -168,14 +169,14 @@ def test_r2_through_r5_dump_and_gemm_parity(mode, route_tiles, parts, two_term):
         start[:, :14] = (1 << torch.arange(14))
         tab_vals = (torch.randint(0, 9, (projs, 1 << 14), generator=gen) - 4).to(torch.float8_e4m3fn).view(torch.uint8)
         scale = (torch.randint(1, 9, (projs, rows), generator=gen).float()) / 256.0
-        fw = fragment_wire.repack_codes(codes, rates, projection_group=group_name, start_state=start)
-        dec = fragment_wire.decode_fragment(fw, tab_vals).reshape(projs, rows, cols)
+        fw = fragment_layout.repack_codes(codes, rates, projection_group=group_name, start_state=start)
+        dec = fragment_layout.decode_fragment(fw, tab_vals).reshape(projs, rows, cols)
         expected_bytes.append(dec.to(device))
         expert_inputs.append((codes.to(device), rates, start.to(device), tab_vals.to(device), scale.to(device)))
 
     planes = rr.fragment_stack(mode, expert_inputs)
     stack = rr.FragmentStack(**planes)
-    # Verify fragment_synth.reference_decode matches fragment_wire.decode_fragment for every expert.
+    # Verify fragment_synth.reference_decode matches fragment_layout.decode_fragment for every expert.
     for e in range(experts_n):
         assert torch.equal(reference_decode(planes, e), expected_bytes[e])
 
@@ -231,3 +232,40 @@ def test_r2_through_r5_dump_and_gemm_parity(mode, route_tiles, parts, two_term):
                 err = 6 * torch.finfo(torch.float32).eps * want.abs()
                 assert (out[yrow] >= (want - err).float().bfloat16()).all()
                 assert (out[yrow] <= (want + err).float().bfloat16()).all()
+
+
+def test_prepare_input_dispatch_and_packed_bytes(monkeypatch):
+    from unittest.mock import patch
+    from tessera import two_term_fp8, two_term_fp8_cuda
+
+    kernel = RegDirectClassKernel(1, 1, "cuda", two_term_act=True)
+    gen = torch.Generator(device="cuda").manual_seed(2042)
+    x = torch.randn(3, 32, dtype=torch.bfloat16, device="cuda", generator=gen)
+
+    def check(t, fused):
+        with (
+            patch.object(two_term_fp8_cuda, "quantize_e4m3_two_term_packed",
+                         wraps=two_term_fp8_cuda.quantize_e4m3_two_term_packed) as packed,
+            patch.object(two_term_fp8, "quantize_e4m3_two_term",
+                         wraps=two_term_fp8.quantize_e4m3_two_term) as eager,
+        ):
+            codes, scales = kernel.prepare_input(t, None, len(t), "e4m3", t.device)
+            if fused:
+                packed.assert_called_once()
+                assert packed.call_args.kwargs == {"pad_zero_row": True}
+                eager.assert_not_called()
+            else:
+                packed.assert_not_called()
+                eager.assert_called_once_with(t)
+        hi, sh, lo, sl = two_term_fp8.quantize_e4m3_two_term(t)
+        expected = torch.stack((rr.with_zero_row(hi), rr.with_zero_row(lo)))
+        assert (codes.dtype, scales.dtype) == (hi.dtype, sh.dtype)
+        assert torch.equal(codes.view(torch.uint8), expected.view(torch.uint8))
+        assert torch.equal(scales.view(torch.int32), torch.stack((sh, sl)).view(torch.int32))
+
+    for t in (x, x.T, x._neg_view()):
+        check(t, True)
+    for t in (x[:0], x.cpu()._neg_view()):
+        check(t, False)
+    monkeypatch.setattr(torch.version, "hip", "test")
+    check(x, False)
