@@ -144,6 +144,20 @@ def test_dense_cut_and_refusals():
     got = window.dense_forward_quantized_t2(part, no_hi, sf, a, counters=counts)
     assert torch.count_nonzero(got) > 0
     assert counts.tolist() == [len(x), len(x)]
+    # A tiny low term puts the FP64 sum just above a tie that FP32 rounds down.
+    weight = _ref_weight(blob)
+    mantissa, _ = torch.frexp(weight.abs())
+    row, col = torch.nonzero(mantissa == .5)[0].tolist()
+    tie = replace(whole, weight_global=(1.00390625 / weight[row, col].abs()).float().reshape(1))
+    codes = q.new_zeros((2, 1, whole.cols // 2))
+    shift = 4 * (col % 2)
+    codes[:, 0, col // 2] = 2 << shift
+    scales = sf.new_full((2, 1, whole.cols // 16), 0x38)
+    globals_ = a.new_tensor([[1.], [2. ** 40]])
+    sign = weight[row, col].sign().item()
+    for split in (1, window.dense_split_max(whole.cols)):
+        exact = window.dense_forward_quantized_t2(tie, codes, scales, globals_, k_split=split)
+        assert exact[0, row].item() == sign * 1.0078125
     for kwargs in ({"k_split": 5}, {"k_split": 1.5}, {"counters": a}):
         with pytest.raises((RuntimeError, GrammarError), match=next(iter(kwargs))):
             window.dense_forward_quantized_t2(part, q, sf, a, **kwargs)
@@ -163,6 +177,7 @@ def test_routed_stages(rate):
     moe = ctor(*bundles, two_term_act=True)
     t1 = ctor(*bundles, gs13=1., gs2=2.)
     assert moe.resident_bytes() <= t1.resident_bytes()
+    assert window._ext().BM_T2 == window.BM_T2 == 32
     assert window._ext().smem_bytes(0, 16) <= 101376
     counts = torch.zeros(4, device="cuda", dtype=torch.int64)
     for sizes in ((4, 5, 8, 9), (1, 32, 33, 100)):
@@ -201,3 +216,14 @@ def test_routed_stages(rate):
         assert counts.tolist() == [ids.numel()] * 4
         assert torch.equal(out, expected)
         counts.zero_()
+
+    with pytest.raises(GrammarError, match="x must be contiguous"):
+        moe.gate_up(x.T.contiguous().T, ids, rw)
+    with pytest.raises(GrammarError, match="routing_weights"):
+        moe.down_routes(down_x, ids, rw.double())
+    with pytest.raises(GrammarError, match="expert_ids"):
+        moe.gate_up(x, ids.T.contiguous().T, rw)
+    bundles[0].global_all[0] = float("nan")
+    bundles[1].global_all[1] = float("nan")
+    sorted_ids = ids.flatten()[routing.flat_sorted.long()]
+    assert torch.equal(moe.swiglu(x, ids, rw, limit=.5).isnan(), (sorted_ids < 2)[:, None].expand(-1, I))

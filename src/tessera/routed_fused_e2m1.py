@@ -10,7 +10,7 @@ tensor-core instruction
 What it computes.  The weight is ``e2m1(code) * ue4m3(lut[nibble]) *
 global``: the producers decode each 64-column chunk's tuple codes from the
 window stream into a packed E2M1 B tile and its LUT16 nibbles into the
-instruction's UE4M3 group scales.  The activation is the NVFP4 route's
+instruction's UE4M3 group scales. The static activation uses the NVFP4 route's
 ``scaled_fp4_quant`` at the layer's static global ``gs`` (E2M1 codes and
 UE4M3 group-16 scales; ``kernel_a4.a4_quantize_activation``), staged
 unconverted.  Accumulation is fp32, and the epilogue is one fp32 multiply by
@@ -22,9 +22,9 @@ into route-sorted rows reduced per token in fixed order (mode 2), and the
 dense identity (E = 1) with an optional K split.
 
 Geometry.  A chunk is one instruction's K (64 columns); an item is 256
-output rows (gate/up: 128 gate rows and the same 128 up rows); a superblock
-is 64 routes.  Columns must be a multiple of 64 and at least 256, the
-intermediate size a multiple of 128 and the hidden size of 256; a dense
+output rows (gate/up: 128 gate rows and the same 128 up rows). A superblock
+holds 64 static routes or 32 dynamic two-term routes. Columns must be a multiple of 64
+and at least 256, the intermediate size a multiple of 128 and the hidden size of 256; a dense
 projection's rows a multiple of 32 (the last block is decoded whole from the
 wire's padded tile and written only below its rows).  Every
 column rate 1..8 and every adjacent two-run table is instantiated at three
@@ -346,6 +346,8 @@ class FusedRoutedE2M1MoE:
     kernel multiplies E2M1 activations with their UE4M3 group scales by the
     E2M1 weights with theirs on the block-scaled FP4 instruction, fp32
     accumulation, and one fp32 multiply by the ratio before the bf16 boundary.
+    With `two_term_act`, both partners use per-row dynamic multipliers.
+    Gate, up, and down use the weight globals from their bundles.
     """
     PROFILER_LABEL = "tessera_routed_fused_window"
 
@@ -519,10 +521,14 @@ class FusedRoutedE2M1MoE:
             self._project(0, x, routing, act, 0, False, limit, counters)
         return act
 
-    def swiglu(self, x, expert_ids, routing_weights, *, limit=float("inf"), counters=None):
+    def swiglu(self, x, expert_ids, routing_weights, *, limit=None, counters=None):
         """Return BF16 SwiGLU rows in expert-sorted order."""
+        from .native_window_moe import checked_swiglu_limit
+
+        limit = checked_swiglu_limit(limit)
         routing = self._routing(expert_ids, routing_weights)
-        return self._swiglu(self._check_x(x, routing.tokens, self.gate.cols), routing, limit, counters)
+        return self._swiglu(self._check_x(x, routing.tokens, self.gate.cols), routing,
+                            float("inf") if limit is None else limit, counters)
 
     def _check_x(self, x: torch.Tensor, rows: int, cols: int) -> torch.Tensor:
         if x.dim() != 2 or tuple(x.shape) != (rows, cols) or x.device != self.device:
@@ -806,6 +812,8 @@ def dense_forward_quantized_t2(role, packed, scales, globals_, *, k_split=1, out
     if (scales.dtype not in (torch.uint8, torch.float8_e4m3fn) or not scales.is_contiguous()
             or scales.shape != (2, m, role.cols // 16)):
         raise GrammarError(f"scales must be contiguous UE4M3 [2, M, {role.cols // 16}]")
+    if not globals_.is_contiguous():
+        raise GrammarError("globals must be contiguous")
     if device != role.words.device or not packed.is_cuda:
         raise GrammarError("packed and the role must share a CUDA device")
     slot = torch.zeros(1, dtype=torch.int32, device=device)
