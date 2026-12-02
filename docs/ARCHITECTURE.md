@@ -763,18 +763,34 @@ Same-sign controls and dumped table words require exact results on both targets.
 The coordinator schedules live checks on both targets with `tests/csrc/check_rdna_regdirect_bf16.py`.
 Its `--compile-only` mode checks the ISA and register spills.
 The kernel decodes each weight fragment into registers and reuses it across the activation tiles.
+At rate four, three DPP shifts collect earlier row codes for eight columns.
+Byte permutes select each column's codes. The decoder combines these with the incoming wave seed to form the table index.
+The compute loop loads the next rate-four group before it consumes the current group.
+The 64-row tile prefetches its first activation fragment and loads the other three at use.
+Only the 16-row compute tile on `gfx1201` uses non-temporal rate-four word loads.
 The K loop has no workgroup barrier or LDS weight panel.
 LDS holds only the physical tables. At L=14, one table needs 32,768 bytes and two need 65,536 bytes.
 At L=12, one table needs 8,192 bytes.
 These allocations fit 4, 2 and 16 workgroups respectively in 128 KiB per WGP, or half those counts per 64 KiB CU.
-The launch uses this LDS capacity and the device's WGP count. Actual occupancy also depends on other resources.
+Each thread caches the device's WGP count and the zero-LDS HIP occupancy for each kernel.
+The smaller of that occupancy and the table limit determines the resident blocks per WGP.
+Each block owns one M tile and loads its expert's table once for its assigned output columns.
 
-Dense down uses 16, 32 or 64 activation rows per tile. Gate/up and routed calls use 16 or 32.
-Short dense batches with M ≤ 32, at least 32 K groups and fewer tiles than resident blocks use two or four K slices.
-The reduction adds FP32 partials in slice order before row scale, projection rounding, SwiGLU and output rounding.
-Routed calls use one slice. The dense slice count depends on batch size, window width L,
-physical tables per workgroup and reported WGP count. The same shape can sum FP32 partials
-in different orders on different devices.
+Down uses 16, 32 or 64 activation rows per tile. Gate/up uses 16 or 32. The kernel skips empty 16-row activation tiles.
+For M up to 32, dense launches can split K into four slices. For M up to eight, they can use 16 slices.
+Splitting starts at 32 K groups. The four-slice case sets the floor of eight groups per slice.
+The higher short-batch limit distributes weight reads across WGPs.
+Eager routing validates all IDs and reads the largest expert count once per routing table.
+Stream capture uses the average count and checks the IDs on the device.
+These policies can select different tile widths and slice counts, changing the FP32 summation order.
+Gate/up and down reuse these prefixes. The routed target is the smaller of resident workgroups and four blocks per WGP.
+Each block has four Wave32 waves. Four blocks give four waves per SIMD on the four-SIMD WGP.
+When all routes fit one M tile, the host plans for one live expert.
+The device prefix can reduce the slice count to match the live expert count.
+Blocks from surplus Y groups then share the output columns of each active slice. The launch grid can use all resident workgroups. The routed target sets only the slice count.
+A single slice writes output directly. With multiple slices, the reducer adds FP32 partials in slice order before applying the epilogue.
+It processes four columns together when row length and output alignment permit.
+The same shape can sum FP32 partials in different orders on different devices.
 The parity tests use exactly representable dot products.
 Gate/up writes sorted BF16 routes. Down writes BF16 outputs in flat slot order and applies route weights when requested.
 The shared-expert sum adds its BF16 input after the routed sum rounds to BF16.
