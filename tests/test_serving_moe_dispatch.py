@@ -123,8 +123,9 @@ def test_ordinary_checkpoint_retains_builder_and_compile_identity(monkeypatch):
     monkeypatch.setattr(moe_route, "build_tessera_moe_method", lambda *a, **kw: calls.append((a, kw)))
     config.get_quant_method(moe.RoutedExperts(), "model.layers.1.mlp.experts")
     assert calls[0][1] == {}
-    assert facts == [{"serve_mode": "resident", "activation_contracts": {
-        "model.layers.1.mlp.experts": "fp8_per_token_dynamic"}}]
+    import hashlib
+    expected = hashlib.sha256(b'{"model.layers.1.mlp.experts":"fp8_per_token_dynamic"}').hexdigest()
+    assert facts == [{"serve_mode": "resident", "activation_contracts": expected}]
 
 
 def test_checkpoint_protocol_identity_preserves_topology_and_bounds(monkeypatch):

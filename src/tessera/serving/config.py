@@ -118,6 +118,10 @@ QUANT_METHOD = SUPPORTED_QUANT_METHODS[0]
 _MOE_SEED_NAMES = ("RoutedExperts", "FusedMoE", "SharedFusedMoE")
 
 
+def _compile_digest(value: Mapping) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
 def _lm_head_class():
     """vLLM's ``ParallelLMHead``, or ``None`` on a build without the module."""
     try:
@@ -423,12 +427,10 @@ class TesseraConfig(QuantizationConfig):
             return
         # The mode selects a different compiled forward over the same files, so
         # it must be in vLLM's compile-cache key before any hash is computed.
-        facts = {"serve_mode": self._mode, "activation_contracts": {
-            name: scheme["activation_contract"] for name, scheme in sorted(self._source_target_scheme.items())}}
+        contracts = {name: scheme["activation_contract"] for name, scheme in self._source_target_scheme.items()}
+        facts = {"serve_mode": self._mode, "activation_contracts": _compile_digest(contracts)}
         if self._research_selected_moe is not None:
-            facts["research_selected_moe"] = hashlib.sha256(json.dumps(
-                self._research_selected_moe.as_checkpoint(), sort_keys=True,
-                separators=(",", ":")).encode()).hexdigest()
+            facts["research_selected_moe"] = _compile_digest(self._research_selected_moe.as_checkpoint())
         declare_compile_identity(**facts)
         self._declared = True
 

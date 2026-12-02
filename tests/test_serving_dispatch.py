@@ -19,6 +19,7 @@ container run.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import types
@@ -802,9 +803,10 @@ def test_the_config_declares_its_resolved_mode_once(monkeypatch):
                         lambda **facts: seen.append(facts))
     config = _resolved()
     config.get_quant_method(_layer(), TARGET)
-    assert seen == [{"serve_mode": "streamed", "activation_contracts": {TARGET: "e2m1_group16_ue4m3_static"}}]
+    expected = hashlib.sha256(f'{{"{TARGET}":"e2m1_group16_ue4m3_static"}}'.encode()).hexdigest()
+    assert seen == [{"serve_mode": "streamed", "activation_contracts": expected}]
     config.get_quant_method(_layer(), TARGET)
-    assert seen == [{"serve_mode": "streamed", "activation_contracts": {TARGET: "e2m1_group16_ue4m3_static"}}]
+    assert len(seen) == 1
 
 
 # --- refusals at config parse ------------------------------------------------
@@ -1117,18 +1119,25 @@ def test_the_body_is_checked_against_the_route_not_the_vocabulary(monkeypatch, h
 ])
 def test_versioned_activation_dispatch(monkeypatch, factory, operator, layer):
     monkeypatch.setenv(TESSERA_MODE_ENV, "resident")
+    import vllm.config as runtime
+    from vllm.model_executor.layers.fused_moe import RoutedExperts
+    from vllm.model_executor.layers.linear import LinearBase
+
     config = _config(factory(activation_contract=operator))
     with pytest.raises(ValueError, match=operator):
-        TesseraConfig.from_config(config)
+        _resolved(config)
     config["quant_method"] = "tessera_activation_v1"
-    parsed = TesseraConfig.from_config(config)
+    parsed = _resolved(config)
     assert parsed.target_scheme[TARGET]["activation_contract"] == operator
     current = types.SimpleNamespace(additional_config={})
-    monkeypatch.setattr(sys.modules["vllm.config"], "get_current_vllm_config_or_none", lambda: current)
+    monkeypatch.setattr(runtime, "get_current_vllm_config_or_none", lambda: current)
     parsed._declare_once()
-    assert operator in json.dumps(current.additional_config["tessera"])
-    module = (sys.modules["vllm.model_executor.layers.linear"].LinearBase() if layer == "linear"
-              else sys.modules["vllm.model_executor.layers.fused_moe"].RoutedExperts())
+    digest = current.additional_config["tessera"]["activation_contracts"]
+    assert re.fullmatch("[0-9a-f]{64}", digest)
+    current.additional_config = {}
+    _resolved(_config(factory()))._declare_once()
+    assert digest != current.additional_config["tessera"]["activation_contracts"]
+    module = LinearBase() if layer == "linear" else RoutedExperts()
     with pytest.raises(ValueError, match=operator):
         parsed.get_quant_method(module, TARGET)
 
