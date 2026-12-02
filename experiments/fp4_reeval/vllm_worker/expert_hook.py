@@ -8,6 +8,7 @@ import threading
 import torch
 from tessera.multi_term_nvfp4 import _activation, nvfp4_multi_term_routed_moe
 from vllm.forward_context import get_forward_context
+from vllm.model_executor.layers.mamba.short_conv import ShortConv
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4a4_nvfp4 import (
     CompressedTensorsW4A4Nvfp4MoEMethod,
 )
@@ -138,3 +139,21 @@ def install(terms):
     cls.is_monolithic = property(lambda self: False)
     cls.get_fused_moe_quant_config = lambda self, layer: None
     cls.apply = apply
+
+    # Upstream vLLM ShortConv.forward_cuda (short_conv.py:253-258) computes
+    # contextualized_states when attn_metadata is None (is_profile=True during
+    # profile_run and flashinfer_autotune) and returns it without writing the
+    # in-place `output` buffer, leaving torch.empty_like(hidden_states)
+    # uninitialized while is_padding is False. Copy that finite result into
+    # `output` on the profile-only path while keeping active tokens fail-closed.
+    if not getattr(ShortConv.forward_cuda, "_tessera_profile_copy_patched", False):
+        orig_short_conv = ShortConv.forward_cuda
+
+        def _short_conv_forward_cuda(self, hidden_states, output):
+            res = orig_short_conv(self, hidden_states, output)
+            if res is not None:
+                output.copy_(res)
+            return res
+
+        _short_conv_forward_cuda._tessera_profile_copy_patched = True
+        ShortConv.forward_cuda = _short_conv_forward_cuda
