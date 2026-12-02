@@ -65,6 +65,8 @@ LAUNCHERS = frozenset({
     'run_path', 'spec_from_file_location', 'SourceFileLoader', 'create_subprocess_exec',
     'create_subprocess_shell'})
 LAUNCH_MODULES = frozenset({'subprocess', 'os', 'runpy', 'importlib', 'asyncio'})
+LITERAL_ITERABLES = (ast.Tuple, ast.List, ast.Set)
+COMPREHENSIONS = (ast.ListComp, ast.DictComp, ast.SetComp, ast.GeneratorExp)
 
 
 @lru_cache(maxsize=16)
@@ -229,7 +231,7 @@ def _leaves(expression):
         yield expression
 
 
-def caller_file_list(name, parents):
+def caller_supplied_file_list(name, parents):
     """Does a JIT comprehension take its filenames from parameters and literals?"""
     comp = parents.get(parents.get(name))
     if not isinstance(name, ast.Name) or not isinstance(comp, ast.ListComp) or len(comp.generators) != 1:
@@ -241,9 +243,87 @@ def caller_file_list(name, parents):
             or not isinstance(loop.iter, ast.Tuple)):
         return False
     parameters = {arg.arg for arg in (*function.args.posonlyargs, *function.args.args, *function.args.kwonlyargs)}
-    return all(isinstance(item, ast.Constant) and isinstance(item.value, str)
-               or isinstance(item, ast.Starred) and isinstance(item.value, ast.Name) and item.value.id in parameters
-               for item in loop.iter.elts)
+    return any(isinstance(item, ast.Starred) for item in loop.iter.elts) and all(
+        isinstance(item, ast.Constant) and isinstance(item.value, str)
+        or isinstance(item, ast.Starred) and isinstance(item.value, ast.Name) and item.value.id in parameters
+        for item in loop.iter.elts)
+
+
+def literal_iteration_source(expression, parents, scopes):
+    """A literal sequence or an immutable tuple assigned once before the use."""
+    if not isinstance(expression, ast.Name):
+        return expression if isinstance(expression, LITERAL_ITERABLES) else None
+    scope = scopes[expression].binding_scope(expression.id, exact=True)
+    bindings = scope.bindings[expression.id] if scope is not None else []
+    if len(bindings) != 1 or not isinstance(bindings[0], ast.Tuple):
+        return None
+    sequence = bindings[0]
+    assignment = parents[sequence]
+    if (not isinstance(assignment, (ast.Assign, ast.AnnAssign))
+            or not isinstance(parents[assignment], (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef))
+            or assignment.lineno >= expression.lineno):
+        return None
+    targets = assignment.targets if isinstance(assignment, ast.Assign) else [assignment.target]
+    if any(isinstance(target, ast.Name) and target.id == expression.id for target in targets):
+        return sequence
+    return None
+
+
+def caller_file_list(name, parents, scopes):
+    """Return the relative filenames for one simple iteration, or None."""
+    if not isinstance(name, ast.Name):
+        return None
+    child, owner = name, parents[name]
+    while isinstance(owner, (ast.expr, ast.keyword)) and not isinstance(owner, (*COMPREHENSIONS, ast.Lambda)):
+        if isinstance(owner, ast.Attribute) and owner.attr not in sd._READ_METHODS:
+            return None
+        child, owner = owner, parents[owner]
+    if isinstance(owner, (ast.Expr, ast.Assign, ast.AnnAssign, ast.Assert, ast.Return)):
+        child, owner = owner, parents[owner]
+    if isinstance(owner, ast.For) and child in owner.body:
+        loop = owner
+    elif isinstance(owner, (ast.ListComp, ast.DictComp)) and len(owner.generators) == 1:
+        loop = owner.generators[0]
+        if loop.ifs or loop.is_async:
+            return None
+    else:
+        return None
+    while owner in parents:
+        owner = parents[owner]
+        if isinstance(owner, (*COMPREHENSIONS, ast.For, ast.AsyncFor, ast.While)):
+            return None
+
+    sequence = literal_iteration_source(loop.iter, parents, scopes)
+    if sequence is None:
+        return None
+    target = loop.target
+    if isinstance(target, ast.Name):
+        if target.id != name.id:
+            return None
+        names, items = [target.id], sequence.elts
+    elif isinstance(target, (ast.Tuple, ast.List)) and all(isinstance(item, ast.Name) for item in target.elts):
+        names = [item.id for item in target.elts]
+        if name.id not in names or len(set(names)) != len(names):
+            return None
+        row_types = (ast.Tuple,) if isinstance(loop.iter, ast.Name) else (ast.Tuple, ast.List)
+        if not all(isinstance(row, row_types) and len(row.elts) == len(names)
+                   and all(isinstance(item, ast.Constant) for item in row.elts) for row in sequence.elts):
+            return None
+        index = names.index(name.id)
+        items = [row.elts[index] for row in sequence.elts]
+    else:
+        return None
+    # The scanner keeps every binding in a scope, including conditional writes.
+    bindings = [None]
+    if isinstance(loop, ast.For) and isinstance(target, ast.Name):
+        bindings = loop.iter.elts if isinstance(loop.iter, LITERAL_ITERABLES) else [loop.iter]
+    scope = scopes[name]
+    if bindings and any(scope.binding_scope(target_name, exact=True) is not scope
+                        or scope.bindings[target_name] != bindings for target_name in names):
+        return None
+    if all(isinstance(item, ast.Constant) and isinstance(item.value, str) for item in items):
+        return [PurePosixPath(item.value) for item in items]
+    return None
 
 
 def package_data(root, files):
@@ -431,8 +511,8 @@ class Evidence:
                     if (isinstance(flag, ast.Constant) and flag.value == '-m'
                             and isinstance(name, ast.Constant) and name.value in self.aliases):
                         facts.paths |= self.aliases[name.value]
-        self._bases, self._weak = facts.bases, set()
-        facts.patterns = (self.built_paths(tree, scanner) | self.siblings(tree)
+        self._weak = set()
+        facts.patterns = (self.built_paths(tree, scanner, facts) | self.siblings(tree)
                           | self.tabled(tree, facts.bases)) - facts.paths
         facts.weak = self._weak - facts.paths - facts.patterns - {path}
         facts.paths.discard(path)
@@ -441,7 +521,7 @@ class Evidence:
         facts.names |= snippet_imports(nodes, path)
         return facts
 
-    def built_paths(self, tree, scanner):
+    def built_paths(self, tree, scanner, facts):
         """Repository files a path built from partly unknown parts may name.
 
         `RESULTS / f"stub_{name}_census.json"` or `LEGACY / name` names a file
@@ -450,8 +530,10 @@ class Evidence:
         resolved base inside the repository, and a literal in its file name or
         a directory below the top level. `os.path.join` and `joinpath` chains
         count as `/` chains, and a chain that resolves fully is an exact file.
+        For the native source directory, a proven literal iteration records
+        exact files. If the proof fails, the native wildcard stays.
         """
-        found, bases = set(), self._bases
+        found, bases = set(), facts.bases
 
         def text(node):
             if isinstance(node, ast.Constant) and isinstance(node.value, str):
@@ -479,10 +561,10 @@ class Evidence:
                     chains.append((node.args[0], node.args[1:]))
                 elif name == 'joinpath' and isinstance(node.func, ast.Attribute):
                     chains.append((node.func.value, node.args))
-        scopes = {id(node): scope for node, scope in scanner.references} if chains else {}
+        scopes = dict(scanner.references) if chains else {}
         parents = None
         for base, rest in chains:
-            scope = next((scopes[id(name)] for name in ast.walk(base) if id(name) in scopes), scanner.scope)
+            scope = next((scopes[name] for name in ast.walk(base) if name in scopes), scanner.scope)
             try:
                 values = sd._values(base, scope, self.root)
             except (OSError, ValueError, TypeError, RecursionError):
@@ -524,7 +606,13 @@ class Evidence:
                 if pattern == CSRC + '*' and len(rest) == 1:
                     if parents is None:
                         parents = {child: node for node in nodes for child in ast.iter_child_nodes(node)}
-                    if caller_file_list(rest[0], parents):
+                    filenames = caller_file_list(rest[0], parents, scopes)
+                    if filenames is not None:
+                        exact = {CSRC + filename.as_posix() for filename in filenames}
+                        if exact <= self.file_set:
+                            facts.paths.update(exact)
+                            continue
+                    if caller_supplied_file_list(rest[0], parents):
                         continue
                 found |= self.matching(pattern)
         return found
