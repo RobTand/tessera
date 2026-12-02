@@ -108,3 +108,41 @@ def test_output_is_independent_of_the_class_split_and_equals_direct_launches(m):
     torch.cuda.synchronize()
     assert one.abs().sum() > 0
     assert torch.equal(one, want)
+
+
+@_CUDA
+def test_bind_refuses_forged_planes_and_eager_op_has_zero_host_sync():
+    from torch.profiler import ProfilerActivity, profile
+    from tessera import regdirect_op
+    from tessera.errors import GrammarError
+
+    device = torch.device("cuda")
+    stacks, kernel, bound = _layer(device)
+    bad_gu = list(stacks[0].planes())
+    bad_gu[rr.PAYLOAD_FIELDS.index("expert_word0")] = torch.zeros_like(stacks[0].expert_word0)
+    with pytest.raises(GrammarError, match="expert_word0"):
+        regdirect_op.bind({"regdirect": {0: bad_gu, 2: stacks[2].planes()}}, kernel, device)
+
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    graph = torch.cuda.CUDAGraph()
+    with pytest.raises(GrammarError, match="capture"):
+        with torch.cuda.graph(graph, stream=side):
+            regdirect_op.bind({"regdirect": {0: stacks[0].planes(), 2: stacks[2].planes()}}, kernel, device)
+    torch.cuda.current_stream().wait_stream(side)
+
+    x, ids, w = _inputs(4, 19, device)
+    # Warm up once before auditing eager custom-op host syncs and D2H copies.
+    _op(bound, x, ids, w, [(0, 2), (2, 4), (4, 6)])
+    torch.cuda.synchronize()
+    with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as prof:
+        _op(bound, x, ids, w, [(0, 2), (2, 4), (4, 6)])
+    torch.cuda.synchronize()
+    bad = [
+        e.name
+        for e in prof.events()
+        if "cudaStreamSynchronize" in e.name
+        or "DtoH" in e.name
+        or "DeviceToHost" in e.name
+    ]
+    assert not bad, f"eager routed_regdirect_classes issued host sync / D2H copy: {bad}"

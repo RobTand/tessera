@@ -17632,6 +17632,9 @@ ts_py_library(
     srcs = [
         "test_regdirect_layer_build.py",
     ],
+    data = [
+        "//src/tessera:serving/csrc/regdirect_routed.cu",
+    ],
     deps = [
         "//experiments:regdirect_stage1/fragment_synth",
         "//src/tessera:__init__",
