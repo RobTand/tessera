@@ -174,11 +174,12 @@ __global__ void projection(const uint8_t *q, const uint8_t *sf, const float *a,
     const int lane = threadIdx.x % 32, g = lane/4, sub = lane%4;
     const int col = (blockIdx.x*(blockDim.x/32) + threadIdx.x/32)*8;
     if (experts > 1) {
+        constexpr int sector_bytes = 32, prefetch_bytes = 2*sector_bytes;
         const int cols = min(8, n-col);
         const int64_t row = int64_t(blockIdx.z)*n + col;
-        for (int64_t off = lane*64; off < int64_t(cols)*(k/2); off += 32*64)
+        for (int64_t off = lane*prefetch_bytes; off < int64_t(cols)*(k/2); off += 32*prefetch_bytes)
             asm volatile("prefetch.global.L2 [%0];" :: "l"(wq + row*(k/2) + off));
-        for (int64_t off = lane*64; off < int64_t(cols)*(k/16); off += 32*64)
+        for (int64_t off = lane*prefetch_bytes; off < int64_t(cols)*(k/16); off += 32*prefetch_bytes)
             asm volatile("prefetch.global.L2 [%0];" :: "l"(ws + row*(k/16) + off));
     }
     if (col >= n) return;
