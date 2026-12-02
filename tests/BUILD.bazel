@@ -3159,6 +3159,7 @@ ts_py_library(
         "//src/tessera:manifest",
         "//src/tessera:moe_execution",
         "//src/tessera:serving_parts",
+        "//src/tessera:unit_codec",
         ":cached_producer_support",
         ":hessian_reference_support",
         ":reuse_authority_fixture",

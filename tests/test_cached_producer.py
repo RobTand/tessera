@@ -6,11 +6,14 @@ import importlib
 import importlib.util
 import json
 import hashlib
+from dataclasses import replace
 from pathlib import Path
 import pytest
 import torch
 
-from tessera.alphabet import E4M3_GRID
+from tessera import container, unit_codec
+from tessera.alphabet import E2M1_GRID, E4M3_GRID
+from tessera.errors import GrammarError, SchemaError
 from tessera.export import ActivationSource, encode_linear
 from tessera.fused import parse_fused
 from tessera.historical_producer import load_historical_producer
@@ -34,7 +37,10 @@ def test_sealed_historical_identity_accepts_original_without_relabelling(tmp_pat
               "blob_sha256": hashlib.sha256(encoded[1]).hexdigest()}
     assert identity["encoder_source_sha256"] == source_sha256
     assert identity["encoder_source_sha256"] != _api().encoder_source_sha256()
-    assert producer.verify(encoded[1], record, identity).blob == encoded[1]
+    historical = producer.verify(encoded[1], record, identity)
+    assert historical.blob == encoded[1]
+    with pytest.raises(TypeError, match="accepted wire"):
+        _api().parse_accepted_unit(historical)
     accepted, packaged = exporter.pack_cached_expert_unit(encoded[1], record, identity)
     assert accepted.blob == parse_fused(packaged)[0].blob == encoded[1]
     assert producer.namespace in __import__("sys").modules
@@ -81,13 +87,63 @@ def test_historical_namespace_refuses_serving_and_absolute_current_import(tmp_pa
         load_historical_producer(altered_package, altered_sha256)
 
 
-def test_cached_blob_round_trip_keeps_original_unit_name_and_bytes(encoded):
+def test_cached_blob_round_trip_keeps_original_unit_name_and_bytes(encoded, monkeypatch):
     api = _api()
     record, expected = _record(encoded)
-    accepted = api.verify_cached_unit(encoded[1], record, expected)
-    assert accepted.blob == encoded[1]
+    blob = encoded[1]
+    ordinary = unit_codec.parse_unit_artifact(blob)
+    weights = unit_codec.reconstruct_unit(ordinary.unit, ordinary.forests, ordinary.code)
+    parse = container.parse
+    calls = []
+
+    def count_parse(data):
+        calls.append(data)
+        return parse(data)
+
+    for module in (container, api, unit_codec):
+        monkeypatch.setattr(module, "parse", count_parse)
+    accepted = api.verify_cached_unit(blob, record, expected)
+    parsed = api.parse_accepted_unit(accepted)
+    assert len(calls) == 1
+    assert calls[0] is accepted.blob is blob
+    assert parsed.manifest == ordinary.manifest == accepted.manifest
+    assert torch.equal(unit_codec.reconstruct_unit(parsed.unit, parsed.forests, parsed.code), weights)
     assert accepted.manifest.branch.unit_id == "TESSERA_E4M3_K1_R1024"
     assert accepted.wire_bytes < len(accepted.blob)
+
+    copied_blob = memoryview(blob).tobytes()
+    assert copied_blob == blob and copied_blob is not blob
+    for foreign in (container.parse(blob), replace(accepted, blob=copied_blob)):
+        with pytest.raises(TypeError, match="accepted wire"):
+            api.parse_accepted_unit(foreign)
+
+
+def test_accepted_wire_checks_malformed_decoder_metadata(encoded):
+    api = _api()
+    weight = encoded[0][:16, :32].contiguous()
+    blob = encode_linear(weight.float(), grid=E2M1_GRID, q256=768, name="tiny",
+                         verify=False, scale_refit=0).blob
+    identity = api.encoding_input_identity(weight, "tiny", E2M1_GRID, 768)
+    record = api.make_unit_record(blob, identity, filename="tiny.tessera")
+    api.parse_accepted_unit(api.verify_cached_unit(blob, record, identity))
+
+    artifact = container.parse(blob)
+    alphabet, *planes = artifact.manifest.planes
+    content = artifact.plane_region[:alphabet.byte_length()]
+    changed = bytes([E2M1_GRID.size]) + content[1:]
+    region = changed + artifact.plane_region[len(changed):]
+    digest = hashlib.sha256(region).digest()
+    manifest = replace(artifact.manifest, payload_digest=digest,
+                       planes=(replace(alphabet, content_digest=hashlib.sha256(changed).digest()), *planes),
+                       terminals=(replace(artifact.terminal, payload_digest=digest),))
+    malformed = container.serialize(manifest, region)
+    record["blob_sha256"] = hashlib.sha256(malformed).hexdigest()
+    accepted = api.verify_cached_unit(malformed, record, identity)
+    with pytest.raises(GrammarError, match="ALPHABET plane disagrees") as ordinary:
+        unit_codec.parse_unit_artifact(malformed)
+    with pytest.raises(GrammarError, match="ALPHABET plane disagrees") as cached:
+        api.parse_accepted_unit(accepted)
+    assert str(cached.value) == str(ordinary.value)
 
 
 @pytest.mark.parametrize("field", ["source", "projection", "calibration", "recipe",
@@ -139,8 +195,12 @@ def test_digest_covers_header_and_payload(encoded):
     record, expected = _record(encoded)
     corrupted = bytearray(encoded[1])
     corrupted[-1] ^= 1
+    blob = bytes(corrupted)
     with pytest.raises(ValueError, match="sha256"):
-        api.verify_cached_unit(bytes(corrupted), record, expected)
+        api.verify_cached_unit(blob, record, expected)
+    record["blob_sha256"] = hashlib.sha256(blob).hexdigest()
+    with pytest.raises(SchemaError, match="plane-region bytes"):
+        api.verify_cached_unit(blob, record, expected)
 
 
 def test_relabelled_wrong_rung_cannot_pass_receipt_comparison(encoded):
@@ -435,7 +495,7 @@ def test_cached_record_refuses_reach_disagreeing_with_profile(encoded):
     from tessera.manifest import ReachParams
 
     api = _api()
-    _record_, expected = _record(encoded)
+    _, expected = _record(encoded)
     artifact = parse(encoded[1])
     changed = replace(artifact.manifest, reach=ReachParams(window_seed=1))
     blob = serialize(changed, artifact.plane_region)
@@ -451,7 +511,7 @@ def test_cached_record_refuses_single_incomplete_terminal(encoded):
     from tessera.footprint import plane_region_bytes
 
     api = _api()
-    _record_, expected = _record(encoded)
+    record, expected = _record(encoded)
     artifact = parse(encoded[1])
     counts = list(artifact.terminal.plane_elements)
     last = max(index for index, count in enumerate(counts) if count)
@@ -467,6 +527,9 @@ def test_cached_record_refuses_single_incomplete_terminal(encoded):
     blob = serialize(manifest, prefix)
     with pytest.raises(ValueError, match="complete|prefix"):
         api.make_unit_record(blob, expected, filename="prefix.tessera")
+    record.update(blob_bytes=len(blob), blob_sha256=hashlib.sha256(blob).hexdigest())
+    with pytest.raises(ValueError, match="complete|prefix"):
+        api.verify_cached_unit(blob, record, expected)
 
 
 @pytest.fixture(scope="module")

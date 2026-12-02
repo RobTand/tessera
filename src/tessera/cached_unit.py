@@ -7,7 +7,7 @@ This is an intake gate, not evidence that a serving runtime supports the unit.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from fractions import Fraction
 from functools import lru_cache
 import hashlib
@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Protocol, runtime_checkable
 
 from .alphabet import grid_for_name
-from .container import parse
+from .container import ParsedArtifact, parse
 from .encoder_identity import encoder_fixture_id, resumable
 from .activation_source import ActivationSource
 from .hessian_capture import HESSIAN_IDENTITY
@@ -30,6 +30,7 @@ from .structure import STRUCTURE_DENSE, STRUCTURES
 from . import tensor_digest
 from .tensor_digest import digest_host_tensor, host_fingerprint, tensor_identity
 from .unit_artifact import _reach_attrs, build_unit_artifact, encoder_profile_id
+from .unit_codec import ParsedUnit, _parse_container_artifact
 
 CACHE_SCHEMA = "tessera.cached_units.v1"
 ROOTED_CACHE_SCHEMA = "tessera.cached_units.v2"
@@ -327,14 +328,24 @@ def _local_filename(name: str) -> str:
     return name
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class AcceptedUnit:
     blob: bytes
     manifest: object
     wire_bytes: int
+    _wire: tuple[bytes, ParsedArtifact] | None = field(default=None, init=False,
+                                                      repr=False, compare=False)
 
 
-def _check_wire(blob: bytes, identity: dict):
+def parse_accepted_unit(accepted: AcceptedUnit, device="cpu") -> ParsedUnit:
+    """Read the weight planes of a wire accepted by this verifier."""
+    wire = getattr(accepted, "_wire", None) if type(accepted) is AcceptedUnit else None
+    if wire is None or type(accepted.blob) is not bytes or wire[0] is not accepted.blob:
+        raise TypeError("expected an accepted wire from verify_cached_unit")
+    return _parse_container_artifact(wire[1], device)
+
+
+def _check_wire(blob: bytes, identity: dict) -> ParsedArtifact:
     from .planes import PlaneKind
 
     schema = identity.get("schema")
@@ -432,7 +443,9 @@ def verify_cached_unit(blob: bytes, record: dict, expected_identity: dict) -> Ac
         if observed[key] != value:
             raise ValueError(f"cached unit {key} identity mismatch")
     artifact = _check_wire(blob, expected_identity)
-    return AcceptedUnit(blob, artifact.manifest, artifact.terminal.exact_bytes)
+    accepted = AcceptedUnit(blob, artifact.manifest, artifact.terminal.exact_bytes)
+    object.__setattr__(accepted, "_wire", (blob, artifact))
+    return accepted
 
 
 def _manifest_sha256(manifest: dict) -> str:
