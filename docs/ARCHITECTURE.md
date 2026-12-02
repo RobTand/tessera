@@ -584,7 +584,7 @@ The JIT targets sm_120a or sm_121a according to the input device.
 
 The reference rounds FP64 directly to BF16.
 If a CPU or GPU FP64 reduction leaves a residue at exact cancellation, the comparison checks the integer packed dot and rational global scales.
-The [Wave 1 measurement](measurements/2026-12-01-nvfp4-multi-term-reevaluation.md) covers the original implementation. The [Wave 2 GB10 measurement](measurements/2026-12-01-nvfp4-multi-term-wave2-gb10.md) compares both kernels on the same shapes and adds an eight-expert captured-token test.
+The [Wave 1 measurement](measurements/2026-12-01-nvfp4-multi-term-reevaluation.md) covers the original implementation. The [Wave 2 GB10 measurement](measurements/2026-12-01-nvfp4-multi-term-wave2-gb10.md) compares both kernels on the same shapes and adds an eight-expert captured-token test. The [Wave 3 GB10 measurement](measurements/2026-12-01-nvfp4-multi-term-wave3-gb10.md) reports same-host timings for packed FP4 conversion and bulk L2 prefetch.
 
 ## Register-direct routed kernel (stage 1; not selected)
 
