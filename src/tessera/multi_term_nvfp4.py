@@ -191,11 +191,25 @@ def nvfp4_multi_term_gemm(activation, weight):
     return _extension(q.device).gemm(*activation, q, sf, wg, used)
 
 
-def _validate_routed_moe(x, topk_ids, topk_weights, w13, w2, num_terms, *, is_padding=None, activation="silu"):
+def _call_counter(call_counter, device):
+    if call_counter is None:
+        return None
+    if (not isinstance(call_counter, torch.Tensor) or call_counter.ndim != 1
+            or call_counter.shape[0] != 4 or call_counter.dtype != torch.int64
+            or not call_counter.is_contiguous() or call_counter.device != device):
+        raise ValueError("call_counter must be a contiguous int64 tensor of shape [4] on the x device")
+    return call_counter
+
+
+def _validate_routed_moe(
+    x, topk_ids, topk_weights, w13, w2, num_terms, *,
+    is_padding=None, activation="silu", call_counter=None,
+):
     _activation(activation)
     _input(x, num_terms)
     m, k = x.shape
     pad = _padding(is_padding, m, x.device)
+    counter = _call_counter(call_counter, x.device)
     if (topk_ids.ndim != 2 or topk_ids.shape[0] != m or topk_ids.shape[1] < 1
             or topk_ids.dtype not in (torch.int32, torch.int64) or not topk_ids.is_contiguous()
             or topk_ids.device != x.device):
@@ -213,15 +227,17 @@ def _validate_routed_moe(x, topk_ids, topk_weights, w13, w2, num_terms, *, is_pa
         raise ValueError("w13 intermediate width N must be a positive multiple of 64")
     if w2_q.ndim != 3 or w2_q.shape != (experts, k, n // 2):
         raise ValueError("w2 must have shape [experts, K, N/2]")
-    return (w13_q, w13_sf, w13_wg), (w2_q, w2_sf, w2_wg), pad
+    return (w13_q, w13_sf, w13_wg), (w2_q, w2_sf, w2_wg), pad, counter
 
 
 def nvfp4_multi_term_routed_moe_reference(
-    x, topk_ids, topk_weights, w13, w2, num_terms, *, is_padding=None, activation="silu",
+    x, topk_ids, topk_weights, w13, w2, num_terms, *,
+    is_padding=None, activation="silu", call_counter=None,
 ):
     """Exact CPU/GPU reference for GPU-routed multi-term NVFP4 MoE with FP32 weighted sum."""
-    w13_norm, w2_norm, pad = _validate_routed_moe(
-        x, topk_ids, topk_weights, w13, w2, num_terms, is_padding=is_padding, activation=activation,
+    w13_norm, w2_norm, pad, counter = _validate_routed_moe(
+        x, topk_ids, topk_weights, w13, w2, num_terms,
+        is_padding=is_padding, activation=activation, call_counter=call_counter,
     )
     m, k = x.shape
     top_k = topk_ids.shape[1]
@@ -230,9 +246,11 @@ def nvfp4_multi_term_routed_moe_reference(
     pad_list = pad.cpu().tolist() if pad is not None else [False] * m
     ids_list = topk_ids.cpu().tolist()
     weights = topk_weights.float()
+    active_tokens = 0
     for row in range(m):
         if pad_list[row]:
             continue
+        active_tokens += 1
         px = quantize_nvfp4_multi_term(x[row:row + 1], num_terms)
         acc = torch.zeros(k, dtype=torch.float32, device=x.device)
         for slot in range(top_k):
@@ -247,27 +265,40 @@ def nvfp4_multi_term_routed_moe_reference(
             y = round_fp64_to_bf16(nvfp4_multi_term_oracle(pi, tuple(p[e] for p in w2_norm)))
             acc = acc + weights[row, slot] * y[0].float()
         out[row] = acc.bfloat16()
+    if counter is not None:
+        if active_tokens > 0:
+            counter[0] += 1
+            counter[1] += active_tokens
+            counter[2] += active_tokens * num_terms
+        else:
+            counter[3] += 1
     return out
 
 
 def nvfp4_multi_term_routed_moe(
-    x, topk_ids, topk_weights, w13, w2, num_terms, *, is_padding=None, activation="silu",
+    x, topk_ids, topk_weights, w13, w2, num_terms, *,
+    is_padding=None, activation="silu", call_counter=None,
 ):
     """Run zero-sync, CUDA-graph-capturable GPU-routed multi-term NVFP4 MoE on SM120a/SM121a.
 
     All routes execute all `num_terms` terms by chunking per-expert worklists at `capacity(num_terms)`.
     When `is_padding` is given, active (`False`) rows remain fail-closed on nonfinite activations
     while padded (`True`) rows are skipped and zeroed in the output.
+    When `call_counter` (`int64[4]` on `x.device`) is given, the GPU reducer atomically updates
+    `[active_calls, active_tokens, active_token_terms, all_padded_calls]` inside both eager and
+    CUDA-graph replays.
     """
-    w13_norm, w2_norm, pad = _validate_routed_moe(
-        x, topk_ids, topk_weights, w13, w2, num_terms, is_padding=is_padding, activation=activation,
+    w13_norm, w2_norm, pad, counter = _validate_routed_moe(
+        x, topk_ids, topk_weights, w13, w2, num_terms,
+        is_padding=is_padding, activation=activation, call_counter=call_counter,
     )
     if not x.is_cuda or x.dtype != torch.bfloat16:
         raise ValueError("x must be CUDA BF16")
     pad_arg = pad if pad is not None else torch.empty(0, dtype=torch.bool, device=x.device)
+    counter_arg = counter if counter is not None else torch.empty(0, dtype=torch.int64, device=x.device)
     return _extension(x.device).routed_moe(
         x, topk_ids, topk_weights,
         w13_norm[0], w13_norm[1].view(torch.uint8), w13_norm[2],
         w2_norm[0], w2_norm[1].view(torch.uint8), w2_norm[2],
-        num_terms, pad_arg,
+        num_terms, pad_arg, counter_arg,
     )
