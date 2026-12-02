@@ -42,6 +42,16 @@ Both A4 modes use original K order and apply the weight/input global ratio once 
 `a4_mode="folded"` folds each UE4M3 scale into the FP16 operand before WMMA.
 Those scaled E2M1 operands are exactly representable in FP16. The WMMA accumulation order can differ from NVIDIA FP4 MMA.
 
+Re-stamped 2026-12-02 for Ampere E4M3 Triton window operands ([issue 1922](https://github.com/RobTand/tessera/issues/1922)).
+
+On NVIDIA CUDA devices below compute capability `(8, 9)` (including Ampere `sm_80` and `sm_86`), the compact Triton dense (`tessera.window_gemm`) and grouped (`tessera.window_gemm_grouped`) E4M3 kernels compile with `FP8_AS_F16=True`.
+Activations pass as `uint8` views with no `fp8e4nv` kernel argument.
+Both operands decode to exact `float16` values through a process-cached 256-entry per-device lookup table (`e4m3_to_fp16_table`), preserving signed zeros, all 14 subnormals, normals up to `+-448`, and `0x7F`/`0xFF` NaNs before `tl.dot(..., out_dtype=tl.float32)`.
+FP16 MMA accumulation order can differ from native E4M3 MMA.
+On `sm_89+` (including GB10 `sm_121a`), `FP8_AS_F16=False` keeps the native `tl.float8e4nv` decode and `tl.dot` path and allocates no LUT (passing a dummy pointer for the unused LUT argument).
+`uses_fp16_e4m3_operands` reads `tessera.serving.backend.E4M3_MMA_MIN_CAPABILITY` and does not query `get_device_capability` on HIP or non-CUDA devices.
+`PreparedWindowGemm` and `PreparedGroupedWindowGemm` keep the same dataclass tensor fields on every platform.
+
 Re-stamped 2026-12-01 for Ampere window dispatch and mHC build targets.
 
 On Ampere, routed and dense E4M3 window kernels widen E4M3FN operands to FP16 before MMA. Automatic selection uses native E4M3 MMA from sm_89. Block-scaled E2M1 requires sm_120a or sm_121a. Offline export uses the native E4M3 MMA price by default. Set `TESSERA_FUSED_E4M3_MMA=f16` at export to price the widened tables for Ampere.
@@ -1203,8 +1213,8 @@ The equality-population repair adds one class-2 runtime-base read:
 `graph_equality.load_arm(directory, arm)` enumerates caller-supplied receipt
 evidence to reject extra raw cases as well as missing ones. Its base is not a
 fixed checkout path. The selector continues to report the site without guessing
-a dependency; the census test accounts for this justified increment
-with ceilings of 115 modules and 169 sites. The census report records the new
+a dependency; the census test accounted for that justified increment
+by raising its ceilings to 115 modules and 169 sites (current limits are 116 modules and 168 sites; see the Bazel gate section below). The census report records the new
 site separately from its historical baseline.
 The merge-base smoke on master `572539ad224c` confirmed the same census and all 35 runtime-module consumer counts.
 The report records its PrismaBuild action and source evidence.
@@ -10925,7 +10935,7 @@ the ceiling, so partial remote runfiles cannot silently reduce the population.
 Scanner unit tests remain remotely executable. Remote contract tests that read
 BUILD files declare those files explicitly in `tools/bazel/test_inputs.bzl`;
 the generator excludes BUILD files from inferred source inputs. Both test lanes
-share the declaration. The census limits are 117 modules and 172 sites.
+share the declaration. The census limits are 116 modules and 168 sites.
 The pinned scanner exemption requires an exact path and hash. Only `BBRUN_FINAL_SCAN=1` defers scanning to the
 shared client's final scanner step; `remote_gate.py` does not set that marker.
 Runner and hosted scans require the BuildBuddy key. The hosted workflow uploads

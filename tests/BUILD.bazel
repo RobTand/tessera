@@ -28488,6 +28488,7 @@ ts_py_library(
     deps = [
         "//src/tessera:__init___cycle",
         "//src/tessera:errors",
+        "//src/tessera:window_gemm",
         "//src/tessera:window_gemm_grouped",
         ":fused_bound",
         ":window_gemm_grouped_support",
@@ -28504,6 +28505,7 @@ ts_py_library(
         "//src/tessera:errors",
         "//src/tessera:kernel_window_gemv",
         "//src/tessera:serving/__init__",
+        "//src/tessera:serving/backend",
         "//src/tessera:serving/native_ops",
         "//src/tessera:window_gemm",
         "//src/tessera:window_gemm_grouped",

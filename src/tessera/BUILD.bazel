@@ -1892,6 +1892,7 @@ ts_py_library(
         ":errors",
         ":kernel_window_gemv",
         ":serving/__init__",
+        ":serving/backend",
         ":serving/native_ops",
         ":window_geometry",
     ],

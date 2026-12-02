@@ -13,6 +13,7 @@ so the tests do not depend on the CUDA extension building.
 """
 
 import dataclasses
+import inspect
 import sys
 from pathlib import Path
 from unittest.mock import patch
@@ -125,6 +126,140 @@ def test_fallback_launch(m, blocks, expected, grid):
     meta = launch.call_args.kwargs
     assert (meta["BM"], meta["BN"], meta["BK"]) == expected
     assert meta["grid"] == grid
+
+
+def _expected_e4m3_to_fp16_bits(byte: int) -> int:
+    """Independent OCP FP8 E4M3FN -> IEEE-754 binary16 bit conversion."""
+    sign = (byte >> 7) & 1
+    exp = (byte >> 3) & 0xF
+    mant = byte & 0x7
+    if exp == 0:
+        if mant == 0:
+            return sign << 15
+        lead = mant.bit_length() - 1
+        f16_exp = 6 + lead
+        f16_mant = (mant - (1 << lead)) << (10 - lead)
+        return (sign << 15) | (f16_exp << 10) | f16_mant
+    if exp == 0xF and mant == 0x7:
+        return 0x7E00
+    return (sign << 15) | ((exp + 8) << 10) | (mant << 7)
+
+
+def test_e4m3_to_fp16_table_exact_across_all_256_bytes():
+    table = wg.e4m3_to_fp16_table()
+    assert table.shape == (256,)
+    assert table.dtype == torch.float16
+    assert table.device.type == "cpu"
+    assert table.is_contiguous()
+
+    bits = table.view(torch.uint16).tolist()
+    ref_fp64 = torch.arange(256, dtype=torch.uint8).view(torch.float8_e4m3fn).double()
+    for b in range(256):
+        if b in (0x7F, 0xFF):
+            assert torch.isnan(table[b]), f"byte {b:#04x} must decode to NaN"
+            assert (bits[b] & 0x7C00) == 0x7C00 and (bits[b] & 0x03FF) != 0
+        else:
+            expected = _expected_e4m3_to_fp16_bits(b)
+            assert bits[b] == expected, f"byte {b:#04x}: got {bits[b]:#06x}, expected {expected:#06x}"
+            assert float(table[b].double()) == float(ref_fp64[b])
+    assert bits[0x00] == 0x0000 and bits[0x80] == 0x8000
+    assert float(table[0x01]) == 2.0 ** -9 and float(table[0x81]) == -(2.0 ** -9)
+    assert float(table[0x7E]) == 448.0 and float(table[0xFE]) == -448.0
+
+    # Public builder returns a fresh tensor; mutating it must not poison future calls.
+    table[0] = 1.0
+    fresh = wg.e4m3_to_fp16_table()
+    assert fresh.view(torch.uint16)[0].item() == 0x0000
+
+
+def test_uses_fp16_e4m3_operands_dispatch(monkeypatch):
+    from tessera.serving import backend as serving_backend
+
+    def _forbidden_cap(*_args, **_kwargs):
+        raise AssertionError("get_device_capability must not be queried on non-CUDA or HIP")
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", _forbidden_cap)
+    for dev in (None, "cpu", torch.device("cpu"), torch.device("meta")):
+        assert wg.uses_fp16_e4m3_operands(dev) is False
+
+    monkeypatch.setattr(serving_backend, "backend", lambda _t=None: "hip")
+    assert wg.uses_fp16_e4m3_operands(torch.device("cuda", 0)) is False
+
+    seen = []
+    monkeypatch.setattr(serving_backend, "backend", lambda _t=None: "cuda")
+    for cap, expected in (
+        ((7, 5), True),
+        ((8, 0), True),
+        ((8, 6), True),
+        ((8, 7), True),
+        ((8, 9), False),
+        ((9, 0), False),
+        ((10, 0), False),
+        ((12, 0), False),
+        ((12, 1), False),
+    ):
+        seen.clear()
+        monkeypatch.setattr(
+            torch.cuda,
+            "get_device_capability",
+            lambda dev=None, _cap=cap: (seen.append(dev), _cap)[1],
+        )
+        assert wg.uses_fp16_e4m3_operands("cuda:1") is expected, cap
+        assert seen == [torch.device("cuda", 1)]
+
+
+def test_window_gemm_e4m3_launch_dispatch_fp16_vs_native(monkeypatch):
+    monkeypatch.setattr(wg, "_E4M3_FP16_LUT_CACHE", {})
+    unit, _, _ = _make(64, 32, (4,) * 32, device="cpu")
+    codes = (torch.arange(1 << L, dtype=torch.int64) & 0xFF).to(torch.uint8)
+    native = torch.arange(256, dtype=torch.uint8)
+    native[0x7F] = 0
+    native[0xFF] = 0
+    e4m3_unit = dataclasses.replace(unit, family="e4m3", codes_of_state=codes, native=native)
+    prepared = wg.prepare_window_gemm(e4m3_unit, quantizer=None)
+    raw_x = (torch.arange(16 * 32, dtype=torch.int64) % 254).to(torch.uint8).reshape(16, 32)
+    xq = raw_x.view(torch.float8_e4m3fn)
+    a_scale = torch.ones(16, dtype=torch.float32)
+    params = list(inspect.signature(wg._window_gemm_kernel.fn).parameters)
+
+    monkeypatch.setattr(wg, "uses_fp16_e4m3_operands", lambda _dev: True)
+    with patch.object(wg._window_gemm_kernel, "run") as launch:
+        prepared(xq, a_scale=a_scale)
+    launch.assert_called_once()
+    bound = dict(zip(params, launch.call_args.args))
+    meta = launch.call_args.kwargs
+    assert meta["FP8"] is True and meta["FP8_AS_F16"] is True
+    assert not any(
+        isinstance(a, torch.Tensor) and a.dtype == torch.float8_e4m3fn
+        for a in launch.call_args.args
+    )
+    assert bound["x_ptr"].dtype == torch.uint8
+    assert torch.equal(bound["x_ptr"], raw_x.index_select(1, prepared.perm.long()))
+    assert bound["e4m3_lut_ptr"].dtype == torch.float16
+    assert bound["e4m3_lut_ptr"].shape == (256,)
+    assert torch.equal(
+        bound["e4m3_lut_ptr"].view(torch.uint16),
+        wg.e4m3_to_fp16_table().view(torch.uint16),
+    )
+
+    monkeypatch.setattr(wg, "uses_fp16_e4m3_operands", lambda _dev: False)
+    with patch.object(wg._window_gemm_kernel, "run") as launch:
+        prepared(xq, a_scale=a_scale)
+    launch.assert_called_once()
+    bound = dict(zip(params, launch.call_args.args))
+    meta = launch.call_args.kwargs
+    assert meta["FP8"] is True and meta["FP8_AS_F16"] is False
+    assert bound["x_ptr"].dtype == torch.float8_e4m3fn
+    assert bound["e4m3_lut_ptr"] is prepared.scale
+
+    val_prepared = wg.prepare_window_gemm(unit)
+    monkeypatch.setattr(
+        wg, "uses_fp16_e4m3_operands", lambda _dev: (_ for _ in ()).throw(AssertionError("value family"))
+    )
+    with patch.object(wg._window_gemm_kernel, "run") as launch:
+        val_prepared(torch.zeros(16, 32, dtype=torch.bfloat16))
+    meta = launch.call_args.kwargs
+    assert meta["FP8"] is False and meta["FP8_AS_F16"] is False
 
 
 @cuda
@@ -352,6 +487,110 @@ def test_prepared_fp8_accepts_prequantized_activations():
     assert torch.equal(compute_only(xq, a_scale=a), y)
     with pytest.raises(GrammarError, match="without a quantizer"):
         compute_only(x)
+
+
+@cuda
+@pytest.mark.parametrize("force_fp16", [False, True], ids=["default", "forced-fp16"])
+@pytest.mark.parametrize("include_nan", [False, True])
+def test_window_gemm_fp8_all_256_bytes_exact_parity(monkeypatch, force_fp16, include_nan):
+    """Exercise all 256 E4M3FN byte patterns (+/-0, 14 subnormals, normals up
+    to +-448, and 0x7F/0xFF NaNs) as both weights and activations in both the
+    default path and forced FP16-operand mode (including M <= MIN_BLOCK and
+    CUDA graph capture on both PreparedWindowGemm and a per-call rebuilt
+    PreparedWindowGemm mirroring tessera::window_gemm_dense)."""
+    if force_fp16:
+        monkeypatch.setattr(wg, "uses_fp16_e4m3_operands", lambda _dev: True)
+    rows, cols = 256, 67
+    rates = tuple(1 if c % 5 == 0 else (2 if c % 3 else 4) for c in range(cols))
+    body = _body(rows, cols, rates, seed=1922)
+    rep = kg.repack_window_body(body.cuda(), rates)
+    scale = (torch.rand(rows, generator=torch.Generator().manual_seed(1923)) * 1.5 + 0.25).cuda()
+    states = _states(body, rates, L)
+    # Cover every code 0..255 across the decoded states.
+    codes = (torch.arange(1 << L, dtype=torch.int64) & 0xFF).to(torch.uint8).cuda()
+    native = torch.arange(256, dtype=torch.uint8)
+    if not include_nan:
+        native[0x7F] = 0x7E
+        native[0xFF] = 0xFE
+    native_cuda = native.cuda()
+    decoded_bytes = native[codes.cpu()[states].long()]
+    if include_nan:
+        assert int((decoded_bytes == 0x7F).sum()) > 0 and int((decoded_bytes == 0xFF).sum()) > 0
+    else:
+        assert int(decoded_bytes.unique().numel()) == 254
+
+    unit = kg.WindowGemvUnit(
+        rep=rep, table=torch.zeros(0, dtype=torch.bfloat16, device="cuda"),
+        scale=scale, window_bits=L, plan=kg.default_plan(rows, cols, 1),
+        family="e4m3", codes_of_state=codes, native=native_cuda,
+    )
+    prepared = wg.prepare_window_gemm(unit, block_m=32, block_n=64, block_k=64, quantizer=None)
+
+    # 1) One-hot activation rows select every weight column cleanly (exact single product).
+    x_onehot = torch.eye(cols, dtype=torch.float16, device="cuda").to(torch.float8_e4m3fn)
+    a_one = torch.ones(cols, dtype=torch.float32, device="cuda")
+    y_w = prepared(x_onehot, a_scale=a_one)
+    w64 = decoded_bytes.view(torch.float8_e4m3fn).double().cuda()
+    ref_w = (((x_onehot.double() @ w64.t()).float() * a_one[:, None]) * scale[None, :]).bfloat16()
+    torch.testing.assert_close(y_w, ref_w, rtol=0, atol=0, equal_nan=True)
+
+    # 2) Small M <= MIN_BLOCK (16) launch geometry (BM=16, BN<=32) and CUDA graph capture
+    #    both on the prepared bundle and on a validation-free PreparedWindowGemm rebuilt
+    #    inside the capture (mirroring tessera::window_gemm_dense).
+    if not include_nan:
+        x_small = x_onehot[:7]
+        a_small = a_one[:7]
+        y_small = prepared(x_small, a_scale=a_small)
+        torch.testing.assert_close(y_small, ref_w[:7], rtol=0, atol=0)
+        def _rebuilt_call(out_buf):
+            rebuilt = wg.PreparedWindowGemm(
+                words=prepared.words, table=prepared.table, codes=prepared.codes,
+                native=prepared.native, scale=prepared.scale, runs=prepared.runs,
+                init_perm=prepared.init_perm, perm=prepared.perm,
+                tile_words=prepared.tile_words, total_words=prepared.total_words,
+                rows=prepared.rows, cols=prepared.cols, window_bits=prepared.window_bits,
+                family=prepared.family, has_init=prepared.has_init,
+                block_m=prepared.block_m, block_n=prepared.block_n, block_k=prepared.block_k,
+                quantizer="native",
+            )
+            return rebuilt(x_small, a_scale=a_small, out=out_buf)
+        out_g = torch.empty_like(y_small)
+        out_rebuilt_g = torch.empty_like(y_small)
+        side = torch.cuda.Stream()
+        side.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side):
+            for _ in range(2):
+                prepared(x_small, a_scale=a_small, out=out_g)
+                _rebuilt_call(out_rebuilt_g)
+        torch.cuda.current_stream().wait_stream(side)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            prepared(x_small, a_scale=a_small, out=out_g)
+            _rebuilt_call(out_rebuilt_g)
+        graph.replay()
+        assert torch.equal(out_g, y_small)
+        assert torch.equal(out_rebuilt_g, y_small)
+
+    # 3) All 256 activation byte patterns in column 0, paired with unit-weight row 0
+    #    (and finite/NaN activations across the full 256-row batch).
+    unit_eye = dataclasses.replace(
+        unit,
+        codes_of_state=torch.zeros(1 << L, dtype=torch.uint8, device="cuda"),
+        native=torch.full((256,), int(torch.tensor(1.0, dtype=torch.float8_e4m3fn).view(torch.uint8).item()),
+                          dtype=torch.uint8, device="cuda"),
+    )
+    prep_eye = wg.prepare_window_gemm(unit_eye, block_m=32, block_n=64, block_k=64, quantizer=None)
+    act_bytes = torch.zeros((256, cols), dtype=torch.uint8, device="cuda")
+    act_col = torch.arange(256, dtype=torch.uint8, device="cuda")
+    if not include_nan:
+        act_col[0x7F] = 0x7E
+        act_col[0xFF] = 0xFE
+    act_bytes[:, 0] = act_col
+    xq_all = act_bytes.view(torch.float8_e4m3fn)
+    a_256 = (torch.rand(256, generator=torch.Generator().manual_seed(1924)) + 0.5).cuda()
+    y_a = prep_eye(xq_all, a_scale=a_256)
+    ref_a = ((xq_all.float()[:, 0:1] * a_256[:, None]) * scale[None, :]).bfloat16()
+    torch.testing.assert_close(y_a, ref_a, rtol=0, atol=0, equal_nan=True)
 
 
 # --- prepared bundle: constants, graph capture, boundaries --------------------

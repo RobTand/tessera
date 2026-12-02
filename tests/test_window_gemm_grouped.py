@@ -19,8 +19,10 @@ reduction is the fp32 route sum rounded once -- with each route rounded to
 bf16 first only under ``round_routes=True``.  Nothing is fitted.
 """
 
+import inspect
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -139,6 +141,58 @@ def test_grouped_expert_word_count_fits_its_header():
     unit.rep.words = torch.empty(1 << 31, dtype=torch.int32, device="meta")
     with pytest.raises(GrammarError, match="total_words"):
         wgg.prepare_grouped_window_gemm([unit])
+
+
+def test_grouped_e4m3_launch_dispatch_fp16_vs_native(cpu_stack, monkeypatch):
+    from tessera import window_gemm as wg
+
+    monkeypatch.setattr(wg, "_E4M3_FP16_LUT_CACHE", {})
+    units = [Expert(16, 16, (4,) * 16, 70 + i, family="e4m3", device="cpu").unit for i in range(2)]
+    prepared = wgg.prepare_grouped_window_gemm(units, quantizer=None)
+    raw_x = (torch.arange(4 * 16, dtype=torch.int64) % 254).to(torch.uint8).reshape(4, 16)
+    xq = raw_x.view(torch.float8_e4m3fn)
+    a_scale = torch.ones(4, dtype=torch.float32)
+    ids = torch.tensor([[0, 1], [1, 0], [0, 0], [1, 1]], dtype=torch.int32)
+    rw = torch.ones(4, 2, dtype=torch.float32)
+    params = list(inspect.signature(wgg._grouped_window_gemm_kernel.fn).parameters)
+
+    monkeypatch.setattr(wgg, "uses_fp16_e4m3_operands", lambda _dev: True)
+    with patch.object(wgg._grouped_window_gemm_kernel, "run") as launch:
+        prepared(xq, ids, rw, a_scale=a_scale, preserve=True)
+    launch.assert_called_once()
+    bound = dict(zip(params, launch.call_args.args))
+    meta = launch.call_args.kwargs
+    assert meta["FP8"] is True and meta["FP8_AS_F16"] is True
+    assert not any(
+        isinstance(a, torch.Tensor) and a.dtype == torch.float8_e4m3fn
+        for a in launch.call_args.args
+    )
+    assert bound["x_ptr"].dtype == torch.uint8
+    assert torch.equal(bound["x_ptr"], raw_x)
+    assert bound["e4m3_lut_ptr"].dtype == torch.float16
+    assert bound["e4m3_lut_ptr"].shape == (256,)
+    assert torch.equal(
+        bound["e4m3_lut_ptr"].view(torch.uint16),
+        wg.e4m3_to_fp16_table().view(torch.uint16),
+    )
+
+    monkeypatch.setattr(wgg, "uses_fp16_e4m3_operands", lambda _dev: False)
+    with patch.object(wgg._grouped_window_gemm_kernel, "run") as launch:
+        prepared(xq, ids, rw, a_scale=a_scale, preserve=True)
+    launch.assert_called_once()
+    bound = dict(zip(params, launch.call_args.args))
+    meta = launch.call_args.kwargs
+    assert meta["FP8"] is True and meta["FP8_AS_F16"] is False
+    assert bound["x_ptr"].dtype == torch.float8_e4m3fn
+    assert bound["e4m3_lut_ptr"] is prepared.scale_all
+
+    monkeypatch.setattr(
+        wgg, "uses_fp16_e4m3_operands", lambda _dev: (_ for _ in ()).throw(AssertionError("value family"))
+    )
+    with patch.object(wgg._grouped_window_gemm_kernel, "run") as launch:
+        cpu_stack(torch.zeros(4, 16, dtype=torch.bfloat16), ids, rw, preserve=True)
+    meta = launch.call_args.kwargs
+    assert meta["FP8"] is False and meta["FP8_AS_F16"] is False
 
 
 @cuda
@@ -419,3 +473,108 @@ def test_grouped_call_captures_in_a_graph():
         prepared(x, ids, rw, out=out)
     graph.replay()
     assert torch.equal(out.bfloat16(), y)
+
+
+@cuda
+@pytest.mark.parametrize("force_fp16", [False, True], ids=["default", "forced-fp16"])
+def test_grouped_fp8_prequantized_and_captures_in_a_graph(monkeypatch, force_fp16):
+    """Grouped E4M3 matches between native quantizer and prequantized fp8
+    activations, and replays bitwise inside a CUDA graph (both default and
+    forced FP16-operand mode, including small P <= 16)."""
+    if force_fp16:
+        from tessera import window_gemm as wg
+        monkeypatch.setattr(wg, "uses_fp16_e4m3_operands", lambda _dev: True)
+        monkeypatch.setattr(wgg, "uses_fp16_e4m3_operands", lambda _dev: True)
+    rows, cols, experts = 768, 192, 3
+    stack = _stack(rows, cols, "e4m3", [171, 172, 173])
+    prepared = wgg.prepare_grouped_window_gemm([e.unit for e in stack], block_m=32, block_n=64, block_k=64)
+    compute_only = wgg.prepare_grouped_window_gemm(
+        [e.unit for e in stack], block_m=32, block_n=64, block_k=64, quantizer=None
+    )
+    for t, k in ((5, 2), (19, 2)):
+        x = torch.randn(t, cols, device="cuda").bfloat16()
+        ids = torch.randint(0, experts, (t, k), device="cuda", dtype=torch.int32)
+        rw = torch.rand(t, k, device="cuda")
+
+        y_native = prepared(x, ids, rw, preserve=True)
+        xq, a_scale = _quant(x)
+        y_pre = compute_only(xq, ids, rw, a_scale=a_scale, preserve=True)
+        assert torch.equal(y_pre, y_native)
+        _within(y_pre, _route_bounds(stack, _a64("e4m3", x), ids, "e4m3", rounded=True),
+                f"fp8 grouped prequantized preserve t={t}")
+
+    out = torch.empty_like(y_pre)
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        for _ in range(2):
+            compute_only(xq, ids, rw, a_scale=a_scale, out=out, preserve=True)
+    torch.cuda.current_stream().wait_stream(side)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        compute_only(xq, ids, rw, a_scale=a_scale, out=out, preserve=True)
+    graph.replay()
+    assert torch.equal(out, y_pre)
+
+
+@cuda
+@pytest.mark.parametrize("force_fp16", [False, True], ids=["default", "forced-fp16"])
+@pytest.mark.parametrize("include_nan", [False, True])
+def test_grouped_fp8_all_256_bytes_exact_parity(monkeypatch, force_fp16, include_nan):
+    """Exercise all 256 E4M3FN byte patterns (+/-0, 14 subnormals, normals up
+    to +-448, and 0x7F/0xFF NaNs) through the grouped Triton kernel in both
+    default and forced FP16-operand modes."""
+    import dataclasses
+
+    if force_fp16:
+        from tessera import window_gemm as wg
+        monkeypatch.setattr(wg, "uses_fp16_e4m3_operands", lambda _dev: True)
+        monkeypatch.setattr(wgg, "uses_fp16_e4m3_operands", lambda _dev: True)
+
+    rows, cols = 256, 67
+    rates = tuple(1 if c % 5 == 0 else (2 if c % 3 else 4) for c in range(cols))
+    expert = Expert(rows, cols, rates, 1922, family="e4m3")
+    codes = (torch.arange(1 << L, dtype=torch.int64) & 0xFF).to(torch.uint8).cuda()
+    native = torch.arange(256, dtype=torch.uint8)
+    if not include_nan:
+        native[0x7F] = 0x7E
+        native[0xFF] = 0xFE
+    unit = dataclasses.replace(expert.unit, codes_of_state=codes, native=native.cuda())
+    decoded_bytes = native[codes.cpu()[expert.states].long()]
+    if include_nan:
+        assert int((decoded_bytes == 0x7F).sum()) > 0 and int((decoded_bytes == 0xFF).sum()) > 0
+    else:
+        assert int(decoded_bytes.unique().numel()) == 254
+
+    prepared = wgg.prepare_grouped_window_gemm([unit], block_m=32, block_n=64, block_k=64, quantizer=None)
+    x_onehot = torch.eye(cols, dtype=torch.float16, device="cuda").to(torch.float8_e4m3fn)
+    a_one = torch.ones(cols, dtype=torch.float32, device="cuda")
+    ids = torch.zeros(cols, 1, dtype=torch.int32, device="cuda")
+    rw = torch.ones(cols, 1, dtype=torch.float32, device="cuda")
+    y_w = prepared(x_onehot, ids, rw, a_scale=a_one, preserve=True).squeeze(1)
+    w64 = decoded_bytes.view(torch.float8_e4m3fn).double().cuda()
+    ref_w = (((x_onehot.double() @ w64.t()).float() * a_one[:, None]) * unit.scale[None, :]).bfloat16()
+    torch.testing.assert_close(y_w, ref_w, rtol=0, atol=0, equal_nan=True)
+
+    unit_eye = dataclasses.replace(
+        unit,
+        codes_of_state=torch.zeros(1 << L, dtype=torch.uint8, device="cuda"),
+        native=torch.full(
+            (256,), int(torch.tensor(1.0, dtype=torch.float8_e4m3fn).view(torch.uint8).item()),
+            dtype=torch.uint8, device="cuda",
+        ),
+    )
+    prep_eye = wgg.prepare_grouped_window_gemm([unit_eye], block_m=32, block_n=64, block_k=64, quantizer=None)
+    act_bytes = torch.zeros((256, cols), dtype=torch.uint8, device="cuda")
+    act_col = torch.arange(256, dtype=torch.uint8, device="cuda")
+    if not include_nan:
+        act_col[0x7F] = 0x7E
+        act_col[0xFF] = 0xFE
+    act_bytes[:, 0] = act_col
+    xq_all = act_bytes.view(torch.float8_e4m3fn)
+    a_256 = (torch.rand(256, generator=torch.Generator().manual_seed(1925)) + 0.5).cuda()
+    ids_256 = torch.zeros(256, 1, dtype=torch.int32, device="cuda")
+    rw_256 = torch.ones(256, 1, dtype=torch.float32, device="cuda")
+    y_a = prep_eye(xq_all, ids_256, rw_256, a_scale=a_256, preserve=True).squeeze(1)
+    ref_a = ((xq_all.float()[:, 0:1] * a_256[:, None]) * unit.scale[None, :]).bfloat16()
+    torch.testing.assert_close(y_a, ref_a, rtol=0, atol=0, equal_nan=True)
