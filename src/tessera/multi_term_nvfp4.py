@@ -33,6 +33,21 @@ def _input(x, num_terms):
         raise ValueError("x must be contiguous and floating point")
 
 
+def _padding(is_padding, rows, device):
+    if is_padding is None:
+        return None
+    if (not isinstance(is_padding, torch.Tensor) or is_padding.ndim != 1
+            or is_padding.shape[0] != rows or is_padding.dtype != torch.bool
+            or not is_padding.is_contiguous() or is_padding.device != device):
+        raise ValueError("is_padding must be a contiguous bool tensor of shape [rows] on the x device")
+    return is_padding
+
+
+def _activation(activation):
+    if activation != "silu":
+        raise ValueError(f"unsupported activation {activation!r}; only 'silu' is supported")
+
+
 def quantize_nvfp4_multi_term(x, num_terms):
     """Encode FP32 residuals. Each positive global is a quantization multiplier.
 
@@ -105,22 +120,31 @@ def _load(token):
                                    *offload_flags(token, joined=True, arch_specific=True)])
 
 
-def quantize_nvfp4_multi_term_cuda(x, num_terms):
-    """Read each BF16 element once. The device checks finiteness on each launch."""
+def quantize_nvfp4_multi_term_cuda(x, num_terms, *, is_padding=None):
+    """Read each active BF16 element once. Active rows check finiteness on each launch."""
     _input(x, num_terms)
     if not x.is_cuda or x.dtype != torch.bfloat16:
         raise ValueError("x must be CUDA BF16")
-    return _extension(x.device).quantize(x, num_terms)
+    pad = _padding(is_padding, x.shape[0], x.device)
+    if pad is None:
+        return _extension(x.device).quantize(x, num_terms)
+    return _extension(x.device).quantize_masked(x, num_terms, pad)
 
 
-def _weights(weight):
+def _weights(weight, name="weight"):
+    if not isinstance(weight, tuple) or len(weight) != 3:
+        raise ValueError(f"{name} must be a (codes, scales, global_scale) tuple")
     q, sf, global_scale = weight
     if q.ndim not in (2, 3) or sf.shape != (*q.shape[:-1], q.shape[-1] // 8):
-        raise ValueError("weight needs [N,K/2] or [experts,N,K/2] codes and group-16 scales")
+        raise ValueError(f"{name} needs [N,K/2] or [experts,N,K/2] codes and group-16 scales")
     # Accept a stock scalar, one multiplier per expert, or one per weight row.
     if q.ndim == 3 and global_scale.shape == q.shape[:1]:
         global_scale = global_scale[:, None]
-    return q, sf, global_scale.expand(q.shape[:-1])
+    try:
+        expanded = global_scale.expand(q.shape[:-1])
+    except RuntimeError as exc:
+        raise ValueError(f"{name} global_scale shape {tuple(global_scale.shape)} is incompatible") from exc
+    return q, sf, expanded
 
 
 def dequantize_nvfp4_weight(weight, *, dtype=torch.float64):
@@ -165,3 +189,85 @@ def nvfp4_multi_term_gemm(activation, weight):
         raise ValueError("activation rows must fill equal nonempty expert buckets")
     used = packed_terms(activation[0].shape[0], activation[0].shape[1] // experts)
     return _extension(q.device).gemm(*activation, q, sf, wg, used)
+
+
+def _validate_routed_moe(x, topk_ids, topk_weights, w13, w2, num_terms, *, is_padding=None, activation="silu"):
+    _activation(activation)
+    _input(x, num_terms)
+    m, k = x.shape
+    pad = _padding(is_padding, m, x.device)
+    if (topk_ids.ndim != 2 or topk_ids.shape[0] != m or topk_ids.shape[1] < 1
+            or topk_ids.dtype not in (torch.int32, torch.int64) or not topk_ids.is_contiguous()
+            or topk_ids.device != x.device):
+        raise ValueError("topk_ids must be contiguous int32/int64 of shape [M, top_k] on the x device")
+    if (topk_weights.shape != topk_ids.shape
+            or topk_weights.dtype not in (torch.float32, torch.bfloat16)
+            or not topk_weights.is_contiguous() or topk_weights.device != x.device):
+        raise ValueError("topk_weights must be contiguous float32/bf16 matching topk_ids on the x device")
+    w13_q, w13_sf, w13_wg = _weights(w13, "w13")
+    w2_q, w2_sf, w2_wg = _weights(w2, "w2")
+    if w13_q.ndim != 3 or w13_q.shape[2] != k // 2 or w13_q.shape[1] % 2 != 0:
+        raise ValueError("w13 must have shape [experts, 2*N, K/2]")
+    experts, n = w13_q.shape[0], w13_q.shape[1] // 2
+    if n <= 0 or n % 64 != 0:
+        raise ValueError("w13 intermediate width N must be a positive multiple of 64")
+    if w2_q.ndim != 3 or w2_q.shape != (experts, k, n // 2):
+        raise ValueError("w2 must have shape [experts, K, N/2]")
+    return (w13_q, w13_sf, w13_wg), (w2_q, w2_sf, w2_wg), pad
+
+
+def nvfp4_multi_term_routed_moe_reference(
+    x, topk_ids, topk_weights, w13, w2, num_terms, *, is_padding=None, activation="silu",
+):
+    """Exact CPU/GPU reference for GPU-routed multi-term NVFP4 MoE with FP32 weighted sum."""
+    w13_norm, w2_norm, pad = _validate_routed_moe(
+        x, topk_ids, topk_weights, w13, w2, num_terms, is_padding=is_padding, activation=activation,
+    )
+    m, k = x.shape
+    top_k = topk_ids.shape[1]
+    experts = w13_norm[0].shape[0]
+    out = torch.zeros((m, k), dtype=torch.bfloat16, device=x.device)
+    pad_list = pad.cpu().tolist() if pad is not None else [False] * m
+    ids_list = topk_ids.cpu().tolist()
+    weights = topk_weights.float()
+    for row in range(m):
+        if pad_list[row]:
+            continue
+        px = quantize_nvfp4_multi_term(x[row:row + 1], num_terms)
+        acc = torch.zeros(k, dtype=torch.float32, device=x.device)
+        for slot in range(top_k):
+            e = ids_list[row][slot]
+            if e < 0 or e >= experts:
+                raise ValueError(f"topk_ids entry {e} out of range [0, {experts})")
+            gu = round_fp64_to_bf16(nvfp4_multi_term_oracle(px, tuple(p[e] for p in w13_norm)))
+            gate, up = gu.chunk(2, dim=-1)
+            gf, uf = gate.float(), up.float()
+            inter = (gf / (1.0 + torch.exp(-gf)) * uf).bfloat16()
+            pi = quantize_nvfp4_multi_term(inter, num_terms)
+            y = round_fp64_to_bf16(nvfp4_multi_term_oracle(pi, tuple(p[e] for p in w2_norm)))
+            acc = acc + weights[row, slot] * y[0].float()
+        out[row] = acc.bfloat16()
+    return out
+
+
+def nvfp4_multi_term_routed_moe(
+    x, topk_ids, topk_weights, w13, w2, num_terms, *, is_padding=None, activation="silu",
+):
+    """Run zero-sync, CUDA-graph-capturable GPU-routed multi-term NVFP4 MoE on SM120a/SM121a.
+
+    All routes execute all `num_terms` terms by chunking per-expert worklists at `capacity(num_terms)`.
+    When `is_padding` is given, active (`False`) rows remain fail-closed on nonfinite activations
+    while padded (`True`) rows are skipped and zeroed in the output.
+    """
+    w13_norm, w2_norm, pad = _validate_routed_moe(
+        x, topk_ids, topk_weights, w13, w2, num_terms, is_padding=is_padding, activation=activation,
+    )
+    if not x.is_cuda or x.dtype != torch.bfloat16:
+        raise ValueError("x must be CUDA BF16")
+    pad_arg = pad if pad is not None else torch.empty(0, dtype=torch.bool, device=x.device)
+    return _extension(x.device).routed_moe(
+        x, topk_ids, topk_weights,
+        w13_norm[0], w13_norm[1].view(torch.uint8), w13_norm[2],
+        w2_norm[0], w2_norm[1].view(torch.uint8), w2_norm[2],
+        num_terms, pad_arg,
+    )
