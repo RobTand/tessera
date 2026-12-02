@@ -118,6 +118,23 @@ def test_native_dense_uses_rank_local_padding_and_tables(planner):
     assert expected == 25360
 
 
+def test_native_storage_prices_only_the_declared_supported_backend(planner):
+    storage = {"kind": "dense_window", "family": "TESSERA_FP8", "rates": [4] * 32,
+               "window_bits": 14, "tile_rows": 512}
+    inventory = spec(weight=([64, 32], "bfloat16"))
+    placement = plan(allocation("weight", storage=storage), capacities=(25616,))
+    expected = planner.plan_residency(inventory, placement)
+    storage["backend"] = "rocm"
+    with pytest.raises(planner.ResidencyRefusal) as caught:
+        planner.plan_residency(inventory, placement)
+    reason, = caught.value.report["reasons"]
+    assert reason["code"] == "invalid_storage"
+    assert reason["field"] == "plan.allocations[0].storage.backend"
+    assert "backend 'rocm'" in reason["message"]
+    storage["backend"] = "cuda"
+    assert planner.plan_residency(inventory, placement) == expected
+
+
 @pytest.mark.parametrize("table_dtype,element_bytes", [("uint8", 1), ("float16", 2)])
 def test_native_routed_slices_rates_in_placement_order(planner, table_dtype, element_bytes):
     from tessera.serving_parts import NATIVE_WINDOW_BITS

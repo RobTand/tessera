@@ -784,3 +784,26 @@ def test_native_routed_fused_table_and_unit_pricing_accept_l14():
         (1 << 14) + 4 * parts.ROUTED_FUSED_RUN_PAIR_INTS + 4 * parts.ROUTED_FUSED_BDESC_INTS * 4
     )
     assert parts.routed_fused_unit_bytes(14, 256, family="TESSERA_NVFP4") == 32 + 16 * 4 + 4
+
+
+@pytest.mark.parametrize("price,args,layout,expected", [
+    (parts.dense_resident_bytes_resident_mode, ("TESSERA_FP8", 64, 32),
+     {"native_roles": [{"rows": 64, "cols": 32, "rates": [4] * 32,
+                        "window_bits": 14, "tile_rows": 512}]}, 25616),
+    (parts.dense_resident_bytes_resident_mode, ("TESSERA_NVFP4", 32, 256),
+     {"native_roles": [{"rows": 32, "cols": 256, "rates": [2] * 256, "arity": 2,
+                        "half": 16, "window_bits": 14, "tile_rows": 512}]}, 50556),
+    (parts.routed_window_unit_resident_bytes, ("TESSERA_FP8", 64, 32, [4] * 32),
+     {"window_bits": 14, "tile_rows": 512}, 8580),
+    (parts.routed_window_part_resident_bytes, (2,), {}, 24),
+    (parts.routed_fused_table_bytes, (14,), {"element_bytes": 1}, 16384),
+    (parts.routed_fused_unit_bytes, (14, 128), {"table_element_bytes": 1}, 16608),
+    (parts.routed_fused_unit_bytes, (14, 256), {"family": "TESSERA_NVFP4"}, 100),
+], ids=["dense-fp8", "dense-a4", "routed-unit", "routed-part", "routed-table",
+        "fused-fp8", "fused-a4"])
+def test_resident_pricing_requires_a_supported_backend(price, args, layout, expected):
+    assert price(*args, **layout) == expected
+    for backend in ("rocm", "amd", "hip", "metal", "unknown"):
+        with pytest.raises(ValueError, match=rf"backend {backend!r}.*cuda"):
+            price(*args, **layout, backend=backend)
+    assert price(*args, **layout, backend="cuda") == expected
