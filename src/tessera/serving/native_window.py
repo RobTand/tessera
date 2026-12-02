@@ -78,7 +78,8 @@ from typing import List, Optional, Sequence
 
 import torch
 
-from ..compact_prep import DENSE_WINDOW_RATE_MAX, CompactWire, prepare_window_compact
+from ..compact_prep import DENSE_WINDOW_RATE_MAX, prepare_window_compact
+from ..unit_artifact import CompactWire
 from .scheme import (FUSED_WINDOW_DENSE_SYMBOL, ROUTES, TESSERA_BF16, TESSERA_FP8,
                      WINDOW_GEMM_SYMBOL)
 from .sharding import AXIS_ROWS, ShardPlan
@@ -203,10 +204,12 @@ def _window_gemm_dense(
 
     Every input is an explicit argument -- the frozen tensors and the static
     geometry/config the launch reads -- and the validation-free
-    ``PreparedWindowGemm`` is rebuilt from them inside the op.  Nothing is
-    looked up in module state, so a compiled forward treats the constants as
-    graph inputs and a model unload releases them with the layer: there is no
-    registry to keep weights alive.
+    ``PreparedWindowGemm`` is rebuilt from them inside the op.  No layer
+    weights are looked up in module state, so a compiled forward treats all
+    weight constants as graph inputs and a model unload releases them with
+    the layer: there is no registry to keep weights alive.  (On NVIDIA CUDA
+    devices below ``sm_89``, E4M3 launches read the shared 512-byte
+    process-cached E4M3FN-to-FP16 LUT warmed by ``prepare_window_gemm``.)
 
     E4M3 takes the prequantized activation and its FP32 token scale. The
     value family takes BF16 activations. Both return BF16 output after the

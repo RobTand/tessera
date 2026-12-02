@@ -10,9 +10,11 @@ from pathlib import Path
 
 import torch
 
-from .regdirect_routed import GROUPS, TABLES, TILE, KSTEP, STAGE1_RATES
+from .regdirect_routed import GROUPS, TABLES, TILE, KSTEP, validate_rate_offsets
 from .serving.backend import backend, ensure_toolchain_on_path, offload_flags, platform_token, probed_platform_token
 from .jit_build_lock import GUARDED_BUILD_SUFFIX, jit_build_lock
+
+SM86_RATES = (3, 4)
 
 
 _WEIGHT = ("wire", "expert_word0", "hist", "expert_hist0", "rate", "kperm", "table", "wscale")
@@ -57,23 +59,17 @@ def prepare(*, mode, ks, wire, expert_word0, hist, expert_hist0, rate, kperm, ta
     if not 0 < e <= 2**31 - 1 or not 0 < rows <= 2**31 - TILE or p != TABLES[mode]:
         raise ValueError("wscale has unsupported experts, projections or rows")
     groups = ks * GROUPS[mode]
-    tiles = (rows + TILE - 1) // TILE
     _plane("rate", rate, torch.int32, (e,))
     _plane("expert_word0", expert_word0, torch.int64, (e,))
     _plane("expert_hist0", expert_hist0, torch.int64, (e,))
     _plane("kperm", kperm, torch.int16, (e, groups))
     _plane("table", table, torch.uint8, (e, p, 16384), 16)
     _plane("wscale", wscale, torch.float32, (e, p, rows))
-    wo = ho = 0
-    for packed, w0, h0 in zip(rate.tolist(), expert_word0.tolist(), expert_hist0.tolist()):
-        ra, rb, ksa = packed & 15, (packed >> 4) & 15, packed >> 8
-        if ra not in STAGE1_RATES or rb not in STAGE1_RATES or not 0 <= ksa <= ks:
-            raise ValueError(f"unsupported rate profile ra={ra}, rb={rb}, ksa={ksa}, ks={ks}")
-        if w0 != wo or h0 != ho:
-            raise ValueError("expert_word0 or expert_hist0 differs from the packed rate profile")
-        summed = ra * ksa + rb * (ks - ksa)
-        wo += summed * tiles * 256
-        ho += summed * 8
+    wo, ho = validate_rate_offsets(
+        rate, expert_word0, expert_hist0,
+        rows=rows, ks=ks,
+        supported_rates=SM86_RATES, error_cls=ValueError,
+    )
     _plane("wire", wire, torch.int32, (wo,))
     _plane("hist", hist, torch.int32, (ho,))
     if not torch.equal(kperm.cpu().sort().values, torch.arange(groups, dtype=torch.int16).expand(e, -1)):

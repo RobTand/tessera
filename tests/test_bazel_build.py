@@ -260,7 +260,8 @@ def native_inputs(tmp_path):
     ('__init__.py', set()),
     ('leaf.py', set()),
     ('loader.py', {'loader.cu', 'helper.cuh', 'nested.cuh'}),
-    ('contract.py', {'runtime_contract.json', 'native.cu', 'stock.cu', 'helper.cuh', 'nested.cuh'}),
+    ('contract.py', {'runtime_contract.json', 'native.cu', 'stock.cu', 'helper.cuh', 'nested.cuh',
+                     'loader.py', 'stock.py', 'leaf.py'}),
 ])
 def test_native_inputs_follow_readers(native_inputs, module, expected):
     graph, serving = native_inputs
@@ -296,7 +297,9 @@ def test_rdna_window_library_matches_loader_native_inputs():
 
 def test_contract_loaders_and_leaf_closure(native_inputs):
     graph, serving = native_inputs
-    assert {serving + loader for loader in ('loader.py', 'stock.py', 'leaf.py')} <= graph.edges[serving + 'contract.py']
+    loaders = {serving + loader for loader in ('loader.py', 'stock.py', 'leaf.py')}
+    assert loaders <= graph.data[serving + 'contract.py']
+    assert loaders.isdisjoint(graph.reach(serving + 'contract.py'))
     assert serving + 'csrc/new_kernel.cu' not in graph.closure('tests/test_leaf.py')
 
 
@@ -322,7 +325,8 @@ def test_contract_sources_must_be_in_the_file_inventory(native_inputs, source):
     document['native_extensions'][0]['source'] = source
     contract.write_text(json.dumps(document))
     reread = type(evidence)(evidence.root, evidence.files)
-    assert reread.data(serving + 'contract.py') == {serving + 'runtime_contract.json', serving + 'csrc/stock.cu'}
+    assert {name for name in reread.data(serving + 'contract.py') if not name.endswith('.py')} == {
+        serving + 'runtime_contract.json', serving + 'csrc/stock.cu'}
 
 
 @pytest.mark.parametrize('owner', ['tools/wheel_inventory.py', 'tests/test_inventory.py'])

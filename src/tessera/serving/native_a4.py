@@ -40,7 +40,7 @@ def prepare_a4_unit(wire, *, rows=None, cols=None, global_scale=None,
                     on_layout=None) -> A4Unit:
     """One rank-local role's ``A4Unit`` from a verified compact wire.
 
-    ``wire`` is ``compact_prep.CompactWire`` (metadata verified, no parent
+    ``wire`` is ``unit_artifact.CompactWire`` (metadata verified, no parent
     expansion); ``rows``/``cols`` name the rank-local cut exactly as the
     loader's shard plan does.  ``global_scale`` overrides the wire's own
     shared global only for a fused module whose roles were moved onto one

@@ -689,6 +689,72 @@ def test_a_startup_sample_without_a_rank_writes_a_named_refusal(monkeypatch, wor
     assert payload["receipt"]["resident_bytes"] == 4096
 
 
+def test_moe_startup_sample_imports_and_records_locked_workspace(
+        monkeypatch, worker_module, tmp_path):
+    # Regression, tessera#2000: _resource_write_startup_sample imported
+    # observe_workspace from experiments.bench_native_operator, which does not
+    # define it, so every MoE startup sample hit ImportError and wrote
+    # "skipped" instead of sampling the locked workspace.
+    locked = False
+    storage = SimpleNamespace(nbytes=lambda: 2048, data_ptr=lambda: 0x1000)
+    slot_tensor = SimpleNamespace(
+        device="cuda:0", shape=(256,), dtype="torch.uint8",
+        untyped_storage=lambda: storage, numel=lambda: 256,
+        element_size=lambda: 1, stride=lambda: (1,), storage_offset=lambda: 0)
+    manager = SimpleNamespace(
+        _num_ubatches=1, _num_lanes=1,
+        is_locked=lambda: locked,
+        _current_workspaces=[slot_tensor, None])
+
+    def lock_workspace():
+        nonlocal locked
+        locked = True
+
+    monkeypatch.setitem(
+        sys.modules, "vllm.v1.worker.workspace",
+        SimpleNamespace(lock_workspace=lock_workspace,
+                        current_workspace_manager=lambda: manager))
+    monkeypatch.setitem(
+        sys.modules, "torch",
+        SimpleNamespace(
+            device=lambda kind, index: f"{kind}:{index}",
+            cuda=SimpleNamespace(current_device=lambda: 0,
+                                 memory_allocated=lambda: 16384,
+                                 memory_reserved=lambda: 32768)))
+    receipt = {"path": "/fixture/receipt.json", "sha256": _OBSERVATION_DIGEST,
+               "schema": "tessera.native_moe_operator_receipt.v1",
+               "resident_bytes": 4096}
+    plan = _observation_plan(tmp_path, receipt=receipt, rank=0, world_size=2)
+    worker = _observation_worker(worker_module, monkeypatch, plan)
+    worker._resource_write_startup_sample()
+    payload = json.loads((tmp_path / "worker-startup-rank0.json").read_text())
+    assert "skipped" not in payload, payload.get("skipped")
+    assert locked is True
+    assert payload["workspace"] == {
+        "schema": "tessera.native_moe_workspace.v1",
+        "owner": "vllm.WorkspaceManager",
+        "num_ubatches": 1,
+        "num_lanes": 1,
+        "locked": True,
+        "slots": [
+            {"index": 0, "shape": [256], "dtype": "torch.uint8",
+             "device": "cuda:0", "storage_bytes": 2048,
+             "logical_bytes": 256, "stride": [1], "storage_offset": 0},
+            {"index": 1, "allocation": None},
+        ],
+        "resident_bytes": 2048,
+    }
+    assert len(payload["records"]) == 1
+    record = payload["records"][0]
+    assert record["rank"] == 0
+    assert record["receipt_resident_bytes"] == 4096
+    assert record["workspace_locked"] is True
+    assert record["workspace_resident_bytes"] == 2048
+    assert record["memory_allocated_bytes"] == 16384
+    assert record["memory_reserved_bytes"] == 32768
+    assert "lock_workspace()" in record["scope"]
+
+
 def test_the_resource_pass_writes_its_own_kv_view_as_the_capacity_witness(
         monkeypatch, worker_module, tmp_path):
     # The intrusive pass's own record is honest about itself: the recorder is

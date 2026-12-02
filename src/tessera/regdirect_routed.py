@@ -17,12 +17,14 @@ import os
 
 import torch
 
+from .errors import GrammarError
+from .fragment_wire import FRAGMENT_RATES, history_lanes
+
 TILE = 128            # rows per task
 KSTEP = 32            # columns per pair group per unit k-step
-HIST_LANES = 8        # a history unit keeps lanes (6, t) and (7, t)
 KS_MAX = 128          # unit k-steps per expert
 SUPERBLOCK_DECODE = 8                 # routes per decode superblock (one route tile)
-STAGE1_RATES = (3, 4)                 # T-8 R768 .. R1024 (CEO, 2026-10-07)
+SUPPORTED_RATES = FRAGMENT_RATES      # T-8 R512 .. R1280 (R2 .. R5)
 MODES = {"gate_up": 0, "down": 2}
 GROUPS = {0: 1, 2: 2}                 # activation column groups per unit k-step
 TABLES = {0: 2, 2: 1}                 # tables (and scale rows) per expert
@@ -30,11 +32,72 @@ TABLES = {0: 2, 2: 1}                 # tables (and scale rows) per expert
 
 def pack_rate(ra: int, rb: int, ksa: int) -> int:
     """One expert's rate profile as the kernel reads it: slots [0, ksa) at ``ra``, then ``rb``."""
-    if ra not in STAGE1_RATES or rb not in STAGE1_RATES:
-        raise ValueError(f"stage 1 serves rates {STAGE1_RATES}, got ({ra}, {rb})")
+    if isinstance(ra, bool) or isinstance(rb, bool) or isinstance(ksa, bool):
+        raise GrammarError(f"rate profile requires integer (ra, rb, ksa), got ({ra!r}, {rb!r}, {ksa!r})")
+    if ra not in SUPPORTED_RATES or rb not in SUPPORTED_RATES:
+        raise GrammarError(f"register-direct serves rates {SUPPORTED_RATES}, got ({ra}, {rb})")
     if not 0 <= ksa <= KS_MAX:
-        raise ValueError(f"ksa {ksa} outside [0, {KS_MAX}]")
-    return ra | (rb << 4) | (ksa << 8)
+        raise GrammarError(f"ksa {ksa} outside [0, {KS_MAX}]")
+    return int(ra) | (int(rb) << 4) | (int(ksa) << 8)
+
+
+def _validate_packed_rate(
+    packed: int,
+    ks: int,
+    *,
+    expert: int | None = None,
+    supported_rates: tuple[int, ...] = SUPPORTED_RATES,
+    error_cls: type[Exception] = GrammarError,
+) -> tuple[int, int, int]:
+    ra, rb, ksa = packed & 15, (packed >> 4) & 15, packed >> 8
+    prefix = f"expert {expert}: " if expert is not None else ""
+    if ra not in supported_rates or rb not in supported_rates:
+        raise error_cls(f"{prefix}register-direct serves rates {supported_rates}, got ({ra}, {rb})")
+    if not 0 <= ksa <= ks:
+        raise error_cls(f"{prefix}ksa {ksa} outside [0, {ks}]")
+    return ra, rb, ksa
+
+
+def _require_1d_plane(
+    name: str,
+    tensor: torch.Tensor,
+    dtype: torch.dtype,
+    length: int,
+) -> None:
+    if not isinstance(tensor, torch.Tensor) or tensor.dtype != dtype or tensor.ndim != 1 or tensor.shape[0] != length:
+        got = f"{tensor.dtype} {tuple(tensor.shape)}" if isinstance(tensor, torch.Tensor) else type(tensor).__name__
+        dtype_name = str(dtype).removeprefix("torch.")
+        raise GrammarError(f"{name} requires {dtype_name} [{length}], got {got}")
+
+
+def validate_rate_offsets(
+    rate: torch.Tensor,
+    expert_word0: torch.Tensor,
+    expert_hist0: torch.Tensor,
+    *,
+    rows: int,
+    ks: int,
+    supported_rates: tuple[int, ...] = SUPPORTED_RATES,
+    error_cls: type[Exception] = GrammarError,
+) -> tuple[int, int]:
+    """Validate packed expert rates and exact prefix-sum wire/history offsets.
+
+    Callers must have already checked 1D ``[E]`` shapes and dtypes of ``rate``,
+    ``expert_word0``, and ``expert_hist0``. Returns ``(need_wire, need_hist)``.
+    """
+    n_tiles = (rows + TILE - 1) // TILE
+    need_wire = need_hist = 0
+    for e, (packed, w0, h0) in enumerate(zip(rate.tolist(), expert_word0.tolist(), expert_hist0.tolist())):
+        ra, rb, ksa = _validate_packed_rate(
+            packed, ks, expert=e, supported_rates=supported_rates, error_cls=error_cls
+        )
+        if w0 != need_wire:
+            raise error_cls(f"expert {e}: expert_word0 is {w0}, rate profile requires prefix offset {need_wire}")
+        if h0 != need_hist:
+            raise error_cls(f"expert {e}: expert_hist0 is {h0}, rate profile requires prefix offset {need_hist}")
+        need_wire += n_tiles * (ksa * ra + (ks - ksa) * rb) * 8 * 32
+        need_hist += ksa * ra * history_lanes(ra) + (ks - ksa) * rb * history_lanes(rb)
+    return need_wire, need_hist
 
 
 @dataclasses.dataclass(frozen=True)
@@ -167,6 +230,24 @@ class FragmentStack:
     def __post_init__(self):
         if self.mode not in GROUPS:
             raise ValueError(f"mode is 0 (gate/up) or 2 (down), got {self.mode}")
+        if not 1 <= self.ks <= KS_MAX:
+            raise GrammarError(f"ks {self.ks} outside [1, {KS_MAX}]")
+        _require_1d_plane("rate", self.rate, torch.int32, self.experts)
+        _require_1d_plane("expert_word0", self.expert_word0, torch.int64, self.experts)
+        _require_1d_plane("expert_hist0", self.expert_hist0, torch.int64, self.experts)
+        capturing = (
+            any(t.is_cuda for t in (self.rate, self.expert_word0, self.expert_hist0))
+            and torch.cuda.is_current_stream_capturing()
+        )
+        if not capturing:
+            need_wire, need_hist = validate_rate_offsets(
+                self.rate, self.expert_word0, self.expert_hist0,
+                rows=self.rows, ks=self.ks,
+            )
+            if self.wire.numel() < need_wire:
+                raise GrammarError(f"wire has {self.wire.numel()} words, rate profile requires at least {need_wire}")
+            if self.hist.numel() < need_hist:
+                raise GrammarError(f"hist has {self.hist.numel()} words, rate profile requires at least {need_hist}")
         self.zeros = torch.zeros(4096, dtype=torch.uint8, device=self.wire.device)
 
     @property
@@ -297,6 +378,7 @@ def fragment_stack(mode: int, experts) -> dict:
     start [P, cols] | None, table uint8 [P, 2^14], scale fp32 [P, rows])``: P = 2 (gate, up) for
     mode 0, 1 (down) for mode 2, codes in original column order.  Each is repacked with
     :func:`tessera.fragment_wire.repack_codes` on the codes' device."""
+    from .errors import GrammarError
     from .fragment_wire import repack_codes
     group = "gate_up" if mode == 0 else "down"
     wire, hist, w0, h0, rate, kperm, table, wscale = [], [], [], [], [], [], [], []
@@ -305,6 +387,11 @@ def fragment_stack(mode: int, experts) -> dict:
         fw = repack_codes(codes, tuple(rates), projection_group=group, start_state=start)
         h = int(fw.unit_offsets[0, 0, 0] - fw.expert_offsets[0])
         slot_rates = fw.rates.tolist()
+        if len(slot_rates) > KS_MAX:
+            raise GrammarError(f"register-direct supports at most {KS_MAX} unit k-steps, got {len(slot_rates)}")
+        distinct = sorted(set(slot_rates))
+        if len(distinct) > 2:
+            raise GrammarError(f"register-direct expert rate profile supports at most two rates, got {tuple(distinct)}")
         ra, rb = slot_rates[0], slot_rates[-1]
         rate.append(pack_rate(ra, rb, slot_rates.count(ra) if ra != rb else len(slot_rates)))
         wire.append(fw.words[h:]); hist.append(fw.words[:h])

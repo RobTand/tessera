@@ -290,7 +290,7 @@ def test_the_dense_apply_refuses_without_a_prepared_native_module(monkeypatch, f
     and the message says the materialising path is not wired.
     """
     from tessera.serving import bf16_route, fp8_route, native_ops
-    from tessera.serving.lane import MODE_STREAMED
+    from tessera.serving.scheme import MODE_STREAMED
 
     # The A-side quantiser is the first statement of the FP8 forward and needs
     # the operator library; the refusal under test is the statement after it.

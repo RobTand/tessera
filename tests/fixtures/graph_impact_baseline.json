@@ -1,16 +1,16 @@
 {
   "schema": "graph-impact.v1",
   "figures": {
-    "u_pct": 15.248197996649107,
-    "loc_u_pct": 25.998455286798322,
-    "scc_max": 37
+    "u_pct": 13.621740962222432,
+    "loc_u_pct": 23.626129753512053,
+    "scc_max": 8
   },
   "tolerances": {
     "u_pct": 1.0,
     "loc_u_pct": 1.0,
     "scc_max": 0
   },
-  "reach_budget": 123,
+  "reach_budget": 122,
   "test_to_test": "strict",
   "test_to_test_count": 58
 }

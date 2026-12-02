@@ -61,6 +61,8 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 __all__ = [
+    "E4M3_MMA_MIN_CAPABILITY",
+    "E4M3_MMA_MIN_SM",
     "PLATFORM_TOKEN_ENV",
     "PlatformTokenError",
     "PlatformMismatchError",
@@ -78,6 +80,10 @@ __all__ = [
     "retained_flags_match",
     "toolchain_report",
 ]
+
+#: Minimum NVIDIA CUDA compute capability with native E4M3 MMA / Triton ``fp8e4nv`` support (Ada Lovelace / ``sm_89``).
+E4M3_MMA_MIN_CAPABILITY: tuple[int, int] = (8, 9)
+E4M3_MMA_MIN_SM: int = 10 * E4M3_MMA_MIN_CAPABILITY[0] + E4M3_MMA_MIN_CAPABILITY[1]
 
 #: Build-only override for the probed platform token.  Names a token, not a
 #: device: it decides what the compiler targets and where the build lands, and

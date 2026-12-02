@@ -42,8 +42,8 @@ import pytest
 torch = pytest.importorskip("torch")
 
 from tessera.serving import lane as serving_lane                     # noqa: E402
-from tessera.serving.lane import TESSERA_MODE_ENV, build_tessera_method  # noqa: E402
-from tessera.serving.scheme import TESSERA_BF16, TESSERA_FP8, TESSERA_NVFP4        # noqa: E402
+from tessera.serving.lane import build_tessera_method  # noqa: E402
+from tessera.serving.scheme import TESSERA_BF16, TESSERA_FP8, TESSERA_MODE_ENV, TESSERA_NVFP4  # noqa: E402
 from tessera.serving.sharding import (                               # noqa: E402
     AXIS_COLUMNS, AXIS_ROWS, ROUTE_TP_AXES, ShardPlan, TP_REFUSED, TP_SHARDED,
     axis_status, require_axis_supported)

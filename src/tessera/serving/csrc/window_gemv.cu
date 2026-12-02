@@ -122,11 +122,20 @@ __device__ __forceinline__ uint32_t shfl_up_one(uint32_t v) {
 #endif
 }
 
+// Abort the kernel on a corrupted device descriptor.
+__device__ __forceinline__ void device_trap() {
+#if defined(__HIP_PLATFORM_AMD__)
+    __builtin_trap();
+#else
+    __trap();
+#endif
+}
+
 struct __align__(16) Item {
     int tile;    // 512-row tile index
     int rate;    // bits per code for every column of the item
     int col0;    // first permuted column
-    int ncols;   // columns in the item (<= max_item_cols(MT))
+    int ncols;   // columns in the item (<= p.max_cols <= max_item_cols(MT))
     int word0;   // word offset of col0's chunk inside its tile
     int pad[3];
 };
@@ -317,11 +326,7 @@ __device__ __forceinline__ void dispatch_item(
     }
 #undef TESSERA_GEMV_RUN_CASE
     // The item table lives on the device. Reject any rate with no lane for this RPL.
-#if defined(__HIP_PLATFORM_AMD__)
-    __builtin_trap();
-#else
-    __trap();
-#endif
+    device_trap();
 }
 
 template <int L, int RPL, int MT, typename TBL, bool ABL_GATHER, bool ABL_LOAD, bool ABL_FMA>
@@ -351,10 +356,8 @@ __global__ void __launch_bounds__(512, (MT >= 8) ? 1 : 2) window_gemv_kernel(Par
 
     // x for an item: MT values per column, gathered through perm (or not).
     auto fetch_x = [&](const Item& item, float (&xr)[X_PREFETCH]) {
-#if defined(__HIP_PLATFORM_AMD__)
         // Check the descriptor before either shared buffer can use its width.
-        if (static_cast<unsigned>(item.ncols) > static_cast<unsigned>(p.max_cols)) __builtin_trap();
-#endif
+        if (static_cast<unsigned>(item.ncols) > static_cast<unsigned>(p.max_cols)) device_trap();
 #pragma unroll
         for (int q = 0; q < X_PREFETCH; ++q) {
             const int i = tid + q * nthreads;
