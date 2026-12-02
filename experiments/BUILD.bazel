@@ -144,6 +144,7 @@ ts_py_library(
         "//src/tessera:metadata",
         "//src/tessera:projection",
         "//src/tessera:rdna_fragment_wire",
+        "//src/tessera:rdna_fragment_wire_a4",
         "//src/tessera:rdna_regdirect",
         "//src/tessera:rdna_regdirect_bf16",
         "//src/tessera:serving/__init__",

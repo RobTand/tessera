@@ -1,0 +1,388 @@
+#include "rdna_regdirect_a4.cuh"
+
+#ifndef __HIPCC__
+#include <cassert>
+#include <initializer_list>
+
+int main() {
+    using tessera::rdna::a4::launch_shape;
+    auto tail = launch_shape(4096, 128, 1, 1, 256, 0, false, 32, [](int) { return 14; });
+    assert(tail.mt == 2 && tail.splits == 2 && tail.blocks == 256);
+    // Supply hypothetical kernel occupancies for both WGP counts. Four
+    // Wave32 waves per block and 64 waves per WGP permit at most 16 blocks.
+    for (int wgps : {20, 32}) for (int L : {10, 12, 14}) {
+        using tessera::rdna::a4::blocks_per_wgp;
+        using tessera::rdna::a4::table_bytes;
+        const int resident = blocks_per_wgp(14, 65536, table_bytes(L, 1));
+        assert(resident == (L == 14 ? 8 : 14));
+        assert(blocks_per_wgp(14, 65536, table_bytes(L, 2)) == (L == 14 ? 4 : 14));
+        auto occupancy = [=](int mt) { return mt == 4 ? 4 : resident; };
+        auto s = launch_shape(4096, 64, 1, 1, 256, 0, false, wgps, occupancy);
+        assert(s.mt == 2 && s.splits == (wgps * resident <= 256 ? 2 : 4));
+        assert(s.blocks == 128);
+        auto wide = launch_shape(4096, 128, 1, 1, 256, 0, false, wgps, occupancy);
+        assert(wide.mt == 2 && wide.splits == (wgps * resident <= 256 ? 1 : 2));
+    }
+    for (int nt : {1, 2}) {
+        int budget = 32 * 8 / nt;
+        auto plan = [&](int n, int m, int p, int g=32, int bm=0) {
+            return launch_shape(n, m, 1, p, g, bm, false, 32, [=](int) { return 8 / nt; });
+        };
+        for (int m : {0, 1, 16, 17, 32, 33, 64, 65}) for (int p : {1, 2}) {
+            auto s = plan(66, m, p);
+            assert(s.mt == (m <= 16 ? 1 : 2));
+            assert(s.splits == (m > 0 ? 8 : 1));
+            assert(s.blocks * s.splits <= unsigned(budget));
+        }
+        for (int split : {1, 2, 4, 8}) assert(plan(64 * budget / split, 1, 1).splits == split);
+        assert(plan(66, 16, 1, 31).splits == 1);
+        assert(plan(64 * budget, 128, 1).mt == 4);
+        for (int m : {64, 128}) {
+            auto dense = plan(4096, m, 1);
+            assert(dense.blocks * dense.splits >= unsigned(budget));
+        }
+        for (int bm : {16, 32}) {
+            auto s = plan(66, 257, 1, 35, bm);
+            assert(s.splits == 1 && s.mt * 16 == bm);
+        }
+    }
+}
+#else
+#define TESSERA_RDNA_STANDALONE
+#include "rdna_regdirect_a4.cu"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <numeric>
+#include <random>
+#include <string>
+#include <vector>
+
+using namespace tessera::rdna::a4;
+
+static void check(hipError_t status) {
+    if (status != hipSuccess) {
+        std::fprintf(stderr, "%s\n", hipGetErrorString(status));
+        std::exit(1);
+    }
+}
+
+template<class T> struct Buffer {
+    T* ptr = nullptr;
+    size_t size;
+    explicit Buffer(const std::vector<T>& host) : size(host.size()) {
+        if (size) {
+            check(hipMalloc(&ptr, size * sizeof(T)));
+            check(hipMemcpy(ptr, host.data(), size * sizeof(T), hipMemcpyHostToDevice));
+        }
+    }
+    Buffer(const Buffer&) = delete;
+    ~Buffer() { if (ptr) check(hipFree(ptr)); }
+    std::vector<T> read() const {
+        std::vector<T> host(size);
+        if (size) check(hipMemcpy(host.data(), ptr, size * sizeof(T), hipMemcpyDeviceToHost));
+        return host;
+    }
+};
+
+static size_t comparisons;
+template<class T> void equal(const char* name, const std::vector<T>& actual, const std::vector<T>& want) {
+    for (size_t i = 0; i < want.size(); ++i) {
+        if (actual.at(i) != want[i]) {
+            std::fprintf(stderr, "%s[%zu] got %#x expected %#x\n", name, i, unsigned(actual[i]), unsigned(want[i]));
+            std::exit(1);
+        }
+        ++comparisons;
+    }
+}
+
+// Host oracle for OCP E4M3FN and BF16 round-to-nearest-even.
+static float fp8(uint8_t byte) {
+    if ((byte & 127) == 127) return NAN;
+    int e = (byte & 127) >> 3, f = byte & 7;
+    return std::copysign(std::ldexp(float(e ? 8 + f : f), e ? e - 10 : -9), byte & 128 ? -1.f : 1.f);
+}
+static uint16_t bf16(float x) {
+    if (std::isnan(x)) return 0x7fff;
+    uint32_t bits = __builtin_bit_cast(uint32_t, x);
+    uint32_t hi = bits >> 16, lo = uint16_t(bits);
+    return hi + (lo > 0x8000 || (lo == 0x8000 && (hi & 1)));
+}
+static float f32(uint16_t x) { return __builtin_bit_cast(float, uint32_t(x) << 16); }
+
+// Sample only the device exponential. The CPU still computes every dot, scale, clamp and rounding.
+__global__ void reference_exp(float* values, float limit) {
+    unsigned bits = blockIdx.x * blockDim.x + threadIdx.x;
+    values[bits] = expf(-fminf(__uint_as_float(bits << 16), limit));
+}
+
+static float fp4(unsigned code) {
+    constexpr float mag[] = {0, .5, 1, 1.5, 2, 3, 4, 6};
+    return code & 8 ? -mag[code & 7] : mag[code & 7];
+}
+
+static bool rdna3;
+
+// One reference wave computes 16 output columns for a single activation row.
+// The host expands every operand independently. This reproduces the signed
+// WMMA cancellation and slice order without reading production fragment planes.
+__global__ void reference_dots(const uint16_t* acts, const uint16_t* weights, const int* experts,
+                               const int* rows, const int* order, float* out, int N, int G, int P, int splits) {
+#if defined(TESSERA_RDNA_GFX11)
+    using namespace tessera::rdna;
+    const int lane = threadIdx.x, n = 16 * blockIdx.x + (lane & 15);
+    const int pos = blockIdx.y, proj = blockIdx.z, e = experts[pos];
+    const int k = G * 16;
+    const uint16_t* x = acts + int64_t(rows[pos]) * k;
+    const uint16_t* w = weights + ((int64_t(e)*P + proj)*N + min(n, N-1)) * k;
+    float total = 0;
+    for (int slice = 0; slice < splits; ++slice) {
+        F32Fragment c{};
+        for (int s = G*slice/splits; s < G*(slice+1)/splits; ++s) {
+            int start = order[e*G+s] * 16;
+            Fp16Fragment a, b;
+            #pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                a[j] = __builtin_bit_cast(_Float16, x[start+j]);
+                b[j] = __builtin_bit_cast(_Float16, w[start+j]);
+            }
+            c = wmma_f32_fp16(a, b, c);
+        }
+        total = __fadd_rn(total, c[0]);
+    }
+    if (lane < 16 && n < N) out[(int64_t(pos)*P+proj)*N+n] = total;
+#endif
+}
+
+static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_only = false, bool global_table = false, float limit = 2.117f, int G = 8) {
+    constexpr int N = 70, T = (N + 63) / 64;
+    const int K = 16 * G;
+    const int top = E == 1 ? 1 : 3, routes = M * top, size = 1 << L;
+    int bm = E == 1 ? 0 : (routes > 16 * E ? 32 : 16);
+    LaunchShape shape;
+    int device;
+    check(hipGetDevice(&device));
+    check(device_shape(device, L, NT, N, routes, E, P, G, bm, dump_only, shape));
+    std::mt19937 gen(1049 + L);
+    std::vector<int32_t> words, perm, sums;
+    std::vector<int64_t> expert_offsets{0};
+    std::vector<int16_t> seeds(E * T * P * G * 16);
+    int table_experts = global_table ? 1 : E;
+    std::vector<uint8_t> tables(table_experts * NT * size), decoded(E * P * N * K);
+    std::vector<uint8_t> scale_plane(E*T*P*G*32), lut(E*P*16), ws(E*P*N*G);
+    std::vector<float> scales(E * P);
+    for (auto& x : lut) x = 0x30 + gen() % 16;
+    for (auto& x : scale_plane) x = uint8_t(gen());
+    const bool positive_splits = rdna3 && shape.splits > 1;
+    for (auto& x : tables) x = uint8_t(gen()) & (positive_splits ? 0x77 : 0xff);
+    for (auto& x : scales) x = (int(gen() % 23) + 3) * .0713f;
+    for (int e = 0; e < E; ++e) {
+        constexpr int mixed[] = {8, 1, 4, 3, 7, 2, 6, 5};
+        std::vector<int> rates(G), order(G);
+        for (int g = 0; g < G; ++g) rates[g] = mixed[g % 8];
+        std::rotate(rates.begin(), rates.begin() + e % G, rates.end());
+        if (e == 1) std::fill(rates.begin(), rates.end(), 4);
+        if (e == 2) rates[0] = rates[1] = 3;
+        std::iota(order.begin(), order.end(), 0);
+        std::stable_sort(order.begin(), order.end(), [&](int i, int j) { return rates[i] < rates[j]; });
+        perm.insert(perm.end(), order.begin(), order.end());
+        sums.push_back(0);
+        for (int g : order) sums.push_back(sums.back() + rates[g]);
+        const int stride = sums.back() * 16;
+        words.resize(expert_offsets.back() + T * P * stride);
+        for (int p = 0; p < P; ++p) for (int s = 0; s < G; ++s) {
+            int g = order[s], r = rates[g];
+            for (int c = 0; c < 16; ++c) {
+                unsigned state = 1 + gen() % (size - 1);
+                for (int pair = 0; pair < T * 32; ++pair) {
+                    int t = pair / 32, local = pair % 32;
+                    int slot = ((e*T + t)*P + p)*G + s;
+                    if (!local) seeds[slot*16+c] = state;
+                    unsigned code = gen() % (1u << r);
+                    for (int bit = 0; bit < r; ++bit) {
+                        int i = local * r + bit;
+                        int64_t base = expert_offsets.back() + (t*P + p)*stride + 16*sums[e*(G+1)+s];
+                        words[base + (c/4 * r + i/32)*4 + c%4] |= ((code >> (r-1-bit)) & 1u) << (31-i%32);
+                    }
+                    state = ((state << r) | code) & (size - 1);
+                    auto val = tables[((global_table ? 0 : e)*NT + (NT == 1 ? 0 : p))*size + state];
+                    for (int parity : {0, 1}) {
+                        int n = 2 * pair + parity;
+                        if (n >= N) continue;
+                        int shift = parity ? 0 : 4;
+                        decoded[((e*P+p)*N+n)*K+g*16+c] = (val >> shift) & 15;
+                        ws[((e*P+p)*N+n)*G+g] = lut[(e*P+p)*16 + ((scale_plane[slot*32+local] >> shift) & 15)];
+                    }
+                }
+            }
+        }
+        expert_offsets.push_back(words.size());
+    }
+    Buffer<int32_t> w(words), kp(perm), rs(sums);
+    Buffer<int64_t> eo(expert_offsets);
+    Buffer<int16_t> sd(seeds);
+    Buffer<uint8_t> tab(tables), bytes(std::vector<uint8_t>(decoded.size(), 0xad));
+    Params a{};
+    a.words = w.ptr; a.expert_offsets = eo.ptr; a.kperm = kp.ptr; a.rate_offsets = rs.ptr;
+    a.seeds = sd.ptr; a.tables = tab.ptr; a.dump = bytes.ptr;
+    a.experts = E; a.table_experts = table_experts; a.rows = N; a.groups = G; a.window = L;
+    a.routes = routes; a.top_k = top; a.a_row_mode = a_mode; a.limit = limit;
+    if (dump_only) {
+        check(launch(a, P, NT, true, nullptr, shape));
+        equal("DUMP", bytes.read(), decoded);
+        return;
+    }
+
+    std::vector<int> ids(routes), sorted(routes), offsets(E + 1, 0), prefix(E + 1, 0);
+    std::vector<float> weights(routes);
+    for (int i = 0; i < routes; ++i) {
+        // Repeated expert IDs within a token are independent flat routes. Expert 1 is empty.
+        ids[i] = E == 1 ? 0 : ((i / top + (i % top == 2)) % 3 == 0 ? 0 : 2 + (i / top % 2));
+        ++offsets[ids[i] + 1];
+    }
+    std::iota(sorted.begin(), sorted.end(), 0);
+    std::stable_sort(sorted.begin(), sorted.end(), [&](int i, int j) { return ids[i] < ids[j]; });
+    for (int e = 0; e < E; ++e) {
+        int width = 16 * shape.mt;
+        prefix[e + 1] = prefix[e] + (offsets[e + 1] + width - 1) / width;
+        offsets[e + 1] += offsets[e];
+    }
+    const int xrows = a_mode == 0 ? M : routes;
+    std::vector<uint8_t> x(xrows * K/2), as(xrows * G);
+    for (auto& v : x) v = uint8_t(gen()) & (positive_splits ? 0x77 : 0xff);
+    for (auto& v : as) v = 0x30 + gen() % 16;
+    for (auto& v : weights) v = (1 + gen() % 9) * .0931f;
+    // Canaries surround the output. In particular M=0 must leave both intact.
+    std::vector<uint16_t> expected(routes * N + 2, 0xdead);
+    Buffer<uint16_t> out(expected);
+    Buffer<float> globals(scales), rw(weights);
+    Buffer<uint8_t> ax(x), axs(as), pl(scale_plane), sl(lut);
+    Buffer<int> off(offsets), sort(sorted), pre(prefix);
+    a.weight_global = globals.ptr; a.scale_plane = pl.ptr; a.scale_lut = sl.ptr; a.input_global = 1.75f; a.a_scale = axs.ptr; a.route_weight = E > 1 && P == 1 ? rw.ptr : nullptr;
+    a.x = ax.ptr; a.out = out.ptr + 1;
+    if (E > 1) { a.offsets = off.ptr; a.sorted = sort.ptr; a.prefix = pre.ptr; }
+    Buffer<float> partials(std::vector<float>(shape.splits == 1 ? 0 : shape.splits * P * routes * N, NAN));
+    a.partials = partials.ptr;
+    check(launch(a, P, NT, false, nullptr, shape));
+    auto actual = out.read();
+    if (shape.splits > 1) {
+        for (int slices : {2, 1}) {
+            check(hipMemcpy(out.ptr, expected.data(), expected.size() * sizeof(uint16_t), hipMemcpyHostToDevice));
+            shape.splits = slices;
+            check(launch(a, P, NT, false, nullptr, shape));
+            equal("Split-K parity", out.read(), actual);
+        }
+    }
+    std::vector<float> exps;
+    if (P == 2) {
+        Buffer<float> device_exp(std::vector<float>(65536, 0));
+        hipLaunchKernelGGL(reference_exp, dim3(256), dim3(256), 0, nullptr, device_exp.ptr, a.limit);
+        check(hipGetLastError());
+        exps = device_exp.read();
+    }
+    std::vector<float> signed_reference;
+    if (rdna3 && routes && !positive_splits) {
+        std::vector<uint16_t> ha(xrows*K), hw(E*P*N*K);
+        std::vector<int> er(routes), ar(routes);
+        for (int pos = 0; pos < routes; ++pos) {
+            int f = sorted[pos];
+            er[pos] = ids[f];
+            ar[pos] = a_mode == 0 ? f/top : a_mode == 1 ? pos : f;
+        }
+        for (size_t i = 0; i < ha.size(); ++i) {
+            _Float16 v = fp4(x[i/2] >> (4*(i%2))) * fp8(as[i/16]);
+            ha[i] = __builtin_bit_cast(uint16_t, v);
+        }
+        for (size_t i = 0; i < hw.size(); ++i) {
+            _Float16 v = fp4(decoded[i]) * fp8(ws[i/16]);
+            hw[i] = __builtin_bit_cast(uint16_t, v);
+        }
+        Buffer<uint16_t> ra(ha), rb(hw);
+        Buffer<int> re(er), rr(ar);
+        Buffer<float> ref(std::vector<float>(routes*P*N, NAN));
+        hipLaunchKernelGGL(reference_dots, dim3((N+15)/16, routes, P), dim3(32), 0, nullptr,
+                           ra.ptr, rb.ptr, re.ptr, rr.ptr, kp.ptr, ref.ptr, N, G, P, shape.splits);
+        check(hipGetLastError());
+        signed_reference = ref.read();
+    }
+    for (int pos = 0; pos < routes; ++pos) {
+        int flat = sorted[pos], e = ids[flat], m = a_mode == 0 ? flat / top : (a_mode == 1 ? pos : flat);
+        for (int n = 0; n < N; ++n) {
+            float v[2] = {};
+            for (int p = 0; p < P; ++p) {
+                float positive = 0, negative = 0;
+                for (int k = 0; k < K; ++k) {
+                    auto av = fp4(x[(m*K+k)/2] >> (4*(k%2))) * fp8(as[m*G+k/16]);
+                    auto wv = fp4(decoded[((e*P+p)*N+n)*K+k]) * fp8(ws[((e*P+p)*N+n)*G+k/16]);
+                    float product = av * wv;
+                    positive += std::max(product, 0.f);
+                    negative += std::max(-product, 0.f);
+                    v[p] += product;
+                }
+                if (!signed_reference.empty()) {
+                    float reference = signed_reference[(pos*P+p)*N+n];
+                    // Each of G instructions aligns 16 products and its accumulator,
+                    // then rounds its output. One FP32 ulp at the absolute-sum
+                    // exponent bounds each loss. Same-sign fixture sums are exact.
+                    float norm = positive + negative;
+                    float bound = positive && negative ? (K+2*G)*std::ldexp(1.f, std::ilogb(norm)-23) : 0.f;
+                    if (!(std::abs(reference-v[p]) <= bound)) {
+                        std::fprintf(stderr, "reference dot %g, scalar %g, bound %g\n", reference, v[p], bound);
+                        std::exit(1);
+                    }
+                    v[p] = reference;
+                }
+                v[p] *= scales[e*P+p] / a.input_global;
+            }
+            if (P == 2) {
+                float gate = std::min(f32(bf16(v[0])), a.limit);
+                float up = std::clamp(f32(bf16(v[1])), -a.limit, a.limit);
+                v[0] = (gate / (1.f + exps[bf16(v[0])])) * up;
+            } else if (E > 1) v[0] *= weights[pos];
+            expected[1 + (P == 2 ? pos : flat) * N + n] = bf16(v[0]);
+        }
+    }
+    equal("WMMA output and canaries", actual, expected);
+}
+
+static void sums() {
+    const std::vector<uint16_t> routed{bf16(1.f), bf16(16777216.f), bf16(1.f/256), bf16(1.f), 0, bf16(-16777216.f)};
+    Buffer<uint16_t> r(routed), s({bf16(-1.f), bf16(2.f)}), o({0xdead, 0xdead});
+    check(sum_routes(r.ptr, nullptr, o.ptr, 1, 3, 2, nullptr));
+    equal("token_sum", o.read(), {bf16(1.f), bf16(0.f)});
+    check(sum_routes(r.ptr, s.ptr, o.ptr, 1, 3, 2, nullptr));
+    equal("token_sum_shared", o.read(), {bf16(0.f), bf16(2.f)});
+}
+
+int main() {
+    hipDeviceProp_t prop{};
+    check(hipGetDeviceProperties(&prop, 0));
+    std::printf("device=%s wave=%d\n", prop.gcnArchName, prop.warpSize);
+    auto arch = std::string(prop.gcnArchName).substr(0, 7);
+    rdna3 = arch == "gfx1151";
+    if ((!rdna3 && arch != "gfx1201") || prop.warpSize != 32) return 1;
+    for (int L : {10, 12, 14}) for (int M : {64, 128}) {
+        LaunchShape s;
+        check(device_shape(0, L, 1, 4096, M, 1, 1, 256, 0, false, s));
+        std::printf("dense N=K=4096 L=%d M=%d BM=%d SK=%d blocks=%u\n", L, M, 16*s.mt, s.splits, s.blocks);
+    }
+    for (int L : {10, 11, 12, 13, 14}) for (int P : {1, 2})
+        for (int tables = 1; tables <= P; ++tables) exercise(L, 4, P, tables, 0, 0, true);
+    for (int M : {0, 1, 5, 16, 17, 33}) {
+        exercise(12, 1, 1, 1, M, 0);
+        exercise(14, 4, 1, 1, M, 1);
+        exercise(12, 4, 1, 1, M, 2);
+        exercise(14, 4, 2, 2, M, 0);
+        exercise(12, 4, 2, 1, M, 0, false, true);
+    }
+    exercise(12, 4, 1, 1, 1025, 1);
+    exercise(14, 4, 2, 1, 1025, 0, false, false, INFINITY);
+    for (int m : {1, 2, 4, 8, 16, 32, 64, 128})
+        for (int p : {1, 2}) exercise(14, 1, p, 1, m, 0, false, true, INFINITY, 35);
+    sums();
+    std::printf("PASS %zu E2M1 nibbles and BF16 outputs\n", comparisons);
+}
+
+#endif
