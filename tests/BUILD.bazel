@@ -10552,6 +10552,7 @@ ts_py_library(
         "//src/tessera:kernel_a4.py",
         "//src/tessera:kernel_a4_wire.py",
         "//src/tessera:kernel_bits.py",
+        "//src/tessera:kernel_buffers.py",
         "//src/tessera:kernel_roster.py",
         "//src/tessera:kernel_window.py",
         "//src/tessera:kernel_window_gemv.py",
@@ -13514,6 +13515,7 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
+        "//src/tessera:errors",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/mla_prefill",
     ],
