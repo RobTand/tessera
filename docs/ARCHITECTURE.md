@@ -6720,6 +6720,12 @@ use the same served recipe. Pure pair widths 1 through 8 correspond to
 q128 through q1024. The research recipe and explicit TCQ encoding stay
 available, but the production route has no TCQ compatibility path.
 
+Contract v71 requires each WINDOW reader to publish `allowable_rungs` (#1805).
+The E2M1x2 rule admits q128 through q1024 in steps of one on its span-1 LUT16 L14 wire.
+A pair encodes two weights, so the column rates bracket q256 / 128.
+The four IMG-G cells cover only R896, where the run table is `[7]`. Their grade is `route_only`.
+[E2M1 decode sweep](measurements/2026-12-02-e2m1-window-run-tables.md)
+
 The required library is `tessera_routed_fused_e2m1`, built from
 `serving/csrc/routed_fused_window.cu` for sm_121a. It uses the block-scaled
 FP4 instruction `mma.sync.kind::mxf4nvf4.block_scale.scale_vec::4X`
