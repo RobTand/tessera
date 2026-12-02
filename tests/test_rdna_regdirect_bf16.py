@@ -189,6 +189,10 @@ def test_loader_and_input_boundary(rd, monkeypatch):
     assert arch == "gfx1151" and sources[:2] == ("rdna_regdirect_bf16.cu", "rdna_regdirect_bf16.cuh")
     assert "-ffp-contract=off" in flags
     monkeypatch.setattr(rd, "_extension", lambda *_: pytest.fail("loaded before validation"))
+    with pytest.raises(GrammarError, match="routing_weights"):
+        rd.route(torch.zeros(1, 1, dtype=torch.int32), torch.ones(1, 1, dtype=torch.bfloat16), 1)
+    with pytest.raises(GrammarError, match="kperm"):
+        rd.dense(x, replace(wt, wire=replace(wt.wire, kperm=wt.wire.kperm.long())))
     for limit in (-inf, 0, -1., float("nan")):
         with pytest.raises(GrammarError, match="limit"):
             rd.dense_gate_up(x, pair, limit=limit)
@@ -199,6 +203,22 @@ def test_loader_and_input_boundary(rd, monkeypatch):
         rd.dense(x, replace(wt, scales=wt.scales[..., :1]))
     with pytest.raises(GrammarError):
         rd.token_sum_shared(x, x.float(), 1)
+
+
+def test_routing_peak_and_capture(rd):
+    torch = pytest.importorskip("torch")
+    ids = torch.full((64, 1), 2, dtype=torch.int32)
+    weights = torch.ones_like(ids, dtype=torch.float32)
+    with torch.inference_mode():
+        eager = rd._route_index(ids, weights, 8, capture=False)
+        assert eager.superblocks(64).tolist() == [0, 0, 0, 1, 1, 1, 1, 1, 1]
+        assert eager.superblocks(32)[-1].item() == 2
+        captured = rd._route_index(ids, weights, 8, capture=True)
+        assert set(captured.prefixes) == {16}
+        ids[0] = -1
+        for n in (4, 64):
+            with pytest.raises(GrammarError, match="expert_ids must lie within the expert stack"):
+                rd._route_index(ids[:n], weights[:n], 8, capture=False)
 
 
 def live():
@@ -288,7 +308,8 @@ def test_live_routes(rd):
     xs = (torch.arange(m*32).reshape(m, 32) % 5 - 2).bfloat16()
     ids = (torch.arange(m*top).reshape(m, top) % 3 != 0).long() * 2
     weights = torch.linspace(.125, 1., m*top).reshape(m, top)
-    slots = rd.route(ids.cuda(), weights.cuda(), len(experts))
+    ids_buf, rw_buf = ids.cuda(), weights.cuda()
+    slots = rd.route(ids_buf, rw_buf, len(experts))
     order = ids.flatten().argsort(stable=True)
     def products(absolute):
         return torch.stack([torch.stack([(w.float().abs() @ xs[f//top].float().abs() if absolute
@@ -307,6 +328,28 @@ def test_live_routes(rd):
     check_bounds(torch, unweighted, *projection_bounds(torch, arch, dots[:1], mass[:1], groups, scales[:1]))
     rw = weights.reshape(-1, 1)
     check_bounds(torch, vals, *projection_bounds(torch, arch, dots[:1], mass[:1], groups, scales[:1], weights=rw))
+    # Capture rejects a synchronous device-to-host transfer. Prepare all inputs before capture.
+    acts = xs.cuda()
+    flat_acts = acts.repeat_interleave(top, dim=0)
+    with torch.inference_mode(), torch.cuda.device(acts.device):
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = rd.route(ids_buf, rw_buf, len(experts))
+            sorted_y = rd.routed_gate_up(acts, gates, captured, limit=2.)
+            flat_y = rd.routed_down(flat_acts, down, captured, sorted_input=False)
+            summed = rd.token_sum(flat_y, top)
+        graph.replay()
+        assert torch.equal(sorted_y, y)
+        assert torch.equal(flat_y, vals)
+        assert torch.equal(summed, rd.token_sum(vals, top))
+        ids_buf.copy_(torch.arange(m * top, device=acts.device).view(m, top) % len(experts))
+        graph.replay()
+        balanced = rd.route(ids_buf, rw_buf, len(experts))
+        assert torch.equal(sorted_y, rd.routed_gate_up(acts, gates, balanced, limit=2.))
+        expected = rd.routed_down(flat_acts, down, balanced, sorted_input=False)
+        assert not torch.equal(expected, vals)
+        assert torch.equal(flat_y, expected)
+        assert torch.equal(summed, rd.token_sum(expected, top))
     total = vals.cpu().reshape(m, top, n).float().sum(1).bfloat16()
     assert torch.equal(rd.token_sum(vals, top).cpu(), total)
     assert torch.equal(rd.token_sum_shared(vals, total.cuda(), top).cpu(), total + total)

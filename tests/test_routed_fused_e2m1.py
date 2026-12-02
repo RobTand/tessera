@@ -298,19 +298,62 @@ def test_every_routed_launch_receives_the_bm_route_superblock_prefix(monkeypatch
 
     monkeypatch.setattr(fe, "_ext", lambda: Recorder())
     monkeypatch.setattr(fe, "_sm_count", lambda index: 1)
-    bundle = SimpleNamespace(device=torch.device("cuda", 0), experts=E, rows=I, codes_all=None,
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    bundle = SimpleNamespace(device=torch.device("cpu"), experts=E, rows=I, codes_all=None,
                              init_all=None, has_init=None, scale_plane_all=None, scale_lut_all=None)
     fields = {f.name: None for f in dataclasses.fields(fe.FusedRoutedE2M1MoE) if f.init}
     fields.update(gate=bundle, up=bundle, down=bundle, tile_words_gate_up=1, tile_words_down=1,
-                  slot_words_gate_up=1, slot_words_down=1, counters=torch.zeros(2, dtype=torch.int32))
+                  slot_words_gate_up=1, slot_words_down=1)
     moe = fe.FusedRoutedE2M1MoE(**fields)
     ids = torch.tensor([[0, 3], [3, 1], [3, 3]], dtype=torch.int32)
     routing = rf._routing_tables(ids, torch.full(ids.shape, 0.5), E, torch.device("cpu"), (fe.BM,))
     out = torch.empty(0)
     moe._launch(mode, out, out, routing, a_row_mode=0, mul_weight=False, limit=float("inf"),
-                out=out, counter=0)
+                out=out)
     prefix = routing.superblocks(fe.BM)
     assert len(seen) == 1 and sum(arg is prefix for arg in seen[0]) == 1
+
+
+def test_routed_owner_retires_counters_and_allocates_private_launch_counter(monkeypatch):
+    """FusedRoutedE2M1MoE holds no persistent counter table; each launch allocates its own."""
+    import dataclasses
+    import inspect
+    from types import SimpleNamespace
+
+    assert "counters" not in {f.name for f in dataclasses.fields(fe.FusedRoutedE2M1MoE)}
+    assert "counter" not in inspect.signature(fe.FusedRoutedE2M1MoE._launch).parameters
+    seen = []
+
+    class Recorder:
+        def routed_fused_forward_fp4(self, *args):
+            seen.append(args)
+
+    monkeypatch.setattr(fe, "_ext", lambda: Recorder())
+    monkeypatch.setattr(fe, "_sm_count", lambda index: 1)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    bundle = SimpleNamespace(device=torch.device("cpu"), experts=E, rows=I, codes_all=None,
+                             init_all=None, has_init=None, scale_plane_all=None, scale_lut_all=None)
+    fields = {f.name: None for f in dataclasses.fields(fe.FusedRoutedE2M1MoE) if f.init}
+    fields.update(gate=bundle, up=bundle, down=bundle, tile_words_gate_up=1, tile_words_down=1,
+                  slot_words_gate_up=1, slot_words_down=1,
+                  gs13=torch.tensor(2.0), gs2=torch.tensor(4.0))
+    moe = fe.FusedRoutedE2M1MoE(**fields)
+    assert not hasattr(moe, "counters")
+    tables = dict(moe.named_tables())
+    assert "routed_fused.counters" not in tables
+    assert tables["routed_fused.gs13"] is moe.gs13
+    assert tables["routed_fused.gs2"] is moe.gs2
+    ids = torch.tensor([[0, 3], [3, 1]], dtype=torch.int32)
+    routing = rf._routing_tables(ids, torch.full(ids.shape, 0.5), E, torch.device("cpu"), (fe.BM,))
+    out = torch.empty(0)
+    for _ in range(2):
+        moe._launch(0, out, out, routing, a_row_mode=0, mul_weight=False, limit=float("inf"),
+                    out=out)
+    slots = [call[28] for call in seen]
+    assert len(slots) == 2 and slots[0].data_ptr() != slots[1].data_ptr()
+    for slot in slots:
+        assert slot.shape == (1,) and slot.dtype == torch.int32
+        assert slot.device == moe.device and int(slot.item()) == 0
 
 
 # ----------------------------------------------------------------------------- GPU fixtures
@@ -481,7 +524,8 @@ def test_captured_forwards_own_their_work_counters(monkeypatch):
             output = moe.gate_up(x, ids, weights)
         graphs.append((graph, stream, output))
     assert counters[0].data_ptr() != counters[1].data_ptr(), "captured forwards share a work counter"
-    assert dict(moe.named_tables())["routed_fused.counters"] is moe.counters
+    assert "routed_fused.counters" not in dict(moe.named_tables())
+    assert not hasattr(moe, "counters")
     for _ in range(2):
         for graph, stream, output in graphs:
             with torch.cuda.stream(stream):
@@ -591,7 +635,7 @@ def _mode0(moe, x, ids, rw, limit=float("inf")):
     routing = moe._routing(ids, rw)
     xq, sfa = moe._quantized(x, moe.gs13)
     act = torch.empty((routing.routes, I), dtype=torch.bfloat16, device="cuda")
-    moe._launch(0, xq, sfa, routing, a_row_mode=0, mul_weight=False, limit=limit, out=act, counter=0)
+    moe._launch(0, xq, sfa, routing, a_row_mode=0, mul_weight=False, limit=limit, out=act)
     return act, routing
 
 

@@ -120,6 +120,19 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "csrc/check_rdna_regdirect_a4",
+    srcs = [
+        "csrc/check_rdna_regdirect_a4.py",
+    ],
+    data = [
+        "//src/tessera:serving/csrc/rdna_regdirect_a4.cu",
+        "//src/tessera:serving/csrc/rdna_regdirect_a4.cuh",
+        "//src/tessera:serving/csrc/rdna_wmma.cuh",
+        "csrc/test_rdna_regdirect_a4.hip",
+    ],
+)
+
+ts_py_library(
     name = "csrc/check_rdna_regdirect_bf16",
     srcs = [
         "csrc/check_rdna_regdirect_bf16.py",
@@ -1410,11 +1423,12 @@ ts_py_library(
         "//:.bazelignore",
         "//:.bazelrc",
         "//:.bazelversion",
+        "//:.github/workflows/ci.yml",
+        "//:.github/workflows/gate.yml",
         "//:.mergify.yml",
         "//:MODULE.bazel",
         "//:MODULE.bazel.lock",
         "//:docs/ARCHITECTURE.md",
-        "//:files/.github/workflows",
         "//tools/bazel:build_files.py",
         "//tools/bazel:gate_fallback.py",
         "//tools/bazel:generate.sh",
@@ -2272,6 +2286,7 @@ ts_py_library(
         "test_rate_menu.py",
         "test_rdna_quant_contract.py",
         "test_rdna_regdirect.py",
+        "test_rdna_regdirect_a4.py",
         "test_rdna_regdirect_bf16.py",
         "test_rdna_regdirect_two_term.py",
         "test_rdna_window.py",
@@ -6434,8 +6449,10 @@ ts_py_library(
         "//src/tessera:export_serving",
         "//src/tessera:kernel_window_gemv",
         "//src/tessera:native_window_moe_cycle",
+        "//src/tessera:routed_fused_e2m1",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/contract_cycle",
+        "//src/tessera:serving/nvfp4_moe_route",
         "//src/tessera:serving_parts",
         "//src/tessera:window_gemm_grouped",
         "//src/tessera:window_geometry",
@@ -7762,7 +7779,8 @@ ts_py_library(
     ],
     data = [
         "//:.bazelrc",
-        "//:files/.github/workflows",
+        "//:.github/workflows/ci.yml",
+        "//:.github/workflows/gate.yml",
         "//tools:ci/gate_budget.json",
     ],
     deps = [
@@ -9876,8 +9894,10 @@ ts_py_library(
         "//src/tessera:projection.py",
         "//src/tessera:provenance.py",
         "//src/tessera:rdna_fragment_wire.py",
+        "//src/tessera:rdna_fragment_wire_a4.py",
         "//src/tessera:rdna_quant.py",
         "//src/tessera:rdna_regdirect.py",
+        "//src/tessera:rdna_regdirect_a4.py",
         "//src/tessera:rdna_regdirect_bf16.py",
         "//src/tessera:rdna_window.py",
         "//src/tessera:regdirect_op.py",
@@ -10348,6 +10368,7 @@ ts_py_library(
         "test_rate_menu.py",
         "test_rdna_quant_contract.py",
         "test_rdna_regdirect.py",
+        "test_rdna_regdirect_a4.py",
         "test_rdna_regdirect_bf16.py",
         "test_rdna_regdirect_two_term.py",
         "test_rdna_window.py",
@@ -16707,6 +16728,54 @@ ts_py_test(
 )
 
 ts_py_test(
+    name = "test_rdna_regdirect_a4",
+    path = "tests/test_rdna_regdirect_a4.py",
+    library = ":test_rdna_regdirect_a4_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_rdna_regdirect_a4.bytes",
+    path = "tests/test_rdna_regdirect_a4.py",
+    library = ":test_rdna_regdirect_a4_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_rdna_regdirect_a4_lib",
+    srcs = [
+        "test_rdna_regdirect_a4.py",
+    ],
+    data = [
+        "//src/tessera:serving/csrc/rdna_regdirect_a4.cu",
+        "//src/tessera:serving/csrc/rdna_regdirect_a4.cuh",
+        "//src/tessera:serving/csrc/rdna_wmma.cuh",
+        "csrc/test_rdna_regdirect_a4.hip",
+    ],
+    deps = [
+        "//src/tessera:__init___cycle",
+        "//src/tessera:cached_unit_cycle",
+        "//src/tessera:compact_prep",
+        "//src/tessera:decode",
+        "//src/tessera:errors",
+        "//src/tessera:kernel_window_gemv",
+        "//src/tessera:lane_planes",
+        "//src/tessera:rdna_quant",
+        "//src/tessera:rdna_regdirect_a4",
+        ":window_lut_reference",
+        ":window_pack_reference",
+    ],
+)
+
+ts_py_test(
     name = "test_rdna_regdirect_bf16",
     path = "tests/test_rdna_regdirect_bf16.py",
     library = ":test_rdna_regdirect_bf16_lib",
@@ -16820,6 +16889,8 @@ ts_py_test(
         "//src/tessera:serving/csrc/rdna_quant.cuh",
         "//src/tessera:serving/csrc/rdna_regdirect.cu",
         "//src/tessera:serving/csrc/rdna_regdirect.cuh",
+        "//src/tessera:serving/csrc/rdna_regdirect_a4.cu",
+        "//src/tessera:serving/csrc/rdna_regdirect_a4.cuh",
         "//src/tessera:serving/csrc/rdna_regdirect_bf16.cu",
         "//src/tessera:serving/csrc/rdna_regdirect_bf16.cuh",
         "//src/tessera:serving/csrc/rdna_wmma.cuh",
@@ -16848,6 +16919,8 @@ ts_py_test(
         "//src/tessera:serving/csrc/rdna_quant.cuh",
         "//src/tessera:serving/csrc/rdna_regdirect.cu",
         "//src/tessera:serving/csrc/rdna_regdirect.cuh",
+        "//src/tessera:serving/csrc/rdna_regdirect_a4.cu",
+        "//src/tessera:serving/csrc/rdna_regdirect_a4.cuh",
         "//src/tessera:serving/csrc/rdna_regdirect_bf16.cu",
         "//src/tessera:serving/csrc/rdna_regdirect_bf16.cuh",
         "//src/tessera:serving/csrc/rdna_wmma.cuh",
@@ -25584,6 +25657,9 @@ ts_py_library(
     deps = [
         "//experiments:t4_code/t4_fused_qualify_cycle",
         "//experiments:t8r_speed/declared_inputs",
+        "//src/tessera:__init___cycle",
+        "//src/tessera:native_window_moe_cycle",
+        "//src/tessera:routed_fused_e2m1",
     ],
 )
 

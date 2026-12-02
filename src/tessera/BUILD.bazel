@@ -763,6 +763,19 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "rdna_fragment_wire_a4",
+    srcs = [
+        "rdna_fragment_wire_a4.py",
+    ],
+    deps = [
+        ":__init___cycle",
+        ":errors",
+        ":kernel_window_gemv",
+        ":rdna_fragment_wire",
+    ],
+)
+
+ts_py_library(
     name = "rdna_quant",
     srcs = [
         "rdna_quant.py",
@@ -798,6 +811,25 @@ ts_py_library(
         ":native_window_moe_cycle",
         ":rdna_fragment_wire",
         ":rdna_quant",
+    ],
+)
+
+ts_py_library(
+    name = "rdna_regdirect_a4",
+    srcs = [
+        "rdna_regdirect_a4.py",
+    ],
+    data = [
+        "serving/csrc/rdna_regdirect_a4.cu",
+        "serving/csrc/rdna_regdirect_a4.cuh",
+        "serving/csrc/rdna_wmma.cuh",
+    ],
+    deps = [
+        ":__init___cycle",
+        ":errors",
+        ":rdna_fragment_wire_a4",
+        ":rdna_quant",
+        ":rdna_regdirect",
     ],
 )
 

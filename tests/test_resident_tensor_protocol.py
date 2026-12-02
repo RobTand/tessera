@@ -174,7 +174,7 @@ def test_native_dense_role_declares_actual_tensor_fields_without_copying():
     assert all(named[name] is value for name, value in tensors.items())
 
 
-def test_routed_native_owner_includes_bundles_tables_static_scales_and_counters():
+def test_routed_native_owner_includes_bundles_tables_and_static_scales():
     from tessera.serving import nvfp4_moe_route, residency
     from tessera import routed_fused_e2m1 as native
     from test_serving_nvfp4_moe_route import _stack
@@ -202,8 +202,9 @@ def test_routed_native_owner_includes_bundles_tables_static_scales_and_counters(
         suffix = "down" if part == "down" else "gate_up"
         values[f"tile_words_{suffix}"] = tile_words
         values[f"slot_words_{suffix}"] = slot_words
-    owner = FusedRoutedE2M1MoE(**values, gs13=torch.tensor(2.0), gs2=torch.tensor(2.0),
-                              counters=torch.zeros(2, dtype=torch.int32))
+    owner = FusedRoutedE2M1MoE(**values, gs13=torch.tensor(2.0), gs2=torch.tensor(2.0))
+    assert not hasattr(owner, "counters")
+    assert "routed_fused.counters" not in dict(owner.named_tables())
     layer = torch.nn.Module()
     layer.tessera_routed_fused = owner
     named = dict(residency.layer_resident_tensors(layer, nvfp4_moe_route.RESIDENT_ATTRIBUTES))

@@ -737,6 +737,71 @@ The serving plugin has no entry for this kernel. Flux submits the CPU tests to B
 `tests/csrc/check_rdna_regdirect.py` checks compiler resources on both targets (including all 50 default tile variants, 15 `kernel_residual` variants, and both single-width and paired Split-K reducers). Its device mode also checks the output on the selected GPU.
 `tests/csrc/check_rdna_regdirect_two_term.py` checks the optional two-term residual path and matched routed benchmark on an admitted ROCm device, enforcing strict bit-exact parity on `gfx1201`, applying the shared probe-derived one's-complement WMMA bound from `tests/csrc/test_rdna_regdirect.hip` on `gfx1151`, and reporting exact and banded comparisons separately.
 
+## Standalone RDNA register-direct W4A4
+
+The entry points in `tessera.rdna_regdirect_a4` run standalone. The serving
+plugin has no registration for them. The module prepares `TESSERA_E2M1_K2` from one
+`WindowLutUnit` or an expert-by-projection stack. Each original K=16 group
+has one rate in 1..8. Both projections of a gate/up expert use the same
+schedule. A stable sort moves complete groups. All 16 columns retain their
+original positions within the group.
+
+A 64-row tile holds 32 pairs. At rate R, each column has exactly R dwords
+of MSB-first pair codes. The resident order within a group is
+`[four-column quartet, dword, column in quartet]`. An incoming int16 state
+per column supplies history across tile boundaries. Each wave owns 16 rows.
+Adjacent lanes look up complementary K quartets for the same row pair and
+exchange the results in registers. The even weight row uses the high nibble.
+On the activation side the even K column uses the low nibble.
+`gfx1201` uses the resulting eight FP16 values directly. `gfx1151`
+exchanges the two K halves for its duplicated operand.
+
+Both operands fold E2M1 values and their group-16 UE4M3 scales in FP16.
+Each projection applies its FP32 `weight_global / input_global` ratio after
+K accumulation. Gate/up rounds both projections to BF16 before SwiGLU.
+Down applies the route weight before BF16 rounding. `token_sum_shared`
+rounds the ordered route sum to BF16 before the shared add.
+
+The K loop dispatches once per rate run and has no workgroup barrier.
+LDS holds only the physical code tables. At L=14 the LDS capacity is eight
+single-table or four two-table workgroups per 128 KiB WGP. The scale LUT
+stays in wave registers. A persistent block replaces its LDS contents only
+when the physical table changes. Dense down reuses weights for 16, 32 or
+64 activation rows. Gate/up and routed down use 16 or 32. Routed calls use
+the prefix for their tile height. Dense down uses 32 rows when the 64-row
+grid would leave capacity idle. With at least 32 K groups, dense calls can
+split K into two, four or eight slices. HIP reports the register and wave limit of the
+selected kernel with zero dynamic LDS. Each launch supplies exactly `Pt * 2**L`
+bytes of dynamic LDS for the tables. The block budget uses the smaller of
+the HIP limit and the number of blocks whose tables fit in one WGP's LDS.
+The launcher caches this count per device and kernel.
+A dense grid shorter than two resident waves launches one block per tile and slice.
+Batch size, L, Pt, WGP count and kernel occupancy determine the slice count.
+The reduction sums FP32 partials in slice order before the epilogue. Changes
+in batch size, routing or device can change that order. The same input can
+therefore round to different BF16 outputs on `gfx1151` and `gfx1201`.
+
+For E experts, P projections, G groups, T = ceil(rows/64), and physical table
+axes Et and Pt, `resident_bytes` charges
+`64*T*P*(sum(R[e,g])+E*G) + 4*E*(2*G+1) + 8*(E+1) + Et*Pt*2**L + 20*E*P`.
+The first term covers words, seeds and packed scale indices. The last term
+covers each projection's 16 scale bytes and FP32 global. Pricing and packing
+default to one table per expert and projection. To share identical tables, pass
+the Et and Pt from `physical_table_counts(source_tables)` as `table_experts`
+and `tables_per_expert` to both calls. The packer checks each shared axis.
+A supplied table bank sets the physical axes at pack time. Use its axes for
+pricing and Et=0 for subsequent stacks that reuse it. `A4Fragment.to()` moves
+each plane independently. To share a bank across stacks on another device,
+pass `device=` and `tables=` to the packer with the bank already on that device.
+`prepared_bytes(*stacks)` counts physical backing allocations across stacks.
+`dump` returns E2M1 nibbles in original column order. The coordinator schedules
+live runs on both devices with `tests/csrc/check_rdna_regdirect_a4.py`. It audits
+the ISA and runs `tests/csrc/test_rdna_regdirect_a4.hip`. RDNA3.5 WMMA can leave a signed
+residual when products cancel. Its standalone test checks signed dots against
+a separate WMMA kernel that reads materialized FP16 operands. Both targets
+compare decoded nibbles and nonnegative test outputs exactly. Split-K parity
+uses nonnegative inputs on `gfx1151` and includes signed inputs on `gfx1201`.
+
 ## Standalone RDNA register-direct W4A16
 
 `tessera.rdna_regdirect_bf16` accepts value-family `WindowGemvUnit` weights for `TESSERA_BF16_K1`.
@@ -763,18 +828,34 @@ Same-sign controls and dumped table words require exact results on both targets.
 The coordinator schedules live checks on both targets with `tests/csrc/check_rdna_regdirect_bf16.py`.
 Its `--compile-only` mode checks the ISA and register spills.
 The kernel decodes each weight fragment into registers and reuses it across the activation tiles.
+At rate four, three DPP shifts collect earlier row codes for eight columns.
+Byte permutes select each column's codes. The decoder combines these with the incoming wave seed to form the table index.
+The compute loop loads the next rate-four group before it consumes the current group.
+The 64-row tile prefetches its first activation fragment and loads the other three at use.
+Only the 16-row compute tile on `gfx1201` uses non-temporal rate-four word loads.
 The K loop has no workgroup barrier or LDS weight panel.
 LDS holds only the physical tables. At L=14, one table needs 32,768 bytes and two need 65,536 bytes.
 At L=12, one table needs 8,192 bytes.
 These allocations fit 4, 2 and 16 workgroups respectively in 128 KiB per WGP, or half those counts per 64 KiB CU.
-The launch uses this LDS capacity and the device's WGP count. Actual occupancy also depends on other resources.
+Each thread caches the device's WGP count and the zero-LDS HIP occupancy for each kernel.
+The smaller of that occupancy and the table limit determines the resident blocks per WGP.
+Each block owns one M tile and loads its expert's table once for its assigned output columns.
 
-Dense down uses 16, 32 or 64 activation rows per tile. Gate/up and routed calls use 16 or 32.
-Short dense batches with M ≤ 32, at least 32 K groups and fewer tiles than resident blocks use two or four K slices.
-The reduction adds FP32 partials in slice order before row scale, projection rounding, SwiGLU and output rounding.
-Routed calls use one slice. The dense slice count depends on batch size, window width L,
-physical tables per workgroup and reported WGP count. The same shape can sum FP32 partials
-in different orders on different devices.
+Down uses 16, 32 or 64 activation rows per tile. Gate/up uses 16 or 32. The kernel skips empty 16-row activation tiles.
+For M up to 32, dense launches can split K into four slices. For M up to eight, they can use 16 slices.
+Splitting starts at 32 K groups. The four-slice case sets the floor of eight groups per slice.
+The higher short-batch limit distributes weight reads across WGPs.
+Eager routing validates all IDs and reads the largest expert count once per routing table.
+Stream capture uses the average count and checks the IDs on the device.
+These policies can select different tile widths and slice counts, changing the FP32 summation order.
+Gate/up and down reuse these prefixes. The routed target is the smaller of resident workgroups and four blocks per WGP.
+Each block has four Wave32 waves. Four blocks give four waves per SIMD on the four-SIMD WGP.
+When all routes fit one M tile, the host plans for one live expert.
+The device prefix can reduce the slice count to match the live expert count.
+Blocks from surplus Y groups then share the output columns of each active slice. The launch grid can use all resident workgroups. The routed target sets only the slice count.
+A single slice writes output directly. With multiple slices, the reducer adds FP32 partials in slice order before applying the epilogue.
+It processes four columns together when row length and output alignment permit.
+The same shape can sum FP32 partials in different orders on different devices.
 The parity tests use exactly representable dot products.
 Gate/up writes sorted BF16 routes. Down writes BF16 outputs in flat slot order and applies route weights when requested.
 The shared-expert sum adds its BF16 input after the routed sum rounds to BF16.
@@ -6470,7 +6551,7 @@ The required library is `tessera_routed_fused_e2m1`, built from
 FP4 instruction `mma.sync.kind::mxf4nvf4.block_scale.scale_vec::4X`
 with E2M1 operands, UE4M3 group scales, and FP32 accumulation.
 Preparation copies the activation global and checks that each FP32 weight global / activation global ratio is finite and positive.
-Each routed E2M1 launch creates its own zero counter on the caller's stream. The adapter retains its priced two-element counter table.
+Each routed E2M1 launch creates its own zero counter on the caller's stream; the adapter retains no persistent counter table.
 The BF16, E4M3 and E2M1 SwiGLU clamps preserve NaN in either projection.
 The decoder reads the packed WINDOW words directly; no whole-weight stock
 tile or generic FP8/BF16 substitute exists on this route.
@@ -7795,8 +7876,8 @@ placement and its fixed-order output sum.
 
 The dense and routed owners declare every retained tensor by reference.
 Resident prices include code tables, packed words, scale planes, incoming
-state, run metadata, descriptors, and epilogue ratios. The routed E2M1 price
-includes its retained two-element counter table. Each launch allocates its own work counter.
+state, run metadata, descriptors, epilogue ratios, and static input scales.
+The routed E2M1 owner retains no persistent counter table; each launch allocates its own work counter.
 They do not charge a materialized whole weight or obsolete TCQ tables.
 Historical A4ExpertAxis destination and shared-LUT receipts remain history;
 they do not describe the current WINDOW owner.
@@ -10751,6 +10832,9 @@ The plan binds the base, head and ordered assignments to one digest. Each impact
 The controller checks that coverage before it merges the verdicts.
 If a selected runner fails before reporting its assignment, the controller reports its error with the requested shard index.
 Each runner uses `--jobs=16`. Post-merge shards run in order.
+The controller records each queued BuildBuddy invocation ID. A failed PR shard stops its pending siblings.
+After gate failure or workflow cancellation, the job reads those IDs and cancels unfinished Bazel children before their runners.
+Closing a same-repository PR or batch draft cancels its active hosted gate runs for the closing head.
 Mergify uses `mode: serial` and checks up to two drafts (`max_parallel_checks: 2`).
 Each draft includes earlier batches. A default batch has up to four PRs (`batch_size: 4`).
 PRs that change `tools/ci/gate_quarantine.json` match the preceding `quarantine` queue rule and form one-PR batches (`batch_size: 1`).

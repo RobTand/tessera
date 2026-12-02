@@ -46,7 +46,7 @@ __all__ = [
 
 ACTIVATION_CONTRACT = ROUTES[TESSERA_NVFP4]["activation_contract"]
 
-# The owner declares its actual bundles, descriptors, ratios and counters.
+# The owner declares its actual bundles, descriptors, ratios and static scales.
 RESIDENT_ATTRIBUTES = ("tessera_routed_fused",)
 GEMM_SYMBOL = ROUTED_FUSED_WINDOW_E2M1_SYMBOL
 #: The contract's payload family for this route's wires -- the name the

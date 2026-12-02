@@ -303,7 +303,7 @@ def test_bisect_verdict_uses_only_the_merges_own_selection(tmp_path, monkeypatch
             submitted.append(request['steps'][0]['run'])
             return {'invocationId': 'plan'}
 
-    monkeypatch.setattr(remote, 'await_invocation', lambda *args: {'success': True})
+    monkeypatch.setattr(remote, 'await_invocation', lambda *args, **kwargs: {'success': True})
     monkeypatch.setattr(remote, 'diagnostics', lambda *args: [])
     monkeypatch.setattr(remote, 'fetch', lambda *args: json.dumps(
         dict(plan, schema=remote.SCHEMA, base='a' * 40, error=None)).encode())
@@ -343,7 +343,7 @@ def test_postmerge_runs_each_shard_once_and_waits_before_submitting_next(
             events.append(('submit', index))
             return {'invocationId': str(index)}
 
-    def terminal(client, invocation_id, deadline):
+    def terminal(client, invocation_id, deadline, **kwargs):
         index = int(invocation_id)
         events.append(('complete', index))
         return {'success': not (failed and index == 1), 'index': index}
@@ -477,7 +477,7 @@ def test_fallback_overlaps_while_inline_and_postmerge_runs_stay_serial(tmp_path,
                 assert state['active'] <= bound
             return {'invocationId': coordinate}
 
-    def terminal(client, invocation_id, deadline):
+    def terminal(client, invocation_id, deadline, **kwargs):
         if case == 'fallback' and invocation_id != 'plan':
             # A serial controller cannot reach this rendezvous. No timing race
             # is needed to prove that all six separate Runs overlap.
