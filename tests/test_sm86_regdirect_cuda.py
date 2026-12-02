@@ -217,3 +217,31 @@ def test_residual_in_short_tail_of_same_expert(mode, splits):
     result = rd.forward(weight, packed, a_mode="e4m3", a_scale=scale,
                         x_lo=packed, a_scale_lo=scale, **args)
     assert torch.equal(result, reference)
+
+
+@pytest.mark.parametrize("nan_codes", [False, True])
+@pytest.mark.parametrize("routed", [False, True])
+def test_all_e4m3_weights_through_mma(nan_codes, routed):
+    from tessera import sm86_regdirect as rd
+
+    rows, k = 131, 128
+    codes = torch.arange(256, dtype=torch.uint8)
+    if not nan_codes:
+        codes[[127, 255]] -= 1
+    table = codes.repeat(64).reshape(1, -1)
+    rates = tuple(r for r in (4, 3, 4, 3) for _ in range(32))
+    gen = torch.Generator().manual_seed(814)
+    body = torch.randint(16, (1, rows, k), generator=gen) % (1 << torch.tensor(rates))
+    start = torch.randint(16384, (1, k), generator=gen)
+    wire = repack_codes(body, rates, projection_group="down", start_state=start)
+    raw = decode_fragment(wire, table).reshape(rows, k)
+    assert torch.equal(raw.unique(), codes.unique())
+    decoded = raw.view(torch.float8_e4m3fn)
+    scale = torch.rand(1, rows, generator=gen)
+    planes = fragment_stack(2, [(body, rates, start, table, scale)])
+    weight = rd.prepare(**planes, device="cuda")
+    routing = rd.routes(torch.zeros(k, 1, dtype=torch.int32), 1, device="cuda") if routed else None
+    x = torch.eye(k, dtype=torch.float16)
+    result = rd.forward(weight, with_zero_row(x.cuda()), a_mode="fp16", routing=routing)
+    expected = ((x.double() @ decoded.double().T).float() * scale).bfloat16()
+    torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0, equal_nan=True)
