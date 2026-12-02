@@ -200,6 +200,19 @@ def test_cli_refuses_parent_traversal_after_missing_component(attest, traces, tm
     assert link.is_symlink() and not missing.exists()
 
 
+def test_cli_refuses_symlink_target_that_traverses_a_file(attest, traces, tmp_path, capsys):
+    file = tmp_path / "file"
+    file.touch()
+    link = tmp_path / "link"
+    link.symlink_to(file / "..", target_is_directory=True)
+    assert attest.main([
+        "--mask-skip-traces", ",".join(map(str, traces)),
+        "--expect-world-size", "2", "--audit-out", str(link / "audit.json"),
+    ]) == 2
+    assert f"dangling parent symlink {link}" in capsys.readouterr().err
+    assert not (tmp_path / "audit.json").exists()
+
+
 @pytest.mark.parametrize("alias", ["same-path", "symlink", "linked-parent", "hardlink"])
 def test_cli_protects_input_trace(attest, traces, tmp_path, capsys, alias):
     trace = traces[1]

@@ -825,10 +825,10 @@ def _audit_output_path(path):
             continue
         if stat.S_ISLNK(mode):
             try:
+                mode = resolved.stat().st_mode
                 resolved = Path(os.path.realpath(resolved, strict=True))
-            except FileNotFoundError as exc:
+            except (FileNotFoundError, NotADirectoryError) as exc:
                 raise FileNotFoundError(f"dangling parent symlink {resolved}") from exc
-            mode = resolved.stat().st_mode
         if not stat.S_ISDIR(mode):
             raise NotADirectoryError(f"output parent must be a directory: {resolved}")
     return os.path.join(resolved, name)
