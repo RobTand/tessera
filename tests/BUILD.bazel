@@ -818,8 +818,15 @@ ts_py_library(
     srcs = [
         "test_activation_attestation_row_terms_cuda.py",
     ],
+    data = [
+        "//src/tessera:serving/csrc/multi_term_nvfp4.cu",
+        "//src/tessera:serving/csrc/two_term_fp8_quant.cu",
+    ],
     deps = [
         "//experiments:attest_activation_quantizer",
+        "//src/tessera:__init__",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/contract",
     ],
 )
 
