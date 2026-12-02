@@ -20,7 +20,8 @@ def test_entry_point_installs_stock_t2():
     assert callable(stock_nvfp4_t2.install)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA stock weight storage")
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip is not None
+                    or torch.cuda.get_device_capability() != (12, 1), reason="requires GB10 SM121 NVFP4 MMA")
 @pytest.mark.parametrize("change", ["eligible", "tp", "ep", "activation", "swiglu", "router", "shared",
                                     "storage", "strides", "negative", "geometry", "globals", "arch"])
 def test_stock_conversion_decision(change, monkeypatch):

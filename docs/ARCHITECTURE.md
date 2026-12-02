@@ -6800,7 +6800,7 @@ Each entry names the checkpoint's `stock_quant_method`, activation operator, sto
 The `qualified_runtime` object names the measured platform, immutable image and SHA-256 of each inspected Python module.
 The installer checks the four source files. Weight preparation checks the device. The image reference identifies the measured environment.
 The stock method, operator, runtime and library prefix together identify an override.
-An optional library specifies its source, prefix, basename glob and match rule.
+An optional library specifies its source, prefix, basename glob and match rule. Its optional `library.source_sha256` holds the lowercase SHA-256 of the source.
 Distinct activation scopes can share the same library declaration.
 The validator checks for filename collisions across all three library registries.
 

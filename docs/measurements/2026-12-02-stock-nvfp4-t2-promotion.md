@@ -90,13 +90,10 @@ Flux saved the inputs, job scripts, job IDs, allocation records, logs and verdic
 ## Hook and plugin parity
 
 Flux job `ƒ61U5ZAQbaP` ran the legacy hook and the installed v73 adapter on one IMG-N GB10.
-Both used layer 2 of the LFM checkpoint, with 32 experts, four routes per token, hidden width 2048 and intermediate width 1792.
-The runs used the same seeded BF16 inputs and route weights. Each forward included gate/up, SiLU, down and router reduction.
+Both used LFM layer 2 with 32 experts, four routes per token, hidden width 2048 and intermediate width 1792. Each forward used the same seeded BF16 inputs and route weights for gate/up, SiLU, down and router reduction.
 
-The reference ran the original hook with the retained Wave 6 library in a separate process.
-A second process ran that hook with the joined library and enabled its projection counters.
-A third process installed the packaged adapter, converted the stock layer and called its bound forward.
-Both joined paths matched every reference BF16 output bit. The two counter sets agreed.
+Separate processes ran the original hook with `wave6.so`, the hook with the joined library and counters, and the installed adapter on the converted layer.
+Both joined paths matched every reference BF16 output bit and reported the same counters.
 
 | Rows | BF16 words compared per forward | Differing words | W13 [high, low] | W2 [high, low] |
 |---:|---:|---:|---|---|
@@ -105,9 +102,10 @@ Both joined paths matched every reference BF16 output bit. The two counter sets 
 | 32 | 65,536 | 0 | [128, 128] | [128, 128] |
 | 128 | 262,144 | 0 | [512, 512] | [512, 512] |
 
-The Wave 6 graph serve measured a mean top-20 KL lower bound of 0.079714 nats per position against BF16.
-Stock W4A4 measured 0.209933 on the same 256 decode positions. The Wave 6 value was 62.0% lower.
-This KL measurement used the legacy hook. The v73 comparison above measured forward parity. [Wave 6 and stock KL receipt](2026-12-02-nvfp4-wave7-prefill-gb10.md#live-graph-serving)
+The parity reference loaded `wave6.so` (SHA-256 `08ac3a4d95e6bb849a3980900eeecc7dcf974132254b7844fcc2e5ffa3167a1f`, CUDA source `4dcff2fe652bfce113f0d8455ae6d611e0484c534dcfeae400d0ee433e7115ca`).
+The Wave 6 graph serve used the legacy hook and library `16699ea98653314052800e4b43a503345cbf25a59c51a995d207d2f6c9116ce8` (CUDA source `0d9fcbb3ba1bf0acf8692a458ef0df9ad3ebe44b742cd7052402ceb6523c7f62`).
+The served source replaced ten lines of epilogue comments with fourteen. The serve measured a mean top-20 KL lower bound of 0.079714 nats per position against BF16.
+Stock W4A4 measured 0.209933 on the same 256 decode positions. The Wave 6 value was 62.0% lower. [Wave 6 and stock KL receipt](2026-12-02-nvfp4-wave7-prefill-gb10.md#live-graph-serving)
 
 ## Contract v73 verification
 
