@@ -1337,7 +1337,9 @@ Class projection views alias retained words, scales and initial-state planes.
 Composed tables, run pairs and descriptors are prepared once.
 The adapter retains two int32 zero seeds per class. Each invocation takes private counter storage.
 For mixed layers, each replay sets its class counters from the live route prefix.
-No host route-count read occurs. Fixed full-SM grids use two load-time streams, with fork/join events and an empty scale tensor.
+No host route-count read occurs. Fixed full-SM grids use two load-time streams, with fork/join events, an empty scale tensor and a per-adapter host lock (`_DispatchResources.lock`).
+`dispatch_class_projection` holds that lock across host submission from the `ready` record through the `finished` caller waits ([issue 1812](https://github.com/RobTand/tessera/issues/1812)).
+It adds no device sync and allocates no streams or events, preventing concurrent host threads from overwriting shared `ready` or `finished` events.
 Gate/up joins precede activation quantization. Down joins precede the fixed-order token reduction.
 The mixed opaque operation is `tessera::routed_window_classes`; its resource registry retains no weights.
 
