@@ -18,6 +18,23 @@ CORPUS = Path("/mnt/shared/tessera-kl/corpus_n8_s512.json")
 ARMS = ("BF16", "W4A16", "W4A8", "W4A8-2term", "Static W4A4", "T1", "T2", "T3")
 
 
+CHUNK_LIMITS = {"T2-chunked-prefill": 8, "T3-chunked-prefill": 4}
+HYBRID = "W4A8-prefill + T2-decode"
+PREFILL_ARMS = ("BF16", "W4A16", "T2", *CHUNK_LIMITS, HYBRID)
+
+
+def expert_batches(rows, arm):
+    if arm in CHUNK_LIMITS:
+        for batch in rows.split(CHUNK_LIMITS[arm]):
+            yield batch, arm[:2]
+    elif arm == HYBRID:
+        yield rows, "T2" if packed_terms(2, len(rows)) == 2 else "W4A8"
+    elif arm.startswith("T"):
+        yield rows, f"T{packed_terms(int(arm[1:]), len(rows))}"
+    else:
+        yield rows, arm
+
+
 def score(teacher, student, target):
     p = teacher.double().log_softmax(-1)
     q = student.double().log_softmax(-1)
@@ -58,29 +75,31 @@ class Experts(nn.Module):
                 expert.append((planes, dequantize_nvfp4_weight(planes, dtype=torch.float32)))
             self.weights.append(expert)
 
-    def project(self, x, weight, used):
+    def project(self, x, weight, route):
         planes, decoded = weight
-        if self.arm.startswith("T"):
-            return nvfp4_multi_term_gemm(quantize_nvfp4_multi_term_cuda(x, used), planes)
-        if self.arm == "Static W4A4":
+        if route.startswith("T"):
+            return nvfp4_multi_term_gemm(quantize_nvfp4_multi_term_cuda(x, int(route[1:])), planes)
+        if route == "Static W4A4":
             q, sf, _ = stock(x, self.static)
             return nvfp4_multi_term_gemm((q[None], sf[None], self.static.expand(1, len(x)).contiguous()), planes)
         x = x.float()
-        if self.arm.startswith("W4A8"):
+        if route.startswith("W4A8"):
             first = fp8(x)
-            x = first + fp8(x - first) if self.arm.endswith("2term") else first
+            x = first + fp8(x - first) if route.endswith("2term") else first
         return (x @ decoded.T).bfloat16()
 
     def forward(self, x, indices, weights):
         out = torch.zeros_like(x)
         for expert in indices.unique().tolist():
             slots, tokens = torch.where(indices.T == expert)
-            used = packed_terms(int(self.arm[1:]), len(tokens)) if self.arm.startswith("T") else 1
-            self.counts[(self.phase, len(tokens), used)] += 1
             gate_up, down = self.weights[expert]
-            gate, up = self.project(x[tokens], gate_up, used).chunk(2, -1)
-            y = self.project(self.act(gate) * up, down, used)
-            out.index_add_(0, tokens, (y * weights[tokens, slots, None]).to(out.dtype))
+            for batch, route in expert_batches(torch.stack((tokens, slots), dim=1), self.arm):
+                token, slot = batch.unbind(1)
+                used = int(route[1:]) if route.startswith("T") else 1
+                self.counts[(self.phase, len(batch), used)] += 1
+                gate, up = self.project(x[token], gate_up, route).chunk(2, -1)
+                y = self.project(self.act(gate) * up, down, route)
+                out.index_add_(0, token, (y * weights[token, slot, None]).to(out.dtype))
         return out
 
 
@@ -97,6 +116,7 @@ def main():
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--prefill-control", action="store_true")
     args = parser.parse_args()
     corpus = json.loads(CORPUS.read_bytes())
     source = Path(corpus["tokenizer"]["path"])
@@ -119,7 +139,7 @@ def main():
                   corpus=str(CORPUS), corpus_sha256=hashlib.sha256(CORPUS.read_bytes()).hexdigest(),
                   tokens=seqs, prefix=128, steps=64, device=torch.cuda.get_device_name(), torch=torch.__version__,
                   arms={})
-    for arm in ARMS:
+    for arm in (PREFILL_ARMS if args.prefill_control else ARMS):
         if arm == "W4A16":
             for block in list(model.modules()):
                 if type(block).__name__ == "Lfm2MoeSparseMoeBlock":
