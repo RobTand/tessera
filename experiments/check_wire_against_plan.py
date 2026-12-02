@@ -49,7 +49,7 @@ def main(argv=None) -> int:
         want = charged[tensor]
         got = emitted[tensor]
         # ``is None``, not truthiness.  Latent rather than live: the writer
-        # emits None or [num, den] (plan_from_layer_config.py:437) and [0, 1]
+        # emits None or [num, den] (plan_from_layer_config.build) and [0, 1]
         # is truthy, so nothing misroutes today.  This states the contract --
         # a charge of zero is a PRICE, not silence -- before a writer that
         # encodes it as ``0`` or ``[]`` makes the distinction live.
