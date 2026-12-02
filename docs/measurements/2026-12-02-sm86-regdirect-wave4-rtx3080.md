@@ -25,7 +25,7 @@ It holds four route tiles of FP32 accumulators while decoding the weight history
 The Wave 3 disassembly showed up to 117 live registers near history shuffles. The complete kernel reserved 152.
 
 The selected split kernel uses 128 registers. CUDA admits 2 blocks per SM. The unsplit kernel uses 152 registers and admits 1.
-For this M=64 shape, the planner assigns 16 tiles across four K parts. [Wave 3 register liveness](/mnt/shared/flux-jobs/tessera-sm86-wave4-O5rRg0wE/liveness-rt4/peak.txt) · [Compiled kernels](/mnt/shared/flux-jobs/tessera-sm86-wave4-O5rRg0wE/kernels.tsv) · [Occupancy](/mnt/shared/flux-jobs/tessera-sm86-wave4-O5rRg0wE/release/occupancy.json)
+At M=64, 16 tiles across four K parts launch 64 blocks on 68 SMs, leaving the second block slot per SM unused. [Wave 3 register liveness](/mnt/shared/flux-jobs/tessera-sm86-wave4-O5rRg0wE/liveness-rt4/peak.txt) · [Compiled kernels](/mnt/shared/flux-jobs/tessera-sm86-wave4-O5rRg0wE/kernels.tsv) · [Occupancy](/mnt/shared/flux-jobs/tessera-sm86-wave4-O5rRg0wE/release/occupancy.json)
 
 FP16 gate/up stages the permuted activation row once when each active expert has a single route.
 Each worker reads that row and the same expert table for successive output tiles.
@@ -82,9 +82,9 @@ Routed runs selected eight of 32 experts per token. Each expert used the first r
 The full tables contain 400 observations. They include both sweep orders, energy, warm and cold throughput, and each run's copy median.
 [Full tables](/mnt/shared/flux-jobs/tessera-sm86-wave4-O5rRg0wE/sweeps.md) · [Machine-readable timings](/mnt/shared/flux-jobs/tessera-sm86-wave4-O5rRg0wE/sweeps.tsv) · [Paired changes](/mnt/shared/flux-jobs/tessera-sm86-wave4-O5rRg0wE/sweep-deltas.tsv) · [Copy medians](/mnt/shared/flux-jobs/tessera-sm86-wave4-O5rRg0wE/copy.tsv)
 
-The R3/R4 full sweeps recorded higher cold medians in both orders for 19 of 50 cases. The largest relative cold increase was 1.02 µs (4.35%) for dense down M=16 e4m3.
+The R3/R4 full sweeps recorded higher cold medians in both orders for 19 of 50 cases. The largest relative cold increase in either order was 4.35% (1.02 µs) for dense M=16 E4M3 down.
 
-The R3/R4 full sweeps recorded higher warm medians in both orders for 17 of 50 cases. The largest relative warm increase was 8.19 µs (33.33%) for dense gate/up M=1 fp16.
+The R3/R4 full sweeps recorded higher warm medians in both orders for 17 of 50 cases. The largest relative warm increase in either order was 33.33% (8.19 µs) for dense M=1 FP16 gate/up.
 
 A separate control repeated the same baseline binary twice. In routed M=4 down, its reverse cold medians differed by 1.02 µs. Use the raw timings when comparing changes of this size. [Control replay](/mnt/shared/flux-jobs/tessera-sm86-wave4-O5rRg0wE/control-repeat/aa.json) · [Second interleaved comparison](/mnt/shared/flux-jobs/tessera-sm86-wave4-O5rRg0wE/control-repeat/ab.json)
 
@@ -207,8 +207,9 @@ Routed M=4 FP16 gained 3.38 / 3.06% cold throughput against its matched control.
 It reached 48.86 / 48.31% of the 672.16 GB/s copy median.
 
 Across 50 matched R2/R5 cases, 10 had higher cold medians in both orders. 12 had higher warm medians in both orders.
-Routed M=64 FP16 gate/up had the largest absolute cold increase among these cases. Its medians rose by 20.48 / 17.41 µs.
-Routed M=64 FP16 gate/up had the largest absolute warm increase among these cases. Its medians rose by 20.48 / 18.27 µs.
+Of these cases, routed M=64 FP16 gate/up had the largest absolute cold and warm increases against the branch's `rates` control.
+Cold medians rose by 20.48 / 17.41 µs (4.56 / 3.85%). Warm medians rose by 20.48 / 18.27 µs (4.59 / 4.07%).
+The runs did not measure the cause.
 
 The two profiles produced 400 observations. All 200 comparisons returned identical BF16 output words.
 The timing scope used up to 1,259.0 MiB of host memory. The highest sampled GPU memory was 835 MiB.
