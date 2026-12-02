@@ -1,5 +1,47 @@
 # Tessera plan-to-serve architecture
 
+## Standalone RDNA window projections
+
+`tessera.rdna_window` consumes compact channel and group-16 LUT window units on gfx1201.
+The gfx1151 target is compile-only. Hardware has never executed this path on gfx1151.
+There are no gfx1151 numerical or performance measurements.
+Its Python entry points cover dense projections, routed gate/up, SwiGLU, routed down and both token sums.
+The vLLM plugin has a separate serving contract. These entry points have no served quality receipt.
+
+The reader uses 512 codes per tile. Each column at rate R occupies 16R dwords per tile.
+A group of 16 original K columns uses 33 int32 descriptor words.
+Without tile seeds, the reader takes history from the preceding word or the initial state.
+An optional seed plane replaces initial states and adds one dword per column per tile.
+For uniform R, this adds 1/(16R) of the body bytes.
+`resident_bytes` prices a unit before allocation. Preparation clones each mutable plane. A zero initial state costs zero bytes.
+`prepared_bytes` counts each backing allocation once. Preparation verifies all tile predecessors.
+It checks a supplied `table=` against the composed table byte for byte.
+It retains an exact-size allocation by reference and copies a view backed by a larger allocation.
+
+Four wave32 waves compute 64 output columns in K steps of 16 for every batch size.
+Each wave reads adjacent wire words. Wave shuffles supply the two words for each lookup.
+The waves write decoded weights to an LDS panel with separate banks for distinct WMMA operands.
+Each lane reads activations from global memory. A block reuses each decoded panel for one, two or four 16-row tiles.
+Gate/up uses at most two tiles. Routed calls select the tile height from the largest expert row count.
+
+One grouped projection launch covers all active experts. The route plan gives the prefix of active blocks for each tile height.
+HIP reports workgroup processors (WGPs) on both targets. Each WGP has two CUs and 128 KiB of LDS.
+The grid budget allows at least two blocks per WGP and uses the block's LDS allocation to calculate higher counts.
+Dense projections allow at least eight blocks per WGP when enough tasks exist.
+A persistent block keeps the current expert's descriptors and tables in LDS across tasks.
+Distinct L14 BF16 gate/up tables cannot both fit beside the panels. The up lookup then reads from global memory.
+
+Each K part gets its own slice when all FP32 partials fit in 16 MiB.
+The byte count includes all routed rows and both gate/up projections.
+For larger buffers, the token count, task count and K depth set the slice count. A block uses LDS carry when its slice contains multiple parts. The reduction reads four adjacent FP32 outputs per lane.
+It applies scales, the gate or route weight, and BF16 rounding after it combines the slices.
+The K partition boundaries and pairwise FP32 sum depend on N and K. They stay fixed across batch sizes and route counts.
+E4M3 uses native FP8 WMMA on gfx1201 and exact FP16 widening on gfx1151.
+Both A4 modes use original K order and apply the weight/input global ratio once after accumulation.
+`a4_mode="grouped"` scales each 16-product dot with a FP32 FMA.
+`a4_mode="folded"` folds each UE4M3 scale into the FP16 operand before WMMA.
+Those scaled E2M1 operands are exactly representable in FP16. The WMMA accumulation order can differ from NVIDIA FP4 MMA.
+
 Re-stamped 2026-11-17T12:42:09Z for retained native library loading.
 `TESSERA_LOAD_BUILT` names a build.json directory. Unset preserves native JIT.
 Set loads native extensions without compilation, locks or directory creation.
@@ -559,26 +601,54 @@ Sum rates across experts and groups. Et and Pt count physical tables along each 
 A layer can pass Et=0 when an earlier layer already counted its checkpoint-wide table.
 
 The kernel uses the Wave32 primitives and JIT loader in §5.3.2.
-`gfx1201` consumes E4M3FN directly. `gfx1151` widens both K halves to FP16.
-Verification on `gfx1151` is compile-only. This kernel has never run on `gfx1151` hardware.
-Each lane loads eight activation bytes from global memory. The K loop uses registers and has no workgroup barriers.
-LDS holds only the physical tables, `Pt * 2**L` bytes per workgroup. At L=14 one table occupies 16,384 bytes.
-In 64 KiB per CU (128 KiB per WGP) LDS mode, four single-table workgroups fit per CU and eight per WGP.
-Two tables halve these counts. These limits describe LDS capacity. A persistent block reloads LDS only when its physical table changes.
+On `gfx1201`, each lane loads eight E4M3FN activation bytes. WMMA takes FP8 operands.
+On `gfx1151`, each lane loads the full 16-byte activation row. WMMA takes FP16 operands.
+The workgroup widens the weight table to FP16 once. It adds a 512-byte activation table only when eight blocks still fit in the WGP's 128 KiB of LDS, so the extra 512 bytes never lower the smaller of the kernel's wave limit (`>= 8` blocks/WGP) and its WGP LDS limit.
+One weight table permits this through L12, and two through L11. Wider tables use register conversion for activations.
+At L14, forward requests 16,384 or 32,768 dynamic LDS bytes on `gfx1201` and 32,768 or 65,536 on `gfx1151`.
+DUMP uses the original byte tables on both targets. The K loop has no workgroup barriers.
+Adjacent blocks share the N tiles of one expert's M tile. Each block reads its table once, 16 bytes per thread per iteration.
 
 Dense down uses 16, 32 or 64 activation rows per tile. Dense gate/up uses 16 or 32.
 Each wave decodes a weight fragment once for all the activation rows in its tile.
-Routed calls select a 16- or 32-row tile and the corresponding expert prefix.
-The kernel dispatches once per contiguous rate run. Only lanes whose window includes incoming state load the eight `int16` seeds.
+Routed down can also use 64 rows. Routed gate/up can use 32.
+For more than 16 routes, eager routing reads the largest expert count once when it constructs the route table.
+It widens the tile only if an expert needs another 16- or 32-row tile. Forward reuses this choice.
+Graph capture uses the average expert count to keep the launch width fixed across replays.
+The kernel skips activation loads and WMMA for empty 16-row subtiles.
+It dispatches once per contiguous rate run. Each half-wave reads one 16-byte seed vector at a common address.
+The lane's shift discards seed bits outside the window.
+At R4, three 16-lane shifts build the histories for all eight columns. Within each R4 run, forward prefetches the next group's wire and activations.
+The 64-row `gfx1151` tile prefetches the first 16 activation rows and loads the other live subtiles at WMMA.
+The 16-row R4 kernel uses streaming wire loads on `gfx1201` and cached wire loads on `gfx1151`.
 
-Dense calls with at most 32 rows, at least 32 K groups and fewer than 256 output tiles split K into two or four slices.
-Each slice writes FP32 partials for each projection. A second kernel sums slices in order before scales, SwiGLU and BF16 rounding.
-Routed calls use one slice. Dense output is deterministic for one shape, but `M <= 32`, `M > 32` and routed calls use different FP32 summation orders, so non-exact outputs can differ across batch sizes; the device tests compare both orders on exact dot products.
+The kernels compile in WGP mode (no `-mcumode`) and use zero static LDS. The launcher queries HIP at zero dynamic LDS to get the selected kernel's wave and register limit per WGP.
+Two CUs share a WGP. Dividing their combined LDS by the dynamic bytes per block gives the LDS limit.
+The launcher caches the smaller block count for the device, kernel and allocation. Grids shorter than two resident grids launch one block per tile so no persistent block runs a second full K-loop pass for a partial tail wave.
+Dense calls with up to eight rows can use 2, 4, 8 or 16 K slices to fill twice that capacity.
+Other dense calls with up to 32 rows can use two or four slices to fill one resident grid.
+The planner requires at least 32 K groups and eight groups per slice.
+When all routes fit one M tile, the launcher reserves up to four slices. The device reads the live expert prefix and selects the slice count.
+For larger route sets the host bounds the reservation with the route and expert counts.
+Routed calls select one, two or four slices from the live expert prefix. Their target is the smaller of the resident capacity and four blocks per WGP, which supplies four Wave32 waves per SIMD across a WGP's four SIMDs without paying FP32 partial-buffer and reducer overhead once routed tiles already saturate the device.
+The expert spread of other tokens in the batch, or a different device, can change one token's BF16 output.
+A single live slice writes the output directly. With multiple slices, a second kernel sums FP32 partials in order before scales, SwiGLU and BF16 rounding.
+It processes four adjacent columns together when the row width and output alignment permit it.
+Different slice counts change the FP32 summation order. Device tests compare each count with an independent scalar reference.
+On `gfx1201` the exact-product fixtures require bit parity.
+Before the device matrix runs, the HIP test probes one WMMA atom on the current GPU with signed cancellation (both single- and multi-negative terms), all-negative products and negative-zero products at zero and nonzero mass.
+On `gfx1201` all four probe cases require exact FP32 words on every lane.
+On `gfx1151` the all-negative and zero-mass cases require exact FP32 words, cancellation must exhibit at least one nonzero residual and stay within two FP32 epsilons per unit of absolute product mass, and both test suites use that probe's host oracle.
+For signed cancellation it bounds the error from the absolute product sum, the longest chain of 16-K WMMA atoms and the FP32 adds that combine the live slices.
+A negative-zero product can move a nonzero-mass dot by one adjacent FP32 value.
+The tests propagate the endpoints through the real scales, BF16 rounding and SwiGLU.
+They report exact and banded comparisons separately, with the largest ULP distance.
+Isolated products, positive inputs, DUMP and ordered route sums require bit parity on both targets.
 
 `route` sorts routes. Gate/up writes sorted BF16 rows after SwiGLU. Down writes weighted BF16 rows in flat route order.
 `token_sum_shared` rounds the ordered route sum to BF16 before adding the shared expert. `dump` decodes each expert independently.
 The serving plugin has no entry for this kernel. Flux submits the CPU tests to BuildBuddy.
-The coordinator schedules the `gfx1201` device comparisons and the `gfx1151 --compile-only` check with `tests/csrc/check_rdna_regdirect.py`.
+`tests/csrc/check_rdna_regdirect.py` checks compiler resources on both targets. Its device mode also checks the output on the selected GPU.
 
 ## Register-direct fragment wire (stage 1; not a serving path)
 
@@ -2213,8 +2283,7 @@ exists, the route refuses a family no test has served as a head (only
 `TESSERA_FP8` today), a structure other than dense, a padded or extended
 vocabulary, and a tie. It also binds the head's prefix so the route trace can
 name it. `serving.mtp_draft_lifetime` accepts a prepared Tessera head as the
-target head the fd4a15126 draft shares. The exporter does not write a head
-yet, and no contract field changes, so no shipped artifact changes.
+target head the fd4a15126 draft shares.
 
 Re-stamped 2026-09-30 for one dense launch per module on the E4M3 libraries
 (tessera#750 WP2). `routed_fused.dense_forward_roles` launches all of a merged
@@ -10699,6 +10768,15 @@ The exporter preserves its source range and records the added zero rows separate
 BF16 passthrough keeps every original tensor and bias unchanged.
 An explicit plan can select the router and vision Linear units without a default change.
 The selected vision qkv target keeps the stock prefix.
+
+For GLM (`Glm5NextForConditionalGeneration`), `quantizable(src, selected={"lm_head.weight"})` includes the independent output head and its checkpoint shape.
+A plan can select the E4M3 grid (`TESSERA_FP8`) and a supported dense rung for this tensor.
+The exporter refuses missing or true `tie_word_embeddings`, padded vocabularies, unsupported families or architectures (delegating family/padding checks to `head_route.require_head_geometry`), and does not let `--allow-unserveable` bypass head recipe validation.
+Because GLM's weight mapper requires the dot after `lm_head.`, the exporter writes `language_model.lm_head.wire_bytes` and declares the target `language_model.lm_head` in the runtime namespace in `config_groups`.
+Its manifest records the source name, shape, grid, rung, and container bytes, while MTP draft accounting still counts a planned head at its source precision size.
+When `--stock-twin` is requested, the twin declares the head in an FP8 `compressed-tensors` group.
+Decoder `--layers` limits apply independently of this head selection.
+An omitted head or a plan entry of `"BF16"` or `"PASSTHROUGH"` keeps the source weight.
 
 The direct consumer byte rule belongs to tessera.metadata.
 The DSA head tail uses its stock FP32 cache.
