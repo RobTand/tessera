@@ -262,9 +262,15 @@ __global__ void reference_dots(const uint16_t* acts, const uint16_t* weights, co
 #endif
 }
 
+struct R4Run {
+    const std::vector<int>& rates;
+    int mt;
+};
+
 static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_only = false, bool global_table = false, float limit = 2.117f, int G = 8, int N = 70,
                      int live_slices = 0, int guard = 0, int partial_offset = 0, bool expect_collapse = false,
-                     int bpw_override = 0, int expected_planned = 0, int expected_live = 0) {
+                     int bpw_override = 0, int expected_planned = 0, int expected_live = 0, const R4Run* run = nullptr) {
+    if (run) G = int(run->rates.size());
     const int T = (N + 63) / 64;
     const int K = 16 * G;
     const int top = E == 1 ? 1 : 3, routes = M * top, size = 1 << L;
@@ -272,7 +278,10 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
     LaunchShape shape;
     int device;
     check(hipGetDevice(&device));
-    if (bpw_override) {
+    if (run) {
+        // The fixture fits one dense M tile. Exercise 4, 2 and 1 slices even for short runs.
+        shape = {run->mt, 4, 0, device_wgps, T, unsigned(T)};
+    } else if (bpw_override) {
         shape = launch_shape(N, routes, E, P, G, bm, dump_only, device_wgps, L, NT, rdna3,
                              [=](int) { return bpw_override; });
     } else {
@@ -295,7 +304,7 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
     for (auto& x : lut) x = 0x30 + gen() % 16;
     if (expect_collapse) std::fill(lut.begin(), lut.end(), 0x38);
     for (auto& x : scale_plane) x = uint8_t(gen());
-    const bool positive_splits = expect_collapse || (rdna3 && shape.splits > 1);
+    const bool positive_splits = run || expect_collapse || (rdna3 && shape.splits > 1);
     for (auto& x : tables) x = uint8_t(gen()) & (positive_splits ? 0x77 : 0xff);
     for (auto& x : scales) x = (int(gen() % 23) + 3) * .0713f;
     for (int e = 0; e < E; ++e) {
@@ -305,6 +314,7 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
         std::rotate(rates.begin(), rates.begin() + e % G, rates.end());
         if (e == 1) std::fill(rates.begin(), rates.end(), 4);
         if (e == 2) rates[0] = rates[1] = 3;
+        if (run) rates = run->rates;
         std::iota(order.begin(), order.end(), 0);
         std::stable_sort(order.begin(), order.end(), [&](int i, int j) { return rates[i] < rates[j]; });
         perm.insert(perm.end(), order.begin(), order.end());
@@ -505,6 +515,18 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
     equal("WMMA output and canaries", actual, expected);
 }
 
+static void r4_runs() {
+    std::vector<std::vector<int>> schedules{{1, 4, 2, 8}, {1, 4, 2, 4, 4, 8}};
+    for (int groups : {1, 2, 3, 17, 32}) schedules.emplace_back(groups, 4);
+    for (int p : {1, 2}) for (int mt : {1, 2, 4}) {
+        if (p == 2 && mt == 4) continue;
+        for (const auto& rates : schedules) {
+            const R4Run run{rates, mt};
+            exercise(12, 1, p, 1, 16*mt - 1, 0, false, false, INFINITY, 0, 70, 0, 0, 0, false, 0, 0, 0, &run);
+        }
+    }
+}
+
 static void sums() {
     const std::vector<uint16_t> routed{bf16(1.f), bf16(16777216.f), bf16(1.f/256), bf16(1.f), 0, bf16(-16777216.f)};
     Buffer<uint16_t> r(routed), s({bf16(-1.f), bf16(2.f)}), o({0xdead, 0xdead});
@@ -554,6 +576,7 @@ int main() {
         exercise(12, 1, p, 1, 4, 0, false, true, INFINITY, 32, 132, 0, 1);
         exercise(12, 1, p, 1, 4, 0, false, true, INFINITY, 32, 132, 0, 4, 1);
     }
+    r4_runs();
     sums();
     std::printf("PASS %zu E2M1 nibbles and BF16 outputs\n", comparisons);
 }

@@ -7,6 +7,12 @@
 #error "RDNA register-direct needs AMD HIP on gfx1151 or gfx1201"
 #endif
 
+// Modes 1 and 2 prefetch at MT1. Mode 3 prefetches one Quad at each MT.
+#ifndef TESSERA_RDNA_A4_PREFETCH_MODE
+#define TESSERA_RDNA_A4_PREFETCH_MODE 1
+#endif
+static_assert(TESSERA_RDNA_A4_PREFETCH_MODE >= 0 && TESSERA_RDNA_A4_PREFETCH_MODE <= 3);
+
 namespace tessera::rdna::a4 {
 
 struct Params {
@@ -90,19 +96,20 @@ struct ReadPosition {
     bool need_before, use_seed;
 };
 
-template<int L, int R>
-__device__ __forceinline__ ReadPosition position(int pair, int quartet) {
-    const int bit = (pair + 1) * R - 1, available = 1 + (bit & 31);
-    return {4 * (quartet * R + bit / 32), 32 - available,
+template<int L>
+__device__ __forceinline__ ReadPosition position(int r, int pair, int quartet) {
+    const int bit = (pair + 1) * r - 1, available = 1 + (bit & 31);
+    return {4 * (quartet * r + bit / 32), 32 - available,
             available < L, available < L && bit < 32};
 }
 
-template<int L>
+template<int L, bool Specialize>
 __device__ __forceinline__ ReadPosition run_position(int r, int pair, int quartet) {
-    #define POSITION(R) case R: return position<L, R>(pair, quartet)
+    if constexpr (!Specialize) return position<L>(r, pair, quartet);
+    #define POSITION(R) case R: return position<L>(R, pair, quartet)
     switch (r) {
         POSITION(1); POSITION(2); POSITION(3); POSITION(4);
-        POSITION(5); POSITION(6); POSITION(7); default: return position<L, 8>(pair, quartet);
+        POSITION(5); POSITION(6); POSITION(7); default: return position<L>(8, pair, quartet);
     }
     #undef POSITION
 }
@@ -187,6 +194,9 @@ template<int L, int P, int NT, int MT, bool Dump>
 __global__ __launch_bounds__(128) void kernel(Params launch, unsigned items) {
 #if defined(TESSERA_RDNA_GFX11) || defined(TESSERA_RDNA_GFX12)
     constexpr int size = 1 << L, bm = 16 * MT;
+    constexpr int mode = TESSERA_RDNA_A4_PREFETCH_MODE;
+    constexpr bool prefetch = !Dump && mode && (MT == 1 || mode == 3);
+    constexpr int quads = prefetch ? (mode == 2 ? P : 1) : 0;
     extern __shared__ __align__(16) uint8_t table[];
     int tid = threadIdx.x, lane = tid % 32, wave = tid / 32;
     unsigned tiles = (unsigned(launch.rows) + 63) / 64;
@@ -257,7 +267,15 @@ __global__ __launch_bounds__(128) void kernel(Params launch, unsigned items) {
             while (s < last) {
                 int r = prefix[s + 1] - prefix[s], stop = run_end(prefix, s, last, r);
                 const uint32_t* first = plane + int64_t(prefix[s]) * 16;
-                ReadPosition pos = run_position<L>(r, pair, quartet);
+                const auto pos = run_position<L, Dump || MT != 1>(r, pair, quartet);
+                const bool r4 = prefetch && r == 4;
+                Quad next[quads ? quads : 1];
+                auto load_next = [&](const uint32_t* src) {
+                    #pragma unroll
+                    for (int proj = 0; proj < quads; ++proj)
+                        next[proj] = load_words<MT == 1 && !Dump>(src + proj * stride + pos.word);
+                };
+                if (r4) load_next(first);
                 for (int step = s; step < stop; ++step, first += 16 * r) {
                     int original = weights.kperm[int64_t(e) * weights.groups + step];
                     Quad words[P], before[P]{};
@@ -266,7 +284,7 @@ __global__ __launch_bounds__(128) void kernel(Params launch, unsigned items) {
                     for (int proj = 0; proj < P; ++proj) {
                         const uint32_t* src = first + proj * stride + pos.word;
                         int64_t slot = tile_group + int64_t(proj) * weights.groups + step;
-                        words[proj] = load_words<MT == 1 && !Dump>(src);
+                        words[proj] = r4 && proj < quads ? next[proj] : load_words<MT == 1 && !Dump>(src);
                         if constexpr (!Dump) scale_index[proj] = weights.scale_plane[slot * 32 + pair];
                     }
                     if (pos.use_seed) {
@@ -294,6 +312,15 @@ __global__ __launch_bounds__(128) void kernel(Params launch, unsigned items) {
                     if constexpr (!Dump && P == 2) {
                         #pragma unroll
                         for (int m = 0; m < MT; ++m) acts[m] = activation(m);
+                    }
+                    if (r4 && step + 1 < stop) {
+                        // Complete the current activation loads before the next weight load.
+                        if constexpr (P == 2) {
+                            #pragma unroll
+                            for (int m = 0; m < MT; ++m) asm volatile("" : : "v"(acts[m]));
+                        }
+                        load_next(first + 16 * 4);
+                        __builtin_amdgcn_sched_barrier(0);
                     }
                     #pragma unroll
                     for (int proj = 0; proj < P; ++proj) {
