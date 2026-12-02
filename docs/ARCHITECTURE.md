@@ -7661,7 +7661,8 @@ in this repository.
 The legacy GEMV and both debug decoders check the prepared unit before they
 pass tensors to the extension. They require legacy word order and apply the
 published column-rate, window-width and start-state rules. The native GEMV
-also traps if an item has no kernel for its rate and rows per lane.
+also traps on both CUDA and HIP if an item has no kernel for its rate and
+rows per lane, or if `item.ncols` is negative or exceeds `max_cols`.
 
 The GEMV applies the FP32 row scale once. When one item covers all columns,
 the kernel scales its completed sum. When items split the columns, they add

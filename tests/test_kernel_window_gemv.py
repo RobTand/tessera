@@ -238,6 +238,39 @@ torch.cuda.synchronize()
 
 
 @cuda
+@pytest.mark.parametrize(
+    "cols,cols_per_item,item_idx,bad_ncols",
+    [
+        pytest.param(2, 1, 0, 2, id="over-max-cols"),
+        pytest.param(3, 1, 1, 2, id="over-max-cols-prefetch"),
+        pytest.param(1025, 1024, 0, 1025, id="over-max-cols-xs0"),
+        pytest.param(2, 1, 0, -1, id="negative"),
+    ],
+)
+def test_native_gemv_refuses_invalid_item_ncols(cols, cols_per_item, item_idx, bad_ncols):
+    probe = f"""
+import torch
+from tessera import kernel_window_gemv as kg
+cols = {cols}
+x = torch.ones(1, cols, dtype=torch.bfloat16, device="cuda")
+body = torch.zeros(1, cols, dtype=torch.uint8, device="cuda")
+plan = kg.Plan(blocks=1, cols_per_item={cols_per_item}, balanced=False)
+unit = kg.prepare_value_unit(body, (4,) * cols, 14, x.new_ones(1 << 14), plan=plan)
+assert unit.items_for(1)[1] == {cols_per_item}
+assert kg.window_gemv(unit, x).item() == cols
+unit.items[{item_idx}, 3] = {bad_ncols}
+print("launching bad ncols {bad_ncols}", flush=True)
+kg.window_gemv(unit, x)
+torch.cuda.synchronize()
+"""
+    _assert_native_gemv_traps(
+        probe,
+        f"launching bad ncols {bad_ncols}",
+        f"the native GEMV returned normally for item.ncols={bad_ncols} (max_cols={cols_per_item})",
+    )
+
+
+@cuda
 def test_prepare_refuses_rate_three_and_names_the_fallback():
     kg = _kg()
     body, codes = _synthetic(512, 8, (3,) * 8)
