@@ -8,6 +8,9 @@ import pytest
 import importlib.util
 from pathlib import Path
 
+from kda_probe_durability_support import observe_publication
+
+
 @pytest.fixture
 def probe():
     path = Path(__file__).resolve().parents[1] / "experiments/kda/conv_progress.py"
@@ -15,24 +18,6 @@ def probe():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
-
-
-def observe_publication(probe, monkeypatch):
-    events = []
-    fsync, replace = probe.os.fsync, probe.os.replace
-
-    def synced(fd):
-        kind = "directory" if stat.S_ISDIR(probe.os.fstat(fd).st_mode) else "file"
-        fsync(fd)
-        events.append(kind)
-
-    def renamed(source, target):
-        replace(source, target)
-        events.append("replace")
-
-    monkeypatch.setattr(probe.os, "fsync", synced)
-    monkeypatch.setattr(probe.os, "replace", renamed)
-    return events
 
 
 def test_partial_progress_waits_for_durable_published_name(probe, monkeypatch, tmp_path):

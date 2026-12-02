@@ -111,7 +111,7 @@ def _read_arm(capture_dir, arm, sample, armed, worker):
 
 
 def _count_operations(profile, capture):
-    from experiments.full_engine_timing_observation import count_gpu_operations
+    from experiments.full_engine_timing_witness import count_gpu_operations
     return count_gpu_operations(profile, capture)
 
 
@@ -142,7 +142,7 @@ def _rank_terms(arms, samples):
 
 
 def build_tp2_timing_observation(capture_dir, *, launch_dir=None):
-    from experiments.full_engine_timing_observation import host_exclusivity, _parse_vitals, worker_exclusivity
+    from experiments.full_engine_timing_witness import host_exclusivity, _parse_vitals, worker_exclusivity
 
     capture_dir = Path(capture_dir)
     plan = json.loads((capture_dir / "observer-plan.json").read_text())

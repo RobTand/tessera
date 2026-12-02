@@ -18,6 +18,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "experiments", 
 from fragment_synth import make_stack  # noqa: E402
 
 from tessera import regdirect_routed as rr  # noqa: E402
+from tessera.regdirect_binding import RegDirectClassKernel  # noqa: E402
 from tessera import routed_fused as rf  # noqa: E402
 
 E, TOP_K, HIDDEN, INTER, LIMIT = 6, 2, 512, 256, 10.0
@@ -47,7 +48,7 @@ def _layer(device):
     require_native_fp8_quant("tests/test_regdirect_op_cuda.py")
     stacks = {0: rr.FragmentStack(**make_stack(0, E, INTER, HIDDEN // 32, [(4, 3, 8), (3, 3, 16), (4, 4, 16)] * 2, 11, device)),
               2: rr.FragmentStack(**make_stack(2, E, HIDDEN, INTER // 64, [(4, 3, 2), (3, 3, 4), (4, 4, 4)] * 2, 12, device))}
-    kernel = rr.RegDirectClassKernel(E, TOP_K, device)
+    kernel = RegDirectClassKernel(E, TOP_K, device)
     parameters = {"regdirect": {m: st.planes() for m, st in stacks.items()}}
     return stacks, kernel, regdirect_op.bind(parameters, kernel, device)
 

@@ -20,7 +20,7 @@ from tessera.fp4_arithmetic import (
     derive_packed_stock_bound,
     stock_magnitude_upper,
 )
-from test_fp4_arithmetic_attestation import packed_shapes_fixture_report
+from fp4_arithmetic_attestation_support import packed_shapes_fixture_report
 
 
 def test_fixed_tolerance_would_refuse_a_correct_cancellation_result():
