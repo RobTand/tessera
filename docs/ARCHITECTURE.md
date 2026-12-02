@@ -261,7 +261,7 @@ Documentation-only gate changes run the fast standalone, packaging and provenanc
 
 The workflow executes the tested Python event-identity decision before planning and uses its output for both final check names. Torch lanes require a CPU torch installation and zero uncollected modules at both runner and aggregate boundaries.
 
-The Bazel build described in `docs/bazel.md` derives one target per test file and CPU lane from dependency evidence (#1589). It shares the hosted pins and collection policy, including file inputs validated by the flaky-node table. Repository-wide Git checks use the uncached amd64 runner lane; hermetic actions use the amd64 pool or BuildBuddy hosted arm64 executors. The hosted gate remains active until the separate cutover.
+The Bazel build described in `docs/bazel.md` derives one target per test file and CPU lane from dependency evidence (#1589). It shares the hosted pins and collection policy, including file inputs validated by the flaky-node table. Repository-wide Git checks use the uncached amd64 runner lane; hermetic actions use the amd64 pool or BuildBuddy hosted arm64 executors.
 
 Final gate summaries report each CPU lane’s pass, failure, skip and uncollected counts, verbatim skip reasons, device details and zero CUDA allocation. CPU passes do not cover CUDA.
 
@@ -10474,7 +10474,7 @@ fallback one. A census (`tools/tessera_route_census.py`) that reads
 `gate` on authenticated Mergify batch drafts. Both run the tests bazel-diff
 selects on BuildBuddy, through Bazel (#1589): one target per test file and
 hosted lane, bytes-only and torch CPU, on amd64 per pull request and on amd64
-and arm64 after every merge. A hosted boundary job keeps the no-torch proofs
+and arm64 in the post-merge record. A hosted boundary job keeps the no-torch proofs
 and the budget and quarantine policies. Neither covers CUDA-gated tests.
 
 Bazel and Boundary use `remote_gate.py git-refs` to check the same tree and base.
@@ -10497,6 +10497,20 @@ cleanup tolerates only an already-removed marker. Other errors retain a safe
 stage and type, and interrupts propagate. A shallow or missing-object checkout
 fails before test execution. Budget overruns warn without changing the first
 verdict; assertions and hard TIMEOUTs fail without a rerun.
+
+After checkout, three Python checks run alongside Bazel. They check generated
+BUILD files, the lock export and population parity. The gate prints their output
+in command order. The PR gate also checks graph impact against a Git archive of
+the base. The initial PR runner and each selected shard use one Bazel command
+for their assigned tests and build targets. Bazel builds explicitly named manual
+tests and excludes them from execution. Each selected test must report a pass.
+On a nonzero Bazel exit, `inputs` lists the requested build targets. A build-only selection
+uses `bazel build`.
+
+The controller polls immediately. Pending responses on polls 1 through 5 start
+three-second waits. Later pending responses start five-second waits. Three
+consecutive API errors each allow a 15-second wait within the deadline.
+A successful poll resets the error count.
 
 `tools/ci/full_shard_plan.py` queries Bazel at the tested HEAD for fallback and
 post-merge runs. It partitions eligible rules and tests into six shards per
@@ -10548,8 +10562,12 @@ runner's key before publishing it to the automatic artifact directory. A
 missing key fails without publishing. Python 3.14 provides the standard-library
 zstd decoder for native and hosted required-key scans. Native bootstrap needs
 no pip: it selects the x86_64 or aarch64 CPython 3.14.0 build 20251014 archive
-from Astral uv 0.9.5 metadata, verifies its pinned SHA256, and replaces the
-process in place. Unknown machines fail closed. No installer child receives
+from Astral uv 0.9.5 metadata. The runner keeps the pinned archive and its
+extraction in a private cache for that machine and SHA256. Before reuse it
+authenticates the archive and checks installed files, permissions and links
+against its contents. It publishes a complete extraction before replacing
+the process in place. Scanner and bazel-diff downloads retry transient errors
+up to three times, including HTTP 408, 429 and 5xx responses. A checksum mismatch fails immediately. Unknown machines fail closed. No installer child receives
 a key. The byte-identical
 vendored scanner remains unchanged. Unscannable files are excluded with a
 diagnostic and the remaining set must pass a clean second scan; secret hits
