@@ -29,6 +29,7 @@ class Binding:
     w2: tuple
     no_padding: torch.Tensor
     calls: torch.Tensor
+    platform: str
     stages: torch.Tensor | None = None
 
     def enable_attestation(self):
@@ -70,9 +71,12 @@ def prepare(method, layer, runner):
             or m.num_local_experts != e or min(k, n) <= 0 or k % 64 or n % 64):
         return None
     q13 = getattr(layer, "w13_weight_packed", None)
-    if q13 is None or not q13.is_cuda or probed_platform_token(q13.device, torch) not in ("sm_120", "sm_121"):
+    if q13 is None or not q13.is_cuda:
         return None
     dev = q13.device
+    platform = probed_platform_token(dev, torch)
+    if platform not in ("sm_120", "sm_121"):
+        return None
     # The generic quantizer needs one FP32 residual per column and one warp-sum array.
     if 4 * max(k, n) + 32 > torch.cuda.get_device_properties(dev).shared_memory_per_block:
         return None
@@ -102,7 +106,7 @@ def prepare(method, layer, runner):
         logging.getLogger(__name__).warning("Stock NVFP4 T2 library unavailable: %s", exc)
         return None
     return Binding(*weights, torch.empty(0, dtype=torch.bool, device=dev),
-                   torch.empty(0, dtype=torch.int64, device=dev))
+                   torch.empty(0, dtype=torch.int64, device=dev), platform)
 
 
 def _profile_output(original):
@@ -131,6 +135,7 @@ def install():
                ("self", "layer", "x", "topk_weights", "topk_ids", "shared_experts", "shared_experts_input")
             or not isinstance(cls.is_monolithic, property)):
         return False
+    from .telemetry import emit_route
     from .stock_nvfp4_native import run
     from vllm.config import get_current_vllm_config
     from vllm.forward_context import get_forward_context
@@ -148,7 +153,11 @@ def install():
             pad = get_forward_context().is_padding
             output = run(x, topk_ids, topk_weights, b.w13, b.w2,
                           b.no_padding if pad is None else pad[:x.shape[0]], b.calls, b.stages)
-            layer.tessera_stock_launch = b.launch_identity()
+            launch = b.launch_identity()
+            emit_route(layer, kind="routed_moe", policy="stock_nvfp4", symbol=launch["symbol"],
+                       decoder=launch["decoder"], contract=launch["activation_contract"],
+                       shape=str(tuple(x.shape)), platform=b.platform)
+            layer.tessera_stock_launch = launch
             return output
 
     @wraps(original)

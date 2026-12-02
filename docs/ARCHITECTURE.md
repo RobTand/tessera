@@ -613,6 +613,25 @@ The reference rounds FP64 directly to BF16.
 If a CPU or GPU FP64 reduction leaves a residue at exact cancellation, the comparison checks the integer packed dot and rational global scales.
 The [Wave 1 measurement](measurements/2026-12-01-nvfp4-multi-term-reevaluation.md) covers the original implementation. The [Wave 2 GB10 measurement](measurements/2026-12-01-nvfp4-multi-term-wave2-gb10.md) compares both kernels on the same shapes and adds an eight-expert captured-token test. The [Wave 3 GB10 measurement](measurements/2026-12-01-nvfp4-multi-term-wave3-gb10.md) reports same-host timings for packed FP4 conversion and bulk L2 prefetch. The [Wave 4 GB10 measurement](measurements/2026-12-02-nvfp4-wave4-routed-vllm-gb10.md) records the root cause and fix for [issue 1950](https://github.com/RobTand/tessera/issues/1950), unified single-stream `routed_proj` microbenchmarks, and matched eager and CUDA-graph live vLLM HTTP quality, throughput, energy, and GPU counter attestation on `LFM2.5-8B-A1B`. The [Wave 5 GB10 measurement](measurements/2026-12-02-nvfp4-wave5-prefill-reuse-gb10.md) reports same-ID single-layer prefill microbenchmarks (`3.22×` at `M=512, T=2`), `ptxas`/SASS, dispatch, epilogue mutation, and strict-CUDA receipts, and matched Graph and Eager live vLLM HTTP serving (`128+128` and uncached `512+128`) with GPU counter attestation and live side-by-side Wave 5 vs Wave 4 bitwise MoE parity (`0/17,314` mismatched forwards). The [Wave 6 GB10 measurement](measurements/2026-12-02-nvfp4-wave6-prefill-gb10.md) reports Phase 1 ablations, same-host single-layer prefill microbenchmarks (`1,072.5 µs` realistic / `1,114.2 µs` synth at `M=512, T=2`; `1,005.4 µs` at `M=512, T=1`, beating Stock `1,041.5 µs`), `ptxas`/SASS zero-spill audit (`66` kernels), Rule 8 pre-fix and `epilogue_t2_interval` mutation receipts, and matched same-host (`sparklina`) Graph and Eager live vLLM HTTP serving (`128+128` and uncached `512+128`), KL, Wave 6 vs Wave 5 parity, and GPU counter attestation.
 
+### Stock-layout NVFP4 routed serving
+
+The general vLLM plugin installs the T2 adapter on the inspected IMG-N weight converter.
+At load it checks the stock method, runner, device, parallel sizes, activation and weight layout.
+The adapter accepts single-device BF16 SiLU experts on SM120 and SM121 with shared gate/up global scales.
+It retains the original packed parameters and views the linear scales as bytes.
+It calculates both weight multipliers and binds the native library before graph capture.
+Ineligible layers use the original stock converter with their original parameters.
+
+The routed operator is `tessera::stock_nvfp4_routed_moe_t2`.
+Its decoder is `stock_nvfp4_multi_term_t2`. It uses two `e2m1_group16_ue4m3_dynamic_t2` terms.
+The forward uses the router's weights, indices and device padding mask on the current stream.
+For IMG-N ShortConv layers in the same model, the adapter copies the stock profile result to the caller's output.
+
+An observer can enable per-layer counters before capture. The reducer reports calls and token counts.
+The two projection kernels report `[w13_hi, w13_lo, w2_hi, w2_lo]` for active logical routes.
+Each instrumented epilogue counts its live accumulator rows in one output tile.
+The uninstrumented kernels omit the votes and atomic additions.
+
 ## Register-direct routed kernel (stage 1; not selected)
 
 `tessera.regdirect_routed` owns the register-direct routed T-8 kernel (`serving/csrc/regdirect_routed.cu`).
