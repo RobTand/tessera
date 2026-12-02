@@ -239,6 +239,42 @@ def test_route_graph_replays_new_ids(rd):
         assert index.superblocks(16).tolist() == [0, *blocks.tolist()]
 
 
+def test_routed_projections_replay_new_experts(rd):
+    torch = live()
+    from tessera.rdna_quant import e2m1_group16_ue4m3_static
+
+    # Constant positive operands give exact FP32 partial sums for each slice count.
+    source, _, _ = sample((4,) * 64, n=1024, l=12)
+    unit = replace(source, codes=torch.full_like(source.codes, 0x22),
+                   scale_lut=torch.full_like(source.scale_lut, 0x38))
+    experts = [replace(unit, global_scale=(e + 1) / 1024) for e in range(4)]
+    gu = rd.repack_a4_stack([(u, u) for u in experts]).to("cuda")
+    down = rd.repack_a4_stack([(u,) for u in experts]).to("cuda")
+    ids = torch.zeros((4, 1), device="cuda", dtype=torch.int32)
+    rw = torch.ones_like(ids, dtype=torch.float32)
+    codes = torch.full((4, 512), 0x22, device="cuda", dtype=torch.uint8)
+    scales = torch.full((4, 64), 0x38, device="cuda", dtype=torch.uint8)
+
+    def project():
+        routes = rd.route(ids, rw, len(experts))
+        gate = rd.routed_gate_up(gu, codes, scales, routes)
+        ac, sc = e2m1_group16_ue4m3_static(gate, 1.)
+        return routes.superblocks(16), gate, rd.routed_down(down, ac, sc, routes)
+
+    skew = project()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        replay = project()
+    for current, items in (([3, 1, 0, 2], 4), ([0, 0, 0, 0], 1)):
+        ids.copy_(torch.tensor(current, dtype=ids.dtype).reshape_as(ids))
+        eager = project()
+        assert eager[0][-1].item() == items
+        if items == 4:
+            assert all(not torch.equal(before, after) for before, after in zip(skew[1:], eager[1:]))
+        graph.replay()
+        assert all(torch.equal(actual, expected) for actual, expected in zip(replay, eager))
+
+
 def test_gfx1201_gfx1151_split_k(rd):
     torch = live()
     # Powers of two and small integers give exact FP32 sums in either reduction order.
@@ -384,8 +420,8 @@ def test_skewed_expert_tile_widths(rd):
     torch = pytest.importorskip("torch")
     ids = torch.tensor([[2]] * 33 + [[3]], dtype=torch.int32)
     index = rd.route(ids, torch.ones_like(ids, dtype=torch.float32), 16)
-    for width, live in ((16, 4), (32, 3), (64, 2)):
-        assert index.superblocks(width)[-1].item() == live
+    for width, hot in ((16, 3), (32, 2), (64, 1)):
+        assert index.superblocks(width).tolist() == [0, 0, 0, hot] + [hot + 1] * 13
     with pytest.raises(GrammarError, match="expert_ids must be int32 or int64"):
         rd.route(ids.to(torch.int8), torch.ones_like(ids).float(), 256)
 

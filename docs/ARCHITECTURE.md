@@ -611,6 +611,8 @@ activation once and updates each projection's own FP32 accumulator.
 Only the current word load in single-M-tile compute kernels on `gfx1201` uses
 the non-temporal hint. Both devices cache history loads. On `gfx1151`, each lane
 unpacks all 16 activation nibbles in K order from its eight input bytes.
+The ISA audit checks Wave32, zero static LDS, zero private bytes and zero
+register spills. It reports VGPR use for each compiled kernel and reducer.
 
 Dense and routed down use 16, 32 or 64 activation rows per tile. Gate/up uses
 16 or 32. Eager routing adds width `bm` when `peak > bm // 2`. The largest

@@ -12,20 +12,22 @@ int main() {
     auto resident = [](int) { return 12; };
     auto small = launch_shape(256, 16, 16, 1, 64, 16, false, 32, resident);
     assert(small.splits == 2 && small.blocks == 64);
-    for (unsigned splits : {1u, 2u}) {
-        int seen[2][3][4] = {};
-        for (unsigned y = 0; y < 4; ++y) for (unsigned x = 0; x < 3; ++x) {
-            auto range = work_range(x, 3, y, 4, splits, 4);
-            assert(range.item < 3 && range.first < 4);
-            for (unsigned idx = 4 * range.item + range.first; idx < 12; idx += range.stride)
-                ++seen[y % splits][idx / 4][idx % 4];
+    auto routed = launch_shape(512, 16, 16, 1, 256, 16, false, 32, resident);
+    assert(routed.splits == 8 && routed.blocks == 128);
+    for (unsigned items : {2u, 4u, 8u, 16u}) {
+        unsigned splits = slice_count(items * 8, routed.capacity, routed.splits);
+        assert(splits == 16 / items);
+        // Include a persistent grid narrower than the live item count.
+        for (unsigned blocks : {1u, 3u, routed.blocks}) {
+            int visits[8][16][8] = {};
+            for (unsigned y = 0; y < unsigned(routed.splits); ++y) for (unsigned x = 0; x < blocks; ++x) {
+                auto range = work_range(x, blocks, y, routed.splits, splits, 8);
+                for (unsigned idx = 8 * range.item + range.first; idx < items * 8; idx += range.stride)
+                    ++visits[y % splits][idx / 8][idx % 8];
+            }
+            for (unsigned y = 0; y < splits; ++y) for (unsigned i = 0; i < items; ++i)
+                for (int count : visits[y][i]) assert(count == 1);
         }
-        for (unsigned slice = 0; slice < splits; ++slice)
-            for (auto& item : seen[slice]) for (int visits : item) assert(visits == 1);
-    }
-    for (unsigned x = 0; x < 12; ++x) {
-        auto range = work_range(x, 12, 0, 1, 1, 6);
-        assert(range.item * 6 + range.first == x && range.stride == 12);
     }
     for (int wgps : {20, 32}) {
         auto plan = [=](int rows, int m, int g, int proj) {
@@ -69,13 +71,12 @@ int main() {
             assert(routed.mt * 16 == bm && routed.splits == 1);
         }
     }
-    for (int alu : {4, 8, 14, 16}) for (int window : {10, 11, 12}) for (int nt : {1, 2}) {
-        auto bytes = table_bytes(window, nt);
-        bool stage = fits_scale_table(alu, 65536, bytes);
-        assert(stage == (131072 / (bytes + 512) >= unsigned(alu)));
-        assert(blocks_per_wgp(alu, 65536, bytes + 512 * stage) == blocks_per_wgp(alu, 65536, bytes));
+    for (int alu : {4, 8, 14, 16}) for (int window : {10, 11, 12, 13, 14}) for (int nt : {1, 2}) {
+        unsigned bytes = table_bytes(window, nt);
+        unsigned resident = 131072 / bytes;
+        assert(blocks_per_wgp(alu, 65536, bytes) == int(resident < unsigned(alu) ? resident : alu));
+        assert(fits_scale_table(alu, 65536, bytes) == (131072 / (bytes + 512) >= unsigned(alu)));
     }
-
 }
 #else
 #define TESSERA_RDNA_STANDALONE
@@ -187,7 +188,7 @@ __global__ void reference_dots(const uint16_t* acts, const uint16_t* weights, co
 }
 
 static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_only = false, bool global_table = false, float limit = 2.117f, int G = 8, int N = 70,
-                     int live_slices = 0, int guard = 0, int partial_offset = 0) {
+                     int live_slices = 0, int guard = 0, int partial_offset = 0, bool expect_collapse = false) {
     const int T = (N + 63) / 64;
     const int K = 16 * G;
     const int top = E == 1 ? 1 : 3, routes = M * top, size = 1 << L;
@@ -206,8 +207,9 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
     std::vector<uint8_t> scale_plane(E*T*P*G*32), lut(E*P*16), ws(E*P*N*G);
     std::vector<float> scales(E * P);
     for (auto& x : lut) x = 0x30 + gen() % 16;
+    if (expect_collapse) std::fill(lut.begin(), lut.end(), 0x38);
     for (auto& x : scale_plane) x = uint8_t(gen());
-    const bool positive_splits = rdna3 && shape.splits > 1;
+    const bool positive_splits = expect_collapse || (rdna3 && shape.splits > 1);
     for (auto& x : tables) x = uint8_t(gen()) & (positive_splits ? 0x77 : 0xff);
     for (auto& x : scales) x = (int(gen() % 23) + 3) * .0713f;
     for (int e = 0; e < E; ++e) {
@@ -285,6 +287,7 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
     std::vector<uint8_t> x(xrows * K/2), as(xrows * G);
     for (auto& v : x) v = uint8_t(gen()) & (positive_splits ? 0x77 : 0xff);
     for (auto& v : as) v = 0x30 + gen() % 16;
+    if (expect_collapse) std::fill(as.begin(), as.end(), 0x38);
     for (auto& v : weights) v = (1 + gen() % 9) * .0931f;
     // Canaries surround the output. In particular M=0 must leave both intact.
     if (!guard) guard = N % 4 == 0 ? 4 : 1;
@@ -300,21 +303,31 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
         shape.blocks = prefix.back();
         shape.capacity = live_slices * prefix.back() * T;
     }
-    Buffer<float> partials(std::vector<float>(shape.splits == 1 ? 0 : partial_offset + shape.splits * P * routes * N, NAN));
+    const std::vector<float> unwritten(shape.splits == 1 ? 0 : partial_offset + shape.splits * P * routes * N, NAN);
+    Buffer<float> partials(unwritten);
     if (partials.size) a.partials = partials.ptr + partial_offset;
     check(launch(a, P, NT, false, nullptr, shape));
     auto actual = out.read();
+    if (expect_collapse) {
+        int live = slice_count(int64_t(prefix.back()) * T, shape.capacity, shape.splits);
+        if (live >= shape.splits) {
+            std::fprintf(stderr, "expected live K slices below %d, got %d\n", shape.splits, live);
+            std::exit(1);
+        }
+        live_slices = live;
+    }
     if (live_slices) {
         auto values = partials.read();
         int written = live_slices == 1 ? 0 : live_slices * P * routes * N;
         for (int i = 0; i < int(values.size()); ++i)
-            if (std::isfinite(values[i]) != (i >= partial_offset && i < partial_offset + written)) {
+            if ((i >= partial_offset && i < partial_offset + written) ? !std::isfinite(values[i]) : !std::isnan(values[i])) {
                 std::fprintf(stderr, "live slices %d wrote unexpected partial at %d\n", live_slices, i);
                 std::exit(1);
             }
     }
     if (shape.splits > 1) {
         for (int slices : {2, 1}) {
+            check(hipMemcpy(partials.ptr, unwritten.data(), unwritten.size() * sizeof(float), hipMemcpyHostToDevice));
             check(hipMemcpy(out.ptr, expected.data(), expected.size() * sizeof(uint16_t), hipMemcpyHostToDevice));
             shape.splits = slices;
             check(launch(a, P, NT, false, nullptr, shape));
@@ -412,7 +425,7 @@ int main() {
     for (int L : {10, 12, 14}) for (int M : {64, 128}) {
         LaunchShape s;
         check(device_shape(0, L, 1, 4096, M, 1, 1, 256, 0, false, s));
-        std::printf("dense N=K=4096 L=%d M=%d BM=%d SK=%d blocks=%u\n", L, M, 16*s.mt, s.splits, s.blocks);
+        std::printf("dense N=K=4096 L=%d M=%d BM=%d SK=%d blocks=%u scale_table=%d\n", L, M, 16*s.mt, s.splits, s.blocks, int(s.scale_table));
     }
     for (int L : {10, 11, 12, 13, 14}) for (int P : {1, 2})
         for (int tables = 1; tables <= P; ++tables) exercise(L, 4, P, tables, 0, 0, true);
@@ -428,6 +441,9 @@ int main() {
     for (int m : {1, 2, 4, 8, 16, 32, 64, 128})
         for (int p : {1, 2}) exercise(14, 1, p, 1, m, 0, false, true, INFINITY, 35);
     for (int p : {1, 2}) exercise(14, 4, p, p, 65, p == 1, false, false, INFINITY, 64, 132);
+    // Fifteen routes admit two slices at G=64. G=256 admits eight before the live prefix.
+    exercise(12, 4, 2, 2, 5, 0, false, false, INFINITY, 64, 1024);
+    exercise(12, 4, 2, 2, 5, 0, false, false, INFINITY, 256, 1024, 0, 0, 0, true);
     for (int live : {1, 2}) exercise(12, 4, 2, 2, 2, 0, false, false, INFINITY, 32, 256, live);
     for (int p : {1, 2}) {
         exercise(12, 1, p, 1, 4, 0, false, true, INFINITY, 32, 132);
