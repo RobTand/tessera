@@ -2965,27 +2965,11 @@ PLATFORM_BACKING_STATES = (PLATFORM_BACKED, PLATFORM_UNBACKED, PLATFORM_UNSTATED
 
 def platform_execution_contract(family: str, platform: str, contract: Mapping[str, Any] | None = None,
                                 *, activation_contract: str | None = None) -> tuple[str, str | None]:
-    """Read the operator backing state. An omitted ID selects the legacy family default.
+    """Return the platform backing state and the backed activation ID, if any.
 
-    Returns ``(state, activation_contract)`` where ``state`` is one of
-    :data:`PLATFORM_BACKING_STATES`:
-
-    * ``backed`` -- the platform's ``executes`` entry names an activation
-      contract, and it is that route's own constant.  The contract string is
-      returned beside it so a caller can stamp what it was told rather than
-      re-derive it.
-    * ``unbacked`` -- the entry is present and null.  The platform is declared
-      and this family is attested as having no native route on it.
-    * ``unstated`` -- the platform is not declared, or the platform entry
-      carries no ``executes`` key (every contract before the platform axis,
-      i.e. ``contract_version`` 22 and earlier).  Nothing is attested either
-      way; the contract is ``None``.
-
-    The read is deliberately tolerant of a malformed table: this is consulted
-    on a model-load hot path, and the document's SHAPE is validated once, by
-    ``validate_serving_contract``, not again on every Linear.  A table that
-    cannot be read the way this expects yields ``unstated`` -- the state that
-    changes no behaviour -- and the validator is what refuses it.
+    An omitted or legacy ID reads the family's `executes` entry. Null means unbacked.
+    A nondefault ID reads the family's `activation_contracts` list. Membership means
+    backed and absence means unbacked. Missing platform or lookup tables mean unstated.
     """
     if family not in _FAMILY_TO_ROUTE:
         raise KeyError(
