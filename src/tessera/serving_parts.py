@@ -265,6 +265,8 @@ def dense_resident_bytes_resident_mode(family: str, rows: int, cols: int,
     The old expanded tensor formula is available only for an explicitly named
     reference decoder; missing native layout must never silently price it.
     """
+    if family not in ("TESSERA_BF16", "TESSERA_FP8", "TESSERA_NVFP4"):
+        raise ValueError(f"no resident-mode accounting for family {family!r}")
     scale_bytes = static_input_scale_bytes(family, activation_contract)
     if family == "TESSERA_NVFP4":
         if decoder == "torch_window":
@@ -301,8 +303,6 @@ def dense_resident_bytes_resident_mode(family: str, rows: int, cols: int,
         if role_rows != rows:
             raise ValueError("native E2M1 WINDOW role rows do not cover the fused module")
         return total
-    if family not in ("TESSERA_BF16", "TESSERA_FP8"):
-        raise ValueError(f"no resident-mode accounting for family {family!r}")
     if decoder == "torch_window":
         return rows * cols * (2 if family == "TESSERA_BF16" else 1) + rows * 4
     if decoder != "native":
