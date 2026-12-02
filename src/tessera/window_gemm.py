@@ -247,6 +247,24 @@ def _window_gemm_kernel(
     )
 
 
+def _require_disjoint_out(out: torch.Tensor, prepared, **operands) -> None:
+    """Check the byte ranges of the contiguous output and the input views."""
+    start = out.data_ptr()
+    end = start + out.nbytes
+    for name, tensor in (vars(prepared) | operands).items():
+        if not isinstance(tensor, torch.Tensor) or not tensor.numel() or tensor.device != out.device:
+            continue
+        first = tensor.data_ptr()
+        if first >= end:
+            continue
+        size = tensor.nbytes
+        if not tensor.is_contiguous():
+            span = sum((n - 1) * stride for n, stride in zip(tensor.shape, tensor.stride()))
+            size = (span + 1) * tensor.element_size()
+        if start < first + size:
+            raise GrammarError(f"out overlaps {name}")
+
+
 @dataclasses.dataclass(frozen=True)
 class PreparedWindowGemm:
     """The frozen bundle: constants, geometry, default launch shape.  For
@@ -356,6 +374,9 @@ class PreparedWindowGemm:
         else:
             x_in = x_perm
         e4m3_lut = e4m3_fp16_lut(self.device) if fp8_as_f16 else self.scale
+        if out is not None:
+            _require_disjoint_out(out, self, x=x, a_scale=a_scale, xq=x_in,
+                                  activation_scale=a, e4m3_lut=e4m3_lut)
         grid = (triton.cdiv(self.rows, bn), triton.cdiv(m, bm))
         _window_gemm_kernel[grid](
             self.words, self.table, self.codes, self.native, x_in, y,

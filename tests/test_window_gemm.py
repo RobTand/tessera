@@ -308,6 +308,34 @@ def test_window_gemm_e4m3_launch_dispatch_fp16_vs_native(monkeypatch):
     assert meta["FP8"] is False and meta["FP8_AS_F16"] is False
 
 
+@pytest.mark.parametrize("operand", ["x", "table", "a_scale"])
+def test_dense_refuses_overlapping_out(operand):
+    unit = _make(16, 16, (4,) * 16, device="cpu")[0]
+    prepared = wg.prepare_window_gemm(unit)
+    x = torch.ones(1, 16, dtype=torch.bfloat16)
+    scale = None
+    if operand == "a_scale":
+        prepared = dataclasses.replace(prepared, family="e4m3")
+        x = x.to(torch.float8_e4m3fn)
+        scale = torch.ones(1)
+    plane = {"x": x, "table": prepared.table, "a_scale": scale}[operand]
+    backing = torch.ones(plane.nbytes + 32, dtype=torch.uint8)
+    view = backing[4:4 + plane.nbytes].view(plane.dtype).view_as(plane).copy_(plane)
+    if operand == "table":
+        prepared = dataclasses.replace(prepared, table=view)
+    elif operand == "x":
+        x = view
+    else:
+        scale = view
+    out = backing[:32].view(torch.bfloat16).reshape(1, 16)
+    before = backing.clone()
+    with patch.object(wg._window_gemm_kernel, "run") as launch:
+        with pytest.raises(GrammarError, match=f"out overlaps {operand}"):
+            prepared(x, a_scale=scale, out=out)
+    launch.assert_not_called()
+    assert torch.equal(backing, before)
+
+
 @pytest.mark.parametrize("mode", ["dense", "preserve", "reduce", "route_input"])
 def test_window_row_products_fit_int64(mode):
     """Check the compiled products for row 32768 at stride 65536."""

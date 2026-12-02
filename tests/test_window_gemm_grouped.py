@@ -22,6 +22,7 @@ bf16 first only under ``round_routes=True``.  Nothing is fitted.
 import inspect
 import re
 import sys
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -143,6 +144,37 @@ def test_grouped_expert_word_count_fits_its_header():
     unit.rep.words = torch.empty(1 << 31, dtype=torch.int32, device="meta")
     with pytest.raises(GrammarError, match="total_words"):
         wgg.prepare_grouped_window_gemm([unit])
+
+
+@pytest.mark.parametrize("preserve", [False, True])
+@pytest.mark.parametrize("operand", ["routing_weights", "x", "expert_ids", "a_scale", "table_all"])
+def test_grouped_refuses_overlapping_out(cpu_stack, preserve, operand):
+    p = cpu_stack
+    if operand == "a_scale":
+        unit = Expert(16, 16, (4,) * 16, 7, device="cpu", family="e4m3").unit
+        p = wgg.prepare_grouped_window_gemm([unit], quantizer=None)
+    x_dtype = torch.float8_e4m3fn if operand == "a_scale" else torch.bfloat16
+    args = dict(x=torch.zeros((1, p.cols), dtype=x_dtype),
+                expert_ids=torch.zeros((1, 1), dtype=torch.int32),
+                routing_weights=torch.ones((1, 1), dtype=torch.float32))
+    if operand == "a_scale":
+        args["a_scale"] = torch.ones(1)
+    plane = p.table_all if operand == "table_all" else args[operand]
+    out_dtype = torch.bfloat16 if preserve else torch.float32
+    backing = torch.full((plane.nbytes + 4 * p.rows + 8,), 113, dtype=torch.uint8)
+    view = backing[4:4 + plane.nbytes].view(plane.dtype).view(plane.shape).copy_(plane)
+    if operand == "table_all":
+        p = replace(p, table_all=view)
+    else:
+        args[operand] = view
+    shape = (1, 1, p.rows) if preserve else (1, p.rows)
+    out = backing.view(out_dtype)[4 // out_dtype.itemsize - 1:][:p.rows].view(shape)
+    before = backing.clone()
+    with patch.object(wgg._grouped_window_gemm_kernel, "run") as launch:
+        with pytest.raises(GrammarError, match=f"out overlaps {operand}"):
+            p(**args, out=out, preserve=preserve)
+    launch.assert_not_called()
+    assert torch.equal(backing, before)
 
 
 def test_grouped_e4m3_launch_dispatch_fp16_vs_native(cpu_stack, monkeypatch):

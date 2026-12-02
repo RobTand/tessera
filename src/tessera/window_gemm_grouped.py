@@ -76,6 +76,7 @@ from .window_geometry import TILE_ROWS, require_block_sizes
 from .window_gemm import (
     _decode_e4m3_bytes,
     _load_activation_tile,
+    _require_disjoint_out,
     e4m3_fp16_lut,
     prepare_window_gemm,
     uses_fp16_e4m3_operands,
@@ -294,8 +295,6 @@ class PreparedGroupedWindowGemm:
             raise GrammarError("expert_ids and routing_weights must share [T, top_k]")
         if expert_ids.device != self.device or routing_weights.device != self.device:
             raise GrammarError("routing tensors must live on the compute device")
-        if routing_weights.dtype != torch.float32:
-            routing_weights = routing_weights.float()
         t_tokens, top_k = expert_ids.shape
         if preserve and route_input:
             raise GrammarError(
@@ -312,6 +311,7 @@ class PreparedGroupedWindowGemm:
             shape = (0, top_k, self.rows) if preserve else (0, self.rows)
             return torch.empty(shape, dtype=torch.bfloat16, device=self.device)
 
+        input_scale = a_scale
         if self.family == "value":
             if x.dtype != torch.bfloat16 or a_scale is not None:
                 raise GrammarError("the value family takes a bf16 x and no activation scale")
@@ -356,40 +356,31 @@ class PreparedGroupedWindowGemm:
         if ids.dtype not in (torch.int32, torch.int64):
             raise GrammarError("expert_ids must be int32 or int64")
         ids = ids.to(torch.int64)
-        rw = routing_weights.reshape(-1).contiguous()
         p = int(ids.numel())
+        shape = (t_tokens, top_k, self.rows) if preserve else (t_tokens, self.rows)
+        dtype = torch.bfloat16 if preserve else torch.float32
+        result = torch.empty(shape, dtype=dtype, device=self.device) if out is None else out
+        fp8_as_f16 = fp8 and uses_fp16_e4m3_operands(self.device)
+        e4m3_lut = e4m3_fp16_lut(self.device) if fp8_as_f16 else self.scale_all
+        if out is not None:
+            if out.shape != shape or out.dtype != dtype or out.device != self.device:
+                raise GrammarError(f"out must be {dtype} {shape} on {self.device}")
+            if not out.is_contiguous():
+                raise GrammarError("out must be contiguous for row-major output")
+            _require_disjoint_out(out, self, x=x, expert_ids=expert_ids, routing_weights=routing_weights,
+                                  a_scale=input_scale, xq=xq, activation_scale=a_scale, e4m3_lut=e4m3_lut)
 
-        if preserve:
-            result = (torch.empty(t_tokens, top_k, self.rows, dtype=torch.bfloat16,
-                                  device=self.device) if out is None else out)
-            if result.shape != (t_tokens, top_k, self.rows) \
-                    or result.dtype != torch.bfloat16 or result.device != self.device:
-                raise GrammarError(
-                    f"out must be bf16 [{t_tokens}, {top_k}, {self.rows}] on {self.device}"
-                )
-            if not result.is_contiguous():
-                raise GrammarError("out must be contiguous; the kernel writes row-major")
-        else:
-            result = (torch.zeros(t_tokens, self.rows, dtype=torch.float32, device=self.device)
-                      if out is None else out)
-            if result.shape != (t_tokens, self.rows) or result.dtype != torch.float32 \
-                    or result.device != self.device:
-                raise GrammarError(f"out must be fp32 [{t_tokens}, {self.rows}] on {self.device}")
-            if not result.is_contiguous():
-                raise GrammarError("out must be contiguous; the kernel accumulates row-major")
-            result.zero_()          # overwrite semantics: the caller's buffer is consumed
-
+        order = torch.argsort(ids, stable=True)
+        rw_sorted = routing_weights.float().reshape(-1)[order].contiguous()
+        if not preserve:
+            result.zero_()
         if p:
             counts = torch.zeros(self.experts, dtype=torch.int32, device=self.device)
             counts.scatter_add_(0, ids, torch.ones_like(ids, dtype=torch.int32))
             offsets = torch.zeros(self.experts + 1, dtype=torch.int32, device=self.device)
             offsets[1:] = torch.cumsum(counts, 0)
-            order = torch.argsort(ids, stable=True)
             flat_sorted = order.to(torch.int32).contiguous()
-            rw_sorted = rw[order].contiguous()
-            fp8_as_f16 = fp8 and uses_fp16_e4m3_operands(self.device)
             xq_in = xq.view(torch.uint8) if fp8_as_f16 else xq
-            e4m3_lut = e4m3_fp16_lut(self.device) if fp8_as_f16 else self.scale_all
             grid = (self.experts, triton.cdiv(self.rows, self.block_n),
                     triton.cdiv(p, self.block_m))
             _grouped_window_gemm_kernel[grid](
