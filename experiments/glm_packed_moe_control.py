@@ -18,7 +18,7 @@ import time
 import traceback
 
 from experiments.glm_native_construction import digest, install, plain, scheme_for, write
-from experiments.glm_repeated_expert_control import error
+from experiments.glm_expert_comparison import compare, error as error
 
 
 def checked(row):
@@ -55,13 +55,6 @@ def checkpoint_quant_config(binding, expected_quantization):
         'research_selected_moe': quantization['research_selected_moe'],
         'quantization_sha256': hashlib.sha256(json.dumps(quantization,
             sort_keys=True,separators=(',',':')).encode()).hexdigest()}
-
-
-def compare(got, expected):
-    if got.numel() == expected.numel() == 0:
-        assert got.shape == expected.shape and got.dtype == expected.dtype
-        return {'finite':True,'max_abs':0.,'relative_l2':0.}
-    return error(got,expected)
 
 
 def memory():

@@ -21,35 +21,36 @@ tensor seconds apart in one process.  That is what
 """
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
 from tessera import window_viterbi as wv
 from tessera.encode import viterbi_window
 
-# (BL, BC, WARPS) -- the incumbent, a wider column tile, a taller class tile,
-# and one that overshoots ``low`` on the 12-bit shape so ``mask_l`` is
-# exercised rather than assumed.
+GB10 = SimpleNamespace(multi_processor_count=48, warp_size=32)
+# The largest override extends past the class boundary on the 12-bit input.
 TILES = [(128, 2, 4), (128, 8, 4), (256, 4, 8), (64, 4, 2), (1024, 4, 8)]
 
 
 def test_an_unset_knob_is_the_derived_tile():
     for low, n in ((2048, 192), (1024, 64), (256, 8)):
-        assert wv._resolve_tile_best(low, n) == wv._tile_best(low, n)
+        assert wv._resolve_tile_best(low, n, GB10) == wv._tile_best(low, n, GB10)
 
 
 def test_an_empty_knob_is_the_derived_tile(monkeypatch):
     monkeypatch.setenv(wv._BEST_TILE_ENV, "")
-    assert wv._resolve_tile_best(2048, 192) == wv._tile_best(2048, 192)
+    assert wv._resolve_tile_best(2048, 192, GB10) == wv._tile_best(2048, 192, GB10)
 
 
 def test_a_set_knob_is_taken_verbatim(monkeypatch):
     monkeypatch.setenv(wv._BEST_TILE_ENV, "256,4,8")
-    assert wv._resolve_tile_best(2048, 192) == (256, 4, 8)
+    assert wv._resolve_tile_best(2048, 192, GB10) == (256, 4, 8)
     # Not clamped to the problem.  The kernel masks, and clamping would
     # silently collapse two arms of a screen onto one point.
     monkeypatch.setenv(wv._BEST_TILE_ENV, "4096,16,8")
-    assert wv._resolve_tile_best(2048, 192) == (4096, 16, 8)
+    assert wv._resolve_tile_best(2048, 192, GB10) == (4096, 16, 8)
 
 
 @pytest.mark.parametrize("raw,says", [
@@ -66,7 +67,7 @@ def test_a_set_knob_is_taken_verbatim(monkeypatch):
 def test_a_bad_knob_is_refused_by_name(monkeypatch, raw, says):
     monkeypatch.setenv(wv._BEST_TILE_ENV, raw)
     with pytest.raises(ValueError) as exc:
-        wv._resolve_tile_best(2048, 192)
+        wv._resolve_tile_best(2048, 192, GB10)
     assert wv._BEST_TILE_ENV in str(exc.value)
     assert says in str(exc.value)
 
@@ -85,6 +86,17 @@ cuda = pytest.mark.skipif(not torch.cuda.is_available(),
                           reason="the best-form step is a CUDA path")
 
 
+@cuda
+def test_column_budget_holds_two_buffers_of_class_minima(monkeypatch):
+    size, rate, columns = 1024, 3, 17
+    budget = 2 * (size >> rate) * columns * torch.float32.itemsize
+    monkeypatch.setattr(wv, "_L2_BUDGET", budget)
+    monkeypatch.setenv(wv._GRAPH_ENV, "0")
+    plan, _ = wv._plan_for_call(device=torch.device("cuda"), rows=2, cols=32,
+                                arity=1, size=size, rate=rate, chunk=32, has_weights=False)
+    assert plan.width == columns
+
+
 def _inputs(window_bits, rate, rows, cols, seed):
     g = torch.Generator().manual_seed(seed)
     targets = torch.randn(rows, cols, generator=g).cuda()
@@ -97,7 +109,7 @@ def _inputs(window_bits, rate, rows, cols, seed):
 @pytest.mark.parametrize("window_bits,rate,rows,cols", [
     (14, 3, 64, 192),        # the production rate, at the screened width
     (14, 4, 64, 64),         # the other production rate
-    (12, 3, 64, 130),        # a width the batch loop must split
+    (12, 3, 64, 130),        # partial tiles at the column boundary
 ])
 @pytest.mark.parametrize("graph", ["0", "1"])
 def test_every_tile_returns_the_same_bytes(monkeypatch, window_bits, rate,
@@ -107,7 +119,6 @@ def test_every_tile_returns_the_same_bytes(monkeypatch, window_bits, rate,
     wv.window_plan_cache_clear()
     ref_states, ref_sse = viterbi_window(targets, vectors, window_bits, rate,
                                          weights=weights, impl="reference")
-    monkeypatch.setenv(wv._BEST_FORM_ENV, "1")
     seen = {}
     for tile in TILES:
         monkeypatch.setenv(wv._BEST_TILE_ENV, ",".join(str(x) for x in tile))
@@ -118,10 +129,27 @@ def test_every_tile_returns_the_same_bytes(monkeypatch, window_bits, rate,
         # summation order has changed the thing the screen is comparing.
         assert sse == ref_sse, (tile, sse.hex(), ref_sse.hex())
         seen[tile] = sse.hex()
-    # And the derived default is one of the points, not a different answer.
+    # The derived tile must also match the reference.
     monkeypatch.delenv(wv._BEST_TILE_ENV, raising=False)
     states, sse = viterbi_window(targets, vectors, window_bits, rate,
                                  weights=weights, impl="fused")
     assert torch.equal(states, ref_states)
     assert sse == ref_sse, (sse.hex(), ref_sse.hex())
     assert len(set(seen.values())) == 1, seen
+
+
+@cuda
+@pytest.mark.parametrize("rate", [4, 5, 7, 8])
+def test_narrow_grid_supplies_each_sm_with_work(monkeypatch, rate):
+    """Each SM can run a tile when the 32-column input has enough classes."""
+    monkeypatch.setenv(wv._GRAPH_ENV, "1")
+    wv.window_plan_cache_clear()
+    targets, table, weights = _inputs(14, rate, 8, 32, seed=483)
+    args = targets, table, 14, rate, weights
+    states, sse = viterbi_window(*args)
+    ref, ref_sse = viterbi_window(*args, impl="reference")
+    assert torch.equal(states, ref)
+    assert sse.hex() == ref_sse.hex()
+    plan, = wv._window_maps()[0].values()
+    sm_count = torch.cuda.get_device_properties(targets.device).multi_processor_count
+    assert plan.bgrid[0] * plan.bgrid[1] >= sm_count

@@ -18209,6 +18209,10 @@
     "state": "CLOSED",
     "title": "P1: Impacted-test selection drops fixture dependencies, initializer re-exports, and pytest helper imports"
    },
+   "2150": {
+    "state": "OPEN",
+    "title": "[P1] Define window Viterbi behavior when a later finite-input branch overflows to NaN"
+   },
    "216": {
     "state": "CLOSED",
     "title": "P1: Generic inert-extension filtering disables the wire-schema full-suite selection rule"

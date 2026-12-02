@@ -11,8 +11,9 @@ the route weight at flat route ids, then the LUT library's ``token_sum``.  Today
 kernel stays the default; this operation is selected nowhere until G3 v2 and an end-to-end serve.
 
 It lives outside ``tessera.serving`` on purpose: nothing in a serving process can reach its native
-library yet.  The serving call sites that select it must also declare ``tessera_regdirect_routed``
-in ``runtime_contract.json``'s ``native_extensions`` (``test_serving_native_extensions``).
+library yet. Serving call sites must declare ``tessera_regdirect_routed`` in the
+``native_extensions`` table of ``runtime_contract.json``. A site that selects two-term
+activations must also declare ``tessera_two_term_fp8_quant``.
 """
 from __future__ import annotations
 
@@ -81,7 +82,7 @@ def _routed_regdirect_classes_fake(x, expert_ids, routing_weights, shared, gate_
 
 
 def bind(parameters: dict, kernel, device) -> tuple:
-    """The operation's argument groups for one layer from :func:`regdirect_routed.build_layer`:
+    """The operation's argument groups for one layer from :func:`regdirect_binding.build_layer`:
     ``(gate_up_planes, down_planes, gate_up_scratch, down_scratch, resources, resource_key)``.
     Validates each mode's planes once at bind time.
     The caller keeps ``resources`` alive (the registry holds it weakly) for the layer's life."""

@@ -282,9 +282,9 @@ The class guard integration test waits for explicit workload readiness and retai
 
 Documentation-only gate changes run the fast standalone, packaging and provenance tier, except wire schema documentation which still forces full. The reverse-import selector excludes only three named kernel-generated proc records from unknown repository reads; arbitrary external paths and proc aliases retain conservative consumers. Unknown data reads respect the same proven lazy import guards as unknown source loaders; explicit changed-module edges remain conservative. Selector edits force the full gate.
 
-The workflow executes the tested Python event-identity decision before planning and uses its output for both final check names. Torch lanes require a CPU torch installation and zero uncollected modules at both runner and aggregate boundaries.
+The Bazel and Boundary jobs use `tools/ci/remote_gate.py git-refs` to select the base and head commits. Torch lanes require CPU torch and zero uncollected modules at the runner and aggregate boundaries.
 
-The Bazel build described in `docs/bazel.md` derives one target per test file and CPU lane from dependency evidence (#1589). It shares the hosted pins and collection policy, including file inputs validated by the flaky-node table. Repository-wide Git checks use the uncached amd64 runner lane; hermetic actions use the amd64 pool or BuildBuddy hosted arm64 executors.
+The Bazel build described in `docs/bazel.md` derives one target per test file and CPU lane from dependency evidence (#1589). BUILD generation rejects every multi-module import cycle and names its members. It shares the hosted pins and collection policy, including file inputs validated by the flaky-node table. Repository-wide Git checks use the uncached amd64 runner lane; hermetic actions use the amd64 pool or BuildBuddy hosted arm64 executors.
 
 Final gate summaries report each CPU lane’s pass, failure, skip and uncollected counts, verbatim skip reasons, device details and zero CUDA allocation. CPU passes do not cover CUDA.
 
@@ -649,15 +649,19 @@ The [GB10 promotion receipt](measurements/2026-12-02-stock-nvfp4-t2-promotion.md
 ## Register-direct routed kernel (stage 1; not selected)
 
 `tessera.regdirect_routed` owns the register-direct routed T-8 kernel (`serving/csrc/regdirect_routed.cu`).
+`tessera.fragment_layout` packs decoded tensor codes. `tessera.fragment_wire` unpacks disk BODY planes before calling the same packer.
 Each warp decodes its own MMA A fragment from the fragment wire and never stages decoded weights in shared memory.
-It serves the e4m3 family at a 14-bit window with the row-scale epilogue, at R2 through R5 (`tessera.fragment_wire.FRAGMENT_RATES`) and any two-rate k-step mix. History lane widths come from `tessera.fragment_wire.history_lanes` (12 lanes for R2 and 8 for R3 through R5).
+It serves the e4m3 family at a 14-bit window with the row-scale epilogue, at R2 through R5 (`tessera.fragment_layout.FRAGMENT_RATES`) and any two-rate k-step mix. History lane widths come from `tessera.fragment_layout.history_lanes` (12 lanes for R2 and 8 for R3 through R5).
 Today's LUT class kernel stays the default. This kernel is selected nowhere until it passes G3 v2 and an end-to-end serve.
-`build_layer(gate, up, down, classes, device, *, top_k, max_tokens)` reads the class build's full storage-ordered bundles.
+`tessera.regdirect_binding.build_layer` reads the class build's full storage-ordered bundles.
 It returns `parameters["regdirect"]`, one tuple of tensors per mode in `PAYLOAD_FIELDS` order, and a tensor-free `RegDirectClassKernel`.
 The layer owns the read-only fragment planes and the zero page. Each split-K class launch allocates private partials and counters on its stream.
 CUDA graph capture retains those allocations for replay. The last CTA resets its counter after all threads finish reading the partials.
 The binding plugs into `routed_class_dispatch` unchanged and does not use the claim counter.
 With `two_term_act=True`, the binding quantizes each BF16 row and its FP32 residual to E4M3.
+For eligible NVIDIA CUDA inputs, `tessera_two_term_fp8_quant` writes both terms, their scales, and the zero padding row in one launch.
+The binding makes strided views contiguous when needed. The kernel reads the sign of a lazy negative view.
+CPU, HIP, and zero-row inputs use the eager two-term quantizer.
 Each term uses an unfloored FP32 scale (`max(|row|) / 448`), so rows below the native scale floor (`< 1/512`) differ from default even on fallback routes.
 Decode superblocks with up to four routes use MMA columns four through seven for the residual.
 Split-K sums both terms in the existing eight-column scratch. The epilogue combines them before weight scaling and BF16 rounding.
@@ -690,13 +694,13 @@ The eight allocations occupy `4*W + 20*E + 2*E*G + 16384*E*P + 4*E*P*N` bytes.
 
 `forward` accepts NVIDIA sm_80+ and has live validation on sm_86.
 It uses FP16 Tensor Core MMA with FP16 or E4M3 activations. Each block owns
-128 output rows. Route tiles normally cover 8, 16 or 32 positions (RT of 1, 2 or 4).
+128 output rows. Single-term route tiles cover 8, 16 or 32 positions at RT = 1, 2 or 4.
 Dense FP16 down can use 64 positions at RT = 8 without a K split. It does
 so when the smaller tiles need multiple waves and the larger tiles fill at
 least one CTA per SM in one resident wave. Each lane stages its own FP16
 fragments and the CTA writes its output directly.
 The planner uses the SM count, kernel occupancy and route-item count to choose K parts.
-Dense RT = 4 gate/up widens E4M3 input once into an FP16 scratch tensor.
+Dense RT = 4 gate/up widens single-term E4M3 input once into an FP16 scratch tensor.
 The widening kernel also clears the split arrival counters.
 The epilogue still applies the FP32 activation scale.
 Other E4M3 prefill kernels widen each tile in shared memory. FP16 uses a shared tile at RT = 2 and vector loads at RT = 4.
@@ -705,7 +709,7 @@ Dense split RT = 4 gate/up uses one block per output tile and K part on this pat
 The four-rate kernel also uses this split schedule for widened dense E4M3.
 Dense split FP16 gate/up uses this schedule for every rate pair at RT = 1 and RT = 2.
 The planner uses the full-K kernel capacity to choose the part count.
-The four-rate kernel uses a widened table for RT = 4 FP16 down.
+The four-rate kernel uses a widened table for RT = 4 FP16 down and paired E4M3 down.
 When each active expert has one route, FP16 gate/up can stage its permuted input row with its lookup table.
 Each worker then processes tiles from one expert. Rows that exceed the shared memory limit use direct loads.
 At RT = 2, FP16 and down kernels prefetch one wire slot. Other kernels
@@ -716,12 +720,17 @@ successive tiles of the same expert. The last block for a split tile sums
 FP32 partials in part order. Batch size and device can change the part
 count and the rounding of inexact sums. Callers can specify the part count.
 
-E4M3 callers can supply `x_lo` and `a_scale_lo` together. Dense and routed inputs
-keep their single-term grouping. A one-tile superblock with up to four routes
-uses both terms. All other superblocks use the high term. The same MMA computes both terms
-in separate columns. Each term accumulates in FP32 through split reduction.
-The epilogue combines the scaled terms before applying the weight scale,
-SwiGLU or route weight, and BF16 rounding. Gate/up clipping preserves NaNs.
+E4M3 callers select `e4m3_per_row_unfloored_t2` by supplying both `x_lo` and `a_scale_lo`.
+Every eight MMA columns hold four high terms and their four low terms.
+An item covers up to 4, 8 or 16 routes at RT = 1, 2 or 4.
+Dense and expert-sorted batches use both terms for every active route, including tails.
+Both terms read the same decoded weights. Split-K stores two FP32 planes per projection and reduces each in split order.
+The epilogue multiplies the high dot by its row scale, then adds the scaled low dot with one FP32 FMA.
+A finite zero low contribution preserves the sign of the scaled high dot.
+The weight scale follows the sum. Gate/up rounds both projections to BF16 before its NaN-preserving SwiGLU clamp.
+Down applies the sorted route weight before BF16 rounding and scatters to flat route order.
+Single-term and two-term calls share one `Weights` object. [RTX 3080 two-term measurements](measurements/2026-12-02-sm86-regdirect-zero-fallback-t2.md)
+
 The launcher resolves negative input views before passing storage pointers to CUDA.
 The module runs as a standalone kernel. [RTX 3080 timing and occupancy](measurements/2026-12-02-sm86-regdirect-wave4-rtx3080.md#final-branch-measurements)
 
@@ -768,11 +777,17 @@ It builds Split-K cost specs and selects a slice count with `make_split_cost_spe
 The three kernels share `plan_splits` and `routed_live_splits`.
 Their launchers share `reducer_vec_width` and `is_gfx1151`.
 Because `hipOccupancyMaxActiveBlocksPerMultiprocessor` returns the per-WGP wave/register cap (`alu_blocks`) at zero dynamic LDS while dividing non-zero dynamic LDS by the 64 KiB per-block/per-CU limit (`sharedMemPerBlock`) rather than the WGP's 128 KiB LDS, the launcher queries HIP at zero dynamic LDS and applies `blocks_per_wgp(alu_blocks, cu_lds, dynamic_lds_bytes) = min(alu_blocks, 2 * floor(cu_lds / dynamic_lds_bytes))` (failing closed to zero on non-positive inputs); atomic-counter hardware residency probes confirm exact agreement on all probed power-of-two/`8704` B sizes (`gfx1151`: `1024/8704/16384/32768/65536` B -> `16/14/8/4/2` blocks/WGP; `gfx1201`: `1024/4096/8192/16384/32768/65536` B -> `16/16/16/8/4/2` blocks/WGP; intermediate smaller sizes are ALU-capped by inference, and `16896` B is conservative at `6` vs `7` blocks/WGP measured on both GPUs).
-The launcher caches the resident block capacity for the device, kernel and allocation. Grids shorter than two resident grids launch one block per tile so no persistent block runs a second full K-loop pass for a partial tail wave.
+The launcher caches the resident block capacity for the device, kernel and allocation.
+W4A8 plans one 128-thread block per tile up to `UINT32_MAX / 128` (33,554,431) X blocks per slice.
+Above this limit, `max(items, workgroups)` blocks share the tiles.
+W4A16 sets `cap = max(workgroups / splits, items)`.
+It plans one block per tile for dense grids with `tiles < 2 * cap` and for routed or DUMP grids with `tiles < cap`.
+Other W4A16 grids use `cap` blocks.
 Both dense and routed launches select a power-of-two K-slice count via `choose_splits` subject to at least eight K groups per slice (`groups / splits >= 8`, up to `max_splits = 32`).
 `choose_splits` minimizes an exact integer-scaled objective in K-group units combining wave-quantized producer work `G * ceil(T * s / C) / s`, LDS-scaled per-wave LUT copy/barrier/epilogue overhead `c_wave * ceil(T * s / C)` (`c_wave = 4 + lds_bytes / 4096`), the reducer launch floor `c_launch / P` (`c_launch = 4`), and cache-aware partial write+read traffic `partial_width * (mult / rho_den) * (ntiles * routes * s) / W`, where `partial_width` is `1` for 4 B FP32 partials and `2` for 8 B paired `float2` partials (governed by `split_uses_paired_partials` and passed through `make_split_cost_spec` across host `launch_shape`, `kernel`, `kernel_residual`, `reduce_splits`, and `reduce_splits_paired`).
 When the partial buffer `4 * partial_width * s * P * routes * rows` fits in the last-level cache working-set budget (default `1.5 MiB` per WGP: `30 MiB` inside the `32 MiB` MALL on 20-WGP `gfx1151`, `48 MiB` inside the `64 MiB` Infinity Cache on 32-WGP `gfx1201`), partials use `mult = 1` and `rho_den = partial_cost_den(gfx11)` (`12` on `gfx1151`, `6` on `gfx1201`); overflowing that budget applies `dram_mult = 4`. The fitted constants (`rho_den`, `c_wave`, `c_launch`, `dram_mult`, `cache_bytes`, `max_splits`) and their dual-silicon calibration and large-M ABBA sweeps are recorded in [RDNA Split-K Cost Model Measurements](measurements/2026-12-02-rdna-splitk-cost-model.md).
 Across dense batches (`M = 1..512`) and routed batches, the Wave 6 planner avoids overshooting resident capacity into an unimproved partial wave and unlocks cache-resident Split-K and wave-tail splitting when output tiles divide resident capacity unevenly: against pre-Wave-6 `master`, the 58-case single-term W4A8 A/B (`M = 1..128`, prior to adding `partial_width`) measured `1.0808×` speedup geomean (`+2.54%` GFLOP/J) on `gfx1201` and `1.0318×` speedup geomean (`+1.56%` GFLOP/J) on `gfx1151`, the 8-case large-M ABBA sweep (`M = 192..512`) measured `1.085×` speedup geomean on `gfx1201` and `1.029×` on `gfx1151` (with two remaining large-M outliers recorded in the measurement doc), and paired `partial_width = 2` pricing is supported by `1.080×` on `gfx1151` `2t/gu/L14/M8`.
+The Wave 6 measurements used the earlier W4A8 grid rule.
 Routed launches (`choose_splits<true>`) return `1` whenever `tiles >= capacity` both because heterogeneous routed experts already fill every WGP and because `tiles < capacity` bounds `waves <= s <= 64`, enabling an exact division-free doubling recurrence so `choose_splits<true>` (called via `routed_live_splits`) emits no integer division instructions (the no-division guarantee is scoped to `choose_splits<true>` / `routed_live_splits`, not `tile_range` or the split reducers).
 When all routes fit one M tile (`routes <= bm`), the host reserves slices using the single-expert minimum tile count and both the projection (`kernel`, `kernel_residual`) and reduction (`reduce_splits`, `reduce_splits_paired`) kernels invoke `routed_live_splits` (guarded by `splits > 1` so single-slice routed launches skip the collapse path) on the live expert prefix bounded by the planned reservation; for `routes > bm`, the host plans on the upper tile bound and device kernels still collapse from the live prefix.
 The expert spread of other tokens in the batch, or a different device, can change one token's BF16 output.
@@ -828,6 +843,21 @@ K accumulation. Gate/up rounds both projections to BF16 before SwiGLU.
 Down applies the route weight before BF16 rounding. `token_sum_shared`
 rounds the ordered route sum to BF16 before the shared add.
 
+`dense_gate_up_quant` and `routed_gate_up_quant` round SwiGLU to BF16 in registers.
+They return packed E2M1 codes `[routes, rows/2]` and UE4M3 scale bytes `[routes, rows/16]` as uint8 tensors.
+Dense output follows input row order. Routed output follows sorted route order.
+Both calls require two projections, complete groups of 16 output columns and a finite, positive FP32 `output_global`.
+Each half-wave quantizes one group with the same rounding functions as `e2m1_group16_ue4m3_static`.
+With multiple live slices, the reducer applies those functions after summing the FP32 partials.
+Both calls use the BF16 producer's split plan to preserve its arithmetic order.
+
+`routed_down_sum` returns BF16 `[tokens, rows]`. A planned one-slice launch uses flat BF16 route scratch and the ordered sum kernel.
+With multiple planned slices, the producer writes FP32 partials and the inverse route permutation.
+It writes slice zero even when the live route prefix selects one slice.
+Each reducer thread owns a token and one or four output columns.
+It rounds each weighted route to BF16, adds the routes in top-k order and rounds the sum to BF16.
+The reducer then adds the optional shared BF16 row and rounds the result to BF16.
+
 Each block copies its physical tables to dynamic LDS in aligned 16-byte units.
 The weight scale LUT stays in wave registers. The K loop selects the word stride
 and history conditions once per rate run. Gate/up issues the word, history and
@@ -845,8 +875,8 @@ register spills. It reports SGPR and VGPR use for each compiled kernel and reduc
 Dense and routed down use 16, 32 or 64 activation rows per tile. Automatic
 gate/up dispatch uses 16 or 32. A C++ caller of `launch` can pass
 `LaunchShape.mt = 4` for dense gate/up with one or two code tables.
-That kernel decodes both weight operands before it streams one activation
-operand at a time through both projections.
+The BF16 and quantized `MT=4` gate/up kernels decode both weight operands.
+They stream one activation operand at a time through both projections.
 Eager routing adds width `bm` when `peak > bm // 2`. The largest
 expert then needs more than one tile at half that width. Graph capture chooses
 a fixed width from the route and expert counts. Eager calls and graph replays
@@ -869,11 +899,12 @@ in `src/tessera/serving/csrc/rdna_regdirect_common.cuh` (`make_split_cost_spec` 
 `paired = false` and `choose_splits<Routed>`, using full resident `split_capacity`
 and `partial_cost_den(gfx11)`). When all routes fit one activation tile (`routes <= bm`),
 the host plans a routed call for one active expert; for `routes > bm`, the host plans
-on the upper tile bound. Both the projection kernel and `reduce_splits` invoke
-`routed_live_splits` (guarded by `splits > 1`, calling division-free `choose_splits<true>`
+on the upper tile bound. The projection kernel and all Split-K reducers
+(`reduce_splits`, `reduce_splits_quant`, and `reduce_splits_token_sum`) invoke
+`routed_live_splits` (guarded by `splits > 1`, or launched only when planned splits exceed one for `reduce_splits_token_sum`, calling division-free `choose_splits<true>`
 with the host `make_split_cost_spec` parameters capped at `max_splits = planned_splits`) on the live expert prefix.
 `tessera.rdna_regdirect_a4` stages and SHA-256 hashes `rdna_regdirect_common.cuh`
-alongside `rdna_regdirect_a4.{cu,cuh}` and `rdna_wmma.cuh`. Unified single-pass
+and `rdna_quant.cuh` alongside `rdna_regdirect_a4.{cu,cuh}` and `rdna_wmma.cuh`. Unified single-pass
 dual-silicon 58-case ABBA A/B sweeps against the pre-unification heuristic
 measured `1.0734×` speedup geomean (`+4.16%` `PPT` GFLOP/J) on `gfx1201` and
 `1.0313×` (`+0.14%` `PPT` GFLOP/J) on `gfx1151`, with repeated `gate_up/M128`
@@ -887,7 +918,9 @@ A block copies a new physical code table only when its expert changes.
 Shared code tables and the activation-scale table load once per block.
 The device reads the live prefix before any shared-memory barrier. Surplus Y
 groups supply more X blocks per live slice via `work_range`. A planned single slice needs
-no partial buffer or reducer. A live single slice writes output directly.
+no Split-K partial buffer. A live single slice writes BF16 or quantized projection output directly.
+When `routed_down_sum` plans multiple slices, it writes slice-zero partials and runs the
+token reducer even when only one slice remains live.
 The reducer uses four columns when the row width (`rows % 4 == 0`), output pointer (8 B),
 and partials pointer (16 B) permit aligned vector access. It uses one column otherwise.
 The reduction sums FP32 partials in slice order before the epilogue. Eager
@@ -1004,7 +1037,7 @@ The final tile contains zero codes outside the declared rows.
 The reference decode returns native E4M3 bytes, with gate rows before up rows.
 It does not apply row scales.
 The byte audit covers encoded BODY bits, fragment words, history size, and decoded bytes for every rate in `FRAGMENT_RATES` (R2 through R5).
-The stage-1 `regdirect_routed` build derives `SUPPORTED_RATES = FRAGMENT_RATES` (`(2, 3, 4, 5)`) and `history_lanes` from `tessera.fragment_wire`. Python `validate_planes` fails closed once per payload with `GrammarError` on invalid rates, splits, prefix offsets, `kperm` permutations, buffer sizes, or graph capture. `FragmentStack` and `regdirect_op.bind` call `validate_planes` unconditionally; direct `forward()` callers must call it themselves. Hot `forward()` performs zero host synchronization, and post-loop `CUDA_KERNEL_ASSERT` guards catch out-of-bounds device reads.
+The stage-1 `regdirect_routed` build derives `SUPPORTED_RATES = FRAGMENT_RATES` (`(2, 3, 4, 5)`) and `history_lanes` from `tessera.fragment_layout`. Python `validate_planes` fails closed once per payload with `GrammarError` on invalid rates, splits, prefix offsets, `kperm` permutations, buffer sizes, or graph capture. `FragmentStack` and `regdirect_op.bind` call `validate_planes` unconditionally; direct `forward()` callers must call it themselves. Hot `forward()` performs zero host synchronization, and post-loop `CUDA_KERNEL_ASSERT` guards catch out-of-bounds device reads.
 This module does not change the encoder, disk format, or selected serving path.
 
 Re-stamped 2026-10-07 for the producer correction in issue #1018.
@@ -6270,11 +6303,33 @@ throughput of fused `B=8` (`docs/measurements/tessera486-fused-lut-2026-09-15.md
 The fused window Viterbi computes tile offsets and stride products in signed
 64-bit arithmetic. A column's traceback stride is `steps * low` elements (e.g.
 at `L=16, R=4`, column 256 × 8,388,608 bytes reaches `2^31`).
-The fused window body is tiled over an L2-bounded column width
-(`window_viterbi._layout`, width 32 at L=14), so a wider call there is more
-tiles of the same width and the gain is per-call overhead only; the numbers
-are in `docs/measurements/tessera385-batched-ldlq-2026-09-06.md`. Two things
-the batch made necessary: the per-(block, rate) column index is computed once
+The fused CUDA window Viterbi carries one fp32 cost per predecessor class and column.
+The L2 budget holds two buffers of `2^(L-R)` floats per column. Only the last step writes all state costs.
+Each class keeps its first predecessor unless a later cost is strictly smaller.
+A first NaN therefore keeps its state. Torch can choose a later NaN after finite inputs overflow (#2150).
+
+The scan maps adjacent classes to warp lanes. Its tile shrinks when the work per SM is less than one warp.
+It packs columns when the batch has enough columns for every SM.
+On a 48-SM GB10, a 32-column R7 call uses 128 programs. A wide call can fit 512 columns per batch.
+
+The table compares the master front-form with this default on GB10 at L=14 and 1,792 rows.
+Each LDLQ encode used one 1,024-column unit, 32-column blocks and four refit passes.
+All states and SSE matched. Each timing block had power samples at both ends.
+
+| Call | R | Front (s) | Best (s) | Speedup | Work/J ratio |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Viterbi, 32 columns | 4 | 0.00909 | 0.00457 | 1.99× | 1.61× |
+| Viterbi, 32 columns | 5 | 0.00891 | 0.00495 | 1.80× | 1.75× |
+| Viterbi, 32 columns | 7 | 0.01329 | 0.00707 | 1.88× | 2.57× |
+| Viterbi, 1024 columns | 7 | 0.41418 | 0.06543 | 6.33× | 5.39× |
+| Batch-1 LDLQ | 4 | 1.17705 | 0.60245 | 1.95× | 1.70× |
+| Batch-1 LDLQ | 5 | 1.14727 | 0.67483 | 1.70× | 1.78× |
+| Batch-1 LDLQ | 7 | 1.71445 | 0.91948 | 1.86× | 2.71× |
+
+Flux `f5zmKfDB8wy` recorded these sparky default-path runs (kernel/encoder code identical to `420532479`), confirmed on sparklina by `f5ztcYBVUxX` at `420532479` (LDLQ 1.97×/1.71×/1.86× speed and 1.74×/1.81×/2.74× Work/J; wide R7 6.34× speed and 5.49× Work/J).
+[Tile screen and method](measurements/tessera-window-viterbi-tiles-2026-12-02.md)
+
+The batch made two changes necessary. The encoder computes the per-(block, rate) column index once
 from the schedule instead of a `torch.nonzero` sync per block per pass, and a
 wide window call now keeps a persistent plan like a narrow one -- under the
 old six-batch rule every batched LDLQ block would have captured a fresh graph
@@ -8798,9 +8853,9 @@ fused-MoE kernel left the table because this build cannot make it. Resolving the
 stack the dense route's pair set and refuses a serve that did exactly what the
 route intends, so it comes from the route that owns the dispatch
 (`moe_route.census_expected`, the same ownership rule as
-`fp8_gemv.census_expected`). Both derive from `scheme.ROUTE_LAUNCHES`. The scheme reader and the contract
+`fp8_gemv.census_expected`). Both derive from `dispatch_spec.ROUTE_LAUNCHES`. The scheme reader and the contract
 validator share the dispatch and tensor-parallel declarations in `serving.dispatch_spec`.
-The producer plan and validator read the routed unit assignment from `structure`. The table’s
+The producer plan and validator read the routed unit assignment from `structure`. The table's
 `structures` axis keeps dense and routed launches distinct. Existing launch
 lookups default to dense; routed FP8 admits only its resident compact-adapter
 launch, in both regimes. The contract's launch derivation passes each cell's

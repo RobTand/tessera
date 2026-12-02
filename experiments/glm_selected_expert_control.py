@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from experiments.glm_native_construction import write
-from experiments.glm_repeated_expert_control import error
+from experiments.glm_expert_comparison import error
 
 
 def run(args, selected, templates, scheme, layer, method, w13, w2, s13, s2):

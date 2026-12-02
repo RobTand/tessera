@@ -55,12 +55,10 @@ class TestBudgetGuard:
     def test_whole_action_budget_stops_with_named_unmeasured(self):
         import ab_batched_best_form as ab
         stages = [
-            {"stage": "rung0/E4M3:768/seq_front", "units": 12, "s_per_unit_prior": 15.2},
-            {"stage": "rung0/E4M3:768/bat_best", "units": 12, "s_per_unit_prior": 15.2},
-            {"stage": "rung0/E4M3:768/bat_front", "units": 4, "s_per_unit_prior": 15.2},
-            {"stage": "rung0/E4M3:768/seq_best", "units": 4, "s_per_unit_prior": 15.2},
-            {"stage": "rung1/E2M1:640/seq_front", "units": 4, "s_per_unit_prior": 15.2},
-            {"stage": "rung1/E2M1:640/bat_best", "units": 4, "s_per_unit_prior": 15.2},
+            {"stage": "rung0/E4M3:768/anchor", "units": 12, "s_per_unit_prior": 15.2},
+            {"stage": "rung0/E4M3:768/batch", "units": 12, "s_per_unit_prior": 15.2},
+            {"stage": "rung1/E2M1:640/anchor", "units": 4, "s_per_unit_prior": 15.2},
+            {"stage": "rung1/E2M1:640/batch", "units": 4, "s_per_unit_prior": 15.2},
         ]
         plan = ab.plan_stages(stages, budget_s=2700.0, elapsed_s=120.0)
         assert [d["decision"] for d in plan["stages"]].count("skip") == 0
@@ -256,6 +254,7 @@ def test_unanchored_shape_cannot_enter_timed_population(tmp_path, monkeypatch, m
         '--hessian', 'h', '--producer-authority', 'a', '--batch', batch, '--budget-s', budget, *([] if mode == 'profiles' else ['--no-profile'])])
     result = ab.main()
     packet = json.loads((tmp_path / 'out' / 'ab_batched_best_form.json').read_text())
+    assert packet['schema'] == 'tessera.t8_census.ab_batched_best_form.v5'
     row = packet['rungs']['E4M3:768']
     if mode == 'skipped_anchor':
         assert not calls, 'skipped warm+anchor cohort still executed a timed batch'

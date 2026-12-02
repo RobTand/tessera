@@ -60,6 +60,11 @@ import subprocess
 import sys
 import time
 
+if __name__ == "__main__" and not __package__:
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from tools.projection_construction import _checkpoint_name, _free_port, _set_default_torch_dtype
+
 #: A decoder-layer index in a vLLM module prefix.  The census records the exact
 #: prefix AND a normalised form, because a 4-layer cut of a 92-layer model
 #: builds the same module NAMES and the producer must be able to join the two.
@@ -231,23 +236,6 @@ def build_model(model_path: str, device: str, max_model_len: int, *, quant_confi
             with torch.device(device):
                 model = initialize_model(vllm_config=vllm_config)
     return model, probe, vllm_config
-
-
-def _set_default_torch_dtype():
-    """vLLM moved this helper between 0.28 point builds; find it, do not pin it."""
-    try:
-        from vllm.utils.torch_utils import set_default_torch_dtype
-    except ImportError:
-        from vllm.model_executor.model_loader.weight_utils import (  # type: ignore
-            set_default_torch_dtype)
-    return set_default_torch_dtype
-
-
-def _free_port() -> int:
-    import socket
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
 
 
 def _output_sizes(module) -> list[int]:
@@ -543,15 +531,6 @@ def cpu_linear_construction(*, selected=False) -> dict:
         raise RuntimeError("The CPU Linear construction check initialized CUDA")
     return {"vllm": vllm.__version__, "vllm_file": vllm.__file__, "modules": records,
             "forward_executed": False, "weights_loaded": False, "cuda_initialized": False}
-
-
-def _checkpoint_name(prefix, mapper):
-    wire_name = prefix + ".weight"
-    candidates = [old + wire_name[len(new):] for old, new in mapper.orig_to_new_prefix.items()
-                  if wire_name.startswith(new)]
-    if len(candidates) != 1 or mapper.apply_list(candidates) != [wire_name]:
-        raise ValueError(f"{prefix}: the runtime mapper has no unique checkpoint name")
-    return candidates[0][:-len(".weight")]
 
 
 def _observed_config_class():

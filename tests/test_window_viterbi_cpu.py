@@ -6,17 +6,15 @@ the same state per position and the same ``sse`` float, for every input.  A
 trellis is a chain of decisions, so one ulp in one branch cost or one tie
 broken the other way can move a state and every state after it.
 
-The definition is held here as a **verbatim copy** of ``viterbi_window`` as
-it stood on master at 4bf7f55cda, before the CPU path existed (it is only ever
-called with ``impl="reference"``, so its fused branch never runs).  The new
-path is compared with it over a seeded matrix -- arity 1 and 2, window bits
-12 and 14, rates 1, 4 and 8, weighted and not, column counts no chunk divides
--- on integer-valued problems, where exactly equal path costs are everywhere
-and the first-minimal-index rule decides the bytes, and on continuous ones.
+The reference computation comes from ``viterbi_window`` at 4bf7f55cda, before
+the CPU path existed. The seeded matrix covers arities 1 and 2, window widths
+12 and 14, rates 1, 4 and 8, optional weights, and partial column chunks.
+It checks continuous inputs and integer inputs with tied path costs, where
+the first-minimal-index rule decides the bytes.
 The edge cases drive the inputs on which the tournament minimum must stand
 down for ``torch.min`` (NaN, infinities, negative weights, overflow), the
 arity above 2, the rates above 8, and the degenerate shapes.
-``test_fused_address_products_lower_to_int64`` also compiles all seven fused
+``test_fused_address_products_lower_to_int64`` also compiles all fused
 Triton kernels to TTIR on CPU and verifies that every integer multiplication
 uses signed 64-bit arithmetic.
 """
@@ -31,7 +29,6 @@ from tessera import encode
 from tessera.errors import GrammarError
 
 
-# --- verbatim: src/tessera/encode.py viterbi_window at master 4bf7f55cda ----
 def viterbi_window(
     targets: torch.Tensor,
     vectors: torch.Tensor,
@@ -39,7 +36,6 @@ def viterbi_window(
     rate: int,
     weights: "torch.Tensor | None" = None,
     chunk: int = 512,
-    impl: str = "auto",
     want_sse: bool = True,
 ) -> "tuple[torch.Tensor, float | None]":
     """Exact Viterbi over the bitshift trellis, down every column at once.
@@ -48,9 +44,7 @@ def viterbi_window(
     is ``[2^window_bits, arity]`` -- the table's reconstruction per state.
     Returns ``(state[steps, cols] int64, sse)``, ``steps = rows // arity``.
     ``want_sse=False`` returns ``(state, None)``: the states are the same
-    tensor, and the fused path then makes no host round trip at all --
-    reading the float is the one sync a Viterbi call has, and the encoder's
-    batch driver, which discards the cost, is what asks for this.
+    tensor.
 
     The trellis: ``state_t = ((state_{t-1} << R) | bits_t) mod 2^L`` from
     ``state_{-1} = 0``, so a state's ``2^R`` predecessors share its low
@@ -73,21 +67,8 @@ def viterbi_window(
     ``sse`` spread over 3.05e-05 on a total of 910.09 -- about one ulp per
     partial sum.  A figure anyone quotes is recomputed from the codes, not
     read off this return; the equality tests that do read it hold ``chunk``
-    fixed, which is also the sense in which the fused path below returns "the
-    identical sse float".
-
-    ``impl`` picks the machine, never the answer.  ``"reference"`` is the
-    torch chain below -- the definition, and the only path on CPU;
-    ``"fused"`` is the Triton step kernel in ``window_viterbi``, which
-    returns identical states and the identical sse float (see that module for
-    why that is a contract and not a hope); ``"auto"`` takes the fused path
-    on CUDA inputs when Triton is present **and the rate is at or below
-    ``WINDOW_FUSED_MAX_RATE``**, and the reference otherwise.  ``"fused"``
-    asked for explicitly is still honoured above the crossover: the crossover
-    governs the choice ``auto`` makes, not what the caller may demand.
+    fixed.
     """
-    if impl not in ("auto", "reference", "fused"):
-        raise GrammarError(f"unknown viterbi_window impl {impl!r}")
     device = targets.device
     rows, cols = targets.shape
     size, arity = vectors.shape
@@ -105,20 +86,6 @@ def viterbi_window(
     steps = rows // arity
     fan = 1 << rate                                  # predecessors per state
     low = size >> rate                               # low classes
-    if impl != "reference":
-        from .window_viterbi import fused_available, viterbi_window_fused
-
-        wanted = impl == "fused" or rate <= _fused_max_rate()
-        if targets.is_cuda and fused_available() and wanted:
-            return viterbi_window_fused(targets, vectors, window_bits, rate,
-                                        weights=weights, chunk=chunk,
-                                        want_sse=want_sse)
-        if impl == "fused":
-            raise GrammarError(
-                "the fused window Viterbi is a CUDA path and needs triton; "
-                f"targets are on {device} and triton is "
-                f"{'present' if fused_available() else 'absent'}"
-            )
     tuples = targets.float().reshape(steps, arity, cols)
     wrows = None if weights is None else weights.float().reshape(steps, arity, cols)
     table = vectors.float().to(device)
@@ -154,7 +121,6 @@ def viterbi_window(
             state = (pred << (window_bits - rate)) | lowbits
         states[:, start : start + chunk] = column
     return states, (sse if want_sse else None)
-# --- end verbatim -------------------------------------------------------------
 
 
 def _problem(window_bits, arity, steps, cols, weighted, tied, seed):
@@ -192,7 +158,7 @@ def _both(targets, vectors, window_bits, rate, weights=None, chunk=512,
                                 weights=weights, chunk=chunk, impl="reference",
                                 want_sse=want_sse)
     old = viterbi_window(targets, vectors, window_bits, rate, weights=weights,
-                         chunk=chunk, impl="reference", want_sse=want_sse)
+                         chunk=chunk, want_sse=want_sse)
     return new, old
 
 
@@ -381,7 +347,7 @@ def test_the_refusals_are_the_references():
         with pytest.raises(GrammarError):
             encode.viterbi_window(*args, impl="reference")
         with pytest.raises(GrammarError):
-            viterbi_window(*args, impl="reference")
+            viterbi_window(*args)
 
 
 @pytest.mark.parametrize("arity", [1, 2])
@@ -392,8 +358,7 @@ def test_cpu_inputs_keep_their_device_under_a_meta_default(arity, weighted, impl
     # even when a caller constructs unrelated tensors on meta by default.
     targets, vectors, weights = _problem(8, arity, 18, 7, weighted, False, 91)
     with torch.device("meta"):
-        old = viterbi_window(targets, vectors, 8, 2, weights, 4,
-                             impl="reference")
+        old = viterbi_window(targets, vectors, 8, 2, weights, 4)
         new = encode.viterbi_window(targets, vectors, 8, 2, weights, 4,
                                     impl=impl)
         assert old[0].device.type == new[0].device.type == "cpu"
@@ -430,8 +395,7 @@ def test_gradient_inputs_preserve_the_reference(grad_enabled, grad_input, arity)
     # are integer states and a Python float. No-grad calls can still use the
     # optimized buffers; grad-enabled calls must preserve the reference.
     with torch.set_grad_enabled(grad_enabled):
-        old = viterbi_window(targets, vectors, 8, 2, weights, 4,
-                             impl="reference")
+        old = viterbi_window(targets, vectors, 8, 2, weights, 4)
         new = encode.viterbi_window(targets, vectors, 8, 2, weights, 4,
                                     impl="reference")
         _same(new, old)

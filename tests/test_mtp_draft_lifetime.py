@@ -25,7 +25,7 @@ from typing import Any
 import pytest
 import torch
 
-from test_serving_dispatch import runtime_modules as _runtime_modules
+from serving_dispatch_support import runtime_modules as _runtime_modules
 
 runtime_modules = _runtime_modules  # pytest discovers the isolated runtime fixture
 

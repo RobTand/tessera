@@ -37,6 +37,23 @@ def test_the_generated_build_files_are_current():
     assert build_files.main(['--check', '--root', str(ROOT)]) == 0
 
 
+@pytest.mark.parametrize('other', ['src/tessera/second.py', 'tools/bazel/second.py'])
+def test_generation_refuses_an_import_cycle(tmp_path, other):
+    build_files = _load('build_files', 'tools/bazel/build_files.py')
+    for name in ('pyproject.toml', 'tools/ci', 'tools/bazel/test_inputs.bzl', 'tests/conftest.py',
+                 build_files.CONTRACT):
+        target = tmp_path / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.symlink_to(ROOT / name)
+    first = 'src/tessera/first.py'
+    module = other.removeprefix('src/').removesuffix('.py').replace('/', '.')
+    (tmp_path / first).write_text(f'import {module}')
+    (tmp_path / other).write_text('from tessera import first')
+    with pytest.raises(build_files.GenerationError) as failure:
+        build_files.generate(tmp_path, files=[first, other, 'tests/conftest.py'])
+    assert str(failure.value) == f'import cycles: {first}, {other}'
+
+
 @pytest.fixture
 def evidence(monkeypatch):
     monkeypatch.syspath_prepend(str((ROOT / 'tools/bazel/build_files.py').parent))

@@ -1,6 +1,8 @@
 """Shared cached-unit wires and identities."""
 from __future__ import annotations
 
+import hashlib
+import shutil
 import importlib
 from pathlib import Path
 
@@ -55,3 +57,31 @@ def _record(encoded, activation=None):
     identity = api.unit_input_identity(weight, _projection(), E4M3_GRID, 1024,
                                        activation=activation)
     return api.make_unit_record(blob, identity, filename="unit.tessera"), identity
+
+
+def _distinct_producer(tmp_path, *, escape=False):
+    """A real package with a changed serving-only file and the same wire owner."""
+    package = tmp_path / "src/tessera"
+    copied = []
+
+    def copy_source(src, dst):
+        path = Path(shutil.copy2(src, dst))
+        if path.suffix in {".py", ".cu", ".cuh", ".cpp", ".h"}:
+            copied.append(path)
+        return path
+
+    shutil.copytree(ROOT / "src/tessera", package, copy_function=copy_source,
+                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    shutil.copy2(ROOT / "pyproject.toml", tmp_path / "pyproject.toml")
+    route = package / "serving/scheme.py"
+    route.write_bytes(route.read_bytes() +
+                      f"\n# historical package source seal: {tmp_path.name}\n".encode())
+    if escape:
+        cached = package / "cached_unit.py"
+        cached.write_bytes(cached.read_bytes() + b"\nimport tessera.serving.scheme\n")
+    digest = hashlib.sha256()
+    for path in sorted(copied):
+        digest.update(path.relative_to(package).as_posix().encode() + b"\0")
+        digest.update(path.read_bytes())
+        digest.update(b"\0")
+    return package, digest.hexdigest()
