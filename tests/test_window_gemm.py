@@ -496,7 +496,8 @@ def test_window_gemm_fp8_all_256_bytes_exact_parity(monkeypatch, force_fp16, inc
     """Exercise all 256 E4M3FN byte patterns (+/-0, 14 subnormals, normals up
     to +-448, and 0x7F/0xFF NaNs) as both weights and activations in both the
     default path and forced FP16-operand mode (including M <= MIN_BLOCK and
-    CUDA graph capture of both PreparedWindowGemm and tessera::window_gemm_dense)."""
+    CUDA graph capture on both PreparedWindowGemm and a per-call rebuilt
+    PreparedWindowGemm mirroring tessera::window_gemm_dense)."""
     if force_fp16:
         monkeypatch.setattr(wg, "uses_fp16_e4m3_operands", lambda _dev: True)
     rows, cols = 256, 67
