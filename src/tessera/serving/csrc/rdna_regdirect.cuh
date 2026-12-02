@@ -71,4 +71,47 @@ inline LaunchShape launch_shape(int rows, int routes, int experts, int projectio
     return {mt, splits, split_target, tiles, unsigned(items), unsigned(tiles < 2LL * workgroups ? tiles : cap)};
 }
 
+// A 16-row tile with 1..8 remaining routes packs the residual FP8 term into WMMA rows 8..15.
+TESSERA_RDNA_HD constexpr bool tile_uses_residual(bool has_residual, int mt, int available) {
+    return has_residual && mt == 1 && available > 0 && available <= 8;
+}
+
+// Single authoritative Split-K paired-partials and residual-kernel eligibility invariant.
+// Shared by host partial-buffer allocation, kernel/reducer dispatch, kernel writes, and reducer reads.
+// Dense MT=1 launches have one tile (available == routes), so paired partials activate iff 1 <= routes <= 8.
+// Routed MT=1 launches can have expert tail tiles with 1 <= available <= 8 even when total routes > 8,
+// so paired float2 partials activate across the routed MT=1 Split-K launch to prevent buffer overrun.
+TESSERA_RDNA_HD constexpr bool split_uses_paired_partials(bool has_residual, int mt, int routes, bool routed) {
+    return has_residual && mt == 1 && routes > 0 && (routed || routes <= 8);
+}
+
+// Reconstruct a route's 16-row tile remaining count so the paired Split-K reducer matches the kernel's
+// per-tile residual decision on both dense and mixed-count routed launches.
+TESSERA_RDNA_HD constexpr int tile_available_for_pos(int expert_begin, int expert_end, int pos) {
+    int tile_begin = expert_begin + ((pos - expert_begin) & ~15);
+    return expert_end - tile_begin;
+}
+
+constexpr bool verify_split_paired_invariant() {
+    constexpr int mts[] = {1, 2, 4};
+    for (int has_res = 0; has_res <= 1; ++has_res) {
+        for (int mt : mts) {
+            for (int routed = 0; routed <= 1; ++routed) {
+                for (int routes = 0; routes <= 32; ++routes) {
+                    bool paired = split_uses_paired_partials(has_res != 0, mt, routes, routed != 0);
+                    if (!routed) {
+                        if (paired != tile_uses_residual(has_res != 0, mt, routes)) return false;
+                    } else {
+                        for (int avail = 1; avail <= routes; ++avail) {
+                            if (tile_uses_residual(has_res != 0, mt, avail) && !paired) return false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+static_assert(verify_split_paired_invariant());
+
 }  // namespace tessera::rdna::regdirect

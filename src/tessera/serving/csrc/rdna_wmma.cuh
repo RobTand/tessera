@@ -42,7 +42,39 @@ template<int Gfx> struct WmmaLayout {
         return Gfx == 11 ? 2 * e + (lane >> 4) : 8 * (lane >> 4) + e;
     }
     static TESSERA_RDNA_HD constexpr int wmma_c_col(int lane) { return lane & 15; }
+    struct CSlot { int lane, elem; };
+    static constexpr int row8_lane_xor = Gfx == 11 ? 0 : 16;
+    static constexpr int row8_elem_xor = Gfx == 11 ? 4 : 0;
+    static TESSERA_RDNA_HD constexpr CSlot wmma_c_row8_partner(int lane, int e) {
+        return {lane ^ row8_lane_xor, e ^ row8_elem_xor};
+    }
+    static constexpr bool verify_row8_partner() {
+        bool covered[8][16] = {};
+        for (int lane = 0; lane < 32; ++lane) {
+            for (int e = 0; e < 8; ++e) {
+                int row = wmma_c_row(lane, e);
+                int col = wmma_c_col(lane);
+                auto p = wmma_c_row8_partner(lane, e);
+                if (p.lane < 0 || p.lane >= 32 || p.elem < 0 || p.elem >= 8) return false;
+                if (wmma_c_col(p.lane) != col) return false;
+                if (row < 8) {
+                    if (wmma_c_row(p.lane, p.elem) != row + 8) return false;
+                    if (covered[row][col]) return false;
+                    covered[row][col] = true;
+                } else if (wmma_c_row(p.lane, p.elem) != row - 8) {
+                    return false;
+                }
+            }
+        }
+        for (int r = 0; r < 8; ++r)
+            for (int c = 0; c < 16; ++c)
+                if (!covered[r][c]) return false;
+        return true;
+    }
 };
+
+static_assert(WmmaLayout<11>::verify_row8_partner());
+static_assert(WmmaLayout<12>::verify_row8_partner());
 
 TESSERA_RDNA_HD constexpr int wmma_k_fp8(int lane, int e) { return 8 * (lane >> 4) + e; }
 
@@ -125,6 +157,13 @@ template<typename T, int N> using Vec = T __attribute__((ext_vector_type(N)));
 using Bf16Fragment = Vec<uint16_t, Wmma::input_elements>;
 using Fp16Fragment = Vec<_Float16, Wmma::input_elements>;
 using F32Fragment = Vec<float, 8>;
+
+__device__ __forceinline__ float wmma_c_row8_partner_value(F32Fragment frag, int e) {
+    float v = frag[e ^ Wmma::row8_elem_xor];
+    if constexpr (Wmma::row8_lane_xor != 0)
+        v = __shfl_xor(v, Wmma::row8_lane_xor, 32);
+    return v;
+}
 
 __device__ __forceinline__ F32Fragment wmma_f32_bf16(Bf16Fragment a, Bf16Fragment b, F32Fragment c) {
     using Raw = Vec<short, Wmma::input_elements>;
