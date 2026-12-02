@@ -5,6 +5,7 @@ import json
 import statistics
 import sys
 import time
+from fractions import Fraction
 from pathlib import Path
 
 import torch
@@ -175,6 +176,44 @@ def routed_inputs(model, capture, n, k, experts, record):
     return tuple(torch.stack(parts) for parts in zip(*weights)), inputs
 
 
+def packed_units(codes, scales):
+    """Return exact signed integers in units of 2^-10 for group-16 NVFP4."""
+    nibbles = torch.stack((codes & 15, codes >> 4), dim=-1).flatten().long()
+    levels = torch.tensor([0, 1, 2, 3, 4, 6, 8, 12], dtype=torch.int64)
+    exp, mantissa = scales.long() >> 3, scales.long() & 7
+    units = torch.where(exp == 0, mantissa, (8+mantissa) << (exp-1).clamp_min(0))
+    return levels[nibbles & 7] * torch.where(nibbles < 8, 1, -1) * units.repeat_interleave(16)
+
+
+def routed_oracle(packed, weight):
+    actual = nvfp4_multi_term_gemm(packed, weight).cpu()
+    gpu_fp64 = nvfp4_multi_term_oracle(packed, weight).cpu()
+    cpu_packed = tuple(p.cpu() for p in packed)
+    cpu_weight = tuple(p.cpu() for p in weight)
+    cpu_fp64 = nvfp4_multi_term_oracle(cpu_packed, cpu_weight)
+    def ordered(t):
+        bits = t.bfloat16().view(torch.int16).int()
+        return torch.where(bits < 0, -32768-bits, bits)
+    gpu_ulps = (ordered(actual)-ordered(gpu_fp64)).abs()
+    cpu_ulps = (ordered(actual)-ordered(cpu_fp64)).abs()
+    mismatches = ((gpu_ulps != 0) | (cpu_ulps != 0)).nonzero().tolist()
+    cancellations = []
+    q, sf, a = cpu_packed
+    wq, ws, wg = cpu_weight
+    for expert, row, col in mismatches:
+        w = packed_units(wq[expert, col], ws[expert, col])
+        dots = [int((packed_units(q[t, expert], sf[t, expert])*w).sum()) for t in range(len(q))]
+        total = sum(Fraction(dot, 1 << 20) / Fraction(a[t, expert].item()) for t, dot in enumerate(dots))
+        if total * Fraction(wg[expert].item()) == 0 and actual[expert, row, col] == 0:
+            cancellations.append(dict(expert=expert, col=col, dots=dots,
+                                      cpu_fp64=cpu_fp64[expert, row, col].item(),
+                                      gpu_fp64=gpu_fp64[expert, row, col].item()))
+    return dict(count=actual.numel(), nonzero=actual.count_nonzero().item(),
+                different=gpu_ulps.count_nonzero().item(), max_bf16_ulp=gpu_ulps.max().item(),
+                cpu_different=cpu_ulps.count_nonzero().item(), cpu_max_bf16_ulp=cpu_ulps.max().item(),
+                cancellations=cancellations, accepted_different=len(mismatches)-len(cancellations))
+
+
 def timing(n, k, record, save, experts=1, model=MODEL, capture=CAPTURE):
     gen = torch.Generator(device="cuda").manual_seed(20261201)
     if experts == 1:
@@ -186,14 +225,7 @@ def timing(n, k, record, save, experts=1, model=MODEL, capture=CAPTURE):
         record["oracle"] = []
         for terms in range(1, 5):
             packed = quantize_nvfp4_multi_term_cuda(inputs, terms)
-            y = nvfp4_multi_term_gemm(packed, weight)
-            expected = nvfp4_multi_term_oracle(packed, weight).bfloat16()
-            def ordered(t):
-                bits = t.view(torch.int16).int()
-                return torch.where(bits < 0, -32768-bits, bits)
-            ulps = (ordered(y)-ordered(expected)).abs()
-            record["oracle"].append(dict(terms=terms, count=y.numel(), different=ulps.count_nonzero().item(),
-                                         max_bf16_ulp=ulps.max().item()))
+            record["oracle"].append(dict(terms=terms, **routed_oracle(packed, weight)))
     props = torch.cuda.get_device_properties(0)
     flush = torch.ones(2*props.L2_cache_size // 4, device="cuda")
     sampler = Sampler()
