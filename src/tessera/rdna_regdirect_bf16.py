@@ -257,7 +257,7 @@ def _route_index(expert_ids, routing_weights, experts, *, capture):
     counts = offsets.diff()
     valid = offsets[-1] == index.routes
     message = "expert_ids must lie within the expert stack"
-    if capture or index.routes <= 16:
+    if capture:
         torch._assert_async(valid, message)
         peak = (index.routes + experts - 1) // experts
     else:

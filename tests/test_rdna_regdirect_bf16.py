@@ -216,8 +216,9 @@ def test_routing_peak_and_capture(rd):
         captured = rd._route_index(ids, weights, 8, capture=True)
         assert set(captured.prefixes) == {16}
         ids[0] = -1
-        with pytest.raises(GrammarError, match="expert_ids"):
-            rd._route_index(ids, weights, 8, capture=False)
+        for n in (4, 64):
+            with pytest.raises(GrammarError, match="expert_ids must lie within the expert stack"):
+                rd._route_index(ids[:n], weights[:n], 8, capture=False)
 
 
 def live():
@@ -307,7 +308,8 @@ def test_live_routes(rd):
     xs = (torch.arange(m*32).reshape(m, 32) % 5 - 2).bfloat16()
     ids = (torch.arange(m*top).reshape(m, top) % 3 != 0).long() * 2
     weights = torch.linspace(.125, 1., m*top).reshape(m, top)
-    slots = rd.route(ids.cuda(), weights.cuda(), len(experts))
+    ids_buf, rw_buf = ids.cuda(), weights.cuda()
+    slots = rd.route(ids_buf, rw_buf, len(experts))
     order = ids.flatten().argsort(stable=True)
     def products(absolute):
         return torch.stack([torch.stack([(w.float().abs() @ xs[f//top].float().abs() if absolute
@@ -328,16 +330,26 @@ def test_live_routes(rd):
     check_bounds(torch, vals, *projection_bounds(torch, arch, dots[:1], mass[:1], groups, scales[:1], weights=rw))
     # Capture rejects a synchronous device-to-host transfer. Prepare all inputs before capture.
     acts = xs.cuda()
+    flat_acts = acts.repeat_interleave(top, dim=0)
     with torch.inference_mode(), torch.cuda.device(acts.device):
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
-            sorted_y = rd.routed_gate_up(acts, gates, slots, limit=2.)
-            flat_y = rd.routed_down(acts.repeat_interleave(top, dim=0), down, slots, sorted_input=False)
+            captured = rd.route(ids_buf, rw_buf, len(experts))
+            sorted_y = rd.routed_gate_up(acts, gates, captured, limit=2.)
+            flat_y = rd.routed_down(flat_acts, down, captured, sorted_input=False)
             summed = rd.token_sum(flat_y, top)
         graph.replay()
         assert torch.equal(sorted_y, y)
         assert torch.equal(flat_y, vals)
         assert torch.equal(summed, rd.token_sum(vals, top))
+        ids_buf.copy_(torch.arange(m * top, device=acts.device).view(m, top) % len(experts))
+        graph.replay()
+        balanced = rd.route(ids_buf, rw_buf, len(experts))
+        assert torch.equal(sorted_y, rd.routed_gate_up(acts, gates, balanced, limit=2.))
+        expected = rd.routed_down(flat_acts, down, balanced, sorted_input=False)
+        assert not torch.equal(expected, vals)
+        assert torch.equal(flat_y, expected)
+        assert torch.equal(summed, rd.token_sum(expected, top))
     total = vals.cpu().reshape(m, top, n).float().sum(1).bfloat16()
     assert torch.equal(rd.token_sum(vals, top).cpu(), total)
     assert torch.equal(rd.token_sum_shared(vals, total.cuda(), top).cpu(), total + total)

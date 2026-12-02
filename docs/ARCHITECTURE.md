@@ -620,8 +620,9 @@ Down uses 16, 32 or 64 activation rows per tile. Gate/up uses 16 or 32. The kern
 For M up to 32, dense launches can split K into four slices. For M up to eight, they can use 16 slices.
 Splitting starts at 32 K groups. The four-slice case sets the floor of eight groups per slice.
 The higher short-batch limit distributes weight reads across WGPs.
-Eager routing reads the largest expert count once when it builds a routing table with more than 16 routes.
-Small batches and stream capture select tile widths from the average count without a host read.
+Eager routing validates all IDs and reads the largest expert count once per routing table.
+Stream capture uses the average count and checks the IDs on the device.
+These policies can select different tile widths and slice counts, changing the FP32 summation order.
 Gate/up and down reuse these prefixes. The routed target is the smaller of resident workgroups and four blocks per WGP.
 Each block has four Wave32 waves. Four blocks give four waves per SIMD on the four-SIMD WGP.
 When all routes fit one M tile, the host plans for one live expert.
