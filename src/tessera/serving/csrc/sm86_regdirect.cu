@@ -191,7 +191,7 @@ __device__ __forceinline__ void segment(const Params& p, Item item, int nt, int 
     }
     uint64_t policy;
     asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
-    constexpr int depth = 2;
+    constexpr int depth = RT == 2 && (Half || Proj == 1) ? 1 : 2;
     uint32_t wire[depth][R], edge[depth][R];
     auto fetch = [&](int d, int offset) {
         #pragma unroll
