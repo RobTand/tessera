@@ -16,10 +16,14 @@ def main():
               "-I" + str(here.parents[1] / "src/tessera/serving/csrc"), str(here / "test_rdna_regdirect_a4.hip")]
     with TemporaryDirectory() as tmp:
         asm = Path(tmp) / "kernel.s"
-        deps = Path(tmp) / "kernel.d"
-        subprocess.run([*common, "--offload-device-only", "-MD", "-MF", deps, "-S", "-Wno-unused-command-line-argument", "-o", asm], check=True)
-        if "hipblaslt" in deps.read_text().lower():
-            raise ValueError("A4 included hipBLASLt headers")
+        with (Path(tmp) / "headers").open("w+") as includes:
+            result = subprocess.run([*common, "--offload-device-only", "-H", "-S", "-o", asm], stderr=includes)
+            includes.seek(0)
+            headers = includes.read()
+            if result.returncode:
+                raise RuntimeError(headers)
+            if "hip/hip_runtime.h" not in headers or "hipblaslt" in headers.lower():
+                raise ValueError("expected HIP runtime headers without hipBLASLt")
         text = asm.read_text()
         opcode = "v_wmma_f32_16x16x16_f16"
         registers = {}
