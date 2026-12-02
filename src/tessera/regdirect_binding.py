@@ -50,6 +50,8 @@ class RegDirectClassKernel:
             codes[1, :-1].copy_(lo)
             codes[:, -1].zero_()
             return codes, torch.stack((sh, sl))
+        if x.is_neg() or (a_scale is not None and a_scale.is_neg()):
+            raise GrammarError("single-term x and a_scale cannot be lazy negative views")
         xq, scale = quantized_routed_input(x, a_scale, rows, family, device)
         return with_zero_row(xq), scale
 

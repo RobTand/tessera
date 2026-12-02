@@ -921,6 +921,7 @@ void forward(int64_t mode, int64_t route_tiles, bool dump,
         TORCH_CHECK(t.scalar_type() == v.dtype && t.layout() == at::kStrided, v.name, " requires strided ", v.dtype);
         TORCH_CHECK(&t == &out || t.is_contiguous(), v.name, " must be contiguous");
         if (v.access == unused) continue;
+        TORCH_CHECK(!t.is_neg(), v.name, " cannot be a lazy negative view");
         const auto align = std::max<int64_t>(v.align, t.element_size());
         TORCH_CHECK(reinterpret_cast<uintptr_t>(t.data_ptr()) % align == 0, v.name, " must be ", align, "-byte aligned");
     }

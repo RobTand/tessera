@@ -549,3 +549,37 @@ def test_r2_through_r5_graph_capture_and_replay(mode):
             err = 6 * torch.finfo(torch.float32).eps * ref.abs()
             assert (out[yrow] >= (ref - err).float().bfloat16()).all()
             assert (out[yrow] <= (ref + err).float().bfloat16()).all()
+
+
+@pytest.mark.parametrize("field", ["x_zero_row", "a_scale", "x_lo", "a_scale_lo", "route_weight", "out", "wscale"])
+def test_borrowed_negative_view(field):
+    _, args = _native_case(mode=2)
+    args.update(x_lo=args["x_zero_row"], a_scale_lo=args["a_scale"], mul_weight=True,
+                route_weight=torch.ones_like(args["a_scale"]))
+    if field == "wscale":
+        planes = list(args["payload"])
+        index = rr.PAYLOAD_FIELDS.index(field)
+        planes[index] = planes[index]._neg_view()
+        args["payload"] = planes
+    else:
+        args[field] = args[field]._neg_view()
+    with pytest.raises(RuntimeError, match="negative view"):
+        rr.forward(**args)
+
+
+@pytest.mark.parametrize("field", ["bf16", "fp8", "scale"])
+def test_single_term_prepare_refuses_borrowed_negative_view(field):
+    from tessera.serving.native_ops import require_native_fp8_quant
+
+    require_native_fp8_quant("single-term input validation")
+    x = torch.ones(1, 32, device="cuda", dtype=torch.bfloat16)
+    scale = None
+    if field != "bf16":
+        x = x.to(torch.float8_e4m3fn)
+        scale = torch.ones(1, device=x.device)
+    if field == "scale":
+        scale = scale._neg_view()
+    else:
+        x = x._neg_view()
+    with pytest.raises(rr.GrammarError, match="negative view"):
+        RegDirectClassKernel(1, 1, x.device).prepare_input(x, scale, 1, "e4m3", x.device)

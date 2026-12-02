@@ -639,7 +639,8 @@ CUDA graph capture retains those allocations for replay. The last CTA resets its
 The binding plugs into `routed_class_dispatch` unchanged and does not use the claim counter.
 With `two_term_act=True`, the binding quantizes each BF16 row and its FP32 residual to E4M3.
 For eligible NVIDIA CUDA inputs, `tessera_two_term_fp8_quant` writes both terms, their scales, and the zero padding row in one launch.
-The binding makes strided views contiguous when needed. The kernel reads the sign of a lazy negative view.
+The binding makes strided views contiguous when needed. The packed quantizer reads the sign of a lazy negative view.
+The native projection refuses lazy negative views of borrowed tensors.
 CPU, HIP, and zero-row inputs use the eager two-term quantizer.
 Each term uses an unfloored FP32 scale (`max(|row|) / 448`), so rows below the native scale floor (`< 1/512`) differ from default even on fallback routes.
 Decode superblocks with up to four routes use MMA columns four through seven for the residual.
