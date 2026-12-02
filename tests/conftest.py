@@ -1,6 +1,5 @@
-"""Shared fixtures: small, fully-determined artifacts built from bytes."""
+"""Shared pytest fixtures and hooks for the test suite."""
 
-import hashlib
 import os
 import sys
 from pathlib import Path
@@ -35,27 +34,6 @@ _WORKER_SOURCES: dict = {}
 
 import box_artifacts  # noqa: E402 -- the one home for out-of-tree roots
 
-from tessera.container import serialize  # noqa: E402
-from tessera.grammar import bresenham_rate_schedule, root_from_q256  # noqa: E402
-from tessera.layout import (  # noqa: E402
-    TerminalSpec,
-    build_plane_region,
-    build_planes,
-    build_terminal,
-)
-from tessera.planes import PlaneKind, PlaneLayout  # noqa: E402
-from tessera.manifest import (  # noqa: E402
-    ArrangementMode,
-    BranchIdentity,
-    ContainerClass,
-    Geometry,
-    Manifest,
-    RotationState,
-)
-
-ALPHABET_BLOB = bytes(range(16))
-DESCENDANT_BLOB = bytes(range(32))
-
 
 @pytest.fixture(autouse=True)
 def isolated_flux_environment(monkeypatch):
@@ -63,104 +41,6 @@ def isolated_flux_environment(monkeypatch):
     for name in tuple(os.environ):
         if name.startswith("FLUX_"):
             monkeypatch.delenv(name, raising=False)
-
-
-def make_geometry(rows=8, columns=32, superblock_columns=8):
-    return Geometry(
-        rows=rows,
-        columns=columns,
-        superblock_columns=superblock_columns,
-        group_weights=32,
-        half_weights=16,
-        quantizable_params=rows * columns,
-    )
-
-
-def make_artifact(q256=512, rows=8, columns=32, superblock_columns=8,
-                  layout=PlaneLayout.LADDER):
-    """Build a complete, self-consistent artifact plus its terminal ladder.
-
-    The ladder is the one the layout's wire order admits.  Under the minor-7
-    order (``planes.CANONICAL_PLANE_ORDER``): T-po2 keeps the po2 base and
-    nothing after it; T-C3 adds the diagonals, the refinement and the whole
-    completion axis and stops short of RELEASE; T-nvfp4 adds the releases.
-    Under the minor 0-6 order (``PlaneLayout.LEGACY``) T-C3 is "completion
-    without refinement" -- a prefix there, and no longer one once the scale
-    index leads the completion axis -- so ``layout=PlaneLayout.LEGACY``
-    builds exactly the artifact this helper built before minor 7, byte for
-    byte (``test_slice_unit.LAYOUT_DIGESTS`` holds it to that).
-    """
-    geometry = make_geometry(rows, columns, superblock_columns)
-    root = root_from_q256(q256)
-    rates = bresenham_rate_schedule(root, columns)
-    payloads = {
-        PlaneKind.ALPHABET: ALPHABET_BLOB,
-        PlaneKind.DESCENDANT: DESCENDANT_BLOB,
-    }
-    planes = build_planes(
-        geometry,
-        rates,
-        ALPHABET_BLOB,
-        DESCENDANT_BLOB,
-        max_released=4,
-        payloads=payloads,
-        layout=layout,
-    )
-    plane_region = build_plane_region(planes, payloads)
-
-    full = tuple(3 - rate for rate in rates)
-    if layout is PlaneLayout.LADDER:
-        c3 = TerminalSpec("t-c3", full, with_scale_base=True,
-                          with_scale_refine=True, with_diagonals=True)
-    else:
-        c3 = TerminalSpec("t-c3", full, with_scale_base=True)
-    specs = [
-        TerminalSpec("t-po2", (0,) * columns, with_scale_base=True),
-        c3,
-        TerminalSpec(
-            "t-nvfp4",
-            full,
-            released_positions=4,
-            with_scale_base=True,
-            with_scale_refine=True,
-            with_diagonals=True,
-        ),
-    ]
-    terminals = tuple(
-        build_terminal(
-            geometry,
-            rates,
-            spec,
-            planes,
-            len(ALPHABET_BLOB),
-            len(DESCENDANT_BLOB),
-            plane_region=plane_region,
-        )
-        for spec in specs
-    )
-
-    manifest = Manifest(
-        encoder_profile_id=hashlib.sha256(b"profile").digest(),
-        branch=BranchIdentity(
-            unit_id="layers.0.mlp.down_proj",
-            root_q256=q256,
-            rotation=RotationState.NONE,
-            container=ContainerClass.GRIDBOOK,
-        ),
-        geometry=geometry,
-        arrangement=ArrangementMode.BRESENHAM,
-        rates=rates,
-        planes=planes,
-        terminals=terminals,
-        payload_digest=hashlib.sha256(plane_region).digest(),
-        layout=layout,
-    )
-    return manifest, plane_region, serialize(manifest, plane_region)
-
-
-@pytest.fixture
-def artifact():
-    return make_artifact()
 
 
 # --- what a torch-free interpreter can collect -----------------------------
