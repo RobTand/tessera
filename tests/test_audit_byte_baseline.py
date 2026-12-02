@@ -418,6 +418,8 @@ def test_resident_fragment_matrix_preserves_served_bytes():
             label = f"fragment-{group}-r{rate}"
             assert result[label + "/decode"] == result[label + "/reference"]
             assert result[label + "/body"] == result[label + "/restored_body"]
+            assert result[label + "/sm86_resident_bytes"] == result[label + "/sm86_priced_bytes"]
+            assert set(result[label + "/history_strides"]) == {rate * module.history_lanes(rate)}
             assert result[label + "/rdna_resident_bytes"] == result[label + "/rdna_priced_bytes"]
             assert result[label + "/rdna_decode"] == result[label + "/reference"]
             assert result[label + "/rdna_restored_body"] == result[label + "/body"]
