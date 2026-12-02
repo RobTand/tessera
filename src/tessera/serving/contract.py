@@ -1494,11 +1494,8 @@ def validate_serving_contract(contract: Mapping[str, Any], *,
         # typo -- would otherwise validate green while letting a producer
         # under-price or over-attest a residency.  Membership, not equality:
         # a family served in one residency only is an honest row.
-        # Imported here rather than at module scope for the reason
-        # ``loader_axes`` gives: this module is read by a producer with no
-        # torch, and ``lane`` is torch-free, but keeping the contract
-        # reader's module-level dependencies to ``json`` is the property that
-        # keeps that true.
+        # Keep the scheme import local so producers can read this module
+        # without loading the serving dependencies.
         from .scheme import MODES
 
         modes = entry["residency_modes"]
