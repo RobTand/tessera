@@ -1,4 +1,5 @@
 """Check the RDNA reader on CPU and the public window operations on HIP."""
+from math import exp, ldexp
 import os
 from pathlib import Path
 import subprocess
@@ -58,30 +59,120 @@ def test_refuse_before_jit(monkeypatch, platform, retained, reason):
         window.token_sum(x, 2)
 
 
+def _window_history(rows, col, bits):
+    import torch
+
+    rates = tuple(3 if i % 2 else 4 for i in range(len(col)))
+    codes = (3 * torch.arange(rows)[:, None] + col + 1) % 8
+    initial = (col * 13 + 5).int()
+    state, shifts = initial.long(), torch.tensor(rates)
+    states = []
+    for row in codes:
+        state = ((state << shifts) | row) % (1 << bits)
+        states.append(state)
+    return codes, rates, initial, torch.stack(states)
+
+
+def _window_bounds(arch, x, weight, a_scale=1., channel=1.):
+    import torch
+
+    dot = x @ weight.T
+    error = 0.
+    if arch == "gfx1151":
+        # gfx1151.wmma.ones_complement.v1 bounds signed cancellation in each 16-product group.
+        mass = x.abs() @ weight.abs().T
+        error = ldexp(1., -22) * (x.size(1) // 16 + 1) * mass * (mass > dot.abs())
+    return torch.stack((dot - error, dot + error)) * a_scale * channel
+
+
+def _check_bounds(actual, bounds):
+    import torch
+
+    low, high = bounds.bfloat16().aminmax(dim=0)
+    assert actual.shape == low.shape and actual.dtype == low.dtype
+    if torch.equal(low, high):
+        assert torch.equal(actual, low)
+    else:
+        assert ((low <= actual) & (actual <= high)).all()
+
+
+def _swiglu_bounds(bounds, limit):
+    import torch
+
+    values = bounds.bfloat16().float()
+    gates, ups = values.clamp(max=limit), values.clamp(-limit, limit)
+    # The denominator decreases with the gate. Equal gate and up weights give a nonnegative product.
+    corners = [g / (1 + (-h).exp()) * u for g in gates for h in gates for u in ups]
+    return torch.stack(corners).clamp_min(0)
+
+
+def _token_sum(routed):
+    # The fixture has two routes per token. The kernel rounds their sum before adding shared.
+    return (routed[::2].float() + routed[1::2].float()).bfloat16()
+
+
+def test_window_cancellation_bounds():
+    torch = pytest.importorskip("torch")
+    col = torch.arange(32)
+    x = ((2 + col) % 4).float()[None]
+    _, _, _, idx = _window_history(1, col, 10)
+    first = (idx[0] % 11 - 5).float()
+    weight = torch.stack((first, first.abs(), torch.zeros_like(first)))
+    for scale in (1., 1.5):
+        # Window output [2, 0] has zero dot, mass 110 and two WMMA groups.
+        residual = -9 * 2.**-24 * scale
+        bound = 3 * 110 * 2.**-22 * scale
+        observed = torch.tensor([[residual, 110 * scale, 0.]]).bfloat16()
+        exact = _window_bounds("gfx1201", x, weight, scale)
+        _check_bounds(torch.tensor([[0., 110 * scale, 0.]]).bfloat16(), exact)
+        with pytest.raises(AssertionError):
+            _check_bounds(observed, exact)
+        bounds = _window_bounds("gfx1151", x, weight, scale)
+        _check_bounds(observed, bounds)
+        _check_bounds(observed[:0], bounds[:, :0])
+        assert bounds[:, 0, 0].tolist() == [-bound, bound]
+        assert bounds[:, 0, 1].tolist() == [110 * scale, 110 * scale]
+        assert bounds[:, 0, 2].tolist() == [0., 0.]
+        for column, invalid in [(0, -2 * bound), (0, 2 * bound), (1, 111 * scale), (2, residual)]:
+            bad = observed.clone()
+            bad[0, column] = invalid
+            with pytest.raises(AssertionError):
+                _check_bounds(bad, bounds)
+
+        for limit, positive in [(2., 4 / (1 + exp(-2.))), (float("inf"), (110 * scale)**2)]:
+            fused = _swiglu_bounds(bounds, limit)
+            want = torch.tensor([[residual**2 / 2, positive, 0.]]).bfloat16()
+            _check_bounds(want, fused)
+            for invalid in (-want[0, 0].item(), bound**2):
+                want[0, 0] = invalid
+                with pytest.raises(AssertionError):
+                    _check_bounds(want, fused)
+        rw = torch.tensor([[.5], [-.25]])
+        routed = (observed.float() * rw).bfloat16()
+        _check_bounds(routed, bounds * rw)
+        total = _token_sum(routed)
+        assert total[0, 0].item() == residual / 4
+        assert (total + observed)[0, 0].item() == 1.25 * residual
+    halfway = torch.tensor([[1.], [2.**-8]]).bfloat16()
+    assert (_token_sum(halfway) - 1).item() == 0.
+
+
 @pytest.mark.parametrize("family", ["TESSERA_BF16_K1", "TESSERA_E4M3_K1", "TESSERA_E2M1_K2"])
 def test_public_operations_on_rdna(family):
     torch = pytest.importorskip("torch")
     if not torch.version.hip or not torch.cuda.is_available():
         pytest.skip("requires a ROCm wave32 device")
-    if torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] not in ("gfx1151", "gfx1201"):
+    arch = torch.cuda.get_device_properties(0).gcnArchName.split(":")[0]
+    if arch not in ("gfx1151", "gfx1201"):
         pytest.skip("requires gfx1151 or gfx1201")
     from tessera import rdna_window as w
     from window_pack_reference import pack_bitstream
 
     n, k, bits = 20, 32, 10
     pair = family == "TESSERA_E2M1_K2"
-    r = torch.arange(n // (2 if pair else 1))[:, None]
     col = torch.arange(k)
-    rates = tuple(3 if i % 2 else 4 for i in range(k))
-    codes = (3 * r + col + 1) % 8
+    codes, rates, initial, idx = _window_history(n // (2 if pair else 1), col, bits)
     rep = pack_bitstream(codes, rates)
-    initial = (col * 13 + 5).int()
-    state = initial.long()
-    states = []
-    for row in codes:
-        state = ((state << torch.tensor(rates)) | row) % (1 << bits)
-        states.append(state)
-    idx = torch.stack(states)
     values = (torch.arange(1 << bits) % 11 - 5).float()
     channel = (1 + torch.arange(n) % 3).float()
     common = dict(rep=rep, rows=n, cols=k, window_bits=bits, initial_state=initial, row_offset=2)
@@ -100,7 +191,7 @@ def test_public_operations_on_rdna(family):
         unit = SimpleNamespace(**common, family="value" if family == "TESSERA_BF16_K1" else "e4m3",
                                scale=channel, table=values.bfloat16(), native=native,
                                codes_of_state=(torch.arange(1 << bits) % 11).byte())
-        weight = values[idx] * channel[:, None]
+        weight = values[idx]
     for obj in (unit, rep):
         for name, tensor in vars(obj).items():
             if torch.is_tensor(tensor):
@@ -133,30 +224,30 @@ def test_public_operations_on_rdna(family):
         elif family == "TESSERA_E4M3_K1":
             q = a.to(torch.float8_e4m3fn)
             scales = ((rows % 3 + 1) * .5).float()
-            real = a * scales
+            real = a.float()
         else:
             q, scales, real = a.bfloat16(), None, a.float()
         args = dict(a_scale=scales.cuda() if scales is not None else None, input_global=4. if pair else 1.)
         q = q.cuda()
-        expected = (real.float() @ weight.T).bfloat16()
+        bounds = _window_bounds(arch, real, weight, scales if family == "TESSERA_E4M3_K1" else 1.,
+                                1. if pair else channel)
         with torch.cuda.stream(torch.cuda.Stream()):
             torch.cuda.current_stream().wait_stream(torch.cuda.default_stream())
-            assert torch.equal(w.dense(q, window, **args).cpu(), expected)
+            dense = w.dense(q, window, **args)
+            shared = dense.cpu()
+            _check_bounds(shared, bounds)
             if pair:
-                assert torch.equal(w.dense(q, seeded, a4_mode="folded", **args).cpu(), expected)
+                _check_bounds(w.dense(q, seeded, a4_mode="folded", **args).cpu(), bounds)
             ids = ((rows % 2) * 2).expand(m, 2).contiguous()
             routes = w.route_plan(ids.cuda(), 3)
             experts = [window] * 3
             flat = w.routed_gate_up(q, experts, experts, routes, fused=False, **args)
-            want = expected.repeat_interleave(2, 0)
-            assert torch.equal(flat.cpu(), torch.cat((want, want), 1))
+            want = bounds.repeat_interleave(2, 1)
+            _check_bounds(flat.cpu(), torch.cat((want, want), -1))
             order = torch.argsort(ids.flatten(), stable=True)
-            gate = want[order].float().clamp(max=2.)
-            act = (gate / (1 + (-gate).exp()) * want[order].float().clamp(-2., 2.)).bfloat16()
-            assert torch.equal(w.routed_gate_up(q, experts, experts, routes, limit=2., **args).cpu(), act)
-            gate = want[order].float()
-            unclamped = (gate / (1 + (-gate).exp()) * gate).bfloat16()
-            assert torch.equal(w.routed_gate_up(q, experts, experts, routes, limit=float("inf"), **args).cpu(), unclamped)
+            for limit in (2., float("inf")):
+                fused = w.routed_gate_up(q, experts, experts, routes, limit=limit, **args)
+                _check_bounds(fused.cpu(), _swiglu_bounds(want[:, order], limit))
             rw = torch.tensor([.5, -.25]).expand(m, 2).contiguous()
             down_args = dict(args)
             if scales is not None:
@@ -170,12 +261,13 @@ def test_public_operations_on_rdna(family):
                                       route_weight=rw.cuda(), **flat_args)
             down_x = flat_x[order.cuda()].view(q.dtype)
             down = w.routed_down(down_x, experts, routes, route_weight=rw.cuda(), **down_args)
-            routed = (want.float() * rw.reshape(-1, 1)).bfloat16()
-            assert torch.equal(flat_down.cpu(), routed)
-            assert torch.equal(down.cpu(), routed)
-            total = routed.reshape(m, 2, n).float().sum(1).bfloat16()
+            routed = want * rw.reshape(-1, 1)
+            _check_bounds(flat_down.cpu(), routed)
+            slots = down.cpu()
+            _check_bounds(slots, routed)
+            total = _token_sum(slots)
             assert torch.equal(w.token_sum(down, 2).cpu(), total)
-            assert torch.equal(w.token_sum_shared(down, 2, expected.cuda()).cpu(), (total + expected).bfloat16())
+            assert torch.equal(w.token_sum_shared(down, 2, dense).cpu(), total + shared)
 
     # The same four K parts expose changes to the pairwise FP32 sum.
     wide, depth = 2112, 512
