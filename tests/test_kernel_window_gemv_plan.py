@@ -108,6 +108,20 @@ def test_hip_uses_the_item_cap_for_both_x_buffers(monkeypatch):
     assert kg.x_tile_cols(8, None) == 256
 
 
+def test_item_ncols_trap_applies_to_both_cuda_and_hip():
+    text = Path(WINDOW_GEMV_SOURCE).read_text()
+    trap_start = text.index("void device_trap()")
+    trap_body = text[trap_start : text.index("\n}", trap_start)]
+    assert "#if defined(__HIP_PLATFORM_AMD__)" in trap_body
+    hip_branch, cuda_branch = trap_body.split("#else", 1)
+    assert "__builtin_trap();" in hip_branch
+    assert "__trap();" in cuda_branch
+    fetch_start = text.index("auto fetch_x =")
+    fetch_body = text[fetch_start : text.index("};", fetch_start)]
+    assert "if (static_cast<unsigned>(item.ncols) > static_cast<unsigned>(p.max_cols)) device_trap();" in fetch_body
+    assert "#if" not in fetch_body
+
+
 # --------------------------------------------------------------------------
 # the budget
 # --------------------------------------------------------------------------
