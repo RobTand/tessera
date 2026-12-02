@@ -47,8 +47,10 @@ def test_packed_gemm(m, k, terms):
 
 
 @pytest.mark.parametrize('terms', [1, 2, 3, 4])
-def test_batched_edges(terms):
-    x = torch.zeros(8, 256, dtype=torch.bfloat16)
+@pytest.mark.parametrize("k", [256, 1024, 4096])
+def test_batched_edges(terms, k):
+    x = torch.zeros(8, k, dtype=torch.bfloat16)
+    x[0, 1] = -0.0
     x[0, 0] = 2**-133
     x[1, :16] = torch.tensor([.25, .75, 1.25, 1.75] * 4)
     x[1, 16] = 2688
@@ -57,9 +59,9 @@ def test_batched_edges(terms):
     cpu = quantize_nvfp4_multi_term(x, terms)
     assert all(torch.equal(p.cpu(), ref) for p, ref in zip(a, cpu))
     # Exact dyadic weight selects one input. Experts select different columns and signs.
-    w = torch.eye(16, 256).repeat(2, 1, 1)
+    w = torch.eye(16, k).repeat(2, 1, 1)
     w[1] = -w[1].roll(16, dims=1)
-    q, s, g = quantize_nvfp4_multi_term(w.view(32, 256), 1)
+    q, s, g = quantize_nvfp4_multi_term(w.view(32, k), 1)
     weight = q.reshape(2, 16, -1), s.reshape(2, 16, -1), g.reciprocal().reshape(2, 16)
     expected = round_fp64_to_bf16(nvfp4_multi_term_oracle(cpu, weight))
     weight = tuple(v.cuda() for v in weight)
@@ -149,3 +151,23 @@ def test_sum_above_bf16_midpoint(terms):
     y = nvfp4_multi_term_gemm((q, sf, a), weight)
     # 1 + 1/nextafter(256, 0) exceeds the midpoint 1 + 1/256.
     assert y.item() == 1 + 1/128
+
+
+@pytest.mark.parametrize("k", [1024, 4096])
+@pytest.mark.parametrize("value", ["nan", "inf"])
+def test_pairs_reject_nonfinite(k, value):
+    import subprocess
+    import sys
+
+    script = """
+import sys
+import torch
+from tessera.multi_term_nvfp4 import quantize_nvfp4_multi_term_cuda
+x = torch.ones(1, int(sys.argv[1]), dtype=torch.bfloat16, device="cuda")
+x[0, -1] = float(sys.argv[2])
+quantize_nvfp4_multi_term_cuda(x, 2)
+torch.cuda.synchronize()
+"""
+    run = subprocess.run([sys.executable, "-c", script, str(k), value], capture_output=True, text=True)
+    assert run.returncode != 0
+    assert "x must be finite" in run.stderr
