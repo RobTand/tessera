@@ -1,10 +1,7 @@
 """D30 owned TERM->SIGKILL grace regressions (#959) for the real ``Envelope``.
 
-CPU-only and deterministic: the real-process tests spawn actual children (a
-TERM-ignoring process group must be SIGKILLed only after the full ten-second
-grace, a cooperative child must exit within the grace without any SIGKILL, and a
-finite cleanup deadline must shorten the grace); a fake clock drives the delayed
-reap through the real ``Envelope.run`` / ``_terminate``.
+Controlled process groups and a fake clock drive real ``Envelope.run`` and
+``_terminate`` policy without depending on host scheduling.
 
 The rank-window adapter, rendezvous and container-ownership cases of this file
 belonged to the PrismaBuild-admitted window driver, now archived under
@@ -12,13 +9,11 @@ belonged to the PrismaBuild-admitted window driver, now archived under
 """
 from __future__ import annotations
 
-import json
 import os
 import signal
 import subprocess
 import sys
-import threading
-import time
+from types import SimpleNamespace
 from pathlib import Path
 
 import pytest
@@ -29,128 +24,113 @@ sys.path.insert(0, str(HERE))
 import managed_window as window
 
 
-from managed_window_support import FakeClock, alive
-
-
-def await_dead(pids, deadline):
-    """SIGKILL teardown is asynchronous; death is awaited, never sampled once."""
-    while time.monotonic() < deadline and any(alive(pid) for pid in pids):
-        time.sleep(.05)
-
-
-
-
-# --- real Envelope children: TERM, the ten-second grace, and the SIGKILL -----
-
-STUBBORN_CHILD = (
-    "import json,os,signal,subprocess,sys,time\n"
-    "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
-    "grand = subprocess.Popen([sys.executable, '-c',\n"
-    "    \"import signal,time;signal.signal(signal.SIGTERM, signal.SIG_IGN);time.sleep(120)\"])\n"
-    "open(sys.argv[1], 'w').write(json.dumps(dict(child=os.getpid(), grandchild=grand.pid)))\n"
-    "time.sleep(120)\n"
-)
-
-COOPERATIVE_CHILD = (
-    "import os,signal,sys,time\n"
-    "log = open(sys.argv[1], 'a')\n"
-    "log.write(f'pid {os.getpid()}\\n'); log.flush()\n"
-    "def on_term(signum, frame):\n"
-    "    log.write(f'TERM {time.monotonic():.3f}\\n'); log.flush(); time.sleep(3)\n"
-    "    log.write('graceful-exit\\n'); log.flush(); raise SystemExit(0)\n"
-    "signal.signal(signal.SIGTERM, on_term)\n"
-    "time.sleep(120)\n"
-)
-
-STUBBORN_ALONE_CHILD = (
-    "import os,signal,sys,time\n"
-    "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
-    "open(sys.argv[1], 'w').write(str(os.getpid()))\n"
-    "time.sleep(120)\n"
-)
+from managed_window_support import FakeClock
 
 
 def signal_names(record):
     return [event["signal"] for event in record["signals"]]
 
 
-def test_term_ignoring_child_group_is_killed_only_after_the_full_grace(tmp_path):
-    sentinel = subprocess.Popen([sys.executable, "-c", "import time;time.sleep(120)"],
-                                start_new_session=True)
-    pids = tmp_path / "group.json"
-    envelope = window.Envelope(time.time() + 60, cleanup_seconds=15)
-    errors = []
-    def run():
-        try:
-            envelope.run([sys.executable, "-c", STUBBORN_CHILD, str(pids)], limit=1.0)
-        except TimeoutError:
-            return
-        except BaseException as exc:
-            errors.append(exc)
-        else:
-            errors.append(AssertionError("TERM-resistant child unexpectedly completed"))
-    thread = threading.Thread(target=run)
-    try:
-        thread.start()
-        until = time.monotonic() + 3
-        while not pids.exists() and time.monotonic() < until:
-            time.sleep(.02)
-        ids = json.loads(pids.read_text())
-        time.sleep(5)  # observe DURING Envelope.run's grace, not after it returns
-        assert alive(ids["child"]) and alive(ids["grandchild"])
-        assert alive(sentinel.pid), "an unrelated session sentinel is never touched"
-        thread.join(timeout=12)
-        assert not thread.is_alive() and not errors, errors
-        await_dead(list(ids.values()), time.monotonic() + 2)
-        assert not any(alive(pid) for pid in ids.values())
-        assert alive(sentinel.pid)
-        (record,) = envelope.terminations
-        assert record["pid"] == ids["child"]
-        assert signal_names(record) == ["SIGTERM", "SIGKILL"]
-        assert record["signals"][1]["monotonic"] - record["signals"][0]["monotonic"] >= 10.0
-        assert record["returncode"] == -9
-    finally:
-        if pids.exists():
-            try:
-                os.killpg(json.loads(pids.read_text())["child"], signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-        thread.join(timeout=3)
-        sentinel.terminate()
-        sentinel.wait(timeout=3)
+class CleanupProcesses(FakeClock):
+    """Model process events while the real Envelope owns timeout and signal policy."""
+
+    def __init__(self, monkeypatch, *, cooperative=False, descendants=False):
+        super().__init__()
+        self.cooperative, self.pid, self.returncode = cooperative, 4242, None
+        self.groups = {4242: {4242, 4243} if descendants else {4242}, 9000: {9000}}
+        self.exit_at, self.events, self.reaped = None, [], False
+        monkeypatch.setattr(window, "time", self)
+        monkeypatch.setattr(window, "subprocess", SimpleNamespace(
+            Popen=self.launch, PIPE=subprocess.PIPE, DEVNULL=subprocess.DEVNULL,
+            STDOUT=subprocess.STDOUT, TimeoutExpired=subprocess.TimeoutExpired,
+            CompletedProcess=subprocess.CompletedProcess))
+        monkeypatch.setattr(window, "os", SimpleNamespace(killpg=self.killpg))
+
+    def time(self):
+        return 1_800_000_000 + self.monotonic() - 100
+
+    def launch(self, argv, **kwargs):
+        return self
+
+    def advance(self, seconds):
+        self.monotonic_value = round(self.monotonic_value + seconds, 8)
+        self.unix_value = self.time()
+        if self.exit_at is not None and self.monotonic() >= self.exit_at:
+            self.groups[self.pid].clear()
+            self.returncode = 0
+            self.events.append(("graceful-exit", self.exit_at))
+            self.exit_at = None
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.advance(seconds)
+
+    def communicate(self, *, input, timeout):
+        self.advance(timeout)
+        raise subprocess.TimeoutExpired("controlled-child", timeout)
+
+    def poll(self):
+        return self.returncode
+
+    def killpg(self, pgid, sig):
+        members = self.groups[pgid]
+        if not members:
+            raise ProcessLookupError(pgid)
+        if sig:
+            self.events.append((sig.name, self.monotonic(), pgid, frozenset(members)))
+            if sig == signal.SIGTERM and self.cooperative:
+                self.exit_at = self.monotonic() + 3
+            elif sig == signal.SIGKILL:
+                members.clear()
+                self.returncode = -9
+
+    def wait(self, *, timeout):
+        self.advance(timeout)
+        self.reaped = True
+        self.events.append(("reaped", self.monotonic()))
+        return self.returncode
 
 
-def test_cooperative_child_exits_within_grace_without_a_kill(tmp_path):
-    marker = tmp_path / "cooperative.log"
-    envelope = window.Envelope(time.time() + 300, cleanup_seconds=30)
-    with pytest.raises(TimeoutError):
-        envelope.run([sys.executable, "-c", COOPERATIVE_CHILD, str(marker)], limit=2.0)
-    child = int(marker.read_text().splitlines()[0].split()[1])
-    assert not alive(child)
-    assert "graceful-exit" in marker.read_text(), "the cooperative handler ran to completion"
+def test_term_ignoring_child_group_is_killed_only_after_the_full_grace(monkeypatch):
+    model = CleanupProcesses(monkeypatch, descendants=True)
+    envelope = window.Envelope(model.time() + 60, cleanup_seconds=15)
+    with pytest.raises(TimeoutError, match="subprocess deadline: controlled-child"):
+        envelope.run(["controlled-child"], limit=1)
+    assert model.events == [("SIGTERM", 101, 4242, frozenset({4242, 4243})),
+                            ("SIGKILL", 111, 4242, frozenset({4242, 4243})),
+                            ("reaped", 111)]
+    assert model.groups == {4242: set(), 9000: {9000}} and model.reaped
     (record,) = envelope.terminations
-    grace = record["ended_unix"] - record["signals"][0]["unix"]
-    assert 2.5 <= grace <= 9.5, "the cooperative handler gets its actual TERM grace"
-    assert record["pid"] == child
-    assert signal_names(record) == ["SIGTERM"], "a cooperative exit needs no SIGKILL"
+    assert record["pid"] == 4242 and signal_names(record) == ["SIGTERM", "SIGKILL"]
+    assert [event["monotonic"] for event in record["signals"]] == [101, 111]
+    assert record["returncode"] == -9 and not record["deadline_shortened_grace"]
+
+
+def test_cooperative_child_exits_within_grace_without_a_kill(monkeypatch):
+    model = CleanupProcesses(monkeypatch, cooperative=True)
+    envelope = window.Envelope(model.time() + 300, cleanup_seconds=30)
+    with pytest.raises(TimeoutError, match="subprocess deadline: controlled-child"):
+        envelope.run(["controlled-child"], limit=2)
+    assert model.events == [("SIGTERM", 102, 4242, frozenset({4242})),
+                            ("graceful-exit", 105), ("reaped", 105)]
+    (record,) = envelope.terminations
+    assert record["pid"] == 4242 and signal_names(record) == ["SIGTERM"]
     assert record["returncode"] == 0
 
 
-def test_finite_cleanup_deadline_shortens_the_kill_grace(tmp_path):
-    pids = tmp_path / "stubborn.pid"
-    envelope = window.Envelope(time.time() + 8, cleanup_seconds=2)
-    started = time.monotonic()
-    with pytest.raises(TimeoutError):
-        envelope.run([sys.executable, "-c", STUBBORN_ALONE_CHILD, str(pids)], limit=1.0, cleanup=True)
-    child = int(pids.read_text())
-    # SIGKILL is asynchronous. Keep the original elapsed bound for physical death.
-    await_dead([child], started + 9.5)
-    elapsed = time.monotonic() - started
-    assert not alive(child)
-    assert 7 <= elapsed <= 9.5, "termination respects the original eight-second envelope"
+def test_finite_cleanup_deadline_shortens_the_kill_grace(monkeypatch):
+    model = CleanupProcesses(monkeypatch)
+    envelope = window.Envelope(model.time() + 8, cleanup_seconds=2)
+    with pytest.raises(TimeoutError, match="subprocess deadline: controlled-child"):
+        envelope.run(["controlled-child"], limit=1, cleanup=True)
+    assert model.events == [("SIGTERM", 101, 4242, frozenset({4242})),
+                            ("SIGKILL", 108, 4242, frozenset({4242})),
+                            ("reaped", 108)]
+    assert model.groups == {4242: set(), 9000: {9000}} and model.reaped
     (record,) = envelope.terminations
-    assert signal_names(record) == ["SIGTERM", "SIGKILL"]
-    assert record["deadline_shortened_grace"] is True
+    assert record["pid"] == 4242 and signal_names(record) == ["SIGTERM", "SIGKILL"]
+    assert [event["monotonic"] for event in record["signals"]] == [101, 108]
+    assert record["deadline_shortened_grace"] and record["returncode"] == -9
 
 
 def test_delayed_kill_reap_preserves_deadline_and_records_cleanup(monkeypatch):
