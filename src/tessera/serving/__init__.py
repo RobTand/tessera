@@ -39,7 +39,7 @@ from __future__ import annotations
 # library's into vLLM's compile-cache key, so they are the same string by
 # construction rather than by review.
 from .. import __version__ as __version__
-from ..metadata import SUPPORTED_QUANT_METHODS
+from .. import SUPPORTED_QUANT_METHODS
 
 __all__ = ["__version__", "QUANT_METHOD", "register"]
 

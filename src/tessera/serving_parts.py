@@ -33,22 +33,18 @@ else:
     from importlib import import_module
     from types import ModuleType
 
-    def _read_distribution(path):
-        declarations = [
-            node.value for node in ast.parse(path.read_bytes(), filename=str(path)).body
-            if isinstance(node, ast.Assign)
-            and any(isinstance(target, ast.Name) and target.id == "DISTRIBUTION"
-                    for target in node.targets)
-        ]
-        match declarations:
-            case [ast.Constant(value=str(name))] if name:
-                return name
-        raise ImportError(f"{path} must declare DISTRIBUTION as one nonempty string literal")
-
     _directory = Path(__file__).parent
-    DISTRIBUTION = _read_distribution(_directory / "__init__.py")
+    _init = _directory / "__init__.py"
+    _constants = {
+        target.id: ast.literal_eval(node.value)
+        for node in ast.parse(_init.read_bytes(), filename=str(_init)).body if isinstance(node, ast.Assign)
+        for target in node.targets if isinstance(target, ast.Name)
+        and target.id in {"DISTRIBUTION", "SUPPORTED_QUANT_METHODS"}
+    }
+    DISTRIBUTION = _constants["DISTRIBUTION"]
     _namespace = f"{__name__}_siblings_{hashlib.sha256(bytes(_directory.resolve())).hexdigest()}"
     _siblings = ModuleType(_namespace)
+    _siblings.SUPPORTED_QUANT_METHODS = _constants["SUPPORTED_QUANT_METHODS"]
     _siblings.__path__ = [str(_directory)]
     sys.modules[_namespace] = _siblings
     _identity = import_module(".checkpoint_identity", _namespace)

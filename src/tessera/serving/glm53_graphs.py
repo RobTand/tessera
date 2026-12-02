@@ -72,7 +72,7 @@ from collections import Counter
 from types import SimpleNamespace
 from typing import Any
 
-from ..metadata import SUPPORTED_QUANT_METHODS
+from .. import SUPPORTED_QUANT_METHODS
 from .glm53_interface import GLM5NEXT_ARCHITECTURES, is_glm5next
 from .graph_equivalence import (EAGER_IR_OPS, branch_bound, branch_capture_bounds,
                                 graph_mode, num_draft_tokens, op_implementation_gap,

@@ -8,6 +8,7 @@ from __future__ import annotations
 import re
 from typing import Any, Mapping
 
+from . import SUPPORTED_QUANT_METHODS
 from .structure import STRUCTURES, STRUCTURE_ROUTED_MOE
 
 METADATA_API_VERSION = "tessera.producer-metadata.v1"
@@ -533,7 +534,6 @@ BF16_ACTIVATION_CONTRACT = "bf16_unquantized"
 
 NVFP4_T2 = "e2m1_group16_ue4m3_dynamic_t2"
 FP8_T2 = "e4m3_per_row_unfloored_t2"
-SUPPORTED_QUANT_METHODS = ("tessera", "tessera_activation_v1")
 
 
 def _activation_operator(grid, row_scale, scope, terms, required_quant_method, static=False):

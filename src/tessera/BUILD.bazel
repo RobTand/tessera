@@ -1398,7 +1398,6 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
-        ":metadata",
     ],
 )
 
@@ -1687,7 +1686,6 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
-        ":metadata",
         ":serving/__init__",
         ":serving/glm53_interface",
         ":serving/graph_equivalence",
