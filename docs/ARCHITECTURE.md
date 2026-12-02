@@ -9356,13 +9356,33 @@ that one may be.
 `--stock-twin` writes the same wires materialised for vanilla vLLM, so a
 served comparison is one encode under two servings rather than two encodes.
 
-Both `--stock-twin` and `experiments/export_stock_compressed.py` require a nonempty
-`architectures` list in the source `config.json`. Before they plan any shards,
-the exporters require a construction census for each listed name. Its
-`hf_to_vllm_mapper_unstacked` rules must preserve module names.
-Both writers use `re:` targets in checkpoint names. The pinned vLLM
-`compressed_tensors.py` source excludes these targets from its name mapper;
-live vLLM load verification of mapped targets remains open.
+Both stock exporters require a construction census for each architecture in
+the source `config.json`. Stock targets accept prefix and substring renames
+to strings. The exporters refuse other populated mapper fields. GLM stock
+constructors suppress quantization for attention, vision and router Linears.
+The exporters refuse those targets, any numbered routed expert member, and
+any `lm_head` (`ParallelLMHead`) output head target. Stock MoE dispatch and
+`ParallelLMHead` stock quantization still need separate attestations, and
+bare `lm_head` has no dotted checkpoint path.
+
+Each stock group lists sorted, unique, bare dotted checkpoint paths. All
+members of a fused Linear must use the same stock kind or all stay at source
+precision. The exporters check each kind before encoding and include its
+complete fused owners in the config. They refuse a group with a sole target
+ending in `Attention` because vLLM skips that group.
+
+IMG-N Flux job `f5psTXXyhC3` exercised stock target and ignore matching on
+vLLM `0.30.1rc1.dev336` with compressed-tensors `0.17.0`. Job `f5q3uNBRQFR`
+ran `tests/test_serving_name_mapping.py`. A GLM prefix rename and an LFM
+substring rename selected `CompressedTensorsW4A4Fp4` at the exact mapped path.
+Checkpoint-space `re:` targets missed both paths. Pre-fix RED checks confirmed
+the added refusal and packed-group assertions failed before the follow-up fix
+(BuildBuddy `d982fee6-7ad6-4b00-b1ce-8d1a66504caa` and
+`ef005945-b6f6-4247-9588-28b1a090ad8d`; IMG-N Flux job `f5qKvLg9xGF`).
+Flux job `f5qPA7MGAEs` checks GLM `gate_up_proj` and LFM `w13` against the
+packed-module tables in IMG-N. These checks cover scheme selection. The LFM
+census used EUGR `0.28.1rc1`, which these jobs did not probe. Resolve the
+open LFM `ShortConv` conflict on the intended image before a stock serve.
 
 ### 4.7 The verdict is served KL against the byte-matched control
 
@@ -10951,7 +10971,7 @@ A plan can select the E4M3 grid (`TESSERA_FP8`) and a supported dense rung for t
 The exporter refuses missing or true `tie_word_embeddings`, padded vocabularies, unsupported families or architectures (delegating family/padding checks to `head_route.require_head_geometry`), and does not let `--allow-unserveable` bypass head recipe validation.
 Because GLM's weight mapper requires the dot after `lm_head.`, the exporter writes `language_model.lm_head.wire_bytes` and declares the target `language_model.lm_head` in the runtime namespace in `config_groups`.
 Its manifest records the source name, shape, grid, rung, and container bytes, while MTP draft accounting still counts a planned head at its source precision size.
-When `--stock-twin` is requested, the twin declares the head in an FP8 `compressed-tensors` group.
+When `--stock-twin` is requested with a quantized head, the exporter refuses before encoding because IMG-N has not attested `ParallelLMHead` stock quantization and bare `lm_head` has no dotted checkpoint path.
 Decoder `--layers` limits apply independently of this head selection.
 An omitted head or a plan entry of `"BF16"` or `"PASSTHROUGH"` keeps the source weight.
 

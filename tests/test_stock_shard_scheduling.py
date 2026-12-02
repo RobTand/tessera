@@ -84,31 +84,94 @@ def _stock_tensors(out: Path) -> dict[str, torch.Tensor]:
     return tensors
 
 
-@pytest.mark.parametrize("architecture,rule", [
-    ("Glm5NextForConditionalGeneration", "model.language_model."),
-    ("Lfm2MoeForCausalLM", ".conv."),
+@pytest.mark.parametrize(("architecture", "module"), [
+    ("Qwen3ForCausalLM", LAYER + "o_proj"),
+    ("Lfm2MoeForCausalLM", "model.layers.0.conv.in_proj"),
 ])
-def test_stock_export_refuses_mapped_architectures_before_planning(tmp_path, monkeypatch, architecture, rule):
-    (tmp_path / "config.json").write_text(json.dumps({"architectures": ["Qwen3ForCausalLM", architecture]}))
-    out = tmp_path / "out"
-    monkeypatch.setattr("sys.argv", ["export_stock_compressed.py", str(tmp_path), str(out)])
-    monkeypatch.setattr(stock, "build_plan", lambda *a: pytest.fail("stock export reached shard planning"))
-    with pytest.raises(ValueError) as caught:
-        stock.main()
-    for detail in (architecture, rule, "re:", "hf_to_vllm_mapper", "#1835"):
-        assert detail in str(caught.value)
-    assert not out.exists()
-
-
-def test_stock_export_keeps_identity_mapper_targets(tmp_path, monkeypatch):
+def test_stock_export_writes_checkpoint_paths(tmp_path, monkeypatch, architecture, module):
     src, out = tmp_path / "src", tmp_path / "out"
-    _write(src, {"model.safetensors": [Q]}, _tensors())
+    name = module + ".weight"
+    _write(src, {"model.safetensors": [name]}, {name: _tensors()[Q]})
+    (src / "config.json").write_text(json.dumps({"architectures": [architecture]}))
     monkeypatch.setattr("sys.argv", ["export_stock_compressed.py", str(src), str(out), "--device", "cpu", "--fp8-rtn"])
     stock.main()
     config = json.loads((out / "config.json").read_text())
-    assert config["quantization_config"]["config_groups"]["group_0"]["targets"] == [
-        "re:^model[.]layers[.]0[.]self_attn[.]q_proj$"]
-    assert set(_stock_tensors(out)) == {Q, Q + "_scale"}
+    assert config["quantization_config"]["config_groups"]["group_0"]["targets"] == [module]
+    assert set(_stock_tensors(out)) == {name, name + "_scale"}
+
+
+def test_stock_export_lfm_w13_uses_one_scale_for_the_declared_fused_target(tmp_path, monkeypatch):
+    root = "model.layers.0.feed_forward."
+    a, b = (root + role + ".weight" for role in ("w1", "w3"))
+    src, out = tmp_path / "src", tmp_path / "out"
+    weight = _tensors()[Q]
+    _write(src, {"model.safetensors": [a, b]}, {a: weight, b: weight * 2})
+    (src / "config.json").write_text(json.dumps({"architectures": ["Lfm2MoeForCausalLM"]}))
+    monkeypatch.setattr("sys.argv", ["export_stock_compressed.py", str(src), str(out), "--device", "cpu",
+                                    "--activations", "w4a16"])
+    stock.main()
+    config = json.loads((out / "config.json").read_text())["quantization_config"]
+    assert config["config_groups"]["group_0"]["targets"] == [root + n for n in ("w1", "w13", "w3")]
+    tensors = _stock_tensors(out)
+    units = json.loads((out / "tessera_stock_manifest.json").read_text())["units"]
+    for role in ("w1", "w3"):
+        scale = tensors[root + role + ".weight_global_scale"].item()
+        assert scale == units[a]["shared_global_divisor"] == units[b]["shared_global_divisor"]
+
+
+def test_standalone_stock_refuses_glm_attention_without_a_stock_constructor(tmp_path, monkeypatch):
+    src, out = tmp_path / "src", tmp_path / "out"
+    name = "model.language_model.layers.0.self_attn.o_proj.weight"
+    _write(src, {"model.safetensors": [name]}, {name: _tensors()[Q]})
+    (src / "config.json").write_text(json.dumps({"architectures": ["Glm5NextForConditionalGeneration"]}))
+    monkeypatch.setattr("sys.argv", ["export_stock_compressed.py", str(src), str(out), "--device", "cpu", "--fp8-rtn"])
+    with pytest.raises(SystemExit, match="stock consumer has no quantized constructor"):
+        stock.main()
+    assert not out.exists()
+
+
+@pytest.mark.parametrize(("architecture", "member"), [
+    ("Glm5NextForConditionalGeneration", "model.language_model.layers.1.mlp.experts.2.gate_proj"),
+    ("Lfm2MoeForCausalLM", "model.layers.1.feed_forward.experts.2.w1"),
+])
+def test_standalone_refuses_routed_stock_members_before_writing(tmp_path, monkeypatch, architecture, member):
+    src, out = tmp_path / "src", tmp_path / "out"
+    name = member + ".weight"
+    _write(src, {"model.safetensors": [name]}, {name: _tensors()[Q]})
+    (src / "config.json").write_text(json.dumps({"architectures": [architecture]}))
+    monkeypatch.setattr("sys.argv", ["export", str(src), str(out), "--device", "cpu", "--fp8-rtn"])
+    with pytest.raises(SystemExit, match="routed MoE") as caught:
+        stock.main()
+    assert member in str(caught.value) and "unattested" in str(caught.value)
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("rtn", [False, True], ids=["E4M3", "fp8-rtn"])
+def test_standalone_refuses_partial_fp8_before_encoding(tmp_path, monkeypatch, rtn):
+    src, out = tmp_path / "src", tmp_path / "out"
+    _write(src, {"model.safetensors": [Q, K, V]}, _tensors())
+    plan = tmp_path / "plan.json"
+    plan.write_text(json.dumps({V: "BF16"}))
+    mode = ["--fp8-rtn"] if rtn else ["--grid", "E4M3", "--q256", "1024"]
+    monkeypatch.setattr("sys.argv", ["export", str(src), str(out), "--device", "cpu", "--plan-json", str(plan), *mode])
+    with pytest.raises(SystemExit, match="qkv_proj") as caught:
+        stock.main()
+    assert V in str(caught.value)
+    assert not out.exists()
+
+
+def test_standalone_checks_single_attention_target_per_scheme_before_writing(tmp_path, monkeypatch):
+    src, out = tmp_path / "src", tmp_path / "out"
+    attention = "model.layers.0.LinearAttention.weight"
+    other = "model.layers.0.mlp.down_proj.weight"
+    _write(src, {"model.safetensors": [attention, other]}, {attention: _tensors()[Q], other: _tensors()[K]})
+    plan = tmp_path / "plan.json"
+    plan.write_text(json.dumps({attention: {"grid": "E4M3", "q256": 1024}}))
+    monkeypatch.setattr("sys.argv", ["export", str(src), str(out), "--device", "cpu", "--activations", "w4a16",
+                                    "--plan-json", str(plan)])
+    with pytest.raises(ValueError, match="Attention"):
+        stock.main()
+    assert not out.exists()
 
 
 def test_stock_export_requires_source_architectures(tmp_path, monkeypatch):

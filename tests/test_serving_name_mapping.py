@@ -107,6 +107,84 @@ def test_the_real_weights_mapper_translates_tessera_targets(monkeypatch):
     assert "lm_head" in config.ignore, sorted(config.ignore)
 
 
+def _stock_config(architecture, targets, ignore=()):
+    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import CompressedTensorsConfig
+    from tessera.serving.contract import construction_entry
+    from tessera.stock import NVFP4_INPUTS, NVFP4_PACK_QUANTIZED, NVFP4_WEIGHTS, stock_quantization_config
+
+    group = {"format": NVFP4_PACK_QUANTIZED, "weights": NVFP4_WEIGHTS,
+             "input_activations": NVFP4_INPUTS, "targets": targets}
+    block, _ = stock_quantization_config({"group_0": group}, ignore)
+    cfg = CompressedTensorsConfig.from_config(block)
+    cfg.apply_vllm_mapper(_real_mapper(construction_entry([architecture])["hf_to_vllm_mapper_unstacked"]))
+    return cfg
+
+
+@pytest.mark.parametrize(("architecture", "checkpoint", "mapped"), [
+    ("Glm5NextForConditionalGeneration", "model.language_model.layers.0.mlp.shared_experts.down_proj",
+     "language_model.model.layers.0.mlp.shared_experts.down_proj"),
+    ("Lfm2MoeForCausalLM", "model.layers.0.conv.in_proj", "model.layers.0.short_conv.in_proj"),
+])
+def test_stock_mapper_resolves_exported_targets(architecture, checkpoint, mapped):
+    import re
+    from torch.nn import Linear
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
+        find_matched_target)
+    from vllm.model_executor.layers.quantization.compressed_tensors.schemes import CompressedTensorsW4A4Fp4
+    from tessera.stock import stock_targets
+
+    layer = Linear(1, 1)
+    with set_current_vllm_config(VllmConfig()):
+        regex = "re:^" + re.escape(checkpoint) + "$"
+        old = _stock_config(architecture, [regex])
+        assert list(old.target_scheme_map) == [regex]
+        assert isinstance(old.get_scheme(layer, checkpoint), CompressedTensorsW4A4Fp4)
+        assert old.get_scheme(layer, mapped) is None
+
+        stock = _stock_config(architecture, stock_targets([checkpoint]), [checkpoint + "_ignored"])
+        assert list(stock.target_scheme_map) == [mapped]
+        assert stock.ignore == [mapped + "_ignored"]
+        assert find_matched_target(mapped, layer, stock.target_scheme_map) == mapped
+        assert isinstance(stock.get_scheme(layer, mapped), CompressedTensorsW4A4Fp4)
+        for miss in (checkpoint, "foo." + mapped, mapped + "_2", mapped + ".child", mapped.replace(".0.", "X0X")):
+            assert find_matched_target(miss, layer, stock.target_scheme_map) is None
+            assert stock.get_scheme(layer, miss) is None
+
+
+@pytest.mark.parametrize(("architecture", "checkpoint", "mapped", "owner", "roles"), [
+    ("Glm5NextForConditionalGeneration", "model.language_model.layers.0.mlp.shared_experts.",
+     "language_model.model.layers.0.mlp.shared_experts.", "gate_up_proj", ("gate_proj", "up_proj")),
+    ("Lfm2MoeForCausalLM", "model.layers.0.feed_forward.", "model.layers.0.feed_forward.", "w13", ("w1", "w3")),
+])
+def test_stock_fused_members_resolve_together(architecture, checkpoint, mapped, owner, roles):
+    from torch.nn import Linear
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor.layers.quantization.compressed_tensors.schemes import CompressedTensorsW4A4Fp4
+    from vllm.model_executor.models.registry import ModelRegistry
+    from tessera.errors import GrammarError
+    from tessera.stock import stock_targets
+
+    members = [checkpoint + role for role in roles]
+    runtime_owner = mapped + owner
+    layer = Linear(1, 1)
+    with set_current_vllm_config(VllmConfig()):
+        packed = ModelRegistry._try_load_model_cls(architecture).packed_modules_mapping
+        assert tuple(packed[owner]) == roles
+        targets = stock_targets(members)
+        assert targets == sorted([*members, checkpoint + owner])
+        for names in (targets, members):
+            cfg = _stock_config(architecture, names)
+            cfg.packed_modules_mapping = packed
+            assert isinstance(cfg.get_scheme(layer, runtime_owner), CompressedTensorsW4A4Fp4)
+        partial = _stock_config(architecture, members[:1], members[1:])
+        partial.packed_modules_mapping = packed
+        with pytest.raises(ValueError, match="different quantization schemes"):
+            partial.get_scheme(layer, runtime_owner)
+        with pytest.raises(GrammarError, match=owner):
+            stock_targets(members[:1])
+
+
 def test_the_stacked_names_this_exporter_writes_survive_the_unstacked_mapper(monkeypatch):
     """The runtime's name-only view drops stacking; our targets ARE stacked.
 
