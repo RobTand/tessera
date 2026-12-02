@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-02 Frozen two-term activation contract (v72, #2176)
+
+The `activation_operators` table defines four quantizers. The `supported_quant_methods` list names their checkpoint methods.
+Legacy FP8 uses rank-local K. Both two-term quantizers use full logical K for each term.
+The `cell_kernel_key` includes the activation contract and `graph_mode`.
+The `activation_quantizers` schema moves from v2 to v3. It retains the static tables and adds GB10 row-term vectors.
+The empty `stock_activation_overrides` registry defines how a stock checkpoint can select a runtime-qualified override.
+
 ## 2026-12-02 E2M1 WINDOW rung coverage (contract v71, #1805)
 
 WINDOW readers now publish `allowable_rungs`. The E2M1 reader accepts q128 through q1024 on its span-1 LUT16 L14 wire.

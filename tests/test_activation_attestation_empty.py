@@ -14,7 +14,7 @@ ARCHIVE = (Path(__file__).resolve().parents[1] / "experiments" / "results" /
 
 def test_empty_root_mapping_is_valid_without_a_current_attestation():
     block = {"schema": ACTIVATION_QUANTIZER_SCHEMA,
-             "generator": "experiments/attest_activation_quantizer.py",
+             "generator": json.loads(ARCHIVE.read_text())["generator"],
              "platforms": {}}
     validate_activation_quantizers(
         block, platforms=["sm_121"],
@@ -33,20 +33,21 @@ def test_empty_root_mapping_is_valid_without_a_current_attestation():
 @pytest.mark.parametrize("entries", [[], {}, None])
 def test_empty_image_entries_are_still_refused(entries):
     block = {"schema": ACTIVATION_QUANTIZER_SCHEMA,
-             "generator": "experiments/attest_activation_quantizer.py",
+             "generator": json.loads(ARCHIVE.read_text())["generator"],
              "platforms": {"sm_121": entries}}
     with pytest.raises(ValueError, match="non-empty list"):
         validate_activation_quantizers(block, platforms=["sm_121"],
                                        cell_contracts={}, require_image=require_runtime_image)
 
 
-def test_public_contract_adds_only_the_new_t4_receipt():
+def test_public_contract_retains_the_complete_t4_receipt():
     from tessera.serving.contract import load_serving_contract
 
     current = load_serving_contract()
     receipt = json.loads((ARCHIVE.parent / "glm53_requal_v68_activation_quantizers.json").read_text())
-    assert current["activation_quantizers"] == {
-        **receipt, "platforms": {"sm_121": [receipt["platforms"]["sm_121"]]}}
+    records = current["activation_quantizers"]["platforms"]["sm_121"]
+    assert [entry for entry in records if "e2m1_group16_ue4m3_static" in entry["contracts"]] == [
+        receipt["platforms"]["sm_121"]]
     assert any(cell["activation_contract"] == "e2m1_group16_ue4m3_static"
                for cell in current["lane_eligibility"]["cells"])
 
