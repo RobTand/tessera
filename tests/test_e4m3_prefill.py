@@ -23,7 +23,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 import fused_bound as fb                                   # noqa: E402
-from test_dense_fused_window import _module, _scheme, _tessera  # noqa: E402
+from dense_fused_window_support import _module, _scheme, _tessera  # noqa: E402
 from window_gemm_grouped_support import _quant                # noqa: E402
 
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="the lane is a CUDA GEMM")
@@ -295,7 +295,7 @@ def test_the_decode_once_lane_refuses_a_compiled_forward_and_the_window_lane_doe
 def _cpu_load_entry(monkeypatch, flag, mode, vllm_mode, fused=False):
     from types import SimpleNamespace
 
-    from test_piece_major_reader_boundaries import prepared
+    from piece_major_reader_boundaries_support import prepared
     from serving_fp8_route_support import _install_vllm_stubs, _scheme
     from tessera.serving import compile_identity, e4m3_prefill, fp8_route, native_ops
     from tessera.serving.native_window import PreparedDenseNativeModule

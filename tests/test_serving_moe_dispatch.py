@@ -18,15 +18,15 @@ silent ``None`` for a MoE-looking layer), never the roster.
 from __future__ import annotations
 
 import json
-import sys
-import types
-
 import pytest
 
 torch = pytest.importorskip("torch")
 
 from tessera.serving import lane                                    # noqa: E402
 from tessera.serving.scheme import TESSERA_MODE_ENV, TESSERA_NVFP4  # noqa: E402
+
+
+from serving_moe_dispatch_support import runtime_modules as runtime_modules
 
 
 def _research_checkpoint(tp=1, backend="triton"):
@@ -54,6 +54,7 @@ def _expert_config(block):
 
 @pytest.mark.parametrize("tp", [1, 2])
 def test_checkpoint_reconstruction_selects_existing_packed_owner(monkeypatch, tp):
+    from tessera.serving.config import TesseraConfig
     from tessera.serving import config as config_module, moe_route
     import vllm.model_executor.layers.fused_moe as moe
 
@@ -90,12 +91,14 @@ def test_checkpoint_reconstruction_selects_existing_packed_owner(monkeypatch, tp
     *[{**_research_checkpoint(), "decode_backend": value} for value in [None, [], "auto"]],
 ])
 def test_checkpoint_research_request_refuses_malformed_before_loading(monkeypatch, block):
+    from tessera.serving.config import TesseraConfig
     monkeypatch.setenv(TESSERA_MODE_ENV, "resident")
     with pytest.raises(ValueError, match="research_selected_moe"):
         TesseraConfig.from_config(_expert_config(block))
 
 
 def test_checkpoint_research_request_refuses_streamed_and_no_routed_target(monkeypatch):
+    from tessera.serving.config import TesseraConfig
     monkeypatch.setenv(TESSERA_MODE_ENV, "streamed")
     with pytest.raises(ValueError, match="research_selected_moe.*resident"):
         TesseraConfig.from_config(_expert_config(_research_checkpoint()))
@@ -108,6 +111,7 @@ def test_checkpoint_research_request_refuses_streamed_and_no_routed_target(monke
 
 
 def test_ordinary_checkpoint_retains_builder_and_compile_identity(monkeypatch):
+    from tessera.serving.config import TesseraConfig
     from tessera.serving import config as config_module, moe_route
     import vllm.model_executor.layers.fused_moe as moe
     monkeypatch.setenv(TESSERA_MODE_ENV, "resident")
@@ -124,6 +128,7 @@ def test_ordinary_checkpoint_retains_builder_and_compile_identity(monkeypatch):
 
 
 def test_checkpoint_protocol_identity_preserves_topology_and_bounds(monkeypatch):
+    from tessera.serving.config import TesseraConfig
     from tessera.serving import config as config_module, moe_route
     import vllm.model_executor.layers.fused_moe as moe
     monkeypatch.setenv(TESSERA_MODE_ENV, "resident")
@@ -184,6 +189,7 @@ def _multi_stack_config(block, *, off_route=None):
 
 
 def test_every_declared_stack_selects_the_packed_owner(monkeypatch):
+    from tessera.serving.config import TesseraConfig
     from tessera.serving import config as config_module, moe_route
     import vllm.model_executor.layers.fused_moe as moe
 
@@ -214,6 +220,7 @@ def test_an_nvfp4_stack_among_selected_stacks_takes_its_own_builder(monkeypatch,
     nothing else.  An NVFP4 stack beside them is not refused and not handed
     the selected owner -- it is dispatched to ``nvfp4_moe_route`` without a
     research argument, the way an ordinary checkpoint dispatches it."""
+    from tessera.serving.config import TesseraConfig
     from tessera.serving import config as config_module, moe_route, nvfp4_moe_route
     import vllm.model_executor.layers.fused_moe as moe
 
@@ -239,6 +246,7 @@ def test_an_nvfp4_stack_among_selected_stacks_takes_its_own_builder(monkeypatch,
 
 def test_a_selected_block_that_names_no_stack_it_serves_refuses_before_loading(monkeypatch):
     """Every declared stack on the NVFP4 route: the block would select nothing."""
+    from tessera.serving.config import TesseraConfig
     from tessera.serving.scheme import TESSERA_NVFP4
 
     monkeypatch.setenv(TESSERA_MODE_ENV, "resident")
@@ -249,102 +257,6 @@ def test_a_selected_block_that_names_no_stack_it_serves_refuses_before_loading(m
                "research_selected_moe": _research_checkpoint()}
     with pytest.raises(ValueError, match="research_selected_moe names no routed target"):
         TesseraConfig.from_config(payload)
-
-
-def _module(name):
-    value = types.ModuleType(name)
-    sys.modules[name] = value
-    return value
-
-
-def _moe_class(module, name, base=torch.nn.Module):
-    cls = type(name, (base,), {})
-    cls.__module__ = module.__name__
-    return cls
-
-
-def _install_vllm_stubs():
-    _module("vllm")
-    # Ordinary MoE dispatch has no current model-construction context.
-    setattr(_module("vllm.config"), "get_current_vllm_config_or_none", lambda: None)
-    _module("vllm.model_executor")
-    _module("vllm.model_executor.layers")
-    _module("vllm.model_executor.layers.quantization")
-    linear = _module("vllm.model_executor.layers.linear")
-    class LinearBase:
-        def __init__(self, input_size=0, output_size=0, quant_config=None, prefix=""):
-            self.input_size = input_size
-            self.output_size = output_size
-            self.quant_config = quant_config
-            self.prefix = prefix
-    linear.LinearBase = LinearBase
-    linear.UnquantizedLinearMethod = type("UnquantizedLinearMethod", (), {})
-    linear.LinearMethodBase = type("LinearMethodBase", (), {})
-    linear.register_weight_loader_v2_supported_method = lambda cls: cls
-    parameter = _module("vllm.model_executor.parameter")
-
-    class StubParameter(torch.nn.Parameter):
-        def __new__(cls, data, **kwargs):
-            return super().__new__(cls, data, requires_grad=False)
-
-        def __init__(self, data, **kwargs):
-            pass
-    parameter.ModelWeightParameter = StubParameter
-    parameter.BasevLLMParameter = StubParameter
-    parameter.ChannelQuantScaleParameter = StubParameter
-    parameter.PerTensorScaleParameter = StubParameter
-    base = _module("vllm.model_executor.layers.quantization.base_config")
-    base.QuantizationConfig = type("QuantizationConfig", (), {})
-    base.QuantizeMethodBase = object
-    embedding = _module("vllm.model_executor.layers.vocab_parallel_embedding")
-    embedding.UnquantizedEmbeddingMethod = type("UEM", (), {})
-    embedding.VocabParallelEmbedding = type("VPE", (), {})
-    embedding.ParallelLMHead = type(
-        "ParallelLMHead", (embedding.VocabParallelEmbedding,), {})
-    fused = _module("vllm.model_executor.layers.fused_moe")
-    fused.RoutedExperts = _moe_class(fused, "RoutedExperts")
-    # The rename the hand-maintained roster never learned: a second layer
-    # class the MoE module defines, which the old frozenset did not contain.
-    fused.FutureMoE = _moe_class(fused, "FutureMoE")
-    # Not a layer: the scan must not treat every type in the module as one.
-    fused.FusedMoEConfig = _moe_class(fused, "FusedMoEConfig", base=object)
-    distributed = _module("vllm.distributed")
-    distributed.get_tensor_model_parallel_world_size = lambda: 1
-
-
-_ISOLATED = ("tessera.serving.config",)
-
-
-def _is_isolated(name: str) -> bool:
-    return name == "vllm" or name.startswith("vllm.") or name in _ISOLATED
-
-
-@pytest.fixture(scope="module", autouse=True)
-def runtime_modules():
-    import tessera.serving as package
-
-    before = {name: mod for name, mod in sys.modules.items() if _is_isolated(name)}
-    missing = object()
-    package_attr = getattr(package, "config", missing)
-    try:
-        for name in list(sys.modules):
-            if _is_isolated(name) and (name in _ISOLATED
-                                       or getattr(sys.modules.get(name), "__file__", None) is None):
-                sys.modules.pop(name, None)
-        vars(package).pop("config", None)
-        _install_vllm_stubs()
-        from tessera.serving.config import TesseraConfig
-        globals()["TesseraConfig"] = TesseraConfig
-        yield
-    finally:
-        for name in list(sys.modules):
-            if _is_isolated(name) and (name in _ISOLATED
-                                       or getattr(sys.modules.get(name), "__file__", None) is None):
-                sys.modules.pop(name, None)
-        vars(package).pop("config", None)
-        sys.modules.update(before)
-        if package_attr is not missing:
-            setattr(package, "config", package_attr)
 
 
 @pytest.fixture(autouse=True)
@@ -372,6 +284,7 @@ def _config(targets=(TARGET,), ignore=()):
 
 
 def _resolved(monkeypatch, **kw):
+    from tessera.serving.config import TesseraConfig
     monkeypatch.setenv(TESSERA_MODE_ENV, "resident")
     return TesseraConfig.from_config(_config(**kw))
 
@@ -476,6 +389,7 @@ def _bound_checkpoint(tmp_path, quantization):
 
 @pytest.mark.parametrize('tp', [1, 2])
 def test_native_checkpoint_control_uses_registered_ordinary_config(monkeypatch, tmp_path, tp):
+    from tessera.serving.config import TesseraConfig
     from experiments.glm_packed_moe_control import checkpoint_quant_config
     import vllm.model_executor.layers.quantization as registry
     from tessera.serving import config as config_module, moe_route

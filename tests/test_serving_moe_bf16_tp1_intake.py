@@ -16,13 +16,11 @@ import torch
 
 from tessera.serving import moe_route
 from tessera.serving.scheme import TESSERA_BF16, TESSERA_FP8, TESSERA_NVFP4
-# Sibling test modules by their own names: ``tests/conftest.py`` puts this
-# directory on ``sys.path``.
+# tests/conftest.py adds this directory to sys.path for the support imports.
 from native_window_moe_method_support import _native_layer
-from test_serving_dispatch import _moe_scheme
+from serving_dispatch_support import _moe_scheme
 
-# The routed scheme this file builds: ``test_serving_dispatch._moe_scheme``'s
-# defaults, and the layer stub must carry the same numbers.
+# Match the layer stub to the defaults in serving_dispatch_support._moe_scheme.
 EXPERTS, HIDDEN, INTER = 4, 128, 64
 
 
@@ -62,5 +60,3 @@ def test_the_compact_intake_registers_no_stock_expert_tile(family, tp_size):
                            with_layer=True)
     assert sum(parameter.untyped_storage().nbytes()
                for parameter in layer.parameters()) == 0
-
-

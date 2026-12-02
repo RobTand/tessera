@@ -148,7 +148,7 @@ for i in range(4):
     torch.cuda.synchronize(); t0 = time.time()
     s, _ = viterbi_window(t, vec, L, R, weights=w)
     torch.cuda.synchronize(); times.append(time.time() - t0)
-nmax, width, descs = _layout(t.device, 1 << L, cols, 512)
+nmax, width, descs = _layout(t.device, 1 << (L - R), cols, 512)
 print(json.dumps({"budget": _l2_budget(t.device), "width": width, "batches": len(descs),
                   "times_s": times, "steady_s": min(times[2:]),
                   "sha": __import__("hashlib").sha256(s.cpu().numpy().tobytes()).hexdigest()}))

@@ -1,26 +1,17 @@
 """Driver controls use the existing scientific dependency population."""
-import torch  # Collection declares the dependency; no blanket skips.
-import importlib.util
 import json
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 import pytest
-from test_kda_probe_gate import _screen
-from test_kda_probe_durability import observe_publication
+from kda_probe_gate_support import _screen
+from kda_probe_durability_support import observe_publication
+
+from kda_probe_driver_support import load_probe
+
 
 @pytest.fixture
 def probe(monkeypatch):
-    path = Path(__file__).resolve().parents[1] / "experiments/mhc/mhc_probe.py"
-    spec = importlib.util.spec_from_file_location("kda_probe_gate_test", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    monkeypatch.setitem(sys.modules, "vllm", SimpleNamespace(__version__="test"))
-    monkeypatch.setattr(module.torch.cuda, "get_device_name", lambda _: "CPU gate test")
-    sampler = SimpleNamespace(start=lambda: None, source="test", stop_flag=False)
-    monkeypatch.setattr(module.rpo, "PowerSampler", lambda: sampler)
-    monkeypatch.setattr(module.rpo, "netdata_window", lambda *_: {})
-    return module
+    return load_probe(monkeypatch)
 
 
 @pytest.mark.parametrize("failed_field", ["served", "fma", "ex2", "div", "missing", None])

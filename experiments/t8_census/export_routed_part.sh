@@ -76,11 +76,7 @@
 # ENCODE_BATCH=N (N > 1) joins N same-shape expert encodes per trellis call
 # (--encode-batch): every encoded blob stays byte-identical per unit, and the
 # exporter seals the effective value into the part identity, so parts batched
-# differently refuse to merge -- this is a recorded, sealed knob, not an
-# invisible machine setting.  BEST_FORM=1 sets TESSERA_WINDOW_BEST_FORM=1 in
-# the exporter's environment, the window step that keeps a joined call wide;
-# it moves no byte and no identity field.  Both are recorded in the done
-# marker.  INPUT_SCALES names the static input scales the NVFP4-route stacks
+# differently refuse to merge. INPUT_SCALES names the static scales the NVFP4 stacks
 # (E2M1) price (the union census cache carries them beside the Hessian
 # references, #689); its BYTES are bound into the marker's content digests.
 #
@@ -241,7 +237,7 @@ CODE=$(git rev-parse HEAD 2>/dev/null || echo unknown)
 CPUS=$(python3 -c 'import os; print(",".join(map(str, sorted(os.sched_getaffinity(0)))))')
 NTH=$(awk -F, '{print NF}' <<< "$CPUS")
 apps() { command -v nvidia-smi >/dev/null && nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv,noheader 2>&1; }
-echo "[export_routed_part] $NAME part $INDEX/$COUNT host=$(hostname) start=$(date -u +%FT%TZ) code=$CODE image-pin=$IMAGE producer=$PRODUCER_PY producer_package_sha256=$PRODUCER_SHA source=$PRODUCER_SOURCE cpus=$CPUS bound=${BOUND}s profile=${PROFILE:-0} encode_batch=${ENCODE_BATCH:-1} best_form=${BEST_FORM:-unset} input_scales=${INPUT_SCALES:-unset}" | tee -a "$LOG"
+echo "[export_routed_part] $NAME part $INDEX/$COUNT host=$(hostname) start=$(date -u +%FT%TZ) code=$CODE image-pin=$IMAGE producer=$PRODUCER_PY producer_package_sha256=$PRODUCER_SHA source=$PRODUCER_SOURCE cpus=$CPUS bound=${BOUND}s profile=${PROFILE:-0} encode_batch=${ENCODE_BATCH:-1} input_scales=${INPUT_SCALES:-unset}" | tee -a "$LOG"
 echo "[export_routed_part] compute apps at start: $(apps | tr '\n' ';')" | tee -a "$LOG"
 CMD=("$PRODUCER_PY" -m tessera.export_serving "$SRC" "$OUT"
   --plan-json "$PLAN" --device cuda --producer-authority "$AUTH"
@@ -266,7 +262,6 @@ export HOME=$SCRATCH TMPDIR=$SCRATCH
 export TRITON_CACHE_DIR=$SCRATCH/triton TORCH_EXTENSIONS_DIR=$SCRATCH/torch-ext
 export PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PYTHONNOUSERSITE=1
 export OMP_NUM_THREADS=$NTH MKL_NUM_THREADS=$NTH OPENBLAS_NUM_THREADS=$NTH
-[ -n "${BEST_FORM:-}" ] && export TESSERA_WINDOW_BEST_FORM=$BEST_FORM
 T0=$(date +%s)
 SMI=; MEM=
 if [ -n "$PROF" ]; then
@@ -294,10 +289,10 @@ if [ "$rc" = 0 ]; then
   MEMBER=$(verify_part) || refuse "completed exporter output failed validation ($MEMBER): $(tail -n 3 "$AUTH_ERR" | tr '\n' ' '); done marker NOT written"
   python3 - "$MARK" "$NAME" "$INDEX" "$COUNT" "$(hostname)" "$T0" "$T1" \
     "$PRODUCER_PY" "$PRODUCER_SOURCE" "$IMAGE" "$LOG" "$BOUND" "${PROF:-}" \
-    "${ENCODE_BATCH:-1}" "${BEST_FORM:-}" "${INPUT_SCALES:-}" "${CONTENT_ARGS[@]}" "$AUTH_RECEIPT" "$MEMBER" <<'PY'
+    "${ENCODE_BATCH:-1}" "${INPUT_SCALES:-}" "${CONTENT_ARGS[@]}" "$AUTH_RECEIPT" "$MEMBER" <<'PY'
 import json, os, statistics, sys, tempfile
 (mark, name, index, count, host, t0, t1, pypath, psource, image, log, bound,
- prof, batch, best, scales, plan, hessian, authority, _scales_arg,
+ prof, batch, scales, plan, hessian, authority, _scales_arg,
  receipt_json, proof_json) = sys.argv[1:]
 proof = json.loads(proof_json)
 rec = {"stub": name, "partition": f"{index}/{count}", "host": host,
@@ -308,7 +303,7 @@ rec = {"stub": name, "partition": f"{index}/{count}", "host": host,
        # for; the producer executed in `producer_python`.
        "producer_python": pypath, "producer_source": psource, "image": image,
        "log": log, "bound_s": int(bound),
-       "encode_batch": int(batch), "window_best_form": best or None,
+       "encode_batch": int(batch),
        "input_scales": scales or None,
        "content": proof["content"],
        "producer_receipt": json.loads(receipt_json),

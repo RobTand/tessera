@@ -3397,9 +3397,7 @@ def main():
             batch_observed=encode_batch_observed)
 
     if args.encode_batch > 1:
-        print(f"joined expert encode: {args.encode_batch} units per trellis call, "
-              f"TESSERA_WINDOW_BEST_FORM={os.environ.get('TESSERA_WINDOW_BEST_FORM', '') or 'unset'}",
-              flush=True)
+        print(f"joined expert encode: {args.encode_batch} units per trellis call", flush=True)
     # THE EFFECTIVE WIDTHS, as evidence: the planner groups by join key
     # across source names within each shard, so the observed width of a call
     # is min(batch, that key's units in the shard).  The manifest records

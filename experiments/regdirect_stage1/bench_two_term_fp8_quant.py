@@ -9,6 +9,7 @@ import torch
 from bench_stage1 import EXPERTS, SHAPES, SWIGLU_LIMIT, TOP_K, RegDirect, balanced_routing, graph_of
 from bench_two_term_act import Sampler, measure
 from tessera import regdirect_routed as rr
+from tessera.regdirect_binding import RegDirectClassKernel
 from tessera.routed_fused import _routing_tables
 from tessera.serving.native_ops import require_native_fp8_quant
 from tessera.two_term_fp8 import quantize_e4m3_two_term
@@ -62,7 +63,7 @@ def run(path):
     dev = torch.device("cuda", 0)
     gen = torch.Generator(device=dev).manual_seed(20261201)
     flush = torch.ones(64 << 20, device=dev)
-    arm = rr.RegDirectClassKernel(EXPERTS, TOP_K, dev, two_term_act=False)
+    arm = RegDirectClassKernel(EXPERTS, TOP_K, dev, two_term_act=False)
     sampler = Sampler()
     sampler.start()
     receipt = dict(device=torch.cuda.get_device_name(dev), torch=torch.__version__,

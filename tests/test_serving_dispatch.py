@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import json
 import re
-import sys
 import types
 from functools import partial
 from pathlib import Path
@@ -35,122 +34,10 @@ from tessera.serving.scheme import (                               # noqa: E402
     TESSERA_BF16, TESSERA_FP8, TESSERA_MODE_ENV, TESSERA_NVFP4, validate_tessera_scheme)
 
 
-def _install_vllm_stubs():
-    def module(name):
-        value = types.ModuleType(name)
-        sys.modules[name] = value
-        return value
-    module("vllm")
-    current = module("vllm.config")
-    current.get_current_vllm_config_or_none = lambda: None
-    module("vllm.model_executor")
-    module("vllm.model_executor.layers")
-    module("vllm.model_executor.layers.quantization")
-    linear = module("vllm.model_executor.layers.linear")
-    linear.LinearBase = type("LinearBase", (), {})
-    linear.UnquantizedLinearMethod = type("UnquantizedLinearMethod", (), {})
-    linear.LinearMethodBase = type("LinearMethodBase", (), {})
-    linear.register_weight_loader_v2_supported_method = lambda cls: cls
-    parameter = module("vllm.model_executor.parameter")
-
-    class StubParameter(torch.nn.Parameter):
-        def __new__(cls, data, **kwargs):
-            return super().__new__(cls, data, requires_grad=False)
-
-        def __init__(self, data, **kwargs):
-            pass
-    parameter.ModelWeightParameter = StubParameter
-    parameter.BasevLLMParameter = StubParameter
-    parameter.ChannelQuantScaleParameter = StubParameter
-    parameter.PerTensorScaleParameter = StubParameter
-    base = module("vllm.model_executor.layers.quantization.base_config")
-    base.QuantizationConfig = type("QuantizationConfig", (), {})
-    base.QuantizeMethodBase = object
-    embedding = module("vllm.model_executor.layers.vocab_parallel_embedding")
-    embedding.UnquantizedEmbeddingMethod = type("UEM", (), {})
-    embedding.VocabParallelEmbedding = type("VPE", (), {})
-    embedding.ParallelLMHead = type("ParallelLMHead", (embedding.VocabParallelEmbedding,), {})
-    fused = module("vllm.model_executor.layers.fused_moe")
-    fused.RoutedExperts = type("RoutedExperts", (), {})
-    # A world size of ONE by default: without this module
-    # ``_require_a_cutter``'s import fails, the broad ``except`` swallows it,
-    # and the TP gate would be untested rather than passing.
-    distributed = module("vllm.distributed")
-    distributed.get_tensor_model_parallel_world_size = lambda: 1
-
-
-#: Modules whose binding this file replaces and must restore.  ``ops`` and the
-#: route modules are deliberately NOT here: ``ops`` registers two
-#: ``torch.library.custom_op``s at import and a second import raises.
-_ISOLATED = ("tessera.serving.config",)
-
-
-def _is_isolated(name: str) -> bool:
-    return name == "vllm" or name.startswith("vllm.") or name in _ISOLATED
-
-
-@pytest.fixture(scope="module", autouse=True)
-def runtime_modules():
-    """Give this file a private vLLM import graph, and restore the real one.
-
-    Pytest imports every selected test file before running module fixtures, so
-    stubs installed here would otherwise leak into later files and make results
-    depend on the file order.
-    """
-    import tessera.serving as package
-
-    before = {name: mod for name, mod in sys.modules.items() if _is_isolated(name)}
-    missing = object()
-    package_attr = getattr(package, "config", missing)
-    try:
-        for name in list(sys.modules):
-            # Only a stub (no ``__file__``) may be REMOVED: importing real vLLM
-            # registers opaque types with Torch that no sys.modules bookkeeping
-            # can undo, so a second import of it dies.
-            if _is_isolated(name) and (name in _ISOLATED
-                                       or getattr(sys.modules.get(name), "__file__", None) is None):
-                sys.modules.pop(name, None)
-        vars(package).pop("config", None)
-        _install_vllm_stubs()
-        from tessera.serving.config import TesseraConfig
-        globals()["TesseraConfig"] = TesseraConfig
-        yield
-    finally:
-        for name in list(sys.modules):
-            if _is_isolated(name) and (name in _ISOLATED
-                                       or getattr(sys.modules.get(name), "__file__", None) is None):
-                sys.modules.pop(name, None)
-        vars(package).pop("config", None)
-        sys.modules.update(before)
-        if package_attr is not missing:
-            setattr(package, "config", package_attr)
-
-
-@pytest.fixture(autouse=True)
-def _the_platform_these_tests_are_about(monkeypatch):
-    """Dispatch is what this file tests; WHICH platform executes it is not.
-
-    Since #457 a quantized route refuses on a platform the runtime contract
-    publishes as executing none of its family, and the contract publishes
-    exactly that for ``gfx1151`` and ``gfx1201``.  Run on a real AMD device --
-    which this suite now is, on wsl-gpu -- every FP8 and NVFP4 dispatch here
-    refused, correctly, and said nothing about dispatch.  So the platform is
-    pinned to the one these cases describe.  The gate itself is exercised
-    against both answers in ``test_serving_platform_gate.py``; pinning it here
-    is the opposite of hiding it.
-
-    ``probed_platform_token`` and not ``platform_token``: the build override
-    must not be the thing a test reaches for, or a stray
-    ``TESSERA_PLATFORM_TOKEN`` in an operator's shell would decide what the
-    suite exercises.
-    """
-    from tessera.serving import backend, telemetry
-
-    monkeypatch.setattr(backend, "probed_platform_token",
-                        lambda device=0, torch=None: "sm_121")
-    telemetry.reset_platform_for_tests()
-    yield
-    telemetry.reset_platform_for_tests()
+from serving_dispatch_support import (
+    _config, _layer, _moe_scheme, _scheme, _the_platform_these_tests_are_about as _the_platform_these_tests_are_about,
+    runtime_modules as runtime_modules, TARGET,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -166,15 +53,8 @@ def _fresh_mode(monkeypatch):
     lane.reset_for_tests()
 
 
-TARGET = "model.layers.0.self_attn.qkv_proj"
 FP8_TARGET = "model.layers.0.mlp.down_proj"
 IGNORED = "lm_head"
-
-
-def _scheme(**over):
-    return {"family": TESSERA_NVFP4, "grid": "E2M1x2", "body": "WINDOW", "plane": "LUT", "q256": 896,
-            "rows": 2048, "columns": 1024, "wire_bytes": 1048576,
-            "roles": [["q_proj", 1024], ["k_proj", 512], ["v_proj", 512]], **over}
 
 
 def _fp8_scheme(**over):
@@ -192,58 +72,9 @@ def _bf16_scheme(**over):
 MOE_TARGET = "model.layers.0.mlp.experts"
 
 
-def _moe_scheme(experts=4, hidden=128, inter=64, family=TESSERA_FP8, grid="E4M3",
-                body="WINDOW", plane="CHANNEL", q256=1024, **over):
-    """A routed-MoE scheme at the shape ``validate_tessera_moe_scheme`` reads."""
-    return {"family": family, "structure": "routed_moe", "grid": grid, "body": body,
-            "plane": plane, "experts": experts,
-            "expert_ids": list(range(experts)),
-            "expert_classes": [{"start": 0, "end": experts,
-                                "q256": {"w13": [q256, q256], "w2": [q256]}}],
-            "groups": {
-                "w13": {"rows": 2 * inter, "columns": hidden, "q256": q256,
-                        "wire_stride": 4096,
-                        "roles": [["gate_proj", inter], ["up_proj", inter]]},
-                "w2": {"rows": hidden, "columns": inter, "q256": q256, "wire_stride": 4096,
-                       "roles": [["down_proj", hidden]]}},
-            **over}
-
-
-#: What a current exporter stamps beside the groups: the container schema minor
-#: these bytes were written at, and -- derived from it, never typed -- whether a
-#: rank may cut its own shard out of them (``export._write_config``,
-#: ``slicing.tp_agnostic_at_minor``, tessera#328).  Taken from the code that
-#: writes it rather than restated, so a checkpoint whose declaration moves is a
-#: failing test here and not a silently different fixture.
-def _slicing_declaration():
-    from tessera.container import SCHEMA_MINOR
-    from tessera.slicing import tp_agnostic_at_minor
-
-    return {"schema_minor": SCHEMA_MINOR,
-            "tp_agnostic": tp_agnostic_at_minor(SCHEMA_MINOR)}
-
-
-_UNSET = object()
-
-
-def _config(scheme=None, targets=(TARGET,), ignore=(), extra_groups=None, quant_method="tessera",
-            slicing=_UNSET):
-    groups = {"tessera": {"format": "TESSERA", "targets": list(targets),
-                          "scheme": _scheme() if scheme is None else scheme}}
-    if extra_groups:
-        groups.update(extra_groups)
-    return {"quant_method": quant_method, "format": "tessera",
-            **(_slicing_declaration() if slicing is _UNSET else slicing),
-            "config_groups": groups, "ignore": list(ignore)}
-
-
 def _resolved(cfg=None):
+    from tessera.serving.config import TesseraConfig
     return TesseraConfig.from_config(cfg or _config())
-
-
-def _layer():
-    from vllm.model_executor.layers.linear import LinearBase
-    return object.__new__(LinearBase)
 
 
 def _lm_head():
@@ -995,6 +826,7 @@ def test_the_mode_is_declared_not_defaulted_and_there_is_no_enable_flag(monkeypa
 
 
 def test_from_config_refuses_another_runtimes_checkpoint(monkeypatch):
+    from tessera.serving.config import TesseraConfig
     monkeypatch.setenv(TESSERA_MODE_ENV, "resident")
     with pytest.raises(ValueError, match="quant_method"):
         TesseraConfig.from_config(_config(quant_method="compressed-tensors"))
