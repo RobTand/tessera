@@ -202,6 +202,24 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "bench_rdna_suite",
+    srcs = [
+        "bench_rdna_suite.py",
+    ],
+    data = [
+        "//src/tessera:serving/csrc/rdna_quant.cuh",
+        "//src/tessera:serving/csrc/rdna_wmma.cuh",
+    ],
+    deps = [
+        "//src/tessera:__init___cycle",
+        "//src/tessera:bf16_route_cycle",
+        "//src/tessera:rdna_fragment_wire",
+        "//src/tessera:rdna_quant",
+        "//src/tessera:rdna_regdirect",
+    ],
+)
+
+ts_py_library(
     name = "bench_routed_load",
     srcs = [
         "bench_routed_load.py",
@@ -767,6 +785,7 @@ ts_py_library(
         "//src/tessera:bf16_route_cycle",
         "//src/tessera:cached_unit_cycle",
         "//src/tessera:fused",
+        "//src/tessera:serving/__init__",
         ":export_checkpoint_driver",
     ],
 )
@@ -790,6 +809,18 @@ filegroup(
 filegroup(
     name = "files/results",
     srcs = glob(["results/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", ".pytest_cache/**", "**/__pycache__/**", "**/*.pyc"]),
+)
+
+ts_py_library(
+    name = "fp4_reeval/bench_multi_term_nvfp4",
+    srcs = [
+        "fp4_reeval/bench_multi_term_nvfp4.py",
+    ],
+    deps = [
+        "//src/tessera:__init___cycle",
+        "//src/tessera:multi_term_nvfp4",
+        ":routed_census",
+    ],
 )
 
 ts_py_library(
@@ -2650,6 +2681,19 @@ ts_py_library(
         "//src/tessera:__init___cycle",
         "//src/tessera:bf16_route_cycle",
         "//src/tessera:serving/__init__",
+    ],
+)
+
+ts_py_library(
+    name = "sm86/bench_sm86_regdirect",
+    srcs = [
+        "sm86/bench_sm86_regdirect.py",
+    ],
+    deps = [
+        "//src/tessera:__init___cycle",
+        "//src/tessera:regdirect_routed",
+        "//src/tessera:sm86_regdirect",
+        ":regdirect_stage1/fragment_synth",
     ],
 )
 
