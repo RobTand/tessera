@@ -55,6 +55,10 @@ Exit status is 0 when the receipt was written, 2 when the harness refused to
 write one at all (a platform it was not asked for, an artifact outside the
 reference set, an unreadable image reference).  A receipt whose qualification
 is ``null`` is a normal, successful run: it says what was proved.
+
+Audit eager route traces with ``--mask-skip-traces``, ``--expect-world-size``
+and ``--audit-out``. The audit returns 0 for a pass, 1 for a failed audit,
+and 2 for invalid options or an output write error.
 """
 from __future__ import annotations
 
@@ -658,6 +662,136 @@ def ingest_receipt(path: str, kind: str, *, reads=()) -> dict:
     return step(STATUS_RAN, None, receipt=os.path.abspath(path), sha256=digest, read=read)
 
 
+# --- mask-skip trace audit (tessera#1177) ------------------------------------
+
+
+MASK_SKIP_AUDIT_SCHEMA = "tessera.mask-skip-audit/1"
+MASK_SKIP_TRACE_SCHEMA = "tessera.route_trace/1"
+MASK_SKIP_KIND = "attention_backend"
+MASK_SKIP_POLICY = "mla_mask_skip_eager_dispatch"
+MASK_SKIP_CONTRACT = "stock_kernel_overrides"
+NATIVE_DECODER = "native_mg_mask_skip"
+STOCK_DECODER = "stock"
+NATIVE_SYMBOL = "tessera_mla_prefill_mg_l0"
+STOCK_SYMBOL = "stock"
+# The source test checks these schedules. The trace entries omit them.
+NATIVE_SCHEDULE = "mg_mask_skip_pass_buffers"
+STOCK_SCHEDULE = "stock_mg"
+MASK_SKIP_EVIDENCE_LIMIT = (
+    "Stock counts show stock fallback presence only. Decode execution is unverified."
+)
+
+
+def audit_mla_mask_skip_traces(paths, *, world_size) -> dict:
+    """Check each rank for native eager dispatch and stock fallback presence."""
+    problems = []
+    ranks = []
+    seen = set()
+    record = {"schema": MASK_SKIP_AUDIT_SCHEMA, "world_size": world_size,
+              "passed": False, "problems": problems, "ranks": ranks,
+              "evidence_limit": MASK_SKIP_EVIDENCE_LIMIT}
+    if type(world_size) is not int or world_size <= 0:
+        problems.append("world_size must be a positive integer")
+        return record
+    for path in paths:
+        try:
+            with open(path, encoding="utf-8") as handle:
+                payload = json.load(handle)
+        except (OSError, ValueError) as exc:
+            problems.append(f"{path}: unreadable trace: {exc}")
+            continue
+        if not isinstance(payload, dict):
+            problems.append(f"{path}: trace is not a JSON object")
+            continue
+        if payload.get("schema") != MASK_SKIP_TRACE_SCHEMA:
+            problems.append(f"{path}: schema {payload.get('schema')!r} is not "
+                            f"{MASK_SKIP_TRACE_SCHEMA}")
+            continue
+        rank = payload.get("rank")
+        served_world = payload.get("world_size")
+        if rank is None:
+            problems.append(f"{path}: trace names no rank")
+            continue
+        if type(served_world) is not int or served_world != world_size:
+            problems.append(f"{path}: world_size {served_world!r} is not the "
+                            f"expected integer world {world_size}")
+            continue
+        if type(rank) is not int or not 0 <= rank < world_size:
+            problems.append(f"{path}: rank {rank!r} is not an integer in "
+                            f"the expected world [0, {world_size})")
+            continue
+        if payload.get("rank_conflict") is not None:
+            problems.append(f"{path}: trace reports a rank_conflict")
+            continue
+        if rank in seen:
+            problems.append(f"{path}: rank {rank} is already audited")
+            continue
+        seen.add(rank)
+        coverage = payload.get("dispatch_coverage")
+        if not isinstance(coverage, dict):
+            problems.append(f"{path}: trace names no dispatch coverage")
+            continue
+        if coverage.get("cuda_graph_replays_counted") is not False:
+            problems.append(f"{path}: dispatch coverage must explicitly "
+                            "exclude graph replays for an eager-only audit")
+            continue
+        if coverage.get("torch_compile_tracing_counted") is not False:
+            problems.append(f"{path}: dispatch coverage must explicitly "
+                            "exclude compile tracing for an eager-only audit")
+            continue
+        entries = payload.get("entries")
+        if not isinstance(entries, list):
+            problems.append(f"{path}: trace holds no entry list")
+            continue
+        native_launches = 0
+        stock_launches = 0
+        for entry in entries:
+            if not isinstance(entry, dict):
+                problems.append(f"{path}: a trace entry is not an object")
+                continue
+            if (entry.get("policy"), entry.get("kind")) != (MASK_SKIP_POLICY, MASK_SKIP_KIND):
+                continue
+            decoder = entry.get("decoder")
+            if decoder not in (NATIVE_DECODER, STOCK_DECODER):
+                problems.append(f"{path}: unknown decoder {decoder!r} under {MASK_SKIP_POLICY}")
+                continue
+            if entry.get("contract") != MASK_SKIP_CONTRACT:
+                problems.append(f"{path}: contract {entry.get('contract')!r} under "
+                                f"{MASK_SKIP_POLICY} must be {MASK_SKIP_CONTRACT!r}")
+                continue
+            launches = entry.get("launches")
+            if type(launches) is not int or launches < 0:
+                problems.append(f"{path}: launches {launches!r} under "
+                                f"{MASK_SKIP_POLICY} is not a count")
+                continue
+            symbol = entry.get("symbol")
+            if decoder == NATIVE_DECODER:
+                if symbol != NATIVE_SYMBOL:
+                    problems.append(f"{path}: native entry names symbol "
+                                    f"{symbol!r}, not {NATIVE_SYMBOL!r}")
+                    continue
+                native_launches += launches
+            else:
+                if symbol != STOCK_SYMBOL:
+                    problems.append(f"{path}: stock entry names symbol "
+                                    f"{symbol!r}, not {STOCK_SYMBOL!r}")
+                    continue
+                stock_launches += launches
+        if native_launches == 0:
+            problems.append(f"{path}: no {NATIVE_DECODER} launch on rank {rank}")
+        if stock_launches == 0:
+            problems.append(f"{path}: no {STOCK_DECODER} fallback launch on rank {rank}")
+        ranks.append({"rank": rank, "path": os.path.abspath(path),
+                      "native_launches": native_launches,
+                      "stock_launches": stock_launches})
+    if len(seen) != world_size:
+        problems.append(f"audited {len(seen)} distinct ranks in world {world_size}. "
+                        "The audit requires one trace per rank.")
+    ranks.sort(key=lambda row: row["rank"])
+    record["passed"] = not problems
+    return record
+
+
 # --- the served half: tok/s over an endpoint the tester serves -------------
 
 def _completion(endpoint: str, model: str, prompt, max_tokens: int, timeout: float) -> dict:
@@ -805,7 +939,7 @@ def build_receipt(*, identity: dict, steps: dict, power: dict, reference: dict,
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--out", required=True, help="where to write the JSON receipt")
+    ap.add_argument("--out", help="where to write the JSON receipt (required for receipt mode)")
     ap.add_argument("--expect-platform", default=None,
                     help="refuse before doing anything unless the device reads as this token")
     ap.add_argument("--claim-platform", default=None,
@@ -830,8 +964,39 @@ def main(argv=None) -> int:
                     help="TESSERA_SERVE_MODE the serve ran under")
     ap.add_argument("--power-interval", type=float, default=1.0)
     ap.add_argument("--no-power", action="store_true", help="do not sample package power at all")
+    ap.add_argument("--mask-skip-traces", action="append",
+                    help="per-rank route traces, as repeated options or comma-separated paths")
+    ap.add_argument("--expect-world-size", type=int, help="number of ranks to audit")
+    ap.add_argument("--audit-out", help="where to write the JSON audit record")
     args = ap.parse_args(argv)
 
+    if args.mask_skip_traces is not None:
+        if args.out is not None:
+            print("refusing: --out cannot be used with --mask-skip-traces", file=sys.stderr)
+            return 2
+        if not args.audit_out or args.expect_world_size is None:
+            print("refusing: --mask-skip-traces needs --audit-out and --expect-world-size",
+                  file=sys.stderr)
+            return 2
+        paths = [path for group in args.mask_skip_traces for path in group.split(",")]
+        record = audit_mla_mask_skip_traces(paths, world_size=args.expect_world_size)
+        out = os.path.abspath(args.audit_out)
+        try:
+            os.makedirs(os.path.dirname(out), exist_ok=True)
+            with open(out, "w", encoding="utf-8") as handle:
+                json.dump(record, handle, indent=2)
+                handle.write("\n")
+        except OSError as exc:
+            print(f"refusing: --audit-out {out}: {exc}", file=sys.stderr)
+            return 2
+        print(f"{out}\nmask-skip audit passed={record['passed']} ranks={len(record['ranks'])}")
+        print(record["evidence_limit"])
+        for problem in record["problems"]:
+            print(f"  problem: {problem}")
+        return 0 if record["passed"] else 1
+
+    if args.out is None:
+        ap.error("the following arguments are required: --out")
     identity = probe_identity()
     measured = identity.get("platform")
     if args.expect_platform and measured != args.expect_platform:

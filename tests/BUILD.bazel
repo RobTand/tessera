@@ -1311,6 +1311,40 @@ ts_py_library(
 )
 
 ts_py_test(
+    name = "test_attest_mask_skip_traces",
+    path = "tests/test_attest_mask_skip_traces.py",
+    library = ":test_attest_mask_skip_traces_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_attest_mask_skip_traces.bytes",
+    path = "tests/test_attest_mask_skip_traces.py",
+    library = ":test_attest_mask_skip_traces_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_attest_mask_skip_traces_lib",
+    srcs = [
+        "test_attest_mask_skip_traces.py",
+    ],
+    deps = [
+        "//src/tessera:serving/mla_sparse_sm120",
+        "//src/tessera:serving/telemetry",
+        "//tools:tessera_attest",
+    ],
+)
+
+ts_py_test(
     name = "test_attest_receipt",
     path = "tests/test_attest_receipt.py",
     library = ":test_attest_receipt_lib",
@@ -2469,6 +2503,7 @@ ts_py_library(
         "test_activation_attestation_runtime.py",
         "test_allowable_rungs.py",
         "test_alphabet.py",
+        "test_attest_mask_skip_traces.py",
         "test_attest_receipt.py",
         "test_audit_byte_baseline.py",
         "test_audit_container_accounting.py",
@@ -10753,6 +10788,7 @@ ts_py_library(
         "test_activation_attestation_runtime.py",
         "test_allowable_rungs.py",
         "test_alphabet.py",
+        "test_attest_mask_skip_traces.py",
         "test_attest_receipt.py",
         "test_audit_byte_baseline.py",
         "test_audit_container_accounting.py",
