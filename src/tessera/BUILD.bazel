@@ -353,6 +353,7 @@ ts_py_library(
         ":producer_authority",
         ":serving/__init__",
         ":serving/dense_ownership",
+        ":serving/head_geometry",
         ":serving_parts",
         ":source_digest_cache",
         ":source_profiles",
@@ -666,6 +667,7 @@ ts_py_library(
     deps = [
         ":__init___cycle",
         ":errors",
+        ":rdna_quant",
         ":wire",
     ],
 )
@@ -683,6 +685,7 @@ ts_py_library(
     deps = [
         ":__init___cycle",
         ":bf16_route_cycle",
+        ":errors",
         ":jit_build_lock",
         ":load_built",
         ":serving/__init__",
@@ -723,6 +726,29 @@ ts_py_library(
         ":bf16_route_cycle",
         ":errors",
         ":rdna_fragment_wire",
+        ":rdna_quant",
+        ":serving/__init__",
+        ":serving/residency",
+    ],
+)
+
+ts_py_library(
+    name = "rdna_window",
+    srcs = [
+        "rdna_window.py",
+    ],
+    data = [
+        "serving/csrc/rdna_window.cu",
+        "serving/csrc/rdna_window_prepare.cuh",
+        "serving/csrc/rdna_window_reader.cuh",
+        "serving/csrc/rdna_wmma.cuh",
+    ],
+    deps = [
+        ":__init___cycle",
+        ":bf16_route_cycle",
+        ":errors",
+        ":jit_build_lock",
+        ":load_built",
         ":rdna_quant",
         ":serving/__init__",
         ":serving/residency",
@@ -1091,6 +1117,18 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "serving/head_geometry",
+    srcs = [
+        "serving/head_geometry.py",
+    ],
+    deps = [
+        ":__init___cycle",
+        ":bf16_route_cycle",
+        ":serving/__init__",
+    ],
+)
+
+ts_py_library(
     name = "serving/head_route",
     srcs = [
         "serving/head_route.py",
@@ -1099,6 +1137,7 @@ ts_py_library(
         ":__init___cycle",
         ":bf16_route_cycle",
         ":serving/__init__",
+        ":serving/head_geometry",
     ],
 )
 

@@ -3,6 +3,7 @@ from functools import cache
 from hashlib import sha256
 from pathlib import Path
 
+from .errors import GrammarError
 from .jit_build_lock import GUARDED_BUILD_SUFFIX, jit_build_lock
 from .load_built import refuse_build
 from .serving.backend import ensure_toolchain_on_path, offload_flags, pin_build_arch, probed_platform_token
@@ -12,6 +13,12 @@ __all__ = ["SUPPORTED_RDNA_ARCHS", "e2m1_group16_ue4m3_static", "fp8_per_token_d
 
 
 _QUANT_SOURCES = ("rdna_quant.cu", "rdna_quant.cuh")
+
+
+def _window(window_bits):
+    if type(window_bits) is not int or not 10 <= window_bits <= 14:
+        raise GrammarError(f"RDNA window_bits must be an integer from 10 to 14, got {window_bits!r}")
+    return 1 << window_bits
 
 
 @cache
