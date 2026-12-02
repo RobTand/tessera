@@ -802,6 +802,15 @@ def audit_mla_mask_skip_traces(paths, *, world_size) -> dict:
     return record
 
 
+def _audit_output_path(path):
+    directory, name = os.path.split(path)
+    parent = Path(directory)
+    for component in (*reversed(parent.parents), parent):
+        if component.is_symlink() and not component.exists():
+            raise OSError(f"dangling parent symlink {component}")
+    return os.path.join(os.path.realpath(directory), name)
+
+
 def _aliased_trace(out, paths):
     resolved = os.path.realpath(out)
     try:
@@ -1029,9 +1038,9 @@ def main(argv=None) -> int:
                   file=sys.stderr)
             return 2
         paths = [path for group in args.mask_skip_traces for path in group.split(",")]
-        parent, name = os.path.split(args.audit_out)
-        out = os.path.join(os.path.realpath(parent), name)
+        out = args.audit_out
         try:
+            out = _audit_output_path(out)
             alias = _aliased_trace(out, paths)
             if alias is not None:
                 print(f"refusing: --audit-out aliases input trace {alias}", file=sys.stderr)

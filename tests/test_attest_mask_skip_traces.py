@@ -52,7 +52,7 @@ def traces(tmp_path):
 
 
 def test_cli_accepts_both_ranks(attest, traces, tmp_path, capsys):
-    out = tmp_path / "audit.json"
+    out = tmp_path / "reports" / "audit.json"
     assert attest.main([
         "--mask-skip-traces", str(traces[1]), "--mask-skip-traces", str(traces[0]),
         "--expect-world-size", "2", "--audit-out", str(out),
@@ -172,6 +172,19 @@ def test_cli_resolves_output_parent_after_following_symlink(attest, traces, tmp_
     ]) == 0
     assert json.loads((other / "audit.json").read_text())["passed"] is True
     assert not (work / "audit.json").exists()
+
+
+@pytest.mark.parametrize("suffix", ["audit.json", "reports/audit.json"])
+def test_cli_refuses_dangling_output_parent(attest, traces, tmp_path, capsys, suffix):
+    missing = tmp_path / "missing"
+    link = tmp_path / "link"
+    link.symlink_to(missing, target_is_directory=True)
+    assert attest.main([
+        "--mask-skip-traces", ",".join(map(str, traces)),
+        "--expect-world-size", "2", "--audit-out", str(link / suffix),
+    ]) == 2
+    assert f"dangling parent symlink {link}" in capsys.readouterr().err
+    assert link.is_symlink() and not missing.exists()
 
 
 @pytest.mark.parametrize("alias", ["same-path", "symlink", "linked-parent", "hardlink"])
@@ -311,9 +324,18 @@ def _assert_emitter_roles(attest, source):
     assert len(branches) == 2
     refusal, resolver = branches
     assert isinstance(refusal.test, ast.Name) and refusal.test.id == "refusal"
-    assert isinstance(resolver.test, ast.Compare)
-    assert any(isinstance(node, ast.Name) and node.id == "resolved"
-               for node in ast.walk(resolver.test))
+    resolver_guard = ast.parse(
+        '(str(resolved["numeric_route"]), str(resolved["implementation"]), '
+        'str(resolved["merge"]), int(resolved["variant"])) != ("fp8", "mg", "direct", 2)',
+        mode="eval",
+    ).body
+    assert ast.dump(resolver.test) == ast.dump(resolver_guard)
+    stock_call = ast.parse(
+        "super()._run_mqa_kernel(q, kv_cache, topk_indices_physical)", mode="eval",
+    ).body
+    for branch in branches:
+        returned = branch.body[-1].value
+        assert isinstance(returned, ast.Call) and ast.dump(returned) == ast.dump(stock_call)
 
     def reason_in(statements, symbol, arity):
         emissions = [stmt.value for stmt in statements if isinstance(stmt, ast.Expr)
@@ -376,6 +398,8 @@ def test_source_pin_refuses_missing_fallback_reason(attest, reason):
                  "pass", id="omit-resolver-emission"),
     pytest.param('self._emit(q,"stock","stock resolver selected another numerical route")',
                  'self._emit(q,"stock",refusal)', id="false-resolver-reason"),
+    pytest.param('!= ("fp8","mg","direct",2)', '== ("fp8","mg","direct",2)',
+                 id="inverted-resolver-guard"),
 ])
 def test_source_pin_requires_each_stock_branch(attest, line, replacement):
     source = EMITTER.read_text()
@@ -383,3 +407,17 @@ def test_source_pin_requires_each_stock_branch(attest, line, replacement):
     assert source.count(line) == 1
     with pytest.raises(AssertionError):
         _assert_emitter_roles(attest, source.replace(line, replacement))
+
+
+@pytest.mark.parametrize("emission", [
+    'self._emit(q, "stock", refusal)',
+    'self._emit(q,"stock","stock resolver selected another numerical route")',
+])
+def test_source_pin_requires_stock_delegation(attest, emission):
+    source = EMITTER.read_text()
+    _assert_emitter_roles(attest, source)
+    delegation = "return super()._run_mqa_kernel(q, kv_cache, topk_indices_physical)"
+    call = f"{emission}\n            {delegation}"
+    assert source.count(call) == 1
+    with pytest.raises(AssertionError):
+        _assert_emitter_roles(attest, source.replace(call, f"{emission}\n            return output"))
