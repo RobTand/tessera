@@ -1597,6 +1597,14 @@ def require_plannable_unit_layout(layout, q256, target, *, manifest=None):
                     "placement is not plannable. Refusing before the shard write.")
 
 
+def _routed_unit_bytes(family, layout):
+    from tessera.window_geometry import TILE_ROWS
+
+    return routed_window_unit_resident_bytes(
+        family, layout["rows"], layout["cols"], layout["rates"],
+        window_bits=layout["window_bits"], tile_rows=TILE_ROWS)
+
+
 def routed_stack_resident_bytes(family: str, experts: int, layouts, *,
                                 expert_classes, native_library, activation_contract=None,
                                 tp_size: int = 1, tp_rank: int = 0) -> tuple[int, int]:
@@ -1610,7 +1618,6 @@ def routed_stack_resident_bytes(family: str, experts: int, layouts, *,
     if family == NVFP4:
         return _e2m1_stack_resident_bytes(experts, layouts, activation_contract=activation_contract,
                                           tp_size=tp_size, tp_rank=tp_rank)
-    from tessera.window_geometry import TILE_ROWS
     from tessera.expert_classes import normalize_expert_classes
 
     classes = normalize_expert_classes(expert_classes, experts)
@@ -1623,9 +1630,7 @@ def routed_stack_resident_bytes(family: str, experts: int, layouts, *,
                 raise ValueError("native WINDOW residency requires its selected library")
             from tessera.routed_fused import library_mma8
             table_element_bytes = 1 if library_mma8(native_library) else 2
-        units_total += routed_window_unit_resident_bytes(
-            family, cut["rows"], cut["cols"], cut["rates"],
-            window_bits=cut["window_bits"], tile_rows=TILE_ROWS)
+        units_total += _routed_unit_bytes(family, cut)
         fused_total += routed_fused_unit_bytes(
             cut["window_bits"], cut["cols"], table_element_bytes=table_element_bytes)
     if not layouts:
@@ -1641,16 +1646,12 @@ def _e2m1_stack_resident_bytes(experts: int, layouts, *, tp_size: int = 1,
     E2M1 adds run pairs, descriptors and FP32 ratios per projection.
     It adds per-part run offsets and two static input scales per stack.
     """
-    from tessera.window_geometry import TILE_ROWS
-
     units_total, parts, refused, fused_total = 0, set(), False, 0
     schedules = {}
     for layout in layouts:
         cut = routed_unit_rank_cut(layout, tp_size, tp_rank)
         # The paired body stores one code for two weight rows.
-        units_total += routed_window_unit_resident_bytes(
-            NVFP4, cut["rows"], cut["cols"], cut["rates"],
-            window_bits=cut["window_bits"], tile_rows=TILE_ROWS)
+        units_total += _routed_unit_bytes(NVFP4, cut)
         part = "down" if cut["group"] == "w2" else str(cut["projection"]).removesuffix("_proj")
         parts.add(part)
         counts = tuple((rate, cut["rates"].count(rate)) for rate in sorted(set(cut["rates"])))
@@ -3502,30 +3503,13 @@ def main():
                             scale_key, a_scale = routed_input_scales[unit["wire"]]
                             shard_payload[scale_key] = torch.tensor([a_scale], dtype=torch.float32)
                             expert_scale = {"input_global_scale": a_scale}
-                        if stack_spec["family"] == NVFP4:
-                            layout = {
-                                "group": unit["group"], "projection": unit["projection"],
-                                "rows": int(unit_manifest.geometry.rows),
-                                "cols": int(unit_manifest.geometry.columns),
-                                "rates": tuple(int(r) for r in unit_manifest.rates),
-                                "window_bits": int(unit_manifest.window_bits)}
-                            stack_record["resident_bytes_resident_mode"] += routed_window_unit_resident_bytes(
-                                NVFP4, layout["rows"], layout["cols"], layout["rates"],
-                                window_bits=layout["window_bits"], tile_rows=512)
-                            stack_record["unit_layouts"].append(layout)
-                        else:
-                            # Price the verified manifest's native retained planes:
-                            # words, weight scales, init and has_init. The class
-                            # dispatcher retires raw runs, offsets, permutations and
-                            # grid planes. Charge the selected composed tables and
-                            # launch descriptors once at stack finish below.
-                            from tessera.window_geometry import TILE_ROWS
-                            layout = {
-                                "group": unit["group"], "projection": unit["projection"],
-                                "rows": int(unit_manifest.geometry.rows),
-                                "cols": int(unit_manifest.geometry.columns),
-                                "rates": tuple(int(r) for r in unit_manifest.rates),
-                                "window_bits": int(unit_manifest.window_bits)}
+                        layout = {
+                            "group": unit["group"], "projection": unit["projection"],
+                            "rows": int(unit_manifest.geometry.rows),
+                            "cols": int(unit_manifest.geometry.columns),
+                            "rates": tuple(int(r) for r in unit_manifest.rates),
+                            "window_bits": int(unit_manifest.window_bits)}
+                        if stack_spec["family"] != NVFP4:
                             if (layout["rows"], layout["cols"]) != (exported.rows, exported.columns):
                                 raise SystemExit(
                                     f"{unit['tensor']}: the wire's manifest says "
@@ -3534,18 +3518,13 @@ def main():
                             if "unit_q256" in stack_spec:
                                 require_plannable_unit_layout(layout, unit_q256, unit["tensor"],
                                                              manifest=unit_manifest)
-                            try:
-                                stack_record["resident_bytes_resident_mode"] += (
-                                    routed_window_unit_resident_bytes(
-                                        stack_spec["family"], layout["rows"], layout["cols"],
-                                        layout["rates"], window_bits=layout["window_bits"],
-                                        tile_rows=TILE_ROWS))
-                            except ValueError as exc:
-                                raise SystemExit(
-                                    f"{unit['tensor']}: cannot price native retained planes "
-                                    f"from its wire ({exc}); the native class owner "
-                                    "requires a valid window layout") from exc
-                            stack_record["unit_layouts"].append(layout)
+                        try:
+                            stack_record["resident_bytes_resident_mode"] += _routed_unit_bytes(
+                                stack_spec["family"], layout)
+                        except ValueError as exc:
+                            raise SystemExit(f"{unit['tensor']}: cannot price native retained planes "
+                                             f"from its wire ({exc})") from exc
+                        stack_record["unit_layouts"].append(layout)
                         stack_record["roles"].append({
                             **expert_scale,
                             "tensor": unit["tensor"],
