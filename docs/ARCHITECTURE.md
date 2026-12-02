@@ -611,7 +611,9 @@ before it consumes the current group. Single-M-tile compute kernels on
 
 Dense and routed down use 16, 32 or 64 activation rows per tile. Gate/up uses
 16 or 32. Eager routing uses the largest expert count. Graph capture chooses
-a fixed width from the route and expert counts and keeps the prefix on device.
+a fixed width from the route and expert counts. Eager calls and graph replays
+both compute the live prefix on the device. The input word plane needs 16-byte
+alignment. A routed call must supply a prefix for a supported width.
 Adjacent blocks share one route tile. Each block keeps its expert table across
 its assigned output tiles and skips empty groups of 16 activation rows.
 

@@ -218,6 +218,27 @@ def test_gfx1201_gfx1151_entry_points(rd):
     assert torch.equal(rd.token_sum_shared(actual, shared.cuda(), top).cpu(), total + shared)
 
 
+def test_route_graph_replays_new_ids(rd):
+    torch = live()
+    ids = torch.zeros((64, 1), dtype=torch.int32, device="cuda")
+    rw = torch.arange(64, device=ids.device, dtype=torch.float32).reshape_as(ids)
+    rd.route(ids, rw, 4)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        index = rd.route(ids, rw, 4)
+    assert set(index.prefixes) == {16}
+    for current in (torch.arange(64) % 4, torch.full((64,), 3)):
+        ids.copy_(current.reshape_as(ids))
+        graph.replay()
+        order = current.argsort(stable=True)
+        ends = current.bincount(minlength=4).cumsum(0)
+        assert index.offsets.tolist() == [0, *ends.tolist()]
+        assert index.flat_sorted.tolist() == order.tolist()
+        assert index.rw_sorted.tolist() == order.float().tolist()
+        blocks = ((current.bincount(minlength=4) + 15) // 16).cumsum(0)
+        assert index.superblocks(16).tolist() == [0, *blocks.tolist()]
+
+
 def test_gfx1201_gfx1151_split_k(rd):
     torch = live()
     # Powers of two and small integers give exact FP32 sums in either reduction order.
@@ -358,9 +379,34 @@ def test_inference_fragment_checks_indices_once(rd, monkeypatch):
         with pytest.raises(GrammarError, match="kperm"):
             rd._wire(wire)
 
+
 def test_skewed_expert_tile_widths(rd):
     torch = pytest.importorskip("torch")
     ids = torch.tensor([[2]] * 33 + [[3]], dtype=torch.int32)
     index = rd.route(ids, torch.ones_like(ids, dtype=torch.float32), 16)
     for width, live in ((16, 4), (32, 3), (64, 2)):
         assert index.superblocks(width)[-1].item() == live
+    with pytest.raises(GrammarError, match="expert_ids must be int32 or int64"):
+        rd.route(ids.to(torch.int8), torch.ones_like(ids).float(), 256)
+
+
+@pytest.mark.parametrize("prefixes", [None, {}, {8: None}, {64: None}, {16: None}])
+def test_bad_gate_prefixes(rd, prefixes, monkeypatch):
+    torch = pytest.importorskip("torch")
+    unit, _, _ = sample((3,), n=2)
+    wire = rd.repack_a4_stack([(unit, unit)])
+    x = torch.zeros((1, 8), dtype=torch.uint8)
+    routing = rd.route(torch.zeros((1, 1), dtype=torch.int32), torch.ones(1, 1), 1)
+    monkeypatch.setattr(rd, "_extension", lambda *_: pytest.fail("loaded before validation"))
+    with pytest.raises(GrammarError, match="prefixes"):
+        rd.routed_gate_up(wire, x, x[:, :1], replace(routing, prefixes=prefixes))
+
+
+def test_unaligned_words(rd):
+    torch = pytest.importorskip("torch")
+    unit, _, _ = sample((3,), n=2)
+    wire = rd.repack_a4_unit(unit)
+    words = torch.empty(wire.words.numel() + 1, dtype=torch.int32)[1:]
+    words.copy_(wire.words)
+    with pytest.raises(GrammarError, match="words.*16"):
+        rd._wire(replace(wire, words=words))

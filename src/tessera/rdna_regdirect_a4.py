@@ -1,4 +1,5 @@
 """Standalone folded-FP16 Wave32 projections for quantized E2M1 activations."""
+from collections.abc import Mapping
 from math import inf
 
 from .errors import GrammarError
@@ -61,23 +62,25 @@ def _wire(w):
         ("weight_global", (e, p), torch.float32),
     ):
         _tensor(getattr(w, name), shape, dtype, device, name)
+    if w.words.data_ptr() % 16:
+        raise GrammarError("words must be 16-byte aligned")
     _check_indices(w, t, p, g)
     return e, p, g
 
 
 def route(expert_ids, routing_weights, experts):
-    """Build the sorted route index and the prefix for each supported tile height."""
+    """Sort routes and choose tile widths from the eager peak or the capture shape."""
     from dataclasses import replace
     import torch
     from .routed_fused import _item_off, _routing_tables
 
     if _integer(experts, "experts") < 1 or expert_ids.ndim != 2 or expert_ids.size(1) < 1:
         raise GrammarError("route requires positive experts and [tokens, top_k] expert_ids")
-    if expert_ids.dtype not in (torch.int32, torch.int64):
-        raise GrammarError("expert_ids must be int32 or int64")
     if not routing_weights.is_floating_point():
         raise GrammarError("routing_weights must be floating point")
-    ids = expert_ids.masked_fill((expert_ids < 0) | (expert_ids >= experts), experts)
+    ids = expert_ids
+    if ids.dtype in (torch.int32, torch.int64):
+        ids = ids.masked_fill((ids < 0) | (ids >= experts), experts)
     index = _routing_tables(ids, routing_weights, experts + 1, ids.device, ())
     offsets = index.offsets[:-1]
     counts = offsets.diff()
@@ -125,10 +128,16 @@ def _forward(wire, a_codes, a_scales, projections, routing, input_global, limit)
         top, routes = routing.top_k, routing.routes
         if top < 1 or rows != (routing.tokens if p == 2 else routes):
             raise GrammarError("activation rows differ from route index")
-        bm = max(width for width in routing.prefixes if width <= (64 if p == 1 else 32))
-        args = [routing.offsets, routing.flat_sorted, routing.superblocks(bm)]
-        for a, size in zip(args, (e+1, routes, e+1)):
-            _tensor(a, (size,), torch.int32, device, "route index")
+        widths = (16, 32, 64)
+        prefixes = getattr(routing, "prefixes", None)
+        supported = widths if p == 1 else widths[:2]
+        if isinstance(prefixes, Mapping) and prefixes.keys() <= set(widths):
+            bm = next((width for width in reversed(supported) if width in prefixes), 0)
+        if not bm or not isinstance(prefixes[bm], torch.Tensor):
+            raise GrammarError(f"routing.prefixes needs a tensor for a supported width from {supported}")
+        args = [routing.offsets, routing.flat_sorted, prefixes[bm]]
+        for a, size, field in zip(args, (e+1, routes, e+1), ("route offsets", "sorted routes", "routing.prefixes")):
+            _tensor(a, (size,), torch.int32, device, field)
         if p == 1:
             _tensor(routing.rw_sorted, (routes,), torch.float32, device, "route weights")
             args.append(routing.rw_sorted)
