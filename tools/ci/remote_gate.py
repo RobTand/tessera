@@ -6,7 +6,8 @@ gate-result.json. Actions use the amd64 pool or hosted arm64 executors.
 This script fetches the result and fails if the run or result is not valid.
 """
 import argparse
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import CancelledError, ThreadPoolExecutor
+import http.client
 import json
 import os
 from pathlib import Path
@@ -14,8 +15,9 @@ import re
 import shlex
 import subprocess
 import sys
+import threading
 import time
-import urllib.error
+import urllib.parse
 import urllib.request
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -108,14 +110,67 @@ class BuildBuddy:
 
     def call(self, method, body, timeout=120, raw=False):
         """JSON in; JSON out, or the raw body for GetFile."""
+        base = urllib.parse.urljoin(self.api, '/rpc/BuildBuddyService/') if method == 'CancelExecutions' else self.api
         request = urllib.request.Request(
-            self.api + method, data=json.dumps(body).encode(),
+            base + method, data=json.dumps(body).encode(),
             headers={'x-buildbuddy-api-key': self.key, 'Content-Type': 'application/json'})
         try:
             with urllib.request.urlopen(request, timeout=timeout) as response:
                 return response.read() if raw else json.load(response)
-        except (urllib.error.URLError, TimeoutError, ValueError) as error:
-            raise RemoteError(f'BuildBuddy {method} failed: {error}') from error
+        except (OSError, http.client.HTTPException, ValueError) as error:
+            detail = re.sub(r'\w[\w+.-]*://\S+', '<URL>', str(error)).replace(self.key, '<redacted>')
+            raise RemoteError(f'BuildBuddy {method} failed: {detail}') from None
+
+
+def cancel_runs(client, invocation_ids):
+    """Stop each live Bazel child before its runner. A failed lookup still permits parent cleanup."""
+    def lookup(target, **options):
+        try:
+            reply = client.call('GetInvocation', {'selector': {'invocation_id': target}, **options}, timeout=30)
+            row, = reply['invocation']
+            if isinstance(row, dict):
+                return row
+        except (RemoteError, LookupError, TypeError, ValueError):
+            pass
+        print(f'Could not read remote run {target} for cancellation', flush=True)
+        return {}
+
+    seen = set()
+    for invocation_id in dict.fromkeys(invocation_ids):
+        parent = lookup(invocation_id, include_child_invocations=True)
+        children = parent.get('childInvocations')
+        for row in [*(children if isinstance(children, list) else []), {**parent, 'invocationId': invocation_id}]:
+            target = row.get('invocationId') if isinstance(row, dict) else None
+            if not isinstance(target, str) or not target or target in seen:
+                continue
+            seen.add(target)
+            # BuildBuddy can return just the child ID, even after both runs have finished.
+            if target != invocation_id and not row.get('invocationStatus'):
+                row = lookup(target)
+            if row.get('invocationStatus') == DONE:
+                continue
+            try:
+                client.call('CancelExecutions', {'invocation_id': target}, timeout=60)
+                print(f'Requested cancellation of remote run {target}', flush=True)
+            except RemoteError:
+                print(f'Could not cancel remote run {target}', flush=True)
+
+
+def cancel_main(argv):
+    parser = argparse.ArgumentParser(description='Cancel the BuildBuddy runs recorded by this job.')
+    parser.add_argument('--record', type=Path, required=True)
+    record = parser.parse_args(argv).record
+    try:
+        ids = record.read_text().split()
+    except FileNotFoundError:
+        return 0
+    if ids:
+        key = os.environ.get('BUILDBUDDY_API_KEY')
+        if key:
+            cancel_runs(BuildBuddy(key), ids)
+        else:
+            print('Cannot cancel recorded runs without BUILDBUDDY_API_KEY', flush=True)
+    return 0
 
 
 def history_environment(environ):
@@ -254,7 +309,7 @@ def run_request(args, full_shard=None, selected_shard=None):
         },
         # BuildBuddy's free tier disconnects every Remote Bazel run at one hour.
         'timeout': f'{min(args.timeout, 55)}m',
-        'wait_until': 'STARTED',
+        'wait_until': 'QUEUED',
     }
 
 
@@ -570,14 +625,37 @@ def git_refs_main(argv):
 def execute(client, args):
     """Run PR shards concurrently. Run post-merge shards in order."""
 
+    stopped = threading.Event()
+    record_lock = threading.Lock()
+
+    def pause(seconds):
+        if stopped.wait(seconds):
+            raise CancelledError()
+
     def run(coordinates=None, *, selected_shard=None):
+        if stopped.is_set():
+            raise CancelledError()
         request = run_request(args, full_shard=coordinates, selected_shard=selected_shard)
         invocation_id = client.call('Run', request, timeout=600).get('invocationId')
         if not invocation_id:
             raise RemoteError('BuildBuddy Run returned no invocation id')
-        print(f'Remote Bazel run: https://app.buildbuddy.io/invocation/{invocation_id}', flush=True)
-        invocation = await_invocation(
-            client, invocation_id, time.monotonic() + (int(request['timeout'][:-1]) + 10) * 60)
+        record = {'id': invocation_id, 'full_shard': coordinates, 'success': None}
+        invocation = None
+        # Each worker owns its Run from acknowledgement until the runner reaches a terminal state.
+        try:
+            with record_lock:
+                write_github('REMOTE_SHARDS', invocation_id + '\n')
+            if stopped.is_set():
+                raise CancelledError()
+            print(f'Remote Bazel run: https://app.buildbuddy.io/invocation/{invocation_id}', flush=True)
+            deadline = time.monotonic() + (int(request['timeout'][:-1]) + 10) * 60
+            invocation = await_invocation(client, invocation_id, deadline, sleep=pause)
+        except CancelledError:
+            return None, record
+        finally:
+            if invocation is None:
+                stopped.set()
+                cancel_runs(client, [invocation_id])
         for name, data in diagnostics(client, invocation):
             (args.output_dir / f'{invocation_id}-{name}').write_bytes(data)
         result = parse_result(fetch(client, invocation, RESULT), args.head)
@@ -585,8 +663,7 @@ def execute(client, args):
             raise RemoteError('remote result has the wrong mode or base')
         # Retain each result for diagnostics; the workflow scans everything before upload.
         (args.output_dir / f'{invocation_id}-{RESULT}').write_text(json.dumps(result, indent=2))
-        record = {'id': invocation_id, 'full_shard': coordinates,
-                  'success': invocation.get('success') is True}
+        record['success'] = invocation.get('success') is True
         if selected_shard is not None:
             if result.get('error'):
                 raise RemoteError(f"selected shard {selected_shard[0]}: {result['error']}")
@@ -602,6 +679,35 @@ def execute(client, args):
             result['verdict'] = 'fail'
         return result, record
 
+    def parallel(submit, items, merge):
+        def failed(row):
+            return row.get('verdict') == 'fail' or row.get('error') or row.get('inputs')
+
+        def worker(item):
+            try:
+                row, record = submit(item)
+            except CancelledError:
+                return None
+            except BaseException:
+                stopped.set()
+                raise
+            if row is not None and failed(row):
+                stopped.set()
+            return row, record
+
+        with ThreadPoolExecutor(max_workers=min(GATE_SHARD_CONCURRENCY, len(items))) as workers:
+            try:
+                completed = [part for part in workers.map(worker, items) if part is not None]
+            finally:
+                stopped.set()
+        runs.extend(record for _, record in completed)
+        rows = [row for row, _ in completed if row is not None]
+        if len(rows) < len(items):
+            row = next(row for row in rows if failed(row))
+            return dict(plan, verdict='fail', failed=row.get('failed', []), inputs=row.get('inputs', []),
+                        budget_warnings=row.get('budget_warnings', []), error=row.get('error'))
+        return merge(plan, rows)
+
     plan, initial = run()
     runs = [initial]
     if 'selected_plan' in plan and not plan.get('error') and not plan.get('inputs'):
@@ -612,10 +718,7 @@ def execute(client, args):
             def submit(index):
                 return run(selected_shard=(index, plan['selected_plan']))
 
-            with ThreadPoolExecutor(max_workers=min(GATE_SHARD_CONCURRENCY, len(parts))) as workers:
-                completed = list(workers.map(submit, range(len(parts))))
-            runs.extend(record for _, record in completed)
-            result = merge_selected_shards(plan, [part for part, _ in completed])
+            result = parallel(submit, range(len(parts)), merge_selected_shards)
     elif args.failed and not plan.get('error') and not plan.get('inputs'):
         result = bisect_verdict(plan, args.failed.split(','))
     elif 'full_populations' in plan and not plan.get('error') and not plan.get('inputs'):
@@ -624,12 +727,11 @@ def execute(client, args):
         if args.mode == 'pr':
             if plan.get('selection') != 'fallback':
                 raise RemoteError('only gate fallback may submit parallel full shards')
-            with ThreadPoolExecutor(max_workers=GATE_SHARD_CONCURRENCY) as workers:
-                completed = list(workers.map(run, coordinates))
+            result = parallel(run, coordinates, merge_full_shards)
         else:
             completed = [run(coordinate) for coordinate in coordinates]
-        runs.extend(record for _, record in completed)
-        result = merge_full_shards(plan, [part for part, _ in completed])
+            runs.extend(record for _, record in completed)
+            result = merge_full_shards(plan, [part for part, _ in completed])
     else:
         result = plan
     result['invocations'] = runs
@@ -638,6 +740,8 @@ def execute(client, args):
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ['cancel']:
+        return cancel_main(argv[1:])
     if argv[:1] == ['git-refs']:
         return git_refs_main(argv[1:])
     if argv[:1] == ['aggregate']:

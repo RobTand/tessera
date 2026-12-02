@@ -10764,6 +10764,9 @@ The plan binds the base, head and ordered assignments to one digest. Each impact
 The controller checks that coverage before it merges the verdicts.
 If a selected runner fails before reporting its assignment, the controller reports its error with the requested shard index.
 Each runner uses `--jobs=16`. Post-merge shards run in order.
+The controller records each queued BuildBuddy invocation ID. A failed PR shard stops its pending siblings.
+After gate failure or workflow cancellation, the job reads those IDs and cancels unfinished Bazel children before their runners.
+Closing a same-repository PR or batch draft cancels its active hosted gate runs for the closing head.
 Mergify uses `mode: serial` and checks up to two drafts (`max_parallel_checks: 2`).
 Each draft includes earlier batches. A default batch has up to four PRs (`batch_size: 4`).
 PRs that change `tools/ci/gate_quarantine.json` match the preceding `quarantine` queue rule and form one-PR batches (`batch_size: 1`).
