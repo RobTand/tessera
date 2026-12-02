@@ -175,3 +175,221 @@ Final TTFT, watts, tokens per joule, KL, strict-CUDA and BuildBuddy verdicts are
 | `p0-stock/routing.json` | `2c81966e7e730786b07415585feebbba576607991cb9ae7390bdf143f2635c36` |
 | `p0-stock/stages.json` | `d8258846717221d08c47c49459c1c25600e5b07ea8c931ae42dcfab8c7638c4e` |
 | `p0-decode/decode.json` | `65697bdb28ccc9557405fad4f6ebee6341eab7e7f4427fdfe7588bc11e76b867` |
+
+## Measurements after the driver update
+
+The sections above record the pre-resume checkpoint. The results below cover the new driver. Wave 6 remains in production because every candidate increased latency in some cases.
+
+The resume directory is `/mnt/shared/flux-jobs/tessera-nvfp4-wave7-r1/resumed-eTSi0FvT`.
+All 416 entries in the original checkpoint manifest passed SHA-256 verification before staging.
+The isolation job used the original Wave 6 checkout. The retained-kernel correctness and live runs used `b063c54aa6c3c6d7204080e2f29c76257daa26a6`, based on `6aebb38a2538baa8c3481273eba4a6a7878edcff`.
+The Wave 6 CUDA source in both checkouts had SHA-256 `0d9fcbb3ba1bf0acf8692a458ef0df9ad3ebe44b742cd7052402ceb6523c7f62`.
+Each allocated GPU job queried its device and required NVIDIA GB10 driver `595.112.07`.
+Timed jobs held all four GPU shares. Shared correctness jobs held one share and ran two pytest workers.
+The 64 GiB serving jobs drained the selected host's efficiency-core instance before admission.
+
+The isolation job measured 64 combinations of routing, term count and weight scale.
+Each of the four binaries had 66 entries, zero warnings, zero stack and spill bytes, and zero SASS `LDL` or `STL` instructions.
+Each variant used the same matrices and matched Wave 6 BF16 output bits before timing.
+The harness interleaved 21 graph replays per variant and flushed 128 MiB before each replay.
+The combined A1 and A4 variant improved 48 medians, tied one and increased 15.
+At uniform `M=32, T=1`, both weight scales regressed. All 12 captured 512-row medians improved across three layers, two term counts and two scales.
+
+A second job tested adjacent pairs of groups within an expert.
+It restricted bulk decode lookahead to the direct one-row specialization and the two-term kernel.
+The candidate is `qualified-candidates/pair.cu`. The staged `verify.git` stores its full checkout at `028a58f5d36be7de1badc9b52ca35a035d284525`.
+A separate confirmation used 101 replays per case, private CUDA graphs and two independently compiled copies of Wave 6.
+After timing, each graph's final output matched the Wave 6 BF16 bits.
+All 12 captured 512-row medians improved again.
+In six uniform and four captured 128-row cases, the candidate was slower than Wave 6 in the screen and both controls in confirmation.
+For uniform `M=512, T=1, wg=1`, the screen measured 976.90 and 977.79 µs for Wave 6 and paired groups.
+Confirmation measured 977.95 and 977.22 µs for the controls and 980.00 µs for paired groups.
+
+Each cell counts faster / equal / slower medians against the first Wave 6 control in the same run.
+Each row covers ten uniform row counts and six captured layers across the two prompt sizes.
+
+| Terms | Weight scale | A1 + A4 (21 replays) | Paired groups (21 replays) | Paired groups (101 replays) |
+|---:|---:|---:|---:|---:|
+| 1 | 1.0 | 12 / 1 / 3 | 10 / 0 / 6 | 5 / 2 / 9 |
+| 1 | 0.015 | 10 / 0 / 6 | 8 / 0 / 8 | 11 / 0 / 5 |
+| 2 | 1.0 | 14 / 0 / 2 | 12 / 1 / 3 | 13 / 0 / 3 |
+| 2 | 0.015 | 12 / 0 / 4 | 13 / 0 / 3 | 11 / 1 / 4 |
+
+The three `timings.tsv` files under `resume-isolate`, `qualified-candidates` and `confirm-private` contain every median.
+Each corresponding `results.json` contains the raw samples, expert counts and captured layer names.
+
+### Standalone routed layer
+
+Values are median cold CUDA graph latency in microseconds. The Tessera columns use two terms and a weight scale of 0.015.
+Wave 6, A1, A4 and A1 + A4 share a run on `sparklina`. Both repeat controls and paired groups share a run on `sparky`.
+Stock ran separately on `sparklina` with FlashInfer CUTLASS. It quantized its own synthetic weights at global scale 1.0.
+Each routed comparison used the same weights, activations and routing within its run.
+
+| Rows | Routing | Wave 6 | A1 prefill | A4 decode | A1 + A4 | Wave 6 repeat | Duplicate Wave 6 | Paired groups | Stock |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | uniform | 137.18 | 137.22 | 129.02 | 129.02 | 141.12 | 141.09 | 130.05 | 133.1 |
+| 2 | uniform | 245.76 | 246.56 | 228.32 | 227.42 | 249.06 | 249.89 | 230.40 | 229.4 |
+| 4 | uniform | 387.23 | 387.26 | 370.46 | 370.75 | 394.46 | 394.34 | 372.58 | 375.8 |
+| 8 | uniform | 560.00 | 561.18 | 550.14 | 547.84 | 570.53 | 574.85 | 559.14 | 545.8 |
+| 16 | uniform | 789.54 | 796.70 | 781.31 | 781.34 | 802.85 | 801.79 | 791.01 | 745.5 |
+| 32 | uniform | 836.64 | 837.57 | 836.64 | 837.47 | 863.07 | 863.87 | 864.26 | 821.2 |
+| 64 | uniform | 842.53 | 843.55 | 846.27 | 843.78 | 868.13 | 868.35 | 868.35 | 839.7 |
+| 128 | uniform | 854.82 | 852.03 | 852.74 | 853.98 | 878.59 | 878.62 | 880.29 | 866.3 |
+| 256 | uniform | 890.98 | 891.17 | 891.71 | 890.66 | 907.30 | 908.29 | 907.26 | 915.5 |
+| 512 | uniform | 1,043.46 | 1,043.46 | 1,045.73 | 1,041.41 | 1,052.67 | 1,056.77 | 1,050.66 | 1,059.6 |
+| 128 | Captured layer 10 | 595.74 | 596.96 | 595.97 | 599.01 | 610.30 | 610.18 | 610.30 | n/a |
+| 128 | Captured layer 18 | 768.35 | 763.90 | 769.89 | 762.88 | 789.50 | 788.48 | 781.31 | n/a |
+| 128 | Captured layer 4 | 850.69 | 851.68 | 850.72 | 852.00 | 875.52 | 875.30 | 875.97 | n/a |
+| 512 | Captured layer 4 | 1,111.84 | 1,104.90 | 1,110.21 | 1,103.65 | 1,124.13 | 1,125.38 | 1,118.02 | n/a |
+| 512 | Captured layer 22 | 1,175.55 | 1,138.69 | 1,173.50 | 1,139.52 | 1,187.84 | 1,190.69 | 1,159.01 | n/a |
+| 512 | Captured layer 21 | 1,251.33 | 1,212.32 | 1,251.17 | 1,212.22 | 1,266.50 | 1,269.54 | 1,226.78 | n/a |
+
+Four follow-up variants passed the sampled BF16 parity check in all 64 cases.
+The A6 four-tile lookahead and unit-scale variants each increased 25 medians.
+Adding unit-scale quantization to paired groups increased 22 medians.
+The A7 resident-weight variant increased 40 medians.
+On captured layer 21 at 512 rows, two terms and scale 0.015, A7 took 1,676.10 µs. Its Wave 6 control took 1,281.02 µs.
+
+### Correctness and production binaries
+
+The tests used two xdist workers with work stealing and strict CUDA checks on one GB10 on `sparky`.
+The controller and both workers agreed on the tracked source at entry and exit.
+Both candidate test runs issued one pytest cache warning because the checkout was read-only.
+The retained-kernel run used a writable scratch cache.
+
+| Source | Flux job | Passed | CUDA-allocating tests | Skipped | Uncollected | Skip reasons | Surface SHA-256 |
+|---|---|---:|---:|---:|---:|---|---|
+| Paired groups, kernel and reference | `f5yXJ7X1wsu` | 240 | 189 | 0 | 0 | `{}` | `d877394cb544a2738795bfc0d6af8f599390642854b0f10e1f18e3e32f2ae5bf` |
+| Paired groups, exporter and routes | `f5yXBabmWNB` | 93 | 22 | 0 | 0 | `{}` | `86982583069286f42bced6ed3b00ade0df1121039376ced5fb6b510ab44935a1` |
+| Wave 6, all nine modules | `f5yYUg1bc63` | 333 | 211 | 0 | 0 | `{}` | `4fe60960a0d98ead9d1267ded31f8d958df80d1ade354d5d311671f5d80ce8a6` |
+
+The kernel tests covered FP64 midpoint ties, subnormals, padding, graph capture and replay, invalid inputs, counter updates and the CUDA grid limit.
+For the LFM shape at 64 and 128 rows, the one-term dispatch test observed BK=256 grouped projection, vector quantization and inverse reduction.
+Independent streams ran one unpadded row at one term and 257 rows with 220 active rows at two terms.
+Both outputs matched the reference bit for bit on 66,048 BF16 elements per source.
+The active-token and token-term counters crossed the unsigned 32-bit boundary and retained the expected 64-bit values.
+This work added no repository tests.
+
+The production loader compiled each source with its normal flags and verbose assembler output.
+The audit ran `cuobjdump --dump-sass` on the loaded binary. Each binary had 66 assembler entries and 66 disassembled entries.
+Every entry used zero stack bytes, spill-store bytes and spill-load bytes. Both dumps contained zero `LDL` and zero `STL` instructions. Compilation emitted zero warnings.
+
+| Binary and representation | Loaded .so SHA-256 | Raw SASS SHA-256 before gzip | Raw ptxas log SHA-256 |
+|---|---|---|---|
+| Wave 6 | `ecb51467e77adb77ae8d29e1322a9ada10860aede7cdb6f1ad58842505671552` | `eb670d005f57dc3f14def06b9ea5cecad8a31e50e0d431d7211179966d161e38` | `831605231b3b49ddf56e1942bc6e457ec88eff54cd80ded17397a169a3ebce15` |
+| Paired groups | `80eabb6490a456a64f3e8244cfb26d4eb2a5e6e59f6cbd19d07836f02ec18975` | `369d11aecd1cb512772e9027805bb3e34abb5f32ef864c9f290f0d13828f9483` | `2c41c009f9108d72ab68d903485dc6dc49d5bbb54100c68e3d59b4709a4dd021` |
+
+### BuildBuddy CPU checks
+
+Flux job `f5yc3bkVaPH` ran the BuildBuddy client on `dl380g10` and exited 0.
+The amd64 run checked generated files, including `tests/BUILD.bazel` and `src/tessera/BUILD.bazel`. It also checked dependency lock and target parity, import cycles, boundaries, issue references and the NVFP4 CPU tests.
+All 12 selected Bazel targets passed on input commit `a3906310e07b0537cf23ae529729eaa0d5c6d493`.
+The target logs recorded 166 passed, 11 skipped and zero uncollected modules with `torch 2.11.0+cpu`.
+Nine skips said `needs a CUDA device`. Two said `the route prepares wires with CUDA packers`.
+[BuildBuddy runner](https://app.buildbuddy.io/invocation/93985371-73ab-49be-8303-3c7f152886d1) · [Bazel test results](https://app.buildbuddy.io/invocation/92c8da89-9300-4caa-919f-e55928dcb57a)
+
+### Live graph serving
+
+All four servers ran LFM2.5-8B-A1B in the same vLLM image on one NVIDIA GB10, `sparklina`, with driver `595.112.07`. Stock selected the `FLASHINFER_CUTLASS` MoE backend.
+All servers logged CUDA graph capture sizes of 1, 2, 4 and 8. The standalone harness also captured 128- and 512-row graphs.
+Each student checked the same 23 safetensors files, totaling 5,794,624,752 bytes, plus the configuration and tensor index.
+The manifest SHA-256 was `3aa07720af110d46287d2e824fe54e3d414d5590620d8aca751c472e1ac7e909`.
+The BF16 teacher and all students used the same eight 512-token WikiText chunks and tokenizer.
+At each of 256 one-row decode positions, the KL tool compared the token IDs in both the teacher and student top-20 lists. It grouped the remaining probability into one bucket.
+The resulting KL values are lower bounds. The support can differ between students.
+
+| Student | Scored positions | Mean KL lower bound vs BF16 (nats/position) | Top-1 agreement |
+|---|---:|---:|---:|
+| Wave 6 T2 | 256 | 0.079714 | 79.30% |
+| Wave 7 paired groups T2 | 256 | 0.082835 | 80.08% |
+| Stock W4A4 | 256 | 0.209933 | 73.83% |
+
+The HTTP client used separate WikiText slices for warmup and measurement. Every measured response reported zero cached prompt tokens and returned 128 tokens.
+TTFT is the mean time to the first streamed token. Throughput counts all output tokens in the batch.
+For each measured batch, the client sampled NVML device power before and after the batch and approximately every 100 ms during it. It integrated those samples from the earliest request start to the last response end. Mean watts and output tokens per joule use this device energy.
+The GB10 reference power envelope is about 140 W. Each cell contains one measured batch.
+
+| Prompt + output | Concurrent requests | Student | TTFT (ms) | Output tok/s | Mean W | Output tok/J |
+|---|---:|---|---:|---:|---:|---:|
+| 128+128 | 1 | Wave 6 T2 | 32.29 | 88.19 | 25.56 | 3.451 |
+| 128+128 | 1 | Wave 7 paired groups T2 | 33.74 | 89.44 | 25.20 | 3.549 |
+| 128+128 | 1 | Stock W4A4 | 32.91 | 90.76 | 23.58 | 3.849 |
+| 128+128 | 4 | Wave 6 T2 | 57.01 | 259.92 | 26.44 | 9.830 |
+| 128+128 | 4 | Wave 7 paired groups T2 | 62.13 | 271.46 | 26.25 | 10.342 |
+| 128+128 | 4 | Stock W4A4 | 60.44 | 277.80 | 22.94 | 12.112 |
+| 512+128 | 1 | Wave 6 T2 | 48.12 | 86.61 | 26.65 | 3.250 |
+| 512+128 | 1 | Wave 7 paired groups T2 | 47.34 | 88.84 | 25.77 | 3.447 |
+| 512+128 | 1 | Stock W4A4 | 41.16 | 89.93 | 24.21 | 3.714 |
+| 512+128 | 4 | Wave 6 T2 | 136.02 | 248.78 | 28.24 | 8.809 |
+| 512+128 | 4 | Wave 7 paired groups T2 | 132.49 | 255.92 | 27.90 | 9.174 |
+| 512+128 | 4 | Stock W4A4 | 118.25 | 259.95 | 24.27 | 10.711 |
+
+The candidate delivered more output tokens per second and per joule than Wave 6 in all four measured batches.
+Stock delivered more tokens per joule than either Tessera arm in all four.
+The candidate reduced TTFT on both 512-token loads. It increased TTFT on both 128-token loads.
+Its measured KL lower bound also increased. The separate live runs do not establish bitwise equality between their served outputs.
+
+In both Tessera arms, each of 22 routed layers recorded 8,576 active tokens and 17,152 token-terms during KL scoring, including warmup and priming.
+Across the HTTP runs, including warmup, each layer recorded 8,940 active tokens and 17,880 token-terms.
+The reduction kernel counts active rows and multiplies that count by its term argument. Zero active rows fell back to one term in these passes.
+
+Both live Tessera builds had 66 entries, zero compiler warnings, zero stack and spill bytes, and zero SASS `LDL` and `STL` instructions.
+The binary SHA-256 was the same before and after serving. The `disassembly/` directory contains the raw dumps.
+
+| Live build | Loaded binary SHA-256 | Raw SASS SHA-256 | Raw ptxas log SHA-256 |
+|---|---|---|---|
+| Wave 6 | `16699ea98653314052800e4b43a503345cbf25a59c51a995d207d2f6c9116ce8` | `6573d26758576d2c775805393dc5baec01c0841024140aec4d16288bf0466a46` | `418937c9841a9260db1f0a1845405310bf9e12d9b0038216b30b9e92ca5eaf57` |
+| Paired groups | `4efd8e759e0f4eb25a70abdf7709eb16f4bd20d0f2f07db2096d7f8f466bf5bf` | `03ac38ba44afe3f07dfc7b31088717ae1a051097a6fa1d513b8ef5e24cd414f7` | `5f7ede182c1663ee25b74f9f40e3114770f9e3a8a8d4073908d5860c9f677948` |
+
+### Measurement receipts
+
+Paths in the table start at the resume directory. Each job directory contains its logs, native Flux status and event log.
+The index records the SHA-256 of each job manifest. Each manifest covers the individual artifacts, including the HTTP timings and power samples.
+The final BuildBuddy records for the report commit are in `bazel-final/`.
+
+| Artifact | SHA-256 |
+|---|---|
+| `resume-isolate/results.json` | `fe6beb938cb0f00b289386cd4ac6e6fb38e72c8baa49adbf57cd43e71f7ecca3` |
+| `qualified-candidates/results.json` | `86cbca11a9bffa7883e5a89b0bb6339e5b533b47de2d491f408c5f944dea01d9` |
+| `confirm-private/results.json` | `5832b585a309d68336d66b134b672597b0af5a2fbb4e80abfcd6194f9d848739` |
+| `alternatives/results.json` | `c31653c64b83f2f09f8e768ecf9d01b1a12dcca031eb22442a47bb6b2695bc2c` |
+| `stock-standalone/results.json` | `8ed976acc83a9dc12561bf135b6cab146315d0b6d1b3681df2d71f23245c3d09` |
+| `live-teacher-v2/decode.json.npz` | `caaa3b96ddc8b4849abf6d148c849c03ccc6492fa6e3d601b8bb02b8e0eb2771` |
+| `live-stock/decode.json.npz` | `fa0f528810c46e782c8ad9f0ff3d818afbeb8d520970426e98d5e1d067b0d26e` |
+| `live-w6-final/decode.json.npz` | `7796784cd34b98ab9012151cde93d3ef7e16b8368939437cccc07d960c3561a8` |
+| `live-w7-final/decode.json.npz` | `3e0e9b7956ca443387c00a3c23e78e8648b6223a6c52b282ba6624d59ccd843b` |
+| `score/live-stock-kl.json` | `46b6592b575d398255134d5dbb9d32cfd7303848856fab041a38345da62a4c20` |
+| `score/live-w6-final-kl.json` | `c150545156da11422ef1ae0585838f23a09906cd723110e30d52b14dc424f3ba` |
+| `score/live-w7-final-kl.json` | `b68339a21e740e236721160909ab08dcc0190cda79d6e0051a71a5d08b1e3a2c` |
+| `protocol.sha256` | `a6d9fe52e96ea5a25b2b6445bd40f502170a52881ac90970b70523125a07d457` |
+| `job-index-before-final-bazel.tsv` | `5db2493369a793228ea08368a43446123dbd144f6dee58f18da0e2d2c10ff952` |
+
+The following runs belong to the resumed campaign. The first teacher run exceeded the HTTP cache salt limit after it wrote its KL dump.
+A helper named `concurrent.py` shadowed the Python standard library in the first Wave 6 serve and the first candidate correctness job.
+The second Wave 6 serve wrote all measurements, then its verifier read an obsolete counter filename. The CPU recheck verified its recorded counters.
+The candidate serve stopped before it repeated that verifier error. Both final serves used the corrected counter path.
+The initial confirmation job was cancelled before allocation. The replacement used private CUDA graph pools.
+
+| Run | Flux job | Host | Exit |
+|---|---|---|---:|
+| alternatives | `f5yZgtvLZGs` | sparklina | 0 |
+| bazel | `f5yc3bkVaPH` | dl380g10 | 0 |
+| confirm | `f5yXZhwup4w` | (unallocated) | 125 |
+| confirm-private | `f5yXnKFXYaT` | sparky | 0 |
+| counter-recheck | `f5yep3tdP83` | dl380g10 | 0 |
+| live-stock | `f5yeeBXUetf` | sparklina | 0 |
+| live-teacher | `f5yV4HGBqzP` | sparklina | 1 |
+| live-teacher-v2 | `f5ygbTW3wqh` | sparklina | 0 |
+| live-w6-final | `f5ymQ9PFe7Z` | sparklina | 0 |
+| live-w6-t2 | `f5yWrJMPDrf` | sparklina | 1 |
+| live-w6-t2-v2 | `f5ycdxha8Lo` | sparklina | 1 |
+| live-w7-final | `f5yucxYvazT` | sparklina | 0 |
+| live-w7-t2 | `f5yeR1Grt8f` | sparklina | 143 |
+| qualified-candidates | `f5yVwhCRJMd` | sparky | 0 |
+| resume-isolate | `f5yTR4XVEgw` | sparklina | 0 |
+| score | `f5zBhucDSud` | dl380g10 | 0 |
+| stock-standalone | `f5yXBaYoXoV` | sparklina | 0 |
+| strict-kernel | `f5yX63AmDdy` | sparky | 1 |
+| strict-kernel-v2 | `f5yXJ7X1wsu` | sparky | 0 |
+| strict-routes | `f5yXBabmWNB` | sparky | 0 |
+| strict-wave6 | `f5yYUg1bc63` | sparky | 0 |
