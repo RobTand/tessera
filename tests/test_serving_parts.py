@@ -48,6 +48,15 @@ def _change(path, mutate):
     manifest_path.write_text(json.dumps(value))
 
 
+def test_by_path_loader_names_missing_distribution(tmp_path):
+    path = tmp_path / "serving_parts.py"
+    path.write_bytes(Path(parts.__file__).read_bytes())
+    (tmp_path / "__init__.py").write_text('SUPPORTED_QUANT_METHODS = ("tessera",)')
+    spec = importlib.util.spec_from_file_location("by_path", path)
+    with pytest.raises(ImportError, match="DISTRIBUTION"):
+        spec.loader.exec_module(importlib.util.module_from_spec(spec))
+
+
 def test_serving_parts_loads_by_file_path(tmp_path, monkeypatch):
     spec = importlib.util.spec_from_file_location("pb_tessera_serving_parts", parts.__file__)
     standalone = importlib.util.module_from_spec(spec)
@@ -816,7 +825,11 @@ def test_part_activation_agrees_with_its_plan_and_method(tmp_path, tamper):
         assert not out.exists()
     else:
         parts.validate_serving_part(path, source)
-        parts.merge_serving_parts(paths, out, source)
+        _change(paths[0], lambda m: m.update(vllm_fp4_predicate={
+            "quant_method": "tessera", "attested": {"version": "0.28.0"}}))
+        manifest = parts.merge_serving_parts(paths, out, source)
+        assert manifest["vllm_fp4_predicate"]["quant_method"] == "tessera_activation_v1"
+        assert "tessera_activation_v1" in manifest["vllm_fp4_predicate"]["reason"]
         merged = json.loads((out / "config.json").read_text())["quantization_config"]
         assert merged["quant_method"] == "tessera_activation_v1"
         assert merged["config_groups"]["stack1"]["scheme"]["activation_contract"] == FP8_T2

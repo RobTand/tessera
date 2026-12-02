@@ -170,6 +170,7 @@ def test_mixed_export_reuses_every_dense_and_routed_wire(tmp_path, monkeypatch):
         else:
             assert legacy_registry[method]
         manifest = json.loads((out / "tessera_serving_manifest.json").read_text())
+        assert manifest["vllm_fp4_predicate"]["quant_method"] == method
         refusals = manifest["serving_gate"]["unserveable_overrides"]
         assert {row["target"] for row in refusals if NVFP4_T2 in row["refusal"]} == (
             {stack, dense + ".w2"} if mixed else set())

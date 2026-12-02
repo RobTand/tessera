@@ -24,7 +24,7 @@ if __package__:
         source_part_identity, source_roster_identity, tensor_names, unique_json_pairs,
         write_serving_manifest)
     from .metadata import (
-        SUPPORTED_QUANT_METHODS, activation_quant_method, module_activation_contract,
+        SUPPORTED_QUANT_METHODS, activation_quant_method, fp4_predicate_record, module_activation_contract,
         requires_input_global_scale)
 else:
     # A producer can import this file by path without installing Tessera.
@@ -41,7 +41,9 @@ else:
         for target in node.targets if isinstance(target, ast.Name)
         and target.id in {"DISTRIBUTION", "SUPPORTED_QUANT_METHODS"}
     }
-    DISTRIBUTION = _constants["DISTRIBUTION"]
+    DISTRIBUTION = _constants.get("DISTRIBUTION")
+    if not isinstance(DISTRIBUTION, str) or not DISTRIBUTION:
+        raise ImportError(f"{_init} must declare DISTRIBUTION as a nonempty string literal")
     _namespace = f"{__name__}_siblings_{hashlib.sha256(bytes(_directory.resolve())).hexdigest()}"
     _siblings = ModuleType(_namespace)
     _siblings.SUPPORTED_QUANT_METHODS = _constants["SUPPORTED_QUANT_METHODS"]
@@ -52,6 +54,7 @@ else:
     _metadata = import_module(".metadata", _namespace)
     SUPPORTED_QUANT_METHODS = _metadata.SUPPORTED_QUANT_METHODS
     activation_quant_method = _metadata.activation_quant_method
+    fp4_predicate_record = _metadata.fp4_predicate_record
     module_activation_contract = _metadata.module_activation_contract
     requires_input_global_scale = _metadata.requires_input_global_scale
 
@@ -546,6 +549,11 @@ def _validate_part_schemes(qconfig, modules, rank):
             raise ValueError(f"partition {rank}: {target} activation_contract disagrees with manifest")
 
 
+def source_input_scale_key(tensor: str) -> str:
+    """Return the donor key under the original expert ID."""
+    return tensor.removesuffix(".weight") + ".input_global_scale"
+
+
 def wire_input_scale_key(wire: str) -> str:
     stem, suffix = wire.rsplit(".", 1)
     return stem + {"wire": ".input_global_scale", "wire_bytes": ".trellis_input_global_scale"}[suffix]
@@ -677,7 +685,7 @@ def validate_explicit_plan(plan, modules: dict, config_groups: dict, *, source_t
             if source_tensors is not None:
                 expected_sources = {n for n in source_tensors if n.startswith(name + ".")}
                 consumed = {r.get("source_tensor", r["tensor"]) for r in roles}
-                source_scales = {wire_input_scale_key(r["tensor"].removesuffix(".weight") + ".wire")
+                source_scales = {source_input_scale_key(r["tensor"])
                                  for r in roles if "tensor" in r}
                 if consumed != expected_sources - source_scales:
                     raise ValueError(f"explicit plan stack {name}: source projection coverage differs")
@@ -1028,6 +1036,9 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
                                       "config_groups": groups, "ignore": sorted(ignore)}
     manifest = copy.deepcopy(loaded[0][3])
     manifest.pop("export_partition")
+    if "vllm_fp4_predicate" in manifest:
+        manifest["vllm_fp4_predicate"] = fp4_predicate_record(
+            config["quantization_config"]["quant_method"], base_format, manifest["vllm_fp4_predicate"]["attested"])
     observed = _merged_batch_widths(loaded)
     if observed is not None:
         manifest["encode_batch_observed"] = observed

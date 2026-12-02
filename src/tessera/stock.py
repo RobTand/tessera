@@ -35,7 +35,7 @@ from .decode import (_grid_and_forests, decode_codes_mixed, materialize_fp8,
                      require_untransformed)
 from .errors import GrammarError
 from .manifest import ScalePlaneKind
-from .metadata import MOE_ROUTER, fused_module
+from .metadata import MOE_ROUTER, fp4_predicate_record, fused_module
 from .wire import nvfp4_scale_bytes, nvfp4_scale_bytes_lut
 
 __all__ = [
@@ -456,34 +456,8 @@ def declared_format(config_groups) -> str:
     return formats.pop() if len(formats) == 1 else MIXED_PRECISION
 
 
-def vllm_fp4_predicate(quant_method: str, declared: str) -> dict:
-    """``ModelConfig.is_nvfp4_quantized`` for this declaration, and why.
-
-    Recorded on the artifact so a comparison against someone else's uniform
-    NVFP4 checkpoint can see whether the two arms compile the same graph,
-    instead of the answer being an unrecorded consequence of a constant.
-    """
-    compressed = quant_method == "compressed-tensors"
-    nvfp4 = "nvfp4" in declared.lower()
-    if not compressed:
-        reason = (
-            f"quant_method is {quant_method!r}, not 'compressed-tensors': the "
-            "predicate's first conjunct fails and the top-level format is not read "
-            "by it at all")
-    elif nvfp4:
-        reason = f"format {declared!r} contains 'nvfp4'"
-    else:
-        reason = f"format {declared!r} does not contain 'nvfp4'"
-    return {
-        "quant_method": quant_method,
-        "format": declared,
-        "vllm_is_nvfp4_quantized": compressed and nvfp4,
-        "reason": reason,
-        "consequence": (
-            "one of the three disjuncts of enable_act_fusion, i.e. of the "
-            "fuse_act_quant pass-config entry, on a compiled serve"),
-        "attested": VLLM_FP4_PREDICATE_ATTESTATION,
-    }
+def vllm_fp4_predicate(quant_method: str | None, declared: str) -> dict:
+    return fp4_predicate_record(quant_method, declared, VLLM_FP4_PREDICATE_ATTESTATION)
 
 
 #: vLLM's NVFP4 config group, verbatim from a production PrismaQuant export

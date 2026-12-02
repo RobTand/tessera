@@ -525,6 +525,36 @@ def decide_lane_requirements(lane: str, requires: Mapping[str, object],
     return refusals
 
 
+def fp4_predicate_record(quant_method: str | None, declared: str, attested: Mapping) -> dict:
+    """``ModelConfig.is_nvfp4_quantized`` for this declaration, and why.
+
+    Recorded on the artifact so a comparison against someone else's uniform
+    NVFP4 checkpoint can see whether the two arms compile the same graph,
+    instead of the answer being an unrecorded consequence of a constant.
+    """
+    compressed = quant_method == "compressed-tensors"
+    nvfp4 = compressed and "nvfp4" in declared.lower()
+    if not compressed:
+        reason = (
+            f"quant_method is {quant_method!r}, not 'compressed-tensors': the "
+            "predicate's first conjunct fails and the top-level format is not read "
+            "by it at all")
+    elif nvfp4:
+        reason = f"format {declared!r} contains 'nvfp4'"
+    else:
+        reason = f"format {declared!r} does not contain 'nvfp4'"
+    return {
+        "quant_method": quant_method,
+        "format": declared,
+        "vllm_is_nvfp4_quantized": nvfp4,
+        "reason": reason,
+        "consequence": (
+            "one of the three disjuncts of enable_act_fusion, i.e. of the "
+            "fuse_act_quant pass-config entry, on a compiled serve"),
+        "attested": attested,
+    }
+
+
 NVFP4_ACTIVATION_CONTRACT = "e2m1_group16_ue4m3_static"
 
 FP8_ACTIVATION_CONTRACT = "fp8_per_token_dynamic"

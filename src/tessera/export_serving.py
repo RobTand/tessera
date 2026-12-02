@@ -200,8 +200,8 @@ from tessera.serving_parts import (  # noqa: E402
     mtp_draft_embed_head_duplicate_bytes, parse_partition, make_artifact_readable,
     partition_owner, per_rank_fit_items, require_json, routed_fused_unit_bytes,
     routed_window_part_resident_bytes, routed_window_unit_resident_bytes, sha256_file,
-    static_input_scale_bytes, summarize_modules, validate_explicit_plan, vocab_parallel_rows, wire_input_scale_key,
-    write_serving_manifest)
+    source_input_scale_key, static_input_scale_bytes, summarize_modules, validate_explicit_plan,
+    vocab_parallel_rows, wire_input_scale_key, write_serving_manifest)
 from tessera.serving_plan import (  # noqa: E402
     SERVING_PLAN_SCHEMA, family_for, module_scheme_key, validate_serving_plan)
 
@@ -690,7 +690,7 @@ def validate_nvfp4_routed_input_scales(
             continue
         for unit in expert_work_units(stack, record):
             wire = unit["wire"]
-            donor_key = unit["tensor"].removesuffix(".weight") + ".input_global_scale"
+            donor_key = source_input_scale_key(unit["tensor"])
             if donor_key not in input_scales:
                 raise SystemExit(
                     f"--input-scales {input_scales_source or '(unset)'} lacks {donor_key} "
@@ -3238,7 +3238,7 @@ def main():
 
     # The export owns these sidecars even when a source shard carries an older value.
     source_scales = {wire_input_scale_key(module + ".wire_bytes") for module in modules}
-    source_scales.update(wire_input_scale_key(unit["wire"]) for spec in stack_plan.values()
+    source_scales.update(source_input_scale_key(unit["tensor"]) for spec in stack_plan.values()
                          for unit in spec["units"])
     sharded_source = len(shards) > 1
     shards = {shard: kept for shard, names in shards.items()
@@ -3901,7 +3901,9 @@ def main():
             config.pop("quantization_config", None)
         else:
             config["quantization_config"] = source_quantization_config
-    tessera_fp4_predicate = vllm_fp4_predicate("tessera", MIXED_PRECISION)
+    written_quantization = config.get("quantization_config") or {}
+    tessera_fp4_predicate = vllm_fp4_predicate(
+        written_quantization.get("quant_method"), written_quantization.get("format", ""))
     config_name = "tessera_part_config.json" if args.partition else "config.json"
     (args.out / config_name).write_text(json.dumps(config, indent=2))
     if sharded_source or args.partition:
