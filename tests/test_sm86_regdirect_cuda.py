@@ -104,7 +104,7 @@ def test_integer_products_against_fp64(m, experts, mode, mul, a_mode):
         dots = decoded[e].view(torch.float8_e4m3fn).double() @ x[arow].double()
         values = dots.float() * (1 if scale is None else scale[arow])
         if a_mode == "two-term" and (
-            index is None or (len(order) <= 8 * experts and int((ids == e).sum()) <= 4)
+            len(order) <= 8 * experts and int((ids == e).sum()) <= 4
         ):
             low_dots = decoded[e].view(torch.float8_e4m3fn).double() @ low[arow].double()
             values += low_dots.float() * scale_lo[arow]

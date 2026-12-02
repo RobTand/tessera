@@ -256,10 +256,10 @@ def forward(weight, x, *, a_mode, a_scale=None, routing=None, route_weight=None,
         raise ValueError("limit must be positive")
     if device.type != "cuda":
         raise ValueError("sm86_regdirect needs NVIDIA sm_80+")
-    rt = 1 if routing is None and x_lo is not None else _route_tiles(n, e)
+    rt = _route_tiles(n, e)
     if rt > 1:
         x_lo = a_scale_lo = None
-    width = 4 if x_lo is not None else 8 * rt
+    width = 8 * rt
     count = len(items) if items is not None else (n + width - 1) // width
     sms = torch.cuda.get_device_properties(device).multi_processor_count
     capacity = _capacity(device, weight.mode, rt, fp16, routing is not None)
