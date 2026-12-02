@@ -45,6 +45,7 @@ import os
 import torch
 
 from .errors import GrammarError
+from .routed_class_dispatch import _Routing
 from .routed_fused import (
     MODULE_NAME_VALUE,
     RATE_MAX,
@@ -53,7 +54,6 @@ from .routed_fused import (
     TABLE_ENTRIES,
     WINDOW_BITS,
     BM,
-    _Routing,
     _cflags,
     _routing_tables,
     _run_stack_reason,

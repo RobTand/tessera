@@ -441,13 +441,15 @@ ts_py_library(
         ":manifest",
         ":metadata",
         ":moe_execution",
-        ":native_window_moe_cycle",
         ":producer_authority",
+        ":routed_fused",
         ":serving/__init__",
-        ":serving/contract_cycle",
+        ":serving/contract",
         ":serving/dense_ownership",
         ":serving/head_geometry",
+        ":serving/scheme",
         ":serving_parts",
+        ":serving_plan",
         ":slicing",
         ":source_digest_cache",
         ":source_profiles",
@@ -721,8 +723,8 @@ ts_py_library(
         ":metadata",
         ":serving/__init__",
         ":serving/backend",
-        ":serving/contract_cycle",
         ":serving/ext",
+        ":serving/scheme",
         ":window_geometry",
     ],
 )
@@ -847,6 +849,17 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "moe_activation",
+    srcs = [
+        "moe_activation.py",
+    ],
+    deps = [
+        ":__init__",
+        ":errors",
+    ],
+)
+
+ts_py_library(
     name = "moe_execution",
     srcs = [
         "moe_execution.py",
@@ -854,7 +867,8 @@ ts_py_library(
     deps = [
         ":__init__",
         ":serving/__init__",
-        ":serving/contract_cycle",
+        ":serving/contract",
+        ":serving/scheme",
     ],
 )
 
@@ -867,7 +881,7 @@ ts_py_library(
         ":__init__",
         ":errors",
         ":serving/__init__",
-        ":serving/contract_cycle",
+        ":serving/scheme",
     ],
 )
 
@@ -895,37 +909,22 @@ ts_py_library(
 )
 
 ts_py_library(
-    name = "native_window_moe_cycle",
+    name = "native_window_moe",
     srcs = [
         "native_window_moe.py",
-        "routed_fused.py",
-        "serving/native_window.py",
-    ],
-    data = [
-        "serving/csrc/routed_fused_window.cu",
     ],
     deps = [
         ":__init__",
-        ":compact_prep",
         ":errors",
         ":expert_classes",
-        ":grammar",
-        ":jit_build_lock",
         ":kernel_window_gemv",
-        ":load_built",
-        ":routed_class_dispatch",
+        ":moe_activation",
+        ":routed_fused",
         ":serving/__init__",
-        ":serving/backend",
-        ":serving/contract_cycle",
-        ":serving/e4m3_prefill",
-        ":serving/ext",
-        ":serving/native_ops",
         ":serving/residency",
+        ":serving/scheme",
         ":serving/telemetry",
-        ":unit_artifact",
-        ":window_gemm",
         ":window_gemm_grouped",
-        ":window_geometry",
     ],
 )
 
@@ -954,7 +953,7 @@ ts_py_library(
         ":checkpoint_identity",
         ":hessian_capture",
         ":serving/__init__",
-        ":serving/contract_cycle",
+        ":serving/contract",
     ],
 )
 
@@ -1056,9 +1055,10 @@ ts_py_library(
     deps = [
         ":__init__",
         ":errors",
-        ":native_window_moe_cycle",
+        ":native_window_moe",
         ":rdna_fragment_wire",
         ":rdna_quant",
+        ":routed_class_dispatch",
     ],
 )
 
@@ -1076,9 +1076,9 @@ ts_py_library(
     deps = [
         ":__init__",
         ":errors",
-        ":native_window_moe_cycle",
         ":rdna_fragment_wire_a4",
         ":rdna_quant",
+        ":routed_class_dispatch",
     ],
 )
 
@@ -1097,9 +1097,10 @@ ts_py_library(
         ":__init__",
         ":errors",
         ":kernel_window_gemv",
-        ":native_window_moe_cycle",
+        ":native_window_moe",
         ":rdna_fragment_wire",
         ":rdna_quant",
+        ":routed_class_dispatch",
         ":serving/__init__",
         ":serving/residency",
     ],
@@ -1121,7 +1122,7 @@ ts_py_library(
         ":errors",
         ":jit_build_lock",
         ":load_built",
-        ":native_window_moe_cycle",
+        ":native_window_moe",
         ":rdna_quant",
         ":serving/__init__",
         ":serving/backend",
@@ -1137,9 +1138,9 @@ ts_py_library(
     deps = [
         ":__init__",
         ":errors",
-        ":native_window_moe_cycle",
         ":regdirect_routed",
         ":routed_class_dispatch",
+        ":routed_fused",
     ],
 )
 
@@ -1158,7 +1159,7 @@ ts_py_library(
         ":jit_build_lock",
         ":kernel_window_gemv",
         ":load_built",
-        ":native_window_moe_cycle",
+        ":routed_fused",
         ":serving/__init__",
         ":serving/backend",
         ":two_term_fp8",
@@ -1184,6 +1185,39 @@ ts_py_library(
     srcs = [
         "routed_class_dispatch.py",
     ],
+    deps = [
+        ":__init__",
+        ":errors",
+    ],
+)
+
+ts_py_library(
+    name = "routed_fused",
+    srcs = [
+        "routed_fused.py",
+    ],
+    data = [
+        "serving/csrc/routed_fused_window.cu",
+    ],
+    deps = [
+        ":__init__",
+        ":errors",
+        ":expert_classes",
+        ":grammar",
+        ":jit_build_lock",
+        ":kernel_window_gemv",
+        ":load_built",
+        ":moe_activation",
+        ":routed_class_dispatch",
+        ":routed_window_op",
+        ":serving/__init__",
+        ":serving/backend",
+        ":serving/ext",
+        ":serving/native_ops",
+        ":serving/residency",
+        ":serving/scheme",
+        ":window_geometry",
+    ],
 )
 
 ts_py_library(
@@ -1196,11 +1230,24 @@ ts_py_library(
         ":errors",
         ":kernel_a4",
         ":kernel_window_gemv",
-        ":native_window_moe_cycle",
+        ":native_window_moe",
+        ":routed_class_dispatch",
+        ":routed_fused",
         ":serving/__init__",
-        ":serving/contract_cycle",
         ":serving/residency",
+        ":serving/scheme",
         ":serving/telemetry",
+    ],
+)
+
+ts_py_library(
+    name = "routed_window_op",
+    srcs = [
+        "routed_window_op.py",
+    ],
+    deps = [
+        ":__init__",
+        ":routed_class_dispatch",
     ],
 )
 
@@ -1372,7 +1419,7 @@ ts_py_library(
     deps = [
         ":__init__",
         ":serving/__init__",
-        ":serving/contract_cycle",
+        ":serving/contract",
         ":serving/ext",
     ],
 )
@@ -1387,13 +1434,14 @@ ts_py_library(
         ":bf16_route",
         ":decode",
         ":kernel_window_gemv",
-        ":native_window_moe_cycle",
         ":serving/__init__",
         ":serving/census",
         ":serving/compile_identity",
-        ":serving/contract_cycle",
         ":serving/ext",
+        ":serving/native_window",
         ":serving/residency",
+        ":serving/scheme",
+        ":serving/sharding",
         ":serving/telemetry",
         ":serving/window",
     ],
@@ -1418,7 +1466,8 @@ ts_py_library(
     deps = [
         ":__init__",
         ":serving/__init__",
-        ":serving/contract_cycle",
+        ":serving/contract",
+        ":serving/scheme",
     ],
 )
 
@@ -1430,7 +1479,8 @@ ts_py_library(
     deps = [
         ":__init__",
         ":serving/__init__",
-        ":serving/contract_cycle",
+        ":serving/contract",
+        ":serving/scheme",
     ],
 )
 
@@ -1452,33 +1502,26 @@ ts_py_library(
     deps = [
         ":__init__",
         ":serving/__init__",
-        ":serving/bf16_route",
         ":serving/compile_identity",
-        ":serving/contract_cycle",
-        ":serving/fp8_route",
         ":serving/glm53_empty_rope",
         ":serving/glm53_graphs",
-        ":serving/glm53_prefill_cycle",
+        ":serving/glm53_prefill",
         ":serving/glm53_shared_fold",
         ":serving/head_route",
         ":serving/lane",
         ":serving/moe_route",
         ":serving/mtp_draft_lifetime",
-        ":serving/nvfp4_moe_route",
-        ":serving/nvfp4_route",
         ":serving/projection_routes",
+        ":serving/scheme",
+        ":serving/sharding",
         ":serving/weights_mapper",
     ],
 )
 
 ts_py_library(
-    name = "serving/contract_cycle",
+    name = "serving/contract",
     srcs = [
         "serving/contract.py",
-        "serving/runtime_image.py",
-        "serving/scheme.py",
-        "serving/sharding.py",
-        "serving_plan.py",
     ],
     data = [
         "//experiments:results/glm53_img_n_v70_tp2_census.json",
@@ -1499,23 +1542,15 @@ ts_py_library(
     deps = [
         ":__init__",
         ":alphabet",
-        ":dev_mode",
         ":errors",
-        ":expert_classes",
-        ":export",
-        ":fused",
         ":grammar",
         ":image_metadata",
-        ":manifest",
         ":metadata",
         ":serving/__init__",
         ":serving/activation_attestation",
+        ":serving/dispatch_spec",
         ":serving/ext",
-        ":slicing",
         ":structure",
-        ":trellis",
-        ":unit_artifact",
-        ":unit_codec",
     ],
 )
 
@@ -1527,6 +1562,18 @@ ts_py_library(
     deps = [
         ":__init__",
         ":metadata",
+    ],
+)
+
+ts_py_library(
+    name = "serving/dispatch_spec",
+    srcs = [
+        "serving/dispatch_spec.py",
+    ],
+    deps = [
+        ":__init__",
+        ":metadata",
+        ":structure",
     ],
 )
 
@@ -1588,8 +1635,8 @@ ts_py_library(
         ":kernel_window_gemv",
         ":serving/__init__",
         ":serving/census",
-        ":serving/contract_cycle",
         ":serving/ext",
+        ":serving/scheme",
         ":serving/telemetry",
     ],
 )
@@ -1603,13 +1650,14 @@ ts_py_library(
         ":__init__",
         ":alphabet",
         ":decode",
-        ":native_window_moe_cycle",
         ":serving/__init__",
         ":serving/compile_identity",
-        ":serving/contract_cycle",
         ":serving/e4m3_prefill",
         ":serving/native_ops",
+        ":serving/native_window",
         ":serving/residency",
+        ":serving/scheme",
+        ":serving/sharding",
         ":serving/telemetry",
         ":serving/window",
     ],
@@ -1636,8 +1684,20 @@ ts_py_library(
     deps = [
         ":__init__",
         ":serving/__init__",
-        ":serving/glm53_prefill_cycle",
+        ":serving/glm53_interface",
         ":serving/graph_equivalence",
+        ":serving/stock_interface",
+    ],
+)
+
+ts_py_library(
+    name = "serving/glm53_interface",
+    srcs = [
+        "serving/glm53_interface.py",
+    ],
+    deps = [
+        ":__init__",
+        ":serving/__init__",
         ":serving/stock_interface",
     ],
 )
@@ -1657,24 +1717,17 @@ ts_py_library(
 )
 
 ts_py_library(
-    name = "serving/glm53_prefill_cycle",
+    name = "serving/glm53_prefill",
     srcs = [
         "serving/glm53_prefill.py",
-        "serving/mhc_fusion.py",
-    ],
-    data = [
-        "serving/csrc/mhc_fused.cu",
     ],
     deps = [
         ":__init__",
-        ":dev_mode",
-        ":load_built",
         ":serving/__init__",
-        ":serving/backend",
-        ":serving/contract_cycle",
-        ":serving/ext",
         ":serving/flags",
+        ":serving/glm53_interface",
         ":serving/method_rebuild",
+        ":serving/mhc_fusion",
         ":serving/stock_interface",
     ],
 )
@@ -1707,7 +1760,7 @@ ts_py_library(
     deps = [
         ":__init__",
         ":serving/__init__",
-        ":serving/contract_cycle",
+        ":serving/scheme",
     ],
 )
 
@@ -1732,10 +1785,12 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
+        ":metadata",
         ":serving/__init__",
         ":serving/backend",
         ":serving/bf16_route",
-        ":serving/contract_cycle",
+        ":serving/contract",
+        ":serving/dispatch_spec",
         ":serving/flags",
         ":serving/fp8_route",
         ":serving/moe_route",
@@ -1749,6 +1804,28 @@ ts_py_library(
     name = "serving/method_rebuild",
     srcs = [
         "serving/method_rebuild.py",
+    ],
+)
+
+ts_py_library(
+    name = "serving/mhc_fusion",
+    srcs = [
+        "serving/mhc_fusion.py",
+    ],
+    data = [
+        "serving/csrc/mhc_fused.cu",
+    ],
+    deps = [
+        ":__init__",
+        ":dev_mode",
+        ":load_built",
+        ":serving/__init__",
+        ":serving/backend",
+        ":serving/contract",
+        ":serving/ext",
+        ":serving/flags",
+        ":serving/glm53_interface",
+        ":serving/stock_interface",
     ],
 )
 
@@ -1773,7 +1850,7 @@ ts_py_library(
     deps = [
         ":__init__",
         ":serving/__init__",
-        ":serving/contract_cycle",
+        ":serving/contract",
         ":serving/flags",
         ":serving/mla_prefill",
         ":serving/telemetry",
@@ -1796,16 +1873,20 @@ ts_py_library(
         ":kernel_window_gemv",
         ":moe_execution",
         ":moe_layout",
-        ":native_window_moe_cycle",
+        ":native_window_moe",
+        ":routed_fused",
         ":serving/__init__",
         ":serving/backend",
         ":serving/bf16_route",
         ":serving/census",
-        ":serving/contract_cycle",
+        ":serving/contract",
         ":serving/flags",
         ":serving/fp8_route",
         ":serving/glm53_shared_fold",
+        ":serving/native_window",
         ":serving/residency",
+        ":serving/scheme",
+        ":serving/sharding",
         ":serving/telemetry",
         ":window_gemm_grouped",
         ":window_geometry",
@@ -1863,6 +1944,28 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "serving/native_window",
+    srcs = [
+        "serving/native_window.py",
+    ],
+    deps = [
+        ":__init__",
+        ":compact_prep",
+        ":errors",
+        ":kernel_window_gemv",
+        ":routed_fused",
+        ":routed_window_op",
+        ":serving/__init__",
+        ":serving/e4m3_prefill",
+        ":serving/scheme",
+        ":serving/sharding",
+        ":serving/telemetry",
+        ":unit_artifact",
+        ":window_gemm",
+    ],
+)
+
+ts_py_library(
     name = "serving/nvfp4_moe_route",
     srcs = [
         "serving/nvfp4_moe_route.py",
@@ -1872,14 +1975,15 @@ ts_py_library(
         ":compact_prep",
         ":errors",
         ":moe_layout",
-        ":native_window_moe_cycle",
+        ":native_window_moe",
         ":routed_fused_e2m1",
         ":serving/__init__",
         ":serving/backend",
         ":serving/census",
-        ":serving/contract_cycle",
+        ":serving/contract",
         ":serving/moe_route",
         ":serving/residency",
+        ":serving/scheme",
         ":serving/telemetry",
         ":window_gemm_grouped",
     ],
@@ -1897,9 +2001,10 @@ ts_py_library(
         ":routed_fused_e2m1",
         ":serving/__init__",
         ":serving/census",
-        ":serving/contract_cycle",
         ":serving/native_ops",
         ":serving/residency",
+        ":serving/scheme",
+        ":serving/sharding",
         ":serving/telemetry",
     ],
 )
@@ -1912,7 +2017,7 @@ ts_py_library(
     deps = [
         ":__init__",
         ":serving/__init__",
-        ":serving/contract_cycle",
+        ":serving/contract",
         ":serving/timing_panel",
     ],
 )
@@ -1940,6 +2045,55 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "serving/runtime_image",
+    srcs = [
+        "serving/runtime_image.py",
+    ],
+    deps = [
+        ":__init__",
+        ":dev_mode",
+        ":image_metadata",
+        ":serving/__init__",
+        ":serving/contract",
+    ],
+)
+
+ts_py_library(
+    name = "serving/scheme",
+    srcs = [
+        "serving/scheme.py",
+    ],
+    deps = [
+        ":__init__",
+        ":expert_classes",
+        ":fused",
+        ":grammar",
+        ":metadata",
+        ":serving/__init__",
+        ":serving/contract",
+        ":serving/dispatch_spec",
+        ":unit_artifact",
+        ":unit_codec",
+    ],
+)
+
+ts_py_library(
+    name = "serving/sharding",
+    srcs = [
+        "serving/sharding.py",
+    ],
+    deps = [
+        ":__init__",
+        ":manifest",
+        ":serving/__init__",
+        ":serving/dispatch_spec",
+        ":slicing",
+        ":trellis",
+        ":unit_artifact",
+    ],
+)
+
+ts_py_library(
     name = "serving/source_identity",
     srcs = [
         "serving/source_identity.py",
@@ -1958,7 +2112,7 @@ ts_py_library(
     deps = [
         ":__init__",
         ":serving/__init__",
-        ":serving/glm53_prefill_cycle",
+        ":serving/glm53_prefill",
         ":serving/stock_interface",
     ],
 )
@@ -1979,8 +2133,8 @@ ts_py_library(
         ":__init__",
         ":serving/__init__",
         ":serving/backend",
-        ":serving/contract_cycle",
         ":serving/flags",
+        ":serving/scheme",
         ":serving/source_identity",
     ],
 )
@@ -1999,7 +2153,8 @@ ts_py_library(
         ":serving/__init__",
         ":serving/census",
         ":serving/census_plan",
-        ":serving/contract_cycle",
+        ":serving/contract",
+        ":serving/scheme",
     ],
 )
 
@@ -2045,8 +2200,24 @@ ts_py_library(
         ":expert_classes",
         ":moe_execution",
         ":serving/__init__",
-        ":serving/contract_cycle",
+        ":serving/scheme",
+        ":serving_plan",
         ":shared_candidate",
+    ],
+)
+
+ts_py_library(
+    name = "serving_plan",
+    srcs = [
+        "serving_plan.py",
+    ],
+    deps = [
+        ":__init__",
+        ":alphabet",
+        ":errors",
+        ":export",
+        ":metadata",
+        ":structure",
     ],
 )
 
@@ -2129,7 +2300,7 @@ ts_py_library(
         ":manifest",
         ":metadata",
         ":serving/__init__",
-        ":serving/contract_cycle",
+        ":serving/runtime_image",
         ":wire",
     ],
 )
@@ -2149,7 +2320,7 @@ ts_py_library(
     deps = [
         ":__init__",
         ":serving/__init__",
-        ":serving/contract_cycle",
+        ":serving/scheme",
         ":structure",
     ],
 )

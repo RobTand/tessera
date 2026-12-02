@@ -40,8 +40,8 @@ writing a plan, without importing an entry point -- and ``family_for``, the
 grid-to-family statement that rule and the exporter share.
 """
 
-from tessera.serving.scheme import (
-    STRUCTURE_DENSE, TESSERA_BF16, TESSERA_FP8, TESSERA_NVFP4)
+from tessera.metadata import TESSERA_BF16, TESSERA_FP8, TESSERA_NVFP4
+from tessera.structure import ROUTED_UNIT_ASSIGNMENT as ROUTED_UNIT_ASSIGNMENT, STRUCTURE_DENSE
 
 #: The schema identity a plan object declares, or is validated against.
 SERVING_PLAN_SCHEMA = "tessera.serving_plan.v1"
@@ -61,13 +61,6 @@ _PASSTHROUGH = ("PASSTHROUGH", "BF16")
 _OWNED_FIELDS = ("grid", "q256", "source_layout", "unit_q256")
 _SOURCE_LAYOUTS = ("unpacked_per_expert", "out_first_chunked", "in_first_interleaved")
 
-ROUTED_UNIT_ASSIGNMENT = {
-    "schema": "tessera.routed-unit-assignment.v1",
-    "plannable_unit": "expert_projection",
-    "plan_field": "unit_q256",
-    "q256_spelling": "int_or_per_role_or_expert_role_matrix",
-    "production_admission": "requires_lane_qualification",
-}
 
 def validate_serving_plan(entries) -> None:
     """Refuse a plan outside ``tessera.serving_plan.v1``, naming the entry.

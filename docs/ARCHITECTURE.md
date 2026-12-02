@@ -1337,7 +1337,8 @@ No host route-count read occurs. Fixed full-SM grids use two load-time streams, 
 `dispatch_class_projection` holds that lock across host submission from the `ready` record through the `finished` caller waits ([issue 1812](https://github.com/RobTand/tessera/issues/1812)).
 It adds no device sync and allocates no streams or events, preventing concurrent host threads from overwriting shared `ready` or `finished` events.
 Gate/up joins precede activation quantization. Down joins precede the fixed-order token reduction.
-The mixed opaque operation is `tessera::routed_window_classes`; its resource registry retains no weights.
+`routed_window_op` registers `tessera::routed_window_classes`. Its dispatch resources
+and routing tables live in `routed_class_dispatch`. The registry retains no weights.
 
 For one class, the loader binds the complete stack to the direct old native launch.
 Each direct launch copies its zero seed on the caller stream. Graph capture records this copy before the kernel.
@@ -1350,7 +1351,7 @@ It restores the launch before profiling, independent reference execution, or any
 The CPU regression calls the production owner with controlled native primitives, not the retired dispatch seam.
 That CPU proof does not qualify CUDA arithmetic, serving or a paired build.
 
-`routed_class_dispatch.py` owns only the stream DAG and live work intervals.
+`routed_class_dispatch.py` schedules the live work intervals on the dispatch streams.
 A load-time kernel binding supplies superblock rows, work units per
 superblock, activation operands and the native launch. The factor includes
 output tiles and K parts; the dispatcher never derives it from a kernel tile
@@ -3992,7 +3993,7 @@ is 4.26x at the median |d logprob| and 1.11x at the p99). The grade stays
 now `_validate_tensor_parallel`: a unit above 1 without a receipt at its world
 whose traces executed it is refused by name. The #330 silence ends with the
 world of one: `tensor_parallel.kv_head_replication` publishes the loader's
-rule, checked against `sharding.KV_REPLICAS_ATTRIBUTE` (§3.8).
+rule, checked against `dispatch_spec.KV_REPLICAS_ATTRIBUTE` (§3.8).
 
 Re-stamped 2026-09-14 for the fused coset TCQ trellis (tessera#486).
 `encode.viterbi_columns`'s `auto` now takes `tcq_fused.viterbi_columns_fused`
@@ -7323,7 +7324,7 @@ it describes still runs. Until v29 the block named no replication rule at
 all. The rule the loader enforces is vLLM's own: `QKVParallelLinear` sets
 `num_kv_head_replicas = tp_size // total_num_kv_heads` and its
 `weight_loader` reads `shard_rank = tp_rank // num_kv_head_replicas`, and
-Tessera READS that off the layer (`sharding.KV_REPLICAS_ATTRIBUTE`,
+Tessera READS that off the layer (`dispatch_spec.KV_REPLICAS_ATTRIBUTE`,
 `layer_replicas`) rather than letting the artifact declare it -- the same
 TP-agnostic stance as the rest of this section, and the reason the wire never
 learns the topology. Publishing the rule in the contract would turn it into a
@@ -7336,7 +7337,7 @@ direction nobody checks for. So the contract stayed silent, and the silence
 was gated rather than commented: `tests/test_serving_contract.py`
 (`_unpublished_replication_above_one`) fails whenever `max_world_size` is
 above 1 while the `tensor_parallel` block nowhere names
-`sharding.KV_REPLICAS_ATTRIBUTE`, deriving the attested world from the
+`dispatch_spec.KV_REPLICAS_ATTRIBUTE`, deriving the attested world from the
 packaged contract and the name from the loader's own constant rather than
 typing either, and naming the two exits -- publish the rule, or put the
 attestation back. v29 took the first exit. `tensor_parallel.kv_head_replication`
@@ -8661,7 +8662,9 @@ fused-MoE kernel left the table because this build cannot make it. Resolving the
 stack the dense route's pair set and refuses a serve that did exactly what the
 route intends, so it comes from the route that owns the dispatch
 (`moe_route.census_expected`, the same ownership rule as
-`fp8_gemv.census_expected`). Both derive from `scheme.ROUTE_LAUNCHES`, whose
+`fp8_gemv.census_expected`). Both derive from `scheme.ROUTE_LAUNCHES`. The scheme reader and the contract
+validator share the dispatch and tensor-parallel declarations in `serving.dispatch_spec`.
+The producer plan and validator read the routed unit assignment from `structure`. The table’s
 `structures` axis keeps dense and routed launches distinct. Existing launch
 lookups default to dense; routed FP8 admits only its resident compact-adapter
 launch, in both regimes. The contract's launch derivation passes each cell's
@@ -9253,7 +9256,7 @@ HIP code path, says nothing about gfx1151 numerics, and makes no performance
 claim. No routed-MoE cell: the BF16 MoE builder path was not exercised on HIP.
 
 **A second image, and why it is spelled without a port.**
-`runtime_image._DIGEST_REFERENCE` accepts `repository@sha256:<64 hex>`, and a
+`image_metadata._DIGEST_REFERENCE`, also available through `runtime_image`, accepts `repository@sha256:<64 hex>`, and a
 repository component may not carry a colon, so a private registry reached as
 `host:5000/...` is unpinnable by this grammar. Docker's own `RepoDigests` for
 the pulled image carries the port-less spelling beside the ported one, so the
@@ -10311,7 +10314,7 @@ requiring a process restart.
 | `TESSERA_GLM53_ONORM_CUDA` | `0` | `1` adds `+fused_rms_norm_gated` to `custom_ops` when the serve's own `custom_ops` names that op neither way, so the KDA output norm runs vLLM's `forward_cuda`. Nothing is rebound. Under compilation mode NONE (§5.1.2) `custom_ops` is already `all`, so it changes nothing there; in any other mode it changes a stock default, which is why it is opt-in. |
 | `TESSERA_GLM53_SP_MHC` | `off` | `force` or `auto` rebinds `Glm5NextDecoderLayer.forward` so that each TP 2 rank keeps the mHC state for half the batch's tokens. Every mHC call on an SP pass runs at the full batch's pre-norm split-k (`SplitForcer`), which is what makes it bitwise. `auto` measures `T*` per serve, and that measurement is known to be wrong at small token counts. |
 | `TESSERA_GLM53_SP_MHC_SPEC` | unset | `1` allows SP with speculative decoding. Without it, a speculative serve declines SP. |
-| `TESSERA_GLM53_MHC_FUSED` | unset | `1` installs `mhc_fusion` (contract `stock_kernel_overrides`, kind `model_method`): `Glm5NextDecoderLayer.hc_fused_post_pre` runs one fused post/GEMM/pre kernel per mHC site that stock runs at split 1, the split read at call time, so it composes with `TESSERA_GLM53_SP_MHC`. It must be bitwise to stock, and it stays default-off until the GPU gate and a served A/B land (#783). Unlike the rows above, an install whose contract entry has drifted raises instead of declining. |
+| `TESSERA_GLM53_MHC_FUSED` | unset | `glm53_interface` supplies the model check and source pins shared with prefill. `1` installs `mhc_fusion` (contract `stock_kernel_overrides`, kind `model_method`): `Glm5NextDecoderLayer.hc_fused_post_pre` runs one fused post/GEMM/pre kernel per mHC site that stock runs at split 1, the split read at call time, so it composes with `TESSERA_GLM53_SP_MHC`. It must be bitwise to stock, and it stays default-off until the GPU gate and a served A/B land (#783). Unlike the rows above, an install whose contract entry has drifted raises instead of declining. |
 | `TESSERA_GLM53_KDA_CONV_SPLIT` | `off` | `on` rebinds `Glm5NextLinearAttention._forward` to run the KDA prefill's short conv once per q/k/v slice, so FlashKDA's three `.contiguous()` copies become no-ops. The rebind compiles the stock method's own source with one block replaced, and only when that block occurs exactly once. `glm53_prefill.py` reads and digest-checks the file; `src/tessera/serving/method_rebuild.py` compiles the text and reads no file. The #808 selector follows that helper call, so the generic source parameter remains unknown. The frozen `202d1f07` receipt established a static predecessor path through layout's lazy slicing import; the guarded-re-export analyzer now distinguishes direct layout names from slicing demands. Runtime callable reachability and source origin remain unproved. |
 
 ONORM, SP mHC and KDA conv split use the shared `serving.flags` latch on

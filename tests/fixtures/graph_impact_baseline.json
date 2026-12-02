@@ -1,9 +1,9 @@
 {
   "schema": "graph-impact.v1",
   "figures": {
-    "u_pct": 12.71074400213473,
-    "loc_u_pct": 21.474532945095156,
-    "scc_max": 5
+    "u_pct": 12.515866292118131,
+    "loc_u_pct": 20.170270684672996,
+    "scc_max": 2
   },
   "tolerances": {
     "u_pct": 1.0,

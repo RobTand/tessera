@@ -7,9 +7,14 @@ packing planes inside that payload; this module does not interpret them.
 """
 from __future__ import annotations
 
+import dataclasses
+import threading
 from typing import Protocol
+import weakref
 
 import torch
+
+from .errors import GrammarError
 
 
 class RoutedClassKernel(Protocol):
@@ -31,6 +36,15 @@ class RoutedClassKernel(Protocol):
         Packing planes and persistent K-part scratch belong to the binding.
         Scratch indexes absolute work units, never class-local work numbers.
         """
+        ...
+
+
+class RoutedWindowKernel(RoutedClassKernel, Protocol):
+    """A WINDOW binding also owns the native token reduction."""
+
+    def token_sum(self, routed: torch.Tensor, shared: torch.Tensor | None,
+                  out: torch.Tensor, top_k: int) -> None:
+        """Sum the expert routes for each token into out, including shared when supplied."""
         ...
 
 
@@ -87,3 +101,97 @@ def dispatch_class_projection(mode, x, a_scale, routing, *, parameters, starts,
         if tensor is not None:
             for stream in streams:
                 tensor.record_stream(stream)
+
+
+@dataclasses.dataclass(frozen=True)
+class _Routing:
+    offsets: torch.Tensor      # [E + 1] int32
+    flat_sorted: torch.Tensor  # [P] int32
+    rw_sorted: torch.Tensor    # [P] fp32
+    prefixes: dict[int, torch.Tensor]  # Each declared width: [E + 1] int32
+    tokens: int
+    top_k: int
+
+    @property
+    def routes(self) -> int:
+        return self.tokens * self.top_k
+
+    def superblocks(self, bm: int) -> torch.Tensor:
+        """Return the absolute prefix for a bound-kernel superblock width."""
+        try:
+            return self.prefixes[bm]
+        except KeyError:
+            raise GrammarError(f"no {bm}-route superblock offsets for this step") from None
+
+
+def _item_off(counts: torch.Tensor, bm: int) -> torch.Tensor:
+    """The prefix sum of ``ceil(counts_e / bm)``: [E + 1] int32."""
+    item_off = torch.zeros(counts.numel() + 1, dtype=torch.int32, device=counts.device)
+    item_off[1:] = torch.cumsum((counts + (bm - 1)) // bm, 0, dtype=torch.int32)
+    return item_off
+
+
+def _routing_tables(expert_ids: torch.Tensor, routing_weights: torch.Tensor, experts: int,
+                    device: torch.device, widths: tuple[int, ...]) -> _Routing:
+    """Sort the routes once and derive every declared width from the same counts."""
+    if expert_ids.dim() != 2 or routing_weights.shape != expert_ids.shape:
+        raise GrammarError("expert_ids and routing_weights must share [T, top_k]")
+    if expert_ids.device != device or routing_weights.device != device:
+        raise GrammarError("routing tensors must live on the compute device")
+    if expert_ids.dtype not in (torch.int32, torch.int64):
+        raise GrammarError("expert_ids must be int32 or int64")
+    tokens, top_k = (int(v) for v in expert_ids.shape)
+    ids = expert_ids.reshape(-1).to(torch.int64)
+    counts = torch.zeros(experts, dtype=torch.int32, device=device)
+    counts.scatter_add_(0, ids, torch.ones_like(ids, dtype=torch.int32))
+    offsets = torch.zeros(experts + 1, dtype=torch.int32, device=device)
+    offsets[1:] = torch.cumsum(counts, 0, dtype=torch.int32)
+    order = torch.argsort(ids, stable=True)
+    flat_sorted = order.to(torch.int32).contiguous()
+    rw_sorted = routing_weights.reshape(-1).to(torch.float32)[order].contiguous()
+    prefixes = {bm: _item_off(counts, bm) for bm in widths}
+    return _Routing(offsets=offsets, flat_sorted=flat_sorted, rw_sorted=rw_sorted,
+                    prefixes=prefixes, tokens=tokens, top_k=top_k)
+
+
+@dataclasses.dataclass(frozen=True)
+class _DispatchResources:
+    streams: tuple
+    ready: object
+    finished: tuple
+    empty: torch.Tensor
+    kernel: RoutedClassKernel
+    lock: object = dataclasses.field(default_factory=threading.Lock, compare=False, repr=False)
+
+
+# The registry holds no weights or adapters. The adapter owns these resources.
+_dispatch_resources = weakref.WeakValueDictionary()
+
+
+def _make_dispatch_resources(device: torch.device, kernel: RoutedClassKernel) -> _DispatchResources:
+    resources = _DispatchResources(
+        streams=tuple(torch.cuda.Stream(device=device) for _ in range(2)),
+        ready=torch.cuda.Event(), finished=tuple(torch.cuda.Event() for _ in range(2)),
+        empty=torch.empty(0, dtype=torch.float32, device=device), kernel=kernel)
+    # CUDA creates event handles at the first record. Create them at load,
+    # before graph capture or a timed forward uses this adapter.
+    caller = torch.cuda.current_stream(device)
+    resources.ready.record(caller)
+    for stream, finished in zip(resources.streams, resources.finished):
+        stream.wait_event(resources.ready)
+        finished.record(stream)
+        caller.wait_event(finished)
+    return resources
+
+
+def _retain_dispatch_resources(resources: _DispatchResources) -> str:
+    key = str(id(resources))
+    _dispatch_resources[key] = resources
+    return key
+
+
+def resolve_dispatch_resources(key: str) -> _DispatchResources:
+    resources = _dispatch_resources.get(key)
+    if resources is None:
+        raise GrammarError("the routed dispatcher resource owner no longer exists")
+    return resources

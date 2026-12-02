@@ -73,7 +73,7 @@ def route(expert_ids, routing_weights, experts):
     """Sort routes and choose tile widths from the eager peak or the capture shape."""
     from dataclasses import replace
     import torch
-    from .routed_fused import _item_off, _routing_tables
+    from .routed_class_dispatch import _item_off, _routing_tables
 
     if _integer(experts, "experts") < 1 or expert_ids.ndim != 2 or expert_ids.size(1) < 1:
         raise GrammarError("route requires positive experts and [tokens, top_k] expert_ids")
