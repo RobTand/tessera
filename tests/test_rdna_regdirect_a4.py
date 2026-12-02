@@ -202,7 +202,10 @@ def test_gfx1201_gfx1151_entry_points(rd):
     gu = rd.repack_a4_stack([(pairs[0][0], pairs[1][0])]).to("cuda")
     assert torch.equal(rd.dense(down, ac, sc, input_global=2.).cpu(), projections[0].bfloat16())
     acts = [activate(*projections[i:i+2]) for i in (0, 2)]
-    assert torch.equal(rd.dense_gate_up(gu, ac, sc, input_global=2., limit=1.75).cpu(), acts[0])
+    # At 33 rows the last BM=32 item has one live row and a whole padded M tile.
+    for rows in (16, 33, m):
+        actual = rd.dense_gate_up(gu, ac[:rows], sc[:rows], input_global=2., limit=1.75)
+        assert torch.equal(actual.cpu(), acts[0][:rows])
     gu = rd.repack_a4_stack([(pairs[i][0], pairs[i+1][0]) for i in (0, 2)]).to("cuda")
     down = rd.repack_a4_stack([(pairs[i][0],) for i in (0, 2)]).to("cuda")
     expected = torch.stack([acts[ids.flatten()[f]][f // top] for f in order])
@@ -216,6 +219,63 @@ def test_gfx1201_gfx1151_entry_points(rd):
     assert torch.equal(rd.token_sum(actual, top).cpu(), total)
     shared = torch.linspace(-2, 2, total.numel()).reshape_as(total).bfloat16()
     assert torch.equal(rd.token_sum_shared(actual, shared.cuda(), top).cpu(), total + shared)
+
+
+def test_route_graph_replays_new_ids(rd):
+    torch = live()
+    ids = torch.zeros((64, 1), dtype=torch.int32, device="cuda")
+    rw = torch.arange(64, device=ids.device, dtype=torch.float32).reshape_as(ids)
+    rd.route(ids, rw, 4)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        index = rd.route(ids, rw, 4)
+    assert set(index.prefixes) == {16}
+    for current in (torch.arange(64) % 4, torch.full((64,), 3)):
+        ids.copy_(current.reshape_as(ids))
+        graph.replay()
+        order = current.argsort(stable=True)
+        ends = current.bincount(minlength=4).cumsum(0)
+        assert index.offsets.tolist() == [0, *ends.tolist()]
+        assert index.flat_sorted.tolist() == order.tolist()
+        assert index.rw_sorted.tolist() == order.float().tolist()
+        blocks = ((current.bincount(minlength=4) + 15) // 16).cumsum(0)
+        assert index.superblocks(16).tolist() == [0, *blocks.tolist()]
+
+
+def test_routed_projections_replay_new_experts(rd):
+    torch = live()
+    from tessera.rdna_quant import e2m1_group16_ue4m3_static
+
+    # Constant positive operands give exact FP32 partial sums for each slice count.
+    source, _, _ = sample((4,) * 64, n=1024, l=12)
+    unit = replace(source, codes=torch.full_like(source.codes, 0x22),
+                   scale_lut=torch.full_like(source.scale_lut, 0x38))
+    experts = [replace(unit, global_scale=(e + 1) / 1024) for e in range(4)]
+    gu = rd.repack_a4_stack([(u, u) for u in experts]).to("cuda")
+    down = rd.repack_a4_stack([(u,) for u in experts]).to("cuda")
+    ids = torch.zeros((4, 1), device="cuda", dtype=torch.int32)
+    rw = torch.ones_like(ids, dtype=torch.float32)
+    codes = torch.full((4, 512), 0x22, device="cuda", dtype=torch.uint8)
+    scales = torch.full((4, 64), 0x38, device="cuda", dtype=torch.uint8)
+
+    def project():
+        routes = rd.route(ids, rw, len(experts))
+        gate = rd.routed_gate_up(gu, codes, scales, routes)
+        ac, sc = e2m1_group16_ue4m3_static(gate, 1.)
+        return routes.superblocks(16), gate, rd.routed_down(down, ac, sc, routes)
+
+    skew = project()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        replay = project()
+    for current, items in (([3, 1, 0, 2], 4), ([0, 0, 0, 0], 1)):
+        ids.copy_(torch.tensor(current, dtype=ids.dtype).reshape_as(ids))
+        eager = project()
+        assert eager[0][-1].item() == items
+        if items == 4:
+            assert all(not torch.equal(before, after) for before, after in zip(skew[1:], eager[1:]))
+        graph.replay()
+        assert all(torch.equal(actual, expected) for actual, expected in zip(replay, eager))
 
 
 def test_gfx1201_gfx1151_split_k(rd):
@@ -357,3 +417,35 @@ def test_inference_fragment_checks_indices_once(rd, monkeypatch):
         wire.kperm[0, 0] = -1
         with pytest.raises(GrammarError, match="kperm"):
             rd._wire(wire)
+
+
+def test_skewed_expert_tile_widths(rd):
+    torch = pytest.importorskip("torch")
+    ids = torch.tensor([[2]] * 33 + [[3]], dtype=torch.int32)
+    index = rd.route(ids, torch.ones_like(ids, dtype=torch.float32), 16)
+    for width, hot in ((16, 3), (32, 2), (64, 1)):
+        assert index.superblocks(width).tolist() == [0, 0, 0, hot] + [hot + 1] * 13
+    with pytest.raises(GrammarError, match="expert_ids must be int32 or int64"):
+        rd.route(ids.to(torch.int8), torch.ones_like(ids).float(), 256)
+
+
+@pytest.mark.parametrize("prefixes", [None, {}, {8: None}, {64: None}, {16: None}])
+def test_bad_gate_prefixes(rd, prefixes, monkeypatch):
+    torch = pytest.importorskip("torch")
+    unit, _, _ = sample((3,), n=2)
+    wire = rd.repack_a4_stack([(unit, unit)])
+    x = torch.zeros((1, 8), dtype=torch.uint8)
+    routing = rd.route(torch.zeros((1, 1), dtype=torch.int32), torch.ones(1, 1), 1)
+    monkeypatch.setattr(rd, "_extension", lambda *_: pytest.fail("loaded before validation"))
+    with pytest.raises(GrammarError, match="prefixes"):
+        rd.routed_gate_up(wire, x, x[:, :1], replace(routing, prefixes=prefixes))
+
+
+def test_unaligned_words(rd):
+    torch = pytest.importorskip("torch")
+    unit, _, _ = sample((3,), n=2)
+    wire = rd.repack_a4_unit(unit)
+    words = torch.empty(wire.words.numel() + 1, dtype=torch.int32)[1:]
+    words.copy_(wire.words)
+    with pytest.raises(GrammarError, match="words.*16"):
+        rd._wire(replace(wire, words=words))
