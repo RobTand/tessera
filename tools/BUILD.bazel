@@ -88,10 +88,13 @@ ts_py_library(
     ],
     data = [
         "//:pyproject.toml",
+        "//src/tessera:files/serving/csrc",
+        "//src/tessera:serving/runtime_contract.json",
     ],
     deps = [
         "//src/tessera:__init___cycle",
         "//src/tessera:bf16_route_cycle",
+        "//src/tessera:serving/__init__",
     ],
 )
 
@@ -107,7 +110,7 @@ ts_py_library(
     ],
     deps = [
         ":ci/check_no_secret_leak",
-        ":ci/full_shards",
+        ":ci/full_shard_plan",
         ":ci/remote_gate",
     ],
 )
@@ -133,9 +136,9 @@ ts_py_library(
 )
 
 ts_py_library(
-    name = "ci/full_shards",
+    name = "ci/full_shard_plan",
     srcs = [
-        "ci/full_shards.py",
+        "ci/full_shard_plan.py",
     ],
     data = [
         "ci/full_target_durations.json",
@@ -287,7 +290,7 @@ ts_py_library(
         "ci/remote_gate.py",
     ],
     deps = [
-        ":ci/full_shards",
+        ":ci/full_shard_plan",
     ],
 )
 
@@ -382,7 +385,7 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init___cycle",
-        "//src/tessera:bf16_route_cycle",
+        "//src/tessera:serving/__init__",
         "//src/tessera:serving/census_plan",
     ],
 )
@@ -412,6 +415,7 @@ ts_py_library(
         "//src/tessera:__init___cycle",
         "//src/tessera:bf16_route_cycle",
         "//src/tessera:export_serving",
+        "//src/tessera:serving/__init__",
         ":__init__",
         ":pq2459_source",
     ],
@@ -430,6 +434,7 @@ ts_py_library(
         "//src/tessera:bf16_route_cycle",
         "//src/tessera:cached_unit_cycle",
         "//src/tessera:checkpoint_identity",
+        "//src/tessera:serving/__init__",
         "//src/tessera:serving/source_identity",
         ":__init__",
         ":pq2459_fixture_workloads",
@@ -446,6 +451,7 @@ ts_py_library(
         "//src/tessera:__init___cycle",
         "//src/tessera:bf16_route_cycle",
         "//src/tessera:export_serving",
+        "//src/tessera:serving/__init__",
         "//src/tessera:serving/config_cycle",
         "//src/tessera:serving/endpoint_runtime",
         "//src/tessera:serving/flags",
@@ -472,8 +478,8 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init___cycle",
-        "//src/tessera:bf16_route_cycle",
         "//src/tessera:cached_unit_cycle",
+        "//src/tessera:serving/__init__",
         "//src/tessera:serving/source_identity",
     ],
 )
@@ -500,9 +506,9 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init___cycle",
-        "//src/tessera:bf16_route_cycle",
         "//src/tessera:export_serving",
         "//src/tessera:producer_plan",
+        "//src/tessera:serving/__init__",
         "//src/tessera:serving/source_identity",
     ],
 )
@@ -595,6 +601,7 @@ ts_py_library(
         "//src/tessera:cached_unit_cycle",
         "//src/tessera:checkpoint_identity",
         "//src/tessera:fused",
+        "//src/tessera:serving/__init__",
     ],
 )
 
@@ -611,6 +618,7 @@ ts_py_library(
         "//src/tessera:encode_cycle",
         "//src/tessera:fused",
         "//src/tessera:metadata",
+        "//src/tessera:serving/__init__",
         "//src/tessera:serving/config_cycle",
         "//src/tessera:serving/dense_ownership",
         "//src/tessera:serving/weights_mapper",
@@ -630,6 +638,7 @@ ts_py_library(
         "//src/tessera:cached_unit_cycle",
         "//src/tessera:checkpoint_identity",
         "//src/tessera:fused",
+        "//src/tessera:serving/__init__",
     ],
 )
 
@@ -640,7 +649,7 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init___cycle",
-        "//src/tessera:bf16_route_cycle",
+        "//src/tessera:serving/__init__",
         "//src/tessera:serving/panel_baseline",
         "//src/tessera:serving/timing_panel",
     ],
@@ -655,6 +664,7 @@ ts_py_library(
         "//src/tessera:__init___cycle",
         "//src/tessera:bf16_route_cycle",
         "//src/tessera:checkpoint_identity",
+        "//src/tessera:serving/__init__",
         "//src/tessera:serving/config_cycle",
         "//src/tessera:serving/endpoint_runtime",
         "//src/tessera:serving/flags",
@@ -675,7 +685,7 @@ ts_py_library(
         "//src/tessera:__init___cycle",
         "//src/tessera:_dev/__init__",
         "//src/tessera:_dev/durable_progress",
-        "//src/tessera:bf16_route_cycle",
+        "//src/tessera:serving/__init__",
         "//src/tessera:serving/census_plan",
         "//src/tessera:serving/timing_panel",
         "//src/tessera:source_profiles",
@@ -695,6 +705,7 @@ ts_py_library(
         "//experiments:routed_pair_oracle",
         "//src/tessera:__init___cycle",
         "//src/tessera:bf16_route_cycle",
+        "//src/tessera:serving/__init__",
         "//src/tessera:serving/source_identity",
         ":__init__",
         ":_install_identity",
@@ -713,6 +724,7 @@ ts_py_library(
     deps = [
         "//src/tessera:__init___cycle",
         "//src/tessera:bf16_route_cycle",
+        "//src/tessera:serving/__init__",
     ],
 )
 
