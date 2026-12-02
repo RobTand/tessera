@@ -219,7 +219,7 @@ def _speculative_config(value: str | None, source: str) -> dict | None:
 
 def _command_scope(argv: list[str], args: dict[str, str], source: str, *, allow_option_fragment: bool) -> dict:
     option_fragment = allow_option_fragment and argv[0].startswith("--")
-    if not option_fragment and (pathlib.PurePath(argv[0]).name != "vllm" or argv[1:2] != ["serve"]):
+    if not option_fragment and (argv[0].rsplit("/", 1)[-1] != "vllm" or argv[1:2] != ["serve"]):
         raise SystemExit(f"{source}: expected a vllm serve command")
     scope = {}
     for field, flag in _SCOPE_FLAGS.items():

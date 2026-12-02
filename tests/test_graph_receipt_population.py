@@ -219,6 +219,23 @@ def test_producer_requires_unambiguous_complete_rank_commands(inputs, damage):
     _refused(inputs)
 
 
+@pytest.mark.parametrize("suffix", ["/", "/."])
+def test_producer_refuses_trailing_components_on_vllm_executable(inputs, suffix):
+    _valid(inputs)
+    args = inputs[0] / "g" / "engine-args-g.txt"
+    lines = args.read_text().splitlines()
+    argv = shlex.split(next(line.removeprefix("serve_args=") for line in lines
+                            if line.startswith("serve_args=")))
+    argv[0] = "/opt/bin/vllm"
+    lines.append(f"serve_rank1={shlex.join(argv)}")
+    args.write_text("\n".join(lines) + "\n")
+    _valid(inputs)
+    argv[0] += suffix
+    lines[-1] = f"serve_rank1={shlex.join(argv)}"
+    args.write_text("\n".join(lines) + "\n")
+    _refused(inputs)
+
+
 @pytest.mark.parametrize("canonical, alias", [
     ("--max-num-seqs", "--max_num_seqs"),
     ("--tensor-parallel-size", "-tp"),
