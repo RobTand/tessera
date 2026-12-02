@@ -19,7 +19,7 @@ sweep found.
 Rate and rung: on an arity-1 grid the rung ``q256`` is the body bits per 256
 weights, so the per-position rate is ``q256 / 256``.  BF16 carries 16 payload
 bits, so the grammar's shaped domain is rate 1..16, i.e. q256 256..4096 -- and
-``export._window_bits_for`` widens the window table to ``max(14, rate)`` above
+``wire_recipes._window_bits_for`` widens the window table to ``max(14, rate)`` above
 R = 14 rather than refusing, which is one of the things this sweep checks
 actually survives a load.
 

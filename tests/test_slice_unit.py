@@ -666,7 +666,7 @@ def test_a_reslice_of_a_released_shard_serialises_its_record(cpu_released_unit):
 # object it writes is always one ``slice_unit`` built, counts and all.  What no
 # test held was the other direction: bytes -> ``SlicedUnit`` -> bytes.  A rank
 # that reads a shard and writes it back out -- a re-shard, a merge, a cache
-# round trip -- went through ``unit_artifact._as_unit``, which restored the
+# round trip -- went through ``unit_codec._as_unit``, which restored the
 # origin and the start state and left ``release_counts`` empty, and
 # ``build_unit_artifact`` then wrote the shard's total as a whole unit's, at
 # WHOLE_PLANE granularity, for the reader to respread onto a different set of
@@ -780,7 +780,7 @@ def window_released_unit():
     fits ``RELEASE_BITS``, which today is E2M1 alone, and no shipping recipe
     pairs E2M1 with a window body -- so this is built off the recipe table
     rather than through ``wire_recipe``.  The format writes it (the window
-    reader has its own release branch, ``unit_artifact._read_window_unit``) and
+    reader has its own release branch, ``unit_codec._window_unit``) and
     a reader still has to slice it, which is the same reason this file carries
     an S6b case no recipe selects.  A window body has no trellis, so the encode
     is a fraction of a second.
@@ -1584,20 +1584,20 @@ def test_the_release_element_width_is_one_number(monkeypatch, body, plane):
     premise is asserted from that predicate rather than restated.
 
     Both readers are covered because there are two: ``parse_unit_artifact``
-    reads a TCQ unit's RELEASE plane and ``_read_window_unit`` reads a window
+    reads a TCQ unit's RELEASE plane and ``_window_unit`` reads a window
     unit's.  The unit is encoded with ``released_positions=0`` and released by
     hand so the codes are this test's and not an argmin's; they are distinct
     and non-zero, so a reader left at the old width reads different numbers
     out of the same bits rather than the same ones by luck.
     """
-    from tessera import grammar, planes as planes_module, unit_artifact
+    from tessera import grammar, planes as planes_module, unit_codec
 
     widened = RELEASE_BITS + 1
     monkeypatch.setattr(grammar, "RELEASE_BITS", widened)
     monkeypatch.setitem(
         planes_module.NORMATIVE_ELEMENT_BITS, PlaneKind.RELEASE, widened
     )
-    monkeypatch.setattr(unit_artifact, "RELEASE_BITS", widened, raising=False)
+    monkeypatch.setattr(unit_codec, "RELEASE_BITS", widened)
 
     grid = GRIDS["E2M1"]
     assert release_defined_on(grid), "the widened plane still has to name this grid"

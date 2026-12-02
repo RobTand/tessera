@@ -177,6 +177,19 @@ def test_modules_have_separate_bazel_libraries(head, modules):
     assert not missing, f"Expected singleton SCCs for {', '.join(missing)}"
 
 
+def test_export_and_producer_modules_have_no_import_cycle(head):
+    modules = {
+        'activation_source', 'cached_unit', 'control', 'encoder_identity', 'export',
+        'hessian_capture', 'linear_encoding', 'slicing', 'tensor_digest',
+        'unit_artifact', 'unit_codec', 'unit_types', 'wire_recipes'}
+    for component in head['components']:
+        for path in map(Path, component):
+            if path.parent.parts == ('src', 'tessera') and path.stem in modules:
+                assert len(component) == 1, f"import cycle: {', '.join(component)}"
+                modules.remove(path.stem)
+    assert not modules, f"missing graph nodes: {sorted(modules)}"
+
+
 def test_conftest_reach_is_a_ratcheted_edge_group(head):
     """A new source module in conftest's reach puts it under every test."""
     group = head['edge_groups']['conftest_source']

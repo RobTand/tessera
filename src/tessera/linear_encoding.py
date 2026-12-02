@@ -1,0 +1,540 @@
+"""Encode linear weights with an explicit encoder identity policy."""
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from fractions import Fraction
+from functools import lru_cache
+import threading
+from typing import Mapping, NamedTuple, Sequence
+
+import torch
+
+from .alphabet import (
+    GAUSSIAN_SOURCE, SERIALISABLE_GRIDS, PayloadGrid, build_forest,
+)
+from .decode import reconstruct_unit
+from .encode import EncodedUnit, encode_units
+from .errors import GrammarError
+from .grammar import Q256_UNIT, bresenham_rate_schedule
+from .activation_source import DEFAULT_LDLQ_BLOCK
+from .wire_recipes import (DEFAULT_CHANNEL_SIGMA, DEFAULT_WINDOW_SIGMA,
+                           _resolve_recipe, rung_ceiling, tcq_cap_q256)
+from .manifest import BodyKind, RotationState, ScalePlaneKind, body_rate_cap
+from .trellis import ConvCode
+from .unit_codec import read_unit_artifact, serialize_unit
+
+
+DEFAULT_CODE = ConvCode(memory=6)
+DEFAULT_GROUP = 32
+DEFAULT_HALF = 16
+#: Scale-plane refits per unit (``encode_unit``).  An encoder setting, not
+#: wire: it changes which bytes the encoder writes, not how any reader
+#: decodes them.  Recorded in the config so a merge can refuse parts built
+#: at different settings.
+DEFAULT_SCALE_REFIT = 4
+#: Branch-metric weighting for the Viterbi (``encode_unit``).  ``"scale"``
+#: weights every position by its half's scale squared so the path minimises
+#: the true squared error rather than the per-half normalised one -- the
+#: objective the plane refit already descends.  Measured 1.0077x at the
+#: default wire on six GLM experts (every tensor 1.005-1.010x), 1.014x on the
+#: span-1/S6b/refit-0 wire, at no encode cost
+#: (``experiments/results/tessera_trellis_weighting_check.json``).  An encoder
+#: setting, not wire; recorded in the config for the merge guard.
+DEFAULT_TRELLIS_WEIGHTING = "scale"
+
+
+@dataclass(frozen=True)
+class ExportedUnit:
+    """One serialised Linear, with the bytes it actually cost."""
+
+    name: str
+    blob: bytes
+    rows: int
+    columns: int
+    q256: int
+    exact_bytes: int
+
+    @property
+    def params(self) -> int:
+        return self.rows * self.columns
+
+    @property
+    def bpp(self) -> Fraction:
+        """Bits per quantizable parameter, exact -- counted, never estimated."""
+        return Fraction(self.exact_bytes * 8, self.params)
+
+
+def plan_cache_bound() -> int:
+    """Distinct ``(grid, rung, body)`` keys the plan memo can be asked for.
+
+    Counted, never stated: every serialisable grid contributes its whole rung
+    interval under each body, and the interval's ends are the grammar's own.
+    The floor is ``Q256_UNIT // arity`` on every grid, because
+    ``bresenham_rate_schedule`` refuses a root below rate 1
+    (``grammar._check_rate``); the ceiling is the body's cap --
+    :func:`tcq_cap_q256` for TCQ (the trellis spends one payload bit on its
+    code) and :func:`rung_ceiling` for the window body (which spends none).
+    A grid whose arity does not divide the q256 grid has no integer rung
+    interval at all and contributes no keys, which is why it is skipped rather
+    than rounded.
+
+    The writer accepts only grids in ``SERIALISABLE_GRIDS``. A research free grid
+    asked of :func:`_plan_for` directly is outside this count -- it is also
+    outside anything a checkpoint can carry.
+
+    This bounds three of the memo's five axes.  ``columns`` and
+    ``source_sigma`` have no bound at import time -- a width is whatever a
+    checkpoint presents and a sigma is a float -- so they are NOT folded in
+    here with a guessed factor: they key the outer table in
+    :func:`_plan_memo`, one memo per shape a run actually presents, and the
+    bound above is what each of those memos holds.  A single memo sized by
+    this number alone would evict across widths, which is exactly the
+    per-rung/per-unit category error tessera#46 fixed one level down.
+    """
+    total = 0
+    for grid in SERIALISABLE_GRIDS.values():
+        lo, remainder = divmod(Q256_UNIT, grid.arity)
+        if remainder:
+            continue                # no integer rung interval; not a key space
+        total += (tcq_cap_q256(grid) - lo + 1) + (rung_ceiling(grid) - lo + 1)
+    return total
+
+
+_PLAN_BOUND: "list[int]" = []
+_PLAN_MEMOS: "dict[tuple[int, float | None], object]" = {}
+_PLAN_MEMO_LOCK = threading.Lock()
+
+
+def _plan_memo(columns: int, source_sigma: "float | None"):
+    """The ``(grid, rung, body)`` memo for one shape, built on first use.
+
+    Two levels because the key space has two kinds of axis.  The rung axis is
+    countable (:func:`plan_cache_bound`) and is sized exactly, so a pass over
+    the whole rung space at one shape recomputes nothing on its second lap.
+    The shape axes -- ``columns`` and ``source_sigma`` -- are not countable
+    before a checkpoint is opened, so they key this table instead: one entry
+    per shape a run actually presents, which is the run's own finite set,
+    created on demand and never evicted.  Sizing the whole thing off the rung
+    count alone was the bug (a literal 256 against a space nobody counted);
+    folding the widths in with a guessed factor would be the same bug with a
+    bigger number.
+
+    Built lazily and behind a lock: counting the space walks every grid, which
+    an import must not do, and ``encode_checkpoint`` encodes on worker threads.
+    """
+    key = (int(columns), source_sigma)
+    memo = _PLAN_MEMOS.get(key)
+    if memo is not None:
+        return memo
+    with _PLAN_MEMO_LOCK:
+        memo = _PLAN_MEMOS.get(key)
+        if memo is None:
+            if not _PLAN_BOUND:
+                bound = plan_cache_bound()
+                if bound < 1:
+                    raise GrammarError(
+                        f"the plan memo's bound counted {bound} keys; a memo sized zero is "
+                        "not a memo, and an empty rung space means the space, not the bound, "
+                        "is wrong")
+                _PLAN_BOUND.append(bound)
+
+            def build(grid, q256, body, _columns=key[0], _sigma=key[1]):
+                return _build_plan(grid, q256, _columns, body, _sigma)
+
+            memo = lru_cache(maxsize=_PLAN_BOUND[0])(build)
+            _PLAN_MEMOS[key] = memo
+    return memo
+
+
+class PlanCacheInfo(NamedTuple):
+    """``lru_cache``'s counters, summed over the per-shape memos."""
+
+    hits: int
+    misses: int
+    maxsize: int
+    currsize: int
+    shapes: int
+
+
+def _plan_cache_info() -> PlanCacheInfo:
+    infos = [memo.cache_info() for memo in list(_PLAN_MEMOS.values())]
+    return PlanCacheInfo(
+        hits=sum(i.hits for i in infos),
+        misses=sum(i.misses for i in infos),
+        maxsize=_PLAN_BOUND[0] if _PLAN_BOUND else 0,
+        currsize=sum(i.currsize for i in infos),
+        shapes=len(infos),
+    )
+
+
+def _plan_cache_clear() -> None:
+    with _PLAN_MEMO_LOCK:
+        _PLAN_MEMOS.clear()
+        _PLAN_BOUND.clear()
+
+
+def _plan_for(
+    grid: PayloadGrid, q256: int, columns: int, body: BodyKind = BodyKind.TCQ,
+    source_sigma: "float | None" = None,
+):
+    """Rate schedule and forests for one (grid, rung, width).
+
+    Cached because the forests are an exhaustive per-rate optimisation and are
+    identical for every Linear of the same width at the same rung -- on a
+    288-expert MoE layer that is hundreds of units sharing one plan, and
+    rebuilding it per tensor is the export's largest avoidable cost.  A
+    window body has no forests: the second element is then the grid itself,
+    which is what every decode-side entry point accepts in their place.
+
+    The rate ceiling depends on the body.  The TCQ trellis spends one bit of
+    the payload on its code, so its cap is ``payload_bits - 1``; the window
+    body's shaping is the ``L - R`` bits of shared history, not a code bit,
+    so a position may spend the grid's whole width -- ``R = payload_bits``
+    is an ordinary rung there (E2M1x2 at 4.0 body bits per weight).
+
+    ``source_sigma`` is the spread, in grid units, of the Gaussian a TCQ
+    forest is optimised against -- the CHANNEL plane's rows are scaled to it
+    -- and ``None`` is the amax-bounded source a block plane delivers.
+
+    The memo is two-level and sized, not guessed: :func:`_plan_memo` holds one
+    ``lru_cache`` per ``(columns, source_sigma)`` shape, each sized to the
+    whole ``(grid, rung, body)`` space :func:`plan_cache_bound` counts.  So a
+    second pass over any set of rungs, at any set of shapes, recomputes
+    nothing -- which the 256-entry literal this replaced did not give: 25
+    distinct Linear shapes x the rungs a menu asks per shape run past it, and
+    a shape revisited after 256 intervening keys rebuilt its forests.
+    ``_plan_for.cache_info()`` reports the counters summed over the shapes.
+    """
+    return _plan_memo(columns, source_sigma)(grid, q256, BodyKind(body))
+
+
+def _build_plan(
+    grid: PayloadGrid, q256: int, columns: int, body: BodyKind,
+    source_sigma: "float | None",
+):
+    """One plan, built.  Memoised through :func:`_plan_for`; never called raw."""
+    root = Fraction(q256 * grid.arity, 256)
+    body = BodyKind(body)
+    cap = body_rate_cap(body, grid)
+    rates = bresenham_rate_schedule(root, columns, cap=cap)
+    if body is BodyKind.WINDOW:
+        return rates, grid
+    samples = None if source_sigma is None else GAUSSIAN_SOURCE(1 << 14, float(source_sigma))
+    forests = {
+        rate: build_forest(rate, samples=samples, grid=grid) for rate in sorted(set(rates))
+    }
+    return rates, forests
+
+
+_plan_for.cache_info = _plan_cache_info
+_plan_for.cache_clear = _plan_cache_clear
+
+
+#: The keys of ``ActivationSource.for_unit`` that are one tensor PER UNIT, and
+#: so travel to ``encode_units`` as a sequence; every other key it emits is
+#: an encoder setting the batch shares and must agree across the units.
+_PER_UNIT_KEYS = ("ldl", "refit_metric", "refit_metric_trailing")
+
+
+#: The per-unit mapping keys the JOINED trellis must share: encoder settings
+#: that are one value per batch, not per unit.  The batched entry refuses a
+#: mixed mapping by key; a caller that PREPARES batches -- the exporter's
+#: joined fresh encodes -- partitions on this set first, so a valid run is
+#: split where its schedules genuinely differ instead of refused.
+SHARED_PER_UNIT_SETTINGS = frozenset(
+    {"ldl_block", "refit_reach_floor", "refit_gauss_seidel"})
+
+
+def encode_linears_planes(
+    weights: "Sequence[torch.Tensor]",
+    *,
+    stamp: Callable[[], bytes | None],
+    grid: PayloadGrid,
+    q256: int,
+    names: "Sequence[str] | None" = None,
+    per_unit: "Sequence[Mapping] | None" = None,
+    code: ConvCode = DEFAULT_CODE,
+    group: int = DEFAULT_GROUP,
+    half: int = DEFAULT_HALF,
+    rotation: RotationState = RotationState.NONE,
+    with_diagonals: bool = False,
+    completion: "int | None" = 0,
+    verify: bool = True,
+    scale_refit: int = DEFAULT_SCALE_REFIT,
+    span: "int | None" = None,
+    scale_plane: "ScalePlaneKind | None" = None,
+    trellis_weighting: str = DEFAULT_TRELLIS_WEIGHTING,
+    body: "BodyKind | None" = None,
+    window_bits: "int | None" = None,
+    window_seed: "int | None" = None,
+    window_sigma: "float | None" = DEFAULT_WINDOW_SIGMA,
+    channel_sigma: "float | None" = DEFAULT_CHANNEL_SIGMA,
+    ldl: "Sequence[torch.Tensor | None] | None" = None,
+    ldl_block: int = DEFAULT_LDLQ_BLOCK,
+    refit_metric: "Sequence[torch.Tensor | None] | None" = None,
+    refit_metric_trailing: "Sequence[torch.Tensor | None] | None" = None,
+    refit_reach_floor: bool = False,
+    refit_gauss_seidel: bool = False,
+    refit_lut_exact: bool = False,
+    refit_coupled_landing: bool | str = False,
+) -> "list[tuple[ExportedUnit, EncodedUnit, object]]":
+    """``encode_linear_planes`` over a batch of same-shape weights at one rung.
+
+    The batched entry point (tessera#385): one recipe resolution, one rate
+    schedule and one set of forests for the batch, then ``encode.encode_units``
+    runs every unit through one trellis schedule with the Viterbi calls
+    joined along the column axis, and each unit's bytes are built and
+    verified exactly as ``encode_linear_planes`` builds and verifies one.
+    Every unit's blob is byte-identical to the blob ``encode_linear_planes``
+    writes for that unit alone; ``encode_linear_planes`` is this function at
+    one unit.
+
+    Per-unit inputs come one of two ways, never both:
+
+    * ``ldl`` / ``refit_metric`` / ``refit_metric_trailing`` as sequences of
+      ``len(weights)`` (``None`` for the sequence means ``None`` for every
+      unit), with ``ldl_block`` and the refit flags shared; or
+    * ``per_unit``: one mapping per weight, each exactly what
+      ``ActivationSource.for_unit`` returned for that unit.  The tensor keys
+      (``_PER_UNIT_KEYS``) are split out per unit; the remaining keys
+      (``ldl_block``, ``refit_reach_floor``, ``refit_gauss_seidel``) are
+      encoder settings the joined trellis has to share, so they must agree
+      across the mappings and are applied for the batch.  A disagreement is
+      refused by key: a batch whose units want different block schedules is
+      two batches, not one.
+
+    ``names`` labels each artifact (``"unit"`` for all when omitted).  Returns
+    ``(exported, unit, forests)`` per weight, in order.
+    """
+    weights = list(weights)
+    count = len(weights)
+    if count == 0:
+        raise ValueError("encode_linears_planes needs at least one weight")
+    names = ["unit"] * count if names is None else list(names)
+    if len(names) != count:
+        raise ValueError(f"{len(names)} names for {count} weights")
+    for name, weight in zip(names, weights):
+        if weight.ndim != 2:
+            raise ValueError(f"{name}: expected a 2-D weight, got {tuple(weight.shape)}")
+    if per_unit is not None:
+        if ldl is not None or refit_metric is not None or refit_metric_trailing is not None:
+            raise ValueError(
+                "per_unit carries each unit's ldl / refit_metric / "
+                "refit_metric_trailing; pass one spelling, not both"
+            )
+        per_unit = [dict(m) for m in per_unit]
+        if len(per_unit) != count:
+            raise ValueError(f"{len(per_unit)} per_unit mappings for {count} weights")
+        ldl = [m.pop("ldl", None) for m in per_unit]
+        refit_metric = [m.pop("refit_metric", None) for m in per_unit]
+        refit_metric_trailing = [m.pop("refit_metric_trailing", None) for m in per_unit]
+        for key in sorted(set().union(*(m.keys() for m in per_unit))):
+            missing = [name for name, m in zip(names, per_unit) if key not in m]
+            if missing:
+                raise GrammarError(
+                    f"per_unit[{key!r}] is missing for {missing!r} but present "
+                    "for another unit. Shared settings must be explicit in "
+                    "every mapping or omitted from every mapping"
+                )
+        shared: dict = {}
+        for name, m in zip(names, per_unit):
+            for key, value in m.items():
+                if key not in shared:
+                    shared[key] = (name, value)
+                elif shared[key][1] != value:
+                    raise GrammarError(
+                        f"per_unit[{key!r}] differs across the batch: {name} "
+                        f"has {value!r}, {shared[key][0]} has {shared[key][1]!r}. "
+                        "The joined trellis runs one schedule, so an encoder "
+                        "setting is one value per batch -- split the batch"
+                    )
+        unknown = set(shared) - SHARED_PER_UNIT_SETTINGS
+        if unknown:
+            raise GrammarError(
+                f"per_unit carries keys this entry point does not route: "
+                f"{sorted(unknown)}; it accepts what ActivationSource.for_unit "
+                f"returns ({sorted(SHARED_PER_UNIT_SETTINGS | set(_PER_UNIT_KEYS))})"
+            )
+        if "ldl_block" in shared:
+            ldl_block = shared["ldl_block"][1]
+        if "refit_reach_floor" in shared:
+            refit_reach_floor = shared["refit_reach_floor"][1]
+        if "refit_gauss_seidel" in shared:
+            refit_gauss_seidel = shared["refit_gauss_seidel"][1]
+    # Compute the encoder identity here, before any encode and on the calling
+    # thread, rather than leaving ``build_unit_artifact`` to trigger it from
+    # wherever the last unit happens to finish.  The fixture encodes are torch
+    # work, the graph-capture contract forbids surprise device work from a
+    # worker thread while a capture may be running, and this call is memoised
+    # so every unit after the first pays nothing.  Inside the fixture build
+    # itself it answers ``None`` and does no work.
+    stamp()
+    rows, columns = weights[0].shape
+    for name, weight in zip(names, weights):
+        if weight.shape[0] % grid.arity:
+            raise GrammarError(
+                f"{name}: {weight.shape[0]} rows is not divisible by the grid arity {grid.arity}"
+            )
+    recipe = _resolve_recipe(
+        grid, span, scale_plane, body, window_bits, window_seed, window_sigma,
+        channel_sigma,
+    )(q256)
+    span, scale_plane, body = recipe.span, recipe.scale_plane, recipe.body
+    window_bits, window_seed = recipe.window_bits, recipe.window_seed
+    window_sigma, channel_sigma = recipe.window_sigma, recipe.channel_sigma
+    source_sigma = channel_sigma if scale_plane is ScalePlaneKind.CHANNEL else None
+    rates, forests = _plan_for(grid, q256, columns, body, source_sigma)
+    if body is BodyKind.WINDOW and completion not in (None, 0):
+        raise GrammarError(f"{names[0]}: a window body has no completion axis")
+    units = encode_units(
+        weights, forests, rates, code,
+        rotation=rotation, with_diagonals=with_diagonals,
+        completion=0 if body is BodyKind.WINDOW else completion, group=group, half=half,
+        scale_refit=scale_refit, span=span, scale_plane=scale_plane,
+        trellis_weighting=trellis_weighting,
+        body=body, window_bits=window_bits, window_seed=window_seed,
+        window_sigma=window_sigma, channel_sigma=channel_sigma,
+        ldl=ldl, ldl_block=ldl_block, refit_metric=refit_metric,
+        refit_metric_trailing=refit_metric_trailing,
+        refit_reach_floor=refit_reach_floor,
+        refit_gauss_seidel=refit_gauss_seidel,
+        refit_lut_exact=refit_lut_exact,
+        refit_coupled_landing=refit_coupled_landing,
+    )
+    out = []
+    for name, weight, unit in zip(names, weights, units):
+        # ``q256`` here is the rung's PER-POSITION rate (the R-number in a rung
+        # name, and what ``artifact_bpp`` prices).  ``build_unit_artifact`` declares
+        # the per-CODE rate, and a code spans ``arity`` positions.  Passing the
+        # per-position number straight through produces a legal artifact whose
+        # manifest states half the rate it carries -- silent, and exactly the
+        # confusion ``build_unit_artifact``'s own comment flags.
+        _, region, blob = serialize_unit(
+            unit, name, forests, q256 * grid.arity, code, stamp=stamp
+        )
+        if verify:
+            recovered = read_unit_artifact(blob, device=weight.device)
+            reference = reconstruct_unit(unit, forests, code)
+            if not torch.equal(recovered, reference):
+                raise GrammarError(
+                    f"{name}: the bytes do not decode to the encoder's own "
+                    "reconstruction -- refusing to write a unit whose surrogate "
+                    "and payload disagree"
+                )
+        out.append((ExportedUnit(
+            name=name, blob=blob, rows=int(weight.shape[0]), columns=columns,
+            q256=q256, exact_bytes=len(region),
+        ), unit, forests))
+    return out
+
+
+def encode_linear_planes(
+    weight: torch.Tensor,
+    *,
+    stamp: Callable[[], bytes | None],
+    grid: PayloadGrid,
+    q256: int,
+    name: str = "unit",
+    code: ConvCode = DEFAULT_CODE,
+    group: int = DEFAULT_GROUP,
+    half: int = DEFAULT_HALF,
+    rotation: RotationState = RotationState.NONE,
+    with_diagonals: bool = False,
+    completion: "int | None" = 0,
+    verify: bool = True,
+    scale_refit: int = DEFAULT_SCALE_REFIT,
+    span: "int | None" = None,
+    scale_plane: "ScalePlaneKind | None" = None,
+    trellis_weighting: str = DEFAULT_TRELLIS_WEIGHTING,
+    body: "BodyKind | None" = None,
+    window_bits: "int | None" = None,
+    window_seed: "int | None" = None,
+    window_sigma: "float | None" = DEFAULT_WINDOW_SIGMA,
+    channel_sigma: "float | None" = DEFAULT_CHANNEL_SIGMA,
+    ldl: "torch.Tensor | None" = None,
+    ldl_block: int = DEFAULT_LDLQ_BLOCK,
+    refit_metric: "torch.Tensor | None" = None,
+    refit_metric_trailing: "torch.Tensor | None" = None,
+    refit_reach_floor: bool = False,
+    refit_gauss_seidel: bool = False,
+    refit_lut_exact: bool = False,
+    refit_coupled_landing: bool | str = False,
+) -> "tuple[ExportedUnit, EncodedUnit, object]":
+    """Encode one ``[out_features, in_features]`` weight to artifact bytes.
+
+    Returns ``(exported, unit, forests)``: the bytes with their exact cost,
+    and the planes and forests they were built from, for a caller that
+    materialises the same unit a second way (``stock.materialize_stock``)
+    and needs it to be *this* encoding and not a re-run of it.  ``encode_linear``
+    is the same call returning the bytes alone.
+
+    ``span``, ``scale_plane``, ``body``, ``window_bits`` and ``window_seed``
+    default to ``None``, which means *the recipe*: ``wire_recipe(grid,
+    q256)`` resolves each one the caller left unset, so a caller that names
+    none of them gets the shipping wire for its grid, and one that names
+    some overrides only those.  ``window_sigma``/``channel_sigma`` are the
+    modelled source spreads (``encode_unit``).
+
+    ``completion`` is the second rate axis and it was previously nailed shut at
+    zero here.  A column at body rate ``R`` may spend up to ``cap - R`` further
+    bits selecting among the descendants its trellis subset reaches; ``None``
+    spends every one of them, an integer spends at most that many, and ``0``
+    spends none.  It is a real rate: the artifact pays for what it spends, so
+    ``(q256, completion)`` is a two-dimensional rate grid, not a rung and a
+    switch.  The default stays ``0`` so the exporter's rung names keep meaning
+    the rate they have always meant -- ``q256`` alone -- and a caller that wants
+    the other axis asks for it.
+
+    ``refit_gauss_seidel`` orders the LUT plane's metric-aware block-scale
+    refit as a sequential sweep instead of a parallel step (issue #35).  It is
+    a measurement option, encoder-side and opt-in: ``ActivationSource``
+    carries it (tessera#103, per scale plane since tessera#107) and the merge
+    guard compares it, and with it off the encode is byte for byte what it
+    was.  Here it is one bool for the unit, because here there is one unit and
+    its plane is already resolved.
+
+    ``refit_coupled_landing`` (issue #50) is the rule ``refit_gauss_seidel``
+    used to be held to, and still is until somebody wants it on a real export:
+    a measurement option reachable only from here, with **no**
+    ``ActivationSource`` field, so no ``export_checkpoint`` run can set it and
+    no ``tessera_config.json`` can record a landing the merge guard has no
+    field to compare.  Unlike its neighbour it does move bytes when it is on,
+    which is the reason the rule matters here and not only tidiness --
+    promoting it means adding the field, the guard entry and a wire identity
+    that says which landing produced the bytes, in one change.
+
+    ``ldl``/``ldl_block``/``refit_metric``/``refit_reach_floor`` are the
+    activation-aware encoder settings (``encode_unit``): the input Hessian's
+    LDL factor for this unit's columns, and the error the row-scale refit
+    minimises.  They change no byte of the wire's grammar -- an artifact built
+    with them is read by the same decoder -- but an encode that uses them is
+    not reproducible from the weights alone, so an exporter that sets them
+    records where its Hessian came from.
+
+    ``refit_metric_trailing`` swaps the trailing refit's objective at the same
+    pass count (issue #75's fair pair); ``None`` is the uniform schedule.
+    ``ActivationSource.refit_objective_trailing`` carries it (tessera#103):
+    ``None`` there is this same uniform schedule, and the merge guard compares
+    the leg it records.
+
+    ``verify`` reads the bytes back and compares to the encoder's own
+    reconstruction.  It is on by default and costs one decode: the guarantee
+    that the shipped bytes mean what the surrogate priced is worth more than
+    the milliseconds, and an exporter that only *believes* it round-trips is
+    how a rendering confound gets into an artifact.
+    """
+    return encode_linears_planes(
+        [weight], stamp=stamp, grid=grid, q256=q256, names=[name], code=code, group=group,
+        half=half, rotation=rotation, with_diagonals=with_diagonals,
+        completion=completion, verify=verify, scale_refit=scale_refit,
+        span=span, scale_plane=scale_plane, trellis_weighting=trellis_weighting,
+        body=body, window_bits=window_bits, window_seed=window_seed,
+        window_sigma=window_sigma, channel_sigma=channel_sigma,
+        ldl=[ldl], ldl_block=ldl_block, refit_metric=[refit_metric],
+        refit_metric_trailing=[refit_metric_trailing],
+        refit_reach_floor=refit_reach_floor,
+        refit_gauss_seidel=refit_gauss_seidel,
+        refit_lut_exact=refit_lut_exact,
+        refit_coupled_landing=refit_coupled_landing,
+    )[0]

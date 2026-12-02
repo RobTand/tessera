@@ -166,9 +166,9 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
-        "//src/tessera:cached_unit_cycle",
         "//src/tessera:errors",
         "//src/tessera:provenance",
+        "//src/tessera:slicing",
         "//tests:conftest",
     ],
 )
@@ -342,10 +342,13 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
-        "//src/tessera:cached_unit_cycle",
+        "//src/tessera:cached_unit",
+        "//src/tessera:control",
+        "//src/tessera:export",
         "//src/tessera:fused",
         "//src/tessera:historical_producer",
         "//src/tessera:producer_authority",
+        "//src/tessera:unit_artifact",
     ],
 )
 
@@ -431,7 +434,7 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
-        "//src/tessera:cached_unit_cycle",
+        "//src/tessera:cached_unit",
         "//src/tessera:checkpoint_identity",
         "//src/tessera:compact_prep",
         "//src/tessera:serving/__init__",
@@ -482,7 +485,7 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
-        "//src/tessera:cached_unit_cycle",
+        "//src/tessera:cached_unit",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/source_identity",
     ],
@@ -600,7 +603,6 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
-        "//src/tessera:cached_unit_cycle",
         "//src/tessera:checkpoint_identity",
         "//src/tessera:fused",
         "//src/tessera:kernel_window_gemv",
@@ -608,6 +610,7 @@ ts_py_library(
         "//src/tessera:serving/backend",
         "//src/tessera:serving/bf16_route",
         "//src/tessera:serving/contract_cycle",
+        "//src/tessera:unit_artifact",
     ],
 )
 
@@ -620,7 +623,6 @@ ts_py_library(
     deps = [
         "//src/tessera:__init__",
         "//src/tessera:alphabet",
-        "//src/tessera:cached_unit_cycle",
         "//src/tessera:encode",
         "//src/tessera:fused",
         "//src/tessera:manifest",
@@ -639,6 +641,7 @@ ts_py_library(
         "//src/tessera:serving/projection_routes",
         "//src/tessera:serving/telemetry",
         "//src/tessera:serving/weights_mapper",
+        "//src/tessera:unit_artifact",
         "//tests:fused_bound",
         ":__init__",
     ],
@@ -651,11 +654,11 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
-        "//src/tessera:cached_unit_cycle",
         "//src/tessera:checkpoint_identity",
         "//src/tessera:fused",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/contract_cycle",
+        "//src/tessera:unit_artifact",
     ],
 )
 

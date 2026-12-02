@@ -166,12 +166,12 @@ def test_parse_unit_artifact_refuses_an_off_group_s6b_artifact_on_disk():
     written went through ``encode._pack_scales``, and
     ``test_every_committed_fixture_still_parses`` reads the whole legacy set
     back."""
-    import tessera.unit_artifact as unit_artifact
+    from tessera import unit_codec
 
     parsed = _fixture()
     off, _ = _widths(parsed.unit)
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(unit_artifact, "require_scale_groups",
+        patch.setattr(unit_codec, "require_scale_groups",
                       lambda *args, **kwargs: None, raising=False)
         _, _, blob = _build(parsed, off)
     with pytest.raises(
