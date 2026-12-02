@@ -1,9 +1,9 @@
 name: hosted gate
 
-# Bazel runs on BuildBuddy: the client on a Remote Bazel runner, every test on
-# remote execution or, for the runner lane, on that runner. This workflow keeps
-# what needs GitHub: queue-aware refs, Mergify scopes, the no-torch boundary
-# proofs and the required checks. See docs/bazel.md and docs/ci_gate.md.
+# The Bazel client runs on a BuildBuddy Remote Bazel runner. Tests run on the
+# remote executors or, for the runner lane, on that runner. This workflow
+# resolves queue commits and runs the no-torch boundary and required checks.
+# See docs/bazel.md and docs/ci_gate.md.
 #
 # Required checks keep their names. pr-gate (to enter the queue) comes from
 # ordinary pull requests; gate (to merge) comes from Mergify's batch drafts.
@@ -39,37 +39,19 @@ jobs:
       tests: ${{ steps.gate.outputs.tests }}
       base: ${{ steps.target.outputs.base }}
       head: ${{ steps.target.outputs.head }}
-      scopes_uploaded: ${{ steps.uploaded.outputs.scopes_uploaded }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - id: refs
-        name: Queue-aware base and head
-        uses: Mergifyio/gha-mergify-ci@392d123d84a27960993927aec1f2cbb059fb95c1 # v27
-        with:
-          action: scopes-git-refs
       - id: target
         name: Commits to test
         env:
-          REFS_BASE: ${{ steps.refs.outputs.base }}
-          REFS_HEAD: ${{ steps.refs.outputs.head }}
           MERGE: ${{ github.sha }}
-        # A batch draft tests its exact integrated head against Mergify's
-        # queue-aware base. An ordinary pull request tests GitHub's merge
-        # commit against its first parent, current master.
-        run: |
-          set -euo pipefail
-          if [ "$BATCH_DRAFT" = true ]; then
-            base="$REFS_BASE" head="$REFS_HEAD"
-          else
-            git fetch --quiet --no-tags origin "$MERGE"
-            base="$(git rev-parse "$MERGE^1")" head="$MERGE"
-          fi
-          echo "base=$base" >> "$GITHUB_OUTPUT"
-          echo "head=$head" >> "$GITHUB_OUTPUT"
+        run: >-
+          python3 tools/ci/remote_gate.py git-refs --event "$GITHUB_EVENT_PATH"
+          --batch-draft "$BATCH_DRAFT" --merge-sha "$MERGE"
       - id: gate
         name: Select and test on BuildBuddy
         env:
@@ -81,36 +63,6 @@ jobs:
         run: >-
           python3 tools/ci/remote_gate.py pr --base "$BASE" --head "$HEAD"
           --checkout "$CHECKOUT" --branch "$BRANCH"
-      - id: token
-        name: Require the Mergify token
-        if: always() && steps.gate.outputs.scopes_ready == 'true'
-        env:
-          MERGIFY_TOKEN: ${{ secrets.MERGIFY_TOKEN }}
-        # gha-mergify-ci skips scopes-upload and only warns when its token is empty.
-        run: |
-          if ! test -n "$MERGIFY_TOKEN"; then
-            echo "::error::MERGIFY_TOKEN is empty; scopes cannot reach Mergify."
-            exit 1
-          fi
-      - id: upload
-        name: Upload scopes
-        if: always() && steps.token.outcome == 'success'
-        uses: Mergifyio/gha-mergify-ci@392d123d84a27960993927aec1f2cbb059fb95c1 # v27
-        with:
-          action: scopes-upload
-          token: ${{ secrets.MERGIFY_TOKEN }}
-          scopes: ${{ steps.gate.outputs.scopes }}
-          all_scopes: ${{ steps.gate.outputs.all_scopes }}
-      - id: uploaded
-        if: always()
-        env:
-          OUTCOME: ${{ steps.upload.outcome }}
-        run: |
-          if [ "$OUTCOME" != success ]; then
-            echo "::error::No scope list reached Mergify; the gate cannot pass."
-            exit 1
-          fi
-          echo scopes_uploaded=true >> "$GITHUB_OUTPUT"
       - name: Explain fork artifact policy
         if: always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
         run: |
@@ -124,11 +76,9 @@ jobs:
       - id: artifact_scan
         name: Refuse to upload a secret
         if: always() && steps.scan_python.outcome == 'success' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-        # The scanner reads the values to look for from these variables; it
-        # prints names and paths only.
+        # The scanner reads the key from the environment. It prints only names and paths.
         env:
           BUILDBUDDY_API_KEY: ${{ secrets.BUILDBUDDY_API_KEY }}
-          MERGIFY_TOKEN: ${{ secrets.MERGIFY_TOKEN }}
         run: |
           mkdir -p gate-output
           if [ -z "${BUILDBUDDY_API_KEY:-}" ]; then
@@ -136,7 +86,7 @@ jobs:
             exit 1
           fi
           # Runs the byte-identical check_no_secret_leak.py in-process.
-          python3 tools/ci/bazel_gate.py scan-artifacts gate-output --require BUILDBUDDY_API_KEY --require MERGIFY_TOKEN
+          python3 tools/ci/bazel_gate.py scan-artifacts gate-output --require BUILDBUDDY_API_KEY
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always() && steps.artifact_scan.outcome == 'success' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
         with:
@@ -174,19 +124,15 @@ jobs:
           python -m pip install -r tools/ci/gate_requirements.txt
           python -c "import importlib.util; assert importlib.util.find_spec('torch') is None"
       - id: target
-        name: The base the Bazel job tests against
+        name: Commits to check
         env:
           MERGE: ${{ github.sha }}
         run: |
           set -euo pipefail
-          if [ "$BATCH_DRAFT" = true ]; then
-            head="$(git rev-parse HEAD)"
-          else
-            git fetch --quiet --no-tags origin "$MERGE"
+          python3 tools/ci/remote_gate.py git-refs --event "$GITHUB_EVENT_PATH" --batch-draft "$BATCH_DRAFT" --merge-sha "$MERGE"
+          if [ "$BATCH_DRAFT" = false ]; then
             git checkout --quiet --detach "$MERGE"
-            head="$MERGE"
           fi
-          echo "base=$(git rev-parse "$head^1")" >> "$GITHUB_OUTPUT"
       - name: No-torch boundary proofs
         env:
           BASE: ${{ steps.target.outputs.base }}
@@ -210,7 +156,7 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha }}
           sparse-checkout: tools/ci
           persist-credentials: false
-      - name: Require Bazel's verdict, scopes and the boundary job
+      - name: Require Bazel's verdict and the boundary job
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}
         run: python3 tools/ci/remote_gate.py aggregate
@@ -228,7 +174,7 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha }}
           sparse-checkout: tools/ci
           persist-credentials: false
-      - name: Require Bazel's verdict, scopes and the boundary job
+      - name: Require Bazel's verdict and the boundary job
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}
         run: python3 tools/ci/remote_gate.py aggregate
@@ -285,11 +231,9 @@ jobs:
       - id: artifact_scan
         name: Refuse to upload a secret
         if: always() && steps.scan_python.outcome == 'success' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-        # The scanner reads the values to look for from these variables; it
-        # prints names and paths only.
+        # The scanner reads the key from the environment. It prints only names and paths.
         env:
           BUILDBUDDY_API_KEY: ${{ secrets.BUILDBUDDY_API_KEY }}
-          MERGIFY_TOKEN: ${{ secrets.MERGIFY_TOKEN }}
         run: |
           mkdir -p gate-output
           if [ -z "${BUILDBUDDY_API_KEY:-}" ]; then
@@ -297,7 +241,7 @@ jobs:
             exit 1
           fi
           # Runs the byte-identical check_no_secret_leak.py in-process.
-          python3 tools/ci/bazel_gate.py scan-artifacts gate-output --require BUILDBUDDY_API_KEY --require MERGIFY_TOKEN
+          python3 tools/ci/bazel_gate.py scan-artifacts gate-output --require BUILDBUDDY_API_KEY
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always() && steps.artifact_scan.outcome == 'success' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
         with:
