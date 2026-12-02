@@ -213,17 +213,6 @@ __device__ __forceinline__ int run_end(const int* prefix, int s, int last, int r
     }
     return lo;
 }
-template<int P, bool Paired>
-__device__ __forceinline__ int routed_live_splits(const Params& p, unsigned items, unsigned tiles, int planned_splits) {
-#if defined(TESSERA_RDNA_GFX11)
-    constexpr bool kGfx11 = true;
-#else
-    constexpr bool kGfx11 = false;
-#endif
-    auto spec = make_split_cost_spec(p.groups, P, p.rows, p.routes, p.wgps, p.split_capacity,
-                                     planned_splits, p.lds_bytes, kGfx11, Paired);
-    return choose_splits<true>(int64_t(items) * tiles, spec);
-}
 #endif
 
 template<int L, int P, int NT, int MT, bool Dump, bool Residual>
@@ -594,7 +583,7 @@ inline hipError_t launch_reducer(Params p, LaunchShape shape, hipStream_t stream
         hipLaunchKernelGGL((reduce_splits<P, V>), dim3(unsigned(blocks < INT32_MAX ? blocks : INT32_MAX)),
                            dim3(128 / V), 0, stream, p, shape.splits, chunks);
     };
-    if (p.rows % 4 == 0 && uintptr_t(p.out) % 8 == 0 && uintptr_t(p.partials) % 16 == 0)
+    if (reducer_vec_width(p.rows, uintptr_t(p.out), uintptr_t(p.partials)) == 4)
         reduce(std::integral_constant<int, 4>{});
     else reduce(std::integral_constant<int, 1>{});
     return hipGetLastError();
@@ -696,7 +685,7 @@ DeviceLimits& device_limits(int device) {
         TORCH_CHECK(props.warpSize == 32, "RDNA requires wave32");
         limits.processors = props.multiProcessorCount;
         limits.cu_lds = props.sharedMemPerBlock;
-        limits.gfx11 = __builtin_strncmp(props.gcnArchName, "gfx1151", 7) == 0;
+        limits.gfx11 = tessera::rdna::is_gfx1151(props.gcnArchName);
         limits.cache.clear();
         previous = device;
     }
