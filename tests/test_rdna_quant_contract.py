@@ -1,8 +1,9 @@
 """Check the RDNA host implementation against the wire codecs and recorded groups."""
-from hashlib import sha256
+import importlib
 import json
 import os
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 from types import SimpleNamespace
@@ -123,55 +124,65 @@ def _local_include_closure(csrc: Path, entry: str) -> set[str]:
     return seen
 
 
-@pytest.mark.parametrize("module_name,entry", [
-    ("rdna_regdirect", "rdna_regdirect.cu"),
-    ("rdna_regdirect_bf16", "rdna_regdirect_bf16.cu"),
-    ("rdna_regdirect_a4", "rdna_regdirect_a4.cu"),
-])
-def test_rdna_regdirect_stages_and_hashes_transitive_includes(monkeypatch, tmp_path, module_name, entry):
+def test_rdna_regdirect_stages_and_hashes_transitive_includes(monkeypatch, tmp_path):
     torch = pytest.importorskip("torch")
     from torch.utils import cpp_extension
+    # Static imports keep all RDNA lane modules in hermetic Bazel runfiles; the actual
+    # roster is discovered from the package directory below (Rule 3).
     from tessera import rdna_quant, rdna_regdirect, rdna_regdirect_a4, rdna_regdirect_bf16
 
-    mod = {
-        "rdna_regdirect": rdna_regdirect,
-        "rdna_regdirect_bf16": rdna_regdirect_bf16,
-        "rdna_regdirect_a4": rdna_regdirect_a4,
-    }[module_name]
-    build = tmp_path / f"ext{rdna_quant.GUARDED_BUILD_SUFFIX}"
-    build.mkdir()
-    monkeypatch.setattr(cpp_extension, "_get_build_directory", lambda *a, **k: str(build))
+    assert (rdna_regdirect, rdna_regdirect_a4, rdna_regdirect_bf16)
+    pkg_dir = Path(rdna_quant.__file__).resolve().parent
+    csrc = pkg_dir / "serving" / "csrc"
+    lane_names = sorted(p.stem for p in pkg_dir.glob("rdna_regdirect*.py"))
+    assert lane_names, "expected at least one tessera.rdna_regdirect* module"
+
+    shadow_pkg = tmp_path / "shadow_pkg"
+    shadow_csrc = shadow_pkg / "serving" / "csrc"
+    shutil.copytree(csrc, shadow_csrc)
+    for p in shadow_csrc.iterdir():
+        if p.is_file():
+            p.chmod(0o644)
+    monkeypatch.setattr(rdna_quant, "__file__", str(shadow_pkg / "rdna_quant.py"))
     monkeypatch.setattr(rdna_quant, "ensure_toolchain_on_path", lambda *_: None)
     monkeypatch.setattr(torch.version, "hip", "7.1")
     monkeypatch.setattr(rdna_quant, "probed_platform_token", lambda *_: "gfx1151")
-    pinned = []
-    monkeypatch.setattr(rdna_quant, "pin_build_arch", lambda arch, _: pinned.append(arch))
     monkeypatch.setattr(cpp_extension, "load", lambda **settings: settings)
-    rdna_quant._load.cache_clear()
-    try:
-        call = mod._extension(SimpleNamespace(is_cuda=True, device="cuda:0"))
-    finally:
+
+    for module_name in lane_names:
+        mod = importlib.import_module(f"tessera.{module_name}")
+        build = tmp_path / f"{module_name}{rdna_quant.GUARDED_BUILD_SUFFIX}"
+        build.mkdir()
+        pinned = []
+        monkeypatch.setattr(cpp_extension, "_get_build_directory", lambda *a, _b=build, **k: str(_b))
+        monkeypatch.setattr(rdna_quant, "pin_build_arch", lambda arch, _, _p=pinned: _p.append(arch))
         rdna_quant._load.cache_clear()
-    assert pinned == ["gfx1151"]
-    assert call.get("keep_intermediates", True) is not False
-    assert call["sources"] == [str(build / entry)]
-    assert "--offload-arch=gfx1151" in call["extra_cuda_cflags"]
-    csrc = Path(mod.__file__).parent / "serving" / "csrc"
-    expected = _local_include_closure(csrc, entry)
-    staged = {p.name for p in build.iterdir() if p.is_file()}
-    assert expected <= staged, f"missing transitive headers: {expected - staged}"
-    for name in expected:
-        assert (build / name).read_bytes() == (csrc / name).read_bytes()
-    # Verify digest incorporates every staged source in the loader's order.
-    captured_sources = []
-    monkeypatch.setattr(rdna_quant, "_load", lambda arch, sources, flags: captured_sources.extend(sources))
-    mod._extension(SimpleNamespace(is_cuda=True, device="cuda:0"))
-    ordered = list(captured_sources)
-    if "rdna_wmma.cuh" not in ordered:
-        ordered.append("rdna_wmma.cuh")
-    assert set(ordered) == expected
-    digest = sha256(b"".join(sha256((csrc / name).read_bytes()).digest() for name in ordered)).hexdigest()
-    assert digest in call["name"]
+        try:
+            call = mod._extension(SimpleNamespace(is_cuda=True, device="cuda:0"))
+            assert pinned == ["gfx1151"]
+            assert call.get("keep_intermediates", True) is not False
+            assert len(call["sources"]) == 1
+            entry = Path(call["sources"][0]).name
+            assert call["sources"] == [str(build / entry)]
+            assert "--offload-arch=gfx1151" in call["extra_cuda_cflags"]
+            expected = _local_include_closure(shadow_csrc, entry)
+            staged = {p.name for p in build.iterdir() if p.is_file()}
+            assert expected <= staged, f"{module_name}: missing transitive headers: {expected - staged}"
+            for name in expected:
+                assert (build / name).read_bytes() == (shadow_csrc / name).read_bytes()
+            # Mutating any file in the transitive include closure must change the cache key.
+            for name in sorted(expected):
+                target = shadow_csrc / name
+                orig = target.read_bytes()
+                try:
+                    target.write_bytes(orig + b"\n// digest-probe\n")
+                    rdna_quant._load.cache_clear()
+                    mutated = mod._extension(SimpleNamespace(is_cuda=True, device="cuda:0"))
+                    assert mutated["name"] != call["name"], f"{module_name}: {name} not hashed into extension name"
+                finally:
+                    target.write_bytes(orig)
+        finally:
+            rdna_quant._load.cache_clear()
 
 
 def test_python_quantizers_on_rdna_device():

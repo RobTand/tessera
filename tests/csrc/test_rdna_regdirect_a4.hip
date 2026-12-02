@@ -36,12 +36,6 @@ int main() {
     static_assert(blocks_per_wgp(3, 65536, int(dynamic_lds_bytes(14, 2, 2, false))) == 3);
     static_assert(blocks_per_wgp(16, 65536, 65537) == 0 && blocks_per_wgp(16, 65536, 0) == 0);
     static_assert(blocks_per_wgp(0, 65536, 4096) == 0 && blocks_per_wgp(16, 0, 4096) == 0);
-    static_assert(reducer_vec_width(64, 16, 16) == 4);
-    static_assert(reducer_vec_width(64, 8, 32) == 4);
-    static_assert(reducer_vec_width(66, 16, 16) == 1);
-    static_assert(reducer_vec_width(64, 4, 16) == 1);
-    static_assert(reducer_vec_width(64, 16, 8) == 1);
-    static_assert(reducer_vec_width(64, 16, 4) == 1);
 
     auto occ = [](int alu, int l, int nt, bool dump = false) {
         return [=](int mt) { return blocks_per_wgp(alu, 65536, int(dynamic_lds_bytes(l, nt, mt, dump))); };

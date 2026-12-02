@@ -16872,13 +16872,6 @@ ts_py_library(
     data = [
         "//src/tessera:serving/csrc/rdna_quant.cu",
         "//src/tessera:serving/csrc/rdna_quant.cuh",
-        "//src/tessera:serving/csrc/rdna_regdirect.cu",
-        "//src/tessera:serving/csrc/rdna_regdirect.cuh",
-        "//src/tessera:serving/csrc/rdna_regdirect_a4.cu",
-        "//src/tessera:serving/csrc/rdna_regdirect_a4.cuh",
-        "//src/tessera:serving/csrc/rdna_regdirect_bf16.cu",
-        "//src/tessera:serving/csrc/rdna_regdirect_bf16.cuh",
-        "//src/tessera:serving/csrc/rdna_regdirect_common.cuh",
         "//src/tessera:serving/csrc/rdna_wmma.cuh",
         "//src/tessera:serving/runtime_contract.json",
         "csrc/test_rdna_primitives.hip",

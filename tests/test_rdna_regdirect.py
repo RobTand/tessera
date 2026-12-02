@@ -1,7 +1,6 @@
 """The Wave32 packer, independent window replay and native build boundary."""
 import ctypes
 from dataclasses import fields
-from hashlib import sha256
 import os
 from pathlib import Path
 import subprocess
