@@ -7,10 +7,15 @@ result into the required checks. Any doubt about what to test fails the gate.
 """
 from __future__ import annotations
 
+import hashlib
 import importlib.util
+import io
 import json
 from pathlib import Path
 import subprocess
+import threading
+from unittest.mock import Mock
+import urllib.error
 
 import pytest
 
@@ -113,6 +118,7 @@ class SelectedWorkspace(bazel_gate.Workspace):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps({'seconds': costs or {}}))
         self.checks, self.commands = [], []
+        self.command_exit = 0
 
     def ensure_commit(self, sha): pass
     def checkout(self, sha): pass
@@ -135,8 +141,8 @@ class SelectedWorkspace(bazel_gate.Workspace):
         if command[1] == 'test':
             Path(flags['--build_event_json_file']).write_text('\n'.join(json.dumps({
                 'id': {'testSummary': {'label': label}}, 'testSummary': {'overallStatus': 'PASSED'}})
-                for label in targets))
-        return 0
+                for label in targets if label.startswith('//tests:')))
+        return self.command_exit
 
 
 class SelectedArgs:
@@ -159,10 +165,12 @@ def test_selected_plan_uses_the_full_shard_count_and_time_budgets(tmp_path, monk
     costs.update(zip(SelectedWorkspace.population, overrides))
     ws = SelectedWorkspace(tmp_path, selected, costs)
     result = bazel_gate.gate_pr(ws, SelectedArgs.base, SelectedArgs.head, {})
-    assert ws.checks == ['inputs', SelectedArgs.base]
+    assert sorted(ws.checks) == [SelectedArgs.base, 'inputs']
     if count == 1:
         assert result['verdict'] == 'pass' and 'selected_plan' not in result
-        assert [labels for _, labels, _ in ws.commands] == [ws.population[:2], ['//pkg:bin', '//pkg:lib']]
+        assert [(kind, labels) for kind, labels, _ in ws.commands] == [
+            ('test', ['//pkg:bin', '//pkg:lib', *ws.population[:2]])]
+        assert {'--build_tests_only=false', '--test_tag_filters=-manual'} <= set(ws.commands[0][2])
         return
     assert 'selected_plan' in result, 'large impacted selection ran on one runner'
     assert ws.commands == []
@@ -273,7 +281,7 @@ def test_selected_shard_preserves_an_early_runner_error(selected_receipts, execu
     assert str(caught.value) == 'selected shard 1: git checkout exited 128'
 
 
-@pytest.mark.parametrize('mutation', [None, 'index', 'digest', 'base', 'mode'])
+@pytest.mark.parametrize('mutation', [None, 'bazel failure', 'index', 'digest', 'base', 'mode'])
 def test_selected_shard_cli_checks_its_assignment_before_cached_bazel(
         tmp_path, monkeypatch, selected_receipts, mutation):
     import shlex
@@ -286,6 +294,7 @@ def test_selected_shard_cli_checks_its_assignment_before_cached_bazel(
     argv = shlex.split(request['steps'][0]['run'])[2:]
     start = argv.index('--selected-shard')
     monkeypatch.setattr(bazel_gate.tempfile, 'tempdir', str(tmp_path))
+    if mutation == 'bazel failure': ws.command_exit = 1
     if mutation == 'index': argv[start + 1] = '2'
     if mutation == 'digest': argv[start + 2] = '1' * 64
     if mutation == 'base': argv[argv.index('--base') + 1] = 'c' * 40
@@ -293,14 +302,18 @@ def test_selected_shard_cli_checks_its_assignment_before_cached_bazel(
     code = bazel_gate.main(argv, workspace=ws)
     result = json.loads((tmp_path / 'gate-artifacts/gate-result.json').read_text())
     assert code == int(bool(mutation))
-    if mutation:
+    if mutation and mutation != 'bazel failure':
         assert result['error'] and ws.commands == []
     else:
         assert result['selected_shard'] == {'index': 0, 'count': 2, 'digest': plan['selected_plan']['digest']}
         assert [(kind, labels) for kind, labels, _ in ws.commands] == [
-            ('test', ['//tests:a']), ('build', ['//src:lib'])]
-        assert all('--nocache_test_results' not in cmd and '--noremote_accept_cached' not in cmd
-                   for _, _, cmd in ws.commands)
+            ('test', ['//src:lib', '//tests:a'])]
+        args = ws.commands[0][2]
+        assert {'--build_tests_only=false', '--test_tag_filters=-manual'} <= set(args)
+        assert '--nocache_test_results' not in args and '--noremote_accept_cached' not in args
+        assert result['failed'] == [] and result['bazel_exit'] == ws.command_exit
+        if ws.command_exit:
+            assert result['verdict'] == 'fail' and '//src:lib' in ' '.join(result['inputs'])
         assert ws.checks == []
 
 
@@ -658,9 +671,8 @@ def test_an_incomplete_artifact_with_a_secret_hit_still_fails(monkeypatch, artif
 
 
 @pytest.fixture
-def scanner_python_archive(monkeypatch):
-    import hashlib
-    import io
+def scanner_python_archive(monkeypatch, tmp_path):
+    monkeypatch.setattr(bazel_gate.tempfile, 'gettempdir', lambda: str(tmp_path))
     import tarfile
 
     payload = io.BytesIO()
@@ -734,7 +746,6 @@ def test_native_scanner_bootstrap_refuses_an_unknown_machine_before_download(
 
 def test_native_scanner_bootstrap_rejects_a_changed_archive_before_execution(
         monkeypatch, scanner_python_archive):
-    import io
     data, *_ = scanner_python_archive
     monkeypatch.setattr(bazel_gate.sys, 'version_info', (3, 12))
     monkeypatch.setattr(bazel_gate.urllib.request, 'urlopen', lambda *args, **kwargs: io.BytesIO(data + b'changed'))
@@ -744,11 +755,10 @@ def test_native_scanner_bootstrap_rejects_a_changed_archive_before_execution(
 
 
 def test_native_scanner_bootstrap_fails_closed_when_the_download_fails(monkeypatch, scanner_python_archive):
-    import urllib.error
     monkeypatch.setattr(bazel_gate.sys, 'version_info', (3, 12))
 
     def unavailable(*args, **kwargs):
-        raise urllib.error.URLError('synthetic download failure')
+        raise urllib.error.HTTPError('url', 403, 'denied', {}, None)
 
     monkeypatch.setattr(bazel_gate.urllib.request, 'urlopen', unavailable)
     monkeypatch.setattr(bazel_gate.os, 'execv', lambda *args: pytest.fail('unavailable interpreter executed'))
@@ -1234,3 +1244,213 @@ def test_generated_input_failure_matches_final_verdict(
         assert result['budget_warnings'] == [warning]
     else:
         assert result['full_populations']['amd64']['tests'] == ['//tests:test_wire']
+
+
+def test_input_commands_overlap_and_report_in_command_order(monkeypatch, capsys):
+    names = ['build_files.py', 'requirements.py', 'bazel_parity.py']
+    ready = threading.Barrier(len(names))
+
+    def run(command, **kwargs):
+        name = Path(command[1]).name
+        assert kwargs['stderr'] == bazel_gate.subprocess.STDOUT
+        ready.wait(timeout=8)
+        return bazel_gate.subprocess.CompletedProcess(command, 1, stdout=f'{name} diagnostic\n')
+
+    monkeypatch.setattr(bazel_gate.subprocess, 'run', run)
+    problems = bazel_gate.Workspace().inputs_check()
+    assert [row.splitlines()[-1] for row in capsys.readouterr().out.split('$ ') if row] == [
+        f'{name} diagnostic' for name in names]
+    assert [row.split(' exited 1: ')[1] for row in problems] == [f'{name} diagnostic' for name in names]
+
+
+def pipeline_workspace(mode='pr', impacted=('//tests:test_wire',)):
+    workspace = Mock(spec=bazel_gate.Workspace)
+    changed = '.bazelrc' if mode == 'fallback' else 'src/fixture/wire.py'
+    workspace.changes.return_value = {changed}, set()
+    workspace.used_sources.return_value = USED
+    workspace.bazel_diff.return_value = set(impacted)
+    workspace.tests.return_value = TESTS
+    workspace.inputs_check.return_value = []
+    workspace.graph_impact.return_value = None
+    workspace.build.return_value = True
+    return workspace
+
+
+@pytest.mark.parametrize('mode,failure', [
+    ('pr', None), ('pr', 'inputs'), ('pr', 'graph check'), ('pr', 'work'),
+    ('main', None), ('fallback', None)])
+def test_gate_joins_concurrent_work_at_head(mode, failure):
+    workspace = pipeline_workspace(mode)
+    stages = {'inputs', 'work'} if mode == 'main' else {'inputs', 'graph check', 'work'}
+    ready = threading.Barrier(len(stages))
+    finished = set()
+    error = bazel_gate.GateError('controlled failure')
+
+    def stage(name, result):
+        def run(*args):
+            assert workspace.checkout.call_args.args == ('head',)
+            ready.wait(timeout=8)
+            finished.add(name)
+            if name == failure:
+                raise error
+            return result
+        return run
+
+    workspace.inputs_check.side_effect = stage('inputs', [])
+    workspace.graph_impact.side_effect = stage('graph check', {'exit': 0})
+    workspace.test.side_effect = stage('work', ({'//tests:test_wire': 'PASSED'}, []))
+    workspace.full_plan.side_effect = stage('work', {'plan_digest': 'd' * 64, 'architectures': {
+        arch: [{'rules': sorted(TESTS), 'tests': sorted(TESTS)}] for arch in bazel_gate.CONFIGS}})
+    gate = bazel_gate.gate_main if mode == 'main' else bazel_gate.gate_pr
+    if failure:
+        with pytest.raises(bazel_gate.GateError) as caught:
+            gate(workspace, 'base', 'head', {})
+        assert caught.value is error
+    else:
+        assert gate(workspace, 'base', 'head', {})['inputs'] == []
+    assert finished == stages
+
+
+@pytest.mark.parametrize('selected,build_exit', [(True, 0), (True, 1), (False, 0), (False, 1)])
+def test_gate_builds_each_impacted_rule_in_one_bazel_command(monkeypatch, tmp_path, selected, build_exit):
+    rule, test = '//src:library', '//tests:test_wire'
+    workspace = pipeline_workspace(impacted=[rule, test] if selected else [rule])
+    runner = bazel_gate.Workspace(tmp_path)
+    calls = []
+
+    def run(*args, **kwargs):
+        flags = dict(arg.split('=', 1) for arg in args if '=' in arg)
+        calls.append((args[1], Path(flags['--target_pattern_file']).read_text().splitlines(), args))
+        if args[1] == 'test':
+            Path(flags['--build_event_json_file']).write_text(json.dumps({
+                'id': {'testSummary': {'label': test}}, 'testSummary': {'overallStatus': 'PASSED'}}))
+        return build_exit
+
+    monkeypatch.setattr(bazel_gate.tempfile, 'gettempdir', lambda: str(tmp_path))
+    runner.run = run
+
+    def test_command(*args, **kwargs):
+        result = runner.test(*args, **kwargs)
+        workspace.last_test_exit = runner.last_test_exit
+        return result
+
+    workspace.test.side_effect = test_command
+    workspace.build.side_effect = runner.build
+    result = bazel_gate.gate_pr(workspace, 'base', 'head', {})
+    assert len(calls) == 1, 'expected one Bazel invocation'
+    verb, patterns, args = calls[0]
+    assert (verb, patterns) == (('test', [rule, test]) if selected else ('build', [rule]))
+    if build_exit:
+        assert rule in ' '.join(result['inputs']), 'missing impacted build label'
+    assert ('--test_tag_filters=-manual' in args) is selected
+    assert ('--build_tests_only=false' in args) is selected
+    assert result['failed'] == []
+    assert result['verdict'] == ('fail' if build_exit else 'pass' if selected else 'skipped')
+    assert bazel_gate.passed(dict(result, mode='pr')) is (build_exit == 0)
+
+
+@pytest.mark.parametrize('http_status', [408, 429, 503])
+def test_verified_download_retries_only_transient_failures(monkeypatch, http_status):
+    data = b'complete download'
+    expected = hashlib.sha256(data).hexdigest()
+    http_error = urllib.error.HTTPError('https://fixture.invalid', http_status, '', {}, None)
+    open_url = Mock(side_effect=[http_error, TimeoutError(), urllib.error.URLError('offline'), io.BytesIO(data)])
+    monkeypatch.setattr(bazel_gate.urllib.request, 'urlopen', open_url)
+    waits = []
+    assert bazel_gate._download_verified('url', expected, sleep=waits.append) == data
+    assert waits == [1, 2, 4]
+    open_url.side_effect = [io.BytesIO(data + b'changed')]
+    with pytest.raises(bazel_gate.GateError, match='SHA256'):
+        bazel_gate._download_verified('url', expected, sleep=waits.append)
+    assert waits == [1, 2, 4]
+    open_url.side_effect = urllib.error.HTTPError('url', 618, '', {}, None)
+    with pytest.raises(OSError):
+        bazel_gate._download_verified('url', expected, sleep=waits.append)
+    assert open_url.call_count == 6 and waits == [1, 2, 4]
+    open_url.side_effect = TimeoutError()
+    with pytest.raises(TimeoutError):
+        bazel_gate._download_verified('url', expected, sleep=waits.append)
+    assert open_url.call_count == 10 and waits == [1, 2, 4]*2
+
+
+def test_cached_scanner_checks_the_extracted_tree_before_each_exec(monkeypatch, scanner_python_archive, tmp_path):
+    _, executable, requests, *_ = scanner_python_archive
+    monkeypatch.setattr(bazel_gate.sys, 'version_info', (3, 12))
+    processes = []
+    monkeypatch.setattr(bazel_gate.os, 'execv', lambda path, argv: processes.append(Path(path)))
+    bazel_gate.require_scan_python()
+    python = processes[-1]
+    inode = python.stat().st_ino
+    bazel_gate.require_scan_python()
+    assert processes == [python, python] and python.stat().st_ino == inode and len(requests) == 1
+    # An extra import changes the tree even if every archive member still matches.
+    injected = python.parent / 'unexpected.py'
+    injected.write_text('unexpected')
+    bazel_gate.require_scan_python()
+    assert not injected.exists()
+    python.write_bytes(b'x' * len(executable))
+    bazel_gate.require_scan_python()
+    assert processes[-1].read_bytes() == executable
+    outside = tmp_path / 'outside'
+    outside.write_bytes(b'outside')
+    python.unlink()
+    python.symlink_to(outside)
+    bazel_gate.require_scan_python()
+    assert not processes[-1].is_symlink() and outside.read_bytes() == b'outside'
+    marker, = tmp_path.rglob('.verified')
+    marker.unlink()
+    bazel_gate.require_scan_python()
+    assert marker.read_text() == hashlib.sha256(scanner_python_archive[0]).hexdigest()
+    private = marker.parent.parent
+    private.chmod(0o755)
+    with pytest.raises(bazel_gate.GateError):
+        bazel_gate.require_scan_python()
+    private.chmod(0o700)
+    original = private.rename(tmp_path / 'moved')
+    private.symlink_to(original)
+    with pytest.raises(bazel_gate.GateError):
+        bazel_gate.require_scan_python()
+    assert len(processes) == 6
+
+
+@pytest.mark.parametrize('interval,expected', [(None, [3, 15, 3, 3, 3, 5, 5]), (0.25, [0.25]*7)])
+def test_invocation_poll_schedule_counts_transient_errors(interval, expected):
+    client = Mock()
+    done = {'invocationStatus': remote_gate.DONE}
+    client.call.side_effect = [{}, remote_gate.RemoteError('transient'), *[{}]*5, {'invocation': [done]}]
+    waits = []
+    kwargs = {} if interval is None else {'interval': interval}
+    assert remote_gate.await_invocation(client, 'id', 200, clock=lambda: sum(waits), sleep=waits.append,
+                                        **kwargs) == done
+    assert waits == expected
+
+
+@pytest.mark.parametrize('recovers', [False, True])
+def test_poll_tolerates_45_seconds_of_consecutive_api_errors(recovers):
+    elapsed = []
+    client = Mock()
+    outage = remote_gate.RemoteError('HTTP 503')
+    done = {'invocationStatus': remote_gate.DONE}
+
+    def poll(*args):
+        if recovers and sum(elapsed) >= 45:
+            return {'invocation': [done]}
+        raise outage
+
+    client.call.side_effect = poll
+    options = dict(clock=lambda: sum(elapsed), sleep=elapsed.append)
+    if recovers:
+        assert remote_gate.await_invocation(client, 'id', 120, **options) == done
+    else:
+        with pytest.raises(remote_gate.RemoteError) as caught:
+            remote_gate.await_invocation(client, 'id', 120, **options)
+        assert caught.value is outage
+    assert sum(elapsed) == 45
+    elapsed.clear()
+    with pytest.raises(remote_gate.RemoteError):
+        remote_gate.await_invocation(client, 'id', 8, **options)
+    assert sum(elapsed) == 8
+    elapsed.clear()
+    with pytest.raises(remote_gate.RemoteError):
+        remote_gate.await_invocation(client, 'id', 120, interval=2, retries=1, **options)
+    assert elapsed == [2]

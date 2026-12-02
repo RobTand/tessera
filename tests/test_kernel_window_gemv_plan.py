@@ -222,6 +222,46 @@ def _repacked(cols: int, rate: int = 4, n_tiles: int = 2) -> kg.Repacked:
                        perm=torch.arange(cols, dtype=torch.int32), runs=runs, rates=(rate,))
 
 
+@pytest.mark.parametrize("reader", [kg._op_args, kg.decode_codes, kg.decode_values])
+@pytest.mark.parametrize("rate,bits,has_state,field", [
+    (4, 14, True, "start state"),
+    (3, 14, False, "column_rates"),
+    (4, 12, False, "window_bits"),
+], ids=["start-state", "rate-3", "width-12"])
+def test_legacy_reader_refuses_unit(monkeypatch, reader, rate, bits, has_state, field):
+    rep = _repacked(1, rate, n_tiles=1)
+    unit = kg.WindowGemvUnit(
+        rep, torch.ones(1 << bits, dtype=BF16), torch.ones(rep.rows), bits, kg.Plan(),
+        family="value" if reader is kg.decode_values else "e4m3",
+        codes_of_state=torch.zeros(1 << bits, dtype=torch.uint8),
+        initial_state=torch.ones(1, dtype=torch.int32) if has_state else None,
+    )
+    monkeypatch.setattr(kg, "_ext", lambda: pytest.fail("invalid unit reached the decoder"))
+    with pytest.raises(GrammarError, match=field):
+        reader(unit)
+
+
+def test_legacy_unit_cache_invalidates_on_mutation():
+    rep = _repacked(1, 4, n_tiles=1)
+    unit = kg.WindowGemvUnit(
+        rep, torch.ones(1 << 14, dtype=BF16), torch.ones(rep.rows), 14, kg.Plan(),
+        family="e4m3", codes_of_state=torch.zeros(1 << 14, dtype=torch.uint8),
+    )
+    kg._op_args(unit)
+    unit.rep.rates = (3,)
+    with pytest.raises(GrammarError, match="column_rates"):
+        kg._op_args(unit)
+    unit.rep.rates = (4,)
+    kg._op_args(unit)
+    unit.window_bits = 12
+    with pytest.raises(GrammarError, match="window_bits"):
+        kg._op_args(unit)
+    unit.window_bits = 14
+    unit.initial_state = torch.ones(1, dtype=torch.int32)
+    with pytest.raises(GrammarError, match="start state"):
+        kg._op_args(unit)
+
+
 def test_items_for_honours_the_plan_cap(monkeypatch):
     """``items_for`` cuts at ``min(plan.cols_per_item, max_item_cols(mt))`` -- the
     path an M=8 launch takes to the 128-column plan."""

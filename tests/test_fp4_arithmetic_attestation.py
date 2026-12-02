@@ -347,3 +347,54 @@ def test_packed_stock_qualification_without_device_evidence_refuses():
     with pytest.raises(FP4QualificationError, match="no measured arithmetic evidence"):
         derive_packed_stock_bound(1, k=256, global_scale=1, report=stock_fixture_report(),
             device="unmeasured device", physical_device="fixture-device", shape=(1, 64, 256))
+
+
+def test_reviewed_t4_qualification_requires_whole_atoms():
+    report = fixture_report()
+    report.update(arithmetic_qualified=True, reviews=dict(kernels_parent=True, independent=True))
+    args = dict(device="CPU test fixture", physical_device="fixture-device",
+                comparison="exact_represented_operands")
+    assert require_t4_device_qualification(report, **args, k=64, shape=(1, 8, 64)) == report["contract"]
+    for k in (1, 65):
+        with pytest.raises(FP4QualificationError, match="64-column atom"):
+            require_t4_device_qualification(report, **args, k=k, shape=(1, 8, k))
+
+
+@pytest.mark.parametrize("field,bad", [
+    ("operand_magnitude_upper", True), ("operand_magnitude_upper", float("inf")),
+    ("operand_magnitude_upper", -1), ("operand_magnitude_upper", 3.0),
+    ("exact_bound", None), ("exact_bound", "-1"), ("exact_bound", "1"),
+    ("exact_coefficient", 1), ("exact_coefficient", "0"), ("exact_coefficient", "1/0"),
+    ("native_atoms", True), ("native_atoms", 0), ("native_atoms", 3),
+    ("reference_steps", 512.0), ("reference_steps", 128),
+    ("magnitude_block_contract", {}), ("model", "unknown"), ("whole_dot_roundings_max", 128),
+    ("matched_kernels", []), ("status", "qualified"), ("arithmetic_qualified", True),
+    ("native_arithmetic_qualified", True), ("atol", 1.0),
+    ("coherent_forgery", "1/2"),
+])
+def test_derived_stock_receipt_rejects_invalid_evidence(field, bad):
+    from tessera.fp4_arithmetic import fp64_magnitude_contract, require_derived_stock_qualification
+
+    scope = dict(device="CPU test fixture", physical_device="fixture-device")
+    stock = stock_fixture_report()["stock_reference"]
+    contract = fp64_magnitude_contract(stock, shape=(1, 64, 256), device=scope["device"])
+    u = Fraction(1, 2**24)
+    native = (1 + Fraction(65, 2**35) + 2*u)**4 - 1
+    reference = Fraction(512, 2**23 - 512)
+    coeff = ((1 + native) * (1 + u)**2 - 1 + u) / (1 - u) + reference
+    receipt = dict(scope, schema="tessera.packed_stock_arithmetic_bound.v1",
+        status="attested_contract_pending_reviews", arithmetic_qualified=False, native_arithmetic_qualified=False,
+        supported_comparison="float32_stock_reference", operand_magnitude_upper=2.0, weight_global_exponent=0,
+        exact_bound=str(2 * coeff), exact_coefficient=str(coeff), native_atoms=4, reference_steps=512,
+        native_coefficient=str(native), ratio_formation=str(u), activation_division=str(u),
+        output_multiplication_roundoff=str(u), reference_gamma=str(reference), magnitude_roundings_max=256,
+        magnitude_gamma=str(Fraction(256, 2**52 - 256)), magnitude_block_contract=contract)
+    assert require_derived_stock_qualification(receipt, **scope) == receipt
+    if field in contract:
+        receipt["magnitude_block_contract"] = dict(contract, **{field: bad})
+    elif field == "coherent_forgery":
+        receipt.update(exact_coefficient=bad, exact_bound="1")
+    else:
+        receipt[field] = bad
+    with pytest.raises(FP4QualificationError):
+        require_derived_stock_qualification(receipt, **scope)

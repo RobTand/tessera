@@ -642,6 +642,21 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "multi_term_nvfp4",
+    srcs = [
+        "multi_term_nvfp4.py",
+    ],
+    data = [
+        "serving/csrc/multi_term_nvfp4.cu",
+    ],
+    deps = [
+        ":__init___cycle",
+        ":serving/__init__",
+        ":serving/backend",
+    ],
+)
+
+ts_py_library(
     name = "native_identity",
     srcs = [
         "native_identity.py",
@@ -678,6 +693,7 @@ ts_py_library(
         ":serving/telemetry",
         ":window_gemm",
         ":window_gemm_grouped",
+        ":window_geometry",
     ],
 )
 
@@ -1331,6 +1347,7 @@ ts_py_library(
         ":dev_mode",
         ":load_built",
         ":serving/__init__",
+        ":serving/backend",
         ":serving/contract_cycle",
         ":serving/ext",
         ":serving/flags",
@@ -1688,6 +1705,23 @@ ts_py_library(
     data = [
         "decode.py",
         "encode.py",
+    ],
+)
+
+ts_py_library(
+    name = "sm86_regdirect",
+    srcs = [
+        "sm86_regdirect.py",
+    ],
+    data = [
+        "serving/csrc/sm86_regdirect.cu",
+    ],
+    deps = [
+        ":__init___cycle",
+        ":jit_build_lock",
+        ":regdirect_routed",
+        ":serving/__init__",
+        ":serving/backend",
     ],
 )
 

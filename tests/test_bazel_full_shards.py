@@ -377,7 +377,7 @@ def test_runner_uses_pattern_files_and_retains_bazel_exit(tmp_path, monkeypatch,
 
     def run(*command, **options):
         if command[1] == 'query':
-            assert command == ('bazel', 'query', '//...', '--output=xml', '--keep_going=false')
+            assert command == ('bazel', 'query', '//...', '--output=xml', '--keep_going=false', '--lockfile_mode=error')
             return XML
         calls.append(command)
         return 1

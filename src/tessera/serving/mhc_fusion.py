@@ -61,7 +61,15 @@ SOURCE = "mhc_fused.cu"
 #: TileLang compiles the stock post/pre with ``-O3`` and no fast math (pass config
 #: ``tl.enable_fast_math`` defaults off); the stock SASS has IEEE division and full
 #: ``expf``. Matching that is part of the arithmetic contract; no fast math here.
-FLAGS = ("-O3", "-std=c++17", "--threads", "1", "-gencode=arch=compute_121a,code=sm_121a")
+def build_flags(token: str) -> tuple[str, ...]:
+    from .backend import offload_flags
+
+    if not token.startswith("sm_") or int(token[3:]) < 80:
+        raise ValueError(f"mHC TF32 MMA and cp.async require sm_80 or later, got {token}")
+    # Keep the original GB10 flags so its build ID and cache key stay identical.
+    return ("-O3", "-std=c++17", "--threads", "1",
+            *offload_flags(token, joined=True, arch_specific=token == "sm_121"))
+
 
 #: The vLLM modules the rebind reads or replaces, in digest order.
 MODULES = (
@@ -128,14 +136,17 @@ class MhcFusedLibrary:
 
         from . import ext
 
+        from .backend import probed_platform_token
+
         nvcc = ext._nvcc_for_build()
         if not nvcc or not ext.toolchain_report(torch)["complete"]:
             raise RuntimeError("mHC fusion build requires the complete resolved CUDA/ninja toolchain")
+        self.flags = build_flags(probed_platform_token(None, torch))
         self.nvcc_version = subprocess.check_output([nvcc, "--version"], text=True)
         source = source_path()
         self.source_sha256 = hashlib.sha256(source.read_bytes()).hexdigest()
         self.build_id = hashlib.sha256(
-            (self.source_sha256 + repr(FLAGS) + self.nvcc_version).encode()).hexdigest()
+            (self.source_sha256 + repr(self.flags) + self.nvcc_version).encode()).hexdigest()
         self.name = f"{MODULE_PREFIX}{self.build_id[:16]}"
         if build_directory is None:
             from torch.utils.cpp_extension import _get_build_directory
@@ -144,7 +155,7 @@ class MhcFusedLibrary:
         Path(build_directory).mkdir(parents=True, exist_ok=True)
         predicted_path = Path(build_directory) / f"{self.name}.so"
         built = load(name=self.name, sources=[str(source)], build_directory=build_directory,
-                     extra_cuda_cflags=list(FLAGS), extra_cflags=["-O3"],
+                     extra_cuda_cflags=list(self.flags), extra_cflags=["-O3"],
                      is_python_module=False, verbose=False)
         seal_check("predicted mHC library path", predicted_path.resolve(), Path(built).resolve(),
                    where=__name__,
@@ -241,6 +252,9 @@ def decline_reason(x: Any, residual: Any, post_layer_mix: Any, comb_res_mix: Any
         if not tensor.is_cuda or tensor.dtype != dtype or tensor.numel() != numel \
                 or not tensor.is_contiguous() or tensor.device != residual.device:
             return "dtype, device, layout or size is not the kernel's"
+    for name, tensor in (("x", x), ("residual", residual), ("fn", fn), ("norm_weight", norm_weight)):
+        if tensor.data_ptr() % 16:
+            return f"{name} requires 16-byte alignment"
     return None
 
 
@@ -275,11 +289,19 @@ def fused_post_pre(lib: MhcFusedLibrary, kernels: Any, x: Any, residual: Any, po
         residual_cur.data_ptr(), post_mix.data_ptr(), comb_mix.data_ptr(), layer_input.data_ptr(),
         part.data_ptr(), sqrsum.data_ptr(), tokens, int(splits),
         rms_eps, hc_pre_eps, hc_sinkhorn_eps, hc_post_mult_value, norm_eps, int(sinkhorn_repeat),
-        None if clocks is None else clocks.data_ptr(), 0)
+        None, 0)
     ctas = grid if grid is not None else default_grid(torch, dev)
     params.tm = tile if tile is not None else tile_tokens(tokens, ctas)
-    grid = min(-(-tokens // params.tm), ctas)
-    lib.launch(params, grid, torch.cuda.current_stream(dev).cuda_stream)
+    tiles = -(-tokens // params.tm)
+    if clocks is not None:
+        if (not isinstance(clocks, torch.Tensor) or not clocks.is_cuda or clocks.device != dev
+                or clocks.dtype != torch.int64 or not clocks.is_contiguous()
+                or clocks.numel() < tiles * 5 or clocks.data_ptr() % 8):
+            raise ValueError(f"clocks requires at least {tiles * 5} contiguous int64 elements "
+                             f"on {dev} with 8-byte alignment")
+        params.clocks = clocks.data_ptr()
+    with torch.cuda.device(dev):
+        lib.launch(params, min(tiles, ctas), torch.cuda.current_stream(dev).cuda_stream)
     return (residual_cur.view(*outer, HC_MULT, HIDDEN), post_mix.view(*outer, HC_MULT, 1),
             comb_mix.view(*outer, HC_MULT, HC_MULT), layer_input.view(*outer, HIDDEN))
 

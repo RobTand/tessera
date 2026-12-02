@@ -709,8 +709,8 @@ ROUTE_LAUNCHES: dict[str, tuple[dict, ...]] = {
 #: SYMBOL, _DECODER_NATIVE_ROUTED_FUSED_WINDOW_E4M3MMA)`` and ``(FUSED_WINDOW_
 #: DENSE_SYMBOL, _DECODER_NATIVE_FUSED_WINDOW_DENSE_E4M3MMA)`` (library
 #: ``tessera_routed_fused_mma_e4m3``, ``mma.sync.m16n8k32.e4m3.e4m3.f32``),
-#: which entered here at v46 and became the E4M3 family's default dispatch
-#: (``TESSERA_FUSED_E4M3_MMA`` unset or ``e4m3``).  Leaving this set is per
+#: which entered here at v46 and became the default dispatch on sm_89 and later
+#: for E4M3.  Leaving this set is per
 #: pair and ``contract._validate_cell_executes`` has no image axis, so the
 #: library's lane (``column_rates`` and ``column_rates_routed_moe`` 1..8)
 #: puts both pairs in all six E4M3 cells at once, and each cell's image had

@@ -255,7 +255,7 @@ def test_an_encoded_artifact_declares_exactly_one_terminal():
     a capability of the layout and container layers -- ``layout.build_terminal``
     prices a rung, ``container.parse`` resolves a byte length against the
     declared rungs -- and the tests that exercise a legal truncation lay their
-    three-rung artifact out directly (``tests/conftest.py::make_artifact``).
+    three-rung artifact out directly (``artifact_fixtures.make_artifact``).
     No **encode** produces one: ``build_unit_artifact`` writes
     ``terminals=(terminal,)``, so a written unit has exactly one legal length
     and every truncation of it is refused.

@@ -36,7 +36,7 @@ python3 -I /home/rob/tmp/bazel-wave2/tools/bbrun.py test \
   //tests:test_alphabet //tests:test_alphabet.bytes
 ```
 
-- Prefer targeted tests. Keep development runs at one Tessera invocation in flight with `--jobs=16` after all configs. Full sweeps require the migration lead's slot. The gate-fallback exception below does not apply to development runs.
+- Prefer targeted tests. Keep development runs at one Tessera invocation in flight with `--jobs=16` after all configs. Full sweeps require the migration lead's slot.
 - For arm64, use `--arch arm64` and `--config=remote-arm64` together. Never use `--cloud`.
 - Read the invocation's terminal verdict, logs and final required-key scan. An uncached proof also requires TestRunner execution metadata on dl380g10 for amd64 or sparky/sparklina for arm64. Target summaries alone do not establish execution.
 - Use local Bazel only for short queries, with `--max_idle_secs=300`. Development tests use the approved BuildBuddy route above, admitted Flux jobs or GitHub-hosted CI. Under the recorded migration exception, new Tessera work must not start using PrismaBuild again.
@@ -77,8 +77,9 @@ The same applies after you add a module or an import, or a fixture a test reads.
 ## Full shard plans
 
 For fallback and post-merge runs, `tools/ci/full_shard_plan.py` reads the live
-Bazel query at the tested commit. It partitions all eligible rules and tests
-into six disjoint shards per architecture. Both architectures use the
+Bazel query at the tested commit. The query uses `--lockfile_mode=error` so a
+stale module lock fails the plan. The planner partitions all eligible rules
+and tests into six disjoint shards per architecture. Both architectures use the
 `seconds` map in `tools/ci/full_target_durations.json`.
 `gate_partition.py` assigns the longest tests first. For unmeasured tests, it
 uses the nearest-rank p90, or one second if the inventory is empty or its p90
@@ -101,6 +102,9 @@ Each shard can take at most one sixth of the eligible amd64 test count, rounded 
 The gate also divides the selected test seconds by one sixth of the full population's estimated seconds.
 It rounds each count up and uses the larger one, limited by six and the number of selected tests.
 An individual test stays on one runner. The planner balances the tests by duration and assigns each impacted build rule once.
+The initial runner and each selected shard combine their assigned tests and build rules in one Bazel command.
+For mixed assignments, `--build_tests_only=false --test_tag_filters=-manual` builds manual tests and excludes them from execution.
+A failed command lists its assigned build rules. A build-only selection uses `bazel build`.
 Selected shards accept cached results. Full shards run uncached.
 
 Each PR controller permits up to six concurrent runs with `--jobs=16` each. Post-merge runs stay serial.
@@ -137,7 +141,7 @@ Most tests run on BuildBuddy's remote executors. An executor has a few CPUs of a
 
 The approved client supplies authentication. Never place credentials in a command line, test environment or uploaded event file.
 
-Artifact uploads use Python 3.14's standard-library zstd decoder and the byte-identical vendored scanner. Native runners select a pinned CPython 3.14.0 build 20251014 archive by `uname -m` (`x86_64` or `aarch64`), verify its SHA256 from Astral uv 0.9.5 metadata, then replace the gate process in place. This needs no pip and gives no key to a child. Other machines fail closed. Bazel's test interpreters remain unchanged. The gate and seeded-breaks harness share one scan-and-publish boundary: scan fixed `gate-artifacts` staging, then publish it to the runner's automatic upload directory. Both entrypoints select the same scanner runtime. Hosted scans use `gate-output`. Any file still reported as not scanned is excluded with a diagnostic, and the remaining set must pass a clean second scan. Secret hits and unknown scanner diagnostics fail and clear the upload set.
+Artifact uploads use Python 3.14's standard-library zstd decoder and the byte-identical vendored scanner. Native runners select a pinned CPython 3.14.0 build 20251014 archive by `uname -m` (`x86_64` or `aarch64`), verify its SHA256 from Astral uv 0.9.5 metadata, and cache the extraction in a private directory. Before reuse, the runner verifies the cached archive and compares the installed tree with it. It then replaces the gate process in place. This needs no pip and gives no key to a child. Other machines fail closed. Bazel's test interpreters remain unchanged. The gate and seeded-breaks harness share one scan-and-publish boundary: scan fixed `gate-artifacts` staging, then publish it to the runner's automatic upload directory. Both entrypoints select the same scanner runtime. Hosted scans use `gate-output`. Any file still reported as not scanned is excluded with a diagnostic, and the remaining set must pass a clean second scan. Secret hits and unknown scanner diagnostics fail and clear the upload set.
 
 Native history hydration requires the standard Remote Bazel clone's object-pack directory at `.git/objects/pack`; an unexpected Git pack location fails closed before marker cleanup. Directory reads use explicit checkout anchors and cleanup consumes the already enumerated path list. The unnamed-directory-read ratchet stays at 117 modules and 172 sites. Its only exemption is the exact path and SHA256 of the byte-identical vendored third-party scanner, not repository code. A changed byte or another path counts again.
 
