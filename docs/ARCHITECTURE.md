@@ -603,7 +603,7 @@ The [Wave 1 measurement](measurements/2026-12-01-nvfp4-multi-term-reevaluation.m
 
 `tessera.regdirect_routed` owns the register-direct routed T-8 kernel (`serving/csrc/regdirect_routed.cu`).
 Each warp decodes its own MMA A fragment from the fragment wire and never stages decoded weights in shared memory.
-It serves the e4m3 family at a 14-bit window with the row-scale epilogue, at R3, R4 and their k-step mix.
+It serves the e4m3 family at a 14-bit window with the row-scale epilogue, at R2 through R5 (`tessera.fragment_wire.FRAGMENT_RATES`) and any two-rate k-step mix (using 12 history lanes for R2 and 8 for R3 through R5, derived from `tessera.fragment_wire.history_lanes`).
 Today's LUT class kernel stays the default. This kernel is selected nowhere until it passes G3 v2 and an end-to-end serve.
 `build_layer(gate, up, down, classes, device, *, top_k, max_tokens)` reads the class build's full storage-ordered bundles.
 It returns `parameters["regdirect"]`, one tuple of tensors per mode in `PAYLOAD_FIELDS` order, and a tensor-free `RegDirectClassKernel`.
@@ -620,7 +620,7 @@ Each expert must spend exactly its class rung. A per-column (Bresenham) mixed ru
 `kernel_window_gemv.unpack_tile_words` is the inverse of the tile-order repack that the bundles hold.
 The opaque operation `tessera::routed_regdirect_classes` takes nine planes per mode and accepts the two original scratch lists for call compatibility.
 Input weighting requires one route per token. The SwiGLU clamp preserves NaNs in both BF16-rounded projections.
-The native launch checks tensor devices, buffer sizes, strides, alignment and writable overlap before submitting work.
+The native launch checks tensor devices, buffer sizes, strides, alignment and writable overlap before submitting work; outside CUDA graph capture it also validates each expert's unpacked `(ra, rb, ksa)` rate profile and rate-implied wire/history sizes on host with `TORCH_CHECK`, while the device kernels dispatch explicitly over `R in {2, 3, 4, 5}` with a fail-closed guard rather than falling back to R3 (closing [issue 1907](https://github.com/RobTand/tessera/issues/1907)).
 Only the first route superblock of an active expert writes its decoded weight dump.
 Its resource registry entry holds only streams, events and the tensor-free binding. The LUT planes stay loaded:
 they retire only with a serving default switch, after G3 v2, an end-to-end serve and Rob's approval.
@@ -766,7 +766,7 @@ The final tile contains zero codes outside the declared rows.
 The reference decode returns native E4M3 bytes, with gate rows before up rows.
 It does not apply row scales.
 The byte audit covers encoded BODY bits, fragment words, history size, and decoded bytes for every rate in `FRAGMENT_RATES` (R2 through R5).
-The stage-1 `regdirect_routed` build accepts `STAGE1_RATES = (3, 4)` and refuses R2 and R5 before kernel launch.
+The stage-1 `regdirect_routed` build derives `SUPPORTED_RATES = FRAGMENT_RATES` (`(2, 3, 4, 5)`) and `history_lanes` from `tessera.fragment_wire` and fails closed with `GrammarError` (Python) or `TORCH_CHECK` (native eager launch) on unsupported rates, three-rate experts, or out-of-range k-step splits before kernel launch.
 This module does not change the encoder, disk format, or selected serving path.
 
 Re-stamped 2026-10-07 for the producer correction in issue #1018.

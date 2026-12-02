@@ -2494,6 +2494,10 @@ ts_py_library(
     srcs = [
         "regdirect_stage1/fragment_synth.py",
     ],
+    deps = [
+        "//src/tessera:__init___cycle",
+        "//src/tessera:fragment_wire",
+    ],
 )
 
 ts_py_library(
