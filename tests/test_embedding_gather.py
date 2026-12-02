@@ -279,6 +279,11 @@ def test_rank_receipt_and_method_replay(resident_config, paired_wire, index, sta
     assert bool(named) == (stop > start)
     member, = parse_fused(wire.numpy().tobytes())
     ref = read_unit_artifact(member.blob).bfloat16()
+    def check_mask_input(module, args, kwargs):
+        ids = args[0] if args else kwargs["input_"]
+        assert not ids.is_neg(), "vLLM's compiled TP mask reads physical token IDs"
+
+    rank.register_forward_pre_hook(check_mask_input, with_kwargs=True)
     for device in (["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]):
         rank.to(device)
         source = torch.tensor([0, 32, 63, 41, 33, 64, 55, 95], device=device).reshape(2, 2, 2)
@@ -289,7 +294,7 @@ def test_rank_receipt_and_method_replay(resident_config, paired_wire, index, sta
             def expected(logical):
                 cpu = logical.cpu()
                 return ref[cpu].masked_fill(~((cpu >= start) & (cpu < stop))[..., None], 0)
-            assert torch.equal(rank(data).cpu(), expected(known))
+            assert torch.equal(rank(input_=data).cpu(), expected(known))
             if device == "cuda":
                 graph = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(graph):

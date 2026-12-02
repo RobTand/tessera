@@ -12,7 +12,7 @@ Each rank keeps the bits for its original vocabulary rows and the WINDOW history
 Each lookup reads the window ending at the requested tuple. T4 selects the row within the E2M1 pair and applies the LUT16 group scale.
 T8 and T16 apply the channel scale. The reader checks the BODY bit count, the LUT scale count and each index in a short LUT before taking a rank slice.
 The gather casts the result to the embedding output dtype.
-vLLM masks nonlocal IDs and reduces rank outputs. A global range check precedes this mask. Padding has no wire rows.
+vLLM masks nonlocal IDs and reduces rank outputs. The loader's forward hook checks the global range and resolves lazy-negative ID views before the compiled mask reads them. Padding has no wire rows.
 
 The manifest counts the serialized container and each rank's resident tensor bytes. Pricing rounds the vocabulary up to a multiple of 64 and divides it evenly across TP ranks.
 Before allocation, the loader checks the live model's tie setting, padded vocabulary size, partition width and original row interval.
