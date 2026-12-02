@@ -66,6 +66,10 @@ def register() -> None:
             if get_quantization_config(method) is not TesseraConfig:
                 raise
 
+    from .stock_nvfp4_t2 import install as install_stock_nvfp4_t2
+
+    install_stock_nvfp4_t2()
+
     from .endpoint_runtime import install as install_endpoint_observer
 
     install_endpoint_observer()

@@ -433,6 +433,16 @@ def test_the_packaged_contract_loads_and_validates(contract):
     assert contract["quant_method"]["accepted"] == contract["supported_quant_methods"]
 
 
+def test_v74_requires_the_fused_activation_field(contract):
+    doc = copy.deepcopy(contract)
+    del doc["fused_module"]["fields"]["activation_contract"]
+    doc["contract_version"] = 73
+    validate_serving_contract(doc)
+    doc["contract_version"] = 74
+    with pytest.raises(ValueError, match=r"fused_module\.fields.*activation_contract"):
+        validate_serving_contract(doc)
+
+
 def test_the_file_is_reachable_through_importlib_resources():
     """A producer resolves it by package, never by repo-root arithmetic --
     and without importing torch (``contract.py`` imports only ``json``; the

@@ -625,6 +625,27 @@ For 128+128 at one and four requests, candidate TTFT exceeded the slower Wave 6 
 The Wave 6 serves differed by 1.11 and 3.03 ms, respectively. One batch per cell cannot resolve a serving regression at that scale.
 The earlier Wave 6 serve beat the candidate on tokens per joule in all four batches. The cause of the served decode output differences remains unknown. [Wave 7 measurements and verification](measurements/2026-12-02-nvfp4-wave7-prefill-gb10.md#measurements-after-the-driver-update)
 
+### Stock-layout NVFP4 routed serving
+
+The general vLLM plugin installs the T2 adapter on the inspected IMG-N weight converter.
+At load it checks the stock method, runner, device, parallel sizes, activation and weight layout.
+The adapter accepts single-device BF16 SiLU experts on SM121 with shared gate/up global scales.
+It retains the original packed parameters and views the linear scales as bytes.
+It calculates both weight multipliers and binds the native library before graph capture.
+Ineligible layers use the original stock converter with their original parameters.
+
+The routed operator is `tessera::stock_nvfp4_routed_moe_t2`.
+Its decoder is `stock_nvfp4_multi_term_t2`. It uses two `e2m1_group16_ue4m3_dynamic_t2` terms.
+The forward uses the router's weights, indices and device padding mask on the current stream.
+For IMG-N ShortConv layers in the same model, the adapter copies the stock profile result to the caller's output.
+
+An observer can enable per-layer counters before capture. The reducer reports calls and token counts.
+The two projection kernels report `[w13_hi, w13_lo, w2_hi, w2_lo]` for active logical routes.
+One output tile counts each active logical route. Its low counter tests the consuming kernel's low-term predicate (`act1 >= 0`).
+The stock T2 serve retains the device assertion on nonfinite active rows in `multi_term_nvfp4.cu`.
+The uninstrumented kernels omit the votes and atomic additions.
+The [GB10 promotion receipt](measurements/2026-12-02-stock-nvfp4-t2-promotion.md) records each layer's counts during eager execution and full graph replay.
+
 ## Register-direct routed kernel (stage 1; not selected)
 
 `tessera.regdirect_routed` owns the register-direct routed T-8 kernel (`serving/csrc/regdirect_routed.cu`).
@@ -6740,7 +6761,7 @@ The identity pass-through has the ID `bf16_unquantized`.
 | E2M1x2 | `e2m1_group16_ue4m3_static` | `e2m1_group16_ue4m3_dynamic_t2` |
 | E4M3 | `fp8_per_token_dynamic` | `e4m3_per_row_unfloored_t2` |
 
-**Checkpoint selection (contract v73).** A quantized entry in
+**Checkpoint selection (contract v74).** A quantized entry in
 `tessera.serving_plan.v1` can set `activation_contract`. Fused q/k/v and gate/up
 members must agree. Each routed stack selects one operator for both GEMMs.
 Before encoding, the exporter checks the resolved ID against each platform's
@@ -6789,7 +6810,9 @@ ROCm receipts bind a `gfx<hex>` platform to the measured `gcn_arch` and a ROCm o
 The `row_terms_v1` vectors encode inputs as flat row-major four-digit BF16 words.
 Each term carries contiguous logical `codes_hex` and one eight-digit `row_scale_f32_bits` word per row.
 NVFP4 adds `group_scales_hex`. Each vector names the backend, op and SHA-256 of the loaded library.
-Retain that library for verification. A fresh CUDA build in the same image can have a different SHA-256.
+Verify with the retained library. Rebuilding in the same image can change the SHA-256.
+Order 2 retained its libraries under `/mnt/shared/flux-jobs/prismaquant-tessera-order2-cLYRKw81/extensions/`.
+Order 4 retained the v73 NVFP4 library under `/mnt/shared/flux-jobs/prismaquant-tessera-2189-MSrSyDaU/extensions/`.
 The generator publishes single rows, their ordered batch and the batch with padding at both ends.
 It also compares reversed, split and padded batches with the single-row outputs.
 A GB10 produced eight NVFP4 vectors and nine FP8 vectors. For the BF16 row starting
@@ -6799,11 +6822,13 @@ A device-vector receipt qualifies the quantizer at its measured scope. Serving c
 
 Cell lookup resolves an omitted activation ID to the family default and an omitted graph mode to `none`.
 A graph request requires `full_replay`. Nondefault operators and full replay add their names to the cell ID.
-The empty `stock_activation_overrides` table mirrors `ext.STOCK_ACTIVATION_OVERRIDES`.
+Contract v73 publishes the stock NVFP4 T2 override in `stock_activation_overrides` (#2189).
+The table mirrors `ext.STOCK_ACTIVATION_OVERRIDES`.
 Each entry names the checkpoint's `stock_quant_method`, activation operator, stock target, loader and evidence.
-The nonempty `qualified_runtime` object scopes the override to a measured runtime.
+The `qualified_runtime` object names the measured platform, immutable image and SHA-256 of each inspected Python module.
+The installer checks the four source files. Weight preparation checks the device. The image reference identifies the measured environment.
 The stock method, operator, runtime and library prefix together identify an override.
-An optional library specifies its source, prefix, basename glob and match rule.
+An optional library specifies its source, prefix, basename glob and match rule. Its optional `library.source_sha256` holds the lowercase SHA-256 of the source.
 Distinct activation scopes can share the same library declaration.
 The validator checks for filename collisions across all three library registries.
 
@@ -6811,7 +6836,7 @@ The required library is `tessera_routed_fused_e2m1`, built from
 `serving/csrc/routed_fused_window.cu` for sm_121a. It uses the block-scaled
 FP4 instruction `mma.sync.kind::mxf4nvf4.block_scale.scale_vec::4X`
 with E2M1 operands, UE4M3 group scales, and FP32 accumulation.
-Preparation copies the activation global and checks that each FP32 weight global / activation global ratio is finite and positive.
+T1 preparation copies the activation global and checks that each FP32 weight global / activation global ratio is finite and positive.
 Each routed E2M1 launch creates its own zero counter on the caller's stream; the adapter retains no persistent counter table.
 The BF16, E4M3 and E2M1 SwiGLU clamps preserve NaN in either projection.
 The decoder reads the packed WINDOW words directly; no whole-weight stock
@@ -6827,6 +6852,26 @@ geometry before costly preparation. K is a multiple of 64 and at least
 multiple of 128; down rows are a multiple of 256. Gate/up must share a tile
 stride, but their column permutations can differ. Each projection has one
 expert stride; the down projection can use an independent rate.
+
+The WINDOW library also implements `e2m1_group16_ue4m3_dynamic_t2` for dense and routed weights.
+It quantizes each BF16 row twice, using its FP32 residual for the second term.
+Each term has one FP32 multiplier per input row and one UE4M3 scale per 16 columns.
+The BF16 dense and routed wrappers compute the multipliers over the columns on their rank.
+A caller that quantizes over full logical K passes the same row multipliers to each rank with its slice of codes and group scales.
+Eight logical rows occupy one 16-row MMA tile. Each low term occupies the physical row eight positions after its high term.
+Both partners use the same decoded weight tile and the existing activation ring.
+A 64-row superblock holds 32 logical routes. A partial superblock executes both terms for each active row.
+The rate-8 gate/up launch still requests 93,648 bytes of dynamic shared memory.
+
+The consumer multiplies each FP32 dot by its role's weight global and the reciprocal of its term's row multiplier in FP64.
+It processes one accumulator fragment at a time to keep the FP64 epilogue in registers.
+It adds the terms before direct BF16 rounding. Weighted down applies the route weight before rounding the route.
+Split-K stores an FP32 pair per output and reduces both partners in split order before scaling.
+Routed T2 quantizes the BF16 SwiGLU output again before down. Token reduction keeps its fixed route order.
+Optional INT64 counters record the high and low terms consumed by the epilogue in `scaled_term`.
+Dense counts each logical row. Routed counts each route once at the gate write and once at down.
+The bit-exact and dense random parity tests check term staging and partner-row copies.
+T2 requires finite positive weight globals and refuses static activation scales.
 
 The native dense and routed entries derive the exact word slot from K and the tile word count.
 Each expert's word slice must hold every padded tile. A tile contains 512 BF16/E4M3 weight rows or 1,024 E2M1 weight rows.

@@ -2836,6 +2836,7 @@ ts_py_library(
         "test_route_grid_and_census_guard.py",
         "test_route_trace.py",
         "test_routed_fused_e2m1.py",
+        "test_routed_fused_e2m1_t2.py",
         "test_routed_fused_window.py",
         "test_routed_gate_direct_vllm.py",
         "test_routed_gate_framing.py",
@@ -2939,6 +2940,7 @@ ts_py_library(
         "test_stock_declared_format.py",
         "test_stock_input_scale_join.py",
         "test_stock_interface.py",
+        "test_stock_nvfp4_t2.py",
         "test_stock_shard_scheduling.py",
         "test_suite_container_native.py",
         "test_suite_deadline.py",
@@ -5290,6 +5292,8 @@ ts_py_library(
         "//src/tessera:serving/source_identity",
         "//src/tessera:serving/sp_tile_overlap",
         "//src/tessera:serving/stock_interface",
+        "//src/tessera:serving/stock_nvfp4_native",
+        "//src/tessera:serving/stock_nvfp4_t2",
         "//src/tessera:serving/telemetry",
         "//src/tessera:serving/timing_panel",
         "//src/tessera:serving/topology",
@@ -11179,6 +11183,7 @@ ts_py_library(
         "test_route_grid_and_census_guard.py",
         "test_route_trace.py",
         "test_routed_fused_e2m1.py",
+        "test_routed_fused_e2m1_t2.py",
         "test_routed_fused_window.py",
         "test_routed_gate_direct_vllm.py",
         "test_routed_gate_framing.py",
@@ -11280,6 +11285,7 @@ ts_py_library(
         "test_stock_declared_format.py",
         "test_stock_input_scale_join.py",
         "test_stock_interface.py",
+        "test_stock_nvfp4_t2.py",
         "test_stock_shard_scheduling.py",
         "test_suite_container_native.py",
         "test_suite_deadline.py",
@@ -11934,6 +11940,8 @@ ts_py_library(
         "//src/tessera:serving/source_identity.py",
         "//src/tessera:serving/sp_tile_overlap.py",
         "//src/tessera:serving/stock_interface.py",
+        "//src/tessera:serving/stock_nvfp4_native.py",
+        "//src/tessera:serving/stock_nvfp4_t2.py",
         "//src/tessera:serving/timing_panel.py",
         "//src/tessera:serving/topology.py",
         "//src/tessera:serving/weights_mapper.py",
@@ -15291,6 +15299,8 @@ ts_py_library(
         "//src/tessera:serving/source_identity.py",
         "//src/tessera:serving/sp_tile_overlap.py",
         "//src/tessera:serving/stock_interface.py",
+        "//src/tessera:serving/stock_nvfp4_native.py",
+        "//src/tessera:serving/stock_nvfp4_t2.py",
         "//src/tessera:serving/telemetry.py",
         "//src/tessera:serving/timing_panel.py",
         "//src/tessera:serving/topology.py",
@@ -15584,6 +15594,7 @@ ts_py_library(
         "//src/tessera:serving/moe_route",
         "//src/tessera:serving/nvfp4_moe_route",
         "//src/tessera:serving/projection_routes",
+        "//src/tessera:serving/stock_nvfp4_t2",
         "//tools:__init__",
         "//tools:check_wheel",
     ],
@@ -19783,6 +19794,52 @@ ts_py_library(
 )
 
 ts_py_test(
+    name = "test_routed_fused_e2m1_t2",
+    path = "tests/test_routed_fused_e2m1_t2.py",
+    library = ":test_routed_fused_e2m1_t2_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_routed_fused_e2m1_t2.bytes",
+    path = "tests/test_routed_fused_e2m1_t2.py",
+    library = ":test_routed_fused_e2m1_t2_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_routed_fused_e2m1_t2_lib",
+    srcs = [
+        "test_routed_fused_e2m1_t2.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:alphabet",
+        "//src/tessera:compact_prep",
+        "//src/tessera:decode",
+        "//src/tessera:errors",
+        "//src/tessera:export",
+        "//src/tessera:manifest",
+        "//src/tessera:multi_term_nvfp4",
+        "//src/tessera:native_window_moe",
+        "//src/tessera:routed_fused_e2m1",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/nvfp4_moe_route",
+        "//src/tessera:serving/residency",
+        "//src/tessera:unit_artifact",
+        ":fused_bound",
+    ],
+)
+
+ts_py_test(
     name = "test_routed_fused_window",
     path = "tests/test_routed_fused_window.py",
     library = ":test_routed_fused_window_lib",
@@ -23244,6 +23301,7 @@ ts_py_library(
         "//src/tessera:serving/mla_sparse_sm120",
         "//src/tessera:serving/projection_routes",
         "//src/tessera:serving/scheme",
+        "//src/tessera:serving/stock_nvfp4_t2",
     ],
 )
 
@@ -23570,6 +23628,7 @@ ts_py_library(
         "//src/tessera:serving/glm53_nope",
         "//src/tessera:serving/mla_sparse_sm120",
         "//src/tessera:serving/projection_routes",
+        "//src/tessera:serving/stock_nvfp4_t2",
     ],
 )
 
@@ -23849,6 +23908,7 @@ ts_py_library(
         "//src/tessera:serving/glm53_graphs",
         "//src/tessera:serving/mla_sparse_sm120",
         "//src/tessera:serving/projection_routes",
+        "//src/tessera:serving/stock_nvfp4_t2",
     ],
 )
 
@@ -24245,6 +24305,7 @@ ts_py_library(
         "//src/tessera:serving/mla_sparse_sm120",
         "//src/tessera:serving/projection_routes",
         "//src/tessera:serving/scheme",
+        "//src/tessera:serving/stock_nvfp4_t2",
         "//src/tessera:serving/telemetry",
     ],
 )
@@ -24366,6 +24427,7 @@ ts_py_library(
         "//src/tessera:serving/glm53_graphs",
         "//src/tessera:serving/mla_sparse_sm120",
         "//src/tessera:serving/projection_routes",
+        "//src/tessera:serving/stock_nvfp4_t2",
     ],
 )
 
@@ -24613,6 +24675,7 @@ ts_py_library(
         "//src/tessera:serving/source_identity.py",
         "//src/tessera:serving/sp_tile_overlap.py",
         "//src/tessera:serving/stock_interface.py",
+        "//src/tessera:serving/stock_nvfp4_native.py",
         "//src/tessera:serving/timing_panel.py",
         "//src/tessera:serving/topology.py",
         "//src/tessera:serving/weights_mapper.py",
@@ -24634,6 +24697,7 @@ ts_py_library(
         "//src/tessera:serving/moe_route",
         "//src/tessera:serving/native_ops",
         "//src/tessera:serving/nvfp4_moe_route",
+        "//src/tessera:serving/stock_nvfp4_t2",
         "//src/tessera:serving/telemetry",
     ],
 )
@@ -26224,6 +26288,47 @@ ts_py_library(
         "//src/tessera:stock",
         "//src/tessera:unit_artifact",
         ":box_artifacts",
+    ],
+)
+
+ts_py_test(
+    name = "test_stock_nvfp4_t2",
+    path = "tests/test_stock_nvfp4_t2.py",
+    library = ":test_stock_nvfp4_t2_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_stock_nvfp4_t2.bytes",
+    path = "tests/test_stock_nvfp4_t2.py",
+    library = ":test_stock_nvfp4_t2_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_stock_nvfp4_t2_lib",
+    srcs = [
+        "test_stock_nvfp4_t2.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/config",
+        "//src/tessera:serving/endpoint_runtime",
+        "//src/tessera:serving/flags",
+        "//src/tessera:serving/glm53_graphs",
+        "//src/tessera:serving/mla_sparse_sm120",
+        "//src/tessera:serving/projection_routes",
+        "//src/tessera:serving/stock_nvfp4_native",
+        "//src/tessera:serving/stock_nvfp4_t2",
     ],
 )
 
@@ -29459,6 +29564,7 @@ ts_py_library(
         "//src/tessera:serving/glm53_graphs",
         "//src/tessera:serving/mla_sparse_sm120",
         "//src/tessera:serving/projection_routes",
+        "//src/tessera:serving/stock_nvfp4_t2",
         ":vllm_stub_support",
     ],
 )
@@ -30238,6 +30344,7 @@ ts_py_library(
         "//src/tessera:serving/glm53_graphs",
         "//src/tessera:serving/mla_sparse_sm120",
         "//src/tessera:serving/projection_routes",
+        "//src/tessera:serving/stock_nvfp4_t2",
     ],
 )
 

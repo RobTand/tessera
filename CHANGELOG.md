@@ -1,5 +1,16 @@
 # Changelog
 
+## 2026-12-02 Checkpoint activation selection (contract v74, #2185)
+
+All members of a fused module must use the same activation operator.
+The exporter writes `tessera_activation_v1` when a selected operator requires it.
+T1-only checkpoints keep `tessera`. The plugin registers both names.
+
+## 2026-12-02 Stock NVFP4 routed T2 on SM121 (contract v73)
+
+Contract v73 publishes the IMG-N compressed-tensors override, its four inspected module hashes and its native source hash.
+The eight NVFP4 row-term vectors name the retained SM121 library.
+
 ## 2026-12-02 Frozen two-term activation contract (v72, #2176)
 
 The `activation_operators` table defines four quantizers. The `supported_quant_methods` list names their checkpoint methods.
