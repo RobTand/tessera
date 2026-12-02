@@ -120,15 +120,12 @@ def _load(token):
                                    *offload_flags(token, joined=True, arch_specific=True)])
 
 
-def quantize_nvfp4_multi_term_cuda(x, num_terms, *, is_padding=None):
-    """Read each active BF16 element once. Active rows check finiteness on each launch."""
+def quantize_nvfp4_multi_term_cuda(x, num_terms):
+    """Read each BF16 element once. Checks finiteness on each launch."""
     _input(x, num_terms)
     if not x.is_cuda or x.dtype != torch.bfloat16:
         raise ValueError("x must be CUDA BF16")
-    pad = _padding(is_padding, x.shape[0], x.device)
-    if pad is None:
-        return _extension(x.device).quantize(x, num_terms)
-    return _extension(x.device).quantize_masked(x, num_terms, pad)
+    return _extension(x.device).quantize(x, num_terms)
 
 
 def _weights(weight, name="weight"):
@@ -208,6 +205,8 @@ def _validate_routed_moe(
     _activation(activation)
     _input(x, num_terms)
     m, k = x.shape
+    if m > 65535:
+        raise ValueError("m must be <= 65535")
     pad = _padding(is_padding, m, x.device)
     counter = _call_counter(call_counter, x.device)
     if (topk_ids.ndim != 2 or topk_ids.shape[0] != m or topk_ids.shape[1] < 1
