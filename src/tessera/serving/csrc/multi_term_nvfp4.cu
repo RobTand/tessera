@@ -31,7 +31,7 @@ __device__ float decode(uint8_t code, float s, float a) {
     return fmaxf(-FLT_MAX, fminf(FLT_MAX, __fdiv_rn(float(val) * s, a)));
 }
 
-template<int K, int Lanes>
+template<int K, int Lanes, bool SwiGLU = false>
 __global__ void quantize_pairs(const __nv_bfloat16 *x, uint8_t *q, uint8_t *sf,
                                float *globals, const bool *is_padding, int32_t *active_m1,
                                int rows, int row_div, int terms) {
@@ -58,9 +58,20 @@ __global__ void quantize_pairs(const __nv_bfloat16 *x, uint8_t *q, uint8_t *sf,
     float lo[pairs], hi[pairs], peak = 0;
     #pragma unroll
     for (int j = 0; j < pairs; ++j) {
-        int64_t i = int64_t(r) * K + 2 * (j * Lanes + lane);
-        lo[j] = __bfloat162float(x[i]);
-        hi[j] = __bfloat162float(x[i + 1]);
+        if constexpr (SwiGLU) {
+            int64_t g_idx = int64_t(r) * (2 * K) + 2 * (j * Lanes + lane);
+            int64_t u_idx = g_idx + K;
+            float gl = __bfloat162float(x[g_idx]);
+            float gh = __bfloat162float(x[g_idx + 1]);
+            float ul = __bfloat162float(x[u_idx]);
+            float uh = __bfloat162float(x[u_idx + 1]);
+            lo[j] = __bfloat162float(__float2bfloat16(__fmul_rn(__fdiv_rn(gl, 1.f + expf(-gl)), ul)));
+            hi[j] = __bfloat162float(__float2bfloat16(__fmul_rn(__fdiv_rn(gh, 1.f + expf(-gh)), uh)));
+        } else {
+            int64_t i = int64_t(r) * K + 2 * (j * Lanes + lane);
+            lo[j] = __bfloat162float(x[i]);
+            hi[j] = __bfloat162float(x[i + 1]);
+        }
         CUDA_KERNEL_ASSERT(isfinite(lo[j]) && isfinite(hi[j]) && "x must be finite");
         peak = fmaxf(peak, fmaxf(fabsf(lo[j]), fabsf(hi[j])));
     }
@@ -98,6 +109,7 @@ __global__ void quantize_pairs(const __nv_bfloat16 *x, uint8_t *q, uint8_t *sf,
     }
 }
 
+template<bool SwiGLU = false>
 __global__ void quantize_row(const __nv_bfloat16 *x, uint8_t *q, uint8_t *sf,
                              float *globals, const bool *is_padding, int32_t *active_m1,
                              int rows, int row_div, int k, int terms) {
@@ -119,7 +131,15 @@ __global__ void quantize_row(const __nv_bfloat16 *x, uint8_t *q, uint8_t *sf,
     if (active_m1 && row == 0 && lane == 0) active_m1[0] = 1;
     float peak = 0;
     for (int i = lane; i < k; i += THREADS) {
-        const float v = __bfloat162float(x[int64_t(row) * k + i]);
+        float v;
+        if constexpr (SwiGLU) {
+            int64_t g_idx = int64_t(row) * (2 * k) + i;
+            float g = __bfloat162float(x[g_idx]);
+            float u = __bfloat162float(x[g_idx + k]);
+            v = __bfloat162float(__float2bfloat16(__fmul_rn(__fdiv_rn(g, 1.f + expf(-g)), u)));
+        } else {
+            v = __bfloat162float(x[int64_t(row) * k + i]);
+        }
         CUDA_KERNEL_ASSERT(isfinite(v) && "x must be finite");
         residual[i] = v;
         peak = fmaxf(peak, fabsf(v));
@@ -157,28 +177,33 @@ __global__ void quantize_row(const __nv_bfloat16 *x, uint8_t *q, uint8_t *sf,
     }
 }
 
+template<bool SwiGLU = false>
 void launch_quantize(const __nv_bfloat16 *input, uint8_t *q, uint8_t *sf, float *a,
                      const bool *is_padding, int32_t *active_m1, int rows, int row_div, int k, int terms,
                      int device, cudaStream_t stream) {
     if (k == 1024) {
-        quantize_pairs<1024, 512><<<rows, 512, 0, stream>>>(input, q, sf, a, is_padding, active_m1, rows, row_div, terms);
+        quantize_pairs<1024, 512, SwiGLU><<<rows, 512, 0, stream>>>(
+            input, q, sf, a, is_padding, active_m1, rows, row_div, terms);
     } else if (k == 1792) {
-        quantize_pairs<1792, 896><<<rows, 896, 0, stream>>>(input, q, sf, a, is_padding, active_m1, rows, row_div, terms);
+        quantize_pairs<1792, 896, SwiGLU><<<rows, 896, 0, stream>>>(
+            input, q, sf, a, is_padding, active_m1, rows, row_div, terms);
     } else if (k == 2048) {
-        quantize_pairs<2048, 1024><<<rows, 1024, 0, stream>>>(input, q, sf, a, is_padding, active_m1, rows, row_div, terms);
+        quantize_pairs<2048, 1024, SwiGLU><<<rows, 1024, 0, stream>>>(
+            input, q, sf, a, is_padding, active_m1, rows, row_div, terms);
     } else if (k == 4096) {
-        quantize_pairs<4096, 1024><<<rows, 1024, 0, stream>>>(input, q, sf, a, is_padding, active_m1, rows, row_div, terms);
+        quantize_pairs<4096, 1024, SwiGLU><<<rows, 1024, 0, stream>>>(
+            input, q, sf, a, is_padding, active_m1, rows, row_div, terms);
     } else {
         int max_shared = 0;
         C10_CUDA_CHECK(cudaDeviceGetAttribute(&max_shared, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
         cudaFuncAttributes attr;
-        C10_CUDA_CHECK(cudaFuncGetAttributes(&attr, quantize_row));
+        C10_CUDA_CHECK(cudaFuncGetAttributes(&attr, quantize_row<SwiGLU>));
         TORCH_CHECK(int64_t(k) <= int64_t(max_shared - attr.sharedSizeBytes) / int64_t(sizeof(float)),
                     "K exceeds the on-chip residual capacity on this device");
         if (k * sizeof(float) > attr.maxDynamicSharedSizeBytes)
-            C10_CUDA_CHECK(cudaFuncSetAttribute(quantize_row, cudaFuncAttributeMaxDynamicSharedMemorySize,
+            C10_CUDA_CHECK(cudaFuncSetAttribute(quantize_row<SwiGLU>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                                 max_shared - attr.sharedSizeBytes));
-        quantize_row<<<rows, THREADS, k * sizeof(float), stream>>>(
+        quantize_row<SwiGLU><<<rows, THREADS, k * sizeof(float), stream>>>(
             input, q, sf, a, is_padding, active_m1, rows, row_div, k, terms);
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -411,22 +436,15 @@ __global__ void build_expert_worklist(const IdxT *topk_ids, const bool *is_paddi
     }
 }
 
-__device__ __nv_bfloat16 swiglu_bf16(double gate_val, double up_val) {
-    float g = __bfloat162float(__double2bfloat16(gate_val));
-    float u = __bfloat162float(__double2bfloat16(up_val));
-    float s = __fdiv_rn(g, 1.f + expf(-g));
-    return __float2bfloat16(__fmul_rn(s, u));
-}
-
-template<int T, bool M1, bool Bulk>
-__global__ void routed_w13_swiglu(
+template<int T, bool M1, bool Bulk, bool IsW13>
+__global__ void routed_proj(
     const uint8_t *q, const uint8_t *sf, const float *a,
     const uint8_t *wq, const uint8_t *ws, const float *wg,
     const int32_t *topk_ids,
     const int32_t *chunk_expert, const int32_t *chunk_count,
     const int32_t *chunk_routes, const int32_t *num_chunks,
-    __nv_bfloat16 *inter,
-    int m, int top_k, int n, int k, int experts,
+    __nv_bfloat16 *out,
+    int act_rows, int top_k, int n, int k, int experts,
     int64_t wg_expert_stride, int64_t wg_row_stride) {
     constexpr int routes = capacity(T);
     const int lane = threadIdx.x % 32, g = lane / 4, sub = lane % 4;
@@ -436,137 +454,8 @@ __global__ void routed_w13_swiglu(
     if constexpr (M1) {
         if (num_chunks && num_chunks[0] == 0) return;
         int eid = topk_ids[blockIdx.z];
-        CUDA_KERNEL_ASSERT(eid >= 0 && eid < experts && "topk_ids out of range");
+        if constexpr (IsW13) CUDA_KERNEL_ASSERT(eid >= 0 && eid < experts && "topk_ids out of range");
         e = eid;
-        cnt = 1;
-        base_route = int(blockIdx.z);
-    } else {
-        if (int(blockIdx.z) >= num_chunks[0]) return;
-        e = chunk_expert[blockIdx.z];
-        cnt = chunk_count[blockIdx.z];
-        base_route = chunk_routes[int64_t(blockIdx.z) * routes];
-    }
-    const int cols = min(8, n - col);
-    const int64_t gate_row_base = int64_t(e) * (2 * n) + col;
-    const int64_t up_row_base = gate_row_base + n;
-    if constexpr (Bulk) {
-        if (lane == 0) {
-            asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" :: "l"(wq + gate_row_base * (k / 2)), "r"(cols * (k / 2)));
-            asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" :: "l"(ws + gate_row_base * (k / 16)), "r"(cols * (k / 16)));
-            asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" :: "l"(wq + up_row_base * (k / 2)), "r"(cols * (k / 2)));
-            asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" :: "l"(ws + up_row_base * (k / 16)), "r"(cols * (k / 16)));
-        }
-    } else {
-        constexpr int prefetch_bytes = 64;
-        for (int64_t off = lane * prefetch_bytes; off < int64_t(cols) * (k / 2); off += 32 * prefetch_bytes) {
-            asm volatile("prefetch.global.L2 [%0];" :: "l"(wq + gate_row_base * (k / 2) + off));
-            asm volatile("prefetch.global.L2 [%0];" :: "l"(wq + up_row_base * (k / 2) + off));
-        }
-        for (int64_t off = lane * prefetch_bytes; off < int64_t(cols) * (k / 16); off += 32 * prefetch_bytes) {
-            asm volatile("prefetch.global.L2 [%0];" :: "l"(ws + gate_row_base * (k / 16) + off));
-            asm volatile("prefetch.global.L2 [%0];" :: "l"(ws + up_row_base * (k / 16) + off));
-        }
-    }
-    int64_t act0 = -1, act1 = -1;
-    int out_route0 = -1, out_route1 = -1;
-    {
-        int r0 = g, slot0 = r0 % routes, term0 = r0 / routes;
-        if (slot0 < cnt && term0 < T) {
-            int ridx = M1 ? int(blockIdx.z) : chunk_routes[int64_t(blockIdx.z) * routes + slot0];
-            out_route0 = ridx;
-            act0 = int64_t(term0) * m + (M1 ? 0 : (ridx / top_k));
-        }
-        int r1 = g + 8, slot1 = r1 % routes, term1 = r1 / routes;
-        if (slot1 < cnt && term1 < T) {
-            int ridx = M1 ? int(blockIdx.z) : chunk_routes[int64_t(blockIdx.z) * routes + slot1];
-            out_route1 = ridx;
-            act1 = int64_t(term1) * m + (M1 ? 0 : (ridx / top_k));
-        }
-    }
-    const int64_t base = M1 ? 0 : int64_t(base_route / top_k);
-    const int64_t low = act0 >= 0 ? act0 : base;
-    const int64_t high = act1 >= 0 ? act1 : low;
-    const int64_t scale_row = sub == 0 ? low : high;
-    const int64_t gate_weight = int64_t(e) * (2 * n) + min(col + g, n - 1);
-    const int64_t up_weight = gate_weight + n;
-    float dg[4] = {}, du[4] = {};
-    const uint16_t zero = 0;
-    for (int i = 0; i < k; i += 64) {
-        uint32_t av[4], bvg[2], bvu[2];
-        const uint8_t *lo = q + low * (k / 2) + i / 2 + 4 * sub;
-        const uint8_t *hi = q + high * (k / 2) + i / 2 + 4 * sub;
-        av[0] = word(lo); av[2] = word(lo + 16);
-        av[1] = word(hi); av[3] = word(hi + 16);
-        const uint8_t *pg = wq + gate_weight * (k / 2) + i / 2 + 4 * sub;
-        const uint8_t *pu = wq + up_weight * (k / 2) + i / 2 + 4 * sub;
-        bvg[0] = word(pg); bvg[1] = word(pg + 16);
-        bvu[0] = word(pu); bvu[1] = word(pu + 16);
-        uint32_t sa = 0, sbg = 0, sbu = 0;
-        if (sub < 2) sa = word(sf + scale_row * (k / 16) + i / 16);
-        if (sub == 0) {
-            sbg = word(ws + gate_weight * (k / 16) + i / 16);
-            sbu = word(ws + up_weight * (k / 16) + i / 16);
-        }
-        asm volatile(
-            "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 "
-            "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},{%10},{%11,%12},{%13},{%14,%15};"
-            : "+f"(dg[0]), "+f"(dg[1]), "+f"(dg[2]), "+f"(dg[3])
-            : "r"(av[0]), "r"(av[1]), "r"(av[2]), "r"(av[3]), "r"(bvg[0]), "r"(bvg[1]),
-              "r"(sa), "h"(zero), "h"(zero), "r"(sbg), "h"(zero), "h"(zero));
-        asm volatile(
-            "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 "
-            "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},{%10},{%11,%12},{%13},{%14,%15};"
-            : "+f"(du[0]), "+f"(du[1]), "+f"(du[2]), "+f"(du[3])
-            : "r"(av[0]), "r"(av[1]), "r"(av[2]), "r"(av[3]), "r"(bvu[0]), "r"(bvu[1]),
-              "r"(sa), "h"(zero), "h"(zero), "r"(sbu), "h"(zero), "h"(zero));
-    }
-    const int64_t inv_row = sub == 0 ? act0 : sub == 1 ? act1 : -1;
-    double inv_val = inv_row >= 0 ? 1.0 / double(a[inv_row]) : 0.0;
-    double inv0 = __shfl_sync(FULL, inv_val, 0, 4);
-    double inv1 = __shfl_sync(FULL, inv_val, 1, 4);
-    #pragma unroll
-    for (int j = 0; j < 2; ++j) {
-        const int c = col + 2 * sub + j;
-        float w_gate = c < n ? wg[e * wg_expert_stride + c * wg_row_stride] : 0.f;
-        float w_up = c < n ? wg[e * wg_expert_stride + (n + c) * wg_row_stride] : 0.f;
-        double vg0 = act0 >= 0 ? double(dg[j]) * w_gate * inv0 : 0.0;
-        double vg1 = act1 >= 0 ? double(dg[2 + j]) * w_gate * inv1 : 0.0;
-        double vu0 = act0 >= 0 ? double(du[j]) * w_up * inv0 : 0.0;
-        double vu1 = act1 >= 0 ? double(du[2 + j]) * w_up * inv1 : 0.0;
-        if constexpr (T == 1) {
-            if (act0 >= 0 && c < n) inter[int64_t(out_route0) * n + c] = swiglu_bf16(vg0, vu0);
-            if (act1 >= 0 && c < n) inter[int64_t(out_route1) * n + c] = swiglu_bf16(vg1, vu1);
-        } else {
-            double sg = vg0 + vg1;
-            double su = vu0 + vu1;
-            if constexpr (T >= 3) {
-                sg += __shfl_down_sync(FULL, sg, 16);
-                su += __shfl_down_sync(FULL, su, 16);
-            }
-            if (g < routes && g < cnt && c < n)
-                inter[int64_t(out_route0) * n + c] = swiglu_bf16(sg, su);
-        }
-    }
-}
-
-template<int T, bool M1, bool Bulk>
-__global__ void routed_w2(
-    const uint8_t *q, const uint8_t *sf, const float *a,
-    const uint8_t *wq, const uint8_t *ws, const float *wg,
-    const int32_t *topk_ids,
-    const int32_t *chunk_expert, const int32_t *chunk_count,
-    const int32_t *chunk_routes, const int32_t *num_chunks,
-    __nv_bfloat16 *route_out,
-    int total_routes, int n, int k, int experts,
-    int64_t wg_expert_stride, int64_t wg_row_stride) {
-    constexpr int routes = capacity(T);
-    const int lane = threadIdx.x % 32, g = lane / 4, sub = lane % 4;
-    const int col = (blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32) * 8;
-    if (col >= n) return;
-    int e, cnt, base_route;
-    if constexpr (M1) {
-        if (num_chunks && num_chunks[0] == 0) return;
-        e = topk_ids[blockIdx.z];
         cnt = 1;
         base_route = int(blockIdx.z);
     } else {
@@ -596,16 +485,18 @@ __global__ void routed_w2(
         if (slot0 < cnt && term0 < T) {
             int ridx = M1 ? int(blockIdx.z) : chunk_routes[int64_t(blockIdx.z) * routes + slot0];
             out_route0 = ridx;
-            act0 = int64_t(term0) * total_routes + ridx;
+            if constexpr (IsW13) act0 = int64_t(term0) * act_rows + (M1 ? 0 : (ridx / top_k));
+            else act0 = int64_t(term0) * act_rows + ridx;
         }
         int r1 = g + 8, slot1 = r1 % routes, term1 = r1 / routes;
         if (slot1 < cnt && term1 < T) {
             int ridx = M1 ? int(blockIdx.z) : chunk_routes[int64_t(blockIdx.z) * routes + slot1];
             out_route1 = ridx;
-            act1 = int64_t(term1) * total_routes + ridx;
+            if constexpr (IsW13) act1 = int64_t(term1) * act_rows + (M1 ? 0 : (ridx / top_k));
+            else act1 = int64_t(term1) * act_rows + ridx;
         }
     }
-    const int64_t base = int64_t(base_route);
+    const int64_t base = IsW13 ? (M1 ? 0 : int64_t(base_route / top_k)) : int64_t(base_route);
     const int64_t low = act0 >= 0 ? act0 : base;
     const int64_t high = act1 >= 0 ? act1 : low;
     const int64_t scale_row = sub == 0 ? low : high;
@@ -641,13 +532,13 @@ __global__ void routed_w2(
         double v0 = act0 >= 0 ? double(d[j]) * w * inv0 : 0.0;
         double v1 = act1 >= 0 ? double(d[2 + j]) * w * inv1 : 0.0;
         if constexpr (T == 1) {
-            if (act0 >= 0 && c < n) route_out[int64_t(out_route0) * n + c] = __double2bfloat16(v0);
-            if (act1 >= 0 && c < n) route_out[int64_t(out_route1) * n + c] = __double2bfloat16(v1);
+            if (act0 >= 0 && c < n) out[int64_t(out_route0) * n + c] = __double2bfloat16(v0);
+            if (act1 >= 0 && c < n) out[int64_t(out_route1) * n + c] = __double2bfloat16(v1);
         } else {
             double sum = v0 + v1;
             if constexpr (T >= 3) sum += __shfl_down_sync(FULL, sum, 16);
             if (g < routes && g < cnt && c < n)
-                route_out[int64_t(out_route0) * n + c] = __double2bfloat16(sum);
+                out[int64_t(out_route0) * n + c] = __double2bfloat16(sum);
         }
     }
 }
@@ -655,7 +546,23 @@ __global__ void routed_w2(
 template<typename WeightT>
 __global__ void reduce_topk(const __nv_bfloat16 *route_out, const WeightT *topk_weights,
                             const bool *is_padding, __nv_bfloat16 *out,
-                            int m, int top_k, int k) {
+                            int64_t *call_counter, int m, int top_k, int k, int terms) {
+    static_assert(sizeof(unsigned long long) == sizeof(int64_t), "int64_t must match unsigned long long");
+    if (call_counter && blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0) {
+        int active = m;
+        if (is_padding) {
+            active = 0;
+            for (int t = 0; t < m; ++t) active += !is_padding[t];
+        }
+        auto *cnt = reinterpret_cast<unsigned long long*>(call_counter);
+        if (active > 0) {
+            atomicAdd(cnt + 0, 1ULL);
+            atomicAdd(cnt + 1, static_cast<unsigned long long>(active));
+            atomicAdd(cnt + 2, static_cast<unsigned long long>(active) * static_cast<unsigned long long>(terms));
+        } else {
+            atomicAdd(cnt + 3, 1ULL);
+        }
+    }
     const int token = blockIdx.y;
     const int idx = (blockIdx.x * blockDim.x + threadIdx.x) * 2;
     if (token >= m || idx >= k) return;
@@ -681,10 +588,42 @@ __global__ void reduce_topk(const __nv_bfloat16 *route_out, const WeightT *topk_
     reinterpret_cast<__nv_bfloat162*>(out + int64_t(token) * k + idx)[0] = __floats2bfloat162_rn(acc0, acc1);
 }
 
+template<bool IsW13>
+void launch_routed_proj(
+    const uint8_t *q, const uint8_t *sf, const float *a,
+    const uint8_t *wq, const uint8_t *ws, const float *wg,
+    const int32_t *m1_ids, const int32_t *ce_ptr, const int32_t *cc_ptr,
+    const int32_t *cr_ptr, const int32_t *nc_ptr,
+    __nv_bfloat16 *out, int act_rows, int top_k, int n, int k, int experts,
+    int64_t wg_expert_stride, int64_t wg_row_stride,
+    int grid_z, int terms, bool fast_m1, bool bulk, cudaStream_t stream) {
+    dim3 grid((n + 7) / 8, 1, grid_z);
+    auto run = [&](auto kernel) {
+        kernel<<<grid, 32, 0, stream>>>(
+            q, sf, a, wq, ws, wg, m1_ids, ce_ptr, cc_ptr, cr_ptr, nc_ptr,
+            out, act_rows, top_k, n, k, experts, wg_expert_stride, wg_row_stride);
+    };
+    if (fast_m1) {
+        if (terms == 1) run(routed_proj<1, true, true, IsW13>);
+        else run(routed_proj<2, true, true, IsW13>);
+    } else if (terms == 1) {
+        if (bulk) run(routed_proj<1, false, true, IsW13>);
+        else run(routed_proj<1, false, false, IsW13>);
+    } else if (terms == 2) {
+        if (bulk) run(routed_proj<2, false, true, IsW13>);
+        else run(routed_proj<2, false, false, IsW13>);
+    } else if (terms == 3) {
+        run(routed_proj<3, false, false, IsW13>);
+    } else {
+        run(routed_proj<4, false, false, IsW13>);
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 at::Tensor routed_moe(at::Tensor x, at::Tensor topk_ids, at::Tensor topk_weights,
                       at::Tensor w13_q, at::Tensor w13_sf, at::Tensor w13_wg,
                       at::Tensor w2_q, at::Tensor w2_sf, at::Tensor w2_wg,
-                      int64_t terms, at::Tensor is_padding) {
+                      int64_t terms, at::Tensor is_padding, at::Tensor call_counter) {
     TORCH_CHECK(x.is_cuda() && x.scalar_type() == at::kBFloat16 && x.is_contiguous() &&
                 x.dim() == 2 && x.numel() && x.size(1) % 64 == 0 && x.size(0) <= INT_MAX,
                 "x must be contiguous 2-D CUDA BF16 with K % 64 == 0");
@@ -707,6 +646,14 @@ at::Tensor routed_moe(at::Tensor x, at::Tensor topk_ids, at::Tensor topk_weights
                     is_padding.size(0) == m,
                     "is_padding must be contiguous CUDA bool of shape [M]");
         pad_ptr = is_padding.data_ptr<bool>();
+    }
+    int64_t *counter_ptr = nullptr;
+    if (call_counter.defined() && call_counter.numel() > 0) {
+        TORCH_CHECK(call_counter.device() == x.device() && call_counter.is_contiguous() &&
+                    call_counter.scalar_type() == at::kLong && call_counter.dim() == 1 &&
+                    call_counter.size(0) == 4,
+                    "call_counter must be contiguous CUDA int64 of shape [4]");
+        counter_ptr = call_counter.data_ptr<int64_t>();
     }
     auto byte_plane = [&](const at::Tensor &p, const char *name) {
         TORCH_CHECK(p.device() == x.device() && p.is_contiguous() && p.scalar_type() == at::kByte &&
@@ -745,7 +692,7 @@ at::Tensor routed_moe(at::Tensor x, at::Tensor topk_ids, at::Tensor topk_weights
         return rows_per_proj % 8 == 0 && (rows_per_proj * (width / 16)) % 16 == 0 &&
                ((uintptr_t(wq.data_ptr()) | uintptr_t(ws.data_ptr())) % 16 == 0);
     };
-    const bool b13 = terms <= 2 && bulk_ok(w13_q, w13_sf, n, k);
+    const bool b13 = terms <= 2 && bulk_ok(w13_q, w13_sf, 2 * n, k);
     const bool b2 = terms <= 2 && bulk_ok(w2_q, w2_sf, k, n);
     const bool fast_m1 = (m == 1) && (topk_ids.scalar_type() == at::kInt) && (terms <= 2) && b13 && b2;
 
@@ -759,9 +706,9 @@ at::Tensor routed_moe(at::Tensor x, at::Tensor topk_ids, at::Tensor topk_weights
         active_m1_tensor = at::empty({1}, x.options().dtype(at::kInt));
         active_m1_ptr = active_m1_tensor.data_ptr<int32_t>();
     }
-    launch_quantize(reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()),
-                    qx.data_ptr<uint8_t>(), sfx.data_ptr<uint8_t>(), ax.data_ptr<float>(),
-                    pad_ptr, active_m1_ptr, int(m), 1, int(k), int(terms), x.get_device(), stream);
+    launch_quantize<false>(reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()),
+                           qx.data_ptr<uint8_t>(), sfx.data_ptr<uint8_t>(), ax.data_ptr<float>(),
+                           pad_ptr, active_m1_ptr, int(m), 1, int(k), int(terms), x.get_device(), stream);
 
     // 2. Build GPU expert chunk worklist when M > 1 (or non-fast-M1 path)
     at::Tensor chunk_expert, chunk_count, chunk_routes, num_chunks;
@@ -793,77 +740,37 @@ at::Tensor routed_moe(at::Tensor x, at::Tensor topk_ids, at::Tensor topk_weights
         C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
 
-    // 3. GPU-routed w13 projection + fused SwiGLU -> inter [R, N] BF16
-    auto inter = at::empty({total_routes, n}, x.options().dtype(at::kBFloat16));
+    // 3. Single-stream GPU-routed w13 projection -> w13_out [R, 2*N] BF16 (stays in L2)
+    auto w13_out = at::empty({total_routes, 2 * n}, x.options().dtype(at::kBFloat16));
     const int grid_z = fast_m1 ? int(top_k) : int(max_chunks);
     const int32_t *m1_ids = fast_m1 ? topk_ids.data_ptr<int32_t>() : nullptr;
-    {
-        dim3 grid(int((n + 7) / 8), 1, grid_z);
-        auto launch_w13 = [&](auto kernel) {
-            kernel<<<grid, 32, 0, stream>>>(
-                qx.data_ptr<uint8_t>(), sfx.data_ptr<uint8_t>(), ax.data_ptr<float>(),
-                w13_q.data_ptr<uint8_t>(), w13_sf.data_ptr<uint8_t>(), w13_wg.data_ptr<float>(),
-                m1_ids, ce_ptr, cc_ptr, cr_ptr, nc_ptr,
-                reinterpret_cast<__nv_bfloat16*>(inter.data_ptr()),
-                int(m), int(top_k), int(n), int(k), int(experts),
-                w13_wg.stride(0), w13_wg.stride(1));
-        };
-        if (fast_m1) {
-            if (terms == 1) launch_w13(routed_w13_swiglu<1, true, true>);
-            else launch_w13(routed_w13_swiglu<2, true, true>);
-        } else if (terms == 1) {
-            if (b13) launch_w13(routed_w13_swiglu<1, false, true>);
-            else launch_w13(routed_w13_swiglu<1, false, false>);
-        } else if (terms == 2) {
-            if (b13) launch_w13(routed_w13_swiglu<2, false, true>);
-            else launch_w13(routed_w13_swiglu<2, false, false>);
-        } else if (terms == 3) {
-            launch_w13(routed_w13_swiglu<3, false, false>);
-        } else {
-            launch_w13(routed_w13_swiglu<4, false, false>);
-        }
-        C10_CUDA_KERNEL_LAUNCH_CHECK();
-    }
+    launch_routed_proj<true>(
+        qx.data_ptr<uint8_t>(), sfx.data_ptr<uint8_t>(), ax.data_ptr<float>(),
+        w13_q.data_ptr<uint8_t>(), w13_sf.data_ptr<uint8_t>(), w13_wg.data_ptr<float>(),
+        m1_ids, ce_ptr, cc_ptr, cr_ptr, nc_ptr,
+        reinterpret_cast<__nv_bfloat16*>(w13_out.data_ptr()),
+        int(m), int(top_k), int(2 * n), int(k), int(experts),
+        w13_wg.stride(0), w13_wg.stride(1), grid_z, int(terms), fast_m1, b13, stream);
 
-    // 4. Batched quantization of inter [R, N]
+    // 4. Fused SwiGLU + batched quantization of w13_out [R, 2*N] -> [T, R, N/2]
     auto qi = at::empty({terms, total_routes, n / 2}, qx.options());
     auto sfi = at::empty({terms, total_routes, n / 16}, qx.options());
     auto ai = at::empty({terms, total_routes}, ax.options());
-    launch_quantize(reinterpret_cast<const __nv_bfloat16*>(inter.data_ptr()),
-                    qi.data_ptr<uint8_t>(), sfi.data_ptr<uint8_t>(), ai.data_ptr<float>(),
-                    pad_ptr, nullptr, total_routes, int(top_k), int(n), int(terms), x.get_device(), stream);
+    launch_quantize<true>(reinterpret_cast<const __nv_bfloat16*>(w13_out.data_ptr()),
+                          qi.data_ptr<uint8_t>(), sfi.data_ptr<uint8_t>(), ai.data_ptr<float>(),
+                          pad_ptr, nullptr, total_routes, int(top_k), int(n), int(terms), x.get_device(), stream);
 
-    // 5. GPU-routed w2 projection -> route_out [R, K] BF16
+    // 5. Single-stream GPU-routed w2 projection -> route_out [R, K] BF16
     auto route_out = at::empty({total_routes, k}, x.options().dtype(at::kBFloat16));
-    {
-        dim3 grid(int((k + 7) / 8), 1, grid_z);
-        auto launch_w2 = [&](auto kernel) {
-            kernel<<<grid, 32, 0, stream>>>(
-                qi.data_ptr<uint8_t>(), sfi.data_ptr<uint8_t>(), ai.data_ptr<float>(),
-                w2_q.data_ptr<uint8_t>(), w2_sf.data_ptr<uint8_t>(), w2_wg.data_ptr<float>(),
-                m1_ids, ce_ptr, cc_ptr, cr_ptr, nc_ptr,
-                reinterpret_cast<__nv_bfloat16*>(route_out.data_ptr()),
-                total_routes, int(k), int(n), int(experts),
-                w2_wg.stride(0), w2_wg.stride(1));
-        };
-        if (fast_m1) {
-            if (terms == 1) launch_w2(routed_w2<1, true, true>);
-            else launch_w2(routed_w2<2, true, true>);
-        } else if (terms == 1) {
-            if (b2) launch_w2(routed_w2<1, false, true>);
-            else launch_w2(routed_w2<1, false, false>);
-        } else if (terms == 2) {
-            if (b2) launch_w2(routed_w2<2, false, true>);
-            else launch_w2(routed_w2<2, false, false>);
-        } else if (terms == 3) {
-            launch_w2(routed_w2<3, false, false>);
-        } else {
-            launch_w2(routed_w2<4, false, false>);
-        }
-        C10_CUDA_KERNEL_LAUNCH_CHECK();
-    }
+    launch_routed_proj<false>(
+        qi.data_ptr<uint8_t>(), sfi.data_ptr<uint8_t>(), ai.data_ptr<float>(),
+        w2_q.data_ptr<uint8_t>(), w2_sf.data_ptr<uint8_t>(), w2_wg.data_ptr<float>(),
+        m1_ids, ce_ptr, cc_ptr, cr_ptr, nc_ptr,
+        reinterpret_cast<__nv_bfloat16*>(route_out.data_ptr()),
+        total_routes, int(top_k), int(k), int(n), int(experts),
+        w2_wg.stride(0), w2_wg.stride(1), grid_z, int(terms), fast_m1, b2, stream);
 
-    // 6. Deterministic FP32 top-k weighted reduction -> out [M, K] BF16
+    // 6. Deterministic FP32 top-k weighted reduction + optional GPU attestation counter -> out [M, K] BF16
     auto out = at::empty({m, k}, x.options().dtype(at::kBFloat16));
     {
         const int pairs = int(k / 2);
@@ -874,13 +781,13 @@ at::Tensor routed_moe(at::Tensor x, at::Tensor topk_ids, at::Tensor topk_weights
                 reinterpret_cast<const __nv_bfloat16*>(route_out.data_ptr()),
                 topk_weights.data_ptr<float>(), pad_ptr,
                 reinterpret_cast<__nv_bfloat16*>(out.data_ptr()),
-                int(m), int(top_k), int(k));
+                counter_ptr, int(m), int(top_k), int(k), int(terms));
         } else {
             reduce_topk<__nv_bfloat16><<<grid, threads, 0, stream>>>(
                 reinterpret_cast<const __nv_bfloat16*>(route_out.data_ptr()),
                 reinterpret_cast<const __nv_bfloat16*>(topk_weights.data_ptr()), pad_ptr,
                 reinterpret_cast<__nv_bfloat16*>(out.data_ptr()),
-                int(m), int(top_k), int(k));
+                counter_ptr, int(m), int(top_k), int(k), int(terms));
         }
         C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
