@@ -379,6 +379,35 @@ def test_validate_planes_cpu_matches_fragment_stack_rules():
         rr.validate_planes(0, bad_rows)
 
 
+@pytest.mark.parametrize("mode", [0, 2])
+@pytest.mark.parametrize("entry", ["stack", "planes"])
+@pytest.mark.parametrize("kind", [
+    "negative", "upper_bound", "duplicate", "dtype", "noncontiguous", "layout", "device",
+])
+def test_kperm_validation_cpu(mode, entry, kind):
+    source = _two_expert_planes(mode)
+
+    def validate():
+        if entry == "stack":
+            return rr.FragmentStack(**source)
+        return rr.validate_planes(mode, tuple(source[name] for name in rr.PAYLOAD_FIELDS[:-1]))
+
+    validate()
+    kperm = source["kperm"].clone()
+    if kind in ("negative", "upper_bound", "duplicate"):
+        kperm[-1, 0] = {"negative": -1, "upper_bound": kperm.shape[1], "duplicate": kperm[-1, 1]}[kind]
+    else:
+        kperm = {
+            "dtype": lambda t: t.int(),
+            "noncontiguous": lambda t: t.T.contiguous().T,
+            "layout": lambda t: t.to_sparse(),
+            "device": lambda t: t.to("meta"),
+        }[kind](kperm)
+    source["kperm"] = kperm
+    with pytest.raises(GrammarError, match="kperm"):
+        validate()
+
+
 def test_regdirect_routed_cu_uses_kernel_assert_not_trap():
     from pathlib import Path
 
