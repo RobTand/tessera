@@ -468,7 +468,7 @@ def test_the_batch_matrix_joins_the_exporter_shape():
 @pytest.fixture(scope="module")
 def roundtrip_source():
     import torch
-    from test_export_moe_write import HIDDEN, MOE_INTER, STACK, _cpu_trellis_memo
+    from export_moe_write_support import HIDDEN, MOE_INTER, STACK, _cpu_trellis_memo
 
     # The TP2 cut needs two superblocks in the down projection.
     projections = ("gate_proj", "up_proj", "down_proj")
@@ -485,7 +485,7 @@ def test_cpu_class_export_read_roundtrip_preserves_source_wire_bytes(tmp_path, m
     import json
     import safetensors.torch as safetensors_torch
     import tessera.export_serving as export
-    from test_export_moe_write import STACK, _config, _export
+    from export_moe_write_support import STACK, _config, _export
     from tessera.fused import pack_fused
     from tessera.serving.scheme import (validate_tessera_moe_scheme, expert_role_declarations,
                                         parse_tessera_expert_blob)
@@ -570,7 +570,7 @@ def test_served_window_matrix_records_actual_bytes_and_detects_table_changes(mon
     assert changed["bytes"] != kept["bytes"]
     # A different table width can preserve decoded values at the cap.
     # The byte audit must detect the table cost, not require a quality change.
-    from test_served_e2m1_window import decode_window_bytes
+    from served_e2m1_window_support import decode_window_bytes
     import torch
     decoded = torch.frombuffer(bytearray(changed["decode"]), dtype=torch.float32).reshape(32, 32)
     assert torch.equal(decode_window_bytes(changed["bytes"]), decoded)

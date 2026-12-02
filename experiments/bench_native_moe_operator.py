@@ -22,6 +22,10 @@ import re
 from pathlib import Path
 
 from experiments import bench_native_operator as dense
+from experiments.bench_native_operator import (
+    _workspace_context, agree_output_across_ranks, bind_owner_rank, per_rank_resource_identity,
+    validate_distributed,
+)
 
 PANEL_SCHEMA = "tessera.native_moe_panel.v1"
 RECEIPT_SCHEMA = "tessera.native_moe_operator_receipt.v1"
@@ -772,39 +776,8 @@ def native_runtime_context(vllm_config, *, distributed=None):
         with dense.native_runtime_context(vllm_config):
             yield from _workspace_context(torch)
         return
-    from datetime import timedelta
-    from vllm.config import set_current_vllm_config
-    from vllm.distributed import (init_distributed_environment, initialize_model_parallel,
-        destroy_model_parallel, destroy_distributed_environment)
-    if torch.distributed.is_initialized():
-        raise ValueError("standalone native receipt requires a fresh distributed context")
-    torch.cuda.set_device(0)   # one visible device per explicitly configured host
-    timeout = timedelta(seconds=int(distributed["timeout_seconds"]))
-    with set_current_vllm_config(vllm_config, check_compile=False):
-        try:
-            init_distributed_environment(world_size=int(distributed["world_size"]),
-                rank=int(distributed["rank"]), local_rank=0,
-                distributed_init_method=distributed["init_method"], backend="nccl",
-                timeout=timeout)
-            initialize_model_parallel(int(distributed["world_size"]), 1)
-            yield from _workspace_context(torch)
-        finally:
-            destroy_model_parallel()
-            destroy_distributed_environment()
-
-
-def _workspace_context(torch):
-    """The engine's ordinary workspace owner, fresh, at one ubatch and lane."""
-    from vllm.v1.worker.workspace import (
-        init_workspace_manager, is_workspace_manager_initialized, reset_workspace_manager)
-    if is_workspace_manager_initialized():
-        raise ValueError("routed receipt requires a fresh workspace owner")
-    init_workspace_manager(torch.device("cuda", torch.cuda.current_device()),
-                           num_ubatches=1, num_lanes=1)
-    try:
+    with dense.distributed_runtime_context(vllm_config, distributed):
         yield
-    finally:
-        reset_workspace_manager()
 
 
 def owner_distributed(shape, block):
@@ -815,76 +788,6 @@ def owner_distributed(shape, block):
     """
     declared = int(shape["tensor_parallel"]) if is_glm_geometry(shape) else 1
     return validate_distributed(declared, block)
-
-
-def validate_distributed(declared, block):
-    """Shared explicit rendezvous grammar for dense and routed owners."""
-    dense._integer(declared, "declared tensor parallel")
-    if block is None:
-        if declared != 1:
-            raise ValueError(f"this owner declares TP{declared} and carries no distributed block; "
-                             "a world above one needs an explicit rank and meeting point")
-        return {"world_size": 1, "rank": 0, "init_method": None, "timeout_seconds": None}
-    dense._fields(block, ("world_size", "rank", "init_method", "timeout_seconds"), "distributed")
-    if type(block["world_size"]) is not int or block["world_size"] != declared:
-        raise ValueError(f"distributed declares world_size={block['world_size']!r} and this "
-                         f"geometry declares TP{declared}")
-    if type(block["rank"]) is not int or not 0 <= block["rank"] < declared:
-        raise ValueError(f"distributed rank {block['rank']!r} is not one of 0..{declared - 1}")
-    if not isinstance(block["init_method"], str) or not block["init_method"].startswith("tcp://"):
-        raise ValueError("distributed init_method must be an explicit tcp:// rendezvous: a "
-                         "world of two cannot meet at a temp file")
-    dense._integer(block["timeout_seconds"], "distributed.timeout_seconds")
-    return dict(block)
-
-
-def bind_owner_rank(distributed):
-    """The live group's own answer, checked against the declared one.
-
-    Asked of ``torch.distributed``, never of the configuration: an owner that
-    cannot name its rank must refuse rather than assume rank 0, and an owner
-    whose live group disagrees with its declaration is a mismatch, not a
-    choice to make.
-    """
-    import torch
-    if not torch.distributed.is_available() or not torch.distributed.is_initialized():
-        raise ValueError("no distributed world is initialized: a routed owner refuses rather "
-                         "than assume which rank it is")
-    live_world = int(torch.distributed.get_world_size())
-    live_rank = int(torch.distributed.get_rank())
-    if live_world != int(distributed["world_size"]) or live_rank != int(distributed["rank"]):
-        raise ValueError(
-            f"the live world is rank {live_rank} of {live_world} and this owner declared rank "
-            f"{distributed['rank']} of {distributed['world_size']}")
-    if live_world < 1 or not 0 <= live_rank < live_world:
-        raise ValueError(f"the live world reports an impossible rank {live_rank} of {live_world}")
-    return live_rank, live_world
-
-
-def agree_output_across_ranks(value, *, distributed, where):
-    """Every rank's RETURNED tensor is the whole module's output, or refuse.
-
-    At TP>1 each rank computes a partial sum over the intermediate dimension
-    and the runtime's own runner all-reduces it before returning.  Comparing
-    what the ranks returned is what separates "the collective ran inside this
-    operator" from "each rank measured its own half": two different partials
-    are each finite and plausible, so a tolerance would not tell them apart.
-    """
-    import torch
-    if int(distributed["world_size"]) == 1:
-        return {"world_size": 1, "checked": False, "reason": "single_rank_owner"}
-    local = value.detach().to(torch.float32).contiguous()
-    gathered = [torch.empty_like(local) for _ in range(int(distributed["world_size"]))]
-    torch.distributed.all_gather(gathered, local)
-    identity = dense.tensor_identity(gathered[0])
-    for rank, other in enumerate(gathered[1:], start=1):
-        if dense.tensor_identity(other) != identity:
-            raise ValueError(
-                f"{where}: rank {rank}'s returned output differs from rank 0's, so the "
-                "runtime's final all-reduce did not run inside this operator")
-    return {"world_size": int(distributed["world_size"]), "checked": True,
-            "output_sha256": identity["content_sha256"],
-            "detail": "every rank returned the reduced whole-module output"}
 
 
 def _native_config(layer):
@@ -2041,33 +1944,6 @@ def time_after_resource_collection(prepared, panel, phase_tensors, receipt, *, c
 
 
 attach_resource_trace = dense.attach_resource_trace
-
-
-def per_rank_resource_identity(receipt, distributed):
-    """This rank's resource bound, plus every other rank's, or a refusal.
-
-    A collector measures one process.  A whole-owner resource claim is
-    therefore per RANK, and a run that priced its own rank's bound and called
-    it the operator's would be claiming a number it never saw.  The peers are
-    gathered, not assumed, and their identities are carried in the receipt.
-    """
-    world = int(distributed["world_size"])
-    record = {"rank": int(distributed["rank"]), "world_size": world,
-              "bound_sha256": dense.identity_sha256(receipt["resources"])}
-    if world == 1:
-        return {"self": record, "peers": []}
-    import torch
-    gathered = [None] * world
-    torch.distributed.all_gather_object(gathered, record)
-    if any(not isinstance(entry, dict) or "rank" not in entry for entry in gathered):
-        raise ValueError("a peer returned no resource identity")
-    peers = sorted((entry for entry in gathered if entry["rank"] != record["rank"]),
-                   key=lambda entry: entry["rank"])
-    if [entry["rank"] for entry in peers] != [r for r in range(world) if r != record["rank"]]:
-        raise ValueError(
-            "a whole-owner resource claim at a world above one requires every rank's own "
-            "bound; this group returned " + repr([entry.get("rank") for entry in gathered]))
-    return {"self": record, "peers": peers}
 
 
 def profile_prepared_operator(prepared, panel, phase_tensors, *, output_prefix,

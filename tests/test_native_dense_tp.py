@@ -3,7 +3,7 @@ import copy
 from types import SimpleNamespace
 
 import pytest
-from test_native_operator_receipt import (
+from native_operator_receipt_support import (
     _fake_lifecycle,
     _fake_preparation,
     _panel_fixture,
@@ -90,7 +90,6 @@ def test_tp2_panel_preserves_local_shapes_and_world_for_every_rate(axis, family,
 @pytest.mark.parametrize("axis", ["output", "input"])
 @pytest.mark.parametrize("rank", [0, 1])
 def test_tp2_preparation_loads_whole_wire_with_local_create_weights(monkeypatch, axis, rank):
-    from experiments import bench_native_moe_operator as routed
     from tessera.serving import lane
     module, blob, record, source, rendered, kwargs, trace = _fake_preparation(monkeypatch)
     original_build = lane.build_tessera_method
@@ -110,7 +109,7 @@ def test_tp2_preparation_loads_whole_wire_with_local_create_weights(monkeypatch,
         method.apply = lambda layer, value: value
         return method
     monkeypatch.setattr(lane, "build_tessera_method", build)
-    monkeypatch.setattr(routed, "bind_owner_rank", lambda d: (d["rank"], d["world_size"]))
+    monkeypatch.setattr(module, "bind_owner_rank", lambda d: (d["rank"], d["world_size"]))
     calls = []
     monkeypatch.setattr(module, "_all_reduce", lambda x: calls.append(True) or x)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
@@ -145,8 +144,7 @@ def test_all_measurement_paths_use_complete_apply(monkeypatch, axis):
     prepared["operator"]["scheme_sha256"] = dense.identity_sha256(prepared["operator"]["scheme"])
     panel["scheme_sha256"] = prepared["operator"]["scheme_sha256"]
     prepared["layer"].tessera_scheme = copy.deepcopy(prepared["operator"]["scheme"])
-    from experiments import bench_native_moe_operator as routed
-    monkeypatch.setattr(routed, "bind_owner_rank", lambda d: (d["rank"], d["world_size"]))
+    monkeypatch.setattr(module, "bind_owner_rank", lambda d: (d["rank"], d["world_size"]))
     monkeypatch.setattr(module, "_agree_numerical_status", lambda prepared, passed: passed)
     monkeypatch.setattr(module, "_agree_output", lambda *a: None)
     reductions = []

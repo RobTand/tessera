@@ -29,11 +29,10 @@ ROUTE_KEYS = {"kind", "policy", "symbol", "decoder", "contract"}
 def native_runtime_context(vllm_config=None, *, distributed=None):
     """Fresh-process context; TP2 uses the routed owner's existing NCCL setup."""
     if distributed is not None and distributed["world_size"] > 1:
-        from experiments.bench_native_moe_operator import native_runtime_context as owner_context
         from vllm.config import VllmConfig, ParallelConfig
         config = vllm_config if vllm_config is not None else VllmConfig(
             parallel_config=ParallelConfig(tensor_parallel_size=distributed["world_size"]))
-        with owner_context(config, distributed=distributed):
+        with distributed_runtime_context(config, distributed):
             yield
         return
     import tempfile
@@ -55,6 +54,141 @@ def native_runtime_context(vllm_config=None, *, distributed=None):
             finally:
                 destroy_model_parallel()
                 destroy_distributed_environment()
+
+
+@contextmanager
+def distributed_runtime_context(vllm_config, distributed):
+    import torch
+    from datetime import timedelta
+    from vllm.config import set_current_vllm_config
+    from vllm.distributed import (init_distributed_environment, initialize_model_parallel,
+        destroy_model_parallel, destroy_distributed_environment)
+    if torch.distributed.is_initialized():
+        raise ValueError("standalone native receipt requires a fresh distributed context")
+    torch.cuda.set_device(0)   # one visible device per explicitly configured host
+    timeout = timedelta(seconds=int(distributed["timeout_seconds"]))
+    with set_current_vllm_config(vllm_config, check_compile=False):
+        try:
+            init_distributed_environment(world_size=int(distributed["world_size"]),
+                rank=int(distributed["rank"]), local_rank=0,
+                distributed_init_method=distributed["init_method"], backend="nccl",
+                timeout=timeout)
+            initialize_model_parallel(int(distributed["world_size"]), 1)
+            yield from _workspace_context(torch)
+        finally:
+            destroy_model_parallel()
+            destroy_distributed_environment()
+
+
+def _workspace_context(torch):
+    """The engine's ordinary workspace owner, fresh, at one ubatch and lane."""
+    from vllm.v1.worker.workspace import (
+        init_workspace_manager, is_workspace_manager_initialized, reset_workspace_manager)
+    if is_workspace_manager_initialized():
+        raise ValueError("routed receipt requires a fresh workspace owner")
+    init_workspace_manager(torch.device("cuda", torch.cuda.current_device()),
+                           num_ubatches=1, num_lanes=1)
+    try:
+        yield
+    finally:
+        reset_workspace_manager()
+
+
+def validate_distributed(declared, block):
+    """Shared explicit rendezvous grammar for dense and routed owners."""
+    _integer(declared, "declared tensor parallel")
+    if block is None:
+        if declared != 1:
+            raise ValueError(f"this owner declares TP{declared} and carries no distributed block; "
+                             "a world above one needs an explicit rank and meeting point")
+        return {"world_size": 1, "rank": 0, "init_method": None, "timeout_seconds": None}
+    _fields(block, ("world_size", "rank", "init_method", "timeout_seconds"), "distributed")
+    if type(block["world_size"]) is not int or block["world_size"] != declared:
+        raise ValueError(f"distributed declares world_size={block['world_size']!r} and this "
+                         f"geometry declares TP{declared}")
+    if type(block["rank"]) is not int or not 0 <= block["rank"] < declared:
+        raise ValueError(f"distributed rank {block['rank']!r} is not one of 0..{declared - 1}")
+    if not isinstance(block["init_method"], str) or not block["init_method"].startswith("tcp://"):
+        raise ValueError("distributed init_method must be an explicit tcp:// rendezvous: a "
+                         "world of two cannot meet at a temp file")
+    _integer(block["timeout_seconds"], "distributed.timeout_seconds")
+    return dict(block)
+
+
+def bind_owner_rank(distributed):
+    """The live group's own answer, checked against the declared one.
+
+    Asked of ``torch.distributed``, never of the configuration: an owner that
+    cannot name its rank must refuse rather than assume rank 0, and an owner
+    whose live group disagrees with its declaration is a mismatch, not a
+    choice to make.
+    """
+    import torch
+    if not torch.distributed.is_available() or not torch.distributed.is_initialized():
+        raise ValueError("no distributed world is initialized: a routed owner refuses rather "
+                         "than assume which rank it is")
+    live_world = int(torch.distributed.get_world_size())
+    live_rank = int(torch.distributed.get_rank())
+    if live_world != int(distributed["world_size"]) or live_rank != int(distributed["rank"]):
+        raise ValueError(
+            f"the live world is rank {live_rank} of {live_world} and this owner declared rank "
+            f"{distributed['rank']} of {distributed['world_size']}")
+    if live_world < 1 or not 0 <= live_rank < live_world:
+        raise ValueError(f"the live world reports an impossible rank {live_rank} of {live_world}")
+    return live_rank, live_world
+
+
+def agree_output_across_ranks(value, *, distributed, where):
+    """Every rank's RETURNED tensor is the whole module's output, or refuse.
+
+    At TP>1 each rank computes a partial sum over the intermediate dimension
+    and the runtime's own runner all-reduces it before returning.  Comparing
+    what the ranks returned is what separates "the collective ran inside this
+    operator" from "each rank measured its own half": two different partials
+    are each finite and plausible, so a tolerance would not tell them apart.
+    """
+    import torch
+    if int(distributed["world_size"]) == 1:
+        return {"world_size": 1, "checked": False, "reason": "single_rank_owner"}
+    local = value.detach().to(torch.float32).contiguous()
+    gathered = [torch.empty_like(local) for _ in range(int(distributed["world_size"]))]
+    torch.distributed.all_gather(gathered, local)
+    identity = tensor_identity(gathered[0])
+    for rank, other in enumerate(gathered[1:], start=1):
+        if tensor_identity(other) != identity:
+            raise ValueError(
+                f"{where}: rank {rank}'s returned output differs from rank 0's, so the "
+                "runtime's final all-reduce did not run inside this operator")
+    return {"world_size": int(distributed["world_size"]), "checked": True,
+            "output_sha256": identity["content_sha256"],
+            "detail": "every rank returned the reduced whole-module output"}
+
+
+def per_rank_resource_identity(receipt, distributed):
+    """This rank's resource bound, plus every other rank's, or a refusal.
+
+    A collector measures one process.  A whole-owner resource claim is
+    therefore per RANK, and a run that priced its own rank's bound and called
+    it the operator's would be claiming a number it never saw.  The peers are
+    gathered, not assumed, and their identities are carried in the receipt.
+    """
+    world = int(distributed["world_size"])
+    record = {"rank": int(distributed["rank"]), "world_size": world,
+              "bound_sha256": identity_sha256(receipt["resources"])}
+    if world == 1:
+        return {"self": record, "peers": []}
+    import torch
+    gathered = [None] * world
+    torch.distributed.all_gather_object(gathered, record)
+    if any(not isinstance(entry, dict) or "rank" not in entry for entry in gathered):
+        raise ValueError("a peer returned no resource identity")
+    peers = sorted((entry for entry in gathered if entry["rank"] != record["rank"]),
+                   key=lambda entry: entry["rank"])
+    if [entry["rank"] for entry in peers] != [r for r in range(world) if r != record["rank"]]:
+        raise ValueError(
+            "a whole-owner resource claim at a world above one requires every rank's own "
+            "bound; this group returned " + repr([entry.get("rank") for entry in gathered]))
+    return {"self": record, "peers": peers}
 
 
 def identity_sha256(value):
@@ -111,7 +245,6 @@ def validate_execution(execution):
 
 
 def execution_distributed(execution, block):
-    from experiments.bench_native_moe_operator import validate_distributed
     return validate_distributed(validate_execution(execution)["tensor_parallel"], block)
 
 
@@ -166,7 +299,6 @@ def apply_complete(prepared, value):
 
 def _agree_output(prepared, output, phase):
     if prepared["runtime"]["execution"].get("tensor_parallel_cut_axis") == "input":
-        from experiments.bench_native_moe_operator import agree_output_across_ranks
         return agree_output_across_ranks(output, distributed=prepared["runtime"]["distributed"], where=phase)
 
 
@@ -511,7 +643,6 @@ def prepare_native_operator(blob, record, source_weight, rendered_weight, *, uni
     distributed = execution_distributed(execution, distributed)
     rank, world = 0, 1
     if execution["tensor_parallel"] > 1:
-        from experiments.bench_native_moe_operator import bind_owner_rank
         rank, world = bind_owner_rank(distributed)
     _require_cuda_tensor(source_weight)
     _require_cuda_tensor(rendered_weight)
@@ -625,7 +756,6 @@ def _check_prepared(prepared, panel):
     _require_eager_context()
     distributed = execution_distributed(panel["execution"], panel["runtime"].get("distributed"))
     if panel["execution"]["tensor_parallel"] > 1:
-        from experiments.bench_native_moe_operator import bind_owner_rank
         bind_owner_rank(distributed)
     if (type(getattr(layer, "tp_size", None)) is not int or layer.tp_size != distributed["world_size"]
             or type(getattr(layer, "tp_rank", None)) is not int or layer.tp_rank != distributed["rank"]
@@ -992,7 +1122,6 @@ def main(argv=None):
             if not args.prepare:
                 attach_resource_trace(result, trace)
                 if distributed["world_size"] > 1:
-                    from experiments.bench_native_moe_operator import per_rank_resource_identity
                     result["resources"].update(per_rank_resource_identity(result, distributed))
                 complete = result["status"] == "resources_observed" and result["resources"]["status"] == "complete_operator_bound"
                 # A locally complete rank must not enter row all-reduce timing

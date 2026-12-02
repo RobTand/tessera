@@ -31,7 +31,7 @@ from tessera.serving.scheme import (expert_role_declarations,
 from tessera.window_gemm_grouped import prepare_grouped_window_gemm
 from _routed_classes_plugin_fixture import (EXPERTS, HIDDEN, INTERMEDIATE,
                                             ROLES, TOP_K, route_cases, wire_fixture)
-from test_routed_window_classes_cuda import _pure_launch
+from routed_window_classes_cuda_support import _pure_launch
 
 cuda = pytest.mark.skipif(not torch.cuda.is_available(),
                           reason="CPU fixture control only; real vLLM loader/CUDA graph cases did not execute")
@@ -172,7 +172,7 @@ def _assert_loaded_coordinates(actual, expected, degree, rank):
 
 @pytest.mark.parametrize("family", ["e4m3", "value"])
 def test_cpu_native_owner_coordinate_helper_respects_retired_planes(family, monkeypatch):
-    from test_routed_window_classes_cuda import _packed
+    from routed_window_classes_cuda_support import _packed
 
     # Only device admission, extension loading and stream creation are absent.
     # Lookup composition, class descriptors and native-owner retirement are real.
