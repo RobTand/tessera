@@ -59,6 +59,7 @@ def test_inside_requires_a_published_pytest_verdict(tmp_path, monkeypatch, publi
         monkeypatch.setenv("ROCPROFILER_REGISTER_ENABLED", override)
     monkeypatch.setattr(flux, "source", lambda path: {})
     monkeypatch.setattr(container, "dependency_manifest", lambda site: ({}, "deps"))
+    monkeypatch.setattr(container, "pytest_command", lambda command: command)
     digest = flux.hashlib.sha256(launch.read_bytes()).hexdigest()
 
     assert container.main(["inside", str(tmp_path), digest], transport=flux,

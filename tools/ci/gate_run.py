@@ -22,7 +22,7 @@ SOURCE_DIR = TOOL_DIR.parents[1] / 'src'
 sys.path[:0] = [str(TOOL_DIR), str(SOURCE_DIR)]
 from gate_junit import test_name
 from tessera._dev.pytest_population import (
-    configure_attempt, decode_controller, has_test_failures, publish_report,
+    configure_attempt, decode_controller, has_test_failures, publish_report, pytest_command,
     require_counts, session_status,
 )
 
@@ -153,7 +153,10 @@ def collection_coverage(directory, files, surface, workers=1):
     for index in range(workers):
         path = directory / f'collection.gw{index}.json'
         receipt = json.loads(path.read_text())
-        collected = set(receipt['collected'])
+        collected = receipt.get('collected') if isinstance(receipt, dict) else None
+        if not isinstance(collected, list) or not all(isinstance(name, str) for name in collected):
+            raise ValueError(f'{path.name} must contain a collected file list')
+        collected = set(collected)
         missing = set(files) - collected - uncollected
         if missing:
             raise ValueError('unaccounted assigned test files: ' + ', '.join(sorted(missing)))
@@ -235,7 +238,7 @@ def run_plan(plan: dict, *, root: Path, output: Path, junit: Path,
             record['boundary']['status'] = 'pass'
         print('GATE_PYTEST_START', flush=True)
         environment['PYTEST_DISABLE_PLUGIN_AUTOLOAD'] = '1'
-        result = execute(command, cwd=root, env=environment, check=False)
+        result = execute(pytest_command(command), cwd=root, env=environment, check=False)
         print('GATE_PYTEST_END', flush=True)
         record['pytest_exit_code'] = result.returncode
         actual, session_error = None, None
@@ -295,18 +298,19 @@ def run_plan(plan: dict, *, root: Path, output: Path, junit: Path,
         code = 1
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
         record['infrastructure_reason'] = str(error)
-        code = NO_VERDICT
+        code = 1 if record['verdict'] == 'fail' else NO_VERDICT
     finally:
         if temporary is not None:
             try:
-                publish_report(surface, output.with_name('surface.json'))
-                publish_report(junit, public_junit)
+                try:
+                    publish_report(surface, output.with_name('surface.json'))
+                    publish_report(junit, public_junit)
+                finally:
+                    temporary.cleanup()
             except OSError as error:
                 if record['verdict'] != 'fail':
                     record.update(verdict=None, infrastructure_reason=str(error))
                     code = NO_VERDICT
-            finally:
-                temporary.cleanup()
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(record, indent=2) + '\n')
     print({0: 'GATE_PASS', 1: 'GATE_TEST_FAILURE', 75: 'NO_VERDICT'}[code], record.get('infrastructure_reason', ''), flush=True)

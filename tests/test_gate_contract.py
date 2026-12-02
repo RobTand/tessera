@@ -366,12 +366,21 @@ def pytest_addoption(parser):
 def pytest_sessionfinish(session):
     if status := os.environ.get('PROBE_SESSION_EXIT'):
         session.exitstatus = int(status)
-        atexit.register(os._exit, 0)
+        atexit.register(os._exit, int(os.environ.get('PROBE_PROCESS_EXIT', '0')))
     if path := session.config.getoption('--surface-json'):
         Path(path).write_text(json.dumps({
             'schema': 'tessera.test_surface.v3', 'role': 'population',
             'counts': {'failed': 0, 'error': int(os.environ.get('PROBE_ERRORS', '0'))},
         }))
+
+def pytest_unconfigure(config):
+    if os.environ.get('PROBE_LATE_FAILURE'):
+        atexit.register(os._exit, 0)
+        raise RuntimeError('deliberate late pytest failure')
+    if os.environ.get('PROBE_JUNIT_FAILURE'):
+        Path(config.getoption('--junitxml')).write_text(
+            '<testsuite><testcase file="tests/test_probe.py" classname="tests.test_probe" '
+            'name="test_pass" time="0"><failure/></testcase></testsuite>')
 
 def record(name, config):
     shard = Path(config.getini('cache_dir')).parent.name
@@ -487,6 +496,41 @@ def test_bazel_runner_requires_the_final_pytest_session_status(tmp_path, probe_p
     path = probe_project.relative_to(tmp_path).as_posix()
     run_bazel_probe(tmp_path, tmp_path / 'clean', path)
     run_bazel_probe(tmp_path, tmp_path / 'usage-error', path, expected=4, PROBE_SESSION_EXIT='4')
+
+
+def test_bazel_runner_rejects_a_masked_unconfigure_failure(tmp_path, probe_project):
+    probe_project.write_text('def test_pass(): pass\n')
+    path = probe_project.relative_to(tmp_path).as_posix()
+    run_bazel_probe(tmp_path, tmp_path / 'late', path, expected=2, PROBE_LATE_FAILURE='1')
+
+
+def test_bazel_runner_reports_failure_in_junit_for_exit_five(tmp_path, probe_project):
+    probe_project.write_text('def test_pass(): pass\n')
+    path = probe_project.relative_to(tmp_path).as_posix()
+    junit = tmp_path / 'public.xml'
+    run_bazel_probe(tmp_path, tmp_path / 'empty', path, expected=1, PROBE_SESSION_EXIT='5',
+                    PROBE_PROCESS_EXIT='5', PROBE_JUNIT_FAILURE='1', XML_OUTPUT_FILE=str(junit))
+    assert '<failure' in junit.read_text()
+
+
+def test_hosted_summary_preserves_failure_with_invalid_optional_fields(tmp_path):
+    actions = load('gate_actions')
+    plan = fixture_plan()
+    plan['selected'] = [plan['selected'][1]]
+    assignments = {'include': [{'index': 0, 'lane': 'torch', 'files': ['tests/test_a.py']}]}
+    record = verdict(plan, 'torch', 'fail', 0)
+    record['surface'].update(not_collected=None, counts={'failed': 1})
+    directory = tmp_path / 'gate-result-a1-0'
+    directory.mkdir()
+    (directory / 'result.json').write_text(json.dumps(record))
+    for name, value in [('plan.json', plan), ('matrix.json', assignments)]:
+        (tmp_path / name).write_text(json.dumps(value))
+    out, summary = tmp_path / 'aggregate.json', tmp_path / 'summary.md'
+    assert actions.main(['finish', '--plan', str(tmp_path / 'plan.json'), '--matrix',
+                         str(tmp_path / 'matrix.json'), '--artifacts', str(tmp_path),
+                         '--output', str(out), '--summary', str(summary)]) == 1
+    assert json.loads(out.read_text())['retry_indices'] == []
+    assert 'GATE_TEST_FAILURE' in summary.read_text()
 
 
 @pytest.mark.parametrize(('counts', 'expected'), [

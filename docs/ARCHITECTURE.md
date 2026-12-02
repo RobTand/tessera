@@ -5151,9 +5151,10 @@ failures remain conclusive; their absence cannot prove a successful ending.
 On ROCm 7.13, libkineto can replace a nonzero pytest exit status with zero
 after HIP initialization (#2129). Test runners set
 `ROCPROFILER_REGISTER_ENABLED=0` before they start pytest and preserve a
-value the caller sets. Each attempt gets a private report directory. A pytest
-plugin records the controller's final session status after the session-finish
-hooks. Success requires exit 0 from both the process and the session, and
+value the caller sets. Each attempt gets a private report directory. The
+entrypoint records the return value only after `pytest.main()` returns.
+This includes pytest's unconfigure hooks. Success requires exit 0 from both
+the process and the entrypoint, and
 integer zeros for both failure counts in the controller report. The CPU
 gates also accept matching exit 5 for an empty shard with collection evidence.
 A positive failure count in a new controller report stays final if the other
@@ -5161,9 +5162,11 @@ count is missing. Native receipt directories retain each attempt's reports
 and worker shares. The parent publishes the controller report at the path
 named in the launch and announces the digest of the published bytes.
 
-The standalone attestation CLI starts the HIP probe in a child process. It
-removes the previous receipt and publishes the new receipt only after the child
-exits and the parent checks the new receipt from that attempt.
+The standalone attestation CLI reserves the output path with an exclusive
+staging directory. It starts the HIP probe in a child process and forwards
+termination signals to the child's process group. The parent waits for the
+child, checks the new receipt before publication, and removes the staging
+directory.
 
 That publication line has **one home**, `tessera._dev.surface_publication`:
 `tests/conftest.py` writes it from there and `tools/merge_suite.py` reads it

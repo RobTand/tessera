@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import sys
 from tempfile import NamedTemporaryFile
 
 from .surface_publication import POPULATION, digest_bytes, publication_line
@@ -51,28 +52,18 @@ def decode_controller(raw):
     return population
 
 
-def pytest_configure(config):
-    path = os.environ.get(_EXIT_STATUS)
-    if (not path or hasattr(config, "workerinput")
-            or config.getoption("--surface-json", default=None) != str(Path(path).with_name("surface.json"))):
-        return
-    import pytest
-
-    class ExitReport:
-        @pytest.hookimpl(wrapper=True, tryfirst=True)
-        def pytest_sessionfinish(self, session):
-            result = yield
-            Path(path).write_text(str(int(session.exitstatus)))
-            return result
-
-    config.pluginmanager.register(ExitReport())
-
-
 def configure_attempt(environment, directory):
     environment.setdefault(ROCPROFILER_REGISTER, "0")
-    plugins = environment.get("PYTEST_PLUGINS")
-    environment["PYTEST_PLUGINS"] = ",".join(filter(None, (__name__, plugins)))
     environment[_EXIT_STATUS] = str(directory / "exit-status")
+
+
+def pytest_command(command):
+    command = list(command)
+    index = command.index("-m") + 1
+    if command[index:index + 1] != ["pytest"]:
+        raise ValueError("expected a python -m pytest command")
+    command[index] = __name__
+    return command
 
 
 def session_status(directory):
@@ -124,3 +115,11 @@ def checked_exit(process, surface, attempt):
         return 1
     require_counts(population)
     return session_status(attempt)
+
+
+if __name__ == "__main__":
+    import pytest
+
+    status = pytest.main()
+    Path(os.environ[_EXIT_STATUS]).write_text(str(int(status)))
+    sys.exit(status)

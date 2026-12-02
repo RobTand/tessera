@@ -15,7 +15,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from tessera._dev.pytest_population import (
-    ROCPROFILER_REGISTER, checked_exit, configure_attempt, retarget_surface,
+    ROCPROFILER_REGISTER, checked_exit, configure_attempt, pytest_command, retarget_surface,
 )
 from tessera._dev.suite_source import measured_source
 from _flux_shape import THREADS, duration_seconds, resource_shape, memory_peak_receipt
@@ -507,7 +507,7 @@ def payload(directory, digest):
         if surface is not None:
             attempt = Path(mkdtemp(prefix=f"{surface.stem}.attempt-", dir=surface.parent))
             configure_attempt(env, attempt)
-            command = retarget_surface(command, surface, attempt / "surface.json")
+            command = pytest_command(retarget_surface(command, surface, attempt / "surface.json"))
         child = subprocess.Popen(command, env=env, start_new_session=True)
         for sig in interrupted:
             child.send_signal(sig)

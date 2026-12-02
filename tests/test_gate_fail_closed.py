@@ -48,15 +48,16 @@ def test_success_needs_population_and_timing_evidence():
     assert actions._verdict(plan, ['tests/test_a.py'], record, 'torch') is None
 
 
-@pytest.mark.parametrize(('counts', 'expected'), [
-    ({'failed': 0, 'error': 0}, 0),
-    ({'failed': 1, 'error': 0}, 1),
-    ({'failed': 0, 'error': 1}, 1),
-    ({'failed': 0}, 75),
-    pytest.param({'failed': 1}, 1, id='partial-failure'),
-    pytest.param(None, 75, id='touched-old-green'),
+@pytest.mark.parametrize(('counts', 'expected', 'worker_receipt'), [
+    ({'failed': 0, 'error': 0}, 0, None),
+    ({'failed': 1, 'error': 0}, 1, None),
+    ({'failed': 0, 'error': 1}, 1, None),
+    ({'failed': 0}, 75, None),
+    pytest.param({'failed': 1}, 1, None, id='partial-failure'),
+    pytest.param({'failed': 1, 'error': 0}, 1, '{}', id='bad-worker-receipt'),
+    pytest.param(None, 75, None, id='touched-old-green'),
 ])
-def test_hosted_gate_checks_surface_after_pytest_returns_zero(tmp_path, monkeypatch, counts, expected):
+def test_hosted_gate_checks_surface_after_pytest_returns_zero(tmp_path, monkeypatch, counts, expected, worker_receipt):
     runner = load('gate_run')
     monkeypatch.setattr(runner, '_budget_policy', lambda *args: {'seconds': 20, 'slow': {}})
     population = {'schema': 'tessera.test_surface.v3', 'role': 'population', 'cuda': False,
@@ -74,11 +75,11 @@ def test_hosted_gate_checks_surface_after_pytest_returns_zero(tmp_path, monkeypa
         '    Path(status).write_text("0")\n'
         'Path(sys.argv[3]).write_text("<testsuites/>")\n'
         'Path(os.environ["GATE_COLLECTION_DIR"], "collection.gw0.json").write_text(\n'
-        '    \'{"collected":["tests/test_a.py"],"items":{}}\')\n'
+        '    sys.argv[5])\n'
     )
     plan = {'population': {'version': 'v1'}, 'mode': 'full', 'base_sha': 'a', 'head_sha': 'b',
             'selected': [{'lane': 'torch', 'path': 'tests/test_a.py', 'estimated_seconds': 1}]}
-    def run_attempt(directory, counts):
+    def run_attempt(directory, counts, collection=None):
         directory.mkdir()
         published = directory / 'surface.json'
         if counts is None:
@@ -89,14 +90,14 @@ def test_hosted_gate_checks_surface_after_pytest_returns_zero(tmp_path, monkeypa
             junit = next(arg.split('=', 1)[1] for arg in command if arg.startswith('--junitxml='))
             payload = json.dumps(dict(population, counts=counts)) if counts is not None else ''
             return subprocess.run([sys.executable, str(fake_pytest), surface, payload, junit,
-                                   str(published)], **kwargs)
+                                   str(published), collection or '{"collected":["tests/test_a.py"],"items":{}}'], **kwargs)
         out = directory / 'result.json'
         code = runner.run_plan(plan, root=tmp_path, output=out, junit=directory / 'junit.xml',
                                workers=1, affinity={0}, execute=execute)
         return code, json.loads(out.read_text())
-    code, first = run_attempt(tmp_path / 'first', counts)
+    code, first = run_attempt(tmp_path / 'first', counts, worker_receipt)
     assert first['pytest_exit_code'] == 0
-    if counts == {'failed': 1}:
+    if expected == 1:
         control_code, second = run_attempt(tmp_path / 'second', {'failed': 0, 'error': 0})
         assert control_code == 0
         result = load('gate_actions').assess_attempts(

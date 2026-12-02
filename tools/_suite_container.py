@@ -13,7 +13,7 @@ import sys
 from tempfile import mkdtemp
 
 from tessera._dev.pytest_population import (
-    ROCPROFILER_REGISTER, checked_exit, configure_attempt, retarget_surface,
+    ROCPROFILER_REGISTER, checked_exit, configure_attempt, pytest_command, retarget_surface,
 )
 
 RUNNER = "tools/suite_container.py"
@@ -472,7 +472,7 @@ def inside(directory, digest, *, source, save, runtime_identity):
     env = os.environ.copy()
     configure_attempt(env, attempt)
     command = retarget_surface(command, surface, attempt / "surface.json")
-    result = subprocess.call(command, env=env)
+    result = subprocess.call(pytest_command(command), env=env)
     exit_record = snapshot()
     save(directory / "container.exit.json", exit_record)
     _require(entry == exit_record, "inside source/runtime/dependencies changed")

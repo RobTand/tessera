@@ -66,9 +66,9 @@ import os
 from pathlib import Path
 import platform as platform_module
 import shutil
+import signal
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
 import threading
 import time
 import urllib.request
@@ -922,19 +922,45 @@ def _run_attestation(args, out):
     return 0
 
 
+class _ProbeCancelled(BaseException):
+    pass
+
+
 def main(argv=None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     args = _parse_args(argv)
     out = Path(args.out).absolute()
+    staging = out.with_name(f".attest-{out.name}")
+    child = interrupted = None
+
+    def interrupt(signum, _frame):
+        nonlocal interrupted
+        if interrupted is None:
+            interrupted = signum
+            if child is not None and child.returncode is None:
+                raise _ProbeCancelled
+
+    previous = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)}
     try:
+        for sig in previous:
+            signal.signal(sig, interrupt)
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.unlink(missing_ok=True)
-        with TemporaryDirectory(prefix=".attest-", dir=out.parent) as directory:
-            staged = Path(directory) / "receipt.json"
-            child = subprocess.run([sys.executable, str(Path(__file__).resolve()),
-                                    "--receipt-worker", str(staged), *argv], check=False)
-            if child.returncode:
-                return child.returncode
+        staging.mkdir(mode=0o700)
+        try:
+            if interrupted is not None:
+                return 128 + interrupted
+            out.unlink(missing_ok=True)
+            staged = staging / "receipt.json"
+            child = subprocess.Popen([sys.executable, str(Path(__file__).resolve()),
+                                      "--receipt-worker", str(staged), *argv],
+                                     start_new_session=True)
+            if interrupted is not None:
+                raise _ProbeCancelled
+            status = child.wait()
+            if interrupted is not None:
+                return 128 + interrupted
+            if status:
+                return 128 - status if status < 0 else status
             receipt = json.loads(staged.read_bytes())
             header = receipt["header"]
             if (receipt["schema"] != SCHEMA
@@ -944,10 +970,31 @@ def main(argv=None) -> int:
                        f"platform {header['platform']} (measured {header['measured_platform']}), "
                        f"qualification {header['qualification']}")
             problems = [f"  problem: {problem}" for problem in receipt["problems"]]
+            if interrupted is not None:
+                return 128 + interrupted
             staged.replace(out)
+        except _ProbeCancelled:
+            try:
+                os.killpg(child.pid, interrupted)
+            except ProcessLookupError:
+                pass
+            try:
+                child.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(child.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                child.wait()
+            return 128 + interrupted
+        finally:
+            shutil.rmtree(staging)
     except (OSError, ValueError, TypeError, KeyError) as error:
         print(f"attestation receipt unavailable: {error}", file=sys.stderr)
         return 2
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
     print(summary, *problems, sep="\n")
     return 0
 
