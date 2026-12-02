@@ -1,49 +1,21 @@
 """What the pinned runtime's activation quantizer actually emits (#484).
 
-``runtime_contract.json`` publishes an activation contract as a NAME --
-``e2m1_group16_ue4m3_static`` -- and a name says the grid, the group and the
-scale dtype.  It does not say how a value becomes a code.  The fp4 route hands
-the artifact's static global scale to vLLM's compiled ``scaled_fp4_quant``
-(``nvfp4_route.py`` ``apply`` -> ``native_ops.native_fp4_quant``), so the
-ROUNDING DECISION belongs to the runtime, and a producer that re-implements it
-is asserting a runtime behaviour rather than reading one.  That is what this
-module exists to end: the contract carries a table of inputs and the codes the
-kernel emitted for them, and a consumer checks its own quantizer against the
-table instead of against its own belief.
-
-Two halves, deliberately separated:
-
-* the PROBE SPEC below is the repository's -- the inputs, and only the inputs.
-  It is constructed here, in bf16 bit patterns, so a published vector's input
-  can be checked against it with no torch and no GPU.  A table whose inputs
-  are not these is not this table.
-* the OUTPUTS (``stored_scale``, ``codes``) come from running the kernel, in
-  ``experiments/attest_activation_quantizer.py``, and from nowhere else.  A
-  hand-authored output is another assertion, which is the thing being fixed.
-
-The probes are chosen at the points where two honest implementations of "E2M1,
-group 16, UE4M3 block scale, static global" diverge, not at random: the seven
-E2M1 midpoints (where a tie-break rule shows), the same midpoints one bf16 ulp
-either side (which separates a tie-break difference from a reduced-precision
-intermediate, because a value a ulp off a midpoint lands ON it only if the
-intermediate is coarse), every code, element saturation, and the block scale's
-underflow tie and overflow boundary.  Each probe says which boundary it exists
-for, and :func:`probe_coverage` derives the covered set from the spec rather
-than from a roster that would go stale.
-
-Stdlib only, on purpose: the ``pure`` CI job has no torch, and the table's
-well-formedness -- and its agreement with the E2M1 and E4M3 formats, which is
-the half neither side disputes -- must be checkable there.
+The static NVFP4 grammar checks the measured codes and scales for one group.
+The row_terms_v1 grammar checks BF16 probes and two packed terms per row.
+The generator runs the named binary. This reader compares corresponding active
+rows using only the Python standard library.
 """
 from __future__ import annotations
 
+import re
 import struct
 from typing import Any, Iterable, Mapping
 
 from ..alphabet import E2M1_VALUES
+from ..metadata import FP8_T2, NVFP4_T2, NVFP4_ACTIVATION_CONTRACT
 
 __all__ = [
-    "ACTIVATION_QUANTIZER_SCHEMA",
+    "ACTIVATION_QUANTIZER_SCHEMA", "ACTIVATION_QUANTIZER_V3_SCHEMA",
     "E2M1_MAX",
     "E2M1_MIDPOINTS",
     "E4M3_MAX_FINITE",
@@ -68,6 +40,7 @@ __all__ = [
 #: v2 is the per-image list: one platform entry holds one attestation per
 #: image it publishes (tessera#555), where v1 held exactly one.
 ACTIVATION_QUANTIZER_SCHEMA = "tessera.activation-quantizer.v2"
+ACTIVATION_QUANTIZER_V3_SCHEMA = "tessera.activation-quantizer.v3"
 
 #: The largest E2M1 magnitude, and the divisor NVFP4's block scale is defined
 #: by (``block_scale = amax / 6``).  Both are the format's, not a tuning knob.
@@ -383,6 +356,137 @@ def probe_coverage(identifiers: Iterable[str]) -> frozenset[str]:
     return frozenset(p.boundary for p in PROBES if p.identifier in wanted)
 
 
+# The same kernel returns the high and low terms. Its binary identifies both.
+ROW_TERM_OPS = {
+    NVFP4_T2: "tessera.multi_term_nvfp4.quantize_nvfp4_multi_term_cuda",
+    FP8_T2: "tessera.two_term_fp8_cuda.quantize_e4m3_two_term_packed",
+}
+
+
+def row_term_probes(name, width=64):
+    """Return the frozen probe rows as BF16 words. Extend production rows with +0."""
+    if name not in ROW_TERM_OPS or width < 64 or width % 64:
+        raise ValueError(f"invalid row_terms_v1 operator or width: {name!r}, {width!r}")
+
+    def row(*values):
+        return tuple(map(_exact_bf16, values)) + (0,) * (width - len(values))
+
+    if name == NVFP4_T2:
+        a = list(row(6, -6, .25, .75, 1.25, 1.75, 2.5, 3.5, 5, -5,
+                     -.25, -.75, -1.25, -1.75, -2.5, -3.5))
+        a[16], a[32], a[48] = map(_exact_bf16, (2688, 6 * 2**-10, 6.25))
+        midpoints = (*range(2, 16), 32)
+    else:
+        a = list(row(448, -448, 1.0625, -1.0625, 1.1875, -1.1875,
+                     2**-10, -2**-10, 2**-9, -2**-9, 416, -416))
+        midpoints = range(2, 8)
+    rows = {"Z": row(*([0., -0.] * 32)), "S": row(2**-133, -2**-133), "A": tuple(a)}
+    for label, step in (("A-", -1), ("A+", 1)):
+        other = a.copy()
+        for i in midpoints:
+            other[i] = bf16_step(a[i], step)
+        rows[label] = tuple(other)
+    rows["L"] = row(32768, -32768, 1, -1)
+    if name == FP8_T2:
+        rows["F"] = row(2**-10, -2**-10, 3 * 2**-13, -3 * 2**-13)
+    return rows
+
+
+def published_placements(rows):
+    ordered = tuple(rows)
+    return {**{key: (key,) for key in rows}, "ordered": ordered,
+            "padded": (None, *ordered, None)}
+
+
+def _row_inputs(labels, rows, width):
+    pad = (0,) * width
+    return {"shape": [len(labels), width], "active_mask": [label is not None for label in labels],
+            "input_bf16_bits": [f"{word:04x}" for label in labels for word in rows.get(label, pad)]}
+
+
+def check_term_rows(terms, labels, singles, at):
+    """Compare each active row with the bytes the same binary wrote for it alone."""
+    for term_index, term in enumerate(terms):
+        for field, values in term.items():
+            stride = len(values) // len(labels)
+            for i, label in enumerate(labels):
+                if label is not None and values[i*stride:(i+1)*stride] != singles[label][term_index][field]:
+                    raise ValueError(f"{at}.terms[{term_index}].{field}: row {i} differs from {label} alone")
+
+
+def _row_terms(contract, name, platform, generated, at):
+    _keys(contract, at, {"vectors"})
+    if re.fullmatch(r"gfx[0-9a-f]+", platform or ""):
+        backend = "rocm"
+        if generated["gcn_arch"] != platform:
+            raise ValueError(f"{at}: platform {platform!r} disagrees with gcn_arch {generated['gcn_arch']!r}")
+    elif re.fullmatch(r"sm_[0-9]+", platform or ""):
+        backend = "cuda"
+        capability = generated["compute_capability"]
+        if not re.fullmatch(r"[0-9]+\.[0-9]+", capability) or platform != "sm_" + capability.replace(".", ""):
+            raise ValueError(f"{at}: platform {platform!r} disagrees with compute_capability {capability!r}")
+    else:
+        raise ValueError(f"{at}: invalid row-term platform {platform!r}")
+    if not re.fullmatch(r"[0-9a-f]{64}", generated["generator_sha256"]):
+        raise ValueError(f"{at}: invalid generator_sha256")
+    rows = row_term_probes(name)
+    placements = published_placements(rows)
+    vectors = contract["vectors"]
+    if not isinstance(vectors, list):
+        raise ValueError(f"{at}.vectors must be an array")
+    by_id = {}
+    bindings = set()
+    for v in vectors:
+        _keys(v, at, {"id", "kind", "input_bf16_bits", "shape", "active_mask",
+                      "backend", "op", "kernel_build", "terms"})
+        ident = v["id"]
+        if not isinstance(ident, str) or ident not in placements or ident in by_id:
+            raise ValueError(f"{at}: duplicate or unknown row_terms_v1 id {ident!r}")
+        if v["kind"] != "row_terms_v1":
+            raise ValueError(f"{at}.{ident}.kind must be row_terms_v1, got {v['kind']!r}")
+        if v["backend"] != backend:
+            raise ValueError(f"{at}.{ident}.backend must be {backend!r} for {platform}, got {v['backend']!r}")
+        op = v["op"]
+        if not isinstance(op, str) or not op.strip() or (backend == "cuda" and op != ROW_TERM_OPS[name]):
+            raise ValueError(f"{at}.{ident}.op {op!r} does not identify the {backend} operator for {name}")
+        if not isinstance(v["kernel_build"], str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", v["kernel_build"]):
+            raise ValueError(f"{at}.kernel_build must identify the loaded binary by SHA-256")
+        bindings.add((op, v["kernel_build"]))
+        labels = placements[ident]
+        if (any(v[k] != val for k, val in _row_inputs(labels, rows, 64).items())
+                or not all(type(b) is bool for b in v["active_mask"])
+                or not all(type(n) is int for n in v["shape"])):
+            raise ValueError(f"{at}.{ident}: input_bf16_bits, shape or active_mask differs from the probe")
+        if not isinstance(v["terms"], list) or len(v["terms"]) != 2:
+            raise ValueError(f"{at}.{ident}.terms must contain the high and low terms")
+        fields = {"codes_hex": 64 if name == NVFP4_T2 else 128}
+        if name == NVFP4_T2:
+            fields["group_scales_hex"] = 8
+        for term in v["terms"]:
+            _keys(term, at, set(fields) | {"row_scale_f32_bits"})
+            scales = term["row_scale_f32_bits"]
+            if (not isinstance(scales, list) or len(scales) != len(labels)
+                    or not all(isinstance(bits, str) and re.fullmatch("[0-9a-f]{8}", bits) for bits in scales)):
+                raise ValueError(f"{at}.{ident}.row_scale_f32_bits must carry one FP32 word per row")
+            for field, stride in fields.items():
+                value = term[field]
+                if (not isinstance(value, str) or len(value) != stride * len(labels)
+                        or not re.fullmatch("[0-9a-f]+", value)):
+                    raise ValueError(f"{at}.{ident}.{field} has invalid bytes or length")
+        by_id[ident] = v["terms"]
+    if by_id.keys() != placements.keys() or len(bindings) != 1:
+        raise ValueError(f"{at}.vectors must cover the frozen placements from one op and kernel_build")
+    if name == FP8_T2:
+        for label, high, low, scale in (("Z", "0080" * 32, "00" * 64, "00000000"),
+                                        ("S", "7efe" + "00" * 62, "0080" + "00" * 62, "00000092")):
+            for i, (codes, bits) in enumerate(((high, scale), (low, "00000000"))):
+                for field, expected in (("codes_hex", codes), ("row_scale_f32_bits", [bits])):
+                    if by_id[label][i][field] != expected:
+                        raise ValueError(f"{at}.{label}.terms[{i}].{field} violates the FP8 zero-scale rule")
+    for ident, labels in placements.items():
+        check_term_rows(by_id[ident], labels, by_id, f"{at}.{ident}")
+
+
 # -- validation -------------------------------------------------------------
 def _keys(payload: Any, where: str, required: frozenset, optional=frozenset()) -> None:
     if not isinstance(payload, Mapping):
@@ -400,33 +504,17 @@ def validate_activation_quantizers(block: Any, *, platforms: Iterable[str],
                                    require_image,
                                    where: str = "runtime_contract.activation_quantizers",
                                    ) -> None:
-    """Refuse a table this package would not itself stand behind.
+    """Validate each platform's image-scoped activation measurements.
 
-    ``platforms`` is the lane table's platform set and ``cell_contracts`` maps
-    each platform to the activation contracts its own cells name: an
-    attestation for a platform with no cells, or for a contract nothing on
-    that platform executes, is a claim about a runtime that does not serve
-    here.  ``require_image`` is the contract's own digest-reference rule,
-    passed in rather than imported, so this module stays importable with no
-    torch and with no cycle back into the validator.
-
-    One platform holds a LIST of attestations, one per image it publishes
-    (tessera#555): the fp4 rounding decision belongs to the runtime's compiled
-    operator, and two builds of one operator are two objects, so each image's
-    table travels under its own ``generated`` block.  A consumer admits a cell
-    only under an attestation whose image is the one executing.
-    Two entries naming one image are refused. Each platform entry must be
-    a non-empty image list. An empty root mapping makes no current claim.
-
-    ABSENCE IS NOT A DEFAULT.  A platform or a contract with no entry
-    publishes no attestation at all, and a consumer gate must refuse the
-    route rather than fall back to its own model of the arithmetic -- which
-    is the failure this table exists to end.
+    Static v2 tables identify a quantizer used by a serving cell on the platform.
+    A v3 row-term vector identifies the device operator and its loaded binary.
+    Its measurement can precede serving qualification. Each image has one entry
+    on a platform. An empty platform mapping publishes no measurements.
     """
     _keys(block, where, frozenset({"schema", "generator", "platforms"}))
-    if block["schema"] != ACTIVATION_QUANTIZER_SCHEMA:
+    if block["schema"] not in (ACTIVATION_QUANTIZER_SCHEMA, ACTIVATION_QUANTIZER_V3_SCHEMA):
         raise ValueError(
-            f"{where}.schema must be {ACTIVATION_QUANTIZER_SCHEMA!r}, got "
+            f"{where}.schema must be {ACTIVATION_QUANTIZER_SCHEMA!r} or {ACTIVATION_QUANTIZER_V3_SCHEMA!r}, got "
             f"{block['schema']!r}"
         )
     generator = block["generator"]
@@ -450,8 +538,10 @@ def validate_activation_quantizers(block: Any, *, platforms: Iterable[str],
                 f"the platform publishes, got {type(attestations).__name__}")
         served = set(cell_contracts.get(platform, ()))
         seen_images: set = set()
+        row_term_scopes = set()
         for index, entry in enumerate(attestations):
-            validate_attestation(entry, served, require_image, f"{at}[{index}]")
+            validate_attestation(entry, served, require_image, f"{at}[{index}]",
+                                 schema=block["schema"], platform=platform)
             image = entry["generated"]["image"]
             if image in seen_images:
                 raise ValueError(
@@ -459,9 +549,16 @@ def validate_activation_quantizers(block: Any, *, platforms: Iterable[str],
                     "attested on this platform; two entries naming one image "
                     "is a shadowed attestation, not a second one")
             seen_images.add(image)
+            for name in entry["contracts"].keys() & ROW_TERM_OPS.keys():
+                backend = entry["contracts"][name]["vectors"][0]["backend"]
+                scope = (name, platform, backend)
+                if scope in row_term_scopes:
+                    raise ValueError(f"{at}[{index}] has duplicate row-term scope {scope!r}")
+                row_term_scopes.add(scope)
 
 
-def validate_attestation(entry: Any, served: set, require_image, at: str) -> None:
+def validate_attestation(entry: Any, served: set, require_image, at: str, *,
+                         schema=ACTIVATION_QUANTIZER_SCHEMA, platform=None) -> None:
     """One image's ``{generated, contracts}`` attestation, validated alone.
 
     The unit the generator's own ``emit`` output checks against before it is
@@ -469,9 +566,12 @@ def validate_attestation(entry: Any, served: set, require_image, at: str) -> Non
     merge exactly when this passes it.
     """
     _keys(entry, at, frozenset({"generated", "contracts"}))
-    _keys(entry["generated"], at + ".generated", _GENERATED_KEYS)
+    generated_keys = _GENERATED_KEYS
+    if schema == ACTIVATION_QUANTIZER_V3_SCHEMA and (platform or "").startswith("gfx"):
+        generated_keys = generated_keys - {"compute_capability"} | {"gcn_arch"}
+    _keys(entry["generated"], at + ".generated", generated_keys)
     require_image(entry["generated"]["image"], at + ".generated.image")
-    for field in sorted(_GENERATED_KEYS - {"image"}):
+    for field in sorted(generated_keys - {"image"}):
         value = entry["generated"][field]
         if not isinstance(value, str) or not value:
             raise ValueError(f"{at}.generated.{field} must be a non-empty string")
@@ -479,7 +579,13 @@ def validate_attestation(entry: Any, served: set, require_image, at: str) -> Non
     if not isinstance(contracts, Mapping) or not contracts:
         raise ValueError(f"{at}.contracts must be a non-empty object")
     for name, contract in contracts.items():
-        _validate_contract(contract, name, served, f"{at}.contracts[{name!r}]")
+        where = f"{at}.contracts[{name!r}]"
+        if name in ROW_TERM_OPS:
+            if schema != ACTIVATION_QUANTIZER_V3_SCHEMA:
+                raise ValueError(f"{where} requires schema {ACTIVATION_QUANTIZER_V3_SCHEMA!r}, got {schema!r}")
+            _row_terms(contract, name, platform, entry["generated"], where)
+        else:
+            _validate_contract(contract, name, served, where)
 
 
 def _validate_contract(contract: Any, name: str, served: set, at: str) -> None:
@@ -488,6 +594,8 @@ def _validate_contract(contract: Any, name: str, served: set, at: str) -> None:
             f"{at} attests an activation contract no cell on this platform "
             f"executes; the platform's cells name {sorted(served)}"
         )
+    if name != NVFP4_ACTIVATION_CONTRACT:
+        raise ValueError(f"{at} has no static group probe grammar for {name!r}")
     _keys(contract, at, _CONTRACT_KEYS)
     for field, allowed in (("unit", _UNITS), ("grid", _GRIDS),
                            ("block_scale", _BLOCK_SCALES),

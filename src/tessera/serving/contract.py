@@ -109,6 +109,7 @@ from types import MappingProxyType
 from typing import Any, Mapping
 
 from ..metadata import (
+    ACTIVATION_OPERATORS, ROUTES, SUPPORTED_QUANT_METHODS,
     EVIDENCE_CONTROL_REFERENCES,
     EVIDENCE_SMOKE_FORMS,
     EVIDENCE_SMOKE_INTERFACES,
@@ -182,7 +183,7 @@ __all__ = [
     "cell_predicates",
     "refuse_unevaluated_predicates",
     "cell_kernel_build",
-    "cell_kernel_key",
+    "cell_kernel_key", "cell_activation_contract",
     "cell_key_compatibility",
     "cell_matches_runtime",
     "cell_residency_modes",
@@ -356,7 +357,7 @@ _PLATFORM_OPTIONAL_KEYS = frozenset({"wavefront", "lds_bytes"})
 
 
 def _validate_platform_entries(block: Mapping[str, Any],
-                               contracts_by_family: Mapping[str, str]) -> None:
+                               contracts_by_family: Mapping[str, str], *, v72: bool) -> None:
     """Every ``lane_eligibility.platforms`` entry, as v10 requires it.
 
     ``serve_image`` is checked against the cells in the second pass below --
@@ -392,9 +393,10 @@ def _validate_platform_entries(block: Mapping[str, Any],
                 f"{where} declares backend {backend!r} and also carries {present}; a "
                 "platform key names one device, and two architecture spellings under one "
                 "key is two devices sharing an identity")
-        _require_keys(entry, where,
-                      required={"backend", arch_key, "serve_image", "executes"},
-                      optional=_PLATFORM_OPTIONAL_KEYS)
+        required = {"backend", arch_key, "serve_image", "executes"}
+        if v72:
+            required.add("activation_contracts")
+        _require_keys(entry, where, required=required, optional=_PLATFORM_OPTIONAL_KEYS | {"activation_contracts"})
         if backend == "cuda":
             capability = entry[arch_key]
             if (not isinstance(capability, list) or len(capability) != 2
@@ -432,6 +434,17 @@ def _validate_platform_entries(block: Mapping[str, Any],
                     "does not get to name a contract the dispatch does not run: the value "
                     "is DERIVED from the route or it is a claim about a runtime nobody "
                     "read. Publish null to say the route is unbacked here.")
+        if "activation_contracts" in entry:
+            supported = entry["activation_contracts"]
+            _require_keys(supported, where + ".activation_contracts", required=set(contracts_by_family))
+            for family, ids in supported.items():
+                compatible = ROUTES[_FAMILY_TO_ROUTE[family]]["activation_contracts"]
+                if (not isinstance(ids, list) or any(i not in compatible for i in ids)
+                        or len(set(ids)) != len(ids)):
+                    raise ValueError(f"{where}.activation_contracts[{family!r}] must list distinct operators from {compatible!r}, got {ids!r}")
+                if (contracts_by_family[family] in ids) != (executes[family] is not None):
+                    raise ValueError(f"{where}.activation_contracts[{family!r}] makes the opposite claim "
+                                     f"to executes about {contracts_by_family[family]!r}")
 
 
 def contract_path():
@@ -494,11 +507,22 @@ def cell_kernel_build(cell: Mapping[str, Any]) -> str:
     return value
 
 
+def _legacy_activation(family):
+    route = ROUTES.get(_FAMILY_TO_ROUTE.get(family))
+    return route["activation_contract"] if route else None
+
+
+def cell_activation_contract(cell):
+    """Resolve an omitted activation ID to the family's legacy operator."""
+    return cell.get("activation_contract", _legacy_activation(cell.get("family")))
+
+
 def cell_kernel_key(cell: Mapping[str, Any]) -> tuple:
     """Key a cell by build, module kind, and the complete execution scope."""
     _, execution_modes = cell_runtime_scope(cell)
     return (cell_kernel_build(cell), cell["structure"], cell["platform"],
-            cell["family"], cell["regime"], cell_residency_modes(cell), execution_modes)
+            cell["family"], cell["regime"], cell_residency_modes(cell), execution_modes,
+            cell_activation_contract(cell), cell["runtime"].get("graph_mode", "none"))
 
 
 def cell_key_compatibility(cells) -> dict[str, tuple]:
@@ -506,10 +530,16 @@ def cell_key_compatibility(cells) -> dict[str, tuple]:
     return {cell["id"]: cell_kernel_key(cell) for cell in cells}
 
 
-def cell_matches_runtime(cell, *, image, execution_mode, kernel_build=None) -> bool:
+def cell_matches_runtime(cell, *, image, execution_mode, kernel_build=None,
+                         activation_contract=None, graph_mode="none") -> bool:
     """Use a build key, or the historical image map when no build is supplied."""
     recorded_image, modes = cell_runtime_scope(cell)
-    if execution_mode not in modes:
+    if graph_mode == "cuda_graph":
+        graph_mode = "full_replay"
+    if activation_contract is None:
+        activation_contract = _legacy_activation(cell.get("family"))
+    if (execution_mode not in modes or activation_contract != cell_activation_contract(cell)
+            or graph_mode != cell["runtime"].get("graph_mode", "none")):
         return False
     if kernel_build is not None:
         return cell_kernel_build(cell) == kernel_build
@@ -522,7 +552,9 @@ def cell_runtime_scope(cell: Mapping[str, Any],
     runtime = cell.get("runtime")
     at = f"{where}.runtime"
     _require_keys(runtime, at, required=set(RUNTIME_SCOPE_KEYS),
-                  optional=RUNTIME_VERSION_KEYS | RUNTIME_CODE_KEYS | {"kernel_build"})
+                  optional=RUNTIME_VERSION_KEYS | RUNTIME_CODE_KEYS | {"kernel_build", "graph_mode"})
+    if runtime.get("graph_mode", "none") not in ("none", "full_replay"):
+        raise ValueError(f"{at}.graph_mode must be none or full_replay")
     image = require_runtime_image(runtime["image"], f"{at}.image")
     modes = runtime["execution_modes"]
     if (not isinstance(modes, list) or not modes
@@ -546,7 +578,7 @@ def cell_runtime_versions(cell: Mapping[str, Any],
     runtime = cell.get("runtime")
     at = f"{where}.runtime"
     _require_keys(runtime, at, required=set(RUNTIME_SCOPE_KEYS | RUNTIME_VERSION_KEYS),
-                  optional=RUNTIME_CODE_KEYS | {"kernel_build"})
+                  optional=RUNTIME_CODE_KEYS | {"kernel_build", "graph_mode"})
     out = []
     for field in ("vllm", "torch"):
         value = runtime[field]
@@ -1040,13 +1072,7 @@ def _library_name(block: Mapping[str, Any]) -> str:
 
 
 def _validate_library(block: Mapping[str, Any], at: str) -> None:
-    """The legibility rules for a published native library, said once.
-
-    A ``native_extensions`` entry carries these four fields itself and a
-    ``stock_kernel_overrides`` entry carries them in its ``library`` block; a
-    consumer that fingerprints native residency reads both the same way, so
-    they are held to one rule.
-    """
+    """Validate the source and library names used by the wire and stock registries."""
     import fnmatch
     import os
 
@@ -1277,89 +1303,107 @@ def _validate_native_extensions(entries: Any, where: str) -> None:
 _OVERRIDE_FLAG = re.compile(r"TESSERA_[A-Z0-9_]+")
 
 
-def _validate_stock_kernel_overrides(entries: Any, where: str,
-                                     native_extensions: list[Mapping[str, Any]]) -> None:
-    """``stock_kernel_overrides`` must BE ``ext.STOCK_KERNEL_OVERRIDES``, and be legible.
-
-    AUTHORITY as for ``native_extensions``: the block equals the table the
-    install paths read through :func:`stock_kernel_override_refusal`, so an
-    override the contract does not publish cannot install.  LEGIBILITY: each
-    entry's ``overrides`` is validated against its own ``kind``'s closed
-    fields, its flag is unique and defaults off, the only identity it may claim
-    is ``bitwise_vs_stock``, and its ``library`` -- when it maps one -- obeys
-    the native-extension rules, with a prefix and glob that collide with no
-    library either block publishes, so a fingerprint reading both blocks names
-    one library per mapped ``.so``.
-    """
-    import fnmatch
-
+def _validate_stock_kernel_override(entry, at, flags):
     from .ext import (IDENTITY_BITWISE_VS_STOCK, OVERRIDE_DEFAULT_OFF,
-                      STOCK_KERNEL_EVIDENCE_FIELDS, STOCK_KERNEL_LIBRARY_FIELDS,
-                      STOCK_KERNEL_OVERRIDE_FIELDS, STOCK_KERNEL_OVERRIDE_KINDS,
-                      STOCK_KERNEL_OVERRIDES)
+                      STOCK_KERNEL_OVERRIDE_FIELDS, STOCK_KERNEL_OVERRIDE_KINDS)
 
-    if not isinstance(entries, list):
-        raise ValueError(f"{where} must be a JSON array")
-    if entries != list(STOCK_KERNEL_OVERRIDES):
+    _require_keys(entry, at, required=set(STOCK_KERNEL_OVERRIDE_FIELDS))
+    kind = entry["kind"]
+    if kind not in STOCK_KERNEL_OVERRIDE_KINDS:
         raise ValueError(
-            f"{where} is not what this build installs. It must equal "
-            "tessera.serving.ext.STOCK_KERNEL_OVERRIDES, the table every override's install "
-            "path checks itself against; a document naming a different override -- or "
-            "forgetting one -- would be a claim about a serve that does not exist. "
-            f"Published {entries!r}, installed {list(STOCK_KERNEL_OVERRIDES)!r}.")
+            f"{at}.kind is {kind!r}; this package overrides "
+            f"{sorted(STOCK_KERNEL_OVERRIDE_KINDS)} and validates each kind's overrides "
+            "against its own fields")
+    _require_keys(entry["overrides"], f"{at}.overrides",
+                  required=set(STOCK_KERNEL_OVERRIDE_KINDS[kind]))
+    flag = entry["enabled_by"]
+    if not isinstance(flag, str) or not _OVERRIDE_FLAG.fullmatch(flag):
+        raise ValueError(
+            f"{at}.enabled_by must be the TESSERA_* environment variable that installs "
+            f"the override, got {flag!r}")
+    if flag in flags:
+        raise ValueError(f"{at}.enabled_by {flag!r} installs two overrides")
+    flags.add(flag)
+    if entry["default"] != OVERRIDE_DEFAULT_OFF:
+        raise ValueError(
+            f"{at}.default is {entry['default']!r}; an override is {OVERRIDE_DEFAULT_OFF!r} "
+            "unless its flag is set, so a serve that did not ask for it is the stock serve")
+    if entry["required_identity"] != IDENTITY_BITWISE_VS_STOCK:
+        raise ValueError(
+            f"{at}.required_identity is {entry['required_identity']!r}; the one identity "
+            f"an override behind a stock name may claim is {IDENTITY_BITWISE_VS_STOCK!r}")
+
+
+def _validate_stock_activation_override(entry, at):
+    from .ext import STOCK_ACTIVATION_OVERRIDE_FIELDS
+
+    _require_keys(entry, at, required=set(STOCK_ACTIVATION_OVERRIDE_FIELDS), optional={"library"})
+    method, operator, runtime = (entry[k] for k in ("stock_quant_method", "activation_operator", "qualified_runtime"))
+    if not isinstance(method, str) or not method.strip():
+        raise ValueError(f"{at}.stock_quant_method must name the stock checkpoint quant method, got {method!r}")
+    if not isinstance(operator, str) or operator not in ACTIVATION_OPERATORS:
+        raise ValueError(f"{at}.activation_operator {operator!r} must name a published quantizer")
+    if not isinstance(runtime, dict) or not runtime:
+        raise ValueError(f"{at}.qualified_runtime must be a non-empty object, got {runtime!r}")
+    if not isinstance(entry["overrides"], Mapping) or not entry["overrides"]:
+        raise ValueError(f"{at}.overrides must name the stock target")
+    return method, operator, json.dumps(runtime, sort_keys=True)
+
+
+def _validate_stock_overrides(contract):
+    """Check both installed registries and every glob that names a serving library."""
+    import fnmatch
+    from .ext import (STOCK_ACTIVATION_OVERRIDES, STOCK_KERNEL_OVERRIDES,
+                      STOCK_KERNEL_EVIDENCE_FIELDS, STOCK_KERNEL_LIBRARY_FIELDS)
+
     libraries = [(f"runtime_contract.native_extensions[{i}]", entry)
-                 for i, entry in enumerate(native_extensions)]
-    flags: set[str] = set()
-    for i, entry in enumerate(entries):
-        at = f"{where}[{i}]"
-        _require_keys(entry, at, required=set(STOCK_KERNEL_OVERRIDE_FIELDS))
-        kind = entry["kind"]
-        if kind not in STOCK_KERNEL_OVERRIDE_KINDS:
-            raise ValueError(
-                f"{at}.kind is {kind!r}; this package overrides "
-                f"{sorted(STOCK_KERNEL_OVERRIDE_KINDS)} and validates each kind's overrides "
-                "against its own fields")
-        _require_keys(entry["overrides"], f"{at}.overrides",
-                      required=set(STOCK_KERNEL_OVERRIDE_KINDS[kind]))
-        for field, value in entry["overrides"].items():
-            if not isinstance(value, str) or not value:
-                raise ValueError(
-                    f"{at}.overrides.{field} must name the stock object replaced, got {value!r}")
-        flag = entry["enabled_by"]
-        if not isinstance(flag, str) or not _OVERRIDE_FLAG.fullmatch(flag):
-            raise ValueError(
-                f"{at}.enabled_by must be the TESSERA_* environment variable that installs "
-                f"the override, got {flag!r}")
-        if flag in flags:
-            raise ValueError(f"{at}.enabled_by {flag!r} installs two overrides")
-        flags.add(flag)
-        if entry["default"] != OVERRIDE_DEFAULT_OFF:
-            raise ValueError(
-                f"{at}.default is {entry['default']!r}; an override is {OVERRIDE_DEFAULT_OFF!r} "
-                "unless its flag is set, so a serve that did not ask for it is the stock serve")
-        _validate_serving_loader(entry["loaded_by"], at)
-        if entry["required_identity"] != IDENTITY_BITWISE_VS_STOCK:
-            raise ValueError(
-                f"{at}.required_identity is {entry['required_identity']!r}; the one identity "
-                f"an override behind a stock name may claim is {IDENTITY_BITWISE_VS_STOCK!r}")
-        evidence = entry["evidence"]
-        if not isinstance(evidence, list):
-            raise ValueError(f"{at}.evidence must be a JSON array ([] until a gate passes)")
-        for j, item in enumerate(evidence):
-            _require_keys(item, f"{at}.evidence[{j}]", required=set(STOCK_KERNEL_EVIDENCE_FIELDS))
-            for field in STOCK_KERNEL_EVIDENCE_FIELDS:
-                if not isinstance(item[field], str) or not item[field]:
-                    raise ValueError(f"{at}.evidence[{j}].{field} must be a non-empty string")
-        library = entry["library"]
-        if library is not None:
-            _require_keys(library, f"{at}.library", required=set(STOCK_KERNEL_LIBRARY_FIELDS))
-            _validate_library(library, f"{at}.library")
-            libraries.append((f"{at}.library", library))
-    # One library per mapped name, across both blocks: no two prefixes are
-    # equal and no glob matches a name another entry's load path can produce.
+                 for i, entry in enumerate(contract["native_extensions"])]
+    registries = [("stock_kernel_overrides", STOCK_KERNEL_OVERRIDES)]
+    if "stock_activation_overrides" in contract:
+        registries.append(("stock_activation_overrides", STOCK_ACTIVATION_OVERRIDES))
+    flags, selectors = set(), set()
+    activation_libraries = []
+    for registry, installed in registries:
+        where = "runtime_contract." + registry
+        entries = contract[registry]
+        if not isinstance(entries, list) or entries != list(installed):
+            raise ValueError(f"{where} is not what this build installs; expected {registry.upper()}")
+        for i, entry in enumerate(entries):
+            at = f"{where}[{i}]"
+            if registry == "stock_kernel_overrides":
+                _validate_stock_kernel_override(entry, at, flags)
+            else:
+                scope = _validate_stock_activation_override(entry, at)
+            for field, value in entry["overrides"].items():
+                if not isinstance(value, str) or not value:
+                    raise ValueError(f"{at}.overrides.{field} must name the stock object replaced, got {value!r}")
+            _validate_serving_loader(entry["loaded_by"], at)
+            evidence = entry["evidence"]
+            if not isinstance(evidence, list):
+                raise ValueError(f"{at}.evidence must be a JSON array ([] until a gate passes)")
+            for j, item in enumerate(evidence):
+                _require_keys(item, f"{at}.evidence[{j}]", required=set(STOCK_KERNEL_EVIDENCE_FIELDS))
+                for field in STOCK_KERNEL_EVIDENCE_FIELDS:
+                    if not isinstance(item[field], str) or not item[field]:
+                        raise ValueError(f"{at}.evidence[{j}].{field} must be a non-empty string")
+            library = entry.get("library")
+            if library is not None:
+                _require_keys(library, f"{at}.library", required=set(STOCK_KERNEL_LIBRARY_FIELDS))
+                _validate_library(library, f"{at}.library")
+            if registry == "stock_activation_overrides":
+                selector = (*scope, library["module_name_prefix"] if library else None)
+                if selector in selectors:
+                    raise ValueError(f"{at} has duplicate stock activation override {selector!r}")
+                selectors.add(selector)
+                if library in activation_libraries:
+                    continue
+                activation_libraries.append(library)
+            if library is not None:
+                libraries.append((f"{at}.library", library))
+    # Each mapped name identifies exactly one registered library.
     for spot, block in libraries:
         for other_spot, other in libraries:
-            if other is block:
+            if other_spot == spot:
                 continue
             if fnmatch.fnmatch(_library_name(other), block["filename_glob"]):
                 raise ValueError(
@@ -1408,19 +1452,20 @@ def validate_serving_contract(contract: Mapping[str, Any], *,
     structure the dispatch refuses, or a rung the reader will not accept would
     be a claim about a runtime that does not exist.
     """
-    from .dispatch_spec import (MOE_BUILDERS, ROUTES, STRUCTURE_DENSE, STRUCTURE_ROUTED_MOE,
-                         STRUCTURES)
+    from .dispatch_spec import MOE_BUILDERS, STRUCTURE_DENSE, STRUCTURE_ROUTED_MOE, STRUCTURES
 
+    v72 = contract.get("contract_version", 0) >= 72
+    activation_fields = {"supported_quant_methods", "activation_operators", "stock_activation_overrides"}
     _require_keys(contract, "runtime_contract",
                   required={"schema", "contract_version", "quant_method", "versions",
                             "native_extensions", "stock_kernel_overrides", "formats",
                             "lane_eligibility",
                             "tensor_parallel", "expert_parallel", "fused_module",
                             "construction", "activation_quantizers",
-                            "producer_interface"},
+                            "producer_interface"} | (activation_fields if v72 else set()),
                   # History, not a gate input: a consumer reads the version, and
                   # the changelog says what the version changed for a person.
-                  optional={"changelog"})
+                  optional={"changelog"} | activation_fields)
     if contract["schema"] != CONTRACT_SCHEMA:
         raise ValueError(
             f"runtime_contract.schema must be {CONTRACT_SCHEMA!r}, got {contract['schema']!r}")
@@ -1446,15 +1491,26 @@ def validate_serving_contract(contract: Mapping[str, Any], *,
 
     _validate_native_extensions(contract["native_extensions"],
                                 "runtime_contract.native_extensions")
-    _validate_stock_kernel_overrides(contract["stock_kernel_overrides"],
-                                     "runtime_contract.stock_kernel_overrides",
-                                     contract["native_extensions"])
+    _validate_stock_overrides(contract)
     _validate_construction(contract["construction"], "runtime_contract.construction")
     validate_producer_interface(contract["producer_interface"],
                                 "runtime_contract.producer_interface")
     if contract["contract_version"] >= 57 and "routed_units" not in contract["producer_interface"]:
         raise ValueError("runtime_contract v57 requires producer_interface.routed_units")
 
+    if "supported_quant_methods" in contract and contract["supported_quant_methods"] != list(SUPPORTED_QUANT_METHODS):
+        raise ValueError(f"runtime_contract.supported_quant_methods must list {SUPPORTED_QUANT_METHODS!r}, "
+                         f"got {contract['supported_quant_methods']!r}")
+    if "activation_operators" in contract:
+        operators = contract["activation_operators"]
+        _require_keys(operators, "runtime_contract.activation_operators", required=set(ACTIVATION_OPERATORS))
+        for name, fields in ACTIVATION_OPERATORS.items():
+            where = f"runtime_contract.activation_operators[{name!r}]"
+            _require_keys(operators[name], where, required=set(fields))
+            for field, expected in fields.items():
+                value = operators[name][field]
+                if type(value) is not type(expected) or value != expected:
+                    raise ValueError(f"{where}.{field} must be {expected!r}, got {value!r}")
     families = {}
     for i, entry in enumerate(contract["formats"]):
         where = f"runtime_contract.formats[{i}]"
@@ -1465,7 +1521,7 @@ def validate_serving_contract(contract: Mapping[str, Any], *,
                                 "reader_rate_bound", "attested_rungs_q256",
                                 "attested_wire",
                                 "native_terminal_q256", "residency_modes"},
-                      optional={"candidate_rungs_q256", "structures", "allowable_rungs"})
+                      optional={"candidate_rungs_q256", "structures", "allowable_rungs", "activation_contracts"})
         # The A side, where a gate can read it.  It belongs on the ROW and not
         # only on the cells because it is a claim about EXECUTION -- what this
         # family's route feeds the GEMM -- and a family can be decodable before
@@ -1486,6 +1542,10 @@ def validate_serving_contract(contract: Mapping[str, Any], *,
                 f"{route} route executes {expected_contract!r} "
                 "(tessera.serving.scheme.ROUTES). The route is the authority; a document that "
                 "disagreed with it would price an A side the runtime does not execute.")
+        if v72 or "activation_contracts" in entry:
+            compatible = list(ROUTES[route]["activation_contracts"])
+            if entry.get("activation_contracts") != compatible:
+                raise ValueError(f"{where}.activation_contracts must list {compatible!r}, got {entry.get('activation_contracts')!r}")
         if entry["kind"] != FORMAT_KIND:
             raise ValueError(f"{where}.kind must be {FORMAT_KIND!r}, got {entry['kind']!r}")
         # The residency, where a gate can read it.  It belongs on the ROW and
@@ -1600,7 +1660,7 @@ def validate_serving_contract(contract: Mapping[str, Any], *,
     # sentence an AMD box needs said: this family has NO native route on this
     # device.  Silence had to stand in for it, and a silence is not an
     # attestation.  An entry says it now, per family, in ``executes``.
-    _validate_platform_entries(block, contracts_by_family)
+    _validate_platform_entries(block, contracts_by_family, v72=v72)
     _cell_scope: dict = {}
     cell_ids: set[str] = set()
     cell_structures: list[str] = []
@@ -1649,18 +1709,6 @@ def validate_serving_contract(contract: Mapping[str, Any], *,
             raise ValueError(f"{where}.qualification {cell['qualification']!r} is unknown; "
                              f"evidence.grade={cell.get('evidence', {}).get('grade')!r}. "
                              "Qualification records device dispatch, not arithmetic proof.")
-        # A CELL IS A RECEIPT FROM A BACKED PLATFORM (v10, #456).  The entry
-        # is the platform's statement about the family; a cell is a serve that
-        # happened.  A cell sitting on a null entry is the document
-        # contradicting itself -- an unbacked platform says so in ``executes``,
-        # it does not mint cells.
-        if block["platforms"][cell["platform"]]["executes"][cell["family"]] is None:
-            raise ValueError(
-                f"{where} publishes a cell for {cell['family']!r} on platform "
-                f"{cell['platform']!r}, whose executes entry for that family is null. "
-                "null means the pinned runtime has no native route for these bytes on "
-                "this device; a receipt saying it served there is the opposite claim. "
-                "One of the two is wrong, and this document cannot say which.")
         # A COMPILE RECEIPT CANNOT BACK A ROUTE (v10, #456).  compile_only
         # says a toolchain accepted the code; backed says a device ran it.
         # They are different measurements and the weaker one cannot carry the
@@ -1686,10 +1734,12 @@ def validate_serving_contract(contract: Mapping[str, Any], *,
         if require_arithmetic and cell_is_device_backed(cell, where) and not evidence.get("arithmetic"):
             raise ValueError(f"{where}.evidence.arithmetic is required for a served cell")
         expected = contracts_by_family[cell["family"]]
-        if cell["activation_contract"] != expected:
-            raise ValueError(
-                f"{where}.activation_contract is {cell['activation_contract']!r} but the "
-                f"{cell['family']} route executes {expected!r}")
+        activation = cell_activation_contract(cell)
+        state, _ = platform_execution_contract(cell["family"], cell["platform"], contract,
+                                               activation_contract=activation)
+        if state != PLATFORM_BACKED:
+            raise ValueError(f"{where}.activation_contract {activation!r} is outside the operators "
+                             "this platform route executes; a cell for an unbacked operator is the opposite claim")
         unknown_rungs = sorted(set(cell["rungs_q256"])
                                - set(families[cell["family"]]["attested_rungs_q256"]))
         if unknown_rungs:
@@ -1745,6 +1795,11 @@ def validate_serving_contract(contract: Mapping[str, Any], *,
             [cell["family"].lower(), cell["structure"], cell["platform"].replace("_", ""),
              cell["regime"]]
             + ([] if len(modes) == len(_all_modes()) else list(modes)))
+        graph_mode = cell["runtime"].get("graph_mode", "none")
+        if activation != expected:
+            expected_id += "_" + activation
+        if graph_mode != "none":
+            expected_id += "_" + graph_mode
         scoped_id = expected_id + cell_runtime_id_suffix(cell)
         if cell["id"] not in (expected_id, scoped_id):
             raise ValueError(
@@ -1753,7 +1808,7 @@ def validate_serving_contract(contract: Mapping[str, Any], *,
                 "(family, structure, platform, regime, plus the residency where the cell "
                 "covers only some). An id that names a launch is a second, "
                 "unparsed spelling of `executes` -- exactly the one that went stale.")
-        scope = (cell["platform"], cell["family"], cell["structure"], cell["regime"])
+        scope = (cell["platform"], cell["family"], cell["structure"], cell["regime"], activation, graph_mode)
         for mode in modes:
             for execution_mode in execution_modes:
                 keys = (("image", runtime_image, scope, mode, execution_mode),
@@ -1852,14 +1907,8 @@ def validate_serving_contract(contract: Mapping[str, Any], *,
             "runtime_contract.expert_parallel.units must be empty: no served measurement covers "
             "expert-parallel execution, so the contract makes no expert-parallel claim")
     _validate_fused_module(contract["fused_module"], "runtime_contract.fused_module")
-    # What the activation quantizer EMITS, read from the kernel rather than
-    # modelled (#484).  ``activation_contract`` is a name, and a name says the
-    # grid, the group and the scale dtype -- not how a value becomes a code.
-    # The route hands the static global to vLLM's ``scaled_fp4_quant``, so the
-    # rounding is the runtime's; a consumer that re-implements it is asserting
-    # a runtime behaviour.  The table is validated against the CELLS, because
-    # an attestation for a contract nothing on that platform executes would be
-    # a claim about a runtime that does not serve here.
+    # Legacy static probes belong to served cells. A v3 row-term receipt identifies
+    # the measured device operator independently of any projection or serving cell.
     served: dict[str, set] = {}
     for cell in block["cells"]:
         served.setdefault(cell["platform"], set()).add(cell["activation_contract"])
@@ -2787,8 +2836,11 @@ def _receipt_executes_at_rung(cell: Mapping[str, Any], rung: int) -> set:
     runtime = cell.get("runtime", {})
     return {receipt["pair"] for receipt in _SCOPED_EXECUTION_RECEIPTS
             if all(cell.get(axis) == receipt[axis] for axis in ("platform", "family", "structure"))
+            and cell_activation_contract(cell) == receipt.get("activation_contract", _legacy_activation(cell["family"]))
+            and runtime.get("graph_mode", "none") == receipt.get("graph_mode", "none")
             and cell["regime"] in receipt["regimes"]
             and cell_residency_modes(cell) == receipt["residencies"]
+            and ("kernel_build" not in receipt or cell_kernel_build(cell) == receipt["kernel_build"])
             and runtime.get("image") == receipt["image"]
             and tuple(runtime.get("execution_modes", ())) == receipt["execution_modes"]
             and rung in receipt["rungs_q256"]}
@@ -2799,7 +2851,9 @@ def _cell_executes_at_rung(cell: Mapping[str, Any], route: str, entry: Mapping[s
     """Derive execution identities; receipt-bound pairs require their exact scope."""
     from .dispatch_spec import qualification_launch_pairs
     served = _receipt_executes_at_rung(cell, rung)
-    if served:
+    legacy = ROUTES[route]["activation_contract"]
+    if (served or cell.get("activation_contract", legacy) != legacy
+            or cell.get("runtime", {}).get("graph_mode", "none") != "none"):
         return served
 
     wires = {int(w["q256"]): w for w in entry["attested_wire"]}
@@ -2909,10 +2963,9 @@ PLATFORM_UNSTATED = "unstated"
 PLATFORM_BACKING_STATES = (PLATFORM_BACKED, PLATFORM_UNBACKED, PLATFORM_UNSTATED)
 
 
-def platform_execution_contract(family: str, platform: str,
-                                contract: Mapping[str, Any] | None = None
-                                ) -> tuple[str, str | None]:
-    """What ``platform`` executes for ``family``: a state and its contract.
+def platform_execution_contract(family: str, platform: str, contract: Mapping[str, Any] | None = None,
+                                *, activation_contract: str | None = None) -> tuple[str, str | None]:
+    """Read the operator backing state. An omitted ID selects the legacy family default.
 
     Returns ``(state, activation_contract)`` where ``state`` is one of
     :data:`PLATFORM_BACKING_STATES`:
@@ -2949,6 +3002,13 @@ def platform_execution_contract(family: str, platform: str,
     executes = entry["executes"]
     if not isinstance(executes, Mapping) or family not in executes:
         return PLATFORM_UNSTATED, None
+    if activation_contract is not None and activation_contract != _legacy_activation(family):
+        ids = entry.get("activation_contracts")
+        if not isinstance(ids, Mapping) or not isinstance(ids.get(family), list):
+            return PLATFORM_UNSTATED, None
+        if activation_contract in ids[family]:
+            return PLATFORM_BACKED, activation_contract
+        return PLATFORM_UNBACKED, None
     value = executes[family]
     if value is None:
         return PLATFORM_UNBACKED, None
@@ -2956,15 +3016,11 @@ def platform_execution_contract(family: str, platform: str,
 
 
 def platform_backs(family: str, platform: str,
-                   contract: Mapping[str, Any] | None = None) -> bool:
-    """Whether this document REFUSES ``family`` on ``platform``.
-
-    ``False`` only for the attested ``unbacked``.  ``unstated`` is ``True``:
-    a silence is not a refusal, and a caller that collapsed it to ``False``
-    would refuse every platform the table has not reached yet -- which on
-    ``contract_version`` 22 is every platform there is.
-    """
-    state, _ = platform_execution_contract(family, platform, contract)
+                   contract: Mapping[str, Any] | None = None, *, activation_contract: str | None = None) -> bool:
+    """Require positive backing for a nondefault operator. Preserve the legacy platform lookup."""
+    state, _ = platform_execution_contract(family, platform, contract, activation_contract=activation_contract)
+    if activation_contract is not None and activation_contract != _legacy_activation(family):
+        return state == PLATFORM_BACKED
     return state != PLATFORM_UNBACKED
 
 

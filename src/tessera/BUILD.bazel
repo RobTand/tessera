@@ -1447,6 +1447,7 @@ ts_py_library(
     deps = [
         ":__init__",
         ":alphabet",
+        ":metadata",
     ],
 )
 

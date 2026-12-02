@@ -1,15 +1,8 @@
 """Generate ``runtime_contract.json``'s ``activation_quantizers`` block (#484).
 
-The contract publishes an activation contract as a NAME, and the route hands
-the static global scale to vLLM's compiled ``scaled_fp4_quant``.  So what a
-value becomes is the RUNTIME's answer, and a producer that re-implements it is
-asserting a runtime behaviour.  This script asks the kernel instead: it feeds
-the probe groups ``tessera.serving.activation_attestation`` constructs, reads
-the codes and block-scale bytes back, and writes them into the contract.
-
-The inputs are the repository's and the outputs are the kernel's.  Nothing
-here chooses a rounding rule, a tie-break or a saturation behaviour; every
-such value in the emitted table came out of the operator on this device.
+The static NVFP4 probes measure vLLM's group quantizer. The row-term probes
+measure the two native terms in logical byte order. Each row-term vector
+identifies the CUDA entry point and the SHA-256 of its loaded shared library.
 
 Run it in the image the platform's cells attest, with a GPU:
 
@@ -35,11 +28,13 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from tessera.serving.activation_attestation import (  # noqa: E402
-    ACTIVATION_QUANTIZER_SCHEMA,
+    ACTIVATION_QUANTIZER_SCHEMA, ACTIVATION_QUANTIZER_V3_SCHEMA,
+    ROW_TERM_OPS, _row_inputs, check_term_rows, published_placements, row_term_probes,
     PROBES,
-    bf16_value,
     validate_attestation,
 )
+
+from tessera.metadata import NVFP4_T2  # noqa: E402
 
 #: This script's own repository path, which the block publishes so a reader
 #: knows what to re-run.  Relative, because the packaged document may not name
@@ -56,85 +51,88 @@ OPERATORS = {
     },
 }
 
-#: The cuBLAS scale plane is tiled 128 rows deep, so a probe matrix is padded
-#: to a whole tile.  The padding rows are copies of the first probe and the
-#: generator checks they decode identically, which is a free proof that the
-#: de-swizzle below put every group back where it came from.
-ROW_TILE = 128
+def _placements(rows):
+    """Exercise each split and both sides of the route and vector dispatch boundaries."""
+    order = tuple(rows)
+    batches = {"ordered": order, "reversed": order[::-1]}
+    for cut in (1, 4):
+        batches[f"before_{cut}"], batches[f"after_{cut}"] = order[:cut], order[cut:]
+    for n in (4, 5, 8, 9, 32, 33):
+        for offset in range(0, len(order), n):
+            batches[f"m{n}_{offset}"] = tuple(order[(i + offset) % len(order)] for i in range(n))
+    for label, batch in {**{row: (row,) for row in rows}, **batches}.items():
+        yield label, batch
+        yield label + "_leading", (None, *batch)
+        yield label + "_trailing", (*batch, None)
+        yield "padded" if label == "ordered" else label + "_padded", (None, *batch, None)
 
 
-def _decode(packed, blocked, rows, columns):
-    """Raw E2M1 nibbles and raw UE4M3 block-scale bytes out of the native layout.
-
-    The permutation is asked of the route's own ``blocked_scales`` rather than
-    restated here -- the same move ``experiments/bench_native_operator.py``
-    ``represented_native_input`` makes, for the same reason: the swizzle is the
-    hardware's layout and this file may not own a second copy of it.  An
-    unswizzled plane is silently miscomputed by ``_scaled_mm`` (67-70 %), so a
-    decode that guessed would be the 2026-08-17 failure again.
-    """
+def _masked_routed(x, active):
+    """Send masked NaNs through the routed entry. Compare with the same active inputs alone."""
     import torch
-    from tessera.serving.nvfp4_route import GROUP_SIZE, blocked_scales
+    from tessera.multi_term_nvfp4 import nvfp4_multi_term_routed_moe
 
-    groups = columns // GROUP_SIZE
-    ids = torch.arange(1, rows * groups + 1, device=packed.device).reshape(rows, groups)
-    permutation = blocked_scales(ids)
-    valid = permutation > 0
-    if int(valid.sum()) != rows * groups:
-        raise ValueError("the scale-plane round trip does not cover every group")
-    flat = blocked.reshape(-1).view(torch.uint8)
-    stored = torch.empty(ids.numel(), dtype=torch.uint8, device=packed.device)
-    stored[permutation[valid] - 1] = flat[valid]
-    # The inverse must actually be the inverse: re-swizzling the recovered
-    # plane has to reproduce the bytes the kernel wrote, at every valid slot.
-    again = blocked_scales(stored.reshape(rows, groups).view(torch.float8_e4m3fn))
-    if not bool((again.view(torch.uint8)[valid] == flat[valid]).all()):
-        raise ValueError("the recovered scale plane does not re-swizzle to the kernel's")
-    bytes_ = packed.view(torch.uint8).reshape(rows, columns // 2)
-    codes = torch.stack((bytes_ & 15, bytes_ >> 4), dim=-1).reshape(rows, columns)
-    return codes.to(torch.int64).cpu().tolist(), stored.reshape(rows, groups).cpu().tolist()
+    def weight(n, k):
+        return (torch.full((1, n, k // 2), 0x22, device=x.device, dtype=torch.uint8),
+                torch.full((1, n, k // 16), 0x38, device=x.device, dtype=torch.uint8),
+                torch.ones(1, device=x.device))
+
+    m, k = x.shape
+    w13, w2 = weight(128, k), weight(k, 64)
+    ids = torch.zeros((m, 1), device=x.device, dtype=torch.int32)
+    weights = torch.ones_like(ids, dtype=torch.float32)
+    mask = torch.tensor(active, device=x.device)
+    baseline = nvfp4_multi_term_routed_moe(x[mask], ids[mask], weights[mask], w13, w2, 2)
+    padded = nvfp4_multi_term_routed_moe(x.masked_fill(~mask[:, None], float("nan")),
+                                         ids, weights, w13, w2, 2, is_padding=~mask)
+    if not torch.equal(padded[mask].view(torch.int16), baseline.view(torch.int16)) or padded[~mask].count_nonzero():
+        raise ValueError("NVFP4 routed padding changed an active output or retained a padded output")
 
 
-def _run_probes(probes):
-    """One kernel call per distinct global scale; one probe per matrix row."""
+def row_term_vectors(name, width=64):
+    """Measure all placements, then publish single rows and two reference batches."""
     import torch
-    from tessera.serving import native_ops
+    from tessera import multi_term_nvfp4, two_term_fp8_cuda
 
-    # ``has_fp4_quant`` rather than ``require_native_fp4_quant``: the latter
-    # also asks the packaged contract whether this PLATFORM is backed, and the
-    # packaged contract is what this script writes.  The generator needs the
-    # operator to exist, not the lane to be admitted -- and a serving
-    # admission decided by a table that does not exist yet is a bootstrap this
-    # script would never escape.  Import the namespace the same way the route
-    # does, then probe it by name.
-    native_ops._load_native_ops("activation quantizer attestation")
-    if not native_ops.has_fp4_quant():
-        raise SystemExit(
-            "this build registers no torch.ops._C.scaled_fp4_quant; the fp4 "
-            "activation quantizer cannot be attested from a runtime that does "
-            "not carry it")
-    results = {}
-    scales = sorted({p.global_scale for p in probes})
-    for scale in scales:
-        rows = [p for p in probes if p.global_scale == scale]
-        values = [[bf16_value(b) for b in p.input_bits] for p in rows]
-        padded = values + [values[0]] * (-len(values) % ROW_TILE)
-        x = torch.tensor(padded, dtype=torch.bfloat16, device="cuda").contiguous()
-        g = torch.tensor([scale], dtype=torch.float32, device="cuda")
-        packed, blocked = native_ops.native_fp4_quant(x, g)
-        codes, stored = _decode(packed, blocked, x.shape[0], x.shape[1])
-        for index in range(len(values), len(padded)):
-            if codes[index] != codes[0] or stored[index] != stored[0]:
-                raise ValueError("a repeated padding row decoded differently from its original")
-        for index, probe in enumerate(rows):
-            if len(stored[index]) != 1:
-                raise ValueError("one probe row must be exactly one NVFP4 group")
-            results[probe.identifier] = {
-                **probe.as_json(),
-                "stored_scale": int(stored[index][0]),
-                "codes": [int(c) for c in codes[index]],
-            }
-    return [results[p.identifier] for p in probes]
+    nvfp4 = name == NVFP4_T2
+    lib = multi_term_nvfp4._extension(torch.cuda.current_device()) if nvfp4 else two_term_fp8_cuda._ext()
+    with Path(lib.__file__).open("rb") as binary:
+        build = "sha256:" + hashlib.file_digest(binary, "sha256").hexdigest()
+    rows = row_term_probes(name, width)
+    pad = (0,) * width
+    inputs = {key: torch.tensor(bits, dtype=torch.uint16).view(torch.bfloat16).cuda()
+              for key, bits in {**rows, None: pad}.items()}
+    publish = published_placements(rows)
+    vectors, singles = [], {}
+    for ident, labels in _placements(rows):
+        x = torch.stack([inputs[key] for key in labels])
+        if nvfp4:
+            codes, groups, scales = multi_term_nvfp4.quantize_nvfp4_multi_term_cuda(x, 2)
+            if ident == "padded":
+                _masked_routed(x, [key is not None for key in labels])
+        else:
+            sentinel = None in labels
+            codes, scales = two_term_fp8_cuda.quantize_e4m3_two_term_packed(x, pad_zero_row=sentinel)
+            if sentinel:
+                if codes.shape[1] != len(x) + 1 or codes[:, -1].view(torch.uint8).count_nonzero():
+                    raise ValueError(f"{ident}: invalid FP8 padding sentinel")
+                codes = codes[:, :-1]
+        terms = []
+        for t in range(2):
+            term = {"codes_hex": codes[t].view(torch.uint8).cpu().numpy().tobytes().hex(),
+                    "row_scale_f32_bits": [f"{bits & 0xffffffff:08x}"
+                                           for bits in scales[t].view(torch.int32).tolist()]}
+            if nvfp4:
+                term["group_scales_hex"] = groups[t].cpu().numpy().tobytes().hex()
+            terms.append(term)
+        if ident in rows:
+            singles[ident] = terms
+        check_term_rows(terms, labels, singles, f"{name}/{width}/{ident}")
+        if ident in publish:
+            vectors.append({"kind": "row_terms_v1", "id": ident, **_row_inputs(labels, rows, width),
+                            "backend": "cuda", "op": ROW_TERM_OPS[name], "kernel_build": build,
+                            "terms": terms})
+    return vectors
 
 
 def _generated(image):
@@ -159,17 +157,20 @@ def _generated(image):
 
 
 def _block(platform, image, contract_name):
-    return {
-        "schema": ACTIVATION_QUANTIZER_SCHEMA,
-        "generator": GENERATOR,
-        "platforms": {
-            platform: {
-                "generated": _generated(image),
-                "contracts": {contract_name: {**OPERATORS[contract_name],
-                                              "vectors": _run_probes(PROBES)}},
-            },
-        },
-    }
+    from tessera.serving.backend import probed_platform_token
+    measured = probed_platform_token()
+    if platform != measured:
+        raise ValueError(f"requested platform {platform!r}, measured {measured!r}")
+    if contract_name in ROW_TERM_OPS:
+        schema = ACTIVATION_QUANTIZER_V3_SCHEMA
+        contract = {"vectors": row_term_vectors(contract_name)}
+    else:
+        from static_nvfp4_attestation import _run_probes
+        schema = ACTIVATION_QUANTIZER_SCHEMA
+        contract = {**OPERATORS[contract_name], "vectors": _run_probes(PROBES)}
+    return {"schema": schema, "generator": GENERATOR,
+            "platforms": {platform: {"generated": _generated(image),
+                                     "contracts": {contract_name: contract}}}}
 
 
 def _packaged():
@@ -209,11 +210,13 @@ def main(argv=None):
         if name == "emit":
             one.add_argument("--out", required=True)
     args = parser.parse_args(argv)
-    if args.contract not in OPERATORS:
+    if args.contract not in OPERATORS and args.contract not in ROW_TERM_OPS:
         parser.error(f"no operator is bound to activation contract {args.contract!r}")
     if args.command == "emit" and not args.image:
         parser.error("emit requires --image, the digest reference of the image this runs in")
 
+    if args.contract in ROW_TERM_OPS and not args.image:
+        parser.error("row_terms_v1 requires the running image digest for emit and verify")
     packaged = _packaged()
     platforms, served = _lane_facts(packaged)
     image = args.image
@@ -221,7 +224,7 @@ def main(argv=None):
         platform_entry = packaged["activation_quantizers"]["platforms"][args.platform]
         if not isinstance(platform_entry, list) or not platform_entry:
             print(f"the packaged contract's {args.platform} entry is not a list of one "
-                  "attestation per image; this verifier reads the v2 grammar only",
+                  "attestation per image; expected one attestation per image",
                   file=sys.stderr)
             return 2
         image = platform_entry[0]["generated"]["image"]
@@ -230,7 +233,7 @@ def main(argv=None):
     from tessera.serving.contract import require_runtime_image
     validate_attestation(block["platforms"][args.platform],
                          served.get(args.platform, set()),
-                         require_image=require_runtime_image,
+                         require_image=require_runtime_image, schema=block["schema"], platform=args.platform,
                          at=(f"emitted {args.platform} attestation"
                              if args.command == "emit"
                              else f"fresh {args.platform} table"))
@@ -246,7 +249,7 @@ def main(argv=None):
     entries = published["platforms"].get(args.platform, [])
     if not isinstance(entries, list):
         print(f"the packaged contract's {args.platform} entry is not a list of one "
-              "attestation per image; this verifier reads the v2 grammar only",
+              "attestation per image; expected one attestation per image",
               file=sys.stderr)
         return 2
     if args.image is not None:

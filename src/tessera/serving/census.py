@@ -174,7 +174,7 @@ CELL_AGREEMENT_SCHEMA = "tessera.cell-launch-agreement/3"
 def cell_launch_agreement(records_by_phase, *, cells, phase_regimes, platform,
                           rungs_by_module, families_by_route, structure="dense",
                           symbol_alias=None, runtime_image=None, execution_mode=None,
-                          formats=None, kernel_build=None):
+                          formats=None, kernel_build=None, activation_contract=None, graph_mode="none"):
     """Every served record's launch against the CELL that covers it (#111).
 
     The lane-engagement block above asks whether a lane took any modules.  This
@@ -207,7 +207,7 @@ def cell_launch_agreement(records_by_phase, *, cells, phase_regimes, platform,
     reason ``all_required_engaged`` is: ``None`` when no record was covered by
     any cell, so a gate can tell "nothing to check" from "everything checked".
     """
-    from .contract import (cached_serving_contract, cell_covers_rung, cell_executes,
+    from .contract import (cached_serving_contract, cell_activation_contract, cell_covers_rung, cell_executes,
                            cell_matches_runtime, refuse_unevaluated_predicates)
 
     if formats is None:
@@ -218,6 +218,10 @@ def cell_launch_agreement(records_by_phase, *, cells, phase_regimes, platform,
     runtime = {"image": runtime_image, "execution_mode": execution_mode}
     if kernel_build is not None:
         runtime["kernel_build"] = kernel_build
+    if activation_contract is not None:
+        runtime["activation_contract"] = activation_contract
+    if graph_mode != "none":
+        runtime["graph_mode"] = graph_mode
     unsupported_reason = (
         "compiled dense route records combine shape-polymorphic launches; "
         "per-cell agreement is unsupported for this observation"
@@ -226,16 +230,14 @@ def cell_launch_agreement(records_by_phase, *, cells, phase_regimes, platform,
     for cell in cells:
         if cell.get("platform") != platform or cell.get("structure") != structure:
             continue
-        # A cell this block would consider, checked before it is keyed: the key
-        # below is (family, residency, regime, rung) and a predicate is what
-        # that key cannot carry, so a narrowed cell entering it would report
-        # agreement for launches it never covered.
-        refuse_unevaluated_predicates(cell, f"lane_eligibility cell {cell.get('id')}")
         if (runtime_image is None and kernel_build is None) or execution_mode is None or "runtime" not in cell:
             continue
-        if not cell_matches_runtime(cell, image=runtime_image,
-                                    execution_mode=execution_mode, kernel_build=kernel_build):
+        operator = cell_activation_contract(cell)
+        if not cell_matches_runtime(cell, image=runtime_image, execution_mode=execution_mode,
+                                    kernel_build=kernel_build, graph_mode=graph_mode,
+                                    activation_contract=operator if activation_contract is None else activation_contract):
             continue
+        refuse_unevaluated_predicates(cell, f"lane_eligibility cell {cell.get('id')}")
         modes = _cell_modes(cell)
         for mode in modes:
             # Several cells may share a (family, residency, regime): a cell
@@ -243,7 +245,7 @@ def cell_launch_agreement(records_by_phase, *, cells, phase_regimes, platform,
             # overlaps the resident cell of the same regime.  The LAST cell in
             # table order that covers the rung is the one joined, which is the
             # precedence the per-rung dict this replaced had.
-            by_regime.setdefault((cell["family"], mode, cell["regime"]), []).append(cell)
+            by_regime.setdefault((cell["family"], mode, cell["regime"], operator), []).append(cell)
 
     phases = {}
     problems = []
@@ -275,8 +277,11 @@ def cell_launch_agreement(records_by_phase, *, cells, phase_regimes, platform,
             route, _, mode = policy.partition(":")
             family = families_by_route.get(route)
             rung = rungs_by_module.get(name)
+            operator = record.get("contract", record.get("activation_contract", activation_contract))
+            if operator is None:
+                operator = cell_activation_contract({"family": family})
             cell = (None if rung is None or family is None
-                    else next((c for c in reversed(by_regime.get((family, mode, regime), ()))
+                    else next((c for c in reversed(by_regime.get((family, mode, regime, operator), ()))
                                if cell_covers_rung(c, int(rung), entries.get(family))), None))
             if cell is None:
                 unattested += 1
