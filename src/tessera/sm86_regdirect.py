@@ -27,6 +27,7 @@ def _plane(name, tensor, dtype, shape, alignment=1, device=None):
         raise ValueError(f"{name} must be contiguous")
     if tuple(tensor.shape) != tuple(shape):
         raise ValueError(f"{name} needs shape {shape}, got {tuple(tensor.shape)}")
+    alignment = max(alignment, tensor.element_size())
     if tensor.data_ptr() % alignment:
         raise ValueError(f"{name} needs {alignment}-byte alignment")
     if device is not None and tensor.device != device:
