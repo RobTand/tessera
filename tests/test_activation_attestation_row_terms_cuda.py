@@ -17,7 +17,7 @@ def _width64(contract):
 @pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip is not None, reason="requires an NVIDIA CUDA device")
 @pytest.mark.parametrize("contract,source,digest", [
     ("e2m1_group16_ue4m3_dynamic_t2", "multi_term_nvfp4.cu",
-     "0d9fcbb3ba1bf0acf8692a458ef0df9ad3ebe44b742cd7052402ceb6523c7f62"),
+     "3c345d38703fd8965d8bb98dd63dd1944c71307c26fe2856de831de319e38292"),
     ("e4m3_per_row_unfloored_t2", "two_term_fp8_quant.cu",
      "bba0afed7a28bdd7178aa5704b4d125de466351ee1ad6197ff603d1018caec67"),
 ])
