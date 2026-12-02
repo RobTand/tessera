@@ -1,13 +1,22 @@
 """Check the host launch boundary and the exact widening code used by the MMA."""
+from concurrent.futures import ThreadPoolExecutor
+from copy import copy, deepcopy
 import ctypes
 import os
 from pathlib import Path
+import pickle
 import subprocess
+from threading import Event, Lock
 
 import pytest
 
 torch = pytest.importorskip("torch")
 from tessera.regdirect_routed import SUPPORTED_RATES, fragment_stack, history_lanes
+from tessera.sm86_regdirect import Routing
+
+
+class SlottedRouting(Routing):
+    __slots__ = ("marker",)
 
 
 def planes(mode=2, rates=(4, 3, 4, 3), rows=129):
@@ -115,3 +124,96 @@ def test_dense_down_full_wave_geometry():
     assert rd.geometry(routes=64, **shape) == (4, 2)
     assert rd.geometry(routes=256, splits=2, **shape) == (4, 2)
     assert rd.geometry(routes=256, **dict(shape, dense_down_blocks_per_sm=1)) == (4, 1)
+
+
+def test_paired_items_are_lazy(monkeypatch):
+    from tessera import sm86_regdirect as rd
+
+    ids = torch.zeros((33, 1), dtype=torch.int32)
+    made = []
+    tensor = torch.tensor
+
+    def record(*args, **kwargs):
+        table = tensor(*args, **kwargs)
+        made.append(table)
+        return table
+
+    monkeypatch.setattr(torch, "tensor", record)
+    routing = rd.routes(ids, 1, device="cpu")
+    assert len(made) == 1
+    assert routing._paired_items.tolist() == [[0, 0, 16], [0, 16, 32], [0, 32, 33]]
+    assert routing._paired_items is made[-1]
+    assert len(made) == 2
+
+
+def test_concurrent_paired_items_share_one_table(monkeypatch):
+    from tessera import sm86_regdirect as rd
+
+    routing = rd.routes(torch.zeros((33, 1), dtype=torch.int32), 1, device="cpu")
+    building, competing = Event(), Event()
+    lock, make_items = Lock(), rd._route_items
+
+    class ObservedLock:
+        def __enter__(self):
+            if building.is_set():
+                competing.set()
+            lock.acquire()
+
+        def __exit__(self, *exc):
+            lock.release()
+
+    def build(*args):
+        if building.is_set():
+            competing.set()
+        else:
+            building.set()
+            assert competing.wait(10), "second reader did not contend"
+        return make_items(*args)
+
+    object.__setattr__(routing, "_paired_lock", ObservedLock())
+    monkeypatch.setattr(rd, "_route_items", build)
+    with ThreadPoolExecutor(2) as workers:
+        first = workers.submit(lambda: routing._paired_items)
+        assert building.wait(10)
+        second = workers.submit(lambda: routing._paired_items)
+        assert first.result(timeout=15) is second.result(timeout=15)
+
+
+@pytest.mark.parametrize("paired", [False, True], ids=["cold", "prepared"])
+@pytest.mark.parametrize("restore", [copy, deepcopy, lambda r: pickle.loads(pickle.dumps(r))],
+                         ids=["copy", "deepcopy", "pickle"])
+def test_routing_copy_restores_independent_lock(paired, restore):
+    from tessera import sm86_regdirect as rd
+
+    routing = rd.routes(torch.zeros((33, 1), dtype=torch.int32), 1, device="cpu", paired=paired)
+    with routing._paired_lock:
+        restored = restore(routing)
+        assert restored._paired_lock is not routing._paired_lock
+        assert (restored._paired is not None) == paired
+        assert torch.equal(restored._sorted, routing._sorted)
+        assert torch.equal(restored._items, routing._items)
+        assert restored._paired_items.tolist() == [[0, 0, 16], [0, 16, 32], [0, 32, 33]]
+
+
+def restore_legacy_slots(routing):
+    state = vars(routing).copy()
+    del state["_paired_lock"], state["_spans"]
+    state["_paired_items"] = routing._paired_items
+    restored = object.__new__(type(routing))
+    restored.__setstate__((state, {"marker": routing.marker}))
+    return restored
+
+
+@pytest.mark.parametrize("restore", [copy, deepcopy, lambda r: pickle.loads(pickle.dumps(r)), restore_legacy_slots],
+                         ids=["copy", "deepcopy", "pickle", "legacy"])
+def test_routing_copy_preserves_subclass_slots(restore):
+    from tessera import sm86_regdirect as rd
+
+    base = rd.routes(torch.zeros((33, 1), dtype=torch.int32), 1, device="cpu")
+    routing = SlottedRouting(base.experts, base.tokens, base.top_k, base._sorted, base._items, base._spans)
+    object.__setattr__(routing, "marker", ["slot state"])
+    restored = restore(routing)
+    assert type(restored) is SlottedRouting
+    assert restored.marker == ["slot state"]
+    assert restored._paired_lock is not routing._paired_lock
+    assert restored._paired_items.tolist() == [[0, 0, 16], [0, 16, 32], [0, 32, 33]]
