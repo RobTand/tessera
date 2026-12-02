@@ -690,7 +690,7 @@ in separate columns. Each term accumulates in FP32 through split reduction.
 The epilogue combines the scaled terms before applying the weight scale,
 SwiGLU or route weight, and BF16 rounding. Gate/up clipping preserves NaNs.
 The launcher resolves negative input views before passing storage pointers to CUDA.
-The module runs as a standalone kernel. [RTX 3080 timing and occupancy](measurements/2026-12-02-sm86-regdirect-wave4-rtx3080.md)
+The module runs as a standalone kernel. [RTX 3080 timing and occupancy](measurements/2026-12-02-sm86-regdirect-wave4-rtx3080.md#final-branch-measurements)
 
 ## Standalone RDNA register-direct W4A8
 
