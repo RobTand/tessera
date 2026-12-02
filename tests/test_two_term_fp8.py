@@ -51,3 +51,15 @@ def test_smallest_bf16_residual_rounds_to_zero_scale():
     residual = x.float() - hi.float() * sh
     assert (residual != 0).all() and (residual.double().abs().max() / 448).float() == 0
     assert sl.item() == 0 and lo.float().count_nonzero() == 0
+
+
+def test_dequantize_separate_rows_in_fp32():
+    from tessera.two_term_fp8 import dequantize_e4m3_two_term, quantize_e4m3_two_term
+
+    hi = torch.tensor([[1., -2.], [3., 4.]]).to(torch.float8_e4m3fn)
+    lo = torch.tensor([[-1., 1.], [1., -1.]]).to(hi.dtype)
+    got = dequantize_e4m3_two_term(hi, torch.tensor([2., 0.5]), lo, torch.tensor([0.001, 0.25]))
+    torch.testing.assert_close(got, torch.tensor([[1.999, -3.999], [1.75, 1.75]]), rtol=0, atol=0)
+    x = torch.tensor([[448., 1.0625]], dtype=torch.bfloat16)
+    torch.testing.assert_close(dequantize_e4m3_two_term(*quantize_e4m3_two_term(x)), x.float(),
+                               rtol=0, atol=0)

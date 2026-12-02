@@ -119,11 +119,14 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
+        "//src/tessera:metadata",
+        "//src/tessera:multi_term_nvfp4",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/activation_attestation",
+        "//src/tessera:serving/backend",
         "//src/tessera:serving/contract",
-        "//src/tessera:serving/native_ops",
-        "//src/tessera:serving/nvfp4_route",
+        "//src/tessera:two_term_fp8_cuda",
+        ":static_nvfp4_attestation",
     ],
 )
 
@@ -3031,6 +3034,20 @@ ts_py_library(
     name = "sm86/probe_sm86",
     srcs = [
         "sm86/probe_sm86.py",
+    ],
+)
+
+ts_py_library(
+    name = "static_nvfp4_attestation",
+    srcs = [
+        "static_nvfp4_attestation.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/activation_attestation",
+        "//src/tessera:serving/native_ops",
+        "//src/tessera:serving/nvfp4_route",
     ],
 )
 

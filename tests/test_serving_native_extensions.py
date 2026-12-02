@@ -302,9 +302,10 @@ def scan_jit_extension_loads(src: Path, roots: list[str]) -> list[dict[str, obje
 
 
 def _declared_libraries() -> list[dict[str, object]]:
-    """Every library the contract publishes, from BOTH blocks that publish one."""
+    """Return the wire libraries and the libraries for both stock registries."""
     return [*ext.NATIVE_EXTENSIONS,
-            *(entry["library"] for entry in ext.STOCK_KERNEL_OVERRIDES if entry["library"])]
+            *(entry["library"] for entry in ext.STOCK_KERNEL_OVERRIDES if entry["library"]),
+            *(entry["library"] for entry in ext.STOCK_ACTIVATION_OVERRIDES if entry.get("library"))]
 
 
 def _undeclared(sites: list[dict[str, object]],
@@ -399,7 +400,7 @@ def test_every_native_load_reachable_from_serving_is_declared():
     undeclared = _undeclared(sites, _declared_libraries())
     assert not undeclared, (
         f"{undeclared} is loadable from tessera.serving and is not in "
-        "runtime_contract.json's native_extensions or stock_kernel_overrides. Either it belongs "
+        "the wire or stock library registries in runtime_contract.json. Either it belongs "
         "there -- a library that can be resident in a serving process is a library a "
         "fingerprint must be able to see -- or the route that reaches it should not.")
 
@@ -725,6 +726,74 @@ def test_a_legible_override_is_admitted(monkeypatch, changes):
     # the real empty packaged contract while a prior synthetic table is still
     # installed correctly fails its authority check.
     validate_serving_contract(_with_overrides(monkeypatch, _override(**changes)))
+
+
+@pytest.fixture
+def stock_activation(monkeypatch):
+    contract = load_serving_contract()
+    entries = contract["stock_activation_overrides"]
+    assert entries == list(ext.STOCK_ACTIVATION_OVERRIDES) == []
+    entries.append(dict(activation_operator="e2m1_group16_ue4m3_dynamic_t2",
+                        stock_quant_method="compressed-tensors",
+                        qualified_runtime={"platform": "sm_121", "mode": "eager"},
+                        overrides={"method": "CompressedTensorsW4A4Nvfp4MoEMethod"},
+                        loaded_by="tessera.serving.ext", evidence=[]))
+    with pytest.raises(ValueError, match="what this build installs"):
+        validate_serving_contract(contract)
+    monkeypatch.setattr(ext, "STOCK_ACTIVATION_OVERRIDES", entries)
+    validate_serving_contract(contract)
+    return contract, entries
+
+
+def test_stock_activation_override_binds_the_installed_library(stock_activation):
+    contract, [row] = stock_activation
+    library = row["library"] = _override()["library"]
+    validate_serving_contract(contract)
+    assert library in _declared_libraries()
+    assert Path(ext.native_source_path(library["module_name_prefix"])).name == Path(library["source"]).name
+    for other in (ext.NATIVE_EXTENSIONS[0], ext.STOCK_KERNEL_OVERRIDES[0]["library"]):
+        row["library"] = {k: other[k] for k in library}
+        with pytest.raises(ValueError, match="also matches"):
+            validate_serving_contract(contract)
+
+
+@pytest.mark.parametrize("change", [
+    {"stock_quant_method": "another-method"}, {"activation_operator": "e4m3_per_row_unfloored_t2"},
+    {"qualified_runtime": {"platform": "gfx1151"}}, {"library": None},
+])
+def test_stock_activation_scope_can_select_a_distinct_override(stock_activation, change):
+    contract, entries = stock_activation
+    entries[0]["library"] = _override()["library"]
+    entries.append(dict(entries[0], **change))
+    validate_serving_contract(contract)
+
+
+def test_stock_activation_rejects_duplicate_scope(stock_activation):
+    contract, entries = stock_activation
+    entries.append(dict(entries[0], overrides={"method": "OtherMethod"}, library=None,
+                        qualified_runtime={"mode": "eager", "platform": "sm_121"}))
+    with pytest.raises(ValueError, match="duplicate.*compressed-tensors"):
+        validate_serving_contract(contract)
+
+
+@pytest.mark.parametrize("field,invalid", [
+    ("stock_quant_method", " "), ("stock_quant_method", 1), ("qualified_runtime", {}),
+    ("qualified_runtime", "sm_121"), ("required_quant_method", "tessera_activation_v1"),
+    ("enabled_by", "TESSERA_SYNTHETIC_OVERRIDE"),
+])
+def test_stock_activation_rejects_invalid_fields(stock_activation, field, invalid):
+    contract, [row] = stock_activation
+    row[field] = invalid
+    with pytest.raises(ValueError, match=field):
+        validate_serving_contract(contract)
+
+
+@pytest.mark.parametrize("field", ["stock_quant_method", "qualified_runtime"])
+def test_stock_activation_requires_checkpoint_and_scope(stock_activation, field):
+    contract, [row] = stock_activation
+    del row[field]
+    with pytest.raises(ValueError, match=field):
+        validate_serving_contract(contract)
 
 
 def test_a_missing_overrides_block_is_refused():
