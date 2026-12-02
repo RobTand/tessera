@@ -737,6 +737,71 @@ The serving plugin has no entry for this kernel. Flux submits the CPU tests to B
 `tests/csrc/check_rdna_regdirect.py` checks compiler resources on both targets (including all 50 default tile variants, 15 `kernel_residual` variants, and both single-width and paired Split-K reducers). Its device mode also checks the output on the selected GPU.
 `tests/csrc/check_rdna_regdirect_two_term.py` checks the optional two-term residual path and matched routed benchmark on an admitted ROCm device, enforcing strict bit-exact parity on `gfx1201`, applying the shared probe-derived one's-complement WMMA bound from `tests/csrc/test_rdna_regdirect.hip` on `gfx1151`, and reporting exact and banded comparisons separately.
 
+## Standalone RDNA register-direct W4A4
+
+The entry points in `tessera.rdna_regdirect_a4` run standalone. The serving
+plugin has no registration for them. The module prepares `TESSERA_E2M1_K2` from one
+`WindowLutUnit` or an expert-by-projection stack. Each original K=16 group
+has one rate in 1..8. Both projections of a gate/up expert use the same
+schedule. A stable sort moves complete groups. All 16 columns retain their
+original positions within the group.
+
+A 64-row tile holds 32 pairs. At rate R, each column has exactly R dwords
+of MSB-first pair codes. The resident order within a group is
+`[four-column quartet, dword, column in quartet]`. An incoming int16 state
+per column supplies history across tile boundaries. Each wave owns 16 rows.
+Adjacent lanes look up complementary K quartets for the same row pair and
+exchange the results in registers. The even weight row uses the high nibble.
+On the activation side the even K column uses the low nibble.
+`gfx1201` uses the resulting eight FP16 values directly. `gfx1151`
+exchanges the two K halves for its duplicated operand.
+
+Both operands fold E2M1 values and their group-16 UE4M3 scales in FP16.
+Each projection applies its FP32 `weight_global / input_global` ratio after
+K accumulation. Gate/up rounds both projections to BF16 before SwiGLU.
+Down applies the route weight before BF16 rounding. `token_sum_shared`
+rounds the ordered route sum to BF16 before the shared add.
+
+The K loop dispatches once per rate run and has no workgroup barrier.
+LDS holds only the physical code tables. At L=14 the LDS capacity is eight
+single-table or four two-table workgroups per 128 KiB WGP. The scale LUT
+stays in wave registers. A persistent block replaces its LDS contents only
+when the physical table changes. Dense down reuses weights for 16, 32 or
+64 activation rows. Gate/up and routed down use 16 or 32. Routed calls use
+the prefix for their tile height. Dense down uses 32 rows when the 64-row
+grid would leave capacity idle. With at least 32 K groups, dense calls can
+split K into two, four or eight slices. HIP reports the register and wave limit of the
+selected kernel with zero dynamic LDS. Each launch supplies exactly `Pt * 2**L`
+bytes of dynamic LDS for the tables. The block budget uses the smaller of
+the HIP limit and the number of blocks whose tables fit in one WGP's LDS.
+The launcher caches this count per device and kernel.
+A dense grid shorter than two resident waves launches one block per tile and slice.
+Batch size, L, Pt, WGP count and kernel occupancy determine the slice count.
+The reduction sums FP32 partials in slice order before the epilogue. Changes
+in batch size, routing or device can change that order. The same input can
+therefore round to different BF16 outputs on `gfx1151` and `gfx1201`.
+
+For E experts, P projections, G groups, T = ceil(rows/64), and physical table
+axes Et and Pt, `resident_bytes` charges
+`64*T*P*(sum(R[e,g])+E*G) + 4*E*(2*G+1) + 8*(E+1) + Et*Pt*2**L + 20*E*P`.
+The first term covers words, seeds and packed scale indices. The last term
+covers each projection's 16 scale bytes and FP32 global. Pricing and packing
+default to one table per expert and projection. To share identical tables, pass
+the Et and Pt from `physical_table_counts(source_tables)` as `table_experts`
+and `tables_per_expert` to both calls. The packer checks each shared axis.
+A supplied table bank sets the physical axes at pack time. Use its axes for
+pricing and Et=0 for subsequent stacks that reuse it. `A4Fragment.to()` moves
+each plane independently. To share a bank across stacks on another device,
+pass `device=` and `tables=` to the packer with the bank already on that device.
+`prepared_bytes(*stacks)` counts physical backing allocations across stacks.
+`dump` returns E2M1 nibbles in original column order. The coordinator schedules
+live runs on both devices with `tests/csrc/check_rdna_regdirect_a4.py`. It audits
+the ISA and runs `tests/csrc/test_rdna_regdirect_a4.hip`. RDNA3.5 WMMA can leave a signed
+residual when products cancel. Its standalone test checks signed dots against
+a separate WMMA kernel that reads materialized FP16 operands. Both targets
+compare decoded nibbles and nonnegative test outputs exactly. Split-K parity
+uses nonnegative inputs on `gfx1151` and includes signed inputs on `gfx1201`.
+
 ## Standalone RDNA register-direct W4A16
 
 `tessera.rdna_regdirect_bf16` accepts value-family `WindowGemvUnit` weights for `TESSERA_BF16_K1`.
