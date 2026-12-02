@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cmath>
 #include "rdna_regdirect_common.cuh"
 
 namespace tessera::rdna::a4 {
@@ -18,6 +19,13 @@ struct LaunchShape {
     int64_t tiles;
     unsigned blocks;
 };
+
+inline const char* quant_error(int projections, int rows, float output_global) {
+    if (projections != 2) return "quantized SwiGLU requires two projections";
+    if (rows <= 0 || rows % 16) return "rows must be a positive multiple of 16";
+    if (!(output_global > 0 && std::isfinite(output_global))) return "output_global must be finite and positive in FP32";
+    return nullptr;
+}
 
 TESSERA_RDNA_HD constexpr unsigned table_bytes(int window, int table_count) {
     return unsigned(table_count) << window;

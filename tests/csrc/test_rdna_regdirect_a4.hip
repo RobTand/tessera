@@ -2,8 +2,25 @@
 
 #ifndef __HIPCC__
 #include <cassert>
+#include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <initializer_list>
+
+template<int Gfx> constexpr bool owns_quant_groups() {
+    using Layout = tessera::rdna::WmmaLayout<Gfx>;
+    bool seen[16][16]{};
+    for (int half : {0, 16}) for (int i = 0; i < 8; ++i) {
+        int row = Layout::wmma_c_row(half, i);
+        for (int col = 0; col < 16; ++col) {
+            int lane = half + col;
+            if (Layout::wmma_c_row(lane, i) != row || Layout::wmma_c_col(lane) != col || seen[row][col])
+                return false;
+            seen[row][col] = true;
+        }
+    }
+    return true;
+}
 
 int main() {
     using namespace tessera::rdna::a4;
@@ -15,6 +32,13 @@ int main() {
             ++failures;
         }
     };
+
+    for (int n : {16, 80, 144}) assert(!quant_error(2, n, 1.75f));
+    for (int n : {0, 2, 78}) assert(std::strstr(quant_error(2, n, 1.f), "rows"));
+    assert(std::strstr(quant_error(1, 16, 1.f), "projection"));
+    for (float g : {0.f, -1.f, INFINITY, NAN})
+        assert(std::strstr(quant_error(2, 16, g), "output_global"));
+    static_assert(owns_quant_groups<11>() && owns_quant_groups<12>());
 
     // Independent oracle checks for dynamic LDS budgets, scale-table staging, and WGP occupancy (L-4, Rule 3).
     static_assert(dynamic_lds_bytes(10, 1, 1, true) == 1024 && dynamic_lds_bytes(10, 1, 1, false) == 1536);
@@ -155,6 +179,7 @@ int main() {
 #else
 #define TESSERA_RDNA_STANDALONE
 #include "rdna_regdirect_a4.cu"
+#include <hip/hip_bfloat16.h>
 
 #include <algorithm>
 #include <cmath>
@@ -231,6 +256,28 @@ static float fp4(unsigned code) {
 static bool rdna3;
 static int device_wgps;
 
+struct Fusion {
+    int top = 0, planned = 0;
+};
+
+static void fused_quant_parity(Params a, int NT, LaunchShape shape, const std::vector<float>& unwritten, int partial_offset) {
+    const int width = a.rows, routes = a.routes;
+    Buffer<float> fresh(unwritten);
+    a.partials = fresh.size ? fresh.ptr + partial_offset : nullptr;
+    auto* reference = a.out;
+    a.out = nullptr;
+    using namespace tessera::rdna;
+    constexpr float global = 1.75f;
+    std::vector<uint8_t> codes(routes * width / 2 + 16, 0xd3), scales(routes * width / 16 + 2, 0xa5);
+    Buffer<uint8_t> rq(codes), rs(scales), q(codes), s(scales);
+    hipLaunchKernelGGL(rdna_e2m1_group16_ue4m3_static_kernel<hip_bfloat16>, dim3(routes), dim3(quant_threads),
+                       0, nullptr, reinterpret_cast<const hip_bfloat16*>(reference), rq.ptr + 8, rs.ptr + 1, width, global);
+    check(hipGetLastError());
+    check(launch(a, 2, NT, false, nullptr, shape, {q.ptr + 8, s.ptr + 1, global}));
+    equal("fused gate/up codes and canaries", q.read(), rq.read());
+    equal("fused gate/up scales and canaries", s.read(), rs.read());
+}
+
 // One reference wave computes 16 output columns for a single activation row.
 // The host expands every operand independently. This reproduces the signed
 // WMMA cancellation and slice order without reading production fragment planes.
@@ -264,10 +311,10 @@ __global__ void reference_dots(const uint16_t* acts, const uint16_t* weights, co
 
 static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_only = false, bool global_table = false, float limit = 2.117f, int G = 8, int N = 70,
                      int live_slices = 0, int guard = 0, int partial_offset = 0, bool expect_collapse = false,
-                     int bpw_override = 0, int expected_planned = 0, int expected_live = 0) {
+                     int bpw_override = 0, int expected_planned = 0, int expected_live = 0, Fusion fusion = {}) {
     const int T = (N + 63) / 64;
     const int K = 16 * G;
-    const int top = E == 1 ? 1 : 3, routes = M * top, size = 1 << L;
+    const int top = fusion.top ? fusion.top : (E == 1 ? 1 : 3), routes = M * top, size = 1 << L;
     int bm = E == 1 ? 0 : (P == 1 && routes > 32 * E ? 64 : routes > 16 * E ? 32 : 16);
     LaunchShape shape;
     int device;
@@ -284,6 +331,7 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
         std::exit(1);
     }
     if (live_slices) shape.splits = 4;
+    if (fusion.top) shape.splits = fusion.planned;
     std::mt19937 gen(1049 + L);
     std::vector<int32_t> words, perm, sums;
     std::vector<int64_t> expert_offsets{0};
@@ -298,6 +346,26 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
     const bool positive_splits = expect_collapse || (rdna3 && shape.splits > 1);
     for (auto& x : tables) x = uint8_t(gen()) & (positive_splits ? 0x77 : 0xff);
     for (auto& x : scales) x = (int(gen() % 23) + 3) * .0713f;
+    bool edges = fusion.top && P == 2 && NT == 2;
+    if (edges) {
+        for (int e = 0; e < E; ++e) {
+            scales[2*e] = 4.f;
+            for (int p = 0; p < P; ++p) {
+                for (int i = 0; i < size; ++i) {
+                    auto& code = tables[(e*NT+p)*size+i];
+                    code = (code & 0x77) | (p ? 0x99 : 0x11);
+                }
+                auto* scale = lut.data() + (e*P+p)*16;
+                scale[0] = 0; scale[1] = 0x38; scale[15] = 0x7f;
+                for (int g = 0; g < G; ++g) {
+                    auto* tile = scale_plane.data() + ((e*T*P+p)*G+g)*32;
+                    std::fill_n(tile, 16, 0x11);
+                    if (!p) tile[8] = 0xf1;
+                    std::fill_n(tile + 16, 8, 0);
+                }
+            }
+        }
+    }
     for (int e = 0; e < E; ++e) {
         constexpr int mixed[] = {8, 1, 4, 3, 7, 2, 6, 5};
         std::vector<int> rates(G), order(G);
@@ -375,6 +443,10 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
     for (auto& v : as) v = 0x30 + gen() % 16;
     if (expect_collapse) std::fill(as.begin(), as.end(), 0x38);
     for (auto& v : weights) v = (1 + gen() % 9) * .0931f;
+    if (edges) {
+        std::fill_n(x.begin(), K/2, 0xaa);
+        std::fill_n(as.begin(), G, 0x38);
+    }
     // Canaries surround the output. In particular M=0 must leave both intact.
     if (!guard) guard = N % 4 == 0 ? 4 : 1;
     std::vector<uint16_t> expected(routes * N + guard + 1, 0xdead);
@@ -406,6 +478,18 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
     if (partials.size) a.partials = partials.ptr + partial_offset;
     check(launch(a, P, NT, false, nullptr, shape));
     auto actual = out.read();
+    if (fusion.top) {
+        if (edges) {
+            int pos = std::find(sorted.begin(), sorted.end(), 0) - sorted.begin();
+            const auto* row = actual.data() + guard + pos * N;
+            if (row[0] != 0x8000 || !std::isnan(f32(row[16])) || (row[32] & 0x7fff)) {
+                std::fprintf(stderr, "missing SwiGLU edge: %04x %04x %04x\n", row[0], row[16], row[32]);
+                std::exit(1);
+            }
+        }
+        fused_quant_parity(a, NT, shape, unwritten, partial_offset);
+        return;
+    }
     if (expect_collapse) {
         int live = live_splits(shape.splits);
         if (live >= shape.splits || (expected_live && live != expected_live)) {
@@ -555,6 +639,13 @@ int main() {
         exercise(12, 1, p, 1, 4, 0, false, true, INFINITY, 32, 132, 0, 4, 1);
     }
     sums();
+    for (int L : {10, 12, 14}) for (int planned : {1, 4}) {
+        for (int m : {8, 33}) for (int e : {1, 4}) {
+            int live = e == 4 && planned > 1 ? 2 : 0;
+            exercise(L, e, 2, m == 8 ? 2 : 1, m, 0, false, false, 2.125f, 64, m == 8 ? 80 : 144,
+                     live, 0, m == 8 && L == 14 ? 1 : 0, false, 0, 0, 0, {e == 1 ? 1 : 2, planned});
+        }
+    }
     std::printf("PASS %zu E2M1 nibbles and BF16 outputs\n", comparisons);
 }
 

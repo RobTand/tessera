@@ -780,6 +780,14 @@ K accumulation. Gate/up rounds both projections to BF16 before SwiGLU.
 Down applies the route weight before BF16 rounding. `token_sum_shared`
 rounds the ordered route sum to BF16 before the shared add.
 
+`dense_gate_up_quant` and `routed_gate_up_quant` round SwiGLU to BF16 in registers.
+They return packed E2M1 codes `[routes, rows/2]` and UE4M3 scale bytes `[routes, rows/16]` as uint8 tensors.
+Dense output follows input row order. Routed output follows sorted route order.
+Both calls require two projections, complete groups of 16 output columns and a finite, positive FP32 `output_global`.
+Each half-wave quantizes one group with the same rounding functions as `e2m1_group16_ue4m3_static`.
+With multiple live slices, the reducer applies those functions after summing the FP32 partials.
+Both calls use the BF16 producer's split plan to preserve its arithmetic order.
+
 Each block copies its physical tables to dynamic LDS in aligned 16-byte units.
 The weight scale LUT stays in wave registers. The K loop selects the word stride
 and history conditions once per rate run. Gate/up issues the word, history and
@@ -821,7 +829,7 @@ on the upper tile bound. Both the projection kernel and `reduce_splits` invoke
 `routed_live_splits` (guarded by `splits > 1`, calling division-free `choose_splits<true>`
 with the host `make_split_cost_spec` parameters capped at `max_splits = planned_splits`) on the live expert prefix.
 `tessera.rdna_regdirect_a4` stages and SHA-256 hashes `rdna_regdirect_common.cuh`
-alongside `rdna_regdirect_a4.{cu,cuh}` and `rdna_wmma.cuh`. Unified single-pass
+and `rdna_quant.cuh` alongside `rdna_regdirect_a4.{cu,cuh}` and `rdna_wmma.cuh`. Unified single-pass
 dual-silicon 58-case ABBA A/B sweeps against the pre-unification heuristic
 measured `1.0734×` speedup geomean (`+4.16%` `PPT` GFLOP/J) on `gfx1201` and
 `1.0313×` (`+0.14%` `PPT` GFLOP/J) on `gfx1151`, with repeated `gate_up/M128`
