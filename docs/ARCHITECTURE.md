@@ -1084,6 +1084,44 @@ A matching rung alone cannot bind historical TCQ or L12 quality to served L14.
 This CPU unweighted weight-space screen is not served KL or serving qualification.
 Existing unscoped populations are not retagged by this producer correction (#1372).
 
+### PQ2364 T4 coverage before measurement
+
+Issue #1468 freezes the D41 cell scope in
+[coverage.json](reports/t4-pq2364/coverage.json). Inclusive q256 intervals use
+step one. `D49` lists the pure rungs within each recipe's domain. The cell
+roster comes from the D41 publisher and separates balanced routing from
+recorded routing. Combine the rungs with the applicable cells. For WINDOW
+L14, include the residencies from the serving dispatch owner and each
+execution mode in the manifest.
+
+[reuse-plan.json](reports/t4-pq2364/reuse-plan.json) binds historical TCQ
+timings to the corrected build, original action, input read set and actual
+plane census. A timing applies only to the source, binary set, recipe, cell and
+protocol on its receipt. The published q896 menu keeps its existing
+performance-only scope. The old reader failures and held measurements remain
+unavailable. Historical dense WINDOW L12 requires a matching production
+launch. The packed diagnostic and production WINDOW L14 have separate launch
+identities. Sampled CPU weight-space SSE is screen evidence. Qualification
+still requires independent arithmetic, native, quality and serving evidence
+for the applicable scope.
+
+Run `python -m experiments.t4_code.t4_coverage --out docs/reports/t4-pq2364 --check-coverage
+/mnt/shared/tessera-measurements` on the admitted CPU runner. The check
+reconstructs both files and reads the primary receipts. W2 uses the missing
+D49 cells to plan a pilot. The retained timing proxy gives 27.4 GPU minutes
+for D49 and about 3,077 for the full q256 grid. Use a new pilot to estimate
+the current build. A planned campaign above 120 GPU minutes requires CEO
+approval. Obtain fresh D1 disk evidence before the pilot. Refresh the D1
+evidence before publication if it expires.
+
+PR #994 and issue #1082 landed the D41 adapter source and tests. Issues #1372
+through #1375 own the source proof, quality, geometry and publication work.
+Use matching production WINDOW receipts from #1326 and #1327. Issue #1122
+accepts a finite stock-reference arithmetic domain on GB10. The fused
+epilogue, reduction and TP2 require their own receipts. W2 must bind those
+acceptance receipts to the proposed cells. The PQ2364 consumer takes the
+published menu after that work.
+
 Re-stamped 2026-10-06 for issue #1005: the default-off D41 T4
 `--packed-reader` measures mixed span-two TCQ, research twelve-bit WINDOW
 and served fourteen-bit WINDOW recipes. `compact_prep.prepare_a4_wire_compact`
