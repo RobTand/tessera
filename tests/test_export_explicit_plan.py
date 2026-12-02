@@ -98,6 +98,27 @@ def _tensor(rows, cols, seed):
     return torch.randn(rows, cols, generator=g).bfloat16()
 
 
+def test_stock_twin_refuses_mapped_dense_mlp_before_planning(tmp_path, monkeypatch):
+    name = BODY + "0.mlp.down_proj.weight"
+    twin = tmp_path / "twin"
+    monkeypatch.setattr(exporter, "quantizable", lambda *a, **kw: pytest.fail("stock twin reached shard planning"))
+    with pytest.raises(ValueError) as caught:
+        _run(tmp_path, monkeypatch, {name: _tensor(32, 32, 0)}, {name: {"grid": "E4M3", "q256": 1024}},
+             "--stock-twin", str(twin))
+    for detail in ("Glm5NextForConditionalGeneration", "model.language_model.", "re:", "hf_to_vllm_mapper", "#1835"):
+        assert detail in str(caught.value)
+    assert not twin.exists() and not (tmp_path / "out").exists()
+
+
+def test_allow_unrouted_cannot_write_an_uncensused_stock_twin(tmp_path, monkeypatch):
+    name = BODY + "0.mlp.down_proj.weight"
+    twin = tmp_path / "twin"
+    with pytest.raises(ValueError, match="UnknownMappedModel"):
+        _run(tmp_path, monkeypatch, {name: _tensor(32, 32, 0)}, {name: {"grid": "E4M3", "q256": 1024}},
+             "--stock-twin", str(twin), "--allow-unrouted", architecture="UnknownMappedModel")
+    assert not twin.exists() and not (tmp_path / "out").exists()
+
+
 def _rewrite_plan_at_first_encode(monkeypatch, plan_path: Path, replacement):
     """Model an independent planner replacing its output mid-export.
 
@@ -388,9 +409,10 @@ def test_main_and_twin_shards_are_readable_by_an_unprivileged_consumer(tmp_path,
     with tempfile.TemporaryDirectory(prefix="tessera-shard-handoff-", dir="/tmp") as directory:
         root = Path(directory)
         root.chmod(0o755)
-        name = BODY + "0.mlp.down_proj.weight"
+        name = "model.layers.0.mlp.down_proj.weight"
         out = _run(root, monkeypatch, {name: _tensor(32, 32, 0)},
-                   {name: "BF16"}, "--layers", "0", "--stock-twin", str(root / "twin"))
+                   {name: "BF16"}, "--layers", "0", "--stock-twin", str(root / "twin"),
+                   architecture="Qwen3ForCausalLM")
         for destination, digest in zip((out, root / "twin"), written, strict=True):
             path = destination / "model.safetensors"
             assert stat.S_IMODE(path.stat().st_mode) == 0o644
