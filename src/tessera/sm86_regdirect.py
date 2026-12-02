@@ -92,6 +92,18 @@ def _route_tiles(routes, experts):
     return min(4, 1 << ((routes - 1) // (8 * experts)).bit_length())
 
 
+def _full_down_candidate(routes, splits):
+    return routes >= 64 and splits in (None, 1)
+
+
+def residual_positions(routing, count):
+    """Return sorted positions that read the residual, outside the timed launch."""
+    if _route_tiles(count, routing.experts if routing else 1) != 1:
+        return []
+    items = routing._items.tolist() if routing else [(0, 0, count)]
+    return [pos for _, first, end in items if end - first <= 4 for pos in range(first, end)]
+
+
 def geometry(*, routes, experts, rows, ks, sms, splits=None, blocks_per_sm=1, items=None,
              dense_down_blocks_per_sm=0):
     """Return route tiles and K parts. An optional dense FP16 down capacity admits one full-K wave."""
@@ -103,7 +115,7 @@ def geometry(*, routes, experts, rows, ks, sms, splits=None, blocks_per_sm=1, it
         items = max(min(experts, routes), (routes + sb - 1) // sb)
     tiles = (rows + TILE - 1) // TILE
     tasks = items * tiles
-    if dense_down_blocks_per_sm and experts == 1 and routes >= 64 and splits in (None, 1):
+    if dense_down_blocks_per_sm and experts == 1 and _full_down_candidate(routes, splits):
         full_tasks = ((routes + 63) // 64) * tiles
         if tasks > sms * blocks_per_sm and sms <= full_tasks <= sms * dense_down_blocks_per_sm:
             return 8, 1
@@ -284,7 +296,7 @@ def forward(weight, x, *, a_mode, a_scale=None, routing=None, route_weight=None,
     sms = torch.cuda.get_device_properties(device).multi_processor_count
     capacity = _capacity(device, weight.mode, rt, fp16, routing is not None)
     full_capacity = 0
-    if routing is None and weight.mode == 2 and fp16 and n >= 64 and splits in (None, 1):
+    if routing is None and weight.mode == 2 and fp16 and _full_down_candidate(n, splits):
         full_capacity = _capacity(device, weight.mode, 8, True)
     rt, splits = geometry(routes=n, experts=e, rows=rows, ks=weight.ks, items=count, splits=splits,
                           sms=sms, blocks_per_sm=capacity, dense_down_blocks_per_sm=full_capacity)

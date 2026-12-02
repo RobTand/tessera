@@ -98,14 +98,13 @@ def test_integer_products_against_fp64(m, experts, mode, mul, a_mode):
         args.update(x_lo=with_zero_row(low.to(torch.float8_e4m3fn).view(torch.uint8).cuda()),
                     a_scale_lo=scale_lo.cuda())
     expected = torch.empty(len(order), rows, dtype=torch.bfloat16)
+    residual = rd.residual_positions(index, len(order)) if a_mode == "two-term" else ()
     for pos, flat in enumerate(order.tolist()):
         e = int(ids.flatten()[flat])
         arow = flat // top_k if mode == 0 else pos
         dots = decoded[e].view(torch.float8_e4m3fn).double() @ x[arow].double()
         values = dots.float() * (1 if scale is None else scale[arow])
-        if a_mode == "two-term" and (
-            len(order) <= 8 * experts and int((ids == e).sum()) <= 4
-        ):
+        if pos in residual:
             low_dots = decoded[e].view(torch.float8_e4m3fn).double() @ low[arow].double()
             values += low_dots.float() * scale_lo[arow]
         values *= planes["wscale"][e]
