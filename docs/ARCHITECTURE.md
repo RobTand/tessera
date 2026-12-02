@@ -5085,9 +5085,9 @@ exporter's direct membership classification; an unallocated packed stack is an
 explicit BF16 stack. Selected stacks re-enter the ordinary exporter planner before
 the plan is written. With no selected expert stacks or carried projection, the
 translator needs only tensor headers; it does not require `config.json` for a
-dense allocation or its selection warning. Uniform-control output uses the same stack handoff, and
-routed stacks refuse `broadcast-by-role` because it cannot preserve an explicit
-per-stack allocation.
+dense allocation or its selection warning. Uniform-control output uses the same stack handoff; routed stacks and
+selections outside decoder layers (such as vision units or `lm_head`) refuse
+`broadcast-by-role` and direct the caller to `--cover as-allocated`.
 
 The direct exporter and stock-twin writer apply the same read-permission policy
 as serving-part assembly (#366): each newly written safetensors shard gains

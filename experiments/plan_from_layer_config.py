@@ -79,9 +79,11 @@ BF16.  Two modes, and neither is the default guess:
   every depth.  This is an EXTRAPOLATION and is stamped as one in the sidecar
   (``coverage.mode``, ``coverage.extrapolated: true``): the allocator priced one
   layer and nothing here says the same rate is right at depth 27.  It is
-  refused unless the allocation is single-layer and every target layer's shape
-  for that role matches the priced one, because a broadcast across differing
-  shapes is a different rate (the CHANNEL plane amortises over rows).
+  refused unless the allocation is single-layer, selects only decoder-layer
+  units (selections outside decoder layers such as vision or ``lm_head``
+  require ``--cover as-allocated``), and every target layer's shape for that
+  role matches the priced one, because a broadcast across differing shapes is a
+  different rate (the CHANNEL plane amortises over rows).
 
 The sidecar ``<out>.provenance.json`` carries the source path, the allocation's
 own ``__prismaquant__`` block, the coverage decision, and a per-unit table with
@@ -116,8 +118,8 @@ from _accounting_source import accountant  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from export_tessera_serving import (  # noqa: E402
-    MOE_ROUTER, VISION_LINEAR, MOE_SOURCE_UNPACKED, body_layer, expert_stacks, family_for,
-    module_scheme_key,
+    BODY_LAYER, MOE_ROUTER, VISION_LINEAR, MOE_SOURCE_UNPACKED, body_layer, expert_stacks,
+    family_for, module_scheme_key,
     packed_expert_stacks, project_expert_plan, quantizable,
 )
 from tessera.metadata import fused_module  # noqa: E402
@@ -430,8 +432,10 @@ def build(config: dict, shapes: dict, *, cover: str, allow_disagreement: bool,
         for qname in bf16:
             plan[qname + ".weight"] = "BF16"
     elif cover == "broadcast-by-role":
-        if any(".visual." in name for name in assignment):
-            raise PlanError("vision selections require --cover as-allocated")
+        non_layer = sorted(name for name in assignment if BODY_LAYER.match(name) is None)
+        if non_layer:
+            raise PlanError(
+                f"selections outside decoder layers require --cover as-allocated: {', '.join(non_layer)}")
         if len(priced_layers) != 1:
             raise PlanError(
                 f"--cover broadcast-by-role needs a single-layer allocation to broadcast; this "

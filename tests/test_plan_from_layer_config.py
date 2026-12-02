@@ -778,3 +778,63 @@ def test_explicit_router_and_vision_units_reach_the_export_plan():
         allow_disagreement=False, prismaquant=None, with_control=False,
         architecture="Glm5NextForConditionalGeneration")
     assert plan == {name + ".weight": {"grid": "E4M3", "q256": 1024} for name in assignment}
+
+
+@pytest.mark.parametrize("assignment,expected_unit", [
+    ({"model.layers.0.mlp.down_proj": "TESSERA_E4M3_K1_R768", "lm_head": "TESSERA_E4M3_K1_R768"}, "lm_head"),
+    ({"model.layers.0.mlp.down_proj": "TESSERA_E4M3_K1_R768", "lm_head": "BF16"}, "lm_head"),
+    ({"lm_head": "TESSERA_E4M3_K1_R768"}, "lm_head"),
+    ({"model.layers.0.mlp.down_proj": "TESSERA_E4M3_K1_R768",
+      "model.visual.blocks.0.attn.qkv": "TESSERA_E4M3_K1_R768"}, "model.visual.blocks.0.attn.qkv"),
+])
+def test_broadcast_refuses_non_layer_selections(assignment, expected_unit):
+    """Issue #1803: selecting a non-layer unit under --cover broadcast-by-role gives a named refusal."""
+    shapes = {
+        "model.layers.0.mlp.down_proj.weight": (32, 32),
+        "model.layers.1.mlp.down_proj.weight": (32, 32),
+        "lm_head.weight": (128, 32),
+        "model.visual.blocks.0.attn.qkv.weight": (96, 32),
+    }
+    with pytest.raises(PLAN.PlanError) as excinfo:
+        build(assignment, shapes, cover="broadcast-by-role")
+    msg = str(excinfo.value)
+    assert expected_unit in msg and "--cover as-allocated" in msg
+
+
+def test_broadcast_main_refuses_glm_head_and_allows_as_allocated(tmp_path):
+    """CLI end-to-end #1803: GLM checkpoint with lm_head refuses broadcast-by-role cleanly."""
+    import torch
+    from safetensors.torch import save_file
+
+    src = tmp_path / "glm_source"
+    src.mkdir()
+    body0 = "model.language_model.layers.0.mlp.down_proj"
+    body1 = "model.language_model.layers.1.mlp.down_proj"
+    head = "lm_head"
+    save_file({
+        body0 + ".weight": torch.zeros(32, 32, dtype=torch.bfloat16),
+        body1 + ".weight": torch.zeros(32, 32, dtype=torch.bfloat16),
+        head + ".weight": torch.zeros(128, 32, dtype=torch.bfloat16),
+    }, str(src / "model.safetensors"))
+    (src / "config.json").write_text(json.dumps({
+        "architectures": ["Glm5NextForConditionalGeneration"],
+        "tie_word_embeddings": False,
+        "text_config": {"vocab_size": 128, "hidden_size": 32, "tie_word_embeddings": False},
+    }))
+
+    cfg = tmp_path / "layer_config.json"
+    cfg.write_text(json.dumps({body0: "TESSERA_E4M3_K1_R768", head: "TESSERA_E4M3_K1_R768"}))
+    out = tmp_path / "plan.json"
+
+    with pytest.raises(PLAN.PlanError) as excinfo:
+        PLAN.main([str(cfg), str(src), str(out), "--cover", "broadcast-by-role", "--no-uniform-control"])
+    msg = str(excinfo.value)
+    assert "lm_head" in msg and "--cover as-allocated" in msg
+    assert not out.exists()
+
+    PLAN.main([str(cfg), str(src), str(out), "--cover", "as-allocated", "--no-uniform-control"])
+    assert json.loads(out.read_text()) == {
+        body0 + ".weight": {"grid": "E4M3", "q256": 768},
+        body1 + ".weight": "BF16",
+        head + ".weight": {"grid": "E4M3", "q256": 768},
+    }
