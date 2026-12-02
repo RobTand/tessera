@@ -7,8 +7,10 @@ stale. tools/ci/bazel_parity.py holds Bazel's test population to the hosted
 gate's: every gate test file has one target per lane, and a target the cloud
 gate leaves out says why.
 """
+import ast
 import importlib.util
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -31,10 +33,59 @@ def parity():
 
 def test_the_generated_build_files_are_current():
     build_files = _load('build_files', 'tools/bazel/build_files.py')
-    generated = build_files.generate(ROOT)
-    stale = [key for key, text in generated.items()
-             if build_files.output_path(ROOT, key).read_text() != text]
-    assert stale == [], 'run tools/bazel/generate.sh'
+    assert build_files.main(['--check', '--root', str(ROOT)]) == 0
+
+
+@pytest.fixture
+def evidence(monkeypatch):
+    monkeypatch.syspath_prepend(str((ROOT / 'tools/bazel/build_files.py').parent))
+    import evidence
+    return evidence
+
+
+def test_snippet_walk_keeps_the_module_nodes(evidence):
+    tree = ast.parse("script = 'import sys'")
+    nodes = evidence.walk(tree)
+    evidence.walk(ast.parse(tree.body[0].value.value))
+    assert evidence.walk(tree) is nodes, 'walking a snippet evicted its module'
+
+
+def test_path_queries_use_the_file_indexes(evidence, tmp_path, monkeypatch):
+    files = ['one/two/common.toml', 'one/common.toml', 'three/common.toml', 'one/run.sh']
+    for file in files:
+        dest = tmp_path / file
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text('cat common.toml')
+    # Package data is independent of the file indexes.
+    monkeypatch.setattr(evidence, 'package_data', lambda *_: {})
+    indexed = evidence.Evidence(tmp_path, files)
+    assert indexed.files_by_name['common.toml'] == files[:3]
+    assert indexed.directories == {'one/', 'one/two/', 'three/'}
+    indexed.files = ()  # The three queries below must get their files from the indexes.
+    assert indexed.siblings(ast.parse('p.with_name("common.toml")')) == set(files[:3])
+    assert indexed.matching('one/*/*.toml') == {files[0]}
+    assert indexed.read_script(files[-1]) == (set(), set(files[:2]))
+
+
+def test_place_preserves_directory_facts_without_stat_per_candidate(evidence, tmp_path, monkeypatch):
+    (tmp_path / 'populated').mkdir()
+    (tmp_path / 'populated/item').touch()
+    (tmp_path / 'empty').mkdir()
+    monkeypatch.setattr(evidence, 'package_data', lambda *_: {})
+    indexed = evidence.Evidence(tmp_path, ['populated/item'])
+    facts = evidence.Facts()
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, 'stat', lambda *_: pytest.fail('place called stat for a repository candidate'))
+        with patch.context() as known:
+            known.setattr(os, 'listdir', lambda *_: pytest.fail('place listed an indexed directory'))
+            indexed.note(facts, 'populated', '')
+        for value in ('populated/item', 'absent'):
+            indexed.note(facts, value, '')
+    indexed.note(facts, 'empty', '')
+    assert facts.paths == {'populated/item'}
+    assert facts.bases == facts.directories == {'populated/', 'empty/'}
+    indexed.facts['reader'] = facts
+    assert indexed.tree_reads('reader') == {'populated/item'}
 
 
 def test_the_lock_export_names_the_gate_pins():
@@ -144,15 +195,110 @@ def test_the_runner_points_box_artifacts_at_an_installed_prismaquant(
 @pytest.mark.parametrize('target,required_input', [
     ('//tests:test_bazel_gate', '//tools/bazel:BUILD.bazel'),
     ('//tests:test_seeded_breaks', '//tests:BUILD.bazel'),
+    *((f'//tests:{name}', '//src/tessera:_dev/source_dependencies') for name in (
+        'test_bazel_build', 'test_graph_impact', 'test_kernel_shape_guards')),
 ])
-def test_build_contract_readers_declare_the_files_they_open(target, required_input):
+def test_build_contract_readers_declare_their_inputs(parity, target, required_input):
     import ast
+    targets = {f"//tests:{item['name']}" for item in parity.parse_targets((ROOT / 'tests/BUILD.bazel').read_text())}
+    assert {target, target + '.bytes'} <= targets
     tree = ast.parse((ROOT / 'tools/bazel/test_inputs.bzl').read_text())
-    table = next(node.value for node in tree.body if isinstance(node, ast.Assign)
-                 and any(isinstance(name, ast.Name) and name.id == 'TEST_INPUTS'
-                         for name in node.targets))
+    assignments = {name.id: node.value for node in tree.body if isinstance(node, ast.Assign)
+                   for name in node.targets if isinstance(name, ast.Name)}
+    table = assignments['TEST_INPUTS']
     entry = next((value for key, value in zip(table.keys, table.values)
                   if ast.literal_eval(key) == target), None)
-    data = [] if entry is None else next(ast.literal_eval(field.value)
-                                        for field in entry.keywords if field.arg == 'data')
-    assert required_input in data, f'{target} must carry its BUILD file read in both runfiles lanes'
+    items = [] if entry is None else next(field.value.elts for field in entry.keywords if field.arg == 'data')
+    data = [ast.literal_eval(assignments[item.id] if isinstance(item, ast.Name) else item) for item in items]
+    assert required_input in data, f'{target} must declare {required_input} in both test lanes'
+
+
+@pytest.fixture
+def native_inputs(tmp_path):
+    """Use different sources for the loader, contract, and package inventory."""
+    build = _load('build_files', 'tools/bazel/build_files.py')
+    serving = tmp_path / 'src' / 'tessera' / 'serving'
+    package_name = '.'.join(serving.relative_to(tmp_path / 'src').parts)
+    contract = {'native_extensions': [{'source': 'csrc/native.cu', 'loaded_by': f'{package_name}.loader'}],
+                'stock_kernel_overrides': [{'library': {'source': 'csrc/stock.cu'}, 'loaded_by': f'{package_name}.stock'},
+                                           {'library': None, 'loaded_by': f'{package_name}.leaf'}]}
+    inventory = 'from pathlib import Path\nimport tomllib\ntable = tomllib.loads(Path("pyproject.toml").read_text())'
+    contents = {
+        tmp_path / 'pyproject.toml': '[tool.setuptools.package-data]\n'
+            '"tessera.serving" = ["runtime_contract.json", "csrc/*.cu", "csrc/*.cuh"]',
+        tmp_path / build.CONFTEST: '',
+        tmp_path / 'tools/wheel_inventory.py': inventory + '["tool"]["setuptools"]["package-data"]',
+        tmp_path / 'tests/test_inventory.py': inventory + '["tool"]["setuptools"]["package-data"]',
+        tmp_path / 'tests/test_leaf.py': f'import {package_name}.leaf',
+        tmp_path / 'tests/test_jit.py': 'jit("loader.cu")',
+        tmp_path / 'tests/test_hip.py': 'args = ["-I", "src/tessera/serving/csrc", "tests/kernel.hip"]',
+        tmp_path / 'tests/kernel.hip': '#include "./helper.cuh"\n',
+        serving / '__init__.py': '',
+        serving / 'leaf.py': '',
+        serving / 'stock.py': '',
+        serving / 'loader.py': 'from pathlib import Path\nfrom .ext import csrc_dir\n'
+                               'SOURCE = "loader.cu"\npath = Path(csrc_dir()) / SOURCE',
+        serving / 'contract.py': 'from importlib.resources import files\n'
+                                 'path = files(__package__).joinpath("runtime_contract.json")',
+        serving / 'runtime_contract.json': json.dumps(contract),
+        serving / 'csrc/loader.cu': '#include "helper.cuh"\n',
+        serving / 'csrc/helper.cuh': '# include "nested.cuh"\n',
+        serving / 'csrc/nested.cuh': '#include "helper.cuh"\n',
+        serving / 'csrc/native.cu': '#include "nested.cuh"\n',
+        serving / 'csrc/stock.cu': '',
+        serving / 'csrc/new_kernel.cu': '',
+    }
+    for path, source in contents.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(source)
+    files = sorted(path.relative_to(tmp_path).as_posix() for path in contents)
+    return build.Graph(build.Evidence(tmp_path, files)), serving.relative_to(tmp_path).as_posix() + '/'
+
+
+@pytest.mark.parametrize('module, expected', [
+    ('__init__.py', set()),
+    ('leaf.py', set()),
+    ('loader.py', {'loader.cu', 'helper.cuh', 'nested.cuh'}),
+    ('contract.py', {'runtime_contract.json', 'native.cu', 'stock.cu', 'helper.cuh', 'nested.cuh'}),
+])
+def test_native_inputs_follow_readers(native_inputs, module, expected):
+    graph, serving = native_inputs
+    assert {Path(path).name for path in graph.data[serving + module]} == expected
+
+
+def test_contract_loaders_and_leaf_closure(native_inputs):
+    graph, serving = native_inputs
+    assert {serving + loader for loader in ('loader.py', 'stock.py', 'leaf.py')} <= graph.edges[serving + 'contract.py']
+    assert serving + 'csrc/new_kernel.cu' not in graph.closure('tests/test_leaf.py')
+
+
+def test_test_side_jit_source_includes_local_headers(native_inputs):
+    graph, serving = native_inputs
+    assert graph.data['tests/test_jit.py'] == {serving + 'csrc/' + name for name in
+                                              ('loader.cu', 'helper.cuh', 'nested.cuh')}
+
+
+def test_hip_include_uses_the_serving_include_directory(native_inputs):
+    graph, serving = native_inputs
+    csrc = serving + 'csrc/'
+    assert graph.data['tests/test_hip.py'] == {
+        'tests/kernel.hip', csrc + 'helper.cuh', csrc + 'nested.cuh'}
+
+
+@pytest.mark.parametrize('source', ['csrc/missing.cu', 'csrc/../csrc/new_kernel.cu'])
+def test_contract_sources_must_be_in_the_file_inventory(native_inputs, source):
+    graph, serving = native_inputs
+    evidence = graph.evidence
+    contract = evidence.root / serving / 'runtime_contract.json'
+    document = json.loads(contract.read_text())
+    document['native_extensions'][0]['source'] = source
+    contract.write_text(json.dumps(document))
+    reread = type(evidence)(evidence.root, evidence.files)
+    assert reread.data(serving + 'contract.py') == {serving + 'runtime_contract.json', serving + 'csrc/stock.cu'}
+
+
+@pytest.mark.parametrize('owner', ['tools/wheel_inventory.py', 'tests/test_inventory.py'])
+def test_package_inventory_includes_unreferenced_kernels(native_inputs, owner):
+    graph, serving = native_inputs
+    expected = {path for path in graph.evidence.files if path.startswith(serving) and not path.endswith('.py')}
+    assert expected <= graph.data[owner]

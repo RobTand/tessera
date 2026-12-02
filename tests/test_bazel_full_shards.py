@@ -1,4 +1,5 @@
 """Full fallback and post-merge populations cross separate bounded Run requests."""
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
@@ -15,7 +16,8 @@ SHARDS = 6
 
 
 MODULES = {
-    'full_shards': ROOT / 'tools/ci/full_shards.py',
+    'full_shard_plan': ROOT / 'tools/ci/full_shard_plan.py',
+    'bazel_parity': ROOT / 'tools/ci/bazel_parity.py',
     'remote_gate': ROOT / 'tools/ci/remote_gate.py',
     'bazel_gate': ROOT / 'tools/ci/bazel_gate.py',
 }
@@ -42,17 +44,25 @@ XML = '''<query>
 
 @pytest.fixture(autouse=True)
 def duration_inventory(tmp_path):
-    path = tmp_path / 'tools/ci/full_target_durations.json'
+    path = tmp_path / 'repo' / 'tools/ci/full_target_durations.json'
     path.parent.mkdir(parents=True)
     path.write_text(json.dumps({'seconds': {}}))
     return path
 
 
-def test_committed_files_partition_every_eligible_rule_and_test(tmp_path):
-    shards = load('full_shards')
-    shards.generate(tmp_path, XML)
+def test_runtime_plan_partitions_every_eligible_rule_and_test(tmp_path):
+    shards = load('full_shard_plan')
+    root = tmp_path / 'repo'
+    plan = shards.planned(root, XML)
+    assert plan['schema'] == 'tessera.full-shards.v2'
+    encoded = json.dumps(plan['architectures'], sort_keys=True, separators=(',', ':')).encode()
+    assert plan['plan_digest'] == hashlib.sha256(encoded).hexdigest()
+    lines = XML.splitlines()
+    reordered = '\n'.join([lines[0], *reversed(lines[1:-1]), lines[-1]])
+    assert shards.planned(root, reordered) == plan
     for arch in ['amd64', 'arm64']:
-        parts = [shards.validate(tmp_path, XML, arch, index) for index in range(SHARDS)]
+        parts = plan['architectures'][arch]
+        assert [part['index'] for part in parts] == list(range(SHARDS))
         rules = [set(part['rules']) for part in parts]
         tests = [set(part['tests']) for part in parts]
         expected_tests = {'//tests:a', '//tests:b', '//tests:c'}
@@ -63,60 +73,73 @@ def test_committed_files_partition_every_eligible_rule_and_test(tmp_path):
         assert sum(map(len, tests)) == len(set.union(*tests))
         assert set.union(*tests) == expected_tests
         for part in parts:
-            assert Path(part['path']).is_relative_to(tmp_path / 'tools/bazel/full_targets')
-            assert Path(part['path']).read_text().splitlines() == sorted(part['rules'])
+            selected = shards.select_shard(root, XML, arch, part['index'], tmp_path)
+            path = tmp_path / f"full-{arch}-{part['index']}.targets"
+            data = ''.join(label + '\n' for label in sorted(part['rules'])).encode()
+            assert path.read_bytes() == data
+            assert part['sha256'] == hashlib.sha256(data).hexdigest()
+            assert selected == {**part, 'path': str(path), 'plan_digest': plan['plan_digest']}
 
 
 def test_six_shards_balance_measured_target_runtimes(tmp_path, duration_inventory):
-    shards = load('full_shards')
+    shards = load('full_shard_plan')
     names = 'abcdef'
     durations = {**{f'//tests:{name}': 100 - 10 * index for index, name in enumerate(names)},
                  **{f'//tests:{name}.bytes': 10 + 10 * index for index, name in enumerate(names)}}
     duration_inventory.write_text(json.dumps({'seconds': durations}))
     labels = [f'//tests:{name}{suffix}' for name in names for suffix in ['', '.bytes']]
     xml = '<query>' + ''.join(f'<rule name="{label}" class="py_test"/>' for label in labels) + '</query>'
-    shards.generate(tmp_path, xml)
-    parts = [shards.validate(tmp_path, xml, 'amd64', index) for index in range(SHARDS)]
+    parts = shards.planned(tmp_path / 'repo', xml)['architectures']['amd64']
     assert [part['estimated_seconds'] for part in parts] == [110] * SHARDS
     assert all(len(part['tests']) == 2 for part in parts)
     assert set.union(*(set(part['tests']) for part in parts)) == set(labels)
 
 
 def test_six_shards_balance_counts_when_no_timings_exist(tmp_path):
-    shards = load('full_shards')
+    shards = load('full_shard_plan')
     labels = [f'//tests:test_{index}' for index in range(12)]
     xml = '<query>' + ''.join(f'<rule name="{label}" class="py_test"/>' for label in labels) + '</query>'
-    shards.generate(tmp_path, xml)
-    parts = [shards.validate(tmp_path, xml, 'amd64', index) for index in range(SHARDS)]
+    parts = shards.planned(tmp_path / 'repo', xml)['architectures']['amd64']
     assert [len(part['tests']) for part in parts] == [2] * SHARDS
 
 
 def test_new_targets_use_the_measured_inventory_p90(tmp_path, duration_inventory):
-    shards = load('full_shards')
+    shards = load('full_shard_plan')
     duration_inventory.write_text(json.dumps({'seconds': {'//tests:a': 10, '//tests:b': 20}}))
     labels = ['//tests:a', '//tests:b', '//tests:new_a', '//tests:new_b']
     xml = '<query>' + ''.join(f'<rule name="{label}" class="py_test"/>' for label in labels) + '</query>'
-    shards.generate(tmp_path, xml)
-    parts = [shards.validate(tmp_path, xml, 'amd64', index) for index in range(SHARDS)]
+    parts = shards.planned(tmp_path / 'repo', xml)['architectures']['amd64']
     assert [part['estimated_seconds'] for part in parts] == [20, 20, 20, 10, 0, 0]
     assert sorted(label for part in parts for label in part['tests']) == labels
 
 
 @pytest.mark.parametrize('arch', ['amd64', 'arm64'])
 def test_real_target_population_balances_measured_bazel_runtime(arch):
-    shards = load('full_shards')
-    manifest = json.loads((ROOT / 'tools/bazel/full_targets/manifest.json').read_text())
+    import re
+    shards = load('full_shard_plan')
+    parity = load('bazel_parity')
+    targets = parity.parse_targets((ROOT / 'tests/BUILD.bazel').read_text())
+    nonhermetic = parity.table(ROOT, 'tools/bazel/nonhermetic.bzl')
+    rules_xml = []
+    for row in targets:
+        label = '//tests:' + row['name']
+        tags = list(row['tags'])
+        entry = nonhermetic.get(label.removesuffix('.bytes'), '')
+        match = re.search(r'tags\s*=\s*\[(.*?)\]', entry, re.S)
+        if match:
+            tags.extend(re.findall(r'"([^"]+)"', match.group(1)))
+        tag_xml = ('' if not tags else '<list name="tags">'
+                   + ''.join(f'<string value="{tag}"/>' for tag in sorted(set(tags))) + '</list>')
+        rules_xml.append(f'<rule name="{label}" class="py_test">{tag_xml}</rule>')
+    plan = shards.planned(ROOT, '<query>' + ''.join(rules_xml) + '</query>')
+    amd64_tests = [label for part in plan['architectures']['amd64'] for label in part['tests']]
+    arm64_tests = [label for part in plan['architectures']['arm64'] for label in part['tests']]
+    # Positive control: nonhermetic tags exclude GPU targets on both arches and runner targets on arm64.
+    assert 0 < len(arm64_tests) < len(amd64_tests) < len(targets)
+    parts = plan['architectures'][arch]
+    tests = sorted(label for part in parts for label in part['tests'])
     timings = json.loads((ROOT / 'tools/ci/full_target_durations.json').read_text())['seconds']
-    committed = manifest['architectures'][arch]
-    tests = sorted({label for part in committed for label in part['tests']})
-    rules = sorted({label for part in committed for label in part['rules']})
-    xml = '<query>' + ''.join(
-        f'<rule name="{label}" class="{ "py_test" if label in tests else "py_library" }"/>'
-        for label in rules) + '</query>'
-    _, planned = shards.planned(ROOT, xml)
-    parts = planned['architectures'][arch]
     assert len(parts) == SHARDS
-    assert sorted(label for part in parts for label in part['tests']) == tests
     # New targets use the documented nearest-rank p90 until measured. Keep
     # estimates separate from measured inventory values, which must not be invented.
     measured = sorted(timings.values())
@@ -129,37 +152,37 @@ def test_real_target_population_balances_measured_bazel_runtime(arch):
     assert [part['estimated_seconds'] for part in parts] == pytest.approx(loads)
 
 
-def test_changed_timing_inventory_invalidates_the_committed_plan(tmp_path, duration_inventory):
-    shards = load('full_shards')
-    shards.generate(tmp_path, XML)
+def test_digest_changes_with_timing_or_population(tmp_path, duration_inventory):
+    shards = load('full_shard_plan')
+    root = tmp_path / 'repo'
+    digest = shards.planned(root, XML)['plan_digest']
+    assert shards.planned(root, XML.replace('//tools:binary', '//tools:other'))['plan_digest'] != digest
     duration_inventory.write_text(json.dumps({'seconds': {'//tests:a': 100}}))
-    with pytest.raises(ValueError, match='differ from live query'):
-        shards.validate(tmp_path, XML, 'amd64', 0)
+    assert shards.planned(root, XML)['plan_digest'] != digest
 
 
-@pytest.mark.parametrize('mutation', ['file', 'live-query', 'manifest'])
-def test_changed_lists_or_populations_fail_closed(tmp_path, mutation):
-    shards = load('full_shards')
-    shards.generate(tmp_path, XML)
-    xml = XML
-    if mutation == 'file':
-        path = Path(shards.validate(tmp_path, XML, 'amd64', 0)['path'])
-        path.write_text(path.read_text() + '//tests:unknown\n')
-    elif mutation == 'manifest':
-        path = tmp_path / 'tools/bazel/full_targets/manifest.json'
-        path.write_text('{}')
+@pytest.mark.parametrize('bad', [None, '{', '{}', '{"seconds": []}', '{"seconds": {"//tests:a": -1}}'])
+def test_missing_or_corrupt_durations_fail_closed(tmp_path, duration_inventory, bad):
+    shards = load('full_shard_plan')
+    if bad is None:
+        duration_inventory.unlink()
     else:
-        xml = XML.replace('</query>', '<rule name="//tools:new" class="py_binary"/></query>')
-    with pytest.raises(ValueError):
-        shards.validate(tmp_path, xml, 'amd64', 0)
+        duration_inventory.write_text(bad)
+    with pytest.raises(ValueError, match='duration'):
+        shards.planned(tmp_path / 'repo', XML)
 
 
-@pytest.mark.parametrize('arch,index', [('cloud', 0), ('amd64', -1), ('arm64', SHARDS)])
+@pytest.mark.parametrize('xml', ['<', '<query/>', XML.replace('//tests:b', '//tests:a'),
+                                 XML.replace('name="//tests:b"', ''), XML.replace('query>', 'other>')])
+def test_invalid_query_fails_closed(tmp_path, xml):
+    with pytest.raises(ValueError, match='query'):
+        load('full_shard_plan').planned(tmp_path / 'repo', xml)
+
+
+@pytest.mark.parametrize('arch,index', [('cloud', 0), ('amd64', -1), ('arm64', SHARDS), ('amd64', False)])
 def test_invalid_shard_coordinates_fail_closed(tmp_path, arch, index):
-    shards = load('full_shards')
-    shards.generate(tmp_path, XML)
-    with pytest.raises(ValueError):
-        shards.validate(tmp_path, XML, arch, index)
+    with pytest.raises(ValueError, match='coordinates'):
+        load('full_shard_plan').select_shard(tmp_path / 'repo', XML, arch, index, tmp_path)
 
 
 def test_run_requests_use_short_shard_coordinates_and_stay_under_an_hour():
@@ -183,12 +206,13 @@ def results(mode='pr'):
     arches = ['amd64'] if mode == 'pr' else ['amd64', 'arm64']
     plan = {'head': 'b' * 40, 'mode': mode, 'selection': 'fallback', 'selected': tests,
             'scopes': [], 'all_scopes': True, 'inputs': [], 'graph_impact': None,
+            'full_plan_digest': 'd' * 64,
             'full_populations': {arch: {'tests': tests, 'rules': tests} for arch in arches}}
     parts = []
     for arch in arches:
         for index, label in enumerate(tests):
             parts.append({'head': plan['head'], 'mode': mode,
-                          'full_shard': {'architecture': arch, 'index': index},
+                          'full_shard': {'architecture': arch, 'index': index, 'plan_digest': plan['full_plan_digest']},
                           'selected': [label], 'full_rules': [label], 'failed': [],
                           'verdict': 'pass', 'bazel_exit': 0, 'budget_warnings': [], 'inputs': []})
     return plan, parts
@@ -209,6 +233,21 @@ def test_merge_retains_scope_and_budget_warnings_without_a_rerun(mode):
     else:
         assert merged['architectures']['amd64']['budget_warnings'] == [warning]
         assert all(row['verdict'] == 'pass' for row in merged['architectures'].values())
+
+
+@pytest.mark.parametrize('scope,value', [('plan', None), ('plan', 'z' * 64), ('plan', 42),
+                                         ('plan', ''), ('shard', None), ('shard', 'e' * 64)])
+def test_merge_requires_matching_plan_digest(scope, value):
+    remote = load('remote_gate')
+    plan, parts = results()
+    assert remote.merge_full_shards(plan, parts)['verdict'] == 'pass'
+    row, field = (plan, 'full_plan_digest') if scope == 'plan' else (parts[-1]['full_shard'], 'plan_digest')
+    if value is None:
+        del row[field]
+    else:
+        row[field] = value
+    with pytest.raises(remote.RemoteError, match='digest'):
+        remote.merge_full_shards(plan, parts)
 
 
 @pytest.mark.parametrize('mutation', ['missing', 'duplicate', 'head', 'omitted-rule'])
@@ -330,30 +369,35 @@ def test_postmerge_runs_each_shard_once_and_waits_before_submitting_next(
         assert record['verdict'] == ('selected-but-failed' if failed else 'pass')
 
 
-@pytest.mark.parametrize('committed', [False, True])
-def test_runner_uses_pattern_files_and_retains_bazel_exit(tmp_path, monkeypatch, committed):
+@pytest.mark.parametrize('full', [False, True])
+def test_runner_uses_pattern_files_and_retains_bazel_exit(tmp_path, monkeypatch, full):
     gate = load('bazel_gate')
-    shards = load('full_shards')
-    shards.generate(tmp_path, XML)
-    part = shards.validate(tmp_path, XML, 'amd64', 0)
+    workspace = gate.Workspace(tmp_path / 'repo')
     calls = []
-    workspace = gate.Workspace(tmp_path)
 
     def run(*command, **options):
+        if command[1] == 'query':
+            assert command == ('bazel', 'query', '//...', '--output=xml', '--keep_going=false')
+            return XML
         calls.append(command)
         return 1
 
+    monkeypatch.setattr(gate.tempfile, 'gettempdir', lambda: str(tmp_path))
     monkeypatch.setattr(workspace, 'run', run)
     monkeypatch.setattr(workspace, 'budget_warnings', lambda targets: [])
+    plan = workspace.full_plan(['amd64'])
+    assert set(plan['architectures']) == {'amd64'}
+    part = workspace.full_shard_target('amd64', 0)
+    assert part['plan_digest'] == plan['plan_digest']
     workspace.test(part['tests'], 'remote', {}, 'full-amd64-0',
                    extra=('--noremote_accept_cached', '--nocache_test_results'),
-                   pattern_file=Path(part['path']) if committed else None)
+                   pattern_file=Path(part['path']) if full else None)
     assert workspace.last_test_exit == 1
     assert len(calls) == 1
     command = calls[0]
     patterns = next(argument.split('=', 1)[1] for argument in command
                     if argument.startswith('--target_pattern_file='))
-    if committed:
+    if full:
         assert patterns == part['path']
     else:
         assert Path(patterns).read_text().splitlines() == part['tests']
@@ -375,9 +419,11 @@ def test_fallback_returns_a_plan_without_running_tests_or_builds():
         def inputs_check(self): return []
         def graph_impact(self, base): return None
         def full_plan(self, architectures):
-            return {'amd64': [{'rules': ['//tests:a', '//src:library'], 'tests': ['//tests:a']}]}
+            return {'plan_digest': 'd' * 64, 'architectures': {
+                'amd64': [{'rules': ['//tests:a', '//src:library'], 'tests': ['//tests:a']}]}}
 
     result = gate.gate_pr(Workspace(), 'base', 'head', {})
+    assert result['full_plan_digest'] == 'd' * 64
     assert result['selection'] == 'fallback' and result['all_scopes']
     assert result['full_populations']['amd64']['rules'] == ['//src:library', '//tests:a']
     assert 'verdict' not in result
@@ -392,7 +438,7 @@ def test_postmerge_without_both_architectures_is_never_a_pass():
 
 
 @pytest.mark.parametrize('case', ['fallback', 'selected', 'postmerge'])
-def test_only_gate_fallback_overlaps_and_never_exceeds_six_runs(tmp_path, monkeypatch, case):
+def test_fallback_overlaps_while_inline_and_postmerge_runs_stay_serial(tmp_path, monkeypatch, case):
     remote = load('remote_gate')
     mode = 'main' if case == 'postmerge' else 'pr'
     plan, parts = results(mode)

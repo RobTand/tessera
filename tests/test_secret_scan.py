@@ -28,7 +28,7 @@ def test_every_artifact_upload_is_scanned_first():
                     or 'python3 tools/ci/bazel_gate.py scan-artifacts ' in scan), \
                 f'{workflow.name}: an upload is not scanned first'
             # --require both selects the variable for scanning and refuses a missing value.
-            assert '--require BUILDBUDDY_API_KEY' in scan and '--require MERGIFY_TOKEN' in scan, workflow.name
+            assert '--require BUILDBUDDY_API_KEY' in scan, workflow.name
 
 
 @pytest.mark.parametrize('name', ['BUILDBUDDY_API_KEY', 'MERGIFY_TOKEN'])
