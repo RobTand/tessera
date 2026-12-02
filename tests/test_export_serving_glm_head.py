@@ -1,6 +1,5 @@
 """The GLM output head in the producer projection and on the serving wire."""
 import json
-import re
 from types import SimpleNamespace
 
 import pytest
@@ -71,8 +70,7 @@ def test_selected_head_wire_matches_the_plan_and_reader(tmp_path, monkeypatch):
         return result
 
     monkeypatch.setattr(export, "encode_linear_planes", encode_head)
-    twin = tmp_path / "twin"
-    out = run_export(src, monkeypatch, {HEAD: CHOICE}, "--layers", "0", "--stock-twin", str(twin), grid="BF16")
+    out = run_export(src, monkeypatch, {HEAD: CHOICE}, "--layers", "0", grid="BF16")
 
     config_block = json.loads((out / "config.json").read_text())["quantization_config"]
     manifest = json.loads((out / "tessera_serving_manifest.json").read_text())
@@ -112,12 +110,17 @@ def test_selected_head_wire_matches_the_plan_and_reader(tmp_path, monkeypatch):
     assert totals["passthrough_bytes"] == sum(w.nbytes for w in tensors.values())
     rank, = totals["per_rank"]["ranks"]
     assert rank["items"]["mtp_draft_embed_head_duplicate_bytes"] == head.nbytes + tensors[EMBED].nbytes
-    stock = json.loads((twin / "config.json").read_text())["quantization_config"]
-    twin_group, = stock["config_groups"].values()
-    pattern, = twin_group["targets"]
-    assert re.fullmatch(pattern.removeprefix("re:"), prefix)
-    stock_head = load_file(str(twin / "head.safetensors"))
-    assert stock_head[HEAD].dtype == torch.float8_e4m3fn and "lm_head.weight_scale" in stock_head
+
+
+def test_selected_head_stock_twin_is_refused_for_mapped_glm(tmp_path, monkeypatch):
+    head = torch.ones(128, 32, dtype=torch.bfloat16)
+    src = _write(tmp_path, {HEAD: head, BODY: torch.ones(32, 32, dtype=torch.bfloat16)}, config())
+    twin = tmp_path / "twin"
+    with pytest.raises(ValueError) as caught:
+        run_export(src, monkeypatch, {HEAD: CHOICE}, "--layers", "0", "--stock-twin", str(twin), grid="BF16")
+    for detail in ("Glm5NextForConditionalGeneration", "lm_head.", "re:", "hf_to_vllm_mapper", "#1835"):
+        assert detail in str(caught.value)
+    assert not twin.exists() and not (tmp_path / "out").exists()
 
 
 def test_partition_zero_owns_the_head_wire(tmp_path, monkeypatch):

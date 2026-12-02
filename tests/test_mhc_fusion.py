@@ -340,6 +340,7 @@ def test_compiler_path_identity_uses_returned_library_or_refuses(monkeypatch, tm
     source.write_text("// source for the injected compiler result\n")
     returned = tmp_path / "compiler-selected.so"
     monkeypatch.setattr(mf, "source_path", lambda: source)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (12, 1))
     monkeypatch.setattr(ext, "_nvcc_for_build", lambda: "/nvcc")
     monkeypatch.setattr(ext, "toolchain_report", lambda torch: {"complete": True})
     monkeypatch.setattr(mf.subprocess, "check_output", lambda *a, **k: "nvcc test version")
@@ -363,3 +364,10 @@ def test_actual_launch_failure_remains_a_refusal():
     lib._launch = lambda *args: 9
     with pytest.raises(RuntimeError, match="cudaError 9"):
         lib.launch(mf._Params(), 1, 0)
+
+
+def test_cuda_build_targets():
+    for token, target in [("sm_80", "80"), ("sm_86", "86"), ("sm_121", "121a")]:
+        assert mf.build_flags(token)[-1] == f"-gencode=arch=compute_{target},code=sm_{target}"
+    with pytest.raises(ValueError, match="sm_80.*sm_75"):
+        mf.build_flags("sm_75")

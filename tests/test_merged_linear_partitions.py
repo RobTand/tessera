@@ -194,23 +194,24 @@ IN_PROJ_TENSOR = LAYER + "conv.in_proj.weight"
 OUT_PROJ_TENSOR = LAYER + "conv.out_proj.weight"
 
 
-def _checkpoint(tmp_path: Path, rows: int = 96, cols: int = 32) -> Path:
+def _checkpoint(tmp_path: Path, architecture, conv, rows: int = 96, cols: int = 32) -> Path:
     src = tmp_path / "src"
     src.mkdir()
     torch.manual_seed(0)
-    save_file({IN_PROJ_TENSOR: torch.randn(rows, cols, dtype=torch.bfloat16),
-               OUT_PROJ_TENSOR: torch.randn(cols, cols, dtype=torch.bfloat16)},
+    save_file({LAYER + conv + ".in_proj.weight": torch.randn(rows, cols, dtype=torch.bfloat16),
+               LAYER + conv + ".out_proj.weight": torch.randn(cols, cols, dtype=torch.bfloat16)},
               str(src / "model.safetensors"), metadata={"format": "pt"})
     (src / "config.json").write_text(json.dumps({
-        "architectures": ["Lfm2MoeForCausalLM"], "model_type": "lfm2_moe",
+        "architectures": [architecture], "model_type": "lfm2_moe",
         "hidden_size": cols, "num_hidden_layers": 1}))
     return src
 
 
-def _export(tmp_path, monkeypatch, entry, *extra):
-    src = _checkpoint(tmp_path)
+def _export(tmp_path, monkeypatch, entry, *extra, conv="conv"):
+    src = _checkpoint(tmp_path, entry["architecture"], conv)
     out = tmp_path / "out"
-    monkeypatch.setattr(exporter, "construction_entry", lambda architectures: entry)
+    contract = _contract_with_lfm_entry(entry)
+    monkeypatch.setattr("tessera.serving.contract.load_serving_contract", lambda: contract)
     monkeypatch.setattr(
         "sys.argv", ["export_tessera_serving.py", str(src), str(out),
                      "--grid", "BF16", "--device", "cpu", "--no-verify", *extra])
@@ -280,8 +281,9 @@ def test_a_checkpoint_that_disagrees_with_the_attested_geometry_is_refused_befor
 
 def test_the_twin_refuses_a_row_sliced_module(tmp_path, monkeypatch):
     entry = construction_entry_from_receipt(_lfm_receipt_with_output_sizes((32, 32, 32), (32,)))
-    with pytest.raises(SystemExit, match="--stock-twin was given"):
-        _export(tmp_path, monkeypatch, entry, "--stock-twin", str(tmp_path / "twin"))
+    entry["hf_to_vllm_mapper_unstacked"] = {}
+    with pytest.raises(SystemExit, match=r"--stock-twin was given.*merged Linears"):
+        _export(tmp_path, monkeypatch, entry, "--stock-twin", str(tmp_path / "twin"), conv="short_conv")
 
 
 def test_the_geometry_gate_emptying_the_plan_is_refused_before_publication(

@@ -46,27 +46,6 @@ def _piece_major_requested() -> bool:
     return latched_bool(ENV_PIECE_MAJOR, meaning="the routed piece-major layout")
 
 
-def _piece_major_admissible(family: str) -> bool:
-    """The full intake gate for the piece-major resident layout (tessera#739).
-
-    All three hold before the transient is re-laid:
-
-    * the piece-major layout is enabled, by default or explicitly;
-    * the family is E4M3 -- BF16 keeps canonical word placement;
-    * the E4M3 library this process builds is the MMA one, since the
-      piece-major reader is instantiated only there.  ``library_for`` reads
-      ``TESSERA_FUSED_E4M3_MMA``: an explicit ``f16`` keeps every body legacy.
-    """
-    from .flags import latched_bool
-
-    if not latched_bool(ENV_PIECE_MAJOR, default=True, meaning="the routed piece-major layout"):
-        return False
-    if family != "e4m3":
-        return False
-    from ..routed_fused import library_for, library_mma8
-    return library_mma8(library_for(family))
-
-
 __all__ = [
     "ACTIVATION_CONTRACT",
     "SHARD_TO_GROUP",
@@ -93,14 +72,14 @@ ACTIVATION_CONTRACT = ROUTES[TESSERA_FP8]["activation_contract"]
 _CENSUS_PAYLOAD_FAMILY = {TESSERA_FP8: "TESSERA_E4M3_K1", TESSERA_BF16: "TESSERA_BF16_K1"}
 
 
-def native_decoder(family: str) -> str:
+def native_decoder(family: str, token: str | None = None) -> str:
     """The actual class decoder selected for this routed window family."""
     from ..routed_fused import library_for
     from .scheme import routed_class_launch_pair
 
     if family not in _CENSUS_PAYLOAD_FAMILY:
         raise KeyError(f"{family!r} has no native WINDOW expert route")
-    library = library_for("value" if family == TESSERA_BF16 else "e4m3")
+    library = library_for("value" if family == TESSERA_BF16 else "e4m3", token=token)
     return routed_class_launch_pair(library)[1]
 
 
@@ -480,6 +459,7 @@ class _RankLocalPackedIntake:
 
     def __init__(self, declared, target, device, tp_rank, tp_size):
         from ..native_window_moe import WindowUnitAxis
+        from .flags import latched_bool
 
         self.declared, self.target, self.device = declared, target, device
         self.family = declared['family']
@@ -497,8 +477,10 @@ class _RankLocalPackedIntake:
             raise ValueError(
                 f"{target}: {ENV_PIECE_MAJOR} supports one-run rate-4 stacks only; "
                 "a non-uniform class stack must use the common packed word layout")
-        self._piece_major = rungs == [1024] and _piece_major_admissible(
-            "value" if self.family == TESSERA_BF16 else "e4m3")
+        # Only the native E4M3 MMA reader accepts piece-major words.
+        # The first wire load supplies the device that selects the reader.
+        self._piece_major = (rungs == [1024] and self.family == TESSERA_FP8 and
+                             latched_bool(ENV_PIECE_MAJOR, default=True, meaning="the routed piece-major layout"))
         if len(self.roles['w13']) != 2:
             raise ValueError(f"{target}: routed w13 must carry gate and up")
         word_runs = _mixed_axis_word_runs(declared, self.plans)
@@ -523,6 +505,9 @@ class _RankLocalPackedIntake:
         target = f'{self.target} {group} expert {logical_expert} (storage {expert})'
         if device.type != "cuda":
             raise ValueError(f"{target}: the routed class lane requires a CUDA load device; got {device}")
+        if self._piece_major and not self._has_loaded:
+            from ..routed_fused import library_for_device, library_mma8
+            self._piece_major = library_mma8(library_for_device("e4m3", device))
         blob = wire.detach().cpu().contiguous().numpy().tobytes()
         name, unit = _compact_expert_units(
             blob, expert_role_declarations(self.declared['groups'][group], expert=expert)[index],

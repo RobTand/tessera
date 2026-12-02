@@ -10,7 +10,7 @@ import hashlib
 
 import pytest
 
-from conftest import ALPHABET_BLOB, DESCENDANT_BLOB, make_artifact, make_geometry
+from artifact_fixtures import ALPHABET_BLOB, DESCENDANT_BLOB, make_artifact, make_geometry
 from tessera.container import parse, serialize, verify_plane_region
 from tessera.errors import ManifestError, PlaneLayoutError, SchemaError
 from tessera.grammar import bresenham_rate_schedule, root_from_q256
@@ -26,6 +26,11 @@ from tessera.planes import (
     PlaneKind,
     Storage,
 )
+
+
+@pytest.fixture
+def artifact():
+    return make_artifact()
 
 
 def _retype(record, **changes):

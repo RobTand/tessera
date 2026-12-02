@@ -19,7 +19,7 @@ import pathlib
 
 import pytest
 
-from conftest import make_artifact
+from artifact_fixtures import make_artifact
 from tessera.canonical import Reader, Writer
 from tessera.container import HEADER_BYTES, parse
 from tessera.errors import CanonicalEncodingError, TesseraError

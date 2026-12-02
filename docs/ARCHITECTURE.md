@@ -42,6 +42,11 @@ Both A4 modes use original K order and apply the weight/input global ratio once 
 `a4_mode="folded"` folds each UE4M3 scale into the FP16 operand before WMMA.
 Those scaled E2M1 operands are exactly representable in FP16. The WMMA accumulation order can differ from NVIDIA FP4 MMA.
 
+Re-stamped 2026-12-01 for Ampere window dispatch and mHC build targets.
+
+On Ampere, routed and dense E4M3 window kernels widen E4M3FN operands to FP16 before MMA. Automatic selection uses native E4M3 MMA from sm_89. Block-scaled E2M1 requires sm_120a or sm_121a. Offline export uses the native E4M3 MMA price by default. Set `TESSERA_FUSED_E4M3_MMA=f16` at export to price the widened tables for Ampere.
+The mHC loader targets the active CUDA device from sm_80 and keeps the sm_121a target on GB10.
+
 Re-stamped 2026-11-17T12:42:09Z for retained native library loading.
 `TESSERA_LOAD_BUILT` names a build.json directory. Unset preserves native JIT.
 Set loads native extensions without compilation, locks or directory creation.
@@ -574,6 +579,24 @@ It is not numerical, native or serving qualification; those `*_qualification_inh
 Derived (inherited) timing, and tables without v3 scoped semantics, publish `menu_admitted` false.
 Held, failed, unsupported and pending results keep their refusal status and carry no `menu_admitted` key.
 
+## Experimental multi-term NVFP4 projection
+
+`tessera.multi_term_nvfp4` packs one to four activation terms into a Blackwell 16-row MMA tile.
+The fused quantizer reads a BF16 row once. Each term encodes the FP32 residual with E2M1 nibbles and one UE4M3 scale per 16 values.
+Each term and row has its own FP32 quantization multiplier.
+The activation storage per row is `T * (K/2 + K/16 + 4)` bytes.
+At K = 1024 and 4096, eight lanes share each group of 16 register-resident residuals. Other widths use a shared FP32 residual row.
+
+Two terms fit eight routes per expert. Three and four terms fit four routes.
+Larger buckets use term zero. The kernel accepts dense weights and equal-sized expert buckets with row-major scale bytes.
+The MMA accumulates each term in FP32. The epilogue applies the global scales and sums the terms in FP64 before rounding to BF16.
+The caller applies the activation function and its model-specific clipping limit.
+The JIT targets sm_120a or sm_121a according to the input device.
+
+The reference rounds FP64 directly to BF16.
+If a CPU or GPU FP64 reduction leaves a residue at exact cancellation, the comparison checks the integer packed dot and rational global scales.
+The [Wave 1 measurement](measurements/2026-12-01-nvfp4-multi-term-reevaluation.md) covers the original implementation. The [Wave 2 GB10 measurement](measurements/2026-12-01-nvfp4-multi-term-wave2-gb10.md) compares both kernels on the same shapes and adds an eight-expert captured-token test. The [Wave 3 GB10 measurement](measurements/2026-12-01-nvfp4-multi-term-wave3-gb10.md) reports same-host timings for packed FP4 conversion and bulk L2 prefetch.
+
 ## Register-direct routed kernel (stage 1; not selected)
 
 `tessera.regdirect_routed` owns the register-direct routed T-8 kernel (`serving/csrc/regdirect_routed.cu`).
@@ -597,6 +620,43 @@ each mode's nine weight planes, and each mode's two scratch tensors, which `muta
 Its resource registry entry holds only streams, events and the tensor-free binding. The LUT planes stay loaded:
 they retire only with a serving default switch, after G3 v2, an end-to-end serve and Rob's approval.
 The module stays outside `tessera.serving` until serving selects it; the selecting call sites also declare its native library in `runtime_contract.json`.
+
+## Standalone Ampere register-direct
+
+`tessera.sm86_regdirect.prepare` owns copies of eight fragment-stack planes:
+wire words, expert word offsets, boundary history, expert history offsets,
+packed rates, column permutation, E4M3 lookup tables and FP32 row scales.
+Preparation checks mode, R3/R4 rates, rate boundaries, offsets, permutation,
+dtype, shape, alignment and contiguity. `resident_bytes` sums the eight allocations.
+For E experts, P projections, N output rows, T = ceil(N/128) wire tiles,
+G column groups per expert and S the sum of the per-slot rates across all experts,
+the total is `4*(256*T+8)*S + 20*E + 2*E*G + 16384*E*P + 4*E*P*N` bytes.
+
+`forward` accepts NVIDIA sm_80+ and has live validation on sm_86.
+It uses FP16 Tensor Core MMA with FP16 or E4M3 activations. Each block owns
+128 output rows. Route tiles normally cover 8, 16 or 32 positions (RT of 1, 2 or 4).
+Dense FP16 down can use 64 positions at RT = 8 without a K split. It does
+so when the smaller tiles need multiple waves and the larger tiles fill at
+least one CTA per SM in one resident wave. Each lane stages its own FP16
+fragments and the CTA writes its output directly.
+The launch fills one wave using the SM count, kernel occupancy and actual
+route-item count. Dense RT = 4 gate/up widens the E4M3 input once into an
+FP16 scratch tensor. The epilogue still applies the FP32 activation scale.
+Other E4M3 prefill kernels widen each tile in shared memory. FP16 uses a shared tile at RT = 2 and vector loads at RT = 4.
+At RT = 2, FP16 and down kernels prefetch one wire slot. Other kernels
+prefetch two slots. Routed down blocks widen the lookup table into FP16 shared memory.
+The other projections keep byte tables and select the finite fast path
+after checking the bytes. Single-part blocks reuse their lookup table across
+successive tiles of the same expert. The last block for a split tile sums
+FP32 partials in part order. Batch size and device can change the part
+count and the rounding of inexact sums. Callers can specify the part count.
+
+E4M3 callers can supply `x_lo` and `a_scale_lo` together. Dense and routed inputs
+keep their single-term grouping. A one-tile superblock with up to four routes
+uses both terms. All other superblocks use the high term. The same MMA computes both terms
+in separate columns. Each term accumulates in FP32 through split reduction.
+The epilogue combines the scaled terms before applying the weight scale,
+SwiGLU or route weight, and BF16 rounding. This module has no serving-plugin entry.
 
 ## Standalone RDNA register-direct W4A8
 
@@ -5881,6 +5941,13 @@ fixture outputs do too. New shipping structures still add ordinary fixtures
 and re-base the identity; baseline-neutral witnesses are only for newly found
 blind spots inside a structure the live identity already claimed to cover.
 
+The E2M1x2 identity fixtures cover the research WINDOW L12 recipe at q768 and
+the research TCQ recipe at q896. The served q896 witness uses `served_recipe`
+to encode the A4 WINDOW L14 wire with LUT16 scales. Its §1g
+`compatibility_baseline` records the SHA-256 of its encoded contribution at
+`22c6bf7e`. The witness contributes zero bytes at that baseline. A change to
+the L14 table alone changes the fixture ID.
+
 The LUT refit's `refit_gauss_seidel` and `refit_coupled_landing`
 admission gates share one pass-count-aware active-metric rule. Inner refits
 use `refit_metric`; the last uses `refit_metric_trailing`, inheriting the
@@ -6405,19 +6472,30 @@ The required library is `tessera_routed_fused_e2m1`, built from
 `serving/csrc/routed_fused_window.cu` for sm_121a. It uses the block-scaled
 FP4 instruction `mma.sync.kind::mxf4nvf4.block_scale.scale_vec::4X`
 with E2M1 operands, UE4M3 group scales, and FP32 accumulation.
-Each projection's FP32 epilogue ratio is weight global / activation global.
+Preparation copies the activation global and checks that each FP32 weight global / activation global ratio is finite and positive.
+Each routed E2M1 launch creates its own zero counter on the caller's stream. The adapter retains its priced two-element counter table.
+The BF16, E4M3 and E2M1 SwiGLU clamps preserve NaN in either projection.
 The decoder reads the packed WINDOW words directly; no whole-weight stock
 tile or generic FP8/BF16 substitute exists on this route.
 
 Dense intake prepares `DenseE2M1Role` objects. The forward quantizes the
 activation once, then calls `dense_forward_quantized` for each role.
-Each role writes into its own output view and retains its own LUT/global.
+Dense preparation checks the column order within each rate run. Each role writes into its own output view, including empty batches.
+The roles retain separate LUTs and share one frozen four-byte activation global for quantization and all epilogue ratios.
 The shared `scheme.e2m1_shape_reason` rule checks whole and rank-local
 geometry before costly preparation. K is a multiple of 64 and at least
 256. Dense rows are a positive multiple of 32. Routed gate/up rows are a
 multiple of 128; down rows are a multiple of 256. Gate/up must share a tile
 stride, but their column permutations can differ. Each projection has one
 expert stride; the down projection can use an independent rate.
+
+The native dense and routed entries derive the exact word slot from K and the tile word count.
+Each expert's word slice must hold every padded tile. A tile contains 512 BF16/E4M3 weight rows or 1,024 E2M1 weight rows.
+Each kernel specialization requests shared memory on the device that executes it.
+All operands share that device. Vector loads and stores require aligned pointers, including 16-byte alignment for the run tables.
+Writable buffers must have disjoint contents.
+The work counter must hold all work items and one terminal claim per CUDA block.
+An empty native dense launch makes its terminal claims and omits the split reduction.
 
 The extension and launch rows publish the actual Python entry points.
 Old TCQ cells and T4 attestations remain withdrawn. Contract v68 adds one new IMG-G T4 attestation.
@@ -7720,7 +7798,8 @@ placement and its fixed-order output sum.
 
 The dense and routed owners declare every retained tensor by reference.
 Resident prices include code tables, packed words, scale planes, incoming
-state, run metadata, descriptors, epilogue ratios, and native work counters.
+state, run metadata, descriptors, and epilogue ratios. The routed E2M1 price
+includes its retained two-element counter table. Each launch allocates its own work counter.
 They do not charge a materialized whole weight or obsolete TCQ tables.
 Historical A4ExpertAxis destination and shared-LUT receipts remain history;
 they do not describe the current WINDOW owner.
@@ -8717,7 +8796,8 @@ which way an exact midpoint of the code lattice breaks, whether an over-range
 block scale saturates to 448 or becomes an E4M3 NaN, whether the element path
 carries an intermediate coarser than F32. The document carried no `round`,
 `rcp`, `saturate`, `clamp` or `amax` anywhere. And the answer is not ours to
-give: `nvfp4_route.apply` hands the artifact's `trellis_input_global_scale` to
+give: `nvfp4_route.apply` hands the frozen copy of the artifact's
+`trellis_input_global_scale` (shared by the prepared roles) to
 vLLM's compiled `torch.ops._C.scaled_fp4_quant` (`native_ops.native_fp4_quant`),
 so the rounding belongs to the pinned runtime.
 
@@ -9325,6 +9405,14 @@ that one may be.
 
 `--stock-twin` writes the same wires materialised for vanilla vLLM, so a
 served comparison is one encode under two servings rather than two encodes.
+
+Both `--stock-twin` and `experiments/export_stock_compressed.py` require a nonempty
+`architectures` list in the source `config.json`. Before they plan any shards,
+the exporters require a construction census for each listed name. Its
+`hf_to_vllm_mapper_unstacked` rules must preserve module names.
+Both writers use `re:` targets in checkpoint names. The pinned vLLM
+`compressed_tensors.py` source excludes these targets from its name mapper;
+live vLLM load verification of mapped targets remains open.
 
 ### 4.7 The verdict is served KL against the byte-matched control
 
@@ -10533,6 +10621,26 @@ It stages the source and headers under the build lock. Torch hipifies these copi
 and keeps its build files for warm-cache loads. The installed files stay read-only.
 The quantizer uses HIP device attributes and the current PyTorch HIP stream.
 Its binding needs no hipBLASLt headers.
+
+The FP8 quantizer reads eight aligned inputs per lane and writes eight code bytes.
+It keeps up to 8,192 inputs per row in registers. Longer rows make two passes.
+Offset rows and partial vectors use scalar accesses. Four adjacent lanes quantize each E2M1 group.
+Lane `t` reads bytes `8t` through `8t+7` from the wave base. A full wave writes 64 packed bytes.
+With a 128-byte-aligned base, the wave reads two 128-byte lines.
+A whole group per lane would space 16-byte loads 32 bytes apart and touch eight lines per instruction.
+
+`tests/csrc/check_rdna_wmma_arith.py` hashes the HIP code object and checks its instructions, registers and spills.
+All 32 lanes consume the WMMA result before lane zero writes it. The checker rejects an EXEC mask before WMMA in instruction order.
+On `gfx1201` it loads that object to measure FP8 subnormals, NaNs, folded FP16 products, rounding, alignment and K-group cancellation.
+The JSON receipt retains the observed cancellation mask for each instruction and exponent.
+On `gfx1151` the probe records the FP16 and BF16 cancellation residuals, including the sign of the accumulator bias.
+Strix Halo aligns the products by the sum of the two operand exponents before it normalizes the product.
+With cancelling terms, `36 × 1` gives `-2^-19` and `6 × 6` gives `-2^-20`.
+The receipt records both factors and the negative term's K index alongside each dot cancellation result.
+On `gfx1151`, the probe pins the 11 exact dot/accumulator cancellation outputs, the asymmetric rounding ties, exact cancellation-A words at `(0,1,2)` and `(0,15,8)`, and folded FP16 products; the 35-gap alignment and `2^-10`/`2^-14`/`2^-18` cancellation traces are recorded under the `2^-22 * sum(|terms|)` bound rather than checked for exact retention because the `-2^-8` one's-complement residual from `256 × 256` exceeds `2^-10`.
+Each live receipt names the device and its arithmetic model. Compile-only receipts contain code object evidence for the selected target.
+The checker names the quantizer input types in each receipt. It uses the production types when Torch headers are available.
+`experiments/bench_rdna_suite.py` measures HIP event times and integrates board power over counted calls under a GPU allocator limit.
 
 The standalone driver (`tests/csrc/test_rdna_primitives.hip`) verifies every
 BF16 bit pattern (all 65,536 values), codebook edge values, the 32-bit

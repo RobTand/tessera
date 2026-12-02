@@ -2116,7 +2116,7 @@ def main() -> int:
                 "rungs": draft_rungs, "source_to_module": draft_names[0],
                 "speculative_config": args.speculative_config,
                 "batch_prompts": args.draft_batch_prompts,
-                "native_decoder": moe_route.native_decoder,
+                "native_decoder": lambda family: moe_route.native_decoder(family, token=served_platform),
                 "supported_families": {TESSERA_FP8, TESSERA_BF16}}
                if args.draft_routes else None))
     problems.extend(checked["problems"])
