@@ -170,4 +170,5 @@ torch.cuda.synchronize()
 """
     run = subprocess.run([sys.executable, "-c", script, str(k), value], capture_output=True, text=True)
     assert run.returncode != 0
-    assert "x must be finite" in run.stderr
+    assert any("quantize_pairs" in line and "x must be finite" in line
+               for line in run.stderr.splitlines()), run.stderr
