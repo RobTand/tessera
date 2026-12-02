@@ -60,7 +60,7 @@ a partial trailing superblock, and hash the placement as well as the bytes.
 time.  The first three matrices encode only what ``wire_recipe`` selects and
 only whole units, so three of the ten planes a reader will read were written by
 no row at all: **SCALE_BASE** (the S6b plane, which ``export.py``'s
-``scale_plane=`` override still writes and ``unit_artifact._read_scale_planes``
+``scale_plane=`` override still writes and ``unit_codec._read_scale_planes``
 still accepts, though no recipe selects it), **DIAG_SU**/**DIAG_SV as segment
 2a** (``with_diagonals=``, refused under a CHANNEL plane and therefore reachable
 only on a block plane), and **INITIAL_STATE** (the shard plane schema minor 4
@@ -429,7 +429,7 @@ def layout_hashes() -> dict:
 #: extent for the one row that is also cut: a released unit's shard is the only
 #: artifact that carries a ``PER_SUPERBLOCK`` RELEASE descriptor, because its
 #: counts are its parent's restricted and no quota reproduces them
-#: (``unit_artifact._release_placement``).
+#: (``unit_codec._release_placement``).
 def _release_cases():
     return [
         ("e2m1-cap-512c-rel3000",  E2M1_GRID, None, 32, 512, 3000, None),
@@ -504,7 +504,7 @@ def _release_shard(blob: bytes, label: str, cut, q256: int) -> "dict[str, bytes]
     A whole unit's released set is ``grammar.release_quota`` of its total and a
     reader regenerates it; a shard's is the restriction of its parent's, so the
     counts travel on the wire as the RELEASE descriptor's ``PER_SUPERBLOCK``
-    counts (``unit_artifact._release_placement``).  That descriptor is written
+    counts (``unit_codec._release_placement``).  That descriptor is written
     by no other row in any matrix here.  The placement is hashed beside the
     bytes for the same reason the whole unit's is.
     """

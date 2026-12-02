@@ -98,7 +98,7 @@ def forest_plane_bytes(
 ) -> "tuple[int, int]":
     """``(ALPHABET, DESCENDANT)`` bytes a TCQ body's forest costs on the wire.
 
-    ``unit_artifact._forest_planes`` concatenates one alphabet and one
+    ``unit_codec._forest_planes`` concatenates one alphabet and one
     descendant block per *distinct* rate in the schedule, so the two plane
     lengths are ``sum 2^(R+1)`` and ``sum 2^(R+1) * 2^(cap-R)`` -- the second
     being ``2^(cap+1)`` per distinct rate, whatever the rate is.  Both are a

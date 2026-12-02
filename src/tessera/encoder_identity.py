@@ -378,7 +378,7 @@ def _unraised_boundary_fixture():
 
     from .alphabet import E4M3_GRID
     from .encode import grid_vector_table, window_table
-    from .export import wire_recipe
+    from .wire_recipes import wire_recipe
     from .scale_channel import default_channel_sigma
 
     recipe = wire_recipe(E4M3_GRID, 1024)
@@ -510,7 +510,7 @@ class Fixture:
 
     @property
     def recipe(self):
-        from .export import served_recipe, wire_recipe
+        from .wire_recipes import served_recipe, wire_recipe
 
         resolve = served_recipe if self.served else wire_recipe
         return resolve(self.grid, self.q256)
@@ -557,7 +557,7 @@ def fixtures() -> "tuple[Fixture, ...]":
         # The S6b scale plane (tessera#143).  ``wire_recipe`` selects it
         # nowhere, so no case above writes SCALE_BASE at all -- and yet
         # ``encode_linear_planes(scale_plane=...)`` is a caller-facing override
-        # and ``unit_artifact._read_scale_planes`` decodes what it writes, so a
+        # and ``unit_codec._read_scale_planes`` decodes what it writes, so a
         # change to ``encode._pack_scales`` or ``encode._refit_scales`` moved
         # real bytes at an unmoved identity.  It rides the rung the E2M1 case
         # above already builds a plan for, so it costs one encode and no
@@ -632,7 +632,7 @@ def shipping_structures() -> "frozenset[tuple]":
     on the day the list is wrong.
     """
     from .alphabet import SERIALISABLE_GRIDS
-    from .export import recipe_table
+    from .wire_recipes import recipe_table
 
     return frozenset(
         (grid.name, row.recipe.body, row.recipe.scale_plane)
@@ -648,6 +648,15 @@ def stamped_fixture_id() -> "bytes | None":
     return encoder_fixture_id()
 
 
+_AUTO = object()
+
+
+def _resolve_fixture_id(fixture_id=_AUTO):
+    """Omit the historic identity. An explicit None always writes an untagged unit."""
+    resolved = stamped_fixture_id() if fixture_id is _AUTO else fixture_id
+    return None if resolved == UNTAGGED_ENCODER_ID else resolved
+
+
 def _fixture_blob(case: Fixture) -> bytes:
     """The artifact bytes one fixture encodes to.
 
@@ -657,7 +666,9 @@ def _fixture_blob(case: Fixture) -> bytes:
     wrote off its own manifest, instead of a case declaring which plane it
     covers beside itself.
     """
-    from .export import ActivationSource, _recipe_kwargs, encode_linear
+    from .activation_source import ActivationSource
+    from .linear_encoding import encode_linear_planes
+    from .wire_recipes import _recipe_kwargs
     from .manifest import ScalePlaneKind
 
     if case.shard_rows is not None:
@@ -690,8 +701,8 @@ def _fixture_blob(case: Fixture) -> bytes:
         kwargs = source.for_unit("fixture.weight", FIXTURE_COLS, scale_plane=plane)
     if case.served:
         kwargs.update(_recipe_kwargs(case.recipe))
-    exported = encode_linear(
-        weight,
+    exported, _, _ = encode_linear_planes(
+        weight, stamp=_resolve_fixture_id,
         grid=case.grid,
         q256=case.q256,
         name=case.label,
@@ -713,12 +724,12 @@ def _release_blob(case: Fixture) -> bytes:
     this call behind silently.
     """
     from .encode import encode_unit
-    from .export import (
+    from .linear_encoding import (
         DEFAULT_CODE, DEFAULT_GROUP, DEFAULT_HALF, DEFAULT_SCALE_REFIT,
         DEFAULT_TRELLIS_WEIGHTING, _plan_for,
     )
     from .manifest import ScalePlaneKind
-    from .unit_artifact import build_unit_artifact
+    from .unit_codec import serialize_unit
 
     recipe = case.recipe
     sigma = (
@@ -740,8 +751,8 @@ def _release_blob(case: Fixture) -> bytes:
         window_seed=recipe.window_seed, window_sigma=recipe.window_sigma,
         channel_sigma=recipe.channel_sigma,
     )
-    _manifest, _region, blob = build_unit_artifact(
-        unit, case.label, forests, case.q256 * case.grid.arity, DEFAULT_CODE,
+    _manifest, _region, blob = serialize_unit(
+        unit, case.label, forests, case.q256 * case.grid.arity, DEFAULT_CODE, stamp=_resolve_fixture_id,
     )
     return blob
 
@@ -756,14 +767,14 @@ def _shard_blob(case: Fixture) -> bytes:
     process.
     """
     from .slicing import slice_unit
-    from .unit_artifact import build_unit_artifact, parse_unit_artifact
+    from .unit_codec import parse_unit_artifact, serialize_unit
 
     parent = _fixture_blob(replace(case, shard_rows=None))
     parsed = parse_unit_artifact(parent)
     shard = slice_unit(parsed, rows=case.shard_rows)
-    _manifest, _region, blob = build_unit_artifact(
+    _manifest, _region, blob = serialize_unit(
         shard, case.label, parsed.forests,
-        case.q256 * case.grid.arity, parsed.code,
+        case.q256 * case.grid.arity, parsed.code, stamp=_resolve_fixture_id,
     )
     return blob
 
@@ -835,8 +846,8 @@ def encoder_fixture_id() -> bytes:
     fixed arguments.  Unequal ids mean it did not, and the parts, the resumed
     cache entries or the A/B arms carrying them are two artifacts, not one.
 
-    The build reads the exporter's live defaults -- ``export.wire_recipe``,
-    ``export.served_recipe`` (through ``Fixture.recipe``), and the encode
+    The build reads the exporter's live defaults -- ``wire_recipes.wire_recipe``,
+    ``wire_recipes.served_recipe`` (through ``Fixture.recipe``), and the encode
     defaults, at build time, by design, so a moved default moves
     the identity -- and the memo is process-wide.  The corollary binds a test
     that patches one of those defaults: resolve this identity BEFORE patching,

@@ -1091,7 +1091,7 @@ def _shard_parse_type():
         and a cut unit already is its own: ``slicing.slice_unit`` restricts the
         parent's planes and carries the start state and the shard record on
         the unit (``SlicedUnit``), which is what the reader rebuilds from a
-        shard's bytes (``unit_artifact._as_unit``).  What only a write can
+        shard's bytes (``unit_codec._as_unit``).  What only a write can
         produce is the MANIFEST -- geometry, plane table, digests -- and no
         route reads one off a shard.  So it is written and read back on first
         access, by the same writer and reader a shard's bytes always went

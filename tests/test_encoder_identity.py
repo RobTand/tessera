@@ -116,13 +116,13 @@ def test_the_identity_moves_with_the_export_trellis_default(identity, monkeypatc
     hard-coding the old weighting. Resolve ``identity`` before the patch, then
     clear the memo so the assertion compares two actual builds.
     """
-    import tessera.export as export
+    from tessera import linear_encoding
 
-    current = export.encode_linear_planes.__kwdefaults__["trellis_weighting"]
+    current = linear_encoding.encode_linear_planes.__kwdefaults__["trellis_weighting"]
     moved = "none" if current != "none" else "scale"
     monkeypatch.setattr(
-        export.encode_linear_planes, "__kwdefaults__",
-        {**export.encode_linear_planes.__kwdefaults__, "trellis_weighting": moved},
+        linear_encoding.encode_linear_planes, "__kwdefaults__",
+        {**linear_encoding.encode_linear_planes.__kwdefaults__, "trellis_weighting": moved},
     )
     monkeypatch.setattr(ei, "_MEMO", [])
     assert ei.encoder_fixture_id() != identity, (
@@ -472,15 +472,15 @@ def test_the_release_fixture_follows_a_moved_export_trellis_default(
     bug. ``identity`` resolves the unpatched build before changing defaults,
     as required by the identity's process-wide memo contract.
     """
-    import tessera.export as export
+    from tessera import export, linear_encoding
 
     case = next(c for c in ei.fixtures() if c.released_positions is not None)
-    current = export.DEFAULT_TRELLIS_WEIGHTING
+    current = linear_encoding.DEFAULT_TRELLIS_WEIGHTING
     moved = "none" if current != "none" else "scale"
-    monkeypatch.setattr(export, "DEFAULT_TRELLIS_WEIGHTING", moved)
+    monkeypatch.setattr(linear_encoding, "DEFAULT_TRELLIS_WEIGHTING", moved)
     monkeypatch.setattr(
-        export.encode_linear_planes, "__kwdefaults__",
-        {**export.encode_linear_planes.__kwdefaults__, "trellis_weighting": moved},
+        linear_encoding.encode_linear_planes, "__kwdefaults__",
+        {**linear_encoding.encode_linear_planes.__kwdefaults__, "trellis_weighting": moved},
     )
     with ei._fixture_build():
         hand_assembled = ei._fixture_blob(
