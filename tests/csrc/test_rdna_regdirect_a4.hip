@@ -717,12 +717,12 @@ int main() {
     sums();
     for (int L : {10, 12, 14}) for (int planned : {1, 4}) {
         for (int m : {8, 33}) for (int e : {1, 4}) {
-            int live = e == 4 && planned > 1 ? 2 : 0;
-            exercise(L, e, 2, m == 8 ? 2 : 1, m, 0, false, false, 2.125f, 64, m == 8 ? 80 : 144,
-                     live, 0, m == 8 && L == 14 ? 1 : 0, false, 0, 0, 0, {e == 1 ? 1 : 2, planned});
+            for (int live = e == 1 ? planned : 1; live <= planned; live *= 2)
+                exercise(L, e, 2, m == 8 ? 2 : 1, m, 0, false, false, m == 8 ? 2.125f : INFINITY,
+                         64, m == 8 ? 80 : 144, e == 4 && planned > 1 ? live : 0,
+                         0, m == 8 && L == 14 ? 1 : 0, false, 0, 0, 0, {e == 1 ? 1 : 2, planned});
         }
-        for (int top : {1, 2, 4}) for (int live : {1, 2}) {
-            if (planned == 1 && live == 2) continue;
+        for (int top : {1, 2, 4}) for (int live = 1; live <= planned; live *= 2) {
             exercise(L, 4, 1, 1, 5, 1, false, false, INFINITY, 64, top == 1 ? 78 : 80,
                      planned == 1 ? 0 : live, 0, 0, false, 0, 0, 0, {top, planned});
         }
