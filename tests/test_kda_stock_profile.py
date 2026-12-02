@@ -5,7 +5,10 @@ from types import SimpleNamespace as NS
 
 import pytest
 
-from test_kda_probe_driver import probe
+from kda_probe_driver_support import load_probe
+
+
+probe = pytest.fixture(load_probe)
 
 
 @pytest.fixture

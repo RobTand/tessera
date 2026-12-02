@@ -508,6 +508,13 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "projection_construction",
+    srcs = [
+        "projection_construction.py",
+    ],
+)
+
+ts_py_library(
     name = "provision_producer_env",
     srcs = [
         "provision_producer_env.py",
@@ -620,34 +627,23 @@ ts_py_library(
 )
 
 ts_py_library(
-    name = "tessera_construction_census_cycle",
+    name = "tessera_construction_census",
     srcs = [
         "tessera_construction_census.py",
-        "tessera_projection_smoke.py",
     ],
     deps = [
         "//src/tessera:__init__",
-        "//src/tessera:alphabet",
-        "//src/tessera:encode",
-        "//src/tessera:fused",
-        "//src/tessera:manifest",
         "//src/tessera:metadata",
-        "//src/tessera:routed_fused",
         "//src/tessera:serving/__init__",
-        "//src/tessera:serving/bf16_route",
         "//src/tessera:serving/config",
         "//src/tessera:serving/dense_ownership",
-        "//src/tessera:serving/fp8_route",
-        "//src/tessera:serving/native_ops",
         "//src/tessera:serving/projection_routes",
         "//src/tessera:serving/runtime_image",
         "//src/tessera:serving/scheme",
-        "//src/tessera:serving/sharding",
-        "//src/tessera:serving/telemetry",
         "//src/tessera:serving/weights_mapper",
-        "//src/tessera:unit_artifact",
-        "//tests:fused_bound",
         ":__init__",
+        ":projection_construction",
+        ":tessera_projection_smoke",
     ],
 )
 
@@ -676,6 +672,35 @@ ts_py_library(
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/panel_baseline",
         "//src/tessera:serving/timing_panel",
+    ],
+)
+
+ts_py_library(
+    name = "tessera_projection_smoke",
+    srcs = [
+        "tessera_projection_smoke.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:alphabet",
+        "//src/tessera:encode",
+        "//src/tessera:fused",
+        "//src/tessera:manifest",
+        "//src/tessera:routed_fused",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/bf16_route",
+        "//src/tessera:serving/config",
+        "//src/tessera:serving/fp8_route",
+        "//src/tessera:serving/native_ops",
+        "//src/tessera:serving/projection_routes",
+        "//src/tessera:serving/scheme",
+        "//src/tessera:serving/sharding",
+        "//src/tessera:serving/telemetry",
+        "//src/tessera:serving/weights_mapper",
+        "//src/tessera:unit_artifact",
+        "//tests:fused_bound",
+        ":__init__",
+        ":projection_construction",
     ],
 )
 
@@ -738,7 +763,7 @@ ts_py_library(
         "tessera_shape_time_worker.py",
     ],
     deps = [
-        "//experiments:bench_native_moe_operator_cycle",
+        "//experiments:bench_native_operator",
         "//experiments:box_power_window",
         "//experiments:routed_pair_oracle",
         "//src/tessera:__init__",

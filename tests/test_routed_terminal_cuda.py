@@ -16,8 +16,9 @@ from tessera import routed_fused as rf
 from tessera import routed_fused_e2m1 as fe
 from tessera.kernel_a4 import a4_quantize_activation
 
-import test_dense_fused_window as dense
-import test_routed_fused_e2m1 as fp4
+import dense_fused_window_support as dense
+import routed_fused_e2m1_support as fp4
+from window_gemm_grouped_support import _quant
 
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason='native terminal CUDA coverage')
@@ -83,7 +84,7 @@ def test_dense_terminal_ctas(monkeypatch, library, m, chunks, split, grid):
         role = rf.prepare_dense_role(bundle)
         assert role.library == library
         lib = rf._ext(library)
-        xq, scale = dense._quant(x) if family == 'e4m3' and m else (x, None)
+        xq, scale = _quant(x) if family == 'e4m3' and m else (x, None)
         if family == 'e4m3' and not m:
             xq = x.to(torch.float8_e4m3fn)
             scale = empty

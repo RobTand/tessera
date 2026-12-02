@@ -37,7 +37,7 @@ from tessera.export import (ActivationSource, _SEAL_PREFETCH_ENV, _prefetch_seal
 from tessera.manifest import ScalePlaneKind
 
 from hessian_reference_support import reference  # noqa: F401  (fixture)
-from test_hessian_resident_binding import bound_source, counted, encode_kwargs
+from hessian_resident_binding_support import bound_source, counted, encode_kwargs
 from reuse_authority_fixture import CANONICAL_CAPTURE
 
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")

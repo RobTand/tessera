@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import importlib
 import dataclasses
-import typing
 import sys
 import types
 from types import SimpleNamespace
@@ -27,8 +26,11 @@ from experiments.full_engine_ownership import _unit_from_owner_path   # noqa: E4
 from tessera.kernel_a4 import A4Unit, A4UnitStack                     # noqa: E402
 from tessera.serving.native_window import PreparedDenseNativeModule   # noqa: E402
 
-from tessera.routed_fused_e2m1 import DenseE2M1Role, FusedRoutedE2M1MoE
+from tessera.routed_fused_e2m1 import FusedRoutedE2M1MoE
 from tessera.serving.residency import resident_storage_bytes
+from resident_tensor_protocol_support import _e2m1_role
+
+
 BUNDLE_FIELDS = ("words", "table", "codes", "native", "scale", "runs", "init_perm", "perm")
 A4_FIELDS = ("select", "label", "point", "nibbles", "lut_bytes", "label_lut",
              "subset_nibbles", "code_nibbles")
@@ -78,18 +80,6 @@ def _a4_unit(seed):
     unit = A4Unit(rows=8, cols=32, rate=3, arity=2, memory=4, half=16, global_scale=1.0,
                   **tensors)
     return unit, tensors
-
-
-def _e2m1_role(seed):
-    hints = typing.get_type_hints(DenseE2M1Role)
-    tensors = {field.name: torch.full((4,), float(seed))
-               for field in dataclasses.fields(DenseE2M1Role)
-               if hints[field.name] is torch.Tensor}
-    # A retained slice charges its full backing storage, not its logical size.
-    backing = torch.full((16,), float(seed))
-    tensors["words"] = backing[:4]
-    role = DenseE2M1Role(rows=32, cols=256, tile_words=1024, slot_words=8, **tensors)
-    return role, tensors
 
 
 def _method(monkeypatch, family):
@@ -177,7 +167,7 @@ def test_native_dense_role_declares_actual_tensor_fields_without_copying():
 def test_routed_native_owner_includes_bundles_tables_and_static_scales():
     from tessera.serving import nvfp4_moe_route, residency
     from tessera import routed_fused_e2m1 as native
-    from test_serving_nvfp4_moe_route import _stack
+    from serving_nvfp4_moe_route_support import _stack
     from tessera.unit_artifact import parse_compact_wire
     from tessera.fused import parse_fused
     from tessera.native_window_moe import WindowUnitAxis

@@ -131,7 +131,7 @@ def test_driver_admits_only_new_numeric_mode(monkeypatch):
 
 def _cpu_native(monkeypatch, module=None):
     from tessera import routed_fused as rf
-    from test_routed_window_classes import allow_cpu, projection
+    from routed_window_classes_support import allow_cpu, projection
     allow_cpu(monkeypatch)
     if module is not None:
         monkeypatch.setattr(rf, '_ext', lambda library: module)

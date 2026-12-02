@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from experiments.step4_route_qualification import QualificationRefused, qualify_dispatch
-from test_step4_route_qualification import entry, trace
+from step4_route_qualification_support import entry, trace
 
 from experiments.step4_route_qualification import MOE_LAUNCHES
 from tessera.serving.scheme import MOE_BUILDERS

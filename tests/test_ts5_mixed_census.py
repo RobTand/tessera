@@ -7,7 +7,7 @@ from tessera.serving.contract import (
     construction_entry, output_partitions, vllm_module_name)
 from tessera.serving.dense_ownership import partition_members
 from tessera.serving.scheme import ROUTES, TESSERA_BF16, TESSERA_NVFP4, launch_pairs
-from test_ts5_census_check import IMAGE, TARGETS, _check, _fixture, _promote, _routed_fixture
+from ts5_census_check_support import TARGETS, _check, _fixture, _promote, _routed_fixture
 
 
 def _add_dense(case, target, members, *, family=TESSERA_BF16, grid="BF16", q256=1792):

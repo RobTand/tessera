@@ -678,6 +678,24 @@ def test_a_plan_with_no_receipt_emits_no_startup_sample_at_all(monkeypatch, work
     assert not (tmp_path / "worker-startup.json").exists()
 
 
+def test_routed_startup_records_the_locked_workspace(monkeypatch, worker_module, tmp_path):
+    manager = SimpleNamespace(_num_ubatches=1, _num_lanes=1, _current_workspaces=[None], locked=False)
+    manager.is_locked = lambda: manager.locked
+    monkeypatch.setitem(sys.modules, "vllm.v1.worker.workspace", SimpleNamespace(
+        lock_workspace=lambda: setattr(manager, "locked", True), current_workspace_manager=lambda: manager))
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(cuda=SimpleNamespace(
+        memory_allocated=lambda: 96, memory_reserved=lambda: 128)))
+    receipt = {"path": "/fixture/routed.json", "sha256": _OBSERVATION_DIGEST,
+               "schema": "tessera.native_moe_operator_receipt.v1", "resident_bytes": 48}
+    worker = _observation_worker(worker_module, monkeypatch, _observation_plan(tmp_path, receipt=receipt, rank=1))
+    worker._resource_write_startup_sample()
+    payload = json.loads((tmp_path / "worker-startup-rank1.json").read_text())
+    assert "skipped" not in payload, payload.get("skipped")
+    record, = payload["records"]
+    assert (record["rank"], record["workspace_locked"], record["workspace_resident_bytes"]) == (1, True, 0)
+    assert (record["receipt_resident_bytes"], record["memory_allocated_bytes"], record["memory_reserved_bytes"]) == (48, 96, 128)
+
+
 def test_a_startup_sample_without_a_rank_writes_a_named_refusal(monkeypatch, worker_module, tmp_path):
     receipt = {"path": "/fixture/receipt.json", "sha256": _OBSERVATION_DIGEST,
                "schema": "tessera.native_moe_operator_receipt.v1", "resident_bytes": 4096}

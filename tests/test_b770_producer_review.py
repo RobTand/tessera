@@ -19,7 +19,7 @@ def selected():
     pytest.importorskip("safetensors")
     import export_serving_support
     return export_serving_support
-import test_t8_partition_launcher as launcher
+import t8_partition_launcher_support as launcher
 from tessera import serving_parts as parts
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -151,7 +151,6 @@ def test_completion_without_manifest_returns_failure(tmp_path):
     source_ref.mkdir(parents=True)
     capture = tmp_path / 'capture.json'
     capture.write_text('{}')
-    launcher.HESSIAN = capture
     done = run_part(tmp_path, producer, source_ref, tmp_path / 'unused', RUNTIME_IMAGE_PY=image_cli(tmp_path))
     assert 'rc=0' in done.stdout, 'fixture must reach the actual exporter completion path'
     assert done.returncode != 0, 'exporter rc0 without its sealed manifest must not report completion'

@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import traceback
 
+from experiments.glm_expert_comparison import error
 from experiments.glm_native_construction import digest, install, plain, write
 
 
@@ -41,15 +42,6 @@ def encode(args, request, control):
             'q256': args.q256, 'role': args.role, 'wire_bytes': len(blob),
             'wire_sha256': digest(args.out / 'projection.wire'),
             'stock_sha256': digest(args.out / 'independent-stock.safetensors')}
-
-
-def error(got, expected):
-    import torch
-    g, e = got.float(), expected.float()
-    delta = g - e
-    return {'finite': bool(torch.isfinite(g).all() and torch.isfinite(e).all()),
-            'max_abs': float(delta.abs().max()),
-            'relative_l2': float(delta.norm() / e.norm().clamp_min(1e-20))}
 
 
 def consume(args, request, control):

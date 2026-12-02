@@ -1,6 +1,6 @@
 """Changed-source dual-B numeric protocol controls; no CUDA qualification."""
 import pytest
-from test_piece_major_comparison_protocol import pp, protocol, options, environment
+from piece_major_comparison_protocol_support import pp, protocol, options, environment
 
 SCHEMA = "tessera.routed_mma8_dual_b_numeric.v1"
 

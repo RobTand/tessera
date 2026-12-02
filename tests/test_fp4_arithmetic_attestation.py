@@ -6,22 +6,14 @@ from pathlib import Path
 import pytest
 
 from tessera.fp4_arithmetic import (
-    ATOM_ERROR, INSTRUCTION, PROPERTIES, FP4QualificationError,
-    derive_attested_fp4_bound, require_probe_contract,
-    require_t4_device_qualification,
+    ATOM_ERROR, derive_attested_fp4_bound, FP4QualificationError, PROPERTIES,
+    require_probe_contract, require_t4_device_qualification,
 )
 
 
-def fixture_report():
-    return {"schema": "tessera.fp4_mma_attestation.v1", "instruction": INSTRUCTION,
-            "device": {"device": "CPU test fixture"}, "harness_status": "pass",
-            "properties": {name: {"status": "pass", "cases": 1} for name in PROPERTIES},
-            "contract": {"alignment_bits_min": 36, "atom_summands": 65,
-                         "scaled_product_error": "0", "atom_error": "(65*2^-35+2^-23)*S"},
-            "output_boundaries": {name: {"status": "pass", "cases": 1} for name in ("float32_multiply", "bfloat16_conversion")},
-            "physical_devices": ["fixture-device"],
-            "arithmetic_qualified": False,
-            "reviews": {"kernels_parent": False, "independent": False}}
+from fp4_arithmetic_attestation_support import (
+    fixture_report, packed_shapes_fixture_report, stock_fixture_report,
+)
 
 
 @pytest.mark.parametrize("property_name", PROPERTIES)
@@ -137,18 +129,6 @@ def test_uncharacterized_complete_comparisons_refuse_even_after_approval(compari
     with pytest.raises(FP4QualificationError, match="needs uncharacterized fused epilogue or cross-device terms"):
         require_t4_device_qualification(report, device="CPU test fixture", physical_device="fixture-device", comparison=comparison, k=64, shape=(16, 8, 64))
 
-
-
-def stock_fixture_report():
-    report = fixture_report()
-    report["stock_reference"] = {"properties": {name: {"status": "pass", "cases": 1} for name in ("activation_division", "ratio_formation", "library_fp32", "magnitude_fp64")},
-        "physical_devices": ["fixture-device"], "input_global_scale": 896, "allow_tf32": False,
-        "activation_division_steps": 1, "ratio_formation_steps": 1,
-        "library_fp32_precision": 24, "magnitude_fp64_precision": 53,
-        "reference_shapes": [[1, 64, 256], [16, 64, 256]],
-        "magnitude_fp64_model": "ptx_9_0_f64_fma",
-        "profiles": [{"operation": "magnitude_fp64", "shape": [m, 64, 256], "kernels": ["void cutlass::Kernel2<cutlass_80_tensorop_d884gemm_32x32_16x5_tn_align1>()"]} for m in (1, 16)]}
-    return report
 
 
 def test_complete_stock_bound_keeps_all_higher_order_terms():
@@ -304,18 +284,6 @@ def test_corrective_fp64_unknown_kernel_model_refuses():
     with pytest.raises(FP4QualificationError, match="unsupported double-precision kernel"):
         stock_magnitude_upper(1, k=256, shape=(1, 64, 256), report=report, device="CPU test fixture", physical_device="fixture-device")
 
-
-
-def packed_shapes_fixture_report(*shapes):
-    """The stock fixture plus profiles and reference shapes for ``shapes``."""
-    report = stock_fixture_report()
-    stock = report["stock_reference"]
-    for shape in shapes:
-        if list(shape) not in stock["reference_shapes"]:
-            stock["reference_shapes"].append(list(shape))
-        stock["profiles"].append({"operation": "magnitude_fp64", "shape": list(shape),
-            "kernels": ["void cutlass::Kernel2<cutlass_80_tensorop_d884gemm_32x32_16x5_tn_align1>()"]})
-    return report
 
 
 def test_fixed_allowance_never_qualifies_without_a_derived_bound():

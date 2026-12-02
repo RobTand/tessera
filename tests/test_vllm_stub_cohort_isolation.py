@@ -61,7 +61,7 @@ def test_benchmark_import_context_record():
     assert "The probe adds the script directory to the import path." in record
 
 
-@pytest.mark.parametrize("fixture_module", ["test_serving_dispatch", "test_serving_moe_dispatch"])
+@pytest.mark.parametrize("fixture_module", ["serving_dispatch_support", "serving_moe_dispatch_support"])
 @pytest.mark.parametrize("failure", ["config-import", "stub-install"])
 @pytest.mark.parametrize("runtime_present", [False, True])
 def test_dispatch_setup_failure_restores_runtime_bindings(fixture_module, failure, runtime_present):
@@ -77,6 +77,8 @@ import sys
 import pytest
 
 sys.path.insert(0, "tests")
+from vllm_stub_support import _is_isolated
+
 if sys.argv[3] == "True":
     import vllm.config
     import tessera.serving.config
@@ -91,7 +93,7 @@ module = importlib.import_module(sys.argv[1])
 import tessera.serving as package
 
 def bindings():
-    return {name: value for name, value in sys.modules.items() if module._is_isolated(name)}
+    return {name: value for name, value in sys.modules.items() if _is_isolated(name)}
 
 before = bindings()
 missing = object()

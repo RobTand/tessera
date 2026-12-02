@@ -21,56 +21,17 @@ import subprocess
 
 import pytest
 
-import test_graph_receipt_population as population
-from test_graph_receipt_population import inputs  # noqa: F401 (integration fixture)
-
-
-def _verifier_receipt():
-    """An independent protocol positive, not producer output or finish's result.
-
-    Only the runner owns the roster; don't copy the verifier's counter constant.
-    No paths, timestamps, random state or producer imports enter this receipt.
-    """
-    total = sum(len(specs) for specs, _ in population._cases().values())
-
-    def passes(name):
-        return [{"name": p, "members": total, "choices": total}
-                for p in (name, f"{name}-r2")]
-
-    serve = {
-        "image": population.IMAGE, "model_config_sha256": "d" * 64,
-        "tessera_src_sha256": "b" * 64,
-        "compilation_config": dict(population.CC), "speculative_tokens": 0,
-        "max_model_len": 8448, "max_num_seqs": 8,
-        "tensor_parallel_size": 1, "fabric": "none",
-    }
-    arm = {
-        "name": "g", "passes": passes("g"), "equal": True,
-        "replayed_everything": True,
-        "compilation_config": dict(population.CC), "speculative_tokens": 0,
-        "max_model_len": 8448, "max_num_seqs": 8, "tensor_parallel_size": 1,
-        "graph": {
-            "managers": {"ModelCudaGraphManager@fixture": {
-                "captured_sizes": [1], "replayed_sizes": {"1": 1}}},
-            "classes": {"captured": {}, "replays": {}},
-        },
-    }
-    return {
-        "schema": "tessera.graph_equals_eager.v2", "verdict": "equal",
-        "runtime": {"image": population.IMAGE, "fabric": "none"},
-        "model": {"config_sha256": serve["model_config_sha256"]},
-        "tessera": {"src_sha256": serve["tessera_src_sha256"]},
-        "equality_set": {"choices_per_pass": total},
-        "eager_pool": [{"name": name, "passes": passes(name)} for name in ("e1", "e2")],
-        "arms": [arm],
-        "attests": [{**serve, "execution_mode": "compiled", "arm": "g"}],
-    }
+import graph_receipt_population_support as population
+from test_graph_receipt_population import (
+    test_verify_rejects_forged_population_and_independence_claims as verify_forgery,
+)
+from graph_receipt_population_support import inputs  # noqa: F401 (integration fixture)
 
 
 # Reuse pytest's declared attack population rather than maintaining a second roster.
 _ATTACKS = next(
     mark.args[1]
-    for mark in population.test_verify_rejects_forged_population_and_independence_claims.pytestmark
+    for mark in verify_forgery.pytestmark
     if mark.name == "parametrize" and mark.args[0] == "attack"
 )
 
@@ -82,7 +43,7 @@ def test_verifier_attacks_need_no_producer(monkeypatch, tmp_path, attack):
 
     monkeypatch.setattr(population, "PRODUCER", tmp_path / "unavailable" / "receipt.py")
     monkeypatch.setattr(subprocess, "Popen", forbidden)
-    test = population.test_verify_rejects_forged_population_and_independence_claims
+    test = verify_forgery
     assert "inputs" not in inspect.signature(test).parameters, (
         "verifier unit still requests the producer's filesystem fixture"
     )
@@ -95,7 +56,7 @@ def test_extra_pass_reaches_verifier_when_producer_unavailable(request, monkeypa
     # Same deterministic producer-did-not-deliver condition as check-1. On the
     # base this fails in _valid's return-code assertion, before verifier policy.
     monkeypatch.setattr(population, "PRODUCER", tmp_path / "unavailable" / "receipt.py")
-    test = population.test_verify_rejects_forged_population_and_independence_claims
+    test = verify_forgery
     kwargs = {"attack": "extra-pass"}
     if "inputs" in inspect.signature(test).parameters:
         kwargs["inputs"] = request.getfixturevalue("inputs")

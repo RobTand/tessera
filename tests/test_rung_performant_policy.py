@@ -2,27 +2,14 @@
 import copy
 import unittest
 
-from test_rung_allowability import fixture_v2
+from rung_allowability_support import fixture_v2
 from tessera.rung_allowability import (
     PERFORMANT_POLICY, admit_rung, geometry_class_identity, measured_geometry_classes,
     performant_rungs, publication_scope, rung_quality, rung_speed, scope_cell_ids, validate_table,
 )
 
 
-def v3_fixture():
-    table = fixture_v2()
-    table['schema'] = 'fleet.rung_allowability.v3'
-    table['performant_policy'] = dict(PERFORMANT_POLICY)
-    table['scope']['shapes'] = [{'kernel_kind': 'dense', 'shape_id': 'o', 'rows': 512, 'columns': 256, 'mode': 2}]
-    for row in table['rungs']:
-        measurement = row['measurements'][0]
-        measurement['evidence'].update(rows=512, columns=256, mode=2, routing='none')
-        rates = [3] if row['rung'] == 768 else [3, 4]
-        measurement['geometry']['decode_width']['run_widths'] = rates
-        measurement['geometry']['alignment'].update(lane_bits=[8 * r for r in rates], half_bytes=[8 * r for r in rates],
-            lane_ends_on_word=[8 * r % 32 == 0 for r in rates], half_copy=['copy' for _r in rates])
-    table['geometry_classes'] = measured_geometry_classes(table)
-    return table
+from rung_performant_policy_support import v3_fixture
 
 
 def decide(table, rung=768, **kwargs):
@@ -697,7 +684,7 @@ class TimingPublication(unittest.TestCase):
         import subprocess
         import sys
         from pathlib import Path
-        from test_rung_allowability import CHILD_ENV
+        from rung_allowability_support import CHILD_ENV
         repo = Path(__file__).resolve().parents[1]
         # The native pair fixture already carries the physical two-scalar grammar.
         table = fixture_v2('tcq', 'native_tcq')
@@ -728,7 +715,7 @@ class SupplierRevision(unittest.TestCase):
         import json
         import subprocess
         import sys
-        from test_rung_allowability import CHILD_ENV, SRC
+        from rung_allowability_support import CHILD_ENV, SRC
         for version in ('fleet.rung_allowability.v2', 'fleet.rung_allowability.v3'):
             table = v3_fixture()
             table['schema'] = version
@@ -778,4 +765,3 @@ class SupplierRevision(unittest.TestCase):
         self.assertEqual(result['geometry_status'], 'wait')
         self.assertEqual(result['coverage'], [])
         self.assertEqual(result['unavailable_reason'], 'The retained inventory supplies no tensor-parallel shape.')
-
