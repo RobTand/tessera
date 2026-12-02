@@ -281,7 +281,7 @@ def nvfp4_multi_term_routed_moe_reference(
 
 def nvfp4_multi_term_routed_moe(
     x, topk_ids, topk_weights, w13, w2, num_terms, *,
-    is_padding=None, activation="silu", call_counter=None,
+    is_padding=None, activation="silu", call_counter=None, stage_counter=None,
 ):
     """Run zero-sync, CUDA-graph-capturable GPU-routed multi-term NVFP4 MoE on SM120a/SM121a.
 
@@ -300,7 +300,8 @@ def nvfp4_multi_term_routed_moe(
     while padded (`True`) rows are skipped and zeroed in the output.
     When `call_counter` (`int64[4]` on `x.device`) is given, the GPU reducer atomically updates
     `[active_calls, active_tokens, active_token_terms, all_padded_calls]` inside both eager and
-    CUDA-graph replays.
+    CUDA-graph replays. For T2, stage_counter collects executed logical routes in
+    [w13_hi, w13_lo, w2_hi, w2_lo] in the projection epilogues.
     """
     w13_norm, w2_norm, pad, counter = _validate_routed_moe(
         x, topk_ids, topk_weights, w13, w2, num_terms,
@@ -314,5 +315,5 @@ def nvfp4_multi_term_routed_moe(
         x, topk_ids, topk_weights,
         w13_norm[0], w13_norm[1].view(torch.uint8), w13_norm[2],
         w2_norm[0], w2_norm[1].view(torch.uint8), w2_norm[2],
-        num_terms, pad_arg, counter_arg,
+        num_terms, pad_arg, counter_arg, stage_counter,
     )

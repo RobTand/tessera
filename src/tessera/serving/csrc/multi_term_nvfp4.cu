@@ -691,7 +691,19 @@ __global__ void build_group_worklist(const IdxT *topk_ids, const bool *is_paddin
     }
 }
 
-template<int T, bool M1, bool Bulk, bool IsW13>
+// The two halves of the T2 MMA tile share a logical route. Count the
+// epilogue's live accumulator rows in one output tile, once per route.
+__device__ __forceinline__ void count_t2(unsigned long long *counter, bool hi, bool lo) {
+    const int lane = threadIdx.x % 32;
+    const unsigned high = __ballot_sync(FULL, hi && lane % 4 == 0);
+    const unsigned low = __ballot_sync(FULL, lo && lane % 4 == 0);
+    if (lane == 0) {
+        atomicAdd(counter, __popc(high));
+        atomicAdd(counter + 1, __popc(low));
+    }
+}
+
+template<int T, bool M1, bool Bulk, bool IsW13, bool Count = false>
 __global__ void routed_proj(
     const uint8_t *q, const uint8_t *sf, const float *a,
     const uint8_t *wq, const uint8_t *ws, const float *wg,
@@ -701,7 +713,7 @@ __global__ void routed_proj(
     const int32_t *num_groups_ptr,
     __nv_bfloat16 *out,
     int act_rows, int top_k, int n, int k, int experts,
-    int64_t wg_expert_stride, int64_t wg_row_stride) {
+    int64_t wg_expert_stride, int64_t wg_row_stride, unsigned long long *stage) {
     constexpr int routes = capacity(T);
     const int lane = threadIdx.x % 32, g = lane / 4, sub = lane % 4;
     const int col = (blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32) * 8;
@@ -788,6 +800,9 @@ __global__ void routed_proj(
             : "r"(av[0]), "r"(av[1]), "r"(av[2]), "r"(av[3]), "r"(bv[0]), "r"(bv[1]),
               "r"(sa), "h"(zero), "h"(zero), "r"(sb), "h"(zero), "h"(zero));
     }
+    if constexpr (Count) {
+        if (blockIdx.x == 0) count_t2(stage, act0 >= 0, act1 >= 0);
+    }
     const int64_t inv_row = sub == 0 ? act0 : sub == 1 ? act1 : -1;
     if constexpr (T <= 2) {
         float a_val = inv_row >= 0 ? a[inv_row] : 1.f;
@@ -852,7 +867,7 @@ __global__ void routed_proj(
 // MW=4, NW=2, NPW=4 (BN=64), GW=3 (G=12 chunks = 96 T=2 routes or 192 T=1 routes), BK=128.
 // Cache-asymmetric 2-stage SMEM staging (39,936 B -> 2 CTAs/SM): A via cp.async.ca (L2-cached
 // across N-tiles), B via ld.global.cs (L2 evict-first so weights never evict A or intermediates).
-template<int T, bool IsW13>
+template<int T, bool IsW13, bool Count = false>
 __global__ void __launch_bounds__(256, 2) routed_proj_grouped(
     const uint8_t *q, const uint8_t *sf, const float *a,
     const uint8_t *wq, const uint8_t *ws, const float *wg,
@@ -861,7 +876,7 @@ __global__ void __launch_bounds__(256, 2) routed_proj_grouped(
     const int32_t *num_groups_ptr,
     __nv_bfloat16 *out,
     int act_rows, int top_k, int n, int k,
-    int64_t wg_expert_stride, int64_t wg_row_stride) {
+    int64_t wg_expert_stride, int64_t wg_row_stride, unsigned long long *stage) {
     static_assert(T == 1 || T == 2, "routed_proj_grouped supports T=1 and T=2");
     constexpr int routes = capacity(T);
     constexpr int MW = 4, NW = 2, NPW = 4;
@@ -1054,6 +1069,9 @@ __global__ void __launch_bounds__(256, 2) routed_proj_grouped(
         const int chunk_cnt = min(routes, grp_cnt - gc * routes);
         const int64_t act0 = s_act[gc * 16 + g];
         const int64_t act1 = s_act[gc * 16 + g + 8];
+        if constexpr (Count) {
+            if (blockIdx.x == 0 && wn == 0) count_t2(stage, act0 >= 0, act1 >= 0);
+        }
         const int64_t inv_row = sub == 0 ? act0 : sub == 1 ? act1 : -1;
         float a_val = inv_row >= 0 ? a[inv_row] : 1.f;
         float inv_f = inv_row >= 0 ? __fdiv_rn(1.f, a_val) : 0.f;
@@ -1124,7 +1142,7 @@ __global__ void __launch_bounds__(256, 2) routed_proj_grouped(
 // HALF_BN=32 gate and up rows, applies bit-exact silu_mul_bf16_exact in registers, and writes
 // only [R, N] BF16 (halving intermediate traffic). When IsW13 == false, writes contiguous
 // expert-sorted route_out[pos] for coalesced vectorized reduce_topk_inv_vec8.
-template<int T, bool IsW13>
+template<int T, bool IsW13, bool Count = false>
 __global__ void __launch_bounds__(256, 2) routed_proj_grouped_bk256(
     const uint8_t *q, const uint8_t *sf, const float *a,
     const uint8_t *wq, const uint8_t *ws, const float *wg,
@@ -1133,7 +1151,7 @@ __global__ void __launch_bounds__(256, 2) routed_proj_grouped_bk256(
     const int32_t *num_groups_ptr,
     __nv_bfloat16 *out,
     int act_rows, int top_k, int n, int k,
-    int64_t wg_expert_stride, int64_t wg_row_stride) {
+    int64_t wg_expert_stride, int64_t wg_row_stride, unsigned long long *stage) {
     static_assert(T == 1 || T == 2, "routed_proj_grouped_bk256 supports T=1 and T=2");
     constexpr int routes = capacity(T);
     constexpr int MW = 4, NW = 2, NPW = 4;
@@ -1354,6 +1372,9 @@ __global__ void __launch_bounds__(256, 2) routed_proj_grouped_bk256(
         const int chunk_cnt = min(routes, grp_cnt - gc * routes);
         const int64_t act0 = int64_t(s_act[gc * 16 + g]);
         const int64_t act1 = int64_t(s_act[gc * 16 + g + 8]);
+        if constexpr (Count) {
+            if (blockIdx.x == 0 && wn == 0) count_t2(stage, act0 >= 0, act1 >= 0);
+        }
         const int64_t inv_row = sub == 0 ? act0 : sub == 1 ? act1 : -1;
         float a_val = inv_row >= 0 ? a[inv_row] : 1.f;
         float inv_f = inv_row >= 0 ? __fdiv_rn(1.f, a_val) : 0.f;
@@ -1558,18 +1579,19 @@ void launch_routed_proj(
     __nv_bfloat16 *out, int act_rows, int top_k, int n, int k, int experts,
     int64_t wg_expert_stride, int64_t wg_row_stride,
     int grid_z, int terms, bool fast_m1, bool bulk, bool use_grouped, bool use_grouped_bk256,
-    cudaStream_t stream) {
+    unsigned long long *stage, cudaStream_t stream) {
     if (use_grouped_bk256) {
         const int n_tiles = IsW13 ? (((n / 2) + 31) / 32) : ((n + 63) / 64);
         dim3 grid(n_tiles, 1, grid_z);
         if (terms == 1) {
             routed_proj_grouped_bk256<1, IsW13><<<grid, 256, 0, stream>>>(
                 q, sf, a, wq, ws, wg, ge_ptr, gs_ptr, gc_ptr, sr_ptr, ng_ptr,
-                out, act_rows, top_k, n, k, wg_expert_stride, wg_row_stride);
+                out, act_rows, top_k, n, k, wg_expert_stride, wg_row_stride, stage);
         } else {
-            routed_proj_grouped_bk256<2, IsW13><<<grid, 256, 0, stream>>>(
+            auto kernel = stage ? routed_proj_grouped_bk256<2, IsW13, true> : routed_proj_grouped_bk256<2, IsW13>;
+            kernel<<<grid, 256, 0, stream>>>(
                 q, sf, a, wq, ws, wg, ge_ptr, gs_ptr, gc_ptr, sr_ptr, ng_ptr,
-                out, act_rows, top_k, n, k, wg_expert_stride, wg_row_stride);
+                out, act_rows, top_k, n, k, wg_expert_stride, wg_row_stride, stage);
         }
         C10_CUDA_KERNEL_LAUNCH_CHECK();
         return;
@@ -1579,11 +1601,12 @@ void launch_routed_proj(
         if (terms == 1) {
             routed_proj_grouped<1, IsW13><<<grid, 256, 0, stream>>>(
                 q, sf, a, wq, ws, wg, ge_ptr, gs_ptr, gc_ptr, sr_ptr, ng_ptr,
-                out, act_rows, top_k, n, k, wg_expert_stride, wg_row_stride);
+                out, act_rows, top_k, n, k, wg_expert_stride, wg_row_stride, stage);
         } else {
-            routed_proj_grouped<2, IsW13><<<grid, 256, 0, stream>>>(
+            auto kernel = stage ? routed_proj_grouped<2, IsW13, true> : routed_proj_grouped<2, IsW13>;
+            kernel<<<grid, 256, 0, stream>>>(
                 q, sf, a, wq, ws, wg, ge_ptr, gs_ptr, gc_ptr, sr_ptr, ng_ptr,
-                out, act_rows, top_k, n, k, wg_expert_stride, wg_row_stride);
+                out, act_rows, top_k, n, k, wg_expert_stride, wg_row_stride, stage);
         }
         C10_CUDA_KERNEL_LAUNCH_CHECK();
         return;
@@ -1592,17 +1615,17 @@ void launch_routed_proj(
     auto run = [&](auto kernel) {
         kernel<<<grid, 32, 0, stream>>>(
             q, sf, a, wq, ws, wg, m1_ids, ge_ptr, gs_ptr, gc_ptr, sr_ptr, ng_ptr,
-            out, act_rows, top_k, n, k, experts, wg_expert_stride, wg_row_stride);
+            out, act_rows, top_k, n, k, experts, wg_expert_stride, wg_row_stride, stage);
     };
     if (fast_m1) {
         if (terms == 1) run(routed_proj<1, true, true, IsW13>);
-        else run(routed_proj<2, true, true, IsW13>);
+        else run(stage ? routed_proj<2, true, true, IsW13, true> : routed_proj<2, true, true, IsW13>);
     } else if (terms == 1) {
         if (bulk) run(routed_proj<1, false, true, IsW13>);
         else run(routed_proj<1, false, false, IsW13>);
     } else if (terms == 2) {
-        if (bulk) run(routed_proj<2, false, true, IsW13>);
-        else run(routed_proj<2, false, false, IsW13>);
+        if (bulk) run(stage ? routed_proj<2, false, true, IsW13, true> : routed_proj<2, false, true, IsW13>);
+        else run(stage ? routed_proj<2, false, false, IsW13, true> : routed_proj<2, false, false, IsW13>);
     } else if (terms == 3) {
         run(routed_proj<3, false, false, IsW13>);
     } else {
@@ -1614,7 +1637,8 @@ void launch_routed_proj(
 at::Tensor routed_moe(at::Tensor x, at::Tensor topk_ids, at::Tensor topk_weights,
                       at::Tensor w13_q, at::Tensor w13_sf, at::Tensor w13_wg,
                       at::Tensor w2_q, at::Tensor w2_sf, at::Tensor w2_wg,
-                      int64_t terms, at::Tensor is_padding, at::Tensor call_counter) {
+                      int64_t terms, at::Tensor is_padding, at::Tensor call_counter,
+                      std::optional<at::Tensor> stage_counter) {
     TORCH_CHECK(!x.is_neg() && x.is_cuda() && x.scalar_type() == at::kBFloat16 && x.is_contiguous() &&
                 x.dim() == 2 && x.numel() && x.size(1) % 64 == 0,
                 "x must be contiguous 2-D CUDA BF16 with K % 64 == 0");
@@ -1646,6 +1670,14 @@ at::Tensor routed_moe(at::Tensor x, at::Tensor topk_ids, at::Tensor topk_weights
                     call_counter.size(0) == 4,
                     "call_counter must be contiguous CUDA int64 of shape [4]");
         counter_ptr = call_counter.data_ptr<int64_t>();
+    }
+    unsigned long long *stage = nullptr;
+    if (stage_counter) {
+        const auto &c = *stage_counter;
+        TORCH_CHECK(terms == 2 && c.device() == x.device() && c.scalar_type() == at::kLong &&
+                    !c.is_neg() && c.is_contiguous() && c.sizes() == at::IntArrayRef({4}),
+                    "stage_counter requires T2 and contiguous CUDA int64[4] on the x device");
+        stage = reinterpret_cast<unsigned long long *>(c.data_ptr<int64_t>());
     }
     auto byte_plane = [&](const at::Tensor &p, const char *name) {
         TORCH_CHECK(!p.is_neg() && p.device() == x.device() && p.is_contiguous() && p.scalar_type() == at::kByte &&
@@ -1773,7 +1805,7 @@ at::Tensor routed_moe(at::Tensor x, at::Tensor topk_ids, at::Tensor topk_weights
         reinterpret_cast<__nv_bfloat16*>(w13_out.data_ptr()),
         int(m), int(top_k), int(2 * n), int(k), int(experts),
         w13_wg.stride(0), w13_wg.stride(1), grid_z, int(terms), fast_m1, b13,
-        use_grouped, use_grouped_bk256, stream);
+        use_grouped, use_grouped_bk256, stage, stream);
 
     // 4. Batched quantization of active intermediate rows -> [T, R, N/2]
     //    (SwiGLU is already fused inside w13 on the BK=256 path; fused here otherwise.)
@@ -1802,7 +1834,7 @@ at::Tensor routed_moe(at::Tensor x, at::Tensor topk_ids, at::Tensor topk_weights
         reinterpret_cast<__nv_bfloat16*>(route_out.data_ptr()),
         total_routes, int(top_k), int(k), int(n), int(experts),
         w2_wg.stride(0), w2_wg.stride(1), grid_z, int(terms), fast_m1, b2,
-        use_grouped, use_grouped_bk256, stream);
+        use_grouped, use_grouped_bk256, stage ? stage + 2 : nullptr, stream);
 
     // 6. Deterministic FP32 top-k weighted reduction + optional GPU attestation counter -> out [M, K] BF16
     auto out = at::empty({m, k}, x.options().dtype(at::kBFloat16));
@@ -1850,5 +1882,8 @@ at::Tensor routed_moe(at::Tensor x, at::Tensor topk_ids, at::Tensor topk_weights
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("quantize", &quantize);
     m.def("gemm", &gemm);
-    m.def("routed_moe", &routed_moe);
+    using pybind11::arg;
+    m.def("routed_moe", &routed_moe, arg("x"), arg("topk_ids"), arg("topk_weights"),
+          arg("w13_q"), arg("w13_sf"), arg("w13_wg"), arg("w2_q"), arg("w2_sf"), arg("w2_wg"),
+          arg("num_terms"), arg("is_padding"), arg("call_counter"), arg("stage_counter") = pybind11::none());
 }
