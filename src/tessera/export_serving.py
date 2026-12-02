@@ -701,6 +701,31 @@ def validate_nvfp4_routed_input_scales(
     return resolved
 
 
+def validate_nvfp4_dense_input_scales(
+    modules: dict,
+    plan: dict,
+    input_scales: dict,
+    input_scales_source,
+) -> "dict[str, float]":
+    """Validate and join every planned dense NVFP4 module's static A-side scale before encoding.
+
+    Verifies every member key exists in ``input_scales`` and joins them through
+    ``tessera.fused.shared_input_global_scale`` (min member scale, refusing
+    non-finite/non-positive values or a spread beyond one bf16 ULP), returning
+    ``{module: a_scale}`` for the write loop.
+    """
+    resolved: dict[str, float] = {}
+    for module, members in sorted(modules.items()):
+        if family_for(plan[members[0]][0]) != NVFP4:
+            continue
+        scale_keys = list(dict.fromkeys(f"{module_of(m)}.input_global_scale" for m in members))
+        missing = [k for k in scale_keys if k not in input_scales]
+        if missing:
+            raise SystemExit(f"no {missing} in {input_scales_source}; W4A4 cannot serve {module}")
+        resolved[module] = shared_input_global_scale(
+            [input_scales[k] for k in scale_keys], scale_keys)
+    return resolved
+
 
 class PricedInputsSnapshot:
     """Allocation input expectations from one digest-bound build snapshot.
@@ -3234,6 +3259,8 @@ def main():
                          "but no --input-scales was given")
     routed_input_scales = validate_nvfp4_routed_input_scales(
         stack_plan, input_scales, args.input_scales)
+    dense_input_scales = validate_nvfp4_dense_input_scales(
+        modules, plan, input_scales, args.input_scales)
 
     args.out.mkdir(parents=True, exist_ok=True)
     twin = args.stock_twin
@@ -3643,12 +3670,8 @@ def main():
                 # scheme, where it only reduces an already-unified checkpoint)
                 # picks the SMALLEST calibrated range and silently clips the
                 # rest (RobTand/prismaquant#196).
-                scale_keys = list(dict.fromkeys(f"{module_of(m)}.input_global_scale" for m in members))
-                missing = [k for k in scale_keys if k not in input_scales]
-                if missing:
-                    raise SystemExit(f"no {missing} in {args.input_scales}; W4A4 cannot serve {module}")
-                a_scale = shared_input_global_scale(
-                    [input_scales[k] for k in scale_keys], scale_keys)
+                # Validated and joined before encoding by ``validate_nvfp4_dense_input_scales``.
+                a_scale = dense_input_scales[module]
                 shard_payload[f"{module}.trellis_input_global_scale"] = torch.tensor([a_scale], dtype=torch.float32)
                 record.update({"input_global_scale": a_scale,
                                "resident_bytes_resident_mode": dense_resident_bytes_resident_mode(
