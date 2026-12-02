@@ -102,8 +102,8 @@ def merge_base(root, explicit=None):
 
 def measure_commit(root, commit):
     """The measurement of a commit's tree, read from git without a checkout."""
-    files = [path for path in _git(root, 'ls-tree', '-r', '--name-only', commit).splitlines()
-             if path and not path.startswith(evidence.SKIPPED) and Path(path).name != 'BUILD.bazel']
+    files = [path for path in _git(root, 'ls-tree', '-r', '--name-only', '-z', commit).split('\0')[:-1]
+             if not path.startswith(evidence.SKIPPED) and Path(path).name != 'BUILD.bazel']
     archive = subprocess.run(['git', 'archive', '--format=tar', commit], cwd=root, capture_output=True,
                              check=True).stdout
     with tempfile.TemporaryDirectory() as temporary:
@@ -152,7 +152,7 @@ def _measure_pair(root, base_commit):
 def check(root, base_commit, head=None, *, write_baseline=False):
     """The core's check of the change from `base_commit` to the working tree; its exit code."""
     head, base = _measure_pair(root, base_commit) if head is None else (head, measure_commit(root, base_commit))
-    changed = set(_git(root, 'diff', '--name-only', '--no-renames', base_commit).split())
+    changed = set(_git(root, 'diff', '--name-only', '--no-renames', '-z', base_commit).split('\0')[:-1])
     allowlist = root / ALLOWLIST
     stored = json.loads((root / BASELINE).read_text())
     compared = comparison_baseline(stored, base, head)
