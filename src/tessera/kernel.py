@@ -189,8 +189,24 @@ def build_code_lut(
 
 
 @triton.jit
+def _read_field(ptr, bit, size, live, WIDTH: tl.constexpr, ALIGNED: tl.constexpr = False):
+    """Read a packed MSB-first field. A zero-width field has no storage."""
+    word = tl.full(bit.shape, 0, tl.uint32)
+    if WIDTH:
+        shift = 0 if ALIGNED else (bit & 7).to(tl.int32)
+        count: tl.constexpr = (WIDTH + (0 if ALIGNED else 7) + 7) // 8
+        tl.static_assert(count <= 4)
+        for i in tl.static_range(count):
+            byte = (bit >> 3) + i
+            active = live & (byte < size) & (shift + WIDTH > 8 * i)
+            word = (word << 8) | tl.load(ptr + byte, mask=active, other=0).to(tl.uint32)
+        word = (word >> (8 * count - WIDTH - shift)) & ((1 << WIDTH) - 1)
+    return word.to(tl.int32)
+
+
+@triton.jit
 def _decode_tile(
-    body_ptr, lut_ptr, offs_n, offs_k, live, rows, col_stride_bits,
+    body_ptr, lut_ptr, offs_n, offs_k, live, body_size, col_stride_bits,
     memory: tl.constexpr, rate: tl.constexpr,
 ):
     """A [BLOCK_N, BLOCK_K] tile of E2M1 nibbles, decoded from the bitstream.
@@ -211,11 +227,7 @@ def _decode_tile(
     possible at all.
     """
     pos = offs_k[:, None].to(tl.int64) * col_stride_bits + offs_n[None, :].to(tl.int64) * rate
-    byte = pos // 8
-    within = (pos % 8).to(tl.int32)
-    lo = tl.load(body_ptr + byte, mask=live, other=0).to(tl.int32)
-    hi = tl.load(body_ptr + byte + 1, mask=live, other=0).to(tl.int32)
-    field = (((lo << 8) | hi) >> (16 - rate - within)) & ((1 << rate) - 1)
+    field = _read_field(body_ptr, pos, body_size, live, rate)
     select = field >> (rate - 1)
     point = field & ((1 << (rate - 1)) - 1)
 
@@ -224,7 +236,7 @@ def _decode_tile(
         back = offs_n[None, :] - j
         ok = live & (back >= 0)
         p = offs_k[:, None].to(tl.int64) * col_stride_bits + back.to(tl.int64) * rate
-        b = tl.load(body_ptr + p // 8, mask=ok, other=0).to(tl.int32)
+        b = tl.load(body_ptr + p // 8, mask=ok & (p // 8 < body_size), other=0).to(tl.int32)
         bit = (b >> (7 - (p % 8).to(tl.int32))) & 1
         state = state | (tl.where(ok, bit, 0) << (memory - j))
 
@@ -267,7 +279,7 @@ def _dequant_kernel(
     out_ptr,           # fp32 [rows, cols]
     global_scale,      # fp32, NVFP4's second scale level
     rows, cols,
-    col_stride_bits,   # bits between the start of column k and column k+1
+    body_size, col_stride_bits,   # bits between the start of column k and column k+1
     memory: tl.constexpr,
     rate: tl.constexpr,
     half: tl.constexpr,
@@ -287,7 +299,7 @@ def _dequant_kernel(
     live = (offs_k[:, None] < cols) & (offs_n[None, :] < rows)
 
     nibble = _decode_tile(
-        body_ptr, lut_ptr, offs_n, offs_k, live, rows, col_stride_bits, memory, rate
+        body_ptr, lut_ptr, offs_n, offs_k, live, body_size, col_stride_bits, memory, rate
     )
     value = tl.load(value_ptr + nibble, mask=live, other=0.0)
     scale = _apply_scale_kn(scale_ptr, offs_n, offs_k, live, cols, half)
@@ -301,7 +313,7 @@ def _dequant_kernel(
 @triton.jit
 def _gemv_kernel(
     x_ptr, body_ptr, lut_ptr, scale_ptr, value_ptr, out_ptr,
-    global_scale, rows, cols, col_stride_bits,
+    global_scale, rows, cols, body_size, col_stride_bits,
     memory: tl.constexpr, rate: tl.constexpr, half: tl.constexpr,
     BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr, SPLIT_K: tl.constexpr,
 ):
@@ -336,7 +348,7 @@ def _gemv_kernel(
         offs_k = k0 + tl.arange(0, BLOCK_K)
         live = (offs_k[:, None] < stop) & (offs_n[None, :] < rows)
         nibble = _decode_tile(
-            body_ptr, lut_ptr, offs_n, offs_k, live, rows, col_stride_bits, memory, rate
+            body_ptr, lut_ptr, offs_n, offs_k, live, body_size, col_stride_bits, memory, rate
         )
         value = tl.load(value_ptr + nibble, mask=live, other=0.0)
         weight = value * _apply_scale_kn(scale_ptr, offs_n, offs_k, live, cols, half)
@@ -411,7 +423,7 @@ def tessera_dequant(
     )
     _dequant_kernel[grid](
         body, lut, e4m3.reshape(-1), e2m1_value_table(body.device).float(), out,
-        float(global_scale), rows, cols, rate * rows,
+        float(global_scale), rows, cols, body.numel(), rate * rows,
         memory=memory, rate=rate, half=half, BLOCK_N=64, BLOCK_K=64,
     )
     return out
@@ -439,7 +451,7 @@ def tessera_gemv(
     _gemv_kernel[(triton.cdiv(rows, block_n), split_k)](
         _dense_activation(x, cols), body, lut, e4m3.reshape(-1),
         e2m1_value_table(x.device).float(), out,
-        float(global_scale), rows, cols, rate * rows,
+        float(global_scale), rows, cols, body.numel(), rate * rows,
         memory=memory, rate=rate, half=half,
         BLOCK_N=block_n, BLOCK_K=block_k, SPLIT_K=split_k,
     )
@@ -484,7 +496,7 @@ def nvfp4_gemv(
 @triton.jit
 def _sliced_gemv_kernel(
     x_ptr, select_ptr, point_ptr, lut_ptr, scale_ptr, value_ptr, out_ptr,
-    global_scale, rows, cols,
+    global_scale, rows, cols, select_size, point_size,
     memory: tl.constexpr, rate: tl.constexpr, half: tl.constexpr, pad: tl.constexpr,
     BLOCK_N: tl.constexpr, SPLIT_K: tl.constexpr,
 ):
@@ -510,23 +522,10 @@ def _sliced_gemv_kernel(
         )
         for i in tl.static_range(half):
             k = g * half + i
-            # ``memory + 1`` adjacent bits of the select plane: rows
-            # n-memory..n.  The window is that wide because the history is
-            # that deep -- seven bits at the shipping memory=6 -- so both the
-            # shift and the mask are derived from ``memory`` and not written
-            # for one code.  Its last bit sits at offset ``(p % 8) + memory``
-            # of a 16-bit big-endian read, hence position 15 - that.
             p = k.to(tl.int64) * (rows + pad) + offs_n.to(tl.int64) + (pad - memory)
-            lo = tl.load(select_ptr + p // 8, mask=live_n, other=0).to(tl.int32)
-            hi = tl.load(select_ptr + p // 8 + 1, mask=live_n, other=0).to(tl.int32)
-            window = (((lo << 8) | hi) >> (15 - memory - (p % 8).to(tl.int32))) & (
-                (1 << (memory + 1)) - 1
-            )
-
-            q = k.to(tl.int64) * rows * (rate - 1) + offs_n.to(tl.int64) * (rate - 1)
-            byte = tl.load(point_ptr + q // 8, mask=live_n, other=0).to(tl.int32)
-            pt = (byte >> (8 - (rate - 1) - (q % 8).to(tl.int32))) & ((1 << (rate - 1)) - 1)
-
+            window = _read_field(select_ptr, p, select_size, live_n, memory + 1)
+            q = (k.to(tl.int64) * rows + offs_n) * (rate - 1)
+            pt = _read_field(point_ptr, q, point_size, live_n, rate - 1)
             nib = tl.load(
                 lut_ptr + window * (1 << (rate - 1)) + pt, mask=live_n, other=0
             ).to(tl.int32)
@@ -562,7 +561,7 @@ def tessera_gemv_sliced(
     _sliced_gemv_kernel[(triton.cdiv(rows, block_n), split_k)](
         _dense_activation(x, cols), select_plane, point_plane, lut, e4m3_t.reshape(-1),
         e2m1_value_table(x.device).float(), out,
-        float(global_scale), rows, cols,
+        float(global_scale), rows, cols, select_plane.numel(), point_plane.numel(),
         memory=memory, rate=rate, half=half, pad=SELECT_PAD,
         BLOCK_N=block_n, SPLIT_K=split_k,
     )
@@ -662,7 +661,7 @@ def build_value_lut(
 @triton.jit
 def _wide_gemv_kernel(
     x_ptr, select_ptr, point_ptr, lut_ptr, scale_ptr, out_ptr,
-    global_scale, rows, cols,
+    global_scale, rows, cols, select_size, point_size,
     memory: tl.constexpr, rate: tl.constexpr, half: tl.constexpr, pad: tl.constexpr,
     LANES: tl.constexpr, VEC: tl.constexpr, SPLIT_K: tl.constexpr,
 ):
@@ -675,13 +674,14 @@ def _wide_gemv_kernel(
 
     Consecutive rows of a column share almost all of their history: rows n and
     n+1 differ by one select bit.  So ``VEC`` rows need ``VEC + memory`` select
-    bits -- fifteen for VEC=8 -- which is three bytes, and ``2*VEC`` point bits,
-    which is two.  Five loads now serve eight positions instead of sixteen.
+    bits. Each lane reads the bytes that hold these bits and its point fields.
 
-    Both planes land on constant shifts, which is why VEC is 8 and the pad is 8:
-    with ``rows % 8 == 0`` the point plane is byte-aligned outright, and the
-    select plane sits at a fixed offset of ``pad - memory`` bits into its byte.
+    The first of eight select bits starts on a byte boundary. The read includes
+    the preceding byte when the window needs history. The point word starts
+    on a byte boundary and holds all eight point fields.
     """
+    history: tl.constexpr = 8 * tl.cdiv(memory, 8)
+    bits: tl.constexpr = VEC * (rate - 1)
     pid_n = tl.program_id(0)
     pid_k = tl.program_id(1)
     base = pid_n * LANES * VEC + tl.arange(0, LANES) * VEC
@@ -701,28 +701,15 @@ def _wide_gemv_kernel(
         )
         for i in tl.static_range(half):
             k = g * half + i
-            # Select plane: VEC + memory bits at a constant sub-byte offset.
-            p = k.to(tl.int64) * (rows + pad) + base.to(tl.int64) + (pad - memory)
-            b0 = tl.load(select_ptr + p // 8, mask=live_base, other=0).to(tl.int32)
-            b1 = tl.load(select_ptr + p // 8 + 1, mask=live_base, other=0).to(tl.int32)
-            b2 = tl.load(select_ptr + p // 8 + 2, mask=live_base, other=0).to(tl.int32)
-            wide = (b0 << 16) | (b1 << 8) | b2
-            # `wide` is a 24-bit big-endian window from byte p//8.  Row base+v's
-            # `memory + 1` history bits end at bit offset (p%8) + v + memory, and
-            # p%8 is the constant `pad - memory`, so the shift is 23 - pad - v
-            # whatever the memory -- but the mask is the window's own width.
-            window = (wide[:, None] >> (23 - pad - vec[None, :])) & (
-                (1 << (memory + 1)) - 1
-            )
-
-            # Point plane: 2*VEC bits, byte-aligned.
-            q = k.to(tl.int64) * rows * (rate - 1) + base.to(tl.int64) * (rate - 1)
-            c0 = tl.load(point_ptr + q // 8, mask=live_base, other=0).to(tl.int32)
-            c1 = tl.load(point_ptr + q // 8 + 1, mask=live_base, other=0).to(tl.int32)
-            pair = (c0 << 8) | c1
-            pt = (pair[:, None] >> (16 - (rate - 1) * (vec[None, :] + 1))) & (
-                (1 << (rate - 1)) - 1
-            )
+            # The first select bit and each group of VEC points start on a byte.
+            p = k.to(tl.int64) * (rows + pad) + pad + base
+            wide = _read_field(select_ptr, p - history, select_size, live_base,
+                               VEC + history, ALIGNED=True)
+            window = (wide[:, None] >> (VEC - 1 - vec[None, :])) & ((1 << (memory + 1)) - 1)
+            q = (k.to(tl.int64) * rows + base) * (rate - 1)
+            points = _read_field(point_ptr, q, point_size, live_base, bits, ALIGNED=True)
+            pt = (points[:, None] >> ((VEC - 1 - vec[None, :]) * (rate - 1))) & (
+                (1 << (rate - 1)) - 1)
 
             value = tl.load(
                 lut_ptr + window * (1 << (rate - 1)) + pt, mask=live, other=0.0
@@ -757,20 +744,16 @@ def tessera_gemv_wide(
     bit-identical-within-session reproducibility claim.
     """
     if vec != 8:
-        raise GrammarError(
-            f"vec={vec}: the constant-shift arithmetic in _wide_gemv_kernel is "
-            "derived for VEC=8 against SELECT_PAD=8 and rows % 8 == 0. Another "
-            "width needs the shifts re-derived, not just this check relaxed."
-        )
-    # The other half of the same sentence, which used to live only in that
-    # message: the derivation needs ``rows % 8 == 0`` too.
+        raise GrammarError(f"vec={vec}: the wide reader takes eight rows per byte-aligned select group")
+    if vec * (rate - 1) > 32:
+        raise GrammarError(f"rate={rate}: eight points need {vec * (rate - 1)} bits in a 32-bit word")
     _require_byte_aligned_rows(rows)
     _require_history_fits_the_pad(memory)
     _require_column_groups(cols, half)
     out = torch.zeros(rows, dtype=torch.float32, device=x.device)
     _wide_gemv_kernel[(triton.cdiv(rows, lanes * vec), split_k)](
         _dense_activation(x, cols), select_plane, point_plane, value_lut, e4m3_t.reshape(-1), out,
-        float(global_scale), rows, cols,
+        float(global_scale), rows, cols, select_plane.numel(), point_plane.numel(),
         memory=memory, rate=rate, half=half, pad=SELECT_PAD,
         LANES=lanes, VEC=vec, SPLIT_K=split_k,
     )
@@ -1399,7 +1382,7 @@ def tessera_gemv_tuple(
 @triton.jit
 def _gemm_kernel(
     x_ptr, select_ptr, point_ptr, lut_ptr, scale_ptr, out_ptr,
-    global_scale, M, rows, cols,
+    global_scale, M, rows, cols, select_size, point_size,
     memory: tl.constexpr, rate: tl.constexpr, half: tl.constexpr, pad: tl.constexpr,
     BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
     BF16: tl.constexpr, GROUP_M: tl.constexpr, WIDE: tl.constexpr,
@@ -1444,7 +1427,6 @@ def _gemm_kernel(
     live_n = offs_n < rows
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
 
-    point_mask = (1 << (rate - 1)) - 1
     for k0 in range(0, cols, BLOCK_K):
         offs_k = k0 + tl.arange(0, BLOCK_K)
         live_k = offs_k < cols
@@ -1464,23 +1446,9 @@ def _gemm_kernel(
         kk = k.to(tl.int64) if WIDE else k
         nn = n.to(tl.int64) if WIDE else n
         b = kk * (rows + pad) + (pad - memory) + nn
-        byte = b >> 3
-        # ``memory + 1`` bits ending at offset ``(b & 7) + memory`` of a
-        # 16-bit big-endian read; both the shift and the mask follow from the
-        # history's depth rather than from the shipping memory=6.
-        shift = 15 - memory - (b & 7).to(tl.int32)
-        s0 = tl.load(select_ptr + byte, mask=live, other=0).to(tl.int32)
-        s1 = tl.load(select_ptr + byte + 1, mask=live, other=0).to(tl.int32)
-        window = (((s0 << 8) | s1) >> shift) & ((1 << (memory + 1)) - 1)
-
-        # Point plane: `rate - 1` bits, densely packed in row order.
+        window = _read_field(select_ptr, b, select_size, live, memory + 1)
         q = (kk * rows + nn) * (rate - 1)
-        qbyte = q >> 3
-        qshift = (16 - (rate - 1) - (q & 7)).to(tl.int32)
-        p0 = tl.load(point_ptr + qbyte, mask=live, other=0).to(tl.int32)
-        p1 = tl.load(point_ptr + qbyte + 1, mask=live, other=0).to(tl.int32)
-        pt = (((p0 << 8) | p1) >> qshift) & point_mask
-
+        pt = _read_field(point_ptr, q, point_size, live, rate - 1)
         value = tl.load(lut_ptr + window * (1 << (rate - 1)) + pt, mask=live, other=0.0)
 
         scale_byte = tl.load(
@@ -1583,7 +1551,7 @@ def tessera_gemm(
     grid = (triton.cdiv(M, block_m) * triton.cdiv(rows, block_n),)
     _gemm_kernel[grid](
         x, select_plane, point_plane, value_lut, e4m3_t.reshape(-1), out,
-        float(global_scale), M, rows, cols,
+        float(global_scale), M, rows, cols, select_plane.numel(), point_plane.numel(),
         memory=memory, rate=rate, half=half, pad=SELECT_PAD,
         BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=block_k,
         BF16=bf16, GROUP_M=group_m, WIDE=wide,
