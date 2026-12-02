@@ -49,8 +49,9 @@ inline LaunchShape launch_shape(int rows, int routes, int experts, int projectio
                              lds_bytes, gfx11, routed_bm != 0, plan_tiles, paired);
     }
     int64_t cap = items > workgroups ? items : workgroups;
+    while (tiles > INT32_MAX / splits && cap > INT32_MAX / splits) splits /= 2;
     return {mt, splits, workgroups, processors, tiles, unsigned(items),
-            unsigned(tiles < 2LL * workgroups ? tiles : cap)};
+            unsigned(tiles <= INT32_MAX / splits ? tiles : cap)};
 }
 
 // A 16-row tile with 1..8 remaining routes packs the residual FP8 term into WMMA rows 8..15.
