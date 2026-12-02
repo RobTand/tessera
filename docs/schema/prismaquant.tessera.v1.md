@@ -503,9 +503,11 @@ scale plane)` an export can write, derived from `recipe_table` over
 `SERIALISABLE_GRIDS` rather than restated, and
 `tests/test_encoder_identity.py` fails when a shipping structure has no
 fixture — so adding a grid, body or plane must add a fixture. Rate is covered
-at one declared rung per structure (`window_bits` varies with the rung and is
-already bound in `encoder_profile_id`); the activation-aware arms use a
-synthetic Hessian, so the CHANNEL refit's `B <= 0` branch — a property of a
+at one declared rung per structure, plus the served E2M1x2 WINDOW L14 witness
+at q896, because `encoder_profile_id` binds `window_bits` but does not catch
+table changes confined to a fixed width (BF16 L15 and L16 remain uncovered at
+their larger widths to avoid paying for a 65536-entry fixture); the
+activation-aware arms use a synthetic Hessian, so the CHANNEL refit's `B <= 0` branch — a property of a
 real capture's off-diagonal structure — stays the byte-baseline harness's to
 catch. The digest also binds the fixture set itself, so an ordinary extension
 re-bases the identity, exactly as digesting the payload grid once re-based
