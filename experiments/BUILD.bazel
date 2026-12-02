@@ -2361,6 +2361,22 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "regdirect_stage1/bench_two_term_act",
+    srcs = [
+        "regdirect_stage1/bench_two_term_act.py",
+    ],
+    deps = [
+        "//src/tessera:__init___cycle",
+        "//src/tessera:bf16_route_cycle",
+        "//src/tessera:regdirect_routed",
+        "//src/tessera:serving/__init__",
+        ":regdirect_stage1/bench_stage1",
+        ":regdirect_stage1/fragment_synth",
+        ":routed_census",
+    ],
+)
+
+ts_py_library(
     name = "regdirect_stage1/fragment_synth",
     srcs = [
         "regdirect_stage1/fragment_synth.py",

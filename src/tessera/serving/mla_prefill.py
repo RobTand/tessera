@@ -11,12 +11,14 @@ Two entry points, one build recipe:
 """
 from __future__ import annotations
 import ctypes
+import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
+import threading
 import torch
 from torch.utils.cpp_extension import load
 from tessera.serving import ext
@@ -122,51 +124,58 @@ class MlaPrefillBuild:
             'torch_version': torch.__version__,
             'mutation': mutation, 'p0_buffers': p0_buffers, 'p0_wrong_pass': p0_wrong_pass,
         }
-        if self.manifest_path.exists():
-            self.manifest = self._read_retained()
-            self.path = str(self.library_path)
-            return
-        if require_retained:
-            raise RuntimeError(f'missing retained MLA build: {self.manifest_path}')
-        Path(self.build_directory).mkdir(parents=True, exist_ok=True)
-        self.path = load(name=self.name, sources=[str(self.source)], build_directory=self.build_directory,
-                         extra_include_paths=includes,
-                         extra_cuda_cflags=self.flags, extra_cflags=['-O3'], is_python_module=False, verbose=True)
-        if Path(self.path).resolve() != self.library_path.resolve():
+        self.path = str(self.library_path)
+        if not self.manifest_path.exists():
+            if require_retained:
+                raise RuntimeError(f'missing retained MLA build: {self.manifest_path}')
+            directory = self.library_path.parent
+            directory.mkdir(parents=True, exist_ok=True)
+            # All selectors write the same build.ninja and object file.
+            with (directory / 'mla.build.lock').open('a') as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                if not self.manifest_path.exists():
+                    self._build()
+        self.manifest = self._read_retained()
+
+    def _build(self):
+        built = load(name=self.name, sources=[str(self.source)], build_directory=self.build_directory,
+                     extra_include_paths=self.inputs['include_roots'], extra_cuda_cflags=self.flags,
+                     extra_cflags=['-O3'], is_python_module=False, verbose=True)
+        if Path(built).resolve() != self.library_path.resolve():
             raise RuntimeError('JIT returned a library outside the declared identity')
         ninja = Path(self.build_directory) / 'build.ninja'
+        ninja_bytes = ninja.read_bytes()
+        if self.name.encode('utf-8') not in ninja_bytes:
+            raise RuntimeError(f'build.ninja does not describe {self.name}; refusing stale recipe')
         # Torch writes one build.ninja per directory. Retain the recipe under
         # its existing build ID so another selector cannot invalidate this DSO.
         recipe = Path(self.build_directory) / f'{self.name}.ninja'
-        recipe.write_bytes(ninja.read_bytes())
-        self.manifest = {
+        recipe.write_bytes(ninja_bytes)
+        manifest = {
             'schema': 'tessera.mla_prefill.build.v1',
             **self.inputs,
-            'source': str(self.source), 'source_sha256': self.source_sha256,
-            'flags': list(self.flags),
+            'source': str(self.source),
             'fast_math_evidence': 'explicit build declaration, not a compiler predicate',
-            'nvcc': self.nvcc, 'nvcc_version': self.nvcc_version,
-            'nvcc_sha256': self.inputs['nvcc_sha256'],
+            'nvcc': self.nvcc,
             'ninja_sha256': _sha256(recipe),
             'build_id': self.build_id, 'name': self.name,
             'library': str(self.library_path),
             'library_bytes': self.library_path.stat().st_size,
-            'library_sha256': hashlib.sha256(self.library_path.read_bytes()).hexdigest(),
-            'stock_prefill_header_sha256': self.inputs['stock_prefill_header_sha256'],
+            'library_sha256': _sha256(self.library_path),
         }
-        self._retain_manifest()
+        temporary = self.manifest_path.with_suffix('.tmp')
+        try:
+            with temporary.open('w') as handle:
+                handle.write(json.dumps(manifest, indent=2, sort_keys=True) + '\n')
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.link(temporary, self.manifest_path)
+        finally:
+            temporary.unlink(missing_ok=True)
 
     @property
     def manifest_path(self) -> Path:
         return Path(self.build_directory) / f'{self.name}.manifest.json'
-
-    def _retain_manifest(self):
-        """Publish after the DSO is complete; never overwrite retained evidence."""
-        path = self.manifest_path
-        with path.open('x') as handle:
-            handle.write(json.dumps(self.manifest, indent=2, sort_keys=True) + '\n')
-            handle.flush()
-            os.fsync(handle.fileno())
 
     def _read_retained(self):
         """Refuse drift BEFORE loading or rebuilding an existing executable."""
@@ -198,6 +207,9 @@ def _sha256(path: Path) -> str:
 
 
 class MlaPrefillLibrary:
+    # All ctypes handles for one retained DSO share its native configure table.
+    _launch_locks = {}
+
     def __init__(self, build_directory, *, mutation=False, p0_buffers=False,
                  p0_wrong_pass=False, require_retained=False, retained_manifest_sha256=None):
         # Runtime gate: the kernel is compiled for a specific device, so it is
@@ -229,8 +241,11 @@ class MlaPrefillLibrary:
 
     def call(self,variant,q,kv,indices,out,lse):
         # The qualification harness supplies contiguous, resident tensors.
-        rc=self.launch(variant,q.data_ptr(),kv.data_ptr(),indices.data_ptr(),out.data_ptr(),lse.data_ptr(),
-                       1.0/16.0,1.0,q.shape[0],indices.shape[1],64,
-                       kv.stride(0)*kv.element_size(),lse.stride(0),656,
-                       torch.cuda.current_stream(q.device).cuda_stream)
-        if rc:raise RuntimeError(f'kernel variant{variant} refused/failed rc{rc}')
+        lock = self._launch_locks.setdefault((q.device, variant), threading.Lock())
+        with torch.cuda.device(q.device), lock:
+            rc = self.launch(variant, q.data_ptr(), kv.data_ptr(), indices.data_ptr(), out.data_ptr(),
+                             lse.data_ptr(), 1.0/16.0, 1.0, q.shape[0], indices.shape[1], 64,
+                             kv.stride(0)*kv.element_size(), lse.stride(0), 656,
+                             torch.cuda.current_stream(q.device).cuda_stream)
+        if rc:
+            raise RuntimeError(f'kernel variant{variant} refused/failed rc{rc}')

@@ -30,6 +30,8 @@
 #ifndef __CUDACC_RTC__  // NVRTC (device-only compile checks) has neither header.
 #include <cuda_runtime.h>
 #include <stdint.h>
+#include <mutex>
+#include <set>
 #else
 typedef unsigned int uint32_t;
 typedef unsigned long long uint64_t;
@@ -478,9 +480,19 @@ __global__ void __launch_bounds__(THREADS) mhc_fused_post_pre_kernel(Params p) {
 extern "C" int tessera_mhc_fused_post_pre(const tessera_mhc::Params* params, int grid, cudaStream_t stream) {
   if (params->tm < 16 || params->tm > tessera_mhc::TM_MAX || params->tm % 16) return static_cast<int>(cudaErrorInvalidValue);
   constexpr int smem = sizeof(tessera_mhc::GemmSmem);
-  static const cudaError_t attr = cudaFuncSetAttribute(
-      tessera_mhc::mhc_fused_post_pre_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
-  if (attr != cudaSuccess) return static_cast<int>(attr);
+  int device;
+  cudaError_t rc = cudaGetDevice(&device);
+  if (rc != cudaSuccess) return static_cast<int>(rc);
+  {
+    static std::mutex mutex;
+    static std::set<int> configured;
+    std::lock_guard<std::mutex> guard(mutex);
+    if (!configured.count(device)) {
+      rc = cudaFuncSetAttribute(tessera_mhc::mhc_fused_post_pre_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+      if (rc != cudaSuccess) return static_cast<int>(rc);
+      configured.insert(device);
+    }
+  }
   tessera_mhc::mhc_fused_post_pre_kernel<<<grid, tessera_mhc::THREADS, smem, stream>>>(*params);
   return static_cast<int>(cudaGetLastError());
 }

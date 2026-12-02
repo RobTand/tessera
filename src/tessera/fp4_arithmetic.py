@@ -6,12 +6,15 @@ hardware proof. The independent reference uses exact represented operands.
 from __future__ import annotations
 
 import math
+import re
 from fractions import Fraction
 
 INSTRUCTION = "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3"
 PACKED_STOCK_BOUND_SCHEMA = "tessera.packed_stock_arithmetic_bound.v1"
 PROPERTIES = ("product_exactness", "scale_application_order", "accumulation_alignment_width", "rounding_mode", "subnormal_handling", "intermediate_domain")
 EPSILON = Fraction(1, 1 << 23)
+FP32_UNIT_ROUNDOFF = EPSILON / 2
+DIVISION_ERRORS = {n: (1 + FP32_UNIT_ROUNDOFF)**n - 1 for n in (1, 2)}
 # The cancellation probes retain exponent gaps through 35 and discard gap 36.
 # An atom has 64 products and one incoming accumulator. Each alignment loses
 # less than one 36-bit quantum. Final normalization returns a 24-bit float.
@@ -48,9 +51,17 @@ def require_probe_contract(report, *, device):
     return contract
 
 
+def _native_atoms(k, device=None):
+    if type(k) is not int or k < 64 or k % 64:
+        prefix = f"T4 refused on {device}: " if device is not None else ""
+        raise FP4QualificationError(prefix + "k must be a positive multiple of the native 64-column atom")
+    return k // 64
+
+
 def require_t4_device_qualification(report, *, device, physical_device, comparison, k, shape):
     """Qualify the explicit primitive or attested stock-reference comparison."""
     _require_actual_shape(shape, k, device)
+    _native_atoms(k, device=device)
     contract = require_probe_contract(report, device=device)
     if comparison == "float32_stock_reference":
         require_stock_reference_contract(report, device=device, physical_device=physical_device, k=k, shape=shape)
@@ -81,8 +92,7 @@ def derive_attested_fp4_bound(magnitude, *, k, report, device, output_scale=None
     value. No normalization division occurs in this operation.
     """
     require_probe_contract(report, device=device)
-    if type(k) is not int or k < 64 or k % 64:
-        raise ValueError("k must be a positive multiple of the native 64-column atom")
+    atoms = _native_atoms(k, device=device)
     if isinstance(magnitude, bool) or not isinstance(magnitude, (int, float, Fraction)):
         raise ValueError("magnitude must be a finite nonnegative exact operand bound")
     if isinstance(magnitude, float) and not math.isfinite(magnitude):
@@ -90,7 +100,6 @@ def derive_attested_fp4_bound(magnitude, *, k, report, device, output_scale=None
     m = Fraction(magnitude)
     if m < 0:
         raise ValueError("magnitude must be nonnegative")
-    atoms = k // 64
     factor = (1 + ATOM_ERROR) ** atoms
     if factor * m > FP32_MAX:
         raise ValueError("the native intermediate domain can overflow")
@@ -170,28 +179,31 @@ def fp64_magnitude_contract(stock, *, shape, device):
     profiles = [row for row in stock.get("profiles", []) if row.get("operation") == "magnitude_fp64" and row.get("shape") == list(shape)]
     if not profiles:
         raise FP4QualificationError(f"T4 refused on {device}: no double-precision profile covers the actual stock shape {shape}")
+    return _fp64_block_contract(shape[2], (kernel for row in profiles for kernel in row.get("kernels", [])), device)
+
+
+def _fp64_block_contract(k, kernels, device):
     matched = []
     arithmetic = False
-    for row in profiles:
-        for kernel in row.get("kernels", []):
-            lower = kernel.lower()
-            if "cutlass_80_tensorop_d884gemm" in lower:
-                arithmetic = True
-                matched.append({"kernel": kernel, "instruction": FP64_MMA_INSTRUCTION, "block_width": 4, "roundings_max": 4})
-            elif "dgemm_largek" in lower or ("internal::gemvx::kernel" in lower and "double" in lower):
-                arithmetic = True
-                matched.append({"kernel": kernel, "instruction": "fma.f64 or add.f64", "block_width": 1, "roundings_max": 1})
-            elif lower == "memset (device)" or "scal_kernel<double, double" in lower:
-                matched.append({"kernel": kernel, "instruction": "exact zero initialization or unit scaling", "roundings_max": 0})
-            else:
-                raise FP4QualificationError(f"T4 refused on {device}: unsupported double-precision kernel {kernel}")
+    for kernel in kernels:
+        lower = kernel.lower()
+        if "cutlass_80_tensorop_d884gemm" in lower:
+            arithmetic = True
+            matched.append({"kernel": kernel, "instruction": FP64_MMA_INSTRUCTION, "block_width": 4, "roundings_max": 4})
+        elif "dgemm_largek" in lower or ("internal::gemvx::kernel" in lower and "double" in lower):
+            arithmetic = True
+            matched.append({"kernel": kernel, "instruction": "fma.f64 or add.f64", "block_width": 1, "roundings_max": 1})
+        elif lower == "memset (device)" or "scal_kernel<double, double" in lower:
+            matched.append({"kernel": kernel, "instruction": "exact zero initialization or unit scaling", "roundings_max": 0})
+        else:
+            raise FP4QualificationError(f"T4 refused on {device}: unsupported double-precision kernel {kernel}")
     if not arithmetic:
         raise FP4QualificationError(f"T4 refused on {device}: the double profile has no supported arithmetic kernel")
     return {"model": FP64_CONTRACT_MODEL, "basis": "normative instruction contract, not the six positive patterns",
         "precision_bits": 53, "source": FP64_CONTRACT_URL, "scalar_source": FP64_FMA_CONTRACT_URL,
         "block_width": FP64_BLOCK_WIDTH, "roundings_per_block_max": FP64_BLOCK_ROUNDINGS,
         "block_inequality": "|MMA(C,A,B)-(C+sum_0^3 A_i*B_i)| <= gamma(4,2^-52)*(|C|+sum_0^3 |A_i*B_i|)",
-        "roundings_per_contraction_term_max": 1, "whole_dot_roundings_max": shape[2],
+        "roundings_per_contraction_term_max": 1, "whole_dot_roundings_max": k,
         "roundoff": "2^-52", "matched_kernels": matched}
 
 
@@ -216,7 +228,7 @@ def require_stock_reference_contract(report, *, device, physical_device, k, shap
     if list(shape) not in stock.get("reference_shapes", []):
         raise FP4QualificationError(f"T4 refused on {device}: the stock reference shape {shape} is uncharacterized")
     for name in ("activation_division_steps", "ratio_formation_steps"):
-        if type(stock.get(name)) is not int or stock[name] not in (1, 2):
+        if type(stock.get(name)) is not int or stock[name] not in DIVISION_ERRORS:
             raise FP4QualificationError(f"T4 refused on {device}: unsupported division model {name}")
     if stock.get("library_fp32_precision") != 24 or stock.get("magnitude_fp64_precision") != 53:
         raise FP4QualificationError(f"T4 refused on {device}: unsupported library precision")
@@ -275,8 +287,6 @@ def derive_packed_stock_bound(magnitude_upper, *, k, global_scale, report, devic
     if g <= 0 or g.numerator & (g.numerator - 1) or g.denominator & (g.denominator - 1):
         raise ValueError("the weight global must be a positive power of two")
     exponent = g.numerator.bit_length() - g.denominator.bit_length()
-    if not -73 <= exponent <= 116:
-        raise ValueError("the stock-reference lattice or weight formation is outside the normal finite domain")
     if isinstance(magnitude_upper, bool) or not isinstance(magnitude_upper, (int, float, Fraction)):
         raise ValueError("the operand magnitude must be a finite nonnegative upper bound")
     if isinstance(magnitude_upper, float) and not math.isfinite(magnitude_upper):
@@ -284,58 +294,102 @@ def derive_packed_stock_bound(magnitude_upper, *, k, global_scale, report, devic
     m = Fraction(magnitude_upper)
     if m < 0:
         raise ValueError("the operand magnitude must be nonnegative")
-    u = Fraction(1, 1 << 24)
-    division = (1 + u) ** stock["activation_division_steps"] - 1
-    ratio = (1 + u) ** stock["ratio_formation_steps"] - 1
-    native = (1 + ATOM_ERROR) ** (k // 64) - 1
+    contract = stock["magnitude_fp64_contract"]
+    absolute, terms = _stock_terms(m, k, exponent, DIVISION_ERRORS[stock["activation_division_steps"]],
+                                  DIVISION_ERRORS[stock["ratio_formation_steps"]], contract)
+    return {"atol": absolute, "rtol": 0.0}, {
+        "schema": PACKED_STOCK_BOUND_SCHEMA, "status": "attested_contract_pending_reviews",
+        "arithmetic_qualified": False, "native_arithmetic_qualified": False,
+        "bound": "[((1+rho_ratio)*(1+eta)^L*(1+u32)-1+rho_div)/(1-rho_div)+gamma(2K,epsilon32)]*M_upper",
+        "weight_formation_error": "0: exact normal power-of-two stock weight formation",
+        "subnormal_allowance": "0: the supported lattice keeps every nonzero intermediate normal",
+        "device": device, "physical_device": physical_device, "supported_comparison": "float32_stock_reference",
+        **terms}
+
+
+def _stock_terms(m, k, exponent, division, ratio, contract):
+    if type(exponent) is not int or not -73 <= exponent <= 116:
+        raise ValueError("weight_global_exponent is outside the normal finite domain")
+    u = FP32_UNIT_ROUNDOFF
     reference = _gamma_exact(2 * k, EPSILON)
+    atoms = _native_atoms(k)
+    native = (1 + ATOM_ERROR) ** atoms - 1
     ideal_magnitude = m / (1 - division)
     native_scaled = (1 + ratio) * (1 + native) * (1 + u) - 1
     coefficient = (native_scaled + division) / (1 - division) + reference
     if (1 + reference) * m > FP32_MAX:
         raise ValueError("the stock-reference intermediate domain can overflow")
-    if (1 + native) * ideal_magnitude * input_global_scale / g > FP32_MAX:
+    if (1 + native) * ideal_magnitude * 896 / Fraction(2) ** exponent > FP32_MAX:
         raise ValueError("the unnormalized native intermediate domain can overflow")
     if (1 + ratio) * (1 + native) * ideal_magnitude > FP32_MAX:
         raise ValueError("the native output multiplication can overflow")
+    roundings = _magnitude_rounding_steps(k, contract)
     bound = coefficient * m
-    return {"atol": _outward_float(bound), "rtol": 0.0}, {
-        "schema": PACKED_STOCK_BOUND_SCHEMA, "status": "attested_contract_pending_reviews",
-        "arithmetic_qualified": False, "native_arithmetic_qualified": False,
-        "bound": "[((1+rho_ratio)*(1+eta)^L*(1+u32)-1+rho_div)/(1-rho_div)+gamma(2K,epsilon32)]*M_upper",
+    return _outward_float(bound), {
         "exact_bound": str(bound), "exact_coefficient": str(coefficient),
-        "native_atoms": k // 64, "native_coefficient": str(native),
+        "native_atoms": atoms, "native_coefficient": str(native),
         "activation_division": str(division), "ratio_formation": str(ratio),
         "reference_gamma": str(reference), "reference_steps": 2 * k,
-        "magnitude_gamma": str(_gamma_exact(_magnitude_rounding_steps(k, stock["magnitude_fp64_contract"]), FP64_EPSILON)),
-        "magnitude_roundings_max": _magnitude_rounding_steps(k, stock["magnitude_fp64_contract"]),
-        "magnitude_block_contract": stock["magnitude_fp64_contract"],
-        "weight_formation_error": "0: exact normal power-of-two stock weight formation",
-        "output_multiplication_roundoff": str(u), "subnormal_allowance": "0: the supported lattice keeps every nonzero intermediate normal",
-        "weight_global_exponent": exponent, "device": device, "physical_device": physical_device,
-        "supported_comparison": "float32_stock_reference", "operand_magnitude_upper": _outward_float(m),
+        "magnitude_gamma": str(_gamma_exact(roundings, FP64_EPSILON)), "magnitude_roundings_max": roundings,
+        "magnitude_block_contract": contract, "output_multiplication_roundoff": str(u),
+        "weight_global_exponent": exponent, "operand_magnitude_upper": _outward_float(m),
     }
 
-def require_derived_stock_qualification(bound, *, device, physical_device):
-    """Refuse a qualification allowance outside a derived packed-stock bound.
 
-    The allowance must be a ``derive_packed_stock_bound`` receipt for this
-    device and physical device, with its exact derivation terms present. A
-    fixed tolerance carries none of these and never qualifies. Each gap
-    refuses by name.
-    """
+def _receipt_fraction(receipt, field):
+    value = receipt.get(field)
+    if type(value) is not str or not re.fullmatch(r"(0|[1-9][0-9]*)(/[1-9][0-9]*)?", value):
+        raise ValueError(f"{field} must be a nonnegative exact fraction")
+    return Fraction(value)
+
+
+def _same_term(actual, expected):
+    if type(actual) is not type(expected):
+        return False
+    if isinstance(expected, dict):
+        return actual.keys() == expected.keys() and all(_same_term(actual[k], v) for k, v in expected.items())
+    if isinstance(expected, list):
+        return len(actual) == len(expected) and all(_same_term(a, b) for a, b in zip(actual, expected))
+    return actual == expected
+
+
+def require_derived_stock_qualification(bound, *, device, physical_device):
+    """Recompute the numeric evidence of a diagnostic packed-stock receipt."""
     prefix = f"T4 refused on {device}: "
     if not isinstance(bound, dict) or bound.get("schema") != PACKED_STOCK_BOUND_SCHEMA:
         raise FP4QualificationError(prefix + "packed stock arithmetic bound is absent; "
                                     "a fixed tolerance never qualifies")
-    if bound.get("device") != device:
+    if not isinstance(device, str) or not device or bound.get("device") != device:
         raise FP4QualificationError(prefix + "bound device evidence differs from this device")
-    if bound.get("physical_device") != physical_device:
+    if not isinstance(physical_device, str) or not physical_device or bound.get("physical_device") != physical_device:
         raise FP4QualificationError(prefix + "bound physical-device evidence differs")
-    for field in ("operand_magnitude_upper", "exact_bound", "exact_coefficient",
-                  "native_atoms", "reference_steps", "magnitude_block_contract"):
-        if field not in bound:
-            raise FP4QualificationError(prefix + f"derived bound lacks {field}")
+    if (bound.get("status") != "attested_contract_pending_reviews"
+            or bound.get("arithmetic_qualified") is not False or bound.get("native_arithmetic_qualified") is not False
+            or bound.get("supported_comparison") != "float32_stock_reference"):
+        raise FP4QualificationError(prefix + "the packed stock receipt must be diagnostic and pending reviews")
+    atoms, exponent = bound.get("native_atoms"), bound.get("weight_global_exponent")
+    if type(atoms) is not int or atoms <= 0 or atoms % 2:
+        raise FP4QualificationError(prefix + "native_atoms must describe whole 128-column packed blocks")
+    k = 64 * atoms
+    if type(bound.get("reference_steps")) is not int or bound["reference_steps"] != 2 * k:
+        raise FP4QualificationError(prefix + "reference_steps must equal twice the contraction length")
+    try:
+        # M can be an exact rational. Only its outward-rounded float is recorded.
+        coefficient = _receipt_fraction(bound, "exact_coefficient")
+        magnitude = _receipt_fraction(bound, "exact_bound") / coefficient
+        block = bound["magnitude_block_contract"]
+        kernels = [row["kernel"] for row in block["matched_kernels"]]
+        contract = _fp64_block_contract(k, kernels, device)
+        errors = {str(error): error for error in DIVISION_ERRORS.values()}
+        absolute, terms = _stock_terms(magnitude, k, exponent, errors[bound["activation_division"]],
+                                      errors[bound["ratio_formation"]], contract)
+        if "atol" in bound or "rtol" in bound:
+            terms.update(atol=absolute, rtol=0.0)
+        for field, expected in terms.items():
+            if not _same_term(bound[field], expected):
+                raise ValueError(f"inconsistent {field}")
+    except (KeyError, TypeError, AttributeError, ValueError, ArithmeticError) as exc:
+        raise FP4QualificationError(prefix + f"invalid derived stock evidence: {exc}") from exc
     return bound
 
 

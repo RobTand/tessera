@@ -414,7 +414,7 @@ def test_resident_fragment_matrix_preserves_served_bytes():
         assert result[label + "/rdna_a4_resident_bytes"] == result[label + "/rdna_a4_priced_bytes"]
         assert result[label + "/rdna_a4_decode"] == result[label + "/reference"]
         assert result[label + "/rdna_a4_restored_body"] == result[label + "/body"]
-        for rate in (3, 4):
+        for rate in module.FRAGMENT_RATES:
             label = f"fragment-{group}-r{rate}"
             assert result[label + "/decode"] == result[label + "/reference"]
             assert result[label + "/body"] == result[label + "/restored_body"]
