@@ -87,3 +87,13 @@ def test_geometry():
     assert rd.geometry(routes=1, experts=1, rows=4096, ks=16, sms=68, blocks_per_sm=2) == (1, 4)
     with pytest.raises(ValueError, match="splits"):
         rd.geometry(routes=1, experts=1, rows=128, ks=2, sms=68, splits=3)
+
+
+def test_dense_down_full_wave_geometry():
+    from tessera import sm86_regdirect as rd
+
+    shape = dict(experts=1, rows=4096, ks=16, sms=68, blocks_per_sm=2, dense_down_blocks_per_sm=2)
+    assert rd.geometry(routes=256, **shape) == (8, 1)
+    assert rd.geometry(routes=64, **shape) == (4, 2)
+    assert rd.geometry(routes=256, splits=2, **shape) == (4, 2)
+    assert rd.geometry(routes=256, **dict(shape, dense_down_blocks_per_sm=1)) == (4, 1)
