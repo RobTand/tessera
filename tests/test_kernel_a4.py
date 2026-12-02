@@ -937,3 +937,304 @@ if __name__ == "__main__":
                       only=args.only,
                       report_path=args.report)
     raise SystemExit(0 if result["ok"] else 1)
+
+
+def _small_a4_unit():
+    # 24 pairs and eight column pairs both leave a partial 16-lane block.
+    rows, cols = 96, 16
+    pairs = rows // 4
+    def plane(size, byte=0):
+        return torch.full((size,), byte, dtype=torch.uint8)
+
+    return A4Unit(
+        rows=rows, cols=cols, arity=2, rate=4, memory=6, half=16, global_scale=1.0,
+        select=plane(cols * (pairs + 8) // 8), label=plane(cols * pairs // 4),
+        point=plane(cols * pairs * 6 // 8, 255), nibbles=plane(rows // 2),
+        lut_bytes=plane(16, 0x38), label_lut=torch.zeros(128, dtype=torch.int32),
+        code_nibbles=torch.arange(32, dtype=torch.uint8), subset_nibbles=plane(64))
+
+
+def test_partial_dump_reads_live_pairs_and_writes_each_element_once():
+    import subprocess
+    import sys
+
+    pytest.importorskip("triton")
+    command = ("import runpy, sys, pytest; from pathlib import Path; "
+               "sys.modules['tokenspeed_triton'] = None; sys.path.insert(0, str(Path(sys.argv[1]).parent)); "
+               "runpy.run_path(sys.argv[1])['_check_partial_dump'](pytest.MonkeyPatch())")
+    subprocess.run([sys.executable, "-c", command, __file__],
+                   env={**os.environ, "TRITON_INTERPRET": "1"}, check=True)
+
+
+def _check_partial_dump(monkeypatch):
+    from collections import Counter
+    from inspect import get_annotations
+    from tessera import kernel_a4 as a4
+    from triton.runtime.interpreter import InterpretedFunction, _interpreter
+
+    for fn in vars(a4).copy().values():
+        if isinstance(fn, InterpretedFunction) and hasattr(fn, "rewrite"):
+            # The interpreter needs the type behind the postponed _TL.constexpr alias.
+            monkeypatch.setattr(fn.rewrite(), "__annotations__", get_annotations(fn.fn, eval_str=True))
+    monkeypatch.setattr(a4, "require_native_fp4_mma", lambda *args: None)
+    monkeypatch.setattr(a4, "_require_unit_tensor", lambda *args: None)
+    unit = _small_a4_unit()
+    inputs = [t for _, t in unit.named_tensors()]
+    load, store = _interpreter.load, _interpreter.store
+    invalid = 0
+    writes = Counter()
+
+    def checked_load(address, mask, other, dtype):
+        nonlocal invalid
+        valid = np.zeros_like(mask, dtype=bool)
+        for t in inputs:
+            valid |= (address >= t.data_ptr()) & (address < t.data_ptr() + t.nbytes)
+        invalid += np.count_nonzero(mask & ~valid)
+        return load(address, mask & valid, other, dtype)
+
+    def counted_store(address, value, mask):
+        writes.update(address[mask].tolist())
+        return store(address, value, mask)
+
+    monkeypatch.setattr(_interpreter, "load", checked_load)
+    monkeypatch.setattr(_interpreter, "store", counted_store)
+    va, vb, scales = a4_decode_span2_tile(unit, block=16)
+    assert torch.all(va == 0x0707) and torch.all(vb == 0x0707)
+    assert torch.all(scales.view(torch.uint8) == 0x38)
+    assert (invalid, max(writes.values())) == (0, 1)
+
+
+def test_probe_caches_the_device_query_and_compiler_version(monkeypatch):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from tessera import kernel_a4 as a4
+
+    current = 1
+    attempts, queries = [], []
+
+    @contextmanager
+    def select_device(index):
+        nonlocal current
+        previous, current = current, index
+        try:
+            yield
+        finally:
+            current = previous
+
+    def capability(index):
+        queries.append(index)
+        return (12, index)
+
+    def refuse(*args, **kwargs):
+        attempts.append(current)
+        raise RuntimeError("probe allocation refused")
+
+    monkeypatch.setattr(a4, "_probe_cache", {})
+    monkeypatch.setattr(a4, "_TRITON_NAME", "test_backend")
+    monkeypatch.setattr(a4, "_TRITON", SimpleNamespace())
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: current)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", capability)
+    monkeypatch.setattr(torch.cuda, "device", select_device)
+    monkeypatch.setattr(torch, "full", refuse)
+    for version in ("a", "b"):
+        monkeypatch.setattr(a4, "_TRITON_VERSION", version, raising=False)
+        for _ in range(2):
+            with pytest.raises(GrammarError, match="probe allocation refused"):
+                require_native_fp4_mma("current device")
+    assert queries == attempts == [1, 1]
+    with pytest.raises(GrammarError, match="probe allocation refused"):
+        require_native_fp4_mma("explicit device", torch.device("cuda:0"))
+    assert current == 1 and queries == attempts == [1, 1, 0]
+
+
+def test_tokenspeed_can_load_without_a_version(monkeypatch):
+    from types import SimpleNamespace
+    from tessera import kernel_a4 as a4
+
+    backend, language = SimpleNamespace(), SimpleNamespace()
+    modules = {"tokenspeed_triton": backend, "tokenspeed_triton.language": language}
+    monkeypatch.setattr(a4.importlib, "import_module", modules.__getitem__)
+    assert a4._load_triton() == (backend, language, "tokenspeed_triton", None)
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+@pytest.mark.parametrize("foreign_plane", [False, True])
+def test_span2_launch_uses_the_activation_device(monkeypatch, grouped, foreign_plane):
+    from dataclasses import replace
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from tessera import kernel_a4 as a4
+
+    current = 0
+    observed = []
+    probed = []
+    def exchange(index):
+        nonlocal current
+        previous, current = current, index
+        return previous
+
+    class Launch:
+        def __getitem__(self, grid):
+            return lambda *args, **kwargs: observed.append(current)
+
+    monkeypatch.setattr(a4, "require_native_fp4_mma",
+                        lambda context, device=None: probed.append(device))
+    monkeypatch.setattr(torch.cuda, "_exchange_device", exchange)
+    monkeypatch.setattr(torch.cuda, "_maybe_exchange_device", exchange)
+    name = "_a4_span2_grouped_kernel" if grouped else "_a4_span2_gemm_kernel"
+    monkeypatch.setattr(a4, name, Launch(), raising=False)
+    with FakeTensorMode():
+        device = torch.device("cuda:1")
+        unit = _small_a4_unit()
+        reader = A4UnitStack.stack([unit]) if grouped else unit
+        reader = replace(reader, **{name: torch.empty(t.shape, dtype=t.dtype, device=device)
+                                    for name, t in reader.named_tensors()})
+        if foreign_plane:
+            reader = replace(reader, point=torch.empty_like(reader.point, device="cuda:0"))
+        a = torch.empty((1, 8), dtype=torch.uint8, device=device)
+        scale = torch.empty((1, 1), dtype=torch.uint8, device=device)
+        ratio = torch.ones(1, device=device)
+        def launch():
+            if grouped:
+                ids = torch.zeros(1, dtype=torch.int32, device=device)
+                return a4_span2_grouped_gemm(a, scale, reader, ratio,
+                    expert_offsets=torch.arange(2, dtype=torch.int32, device=device), token_ids=ids,
+                    block_n=32, block_k=16)
+            return a4_span2_gemm(a, scale, reader, ratio, block_n=32, block_k=16)
+
+        if foreign_plane:
+            with pytest.raises(GrammarError, match="point.*cuda:1"):
+                launch()
+            assert probed == [device] and not observed
+        else:
+            launch()
+            assert probed == [device] and observed == [1] and current == 0
+
+
+@pytest.mark.parametrize("entry", ["decode_states_at", "decode_span2_tile", "prepared_a4_wire"])
+def test_decode_and_wire_launches_use_the_operand_device(monkeypatch, entry):
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from tessera import kernel_a4 as a4
+    from tessera import kernel_a4_wire as wire
+
+    current = 0
+    observed = []
+    probed = []
+    def exchange(index):
+        nonlocal current
+        previous, current = current, index
+        return previous
+
+    class Launch:
+        def __getitem__(self, grid):
+            return lambda *args, **kwargs: observed.append(current)
+
+    monkeypatch.setattr(torch.cuda, "_exchange_device", exchange)
+    monkeypatch.setattr(torch.cuda, "_maybe_exchange_device", exchange)
+    monkeypatch.setattr(a4, "require_native_fp4_mma",
+                        lambda context, device=None: probed.append(device))
+    monkeypatch.setattr(wire, "require_native_fp4_mma",
+                        lambda context, device=None: probed.append(device))
+    with FakeTensorMode():
+        device = torch.device("cuda:1")
+        if entry in ("decode_states_at", "decode_span2_tile"):
+            unit = _small_a4_unit()
+            unit = replace(unit, **{name: torch.empty(t.shape, dtype=t.dtype, device=device)
+                                    for name, t in unit.named_tensors()})
+            if entry == "decode_states_at":
+                monkeypatch.setattr(a4, "_a4_state_dump_kernel", Launch(), raising=False)
+                ks = torch.zeros(4, dtype=torch.int32, device=device)
+                ps = torch.zeros(4, dtype=torch.int32, device=device)
+                a4.a4_decode_states_at(unit, ks, ps)
+                assert probed == [device] and observed == [1] and current == 0
+            else:
+                monkeypatch.setattr(a4, "_a4_decode_dump_kernel", Launch(), raising=False)
+                monkeypatch.setattr(a4, "_a4_dump_scales_kernel", Launch(), raising=False)
+                a4.a4_decode_span2_tile(unit)
+                assert probed == [device] and observed == [1, 1] and current == 0
+        else:
+            monkeypatch.setattr(
+                wire, "a4_quantize_activation",
+                lambda x, gs: (
+                    torch.empty((x.shape[0], x.shape[1] // 2), dtype=torch.uint8, device=x.device),
+                    torch.empty((x.shape[0], x.shape[1] // 16), dtype=torch.float8_e4m3fn, device=x.device),
+                ),
+            )
+            monkeypatch.setattr(wire, "_a4_wire_gemm_kernel", Launch(), raising=False)
+            if wire._TRITON is None:
+                monkeypatch.setattr(wire, "_TRITON", SimpleNamespace(cdiv=lambda a, b: max(1, -(-a // b))))
+            wunit = wire.A4WireUnit(
+                body=torch.empty(64, dtype=torch.uint8, device=device),
+                starts=torch.empty(128, dtype=torch.int32, device=device),
+                rates=torch.empty(128, dtype=torch.uint8, device=device),
+                code_starts=torch.empty(128, dtype=torch.int32, device=device),
+                codes=torch.empty(64, dtype=torch.uint8, device=device),
+                labels=torch.empty(64, dtype=torch.int32, device=device),
+                initial=torch.empty(128, dtype=torch.int32, device=device),
+                nibbles=torch.empty(256, dtype=torch.uint8, device=device),
+                lut_bytes=torch.empty(16, dtype=torch.uint8, device=device),
+                rows=64, cols=128, memory=4, window_bits=8, body_kind="window",
+                global_scale=1.0, layout={},
+            )
+            prepared = wire.PreparedA4Wire([wunit], torch.ones(1, dtype=torch.float32, device=device))
+            x = torch.empty((1, 128), dtype=torch.bfloat16, device=device)
+            prepared(x)
+            assert probed == [device] and observed == [1] and current == 0
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+def test_point_width_sets_the_a4_tile_limit(grouped):
+    from dataclasses import replace
+
+    unit = _small_a4_unit()
+    reader = A4UnitStack.stack([unit]) if grouped else unit
+    # Each column has 4096 three-bit points. The select and label planes fit.
+    cols = ((1 << 31) // (4096 * 3)) // 16 * 16
+    replace(reader, rows=8192, cols=cols)._check("geometry")
+    with pytest.raises(GrammarError, match="int32"):
+        replace(reader, rows=8192, cols=cols + 16)._check("geometry")
+
+
+def test_grouped_stack_check_refuses_unaligned_cols_and_short_label_lut():
+    from dataclasses import replace
+
+    stack = A4UnitStack.stack([_small_a4_unit()])
+    with pytest.raises(GrammarError, match="16 columns"):
+        replace(stack, cols=stack.cols + 8)._check("geometry")
+    with pytest.raises(GrammarError, match="label LUT"):
+        replace(stack, label_lut=stack.label_lut[:, :-1])._check("geometry")
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+def test_span2_memory_fits_the_select_pad(grouped):
+    from dataclasses import replace
+
+    for memory in (8, 9):
+        unit = replace(_small_a4_unit(), memory=memory, label_lut=torch.zeros(1 << (memory + 1)))
+        reader = A4UnitStack.stack([unit]) if grouped else unit
+        if memory == 8:
+            reader._check("geometry")
+        else:
+            with pytest.raises(GrammarError, match="memory.*8"):
+                reader._check("geometry")
+
+
+def test_grouped_route_extent_matches_dispatch(monkeypatch):
+    from tessera import kernel_a4 as a4
+
+    unit = _small_a4_unit()
+    stack = A4UnitStack.stack([unit])
+    monkeypatch.setattr(a4, "require_native_fp4_mma", lambda *args: None)
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda tensor: True))
+    # Stop at launch. A mismatched dispatch must fail before this point.
+    class Launch:
+        def __getitem__(self, grid):
+            pytest.fail("accepted two output rows for one dispatch entry")
+
+    monkeypatch.setattr(a4, "_a4_span2_grouped_kernel", Launch(), raising=False)
+    with pytest.raises(GrammarError, match="route axis"):
+        a4_span2_grouped_gemm(
+            torch.zeros((1, 8), dtype=torch.uint8), torch.ones((1, 1), dtype=torch.uint8),
+            stack, torch.ones(1), expert_offsets=torch.tensor([0, 1]),
+            token_ids=torch.tensor([0]), num_routes=2, block_n=32, block_k=16)
