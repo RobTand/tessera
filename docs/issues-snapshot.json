@@ -18097,6 +18097,10 @@
     "state": "CLOSED",
     "title": "Refuse release at read on a grid the RELEASE plane cannot name"
    },
+   "1907": {
+    "state": "CLOSED",
+    "title": "[P1] regdirect_routed.cu silently dispatches any non-4 rate as R3 without host validation"
+   },
    "191": {
     "state": "CLOSED",
     "title": "Fix three RELEASE-plane defects: refusal order, hardcoded width, re-slice coverage"

@@ -98,4 +98,4 @@ The dense M=8 crossover and the cost of pairing at RT=16 await an exclusive GB10
 After removal of split-K prefill, the CUDA source has SHA-256 `50a102c698d5f76c6c0a158d9af6197abc700a38fc76d3751b38f2d07bf12034`.
 The compiler still emitted 24 kernels. The K part count was a runtime parameter.
 Each kernel had zero stack bytes, spill stores, spill loads, `LDL` and `STL` instructions.
-[Per-kernel audit](/mnt/shared/flux-jobs/prismaquant-tessera-2192-b1b-QGammCSA/gpu/compiler.tsv) · [Raw ptxas](/mnt/shared/flux-jobs/prismaquant-tessera-2192-b1b-QGammCSA/gpu/ptxas.raw.log) · [Raw SASS](/mnt/shared/flux-jobs/prismaquant-tessera-2192-b1b-QGammCSA/gpu/sass.raw.log)
+[Per-kernel audit](/mnt/shared/flux-jobs/prismaquant-tessera-2192-b1b-QGammCSA/gpu-final/compiler.tsv) · [Raw ptxas](/mnt/shared/flux-jobs/prismaquant-tessera-2192-b1b-QGammCSA/gpu-final/ptxas.raw.log) · [Raw SASS](/mnt/shared/flux-jobs/prismaquant-tessera-2192-b1b-QGammCSA/gpu-final/sass.raw.log)
