@@ -25,6 +25,10 @@ def _tensor(x, shape, dtype, device, name):
         raise GrammarError(f"{name} needs contiguous {dtype} {shape} on {device}")
 
 
+def _resolve_neg(tensors):
+    return tuple(t.resolve_neg() for t in tensors)
+
+
 def _check_indices(w, tiles, projections, groups):
     indices = (w.expert_offsets, w.rate_offsets, w.kperm)
     versions = (tiles, projections, w.words.numel(), *(t._version for t in indices))
@@ -105,7 +109,7 @@ def dump(wire):
 
     e, p, g = _wire(wire)
     out = wire.words.new_empty((e, p, wire.rows, 16*g), dtype=torch.uint8)
-    _extension(wire.words).run(wire.planes(), (), (), out, wire.rows, wire.window_bits, 1, inf, 1., 0)
+    _extension(wire.words).run(_resolve_neg(wire.planes()), (), (), out, wire.rows, wire.window_bits, 1, inf, 1., 0)
     return out
 
 
@@ -126,7 +130,7 @@ def _forward(wire, a_codes, a_scales, projections, routing, input_global, limit,
     rows, device = a_codes.size(0), wire.words.device
     _tensor(a_codes, (rows, 8*g), torch.uint8, device, "activation codes")
     if a_scales.dtype == torch.float8_e4m3fn:
-        a_scales = a_scales.view(torch.uint8)
+        a_scales = a_scales.resolve_neg().view(torch.uint8)
     _tensor(a_scales, (rows, g), torch.uint8, device, "activation scales")
     top, routes, bm, args = 1, rows, 0, []
     if routing is not None:
@@ -156,9 +160,10 @@ def _forward(wire, a_codes, a_scales, projections, routing, input_global, limit,
         shape = (routes // top if sum_tokens else routes, wire.rows)
         if shared is not None:
             _tensor(shared, shape, torch.bfloat16, device, "shared")
+            shared = shared.resolve_neg()
         out = a_codes.new_empty(shape, dtype=torch.bfloat16)
-    _extension(a_codes).run(wire.planes(), (a_codes, a_scales), args, out, wire.rows, wire.window_bits,
-                            top, inf if limit is None else limit, gs, bm, scales,
+    _extension(a_codes).run(_resolve_neg(wire.planes()), _resolve_neg((a_codes, a_scales)), _resolve_neg(args),
+                            out, wire.rows, wire.window_bits, top, inf if limit is None else limit, gs, bm, scales,
                             1. if output_global is None else output_global, sum_tokens, shared)
     return out if scales is None else (out, scales)
 
@@ -211,7 +216,7 @@ def token_sum(routed, top_k, *, shared=None):
     if shared is not None:
         _tensor(shared, shape, torch.bfloat16, routed.device, "shared")
     out = routed.new_empty(shape)
-    _extension(routed).reduce(routed, () if shared is None else (shared,), out, top_k)
+    _extension(routed).reduce(routed.resolve_neg(), () if shared is None else (shared.resolve_neg(),), out, top_k)
     return out
 
 

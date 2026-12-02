@@ -207,6 +207,35 @@ def test_down_sum_refusals(rd, monkeypatch):
         op(down, x[:2], s[:2], routing)
 
 
+@pytest.mark.parametrize("op", ["token_sum", "routed_down_sum"])
+def test_sum_reads_negative_views(rd, monkeypatch, op):
+    torch = pytest.importorskip("torch")
+    shared = torch.full((1, 16), 3, dtype=torch.bfloat16)
+    routed = torch.arange(32, dtype=torch.bfloat16).reshape(2, 16)
+
+    def check_storage(tensor, expected):
+        raw = tensor.new_empty(0).set_(tensor.untyped_storage(), tensor.storage_offset(), tensor.shape, tensor.stride())
+        assert torch.equal(raw, expected), "native code reads unnegated tensor storage"
+
+    def run(*args):
+        check_storage(args[-1], shared.neg())
+
+    def reduce(tensor, add, *_):
+        check_storage(tensor, routed.neg())
+        check_storage(add[0], shared.neg())
+
+    monkeypatch.setattr(rd, "_extension", lambda _: SimpleNamespace(run=run, reduce=reduce))
+    negative = torch._neg_view(shared)
+    if op == "token_sum":
+        rd.token_sum(torch._neg_view(routed), 2, shared=negative)
+    else:
+        unit, _, _ = sample((4,), n=16, l=10)
+        routing = rd.route(torch.zeros(1, 2, dtype=torch.int32), torch.ones(1, 2), 1)
+        x = torch.zeros((2, 8), dtype=torch.uint8)
+        s = torch.ones((2, 1), dtype=torch.uint8)
+        rd.routed_down_sum(rd.repack_a4_unit(unit), x, s, routing, shared=negative)
+
+
 def live():
     torch = pytest.importorskip("torch")
     from tessera.rdna_quant import probed_platform_token
@@ -328,7 +357,13 @@ def test_gfx1201_gfx1151_entry_points(rd):
     total = flat.reshape(m, top, -1).float().sum(1).bfloat16()
     assert torch.equal(rd.token_sum(actual, top).cpu(), total)
     shared = torch.linspace(-2, 2, total.numel()).reshape_as(total).bfloat16()
-    assert torch.equal(rd.token_sum_shared(actual, shared.cuda(), top).cpu(), total + shared)
+    gpu_shared = shared.cuda()
+    assert torch.equal(rd.token_sum_shared(actual, gpu_shared, top).cpu(), total + shared)
+    for negative in (gpu_shared.neg(), torch._neg_view(gpu_shared)):
+        summed = rd.routed_down_sum(down, ac[token], sc[token], routes, input_global=2., shared=negative)
+        assert torch.equal(summed.cpu(), total - shared)
+        summed = rd.token_sum(torch._neg_view(actual), top, shared=negative)
+        assert torch.equal(summed.cpu(), -total - shared)
 
 
 def test_route_graph_replays_new_ids(rd):
