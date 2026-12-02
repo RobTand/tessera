@@ -684,6 +684,10 @@ MASK_SKIP_EVIDENCE_LIMIT = (
 )
 
 
+def _reject_json_constant(value):
+    raise ValueError(f"invalid JSON constant: {value}")
+
+
 def audit_mla_mask_skip_traces(paths, *, world_size) -> dict:
     """Check each rank for native eager dispatch and stock fallback presence."""
     problems = []
@@ -698,7 +702,8 @@ def audit_mla_mask_skip_traces(paths, *, world_size) -> dict:
     for path in paths:
         try:
             with open(path, encoding="utf-8") as handle:
-                payload = json.load(handle, object_pairs_hook=unique_json_pairs)
+                payload = json.load(handle, object_pairs_hook=unique_json_pairs,
+                                    parse_constant=_reject_json_constant)
         except (OSError, ValueError, RecursionError) as exc:
             problems.append(f"{path}: unreadable trace: {exc}")
             continue
@@ -799,13 +804,17 @@ def audit_mla_mask_skip_traces(paths, *, world_size) -> dict:
 
 def _aliased_trace(out, paths):
     resolved = os.path.realpath(out)
+    try:
+        output_stat = os.stat(out)
+    except (FileNotFoundError, NotADirectoryError):
+        output_stat = None
     for path in paths:
         if os.path.realpath(path) == resolved:
             return path
         try:
-            if os.path.samefile(out, path):
+            if output_stat is not None and os.path.samestat(output_stat, os.stat(path)):
                 return path
-        except (FileNotFoundError, NotADirectoryError):
+        except OSError:
             continue
     return None
 
@@ -1020,7 +1029,8 @@ def main(argv=None) -> int:
                   file=sys.stderr)
             return 2
         paths = [path for group in args.mask_skip_traces for path in group.split(",")]
-        out = os.path.abspath(args.audit_out)
+        parent, name = os.path.split(args.audit_out)
+        out = os.path.join(os.path.realpath(parent), name)
         try:
             alias = _aliased_trace(out, paths)
             if alias is not None:

@@ -120,17 +120,20 @@ def test_audit_names_bad_trace(attest, traces, keys, value, problem):
     assert any(str(path) in item and problem in item for item in record["problems"])
 
 
-@pytest.mark.parametrize("case", ["duplicate-key", "deep-nesting"])
-def test_audit_refuses_ambiguous_or_deep_json(attest, traces, tmp_path, case):
+@pytest.mark.parametrize("case", ["duplicate-key", "deep-nesting", "NaN", "Infinity", "-Infinity"])
+def test_audit_refuses_invalid_json(attest, traces, tmp_path, case):
     path = traces[1]
     if case == "duplicate-key":
         key = '"cuda_graph_replays_counted": false'
         path.write_text(path.read_text().replace(key, '"cuda_graph_replays_counted": true, ' + key))
         detail = "duplicate JSON object key: cuda_graph_replays_counted"
-    else:
+    elif case == "deep-nesting":
         depth = 10_000
         path.write_text("[" * depth + "null" + "]" * depth)
         detail = "recursion"
+    else:
+        path.write_text('{"pid": ' + case + ", " + path.read_text()[1:])
+        detail = f"invalid JSON constant: {case}"
     out = tmp_path / "audit.json"
     assert attest.main([
         "--mask-skip-traces", ",".join(map(str, traces)),
@@ -139,6 +142,36 @@ def test_audit_refuses_ambiguous_or_deep_json(attest, traces, tmp_path, case):
     record = json.loads(out.read_text())
     assert record["passed"] is False
     assert any(str(path) in item and detail in item for item in record["problems"])
+
+
+def test_cli_publishes_input_symlink_loop_refusal(attest, traces, tmp_path):
+    loop = tmp_path / "loop.json"
+    loop.symlink_to(loop)
+    out = tmp_path / "audit.json"
+    out.write_text('{"previous": true}')
+    assert attest.main([
+        "--mask-skip-traces", f"{traces[0]},{loop}",
+        "--expect-world-size", "2", "--audit-out", str(out),
+    ]) == 1
+    audit = json.loads(out.read_text())
+    assert audit["passed"] is False
+    assert any(problem.startswith(f"{loop}: unreadable trace") for problem in audit["problems"])
+
+
+def test_cli_resolves_output_parent_after_following_symlink(attest, traces, tmp_path):
+    work = tmp_path / "work"
+    other = tmp_path / "other"
+    target = other / "sub"
+    work.mkdir()
+    target.mkdir(parents=True)
+    link = work / "link"
+    link.symlink_to(target, target_is_directory=True)
+    assert attest.main([
+        "--mask-skip-traces", ",".join(map(str, traces)),
+        "--expect-world-size", "2", "--audit-out", str(link / ".." / "audit.json"),
+    ]) == 0
+    assert json.loads((other / "audit.json").read_text())["passed"] is True
+    assert not (work / "audit.json").exists()
 
 
 @pytest.mark.parametrize("alias", ["same-path", "symlink", "linked-parent", "hardlink"])
@@ -272,19 +305,31 @@ def _assert_emitter_roles(attest, source):
         assert ast.literal_eval(choice.body) == stock
         assert ast.literal_eval(choice.orelse) == native
     dispatches = calls("_run_mqa_kernel", "self", "_emit")
-    for call in dispatches:
-        assert not call.keywords and len(call.args) in (2, 3)
-        if len(call.args) == 3:
-            reason = call.args[2]
-            assert (isinstance(reason, ast.Name) and reason.id == "refusal"
-                    or isinstance(reason, ast.Constant)
-                    and isinstance(reason.value, str) and reason.value)
-    assert {ast.literal_eval(call.args[1]) for call in dispatches if len(call.args) == 3} == {
-        attest.STOCK_SYMBOL,
-    }
-    assert {ast.literal_eval(call.args[1]) for call in dispatches if len(call.args) == 2} == {
-        attest.NATIVE_SYMBOL,
-    }
+    body = methods["_run_mqa_kernel"].body
+    branches = [stmt for stmt in body if isinstance(stmt, ast.If)
+                and isinstance(stmt.body[-1], ast.Return)]
+    assert len(branches) == 2
+    refusal, resolver = branches
+    assert isinstance(refusal.test, ast.Name) and refusal.test.id == "refusal"
+    assert isinstance(resolver.test, ast.Compare)
+    assert any(isinstance(node, ast.Name) and node.id == "resolved"
+               for node in ast.walk(resolver.test))
+
+    def reason_in(statements, symbol, arity):
+        emissions = [stmt.value for stmt in statements if isinstance(stmt, ast.Expr)
+                     and stmt.value in dispatches]
+        assert len(emissions) == 1
+        call = emissions[0]
+        assert not call.keywords and len(call.args) == arity
+        assert ast.literal_eval(call.args[1]) == symbol
+        return call.args[2:]
+
+    assert len(dispatches) == 3
+    reason, = reason_in(refusal.body, attest.STOCK_SYMBOL, 3)
+    assert isinstance(reason, ast.Name) and reason.id == "refusal"
+    reason, = reason_in(resolver.body, attest.STOCK_SYMBOL, 3)
+    assert isinstance(reason, ast.Constant) and isinstance(reason.value, str) and reason.value
+    reason_in(body, attest.NATIVE_SYMBOL, 2)
 
 
 def test_source_pins_emitter_roles_and_trace_schema(attest):
@@ -323,3 +368,18 @@ def test_source_pin_refuses_missing_fallback_reason(attest, reason):
     assert source.count(reason + ")") == 1
     with pytest.raises(AssertionError):
         _assert_emitter_roles(attest, source.replace(reason + ")", '"stock", None)'))
+
+
+@pytest.mark.parametrize(("line", "replacement"), [
+    pytest.param('self._emit(q, "stock", refusal)', "pass", id="omit-refusal-emission"),
+    pytest.param('self._emit(q,"stock","stock resolver selected another numerical route")',
+                 "pass", id="omit-resolver-emission"),
+    pytest.param('self._emit(q,"stock","stock resolver selected another numerical route")',
+                 'self._emit(q,"stock",refusal)', id="false-resolver-reason"),
+])
+def test_source_pin_requires_each_stock_branch(attest, line, replacement):
+    source = EMITTER.read_text()
+    _assert_emitter_roles(attest, source)
+    assert source.count(line) == 1
+    with pytest.raises(AssertionError):
+        _assert_emitter_roles(attest, source.replace(line, replacement))
