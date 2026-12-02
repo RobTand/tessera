@@ -226,35 +226,50 @@ def test_swap_reads_logical_grid_values():
 
 
 @cuda
-@pytest.mark.parametrize(("op", "bad_field"), [
-    ("decode_fp8_tile", "code_table"), ("decode_value_tile", "plane_words"),
-    ("window_gemv", "plane_words"), ("window_linear", "code_table"),
-    ("window_value_linear", "plane_words"),
+@pytest.mark.parametrize(("op", "bad_field", "wide"), [
+    ("decode_fp8_tile", "code_table", False), ("decode_value_tile", "plane_words", False),
+    ("window_gemv", "plane_words", False), ("window_linear", "code_table", False),
+    ("window_value_linear", "plane_words", False),
+    pytest.param("window_linear", "code_table", True, id="wide-fp8"),
+    pytest.param("window_value_linear", "plane_words", True, id="wide-value"),
 ])
 @pytest.mark.parametrize("compiled", [False, True], ids=["eager", "fullgraph"])
-def test_window_dispatch_checks_packed_views(op, bad_field, compiled):
+def test_window_dispatch_checks_packed_views(op, bad_field, wide, compiled):
     from tessera import kernel_window as kw
 
-    unit = kw.prepare_window_values(torch.ones((8, 1), device="cuda", dtype=torch.uint8),
-                                    (1,), 1, torch.ones(2), torch.ones(8))
+    rows, cols, tokens = (32, 32, 16) if wide else (8, 1, 1)
+    unit = kw.prepare_window_values(torch.ones((rows, cols), device="cuda", dtype=torch.uint8),
+                                    (1,) * cols, 1, torch.ones(2), torch.ones(rows))
     args = {name: getattr(unit, name) for name in
             ("plane_words", "offsets", "rates", "initial", "rows", "cols", "window_bits", "max_rate")}
     if op in ("decode_fp8_tile", "window_linear"):
-        args["code_table"] = torch.ones(2, device="cuda", dtype=torch.uint8)
+        args["code_table"] = torch.full((2,), 0x38, device="cuda", dtype=torch.uint8)
     if op != "decode_fp8_tile":
         args["value_table"] = unit.value_table
     if op.startswith("window_"):
-        args.update(x=torch.ones(1, 1, device="cuda"), row_scale=unit.row_scale)
+        x = torch.zeros(tokens, cols, device="cuda")
+        x[:, 0] = 1
+        args.update(x=x, row_scale=unit.row_scale)
+    if wide:
+        args["gemv_max"] = 0
 
     public_op = getattr(torch.ops.tessera_window, op)
     if compiled:
         torch.compiler.reset()
         public_op = torch.compile(public_op, fullgraph=True, dynamic=False)
-    assert public_op(**args).flatten().tolist() == [1.] * 8
+    shape = (rows, cols) if op.startswith("decode_") else (tokens, rows)
+    expected = torch.full(shape, 0x38 if op == "decode_fp8_tile" else 1., device="cuda")
+    assert torch.equal(public_op(**args), expected)
     for field in ("value_table", "x", "row_scale"):
         if field in args:
             flagged = dict(args, **{field: args[field]._neg_view()})
-            assert public_op(**flagged).flatten().tolist() == [-1.] * 8, field
+            # The wide FP8 branch reads the code table. Only its narrow branch uses the value table.
+            want = expected if wide and op == "window_linear" and field == "value_table" else -expected
+            assert torch.equal(public_op(**flagged), want), field
+    for field in ("value_table", "x", "row_scale"):
+        if field in args:
+            args[field] = (-args[field])._neg_view()
+    assert torch.equal(public_op(**args), expected)
     args[bad_field] = args[bad_field]._neg_view()
     with pytest.raises(GrammarError, match=bad_field + ".*neg"):
         public_op(**args)
