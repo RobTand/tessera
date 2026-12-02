@@ -203,18 +203,19 @@ def test_residual_in_short_tail_of_same_expert(mode, splits):
     ids = torch.tensor([[0], [1], *([[0]] * 10)])
     routing = rd.routes(ids, 2, device="cuda")
     count, k = len(ids), decoded.size(-1)
-    hi = torch.ones(count, k, device="cuda", dtype=torch.float16)
+    gen = torch.Generator().manual_seed(456)
+    hi, lo = (torch.randint(-2, 3, (count, k), generator=gen).half().cuda() for _ in range(2))
     packed = with_zero_row(hi.to(torch.float8_e4m3fn).view(torch.uint8))
     scale = torch.ones(count, device="cuda")
     expected = hi.clone()
     if mode == 0:
-        expected[[1, 9, 10, 11]] *= 2  # Gate reads token order.
+        expected[[1, 9, 10, 11]] += lo[[1, 9, 10, 11]]  # Gate reads token order.
     else:
-        expected[8:] *= 2  # Down reads sorted order.
+        expected[8:] += lo[8:]  # Down reads sorted order.
     args = dict(routing=routing, splits=splits)
     reference = rd.forward(weight, with_zero_row(expected), a_mode="fp16", **args)
     result = rd.forward(weight, packed, a_mode="e4m3", a_scale=scale,
-                        x_lo=packed, a_scale_lo=scale, **args)
+                        x_lo=with_zero_row(lo.to(torch.float8_e4m3fn).view(torch.uint8)), a_scale_lo=scale, **args)
     assert torch.equal(result, reference)
 
 
