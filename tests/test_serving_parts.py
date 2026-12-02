@@ -4,6 +4,7 @@ import importlib.util
 import json
 import stat
 import sys
+from collections import UserString
 from importlib import import_module
 from pathlib import Path
 
@@ -11,6 +12,7 @@ import pytest
 
 from tessera import checkpoint_identity
 from tessera import serving_parts as parts
+from tessera.metadata import FP8_T2, NVFP4_T2
 
 
 from serving_parts_support import _fixture, _tensor_file, SHARD_A, SHARD_B
@@ -797,8 +799,6 @@ def test_native_routed_fused_table_and_unit_pricing_accept_l14():
 
 @pytest.mark.parametrize("tamper", [None, "method", "manifest", "plan", "group"])
 def test_part_activation_agrees_with_its_plan_and_method(tmp_path, tamper):
-    from tessera.metadata import FP8_T2
-
     source, paths, plan = _moe_plan_parts(tmp_path)
     stack = list(plan)[1]
     for path in paths:
@@ -833,3 +833,35 @@ def test_part_activation_agrees_with_its_plan_and_method(tmp_path, tamper):
         merged = json.loads((out / "config.json").read_text())["quantization_config"]
         assert merged["quant_method"] == "tessera_activation_v1"
         assert merged["config_groups"]["stack1"]["scheme"]["activation_contract"] == FP8_T2
+
+
+class _StrSub(str):
+    pass
+
+
+@pytest.mark.parametrize("price,args,layout,expected", [
+    (parts.dense_resident_bytes_resident_mode, ("TESSERA_FP8", 64, 32),
+     {"native_roles": [{"rows": 64, "cols": 32, "rates": [4] * 32,
+                        "window_bits": 14, "tile_rows": 512}]}, 25616),
+    (parts.dense_resident_bytes_resident_mode, ("TESSERA_NVFP4", 32, 256),
+     {"native_roles": [{"rows": 32, "cols": 256, "rates": [2] * 256, "arity": 2,
+                        "half": 16, "window_bits": 14, "tile_rows": 512}]}, 50556),
+    (parts.routed_window_unit_resident_bytes, ("TESSERA_FP8", 64, 32, [4] * 32),
+     {"window_bits": 14, "tile_rows": 512}, 8580),
+    (parts.routed_window_part_resident_bytes, (2,), {}, 24),
+    (parts.routed_fused_table_bytes, (14,), {"element_bytes": 1}, 16384),
+    (parts.routed_fused_unit_bytes, (14, 128), {"table_element_bytes": 1}, 16608),
+    (parts.routed_fused_unit_bytes, (14, 256), {"family": "TESSERA_NVFP4"}, 100),
+    (parts.dense_resident_bytes_resident_mode, ("TESSERA_NVFP4", 32, 256),
+     {"decoder": "torch_window", "activation_contract": NVFP4_T2}, 4608),
+    (parts.routed_fused_unit_bytes, (14, 256),
+     {"family": "TESSERA_NVFP4", "activation_contract": NVFP4_T2}, 96),
+], ids=["dense-fp8", "dense-a4", "routed-unit", "routed-part", "routed-table",
+        "fused-fp8", "fused-a4", "dense-a4-t2", "fused-a4-t2"])
+def test_resident_pricing_requires_a_supported_backend(price, args, layout, expected):
+    assert price(*args, **layout) == expected
+    for backend in ("rocm", "amd", "hip", "metal", "unknown", None, True, False,
+                    "", " cuda ", "CUDA", UserString("cuda"), _StrSub("cuda")):
+        with pytest.raises(ValueError, match=rf"backend {backend!r}.*cuda"):
+            price(*args, **layout, backend=backend)
+    assert price(*args, **layout, backend="cuda") == expected
