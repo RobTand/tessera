@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import importlib
 import math
+from functools import cache
 from dataclasses import dataclass, fields as dataclass_fields
 from typing import Mapping
 
@@ -67,22 +68,20 @@ _FP4_TRITON_PREFERENCE = ("tokenspeed_triton", "triton")
 
 
 def _load_triton():
-    """``(triton, tl, name)`` of the first importable build, or ``None``."""
+    """Return the first importable build, language, name and optional version."""
     for name in _FP4_TRITON_PREFERENCE:
         try:
             triton = importlib.import_module(name)
             tl = importlib.import_module(f"{name}.language")
         except Exception:  # noqa: BLE001 -- absence is the only signal
             continue
-        return triton, tl, name
-    return None
+        return triton, tl, name, getattr(triton, "__version__", None)
+    return None, None, None, None
 
 
-_LOADED = _load_triton()
-_TRITON, _TL, _TRITON_NAME = _LOADED if _LOADED is not None else (None, None, None)
+_TRITON, _TL, _TRITON_NAME, _TRITON_VERSION = _load_triton()
 
-#: ``{"error": str}`` after a refused probe, ``{"ok": True, ...}`` after a pass.
-_probe_cache: "dict" = {}
+_probe_cache: dict[tuple, tuple[str, ...] | str] = {}
 
 
 def native_fp4_backend() -> "str | None":
@@ -90,78 +89,62 @@ def native_fp4_backend() -> "str | None":
     return _TRITON_NAME
 
 
-def native_fp4_mma_ptx_tokens() -> "list[str]":
-    """The FP4-relevant instructions the probe kernel's PTX carries."""
-    require_native_fp4_mma("native_fp4_mma_ptx_tokens")
-    return list(_probe_cache["tokens"])
+def native_fp4_mma_ptx_tokens() -> list[str]:
+    """The FP4 instructions from the probe on the current CUDA device."""
+    return list(_native_fp4_tokens("native_fp4_mma_ptx_tokens", None))
 
 
-def _require_kernels_defined(context: str):
+def require_native_fp4_mma(context: str, device=None) -> None:
+    """Require native FP4 MMA on the target CUDA device. Default to the current device."""
+    _native_fp4_tokens(context, device)
+
+
+@cache
+def _probe_key(index, name, version):
+    return index, torch.cuda.get_device_capability(index), name, version
+
+
+def _native_fp4_tokens(context, device):
     if _TRITON is None:
-        raise GrammarError(
-            f"{context}: no Triton is importable; the A4 span-2 kernels need a "
-            f"build that lowers block-scaled FP4 MMA (tried "
-            f"{list(_FP4_TRITON_PREFERENCE)})")
+        raise GrammarError(f"{context}: no Triton is importable (tried {list(_FP4_TRITON_PREFERENCE)})")
+    target = torch.device("cuda" if device is None else device)
+    if target.type != "cuda":
+        raise GrammarError(f"{context}: FP4 MMA needs a CUDA device, got {target}")
+    try:
+        index = torch.cuda.current_device() if target.index is None else target.index
+        key = _probe_key(index, _TRITON_NAME, _TRITON_VERSION)
+    except Exception as exc:
+        raise GrammarError(f"{context}: cannot query {target}: {exc}") from exc
+    if key not in _probe_cache:
+        try:
+            with torch.cuda.device(index):
+                _probe_cache[key] = _probe_native_fp4(torch.device("cuda", index))
+        except Exception as exc:
+            _probe_cache[key] = f"{_TRITON_NAME} FP4 MMA probe failed on cuda:{index}: {exc}"
+    result = _probe_cache[key]
+    if isinstance(result, str):
+        raise GrammarError(f"{context}: {result}")
+    return result
 
 
-def require_native_fp4_mma(context: str) -> None:
-    """Refuse, by name, a launch whose backend would not execute FP4 MMA."""
-    _require_kernels_defined(context)
-    if _probe_cache.get("error") is not None:
-        raise GrammarError(f"{context}: {_probe_cache['error']}")
-    if _probe_cache.get("ok"):
-        return
-    # The capability probe is deliberately the simplest possible known
-    # answer: every E2M1 code is 1.0 (packed 0x22), every E4M3 scale is 1.0,
-    # so a correct m16n8k64 e2m1 x e2m1 block-scaled MMA returns exactly K on
-    # every output element.  No reference packing is involved, so a failure
-    # cannot be a harness-shaped bug reading as a hardware one.
-    try:
-        dev = torch.device("cuda")
-        bk = 64
-        a = torch.full((16, bk // 2), 0x22, dtype=torch.uint8, device=dev)
-        b = torch.full((bk // 2, 16), 0x22, dtype=torch.uint8, device=dev)
-        ones = torch.full((16, bk // 16), 0x38, dtype=torch.uint8,
-                          device=dev).view(torch.float8_e4m3fn)
-        out = torch.empty((16, 16), dtype=torch.float32, device=dev)
-        _fp4_mma_probe_kernel[(1, 1)](a, ones, b, ones, out, BM=16, BN=16, BK=bk)
-        torch.cuda.synchronize()
-    except Exception as exc:  # noqa: BLE001 -- the capability refusal
-        message = (
-            f"{_TRITON_NAME} cannot compile or run block-scaled FP4 MMA for this "
-            f"device ({type(exc).__name__}: {exc}); the A4 span-2 native kernels "
-            "refuse rather than emulating the multiply in bf16")
-        _probe_cache["error"] = message
-        raise GrammarError(f"{context}: {message}") from exc
-    if not bool(torch.allclose(out, torch.full_like(out, float(bk)),
-                               rtol=0.0, atol=1e-4)):
-        message = (
-            f"{_TRITON_NAME}'s block-scaled FP4 MMA failed its known-answer gate: "
-            f"ones x ones over K={bk} must return {bk} everywhere, got "
-            f"[{float(out.min())}, {float(out.max())}]")
-        _probe_cache["error"] = message
-        raise GrammarError(f"{context}: {message}")
-    try:
-        cached = _fp4_mma_probe_kernel.device_caches[torch.cuda.current_device()][0]
-        compiled = list(cached.values())[-1]
-        ptx = compiled.asm["ptx"]
-    except Exception as exc:  # noqa: BLE001 -- the PTX read is the gate's own step
-        message = (
-            f"{_TRITON_NAME} ran the FP4 MMA probe but its PTX could not be read "
-            f"({type(exc).__name__}: {exc}); the A4 lane holds hardware execution "
-            "to the emitted instruction")
-        _probe_cache["error"] = message
-        raise GrammarError(f"{context}: {message}") from exc
-    tokens = [token for token in ("mxf4nvf4", "mma.sync", "fma.rn.f32") if token in ptx]
+def _probe_native_fp4(dev):
+    # All operand codes and scales represent 1. The dot product must equal K.
+    bk = 64
+    a = torch.full((16, bk // 2), 0x22, dtype=torch.uint8, device=dev)
+    b = torch.full((bk // 2, 16), 0x22, dtype=torch.uint8, device=dev)
+    ones = torch.full((16, bk // 16), 0x38, dtype=torch.uint8,
+                      device=dev).view(torch.float8_e4m3fn)
+    out = torch.empty((16, 16), dtype=torch.float32, device=dev)
+    compiled = _fp4_mma_probe_kernel[(1, 1)](a, ones, b, ones, out, BM=16, BN=16, BK=bk)
+    torch.cuda.synchronize(dev)
+    if not torch.allclose(out, torch.full_like(out, float(bk)), rtol=0.0, atol=1e-4):
+        raise GrammarError(f"ones x ones over K={bk} must return {bk} everywhere, got "
+                           f"[{float(out.min())}, {float(out.max())}]")
+    ptx = compiled.asm["ptx"]
+    tokens = tuple(token for token in ("mxf4nvf4", "mma.sync", "fma.rn.f32") if token in ptx)
     if "mxf4nvf4" not in tokens:
-        message = (
-            f"{_TRITON_NAME} answered the known-answer probe but its PTX carries "
-            f"no block-scaled FP4 MMA instruction (tokens: {tokens}); the A4 lane "
-            "refuses an emulated multiply")
-        _probe_cache["error"] = message
-        raise GrammarError(f"{context}: {message}")
-    _probe_cache.update(ok=True, tokens=tokens, known_answer=float(bk))
-    return None
+        raise GrammarError(f"probe PTX has no block-scaled FP4 MMA instruction (tokens: {tokens})")
+    return tokens
 
 
 def _unit_dtype(tensor: torch.Tensor, context: str) -> torch.Tensor:
@@ -273,23 +256,7 @@ class A4UnitStack:
                 yield field.name, value
 
     def _check(self, context: str) -> None:
-        if self.arity != 2:
-            raise GrammarError(f"{context}: the span-2 pair decode needs arity 2")
-        if self.half != 16:
-            raise GrammarError(f"{context}: the LUT plane is one nibble per 16 columns")
-        if self.code_nibbles.shape[1] != 4 * (1 << (self.rate - 1)):
-            raise GrammarError(
-                f"{context}: the code table holds 4*points = "
-                f"{4 * (1 << (self.rate - 1))} entries")
-        field = self.rate - 1
-        stride = (self.rows // self.arity) * field
-        divisor = math.gcd(math.gcd(stride, 2 * field), 8)
-        worst = 0 if divisor >= 8 else 8 - divisor
-        if worst + 2 * field > 16:
-            raise GrammarError(
-                f"{context}: the point fields can start at bit {worst} mod 8 and "
-                f"two {field}-bit points need {worst + 2 * field} bits; the "
-                "span-2 decode reads 16 and does not widen silently")
+        _check_span2_geometry(self, self.code_nibbles.shape[1], self.label_lut.shape[1], context)
 
 
 @dataclass(frozen=True)
@@ -387,45 +354,32 @@ class A4Unit:
                       memory=self.memory, half=self.half, global_scale=self.global_scale)
 
     def _check(self, context: str) -> None:
-        if self.arity != 2:
-            raise GrammarError(
-                f"{context}: the span-2 pair decode is defined for arity 2 (the "
-                f"shipping E2M1x2 grid); this unit is arity {self.arity}")
-        if self.half != 16:
-            raise GrammarError(
-                f"{context}: the LUT scale plane is one nibble per 16 columns; "
-                f"this unit's group is {self.half}")
-        if self.cols % self.half:
-            raise GrammarError(f"{context}: {self.cols} columns is not whole groups")
-        if self.code_nibbles.numel() != (4 * (1 << (self.rate - 1))):
-            raise GrammarError(
-                f"{context}: the code table holds 4*points = "
-                f"{4 * (1 << (self.rate - 1))} entries; got {self.code_nibbles.numel()}")
-        # The pair's two point fields are one 16-bit read in the kernel.  The
-        # fields start at absolute bit t and t + (rate-1) inside the column; the
-        # read opens on t's byte, so the pair must fit behind that byte's
-        # offset.  Both fields' shifts are absolute (never taken mod 8): a
-        # wrapped shift drops the carry of the second field.
-        field = self.rate - 1
-        stride = (self.rows // self.arity) * field
-        divisor = math.gcd(math.gcd(stride, 2 * field), 8)
-        worst = 0 if divisor >= 8 else 8 - divisor
-        if worst + 2 * field > 16:
-            raise GrammarError(
-                f"{context}: this column's point fields can start at bit {worst} "
-                f"mod 8 and two {field}-bit points need "
-                f"{worst + 2 * field} bits; the span-2 decode reads 16 and does "
-                "not widen silently")
-        if self.label_lut.numel() != (1 << (self.memory + 1)):
-            raise GrammarError(
-                f"{context}: the label LUT holds 2^(memory+1) = "
-                f"{1 << (self.memory + 1)} windows; got {self.label_lut.numel()}")
-        span = self.cols * max(self.rows // self.arity * 2,
-                               self.rows // self.arity + 8)
-        if span >= (1 << 31) - 8:
-            raise GrammarError(
-                f"{context}: this tile's largest plane bit index is {span}, which "
-                "the int32 addressing these kernels use cannot hold")
+        _check_span2_geometry(self, self.code_nibbles.numel(), self.label_lut.numel(), context)
+
+
+def _check_span2_geometry(unit, code_entries, label_entries, context):
+    if unit.arity != 2:
+        raise GrammarError(f"{context}: the span-2 pair decode needs arity 2")
+    if unit.half != 16 or unit.cols % unit.half:
+        raise GrammarError(f"{context}: LUT scales need whole groups of 16 columns")
+    if unit.memory > 8:
+        raise GrammarError(f"{context}: memory {unit.memory} exceeds the 8-bit select pad")
+    field = unit.rate - 1
+    if code_entries != 4 * (1 << field):
+        raise GrammarError(f"{context}: the code table holds 4*points = {4 * (1 << field)} entries")
+    if label_entries != 1 << (unit.memory + 1):
+        raise GrammarError(f"{context}: the label LUT holds {1 << (unit.memory + 1)} windows")
+    steps = unit.rows // unit.arity
+    pairs = steps // 2
+    stride = steps * field
+    # All pair offsets are multiples of this divisor, including the column stride.
+    worst = 8 - math.gcd(stride, 2 * field, 8)
+    if worst + 2 * field > 16:
+        raise GrammarError(f"{context}: two {field}-bit points at bit {worst} exceed the 16-bit read")
+    # The select plane has eight pad bits per column. Each pair has a two-bit label.
+    span = unit.cols * max(pairs + 8, 2 * pairs, stride)
+    if span > 1 << 31:
+        raise GrammarError(f"{context}: the largest plane needs {span} bits, beyond the tile's int32 index range")
 
 
 # ---------------------------------------------------------------------------
@@ -495,7 +449,7 @@ if _TL is not None:
     def _decode_pair_states(select_ptr, label_ptr, point_ptr, code_ptr, label_lut_ptr,
                             k, p, pairs, steps,
                             MEMORY: _TL.constexpr, PAD: _TL.constexpr,
-                            RATE: _TL.constexpr, POINTS: _TL.constexpr):
+                            RATE: _TL.constexpr, POINTS: _TL.constexpr, live=True):
         """Every intermediate of one (column, row-pair) span-2 decode.
 
         ``k`` is the column (broadcast against ``p``, the pair index).  The
@@ -516,40 +470,43 @@ if _TL is not None:
         # pad in and build_span2_luts reads a window in (newest bit on top).
         q = k * (pairs + PAD) + PAD - MEMORY + p
         byte = q // 8
-        b0 = _TL.load(select_ptr + byte).to(_TL.int32)
+        shift = (q % 8).to(_TL.int32)
+        b0 = _TL.load(select_ptr + byte, mask=live, other=0).to(_TL.int32)
         b1 = _TL.load(select_ptr + byte + 1,
-                      mask=(q % 8) + MEMORY + 1 > 8, other=0).to(_TL.int32)
-        window = (((b0 << 8) | b1) >> (15 - MEMORY - (q % 8))) & ((1 << (MEMORY + 1)) - 1)
-        ell = _TL.load(label_lut_ptr + window).to(_TL.int32)
-        lab_byte = _TL.load(label_ptr + (k * (pairs * 2) + p * 2) // 8).to(_TL.int32)
-        stored = (lab_byte >> (6 - (p * 2) % 8)) & 3
+                      mask=live & (shift + MEMORY + 1 > 8), other=0).to(_TL.int32)
+        window = (((b0 << 8) | b1) >> (15 - MEMORY - shift)) & ((1 << (MEMORY + 1)) - 1)
+        ell = _TL.load(label_lut_ptr + window, mask=live, other=0).to(_TL.int32)
+        lab_bit = (k * pairs + p) * 2
+        lab_byte = _TL.load(label_ptr + lab_bit // 8, mask=live, other=0).to(_TL.int32)
+        stored = (lab_byte >> (6 - (lab_bit % 8).to(_TL.int32))) & 3
         lab0 = (ell - stored) & 3
         if RATE > 1:
             field = RATE - 1
-            t = k * (steps * field) + p * (2 * field)
-            p0 = _TL.load(point_ptr + t // 8).to(_TL.int32)
+            t = (k * steps + 2 * p) * field
+            shift = (t % 8).to(_TL.int32)
+            p0 = _TL.load(point_ptr + t // 8, mask=live, other=0).to(_TL.int32)
             p1 = _TL.load(point_ptr + t // 8 + 1,
-                          mask=(t % 8) + 2 * field > 8, other=0).to(_TL.int32)
+                          mask=live & (shift + 2 * field > 8), other=0).to(_TL.int32)
             u = (p0 << 8) | p1
-            pt0 = (u >> (16 - field - (t % 8))) & (POINTS - 1)
-            pt1 = (u >> (16 - 2 * field - (t % 8))) & (POINTS - 1)
+            pt0 = (u >> (16 - field - shift)) & (POINTS - 1)
+            pt1 = (u >> (16 - 2 * field - shift)) & (POINTS - 1)
         else:
             pt0 = 0
             pt1 = 0
         lab1 = stored
-        code0 = _TL.load(code_ptr + lab0 * POINTS + pt0)
-        code1 = _TL.load(code_ptr + lab1 * POINTS + pt1)
+        code0 = _TL.load(code_ptr + lab0 * POINTS + pt0, mask=live, other=0)
+        code1 = _TL.load(code_ptr + lab1 * POINTS + pt1, mask=live, other=0)
         return window, ell, stored, lab0, lab1, pt0, pt1, code0, code1
 
     @_TRITON.jit
     def _decode_pair_column(select_ptr, label_ptr, point_ptr, code_ptr, label_lut_ptr,
                             k, p, pairs, steps,
                             MEMORY: _TL.constexpr, PAD: _TL.constexpr,
-                            RATE: _TL.constexpr, POINTS: _TL.constexpr):
+                            RATE: _TL.constexpr, POINTS: _TL.constexpr, live=True):
         """``([.., P] uint8, [.., P] uint8)``: a column pair's two code bytes."""
         _w, _e, _s, _l0, _l1, _p0, _p1, code0, code1 = _decode_pair_states(
             select_ptr, label_ptr, point_ptr, code_ptr, label_lut_ptr, k, p, pairs,
-            steps, MEMORY=MEMORY, PAD=PAD, RATE=RATE, POINTS=POINTS)
+            steps, MEMORY=MEMORY, PAD=PAD, RATE=RATE, POINTS=POINTS, live=live)
         return code0, code1
 
     @_TRITON.jit
@@ -566,7 +523,7 @@ if _TL is not None:
         pairs = steps // 2
         pid_m = _TL.program_id(0)
         pid_n = _TL.program_id(1)
-        offs_m = pid_m * BM + _TL.arange(0, BM)
+        offs_m = pid_m.to(_TL.int64) * BM + _TL.arange(0, BM)
         offs_n = pid_n * BN + _TL.arange(0, BN)
         live_m = offs_m < M
         i = _TL.arange(0, BK // 2)
@@ -632,7 +589,7 @@ if _TL is not None:
         POINTS: _TL.constexpr = 1 << (RATE - 1)
         steps = rows // 2
         pairs = steps // 2
-        e = _TL.program_id(0)
+        e = _TL.program_id(0).to(_TL.int64)
         pid_m = _TL.program_id(1)
         pid_n = _TL.program_id(2)
         start = _TL.load(expert_start_ptr + e)
@@ -642,7 +599,7 @@ if _TL is not None:
             return
         row_ids = m0 + _TL.arange(0, BM)
         live_m = row_ids < count
-        tokens = _TL.load(token_ids_ptr + start + row_ids, mask=live_m, other=0)
+        tokens = _TL.load(token_ids_ptr + start + row_ids, mask=live_m, other=0).to(_TL.int64)
         epilogue = _TL.load(epilogue_ptr + e)
 
         sel = select_ptr + e * SELECT_STRIDE
@@ -685,7 +642,7 @@ if _TL is not None:
                           + (k0 // 16 + g)[None, :], mask=live_m[:, None],
                           other=0).to(_TL.float8e4nv, bitcast=True)
             acc = _TL.dot_scaled(a, sa, "e2m1", w_tile, sw, "e2m1", acc)
-        _TL.store(partial_ptr + (start + row_ids)[:, None] * rows + offs_n[None, :],
+        _TL.store(partial_ptr + (start.to(_TL.int64) + row_ids)[:, None] * rows + offs_n[None, :],
                   acc * epilogue, mask=live_m[:, None])
 
     @_TRITON.jit
@@ -703,7 +660,7 @@ if _TL is not None:
         p = _TL.load(p_ptr + idx, mask=live, other=0)
         window, ell, stored, lab0, lab1, pt0, pt1, code0, code1 = _decode_pair_states(
             select_ptr, label_ptr, point_ptr, code_ptr, label_lut_ptr, k, p, pairs,
-            steps, MEMORY=MEMORY, PAD=PAD, RATE=RATE, POINTS=POINTS)
+            steps, MEMORY=MEMORY, PAD=PAD, RATE=RATE, POINTS=POINTS, live=live)
         _TL.store(window_ptr + idx, window.to(_TL.int32), mask=live)
         _TL.store(ell_ptr + idx, ell, mask=live)
         _TL.store(stored_ptr + idx, stored, mask=live)
@@ -716,17 +673,12 @@ if _TL is not None:
 
     @_TRITON.jit
     def _a4_decode_dump_kernel(
-        select_ptr, label_ptr, point_ptr, nibbles_ptr, lut_ptr, label_lut_ptr, code_ptr,
-        va_ptr, vb_ptr, scale_ptr, rows, cols,
+        select_ptr, label_ptr, point_ptr, label_lut_ptr, code_ptr, va_ptr, vb_ptr,
+        rows, cols,
         MEMORY: _TL.constexpr, PAD: _TL.constexpr, RATE: _TL.constexpr,
         KP: _TL.constexpr, PP: _TL.constexpr,
     ):
-        """Test oracle: the pair decode as columns of nibble pairs, plus scales.
-
-        ``va``/``vb`` are ``[cols // 2, pairs]`` uint16 (columns 2i and 2i+1);
-        ``scale`` is ``[rows, cols // 16]`` E4M3 bytes, the zero-padded stock
-        layout ``materialize_stock`` writes.
-        """
+        """Write one pair of four-nibble codes for columns 2i and 2i+1."""
         POINTS: _TL.constexpr = 1 << (RATE - 1)
         steps = rows // 2
         pairs = steps // 2
@@ -741,38 +693,29 @@ if _TL is not None:
         mask = live_i[:, None] & live_p[None, :]
         na0, na1 = _decode_pair_column(select_ptr, label_ptr, point_ptr, code_ptr,
                                        label_lut_ptr, kA, pv, pairs, steps,
-                                       MEMORY=MEMORY, PAD=PAD, RATE=RATE, POINTS=POINTS)
+                                       MEMORY=MEMORY, PAD=PAD, RATE=RATE, POINTS=POINTS, live=mask)
         nb0, nb1 = _decode_pair_column(select_ptr, label_ptr, point_ptr, code_ptr,
                                        label_lut_ptr, kA + 1, pv, pairs, steps,
-                                       MEMORY=MEMORY, PAD=PAD, RATE=RATE, POINTS=POINTS)
+                                       MEMORY=MEMORY, PAD=PAD, RATE=RATE, POINTS=POINTS, live=mask)
         va = na0.to(_TL.uint16) | (na1.to(_TL.uint16) << 8)
         vb = nb0.to(_TL.uint16) | (nb1.to(_TL.uint16) << 8)
         _TL.store(va_ptr + i[:, None] * pairs + p[None, :], va, mask=mask)
         _TL.store(vb_ptr + i[:, None] * pairs + p[None, :], vb, mask=mask)
-        groups = cols // 16
-        pid_g = _TL.program_id(2)
-        n = pid_g * KP + _TL.arange(0, KP)
-        live_n = n < rows
-        # The group axis is walked in PP-wide steps: the grid's third axis
-        # covers ROWS, not groups, and a unit has more groups than PP.
-        for g0 in range(0, groups, PP):
-            g = g0 + _TL.arange(0, PP)
-            live = live_n[:, None] & (g[None, :] < groups)
-            gn = g[None, :] * rows + n[:, None]
-            nb = _TL.load(nibbles_ptr + gn // 2, mask=live, other=0).to(_TL.int32)
-            nib = (nb >> (4 * (1 - (gn & 1)))).to(_TL.int32) & 0xF
-            sc = _TL.load(lut_ptr + nib, mask=live, other=0).to(_TL.float8e4nv, bitcast=True)
-            _TL.store(scale_ptr + n[:, None] * groups + g[None, :], sc, mask=live)
+
+    @_TRITON.jit
+    def _a4_dump_scales_kernel(nibbles_ptr, lut_ptr, scale_ptr, rows, groups, BLOCK: _TL.constexpr):
+        idx = _TL.program_id(0) * BLOCK + _TL.arange(0, BLOCK)
+        live = idx < rows * groups
+        byte = _TL.load(nibbles_ptr + idx // 2, mask=live, other=0).to(_TL.int32)
+        nib = (byte >> (4 * (1 - (idx & 1)))) & 15
+        scale = _TL.load(lut_ptr + nib, mask=live, other=0)
+        _TL.store(scale_ptr + (idx % rows) * groups + idx // rows, scale, mask=live)
 
 
-def _require_unit_tensor(unit: A4Unit, context: str) -> None:
-    for name in ("select", "label", "point", "nibbles", "lut_bytes", "label_lut",
-                 "subset_nibbles", "code_nibbles"):
-        tensor = getattr(unit, name)
-        if not tensor.is_cuda:
-            raise GrammarError(f"{context}: the bundle's {name} is not on a CUDA device")
-        if not tensor.is_contiguous():
-            raise GrammarError(f"{context}: the bundle's {name} is not contiguous")
+def _require_unit_tensor(unit, context, device):
+    for name, tensor in unit.named_tensors():
+        if not tensor.is_cuda or tensor.device != device or not tensor.is_contiguous():
+            raise GrammarError(f"{context}: {name} must be contiguous CUDA on {device}")
 
 
 def a4_span2_gemm(
@@ -797,13 +740,15 @@ def a4_span2_gemm(
     a float is accepted for development callers and is frozen here, but a
     captured forward must pass the tensor so no host read sits in the call.
     """
-    require_native_fp4_mma("a4_span2_gemm")
+    require_native_fp4_mma("a4_span2_gemm", a_packed.device)
     unit._check("a4_span2_gemm")
-    _require_unit_tensor(unit, "a4_span2_gemm")
+    _require_unit_tensor(unit, "a4_span2_gemm", a_packed.device)
     if a_packed.dim() != 2 or a_packed.shape[1] * 2 != unit.cols:
         raise GrammarError(
             f"a4_span2_gemm: activation is {tuple(a_packed.shape)}, which is not "
             f"[M, {unit.cols // 2}] packed codes for {unit.cols} columns")
+    if a_scale.device != a_packed.device:
+        raise GrammarError(f"a4_span2_gemm: activation scales must be on {a_packed.device}")
     if a_scale.shape != (a_packed.shape[0], unit.cols // 16):
         raise GrammarError(
             f"a4_span2_gemm: activation scales are {tuple(a_scale.shape)}, not "
@@ -828,14 +773,15 @@ def a4_span2_gemm(
     epilogue = epilogue.to(torch.float32).reshape(1).contiguous()
     out = torch.empty((M, unit.rows), dtype=out_dtype, device=a_packed.device)
     grid = (max(1, -(-M // block_m)), unit.rows // block_n)
-    _a4_span2_gemm_kernel[grid](
-        a_packed, a_scale, unit.select, unit.label, unit.point, unit.nibbles,
-        unit.lut_bytes.view(torch.uint8), unit.label_lut, unit.code_nibbles, out, epilogue,
-        M, unit.rows, unit.cols,
-        MEMORY=unit.memory, PAD=8, RATE=unit.rate,
-        BM=block_m, BN=block_n, BK=block_k,
-        num_warps=num_warps, num_stages=num_stages,
-    )
+    with torch.cuda.device_of(a_packed):
+        _a4_span2_gemm_kernel[grid](
+            a_packed, a_scale, unit.select, unit.label, unit.point, unit.nibbles,
+            unit.lut_bytes.view(torch.uint8), unit.label_lut, unit.code_nibbles, out, epilogue,
+            M, unit.rows, unit.cols,
+            MEMORY=unit.memory, PAD=8, RATE=unit.rate,
+            BM=block_m, BN=block_n, BK=block_k,
+            num_warps=num_warps, num_stages=num_stages,
+        )
     return out
 
 
@@ -872,18 +818,15 @@ def a4_span2_grouped_gemm(
     ``num_routes`` is the row-axis extent the caller's dispatch actually uses
     (repeated token ids admitted); it defaults to ``token_ids.numel()``.
     """
-    require_native_fp4_mma("a4_span2_grouped_gemm")
+    require_native_fp4_mma("a4_span2_grouped_gemm", a_packed.device)
     stack._check("a4_span2_grouped_gemm")
-    for name in ("select", "label", "point", "nibbles", "lut_bytes", "label_lut",
-                 "code_nibbles", "globals"):
-        tensor = getattr(stack, name)
-        if not tensor.is_cuda or not tensor.is_contiguous():
-            raise GrammarError(
-                f"a4_span2_grouped_gemm: the stack's {name} must be contiguous CUDA")
+    _require_unit_tensor(stack, "a4_span2_grouped_gemm", a_packed.device)
     if a_packed.dim() != 2 or a_packed.shape[1] * 2 != stack.cols:
         raise GrammarError(
             f"a4_span2_grouped_gemm: activation is {tuple(a_packed.shape)}, not "
             f"[T, {stack.cols // 2}]")
+    if a_scale.device != a_packed.device:
+        raise GrammarError(f"a4_span2_grouped_gemm: activation scales must be on {a_packed.device}")
     if a_scale.shape != (a_packed.shape[0], stack.cols // 16):
         raise GrammarError(
             f"a4_span2_grouped_gemm: activation scales are {tuple(a_scale.shape)}")
@@ -897,7 +840,7 @@ def a4_span2_grouped_gemm(
             f"entries for {stack.experts} experts + 1")
     if num_routes is None:
         num_routes = int(token_ids.numel())
-    if int(num_routes) < int(token_ids.numel()):
+    if int(num_routes) != int(token_ids.numel()):
         raise GrammarError(
             f"a4_span2_grouped_gemm: the route axis is {num_routes} rows but the "
             f"dispatch names {token_ids.numel()}")
@@ -915,19 +858,20 @@ def a4_span2_grouped_gemm(
     partial = torch.empty((int(num_routes), stack.rows), dtype=torch.float32,
                           device=device)
     grid = (stack.experts, max(1, -(-int(num_routes) // block_m)), stack.rows // block_n)
-    _a4_span2_grouped_kernel[grid](
-        a_packed, a_scale, token_ids, expert_offsets,
-        stack.select, stack.label, stack.point, stack.nibbles,
-        stack.lut_bytes.view(torch.uint8), stack.label_lut, stack.code_nibbles,
-        epilogues, partial,
-        stack.rows, stack.cols, int(num_routes),
-        int(stack.select.shape[1]), int(stack.label.shape[1]), int(stack.point.shape[1]),
-        int(stack.nibbles.shape[1]), int(stack.code_nibbles.shape[1]),
-        int(stack.lut_bytes.shape[1]), int(stack.label_lut.shape[1]),
-        MEMORY=stack.memory, PAD=8, RATE=stack.rate,
-        BM=block_m, BN=block_n, BK=block_k,
-        num_warps=num_warps, num_stages=num_stages,
-    )
+    with torch.cuda.device_of(a_packed):
+        _a4_span2_grouped_kernel[grid](
+            a_packed, a_scale, token_ids, expert_offsets,
+            stack.select, stack.label, stack.point, stack.nibbles,
+            stack.lut_bytes.view(torch.uint8), stack.label_lut, stack.code_nibbles,
+            epilogues, partial,
+            stack.rows, stack.cols, int(num_routes),
+            int(stack.select.shape[1]), int(stack.label.shape[1]), int(stack.point.shape[1]),
+            int(stack.nibbles.shape[1]), int(stack.code_nibbles.shape[1]),
+            int(stack.lut_bytes.shape[1]), int(stack.label_lut.shape[1]),
+            MEMORY=stack.memory, PAD=8, RATE=stack.rate,
+            BM=block_m, BN=block_n, BK=block_k,
+            num_warps=num_warps, num_stages=num_stages,
+        )
     if out_dtype != torch.float32:
         partial = partial.to(out_dtype)
     return partial
@@ -955,22 +899,23 @@ def a4_decode_states_at(unit: A4Unit, ks: torch.Tensor, ps: torch.Tensor):
     for the listed column/pair pairs, so a mismatch can name which field read
     wrong instead of only that the tile differs.
     """
-    require_native_fp4_mma("a4_decode_states_at")
+    require_native_fp4_mma("a4_decode_states_at", unit.select.device)
     unit._check("a4_decode_states_at")
-    _require_unit_tensor(unit, "a4_decode_states_at")
+    _require_unit_tensor(unit, "a4_decode_states_at", unit.select.device)
     if ks.numel() != ps.numel():
         raise GrammarError("a4_decode_states_at takes one pair index per column index")
     ks = ks.to(torch.int32).contiguous()
     ps = ps.to(torch.int32).contiguous()
     n = int(ks.numel())
     out = [torch.empty(n, dtype=torch.int32, device=unit.select.device) for _ in range(9)]
-    _a4_state_dump_kernel[(triton_cdiv(n, 128),)](
-        unit.select, unit.label, unit.point, unit.code_nibbles, unit.label_lut,
-        ks, ps, int(unit.rows // unit.arity // 2), int(unit.rows // unit.arity),
-        *out, n,
-        MEMORY=unit.memory, PAD=8, RATE=unit.rate, POINTS=1 << (unit.rate - 1),
-        BLOCK=128,
-    )
+    with torch.cuda.device_of(unit.select):
+        _a4_state_dump_kernel[(triton_cdiv(n, 128),)](
+            unit.select, unit.label, unit.point, unit.code_nibbles, unit.label_lut,
+            ks, ps, int(unit.rows // unit.arity // 2), int(unit.rows // unit.arity),
+            *out, n,
+            MEMORY=unit.memory, PAD=8, RATE=unit.rate, POINTS=1 << (unit.rate - 1),
+            BLOCK=128,
+        )
     return tuple(out)
 
 
@@ -986,22 +931,25 @@ def a4_decode_span2_tile(unit: A4Unit, *, block: int = 64):
     cols//16]`` E4M3 byte tile.  The tests rebuild ``materialize_stock``'s
     ``[rows, cols/2]`` code tile from these and hold them byte for byte.
     """
-    require_native_fp4_mma("a4_decode_span2_tile")
+    require_native_fp4_mma("a4_decode_span2_tile", unit.select.device)
     unit._check("a4_decode_span2_tile")
-    _require_unit_tensor(unit, "a4_decode_span2_tile")
+    _require_unit_tensor(unit, "a4_decode_span2_tile", unit.select.device)
     pairs = unit.rows // unit.arity // 2
     half = unit.cols // 2
     va = torch.empty((half, pairs), dtype=torch.uint16, device=unit.select.device)
     vb = torch.empty_like(va)
     scale = torch.empty((unit.rows, unit.cols // unit.half),
                         dtype=torch.float8_e4m3fn, device=unit.select.device)
-    grid = (-(-half // block), -(-pairs // block), -(-unit.rows // block))
-    _a4_decode_dump_kernel[grid](
-        unit.select, unit.label, unit.point, unit.nibbles,
-        unit.lut_bytes.view(torch.uint8),
-        unit.label_lut, unit.code_nibbles, va, vb, scale,
-        unit.rows, unit.cols,
-        MEMORY=unit.memory, PAD=8, RATE=unit.rate, KP=block, PP=block,
-        num_warps=4,
-    )
+    grid = (-(-half // block), -(-pairs // block))
+    with torch.cuda.device_of(unit.select):
+        _a4_decode_dump_kernel[grid](
+            unit.select, unit.label, unit.point, unit.label_lut, unit.code_nibbles, va, vb,
+            unit.rows, unit.cols,
+            MEMORY=unit.memory, PAD=8, RATE=unit.rate, KP=block, PP=block,
+            num_warps=4,
+        )
+        groups = unit.cols // unit.half
+        _a4_dump_scales_kernel[(triton_cdiv(unit.rows * groups, block),)](
+            unit.nibbles, unit.lut_bytes.view(torch.uint8), scale.view(torch.uint8),
+            unit.rows, groups, BLOCK=block)
     return va, vb, scale
