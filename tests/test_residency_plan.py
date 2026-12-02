@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import sys
+from collections import UserString
 
 import pytest
 
@@ -116,6 +117,32 @@ def test_native_dense_uses_rank_local_padding_and_tables(planner):
     # Each rank has 32 rows. The compact loader pads these rows to its row tile.
     assert [r["peak_bytes"] for r in report["ranks"]] == [expected] * 2
     assert expected == 25360
+
+
+class _StrSub(str):
+    pass
+
+
+@pytest.mark.parametrize("backend", [
+    "rocm", None, True, False, "", " cuda ", "CUDA",
+    pytest.param(UserString("cuda"), id="user-string"),
+    pytest.param(_StrSub("cuda"), id="str-subclass"),
+])
+def test_native_storage_prices_only_the_declared_supported_backend(planner, backend):
+    storage = {"kind": "dense_window", "family": "TESSERA_FP8", "rates": [4] * 32,
+               "window_bits": 14, "tile_rows": 512}
+    inventory = spec(weight=([64, 32], "bfloat16"))
+    placement = plan(allocation("weight", storage=storage), capacities=(25616,))
+    expected = planner.plan_residency(inventory, placement)
+    storage["backend"] = backend
+    with pytest.raises(planner.ResidencyRefusal) as caught:
+        planner.plan_residency(inventory, placement)
+    reason, = caught.value.report["reasons"]
+    assert reason["code"] == "invalid_storage"
+    assert reason["field"] == "plan.allocations[0].storage.backend"
+    assert f"backend {backend!r}" in reason["message"]
+    storage["backend"] = "cuda"
+    assert planner.plan_residency(inventory, placement) == expected
 
 
 @pytest.mark.parametrize("table_dtype,element_bytes", [("uint8", 1), ("float16", 2)])
