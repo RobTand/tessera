@@ -8,13 +8,13 @@ at bit q * 2R (MSB-first), rows 2g and 2g + 1 of the warp's 16 rows, column 8t +
 12 lanes (rows -6..-1) for R2, and 8 lanes (rows -4..-1) for R3 through R5.
 
 ``reference_decode`` reads only these planes and the window rule; it does not share code with the
-kernel.  When ``tessera.fragment_wire`` lands, the disk-to-fragment tests replace this generator.
+kernel.
 """
 from __future__ import annotations
 
 import torch
 
-from tessera.fragment_wire import history_lanes
+from tessera.fragment_layout import history_lanes
 
 WARPS, TILE, KSTEP, WIN = 8, 128, 32, 14
 GROUPS = {0: 1, 2: 2}

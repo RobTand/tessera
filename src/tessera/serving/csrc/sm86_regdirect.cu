@@ -60,14 +60,16 @@ struct Params {
 
 namespace {
 constexpr int tile = 128, threads = 2 * tile, wire_threads = 256, tab = 16384;
+__host__ __device__ constexpr int row_tiles(int rows) { return (rows + (tile - 1)) / tile; }
+static_assert(row_tiles(INT32_MAX - tile + 1) == INT32_MAX / tile);
 constexpr unsigned mask = 0xffffffffu;
 
 struct Item { int expert, first, end; };
 
 template<int RT>
-__device__ Item item_at(const Params& p, int i) {
+__device__ Item item_at(const Params& p, int i, int columns) {
     if (!p.items) {
-        int width = 8 * RT;
+        int width = columns * RT;
         int first = i * width;
         return {0, first, first + min(width, p.routes - first)};
     }
@@ -87,7 +89,13 @@ __device__ __forceinline__ unsigned field(const uint32_t (&words)[R], int q) {
     return val & ((1 << (2 * R)) - 1);
 }
 
-__device__ uint32_t zeros[128];
+__host__ __device__ constexpr int history_lanes(int rate) { return rate == 2 ? 12 : 8; }
+
+DEVICE int prefix(int step, int ksa, int a, int b) {
+    return min(step, ksa) * a + max(0, step - ksa) * b;
+}
+
+__device__ uint32_t zeros[5 * 32];
 
 DEVICE uint32_t stream_word(const uint32_t* ptr, uint64_t policy) {
     uint32_t word;
@@ -97,7 +105,7 @@ DEVICE uint32_t stream_word(const uint32_t* ptr, uint64_t policy) {
 
 template<int R>
 struct History {
-    uint32_t own[R], prev[R], prev2[R];
+    uint32_t own[R], prev[R], prev2[R], prev3[R];
 
     DEVICE void shuffle(const uint32_t (&boundary)[R], int g) {
         #pragma unroll
@@ -106,8 +114,16 @@ struct History {
             unsigned b1 = __shfl_down_sync(mask, b, 4);
             unsigned p1 = __shfl_up_sync(mask, own[i], 4);
             unsigned p2 = __shfl_up_sync(mask, own[i], 8);
-            prev[i] = g ? p1 : b1;
-            prev2[i] = g < 2 ? b : p2;
+            if constexpr (R == 2) {
+                unsigned b2 = __shfl_down_sync(mask, b, 8);
+                unsigned p3 = __shfl_up_sync(mask, own[i], 12);
+                prev[i] = g ? p1 : b2;
+                prev2[i] = g < 2 ? b1 : p2;
+                prev3[i] = g < 3 ? b : p3;
+            } else {
+                prev[i] = g ? p1 : b1;
+                if constexpr (R != 5) prev2[i] = g < 2 ? b : p2;
+            }
         }
     }
 
@@ -121,7 +137,12 @@ struct History {
                 int w = q / 4, b = 3 - q % 4;
                 auto v = __byte_perm(own[w], prev[w], b | ((4 + b) << 4));
                 c = __byte_perm(v, prev2[w], 0x10 | ((4 + b) << 8));
-            } else c = (field(prev2, q) << (4 * R)) | (field(prev, q) << (2 * R)) | field(own, q);
+            } else if constexpr (R == 5) {
+                c = (field(prev, q) << (2 * R)) | field(own, q);
+            } else {
+                c = (field(prev2, q) << (4 * R)) | (field(prev, q) << (2 * R)) | field(own, q);
+                if constexpr (R == 2) c |= field(prev3, q) << 12;
+            }
             bytes[0][j] = lut[(c >> R) & (tab - 1)];
             bytes[1][j] = lut[c & (tab - 1)];
         }
@@ -181,9 +202,9 @@ DEVICE void weight_operand(const Entry<Wide> (&bytes)[2][8], int s, unsigned (&a
 
 template<int RT, bool Half> constexpr bool shared_act = RT > 1 && (!Half || RT == 2);
 
-template<int Proj, int RT, bool Half, bool Dump, int R, bool finite, bool Wide>
+template<int Proj, int RT, bool Half, bool Dump, int R, bool finite, bool Wide, bool CacheX>
 __device__ __forceinline__ void segment(const Params& p, Item item, bool residual, int nt, int step, int stop,
-        int step_word, int tile_words, const Entry<Wide>* lut, uint16_t* staging,
+        int step_word, int hist_word, int tile_words, const Entry<Wide>* lut, uint16_t* staging,
         const int (&xrow)[RT], float (&acc)[Proj][RT][4]) {
     constexpr int groups = 3 - Proj;
     using T = typename std::conditional<Half, uint16_t, uint8_t>::type;
@@ -195,14 +216,15 @@ __device__ __forceinline__ void segment(const Params& p, Item item, bool residua
               + step_word * wire_threads + warp * R * 32 + lane;
     const uint32_t* boundary = zeros + lane;
     int stride = 32, advance = 0;
-    if (lane < 8) {
+    constexpr int h = history_lanes(R);
+    if (lane < h) {
         advance = R * wire_threads;
-        if (warp) boundary = unit - R * 32 + 24;
-        else if (nt) boundary = unit - tile_words + 7 * R * 32 + 24;
+        if (warp) boundary = unit - R * 32 + (32 - h);
+        else if (nt) boundary = unit - tile_words + 7 * R * 32 + (32 - h);
         else {
-            boundary = p.hist + p.hist0[item.expert] + step_word * 8 + lane;
-            stride = 8;
-            advance = R * 8;
+            boundary = p.hist + p.hist0[item.expert] + hist_word + lane;
+            stride = h;
+            advance = R * h;
         }
     }
     uint64_t policy;
@@ -247,7 +269,9 @@ __device__ __forceinline__ void segment(const Params& p, Item item, bool residua
             int proj = Proj == 2 ? pg : 0;
             int col = perm[step * groups + (Proj == 2 ? 0 : pg)] * 32 + 8 * t;
             if constexpr (!Dump) if (Proj == 1 || pg == 0) {
-                if constexpr (shared_act<RT,Half>) {
+                if constexpr (CacheX) {
+                    activation[0] = reinterpret_cast<const uint4*>(staging)[step * 4 + t];
+                } else if constexpr (shared_act<RT,Half>) {
                     int slot = step * groups + (Proj == 2 ? 0 : pg);
                     if constexpr (Half) asm volatile("cp.async.wait_group 0;" ::: "memory");
                     __syncthreads();
@@ -305,14 +329,20 @@ __device__ void output(const Params& p, Item item, bool residual, int pos, int n
     up = __fmul_rn(up, as);
     if (residual) {
         float ls = p.a_scale_lo[input_row(p, pos, flat)];
-        gate = fmaf(gate_lo, ls, gate);
-        up = fmaf(up_lo, ls, up);
+        auto combine = [ls](float hi, float lo) {
+            // A finite zero contribution preserves the sign of the scaled high dot.
+            return (ls != 0.f && lo != 0.f) || !isfinite(ls) || !isfinite(lo) ? __fmaf_rn(lo, ls, hi) : hi;
+        };
+        gate = combine(gate, gate_lo);
+        up = combine(up, up_lo);
     }
     float y = __fmul_rn(gate, ws[0]);
     if constexpr (Proj == 2) {
-        float g = fminf(__bfloat162float(__float2bfloat16_rn(y)), p.limit);
+        float g = __bfloat162float(__float2bfloat16_rn(y));
         float u = __bfloat162float(__float2bfloat16_rn(__fmul_rn(up, ws[p.rows])));
-        y = __fmul_rn(g / (1.f + expf(-g)), fmaxf(-p.limit, fminf(p.limit, u)));
+        g = g > p.limit ? p.limit : g;
+        u = u > p.limit ? p.limit : (u < -p.limit ? -p.limit : u);
+        y = __fmul_rn(g / (1.f + expf(-g)), u);
         p.out[int64_t(pos) * p.rows + n] = __float2bfloat16_rn(y);
     } else store_down(p, pos, flat, n, y);
 }
@@ -325,7 +355,7 @@ __device__ void reduce(const Params& p, Item item, bool residual, int nt) {
         int pos = item.first + offset;
         const float* base = p.partial + int64_t(pos) * p.rows + n;
         float sum[Proj] = {}, low[Proj] = {};
-        int planes = p.x_lo ? 2*Proj : Proj;
+        int planes = p.x_lo ? 2 * Proj : Proj;
         for (int s = 0; s < p.splits; ++s) {
             #pragma unroll
             for (int a = 0; a < Proj; ++a) {
@@ -338,22 +368,42 @@ __device__ void reduce(const Params& p, Item item, bool residual, int nt) {
     }
 }
 
-template<int Proj, int RT, bool Half, bool Dump, bool Wide>
-__global__ __launch_bounds__(threads) void project(Params p) {
+template<int Proj, int RT, bool Half, bool Dump, bool Wide, bool Extended, bool CacheX, bool DenseSplit, bool Paired>
+__global__ __launch_bounds__(threads) void project(Params p, int per_item, int chunk, int extra) {
     extern __shared__ __align__(16) uint8_t smem[];
-    int tiles = (p.rows + tile - 1) / tile;
+    if constexpr (DenseSplit) {
+        // Dense input orders share one row index. Each split block owns one output tile.
+        p.items = nullptr;
+        p.sorted = nullptr;
+        p.x_lo = nullptr;
+        p.top_k = 1;
+        p.input_order = 1;
+    }
+    int tiles = row_tiles(p.rows);
+    using Task = std::conditional_t<CacheX || DenseSplit, int, int64_t>;
     int64_t tasks = int64_t(tiles) * p.items_count;
     int last_expert = -1;
     bool finite = false;
     auto lut = reinterpret_cast<Entry<Wide>*>(smem);
-    int64_t end_task = tasks * (blockIdx.x + 1) / gridDim.x;
-    for (int64_t task = tasks * blockIdx.x / gridDim.x; task < end_task; ++task) {
+    Task first_task, end_task;
+    if constexpr (DenseSplit) {
+        first_task = blockIdx.x;
+        end_task = first_task + 1;
+    } else if constexpr (CacheX) {
+        int block = int(blockIdx.x), item = block / per_item, within = block % per_item;
+        first_task = item * tiles + within * chunk + min(within, extra);
+        end_task = first_task + chunk + (within < extra);
+    } else {
+        first_task = tasks * blockIdx.x / gridDim.x;
+        end_task = tasks * (blockIdx.x + 1) / gridDim.x;
+    }
+    constexpr int columns = Paired ? 4 : 8;
+    for (Task task = first_task; task < end_task; ++task) {
         int item_id = task / tiles, nt = task % tiles;
         Item item;
         if constexpr (Dump) item = {item_id, 0, 0};
-        else item = item_at<RT>(p, item_id);
-        bool residual = !Half && RT == 1 && p.x_lo && item.end - item.first <= 4;
-        if (item.expert != last_expert) {
+        else item = item_at<RT>(p, item_id, columns);
+        if (CacheX ? task == first_task : item.expert != last_expert) {
             auto src = p.tables + int64_t(item.expert) * Proj * tab;
             unsigned special = 0;
             for (int i = threadIdx.x; i < Proj * tab / 16; i += threads) {
@@ -367,6 +417,14 @@ __global__ __launch_bounds__(threads) void project(Params p) {
                     special |= nan_bytes(v.x) | nan_bytes(v.y) | nan_bytes(v.z) | nan_bytes(v.w);
                 }
             }
+            if constexpr (CacheX) {
+                int row = input_row(p, item.first, p.sorted[item.first]);
+                auto x = static_cast<const uint4*>(p.x) + int64_t(row) * p.ks * 4;
+                auto perm = p.perm + int64_t(item.expert) * p.ks;
+                auto dst = reinterpret_cast<uint4*>(lut + Proj * tab);
+                for (int i = threadIdx.x; i < p.ks * 4; i += threads)
+                    dst[i] = keep4(x + 4 * perm[i / 4] + i % 4);
+            }
             if constexpr (Wide) __syncthreads();
             else finite = !__syncthreads_or(special != 0);
             last_expert = item.expert;
@@ -376,7 +434,7 @@ __global__ __launch_bounds__(threads) void project(Params p) {
         if constexpr (!Dump) {
         #pragma unroll
             for (int m = 0; m < RT; ++m) {
-                int off = 8 * m + (residual ? g % 4 : g);
+                int off = columns * m + (Paired ? g % 4 : g);
                 if (off < item.end - item.first) {
                     int pos = item.first + off;
                     xrow[m] = input_row(p, pos, p.sorted ? p.sorted[pos] : pos);
@@ -391,10 +449,14 @@ __global__ __launch_bounds__(threads) void project(Params p) {
         float acc[Proj][RT][4] = {};
         for (int start = first; start < end;) {
             int rate = start < ksa ? ra : rb, stop = start < ksa ? min(ksa, end) : end;
-            int word = min(start, ksa) * ra + max(0, start - ksa) * rb;
-        #define SEG(R,F) segment<Proj,RT,Half,Dump,R,F,Wide>(p, item, residual, nt, start, stop, word, tile_words, lut, staging, xrow, acc)
+            int word = prefix(start, ksa, ra, rb);
+            int hist = Extended ? prefix(start, ksa, ra * history_lanes(ra), rb * history_lanes(rb)) : word * 8;
+        #define SEG(R,F) segment<Proj,RT,Half,Dump,R,F,Wide,CacheX>(p, item, Paired, nt, start, stop, word, hist, tile_words, lut, staging, xrow, acc)
         #define RATE(R) case R: if (finite) { SEG(R,true); } else { SEG(R,false); } break
-            switch (rate) { RATE(3); RATE(4); default: asm volatile("trap;"); }
+            switch (rate) { RATE(3); RATE(4); default:
+                if constexpr (Extended) { switch (rate) { RATE(2); RATE(5); default: asm volatile("trap;"); } }
+                else asm volatile("trap;");
+            }
         #undef SEG
         #undef RATE
             if constexpr (shared_act<RT,Half>) if (stop < end) __syncthreads();
@@ -405,34 +467,35 @@ __global__ __launch_bounds__(threads) void project(Params p) {
             for (int m = 0; m < RT; ++m) {
             #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    int off = 8*m + 2*(lane % 4) + j % 2;
+                    int col = 2 * (lane % 4) + j % 2;
+                    int off = columns * m + col;
                     int n = nt * tile + (threadIdx.x / 32) * 16 + 2*g + j / 2;
                     if (finite) {
                     #pragma unroll
                         for (int a = 0; a < Proj; ++a) acc[a][m][j] *= 256.f;
                     }
                     float low[Proj] = {};
-                    if constexpr (!Half && RT == 1)
-                        if (residual) {
-                        #pragma unroll
-                            for (int a = 0; a < Proj; ++a)
-                                low[a] = __shfl_xor_sync(mask, acc[a][m][j], 2);
-                        }
-                    if (off >= item.end - item.first || n >= p.rows) continue;
-                    int pos = item.first + off;
-                    if (p.splits == 1) output<Proj>(p, item, residual, pos, n, acc[0][m][j], acc[Proj-1][m][j], low[0], low[Proj-1]);
+                    if constexpr (Paired) {
+                    #pragma unroll
+                        for (int a = 0; a < Proj; ++a)
+                            low[a] = __shfl_xor_sync(mask, acc[a][m][j], 2);
+                        if (col >= 4) continue;
+                    }
+                    if ((CacheX ? off != 0 : off >= item.end - item.first) || n >= p.rows) continue;
+                    int pos = CacheX ? item.first : item.first + off;
+                    if (!DenseSplit && p.splits == 1) output<Proj>(p, item, Paired, pos, n, acc[0][m][j], acc[Proj-1][m][j], low[0], low[Proj-1]);
                     else {
                     #pragma unroll
                         for (int a = 0; a < Proj; ++a) {
-                            int planes = p.x_lo ? 2*Proj : Proj;
+                            int planes = p.x_lo ? 2 * Proj : Proj;
                             auto dst = p.partial + ((int64_t(blockIdx.y) * planes + a) * p.routes + pos) * p.rows + n;
                             *dst = acc[a][m][j];
-                            if (residual) dst[int64_t(Proj) * p.routes * p.rows] = low[a];
+                            if constexpr (Paired) dst[int64_t(Proj) * p.routes * p.rows] = low[a];
                         }
                     }
                 }
             }
-            if (p.splits > 1) {
+            if (DenseSplit || p.splits > 1) {
                 __shared__ int last;
                 __syncthreads();
                 if (!threadIdx.x) {
@@ -442,22 +505,37 @@ __global__ __launch_bounds__(threads) void project(Params p) {
                     if (last) cuda::atomic_thread_fence(cuda::memory_order_acquire, cuda::thread_scope_device);
                 }
                 __syncthreads();
-                if (last) reduce<Proj>(p, item, residual, nt);
+                if (last) reduce<Proj>(p, item, Paired, nt);
             }
         }
         if (task + 1 < end_task) __syncthreads();
     }
 }
 
-template<int Proj, int RT, bool Half, bool Dump = false, bool Wide = false>
+template<int Proj, int RT, bool Half, bool Dump, bool Wide, bool Extended, bool CacheX = false, bool DenseSplit = false, bool Paired = false>
 cudaError_t launch(const Params& p, cudaStream_t stream, int* capacity = nullptr) {
-    constexpr int smem = sizeof(Entry<Wide>) * Proj * tab + (shared_act<RT,Half> ? 2 * 32 * RT * 8 * sizeof(uint16_t) : 0);
+    int smem = (CacheX ? p.ks * 32 * sizeof(uint16_t) : 0) + sizeof(Entry<Wide>) * Proj * tab + (shared_act<RT,Half> ? 2 * 32 * RT * 8 * sizeof(uint16_t) : 0);
+    if constexpr (CacheX) if (capacity) {
+        cudaFuncAttributes attr;
+        auto err = cudaFuncGetAttributes(&attr, project<Proj,RT,Half,Dump,Wide,Extended,CacheX,DenseSplit,Paired>);
+        if (err != cudaSuccess) return err;
+        if (smem > attr.maxDynamicSharedSizeBytes) { *capacity = 0; return cudaSuccess; }
+    }
     if (capacity)
-        return cudaOccupancyMaxActiveBlocksPerMultiprocessor(capacity, project<Proj,RT,Half,Dump,Wide>, threads, smem);
-    int64_t blocks = int64_t((p.rows + tile - 1) / tile) * p.items_count;
+        return cudaOccupancyMaxActiveBlocksPerMultiprocessor(capacity, project<Proj,RT,Half,Dump,Wide,Extended,CacheX,DenseSplit,Paired>, threads, smem);
+    int64_t blocks = int64_t(row_tiles(p.rows)) * p.items_count;
     if (blocks < 1 || blocks > INT32_MAX || p.splits < 1 || p.splits > p.ks) return cudaErrorInvalidValue;
-    if (p.splits == 1 && !Dump && blocks > p.workers) blocks = p.workers;
-    project<Proj,RT,Half,Dump,Wide><<<dim3(blocks, p.splits), threads, smem, stream>>>(p);
+    int grid = p.splits == 1 && !Dump && blocks > p.workers ? p.workers : int(blocks);
+    if (grid < 1) return cudaErrorInvalidValue;
+    int per_item = 0, chunk = 0, extra = 0;
+    if constexpr (CacheX) {
+        per_item = grid > p.items_count ? grid / p.items_count : 1;
+        grid = per_item * p.items_count;
+        int tiles = row_tiles(p.rows);
+        chunk = tiles / per_item;
+        extra = tiles % per_item;
+    }
+    project<Proj,RT,Half,Dump,Wide,Extended,CacheX,DenseSplit,Paired><<<dim3(grid, p.splits), threads, smem, stream>>>(p, per_item, chunk, extra);
     return cudaGetLastError();
 }
 
@@ -465,20 +543,21 @@ constexpr int full_down_rt = 8;
 constexpr int full_down_smem = tab + threads * full_down_rt * 8 * sizeof(uint16_t);
 
 template<int R>
-DEVICE void full_down_segment(const Params& p, int nt, int step, int stop, int word, int tile_words,
+DEVICE void full_down_segment(const Params& p, int nt, int step, int stop, int word, int hist, int tile_words,
                               const uint8_t* lut, uint16_t* staging, const int (&xrow)[full_down_rt],
                               float (&acc)[full_down_rt][4]) {
     int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
-    for (; step < stop; ++step, word += R) {
+    constexpr int h = history_lanes(R);
+    for (; step < stop; ++step, word += R, hist += R * h) {
         auto unit = p.wire + int64_t(nt) * tile_words + word * wire_threads + warp * R * 32;
         const uint32_t* boundary = nullptr;
         int stride = 32;
-        if (lane < 8) {
-            if (warp) boundary = unit - R * 32 + 24 + lane;
-            else if (nt) boundary = unit - tile_words + 7 * R * 32 + 24 + lane;
+        if (lane < h) {
+            if (warp) boundary = unit - R * 32 + (32 - h) + lane;
+            else if (nt) boundary = unit - tile_words + 7 * R * 32 + (32 - h) + lane;
             else {
-                boundary = p.hist + word * 8 + lane;
-                stride = 8;
+                boundary = p.hist + hist + lane;
+                stride = h;
             }
         }
         History<R> history;
@@ -515,9 +594,10 @@ DEVICE void full_down_segment(const Params& p, int nt, int step, int stop, int w
     }
 }
 
+template<bool Extended>
 __global__ __launch_bounds__(threads, 2) void full_down(Params p) {
     extern __shared__ __align__(16) uint8_t lut[];
-    int tiles = (p.rows + tile - 1) / tile, nt = blockIdx.x % tiles;
+    int tiles = row_tiles(p.rows), nt = blockIdx.x % tiles;
     int first = 8 * full_down_rt * (blockIdx.x / tiles);
     int lane = threadIdx.x % 32, g = lane / 4;
     for (int i = threadIdx.x; i < tab / 16; i += threads)
@@ -532,10 +612,14 @@ __global__ __launch_bounds__(threads, 2) void full_down(Params p) {
     float acc[full_down_rt][4] = {};
     for (int start = 0; start < p.ks;) {
         int rate = start < ksa ? ra : rb, stop = start < ksa ? ksa : p.ks;
-        int word = min(start, ksa) * ra + max(0, start - ksa) * rb;
-        if (rate == 3) full_down_segment<3>(p, nt, start, stop, word, tile_words, lut, staging, xrow, acc);
-        else if (rate == 4) full_down_segment<4>(p, nt, start, stop, word, tile_words, lut, staging, xrow, acc);
-        else asm volatile("trap;");
+        int word = prefix(start, ksa, ra, rb);
+        int hist = Extended ? prefix(start, ksa, ra * history_lanes(ra), rb * history_lanes(rb)) : word * 8;
+        #define RATE(R) case R: full_down_segment<R>(p, nt, start, stop, word, hist, tile_words, lut, staging, xrow, acc); break
+        switch (rate) { RATE(3); RATE(4); default:
+                if constexpr (Extended) { switch (rate) { RATE(2); RATE(5); default: asm volatile("trap;"); } }
+                else asm volatile("trap;");
+            }
+        #undef RATE
         start = stop;
     }
     #pragma unroll
@@ -550,25 +634,49 @@ __global__ __launch_bounds__(threads, 2) void full_down(Params p) {
     }
 }
 
-template<int Proj, bool Wide = false>
-cudaError_t dispatch(const Params& p, int rt, bool half, cudaStream_t stream, int* capacity = nullptr) {
-    if (p.dump) return launch<Proj,1,false,true>(p, stream);
+template<int Proj, int RT, bool Wide, bool Extended>
+cudaError_t launch_tile(const Params& p, bool half, bool paired, cudaStream_t stream, int* capacity) {
+    constexpr bool wide = Wide || (RT == 4 && Extended && Proj == 1);
+    if (half) return launch<Proj,RT,true,false,wide,Extended>(p, stream, capacity);
+    if (paired) return launch<Proj,RT,false,false,wide,Extended,false,false,true>(p, stream, capacity);
+    return launch<Proj,RT,false,false,Wide,Extended>(p, stream, capacity);
+}
+
+template<int Proj, bool Wide, bool Extended>
+cudaError_t dispatch(const Params& p, int rt, bool half, bool paired, cudaStream_t stream, int* capacity) {
+    if (p.dump) return launch<Proj,1,false,true,false,Extended>(p, stream);
     if constexpr (Proj == 1 && !Wide) if (rt == full_down_rt && half) {
         if (capacity)
-            return cudaOccupancyMaxActiveBlocksPerMultiprocessor(capacity, full_down, threads, full_down_smem);
-        int64_t blocks = int64_t((p.rows + tile - 1) / tile) * p.items_count;
+            return cudaOccupancyMaxActiveBlocksPerMultiprocessor(capacity, full_down<Extended>, threads, full_down_smem);
+        int64_t blocks = int64_t(row_tiles(p.rows)) * p.items_count;
         if (p.items || p.splits != 1 || p.a_scale || blocks < 1 || blocks > INT32_MAX) return cudaErrorInvalidValue;
-        full_down<<<blocks, threads, full_down_smem, stream>>>(p);
+        full_down<Extended><<<blocks, threads, full_down_smem, stream>>>(p);
         return cudaGetLastError();
     }
-    if (rt == 1) return half ? launch<Proj,1,true,false,Wide>(p, stream, capacity) : launch<Proj,1,false,false,Wide>(p, stream, capacity);
-    if (rt == 2) return half ? launch<Proj,2,true,false,Wide>(p, stream, capacity) : launch<Proj,2,false,false,Wide>(p, stream, capacity);
-    if (rt == 4) return half ? launch<Proj,4,true,false,Wide>(p, stream, capacity) : launch<Proj,4,false,false,Wide>(p, stream, capacity);
+    if (rt == 1) return launch_tile<Proj,1,Wide,Extended>(p, half, paired, stream, capacity);
+    if (rt == 2) return launch_tile<Proj,2,Wide,Extended>(p, half, paired, stream, capacity);
+    if (rt == 4) return launch_tile<Proj,4,Wide,Extended>(p, half, paired, stream, capacity);
     return cudaErrorInvalidValue;
 }
-__global__ void widen_rows(const uint8_t* input, uint4* output, int64_t vectors) {
+template<bool Extended>
+cudaError_t select(const Params& p, int mode, int rt, bool half, bool routed, int single_ks, bool scaled, bool paired,
+                   cudaStream_t stream, int* capacity) {
+    if (single_ks) return launch<2,1,true,false,false,Extended,true>(p, stream, capacity);
+    if (mode == 0 && half && !routed && p.splits > 1) {
+        if (rt == 1) return launch<2,1,true,false,false,Extended,false,true>(p, stream, capacity);
+        if (rt == 2) return launch<2,2,true,false,false,Extended,false,true>(p, stream, capacity);
+        if (rt == 4 && (!Extended || scaled)) return launch<2,4,true,false,false,Extended,false,true>(p, stream, capacity);
+    }
+    if (mode == 0) return dispatch<2,false,Extended>(p, rt, half, paired, stream, capacity);
+    if (mode == 2 && routed) return dispatch<1,true,Extended>(p, rt, half, paired, stream, capacity);
+    if (mode == 2) return dispatch<1,false,Extended>(p, rt, half, paired, stream, capacity);
+    return cudaErrorInvalidValue;
+}
+
+__global__ void widen_rows(const uint8_t* input, uint4* output, int64_t vectors, int* arrivals, int64_t count) {
     int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < vectors) output[i] = widen8(input + i * 8);
+    if (i < count) arrivals[i] = 0;
 }
 
 __global__ void widen_table(uint32_t* out) {
@@ -577,9 +685,10 @@ __global__ void widen_table(uint32_t* out) {
 }
 }  // namespace
 
-extern "C" int sm86_widen_rows(const uint8_t* input, uint4* output, int64_t vectors, cudaStream_t stream) {
-    if (vectors <= 0 || (vectors - 1) / threads >= INT32_MAX) return cudaErrorInvalidValue;
-    widen_rows<<<1 + (vectors - 1) / threads, threads, 0, stream>>>(input, output, vectors);
+extern "C" int sm86_widen_rows(const uint8_t* input, uint4* output, int64_t vectors, int* arrivals, int64_t count, cudaStream_t stream) {
+    int64_t size = vectors > count ? vectors : count;
+    if (vectors <= 0 || (size - 1) / threads >= INT32_MAX) return cudaErrorInvalidValue;
+    widen_rows<<<1 + (size - 1) / threads, threads, 0, stream>>>(input, output, vectors, arrivals, count);
     return cudaGetLastError();
 }
 
@@ -588,17 +697,15 @@ extern "C" int sm86_widen_table(uint32_t* out, cudaStream_t stream) {
     return cudaGetLastError();
 }
 
-extern "C" int sm86_capacity(int mode, int rt, int half, int routed, int* blocks) {
-    if (mode == 0) return dispatch<2>({}, rt, half, nullptr, blocks);
-    if (mode == 2 && routed) return dispatch<1,true>({}, rt, half, nullptr, blocks);
-    if (mode == 2) return dispatch<1>({}, rt, half, nullptr, blocks);
-    return cudaErrorInvalidValue;
+extern "C" int sm86_capacity(int mode, int rt, int half, int routed, int extended, int single_ks,
+                             int splits, int scaled, int paired, int* blocks) {
+    Params p{};
+    p.ks = single_ks;
+    p.splits = splits;
+    return (extended ? select<true> : select<false>)(p, mode, rt, half, routed, single_ks, scaled, paired, nullptr, blocks);
 }
 
-extern "C" int sm86_launch(const Params* p, int mode, int rt, int half, cudaStream_t stream) {
-    if (mode == 0) return dispatch<2>(*p, rt, half, stream);
-    if (mode == 2 && p->items) return dispatch<1,true>(*p, rt, half, stream);
-    if (mode == 2) return dispatch<1>(*p, rt, half, stream);
-    return cudaErrorInvalidValue;
+extern "C" int sm86_launch(const Params* p, int mode, int rt, int half, int extended, int single_ks, cudaStream_t stream) {
+    return (extended ? select<true> : select<false>)(*p, mode, rt, half, p->items, single_ks, p->a_scale, p->x_lo, stream, nullptr);
 }
 #endif

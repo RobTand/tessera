@@ -19,6 +19,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "experiments", 
 from fragment_synth import make_stack  # noqa: E402
 
 from tessera import regdirect_routed as rr  # noqa: E402
+from tessera.regdirect_binding import RegDirectClassKernel  # noqa: E402
 from tessera import routed_class_dispatch as rcd  # noqa: E402
 from tessera.routed_fused import _make_dispatch_resources, _routing_tables  # noqa: E402
 
@@ -67,7 +68,7 @@ def _run(kernel, resources, parameters, mode, x, a_scale, routing, out, *, class
 def test_class_dispatch_equals_one_launch(mode, m):
     device = torch.device("cuda")
     stacks = _stacks(device)
-    kernel = rr.RegDirectClassKernel(E, TOP_K, device)
+    kernel = RegDirectClassKernel(E, TOP_K, device)
     parameters = {"regdirect": {m: st.planes() for m, st in stacks.items()}}
     resources = _make_dispatch_resources(device, kernel)
     stack = stacks[mode]
@@ -89,7 +90,7 @@ def test_class_dispatch_equals_one_launch(mode, m):
 def test_graph_replay_follows_new_routing(mode, m):
     device = torch.device("cuda")
     stacks = _stacks(device)
-    kernel = rr.RegDirectClassKernel(E, TOP_K, device)
+    kernel = RegDirectClassKernel(E, TOP_K, device)
     parameters = {"regdirect": {m: st.planes() for m, st in stacks.items()}}
     resources = _make_dispatch_resources(device, kernel)
     stack = stacks[mode]
@@ -122,20 +123,40 @@ def test_graph_replay_follows_new_routing(mode, m):
         assert torch.equal(out, want), f"replay with routing seed {seed} differs from eager"
 
 
-def _native_case(rt=1, parts=2):
+def _native_case(rt=1, parts=2, mode=0):
     rows, ks, routes = rr.TILE, 4, rt * 8 + 2
-    st = make_stack(0, 1, rows, ks, [(4, 3, 2)], 13, "cuda")
+    st = make_stack(mode, 1, rows, ks, [(4, 3, 2)], 13, "cuda")
     stack = rr.FragmentStack(**st)
     geom = rr.Geometry(rt, rt * 8, parts, rows // (64 if rt == 16 else rr.TILE), 8)
     part, arrive = rr.scratch(geom, 1, routes, "cuda")
     x = torch.ones((routes, stack.k), device="cuda").to(torch.float8_e4m3fn)
-    args = dict(mode=0, payload=stack.planes() + (part, arrive), geom=geom, x_zero_row=rr.with_zero_row(x),
+    args = dict(mode=mode, payload=stack.planes() + (part, arrive), geom=geom, x_zero_row=rr.with_zero_row(x),
                 a_scale=torch.ones(routes, device="cuda"), offsets=torch.tensor([0, routes], dtype=torch.int32, device="cuda"),
                 sorted_routes=torch.arange(routes, dtype=torch.int32, device="cuda"), route_weight=None,
                 item_off=torch.tensor([0, 2], dtype=torch.int32, device="cuda"), e0=0, e1=1,
                 out=torch.empty(routes, rows + 2, dtype=torch.bfloat16, device="cuda")[:, :rows],
                 top_k=1, a_row_mode=0, mul_weight=False, limit=LIMIT)
     return st, args
+
+
+@pytest.mark.parametrize("dtype", [torch.float8_e5m2, torch.int8, torch.bool, torch.uint8])
+def test_native_abi_requires_e4m3_x(dtype):
+    st, args = _native_case(parts=1, mode=2)
+    st["table"].fill_(0x38)  # E4M3 1.0
+    st["wscale"].fill_(1)
+    codes = torch.zeros_like(args["x_zero_row"], dtype=torch.uint8)
+    codes[:-1, 0] = 0x38
+    args["x_zero_row"] = codes.view(torch.float8_e4m3fn)
+    rr.forward(**args)
+    assert torch.all(args["out"] == 1)
+
+    args["x_zero_row"] = args["x_zero_row"].float().to(dtype)
+    x = args["x_zero_row"][:-1]
+    with pytest.raises(rr.GrammarError, match="E4M3"):
+        RegDirectClassKernel(1, 1, x.device).prepare_input(x, args["a_scale"], len(x), "e4m3", x.device)
+    with pytest.raises(RuntimeError, match=r"\bx requires .*Float8_e4m3fn"):
+        rr.forward(**args)
+        pytest.fail(f"native forward accepted {dtype} and returned {args['out'][0, 0].item()}")
 
 
 @pytest.mark.parametrize("rt,parts,two_term", [(1, 2, False), (1, 2, True), (8, 1, False), (16, 1, False)])
@@ -207,7 +228,7 @@ def test_split_k_graphs_share_weights_and_keep_private_partials(two_term_act):
     stack = rr.FragmentStack(**make_stack(2, 1, rr.TILE, 4, [(4, 3, 2)], 31, "cuda"))
     stack.table.fill_(0x38)  # E4M3 1.0.
     stack.wscale.fill_(1)
-    kernel = rr.RegDirectClassKernel(1, 1, "cuda", two_term_act=two_term_act)
+    kernel = RegDirectClassKernel(1, 1, "cuda", two_term_act=two_term_act)
     geom = kernel.geometry(2, 1, stack.planes())
     assert geom.k_parts > 1
     part, arrive = rr.scratch(geom, 1, 1, "cuda")
@@ -361,7 +382,7 @@ def test_eager_forward_and_class_dispatch_have_zero_host_sync():
 
     device = torch.device("cuda")
     stacks = _stacks(device)
-    kernel = rr.RegDirectClassKernel(E, TOP_K, device)
+    kernel = RegDirectClassKernel(E, TOP_K, device)
     parameters = {"regdirect": {m: st.planes() for m, st in stacks.items()}}
     resources = _make_dispatch_resources(device, kernel)
     ids, w = _ids(4, 77, device)
@@ -470,7 +491,7 @@ def test_r2_through_r5_graph_capture_and_replay(mode):
         st["table"] = (st["table"].int() % 9 - 4).to(torch.float8_e4m3fn).view(torch.uint8)
         st["wscale"] = (st["wscale"] * 1024).ceil() / 256
     stacks = {k: rr.FragmentStack(**st) for k, st in raw.items()}
-    kernel = rr.RegDirectClassKernel(E, TOP_K, device)
+    kernel = RegDirectClassKernel(E, TOP_K, device)
     parameters = {"regdirect": {k: st.planes() for k, st in stacks.items()}}
     resources = _make_dispatch_resources(device, kernel)
     stack = stacks[mode]

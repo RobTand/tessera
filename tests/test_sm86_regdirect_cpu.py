@@ -7,7 +7,7 @@ import subprocess
 import pytest
 
 torch = pytest.importorskip("torch")
-from tessera.regdirect_routed import fragment_stack
+from tessera.regdirect_routed import SUPPORTED_RATES, fragment_stack, history_lanes
 
 
 def planes(mode=2, rates=(4, 3, 4, 3), rows=129):
@@ -38,19 +38,21 @@ def test_all_widening_bits(tmp_path):
 
 
 @pytest.mark.parametrize("mode", [0, 2])
-def test_resident_bytes(mode):
+@pytest.mark.parametrize("rates", [(a, b) * 2 for a in SUPPORTED_RATES for b in SUPPORTED_RATES if a <= b])
+def test_resident_bytes(mode, rates):
     from tessera import sm86_regdirect as rd
-    source = planes(mode)
+    source = planes(mode, rates)
     weight = rd.prepare(**source)
     e, p, n = source["wscale"].shape
     tiles = (n + 127) // 128
     groups = source["kperm"].shape[1]
-    rate_sum = sum((4, 3, 4, 3)) // (1 if mode == 0 else 2)
-    expected = 4 * (256 * tiles + 8) * rate_sum + 20 * e + 2 * e * groups + 16384 * e * p + 4 * e * p * n
+    slots = sorted(rates)[::rd.GROUPS[mode]]
+    words = sum(r * (256 * tiles + history_lanes(r)) for r in slots)
+    expected = 4 * words + 20 * e + 2 * e * groups + 16384 * e * p + 4 * e * p * n
     assert rd.resident_bytes(weight) == expected
 
 
-@pytest.mark.parametrize("a,b,ksa", [(0, 4, 1), (2, 4, 1), (3, 5, 1), (9, 3, 1),
+@pytest.mark.parametrize("a,b,ksa", [(0, 4, 1), (1, 4, 1), (3, 6, 1), (9, 3, 1),
                                      (3, 4, -1), (3, 4, 3)])
 def test_packed_rate_requires_two_supported_rates_and_a_valid_boundary(a, b, ksa):
     from tessera import sm86_regdirect as rd
@@ -66,6 +68,7 @@ def test_packed_rate_requires_two_supported_rates_and_a_valid_boundary(a, b, ksa
     ("table", lambda t: torch.zeros(t.numel() + 1, dtype=t.dtype)[1:].view_as(t)),
     ("wire", lambda t: t[:-1]), ("expert_hist0", lambda t: t + 1),
     ("kperm", lambda t: t * 0), ("wscale", lambda t: t[..., ::2]),
+    ("wscale", lambda t: torch.frombuffer(bytearray(t.nbytes + 1), dtype=t.dtype, offset=1).view_as(t)),
 ])
 def test_malformed_planes(field, change):
     from tessera import sm86_regdirect as rd
@@ -87,6 +90,21 @@ def test_geometry():
     assert rd.geometry(routes=1, experts=1, rows=4096, ks=16, sms=68, blocks_per_sm=2) == (1, 4)
     with pytest.raises(ValueError, match="splits"):
         rd.geometry(routes=1, experts=1, rows=128, ks=2, sms=68, splits=3)
+
+
+def test_route_count_bounds():
+    from tessera import sm86_regdirect as rd
+
+    ids = torch.tensor([[4], [1], [4]])
+    routing = rd.routes(ids, 8, device="cpu")
+    assert routing._sorted.tolist() == [1, 0, 2]
+    assert routing._items.tolist() == [[1, 0, 1], [4, 1, 3]]
+    with pytest.raises(ValueError, match="expert count"):
+        rd.routes(ids, 2**63, device="cpu")
+    with pytest.raises(ValueError, match="route count"):
+        rd.routes(ids[:0], 8, device="cpu")
+    last = 2**31 - 2
+    assert rd.routes(torch.tensor([[last]]), last + 1, device="cpu")._items.tolist() == [[last, 0, 1]]
 
 
 def test_dense_down_full_wave_geometry():

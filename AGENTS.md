@@ -73,8 +73,10 @@ person or agent — changing the code.
     buys a readable diff without paying the ticket tax.
 
     **File instead when the fix is not yours to make:**
-    - it needs a decision only Rob prices -- a default moves, bytes move, an
-      `encoder_profile_id` moves, a wire changes, a promotion gate is involved;
+    - it needs a decision only Rob prices -- a default moves (except a
+      strictly-better uplift that a lead promotes under the standing discretion
+      below), bytes move, an `encoder_profile_id` moves, a wire changes, a
+      promotion gate is involved;
     - it needs a measurement you are not set up to take -- a serve, a second
       population, the other box;
     - it lives in another agent's live branch (read theirs, never edit theirs);
@@ -307,3 +309,69 @@ Treat as constraints. Violate slogans when judgment says so.
 - `docs/ARCHITECTURE.md` updated in the same commit if a normative claim moved.
 - Every side-finding fixed in its own commit, or filed with the reason it
   was not fixed. Prose is always fixed on sight, never filed.
+
+## Import graph, Bazel selection, and CI hygiene
+
+- **NEVER introduce an import cycle, including through a lazy function-local import.**
+  `tools/bazel/evidence.py` counts function-local imports as graph edges.
+  All `src/tessera/` modules are singleton SCCs (`#1801`, `#1912`, `#1915`, `#1914`, `#1917`).
+  `tests/test_graph_impact.py` refuses any cycle in `src/tessera/` and refuses any
+  rise of `scc_max` above the baseline; open issue `#1916` (PR `#2154`) makes
+  `tools/bazel/build_files.py` refuse every multi-module SCC and ratchets
+  repo-wide `scc_max` to `1`.
+  Use a downward DAG:
+  1. Extract shared types, constants, schemas, and contracts into a leaf module below both callers.
+  2. Pass callbacks/providers downward (dependency injection) instead of importing an orchestrator, CLI, or registry back from a leaf.
+  3. Never build barrel re-exports in `__init__.py` that pull higher-layer modules back into lower-layer consumers, and never import helpers from one `test_*.py` into another (extract shared test fixtures into `tests/_<helper>.py`).
+  4. Run `python3 -B tools/bazel/build_files.py --check` and `python3 -B tools/ci/graph_impact_tessera.py check` before committing any new import or module split.
+- **No `iterdir()` / directory walks in test or staging helpers.** Enumerate explicit relative file tuples instead of `iterdir()`, `glob()`, `rglob()`, or `os.walk()`; unnamed directory reads break `tests/test_directory_read_census.py` and can slip past scoped PR gates onto `master` (`#2119`).
+- **Use `scale_refit=0` in CPU test fixtures that test wiring/discovery/IO rather than refit quality.** Keep default refits (`DEFAULT_SCALE_REFIT = 4`) on CUDA loader tests, joined controls, and the `test_audit_byte_baseline.py` proof harness; set `scale_refit=0` only via test-local patches or CPU-only branches (`#2026`, `#2101`, `#2102`).
+- **Fail closed in static AST/scope dependency scanners.** In `src/tessera/_dev/source_dependencies.py` and `tools/bazel/evidence.py`, never narrow a wildcard unless every binding in scope is statically proven — account for PEP 572 comprehension walrus targets (enclosing non-comprehension scope), order-independent `nonlocal`, `global`, and star imports (`#2006`), and never use `exact=True` on non-narrowing directory-glob lookups.
+- **Promote strictly better uplifts directly to default-ON and strip old cruft immediately (Rob, 2026-12-02).** Leads (coordinating agents) have Rob's standing discretion to promote strictly-better uplifts (bit-exact or strictly dominating speed / served KL against a BF16 teacher at matched bytes, with live receipts) directly to default-ON, and MUST strip the old cruft and delete the feature/env flag as soon as the uplift is enabled — do not pollute production code with feature flags (`/home/rob/.agent-instructions/docs/small-software.md`); escalate only genuine multi-objective trade-offs. The discretion covers only the default move; every other item that rule 11 keeps for Rob stays with Rob.
+- **Keep `FALLBACK` PRs isolated from ordinary Mergify batches and keep `BUILD.bazel` / `graph_impact_baseline.json` in sync.** Do not mix incidental edits to paths in `tools/bazel/gate_fallback.py` (`FALLBACK`) or modules imported by `tests/conftest.py` into ordinary PRs (they force full-suite fallback or whole-suite selection across the entire Mergify batch). After any import-graph gain or module move, run `python3 -B tools/bazel/build_files.py` and `python3 -B tools/ci/graph_impact_tessera.py --write-baseline`, check `merge-tree` + `build_files.py --check` against latest `origin/master`, and keep non-feature diffs net-negative (`/home/rob/.agent-instructions/docs/small-software.md`) or state the concise structural reason.
+
+## AMD RDNA kernels and dual-GPU verification
+
+- **Never trust Python/`pytest` exit codes alone after ROCm init on `void` (`gfx1151`).** `torch 2.12+rocm7.13`'s libkineto `earlyExit()` (registered via `rocprofiler_configure`) calls `_exit(0)` during teardown and rewrites nonzero exit codes to `0` (`#2129`). Export `ROCPROFILER_REGISTER_ENABLED=0` to prevent registration, and still have every ROCm test wrapper read `--surface-json` and assert `counts["failed"] == 0 and counts["error"] == 0` (and standalone harnesses verify an explicit JSON verdict file).
+- **Keep `--surface-json` outside the git checkout (e.g. `/tmp`).** Writing xdist shard directories inside the checkout races `git status --porcelain` in `measured_source()` and turns `source_identity.verification` into `"unknown"` (`#2131`).
+- **Share one Split-K contract and enforce native ISA gates.** Construct every `SplitCostSpec` via `make_split_cost_spec` (`rdna_regdirect_common.cuh`) and fail closed on non-positive `rho_den`, invalid `partial_width`, or zero capacity/LDS (`#2096`, `#2064`, `#2063`). Verify wave32, zero static LDS, zero spills, and `0 DT_NEEDED` hipBLASLt via `tests/csrc/check_rdna_*.py`.
+- **Gate RDNA numeric checks by architecture.** Require bit-exact `torch.equal` on `gfx1201` and on non-cancelling (`mass == |dot|`) elements on `gfx1151`; permit only the probed `gfx1151.wmma.ones_complement.v1` band (`2^-22 * (groups + 1) * mass`) on signed-cancelling WMMA dots (`#1873`, `#2124`).
+- **Serialize and isolate dual-GPU runs (`void` `gfx1151` + `celestia` `gfx1201`).** Confirm idle device (`kfd_processes=0`), clean checkout (`status_entries=0`, `src_hip_files=0`), and verified `source_identity` parity on both GPUs; use `/home/rob/.cache/tessera-amd-work` on `celestia` (never `/home/rob/tessera`), and never extrapolate latency, VGPR occupancy, or PPT GFLOP/J from one RDNA arch to the other.
+
+## Native and Triton kernel boundary invariants
+
+Any entry point that passes raw tensor storage (`data_ptr()`, Triton pointers, or
+device index tables) across a Python/CUDA/Triton boundary must enforce its full
+ABI contract before launch — including before zero-token early returns and before
+any in-place write or `zero_()`:
+
+- **Exact scalar dtype, never `element_size()`.** Check exact PyTorch dtypes
+  (e.g. `at::kFloat8_e4m3fn`), never byte width, so `float8_e5m2`, `int8`, or
+  `bool` cannot silently enter E4M3 kernels (`#2113`).
+- **Contiguity, rank, device, and exact extents on every plane.** Validate every
+  linearly indexed tensor and SoA plane (including flat and rectangular word/run
+  tables and permutation vectors) at preparation and native entry (`#2110`, `#2113`).
+- **Vector-load alignment on every wide-loaded buffer.** Check `data_ptr() % align == 0`
+  (16 B for `uint4`, 8 B for paired 32-bit loads) on every operand loaded with
+  vector instructions, and clone misaligned prepared buffers into aligned storage
+  (`#2111`, `#2113`).
+- **PyTorch lazy negation (`is_neg()`).** Raw-pointer reads and writes ignore the
+  lazy-negation bit. Either refuse `is_neg()` in eligibility/native gates or call
+  `.resolve_neg()` on read-only inputs (after checking storage overlap on the
+  original views), and always refuse `is_neg()` on output, workspace, and clock
+  buffers (`#2111`, `#2112`).
+- **Disjoint outputs before mutation.** Check byte-range non-overlap between
+  caller-supplied outputs/workspaces and every live input or prepared weight plane
+  before calling `zero_()` or launching a kernel (`#2110`, `#2112`).
+- **Validate device-indexed tables before launch.** Bound-check permutation and
+  offset tables (`kperm`, `perm`, `word_off`, `run_off`) once at preparation/load
+  so out-of-range GPU gathers/scatters fail closed by name (`#2090`, `#2110`, `#2113`).
+- **64-bit address arithmetic.** Widen row, token, expert, and packed-word indices
+  to `int64` (`tl.int64` / `int64_t`) before multiplying by strides (`rows`, `cols`,
+  `2^L`, word offsets) whenever `index * stride` can reach `2^31` (`#2110`).
+- **Compile-artifact and cross-boot proof discipline.** Before promoting a CUDA
+  kernel optimization, verify zero compiler warnings, raw `ptxas` `0` stack/spill
+  bytes, and raw SASS (`cuobjdump --dump-sass`) `0 LDL` / `0 STL` on the final
+  binary (`#2035`). When attributing cross-boot serving logit drift, trace
+  per-layer tensor hashes through attention and KV cache rather than inferring
+  causality from a single-boot MoE comparison (`#2018`).

@@ -28,7 +28,7 @@ from window_pack_reference import pack_bitstream
 export = importlib.import_module("tessera.export_serving")
 WINDOW_BITS = routed_fused.WINDOW_BITS
 FAMILY_OF = {"TESSERA_BF16": "value", "TESSERA_FP8": "e4m3"}
-moe_write = importlib.import_module("test_export_moe_write")
+import export_moe_write_support as moe_write
 safetensors_torch = pytest.importorskip("safetensors.torch")
 STACK = moe_write.STACK
 RATE_4 = 4

@@ -1,13 +1,11 @@
 #!/usr/bin/env python3
 """Write every generated BUILD.bazel from Tessera's dependency evidence.
 
-Gazelle can't express Tessera's imports: modules import each other in cycles
-through function-local imports, tests import other test modules (a py_test
-can't be a dependency), tests put experiment directories on sys.path at run
-time, and tests run tools by path. tools/bazel/evidence.py reads all of these
+Tessera's tests import other test modules, put experiment directories on
+sys.path at run time, and run tools by path. tools/bazel/evidence.py reads all of these
 from the source, and this generator turns them into targets:
 
-- one py_library per module, and one per import cycle;
+- one py_library per module in an acyclic import graph;
 - two tests per test file, one per hosted gate lane: `test_x` runs with the
   CPU torch wheel, `test_x.bytes` without torch, as the gate's no-torch lane
   does;
@@ -161,16 +159,12 @@ def generate(root=ROOT, files=None):
     files = repository_files(root) if files is None else files
     graph = Graph(Evidence(root, files))
     evidence, edges, data = graph.evidence, graph.edges, graph.data
-    owner, libraries = {}, []
-    for component in strongly_connected(evidence.modules, edges):
-        packages = {package_of(path) for path in component}
-        if len(packages) > 1:
-            raise GenerationError('an import cycle crosses Bazel packages, which no target can hold: '
-                                  + ', '.join(component))
-        name = library_name(component[0]) + ('_cycle' if len(component) > 1 else '')
-        for path in component:
-            owner[path] = (package_of(path), name)
-        libraries.append(component)
+    repository_edges = evidence.repository_edges()
+    cycles = [component for component in strongly_connected(repository_edges, repository_edges)
+              if len(component) > 1]
+    if cycles:
+        raise GenerationError('import cycles: ' + '; '.join(', '.join(component) for component in cycles))
+    owner = {path: (package_of(path), library_name(path)) for path in evidence.modules}
     durations, quarantine = gate_tables(root)
     budget = json.loads((root / BUDGET).read_text())
     trees = Trees(files)
@@ -178,13 +172,10 @@ def generate(root=ROOT, files=None):
     for package, directory in TREE_LABEL.findall((root / 'tools/bazel/test_inputs.bzl').read_text()):
         trees.used[package].add(directory.removeprefix('/'))
     packages = {package: [] for package in ('', *PACKAGES)}
-    for component in libraries:
-        home, name = owner[component[0]]
-        deps = sorted({label(*owner[target], home) for path in component for target in edges[path]}
-                      - {label(home, name, home)})
-        inputs = trees.labels({file for path in component for file in data[path]} - set(component), home)
+    for path, (home, name) in owner.items():
+        deps = sorted(label(*owner[target], home) for target in edges[path])
         packages[home].append((name, 'ts_py_library', {
-            'srcs': [relative(path, home) for path in component], 'data': inputs, 'deps': deps}))
+            'srcs': [relative(path, home)], 'data': trees.labels(data[path] - {path}, home), 'deps': deps}))
     for path in graph.tests:
         home = package_of(path)
         stem = relative(path, home).removesuffix('.py')

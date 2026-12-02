@@ -39,12 +39,16 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from tessera import routed_fused as rf                    # noqa: E402
-from tessera import window_gemm as wg                     # noqa: E402
 from tessera.errors import GrammarError                   # noqa: E402
 from tessera.grammar import bresenham_rate_schedule       # noqa: E402
 
 import fused_bound as fb                                  # noqa: E402
-from window_gemm_grouped_support import Expert, _quant  # noqa: E402
+from window_gemm_grouped_support import _quant  # noqa: E402
+
+from dense_fused_window_support import (
+    _a64, _bound, _module, _role, _scheme, _tessera, _within, COLS, ROWS,
+)
+
 
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="the lane is a CUDA kernel")
 
@@ -61,8 +65,6 @@ def family(request, monkeypatch):
     return "e4m3" if lib == "e4m3mma" else lib
 
 L = 14
-# One role: two 128-row N blocks, eight 32-column K steps (split-K up to 8).
-ROWS, COLS = 256, 256
 M_CASES = [1, 3, 64, 65, 200, 1536]
 FAMILIES = ["value", "e4m3"]
 #: The rungs the mixed-rate tests read (tessera#694): one-rate wires at every
@@ -93,17 +95,6 @@ def _init(cols, seed):
                          dtype=torch.int32)
 
 
-def _role(family, *, rows=ROWS, cols=COLS, seed=700, init=None, rates=None,
-          quantizer="native"):
-    """One dense role at rate 4 (unless ``rates``), as the Triton lane freezes
-    it: the definition-side ``Expert`` and its ``PreparedWindowGemm``."""
-    expert = Expert(rows, cols, rates or (4,) * cols, seed, family=family, init=init)
-    bundle = wg.prepare_window_gemm(
-        expert.unit, block_m=64, block_n=64, block_k=64,
-        quantizer=quantizer if family == "e4m3" else None)
-    return expert, bundle
-
-
 def _inputs(family, m, cols, seed):
     """``(x bf16, the A operand the route hands the kernel, a_scale or None)``."""
     x = torch.randn(m, cols, device="cuda",
@@ -112,17 +103,6 @@ def _inputs(family, m, cols, seed):
         xq, a = _quant(x)
         return x, xq.contiguous(), a.reshape(-1).contiguous().float()
     return x, x.contiguous(), None
-
-
-def _a64(family, xq, a):
-    """The scaled fp64 A operand: ``xq * a_scale`` for E4M3, the bf16 x for value."""
-    return xq.double() * a.double()[:, None] if family == "e4m3" else xq.double()
-
-
-def _bound(expert, family, xq, a, s):
-    """Return the FP64 reference and dtype-derived error bound for a K split."""
-    return fb.dense_bound(family, _a64(family, xq, a), fb.fp64_weight(expert, family),
-                          expert.cols, s)
 
 
 def _split(role, m):
@@ -144,22 +124,6 @@ def _fused(role, xq, a, out=None, counter=None):
 
 def _triton(bundle, xq, a):
     return bundle(xq, a) if a is not None else bundle(xq)
-
-
-def _within(fused, oracle, what, *, triton=None):
-    """``fused`` within the derived bound of the fp64 reference per element
-    and, given the ``triton`` lane's output over the same wire (one pass,
-    ``S = 1``: its bound is at most the fused one), within twice the bound of
-    it -- both lanes sit inside the bound.  Prints the worst ratios."""
-    r, bound = oracle
-    ratio = fb.check_within(fused, r, bound, f"{what}: fused vs the fp64 reference")
-    line = f"DENSE-BOUND {what} fused/bound={ratio:.4f}"
-    if triton is not None:
-        t_ratio = fb.check_within(triton, r, bound, f"{what}: Triton vs the fp64 reference")
-        pair = fb.check_within(fused, triton.double(), bound, f"{what}: fused vs Triton", scale=2.0)
-        line += f" triton/bound={t_ratio:.4f} pair/(2*bound)={pair:.4f}"
-    print(line)
-    return ratio
 
 
 # --- the kernel against the definition and the Triton lane ------------------------
@@ -411,21 +375,6 @@ def test_dense_forward_on_the_glm_role_shapes(role_name, rows, cols, row_cut, fa
 
 # --- the served module -----------------------------------------------------------
 
-def _tessera():
-    return (pytest.importorskip("tessera.fused"), pytest.importorskip("tessera.export"),
-            pytest.importorskip("tessera.stock"), pytest.importorskip("tessera.decode"),
-            pytest.importorskip("tessera.alphabet"))
-
-
-def _scheme(family, rows, cols, roles, wire_bytes, q256=1024):
-    from tessera.serving.scheme import TESSERA_BF16, TESSERA_FP8
-
-    e4m3 = family == "e4m3"
-    return {"family": TESSERA_FP8 if e4m3 else TESSERA_BF16, "grid": "E4M3" if e4m3 else "BF16",
-            "body": "WINDOW", "plane": "CHANNEL", "q256": q256, "rows": rows, "columns": cols,
-            "wire_bytes": wire_bytes, "roles": [[n, r] for n, r in roles]}
-
-
 def _encode_module(family, roles, cols, q256=1024, seed=0):
     """Encode the roles and return the blob, scheme and FP64 effective weights.
 
@@ -452,27 +401,6 @@ def _encode_module(family, roles, cols, q256=1024, seed=0):
     blob = fused.pack_fused(blobs)
     scheme = _scheme(family, sum(r for _, r in roles), cols, roles, len(blob), q256)
     return blob, scheme, torch.cat(refs)
-
-
-def _whole_plan(declared):
-    from tessera.serving.sharding import plan_shard
-
-    roles = [(str(n), int(r)) for n, r in declared["roles"]]
-    columns = int(declared["columns"])
-    rows = sum(r for _, r in roles)
-    return plan_shard("test", roles=roles, columns=columns,
-                      out_partitions=[r for _, r in roles], in_size=columns,
-                      tp_rank=0, tp_size=1, input_size=columns, output_size=rows)
-
-
-def _module(blob, scheme):
-    from tessera.serving.native_window import prepare_dense_native_module
-    from tessera.serving.scheme import parse_compact_blob_for_scheme, validate_tessera_scheme
-
-    declared = validate_tessera_scheme(scheme, "test")
-    compact = parse_compact_blob_for_scheme(blob, scheme, "test", device="cuda")
-    return prepare_dense_native_module(compact, _whole_plan(declared),
-                                       family=scheme["family"], device="cuda")
 
 
 def _served(module, family, xq, x, a):
@@ -1484,6 +1412,16 @@ def test_a_module_launch_captures_and_replays_against_eager(family, monkeypatch)
     graph.replay()
     torch.cuda.synchronize()
     assert torch.equal(out, _roles_out(roles, xq2, a2))
+
+
+@cuda
+@pytest.mark.parametrize("family", ["e4m3"], indirect=True)
+def test_dense_forward_roles_refuses_negative_view_in_second_role(family):
+    role = rf.prepare_dense_role(_role(family)[1])
+    _, x, scale = _inputs(family, 1, COLS, 2112)
+    second = dataclasses.replace(role, wscale=torch._neg_view(role.wscale))
+    with pytest.raises(RuntimeError, match="wscale.*negative view"):
+        _roles_out([role, second], x, scale)
 
 
 @cuda

@@ -10,12 +10,9 @@ from pathlib import Path
 
 import torch
 
-from .regdirect_routed import GROUPS, TABLES, TILE, KSTEP, validate_kperm, validate_rate_offsets
+from .regdirect_routed import GROUPS, TABLES, TILE, KSTEP, SUPPORTED_RATES as SM86_RATES, validate_kperm, validate_rate_offsets
 from .serving.backend import backend, ensure_toolchain_on_path, offload_flags, platform_token, probed_platform_token
 from .jit_build_lock import GUARDED_BUILD_SUFFIX, jit_build_lock
-
-SM86_RATES = (3, 4)
-
 
 _WEIGHT = ("wire", "expert_word0", "hist", "expert_hist0", "rate", "kperm", "table", "wscale")
 
@@ -27,6 +24,7 @@ def _plane(name, tensor, dtype, shape, alignment=1, device=None):
         raise ValueError(f"{name} must be contiguous")
     if tuple(tensor.shape) != tuple(shape):
         raise ValueError(f"{name} needs shape {shape}, got {tuple(tensor.shape)}")
+    alignment = max(alignment, tensor.element_size())
     if tensor.data_ptr() % alignment:
         raise ValueError(f"{name} needs {alignment}-byte alignment")
     if device is not None and tensor.device != device:
@@ -38,6 +36,7 @@ class Weights:
     mode: int
     ks: int
     _planes: tuple
+    _extended: bool
 
     @property
     def device(self):
@@ -65,8 +64,9 @@ def prepare(*, mode, ks, wire, expert_word0, hist, expert_hist0, rate, kperm, ta
     validate_kperm(kperm, experts=e, groups=groups, error_cls=ValueError)
     _plane("table", table, torch.uint8, (e, p, 16384), 16)
     _plane("wscale", wscale, torch.float32, (e, p, rows))
+    profiles = rate.cpu()
     wo, ho = validate_rate_offsets(
-        rate, expert_word0, expert_hist0,
+        profiles, expert_word0, expert_hist0,
         rows=rows, ks=ks,
         supported_rates=SM86_RATES, error_cls=ValueError,
     )
@@ -74,7 +74,9 @@ def prepare(*, mode, ks, wire, expert_word0, hist, expert_hist0, rate, kperm, ta
     _plane("hist", hist, torch.int32, (ho,))
     device = wire.device if device is None else torch.device(device)
     tensors = wire, expert_word0, hist, expert_hist0, rate, kperm, table, wscale
-    return Weights(mode, ks, tuple(t.detach().to(device=device, copy=True) for t in tensors))
+    extended = any((v >> 8 > 0 and (v & 15) not in (3, 4)) or
+                   (v >> 8 < ks and (v >> 4 & 15) not in (3, 4)) for v in profiles.tolist())
+    return Weights(mode, ks, tuple(t.detach().to(device=device, copy=True) for t in tensors), extended)
 
 
 def resident_bytes(weight):
@@ -82,8 +84,10 @@ def resident_bytes(weight):
     return sum(t.nbytes for t in weight._planes)
 
 
-def _route_tiles(routes, experts):
-    return min(4, 1 << ((routes - 1) // (8 * experts)).bit_length())
+def _route_tile(routes, experts, paired):
+    columns = 4 if paired else 8
+    rt = min(4, 1 << ((routes - 1) // (columns * experts)).bit_length())
+    return rt, columns * rt
 
 
 def _full_down_candidate(routes, splits):
@@ -92,24 +96,22 @@ def _full_down_candidate(routes, splits):
 
 def residual_positions(routing, count):
     """Return sorted positions that read the residual, outside the timed launch."""
-    if _route_tiles(count, routing.experts if routing else 1) != 1:
-        return []
-    items = routing._items.tolist() if routing else [(0, 0, count)]
-    return [pos for _, first, end in items if end - first <= 4 for pos in range(first, end)]
+    if routing is None:
+        return list(range(count))
+    return [pos for _, first, end in routing._paired_items.tolist() for pos in range(first, end)]
 
 
 def geometry(*, routes, experts, rows, ks, sms, splits=None, blocks_per_sm=1, items=None,
-             dense_down_blocks_per_sm=0):
+             dense_down_blocks_per_sm=0, paired=False):
     """Return route tiles and K parts. An optional dense FP16 down capacity admits one full-K wave."""
     if min(routes, experts, rows, ks, sms) < 1:
         raise ValueError("geometry needs positive routes, experts, rows, ks and sms")
-    rt = _route_tiles(routes, experts)
+    rt, sb = _route_tile(routes, experts, paired)
     if items is None:
-        sb = 8 * rt
         items = max(min(experts, routes), (routes + sb - 1) // sb)
     tiles = (rows + TILE - 1) // TILE
     tasks = items * tiles
-    if dense_down_blocks_per_sm and experts == 1 and _full_down_candidate(routes, splits):
+    if not paired and dense_down_blocks_per_sm and experts == 1 and _full_down_candidate(routes, splits):
         full_tasks = ((routes + 63) // 64) * tiles
         if tasks > sms * blocks_per_sm and sms <= full_tasks <= sms * dense_down_blocks_per_sm:
             return 8, 1
@@ -128,6 +130,7 @@ class Routing:
     top_k: int
     _sorted: torch.Tensor
     _items: torch.Tensor
+    _paired_items: torch.Tensor
 
 
 def routes(expert_ids, experts, *, device):
@@ -135,19 +138,27 @@ def routes(expert_ids, experts, *, device):
     if expert_ids.ndim != 2 or expert_ids.dtype not in (torch.int32, torch.int64):
         raise ValueError("expert_ids needs integer shape [tokens, top_k]")
     m, top_k = expert_ids.shape
-    if not 0 < expert_ids.numel() <= 2**31 - 1 or not 0 < top_k <= experts:
-        raise ValueError("invalid route count or top_k")
+    if not 0 < expert_ids.numel() <= 2**31 - 1 or not 0 < top_k <= operator.index(experts) <= 2**31 - 1:
+        raise ValueError("invalid route count, expert count or top_k")
     ids = expert_ids.detach().cpu().flatten()
-    if ids.min() < 0 or ids.max() >= experts:
+    keys, order = ids.sort(stable=True)
+    if keys[0] < 0 or keys[-1] >= experts:
         raise ValueError("expert_ids outside expert range")
-    sb = 8 * _route_tiles(ids.numel(), experts)
-    tasks, first = [], 0
-    for e, count in enumerate(ids.bincount(minlength=experts).tolist()):
-        end = first + count
-        tasks.extend((e, pos, min(end, pos + sb)) for pos in range(first, end, sb))
-        first = end
-    return Routing(experts, m, top_k, ids.argsort(stable=True).to(device=device, dtype=torch.int32),
-                   torch.tensor(tasks, device=device, dtype=torch.int32))
+    active, counts = keys.unique_consecutive(return_counts=True)
+    spans = tuple(zip(active.tolist(), counts.tolist()))
+
+    def items(width):
+        tasks, first = [], 0
+        for expert, count in spans:
+            end = first + count
+            tasks.extend((expert, pos, min(end, pos + width)) for pos in range(first, end, width))
+            first = end
+        return torch.tensor(tasks, device=device, dtype=torch.int32)
+
+    width, paired_width = (_route_tile(ids.numel(), experts, paired)[1] for paired in (False, True))
+    single = items(width)
+    return Routing(experts, m, top_k, order.to(device=device, dtype=torch.int32), single,
+                   single if width == paired_width else items(paired_width))
 
 
 _POINTERS = _WEIGHT + ("x", "a_scale", "sorted", "items", "rw", "out", "partial", "dump", "arrivals", "x_lo", "a_scale_lo")
@@ -172,11 +183,12 @@ def _library(token):
                   extra_cuda_cflags=["-O3", "-std=c++17", "-lineinfo", *offload_flags(token)])
     lib = ctypes.CDLL(so)
     launch = lib.sm86_launch
-    launch.argtypes = [ctypes.POINTER(_Params), ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+    ptr = ctypes.c_void_p
+    launch.argtypes = [ctypes.POINTER(_Params)] + [ctypes.c_int] * 5 + [ptr]
     launch.restype = ctypes.c_int
-    lib.sm86_capacity.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
+    lib.sm86_capacity.argtypes = [ctypes.c_int] * 9 + [ctypes.POINTER(ctypes.c_int)]
     lib.sm86_capacity.restype = ctypes.c_int
-    lib.sm86_widen_rows.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64, ctypes.c_void_p]
+    lib.sm86_widen_rows.argtypes = [ptr, ptr, ctypes.c_int64, ptr, ctypes.c_int64, ptr]
     lib.sm86_widen_rows.restype = ctypes.c_int
     return lib
 
@@ -191,30 +203,34 @@ def _native(device):
 
 
 @lru_cache(None)
-def _capacity(device, mode, rt, fp16, routed=False):
+def _capacity(device, mode, rt, fp16, routed=False, extended=False, single_ks=0, splits=1, scaled=False, paired=False):
     blocks = ctypes.c_int()
     with torch.cuda.device(device):
-        torch.cuda.check_error(_native(device).sm86_capacity(mode, rt, fp16, routed, ctypes.byref(blocks)))
+        torch.cuda.check_error(_native(device).sm86_capacity(
+            mode, rt, fp16, routed, extended, single_ks, splits, scaled, paired, ctypes.byref(blocks)))
     return blocks.value
 
 
-def _widen_rows(x):
+def _widen_rows(x, arrivals=None):
     out = torch.empty_like(x, dtype=torch.float16)
     with torch.cuda.device(x.device):
         stream = torch.cuda.current_stream(x.device)
         torch.cuda.check_error(_native(x.device).sm86_widen_rows(
-            x.data_ptr(), out.data_ptr(), x.numel() // 8, stream.cuda_stream))
+            x.data_ptr(), out.data_ptr(), x.numel() // 8,
+            arrivals.data_ptr() if arrivals is not None else 0,
+            arrivals.numel() if arrivals is not None else 0, stream.cuda_stream))
         x.record_stream(stream)
     return out
 
 
-def _launch(weight, tensors, dimensions, limit, rt, fp16):
+def _launch(weight, tensors, dimensions, limit, rt, fp16, single_ks=0):
     device = weight.device
     args = _Params(*(t.data_ptr() if t is not None else 0 for t in (*weight._planes, *tensors)),
                    *dimensions, limit)
     with torch.cuda.device(device):
         stream = torch.cuda.current_stream(device)
-        err = _native(device).sm86_launch(ctypes.byref(args), weight.mode, rt, fp16, stream.cuda_stream)
+        err = _native(device).sm86_launch(ctypes.byref(args), weight.mode, rt, fp16,
+                                          weight._extended, single_ks, stream.cuda_stream)
         torch.cuda.check_error(err)
         for t in (*weight._planes, *tensors):
             if t is not None:
@@ -227,6 +243,15 @@ def dump(weight):
     out = torch.empty((e, p, rows, k), device=weight.device, dtype=torch.uint8)
     _launch(weight, (None,) * 7 + (out, None, None, None), (weight.ks, rows, e, 0, 1, e, 1, 0, 0), 0., 1, False)
     return out
+
+
+def _resolve_neg(t):
+    if t is None or not t.is_neg():
+        return t
+    if t.dtype == torch.float8_e4m3fn:
+        # PyTorch 2.6 has no FP8 CUDA negation. Toggle the sign on the physical bytes.
+        return t._neg_view().view(torch.uint8).bitwise_xor(0x80).view(t.dtype)
+    return t.resolve_neg()
 
 
 def forward(weight, x, *, a_mode, a_scale=None, routing=None, route_weight=None, limit=math.inf,
@@ -250,7 +275,8 @@ def forward(weight, x, *, a_mode, a_scale=None, routing=None, route_weight=None,
         if routing.experts != e or routing._items.device != device:
             raise ValueError("routing experts or device differ from weights")
         tokens, top_k = routing.tokens, routing.top_k
-        sorted_ids, items = routing._sorted, routing._items
+        sorted_ids = routing._sorted
+        items = routing._items if x_lo is None else routing._paired_items
     n = tokens * top_k
     order = input_order or ("token" if weight.mode == 0 else "sorted")
     if order not in ("token", "sorted", "flat"):
@@ -280,29 +306,38 @@ def forward(weight, x, *, a_mode, a_scale=None, routing=None, route_weight=None,
         raise ValueError("limit must be positive")
     if device.type != "cuda":
         raise ValueError("sm86_regdirect needs NVIDIA sm_80+")
-    rt = _route_tiles(n, e)
-    if rt > 1:
-        x_lo = a_scale_lo = None
-    if routing is None and weight.mode == 0 and rt == 4 and not fp16:
-        x, fp16 = _widen_rows(x), True
-    width = 8 * rt
+    paired = x_lo is not None
+    rt, width = _route_tile(n, e, paired)
+    # A raw CUDA pointer reads physical storage, including for PyTorch negative views.
+    x, a_scale, route_weight, x_lo, a_scale_lo = (
+        _resolve_neg(t) for t in (x, a_scale, route_weight, x_lo, a_scale_lo))
+    widen = routing is None and weight.mode == 0 and rt == 4 and not fp16 and not paired
+    fp16 = fp16 or widen
     count = len(items) if items is not None else (n + width - 1) // width
     sms = torch.cuda.get_device_properties(device).multi_processor_count
-    capacity = _capacity(device, weight.mode, rt, fp16, routing is not None)
+    single_ks = weight.ks if routing is not None and weight.mode == 0 and fp16 and n == count else 0
+    capacity = _capacity(device, weight.mode, rt, fp16, routing is not None, weight._extended, single_ks,
+                         paired=paired)
+    if single_ks and not capacity:
+        single_ks = 0
+        capacity = _capacity(device, weight.mode, rt, fp16, True, weight._extended)
     full_capacity = 0
     if routing is None and weight.mode == 2 and fp16 and _full_down_candidate(n, splits):
-        full_capacity = _capacity(device, weight.mode, 8, True)
+        full_capacity = _capacity(device, weight.mode, 8, True, extended=weight._extended)
     rt, splits = geometry(routes=n, experts=e, rows=rows, ks=weight.ks, items=count, splits=splits,
-                          sms=sms, blocks_per_sm=capacity, dense_down_blocks_per_sm=full_capacity)
+                          sms=sms, blocks_per_sm=capacity, dense_down_blocks_per_sm=full_capacity, paired=paired)
     if rt == 8:
         count, capacity = (n + 63) // 64, full_capacity
     partial = arrivals = None
     if splits > 1:
-        planes = (2 if x_lo is not None else 1) * p
+        planes = (2 if paired else 1) * p
         partial = torch.empty((splits, planes, n, rows), dtype=torch.float32, device=device)
-        arrivals = torch.zeros(count * ((rows + TILE - 1) // TILE), dtype=torch.int32, device=device)
+        counters = count * ((rows + TILE - 1) // TILE)
+        arrivals = (torch.empty if widen else torch.zeros)(counters, dtype=torch.int32, device=device)
+    if widen:
+        x = _widen_rows(x, arrivals)
     out = torch.empty((n, rows), device=device, dtype=torch.bfloat16)
     _launch(weight, (x, a_scale, sorted_ids, items, route_weight, out, partial, None, arrivals, x_lo, a_scale_lo),
             (weight.ks, rows, e, n, top_k, count, splits, ("token", "sorted", "flat").index(order), sms * capacity),
-            limit, rt, fp16)
+            limit, rt, fp16, single_ks)
     return out

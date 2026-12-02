@@ -8,12 +8,15 @@ torch = pytest.importorskip("torch")
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip
                                 or torch.cuda.get_device_capability() < (8, 0), reason="requires NVIDIA sm_80+")
 
-from tessera.fragment_wire import decode_fragment, repack_codes
+from tessera.fragment_wire import FRAGMENT_RATES, decode_fragment, history_lanes, repack_codes
 from tessera.regdirect_routed import fragment_stack, with_zero_row
 
 
+PAIRS = [(a, b) for a in FRAGMENT_RATES for b in FRAGMENT_RATES if a <= b]
+
+
 @functools.lru_cache(None)
-def case(mode, experts):
+def case(mode, experts, pair=None):
     from tessera import sm86_regdirect as rd
 
     p = 2 if mode == 0 else 1
@@ -21,9 +24,10 @@ def case(mode, experts):
     gen = torch.Generator().manual_seed(812 + mode)
     blocks, reference = [], []
     for e in range(experts):
-        steps = [(4, 3, 4, 3), (3,) * 4, (4,) * 4][e]
+        a, b = pair or (4, 3)
+        steps = [(a, b) * 2, (b,) * 4, (a,) * 4][e]
         rates = tuple(r for r in steps for _ in range(32))
-        body = torch.randint(16, (p, rows, k), generator=gen) % (1 << torch.tensor(rates))
+        body = torch.randint(1 << max(steps), (p, rows, k), generator=gen) % (1 << torch.tensor(rates))
         start = torch.randint(16384, (p, k), generator=gen)
         tab = torch.randint(-2, 3, (p, 16384), generator=gen).to(torch.float8_e4m3fn).view(torch.uint8)
         scale = torch.randint(1, 5, (p, rows), generator=gen).float() / 8
@@ -47,10 +51,27 @@ def test_packed_widening_on_device():
 
 
 @pytest.mark.parametrize("mode", [0, 2])
-def test_dump(mode):
+@pytest.mark.parametrize("pair", PAIRS)
+def test_dump(mode, pair):
     from tessera import sm86_regdirect as rd
-    weight, expected, _ = case(mode, 3)
+    weight, expected, _ = case(mode, 3, pair)
     assert torch.equal(rd.dump(weight).cpu(), expected)
+
+
+@pytest.mark.parametrize("mode", [0, 2])
+@pytest.mark.parametrize("pair", [(a, b) for a, b in PAIRS if a < b])
+def test_descending_segments(mode, pair):
+    from tessera import sm86_regdirect as rd
+
+    _, expected, planes = case(mode, 1, pair)
+    a, b = pair
+    half = planes["ks"] // 2
+    tiles = (expected.size(-2) + rd.TILE - 1) // rd.TILE
+    changed = dict(planes, rate=torch.full_like(planes["rate"], b | a << 4 | half << 8),
+                   wire=planes["wire"].view(tiles, -1).roll(-half * a * 256, 1).flatten(),
+                   hist=planes["hist"].roll(-half * a * history_lanes(a)),
+                   kperm=planes["kperm"].roll(-half * rd.GROUPS[mode], 1))
+    assert torch.equal(rd.dump(rd.prepare(**changed, device="cuda")).cpu(), expected)
 
 
 @pytest.mark.parametrize("a_mode", ["fp16", "e4m3"])
@@ -67,14 +88,15 @@ def test_identity_reaches_every_k_column(a_mode):
     assert torch.equal(out.cpu(), (ref[0, 0].view(torch.float8_e4m3fn).float().T * planes["wscale"][0, 0]).bfloat16())
 
 
-@pytest.mark.parametrize("m", [1, 4, 8, 16, 64, 128])
+@pytest.mark.parametrize("m,pair", [(m, None) for m in (1, 4, 8, 16, 64, 128)] +
+                         [(4, pair) for pair in PAIRS] + [(m, (2, 5)) for m in (1, 16, 64)])
 @pytest.mark.parametrize("experts", [1, 3])
 @pytest.mark.parametrize("mode,mul", [(0, False), (2, False), (2, True)])
 @pytest.mark.parametrize("a_mode", ["fp16", "e4m3", "two-term"])
-def test_integer_products_against_fp64(m, experts, mode, mul, a_mode):
+def test_integer_products_against_fp64(m, pair, experts, mode, mul, a_mode):
     from tessera import sm86_regdirect as rd
 
-    weight, decoded, planes = case(mode, experts)
+    weight, decoded, planes = case(mode, experts, pair)
     _, p, rows, k = decoded.shape
     top_k = min(2, experts)
     ids = (torch.arange(m * top_k).reshape(m, top_k) * 2 + 1) % experts
@@ -98,13 +120,12 @@ def test_integer_products_against_fp64(m, experts, mode, mul, a_mode):
         args.update(x_lo=with_zero_row(low.to(torch.float8_e4m3fn).view(torch.uint8).cuda()),
                     a_scale_lo=scale_lo.cuda())
     expected = torch.empty(len(order), rows, dtype=torch.bfloat16)
-    residual = rd.residual_positions(index, len(order)) if a_mode == "two-term" else ()
     for pos, flat in enumerate(order.tolist()):
         e = int(ids.flatten()[flat])
         arow = flat // top_k if mode == 0 else pos
         dots = decoded[e].view(torch.float8_e4m3fn).double() @ x[arow].double()
         values = dots.float() * (1 if scale is None else scale[arow])
-        if pos in residual:
+        if a_mode == "two-term":
             low_dots = decoded[e].view(torch.float8_e4m3fn).double() @ low[arow].double()
             values += low_dots.float() * scale_lo[arow]
         values *= planes["wscale"][e]
@@ -116,7 +137,30 @@ def test_integer_products_against_fp64(m, experts, mode, mul, a_mode):
             expected[flat] = values[0] * (route_weights[pos] if mul else 1)
     for splits in (*range(1, weight.ks + 1), None):
         out = rd.forward(weight, xbuf, splits=splits, **args)
-        assert torch.equal(out.cpu(), expected)
+        assert torch.equal(out.cpu().view(torch.int16), expected.view(torch.int16))
+
+
+def test_singleton_row_exceeds_capacity(monkeypatch):
+    from unittest.mock import Mock
+    from tessera import sm86_regdirect as rd
+
+    weight, decoded, _ = case(0, 2, (2, 5))
+    routes = rd.routes(torch.tensor([[0, 1]]), 2, device="cuda")
+    x = with_zero_row(torch.ones(1, decoded.size(-1), device="cuda", dtype=torch.float16))
+    launch = Mock(wraps=rd._launch)
+    monkeypatch.setattr(rd, "_launch", launch)
+    expected = rd.forward(weight, x, routing=routes, a_mode="fp16")
+    assert launch.call_args.args[-1] == weight.ks
+
+    capacity = rd._capacity
+
+    def oversized(device, mode, rt, fp16, routed, extended, single_ks=0, **kwargs):
+        return 0 if single_ks else capacity(device, mode, rt, fp16, routed, extended)
+
+    monkeypatch.setattr(rd, "_capacity", oversized)
+    actual = rd.forward(weight, x, routing=routes, a_mode="fp16")
+    assert launch.call_args.args[-1] == 0
+    assert torch.equal(actual, expected)
 
 
 def test_launch_refusals():
@@ -124,7 +168,7 @@ def test_launch_refusals():
     weight, ref, planes = case(2, 1)
     x = torch.zeros(2, ref.size(-1), device="cuda", dtype=torch.float16)
     assert rd.forward(weight, x, a_mode="fp16").shape == (1, ref.size(-2))
-    for rate in (0, 2, 5, 9):
+    for rate in (0, 1, 6, 9):
         bad = dict(planes, rate=torch.tensor([3 | rate << 4 | 1 << 8], dtype=torch.int32, device="cuda"))
         with pytest.raises(ValueError, match="rate"):
             rd.prepare(**bad, device="cuda")
@@ -148,22 +192,31 @@ def test_launch_refusals():
         rd.forward(weight, x, a_mode="fp16", x_lo=x, a_scale_lo=scale)
 
 
+@pytest.mark.parametrize("pair", [(r, r) for r in FRAGMENT_RATES] + [(2, 5)])
+@pytest.mark.parametrize("m", [1, 4, 5, 8, 9, 16, 17, 32, 33, 64])
+@pytest.mark.parametrize("routed", [False, True], ids=["dense", "routed"])
 @pytest.mark.parametrize("mode", [0, 2])
 @pytest.mark.parametrize("splits", [1, 2])
-def test_residual_graph_replay(mode, splits, monkeypatch):
+def test_residual_graph_replay(pair, m, routed, mode, splits, monkeypatch):
     from tessera import sm86_regdirect as rd
 
-    weight, decoded, planes = case(mode, 1)
+    weight, decoded, planes = case(mode, 1, pair)
+    routing = rd.routes(torch.zeros(m, 1, dtype=torch.int32), 1, device="cuda") if routed else None
     gen = torch.Generator().manual_seed(86)
-    hi, lo = (torch.randint(-2, 3, (4, decoded.shape[-1]), generator=gen).half().cuda()
-              for _ in range(2))
+    hi, lo = (torch.randint(-2, 3, (64, decoded.shape[-1]), generator=gen)[:m].half() for _ in range(2))
+
     def pack(t):
-        return with_zero_row(t.to(torch.float8_e4m3fn).view(torch.uint8))
+        return with_zero_row(t.cuda().to(torch.float8_e4m3fn).view(torch.uint8))
+
     x, x_lo = pack(hi), pack(lo)
-    scale = torch.ones(4, device="cuda")
-    scale_lo = torch.arange(1, 5, device="cuda") / 16
+    ls = torch.arange(1, m + 1).float() / 64
+    scale_lo = ls.cuda()
+    rw = ((torch.arange(m) % 5 + 1) / 8).float()
+    args = dict(a_mode="e4m3", a_scale=torch.ones(m, device="cuda"), routing=routing,
+                splits=splits, limit=3.5, route_weight=rw.cuda() if mode == 2 else None)
+    buffers = [(t.data_ptr(), t.untyped_storage().nbytes()) for t in weight._planes]
+    t1 = rd.forward(weight, x, **args)
     graph = torch.cuda.CUDAGraph()
-    rd.forward(weight, x, a_mode="e4m3", a_scale=scale, splits=splits)
     counters = []
     launch = rd._launch
 
@@ -175,22 +228,31 @@ def test_residual_graph_replay(mode, splits, monkeypatch):
 
     monkeypatch.setattr(rd, "_launch", capture_launch)
     with torch.cuda.graph(graph):
-        result = rd.forward(weight, x, x_lo=x_lo, a_scale_lo=scale_lo, a_mode="e4m3",
-                            a_scale=scale, splits=splits)
-    for sign in (1, -1, 1):
-        x_lo.copy_(pack(sign * lo))
+        result = rd.forward(weight, x, x_lo=x_lo, a_scale_lo=scale_lo, **args)
+    for codes, scales in [(1, 1), (0, 1), (1, 0), (-1, 1)]:
+        x_lo.copy_(pack(codes * lo))
+        scale_lo.copy_(ls * scales)
         graph.replay()
         if splits > 1:
             assert len(counters) == 1 and torch.count_nonzero(counters[0]).item() == 0
-        combined = (hi + sign * lo * scale_lo[:, None]).cpu().double()
+        if codes * scales:
+            changed = (result != t1).any(1).sum().item()
+            assert changed == m, f"residual changed {changed}/{m} active rows"
+        else:
+            assert torch.equal(result, t1)
+        combined = hi.double() + lo.double() * (codes * scales * ls[:, None])
         dots = combined @ decoded[0].view(torch.float8_e4m3fn).double().transpose(1, 2)
         values = dots.float() * planes["wscale"][0, :, None, :]
         if mode == 0:
             gate, up = values.bfloat16().float()
-            expected = (gate / (1 + (-gate).exp())) * up
+            gate = gate.clamp(max=3.5)
+            expected = (gate / (1 + (-gate).exp())) * up.clamp(-3.5, 3.5)
         else:
-            expected = values[0]
+            expected = values[0] * rw[:, None]
         assert torch.equal(result.cpu(), expected.bfloat16())
+    assert [(t.data_ptr(), t.untyped_storage().nbytes()) for t in weight._planes] == buffers
+    assert rd.resident_bytes(weight) == sum(size for _, size in buffers)
+    assert rd.residual_positions(routing, m) == list(range(m))
 
 
 @pytest.mark.parametrize("mode", [0, 2])
@@ -199,27 +261,28 @@ def test_residual_in_short_tail_of_same_expert(mode, splits):
     from tessera import sm86_regdirect as rd
 
     weight, decoded, _ = case(mode, 2)
-    # Expert zero owns one full block and one three-route tail. Expert one owns one route.
     ids = torch.tensor([[0], [1], *([[0]] * 10)])
     routing = rd.routes(ids, 2, device="cuda")
-    count, k = len(ids), decoded.size(-1)
     gen = torch.Generator().manual_seed(456)
-    hi, lo = (torch.randint(-2, 3, (count, k), generator=gen).half().cuda() for _ in range(2))
+    hi, lo = (torch.randint(-2, 3, (len(ids), decoded.size(-1)), generator=gen).half().cuda() for _ in range(2))
     packed = with_zero_row(hi.to(torch.float8_e4m3fn).view(torch.uint8))
-    scale = torch.ones(count, device="cuda")
-    expected = hi.clone()
-    if mode == 0:
-        expected[[1, 9, 10, 11]] += lo[[1, 9, 10, 11]]  # Gate reads token order.
-    else:
-        expected[8:] += lo[8:]  # Down reads sorted order.
+    scale = torch.ones(len(ids), device="cuda")
     args = dict(routing=routing, splits=splits)
-    reference = rd.forward(weight, with_zero_row(expected), a_mode="fp16", **args)
-    result = rd.forward(weight, packed, a_mode="e4m3", a_scale=scale,
-                        x_lo=with_zero_row(lo.to(torch.float8_e4m3fn).view(torch.uint8)), a_scale_lo=scale, **args)
-    assert torch.equal(result, reference)
+    reference = rd.forward(weight, with_zero_row(hi + lo), a_mode="fp16", **args)
+    low = with_zero_row(lo.to(torch.float8_e4m3fn).view(torch.uint8))
+    both = dict(a_mode="e4m3", a_scale=scale, x_lo=low, a_scale_lo=scale, **args)
+    assert torch.equal(rd.forward(weight, packed, **both), reference)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        result = rd.forward(weight, packed, **both)
+    for factor in (0, -1, 1):
+        low.copy_(with_zero_row((factor * lo).to(torch.float8_e4m3fn).view(torch.uint8)))
+        graph.replay()
+        expected = rd.forward(weight, with_zero_row(hi + factor * lo), a_mode="fp16", **args)
+        assert torch.equal(result, expected)
 
 
-def all_code_down(nan_codes):
+def all_code_down(nan_codes, pair=(4, 3)):
     from tessera import sm86_regdirect as rd
 
     rows, k = 131, 128
@@ -227,9 +290,9 @@ def all_code_down(nan_codes):
     if not nan_codes:
         codes[[127, 255]] -= 1
     table = codes.repeat(64).reshape(1, -1)
-    rates = tuple(r for r in (4, 3, 4, 3) for _ in range(32))
+    rates = tuple(r for r in pair * 2 for _ in range(32))
     gen = torch.Generator().manual_seed(814)
-    body = torch.randint(16, (1, rows, k), generator=gen) % (1 << torch.tensor(rates))
+    body = torch.randint(1 << max(pair), (1, rows, k), generator=gen) % (1 << torch.tensor(rates))
     start = torch.randint(16384, (1, k), generator=gen)
     wire = repack_codes(body, rates, projection_group="down", start_state=start)
     raw = decode_fragment(wire, table).reshape(rows, k)
@@ -243,10 +306,11 @@ def all_code_down(nan_codes):
 
 @pytest.mark.parametrize("nan_codes", [False, True])
 @pytest.mark.parametrize("routed", [False, True])
-def test_all_e4m3_weights_through_mma(nan_codes, routed):
+@pytest.mark.parametrize("pair", [(2, 5), (3, 4)])
+def test_all_e4m3_weights_through_mma(nan_codes, routed, pair):
     from tessera import sm86_regdirect as rd
 
-    weight, decoded, scale = all_code_down(nan_codes)
+    weight, decoded, scale = all_code_down(nan_codes, pair)
     k = decoded.size(-1)
     routing = rd.routes(torch.zeros(k, 1, dtype=torch.int32), 1, device="cuda") if routed else None
     x = torch.eye(k, dtype=torch.float16)
@@ -257,13 +321,14 @@ def test_all_e4m3_weights_through_mma(nan_codes, routed):
 
 @pytest.mark.parametrize("all_codes", [False, True])
 @pytest.mark.parametrize("weighted", [False, True])
-def test_full_down_tails(monkeypatch, all_codes, weighted):
+@pytest.mark.parametrize("pair", [(3, 4), (2, 5)])
+def test_full_down_tails(monkeypatch, all_codes, weighted, pair):
     from tessera import sm86_regdirect as rd
 
     if all_codes:
-        weight, decoded, scale = all_code_down(True)
+        weight, decoded, scale = all_code_down(True, pair)
     else:
-        weight, ref, planes = case(2, 1)
+        weight, ref, planes = case(2, 1, pair)
         decoded, scale = ref[0, 0].view(torch.float8_e4m3fn), planes["wscale"][0, 0]
     x = torch.eye(decoded.size(-1), dtype=torch.float16)[:100]
     rw = (torch.arange(100) % 7 + 1).float() / 8 if weighted else None
@@ -279,11 +344,119 @@ def test_full_down_tails(monkeypatch, all_codes, weighted):
         torch.testing.assert_close(full, reference, rtol=0, atol=0, equal_nan=True)
 
 
-def test_dense_activation_widening_bits():
+@pytest.mark.parametrize("count", [0, 1, 513])
+def test_dense_activation_widening_bits(count):
     from tessera import sm86_regdirect as rd
 
     codes = torch.arange(256, dtype=torch.uint8).repeat(9).roll(3).reshape(18, 128)
     expected = codes.view(torch.float8_e4m3fn).half().view(torch.int16).int() & 65535
     expected[codes == 127], expected[codes == 255] = 0x7e00, 0xfe00
-    bits = rd._widen_rows(codes.cuda()).cpu().view(torch.int16).int() & 65535
+    arrivals = torch.full((count,), -1, device="cuda", dtype=torch.int32)
+    bits = rd._widen_rows(codes.cuda(), arrivals).cpu().view(torch.int16).int() & 65535
     assert torch.equal(bits, expected)
+    assert not arrivals.count_nonzero().item()
+
+
+@pytest.mark.parametrize("two_term", [False, True])
+def test_gate_nan(two_term):
+    from tessera import sm86_regdirect as rd
+
+    _, ref, planes = case(0, 1)
+    scales = planes["wscale"].clone()
+    scales[0, 0, 0] = scales[0, 1, 1] = float("nan")
+    weight = rd.prepare(**dict(planes, wscale=scales), device="cuda")
+    x = torch.ones(1, ref.size(-1), dtype=torch.float16)
+    gate, up = (ref[0].view(torch.float8_e4m3fn).double() @ x[0].double() * scales[0]).bfloat16().float()
+    g = gate.clamp(max=3.5)
+    expected = (g / (1 + (-g).exp()) * up.clamp(-3.5, 3.5)).bfloat16()
+    x = with_zero_row(x.cuda())
+    args = dict(a_mode="fp16")
+    if two_term:
+        x = x.to(torch.float8_e4m3fn)
+        scale = torch.ones(1, device="cuda")
+        args = dict(a_mode="e4m3", a_scale=scale, x_lo=x, a_scale_lo=0 * scale)
+    out = rd.forward(weight, x, limit=3.5, **args)
+    torch.testing.assert_close(out[0].cpu(), expected, rtol=0, atol=0, equal_nan=True)
+
+
+@pytest.mark.parametrize("field", ["x", "a_scale", "route_weight", "x_lo", "x_lo_fp8", "a_scale_lo", "wscale"])
+def test_negative_input_views(field):
+    from tessera import sm86_regdirect as rd
+
+    weight, ref, planes = case(2, 1)
+    x = with_zero_row(torch.eye(1, ref.size(-1), dtype=torch.float16, device="cuda"))
+    scale = torch.ones(1, device="cuda")
+    args = dict(a_mode="fp16", route_weight=scale)
+    expected = -(ref[0, 0, :, 0].view(torch.float8_e4m3fn).float() * planes["wscale"][0, 0])
+    if field == "wscale":
+        weight = rd.prepare(**dict(planes, wscale=planes["wscale"].cuda()._neg_view()), device="cuda")
+        assert not weight._planes[-1].is_neg()
+    elif field in ("x_lo", "x_lo_fp8", "a_scale_lo"):
+        codes = x.to(torch.float8_e4m3fn).view(torch.uint8)
+        x = torch.zeros_like(codes)
+        args.update(a_mode="e4m3", a_scale=scale, x_lo=codes, a_scale_lo=scale)
+        if field == "x_lo_fp8":
+            field = "x_lo"
+            x = x.view(torch.float8_e4m3fn)
+            args[field] = codes.view(torch.float8_e4m3fn)._neg_view()
+        elif field == "x_lo":
+            # The logical uint8 view holds the E4M3 bytes for the negative identity.
+            args[field] = (codes ^ 128).neg()._neg_view()
+        else:
+            args[field] = scale._neg_view()
+        assert args[field].is_neg()
+    elif field == "x":
+        x = x._neg_view()
+    elif field == "a_scale":
+        x = x.to(torch.float8_e4m3fn)
+        args.update(a_mode="e4m3", a_scale=scale._neg_view())
+    else:
+        args["route_weight"] = scale._neg_view()
+    actual = rd.forward(weight, x, **args)[0].cpu()
+    different = (actual != expected.bfloat16()).count_nonzero().item()
+    assert different == 0
+
+
+@pytest.mark.parametrize("splits", [1, 2])
+def test_residual_zero_scale_bits(splits):
+    from tessera import sm86_regdirect as rd
+
+    weight, raw, planes = case(2, 1)
+    w = raw[0, 0].view(torch.float8_e4m3fn).float()
+    # Z, S, then two negative high dots times +0. Both zero-product cases must keep -0.
+    hi = torch.zeros(4, w.size(1), dtype=torch.uint8)
+    lo = torch.zeros_like(hi)
+    hi[0, 1::2] = 0x80
+    hi[1, :2] = torch.tensor([0x7e, 0xfe])
+    lo[1, 1] = 0x80
+    hi[2:, 0] = 0xb8
+    lo[2, 0] = 0x38
+    sh = torch.tensor([0, 146, 0, 0], dtype=torch.int32).view(torch.float32)
+    sl = torch.tensor([0., 0., 0., 1.])
+    result = rd.forward(weight, with_zero_row(hi.cuda()), a_mode="e4m3", a_scale=sh.cuda(),
+                        x_lo=with_zero_row(lo.cuda()), a_scale_lo=sl.cuda(), splits=splits)
+    expected = (hi.view(torch.float8_e4m3fn).float() @ w.T) * sh[:, None] * planes["wscale"][0, 0]
+    assert expected[2:].signbit().any()
+    assert torch.equal(result.cpu().view(torch.int16), expected.bfloat16().view(torch.int16))
+
+
+@pytest.mark.parametrize("splits", [1, 2])
+def test_residual_fma_and_nonfinite_products(splits):
+    from tessera import sm86_regdirect as rd
+
+    _, raw, planes = case(2, 1)
+    weight = rd.prepare(**dict(planes, table=torch.full_like(planes["table"], 0x38),
+                               wscale=torch.ones_like(planes["wscale"])), device="cuda")
+    hi = torch.zeros(5, raw.size(-1), dtype=torch.float16, device="cuda")
+    lo = torch.zeros_like(hi)
+    hi[:, 0] = -1
+    lo[:, 0] = 3
+    lo[1, 0], lo[2, 0] = float("nan"), 0
+    sh = torch.full((5,), 3 + 2**-21, device="cuda")
+    sl = torch.full((5,), 1 + 2**-23, device="cuda")
+    sl[1], sl[2] = 0, float("inf")
+    result = rd.forward(weight, with_zero_row(hi.to(torch.float8_e4m3fn)), a_mode="e4m3", a_scale=sh,
+                        x_lo=with_zero_row(lo.to(torch.float8_e4m3fn)), a_scale_lo=sl, splits=splits)
+    # A separately rounded low product cancels the high term. FMA retains -2^-23.
+    assert (result[[0, 3, 4]] == -(2**-23)).all()
+    assert result[1:3].isnan().all()

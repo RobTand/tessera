@@ -43,9 +43,7 @@ permuted column order, so the K loop walks runs and cuts each into ``BLOCK_K``
 segments; a short segment is masked, never reordered.  ``rep.perm`` maps the
 permuted columns back to ``x``'s original ones.
 
-WHAT IS NOT HERE.  Grouped/MoE stacking (the next milestone; its API is
-published in the task interface).  This file is new and edits no shared
-module; the loader owns the bundle/dataclass extension.
+The grouped MoE kernel and its loader interface live in ``window_gemm_grouped``.
 """
 from __future__ import annotations
 
@@ -154,11 +152,11 @@ def _window_gemm_kernel(
     BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
     HAS_INIT: tl.constexpr, FP8: tl.constexpr, FP8_AS_F16: tl.constexpr,
 ):
-    pid_n = tl.program_id(0)
-    pid_m = tl.program_id(1)
+    pid_n = tl.program_id(0).to(tl.int64)
+    pid_m = tl.program_id(1).to(tl.int64)
     n0 = pid_n * BN
     g = n0 // TILE                     # BN divides TILE: one block is one tile
-    t = n0 - g * TILE                  # local first row inside the tile
+    t = (n0 % TILE).to(tl.int32)       # local first row inside the tile
 
     offs_n = n0 + tl.arange(0, BN)
     offs_m = pid_m * BM + tl.arange(0, BM)
@@ -169,10 +167,11 @@ def _window_gemm_kernel(
     acc = tl.zeros((BM, BN), dtype=tl.float32)
 
     for r in range(n_runs):
-        rate = tl.load(runs_ptr + r * 4 + 0)
-        col0 = tl.load(runs_ptr + r * 4 + 1)
-        ncols = tl.load(runs_ptr + r * 4 + 2)
-        word0 = tl.load(runs_ptr + r * 4 + 3)
+        run = runs_ptr + r.to(tl.int64) * 4
+        rate = tl.load(run)
+        col0 = tl.load(run + 1)
+        ncols = tl.load(run + 2).to(tl.int64)
+        word0 = tl.load(run + 3)
         CHUNK = 16 * rate              # words per column chunk (512 rows)
         tile_base = g * tile_words + word0
 
@@ -189,7 +188,7 @@ def _window_gemm_kernel(
                 length = tl.full((BN,), L, tl.int32)
             else:
                 # the first tile's opening is zero-padded; later tiles are not
-                length = tl.minimum(qq + g * TILE * rate, L)
+                length = tl.where(g == 0, tl.minimum(qq, L), L)
             qb = qq - L
             neg = qb < 0
             # stream word holding the first field bit, relative to `base`:
@@ -246,6 +245,24 @@ def _window_gemm_kernel(
         out_ptr + offs_m[:, None] * rows + offs_n[None, :],
         y.to(tl.bfloat16), mask=live_m[:, None] & live_n[None, :],
     )
+
+
+def _require_disjoint_out(out: torch.Tensor, prepared, **operands) -> None:
+    """Check the byte ranges of the contiguous output and the input views."""
+    start = out.data_ptr()
+    end = start + out.nbytes
+    for name, tensor in (vars(prepared) | operands).items():
+        if not isinstance(tensor, torch.Tensor) or not tensor.numel() or tensor.device != out.device:
+            continue
+        first = tensor.data_ptr()
+        if first >= end:
+            continue
+        size = tensor.nbytes
+        if not tensor.is_contiguous():
+            span = sum((n - 1) * stride for n, stride in zip(tensor.shape, tensor.stride()))
+            size = (span + 1) * tensor.element_size()
+        if start < first + size:
+            raise GrammarError(f"out overlaps {name}")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -357,6 +374,9 @@ class PreparedWindowGemm:
         else:
             x_in = x_perm
         e4m3_lut = e4m3_fp16_lut(self.device) if fp8_as_f16 else self.scale
+        if out is not None:
+            _require_disjoint_out(out, self, x=x, a_scale=a_scale, xq=x_in,
+                                  activation_scale=a, e4m3_lut=e4m3_lut)
         grid = (triton.cdiv(self.rows, bn), triton.cdiv(m, bm))
         _window_gemm_kernel[grid](
             self.words, self.table, self.codes, self.native, x_in, y,

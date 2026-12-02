@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from test_kda_probe_gate import _screen, probe
+from kda_probe_gate_support import _screen, probe as probe
 
 
 @pytest.mark.parametrize("fault", [None, "old", "new", "both", "subset", "extra"])

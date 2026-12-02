@@ -41,6 +41,8 @@ from tessera import routed_fused as rf                   # noqa: E402
 from tessera import routed_fused_e2m1 as fe              # noqa: E402
 from tessera.errors import GrammarError                  # noqa: E402
 
+from routed_fused_e2m1_support import _a_deq, _encode, _ref_weight, _ulp, _unit
+
 
 def _sm121() -> bool:
     return torch.cuda.is_available() and torch.cuda.get_device_capability() == (12, 1)
@@ -51,15 +53,10 @@ gpu = pytest.mark.skipif(not _sm121(), reason="the block-scaled FP4 instruction 
 E, H, I = 4, 512, 1280
 COUNTS = [1, 37, 64, 130]          # a single route, partial and whole superblocks
 TOP_K = 2
-L = 14
 #: q256 128 (rate 1), 448 (rates 3/4), 512 (rate 4), 960 (7/8), 1024 (rate
 #: 8): both one-run extremes, an even rate, and two two-run tables, one at
 #: the largest slot.
 Q256 = [128, 448, 512, 960, 1024]
-E2M1 = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
-                     -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0], dtype=torch.float64)
-
-
 # ----------------------------------------------------------------------------- CPU
 def test_activation_prefetch_defaults_off(monkeypatch):
     monkeypatch.delenv(fe.PREFETCH_ENV, raising=False)
@@ -240,7 +237,7 @@ def test_only_the_e2m1_library_takes_the_architecture_specific_target():
 
 @pytest.mark.parametrize("field", ["packed", "scales", "k_split"])
 def test_prequantized_dense_input_refuses_wrong_layout_before_native_launch(field):
-    from test_resident_tensor_protocol import _e2m1_role
+    from resident_tensor_protocol_support import _e2m1_role
 
     role, _tensors = _e2m1_role(1)
     packed = torch.zeros((1, role.cols // 2), dtype=torch.uint8)
@@ -257,7 +254,7 @@ def test_prequantized_dense_input_refuses_wrong_layout_before_native_launch(fiel
 
 
 def test_prequantized_empty_dense_input_keeps_supported_output_column_view():
-    from test_resident_tensor_protocol import _e2m1_role
+    from resident_tensor_protocol_support import _e2m1_role
 
     role, _tensors = _e2m1_role(1)
     packed = torch.empty((0, role.cols // 2), dtype=torch.uint8)
@@ -268,7 +265,7 @@ def test_prequantized_empty_dense_input_keeps_supported_output_column_view():
 
 
 def test_empty_bf16_dense_input_checks_the_output_view():
-    from test_resident_tensor_protocol import _e2m1_role
+    from resident_tensor_protocol_support import _e2m1_role
 
     role, _ = _e2m1_role(1)
     x = torch.empty((0, role.cols), dtype=torch.bfloat16)
@@ -356,44 +353,6 @@ def test_routed_owner_retires_counters_and_allocates_private_launch_counter(monk
         assert slot.device == moe.device and int(slot.item()) == 0
 
 
-# ----------------------------------------------------------------------------- GPU fixtures
-def _encode(rows, cols, q256, seed):
-    from tessera.alphabet import E2M1_GRID, tuple_grid
-    from tessera.export import encode_linear
-    from tessera.manifest import BodyKind, ScalePlaneKind
-
-    g = torch.Generator().manual_seed(seed)
-    w = (torch.randn(rows, cols, generator=g) * 0.02).cuda()
-    return encode_linear(w, grid=tuple_grid(E2M1_GRID, 2), q256=q256, body=BodyKind.WINDOW,
-                         scale_plane=ScalePlaneKind.LUT, window_bits=L).blob
-
-
-def _ref_weight(blob, cut):
-    """float64 ``[rows, cols]``: e2m1(code) * ue4m3(lut[nibble]), the global excluded."""
-    from tessera.alphabet import E2M1_GRID, tuple_grid
-    from tessera.decode import _decode_window
-    from tessera.lane_planes import lut_scale_bytes
-    from tessera.unit_artifact import parse_unit_artifact
-
-    unit = parse_unit_artifact(blob, device="cuda").unit
-    steps, cols = unit.body_bits.shape
-    n = 2 * steps
-    r0, r1 = cut if cut is not None else (0, n)
-    codes = _decode_window(unit, tuple_grid(E2M1_GRID, 2), torch.int64)
-    nib = torch.stack([codes >> 4, codes & 15], dim=1).reshape(n, cols)[r0:r1]
-    lut16 = lut_scale_bytes(unit.scale_lut, "cuda")
-    idx = unit.scale_refine.cuda().reshape(n, cols // int(unit.half)).long()[r0:r1]
-    sf = lut16[idx].view(torch.float8_e4m3fn).double().repeat_interleave(int(unit.half), dim=1)
-    return E2M1.cuda()[nib] * sf
-
-
-def _unit(blob, **cut):
-    from tessera.compact_prep import prepare_window_lut_compact
-    from tessera.unit_artifact import parse_compact_wire
-
-    return prepare_window_lut_compact(parse_compact_wire(blob, device="cuda", name="w"), device="cuda", **cut)
-
-
 def _bundle(blobs, part, **cut):
     from tessera.native_window_moe import WindowUnitAxis
     from tessera.window_gemm_grouped import prepare_grouped_window_gemm_from_soa
@@ -456,16 +415,6 @@ def _gs(x):
     return 448.0 * 6.0 / max(float(x.float().abs().max()), 1e-12)
 
 
-def _a_deq(x, gs):
-    """The activation the kernel multiplies: ``scaled_fp4_quant(x, gs)`` dequantised."""
-    from tessera.kernel_a4 import a4_quantize_activation
-
-    codes, sfa = a4_quantize_activation(x, torch.tensor(gs, dtype=torch.float32, device="cuda"))
-    c = codes.to(torch.int64)
-    nib = torch.stack([c & 15, c >> 4], dim=2).reshape(c.shape[0], -1)
-    return E2M1.cuda()[nib] * sfa.view(torch.float8_e4m3fn).double().repeat_interleave(16, dim=1)
-
-
 def _per_expert(w, a, expert_of_row):
     """float64 ``(a_r @ w_e(r).T, |a_r| @ |w_e(r)|.T)`` per row ``r``."""
     acc = torch.zeros(a.shape[0], w[0].shape[0], dtype=torch.float64, device="cuda")
@@ -475,10 +424,6 @@ def _per_expert(w, a, expert_of_row):
         acc[sel] = a[sel] @ w[e].T
         absacc[sel] = a[sel].abs() @ w[e].abs().T
     return acc, absacc
-
-
-def _ulp(v):
-    return torch.exp2(torch.floor(torch.log2(v.abs().clamp_min(2.0 ** -126))) - 7)
 
 
 def _check(got, ref, bound, exact, what):
@@ -678,6 +623,7 @@ def test_each_e2m1_run_table_against_the_reader(q256):
         sorted_rows = flat.argsort(stable=True)
         swiglu = ((g / (1.0 + torch.exp(-g))) * u)[sorted_rows].double()
         _check(act, swiglu, torch.zeros_like(swiglu), exact, "swiglu")
+
 
 
 @gpu
@@ -1040,6 +986,15 @@ def test_raw_window_launch_contract(library, routed, field):
         args["grid"] = torch.iinfo(torch.int32).max
         message = "work items"
     _check_raw_refusal(op, args, message)
+
+
+@gpu
+@pytest.mark.parametrize("routed,field", [(True, "x"), (True, "rw_sorted"),
+                                          (False, "wscale"), (False, "partial"), (False, "out")])
+def test_raw_window_refuses_negative_view(routed, field):
+    op, args = _raw_window("value", routed=routed, split=2)
+    args[field] = torch._neg_view(args[field])
+    _check_raw_refusal(op, args, field + ".*negative view")
 
 
 @gpu

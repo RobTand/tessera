@@ -65,8 +65,9 @@ __device__ inline float scaled(const Projection& p, const Weight& w, float dot, 
 __device__ inline void write(const Projection& p, int pos, int n, uint16_t gate, float y) {
     int slot = p.slot(pos);
     if (p.op == swiglu) {
-        float g = fminf(widen(gate), p.limit);
-        float u = fmaxf(fminf(widen(round_bf16(y)), p.limit), -p.limit);
+        float g = widen(gate), u = widen(round_bf16(y));
+        g = g > p.limit ? p.limit : g;
+        u = u > p.limit ? p.limit : (u < -p.limit ? -p.limit : u);
         p.out[int64_t(pos) * p.n + n] = round_bf16((g / (1.f + expf(-g))) * u);
     } else if (p.op == flat_pair) {
         auto* row = p.out + int64_t(slot) * (2LL * p.n);

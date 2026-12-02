@@ -267,7 +267,7 @@ def test_branch_inventory_serializes_actual_descriptor_and_bound(tmp_path):
 
 @pytest.mark.parametrize("role", ["target", "drafter"])
 def test_serving_class_counter_increments_only_after_return(monkeypatch, role):
-    from test_glm53_graphs import _install, _Model, TOPK
+    from glm53_graphs_support import _install, _Model, TOPK
     from tessera.serving import glm53_graphs as gg
     utils, Drafter, State = _install(monkeypatch)
     state = State()

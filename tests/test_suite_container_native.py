@@ -1,6 +1,7 @@
 """Native container authority, starting with independently known commands."""
 import copy
-import importlib.util
+from suite_flux_fixtures import NativeJobs
+from tests.merge_suite_support import _population
 import json
 import os
 import subprocess
@@ -431,10 +432,8 @@ def test_default_paired_cli_applies_gpu_options_only_to_gpu_arm(tmp_path, monkey
 @pytest.mark.parametrize('code', [0, 7])
 @pytest.mark.parametrize('broken', ['absent', 'truncated', 'wrong-type', 'unreadable', 'stdout'])
 def test_saved_native_failure_survives_unusable_publication(tmp_path, monkeypatch, code, broken):
-    spec = importlib.util.spec_from_file_location('review_merge_helpers', Path(merge.__file__).resolve().parents[1] / 'tests/test_merge_suite.py')
-    helpers = importlib.util.module_from_spec(spec); spec.loader.exec_module(helpers)
-    jobs = helpers._native_jobs(merge, monkeypatch)
-    world = jobs.add(tmp_path, 'x86', helpers._population('x86')['surface'])
+    jobs = NativeJobs(merge, monkeypatch)
+    world = jobs.add(tmp_path, 'x86', _population('x86')['surface'])
     positive = merge._resume('x86', merge.ARMS['x86'], tmp_path)
     assert merge._verdict([positive]).startswith('green on')
     world.code = code

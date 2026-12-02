@@ -325,7 +325,7 @@ def _merge(tmp_path, edit=None):
     receipt; ``edit`` then mutates part 1's identity.  The edits are what a
     real second part could differ by -- a different producer, a missing
     receipt, another batch schedule, another scale file."""
-    from test_serving_parts import _fixture
+    from serving_parts_support import _fixture
 
     source, paths = _fixture(tmp_path)
     for path in paths:
