@@ -662,9 +662,9 @@ Dense FP16 down can use 64 positions at RT = 8 without a K split. It does
 so when the smaller tiles need multiple waves and the larger tiles fill at
 least one CTA per SM in one resident wave. Each lane stages its own FP16
 fragments and the CTA writes its output directly.
-The launch fills one wave using the SM count, kernel occupancy and actual
-route-item count. Dense RT = 4 gate/up widens the E4M3 input once into an
-FP16 scratch tensor. The widening kernel also clears the split arrival counters.
+The planner uses the SM count, kernel occupancy and route-item count to choose K parts.
+Dense RT = 4 gate/up widens E4M3 input once into an FP16 scratch tensor.
+The widening kernel also clears the split arrival counters.
 The epilogue still applies the FP32 activation scale.
 Other E4M3 prefill kernels widen each tile in shared memory. FP16 uses a shared tile at RT = 2 and vector loads at RT = 4.
 Preparation selects the R3/R4 kernel when all active slots use those rates.
@@ -687,7 +687,9 @@ keep their single-term grouping. A one-tile superblock with up to four routes
 uses both terms. All other superblocks use the high term. The same MMA computes both terms
 in separate columns. Each term accumulates in FP32 through split reduction.
 The epilogue combines the scaled terms before applying the weight scale,
-SwiGLU or route weight, and BF16 rounding. This module has no serving-plugin entry.
+SwiGLU or route weight, and BF16 rounding. Gate/up clipping preserves NaNs.
+The launcher resolves negative input views before passing storage pointers to CUDA.
+The module runs as a standalone kernel. [RTX 3080 timing and occupancy](measurements/2026-12-02-sm86-regdirect-wave4-rtx3080.md)
 
 ## Standalone RDNA register-direct W4A8
 
