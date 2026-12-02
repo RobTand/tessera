@@ -17,18 +17,11 @@ from pathlib import Path
 import pytest
 
 from tessera._dev import surface_publication
+from suite_flux_fixtures import NativeJobs, _module
 from tests.merge_suite_support import _master_history, _population
 
 ROOT = Path(__file__).resolve().parents[1]
 TOOL = ROOT / "tools" / "merge_suite.py"
-
-
-def _module():
-    spec = importlib.util.spec_from_file_location("_merge_suite", TOOL)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    module.ARMS["x86"]["python"] = "/opt/test-cpu/bin/python"
-    return module
 
 
 def test_the_gpu_arm_carries_the_gate_and_the_cpu_arm_does_not():
@@ -960,13 +953,6 @@ def test_a_summary_line_that_counts_subtests_is_still_a_terminal_summary(line, e
 
 
 
-def _native_jobs(module, monkeypatch):
-    fixture = importlib.util.spec_from_file_location("native_suite_fixtures", ROOT / "tests/suite_flux_fixtures.py")
-    loaded = importlib.util.module_from_spec(fixture)
-    fixture.loader.exec_module(loaded)
-    return loaded.NativeJobs(module, monkeypatch)
-
-
 def _shard_receipt_caller():
     assert importlib.util.find_spec("tools.shard_receipt") is not None
     import tools.shard_receipt as shard_receipt
@@ -978,7 +964,7 @@ def _shard_receipt_caller():
 
 @pytest.fixture
 def native_shards(tmp_path, monkeypatch):
-    jobs = _native_jobs(_module(), monkeypatch)
+    jobs = NativeJobs(_module(), monkeypatch)
     expected = {"shard-a": "x86", "shard-b": "x86"}
 
     def add(counts=None, *, code=0, counted_index=0):
@@ -1084,7 +1070,7 @@ def test_shard_receipt_records_failures_and_errors_separately(
     ("missing-payload", "incomplete"), ("query", "incomplete"), ("jobspec", "incomplete")])
 def test_native_resume_binds_saved_id_command_source_and_publication(tmp_path, monkeypatch, mutation, phrase):
     merge = _module()
-    jobs = _native_jobs(merge, monkeypatch)
+    jobs = NativeJobs(merge, monkeypatch)
     world = jobs.add(tmp_path, "x86", _population("x86")["surface"])
     assert merge._verdict([merge._resume("x86", merge.ARMS["x86"], tmp_path)]).startswith("green on")
     launch = json.loads((world.directory / "launch.json").read_bytes())
@@ -1125,7 +1111,7 @@ def test_native_resume_binds_saved_id_command_source_and_publication(tmp_path, m
 
 @pytest.mark.parametrize("mutation", ["replacement", "unlink"])
 def test_native_resume_authenticates_one_read_snapshot(tmp_path, monkeypatch, mutation):
-    merge = _module(); jobs = _native_jobs(merge, monkeypatch)
+    merge = _module(); jobs = NativeJobs(merge, monkeypatch)
     world = jobs.add(tmp_path, "x86", _population("x86")["surface"], code=7)
     held = world.surface.read_bytes()
     original = merge._read_publication
@@ -1574,7 +1560,7 @@ def test_submit_time_master_is_unknown_for_a_legacy_resume(tmp_path, monkeypatch
 
 @pytest.mark.parametrize("mode", ["python", "deadline", "console"])
 def test_native_saved_command_keeps_the_existing_pytest_grammar(tmp_path, monkeypatch, mode):
-    merge = _module(); jobs = _native_jobs(merge, monkeypatch)
+    merge = _module(); jobs = NativeJobs(merge, monkeypatch)
     path = tmp_path / "surface.x86.json"
     command = ["/named/python", "-m", "pytest", "tests/test_a.py", "-n", "2", "--surface-json", str(path)]
     if mode == "deadline": command = merge._timed_command(command, 60)
@@ -1587,7 +1573,7 @@ def test_native_saved_command_keeps_the_existing_pytest_grammar(tmp_path, monkey
 
 
 def test_native_binding_keeps_subtest_summary_coverage(tmp_path, monkeypatch):
-    merge = _module(); jobs = _native_jobs(merge, monkeypatch)
+    merge = _module(); jobs = NativeJobs(merge, monkeypatch)
     world = jobs.add(tmp_path, "x86", _population("x86")["surface"])
     path = world.directory / "stdout"
     path.write_text(path.read_text().replace(" in 0.10s", ", 28 subtests passed in 0.10s"))

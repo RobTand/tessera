@@ -21,7 +21,7 @@ sys.path.insert(0, str(ROOT / "tests"))
 
 import fused_bound as fb
 
-from tools.tessera_construction_census import _checkpoint_name, _free_port
+from tools.projection_construction import _checkpoint_name, _free_port
 
 # These are bounded test shapes, not a serving construction contract.
 CASES = (
@@ -193,7 +193,7 @@ def _construct(row, world, rank):
           "quant_config": None, "prefix": row["prefix"]}
     kind = row["kind"]
     if kind == "mla_input":
-        from tools.tessera_construction_census import _set_default_torch_dtype
+        from tools.projection_construction import _set_default_torch_dtype
         with _set_default_torch_dtype()(torch.bfloat16):
             return cls(columns, sizes, quant_config=None, prefix=row["prefix"])
     if kind == "router":

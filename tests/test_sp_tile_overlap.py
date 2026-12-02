@@ -8,7 +8,7 @@ from types import SimpleNamespace as NS
 import pytest
 import torch
 
-from test_glm53_prefill import TwoRanks
+from glm53_prefill_support import TwoRanks
 from tessera.serving.glm53_prefill import SplitForcer
 from tessera.serving.sp_tile_overlap import (SiteOutputs, SpTileOverlap, SpTilePlan,
                                            make_pynccl_runner, pynccl_sp_decline, stock_post_pre_into)

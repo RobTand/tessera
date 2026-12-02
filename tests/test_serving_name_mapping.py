@@ -230,7 +230,7 @@ import json  # noqa: E402
 from pathlib import Path  # noqa: E402
 
 from mapper_probes import REPLAYED_FIELDS, SYNTHETIC_TABLES, probe_names  # noqa: E402
-from test_serving_construction import _census_module  # noqa: E402
+from serving_construction_support import _census_module  # noqa: E402
 from types import SimpleNamespace  # noqa: E402
 from tessera.serving.contract import (  # noqa: E402
     _MAPPER_FIELDS_REPLAYED, vllm_module_name)

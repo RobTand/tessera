@@ -78,7 +78,7 @@ def mixed_producer_inputs(tmp_path_factory):
     from tessera.export import encode_linear
     from tessera.historical_producer import load_historical_producer
     from tessera.serving_parts import source_identity
-    from test_cached_producer import _distinct_producer
+    from cached_producer_support import _distinct_producer
     from cached_producer_support import _exporter, STACK, DIM
 
     exporter = _exporter()

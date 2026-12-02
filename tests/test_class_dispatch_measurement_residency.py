@@ -8,7 +8,7 @@ import weakref
 import pytest
 
 torch = pytest.importorskip("torch")
-from test_routed_window_classes import allow_cpu, descriptors, projection
+from routed_window_classes_support import allow_cpu, descriptors, projection
 from tessera.native_window_moe import PackedWindowMoeBundles
 from tessera.serving.residency import resident_storage_bytes
 

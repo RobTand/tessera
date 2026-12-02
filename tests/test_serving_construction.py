@@ -16,7 +16,11 @@ from tessera.serving.contract import (
     construction_entry, construction_entry_from_receipt, load_serving_contract,
     normalise_module, require_stock_target_names, validate_serving_contract, vllm_module_name)
 
+from serving_construction_support import _census_module
+
 ROOT = Path(__file__).resolve().parents[1]
+
+
 RECEIPTS = [ROOT / entry["receipt"] for entry in
             load_serving_contract()["construction"]["architectures"]]
 
@@ -337,16 +341,6 @@ def test_a_dropped_name_is_still_a_refusal():
 
 
 # --- the census must not drop a mapper field on the way into the receipt ---
-
-
-def _census_module():
-    """The census tool, loaded by path: its top level is stdlib-only by design."""
-    import importlib.util
-    path = ROOT / "tools" / "tessera_construction_census.py"
-    spec = importlib.util.spec_from_file_location("tessera_construction_census", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
 
 
 def test_the_census_records_every_mapper_field_the_runtime_declares():
