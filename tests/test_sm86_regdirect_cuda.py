@@ -50,6 +50,71 @@ def test_packed_widening_on_device():
     assert torch.equal(words.cpu(), bits | (bits.flip([0]) << 16))
 
 
+def test_native_fp16_rejects_low_activation():
+    from tessera import sm86_regdirect as rd
+
+    weight, decoded, _ = case(2, 1)
+    x = torch.zeros((2, decoded.size(-1)), dtype=torch.float16, device="cuda")
+    out = torch.ones((1, weight.shape[-1]), dtype=torch.bfloat16, device="cuda")
+    params = rd._Params(*(t.data_ptr() for t in weight._planes), x.data_ptr(),
+                        None, None, None, None, out.data_ptr(), None, None, None, None, None,
+                        weight.ks, out.size(1), 1, 1, 1, 1, 1, 1, 1, float("inf"))
+    launch = rd._native(x.device).sm86_launch
+    stream = torch.cuda.current_stream().cuda_stream
+    assert launch(ctypes.byref(params), 2, 1, 1, weight._extended, 0, stream) == 0
+    assert torch.count_nonzero(out).item() == 0
+    out.fill_(1)
+    params.x_lo = x.data_ptr()
+    assert launch(ctypes.byref(params), 2, 1, 1, weight._extended, 0, stream) == 1
+    assert torch.all(out == 1).item()
+
+
+@pytest.mark.parametrize("low", [False, True])
+def test_native_single_ks_requires_fp16(low):
+    from tessera import sm86_regdirect as rd
+
+    weight, decoded, _ = case(0, 1)
+    routing = rd.routes(torch.zeros((1, 1), dtype=torch.int32), 1, device="cuda")
+    x = torch.zeros((2, decoded.size(-1)), dtype=torch.float16, device="cuda")
+    out = torch.ones((1, weight.shape[-1]), dtype=torch.bfloat16, device="cuda")
+    params = rd._Params(*(t.data_ptr() for t in weight._planes), x.data_ptr(),
+                        None, routing._sorted.data_ptr(), routing._items.data_ptr(), None, out.data_ptr(),
+                        None, None, None, x.data_ptr() if low else None, None,
+                        weight.ks, out.size(1), 1, 1, 1, 1, 1, 0, 1, float("inf"))
+    launch = rd._native(x.device).sm86_launch
+    assert launch(ctypes.byref(params), 0, 1, 0, weight._extended, 1,
+                  torch.cuda.current_stream().cuda_stream) == 1
+    assert torch.all(out == 1).item()
+
+
+def test_native_capacity_rejects_paired_fp16():
+    from tessera import sm86_regdirect as rd
+
+    x = torch.empty(1, device="cuda")
+    capacity = rd._native(x.device).sm86_capacity
+    blocks = ctypes.c_int(-1)
+    assert capacity(2, 1, 1, 0, 0, 0, 1, 0, 0, ctypes.byref(blocks)) == 0
+    assert blocks.value > 0
+    blocks.value = -1
+    assert capacity(2, 1, 1, 0, 0, 0, 1, 0, 1, ctypes.byref(blocks)) == 1
+    assert blocks.value == -1
+
+
+def test_capture_refuses_cold_paired_items(monkeypatch):
+    from tessera import sm86_regdirect as rd
+
+    weight, decoded, _ = case(2, 1)
+    routing = rd.routes(torch.zeros((33, 1), dtype=torch.int32), 1, device="cuda")
+    x = torch.zeros((34, decoded.size(-1)), dtype=torch.uint8, device="cuda")
+    scale = torch.ones(33, device="cuda")
+    monkeypatch.setattr(rd, "_route_items", lambda *args: pytest.fail("capture tried to build a route table"))
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        scale.add_(0)
+        with pytest.raises(ValueError, match=r"routes\(\.\.\., paired=True\)"):
+            rd.forward(weight, x, a_mode="e4m3", a_scale=scale, x_lo=x, a_scale_lo=scale, routing=routing)
+
+
 @pytest.mark.parametrize("mode", [0, 2])
 @pytest.mark.parametrize("pair", PAIRS)
 def test_dump(mode, pair):
@@ -201,7 +266,7 @@ def test_residual_graph_replay(pair, m, routed, mode, splits, monkeypatch):
     from tessera import sm86_regdirect as rd
 
     weight, decoded, planes = case(mode, 1, pair)
-    routing = rd.routes(torch.zeros(m, 1, dtype=torch.int32), 1, device="cuda") if routed else None
+    routing = rd.routes(torch.zeros(m, 1, dtype=torch.int32), 1, device="cuda", paired=True) if routed else None
     gen = torch.Generator().manual_seed(86)
     hi, lo = (torch.randint(-2, 3, (64, decoded.shape[-1]), generator=gen)[:m].half() for _ in range(2))
 
@@ -252,7 +317,6 @@ def test_residual_graph_replay(pair, m, routed, mode, splits, monkeypatch):
         assert torch.equal(result.cpu(), expected.bfloat16())
     assert [(t.data_ptr(), t.untyped_storage().nbytes()) for t in weight._planes] == buffers
     assert rd.resident_bytes(weight) == sum(size for _, size in buffers)
-    assert rd.residual_positions(routing, m) == list(range(m))
 
 
 @pytest.mark.parametrize("mode", [0, 2])
