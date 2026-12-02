@@ -309,17 +309,19 @@ def test_vision_constructor_hook_selects_only_named_prefixes(monkeypatch, call_s
         monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
     sys.modules["vllm.model_executor.layers.linear"].LinearBase = LinearBase
     selected_prefix = "visual.blocks.0.attn.qkv"
-    selected_config, supplied_config = object(), object()
     lookups = []
 
-    def selected_config_for(prefix):
-        lookups.append(prefix)
-        return selected_config if prefix == selected_prefix else None
+    class Config:
+        def _module_lookup(self, prefix):
+            lookups.append(prefix)
+            return prefix, {selected_prefix}, ()
 
-    monkeypatch.setattr(projection_routes, "_selected_config", selected_config_for)
-    projection_routes.install()
+    selected_config, supplied_config = Config(), object()
+    current = types.SimpleNamespace(quant_config=selected_config)
+    monkeypatch.setitem(sys.modules, "vllm.config", types.SimpleNamespace(get_current_vllm_config_or_none=lambda: current))
+    projection_routes.install(Config)
     constructor = LinearBase.__init__
-    projection_routes.install()
+    projection_routes.install(Config)
     assert LinearBase.__init__ is constructor
     for prefix, supplied, expected in ((selected_prefix, None, selected_config),
                                        ("visual.blocks.1.attn.qkv", None, None),

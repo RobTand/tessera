@@ -4761,7 +4761,7 @@ ts_py_library(
         "//src/tessera:serving/census",
         "//src/tessera:serving/census_plan",
         "//src/tessera:serving/compile_identity",
-        "//src/tessera:serving/config_cycle",
+        "//src/tessera:serving/config",
         "//src/tessera:serving/contract_cycle",
         "//src/tessera:serving/dense_ownership",
         "//src/tessera:serving/e4m3_prefill",
@@ -4783,12 +4783,14 @@ ts_py_library(
         "//src/tessera:serving/mla_prefill",
         "//src/tessera:serving/mla_sparse_sm120",
         "//src/tessera:serving/moe_route",
+        "//src/tessera:serving/mtp_draft_lifetime",
         "//src/tessera:serving/mtp_draft_shards",
         "//src/tessera:serving/native_a4",
         "//src/tessera:serving/native_ops",
         "//src/tessera:serving/nvfp4_moe_route",
         "//src/tessera:serving/nvfp4_route",
         "//src/tessera:serving/panel_baseline",
+        "//src/tessera:serving/projection_routes",
         "//src/tessera:serving/residency",
         "//src/tessera:serving/source_identity",
         "//src/tessera:serving/sp_tile_overlap",
@@ -6040,9 +6042,9 @@ ts_py_library(
         "//src/tessera:fused",
         "//src/tessera:metadata",
         "//src/tessera:serving/__init__",
-        "//src/tessera:serving/config_cycle",
         "//src/tessera:serving/contract_cycle",
         "//src/tessera:serving/dense_ownership",
+        "//src/tessera:serving/projection_routes",
     ],
 )
 
@@ -13221,9 +13223,10 @@ ts_py_library(
     deps = [
         "//src/tessera:__init__",
         "//src/tessera:serving/__init__",
-        "//src/tessera:serving/config_cycle",
+        "//src/tessera:serving/config",
         "//src/tessera:serving/contract_cycle",
         "//src/tessera:serving/lane",
+        "//src/tessera:serving/mtp_draft_lifetime",
         ":test_serving_dispatch_lib",
     ],
 )
@@ -14827,7 +14830,7 @@ ts_py_library(
         "//src/tessera:__init__",
         "//src/tessera:_dev/__init__",
         "//src/tessera:serving/__init__",
-        "//src/tessera:serving/config_cycle",
+        "//src/tessera:serving/config",
         "//src/tessera:serving/contract_cycle",
         "//src/tessera:serving/endpoint_runtime",
         "//src/tessera:serving/ext",
@@ -14838,6 +14841,7 @@ ts_py_library(
         "//src/tessera:serving/mla_sparse_sm120",
         "//src/tessera:serving/moe_route",
         "//src/tessera:serving/nvfp4_moe_route",
+        "//src/tessera:serving/projection_routes",
         "//tools:__init__",
         "//tools:check_wheel",
     ],
@@ -16673,7 +16677,7 @@ ts_py_library(
         "//src/tessera:metadata",
         "//src/tessera:projection",
         "//src/tessera:serving/__init__",
-        "//src/tessera:serving/config_cycle",
+        "//src/tessera:serving/projection_routes",
     ],
 )
 
@@ -22441,12 +22445,13 @@ ts_py_library(
         "//src/tessera:__init__",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/compile_identity",
-        "//src/tessera:serving/config_cycle",
+        "//src/tessera:serving/config",
         "//src/tessera:serving/contract_cycle",
         "//src/tessera:serving/endpoint_runtime",
         "//src/tessera:serving/flags",
         "//src/tessera:serving/glm53_graphs",
         "//src/tessera:serving/mla_sparse_sm120",
+        "//src/tessera:serving/projection_routes",
     ],
 )
 
@@ -22587,7 +22592,7 @@ ts_py_library(
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/backend",
         "//src/tessera:serving/bf16_route",
-        "//src/tessera:serving/config_cycle",
+        "//src/tessera:serving/config",
         "//src/tessera:serving/contract_cycle",
         "//src/tessera:serving/endpoint_runtime",
         "//src/tessera:serving/flags",
@@ -22596,8 +22601,10 @@ ts_py_library(
         "//src/tessera:serving/lane",
         "//src/tessera:serving/mla_sparse_sm120",
         "//src/tessera:serving/moe_route",
+        "//src/tessera:serving/mtp_draft_lifetime",
         "//src/tessera:serving/nvfp4_moe_route",
         "//src/tessera:serving/nvfp4_route",
+        "//src/tessera:serving/projection_routes",
         "//src/tessera:serving/telemetry",
     ],
 )
@@ -22768,12 +22775,13 @@ ts_py_library(
     deps = [
         "//src/tessera:__init__",
         "//src/tessera:serving/__init__",
-        "//src/tessera:serving/config_cycle",
+        "//src/tessera:serving/config",
         "//src/tessera:serving/endpoint_runtime",
         "//src/tessera:serving/flags",
         "//src/tessera:serving/glm53_graphs",
         "//src/tessera:serving/glm53_nope",
         "//src/tessera:serving/mla_sparse_sm120",
+        "//src/tessera:serving/projection_routes",
     ],
 )
 
@@ -23043,11 +23051,12 @@ ts_py_library(
     deps = [
         "//src/tessera:__init__",
         "//src/tessera:serving/__init__",
-        "//src/tessera:serving/config_cycle",
+        "//src/tessera:serving/config",
         "//src/tessera:serving/endpoint_runtime",
         "//src/tessera:serving/flags",
         "//src/tessera:serving/glm53_graphs",
         "//src/tessera:serving/mla_sparse_sm120",
+        "//src/tessera:serving/projection_routes",
     ],
 )
 
@@ -23155,7 +23164,7 @@ ts_py_library(
         "//experiments:glm_packed_moe_control_cycle",
         "//src/tessera:__init__",
         "//src/tessera:serving/__init__",
-        "//src/tessera:serving/config_cycle",
+        "//src/tessera:serving/config",
         "//src/tessera:serving/contract_cycle",
         "//src/tessera:serving/endpoint_runtime",
         "//src/tessera:serving/flags",
@@ -23164,6 +23173,7 @@ ts_py_library(
         "//src/tessera:serving/mla_sparse_sm120",
         "//src/tessera:serving/moe_route",
         "//src/tessera:serving/nvfp4_moe_route",
+        "//src/tessera:serving/projection_routes",
     ],
 )
 
@@ -23197,7 +23207,7 @@ ts_py_library(
     deps = [
         "//src/tessera:__init__",
         "//src/tessera:serving/__init__",
-        "//src/tessera:serving/config_cycle",
+        "//src/tessera:serving/config",
         ":test_serving_dispatch_lib",
         ":test_serving_moe_bf16_tp1_intake_lib",
         ":test_serving_moe_dispatch_lib",
@@ -23393,7 +23403,7 @@ ts_py_library(
         "//src/tessera:__init__",
         "//src/tessera:errors",
         "//src/tessera:serving/__init__",
-        "//src/tessera:serving/config_cycle",
+        "//src/tessera:serving/config",
         "//src/tessera:serving/contract_cycle",
         "//src/tessera:serving/lane",
         "//src/tessera:serving/weights_mapper",
@@ -23438,13 +23448,14 @@ ts_py_library(
         "//src/tessera:kernel_window_gemv",
         "//src/tessera:native_identity",
         "//src/tessera:serving/__init__",
-        "//src/tessera:serving/config_cycle",
+        "//src/tessera:serving/config",
         "//src/tessera:serving/contract_cycle",
         "//src/tessera:serving/endpoint_runtime",
         "//src/tessera:serving/ext",
         "//src/tessera:serving/flags",
         "//src/tessera:serving/glm53_graphs",
         "//src/tessera:serving/mla_sparse_sm120",
+        "//src/tessera:serving/projection_routes",
         "//src/tessera:serving/telemetry",
     ],
 )
@@ -23558,11 +23569,12 @@ ts_py_library(
     deps = [
         "//src/tessera:__init__",
         "//src/tessera:serving/__init__",
-        "//src/tessera:serving/config_cycle",
+        "//src/tessera:serving/config",
         "//src/tessera:serving/endpoint_runtime",
         "//src/tessera:serving/flags",
         "//src/tessera:serving/glm53_graphs",
         "//src/tessera:serving/mla_sparse_sm120",
+        "//src/tessera:serving/projection_routes",
     ],
 )
 
@@ -28593,11 +28605,12 @@ ts_py_library(
     deps = [
         "//src/tessera:__init__",
         "//src/tessera:serving/__init__",
-        "//src/tessera:serving/config_cycle",
+        "//src/tessera:serving/config",
         "//src/tessera:serving/endpoint_runtime",
         "//src/tessera:serving/flags",
         "//src/tessera:serving/glm53_graphs",
         "//src/tessera:serving/mla_sparse_sm120",
+        "//src/tessera:serving/projection_routes",
     ],
 )
 

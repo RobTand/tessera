@@ -1333,22 +1333,16 @@ ts_py_library(
 )
 
 ts_py_library(
-    name = "serving/config_cycle",
+    name = "serving/config",
     srcs = [
         "serving/config.py",
-        "serving/mtp_draft_lifetime.py",
-        "serving/projection_routes.py",
     ],
     deps = [
         ":__init__",
-        ":alphabet",
-        ":kernel_a4",
-        ":metadata",
         ":serving/__init__",
         ":serving/bf16_route",
         ":serving/compile_identity",
         ":serving/contract_cycle",
-        ":serving/e4m3_prefill",
         ":serving/fp8_route",
         ":serving/glm53_empty_rope",
         ":serving/glm53_graphs",
@@ -1357,9 +1351,10 @@ ts_py_library(
         ":serving/head_route",
         ":serving/lane",
         ":serving/moe_route",
-        ":serving/mtp_draft_shards",
+        ":serving/mtp_draft_lifetime",
         ":serving/nvfp4_moe_route",
         ":serving/nvfp4_route",
+        ":serving/projection_routes",
         ":serving/weights_mapper",
     ],
 )
@@ -1703,6 +1698,19 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "serving/mtp_draft_lifetime",
+    srcs = [
+        "serving/mtp_draft_lifetime.py",
+    ],
+    deps = [
+        ":__init__",
+        ":serving/__init__",
+        ":serving/head_route",
+        ":serving/mtp_draft_shards",
+    ],
+)
+
+ts_py_library(
     name = "serving/mtp_draft_shards",
     srcs = [
         "serving/mtp_draft_shards.py",
@@ -1791,6 +1799,21 @@ ts_py_library(
         ":serving/__init__",
         ":serving/contract_cycle",
         ":serving/timing_panel",
+    ],
+)
+
+ts_py_library(
+    name = "serving/projection_routes",
+    srcs = [
+        "serving/projection_routes.py",
+    ],
+    deps = [
+        ":__init__",
+        ":alphabet",
+        ":kernel_a4",
+        ":metadata",
+        ":serving/__init__",
+        ":serving/e4m3_prefill",
     ],
 )
 

@@ -527,7 +527,7 @@ class TesseraConfig(QuantizationConfig):
         from .glm53_shared_fold import install_for_current_config as install_shared_fold
         from .mtp_draft_lifetime import install_for_current_config
 
-        install_for_current_config()
+        install_for_current_config(__name__)
         install_glm53_prefill()
         install_shared_fold()
         install_empty_rope()

@@ -135,6 +135,7 @@ def test_every_test_is_in_its_bazel_package(head):
 
 @pytest.mark.parametrize('modules', [
     ('tessera/encode.py', 'tessera/lut_fused.py', 'tessera/tcq_fused.py'),
+    ('tessera/serving/config.py', 'tessera/serving/mtp_draft_lifetime.py', 'tessera/serving/projection_routes.py'),
 ])
 def test_modules_have_separate_bazel_libraries(head, modules):
     singletons = {row[0].removeprefix('src/') for row in head['components'] if len(row) == 1}
