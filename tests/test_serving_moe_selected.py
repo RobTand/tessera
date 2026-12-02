@@ -318,7 +318,7 @@ def test_native_window_constructor_refuses_expert_bias(original_wires, stub_runt
 @pytest.mark.parametrize("field,reason", [
     ("streamed", "resident"), ("tp", "TP1"), ("platform", "sm_121"),
     ("rocm", "sm_121"), ("family", "TESSERA_BF16"), ("rows", "128"),
-    ("rate", "rate"), ("shared_fold", "TESSERA_GLM53_FOLD_SHARED_ADD"),
+    ("rate", "rate"), ("fractional", "q256=896"), ("shared_fold", "TESSERA_GLM53_FOLD_SHARED_ADD"),
 ])
 def test_routed_fp8_t2_admission(stub_runtime, monkeypatch, field, reason):
     from tessera.metadata import FP8_T2
@@ -348,8 +348,8 @@ def test_routed_fp8_t2_admission(stub_runtime, monkeypatch, field, reason):
         kwargs.update(family="TESSERA_BF16", grid="BF16", q256=1792)
     elif field == "rows":
         kwargs["inter"] = 64
-    elif field == "rate":
-        kwargs["q256"] = 1536
+    elif field in ("rate", "fractional"):
+        kwargs["q256"] = 896 if field == "fractional" else 1536
     else:
         flags.reset_for_tests(glm53_shared_fold.FLAG)
         monkeypatch.setenv(glm53_shared_fold.FLAG, "1")

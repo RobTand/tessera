@@ -65,6 +65,19 @@ def test_routed_fp8_t2_pricing_backend(scope):
     assert price(backend="cuda") == expected
 
 
+def test_routed_fp8_t2_export_admission():
+    from tessera.errors import GrammarError
+
+    stack = "model.layers.0.mlp.experts"
+    shapes = {f"{stack}.0.{role}.weight": (256, 256) for role in export.EXPERT_PROJECTIONS}
+    config = {"hidden_size": 256, "moe_intermediate_size": 256, "num_experts": 1}
+    choice = {"grid": "E4M3", "q256": 1024, "activation_contract": FP8_T2}
+    assert stack in export.project_expert_plan(shapes, config, {stack: choice})["stacks"]
+    choice["unit_q256"] = {f"{stack}.0.down_proj": 896}
+    with pytest.raises(GrammarError, match="w2.*q256=896"):
+        export.project_expert_plan(shapes, config, {stack: choice})
+
+
 @pytest.mark.parametrize("grid,rung,operator", [("E2M1x2", 896, NVFP4_T2), ("E4M3", 1024, FP8_T2)])
 @pytest.mark.parametrize("routed", [False, True], ids=["dense", "routed"])
 @pytest.mark.parametrize("override", [False, True], ids=["strict", "override"])

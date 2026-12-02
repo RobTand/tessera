@@ -681,7 +681,8 @@ The epilogue rounds the high product to FP32 and combines the low product with a
 A finite zero contribution from the low term preserves the sign of the high product.
 Both activation modes use the same resident weight planes. Each T2 projection quantizes its own input, including the BF16 SwiGLU result before down.
 The native launch refuses lazy negative views of borrowed tensors. [GB10 measurements](measurements/2026-12-02-regdirect-routed-zero-fallback-t2-gb10.md)
-Each expert must spend exactly its class rung. A per-column (Bresenham) mixed rung splits k-steps and is refused by name.
+Each expert must spend exactly its class rung. Export and loader admission both check the encoder's Bresenham schedule.
+They name the group and q256 if the rate changes inside a fragment k-step.
 `kernel_window_gemv.unpack_tile_words` is the inverse of the tile-order repack that the bundles hold.
 The opaque operation `tessera::routed_regdirect_classes` takes nine planes per mode and accepts the two original scratch lists for call compatibility.
 Input weighting requires one route per token. The SwiGLU clamp preserves NaNs in both BF16-rounded projections.

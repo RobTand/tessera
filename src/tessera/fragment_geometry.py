@@ -2,6 +2,7 @@
 from math import ceil
 
 from .errors import GrammarError
+from .grammar import bresenham_rate_schedule, root_from_q256
 
 FRAGMENT_RATES = (2, 3, 4, 5)
 TILE_ROWS = 128
@@ -52,9 +53,14 @@ def require_routed_stack(hidden, intermediate, classes, tp_size):
         gate, up = span["q256"]["w13"]
         if gate != up:
             raise GrammarError("register-direct gate and up must share one rate schedule")
-        for rung in (gate, *span["q256"]["w2"]):
-            if not FRAGMENT_RATES[0] * 256 <= rung <= FRAGMENT_RATES[-1] * 256:
-                raise GrammarError(f"register-direct serves rates {FRAGMENT_RATES}, got q256={rung}")
+        for group, cols, groups in (("w13", hidden, 1), ("w2", intermediate, 2)):
+            rung = span["q256"][group][0]
+            try:
+                rates = bresenham_rate_schedule(root_from_q256(rung), cols, cap=None)
+                _, slots = ordered_slots(rates, cols, groups)
+                require_rate_profile(slots)
+            except GrammarError as exc:
+                raise GrammarError(f"register-direct {group} q256={rung}: {exc}") from exc
 
 
 def ordered_slots(rates, cols, groups):
