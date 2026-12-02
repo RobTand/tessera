@@ -64,8 +64,8 @@ extern "C" int rdna_launch_checks(char* out, size_t cap) {
             ++failures;
         }
     };
-    // WGP LDS occupancy: 2 * floor(cu_lds / bytes) matches hardware residency on every real
-    // rdna_regdirect LDS size (16/14/8/4/2 blocks/WGP) and is conservative at 16896 B (6 vs 7/WGP).
+    // WGP LDS occupancy: 2 * floor(cu_lds / bytes) matches measured hardware concurrency on probed
+    // rdna_regdirect LDS sizes and is conservative at 16896 B (6 vs 7/WGP measured on gfx1151).
     static_assert(blocks_per_wgp(16, 65536, lds_bytes(14, 1, true, false)) == 4);
     static_assert(blocks_per_wgp(16, 65536, lds_bytes(14, 2, true, false)) == 2);
     static_assert(blocks_per_wgp(16, 65536, lds_bytes(14, 1, false, false)) == 8);
@@ -106,7 +106,8 @@ extern "C" int rdna_launch_checks(char* out, size_t cap) {
     check_eq("cel_bal_dn_L14_M32", launch_shape(4096, 32, 8, 1, 88, 16, false, 256, 32, 16384, false, false).splits, 1);
     check_eq("cel_skew_dn_L12_M64", launch_shape(4096, 64, 8, 1, 88, 64, false, 256, 32, 4096, false, false).splits, 1);
     // Derive gfx1151 (20-WGP) capacities via blocks_per_wgp (Rule 3) so LDS limits stay pinned to
-    // the helper; the planner_l12/l14_small_lds rows cover 4608/16384 B budgets ahead of #2041.
+    // the helper; planner_gfx1151_dn_4608B_M1 and planner_gfx1151_dn_16384B_M1 cover 4608/16384 B
+    // budgets ahead of #2041.
     auto cap11 = [&](int alu, int lds) { return 20 * blocks_per_wgp(alu, 65536, lds); };
     check_eq("gfx1151_dn_L12_M64", launch_shape(4096, 64, 1, 1, 88, 0, false, cap11(8, 8704), 20, 8704, true, false).splits, 2);
     check_eq("planner_gfx1151_dn_4608B_M1", launch_shape(4096, 1, 1, 1, 88, 0, false, cap11(16, 4608), 20, 4608, true, false).splits, 4);
@@ -231,7 +232,7 @@ extern "C" int rdna_launch_checks(char* out, size_t cap) {
     check_eq("cache_spill_1MiB_rho12", choose_splits(64, SplitCostSpec{88, 1, 4096, 64, 32, 256, 32, 8, 1LL << 20, 0, 12, 1}), 1);
     check_eq("cache_fit_48MiB_rho6", choose_splits(64, SplitCostSpec{256, 1, 4096, 64, 32, 256, 32, 8, 48LL << 20, 4096, 6, 1}), 4);
     check_eq("cache_spill_1MiB_rho6", choose_splits(64, SplitCostSpec{256, 1, 4096, 64, 32, 256, 32, 8, 1LL << 20, 4096, 6, 1}), 1);
-    check_eq("paired_cache_fit_4MiB_pw1", choose_splits<false>(64, SplitCostSpec{256, 1, 4096, 64, 32, 256, 32, 8, 4LL << 20, 0, 12, 1}), 4);
+    check_eq("single_width_cache_fit_4MiB_pw1", choose_splits<false>(64, SplitCostSpec{256, 1, 4096, 64, 32, 256, 32, 8, 4LL << 20, 0, 12, 1}), 4);
     check_eq("paired_cache_fit_8MiB_pw2", choose_splits<false>(64, SplitCostSpec{256, 1, 4096, 64, 32, 256, 32, 8, 8LL << 20, 0, 12, 2}), 4);
     check_eq("paired_cache_spill_4MiB_pw2", choose_splits<false>(64, SplitCostSpec{256, 1, 4096, 64, 32, 256, 32, 8, 4LL << 20, 0, 12, 2}), 2);
     check_eq("routed_paired_cache_fit_8MiB_pw2", choose_splits<true>(64, SplitCostSpec{256, 1, 4096, 64, 32, 256, 32, 8, 8LL << 20, 0, 12, 2}), 4);
