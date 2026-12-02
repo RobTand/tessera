@@ -639,16 +639,16 @@ partials for each effective activation row. The planner requires
 Routed calls use `M_eff = min(routes, tile_width)`. Both projections incur
 the same factor, so their count cancels from the bound.
 
-The target is the smaller of resident capacity and four blocks per WGP.
+The routed split target is the smaller of resident capacity and four blocks per WGP.
 Four 128-thread blocks supply four Wave32 waves per SIMD on a four-SIMD WGP.
 Dense down halves a 64-row tile when its unsplit grid falls below four blocks
-per WGP. Dense calls with at most eight rows target resident capacity. When
-all routes fit one tile, the host plans for a single active expert and the
-device chooses the slice count from the actual number of tiles.
+per WGP. Dense calls target resident capacity up to the same traffic bound.
+When all routes fit one activation tile, the host plans a routed call for one
+active expert. The device chooses the slice count from the live tile count.
 
 Dense, routed and dump blocks stride over the flat grid of activation and
-output tiles. The grid launches one block per tile up to four resident block
-rounds per slice. Larger grids reuse blocks at resident capacity per slice.
+output tiles. Each K slice launches one block per tile up to the signed 32-bit
+X-grid limit. Beyond that limit, blocks stride at resident capacity per slice.
 A block copies a new physical code table only when its expert changes.
 Shared code tables and the activation-scale table load once per block.
 The device reads the live prefix before any shared-memory barrier. Surplus Y

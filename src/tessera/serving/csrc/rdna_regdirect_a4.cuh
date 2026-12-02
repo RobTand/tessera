@@ -74,11 +74,11 @@ inline LaunchShape launch_shape(int rows, int routes, int experts, int p, int gr
         int traffic_limit = (5LL * groups) / (8LL * effective_rows);
         int limit = traffic_limit < groups / 8 ? traffic_limit : groups / 8;
         int64_t plan_tiles = routed_bm && routes <= bm ? minimum * row_tiles : tiles;
-        splits = slice_count(plan_tiles, !routed_bm && routes <= 8 ? capacity : target, limit);
+        splits = slice_count(plan_tiles, routed_bm ? target : capacity, limit);
     }
-    // Give each tile a block for grids within four times resident capacity per slice.
+    // The command processor assigns each tile until the X grid exceeds the HIP limit.
     int64_t cap = capacity < splits ? 1 : capacity / splits;
-    return {mt, splits, target, tiles, unsigned(tiles <= simds_per_wgp * cap ? tiles : cap)};
+    return {mt, splits, target, tiles, unsigned(tiles <= INT32_MAX ? tiles : cap)};
 }
 
 }  // namespace tessera::rdna::a4

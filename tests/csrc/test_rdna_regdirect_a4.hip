@@ -45,14 +45,20 @@ int main() {
             assert(plan(64, rows[i], 256, 2).splits == gate[i]);
         }
         auto gate16 = plan(1408, 16, 256, 2);
-        assert(gate16.splits == (wgps == 20 ? 4 : 8));
+        assert(gate16.splits == 8);
         assert(plan(64, 0, 88, 1).blocks == 0);
         assert(plan(64, 1, 15, 1).splits == 1);
         auto balanced = launch_shape(4096, 20, 8, 1, 88, 16, false, wgps, [](int) { return 8; });
         assert(balanced.splits == 1 && balanced.blocks == balanced.tiles);
         auto large = launch_shape(4096, 1025, 8, 1, 88, 16, false, wgps, [](int) { return 8; });
-        assert(large.blocks == unsigned(8 * wgps));
+        assert(large.blocks == large.tiles);
     }
+    auto dump_grid = [&](int experts, int rows) {
+        return launch_shape(rows, 0, experts, 1, 8, 0, true, 20, resident);
+    };
+    assert(dump_grid(INT32_MAX, 64).blocks == INT32_MAX);
+    auto persistent = dump_grid(1 << 30, 128);
+    assert(persistent.tiles == int64_t(INT32_MAX) + 1 && persistent.blocks == 20 * 12);
     for (int tables : {1, 2}) {
         int budget = 32 * 8 / tables;
         auto plan = [=](int n, int m, int p, int g=32, int bm=0) {
@@ -300,7 +306,8 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
     a.x = ax.ptr; a.out = out.ptr + guard;
     if (E > 1) { a.offsets = off.ptr; a.sorted = sort.ptr; a.prefix = pre.ptr; }
     if (live_slices) {
-        shape.blocks = prefix.back();
+        // One X block must stride across N tiles and reload distinct expert tables.
+        shape.blocks = 1;
         shape.capacity = live_slices * prefix.back() * T;
     }
     const std::vector<float> unwritten(shape.splits == 1 ? 0 : partial_offset + shape.splits * P * routes * N, NAN);
