@@ -254,19 +254,21 @@ def agreed_source(record, workers):
         other = workers[name] if isinstance(workers[name], dict) else {}
         if not other:
             verdicts[name] = "reported no source identity"
-            disputed.append(name)
         elif not is_entry_bound(other):
             verdicts[name] = ("reported only an unbound entry identity, never "
                               "measured across the tests it ran")
-            disputed.append(name)
         elif other.get("verification") != "verified" or not other.get("sha256"):
+            reason = other.get("reason")
+            detail = reason.strip() if isinstance(reason, str) else ""
             verdicts[name] = "did not establish a verified source identity"
-            disputed.append(name)
+            if detail:
+                verdicts[name] += f". {detail}"
         elif other.get("sha256") != record.get("sha256"):
             verdicts[name] = "measured " + str(other["sha256"])[:12]
-            disputed.append(name)
         else:
             verdicts[name] = "agrees"
+            continue
+        disputed.append(name)
     if not disputed and record.get("verification") == "verified":
         return {**record, "workers": verdicts}
     return {**record, "verification": "unknown", "sha256": None,

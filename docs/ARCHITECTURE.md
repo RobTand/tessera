@@ -4953,6 +4953,9 @@ too late: the controller could observe completion and tear down a worker before
 its share reached disk, even while the aggregate and final identities were
 correct. Terminal summary writes only the controller or serial population now;
 every worker writes exactly once, including workers with no assigned tests.
+Pytest requires `--surface-json` to resolve outside the checkout to keep report
+files out of source measurements. If a worker cannot verify its source, the
+population includes the reason from its entry-bound measurement when available.
 The schema, named worker-share paths and `_keep_any_previous` retention rule
 are unchanged. An entry identity remains
 a seed and never establishes agreement: only an entry-BOUND record -- one
