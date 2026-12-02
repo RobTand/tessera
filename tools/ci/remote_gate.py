@@ -241,7 +241,7 @@ def run_request(args, full_shard=None, selected_shard=None):
         'commit_sha': args.checkout or args.head,
         # The runner image's Python 3.12 is the version Tessera's gate runs.
         'steps': [{'run': 'python3 ' + shlex.join(command)}],
-        'env': {'GIT_REPO_DEFAULT_BRANCH': 'master'},
+        'env': {'GIT_REPO_DEFAULT_BRANCH': 'master', 'PYTHONDONTWRITEBYTECODE': '1'},
         'platform_properties': {
             # The runner hosts only the Bazel client; tests go to remote execution.
             'EstimatedCPU': str(args.cpu),
