@@ -5,6 +5,18 @@
 
 struct Bounds { float lo = INFINITY, hi = -INFINITY; };
 
+struct PairedCollapseCase {
+    static constexpr int window = 14, routes = 12;
+    int projections, rows, capacity, planned, live, wgps;
+    int groups = 32, items = 2;
+};
+
+static constexpr PairedCollapseCase paired_width_boundary(bool gfx11) {
+    // The live grid needs three waves for four slices.
+    // FP32 partials fit the cost margin. Paired float2 partials exceed it.
+    return {1, 132, 16, 4, 1, gfx11 ? 20 : 32, gfx11 ? 116 : 84, 3};
+}
+
 // probe_atoms checks two FP32 epsilons per unit of absolute product mass on the actual GPU.
 // A term traverses at most ceil(G/S) atoms and S-1 round-to-nearest FP32 adds.
 static Bounds wmma_bounds(float dot, float mass, bool negative_zero, int k, int splits) {
@@ -173,6 +185,8 @@ extern "C" int rdna_launch_checks(char* out, size_t cap) {
     using tessera::rdna::make_split_cost_spec;
     using tessera::rdna::partial_cost_den;
     static_assert(partial_cost_den(true) == 12 && partial_cost_den(false) == 6);
+    static_assert(choose_splits<true>(64, SplitCostSpec{64, 1, 4096, 16, 32, 256}) == 1,
+                  "omitted rho_den must disable Split-K");
     static_assert(make_split_cost_spec(64, 2, 1408, 8, 20, 80, 32, 32768, true, true).rho_den == 12);
     static_assert(make_split_cost_spec(64, 2, 1408, 8, 20, 80, 32, 32768, true, true).partial_width == 2);
     static_assert(make_split_cost_spec(64, 2, 1408, 8, 32, 128, 32, 16384, false, false).rho_den == 6);
@@ -250,21 +264,39 @@ extern "C" int rdna_launch_checks(char* out, size_t cap) {
     check_eq("small_collapse_256", choose_splits<true>(256, make_split_cost_spec(64, 1, 2048, 16, 32, small.split_capacity, small.splits, 4096, false, false)), 1);
     check_eq("small_collapse_448", choose_splits<true>(448, make_split_cost_spec(64, 1, 2048, 16, 32, small.split_capacity, small.splits, 4096, false, false)), 1);
     check_eq("collapse_budget9", choose_splits<true>(9, make_split_cost_spec(32, 2, 132, 12, 32, 9, 2, 32768, false, false)), 1);
+    for (bool gfx11 : {true, false}) {
+        auto c = paired_width_boundary(gfx11);
+        int lds = lds_bytes(c.window, c.projections, gfx11, false);
+        auto shape = launch_shape(c.rows, c.routes, 4, c.projections, c.groups, 16, false,
+                                  c.capacity, c.wgps, lds, gfx11, true);
+        check_eq(gfx11 ? "paired_width_boundary.gfx1151.planned"
+                       : "paired_width_boundary.gfx1201.planned", shape.splits, c.planned);
+        auto live = [&](bool paired) {
+            auto spec = make_split_cost_spec(c.groups, c.projections, c.rows, c.routes, c.wgps,
+                                             c.capacity, shape.splits, lds, gfx11, paired);
+            return choose_splits<true>(c.items * ((c.rows + 63) / 64), spec);
+        };
+        check_eq(gfx11 ? "paired_width_boundary.gfx1151.single"
+                       : "paired_width_boundary.gfx1201.single", live(false), 4);
+        check_eq(gfx11 ? "paired_width_boundary.gfx1151.paired"
+                       : "paired_width_boundary.gfx1201.paired", live(true), c.live);
+    }
     check_eq("cel_bal_dn_L14_M32_live", choose_splits<true>(576, make_split_cost_spec(88, 1, 4096, 32, 32, 256, 32, 16384, false, false)), 1);
     check_eq("cel_skew_dn_L14_M16_h12", choose_splits<true>(320, make_split_cost_spec(88, 1, 4096, 16, 32, 256, 32, 16384, false, false)), 1);
     // Fail-closed and overflow-safe bounds on degenerate or INT32_MAX inputs.
     constexpr int big = std::numeric_limits<int>::max();
-    check_eq("invalid_tiles0", choose_splits(0, SplitCostSpec{64, 1, 4096, 16, 32, 256}), 1);
-    check_eq("invalid_cap0", choose_splits(64, SplitCostSpec{64, 1, 4096, 16, 32, 0}), 1);
-    check_eq("invalid_wgps0", choose_splits(64, SplitCostSpec{64, 1, 4096, 16, 0, 256}), 1);
-    check_eq("invalid_min_g0", choose_splits(64, SplitCostSpec{64, 1, 4096, 16, 32, 256, 32, 0}), 1);
+    check_eq("invalid_tiles0", choose_splits(0, make_split_cost_spec(64, 1, 4096, 16, 32, 256, 32, 0, true, false)), 1);
+    check_eq("invalid_cap0", choose_splits(64, make_split_cost_spec(64, 1, 4096, 16, 32, 0, 32, 0, true, false)), 1);
+    check_eq("invalid_wgps0", choose_splits(64, make_split_cost_spec(64, 1, 4096, 16, 0, 256, 32, 0, true, false)), 1);
+    check_eq("invalid_min_g0", choose_splits(64, SplitCostSpec{64, 1, 4096, 16, 32, 256, 32, 0, 0, 0, 12}), 1);
     check_eq("invalid_rho0", choose_splits(64, SplitCostSpec{64, 1, 4096, 16, 32, 256, 32, 8, 0, 0, 0, 1}), 1);
     check_eq("invalid_pw0", choose_splits(64, SplitCostSpec{64, 1, 4096, 16, 32, 256, 32, 8, 0, 0, 12, 0}), 1);
     check_eq("invalid_pw3", choose_splits(64, SplitCostSpec{64, 1, 4096, 16, 32, 256, 32, 8, 0, 0, 12, 3}), 1);
     check_eq("invalid_pw_neg", choose_splits<true>(16, SplitCostSpec{64, 1, 4096, 16, 32, 256, 32, 8, 0, 0, 12, -1}), 1);
-    check_eq("overflow_max_dims", choose_splits(64, SplitCostSpec{big, 2, big, big, 32, 256, 32}), 1);
-    check_eq("overflow_max_dims_routed", choose_splits<true>(64, SplitCostSpec{big, 2, big, big, 32, 256, 32}), 1);
-    check_eq("overflow_max_tiles", choose_splits(int64_t(big) * 64, SplitCostSpec{64, 1, 4096, 16, 32, 256}), 1);
+    auto big_spec = make_split_cost_spec(big, 2, big, big, 32, 256, 32, 0, true, false);
+    check_eq("overflow_max_dims", choose_splits(64, big_spec), 1);
+    check_eq("overflow_max_dims_routed", choose_splits<true>(64, big_spec), 1);
+    check_eq("overflow_max_tiles", choose_splits(int64_t(big) * 64, make_split_cost_spec(64, 1, 4096, 16, 32, 256, 32, 0, true, false)), 1);
     if (out && cap && used < cap) out[used] = '\0';
     return failures;
 }
@@ -653,13 +685,18 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
 }
 
 // Live device test for paired kernel_residual + reduce_splits_paired routed Split-K collapse:
-// mixed expert counts [9, 0, 3, 0] exercise single-term fallback (e0) and two-term active (e2)
-// in one launch across both planned=2->live=1 (zero partial writes) and planned=4->live=2
-// (slices 0..1 reduced, slices 2..3 untouched NaN).
-static void exercise_paired_collapse(int P, int N, int budget, int want_planned, int want_live) {
-    constexpr int L = 14, E = 4, G = 32, M = 4, top = 3, routes = M * top, guard = 4;
+// c.items == 2 uses expert counts [9, 0, 3, 0] (single-term fallback e0 + two-term active e2)
+// for planned=2->live=1 (zero partial writes) and planned=4->live=2 (slices 0..1 reduced,
+// slices 2..3 untouched NaN); c.items == 3 uses [9, 0, 2, 1] (single-term e0 + two-term e2, e3)
+// for the paired partial_width=1 vs 2 boundary (planned=4->live=1 when paired, live=4 if single).
+static void exercise_paired_collapse(PairedCollapseCase c) {
+    constexpr int L = PairedCollapseCase::window, E = 4, M = 4, routes = PairedCollapseCase::routes;
+    constexpr int top = routes / M, guard = 4;
+    const int P = c.projections, N = c.rows, G = c.groups, budget = c.capacity, want_live = c.live;
     const int NT = P, T = (N + 63) / 64, K = 16 * G, size = 1 << L;
-    const std::vector<int> ids{0, 0, 2, 0, 0, 0, 0, 2, 0, 0, 0, 2};
+    // c.items selects the routing table ([9, 0, 3, 0] for 2 live items; [9, 0, 2, 1] for 3).
+    std::vector<int> ids{0, 0, 2, 0, 0, 0, 0, 2, 0, 0, 0, 2};
+    if (c.items == 3) ids.back() = 3;
     std::vector<int> sorted(routes), offsets(E + 1, 0), prefix(E + 1, 0);
     for (int id : ids) ++offsets[id + 1];
     std::iota(sorted.begin(), sorted.end(), 0);
@@ -669,15 +706,15 @@ static void exercise_paired_collapse(int P, int N, int budget, int want_planned,
         offsets[e + 1] += offsets[e];
     }
     int bytes_per_block = lds_bytes(L, NT, gfx1151, false);
-    auto shape = launch_shape(N, routes, E, P, G, 16, false, budget, processors,
+    auto shape = launch_shape(N, routes, E, P, G, 16, false, budget, c.wgps,
                               bytes_per_block, gfx1151, true);
     int live = choose_splits<true>(
         int64_t(prefix.back()) * T,
         make_split_cost_spec(G, P, N, routes, shape.wgps, shape.split_capacity, shape.splits,
                              bytes_per_block, gfx1151, true));
-    if (shape.splits != want_planned || live != want_live) {
-        std::fprintf(stderr, "paired collapse P=%d N=%d budget=%d got planned=%d live=%d expected %d->%d\n",
-                     P, N, budget, shape.splits, live, want_planned, want_live);
+    if (prefix.back() != c.items || shape.splits != c.planned || live != want_live) {
+        std::fprintf(stderr, "paired collapse P=%d N=%d budget=%d got %d items and %d->%d splits, expected %d items and %d->%d splits\n",
+                     P, N, budget, prefix.back(), shape.splits, live, c.items, c.planned, want_live);
         std::exit(1);
     }
     std::mt19937 gen(4099 + 17 * P + N + budget);
@@ -960,10 +997,11 @@ int main() {
     for (int p : {1, 2}) exercise(14, 1, p, 1, 1, 0, false, true, INFINITY, 65, 132, true, 4, false, 0, false, 2);
     // M1: paired kernel_residual + reduce_splits_paired routed collapse (2->1 and 4->2) for V=4 and V=1.
     for (int p : {1, 2}) {
-        exercise_paired_collapse(p, 132, 6, 2, 1);
-        exercise_paired_collapse(p, 132, 12, 4, 2);
-        exercise_paired_collapse(p, 135, 12, 4, 2);
+        exercise_paired_collapse({p, 132, 6, 2, 1, processors});
+        exercise_paired_collapse({p, 132, 12, 4, 2, processors});
+        exercise_paired_collapse({p, 135, 12, 4, 2, processors});
     }
+    exercise_paired_collapse(paired_width_boundary(gfx1151));
     fp8_products();
     sums();
     std::printf("PASS exact_comparisons=%zu banded_comparisons=%zu peak_bf16_ulps=%d\n",
