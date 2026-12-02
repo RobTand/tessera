@@ -9,7 +9,7 @@ from types import SimpleNamespace as NS
 import pytest
 import torch
 
-from test_glm53_prefill import TwoRanks, _NoCuda, _ops, _run, _stack, stock_forward
+from glm53_prefill_support import TwoRanks, _NoCuda, _ops, _run, stock_forward
 from tessera.serving import glm53_prefill as gp
 
 

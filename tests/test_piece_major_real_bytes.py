@@ -14,7 +14,7 @@ from tessera.slicing import slice_unit
 from tessera.unit_artifact import build_unit_artifact, parse_unit_artifact
 from window_lut_reference import prepare_reference, window_blob
 from window_pack_reference import pack_bitstream
-from test_piece_major_preparation import emit, identity, preparation
+from piece_major_preparation_support import emit, identity, preparation as preparation
 
 
 DATA = Path(__file__).parent / "data/legacy"
