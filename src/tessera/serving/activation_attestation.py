@@ -416,8 +416,17 @@ def check_term_rows(terms, labels, singles, at):
 
 def _row_terms(contract, name, platform, generated, at):
     _keys(contract, at, {"vectors"})
-    if platform != "sm_" + generated["compute_capability"].replace(".", ""):
-        raise ValueError(f"{at}: platform disagrees with the measured CUDA compute_capability")
+    if re.fullmatch(r"gfx[0-9a-f]+", platform or ""):
+        backend = "rocm"
+        if generated["gcn_arch"] != platform:
+            raise ValueError(f"{at}: platform {platform!r} disagrees with gcn_arch {generated['gcn_arch']!r}")
+    elif re.fullmatch(r"sm_[0-9]+", platform or ""):
+        backend = "cuda"
+        capability = generated["compute_capability"]
+        if not re.fullmatch(r"[0-9]+\.[0-9]+", capability) or platform != "sm_" + capability.replace(".", ""):
+            raise ValueError(f"{at}: platform {platform!r} disagrees with compute_capability {capability!r}")
+    else:
+        raise ValueError(f"{at}: invalid row-term platform {platform!r}")
     if not re.fullmatch(r"[0-9a-f]{64}", generated["generator_sha256"]):
         raise ValueError(f"{at}: invalid generator_sha256")
     rows = row_term_probes(name)
@@ -426,18 +435,23 @@ def _row_terms(contract, name, platform, generated, at):
     if not isinstance(vectors, list):
         raise ValueError(f"{at}.vectors must be an array")
     by_id = {}
-    builds = set()
+    bindings = set()
     for v in vectors:
         _keys(v, at, {"id", "kind", "input_bf16_bits", "shape", "active_mask",
                       "backend", "op", "kernel_build", "terms"})
         ident = v["id"]
         if not isinstance(ident, str) or ident not in placements or ident in by_id:
             raise ValueError(f"{at}: duplicate or unknown row_terms_v1 id {ident!r}")
-        if v["kind"] != "row_terms_v1" or v["op"] != ROW_TERM_OPS[name] or v["backend"] != "cuda":
-            raise ValueError(f"{at}: invalid row_terms_v1 kind, op or backend")
+        if v["kind"] != "row_terms_v1":
+            raise ValueError(f"{at}.{ident}.kind must be row_terms_v1, got {v['kind']!r}")
+        if v["backend"] != backend:
+            raise ValueError(f"{at}.{ident}.backend must be {backend!r} for {platform}, got {v['backend']!r}")
+        op = v["op"]
+        if not isinstance(op, str) or not op.strip() or (backend == "cuda" and op != ROW_TERM_OPS[name]):
+            raise ValueError(f"{at}.{ident}.op {op!r} does not identify the {backend} operator for {name}")
         if not isinstance(v["kernel_build"], str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", v["kernel_build"]):
             raise ValueError(f"{at}.kernel_build must identify the loaded binary by SHA-256")
-        builds.add(v["kernel_build"])
+        bindings.add((op, v["kernel_build"]))
         labels = placements[ident]
         if (any(v[k] != val for k, val in _row_inputs(labels, rows, 64).items())
                 or not all(type(b) is bool for b in v["active_mask"])
@@ -460,15 +474,15 @@ def _row_terms(contract, name, platform, generated, at):
                         or not re.fullmatch("[0-9a-f]+", value)):
                     raise ValueError(f"{at}.{ident}.{field} has invalid bytes or length")
         by_id[ident] = v["terms"]
-    if by_id.keys() != placements.keys() or len(builds) != 1:
-        raise ValueError(f"{at}.vectors must cover the frozen placements from one kernel_build")
+    if by_id.keys() != placements.keys() or len(bindings) != 1:
+        raise ValueError(f"{at}.vectors must cover the frozen placements from one op and kernel_build")
     if name == FP8_T2:
         for label, high, low, scale in (("Z", "0080" * 32, "00" * 64, "00000000"),
                                         ("S", "7efe" + "00" * 62, "0080" + "00" * 62, "00000092")):
-            hi, lo = by_id[label]
-            if (hi["codes_hex"] != high or lo["codes_hex"] != low
-                    or hi["row_scale_f32_bits"] != [scale] or lo["row_scale_f32_bits"] != ["00000000"]):
-                raise ValueError(f"{at}.{label}: codes or row scales violate the FP8 zero-scale rule")
+            for i, (codes, bits) in enumerate(((high, scale), (low, "00000000"))):
+                for field, expected in (("codes_hex", codes), ("row_scale_f32_bits", [bits])):
+                    if by_id[label][i][field] != expected:
+                        raise ValueError(f"{at}.{label}.terms[{i}].{field} violates the FP8 zero-scale rule")
     for ident, labels in placements.items():
         check_term_rows(by_id[ident], labels, by_id, f"{at}.{ident}")
 
@@ -524,6 +538,7 @@ def validate_activation_quantizers(block: Any, *, platforms: Iterable[str],
                 f"the platform publishes, got {type(attestations).__name__}")
         served = set(cell_contracts.get(platform, ()))
         seen_images: set = set()
+        row_term_scopes = set()
         for index, entry in enumerate(attestations):
             validate_attestation(entry, served, require_image, f"{at}[{index}]",
                                  schema=block["schema"], platform=platform)
@@ -534,6 +549,12 @@ def validate_activation_quantizers(block: Any, *, platforms: Iterable[str],
                     "attested on this platform; two entries naming one image "
                     "is a shadowed attestation, not a second one")
             seen_images.add(image)
+            for name in entry["contracts"].keys() & ROW_TERM_OPS.keys():
+                backend = entry["contracts"][name]["vectors"][0]["backend"]
+                scope = (name, platform, backend)
+                if scope in row_term_scopes:
+                    raise ValueError(f"{at}[{index}] has duplicate row-term scope {scope!r}")
+                row_term_scopes.add(scope)
 
 
 def validate_attestation(entry: Any, served: set, require_image, at: str, *,
@@ -545,9 +566,12 @@ def validate_attestation(entry: Any, served: set, require_image, at: str, *,
     merge exactly when this passes it.
     """
     _keys(entry, at, frozenset({"generated", "contracts"}))
-    _keys(entry["generated"], at + ".generated", _GENERATED_KEYS)
+    generated_keys = _GENERATED_KEYS
+    if schema == ACTIVATION_QUANTIZER_V3_SCHEMA and (platform or "").startswith("gfx"):
+        generated_keys = generated_keys - {"compute_capability"} | {"gcn_arch"}
+    _keys(entry["generated"], at + ".generated", generated_keys)
     require_image(entry["generated"]["image"], at + ".generated.image")
-    for field in sorted(_GENERATED_KEYS - {"image"}):
+    for field in sorted(generated_keys - {"image"}):
         value = entry["generated"][field]
         if not isinstance(value, str) or not value:
             raise ValueError(f"{at}.generated.{field} must be a non-empty string")
@@ -556,7 +580,9 @@ def validate_attestation(entry: Any, served: set, require_image, at: str, *,
         raise ValueError(f"{at}.contracts must be a non-empty object")
     for name, contract in contracts.items():
         where = f"{at}.contracts[{name!r}]"
-        if name in ROW_TERM_OPS and schema == ACTIVATION_QUANTIZER_V3_SCHEMA:
+        if name in ROW_TERM_OPS:
+            if schema != ACTIVATION_QUANTIZER_V3_SCHEMA:
+                raise ValueError(f"{where} requires schema {ACTIVATION_QUANTIZER_V3_SCHEMA!r}, got {schema!r}")
             _row_terms(contract, name, platform, entry["generated"], where)
         else:
             _validate_contract(contract, name, served, where)

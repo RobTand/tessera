@@ -6694,7 +6694,10 @@ FP8 returns E4M3FN codes and unfloored FP32 dequantization scales.
 Projection replay keeps both terms separate.
 
 The `tessera.activation-quantizer.v3` block retains v2 static tables.
-Its `row_terms_v1` vectors encode inputs as flat row-major four-digit BF16 words.
+Each T2 operator has one receipt per platform and backend, across images.
+CUDA receipts bind an `sm_<digits>` platform to the measured `compute_capability` and a CUDA operator.
+ROCm receipts bind a `gfx<hex>` platform to the measured `gcn_arch` and a ROCm operator.
+The `row_terms_v1` vectors encode inputs as flat row-major four-digit BF16 words.
 Each term carries contiguous logical `codes_hex` and one eight-digit `row_scale_f32_bits` word per row.
 NVFP4 adds `group_scales_hex`. Each vector names the backend, op and SHA-256 of the loaded library.
 Retain that library for verification. A fresh CUDA build in the same image can have a different SHA-256.

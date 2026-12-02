@@ -45,6 +45,7 @@ from tessera.serving.activation_attestation import (
 from tessera.serving.contract import (
     contract_path,
     load_serving_contract,
+    validate_serving_contract,
     require_runtime_image,
 )
 import json
@@ -445,3 +446,98 @@ def test_two_term_probe_words_follow_the_frozen_boundaries():
             assert rows["A-"][i] == word - (i in midpoints)
             assert rows["A+"][i] == word + (i in midpoints)
     assert rows["F"] == (0x3a80, 0xba80, 0x39c0, 0xb9c0) + (0,) * 60
+
+
+FP8_T2 = "e4m3_per_row_unfloored_t2"
+
+
+def _fp8_receipt(payload):
+    return next(e for e in payload["activation_quantizers"]["platforms"]["sm_121"]
+                if FP8_T2 in e["contracts"])
+
+
+@pytest.mark.parametrize("label", ["Z", "S"])
+@pytest.mark.parametrize("term_index", [0, 1])
+@pytest.mark.parametrize("field", ["codes_hex", "row_scale_f32_bits"])
+def test_fp8_row_terms_refuse_one_changed_bit(contract, label, term_index, field):
+    payload = copy.deepcopy(contract)
+    validate_serving_contract(payload)
+    vectors = _fp8_receipt(payload)["contracts"][FP8_T2]["vectors"]
+    term = next(v for v in vectors if v["id"] == label)["terms"][term_index]
+    if field == "codes_hex":
+        term[field] = f"{int(term[field][:2], 16) ^ 1:02x}" + term[field][2:]
+    else:
+        term[field][0] = f"{int(term[field][0], 16) ^ 1:08x}"
+    with pytest.raises(ValueError, match=rf"{FP8_T2}.*{label}.*terms\[{term_index}\].{field}"):
+        validate_serving_contract(payload)
+
+
+def test_v3_accepts_a_second_backend_and_refuses_duplicate_operator_scope(contract):
+    payload = copy.deepcopy(contract)
+    entries = payload["activation_quantizers"]["platforms"]
+    amd = copy.deepcopy(_fp8_receipt(payload))
+    amd["contracts"] = {FP8_T2: amd["contracts"][FP8_T2]}
+    del amd["generated"]["compute_capability"]
+    amd["generated"].update(gcn_arch="gfx1151", device="synthetic AMD device",
+                            image="example/rocm@sha256:" + "a" * 64)
+    for vector in amd["contracts"][FP8_T2]["vectors"]:
+        vector.update(backend="rocm", op="example.hip.quantize_e4m3_t2")
+    entries["gfx1151"] = [amd]
+    validate_serving_contract(payload)
+    duplicate = copy.deepcopy(amd)
+    duplicate["generated"]["image"] = "example/other@sha256:" + "b" * 64
+    entries["gfx1151"].append(duplicate)
+    with pytest.raises(ValueError, match=f"duplicate.*{FP8_T2}.*gfx1151.*rocm"):
+        validate_serving_contract(payload)
+    entries["gfx1151"].pop()
+    amd["contracts"][FP8_T2]["vectors"][0]["backend"] = "cuda"
+    with pytest.raises(ValueError, match="gfx1151.*backend.*cuda"):
+        validate_serving_contract(payload)
+
+
+@pytest.mark.parametrize("field,value", [("backend", "rocm"), ("op", "wrong.cuda.op"),
+                                         ("kind", "row_terms_v2"), ("unknown_field", 1)])
+def test_v3_refuses_bad_vector_fields(contract, field, value):
+    payload = copy.deepcopy(contract)
+    validate_serving_contract(payload)
+    vector = _fp8_receipt(payload)["contracts"][FP8_T2]["vectors"][0]
+    vector[field] = value
+    with pytest.raises(ValueError, match=rf"sm_121.*{field}.*{value}" if field != "unknown_field" else field):
+        validate_serving_contract(payload)
+
+
+@pytest.mark.parametrize("schema", ["tessera.activation-quantizer.v2", "tessera.activation-quantizer.v4"])
+def test_row_terms_require_the_v3_schema(contract, schema):
+    payload = copy.deepcopy(contract)
+    validate_serving_contract(payload)
+    payload["activation_quantizers"]["schema"] = schema
+    with pytest.raises(ValueError, match="schema"):
+        validate_serving_contract(payload)
+
+
+def test_v3_refuses_two_images_claiming_the_same_cuda_operator(contract):
+    payload = copy.deepcopy(contract)
+    validate_serving_contract(payload)
+    duplicate = copy.deepcopy(_fp8_receipt(payload))
+    duplicate["contracts"] = {FP8_T2: duplicate["contracts"][FP8_T2]}
+    duplicate["generated"]["image"] = "example/other@sha256:" + "e" * 64
+    payload["activation_quantizers"]["platforms"]["sm_121"].append(duplicate)
+    with pytest.raises(ValueError, match=f"duplicate.*{FP8_T2}.*sm_121.*cuda"):
+        validate_serving_contract(payload)
+
+
+def test_v3_refuses_malformed_platform_even_if_the_receipt_matches(contract):
+    payload = copy.deepcopy(contract)
+    lane = payload["lane_eligibility"]["platforms"]
+    lane["sm_86"] = dict(copy.deepcopy(lane["gfx1151"]), backend="cuda", compute_capability=[8, 6])
+    del lane["sm_86"]["gcn_arch"]
+    entries = payload["activation_quantizers"]["platforms"]
+    receipt = copy.deepcopy(_fp8_receipt(payload))
+    receipt["generated"]["compute_capability"] = "8.6"
+    entries["sm_86"] = [receipt]
+    validate_serving_contract(payload)
+    lane["sm_8x"] = lane.pop("sm_86")
+    entries["sm_8x"] = entries.pop("sm_86")
+    receipt["generated"]["compute_capability"] = "8.x"
+    with pytest.raises(ValueError, match="platform.*sm_8x"):
+        validate_serving_contract(payload)
