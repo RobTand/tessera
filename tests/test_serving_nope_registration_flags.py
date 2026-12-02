@@ -41,7 +41,7 @@ def registry(monkeypatch):
            register_backend=register_backend)
     module("tessera.serving.config", TesseraConfig=object)
     module("tessera.serving.endpoint_runtime", install=lambda: None)
-    module("tessera.serving.projection_routes", install=lambda: None)
+    module("tessera.serving.projection_routes", install=lambda config_type: None)
     module("tessera.serving.glm53_graphs", install_operator_pin=lambda: None)
 
     for flag in (FLAG, MASK_FLAG):

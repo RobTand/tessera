@@ -69,7 +69,7 @@ def register() -> None:
 
     from .projection_routes import install as install_projection_routes
 
-    install_projection_routes()
+    install_projection_routes(TesseraConfig)
 
     # A Tessera GLM-5.3 graph serve resolves eager's operators (tessera#702
     # cause 1). Registered here because vLLM loads plugins before it builds

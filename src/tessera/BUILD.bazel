@@ -63,6 +63,19 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "_encode_tables",
+    srcs = [
+        "_encode_tables.py",
+    ],
+    deps = [
+        ":__init__",
+        ":alphabet",
+        ":errors",
+        ":trellis",
+    ],
+)
+
+ts_py_library(
     name = "alphabet",
     srcs = [
         "alphabet.py",
@@ -83,7 +96,7 @@ ts_py_library(
         ":__init__",
         ":alphabet",
         ":decode",
-        ":encode_cycle",
+        ":encode",
         ":errors",
         ":lane_planes",
         ":manifest",
@@ -111,7 +124,7 @@ ts_py_library(
         ":container",
         ":decode",
         ":diagonals",
-        ":encode_cycle",
+        ":encode",
         ":errors",
         ":fixture_build",
         ":grammar",
@@ -231,9 +244,10 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
+        ":_encode_tables",
         ":alphabet",
         ":diagonals",
-        ":encode_cycle",
+        ":encode",
         ":errors",
         ":grammar",
         ":manifest",
@@ -264,22 +278,23 @@ ts_py_library(
 )
 
 ts_py_library(
-    name = "encode_cycle",
+    name = "encode",
     srcs = [
         "encode.py",
-        "lut_fused.py",
-        "tcq_fused.py",
     ],
     deps = [
         ":__init__",
+        ":_encode_tables",
         ":alphabet",
         ":diagonals",
         ":errors",
         ":fixture_build",
         ":grammar",
+        ":lut_fused",
         ":manifest",
         ":scale_channel",
         ":scale_codec",
+        ":tcq_fused",
         ":trellis",
         ":window_viterbi",
     ],
@@ -535,7 +550,7 @@ ts_py_library(
         ":__init__",
         ":alphabet",
         ":decode",
-        ":encode_cycle",
+        ":encode",
         ":errors",
         ":grammar",
         ":lane_planes",
@@ -645,7 +660,7 @@ ts_py_library(
         ":__init__",
         ":alphabet",
         ":decode",
-        ":encode_cycle",
+        ":encode",
         ":errors",
         ":grammar",
         ":manifest",
@@ -681,6 +696,18 @@ ts_py_library(
     deps = [
         ":__init__",
         ":native_identity",
+    ],
+)
+
+ts_py_library(
+    name = "lut_fused",
+    srcs = [
+        "lut_fused.py",
+    ],
+    deps = [
+        ":__init__",
+        ":_encode_tables",
+        ":window_viterbi",
     ],
 )
 
@@ -1307,22 +1334,16 @@ ts_py_library(
 )
 
 ts_py_library(
-    name = "serving/config_cycle",
+    name = "serving/config",
     srcs = [
         "serving/config.py",
-        "serving/mtp_draft_lifetime.py",
-        "serving/projection_routes.py",
     ],
     deps = [
         ":__init__",
-        ":alphabet",
-        ":kernel_a4",
-        ":metadata",
         ":serving/__init__",
         ":serving/bf16_route",
         ":serving/compile_identity",
         ":serving/contract_cycle",
-        ":serving/e4m3_prefill",
         ":serving/fp8_route",
         ":serving/glm53_empty_rope",
         ":serving/glm53_graphs",
@@ -1331,9 +1352,10 @@ ts_py_library(
         ":serving/head_route",
         ":serving/lane",
         ":serving/moe_route",
-        ":serving/mtp_draft_shards",
+        ":serving/mtp_draft_lifetime",
         ":serving/nvfp4_moe_route",
         ":serving/nvfp4_route",
+        ":serving/projection_routes",
         ":serving/weights_mapper",
     ],
 )
@@ -1677,6 +1699,19 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "serving/mtp_draft_lifetime",
+    srcs = [
+        "serving/mtp_draft_lifetime.py",
+    ],
+    deps = [
+        ":__init__",
+        ":serving/__init__",
+        ":serving/head_route",
+        ":serving/mtp_draft_shards",
+    ],
+)
+
+ts_py_library(
     name = "serving/mtp_draft_shards",
     srcs = [
         "serving/mtp_draft_shards.py",
@@ -1765,6 +1800,21 @@ ts_py_library(
         ":serving/__init__",
         ":serving/contract_cycle",
         ":serving/timing_panel",
+    ],
+)
+
+ts_py_library(
+    name = "serving/projection_routes",
+    srcs = [
+        "serving/projection_routes.py",
+    ],
+    deps = [
+        ":__init__",
+        ":alphabet",
+        ":kernel_a4",
+        ":metadata",
+        ":serving/__init__",
+        ":serving/e4m3_prefill",
     ],
 )
 
@@ -1892,8 +1942,8 @@ ts_py_library(
         "shared_candidate.py",
     ],
     data = [
+        "_encode_tables.py",
         "decode.py",
-        "encode.py",
     ],
 )
 
@@ -1967,6 +2017,20 @@ ts_py_library(
         ":serving/__init__",
         ":serving/contract_cycle",
         ":structure",
+    ],
+)
+
+ts_py_library(
+    name = "tcq_fused",
+    srcs = [
+        "tcq_fused.py",
+    ],
+    deps = [
+        ":__init__",
+        ":_encode_tables",
+        ":alphabet",
+        ":trellis",
+        ":window_viterbi",
     ],
 )
 

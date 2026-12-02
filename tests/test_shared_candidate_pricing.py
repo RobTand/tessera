@@ -2,6 +2,7 @@
 import copy
 from contextlib import contextmanager
 from functools import lru_cache
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -13,7 +14,7 @@ from experiments.full_engine_resource_partition import (
     classify_allocations,
     derive_partition,
 )
-from tessera import decode, serving_parts
+from tessera import _encode_tables, decode, serving_parts
 from tessera.alphabet import E2M1_GRID, build_forest, tuple_grid
 from tessera.export import DEFAULT_CODE
 
@@ -50,10 +51,12 @@ def capture(distinct=False, rank=0, process_id=101):
                          "bytes": component["bytes"], "allocate_index": index,
                          "free_completed_index": None, "scope_stack": [], "observed_owners": [],
                          "observed_categories": [], "lifetime_scope": "outside_units"})
+            allocator = _encode_tables._subset_table if component["name"] == "subsets" else decode._replay_tables
+            code = allocator.__wrapped__.__code__
             views.append({"allocation_id": rows[-1]["allocation_id"], "class": "candidate", "unit": None,
                           "site": {"package": "plugin",
-                                   "relative": "encode.py" if component["name"] == "subsets" else "decode.py",
-                                   "name": "_subset_table" if component["name"] == "subsets" else "_replay_tables"},
+                                   "relative": Path(code.co_filename).relative_to(Path(decode.__file__).parent).as_posix(),
+                                   "name": code.co_name},
                           "reason": "no unit", "rule": "site:plugin"})
             storage.append(dict(component, address=address))
         observed.append({"group_id": group["group_id"], "members": group["members"], "components": storage})
@@ -99,6 +102,14 @@ def test_shared_manifest_and_dense_startup_agree(distinct, rank, process_id):
     ledger["identity"]["process_id"] += 1
     with pytest.raises(ValueError, match="shared.candidate.*process_id"):
         classify_allocations(ledger)
+
+
+def test_subset_table_rejects_a_foreign_allocation_site():
+    rows, views, dense = capture()
+    assert dense_startup_check(rows, views, dense, ready_index=20)["closed"]
+    views[2]["site"]["relative"] = "encode.py"
+    with pytest.raises(ValueError, match="table witness conflicts with allocation ownership/lifetime/site"):
+        dense_startup_check(rows, views, dense, ready_index=20)
 
 
 def _partition_capture():

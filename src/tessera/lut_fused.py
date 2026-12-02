@@ -72,6 +72,7 @@ from dataclasses import dataclass
 
 import torch
 
+from ._encode_tables import E4M3_NORMAL_BYTES, _lut_cost
 from .window_viterbi import _FUSED_UNAVAILABLE_REASON, _build_mul, fused_available
 
 __all__ = ["STATS", "SumPlan", "fused_available", "lut_swap_refusal", "position_costs",
@@ -523,8 +524,6 @@ def swap_passes_fused(targets: torch.Tensor, weights: torch.Tensor, table: torch
     ``lut_swap_refusal`` must have admitted the call.
     """
     import triton
-
-    from .encode import E4M3_NORMAL_BYTES, _lut_cost
 
     entries = table.numel()
     bracket = last - first
