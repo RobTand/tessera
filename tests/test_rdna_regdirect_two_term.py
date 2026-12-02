@@ -142,11 +142,6 @@ def test_two_term_checker_gfx1201_strict_and_gfx1151_bounds():
     torch = pytest.importorskip("torch")
     from csrc import check_rdna_regdirect_two_term as checker
 
-    counts_mixed = [8, 9, 15, 2]
-    ids_mixed = torch.repeat_interleave(torch.arange(len(counts_mixed)), torch.tensor(counts_mixed)).reshape(-1, 2)
-    assert checker.active_rows(ids_mixed).tolist() == [True] * ids_mixed.numel()
-    assert checker.active_rows(torch.zeros((9, 1), dtype=torch.long)).tolist() == [True] * 9
-
     oracle = checker.load_host_oracle()
     k = 112
     # Three output columns:
@@ -243,7 +238,7 @@ def test_positive_p2_k560_fixture_stays_unsaturated():
     rw = torch.ones(ids.shape)
     hi, lo = torch.randint(1, 7, (2, 4, 560)).to(torch.float8_e4m3fn)
     sh, sl = checker.fixture_scales(4, positive=True)
-    active = checker.active_rows(ids)
+    active = torch.ones(ids.numel(), dtype=torch.bool)
     single_ref = checker.two_term_reference(
         w, sw, hi, sh, None, None, torch.zeros_like(active), ids, rw, 0, 3.125,
         arch="gfx1201", splits=4, exp_device="cpu",
@@ -253,7 +248,3 @@ def test_positive_p2_k560_fixture_stays_unsaturated():
         arch="gfx1201", splits=4, exp_device="cpu",
     )[0]
     assert not torch.equal(single_ref, pair_ref)
-    tail_counts = [24, 2, 1, 1]
-    tail_ids = torch.repeat_interleave(torch.arange(len(tail_counts)), torch.tensor(tail_counts)).reshape(-1, 2)
-    tail_active = checker.active_rows(tail_ids)
-    assert tail_active.numel() == 28 and tail_active.all()

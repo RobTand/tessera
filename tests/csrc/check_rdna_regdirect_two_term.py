@@ -222,10 +222,6 @@ def reference(w, sw, acts, ids, rw, mode, limit, *, exp_device="cuda"):
     return out
 
 
-def active_rows(ids):
-    return torch.ones(ids.numel(), dtype=torch.bool, device=ids.device)
-
-
 def fixture_scales(rows, *, positive=False):
     # Positive-only K=560 sums are ~2000; power-of-two scaling keeps P=2 inside the active SwiGLU curve (< 3.125).
     divisors = (2048, 65536) if positive else (16, 512)
@@ -259,7 +255,7 @@ def check_case(args, w, sw, ids, rw, mode, dense, *, arch, oracle, comparisons,
     if require_split:
         assert pair_splits > 1, f"expected multi-slice Split-K for P={p} K={k} routes={ids.numel()}, got splits={pair_splits}"
 
-    active = active_rows(ids)
+    active = torch.ones(ids.numel(), dtype=torch.bool, device=ids.device)
     for rec in (zero_rec, pair_rec):
         if rec.scratch is not None:
             assert rec.scratch.shape[-1] == 2 * n
@@ -398,8 +394,7 @@ def main():
     tail_ids = torch.repeat_interleave(torch.arange(len(tail_counts)), torch.tensor(tail_counts))
     tail_ids = tail_ids[torch.randperm(len(tail_ids))].reshape(-1, 2)
     tail_rw = torch.randint(1, 16, tail_ids.shape).float() / 16
-    tail_active = active_rows(tail_ids)
-    assert int(tail_active.sum()) == tail_ids.numel()
+    tail_active = torch.ones(tail_ids.numel(), dtype=torch.bool, device=tail_ids.device)
     tail_ids_d, tail_rw_d = tail_ids.cuda(), tail_rw.cuda()
     for p in (1, 2):
         case_args, w, sw = fixture(len(tail_counts), p, 67, 112)
