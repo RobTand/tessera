@@ -3314,11 +3314,7 @@ def main():
     for stack, record in stack_plan.items():
         for unit in expert_work_units(stack, record):
             expert_units.setdefault(unit["source_tensor"], []).append(unit)
-    # ``attested_by`` is the routed_moe cells that cover the stack's rung
-    # (``contract.cell_covers_rung``: a census rung, or an allowable rung of
-    # one of the cell's run tables) -- the gate above read them, and the record says which
-    # (#135, principle 12).  Empty only under --allow-unserveable, where the
-    # manifest's ``serving_gate`` block carries the refusal beside it.
+    # Cite routed serving cells only when they cover both the activation operator and the rung.
     moe_records = {stack: {"family": record["family"], "activation_contract": record["activation_contract"], "grid": record["grid"].name,
                            "q256": record["q256"], "experts": record["experts"],
                            "expert_ids": record["expert_ids"],
