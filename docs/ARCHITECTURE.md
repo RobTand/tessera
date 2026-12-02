@@ -5707,6 +5707,13 @@ fixture outputs do too. New shipping structures still add ordinary fixtures
 and re-base the identity; baseline-neutral witnesses are only for newly found
 blind spots inside a structure the live identity already claimed to cover.
 
+The E2M1x2 identity fixtures cover the research WINDOW L12 recipe at q768 and
+the research TCQ recipe at q896. The served q896 witness uses `served_recipe`
+to encode the A4 WINDOW L14 wire with LUT16 scales. Its §1g
+`compatibility_baseline` records the SHA-256 of its encoded contribution at
+`22c6bf7e`. The witness contributes zero bytes at that baseline. A change to
+the L14 table alone changes the fixture ID.
+
 The LUT refit's `refit_gauss_seidel` and `refit_coupled_landing`
 admission gates share one pass-count-aware active-metric rule. Inner refits
 use `refit_metric`; the last uses `refit_metric_trailing`, inheriting the
