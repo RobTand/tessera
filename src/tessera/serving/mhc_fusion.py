@@ -241,6 +241,9 @@ def decline_reason(x: Any, residual: Any, post_layer_mix: Any, comb_res_mix: Any
         if not tensor.is_cuda or tensor.dtype != dtype or tensor.numel() != numel \
                 or not tensor.is_contiguous() or tensor.device != residual.device:
             return "dtype, device, layout or size is not the kernel's"
+    for name, tensor in (("x", x), ("residual", residual), ("fn", fn), ("norm_weight", norm_weight)):
+        if tensor.data_ptr() % 16:
+            return f"{name} requires 16-byte alignment"
     return None
 
 
@@ -275,11 +278,19 @@ def fused_post_pre(lib: MhcFusedLibrary, kernels: Any, x: Any, residual: Any, po
         residual_cur.data_ptr(), post_mix.data_ptr(), comb_mix.data_ptr(), layer_input.data_ptr(),
         part.data_ptr(), sqrsum.data_ptr(), tokens, int(splits),
         rms_eps, hc_pre_eps, hc_sinkhorn_eps, hc_post_mult_value, norm_eps, int(sinkhorn_repeat),
-        None if clocks is None else clocks.data_ptr(), 0)
+        None, 0)
     ctas = grid if grid is not None else default_grid(torch, dev)
     params.tm = tile if tile is not None else tile_tokens(tokens, ctas)
-    grid = min(-(-tokens // params.tm), ctas)
-    lib.launch(params, grid, torch.cuda.current_stream(dev).cuda_stream)
+    tiles = -(-tokens // params.tm)
+    if clocks is not None:
+        if (not isinstance(clocks, torch.Tensor) or not clocks.is_cuda or clocks.device != dev
+                or clocks.dtype != torch.int64 or not clocks.is_contiguous()
+                or clocks.numel() < tiles * 5 or clocks.data_ptr() % 8):
+            raise ValueError(f"clocks requires at least {tiles * 5} contiguous int64 elements "
+                             f"on {dev} with 8-byte alignment")
+        params.clocks = clocks.data_ptr()
+    with torch.cuda.device(dev):
+        lib.launch(params, min(tiles, ctas), torch.cuda.current_stream(dev).cuda_stream)
     return (residual_cur.view(*outer, HC_MULT, HIDDEN), post_mix.view(*outer, HC_MULT, 1),
             comb_mix.view(*outer, HC_MULT, HC_MULT), layer_input.view(*outer, HIDDEN))
 

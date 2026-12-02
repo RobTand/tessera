@@ -6,6 +6,7 @@ select a kernel, change a rate schedule, or apply row scales.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import ceil
 from typing import Literal
 
 import numpy as np
@@ -14,11 +15,23 @@ import torch
 from .errors import GrammarError
 from .wire import unpack_body
 
-__all__ = ["FragmentWire", "repack_codes", "repack_fragment", "decode_fragment"]
+__all__ = ["FRAGMENT_RATES", "history_lanes", "FragmentWire", "repack_codes", "repack_fragment", "decode_fragment"]
 
+FRAGMENT_RATES = (2, 3, 4, 5)
 _TILE_ROWS = 128
 _KSTEP = 32
 _WINDOW = 14
+
+
+def history_lanes(rate: int) -> int:
+    """Return the trailing lanes that supply the first window's incoming bits.
+
+    Four lanes hold two rows. R5 needs one such group. The eight-lane minimum
+    gives R5 the same four-row history layout as R3 and R4.
+    """
+    if rate not in FRAGMENT_RATES:
+        raise GrammarError(f"unsupported fragment rate {rate}, expected one of {FRAGMENT_RATES}")
+    return max(8, 4 * ceil((_WINDOW - rate) / (2 * rate)))
 
 
 @dataclass(frozen=True)
@@ -32,7 +45,8 @@ class FragmentWire:
     ``perm[s * 2 + p]`` for group p of unit k-step s.
     ``rates[s]`` gives the shared rate of that unit k-step.
 
-    A history unit stores only lanes 24..31, at word ``i * 8 + L - 24``.
+    A history unit stores the last ``h = history_lanes(rate)`` lanes
+    at word ``i * h + L - (32 - h)``.
     A data unit stores all lanes, at word ``i * 32 + L``.
     """
 
@@ -69,14 +83,14 @@ def _start_state(state: torch.Tensor | None, projections: int, cols: int, device
     return values
 
 
-def _step_rates(rates, cols: int, groups: int) -> list:
+def _step_rates(rates, cols: int) -> list[int]:
     if len(rates) != cols:
         raise GrammarError(f"{len(rates)} rates for {cols} fragment columns")
     step_rates = []
     for start in range(0, cols, _KSTEP):
         rate = rates[start]
-        if rate not in (3, 4):
-            raise GrammarError(f"rate {rate} is not R3 or R4 at k-step {start // _KSTEP}")
+        if rate not in FRAGMENT_RATES:
+            raise GrammarError(f"rate {rate} is not in {FRAGMENT_RATES} at k-step {start // _KSTEP}")
         if any(r != rate for r in rates[start:start + _KSTEP]):
             raise GrammarError(f"rate changes inside k-step {start // _KSTEP}")
         step_rates.append(rate)
@@ -117,7 +131,7 @@ def repack_codes(
         raise GrammarError("k-step permutation does not fit int16")
     if word_offset < 0:
         raise GrammarError("word_offset must be nonnegative")
-    step_rates = _step_rates(rates, cols, groups)
+    step_rates = _step_rates(rates, cols)
     device = codes.device
     state = _start_state(start_state, projections, cols, device)
     permutation = sorted(range(len(step_rates)), key=step_rates.__getitem__)
@@ -150,14 +164,14 @@ def repack_codes(
         # [slot, p, T, warp, g, row, t, j] -> [T, slot, warp, lane (g, t), field (p, j, row)]
         f = f.reshape(n, 2, n_tiles, 8, 8, 2, 4, 8).permute(2, 0, 3, 4, 6, 1, 7, 5).reshape(n_tiles, n, 8, 32, 32)
         tiles.append(_lane_words(f, rate).reshape(n_tiles, -1))
-        # history rows -4..-1 = the last four fields of the incoming state, lanes (6, t), (7, t)
-        tail = torch.stack([(st >> (k * rate)) & ((1 << rate) - 1) for k in (3, 2, 1, 0)], 2)   # [n, p, 4, 32]
-        tail = tail.reshape(n, 2, 2, 2, 4, 8).permute(0, 2, 4, 1, 5, 3).reshape(n, 8, 32)
+        lanes = history_lanes(rate)
+        shifts = torch.arange(lanes // 2 - 1, -1, -1, device=device) * rate
+        tail = (st.unsqueeze(2) >> shifts[:, None]) & ((1 << rate) - 1)
+        tail = tail.reshape(n, 2, lanes // 4, 2, 4, 8).permute(0, 2, 4, 1, 5, 3).reshape(n, lanes, 32)
         history.append(_lane_words(tail, rate).reshape(-1))
-        for s in range(n):
-            history_offsets.append(hcursor + s * 8 * rate)
+        history_offsets.extend(hcursor + s * lanes * rate for s in range(n))
         unit_offsets.append((tcursor, n, rate))
-        hcursor += n * 8 * rate
+        hcursor += n * lanes * rate
         tcursor += n * 8 * 32 * rate
         slot += n
     history_words, tile_words = hcursor, tcursor
@@ -193,7 +207,7 @@ def repack_fragment(
 
     ``rows`` is the row count of each projection. Gate and up use two planes,
     in that order, with the same per-column ``rates``. Down uses one plane.
-    Each 32-column group must have one rate, either R3 or R4.
+    Each 32-column group must have one rate from ``FRAGMENT_RATES``.
     The permutation sorts groups by rate and keeps their order within a rate.
     Down pairs successive sorted groups of the same rate. Each rate must
     therefore have an even group count. Down has cols / 64 unit k-steps.
@@ -213,7 +227,7 @@ def repack_fragment(
     groups = 1 if projection_group == "gate_up" else 2
     if rows <= 0 or cols <= 0 or cols % (_KSTEP * groups):
         raise GrammarError(f"fragment rows must be positive and cols must be a positive multiple of {32 * groups}")
-    _step_rates(rates, cols, groups)
+    _step_rates(rates, cols)
     projections = 2 if projection_group == "gate_up" else 1
     planes = (body_planes,) if isinstance(body_planes, bytes) else body_planes
     if len(planes) != projections:
@@ -247,9 +261,10 @@ def decode_fragment(fragment: FragmentWire, tables: torch.Tensor) -> torch.Tenso
     for slot, pair in enumerate(originals):
         rate = int(fragment.rates[slot])
         offset = int(fragment.history_offsets[slot]) - base
-        history = _unpack(words[offset:offset + 8 * rate], rate, 8)
+        lanes = history_lanes(rate)
+        history = _unpack(words[offset:offset + lanes * rate], rate, lanes)
         state = np.zeros((2, 32), dtype=np.int64)
-        for row in range(4):
+        for row in range(lanes // 2):
             state = (state << rate) | history[:, row]
         for tile in range(fragment.unit_offsets.shape[0]):
             for warp in range(fragment.unit_offsets.shape[2]):

@@ -1,6 +1,8 @@
 """Retained native build identity must be checked before compiler or dlopen."""
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import sys
+import threading
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -144,3 +146,126 @@ def test_ambiguous_mutation_selection_refused(native_build, selectors):
     with pytest.raises(ValueError):
         mla.MlaPrefillBuild(native_build.root, **selectors)
     assert native_build.calls == []
+
+
+def test_concurrent_cold_selections_share_only_their_own_recipe(native_build, monkeypatch):
+    selections = [False, False, True]
+    cold = threading.Barrier(len(selections))
+    worker = threading.local()
+    exists = Path.exists
+
+    def observe(path):
+        present = exists(path)
+        if path.name.endswith('.manifest.json') and not present and not getattr(worker, 'cold', False):
+            worker.cold = True
+            cold.wait(timeout=30)
+        return present
+
+    monkeypatch.setattr(Path, 'exists', observe)
+    with ThreadPoolExecutor(len(selections)) as pool:
+        builds = list(pool.map(lambda p0: mla.MlaPrefillBuild(native_build.root, p0_buffers=p0), selections))
+    assert native_build.calls == ['compile', 'compile']
+    assert builds[0].manifest == builds[1].manifest != builds[2].manifest
+    for build in builds:
+        assert build._read_retained() == build.manifest
+        assert (native_build.root / f'{build.name}.ninja').read_text().endswith(build.name)
+
+
+def test_interrupted_manifest_publication_can_retry(native_build, monkeypatch):
+    def interrupt(*args, **kwargs):
+        raise OSError('injected publication failure')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mla.json, 'dumps', interrupt)
+        with pytest.raises(OSError, match='publication failure'):
+            mla.MlaPrefillBuild(native_build.root)
+    assert not list(native_build.root.glob('*.manifest.json'))
+    build = mla.MlaPrefillBuild(native_build.root)
+    assert build._read_retained() == build.manifest
+
+
+def test_stale_build_ninja_from_another_selector_is_refused(native_build, monkeypatch):
+    def stale_compile(**kw):
+        root = Path(kw['build_directory'])
+        root.mkdir(parents=True, exist_ok=True)
+        path = root / (kw['name'] + '.so')
+        path.write_bytes(b'fake linked DSO')
+        (root / 'build.ninja').write_text('fake selected build recipe tessera_mla_prefill_otherselector00')
+        return str(path)
+
+    monkeypatch.setattr(mla, 'load', stale_compile)
+    with pytest.raises(RuntimeError, match='build.ninja does not describe'):
+        mla.MlaPrefillBuild(native_build.root)
+    assert not list(native_build.root.glob('*.manifest.json'))
+
+
+def test_retained_launch_configures_on_query_device(native_build, monkeypatch):
+    from contextlib import contextmanager
+
+    current = mla.torch.device('cuda:0')
+    query_device = mla.torch.device('cuda:1')
+
+    @contextmanager
+    def device(selected):
+        nonlocal current
+        previous, current = current, selected
+        try:
+            yield
+        finally:
+            current = previous
+
+    monkeypatch.setattr(mla.torch.cuda, 'device', device)
+    monkeypatch.setattr(mla.torch.cuda, 'current_stream', lambda dev: SimpleNamespace(cuda_stream=1))
+    lib = mla.MlaPrefillLibrary(native_build.root)
+    seen = []
+    lib.launch = lambda *args: seen.append(current) or 0
+    tensor = SimpleNamespace(device=query_device, shape=(65,2176), data_ptr=lambda: 16,
+                             stride=lambda dim: 1, element_size=lambda: 1)
+    lib.call(1, tensor, tensor, tensor, tensor, tensor)
+    assert seen == [query_device]
+    assert current == mla.torch.device('cuda:0')
+
+
+def test_retained_handles_serialize_native_configuration(native_build, monkeypatch):
+    from contextlib import nullcontext
+
+    device = mla.torch.device('cuda:0')
+    monkeypatch.setattr(mla.torch.cuda, 'device', lambda dev: nullcontext())
+    monkeypatch.setattr(mla.torch.cuda, 'current_stream', lambda dev: SimpleNamespace(cuda_stream=1))
+    active = threading.Event()
+    contender = threading.Event()
+    mutex = threading.Lock()
+
+    class Slot:
+        def __enter__(self):
+            if not mutex.acquire(blocking=False):
+                contender.set()
+                mutex.acquire()
+
+        def __exit__(self, *exc):
+            mutex.release()
+
+    monkeypatch.setattr(mla.MlaPrefillLibrary, '_launch_locks', {(device, 1): Slot()}, raising=False)
+    first, second = (mla.MlaPrefillLibrary(native_build.root) for _ in range(2))
+
+    def initialize(*args):
+        active.set()
+        assert contender.wait(30)
+        active.clear()
+        return 0
+
+    def reuse(*args):
+        overlap = active.is_set()
+        contender.set()
+        assert not overlap, 'two handles entered native configuration together'
+        return 0
+
+    first.launch, second.launch = initialize, reuse
+    tensor = SimpleNamespace(device=device, shape=(65,2176), data_ptr=lambda: 16,
+                             stride=lambda dim: 1, element_size=lambda: 1)
+    with ThreadPoolExecutor(2) as pool:
+        one = pool.submit(first.call, 1, *[tensor] * 5)
+        assert active.wait(30)
+        two = pool.submit(second.call, 1, *[tensor] * 5)
+        one.result()
+        two.result()

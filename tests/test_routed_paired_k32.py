@@ -37,9 +37,9 @@ def _mutate(text, old, new):
 def fresh_paired(monkeypatch):
     pytest.importorskip('torch')
 
-    def load(choice):
+    def load(choice, ring=0):
         monkeypatch.setenv('TESSERA_ROUTED_FUSED_PAIRED_K32', str(choice))
-        monkeypatch.setenv('TESSERA_ROUTED_FUSED_MMA8_A_RING', '0')
+        monkeypatch.setenv('TESSERA_ROUTED_FUSED_MMA8_A_RING', str(ring))
         monkeypatch.setenv('TESSERA_ROUTED_FUSED_MMA8_GATE_UP_B_PREFETCH', '0')
         name = 'tessera._paired_k32_control'
         spec = importlib.util.spec_from_file_location(name, SOURCE.parents[2] / 'routed_fused.py')
@@ -60,7 +60,8 @@ def _function_end(text, opening):
 
 
 @pytest.fixture(scope='module')
-def native_owner(tmp_path_factory):
+def native_owner(tmp_path_factory, request):
+    ring = getattr(request, "param", 0)
     text = SOURCE.read_text()
     marker = '__host__ __device__ constexpr bool paired_k32_scope('
     assert marker in text, 'native paired scope owner is absent before this feature'
@@ -94,7 +95,7 @@ int main(int argc, char** argv) {
 '''
     root = tmp_path_factory.mktemp('paired-native-owner')
     cpp, binary = root/'owner.cpp', root/'owner'
-    cpp.write_text(prefix + source + main)
+    cpp.write_text(f"#define TESSERA_ROUTED_FUSED_MMA8_A_RING {ring}\n" + prefix + source + main)
     compiler = shutil.which(os.environ.get('CXX', 'c++'))
     assert compiler, 'CPU source-owner regression requires a C++ compiler'
     result = subprocess.run([compiler, '-std=c++17', '-O0', str(cpp), '-o', str(binary)],
@@ -133,8 +134,9 @@ def test_unsupported_call_uses_original(native_owner, field, value):
     assert _run(native_owner,*args) == 0
 
 
-def test_python_resource_helper_matches_native(native_owner, fresh_paired):
-    rf = fresh_paired(0)
+@pytest.mark.parametrize("native_owner,ring", [(0, 0), (1, 1)], indirect=["native_owner"])
+def test_python_resource_helper_matches_native(native_owner, fresh_paired, ring):
+    rf = fresh_paired(0, ring)
     for mode in (0,2):
         for paired in (False,True):
             assert rf.launch_smem_bytes(mode,8,mma8=True,bm=128,paired=paired) == _run(native_owner,mode,int(paired))
