@@ -36,6 +36,17 @@ ALLOC = box_artifacts.path("shared_runs", "pq-continuous", "qwen06b", "alloc")
 MODEL = box_artifacts.path("models", "Qwen3-0.6B")
 
 
+@pytest.fixture
+def portable_prismaquant(tmp_path):
+    package = tmp_path / "prismaquant"
+    package.mkdir()
+    (package / "__init__.py").touch()
+    (package / "tessera_formats.py").write_text(
+        "from fractions import Fraction\n"
+        "def artifact_bpp(family, rung, *, shape): return Fraction(8) + Fraction(1, shape[0])\n")
+    return tmp_path
+
+
 def test_charged_bits_refuses_a_foreign_cached_accountant(package_roots):
     _, second = package_roots
     with pytest.raises(TesseraError, match="accounting source"):
@@ -498,8 +509,9 @@ def test_shared_expert_gate_up_is_the_exporters_fused_group_too():
         build(config, shapes, with_control=False)
 
 
-def test_the_unit_table_carries_the_shape_the_rate_was_charged_on(isolated_prismaquant_imports):
-    _plan, provenance = build(uniform_config(), one_layer_shapes(), prismaquant=PQ_TREE)
+def test_the_unit_table_carries_the_shape_the_rate_was_charged_on(
+        isolated_prismaquant_imports, portable_prismaquant):
+    _plan, provenance = build(uniform_config(), one_layer_shapes(), prismaquant=portable_prismaquant)
     rows = {u["qname"]: u for u in provenance["units"]}
     assert rows["model.layers.0.self_attn.q_proj"]["rows"] == 2048
     assert rows["model.layers.0.self_attn.k_proj"]["rows"] == 1024

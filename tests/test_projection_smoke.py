@@ -64,7 +64,8 @@ def test_cpu_dry_run_refuses_consumer_input_defects(artifact, defect):
 
 
 @pytest.mark.parametrize("defect", ["width", "dtype", "bias"])
-def test_cpu_dry_run_reads_and_refuses_bad_tensor_bytes(artifact, defect):
+def test_cpu_dry_run_reads_and_refuses_bad_tensor_bytes(tmp_path, defect):
+    artifact = smoke.prepare(tmp_path / "artifact")
     manifest = json.loads(artifact.read_text())
     row = next(r for r in manifest["modules"] if r["prefix"].startswith("visual."))
     file = artifact.parent / row["file"]
