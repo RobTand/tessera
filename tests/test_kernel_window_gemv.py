@@ -9,6 +9,7 @@ accumulation of ``(tile.float() * scale) @ x``.  A one-hot ``x`` is exact.
 """
 
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -206,6 +207,31 @@ def test_synthetic_decode_is_the_definition(rates_spec, rows):
 
 
 @cuda
+def test_native_gemv_refuses_rate_three_item():
+    # A device trap invalidates the context. Build in the parent so the child
+    # timeout bounds only the trap probe, never a cold extension compile.
+    _kg()._ext()
+    probe = """
+import torch
+from tessera import kernel_window_gemv as kg
+x = torch.ones(1, 1, dtype=torch.bfloat16, device="cuda")
+unit = kg.prepare_value_unit(x.to(torch.uint8), (4,), 14, x.new_ones(1 << 14))
+assert kg.window_gemv(unit, x).item() == 1
+unit.items[:, 1] = 3
+print("launching rate 3", flush=True)
+kg.window_gemv(unit, x)
+torch.cuda.synchronize()
+"""
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path))
+    result = subprocess.run([sys.executable, "-c", probe], env=env, capture_output=True, text=True, timeout=60)
+    assert "launching rate 3" in result.stdout, result.stderr
+    assert result.returncode != 0, "the native GEMV returned normally for a rate-3 item"
+    assert any(message in result.stderr.lower() for message in (
+        "illegal instruction", "launch failure", "device-side assert", "queue error",
+    )), result.stderr
+
+
+@cuda
 def test_prepare_refuses_rate_three_and_names_the_fallback():
     kg = _kg()
     body, codes = _synthetic(512, 8, (3,) * 8)
@@ -399,6 +425,29 @@ def test_value_family_bf16_table():
     onehot = torch.zeros(1, cols, device="cuda", dtype=torch.bfloat16)
     onehot[0, j] = 1
     assert torch.equal(kg.window_gemv(unit, onehot)[0], w[:, j])
+
+
+@cuda
+def test_split_k_scales_after_cancellation():
+    kg = _kg()
+    rows, cols = 512, 2048
+    x = torch.zeros(1, cols, dtype=torch.bfloat16, device="cuda")
+    unit = kg.prepare_value_unit(
+        torch.zeros(rows, cols, dtype=torch.uint8, device=x.device), (4,) * cols, L,
+        x.new_ones(1 << L), scale=x.new_full((rows,), 4, dtype=torch.float32),
+        plan=kg.Plan(cols_per_item=1024, balanced=False),
+    )
+    kg.window_gemv(unit, x)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        y = kg.window_gemv(unit, x)
+    x[0, 0], x[0, 1024] = 2.0**127, -(2.0**127)
+    graph.replay()
+    assert y[0, 0].item() == 0
+    assert torch.equal(y, torch.zeros_like(y))
+    x[0, 0], x[0, 1024] = 1, 2
+    graph.replay()
+    assert torch.equal(y, torch.full_like(y, 12))
 
 
 @cuda
@@ -807,12 +856,8 @@ def test_the_out_instrument_accumulates_into_the_callers_buffer():
 
 @cuda
 def test_an_eight_row_plan_refuses_rate_one_at_small_m():
-    """Plan(rpl=8) at M=1/2 reaches ``run_item_if_lane<RPL=8, R=1>``, which is
-    compiled out: pre-#240 the launch silently accumulated nothing from every
-    rate-1 column (a uniform rate-1 unit returned all zeros).  The resolved
-    rpl must refuse the pair by name instead -- on the explicit ``with_plan``
-    route and on ``default_plan(M=4)``'s rpl=8 alike -- while the same unit
-    still serves M<=2 on its 16-row plan."""
+    """Refuse a rate-1 column by name when the plan selects eight rows per lane.
+    The same unit can run on its 16-row plan at M=1 and M=2."""
     kg = _kg()
     rows, cols = 512, 48
     rates = tuple((1, 4)[c % 2] for c in range(cols))
