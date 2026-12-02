@@ -494,6 +494,44 @@ def test_native_gemv_refuses_invalid_storage(field, dtype, alignment):
 
 
 @cuda
+@pytest.mark.parametrize("field", ["strided_words", "misaligned_words", "strided_perm",
+                                   "perm_dtype", "perm_length", "perm_rank", "perm_cpu"])
+def test_native_decode_refuses_invalid_operands(field):
+    kg = _kg()
+    body = torch.tensor([[1, 2]], dtype=torch.uint8, device="cuda")
+    rep = kg.repack_window_body(body, (4, 4))
+    table = torch.arange(1 << L, device=body.device).to(torch.uint8)
+    out = torch.empty_like(body)
+    runs = rep.runs.cpu()
+
+    def decode(words, perm):
+        kg._ext().window_decode(words, rep.tile_words, rep.n_tiles, runs, perm, table, L, out)
+
+    words, perm = rep.words, rep.perm
+    decode(words, perm)
+    assert torch.equal(out, body)
+    if field == "strided_words":
+        words = words.repeat_interleave(2)[::2]
+    elif field == "misaligned_words":
+        words = _offset_view(words)
+    elif field == "strided_perm":
+        perm = perm.repeat_interleave(2)[::2]
+    elif field == "perm_dtype":
+        perm = perm.long()
+    elif field == "perm_length":
+        perm = perm[:1]
+    elif field == "perm_rank":
+        perm = perm[None, :]
+    else:
+        perm = perm.cpu()
+    name = "words" if field.endswith("words") else "perm"
+    with torch.cuda.graph(torch.cuda.CUDAGraph()):
+        decode(rep.words, rep.perm)
+        with pytest.raises(RuntimeError, match=rf"^{name} "):
+            decode(words, perm)
+
+
+@cuda
 def test_value_family_bf16_table():
     """The bf16 value family: the same kernel over a bf16 table, no scale."""
     kg = _kg()

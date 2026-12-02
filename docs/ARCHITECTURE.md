@@ -7697,7 +7697,8 @@ also traps on both CUDA and HIP if an item has no kernel for its rate and
 rows per lane, or if `item.ncols` is negative or exceeds `max_cols`.
 
 The native GEMV requires 16-byte alignment for the value table and item descriptors.
-Its paired word loads require 8-byte alignment for the packed words.
+GEMV and window decode require contiguous, 8-byte aligned int32 words for their paired loads.
+Window decode requires a contiguous CUDA int32 permutation vector with one entry per output column.
 Value-unit preparation copies a misaligned table into aligned storage.
 
 The GEMV applies the FP32 row scale once. When one item covers all columns,

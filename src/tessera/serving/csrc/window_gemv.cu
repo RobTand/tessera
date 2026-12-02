@@ -680,8 +680,11 @@ void window_decode(
     torch::Tensor words, long tile_words, int n_tiles, torch::Tensor runs, torch::Tensor perm,
     torch::Tensor of_state, int window_bits, torch::Tensor out)
 {
-    TORCH_CHECK(words.is_cuda() && words.dtype() == torch::kInt32);
+    const auto* w = checked_words(words);
     TORCH_CHECK(out.is_cuda() && out.is_contiguous() && out.dim() == 2);
+    TORCH_CHECK(perm.is_cuda() && perm.dtype() == torch::kInt32 && perm.is_contiguous()
+                    && perm.dim() == 1 && perm.numel() == out.size(1),
+                "perm must be a contiguous CUDA int32 vector with one entry per output column");
     TORCH_CHECK(of_state.is_cuda() && of_state.is_contiguous() && of_state.numel() == (1L << window_bits));
     TORCH_CHECK(window_bits == TESSERA_GEMV_WINDOW_BITS,
                 "this build instantiates L=", TESSERA_GEMV_WINDOW_BITS, " only");
@@ -698,7 +701,6 @@ void window_decode(
     auto runs_cpu = runs.to(torch::kCPU).contiguous();
     const int rows = (int)out.size(0), cols = (int)out.size(1);
     auto stream = at::cuda::getCurrentCUDAStream();
-    const auto* w = reinterpret_cast<const uint32_t*>(words.data_ptr<int>());
     if (of_state.dtype() == torch::kUInt8) {
         TORCH_CHECK(out.dtype() == torch::kUInt8);
         decode_typed<uint8_t>(w, tile_words, n_tiles, runs_cpu, perm, of_state.data_ptr<uint8_t>(), rows, cols, out.data_ptr<uint8_t>(), stream);
