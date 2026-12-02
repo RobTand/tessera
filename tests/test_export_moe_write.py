@@ -21,8 +21,7 @@ silent:
   the same command line.  That control is a test here, not an assurance.
 
 Plan-time refusals run before encoding; a routed stack on GLM-5.3-Flash is
-864 units and ~75 min of GPU per layer, so post-encode refusal is a bill
-(per-key NVFP4 routed ``input_global_scale`` still checks per unit; #1829).
+864 units and ~75 min of GPU per layer, so post-encode refusal is a bill.
 """
 from __future__ import annotations
 
@@ -836,22 +835,62 @@ def test_an_nvfp4_stack_writes_a_static_input_scale_beside_each_wire(tmp_path, m
                 assert len(parsed) == 1
 
 
-def test_an_nvfp4_stack_missing_one_input_scale_is_refused_by_key(tmp_path, monkeypatch, cpu_trellis_patch):
-    monkeypatch.setattr(*cpu_trellis_patch)
-    monkeypatch.setattr(export, "encode_linear_planes", partial(export.encode_linear_planes, scale_refit=0))
+def test_an_nvfp4_stack_missing_one_input_scale_is_refused_by_key(tmp_path, monkeypatch):
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("NVFP4 input_global_scale refusal arrived after encoding")
+
+    monkeypatch.setattr(export, "encode_linear_planes", forbidden)
+    monkeypatch.setattr(export, "encode_linears_planes", forbidden)
+    monkeypatch.setattr(export, "JoinedExpertEncode", forbidden)
+    monkeypatch.setattr(export, "CachedExpertIntake", forbidden)
     scales = _nvfp4_scales()
     missing = f"{STACK}.0.up_proj.input_global_scale"
     del scales[missing]
     donor = _input_scales_file(tmp_path, scales)
     plan = {STACK: {"grid": "E2M1x2", "q256": 896}}
-    with pytest.raises(SystemExit) as caught:
-        _export(tmp_path, monkeypatch, _nvfp4_stack_tensors(), plan, "--device", "cpu",
-                "--input-scales", str(donor), "--allow-unserveable", config=_nvfp4_config())
-    assert missing in str(caught.value), str(caught.value)
+    for extra in ((), ("--encode-batch", "2")):
+        with pytest.raises(SystemExit) as caught:
+            _export(tmp_path, monkeypatch, _nvfp4_stack_tensors(), plan, "--device", "cpu",
+                    "--input-scales", str(donor), "--allow-unserveable", *extra,
+                    config=_nvfp4_config())
+        message = str(caught.value)
+        assert missing in message, message
+        assert str(donor) in message, message
+        assert STACK in message and "expert 0" in message and "up_proj" in message, message
+        assert not (tmp_path / "out").exists()
     with pytest.raises(SystemExit) as caught:
         _export(tmp_path, monkeypatch, _nvfp4_stack_tensors(), plan, "--device", "cpu",
                 "--allow-unserveable", config=_nvfp4_config())
     assert "--input-scales" in str(caught.value), str(caught.value)
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize("bad_scale", [float("nan"), float("inf"), float("-inf"), 0.0, -1.0],
+                         ids=["nan", "pos-inf", "neg-inf", "zero", "negative"])
+def test_an_nvfp4_stack_invalid_input_scale_is_refused_before_encoding(
+        tmp_path, monkeypatch, bad_scale):
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("invalid NVFP4 input_global_scale refusal arrived after encoding")
+
+    monkeypatch.setattr(export, "encode_linear_planes", forbidden)
+    monkeypatch.setattr(export, "encode_linears_planes", forbidden)
+    monkeypatch.setattr(export, "JoinedExpertEncode", forbidden)
+    monkeypatch.setattr(export, "CachedExpertIntake", forbidden)
+    scales = _nvfp4_scales()
+    bad_key = f"{STACK}.0.up_proj.input_global_scale"
+    scales[bad_key] = bad_scale
+    donor = _input_scales_file(tmp_path, scales)
+    plan = {STACK: {"grid": "E2M1x2", "q256": 896}}
+    for extra in ((), ("--encode-batch", "2")):
+        with pytest.raises(SystemExit) as caught:
+            _export(tmp_path, monkeypatch, _nvfp4_stack_tensors(), plan, "--device", "cpu",
+                    "--input-scales", str(donor), *extra, config=_nvfp4_config())
+        message = str(caught.value)
+        assert bad_key in message, message
+        assert str(donor) in message, message
+        assert STACK in message and "expert 0" in message and "up_proj" in message, message
+        assert "finite positive" in message, message
+        assert not (tmp_path / "out").exists()
 
 
 def test_unservable_gate_up_plan_refuses_before_encoding(tmp_path, monkeypatch):
