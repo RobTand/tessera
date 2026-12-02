@@ -222,6 +222,21 @@ def export_identity(source: Path, options: dict, runtime_image: str, root: Path,
             "runtime_image": runtime_image, "options": options}
 
 
+#: The native dense and routed window width (restated here so this module
+#: stays torch-free and standalone-loadable; ``tests/test_serving_parts.py``
+#: pins ``(NATIVE_WINDOW_BITS,) == kernel_roster.WINDOW_BITS_SUPPORTED`` and
+#: ``tests/test_export_routed_resident_pricing.py`` pins it equal to
+#: ``routed_fused.WINDOW_BITS``).
+NATIVE_WINDOW_BITS = 14
+
+
+def _require_native_window_bits(window_bits: int, context: str) -> int:
+    bits = int(window_bits)
+    if bits != NATIVE_WINDOW_BITS:
+        raise ValueError(f"{context}: window_bits {bits} != {NATIVE_WINDOW_BITS}")
+    return bits
+
+
 def dense_resident_bytes_resident_mode(family: str, rows: int, cols: int,
                                      *, trellis_table_bytes: int = 0,
                                      native_roles=None, decoder: str = "native") -> int:
@@ -249,10 +264,11 @@ def dense_resident_bytes_resident_mode(family: str, rows: int, cols: int,
             count, width = int(role["rows"]), int(role["cols"])
             rates = tuple(int(rate) for rate in role["rates"])
             arity, half = int(role["arity"]), int(role["half"])
-            bits, tile = int(role["window_bits"]), int(role["tile_rows"])
+            bits = _require_native_window_bits(role["window_bits"], "invalid native E2M1 WINDOW role layout")
+            tile = int(role["tile_rows"])
             reason = e2m1_shape_reason(count, width)
             if (reason is not None or arity != 2 or half != 16 or width != cols
-                    or len(rates) != width or bits != 14 or tile != 512
+                    or len(rates) != width or tile != 512
                     or any(rate < 1 or rate > 8 for rate in rates)
                     or max(rates) - min(rates) > 1):
                 raise ValueError(f"invalid native E2M1 WINDOW role layout: {reason}")
@@ -281,11 +297,11 @@ def dense_resident_bytes_resident_mode(family: str, rows: int, cols: int,
     for role in native_roles:
         count, width = int(role["rows"]), int(role["cols"])
         rates = tuple(int(rate) for rate in role["rates"])
-        bits, tile = int(role["window_bits"]), int(role["tile_rows"])
+        tile = int(role["tile_rows"])
         if count <= 0 or width != cols or len(rates) != width or tile <= 0 or tile % 8:
             raise ValueError("invalid native dense role geometry")
-        if bits <= 0 or any(rate < 1 or rate > min(bits, NATIVE_DENSE_WINDOW_RATE_MAX)
-                            for rate in rates):
+        bits = _require_native_window_bits(role["window_bits"], "invalid native dense window layout")
+        if any(rate < 1 or rate > NATIVE_DENSE_WINDOW_RATE_MAX for rate in rates):
             raise ValueError("invalid native dense window layout")
         padded = -(-count // tile) * tile
         words = padded * sum(rates) // 8
@@ -311,14 +327,15 @@ def routed_window_unit_resident_bytes(family: str, rows: int, cols: int, rates,
     """
     if family not in ("TESSERA_BF16", "TESSERA_FP8", "TESSERA_NVFP4"):
         raise ValueError(f"no native routed accounting for family {family!r}")
-    rows, cols, bits, tile = int(rows), int(cols), int(window_bits), int(tile_rows)
+    rows, cols, tile = int(rows), int(cols), int(tile_rows)
     rates = tuple(int(rate) for rate in rates)
     if rows <= 0 or cols <= 0 or len(rates) != cols or tile <= 0 or tile % 8:
         raise ValueError("invalid native routed unit geometry")
-    if bits <= 0 or any(rate < 1 or rate > 8 for rate in rates):
+    bits = _require_native_window_bits(window_bits, "invalid native routed window layout")
+    if any(rate < 1 or rate > 8 for rate in rates):
         raise ValueError("invalid native routed window layout")
     if family == "TESSERA_NVFP4":
-        if bits != 14 or tile != 512 or rows % 2 or cols % 16:
+        if tile != 512 or rows % 2 or cols % 16:
             raise ValueError("invalid paired LUT window layout")
         padded = -(-(rows // 2) // tile) * tile
         words = padded * sum(rates) // 8
@@ -342,7 +359,8 @@ def routed_fused_table_bytes(window_bits: int, *, element_bytes: int) -> int:
     """Price the selected native table without a tensor-runtime dependency."""
     if type(element_bytes) is not int or element_bytes not in (1, 2):
         raise ValueError("native routed table element_bytes must be 1 or 2")
-    return element_bytes * (1 << int(window_bits))
+    bits = _require_native_window_bits(window_bits, "native routed table")
+    return element_bytes * (1 << bits)
 
 
 #: The dense loader's column-rate bound (tessera#750 item 4: every rate a
@@ -376,7 +394,8 @@ def routed_fused_unit_bytes(window_bits: int, cols: int, *, family: str = "TESSE
     """
     cols = int(cols)
     if family == "TESSERA_NVFP4":
-        if int(window_bits) != 14 or cols < 256 or cols % 64:
+        _require_native_window_bits(window_bits, "invalid fused E2M1 window geometry")
+        if cols < 256 or cols % 64:
             raise ValueError("invalid fused E2M1 window geometry")
         return 32 + 16 * (cols // 64) + 4
     if cols <= 0 or cols % ROUTED_FUSED_BLOCK_COLS:

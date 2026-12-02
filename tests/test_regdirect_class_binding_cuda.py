@@ -20,7 +20,7 @@ from fragment_synth import make_stack  # noqa: E402
 
 from tessera import regdirect_routed as rr  # noqa: E402
 from tessera import routed_class_dispatch as rcd  # noqa: E402
-from tessera.routed_fused import _routing_tables  # noqa: E402
+from tessera.routed_fused import _make_dispatch_resources, _routing_tables  # noqa: E402
 
 E, TOP_K, HIDDEN, INTER = 6, 2, 512, 256
 CLASSES = ((0, 2), (2, 4), (4, 6))
@@ -52,15 +52,6 @@ def _ids(m, seed, device):
     return ids, torch.rand(m, TOP_K, device=device, generator=g)
 
 
-class _Resources:
-    def __init__(self, kernel, device):
-        self.kernel = kernel
-        self.streams = tuple(torch.cuda.Stream(device=device) for _ in range(2))
-        self.ready = torch.cuda.Event()
-        self.finished = tuple(torch.cuda.Event() for _ in range(2))
-        self.empty = torch.empty(0, dtype=torch.float32, device=device)
-
-
 def _run(kernel, resources, parameters, mode, x, a_scale, routing, out, *, classes):
     rows_out = out.shape[0]
     xz, scale = kernel.prepare_input(x, a_scale, x.shape[0], "e4m3", x.device)
@@ -78,7 +69,7 @@ def test_class_dispatch_equals_one_launch(mode, m):
     stacks = _stacks(device)
     kernel = rr.RegDirectClassKernel(E, TOP_K, device)
     parameters = {"regdirect": {m: st.planes() for m, st in stacks.items()}}
-    resources = _Resources(kernel, device)
+    resources = _make_dispatch_resources(device, kernel)
     stack = stacks[mode]
     ids, w = _ids(m, 5 + m, device)
     routing = _routing(kernel, parameters, ids, w)
@@ -100,7 +91,7 @@ def test_graph_replay_follows_new_routing(mode, m):
     stacks = _stacks(device)
     kernel = rr.RegDirectClassKernel(E, TOP_K, device)
     parameters = {"regdirect": {m: st.planes() for m, st in stacks.items()}}
-    resources = _Resources(kernel, device)
+    resources = _make_dispatch_resources(device, kernel)
     stack = stacks[mode]
     ids, w = _ids(m, 21, device)
     routing = _routing(kernel, parameters, ids, w)
@@ -226,7 +217,7 @@ def test_split_k_graphs_share_weights_and_keep_private_partials(two_term_act):
     routing = _routing_tables(ids, torch.ones_like(ids).float(), 1, ids.device, (geom.superblock,))
     graphs = []
     for value in (1, 2):
-        resources = _Resources(kernel, ids.device)
+        resources = _make_dispatch_resources(ids.device, kernel)
         if two_term_act:
             x = torch.full((1, stack.k), value, dtype=torch.bfloat16, device="cuda")
             x[:, stack.k // 2:] = value * 1.0625
@@ -367,7 +358,7 @@ def test_r2_through_r5_graph_capture_and_replay(mode):
     stacks = {k: rr.FragmentStack(**st) for k, st in raw.items()}
     kernel = rr.RegDirectClassKernel(E, TOP_K, device)
     parameters = {"regdirect": {k: st.planes() for k, st in stacks.items()}}
-    resources = _Resources(kernel, device)
+    resources = _make_dispatch_resources(device, kernel)
     stack = stacks[mode]
     weights = [reference_decode(raw[mode], e).view(torch.float8_e4m3fn).double() for e in range(E)]
     m = 8

@@ -258,6 +258,7 @@ An absent `storage` uses the tensor shape and data type. Native layouts use the 
 Storage kinds `dense_window` and `routed_window` require `family`, `rates`, `window_bits`, and `tile_rows`.
 Dense shapes use `[rows, columns]`. Routed shapes use `[experts, rows, columns]`. Column shards slice the rate array before byte calculation.
 Both layouts use the compact loader row tile size. The planner refuses a different `tile_rows` value before byte calculation.
+The planner refuses a `window_bits` other than 14 before byte calculation.
 The planner also applies the loader window-width and rate checks before byte calculation.
 Native layout checks read shared metadata. They do not load weights or allocate device tensors.
 The native planner path uses only the standard library. The loader and planner read the same geometry owner.

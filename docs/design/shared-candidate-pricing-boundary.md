@@ -73,7 +73,7 @@ Startup observation v2 carries this proof and the manifest composition;
 startup check v2 joins each component to exactly one allocation generation
 that was live before `ready_for_workload` and never requested/completed a free
 in the capture. It requires exact bytes, the owning plugin allocation site
-(`encode._subset_table` for subsets, `decode._replay_tables` for transitions),
+(`_encode_tables._subset_table` for subsets and `decode._replay_tables` for transitions),
 and no private owner, unit scope or conflicting category. Missing, overlapping,
 aliased, stale or ambiguous storage, membership, dtype/layout, process/rank or
 device refuses by name. An evicted table that leaves an extra live component

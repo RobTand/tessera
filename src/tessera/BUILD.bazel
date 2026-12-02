@@ -8,23 +8,12 @@ package(default_visibility = ["//visibility:public"])
 exports_files(glob(["**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", ".pytest_cache/**", "**/__pycache__/**", "**/*.pyc"]))
 
 ts_py_library(
-    name = "__init___cycle",
+    name = "__init__",
     srcs = [
         "__init__.py",
-        "alphabet.py",
-        "canonical.py",
-        "fp8.py",
-        "grammar.py",
-        "manifest.py",
-        "planes.py",
-        "scale_codec.py",
     ],
     data = [
         "//:pyproject.toml",
-    ],
-    deps = [
-        ":errors",
-        ":exact",
     ],
 )
 
@@ -74,16 +63,43 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "_encode_tables",
+    srcs = [
+        "_encode_tables.py",
+    ],
+    deps = [
+        ":__init__",
+        ":alphabet",
+        ":errors",
+        ":trellis",
+    ],
+)
+
+ts_py_library(
+    name = "alphabet",
+    srcs = [
+        "alphabet.py",
+    ],
+    deps = [
+        ":__init__",
+        ":errors",
+        ":grammar",
+    ],
+)
+
+ts_py_library(
     name = "bf16_route",
     srcs = [
         "bf16_route.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
+        ":alphabet",
         ":decode",
-        ":encode_cycle",
+        ":encode",
         ":errors",
         ":lane_planes",
+        ":manifest",
     ],
 )
 
@@ -99,18 +115,24 @@ ts_py_library(
         "unit_artifact.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
+        ":alphabet",
         ":calculator",
+        ":canonical",
         ":checkpoint_identity",
         ":compensate",
         ":container",
         ":decode",
         ":diagonals",
-        ":encode_cycle",
+        ":encode",
         ":errors",
         ":fixture_build",
+        ":grammar",
         ":layout",
+        ":manifest",
+        ":planes",
         ":scale_channel",
+        ":scale_codec",
         ":source_profiles",
         ":structure",
         ":trellis",
@@ -124,10 +146,23 @@ ts_py_library(
         "calculator.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":container",
         ":errors",
+        ":grammar",
         ":layout",
+        ":manifest",
+    ],
+)
+
+ts_py_library(
+    name = "canonical",
+    srcs = [
+        "canonical.py",
+    ],
+    deps = [
+        ":__init__",
+        ":errors",
     ],
 )
 
@@ -144,7 +179,8 @@ ts_py_library(
         "codebook.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
+        ":alphabet",
         ":errors",
     ],
 )
@@ -155,7 +191,8 @@ ts_py_library(
         "compact_prep.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
+        ":alphabet",
         ":bf16_route",
         ":cached_unit_cycle",
         ":decode",
@@ -166,6 +203,8 @@ ts_py_library(
         ":kernel_window_gemv",
         ":kernel_wire",
         ":lane_planes",
+        ":manifest",
+        ":planes",
         ":stock",
         ":window_geometry",
         ":wire",
@@ -178,7 +217,7 @@ ts_py_library(
         "compensate.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":errors",
     ],
 )
@@ -189,10 +228,12 @@ ts_py_library(
         "container.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":errors",
         ":exact",
         ":footprint",
+        ":manifest",
+        ":planes",
     ],
 )
 
@@ -202,10 +243,14 @@ ts_py_library(
         "decode.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
+        ":_encode_tables",
+        ":alphabet",
         ":diagonals",
-        ":encode_cycle",
+        ":encode",
         ":errors",
+        ":grammar",
+        ":manifest",
         ":scale_channel",
         ":shared_candidate",
         ":trellis",
@@ -226,24 +271,30 @@ ts_py_library(
         "diagonals.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":errors",
+        ":manifest",
     ],
 )
 
 ts_py_library(
-    name = "encode_cycle",
+    name = "encode",
     srcs = [
         "encode.py",
-        "lut_fused.py",
-        "tcq_fused.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
+        ":_encode_tables",
+        ":alphabet",
         ":diagonals",
         ":errors",
         ":fixture_build",
+        ":grammar",
+        ":lut_fused",
+        ":manifest",
         ":scale_channel",
+        ":scale_codec",
+        ":tcq_fused",
         ":trellis",
         ":window_viterbi",
     ],
@@ -255,7 +306,7 @@ ts_py_library(
         "endpoint_observer.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":endpoint_witness",
     ],
 )
@@ -287,7 +338,8 @@ ts_py_library(
         "expert_classes.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
+        ":grammar",
         ":structure",
     ],
 )
@@ -302,14 +354,17 @@ ts_py_library(
         "serving/runtime_contract.json",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
+        ":alphabet",
         ":bf16_route",
         ":cached_unit_cycle",
         ":container",
         ":errors",
         ":expert_classes",
         ":fused",
+        ":grammar",
         ":historical_producer",
+        ":manifest",
         ":metadata",
         ":moe_execution",
         ":native_window_moe_cycle",
@@ -354,9 +409,11 @@ ts_py_library(
         "footprint.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":errors",
         ":exact",
+        ":manifest",
+        ":planes",
     ],
 )
 
@@ -368,12 +425,24 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "fp8",
+    srcs = [
+        "fp8.py",
+    ],
+    deps = [
+        ":__init__",
+        ":errors",
+        ":exact",
+    ],
+)
+
+ts_py_library(
     name = "fragment_wire",
     srcs = [
         "fragment_wire.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":errors",
         ":wire",
     ],
@@ -385,7 +454,7 @@ ts_py_library(
         "fused.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":errors",
         ":fused_frame",
     ],
@@ -397,7 +466,18 @@ ts_py_library(
         "fused_frame.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
+        ":errors",
+    ],
+)
+
+ts_py_library(
+    name = "grammar",
+    srcs = [
+        "grammar.py",
+    ],
+    deps = [
+        ":__init__",
         ":errors",
     ],
 )
@@ -415,7 +495,7 @@ ts_py_library(
         "graph_receipt.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":graph_equality",
     ],
 )
@@ -433,8 +513,10 @@ ts_py_library(
         "identity.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
+        ":canonical",
         ":errors",
+        ":manifest",
     ],
 )
 
@@ -465,11 +547,14 @@ ts_py_library(
         "kernel.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
+        ":alphabet",
         ":decode",
-        ":encode_cycle",
+        ":encode",
         ":errors",
+        ":grammar",
         ":lane_planes",
+        ":manifest",
         ":trellis",
     ],
 )
@@ -480,7 +565,7 @@ ts_py_library(
         "kernel_a4.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":errors",
     ],
 )
@@ -491,7 +576,7 @@ ts_py_library(
         "kernel_a4_wire.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":errors",
         ":kernel_a4",
     ],
@@ -513,7 +598,7 @@ ts_py_library(
         "serving/csrc/window_gemv.cu",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":errors",
     ],
 )
@@ -524,10 +609,12 @@ ts_py_library(
         "kernel_window.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
+        ":alphabet",
         ":errors",
         ":kernel_bits",
         ":lane_planes",
+        ":manifest",
     ],
 )
 
@@ -537,7 +624,8 @@ ts_py_library(
         "kernel_window_gemv.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
+        ":alphabet",
         ":errors",
         ":jit_build_lock",
         ":kernel_roster",
@@ -557,7 +645,7 @@ ts_py_library(
         "kernel_wire.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":errors",
         ":kernel_bits",
     ],
@@ -569,10 +657,13 @@ ts_py_library(
         "lane_planes.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
+        ":alphabet",
         ":decode",
-        ":encode_cycle",
+        ":encode",
         ":errors",
+        ":grammar",
+        ":manifest",
         ":scale_channel",
         ":stock",
         ":trellis",
@@ -587,9 +678,12 @@ ts_py_library(
         "layout.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":errors",
         ":exact",
+        ":grammar",
+        ":manifest",
+        ":planes",
         ":trellis",
     ],
 )
@@ -600,8 +694,36 @@ ts_py_library(
         "load_built.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":native_identity",
+    ],
+)
+
+ts_py_library(
+    name = "lut_fused",
+    srcs = [
+        "lut_fused.py",
+    ],
+    deps = [
+        ":__init__",
+        ":_encode_tables",
+        ":window_viterbi",
+    ],
+)
+
+ts_py_library(
+    name = "manifest",
+    srcs = [
+        "manifest.py",
+    ],
+    deps = [
+        ":__init__",
+        ":canonical",
+        ":errors",
+        ":exact",
+        ":grammar",
+        ":planes",
+        ":scale_codec",
     ],
 )
 
@@ -611,7 +733,7 @@ ts_py_library(
         "metadata.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":structure",
     ],
 )
@@ -622,7 +744,7 @@ ts_py_library(
         "moe_execution.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":serving/__init__",
         ":serving/contract_cycle",
     ],
@@ -634,7 +756,7 @@ ts_py_library(
         "moe_layout.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":errors",
         ":serving/__init__",
         ":serving/contract_cycle",
@@ -650,7 +772,8 @@ ts_py_library(
         "serving/csrc/multi_term_nvfp4.cu",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
+        ":alphabet",
         ":serving/__init__",
         ":serving/backend",
     ],
@@ -674,11 +797,12 @@ ts_py_library(
         "serving/csrc/routed_fused_window.cu",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":cached_unit_cycle",
         ":compact_prep",
         ":errors",
         ":expert_classes",
+        ":grammar",
         ":jit_build_lock",
         ":kernel_window_gemv",
         ":load_built",
@@ -698,12 +822,26 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "planes",
+    srcs = [
+        "planes.py",
+    ],
+    deps = [
+        ":__init__",
+        ":canonical",
+        ":errors",
+        ":exact",
+        ":grammar",
+    ],
+)
+
+ts_py_library(
     name = "producer_authority",
     srcs = [
         "producer_authority.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":cached_unit_cycle",
         ":checkpoint_identity",
         ":serving/__init__",
@@ -717,7 +855,7 @@ ts_py_library(
         "producer_plan.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":cached_unit_cycle",
         ":checkpoint_identity",
         ":export_serving",
@@ -731,7 +869,7 @@ ts_py_library(
         "projection.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":cached_unit_cycle",
         ":decode",
         ":metadata",
@@ -744,7 +882,7 @@ ts_py_library(
         "provenance.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":errors",
     ],
 )
@@ -755,7 +893,7 @@ ts_py_library(
         "rdna_fragment_wire.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":errors",
         ":rdna_quant",
         ":wire",
@@ -768,7 +906,7 @@ ts_py_library(
         "rdna_fragment_wire_a4.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":errors",
         ":kernel_window_gemv",
         ":rdna_fragment_wire",
@@ -786,7 +924,7 @@ ts_py_library(
         "serving/csrc/rdna_wmma.cuh",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":errors",
         ":jit_build_lock",
         ":load_built",
@@ -807,7 +945,7 @@ ts_py_library(
         "serving/csrc/rdna_wmma.cuh",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":errors",
         ":native_window_moe_cycle",
         ":rdna_fragment_wire",
@@ -827,7 +965,7 @@ ts_py_library(
         "serving/csrc/rdna_wmma.cuh",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":errors",
         ":native_window_moe_cycle",
         ":rdna_fragment_wire_a4",
@@ -847,7 +985,7 @@ ts_py_library(
         "serving/csrc/rdna_wmma.cuh",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":errors",
         ":kernel_window_gemv",
         ":native_window_moe_cycle",
@@ -870,7 +1008,7 @@ ts_py_library(
         "serving/csrc/rdna_wmma.cuh",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":errors",
         ":jit_build_lock",
         ":load_built",
@@ -888,7 +1026,7 @@ ts_py_library(
         "regdirect_op.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":errors",
         ":native_window_moe_cycle",
         ":regdirect_routed",
@@ -905,7 +1043,7 @@ ts_py_library(
         "serving/csrc/regdirect_routed.cu",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":errors",
         ":fragment_wire",
         ":jit_build_lock",
@@ -925,7 +1063,7 @@ ts_py_library(
         "residency_plan.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":errors",
         ":serving_parts",
         ":window_geometry",
@@ -945,7 +1083,7 @@ ts_py_library(
         "routed_fused_e2m1.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":errors",
         ":kernel_a4",
         ":kernel_window_gemv",
@@ -963,7 +1101,7 @@ ts_py_library(
         "rung_allowability.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":structure",
     ],
 )
@@ -1077,8 +1215,22 @@ ts_py_library(
         "scale_channel.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
+        ":alphabet",
         ":errors",
+    ],
+)
+
+ts_py_library(
+    name = "scale_codec",
+    srcs = [
+        "scale_codec.py",
+    ],
+    deps = [
+        ":__init__",
+        ":errors",
+        ":exact",
+        ":fp8",
     ],
 )
 
@@ -1088,7 +1240,7 @@ ts_py_library(
         "serving/__init__.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
     ],
 )
 
@@ -1098,7 +1250,8 @@ ts_py_library(
         "serving/activation_attestation.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
+        ":alphabet",
     ],
 )
 
@@ -1108,7 +1261,7 @@ ts_py_library(
         "serving/backend.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":serving/__init__",
         ":serving/contract_cycle",
         ":serving/ext",
@@ -1121,7 +1274,7 @@ ts_py_library(
         "serving/bf16_route.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":bf16_route",
         ":decode",
         ":kernel_window_gemv",
@@ -1143,7 +1296,7 @@ ts_py_library(
         "serving/build_identity.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":checkpoint_identity",
     ],
 )
@@ -1154,7 +1307,7 @@ ts_py_library(
         "serving/census.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":serving/__init__",
         ":serving/contract_cycle",
     ],
@@ -1166,7 +1319,7 @@ ts_py_library(
         "serving/census_plan.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":serving/__init__",
         ":serving/contract_cycle",
     ],
@@ -1178,26 +1331,21 @@ ts_py_library(
         "serving/compile_identity.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
     ],
 )
 
 ts_py_library(
-    name = "serving/config_cycle",
+    name = "serving/config",
     srcs = [
         "serving/config.py",
-        "serving/mtp_draft_lifetime.py",
-        "serving/projection_routes.py",
     ],
     deps = [
-        ":__init___cycle",
-        ":kernel_a4",
-        ":metadata",
+        ":__init__",
         ":serving/__init__",
         ":serving/bf16_route",
         ":serving/compile_identity",
         ":serving/contract_cycle",
-        ":serving/e4m3_prefill",
         ":serving/fp8_route",
         ":serving/glm53_empty_rope",
         ":serving/glm53_graphs",
@@ -1206,9 +1354,10 @@ ts_py_library(
         ":serving/head_route",
         ":serving/lane",
         ":serving/moe_route",
-        ":serving/mtp_draft_shards",
+        ":serving/mtp_draft_lifetime",
         ":serving/nvfp4_moe_route",
         ":serving/nvfp4_route",
+        ":serving/projection_routes",
         ":serving/weights_mapper",
     ],
 )
@@ -1239,13 +1388,16 @@ ts_py_library(
         "serving/runtime_contract.json",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
+        ":alphabet",
         ":cached_unit_cycle",
         ":dev_mode",
         ":errors",
         ":expert_classes",
         ":fused",
+        ":grammar",
         ":image_metadata",
+        ":manifest",
         ":metadata",
         ":serving/__init__",
         ":serving/activation_attestation",
@@ -1261,7 +1413,7 @@ ts_py_library(
         "serving/dense_ownership.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":metadata",
     ],
 )
@@ -1272,7 +1424,7 @@ ts_py_library(
         "serving/e4m3_prefill.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":serving/__init__",
         ":serving/flags",
     ],
@@ -1284,7 +1436,7 @@ ts_py_library(
         "serving/endpoint_runtime.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":endpoint_observer",
         ":endpoint_witness",
     ],
@@ -1302,7 +1454,7 @@ ts_py_library(
         "serving/csrc/window_gemv.cu",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":kernel_roster",
     ],
 )
@@ -1320,7 +1472,7 @@ ts_py_library(
         "serving/fp8_gemv.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":kernel_window_gemv",
         ":serving/__init__",
         ":serving/census",
@@ -1336,7 +1488,8 @@ ts_py_library(
         "serving/fp8_route.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
+        ":alphabet",
         ":decode",
         ":native_window_moe_cycle",
         ":serving/__init__",
@@ -1356,7 +1509,7 @@ ts_py_library(
         "serving/glm53_empty_rope.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":serving/__init__",
         ":serving/flags",
         ":serving/stock_interface",
@@ -1369,7 +1522,7 @@ ts_py_library(
         "serving/glm53_graphs.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":serving/__init__",
         ":serving/glm53_prefill_cycle",
         ":serving/graph_equivalence",
@@ -1383,7 +1536,7 @@ ts_py_library(
         "serving/glm53_nope.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":serving/__init__",
         ":serving/backend",
         ":serving/graph_equivalence",
@@ -1401,7 +1554,7 @@ ts_py_library(
         "serving/csrc/mhc_fused.cu",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":dev_mode",
         ":load_built",
         ":serving/__init__",
@@ -1420,7 +1573,7 @@ ts_py_library(
         "serving/glm53_shared_fold.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":serving/__init__",
         ":serving/flags",
         ":serving/stock_interface",
@@ -1440,7 +1593,7 @@ ts_py_library(
         "serving/head_geometry.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":serving/__init__",
         ":serving/contract_cycle",
     ],
@@ -1452,7 +1605,7 @@ ts_py_library(
         "serving/head_route.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":serving/__init__",
         ":serving/head_geometry",
         ":serving/lane",
@@ -1466,7 +1619,7 @@ ts_py_library(
         "serving/lane.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":serving/__init__",
         ":serving/backend",
         ":serving/bf16_route",
@@ -1493,7 +1646,7 @@ ts_py_library(
         "serving/mla_prefill.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":load_built",
         ":serving/__init__",
         ":serving/ext",
@@ -1506,7 +1659,7 @@ ts_py_library(
         "serving/mla_sparse_sm120.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":serving/__init__",
         ":serving/contract_cycle",
         ":serving/flags",
@@ -1521,11 +1674,13 @@ ts_py_library(
         "serving/moe_route.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
+        ":alphabet",
         ":compact_prep",
         ":decode",
         ":errors",
         ":expert_classes",
+        ":grammar",
         ":kernel_window_gemv",
         ":moe_execution",
         ":moe_layout",
@@ -1546,12 +1701,25 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "serving/mtp_draft_lifetime",
+    srcs = [
+        "serving/mtp_draft_lifetime.py",
+    ],
+    deps = [
+        ":__init__",
+        ":serving/__init__",
+        ":serving/head_route",
+        ":serving/mtp_draft_shards",
+    ],
+)
+
+ts_py_library(
     name = "serving/mtp_draft_shards",
     srcs = [
         "serving/mtp_draft_shards.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":dev_mode",
     ],
 )
@@ -1562,7 +1730,7 @@ ts_py_library(
         "serving/native_a4.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":compact_prep",
         ":errors",
         ":kernel_a4",
@@ -1575,7 +1743,7 @@ ts_py_library(
         "serving/native_ops.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":serving/__init__",
         ":serving/backend",
         ":serving/ext",
@@ -1588,7 +1756,7 @@ ts_py_library(
         "serving/nvfp4_moe_route.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":compact_prep",
         ":errors",
         ":moe_layout",
@@ -1611,7 +1779,7 @@ ts_py_library(
         "serving/nvfp4_route.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":compact_prep",
         ":kernel_a4",
         ":routed_fused_e2m1",
@@ -1630,10 +1798,25 @@ ts_py_library(
         "serving/panel_baseline.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":serving/__init__",
         ":serving/contract_cycle",
         ":serving/timing_panel",
+    ],
+)
+
+ts_py_library(
+    name = "serving/projection_routes",
+    srcs = [
+        "serving/projection_routes.py",
+    ],
+    deps = [
+        ":__init__",
+        ":alphabet",
+        ":kernel_a4",
+        ":metadata",
+        ":serving/__init__",
+        ":serving/e4m3_prefill",
     ],
 )
 
@@ -1650,7 +1833,7 @@ ts_py_library(
         "serving/source_identity.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":source_profiles",
     ],
 )
@@ -1661,7 +1844,7 @@ ts_py_library(
         "serving/sp_tile_overlap.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":serving/__init__",
         ":serving/glm53_prefill_cycle",
         ":serving/stock_interface",
@@ -1681,7 +1864,7 @@ ts_py_library(
         "serving/telemetry.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":serving/__init__",
         ":serving/backend",
         ":serving/contract_cycle",
@@ -1696,7 +1879,7 @@ ts_py_library(
         "serving/timing_panel.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":container",
         ":dev_mode",
         ":errors",
@@ -1728,7 +1911,7 @@ ts_py_library(
         "serving/window.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":kernel_window",
         ":lane_planes",
         ":serving/__init__",
@@ -1745,7 +1928,7 @@ ts_py_library(
         "serving/runtime_contract.json",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":checkpoint_identity",
         ":expert_classes",
         ":moe_execution",
@@ -1761,8 +1944,8 @@ ts_py_library(
         "shared_candidate.py",
     ],
     data = [
+        "_encode_tables.py",
         "decode.py",
-        "encode.py",
     ],
 )
 
@@ -1775,7 +1958,7 @@ ts_py_library(
         "serving/csrc/sm86_regdirect.cu",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":jit_build_lock",
         ":regdirect_routed",
         ":serving/__init__",
@@ -1789,7 +1972,7 @@ ts_py_library(
         "source_digest_cache.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":checkpoint_identity",
     ],
 )
@@ -1807,9 +1990,11 @@ ts_py_library(
         "stock.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
+        ":alphabet",
         ":decode",
         ":errors",
+        ":manifest",
         ":metadata",
         ":serving/__init__",
         ":serving/contract_cycle",
@@ -1830,10 +2015,24 @@ ts_py_library(
         "t4_route_admission.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":serving/__init__",
         ":serving/contract_cycle",
         ":structure",
+    ],
+)
+
+ts_py_library(
+    name = "tcq_fused",
+    srcs = [
+        "tcq_fused.py",
+    ],
+    deps = [
+        ":__init__",
+        ":_encode_tables",
+        ":alphabet",
+        ":trellis",
+        ":window_viterbi",
     ],
 )
 
@@ -1843,7 +2042,8 @@ ts_py_library(
         "trellis.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
+        ":alphabet",
         ":errors",
     ],
 )
@@ -1864,7 +2064,7 @@ ts_py_library(
         "serving/csrc/two_term_fp8_quant.cu",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":jit_build_lock",
         ":load_built",
         ":serving/__init__",
@@ -1878,7 +2078,7 @@ ts_py_library(
         "uniform_control.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":cached_unit_cycle",
         ":errors",
         ":export_serving",
@@ -1891,7 +2091,7 @@ ts_py_library(
         "window_gemm.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":errors",
         ":kernel_window_gemv",
         ":serving/__init__",
@@ -1907,7 +2107,7 @@ ts_py_library(
         "window_gemm_grouped.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":errors",
         ":kernel_window_gemv",
         ":serving/__init__",
@@ -1923,8 +2123,9 @@ ts_py_library(
         "window_geometry.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":errors",
+        ":manifest",
     ],
 )
 
@@ -1941,8 +2142,9 @@ ts_py_library(
         "wire.py",
     ],
     deps = [
-        ":__init___cycle",
+        ":__init__",
         ":errors",
+        ":fp8",
         ":kernel_wire",
         ":trellis",
     ],

@@ -31,23 +31,26 @@ def _paired_measure(pipe, measure, args):
         return measure(*args)
 
 
+def _init_probe_repo(tessera, root, files):
+    for rel, content in {tessera.graph.CONFTEST: '', 'pyproject.toml': '', **files}.items():
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+    git = tessera._git
+    git(root, 'init', '-q')
+    git(root, 'config', 'core.quotePath', 'true')
+    baseline = root / tessera.BASELINE
+    baseline.parent.mkdir(parents=True, exist_ok=True)
+    baseline.write_text(json.dumps(tessera.core.baseline_record(tessera.measure_tree(root))))
+    git(root, 'add', '.')
+    git(root, '-c', 'user.name=Test', '-c', 'user.email=test@localhost', 'commit', '-qm', 'base')
+
+
 def test_check_measures_both_trees_together(tessera, tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(tessera, 'ROOT', tmp_path)
-    baseline = tmp_path / tessera.BASELINE
-    baseline.parent.mkdir(parents=True)
-    (tmp_path / tessera.graph.CONFTEST).touch()
-    (tmp_path / 'pyproject.toml').write_text('')
-    test = tmp_path / 'tests/test_probe.py'
-    test.write_text('def test_probe(): pass\n')
-    tool = tmp_path / 'tools/probe_helper.py'
-    tool.parent.mkdir()
-    tool.write_text('VALUE = 1\n')
-    git = tessera._git
-    git(tmp_path, 'init', '-q')
-    baseline.write_text(json.dumps(tessera.core.baseline_record(tessera.measure_tree(tmp_path))))
-    git(tmp_path, 'add', '.')
-    git(tmp_path, '-c', 'user.name=Test', '-c', 'user.email=test@localhost', 'commit', '-qm', 'base')
-    test.write_text('import probe_helper\n')
+    _init_probe_repo(tessera, tmp_path, {'tests/test_probe.py': 'def test_probe(): pass\n',
+                                         'tools/probe_helper.py': 'VALUE = 1\n'})
+    (tmp_path / 'tests/test_probe.py').write_text('import probe_helper\n')
     base = tessera.measure_commit(tmp_path, 'HEAD')
     live = tessera.measure_tree(tmp_path)
     assert base['reach'] != live['reach']
@@ -85,6 +88,37 @@ def test_check_measures_both_trees_together(tessera, tmp_path, monkeypatch, caps
     assert set(jobs) == {tessera.measure_tree, tessera.measure_commit}, 'check measured both trees serially'
     assert jobs[tessera.measure_tree].result() == live
     assert jobs[tessera.measure_commit].result() == base
+
+
+def test_measure_commit_preserves_quoted_paths(tessera, tmp_path):
+    _init_probe_repo(tessera, tmp_path, {
+        'tools/caf\u00e9_helper.py': 'VALUE = 1\n',
+        'tests/test_caf\u00e9.py': 'import caf\u00e9_helper\n',
+    })
+    live = tessera.measure_tree(tmp_path)
+    base = tessera.measure_commit(tmp_path, 'HEAD')
+    assert base == live
+    assert base['reach'] == {'tests/test_caf\u00e9.py': ['tools/caf\u00e9_helper.py']}
+    assert base['loc'] == {'tools/caf\u00e9_helper.py': 1}
+    assert tessera.check(tmp_path, 'HEAD', live) == 0
+
+
+@pytest.mark.parametrize('test_path', ['tests/test_space probe.py', 'tests/test_caf\u00e9.py'])
+def test_check_enforces_reach_budget_for_spaced_and_quoted_tests(tessera, tmp_path, capsys, test_path):
+    _init_probe_repo(tessera, tmp_path, {
+        'tools/probe_dir/helper.py': 'VALUE = 1\n',
+        test_path: 'def test_probe(): pass\n',
+    })
+    (tmp_path / test_path).write_text(
+        'from pathlib import Path\n'
+        'def test_probe():\n'
+        '    return list((Path(__file__).resolve().parents[1] / "tools/probe_dir").iterdir())\n'
+    )
+    code = tessera.check(tmp_path, 'HEAD', tessera.measure_tree(tmp_path))
+    captured = capsys.readouterr()
+    assert code == 1
+    assert 'new tests 0' in captured.out
+    assert f'{test_path} reach 1 exceeds budget 0' in captured.err
 
 
 @pytest.mark.parametrize(('diff', 'why', 'selected'), [
@@ -133,10 +167,29 @@ def test_every_test_is_in_its_bazel_package(head):
     assert set(head['test_packages'].values()) == {'tests'}
 
 
+@pytest.mark.parametrize('modules', [
+    ('tessera/encode.py', 'tessera/lut_fused.py', 'tessera/tcq_fused.py'),
+    ('tessera/serving/config.py', 'tessera/serving/mtp_draft_lifetime.py', 'tessera/serving/projection_routes.py'),
+])
+def test_modules_have_separate_bazel_libraries(head, modules):
+    singletons = {row[0].removeprefix('src/') for row in head['components'] if len(row) == 1}
+    missing = [name for name in modules if name not in singletons]
+    assert not missing, f"Expected singleton SCCs for {', '.join(missing)}"
+
+
 def test_conftest_reach_is_a_ratcheted_edge_group(head):
     """A new source module in conftest's reach puts it under every test."""
     group = head['edge_groups']['conftest_source']
     assert group and all(edge.startswith('tests/conftest.py -> ') for edge in group)
+
+
+def test_core_import_boundaries(head):
+    init = 'src/tessera/__init__.py'
+    grammar = 'src/tessera/grammar.py'
+    for module in (init, grammar):
+        assert [module] in head['components'], f'{module} must be a singleton import component'
+    assert not any(source == init and target.startswith('src/tessera/') for source, target in head['edges'])
+    assert [grammar, 'src/tessera/alphabet.py'] not in head['edges']
 
 
 def test_the_change_does_not_deepen_the_graph(tessera, head, capsys):

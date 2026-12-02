@@ -51,6 +51,7 @@ FP16 MMA accumulation order can differ from native E4M3 MMA.
 On `sm_89+` (including GB10 `sm_121a`), `FP8_AS_F16=False` keeps the native `tl.float8e4nv` decode and `tl.dot` path and allocates no LUT (passing a dummy pointer for the unused LUT argument).
 `uses_fp16_e4m3_operands` reads `tessera.serving.backend.E4M3_MMA_MIN_CAPABILITY` and does not query `get_device_capability` on HIP or non-CUDA devices.
 `PreparedWindowGemm` and `PreparedGroupedWindowGemm` keep the same dataclass tensor fields on every platform.
+`prepare_window_gemm` and `PreparedGroupedWindowGemm` validate `(block_m, block_n, block_k)` through `tessera.window_geometry.require_block_sizes` ([issue 1826](https://github.com/RobTand/tessera/issues/1826)).
 
 Re-stamped 2026-12-01 for Ampere window dispatch and mHC build targets.
 
@@ -511,8 +512,9 @@ A routed projection declares its native `table_dtype` and includes composed tabl
 Raw grid, permutation and offset planes have no retained native charge.
 Stack inverse maps and class counters use separate inventory allocations, once per stack.
 The byte accountant reads scalar entry widths and needs no tensor runtime.
-Native window layouts derive row padding from `window_geometry.TILE_ROWS`, shared with the compact loader.
-They use `window_geometry.require_window_geometry` to refuse rates wider than the declared window.
+Native window layouts derive row padding from `window_geometry.TILE_ROWS`, shared with the compact loader, and require `window_bits == serving_parts.NATIVE_WINDOW_BITS` (`14`), shared with `residency_plan` and pinned equal to `kernel_roster.WINDOW_BITS_SUPPORTED` (parsed from `window_gemv.cu`) and `routed_fused.WINDOW_BITS`.
+`serving_parts` refuses any `window_bits != NATIVE_WINDOW_BITS` for native dense (`TESSERA_BF16`, `TESSERA_FP8`, `TESSERA_NVFP4`), native routed unit, and routed fused table/unit pricing, while leaving the `torch_window` reference decoder unchanged.
+`residency_plan` refuses `window_bits != NATIVE_WINDOW_BITS` on `<field>.window_bits` for `dense_window`, `routed_window`, and `dense_a4` before byte pricing, and uses `window_geometry.require_window_geometry` to refuse rates wider than the declared window.
 The planner refuses a different declared row tile before byte pricing.
 The planner reports named capacity refusals before load.
 The planner adds no load hook. The shared geometry move preserves loader arithmetic, defaults, pins, and wire bytes.
@@ -595,20 +597,20 @@ Held, failed, unsupported and pending results keep their refusal status and carr
 The fused quantizer reads each active BF16 row once. Each term encodes the FP32 residual with E2M1 nibbles and one UE4M3 scale per 16 values.
 Each term and row has its own FP32 quantization multiplier.
 The activation storage per row is `T * (K/2 + K/16 + 4)` bytes.
-At K = 1024, 1792, 2048 and 4096, eight lanes share each group of 16 register-resident residuals, using 32-bit `bfloat162` loads at every row count when 4-byte aligned, with full-width CTAs (`512/896/1024` lanes) for small batches (`rows <= 32`) and higher-occupancy CTAs (`224/256` lanes) for larger batches. Other widths use a shared FP32 residual row.
+At K = 1024, 1792, 2048 and 4096, full-width CTAs (`512/896/1024` lanes, 8 lanes per 16-element group, 32-bit `bfloat162` loads when 4-byte aligned) handle small batches (`rows <= 32`) in `quantize_pairs`. For larger batches (`rows > 32`), non-SwiGLU 16-byte-aligned inputs dispatch to `quantize_vec8` (`K/8` lanes, `uint4` loads, `uint32_t` packed stores, and lane-pair 4-division E2M1 decode LUT sharing across the 2 lanes per 16-element group), while unaligned non-SwiGLU inputs and larger-batch fused-SwiGLU fallback rows use high-occupancy `quantize_pairs` (`224/256` lanes). Other widths use a shared FP32 residual row.
 
 Two terms fit eight routes per expert. Three and four terms fit four routes.
 Larger static buckets in `nvfp4_multi_term_gemm` use term zero. The kernel accepts dense weights and equal-sized expert buckets with row-major scale bytes.
-`nvfp4_multi_term_routed_moe` adds a zero-sync, CUDA-graph-capturable GPU-routed MoE path (`build_group_worklist`, expert-sorted intermediate activations, single-stream `routed_proj` for decode, `routed_proj_grouped` for prefill, fused SwiGLU+intermediate quantization, and deterministic FP32 slot-order `reduce_topk`) that executes all `T` terms on every active route for `1 <= M <= 65535`, with a direct `M=1` specialization that skips the worklist launch.
-When `T <= 2`, `K % 128 == 0`, `N % 128 == 0`, 16-byte weight alignment holds, and `2 * M * top_k > experts * capacity(T)`, host dispatch selects `routed_proj_grouped` statically (no device-to-host sync): each CTA owns a `BN=64` output tile and up to `12` chunks (`96` `T=2` routes or `192` `T=1` routes) of one expert, staging `A` via `cp.async.ca` (L2-cached across N-tiles) and streaming `B` via `ld.global.cs` (L2 evict-first) in a 2-stage `BK=128` shared-memory pipeline (`39,936` B SMEM, `2` CTAs/SM on GB10).
+`nvfp4_multi_term_routed_moe` adds a zero-sync, CUDA-graph-capturable GPU-routed MoE path (`build_group_worklist`, expert-sorted intermediate activations, single-stream `routed_proj` for decode, `routed_proj_grouped_bk256` / `routed_proj_grouped` for prefill, in-register or quantizer-fused SwiGLU, and deterministic FP32 slot-order `reduce_topk` / `reduce_topk_inv_vec8`) that executes all `T` terms on every active route for `1 <= M <= 65535`, with a direct `M=1` specialization that skips the worklist launch.
+Static host dispatch (zero device-to-host sync) selects `routed_proj_grouped_bk256` when `!fast_m1`, `T <= 2`, `K % 256 == 0`, `N % 256 == 0`, all four weight planes are 16-byte aligned, `T * M * top_k <= INT_MAX`, and `2 * M * top_k >= experts * capacity(T)` (i.e., `M >= 32` for `T=2` and `M >= 64` for `T=1` on LFM `E=32, k=4`): each 8-warp CTA owns a `BN=64` output tile (`MW=4, NW=2, NPW=4`) and up to `12` chunks (`96` `T=2` routes or `192` `T=1` routes) in a single-pass `BK=256` pipeline (`38,400` B SMEM, `2` CTAs/SM, `0` spills on GB10) that overlaps `ld.global.cs.L2::256B` weight streaming into registers with `4x` `ldmatrix.x4` `OMMA.SF.16864` steps while staging L2-resident `A` via 1-stage `cp.async.ca`; `w13` loads matching `HALF_BN=32` gate and up rows, applies bit-exact `silu_mul_bf16_exact` in registers, and writes `[R, N]` BF16 (halving intermediate traffic), while `w2` writes contiguous expert-sorted `route_out[pos]` consumed by `uint4`-vectorized `reduce_topk_inv_vec8` via `inv_routes`. Narrower 128-multiple or 4-byte-scale-aligned shapes with `K % 128 == 0`, `N % 128 == 0`, 16-byte-aligned weight code planes, and `2 * M * top_k > experts * capacity(T)` fall back to Wave 5's `BK=128` 2-stage `routed_proj_grouped` (`39,936` B SMEM, `2` CTAs/SM).
 An optional `[M]` CUDA `is_padding` mask keeps active (`False`) rows fail-closed on nonfinite inputs while skipping and zeroing padded (`True`) capture/replay rows (addressing the uninitialized `causal_conv1d_fn` `NULL_BLOCK_ID=0` capture buffer in [issue 1950](https://github.com/RobTand/tessera/issues/1950)), and an optional `int64[4]` CUDA `call_counter` atomically attests `[active_calls, active_tokens, active_token_terms, all_padded_calls]` inside both eager and full CUDA graph replays.
-The MMA accumulates each term in FP32. `nvfp4_multi_term_gemm` and `T >= 3` routed projections apply global scales and sum terms in FP64 before rounding to BF16; `T <= 2` routed projections use a mathematically bounded FP32-fast / FP64-boundary-fallback epilogue (`epilogue_t1_exact` / `epilogue_t2_exact`) that stays bit-for-bit identical to direct FP64 rounding while avoiding SM121's 1/64 FP64 throughput ceiling.
+The MMA accumulates each term in FP32. `nvfp4_multi_term_gemm` and `T >= 3` routed projections apply global scales and sum terms in FP64 before rounding to BF16; `T <= 2` routed projections use mathematically bounded FP32-fast / FP64-boundary-fallback epilogues (`epilogue_t1_exact`, `epilogue_t2_exact` on decode/`BK=128`, and directed-rounding interval `epilogue_t2_interval` on `BK=256` prefill) that stay bit-for-bit identical to direct FP64 rounding while avoiding SM121's 1/64 FP64 throughput ceiling.
 `nvfp4_multi_term_gemm` leaves activation and clipping to the caller; `nvfp4_multi_term_routed_moe` supports `"silu"` and refuses unsupported activations by name.
 The JIT targets sm_120a or sm_121a according to the input device.
 
 The reference rounds FP64 directly to BF16.
 If a CPU or GPU FP64 reduction leaves a residue at exact cancellation, the comparison checks the integer packed dot and rational global scales.
-The [Wave 1 measurement](measurements/2026-12-01-nvfp4-multi-term-reevaluation.md) covers the original implementation. The [Wave 2 GB10 measurement](measurements/2026-12-01-nvfp4-multi-term-wave2-gb10.md) compares both kernels on the same shapes and adds an eight-expert captured-token test. The [Wave 3 GB10 measurement](measurements/2026-12-01-nvfp4-multi-term-wave3-gb10.md) reports same-host timings for packed FP4 conversion and bulk L2 prefetch. The [Wave 4 GB10 measurement](measurements/2026-12-02-nvfp4-wave4-routed-vllm-gb10.md) records the root cause and fix for [issue 1950](https://github.com/RobTand/tessera/issues/1950), unified single-stream `routed_proj` microbenchmarks, and matched eager and CUDA-graph live vLLM HTTP quality, throughput, energy, and GPU counter attestation on `LFM2.5-8B-A1B`. The [Wave 5 GB10 measurement](measurements/2026-12-02-nvfp4-wave5-prefill-reuse-gb10.md) reports same-ID single-layer prefill microbenchmarks (`3.22×` at `M=512, T=2`), `ptxas`/SASS, dispatch, epilogue mutation, and strict-CUDA receipts, and matched Graph and Eager live vLLM HTTP serving (`128+128` and uncached `512+128`) with GPU counter attestation and live side-by-side Wave 5 vs Wave 4 bitwise MoE parity (`0/17,314` mismatched forwards).
+The [Wave 1 measurement](measurements/2026-12-01-nvfp4-multi-term-reevaluation.md) covers the original implementation. The [Wave 2 GB10 measurement](measurements/2026-12-01-nvfp4-multi-term-wave2-gb10.md) compares both kernels on the same shapes and adds an eight-expert captured-token test. The [Wave 3 GB10 measurement](measurements/2026-12-01-nvfp4-multi-term-wave3-gb10.md) reports same-host timings for packed FP4 conversion and bulk L2 prefetch. The [Wave 4 GB10 measurement](measurements/2026-12-02-nvfp4-wave4-routed-vllm-gb10.md) records the root cause and fix for [issue 1950](https://github.com/RobTand/tessera/issues/1950), unified single-stream `routed_proj` microbenchmarks, and matched eager and CUDA-graph live vLLM HTTP quality, throughput, energy, and GPU counter attestation on `LFM2.5-8B-A1B`. The [Wave 5 GB10 measurement](measurements/2026-12-02-nvfp4-wave5-prefill-reuse-gb10.md) reports same-ID single-layer prefill microbenchmarks (`3.22×` at `M=512, T=2`), `ptxas`/SASS, dispatch, epilogue mutation, and strict-CUDA receipts, and matched Graph and Eager live vLLM HTTP serving (`128+128` and uncached `512+128`) with GPU counter attestation and live side-by-side Wave 5 vs Wave 4 bitwise MoE parity (`0/17,314` mismatched forwards). The [Wave 6 GB10 measurement](measurements/2026-12-02-nvfp4-wave6-prefill-gb10.md) reports Phase 1 ablations, same-host single-layer prefill microbenchmarks (`1,072.5 µs` realistic / `1,114.2 µs` synth at `M=512, T=2`; `1,005.4 µs` at `M=512, T=1`, beating Stock `1,041.5 µs`), `ptxas`/SASS zero-spill audit (`66` kernels), Rule 8 pre-fix and `epilogue_t2_interval` mutation receipts, and matched same-host (`sparklina`) Graph and Eager live vLLM HTTP serving (`128+128` and uncached `512+128`), KL, Wave 6 vs Wave 5 parity, and GPU counter attestation.
 
 ## Register-direct routed kernel (stage 1; not selected)
 
@@ -1329,7 +1331,9 @@ Class projection views alias retained words, scales and initial-state planes.
 Composed tables, run pairs and descriptors are prepared once.
 The adapter retains two int32 zero seeds per class. Each invocation takes private counter storage.
 For mixed layers, each replay sets its class counters from the live route prefix.
-No host route-count read occurs. Fixed full-SM grids use two load-time streams, with fork/join events and an empty scale tensor.
+No host route-count read occurs. Fixed full-SM grids use two load-time streams, with fork/join events, an empty scale tensor and a per-adapter host lock (`_DispatchResources.lock`).
+`dispatch_class_projection` holds that lock across host submission from the `ready` record through the `finished` caller waits ([issue 1812](https://github.com/RobTand/tessera/issues/1812)).
+It adds no device sync and allocates no streams or events, preventing concurrent host threads from overwriting shared `ready` or `finished` events.
 Gate/up joins precede activation quantization. Down joins precede the fixed-order token reduction.
 The mixed opaque operation is `tessera::routed_window_classes`; its resource registry retains no weights.
 
@@ -2905,6 +2909,7 @@ once per qualified group. Report v4 carries the process witness. Requalification
 requires a unique original ownership-view roster matching every allocation,
 exact agreement with the ledger's independently derived `ready_for_workload`
 checkpoint, and group membership covering the complete NVFP4 module roster.
+The subset table allocation site is `_encode_tables._subset_table`.
 Missing, stale, ambiguous or aliased proof refuses; unknown candidates never cost zero.
 The weak observation index retains no tensors and changes no cache lifetime,
 wire bytes, tables, numerical path, serving gate or pin. CPU contracts only;
@@ -5081,9 +5086,10 @@ exporter's direct membership classification; an unallocated packed stack is an
 explicit BF16 stack. Selected stacks re-enter the ordinary exporter planner before
 the plan is written. With no selected expert stacks or carried projection, the
 translator needs only tensor headers; it does not require `config.json` for a
-dense allocation or its selection warning. Uniform-control output uses the same stack handoff, and
-routed stacks refuse `broadcast-by-role` because it cannot preserve an explicit
-per-stack allocation.
+dense allocation or its selection warning. Uniform-control output uses the same stack handoff; routed stacks (which cannot
+preserve an explicit per-stack allocation under role broadcast) and selections
+outside decoder layers (such as vision units or `lm_head`) refuse
+`broadcast-by-role` and direct the caller to `--cover as-allocated`.
 
 The direct exporter and stock-twin writer apply the same read-permission policy
 as serving-part assembly (#366): each newly written safetensors shard gains

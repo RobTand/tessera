@@ -17,19 +17,18 @@ from types import MethodType
 from .. import metadata
 
 
-def _selected_config(prefix):
+def _selected_config(prefix, config_type):
     from vllm.config import get_current_vllm_config_or_none
-    from .config import TesseraConfig
 
     current = get_current_vllm_config_or_none()
     quant = getattr(current, "quant_config", None)
-    if not isinstance(quant, TesseraConfig):
+    if not isinstance(quant, config_type):
         return None
     lookup, targets, _ignored = quant._module_lookup(prefix)
     return quant if lookup in targets else None
 
 
-def install() -> None:
+def install(config_type: type) -> None:
     """Offer only explicit Tessera targets when a Linear has no quant_config."""
     from vllm.model_executor.layers.linear import LinearBase
 
@@ -44,7 +43,7 @@ def install() -> None:
     def construct(self, *args, **kwargs):
         bound = signature.bind(self, *args, **kwargs)
         if bound.arguments.get("quant_config") is None:
-            quant = _selected_config(bound.arguments.get("prefix", ""))
+            quant = _selected_config(bound.arguments.get("prefix", ""), config_type)
             if quant is not None:
                 bound.arguments["quant_config"] = quant
         return original(*bound.args, **bound.kwargs)

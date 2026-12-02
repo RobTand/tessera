@@ -286,10 +286,16 @@ def nvfp4_multi_term_routed_moe(
     """Run zero-sync, CUDA-graph-capturable GPU-routed multi-term NVFP4 MoE on SM120a/SM121a.
 
     All routes execute all `num_terms` terms for `1 <= M <= 65535`: small decode batches chunk
-    per-expert routes at `capacity(num_terms)`, and prefill batches with `num_terms <= 2`,
-    `K % 128 == 0`, `N % 128 == 0`, and `2 * M * top_k > experts * capacity(num_terms)` dispatch
-    statically to `routed_proj_grouped`, which packs up to `12 * capacity(num_terms)` routes per
-    expert group to reuse streamed weights across multi-chunk prefill tiles.
+    per-expert routes at `capacity(num_terms)`, and prefill batches with `num_terms <= 2` dispatch
+    statically to grouped prefill kernels packing up to `12 * capacity(num_terms)` routes per
+    expert group to reuse streamed weights across multi-chunk tiles. When `K % 256 == 0`,
+    `N % 256 == 0`, all four weight planes are 16-byte aligned, and
+    `2 * M * top_k >= experts * capacity(num_terms)`, `routed_proj_grouped_bk256` executes a
+    `BK=256` `ldmatrix.x4` pipeline with fused in-register `w13` SwiGLU, directed-rounding
+    interval `T=2` epilogue, vectorized `quantize_vec8`, contiguous expert-sorted `route_out`, and
+    vectorized `reduce_topk_inv_vec8`; narrower 128-multiple shapes (`K % 128 == 0`, `N % 128 == 0`,
+    16-byte-aligned code planes, `2 * M * top_k > experts * capacity(num_terms)`) fall back to
+    `routed_proj_grouped`.
     When `is_padding` is given, active (`False`) rows remain fail-closed on nonfinite activations
     while padded (`True`) rows are skipped and zeroed in the output.
     When `call_counter` (`int64[4]` on `x.device`) is given, the GPU reducer atomically updates

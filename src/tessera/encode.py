@@ -33,6 +33,8 @@ import torch
 
 import functools
 
+from ._encode_tables import (E4M3_NORMAL_BYTES, _descendant_values, _lut_cost,
+                             _subset_table, _transition_tables)
 from .alphabet import (
     E2M1_GRID,
     E2M1_VALUES,
@@ -233,68 +235,6 @@ class EncodedUnit:
     @property
     def released_positions(self) -> int:
         return int(self.release_index.numel())
-
-
-@functools.lru_cache(maxsize=32)
-def _transition_tables(code: ConvCode, device):
-    """For each next state, its two predecessors and the subsets they emit.
-
-    A rate-1/2 code has exactly two branches into every state, so these are
-    dense tables and the Viterbi step becomes two gathers and a min.
-
-    Memoised on ``(code, device)`` because it is neither cheap nor variable:
-    the loop below is ``2 * states`` Python iterations each writing ONE element
-    into a CUDA tensor, so a call is a few hundred single-element host-to-device
-    copies -- and it depends on nothing but the code.  ``viterbi_columns`` used
-    to build it per call, which under LDLQ is once per column block per refit
-    pass (issue #13).  The returned tensors are read-only to every caller and
-    are shared, which is also what a CUDA-graph capture needs: a stable address.
-    """
-    states = code.states
-    prev = torch.zeros(2, states, dtype=torch.long, device=device)
-    subset = torch.zeros(2, states, dtype=torch.long, device=device)
-    filled = [0] * states
-    for state in range(states):
-        for bit in (0, 1):
-            nxt, sub = code.step(state, bit)
-            slot = filled[nxt]
-            if slot > 1:
-                raise GrammarError(
-                    f"state {nxt} has more than two predecessors; the code is "
-                    "not rate-1/2"
-                )
-            prev[slot, nxt] = state
-            subset[slot, nxt] = sub
-            filled[nxt] = slot + 1
-    if any(count != 2 for count in filled):
-        raise GrammarError("the trellis is not regular: some state has != 2 branches")
-    return prev, subset
-
-
-@functools.lru_cache(maxsize=32)
-def _descendant_values(forest: AnchorForest, completion: int, device):
-    """``[n_anchors, 2^c, arity]`` of the reconstructions reachable at level c.
-
-    Memoised for the reason ``_transition_tables`` is: it builds a nested
-    Python list of ``anchors * 2^c * arity`` floats and ships it to the device,
-    and it is a function of the forest and the completion level alone.
-    """
-    grid = forest.grid
-    table = [
-        [grid.vector(code) for code in forest.reachable(anchor, completion)]
-        for anchor in range(len(forest.blocks))
-    ]
-    return torch.tensor(table, device=device, dtype=torch.float32)
-
-
-@functools.lru_cache(maxsize=32)
-def _subset_table(tcq: TCQ, device):
-    """``[4, 2^(R-1)]`` of anchor indices, by subset.
-
-    ``TCQ.subsets`` is a property that re-derives the partition on every read;
-    memoised here for the same reason as its two neighbours above.
-    """
-    return torch.tensor(tcq.subsets, device=device, dtype=torch.long)
 
 
 @functools.lru_cache(maxsize=32)
@@ -1518,9 +1458,6 @@ def _refit_scales(
     return new_base, new_refine, new_effective
 
 
-E4M3_NORMAL_BYTES = (0x08, 0x7E)   # inclusive: 2^-6 .. 448
-
-
 def e4m3_positive_values(device=None) -> torch.Tensor:
     """``[119]`` -- the positive *normal* E4M3FN values, ascending; entry ``i``
     is byte ``i + 8``.
@@ -1538,12 +1475,6 @@ def e4m3_positive_values(device=None) -> torch.Tensor:
         .view(torch.float8_e4m3fn)
         .float()
     )
-
-
-def _lut_cost(targets: torch.Tensor, weights: torch.Tensor, table: torch.Tensor) -> torch.Tensor:
-    """``sum_h A_h (s_h - nearest(table, s_h))^2`` -- the plane's weighted error."""
-    gap = (targets[:, None] - table[None, :]).abs().amin(dim=1)
-    return (weights * gap * gap).sum()
 
 
 def _nearest(targets: torch.Tensor, table: torch.Tensor) -> torch.Tensor:

@@ -229,14 +229,13 @@ def _resolve() -> tuple[_Interface, tuple[Any, ...]] | None:
     return None
 
 
-def _eligible(config: Any) -> bool:
+def _eligible(config: Any, config_module: str) -> bool:
     speculative = getattr(config, "speculative_config", None)
     draft = getattr(speculative, "draft_model_config", None)
     hf = getattr(draft, "hf_config", None)
     return (getattr(speculative, "method", None) == "mtp"
             and getattr(hf, "architectures", None) == ["Glm5NextMTPModel"]
-            and type(getattr(config, "quant_config", None)).__module__
-            == "tessera.serving.config")
+            and type(getattr(config, "quant_config", None)).__module__ == config_module)
 
 
 def _target_load(config: Any, target: Any, draft_heads: bool = True) -> _DraftLoad:
@@ -385,11 +384,11 @@ def _verify(draft: Any, state: _DraftLoad) -> None:
         raise RuntimeError("Tessera MTP stock target sharing did not replace every vocabulary placeholder")
 
 
-def _wrap_load(original: Any, *, returns_draft: bool, draft_heads: bool):
+def _wrap_load(original: Any, *, returns_draft: bool, draft_heads: bool, config_module: str):
     @wraps(original)
     def load(self, target_model, *args, **kwargs):
         state = (_target_load(self.vllm_config, target_model, draft_heads)
-                 if _eligible(self.vllm_config) else None)
+                 if _eligible(self.vllm_config, config_module) else None)
         # Nested unrelated loads explicitly suspend the outer interception.
         token = _LOAD.set(state)
         try:
@@ -424,20 +423,20 @@ def draft_load_rename() -> tuple[str, str] | None:
     return None if match is None else match[0].draft_load_rename
 
 
-def install_for_current_config() -> None:
+def install_for_current_config(config_module: str) -> None:
     """Called during target construction, before either stock drafter loads."""
     from vllm import config as vllm_config
 
     getter = getattr(vllm_config, "get_current_vllm_config_or_none", None)
     current = getter() if getter is not None else None
-    if not _eligible(current):
+    if not _eligible(current, config_module):
         return
     with _INSTALL_LOCK:
         match = _supported_interface()
         if match is None:
             return
         interface, modules = match
-        _install(interface, *modules)
+        _install(interface, *modules, config_module=config_module)
         # tessera#777: the draft reads only its own shards. Its own digests and
         # flag: a loader mismatch declines the narrowing, never the saving above.
         from .mtp_draft_shards import install as install_draft_shards
@@ -445,7 +444,7 @@ def install_for_current_config() -> None:
 
 
 def _install(interface: _Interface, glm: Any, deepseek: Any, v1: Any, v2: Any, eagle: Any,
-             vocab: Any, base_loader: Any, loader_utils: Any) -> None:
+             vocab: Any, base_loader: Any, loader_utils: Any, *, config_module: str) -> None:
     if getattr(glm, "_tessera_mtp_lifetime", False):
         return
     _require_supported_sources(interface, glm, deepseek, v1, v2, eagle, vocab, base_loader,
@@ -473,10 +472,10 @@ def _install(interface: _Interface, glm: Any, deepseek: Any, v1: Any, v2: Any, e
     glm.Glm5NextMTP.load_weights = load_weights
     v1.SpecDecodeBaseProposer.load_model = _wrap_load(
         v1.SpecDecodeBaseProposer.load_model, returns_draft=False,
-        draft_heads=interface.draft_heads)
+        draft_heads=interface.draft_heads, config_module=config_module)
     v2.MTPSpeculator.load_draft_model = _wrap_load(
         v2.MTPSpeculator.load_draft_model, returns_draft=True,
-        draft_heads=interface.draft_heads)
+        draft_heads=interface.draft_heads, config_module=config_module)
     glm._tessera_mtp_lifetime = True
     _log.info("Tessera MTP draft vocabulary saving installed for interface %s "
               "(intercepts: embed_tokens%s)", interface.name,

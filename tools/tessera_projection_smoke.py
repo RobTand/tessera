@@ -484,7 +484,7 @@ def run_device(inputs, mode, *, distributed_init_method=None):
     report = {"mode": mode, "world_size": world, "rank": rank, "runtime": runtime, "modules": []}
     # All stock controls precede the first installed selected configuration.
     originals = [_stock_control(item, config, world, rank, mode=mode) for item in inputs]
-    install()
+    install(TesseraConfig)
     controls = [_stock_control(item, config, world, rank, original, mode)
                 for item, original in zip(inputs, originals)]
     for item, control in zip(inputs, controls):

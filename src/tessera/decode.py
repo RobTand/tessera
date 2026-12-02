@@ -26,6 +26,7 @@ import weakref
 
 import torch
 
+from ._encode_tables import _subset_table
 from .alphabet import AnchorForest, PayloadGrid, grid_digest, require_hardware_byte_grid
 from .encode import EncodedUnit, e2m1_value_table, grid_value_table, require_memory
 from .errors import GrammarError
@@ -406,8 +407,6 @@ def _replay_tables(
     admits the explicit shared-candidate pricing contract. Legacy prices remain
     conservative per unit.
     """
-    from .encode import _subset_table
-
     subsets = _subset_table(TCQ(forest, code), device)
     table_next = torch.zeros(2, code.states, dtype=torch.long, device=device)
     table_sub = torch.zeros(2, code.states, dtype=torch.long, device=device)
@@ -434,7 +433,7 @@ def replay_table_bytes(forest: AnchorForest, code: ConvCode) -> int:
 
     The serving NVFP4 load path builds its select plane through
     ``lane_planes`` builders that all bottom out in :func:`_replay_tables`
-    (itself via ``encode._subset_table``): one ``[4, points]`` int64 subset
+    (itself via ``_encode_tables._subset_table``): one ``[4, points]`` int64 subset
     table and two ``[2, states]`` int64 transition tables, retained by the
     bounded process-local ``lru_cache`` above until eviction.  The
     full-engine ledger therefore charges them to the unit whose load prepared

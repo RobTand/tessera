@@ -31,8 +31,8 @@ All live GPU measurements were collected on two dedicated RDNA hosts:
 In RDNA WGP mode (no `-mcumode`), `multiProcessorCount` (`20` / `32`) and `hipOccupancyMaxActiveBlocksPerMultiprocessor(..., 128, 0)` (`alu_blocks`, up to `16` 4-wave workgroups = 64 Wave32 / WGP) are **per WGP**, whereas on LDS-bound dynamic LDS sizes (`>= 8704` B on `gfx1151`, `>= 8192` B on `gfx1201`) `hipOccupancyMaxActiveBlocksPerMultiprocessor(..., 128, dynamic_lds)` divides by the `65536` B per-block/per-CU limit rather than the WGP's `128 KiB` LDS — returning at most half of actual hardware residency (`8 / 7 / 4 / 3 / 2 / 1` vs `16 / 14 / 8 / 7 / 4 / 2`, including `3` vs `7` at `16896` B). At ALU-capped small sizes (`1024` B on both GPUs and `4096` B on `gfx1201`), `hipOccupancy` returns `16` and matches hardware residency (`16/WGP`).
 
 **Probe provenance:** Run from temporary standalone HIP harnesses (`mktemp -d /tmp/tessera-b1atom-*` / `mktemp -d /tmp/tessera-n1atom-*`, deleted by each host's EXIT trap and not committed to the repo), compiled with `hipcc -O3 --offload-arch=<arch>`. Archived raw logs:
-- `void` (`gfx1151`): `/home/rob/.cache/tessera-amd-ab/w6-b1-atomic-void.log` (archived on `dl380g10`). Note: the older N1 table inside `/home/rob/.cache/tessera-amd-ab/w6-00ccd1ea6-n1n2-void.log:9-17` (on `dl380g10`) came from an earlier interval-overlap probe (`204/84/84/116/81/80/40`) and is not used in this table.
-- `celestia` (`gfx1201`): `/home/rob/.cache/tessera-amd-ab/w6-b1-atomic-celestia.log` (archived on `celestia`).
+- `void` (`gfx1151`): `/home/rob/.cache/tessera-amd-ab/w6-b1-atomic-void.log` (archived on `dl380g10`; its cleanup receipt at lines 11–12 reads `kfd_processes=1` rather than `0`, though no measured peak is below `form_x_wgps`). Note: the older N1 table inside `/home/rob/.cache/tessera-amd-ab/w6-00ccd1ea6-n1n2-void.log:9-17` (on `dl380g10`) came from an earlier interval-overlap probe (`204/84/84/116/81/80/40`) and is not used in this table.
+- `celestia` (`gfx1201`): `/home/rob/.cache/tessera-amd-ab/w6-b1-atomic-celestia.log` (archived on `celestia`; no cleanup receipt block was printed in that log). Note: `/home/rob/.cache/tessera-amd-ab/w6-00ccd1ea6-n1n2-celestia.log:42-57` (on `celestia`) holds an older probe, not used in §2.
 
 The kernel launches `wgps * alu0 * 2` blocks (`640` on `void`, `1024` on `celestia`) of `128` threads, increments a global `active` atomic counter and tracks `atomicMax(peak, cur)`, holds all 4 waves resident across a bounded `wall_clock64()` spin (`1,000,000` ticks, loop cap `20,000,000`) bracketed by `__syncthreads()`, then decrements `active` (max of 3 trials per size). On both GPUs, `0 B` was omitted from the kernel launch (`hipOccupancy` query only) because the probe touches `smem[0]`.
 
@@ -42,7 +42,7 @@ The kernel launches `wgps * alu0 * 2` blocks (`640` on `void`, `1024` on `celest
 | `1024` (`L=10 dump`) | `16` | `16` | `320` (`16.00/WGP`, exact) | `512` (`16.00/WGP`, exact) |
 | `4096` (`gfx1201 L=12 dn`) | `16` | `16` | not probed (ALU-capped by inference) | `512` (`16.00/WGP`, exact) |
 | `8192` (`gfx1201 L=12 gu`) | `8` | `16` | not probed (ALU-capped by inference) | `512` (`16.00/WGP`, exact `2× occ`) |
-| `8704` (`gfx1151 L=12`) | `7` | `14` | `280` (`14.00/WGP`, exact `2× occ`) | not probed (not a `gfx1201` size) |
+| `8704` (`gfx1151 L=12`) | `7` | `14` | `280` (`14.00/WGP`, exact `2× occ`) | not probed in atomic sweep (not a `gfx1201` size; older probe at `n1n2-celestia.log:45` excluded) |
 | `16384` (`16 KiB`) | `4` | `8` | `160` (`8.00/WGP`, exact `2× occ`) | `256` (`8.00/WGP`, exact `2× occ`) |
 | `16896` (`16.5 KiB`, synthetic) | `3` | `6` | `140` (`7.00/WGP`, `bpw` conservative) | `224` (`7.00/WGP`, `bpw` conservative) |
 | `32768` (`32 KiB`) | `2` | `4` | `80` (`4.00/WGP`, exact `2× occ`) | `128` (`4.00/WGP`, exact `2× occ`) |
@@ -101,7 +101,7 @@ J(s) = G * ceil(T * s / C) / s
 
 ### 4.1 `rho_den` Calibration Data (`dn/L10..14/M64` & `skew/down/L12/M64`)
 
-**Probe provenance:** Run at `00ccd1ea65899dd0259af4441fbd6d80c9319595` from temporary standalone HIP harnesses (`hipcc -O3 --offload-arch=<arch> -I src/tessera/serving/csrc`, `#define TESSERA_RDNA_STANDALONE`, `#include "rdna_regdirect.cu"`, calling production `launch()`, deleted by each host's EXIT trap and not committed to the repo). Archived raw logs: `/home/rob/.cache/tessera-amd-ab/w6-00ccd1ea6-n1n2-void.log` (on `dl380g10`; note its lines 9–17 contain the older interval-overlap N1 probe, not used in §2) and `/home/rob/.cache/tessera-amd-ab/w6-00ccd1ea6-n1n2-celestia.log` (on `celestia`). Synthetic rate-4 wire, 100 ms warmup, 7 symmetric rotating forward/reverse ABBA rounds × 32 eager launches = 14 HIP-event samples per split count, median `[q25..q75]` in `µs`:
+**Probe provenance:** Run at `00ccd1ea65899dd0259af4441fbd6d80c9319595` from temporary standalone HIP harnesses (`hipcc -O3 --offload-arch=<arch> -I src/tessera/serving/csrc`, `#define TESSERA_RDNA_STANDALONE`, `#include "rdna_regdirect.cu"`, calling production `launch()`, deleted by each host's EXIT trap and not committed to the repo). Archived raw logs: `/home/rob/.cache/tessera-amd-ab/w6-00ccd1ea6-n1n2-void.log` (on `dl380g10`; note its lines 9–17 contain the older interval-overlap N1 probe, not used in §2) and `/home/rob/.cache/tessera-amd-ab/w6-00ccd1ea6-n1n2-celestia.log` (on `celestia`; lines 42–57 hold an older probe, not used in §2). Synthetic rate-4 wire, 100 ms warmup, 7 symmetric rotating forward/reverse ABBA rounds × 32 eager launches = 14 HIP-event samples per split count, median `[q25..q75]` in `µs`:
 
 | Device | Shape (`N=4096, G=88, P=1, M=64`) | `T` | `C` | Planned `s` | `s = 1` (`µs`) | `s = 2` (`µs`) | `s = 4` (`µs`) | `s = 1 / plan` |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -117,8 +117,8 @@ In the archived 58-case A/B on `celestia` (using the temporary harness `/tmp/tes
 ### 4.2 Dual-Silicon Single-Term W4A8 58-Case A/B (`6dbd88df0` -> `2441d867b`)
 
 **Harness provenance (not committed to the repo):**
-- **`celestia` (`gfx1201`):** Temporary paired A/B harness `/tmp/tessera-w6-run/bench.py` (`sha256:01000940cb8e2c1741541a726b305306b6eea787a1d846b6ac38f8e9fe6c2214`, deleted after run; digest recorded at `w6-2441d867b-celestia.log:229` and `w6-05700b1ba-celestia.log:230`, full harness source archived inside `/home/rob/.cache/tessera-amd-ab/w6-2441d867b-celestia.log` starting around line 598, summary in `/home/rob/.cache/tessera-amd-ab/w6-2441d867b-celestia.md`, both on `celestia`). Method: median of 32 replays after 5 warmups, HIP graphs for dense cases, eager native calls for routed cases, paired board power telemetry (`GFLOP/J`).
-- **`void` (`gfx1151`):** Temporary counterbalanced ABBA pipe-synchronized worker wrapper (`>= 40 ms` warmup, `128` replays/case, deleted by EXIT trap; archived log `/home/rob/.cache/tessera-amd-ab/w6-2441d867b-void.log` on `dl380g10`).
+- **`celestia` (`gfx1201`):** Temporary paired A/B harness `/tmp/tessera-w6-run/bench.py` (`sha256:01000940cb8e2c1741541a726b305306b6eea787a1d846b6ac38f8e9fe6c2214`, deleted after run; digest recorded at `w6-2441d867b-celestia.log:229` and `w6-05700b1ba-celestia.log:230`, full harness source archived inside `/home/rob/.cache/tessera-amd-ab/w6-2441d867b-celestia.log` starting at line 598, summary in `/home/rob/.cache/tessera-amd-ab/w6-2441d867b-celestia.md`, both on `celestia`). Method: median of 32 replays after 5 warmups, HIP graphs for dense cases, eager native calls for routed cases, paired board power telemetry (`GFLOP/J`). Note: `w6-2441d867b-celestia.log:876-878` recorded a non-zero outer controller cleanup exit (`exit=1`), followed by an independent cleanup check that exited `0`.
+- **`void` (`gfx1151`):** Temporary counterbalanced ABBA pipe-synchronized worker wrapper (deleted by EXIT trap; wrapper source and warmup/replay settings were not archived or hashed; archived log `/home/rob/.cache/tessera-amd-ab/w6-2441d867b-void.log` on `dl380g10`).
 
 All 58 cases are single-term W4A8 (`x_lo = None`, collected prior to adding `partial_width`):
 - **Dense (`n = 36`)**: `{gate_up, down} × L ∈ {10, 12, 14} × M ∈ {1, 8, 16, 32, 64, 128}`.
@@ -133,7 +133,7 @@ All 58 cases are single-term W4A8 (`x_lo = None`, collected prior to adding `par
 | Skewed routed speedup geomean (`n = 10`) | **`1.02308×`** (`0/10` `< 0.97×`) | `0.9962×` (`0/10` `< 0.97×`, worst `0.977×`) |
 | Energy efficiency (`GFLOP/J`) | `39.7192 -> 40.7296` (**`+2.54%`**, positive in all 3 populations) | `63.453 -> 64.446` (**`+1.56%`**) |
 | Peak device memory | `28.36 -> 29.09 MiB` | `28.82 -> 29.03 MiB` |
-| `same_splits_diffs` | `0` (`5,783,603 / 5,783,680` exact; FP64 matched cand 40 vs base 36 on split-changed words) | `7,455,750 / 7,455,872` exact (`122` split-changed words) |
+| `same_splits_diffs` | `0` (`5,783,603 / 5,783,680` exact; FP64 matched cand 40 vs base 36 on split-changed words) | `7,455,750 / 7,455,872` exact (`122` differing words; `w6-2441d867b-void.log:178` does not log a splits column) |
 | 22-shape `c_wave` oracle sweep (`void`, temporary HIP sweep, `/home/rob/.cache/tessera-amd-ab/w6-void-w4a8-sweep-fixed.log` on `dl380g10`) | — | `1.0021×` of oracle (`19/22` exact, worst `1.026×`) |
 
 ## 5. Two-Term Paired FP8 (`H1`) & Dense Large-M (`M = 192..512`, `N2`) Sweeps
@@ -152,7 +152,7 @@ All 58 cases are single-term W4A8 (`x_lo = None`, collected prior to adding `par
 
 ### 5.2 Dense Large-M (`M = 192..512`) Counterbalanced ABBA + IQR Sweep (`00ccd1ea6`, `N2`)
 
-**Probe provenance:** Same temporary standalone HIP harnesses as §4.1 (`00ccd1ea65899dd0259af4441fbd6d80c9319595`, deleted by EXIT trap; archived raw logs `/home/rob/.cache/tessera-amd-ab/w6-00ccd1ea6-n1n2-void.log` on `dl380g10` and `/home/rob/.cache/tessera-amd-ab/w6-00ccd1ea6-n1n2-celestia.log` on `celestia`). Synthetic rate-4 wire, 100 ms warmup, 7 symmetric rotating forward/reverse ABBA rounds × 32 eager launches = 14 HIP-event samples per split count, median `[q25..q75]` in `µs`, `N = 1408, G = 256, P = 2`. Because pre-Wave-6 `master` restricted dense Split-K to `routes <= 32`, `s = 1 / plan` is the speedup against `master`:
+**Probe provenance:** Same temporary standalone HIP harnesses as §4.1 (`00ccd1ea65899dd0259af4441fbd6d80c9319595`, deleted by EXIT trap; archived raw logs `/home/rob/.cache/tessera-amd-ab/w6-00ccd1ea6-n1n2-void.log` on `dl380g10`, whose lines 9–17 hold an older interval-overlap probe not used in §2, and `/home/rob/.cache/tessera-amd-ab/w6-00ccd1ea6-n1n2-celestia.log` on `celestia`, whose lines 42–57 hold an older probe not used in §2). Synthetic rate-4 wire, 100 ms warmup, 7 symmetric rotating forward/reverse ABBA rounds × 32 eager launches = 14 HIP-event samples per split count, median `[q25..q75]` in `µs`, `N = 1408, G = 256, P = 2`. Because pre-Wave-6 `master` restricted dense Split-K to `routes <= 32`, `s = 1 / plan` is the speedup against `master`:
 
 #### `celestia` (`gfx1201`, `NT = 2`, 8-case speedup geomean **`1.085×`** from table medians)
 
@@ -180,7 +180,7 @@ All 58 cases are single-term W4A8 (`x_lo = None`, collected prior to adding `par
 | `gu/L14/M384` | `264` | `80` | `80` | `2` | `769.2 [764.3..778.8]` | `821.2 [804.3..834.6]` | `861.7 [841.1..865.4]` | `0.937×` (`-6.8%`) |
 | `gu/L14/M512` | `352` | `80` | `80` | `1` | `1053.1 [1042.7..1060.4]` | `1106.7 [1086.4..1111.4]` | `1128.8 [1103.8..1141.6]` | `1.000×` |
 
-The two measured large-M regressions (`celestia gu/L12/M512` `-1.08%`, `void gu/L14/M384` `-6.8%` under persistent grid `T >= 2*C`) and missed large-M speedups vs planned split (`celestia gu/L12/M192` `s=1 -> s=4` `1.189×`, `void gu/L14/M256` `s=2 -> s=4` `1.086×`) are filed for explicit decision in https://github.com/RobTand/tessera/issues/2056 (`[P2]`, `needs-decision`, `measurement-needed`). `tessera.rdna_regdirect` is standalone with no serving plugin entry.
+The two measured large-M regressions (`celestia gu/L12/M512` `-1.08%`, `void gu/L14/M384` `-6.8%` under persistent grid `T >= 2*C`) and all five missed large-M speedups exceeding 3% vs planned split with non-overlapping IQRs (`celestia gu/L12/M192` `s=1 -> s=4` `1.189×`, `celestia gu/L12/M256` `s=1 -> s=2` `1.042×`, `celestia gu/L14/M512` `s=1 -> s=2` `1.042×`, `void gu/L14/M256` `s=2 -> s=4` `1.086×`, `void gu/L12/M384` `s=2 -> s=4` `1.054×`) are filed for explicit decision in https://github.com/RobTand/tessera/issues/2056 (`[P2]`, `needs-decision`, `measurement-needed`). `tessera.rdna_regdirect` is standalone with no serving plugin entry.
 
 ## 6. BuildBuddy CPU / Dual-Clang ISA & Live Dual-GPU Verification Receipts (`00ccd1ea6`–`4175e53dd`)
 
