@@ -1,10 +1,9 @@
 """Imports point from the slow layers to the fast ones, never back (#1588).
 
-tests/conftest.py imports the byte layer for every test, so whatever the byte
-layer names, statically, every test depends on: Bazel reruns the whole gate
-when it changes. A name inside a function or behind a module __getattr__ is
-still a dependency. These read the source, so they hold for imports a run
-never reaches.
+Every Bazel test depends on the Tessera package initializer because
+tests/conftest.py imports tessera._dev modules. Tests that need wire
+artifact fixtures import them directly. These checks read the source,
+including imports inside functions and module __getattr__ hooks.
 """
 import ast
 from pathlib import Path

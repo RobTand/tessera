@@ -13,9 +13,15 @@ import hashlib
 
 import pytest
 
+from artifact_fixtures import make_artifact
 from tessera import container
 from tessera.container import HEADER_BYTES, MAGIC, SCHEMA_MAJOR, parse
 from tessera.errors import SchemaError
+
+
+@pytest.fixture
+def artifact():
+    return make_artifact()
 
 
 _SHA256 = hashlib.sha256  # ``container.hashlib`` is this module: patch a copy
