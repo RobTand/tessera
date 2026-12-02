@@ -601,8 +601,9 @@ the total is `4*(256*T+8)*S + 20*E + 2*E*G + 16384*E*P + 4*E*P*N` bytes.
 It uses FP16 Tensor Core MMA with FP16 or E4M3 activations. Each block owns
 128 output rows. Route tiles cover 8, 16 or 32 positions (RT of 1, 2 or 4).
 The launch fills one wave using the SM count, kernel occupancy and actual
-route-item count. Prefill widens each E4M3 activation tile once for all
-warps. FP16 uses a shared tile at RT = 2 and vector loads at RT = 4.
+route-item count. Dense RT = 4 gate/up widens the E4M3 input once into an
+FP16 scratch tensor. The epilogue still applies the FP32 activation scale.
+Other E4M3 prefill kernels widen each tile in shared memory. FP16 uses a shared tile at RT = 2 and vector loads at RT = 4.
 At RT = 2, FP16 and down kernels prefetch one wire slot. Other kernels
 prefetch two slots. Routed down blocks widen the lookup table into FP16 shared memory.
 The other projections keep byte tables and select the finite fast path
