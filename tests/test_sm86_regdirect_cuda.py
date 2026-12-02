@@ -219,9 +219,7 @@ def test_residual_in_short_tail_of_same_expert(mode, splits):
     assert torch.equal(result, reference)
 
 
-@pytest.mark.parametrize("nan_codes", [False, True])
-@pytest.mark.parametrize("routed", [False, True])
-def test_all_e4m3_weights_through_mma(nan_codes, routed):
+def all_code_down(nan_codes):
     from tessera import sm86_regdirect as rd
 
     rows, k = 131, 128
@@ -240,11 +238,45 @@ def test_all_e4m3_weights_through_mma(nan_codes, routed):
     scale = torch.rand(1, rows, generator=gen)
     planes = fragment_stack(2, [(body, rates, start, table, scale)])
     weight = rd.prepare(**planes, device="cuda")
+    return weight, decoded, scale
+
+
+@pytest.mark.parametrize("nan_codes", [False, True])
+@pytest.mark.parametrize("routed", [False, True])
+def test_all_e4m3_weights_through_mma(nan_codes, routed):
+    from tessera import sm86_regdirect as rd
+
+    weight, decoded, scale = all_code_down(nan_codes)
+    k = decoded.size(-1)
     routing = rd.routes(torch.zeros(k, 1, dtype=torch.int32), 1, device="cuda") if routed else None
     x = torch.eye(k, dtype=torch.float16)
     result = rd.forward(weight, with_zero_row(x.cuda()), a_mode="fp16", routing=routing)
     expected = ((x.double() @ decoded.double().T).float() * scale).bfloat16()
     torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0, equal_nan=True)
+
+
+@pytest.mark.parametrize("all_codes", [False, True])
+@pytest.mark.parametrize("weighted", [False, True])
+def test_full_down_tails(monkeypatch, all_codes, weighted):
+    from tessera import sm86_regdirect as rd
+
+    if all_codes:
+        weight, decoded, scale = all_code_down(True)
+    else:
+        weight, ref, planes = case(2, 1)
+        decoded, scale = ref[0, 0].view(torch.float8_e4m3fn), planes["wscale"][0, 0]
+    x = torch.eye(decoded.size(-1), dtype=torch.float16)[:100]
+    rw = (torch.arange(100) % 7 + 1).float() / 8 if weighted else None
+    args = dict(a_mode="fp16", splits=1, route_weight=rw.cuda() if weighted else None)
+    padded = with_zero_row(x.cuda())
+    standard = rd.forward(weight, padded, **args)
+    monkeypatch.setattr(rd, "geometry", lambda **kwargs: (8, 1))
+    full = rd.forward(weight, padded, **args).cpu()
+    expected = (x.double() @ decoded.double().T).float() * scale
+    if weighted:
+        expected *= rw[:, None]
+    for reference in (standard.cpu(), expected.bfloat16()):
+        torch.testing.assert_close(full, reference, rtol=0, atol=0, equal_nan=True)
 
 
 def test_dense_activation_widening_bits():
