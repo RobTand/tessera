@@ -445,6 +445,93 @@ def test_m2_is_not_routed_to_the_mt4_build():
 
 
 @cuda
+def test_prepare_value_unit_aligns_a_contiguous_table_view():
+    kg = _kg()
+    body = torch.zeros(1, 2, dtype=torch.uint8, device="cuda")
+    x = torch.ones_like(body, dtype=torch.bfloat16)
+    for dtype in (torch.bfloat16, torch.float32):
+        values = torch.arange((1 << L) + 1, device=body.device).to(dtype)[1:]
+        assert values.is_contiguous() and values.data_ptr() % 16 == values.element_size()
+        unit = kg.prepare_value_unit(body, (2, 2), L, values, table_dtype=dtype)
+        assert unit.table.data_ptr() % 16 == 0, "prepared table must be 16-byte aligned"
+        torch.testing.assert_close(unit.table, values, rtol=0, atol=0)
+        assert kg.window_gemv(unit, x).item() == 2
+
+
+def _offset_view(tensor):
+    view = tensor.new_empty(tensor.numel() + 1)[1:].view_as(tensor)
+    return view.copy_(tensor)
+
+
+@cuda
+@pytest.mark.parametrize("field,dtype,alignment", [
+    ("table", torch.float32, 16), ("table", torch.bfloat16, 16),
+    ("words", torch.bfloat16, 8), ("items", torch.bfloat16, 16),
+])
+def test_native_gemv_refuses_invalid_storage(field, dtype, alignment):
+    kg = _kg()
+    body = torch.zeros(1, 2, dtype=torch.uint8, device="cuda")
+    values = torch.ones(1 << L, dtype=dtype, device=body.device)
+    unit = kg.prepare_value_unit(body, (4, 4), L, values, table_dtype=dtype)
+    x = torch.ones_like(body, dtype=torch.bfloat16)
+    out = torch.zeros(1, 1, device=body.device)
+    items, max_cols = unit.items_for(1)
+    args = dict(words=unit.rep.words, items=items, table=unit.table)
+
+    def launch(words, items, table):
+        kg._ext().window_gemv(words, items, unit.rep.tile_words, unit.rep.perm, table, unit.scale,
+                              x, out, L, unit.plan.rpl, unit.plan.warps, unit.plan.blocks, max_cols, 0)
+
+    launch(**args)
+    assert out.item() == 2
+    view = _offset_view(args[field])
+    assert view.data_ptr() % alignment == view.element_size()
+    # Capture the launch so an unfixed kernel cannot read a misaligned address.
+    with torch.cuda.graph(torch.cuda.CUDAGraph()):
+        launch(**args)
+        with pytest.raises(RuntimeError, match=rf"{field} .*{alignment}-byte aligned"):
+            launch(**(args | {field: view}))
+
+
+@cuda
+@pytest.mark.parametrize("field", ["strided_words", "misaligned_words", "strided_perm",
+                                   "perm_dtype", "perm_length", "perm_rank", "perm_cpu"])
+def test_native_decode_refuses_invalid_operands(field):
+    kg = _kg()
+    body = torch.tensor([[1, 2]], dtype=torch.uint8, device="cuda")
+    rep = kg.repack_window_body(body, (4, 4))
+    table = torch.arange(1 << L, device=body.device).to(torch.uint8)
+    out = torch.empty_like(body)
+    runs = rep.runs.cpu()
+
+    def decode(words, perm):
+        kg._ext().window_decode(words, rep.tile_words, rep.n_tiles, runs, perm, table, L, out)
+
+    words, perm = rep.words, rep.perm
+    decode(words, perm)
+    assert torch.equal(out, body)
+    if field == "strided_words":
+        words = words.repeat_interleave(2)[::2]
+    elif field == "misaligned_words":
+        words = _offset_view(words)
+    elif field == "strided_perm":
+        perm = perm.repeat_interleave(2)[::2]
+    elif field == "perm_dtype":
+        perm = perm.long()
+    elif field == "perm_length":
+        perm = perm[:1]
+    elif field == "perm_rank":
+        perm = perm[None, :]
+    else:
+        perm = perm.cpu()
+    name = "words" if field.endswith("words") else "perm"
+    with torch.cuda.graph(torch.cuda.CUDAGraph()):
+        decode(rep.words, rep.perm)
+        with pytest.raises(RuntimeError, match=rf"^{name} "):
+            decode(words, perm)
+
+
+@cuda
 def test_value_family_bf16_table():
     """The bf16 value family: the same kernel over a bf16 table, no scale."""
     kg = _kg()
