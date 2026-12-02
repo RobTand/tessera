@@ -126,7 +126,7 @@ def test_extension_names_invalid_field(field):
     q, sf, a = quantize_nvfp4_multi_term_cuda(torch.ones(1, 64, device="cuda", dtype=torch.bfloat16), 1)
     arguments = dict(q=q, sf=sf, a=a, wq=q[0], ws=sf[0], wg=a[0], num_terms=1)
     arguments[field] = 0 if field == "num_terms" else arguments[field].double()
-    with pytest.raises(RuntimeError, match=rf"\b{field}\b"):
+    with pytest.raises(RuntimeError, match=r"^q must" if field == "q" else rf"\b{field}\b"):
         _extension().gemm(*arguments.values())
 
 
