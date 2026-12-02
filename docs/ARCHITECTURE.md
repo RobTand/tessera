@@ -668,6 +668,8 @@ FP16 scratch tensor. The widening kernel also clears the split arrival counters.
 The epilogue still applies the FP32 activation scale.
 Other E4M3 prefill kernels widen each tile in shared memory. FP16 uses a shared tile at RT = 2 and vector loads at RT = 4.
 Preparation selects the R3/R4 kernel when all active slots use those rates.
+Dense split RT = 4 gate/up uses one block per output tile and K part on this path.
+The planner uses the full-K kernel capacity to choose the part count.
 The four-rate kernel uses a widened table for RT = 4 FP16 down.
 When each active expert has one route, FP16 gate/up can stage its permuted input row with its lookup table.
 Each worker then processes tiles from one expert. Rows that exceed the shared memory limit use direct loads.
