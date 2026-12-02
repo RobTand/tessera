@@ -10,7 +10,7 @@ Matched NVFP4 checkpoint: `/mnt/shared/flux-jobs/tessera-nvfp4-vllm-4Q4qCNlO/sto
 
 Live vLLM serving of `LFM2.5-8B-A1B` (`24` layers: `2` dense, `22` MoE with `hidden_size=2048`, `moe_intermediate_size=1792`, `num_experts=32`, `top_k=4`, and `18` `ShortConv` layers) previously failed during CUDA graph capture at `multi_term_nvfp4.cu:86` (`quantize_row: Assertion x must be finite failed`, Flux jobs `f5rciTThais` and `f5rci7YoECF`).
 
-Upstream vLLM source inspection, an isolated GB10 reproducer, and a single-variable live A/B identify **two upstream vLLM `ShortConv` uninitialized-output mechanisms** (not observed via nonfinite MoE input records in diagnostic runs `f5rxqMBPM1Z` / `f5rzLmay5Sw`, which captured finite tensors or timed out before capture):
+Upstream vLLM source inspection, an isolated GB10 reproducer, and a single-variable live A/B identify **two upstream vLLM `ShortConv` uninitialized-output mechanisms** (not observed via nonfinite MoE input records in diagnostic runs `f5rxqMBPM1Z` and `f5rzLmay5Sw`: both completed CUDA graph capture — `2 s` to `SERVER_READY` in `f5rxqMBPM1Z`, and `63 s` to `Application startup complete` before shutdown without `SERVER_READY` in `f5rzLmay5Sw` — with all `748` MoE-input records finite; the single nonfinite record was an unwritten ShortConv `pre_out` buffer):
 
 1. **Case A — Documented upstream null-block padding behavior in `causal_conv1d_fn` / `ShortConv` (`vllm/model_executor/layers/mamba/ops/causal_conv1d.py:143-149, 558, 834-840`; `short_conv.py:340`):**
    - `causal_conv1d_fn` allocates `out = torch.empty_like(x)`. Both `_causal_conv1d_fwd_kernel` and `_causal_conv1d_update_kernel` return early on `conv_states_input_coord == null_block_id` (`0`, documented upstream as `"null block (padding)"`) without writing `out`.
@@ -134,7 +134,7 @@ All `22` routed MoE layers agreed identically in every arm, matching `sum(prompt
 ## 4. Verification Receipts
 
 ### Coordinator Waiver (Branch History)
-The coordinator explicitly waived splitting or rewriting earlier commits `a8ea9c13`, `5cb06b3c`, and `765020e3` so all live GB10 serving receipts (`a8ea9c13`, `5cb06b3c`, `765020e3`, `19496631`) remain SHA-bound.
+The coordinator explicitly waived splitting or rewriting earlier commits `a8ea9c13`, `5cb06b3c`, `765020e3`, and `d9b19878` so all live GB10 serving and verification receipts (`a8ea9c13`, `5cb06b3c`, `765020e3`, `19496631`, `f5srAR1gWqu`) remain SHA-bound.
 
 ### Pre-Fix Failure Receipts (Rule 8)
 - **Routed MoE & pair widths (`259d9295`):**
@@ -146,7 +146,7 @@ The coordinator explicitly waived splitting or rewriting earlier commits `a8ea9c
   - CPU BuildBuddy (`f5sMSC2iXAf`): [invocation `91d91e93-8664-4ccf-b953-edf281c093a1`](https://app.buildbuddy.io/invocation/91d91e93-8664-4ccf-b953-edf281c093a1) — `ImportError: cannot import name 'verify_gpu_counters' from 'experiments.fp4_reeval.route_counts'`.
 - **`m <= 65535` guard, dead `quantize_masked` removal, and `M=64` oracle precision (`b2fce129` / `d9b19878`):**
   - GB10 CPU+CUDA (`f5sqiHiva2B`, `prefix-b567/stdout` on `b2fce129`): `test_quantize_cuda_signature_minimal` failed `assert ('x', 'num_terms', 'is_padding') == ('x', 'num_terms')`; `test_routed_moe_reference_and_padding_mask` failed `DID NOT RAISE <class 'ValueError'>` at `m=65536`; `test_no_dead_quantize_masked_export` failed `assert not True`; `test_routed_moe_refuses_m_above_grid_limit` failed `Regex pattern did not match.` (bare CUDA invalid-configuration launch error instead of `"m must be <= 65535"`).
-  - GB10 CUDA (`f5srAR1gWqu`, `verify-b567-v1/pytest.log` on `d9b19878` + `diag-m64-t1`): `test_routed_moe_lfm_m64_parity[1]` caught 1-ULP pre-dot scale rounding drift in `nvfp4_multi_term_oracle` (`3255.9999999999563` vs exact BF16 midpoint `3256.0`, while `routed_moe == unfused gemm` on all `131,072` elements); fixed in `37d244bd` by applying global scales after the unscaled dyadic FP64 dot.
+  - GB10 CUDA (`f5srAR1gWqu`, `verify-b567-v1/pytest.log` on `d9b19878` + `diag-m64-t1`): `test_routed_moe_lfm_m64_parity[1]` failed at `(38, 445)` (`fp64=3255.9999999999563`, `ref=3248.0`, `gemm=3264.0`), while `routed_moe` and the unfused GEMM agreed on all `131,072` elements; `37d244bd` updated `nvfp4_multi_term_oracle` to apply global scales after the unscaled FP64 dot, matching the kernel's FP64 epilogue order (`.cu:318`, `:519`).
 
 ### Post-Fix Strict-CUDA GB10 Receipt (`37d244bd`, Flux `f5stMaHqh8j`)
 - Command: `python3 -m pytest --strict-cuda --surface-json /out/surface.json -v --durations=15 tests/test_multi_term_nvfp4.py tests/test_multi_term_nvfp4_cuda.py` (serial, exclusive GB10 on `sparky`).
