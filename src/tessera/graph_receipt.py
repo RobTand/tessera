@@ -55,7 +55,7 @@ Schema ``tessera.graph_equals_eager.v2`` (JSON object):
   ``flux_job_id``; an arm with no ``arm_schema`` predates it and names it ``pb_action``), each ``{name, arm_schema, flux_job_id, host,
   compilation_config, speculative_tokens, max_model_len, max_num_seqs,
   tensor_parallel_size, resolved: {custom_ops, ir_op_priority},
-  execution, graph: {processes: [{rank, emitter_rank, pid, final, owner_evidence}]},
+  execution, dispatch_attempt, graph: {processes: [{rank, emitter_rank, pid, final, attempt, owner_evidence}]},
   passes: [{name, members, choices}], replayed_everything, equal}``;
 - ``attests``: one entry per ``equal`` arm, the scope :func:`verify` matches;
 - ``screens``, ``not_measured``.
@@ -195,10 +195,16 @@ def _owner_replayed(owner: Any) -> bool:
         and isinstance(record.get("error"), str) and record["error"] for record in failures)
 
 
-def replayed_everything(graph: dict, tensor_parallel_size: int) -> bool:
+def valid_dispatch_attempt(attempt: Any) -> bool:
+    """Require the launcher's opaque UUID hex value."""
+    return type(attempt) is str and re.fullmatch(r"[0-9a-f]{32}", attempt) is not None
+
+
+def replayed_everything(graph: dict, tensor_parallel_size: int, dispatch_attempt: str | None = None) -> bool:
     """Require every rank and prove replay coverage within each process and owner."""
     processes = graph.get("processes") if isinstance(graph, dict) else None
-    if not isinstance(processes, list) or not _positive_int(tensor_parallel_size):
+    if (not isinstance(processes, list) or not _positive_int(tensor_parallel_size)
+            or not valid_dispatch_attempt(dispatch_attempt)):
         return False
     ranks, histories = set(), set()
     for process in processes:
@@ -208,6 +214,7 @@ def replayed_everything(graph: dict, tensor_parallel_size: int) -> bool:
         emitter_rank = process.get("emitter_rank")
         if (type(rank) is not int or not 0 <= rank < tensor_parallel_size
                 or type(emitter_rank) is not int or emitter_rank != rank or process.get("final") is not True
+                or process.get("attempt") != dispatch_attempt
                 or not _positive_int(pid) or (rank, pid) in histories
                 or not isinstance(owners, dict) or not owners):
             return False
@@ -235,7 +242,8 @@ def finish(receipt: dict) -> dict:
     """Set each arm's ``equal``, the ``attests`` list and the ``verdict`` from the rule."""
     why = population_refusal(receipt)
     for arm in receipt["arms"]:
-        arm["replayed_everything"] = replayed_everything(arm["graph"], arm["tensor_parallel_size"])
+        arm["replayed_everything"] = replayed_everything(
+            arm["graph"], arm["tensor_parallel_size"], arm.get("dispatch_attempt"))
         arm["equal"] = why is None and arm_equal(arm)
     receipt["attests"] = [attestation(receipt, a) for a in receipt["arms"] if a["equal"]]
     receipt["verdict"] = ("equal" if receipt["arms"] and all(a["equal"] for a in receipt["arms"])
@@ -294,4 +302,5 @@ def _verify(receipt: dict, serve: dict) -> str | None:
 
 
 __all__ = ["FABRICS", "NO_FABRIC", "SCHEMA", "SCHEMA_V1", "SCOPE_FIELDS", "arm_equal",
-           "attestation", "canonical", "fabric_refusal", "finish", "replayed_everything", "verify"]
+           "attestation", "canonical", "fabric_refusal", "finish", "replayed_everything",
+           "valid_dispatch_attempt", "verify"]

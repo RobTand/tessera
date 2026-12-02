@@ -744,8 +744,10 @@ if _DIGEST_PATH or _MOE_DET or (_PROF_DIR and _PROF_TRIGGER) or _CAPTURE_LOG:
 #     dispatch attempts. Successful return is not device completion.
 #     Each engine process rewrites ``<prefix>.<pid>.json`` with
 #     its live totals. Successful worker shutdown publishes the final snapshot
-#     with the worker's rank. The receipt uses only final snapshots.
+#     with the worker's rank. Give every TP worker a distinct rank-tagged
+#     prefix and pass the launch UUID hex in GA_DISPATCH_ATTEMPT.
 _GA_DISPATCH_LOG = os.environ.get("GA_DISPATCH_LOG")
+_GA_DISPATCH_ATTEMPT = os.environ.get("GA_DISPATCH_ATTEMPT")
 
 if _GA_DISPATCH_LOG:
     import importlib.abc as _ga_abc
@@ -807,7 +809,10 @@ if _GA_DISPATCH_LOG:
         try:
             return repr(exc)
         except BaseException:
-            return type(exc).__name__
+            try:
+                return type(exc).__name__
+            except BaseException:
+                return "<exception>"
 
     def _ga_capture_wrapper(original):
         def capture(self, *args, **kwargs):
@@ -970,6 +975,7 @@ if _GA_DISPATCH_LOG:
                         return
                 _GA["last"] = now
                 rec = {"pid": os.getpid(), "rank": final_rank, "final": final,
+                       "attempt": _GA_DISPATCH_ATTEMPT,
                        "captured": dict(_GA["captured"]),
                        "counts": dict(_GA["counts"]),
                        "owner_evidence": _ga_json.loads(_ga_json.dumps(_GA["owner_evidence"]))}

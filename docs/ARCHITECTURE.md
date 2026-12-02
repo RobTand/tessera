@@ -10281,8 +10281,9 @@ not reproduce itself.
 and derives the per-case and total choice counts; the runner exposes its `CASES`
 without startup I/O. The producer validates every summary and raw case against
 that protocol, including prompt/generation geometry, unique choice indices and
-digests. Missing, substituted or conflicting equality basenames refuse, rather
-than selecting the first input directory; byte-identical copies are admissible.
+digests. It reads each required pass from its own arm directory and rejects
+files that resolve outside that directory. It also checks duplicate basenames
+across arm directories for byte equality.
 Both eager and graph populations must be complete, with exactly the distinct
 `<arm>` and `<arm>-r2` passes. Arm roles, arm names and expanded pass names must
 not overlap. The shared receipt gate rechecks those identities and complete
@@ -10354,13 +10355,21 @@ shutdown returns successfully. It reads the rank from the worker and closes
 the observer under its state lock. A pending capture or replay prevents
 final publication. A failed final write leaves only provisional evidence.
 
-The producer checks that the recorded launch mode agrees with the declared arm
-role. For graph arms it checks the worker rank and process ID against the
-configured `GA_DISPATCH_LOG` filename. It retains both ranks and the owner
-records in `graph.processes`. The verifier checks the arm roles and requires
-a final, nonempty history for each rank in the measured `tensor_parallel_size`.
-It rejects mismatched ranks, duplicate histories, incomplete captures, and
-invalid counters. Only successful matching replay tuples give coverage credit.
+Before each graph launch, generate a fresh UUID hex value. Record it as
+`dispatch_attempt` in the current manifest and the arm's engine arguments.
+Pass the same value as `GA_DISPATCH_ATTEMPT` to every worker in that arm.
+For TP1, use the `<arm>.dispatch` prefix. For TP2 or more, configure a distinct
+`<arm>.rank<rank>.dispatch` prefix per worker, also on one node. The producer
+rejects an untagged shared prefix for TP2 or more.
+
+The producer checks the declared arm role against the launch mode. It checks
+semantic agreement between `compilation_json` and `--compilation-config`.
+Graph arms require both values. The producer checks the worker rank and
+process ID against the filename and the attempt against the launch records.
+The verifier requires a final, nonempty history from that attempt for each
+rank in the measured `tensor_parallel_size`. It rejects mismatched ranks,
+duplicate histories, incomplete captures, and invalid counters. Only
+successful matching replay tuples give coverage credit.
 
 Successful host returns establish replay coverage for the recorded decode
 descriptors. Long-context traffic can supply replay coverage. Its membership

@@ -14,7 +14,7 @@ from tessera import graph_receipt as gr
 
 from graph_receipt_population_support import (
     _arm, _cases, _digest, _dispatch, _new_inputs, _produce, _serve, _valid, _write,
-    inputs as inputs, RUNNER,
+    inputs as inputs, ATTEMPT, RUNNER,
 )
 
 
@@ -145,6 +145,44 @@ def test_producer_refuses_an_arm_with_the_wrong_execution_role(inputs, arm, eage
     args.write_text(args.read_text().replace(f"eager={1 - eager}\n", f"eager={eager}\n"))
     if eager:
         _write(directory / f"{arm}.dispatch.1.json", _dispatch(pid=2))
+    _refused(inputs)
+
+
+def test_producer_refuses_the_previous_launchs_final_snapshot(inputs):
+    _valid(inputs)
+    graph = inputs[0] / "g"
+    args = graph / "engine-args-g.txt"
+    current = "b" * 32
+    args.write_text(args.read_text().replace(f"dispatch_attempt={ATTEMPT}", f"dispatch_attempt={current}"))
+    manifest = json.loads(inputs[1].read_text())
+    manifest["g"]["dispatch_attempt"] = current
+    _write(inputs[1], manifest)
+    # The new worker reused the PID and did not publish a snapshot.
+    _refused(inputs)
+
+
+def test_producer_requires_case_files_in_the_measured_arms_directory(inputs):
+    _valid(inputs)
+    case = next(iter(_cases()))
+    basename = f"g.eq.{case}.json"
+    (inputs[0] / "g" / basename).rename(inputs[0] / "e1" / basename)
+    _refused(inputs)
+
+
+@pytest.mark.parametrize("damage", ["mismatch", "missing-record", "missing-flag"])
+def test_producer_binds_compilation_config_to_launch_argv(inputs, damage):
+    _valid(inputs)
+    args = inputs[0] / "g" / "engine-args-g.txt"
+    lines = args.read_text().splitlines()
+    if damage == "mismatch":
+        lines = ['compilation_json={"mode":"NONE"}' if line.startswith("compilation_json=") else line
+                 for line in lines]
+    elif damage == "missing-record":
+        lines = [line for line in lines if not line.startswith("compilation_json=")]
+    else:
+        lines = [line.split(" --compilation-config ", 1)[0] if line.startswith("serve_args=") else line
+                 for line in lines]
+    args.write_text("\n".join(lines) + "\n")
     _refused(inputs)
 
 

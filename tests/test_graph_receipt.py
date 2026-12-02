@@ -26,9 +26,11 @@ def _arm(name="rGR", members=48, replays=1, class_replays=1, cc=None):
     }
     return {
         "name": name, "execution": "graph", "compilation_config": cc or dict(RELEASE_CC),
+        "dispatch_attempt": "a" * 32,
         "speculative_tokens": 0,
         "max_model_len": 8448, "max_num_seqs": 8, "tensor_parallel_size": 1,
-        "graph": {"processes": [dict(rank=0, emitter_rank=0, pid=1, final=True, owner_evidence=owners)],
+        "graph": {"processes": [dict(rank=0, emitter_rank=0, pid=1, final=True,
+                                     attempt="a" * 32, owner_evidence=owners)],
                   "managers": {"ModelCudaGraphManager": {"captured_sizes": [1, 2, 4, 8],
                                                          "replayed_sizes": {"1": replays, "2": 3,
                                                                             "4": 2, "8": 1}}},
@@ -148,7 +150,7 @@ def _tp2_arm(**over):
     "marginals-only", "missing-rank", "empty-rank", "wrong-rank", "wrong-owner",
     "wrong-process", "duplicate-process", "wrong-bound", "wrong-requests", "wrong-query-len",
     "failed-capture", "incomplete-capture", "failed-replay", "copied-rank", "unfinalized",
-    "graph-marked-eager", "eager-marked-graph",
+    "graph-marked-eager", "eager-marked-graph", "stale-attempt", "missing-attempt",
 ])
 def test_verify_requires_each_captured_tuple_in_its_own_history(attack):
     receipt = _receipt(_tp2_arm(), fabric="socket")
@@ -193,6 +195,10 @@ def test_verify_requires_each_captured_tuple_in_its_own_history(attack):
         receipt["arms"][0]["execution"] = "eager"
     elif attack == "eager-marked-graph":
         receipt["eager_pool"][0]["execution"] = "graph"
+    elif attack == "stale-attempt":
+        second["attempt"] = "b" * 32
+    elif attack == "missing-attempt":
+        del receipt["arms"][0]["dispatch_attempt"]
     else:
         owner["replay_failures"].append(dict(owner["replays"].pop(), error="replay failed"))
     assert gr.verify(receipt, serve) is not None

@@ -134,11 +134,16 @@ elif scenario == "outer-replay-failed":
     else:
         raise AssertionError("outer replay exception did not propagate")
 elif scenario.startswith("bad-repr-"):
-    class Unprintable(ValueError):
+    class ExceptionName(type):
+        def __getattribute__(cls, name):
+            if name == "__name__" and scenario == "bad-repr-metaclass":
+                raise RuntimeError("name-sentinel")
+            return super().__getattribute__(name)
+    class Unprintable(ValueError, metaclass=ExceptionName):
         def __repr__(self):
             raise RuntimeError("repr-sentinel")
     error = Unprintable()
-    if scenario == "bad-repr-inventory":
+    if scenario != "bad-repr-capture":
         class Unreadable:
             def __iter__(self):
                 raise error
@@ -288,11 +293,12 @@ def test_outer_replay_failure_does_not_earn_credit(tmp_path):
     assert "output-sentinel" in owner["replay_failures"][0]["error"]
 
 
-@pytest.mark.parametrize("scenario", ["bad-repr-inventory", "bad-repr-capture"])
+@pytest.mark.parametrize("scenario", ["bad-repr-inventory", "bad-repr-capture", "bad-repr-metaclass"])
 def test_unprintable_error_preserves_original_capture_outcome(tmp_path, scenario):
     owner = _evidence(_probe(tmp_path, scenario))
     assert owner["capture_complete"] is False
-    assert "Unprintable" in owner["capture_error"]
+    expected = "<exception>" if scenario == "bad-repr-metaclass" else "Unprintable"
+    assert expected in owner["capture_error"]
 
 
 def test_profile_and_positional_dummy_calls_do_not_enter_serving_inventory(tmp_path):

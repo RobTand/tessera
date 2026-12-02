@@ -205,7 +205,7 @@ class WorkerWrapperBase:
 """)
     done = subprocess.run(
         [sys.executable, "-c", PROBE, str(HOOK), str(tmp_path), scenario],
-        env=child_env(GA_DISPATCH_LOG=str(tmp_path / "dispatch"), T508_DIGEST="",
+        env=child_env(GA_DISPATCH_LOG=str(tmp_path / "dispatch"), GA_DISPATCH_ATTEMPT="a" * 32, T508_DIGEST="",
                       T508_CAPTURE_LOG="", T508_PROF_DIR="", T508_MOE_DETERMINISTIC="",
                       T695_GC_BEFORE_DRAFTER="", T695_DRAFT_LOG=""),
         capture_output=True, text=True, timeout=300)
@@ -230,4 +230,5 @@ def test_failed_final_write_leaves_a_provisional_snapshot(tmp_path):
 def test_shutdown_publishes_the_workers_actual_rank_and_final_state(tmp_path):
     record = _probe(tmp_path, "final-rank")
     assert record["rank"] == 1
+    assert record["attempt"] == "a" * 32
     assert record["final"] is True

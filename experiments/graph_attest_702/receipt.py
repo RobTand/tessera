@@ -3,6 +3,8 @@
   receipt.py RECEIPTS MANIFEST OUT --eager rE1,rE2 --graph rG1,rG3 [--commit SHA]
 
 RECEIPTS holds one directory per arm. MANIFEST maps each arm to a flux_job_id.
+Each graph arm also names the launch's dispatch_attempt in the manifest and
+engine arguments. The launcher passes it to every worker as GA_DISPATCH_ATTEMPT.
 The historical arm and submission drivers are archived under
 archive/flux-migration/R-CONTESTED/experiments/graph_attest_702; there is no
 live manifest producer here. Every graph arm is judged against
@@ -50,12 +52,15 @@ def engine_args(arm_dir: pathlib.Path, arm: str) -> dict[str, str]:
     return out
 
 
-def graph_record(arm_dir: pathlib.Path, arm: str, tensor_parallel_size: int, *, eager: bool) -> dict:
+def graph_record(arm_dir: pathlib.Path, arm: str, tensor_parallel_size: int, *,
+                 dispatch_attempt: str | None) -> dict:
     """Read the rank and process provenance before passing owner evidence to the shared gate."""
     pattern = re.compile(_DISPATCH.format(arm=re.escape(arm)))
     paths = [(p, m) for p in sorted(arm_dir.iterdir()) if (m := pattern.fullmatch(p.name))]
     ranks = {m["rank"] for _, m in paths}
     want = {None} if tensor_parallel_size == 1 else {str(r) for r in range(tensor_parallel_size)}
+    if tensor_parallel_size > 1 and None in ranks:
+        raise SystemExit(f"{arm}: tensor parallel workers require distinct rank-tagged dispatch prefixes")
     if ranks != want:
         have = sorted("untagged" if r is None else f"rank{r}" for r in ranks)
         need = sorted("untagged" if r is None else f"rank{r}" for r in want)
@@ -68,11 +73,15 @@ def graph_record(arm_dir: pathlib.Path, arm: str, tensor_parallel_size: int, *, 
             raise SystemExit(f"{arm}: unreadable dispatch history ({exc})") from exc
         rank = int(found["rank"] or "0")
         pid, emitter_rank = record.get("pid"), record.get("rank")
-        if not eager and (type(pid) is not int or str(pid) != found["pid"]):
-            raise SystemExit(f"{path}: dispatch pid {pid!r} does not match the filename")
-        if not eager and (type(emitter_rank) is not int or emitter_rank != rank):
-            raise SystemExit(f"{path}: dispatch rank {emitter_rank!r} does not match the filename")
-        processes.append({"rank": rank, "emitter_rank": emitter_rank, "pid": pid,
+        attempt = record.get("attempt")
+        if dispatch_attempt is not None:
+            if attempt != dispatch_attempt:
+                raise SystemExit(f"{path}: dispatch attempt does not match the current launch")
+            if type(pid) is not int or str(pid) != found["pid"]:
+                raise SystemExit(f"{path}: dispatch pid {pid!r} does not match the filename")
+            if type(emitter_rank) is not int or emitter_rank != rank:
+                raise SystemExit(f"{path}: dispatch rank {emitter_rank!r} does not match the filename")
+        processes.append({"rank": rank, "emitter_rank": emitter_rank, "pid": pid, "attempt": attempt,
                           "final": record.get("final"), "owner_evidence": record.get("owner_evidence")})
     return {"processes": processes}
 
@@ -91,22 +100,16 @@ def flat_dir(receipts: pathlib.Path, arms: list[str]) -> pathlib.Path:
     return flat
 
 
-def passes(flat: pathlib.Path, names: list[str], pool: list[str], *, screen=False) -> list[dict]:
-    # Long-context traffic remains a screen, outside the authoritative equality roster.
-    loader = eq_member.load_arm if screen else graph_equality.load_arm
-    runs = {}
-    for p in pool:
-        for name in (p, f"{p}-r2"):
-            if not screen or (flat / f"{name}.eq.summary.json").exists():
-                runs[name] = loader(flat, name)
+def passes(runs: dict, names: list[str], pool: list[str]) -> list[dict]:
+    reference = {name: runs[name] for p in pool for name in (p, f"{p}-r2") if name in runs}
     out = []
     for name in names:
-        if not (flat / f"{name}.eq.summary.json").exists():
+        if name not in runs:
             out.append({"name": name, "members": 0, "choices": 0, "missing": True})
             continue
-        target = loader(flat, name)
+        target = runs[name]
         choices = sum(len(cs) for cs in target.values())
-        out.append({"name": name, "members": len(eq_member.members(target, runs)),
+        out.append({"name": name, "members": len(eq_member.members(target, reference)),
                     "choices": choices})
     return out
 
@@ -129,6 +132,28 @@ _REFERENCE = re.compile(r"[a-z0-9./:_-]+@sha256:[0-9a-f]{64}")
 
 def _flag(argv: list[str], name: str) -> str | None:
     return argv[argv.index(name) + 1] if name in argv and argv.index(name) + 1 < len(argv) else None
+
+
+def _launch_argv(command: str) -> list[str]:
+    return [part for word in shlex.split(command) for part in
+            (word.split("=", 1) if word.startswith("--compilation-config=") else (word,))]
+
+
+def compilation_from_launch(argv: list[str], recorded: str | None, arm: str, *, eager: bool):
+    flag = "--compilation-config"
+    value = _flag(argv, flag)
+    if argv.count(flag) > 1 or (flag in argv and value is None):
+        raise SystemExit(f"{arm}: invalid {flag} in the launch argv")
+    if not eager and (value is None or not recorded):
+        raise SystemExit(f"{arm}: graph launch requires {flag} and compilation_json")
+    try:
+        launch = graph_equality.parse_json(value if value is not None else "null")
+        stored = graph_equality.parse_json(recorded or "null")
+    except ValueError as exc:
+        raise SystemExit(f"{arm}: invalid compilation config ({exc})") from exc
+    if (not eager and launch is None) or graph_receipt.canonical(launch) != graph_receipt.canonical(stored):
+        raise SystemExit(f"{arm}: compilation_json disagrees with {flag} in the launch argv")
+    return launch
 
 
 def _serve_flags(argv: list[str]) -> list[str]:
@@ -155,7 +180,7 @@ def arm_scope(arm_dir: pathlib.Path, arm: str, legacy_scripts: dict | None = Non
     historical producer snapshot) passed in ``legacy_scripts``.
     """
     args = engine_args(arm_dir, arm)
-    argv = shlex.split(args.get("serve_rank0") or args.get("serve_args") or "")
+    argv = _launch_argv(args.get("serve_rank0") or args.get("serve_args") or "")
     missing = []
     image = args.get("image_resolved_reference") or ""
     if not _REFERENCE.fullmatch(image):
@@ -186,7 +211,7 @@ def arm_scope(arm_dir: pathlib.Path, arm: str, legacy_scripts: dict | None = Non
             "speculative_tokens": int(spec["num_speculative_tokens"]) if spec else 0,
             **{k: int(v) for k, v in values.items()},
             "equal_script_sha256": script, "hooks_sha256": args["hooks_sha256"],
-            "launch_eager": "--enforce-eager" in argv,
+            "launch_argv": argv,
             "serve_flags": _serve_flags(argv), "kernel_config": kernel,
             "tessera_env": args.get("tessera_env") or None,
             "fabric": arm_fabric(args, int(values["tensor_parallel_size"]), arm)}
@@ -221,20 +246,30 @@ def one_measurement(scopes: dict[str, dict]) -> dict:
     return dict(next(iter(scopes.values())))
 
 
-def arm_record(receipts, manifest, flat, arm, pool, legacy_scripts=None, *, eager: bool) -> dict:
+def arm_record(receipts, manifest, runs, screens, arm, pool, legacy_scripts=None, *, eager: bool) -> dict:
     d = receipts / arm
     args = engine_args(d, arm)
     scope = arm_scope(d, arm, legacy_scripts)
     role = "eager" if eager else "graph"
-    if args.get("eager") != str(int(eager)) or scope["launch_eager"] != eager:
+    argv = scope["launch_argv"]
+    other_argv = [_launch_argv(value) for key, value in args.items() if re.fullmatch(r"serve_rank[1-9][0-9]*", key)]
+    if args.get("eager") != str(int(eager)) or any(
+            ("--enforce-eager" in launch) != eager for launch in [argv, *other_argv]):
         raise SystemExit(f"{arm}: recorded eager mode conflicts with its declared {role} role")
-    graph = graph_record(d, arm, scope["tensor_parallel_size"], eager=eager)
+    comp = compilation_from_launch(argv, args.get("compilation_json"), arm, eager=eager)
+    for launch in other_argv:
+        compilation_from_launch(launch, args.get("compilation_json"), arm, eager=eager)
+    submission = manifest.get(arm, {})
+    attempt = None if eager else submission.get("dispatch_attempt")
+    if not eager and (not graph_receipt.valid_dispatch_attempt(attempt) or args.get("dispatch_attempt") != attempt):
+        raise SystemExit(f"{arm}: dispatch_attempt must match the current launch manifest")
+    graph = graph_record(d, arm, scope["tensor_parallel_size"], dispatch_attempt=attempt)
     log = (d / f"{arm}.engine.log").read_text(errors="replace") if (d / f"{arm}.engine.log").exists() else ""
     serve = read_serve_log(log)
-    comp = json.loads(args["compilation_json"]) if args.get("compilation_json") else None
     return {
-        "name": arm, "arm_schema": "tessera.graph_arm.v2", "flux_job_id": manifest.get(arm, {}).get("flux_job_id"), "host": args.get("host"),
+        "name": arm, "arm_schema": "tessera.graph_arm.v2", "flux_job_id": submission.get("flux_job_id"), "host": args.get("host"),
         "execution": role,
+        "dispatch_attempt": attempt,
         "compilation_config": comp,
         "kernel_config": json.loads(args["kernel_json"]) if args.get("kernel_json") else None,
         **{k: v for k, v in scope.items() if k in (
@@ -244,8 +279,8 @@ def arm_record(receipts, manifest, flat, arm, pool, legacy_scripts=None, *, eage
         "model": args.get("model"), "vllm": serve.get("vllm_version"),
         "resolved": serve.get("dispatch"), "enforce_eager": serve.get("enforce_eager"),
         "graph": graph,
-        "passes": passes(flat, [arm, f"{arm}-r2"], pool),
-        "screen_long": passes(flat, [f"{arm}-long"], [f"{p}-long" for p in pool], screen=True),
+        "passes": passes(runs, [arm, f"{arm}-r2"], pool),
+        "screen_long": passes(screens, [f"{arm}-long"], [f"{p}-long" for p in pool]),
     }
 
 
@@ -265,16 +300,21 @@ def main() -> int:
     ap.add_argument("--image", default=None,
                     help="optional cross-check: refuse unless the arms measured this image")
     a = ap.parse_args()
-    manifest = json.loads(a.manifest.read_text())
+    manifest = graph_equality.load_json_object(a.manifest)
     eager, graph = a.eager.split(","), a.graph.split(",")
     why = graph_receipt.names_refusal(eager, graph)
     if why:
         raise SystemExit(why)
     flat = flat_dir(a.receipts, eager + graph)
+    runs = {name: graph_equality.load_arm(a.receipts / arm, name)
+            for arm in eager + graph for name in (arm, f"{arm}-r2")}
+    long_passes = [f"{arm}-long" for arm in eager + graph] + [f"{arm}-long-r2" for arm in eager]
+    screens = {name: eq_member.load_arm(flat, name) for name in long_passes
+               if (flat / f"{name}.eq.summary.json").exists()}
     legacy = json.loads(a.legacy_script_provenance.read_text()) if a.legacy_script_provenance else {}
-    pool_records = [arm_record(a.receipts, manifest, flat, e, [p for p in eager if p != e], legacy, eager=True)
+    pool_records = [arm_record(a.receipts, manifest, runs, screens, e, [p for p in eager if p != e], legacy, eager=True)
                     for e in eager]
-    arms = [arm_record(a.receipts, manifest, flat, g, eager, legacy, eager=False) for g in graph]
+    arms = [arm_record(a.receipts, manifest, runs, screens, g, eager, legacy, eager=False) for g in graph]
     scope = one_measurement({name: arm_scope(a.receipts / name, name, legacy)
                              for name in eager + graph})
     if a.image is not None and a.image != scope["image"]:

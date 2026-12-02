@@ -67,11 +67,15 @@ def _constant(value):
     raise ValueError(f"non-finite JSON constant {value}")
 
 
+def parse_json(text):
+    """Parse JSON with unique keys and standard numeric constants."""
+    return json.loads(text, object_pairs_hook=_object, parse_constant=_constant)
+
+
 def load_json_object(path):
     """Read a JSON object and reject duplicate keys and nonstandard constants."""
     try:
-        value = json.loads(path.read_text(), object_pairs_hook=_object,
-                           parse_constant=_constant)
+        value = parse_json(path.read_text())
     except (OSError, ValueError) as exc:
         raise ValueError(f"{path.name}: {exc}") from exc
     _require(isinstance(value, dict), path.name, "expected a JSON object")
@@ -112,8 +116,14 @@ def load_arm(directory, arm):
     _require(isinstance(arm, str) and bool(arm) and arm not in (".", "..")
              and "/" not in arm and "\\" not in arm,
              "arm", "expected a nonempty basename")
-    directory = Path(directory)
-    summary = load_json_object(directory / f"{arm}.eq.summary.json")
+    directory = Path(directory).resolve()
+
+    def read(basename):
+        path = directory / basename
+        _require(path.resolve().parent == directory, basename, "file is outside its arm directory")
+        return load_json_object(path)
+
+    summary = read(f"{arm}.eq.summary.json")
     _require(summary.get("_admission") == "paused", arm,
              "batches were not admitted paused")
     _require(set(summary) == set(CASES) | {"_admission"}, arm,
@@ -146,7 +156,7 @@ def load_arm(directory, arm):
         digests = row.get("digests")
         _require(isinstance(digests, list) and len(digests) == len(specs),
                  context, "summary digest population differs from protocol")
-        raw = load_json_object(directory / f"{arm}.eq.{name}.json")
+        raw = read(f"{arm}.eq.{name}.json")
         choices = raw.get("choices")
         _require(isinstance(choices, list) and len(choices) == len(specs),
                  context, "raw choice population differs from protocol")

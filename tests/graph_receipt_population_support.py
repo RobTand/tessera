@@ -17,6 +17,7 @@ RUNNER = ROOT / "experiments/glm53_508_graph_qual/equal-508.py"
 PRODUCER = ROOT / "experiments/graph_attest_702/receipt.py"
 IMAGE = "example.invalid/fixture/vllm@sha256:" + "a" * 64
 CC = {"mode": "NONE", "cudagraph_mode": "FULL_DECODE_ONLY"}
+ATTEMPT = "a" * 32
 
 
 def _cases():
@@ -38,7 +39,8 @@ def _dispatch(pid=1, *, rank=0):
     desc = dict(mode="FULL", tokens=1, num_reqs=1, max_seq_len=None,
                 uniform_token_count=1, max_query_len=None, num_active_loras=0, num_ubatches=1)
     return {
-        "pid": pid, "rank": rank, "final": True, "captured": {"ModelCudaGraphManager@a": [1]},
+        "pid": pid, "rank": rank, "final": True, "attempt": ATTEMPT,
+        "captured": {"ModelCudaGraphManager@a": [1]},
         "counts": {"ModelCudaGraphManager|FULL|tokens=1|reqs=1": 1},
         "owner_evidence": {"ModelCudaGraphManager@a": dict(
             capture_complete=True, capture_error=None, captured=[desc],
@@ -79,6 +81,7 @@ def _arm(receipts, model, name, eager):
         "src_sha256": "b" * 64, "hooks_sha256": "c" * 64,
         "equal_script_sha256": hashlib.sha256(RUNNER.read_bytes()).hexdigest(),
         "eager": "1" if eager else "0", "kernel_json": "{}",
+        "dispatch_attempt": ATTEMPT,
         "compilation_json": "null" if eager else json.dumps(CC),
         "serve_args": shlex.join(["vllm", "serve", str(model), "--tensor-parallel-size", "1",
                                   "--max-model-len", "8448", "--max-num-seqs", "8"]
@@ -88,7 +91,7 @@ def _arm(receipts, model, name, eager):
     (directory / f"engine-args-{name}.txt").write_text(
         "".join(f"{k}={v}\n" for k, v in args.items()))
     (directory / f"{name}.engine.log").write_text(
-        f"Initializing a V1 LLM engine (v0.fixture) with config: enforce_eager={eager}\n")
+        f"Initializing a V1 LLM engine (v0.fixture) with config: enforce_eager={bool(eager)}\n")
     _write(directory / f"{name}.dispatch.1.json", _dispatch())
     for p in (name, f"{name}-r2"):
         _pass(directory, p)
@@ -103,7 +106,8 @@ def _new_inputs(tmp_path):
     for name in ("e1", "e2", "g"):
         _arm(receipts, model, name, name != "g")
     manifest = tmp_path / "manifest.json"
-    _write(manifest, {n: {"flux_job_id": "fixture-" + n} for n in ("e1", "e2", "g")})
+    _write(manifest, {n: {"flux_job_id": "fixture-" + n, "dispatch_attempt": ATTEMPT}
+                      for n in ("e1", "e2", "g")})
     return receipts, manifest, tmp_path / "receipt.json", model
 
 
@@ -143,6 +147,8 @@ def _valid(inputs, **scope):
     assert {arm['name']: (arm['arm_schema'], arm['flux_job_id'])
             for arm in [*receipt['eager_pool'], *receipt['arms']]} == {
         name: ('tessera.graph_arm.v2', 'fixture-' + name) for name in ('e1', 'e2', 'g')}
+    assert all(arm["enforce_eager"] is True for arm in receipt["eager_pool"])
+    assert all(arm["enforce_eager"] is False for arm in receipt["arms"])
     assert gr.verify(receipt, _serve(receipt, **scope)) is None
     expected = sum(len(specs) for specs, _ in _cases().values())
     assert receipt["equality_set"]["choices_per_pass"] == expected
@@ -170,7 +176,8 @@ def _verifier_receipt():
         "tensor_parallel_size": 1, "fabric": "none",
     }
     arm = {
-        "name": "g", "execution": "graph", "passes": passes("g"), "equal": True,
+        "name": "g", "execution": "graph", "dispatch_attempt": ATTEMPT,
+        "passes": passes("g"), "equal": True,
         "replayed_everything": True,
         "compilation_config": dict(CC), "speculative_tokens": 0,
         "max_model_len": 8448, "max_num_seqs": 8, "tensor_parallel_size": 1,
