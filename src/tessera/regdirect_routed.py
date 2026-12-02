@@ -58,6 +58,18 @@ def _validate_packed_rate(
     return ra, rb, ksa
 
 
+def _require_1d_plane(
+    name: str,
+    tensor: torch.Tensor,
+    dtype: torch.dtype,
+    length: int,
+) -> None:
+    if not isinstance(tensor, torch.Tensor) or tensor.dtype != dtype or tensor.ndim != 1 or tensor.shape[0] != length:
+        got = f"{tensor.dtype} {tuple(tensor.shape)}" if isinstance(tensor, torch.Tensor) else type(tensor).__name__
+        dtype_name = str(dtype).removeprefix("torch.")
+        raise GrammarError(f"{name} requires {dtype_name} [{length}], got {got}")
+
+
 def validate_rate_offsets(
     rate: torch.Tensor,
     expert_word0: torch.Tensor,
@@ -216,20 +228,22 @@ class FragmentStack:
     ks: int                      # unit k-steps
 
     def __post_init__(self):
-        from .errors import GrammarError
         if self.mode not in GROUPS:
             raise ValueError(f"mode is 0 (gate/up) or 2 (down), got {self.mode}")
         if not 1 <= self.ks <= KS_MAX:
             raise GrammarError(f"ks {self.ks} outside [1, {KS_MAX}]")
-        if self.rate.dtype != torch.int32 or self.rate.ndim != 1 or self.rate.shape[0] != self.experts:
-            raise GrammarError(f"rate requires int32 [{self.experts}], got {self.rate.dtype} {tuple(self.rate.shape)}")
-        if not (self.rate.is_cuda and torch.cuda.is_current_stream_capturing()):
-            n_tiles = (self.rows + TILE - 1) // TILE
-            need_wire = need_hist = 0
-            for e, packed in enumerate(self.rate.tolist()):
-                ra, rb, ksa = _validate_packed_rate(packed, self.ks, expert=e)
-                need_wire += n_tiles * (ksa * ra + (self.ks - ksa) * rb) * 8 * 32
-                need_hist += ksa * ra * history_lanes(ra) + (self.ks - ksa) * rb * history_lanes(rb)
+        _require_1d_plane("rate", self.rate, torch.int32, self.experts)
+        _require_1d_plane("expert_word0", self.expert_word0, torch.int64, self.experts)
+        _require_1d_plane("expert_hist0", self.expert_hist0, torch.int64, self.experts)
+        capturing = (
+            any(t.is_cuda for t in (self.rate, self.expert_word0, self.expert_hist0))
+            and torch.cuda.is_current_stream_capturing()
+        )
+        if not capturing:
+            need_wire, need_hist = validate_rate_offsets(
+                self.rate, self.expert_word0, self.expert_hist0,
+                rows=self.rows, ks=self.ks,
+            )
             if self.wire.numel() < need_wire:
                 raise GrammarError(f"wire has {self.wire.numel()} words, rate profile requires at least {need_wire}")
             if self.hist.numel() < need_hist:
