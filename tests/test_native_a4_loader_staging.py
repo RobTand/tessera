@@ -156,7 +156,8 @@ def test_direct_destination_axis_equals_the_allocating_path():
 
     import box_artifacts
 
-    from tessera.compact_prep import parse_compact_wire, prepare_span2_compact
+    from tessera.compact_prep import prepare_span2_compact
+    from tessera.unit_artifact import parse_compact_wire
     from tessera.serving.native_a4 import A4ExpertAxis, prepare_a4_unit
 
     index_path = box_artifacts.skip_now("a4_export", "model.safetensors.index.json")

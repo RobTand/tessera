@@ -27,10 +27,9 @@ from tessera.serving import fp8_route as route                       # noqa: E40
 from tessera.serving import fp8_gemv                                 # noqa: E402
 from tessera.serving import lane as serving_lane                     # noqa: E402
 from tessera.serving import native_ops, scheme, telemetry            # noqa: E402
-from tessera.serving.lane import (                                   # noqa: E402
-    MODE_RESIDENT, MODE_STREAMED, TESSERA_MODE_ENV, build_tessera_method)
+from tessera.serving.lane import build_tessera_method  # noqa: E402
 from tessera.serving.scheme import (                                # noqa: E402
-    TESSERA_FP8, parse_tessera_blob_for_scheme,
+    MODE_RESIDENT, MODE_STREAMED, TESSERA_MODE_ENV, TESSERA_FP8, parse_tessera_blob_for_scheme,
 )
 
 CUDA = torch.cuda.is_available()

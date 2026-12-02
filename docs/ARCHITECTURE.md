@@ -4972,6 +4972,9 @@ each target come from `tools/bazel/evidence.py`, which reads imports, launches
 and path loads through the non-executing resolver
 `tessera._dev.source_dependencies`. Tests that run the handwritten evidence tool
 declare its resolver in `tools/bazel/test_inputs.bzl` for both test lanes.
+A table of module names supplies import edges only to a caller that resolves names at runtime.
+The evidence tracks `python -m` launches by module path.
+It records the loader modules that `runtime_contract.json` names as data of the contract validator.
 A package `__init__`'s function-level
 imports are inputs of the modules that import the package or one of its
 attributes, not of its submodules, so the vLLM hook `tessera.serving.register`

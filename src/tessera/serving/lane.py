@@ -30,22 +30,13 @@ from __future__ import annotations
 from typing import Mapping
 
 from .flags import latched_mode, reset_for_tests as _reset_flag
-from .scheme import ROUTES, TESSERA_FAMILIES
+from .scheme import MODES, ROUTES, TESSERA_FAMILIES, TESSERA_MODE_ENV
 
 __all__ = [
-    "TESSERA_MODE_ENV",
-    "MODE_RESIDENT",
-    "MODE_STREAMED",
-    "MODES",
     "serve_mode",
     "reset_for_tests",
     "build_tessera_method",
 ]
-
-TESSERA_MODE_ENV = "TESSERA_SERVE_MODE"
-MODE_RESIDENT = "resident"
-MODE_STREAMED = "streamed"
-MODES = (MODE_RESIDENT, MODE_STREAMED)
 
 _UNSET_HELP = (
     "Select the residency explicitly: 'resident' or 'streamed'. Dense routes prepare "

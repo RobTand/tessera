@@ -49,7 +49,8 @@ sys.path.insert(0, str(ROOT / "tests"))
 from tessera import routed_fused as rf                     # noqa: E402
 from tessera.decode import _decode_window, unit_scale_field  # noqa: E402
 from tessera.export import encode_linear                     # noqa: E402
-from tessera.compact_prep import parse_compact_wire, prepare_window_lut_compact  # noqa: E402
+from tessera.compact_prep import prepare_window_lut_compact  # noqa: E402
+from tessera.unit_artifact import parse_compact_wire  # noqa: E402
 from tessera.lane_planes import lut_scale_bytes            # noqa: E402
 from tessera.manifest import BodyKind, ScalePlaneKind       # noqa: E402
 from tessera.unit_artifact import parse_unit_artifact, read_unit_artifact  # noqa: E402
