@@ -39,17 +39,18 @@ layer's; this adapter returns the routed-expert result ``[T, rows]`` bf16.
 from __future__ import annotations
 
 import dataclasses
-import math
 from typing import Sequence
 
 import torch
 
 from .errors import GrammarError
+from .moe_activation import checked_swiglu_limit
 from .kernel_window_gemv import WindowGemvUnit
 from .window_gemm_grouped import PreparedGroupedWindowGemm, prepare_grouped_window_gemm
 
 __all__ = ["NativeWindowMoE", "prepare_native_window_moe", "PackedWindowUnits",
            "SUPPORTED_ACTIVATIONS", "checked_swiglu_limit"]
+
 
 #: The activations this adapter reproduces exactly.  Everything else refuses.
 SUPPORTED_ACTIVATIONS = ("silu",)
@@ -191,27 +192,6 @@ class NativeWindowMoE:
                          route_input=True,
                          apply_router_weight_on_input=apply_router_weight_on_input,
                          round_routes=True)
-
-
-def checked_swiglu_limit(limit: "float | None", *, where: str = "") -> "float | None":
-    """Validate a model's SwiGLU clamp limit, or ``None`` when absent.
-
-    vLLM carries this as ``gemm1_clamp_limit`` and refuses, in its own words,
-    to let a backend "silently select one and drop the clamp"; a value that is
-    not a finite positive number is a model fact we cannot reproduce, so it
-    fails closed here instead of arming a clamp that does nothing.
-    """
-    if limit is None:
-        return None
-    try:
-        value = float(limit)
-    except (TypeError, ValueError) as exc:
-        raise GrammarError(
-            f"{where}swiglu_limit {limit!r} is not a number; refusing") from exc
-    if not math.isfinite(value) or value <= 0.0:
-        raise GrammarError(
-            f"{where}swiglu_limit {value!r} is not finite and positive; refusing")
-    return value
 
 
 def _silu_and_mul(gate: torch.Tensor, up: torch.Tensor, *,
@@ -623,7 +603,6 @@ class PackedWindowMoeBundles:
             expert_classes=self.expert_classes, activation="silu")
         object.__setattr__(self, "_adapter", built)
         return built
-
 
 
 def native_window_moe_from_bundles(

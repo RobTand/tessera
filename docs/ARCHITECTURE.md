@@ -1337,7 +1337,8 @@ No host route-count read occurs. Fixed full-SM grids use two load-time streams, 
 `dispatch_class_projection` holds that lock across host submission from the `ready` record through the `finished` caller waits ([issue 1812](https://github.com/RobTand/tessera/issues/1812)).
 It adds no device sync and allocates no streams or events, preventing concurrent host threads from overwriting shared `ready` or `finished` events.
 Gate/up joins precede activation quantization. Down joins precede the fixed-order token reduction.
-The mixed opaque operation is `tessera::routed_window_classes`; its resource registry retains no weights.
+`routed_window_op` registers `tessera::routed_window_classes`. Its dispatch resources
+and routing tables live in `routed_class_dispatch`. The registry retains no weights.
 
 For one class, the loader binds the complete stack to the direct old native launch.
 Each direct launch copies its zero seed on the caller stream. Graph capture records this copy before the kernel.
@@ -1350,7 +1351,7 @@ It restores the launch before profiling, independent reference execution, or any
 The CPU regression calls the production owner with controlled native primitives, not the retired dispatch seam.
 That CPU proof does not qualify CUDA arithmetic, serving or a paired build.
 
-`routed_class_dispatch.py` owns only the stream DAG and live work intervals.
+`routed_class_dispatch.py` schedules the live work intervals on the dispatch streams.
 A load-time kernel binding supplies superblock rows, work units per
 superblock, activation operands and the native launch. The factor includes
 output tiles and K parts; the dispatcher never derives it from a kernel tile

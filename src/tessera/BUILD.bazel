@@ -441,8 +441,8 @@ ts_py_library(
         ":manifest",
         ":metadata",
         ":moe_execution",
-        ":native_window_moe_cycle",
         ":producer_authority",
+        ":routed_fused",
         ":serving/__init__",
         ":serving/contract",
         ":serving/dense_ownership",
@@ -849,6 +849,17 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "moe_activation",
+    srcs = [
+        "moe_activation.py",
+    ],
+    deps = [
+        ":__init__",
+        ":errors",
+    ],
+)
+
+ts_py_library(
     name = "moe_execution",
     srcs = [
         "moe_execution.py",
@@ -898,38 +909,22 @@ ts_py_library(
 )
 
 ts_py_library(
-    name = "native_window_moe_cycle",
+    name = "native_window_moe",
     srcs = [
         "native_window_moe.py",
-        "routed_fused.py",
-        "serving/native_window.py",
-    ],
-    data = [
-        "serving/csrc/routed_fused_window.cu",
     ],
     deps = [
         ":__init__",
-        ":compact_prep",
         ":errors",
         ":expert_classes",
-        ":grammar",
-        ":jit_build_lock",
         ":kernel_window_gemv",
-        ":load_built",
-        ":routed_class_dispatch",
+        ":moe_activation",
+        ":routed_fused",
         ":serving/__init__",
-        ":serving/backend",
-        ":serving/e4m3_prefill",
-        ":serving/ext",
-        ":serving/native_ops",
         ":serving/residency",
         ":serving/scheme",
-        ":serving/sharding",
         ":serving/telemetry",
-        ":unit_artifact",
-        ":window_gemm",
         ":window_gemm_grouped",
-        ":window_geometry",
     ],
 )
 
@@ -1060,9 +1055,10 @@ ts_py_library(
     deps = [
         ":__init__",
         ":errors",
-        ":native_window_moe_cycle",
+        ":native_window_moe",
         ":rdna_fragment_wire",
         ":rdna_quant",
+        ":routed_class_dispatch",
     ],
 )
 
@@ -1080,9 +1076,9 @@ ts_py_library(
     deps = [
         ":__init__",
         ":errors",
-        ":native_window_moe_cycle",
         ":rdna_fragment_wire_a4",
         ":rdna_quant",
+        ":routed_class_dispatch",
     ],
 )
 
@@ -1101,9 +1097,10 @@ ts_py_library(
         ":__init__",
         ":errors",
         ":kernel_window_gemv",
-        ":native_window_moe_cycle",
+        ":native_window_moe",
         ":rdna_fragment_wire",
         ":rdna_quant",
+        ":routed_class_dispatch",
         ":serving/__init__",
         ":serving/residency",
     ],
@@ -1125,7 +1122,7 @@ ts_py_library(
         ":errors",
         ":jit_build_lock",
         ":load_built",
-        ":native_window_moe_cycle",
+        ":native_window_moe",
         ":rdna_quant",
         ":serving/__init__",
         ":serving/backend",
@@ -1141,9 +1138,9 @@ ts_py_library(
     deps = [
         ":__init__",
         ":errors",
-        ":native_window_moe_cycle",
         ":regdirect_routed",
         ":routed_class_dispatch",
+        ":routed_fused",
     ],
 )
 
@@ -1162,7 +1159,7 @@ ts_py_library(
         ":jit_build_lock",
         ":kernel_window_gemv",
         ":load_built",
-        ":native_window_moe_cycle",
+        ":routed_fused",
         ":serving/__init__",
         ":serving/backend",
         ":two_term_fp8",
@@ -1188,6 +1185,39 @@ ts_py_library(
     srcs = [
         "routed_class_dispatch.py",
     ],
+    deps = [
+        ":__init__",
+        ":errors",
+    ],
+)
+
+ts_py_library(
+    name = "routed_fused",
+    srcs = [
+        "routed_fused.py",
+    ],
+    data = [
+        "serving/csrc/routed_fused_window.cu",
+    ],
+    deps = [
+        ":__init__",
+        ":errors",
+        ":expert_classes",
+        ":grammar",
+        ":jit_build_lock",
+        ":kernel_window_gemv",
+        ":load_built",
+        ":moe_activation",
+        ":routed_class_dispatch",
+        ":routed_window_op",
+        ":serving/__init__",
+        ":serving/backend",
+        ":serving/ext",
+        ":serving/native_ops",
+        ":serving/residency",
+        ":serving/scheme",
+        ":window_geometry",
+    ],
 )
 
 ts_py_library(
@@ -1200,11 +1230,24 @@ ts_py_library(
         ":errors",
         ":kernel_a4",
         ":kernel_window_gemv",
-        ":native_window_moe_cycle",
+        ":native_window_moe",
+        ":routed_class_dispatch",
+        ":routed_fused",
         ":serving/__init__",
         ":serving/residency",
         ":serving/scheme",
         ":serving/telemetry",
+    ],
+)
+
+ts_py_library(
+    name = "routed_window_op",
+    srcs = [
+        "routed_window_op.py",
+    ],
+    deps = [
+        ":__init__",
+        ":routed_class_dispatch",
     ],
 )
 
@@ -1391,11 +1434,11 @@ ts_py_library(
         ":bf16_route",
         ":decode",
         ":kernel_window_gemv",
-        ":native_window_moe_cycle",
         ":serving/__init__",
         ":serving/census",
         ":serving/compile_identity",
         ":serving/ext",
+        ":serving/native_window",
         ":serving/residency",
         ":serving/scheme",
         ":serving/sharding",
@@ -1607,11 +1650,11 @@ ts_py_library(
         ":__init__",
         ":alphabet",
         ":decode",
-        ":native_window_moe_cycle",
         ":serving/__init__",
         ":serving/compile_identity",
         ":serving/e4m3_prefill",
         ":serving/native_ops",
+        ":serving/native_window",
         ":serving/residency",
         ":serving/scheme",
         ":serving/sharding",
@@ -1803,7 +1846,8 @@ ts_py_library(
         ":kernel_window_gemv",
         ":moe_execution",
         ":moe_layout",
-        ":native_window_moe_cycle",
+        ":native_window_moe",
+        ":routed_fused",
         ":serving/__init__",
         ":serving/backend",
         ":serving/bf16_route",
@@ -1812,6 +1856,7 @@ ts_py_library(
         ":serving/flags",
         ":serving/fp8_route",
         ":serving/glm53_shared_fold",
+        ":serving/native_window",
         ":serving/residency",
         ":serving/scheme",
         ":serving/sharding",
@@ -1872,6 +1917,28 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "serving/native_window",
+    srcs = [
+        "serving/native_window.py",
+    ],
+    deps = [
+        ":__init__",
+        ":compact_prep",
+        ":errors",
+        ":kernel_window_gemv",
+        ":routed_fused",
+        ":routed_window_op",
+        ":serving/__init__",
+        ":serving/e4m3_prefill",
+        ":serving/scheme",
+        ":serving/sharding",
+        ":serving/telemetry",
+        ":unit_artifact",
+        ":window_gemm",
+    ],
+)
+
+ts_py_library(
     name = "serving/nvfp4_moe_route",
     srcs = [
         "serving/nvfp4_moe_route.py",
@@ -1881,7 +1948,7 @@ ts_py_library(
         ":compact_prep",
         ":errors",
         ":moe_layout",
-        ":native_window_moe_cycle",
+        ":native_window_moe",
         ":routed_fused_e2m1",
         ":serving/__init__",
         ":serving/backend",
