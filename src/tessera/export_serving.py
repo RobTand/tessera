@@ -198,7 +198,7 @@ from tessera.serving_parts import (  # noqa: E402
     BODY_LAYER, SCHEMA as PART_SCHEMA, dense_resident_bytes_resident_mode, export_identity,
     checkpoint_quant_method, dense_static_scale_bytes, exporter_code_root, git_hash,
     mtp_draft_embed_head_duplicate_bytes, parse_partition, make_artifact_readable,
-    partition_owner, per_rank_fit_items, require_json, routed_fused_unit_bytes,
+    partition_owner, per_rank_fit_items, require_json, require_resident_pricing_backend, routed_fused_unit_bytes,
     routed_window_part_resident_bytes, routed_window_unit_resident_bytes, sha256_file,
     source_input_scale_key, static_input_scale_bytes, summarize_modules, validate_explicit_plan,
     vocab_parallel_rows, wire_input_scale_key, write_serving_manifest)
@@ -1601,19 +1601,19 @@ def require_plannable_unit_layout(layout, q256, target, *, manifest=None):
                     "placement is not plannable. Refusing before the shard write.")
 
 
-def _routed_unit_bytes(family, layout, activation_contract=None):
+def _routed_unit_bytes(family, layout, activation_contract=None, *, backend: str = "cuda"):
     if activation_contract == FP8_T2:
         from tessera.serving_parts import regdirect_unit_bytes
-        return regdirect_unit_bytes(layout)
+        return regdirect_unit_bytes(layout, backend=backend)
     from tessera.window_geometry import TILE_ROWS
 
     return routed_window_unit_resident_bytes(
         family, layout["rows"], layout["cols"], layout["rates"],
-        window_bits=layout["window_bits"], tile_rows=TILE_ROWS)
+        window_bits=layout["window_bits"], tile_rows=TILE_ROWS, backend=backend)
 
 
 def routed_stack_resident_bytes(family: str, experts: int, layouts, *,
-                                expert_classes, native_library, activation_contract=None,
+                                expert_classes, native_library, activation_contract=None, backend: str = "cuda",
                                 tp_size: int = 1, tp_rank: int = 0) -> tuple[int, int]:
     """Native retained unit and stack bytes at the explicitly selected library.
 
@@ -1622,6 +1622,7 @@ def routed_stack_resident_bytes(family: str, experts: int, layouts, *,
     owner after cutover. The one inverse and per-class counters are the only
     stack-wide tensors. E2M1 is priced by :func:`_e2m1_stack_resident_bytes`.
     """
+    require_resident_pricing_backend(backend)
     if activation_contract == FP8_T2:
         from tessera.fragment_geometry import ZERO_PAGE_BYTES
 
@@ -1631,7 +1632,7 @@ def routed_stack_resident_bytes(family: str, experts: int, layouts, *,
         for part in layouts:
             if part["group"] == "w13" and gates.setdefault(part["expert"], part["rates"]) != part["rates"]:
                 raise ValueError(f"expert {part['expert']}: register-direct gate and up differ in rate")
-        units = sum(_routed_unit_bytes(family, part, activation_contract) for part in layouts)
+        units = sum(_routed_unit_bytes(family, part, activation_contract, backend=backend) for part in layouts)
         return units, (2 * ZERO_PAGE_BYTES + 4 * experts if layouts else 0)
     if family == NVFP4:
         return _e2m1_stack_resident_bytes(experts, layouts, activation_contract=activation_contract,

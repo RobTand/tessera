@@ -48,6 +48,23 @@ def test_dense_price_keeps_one_weight_multiplier_per_role():
                  activation_contract=NVFP4_T2) == 2 * persistent_role
 
 
+@pytest.mark.parametrize("scope", ["unit", "stack"])
+def test_routed_fp8_t2_pricing_backend(scope):
+    layout = dict(group="w13", projection="up_proj", expert=0, rows=128, cols=128,
+                  rates=(4,) * 128, window_bits=14)
+    if scope == "unit":
+        price = partial(export._routed_unit_bytes, "TESSERA_FP8", layout, FP8_T2)
+        expected = (1 << 14) + 4 * 128
+    else:
+        price = partial(export.routed_stack_resident_bytes, "TESSERA_FP8", 1, [],
+                        expert_classes=[], native_library=None, activation_contract=FP8_T2)
+        expected = (0, 0)
+    assert price() == expected
+    with pytest.raises(ValueError, match="backend 'rocm'.*cuda"):
+        price(backend="rocm")
+    assert price(backend="cuda") == expected
+
+
 @pytest.mark.parametrize("grid,rung,operator", [("E2M1x2", 896, NVFP4_T2), ("E4M3", 1024, FP8_T2)])
 @pytest.mark.parametrize("routed", [False, True], ids=["dense", "routed"])
 @pytest.mark.parametrize("override", [False, True], ids=["strict", "override"])
