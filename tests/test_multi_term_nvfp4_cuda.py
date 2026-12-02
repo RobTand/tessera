@@ -135,3 +135,16 @@ def test_extension_names_unsupported_arch(monkeypatch):
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *args: (9, 0))
     with pytest.raises(ValueError, match="sm_90.*sm_120a.*sm_121a"):
         _extension()
+
+
+@pytest.mark.parametrize("terms", [2, 3, 4])
+def test_sum_above_bf16_midpoint(terms):
+    q = torch.zeros(terms, 1, 32, dtype=torch.uint8, device="cuda")
+    q[:2, 0, 0] = 2
+    sf = torch.full((terms, 1, 4), 0x38, dtype=torch.uint8, device="cuda")
+    a = torch.ones(terms, 1, device="cuda")
+    a[1] = torch.nextafter(torch.tensor(256.), torch.tensor(0.)).item()
+    weight = q[0], sf[0], a[0]
+    y = nvfp4_multi_term_gemm((q, sf, a), weight)
+    # 1 + 1/nextafter(256, 0) exceeds the midpoint 1 + 1/256.
+    assert y.item() == 1 + 1/128
