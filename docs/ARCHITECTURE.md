@@ -11464,9 +11464,10 @@ with the shapes it planned. Expert intake and the pack loop read the same
 staged shard. The exporter releases each staged shard after use, so scratch
 space must cover the shards in use and those read ahead by expert intake.
 Whole cached export checks copied auxiliary file digests before it publishes
-the serving config. Each cached run claims its fresh output directory before
-it writes. If packing fails, use the same handoff with another fresh output
-directory.
+the serving config. Each cached run claims its output directories before it
+writes. If you supply `--stock-twin`, use a distinct, fresh directory for
+the twin. If packing fails, use the same handoff with fresh output
+directories.
 
 The GLM CPU campaign launcher (`tools/run_glm_cached_cpu_export.py`) is a
 reuse-only wrapper around this same exporter. It requires digest-bound actual

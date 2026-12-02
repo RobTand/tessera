@@ -480,3 +480,32 @@ def test_only_one_cached_packer_can_claim_the_output(tmp_path, dense_only):
 def test_fixture_guard_rejects_checkpoint_tensors(tmp_path):
     result = _run("probe-fixture", tmp_path, tmp_path / "unused", tmp_path / "plan.json")
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("collision", ["existing", "same"])
+def test_cached_stock_twin_requires_a_distinct_fresh_output(tmp_path, monkeypatch, dense_only, collision):
+    _, _, run = dense_only
+    monkeypatch.setattr(export_serving, "output_partitions", lambda census, module: [128])
+    bundle, main = tmp_path / "dense", tmp_path / "packed"
+    run(bundle, "--encode-dense-only")
+    control = tmp_path / "control"
+    run(control, "--dense-cache", bundle / "manifest.json", "--stock-twin", tmp_path / "control-twin")
+    assert (control / "tessera_serving_manifest.json").is_file()
+    assert (tmp_path / "control-twin" / "model.safetensors").is_file()
+
+    if collision == "existing":
+        twin = tmp_path / "zz-existing"
+        twin.mkdir()
+        original = {"model.safetensors": b"existing shard", "config.json": b"existing config",
+                    "tessera_serving_manifest.json": b"existing serving manifest"}
+        for name, data in original.items():
+            (twin / name).write_bytes(data)
+        reason = "fresh output directory"
+    else:
+        twin = main / ".." / main.name
+        reason = "distinct output directories"
+    with pytest.raises(SystemExit, match=reason):
+        run(main, "--dense-cache", bundle / "manifest.json", "--stock-twin", twin)
+    assert not main.exists()
+    if collision == "existing":
+        assert all((twin / name).read_bytes() == data for name, data in original.items())

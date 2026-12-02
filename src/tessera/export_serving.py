@@ -2387,11 +2387,17 @@ def sync_directory(path):
         os.close(fd)
 
 
-def claim_cached_output(output):
-    try:
-        output.mkdir(parents=True)
-    except FileExistsError as exc:
-        raise SystemExit("cached export requires a fresh output directory") from exc
+def claim_cached_outputs(output, twin=None):
+    # Claim an ancestor before a nested destination can create it as a parent.
+    paths = (output,) if twin is None else sorted((output, twin))
+    with ExitStack() as claims:
+        for path in paths:
+            try:
+                path.mkdir(parents=True)
+            except FileExistsError as exc:
+                raise SystemExit(f"cached export requires a fresh output directory: {path}") from exc
+            claims.callback(path.rmdir)
+        claims.pop_all()
 
 
 class VerifiedShards:
@@ -2436,7 +2442,7 @@ def write_dense_cache(args, shards, roles_by_tensor, plan, source, snapshot, ins
         parents.append(parent)
         if parent.is_dir():
             break
-    claim_cached_output(args.out)
+    claim_cached_outputs(args.out)
     for parent in reversed(parents):
         sync_directory(parent)
     records = {}
@@ -2640,6 +2646,13 @@ def _main(resources):
                          "published runtime contract, including BF16 recipes.")
     args = ap.parse_args()
     dense_phase = args.encode_dense_only or args.dense_cache is not None
+    cached_export = dense_phase or args.cached_units is not None or args.cached_expert_units is not None
+    if args.stock_twin is not None:
+        output, twin = args.out.resolve(), args.stock_twin.resolve()
+        if output == twin:
+            raise SystemExit("--stock-twin and the main export require distinct output directories")
+        if cached_export:
+            args.out, args.stock_twin = output, twin
     if dense_phase and (args.partition or args.encode_batch != 1):
         ap.error("dense cache phases require a whole source and --encode-batch 1")
     if args.encode_dense_only and (args.dense_cache is not None or args.stock_twin is not None):
@@ -2765,7 +2778,6 @@ def _main(resources):
     selected_names = set(plan_snapshot.entries) if plan_snapshot is not None else set()
     stock_head = (GLM_HEAD in selected_names
                   and plan_snapshot.entries[GLM_HEAD] in ("PASSTHROUGH", "BF16"))
-    cached_export = dense_phase or args.cached_units is not None or args.cached_expert_units is not None
     inspected_shapes = {} if cached_export else None
     shards, shapes, expert_shapes, routed_shapes = quantizable(
         args.src, selected=selected_names - ({GLM_HEAD} if stock_head else set()),
@@ -3518,7 +3530,7 @@ def _main(resources):
         return
 
     if cached_export:
-        claim_cached_output(args.out)
+        claim_cached_outputs(args.out, args.stock_twin)
         staging = resources.enter_context(
             tempfile.TemporaryDirectory(prefix=".verified-source-", dir=args.out))
         verified = VerifiedShards(args.src, staging, source["files"], inspected_shapes)
@@ -3532,7 +3544,7 @@ def _main(resources):
         return safe_open(str(args.src / shard), framework="pt")
 
     twin = args.stock_twin
-    if twin is not None:
+    if twin is not None and not cached_export:
         twin.mkdir(parents=True, exist_ok=True)
     started = time.time()
     new_weight_map: dict[str, str] = {}
