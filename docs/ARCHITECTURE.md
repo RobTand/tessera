@@ -631,7 +631,7 @@ Each expert must spend exactly its class rung. A per-column (Bresenham) mixed ru
 `kernel_window_gemv.unpack_tile_words` is the inverse of the tile-order repack that the bundles hold.
 The opaque operation `tessera::routed_regdirect_classes` takes nine planes per mode and accepts the two original scratch lists for call compatibility.
 Input weighting requires one route per token. The SwiGLU clamp preserves NaNs in both BF16-rounded projections.
-The native launch checks tensor devices, buffer sizes, strides, alignment and writable overlap before submitting work. Outside CUDA graph capture, it copies each expert's packed rate to host (synchronizing the launch stream in eager mode) and validates `(ra, rb, ksa)` and rate-implied wire/history sizes with `TORCH_CHECK`. Device kernels dispatch explicitly over `R in {2, 3, 4, 5}` with a fail-closed guard instead of falling back to R3 (closing [issue 1907](https://github.com/RobTand/tessera/issues/1907)).
+The native launch checks tensor devices, buffer sizes, strides, alignment and writable overlap before submitting work. `FragmentStack` shares `validate_rate_offsets` with `tessera.sm86_regdirect.prepare`. It checks `rate`, `expert_word0`, and `expert_hist0` shapes and dtypes unconditionally. Outside CUDA graph capture (or on CPU planes), it validates packed rates, exact rate-implied prefix-sum `expert_word0`/`expert_hist0` offsets, and wire/history lengths with `GrammarError`. CUDA planes built during graph capture skip `.tolist()` host syncs. Outside CUDA graph capture, the native launch copies each expert's packed rate, `expert_word0`, and `expert_hist0` to host (synchronizing the launch stream in eager mode) and validates `(ra, rb, ksa)`, exact prefix-sum offsets, and rate-implied wire/history sizes with `TORCH_CHECK`. Device kernels dispatch explicitly over `R in {2, 3, 4, 5}` with a fail-closed guard instead of falling back to R3 (closing [issue 1907](https://github.com/RobTand/tessera/issues/1907)).
 Only the first route superblock of an active expert writes its decoded weight dump.
 Its resource registry entry holds only streams, events and the tensor-free binding. The LUT planes stay loaded:
 they retire only with a serving default switch, after G3 v2, an end-to-end serve and Rob's approval.
@@ -948,7 +948,7 @@ The final tile contains zero codes outside the declared rows.
 The reference decode returns native E4M3 bytes, with gate rows before up rows.
 It does not apply row scales.
 The byte audit covers encoded BODY bits, fragment words, history size, and decoded bytes for every rate in `FRAGMENT_RATES` (R2 through R5).
-The stage-1 `regdirect_routed` build derives `SUPPORTED_RATES = FRAGMENT_RATES` (`(2, 3, 4, 5)`) and `history_lanes` from `tessera.fragment_wire`. It fails closed with `GrammarError` (Python) or `TORCH_CHECK` (native eager launch) on unsupported rates, three-rate experts, or out-of-range k-step splits before kernel launch.
+The stage-1 `regdirect_routed` build derives `SUPPORTED_RATES = FRAGMENT_RATES` (`(2, 3, 4, 5)`) and `history_lanes` from `tessera.fragment_wire`. It fails closed with `GrammarError` (Python) or `TORCH_CHECK` (native eager launch) on unsupported rates, three-rate experts, out-of-range k-step splits, or mismatched `expert_word0`/`expert_hist0` prefix offsets before kernel launch.
 This module does not change the encoder, disk format, or selected serving path.
 
 Re-stamped 2026-10-07 for the producer correction in issue #1018.

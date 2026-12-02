@@ -32,10 +32,8 @@ DEVICE uint32_t pair16(uint8_t lo, uint8_t hi) {
 #ifndef __CUDACC__
 extern "C" uint32_t sm86_widen_pair(uint8_t lo, uint8_t hi) { return pair16(lo, hi); }
 #else
-namespace {
-constexpr int tile = 128, threads = 2 * tile, wire_threads = 256, tab = 16384;
-constexpr unsigned mask = 0xffffffffu;
-
+// External linkage: in an anonymous namespace, Params gave sm86_launch local
+// linkage (nm: t) in the NVCC 13 GB10 build.
 struct Params {
     const uint32_t* wire;
     const int64_t* word0;
@@ -59,6 +57,11 @@ struct Params {
     int ks, rows, experts, routes, top_k, items_count, splits, input_order, workers;
     float limit;
 };
+
+namespace {
+constexpr int tile = 128, threads = 2 * tile, wire_threads = 256, tab = 16384;
+constexpr unsigned mask = 0xffffffffu;
+
 struct Item { int expert, first, end; };
 
 template<int RT>

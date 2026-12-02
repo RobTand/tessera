@@ -17,6 +17,7 @@ import os
 
 import torch
 
+from .errors import GrammarError
 from .fragment_wire import FRAGMENT_RATES, history_lanes
 
 TILE = 128            # rows per task
@@ -31,7 +32,6 @@ TABLES = {0: 2, 2: 1}                 # tables (and scale rows) per expert
 
 def pack_rate(ra: int, rb: int, ksa: int) -> int:
     """One expert's rate profile as the kernel reads it: slots [0, ksa) at ``ra``, then ``rb``."""
-    from .errors import GrammarError
     if isinstance(ra, bool) or isinstance(rb, bool) or isinstance(ksa, bool):
         raise GrammarError(f"rate profile requires integer (ra, rb, ksa), got ({ra!r}, {rb!r}, {ksa!r})")
     if ra not in SUPPORTED_RATES or rb not in SUPPORTED_RATES:
@@ -41,15 +41,63 @@ def pack_rate(ra: int, rb: int, ksa: int) -> int:
     return int(ra) | (int(rb) << 4) | (int(ksa) << 8)
 
 
-def _validate_packed_rate(packed: int, ks: int, *, expert: int | None = None) -> tuple[int, int, int]:
-    from .errors import GrammarError
+def _validate_packed_rate(
+    packed: int,
+    ks: int,
+    *,
+    expert: int | None = None,
+    supported_rates: tuple[int, ...] = SUPPORTED_RATES,
+    error_cls: type[Exception] = GrammarError,
+) -> tuple[int, int, int]:
     ra, rb, ksa = packed & 15, (packed >> 4) & 15, packed >> 8
     prefix = f"expert {expert}: " if expert is not None else ""
-    if ra not in SUPPORTED_RATES or rb not in SUPPORTED_RATES:
-        raise GrammarError(f"{prefix}register-direct serves rates {SUPPORTED_RATES}, got ({ra}, {rb})")
+    if ra not in supported_rates or rb not in supported_rates:
+        raise error_cls(f"{prefix}register-direct serves rates {supported_rates}, got ({ra}, {rb})")
     if not 0 <= ksa <= ks:
-        raise GrammarError(f"{prefix}ksa {ksa} outside [0, {ks}]")
+        raise error_cls(f"{prefix}ksa {ksa} outside [0, {ks}]")
     return ra, rb, ksa
+
+
+def _require_1d_plane(
+    name: str,
+    tensor: torch.Tensor,
+    dtype: torch.dtype,
+    length: int,
+) -> None:
+    if not isinstance(tensor, torch.Tensor) or tensor.dtype != dtype or tensor.ndim != 1 or tensor.shape[0] != length:
+        got = f"{tensor.dtype} {tuple(tensor.shape)}" if isinstance(tensor, torch.Tensor) else type(tensor).__name__
+        dtype_name = str(dtype).removeprefix("torch.")
+        raise GrammarError(f"{name} requires {dtype_name} [{length}], got {got}")
+
+
+def validate_rate_offsets(
+    rate: torch.Tensor,
+    expert_word0: torch.Tensor,
+    expert_hist0: torch.Tensor,
+    *,
+    rows: int,
+    ks: int,
+    supported_rates: tuple[int, ...] = SUPPORTED_RATES,
+    error_cls: type[Exception] = GrammarError,
+) -> tuple[int, int]:
+    """Validate packed expert rates and exact prefix-sum wire/history offsets.
+
+    Callers must have already checked 1D ``[E]`` shapes and dtypes of ``rate``,
+    ``expert_word0``, and ``expert_hist0``. Returns ``(need_wire, need_hist)``.
+    """
+    n_tiles = (rows + TILE - 1) // TILE
+    need_wire = need_hist = 0
+    for e, (packed, w0, h0) in enumerate(zip(rate.tolist(), expert_word0.tolist(), expert_hist0.tolist())):
+        ra, rb, ksa = _validate_packed_rate(
+            packed, ks, expert=e, supported_rates=supported_rates, error_cls=error_cls
+        )
+        if w0 != need_wire:
+            raise error_cls(f"expert {e}: expert_word0 is {w0}, rate profile requires prefix offset {need_wire}")
+        if h0 != need_hist:
+            raise error_cls(f"expert {e}: expert_hist0 is {h0}, rate profile requires prefix offset {need_hist}")
+        need_wire += n_tiles * (ksa * ra + (ks - ksa) * rb) * 8 * 32
+        need_hist += ksa * ra * history_lanes(ra) + (ks - ksa) * rb * history_lanes(rb)
+    return need_wire, need_hist
 
 
 @dataclasses.dataclass(frozen=True)
@@ -180,20 +228,22 @@ class FragmentStack:
     ks: int                      # unit k-steps
 
     def __post_init__(self):
-        from .errors import GrammarError
         if self.mode not in GROUPS:
             raise ValueError(f"mode is 0 (gate/up) or 2 (down), got {self.mode}")
         if not 1 <= self.ks <= KS_MAX:
             raise GrammarError(f"ks {self.ks} outside [1, {KS_MAX}]")
-        if self.rate.dtype != torch.int32 or self.rate.ndim != 1 or self.rate.shape[0] != self.experts:
-            raise GrammarError(f"rate requires int32 [{self.experts}], got {self.rate.dtype} {tuple(self.rate.shape)}")
-        if not (self.rate.is_cuda and torch.cuda.is_current_stream_capturing()):
-            n_tiles = (self.rows + TILE - 1) // TILE
-            need_wire = need_hist = 0
-            for e, packed in enumerate(self.rate.tolist()):
-                ra, rb, ksa = _validate_packed_rate(packed, self.ks, expert=e)
-                need_wire += n_tiles * (ksa * ra + (self.ks - ksa) * rb) * 8 * 32
-                need_hist += ksa * ra * history_lanes(ra) + (self.ks - ksa) * rb * history_lanes(rb)
+        _require_1d_plane("rate", self.rate, torch.int32, self.experts)
+        _require_1d_plane("expert_word0", self.expert_word0, torch.int64, self.experts)
+        _require_1d_plane("expert_hist0", self.expert_hist0, torch.int64, self.experts)
+        capturing = (
+            any(t.is_cuda for t in (self.rate, self.expert_word0, self.expert_hist0))
+            and torch.cuda.is_current_stream_capturing()
+        )
+        if not capturing:
+            need_wire, need_hist = validate_rate_offsets(
+                self.rate, self.expert_word0, self.expert_hist0,
+                rows=self.rows, ks=self.ks,
+            )
             if self.wire.numel() < need_wire:
                 raise GrammarError(f"wire has {self.wire.numel()} words, rate profile requires at least {need_wire}")
             if self.hist.numel() < need_hist:

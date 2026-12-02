@@ -294,6 +294,62 @@ def test_native_forward_refuses_r3_sized_wire_with_r5_rate():
     torch.cuda.synchronize()
 
 
+def _native_two_expert_case():
+    rows, ks, routes = rr.TILE, 4, 4
+    st = make_stack(0, 2, rows, ks, [(2, 5, 2), (3, 4, 2)], 93, "cuda")
+    stack = rr.FragmentStack(**st)
+    geom = rr.Geometry(1, 8, 1, rows // rr.TILE, 4)
+    part, arrive = rr.scratch(geom, 2, routes, "cuda")
+    x = torch.ones((routes, stack.k), device="cuda").to(torch.float8_e4m3fn)
+    args = dict(mode=0, payload=stack.planes() + (part, arrive), geom=geom, x_zero_row=rr.with_zero_row(x),
+                a_scale=torch.ones(routes, device="cuda"),
+                offsets=torch.tensor([0, 2, routes], dtype=torch.int32, device="cuda"),
+                sorted_routes=torch.arange(routes, dtype=torch.int32, device="cuda"), route_weight=None,
+                item_off=torch.tensor([0, 1, 2], dtype=torch.int32, device="cuda"), e0=0, e1=2,
+                out=torch.empty(routes, rows, dtype=torch.bfloat16, device="cuda"),
+                top_k=1, a_row_mode=0, mul_weight=False, limit=LIMIT)
+    return st, args
+
+
+@pytest.mark.parametrize("field,kind", [
+    ("expert_word0", "negative"),
+    ("expert_word0", "out_of_range"),
+    ("expert_word0", "swapped"),
+    ("expert_word0", "perturbed"),
+    ("expert_hist0", "negative"),
+    ("expert_hist0", "out_of_range"),
+    ("expert_hist0", "swapped"),
+    ("expert_hist0", "perturbed"),
+])
+@pytest.mark.parametrize("empty_span", [False, True])
+def test_native_forward_refuses_forged_expert_offsets_and_preserves_cuda_context(field, kind, empty_span):
+    st, good_args = _native_two_expert_case()
+    rr.forward(**good_args)
+    torch.cuda.synchronize()
+    bad_args = dict(good_args)
+    planes = list(bad_args["payload"])
+    idx = rr.PAYLOAD_FIELDS.index(field)
+    orig = st[field]
+    total = st["wire" if field == "expert_word0" else "hist"].numel()
+    if kind == "negative":
+        forged = torch.tensor([0, -1], dtype=torch.int64, device="cuda")
+    elif kind == "out_of_range":
+        forged = torch.tensor([0, total], dtype=torch.int64, device="cuda")
+    elif kind == "swapped":
+        forged = torch.tensor([int(orig[1]), 0], dtype=torch.int64, device="cuda")
+    else:
+        forged = torch.tensor([0, int(orig[1]) + 1], dtype=torch.int64, device="cuda")
+    planes[idx] = forged
+    bad_args["payload"] = planes
+    if empty_span:
+        bad_args["e1"] = bad_args["e0"]
+    with pytest.raises(RuntimeError, match=field):
+        rr.forward(**bad_args)
+    # The refusal happened on host before launch, so the CUDA context stays clean and usable.
+    rr.forward(**good_args)
+    torch.cuda.synchronize()
+
+
 @pytest.mark.parametrize("mode", [0, 2])
 def test_r2_through_r5_graph_capture_and_replay(mode):
     from fragment_synth import reference_decode
