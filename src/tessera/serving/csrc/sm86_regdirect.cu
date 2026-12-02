@@ -307,10 +307,8 @@ __device__ void output(const Params& p, Item item, int pos, int n, float gate, f
     p.out[int64_t(Proj == 2 ? pos : flat) * p.rows + n] = __float2bfloat16_rn(y);
 }
 
-template<int Proj, int RT>
-__device__ void reduce(const Params& p) {
-    int tiles = (p.rows + tile - 1) / tile, nt = blockIdx.x % tiles;
-    Item item = item_at<RT>(p, blockIdx.x / tiles);
+template<int Proj>
+__device__ void reduce(const Params& p, Item item, int nt) {
     int n = nt * tile + threadIdx.x % tile;
     if (n >= p.rows) return;
     for (int offset = threadIdx.x / tile; offset < item.end - item.first; offset += threads / tile) {
@@ -427,12 +425,13 @@ __global__ __launch_bounds__(threads) void project(Params p) {
                 __shared__ int last;
                 __syncthreads();
                 if (!threadIdx.x) {
-                    cuda::atomic_ref<int, cuda::thread_scope_device> count(p.arrivals[blockIdx.x]);
-                    last = count.fetch_add(1, cuda::memory_order_acq_rel) == p.splits - 1;
-                    if (last) count.store(0, cuda::memory_order_relaxed);
+                    // atomicInc wraps the last arrival to zero in the same operation.
+                    cuda::atomic_thread_fence(cuda::memory_order_release, cuda::thread_scope_device);
+                    last = atomicInc(reinterpret_cast<unsigned*>(p.arrivals + task), p.splits - 1) == p.splits - 1;
+                    if (last) cuda::atomic_thread_fence(cuda::memory_order_acquire, cuda::thread_scope_device);
                 }
                 __syncthreads();
-                if (last) reduce<Proj,RT>(p);
+                if (last) reduce<Proj>(p, item, nt);
             }
         }
         if (task + 1 < end_task) __syncthreads();
@@ -442,10 +441,6 @@ __global__ __launch_bounds__(threads) void project(Params p) {
 template<int Proj, int RT, bool Half, bool Dump = false, bool Wide = false>
 cudaError_t launch(const Params& p, cudaStream_t stream, int* capacity = nullptr) {
     constexpr int smem = sizeof(Entry<Wide>) * Proj * tab + (shared_act<RT,Half> ? 2 * 32 * RT * 8 * sizeof(uint16_t) : 0);
-    if constexpr (smem > 48 * 1024) {
-        auto err = cudaFuncSetAttribute(project<Proj,RT,Half,Dump,Wide>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
-        if (err != cudaSuccess) return err;
-    }
     if (capacity)
         return cudaOccupancyMaxActiveBlocksPerMultiprocessor(capacity, project<Proj,RT,Half,Dump,Wide>, threads, smem);
     int64_t blocks = int64_t((p.rows + tile - 1) / tile) * p.items_count;
