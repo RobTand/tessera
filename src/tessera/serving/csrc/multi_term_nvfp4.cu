@@ -291,7 +291,6 @@ at::Tensor gemm(at::Tensor q, at::Tensor sf, at::Tensor a, at::Tensor wq, at::Te
 } // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-    m.def("capacity", &capacity);
     m.def("quantize", &quantize);
     m.def("gemm", &gemm);
 }
