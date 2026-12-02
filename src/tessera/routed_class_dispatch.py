@@ -59,27 +59,30 @@ def dispatch_class_projection(mode, x, a_scale, routing, *, parameters, starts,
     caller = torch.cuda.current_stream(index)
     streams = resources.streams
     kernel = resources.kernel
-    resources.ready.record(caller)
-    for stream in streams:
-        stream.wait_event(resources.ready)
     projection = 1 if mode == 2 else 0
-    for c in issue_order:
-        with torch.cuda.stream(streams[c % 2]):
-            bm, work_units = kernel.work_shape(mode, routing.tokens, c, parameters)
-            prefix = routing.superblocks(bm)
-            counter = None if counters is None else counters[c, projection:projection + 1]
-            if counter is not None:
-                initialize_class_counter(counter, prefix, starts[c], work_units)
-            kernel.launch(mode, x, a_scale, index=c, start=starts[c], end=ends[c],
-                prefix=prefix, counter=counter, routing=routing, parameters=parameters,
-                bm=bm, work_units=work_units, empty_scale=resources.empty,
-                a_row_mode=a_row_mode, mul_weight=mul_weight, limit=limit, out=out)
-            # A binding may request a different prefix width for a later span.
-            # Each used prefix records its real consuming stream, without a host read.
-            prefix.record_stream(streams[c % 2])
-    for stream, finished in zip(streams, resources.finished):
-        finished.record(stream)
-        caller.wait_event(finished)
+    # Serialize host submission across shared ready/finished events and side streams
+    # without synchronizing on the device or allocating per-call CUDA resources.
+    with resources.lock:
+        resources.ready.record(caller)
+        for stream in streams:
+            stream.wait_event(resources.ready)
+        for c in issue_order:
+            with torch.cuda.stream(streams[c % 2]):
+                bm, work_units = kernel.work_shape(mode, routing.tokens, c, parameters)
+                prefix = routing.superblocks(bm)
+                counter = None if counters is None else counters[c, projection:projection + 1]
+                if counter is not None:
+                    initialize_class_counter(counter, prefix, starts[c], work_units)
+                kernel.launch(mode, x, a_scale, index=c, start=starts[c], end=ends[c],
+                    prefix=prefix, counter=counter, routing=routing, parameters=parameters,
+                    bm=bm, work_units=work_units, empty_scale=resources.empty,
+                    a_row_mode=a_row_mode, mul_weight=mul_weight, limit=limit, out=out)
+                # A binding may request a different prefix width for a later span.
+                # Each used prefix records its real consuming stream, without a host read.
+                prefix.record_stream(streams[c % 2])
+        for stream, finished in zip(streams, resources.finished):
+            finished.record(stream)
+            caller.wait_event(finished)
     for tensor in (x, a_scale, routing.offsets, routing.flat_sorted, routing.rw_sorted, out, counters, resources.empty):
         if tensor is not None:
             for stream in streams:
