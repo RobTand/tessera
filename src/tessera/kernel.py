@@ -513,10 +513,11 @@ def _sliced_gemv_kernel(
     acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
     live_n = offs_n < rows
 
+    rows64 = tl.zeros([], tl.int64) + rows
     groups = cols // half
     for g in range(pid_k, groups, SPLIT_K):
         # One E4M3 per (row, group): loaded once, used `half` times.
-        e4m3 = tl.load(scale_ptr + g * rows + offs_n, mask=live_n, other=0).to(tl.int32)
+        e4m3 = tl.load(scale_ptr + g * rows64 + offs_n, mask=live_n, other=0).to(tl.int32)
         scale = tl.exp2(((e4m3 >> 3) & 0xF).to(tl.float32) - 7.0) * (
             1.0 + (e4m3 & 0x7).to(tl.float32) / 8.0
         )
@@ -588,9 +589,10 @@ def _nvfp4_sliced_gemv_kernel(
     acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
     live_n = offs_n < rows
 
+    rows64 = tl.zeros([], tl.int64) + rows
     groups = cols // half
     for g in range(pid_k, groups, SPLIT_K):
-        e4m3 = tl.load(scale_ptr + g * rows + offs_n, mask=live_n, other=0).to(tl.int32)
+        e4m3 = tl.load(scale_ptr + g * rows64 + offs_n, mask=live_n, other=0).to(tl.int32)
         scale = tl.exp2(((e4m3 >> 3) & 0xF).to(tl.float32) - 7.0) * (
             1.0 + (e4m3 & 0x7).to(tl.float32) / 8.0
         )
@@ -691,10 +693,11 @@ def _wide_gemv_kernel(
     live_base = base < rows
     acc = tl.zeros((LANES, VEC), dtype=tl.float32)
 
+    rows64 = tl.zeros([], tl.int64) + rows
     groups = cols // half
     for g in range(pid_k, groups, SPLIT_K):
         scale_byte = tl.load(
-            scale_ptr + g * rows + offs_n, mask=live, other=0
+            scale_ptr + g * rows64 + offs_n, mask=live, other=0
         ).to(tl.int32)
         scale = tl.exp2(((scale_byte >> 3) & 0xF).to(tl.float32) - 7.0) * (
             1.0 + (scale_byte & 0x7).to(tl.float32) / 8.0
@@ -871,10 +874,11 @@ def _tuple_gemv_kernel(
     HB: tl.constexpr = (VEC * (rate - 1)) // 16      # bytes per half-window
     HALF_CODES: tl.constexpr = VEC // 2
 
+    rows64 = tl.zeros([], tl.int64) + rows
     groups = cols // half
     for g in range(pid_k, groups, SPLIT_K):
         scale_byte = tl.load(
-            scale_ptr + g * rows + offs_n, mask=live, other=0
+            scale_ptr + g * rows64 + offs_n, mask=live, other=0
         ).to(tl.int32)
         scale = tl.exp2(((scale_byte >> 3) & 0xF).to(tl.float32) - 7.0) * (
             1.0 + (scale_byte & 0x7).to(tl.float32) / 8.0

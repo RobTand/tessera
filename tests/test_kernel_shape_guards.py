@@ -482,3 +482,19 @@ def test_gemm_kernel_pointer_products_use_int64(wide):
     )
     text, names = _lower_kernel_ttir(kernel._gemm_kernel, types, const)
     _check_direct_pointer_products(text, names, ("x_ptr", "out_ptr", "scale_ptr"))
+
+
+@pytest.mark.parametrize("name,fn,types,const", [
+    ("sliced", kernel._sliced_gemv_kernel, "*fp32 *u8 *u8 *u8 *u8 *fp32 *fp32 fp32",
+     dict(memory=6, rate=3, half=16, pad=8, BLOCK_N=128, SPLIT_K=8)),
+    ("nvfp4_sliced", kernel._nvfp4_sliced_gemv_kernel, "*fp32 *u8 *u8 *fp32 *fp32 fp32",
+     dict(half=16, BLOCK_N=256, SPLIT_K=32)),
+    ("wide", kernel._wide_gemv_kernel, "*fp32 *u8 *u8 *fp32 *u8 *fp32 fp32",
+     dict(memory=6, rate=3, half=16, pad=8, LANES=64, VEC=8, SPLIT_K=32)),
+    ("tuple", kernel._tuple_gemv_kernel, "*fp32 *u8 *u8 *i16 *fp32 *u8 *fp32 fp32",
+     dict(memory=6, rate=7, arity=2, half=16, pad=8, LANES=64, VEC=8, SPLIT_K=32)),
+])
+def test_legacy_gemv_scale_pointer_products_use_int64(name, fn, types, const):
+    """Legacy GEMV kernels widen g * rows scale-plane offsets to int64."""
+    text, names = _lower_kernel_ttir(fn, types, const)
+    _check_direct_pointer_products(text, names, ("scale_ptr",))

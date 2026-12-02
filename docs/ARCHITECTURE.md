@@ -7109,7 +7109,9 @@ would only move the same `contiguous()` into the benchmark. The docstring
 says so. The day a route or the encoder imports `tessera.kernel`, that test
 fails naming the importer, and the copy becomes a refusal. `_gemm_kernel`
 computes its activation, output, and scale-plane stride products in 64 bits
-(`offs_m` and `k // half` widened to `tl.int64` before multiplication).
+(`offs_m` and `k // half` widened to `tl.int64` before multiplication), and the
+legacy sliced, wide, and tuple GEMV kernels widen their `g * rows` scale-plane
+products to `tl.int64`.
 
 ### 3.7 A registered grid whose forest has no wire has no forest
 
