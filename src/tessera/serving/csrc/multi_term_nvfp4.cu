@@ -12,6 +12,7 @@
 namespace {
 constexpr unsigned FULL = 0xffffffff;
 constexpr int THREADS = 256;
+constexpr int GROUP_CHUNKS = 12;
 
 template<int Width>
 __device__ __forceinline__ float max_lanes(float v) {
@@ -682,8 +683,10 @@ __global__ void __launch_bounds__(256, 2) routed_proj_grouped(
     int64_t wg_expert_stride, int64_t wg_row_stride) {
     static_assert(T == 1 || T == 2, "routed_proj_grouped supports T=1 and T=2");
     constexpr int routes = capacity(T);
-    constexpr int MW = 4, NW = 2, NPW = 4, GW = 3;
-    constexpr int G_CTA = MW * GW;
+    constexpr int MW = 4, NW = 2, NPW = 4;
+    static_assert(GROUP_CHUNKS % MW == 0, "GROUP_CHUNKS must divide evenly by MW");
+    constexpr int GW = GROUP_CHUNKS / MW;
+    constexpr int G_CTA = GROUP_CHUNKS;
     constexpr int BM = G_CTA * 16;
     constexpr int BN = NW * NPW * 8;
     constexpr int BK = 128;
@@ -708,9 +711,9 @@ __global__ void __launch_bounds__(256, 2) routed_proj_grouped(
     const int nchunks = (grp_cnt + routes - 1) / routes;
     const int active_m_rows = nchunks * 16;
 
-    __shared__ uint32_t s_bq[2][K_STEPS][BN][8];
+    __shared__ __align__(16) uint32_t s_bq[2][K_STEPS][BN][8];
     __shared__ uint32_t s_bs[2][K_STEPS][BN];
-    __shared__ uint32_t s_aq[2][K_STEPS][BM][8];
+    __shared__ __align__(16) uint32_t s_aq[2][K_STEPS][BM][8];
     __shared__ uint32_t s_as[2][K_STEPS][BM];
     __shared__ int64_t s_act[BM];
     __shared__ int64_t s_act_load[BM];
@@ -1104,7 +1107,7 @@ at::Tensor routed_moe(at::Tensor x, at::Tensor topk_ids, at::Tensor topk_weights
     const bool use_grouped = !fast_m1 && grouped_geom &&
         (int64_t(2) * total_routes > experts * chunk_cap);
 
-    const int group_cap = use_grouped ? (12 * chunk_cap) : chunk_cap;
+    const int group_cap = use_grouped ? (GROUP_CHUNKS * chunk_cap) : chunk_cap;
     const int64_t active_cap = std::min<int64_t>(experts, total_routes);
     const int64_t max_groups = active_cap + (total_routes - active_cap) / group_cap;
     TORCH_CHECK(max_groups <= 65535 && top_k <= 65535, "routed MoE exceeds CUDA grid.z limit");
