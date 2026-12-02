@@ -187,6 +187,19 @@ def test_cli_refuses_dangling_output_parent(attest, traces, tmp_path, capsys, su
     assert link.is_symlink() and not missing.exists()
 
 
+def test_cli_refuses_parent_traversal_after_missing_component(attest, traces, tmp_path, capsys):
+    missing = tmp_path / "missing"
+    link = tmp_path / "link"
+    link.symlink_to(missing, target_is_directory=True)
+    out = tmp_path / "absent" / ".." / "link" / "audit.json"
+    assert attest.main([
+        "--mask-skip-traces", ",".join(map(str, traces)),
+        "--expect-world-size", "2", "--audit-out", str(out),
+    ]) == 2
+    assert "cannot resolve .. after missing parent directory" in capsys.readouterr().err
+    assert link.is_symlink() and not missing.exists()
+
+
 @pytest.mark.parametrize("alias", ["same-path", "symlink", "linked-parent", "hardlink"])
 def test_cli_protects_input_trace(attest, traces, tmp_path, capsys, alias):
     trace = traces[1]

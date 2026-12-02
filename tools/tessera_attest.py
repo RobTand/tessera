@@ -69,6 +69,7 @@ import json
 import os
 import platform as platform_module
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -805,10 +806,32 @@ def audit_mla_mask_skip_traces(paths, *, world_size) -> dict:
 def _audit_output_path(path):
     directory, name = os.path.split(path)
     parent = Path(directory)
-    for component in (*reversed(parent.parents), parent):
-        if component.is_symlink() and not component.exists():
-            raise OSError(f"dangling parent symlink {component}")
-    return os.path.join(os.path.realpath(directory), name)
+    parts = iter(parent.parts)
+    resolved = Path(next(parts)) if parent.is_absolute() else Path.cwd()
+    missing = False
+    for part in parts:
+        if part == "..":
+            if missing:
+                raise FileNotFoundError(f"cannot resolve .. after missing parent directory {resolved}")
+            resolved = resolved.parent
+            continue
+        resolved /= part
+        if missing:
+            continue
+        try:
+            mode = resolved.lstat().st_mode
+        except FileNotFoundError:
+            missing = True
+            continue
+        if stat.S_ISLNK(mode):
+            try:
+                resolved = Path(os.path.realpath(resolved, strict=True))
+            except FileNotFoundError as exc:
+                raise FileNotFoundError(f"dangling parent symlink {resolved}") from exc
+            mode = resolved.stat().st_mode
+        if not stat.S_ISDIR(mode):
+            raise NotADirectoryError(f"output parent must be a directory: {resolved}")
+    return os.path.join(resolved, name)
 
 
 def _aliased_trace(out, paths):
