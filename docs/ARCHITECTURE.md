@@ -555,7 +555,11 @@ the total is `4*(256*T+8)*S + 20*E + 2*E*G + 16384*E*P + 4*E*P*N` bytes.
 
 `forward` accepts NVIDIA sm_80+ and has live validation on sm_86.
 It uses FP16 Tensor Core MMA with FP16 or E4M3 activations. Each block owns
-128 output rows. Route tiles cover 8, 16 or 32 positions (RT of 1, 2 or 4).
+128 output rows. Route tiles normally cover 8, 16 or 32 positions (RT of 1, 2 or 4).
+Dense FP16 down can use 64 positions at RT = 8 without a K split. It does
+so when the smaller tiles need multiple waves and the larger tiles fill at
+least one CTA per SM in one resident wave. Each lane stages its own FP16
+fragments and the CTA writes its output directly.
 The launch fills one wave using the SM count, kernel occupancy and actual
 route-item count. Dense RT = 4 gate/up widens the E4M3 input once into an
 FP16 scratch tensor. The epilogue still applies the FP32 activation scale.

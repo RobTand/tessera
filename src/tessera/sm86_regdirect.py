@@ -92,16 +92,22 @@ def _route_tiles(routes, experts):
     return min(4, 1 << ((routes - 1) // (8 * experts)).bit_length())
 
 
-def geometry(*, routes, experts, rows, ks, sms, splits=None, blocks_per_sm=1, items=None):
-    """Return route tiles and K parts. Fill one wave of resident CTAs, up to one part per slot."""
+def geometry(*, routes, experts, rows, ks, sms, splits=None, blocks_per_sm=1, items=None,
+             dense_down_blocks_per_sm=0):
+    """Return route tiles and K parts. An optional dense FP16 down capacity admits one full-K wave."""
     if min(routes, experts, rows, ks, sms) < 1:
         raise ValueError("geometry needs positive routes, experts, rows, ks and sms")
     rt = _route_tiles(routes, experts)
+    if items is None:
+        sb = 8 * rt
+        items = max(min(experts, routes), (routes + sb - 1) // sb)
+    tiles = (rows + TILE - 1) // TILE
+    tasks = items * tiles
+    if dense_down_blocks_per_sm and experts == 1 and routes >= 64 and splits in (None, 1):
+        full_tasks = ((routes + 63) // 64) * tiles
+        if tasks > sms * blocks_per_sm and sms <= full_tasks <= sms * dense_down_blocks_per_sm:
+            return 8, 1
     if splits is None:
-        if items is None:
-            sb = 8 * rt
-            items = max(min(experts, routes), (routes + sb - 1) // sb)
-        tasks = items * ((rows + TILE - 1) // TILE)
         splits = max(1, min(ks, sms * blocks_per_sm // tasks))
     splits = operator.index(splits)
     if not 1 <= splits <= ks:
@@ -277,8 +283,13 @@ def forward(weight, x, *, a_mode, a_scale=None, routing=None, route_weight=None,
     count = len(items) if items is not None else (n + width - 1) // width
     sms = torch.cuda.get_device_properties(device).multi_processor_count
     capacity = _capacity(device, weight.mode, rt, fp16, routing is not None)
-    _, splits = geometry(routes=n, experts=e, rows=rows, ks=weight.ks, items=count, splits=splits,
-                         sms=sms, blocks_per_sm=capacity)
+    full_capacity = 0
+    if routing is None and weight.mode == 2 and fp16 and n >= 64 and splits in (None, 1):
+        full_capacity = _capacity(device, weight.mode, 8, True)
+    rt, splits = geometry(routes=n, experts=e, rows=rows, ks=weight.ks, items=count, splits=splits,
+                          sms=sms, blocks_per_sm=capacity, dense_down_blocks_per_sm=full_capacity)
+    if rt == 8:
+        count, capacity = (n + 63) // 64, full_capacity
     partial = arrivals = None
     if splits > 1:
         planes = (2 if x_lo is not None else 1) * p
