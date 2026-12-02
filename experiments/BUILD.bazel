@@ -822,6 +822,34 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "fp4_reeval/score_live",
+    srcs = [
+        "fp4_reeval/score_live.py",
+    ],
+)
+
+ts_py_library(
+    name = "fp4_reeval/vllm_worker/expert_hook",
+    srcs = [
+        "fp4_reeval/vllm_worker/expert_hook.py",
+    ],
+    deps = [
+        "//src/tessera:__init___cycle",
+        "//src/tessera:multi_term_nvfp4",
+    ],
+)
+
+ts_py_library(
+    name = "fp4_reeval/vllm_worker/sitecustomize",
+    srcs = [
+        "fp4_reeval/vllm_worker/sitecustomize.py",
+    ],
+    deps = [
+        ":fp4_reeval/vllm_worker/expert_hook",
+    ],
+)
+
+ts_py_library(
     name = "fp8_band",
     srcs = [
         "fp8_band.py",
