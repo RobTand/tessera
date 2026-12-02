@@ -287,3 +287,18 @@ def test_dense_activation_widening_bits():
     expected[codes == 127], expected[codes == 255] = 0x7e00, 0xfe00
     bits = rd._widen_rows(codes.cuda()).cpu().view(torch.int16).int() & 65535
     assert torch.equal(bits, expected)
+
+
+def test_gate_nan():
+    from tessera import sm86_regdirect as rd
+
+    _, ref, planes = case(0, 1)
+    scales = planes["wscale"].clone()
+    scales[0, 0, 0] = scales[0, 1, 1] = float("nan")
+    weight = rd.prepare(**dict(planes, wscale=scales), device="cuda")
+    x = torch.ones(1, ref.size(-1), dtype=torch.float16)
+    gate, up = (ref[0].view(torch.float8_e4m3fn).double() @ x[0].double() * scales[0]).bfloat16().float()
+    g = gate.clamp(max=3.5)
+    expected = (g / (1 + (-g).exp()) * up.clamp(-3.5, 3.5)).bfloat16()
+    out = rd.forward(weight, with_zero_row(x.cuda()), a_mode="fp16", limit=3.5)
+    torch.testing.assert_close(out[0].cpu(), expected, rtol=0, atol=0, equal_nan=True)
