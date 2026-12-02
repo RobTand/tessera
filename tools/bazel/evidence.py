@@ -682,9 +682,9 @@ class Evidence:
         return found
 
     def data(self, path):
-        """Repository files `path` reads: every exact file it names that is
-        not one of its imports, and for tests every directory it enumerates
-        and every file a built path may name."""
+        """Read inputs include exact paths outside imports and programs, plus
+        `spec_files` for `find_spec` checks. For tests, include enumerated
+        directories and files that constructed paths can name."""
         facts = self.facts[path]
         imports = self.edges(path) | self.programs(path)
         files = (facts.paths - imports) | facts.spec_files
