@@ -145,6 +145,7 @@ ts_py_library(
         "csrc/check_rdna_regdirect_a4.py",
     ],
     data = [
+        "//src/tessera:serving/csrc/rdna_quant.cuh",
         "//src/tessera:serving/csrc/rdna_regdirect_a4.cu",
         "//src/tessera:serving/csrc/rdna_regdirect_a4.cuh",
         "//src/tessera:serving/csrc/rdna_regdirect_common.cuh",
@@ -17098,6 +17099,7 @@ ts_py_library(
         "test_rdna_regdirect_a4.py",
     ],
     data = [
+        "//src/tessera:serving/csrc/rdna_quant.cuh",
         "//src/tessera:serving/csrc/rdna_regdirect_a4.cu",
         "//src/tessera:serving/csrc/rdna_regdirect_a4.cuh",
         "//src/tessera:serving/csrc/rdna_regdirect_common.cuh",
