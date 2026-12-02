@@ -168,7 +168,7 @@ if _TL is not None:
                              MEMORY: _TL.constexpr, L: _TL.constexpr,
                              WINDOW: _TL.constexpr, GROUPED: _TL.constexpr,
                              BM: _TL.constexpr, BN: _TL.constexpr, BK: _TL.constexpr):
-        e = _TL.program_id(0)
+        e = _TL.program_id(0).to(_TL.int64)
         pm = _TL.program_id(1)
         pn = _TL.program_id(2)
         if GROUPED:
@@ -185,6 +185,7 @@ if _TL is not None:
             token = _TL.load(tokens + first + mi, mask=live_m, other=0)
         else:
             token = mi
+        token = token.to(_TL.int64)
         ni = pn * BN + _TL.arange(0, BN)
         pair_row = (pn * (BN // 2) + _TL.arange(0, BN // 2))[None, :]
         acc = _TL.zeros((BM, BN), _TL.float32)
@@ -207,7 +208,7 @@ if _TL is not None:
             ascale = _TL.load(sa + token[:, None] * (cols // 16) + (k0 // 16 + g)[None, :], mask=live_m[:, None], other=0).to(_TL.float8e4nv, bitcast=True)
             acc = _TL.dot_scaled(av, ascale, "e2m1", w, sw, "e2m1", acc)
         ratio = _TL.load(epilogue + e)
-        _TL.store(out + (first + mi)[:, None] * rows + ni[None, :], acc * ratio, mask=live_m[:, None])
+        _TL.store(out + (mi.to(_TL.int64) + first)[:, None] * rows + ni[None, :], acc * ratio, mask=live_m[:, None])
 
 
 class PreparedA4Wire:
@@ -233,7 +234,7 @@ class PreparedA4Wire:
         self.epilogue = torch.cat([u.epilogue_for(input_global_scale) for u in self.units])
 
     def __call__(self, x, *, expert_offsets=None, route_ids=None, num_routes=None, out_dtype=torch.bfloat16):
-        require_native_fp4_mma("packed A4 geometry")
+        require_native_fp4_mma("packed A4 geometry", x.device)
         u = self.unit
         if u.rows % 64 or u.cols % 128:
             raise GrammarError("packed A4 native blocks require rows divisible by sixty four and columns by one hundred twenty eight")
@@ -249,6 +250,8 @@ class PreparedA4Wire:
                 raise GrammarError("dispatch shapes do not match the expert and route axes")
             if expert_offsets.dtype != torch.int32 or route_ids.dtype != torch.int32 or expert_offsets.device != x.device or route_ids.device != x.device:
                 raise GrammarError("prepared dispatch must be int32 on the activation device")
+            if not expert_offsets.is_contiguous() or not route_ids.is_contiguous():
+                raise GrammarError("prepared expert_offsets and route_ids must be contiguous")
             m = num_routes
             tokens, offsets = route_ids, expert_offsets
         else:
@@ -256,11 +259,12 @@ class PreparedA4Wire:
             tokens = offsets = u.rates
         a, sa = a4_quantize_activation(x, self.gs)
         out = torch.empty((m, u.rows), device=x.device, dtype=torch.float32)
-        _a4_wire_gemm_kernel[(len(self.units), max(1, _TRITON.cdiv(m, 64)), u.rows // 64)](
-            a, sa.view(torch.uint8), self.body, u.starts, u.rates, u.code_starts,
-            self.codes, u.labels, self.initial, self.nibbles, self.lut, self.epilogue,
-            tokens, offsets, out, m, u.rows, u.cols, u.body.numel(),
-            u.body.numel(), u.codes.numel(), u.nibbles.numel(),
-            MEMORY=u.memory, L=u.window_bits, WINDOW=u.body_kind == "window",
-            GROUPED=grouped, BM=64, BN=64, BK=128, num_warps=4, num_stages=2)
+        with torch.cuda.device_of(x):
+            _a4_wire_gemm_kernel[(len(self.units), max(1, _TRITON.cdiv(m, 64)), u.rows // 64)](
+                a, sa.view(torch.uint8), self.body, u.starts, u.rates, u.code_starts,
+                self.codes, u.labels, self.initial, self.nibbles, self.lut, self.epilogue,
+                tokens, offsets, out, m, u.rows, u.cols, u.body.numel(),
+                u.body.numel(), u.codes.numel(), u.nibbles.numel(),
+                MEMORY=u.memory, L=u.window_bits, WINDOW=u.body_kind == "window",
+                GROUPED=grouped, BM=64, BN=64, BK=128, num_warps=4, num_stages=2)
         return out if out_dtype == torch.float32 else out.to(out_dtype)
