@@ -41,6 +41,10 @@ def test_sealed_historical_identity_accepts_original_without_relabelling(tmp_pat
     assert historical.blob == encoded[1]
     with pytest.raises(TypeError, match="accepted wire"):
         _api().parse_accepted_unit(historical)
+    historical_api = importlib.import_module(producer.namespace + ".cached_unit")
+    with pytest.raises(ValueError, match="observed wire"):
+        _api().verify_cached_unit(encoded[1], record, identity,
+                                  observed_wire=historical_api.ObservedWire(encoded[1]))
     accepted, packaged = exporter.pack_cached_expert_unit(encoded[1], record, identity)
     assert accepted.blob == parse_fused(packaged)[0].blob == encoded[1]
     assert producer.namespace in __import__("sys").modules
@@ -144,6 +148,95 @@ def test_accepted_wire_checks_malformed_decoder_metadata(encoded):
     with pytest.raises(GrammarError, match="ALPHABET plane disagrees") as cached:
         api.parse_accepted_unit(accepted)
     assert str(cached.value) == str(ordinary.value)
+
+
+def test_observed_wire_reuses_only_one_whole_wire_hash(encoded, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    api = _api()
+    record, identity = _record(encoded)
+    blob = encoded[1]
+    artifact = container.parse(blob)
+    renamed = replace(artifact.manifest.branch, unit_id="second")
+    second = container.serialize(replace(artifact.manifest, branch=renamed), artifact.plane_region)
+    second_record = api.make_unit_record(second, identity, filename="second.tessera")
+    calls = []
+    sha256 = hashlib.sha256
+
+    def count_sha256(data=b""):
+        if data is blob or data is second:
+            calls.append(data)
+        return sha256(data)
+
+    monkeypatch.setattr(hashlib, "sha256", count_sha256)
+    ready = Barrier(2)
+
+    def verify(wire, receipt):
+        observation = api.ObservedWire(wire)
+        assert observation.sha256 == receipt["blob_sha256"]
+        ready.wait(timeout=15)
+        return api.verify_cached_unit(wire, receipt, identity, observed_wire=observation)
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        first_job = workers.submit(verify, blob, record)
+        second_job = workers.submit(verify, second, second_record)
+        assert first_job.result().blob is blob
+        assert second_job.result().blob is second
+    assert sum(data is blob for data in calls) == 1
+    assert sum(data is second for data in calls) == 1
+    assert api.verify_cached_unit(blob, record, identity).blob is blob
+    assert sum(data is blob for data in calls) == 2
+
+
+def test_observed_wire_rejects_substituted_inputs(encoded):
+    api = _api()
+    record, identity = _record(encoded)
+    blob = encoded[1]
+    observation = api.ObservedWire(blob)
+    assert api.verify_cached_unit(blob, record, identity, observed_wire=observation).blob is blob
+    copy_of_blob = memoryview(blob).tobytes()
+    assert copy_of_blob == blob and copy_of_blob is not blob
+    for foreign in (copy_of_blob, blob[:-1] + bytes([blob[-1] ^ 1]), bytearray(blob), memoryview(blob)):
+        with pytest.raises(ValueError, match="observed wire"):
+            api.verify_cached_unit(foreign, record, identity, observed_wire=observation)
+    for foreign in (object(), object.__new__(api.ObservedWire), record["blob_sha256"]):
+        with pytest.raises(ValueError, match="observed wire"):
+            api.verify_cached_unit(blob, record, identity, observed_wire=foreign)
+
+    mutable = bytearray(blob)
+    for buffer in (mutable, memoryview(mutable).toreadonly()):
+        with pytest.raises(TypeError, match="bytes"):
+            api.ObservedWire(buffer)
+    with pytest.raises(AttributeError):
+        object.__setattr__(observation, "sha256", "0" * 64)
+    with pytest.raises(TypeError, match="subclasses"):
+        type("OtherObservation", (api.ObservedWire,), {})
+
+
+def test_observed_wire_preserves_record_and_plane_checks(encoded):
+    api = _api()
+    record, identity = _record(encoded)
+    blob = encoded[1]
+    observation = api.ObservedWire(blob)
+    assert api.verify_cached_unit(blob, record, identity, observed_wire=observation).blob is blob
+    for altered, match in ((dict(record, blob_sha256="0" * 64), "sha256"),
+                           (dict(record, blob_bytes=len(blob) + 1), "sha256"),
+                           (dict(record, identity=dict(identity, unit="other")), "unit identity"),
+                           (dict(record, unexpected=True), "unknown fields")):
+        with pytest.raises(ValueError, match=match):
+            api.verify_cached_unit(blob, altered, identity, observed_wire=observation)
+
+    artifact = container.parse(blob)
+    region = bytes([artifact.plane_region[0] ^ 1]) + artifact.plane_region[1:]
+    digest = hashlib.sha256(region).digest()
+    manifest = replace(artifact.manifest, payload_digest=digest,
+                       terminals=(replace(artifact.terminal, payload_digest=digest),))
+    damaged = blob[:container.HEADER_BYTES] + manifest.encode(manifest.schema_minor) + region
+    sealed = api.ObservedWire(damaged)
+    with pytest.raises(SchemaError, match="ALPHABET: bytes do not match the plane"):
+        api.verify_cached_unit(damaged, dict(record, blob_sha256=sealed.sha256), identity,
+                               observed_wire=sealed)
 
 
 @pytest.mark.parametrize("field", ["source", "projection", "calibration", "recipe",

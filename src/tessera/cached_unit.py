@@ -15,6 +15,7 @@ import inspect
 import json
 from pathlib import Path
 from typing import Protocol, runtime_checkable
+from weakref import WeakKeyDictionary
 
 from .alphabet import grid_for_name
 from .container import ParsedArtifact, parse
@@ -430,11 +431,45 @@ def make_unit_record(blob: bytes, identity: dict, *, filename: str) -> dict:
             "blob_bytes": len(blob), "identity": _json_copy(identity)}
 
 
-def verify_cached_unit(blob: bytes, record: dict, expected_identity: dict) -> AcceptedUnit:
+_observed_wires: WeakKeyDictionary[ObservedWire, tuple[bytes, str]] = WeakKeyDictionary()
+
+
+class ObservedWire:
+    """Compute SHA-256 once for this exact immutable bytes object.
+
+    The binding lasts while the caller holds the observation.
+    """
+
+    __slots__ = ("__weakref__",)
+
+    def __init_subclass__(cls):
+        raise TypeError("observed wire does not support subclasses")
+
+    def __new__(cls, blob: bytes) -> ObservedWire:
+        if type(blob) is not bytes:
+            raise TypeError("observed wire requires an immutable bytes object")
+        observation = super().__new__(cls)
+        _observed_wires[observation] = (blob, hashlib.sha256(blob).hexdigest())
+        return observation
+
+    @property
+    def sha256(self) -> str:
+        return _observed_wires[self][1]
+
+
+def verify_cached_unit(blob: bytes, record: dict, expected_identity: dict, *,
+                       observed_wire: ObservedWire | None = None) -> AcceptedUnit:
     if set(record) != {"file", "blob_sha256", "blob_bytes", "identity"}:
         raise ValueError("cached unit record has missing or unknown fields")
     _local_filename(record["file"])
-    if record["blob_bytes"] != len(blob) or record["blob_sha256"] != hashlib.sha256(blob).hexdigest():
+    digest = None
+    if observed_wire is not None:
+        binding = _observed_wires.get(observed_wire) if type(observed_wire) is ObservedWire else None
+        if binding is None or binding[0] is not blob:
+            raise ValueError("observed wire does not bind this bytes object")
+        digest = binding[1]
+    if record["blob_bytes"] != len(blob) or record["blob_sha256"] != (
+            digest if digest is not None else hashlib.sha256(blob).hexdigest()):
         raise ValueError("cached unit blob size/sha256 mismatch")
     observed = record["identity"]
     if not isinstance(observed, dict) or set(observed) != set(expected_identity):
