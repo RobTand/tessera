@@ -53,6 +53,7 @@ import functools
 import glob as _glob
 import logging
 import os
+import threading
 import weakref
 
 import torch
@@ -1310,6 +1311,7 @@ class _DispatchResources:
     finished: tuple
     empty: torch.Tensor
     kernel: object
+    lock: object = dataclasses.field(default_factory=threading.Lock, compare=False, repr=False)
 
 
 # The registry holds no weights or adapters. The adapter owns these resources.
