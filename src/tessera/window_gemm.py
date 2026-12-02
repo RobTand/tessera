@@ -43,9 +43,7 @@ permuted column order, so the K loop walks runs and cuts each into ``BLOCK_K``
 segments; a short segment is masked, never reordered.  ``rep.perm`` maps the
 permuted columns back to ``x``'s original ones.
 
-WHAT IS NOT HERE.  Grouped/MoE stacking (the next milestone; its API is
-published in the task interface).  This file is new and edits no shared
-module; the loader owns the bundle/dataclass extension.
+The grouped MoE kernel and its loader interface live in ``window_gemm_grouped``.
 """
 from __future__ import annotations
 
