@@ -31,6 +31,10 @@ def audit(text, target):
             variant = tuple(map(int, match.groups()))
             variants.add(variant)
             compute = variant[3] == 0
+        nt_widths = re.findall(r"^\s*(?:global|flat)_load_(\w+)\b[^\n]*\b(?:TH_LOAD_NT\w*|nt|slc)\b", body, re.M)
+        stream_words = target == "gfx1201" and compute and variant[2] == 1
+        if bool(nt_widths) != stream_words or set(nt_widths) - {"b32", "dword"}:
+            errors.append(f"{name}: wrong non-temporal word-load policy on {target}")
         if instructions != ({opcode} if compute else set()):
             errors.append(f"{name}: unexpected WMMA instructions {instructions}")
         print(target, name, *resources, fields["vgpr_count"], fields["wavefront_size"],
@@ -61,7 +65,13 @@ def main():
         if not args.compile_only:
             binary = Path(tmp) / "test_rdna_regdirect_bf16"
             subprocess.run([*flags, "-o", binary], check=True)
-            subprocess.run([binary, args.target], check=True)
+            result = subprocess.run([binary, args.target], stdout=subprocess.PIPE, text=True)
+            print(result.stdout, end="", flush=True)
+            result.check_returncode()
+            if args.target == "gfx1201" and not re.search(
+                r"^PASS exact_comparisons=([1-9]\d*) banded_comparisons=0 total_comparisons=\1\s*\Z", result.stdout, re.M
+            ):
+                raise ValueError("gfx1201 requires banded_comparisons=0 in the live PASS summary")
 
 
 if __name__ == "__main__":

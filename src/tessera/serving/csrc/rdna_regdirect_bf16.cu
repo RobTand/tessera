@@ -106,9 +106,9 @@ __device__ __forceinline__ Half decode8(uint64_t bits, Half history, const uint1
     uint32_t pairs[2], older[2];
     if constexpr (R == 4) {
         // Each byte holds two rows of one column. Three DPPs serve all eight columns.
-        uint32_t cur = bits, prev = previous<1>(cur), mask = 0x0f0f0f0f;
-        pairs[0] = (cur & mask) | ((prev & mask) << 4);
-        pairs[1] = ((cur >> 4) & mask) | (prev & ~mask);
+        uint32_t cur = bits, prev = previous<1>(cur), nibble_mask = 0x0f0f0f0f;
+        pairs[0] = (cur & nibble_mask) | ((prev & nibble_mask) << 4);
+        pairs[1] = ((cur >> 4) & nibble_mask) | (prev & ~nibble_mask);
         older[0] = previous<2>(pairs[0]);
         older[1] = previous<2>(pairs[1]);
     }

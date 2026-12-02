@@ -604,7 +604,8 @@ Same-sign controls and dumped table words require exact results on both targets.
 The coordinator schedules live checks on both targets with `tests/csrc/check_rdna_regdirect_bf16.py`.
 Its `--compile-only` mode checks the ISA and register spills.
 The kernel decodes each weight fragment into registers and reuses it across the activation tiles.
-At rate four, three DPP shifts assemble the history for eight columns. Byte permutes select each column's state.
+At rate four, three DPP shifts collect earlier row codes for eight columns.
+Byte permutes select each column's codes. The decoder combines these with the incoming wave seed to form the table index.
 The compute loop loads the next rate-four group before it consumes the current group.
 The 64-row tile prefetches its first activation fragment and loads the other three at use.
 Only the 16-row compute tile on `gfx1201` uses non-temporal rate-four word loads.
