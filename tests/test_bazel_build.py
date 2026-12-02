@@ -226,17 +226,22 @@ def native_inputs(tmp_path):
     inventory = 'from pathlib import Path\nimport tomllib\ntable = tomllib.loads(Path("pyproject.toml").read_text())'
     contents = {
         tmp_path / 'pyproject.toml': '[tool.setuptools.package-data]\n'
-            '"tessera.serving" = ["runtime_contract.json", "csrc/*.cu", "csrc/*.cuh"]',
+            '"tessera.serving" = ["runtime_contract.json", "csrc/*.cu", "csrc/*.cuh", "csrc/parts/*.cu"]',
         tmp_path / build.CONFTEST: '',
         tmp_path / 'tools/wheel_inventory.py': inventory + '["tool"]["setuptools"]["package-data"]',
         tmp_path / 'tests/test_inventory.py': inventory + '["tool"]["setuptools"]["package-data"]',
         tmp_path / 'tests/test_leaf.py': f'import {package_name}.leaf',
+        tmp_path / 'tests/test_reader_closure.py': f'import {package_name}.bridge',
         tmp_path / 'tests/test_jit.py': 'jit("loader.cu")',
         tmp_path / 'tests/test_hip.py': 'args = ["-I", "src/tessera/serving/csrc", "tests/kernel.hip"]',
         tmp_path / 'tests/kernel.hip': '#include "./helper.cuh"\n',
         serving / '__init__.py': '',
         serving / 'leaf.py': '',
         serving / 'stock.py': '',
+        serving / 'bridge.py': 'from . import iterated',
+        serving / 'iterated.py': 'from pathlib import Path\n'
+                                 'root = Path(__file__).resolve().parent / "csrc"\n'
+                                 '{name: (root / name).read_bytes() for name in ("parts/producer.cu",)}',
         serving / 'loader.py': 'from pathlib import Path\nfrom .ext import csrc_dir\n'
                                'SOURCE = "loader.cu"\npath = Path(csrc_dir()) / SOURCE',
         serving / 'contract.py': 'from importlib.resources import files\n'
@@ -245,6 +250,7 @@ def native_inputs(tmp_path):
         serving / 'csrc/loader.cu': '#include "helper.cuh"\n',
         serving / 'csrc/helper.cuh': '# include "nested.cuh"\n',
         serving / 'csrc/nested.cuh': '#include "helper.cuh"\n',
+        serving / 'csrc/parts/producer.cu': '#include "../helper.cuh"\n',
         serving / 'csrc/native.cu': '#include "nested.cuh"\n',
         serving / 'csrc/stock.cu': '',
         serving / 'csrc/new_kernel.cu': '',
@@ -254,6 +260,77 @@ def native_inputs(tmp_path):
         path.write_text(source)
     files = sorted(path.relative_to(tmp_path).as_posix() for path in contents)
     return build.Graph(build.Evidence(tmp_path, files)), serving.relative_to(tmp_path).as_posix() + '/'
+
+
+@pytest.mark.parametrize(('reader', 'exact'), [
+    ('{name: (root / name).read_bytes() for name in ("a.cu", "parts/b.cu")}', True),
+    ('{key: read(root / name) for key, name in [(1, "a.cu"), (2, "parts/b.cu")]}', True),
+    ('for name in {"a.cu", "parts/b.cu"}:\n    read(root / name)', True),
+    ('for name in ("a.cu", "parts/b.cu"):\n    read(root / name)', True),
+    ('NAMES = ("a.cu", "parts/b.cu")\ndef load():\n    for name in NAMES:\n        read(root / name)', True),
+    ('def load():\n    names = ("a.cu", "parts/b.cu")\n    for name in names:\n        read(root / name)', True),
+    ('for name in unknown():\n    read(root / name)', False),
+    ('{name: read(root / name) for name in ("a.cu", unknown())}', False),
+    ('{name: read(root / name) for name in ("a.cu",) if (keep := unknown())}', False),
+    ('names = ("a.cu",)\nif flag:\n    names = unknown()\nfor name in names:\n    read(root / name)', False),
+    ('if flag:\n    names = ("a.cu",)\nfor name in names:\n    read(root / name)', False),
+    ('names = ["a.cu"]\nnames.append(unknown())\nfor name in names:\n    read(root / name)', False),
+    ('names = ("a.cu",)\ndef load(names):\n    for name in names:\n        read(root / name)', False),
+    ('for name in ("a.cu",):\n    name += suffix\n    read(root / name)', False),
+    ('for name in ("a.cu",):\n    for name in unknown():\n        read(root / name)', False),
+    ('for name in ("a.cu",):\n    for item in unknown():\n        read(root / name)', False),
+    ('for item in unknown():\n    for name in ("a.cu",):\n        read(root / name)', False),
+    ('for name in ("a.cu",):\n    read_later(lambda name: root / name)', False),
+    ('for name in ("a.cu",):\n    read((root / name).with_name(unknown()))', False),
+    pytest.param('for name in ("a.cu",):\n    [(name := unknown()) for _ in (1,)]\n    read(root / name)',
+                 False, id='walrus-rebinds-loop-target'),
+    pytest.param('NAMES = ("a.cu",)\n[(NAMES := unknown()) for _ in (1,)]\nfor name in NAMES:\n    read(root / name)',
+                 False, id='walrus-rebinds-iterable'),
+    pytest.param('def load():\n    def g():\n        nonlocal name\n        name = unknown()\n'
+                 '    for name in ("a.cu",):\n        g()\n        read(root / name)',
+                 False, id='nonlocal-rebinds-loop-target'),
+    pytest.param('def load():\n    def g():\n        nonlocal names\n        names = unknown()\n'
+                 '    names = ("a.cu",)\n    g()\n    return {n: read(root / n) for n in names}',
+                 False, id='nonlocal-rebinds-iterable'),
+    pytest.param('NAMES = ("a.cu",)\nfrom other import *\nfor name in NAMES:\n    read(root / name)',
+                 False, id='star-import-rebinds-iterable'),
+    ('for name in ("a.cu", "missing.cu"):\n    read(root / name)', False),
+    ('for name in ("a.cu", "../csrc/a.cu"):\n    read(root / name)', False),
+    ('for name in ("a.cu", "/a.cu"):\n    read(root / name)', False),
+    ('[read(root / name) for name, *rest in (("a.cu",),)]', False),
+    ('for name in ("a.cu",):\n    read(root / name)\nread(root / unknown())', False),
+])
+def test_iterated_native_paths(evidence, tmp_path, reader, exact):
+    owner = 'tests/test_reader.py'
+    sources = {
+        'a.cu': '#include "inc/first.cuh"\n',
+        'parts/b.cu': '',
+        'inc/first.cuh': '#include "second.cuh"\n',
+        'inc/second.cuh': '',
+        'unrelated.cu': '',
+    }
+    csrc = evidence.CSRC
+    files = {csrc + name: contents for name, contents in sources.items()}
+    files['pyproject.toml'] = ''
+    files[owner] = ('from pathlib import Path\n'
+                    'root = Path(__file__).resolve().parents[1] / "src" / "tessera" / "serving" / "csrc"\n'
+                    + reader)
+    for path, contents in files.items():
+        target = tmp_path / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(contents)
+
+    data = evidence.Evidence(tmp_path, sorted(files)).data(owner)
+    names = sources.keys() - ({'unrelated.cu'} if exact else {'parts/b.cu'})
+    assert data == {csrc + name for name in names}
+
+
+def test_iterated_native_paths_follow_transitive_imports(native_inputs):
+    graph, serving = native_inputs
+    csrc = serving + 'csrc/'
+    expected = {csrc + name for name in ('parts/producer.cu', 'helper.cuh', 'nested.cuh')}
+    assert graph.data[serving + 'iterated.py'] == expected
+    assert {file for file in graph.closure('tests/test_reader_closure.py') if file.startswith(csrc)} == expected
 
 
 @pytest.mark.parametrize('module, expected', [

@@ -50,10 +50,22 @@ _FILESYSTEM_OWNERS = ("os.", "glob.", "pathlib.")
 
 
 class _Scope:
-    def __init__(self, parent=None, *, class_body=False):
+    def __init__(self, parent=None, *, class_body=False, comprehension=False):
         self.parent = parent
         self.class_body = class_body
+        self.comprehension = comprehension
         self.bindings = defaultdict(list)
+
+    def binding_scope(self, name, *, exact=False):
+        """Find the scope that binds a name. Star imports prevent proof."""
+        scope = self
+        while scope is not None:
+            if exact and "*" in scope.bindings:
+                return None
+            if name in scope.bindings:
+                return scope
+            scope = scope.parent
+        return None
 
     def bind(self, target, value, references=None, *, delete=False):
         if isinstance(target, ast.Name):
@@ -177,7 +189,11 @@ class _Scanner:
         self.visit(node.value)
 
     def visit_NamedExpr(self, node):
-        self.scope.bind(node.target, node.value)
+        scope = self.scope
+        while scope.comprehension:
+            scope = scope.parent
+        # A comprehension value can depend on its own iteration variables.
+        scope.bind(node.target, node.value if scope is self.scope else None)
         self.visit(node.value)
 
     def visit_For(self, node: ast.For | ast.AsyncFor):
@@ -200,11 +216,17 @@ class _Scanner:
         self.generic_visit(node)
 
     def visit_Global(self, node: ast.Global | ast.Nonlocal):
+        nonlocal_write = isinstance(node, ast.Nonlocal)
         for name in node.names:
             self.scope.bindings[name].append(None)
             parent = self.scope.parent
             while parent:
-                if name in parent.bindings or parent.parent is None:
+                if nonlocal_write:
+                    # The enclosing function can bind the name later in the scan.
+                    may_bind = parent.parent is not None and not parent.class_body
+                else:
+                    may_bind = name in parent.bindings or parent.parent is None
+                if may_bind:
                     parent.bindings[name].append(None)
                 parent = parent.parent
 
@@ -286,7 +308,7 @@ class _Scanner:
 
     def visit_ListComp(self, node: ast.ListComp | ast.SetComp | ast.DictComp | ast.GeneratorExp):
         prior = self.scope
-        self.scope = _Scope(prior)
+        self.scope = _Scope(prior, comprehension=True)
         for generator in node.generators:
             self.scope.bind(generator.target, None)
         self.generic_visit(node)
@@ -420,9 +442,7 @@ def _values(node, scope, root, visiting=frozenset(), refused=None, links=None):
     if isinstance(node, ast.Constant) and isinstance(node.value, (str, int)):
         return {node.value}
     if isinstance(node, ast.Name):
-        here = scope
-        while here and node.id not in here.bindings:
-            here = here.parent
+        here = scope.binding_scope(node.id)
         if here is None:
             return {("symbol", "builtins." + node.id)} if node.id in {
                 "str", "sorted", "list", "tuple", "set", "open"} else None
@@ -698,9 +718,7 @@ def _glob_receiver(loader, call, scope, root, refused, links):
     if isinstance(call.func, ast.Attribute):
         owner = _values(call.func.value, scope, root, refused=refused, links=links)
     else:
-        here = scope
-        while here and call.func.id not in here.bindings:
-            here = here.parent
+        here = scope.binding_scope(call.func.id)
         if here is None or len(here.bindings[call.func.id]) != 1:
             return None
         expression = here.bindings[call.func.id][0]
