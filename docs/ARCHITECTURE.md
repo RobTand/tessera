@@ -5010,11 +5010,11 @@ validation or the measured commit reported by each population.
 A resumed receipt reads the known Flux ID's terminal status. It does not
 search for candidate producers. The original jobspec must equal the saved
 command/resources/environment, and the population must match the launch's
-verified source. The effective pytest `--surface-json` path (canonicalized by
-`tests/conftest.py` via `Path.resolve()` before session start, so the announced
-publication line carries the resolved path), announced SHA-256
+verified source. The effective pytest `--surface-json` path, announced SHA-256
 and terminal summary must match the one publication snapshot read into the
-receipt. Missing or conflicting evidence leaves the exit unobserved. Published
+receipt. `tests/conftest.py` resolves the path before session start and
+announces the resolved path, so a resume binds only when the launch names a
+canonical path. Missing or conflicting evidence leaves the exit unobserved. Published
 failures remain conclusive; their absence cannot prove a successful ending.
 
 That publication line has **one home**, `tessera._dev.surface_publication`:
