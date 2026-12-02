@@ -87,9 +87,8 @@ _SUPERS_ENV = "TESSERA_TCQ_FUSED_SUPERS"
 #: both of its axes -- so a screen that cannot show identical anchors, bits
 #: and ``sse`` for every configuration has measured something else.
 _TILE_ENV = "TESSERA_TCQ_FUSED_TILE"
-#: The ``loop_unroll_factor`` of the minima's point and descendant loops.  The
-#: window scan's measured policy (``window_viterbi._scan_unroll``) is the
-#: default; the knob exists so it can be re-measured on this kernel's loads.
+#: The minima loops inherit unroll 32 from the retired front-form window step.
+#: See docs/measurements/tessera-window-viterbi-scan-2026-09-02.md.
 _UNROLL_ENV = "TESSERA_TCQ_FUSED_UNROLL"
 
 
