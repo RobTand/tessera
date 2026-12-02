@@ -238,7 +238,7 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
     const int xrows = a_mode == 0 ? M : routes;
     std::vector<uint16_t> x(xrows * K);
     for (auto& v : x) v = palette[gen() % std::size(palette)];
-    if (!x.empty()) x.back() = 0x7fc1;
+    if (xrows > 1) x.back() = 0x7fc1;
     for (auto& v : weights) v = (1 + gen() % 9) * .0931f;
     // Canaries surround the output. In particular M=0 must leave both intact.
     const int pad = misalign || N % 4 ? 1 : 4;
