@@ -32,7 +32,6 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-from threading import Event
 import time
 import urllib.request
 import urllib.error
@@ -42,7 +41,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str((ROOT / 'tools/bazel/gate_fallback.py').parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check_no_secret_leak  # noqa: E402
-import full_shards  # noqa: E402
+import full_shard_plan  # noqa: E402
 from gate_fallback import fallback_files  # noqa: E402
 
 SCHEMA = 'tessera.bazel-gate.v1'
@@ -402,14 +401,26 @@ class Workspace:
         tests = sorted(set(targets).difference(build_targets)) if build_targets else targets
         return test_statuses(bep), self.budget_warnings(tests)
 
+    def full_query(self):
+        return self.run(self.bazel, 'query', '//...', '--output=xml', '--keep_going=false', '--lockfile_mode=error')
+
     def full_plan(self, architectures):
-        xml = self.run(self.bazel, 'query', '//...', '--output=xml', '--keep_going=false', '--lockfile_mode=error')
         try:
-            parts = {arch: [full_shards.validate(self.root, xml, arch, index)
-                            for index in range(full_shards.COUNT)] for arch in architectures}
-        except ValueError as error:
+            plan = full_shard_plan.planned(self.root, self.full_query())
+            return {'plan_digest': plan['plan_digest'],
+                    'architectures': {arch: plan['architectures'][arch] for arch in architectures}}
+        except KeyError as error:
+            raise GateError(f'invalid full-shard architecture: {error}') from error
+        except (OSError, ValueError) as error:
             raise GateError(str(error)) from error
-        return parts
+
+    def full_shard_target(self, architecture, index):
+        try:
+            target_dir = Path(tempfile.mkdtemp(prefix='tessera-full-shard-'))
+            return full_shard_plan.select_shard(self.root, self.full_query(), architecture, index,
+                                                target_dir)
+        except (OSError, ValueError) as error:
+            raise GateError(str(error)) from error
 
     def budget_warnings(self, targets):
         warnings = []
@@ -431,21 +442,16 @@ class Workspace:
                             *[f'--build_metadata={key}={value}' for key, value in metadata.items()],
                             capture=False, check=False)
 
-    def inputs_check(self, wait_for_bazel=lambda: None):
+    def inputs_check(self):
         """Generated files current, lock export current, population parity."""
         problems = []
         commands = ([sys.executable, 'tools/bazel/build_files.py', '--check'],
                     [sys.executable, 'tools/bazel/requirements.py', '--check'],
                     [sys.executable, 'tools/ci/bazel_parity.py'])
-        shards = [sys.executable, 'tools/ci/full_shards.py', '--check']
         run = partial(subprocess.run, cwd=self.root, text=True, stdout=subprocess.PIPE,
                       stderr=subprocess.STDOUT, env=child_environment())
         with ThreadPoolExecutor(len(commands)) as pool:
-            futures = [pool.submit(run, command) for command in commands]
-            wait_for_bazel()  # The shard query uses the foreground command's Bazel server.
-            futures.append(pool.submit(run, shards))
-            for command, future in zip((*commands, shards), futures):
-                result = future.result()
+            for command, result in zip(commands, pool.map(run, commands)):
                 name = shlex.join(command)
                 print(f'$ {name}\n{result.stdout}', end='', file=_check_log.get(), flush=True)
                 if result.returncode:
@@ -591,8 +597,7 @@ _check_log = ContextVar('check_log', default=None)
 @contextlib.contextmanager
 def pending_checks(workspace, base=None):
     """Join every check before returning or raising. Print check logs in submission order."""
-    bazel_done = Event()
-    checks = {'inputs': partial(workspace.inputs_check, bazel_done.wait)}
+    checks = {'inputs': workspace.inputs_check}
     if base is not None:
         checks['graph_impact'] = partial(workspace.graph_impact, base)
     logs = {name: io.StringIO() for name in checks}
@@ -604,11 +609,8 @@ def pending_checks(workspace, base=None):
     result = {}
     try:
         with ThreadPoolExecutor(len(checks)) as pool:
-            try:
-                futures = {name: pool.submit(run, name) for name in checks}
-                yield result
-            finally:
-                bazel_done.set()
+            futures = {name: pool.submit(run, name) for name in checks}
+            yield result
             result.update((name, future.result()) for name, future in futures.items())
     finally:
         for log in logs.values():
@@ -632,8 +634,8 @@ def gate_pr(workspace, base, head, metadata):
     selected_seconds = time.monotonic() - started
     if decision['selection'] == 'fallback':
         with pending_checks(workspace, base) as checks:
-            populations = full_populations(workspace, ['amd64'])
-        return {**decision, **checks, 'full_populations': populations,
+            plan = full_populations(workspace, ['amd64'])
+        return {**decision, **checks, **plan,
                 'changed': sorted(changed | deleted), 'durations': {'selection': selected_seconds}}
     selected, build = decision['selected'], decision['build']
     statuses, warnings, problems = {}, [], []
@@ -676,35 +678,35 @@ def gate_main(workspace, base, head, metadata):
         selection_error = str(error)
         selection = {'selection': 'error', 'reason': [selection_error], 'selected': []}
     with pending_checks(workspace) as checks:
-        populations = full_populations(workspace, CONFIGS)
+        plan = full_populations(workspace, CONFIGS)
     return {**checks, 'selection': selection['selection'], 'reason': selection['reason'],
             'selection_error': selection_error,
-            'selected': selection['selected'], 'full_populations': populations,
+            'selected': selection['selected'], **plan,
             'changed': sorted(changed | deleted),
             'durations': {'total': round(time.monotonic() - started, 1)}}
 
 
 def full_populations(workspace, architectures):
-    parts = workspace.full_plan(architectures)
+    plan = workspace.full_plan(architectures)
     populations = {arch: {kind: sorted(label for part in shards for label in part[kind])
-                          for kind in ('rules', 'tests')} for arch, shards in parts.items()}
+                          for kind in ('rules', 'tests')} for arch, shards in plan['architectures'].items()}
     if any(not row['tests'] for row in populations.values()):
         raise GateError('an architecture has no eligible tests')
-    return populations
+    return {'full_populations': populations, 'full_plan_digest': plan['plan_digest']}
 
 
 def gate_full_shard(workspace, head, metadata, architecture, index):
     workspace.ensure_commit(head)
     workspace.checkout(head)
     workspace.ensure_history(head)
-    parts = workspace.full_plan([architecture])
-    part = parts[architecture][index]
+    part = workspace.full_shard_target(architecture, index)
     statuses, warnings = workspace.test(
         part['tests'], CONFIGS[architecture], metadata, f'full-{architecture}-{index}',
         extra=('--noremote_accept_cached', '--nocache_test_results'), pattern_file=Path(part['path']))
     verdict, failed = verdict_of(part['tests'], statuses)
     bazel_exit = workspace.last_test_exit
-    return {'full_shard': {'architecture': architecture, 'index': index},
+    return {'full_shard': {'architecture': architecture, 'index': index,
+                           'plan_digest': part['plan_digest'], 'sha256': part['sha256']},
             'selected': part['tests'], 'full_rules': part['rules'], 'failed': failed,
             'verdict': 'fail' if bazel_exit else verdict, 'bazel_exit': bazel_exit,
             'budget_warnings': warnings, 'inputs': []}
@@ -738,7 +740,7 @@ def main(argv=None, workspace=None):
     parser.add_argument('--head', required=True)
     parser.add_argument('--branch', default='')
     parser.add_argument('--plan-full', action='store_true', help='return full plans for separate Run requests')
-    parser.add_argument('--full-shard', help='architecture:index of a committed full target file')
+    parser.add_argument('--full-shard', help='architecture:index of a runtime-planned full shard')
     args = parser.parse_args(argv)
     output = ROOT / 'gate-artifacts'
     metadata = {'COMMIT_SHA': args.head, 'BRANCH_NAME': args.branch}
@@ -748,8 +750,7 @@ def main(argv=None, workspace=None):
             try:
                 architecture, number = args.full_shard.split(':')
                 index = int(number)
-                if architecture not in CONFIGS or index not in range(full_shards.COUNT):
-                    raise ValueError
+                full_shard_plan.require_coordinates(architecture, index)
             except ValueError as error:
                 raise GateError('invalid full-shard coordinates') from error
             result.update(gate_full_shard(workspace or Workspace(), args.head, metadata, architecture, index))

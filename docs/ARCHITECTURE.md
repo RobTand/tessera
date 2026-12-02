@@ -202,12 +202,14 @@ Each draft checks one PR on the newest master, in `queue` label order.
 The batch draft requires `gate`. The retired TL3 approval path is removed.
 
 The hosted `branch rule` check enforces branch rule 12 for pull requests.
-`pure` retains the same step during the required-check transition.
 The branch must match `tessera-<issue>` or `tessera-<issue>-<word>` and link that issue in the body.
 The suffix follows `[a-z0-9][a-z0-9-]*`. The script reads local references and GitHub issue URLs from the event JSON.
 Branches with `ig/`, `tl/` or `release` prefixes are exempt. TrustLadder releases from `tl/release-<operation>` branches. Pull requests created before `2026-10-09T17:00:00Z` are also exempt.
 The workflow checks new commits and body edits. The cutoff itself requires the check.
 The script uses only the Python standard library and never treats pull request fields as shell source.
+
+`ci.yml` runs `pure` before publishing a `v*` tag and on fork PRs when they open, reopen or receive commits.
+Same-repo PRs and Mergify drafts use `Boundary` for the no-torch proofs and `Bazel` for the selected bytes tests in `gate.yml`.
 
 The hosted gate compares quarantine with its PR base. Growth requires a change limited to quarantine and documentation; the initial policy is reviewed with the gate. The plan rejects files outside its tracked test population. Runtime collection matches whole files or exact nodes, and authenticated owner checks refuse closed issues and PRs. GitHub unavailability gives no verdict.
 
@@ -4508,7 +4510,7 @@ carrying a `measurement_span`, which `suite_source.is_entry_bound` is the one
 home for -- counts, and a worker that supplies only the seed, or no identity at
 all, is named and refused. The controller-side hook that collects those reports
 (`pytest_testnodedown`) is xdist's, so the conftest declares it optional: a
-run without xdist -- the `pure` CI job -- loads the conftest and sees an empty
+run without xdist -- such as the Bazel test lane -- loads the conftest and sees an empty
 worker set, as a serial run always did, instead of pluggy refusing the file at
 collection (#290). The `tessera.suite_source.v1` receipt string is unchanged: the
 span and worker fields are additive, and `verified` became harder to earn, never
@@ -4598,7 +4600,9 @@ the publication it read, and a later reader can check which one that was.
 that a change reaches ([CPU gate documentation](ci_gate.md)). The inputs of
 each target come from `tools/bazel/evidence.py`, which reads imports, launches
 and path loads through the non-executing resolver
-`tessera._dev.source_dependencies`. A package `__init__`'s function-level
+`tessera._dev.source_dependencies`. Tests that run the handwritten evidence tool
+declare its resolver in `tools/bazel/test_inputs.bzl` for both test lanes.
+A package `__init__`'s function-level
 imports are inputs of the modules that import the package or one of its
 attributes, not of its submodules, so the vLLM hook `tessera.serving.register`
 does not join every serving submodule in one cycle. A remote test action holds only its
@@ -10379,6 +10383,8 @@ during CLI downloads.
 
 Bazel and hosted xdist group tests by the module fixtures they request during collection and by their `xdist_group` marks. Fixture groups are local to each file. One mark name joins its tests across files. Independent groups can run on separate shards or workers. Tests without module fixtures or group marks remain independent.
 Both runners disable pytest plugin autoload. Bazel loads the collector and timeout plugins. The hosted runner also loads xdist.
+When Bazel requests test outputs, a pytest plugin records the selected nodes for TL3b.
+The runner publishes `test.outputs/tl3b_outcomes.json` before it applies the JUnit and budget rules.
 [The gate reference](ci_gate.md) describes selection, its fail-closed rules,
 budget warnings and the secret rules; [docs/bazel.md](bazel.md) the
 build. The remote client hydrates all origin history and blobs before the
@@ -10389,27 +10395,35 @@ stage and type, and interrupts propagate. A shallow or missing-object checkout
 fails before test execution. Budget overruns warn without changing the first
 verdict; assertions and hard TIMEOUTs fail without a rerun.
 
-After checkout, the BUILD file, lock export and parity checks run alongside
-Bazel. The shard-list query waits for the foreground test, build or full plan
-to release the Bazel server. Input checks print in command order. The PR gate also compares graph impact against a Git archive of
-the base. One Bazel test invocation builds the impacted rules.
-It excludes manual tests from execution, including explicitly named targets. The gate requires both passing test summaries and a zero Bazel
-exit. On a combined command failure, `inputs` lists the impacted build targets.
-A build-only selection uses `bazel build`. The controller polls immediately. A pending response on
-polls 1 through 5 starts a three-second wait. Later pending responses start a
-five-second wait. Consecutive API errors allow three 15-second waits within the run deadline.
+After checkout, three Python checks run alongside Bazel. They check generated
+BUILD files, the lock export and population parity. The gate prints their output
+in command order. The PR gate also checks graph impact against a Git archive of
+the base. When a PR selects tests and build targets, one Bazel command builds all
+selected targets and runs the eligible tests. Explicitly named manual tests only
+build. The gate requires passing test summaries and a zero Bazel exit code.
+On failure, `inputs` lists the requested build targets. A build-only selection
+uses `bazel build`.
 
-Fallback and post-merge full populations are split into six committed target
-files per architecture, including non-test build rules. `gate_partition.py`
-balances test targets longest-first by measured per-target Bazel runtimes in
-`full_target_durations.json`, including test startup and excluding scheduling
-wait. The inventory records the maximum observed target-summary runtime from
-its named full-fallback Runs and covers all 994 amd64 targets; arm64 planning
-reuses those CPU measurements. Unknown targets use the inventory's p90 estimate
-(one second without timings). Without timings this balances by count. Non-test rules fill
-the smallest rule populations by count. The manifest records estimated test seconds. The client submits
-each with `--target_pattern_file` in a separate Remote Bazel run. The PR gate
-uses its 45-minute default; the post-merge workflow explicitly requests 55 minutes.
+The controller polls immediately. Pending responses on polls 1 through 5 start
+three-second waits. Later pending responses start five-second waits. Three
+consecutive API errors each allow a 15-second wait within the deadline.
+A successful poll resets the error count.
+
+`tools/ci/full_shard_plan.py` queries Bazel at the tested HEAD for fallback and
+post-merge runs. It partitions eligible rules and tests into six shards per
+architecture. `gate_partition.py` balances tests longest-first using
+`full_target_durations.json`. Both architectures use the maximum observed
+amd64 target runtimes, including startup and excluding scheduling wait.
+Unknown targets use the nearest-rank p90, or one second if the p90 is zero or
+the inventory is empty. Non-test rules fill the shard with the fewest rules.
+
+The planner computes a SHA-256 `plan_digest` over both architectures, including
+shard membership, estimated test seconds, and each pattern file's SHA-256.
+Each Remote Bazel runner rebuilds the plan from the live query, writes its
+shard to a fresh temporary `--target_pattern_file`, and returns the
+`plan_digest`. The controller requires every shard's `plan_digest` to match the
+initial plan.
+PR runs use 45 minutes and post-merge runs use 55 minutes.
 Since 2026-11-16 the post-merge record runs every 6 hours when master moved, and on manual dispatch,
 over a 7-hour window of merges; a red window is bisected per merge with `--failed`.
 Only gate fallback permits six concurrent shard runs per controller,
@@ -10421,8 +10435,8 @@ Two fallback gates can run twelve shards. Excess demand queues on executors.
 Six shards (Rob, 2026-11-06) aim for at most 25 minutes per shard inside the 30-minute queue timeout. If six shards exceed 45 minutes, report completed/total targets, wall time and
 scheduling-wait share per shard; do not raise the timeout or rerun. Agent/development admission stays
 operationally limited to one run per repo. No shared GitHub job group is added.
-Live-query and timing-inventory validation and complete, disjoint six-shard result unions
-fail closed on drift or missing shards. The combined post-merge record keeps
+`plan_digest` binding and complete, disjoint six-shard result unions
+fail closed on plan drift or missing shards. The combined post-merge record keeps
 all invocation IDs and per-architecture budget warnings. Post-merge detection
 errors remain gate-errors while full coverage completes; unknown selection
 is not counted as a measured detection miss. Required checks need the complete
@@ -10481,8 +10495,8 @@ and both attempts' timing. Closed or missing owners and nonexistent nodes
 fail the gate. Remove each mark with its deflake fix; never rerun the gate
 to obtain a pass.
 
-**`pure`** runs on every pull request push and on release tags (not on master pushes or PR body edits, since 2026-11-16), in an
-interpreter with pytest, xdist, pytest-timeout, and jsonschema, without torch: the bytes-only tests (whatever
+**`pure`** installs the pinned packages from `tools/ci/gate_requirements.txt` in an interpreter without torch.
+It runs the bytes-only tests (whatever
 `tests/conftest.py` can collect without torch, reported with the modules it
 could not -- the collector reads a module's *import*, so a test body that
 reaches torch inside a torch-free module says `pytest.importorskip("torch")`,
