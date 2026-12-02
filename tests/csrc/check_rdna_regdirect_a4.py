@@ -71,7 +71,7 @@ def main():
             print(args.target, *variant, lds, vgprs, next_free, private, sgpr_spills, vgpr_spills, sgprs, sep=",", flush=True)
         expected = {(l, p, nt, mt, d) for l in range(10, 15) for p in (1, 2)
                     for nt in range(1, p + 1) for d in (0, 1)
-                    for mt in ((1,) if d else (1, 2, 4) if p == 1 else (1, 2))}
+                    for mt in ((1,) if d else (1, 2, 4))}
         if variants != expected:
             raise ValueError(f"missing or unexpected RDNA kernel variants: {expected ^ variants}")
         if failures:

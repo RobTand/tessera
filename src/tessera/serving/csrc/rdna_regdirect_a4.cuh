@@ -19,6 +19,10 @@ struct LaunchShape {
     unsigned blocks;
 };
 
+constexpr bool has_mt4_kernel(int projections, int tables) {
+    return (projections == 1 && tables == 1) || (projections == 2 && (tables == 1 || tables == 2));
+}
+
 TESSERA_RDNA_HD constexpr unsigned table_bytes(int window, int table_count) {
     return unsigned(table_count) << window;
 }
