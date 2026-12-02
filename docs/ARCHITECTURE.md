@@ -719,8 +719,17 @@ Isolated products, positive inputs, DUMP and ordered route sums require bit pari
 
 `route` sorts routes. Gate/up writes sorted BF16 rows after SwiGLU. Down writes weighted BF16 rows in flat route order.
 `token_sum_shared` rounds the ordered route sum to BF16 before adding the shared expert. `dump` decodes each expert independently.
+`forward` also accepts optional paired residual inputs `x_lo` and `a_scale_lo` (tracking issue https://github.com/RobTand/tessera/issues/1995).
+Python and C++ fail closed before extension build or launch if only one of the pair is supplied, if `x_lo` does not match the shape, dtype, device and contiguity of `x`, or if `a_scale_lo` and `a_scale` are not matching contiguous FP32 `[rows]` or `[rows, 1]` tensors on `x.device`.
+When `x_lo` and `a_scale_lo` are omitted, dispatch selects the unmodified single-term `kernel` and `reduce_splits` templates so the default-off path keeps identical structure and register footprint to https://github.com/RobTand/tessera/pull/1960.
+When the pair is supplied, any 16-row tile (`MT=1`) with one to eight remaining routes packs the high term into WMMA rows `0..7` and the residual term into idle rows `8..15` against the same decoded weight fragment; tiles with more than eight remaining routes and all wider tiles (`MT > 1`) fall back cleanly to the high term alone.
+The row+8 partner coordinate is owned by `WmmaLayout<11>` and `WmmaLayout<12>` in `src/tessera/serving/csrc/rdna_wmma.cuh` with compile-time `static_assert` proofs (`wmma_c_row8_partner`, `verify_row8_partner`, and `wmma_c_row8_partner_value`).
+Because residual activation depends on per-tile route occupancy (`<= 8` remaining routes in a 16-row tile), batch composition can change whether a token receives one or two activation terms; that occupancy-dependent precision property is `needs-decision` before any serving entry.
+For Split-K launches, one compile-time-proved predicate (`split_uses_paired_partials` in `src/tessera/serving/csrc/rdna_regdirect.cuh`, shared by host scratch allocation, kernel/reducer dispatch, `kernel_residual` writes, and `reduce_splits_paired` reads) governs paired `float2` scratch (`rows * 2` FP32 elements per slice, projection and route, checked for `alignof(float2)` alignment).
+Dense `MT=1` launches allocate paired partials iff `1 <= routes <= 8` (`available == routes` by construction); routed `MT=1` launches (`routed_bm == 16`) allocate paired partials across the launch whenever `x_lo` is supplied so Wave 4C routed Split-K can never overrun a single-width buffer when an expert tail tile has `<= 8` routes while total `routes > 8`, and `reduce_splits_paired` reconstructs each route's 16-row tile remaining count via `tile_available_for_pos` to match the kernel's per-tile residual decision.
 The serving plugin has no entry for this kernel. Flux submits the CPU tests to BuildBuddy.
-`tests/csrc/check_rdna_regdirect.py` checks compiler resources on both targets. Its device mode also checks the output on the selected GPU.
+`tests/csrc/check_rdna_regdirect.py` checks compiler resources on both targets (including all 50 default tile variants, 15 `kernel_residual` variants, and both single-width and paired Split-K reducers). Its device mode also checks the output on the selected GPU.
+`tests/csrc/check_rdna_regdirect_two_term.py` checks the optional two-term residual path and matched routed benchmark on an admitted ROCm device, enforcing strict bit-exact parity on `gfx1201`, applying the shared probe-derived one's-complement WMMA bound from `tests/csrc/test_rdna_regdirect.hip` on `gfx1151`, and reporting exact and banded comparisons separately.
 
 ## Register-direct fragment wire (stage 1; not a serving path)
 
