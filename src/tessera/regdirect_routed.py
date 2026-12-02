@@ -17,6 +17,7 @@ import os
 
 import torch
 
+from .errors import GrammarError
 from .fragment_wire import FRAGMENT_RATES, history_lanes
 
 TILE = 128            # rows per task
@@ -31,7 +32,6 @@ TABLES = {0: 2, 2: 1}                 # tables (and scale rows) per expert
 
 def pack_rate(ra: int, rb: int, ksa: int) -> int:
     """One expert's rate profile as the kernel reads it: slots [0, ksa) at ``ra``, then ``rb``."""
-    from .errors import GrammarError
     if isinstance(ra, bool) or isinstance(rb, bool) or isinstance(ksa, bool):
         raise GrammarError(f"rate profile requires integer (ra, rb, ksa), got ({ra!r}, {rb!r}, {ksa!r})")
     if ra not in SUPPORTED_RATES or rb not in SUPPORTED_RATES:
@@ -41,15 +41,51 @@ def pack_rate(ra: int, rb: int, ksa: int) -> int:
     return int(ra) | (int(rb) << 4) | (int(ksa) << 8)
 
 
-def _validate_packed_rate(packed: int, ks: int, *, expert: int | None = None) -> tuple[int, int, int]:
-    from .errors import GrammarError
+def _validate_packed_rate(
+    packed: int,
+    ks: int,
+    *,
+    expert: int | None = None,
+    supported_rates: tuple[int, ...] = SUPPORTED_RATES,
+    error_cls: type[Exception] = GrammarError,
+) -> tuple[int, int, int]:
     ra, rb, ksa = packed & 15, (packed >> 4) & 15, packed >> 8
     prefix = f"expert {expert}: " if expert is not None else ""
-    if ra not in SUPPORTED_RATES or rb not in SUPPORTED_RATES:
-        raise GrammarError(f"{prefix}register-direct serves rates {SUPPORTED_RATES}, got ({ra}, {rb})")
+    if ra not in supported_rates or rb not in supported_rates:
+        raise error_cls(f"{prefix}register-direct serves rates {supported_rates}, got ({ra}, {rb})")
     if not 0 <= ksa <= ks:
-        raise GrammarError(f"{prefix}ksa {ksa} outside [0, {ks}]")
+        raise error_cls(f"{prefix}ksa {ksa} outside [0, {ks}]")
     return ra, rb, ksa
+
+
+def validate_rate_offsets(
+    rate: torch.Tensor,
+    expert_word0: torch.Tensor,
+    expert_hist0: torch.Tensor,
+    *,
+    rows: int,
+    ks: int,
+    supported_rates: tuple[int, ...] = SUPPORTED_RATES,
+    error_cls: type[Exception] = GrammarError,
+) -> tuple[int, int]:
+    """Validate packed expert rates and exact prefix-sum wire/history offsets.
+
+    Callers must have already checked 1D ``[E]`` shapes and dtypes of ``rate``,
+    ``expert_word0``, and ``expert_hist0``. Returns ``(need_wire, need_hist)``.
+    """
+    n_tiles = (rows + TILE - 1) // TILE
+    need_wire = need_hist = 0
+    for e, (packed, w0, h0) in enumerate(zip(rate.tolist(), expert_word0.tolist(), expert_hist0.tolist())):
+        ra, rb, ksa = _validate_packed_rate(
+            packed, ks, expert=e, supported_rates=supported_rates, error_cls=error_cls
+        )
+        if w0 != need_wire:
+            raise error_cls(f"expert {e}: expert_word0 is {w0}, rate profile requires prefix offset {need_wire}")
+        if h0 != need_hist:
+            raise error_cls(f"expert {e}: expert_hist0 is {h0}, rate profile requires prefix offset {need_hist}")
+        need_wire += n_tiles * (ksa * ra + (ks - ksa) * rb) * 8 * 32
+        need_hist += ksa * ra * history_lanes(ra) + (ks - ksa) * rb * history_lanes(rb)
+    return need_wire, need_hist
 
 
 @dataclasses.dataclass(frozen=True)
