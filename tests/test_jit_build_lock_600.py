@@ -391,18 +391,21 @@ def test_a_stale_baton_without_any_builder_is_cleared(tmp_path, monkeypatch):
     assert not (directory / jbl.TORCH_BATON_NAME).exists()
 
 
-def test_sigint_during_guard_cleanup_allows_another_owner(tmp_path, monkeypatch):
+def test_interrupted_guard_cleanup_allows_another_owner(tmp_path, monkeypatch):
     directory = tmp_path / ("build" + jbl.GUARDED_BUILD_SUFFIX)
-    close = os.close
+    lock = jbl._FD_LOCK
 
-    def interrupt(fd):
-        monkeypatch.setattr(os, "close", close)
-        signal.raise_signal(signal.SIGINT)
-        close(fd)
+    class InterruptedAcquire:
+        def __enter__(self):
+            monkeypatch.setattr(jbl, "_FD_LOCK", lock)
+            raise KeyboardInterrupt
+
+        def __exit__(self, *_):
+            raise AssertionError("the interrupted acquire did not enter the lock")
 
     with pytest.raises(KeyboardInterrupt):
         with jbl.jit_build_lock(directory):
-            monkeypatch.setattr(os, "close", interrupt)
+            monkeypatch.setattr(jbl, "_FD_LOCK", InterruptedAcquire())
     with (directory / jbl.GUARD_NAME).open("a") as contender:
         fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
@@ -414,14 +417,14 @@ def test_read_only_baton_uses_a_safe_workspace(tmp_path, monkeypatch, location):
         pass
     baton = (directory if location == "shared guard" else Path(workspace)) / jbl.TORCH_BATON_NAME
     baton.touch(mode=0o444)
-    real_open = os.open
+    open_file = jbl.FileIO
 
-    def open_with_permissions(path, flags, mode=0o777):
-        if path == baton and flags & os.O_ACCMODE == os.O_RDWR:
+    def open_with_permissions(path, mode):
+        if path == baton and mode == "r+":
             raise PermissionError(errno.EACCES, "read-only baton", path)
-        return real_open(path, flags, mode)
+        return open_file(path, mode)
 
-    monkeypatch.setattr(os, "open", open_with_permissions)
+    monkeypatch.setattr(jbl, "FileIO", open_with_permissions)
     with jbl.jit_build_directory(directory) as selected:
         assert not (Path(selected) / jbl.TORCH_BATON_NAME).exists()
         if location == "workspace":

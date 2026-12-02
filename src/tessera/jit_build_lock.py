@@ -14,9 +14,9 @@ from __future__ import annotations
 from contextlib import contextmanager
 import errno
 import fcntl
+from io import FileIO
 import os
 from pathlib import Path
-import signal
 from tempfile import mkdtemp
 from threading import Lock
 
@@ -40,15 +40,15 @@ _BUILDING = "tessera.building"
 _LOCK_CONFLICTS = (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES)
 
 # Keep the descriptor registry and workspace choices across module reloads.
-if "_TRANSIENT_FDS" not in globals():
-    _TRANSIENT_FDS: set[int] = set()
+if "_TRANSIENT_FILES" not in globals():
+    _TRANSIENT_FILES: set[FileIO] = set()
     _FD_LOCK = Lock()
     _WORKSPACES: dict[tuple[Path, int], Path] = {}
 
     def _close_inherited_guards():
-        for fd in _TRANSIENT_FDS:
-            os.close(fd)
-        _TRANSIENT_FDS.clear()
+        for handle in _TRANSIENT_FILES:
+            handle.close()
+        _TRANSIENT_FILES.clear()
         _FD_LOCK.release()
 
     os.register_at_fork(before=_FD_LOCK.acquire, after_in_parent=_FD_LOCK.release,
@@ -56,29 +56,28 @@ if "_TRANSIENT_FDS" not in globals():
 
 
 @contextmanager
-def _change_transient_fds():
-    mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
-    try:
-        with _FD_LOCK:
-            yield
-    finally:
-        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
-
-
-@contextmanager
-def _transient_fd(path: Path, flags: int):
-    pid, fd = os.getpid(), None
+def _transient_file(path: Path, mode: str):
+    pid, handle = os.getpid(), None
     try:
         # Pair each descriptor change with its registry update before fork.
-        with _change_transient_fds():
-            fd = os.open(path, flags | os.O_CLOEXEC | os.O_NONBLOCK, 0o644)
-            _TRANSIENT_FDS.add(fd)
-        yield fd
+        with _FD_LOCK:
+            handle = FileIO(path, mode)
+            _TRANSIENT_FILES.add(handle)
+        yield handle
     finally:
-        if fd is not None and os.getpid() == pid:
-            with _change_transient_fds():
-                os.close(fd)
-                _TRANSIENT_FDS.discard(fd)
+        if handle is not None and os.getpid() == pid:
+            interrupt = None
+            while True:
+                try:
+                    with _FD_LOCK:
+                        handle.close()
+                        _TRANSIENT_FILES.discard(handle)
+                    break
+                except KeyboardInterrupt as error:
+                    # FileIO.close is idempotent, even if the fd was reused.
+                    interrupt = error
+            if interrupt is not None:
+                raise interrupt
 
 
 def clear_stale_baton(build_directory) -> bool:
@@ -93,7 +92,7 @@ def clear_stale_baton(build_directory) -> bool:
         raise ValueError(f"refusing to clear a legacy JIT build directory: {directory}")
     try:
         path = directory / TORCH_BATON_NAME
-        with _transient_fd(path, os.O_RDWR) as fd:
+        with _transient_file(path, "r+") as fd:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except OSError as error:
@@ -118,7 +117,7 @@ def jit_build_lock(build_directory):
     if not directory.name.endswith(GUARDED_BUILD_SUFFIX):
         raise ValueError(f"refusing to guard a legacy JIT build directory: {directory}")
     directory.mkdir(parents=True, exist_ok=True)
-    with _transient_fd(directory / GUARD_NAME, os.O_RDWR | os.O_CREAT) as fd:
+    with _transient_file(directory / GUARD_NAME, "a+") as fd:
         fcntl.flock(fd, fcntl.LOCK_EX)
         removed = clear_stale_baton(directory)
         if removed:
