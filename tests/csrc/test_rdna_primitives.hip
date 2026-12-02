@@ -33,29 +33,17 @@ static float e4_value(int b) {
     return std::copysign(value, b & 128 ? -1.f : 1.f);
 }
 
-constexpr int two_term_rows = 7, frozen_width = 64;
+constexpr int frozen_width = 64;
 
-static float frozen_term_input(int row, int col) {
-    if (row == 0) return col % 2 ? -0.f : 0.f;
-    constexpr float small[] = {0x1p-133f, -0x1p-133f};
-    constexpr float large[] = {32768.f, -32768.f, 1.f, -1.f};
-    constexpr float edge[] = {448.f, -448.f, 1.0625f, -1.0625f, 1.1875f, -1.1875f,
-                              0x1p-10f, -0x1p-10f, 0x1p-9f, -0x1p-9f, 416.f, -416.f};
-    constexpr float floor[] = {0x1p-10f, -0x1p-10f, 0x1.8p-12f, -0x1.8p-12f};
-    if (row == 1) return col < 2 ? small[col] : 0.f;
-    if (row == 2) return col < 4 ? large[col] : 0.f;
-    if (row == 6) return col < 4 ? floor[col] : 0.f;
-    if (col >= 12) return 0.f;
-    int delta = row == 4 ? -1 : row == 5 ? 1 : 0;
-    uint32_t bits = __builtin_bit_cast(uint32_t, edge[col]);
-    return __builtin_bit_cast(float, bits + (col >= 2 && col < 8 ? delta * 65536 : 0));
-}
-
-static void dump_two_term_rows() {
-    for (int row = 0; row < two_term_rows; ++row) {
-        float x[frozen_width], peak = 0.f;
-        for (int col = 0; col < frozen_width; ++col) {
-            x[col] = frozen_term_input(row, col);
+static int dump_two_term_rows() {
+    uint32_t bits;
+    while (std::scanf("%x", &bits) == 1) {
+        float x[frozen_width];
+        x[0] = __builtin_bit_cast(float, bits << 16);
+        float peak = std::fabs(x[0]);
+        for (int col = 1; col < frozen_width; ++col) {
+            if (std::scanf("%x", &bits) != 1) return 2;
+            x[col] = __builtin_bit_cast(float, bits << 16);
             peak = std::max(peak, std::fabs(x[col]));
         }
         for (int term = 0; term < 2; ++term) {
@@ -71,6 +59,7 @@ static void dump_two_term_rows() {
             std::puts("");
         }
     }
+    return 0;
 }
 
 static constexpr std::array<float, 8> e2 = {0, .5f, 1, 1.5f, 2, 3, 4, 6};
@@ -349,15 +338,25 @@ static void check_fp4_rows(float global, int offset) {
     }
 }
 
+static float device_two_term_sample(int row, int col) {
+    if (row == 0) return col % 2 ? -0.f : 0.f;
+    if (row == 1) return col == 0 ? 0x1p-133f : col == 1 ? -0x1p-133f : 0.f;
+    if (row == 2) return col == 0 ? 32768.f : col == 1 ? -32768.f : (col & 1 ? -1.f : 1.f);
+    if (row == 3) return col == 0 ? 0x1p-10f : col == 1 ? -0x1p-10f : col == 2 ? 0x1.8p-12f : 0.f;
+    float mag = float((col % 13) + 1) * 0.125f;
+    return (col & 1) ? -mag : mag;
+}
+
 template<class T, int pack>
 static void check_two_term_fp8_rows(int k, int offset, bool pad, unsigned sign) {
+    constexpr int two_term_rows = 5;
     const int output_rows = two_term_rows + int(pad);
     Buffer<T> x(offset + two_term_rows * k);
     Buffer<uint8_t> codes(2 * output_rows * k);
     Buffer<float> scales(2 * two_term_rows);
     for (int row = 0; row < two_term_rows; ++row)
         for (int col = 0; col < k; ++col)
-            x.host[offset + row * k + col] = T(frozen_term_input(row, col));
+            x.host[offset + row * k + col] = T(device_two_term_sample(row, col));
     x.put();
     hip_ok(hipMemset(codes.device, 0xff, codes.host.size()));
     if (k <= two_term_cached_columns) {
@@ -447,8 +446,7 @@ static void run_gpu(const std::vector<float>& xs) {
 
 int main(int argc, char** argv) {
     if (argc == 2 && std::strcmp(argv[1], "--dump-two-term") == 0) {
-        dump_two_term_rows();
-        return 0;
+        return dump_two_term_rows();
     }
     std::vector<float> xs = {INFINITY, -INFINITY, NAN, -NAN, 449.f, -449.f};
     add_edges(xs, e4);

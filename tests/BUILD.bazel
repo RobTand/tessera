@@ -17563,6 +17563,8 @@ ts_py_library(
         "//src/tessera:alphabet",
         "//src/tessera:fp8",
         "//src/tessera:rdna_quant",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/activation_attestation",
         "//src/tessera:two_term_fp8",
     ],
 )

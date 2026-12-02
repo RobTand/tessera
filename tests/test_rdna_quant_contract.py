@@ -62,37 +62,46 @@ def test_host_primitives_match_codebooks_and_published_groups(host_primitives):
         assert result == [vector["stored_scale"], *vector["codes"]], vector["id"]
 
 
+def _published_row_terms():
+    from tessera.serving.activation_attestation import FP8_T2
+
+    contract = json.loads((ROOT / "src/tessera/serving/runtime_contract.json").read_text())
+    records = contract["activation_quantizers"]["platforms"]["sm_121"]
+    [vectors] = [r["contracts"][FP8_T2]["vectors"] for r in records if FP8_T2 in r["contracts"]]
+    return {v["id"]: v for v in vectors if v["shape"][0] == 1}
+
+
 def frozen_two_term_rows(torch):
-    x = torch.zeros(7, 64, dtype=torch.bfloat16)
-    x[0, 1::2] = -0.
-    x[1, :2] = torch.tensor([2.**-133, -2.**-133], dtype=x.dtype)
-    x[2, :4] = torch.tensor([32768., -32768., 1., -1.], dtype=x.dtype)
-    x[3:6, :12] = torch.tensor([
-        448., -448., 1.0625, -1.0625, 1.1875, -1.1875, 2.**-10, -2.**-10, 2.**-9, -2.**-9, 416., -416.,
-    ], dtype=x.dtype)
-    x.view(torch.int16)[4, 2:8] -= 1
-    x.view(torch.int16)[5, 2:8] += 1
-    x[6, :4] = torch.tensor([2.**-10, -2.**-10, 3 * 2.**-13, -3 * 2.**-13], dtype=x.dtype)
-    return x
+    from tessera.serving.activation_attestation import FP8_T2, row_term_probes
+
+    probes = row_term_probes(FP8_T2)
+    labels = tuple(probes)
+    words = [list(probes[label]) for label in labels]
+    return labels, torch.tensor(words, dtype=torch.int32).to(torch.uint16).view(torch.bfloat16)
 
 
 def test_host_two_term_primitives_match_frozen_rows(host_primitives):
     torch = pytest.importorskip("torch")
     from tessera.two_term_fp8 import quantize_e4m3_two_term
 
-    run = subprocess.run([str(host_primitives), "--dump-two-term"], capture_output=True, text=True)
+    labels, frozen = frozen_two_term_rows(torch)
+    inputs = "\n".join(
+        " ".join(f"{word:04x}" for word in row)
+        for row in frozen.view(torch.uint16).tolist()
+    )
+    run = subprocess.run([str(host_primitives), "--dump-two-term"], input=inputs, capture_output=True, text=True)
     assert run.returncode == 0, run.stderr
-    hi, sh, lo, sl = quantize_e4m3_two_term(frozen_two_term_rows(torch))
+    hi, sh, lo, sl = quantize_e4m3_two_term(frozen)
+    published = _published_row_terms()
     rows = [list(map(int, line.split())) for line in run.stdout.splitlines()]
-    assert len(rows) == 14
-    assert rows[:4] == [
-        [0, *([0x00, 0x80] * 32)], [0] * 65,
-        [0x92, 0x7e, 0xfe, *([0] * 62)], [0, 0x00, 0x80, *([0] * 62)],
-    ]
-    for index, name in enumerate(("Z", "S", "L", "A", "A-", "A+", "F")):
+    assert len(rows) == 2 * len(labels)
+    for index, name in enumerate(labels):
         for term, (codes, scales) in enumerate(((hi, sh), (lo, sl))):
+            expected_row = [scales.view(torch.int32)[index].item() & 0xFFFFFFFF, *codes[index].view(torch.uint8).tolist()]
+            assert rows[2 * index + term] == expected_row, (name, term)
+            pub_term = published[name]["terms"][term]
             assert rows[2 * index + term] == [
-                scales.view(torch.int32)[index].item(), *codes[index].view(torch.uint8).tolist(),
+                int(pub_term["row_scale_f32_bits"][0], 16), *bytes.fromhex(pub_term["codes_hex"]),
             ], (name, term)
 
 
@@ -152,7 +161,8 @@ def test_two_term_device_parity(rdna_device, dtype):
     torch = rdna_device
     from tessera.rdna_quant import e4m3_per_row_unfloored_t2
 
-    frozen = frozen_two_term_rows(torch).to(device="cuda", dtype=getattr(torch, dtype))
+    _, frozen_bf16 = frozen_two_term_rows(torch)
+    frozen = frozen_bf16.to(device="cuda", dtype=getattr(torch, dtype))
     for source in (frozen, frozen.flip(0), frozen[:3], frozen[3:]):
         for pad in (False, True):
             check_two_term_bytes(torch, e4m3_per_row_unfloored_t2(source, pad_zero_row=pad), source, pad)
