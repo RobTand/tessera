@@ -32,7 +32,6 @@ def test_public_lookup_refuses_an_unowned_grid():
     assert scheme.route_for_grid("UNOWNED_GRID") is None
 
 
-def test_api_extraction_keeps_the_exact_receipt_backed_v70_contract():
+def test_packaged_contract_matches_the_v71_digest():
     source = Path(scheme.__file__).with_name("runtime_contract.json").read_bytes()
-    # The v70 cell laws and committed receipt replays check the new claims.
-    assert hashlib.sha256(source).hexdigest() == "703871fa2c2e6f8c14f0b5fbaa1634ed589a70b737f16220391f3702e3c7fdd8"
+    assert hashlib.sha256(source).hexdigest() == "498ceed9c5d5307ca472f5f85ead2f8c7e5c7aaf8293ea0b072c0b713cf2d4d4"

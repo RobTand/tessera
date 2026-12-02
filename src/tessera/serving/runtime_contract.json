@@ -1,6 +1,6 @@
 {
  "schema": "tessera.runtime-contract.v1",
- "contract_version": 70,
+ "contract_version": 71,
  "quant_method": {
   "canonical": "tessera",
   "accepted": [
@@ -365,6 +365,47 @@
     }
    ],
    "native_terminal_q256": 1024,
+   "allowable_rungs": {
+    "rule": "window_rate_set",
+    "code_arity": 2,
+    "range_q256": [
+     128,
+     1024
+    ],
+    "step_q256": 1,
+    "run_tables": [
+     [1],
+     [1, 2],
+     [2],
+     [2, 3],
+     [3],
+     [3, 4],
+     [4],
+     [4, 5],
+     [5],
+     [5, 6],
+     [6],
+     [6, 7],
+     [7],
+     [7, 8],
+     [8]
+    ],
+    "excluded_run_tables": [],
+    "excluded_q256": [],
+    "wire": {
+     "body": "window",
+     "span": 1,
+     "plane": "lut16",
+     "window_bits": 14,
+     "seed": 0,
+     "sigma": null,
+     "channel_sigma": null
+    },
+    "evidence": [
+     "docs/measurements/2026-12-02-e2m1-window-run-tables.md",
+     "tests/test_routed_fused_e2m1.py"
+    ]
+   },
    "residency_modes": [
     "resident",
     "streamed"
@@ -1861,6 +1902,7 @@
     "rungs_q256": [
      896
     ],
+    "run_tables": [[7]],
     "activation_contract": "e2m1_group16_ue4m3_static",
     "executes": [
      {
@@ -1916,6 +1958,7 @@
     "rungs_q256": [
      896
     ],
+    "run_tables": [[7]],
     "activation_contract": "e2m1_group16_ue4m3_static",
     "executes": [
      {
@@ -1961,6 +2004,7 @@
     "rungs_q256": [
      896
     ],
+    "run_tables": [[7]],
     "activation_contract": "e2m1_group16_ue4m3_static",
     "executes": [
      {
@@ -2016,6 +2060,7 @@
     "rungs_q256": [
      896
     ],
+    "run_tables": [[7]],
     "activation_contract": "e2m1_group16_ue4m3_static",
     "executes": [
      {
@@ -3479,6 +3524,11 @@
   }
  },
  "changelog": [
+  {
+   "contract_version": 71,
+   "date": "2026-12-02",
+   "change": "Issue #1805. Require allowable_rungs for WINDOW readers. TESSERA_E2M1_K2 publishes rates 1 through 8 and each adjacent pair on its span-1 LUT16 L14 wire. Its four route_only cells cover R896 on run table [7]."
+  },
   {
    "contract_version": 70,
    "date": "2026-11-16",
