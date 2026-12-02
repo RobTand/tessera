@@ -24,12 +24,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from fractions import Fraction
-from typing import TYPE_CHECKING
 
 from .errors import GrammarError
-
-if TYPE_CHECKING:  # ``alphabet`` imports this module, so the grid type is a
-    from .alphabet import PayloadGrid  # noqa: F401  # name here, not an import.
 
 __all__ = [
     "NATIVE_CODE_BITS",
