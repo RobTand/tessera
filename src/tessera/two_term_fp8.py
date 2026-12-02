@@ -24,3 +24,14 @@ def quantize_e4m3_two_term(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor,
     hi, scale_hi = _quantize(x)
     lo, scale_lo = _quantize(x - hi.float() * scale_hi[:, None])
     return hi, scale_hi, lo, scale_lo
+
+
+def dequantize_e4m3_two_term(hi: torch.Tensor, scale_hi: torch.Tensor,
+                             lo: torch.Tensor, scale_lo: torch.Tensor) -> torch.Tensor:
+    """Decode both [M, K] code planes with their [M] scales and add them in FP32."""
+    if (hi.ndim != 2 or lo.shape != hi.shape or hi.dtype != torch.float8_e4m3fn
+            or lo.dtype != hi.dtype or scale_hi.shape != hi.shape[:1]
+            or scale_lo.shape != scale_hi.shape or scale_hi.dtype != torch.float32
+            or scale_lo.dtype != torch.float32):
+        raise ValueError("expected two E4M3FN [M, K] planes and two FP32 [M] scales")
+    return hi.float() * scale_hi[:, None] + lo.float() * scale_lo[:, None]
