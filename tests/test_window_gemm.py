@@ -128,6 +128,28 @@ def test_fallback_launch(m, blocks, expected, grid):
     assert meta["grid"] == grid
 
 
+@pytest.mark.parametrize("field,value", [
+    ("block_m", float(wg.MIN_BLOCK * 2)),
+    ("block_n", wg.TILE_ROWS * 2),
+])
+def test_window_gemm_and_grouped_share_block_size_contract(field, value):
+    from tessera import window_gemm_grouped as wgg
+
+    unit, _, _ = _make(64, 32, (4,) * 32, device="cpu")
+    grouped_args = dict(vars(wgg.prepare_grouped_window_gemm([unit])))
+    errors = []
+    for call in (
+        lambda: wg.prepare_window_gemm(unit, **{field: value}),
+        lambda: wgg.prepare_grouped_window_gemm([unit], **{field: value}),
+        lambda: wgg.prepare_grouped_window_gemm_from_soa(**(grouped_args | {field: value})),
+        lambda: wgg.PreparedGroupedWindowGemm(**(grouped_args | {field: value})),
+    ):
+        with pytest.raises(GrammarError) as exc_info:
+            call()
+        errors.append(str(exc_info.value))
+    assert len(set(errors)) == 1, f"divergent GrammarError messages: {errors}"
+
+
 def _expected_e4m3_to_fp16_bits(byte: int) -> int:
     """Independent OCP FP8 E4M3FN -> IEEE-754 binary16 bit conversion."""
     sign = (byte >> 7) & 1

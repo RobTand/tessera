@@ -20,6 +20,7 @@ bf16 first only under ``round_routes=True``.  Nothing is fitted.
 """
 
 import inspect
+import re
 import sys
 from pathlib import Path
 from unittest.mock import patch
@@ -31,6 +32,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from tessera import window_gemm_grouped as wgg   # noqa: E402
 from tessera.errors import GrammarError          # noqa: E402
+from tessera.window_geometry import MIN_BLOCK    # noqa: E402
 
 import fused_bound as fb                         # noqa: E402
 
@@ -111,14 +113,14 @@ def cpu_stack():
 @pytest.mark.parametrize("prepare", [
     wgg.prepare_grouped_window_gemm_from_soa, wgg.PreparedGroupedWindowGemm])
 @pytest.mark.parametrize("field,value", [
-    ("block_n", wgg.TILE_ROWS * 2), ("block_n", wgg.MIN_BLOCK * 3), ("block_n", wgg.MIN_BLOCK // 2),
-    ("block_m", wgg.MIN_BLOCK * 3), ("block_m", wgg.MIN_BLOCK // 2),
-    ("block_k", wgg.MIN_BLOCK * 3), ("block_k", wgg.MIN_BLOCK // 2),
-    ("block_k", float(wgg.MIN_BLOCK * 2))])
+    ("block_n", wgg.TILE_ROWS * 2), ("block_n", MIN_BLOCK * 3), ("block_n", MIN_BLOCK // 2),
+    ("block_m", MIN_BLOCK * 3), ("block_m", MIN_BLOCK // 2),
+    ("block_k", MIN_BLOCK * 3), ("block_k", MIN_BLOCK // 2),
+    ("block_k", float(MIN_BLOCK * 2))])
 def test_grouped_block_sizes(cpu_stack, prepare, field, value):
     args = dict(vars(cpu_stack), block_n=wgg.TILE_ROWS)
     assert prepare(**args).block_n == wgg.TILE_ROWS
-    with pytest.raises(GrammarError, match=field):
+    with pytest.raises(GrammarError, match=re.escape(f"{field}={value!r}")):
         prepare(**(args | {field: value}))
 
 

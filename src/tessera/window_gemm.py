@@ -57,7 +57,7 @@ import triton.language as tl
 
 from .errors import GrammarError
 from .kernel_window_gemv import WindowGemvUnit
-from .window_geometry import TILE_ROWS
+from .window_geometry import MIN_BLOCK, TILE_ROWS, require_block_sizes
 
 __all__ = [
     "window_gemm",
@@ -68,9 +68,6 @@ __all__ = [
     "uses_fp16_e4m3_operands",
     "e4m3_to_fp16_table",
 ]
-
-#: ``tl.dot`` needs a 16-row minimum operand; any M is served by masking.
-MIN_BLOCK = 16
 
 from .serving.backend import E4M3_MMA_MIN_CAPABILITY as FP8_NATIVE_MIN_CAPABILITY
 
@@ -400,14 +397,7 @@ def prepare_window_gemm(
     """
     if unit.family not in ("value", "e4m3"):
         raise GrammarError(f"window_gemm serves the value and e4m3 families, got {unit.family!r}")
-    for name, v in (("block_m", block_m), ("block_n", block_n), ("block_k", block_k)):
-        if v < MIN_BLOCK or v & (v - 1):
-            raise GrammarError(f"{name}={v} must be a power of two >= {MIN_BLOCK}")
-    if TILE_ROWS % block_n:
-        raise GrammarError(
-            f"block_n={block_n} does not divide the {TILE_ROWS}-row wire tile; "
-            "one N block must stay inside one tile (its lookback would be wrong)"
-        )
+    require_block_sizes(block_m, block_n, block_k)
     device = unit.rep.words.device
     scale = unit.scale
     if scale.numel() != unit.rows:
