@@ -14,6 +14,11 @@ WHAT IT SERVES.  ``WindowGemvUnit`` in either window family:
   ``fp8_per_token_dynamic`` contract), and the epilogue is
   ``y = a_scale[m] * w_scale[n] * acc``.  A bare bf16 activation multiplied
   without that quantizer would be a different contract and is not offered.
+  On NVIDIA CUDA devices below ``sm_89`` (such as Ampere ``sm_80``/``sm_86``),
+  where Triton does not support ``fp8e4nv``, both E4M3FN operands widen
+  losslessly to ``float16`` via a shared 256-entry lookup table before
+  ``tl.dot(..., out_dtype=tl.float32)``; ``sm_89+`` keeps native
+  ``tl.float8e4nv``.
 
 PREPARED ONCE, CALLED HOT.  ``prepare_window_gemm`` performs every
 tensor-content validation (family fields, table exactness, ``initial_state``
@@ -54,10 +59,76 @@ from .errors import GrammarError
 from .kernel_window_gemv import WindowGemvUnit
 from .window_geometry import TILE_ROWS
 
-__all__ = ["window_gemm", "prepare_window_gemm", "PreparedWindowGemm", "MIN_BLOCK"]
+__all__ = [
+    "window_gemm",
+    "prepare_window_gemm",
+    "PreparedWindowGemm",
+    "MIN_BLOCK",
+    "FP8_NATIVE_MIN_CAPABILITY",
+    "uses_fp16_e4m3_operands",
+    "e4m3_to_fp16_table",
+]
 
 #: ``tl.dot`` needs a 16-row minimum operand; any M is served by masking.
 MIN_BLOCK = 16
+
+from .serving.backend import E4M3_MMA_MIN_CAPABILITY as FP8_NATIVE_MIN_CAPABILITY
+
+_E4M3_FP16_LUT_CACHE: dict[torch.device, torch.Tensor] = {}
+
+
+def uses_fp16_e4m3_operands(device: "torch.device | str | None") -> bool:
+    """Whether E4M3 Triton window kernels widen E4M3FN operands to FP16 on ``device``.
+
+    Returns ``True`` only on NVIDIA CUDA devices with compute capability below
+    ``(8, 9)`` (such as Ampere ``sm_80`` / ``sm_86``), where Triton rejects
+    ``tl.float8e4nv``.  Returns ``False`` on ``sm_89+`` (Ada, Hopper, Blackwell),
+    on ROCm/HIP (never queries ``get_device_capability`` on HIP, whose tuple
+    collides with NVIDIA), and on non-CUDA devices (``cpu``, ``meta``).
+    """
+    if device is None:
+        return False
+    dev = device if isinstance(device, torch.device) else torch.device(device)
+    if dev.type != "cuda":
+        return False
+    from .serving.backend import backend
+
+    if backend(torch) != "cuda":
+        return False
+    major, minor = torch.cuda.get_device_capability(dev)
+    return (int(major), int(minor)) < FP8_NATIVE_MIN_CAPABILITY
+
+
+def e4m3_to_fp16_table(device: "torch.device | str | None" = None) -> torch.Tensor:
+    """Return a fresh 256-entry float16 table decoding every float8_e4m3fn byte.
+
+    Every finite E4M3FN value (signed zeros, all 14 subnormals down to
+    ``2^-9``, and normals up to ``+-448``) is exact in float16.  Both E4M3FN
+    NaN encodings (``0x7F`` and ``0xFF``) decode to float16 NaN.
+    """
+    table = (
+        torch.arange(256, dtype=torch.uint8)
+        .view(torch.float8_e4m3fn)
+        .to(torch.float16)
+        .contiguous()
+    )
+    if device is not None:
+        table = table.to(device=device)
+    return table
+
+
+def _e4m3_fp16_lut(device: torch.device) -> torch.Tensor:
+    """Process-cached immutable 256-entry E4M3FN->FP16 LUT on ``device``."""
+    if device.type == "cuda":
+        index = torch.cuda.current_device() if device.index is None else device.index
+        key = torch.device("cuda", index)
+    else:
+        key = device
+    lut = _E4M3_FP16_LUT_CACHE.get(key)
+    if lut is None:
+        lut = e4m3_to_fp16_table(key)
+        _E4M3_FP16_LUT_CACHE[key] = lut
+    return lut
 
 
 @triton.jit
@@ -65,9 +136,10 @@ def _window_gemm_kernel(
     words_ptr, table_ptr, codes_ptr, native_ptr, x_ptr, out_ptr,
     scale_ptr, a_scale_ptr, runs_ptr, init_ptr,
     n_runs, tile_words, total_words, M, rows, cols,
+    e4m3_lut_ptr,
     L: tl.constexpr, TILE: tl.constexpr,
     BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
-    HAS_INIT: tl.constexpr, FP8: tl.constexpr,
+    HAS_INIT: tl.constexpr, FP8: tl.constexpr, FP8_AS_F16: tl.constexpr,
 ):
     pid_n = tl.program_id(0)
     pid_m = tl.program_id(1)
@@ -138,14 +210,27 @@ def _window_gemm_kernel(
             if FP8:
                 code = tl.load(codes_ptr + state, mask=live_k2, other=0)
                 byte = tl.load(native_ptr + code.to(tl.int32), mask=live_k2, other=0)
-                val = byte.to(tl.float8e4nv, bitcast=True)
+                if FP8_AS_F16:
+                    val = tl.load(e4m3_lut_ptr + byte.to(tl.int32), mask=live_k2, other=0.0)
+                else:
+                    val = byte.to(tl.float8e4nv, bitcast=True)
             else:
                 val = tl.load(table_ptr + state, mask=live_k2, other=0.0)
 
-            xk = tl.load(
-                x_ptr + offs_m[:, None] * cols + kglob[None, :],
-                mask=live_m[:, None] & live_k[None, :], other=0.0
-            )
+            if FP8_AS_F16:
+                xk_byte = tl.load(
+                    x_ptr + offs_m[:, None] * cols + kglob[None, :],
+                    mask=live_m[:, None] & live_k[None, :], other=0,
+                )
+                xk = tl.load(
+                    e4m3_lut_ptr + xk_byte.to(tl.int32),
+                    mask=live_m[:, None] & live_k[None, :], other=0.0,
+                )
+            else:
+                xk = tl.load(
+                    x_ptr + offs_m[:, None] * cols + kglob[None, :],
+                    mask=live_m[:, None] & live_k[None, :], other=0.0,
+                )
             acc += tl.dot(xk, val, out_dtype=tl.float32)
 
     # The row scale multiplies the fp32 accumulator once per output, after
@@ -237,7 +322,11 @@ class PreparedWindowGemm:
                         "a_scale must be contiguous after flattening; the kernel reads it "
                         "with one stride"
                     )
-                x_perm = x.index_select(1, self.perm).contiguous()
+                x_perm_u8 = (
+                    x.view(torch.uint8)
+                    .index_select(1, self.perm)
+                    .contiguous()
+                )
             else:
                 if x.dtype != torch.bfloat16:
                     raise GrammarError(f"the E4M3 family takes bf16 or fp8 x, got {x.dtype}")
@@ -248,7 +337,8 @@ class PreparedWindowGemm:
                     )
                 from .serving.native_ops import native_fp8_quant
                 x_perm_raw = x.index_select(1, self.perm).contiguous()
-                x_perm, s = native_fp8_quant(x_perm_raw)
+                x_perm_fp8, s = native_fp8_quant(x_perm_raw)
+                x_perm_u8 = x_perm_fp8.view(torch.uint8)
                 a = s.reshape(-1)
             dtype = torch.float8_e4m3fn
             fp8 = True
@@ -261,15 +351,22 @@ class PreparedWindowGemm:
         bm, bn = self.block_m, self.block_n
         if m <= MIN_BLOCK:
             bm, bn = MIN_BLOCK, min(bn, 32)
+        fp8_as_f16 = fp8 and uses_fp16_e4m3_operands(self.device)
+        if fp8:
+            x_in = x_perm_u8 if fp8_as_f16 else x_perm_u8.view(torch.float8_e4m3fn)
+        else:
+            x_in = x_perm
+        e4m3_lut = _e4m3_fp16_lut(self.device) if fp8_as_f16 else self.scale
         grid = (triton.cdiv(self.rows, bn), triton.cdiv(m, bm))
         _window_gemm_kernel[grid](
-            self.words, self.table, self.codes, self.native, x_perm, y,
+            self.words, self.table, self.codes, self.native, x_in, y,
             self.scale, a, self.runs, self.init_perm,
             int(self.runs.shape[0]), self.tile_words, self.total_words,
             m, self.rows, self.cols,
+            e4m3_lut,
             L=self.window_bits, TILE=TILE_ROWS,
             BM=bm, BN=bn, BK=self.block_k,
-            HAS_INIT=self.has_init, FP8=fp8,
+            HAS_INIT=self.has_init, FP8=fp8, FP8_AS_F16=fp8_as_f16,
             num_warps=8,
         )
         return y
@@ -360,6 +457,8 @@ def prepare_window_gemm(
             require_native_fp8_quant("window_gemm: per-token FP8 quantizer")
         elif quantizer is not None:
             raise GrammarError(f"unknown quantizer {quantizer!r}; use 'native' or None")
+        if uses_fp16_e4m3_operands(device):
+            _e4m3_fp16_lut(device)
 
     resolved = _resolve_initial_state(unit, initial_state)
     limit = 1 << int(unit.window_bits)
