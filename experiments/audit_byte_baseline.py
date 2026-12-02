@@ -709,8 +709,61 @@ def resident_hashes() -> dict:
     return {label + "/" + key: hashlib.sha256(value).hexdigest() for key, value in payloads.items()}
 
 
+def _bf16_fragment_hashes() -> dict:
+    from tessera import rdna_regdirect_bf16 as rd
+    from tessera.bf16_route import window_table_values
+    from tessera.container import plane_ranges
+    from tessera.decode import materialize_bf16
+    from tessera.encode import encode_unit
+    from tessera.export import _plan_for
+    from tessera.kernel_window_gemv import Plan, WindowGemvUnit, repack_window_body
+    from tessera.planes import PlaneKind
+    from tessera.rdna_fragment_wire import decode_rdna_fragment
+    from tessera.trellis import ConvCode
+    from tessera.unit_artifact import build_unit_artifact, parse_unit_artifact
+    from tessera.wire import pack_body
+
+    rows, cols, q256 = 32, 64, 1024
+    recipe = wire_recipe(BF16_GRID, q256)
+    rates, grid = _plan_for(BF16_GRID, q256, cols, recipe.body, recipe.channel_sigma)
+    generator = torch.Generator().manual_seed(1872)
+    units, references, bodies = [], [], []
+    for name in ("gate", "up"):
+        encoded = encode_unit(torch.randn(rows, cols, generator=generator), grid, rates,
+                              body=recipe.body, span=recipe.span, completion=0, scale_plane=recipe.scale_plane,
+                              window_bits=recipe.window_bits, window_sigma=recipe.window_sigma,
+                              window_seed=recipe.window_seed, channel_sigma=recipe.channel_sigma)
+        manifest, region, blob = build_unit_artifact(encoded, name, grid, q256, ConvCode())
+        parsed = parse_unit_artifact(blob)
+        unit = parsed.unit
+        tile, scale = materialize_bf16(unit, parsed.forests, parsed.code)
+        references.append(tile)
+        bodies.append(next(region[start:start + size] for plane, start, size, _ in
+                           plane_ranges(manifest, manifest.terminals[0]) if plane.kind == PlaneKind.BODY))
+        units.append(WindowGemvUnit(repack_window_body(unit.body_bits, unit.rates),
+                     window_table_values(unit.window_codes), scale, unit.window_bits, Plan(), family="value"))
+
+    result = {}
+    # The low R bits of a window state reproduce the current column's BODY code.
+    state_low = torch.arange(1 << recipe.window_bits).to(torch.uint8).view(1, 1, -1)
+    masks = (1 << torch.tensor(rates)) - 1
+    for group, count in (("gate_up", 2), ("down", 1)):
+        label = f"fragment-bf16-{group}/"
+        stack = rd.repack_bf16_stack([units[:count]], table_experts=1, tables_per_expert=1)
+        result[label + "resident_bytes"] = rd.prepared_bytes(stack)
+        result[label + "priced_bytes"] = rd.resident_bytes(rows, rates, projection_group=group,
+                                window_bits=recipe.window_bits, table_experts=1, tables_per_expert=1)
+        codes = decode_rdna_fragment(stack.wire, state_low)[0] & masks
+        payloads = {"decode": rd.dump(stack)[0].view(torch.int16).numpy().tobytes(),
+                    "reference": torch.stack(references[:count]).view(torch.int16).numpy().tobytes(),
+                    "restored_body": b"".join(pack_body(plane, rates) for plane in codes),
+                    "body": b"".join(bodies[:count])}
+        result.update((label + key, hashlib.sha256(data).hexdigest()) for key, data in payloads.items())
+    return result
+
+
 def fragment_hashes() -> dict:
-    """Preserve encoded BODY bytes and served E4M3 bytes in fragment order."""
+    """Preserve serialized BODY bytes and decoded E4M3 and BF16 words."""
     from tessera.decode import replay_window
     from tessera.encode import encode_unit
     from tessera.export import _plan_for
@@ -720,7 +773,7 @@ def fragment_hashes() -> dict:
     from tessera.unit_artifact import build_unit_artifact, parse_unit_artifact
     from tessera.wire import pack_body
 
-    result = {}
+    result = _bf16_fragment_hashes()
     for rate in FRAGMENT_RATES:
         recipe = wire_recipe(E4M3_GRID, rate * 256)
         rates, forests = _plan_for(E4M3_GRID, rate * 256, 256, recipe.body, recipe.channel_sigma)

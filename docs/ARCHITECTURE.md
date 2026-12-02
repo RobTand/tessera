@@ -582,20 +582,23 @@ Held, failed, unsupported and pending results keep their refusal status and carr
 ## Experimental multi-term NVFP4 projection
 
 `tessera.multi_term_nvfp4` packs one to four activation terms into a Blackwell 16-row MMA tile.
-The fused quantizer reads a BF16 row once. Each term encodes the FP32 residual with E2M1 nibbles and one UE4M3 scale per 16 values.
+The fused quantizer reads each active BF16 row once. Each term encodes the FP32 residual with E2M1 nibbles and one UE4M3 scale per 16 values.
 Each term and row has its own FP32 quantization multiplier.
 The activation storage per row is `T * (K/2 + K/16 + 4)` bytes.
-At K = 1024 and 4096, eight lanes share each group of 16 register-resident residuals. Other widths use a shared FP32 residual row.
+At K = 1024, 1792, 2048 and 4096, eight lanes share each group of 16 register-resident residuals, using 32-bit `bfloat162` loads at every row count when 4-byte aligned, with full-width CTAs (`512/896/1024` lanes) for small batches (`rows <= 32`) and higher-occupancy CTAs (`224/256` lanes) for larger batches. Other widths use a shared FP32 residual row.
 
 Two terms fit eight routes per expert. Three and four terms fit four routes.
-Larger buckets use term zero. The kernel accepts dense weights and equal-sized expert buckets with row-major scale bytes.
-The MMA accumulates each term in FP32. The epilogue applies the global scales and sums the terms in FP64 before rounding to BF16.
-The caller applies the activation function and its model-specific clipping limit.
+Larger static buckets in `nvfp4_multi_term_gemm` use term zero. The kernel accepts dense weights and equal-sized expert buckets with row-major scale bytes.
+`nvfp4_multi_term_routed_moe` adds a zero-sync, CUDA-graph-capturable GPU-routed MoE path (`build_group_worklist`, expert-sorted intermediate activations, single-stream `routed_proj` for decode, `routed_proj_grouped` for prefill, fused SwiGLU+intermediate quantization, and deterministic FP32 slot-order `reduce_topk`) that executes all `T` terms on every active route for `1 <= M <= 65535`, with a direct `M=1` specialization that skips the worklist launch.
+When `T <= 2`, `K % 128 == 0`, `N % 128 == 0`, 16-byte weight alignment holds, and `2 * M * top_k > experts * capacity(T)`, host dispatch selects `routed_proj_grouped` statically (no device-to-host sync): each CTA owns a `BN=64` output tile and up to `12` chunks (`96` `T=2` routes or `192` `T=1` routes) of one expert, staging `A` via `cp.async.ca` (L2-cached across N-tiles) and streaming `B` via `ld.global.cs` (L2 evict-first) in a 2-stage `BK=128` shared-memory pipeline (`39,936` B SMEM, `2` CTAs/SM on GB10).
+An optional `[M]` CUDA `is_padding` mask keeps active (`False`) rows fail-closed on nonfinite inputs while skipping and zeroing padded (`True`) capture/replay rows (addressing the uninitialized `causal_conv1d_fn` `NULL_BLOCK_ID=0` capture buffer in [issue 1950](https://github.com/RobTand/tessera/issues/1950)), and an optional `int64[4]` CUDA `call_counter` atomically attests `[active_calls, active_tokens, active_token_terms, all_padded_calls]` inside both eager and full CUDA graph replays.
+The MMA accumulates each term in FP32. `nvfp4_multi_term_gemm` and `T >= 3` routed projections apply global scales and sum terms in FP64 before rounding to BF16; `T <= 2` routed projections use a mathematically bounded FP32-fast / FP64-boundary-fallback epilogue (`epilogue_t1_exact` / `epilogue_t2_exact`) that stays bit-for-bit identical to direct FP64 rounding while avoiding SM121's 1/64 FP64 throughput ceiling.
+`nvfp4_multi_term_gemm` leaves activation and clipping to the caller; `nvfp4_multi_term_routed_moe` supports `"silu"` and refuses unsupported activations by name.
 The JIT targets sm_120a or sm_121a according to the input device.
 
 The reference rounds FP64 directly to BF16.
 If a CPU or GPU FP64 reduction leaves a residue at exact cancellation, the comparison checks the integer packed dot and rational global scales.
-The [Wave 1 measurement](measurements/2026-12-01-nvfp4-multi-term-reevaluation.md) covers the original implementation. The [Wave 2 GB10 measurement](measurements/2026-12-01-nvfp4-multi-term-wave2-gb10.md) compares both kernels on the same shapes and adds an eight-expert captured-token test. The [Wave 3 GB10 measurement](measurements/2026-12-01-nvfp4-multi-term-wave3-gb10.md) reports same-host timings for packed FP4 conversion and bulk L2 prefetch.
+The [Wave 1 measurement](measurements/2026-12-01-nvfp4-multi-term-reevaluation.md) covers the original implementation. The [Wave 2 GB10 measurement](measurements/2026-12-01-nvfp4-multi-term-wave2-gb10.md) compares both kernels on the same shapes and adds an eight-expert captured-token test. The [Wave 3 GB10 measurement](measurements/2026-12-01-nvfp4-multi-term-wave3-gb10.md) reports same-host timings for packed FP4 conversion and bulk L2 prefetch. The [Wave 4 GB10 measurement](measurements/2026-12-02-nvfp4-wave4-routed-vllm-gb10.md) records the root cause and fix for [issue 1950](https://github.com/RobTand/tessera/issues/1950), unified single-stream `routed_proj` microbenchmarks, and matched eager and CUDA-graph live vLLM HTTP quality, throughput, energy, and GPU counter attestation on `LFM2.5-8B-A1B`. The [Wave 5 GB10 measurement](measurements/2026-12-02-nvfp4-wave5-prefill-reuse-gb10.md) reports same-ID single-layer prefill microbenchmarks (`3.22×` at `M=512, T=2`), `ptxas`/SASS, dispatch, epilogue mutation, and strict-CUDA receipts, and matched Graph and Eager live vLLM HTTP serving (`128+128` and uncached `512+128`) with GPU counter attestation and live side-by-side Wave 5 vs Wave 4 bitwise MoE parity (`0/17,314` mismatched forwards).
 
 ## Register-direct routed kernel (stage 1; not selected)
 
@@ -605,7 +608,8 @@ It serves the e4m3 family at a 14-bit window with the row-scale epilogue, at R3,
 Today's LUT class kernel stays the default. This kernel is selected nowhere until it passes G3 v2 and an end-to-end serve.
 `build_layer(gate, up, down, classes, device, *, top_k, max_tokens)` reads the class build's full storage-ordered bundles.
 It returns `parameters["regdirect"]`, one tuple of tensors per mode in `PAYLOAD_FIELDS` order, and a tensor-free `RegDirectClassKernel`.
-The payload holds the fragment planes, the zero page, the K-part scratch and the arrival counters, sized for `max_tokens`.
+The layer owns the read-only fragment planes and the zero page. Each split-K class launch allocates private partials and counters on its stream.
+CUDA graph capture retains those allocations for replay. The last CTA resets its counter after all threads finish reading the partials.
 The binding plugs into `routed_class_dispatch` unchanged and does not use the claim counter.
 With `two_term_act=True`, the binding quantizes each BF16 row and its FP32 residual to E4M3.
 Each term uses an unfloored FP32 scale (`max(|row|) / 448`), so rows below the native scale floor (`< 1/512`) differ from default even on fallback routes.
@@ -615,8 +619,10 @@ Larger superblocks (`> 4` routes) and prefill use the high term only (so under u
 This experiment is off by default. Promotion requires served KL against BF16 at matched bytes.
 Each expert must spend exactly its class rung. A per-column (Bresenham) mixed rung splits k-steps and is refused by name.
 `kernel_window_gemv.unpack_tile_words` is the inverse of the tile-order repack that the bundles hold.
-The opaque operation `tessera::routed_regdirect_classes` (`tessera/regdirect_op.py`) takes every tensor explicitly:
-each mode's nine weight planes, and each mode's two scratch tensors, which `mutates_args` declares.
+The opaque operation `tessera::routed_regdirect_classes` takes nine planes per mode and accepts the two original scratch lists for call compatibility.
+Input weighting requires one route per token. The SwiGLU clamp preserves NaNs in both BF16-rounded projections.
+The native launch checks tensor devices, buffer sizes, strides, alignment and writable overlap before submitting work.
+Only the first route superblock of an active expert writes its decoded weight dump.
 Its resource registry entry holds only streams, events and the tensor-free binding. The LUT planes stay loaded:
 they retire only with a serving default switch, after G3 v2, an end-to-end serve and Rob's approval.
 The module stays outside `tessera.serving` until serving selects it; the selecting call sites also declare its native library in `runtime_contract.json`.
@@ -730,6 +736,49 @@ Dense `MT=1` launches allocate paired partials iff `1 <= routes <= 8` (`availabl
 The serving plugin has no entry for this kernel. Flux submits the CPU tests to BuildBuddy.
 `tests/csrc/check_rdna_regdirect.py` checks compiler resources on both targets (including all 50 default tile variants, 15 `kernel_residual` variants, and both single-width and paired Split-K reducers). Its device mode also checks the output on the selected GPU.
 `tests/csrc/check_rdna_regdirect_two_term.py` checks the optional two-term residual path and matched routed benchmark on an admitted ROCm device, enforcing strict bit-exact parity on `gfx1201`, applying the shared probe-derived one's-complement WMMA bound from `tests/csrc/test_rdna_regdirect.hip` on `gfx1151`, and reporting exact and banded comparisons separately.
+
+## Standalone RDNA register-direct W4A16
+
+`tessera.rdna_regdirect_bf16` accepts value-family `WindowGemvUnit` weights for `TESSERA_BF16_K1`.
+It uses the W4A8 fragment wire described above, including the incoming state of a row cut.
+The table holds BF16 words and each output row has a separate FP32 scale.
+With the same symbols, `resident_bytes` charges
+`128*T*P*(sum(R[e,g]) + E*G) + 4*E*(2*G+1) + 8*(E+1) + 2*Et*Pt*2**L + 4*E*P*N` bytes.
+Packing and pricing default to E × P physical tables. `physical_table_counts` finds the
+smallest shareable axes from BF16 words. Pass those counts as `table_experts` and
+`tables_per_expert` to both calls. Packing checks that every word on a shared axis matches.
+To reuse an existing bank across stacks, pass `tables=stack.tables` on the target device
+and price subsequent uses with `Et=0`.
+`prepared_bytes(*stacks)` counts each backing allocation once.
+
+Each lane loads eight consecutive BF16 activations from global memory.
+On `gfx1201`, the half-waves exchange two dwords for the BF16 WMMA operand.
+On `gfx1151`, both half-waves use the same 16 BF16 values.
+The probe in `tests/csrc/check_rdna_wmma_arith.py` measures the `gfx1151.wmma.ones_complement.v1`
+model on Strix Halo. Signed BF16 products can leave an FP32 residual when they cancel.
+For signed cancellation the tests allow `(G+1) * 2^-22 * sum(abs(products))` before row scale
+and BF16 rounding, for up to 256 chained 16-column atoms. In an identity projection, a signed
+zero product can shift the selected value by one FP32 neighbor and change its BF16 rounding.
+Same-sign controls and dumped table words require exact results on both targets.
+The coordinator schedules live checks on both targets with `tests/csrc/check_rdna_regdirect_bf16.py`.
+Its `--compile-only` mode checks the ISA and register spills.
+The kernel decodes each weight fragment into registers and reuses it across the activation tiles.
+The K loop has no workgroup barrier or LDS weight panel.
+LDS holds only the physical tables. At L=14, one table needs 32,768 bytes and two need 65,536 bytes.
+At L=12, one table needs 8,192 bytes.
+These allocations fit 4, 2 and 16 workgroups respectively in 128 KiB per WGP, or half those counts per 64 KiB CU.
+The launch uses this LDS capacity and the device's WGP count. Actual occupancy also depends on other resources.
+
+Dense down uses 16, 32 or 64 activation rows per tile. Gate/up and routed calls use 16 or 32.
+Short dense batches with M ≤ 32, at least 32 K groups and fewer tiles than resident blocks use two or four K slices.
+The reduction adds FP32 partials in slice order before row scale, projection rounding, SwiGLU and output rounding.
+Routed calls use one slice. The dense slice count depends on batch size, window width L,
+physical tables per workgroup and reported WGP count. The same shape can sum FP32 partials
+in different orders on different devices.
+The parity tests use exactly representable dot products.
+Gate/up writes sorted BF16 routes. Down writes BF16 outputs in flat slot order and applies route weights when requested.
+The shared-expert sum adds its BF16 input after the routed sum rounds to BF16.
+This module has standalone entry points. It has no serving registration.
 
 ## Register-direct fragment wire (stage 1; not a serving path)
 
@@ -1168,7 +1217,7 @@ output tiles and K parts; the dispatcher never derives it from a kernel tile
 constant. The launch receives full device prefix/route vectors and absolute
 expert bounds. Its claim counter is optional. Kernel payloads may describe
 one or several classes, including per-expert rates and absolute word offsets.
-Packing permutations, persistent K-part scratch, sentinel activation rows,
+Packing permutations, K-part scratch, sentinel activation rows,
 grid and shared memory belong to kernel code.
 The route builder reads every requested mode and span width from the bound kernel.
 It builds each device prefix from one count vector before the stream fork.
@@ -9354,13 +9403,33 @@ that one may be.
 `--stock-twin` writes the same wires materialised for vanilla vLLM, so a
 served comparison is one encode under two servings rather than two encodes.
 
-Both `--stock-twin` and `experiments/export_stock_compressed.py` require a nonempty
-`architectures` list in the source `config.json`. Before they plan any shards,
-the exporters require a construction census for each listed name. Its
-`hf_to_vllm_mapper_unstacked` rules must preserve module names.
-Both writers use `re:` targets in checkpoint names. The pinned vLLM
-`compressed_tensors.py` source excludes these targets from its name mapper;
-live vLLM load verification of mapped targets remains open.
+Both stock exporters require a construction census for each architecture in
+the source `config.json`. Stock targets accept prefix and substring renames
+to strings. The exporters refuse other populated mapper fields. GLM stock
+constructors suppress quantization for attention, vision and router Linears.
+The exporters refuse those targets, any numbered routed expert member, and
+any `lm_head` (`ParallelLMHead`) output head target. Stock MoE dispatch and
+`ParallelLMHead` stock quantization still need separate attestations, and
+bare `lm_head` has no dotted checkpoint path.
+
+Each stock group lists sorted, unique, bare dotted checkpoint paths. All
+members of a fused Linear must use the same stock kind or all stay at source
+precision. The exporters check each kind before encoding and include its
+complete fused owners in the config. They refuse a group with a sole target
+ending in `Attention` because vLLM skips that group.
+
+IMG-N Flux job `f5psTXXyhC3` exercised stock target and ignore matching on
+vLLM `0.30.1rc1.dev336` with compressed-tensors `0.17.0`. Job `f5q3uNBRQFR`
+ran `tests/test_serving_name_mapping.py`. A GLM prefix rename and an LFM
+substring rename selected `CompressedTensorsW4A4Fp4` at the exact mapped path.
+Checkpoint-space `re:` targets missed both paths. Pre-fix RED checks confirmed
+the added refusal and packed-group assertions failed before the follow-up fix
+(BuildBuddy `d982fee6-7ad6-4b00-b1ce-8d1a66504caa` and
+`ef005945-b6f6-4247-9588-28b1a090ad8d`; IMG-N Flux job `f5qKvLg9xGF`).
+Flux job `f5qPA7MGAEs` checks GLM `gate_up_proj` and LFM `w13` against the
+packed-module tables in IMG-N. These checks cover scheme selection. The LFM
+census used EUGR `0.28.1rc1`, which these jobs did not probe. Resolve the
+open LFM `ShortConv` conflict on the intended image before a stock serve.
 
 ### 4.7 The verdict is served KL against the byte-matched control
 
@@ -10949,7 +11018,7 @@ A plan can select the E4M3 grid (`TESSERA_FP8`) and a supported dense rung for t
 The exporter refuses missing or true `tie_word_embeddings`, padded vocabularies, unsupported families or architectures (delegating family/padding checks to `head_route.require_head_geometry`), and does not let `--allow-unserveable` bypass head recipe validation.
 Because GLM's weight mapper requires the dot after `lm_head.`, the exporter writes `language_model.lm_head.wire_bytes` and declares the target `language_model.lm_head` in the runtime namespace in `config_groups`.
 Its manifest records the source name, shape, grid, rung, and container bytes, while MTP draft accounting still counts a planned head at its source precision size.
-When `--stock-twin` is requested, the twin declares the head in an FP8 `compressed-tensors` group.
+When `--stock-twin` is requested with a quantized head, the exporter refuses before encoding because IMG-N has not attested `ParallelLMHead` stock quantization and bare `lm_head` has no dotted checkpoint path.
 Decoder `--layers` limits apply independently of this head selection.
 An omitted head or a plan entry of `"BF16"` or `"PASSTHROUGH"` keeps the source weight.
 

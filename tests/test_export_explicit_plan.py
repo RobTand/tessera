@@ -98,16 +98,56 @@ def _tensor(rows, cols, seed):
     return torch.randn(rows, cols, generator=g).bfloat16()
 
 
-def test_stock_twin_refuses_mapped_dense_mlp_before_planning(tmp_path, monkeypatch):
-    name = BODY + "0.mlp.down_proj.weight"
+def test_stock_twin_writes_glm_dense_mlp_checkpoint_path(tmp_path, monkeypatch):
     twin = tmp_path / "twin"
-    monkeypatch.setattr(exporter, "quantizable", lambda *a, **kw: pytest.fail("stock twin reached shard planning"))
-    with pytest.raises(ValueError) as caught:
-        _run(tmp_path, monkeypatch, {name: _tensor(32, 32, 0)}, {name: {"grid": "E4M3", "q256": 1024}},
-             "--stock-twin", str(twin))
-    for detail in ("Glm5NextForConditionalGeneration", "model.language_model.", "re:", "hf_to_vllm_mapper", "#1835"):
-        assert detail in str(caught.value)
-    assert not twin.exists() and not (tmp_path / "out").exists()
+    _run(tmp_path, monkeypatch, {NAME: _tensor(32, 32, 0)}, {NAME: QUANTIZED},
+         "--stock-twin", str(twin))
+    config = json.loads((twin / "config.json").read_text())["quantization_config"]
+    assert config["config_groups"]["group_0"]["targets"] == [MODULE]
+    from safetensors import safe_open
+    with safe_open(twin / "model.safetensors", framework="pt") as shard:
+        assert set(shard.keys()) == {NAME, NAME + "_scale"}
+
+
+def test_stock_twin_refuses_glm_attention_without_a_stock_constructor(tmp_path, monkeypatch):
+    module = BODY + "0.self_attn.o_proj"
+    name = module + ".weight"
+    monkeypatch.setitem(_FIXTURE_OUTPUT_SIZES, "language_model.model.layers.*.self_attn.o_proj", [32])
+    twin = tmp_path / "twin"
+    with pytest.raises(SystemExit, match="stock consumer has no quantized constructor") as caught:
+        _run(tmp_path, monkeypatch, {name: _tensor(32, 32, 0)}, {name: QUANTIZED},
+             "--stock-twin", str(twin), "--allow-unrouted")
+    assert module in str(caught.value)
+    assert not twin.exists()
+
+
+@pytest.mark.parametrize("module", ["lm_head", "Linear", "", ".proj", "model.", "model..proj", "re:model.proj"])
+def test_stock_targets_refuse_nonpaths(module):
+    with pytest.raises(ValueError, match="dotted checkpoint path") as caught:
+        exporter.stock_targets([module])
+    assert repr(module) in str(caught.value)
+
+
+def test_stock_targets_refuse_a_group_vllm_would_skip_as_attention():
+    path = "model.layers.0.LinearAttention"
+    with pytest.raises(ValueError, match="Attention") as caught:
+        exporter.require_stock_linears(["Qwen3ForCausalLM"], [path, path])
+    assert path in str(caught.value)
+    exporter.require_stock_linears(["Qwen3ForCausalLM"], [path, MODULE])
+
+
+def test_stock_targets_include_only_complete_fusions():
+    base = BODY + "0.mlp.shared_experts."
+    gate, up, fused = (base + leaf for leaf in ("gate_proj", "up_proj", "gate_up_proj"))
+    assert exporter.stock_targets([up, gate, up]) == sorted([gate, up, fused])
+    from tessera.errors import GrammarError
+    with pytest.raises(GrammarError, match="up_proj"):
+        exporter.stock_targets([gate])
+
+
+def test_stock_targets_follow_the_architecture_qkv_owner():
+    module = BODY + "0.self_attn.q_proj"
+    assert exporter.stock_targets([module], architecture="Glm5NextForConditionalGeneration") == [module]
 
 
 def test_allow_unrouted_cannot_write_an_uncensused_stock_twin(tmp_path, monkeypatch):

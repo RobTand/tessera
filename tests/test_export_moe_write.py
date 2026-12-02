@@ -29,6 +29,7 @@ from __future__ import annotations
 import importlib.util
 import hashlib
 import json
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -75,6 +76,7 @@ def test_research_selected_export_gate_accepts_reader_range_without_publishing_a
 
 
 def test_research_bf16_export_stamps_decoder_only_gate_and_exact_scheme(tmp_path, monkeypatch):
+    monkeypatch.setattr(export, "encode_linear_planes", partial(export.encode_linear_planes, scale_refit=0))
     generator = torch.Generator().manual_seed(73)
     tensors = {f"{STACK}.0.{projection}.weight": torch.randn(128, 128, generator=generator)
                for projection in ("gate_proj", "up_proj", "down_proj")}
@@ -135,6 +137,7 @@ def test_research_export_preserves_wires_and_snapshots_execution(
     config = _config()
     config["text_config"].update(n_routed_experts=1, hidden_size=128, moe_intermediate_size=128)
     plan = {STACK: {"grid": "E4M3", "q256": 896}}
+    monkeypatch.setattr(export, "encode_linear_planes", partial(export.encode_linear_planes, scale_refit=0))
     before = _export(ordinary, monkeypatch, tensors, plan, "--device", "cpu", config=config)
     path, block, text = _research_input(selected)
     real_encode = export.encode_linear_planes
@@ -797,6 +800,7 @@ def test_an_nvfp4_stack_writes_a_static_input_scale_beside_each_wire(tmp_path, m
     from tessera.serving.scheme import TESSERA_NVFP4
 
     monkeypatch.setattr(*cpu_trellis_patch)
+    monkeypatch.setattr(export, "encode_linear_planes", partial(export.encode_linear_planes, scale_refit=0))
     scales = _nvfp4_scales()
     donor = _input_scales_file(tmp_path, scales)
     plan = {STACK: {"grid": "E2M1x2", "q256": 896}}
@@ -834,6 +838,7 @@ def test_an_nvfp4_stack_writes_a_static_input_scale_beside_each_wire(tmp_path, m
 
 def test_an_nvfp4_stack_missing_one_input_scale_is_refused_by_key(tmp_path, monkeypatch, cpu_trellis_patch):
     monkeypatch.setattr(*cpu_trellis_patch)
+    monkeypatch.setattr(export, "encode_linear_planes", partial(export.encode_linear_planes, scale_refit=0))
     scales = _nvfp4_scales()
     missing = f"{STACK}.0.up_proj.input_global_scale"
     del scales[missing]

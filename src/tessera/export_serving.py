@@ -160,8 +160,8 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 
 from tessera.stock import (  # noqa: E402
-    FP8_INPUTS, FP8_WEIGHTS, NVFP4_INPUTS, NVFP4_WEIGHTS, regex_target,
-    stock_quantization_config)
+    FP8_INPUTS, FP8_WEIGHTS, NVFP4_INPUTS, NVFP4_WEIGHTS,
+    require_stock_linears, stock_quantization_config, stock_targets)
 from tessera import producer_authority as producer_authority_option  # noqa: E402
 from tessera.cached_unit import CachedUnitIdentity, HESSIAN_IDENTITY_MODES  # noqa: E402
 from tessera.alphabet import (  # noqa: E402
@@ -179,7 +179,7 @@ from tessera.serving.contract import (  # noqa: E402
     PAYLOAD_FAMILY_BY_ROUTE, cell_covers_rung, classify_construction, construction_entry,
     format_entry, load_serving_contract, output_partitions, require_stock_target_names, vllm_module_name)
 from tessera.serving.head_geometry import require_head_geometry
-from tessera.metadata import FUSED, fused_module  # noqa: E402
+from tessera.metadata import MOE_OWNER, MOE_ROUTER, fused_module  # noqa: E402
 from tessera.serving.dense_ownership import (  # noqa: E402
     partition_members, source_padding_rows)
 from tessera.serving.scheme import (  # noqa: E402
@@ -241,18 +241,9 @@ EXPERT_SOURCE_PROJECTIONS = tuple(
 #: from ``mlp.shared_experts.gate_proj``, which is an ordinary dense Linear and
 #: is quantized as one.  The owner is named ``mlp`` by GLM and ``feed_forward``
 #: by LFM; its source projections are respectively gate/up/down and w1/w3/w2.
-#: The MoE owner's two spellings, in ONE place: every MoE pattern below
-#: interpolates this, so a third spelling is one edit rather than three.
-MOE_OWNER = r"(?:mlp|feed_forward)"
-
 ROUTED_EXPERT_2D = re.compile(
     rf"^(?P<moe>.*\.{MOE_OWNER})\.experts\.(?P<expert>\d+)\."
     rf"(?P<proj>{'|'.join(map(re.escape, EXPERT_SOURCE_PROJECTIONS))})\.weight$")
-
-# Routers stay at source precision unless a plan selects them explicitly.
-# The construction census must offer the selected GateLinear route.
-MOE_ROUTER = re.compile(
-    rf"^(?P<moe>.*\.{MOE_OWNER})\.(?:gate|router)\.weight$")
 
 #: A PACKED expert stack: one rank-3 tensor holding every expert of a layer.
 #: Rank alone does NOT identify one -- GLM-5.3-Flash's attention carries
@@ -2269,23 +2260,6 @@ class CachedExpertIntake:
             self._close_handle(shard)
 
 
-def stock_targets(modules):
-    """compressed-tensors targets for member modules plus their fused names (the stock exporter's rule)."""
-    found = sorted(set(modules))
-    fused_names = set()
-    by_prefix: dict[str, set[str]] = {}
-    for m in found:
-        for pattern, fused, member_names in FUSED:
-            match = pattern.match(m + ".weight")
-            if match:
-                by_prefix.setdefault(match.group(1) + fused, set()).add(match.group(2))
-    for fused_name, present in by_prefix.items():
-        for pattern, fused, member_names in FUSED:
-            if fused_name.endswith(fused) and present == set(member_names):
-                fused_names.add(fused_name)
-    return [regex_target(m) for m in sorted(set(found) | fused_names)]
-
-
 def load_producer_authority(path):
     """Load a producer's authority file for cached-unit and Hessian-reference intake.
 
@@ -3003,13 +2977,11 @@ def main():
             direct_consumer_costs[module] = direct_consumer_resident_bytes(
                 module, family_for(plan[members[0]][0]), sum(part.rows for part in parts),
                 plan[members[0]][3], [(part.role, part.rows) for part in parts])
-    if args.stock_twin is not None and architecture == "Glm5NextForConditionalGeneration":
-        unsupported_twins = [module for module, members in modules.items()
-                             if (".self_attn." in module or ".visual." in module or MOE_ROUTER.match(members[0]))
-                             and family_for(plan[members[0]][0]) != BF16]
-        if unsupported_twins:
-            raise SystemExit(f"the stock consumer has no quantized constructor for {unsupported_twins}; "
-                             "export the Tessera artifact without a compressed stock twin")
+    if args.stock_twin is not None:
+        for family in (NVFP4, FP8):
+            paths = (module_of(member) for members in modules.values()
+                     if family_for(plan[members[0]][0]) == family for member in members)
+            require_stock_linears(src_config["architectures"], paths, config=src_config, tensor_names=source_tensor_names)
     if not plan and not stack_plan and args.layers != 0:
         # The THIRD way ``plan`` empties, and the same refusal as the two
         # above.  The geometry gate runs after both of them, so a module that
@@ -3687,7 +3659,7 @@ def main():
                         for key, value in stock_tensors[m].items():
                             twin_payload[f"{module_of(m)}.{key}"] = value.cpu()
             if twin is not None:
-                twin_modules[family].extend(module if m == GLM_HEAD else module_of(m) for m in members)
+                twin_modules[family].extend(module_of(m) for m in members)
                 twin_records[module] = {"family": family, "members": [module_of(m) for m in members],
                                         "resident_bytes": sum(stock_bytes(stock_tensors[m]) for m in members)}
             if module in direct_consumer_costs:
@@ -4073,11 +4045,13 @@ def main():
         if twin_modules[NVFP4]:
             twin_groups[f"group_{len(twin_groups)}"] = {
                 "format": NVFP4_PACK_QUANTIZED, "weights": dict(NVFP4_WEIGHTS),
-                "input_activations": dict(NVFP4_INPUTS), "targets": stock_targets(twin_modules[NVFP4])}
+                "input_activations": dict(NVFP4_INPUTS), "targets": stock_targets(
+                    twin_modules[NVFP4], architecture, config=src_config, tensor_names=source_tensor_names)}
         if twin_modules[FP8]:
             twin_groups[f"group_{len(twin_groups)}"] = {
                 "format": FLOAT_QUANTIZED, "weights": dict(FP8_WEIGHTS),
-                "input_activations": dict(FP8_INPUTS), "targets": stock_targets(twin_modules[FP8])}
+                "input_activations": dict(FP8_INPUTS), "targets": stock_targets(
+                    twin_modules[FP8], architecture, config=src_config, tensor_names=source_tensor_names)}
         twin_config = src_config.copy()
         # A BF16 module is in no group: its twin tensor is the ordinary
         # ``<module>.weight``, so it is ignored by the quantization config

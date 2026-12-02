@@ -26,6 +26,7 @@ scale bytes, exactly or not at all.
 from __future__ import annotations
 
 import math
+import re
 
 import torch
 
@@ -34,6 +35,7 @@ from .decode import (_grid_and_forests, decode_codes_mixed, materialize_fp8,
                      require_untransformed)
 from .errors import GrammarError
 from .manifest import ScalePlaneKind
+from .metadata import MOE_ROUTER, fused_module
 from .wire import nvfp4_scale_bytes, nvfp4_scale_bytes_lut
 
 __all__ = [
@@ -509,9 +511,61 @@ FP8_INPUTS = {
 }
 
 
-def regex_target(module: str) -> str:
-    """The vLLM target list spelling that matches one module exactly."""
-    return f"re:^{module.replace('.', '[.]')}$"
+def _stock_path(path: str) -> str:
+    if path.startswith("re:") or "." not in path or not all(path.split(".")):
+        raise ValueError(f"Stock target {path!r} must be a bare dotted checkpoint path.")
+    return path
+
+
+def _stock_fusions(paths, architecture, config, tensor_names):
+    """Map each fused Linear to the source weights it needs in this stock group."""
+    weights = {path + ".weight" for path in paths}
+    fused = {}
+    for weight in sorted(weights):
+        group = fused_module(weight, architecture, config=config, tensor_names=tensor_names)
+        if group is None:
+            continue
+        owner, members = group
+        fused[owner] = set(members)
+        missing = fused[owner] - weights
+        if missing:
+            raise GrammarError(f"fused group {owner} requires one stock kind for all members. "
+                               f"Missing from this group: {sorted(missing)}")
+    return fused
+
+
+def stock_targets(modules, architecture=None, *, config=None, tensor_names=None) -> list[str]:
+    """Return literal checkpoint paths for the written members and their fused owners."""
+    paths = {_stock_path(module) for module in modules}
+    return sorted(paths | _stock_fusions(paths, architecture, config, tensor_names).keys())
+
+
+def require_stock_linears(architectures, modules, *, config=None, tensor_names=None):
+    """Check one planned stock kind before encoding and return its fused weight rosters."""
+    raw = sorted(set(modules))
+    for module in raw:
+        if module == "lm_head" or module.endswith(".lm_head"):
+            raise SystemExit(
+                f"stock export of output head {module!r} is unattested: "
+                "IMG-N has not attested ParallelLMHead stock quantization and bare "
+                "'lm_head' has no dotted checkpoint path; keep lm_head at source "
+                "precision for a stock export")
+    paths = {_stock_path(module) for module in raw}
+    glm = "Glm5NextForConditionalGeneration" in architectures
+    unsupported = []
+    for module in sorted(paths):
+        if re.search(r"\.experts\.\d+\.", module):
+            raise SystemExit(f"stock export of routed MoE member {module!r} is unattested")
+        if glm and (".self_attn." in module or ".visual." in module or MOE_ROUTER.fullmatch(module + ".weight")):
+            unsupported.append(module)
+    if unsupported:
+        raise SystemExit(f"the stock consumer has no quantized constructor for {unsupported}; "
+                         "keep these modules at source precision for a stock export")
+    if len(paths) == 1:
+        path, = paths
+        if path.endswith("Attention"):
+            raise ValueError(f"vLLM skips a stock group whose sole target ends in Attention: {path!r}")
+    return _stock_fusions(paths, architectures[0], config, tensor_names)
 
 
 def stock_quantization_config(config_groups, ignore):
