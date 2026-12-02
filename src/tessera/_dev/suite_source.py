@@ -249,32 +249,39 @@ def agreed_source(record, workers):
 
     if not workers:
         return record
+    def _unverified(entry):
+        reason = entry.get("reason")
+        detail = reason.strip() if isinstance(reason, str) else ""
+        base = "did not establish a verified source identity"
+        return f"{base}. {detail}" if detail else base
+
+    controller_verified = record.get("verification") == "verified" and bool(record.get("sha256"))
     verdicts, disputed = {}, []
     for name in sorted(workers):
         other = workers[name] if isinstance(workers[name], dict) else {}
         if not other:
             verdicts[name] = "reported no source identity"
-            disputed.append(name)
         elif not is_entry_bound(other):
             verdicts[name] = ("reported only an unbound entry identity, never "
                               "measured across the tests it ran")
-            disputed.append(name)
         elif other.get("verification") != "verified" or not other.get("sha256"):
-            verdicts[name] = "did not establish a verified source identity"
-            disputed.append(name)
-        elif other.get("sha256") != record.get("sha256"):
+            verdicts[name] = _unverified(other)
+        elif not controller_verified or other.get("sha256") != record.get("sha256"):
             verdicts[name] = "measured " + str(other["sha256"])[:12]
-            disputed.append(name)
         else:
             verdicts[name] = "agrees"
-    if not disputed and record.get("verification") == "verified":
+            continue
+        disputed.append(name)
+    if not disputed and controller_verified:
         return {**record, "workers": verdicts}
+    worker_notes = "; ".join(f"{name} {verdicts[name]}" for name in disputed)
+    if not controller_verified:
+        head = f"controller {_unverified(record)}"
+        reason = f"{head}; {worker_notes}" if worker_notes else head
+    else:
+        reason = f"the processes that executed this population did not agree on its source: {worker_notes}"
     return {**record, "verification": "unknown", "sha256": None,
-            "excluded_metadata": [], "workers": verdicts,
-            "reason": ("the processes that executed this population did not "
-                       "agree on its source: "
-                       + "; ".join(f"{name} {verdicts[name]}"
-                                   for name in disputed))}
+            "excluded_metadata": [], "workers": verdicts, "reason": reason}
 
 
 def measured_source(checkout, *, verifier=FROM_ENVIRONMENT, entry=None):

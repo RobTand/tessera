@@ -104,13 +104,12 @@ workers. Cases without module fixtures or group marks can share all workers.
 Files enter the scheduler longest first; `--no-loadscope-reorder` preserves
 that duration order instead of sorting files by their test counts.
 
-Every shard uploads JUnit, a verdict, and `--surface-json` output. Reports
-live in the ignored `.pytest_cache` directory so source-identity tests still
-measure a clean checkout. The population
-reports device presence, CUDA allocations, uncollected modules, and verbatim
-skip reasons. CUDA-gated tests skip on these runners. A CPU pass does not prove
-the CUDA population. The Flux GPU arm described above is not yet qualified;
-until it is, the CUDA-gated surface has no qualified route.
+Every shard uploads JUnit, a verdict, and `--surface-json` output. Each shard
+writes its population outside the checkout to keep the measured source clean.
+The population reports device presence, CUDA allocations, uncollected modules,
+and verbatim skip reasons. CUDA-gated tests skip on these runners. A CPU pass
+does not prove the CUDA population. The Flux GPU arm described above is not yet
+qualified. Until it is, the CUDA-gated surface has no qualified route.
 
 ## Scheduling and verdicts
 
