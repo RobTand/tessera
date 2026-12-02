@@ -814,11 +814,12 @@ on the upper tile bound. Both the projection kernel and `reduce_splits` invoke
 `routed_live_splits` (guarded by `splits > 1`, calling division-free `choose_splits<true>`
 with the host `make_split_cost_spec` parameters capped at `max_splits = planned_splits`) on the live expert prefix.
 `tessera.rdna_regdirect_a4` stages and SHA-256 hashes `rdna_regdirect_common.cuh`
-alongside `rdna_regdirect_a4.{cu,cuh}` and `rdna_wmma.cuh`. Dual-silicon 58-case
-ABBA A/B sweeps against the pre-unification heuristic measured `1.0483×` speedup
-geomean (`+4.70%` GFLOP/J) on `gfx1201` and `1.0580×` (`+5.79%` GFLOP/J) on
-`gfx1151`, with reproducible `down/M32` (`gfx1201`) and `gate_up/M128` (`gfx1151`)
-outliers recorded in [RDNA W4A16 & W4A4 Split-K Measurements](measurements/2026-12-02-rdna-splitk-bf16-a4.md).
+alongside `rdna_regdirect_a4.{cu,cuh}` and `rdna_wmma.cuh`. Unified single-pass
+dual-silicon 58-case ABBA A/B sweeps against the pre-unification heuristic
+measured `1.0734×` speedup geomean (`+4.16%` `PPT` GFLOP/J) on `gfx1201` and
+`1.0313×` (`+0.14%` `PPT` GFLOP/J) on `gfx1151`, with repeated `gate_up/M128`
+(`gfx1151`) and small-`M` `down/M8`, `gate_up/L12/M16` (`gfx1201`) outliers
+recorded in [RDNA W4A16 & W4A4 Split-K Measurements](measurements/2026-12-02-rdna-splitk-bf16-a4.md).
 
 Dense, routed and dump blocks stride over the flat grid of activation and
 output tiles via `work_range` from `rdna_regdirect_common.cuh`. Each K slice launches one block per tile up to the signed 32-bit
@@ -903,7 +904,7 @@ Gate/up and down reuse these prefixes.
 When all routes fit one M tile (`routes <= bm`), the host plans for one live expert; for `routes > bm`, the host plans on the upper tile bound.
 Both the routed projection kernel and `reduce_splits` invoke `routed_live_splits` (guarded by `splits > 1`, calling division-free `choose_splits<true>` with the host `make_split_cost_spec` parameters capped at `max_splits = planned_splits`) on the live expert prefix.
 Blocks from surplus Y groups then share the output columns of each active slice via `slice_block` and `tile_range` from `rdna_regdirect_common.cuh`.
-`tessera.rdna_regdirect_bf16` stages and SHA-256 hashes `rdna_regdirect_common.cuh` alongside `rdna_regdirect_bf16.{cu,cuh}` and `rdna_wmma.cuh`. Dual-silicon 58-case ABBA A/B sweeps against the pre-unification heuristic measured `1.0462×` speedup geomean (`+2.64%` GFLOP/J) on `gfx1201` and `1.0386×` (`+3.77%` GFLOP/J) on `gfx1151` ([RDNA W4A16 & W4A4 Split-K Measurements](measurements/2026-12-02-rdna-splitk-bf16-a4.md)).
+`tessera.rdna_regdirect_bf16` stages and SHA-256 hashes `rdna_regdirect_common.cuh` alongside `rdna_regdirect_bf16.{cu,cuh}` and `rdna_wmma.cuh`. Unified single-pass dual-silicon 58-case ABBA A/B sweeps against the pre-unification heuristic measured `1.0495×` speedup geomean (`+2.10%` `PPT` GFLOP/J) on `gfx1201` and `1.0495×` (`+2.50%` `PPT` GFLOP/J) on `gfx1151` ([RDNA W4A16 & W4A4 Split-K Measurements](measurements/2026-12-02-rdna-splitk-bf16-a4.md)).
 A single slice writes output directly. With multiple slices, the reducer adds FP32 partials in slice order before applying the epilogue.
 It processes four columns together when row length (`rows % 4 == 0`), output alignment (8 B), and partial-buffer alignment (16 B) permit.
 The same shape can sum FP32 partials in different orders on different devices.
