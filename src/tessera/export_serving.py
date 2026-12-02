@@ -1638,8 +1638,8 @@ def _e2m1_stack_resident_bytes(experts: int, layouts, *, tp_size: int = 1,
     """Price rank-local E2M1 unit tensors and stack-level launch tensors.
 
     Each projection owns its packed words, scale plane and code table.
-    E2M1 adds run pairs, descriptors and FP32 ratios per projection.
-    It adds per-part run offsets and two static input scales per stack.
+    Both modes retain run pairs, descriptors and per-part run offsets.
+    T1 also retains three FP32 ratios per expert and two static input scales per stack.
     """
     from tessera.window_geometry import TILE_ROWS
 

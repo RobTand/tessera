@@ -1,8 +1,7 @@
 """Fail-closed bindings to the compiled quantization ops vLLM already ships.
 
-The two routes with a quantized A side -- ``TESSERA_NVFP4`` (W4A4) and
-``TESSERA_FP8`` (W8A8); ``TESSERA_BF16`` is W16A16 and reaches none of this --
-quantize their activations with vLLM's own registered CUDA operators.
+The T1 NVFP4 and FP8 routes use vLLM's registered CUDA activation quantizers.
+The WINDOW NVFP4 T2 routes use Tessera's native quantizers on SM121.
 Tessera's packed native GEMM routes consume those activation codes. These
 bindings share the stock compressed-tensors activation primitives; the
 weight reader and GEMM remain the route's own implementations.

@@ -704,7 +704,7 @@ def prepare_dense_role_t2(unit) -> DenseE2M1RoleT2:
 
 
 def prepare_dense_roles(units, gs=None, *, two_term_act=False) -> list[DenseE2M1Role | DenseE2M1RoleT2]:
-    """Freeze a module's projections with one shared FP32 activation global."""
+    """Prepare the projections. Only T1 shares an FP32 activation global."""
     roles = []
     for unit in units:
         reason = dense_role_reason(unit)
