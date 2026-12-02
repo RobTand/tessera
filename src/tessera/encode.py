@@ -898,34 +898,10 @@ def window_table_reach(
     )
 
 
-# Past a crossover the fast path is slower than the reference it exists to
-# replace, so ``auto`` stops taking it.  This is a measured crossover, not a
-# taste: either side of it the two machines return the same answer, and the
-# constant names the rate at which the faster machine stops being faster.
-# ``TESSERA_WINDOW_FUSED_MAX_RATE`` moves it for a box whose crossover sits
-# elsewhere.
-#
-# It was 7, and 7 was a workaround.  The kernel did not get gradually slower
-# with the rate: it fell off a cliff at R = 8 (65 s against the reference's
-# 6.6 s), and the constant was set below the cliff rather than the cliff being
-# fixed.  The cause was the class-minimum scan's flat unroll spilling 690
-# bytes per thread at R = 8 and nothing at R <= 7
-# (``window_viterbi._scan_unroll``, and the registers are read off the
-# compiled kernel by ``experiments/window_viterbi_r8_diagnosis.py``).  With
-# the scan spelled as a runtime loop the cliff is gone and every rate is
-# faster than it was, so the crossover moves to where the *algorithm* runs
-# out.  Re-measured on GB10, 1024x1024 at L = 14, one process, identical
-# states and identical sse at every rate
-# (``experiments/window_viterbi_scan_unroll_sweep.py``):
-#
-#     R            4      6      7      8      9     10     11     12
-#     reference  4.08   4.00   4.13   3.97   4.14   4.19   4.47   4.30  s
-#     fused      0.16   0.19   0.29   0.49   0.89   1.67   3.16   6.01  s
-#              25.3x  20.8x  14.2x   8.1x   4.6x   2.5x   1.4x  0.72x
-#
-# The wire's own rate domain is 1..8 (code rate 1..8 over an 8-bit-native
-# alphabet), so every rate an artifact can carry now runs fused; 11 is where
-# a caller reaching past the wire stops being served by the kernel.
+# The retired front-form _step with unroll 32 beat torch through R=11 on
+# GB10 at L=14 and 1024x1024. Best-form inherits that dispatch limit.
+# All wire rates (1..8) fit. TESSERA_WINDOW_FUSED_MAX_RATE overrides it.
+# See docs/measurements/tessera-window-viterbi-scan-2026-09-02.md.
 WINDOW_FUSED_MAX_RATE = 11
 
 
@@ -1180,8 +1156,8 @@ def viterbi_window(
     ``impl`` picks the machine, never the answer.  ``"reference"`` is the
     torch chain below -- the definition, and the only path on CPU;
     ``"fused"`` is the Triton step kernel in ``window_viterbi``, which
-    returns identical states and the identical sse float (see that module for
-    why that is a contract and not a hope); ``"auto"`` takes the fused path
+    matches the reference states and SSE for path costs without NaNs.
+    See #2150 for a finite-input overflow case. ``"auto"`` takes the fused path
     on CUDA inputs when Triton is present **and the rate is at or below
     ``WINDOW_FUSED_MAX_RATE``**, and the reference otherwise.  ``"fused"``
     asked for explicitly is still honoured above the crossover: the crossover
@@ -2825,11 +2801,8 @@ def encode_units(
     ``steps``-deep chain of launches over ``ldl_block`` columns; the coset
     trellis (``_TCQPlan``) is launch-bound at that width and the campaign's
     ``[1792, 2048]`` experts ran it at 32 columns a call.  Joined, one chain
-    covers ``B * ldl_block`` columns for the same launches.  The fused window
-    body is a different case, and this does not pretend otherwise: its step
-    kernel is already tiled over an L2-bounded column width
-    (``window_viterbi._layout``), so a wider call there is more tiles of the
-    same width, and the gain is the per-call overhead only.
+    covers ``B * ldl_block`` columns for the same launches.  For the fused window body, the L2 budget limits the
+    column width of each batch by the size of two buffers of class minima.
 
     Per-unit arguments are sequences of ``len(weights)``: ``weights``, and
     optionally ``diagonals``, ``ldl``, ``refit_metric`` and

@@ -36,7 +36,7 @@ def _caller_env(tmp_path, **over):
     env = {k: v for k, v in os.environ.items()
            if not k.startswith("TESSERA_PRODUCER")
            and k not in ("INPUT_SCALES", "PART_BOUND_S", "ENCODE_BATCH",
-                         "BEST_FORM", "PROFILE", "PRODUCER_AUTHORITY",
+                         "PROFILE", "PRODUCER_AUTHORITY",
                          "PART_IMAGE", "CENSUS_ROOT", "SUBMIT",
                          "TESSERA_ENV_DUMP", "PRISMAQUANT_DEV_MODE")}
     authority = tmp_path / "producer_authority.py"
