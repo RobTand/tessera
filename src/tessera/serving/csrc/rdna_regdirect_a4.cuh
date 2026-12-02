@@ -21,18 +21,18 @@ A4_HD constexpr unsigned table_bytes(int window, int table_count) {
 }
 
 constexpr int blocks_per_wgp(int alu_blocks, int lds_per_cu, unsigned bytes) {
-    const int lds_blocks = (2 * lds_per_cu) / bytes;
+    const int lds_blocks = 2 * (lds_per_cu / int(bytes));
     return alu_blocks < lds_blocks ? alu_blocks : lds_blocks;
 }
 
 constexpr unsigned scale_table_bytes = 256 * sizeof(uint16_t);
 
-A4_HD constexpr bool has_scale_table(int window, int table_count, bool dump) {
-    return !dump && (table_bytes(window, table_count) <= 8192 || table_count == 1);
+A4_HD constexpr bool has_scale_table(int window, int table_count, int mt, bool dump) {
+    return !dump && (table_bytes(window, table_count) <= 8192 || (table_count == 1 && mt == 4));
 }
 
-constexpr unsigned dynamic_lds_bytes(int window, int table_count, bool dump) {
-    return table_bytes(window, table_count) + (has_scale_table(window, table_count, dump) ? scale_table_bytes : 0);
+constexpr unsigned dynamic_lds_bytes(int window, int table_count, int mt, bool dump) {
+    return table_bytes(window, table_count) + (has_scale_table(window, table_count, mt, dump) ? scale_table_bytes : 0);
 }
 
 A4_HD constexpr int slice_count(int64_t tiles, int capacity, int limit) {

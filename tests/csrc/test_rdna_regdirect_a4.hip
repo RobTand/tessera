@@ -5,7 +5,6 @@
 #include <initializer_list>
 
 int main() {
-    using tessera::rdna::a4::launch_shape;
     using namespace tessera::rdna::a4;
     auto tiny = launch_shape(64, 1, 1, 1, 1024, 0, false, 20, [](int) { return 1; });
     assert(tiny.splits == 32 && tiny.blocks == 1);
@@ -77,16 +76,17 @@ int main() {
             assert(routed.mt * 16 == bm && routed.splits == 1);
         }
     }
-    for (int window : {10, 11, 12, 13, 14}) for (int nt : {1, 2}) {
+    static_assert(blocks_per_wgp(8, 65536, 16896) == 6, "three LDS allocations fit in each CU");
+    static_assert(!has_scale_table(14, 1, 1, false) && !has_scale_table(14, 1, 2, false));
+    static_assert(has_scale_table(14, 1, 4, false));
+    for (int window : {10, 11, 12, 13, 14}) for (int nt : {1, 2}) for (int mt : {1, 2, 4}) {
         unsigned codes = nt * (1u << window);
-        bool stage = nt == 1 || window <= 12;
-        assert(has_scale_table(window, nt, false) == stage);
-        assert(!has_scale_table(window, nt, true));
-        assert(dynamic_lds_bytes(window, nt, true) == codes);
-        unsigned bytes = dynamic_lds_bytes(window, nt, false);
+        bool stage = window <= 12 || (nt == 1 && (window == 13 || mt == 4));
+        assert(dynamic_lds_bytes(window, nt, mt, true) == codes);
+        unsigned bytes = dynamic_lds_bytes(window, nt, mt, false);
         assert(bytes == codes + (stage ? 512 : 0));
         for (int alu : {4, 8, 14, 16}) {
-            int resident = 131072 / bytes;
+            int resident = 2 * (65536 / bytes);
             assert(blocks_per_wgp(alu, 65536, bytes) == (resident < alu ? resident : alu));
         }
     }
@@ -439,7 +439,7 @@ int main() {
     for (int L : {10, 12, 14}) for (int M : {64, 128}) {
         LaunchShape s;
         check(device_shape(0, L, 1, 4096, M, 1, 1, 256, 0, false, s));
-        std::printf("dense N=K=4096 L=%d M=%d BM=%d SK=%d blocks=%u scale_table=%d\n", L, M, 16*s.mt, s.splits, s.blocks, int(has_scale_table(L, 1, false)));
+        std::printf("dense N=K=4096 L=%d M=%d BM=%d SK=%d blocks=%u scale_table=%d\n", L, M, 16*s.mt, s.splits, s.blocks, int(has_scale_table(L, 1, s.mt, false)));
     }
     for (int L : {10, 11, 12, 13, 14}) for (int P : {1, 2})
         for (int tables = 1; tables <= P; ++tables) exercise(L, 4, P, tables, 0, 0, true);

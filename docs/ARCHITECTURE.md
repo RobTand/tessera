@@ -629,12 +629,12 @@ synchronization, and the process may need to restart before further GPU work.
 
 The block capacity is the WGP count times the smaller of two limits. HIP reports
 the kernel's register and wave limit with zero dynamic LDS. The LDS limit is
-`floor(2 * CU_LDS / dynamic_LDS_bytes)` blocks per WGP. Each compute kernel
-stages the 512-byte FP16 activation-scale table when it has one code table or
-its code tables total at most 8 KiB. At L=14, one table uses 16,896 bytes with
-scales. Two tables use 32,768 bytes and convert scales in registers. These
-sizes leave room in 128 KiB of WGP LDS for seven and four blocks respectively.
-A dump allocates only its code tables.
+`2 * floor(CU_LDS / dynamic_LDS_bytes)` because each block uses one CU.
+Compute kernels stage 512 bytes of FP16 activation scales when the code tables
+total at most 8 KiB or when MT=4 uses one table. At L=14 with one table and
+64 KiB per CU, MT=1 and MT=2 use 16,384 bytes (eight blocks per WGP).
+MT=4 uses 16,896 bytes (six blocks). Two tables use 32,768 bytes (four blocks).
+Dump kernels allocate only their code tables.
 
 The planner prices split traffic per output column and projection. At nominal
 rate four, each of the G groups reads four bytes of words, half a byte of

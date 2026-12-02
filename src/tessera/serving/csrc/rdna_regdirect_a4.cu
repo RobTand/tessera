@@ -201,7 +201,7 @@ __global__ __launch_bounds__(128) void kernel(Params launch, unsigned items) {
     const int first_group = (uint64_t(launch.groups) * slice) >> shift;
     const int last_group = (uint64_t(launch.groups) * (slice + 1)) >> shift;
     auto* scale_table = reinterpret_cast<uint16_t*>(table + NT * size);
-    constexpr bool use_scale_table = has_scale_table(L, NT, Dump);
+    constexpr bool use_scale_table = has_scale_table(L, NT, MT, Dump);
     if constexpr (use_scale_table) {
         scale_table[tid] = e4m3fn_to_fp16_bits(tid);
         scale_table[tid + 128] = e4m3fn_to_fp16_bits(tid + 128);
@@ -431,7 +431,6 @@ inline hipError_t device_shape(int device, int window, int nt, int rows, int rou
         status = hipDeviceGetAttribute(&info.wgps, hipDeviceAttributeMultiprocessorCount, device);
         if (status != hipSuccess) return status;
     }
-    const unsigned bytes = dynamic_lds_bytes(window, nt, dump);
     auto occupancy = [&](int mt) {
         const void* fn = selected_kernel(window, p, nt, mt, dump);
         int& alu = info.alu[fn];
@@ -439,7 +438,7 @@ inline hipError_t device_shape(int device, int window, int nt, int rows, int rou
             status = hipOccupancyMaxActiveBlocksPerMultiprocessor(&alu, fn, 128, 0);
             if (status != hipSuccess) return 0;
         }
-        int blocks = blocks_per_wgp(alu, info.lds_per_cu, bytes);
+        int blocks = blocks_per_wgp(alu, info.lds_per_cu, dynamic_lds_bytes(window, nt, mt, dump));
         if (!blocks) status = hipErrorInvalidConfiguration;
         return blocks;
     };
@@ -453,7 +452,7 @@ inline hipError_t launch(Params p, int projections, int tables, bool dump, hipSt
     const void* fn = selected_kernel(p.window, projections, tables, shape.mt, dump);
     unsigned items = shape.tiles / ((p.rows - 1) / 64 + 1);
     p.capacity = shape.capacity;
-    unsigned bytes = dynamic_lds_bytes(p.window, tables, dump);
+    unsigned bytes = dynamic_lds_bytes(p.window, tables, shape.mt, dump);
     void* args[] = {&p, &items};
     auto status = hipLaunchKernel(fn, dim3(shape.blocks, shape.splits), dim3(128), args, bytes, stream);
     if (status != hipSuccess || shape.splits == 1) return status;
