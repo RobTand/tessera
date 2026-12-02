@@ -41,6 +41,8 @@ a table the reference decoder builds, so the two cannot drift.
 
 from __future__ import annotations
 
+from inspect import signature
+
 import torch
 import triton
 import triton.language as tl
@@ -731,7 +733,29 @@ def _gemv_impl(x, plane_words, offsets, rates, initial, value_table, row_scale, 
 # here before (``vllm-compiled-forward-breaks-lane-hot-paths``).
 
 
-@torch.library.custom_op("tessera_window::decode_fp8_tile", mutates_args=())
+_negative_dispatch = torch.library.Library("tessera_window", "IMPL", "Negative")
+
+
+def _window_op(fn):
+    """Keep PyTorch's Negative fallback from materializing packed wire fields."""
+    op = torch.library.custom_op("tessera_window::" + fn.__name__, fn, mutates_args=())
+    params = signature(fn)
+
+    def negative(*args, **kwargs):
+        bound = params.bind(*args, **kwargs)
+        for name, tensor in bound.arguments.items():
+            if isinstance(tensor, torch.Tensor) and tensor.is_neg():
+                if name in ("x", "value_table", "row_scale"):
+                    bound.arguments[name] = tensor.resolve_neg()
+                else:
+                    require_physical(**{name: tensor})
+        return op(*bound.args, **bound.kwargs)
+
+    _negative_dispatch.impl(fn.__name__, negative)
+    return op
+
+
+@_window_op
 def decode_fp8_tile(
     plane_words: torch.Tensor,
     offsets: torch.Tensor,
@@ -766,7 +790,7 @@ def _(plane_words, offsets, rates, initial, code_table, rows, cols, window_bits,
     return plane_words.new_empty((rows, cols), dtype=torch.uint8)
 
 
-@torch.library.custom_op("tessera_window::decode_value_tile", mutates_args=())
+@_window_op
 def decode_value_tile(
     plane_words: torch.Tensor,
     offsets: torch.Tensor,
@@ -808,7 +832,7 @@ def _(plane_words, offsets, rates, initial, value_table, rows, cols,
     return value_table.new_empty((rows, cols))
 
 
-@torch.library.custom_op("tessera_window::window_gemv", mutates_args=())
+@_window_op
 def window_gemv(
     x: torch.Tensor,
     plane_words: torch.Tensor,
@@ -862,7 +886,7 @@ def _fp8_per_token(x: torch.Tensor):
     return (x.to(torch.float32) / scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn), scale
 
 
-@torch.library.custom_op("tessera_window::window_linear", mutates_args=())
+@_window_op
 def window_linear(
     x: torch.Tensor,
     plane_words: torch.Tensor,
@@ -919,7 +943,7 @@ def _(x, plane_words, offsets, rates, initial, code_table, value_table, row_scal
     return x.new_empty((*x.shape[:-1], rows), dtype=torch.bfloat16)
 
 
-@torch.library.custom_op("tessera_window::window_value_linear", mutates_args=())
+@_window_op
 def window_value_linear(
     x: torch.Tensor,
     plane_words: torch.Tensor,

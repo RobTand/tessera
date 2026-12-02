@@ -7326,7 +7326,9 @@ wire.
 
 Triton reads physical storage. The GEMV and GEMM oracles resolve the activation's lazy negative sign before launch.
 The fused LUT, TCQ and window encoders also give Triton the logical values of borrowed inputs.
-Window and A4 readers reject lazy negative packed metadata by field name or use materialized values.
+Window and A4 readers reject lazy negative packed metadata by field name.
+The five public window operators handle PyTorch's Negative dispatch key before its fallback can copy packed fields.
+They resolve numeric activations, value tables and row scales.
 Wire packers check the destination against the original input views before word preparation.
 They reject a lazy negative destination even for an empty pack.
 They check reused word scratch before clearing or writing either buffer.
