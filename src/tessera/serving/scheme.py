@@ -1248,7 +1248,7 @@ def lane_rate_report(lane: str, rates, contract: "Mapping | None" = None) -> dic
 def wire_facts_of_parsed(parsed) -> dict:
     """The byte-side facts a lane predicate is decided against, off a parsed unit.
 
-    Read from ``unit_artifact.parse_unit_artifact``'s own unit -- the object
+    Read from ``unit_codec.parse_unit_artifact``'s own unit -- the object
     the load path gates on -- and named the way :func:`lane_wire_report` and
     :func:`refuse_unreachable_lane` name them, so an auditor holding bytes and
     a producer holding a plan hand the same four facts to the same rules.
@@ -1756,12 +1756,12 @@ def _parse_container(blob: bytes, declared: Mapping, target: str, device="cpu",
     at the caller, so it passes ``None`` rather than a number it would have to
     invent.
     """
-    from tessera import unit_artifact
+    from tessera.unit_codec import parse_unit_artifact
 
     members = _declared_members(blob, declared, target, expect_bytes)
     parsed = []
     for member, member_q256 in zip(members, declared["role_q256"]):
-        unit = unit_artifact.parse_unit_artifact(member.blob, device=device)
+        unit = parse_unit_artifact(member.blob, device=device)
         geometry = unit.manifest.geometry
         actual = {
             "grid": unit.grid.name, "body": unit.body.name,

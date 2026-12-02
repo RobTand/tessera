@@ -335,3 +335,62 @@ def test_with_zero_row_copies_live_bytes_and_clears_only_the_sentinel():
     assert torch.equal(actual[:-1], x)
     assert torch.equal(actual[-1], torch.zeros_like(x[0]))
     assert cleared == [x.shape[1]]
+
+
+def test_validate_planes_cpu_matches_fragment_stack_rules():
+    planes_dict = _two_expert_planes(0, ((2, 5), (3, 4)))
+    stack = rr.FragmentStack(**planes_dict)
+    good = stack.planes()
+    need_wire, need_hist = rr.validate_planes(0, good)
+    assert need_wire == stack.wire.numel()
+    assert need_hist == stack.hist.numel()
+
+    for bad_packed in (1 | (3 << 4) | (2 << 8), 3 | (6 << 4) | (2 << 8), 3 | (4 << 4) | (5 << 8)):
+        bad = list(good)
+        bad[rr.PAYLOAD_FIELDS.index("rate")] = torch.tensor([bad_packed, int(stack.rate[1])], dtype=torch.int32)
+        with pytest.raises(GrammarError, match="rates|ksa"):
+            rr.validate_planes(0, bad)
+
+    for field in ("expert_word0", "expert_hist0"):
+        bad = list(good)
+        idx = rr.PAYLOAD_FIELDS.index(field)
+        orig = good[idx]
+        bad[idx] = torch.tensor([0, int(orig[1]) + 1], dtype=torch.int64)
+        with pytest.raises(GrammarError, match=field):
+            rr.validate_planes(0, bad)
+
+    short_wire = list(good)
+    short_wire[rr.PAYLOAD_FIELDS.index("wire")] = stack.wire[:-1]
+    with pytest.raises(GrammarError, match="wire"):
+        rr.validate_planes(0, short_wire)
+    short_hist = list(good)
+    short_hist[rr.PAYLOAD_FIELDS.index("hist")] = stack.hist[:-1]
+    with pytest.raises(GrammarError, match="hist"):
+        rr.validate_planes(0, short_hist)
+
+    noncontig_wire = list(good)
+    noncontig_wire[rr.PAYLOAD_FIELDS.index("wire")] = torch.empty(stack.wire.numel() * 2, dtype=torch.int32)[::2]
+    with pytest.raises(GrammarError, match="contiguous"):
+        rr.validate_planes(0, noncontig_wire)
+
+    bad_rows = list(good)
+    bad_rows[rr.PAYLOAD_FIELDS.index("wscale")] = stack.wscale[:, :, :-1]
+    with pytest.raises(GrammarError, match="multiple of 128"):
+        rr.validate_planes(0, bad_rows)
+
+
+def test_regdirect_routed_cu_uses_kernel_assert_not_trap():
+    from pathlib import Path
+
+    src = (Path(rr.__file__).resolve().parent / "serving" / "csrc" / "regdirect_routed.cu").read_text()
+    assert "__trap()" not in src, "device guards must use CUDA_KERNEL_ASSERT with named messages, not __trap()"
+    assert "CUDA_KERNEL_ASSERT(" in src
+    rd_decode_pos = src.index("rd_decode(Params p)")
+    rd_prefill_pos = src.index("rd_prefill(Params p)")
+    forward_pos = src.index("\nvoid forward(")
+    decode_body = src[rd_decode_pos:rd_prefill_pos]
+    prefill_body = src[rd_prefill_pos:forward_pos]
+    for name, body in (("rd_decode", decode_body), ("rd_prefill", prefill_body)):
+        assert "CUDA_KERNEL_ASSERT(" in body, f"{name} missing CUDA_KERNEL_ASSERT"
+        assert "expert_word0 out of wire bounds" in body, f"{name} missing expert_word0 device assert"
+        assert "expert_hist0 out of hist bounds" in body, f"{name} missing expert_hist0 device assert"

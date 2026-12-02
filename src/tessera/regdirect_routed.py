@@ -58,16 +58,27 @@ def _validate_packed_rate(
     return ra, rb, ksa
 
 
-def _require_1d_plane(
+def _require_plane(
     name: str,
     tensor: torch.Tensor,
     dtype: torch.dtype,
-    length: int,
+    device: torch.device,
+    *,
+    length: int | None = None,
 ) -> None:
-    if not isinstance(tensor, torch.Tensor) or tensor.dtype != dtype or tensor.ndim != 1 or tensor.shape[0] != length:
-        got = f"{tensor.dtype} {tuple(tensor.shape)}" if isinstance(tensor, torch.Tensor) else type(tensor).__name__
+    if not isinstance(tensor, torch.Tensor):
+        raise GrammarError(f"{name} must be a torch.Tensor, got {type(tensor).__name__}")
+    if tensor.device != device:
+        raise GrammarError(f"{name} must be on {device}, got {tensor.device}")
+    if tensor.dtype != dtype or tensor.layout != torch.strided:
         dtype_name = str(dtype).removeprefix("torch.")
-        raise GrammarError(f"{name} requires {dtype_name} [{length}], got {got}")
+        raise GrammarError(f"{name} requires strided {dtype_name}, got {tensor.dtype}")
+    if not tensor.is_contiguous():
+        raise GrammarError(f"{name} must be contiguous")
+    if tensor.ndim != 1 or (length is not None and tensor.shape[0] != length):
+        dtype_name = str(dtype).removeprefix("torch.")
+        want = f"[{length}]" if length is not None else "1D"
+        raise GrammarError(f"{name} requires {dtype_name} {want}, got {tensor.dtype} {tuple(tensor.shape)}")
 
 
 def validate_rate_offsets(
@@ -232,22 +243,12 @@ class FragmentStack:
             raise ValueError(f"mode is 0 (gate/up) or 2 (down), got {self.mode}")
         if not 1 <= self.ks <= KS_MAX:
             raise GrammarError(f"ks {self.ks} outside [1, {KS_MAX}]")
-        _require_1d_plane("rate", self.rate, torch.int32, self.experts)
-        _require_1d_plane("expert_word0", self.expert_word0, torch.int64, self.experts)
-        _require_1d_plane("expert_hist0", self.expert_hist0, torch.int64, self.experts)
-        capturing = (
-            any(t.is_cuda for t in (self.rate, self.expert_word0, self.expert_hist0))
-            and torch.cuda.is_current_stream_capturing()
-        )
-        if not capturing:
-            need_wire, need_hist = validate_rate_offsets(
-                self.rate, self.expert_word0, self.expert_hist0,
-                rows=self.rows, ks=self.ks,
-            )
-            if self.wire.numel() < need_wire:
-                raise GrammarError(f"wire has {self.wire.numel()} words, rate profile requires at least {need_wire}")
-            if self.hist.numel() < need_hist:
-                raise GrammarError(f"hist has {self.hist.numel()} words, rate profile requires at least {need_hist}")
+        if not isinstance(self.kperm, torch.Tensor) or self.kperm.ndim != 2 or self.kperm.shape[1] != self.ks * GROUPS[self.mode]:
+            raise GrammarError(f"kperm width does not match ks {self.ks}")
+        validate_planes(self.mode, (
+            self.wire, self.expert_word0, self.hist, self.expert_hist0,
+            self.rate, self.kperm, self.table, self.wscale,
+        ))
         self.zeros = torch.zeros(4096, dtype=torch.uint8, device=self.wire.device)
 
     @property
@@ -287,6 +288,46 @@ def payload_rows_ks(mode: int, payload) -> tuple[int, int, int]:
     """(experts, rows, unit k-steps) of a payload, read off its own planes."""
     kperm, wscale = payload[PAYLOAD_FIELDS.index("kperm")], payload[PAYLOAD_FIELDS.index("wscale")]
     return int(wscale.shape[0]), int(wscale.shape[2]), int(kperm.shape[1]) // GROUPS[mode]
+
+
+def validate_planes(mode: int, payload) -> tuple[int, int]:
+    """Validate packed expert rates, prefix offsets, and wire/hist sizes once on host."""
+    if mode not in GROUPS:
+        raise ValueError(f"mode is 0 (gate/up) or 2 (down), got {mode}")
+    if len(payload) < len(PAYLOAD_FIELDS) - 1:
+        raise GrammarError(f"payload requires at least {len(PAYLOAD_FIELDS) - 1} planes, got {len(payload)}")
+    wire, w0, hist, h0, rate, kperm, table, wscale = payload[:8]
+    if not isinstance(wire, torch.Tensor):
+        raise GrammarError(f"wire must be a torch.Tensor, got {type(wire).__name__}")
+    device = wire.device
+    _require_plane("wire", wire, torch.int32, device)
+    _require_plane("hist", hist, torch.int32, device)
+    if not isinstance(table, torch.Tensor) or table.ndim != 3:
+        raise GrammarError("table must be a 3D tensor [E, NTAB, 16384]")
+    if not isinstance(wscale, torch.Tensor) or wscale.ndim != 3:
+        raise GrammarError("wscale must be a 3D tensor [E, NTAB, rows]")
+    if not isinstance(kperm, torch.Tensor) or kperm.ndim != 2 or kperm.shape[1] % GROUPS[mode] != 0:
+        raise GrammarError("kperm must be a 2D tensor [E, ks * groups]")
+    experts, rows, ks = payload_rows_ks(mode, payload)
+    if int(table.shape[0]) != experts or int(kperm.shape[0]) != experts:
+        raise GrammarError(f"expert count mismatch: table {table.shape[0]}, kperm {kperm.shape[0]}, wscale {experts}")
+    if rows <= 0 or rows % TILE != 0:
+        raise GrammarError(f"rows must be a positive multiple of {TILE}, got {rows}")
+    if not 1 <= ks <= KS_MAX:
+        raise GrammarError(f"ks {ks} outside [1, {KS_MAX}]")
+    _require_plane("rate", rate, torch.int32, device, length=experts)
+    _require_plane("expert_word0", w0, torch.int64, device, length=experts)
+    _require_plane("expert_hist0", h0, torch.int64, device, length=experts)
+    if device.type == "cuda":
+        with torch.cuda.device(device):
+            if torch.cuda.is_current_stream_capturing():
+                raise GrammarError("validate_planes cannot run during CUDA graph capture")
+    need_wire, need_hist = validate_rate_offsets(rate, w0, h0, rows=rows, ks=ks)
+    if wire.numel() < need_wire:
+        raise GrammarError(f"wire has {wire.numel()} words, rate profile requires at least {need_wire}")
+    if hist.numel() < need_hist:
+        raise GrammarError(f"hist has {hist.numel()} words, rate profile requires at least {need_hist}")
+    return need_wire, need_hist
 
 
 def forward(mode: int, payload, geom: Geometry, x_zero_row: torch.Tensor, a_scale: torch.Tensor,

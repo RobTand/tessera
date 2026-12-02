@@ -465,7 +465,7 @@ class ReachParams:
 
     Only spellings that move bytes are ever stored: ``window_seed`` and
     ``window_sigma`` under a WINDOW body, ``channel_sigma`` under a CHANNEL
-    plane (``unit_artifact._normalize_reach`` is the one place that rule
+    plane (``unit_codec._normalize_reach`` is the one place that rule
     lives).  A default spelling (seed 0, spread ``None``) binds nothing, so
     no record is written for it and the manifest keeps the minor it always
     had -- which is what keeps every default artifact byte-identical across

@@ -280,7 +280,7 @@ def test_release_placement_survives_the_bytes_at_every_width(cols, released):
     """The writer's quota and the reader's respread are the same function.
 
     The reader regenerates a whole unit's placement from the *total* alone
-    (``unit_artifact._release_placement``), so the two sides agree only if they
+    (``unit_codec._release_placement``), so the two sides agree only if they
     apportion that total the same way.  Element for element, not as a set and
     not merely as a decode: a placement that recovered the same positions in a
     different order would still be a drift, because the RELEASE plane's codes
@@ -504,17 +504,17 @@ def _blob_with_alphabet_corrupted(corrupt):
     ``corrupt(alphabet_bytes)`` at build time -- hashes, descriptors and the
     terminal all agree with the corrupted bytes, so only *semantic* validation
     can refuse it.  The mixed 2/3 schedule puts two rates on the plane."""
-    import tessera.unit_artifact as unit_artifact
+    from tessera import unit_codec
 
     _, unit = _unit(diagonals=False)
-    real = unit_artifact._forest_planes
+    real = unit_codec._forest_planes
 
     def planes(rates, forests):
         alphabet, descendant = real(rates, forests)
         return corrupt(alphabet), descendant
 
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(unit_artifact, "_forest_planes", planes)
+        patch.setattr(unit_codec, "_forest_planes", planes)
         _, _, blob = build_unit_artifact(
             unit, "alphabet-contradiction", FORESTS, 640, CODE, fixture_id=None
         )
@@ -547,11 +547,11 @@ def test_a_short_alphabet_plane_still_refuses_by_the_totals_not_a_crash():
     own refusal -- the exact plane-totals check -- and the anchor-agreement
     gate must fall through to it: a prefix-agreeing truncation must not turn
     the mismatch reporter into an unnamed IndexError."""
-    import tessera.unit_artifact as unit_artifact
+    from tessera import unit_codec
 
-    alphabet, descendant = unit_artifact._forest_planes((2, 3), FORESTS)
+    alphabet, descendant = unit_codec._forest_planes((2, 3), FORESTS)
     with pytest.raises(GrammarError, match="forest planes hold"):
-        unit_artifact._read_forest_planes((2, 3), alphabet[:-1], descendant)
+        unit_codec._read_forest_planes((2, 3), alphabet[:-1], descendant)
 
 
 @pytest.mark.parametrize("q256,released", [(640, 0), (768, 2000), (256, 500)])
@@ -700,7 +700,7 @@ def test_a_reserved_scale_base_word_on_disk_is_refused_at_read():
     every hash agrees with the reserved word -- so only the reader's own
     scale-domain gate can catch it (tessera#208's audit built exactly this
     artifact and readback held 32 nonfinite weights)."""
-    import tessera.unit_artifact as unit_artifact
+    from tessera import unit_codec
     from tessera.errors import ScaleCodecError
 
     _, unit = _unit(diagonals=False)
@@ -708,7 +708,7 @@ def test_a_reserved_scale_base_word_on_disk_is_refused_at_read():
     with pytest.MonkeyPatch.context() as patch:
         # Simulate the nonconforming writer: disarm the write-side gate, so
         # the artifact carries the reserved word with consistent hashes.
-        patch.setattr(unit_artifact, "require_legal_scale_base",
+        patch.setattr(unit_codec, "require_legal_scale_base",
                       lambda *args, **kwargs: None, raising=False)
         _, _, blob = build_unit_artifact(unit, "reserved-base", FORESTS, 640,
                                          CODE, fixture_id=None)

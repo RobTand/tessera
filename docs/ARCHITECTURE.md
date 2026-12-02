@@ -46,7 +46,8 @@ Re-stamped 2026-12-02 for Ampere E4M3 Triton window operands ([issue 1922](https
 
 On NVIDIA CUDA devices below compute capability `(8, 9)` (including Ampere `sm_80` and `sm_86`), the compact Triton dense (`tessera.window_gemm`) and grouped (`tessera.window_gemm_grouped`) E4M3 kernels compile with `FP8_AS_F16=True`.
 Activations pass as `uint8` views with no `fp8e4nv` kernel argument.
-Both operands decode to exact `float16` values through a process-cached 256-entry per-device lookup table (`e4m3_to_fp16_table`), preserving signed zeros, all 14 subnormals, normals up to `+-448`, and `0x7F`/`0xFF` NaNs before `tl.dot(..., out_dtype=tl.float32)`.
+Both kernels decode E4M3 operands to exact `float16` values through the process-cached 256-entry per-device table (`e4m3_fp16_lut`, built by `e4m3_to_fp16_table`) ([issue 2050](https://github.com/RobTand/tessera/issues/2050)).
+The lookup preserves signed zeros, all 14 subnormals, normals up to `+-448`, and `0x7F`/`0xFF` NaNs before `tl.dot(..., out_dtype=tl.float32)`.
 FP16 MMA accumulation order can differ from native E4M3 MMA.
 On `sm_89+` (including GB10 `sm_121a`), `FP8_AS_F16=False` keeps the native `tl.float8e4nv` decode and `tl.dot` path and allocates no LUT (passing a dummy pointer for the unused LUT argument).
 `uses_fp16_e4m3_operands` reads `tessera.serving.backend.E4M3_MMA_MIN_CAPABILITY` and does not query `get_device_capability` on HIP or non-CUDA devices.
@@ -633,7 +634,7 @@ Each expert must spend exactly its class rung. A per-column (Bresenham) mixed ru
 `kernel_window_gemv.unpack_tile_words` is the inverse of the tile-order repack that the bundles hold.
 The opaque operation `tessera::routed_regdirect_classes` takes nine planes per mode and accepts the two original scratch lists for call compatibility.
 Input weighting requires one route per token. The SwiGLU clamp preserves NaNs in both BF16-rounded projections.
-The native launch checks tensor devices, buffer sizes, strides, alignment and writable overlap before submitting work. `FragmentStack` shares `validate_rate_offsets` with `tessera.sm86_regdirect.prepare`. It checks `rate`, `expert_word0`, and `expert_hist0` shapes and dtypes unconditionally. Outside CUDA graph capture (or on CPU planes), it validates packed rates, exact rate-implied prefix-sum `expert_word0`/`expert_hist0` offsets, and wire/history lengths with `GrammarError`. CUDA planes built during graph capture skip `.tolist()` host syncs. Outside CUDA graph capture, the native launch copies each expert's packed rate, `expert_word0`, and `expert_hist0` to host (synchronizing the launch stream in eager mode) and validates `(ra, rb, ksa)`, exact prefix-sum offsets, and rate-implied wire/history sizes with `TORCH_CHECK`. Device kernels dispatch explicitly over `R in {2, 3, 4, 5}` with a fail-closed guard instead of falling back to R3 (closing [issue 1907](https://github.com/RobTand/tessera/issues/1907)).
+The native launch checks tensor devices, buffer sizes, strides, alignment, and writable overlap before submitting work. Hot `forward()` performs zero host synchronization and zero device-to-host copies in eager or CUDA-graph mode (addressing [issue 2044](https://github.com/RobTand/tessera/issues/2044)). GB10 eager, R2–R5 sweep, and `ptxas` receipts live in `docs/measurements/2026-12-02-regdirect-routed-r2-r5-no-eager-sync.md`. Python `validate_planes` is the single host validator for CPU and CUDA payloads, sharing `validate_rate_offsets` with `tessera.sm86_regdirect.prepare`. It checks plane dtypes, shapes, contiguity, devices, packed rates, exact prefix-sum offsets, and wire/history lengths, raising `GrammarError` uniformly. It refuses CUDA graph capture with `GrammarError` instead of skipping checks. `FragmentStack.__post_init__` and `regdirect_op.bind` call `validate_planes` unconditionally once per payload. Direct native `forward()` callers must call `validate_planes()` themselves because `forward()` does not validate rates or offsets on the host. Device kernels dispatch over `R in {2, 3, 4, 5}` and check rates, `ksa`, `expert_word0`, and `expert_hist0` once per expert transition. Post-loop `CUDA_KERNEL_ASSERT` guards replace `__trap()` and keep 0 B stack and 0 spills across all 12 kernels (closing [issue 1907](https://github.com/RobTand/tessera/issues/1907)). Device assertions catch out-of-bounds reads only; in-bounds wrong offsets execute.
 Only the first route superblock of an active expert writes its decoded weight dump.
 Its resource registry entry holds only streams, events and the tensor-free binding. The LUT planes stay loaded:
 they retire only with a serving default switch, after G3 v2, an end-to-end serve and Rob's approval.
@@ -943,7 +944,7 @@ The final tile contains zero codes outside the declared rows.
 The reference decode returns native E4M3 bytes, with gate rows before up rows.
 It does not apply row scales.
 The byte audit covers encoded BODY bits, fragment words, history size, and decoded bytes for every rate in `FRAGMENT_RATES` (R2 through R5).
-The stage-1 `regdirect_routed` build derives `SUPPORTED_RATES = FRAGMENT_RATES` (`(2, 3, 4, 5)`) and `history_lanes` from `tessera.fragment_wire`. It fails closed with `GrammarError` (Python) or `TORCH_CHECK` (native eager launch) on unsupported rates, three-rate experts, out-of-range k-step splits, or mismatched `expert_word0`/`expert_hist0` prefix offsets before kernel launch.
+The stage-1 `regdirect_routed` build derives `SUPPORTED_RATES = FRAGMENT_RATES` (`(2, 3, 4, 5)`) and `history_lanes` from `tessera.fragment_wire`. Python `validate_planes` fails closed once per payload with `GrammarError` on invalid rates, splits, prefix offsets, buffer sizes, or graph capture. `FragmentStack` and `regdirect_op.bind` call `validate_planes` unconditionally; direct `forward()` callers must call it themselves. Hot `forward()` performs zero host synchronization, and post-loop `CUDA_KERNEL_ASSERT` guards catch out-of-bounds device reads.
 This module does not change the encoder, disk format, or selected serving path.
 
 Re-stamped 2026-10-07 for the producer correction in issue #1018.
@@ -4467,7 +4468,7 @@ serves is captured on CUDA on GB10 and is bound and served there, unstaged;
 what binding removes is the whole population's seal, not the per-unit host copy
 the consumption digest still takes. It does not re-digest. The authenticating comparison against the
 commitment is unmoved: `ActivationSource._require_sealed_unit` takes it at
-every unit the encoder consumes and `cached_unit.tensor_identity` on the
+every unit the encoder consumes and `tensor_digest.tensor_identity` on the
 identity path, so an H edited in place after binding is refused before it
 shapes a byte. Since 2026-09-11 that per-unit digest need not run on the
 encode thread at consumption: sealing a bound source starts a daemon helper
@@ -4475,7 +4476,7 @@ that walks `resident_mapping()` (a read that observes nothing) in roster
 order, stages each CUDA unit through a pinned buffer on its own stream and
 digests it, keeping the digest beside the tensor's signature and an exact
 integer fingerprint of the bytes hashed. At consumption the unit's bytes are
-re-read on the device (`export.device_fingerprint`, one pass and one round
+re-read on the device (`activation_source.device_fingerprint`, one pass and one round
 trip) and the memo is accepted only when signature and fingerprint both
 match; otherwise the unit is digested inline as before. Either way the
 comparison against the commitment is the same comparison. Sealing a bound
@@ -5173,7 +5174,7 @@ field the exporter declares and, for an activation-aware part, the capture's
 identity: the three `HESSIAN_IDENTITY` token fields, the model and sequence
 layout by name, and `activation_aware.hessian.capture_sha256` (tessera#214) --
 `ActivationSource`'s digest of the identity fields, the `CAPTURE_CONTEXT`
-provenance and the per-unit H content through `cached_unit.tensor_identity`.
+provenance and the per-unit H content through `tensor_digest.tensor_identity`.
 
 That seal is memoised (the cache intake asks for `config_block` per unit),
 but the source owns neither the mapping nor the tensors: both are the
@@ -5972,7 +5973,7 @@ completion rung is a byte prefix (`docs/schema/prismaquant.tessera.v1.md`
 bytes and reads it back), and the reader reads every plane at the terminal's
 count -- a shorter S6b refinement, completion depth or release plane means
 what schema §3c item 3 says, every other plane is whole or refused by name
-(`unit_artifact._refuse_partial_planes`). Whether the exporter writes a ladder is a separate
+(`unit_codec._refuse_partial_planes`). Whether the exporter writes a ladder is a separate
 decision, and on today's recipe table (every default rung at `completion=0`)
 there is no rung to shorten: no release note may claim truncatable artifacts,
 and nothing has measured that truncation is worth bytes anywhere
@@ -6021,6 +6022,12 @@ memory-3 `(0o5, 0o7)` — still writes and reads back, research encode/decode of
 any legal pair is untouched (only *publishing* is gated), a WINDOW body binds
 no code and is not checked, and no wire field was added: the eleven legacy
 artifacts under `tests/data/legacy/` re-serialise to identical bytes.
+
+The producer and the fixture encoder use the same linear encoding functions
+in `linear_encoding`. The identity resolver supplies the stamp when
+`unit_codec` builds the manifest. During a fixture build it supplies
+`None`. Control pricing reads the same `wire_recipes` table as the encoder.
+Hessian captures and cached units share the tensor digest in `tensor_digest`.
 
 The third identity is `tessera.encoder_identity.encoder_fixture_id`, and it is
 **derived from behaviour, not declared**: a fixed, tiny fixture set is encoded
@@ -7008,7 +7015,7 @@ per-superblock counts are `grammar.release_quota` of its plane extent -- that to
 at a uniform release density -- which the reader regenerates and the wire
 therefore does not carry. A shard's are the *restriction* of its parent's,
 which no quota reproduces, so they travel as the RELEASE descriptor's
-`PER_SUPERBLOCK` counts. `unit_artifact._as_unit` restored a shard's origin
+`PER_SUPERBLOCK` counts. `unit_codec._as_unit` restored a shard's origin
 and start state and left that vector at its empty default, so a parsed shard
 written out again declared its total at `WHOLE_PLANE` granularity and the
 reader respread it: on the committed 16x512 S6b fixture cut to rows [8, 16) a
@@ -7016,13 +7023,13 @@ descriptor of `(19, 17)` was rewritten as `(36,)`, read back as the quota
 `(18, 18)`, and 19 of 4096 weights moved by up to 0.10546875 -- with **both**
 artifacts parsing clean, which is what made it a wrong-artifact defect and not
 a crash. The reader now restores the vector at the terminal's own boundary
-(`unit_artifact._shard_release_counts`: a terminal is a prefix of the declared
+(`unit_codec._shard_release_counts`: a terminal is a prefix of the declared
 extent, so what it selects is the descriptor's vector with every superblock
 past the cut at zero, never the larger full-extent copy), and the writer
 derives the counts from the `release_index` it is about to write and refuses,
 by name, a shard whose declaration disagrees with that placement or that
 carries releases and declares no counts at all
-(`unit_artifact._release_counts_on_the_wire`) -- refused where the bytes are
+(`unit_codec._release_counts_on_the_wire`) -- refused where the bytes are
 decided, rather than respread by whoever reads them. One rule at both ends:
 the reader refuses the same byte string, so a released shard written at
 `WHOLE_PLANE` granularity by the unfixed path is rejected at acceptance and

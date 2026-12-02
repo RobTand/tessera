@@ -87,7 +87,7 @@ from .errors import (
     PromotionRefusedError,
     TesseraError,
 )
-from .export import rung_ceiling, served_recipe
+from .wire_recipes import rung_ceiling, served_recipe
 from .manifest import BodyKind, ScalePlaneKind, body_rate_cap, scale_plane_terminal_flags
 from .checkpoint_identity import read_serving_manifest
 
