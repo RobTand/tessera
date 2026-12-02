@@ -118,7 +118,8 @@ def host_oracle(tmp_path_factory):
                     "-I", root / "src/tessera/serving/csrc", root / "tests/csrc/test_rdna_regdirect.hip",
                     "-o", so], check=True)
     lib = ctypes.CDLL(str(so))
-    lib.rdna_launch_checks.restype = None
+    lib.rdna_launch_checks.restype = ctypes.c_int
+    lib.rdna_launch_checks.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
     lib.rdna_lds_bytes.restype = ctypes.c_int
     lib.rdna_lds_bytes.argtypes = [ctypes.c_int] * 4
     lib.rdna_wmma_bounds.restype = None
@@ -141,15 +142,17 @@ def test_lds_budget(host_oracle):
             assert lds_bytes(window, tables, arch="gfx1201") == tables * 2 ** window
             assert lds_bytes(window, tables, arch="gfx1151", dump=True) == tables * 2 ** window
             half = tables * 2 ** (window + 1)
-            blocks = min(8, 131072 // half)
-            keep_lut = min(8, 131072 // (half + 512)) == blocks
+            blocks = min(8, 2 * (65536 // half))
+            keep_lut = min(8, 2 * (65536 // (half + 512))) == blocks
             assert lds_bytes(window, tables, arch="gfx1151") == half + 512 * keep_lut
     with pytest.raises(GrammarError, match="integer"):
         resident_bytes(1.5, (4,) * 16, projection_group="down", window_bits=12)
     with pytest.raises(GrammarError, match="tables"):
         lds_bytes(14, 1.0, arch="gfx1201")
 
-    host_oracle.rdna_launch_checks()
+    report = ctypes.create_string_buffer(4096)
+    failures = host_oracle.rdna_launch_checks(report, len(report))
+    assert failures == 0, report.value.decode()
 
 
 def test_build_refusals(monkeypatch):
@@ -193,7 +196,7 @@ def test_read_only_source_staging(monkeypatch, tmp_path):
     assert call["sources"] == [str(build / "rdna_regdirect.cu")]
     assert "--offload-arch=gfx1151" in call["extra_cuda_cflags"]
     source = Path(rd.__file__).parent / "serving" / "csrc"
-    files = ["rdna_regdirect.cu", "rdna_regdirect.cuh", "rdna_wmma.cuh"]
+    files = ["rdna_regdirect.cu", "rdna_regdirect.cuh", "rdna_regdirect_common.cuh", "rdna_wmma.cuh"]
     contents = [(source / name).read_bytes() for name in files]
     assert [(build / name).read_bytes() for name in files] == contents
     assert sha256(b"".join(sha256(data).digest() for data in contents)).hexdigest() in call["name"]
@@ -531,24 +534,23 @@ def test_dense_split_k_matches_one_slice_and_window_replay(host_oracle, comparis
             with RecordPartials() as dense_call:
                 dense = rd.forward(*args)
             splits = dense_call.live_slices()
-            if m <= 32:
-                scratch = dense_call.scratch
-                assert splits == (16 if m <= 8 else 4)
-                assert scratch.shape == (splits, p, m, n)
-                perm = fw.kperm[0].long()
-                for i in range(splits):
-                    groups = perm[i * len(perm) // splits:(i + 1) * len(perm) // splits]
-                    cols = (groups[:, None] * 16 + torch.arange(16)).flatten()
-                    act, mat_slice = x.float()[:m, cols], w[:, :, cols].transpose(1, 2)
-                    comparisons.check(scratch[i], *raw_reference(host_oracle, dot_products(act, mat_slice, arch), 1))
-            else:
-                assert dense_call.scratch is None
+            assert splits >= 2 and splits & (splits - 1) == 0
+            scratch = dense_call.scratch
+            assert scratch is not None and scratch.shape == (splits, p, m, n)
+            perm = fw.kperm[0].long()
+            for i in range(splits):
+                groups = perm[i * len(perm) // splits:(i + 1) * len(perm) // splits]
+                cols = (groups[:, None] * 16 + torch.arange(16)).flatten()
+                act, mat_slice = x.float()[:m, cols], w[:, :, cols].transpose(1, 2)
+                comparisons.check(scratch[i], *raw_reference(host_oracle, dot_products(act, mat_slice, arch), 1))
             ids = torch.zeros(m, 1, device="cuda", dtype=torch.int32)
             with RecordPartials() as routed_call:
                 routed = rd.forward(*args, routing=rd.route(ids, torch.ones_like(ids).float(), 1),
                                     a_row_mode=0, mul_weight=False)
             routed_splits = routed_call.live_slices()
-            assert routed_splits in (1, 2, 4)
+            assert routed_splits >= 1 and routed_splits & (routed_splits - 1) == 0
+            if m <= (16 if m <= 16 else 32 if p == 2 or m <= 32 else 64):
+                assert routed_splits == splits
             if arch == "gfx1201":
                 comparisons.check(routed, single[:m].cpu())
                 comparisons.check(dense, single[:m].cpu())

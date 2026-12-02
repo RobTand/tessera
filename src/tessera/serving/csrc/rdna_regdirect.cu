@@ -19,7 +19,7 @@ struct Params {
     uint16_t* out;
     int experts, table_experts, rows, groups, window, routes, top_k, a_row_mode;
     float limit;
-    int split_target;
+    int split_capacity, wgps, lds_bytes;
     float* partials;
     const uint8_t* x_lo;
     const float* a_scale_lo;
@@ -213,6 +213,17 @@ __device__ __forceinline__ int run_end(const int* prefix, int s, int last, int r
     }
     return lo;
 }
+template<int P, bool Paired>
+__device__ __forceinline__ int routed_live_splits(const Params& p, unsigned items, unsigned tiles, int planned_splits) {
+#if defined(TESSERA_RDNA_GFX11)
+    constexpr bool kGfx11 = true;
+#else
+    constexpr bool kGfx11 = false;
+#endif
+    auto spec = make_split_cost_spec(p.groups, P, p.rows, p.routes, p.wgps, p.split_capacity,
+                                     planned_splits, p.lds_bytes, kGfx11, Paired);
+    return choose_splits<true>(int64_t(items) * tiles, spec);
+}
 #endif
 
 template<int L, int P, int NT, int MT, bool Dump, bool Residual>
@@ -230,8 +241,10 @@ __device__ __forceinline__ void kernel_impl(Params p, unsigned items) {
     int splits = gridDim.y;
     if constexpr (!Dump) if (p.prefix) {
         items = p.prefix[p.experts];
-        splits = routed_slices(int64_t(items) * tiles, p.split_target, splits);
-        if (blockIdx.y >= splits) return;
+        if (splits > 1) {
+            splits = routed_live_splits<P, Residual>(p, items, tiles, splits);
+            if (blockIdx.y >= splits) return;
+        }
     }
     if (!items) return;
     // Give each live M tile an adjacent range of blocks. Each block keeps its expert's LUT.
@@ -449,9 +462,8 @@ __global__ __launch_bounds__(128) void kernel_residual(Params p, unsigned items)
 template<int P, int V>
 __global__ void reduce_splits(Params p, int splits, unsigned chunks) {
 #if defined(TESSERA_RDNA_GFX11) || defined(TESSERA_RDNA_GFX12)
-    if (p.prefix) {
-        int tiles = (p.rows - 1) / 64 + 1;
-        splits = routed_slices(int64_t(p.prefix[p.experts]) * tiles, p.split_target, splits);
+    if (p.prefix && splits > 1) {
+        splits = routed_live_splits<P, false>(p, p.prefix[p.experts], (unsigned(p.rows) + 63) / 64, splits);
         if (splits == 1) return;
     }
     int64_t count = int64_t(p.routes) * p.rows;
@@ -488,9 +500,8 @@ __global__ void reduce_splits(Params p, int splits, unsigned chunks) {
 template<int P, int V>
 __global__ void reduce_splits_paired(Params p, int splits, unsigned chunks) {
 #if defined(TESSERA_RDNA_GFX11) || defined(TESSERA_RDNA_GFX12)
-    if (p.prefix) {
-        int tiles = (p.rows - 1) / 64 + 1;
-        splits = routed_slices(int64_t(p.prefix[p.experts]) * tiles, p.split_target, splits);
+    if (p.prefix && splits > 1) {
+        splits = routed_live_splits<P, true>(p, p.prefix[p.experts], (unsigned(p.rows) + 63) / 64, splits);
         if (splits == 1) return;
     }
     int64_t count = int64_t(p.routes) * p.rows;
@@ -583,7 +594,8 @@ inline hipError_t launch_reducer(Params p, LaunchShape shape, hipStream_t stream
         hipLaunchKernelGGL((reduce_splits<P, V>), dim3(unsigned(blocks < INT32_MAX ? blocks : INT32_MAX)),
                            dim3(128 / V), 0, stream, p, shape.splits, chunks);
     };
-    if (p.rows % 4 == 0 && uintptr_t(p.out) % 8 == 0) reduce(std::integral_constant<int, 4>{});
+    if (p.rows % 4 == 0 && uintptr_t(p.out) % 8 == 0 && uintptr_t(p.partials) % 16 == 0)
+        reduce(std::integral_constant<int, 4>{});
     else reduce(std::integral_constant<int, 1>{});
     return hipGetLastError();
 }
@@ -606,7 +618,9 @@ inline hipError_t launch(Params p, int projections, int tables, bool dump, hipSt
                          LaunchShape shape, int bytes) {
     if (!shape.tiles) return hipSuccess;
     if ((p.x_lo != nullptr) != (p.a_scale_lo != nullptr)) return hipErrorInvalidValue;
-    p.split_target = shape.split_target;
+    p.split_capacity = shape.split_capacity;
+    p.wgps = shape.wgps;
+    p.lds_bytes = bytes;
     bool paired = !dump && split_uses_paired_partials(p.x_lo != nullptr, shape.mt, p.routes, p.prefix != nullptr);
     if (shape.splits > 1 && (!p.partials || (paired && reinterpret_cast<uintptr_t>(p.partials) % alignof(float2) != 0)))
         return hipErrorInvalidValue;
@@ -761,7 +775,8 @@ void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at:
     auto& workgroups = limits.cache[{reinterpret_cast<uintptr_t>(entry), bytes}];
     if (!workgroups)
         C10_HIP_CHECK(resident_workgroups(entry, limits.processors, limits.cu_lds, bytes, workgroups));
-    auto shape = launch_shape(rows, p.routes, e, proj, groups, bm, dump, workgroups, limits.processors);
+    auto shape = launch_shape(rows, p.routes, e, proj, groups, bm, dump, workgroups, limits.processors,
+                              bytes, limits.gfx11, paired);
     TORCH_CHECK(shape.mt == mt, "RDNA launch_shape mt disagrees with selected kernel");
     if (shape.splits > 1) {
         partials = at::empty({shape.splits, proj, p.routes, int64_t(rows) * (paired ? 2LL : 1LL)},
