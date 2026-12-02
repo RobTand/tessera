@@ -209,20 +209,11 @@ void launch_quantize(const __nv_bfloat16 *input, uint8_t *q, uint8_t *sf, float 
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-std::tuple<at::Tensor, at::Tensor, at::Tensor> quantize_impl(
-    at::Tensor x, int64_t terms, at::Tensor is_padding) {
+std::tuple<at::Tensor, at::Tensor, at::Tensor> quantize(at::Tensor x, int64_t terms) {
     TORCH_CHECK(x.is_cuda() && x.scalar_type() == at::kBFloat16 && x.is_contiguous(),
                 "x must be contiguous CUDA BF16");
     TORCH_CHECK(x.dim() == 2 && x.numel() && x.size(1) % 64 == 0 && x.size(0) <= INT_MAX &&
                 terms >= 1 && terms <= 4, "invalid x shape or num_terms");
-    const bool *pad_ptr = nullptr;
-    if (is_padding.defined() && is_padding.numel() > 0) {
-        TORCH_CHECK(is_padding.device() == x.device() && is_padding.is_contiguous() &&
-                    is_padding.scalar_type() == at::kBool && is_padding.dim() == 1 &&
-                    is_padding.size(0) == x.size(0),
-                    "is_padding must be contiguous CUDA bool of shape [rows]");
-        pad_ptr = is_padding.data_ptr<bool>();
-    }
     c10::cuda::CUDAGuard guard(x.device());
     const int rows = x.size(0), k = x.size(1);
     auto q = at::empty({terms, rows, k / 2}, x.options().dtype(at::kByte));
@@ -231,12 +222,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> quantize_impl(
     auto stream = c10::cuda::getCurrentCUDAStream();
     launch_quantize(reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()),
                     q.data_ptr<uint8_t>(), sf.data_ptr<uint8_t>(), a.data_ptr<float>(),
-                    pad_ptr, nullptr, rows, 1, k, terms, x.get_device(), stream);
+                    nullptr, nullptr, rows, 1, k, terms, x.get_device(), stream);
     return {q, sf, a};
-}
-
-std::tuple<at::Tensor, at::Tensor, at::Tensor> quantize(at::Tensor x, int64_t terms) {
-    return quantize_impl(x, terms, at::Tensor());
 }
 
 __device__ uint32_t word(const uint8_t *p) {
@@ -629,6 +616,7 @@ at::Tensor routed_moe(at::Tensor x, at::Tensor topk_ids, at::Tensor topk_weights
                 "x must be contiguous 2-D CUDA BF16 with K % 64 == 0");
     TORCH_CHECK(terms >= 1 && terms <= 4, "invalid num_terms");
     const int64_t m = x.size(0), k = x.size(1);
+    TORCH_CHECK(m <= 65535, "m must be <= 65535");
     TORCH_CHECK(topk_ids.device() == x.device() && topk_ids.is_contiguous() &&
                 topk_ids.dim() == 2 && topk_ids.size(0) == m && topk_ids.size(1) >= 1 &&
                 (topk_ids.scalar_type() == at::kInt || topk_ids.scalar_type() == at::kLong),
@@ -797,7 +785,6 @@ at::Tensor routed_moe(at::Tensor x, at::Tensor topk_ids, at::Tensor topk_weights
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("quantize", &quantize);
-    m.def("quantize_masked", &quantize_impl);
     m.def("gemm", &gemm);
     m.def("routed_moe", &routed_moe);
 }
