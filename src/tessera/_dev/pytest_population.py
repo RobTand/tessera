@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import sys
 from tempfile import NamedTemporaryFile
+import xml.etree.ElementTree as ET
 
 from .surface_publication import POPULATION, digest_bytes, publication_line
 
@@ -12,6 +13,23 @@ ROCPROFILER_REGISTER = "ROCPROFILER_REGISTER_ENABLED"
 _EXIT_STATUS = "TESSERA_PYTEST_EXIT_STATUS"
 SURFACE_SCHEMAS = tuple(f"tessera.test_surface.v{version}" for version in (1, 2, 3))
 FAILURE_COUNTS = ("failed", "error")
+JUNIT_READ_ERRORS = (OSError, ET.ParseError, LookupError, ValueError)
+
+
+def junit_testcases(path):
+    events = iter(ET.iterparse(path, events=("start", "end")))
+    _, root = next(events)
+    if root.tag not in ("testsuite", "testsuites"):
+        raise ValueError("expected a JUnit report")
+    for event, element in events:
+        if event == "end" and element.tag == "testcase":
+            yield element
+
+
+def testcase_outcome(case):
+    if case.find("failure") is not None or case.find("error") is not None:
+        return "failed"
+    return "passed" if case.find("skipped") is None else "skipped"
 
 
 def _counts(population):

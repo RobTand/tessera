@@ -381,6 +381,8 @@ def pytest_unconfigure(config):
         Path(config.getoption('--junitxml')).write_text(
             '<testsuite><testcase file="tests/test_probe.py" classname="tests.test_probe" '
             'name="test_pass" time="0"><failure/></testcase></testsuite>')
+    if report := os.environ.get('PROBE_JUNIT'):
+        Path(config.getoption('--junitxml')).write_text(report)
 
 def record(name, config):
     shard = Path(config.getini('cache_dir')).parent.name
@@ -511,6 +513,28 @@ def test_bazel_runner_reports_failure_in_junit_for_exit_five(tmp_path, probe_pro
     run_bazel_probe(tmp_path, tmp_path / 'empty', path, expected=1, PROBE_SESSION_EXIT='5',
                     PROBE_PROCESS_EXIT='5', PROBE_JUNIT_FAILURE='1', XML_OUTPUT_FILE=str(junit))
     assert '<failure' in junit.read_text()
+
+
+def test_bazel_runner_rejects_executed_cases_for_exit_five(tmp_path, probe_project):
+    probe_project.write_text('def test_pass(): pass\n')
+    path = probe_project.relative_to(tmp_path).as_posix()
+    skipped = ('<testsuite><testcase file="tests/test_probe.py" classname="tests.test_probe" '
+               'name="test_pass" time="0"><skipped/></testcase></testsuite>')
+    assert run_bazel_probe(tmp_path, tmp_path / 'skip-only', path, PROBE_SESSION_EXIT='5',
+                           PROBE_PROCESS_EXIT='5', PROBE_JUNIT=skipped) == {path + '::test_pass': 'skipped'}
+    run_bazel_probe(tmp_path, tmp_path / 'executed', path, expected=2,
+                    PROBE_SESSION_EXIT='5', PROBE_PROCESS_EXIT='5')
+
+
+def test_bazel_runner_publishes_valid_xml_when_pytest_junit_is_truncated(tmp_path, probe_project):
+    import xml.etree.ElementTree as ET
+
+    probe_project.write_text('def test_pass(): pass\n')
+    path = probe_project.relative_to(tmp_path).as_posix()
+    junit = tmp_path / 'public.xml'
+    run_bazel_probe(tmp_path, tmp_path / 'truncated', path, expected=2,
+                    PROBE_JUNIT='<testsuite>', XML_OUTPUT_FILE=str(junit))
+    assert ET.parse(junit).find('.//testcase/error') is not None
 
 
 def test_hosted_summary_preserves_failure_with_invalid_optional_fields(tmp_path):

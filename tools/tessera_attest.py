@@ -60,6 +60,8 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+from contextlib import suppress
+import fcntl
 import hashlib
 import json
 import os
@@ -69,6 +71,7 @@ import shutil
 import signal
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import threading
 import time
 import urllib.request
@@ -930,68 +933,70 @@ def main(argv=None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     args = _parse_args(argv)
     out = Path(args.out).absolute()
-    staging = out.with_name(f".attest-{out.name}")
+    try:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        with out.with_name(f".attest-{out.name}.lock").open("a") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return _attest(args, argv, out)
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        print(f"attestation receipt unavailable: {error}", file=sys.stderr)
+        return 2
+
+
+def _attest(args, argv, out):
     child = interrupted = None
+    cancellable = False
 
     def interrupt(signum, _frame):
         nonlocal interrupted
         if interrupted is None:
             interrupted = signum
-            if child is not None and child.returncode is None:
+            if cancellable:
                 raise _ProbeCancelled
 
     previous = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)}
     try:
         for sig in previous:
             signal.signal(sig, interrupt)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        staging.mkdir(mode=0o700)
-        try:
-            if interrupted is not None:
-                return 128 + interrupted
-            out.unlink(missing_ok=True)
-            staged = staging / "receipt.json"
-            child = subprocess.Popen([sys.executable, str(Path(__file__).resolve()),
-                                      "--receipt-worker", str(staged), *argv],
-                                     start_new_session=True)
-            if interrupted is not None:
-                raise _ProbeCancelled
-            status = child.wait()
-            if interrupted is not None:
-                return 128 + interrupted
-            if status:
-                return 128 - status if status < 0 else status
-            receipt = json.loads(staged.read_bytes())
-            header = receipt["header"]
-            if (receipt["schema"] != SCHEMA
-                    or args.expect_platform and header["measured_platform"] != args.expect_platform):
-                raise ValueError("attestation receipt does not match the request")
-            summary = (f"{out}\n{header['scope_sentence']}\n"
-                       f"platform {header['platform']} (measured {header['measured_platform']}), "
-                       f"qualification {header['qualification']}")
-            problems = [f"  problem: {problem}" for problem in receipt["problems"]]
-            if interrupted is not None:
-                return 128 + interrupted
-            staged.replace(out)
-        except _ProbeCancelled:
+        with TemporaryDirectory(prefix=f".attest-{out.name}-", dir=out.parent) as staging:
             try:
-                os.killpg(child.pid, interrupted)
-            except ProcessLookupError:
-                pass
-            try:
-                child.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                try:
+                if interrupted is not None:
+                    return 128 + interrupted
+                out.unlink(missing_ok=True)
+                staged = Path(staging) / "receipt.json"
+                child = subprocess.Popen([sys.executable, str(Path(__file__).resolve()),
+                                          "--receipt-worker", str(staged), *argv],
+                                         start_new_session=True)
+                cancellable = True
+                if interrupted is not None:
+                    raise _ProbeCancelled
+                # Keep the leader's PID reserved until cancellation signals the whole group.
+                result = os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+                if result.si_code != os.CLD_EXITED:
+                    return 128 + result.si_status
+                if result.si_status:
+                    return result.si_status
+                receipt = json.loads(staged.read_bytes())
+                header = receipt["header"]
+                if (receipt["schema"] != SCHEMA
+                        or args.expect_platform and header["measured_platform"] != args.expect_platform):
+                    raise ValueError("attestation receipt does not match the request")
+                summary = (f"{out}\n{header['scope_sentence']}\n"
+                           f"platform {header['platform']} (measured {header['measured_platform']}), "
+                           f"qualification {header['qualification']}")
+                problems = [f"  problem: {problem}" for problem in receipt["problems"]]
+                staged.replace(out)
+            except _ProbeCancelled:
+                with suppress(ProcessLookupError):
+                    os.killpg(child.pid, interrupted)
+                time.sleep(5)
+                with suppress(ProcessLookupError):
                     os.killpg(child.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                child.wait()
-            return 128 + interrupted
-        finally:
-            shutil.rmtree(staging)
-    except (OSError, ValueError, TypeError, KeyError) as error:
-        print(f"attestation receipt unavailable: {error}", file=sys.stderr)
-        return 2
+                return 128 + interrupted
+            finally:
+                cancellable = False
+                if child is not None:
+                    child.wait()
     finally:
         for sig, handler in previous.items():
             signal.signal(sig, handler)

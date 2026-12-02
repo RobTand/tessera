@@ -34,8 +34,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'src'))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from runtime import checkout_of, prepare_remote_test  # noqa: E402
 from tessera._dev.pytest_population import (  # noqa: E402
-    configure_attempt, decode_controller, has_test_failures, publish_report, pytest_command,
-    require_counts, session_status,
+    JUNIT_READ_ERRORS, configure_attempt, decode_controller, has_test_failures, junit_testcases,
+    publish_report, pytest_command, require_counts, session_status, testcase_outcome,
 )
 sys.path.pop(0)
 
@@ -264,20 +264,29 @@ def publish_tl3b_outcomes(outputs, snapshot, status):
 
 
 def outcomes(junit):
-    """Node ID to passed, skipped or failed, from an xunit1 report."""
+    """Return node outcomes and whether any testcase ran."""
     found = {}
-    for case in ET.parse(junit).iter('testcase'):
+    executed = False
+    for case in junit_testcases(junit):
         filename = case.get('file', '').removeprefix('./')
         module = filename.removesuffix('.py').replace('/', '.')
         classes = case.get('classname', '')[len(module):].lstrip('.').replace('.', '::')
         node = filename + '::' + (classes + '::' if classes else '') + case.get('name', '')
-        if case.find('failure') is not None or case.find('error') is not None:
-            found[node] = 'failed'
-        elif case.find('skipped') is not None:
-            found[node] = 'skipped' if found.get(node) != 'failed' else 'failed'
-        else:
-            found.setdefault(node, 'passed')
-    return found
+        outcome = testcase_outcome(case)
+        executed |= outcome != 'skipped'
+        if outcome == 'passed':
+            found.setdefault(node, outcome)
+        elif found.get(node) != 'failed':
+            found[node] = outcome
+    return found, executed
+
+
+def write_junit_error(junit, path):
+    suite = ET.Element('testsuite', name='pytest', tests='1', errors='1',
+                       failures='0', skipped='0', time='0')
+    case = ET.SubElement(suite, 'testcase', file=path, name='junit_report', time='0')
+    ET.SubElement(case, 'error', message='pytest JUnit report is missing or invalid')
+    ET.ElementTree(suite).write(junit, encoding='utf-8', xml_declaration=True)
 
 
 def budget(root, argument):
@@ -345,6 +354,7 @@ def main():
         environment['TS_TRACE_DIR'], environment['TS_TRACE_ROOT'] = str(trace), str(root)
     started = time.monotonic()
     population = None
+    junit_to_publish = None
     try:
         status = subprocess.run(pytest_command(command), cwd=root, env=environment, check=False).returncode
         try:
@@ -362,13 +372,21 @@ def main():
             print(f'no CPU population for {path}: {error}', file=sys.stderr)
             status = 2 if status in (0, 5) else status
         try:
-            nodes = outcomes(junit)
-        except (OSError, ET.ParseError) as error:
+            nodes, executed = outcomes(junit)
+        except JUNIT_READ_ERRORS as error:
             print(f'no JUnit verdict for {path}: {error}', file=sys.stderr)
+            replacement = scratch / 'junit-error.xml'
+            write_junit_error(replacement, path)
+            junit_to_publish = replacement
             nodes = None
             status = 2 if status in (0, 5) else status
+        else:
+            junit_to_publish = junit
         if nodes is not None and 'failed' in nodes.values() and status in (0, 5):
             status = 1
+        elif nodes is not None and status == 5 and executed:
+            print('pytest reported exit 5 with executed JUnit testcases', file=sys.stderr)
+            status = 2
         if snapshot is not None:
             publish_tl3b_outcomes(outputs, snapshot, status)
         if population is None or nodes is None:
@@ -412,7 +430,8 @@ def main():
         return status
     finally:
         try:
-            publish_report(junit, public_junit)
+            if junit_to_publish is not None:
+                publish_report(junit_to_publish, public_junit)
         finally:
             shutil.rmtree(scratch, ignore_errors=True)
 

@@ -21,6 +21,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import select
 import signal
 import subprocess
 import sys
@@ -344,37 +345,58 @@ def test_cli_refuses_a_masked_probe_failure_with_a_prior_receipt(tmp_path):
     assert not out.exists()
 
 
-def test_cli_forwards_sigterm_and_removes_staging(tmp_path):
+@pytest.mark.parametrize('stop', ['sigterm', 'stubborn-descendant', 'sigkill'])
+def test_cli_forwards_sigterm_and_removes_staging(tmp_path, stop):
     ready, stopped = tmp_path / "ready.json", tmp_path / "stopped"
     (tmp_path / "torch.py").write_text(
-        "import json, os, signal, sys\n"
+        "import json, os, signal, subprocess, sys, time\n"
         "from pathlib import Path\n"
         "from types import SimpleNamespace\n"
         "def stop(signum, frame):\n"
         "    Path(os.environ['PROBE_STOPPED']).touch()\n"
         "    raise SystemExit(128 + signum)\n"
         "def probe():\n"
+        "    if 'PROBE_READY' not in os.environ:\n"
+        "        return False\n"
         "    signal.signal(signal.SIGTERM, stop)\n"
         "    ready = Path(os.environ['PROBE_READY'])\n"
         "    staged = ready.with_suffix('.tmp')\n"
-        "    staged.write_text(json.dumps([os.getpid(), str(Path(sys.argv[2]).parent)]))\n"
+        "    descendant = None\n"
+        "    if os.environ['PROBE_CASE'] == 'stubborn-descendant':\n"
+        "        marker = ready.with_suffix('.descendant')\n"
+        "        descendant = subprocess.Popen([sys.executable, '-c',\n"
+        "            'import signal,sys; from pathlib import Path; signal.signal(signal.SIGTERM, signal.SIG_IGN); '\n"
+        "            'Path(sys.argv[1]).touch(); signal.pause()', str(marker)])\n"
+        "        while not marker.exists():\n"
+        "            time.sleep(0.01)\n"
+        "    staged.write_text(json.dumps([os.getpid(), str(Path(sys.argv[2]).parent),\n"
+        "                                 descendant.pid if descendant else None]))\n"
         "    staged.replace(ready)\n"
         "    while True:\n"
         "        signal.pause()\n"
         "cuda = SimpleNamespace(is_available=probe)\n"
     )
     env = dict(os.environ, PYTHONPATH=os.pathsep.join((str(tmp_path), os.environ.get("PYTHONPATH", ""))),
-               PROBE_READY=str(ready), PROBE_STOPPED=str(stopped))
+               PROBE_READY=str(ready), PROBE_STOPPED=str(stopped), PROBE_CASE=stop)
     out = tmp_path / "receipt.json"
-    parent = subprocess.Popen([sys.executable, str(TOOL), "--out", str(out), "--no-power"], env=env)
-    worker = None
+    command = [sys.executable, str(TOOL), "--out", str(out), "--no-power"]
+    parent = subprocess.Popen(command, env=env, stdout=subprocess.PIPE)
+    worker = descendant = None
     try:
         limit = time.monotonic() + 15
         while not ready.exists():
             assert parent.poll() is None and time.monotonic() < limit
             time.sleep(0.01)
-        worker, staging = json.loads(ready.read_text())
+        worker, staging, descendant = json.loads(ready.read_text())
         assert Path(staging).is_dir()
+        if stop == 'sigkill':
+            parent.kill()
+            assert parent.wait(timeout=15) == -signal.SIGKILL
+            env.pop('PROBE_READY')
+            retry = subprocess.run(command, env=env, capture_output=True, text=True, timeout=15)
+            assert retry.returncode == 0, retry.stderr
+            assert json.loads(out.read_text())['schema'] == attest.SCHEMA
+            return
         parent.terminate()
         assert parent.wait(timeout=15) != 0
         assert stopped.is_file()
@@ -382,6 +404,9 @@ def test_cli_forwards_sigterm_and_removes_staging(tmp_path):
             os.kill(worker, 0)
         assert not Path(staging).exists()
         assert not out.exists()
+        assert select.select([parent.stdout], [], [], 2)[0], 'a descendant kept the output pipe open'
+        assert parent.stdout.read(1) == b''
+        descendant = None
     finally:
         if parent.poll() is None:
             parent.kill()
@@ -391,6 +416,12 @@ def test_cli_forwards_sigterm_and_removes_staging(tmp_path):
                 os.kill(worker, signal.SIGKILL)
             except ProcessLookupError:
                 pass
+        if descendant is not None:
+            try:
+                os.kill(descendant, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        parent.stdout.close()
 
 
 @pytest.mark.parametrize("kind,reads", [

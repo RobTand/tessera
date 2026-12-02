@@ -22,8 +22,8 @@ SOURCE_DIR = TOOL_DIR.parents[1] / 'src'
 sys.path[:0] = [str(TOOL_DIR), str(SOURCE_DIR)]
 from gate_junit import test_name
 from tessera._dev.pytest_population import (
-    configure_attempt, decode_controller, has_test_failures, publish_report, pytest_command,
-    require_counts, session_status,
+    JUNIT_READ_ERRORS, configure_attempt, decode_controller, has_test_failures, junit_testcases,
+    publish_report, pytest_command, require_counts, session_status, testcase_outcome,
 )
 
 
@@ -125,7 +125,9 @@ def _write_budget_warnings(junit, warnings):
     if output is None:
         output = ET.SubElement(suite, 'system-out')
     output.text = (output.text + '\n' if output.text else '') + text
-    tree.write(junit, encoding='utf-8', xml_declaration=True)
+    staged = junit.with_suffix('.warnings.xml')
+    tree.write(staged, encoding='utf-8', xml_declaration=True)
+    staged.replace(junit)
     summary = os.environ.get('GITHUB_STEP_SUMMARY')
     if summary:
         with Path(summary).open('a') as handle:
@@ -247,19 +249,28 @@ def run_plan(plan: dict, *, root: Path, output: Path, junit: Path,
         except (OSError, ValueError) as error:
             session_error = error
         record['verdict'] = 'fail' if 1 in (result.returncode, actual) else None
-        junit_error = None
-        try:
-            # Preserve a recorded failure even if pytest subsequently interrupts
-            # or leaves a truncated report during an internal error.
-            for _, element in ET.iterparse(junit):
-                if element.tag in {'failure', 'error'}:
-                    record['verdict'] = 'fail'
-        except (OSError, ET.ParseError) as error:
-            junit_error = error
+        population_error = None
         try:
             population = record['surface'] = decode_controller(surface.read_bytes())
             if has_test_failures(population):
                 record['verdict'] = 'fail'
+        except (OSError, ValueError) as error:
+            population_error = error
+        junit_error = None
+        executed = False
+        try:
+            # Preserve a recorded failure even if pytest subsequently interrupts
+            # or leaves a truncated report during an internal error.
+            for case in junit_testcases(junit):
+                outcome = testcase_outcome(case)
+                executed |= outcome != 'skipped'
+                if outcome == 'failed':
+                    record['verdict'] = 'fail'
+        except JUNIT_READ_ERRORS as error:
+            junit_error = error
+        try:
+            if population_error is not None:
+                raise population_error
             require_counts(population)
             require_cpu_population(population)
             if record['verdict'] != 'fail':
@@ -269,6 +280,8 @@ def run_plan(plan: dict, *, root: Path, output: Path, junit: Path,
                     raise ValueError(f'pytest process exited {result.returncode}, session exited {actual}')
             if junit_error is not None:
                 raise ValueError(f'JUnit verdict unavailable: {junit_error}')
+            if actual == 5 and executed:
+                raise ValueError('pytest reported exit 5 with executed JUnit testcases')
             if lane == 'torch' and (record['surface']['not_collected'] or
                                     not record['surface']['device'].startswith('torch ')):
                 raise ValueError('torch lane requires torch and zero uncollected modules')
@@ -279,7 +292,7 @@ def run_plan(plan: dict, *, root: Path, output: Path, junit: Path,
             if costs:
                 _write_budget_warnings(junit, costs)
 
-        except (OSError, ValueError, ET.ParseError) as error:
+        except JUNIT_READ_ERRORS as error:
             record['budget'].update(status='unavailable', reason=str(error))
             # A definite test failure remains final even if timing evidence is lost.
             if record['verdict'] != 'fail':

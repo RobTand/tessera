@@ -108,6 +108,41 @@ def test_hosted_gate_checks_surface_after_pytest_returns_zero(tmp_path, monkeypa
     assert code == expected
 
 
+@pytest.mark.parametrize(('status', 'failed', 'xml', 'expected'), [
+    pytest.param(1, 0, '<?xml version="1.0" encoding="invalid-encoding"?><testsuite/>',
+                 1, id='unknown-xml-encoding'),
+    pytest.param(0, 1, '<?xml version="1.0" encoding="invalid-encoding"?><testsuite/>',
+                 1, id='controller-failure-before-invalid-xml'),
+    pytest.param(5, 0, '<testsuite><testcase file="tests/test_a.py" classname="tests.test_a" '
+                 'name="test_one" time="0"/></testsuite>', 75, id='executed-with-exit-five'),
+    pytest.param(5, 0, '<testsuite><testcase file="tests/test_a.py" name="tests/test_a.py">'
+                 '<skipped/></testcase></testsuite>', 0, id='module-skip-with-exit-five'),
+])
+def test_hosted_gate_checks_junit_without_losing_the_controller_verdict(
+        tmp_path, monkeypatch, status, failed, xml, expected):
+    from types import SimpleNamespace
+
+    runner = load('gate_run')
+    monkeypatch.setattr(runner, '_budget_policy', lambda *args: {'seconds': 20, 'slow': {}})
+    plan = {'selected': [{'lane': 'torch', 'path': 'tests/test_a.py', 'estimated_seconds': 1}]}
+    def execute(command, *, env, **kwargs):
+        output = dict(arg.split('=', 1) for arg in command if arg.startswith(('--junitxml=', '--surface-json=')))
+        Path(output['--junitxml']).write_text(xml)
+        Path(output['--surface-json']).write_text(json.dumps({
+            'schema': 'tessera.test_surface.v3', 'role': 'population', 'cuda': False,
+            'cuda_surface': {'executed': 0}, 'device': 'torch CPU',
+            'counts': {'failed': failed, 'error': 0}, 'not_collected': [], 'skip_reasons': {}}))
+        Path(env['TESSERA_PYTEST_EXIT_STATUS']).write_text(str(status))
+        Path(env['GATE_COLLECTION_DIR'], 'collection.gw0.json').write_text('{"collected":["tests/test_a.py"]}')
+        return SimpleNamespace(returncode=status)
+    out = tmp_path / 'result.json'
+    assert runner.run_plan(plan, root=tmp_path, output=out, junit=tmp_path / 'junit.xml',
+                           workers=1, affinity={0}, execute=execute) == expected
+    result = json.loads(out.read_text())
+    assert result['verdict'] == {0: 'pass', 1: 'fail', 75: None}[expected]
+    assert result['surface']['counts']['failed'] == failed
+
+
 def test_enforced_budget_cannot_be_disabled(tmp_path):
     runner = load('gate_run')
     subprocess.run(['git', 'init', '-q', str(tmp_path)], check=True)

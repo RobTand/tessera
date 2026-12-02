@@ -5155,18 +5155,18 @@ value the caller sets. Each attempt gets a private report directory. The
 entrypoint records the return value only after `pytest.main()` returns.
 This includes pytest's unconfigure hooks. Success requires exit 0 from both
 the process and the entrypoint, and
-integer zeros for both failure counts in the controller report. The CPU
-gates also accept matching exit 5 for an empty shard with collection evidence.
+integer zeros for both failure counts in the controller report. The CPU gates
+require a JUnit report with zero executed testcases to accept matching exit 5.
 A positive failure count in a new controller report stays final if the other
 count is missing. Native receipt directories retain each attempt's reports
 and worker shares. The parent publishes the controller report at the path
 named in the launch and announces the digest of the published bytes.
 
-The standalone attestation CLI reserves the output path with an exclusive
-staging directory. It starts the HIP probe in a child process and forwards
-termination signals to the child's process group. The parent waits for the
-child, checks the new receipt before publication, and removes the staging
-directory.
+The standalone attestation CLI locks a sibling file and creates a staging
+directory for the attempt. The kernel releases the lock when the parent exits.
+The parent forwards termination to the probe process group and gives it time
+to stop. It then kills any remaining group members before it reaps the leader.
+On success, the parent checks the new receipt before publication.
 
 That publication line has **one home**, `tessera._dev.surface_publication`:
 `tests/conftest.py` writes it from there and `tools/merge_suite.py` reads it
