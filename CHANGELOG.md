@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-02 E2M1 WINDOW rung coverage (contract v71, #1805)
+
+WINDOW readers now publish `allowable_rungs`. The E2M1 reader accepts q128 through q1024 on its span-1 LUT16 L14 wire.
+The four E2M1 serving cells retain their R896 route census.
+
 ## Issue #1575: benchmark import context
 
 The benchmark does not require a standalone file-spec import.
