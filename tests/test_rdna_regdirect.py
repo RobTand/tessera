@@ -170,6 +170,13 @@ def test_build_refusals(monkeypatch):
         rd._extension(SimpleNamespace(is_cuda=True, device="cuda:0"))
 
 
+def test_read_only_source_staging(monkeypatch, tmp_path):
+    from tessera import rdna_regdirect as rd
+    from _rdna_staging_check import assert_stages_and_hashes_transitive_includes
+
+    assert_stages_and_hashes_transitive_includes(rd, monkeypatch, tmp_path)
+
+
 @pytest.mark.parametrize("limit", [float("nan"), -float("inf"), 0., -1.])
 def test_rejects_invalid_limit(monkeypatch, limit):
     from tessera import rdna_regdirect as rd

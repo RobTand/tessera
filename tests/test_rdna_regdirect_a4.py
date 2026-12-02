@@ -154,6 +154,12 @@ def test_api_validation_and_loader(rd, monkeypatch):
     )
 
 
+def test_read_only_source_staging(rd, monkeypatch, tmp_path):
+    from _rdna_staging_check import assert_stages_and_hashes_transitive_includes
+
+    assert_stages_and_hashes_transitive_includes(rd, monkeypatch, tmp_path)
+
+
 def live():
     torch = pytest.importorskip("torch")
     from tessera.rdna_quant import probed_platform_token

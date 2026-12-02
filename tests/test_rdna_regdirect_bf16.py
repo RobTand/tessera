@@ -207,6 +207,12 @@ def test_loader_and_input_boundary(rd, monkeypatch):
         rd.token_sum_shared(x, x.float(), 1)
 
 
+def test_read_only_source_staging(rd, monkeypatch, tmp_path):
+    from _rdna_staging_check import assert_stages_and_hashes_transitive_includes
+
+    assert_stages_and_hashes_transitive_includes(rd, monkeypatch, tmp_path)
+
+
 def test_routing_peak_and_capture(rd):
     torch = pytest.importorskip("torch")
     ids = torch.full((64, 1), 2, dtype=torch.int32)

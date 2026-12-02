@@ -31,6 +31,17 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "_rdna_staging_check",
+    srcs = [
+        "_rdna_staging_check.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:rdna_quant",
+    ],
+)
+
+ts_py_library(
     name = "_routed_classes_plugin_fixture",
     srcs = [
         "_routed_classes_plugin_fixture.py",
@@ -1954,6 +1965,7 @@ ts_py_library(
         ":files/fixtures",
         "_endpoint_fixture.py",
         "_endpoint_runtime_fixture.py",
+        "_rdna_staging_check.py",
         "_routed_classes_plugin_fixture.py",
         "accounting_source_support.py",
         "artifact_fixtures.py",
@@ -10107,6 +10119,7 @@ ts_py_library(
     data = [
         "_endpoint_fixture.py",
         "_endpoint_runtime_fixture.py",
+        "_rdna_staging_check.py",
         "_routed_classes_plugin_fixture.py",
         "accounting_source_support.py",
         "artifact_fixtures.py",
@@ -16870,7 +16883,10 @@ ts_py_library(
         "test_rdna_quant_contract.py",
     ],
     data = [
-        "//src/tessera:files",
+        "//src/tessera:serving/csrc/rdna_quant.cu",
+        "//src/tessera:serving/csrc/rdna_quant.cuh",
+        "//src/tessera:serving/csrc/rdna_wmma.cuh",
+        "//src/tessera:serving/runtime_contract.json",
         "csrc/test_rdna_primitives.hip",
     ],
     deps = [
@@ -16879,9 +16895,6 @@ ts_py_library(
         "//src/tessera:alphabet",
         "//src/tessera:fp8",
         "//src/tessera:rdna_quant",
-        "//src/tessera:rdna_regdirect",
-        "//src/tessera:rdna_regdirect_a4",
-        "//src/tessera:rdna_regdirect_bf16",
     ],
 )
 
@@ -16951,6 +16964,7 @@ ts_py_library(
         "//src/tessera:lane_planes",
         "//src/tessera:rdna_quant",
         "//src/tessera:rdna_regdirect_a4",
+        ":_rdna_staging_check",
         ":window_lut_reference",
         ":window_pack_reference",
     ],
@@ -16999,6 +17013,7 @@ ts_py_library(
         "//src/tessera:kernel_window_gemv",
         "//src/tessera:rdna_quant",
         "//src/tessera:rdna_regdirect_bf16",
+        ":_rdna_staging_check",
         ":window_pack_reference",
     ],
 )
@@ -17022,6 +17037,7 @@ ts_py_library(
         "//src/tessera:rdna_fragment_wire",
         "//src/tessera:rdna_regdirect",
         "//src/tessera:wire",
+        ":_rdna_staging_check",
     ],
 )
 
