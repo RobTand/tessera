@@ -547,3 +547,65 @@ def test_glm_per_rank_pricing_matches_the_measured_load_bench():
     assert fp8 == 1_628_183_832
     manifest_before = 7_257_194_496
     assert manifest_before // tp > 1.9 * bf16
+
+
+@pytest.mark.parametrize("q256", [448, 896, 1024])
+@pytest.mark.parametrize("tp_size", [1, 2])
+def test_e2m1_routed_owner_matches_exported_accounting(monkeypatch, q256, tp_size):
+    """Priced == served for TESSERA_NVFP4 routed MoE: gs13 and gs2 (+8 B), no counter table."""
+    from fractions import Fraction
+    from tessera import routed_fused_e2m1 as fp4
+    from tessera.compact_prep import WindowLutUnit
+    from tessera.native_window_moe import WindowUnitAxis
+    from tessera.serving import nvfp4_moe_route
+
+    hidden, inter, experts = 512, 512, 2
+    layouts = []
+    cuts = {}
+    for group, projections in MOE_GROUP_PROJECTIONS.items():
+        rows, cols = (inter, hidden) if group == "w13" else (hidden, inter)
+        rates = bresenham_rate_schedule(Fraction(q256, 128), cols, cap=8)
+        for projection in projections:
+            for expert in range(experts):
+                full = {"group": group, "projection": projection, "rows": rows, "cols": cols,
+                        "rates": rates, "window_bits": WINDOW_BITS}
+                layouts.append(full)
+                cuts[group, projection, expert] = export.routed_unit_rank_cut(full, tp_size, 0)
+
+    axes = {group: WindowUnitAxis(experts, roles, family="e2m1")
+            for group, roles in MOE_GROUP_PROJECTIONS.items()}
+    for (group, projection, expert), cut in cuts.items():
+        rows, cols, rates = cut["rows"], cut["cols"], cut["rates"]
+        rep = pack_bitstream(torch.zeros((rows // 2, cols), dtype=torch.int64), rates)
+        unit = WindowLutUnit(
+            rep=rep, codes=torch.zeros(1 << WINDOW_BITS, dtype=torch.uint8),
+            scale_plane=torch.zeros(rows * cols // 32, dtype=torch.uint8),
+            scale_lut=torch.zeros(16, dtype=torch.uint8), global_scale=1.0,
+            window_bits=WINDOW_BITS, rows=rows, cols=cols, arity=2, half=16,
+            initial_state=torch.zeros(cols, dtype=torch.int32), row_offset=0)
+        axes[group].put(projection, expert, unit)
+
+    classes = [{"start": 0, "end": experts, "q256": {"w13": [q256, q256], "w2": [q256]}}]
+    bundles = nvfp4_moe_route._window_bundles(axes, experts, classes)
+    # Only CUDA admission and native compiler loading are suppressed; the real
+    # FusedRoutedE2M1MoE constructor builds the retained CPU tables and scales.
+    monkeypatch.setattr(fp4, "fused_routed_e2m1_supported", lambda *_args: None)
+    monkeypatch.setattr(fp4, "_ext", lambda: None)
+    owner = fp4.FusedRoutedE2M1MoE.from_bundles(
+        bundles.gate, bundles.up, bundles.down, gs13=2.0, gs2=4.0)
+    actual = _distinct_storage_bytes([tensor for _name, tensor in owner.named_tensors()])
+    assert actual == owner.resident_bytes()
+    assert not hasattr(owner, "counters")
+    assert "routed_fused.counters" not in dict(owner.named_tables())
+
+    priced = export.routed_stack_resident_bytes(
+        "TESSERA_NVFP4", experts, layouts, expert_classes=classes, native_library=None,
+        tp_size=tp_size, tp_rank=0)
+    expected_tables = (
+        3 * serving_parts.routed_window_part_resident_bytes(experts)
+        + sum(routed_fused_unit_bytes(WINDOW_BITS, cut["cols"], family="TESSERA_NVFP4")
+              for cut in cuts.values())
+        + 8  # gs13 and gs2 static input scales only
+    )
+    assert priced[1] == expected_tables
+    assert sum(priced) == actual

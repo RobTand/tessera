@@ -1573,8 +1573,7 @@ def _e2m1_stack_resident_bytes(experts: int, layouts, *, tp_size: int = 1,
 
     Each projection owns its packed words, scale plane and code table.
     E2M1 adds run pairs, descriptors and FP32 ratios per projection.
-    It adds per-part run offsets, two static input scales and two counters
-    per stack.
+    It adds per-part run offsets and two static input scales per stack.
     """
     from tessera.window_geometry import TILE_ROWS
 
@@ -1602,7 +1601,7 @@ def _e2m1_stack_resident_bytes(experts: int, layouts, *, tp_size: int = 1,
     if refused:
         raise SystemExit("the fused E2M1 stack has unequal expert schedules or gate/up strides")
     stack_total = len(parts) * routed_window_part_resident_bytes(experts)
-    return units_total, stack_total + fused_total + 16  # gs13, gs2 and the retained two-element counter table
+    return units_total, stack_total + fused_total + 8  # gs13 and gs2 static input scales
 
 
 def check_native_class_geometry(record, *, fit_tp_size=1, allow_unserveable=False, overrides=None):

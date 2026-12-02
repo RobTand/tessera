@@ -10,7 +10,7 @@ def audit(text, target):
     if f'amdgcn-amd-amdhsa--{target}"' not in text:
         raise ValueError(f"missing {target} code object")
     records = re.findall(r"^  - \.args:.*?(?=^  - \.args:|^amdhsa\.|^\.\.\.)", text, re.M | re.S)
-    variants, errors = set(), []
+    variants, reducers, errors = set(), set(), []
     opcode = "v_wmma_f32_16x16x16_bf16"
     print("target,kernel,static_LDS,private_bytes,SGPR_spills,VGPR_spills,VGPRs,wave_size,WMMA")
     for record in records:
@@ -21,6 +21,9 @@ def audit(text, target):
         if resources != [0]*4 or fields["wavefront_size"] != "32":
             errors.append(f"{name}: LDS,private,SGPR spills,VGPR spills={resources}, wave={fields['wavefront_size']}")
         match = re.search(r"regdirect_bf166kernelILi(\d+)ELi(\d+)ELi(\d+)ELb([01])ELb([01])", name)
+        reducer = re.search(r"reduce_splitsILi(\d+)ELi(\d+)", name)
+        if reducer:
+            reducers.add(tuple(map(int, reducer.groups())))
         body = text.split("\n" + name + ":", 1)[1].split("\n\t.size\t" + name + ",", 1)[0]
         instructions = set(re.findall(r"^\s+(v_wmma_\w+)\s", body, re.M))
         compute = False
@@ -28,13 +31,19 @@ def audit(text, target):
             variant = tuple(map(int, match.groups()))
             variants.add(variant)
             compute = variant[3] == 0
+        nt_widths = re.findall(r"^\s*(?:global|flat)_load_(\w+)\b[^\n]*\b(?:TH_LOAD_NT\w*|nt|slc)\b", body, re.M)
+        stream_words = target == "gfx1201" and compute and variant[2] == 1
+        if bool(nt_widths) != stream_words or set(nt_widths) - {"b32", "dword"}:
+            errors.append(f"{name}: wrong non-temporal word-load policy on {target}")
         if instructions != ({opcode} if compute else set()):
             errors.append(f"{name}: unexpected WMMA instructions {instructions}")
         print(target, name, *resources, fields["vgpr_count"], fields["wavefront_size"],
               opcode if compute else "-", sep=",")
     expected = {(p, nt, mt, dump, routed) for p in (1, 2) for nt in range(1, p+1) for dump in (0, 1)
                 for mt in ((1,) if dump else (1, 2, 4) if p == 1 else (1, 2))
-                for routed in ((0,) if dump or mt == 4 else (0, 1))}
+                for routed in ((0,) if dump else (0, 1))}
+    if reducers != {(p, v) for p in (1, 2) for v in (1, 4)}:
+        errors.append(f"unexpected Split-K reducers: {reducers}")
     if variants != expected:
         errors.append(f"missing or unexpected variants: {variants ^ expected}")
     if errors:
@@ -56,7 +65,13 @@ def main():
         if not args.compile_only:
             binary = Path(tmp) / "test_rdna_regdirect_bf16"
             subprocess.run([*flags, "-o", binary], check=True)
-            subprocess.run([binary, args.target], check=True)
+            result = subprocess.run([binary, args.target], stdout=subprocess.PIPE, text=True)
+            print(result.stdout, end="", flush=True)
+            result.check_returncode()
+            if args.target == "gfx1201" and not re.search(
+                r"^PASS exact_comparisons=([1-9]\d*) banded_comparisons=0 total_comparisons=\1\s*\Z", result.stdout, re.M
+            ):
+                raise ValueError("gfx1201 requires banded_comparisons=0 in the live PASS summary")
 
 
 if __name__ == "__main__":
