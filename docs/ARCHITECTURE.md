@@ -7334,6 +7334,7 @@ A destination may use a gap between strided input elements. It cannot overlap an
 They give Triton contiguous words, column offsets and permutations after the overlap check.
 They reject a lazy negative destination even for an empty pack.
 They check reused word scratch before clearing or writing either buffer.
+The compact A4 loader checks all seven factory slots before it stages input bytes or writes any slot.
 The compact loader checks its window destination before staging BODY bytes. Each rate group writes its own slice, including padding.
 
 

@@ -191,21 +191,30 @@ def _span2_point_kernel(words, out, cols, groups_per_col, col0, col_bits,
     tl.store(out + j * out_bytes_per_col + k, acc.to(tl.uint8), mask=mask)
 
 
+def require_destination(field, out, size, dtype, device, **inputs):
+    require_physical(**{field: out})
+    if out.numel() != size or out.dtype != dtype:
+        raise GrammarError(f"{field}: destination is {out.numel()} x {out.dtype}, "
+                           f"the packer writes {size} x {dtype}")
+    target = torch.device(device)
+    if target.type == "cuda" and target.index is None:
+        target = torch.device("cuda", torch.cuda.current_device())
+    if out.device != target:
+        raise GrammarError(f"{field}: destination must be on {target}")
+    require_disjoint(field, out, **inputs)
+
+
+def select_size(cols, groups_per_col):
+    return cols * (groups_per_col + 1) + 8
+
+
 def _pack_buffers(plane, scratch, words, out, out_factory, field, size, device, **indices):
     """Check original storage before preparing words or clearing the select pad."""
     if out is None and out_factory is not None:
         out = out_factory(field, size, torch.uint8)
     if out is not None:
-        require_physical(**{field: out})
-        if out.numel() != size or out.dtype != torch.uint8:
-            raise GrammarError(f"{field}: destination is {out.numel()} x {out.dtype}, "
-                               f"the packer writes {size} x {torch.uint8}")
-        target = torch.device(device)
-        if target.type == "cuda" and target.index is None:
-            target = torch.device("cuda", torch.cuda.current_device())
-        if out.device != target:
-            raise GrammarError(f"{field}: destination must be on {target}")
-        require_disjoint(field, out, plane=plane, words=words, **indices, **_word_scratch(scratch))
+        require_destination(field, out, size, torch.uint8, device, plane=plane, words=words,
+                            **indices, **_word_scratch(scratch))
     require_physical(**indices)
     if words is None:
         words = _plane_words(plane, scratch, **indices)
@@ -232,7 +241,7 @@ def pack_span2_select_cuda(plane: torch.Tensor, *, cols: int, groups_per_col: in
     ``groups_per_col`` the cut's shape.  Returns uint8
     ``[cols * groups_per_col + 8]`` -- the destination's own trailing slack.
     """
-    size = cols * (groups_per_col + 1) + 8
+    size = select_size(cols, groups_per_col)
     words, out = _pack_buffers(plane, scratch, words, out, out_factory, "select", size, device)
     total = cols * groups_per_col
     if total:

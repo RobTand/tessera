@@ -287,7 +287,15 @@ def test_encoded_span2_unit_matches_the_packer_whole(span2_blob):
     from tessera.compact_prep import prepare_span2_compact
 
     wire = parse_compact_wire(span2_blob, device="cuda", name="w")
-    _assert_planes_equal(prepare_span2_compact(wire), _old_whole(span2_blob, "w"))
+    expected = _old_whole(span2_blob, "w")
+    _assert_planes_equal(prepare_span2_compact(wire), expected)
+
+    def slot(name, size, dtype):
+        return torch.empty(size, dtype=dtype, device="cuda")
+
+    direct = prepare_span2_compact(wire, out_factory=slot, scratch={})
+    direct["lut_bytes"] = direct["lut_bytes"].view(torch.uint8)
+    _assert_planes_equal(direct, expected)
 
 
 @cuda

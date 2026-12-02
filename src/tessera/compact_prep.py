@@ -463,74 +463,65 @@ def prepare_span2_compact(wire: CompactWire, *, rows=None, cols=None,
     per = span * rate + span - 1
     col_bits = (steps_total // span) * per
     cols_local = c1 - c0
-    body = _plane_u8(metadata.chunks[PlaneKind.BODY], device, scratch, "body")
-    # One byte-reversed word view per wire, shared by the three packers: each
-    # packer rebuilding it was two extra full-plane passes per wire, and the
-    # kernels only read it.
-    words = kw.plane_words(body, scratch)
+    half = int(metadata.manifest.geometry.half_weights)
     if on_layout is not None:
-        # Asked before any destination is written, so a geometry the axis
-        # already committed is refused without touching a slot.
-        on_layout(rows_local, cols_local, rate, arity, code.memory,
-                  int(metadata.manifest.geometry.half_weights))
-    select = kw.pack_span2_select_cuda(
-        body, cols=cols_local, groups_per_col=pairs_local // 8, col0=c0,
-        col_bits=col_bits, pair0=s0 // span, per=per, device=device,
-        scratch=scratch, words=words,
-        out_factory=(lambda _field, size, dtype: out_factory("select", size, dtype))
-        if out_factory is not None else None)
-    state = _tcq_cut_state(metadata, s0, c0, c1, device, scratch)
-    if state is not None:
-        _write_select_pad(select, state, cols_local, pairs_local, code.memory)
-    label = kw.pack_span2_label_cuda(
-        body, cols=cols_local, groups_per_col=pairs_local // 4, col0=c0,
-        col_bits=col_bits, pair0=s0 // span, per=per, label_off=rate,
-        device=device, scratch=scratch, words=words,
-        out_factory=(lambda _field, size, dtype: out_factory("label", size, dtype))
-        if out_factory is not None else None)
-    wid = rate - 1
-    point = kw.pack_span2_point_cuda(
-        body, cols=cols_local, groups_per_col=(steps_local * wid) // 8, col0=c0,
-        col_bits=col_bits, step0=s0, per=per, rate=rate,
-        steps_per_col=steps_local, device=device, scratch=scratch, words=words,
-        out_factory=(lambda _field, size, dtype: out_factory("point", size, dtype))
-        if out_factory is not None else None)
+        on_layout(rows_local, cols_local, rate, arity, code.memory, half)
     scale_lut = metadata.scale_lut
     label_lut, _subset_lut = lp.build_span2_luts(forest, code, device)
-    nibbles = _compact_scale_nibbles(
-        metadata, r0=r0, r1=r1, c0=c0, c1=c1, device=device, scratch=scratch)
     lut_bytes = lp.lut_scale_bytes(scale_lut, device)
     subset_nibbles = lp.build_subset_nibbles(forest, code, device)
     from .kernel_a4 import build_code_nibbles
 
     code_nibbles = build_code_nibbles(subset_nibbles, 1 << (rate - 1), arity)
+    select_groups = pairs_local // 8
+    label_groups = pairs_local // 4
+    point_groups = steps_local * (rate - 1) // 8
+    slots = {}
     if out_factory is not None:
-        # Write the stored fields into their destination slots, once.  The LUT
-        # plane's slot is e4m3-typed like ``A4Unit.lut_bytes`` (the kernels and
-        # the dense bundles read it that way); its bytes are written through a
-        # uint8 view, exactly the byte reinterpretation the allocating path
-        # performs in ``A4Unit.from_prepared``.
-        dest = {}
-        for field, tensor, dtype in (
-            ("nibbles", nibbles, torch.uint8),
-            ("lut_bytes", lut_bytes, torch.float8_e4m3fn),
-            ("label_lut", label_lut, torch.int32),
-            ("code_nibbles", code_nibbles, torch.uint8),
+        # Acquire all slots before a packer or a scratch copy can change any of them.
+        inputs = dict(scale_lut=scale_lut, shard_state=metadata.shard_state)
+        if scratch is not None:
+            inputs.update(body=scratch.get("body"), scale_refine=scratch.get("scale_refine"),
+                          **kw._word_scratch(scratch))
+        for field, size, dtype in (
+            ("select", kw.select_size(cols_local, select_groups), torch.uint8),
+            ("label", cols_local * label_groups, torch.uint8),
+            ("point", cols_local * point_groups, torch.uint8),
+            ("nibbles", rows_local // 2 * (cols_local // half), torch.uint8),
+            ("lut_bytes", lut_bytes.numel(), torch.float8_e4m3fn),
+            ("label_lut", label_lut.numel(), label_lut.dtype),
+            ("code_nibbles", code_nibbles.numel(), code_nibbles.dtype),
         ):
-            slot = out_factory(field, tensor.numel(), dtype)
-            if slot.numel() != tensor.numel() or slot.dtype != dtype:
-                raise GrammarError(
-                    f"{field}: destination is {slot.numel()} x {slot.dtype}, "
-                    f"the prepared field is {tensor.numel()} x {dtype}")
-            if dtype is torch.float8_e4m3fn:
-                slot.view(torch.uint8).copy_(tensor.view(torch.uint8))
-            else:
-                slot.copy_(tensor)
-            dest[field] = slot
-        nibbles, label_lut = dest["nibbles"], dest["label_lut"]
-        lut_bytes_view, code_nibbles = dest["lut_bytes"], dest["code_nibbles"]
-    else:
-        lut_bytes_view = lut_bytes
+            slot = out_factory(field, size, dtype)
+            kw.require_destination(field, slot, size, dtype, device, **inputs, **slots)
+            if slot.ndim != 1:
+                raise GrammarError(f"{field}: the expert slot must be flat")
+            slots[field] = slot
+
+    body = _plane_u8(metadata.chunks[PlaneKind.BODY], device, scratch, "body")
+    words = kw.plane_words(body, scratch)
+    select = kw.pack_span2_select_cuda(
+        body, cols=cols_local, groups_per_col=select_groups, col0=c0,
+        col_bits=col_bits, pair0=s0 // span, per=per, device=device,
+        scratch=scratch, words=words, out=slots.get("select"))
+    state = _tcq_cut_state(metadata, s0, c0, c1, device, scratch)
+    if state is not None:
+        _write_select_pad(select, state, cols_local, pairs_local, code.memory)
+    label = kw.pack_span2_label_cuda(
+        body, cols=cols_local, groups_per_col=label_groups, col0=c0,
+        col_bits=col_bits, pair0=s0 // span, per=per, label_off=rate,
+        device=device, scratch=scratch, words=words, out=slots.get("label"))
+    point = kw.pack_span2_point_cuda(
+        body, cols=cols_local, groups_per_col=point_groups, col0=c0,
+        col_bits=col_bits, step0=s0, per=per, rate=rate,
+        steps_per_col=steps_local, device=device, scratch=scratch, words=words, out=slots.get("point"))
+    nibbles = _compact_scale_nibbles(
+        metadata, r0=r0, r1=r1, c0=c0, c1=c1, device=device, scratch=scratch)
+    if slots:
+        nibbles = slots["nibbles"].copy_(nibbles)
+        lut_bytes = slots["lut_bytes"].copy_(lut_bytes.view(torch.float8_e4m3fn))
+        label_lut = slots["label_lut"].copy_(label_lut)
+        code_nibbles = slots["code_nibbles"].copy_(code_nibbles)
     return {
         "kind": "span2",
         "select": select, "label": label, "point": point,
@@ -543,10 +534,7 @@ def prepare_span2_compact(wire: CompactWire, *, rows=None, cols=None,
         "memory": code.memory, "half": int(metadata.manifest.geometry.half_weights),
         "subset_nibbles": subset_nibbles,
         "code_nibbles": code_nibbles,
-        # The stored LUT plane, as e4m3 bytes: a factory slot is a uint8 view
-        # of the axis's e4m3 buffer, the allocating path is the byte tensor
-        # ``A4Unit.from_prepared`` views.
-        "lut_bytes": lut_bytes_view,
+        "lut_bytes": lut_bytes,
     }
 
 
