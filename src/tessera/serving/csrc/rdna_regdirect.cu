@@ -253,7 +253,7 @@ __device__ __forceinline__ void kernel_impl(Params p, unsigned items) {
     int physical = p.table_experts == 1 ? 0 : e;
     auto src = p.tables + int64_t(physical) * NT * size;
     #pragma clang loop unroll(disable)
-    for (int i = tid * 16; i < NT * size; i += 128 * 16) {
+    for (int i = tid * 16; i < NT * size; i += launch_threads * 16) {
         if constexpr (sizeof(Entry) == 1) {
             __builtin_memcpy(__builtin_assume_aligned(table + i, 16), __builtin_assume_aligned(src + i, 16), 16);
         } else {
@@ -265,7 +265,7 @@ __device__ __forceinline__ void kernel_impl(Params p, unsigned items) {
     }
     if constexpr (act_lut) {
         table[NT * size + tid] = e4m3fn_to_fp16_bits(tid);
-        table[NT * size + tid + 128] = e4m3fn_to_fp16_bits(tid + 128);
+        table[NT * size + tid + launch_threads] = e4m3fn_to_fp16_bits(tid + launch_threads);
     }
     __syncthreads();
     const int available = end - begin;
@@ -439,12 +439,12 @@ __device__ __forceinline__ void kernel_impl(Params p, unsigned items) {
 }
 
 template<int L, int P, int NT, int MT, bool Dump>
-__global__ __launch_bounds__(128) void kernel(Params p, unsigned items) {
+__global__ __launch_bounds__(launch_threads) void kernel(Params p, unsigned items) {
     kernel_impl<L, P, NT, MT, Dump, false>(p, items);
 }
 
 template<int L, int P, int NT>
-__global__ __launch_bounds__(128) void kernel_residual(Params p, unsigned items) {
+__global__ __launch_bounds__(launch_threads) void kernel_residual(Params p, unsigned items) {
     kernel_impl<L, P, NT, 1, false, true>(p, items);
 }
 
@@ -568,7 +568,7 @@ inline Kernel kernel_for(int window, int projections, int tables, int mt, bool d
 
 inline hipError_t resident_workgroups(Kernel entry, int processors, int cu_lds, int bytes, int& count) {
     int alu;
-    auto status = hipOccupancyMaxActiveBlocksPerMultiprocessor(&alu, entry, 128, 0);
+    auto status = hipOccupancyMaxActiveBlocksPerMultiprocessor(&alu, entry, launch_threads, 0);
     if (status != hipSuccess) return status;
     count = processors * blocks_per_wgp(alu, cu_lds, bytes);
     return count ? hipSuccess : hipErrorInvalidConfiguration;
@@ -617,7 +617,7 @@ inline hipError_t launch(Params p, int projections, int tables, bool dump, hipSt
     if (!entry) return hipErrorInvalidValue;
     void* args[] = {&p, &shape.items};
     auto status = hipLaunchKernel(reinterpret_cast<const void*>(entry), dim3(shape.blocks, shape.splits),
-                                  dim3(128), args, bytes, stream);
+                                  dim3(launch_threads), args, bytes, stream);
     if (status != hipSuccess || shape.splits == 1) return status;
     if (paired)
         return projections == 1 ? launch_reducer_paired<1>(p, shape, stream)
