@@ -43,41 +43,56 @@ _LOCK_CONFLICTS = (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES)
 if "_TRANSIENT_FILES" not in globals():
     _TRANSIENT_FILES: set[FileIO] = set()
     _FD_LOCK = Lock()
+    _FORK_GENERATION = 0
     _WORKSPACES: dict[tuple[Path, int], Path] = {}
+
+    def _release_after_fork():
+        global _FORK_GENERATION
+        _FORK_GENERATION += 1
+        _FD_LOCK.release()
 
     def _close_inherited_guards():
         for handle in _TRANSIENT_FILES:
             handle.close()
         _TRANSIENT_FILES.clear()
-        _FD_LOCK.release()
+        _release_after_fork()
 
-    os.register_at_fork(before=_FD_LOCK.acquire, after_in_parent=_FD_LOCK.release,
+    os.register_at_fork(before=_FD_LOCK.acquire, after_in_parent=_release_after_fork,
                         after_in_child=_close_inherited_guards)
+
+
+def _close_transient_file(handle: FileIO, pid: int):
+    interrupt = None
+    while True:
+        try:
+            if os.getpid() == pid:
+                with _FD_LOCK:
+                    handle.close()
+                    _TRANSIENT_FILES.discard(handle)
+            break
+        except KeyboardInterrupt as error:
+            # FileIO.close is idempotent, even if the fd was reused.
+            interrupt = error
+    if interrupt is not None:
+        raise interrupt
 
 
 @contextmanager
 def _transient_file(path: Path, mode: str):
-    pid, handle = os.getpid(), None
-    try:
-        # Pair each descriptor change with its registry update before fork.
-        with _FD_LOCK:
+    while True:
+        pid, generation, handle = os.getpid(), _FORK_GENERATION, None
+        try:
             handle = FileIO(path, mode)
-            _TRANSIENT_FILES.add(handle)
-        yield handle
-    finally:
-        if handle is not None and os.getpid() == pid:
-            interrupt = None
-            while True:
-                try:
-                    with _FD_LOCK:
-                        handle.close()
-                        _TRANSIENT_FILES.discard(handle)
-                    break
-                except KeyboardInterrupt as error:
-                    # FileIO.close is idempotent, even if the fd was reused.
-                    interrupt = error
-            if interrupt is not None:
-                raise interrupt
+            with _FD_LOCK:
+                # A fork during open may inherit this handle before registration.
+                if generation != _FORK_GENERATION:
+                    continue
+                _TRANSIENT_FILES.add(handle)
+            yield handle
+            return
+        finally:
+            if handle is not None:
+                _close_transient_file(handle, pid)
 
 
 def clear_stale_baton(build_directory) -> bool:
