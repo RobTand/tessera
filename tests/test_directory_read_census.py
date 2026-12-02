@@ -6,7 +6,7 @@ import subprocess
 
 import pytest
 
-from tessera._dev.source_dependencies import file_imports, source_execution_modules
+from tessera._dev.source_dependencies import _Scanner, file_imports, source_execution_modules
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -30,7 +30,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # directories exist only at run time; neither has a repository base.
 # tessera#1701 deleted guarded_reexport, whose ast.parse call marked the resolver as
 # source-executing, so its existing caller-based reads now count: source_dependencies.py
-# :532 (base.glob) and :758 (os.scandir). ast.walk no longer counts as a directory walk.
+# uses base.glob and os.scandir. ast.walk no longer counts as a directory walk.
 _UNNAMED_DIRECTORY_READ_MODULES = 117
 _UNNAMED_DIRECTORY_READ_SITES = 172
 
@@ -51,11 +51,12 @@ def _unnamed_directory_reads(root):
         names[path] = '.'.join(parts[:-1] if parts[-1] == '__init__' else parts)
         for start in range(len(parts)):
             spellings['.'.join(parts[start:])].add(path)
-    executing = source_execution_modules(trees, names, lambda spelling: tuple(sorted(spellings.get(spelling, ()))))
+    scans = {path: _Scanner.scan(tree, path, names[path]) for path, tree in trees.items()}
+    executing = source_execution_modules(trees, names, lambda name: sorted(spellings.get(name, ())), scanners=scans)
     found = {}
     for path, tree in trees.items():
         lines = []
-        file_imports(tree, path, root, executes_source=path in executing, unnamed=lines)
+        file_imports(tree, path, root, executes_source=path in executing, unnamed=lines, scanner=scans[path])
         if lines:
             found[path.relative_to(root).as_posix()] = lines
     return found

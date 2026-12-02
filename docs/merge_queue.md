@@ -17,11 +17,12 @@ start using PrismaBuild again under the recorded Flux migration exception.
    repository. Use a closing reference only when the PR completes the issue.
 3. Wait for the `branch rule` check and `pr-gate` to pass.
 
-Classic branch protection requires `branch rule` only (until the first real
-batch has run `gate`, it still requires `pure`). Mergify applies classic
-required checks to your pull request and to the batch draft. Both checks skip
-branch rule 12 on an authenticated Mergify draft, so the draft is judged by
-`gate`. `pure` still runs on every pull request and inside `gate`.
+Classic branch protection requires `branch rule` only. Mergify applies classic
+required checks to your pull request and to the batch draft. `branch rule`
+skips branch rule 12 on an authenticated Mergify draft, so the draft is judged
+by `gate`. `pure` runs only on `v*` tag pushes (before `publish`) and on fork
+PR opens, reopens, and pushes; same-repo PRs and Mergify drafts run the
+no-torch proofs in `Boundary` and the selected bytes tests in `Bazel`.
 
 ## Queue and dequeue
 

@@ -111,17 +111,16 @@ def test_workflow_keeps_boundary_proofs_and_branch_check_separate():
 
 def test_artifact_secrets_are_step_scoped_and_required():
     text = (ROOT / '.github/workflows/gate.yml').read_text()
+    assert 'secrets.MERGIFY_TOKEN' not in text
     for line in text.splitlines():
-        if 'secrets.BUILDBUDDY_API_KEY' in line or 'secrets.MERGIFY_TOKEN' in line:
+        if 'secrets.BUILDBUDDY_API_KEY' in line:
             assert line.startswith('          ') and not line.startswith('           ')
     scans = [step for step in re.split(r'\n      - ', text) if 'id: artifact_scan\n' in step]
     assert len(scans) == 2
     for step in scans:
         assert '        env:\n' in step
-        for name in ('BUILDBUDDY_API_KEY', 'MERGIFY_TOKEN'):
-            assert f'{name}: ${{{{ secrets.{name} }}}}' in step
-            # --require scans the value and rejects a missing or empty key.
-            assert f'--require {name}' in step
+        assert 'BUILDBUDDY_API_KEY: ${{ secrets.BUILDBUDDY_API_KEY }}' in step
+        assert '--require BUILDBUDDY_API_KEY' in step
 
 
 def test_fork_prs_skip_artifact_scans_and_uploads_with_a_reason():

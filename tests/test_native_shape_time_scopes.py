@@ -77,7 +77,6 @@ ROUTED_PAIR = ("tessera.routed_fused.FusedRoutedWindowMoE.__call__",
 
 @pytest.fixture(scope="module")
 def routed_stack(tmp_path_factory):
-    import torch
     from tessera.alphabet import E4M3_GRID
     from tessera.export import encode_linear_planes
     from tessera.fused_frame import pack_fused
@@ -89,8 +88,8 @@ def routed_stack(tmp_path_factory):
         for index, (group, name, rows, columns) in enumerate(projections):
             generator = torch.Generator().manual_seed(1136 + 101 * storage + index)
             weight = torch.randn(rows, columns, generator=generator) * 0.02
-            exported, _, _ = encode_linear_planes(weight, grid=E4M3_GRID, q256=ROUTED_Q256,
-                                                  name=name, verify=False)
+            exported, _, _ = encode_linear_planes(
+                weight, grid=E4M3_GRID, q256=ROUTED_Q256, name=name, verify=False, scale_refit=0)
             blobs[(storage, group, name)] = pack_fused([(name, rows, exported.blob)])
     tmp_path = tmp_path_factory.mktemp("routed-stack")
     groups = {}
