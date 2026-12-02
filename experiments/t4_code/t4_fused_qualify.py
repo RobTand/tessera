@@ -620,7 +620,7 @@ def routed_cells(args, q, blobs, frames, tp_size, rank):
             mode0_out = torch.empty(routes, inter, dtype=torch.bfloat16, device="cuda")
             def fn0():
                 owner._launch(0, xq, sfa, routing_tables, a_row_mode=0, mul_weight=False,
-                              limit=float("inf"), out=mode0_out, counter=0)
+                              limit=float("inf"), out=mode0_out)
                 return mode0_out
             act = ((gu[:, :inter] / (1 + torch.exp(-gu[:, :inter]))) * gu[:, inter:]).to(torch.bfloat16)
             want0 = act[routing_tables.flat_sorted.long()]
@@ -666,7 +666,7 @@ def routed_cells(args, q, blobs, frames, tp_size, rank):
                 fn0()
                 qact, sact = owner._quantized(mode0_out, owner.gs2)
                 owner._launch(2, qact, sact, routing_tables, a_row_mode=1, mul_weight=True,
-                              limit=float("inf"), out=route_rows, counter=1)
+                              limit=float("inf"), out=route_rows)
                 return fixed_token_sum(route_rows, m, args.top_k)
             staged = fnchain_stage().clone()
             def chain_numeric(got):
