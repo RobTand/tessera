@@ -121,6 +121,11 @@ def dot_bounds(oracle, acts, weights, arch, splits):
     return dot, (lo, hi)
 
 
+def add_residual(high, low, scale, active):
+    add = active & (((scale != 0) & (low != 0)) | ~scale.isfinite() | ~low.isfinite())
+    return torch.where(add, high + low * scale, high)
+
+
 def two_term_reference(w, sw, hi, sh, lo, sl, active, ids, rw, mode, limit, *,
                        arch, splits=1, oracle=None, exp_device="cuda"):
     """Compute exact reference output and (on gfx1151) the probe-derived one's-complement BF16 bounds."""
@@ -157,8 +162,7 @@ def two_term_reference(w, sw, hi, sh, lo, sl, active, ids, rw, mode, limit, *,
         if lo_f32 is not None and act_e.any():
             sl_e = sl_flat[idx][None, :, None]
             lo_dot, lo_band = dot_bounds(oracle, lo_f32[idx], w_e, arch, splits)
-            add_mask = act_e & ((sl_e != 0) | (lo_dot != 0))
-            dot = torch.where(add_mask, dot + lo_dot * sl_e, dot)
+            dot = add_residual(dot, lo_dot, sl_e, act_e)
         scaled = dot * sw_e
         if p == 1:
             out[flat] = (scaled[0] * rw_flat).bfloat16()
@@ -174,10 +178,10 @@ def two_term_reference(w, sw, hi, sh, lo, sl, active, ids, rw, mode, limit, *,
             t_hi_hi = torch.maximum(hi_lo * sh_e, hi_hi * sh_e)
             if lo_band is not None:
                 lo_lo, lo_hi = lo_band
-                t_lo_lo = torch.minimum(lo_lo * sl_e, lo_hi * sl_e)
-                t_lo_hi = torch.maximum(lo_lo * sl_e, lo_hi * sl_e)
-                comb_lo = torch.where(act_e, t_hi_lo + t_lo_lo, t_hi_lo)
-                comb_hi = torch.where(act_e, t_hi_hi + t_lo_hi, t_hi_hi)
+                lo_min = torch.where(sl_e < 0, lo_hi, lo_lo)
+                lo_max = torch.where(sl_e < 0, lo_lo, lo_hi)
+                comb_lo = add_residual(t_hi_lo, lo_min, sl_e, act_e)
+                comb_hi = add_residual(t_hi_hi, lo_max, sl_e, act_e)
             else:
                 comb_lo, comb_hi = t_hi_lo, t_hi_hi
             sc_lo = torch.minimum(comb_lo * sw_e, comb_hi * sw_e)
@@ -218,19 +222,8 @@ def reference(w, sw, acts, ids, rw, mode, limit, *, exp_device="cuda"):
     return out
 
 
-def active_rows(ids, experts, dense, *, bm=None):
-    counts = ids.flatten().bincount(minlength=experts)
-    if dense:
-        mt_one = len(ids) <= 16
-    else:
-        if bm is None:
-            peak = int(counts.max().item()) if len(counts) else 0
-            bm = 32 if peak > 16 else 16
-        mt_one = bm == 16
-    # Group by expert in sorted output order. Only the last short tile can use its high rows.
-    return torch.cat([torch.arange(int(count)) >= int(count) - int(count) % 16
-                      if mt_one and 0 < count % 16 <= 8 else torch.zeros(int(count), dtype=torch.bool)
-                      for count in counts])
+def active_rows(ids):
+    return torch.ones(ids.numel(), dtype=torch.bool, device=ids.device)
 
 
 def fixture_scales(rows, *, positive=False):
@@ -243,7 +236,7 @@ def check_case(args, w, sw, ids, rw, mode, dense, *, arch, oracle, comparisons,
                positive=False, require_split=False):
     p, n, k = w.shape[1:]
     routing = None if dense else rd.route(ids.cuda(), rw.cuda(), len(w))
-    bm = None if dense else rd._routed_bm(routing, p)
+    bm = None if dense else rd._routed_bm(routing, p, paired=True)
     rows = len(ids) if mode == 0 else ids.numel()
     hi, lo = (torch.randint(1, 7, (2, rows, k)) if positive else torch.randint(-6, 7, (2, rows, k))).to(torch.float8_e4m3fn)
     sh, sl = fixture_scales(rows, positive=positive)
@@ -266,11 +259,10 @@ def check_case(args, w, sw, ids, rw, mode, dense, *, arch, oracle, comparisons,
     if require_split:
         assert pair_splits > 1, f"expected multi-slice Split-K for P={p} K={k} routes={ids.numel()}, got splits={pair_splits}"
 
-    active = active_rows(ids, len(w), dense, bm=bm)
-    paired_expected = (len(ids) <= 8 if dense else bm == 16) and ids.numel() > 0
+    active = active_rows(ids)
     for rec in (zero_rec, pair_rec):
         if rec.scratch is not None:
-            assert rec.scratch.shape[-1] == n * (2 if paired_expected else 1)
+            assert rec.scratch.shape[-1] == 2 * n
 
     no_active = torch.zeros_like(active)
     single_ref = two_term_reference(
@@ -294,16 +286,9 @@ def check_case(args, w, sw, ids, rw, mode, dense, *, arch, oracle, comparisons,
     exact, banded, peak = comparisons.check(actual, *pair_ref)
     if positive:
         assert banded == 0, f"positive-only fixture had {banded} banded comparisons"
-    if active.any():
-        assert not torch.equal(single.cpu(), actual.cpu())
-    print(f"P={p} K={k} routes={ids.numel()} mode={mode} dense={dense} splits={pair_splits} "
+    assert (single.view(torch.int16) != actual.view(torch.int16)).any(dim=1).all()
+    print(f"P={p} K={k} routes={ids.numel()} mode={mode} dense={dense} bm={bm} splits={pair_splits} "
           f"residual_routes={int(active.sum())} exact={exact} banded={banded} peak_bf16_ulps={peak}", flush=True)
-
-
-def quantize(x):
-    scale = x.abs().amax(1, keepdim=True) / torch.finfo(torch.float8_e4m3fn).max
-    scale = torch.where(scale == 0, 1., scale)
-    return (x / scale).to(torch.float8_e4m3fn), scale
 
 
 def time_pair(calls):
@@ -333,11 +318,10 @@ def measure():
         ids = (torch.arange(16) % 4).reshape(8, 2)
         rw = torch.rand(ids.shape)
         routing = rd.route(ids.cuda(), rw.cuda(), len(w))
-        x = torch.randn((8 if mode == 0 else 16), 1024).bfloat16().float()
-        hi, sh = quantize(x)
-        lo, sl = quantize(x - hi.float() * sh)
-        inputs = (*args, hi.cuda(), sh.cuda())
-        pair = dict(x_lo=lo.cuda(), a_scale_lo=sl.cuda())
+        x = torch.randn((8 if mode == 0 else 16), 1024, dtype=torch.bfloat16)
+        hi, sh, lo, sl = rd.rdna_quant.e4m3_per_row_unfloored_t2(x.cuda())
+        inputs = (*args, hi, sh)
+        pair = dict(x_lo=lo, a_scale_lo=sl)
         options = dict(routing=routing, a_row_mode=mode, limit=7.)
         calls = [lambda: rd.forward(*inputs, **options), lambda: rd.forward(*inputs, **options, **pair)]
         teacher = reference(w, sw, x.double(), ids, rw, mode, options["limit"]).double()
@@ -345,6 +329,21 @@ def measure():
         us = time_pair(calls)
         print(f"P={p} routed_BF16_RMSE hi={errors[0]} pair={errors[1]} "
               f"reduction_pct={100*(1-errors[1]/errors[0]):.4f} median_us hi={us[0]} pair={us[1]}", flush=True)
+
+
+DENSE_ROWS = (1, 4, 8, 9, 16, 17, 32, 33, 65)
+
+
+def check_row_placement(projections):
+    args, _, _ = fixture(1, projections, 67, 112, positive=True)
+    # Two BF16 midpoints round down with amax=448. Both FP8 terms are nonnegative.
+    row = torch.tensor([448., 1.0625, 1.3125, 0.] * 28, device="cuda", dtype=torch.bfloat16) * 2.**-12
+    hi, sh, lo, sl = rd.rdna_quant.e4m3_per_row_unfloored_t2(row[None].repeat(DENSE_ROWS[-1], 1))
+    assert lo.float().min() == 0 and lo.float().max() > 0
+    baseline = rd.forward(*args, hi[:1], sh[:1], x_lo=lo[:1], a_scale_lo=sl[:1]).view(torch.int16)
+    for m in DENSE_ROWS[1:]:
+        actual = rd.forward(*args, hi[:m], sh[:m], x_lo=lo[:m], a_scale_lo=sl[:m]).view(torch.int16)
+        assert torch.equal(actual, baseline.expand_as(actual)), (projections, m)
 
 
 def main():
@@ -359,12 +358,13 @@ def main():
     for k in (112, 560):  # Seven groups use one slice. 35 groups use multiple slices for short shapes.
         for p in (1, 2):
             case = fixture(1, p, 67, k)
-            for m in (1, 4, 8, 9, 16, 17):
+            for m in DENSE_ROWS:
                 ids = torch.zeros((m, 1), dtype=torch.long)
                 check_case(*case, ids, torch.ones(ids.shape), 0, True,
                            arch=args.arch, oracle=oracle, comparisons=comparisons)
     # Positive-only fixtures must remain strictly bit-exact even on gfx1151.
     for p in (1, 2):
+        check_row_placement(p)
         pos_case = fixture(1, p, 67, 560, positive=True)
         ids = torch.zeros((4, 1), dtype=torch.long)
         check_case(*pos_case, ids, torch.ones(ids.shape), 0, True,
@@ -377,8 +377,6 @@ def main():
         assert (signed.view(torch.int16) == -32768).all()
         nan = rd.forward(*case, zero, scale, x_lo=torch.full_like(zero, 127), a_scale_lo=scale)
         assert nan.isnan().all()
-    # Mixed active/inactive experts on bm=16 (peak<=16) for both single-slice and routed Split-K,
-    # plus wider routed tiles (bm=32 and bm=64) that fall back cleanly to single-term.
     routed_cases = [
         ([8, 9, 15, 2], (112, 560)),
         ([8, 9, 21, 2], (112,)),
@@ -395,14 +393,13 @@ def main():
                     check_case(*case, ids, rw, mode, False,
                                arch=args.arch, oracle=oracle, comparisons=comparisons,
                                require_split=(counts == [8, 9, 15, 2] and k == 560))
-    # Under graph capture, route() sizes bm from ceil(routes/experts), so [24, 2, 1, 1] stays on bm=16
-    # and expert 0 exercises the multi-tile tail branch (tile 0: 24->single, tile 1: 8->two-term).
+    # Capture uses ceil(routes / experts) = 7. Expert zero spans three paired tiles.
     tail_counts = [24, 2, 1, 1]
     tail_ids = torch.repeat_interleave(torch.arange(len(tail_counts)), torch.tensor(tail_counts))
     tail_ids = tail_ids[torch.randperm(len(tail_ids))].reshape(-1, 2)
     tail_rw = torch.randint(1, 16, tail_ids.shape).float() / 16
-    tail_active = active_rows(tail_ids, len(tail_counts), False, bm=16)
-    assert int(tail_active.sum()) == 12
+    tail_active = active_rows(tail_ids)
+    assert int(tail_active.sum()) == tail_ids.numel()
     tail_ids_d, tail_rw_d = tail_ids.cuda(), tail_rw.cuda()
     for p in (1, 2):
         case_args, w, sw = fixture(len(tail_counts), p, 67, 112)
@@ -418,6 +415,7 @@ def main():
         with torch.cuda.graph(graph):
             cap_routing = rd.route(tail_ids_d, tail_rw_d, len(w))
             assert rd._routed_bm(cap_routing, p) == 16
+            assert rd._routed_bm(cap_routing, p, paired=True) == 8
             cap_single = rd.forward(*case_args, hi_d, sh_d, routing=cap_routing, a_row_mode=0, limit=3.125)
             cap_actual = rd.forward(*case_args, hi_d, sh_d, routing=cap_routing, a_row_mode=0, limit=3.125,
                                     x_lo=lo_d, a_scale_lo=sl_d)
@@ -433,12 +431,8 @@ def main():
         )
         comparisons.check(cap_single, *single_ref)
         exact, banded, peak = comparisons.check(cap_actual, *pair_ref)
-        order = tail_ids.flatten().argsort(stable=True)
-        row_idx = order if p == 1 else torch.arange(len(order))
-        # Expert 0 tile 0 (sorted 0..15) stays single-term; expert 0 tail tile (sorted 16..23) gets two-term.
-        assert torch.equal(cap_single.cpu()[row_idx[:16]], cap_actual.cpu()[row_idx[:16]])
-        assert not torch.equal(cap_single.cpu()[row_idx[16:24]], cap_actual.cpu()[row_idx[16:24]])
-        print(f"CAPTURED_TAIL P={p} K=112 routes={tail_ids.numel()} bm=16 residual_routes={int(tail_active.sum())} "
+        assert (cap_single.view(torch.int16) != cap_actual.view(torch.int16)).any(dim=1).all()
+        print(f"CAPTURED_TAIL P={p} K=112 routes={tail_ids.numel()} bm=8 residual_routes={int(tail_active.sum())} "
               f"exact={exact} banded={banded} peak_bf16_ulps={peak}", flush=True)
     counts = comparisons.counts
     print(f"PASS arch={args.arch} exact_comparisons={counts['exact_comparisons']} "

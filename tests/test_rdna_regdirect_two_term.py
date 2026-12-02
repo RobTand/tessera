@@ -1,4 +1,4 @@
-"""Check two-term FP8 idle-row residual packing, WMMA partner derivation, Split-K invariants, and checker bounds."""
+"""Check paired FP8 tiles, WMMA partner coordinates, Split-K geometry and bounds."""
 import os
 from pathlib import Path
 import subprocess
@@ -105,33 +105,26 @@ def test_wmma_row8_partner_contract(tmp_path):
     assert run.returncode == 0, run.stderr
 
 
-def test_split_paired_partials_invariant(tmp_path):
-    probe = tmp_path / "check_split_invariant.cpp"
-    binary = tmp_path / "check_split_invariant"
+def test_paired_launch_shape_uses_eight_routes_per_wmma(tmp_path):
+    probe = tmp_path / "check_paired_shape.cpp"
+    binary = tmp_path / "check_paired_shape"
     probe.write_text(
         '#include "rdna_regdirect.cuh"\n'
         '#include <cassert>\n'
         '#include <initializer_list>\n'
         'using namespace tessera::rdna::regdirect;\n'
         'int main() {\n'
-        '    static_assert(verify_split_paired_invariant());\n'
-        '    // Mixed routed Split-K case (counts = [8, 9, 15, 2], routes = 34 > 8, bm = 16, G = 35):\n'
-        '    // launch_shape splits > 1 and paired partials MUST be active so experts 0 and 3 never overrun.\n'
-        '    auto routed_split = launch_shape(67, 34, 4, 1, 35, 16, false, 256, 32,\n'
-        '                                     lds_bytes(10, 1, false, false), false, true);\n'
-        '    assert(routed_split.mt == 1 && routed_split.splits > 1);\n'
-        '    assert(split_uses_paired_partials(true, routed_split.mt, 34, true));\n'
-        '    assert(!split_uses_paired_partials(false, routed_split.mt, 34, true));\n'
-        '    // tile_available_for_pos must match kernel per-tile remaining count for every expert and route.\n'
-        '    int begin = 0;\n'
-        '    for (int count : {0, 1, 7, 8, 9, 15, 16, 17, 21, 24, 25, 32, 36}) {\n'
-        '        int end = begin + count;\n'
-        '        for (int local = 0; local < count; ++local) {\n'
-        '            int tile = local / 16;\n'
-        '            int expected_avail = count - 16 * tile;\n'
-        '            assert(tile_available_for_pos(begin, end, begin + local) == expected_avail);\n'
+        '    for (int p : {1, 2}) {\n'
+        '        for (int m = 0; m <= 65; ++m) {\n'
+        '            int mt = m <= 8 ? 1 : m <= 16 || p == 2 ? 2 : 4;\n'
+        '            auto shape = launch_shape(67, m, 1, p, 35, 0, false, 256, 32, 1024, false, true);\n'
+        '            assert(shape.mt == mt && shape.tiles == 2 * ((m + 8 * mt - 1) / (8 * mt)));\n'
         '        }\n'
-        '        begin = end;\n'
+        '        for (int bm : {8, 16, 32}) {\n'
+        '            if (p == 2 && bm == 32) continue;\n'
+        '            auto shape = launch_shape(67, 34, 4, p, 35, bm, false, 256, 32, 1024, false, true);\n'
+        '            assert(shape.mt == bm / 8 && shape.splits > 1);\n'
+        '        }\n'
         '    }\n'
         '    return 0;\n'
         '}\n'
@@ -149,15 +142,10 @@ def test_two_term_checker_gfx1201_strict_and_gfx1151_bounds():
     torch = pytest.importorskip("torch")
     from csrc import check_rdna_regdirect_two_term as checker
 
-    # Post-#1960 routed tile-width rule: bm=16 iff peak <= 16.
     counts_mixed = [8, 9, 15, 2]
     ids_mixed = torch.repeat_interleave(torch.arange(len(counts_mixed)), torch.tensor(counts_mixed)).reshape(-1, 2)
-    act_mixed = checker.active_rows(ids_mixed, len(counts_mixed), False, bm=16)
-    assert int(act_mixed.sum()) == 10
-    assert act_mixed[:8].all() and not act_mixed[8:32].any() and act_mixed[32:].all()
-    assert int(checker.active_rows(ids_mixed, len(counts_mixed), False, bm=32).sum()) == 0
-    assert int(checker.active_rows(torch.zeros((8, 1), dtype=torch.long), 1, True).sum()) == 8
-    assert int(checker.active_rows(torch.zeros((9, 1), dtype=torch.long), 1, True).sum()) == 0
+    assert checker.active_rows(ids_mixed).tolist() == [True] * ids_mixed.numel()
+    assert checker.active_rows(torch.zeros((9, 1), dtype=torch.long)).tolist() == [True] * 9
 
     oracle = checker.load_host_oracle()
     k = 112
@@ -255,7 +243,7 @@ def test_positive_p2_k560_fixture_stays_unsaturated():
     rw = torch.ones(ids.shape)
     hi, lo = torch.randint(1, 7, (2, 4, 560)).to(torch.float8_e4m3fn)
     sh, sl = checker.fixture_scales(4, positive=True)
-    active = checker.active_rows(ids, 1, True)
+    active = checker.active_rows(ids)
     single_ref = checker.two_term_reference(
         w, sw, hi, sh, None, None, torch.zeros_like(active), ids, rw, 0, 3.125,
         arch="gfx1201", splits=4, exp_device="cpu",
@@ -265,10 +253,7 @@ def test_positive_p2_k560_fixture_stays_unsaturated():
         arch="gfx1201", splits=4, exp_device="cpu",
     )[0]
     assert not torch.equal(single_ref, pair_ref)
-    # Also pin the captured multi-tile tail pattern [24, 2, 1, 1] at bm=16:
-    # expert 0 tile 0 (0..15) stays single-term; expert 0 tail (16..23) + experts 1..3 (4 routes) get two-term.
     tail_counts = [24, 2, 1, 1]
     tail_ids = torch.repeat_interleave(torch.arange(len(tail_counts)), torch.tensor(tail_counts)).reshape(-1, 2)
-    tail_active = checker.active_rows(tail_ids, len(tail_counts), False, bm=16)
-    assert not tail_active[:16].any() and tail_active[16:24].all() and tail_active[24:].all()
-    assert int(tail_active.sum()) == 12
+    tail_active = checker.active_rows(tail_ids)
+    assert tail_active.numel() == 28 and tail_active.all()

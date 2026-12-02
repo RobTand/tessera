@@ -302,11 +302,12 @@ def test_cancelling_wmma_residual(host_oracle):
     assert raw_reference(host_oracle, long, 4)[2][0, 0] < raw_reference(host_oracle, long, 1)[2][0, 0]
 
 
-@pytest.mark.parametrize("counts,down,gate", [
-    ([16] * 8, 16, 16), ([0] * 4 + [32] * 4, 32, 32), ([0] * 6 + [64] * 2, 64, 32),
-    ([0, 0, 65, 0, 0, 0, 0, 0], 64, 32),
+@pytest.mark.parametrize("counts,single,paired", [
+    ([8] * 8, (16, 16), (8, 8)), ([16] * 8, (16, 16), (16, 16)),
+    ([0] * 4 + [32] * 4, (32, 32), (32, 16)), ([0] * 6 + [64] * 2, (64, 32), (32, 16)),
+    ([0, 0, 65, 0, 0, 0, 0, 0], (64, 32), (32, 16)),
 ])
-def test_route_width_uses_live_expert_counts(monkeypatch, counts, down, gate):
+def test_route_width_uses_live_expert_counts(monkeypatch, counts, single, paired):
     from tessera import rdna_regdirect as rd
     from tessera.rdna_fragment_wire import repack_codes
 
@@ -314,14 +315,17 @@ def test_route_width_uses_live_expert_counts(monkeypatch, counts, down, gate):
     routing = rd.route(ids, torch.ones_like(ids).float(), 8)
     calls = []
     monkeypatch.setattr(rd, "_extension", lambda _: SimpleNamespace(run=lambda *args: calls.append(args)))
-    for p, group, width in ((1, "down", down), (2, "gate_up", gate)):
+    for p, group in ((1, "down"), (2, "gate_up")):
         w = repack_codes(torch.zeros(8, p, 1, 16, dtype=torch.uint8), (1,) * 16,
                          projection_group=group, window_bits=10)
-        rd.forward(w, torch.zeros(1024, dtype=torch.uint8), torch.ones(8, p, 1),
-                   torch.zeros(ids.numel(), 16, dtype=torch.uint8), torch.ones(ids.numel()), routing=routing)
-        assert calls[-1][-1] == width
-        tiles = torch.tensor([0, *((n + width - 1) // width for n in counts)])
-        assert torch.equal(calls[-1][2][2], tiles.cumsum(0))
+        x, scale = torch.zeros(ids.numel(), 16, dtype=torch.uint8), torch.ones(ids.numel())
+        for widths, residual in ((single, {}), (paired, dict(x_lo=x, a_scale_lo=scale))):
+            rd.forward(w, torch.zeros(1024, dtype=torch.uint8), torch.ones(8, p, 1), x, scale,
+                       routing=routing, **residual)
+            width = widths[p - 1]
+            assert calls[-1][-1] == width
+            tiles = torch.tensor([0, *((n + width - 1) // width for n in counts)])
+            assert torch.equal(calls[-1][2][2], tiles.cumsum(0))
 
 
 @pytest.mark.parametrize("bad", [-1, 8])
@@ -337,12 +341,15 @@ def test_route_rejects_narrow_ids_before_sentinel():
         rd.route(torch.tensor([[0]], dtype=torch.int8), torch.ones(1, 1), 128)
 
 
+@pytest.mark.parametrize("peak,prefixes,paired_down,paired_gate", [
+    (8, (8, 16), 8, 8), (9, (16,), 16, 16), (17, (16, 32), 32, 16), (33, (16, 32, 64), 32, 16),
+])
 @pytest.mark.parametrize("capture", [False, True], ids=["eager", "capture"])
-def test_route_eager_and_capture_widths(monkeypatch, capture):
+def test_route_eager_and_capture_widths(monkeypatch, capture, peak, prefixes, paired_down, paired_gate):
     from tessera import rdna_regdirect as rd
 
     with torch.inference_mode():
-        ids = (torch.full((129,), 7) if capture else torch.arange(128) % 8)[:, None]
+        ids = (torch.full((8 * peak,), 7) if capture else torch.arange(8 * peak) % 8)[:, None]
         weights = torch.ones_like(ids).float()
     if capture:
         # Run the real sort, count and prefix ops on CPU while exercising the CUDA capture branch.
@@ -350,8 +357,10 @@ def test_route_eager_and_capture_widths(monkeypatch, capture):
         monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
         monkeypatch.setattr(torch.Tensor, "item", lambda _: pytest.fail("route read a scalar during capture"))
     routing = rd.route(ids, weights, 8)
-    assert tuple(routing.prefixes) == ((16, 32) if capture else (16,))
-    assert routing.offsets.tolist() == ([0] * 8 + [129] if capture else list(range(0, 129, 16)))
+    assert tuple(routing.prefixes) == prefixes
+    assert routing.offsets.tolist() == ([0] * 8 if capture else list(range(0, 8 * peak, peak))) + [8 * peak]
+    assert rd._routed_bm(routing, 1, paired=True) == paired_down
+    assert rd._routed_bm(routing, 2, paired=True) == paired_gate
 
 
 @pytest.mark.parametrize("field", ["x", "a_scale", "w_scale", "routed", "shared"])
@@ -465,6 +474,9 @@ def test_wheel_entry_points_on_rdna(host_oracle, comparisons):
         comparisons.check(y, *reference)
         assert rd.forward(gpu, t, sw.cuda(), a.cuda()[:0], sa.cuda()[:0],
                           routing=rd.route(ids.cuda()[:0], weight.cuda()[:0], 4), a_row_mode=0).shape == (0, rows)
+        assert rd.forward(gpu, t, sw.cuda(), a.cuda()[:0], sa.cuda()[:0],
+                          routing=rd.route(ids.cuda()[:0], weight.cuda()[:0], 4), a_row_mode=0,
+                          x_lo=a.cuda()[:0], a_scale_lo=sa.cuda()[:0]).shape == (0, rows)
         if p == 1:
             # The route sum must reproduce the actual BF16 inputs exactly on both targets.
             total = y.cpu().reshape(m, top, rows).float().sum(1).bfloat16()
