@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+from decimal import Decimal, InvalidOperation, localcontext
 
 import pytest
 
@@ -117,6 +118,148 @@ def test_a_malformed_receipt_is_refused_with_a_reason_not_an_exception(damage):
     damage(receipt)
     why = gr.verify(receipt, _serve())
     assert isinstance(why, str) and "malformed" in why
+
+
+# Base mixed run, non_object_serve:
+# assert isinstance(why, str) and "malformed" in why
+# E   assert (False)
+# E    +  where False = isinstance(TypeError("argument of type 'NoneType' is not iterable"), str)
+@pytest.mark.parametrize("case", ["non_object_serve", "infinite_capture_size", "deep_serve_config"])
+def test_verify_returns_a_reason_for_malformed_input(case):
+    receipt, serve = _receipt(), _serve()
+    assert gr.verify(receipt, serve) is None
+    if case == "non_object_serve":
+        serve = None
+    elif case == "infinite_capture_size":
+        managers = receipt["arms"][0]["graph"]["managers"]
+        managers["ModelCudaGraphManager"]["captured_sizes"][0] = float("inf")
+    else:
+        config = None
+        # The JSON encoder can use a different limit from Python.
+        for _ in range(10_000):
+            config = [config]
+        serve["compilation_config"] = config
+    try:
+        why = gr.verify(receipt, serve)
+    except (TypeError, OverflowError, RecursionError) as exc:
+        why = exc
+    assert isinstance(why, str) and "malformed" in why
+
+
+def test_verify_refuses_a_signaling_nan_tensor_parallel_size():
+    receipt, serve = _receipt(), _serve()
+    assert gr.verify(receipt, serve) is None
+    serve["tensor_parallel_size"] = Decimal("sNaN")
+    with localcontext() as context:
+        context.traps[InvalidOperation] = True
+        try:
+            why = gr.verify(receipt, serve)
+        except InvalidOperation as exc:
+            why = exc
+    assert isinstance(why, str) and "malformed" in why
+
+
+def test_verify_refuses_a_tensor_parallel_size_with_multiple_values():
+    class MultipleValues:
+        def __eq__(self, other):
+            return self
+
+        def __bool__(self):
+            raise RuntimeError()
+
+    receipt = _receipt()
+    serve = _serve(tensor_parallel_size=MultipleValues())
+    try:
+        why = gr.verify(receipt, serve)
+    except RuntimeError as exc:
+        why = exc
+    assert isinstance(why, str) and "malformed" in why
+
+
+def test_verify_refuses_an_expired_tensor_parallel_size_proxy():
+    import weakref
+
+    class Rank:
+        pass
+
+    receipt, serve = _receipt(), _serve()
+    assert gr.verify(receipt, serve) is None
+    rank = Rank()
+    serve["tensor_parallel_size"] = weakref.proxy(rank)
+    del rank
+    try:
+        why = gr.verify(receipt, serve)
+    except ReferenceError as exc:
+        why = exc
+    assert isinstance(why, str) and "malformed" in why
+
+
+@pytest.mark.parametrize("field", ["arms", "eager_pool"])
+def test_verify_refuses_an_invalid_arm_container(field):
+    from gzip import BadGzipFile, GzipFile
+    from io import BytesIO
+
+    receipt = _receipt()
+    with GzipFile(fileobj=BytesIO(b"xx"), mode="rb") as arms:
+        receipt[field] = arms
+        try:
+            why = gr.verify(receipt, _serve())
+        except BadGzipFile as exc:
+            why = exc
+    assert isinstance(why, str) and why
+
+
+def test_verify_refuses_an_input_with_an_unprintable_error():
+    class InvalidRank:
+        def __eq__(self, other):
+            raise TypeError(self)
+
+        def __str__(self):
+            return self.label
+
+    try:
+        why = gr.verify(_receipt(), _serve(tensor_parallel_size=InvalidRank()))
+    except (TypeError, AttributeError) as exc:
+        why = exc
+    assert isinstance(why, str) and why
+
+
+# Base mixed run, unprintable arm:
+# assert isinstance(why, str) and why and "malformed" in why
+# E   AssertionError: The verifier did not refuse. Formatting was attempted: True. The formatting error escaped: True.
+# E   assert (False)
+# E    +  where False = isinstance(None, str)
+def test_verify_refuses_an_arm_with_an_unprintable_error():
+    formatted = []
+
+    class FormattingEscape(RuntimeError):
+        pass
+
+    class UnprintableValueError(ValueError):
+        def __str__(self):
+            formatted.append(True)
+            raise FormattingEscape()
+
+    class InvalidArm(dict):
+        def __getitem__(self, key):
+            if key == "name":
+                raise UnprintableValueError()
+            return super().__getitem__(key)
+
+    receipt, serve = _receipt(), _serve()
+    assert gr.verify(receipt, serve) is None
+    receipt["arms"][0] = InvalidArm(receipt["arms"][0])
+    escaped = False
+    try:
+        why = gr.verify(receipt, serve)
+    except FormattingEscape:
+        escaped = True
+        why = None
+    assert isinstance(why, str) and why and "malformed" in why, (
+        f"The verifier did not refuse. Formatting was attempted: {bool(formatted)}. "
+        f"The formatting error escaped: {escaped}."
+    )
+    assert not formatted
 
 
 # ------------------------------------------------------------------ v2: the fabric is scope

@@ -201,27 +201,27 @@ def verify(receipt: dict, serve: dict) -> str | None:
     is about to publish.  The receipt's own rule is re-applied, so a receipt
     edited to say ``equal`` without equal arms is refused.
     """
+    try:
+        return _verify(receipt, serve)
+    except Exception:
+        return "malformed receipt or serve"
+
+
+def _verify(receipt: dict, serve: dict) -> str | None:
     if isinstance(receipt, dict) and receipt.get("schema") == SCHEMA_V1:
         return (f"a {SCHEMA_V1} receipt names no fabric, so it cannot attest a card's serve; "
                 f"produce a {SCHEMA} receipt")
     if not isinstance(receipt, dict) or receipt.get("schema") != SCHEMA:
         schema = receipt.get("schema") if isinstance(receipt, dict) else type(receipt).__name__
         return f"schema {schema!r} is not {SCHEMA}"
+    if not isinstance(serve, dict):
+        return "malformed serve"
     missing = [f for f in SCOPE_FIELDS if f not in serve]
     if missing:
         return f"the serve does not name {missing}"
     why = fabric_refusal(serve["fabric"], serve["tensor_parallel_size"])
     if why:
         return f"the serve's {why}"
-    try:
-        return _verify(receipt, serve)
-    except (KeyError, TypeError, ValueError, AttributeError, IndexError) as exc:
-        # A receipt the rule cannot read attests nothing: a reason, never an exception
-        # a caller might not treat as a refusal.
-        return f"malformed receipt ({type(exc).__name__}: {exc})"
-
-
-def _verify(receipt: dict, serve: dict) -> str | None:
     why = population_refusal(receipt)
     if why:
         return why
