@@ -76,6 +76,7 @@ __all__ = [
     "FusedRoutedE2M1MoE",
     "chunk_desc",
     "DenseE2M1Role",
+    "DenseE2M1RoleT2",
     "dense_forward",
     "dense_forward_quantized",
     "dense_forward_t2",
@@ -591,15 +592,8 @@ class FusedRoutedE2M1MoE:
 
 
 @dataclasses.dataclass(frozen=True)
-class DenseE2M1Role:
-    """One dense E2M1 projection's kernel inputs, frozen at preparation so a
-    forward reads no host value (the E = 1 case of the down launch).
-
-    ``words``/``codes``/``plane``/``lut`` are the unit's own tensors viewed
-    ``[1, ...]``; ``init``/``has_init`` its start state in the repack's column
-    order; ``ratio`` the fp32 epilogue ``global / gs`` at the static A-side
-    global ``gs``; ``runs``/``desc`` the run pair and chunk descriptors.
-    """
+class _DenseWeights:
+    """Packed WINDOW operands shared by both activation contracts."""
     rows: int
     cols: int
     words: torch.Tensor       # int32 [1, W]
@@ -608,20 +602,34 @@ class DenseE2M1Role:
     has_init: torch.Tensor    # int32 [1]
     plane: torch.Tensor       # uint8 [1, rows * cols / 32]
     lut: torch.Tensor         # uint8 [1, 16]
-    gs: "torch.Tensor | None"          # fp32 scalar
-    ratio: "torch.Tensor | None"       # fp32 [1]
-    runs: torch.Tensor        # int32 [1, 8]
-    desc: torch.Tensor        # int32 [1, K / 64, 4]
-    tile_words: int
-    slot_words: int
-    weight_global: "torch.Tensor | None" = None
 
     def named_tensors(self):
-        """The actual dense launch tensors, including static scale and ratio."""
+        """The tensors that this projection retains."""
         for field in dataclasses.fields(self):
             value = getattr(self, field.name)
             if isinstance(value, torch.Tensor):
                 yield field.name, value
+
+
+@dataclasses.dataclass(frozen=True)
+class DenseE2M1Role(_DenseWeights):
+    """Static activation global and FP32 epilogue ratio."""
+    gs: torch.Tensor
+    ratio: torch.Tensor
+    runs: torch.Tensor        # int32 [1, 8]
+    desc: torch.Tensor        # int32 [1, K / 64, 4]
+    tile_words: int
+    slot_words: int
+
+
+@dataclasses.dataclass(frozen=True)
+class DenseE2M1RoleT2(_DenseWeights):
+    """Dynamic activation terms use the original weight global."""
+    weight_global: torch.Tensor
+    runs: torch.Tensor        # int32 [1, 8]
+    desc: torch.Tensor        # int32 [1, K / 64, 4]
+    tile_words: int
+    slot_words: int
 
 
 def dense_role_reason(unit) -> "str | None":
@@ -660,12 +668,12 @@ def prepare_dense_role(unit, gs) -> DenseE2M1Role:
     return prepare_dense_roles((unit,), gs)[0]
 
 
-def prepare_dense_role_t2(unit) -> DenseE2M1Role:
+def prepare_dense_role_t2(unit) -> DenseE2M1RoleT2:
     """Prepare the weight global and WINDOW tables for dynamic T2."""
     return prepare_dense_roles((unit,), None, two_term_act=True)[0]
 
 
-def prepare_dense_roles(units, gs=None, *, two_term_act=False) -> list[DenseE2M1Role]:
+def prepare_dense_roles(units, gs=None, *, two_term_act=False) -> list[DenseE2M1Role | DenseE2M1RoleT2]:
     """Freeze a module's projections with one shared FP32 activation global."""
     roles = []
     for unit in units:
@@ -682,13 +690,13 @@ def prepare_dense_roles(units, gs=None, *, two_term_act=False) -> list[DenseE2M1
     return roles
 
 
-def _dense_role(unit, g: "torch.Tensor | None") -> DenseE2M1Role:
+def _dense_role(unit, g: "torch.Tensor | None") -> DenseE2M1Role | DenseE2M1RoleT2:
     device = unit.codes.device
     weight = torch.tensor([unit.global_scale], device=device, dtype=torch.float32)
     pair, _ = run_pair(unit.rep.runs, unit.cols)
     init = unit.permuted_start_state()
     cols = int(unit.cols)
-    return DenseE2M1Role(
+    operands = dict(
         rows=int(unit.rows), cols=cols,
         words=unit.rep.words.reshape(1, -1).to(torch.int32).contiguous(),
         codes=unit.codes.reshape(1, -1).contiguous(),
@@ -697,15 +705,15 @@ def _dense_role(unit, g: "torch.Tensor | None") -> DenseE2M1Role:
         has_init=torch.tensor([0 if init is None else 1], dtype=torch.int32, device=device),
         plane=unit.scale_plane.reshape(1, -1).contiguous(),
         lut=unit.scale_lut.reshape(1, 16).contiguous(),
-        gs=g,
-        ratio=_ratio(weight, g, "dense") if g is not None else None,
-        weight_global=_positive_scale(weight, "weight_global") if g is None else None,
         runs=pair.reshape(1, 8).to(device=device, dtype=torch.int32).contiguous(),
         desc=chunk_desc(unit.rep.perm.reshape(1, -1), int(pair[2]), cols).to(device),
         tile_words=pair_tile_words(pair), slot_words=slot_words_for_pair(pair))
+    if g is None:
+        return DenseE2M1RoleT2(**operands, weight_global=_positive_scale(weight, "weight_global"))
+    return DenseE2M1Role(**operands, gs=g, ratio=_ratio(weight, g, "dense"))
 
 
-def _checked_dense_split(role: DenseE2M1Role, k_split: int) -> int:
+def _checked_dense_split(role: _DenseWeights, k_split: int) -> int:
     split = int(k_split)
     maximum = dense_split_max(role.cols)
     if not 1 <= split <= maximum:
@@ -785,7 +793,7 @@ def quantize_t2(x: torch.Tensor):
 
 def dense_forward_quantized_t2(role, packed, scales, globals_, *, k_split=1, out=None, counters=None):
     """Apply both full-K activation terms to one WINDOW role."""
-    if role.weight_global is None:
+    if not isinstance(role, DenseE2M1RoleT2):
         raise GrammarError("dense_forward_t2 requires a T2 role with its weight_global")
     if (packed.ndim != 3 or packed.shape[0] != 2 or packed.shape[2] != role.cols // 2
             or packed.dtype != torch.uint8 or not packed.is_contiguous()):
