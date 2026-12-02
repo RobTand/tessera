@@ -169,6 +169,31 @@ def test_producer_requires_case_files_in_the_measured_arms_directory(inputs):
     _refused(inputs)
 
 
+@pytest.mark.parametrize("basename", ["summary", "case"])
+def test_producer_refuses_repeat_pass_symlinks(inputs, basename):
+    _valid(inputs)
+    name = next(iter(_cases())) if basename == "case" else "summary"
+    repeat = inputs[0] / "g" / f"g-r2.eq.{name}.json"
+    repeat.unlink()
+    repeat.symlink_to(f"g.eq.{name}.json")
+    _refused(inputs)
+
+
+@pytest.mark.parametrize("damage", ["conflicting-serve-args", "empty-rank0"])
+def test_producer_validates_every_recorded_launch_command(inputs, damage):
+    _valid(inputs)
+    args = inputs[0] / "g" / "engine-args-g.txt"
+    text = args.read_text()
+    serve = next(line.removeprefix("serve_args=") for line in text.splitlines() if line.startswith("serve_args="))
+    if damage == "conflicting-serve-args":
+        text = text.replace(f"serve_args={serve}", f"serve_args={serve.replace('FULL_DECODE_ONLY', 'FULL')}")
+        text += f"serve_rank0={serve}\n"
+    else:
+        text += "serve_rank0=\n"
+    args.write_text(text)
+    _refused(inputs)
+
+
 @pytest.mark.parametrize("damage", ["mismatch", "missing-record", "missing-flag"])
 def test_producer_binds_compilation_config_to_launch_argv(inputs, damage):
     _valid(inputs)

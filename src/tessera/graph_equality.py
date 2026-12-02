@@ -120,7 +120,7 @@ def load_arm(directory, arm):
 
     def read(basename):
         path = directory / basename
-        _require(path.resolve().parent == directory, basename, "file is outside its arm directory")
+        _require(not path.is_symlink() and path.is_file(), basename, "expected a regular file in its arm directory")
         return load_json_object(path)
 
     summary = read(f"{arm}.eq.summary.json")

@@ -37,6 +37,7 @@ _spec.loader.exec_module(eq_member)
 
 #: The observer appends the PID to the arm's configured prefix.
 _DISPATCH = r"{arm}(?:\.rank(?P<rank>[0-9]+))?\.dispatch\.(?P<pid>[0-9]+)\.json"
+_LAUNCH_ARGV = re.compile(r"serve_(?:args|rank[0-9]+)")
 
 
 def sha256(path: pathlib.Path) -> str:
@@ -48,6 +49,8 @@ def engine_args(arm_dir: pathlib.Path, arm: str) -> dict[str, str]:
     for line in (arm_dir / f"engine-args-{arm}.txt").read_text().splitlines():
         key, sep, value = line.partition("=")
         if sep:
+            if key in out and _LAUNCH_ARGV.fullmatch(key):
+                raise SystemExit(f"{arm}: duplicate {key} launch record")
             out[key] = value
     return out
 
@@ -134,9 +137,20 @@ def _flag(argv: list[str], name: str) -> str | None:
     return argv[argv.index(name) + 1] if name in argv and argv.index(name) + 1 < len(argv) else None
 
 
-def _launch_argv(command: str) -> list[str]:
-    return [part for word in shlex.split(command) for part in
-            (word.split("=", 1) if word.startswith("--compilation-config=") else (word,))]
+def _launch_records(args: dict[str, str], arm: str) -> dict[str, list[str]]:
+    records = {}
+    for key, command in args.items():
+        if not _LAUNCH_ARGV.fullmatch(key):
+            continue
+        try:
+            words = shlex.split(command)
+        except ValueError as exc:
+            raise SystemExit(f"{arm}: invalid {key} launch record ({exc})") from exc
+        if not words:
+            raise SystemExit(f"{arm}: empty {key} launch record")
+        records[key] = [part for word in words for part in
+                        (word.split("=", 1) if word.startswith("--compilation-config=") else (word,))]
+    return records
 
 
 def compilation_from_launch(argv: list[str], recorded: str | None, arm: str, *, eager: bool):
@@ -168,7 +182,7 @@ def _serve_flags(argv: list[str]) -> list[str]:
     return out
 
 
-def arm_scope(arm_dir: pathlib.Path, arm: str, legacy_scripts: dict | None = None) -> dict:
+def arm_scope(args: dict[str, str], arm: str, legacy_scripts: dict | None = None) -> dict:
     """The scope and setup one arm MEASURED, read from what it recorded, never from a default.
 
     The serve values come from the argv the arm launched (``serve_args`` from the archived arm.sh,
@@ -179,8 +193,8 @@ def arm_scope(arm_dir: pathlib.Path, arm: str, legacy_scripts: dict | None = Non
     script is the hash the arm recorded, else the legacy provenance (read out of the arm's own
     historical producer snapshot) passed in ``legacy_scripts``.
     """
-    args = engine_args(arm_dir, arm)
-    argv = _launch_argv(args.get("serve_rank0") or args.get("serve_args") or "")
+    launches = _launch_records(args, arm)
+    argv = launches.get("serve_rank0", launches.get("serve_args", []))
     missing = []
     image = args.get("image_resolved_reference") or ""
     if not _REFERENCE.fullmatch(image):
@@ -211,7 +225,7 @@ def arm_scope(arm_dir: pathlib.Path, arm: str, legacy_scripts: dict | None = Non
             "speculative_tokens": int(spec["num_speculative_tokens"]) if spec else 0,
             **{k: int(v) for k, v in values.items()},
             "equal_script_sha256": script, "hooks_sha256": args["hooks_sha256"],
-            "launch_argv": argv,
+            "launch_records": launches,
             "serve_flags": _serve_flags(argv), "kernel_config": kernel,
             "tessera_env": args.get("tessera_env") or None,
             "fabric": arm_fabric(args, int(values["tensor_parallel_size"]), arm)}
@@ -249,16 +263,15 @@ def one_measurement(scopes: dict[str, dict]) -> dict:
 def arm_record(receipts, manifest, runs, screens, arm, pool, legacy_scripts=None, *, eager: bool) -> dict:
     d = receipts / arm
     args = engine_args(d, arm)
-    scope = arm_scope(d, arm, legacy_scripts)
+    scope = arm_scope(args, arm, legacy_scripts)
     role = "eager" if eager else "graph"
-    argv = scope["launch_argv"]
-    other_argv = [_launch_argv(value) for key, value in args.items() if re.fullmatch(r"serve_rank[1-9][0-9]*", key)]
+    launches = scope["launch_records"]
     if args.get("eager") != str(int(eager)) or any(
-            ("--enforce-eager" in launch) != eager for launch in [argv, *other_argv]):
+            ("--enforce-eager" in launch) != eager for launch in launches.values()):
         raise SystemExit(f"{arm}: recorded eager mode conflicts with its declared {role} role")
-    comp = compilation_from_launch(argv, args.get("compilation_json"), arm, eager=eager)
-    for launch in other_argv:
-        compilation_from_launch(launch, args.get("compilation_json"), arm, eager=eager)
+    configs = {key: compilation_from_launch(launch, args.get("compilation_json"), f"{arm} {key}", eager=eager)
+               for key, launch in launches.items()}
+    comp = configs.get("serve_rank0", configs.get("serve_args"))
     submission = manifest.get(arm, {})
     attempt = None if eager else submission.get("dispatch_attempt")
     if not eager and (not graph_receipt.valid_dispatch_attempt(attempt) or args.get("dispatch_attempt") != attempt):
@@ -315,7 +328,7 @@ def main() -> int:
     pool_records = [arm_record(a.receipts, manifest, runs, screens, e, [p for p in eager if p != e], legacy, eager=True)
                     for e in eager]
     arms = [arm_record(a.receipts, manifest, runs, screens, g, eager, legacy, eager=False) for g in graph]
-    scope = one_measurement({name: arm_scope(a.receipts / name, name, legacy)
+    scope = one_measurement({name: arm_scope(engine_args(a.receipts / name, name), name, legacy)
                              for name in eager + graph})
     if a.image is not None and a.image != scope["image"]:
         raise SystemExit(f"the arms measured image {scope['image']}, not --image {a.image}")
