@@ -7330,9 +7330,10 @@ Window and A4 readers reject lazy negative packed metadata by field name.
 A4 checks the source fields before label conversion and device copies.
 Batch and incremental expert stacking check the same seven source planes before copying any field.
 The incremental axis also checks a joined LUT before replacing its slot.
-The five public window operators pass the Negative dispatch key through to their implementations.
-This keeps sign handling inside the opaque operator during full-graph compilation.
-They resolve activations before casts, value tables before kernel reads, and row scales before multiplication. Direct FP8 tile decode also checks its packed code table.
+The five public window operators register a fallthrough for PyTorch's Negative dispatch key.
+Their opaque implementations receive the original views during full-graph execution.
+They resolve activations before casts, value tables before kernel reads, and row scales before multiplication.
+Direct FP8 tile decode also checks its packed code table.
 Selected-expert decode retains the groups it validates for every launch chunk.
 Wire packers check the destination against the original input views before word preparation.
 A destination may use a gap between strided input elements. It cannot overlap any occupied byte.
