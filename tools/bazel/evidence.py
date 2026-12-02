@@ -28,6 +28,7 @@ import ast
 from collections import defaultdict
 import fnmatch
 from functools import lru_cache
+import json
 import os
 import posixpath
 from dataclasses import dataclass, field
@@ -46,6 +47,10 @@ from tessera._dev import source_dependencies as sd  # noqa: E402
 PACKAGES = ('src/tessera', 'tools', 'tests', 'experiments')
 HANDWRITTEN = ('tools/bazel/',)
 SKIPPED = ('.git/', 'bazel-')
+SERVING = 'src/tessera/serving/'
+CSRC = SERVING + 'csrc/'
+CONTRACT = SERVING + 'runtime_contract.json'
+LOCAL_INCLUDE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*"([^"\n]+)"', re.MULTILINE)
 IMPORT_LINE = re.compile(r'^\s*(import\s+[A-Za-z_][\w.]*|from\s+[A-Za-z_.][\w.]*\s+import\s+[\w*(])')
 NAME_IMPORTERS = frozenset({'import_module', '__import__', 'run_module'})
 MODULE_NAME = re.compile(r'[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*')
@@ -224,21 +229,32 @@ def _leaves(expression):
         yield expression
 
 
-def package_data(root, files):
-    """{package __init__.py: files} from pyproject.toml's package-data table.
+def caller_file_list(name, parents):
+    """Does a JIT comprehension take its filenames from parameters and literals?"""
+    comp = parents.get(parents.get(name))
+    if not isinstance(name, ast.Name) or not isinstance(comp, ast.ListComp) or len(comp.generators) != 1:
+        return False
+    loop, function = comp.generators[0], comp
+    while function is not None and not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        function = parents.get(function)
+    if (function is None or not isinstance(loop.target, ast.Name) or loop.target.id != name.id
+            or not isinstance(loop.iter, ast.Tuple)):
+        return False
+    parameters = {arg.arg for arg in (*function.args.posonlyargs, *function.args.args, *function.args.kwonlyargs)}
+    return all(isinstance(item, ast.Constant) and isinstance(item.value, str)
+               or isinstance(item, ast.Starred) and isinstance(item.value, ast.Name) and item.value.id in parameters
+               for item in loop.iter.elts)
 
-    Importing a package makes its package data readable, as in an installed
-    wheel: the runtime contract and the CUDA sources a loader resolves through
-    importlib.resources.
-    """
+
+def package_data(root, files):
+    """The package inventory that the wheel and its checks read."""
     import tomllib
     table = tomllib.loads((root / 'pyproject.toml').read_text()).get('tool', {}).get('setuptools', {})
-    found = defaultdict(set)
+    found = set()
     for package, patterns in table.get('package-data', {}).items():
-        directory = 'src/' + package.replace('.', '/')
+        directory = PurePosixPath('/src', *package.split('.'))
         for pattern in patterns:
-            found[directory + '/__init__.py'] |= {file for file in files if file.startswith(directory + '/')
-                                                  and fnmatch.fnmatchcase(file[len(directory) + 1:], pattern)}
+            found.update(file for file in files if PurePosixPath('/' + file).match(str(directory / pattern)))
     return found
 
 
@@ -275,11 +291,20 @@ class Evidence:
         for path in self.modules:
             for alias in module_aliases(path):
                 self.aliases[alias].add(path)
+        self.inventory = package_data(self.root, self.files)
+        self.native = {file for file in self.files if file.startswith(CSRC) and file.endswith(('.cu', '.cuh'))}
+        self.includes = {}
         self.facts = {path: self.read(path) for path in self.modules}
         self.scripts = {path: self.read_script(path) for path in self.files if path.endswith('.sh')}
-        self.package_data = package_data(self.root, self.files)
-        self.package_imports = {init: set().union(set(), *(self.named_in_json(file) for file in files))
-                                for init, files in self.package_data.items()}
+        reader = self.facts.get(SERVING + 'contract.py')
+        if reader and CONTRACT in self.file_set:
+            contract = json.loads((self.root / CONTRACT).read_text())
+            extensions = contract.get('native_extensions', [])
+            overrides = contract.get('stock_kernel_overrides', [])
+            libraries = [*extensions, *(entry['library'] for entry in overrides if entry['library'])]
+            reader.paths.add(CONTRACT)
+            reader.paths.update(self.file_set.intersection(SERVING + library['source'] for library in libraries))
+            reader.names.update(entry['loaded_by'] for entry in [*extensions, *overrides])
 
     def place(self, value, path):
         """A repository-relative file or directory for one resolved value, or None."""
@@ -377,6 +402,9 @@ class Evidence:
             self.note(facts, value, path)
         here = posixpath.dirname(path)
         for node in nodes:
+            if (isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Constant)
+                    and node.slice.value == 'package-data' and 'pyproject.toml' in facts.paths):
+                facts.paths.update(self.inventory)
             if not (isinstance(node, ast.Constant) and isinstance(node.value, str)) or len(node.value) > 200:
                 continue
             if '/' in node.value:
@@ -387,6 +415,11 @@ class Evidence:
                 sibling = posixpath.normpath(posixpath.join(here, node.value))
                 if sibling in self.file_set:
                     facts.paths.add(sibling)
+                elif node.value.endswith(('.cu', '.cuh')):
+                    candidate = (CSRC + node.value if '/' not in node.value
+                                 else SERVING + node.value.removeprefix('serving/'))
+                    if candidate in self.native:
+                        facts.paths.add(candidate)
         self._bases, self._weak = facts.bases, set()
         facts.patterns = (self.built_paths(tree, scanner) | self.siblings(tree)
                           | self.tabled(tree, facts.bases)) - facts.paths
@@ -436,6 +469,7 @@ class Evidence:
                 elif name == 'joinpath' and isinstance(node.func, ast.Attribute):
                     chains.append((node.func.value, node.args))
         scopes = {id(node): scope for node, scope in scanner.references} if chains else {}
+        parents = None
         for base, rest in chains:
             scope = next((scopes[id(name)] for name in ast.walk(base) if id(name) in scopes), scanner.scope)
             try:
@@ -476,6 +510,11 @@ class Evidence:
                 if not filename.strip('*?') and directory.count('/') < 1:
                     self._weak |= self.matching(pattern)
                     continue
+                if pattern == CSRC + '*' and len(rest) == 1:
+                    if parents is None:
+                        parents = {child: node for node in nodes for child in ast.iter_child_nodes(node)}
+                    if caller_file_list(rest[0], parents):
+                        continue
                 found |= self.matching(pattern)
         return found
 
@@ -570,17 +609,6 @@ class Evidence:
         modules |= {file for file in files if is_module(file)}
         return modules, files - modules
 
-    def named_in_json(self, file):
-        """Modules a packaged JSON table names in full: runtime_contract.json's
-        loaders, which tessera.serving.contract finds with find_spec."""
-        if not file.endswith('.json'):
-            return set()
-        found = set()
-        for value in re.findall(r'"([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+)"', (self.root / file).read_text()):
-            if value.split('.')[0] == 'tessera':
-                found |= {module for module in self.aliases.get(value, ()) if module.startswith('src/')}
-        return found
-
     def imported(self, name, seen=frozenset()):
         """The modules importing `name` runs: each package on its path and the
         module itself. Its importer holds the last of these, and when that is a
@@ -603,7 +631,6 @@ class Evidence:
         module the modules it names by path (it runs or loads them)."""
         facts = self.facts[path]
         modules = set().union(set(), *(self.imported(name) for name in facts.names - facts.deferred))
-        modules |= self.package_imports.get(path, set())
         if is_test_side(path):
             modules |= {file for file in facts.paths if is_module(file)}
             if facts.launches:
@@ -620,6 +647,27 @@ class Evidence:
             return set()
         return {file for file in facts.paths | facts.patterns if is_module(file)} - {path}
 
+    def with_includes(self, files, bases):
+        """Follow quoted includes from each native input. The including directory wins."""
+        found = set(files)
+        pending = [file for file in files if file.endswith(('.cu', '.cuh', '.hip'))]
+        seen = set()
+        while pending:
+            file = pending.pop()
+            if file in seen:
+                continue
+            seen.add(file)
+            if file not in self.includes:
+                self.includes[file] = LOCAL_INCLUDE.findall((self.root / file).read_text(errors='replace'))
+            for name in self.includes[file]:
+                header = posixpath.normpath(posixpath.join(posixpath.dirname(file), name))
+                if header not in self.file_set and CSRC in bases:
+                    header = posixpath.normpath(CSRC + name)
+                if header in self.file_set:
+                    found.add(header)
+                    pending.append(header)
+        return found
+
     def data(self, path):
         """Repository files `path` reads: every exact file it names that is
         not one of its imports, and for tests every directory it enumerates
@@ -627,14 +675,13 @@ class Evidence:
         facts = self.facts[path]
         imports = self.edges(path) | self.programs(path)
         files = {file for file in facts.paths if file not in imports}
-        files |= self.package_data.get(path, set())
         # conftest enumerates import roots for their names (which top-level
         # names are this tree's own); the files under them are not inputs.
         if is_test_side(path) and PurePosixPath(path).name != 'conftest.py':
             files |= {file for file in facts.patterns | facts.weak if file not in imports}
             for directory in facts.directories:
                 files |= {file for file in self.files if file.startswith(directory)}
-        return files
+        return self.with_includes(files, facts.bases)
 
     def tree_reads(self, path):
         """Files under the directories a production module enumerates, and the
@@ -643,4 +690,4 @@ class Evidence:
         found = {file for file in facts.patterns | facts.weak if file not in self.edges(path) | self.programs(path)}
         if facts.directories:
             found |= {file for file in self.files if file.startswith(tuple(facts.directories))}
-        return found
+        return self.with_includes(found, facts.bases)

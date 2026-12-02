@@ -211,3 +211,94 @@ def test_build_contract_readers_declare_their_inputs(parity, target, required_in
     items = [] if entry is None else next(field.value.elts for field in entry.keywords if field.arg == 'data')
     data = [ast.literal_eval(assignments[item.id] if isinstance(item, ast.Name) else item) for item in items]
     assert required_input in data, f'{target} must declare {required_input} in both test lanes'
+
+
+@pytest.fixture
+def native_inputs(tmp_path):
+    """Use different sources for the loader, contract, and package inventory."""
+    build = _load('build_files', 'tools/bazel/build_files.py')
+    serving = tmp_path / 'src' / 'tessera' / 'serving'
+    package_name = '.'.join(serving.relative_to(tmp_path / 'src').parts)
+    contract = {'native_extensions': [{'source': 'csrc/native.cu', 'loaded_by': f'{package_name}.loader'}],
+                'stock_kernel_overrides': [{'library': {'source': 'csrc/stock.cu'}, 'loaded_by': f'{package_name}.stock'},
+                                           {'library': None, 'loaded_by': f'{package_name}.leaf'}]}
+    inventory = 'from pathlib import Path\nimport tomllib\ntable = tomllib.loads(Path("pyproject.toml").read_text())'
+    contents = {
+        tmp_path / 'pyproject.toml': '[tool.setuptools.package-data]\n'
+            '"tessera.serving" = ["runtime_contract.json", "csrc/*.cu", "csrc/*.cuh"]',
+        tmp_path / build.CONFTEST: '',
+        tmp_path / 'tools/wheel_inventory.py': inventory + '["tool"]["setuptools"]["package-data"]',
+        tmp_path / 'tests/test_inventory.py': inventory + '["tool"]["setuptools"]["package-data"]',
+        tmp_path / 'tests/test_leaf.py': f'import {package_name}.leaf',
+        tmp_path / 'tests/test_jit.py': 'jit("loader.cu")',
+        tmp_path / 'tests/test_hip.py': 'args = ["-I", "src/tessera/serving/csrc", "tests/kernel.hip"]',
+        tmp_path / 'tests/kernel.hip': '#include "./helper.cuh"\n',
+        serving / '__init__.py': '',
+        serving / 'leaf.py': '',
+        serving / 'stock.py': '',
+        serving / 'loader.py': 'from pathlib import Path\nfrom .ext import csrc_dir\n'
+                               'SOURCE = "loader.cu"\npath = Path(csrc_dir()) / SOURCE',
+        serving / 'contract.py': 'from importlib.resources import files\n'
+                                 'path = files(__package__).joinpath("runtime_contract.json")',
+        serving / 'runtime_contract.json': json.dumps(contract),
+        serving / 'csrc/loader.cu': '#include "helper.cuh"\n',
+        serving / 'csrc/helper.cuh': '# include "nested.cuh"\n',
+        serving / 'csrc/nested.cuh': '#include "helper.cuh"\n',
+        serving / 'csrc/native.cu': '#include "nested.cuh"\n',
+        serving / 'csrc/stock.cu': '',
+        serving / 'csrc/new_kernel.cu': '',
+    }
+    for path, source in contents.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(source)
+    files = sorted(path.relative_to(tmp_path).as_posix() for path in contents)
+    return build.Graph(build.Evidence(tmp_path, files)), serving.relative_to(tmp_path).as_posix() + '/'
+
+
+@pytest.mark.parametrize('module, expected', [
+    ('__init__.py', set()),
+    ('leaf.py', set()),
+    ('loader.py', {'loader.cu', 'helper.cuh', 'nested.cuh'}),
+    ('contract.py', {'runtime_contract.json', 'native.cu', 'stock.cu', 'helper.cuh', 'nested.cuh'}),
+])
+def test_native_inputs_follow_readers(native_inputs, module, expected):
+    graph, serving = native_inputs
+    assert {Path(path).name for path in graph.data[serving + module]} == expected
+
+
+def test_contract_loaders_and_leaf_closure(native_inputs):
+    graph, serving = native_inputs
+    assert {serving + loader for loader in ('loader.py', 'stock.py', 'leaf.py')} <= graph.edges[serving + 'contract.py']
+    assert serving + 'csrc/new_kernel.cu' not in graph.closure('tests/test_leaf.py')
+
+
+def test_test_side_jit_source_includes_local_headers(native_inputs):
+    graph, serving = native_inputs
+    assert graph.data['tests/test_jit.py'] == {serving + 'csrc/' + name for name in
+                                              ('loader.cu', 'helper.cuh', 'nested.cuh')}
+
+
+def test_hip_include_uses_the_serving_include_directory(native_inputs):
+    graph, serving = native_inputs
+    csrc = serving + 'csrc/'
+    assert graph.data['tests/test_hip.py'] == {
+        'tests/kernel.hip', csrc + 'helper.cuh', csrc + 'nested.cuh'}
+
+
+@pytest.mark.parametrize('source', ['csrc/missing.cu', 'csrc/../csrc/new_kernel.cu'])
+def test_contract_sources_must_be_in_the_file_inventory(native_inputs, source):
+    graph, serving = native_inputs
+    evidence = graph.evidence
+    contract = evidence.root / serving / 'runtime_contract.json'
+    document = json.loads(contract.read_text())
+    document['native_extensions'][0]['source'] = source
+    contract.write_text(json.dumps(document))
+    reread = type(evidence)(evidence.root, evidence.files)
+    assert reread.data(serving + 'contract.py') == {serving + 'runtime_contract.json', serving + 'csrc/stock.cu'}
+
+
+@pytest.mark.parametrize('owner', ['tools/wheel_inventory.py', 'tests/test_inventory.py'])
+def test_package_inventory_includes_unreferenced_kernels(native_inputs, owner):
+    graph, serving = native_inputs
+    expected = {path for path in graph.evidence.files if path.startswith(serving) and not path.endswith('.py')}
+    assert expected <= graph.data[owner]
