@@ -116,11 +116,39 @@ def test_selected_head_stock_twin_is_refused_for_mapped_glm(tmp_path, monkeypatc
     head = torch.ones(128, 32, dtype=torch.bfloat16)
     src = _write(tmp_path, {HEAD: head, BODY: torch.ones(32, 32, dtype=torch.bfloat16)}, config())
     twin = tmp_path / "twin"
-    with pytest.raises(ValueError) as caught:
+    monkeypatch.setattr(export, "encode_linear_planes",
+                        lambda *a, **kw: pytest.fail("stock twin reached encode for unattested lm_head"))
+    with pytest.raises(SystemExit) as caught:
         run_export(src, monkeypatch, {HEAD: CHOICE}, "--layers", "0", "--stock-twin", str(twin), grid="BF16")
-    for detail in ("Glm5NextForConditionalGeneration", "lm_head.", "re:", "hf_to_vllm_mapper", "#1835"):
-        assert detail in str(caught.value)
+    message = str(caught.value)
+    for detail in ("lm_head", "ParallelLMHead", "unattested", "dotted"):
+        assert detail in message
     assert not twin.exists() and not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize("target", ["lm_head", "language_model.lm_head"])
+def test_require_stock_linears_refuses_output_head_targets(target):
+    with pytest.raises(SystemExit) as caught:
+        export.require_stock_linears(["Glm5NextForConditionalGeneration"], [target])
+    message = str(caught.value)
+    for detail in (target, "ParallelLMHead", "unattested", "dotted"):
+        assert detail in message
+
+
+def test_source_precision_head_allows_glm_body_stock_twin(tmp_path, monkeypatch):
+    head = torch.ones(128, 32, dtype=torch.bfloat16)
+    body = torch.ones(32, 32, dtype=torch.bfloat16)
+    src = _write(tmp_path, {HEAD: head, BODY: body}, config())
+    _declare_fixture_geometry(monkeypatch, hidden=32)
+    twin = tmp_path / "twin"
+    run_export(src, monkeypatch, {HEAD: "BF16", BODY: CHOICE}, "--stock-twin", str(twin), grid="BF16")
+    quant = json.loads((twin / "config.json").read_text())["quantization_config"]
+    group, = quant["config_groups"].values()
+    assert group["targets"] == [BODY.removesuffix(".weight")]
+    assert "lm_head" in quant["ignore"]
+    twin_tensors = load_file(str(twin / "model.safetensors"))
+    assert twin_tensors[HEAD].dtype == torch.bfloat16 and torch.equal(twin_tensors[HEAD], head)
+    assert twin_tensors[BODY].dtype == torch.float8_e4m3fn and BODY + "_scale" in twin_tensors
 
 
 def test_partition_zero_owns_the_head_wire(tmp_path, monkeypatch):

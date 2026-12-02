@@ -77,7 +77,7 @@ def test_class_dispatch_equals_one_launch(mode, m):
     device = torch.device("cuda")
     stacks = _stacks(device)
     kernel = rr.RegDirectClassKernel(E, TOP_K, device)
-    parameters = {"regdirect": {m: kernel.payload(m, st, 400) for m, st in stacks.items()}}
+    parameters = {"regdirect": {m: st.planes() for m, st in stacks.items()}}
     resources = _Resources(kernel, device)
     stack = stacks[mode]
     ids, w = _ids(m, 5 + m, device)
@@ -99,7 +99,7 @@ def test_graph_replay_follows_new_routing(mode, m):
     device = torch.device("cuda")
     stacks = _stacks(device)
     kernel = rr.RegDirectClassKernel(E, TOP_K, device)
-    parameters = {"regdirect": {m: kernel.payload(m, st, 64) for m, st in stacks.items()}}
+    parameters = {"regdirect": {m: st.planes() for m, st in stacks.items()}}
     resources = _Resources(kernel, device)
     stack = stacks[mode]
     ids, w = _ids(m, 21, device)
@@ -129,3 +129,123 @@ def test_graph_replay_follows_new_routing(mode, m):
         _run(kernel, resources, parameters, mode, x, a_scale, fresh, want, classes=CLASSES)
         torch.cuda.synchronize()
         assert torch.equal(out, want), f"replay with routing seed {seed} differs from eager"
+
+
+def _native_case(rt=1, parts=2):
+    rows, ks, routes = rr.TILE, 4, rt * 8 + 2
+    st = make_stack(0, 1, rows, ks, [(4, 3, 2)], 13, "cuda")
+    stack = rr.FragmentStack(**st)
+    geom = rr.Geometry(rt, rt * 8, parts, rows // (64 if rt == 16 else rr.TILE), 8)
+    part, arrive = rr.scratch(geom, 1, routes, "cuda")
+    x = torch.ones((routes, stack.k), device="cuda").to(torch.float8_e4m3fn)
+    args = dict(mode=0, payload=stack.planes() + (part, arrive), geom=geom, x_zero_row=rr.with_zero_row(x),
+                a_scale=torch.ones(routes, device="cuda"), offsets=torch.tensor([0, routes], dtype=torch.int32, device="cuda"),
+                sorted_routes=torch.arange(routes, dtype=torch.int32, device="cuda"), route_weight=None,
+                item_off=torch.tensor([0, 2], dtype=torch.int32, device="cuda"), e0=0, e1=1,
+                out=torch.empty(routes, rows + 2, dtype=torch.bfloat16, device="cuda")[:, :rows],
+                top_k=1, a_row_mode=0, mul_weight=False, limit=LIMIT)
+    return st, args
+
+
+@pytest.mark.parametrize("rt,parts,two_term", [(1, 2, False), (1, 2, True), (8, 1, False), (16, 1, False)])
+def test_swiglu_preserves_nan_and_dumps_each_experts_weights(rt, parts, two_term):
+    from fragment_synth import reference_decode
+
+    st, args = _native_case(rt, parts)
+    expected = reference_decode(st, 0)
+    args["dump"] = torch.full_like(expected.unsqueeze(0), 0xff)
+    st["wscale"][0, 0, 0] = float("nan")
+    st["wscale"][0, 1, 1] = float("nan")
+    if two_term:
+        x_lo = torch.ones_like(args["x_zero_row"][:-1])
+        x_lo[-1].zero_()
+        a_scale_lo = torch.full_like(args["a_scale"], 0.125)
+        a_scale_lo[-1] = float("nan")
+        args["x_lo"] = rr.with_zero_row(x_lo)
+        args["a_scale_lo"] = a_scale_lo
+    rr.forward(**args)
+    torch.testing.assert_close(args["dump"][0], expected, rtol=0, atol=0)
+    assert args["out"][:, :2].isnan().all()
+    if two_term:
+        assert args["out"][:-1, 2:].isfinite().all()
+        assert args["out"][-1].isnan().all()
+    else:
+        assert args["out"][:, 2:].isfinite().all()
+
+
+@pytest.mark.parametrize("field", ["table_device", "table_alignment", "x_alignment", "out_stride", "top_k",
+                                   "a_row_mode", "part", "arrive", "overlap", "x_lo_overlap"])
+def test_native_abi_refuses_invalid_operands(field):
+    _, args = _native_case()
+    # No work items. Even the unfixed kernel cannot dereference the invalid operand.
+    args["e1"] = args["e0"]
+    rr.forward(**args)
+    planes = list(args["payload"])
+    table = planes[rr.PAYLOAD_FIELDS.index("table")]
+    if field == "table_device":
+        planes[6] = table.cpu()
+    elif field == "table_alignment":
+        planes[6] = table.new_empty((table.numel() + 1,))[1:].view_as(table)
+    elif field == "x_alignment":
+        x = args["x_zero_row"]
+        args["x_zero_row"] = x.new_empty((x.numel() + 1,))[1:].view_as(x)
+    elif field == "out_stride":
+        out = args["out"]
+        args["out"] = out.new_empty((out.shape[1], out.shape[0])).T
+    elif field in ("top_k", "a_row_mode"):
+        args[field] = 0 if field == "top_k" else 3
+    elif field in ("part", "arrive"):
+        i = -2 if field == "part" else -1
+        planes[i] = planes[i][:1]
+    elif field == "x_lo_overlap":
+        x = args["x_zero_row"]
+        args["x_lo"] = planes[-2].view(x.dtype)[:x.numel()].view_as(x)
+        args["a_scale_lo"] = args["a_scale"].clone()
+    else:
+        planes[0] = planes[-2].view(torch.int32)[:planes[0].numel()]
+    args["payload"] = planes
+    pattern = "aligned" if field.endswith("_alignment") else (
+        "overlap" if field.endswith("overlap") else (
+            field.split("_")[0] if field not in ("top_k", "a_row_mode") else field))
+    with pytest.raises(RuntimeError, match=pattern):
+        rr.forward(**args)
+
+
+@pytest.mark.parametrize("two_term_act", [False, True])
+def test_split_k_graphs_share_weights_and_keep_private_partials(two_term_act):
+    stack = rr.FragmentStack(**make_stack(2, 1, rr.TILE, 4, [(4, 3, 2)], 31, "cuda"))
+    stack.table.fill_(0x38)  # E4M3 1.0.
+    stack.wscale.fill_(1)
+    kernel = rr.RegDirectClassKernel(1, 1, "cuda", two_term_act=two_term_act)
+    geom = kernel.geometry(2, 1, stack.planes())
+    assert geom.k_parts > 1
+    part, arrive = rr.scratch(geom, 1, 1, "cuda")
+    part.fill_(float("nan"))
+    parameters = {"regdirect": {2: stack.planes() + (part, arrive)}}
+    ids = torch.zeros(1, 1, dtype=torch.int32, device="cuda")
+    routing = _routing_tables(ids, torch.ones_like(ids).float(), 1, ids.device, (geom.superblock,))
+    graphs = []
+    for value in (1, 2):
+        resources = _Resources(kernel, ids.device)
+        if two_term_act:
+            x = torch.full((1, stack.k), value, dtype=torch.bfloat16, device="cuda")
+            x[:, stack.k // 2:] = value * 1.0625
+            scale = None
+        else:
+            x = torch.full((1, stack.k), value, device="cuda").to(torch.float8_e4m3fn)
+            scale = torch.ones(1, device="cuda")
+        out = torch.empty((1, stack.rows), dtype=torch.bfloat16, device="cuda")
+        graph, stream = torch.cuda.CUDAGraph(), torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.graph(graph, stream=stream):
+            _run(kernel, resources, parameters, 2, x, scale, routing, out, classes=((0, 1),))
+        graphs.append((graph, stream, resources, x, scale, out))
+    for graph, stream, *_ in graphs:
+        with torch.cuda.stream(stream):
+            graph.replay()
+    torch.cuda.synchronize()
+    factor = stack.k + stack.k // 32 if two_term_act else stack.k
+    for value, (*_, out) in enumerate(graphs, 1):
+        assert torch.equal(out, torch.full_like(out, value * factor))
+    assert part.isnan().all()
+    assert not arrive.any()

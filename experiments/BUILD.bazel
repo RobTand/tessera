@@ -146,6 +146,7 @@ ts_py_library(
         "//src/tessera:rdna_fragment_wire",
         "//src/tessera:rdna_fragment_wire_a4",
         "//src/tessera:rdna_regdirect",
+        "//src/tessera:rdna_regdirect_bf16",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/dense_ownership",
         "//src/tessera:serving_parts",
@@ -784,6 +785,7 @@ ts_py_library(
         "//src/tessera:__init___cycle",
         "//src/tessera:bf16_route_cycle",
         "//src/tessera:cached_unit_cycle",
+        "//src/tessera:errors",
         "//src/tessera:fused",
         "//src/tessera:serving/__init__",
         ":export_checkpoint_driver",
@@ -824,6 +826,17 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "fp4_reeval/eval_nvfp4_kl",
+    srcs = [
+        "fp4_reeval/eval_nvfp4_kl.py",
+    ],
+    deps = [
+        "//src/tessera:__init___cycle",
+        "//src/tessera:multi_term_nvfp4",
+    ],
+)
+
+ts_py_library(
     name = "fp4_reeval/export_lfm_experts",
     srcs = [
         "fp4_reeval/export_lfm_experts.py",
@@ -831,6 +844,7 @@ ts_py_library(
     deps = [
         "//src/tessera:__init___cycle",
         "//src/tessera:bf16_route_cycle",
+        "//src/tessera:multi_term_nvfp4",
     ],
 )
 

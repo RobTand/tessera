@@ -1,0 +1,427 @@
+// Standalone Wave32 W4A16. Each wave decodes 16 output rows into its WMMA B operand.
+#include "rdna_wmma.cuh"
+#include "rdna_regdirect_bf16.cuh"
+#include <type_traits>
+
+#if !defined(__HIP_PLATFORM_AMD__) || (defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1201__))
+#error "RDNA register-direct needs AMD HIP on gfx1151 or gfx1201"
+#endif
+
+namespace tessera::rdna::regdirect_bf16 {
+
+struct Params {
+    const int32_t *words, *kperm, *rate_offsets;
+    const int64_t* expert_offsets;
+    const int16_t* seeds;
+    const uint16_t *tables, *x;
+    const float *w_scale, *route_weight;
+    const int32_t *offsets, *sorted, *prefix;
+    uint16_t* dump;
+    uint16_t* out;
+    int experts, table_experts, rows, groups, window, routes, top_k, a_row_mode;
+    float limit;
+    float* partials;
+};
+
+__device__ __forceinline__ uint16_t round_bf16(float x) {
+    uint32_t u = __float_as_uint(x);
+    if ((u & 0x7fffffff) > 0x7f800000) return 0x7fff;
+    return (u + 0x7fff + ((u >> 16) & 1)) >> 16;
+}
+__device__ __forceinline__ float widen(uint16_t x) { return __uint_as_float(uint32_t(x) << 16); }
+
+__device__ __forceinline__ int arow(const Params& p, int pos, int flat) {
+    return p.a_row_mode == 1 ? pos : (p.a_row_mode == 0 ? int(unsigned(flat) / unsigned(p.top_k)) : flat);
+}
+
+template<int P, bool Routed>
+__device__ __forceinline__ void write_output(const Params& p, float gate, float up, int e,
+                                             int pos, int flat, int n) {
+    const float* scale = p.w_scale + int64_t(e) * P * p.rows + n;
+    float y = __fmul_rn(gate, scale[0]);
+    if constexpr (P == 2) {
+        float gf = widen(round_bf16(y));
+        float uf = widen(round_bf16(__fmul_rn(up, scale[p.rows])));
+        gf = gf > p.limit ? p.limit : gf;
+        uf = uf > p.limit ? p.limit : (uf < -p.limit ? -p.limit : uf);
+        y = __fmul_rn(gf / (1.f + expf(-gf)), uf);
+    } else if constexpr (Routed) {
+        if (p.route_weight) y = __fmul_rn(y, p.route_weight[pos]);
+    }
+    p.out[int64_t(P == 2 ? pos : flat) * p.rows + n] = round_bf16(y);
+}
+
+#if defined(TESSERA_RDNA_GFX11) || defined(TESSERA_RDNA_GFX12)
+// Each half-wave reads eight consecutive BF16 values from the original K group.
+using Half = Vec<uint16_t, 8>;
+__device__ __forceinline__ Bf16Fragment operand(Half half, int lane) {
+    auto words = __builtin_bit_cast(Vec<unsigned, 4>, half);
+    bool hi = lane >= 16;
+#if defined(TESSERA_RDNA_GFX12)
+    // Each lane needs four values from each half. Exchange two dwords.
+    Vec<unsigned, 4> result;
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        auto peer = __shfl_xor(hi ? words[i] : words[i + 2], 16, 32);
+        result[i] = hi ? peer : words[i];
+        result[i + 2] = hi ? words[i + 2] : peer;
+    }
+#else
+    // Both half-waves need the entire K group on gfx1151.
+    Vec<unsigned, 8> result;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        auto peer = __shfl_xor(words[i], 16, 32);
+        result[i] = hi ? peer : words[i];
+        result[i + 4] = hi ? words[i] : peer;
+    }
+#endif
+    return __builtin_bit_cast(Bf16Fragment, result);
+}
+
+template<int R>
+__device__ __forceinline__ Half decode8(const uint32_t* words, const int16_t* seed,
+        const uint16_t* table, unsigned offset, int lane, int window) {
+    uint64_t bits = words[0] >> offset;
+    if (offset + 8 * R > 32) bits |= uint64_t(words[32]) << (32 - offset);
+    if (offset + 8 * R > 64) bits |= uint64_t(words[64]) << (64 - offset);
+    unsigned u = lane & 15;
+    Half history{}, values;
+    if ((u + 1) * R < unsigned(window))
+        __builtin_memcpy(&history, __builtin_assume_aligned(seed + (lane >> 4) * 8, 16), sizeof(history));
+    unsigned mask = (1u << window) - 1, shift = ((u + 1) * R) & 31;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        unsigned state = (bits >> (j * R)) & ((1u << R) - 1);
+        #pragma unroll
+        for (int t = 1; t * R < 14; t *= 2) {
+            unsigned prev = halfwave16_shfl_up(state, t);
+            if (u >= unsigned(t)) state |= prev << (t * R);
+        }
+        values[j] = table[(state | (unsigned(history[j]) << shift)) & mask];
+    }
+    return values;
+}
+
+// Sorted rates make equality with R over a prefix monotonic.
+__device__ __forceinline__ int run_end(const int* prefix, int s, int last, int r) {
+    if (int64_t(last - s) * r == prefix[last] - prefix[s]) return last;
+    int lo = s + 1, hi = last;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        if (prefix[mid + 1] - prefix[mid] == r) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+#endif
+
+template<int P, int NT, int MT, bool Dump, bool Routed>
+__global__ __launch_bounds__(128) void kernel(Params p, unsigned items) {
+#if defined(TESSERA_RDNA_GFX11) || defined(TESSERA_RDNA_GFX12)
+    constexpr int bm = 16 * MT;
+    const int size = 1 << p.window;
+    extern __shared__ __align__(16) uint16_t table[];
+    int tid = threadIdx.x, lane = tid % 32, wave = tid / 32;
+    unsigned tiles = (unsigned(p.rows) + 63) / 64;
+    int64_t k = int64_t(p.groups) * 16;
+    unsigned item = blockIdx.x / tiles, tile = blockIdx.x % tiles;
+    const unsigned item_step = gridDim.x / tiles, tile_step = gridDim.x % tiles;
+    const unsigned slice = blockIdx.y, shift = __ffs(gridDim.y) - 1;
+    constexpr bool can_split = !Dump && !Routed && MT != 4;
+    const int first_group = can_split ? int((uint64_t(p.groups) * slice) >> shift) : 0;
+    const int last_group = can_split ? int((uint64_t(p.groups) * (slice + 1)) >> shift) : p.groups;
+    int loaded_expert = -1;
+    while (item < items) {
+        int e = 0, begin = 0, end = p.routes;
+        if constexpr (Dump) e = item;
+        else if constexpr (Routed) {
+            if (item >= p.prefix[p.experts]) return;
+            int hi = p.experts;
+            while (e + 1 < hi) {
+                int mid = e + (hi - e) / 2;
+                if (p.prefix[mid] <= item) e = mid;
+                else hi = mid;
+            }
+            begin = p.offsets[e] + (item - p.prefix[e]) * bm;
+            end = p.offsets[e + 1];
+        } else begin = item * bm;
+        int physical_expert = p.table_experts == 1 ? 0 : e;
+        if (physical_expert != loaded_expert) {
+            if (loaded_expert >= 0) __syncthreads();
+            auto src = p.tables + int64_t(physical_expert) * NT * size;
+            for (int i = tid * 8; i < NT * size; i += 128 * 8)
+                reinterpret_cast<uint4*>(table)[i / 8] = reinterpret_cast<const uint4*>(src)[i / 8];
+            __syncthreads();
+            loaded_expert = physical_expert;
+        }
+        const int available = end - begin, n = tile * 64 + wave * 16 + (lane & 15);
+        const uint16_t* x[MT] = {};
+        if constexpr (!Dump) {
+            #pragma unroll
+            for (int m = 0; m < MT; ++m) {
+                int offset = 16 * m + (lane & 15);
+                if (offset < available) {
+                    int pos = begin + offset;
+                    int row = Routed ? arow(p, pos, p.sorted[pos]) : pos;
+                    x[m] = p.x + row * k + 8 * (lane >> 4);
+                }
+            }
+        }
+        const int* prefix = p.rate_offsets + int64_t(e) * (p.groups + 1);
+        const int64_t stride = int64_t(prefix[p.groups]) * 32;
+        const auto* plane = reinterpret_cast<const uint32_t*>(p.words) + p.expert_offsets[e] + tile * P * stride;
+        const int16_t* seeds = p.seeds + ((int64_t(e) * tiles + tile) * P * p.groups * 4 + wave) * 16;
+        F32Fragment acc[P][MT] = {};
+        int s = first_group, last = last_group;
+        while (s < last) {
+            int r = prefix[s + 1] - prefix[s], stop = run_end(prefix, s, last, r);
+            unsigned bit = wave * 8 * r;
+            const uint32_t* first = plane + (int64_t(prefix[s]) + bit / 32) * 32 + lane;
+            auto run = [&](auto tag) {
+                constexpr int R = decltype(tag)::value;
+                for (int step = s; step < stop; ++step) {
+                    int64_t col = int64_t(p.kperm[int64_t(e) * p.groups + step]) * 16;
+                    Bf16Fragment b[P];
+                    #pragma unroll
+                    for (int proj = 0; proj < P; ++proj) {
+                        auto half = decode8<R>(first + proj * stride + int64_t(step - s) * (32 * R),
+                            seeds + (int64_t(proj) * p.groups + step) * 64,
+                            table + (NT == 1 ? 0 : proj * size), bit & 31, lane, p.window);
+                        if constexpr (Dump) {
+                            if (n < p.rows) {
+                                auto dest = p.dump + ((int64_t(e) * P + proj) * p.rows + n) * k + col + 8 * (lane >> 4);
+                                __builtin_memcpy(dest, &half, sizeof(half));
+                            }
+                        } else b[proj] = operand(half, lane);
+                    }
+                    if constexpr (!Dump) {
+                        #pragma unroll
+                        for (int m = 0; m < MT; ++m) {
+                            Half half{};
+                            if (x[m]) half = __builtin_bit_cast(Half, *reinterpret_cast<const uint4*>(x[m] + col));
+                            auto a = operand(half, lane);
+                            #pragma unroll
+                            for (int proj = 0; proj < P; ++proj)
+                                acc[proj][m] = wmma_f32_bf16(a, b[proj], acc[proj][m]);
+                        }
+                    }
+                }
+            };
+            #define RDNA_RATE(R) case R: run(std::integral_constant<int, R>{}); break
+            switch (r) {
+                RDNA_RATE(1); RDNA_RATE(2); RDNA_RATE(3); RDNA_RATE(4);
+                RDNA_RATE(5); RDNA_RATE(6); RDNA_RATE(7); RDNA_RATE(8);
+            }
+            #undef RDNA_RATE
+            s = stop;
+        }
+        if constexpr (!Dump) if (n < p.rows) {
+            #pragma unroll
+            for (int m = 0; m < MT; ++m) {
+                #pragma clang loop unroll(disable)
+                for (int i = 0; i < 8; ++i) {
+                    int offset = 16 * m + Wmma::wmma_c_row(lane, i);
+                    if (offset >= available) continue;
+                    int pos = begin + offset;
+                    if (can_split && gridDim.y > 1) {
+                        #pragma unroll
+                        for (int proj = 0; proj < P; ++proj)
+                            p.partials[((int64_t(slice * P + proj) * p.routes + pos) * p.rows) + n] = acc[proj][m][i];
+                    } else {
+                        write_output<P, Routed>(p, acc[0][m][i], acc[P-1][m][i], e, pos,
+                                        Routed ? p.sorted[pos] : pos, n);
+                    }
+                }
+            }
+        }
+        tile += tile_step;
+        item += item_step + (tile >= tiles);
+        if (tile >= tiles) tile -= tiles;
+    }
+#endif
+}
+
+template<int P>
+__global__ void reduce_splits(Params p, int splits) {
+    int64_t count = int64_t(p.routes) * p.rows;
+    for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count; i += int64_t(gridDim.x) * blockDim.x) {
+        float acc[P] = {};
+        for (int slice = 0; slice < splits; ++slice) {
+            #pragma unroll
+            for (int proj = 0; proj < P; ++proj)
+                acc[proj] = __fadd_rn(acc[proj], p.partials[(slice * P + proj) * count + i]);
+        }
+        int m = i / p.rows;
+        write_output<P, false>(p, acc[0], acc[P-1], 0, m, m, i % p.rows);
+    }
+}
+
+template<int P, int NT, int MT, bool Dump>
+inline hipError_t launch_window(Params p, LaunchShape shape, hipStream_t stream) {
+    auto submit = [&](auto routed) {
+        hipLaunchKernelGGL((kernel<P, NT, MT, Dump, decltype(routed)::value>),
+            dim3(shape.blocks(), shape.splits), dim3(128), table_bytes(p.window, NT), stream,
+            p, unsigned(shape.tiles / ((p.rows - 1) / 64 + 1)));
+        return hipGetLastError();
+    };
+    if constexpr (!Dump && MT <= 2) {
+        if (p.prefix) return submit(std::true_type{});
+    }
+    return submit(std::false_type{});
+}
+
+template<int P, int NT>
+inline hipError_t launch_tiles(Params p, LaunchShape shape, bool dump, hipStream_t stream) {
+    if (dump) return launch_window<P, NT, 1, true>(p, shape, stream);
+    hipError_t status;
+    if (shape.mt == 1) status = launch_window<P, NT, 1, false>(p, shape, stream);
+    else if (shape.mt == 2) status = launch_window<P, NT, 2, false>(p, shape, stream);
+    else if constexpr (P == 1) status = launch_window<1, NT, 4, false>(p, shape, stream);
+    else return hipErrorInvalidValue;
+    if (status != hipSuccess || shape.splits == 1) return status;
+    auto blocks = (int64_t(p.routes) * p.rows + 127) / 128;
+    hipLaunchKernelGGL((reduce_splits<P>), dim3(unsigned(blocks < INT32_MAX ? blocks : INT32_MAX)), dim3(128),
+                       0, stream, p, shape.splits);
+    return hipGetLastError();
+}
+
+inline hipError_t launch(Params p, int projections, int tables, bool dump, hipStream_t stream,
+                         LaunchShape shape) {
+    if (!shape.tiles) return hipSuccess;
+    if (projections == 1 && tables == 1) return launch_tiles<1, 1>(p, shape, dump, stream);
+    if (projections == 2 && tables == 1) return launch_tiles<2, 1>(p, shape, dump, stream);
+    if (projections == 2 && tables == 2) return launch_tiles<2, 2>(p, shape, dump, stream);
+    return hipErrorInvalidValue;
+}
+
+__global__ void sum_kernel(const uint16_t* routed, const uint16_t* shared, uint16_t* out, int64_t count,
+                           int top_k, int width) {
+    for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count; i += int64_t(gridDim.x) * blockDim.x) {
+        const uint16_t* row = routed + i / width * top_k * width + i % width;
+        float acc = 0;
+        for (int j = 0; j < top_k; ++j) acc = __fadd_rn(acc, widen(row[int64_t(j) * width]));
+        uint16_t sum = round_bf16(acc);
+        out[i] = shared ? round_bf16(__fadd_rn(widen(shared[i]), widen(sum))) : sum;
+    }
+}
+
+inline hipError_t sum_routes(const uint16_t* routed, const uint16_t* shared, uint16_t* out, int tokens,
+                             int top_k, int width, hipStream_t stream) {
+    int64_t count = int64_t(tokens) * width;
+    if (!count) return hipSuccess;
+    int64_t blocks = (count + 127) / 128;
+    hipLaunchKernelGGL(sum_kernel, dim3(unsigned(blocks < INT32_MAX ? blocks : INT32_MAX)), dim3(128),
+                       0, stream, routed, shared, out, count, top_k, width);
+    return hipGetLastError();
+}
+}  // namespace tessera::rdna::regdirect_bf16
+
+#ifndef TESSERA_RDNA_STANDALONE
+#include <ATen/ATen.h>
+#include <c10/core/DeviceGuard.h>
+#include <c10/hip/HIPException.h>
+#include <c10/hip/HIPStream.h>
+#include <torch/csrc/utils/pybind.h>
+#include <pybind11/stl.h>
+
+namespace {
+using namespace tessera::rdna::regdirect_bf16;
+using Tensors = std::vector<at::Tensor>;
+
+void require_planes(const Tensors& planes, const at::Tensor& out) {
+    for (const auto& t : planes)
+        TORCH_CHECK(t.device() == out.device() && t.is_contiguous(), "RDNA planes must be contiguous on ", out.device());
+}
+
+// A contiguous tensor view can start partway through a storage word.
+at::Tensor aligned(const at::Tensor& t, uintptr_t bytes) {
+    return reinterpret_cast<uintptr_t>(t.const_data_ptr()) % bytes ? t.clone() : t;
+}
+
+void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at::Tensor out,
+         int rows, int window, int top_k, int a_mode, float limit, int routed_bm) {
+    TORCH_CHECK(out.is_cuda() && out.is_contiguous(), "RDNA requires contiguous ROCm output");
+    const c10::DeviceGuard guard(out.device());
+    int wave;
+    C10_HIP_CHECK(hipDeviceGetAttribute(&wave, hipDeviceAttributeWarpSize, out.device().index()));
+    TORCH_CHECK(wave == 32, "RDNA requires wave32");
+    require_planes(wire, out); require_planes(inputs, out); require_planes(routing, out);
+    TORCH_CHECK(wire.size() == 6 && wire[1].dim() == 6 && wire[5].dim() == 3, "invalid RDNA wire or tables");
+    const auto seeds = aligned(wire[1], 16);
+    const auto tables = aligned(wire[5], 16);
+    int e = seeds.size(0), proj = seeds.size(2), groups = seeds.size(3);
+    TORCH_CHECK(rows > 0 && window >= 10 && window <= 14 && groups > 0 && e > 0, "invalid RDNA dimensions");
+    TORCH_CHECK(seeds.size(1) == (rows - 1) / 64 + 1 && seeds.size(4) == 4 && seeds.size(5) == 16 &&
+                wire[2].numel() == int64_t(e) * groups && wire[3].numel() == int64_t(e) * (groups + 1) &&
+                wire[4].numel() == int64_t(e) + 1, "invalid RDNA fragment metadata shape");
+    TORCH_CHECK((tables.size(0) == 1 || tables.size(0) == e) && tables.size(2) == (1 << window),
+                "invalid RDNA table shape");
+    TORCH_CHECK(tables.size(1) == 1 || tables.size(1) == proj, "invalid RDNA table projection count");
+    Params p{};
+    p.words = wire[0].const_data_ptr<int32_t>(); p.seeds = seeds.const_data_ptr<int16_t>();
+    p.kperm = wire[2].const_data_ptr<int32_t>(); p.rate_offsets = wire[3].const_data_ptr<int32_t>();
+    p.expert_offsets = wire[4].const_data_ptr<int64_t>(); p.tables = reinterpret_cast<const uint16_t*>(tables.const_data_ptr<at::BFloat16>());
+    p.experts = e; p.table_experts = tables.size(0); p.groups = groups; p.rows = rows; p.window = window;
+    p.top_k = top_k; p.a_row_mode = a_mode; p.limit = limit;
+    at::Tensor x, partials;
+    bool dump = inputs.empty();
+    if (dump) {
+        TORCH_CHECK(out.sizes() == at::IntArrayRef({e, proj, rows, 16LL * groups}), "invalid RDNA DUMP shape");
+        p.dump = reinterpret_cast<uint16_t*>(out.mutable_data_ptr<at::BFloat16>());
+    } else {
+        TORCH_CHECK(inputs.size() == 2 && out.dim() == 2 && out.size(1) == rows && out.size(0) <= INT32_MAX &&
+                    top_k > 0 && out.size(0) % top_k == 0 && a_mode >= 0 && a_mode <= 2, "invalid RDNA routes");
+        p.routes = out.size(0);
+        int a_rows = a_mode == 0 ? p.routes / top_k : p.routes;
+        TORCH_CHECK(inputs[0].sizes() == at::IntArrayRef({a_rows, 16LL * groups}) &&
+                    inputs[1].sizes() == at::IntArrayRef({e, proj, rows}), "invalid RDNA activation or scale shape");
+        x = aligned(inputs[0], 16);
+        p.x = reinterpret_cast<const uint16_t*>(x.const_data_ptr<at::BFloat16>());
+        p.w_scale = inputs[1].const_data_ptr<float>();
+        p.out = reinterpret_cast<uint16_t*>(out.mutable_data_ptr<at::BFloat16>());
+        if (routing.empty()) {
+            TORCH_CHECK(e == 1 && top_k == 1, "dense RDNA needs one expert and one route per token");
+        } else {
+            TORCH_CHECK((routing.size() == 3 || routing.size() == 4) && routing[0].numel() == int64_t(e) + 1 &&
+                        routing[1].numel() == p.routes && routing[2].numel() == int64_t(e) + 1, "invalid RDNA route index");
+            TORCH_CHECK(routed_bm == 16 || routed_bm == 32, "RDNA routing needs 16- or 32-row blocks");
+            p.offsets = routing[0].const_data_ptr<int32_t>(); p.sorted = routing[1].const_data_ptr<int32_t>();
+            p.prefix = routing[2].const_data_ptr<int32_t>();
+            if (routing.size() == 4) {
+                TORCH_CHECK(proj == 1 && routing[3].numel() == p.routes, "invalid RDNA down route weights");
+                p.route_weight = routing[3].const_data_ptr<float>();
+            }
+        }
+    }
+    int wgps;
+    C10_HIP_CHECK(hipDeviceGetAttribute(&wgps, hipDeviceAttributeMultiprocessorCount, out.device().index()));
+    auto shape = launch_shape(rows, p.routes, e, proj, groups, routing.empty() ? 0 : routed_bm, dump, window, tables.size(1), wgps);
+    if (shape.splits > 1) {
+        partials = at::empty({shape.splits, proj, p.routes, rows}, out.options().dtype(at::kFloat));
+        p.partials = partials.mutable_data_ptr<float>();
+    }
+    C10_HIP_CHECK(launch(p, proj, tables.size(1), dump, c10::hip::getCurrentHIPStream(), shape));
+}
+
+void reduce(const at::Tensor& routed, const Tensors& shared, at::Tensor out, int top_k) {
+    TORCH_CHECK(out.is_cuda() && out.is_contiguous() && out.dim() == 2 && top_k > 0 &&
+                out.size(0) <= INT32_MAX && out.size(1) <= INT32_MAX, "invalid RDNA sum output");
+    const c10::DeviceGuard guard(out.device());
+    require_planes({routed}, out); require_planes(shared, out);
+    TORCH_CHECK(routed.sizes() == at::IntArrayRef({out.size(0) * top_k, out.size(1)}) &&
+                (shared.empty() || (shared.size() == 1 && shared[0].sizes() == out.sizes())), "invalid RDNA sum shapes");
+    auto bits = [](const at::Tensor& t) { return reinterpret_cast<const uint16_t*>(t.const_data_ptr<at::BFloat16>()); };
+    C10_HIP_CHECK(sum_routes(bits(routed), shared.empty() ? nullptr : bits(shared[0]),
+        reinterpret_cast<uint16_t*>(out.mutable_data_ptr<at::BFloat16>()), out.size(0), top_k, out.size(1),
+        c10::hip::getCurrentHIPStream()));
+}
+}  // namespace
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("run", &run, pybind11::arg("wire"), pybind11::arg("inputs"), pybind11::arg("routing"),
+          pybind11::arg("out"), pybind11::arg("rows"), pybind11::arg("window"), pybind11::arg("top_k"),
+          pybind11::arg("a_mode"), pybind11::arg("limit"), pybind11::arg("routed_bm") = 16);
+    m.def("reduce", &reduce);
+}
+#endif
