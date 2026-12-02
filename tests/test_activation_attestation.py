@@ -196,7 +196,7 @@ def test_current_fp4_cells_do_not_borrow_the_historical_activation_receipt(contr
     assert hashlib.sha256(receipt.read_bytes()).hexdigest() == "fb2904a0397db6c6a5e1213ea8982a01f6fae1a715800043f1cf34be4f0bc987"
     fresh = json.loads(receipt.read_text())["platforms"]["sm_121"]
     assert fp4 == {E2M1_IMAGE}
-    assert current["sm_121"] == [fresh]
+    assert [e for e in current["sm_121"] if CONTRACT_NAME in e["contracts"]] == [fresh]
     assert len(fresh["contracts"][CONTRACT_NAME]["vectors"]) == 11
 
 
@@ -211,7 +211,7 @@ def test_every_sm121_table_is_byte_identical(block):
 def test_the_packaged_bytes_carry_the_block_too():
     """Read the file, not only the loader: the wheel ships these bytes."""
     raw = json.loads(contract_path().read_text())
-    assert raw["activation_quantizers"]["schema"] == ACTIVATION_QUANTIZER_SCHEMA
+    assert raw["activation_quantizers"]["schema"] == "tessera.activation-quantizer.v3"
 
 
 # --- what the table is allowed to say --------------------------------------
@@ -301,10 +301,9 @@ def test_an_unknown_field_is_refused_not_ignored(mutable, lane):
 # --- one attestation per image (tessera#555) --------------------------------
 def _v2_block():
     """One measured historical image for the unchanged attestation grammar."""
-    entry = copy.deepcopy(json.loads(ARCHIVE.read_text())["platforms"]["sm_121"][0])
-    return {"schema": ACTIVATION_QUANTIZER_SCHEMA,
-            "generator": "experiments/attest_activation_quantizer.py",
-            "platforms": {"sm_121": [entry]}}
+    block = json.loads(ARCHIVE.read_text())
+    block["platforms"]["sm_121"] = block["platforms"]["sm_121"][:1]
+    return block
 
 
 def _v2_lane():
@@ -394,3 +393,55 @@ def test_the_table_leaves_no_midpoint_undecided(block):
     assert decided >= len(E2M1_MIDPOINTS), (
         f"only {decided} genuine ties are published; the seven E2M1 midpoints "
         "should each be decided at least once")
+
+
+def test_row_terms_receipt_pins_zero_signs_and_subnormal_scale(contract):
+    quantizers = contract["activation_quantizers"]
+    assert quantizers["schema"] == "tessera.activation-quantizer.v3"
+    entries = quantizers["platforms"]["sm_121"]
+    name = "e4m3_per_row_unfloored_t2"
+    rows = {v["id"]: v for entry in entries if name in entry["contracts"]
+            for v in entry["contracts"][name]["vectors"]}
+    hi, lo = rows["S"]["terms"]
+    assert (hi["row_scale_f32_bits"], hi["codes_hex"]) == (["00000092"], "7efe" + "00" * 62)
+    assert (lo["row_scale_f32_bits"], lo["codes_hex"]) == (["00000000"], "0080" + "00" * 62)
+    hi, lo = rows["Z"]["terms"]
+    assert hi["row_scale_f32_bits"] == lo["row_scale_f32_bits"] == ["00000000"]
+    assert hi["codes_hex"] == "0080" * 32 and lo["codes_hex"] == "00" * 64
+
+
+@pytest.mark.parametrize("field", ["codes_hex", "group_scales_hex", "row_scale_f32_bits"])
+def test_row_terms_reject_changed_active_row_at_another_placement(contract, field):
+    block = copy.deepcopy(contract["activation_quantizers"])
+    name = "e2m1_group16_ue4m3_dynamic_t2"
+    vectors = next(entry["contracts"][name]["vectors"] for entry in block["platforms"]["sm_121"]
+                   if name in entry["contracts"])
+    _check(block, (["sm_121"], {"sm_121": {CONTRACT_NAME}}))
+    term = next(v for v in vectors if v["id"] == "ordered")["terms"][1]
+    if field == "row_scale_f32_bits":
+        term[field][0] = "40000000"
+    else:
+        term[field] = "01" + term[field][2:]
+    with pytest.raises(ValueError, match=field):
+        _check(block, (["sm_121"], {"sm_121": {CONTRACT_NAME}}))
+
+
+def test_two_term_probe_words_follow_the_frozen_boundaries():
+    from tessera.serving.activation_attestation import row_term_probes
+
+    for name, midpoints, anchors in (
+        ("e2m1_group16_ue4m3_dynamic_t2", (*range(2, 16), 32),
+         {0: 0x40c0, 1: 0xc0c0, 16: 0x4528, 32: 0x3bc0, 48: 0x40c8}),
+        ("e4m3_per_row_unfloored_t2", tuple(range(2, 8)),
+         {0: 0x43e0, 1: 0xc3e0, 2: 0x3f88, 8: 0x3b00, 10: 0x43d0}),
+    ):
+        rows = row_term_probes(name)
+        assert all(len(bits) == 64 for bits in rows.values())
+        assert rows["L"] == (0x4700, 0xc700, 0x3f80, 0xbf80) + (0,) * 60
+        assert rows["S"] == (0x0001, 0x8001) + (0,) * 62
+        assert rows["Z"] == (0x0000, 0x8000) * 32
+        assert all(rows["A"][i] == word for i, word in anchors.items())
+        for i, word in enumerate(rows["A"]):
+            assert rows["A-"][i] == word - (i in midpoints)
+            assert rows["A+"][i] == word + (i in midpoints)
+    assert rows["F"] == (0x3a80, 0xba80, 0x39c0, 0xb9c0) + (0,) * 60

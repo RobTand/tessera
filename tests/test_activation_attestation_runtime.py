@@ -27,8 +27,8 @@ def emitted():
     if not torch.cuda.is_available():
         pytest.fail("the serve image is present but this process has no CUDA device; "
                     "a table cannot be attested against a runtime that did not run")
-    import attest_activation_quantizer as generator
-    return {row["id"]: row for row in generator._run_probes(PROBES)}
+    from static_nvfp4_attestation import _run_probes
+    return {row["id"]: row for row in _run_probes(PROBES)}
 
 
 def test_the_runtime_still_emits_every_published_vector(emitted):
@@ -42,7 +42,7 @@ def test_the_runtime_still_emits_every_published_vector(emitted):
                       for row in entry["contracts"]["e2m1_group16_ue4m3_static"]["vectors"])]
     assert matched, (
         "this runtime reproduces none of the packaged sm_121 attestations; "
-        "regenerate the table with experiments/attest_activation_quantizer.py, "
+        f"regenerate the table with {published['generator']}, "
         "and do not widen a consumer's tolerance to absorb the difference")
 
 

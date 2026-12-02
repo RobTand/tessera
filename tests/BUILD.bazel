@@ -766,7 +766,6 @@ ts_py_library(
         "//experiments:results/t4_activation_quantizers_historical_20261007.json",
     ],
     deps = [
-        "//experiments:attest_activation_quantizer",
         "//src/tessera:__init__",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/activation_attestation",
@@ -784,12 +783,43 @@ ts_py_library(
         "//experiments:results/t4_activation_quantizers_historical_20261007.json",
     ],
     deps = [
-        "//experiments:attest_activation_quantizer",
         "//src/tessera:__init__",
         "//src/tessera:alphabet",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/activation_attestation",
         "//src/tessera:serving/contract",
+    ],
+)
+
+ts_py_test(
+    name = "test_activation_attestation_row_terms_cuda",
+    path = "tests/test_activation_attestation_row_terms_cuda.py",
+    library = ":test_activation_attestation_row_terms_cuda_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_activation_attestation_row_terms_cuda.bytes",
+    path = "tests/test_activation_attestation_row_terms_cuda.py",
+    library = ":test_activation_attestation_row_terms_cuda_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_activation_attestation_row_terms_cuda_lib",
+    srcs = [
+        "test_activation_attestation_row_terms_cuda.py",
+    ],
+    deps = [
+        "//experiments:attest_activation_quantizer",
     ],
 )
 
@@ -824,7 +854,7 @@ ts_py_library(
         "//experiments:results/t4_activation_quantizers_historical_20261007.json",
     ],
     deps = [
-        "//experiments:attest_activation_quantizer",
+        "//experiments:static_nvfp4_attestation",
         "//src/tessera:__init__",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/activation_attestation",
@@ -2027,6 +2057,7 @@ ts_py_library(
         "test_accounting_source.py",
         "test_activation_attestation.py",
         "test_activation_attestation_empty.py",
+        "test_activation_attestation_row_terms_cuda.py",
         "test_activation_attestation_runtime.py",
         "test_allowable_rungs.py",
         "test_alphabet.py",
@@ -10251,6 +10282,7 @@ ts_py_library(
         "test_accounting_source.py",
         "test_activation_attestation.py",
         "test_activation_attestation_empty.py",
+        "test_activation_attestation_row_terms_cuda.py",
         "test_activation_attestation_runtime.py",
         "test_allowable_rungs.py",
         "test_alphabet.py",
@@ -18485,6 +18517,7 @@ ts_py_library(
         "//experiments:serve_lock.sh",
         "//experiments:serve_metrics.sh",
         "//experiments:serving_compile_divergence.py",
+        "//experiments:static_nvfp4_attestation.py",
         "//experiments:step4_cache_preflight.py",
         "//experiments:step4_capture_driver.py",
         "//experiments:step4_capture_launch.py",
@@ -21550,6 +21583,7 @@ ts_py_library(
         "//experiments:serve_lock.sh",
         "//experiments:serve_metrics.sh",
         "//experiments:serving_compile_divergence.py",
+        "//experiments:static_nvfp4_attestation.py",
         "//experiments:step4_cache_preflight.py",
         "//experiments:step4_capture_driver.py",
         "//experiments:step4_capture_launch.py",
@@ -22179,6 +22213,7 @@ ts_py_library(
         "//experiments:serve_lock.sh",
         "//experiments:serve_metrics.sh",
         "//experiments:serving_compile_divergence.py",
+        "//experiments:static_nvfp4_attestation.py",
         "//experiments:step4_cache_preflight.py",
         "//experiments:step4_capture_driver.py",
         "//experiments:step4_capture_launch.py",
@@ -22621,6 +22656,7 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
+        "//src/tessera:metadata",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/census",
         "//src/tessera:serving/contract",
@@ -27458,6 +27494,7 @@ ts_py_library(
         "//experiments:serve_lock.sh",
         "//experiments:serve_metrics.sh",
         "//experiments:serving_compile_divergence.py",
+        "//experiments:static_nvfp4_attestation.py",
         "//experiments:step4_cache_preflight.py",
         "//experiments:step4_capture_driver.py",
         "//experiments:step4_capture_launch.py",
@@ -28223,6 +28260,7 @@ ts_py_library(
         "//experiments:serve_lock.sh",
         "//experiments:serve_metrics.sh",
         "//experiments:serving_compile_divergence.py",
+        "//experiments:static_nvfp4_attestation.py",
         "//experiments:step4_cache_preflight.py",
         "//experiments:step4_capture_driver.py",
         "//experiments:step4_capture_launch.py",

@@ -41,7 +41,7 @@ import sys
 from ..kernel_roster import SUPPORTED_RATES, WINDOW_BITS_SUPPORTED
 
 __all__ = [
-    "NATIVE_EXTENSIONS",
+    "NATIVE_EXTENSIONS", "STOCK_ACTIVATION_OVERRIDES",
     "ROUTED_FUSED_E4M3_MODULE_NAME",
     "ROUTED_FUSED_E2M1_MODULE_NAME",
     "ROUTED_FUSED_E2M1_LANE_REQUIRES",
@@ -498,6 +498,8 @@ OVERRIDE_DEFAULT_OFF = "off"
 #: ``{gate, receipt}``; it is ``[]`` until one has.
 STOCK_KERNEL_EVIDENCE_FIELDS = ("gate", "receipt")
 
+STOCK_ACTIVATION_OVERRIDES: tuple[dict, ...] = ()
+
 STOCK_KERNEL_OVERRIDES: list[dict] = [{
     "kind": "attention_backend",
     "overrides": {"backend": "FLASHINFER_MLA_SPARSE_SM120", "kernel": "sparse_mla_prefill_mg_kernel"},
@@ -809,13 +811,13 @@ def csrc_dir() -> str:
 def native_source_path(module_name_prefix: str) -> str:
     """The absolute path of the ``.cu`` the contract publishes for an extension.
 
-    Resolved from :data:`NATIVE_EXTENSIONS` by ``module_name_prefix`` -- the
-    one table the contract reads -- and refused (``IncompleteInstallError``) if
+    Resolved from the wire and stock registries by ``module_name_prefix`` and refused (``IncompleteInstallError``) if
     the file is not in this install. Every contract-published JIT loader takes
     its source from here, so what the contract says is built is what is built.
     """
     libraries = [*NATIVE_EXTENSIONS,
-                 *(entry["library"] for entry in STOCK_KERNEL_OVERRIDES if entry["library"])]
+                 *(entry["library"] for entry in STOCK_KERNEL_OVERRIDES if entry["library"]),
+                 *(entry["library"] for entry in STOCK_ACTIVATION_OVERRIDES if entry.get("library"))]
     for entry in libraries:
         if entry["module_name_prefix"] == module_name_prefix:
             source = entry["source"]
