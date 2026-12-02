@@ -74,6 +74,10 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
+#if TESSERA_ROUTED_FUSED_FP4
+#include <cuda_fp4.h>
+#include <cfloat>
+#endif
 #include <cstdint>
 #include <type_traits>
 #include <cmath>
@@ -2109,7 +2113,7 @@ using Operands = std::initializer_list<Operand>;
 void check_disjoint(Operand writer, Operand input) {
     const auto& [name, a] = writer;
     const auto& [field, b] = input;
-    if (!a.numel() || !b.numel()) return;
+    if (!a.defined() || !b.defined() || !a.numel() || !b.numel()) return;
     uintptr_t first = reinterpret_cast<uintptr_t>(a.data_ptr());
     const uintptr_t start = reinterpret_cast<uintptr_t>(b.data_ptr());
     size_t width = a.nbytes();
@@ -2130,6 +2134,7 @@ void check_disjoint(Operand writer, Operand input) {
 void check_buffers(c10::Device device, Operands writes, Operands reads) {
     for (auto operands : {reads, writes})
         for (const auto& [name, t] : operands) {
+            if (!t.defined()) continue;  // Optional instrumentation and row globals.
             TORCH_CHECK(t.device() == device, name, " must be on device ", device);
             TORCH_CHECK(!t.is_neg(), name, " must not be a negative view");
         }
@@ -2154,7 +2159,7 @@ unsigned vector_grid(int64_t vectors) {
 
 // Return the grid for the separate reduction. Empty work still makes its terminal claims.
 unsigned check_dense_output(const torch::Tensor& out, const torch::Tensor& partial, const torch::Tensor& counter,
-                            int64_t M, int64_t N, int64_t split, int64_t bm, int64_t blocks, int64_t grid, bool fixup) {
+                            int64_t M, int64_t N, int64_t split, int64_t bm, int64_t blocks, int64_t grid, bool fixup, int terms = 1) {
     check_counter(counter);
     TORCH_CHECK(M <= CLAIM_MAX, "x rows must fit int32");
     TORCH_CHECK(out.is_cuda() && out.dim() == 2 && out.scalar_type() == torch::kBFloat16
@@ -2166,7 +2171,7 @@ unsigned check_dense_output(const torch::Tensor& out, const torch::Tensor& parti
     if (split == 1) return 0;
     check_alignment(partial, fixup && !FAMILY_MMA8 ? 8 : 16, "partial");
     TORCH_CHECK(partial.is_cuda() && partial.scalar_type() == torch::kFloat32 && partial.is_contiguous()
-                && partial.numel() % split == 0 && partial.numel() / split == M * N,
+                && partial.numel() % split == 0 && partial.numel() / split == M * N * terms,
                 "partial must be contiguous fp32 [S, M, N]");
     if (fixup) {
         TORCH_CHECK(counter.numel() >= 1 + blocks * nsb, "an in-kernel split fixup needs ",
@@ -2335,6 +2340,7 @@ namespace fp4 {
 constexpr int A_PREFETCH = TESSERA_ROUTED_FUSED_FP4_A_PREFETCH;
 static_assert(A_PREFETCH == 0 || A_PREFETCH == 4, "FP4 activation prefetch is 0 or 4");
 
+constexpr int BM_T2 = BM / 2;
 constexpr int BK = 64;                          // columns per chunk: one m16n8k64 step
 constexpr int HALF_T = 64;                      // tuples per half
 constexpr int HALF_ROWS = 2 * HALF_T;           // weight rows per half
@@ -2479,7 +2485,84 @@ __device__ __forceinline__ ColMap4 col_map4(const int32_t* d, int n_lo, int w_hi
     return m;
 }
 
+// Quantize one full row per CTA. The second pass reads the FP32 residual.
+template <bool LOW>
+__global__ void quantize_term(const __nv_bfloat16* x, float* residual, uint8_t* q,
+                              uint8_t* sf, float* globals, int k) {
+    constexpr int threads = 256;
+    __shared__ float peaks[threads / 32];
+    const int tid = threadIdx.x;
+    const long start = (long)blockIdx.x * k;
+    auto value = [&](int col) {
+        return LOW ? residual[start + col] : __bfloat162float(x[start + col]);
+    };
+    float peak = 0;
+    for (int i = tid; i < k; i += threads) {
+        float v = value(i);
+        if (!isfinite(v)) __trap();
+        peak = fmaxf(peak, fabsf(v));
+    }
+    for (int d = 16; d; d >>= 1) peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, d));
+    if (!(tid & 31)) peaks[tid >> 5] = peak;
+    __syncthreads();
+    peak = (tid & 31) < threads / 32 ? peaks[tid & 31] : 0.f;
+    for (int d = 4; d; d >>= 1) peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, d, 8));
+    peak = __shfl_sync(0xffffffff, peak, 0);
+    float a = __fdiv_rn(peak, 2688.f) == 0 ? 1.f : fminf(FLT_MAX, __fdiv_rn(2688.f, peak));
+    const long row = (LOW ? (long)gridDim.x : 0) + blockIdx.x;
+    if (!tid) globals[row] = a;
+    for (int pair = tid; pair < k / 2; pair += threads) {
+        float l = value(2 * pair), h = value(2 * pair + 1);
+        float group = fmaxf(fabsf(l), fabsf(h));
+        for (int d = 4; d; d >>= 1) group = fmaxf(group, __shfl_xor_sync(0xffffffff, group, d, 8));
+        __nv_fp8_e4m3 scale(__fmul_rn(__fdiv_rn(group, 6.f), a));
+        float f = float(scale);
+        long index = row * (k / 2) + pair;
+        if (!(pair & 7)) sf[index / 8] = scale.__x;
+        float2 v = f ? make_float2(__fdiv_rn(l * a, f), __fdiv_rn(h * a, f)) : make_float2(0, 0);
+        uint8_t bits = __nv_cvt_float2_to_fp4x2(v, __NV_E2M1, cudaRoundNearest);
+        q[index] = bits;
+        if constexpr (!LOW) {
+            auto subtract = [&](float input, uint8_t nibble) {
+                __nv_fp4_e2m1 code;
+                code.__x = nibble;
+                return __fsub_rn(input, fminf(FLT_MAX, fmaxf(-FLT_MAX, __fdiv_rn(float(code) * f, a))));
+            };
+            residual[start + 2 * pair] = subtract(l, bits & 15);
+            residual[start + 2 * pair + 1] = subtract(h, bits >> 4);
+        }
+    }
+}
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> quantize_t2(torch::Tensor x) {
+    TORCH_CHECK(x.is_cuda() && x.dim() == 2 && x.scalar_type() == torch::kBFloat16,
+                "x must be CUDA bf16 [M, K]");
+    const auto m = x.size(0), k = x.size(1);
+    TORCH_CHECK(m <= CLAIM_MAX && k > 0 && k <= CLAIM_MAX - 256 && k % BK == 0,
+                "x rows must fit int32 and K must be a positive multiple of 64");
+    const c10::cuda::CUDAGuard guard(x.device());
+    x = x.resolve_neg().contiguous();
+    auto q = torch::empty({2, m, k / 2}, x.options().dtype(torch::kUInt8));
+    auto sf = torch::empty({2, m, k / 16}, q.options());
+    auto a = torch::empty({2, m}, x.options().dtype(torch::kFloat32));
+    if (m) {
+        auto residual = torch::empty({m, k}, a.options());
+        auto stream = at::cuda::getCurrentCUDAStream();
+        auto input = reinterpret_cast<const __nv_bfloat16*>(x.data_ptr());
+        quantize_term<false><<<m, 256, 0, stream>>>(input, residual.data_ptr<float>(), q.data_ptr<uint8_t>(),
+                                                   sf.data_ptr<uint8_t>(), a.data_ptr<float>(), k);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        quantize_term<true><<<m, 256, 0, stream>>>(input, residual.data_ptr<float>(), q.data_ptr<uint8_t>(),
+                                                  sf.data_ptr<uint8_t>(), a.data_ptr<float>(), k);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+    return {q, sf, a};
+}
+
 struct Params {
+    const float* globals;          // T2 [2, rows_x]. Caller supplies per-term activation scales.
+                                   // Full logical K for shared TP quantization, rank-local K for local BF16 input.
+    unsigned long long* executed;  // optional stage counters, high then low
     const uint8_t* x;              // [rows_x, K / 2] E2M1 codes (scaled_fp4_quant), k even low
     const uint8_t* sfa;            // [rows_x, K / 16] UE4M3 group scales, linear
     const int32_t* words0;         // [E, words_stride] gate (mode 0/1) or down (mode 2)
@@ -2525,7 +2608,24 @@ struct Params {
     float* partial;                // DENSE && SPLIT: fp32 [S, M, N]
 };
 
-template <int MODE, bool DENSE, bool SPLIT, int RL, bool TWO>
+__device__ __forceinline__ int input_row(int pos, int flat, const Params& p) {
+    return p.a_row_mode == 1 ? pos : (p.a_row_mode == 0 ? flat / p.top_k : flat);
+}
+
+__device__ __forceinline__ double scaled_term(float dot, float weight, double inverse,
+                                              unsigned long long* executed, int term, bool witness) {
+    if (witness && executed) atomicAdd(executed + term, 1ULL);
+    return __dmul_rn(__dmul_rn(double(dot), double(weight)), inverse);
+}
+
+__device__ __forceinline__ uint16_t paired_bits(float hi, float lo, float weight, double inv0, double inv1,
+                                                double route, unsigned long long* executed, bool witness) {
+    const double d0 = scaled_term(hi, weight, inv0, executed, 0, witness);
+    const double d1 = scaled_term(lo, weight, inv1, executed, 1, witness);
+    return __bfloat16_as_ushort(__double2bfloat16(__dmul_rn(__dadd_rn(d0, d1), route)));
+}
+
+template <int MODE, bool DENSE, bool SPLIT, int RL, bool TWO, bool T2>
 __global__ void __launch_bounds__(THREADS, 1) routed_fused_fp4_kernel(const Params p) {
     static_assert(!DENSE || MODE == 2, "the dense case is the single-projection (down) mode");
     static_assert(!SPLIT || DENSE, "a K split is a dense scheduling device");
@@ -2551,7 +2651,8 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_fp4_kernel(const Para
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int nk = p.K / BK;
-    const int dense_nsb = (int)ceil_blocks(p.rows_x, BM);
+    constexpr int logical_rows = T2 ? BM_T2 : BM;
+    const int dense_nsb = (int)ceil_blocks(p.rows_x, logical_rows);
     const int total_items = DENSE ? dense_nsb * p.k_split * p.n_blocks : routed_items(p.item_off[p.E], p.n_blocks);
     unsigned gc = 0;          // global chunk counter: the B stage is gc & 1, the A slot gc & 3
     unsigned item_idx = 0;    // the descriptor slot is item_idx & 1
@@ -2593,8 +2694,8 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_fp4_kernel(const Para
                 sb = rem / p.k_split;
                 ks = rem - sb * p.k_split;
                 e = 0;
-                pos0 = sb * BM;
-                mb = min(BM, p.rows_x - pos0);
+                pos0 = sb * logical_rows;
+                mb = min(logical_rows, p.rows_x - pos0);
                 kc0 = (int)(((long)ks * nk) / p.k_split);
                 nkc = (int)(((long)(ks + 1) * nk) / p.k_split) - kc0;
             } else {
@@ -2609,8 +2710,8 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_fp4_kernel(const Para
                 const int local = item - p.item_off[e] * p.n_blocks;
                 nb = local / nsb;
                 sb = local - nb * nsb;
-                pos0 = p.offsets[e] + sb * BM;
-                mb = min(BM, p.offsets[e + 1] - pos0);
+                pos0 = p.offsets[e] + sb * logical_rows;
+                mb = min(logical_rows, p.offsets[e + 1] - pos0);
                 kc0 = 0;
                 nkc = nk;
                 ks = 0;
@@ -2691,15 +2792,17 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_fp4_kernel(const Para
             // never stored, and rows of the instruction are independent.
             long arow = -1;
             {
-                const int r = (tid < 128) ? (tid >> 1) : (tid - 128);
+                const int physical = (tid < 128) ? (tid >> 1) : (tid - 128);
+                const int r = T2 ? 8 * (physical >> 4) + (physical & 7) : physical;
                 if (tid < 192 && r < mb) {
                     const int pos = pos0 + r;
                     if constexpr (DENSE) {
                         arow = pos;
                     } else {
                         const int flat = p.flat_sorted[pos];
-                        arow = (p.a_row_mode == 1) ? pos : (p.a_row_mode == 0 ? flat / p.top_k : flat);
+                        arow = input_row(pos, flat, p);
                     }
+                    if constexpr (T2) arow += ((physical >> 3) & 1) * (long)p.rows_x;
                 }
             }
             // The copy role's half, selected once so the per-half values stay
@@ -2964,7 +3067,7 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_fp4_kernel(const Para
             // This warp's 16-row blocks that hold a route; a block wholly past
             // ``mb`` is never stored, so its loads and MMAs are skipped (the
             // branch is warp-uniform, and a live row sees the same MMAs).
-            const int live = min(MI, max(0, (mb - WROWS * mw + 15) >> 4));
+            const int live = min(MI, max(0, ((T2 ? 2 * mb : mb) - WROWS * mw + 15) >> 4));
             float acc[MI][8][4];
             #pragma unroll
             for (int mi = 0; mi < MI; ++mi)
@@ -3021,12 +3124,61 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_fp4_kernel(const Para
             #pragma unroll
             for (int mi = 0; mi < MI; ++mi) {
                 #pragma unroll
-                for (int hr = 0; hr < 2; ++hr) {
-                    const int r = WROWS * mw + 16 * mi + 8 * hr + (lane >> 2);
+                for (int hr = 0; hr < (T2 ? 1 : 2); ++hr) {
+                    const int r = (WROWS * mw + 16 * mi) / (T2 ? 2 : 1) + 8 * hr + (lane >> 2);
                     if (r >= mb) continue;
                     const int pos = pos0 + r;
                     const int flat = DENSE ? pos : p.flat_sorted[pos];
-                    if constexpr (SPLIT) {
+                    if constexpr (T2 && SPLIT) {
+                        float2* part = reinterpret_cast<float2*>(p.partial) + ((long)ks * p.rows_x + pos) * p.N;
+                        #pragma unroll
+                        for (int t = 0; t < 8; ++t) {
+                            long col = (long)nb * BN + 64 * nw + 8 * t + 2 * q4;
+                            if (col >= p.N) continue;
+                            #pragma unroll
+                            for (int c = 0; c < 2; ++c)
+                                part[col + c] = make_float2(acc[mi][t][c], acc[mi][t][2 + c]);
+                        }
+                    } else if constexpr (T2) {
+                        const int ar = DENSE ? pos : input_row(pos, flat, p);
+                        double inv0 = __drcp_rn(double(p.globals[ar]));
+                        double inv1 = __drcp_rn(double(p.globals[(long)p.rows_x + ar]));
+                        double rw = 1.;
+                        if constexpr (MODE == 2)
+                            rw = !DENSE && p.mul_weight ? p.rw_sorted[pos] : 1.;
+                        // Select one register fragment at a time. Unrolling its FP64 epilogue spills on SM121.
+                        #pragma unroll 1
+                        for (int t = 0; t < (MODE == 0 ? 4 : 8); ++t) {
+                            float4 dots{}, up{};
+                            #pragma unroll
+                            for (int tile = 0; tile < (MODE == 0 ? 4 : 8); ++tile) {
+                                if (t == tile) {
+                                    dots = make_float4(acc[mi][tile][0], acc[mi][tile][1],
+                                                       acc[mi][tile][2], acc[mi][tile][3]);
+                                    if constexpr (MODE == 0)
+                                        up = make_float4(acc[mi][tile + 4][0], acc[mi][tile + 4][1],
+                                                         acc[mi][tile + 4][2], acc[mi][tile + 4][3]);
+                                }
+                            }
+                            long col = MODE == 2 ? (long)nb * BN + 64 * nw + 8 * t + 2 * q4
+                                : (long)(t >> 2) * p.inter + (long)nb * HALF_ROWS + 32 * nw + 8 * (t & 3) + 2 * q4;
+                            if (DENSE && col >= p.N) continue;
+                            uint32_t pair = 0;
+                            #pragma unroll
+                            for (int c = 0; c < 2; ++c) {
+                                uint16_t y = paired_bits(c ? dots.y : dots.x, c ? dots.w : dots.z,
+                                    t < 4 ? rat0 : rat1, inv0, inv1, rw, p.executed, col == 0 && c == 0);
+                                if constexpr (MODE == 0) {
+                                    uint16_t u = paired_bits(c ? up.y : up.x, c ? up.w : up.z,
+                                                             rat1, inv0, inv1, 1., nullptr, false);
+                                    y = swiglu_bits(bf16_bits_to_f32(y), bf16_bits_to_f32(u), p.limit);
+                                }
+                                pair |= uint32_t(y) << (16 * c);
+                            }
+                            long row = MODE == 0 ? pos : flat;
+                            *reinterpret_cast<uint32_t*>(out + row * p.out_stride + col) = pair;
+                        }
+                    } else if constexpr (SPLIT) {
                         float* part = p.partial + ((long)ks * p.rows_x + pos) * p.N + nb * BN;
                         #pragma unroll
                         for (int t = 0; t < 8; ++t) {
@@ -3104,22 +3256,47 @@ __global__ void dense_reduce_fp4_kernel(const float* __restrict__ partial, const
     *reinterpret_cast<uint2*>(out + m * out_stride + n) = o;
 }
 
+__global__ void dense_reduce_t2(Params p) {
+    const long quad = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (quad >= (long)p.rows_x * (p.N / 4)) return;
+    const long m = quad / (p.N / 4), n = quad * 4 - m * p.N;
+    const double inv0 = __drcp_rn(double(p.globals[m]));
+    const double inv1 = __drcp_rn(double(p.globals[p.rows_x + m]));
+    auto partial = reinterpret_cast<const float2*>(p.partial);
+    auto out = static_cast<uint16_t*>(p.out);
+    #pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        float2 acc = make_float2(0, 0);
+        for (int s = 0; s < p.k_split; ++s) {
+            float2 v = partial[((long)s * p.rows_x + m) * p.N + n + c];
+            acc.x += v.x;
+            acc.y += v.y;
+        }
+        out[m * p.out_stride + n + c] = paired_bits(acc.x, acc.y, p.ratio0[0], inv0, inv1, 1.,
+                                                     p.executed, n + c == 0);
+    }
+}
+
 template <int MODE, bool DENSE, bool SPLIT, int RL, bool TWO>
-void launch_pair(const Params& p, int grid, cudaStream_t stream) {
+void launch_pair(const Params& p, int grid, cudaStream_t stream, bool two_terms = false) {
     const int smem = smem_bytes(MODE, p.slot_words);
-    opt_in_smem<routed_fused_fp4_kernel<MODE, DENSE, SPLIT, RL, TWO>>(smem);
-    routed_fused_fp4_kernel<MODE, DENSE, SPLIT, RL, TWO><<<grid, THREADS, smem, stream>>>(p);
+    auto submit = [&](auto terms) {
+        constexpr bool t2 = decltype(terms)::value;
+        opt_in_smem<routed_fused_fp4_kernel<MODE, DENSE, SPLIT, RL, TWO, t2>>(smem);
+        routed_fused_fp4_kernel<MODE, DENSE, SPLIT, RL, TWO, t2><<<grid, THREADS, smem, stream>>>(p);
+    };
+    if (two_terms) submit(std::true_type{}); else submit(std::false_type{});
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-template <int MODE, bool DENSE = false, bool SPLIT = false>
+template <int MODE, bool DENSE = false, bool SPLIT = false, bool T2 = false>
 void launch(const Params& p, int grid, cudaStream_t stream) {
     const PairKey k = pair_of(p.tile_words, p.K);
     switch (k.two ? RATE_MAX + k.r_lo : k.r_lo) {
 #define TESSERA_ROUTED_FUSED_FP4_PAIR(R, T)                                                    \
         case (T ? RATE_MAX : 0) + R:                                                           \
             if constexpr (launch_decodes(MODE, R, T)) {                                        \
-                launch_pair<MODE, DENSE, SPLIT, R, T>(p, grid, stream);                        \
+                launch_pair<MODE, DENSE, SPLIT, R, T>(p, grid, stream, T2);                        \
                 return;                                                                        \
             }                                                                                  \
             break;
@@ -3193,6 +3370,30 @@ void check_fp4_slot(int mode, int64_t slot_words, const torch::Tensor& on) {
                 "-word slots needs ", need, " bytes of dynamic shared memory per block; device ",
                 (int)on.device().index(), " allows ", have);
 }
+
+struct TermInputs {
+    torch::Tensor globals;
+    std::optional<torch::Tensor> counts;
+
+    torch::Tensor first(const torch::Tensor& operand, const char* name) const {
+        if (!globals.defined()) return operand;
+        TORCH_CHECK(operand.dim() == 3 && operand.size(0) == 2 && operand.is_contiguous(),
+                    name, " must be contiguous [2, M, width]");
+        return operand.select(0, 0);
+    }
+
+    torch::Tensor counters(int rows, int stages) const {
+        if (globals.defined()) {
+            TORCH_CHECK(globals.dim() == 2 && globals.size(0) == 2 && globals.size(1) == rows
+                        && globals.is_contiguous() && globals.scalar_type() == torch::kFloat32,
+                        "globals must be contiguous fp32 [2, M]");
+        }
+        if (!counts) return {};
+        TORCH_CHECK(counts->dim() == 1 && counts->numel() == stages * 2 && counts->is_contiguous()
+                    && counts->scalar_type() == torch::kInt64, "counters must be contiguous int64 [", stages * 2, "]");
+        return *counts;
+    }
+};
 
 }  // namespace fp4
 #endif  // TESSERA_ROUTED_FUSED_FP4
@@ -3563,6 +3764,7 @@ void dense_forward_roles(
 // UE4M3 table, the ratio ``unit global / activation global`` and the run and
 // chunk tables; ``N`` the projection's rows (the intermediate size for
 // gate/up, the hidden size for down).
+template <typename... Extra>
 void routed_fused_forward_fp4(
     int64_t mode, torch::Tensor x, torch::Tensor sfa,
     torch::Tensor words0, torch::Tensor words1,
@@ -3578,10 +3780,13 @@ void routed_fused_forward_fp4(
     torch::Tensor offsets, torch::Tensor flat_sorted, torch::Tensor rw_sorted,
     torch::Tensor item_off, torch::Tensor counter,
     int64_t top_k, int64_t a_row_mode, bool mul_weight, double limit,
-    torch::Tensor out, int64_t grid) {
+    torch::Tensor out, int64_t grid, Extra... extra) {
+    constexpr bool T2 = sizeof...(Extra) != 0;
+    fp4::TermInputs terms{extra...};
+    auto hi = terms.first(x, "packed");
     TORCH_CHECK(mode >= 0 && mode <= 2, "mode must be 0, 1 or 2");
-    fp4::check_activation(x, sfa);
-    const int64_t K = 2 * x.size(1);
+    fp4::check_activation(hi, terms.first(sfa, "sfa"));
+    const int64_t K = 2 * hi.size(1);
     const bool two = mode != 2;
     const int64_t E = words0.size(0);
     check_wire(K, tile_words, slot_words, RATE_MAX);
@@ -3594,10 +3799,11 @@ void routed_fused_forward_fp4(
                     "gate and up must carry one word and plane layout");
     }
     const int64_t blocks = two ? N / fp4::HALF_ROWS : N / fp4::BN;
-    check_routing(mode, x, offsets, flat_sorted, rw_sorted, item_off, counter, out, E, N, top_k,
+    check_routing(mode, hi, offsets, flat_sorted, rw_sorted, item_off, counter, out, E, N, top_k,
                   a_row_mode, blocks, grid);
-    check_buffers(x.device(), {{"out", out}, {"counter", counter}},
-        {{"x", x}, {"sfa", sfa}, {"words0", words0}, {"words1", words1},
+    auto executed = terms.counters(hi.size(0), 2);
+    check_buffers(x.device(), {{"out", out}, {"counter", counter}, {"counters", executed}},
+        {{"x", x}, {"globals", terms.globals}, {"sfa", sfa}, {"words0", words0}, {"words1", words1},
          {"codes0", codes0}, {"codes1", codes1}, {"init0", init0}, {"init1", init1},
          {"has_init0", has_init0}, {"has_init1", has_init1}, {"plane0", plane0}, {"plane1", plane1},
          {"lut0", lut0}, {"lut1", lut1}, {"ratio0", ratio0}, {"ratio1", ratio1},
@@ -3606,6 +3812,8 @@ void routed_fused_forward_fp4(
     fp4::check_fp4_slot((int)mode, slot_words, x);
 
     fp4::Params p{};
+    if constexpr (T2) p.globals = f32_ptr(terms.globals);
+    if (executed.defined()) p.executed = reinterpret_cast<unsigned long long*>(executed.data_ptr<int64_t>());
     p.x = x.data_ptr<uint8_t>();
     p.sfa = sfa.data_ptr<uint8_t>();
     p.words0 = i32_ptr(words0);
@@ -3646,39 +3854,45 @@ void routed_fused_forward_fp4(
     p.out = out.data_ptr();
     p.out_stride = out.size(-1);
     p.inter = (int)N;
-    p.rows_x = (int)x.size(0);
+    p.rows_x = (int)hi.size(0);
+    if (p.executed && mode == 2) p.executed += 2;
     p.k_split = 1;
     p.partial = nullptr;
 
     const c10::cuda::CUDAGuard guard(x.device());
     auto stream = at::cuda::getCurrentCUDAStream();
     const int g = (int)grid;
-    if (mode == 0) fp4::launch<0>(p, g, stream);
-    else if (mode == 1) fp4::launch<1>(p, g, stream);
-    else fp4::launch<2>(p, g, stream);
+    if (mode == 0) fp4::launch<0, false, false, T2>(p, g, stream);
+    else if (mode == 1) fp4::launch<1, false, false, T2>(p, g, stream);
+    else fp4::launch<2, false, false, T2>(p, g, stream);
 }
 
 // The E2M1 family's dense launch: one role of a dense Linear (E = 1, route m
 // = row m, no weight), as ``dense_forward`` in the other families, with the
 // activation's codes and scales and the unit's ratio in place of the scale
 // vectors.
+template <typename... Extra>
 void dense_forward_fp4(
     torch::Tensor x, torch::Tensor sfa,
     torch::Tensor words, torch::Tensor codes, torch::Tensor init, torch::Tensor has_init,
     torch::Tensor plane, torch::Tensor lut, torch::Tensor ratio, torch::Tensor runs, torch::Tensor dsc,
     int64_t N, int64_t tile_words, int64_t slot_words, torch::Tensor counter, int64_t k_split,
-    torch::Tensor partial, torch::Tensor out, int64_t grid) {
-    fp4::check_activation(x, sfa);
-    const int64_t M = x.size(0);
-    const int64_t K = 2 * x.size(1);
+    torch::Tensor partial, torch::Tensor out, int64_t grid, Extra... extra) {
+    constexpr bool T2 = sizeof...(Extra) != 0;
+    fp4::TermInputs terms{extra...};
+    auto hi = terms.first(x, "packed");
+    fp4::check_activation(hi, terms.first(sfa, "sfa"));
+    const int64_t M = hi.size(0);
+    const int64_t K = 2 * hi.size(1);
     // Rows need not fill the last 256-row block: the launch decodes the whole
     // block from the wire's padded tile and writes rows below N only.  A
     // multiple of 32 keeps the plane's 16-byte parts whole.
     check_wire(K, tile_words, slot_words, RATE_MAX);
     TORCH_CHECK(N > 0 && N <= CLAIM_MAX && N % 32 == 0, "the role's rows must be a positive multiple of 32");
     fp4::check_projection(words, codes, init, has_init, plane, lut, ratio, runs, dsc, 1, K, N, tile_words, "the role");
-    check_buffers(x.device(), {{"out", out}, {"counter", counter}, {"partial", partial}},
-                  {{"x", x}, {"sfa", sfa}, {"words", words}, {"codes", codes}, {"init", init}, {"has_init", has_init},
+    auto executed = terms.counters(M, 1);
+    check_buffers(x.device(), {{"out", out}, {"counter", counter}, {"partial", partial}, {"counters", executed}},
+                  {{"x", x}, {"globals", terms.globals}, {"sfa", sfa}, {"words", words}, {"codes", codes}, {"init", init}, {"has_init", has_init},
                    {"plane", plane}, {"lut", lut}, {"ratio", ratio}, {"runs", runs}, {"desc", dsc}});
     const int nk = (int)(K / fp4::BK);
     // The producers write item i + 2's descriptor into item i's slot once
@@ -3689,10 +3903,13 @@ void dense_forward_fp4(
     TORCH_CHECK(k_split >= 1 && k_split <= nk / 2, "k_split must be in [1, K / ", 2 * fp4::BK,
                 "]: every split item keeps two K chunks, so no descriptor slot is rewritten before it is read");
     const int blocks = (int)ceil_blocks(N, fp4::BN);
-    const unsigned reduce_grid = check_dense_output(out, partial, counter, M, N, k_split, BM, blocks, grid, false);
+    const unsigned reduce_grid = check_dense_output(out, partial, counter, M, N, k_split, T2 ? fp4::BM_T2 : BM,
+                                                   blocks, grid, false, T2 ? 2 : 1);
     fp4::check_fp4_slot(2, slot_words, x);
 
     fp4::Params p{};
+    if constexpr (T2) p.globals = f32_ptr(terms.globals);
+    if (executed.defined()) p.executed = reinterpret_cast<unsigned long long*>(executed.data_ptr<int64_t>());
     p.x = x.data_ptr<uint8_t>();
     p.sfa = sfa.data_ptr<uint8_t>();
     p.words0 = i32_ptr(words);
@@ -3728,14 +3945,15 @@ void dense_forward_fp4(
     auto stream = at::cuda::getCurrentCUDAStream();
     const int g = (int)grid;
     if (k_split > 1) {
-        fp4::launch<2, true, true>(p, g, stream);
+        fp4::launch<2, true, true, T2>(p, g, stream);
         if (reduce_grid) {
-            fp4::dense_reduce_fp4_kernel<<<reduce_grid, REDUCE_THREADS, 0, stream>>>(
+            if constexpr (T2) fp4::dense_reduce_t2<<<reduce_grid, REDUCE_THREADS, 0, stream>>>(p);
+            else fp4::dense_reduce_fp4_kernel<<<reduce_grid, REDUCE_THREADS, 0, stream>>>(
                 p.partial, p.ratio0, reinterpret_cast<uint16_t*>(p.out), p.out_stride, (int)k_split, M, N);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
         }
     } else {
-        fp4::launch<2, true, false>(p, g, stream);
+        fp4::launch<2, true, false, T2>(p, g, stream);
     }
 }
 #endif  // TESSERA_ROUTED_FUSED_FP4
@@ -3851,8 +4069,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.attr("VALUE_A_PREFETCH") = VALUE_A_PREFETCH;
 #else
     // The E2M1 family's library: its own entries and geometry.
-    m.def("routed_fused_forward_fp4", &routed_fused_forward_fp4);
-    m.def("dense_forward_fp4", &dense_forward_fp4);
+    m.attr("BM_T2") = fp4::BM_T2;
+    m.def("quantize_t2", &fp4::quantize_t2);
+    m.def("routed_fused_forward_fp4", &routed_fused_forward_fp4<>);
+    m.def("routed_fused_forward_fp4_t2", &routed_fused_forward_fp4<torch::Tensor, std::optional<torch::Tensor>>);
+    m.def("dense_forward_fp4", &dense_forward_fp4<>);
+    m.def("dense_forward_fp4_t2", &dense_forward_fp4<torch::Tensor, std::optional<torch::Tensor>>);
     m.attr("BM") = BM;
     m.attr("BN") = fp4::BN;
     m.attr("HALF_ROWS") = fp4::HALF_ROWS;
