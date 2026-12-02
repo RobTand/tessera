@@ -3739,7 +3739,16 @@ void dense_forward_fp4(
 #endif  // TESSERA_ROUTED_FUSED_FP4
 
 
-void check_token_sum(const torch::Tensor& routed, const torch::Tensor& out, int64_t top_k) {
+torch::Tensor token_sum_input(Operand input, const torch::Tensor& out) {
+    const auto& [name, tensor] = input;
+    check_disjoint({"out", out}, input);
+    auto values = tensor.resolve_neg();
+    TORCH_CHECK(values.is_contiguous(), name, " must be contiguous");
+    check_alignment(values, 16, name);
+    return values;
+}
+
+torch::Tensor check_token_sum(const torch::Tensor& routed, const torch::Tensor& out, int64_t top_k) {
     TORCH_CHECK(routed.is_cuda() && routed.dim() == 2 && routed.scalar_type() == torch::kBFloat16
                 && routed.is_contiguous(), "routed must be contiguous bf16 [P, H]");
     TORCH_CHECK(out.is_cuda() && out.device() == routed.device()
@@ -3749,13 +3758,13 @@ void check_token_sum(const torch::Tensor& routed, const torch::Tensor& out, int6
                                : routed.size(0) % top_k == 0 && routed.size(0) / top_k == out.size(0)),
                 "out must be contiguous bf16 [T, H] on routed's CUDA device with T * top_k == P");
     TORCH_CHECK(routed.size(1) % 8 == 0, "H must be a multiple of 8");
-    check_alignment(routed, 16, "routed");
+    TORCH_CHECK(!out.is_neg(), "out must not be a negative view");
     check_alignment(out, 16, "out");
-    check_disjoint({"out", out}, {"routed", routed});
+    return token_sum_input({"routed", routed}, out);
 }
 
 void token_sum(torch::Tensor routed, torch::Tensor out, int64_t top_k) {
-    check_token_sum(routed, out, top_k);
+    routed = check_token_sum(routed, out, top_k);
     const long tokens = out.size(0);
     const long width = out.size(1);
     const long vecs = tokens * (width / 8);
@@ -3771,13 +3780,11 @@ void token_sum(torch::Tensor routed, torch::Tensor out, int64_t top_k) {
 // token_sum with the MoE runner's shared-expert output added as the sum is
 // stored (token_sum_shared_kernel).  ``shared`` is bf16 [T, H] like ``out``.
 void token_sum_shared(torch::Tensor routed, torch::Tensor shared, torch::Tensor out, int64_t top_k) {
-    check_token_sum(routed, out, top_k);
+    routed = check_token_sum(routed, out, top_k);
     TORCH_CHECK(shared.is_cuda() && shared.device() == routed.device() && shared.dim() == 2
                 && shared.scalar_type() == torch::kBFloat16 && shared.is_contiguous()
-                && shared.size(0) == out.size(0) && shared.size(1) == out.size(1)
-                && reinterpret_cast<uintptr_t>(shared.data_ptr()) % 16 == 0,
-                "shared must be 16-byte aligned contiguous bf16 [T, H] on routed's device");
-    check_disjoint({"out", out}, {"shared", shared});
+                && shared.sizes() == out.sizes(), "shared must be contiguous bf16 [T, H] on routed's device");
+    shared = token_sum_input({"shared", shared}, out);
     const long tokens = out.size(0);
     const long width = out.size(1);
     const long vecs = tokens * (width / 8);
