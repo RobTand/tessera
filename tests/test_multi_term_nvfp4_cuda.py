@@ -385,24 +385,31 @@ def test_routed_moe_sass_zero_spills():
     dump = shutil.which("cuobjdump") or str(Path(CUDA_HOME) / "bin/cuobjdump")
     sass = subprocess.check_output([dump, "-sass", _extension().__file__], text=True)
     funcs = sass.split("Function : ")[1:]
-    routed = [s for s in funcs if "routed_proj" in s.splitlines()[0]]
-    grouped = [s for s in routed if "routed_proj_grouped" in s.splitlines()[0]]
-    assert routed, "no routed_proj kernels found in SASS"
-    assert grouped, "no routed_proj_grouped kernels found in SASS"
-    for kernel in routed:
+    assert funcs, "no SM121a kernels found in SASS"
+    for kernel in funcs:
         header = kernel.splitlines()[0]
         assert not re.search(r"\b(?:LDL|STL)\b", kernel), f"{header} spills to local memory"
+    routed = [s for s in funcs if "routed_proj" in s.splitlines()[0]]
+    grouped = [s for s in routed if "routed_proj_grouped<" in s.splitlines()[0]
+               or "19routed_proj_groupedI" in s.splitlines()[0]]
+    grouped_bk256 = [s for s in routed if "routed_proj_grouped_bk256" in s.splitlines()[0]]
+    assert routed, "no routed_proj kernels found in SASS"
+    assert grouped, "no routed_proj_grouped kernels found in SASS"
+    assert len(grouped_bk256) == 4, f"expected 4 routed_proj_grouped_bk256 kernels, found {len(grouped_bk256)}"
+    for kernel in routed:
+        header = kernel.splitlines()[0]
         assert "OMMA.SF.16864" in kernel, f"{header} missing OMMA.SF.16864"
         assert not re.search(r"\bLDG\.E\.U8\b", kernel), f"{header} compiled byte loads for packed words"
+    quant_vec8 = [s for s in funcs if "quantize_vec8" in s.splitlines()[0]]
+    assert len(quant_vec8) == 4, f"expected 4 quantize_vec8 kernels, found {len(quant_vec8)}"
+    reduce_vec8 = [s for s in funcs if "reduce_topk_inv_vec8" in s.splitlines()[0]]
+    assert len(reduce_vec8) == 2, f"expected 2 reduce_topk_inv_vec8 kernels, found {len(reduce_vec8)}"
     quant_high_occ = [
         s for s in funcs
         if "quantize_pairs" in s.splitlines()[0]
         and re.search(r"ILi(?:1792ELi224|2048ELi256)", s.splitlines()[0])
     ]
     assert quant_high_occ, "no high-occupancy quantize_pairs (224/256 lanes) kernels found in SASS"
-    for kernel in quant_high_occ:
-        header = kernel.splitlines()[0]
-        assert not re.search(r"\b(?:LDL|STL)\b", kernel), f"{header} spills to local memory"
 
 
 @pytest.mark.parametrize("m,k,n,experts,top_k,terms,skew_expert0,alt_dtypes", [
@@ -454,32 +461,78 @@ def test_routed_moe_grouped_prefill_dispatch():
             torch.cuda.synchronize()
         return [ev.key for ev in prof.key_averages() if ev.device_time_total > 0]
 
+    lfm_cache = {}
     def make_case(m, k, n, experts, top_k, seed):
         rng = torch.Generator().manual_seed(seed)
         x = torch.randn(m, k, generator=rng).bfloat16().cuda()
         ids = torch.randint(0, experts, (m, top_k), generator=rng, dtype=torch.int32).cuda()
         weights = torch.softmax(torch.randn(m, top_k, generator=rng), dim=-1).cuda()
-        w13, w2 = _make_routed_weights(experts, k, n, rng)
+        key = (experts, k, n)
+        if key not in lfm_cache:
+            lfm_cache[key] = _make_routed_weights(experts, k, n, torch.Generator().manual_seed(51999 + experts + k + n))
+        w13, w2 = lfm_cache[key]
         return x, ids, weights, w13, w2
 
-    # Positive controls: predicate holds -> must launch routed_proj_grouped.
+    # Positive controls (BK=256 fused SwiGLU): 2*M*top_k >= experts*capacity(T) -> routed_proj_grouped_bk256 + reduce_topk_inv_vec8.
     for idx, (m, k, n, experts, top_k, terms) in enumerate([
+        (32, 2048, 1792, 32, 4, 2),
+        (64, 2048, 1792, 32, 4, 1),
         (64, 2048, 1792, 32, 4, 2),
         (128, 2048, 1792, 32, 4, 1),
         (128, 2048, 1792, 32, 4, 2),
     ]):
         x, ids, weights, w13, w2 = make_case(m, k, n, experts, top_k, 52000 + idx)
         names = kernel_names(lambda: nvfp4_multi_term_routed_moe(x, ids, weights, w13, w2, terms))
-        assert any("routed_proj_grouped" in name for name in names), (
-            f"expected routed_proj_grouped for M={m} T={terms}, launched={names}"
+        assert any("routed_proj_grouped_bk256" in name for name in names), (
+            f"expected routed_proj_grouped_bk256 for M={m} T={terms}, launched={names}"
         )
+        if m > 32:
+            assert any("quantize_vec8" in name for name in names), (
+                f"expected quantize_vec8 for M={m} T={terms}, launched={names}"
+            )
+        assert any("reduce_topk_inv_vec8" in name for name in names), (
+            f"expected reduce_topk_inv_vec8 for M={m} T={terms}, launched={names}"
+        )
+
+    # Positive controls (BK=128 fallback): K or N is multiple of 128 but not 256 -> must launch routed_proj_grouped< (not bk256).
+    for idx, (m, k, n, experts, top_k, terms) in enumerate([
+        (64, 128, 128, 2, 4, 2),
+        (64, 384, 256, 2, 4, 2),
+        (64, 256, 384, 2, 4, 2),
+    ]):
+        x, ids, weights, w13, w2 = make_case(m, k, n, experts, top_k, 52500 + idx)
+        names = kernel_names(lambda: nvfp4_multi_term_routed_moe(x, ids, weights, w13, w2, terms))
+        assert any("routed_proj_grouped<" in name for name in names), (
+            f"expected BK=128 routed_proj_grouped fallback for K={k} N={n}, launched={names}"
+        )
+        assert not any("routed_proj_grouped_bk256" in name for name in names), (
+            f"unexpected bk256 launch for K={k} N={n}, launched={names}"
+        )
+        actual = nvfp4_multi_term_routed_moe(x, ids, weights, w13, w2, terms)
+        expected = nvfp4_multi_term_routed_moe_reference(x, ids, weights, w13, w2, terms)
+        assert torch.equal(actual, expected)
+
+    # 4-byte-aligned (non-16-byte) w13_sf with 16-byte-aligned w13_q must fall back from bk256 to BK=128 grouped and stay bit-exact.
+    x, ids, weights, w13, w2 = make_case(64, 256, 256, 2, 4, 52800)
+    sf_buf = torch.empty(w13[1].numel() + 4, dtype=torch.uint8, device="cuda")
+    w13_sf_unaligned = sf_buf[4:].view(w13[1].shape).copy_(w13[1])
+    assert w13_sf_unaligned.data_ptr() % 4 == 0 and w13_sf_unaligned.data_ptr() % 16 != 0
+    w13_sf_off = (w13[0], w13_sf_unaligned, w13[2])
+    names = kernel_names(lambda: nvfp4_multi_term_routed_moe(x, ids, weights, w13_sf_off, w2, 2))
+    assert any("routed_proj_grouped<" in name for name in names), f"expected BK=128 fallback on 4B-aligned w13_sf: {names}"
+    assert not any("routed_proj_grouped_bk256" in name for name in names), f"launched bk256 on 4B-aligned w13_sf: {names}"
+    assert torch.equal(
+        nvfp4_multi_term_routed_moe(x, ids, weights, w13_sf_off, w2, 2),
+        nvfp4_multi_term_routed_moe_reference(x, ids, weights, w13_sf_off, w2, 2),
+    )
 
     # Negative controls: predicate false -> must stay on routed_proj and never launch routed_proj_grouped.
     for idx, (m, k, n, experts, top_k, terms) in enumerate([
         (1, 2048, 1792, 32, 4, 2),
         (4, 2048, 1792, 32, 4, 2),
-        (32, 2048, 1792, 32, 4, 2),
-        (64, 2048, 1792, 32, 4, 1),
+        (16, 2048, 1792, 32, 4, 2),
+        (32, 2048, 1792, 32, 4, 1),
+        (32, 128, 128, 32, 4, 2),
         (64, 256, 256, 2, 4, 3),
         (64, 256, 192, 2, 4, 2),
         (64, 192, 256, 2, 4, 2),
@@ -505,6 +558,18 @@ def test_routed_moe_grouped_prefill_dispatch():
     actual = nvfp4_multi_term_routed_moe(x, ids, weights, w13_unaligned, w2, 2)
     expected = nvfp4_multi_term_routed_moe_reference(x, ids, weights, w13_unaligned, w2, 2)
     assert torch.equal(actual, expected)
+
+    # Unaligned 4-byte-offset x at rows > 32 must fall back from quantize_vec8 to quantize_pairs and stay bit-exact.
+    x_big = torch.randn(64, 2048, generator=torch.Generator().manual_seed(54100)).bfloat16().cuda()
+    x_buf = torch.empty(x_big.numel() + 2, dtype=torch.bfloat16, device="cuda")
+    x_unaligned = x_buf[2:].view(x_big.shape).copy_(x_big)
+    assert x_unaligned.data_ptr() % 4 == 0 and x_unaligned.data_ptr() % 16 != 0
+    q_names = kernel_names(lambda: quantize_nvfp4_multi_term_cuda(x_unaligned, 2))
+    assert not any("quantize_vec8" in name for name in q_names), f"launched quantize_vec8 on 4B-aligned x: {q_names}"
+    assert any("quantize_pairs" in name for name in q_names)
+    gpu_q = quantize_nvfp4_multi_term_cuda(x_unaligned, 2)
+    cpu_q = quantize_nvfp4_multi_term(x_big.cpu(), 2)
+    assert all(torch.equal(a.cpu(), b) for a, b in zip(gpu_q, cpu_q))
 
 
 def test_routed_moe_grouped_prefill_padding_cudagraph_and_nonfinite():
@@ -596,15 +661,16 @@ torch.cuda.synchronize()
     assert "x must be finite" in run.stderr, run.stderr
 
 
+@pytest.mark.parametrize("width", [128, 256])
 @pytest.mark.parametrize("m", [4, 64])
 @pytest.mark.parametrize("terms", [1, 2])
-def test_routed_moe_epilogue_exact_boundaries(m, terms):
+def test_routed_moe_epilogue_exact_boundaries(width, m, terms):
     import struct
     from tessera.multi_term_nvfp4 import (
         nvfp4_multi_term_routed_moe, nvfp4_multi_term_routed_moe_reference,
     )
 
-    k, n, experts, top_k = 128, 128, 2, 2
+    k, n, experts, top_k = width, width, 2, 2
     x = torch.zeros((m, k), dtype=torch.bfloat16, device="cuda")
     # Row 0: tiny subnormal-quotient regime (exercises FP64 scale fallback).
     x[0, :] = 2.0 ** -90
@@ -613,7 +679,7 @@ def test_routed_moe_epilogue_exact_boundaries(m, terms):
     x[1, 16] = 1.0 + 1.0 / 256.0
     x[1, 17] = -(1.0 + 1.0 / 256.0)
     # Remaining rows: varied random magnitudes plus an exact zero row.
-    rng = torch.Generator().manual_seed(6000 + m * 10 + terms)
+    rng = torch.Generator().manual_seed(6000 + width + m * 10 + terms)
     x[2:, :] = torch.randn(m - 2, k, generator=rng).bfloat16().cuda()
     x[-1, :] = 0.0
 
@@ -639,7 +705,43 @@ def test_routed_moe_epilogue_exact_boundaries(m, terms):
     expected = nvfp4_multi_term_routed_moe_reference(x, ids, weights, (w13_q, w13_s, w13_g), (w2_q, w2_s, w2_g), terms)
     assert torch.equal(actual, expected)
 
-    # Direct synthetic BF16 midpoint tie-flip witness on both decode (M=4) and grouped prefill (M=64):
+    if m >= 64:
+        # Exercise silu_mul_bf16_exact saturation boundaries directly with single-code weights
+        # so gate[0] lands on each boundary value and up[0] = +/-1.0 without cancellation.
+        silu_vals = [-100.0, -90.0, -89.0, -88.5, -20.0, -1.0, -0.0, 0.0, 1.0, 17.0, 17.5, 18.0, 18.5, 100.0]
+        x_silu = torch.zeros((m, k), dtype=torch.bfloat16, device="cuda")
+        for idx_s, sv in enumerate(silu_vals):
+            x_silu[2 * idx_s, 0] = sv
+            x_silu[2 * idx_s, 16] = 1.0
+            x_silu[2 * idx_s + 1, 0] = sv
+            x_silu[2 * idx_s + 1, 16] = -1.0
+        s_ids = torch.zeros((m, top_k), dtype=torch.int32, device="cuda")
+        s_weights = torch.full((m, top_k), 0.5, dtype=torch.float32, device="cuda")
+        s_w13_q = torch.zeros((experts, 2 * n, k // 2), dtype=torch.uint8, device="cuda")
+        s_w13_q[0, 0, 0] = 0x02   # gate[0] = 1.0 * x[0] = sv
+        s_w13_q[0, n, 8] = 0x02   # up[0]   = 1.0 * x[16] = +/-1.0
+        s_w13_s = torch.full((experts, 2 * n, k // 16), 0x38, dtype=torch.uint8, device="cuda")
+        s_w13_g = torch.ones((experts, 2 * n), dtype=torch.float32, device="cuda")
+        s_w2_q = torch.zeros((experts, k, n // 2), dtype=torch.uint8, device="cuda")
+        s_w2_q[0, 0, 0] = 0x02    # out[0]  = 1.0 * silu(gate[0]) * up[0]
+        s_w2_s = torch.full((experts, k, n // 16), 0x38, dtype=torch.uint8, device="cuda")
+        s_w2_g = torch.ones((experts, k), dtype=torch.float32, device="cuda")
+        actual_silu = nvfp4_multi_term_routed_moe(
+            x_silu, s_ids, s_weights, (s_w13_q, s_w13_s, s_w13_g), (s_w2_q, s_w2_s, s_w2_g), terms,
+        )
+        expected_silu = nvfp4_multi_term_routed_moe_reference(
+            x_silu, s_ids, s_weights, (s_w13_q, s_w13_s, s_w13_g), (s_w2_q, s_w2_s, s_w2_g), terms,
+        )
+        assert torch.equal(actual_silu, expected_silu)
+        idx_18 = silu_vals.index(18.0)
+        idx_m89 = silu_vals.index(-89.0)
+        assert actual_silu[2 * idx_18, 0].item() == pytest.approx(18.0, rel=0.05)
+        assert actual_silu[2 * idx_18 + 1, 0].item() == pytest.approx(-18.0, rel=0.05)
+        assert actual_silu[2 * idx_m89, 0].item() == 0.0
+        assert actual_silu[2 * idx_m89 + 1, 0].item() == 0.0
+
+    # Direct synthetic BF16 midpoint tie-flip witness across decode (M=4 with T=1 or width=128)
+    # and grouped prefill (M=4 with T=2 & width=256, and M=64 on BK=128 & BK=256):
     # With x[:, 0] = 5.0 (a0 = 2688/5 = 537.5999755859375, d0 = 2688.0) and w = 0x3e4d9999 (~0.2007812411),
     # naive FP32 (d0*w)*(1/a0) lands on the exact BF16 tie 1.00390625 (0x8000) and rounds to 1.0 (0x3f80),
     # whereas exact FP64 gives 1.003906250886974 and rounds up to 1.0078125 (0x3f81).
@@ -665,6 +767,34 @@ def test_routed_moe_epilogue_exact_boundaries(m, terms):
         x_mid, m_ids, m_weights, (m_w13_q, m_w13_s, m_w13_g), (m_w2_q, m_w2_s, m_w2_g), terms,
     )
     assert torch.equal(actual_mid, expected_mid)
+
+
+@pytest.mark.parametrize("k", [1024, 1792, 2048, 4096])
+@pytest.mark.parametrize("terms", [1, 2, 3, 4])
+def test_quantize_vec8_prefill_parity_and_edges(k, terms):
+    rng = torch.Generator().manual_seed(61000 + k + terms)
+    x = torch.randn(64, k, generator=rng).bfloat16()
+    x[0, :] = 0.0
+    x[1, 0] = 2.0 ** -133
+    x[1, 1] = -0.0
+    x[2, :16] = torch.tensor([0.25, -0.75, 1.25, -1.75, 2.5, -3.5, 5.0, -6.0] * 2, dtype=torch.bfloat16)
+    x[2, 16] = 2688.0
+    x[3, 0] = 3.0e38
+    x_cuda = x.cuda()
+    assert x_cuda.data_ptr() % 16 == 0
+    if terms == 2:
+        quantize_nvfp4_multi_term_cuda(x_cuda, terms)
+        torch.cuda.synchronize()
+        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
+            quantize_nvfp4_multi_term_cuda(x_cuda, terms)
+            torch.cuda.synchronize()
+        launched = [ev.key for ev in prof.key_averages() if ev.device_time_total > 0]
+        assert any(f"quantize_vec8<{k}>" in name for name in launched), (
+            f"expected quantize_vec8<{k}> dispatch for K={k}, launched={launched}"
+        )
+    cpu = quantize_nvfp4_multi_term(x, terms)
+    gpu = quantize_nvfp4_multi_term_cuda(x_cuda, terms)
+    assert all(torch.equal(a.cpu(), b) for a, b in zip(gpu, cpu))
 
 
 @pytest.mark.parametrize("m", [1, 4])
@@ -800,21 +930,23 @@ def test_routed_moe_refuses_m_above_grid_limit():
         nvfp4_multi_term_routed_moe(x, ids, weights, w13, w2, 1)
 
 
-@pytest.mark.parametrize("case,expected_err", [
-    ("oob_m1_neg", "topk_ids out of range"),
-    ("oob_m1_hi", "topk_ids out of range"),
-    ("oob_m4_neg", "topk_ids out of range"),
-    ("oob_m4_hi", "topk_ids out of range"),
-    ("nonfinite_swiglu", "x must be finite"),
-    ("nonfinite_swiglu_grouped", "x must be finite"),
+@pytest.mark.parametrize("case,expected_err,expected_kernel", [
+    ("oob_m1_neg", "topk_ids out of range", None),
+    ("oob_m1_hi", "topk_ids out of range", None),
+    ("oob_m4_neg", "topk_ids out of range", None),
+    ("oob_m4_hi", "topk_ids out of range", None),
+    ("nonfinite_swiglu", "x must be finite", "quantize_pairs"),
+    ("nonfinite_swiglu_grouped", "x must be finite", "silu_mul_bf16_exact"),
+    ("nonfinite_swiglu_grouped_bk128", "x must be finite", "quantize_pairs"),
+    ("nonfinite_x_vec8", "x must be finite", "quantize_vec8"),
 ])
-def test_routed_moe_traps_oob_topk_and_nonfinite_swiglu(case, expected_err):
+def test_routed_moe_traps_oob_topk_and_nonfinite_swiglu(case, expected_err, expected_kernel):
     import subprocess
     import sys
 
     script = """
 import sys, torch
-from tessera.multi_term_nvfp4 import nvfp4_multi_term_routed_moe
+from tessera.multi_term_nvfp4 import nvfp4_multi_term_routed_moe, quantize_nvfp4_multi_term_cuda
 case = sys.argv[1]
 if case == "nonfinite_swiglu":
     x = torch.ones(1, 2048, dtype=torch.bfloat16, device="cuda")
@@ -828,7 +960,7 @@ if case == "nonfinite_swiglu":
           torch.ones(2, dtype=torch.float32, device="cuda"))
     nvfp4_multi_term_routed_moe(x, ids, weights, w13, w2, 2)
 elif case == "nonfinite_swiglu_grouped":
-    # Grouped prefill path (M=128, E=32, top_k=4, T=2) with partial padding so num_active < total_routes.
+    # Grouped BK=256 fused-SwiGLU prefill path (M=128, E=32, top_k=4, T=2) with partial padding.
     x = torch.ones(128, 2048, dtype=torch.bfloat16, device="cuda")
     pad = torch.zeros(128, dtype=torch.bool, device="cuda")
     pad[73:] = True
@@ -842,6 +974,22 @@ elif case == "nonfinite_swiglu_grouped":
           torch.zeros(32, 2048, 112, dtype=torch.uint8, device="cuda"),
           torch.ones(32, dtype=torch.float32, device="cuda"))
     nvfp4_multi_term_routed_moe(x, ids, weights, w13, w2, 2, is_padding=pad)
+elif case == "nonfinite_swiglu_grouped_bk128":
+    # Grouped BK=128 fallback path (K=384, N=1024) traps in quantize_pairs<1024, 256, true>.
+    x = torch.ones(64, 384, dtype=torch.bfloat16, device="cuda")
+    ids = torch.zeros(64, 4, dtype=torch.int32, device="cuda")
+    weights = torch.full((64, 4), 0.25, dtype=torch.float32, device="cuda")
+    w13 = (torch.full((2, 2048, 192), 0x77, dtype=torch.uint8, device="cuda"),
+           torch.full((2, 2048, 24), 0x7e, dtype=torch.uint8, device="cuda"),
+           torch.full((2,), 1e38, dtype=torch.float32, device="cuda"))
+    w2 = (torch.zeros(2, 384, 512, dtype=torch.uint8, device="cuda"),
+          torch.zeros(2, 384, 64, dtype=torch.uint8, device="cuda"),
+          torch.ones(2, dtype=torch.float32, device="cuda"))
+    nvfp4_multi_term_routed_moe(x, ids, weights, w13, w2, 2)
+elif case == "nonfinite_x_vec8":
+    x = torch.ones(64, 2048, dtype=torch.bfloat16, device="cuda")
+    x[41, 19] = float("nan")
+    quantize_nvfp4_multi_term_cuda(x, 2)
 else:
     m = 1 if "m1" in case else 4
     x = torch.ones(m, 64, dtype=torch.bfloat16, device="cuda")
@@ -860,6 +1008,6 @@ torch.cuda.synchronize()
     run = subprocess.run([sys.executable, "-c", script, case], capture_output=True, text=True, timeout=120)
     assert run.returncode != 0
     assert expected_err in run.stderr, run.stderr
-    if case.startswith("nonfinite_swiglu"):
-        assert "quantize_pairs" in run.stderr, run.stderr
+    if expected_kernel is not None:
+        assert expected_kernel in run.stderr, run.stderr
 
