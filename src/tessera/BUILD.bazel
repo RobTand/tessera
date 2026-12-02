@@ -757,6 +757,7 @@ ts_py_library(
     deps = [
         ":__init___cycle",
         ":bf16_route_cycle",
+        ":errors",
         ":regdirect_routed",
         ":routed_class_dispatch",
     ],
