@@ -1347,6 +1347,7 @@ ts_py_library(
         "//:MODULE.bazel.lock",
         "//:docs/ARCHITECTURE.md",
         "//:files/.github/workflows",
+        "//tools/bazel:build_files.py",
         "//tools/bazel:generate.sh",
         "//tools/bazel:nonhermetic.bzl",
         "//tools/bazel:python.bzl",
