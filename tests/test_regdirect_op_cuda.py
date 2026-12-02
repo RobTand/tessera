@@ -1,8 +1,7 @@
 """``tessera::routed_regdirect_classes``: the register-direct MoE as one explicit opaque operation.
 
-``opcheck`` verifies the schema, the fake kernel and that the operation mutates only the
-scratch it declares (never a weight plane).  Its output does not depend on how the experts are
-split into classes, and equals the same flow composed from direct launches.
+``opcheck`` verifies the schema, the fake kernel and that the operation preserves its inputs. Its output matches
+direct launches across class splits.
 """
 from __future__ import annotations
 
@@ -12,8 +11,8 @@ import sys
 import pytest
 import torch
 
-if not torch.cuda.is_available():
-    pytest.skip("CUDA device required for the register-direct kernel", allow_module_level=True)
+_CUDA = pytest.mark.skipif(not torch.cuda.is_available(),
+                           reason="CUDA device required for the register-direct kernel")
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "experiments", "regdirect_stage1"))
 from fragment_synth import make_stack  # noqa: E402
@@ -24,7 +23,24 @@ from tessera import routed_fused as rf  # noqa: E402
 E, TOP_K, HIDDEN, INTER, LIMIT = 6, 2, 512, 256, 10.0
 
 
-def _layer(device, max_tokens):
+def test_input_weight_requires_one_route_before_dispatch():
+    from tessera import regdirect_op
+    from tessera.errors import GrammarError
+
+    x = torch.ones(2, 4, dtype=torch.bfloat16)
+    ids = torch.tensor([[0, 1], [1, 0]], dtype=torch.int32)
+    planes = [torch.empty(2, 2, 4)] * 9
+    resources = rf._DispatchResources((), None, (), torch.empty(0), None)
+    key = rf._retain_dispatch_resources(resources)
+    with pytest.raises(GrammarError, match="apply_router_weight_on_input is only implemented for topk=1"):
+        regdirect_op.routed_regdirect_classes(x, ids, torch.ones_like(ids).float(), None, planes, planes,
+                                              [], [], [0], [2], [0], key, True, 10.0)
+    with pytest.raises(GrammarError, match=r"\[T, top_k\]"):
+        regdirect_op.routed_regdirect_classes(x, ids[:, 0], torch.ones(2), None, planes, planes,
+                                              [], [], [0], [2], [0], key, True, 10.0)
+
+
+def _layer(device):
     from tessera import regdirect_op
     from tessera.serving.native_ops import require_native_fp8_quant
     # A serve attests the activation quantizer at load (it registers vLLM's operators); so does this test.
@@ -32,7 +48,7 @@ def _layer(device, max_tokens):
     stacks = {0: rr.FragmentStack(**make_stack(0, E, INTER, HIDDEN // 32, [(4, 3, 8), (3, 3, 16), (4, 4, 16)] * 2, 11, device)),
               2: rr.FragmentStack(**make_stack(2, E, HIDDEN, INTER // 64, [(4, 3, 2), (3, 3, 4), (4, 4, 4)] * 2, 12, device))}
     kernel = rr.RegDirectClassKernel(E, TOP_K, device)
-    parameters = {"regdirect": {m: kernel.payload(m, st, max_tokens) for m, st in stacks.items()}}
+    parameters = {"regdirect": {m: st.planes() for m, st in stacks.items()}}
     return stacks, kernel, regdirect_op.bind(parameters, kernel, device)
 
 
@@ -49,10 +65,11 @@ def _op(bound, x, ids, w, spans):
                                                       [s[1] for s in spans], list(range(len(spans))), key, False, LIMIT)
 
 
+@_CUDA
 @pytest.mark.parametrize("m", [1, 150])
 def test_opcheck_declares_every_mutation(m):
     device = torch.device("cuda")
-    _, _, bound = _layer(device, 256)
+    _, _, bound = _layer(device)
     gu, dn, gus, dns, _resources, key = bound
     x, ids, w = _inputs(m, 3, device)
     torch.library.opcheck(torch.ops.tessera.routed_regdirect_classes.default,
@@ -60,10 +77,11 @@ def test_opcheck_declares_every_mutation(m):
                           test_utils=("test_schema", "test_faketensor"))
 
 
+@_CUDA
 @pytest.mark.parametrize("m", [1, 16, 400])
 def test_output_is_independent_of_the_class_split_and_equals_direct_launches(m):
     device = torch.device("cuda")
-    stacks, kernel, bound = _layer(device, 400)
+    stacks, kernel, bound = _layer(device)
     x, ids, w = _inputs(m, 7 + m, device)
     one = _op(bound, x, ids, w, [(0, E)])
     three = _op(bound, x, ids, w, [(0, 2), (2, 4), (4, 6)])
@@ -78,12 +96,12 @@ def test_output_is_independent_of_the_class_split_and_equals_direct_launches(m):
     act = torch.empty((routing.routes, INTER), dtype=torch.bfloat16, device=device)
     g0 = kernel.geometry(0, m, parameters["regdirect"][0])
     stacks[0].launch(g0, xq, a1, routing.offsets, routing.flat_sorted, None, routing.superblocks(g0.superblock), 0, E,
-                     act, bound[2][0], bound[2][1], top_k=TOP_K, a_row_mode=0, mul_weight=False, limit=LIMIT)
+                     act, *rr.scratch(g0, E, routing.routes, device), top_k=TOP_K, a_row_mode=0, mul_weight=False, limit=LIMIT)
     aq, a2 = kernel.prepare_input(act, None, routing.routes, "e4m3", device)
     routed = torch.empty((routing.routes, HIDDEN), dtype=torch.bfloat16, device=device)
     g2 = kernel.geometry(2, m, parameters["regdirect"][2])
     stacks[2].launch(g2, aq, a2, routing.offsets, routing.flat_sorted, routing.rw_sorted,
-                     routing.superblocks(g2.superblock), 0, E, routed, bound[3][0], bound[3][1], top_k=TOP_K,
+                     routing.superblocks(g2.superblock), 0, E, routed, *rr.scratch(g2, E, routing.routes, device), top_k=TOP_K,
                      a_row_mode=1, mul_weight=True, limit=float("inf"))
     want = torch.empty((m, HIDDEN), dtype=torch.bfloat16, device=device)
     rf._ext("e4m3mma").token_sum(routed, want, TOP_K)

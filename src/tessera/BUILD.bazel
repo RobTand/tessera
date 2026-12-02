@@ -601,6 +601,21 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "multi_term_nvfp4",
+    srcs = [
+        "multi_term_nvfp4.py",
+    ],
+    data = [
+        "serving/csrc/multi_term_nvfp4.cu",
+    ],
+    deps = [
+        ":__init___cycle",
+        ":bf16_route_cycle",
+        ":serving/__init__",
+    ],
+)
+
+ts_py_library(
     name = "native_identity",
     srcs = [
         "native_identity.py",
@@ -713,6 +728,27 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "rdna_regdirect_bf16",
+    srcs = [
+        "rdna_regdirect_bf16.py",
+    ],
+    data = [
+        "serving/csrc/rdna_regdirect_bf16.cu",
+        "serving/csrc/rdna_regdirect_bf16.cuh",
+        "serving/csrc/rdna_wmma.cuh",
+    ],
+    deps = [
+        ":__init___cycle",
+        ":bf16_route_cycle",
+        ":errors",
+        ":rdna_fragment_wire",
+        ":rdna_quant",
+        ":serving/__init__",
+        ":serving/residency",
+    ],
+)
+
+ts_py_library(
     name = "rdna_window",
     srcs = [
         "rdna_window.py",
@@ -743,6 +779,7 @@ ts_py_library(
     deps = [
         ":__init___cycle",
         ":bf16_route_cycle",
+        ":errors",
         ":regdirect_routed",
         ":routed_class_dispatch",
     ],
@@ -764,6 +801,7 @@ ts_py_library(
         ":jit_build_lock",
         ":load_built",
         ":serving/__init__",
+        ":two_term_fp8",
         ":window_geometry",
     ],
 )
@@ -1264,6 +1302,23 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "sm86_regdirect",
+    srcs = [
+        "sm86_regdirect.py",
+    ],
+    data = [
+        "serving/csrc/sm86_regdirect.cu",
+    ],
+    deps = [
+        ":__init___cycle",
+        ":bf16_route_cycle",
+        ":jit_build_lock",
+        ":regdirect_routed",
+        ":serving/__init__",
+    ],
+)
+
+ts_py_library(
     name = "source_digest_cache",
     srcs = [
         "source_digest_cache.py",
@@ -1309,6 +1364,30 @@ ts_py_library(
     deps = [
         ":__init___cycle",
         ":errors",
+    ],
+)
+
+ts_py_library(
+    name = "two_term_fp8",
+    srcs = [
+        "two_term_fp8.py",
+    ],
+)
+
+ts_py_library(
+    name = "two_term_fp8_cuda",
+    srcs = [
+        "two_term_fp8_cuda.py",
+    ],
+    data = [
+        "serving/csrc/two_term_fp8_quant.cu",
+    ],
+    deps = [
+        ":__init___cycle",
+        ":bf16_route_cycle",
+        ":jit_build_lock",
+        ":load_built",
+        ":serving/__init__",
     ],
 )
 

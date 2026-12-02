@@ -110,7 +110,7 @@ def main() -> None:
         start += rows
 
     # 2. A-side: reference decision vs the registered stock op
-    gs = float(layer.trellis_input_global_scale.data.reshape(-1)[0])
+    gs = float(layer.tessera_a4_roles[0].gs)
     x = torch.randn(M, COLS, dtype=torch.bfloat16, device="cuda",
                     generator=torch.Generator(device="cuda").manual_seed(SEED))
     ref_codes, ref_sf, q = _reference_codes(x, gs)

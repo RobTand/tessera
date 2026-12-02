@@ -241,7 +241,7 @@ def run_request(args, full_shard=None, selected_shard=None):
         'commit_sha': args.checkout or args.head,
         # The runner image's Python 3.12 is the version Tessera's gate runs.
         'steps': [{'run': 'python3 ' + shlex.join(command)}],
-        'env': {'GIT_REPO_DEFAULT_BRANCH': 'master'},
+        'env': {'GIT_REPO_DEFAULT_BRANCH': 'master', 'PYTHONDONTWRITEBYTECODE': '1'},
         'platform_properties': {
             # The runner hosts only the Bazel client; tests go to remote execution.
             'EstimatedCPU': str(args.cpu),
@@ -258,11 +258,14 @@ def run_request(args, full_shard=None, selected_shard=None):
     }
 
 
-def await_invocation(client, invocation_id, deadline, interval=15, clock=time.monotonic, sleep=time.sleep,
-         retries=3):
+def await_invocation(client, invocation_id, deadline, interval=None, clock=time.monotonic, sleep=time.sleep,
+                     retries=3):
     """Wait for the run's own terminal status. Returns the invocation record."""
     errors = 0
+    polls = 0
     while True:
+        delay = interval if interval is not None else (3 if polls < 5 else 5)
+        polls += 1
         try:
             found = client.call('GetInvocation', {'selector': {'invocation_id': invocation_id},
                                                   'include_artifacts': True}).get('invocation', [])
@@ -270,9 +273,11 @@ def await_invocation(client, invocation_id, deadline, interval=15, clock=time.mo
         except RemoteError:
             # One API blip must not fail a whole merge-queue batch.
             errors += 1
-            if errors > retries or clock() > deadline:
+            remaining = deadline - clock()
+            if errors > retries or remaining <= 0:
                 raise
-            sleep(interval)
+            # Keep the original three 15-second retry waits on API errors.
+            sleep(min(15, remaining) if interval is None else interval)
             continue
         invocation = found[0] if found else {}
         status = invocation.get('invocationStatus')
@@ -282,7 +287,7 @@ def await_invocation(client, invocation_id, deadline, interval=15, clock=time.mo
             raise RemoteError(f'remote run {invocation_id} disconnected')
         if clock() > deadline:
             raise RemoteError(f'remote run {invocation_id} did not finish in time')
-        sleep(interval)
+        sleep(delay)
 
 
 def diagnostics(client, invocation):

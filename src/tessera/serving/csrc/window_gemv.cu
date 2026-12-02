@@ -141,7 +141,7 @@ struct Params {
     int K;
     int max_cols;
     int rows;
-    const float* __restrict__ scale;     // [rows] fp32 (ones for the value family)
+    const float* __restrict__ scale;     // [rows] fp32, null when items split K
     float* __restrict__ out;             // [M, rows] fp32, pre-zeroed
     const void* __restrict__ table;      // [2^L] bf16 or fp32 values
 };
@@ -297,32 +297,32 @@ __device__ __forceinline__ void run_item(
     }
 }
 
-// Rate R at RPL rows per lane, where that chunk exists.  The one declared pair
-// that does not -- RPL = 8 at R = 1, an 8-bit chunk -- is DISCARDED rather than
-// instantiated, so the switch below expands the roster unconditionally while
-// an 8-row launch simply has no rate-1 lane.  The host refuses that pair by
-// the RESOLVED rpl before launching (``_gemv_concrete`` in
-// ``kernel_window_gemv.py``; issue #240 -- ``serveable_keys`` alone left the
-// M<=2 path open to a Plan(rpl=8)).  A declared rate with no 16-row lane is a
-// compile error here, not a kernel that quietly accumulates nothing.
-template <int L, int RPL, int R, int MT, typename TBL, bool ABL_GATHER, bool ABL_LOAD, bool ABL_FMA>
-__device__ __forceinline__ void run_item_if_lane(
+template <int L, int RPL, int MT, typename TBL, bool ABL_GATHER, bool ABL_LOAD, bool ABL_FMA>
+__device__ __forceinline__ void dispatch_item(
     const Params& p, const Item& it, const TBL* __restrict__ tbl,
     float* __restrict__ red, const float* __restrict__ xs,
     int warp, int nwarps, int lane)
 {
-    if constexpr (chunk_width_supported(RPL * R))
-        run_item<L, RPL, R, MT, TBL, ABL_GATHER, ABL_LOAD, ABL_FMA>(
-            p, it, tbl, red, xs, warp, nwarps, lane);
-    else {
-        static_assert(chunk_width_supported(16 * R),
-                      "a declared rate must have a 16-row lane");
-    }
-}
-
 #define TESSERA_GEMV_RUN_CASE(R)                                                   \
-    case R: run_item_if_lane<L, RPL, R, MT, TBL, ABL_GATHER, ABL_LOAD, ABL_FMA>(   \
-                p, it, tbl, red, xs, warp, nwarps, lane); break;
+    case R:                                                                        \
+        static_assert(chunk_width_supported(16 * R), "rate needs a 16-row lane");  \
+        if constexpr (chunk_width_supported(RPL * R)) {                            \
+            run_item<L, RPL, R, MT, TBL, ABL_GATHER, ABL_LOAD, ABL_FMA>(           \
+                p, it, tbl, red, xs, warp, nwarps, lane);                          \
+            return;                                                                \
+        }                                                                          \
+        break;
+    switch (it.rate) {
+        TESSERA_GEMV_RATES(TESSERA_GEMV_RUN_CASE)
+    }
+#undef TESSERA_GEMV_RUN_CASE
+    // The item table lives on the device. Reject any rate with no lane for this RPL.
+#if defined(__HIP_PLATFORM_AMD__)
+    __builtin_trap();
+#else
+    __trap();
+#endif
+}
 
 template <int L, int RPL, int MT, typename TBL, bool ABL_GATHER, bool ABL_LOAD, bool ABL_FMA>
 __global__ void __launch_bounds__(512, (MT >= 8) ? 1 : 2) window_gemv_kernel(Params p)
@@ -392,14 +392,10 @@ __global__ void __launch_bounds__(512, (MT >= 8) ? 1 : 2) window_gemv_kernel(Par
         float xr[X_PREFETCH];
         if (has_next) { nit = p.items[next_idx]; fetch_x(nit, xr); }
 
-        // A rate outside the roster reaches no case and accumulates nothing;
-        // ``repack_window_body`` refuses one before an item is ever built.
-        switch (it.rate) {
-            TESSERA_GEMV_RATES(TESSERA_GEMV_RUN_CASE)
-        }
+        dispatch_item<L, RPL, MT, TBL, ABL_GATHER, ABL_LOAD, ABL_FMA>(
+            p, it, tbl, red, xs, warp, nwarps, lane);
         __syncthreads();   // every warp's partials are in red
-        // One coalesced atomicAdd per (m, row) with the row scale folded in;
-        // the slot is re-zeroed by the thread that read it.
+        // Only an item that covers all of K can apply the row scale here.
         const int row0 = it.tile * TILE_ROWS;
         for (int i = tid; i < MT * TILE_ROWS; i += nthreads) {
             const int m = i / TILE_ROWS, r = i - m * TILE_ROWS;
@@ -407,7 +403,8 @@ __global__ void __launch_bounds__(512, (MT >= 8) ? 1 : 2) window_gemv_kernel(Par
             float* slot = red + m * (16 * RED_STRIDE) + red_index<RPL>(r);
             const float v = *slot;
             *slot = 0.f;
-            if (row < p.rows) atomicAdd(p.out + (long)m * p.rows + row, v * p.scale[row]);
+            if (row < p.rows)
+                atomicAdd(p.out + (long)m * p.rows + row, p.scale ? v * p.scale[row] : v);
         }
         if (!has_next) break;
         store_x(nit, xr, xs_next);
@@ -416,7 +413,6 @@ __global__ void __launch_bounds__(512, (MT >= 8) ? 1 : 2) window_gemv_kernel(Par
         __syncthreads();   // red is zero and xs is staged before the next item
     }
 }
-#undef TESSERA_GEMV_RUN_CASE
 
 // Decode: every (row, col) -> the L-bit state -> ``of_state[state]``: the
 // table's grid code (u8, the E4M3 family) or its raw bf16 value (u16, the
@@ -579,6 +575,15 @@ void launch_mt(const Params& p, int rpl, int mt, int blocks, int threads, size_t
     TORCH_CHECK(false, "no kernel for rpl=", rpl, " mt=", mt);
 }
 
+__global__ void scale_rows_inplace_kernel(
+    float* __restrict__ out, const float* __restrict__ scale, int rows)
+{
+    const int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r < rows) {
+        out[(long)blockIdx.y * rows + r] *= scale[r];
+    }
+}
+
 }  // namespace
 
 // out [M, rows] fp32 must be zeroed by the caller.
@@ -627,7 +632,9 @@ void window_gemv(
     p.perm = perm.numel() ? perm.data_ptr<int>() : nullptr;
     p.x = reinterpret_cast<const __nv_bfloat16*>(x.data_ptr());
     p.K = K; p.max_cols = max_cols; p.rows = rows;
-    p.scale = scale.data_ptr<float>();
+    // Each row tile has one item per column segment.
+    const bool split_k = items.size(0) > (out.size(1) + TILE_ROWS - 1) / TILE_ROWS;
+    p.scale = split_k ? nullptr : scale.data_ptr<float>();
     p.out = out.data_ptr<float>();
     p.table = table.data_ptr();
 
@@ -642,6 +649,11 @@ void window_gemv(
         launch_mt<TESSERA_GEMV_WINDOW_BITS, float>(p, rpl, mt, grid, threads, smem, stream, ablation);
     else TORCH_CHECK(false, "table must be bf16 or fp32");
     C10_CUDA_KERNEL_LAUNCH_CHECK();
+    if (split_k && rows > 0) {
+        const dim3 sgrid((rows + 255) / 256, mt);
+        scale_rows_inplace_kernel<<<sgrid, 256, 0, stream>>>(p.out, scale.data_ptr<float>(), rows);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
 }
 
 // Decode [rows, cols] from the repacked words through ``of_state``: u8 grid
