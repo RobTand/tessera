@@ -3,21 +3,20 @@ from __future__ import annotations
 
 from typing import Mapping
 
-from .scheme import STRUCTURE_DENSE, TESSERA_FP8
+from .scheme import STRUCTURE_DENSE, TESSERA_BF16, TESSERA_FP8, TESSERA_NVFP4
 
 #: The families whose dense method has been served through a head-shaped
 #: layer by a test.  A family is added here WITH that test.
-HEAD_FAMILIES = (TESSERA_FP8,)
+HEAD_FAMILIES = (TESSERA_FP8, TESSERA_BF16, TESSERA_NVFP4)
 
 
-def require_head_geometry(scheme: Mapping, prefix: str, layer) -> None:
+def require_head_geometry(scheme: Mapping, prefix: str, layer, *, families=HEAD_FAMILIES) -> None:
     """Refuse a head this route cannot serve."""
     family = scheme.get("family")
-    if family not in HEAD_FAMILIES:
+    if family not in families:
         raise ValueError(
             f"tessera target {prefix!r} is the LM head ({type(layer).__name__}) at family "
-            f"{family!r}; a head is served only at {list(HEAD_FAMILIES)}, the families a test "
-            "has driven through a head-shaped layer.")
+            f"{family!r}. This operation supports head families {list(families)}.")
     structure = scheme.get("structure", STRUCTURE_DENSE)
     if structure != STRUCTURE_DENSE:
         raise ValueError(

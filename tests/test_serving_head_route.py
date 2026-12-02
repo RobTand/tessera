@@ -105,3 +105,59 @@ def test_the_route_trace_names_the_head(monkeypatch):
     record = read_route(head)
     assert record is not None and record["state"] == "served" and record["kind"] == "dense"
     assert record["policy"] == f"{TESSERA_FP8}:{MODE_RESIDENT}"
+
+
+@requires_cuda
+@pytest.mark.parametrize(("family", "grid_name"), [("TESSERA_BF16", "BF16"),
+                                                   ("TESSERA_NVFP4", "E2M1x2")])
+def test_vllm_head_loads_and_projects_both_vocab_shards(monkeypatch, family, grid_name):
+    """Use vLLM's head constructor, weight loader and bias shard on each TP2 rank."""
+    from dataclasses import asdict
+    from types import SimpleNamespace
+
+    if torch.cuda.get_device_capability() != (12, 1):
+        pytest.skip("the native vocab-head integration runs on SM121")
+    from vllm.distributed import parallel_state
+    from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
+
+    from tessera import alphabet, export, fused
+    from tessera.unit_artifact import read_unit_artifact
+
+    vocab, cols = 256, 256
+    grid = alphabet.grid_for_name(grid_name)
+    recipe = export.served_recipe(grid, 768)
+    weights = torch.randn(vocab, cols, device="cuda",
+                          generator=torch.Generator(device="cuda").manual_seed(1334))
+    unit = export.encode_linear(weights, grid=grid, q256=768, name="lm_head",
+                                verify=False, **asdict(recipe))
+    wire = fused.pack_fused([("lm_head", vocab, unit.blob)])
+    scheme = dict(family=family, grid=grid_name, body="WINDOW", plane=recipe.scale_plane.name,
+                  q256=768, rows=vocab, columns=cols, roles=[["lm_head", vocab]], wire_bytes=len(wire))
+    monkeypatch.setenv(TESSERA_MODE_ENV, MODE_RESIDENT)
+
+    def get_quant_method(layer, prefix):
+        assert prefix == PREFIX
+        return build_tessera_head_method(scheme, prefix, MODE_RESIDENT, layer)
+
+    config = SimpleNamespace(online_quantization_config=None, get_quant_method=get_quant_method)
+
+    # Each nonzero activation is exactly representable at the FP4 block scale.
+    x = weights.new_zeros((2, cols), dtype=torch.bfloat16)
+    x[0, 0], x[1, -1] = 3, -3
+    reference = read_unit_artifact(unit.blob, device="cuda")
+    logits = torch.stack((3 * reference[:, 0], -3 * reference[:, -1])).bfloat16()
+    bias = torch.linspace(-1, 1, vocab, dtype=torch.bfloat16, device="cuda")
+    for rank in (0, 1):
+        monkeypatch.setattr(parallel_state, "_TP", SimpleNamespace(rank_in_group=rank, world_size=2))
+        head = ParallelLMHead(vocab, cols, bias=True, params_dtype=torch.bfloat16,
+                              quant_config=config, prefix=PREFIX).cuda()
+        head.weight_loader(head.wire_bytes, torch.frombuffer(bytearray(wire), dtype=torch.uint8))
+        head.weight_loader(head.bias, bias)
+        if family == "TESSERA_NVFP4":
+            head.weight_loader(head.trellis_input_global_scale, torch.tensor([2.0]))
+        method = head.quant_method
+        method.process_weights_after_loading(head)
+        local = slice(rank * vocab // 2, (rank + 1) * vocab // 2)
+        for m in (1, 2):
+            assert torch.equal(method.apply(head, x[:m]), logits[:m, local])
+            assert torch.equal(method.apply(head, x[:m], bias=head.bias), (logits + bias)[:m, local])
