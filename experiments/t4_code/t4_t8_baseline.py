@@ -277,7 +277,7 @@ def routed_rows(args, record, target, templates, size, rank):
                 output = torch.empty(routing.routes, owner.down.cols, dtype=torch.bfloat16, device="cuda")
                 def fn():
                     owner._launch(0, codes, scales, routing, a_row_mode=0, mul_weight=False,
-                                  limit=float("inf"), out=output, counter=0)
+                                  limit=float("inf"), out=output)
                     return output
             elif kind == "mode1":
                 fn = lambda: owner.gate_up(x, ids, rw)
