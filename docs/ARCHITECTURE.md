@@ -8668,9 +8668,9 @@ fused-MoE kernel left the table because this build cannot make it. Resolving the
 stack the dense route's pair set and refuses a serve that did exactly what the
 route intends, so it comes from the route that owns the dispatch
 (`moe_route.census_expected`, the same ownership rule as
-`fp8_gemv.census_expected`). Both derive from `scheme.ROUTE_LAUNCHES`. The scheme reader and the contract
+`fp8_gemv.census_expected`). Both derive from `dispatch_spec.ROUTE_LAUNCHES`. The scheme reader and the contract
 validator share the dispatch and tensor-parallel declarations in `serving.dispatch_spec`.
-The producer plan and validator read the routed unit assignment from `structure`. The table’s
+The producer plan and validator read the routed unit assignment from `structure`. The table's
 `structures` axis keeps dense and routed launches distinct. Existing launch
 lookups default to dense; routed FP8 admits only its resident compact-adapter
 launch, in both regimes. The contract's launch derivation passes each cell's

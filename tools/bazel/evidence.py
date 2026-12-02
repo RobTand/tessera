@@ -635,7 +635,7 @@ class Evidence:
         """(names, dynamic): the module names a file keeps in strings, and
         whether it imports by a name it computes (`import_module(builder[0])`).
         Only a dynamic importer imports a table's modules: its own, or one a
-        module it imports holds (lane.py reads scheme.py's route builders).
+        module it imports holds (lane.py reads dispatch_spec.py's route builders).
         Elsewhere a table is names, not inputs. In production code only full
         `tessera.` names count; a bare word is too often not a module."""
         dynamic = any(isinstance(call, ast.Call) and callee(call) in NAME_IMPORTERS and call.args
