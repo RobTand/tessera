@@ -596,6 +596,8 @@ def _decode_impl(plane_words, offsets, rates, initial, table, rows, cols,
                  window_bits, max_rate, lanes: int = 32,
                  block_c: int = _DECODE_BLOCK_C):
     """One tile of raw table entries in the table's dtype; no scale applied."""
+    if table.dtype == torch.uint8:
+        require_physical(code_table=table)
     out = torch.empty((rows, cols), dtype=table.dtype, device=plane_words.device)
     require_physical(plane_words=plane_words, offsets=offsets, rates=rates, initial=initial)
     _decode_kernel[(triton.cdiv(rows, lanes * _VEC), triton.cdiv(cols, block_c))](
