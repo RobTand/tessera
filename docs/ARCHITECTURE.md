@@ -603,7 +603,7 @@ A layer can pass Et=0 when an earlier layer already counted its checkpoint-wide 
 The kernel uses the Wave32 primitives and JIT loader in §5.3.2.
 On `gfx1201`, each lane loads eight E4M3FN activation bytes. WMMA takes FP8 operands.
 On `gfx1151`, each lane loads the full 16-byte activation row. WMMA takes FP16 operands.
-The workgroup widens the weight table to FP16 once. It adds a 512-byte activation table only when eight blocks still fit in the WGP's 128 KiB of LDS, so the extra 512 bytes never lower the smaller of the kernel's wave limit (`>= 8` blocks/WGP) and its WGP LDS limit.
+The workgroup widens the weight table to FP16 once. It adds a 512-byte activation table only when four blocks still fit in each 64 KiB CU (eight per WGP), so the extra 512 bytes never lower the smaller of the kernel's wave limit (`>= 8` blocks/WGP) and its per-CU WGP LDS limit.
 One weight table permits this through L12, and two through L11. Wider tables use register conversion for activations.
 At L14, forward requests 16,384 or 32,768 dynamic LDS bytes on `gfx1201` and 32,768 or 65,536 on `gfx1151`.
 DUMP uses the original byte tables on both targets. The K loop has no workgroup barriers.
@@ -622,18 +622,17 @@ At R4, three 16-lane shifts build the histories for all eight columns. Within ea
 The 64-row `gfx1151` tile prefetches the first 16 activation rows and loads the other live subtiles at WMMA.
 The 16-row R4 kernel uses streaming wire loads on `gfx1201` and cached wire loads on `gfx1151`.
 
-The kernels compile in WGP mode (no `-mcumode`) and use zero static LDS. The launcher queries HIP at zero dynamic LDS to get the selected kernel's wave and register limit per WGP.
-Two CUs share a WGP. Dividing their combined LDS by the dynamic bytes per block gives the LDS limit.
-The launcher caches the smaller block count for the device, kernel and allocation. Grids shorter than two resident grids launch one block per tile so no persistent block runs a second full K-loop pass for a partial tail wave.
-Dense calls with up to eight rows can use 2, 4, 8 or 16 K slices to fill twice that capacity.
-Other dense calls with up to 32 rows can use two or four slices to fill one resident grid.
-The planner requires at least 32 K groups and eight groups per slice.
-When all routes fit one M tile, the launcher reserves up to four slices. The device reads the live expert prefix and selects the slice count.
-For larger route sets the host bounds the reservation with the route and expert counts.
-Routed calls select one, two or four slices from the live expert prefix. Their target is the smaller of the resident capacity and four blocks per WGP, which supplies four Wave32 waves per SIMD across a WGP's four SIMDs without paying FP32 partial-buffer and reducer overhead once routed tiles already saturate the device.
+The kernels compile in WGP mode (no `-mcumode`) and use zero static LDS. The shared planner header `src/tessera/serving/csrc/rdna_regdirect_common.cuh` owns the per-CU WGP occupancy helper (`blocks_per_wgp`), tile/slice walk helpers (`tile_range`, `slice_block`, `work_range`, `m_tiles`), and the hardware-calibrated Split-K selector (`choose_splits`). The launcher queries HIP at zero dynamic LDS to get the selected kernel's wave and register limit per WGP.
+Two CUs share a WGP; HIP's dynamic-LDS occupancy query bounds each CU independently, so `blocks_per_wgp` computes `min(alu_blocks, 2 * floor(cu_lds / dynamic_lds_bytes))` and fails closed to zero on non-positive inputs.
+The launcher caches the resident block capacity for the device, kernel and allocation. Grids shorter than two resident grids launch one block per tile so no persistent block runs a second full K-loop pass for a partial tail wave.
+Both dense and routed launches select a power-of-two K-slice count via `choose_splits` subject to at least eight K groups per slice (`groups / splits >= 8`, up to `max_splits = 32`).
+`choose_splits` minimizes an exact integer-scaled objective in K-group units combining wave-quantized producer work `G * ceil(T * s / C) / s`, per-wave LDS/epilogue overhead `4 * ceil(T * s / C)`, the reducer launch floor `4 / P`, and cache-aware FP32 partial write+read traffic `(mult / 12) * (ntiles * routes * s) / W`.
+When the FP32 partial buffer `4 * s * P * routes * rows` fits in the GPU's last-level cache budget (default `1.5 MiB` per WGP, matching `30 MiB` on 20-WGP `gfx1151` and `48 MiB` on 32-WGP `gfx1201`), partials are priced at cache bandwidth (`mult = 1`, `rho = 1/12` relative to rate-4 weight reads at four blocks per WGP); overflowing that budget prices partials at DRAM bandwidth (`mult = 4`, `rho = 1/3`).
+This avoids overshooting resident capacity into an unimproved partial wave while unlocking cache-resident Split-K at `M = 32..128` and wave-tail splitting when output tiles divide resident capacity unevenly.
+When all routes fit one M tile (`routes <= bm`), the host reserves slices using the single-expert minimum tile count and both the projection and reduction kernels invoke the same `choose_splits` on the live expert prefix bounded by the planned reservation; for `routes > bm`, the host plans on the upper tile bound and device kernels still collapse from the live prefix.
 The expert spread of other tokens in the batch, or a different device, can change one token's BF16 output.
 A single live slice writes the output directly. With multiple slices, a second kernel sums FP32 partials in order before scales, SwiGLU and BF16 rounding.
-It processes four adjacent columns together when the row width and output alignment permit it.
+It processes four adjacent columns together when the row width, output alignment (8 B), and partial-buffer alignment (16 B) permit it.
 Different slice counts change the FP32 summation order. Device tests compare each count with an independent scalar reference.
 On `gfx1201` the exact-product fixtures require bit parity.
 Before the device matrix runs, the HIP test probes one WMMA atom on the current GPU with signed cancellation (both single- and multi-negative terms), all-negative products and negative-zero products at zero and nonzero mass.

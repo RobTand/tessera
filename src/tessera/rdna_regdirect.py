@@ -24,8 +24,8 @@ def lds_bytes(window_bits, tables_per_expert, *, arch, dump=False):
     size = tables_per_expert * _window(window_bits)
     if arch == "gfx1151" and not dump:
         size *= 2
-        # Keep the activation table only when eight blocks still fit in a 128 KiB WGP.
-        if size + 512 <= (2 * 65536) // 8:
+        # Keep the activation table only when four blocks still fit per 64 KiB CU (eight per WGP).
+        if size + 512 <= 65536 // 4:
             size += 512
     return size
 
@@ -56,7 +56,8 @@ def resident_bytes(rows, rates, *, projection_group, window_bits, experts=None, 
 
 
 def _extension(x):
-    return rdna_quant._extension(x, ("rdna_regdirect.cu", "rdna_regdirect.cuh"), ("-ffp-contract=off",))
+    return rdna_quant._extension(
+        x, ("rdna_regdirect.cu", "rdna_regdirect.cuh", "rdna_regdirect_common.cuh"), ("-ffp-contract=off",))
 
 
 def route(expert_ids, routing_weights, experts):

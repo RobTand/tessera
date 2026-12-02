@@ -700,6 +700,7 @@ ts_py_library(
     data = [
         "serving/csrc/rdna_regdirect.cu",
         "serving/csrc/rdna_regdirect.cuh",
+        "serving/csrc/rdna_regdirect_common.cuh",
         "serving/csrc/rdna_wmma.cuh",
     ],
     deps = [

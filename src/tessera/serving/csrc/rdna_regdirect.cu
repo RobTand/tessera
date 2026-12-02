@@ -19,7 +19,7 @@ struct Params {
     uint16_t* out;
     int experts, table_experts, rows, groups, window, routes, top_k, a_row_mode;
     float limit;
-    int split_target;
+    int split_capacity, wgps;
     float* partials;
 };
 
@@ -209,7 +209,8 @@ __global__ __launch_bounds__(128) void kernel(Params p, unsigned items) {
     int splits = gridDim.y;
     if constexpr (!Dump) if (p.prefix) {
         items = p.prefix[p.experts];
-        splits = routed_slices(int64_t(items) * tiles, p.split_target, splits);
+        SplitCostSpec spec{p.groups, P, p.rows, p.routes, p.wgps, p.split_capacity, splits};
+        splits = choose_splits(int64_t(items) * tiles, spec);
         if (blockIdx.y >= splits) return;
     }
     if (!items) return;
@@ -377,7 +378,8 @@ __global__ void reduce_splits(Params p, int splits, unsigned chunks) {
 #if defined(TESSERA_RDNA_GFX11) || defined(TESSERA_RDNA_GFX12)
     if (p.prefix) {
         int tiles = (p.rows - 1) / 64 + 1;
-        splits = routed_slices(int64_t(p.prefix[p.experts]) * tiles, p.split_target, splits);
+        SplitCostSpec spec{p.groups, P, p.rows, p.routes, p.wgps, p.split_capacity, splits};
+        splits = choose_splits(int64_t(p.prefix[p.experts]) * tiles, spec);
         if (splits == 1) return;
     }
     int64_t count = int64_t(p.routes) * p.rows;
@@ -450,7 +452,8 @@ inline hipError_t launch_reducer(Params p, LaunchShape shape, hipStream_t stream
         hipLaunchKernelGGL((reduce_splits<P, V>), dim3(unsigned(blocks < INT32_MAX ? blocks : INT32_MAX)),
                            dim3(128 / V), 0, stream, p, shape.splits, chunks);
     };
-    if (p.rows % 4 == 0 && uintptr_t(p.out) % 8 == 0) reduce(std::integral_constant<int, 4>{});
+    if (p.rows % 4 == 0 && uintptr_t(p.out) % 8 == 0 && uintptr_t(p.partials) % 16 == 0)
+        reduce(std::integral_constant<int, 4>{});
     else reduce(std::integral_constant<int, 1>{});
     return hipGetLastError();
 }
@@ -458,7 +461,8 @@ inline hipError_t launch_reducer(Params p, LaunchShape shape, hipStream_t stream
 inline hipError_t launch(Params p, int projections, int tables, bool dump, hipStream_t stream,
                          LaunchShape shape, int bytes) {
     if (!shape.tiles) return hipSuccess;
-    p.split_target = shape.split_target;
+    p.split_capacity = shape.split_capacity;
+    p.wgps = shape.wgps;
     auto entry = kernel_for(p.window, projections, tables, shape.mt, dump);
     if (!entry) return hipErrorInvalidValue;
     void* args[] = {&p, &shape.items};
