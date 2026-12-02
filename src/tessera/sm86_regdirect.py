@@ -181,7 +181,7 @@ def _library(token):
     ptr = ctypes.c_void_p
     launch.argtypes = [ctypes.POINTER(_Params)] + [ctypes.c_int] * 5 + [ptr]
     launch.restype = ctypes.c_int
-    lib.sm86_capacity.argtypes = [ctypes.c_int] * 6 + [ctypes.POINTER(ctypes.c_int)]
+    lib.sm86_capacity.argtypes = [ctypes.c_int] * 7 + [ctypes.POINTER(ctypes.c_int)]
     lib.sm86_capacity.restype = ctypes.c_int
     lib.sm86_widen_rows.argtypes = [ptr, ptr, ctypes.c_int64, ptr, ctypes.c_int64, ptr]
     lib.sm86_widen_rows.restype = ctypes.c_int
@@ -198,11 +198,11 @@ def _native(device):
 
 
 @lru_cache(None)
-def _capacity(device, mode, rt, fp16, routed=False, extended=False, single_ks=0):
+def _capacity(device, mode, rt, fp16, routed=False, extended=False, single_ks=0, splits=1):
     blocks = ctypes.c_int()
     with torch.cuda.device(device):
         torch.cuda.check_error(_native(device).sm86_capacity(
-            mode, rt, fp16, routed, extended, single_ks, ctypes.byref(blocks)))
+            mode, rt, fp16, routed, extended, single_ks, splits, ctypes.byref(blocks)))
     return blocks.value
 
 

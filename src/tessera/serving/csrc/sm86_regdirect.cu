@@ -364,17 +364,28 @@ __device__ void reduce(const Params& p, Item item, bool residual, int nt) {
     }
 }
 
-template<int Proj, int RT, bool Half, bool Dump, bool Wide, bool Extended, bool CacheX>
+template<int Proj, int RT, bool Half, bool Dump, bool Wide, bool Extended, bool CacheX, bool DenseSplit>
 __global__ __launch_bounds__(threads) void project(Params p, int per_item, int chunk, int extra) {
     extern __shared__ __align__(16) uint8_t smem[];
+    if constexpr (DenseSplit) {
+        // Dense input orders share one row index. Each split block owns one output tile.
+        p.items = nullptr;
+        p.sorted = nullptr;
+        p.x_lo = nullptr;
+        p.top_k = 1;
+        p.input_order = 1;
+    }
     int tiles = row_tiles(p.rows);
-    using Task = std::conditional_t<CacheX, int, int64_t>;
+    using Task = std::conditional_t<CacheX || DenseSplit, int, int64_t>;
     int64_t tasks = int64_t(tiles) * p.items_count;
     int last_expert = -1;
     bool finite = false;
     auto lut = reinterpret_cast<Entry<Wide>*>(smem);
     Task first_task, end_task;
-    if constexpr (CacheX) {
+    if constexpr (DenseSplit) {
+        first_task = blockIdx.x;
+        end_task = first_task + 1;
+    } else if constexpr (CacheX) {
         int block = int(blockIdx.x), item = block / per_item, within = block % per_item;
         first_task = item * tiles + within * chunk + min(within, extra);
         end_task = first_task + chunk + (within < extra);
@@ -467,7 +478,7 @@ __global__ __launch_bounds__(threads) void project(Params p, int per_item, int c
                         }
                     if ((CacheX ? off != 0 : off >= item.end - item.first) || n >= p.rows) continue;
                     int pos = CacheX ? item.first : item.first + off;
-                    if (p.splits == 1) output<Proj>(p, item, residual, pos, n, acc[0][m][j], acc[Proj-1][m][j], low[0], low[Proj-1]);
+                    if (!DenseSplit && p.splits == 1) output<Proj>(p, item, residual, pos, n, acc[0][m][j], acc[Proj-1][m][j], low[0], low[Proj-1]);
                     else {
                     #pragma unroll
                         for (int a = 0; a < Proj; ++a) {
@@ -479,7 +490,7 @@ __global__ __launch_bounds__(threads) void project(Params p, int per_item, int c
                     }
                 }
             }
-            if (p.splits > 1) {
+            if (DenseSplit || p.splits > 1) {
                 __shared__ int last;
                 __syncthreads();
                 if (!threadIdx.x) {
@@ -496,17 +507,17 @@ __global__ __launch_bounds__(threads) void project(Params p, int per_item, int c
     }
 }
 
-template<int Proj, int RT, bool Half, bool Dump, bool Wide, bool Extended, bool CacheX = false>
+template<int Proj, int RT, bool Half, bool Dump, bool Wide, bool Extended, bool CacheX = false, bool DenseSplit = false>
 cudaError_t launch(const Params& p, cudaStream_t stream, int* capacity = nullptr) {
     int smem = (CacheX ? p.ks * 32 * sizeof(uint16_t) : 0) + sizeof(Entry<Wide>) * Proj * tab + (shared_act<RT,Half> ? 2 * 32 * RT * 8 * sizeof(uint16_t) : 0);
     if constexpr (CacheX) if (capacity) {
         cudaFuncAttributes attr;
-        auto err = cudaFuncGetAttributes(&attr, project<Proj,RT,Half,Dump,Wide,Extended,CacheX>);
+        auto err = cudaFuncGetAttributes(&attr, project<Proj,RT,Half,Dump,Wide,Extended,CacheX,DenseSplit>);
         if (err != cudaSuccess) return err;
         if (smem > attr.maxDynamicSharedSizeBytes) { *capacity = 0; return cudaSuccess; }
     }
     if (capacity)
-        return cudaOccupancyMaxActiveBlocksPerMultiprocessor(capacity, project<Proj,RT,Half,Dump,Wide,Extended,CacheX>, threads, smem);
+        return cudaOccupancyMaxActiveBlocksPerMultiprocessor(capacity, project<Proj,RT,Half,Dump,Wide,Extended,CacheX,DenseSplit>, threads, smem);
     int64_t blocks = int64_t(row_tiles(p.rows)) * p.items_count;
     if (blocks < 1 || blocks > INT32_MAX || p.splits < 1 || p.splits > p.ks) return cudaErrorInvalidValue;
     int grid = p.splits == 1 && !Dump && blocks > p.workers ? p.workers : int(blocks);
@@ -519,7 +530,7 @@ cudaError_t launch(const Params& p, cudaStream_t stream, int* capacity = nullptr
         chunk = tiles / per_item;
         extra = tiles % per_item;
     }
-    project<Proj,RT,Half,Dump,Wide,Extended,CacheX><<<dim3(grid, p.splits), threads, smem, stream>>>(p, per_item, chunk, extra);
+    project<Proj,RT,Half,Dump,Wide,Extended,CacheX,DenseSplit><<<dim3(grid, p.splits), threads, smem, stream>>>(p, per_item, chunk, extra);
     return cudaGetLastError();
 }
 
@@ -637,6 +648,8 @@ cudaError_t dispatch(const Params& p, int rt, bool half, cudaStream_t stream, in
 template<bool Extended>
 cudaError_t select(const Params& p, int mode, int rt, bool half, bool routed, int single_ks, cudaStream_t stream, int* capacity) {
     if (single_ks) return launch<2,1,true,false,false,Extended,true>(p, stream, capacity);
+    if constexpr (!Extended) if (mode == 0 && rt == 4 && half && !routed && p.splits > 1)
+        return launch<2,4,true,false,false,false,false,true>(p, stream, capacity);
     if (mode == 0) return dispatch<2,false,Extended>(p, rt, half, stream, capacity);
     if (mode == 2 && routed) return dispatch<1,true,Extended>(p, rt, half, stream, capacity);
     if (mode == 2) return dispatch<1,false,Extended>(p, rt, half, stream, capacity);
@@ -667,9 +680,10 @@ extern "C" int sm86_widen_table(uint32_t* out, cudaStream_t stream) {
     return cudaGetLastError();
 }
 
-extern "C" int sm86_capacity(int mode, int rt, int half, int routed, int extended, int single_ks, int* blocks) {
+extern "C" int sm86_capacity(int mode, int rt, int half, int routed, int extended, int single_ks, int splits, int* blocks) {
     Params p{};
     p.ks = single_ks;
+    p.splits = splits;
     return (extended ? select<true> : select<false>)(p, mode, rt, half, routed, single_ks, nullptr, blocks);
 }
 
