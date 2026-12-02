@@ -10415,12 +10415,18 @@ initial plan.
 PR runs use 45 minutes and post-merge runs use 55 minutes.
 Since 2026-11-16 the post-merge record runs every 6 hours when master moved, and on manual dispatch,
 over a 7-hour window of merges; a red window is bisected per merge with `--failed`.
-Only gate fallback permits six concurrent shard runs per controller,
-each with `--jobs=16`; all other paths stay serial.
+A change to `tests/conftest.py` takes the full amd64 fallback because every CPU test reads it.
+Impacted PRs use the initial runner until the selected tests exceed one full shard's count or estimated duration.
+Larger selections use up to six duration-balanced shards with the PR cache settings.
+The plan binds the base, head and ordered assignments to one digest. Each impacted test and build label belongs to exactly one shard.
+The controller checks that coverage before it merges the verdicts.
+If a selected runner fails before reporting its assignment, the controller reports its error with the requested shard index.
+Each runner uses `--jobs=16`. Post-merge shards run in order.
 Mergify uses `mode: serial` and checks up to two drafts (`max_parallel_checks: 2`).
-Each default draft has up to four PRs (`batch_size: 4`) and includes earlier batches; PRs touching `tools/ci/gate_quarantine.json` use a preceding `quarantine` queue rule with `batch_size: 1` so quarantine-only policy checks stay isolated from code PRs.
+Each draft includes earlier batches. A default batch has up to four PRs (`batch_size: 4`).
+PRs that change `tools/ci/gate_quarantine.json` match the preceding `quarantine` queue rule and form one-PR batches (`batch_size: 1`).
 Mergify retries failed checks once (`max_checks_retries: 1`). Each check has a 30-minute timeout.
-Two fallback gates can run twelve shards. Excess demand queues on executors.
+Two parallel batch checks can run up to twelve shards. Excess demand queues on executors.
 Six shards (Rob, 2026-11-06) aim for at most 25 minutes per shard inside the 30-minute queue timeout. If six shards exceed 45 minutes, report completed/total targets, wall time and
 scheduling-wait share per shard; do not raise the timeout or rerun. Agent/development admission stays
 operationally limited to one run per repo. No shared GitHub job group is added.

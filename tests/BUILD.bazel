@@ -1336,6 +1336,7 @@ ts_py_library(
         "//tools/bazel:requirements.py",
         "//tools/bazel:requirements.txt",
         "//tools/bazel:test_inputs.bzl",
+        "//tools:ci/full_target_durations.json",
         "//tools:ci/gate_prismaquant_requirements.txt",
         "//tools:ci/gate_quarantine.json",
         "//tools:ci/gate_requirements.txt",
@@ -1349,6 +1350,7 @@ ts_py_library(
         "//tools:ci/gate_run",
         "//tools:ci/gate_select",
         "//tools:ci/remote_gate",
+        ":conftest",
         ":test_wire_lib",
     ],
 )
