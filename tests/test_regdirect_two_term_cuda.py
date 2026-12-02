@@ -111,9 +111,9 @@ def test_class_dispatch_consumes_both_terms(operands):
     rw = torch.rand(ids.shape, generator=gen, device=device)
     rows = ids.shape[0] if mode == 0 else ids.numel()
     x = torch.randn(rows, stack.k, device=device, generator=gen).bfloat16()
-    payload = kernel.payload(mode, stack, len(ids))
-    params = {"regdirect": {mode: payload}}
-    geom = kernel.geometry(mode, len(ids), payload)
+    planes = stack.planes()
+    params = {"regdirect": {mode: planes}}
+    geom = kernel.geometry(mode, len(ids), planes)
     routing = rf._routing_tables(ids, rw, 3, device, (geom.superblock,))
     options = dict(a_row_mode=int(mode == 2), mul_weight=weighted, limit=1.5)
     out = torch.empty(routing.routes, stack.rows, dtype=torch.bfloat16, device=device)
@@ -125,7 +125,8 @@ def test_class_dispatch_consumes_both_terms(operands):
     want = torch.empty_like(out)
     def direct(**kw):
         stack.launch(geom, rr.with_zero_row(hi), sh, routing.offsets, routing.flat_sorted, routing.rw_sorted,
-                     routing.superblocks(geom.superblock), 0, 3, want, *payload[-2:], top_k=2, **options, **kw)
+                     routing.superblocks(geom.superblock), 0, 3, want, *rr.scratch(geom, 3, routing.routes, device),
+                     top_k=2, **options, **kw)
     direct()
     assert not torch.equal(out, want)
     direct(x_lo=rr.with_zero_row(lo), a_scale_lo=sl)
