@@ -144,15 +144,19 @@ def test_the_runner_points_box_artifacts_at_an_installed_prismaquant(
 @pytest.mark.parametrize('target,required_input', [
     ('//tests:test_bazel_gate', '//tools/bazel:BUILD.bazel'),
     ('//tests:test_seeded_breaks', '//tests:BUILD.bazel'),
+    *((f'//tests:{name}', '//src/tessera:_dev/source_dependencies') for name in (
+        'test_bazel_build', 'test_graph_impact', 'test_kernel_shape_guards')),
 ])
-def test_build_contract_readers_declare_the_files_they_open(target, required_input):
+def test_build_contract_readers_declare_their_inputs(parity, target, required_input):
     import ast
+    targets = {f"//tests:{item['name']}" for item in parity.parse_targets((ROOT / 'tests/BUILD.bazel').read_text())}
+    assert {target, target + '.bytes'} <= targets
     tree = ast.parse((ROOT / 'tools/bazel/test_inputs.bzl').read_text())
-    table = next(node.value for node in tree.body if isinstance(node, ast.Assign)
-                 and any(isinstance(name, ast.Name) and name.id == 'TEST_INPUTS'
-                         for name in node.targets))
+    assignments = {name.id: node.value for node in tree.body if isinstance(node, ast.Assign)
+                   for name in node.targets if isinstance(name, ast.Name)}
+    table = assignments['TEST_INPUTS']
     entry = next((value for key, value in zip(table.keys, table.values)
                   if ast.literal_eval(key) == target), None)
-    data = [] if entry is None else next(ast.literal_eval(field.value)
-                                        for field in entry.keywords if field.arg == 'data')
-    assert required_input in data, f'{target} must carry its BUILD file read in both runfiles lanes'
+    items = [] if entry is None else next(field.value.elts for field in entry.keywords if field.arg == 'data')
+    data = [ast.literal_eval(assignments[item.id] if isinstance(item, ast.Name) else item) for item in items]
+    assert required_input in data, f'{target} must declare {required_input} in both test lanes'
