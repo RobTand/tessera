@@ -1531,6 +1531,7 @@ ts_py_library(
         "//experiments:results/glm53_requal_v68_e2m1_census.json",
         "serving/csrc/mhc_fused.cu",
         "serving/csrc/mla_prefill_mg.cu",
+        "serving/csrc/multi_term_nvfp4.cu",
         "serving/csrc/routed_fused_window.cu",
         "serving/csrc/window_gemv.cu",
         "serving/fp8_gemv.py",
@@ -1539,6 +1540,7 @@ ts_py_library(
         "serving/moe_route.py",
         "serving/nvfp4_moe_route.py",
         "serving/runtime_contract.json",
+        "serving/stock_nvfp4_t2.py",
     ],
     deps = [
         ":__init__",

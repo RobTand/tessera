@@ -383,8 +383,8 @@ class Evidence:
         if reader and CONTRACT in self.file_set:
             contract = json.loads((self.root / CONTRACT).read_text())
             extensions = contract.get('native_extensions', [])
-            overrides = contract.get('stock_kernel_overrides', [])
-            libraries = [*extensions, *(entry['library'] for entry in overrides if entry['library'])]
+            overrides = contract.get('stock_kernel_overrides', []) + contract.get('stock_activation_overrides', [])
+            libraries = [*extensions, *(entry['library'] for entry in overrides if entry.get('library'))]
             reader.paths.add(CONTRACT)
             reader.paths.update(self.file_set.intersection(SERVING + library['source'] for library in libraries))
             for entry in [*extensions, *overrides]:

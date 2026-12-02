@@ -119,4 +119,4 @@ The v73 receipts are under `/mnt/shared/flux-jobs/prismaquant-tessera-2189-MSrSy
 `extensions/` holds the loaded library. `emit/row-terms.json` holds the generated v3 vectors.
 `parity/` holds the Wave 6, instrumented hook and packaged output hashes and counters.
 `RESULTS.md` records the pushed commit, final populations and job verdicts.
-The joined amd64 run includes both native-extension census targets. [Uncached v73 BuildBuddy invocation](https://app.buildbuddy.io/invocation/c246a8f8-ac0f-406d-be68-cf5b27bba141)
+The joined amd64 run includes both native-extension census targets. [Uncached v73 BuildBuddy invocation](https://app.buildbuddy.io/invocation/531ae62c-b597-4d2b-8972-93c5ee3e3b05)
