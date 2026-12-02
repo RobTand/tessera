@@ -906,7 +906,7 @@ ts_py_library(
         ":__init__",
         ":alphabet",
         ":serving/__init__",
-        ":serving/stock_nvfp4_native",
+        ":serving/nvfp4_quant",
     ],
 )
 
@@ -2022,6 +2022,19 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "serving/nvfp4_quant",
+    srcs = [
+        "serving/nvfp4_quant.py",
+    ],
+    deps = [
+        ":__init__",
+        ":serving/__init__",
+        ":serving/backend",
+        ":serving/ext",
+    ],
+)
+
+ts_py_library(
     name = "serving/nvfp4_route",
     srcs = [
         "serving/nvfp4_route.py",
@@ -2164,8 +2177,8 @@ ts_py_library(
     deps = [
         ":__init__",
         ":serving/__init__",
-        ":serving/backend",
         ":serving/ext",
+        ":serving/nvfp4_quant",
     ],
 )
 
