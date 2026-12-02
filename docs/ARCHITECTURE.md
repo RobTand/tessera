@@ -6211,12 +6211,16 @@ sync: the host sat in `cudaStreamSynchronize` 80-85 % of a pass while the GPU
 ran 87-90 % busy and every batch started from an empty queue. When a caller requests the SSE, `viterbi_window_fused` adds each chunk's fp32 sum to a float64
 device scalar in chunk order and reads the result once, returning the reference
 float bit for bit. With `want_sse=False` (as used by `_run_joined`),
-`viterbi_window_fused` skips the scalar allocation, chunk sums and host read. `columns_of`
+`viterbi_window_fused` skips the scalar allocation, chunk sums and host read,
+and the non-CPU torch reference chain in `encode.viterbi_window` likewise skips
+its per-chunk `float(final.sum())` reduction and host read. `columns_of`
 uploads through pinned memory. The blocks' launches queue behind each other
 and the host runs ahead until the pass's refit reads its floats.
-`tests/test_encode_host_sync_contract.py` pins it: a Viterbi call that
-discards its cost makes no host sync, one that reads it makes one, and an
-LDLQ encode makes the same number of syncs at eight blocks as at two.
+`tests/test_encode_host_sync_contract.py` pins the fused path (a Viterbi call
+that discards its cost makes no host sync, one that reads it makes one, and an
+LDLQ encode makes the same number of syncs at eight blocks as at two), and
+`tests/test_window_viterbi_cpu.py` pins the non-CPU torch reference chain on
+`meta` tensors.
 
 **A window span's rates run concurrently (2026-09-27, tessera#668).** At a
 mixed-rate window rung -- BF16_K1 at q256 1088 or 1152, where every 32-column
