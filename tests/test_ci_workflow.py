@@ -389,3 +389,64 @@ def test_pr_branch_reads_shell_syntax_as_data(tmp_path):
     done = _run_branch_check(tmp_path, "tessera-123", body)
     assert done.returncode == 0, done.stdout + done.stderr
     assert not marker.exists()
+
+
+def test_gate_cancellation_uses_the_admitting_steps_record():
+    workflow = (WORKFLOWS / 'gate.yml').read_text()
+    for job, step_id in [('bazel', 'gate'), ('post-merge', 'full')]:
+        steps = _job_block(workflow, job).split('\n      - ')
+        index = next(i for i, step in enumerate(steps) if step.startswith(f'id: {step_id}\n'))
+        submit, cancel = steps[index:index + 2]
+        assert 'REMOTE_SHARDS: ${{ runner.temp }}/remote-shards.txt' in submit
+        assert cancel.startswith('name: Cancel own Remote Bazel shards\n')
+        assert ("if: ${{ !success() && (github.event_name != 'pull_request' || "
+                "github.event.pull_request.head.repo.full_name == github.repository) }}") in cancel
+        assert 'REMOTE_SHARDS: ${{ runner.temp }}/remote-shards.txt' in cancel
+        assert 'BUILDBUDDY_API_KEY: ${{ secrets.BUILDBUDDY_API_KEY }}' in cancel
+        assert 'python3 tools/ci/remote_gate.py cancel --record "$REMOTE_SHARDS"' in cancel
+
+
+def test_closed_gate_cancels_only_its_own_active_runs(monkeypatch):
+    from textwrap import dedent
+    path = WORKFLOWS / 'cancel-closed-gate.yml'
+    assert path.is_file(), 'missing closed-PR gate cancellation workflow'
+    text = path.read_text()
+    assert re.search(r"^'on':\n  pull_request:\n    types: \[closed\]\n\n\S", text, re.M)
+    assert re.search(r"^permissions:\n  actions: write\n\n\S", text, re.M)
+    assert 'uses:' not in text and 'pull_request_target' not in text
+    assert text.count('    if: github.event.pull_request.head.repo.full_name == github.repository\n') == 1
+    assert 'GH_TOKEN: ${{ github.token }}' in text
+    assert 'HEAD_SHA: ${{ github.event.pull_request.head.sha }}' in text
+    assert 'HEAD_BRANCH: ${{ github.event.pull_request.head.ref }}' in text
+    assert 'PR_NUMBER: ${{ github.event.pull_request.number }}' in text
+    assert 'shell: python' in text
+    script = dedent(text.split('        run: |\n')[1])
+    assert '${{' not in script
+    repo, branch, sha = 'org/repo', 'mergify/merge-queue/hash', 'a' * 40
+    for k, v in dict(GITHUB_REPOSITORY=repo, HEAD_BRANCH=branch, HEAD_SHA=sha, PR_NUMBER='7', CLOSED_AT='2026-12-02T05:38:00Z').items():
+        monkeypatch.setenv(k, v)
+    common = dict(head_repository={'full_name': repo}, head_branch=branch, head_sha=sha,
+                  event='pull_request', pull_requests=[], status='in_progress', created_at='2026-12-02T05:00:00Z')
+    rows = [dict(common, id=1), dict(common, id=2, status='queued', pull_requests=[{'number': 7}]),
+            dict(common, id=3, status='completed'), dict(common, id=4, head_repository={'full_name': 'fork/repo'}),
+            dict(common, id=5, pull_requests=[{'number': 8}]), dict(common, id=6, created_at='2026-12-02T06:00:00Z'),
+            dict(common, id=7, head_branch='different'), dict(common, id=8, head_sha='b' * 40),
+            dict(common, id=9, event='workflow_dispatch'), dict(common, id=10, status='pending')]
+    posts = []
+    def gh(command, **kwargs):
+        assert command[:2] == ['gh', 'api']
+        endpoint = next(arg for arg in command if arg.startswith('repos/'))
+        if endpoint.endswith('/runs'):
+            assert endpoint == 'repos/org/repo/actions/workflows/gate.yml/runs'
+            assert {'--paginate', '--slurp', 'event=pull_request', f'branch={branch}', f'head_sha={sha}'} <= set(command)
+            return subprocess.CompletedProcess(command, 0, json.dumps([{'workflow_runs': rows[:1]},
+                                                                       {'workflow_runs': rows[1:]}]))
+        assert 'POST' in command and '--include' in command
+        posts.append(endpoint)
+        return subprocess.CompletedProcess(command, 1 if len(posts) == 1 else 0,
+                                          'HTTP/2.0 409 Conflict\n' if len(posts) == 1 else 'HTTP/2.0 202 Accepted\n')
+
+    monkeypatch.setattr(subprocess, 'run', gh)
+    exec(compile(script, str(path), 'exec'), {})
+    assert posts == [f'repos/org/repo/actions/runs/{i}/cancel' for i in (1, 2, 10)]
+    assert '    timeout-minutes: 5' in _job_block(text, 'cancel')
