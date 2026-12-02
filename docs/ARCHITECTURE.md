@@ -6666,6 +6666,7 @@ A 64-row superblock holds 32 logical routes. A partial superblock executes both 
 The rate-8 gate/up launch still requests 93,648 bytes of dynamic shared memory.
 
 The consumer multiplies each FP32 dot by its role's weight global and the reciprocal of its term's row multiplier in FP64.
+It processes one accumulator fragment at a time to keep the FP64 epilogue in registers.
 It adds the terms before direct BF16 rounding. Weighted down applies the route weight before rounding the route.
 Split-K stores an FP32 pair per output and reduces both partners in split order before scaling.
 Routed T2 quantizes the BF16 SwiGLU output again before down. Token reduction keeps its fixed route order.

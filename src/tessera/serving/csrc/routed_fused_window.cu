@@ -3143,18 +3143,30 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_fp4_kernel(const Para
                         double inv0 = __drcp_rn(double(p.globals[ar]));
                         double inv1 = __drcp_rn(double(p.globals[(long)p.rows_x + ar]));
                         double rw = !DENSE && p.mul_weight ? p.rw_sorted[pos] : 1.;
-                        #pragma unroll
+                        // Select one register fragment at a time. Unrolling its FP64 epilogue spills on SM121.
+                        #pragma unroll 1
                         for (int t = 0; t < (MODE == 0 ? 4 : 8); ++t) {
+                            float4 dots{}, up{};
+                            #pragma unroll
+                            for (int tile = 0; tile < (MODE == 0 ? 4 : 8); ++tile) {
+                                if (t == tile) {
+                                    dots = make_float4(acc[mi][tile][0], acc[mi][tile][1],
+                                                       acc[mi][tile][2], acc[mi][tile][3]);
+                                    if constexpr (MODE == 0)
+                                        up = make_float4(acc[mi][tile + 4][0], acc[mi][tile + 4][1],
+                                                         acc[mi][tile + 4][2], acc[mi][tile + 4][3]);
+                                }
+                            }
                             long col = MODE == 2 ? (long)nb * BN + 64 * nw + 8 * t + 2 * q4
                                 : (long)(t >> 2) * p.inter + (long)nb * HALF_ROWS + 32 * nw + 8 * (t & 3) + 2 * q4;
                             if (DENSE && col >= p.N) continue;
                             uint32_t pair = 0;
                             #pragma unroll
                             for (int c = 0; c < 2; ++c) {
-                                uint16_t y = paired_bits(acc[mi][t][c], acc[mi][t][2 + c],
+                                uint16_t y = paired_bits(c ? dots.y : dots.x, c ? dots.w : dots.z,
                                     t < 4 ? rat0 : rat1, inv0, inv1, rw, p.executed, col == 0 && c == 0);
                                 if constexpr (MODE == 0) {
-                                    uint16_t u = paired_bits(acc[mi][t + 4][c], acc[mi][t + 4][2 + c],
+                                    uint16_t u = paired_bits(c ? up.y : up.x, c ? up.w : up.z,
                                                              rat1, inv0, inv1, 1., nullptr, false);
                                     y = swiglu_bits(bf16_bits_to_f32(y), bf16_bits_to_f32(u), p.limit);
                                 }
@@ -4056,6 +4068,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.attr("VALUE_A_PREFETCH") = VALUE_A_PREFETCH;
 #else
     // The E2M1 family's library: its own entries and geometry.
+    m.attr("BM_T2") = fp4::BM_T2;
     m.def("quantize_t2", &fp4::quantize_t2);
     m.def("routed_fused_forward_fp4", &routed_fused_forward_fp4<>);
     m.def("routed_fused_forward_fp4_t2", &routed_fused_forward_fp4<torch::Tensor, std::optional<torch::Tensor>>);
