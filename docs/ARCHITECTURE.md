@@ -861,8 +861,9 @@ in `src/tessera/serving/csrc/rdna_regdirect_common.cuh` (`make_split_cost_spec` 
 `paired = false` and `choose_splits<Routed>`, using full resident `split_capacity`
 and `partial_cost_den(gfx11)`). When all routes fit one activation tile (`routes <= bm`),
 the host plans a routed call for one active expert; for `routes > bm`, the host plans
-on the upper tile bound. Both the projection kernel and `reduce_splits` invoke
-`routed_live_splits` (guarded by `splits > 1`, calling division-free `choose_splits<true>`
+on the upper tile bound. The projection kernel and all Split-K reducers
+(`reduce_splits`, `reduce_splits_quant`, and `reduce_splits_token_sum`) invoke
+`routed_live_splits` (guarded by `splits > 1`, or launched only when planned splits exceed one for `reduce_splits_token_sum`, calling division-free `choose_splits<true>`
 with the host `make_split_cost_spec` parameters capped at `max_splits = planned_splits`) on the live expert prefix.
 `tessera.rdna_regdirect_a4` stages and SHA-256 hashes `rdna_regdirect_common.cuh`
 and `rdna_quant.cuh` alongside `rdna_regdirect_a4.{cu,cuh}` and `rdna_wmma.cuh`. Unified single-pass
