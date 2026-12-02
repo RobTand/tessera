@@ -2625,6 +2625,25 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "sm86/audit_mhc",
+    srcs = [
+        "sm86/audit_mhc.py",
+    ],
+    deps = [
+        "//src/tessera:__init___cycle",
+        "//src/tessera:bf16_route_cycle",
+        "//src/tessera:serving/__init__",
+    ],
+)
+
+ts_py_library(
+    name = "sm86/probe_sm86",
+    srcs = [
+        "sm86/probe_sm86.py",
+    ],
+)
+
+ts_py_library(
     name = "step4_cache_preflight",
     srcs = [
         "step4_cache_preflight.py",
