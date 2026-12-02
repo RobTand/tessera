@@ -22,10 +22,25 @@ dtypes = (torch.bfloat16, torch.float16, torch.float32)
     (torch.ones(2, 3).T, "contiguous"),
 ])
 def test_invalid_input(x, reason):
-    from tessera.two_term_fp8_cuda import quantize_e4m3_two_term_cuda
+    from tessera.two_term_fp8_cuda import quantize_e4m3_two_term_cuda, supports
 
+    assert not supports(x)
     with pytest.raises(ValueError, match=reason):
         quantize_e4m3_two_term_cuda(x)
+
+
+@cuda
+@pytest.mark.parametrize(("view", "reason"), [
+    (lambda x: x.expand(2**31 - 1, 1), "padded rows exceed the CUDA grid limit"),
+    (lambda x: x.to_sparse(), "expected a strided activation"),
+], ids=("padded-row-limit", "sparse"))
+def test_cuda_refuses_unsupported_layout_or_rows(view, reason):
+    from tessera import two_term_fp8_cuda
+
+    x = view(torch.ones(1, 1, device="cuda"))
+    with pytest.raises(ValueError, match=reason):
+        two_term_fp8_cuda.quantize_e4m3_two_term_packed(x, pad_zero_row=True)
+    assert two_term_fp8_cuda.supports(x, pad_zero_row=True) is False
 
 
 def check_bytes(result, x, pad):
