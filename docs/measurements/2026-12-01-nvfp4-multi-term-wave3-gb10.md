@@ -4,18 +4,47 @@ Cold eight-expert gate/up reached 182.14 GB/s at T1 and 191.67 GB/s at T2. The T
 
 ## Verification
 
-The Wave 2 base was `84b02d8a`. The Wave 3 test commit was `f65f456d`. The test inputs include a BF16 subnormal, negative zero, a midpoint, and a group with a peak of 2688. Each of the four nonfinite tests starts a new CUDA process. The mutation control removed the finite-input check from the pair kernel and wrote zero in both code packing paths. The edge tests failed at the packed-plane comparison for all 12 width and term combinations. All four nonfinite subprocesses then exited with status zero, which failed their exit-status check. Wave 2 already implemented the behavior under test. The log gives the failure line for each mutation case. [Mutation log](/mnt/shared/flux-jobs/tessera-wave3-lEHlI7eu/mutation/pytest.log)
+The Wave 2 base was `84b02d8a`. The shipped test file includes the follow-up edits through `470c295d9a9a9c54aaa9a0c38dad4407c08ea003`. The test inputs include a BF16 subnormal, negative zero, a midpoint, and a group with a peak of 2688. The 12 nonfinite cases each start a new process. They cover NaN, positive infinity and negative infinity in both lanes at both specialized widths. The mutation control removed the finite-input check from the pair kernel and wrote zero in both code packing paths. The edge tests failed at the packed-plane comparison for all 12 width and term combinations. In that earlier four-case control, all four nonfinite subprocesses then exited with status zero, which failed their exit-status check. Wave 2 already implemented the behavior under test. The log gives the failure line for each mutation case. [Mutation log](/mnt/shared/flux-jobs/tessera-wave3-lEHlI7eu/mutation/pytest.log)
 
-On the retained kernel commit `edb9f356`, the NVIDIA GB10 scoped strict-CUDA run passed 115 tests. It skipped zero tests and had zero uncollected modules. The allocator recorded device use in 96 test calls. The seeded probe matched all 5,616 outputs. The captured expert probe matched the accepted reference for all 196,608 outputs. Both probes used direct FP64-to-BF16 rounding. The job exited with status zero. [Strict-CUDA log](/mnt/shared/flux-jobs/tessera-wave3-lEHlI7eu/published-exact/stdout) · [Seeded outputs](/mnt/shared/flux-jobs/tessera-wave3-lEHlI7eu/published-exact/rounding.json) · [Captured outputs](/mnt/shared/flux-jobs/tessera-wave3-lEHlI7eu/published-exact/compared.json)
+On GB10 the expanded strict-CUDA suite passed 123 tests with zero skips and zero uncollected modules. The allocator recorded device use in 96 test calls. The final-HEAD receipt records the full commit ID. [Commit](/mnt/shared/flux-jobs/tessera-wave3-lEHlI7eu/review-head-gpu/source-commit) · [Strict-CUDA population](/mnt/shared/flux-jobs/tessera-wave3-lEHlI7eu/review-head-gpu/surface.json)
 
-The generated BUILD check and five BuildBuddy targets passed. The amd64 CUDA test target skipped 101 cases with reason `requires GB10 SM121 NVFP4 MMA` and had zero uncollected modules. The two byte targets each had zero skips and two uncollected modules. Their interpreter had no torch. Each omitted the D30 memory-guard module and its corresponding multi-term test module. The Flux job exited with status zero. [BuildBuddy invocation](https://app.buildbuddy.io/invocation/f65bba27-4fb4-4b8f-acc9-35a6ebe98904) · [CPU log](/mnt/shared/flux-jobs/tessera-wave3-lEHlI7eu/published-cpu/buildbuddy.log)
+Three scratch controls exercised the new assertions. Each log identifies the test and the first failed check.
+
+Swapping CPU and GPU nibble order preserved plane equality. All eight specialized-width cases failed at the independent byte pin. [Log](/mnt/shared/flux-jobs/tessera-wave3-lEHlI7eu/review-controls/bytes.log)
+
+```text
+E   assert [2, 36] == [32, 66]
+```
+
+Routing both widths to the row kernel preserved the nonzero exit. All 12 cases failed at the diagnostic check. [Log](/mnt/shared/flux-jobs/tessera-wave3-lEHlI7eu/review-controls/stderr.log)
+
+```text
+E   AssertionError: /scratch/src/tessera/serving/csrc/multi_term_nvfp4.cu:88: quantize_row: block: [0,0,0], thread: [0,0,0] Assertion `isfinite(v) && "x must be finite"` failed.
+```
+
+Removing the low-lane finiteness check let all six even-index inputs return normally. All six odd-index cases still passed. [Log](/mnt/shared/flux-jobs/tessera-wave3-lEHlI7eu/review-controls/low.log)
+
+```text
+E   AssertionError: assert 0 != 0
+```
+
+The seeded probe matched all 5,616 outputs. The captured expert probe matched the accepted reference for all 196,608 outputs. Both probes used direct FP64-to-BF16 rounding. The job exited with status zero. [Strict-CUDA log](/mnt/shared/flux-jobs/tessera-wave3-lEHlI7eu/published-exact/stdout) · [Seeded outputs](/mnt/shared/flux-jobs/tessera-wave3-lEHlI7eu/published-exact/rounding.json) · [Captured outputs](/mnt/shared/flux-jobs/tessera-wave3-lEHlI7eu/published-exact/compared.json)
+
+The original report at `5d1de64c9cc1359734e6fd9a3e99f67c24aae89a` passed the issue-reference check. At the revised report tip, the CPU job runs the generated BUILD check and all five BuildBuddy targets with cached test results disabled. The amd64 CUDA target has 109 cases with skip reason `requires GB10 SM121 NVFP4 MMA` and zero uncollected modules. Each no-torch byte target omits the D30 memory-guard module and its corresponding multi-term test module. The final receipt identifies the exact checkout. [Commit](/mnt/shared/flux-jobs/tessera-wave3-lEHlI7eu/review-head-cpu/source-commit) · [BuildBuddy invocation and verdict](/mnt/shared/flux-jobs/tessera-wave3-lEHlI7eu/review-head-cpu/client.log) · [CPU log](/mnt/shared/flux-jobs/tessera-wave3-lEHlI7eu/review-head-cpu/buildbuddy.log)
+
 The eight-shard byte audit passed all 18 CPU tests. Every shard reported zero skips and zero uncollected modules. The Flux job exited with status zero. [BuildBuddy audit](https://app.buildbuddy.io/invocation/2c0a874e-f32a-4053-91f9-5a97c203f040) · [Shard logs](/mnt/shared/flux-jobs/tessera-wave3-lEHlI7eu/audit/buildbuddy.log)
+
+## Off-task cleanups
+
+- `2e7f1fd4` names the two-sector prefetch stride.
+- `e32fe552` removes the unused Python capacity binding.
+- `53fa5862` anchors the invalid-q diagnostic to `^q must`.
 
 ## Kernel experiments
 
 Each projection screen used the eight captured experts on sparklina. An external CUDA event excluded the L2 flush. Each cell below gives the fastest median among the launch configurations in that row. The warm quantizer screens used four routes. These tables report operator latency. The ABBA timing receipts include the power and copy measurements.
 
-| Projection experiment | Gate/up T2 µs | Down T2 µs | Source and samples |
+| Projection experiment | Gate/up T2 µs | Down T2 µs | Source |
 | --- | ---: | ---: | --- |
 | Two or three weight fragments loaded together | 359.94 | 126.98 | [variants/d2.json](/mnt/shared/flux-jobs/tessera-wave3-lEHlI7eu/variants/d2.json) · [variants/d3.json](/mnt/shared/flux-jobs/tessera-wave3-lEHlI7eu/variants/d3.json) |
 | Two- or three-slot register ring with L2 eviction hints | 302.91 | 137.66 | [ring/d2.json](/mnt/shared/flux-jobs/tessera-wave3-lEHlI7eu/ring/d2.json) · [ring/d3.json](/mnt/shared/flux-jobs/tessera-wave3-lEHlI7eu/ring/d3.json) |
@@ -27,9 +56,9 @@ Each projection screen used the eight captured experts on sparklina. An external
 | One bulk L2 prefetch per weight plane and tile | 197.63 | 98.30 | [bulk/single.json](/mnt/shared/flux-jobs/tessera-wave3-lEHlI7eu/bulk/single.json) |
 | Bulk L2 prefetch across one to eight tiles | 195.39 | 99.14 | [lookahead/single.json](/mnt/shared/flux-jobs/tessera-wave3-lEHlI7eu/lookahead/single.json) |
 
-The warp-count sweep used one, two, four, and eight warps per CTA. The one-route specialization and the shared reciprocal both failed to recover the T1 gap. The comparison does not isolate a single cause for that gap.
+Each screen JSON row stores the median of 31 events. The warp-count sweep used one, two, four, and eight warps per CTA. The one-route specialization and the shared reciprocal both failed to recover the T1 gap. The comparison does not isolate a single cause for that gap.
 
-| Four-route quantizer experiment | K=4096 T2 µs | K=1024 T2 µs | Source and samples |
+| Four-route quantizer experiment | K=4096 T2 µs | K=1024 T2 µs | Source |
 | --- | ---: | ---: | --- |
 | Paired BF16 load and alternating shared maxima | 4.16 | 2.30 | [variants/d2.json](/mnt/shared/flux-jobs/tessera-wave3-lEHlI7eu/variants/d2.json) |
 | 16-bit packed stores | 4.23 | 2.44 | [stores/w2.json](/mnt/shared/flux-jobs/tessera-wave3-lEHlI7eu/stores/w2.json) |
@@ -44,7 +73,7 @@ The split quantizer used a cooperative grid barrier for each term. The run check
 
 ## Retained kernel changes
 
-For aligned K=4096 weights, the multi-expert T1 and T2 projection issues two bulk L2 prefetch requests per warp. One request covers codes and one covers group scales. The dispatch checks both addresses for the 16-byte alignment that the instruction requires. Other widths, term counts, and single-expert calls use the Wave 2 projection. The pair quantizer converts two normalized FP32 values into one E2M1 byte with the packed CUDA conversion instruction.
+For aligned K=4096 weights, the multi-expert T1 and T2 projection issues two bulk L2 prefetch requests per warp. One request covers codes and one covers group scales. The dispatch checks both addresses for the 16-byte alignment that the instruction requires. Other widths, term counts, and single-expert calls use the Wave 2 projection. A scale row needs `k % 256 == 0` to guarantee a 16-byte multiple for every tile size. At K=1024 the one-warp bulk screen was within measurement variation (T1 101.18 µs, T2 98.30 µs), and the timing campaign established no bulk win for T3 or T4. The pair quantizer converts two normalized FP32 values into one E2M1 byte with the packed CUDA conversion instruction.
 
 The first candidate selected bulk prefetch inside the projection kernel. It slowed cold gate/up T2 from 203.66 to 218.42 µs. Selecting a separate specialization before launch keeps the original projection code for the other paths. The register-ring and persistent-CTA trials also lost to the baseline. [First candidate results](/mnt/shared/flux-jobs/tessera-wave3-lEHlI7eu/abba/table.md)
 
@@ -112,7 +141,12 @@ The final timing job held all four GPU shares on sparklina and used IMG-N. The j
 | 4096x1024 | baseline | 323.72 | 315.33 | 16.55% |
 | 4096x1024 | candidate | 320.30 | 310.19 | 15.87% |
 
-The timing source was `13facbae`. Its CUDA source and the retained commit have the same SHA-256 digest, `260652bca7375c6db487c5211259035e5d78883ff58293cc69666412935dd747`.
+At K=1024 both arms use the same projection code. Cold latency increased 0.87% at T1 and 0.51% at T2. These observed changes estimate the noise floor for this comparison.
+
+The timing checkout at `special/src` stores commit `13facbae29bae1f68d0f1c9778aefcbc28a5fb10`. Its two SHA-256 digests match the shipped files.
+
+- `multi_term_nvfp4.cu` — `260652bca7375c6db487c5211259035e5d78883ff58293cc69666412935dd747`
+- `multi_term_nvfp4.py` — `3c3a69ec0458ef8de4875ac14c9950f9ce993a739d842ff40eb96d833e85d8ba`
 
 ## Device code
 
