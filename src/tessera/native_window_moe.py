@@ -332,10 +332,7 @@ class WindowUnitAxis:
                   *state, int(rep.n_tiles), str(getattr(rep, "word_layout", "legacy")))
         if self._sizes.get(str(part)):
             return shared
-        schedule = (tuple((rate, rep.rates.count(rate)) for rate in sorted(set(rep.rates)))
-                    if self.family == "e2m1" else tuple(int(r) for r in rep.rates))
-        # E2M1 stores each expert's permutation and descriptors separately.
-        # Equal rate counts and strides do not require equal column placement.
+        schedule = tuple((rate, rep.rates.count(rate)) for rate in sorted(set(rep.rates)))
         return shared + (int(rep.words.numel()), int(rep.runs.shape[0]),
                          schedule, int(rep.tile_words))
 
@@ -348,37 +345,32 @@ class WindowUnitAxis:
         device = words.device
         e2m1 = self.family == "e2m1"
         sizes = self._sizes.get(part)
-        if sizes and len(set(sizes)) != 1:
-            # Exact flat storage for a mixed part (#967): one word stream and
-            # one run table for the whole part, each expert's slice bounded by
-            # the offsets ``finish`` publishes.  The buffers are the SUM of the
-            # declared per-unit sizes -- nothing padded to a common shape, so
-            # the resident bytes are the units' own priced words and runs,
-            # unit for unit.
+        flat = bool(sizes and len(set(sizes)) != 1)
+        if flat:
             word_off, run_off = [0], [0]
-            for w, r in sizes:
-                word_off.append(word_off[-1] + w)
-                run_off.append(run_off[-1] + r)
-            self._offsets[part] = (word_off, run_off)
-            self._flat[part] = True
-            slot = {
-                "words": torch.empty(word_off[-1], dtype=torch.int32, device=device),
-                "runs": torch.empty((run_off[-1], 4), dtype=torch.int32, device=device),
-                "scale": (torch.zeros(0, dtype=torch.float32, device=device) if e2m1
-                          else torch.empty((e, rows), dtype=torch.float32, device=device)),
-                "perm": torch.empty((e, cols), dtype=torch.int32, device=device),
-                "init": torch.empty((e, cols), dtype=torch.int32, device=device),
-            }
+            for width, count in sizes:
+                word_off.append(word_off[-1] + width)
+                run_off.append(run_off[-1] + count)
+            last_start, max_width = word_off[-2], max(w for w, _ in sizes)
+            word_shape, run_shape = (word_off[-1],), (run_off[-1], 4)
         else:
-            self._flat[part] = False
-            slot = {
-                "words": torch.empty((e, words.numel()), dtype=torch.int32, device=device),
-                "runs": torch.empty((e, int(runs.shape[0]), 4), dtype=torch.int32, device=device),
-                "scale": (torch.zeros(0, dtype=torch.float32, device=device) if e2m1
-                          else torch.empty((e, rows), dtype=torch.float32, device=device)),
-                "perm": torch.empty((e, cols), dtype=torch.int32, device=device),
-                "init": torch.empty((e, cols), dtype=torch.int32, device=device),
-            }
+            max_width = words.numel()
+            last_start = (e - 1) * max_width
+            word_shape, run_shape = (e, max_width), (e, runs.shape[0], 4)
+        for field, value in (("word_off", last_start), ("total_words", max_width)):
+            if value > torch.iinfo(torch.int32).max:
+                raise GrammarError(f"{part} {field} {value} exceeds int32")
+        if flat:
+            self._offsets[part] = (word_off, run_off)
+        self._flat[part] = flat
+        slot = {
+            "words": torch.empty(word_shape, dtype=torch.int32, device=device),
+            "runs": torch.empty(run_shape, dtype=torch.int32, device=device),
+            "scale": (torch.zeros(0, dtype=torch.float32, device=device) if e2m1
+                      else torch.empty((e, rows), dtype=torch.float32, device=device)),
+            "perm": torch.empty((e, cols), dtype=torch.int32, device=device),
+            "init": torch.empty((e, cols), dtype=torch.int32, device=device),
+        }
         empty_u8 = torch.zeros(0, dtype=torch.uint8, device=device)
         if self.family == "value":
             slot["table"] = torch.empty((e, unit.table.numel()), dtype=torch.bfloat16, device=device)
