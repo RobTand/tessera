@@ -3,8 +3,10 @@
 ## Standalone RDNA window projections
 
 `tessera.rdna_window` consumes compact channel and group-16 LUT window units on gfx1201.
-The gfx1151 target is compile-only. Hardware has never executed this path on gfx1151.
-There are no gfx1151 numerical or performance measurements.
+The gfx1151 target is compile-only.
+On gfx1151, `tests/test_rdna_window.py` checks the public operations against the `gfx1151.wmma.ones_complement.v1` bound (#2124).
+On gfx1201, the test requires bit parity.
+There are no gfx1151 performance measurements.
 Its Python entry points cover dense projections, routed gate/up, SwiGLU, routed down and both token sums.
 The vLLM plugin has a separate serving contract. These entry points have no served quality receipt.
 
