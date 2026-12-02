@@ -542,7 +542,7 @@ The JIT targets sm_120a or sm_121a according to the input device.
 
 The reference rounds FP64 directly to BF16.
 If a CPU or GPU FP64 reduction leaves a residue at exact cancellation, the comparison checks the integer packed dot and rational global scales.
-The [Wave 1 measurement](measurements/2026-12-01-nvfp4-multi-term-reevaluation.md) covers the original implementation. The [Wave 2 GB10 measurement](measurements/2026-12-01-nvfp4-multi-term-wave2-gb10.md) compares both kernels on the same shapes and adds an eight-expert captured-token test. The [Wave 3 GB10 measurement](measurements/2026-12-01-nvfp4-multi-term-wave3-gb10.md) reports same-host timings for packed FP4 conversion and bulk L2 prefetch.
+The [Wave 1 measurement](measurements/2026-12-01-nvfp4-multi-term-reevaluation.md) covers the original implementation. The [Wave 2 GB10 measurement](measurements/2026-12-01-nvfp4-multi-term-wave2-gb10.md) compares both kernels on the same shapes and adds an eight-expert captured-token test. The [Wave 3 GB10 measurement](measurements/2026-12-01-nvfp4-multi-term-wave3-gb10.md) reports same-host timings for packed FP4 conversion and bulk L2 prefetch. The [Wave 4 GB10 measurement](measurements/2026-12-02-nvfp4-wave4-routed-vllm-gb10.md) records the root cause and fix for [issue 1950](https://github.com/RobTand/tessera/issues/1950), unified single-stream `routed_proj` microbenchmarks, and matched eager and CUDA-graph live vLLM HTTP quality, throughput, energy, and GPU counter attestation on `LFM2.5-8B-A1B`.
 
 ## Register-direct routed kernel (stage 1; not selected)
 
