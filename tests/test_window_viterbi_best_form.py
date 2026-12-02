@@ -224,3 +224,19 @@ def test_an_empty_problem_answers_like_the_reference_without_launching(
     assert states.device == ref_states.device
     assert sse == ref_sse == 0.0
     assert torch.equal(states, ref_states)
+
+
+@pytest.mark.parametrize("unroll", ["0", "32"])
+@pytest.mark.parametrize("third_code", [2.0, 1e20], ids=["all_nan", "finite_successor"])
+def test_first_nan_predecessor_keeps_state_zero(monkeypatch, unroll, third_code):
+    monkeypatch.setenv(wv._BEST_FORM_ENV, "1")
+    monkeypatch.setenv(wv._SCAN_UNROLL_ENV, unroll)
+    targets = torch.tensor([0., 1e20, 0., 0.], device="cuda")[:, None]
+    weights = torch.tensor([1., 0., 1., 1.], device="cuda")[:, None]
+    table = torch.tensor([0., 1., third_code, 3.], device="cuda")[:, None]
+    args = targets, table, 2, 1, weights
+    reference, ref_sse = viterbi_window(*args, impl="reference")
+    assert reference.flatten().tolist() == [0, 0, 0, 0]
+    states, sse = viterbi_window(*args, impl="fused")
+    assert states.flatten().tolist() == [0, 0, 0, 0]
+    assert sse.hex() == ref_sse.hex() == "nan"

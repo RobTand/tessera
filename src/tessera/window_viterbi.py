@@ -494,11 +494,8 @@ def _build():
         if HAS_W:
             w0 = tl.load(wptr + xoff, mask=mask_c, other=0.0)[:, None]
 
-        # ``inf`` and a strict ``<`` from f = 0 is exactly the reference's
-        # "seed with f = 0, then improve strictly": a finite first candidate
-        # beats ``inf`` and lands at predecessor 0, an all-``inf`` class never
-        # improves and stays at predecessor 0.  Written this way so the loop
-        # body has no ``f == 0`` special case to broadcast against the tile.
+        # Seed each class from its first predecessor, including NaN.
+        # Later predecessors win only on a strict decrease.
         best = tl.full([BC, BL], float("inf"), tl.float32)
         pred = tl.zeros([BC, BL], dtype=tl.int32)
         if SCAN_UNROLL <= 0:
@@ -522,7 +519,7 @@ def _build():
                                             other=0.0)[:, None])
                     cost = cost + e
                 cand = prev + cost
-                take = cand < best
+                take = (f == 0) | (cand < best)
                 best = tl.where(take, cand, best)
                 pred = tl.where(take, f, pred)
         else:
@@ -546,7 +543,7 @@ def _build():
                                             other=0.0)[:, None])
                     cost = cost + e
                 cand = prev + cost
-                take = cand < best
+                take = (f == 0) | (cand < best)
                 best = tl.where(take, cand, best)
                 pred = tl.where(take, f, pred)
 
