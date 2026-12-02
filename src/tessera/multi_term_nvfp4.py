@@ -113,7 +113,8 @@ def _extension(device=None):
 def _load(token):
     from torch.utils.cpp_extension import load
 
-    name = "tessera_multi_term_nvfp4" if token == "sm_121" else "tessera_multi_term_nvfp4_sm120"
+    suffix = "" if token == "sm_121" else "_sm120"
+    name = f"tessera_multi_term_nvfp4{suffix}"
     return load(name, [str(Path(__file__).parent / "serving/csrc/multi_term_nvfp4.cu")],
                 extra_cuda_cflags=["-O3", "--fmad=false",
                                    *(f"-DROUTES_T{t}={routes}" for t, routes in enumerate(_CAPACITIES, 1)),
