@@ -278,7 +278,7 @@ def _effective_scale_plane(grid, q256, overrides):
 def test_the_matrix_encodes_every_scale_plane_a_reader_accepts():
     """The grid guard's sibling on the other axis of the same blind spot.
 
-    ``unit_artifact._read_scale_planes`` dispatches on ``ScalePlaneKind``, so
+    ``unit_codec._read_scale_planes`` dispatches on ``ScalePlaneKind``, so
     every member of that enum is a plane some artifact can carry and some
     reader will decode -- whether or not ``wire_recipe`` ever selects it.  S6b
     is exactly that case: ``encode_linear_planes(scale_plane=...)`` is a
@@ -551,6 +551,7 @@ def test_served_window_matrix_covers_both_structures_and_all_pure_classes():
 
 def test_served_window_matrix_records_actual_bytes_and_detects_table_changes(monkeypatch):
     from dataclasses import replace
+    from tessera import wire_recipes
     from tessera.container import parse, plane_ranges
     from tessera.planes import PlaneKind
     module = _load()
@@ -561,8 +562,8 @@ def test_served_window_matrix_records_actual_bytes_and_detects_table_changes(mon
     alphabet = next(content for d, _offset, content, _total in
                     plane_ranges(artifact.manifest, artifact.terminal) if d.kind is PlaneKind.ALPHABET)
     assert alphabet == 16384 and kept["decode"]
-    monkeypatch.setattr(export_module, "E2M1X2_SERVED_RECIPE",
-                        replace(export_module.E2M1X2_SERVED_RECIPE, window_bits=12))
+    monkeypatch.setattr(wire_recipes, "E2M1X2_SERVED_RECIPE",
+                        replace(wire_recipes.E2M1X2_SERVED_RECIPE, window_bits=12))
     changed = module.encode_served_window_case(case)
     assert changed["bytes"] != kept["bytes"]
     # A different table width can preserve decoded values at the cap.

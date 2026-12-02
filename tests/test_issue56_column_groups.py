@@ -90,7 +90,7 @@ def _nonconforming_lut_blob(columns):
     reserved SCALE_BASE word.  There is no other way to obtain one: since #56
     this writer refuses the width.
     """
-    import tessera.unit_artifact as unit_artifact
+    from tessera import unit_codec
 
     parsed = parse_unit_artifact(LEGACY_LUT.read_bytes())
     unit, rows = parsed.unit, parsed.manifest.geometry.rows
@@ -104,7 +104,7 @@ def _nonconforming_lut_blob(columns):
         if plane is not None and plane.ndim == 2 and plane.numel():
             fields[key] = plane[:, :columns].contiguous()
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(unit_artifact, "require_column_groups",
+        patch.setattr(unit_codec, "require_column_groups",
                       lambda *args, **kwargs: None)
         _, _, blob = build_unit_artifact(
             replace(unit, **fields), "unit0", parsed.forests,

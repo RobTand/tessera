@@ -203,14 +203,14 @@ def test_blob_and_scheme_must_agree_on_span(monkeypatch):
     no span field) -- so a span mismatch was refused nowhere in the repo.  The
     wire's span must equal the span ROUTES publishes for the family."""
     import tessera.fused
-    import tessera.unit_artifact
+    import tessera.unit_codec
 
     blob = b"\x00" * 32
     member = _ns(name="weight", rows=8, blob=blob)
     monkeypatch.setattr(tessera.fused, "parse_fused", lambda raw: [member])
     scheme = _fp8_scheme()
     validate_tessera_scheme(scheme, "t")  # the control parses clean
-    monkeypatch.setattr(tessera.unit_artifact, "parse_unit_artifact",
+    monkeypatch.setattr(tessera.unit_codec, "parse_unit_artifact",
                         lambda raw, device="cpu": _parsed_with_span(span=7))
     assert ROUTES[TESSERA_FP8]["span"] != 7
     with pytest.raises(ValueError, match="span"):

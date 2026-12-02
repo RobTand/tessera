@@ -578,7 +578,7 @@ the block scales (an S6b base and its refinement, or the LUT plane's index
 nibble on `SCALE_REFINE`), the diagonals, a CHANNEL plane's row scale on
 `DIAG_SV`. RELEASE follows COMPLETION and nothing else could: §9 places
 releases by ranking the pre-release decode at the *written* depth
-(`unit_artifact._release_placement`), so a shallower reading moves the
+(`unit_codec._release_placement`), so a shallower reading moves the
 positions the RELEASE codes land on, and a rung that shortens COMPLETION
 cannot keep RELEASE. Only COMPLETION moved; every other adjacency is
 unchanged, the shard order included (`INITIAL_STATE` still leads BODY).
@@ -709,7 +709,7 @@ scale into block words.
 **Reading.** A minor-8 reader takes the kind off the record and, before any
 scale is derived, refuses a terminal that declares SCALE_REFINE, DIAG_SU or
 DIAG_SV elements or whose SCALE_BASE count is not `positions / 32`
-(`unit_artifact._read_scale_planes`). A header below minor 8 carrying kind
+(`unit_codec._read_scale_planes`). A header below minor 8 carrying kind
 `3` is refused at the manifest. SCALE_BASE is whole or nothing
 (`_refuse_partial_planes`); there is no prefix rung of this plane.
 
@@ -947,13 +947,13 @@ the order they were met:
    `TerminalSpec.scale_refine_halves` spells the rung, byte-aligned (§1h),
    and `with_scale_refine=False` is the T-po2 case. RELEASE: the first codes
    in plane order, on the first positions of the placement the writer ranked
-   at the plane's *full* count (`unit_artifact._release_placement`; before
+   at the plane's *full* count (`unit_codec._release_placement`; before
    minor 7 a whole unit's plane was *respread* at the terminal's count, which
    put every code past the first superblock's share on a position the encoder
    never chose). Every other plane -- ALPHABET, DESCENDANT, INITIAL_STATE,
    BODY, SCALE_BASE, the LUT plane's index nibble (no base to fall back on),
    and the DIAG_SU/DIAG_SV pair, which travels together -- means nothing short
-   of whole and is refused **by name** (`unit_artifact._refuse_partial_planes`)
+   of whole and is refused **by name** (`unit_codec._refuse_partial_planes`)
    where it used to die in `wire.unpack_*` naming neither the plane nor the
    rule. `test_a_po2_rung_of_an_s6b_unit_reads_at_the_po2_base`,
    `test_a_refinement_prefix_leaves_the_later_halves_at_the_po2_base`,

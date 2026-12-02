@@ -99,7 +99,7 @@ def test_a_mixed_plan_exports_each_unit_at_its_rung_and_replays_it(tmp_path, mon
     # writable to the wire: ... denominator needs 132 bits``; after any earlier
     # encode in the same process it passed.
     encoder_identity.encoder_fixture_id()
-    monkeypatch.setattr("tessera.export.wire_recipe", _sub_cap_window)
+    monkeypatch.setattr("tessera.wire_recipes.wire_recipe", _sub_cap_window)
     assert wire_recipe(K2, 640) != WINDOW_LUT           # the import is the unpatched name
     tensors = {"low": _weights(seed=1), "cap": _weights(seed=2)}
     plan = {"low": 640, "cap": CAP_Q256}

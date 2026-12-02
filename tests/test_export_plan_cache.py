@@ -1,6 +1,6 @@
 """The plan memo is sized by the key space it is keyed over.
 
-``export._plan_for`` builds the rate schedule and the anchor forests for one
+``linear_encoding._plan_for`` builds the rate schedule and the anchor forests for one
 ``(grid, rung, width, body, sigma)``, and the forests are an exhaustive
 per-rate optimisation -- which is why the memo exists.  It was sized ``256``,
 a literal against a space nobody had counted, and stated in the wrong unit
@@ -22,7 +22,7 @@ from functools import cache
 
 import pytest
 
-from tessera import export
+from tessera import export, linear_encoding
 from tessera.alphabet import E2M1_GRID, E4M3_GRID, SERIALISABLE_GRIDS, tuple_grid
 from tessera.errors import GrammarError
 from tessera.export import _plan_for, rung_ceiling, tcq_cap_q256
@@ -63,8 +63,8 @@ def counted_forests(monkeypatch):
         calls.append((rate, grid))
         return ("forest", rate, grid)
 
-    monkeypatch.setattr(export, "build_forest", build_forest)
-    monkeypatch.setattr(export, "GAUSSIAN_SOURCE", cache(export.GAUSSIAN_SOURCE))
+    monkeypatch.setattr(linear_encoding, "build_forest", build_forest)
+    monkeypatch.setattr(linear_encoding, "GAUSSIAN_SOURCE", cache(linear_encoding.GAUSSIAN_SOURCE))
     return calls
 
 
@@ -83,14 +83,14 @@ def test_the_bound_moves_with_the_grid_space(monkeypatch):
     assert extra not in SERIALISABLE_GRIDS.values()
     before = export.plan_cache_bound()
     monkeypatch.setattr(
-        export, "SERIALISABLE_GRIDS", {**SERIALISABLE_GRIDS, "extra": extra})
+        linear_encoding, "SERIALISABLE_GRIDS", {**SERIALISABLE_GRIDS, "extra": extra})
     lo = Q256_UNIT // extra.arity
     grew = (tcq_cap_q256(extra) - lo + 1) + (rung_ceiling(extra) - lo + 1)
     assert export.plan_cache_bound() == before + grew
 
 
 def test_an_empty_grid_space_is_refused_rather_than_sized_zero(monkeypatch):
-    monkeypatch.setattr(export, "SERIALISABLE_GRIDS", {})
+    monkeypatch.setattr(linear_encoding, "SERIALISABLE_GRIDS", {})
     with pytest.raises(GrammarError, match="counted 0 keys"):
         _plan_for(E2M1_GRID, 768, COLUMNS)
 

@@ -8,5 +8,3 @@ src/tessera/manifest.py	literal	prismaquant.tessera.v1
 src/tessera/manifest.py	literal	prismaquant.tessera.v1
 src/tessera/manifest.py	literal	prismaquant.tessera.v1
 src/tessera/manifest.py	literal	prismaquant.tessera.v1
-src/tessera/unit_artifact.py	literal	prismaquant.tessera.v1
-src/tessera/unit_artifact.py	literal	prismaquant.tessera.v1
