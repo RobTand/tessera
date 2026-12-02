@@ -18,20 +18,31 @@ between its two request timestamps is 150 J. The pre-fix assertion was
 `assert 0 == 150 ± 1.5e-04`. Bazel exited 3, and Flux exited 1.
 [Pre-fix BuildBuddy run](https://app.buildbuddy.io/invocation/3c003848-8461-4bdb-8254-6cf2f2b886d8)
 
-The fixed energy test and the three issue-reference tests passed. The generated
+The fixed energy test and the three issue-reference tests passed at `a5727e09`. The generated
 BUILD files passed the consistency check. The native-extension contract target
-also passed all 74 tests. Both Flux jobs exited 0 on amd64. Each target reported
+also passed all 74 tests at `a5727e09`. After `route_counts.py` and its count tests were
+added in `e6141015`, the final BuildBuddy run at `e119c8b6` (Flux job `f5rnDpNKyAP`)
+passed all 3 selected targets (79 tests total, including the count tests). All Flux jobs
+exited 0 on amd64. Each target reported
 `NO CUDA -- torch 2.11.0+cpu reports no CUDA device` and
 `0 test(s) skipped, 0 module(s) not collected`.
-[Energy and issue-reference tests](https://app.buildbuddy.io/invocation/be169e3f-a8a8-4803-8fcc-c48952dd2ac4)
-· [Native-extension tests](https://app.buildbuddy.io/invocation/a1be3c06-09ee-4b89-90e0-8f1c27e5f1d1)
+[Energy and issue-reference tests (`a5727e09`)](https://app.buildbuddy.io/invocation/be169e3f-a8a8-4803-8fcc-c48952dd2ac4)
+· [Native-extension tests (`a5727e09`)](https://app.buildbuddy.io/invocation/a1be3c06-09ee-4b89-90e0-8f1c27e5f1d1)
+· [Count, energy, and contract tests (`e119c8b6`)](https://app.buildbuddy.io/invocation/d3bcb485-3674-4e27-bd09-1320b204f5f6)
 
 ## Matched expert weights and workload
 
 The three NVFP4 servers read the same 23 safetensors files (5,794,624,752
 bytes). The export quantized the 32 routed experts in each of 22 MoE layers.
 For each expert, gate and up used one weight divisor and down used its own.
-The checkpoint used the static input divisor 896 from the prior LFM screen.
+The checkpoint used the static input divisor 896 from the prior LFM screen across all
+2,112 input scales. That divisor was not calibrated, clips activations above 3, and no
+calibrated static-scale control was measured. Stock W4A4 reads that fixed checkpoint
+input scale, whereas T1 and T2 never read `*_input_global_scale` and instead compute a
+dynamic per-row global scale inside the multi-term quantizer. The hook also casts each
+expert output to BF16 before top-k accumulation, while stock accumulates inside the
+fused backend. Thus T1 and stock differ in activation quantization and accumulation in
+addition to the kernel, and the cause of any T1-versus-stock difference was not isolated.
 Attention, ShortConv, the two dense layers and other model weights kept their
 source precision. IMG-N selected FlashInfer CUTLASS for stock NVFP4.
 
@@ -57,6 +68,12 @@ lower bounds on full-vocabulary KL.
 | Stock W4A4 | 0.195269 | 75.39% | 16.41% |
 | T1 | 0.176663 | 76.17% | 14.59% |
 | T2 | 0.074474 | 81.64% | 13.49% |
+
+Paired across the eight chunks, T1 against stock does not separate from noise
+(mean difference −0.0186, `t = −0.43`, 4/8 chunks lower on per-student partitions;
+−0.0497, `t = −1.24`, 6/8 chunks lower on the common top-20 support across the teacher
+and all three students), whereas T2 is lower than both T1 (−0.102, `t = −5.89`) and
+stock (−0.121, `t = −3.32`) in all 8/8 chunks on both partitions.
 
 ## Live worker counts
 
@@ -111,7 +128,9 @@ Both experimental servers stopped during the first piecewise capture.
 The first CUDA error in each server log was
 `multi_term_nvfp4.cu:86: quantize_row ... Assertion ... x must be finite ... failed`.
 Both Flux jobs exited 1 before the endpoint was ready. The source of the
-nonfinite capture input is unknown. T1 and T2 have eager HTTP measurements only.
+nonfinite capture input is unknown and tracked in
+[Issue 1950](https://github.com/RobTand/tessera/issues/1950). T1 and T2 have eager HTTP
+measurements only.
 
 ## Receipts
 
