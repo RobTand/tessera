@@ -13,7 +13,12 @@ from tessera.footprint import (
     plane_region_bytes,
 )
 
-from conftest import make_artifact
+from artifact_fixtures import make_artifact
+
+
+@pytest.fixture
+def artifact():
+    return make_artifact()
 
 
 def test_accountant_agrees_with_declared_and_physical_bytes(artifact):

@@ -18,6 +18,7 @@ def bomb(*args, **kwargs):
 
 @pytest.fixture(autouse=True)
 def clean_environment(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (12, 1))
     for key in ("TESSERA_ROUTED_PIECE_MAJOR", "TESSERA_ROUTED_FUSED",
                 "TESSERA_DENSE_FUSED", "TESSERA_FUSED_E4M3_MMA"):
         monkeypatch.delenv(key, raising=False)
@@ -203,6 +204,7 @@ def intake(family):
     ("e4m3", "1", "e4m3", PM), ("e4m3", "0", "e4m3", LEGACY),
     ("e4m3", None, "f16", LEGACY), ("value", None, "e4m3", LEGACY),
     ("e4m3", "1", "f16", LEGACY), ("value", "1", "e4m3", LEGACY),
+    ("e4m3", None, "auto", LEGACY),
 ])
 @pytest.mark.parametrize("change_environment", [False, True])
 def test_actual_intake_finish_and_history(monkeypatch, family, optin, mma, expected,
@@ -220,10 +222,14 @@ def test_actual_intake_finish_and_history(monkeypatch, family, optin, mma, expec
     monkeypatch.setattr(mr, "_compact_expert_units", repack)
     monkeypatch.setattr(rf, "_ext", bomb)
     owner = intake(family)
+    load_device = torch.device("cuda:1" if mma == "auto" else "cuda")
+    if mma == "auto":
+        monkeypatch.setattr(torch.cuda, "get_device_capability",
+                            lambda device: (8, 6) if device == load_device else (12, 1))
     for e in range(2):
         for group, count in (("w13", 2), ("w2", 1)):
             for i in range(count):
-                owner.load(group, i, e, torch.zeros(4, dtype=torch.uint8), device="cuda")
+                owner.load(group, i, e, torch.zeros(4, dtype=torch.uint8), device=load_device)
         if change_environment:
             # A loaded owner keeps its decision even if later callbacks see
             # different process settings. The adapter separately admits its

@@ -277,9 +277,9 @@ static void check_fp8_rows(int k) {
 }
 
 template<class T>
-static void check_fp4_rows(float global) {
+static void check_fp4_rows(float global, int offset) {
     constexpr int rows = 3, groups = 19, k = groups * 16;
-    Buffer<T> x(rows * k);
+    Buffer<T> x(offset + rows * k);
     Buffer<uint8_t> q(rows * k / 2), scales(rows * groups);
     for (int g = 0; g < rows * groups; ++g) for (int j = 0; j < 16; ++j) {
         constexpr float factors[] = {0.f, 0x1p-10f, 0x1.02p-10f, 1.f, 1.5f, 1.75f, 512.f};
@@ -287,21 +287,21 @@ static void check_fp4_rows(float global) {
         float v = (j == 0 ? 6.f : (e2[i] + e2[i + 1]) * .5f) * factors[g % 7];
         if (j == 11 && g == groups) v = NAN;
         if (j == 7 && g == 2 * groups) v = INFINITY;
-        x.host[g * 16 + j] = T(std::copysign(v, j % 2 ? -1.f : 1.f));
+        x.host[offset + g * 16 + j] = T(std::copysign(v, j % 2 ? -1.f : 1.f));
     }
     x.put();
-    rdna_e2m1_group16_ue4m3_static_kernel<T><<<rows, 256>>>(x.device, q.device, scales.device, k, global);
+    rdna_e2m1_group16_ue4m3_static_kernel<T><<<rows, 256>>>(x.device + offset, q.device, scales.device, k, global);
     hip_ok(hipGetLastError());
     q.get();
     scales.get();
     for (int g = 0; g < rows * groups; ++g) {
         float a = 0;
-        for (int j = 0; j < 16; ++j) a = std::max(a, std::fabs(float(x.host[g * 16 + j])));
+        for (int j = 0; j < 16; ++j) a = std::max(a, std::fabs(float(x.host[offset + g * 16 + j])));
         uint8_t sb = g == groups ? 0 : nearest(float(double(float(double(a) / 6.)) * global), e4);
         equal("group scale", g, scales.host[g], sb);
         float step = float(double(e4[sb]) / global);
         for (int j = 0; j < 16; ++j) {
-            float v = float(x.host[g * 16 + j]);
+            float v = float(x.host[offset + g * 16 + j]);
             float norm = sb ? float(double(v) / step) : std::copysign(0.f, v);
             equal("packed group code", g * 16 + j, (q.host[g * 8 + j / 2] >> (4 * (j % 2))) & 15,
                   nearest(norm, e2));
@@ -330,13 +330,13 @@ static void run_gpu(const std::vector<float>& xs) {
     hip_ok(hipGetLastError());
     values.get();
     for (size_t i = 0; i < xs.size(); ++i) check_observation(values.host[i], i, xs[i], i * 0x7654321u);
-    for (int k : {0, 1, 17, 503}) {
+    for (int k : {0, 1, 17, 503, 512, 4096, 8192, 16384}) {
         check_fp8_rows<hip_bfloat16>(k);
         check_fp8_rows<_Float16>(k);
     }
-    for (float g : {1.f, 1.5f, 1.75f, 896.f}) {
-        check_fp4_rows<hip_bfloat16>(g);
-        check_fp4_rows<_Float16>(g);
+    for (int offset : {0, 1}) for (float g : {1.f, 1.5f, 1.75f, 896.f}) {
+        check_fp4_rows<hip_bfloat16>(g, offset);
+        check_fp4_rows<_Float16>(g, offset);
     }
     check_wmma<Kind::fp16>();
     check_wmma<Kind::bf16>();

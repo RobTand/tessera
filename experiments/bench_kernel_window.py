@@ -619,7 +619,7 @@ def arm_ablate(out: dict):
     from tessera.kernel_window import _span_of, _state_of
 
     @triton.jit
-    def _abl(x_ptr, words_ptr, offset_ptr, rate_ptr, init_ptr, value_ptr, scale_ptr,
+    def _abl(x_ptr, words_ptr, offset_ptr, rate_ptr, init_ptr, value_ptr,
              out_ptr, rows, cols, m,
              window: tl.constexpr, LANES: tl.constexpr, VEC: tl.constexpr,
              MBLK: tl.constexpr, KB: tl.constexpr, SPLIT: tl.constexpr,
@@ -634,7 +634,6 @@ def arm_ablate(out: dict):
         base = pid_n * (LANES * VEC) + lane * VEC
         n = base[:, None] + v[None, :]
         live = n < rows
-        scale = tl.load(scale_ptr + n, mask=live, other=0.0)
         acc = tl.zeros((MBLK, LANES, VEC), dtype=tl.float32)
         chunk = tl.cdiv(cols, SPLIT * KB) * KB
         start = pid_k * chunk
@@ -668,11 +667,11 @@ def arm_ablate(out: dict):
                 acc += tl.sum(xv[:, :, None, None] * value[None, :, :, :], axis=1)
         if MODE == 5:                            # no atomic: plain store
             tl.store(out_ptr + mi[:, None, None] * rows + n[None, :, :],
-                     acc * scale[None, :, :],
+                     acc,
                      mask=live_m[:, None, None] & live[None, :, :])
         else:
             tl.atomic_add(out_ptr + mi[:, None, None] * rows + n[None, :, :],
-                          acc * scale[None, :, :],
+                          acc,
                           mask=live_m[:, None, None] & live[None, :, :])
 
     # Two shapes on purpose: 1024x3072 is where the GEMV is nearest the FP8
@@ -687,7 +686,7 @@ def _ablate_shape(out, _abl, rows_, cols_):
     p = synth(rows_, cols_, seed=11)
     x = torch.randn(1, cols_, dtype=torch.bfloat16, device="cuda")
     lanes = 32
-    split = kw._gemv_split(rows_, lanes)
+    split = kw._gemv_split(rows_, lanes, cols_)
     res = {}
     print(f"  -- {rows_}x{cols_}, split {split}")
     for mode, label in ((0, "full"), (1, "no wire read"), (2, "no value gather"),
@@ -699,8 +698,9 @@ def _ablate_shape(out, _abl, rows_, cols_):
             o.zero_()
             _abl[(triton.cdiv(rows_, lanes * 8), split)](
                 x, p.plane_words, p.offsets, p.rates, p.initial, p.value_table,
-                p.row_scale, o, rows_, cols_, 1, window=p.window_bits, LANES=lanes,
+                o, rows_, cols_, 1, window=p.window_bits, LANES=lanes,
                 VEC=8, MBLK=1, KB=8, SPLIT=split, MODE=mode, num_warps=2)
+            o.mul_(p.row_scale.reshape(rows_))
         r = bench(run, n=64 if rows_ * cols_ <= (4 << 20) else 16, seconds=1.5)
         res[label] = r
         print(f"     {label:28s} {r['us']:7.2f} us   ({r.get('mean_w')} W)")

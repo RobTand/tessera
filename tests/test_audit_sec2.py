@@ -51,7 +51,7 @@ from tessera.trellis import body_bits
 from tessera import wire
 from tessera.unit_artifact import parse_unit_artifact
 
-from conftest import ALPHABET_BLOB, DESCENDANT_BLOB, make_geometry
+from artifact_fixtures import ALPHABET_BLOB, DESCENDANT_BLOB, make_geometry
 
 
 # ---------------------------------------------------------------------------

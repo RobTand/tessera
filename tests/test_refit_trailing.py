@@ -215,8 +215,7 @@ import numpy as np
 from safetensors import safe_open
 from safetensors.torch import save_file
 
-_ROOT = Path(__file__).resolve().parents[1]
-_BODY = "model.language_model.layers.0."
+_BODY = "model.layers.0."
 _ROUTED = _BODY + "mlp.down_proj"
 _UNROUTED = _BODY + "self_attn.o_proj"
 
@@ -226,7 +225,7 @@ def _exporter():
 
 
 def _tiny_checkpoint(tmp_path: Path) -> Path:
-    """A two-Linear GLM checkpoint; only ``down_proj`` is routed (#99)."""
+    """A Qwen3 checkpoint with one planned Linear and one passthrough."""
     src = tmp_path / "src"
     src.mkdir(parents=True)
     g = torch.Generator(device="cpu").manual_seed(31)
@@ -236,8 +235,7 @@ def _tiny_checkpoint(tmp_path: Path) -> Path:
                (torch.randn(32, 64, generator=g) * 0.02).to(torch.bfloat16)},
               str(src / "model.safetensors"), metadata={"format": "pt"})
     (src / "config.json").write_text(json.dumps({
-        "architectures": ["Glm5NextForConditionalGeneration"],
-        "text_config": {"hidden_size": 64, "moe_intermediate_size": 32},
+        "architectures": ["Qwen3ForCausalLM"], "hidden_size": 32, "intermediate_size": 64,
     }))
     return src
 
@@ -252,36 +250,11 @@ def _tiny_capture(tmp_path: Path) -> Path:
     return path
 
 
-_FIXTURE_OUTPUT_SIZES = {
-    "language_model.model.layers.*.mlp.down_proj": [32],
-}
-
-
-def _declare_fixture_geometry(monkeypatch):
-    """Use the fixture's own partition list, and nothing else."""
-    import copy
-    from tessera.serving.contract import construction_entry as live_entry
-    real = live_entry
-
-    def _entry(architectures, contract=None):
-        entry = real(architectures) if contract is None else real(architectures, contract)
-        if entry is None or entry.get("architecture") != "Glm5NextForConditionalGeneration":
-            return entry
-        entry = copy.deepcopy(entry)
-        entry.setdefault("output_sizes", {}).update(_FIXTURE_OUTPUT_SIZES)
-        return entry
-
-    monkeypatch.setattr(_exporter(), "construction_entry", _entry)
-
-
 def _export(tmp_path: Path, monkeypatch, name: str, *extra: str) -> Path:
     out = tmp_path / name
     src = _tiny_checkpoint(tmp_path)
-    # Only down_proj is routed (#99). The pinned runtime now routes o_proj
-    # too, so the fixture names it PASSTHROUGH: deliberate source precision.
     plan_path = tmp_path / f"{name}-plan.json"
     plan_path.write_text(json.dumps({_UNROUTED + ".weight": "PASSTHROUGH"}))
-    _declare_fixture_geometry(monkeypatch)
     monkeypatch.setattr(
         "sys.argv",
         ["export_tessera_serving.py", str(src), str(out),
