@@ -10371,7 +10371,8 @@ options. It rejects abbreviations of scope option names. Use whole JSON objects
 for compilation and speculative settings. The producer refuses config files
 because it cannot read their effects from the recorded command.
 Only the archived `serve_args` option fragment can use separate model and
-speculative metadata. Each `serve_rank<N>` record requires a full command.
+speculative metadata. Each `serve_rank<N>` record must start with `vllm serve`
+or the path to `vllm` followed by `serve`.
 The producer checks their `--compilation-config` values against `compilation_json`.
 Graph arms require both values. The producer checks the worker rank and
 process ID against the filename and the attempt against the launch records.

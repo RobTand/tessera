@@ -5,6 +5,7 @@ import copy
 import json
 from pathlib import Path
 import runpy
+import shlex
 import sys
 import urllib.request
 
@@ -201,7 +202,7 @@ def test_producer_validates_every_recorded_launch_command(inputs, damage):
     _refused(inputs)
 
 
-@pytest.mark.parametrize("damage", ["underscore-duplicate", "rank-option-fragment"])
+@pytest.mark.parametrize("damage", ["underscore-duplicate", "rank-option-fragment", "missing-server-command"])
 def test_producer_requires_unambiguous_complete_rank_commands(inputs, damage):
     _valid(inputs)
     args = inputs[0] / "g" / "engine-args-g.txt"
@@ -212,8 +213,38 @@ def test_producer_requires_unambiguous_complete_rank_commands(inputs, damage):
     else:
         _, flag, options = serve.partition("--tensor-parallel-size")
         secondary = flag + options
+        if damage == "missing-server-command":
+            secondary = f"launcher --model {shlex.quote(str(inputs[3]))} {secondary}"
     args.write_text(text + f"serve_rank1={secondary}\n")
     _refused(inputs)
+
+
+@pytest.mark.parametrize("canonical, alias", [
+    ("--max-num-seqs", "--max_num_seqs"),
+    ("--tensor-parallel-size", "-tp"),
+    ("--compilation-config", "-cc"),
+    ("--speculative-config", "-sc"),
+])
+def test_producer_accepts_launch_option_aliases_without_changing_values(inputs, canonical, alias):
+    baseline = _valid(inputs)
+    serve_scope = dict(_serve(baseline), speculative_tokens=1)
+    for arm in ("e1", "e2", "g"):
+        args = inputs[0] / arm / f"engine-args-{arm}.txt"
+        lines = args.read_text().splitlines()
+        spec = json.dumps({"method": "mtp", "num_speculative_tokens": 1})
+        argv = shlex.split(next(line.removeprefix("serve_args=") for line in lines
+                                if line.startswith("serve_args=")))
+        argv.extend(("--speculative-config", spec))
+        lines = [line for line in lines if not line.startswith("serve_args=")]
+        lines += [f"spec_json={spec}", f"serve_args={shlex.join(argv)}"]
+        if arm == "g":
+            primary = [alias if word == canonical else word for word in argv]
+            lines.append(f"serve_rank0={shlex.join(primary)}")
+        args.write_text("\n".join(lines) + "\n")
+    result, receipt = _produce(inputs)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert receipt["arms"][0]["compilation_config"] == baseline["arms"][0]["compilation_config"]
+    assert gr.verify(receipt, serve_scope) is None
 
 
 @pytest.mark.parametrize("override", [

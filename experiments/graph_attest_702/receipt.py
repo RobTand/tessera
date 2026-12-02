@@ -218,9 +218,9 @@ def _speculative_config(value: str | None, source: str) -> dict | None:
 
 
 def _command_scope(argv: list[str], args: dict[str, str], source: str, *, allow_option_fragment: bool) -> dict:
-    option_fragment = argv[0].startswith("--")
-    if option_fragment and not allow_option_fragment:
-        raise SystemExit(f"{source}: expected a full rank command")
+    option_fragment = allow_option_fragment and argv[0].startswith("--")
+    if not option_fragment and (pathlib.PurePath(argv[0]).name != "vllm" or argv[1:2] != ["serve"]):
+        raise SystemExit(f"{source}: expected a vllm serve command")
     scope = {}
     for field, flag in _SCOPE_FLAGS.items():
         try:
@@ -231,10 +231,8 @@ def _command_scope(argv: list[str], args: dict[str, str], source: str, *, allow_
             raise SystemExit(f"{source}: {flag} requires a positive integer")
     model_flag = _flag(argv, "--model", source)
     model = args.get("model") if option_fragment else model_flag
-    if not option_fragment and "serve" in argv:
-        position = argv.index("serve") + 1
-        if position < len(argv) and not argv[position].startswith("-"):
-            model = argv[position]
+    if not option_fragment and len(argv) > 2 and not argv[2].startswith("-"):
+        model = argv[2]
     if model != args.get("model") or (model_flag is not None and model_flag != model):
         raise SystemExit(f"{source}: launch model disagrees with the recorded model")
     recorded_spec = _speculative_config(args.get("spec_json") or None, source)
