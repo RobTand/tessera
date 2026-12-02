@@ -612,18 +612,17 @@ _WARPS = 2
 
 @triton.jit
 def _gemv_kernel(
-    x_ptr, words_ptr, offset_ptr, rate_ptr, init_ptr, value_ptr, scale_ptr, out_ptr,
+    x_ptr, words_ptr, offset_ptr, rate_ptr, init_ptr, value_ptr, out_ptr,
     rows, cols, m,
     window: tl.constexpr, LANES: tl.constexpr, VEC: tl.constexpr,
     MBLK: tl.constexpr, KB: tl.constexpr, SPLIT: tl.constexpr,
 ):
-    """``out[m, n] += scale[n] * sum_k value(n, k) * x[m, k]`` off the wire.
+    """``out[m, n] += sum_k value(n, k) * x[m, k]`` off the wire.
 
     A program owns ``LANES * VEC`` consecutive output rows and a **contiguous**
     slice of the input columns -- contiguous, not strided by ``SPLIT``, so the
     bytes a program touches are one run of each column's stream rather than
-    ``cols / SPLIT`` scattered ones.  The row scale is folded into each
-    partial before the atomic, so there is no epilogue launch over the output.
+    ``cols / SPLIT`` scattered ones. The caller scales the completed dot.
 
     The reduction axis is the *column* axis, the one the trellis does not run
     down, so the split changes only the fp32 summation order and nothing
@@ -643,7 +642,6 @@ def _gemv_kernel(
     base = pid_n * (LANES * VEC) + lane * VEC                       # [LANES]
     n = base[:, None] + v[None, :]                                  # [LANES, VEC]
     live = n < rows
-    scale = tl.load(scale_ptr + n, mask=live, other=0.0)
 
     acc = tl.zeros((MBLK, LANES, VEC), dtype=tl.float32)
     chunk = tl.cdiv(cols, SPLIT * KB) * KB
@@ -670,22 +668,24 @@ def _gemv_kernel(
         acc += tl.sum(xv[:, :, None, None] * value[None, :, :, :], axis=1)
 
     tl.atomic_add(
-        out_ptr + mi[:, None, None] * rows + n[None, :, :], acc * scale[None, :, :],
+        out_ptr + mi[:, None, None] * rows + n[None, :, :], acc,
         mask=live_m[:, None, None] & live[None, :, :],
     )
 
 
-def _gemv_split(rows: int, lanes: int) -> int:
-    """Column splits: enough programs to fill the box, as few as fill it.
+def _gemv_split(rows: int, lanes: int, cols: int, kb: int = _KB,
+                split: int | None = None) -> int:
+    """Return occupied K splits under the 256-block / 8..128 power-of-two budget.
 
-    ``rows / (LANES * VEC)`` programs come from the output axis alone -- four
-    for a 1024-row unit -- so the split is what puts work on the other 44 SMs.
-    Rounded to a power of two so the launch shape is stable across the five
-    shapes of a checkpoint rather than jittering with ``rows``.
+    Budget derivation: docs/measurements/tessera-window-kernel-2026-09-02.md.
     """
-    blocks = max(1, -(-rows // (lanes * _VEC)))
-    want = max(8, min(128, 256 // blocks))
-    return 1 << (want.bit_length() - 1)
+    if split is None:
+        blocks = max(1, triton.cdiv(rows, lanes * _VEC))
+        want = max(8, min(128, 256 // blocks))
+        split = 1 << (want.bit_length() - 1)
+    chunks = triton.cdiv(cols, kb)
+    chunks_per_split = max(1, triton.cdiv(chunks, split))
+    return triton.cdiv(chunks, chunks_per_split)
 
 
 def _gemv_impl(x, plane_words, offsets, rates, initial, value_table, row_scale, rows,
@@ -705,15 +705,14 @@ def _gemv_impl(x, plane_words, offsets, rates, initial, value_table, row_scale, 
     # large shapes.  The sweep is `experiments/bench_kernel_window.py --arm
     # gemv` plus /home/rob/tmp/kernel-window/msweep2.py.
     kb = _KB if kb is None else kb
-    split = _gemv_split(rows, lanes) if split is None else split
+    split = _gemv_split(rows, lanes, cols, kb, split)
     out = torch.zeros((m, rows), dtype=torch.float32, device=x.device)
     _gemv_kernel[(triton.cdiv(rows, lanes * _VEC), split)](
-        x, plane_words, offsets, rates, initial, value_table, row_scale, out,
-        rows, cols, m,
+        x, plane_words, offsets, rates, initial, value_table, out, rows, cols, m,
         window=window_bits, LANES=lanes, VEC=_VEC, MBLK=mblk, KB=kb, SPLIT=split,
         num_warps=(_WARPS if warps is None else warps),
     )
-    return out
+    return out.mul_(row_scale.reshape(rows))
 
 
 # --- the ops ----------------------------------------------------------------
@@ -825,6 +824,8 @@ def window_gemv(
     summed.
     """
     _check_reach(int(window_bits), int(max_rate), _VEC)
+    if cols < 1:
+        raise GrammarError(f"cols={cols} must be positive")
     if x.ndim != 2 or x.shape[1] != cols:
         raise GrammarError(f"x is {tuple(x.shape)}, the unit takes [M, {cols}]")
     if not 1 <= x.shape[0] <= GEMV_MAX_M:
@@ -932,9 +933,9 @@ def window_value_linear(
     read inside the op, where it is a concrete integer, never in the traced
     forward. Both branches use raw values with the separate CHANNEL scale.
     The wide branch computes an FP32 dot, applies the scale once, then
-    converts the output to the table dtype. The narrow GEMV keeps its
-    existing FP32 partial sums and scale before the atomic add. Neither
-    branch adds a per-weight BF16 conversion.
+    converts the output to the table dtype. The narrow GEMV also sums
+    unscaled FP32 partials across splits before applying the row scale once.
+    Neither branch adds a per-weight BF16 conversion.
     """
     orig = tuple(x.shape)
     x2 = x.reshape(-1, int(cols))
