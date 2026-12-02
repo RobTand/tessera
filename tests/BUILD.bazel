@@ -2130,6 +2130,8 @@ ts_py_library(
         "test_moe_wire_weight_error_controls.py",
         "test_mtp_draft_lifetime.py",
         "test_mtp_draft_shards.py",
+        "test_multi_term_nvfp4.py",
+        "test_multi_term_nvfp4_cuda.py",
         "test_mx_plane.py",
         "test_native_a4_loader_staging.py",
         "test_native_a4_serving.py",
@@ -9692,6 +9694,7 @@ ts_py_library(
         "//src/tessera:metadata.py",
         "//src/tessera:moe_execution.py",
         "//src/tessera:moe_layout.py",
+        "//src/tessera:multi_term_nvfp4.py",
         "//src/tessera:native_identity.py",
         "//src/tessera:native_window_moe.py",
         "//src/tessera:planes.py",
@@ -10089,6 +10092,8 @@ ts_py_library(
         "test_moe_wire_weight_error_controls.py",
         "test_mtp_draft_lifetime.py",
         "test_mtp_draft_shards.py",
+        "test_multi_term_nvfp4.py",
+        "test_multi_term_nvfp4_cuda.py",
         "test_mx_plane.py",
         "test_native_a4_loader_staging.py",
         "test_native_a4_serving.py",
@@ -12877,6 +12882,72 @@ ts_py_library(
         "//src/tessera:__init___cycle",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/mtp_draft_shards",
+    ],
+)
+
+ts_py_test(
+    name = "test_multi_term_nvfp4",
+    path = "tests/test_multi_term_nvfp4.py",
+    library = ":test_multi_term_nvfp4_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_multi_term_nvfp4.bytes",
+    path = "tests/test_multi_term_nvfp4.py",
+    library = ":test_multi_term_nvfp4_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_multi_term_nvfp4_cuda",
+    path = "tests/test_multi_term_nvfp4_cuda.py",
+    library = ":test_multi_term_nvfp4_cuda_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_multi_term_nvfp4_cuda.bytes",
+    path = "tests/test_multi_term_nvfp4_cuda.py",
+    library = ":test_multi_term_nvfp4_cuda_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_multi_term_nvfp4_cuda_lib",
+    srcs = [
+        "test_multi_term_nvfp4_cuda.py",
+    ],
+    deps = [
+        "//src/tessera:__init___cycle",
+        "//src/tessera:multi_term_nvfp4",
+    ],
+)
+
+ts_py_library(
+    name = "test_multi_term_nvfp4_lib",
+    srcs = [
+        "test_multi_term_nvfp4.py",
+    ],
+    deps = [
+        "//src/tessera:__init___cycle",
+        "//src/tessera:multi_term_nvfp4",
     ],
 )
 
@@ -16299,6 +16370,7 @@ ts_py_test(
     data = [
         "//src/tessera:serving/csrc/mhc_fused.cu",
         "//src/tessera:serving/csrc/mla_prefill_mg.cu",
+        "//src/tessera:serving/csrc/multi_term_nvfp4.cu",
         "//src/tessera:serving/csrc/rdna_quant.cu",
         "//src/tessera:serving/csrc/rdna_quant.cuh",
         "//src/tessera:serving/csrc/rdna_regdirect.cu",
@@ -16322,6 +16394,7 @@ ts_py_test(
     data = [
         "//src/tessera:serving/csrc/mhc_fused.cu",
         "//src/tessera:serving/csrc/mla_prefill_mg.cu",
+        "//src/tessera:serving/csrc/multi_term_nvfp4.cu",
         "//src/tessera:serving/csrc/rdna_quant.cu",
         "//src/tessera:serving/csrc/rdna_quant.cuh",
         "//src/tessera:serving/csrc/rdna_regdirect.cu",

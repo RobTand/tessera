@@ -1,0 +1,167 @@
+"""Group-16 NVFP4 residual terms for one 16-row Blackwell MMA tile."""
+from functools import cache
+from pathlib import Path
+
+import torch
+
+from .alphabet import E2M1_VALUES
+from .serving.backend import offload_flags, probed_platform_token
+
+_PEAK = 6 * torch.finfo(torch.float8_e4m3fn).max
+_CAPACITIES = (16, 8, 4, 4)
+_FP32_MAX = torch.finfo(torch.float32).max
+
+
+def _terms(num_terms):
+    if type(num_terms) is not int or num_terms not in (1, 2, 3, 4):
+        raise ValueError("num_terms must be 1, 2, 3 or 4")
+
+
+def packed_terms(num_terms, routes):
+    """Return the term count that fits one tile at this expert's route count."""
+    _terms(num_terms)
+    return num_terms if routes <= _CAPACITIES[num_terms - 1] else 1
+
+
+def _input(x, num_terms):
+    _terms(num_terms)
+    if x.ndim != 2 or not all(x.shape):
+        raise ValueError("x must be a nonempty 2-D tensor")
+    if x.shape[1] % 64:
+        raise ValueError("x width K must be a multiple of 64")
+    if not x.is_contiguous() or not x.is_floating_point():
+        raise ValueError("x must be contiguous and floating point")
+
+
+def quantize_nvfp4_multi_term(x, num_terms):
+    """Encode FP32 residuals. Each positive global is a quantization multiplier.
+
+    Store 1 for a zero row or a row whose FP32 dequantization scale rounds to zero.
+    Cap an unrepresentable inverse scale at the largest finite FP32 value.
+    """
+    _input(x, num_terms)
+    rem = x.float().reshape(x.shape[0], -1, 16)
+    if not rem.isfinite().all():
+        raise ValueError("x must be finite in FP32")
+    levels = torch.tensor(E2M1_VALUES, device=x.device, dtype=torch.float32)
+    mid = (levels[:7] + levels[1:8]) / 2
+    q, sf, a_global = [], [], []
+    for _ in range(num_terms):
+        groups = rem.abs().amax(-1)
+        peak = groups.amax(-1).double()
+        active = (peak / _PEAK).float() != 0
+        a = torch.where(active, (_PEAK / peak).clamp_max(_FP32_MAX).float(), 1.)
+        scale = ((groups.double() / 6).float() * a[:, None]).clamp_max(448)
+        sf8 = scale.to(torch.float8_e4m3fn)
+        s = sf8.float().unsqueeze(-1)
+        v = rem * a[:, None, None] / torch.where(s == 0, 1., s)
+        mag = v.abs()
+        code = torch.bucketize(mag, mid)
+        code += ((code % 2 == 1) & (mag == mid[code.clamp_max(6)])).long()
+        code = torch.where(s != 0, code | (v.signbit().long() << 3), 0).byte()
+        row = code.view_as(x)
+        q.append(row[:, ::2] | (row[:, 1::2] << 4))
+        sf.append(sf8.view(torch.uint8))
+        a_global.append(a)
+        decoded = levels[code.long()] * s / a[:, None, None]
+        rem = rem - decoded.clamp(-_FP32_MAX, _FP32_MAX)
+    return torch.stack(q), torch.stack(sf), torch.stack(a_global)
+
+
+def _decode(q, sf, dtype):
+    table = torch.tensor(E2M1_VALUES, device=q.device, dtype=dtype)
+    codes = torch.stack((q & 15, q >> 4), dim=-1).flatten(-2)
+    blocks = table[codes.long()].unflatten(-1, (-1, 16))
+    return (blocks * sf.view(torch.float8_e4m3fn).to(dtype).unsqueeze(-1)).flatten(-2)
+
+
+def dequantize_nvfp4_multi_term(q, sf, a_global, *, dtype=torch.float32):
+    """Decode each term at the specified precision and sum across terms."""
+    if q.ndim != 3 or q.shape[-1] % 32 or not all(q.shape):
+        raise ValueError("q must have shape [terms, rows, K/2] for nonempty 64-wide tiles")
+    _terms(q.shape[0])
+    if (sf.shape != (*q.shape[:2], q.shape[-1] // 8) or a_global.shape != q.shape[:2]
+            or q.dtype != torch.uint8 or sf.dtype != torch.uint8 or a_global.dtype != torch.float32):
+        raise ValueError("q, sf or a_global has an invalid shape or dtype")
+    decoded = _decode(q, sf, dtype) / a_global.to(dtype).unsqueeze(-1)
+    return decoded.clamp(-torch.finfo(dtype).max, torch.finfo(dtype).max).sum(0)
+
+
+def _extension(device=None):
+    token = probed_platform_token(device, torch)
+    if token not in ("sm_120", "sm_121"):
+        raise ValueError(f"{token} cannot run multi-term NVFP4. It requires sm_120a or sm_121a")
+    return _load(token)
+
+
+@cache
+def _load(token):
+    from torch.utils.cpp_extension import load
+
+    name = "tessera_multi_term_nvfp4" if token == "sm_121" else "tessera_multi_term_nvfp4_sm120"
+    return load(name, [str(Path(__file__).parent / "serving/csrc/multi_term_nvfp4.cu")],
+                extra_cuda_cflags=["-O3", "--fmad=false",
+                                   *(f"-DROUTES_T{t}={routes}" for t, routes in enumerate(_CAPACITIES, 1)),
+                                   *offload_flags(token, joined=True, arch_specific=True)])
+
+
+def quantize_nvfp4_multi_term_cuda(x, num_terms):
+    """Read each BF16 element once. The device checks finiteness on each launch."""
+    _input(x, num_terms)
+    if not x.is_cuda or x.dtype != torch.bfloat16:
+        raise ValueError("x must be CUDA BF16")
+    return _extension(x.device).quantize(x, num_terms)
+
+
+def _weights(weight):
+    q, sf, global_scale = weight
+    if q.ndim not in (2, 3) or sf.shape != (*q.shape[:-1], q.shape[-1] // 8):
+        raise ValueError("weight needs [N,K/2] or [experts,N,K/2] codes and group-16 scales")
+    # Accept a stock scalar, one multiplier per expert, or one per weight row.
+    if q.ndim == 3 and global_scale.shape == q.shape[:1]:
+        global_scale = global_scale[:, None]
+    return q, sf, global_scale.expand(q.shape[:-1])
+
+
+def dequantize_nvfp4_weight(weight, *, dtype=torch.float64):
+    """Decode row-major stock weight bytes and apply the FP32 weight multiplier."""
+    q, sf, wg = _weights(weight)
+    return _decode(q, sf, dtype) * wg.to(dtype).unsqueeze(-1)
+
+
+def round_fp64_to_bf16(value):
+    """Round an FP64 reference directly, including values beside a BF16 midpoint."""
+    if value.dtype != torch.float64:
+        raise ValueError("value must be FP64")
+    f32 = value.float()
+    midpoint = (f32.contiguous().view(torch.int32) & 0xffff) == 0x8000
+    rounded = f32.double()
+    direction = torch.where(value > rounded, torch.inf, -torch.inf).to(torch.float32)
+    corrected = torch.where(midpoint & (value != rounded), torch.nextafter(f32, direction), f32)
+    return corrected.bfloat16()
+
+
+def nvfp4_multi_term_oracle(activation, weight):
+    """Multiply the decoded operands in FP64. Use the same route capacity as the MMA."""
+    q, sf, wg = _weights(weight)
+    experts, n = (1, q.shape[0]) if q.ndim == 2 else q.shape[:2]
+    t, rows = activation[0].shape[:2]
+    used = packed_terms(t, rows // experts)
+    x = dequantize_nvfp4_multi_term(*(p[:used] for p in activation), dtype=torch.float64)
+    w = dequantize_nvfp4_weight((q, sf, wg))
+    y = x.reshape(experts, -1, x.shape[-1]) @ w.reshape(experts, n, -1).transpose(1, 2)
+    return y[0] if q.ndim == 2 else y
+
+
+def nvfp4_multi_term_gemm(activation, weight):
+    """Apply one dense weight or one weight per expert to equally sized route buckets.
+
+    Flatten expert-major activation rows before quantization. Supply row-major scale bytes
+    and an FP32 weight dequantization multiplier.
+    """
+    q, sf, wg = _weights(weight)
+    experts = q.shape[0] if q.ndim == 3 else 1
+    if experts < 1 or activation[0].shape[1] % experts:
+        raise ValueError("activation rows must fill equal nonempty expert buckets")
+    used = packed_terms(activation[0].shape[0], activation[0].shape[1] // experts)
+    return _extension(q.device).gemm(*activation, q, sf, wg, used)

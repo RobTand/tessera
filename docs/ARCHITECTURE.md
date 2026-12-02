@@ -574,6 +574,24 @@ It is not numerical, native or serving qualification; those `*_qualification_inh
 Derived (inherited) timing, and tables without v3 scoped semantics, publish `menu_admitted` false.
 Held, failed, unsupported and pending results keep their refusal status and carry no `menu_admitted` key.
 
+## Experimental multi-term NVFP4 projection
+
+`tessera.multi_term_nvfp4` packs one to four activation terms into a Blackwell 16-row MMA tile.
+The fused quantizer reads a BF16 row once. Each term encodes the FP32 residual with E2M1 nibbles and one UE4M3 scale per 16 values.
+Each term and row has its own FP32 quantization multiplier.
+The activation storage per row is `T * (K/2 + K/16 + 4)` bytes.
+At K = 1024 and 4096, eight lanes share each group of 16 register-resident residuals. Other widths use a shared FP32 residual row.
+
+Two terms fit eight routes per expert. Three and four terms fit four routes.
+Larger buckets use term zero. The kernel accepts dense weights and equal-sized expert buckets with row-major scale bytes.
+The MMA accumulates each term in FP32. The epilogue applies the global scales and sums the terms in FP64 before rounding to BF16.
+The caller applies the activation function and its model-specific clipping limit.
+The JIT targets sm_120a or sm_121a according to the input device.
+
+The reference rounds FP64 directly to BF16.
+If a CPU or GPU FP64 reduction leaves a residue at exact cancellation, the comparison checks the integer packed dot and rational global scales.
+The [Wave 1 measurement](measurements/2026-12-01-nvfp4-multi-term-reevaluation.md) covers the original implementation. The [Wave 2 GB10 measurement](measurements/2026-12-01-nvfp4-multi-term-wave2-gb10.md) compares both kernels on the same shapes and adds an eight-expert captured-token test. The [Wave 3 GB10 measurement](measurements/2026-12-01-nvfp4-multi-term-wave3-gb10.md) reports same-host timings for packed FP4 conversion and bulk L2 prefetch.
+
 ## Register-direct routed kernel (stage 1; not selected)
 
 `tessera.regdirect_routed` owns the register-direct routed T-8 kernel (`serving/csrc/regdirect_routed.cu`).
