@@ -134,7 +134,9 @@ def test_lds_budget(host_oracle):
             assert lds_bytes(window, tables, arch="gfx1201") == tables * 2 ** window
             assert lds_bytes(window, tables, arch="gfx1151", dump=True) == tables * 2 ** window
             half = tables * 2 ** (window + 1)
-            assert lds_bytes(window, tables, arch="gfx1151") == min(65536, half + 512)
+            blocks = min(8, 131072 // half)
+            keep_lut = min(8, 131072 // (half + 512)) == blocks
+            assert lds_bytes(window, tables, arch="gfx1151") == half + 512 * keep_lut
     with pytest.raises(GrammarError, match="integer"):
         resident_bytes(1.5, (4,) * 16, projection_group="down", window_bits=12)
     with pytest.raises(GrammarError, match="tables"):
@@ -220,6 +222,7 @@ def dot_products(a, b, arch):
 
 
 def raw_reference(oracle, products, splits):
+    """Use the same FP32 bounds that the standalone HIP atom probe checks on silicon."""
     dot, model = products
     if model is None:
         return (dot,)
@@ -349,6 +352,24 @@ def test_route_rejects_narrow_ids_before_sentinel():
         rd.route(torch.tensor([[0]], dtype=torch.int8), torch.ones(1, 1), 128)
 
 
+@pytest.mark.parametrize("capture", [False, True], ids=["eager", "capture"])
+def test_route_under_inference_mode(monkeypatch, capture):
+    from tessera import rdna_regdirect as rd
+
+    with torch.inference_mode():
+        ids = (torch.full((129,), 7) if capture else torch.arange(128) % 8)[:, None]
+        weights = torch.ones_like(ids).float()
+        if capture:
+            # Run the real sort, count and prefix ops on CPU while exercising the CUDA capture branch.
+            monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda _: True))
+            monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+            monkeypatch.setattr(torch.Tensor, "item", lambda _: pytest.fail("route read a scalar during capture"))
+        routing = rd.route(ids, weights, 8)
+        assert torch.is_inference(routing.offsets)
+        assert tuple(routing.prefixes) == ((16, 32) if capture else (16,))
+        assert routing.offsets.tolist() == ([0] * 8 + [129] if capture else list(range(0, 129, 16)))
+
+
 @pytest.mark.parametrize("field", ["x", "a_scale", "w_scale", "routed", "shared"])
 def test_dtype_refusal_precedes_jit(monkeypatch, field):
     from tessera import rdna_regdirect as rd
@@ -470,7 +491,8 @@ def test_dense_split_k_matches_one_slice_and_window_replay(host_oracle, comparis
     # A contiguous view with a one-byte offset exercises the direct-load alignment boundary.
     xbytes = torch.empty(65 * k + 1, dtype=torch.uint8, device="cuda")[1:].view(65, k)
     x = torch.arange(65 * k).reshape(65, k) % 5 - 2
-    # With signed weights, zero activation terms can still produce negative zero.
+    # Group zero has rate eight and sorts to index 114. Its nonzero term is in
+    # zero-based slice 14/16 or 3/4. Signed weights also give this row negative-zero products.
     x[0].zero_()
     x[0, 0] = 1
     x = x.to(torch.float8_e4m3fn)

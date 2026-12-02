@@ -14,14 +14,27 @@ TESSERA_RDNA_HD inline TileRange tile_range(unsigned block, unsigned blocks, uns
 }
 
 struct LaunchShape {
-    int mt, splits, workgroups;
+    int mt, splits, split_target;
     int64_t tiles;
     unsigned items, blocks;
 };
 
-TESSERA_RDNA_HD inline int routed_slices(int64_t tiles, int workgroups, int cap) {
-    if (tiles >= workgroups || cap == 1) return 1;
-    return tiles * 2 >= workgroups || cap == 2 ? 2 : 4;
+TESSERA_RDNA_HD constexpr int lds_bytes(int window, int tables, bool gfx11, bool dump) {
+    int bytes = tables << window;
+    if (!gfx11 || dump) return bytes;
+    bytes *= sizeof(uint16_t);
+    constexpr int act_bytes = 256 * sizeof(uint16_t);
+    return bytes + (bytes + act_bytes <= 2 * 65536 / 8 ? act_bytes : 0);
+}
+
+constexpr int blocks_per_wgp(int alu_blocks, int cu_lds, int bytes) {
+    int lds_blocks = 2 * cu_lds / bytes;
+    return alu_blocks < lds_blocks ? alu_blocks : lds_blocks;
+}
+
+TESSERA_RDNA_HD inline int routed_slices(int64_t tiles, int target, int cap) {
+    if (tiles >= target || cap == 1) return 1;
+    return tiles * 2 >= target || cap == 2 ? 2 : 4;
 }
 
 inline int m_tiles(int routes, int projections, int routed_bm, bool dump) {
@@ -30,7 +43,7 @@ inline int m_tiles(int routes, int projections, int routed_bm, bool dump) {
 }
 
 inline LaunchShape launch_shape(int rows, int routes, int experts, int projections,
-                                int groups, int routed_bm, bool dump, int workgroups) {
+                                int groups, int routed_bm, bool dump, int workgroups, int processors) {
     int mt = m_tiles(routes, projections, routed_bm, dump);
     int bm = 16 * mt;
     int64_t items = (int64_t(routes) + bm - 1) / bm;
@@ -42,9 +55,11 @@ inline LaunchShape launch_shape(int rows, int routes, int experts, int projectio
     int ntiles = (rows - 1) / 64 + 1;
     int64_t tiles = items * ntiles;
     int splits = 1;
+    // Four 128-thread blocks supply four Wave32 waves to each of the four SIMDs in a WGP.
+    int split_target = workgroups < 4 * processors ? workgroups : 4 * processors;
     if (!dump && routes && groups >= 32 && routed_bm) {
         // When all routes fit one M tile, the device prefix decides how many experts need work.
-        splits = routed_slices(routes <= bm ? ntiles : tiles, workgroups, 4);
+        splits = routed_slices(routes <= bm ? ntiles : tiles, split_target, 4);
     } else if (!dump && !routed_bm && routes && groups >= 32 && routes <= 32) {
         bool short_dense = routes <= 8;
         int target = workgroups * (short_dense ? 2 : 1);
@@ -53,7 +68,7 @@ inline LaunchShape launch_shape(int rows, int routes, int experts, int projectio
             splits *= 2;
     }
     int64_t cap = items > workgroups ? items : workgroups;
-    return {mt, splits, workgroups, tiles, unsigned(items), unsigned(tiles < cap ? tiles : cap)};
+    return {mt, splits, split_target, tiles, unsigned(items), unsigned(tiles < 2LL * workgroups ? tiles : cap)};
 }
 
 }  // namespace tessera::rdna::regdirect

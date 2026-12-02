@@ -658,6 +658,7 @@ ts_py_library(
     deps = [
         ":__init___cycle",
         ":errors",
+        ":rdna_quant",
         ":wire",
     ],
 )
@@ -670,6 +671,7 @@ ts_py_library(
     deps = [
         ":__init___cycle",
         ":bf16_route_cycle",
+        ":errors",
         ":jit_build_lock",
         ":load_built",
     ],

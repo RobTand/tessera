@@ -559,9 +559,9 @@ A layer can pass Et=0 when an earlier layer already counted its checkpoint-wide 
 The kernel uses the Wave32 primitives and JIT loader in §5.3.2.
 On `gfx1201`, each lane loads eight E4M3FN activation bytes. WMMA takes FP8 operands.
 On `gfx1151`, each lane loads the full 16-byte activation row. WMMA takes FP16 operands.
-The workgroup widens the weight table to FP16 once. A 256-entry LDS table widens activations.
-Two L14 weight tables fill the 64 KiB workgroup limit. This variant widens activations in registers.
-At L14, forward uses 16,384 or 32,768 LDS bytes on `gfx1201` and 33,280 or 65,536 on `gfx1151`.
+The workgroup widens the weight table to FP16 once. It adds a 512-byte activation table only when eight blocks still fit in the WGP's 128 KiB of LDS.
+One weight table permits this through L12, and two through L11. Wider tables use register conversion for activations.
+At L14, forward requests 16,384 or 32,768 dynamic LDS bytes on `gfx1201` and 32,768 or 65,536 on `gfx1151`.
 DUMP uses the original byte tables on both targets. The K loop has no workgroup barriers.
 Adjacent blocks share the N tiles of one expert's M tile. Each block reads its table once, 16 bytes per thread per iteration.
 
@@ -578,20 +578,24 @@ At R4, three 16-lane shifts build the histories for all eight columns. Within ea
 The 64-row `gfx1151` tile prefetches the first 16 activation rows and loads the other live subtiles at WMMA.
 The 16-row R4 kernel uses streaming wire loads on `gfx1201` and cached wire loads on `gfx1151`.
 
-The launcher caches HIP's resident block count for each selected kernel on the current device.
-The query uses the actual window, projection count, table count, M tile width and DUMP mode.
+The kernels use zero static LDS. The launcher queries HIP at zero dynamic LDS to get the selected kernel's wave and register limit.
+Two CUs share a WGP. Dividing their combined LDS by the dynamic bytes per block gives the LDS limit.
+The launcher caches the smaller block count for the device, kernel and allocation. Grids shorter than two resident grids launch one block per tile.
 Dense calls with up to eight rows can use 2, 4, 8 or 16 K slices to fill twice that capacity.
-Other dense calls with up to 32 rows and routed calls can use two or four slices to fill one resident grid.
+Other dense calls with up to 32 rows can use two or four slices to fill one resident grid.
 The planner requires at least 32 K groups and eight groups per slice.
 When all routes fit one M tile, the launcher reserves up to four slices. The device reads the live expert prefix and selects the slice count.
 For larger route sets the host bounds the reservation with the route and expert counts.
-Routed calls select one, two or four slices from the live expert prefix and device occupancy.
+Routed calls select one, two or four slices from the live expert prefix. Their target is the smaller of the resident capacity and four blocks per WGP.
+Four 128-thread blocks supply four Wave32 waves per SIMD across a WGP's four SIMDs.
 The expert spread of other tokens in the batch, or a different device, can change one token's BF16 output.
 A single live slice writes the output directly. With multiple slices, a second kernel sums FP32 partials in order before scales, SwiGLU and BF16 rounding.
 It processes four adjacent columns together when the row width and output alignment permit it.
 Different slice counts change the FP32 summation order. Device tests compare each count with an independent scalar reference.
 On `gfx1201` the exact-product fixtures require bit parity.
-Both test suites use the same host oracle for `gfx1151.wmma.ones_complement.v1`.
+Before the device matrix runs, the HIP test probes one WMMA atom on the current GPU with signed cancellation, all-negative products and negative-zero products at zero and nonzero mass.
+It requires exact FP32 words on all lanes for the all-negative and zero-mass cases.
+On `gfx1151` it checks cancellation against two FP32 epsilons per unit of absolute product mass. Both test suites use that probe's host oracle.
 For signed cancellation it bounds the error from the absolute product sum, the longest chain of 16-K WMMA atoms and the FP32 adds that combine the live slices.
 A negative-zero product can move a nonzero-mass dot by one adjacent FP32 value.
 The tests propagate the endpoints through the real scales, BF16 rounding and SwiGLU.
@@ -602,8 +606,6 @@ Isolated products, positive inputs, DUMP and ordered route sums require bit pari
 `token_sum_shared` rounds the ordered route sum to BF16 before adding the shared expert. `dump` decodes each expert independently.
 The serving plugin has no entry for this kernel. Flux submits the CPU tests to BuildBuddy.
 `tests/csrc/check_rdna_regdirect.py` checks compiler resources on both targets. Its device mode also checks the output on the selected GPU.
-At `a66ec3b8`, the coordinator ran the HIP fixture on both the RX 9070 XT and Strix Halo.
-The Strix Halo Python split test at that commit exposed an FP32 signed-zero residual. Hardware results apply to the measured commit.
 
 ## Register-direct fragment wire (stage 1; not a serving path)
 

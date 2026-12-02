@@ -4,6 +4,7 @@ from operator import index
 
 from .errors import GrammarError
 from . import rdna_quant
+from .rdna_quant import _window
 
 
 def _count(value, field):
@@ -14,18 +15,17 @@ def _count(value, field):
 
 
 def lds_bytes(window_bits, tables_per_expert, *, arch, dump=False):
-    """Return the static LDS allocation for one workgroup."""
+    """Return the dynamic LDS allocation for one workgroup."""
     tables_per_expert = _count(tables_per_expert, "tables_per_expert")
     if tables_per_expert not in (1, 2):
         raise GrammarError("RDNA LDS needs one or two tables per expert")
     if arch not in rdna_quant.SUPPORTED_RDNA_ARCHS:
         raise GrammarError(f"unsupported RDNA LDS architecture {arch}")
-    if type(window_bits) is not int or not 10 <= window_bits <= 14:
-        raise GrammarError(f"RDNA window_bits must be an integer from 10 to 14, got {window_bits!r}")
-    size = tables_per_expert << window_bits
+    size = tables_per_expert * _window(window_bits)
     if arch == "gfx1151" and not dump:
         size *= 2
-        if size < 65536:
+        # Keep the activation table only when eight blocks still fit in a 128 KiB WGP.
+        if size + 512 <= (2 * 65536) // 8:
             size += 512
     return size
 
@@ -39,7 +39,7 @@ def resident_bytes(rows, rates, *, projection_group, window_bits, experts=None, 
     Add Et*Pt*2**L table bytes and 4*E*P*N scale bytes. Et=1 or Pt=1 shares
     the corresponding table axis. Et=0 charges a table already counted in another layer.
     """
-    from .rdna_fragment_wire import _group_rates, _projection_count, _window
+    from .rdna_fragment_wire import _group_rates, _projection_count
 
     groups = _group_rates(rates)
     rows = _count(rows, "rows")
@@ -68,7 +68,8 @@ def route(expert_ids, routing_weights, experts):
     experts = _count(experts, "experts")
     if experts < 1:
         raise GrammarError("RDNA experts must be positive")
-    # Count invalid IDs in a separate bin. An invalid scatter index would abort the GPU context.
+    # The sentinel gives CPU and eager CUDA (>16 routes) a named GrammarError.
+    # Captured and short CUDA routes check it with _assert_async.
     safe = expert_ids
     if safe.dtype in (torch.int32, torch.int64):
         safe = safe.masked_fill((safe < 0) | (safe >= experts), experts)

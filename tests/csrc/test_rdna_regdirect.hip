@@ -1,19 +1,21 @@
 #include "rdna_regdirect.cuh"
 #include <cmath>
 #include <cstddef>
+#include <limits>
 
 struct Bounds { float lo = INFINITY, hi = -INFINITY; };
 
-// gfx1151.wmma.ones_complement.v1 bounds one 16-K atom by 2^-22 times its input mass.
+// probe_atoms checks two FP32 epsilons per unit of absolute product mass on the actual GPU.
 // A term traverses at most ceil(G/S) atoms and S-1 round-to-nearest FP32 adds.
 static Bounds wmma_bounds(float dot, float mass, bool negative_zero, int k, int splits) {
     if (!std::isfinite(dot) || !std::isfinite(mass)) return {dot, dot};
     Bounds b{dot, dot};
     if (mass > std::abs(dot)) {
         int atoms = (k / 16 + splits - 1) / splits;
-        double t = std::ldexp(double(atoms), -22) + std::ldexp(double(splits - 1), -24);
+        constexpr double atom_error = 2.0 * std::numeric_limits<float>::epsilon();
+        double t = atoms * atom_error + std::ldexp(double(splits - 1), -24);
         // gamma bounds the product of the successive (1 + error) factors.
-        double radius = mass * t / (1 - t);
+        double radius = atoms == 1 && splits == 1 ? mass * t : mass * t / (1 - t);
         double lo = dot - radius, hi = dot + radius;
         b = {float(lo), float(hi)};
         if (b.lo < lo) b.lo = std::nextafter(b.lo, dot);
@@ -45,7 +47,7 @@ extern "C" void rdna_launch_checks() {
     using tessera::rdna::regdirect::launch_shape;
     for (int m : {1, 2, 4, 8, 16, 17, 32, 33, 64, 128}) {
         for (int p : {1, 2}) {
-            auto shape = launch_shape(4096, m, 1, p, 256, 0, false, 256);
+            auto shape = launch_shape(4096, m, 1, p, 256, 0, false, 256, 32);
             int mt = m <= 16 ? 1 : (m <= 32 || p == 2 ? 2 : 4);
             assert(shape.mt == mt);
             assert(shape.splits == (m <= 8 ? 8 : m <= 32 ? 4 : 1));
@@ -53,31 +55,45 @@ extern "C" void rdna_launch_checks() {
             assert(shape.blocks == shape.tiles);
         }
     }
-    assert(launch_shape(2048, 1, 1, 1, 256, 0, false, 256).splits == 16);
-    assert(launch_shape(8192, 1, 1, 1, 32, 0, false, 256).splits == 4);
-    assert(launch_shape(16384, 1, 1, 1, 32, 0, false, 256).splits == 2);
-    assert(launch_shape(4096, 1, 1, 1, 31, 0, false, 256).splits == 1);
-    assert(launch_shape(4096, 0, 1, 1, 32, 0, false, 256).blocks == 0);
-    assert(launch_shape(1024, 4, 16, 2, 128, 16, false, 256).splits == 4);
-    assert(launch_shape(2048, 4, 16, 1, 64, 16, false, 256).splits == 4);
-    assert(launch_shape(4096, 1, 1, 1, 256, 0, false, 160).splits == 4);
+    assert(launch_shape(2048, 1, 1, 1, 256, 0, false, 256, 32).splits == 16);
+    assert(launch_shape(8192, 1, 1, 1, 32, 0, false, 256, 32).splits == 4);
+    assert(launch_shape(16384, 1, 1, 1, 32, 0, false, 256, 32).splits == 2);
+    assert(launch_shape(4096, 1, 1, 1, 31, 0, false, 256, 32).splits == 1);
+    assert(launch_shape(4096, 0, 1, 1, 32, 0, false, 256, 32).blocks == 0);
+    assert(launch_shape(1024, 4, 16, 2, 128, 16, false, 256, 32).splits == 4);
+    assert(launch_shape(2048, 4, 16, 1, 64, 16, false, 256, 32).splits == 4);
+    assert(launch_shape(4096, 1, 1, 1, 256, 0, false, 160, 32).splits == 4);
     // The same 16 routes can occupy one, six, or sixteen expert tiles.
-    auto routed = launch_shape(1024, 16, 16, 2, 128, 16, false, 160);
+    auto routed = launch_shape(1024, 16, 16, 2, 128, 16, false, 160, 32);
     assert(routed.splits == 4);
     using tessera::rdna::regdirect::routed_slices;
-    assert(routed_slices(16, 160, routed.splits) == 4);
-    assert(routed_slices(96, 160, routed.splits) == 2);
-    assert(routed_slices(256, 160, routed.splits) == 1);
-    assert(routed_slices(16, 160, 2) == 2 && routed_slices(16, 160, 1) == 1);
+    assert(routed_slices(16, routed.split_target, routed.splits) == 4);
+    assert(routed_slices(96, routed.split_target, routed.splits) == 2);
+    assert(routed_slices(256, routed.split_target, routed.splits) == 1);
+    assert(routed_slices(16, routed.split_target, 2) == 2 && routed_slices(16, routed.split_target, 1) == 1);
+    using tessera::rdna::regdirect::blocks_per_wgp;
+    using tessera::rdna::regdirect::lds_bytes;
+    static_assert(blocks_per_wgp(16, 65536, lds_bytes(14, 1, true, false)) == 4);
+    static_assert(blocks_per_wgp(16, 65536, lds_bytes(14, 2, true, false)) == 2);
+    static_assert(blocks_per_wgp(16, 65536, lds_bytes(14, 1, false, false)) == 8);
+    static_assert(blocks_per_wgp(3, 65536, lds_bytes(14, 1, true, false)) == 3);
+    auto small = launch_shape(2048, 16, 8, 1, 64, 16, false, 448, 32);
+    assert(small.splits == 4 && small.split_target == 128);
+    assert(routed_slices(32, small.split_target, small.splits) == 4);
+    assert(routed_slices(96, small.split_target, small.splits) == 2);
+    assert(routed_slices(256, small.split_target, small.splits) == 1);
+    assert(launch_shape(2048, 64, 8, 1, 64, 16, false, 448, 32).splits == 1);
+    assert(launch_shape(160 * 64, 16, 1, 1, 32, 0, false, 128, 32).blocks == 160);
+    assert(launch_shape(256 * 64, 16, 1, 1, 32, 0, false, 128, 32).blocks == 128);
     for (int bm : {16, 32, 64}) {
-        auto shape = launch_shape(4096, 2101, 3, 1, 64, bm, false, 256);
+        auto shape = launch_shape(4096, 2101, 3, 1, 64, bm, false, 256, 32);
         assert(shape.splits == 1 && shape.mt * 16 == bm);
         assert(shape.tiles >= 64 * ((2101 + bm - 1) / bm));
     }
-    auto shape = launch_shape(65, 0, 3, 2, 32, 0, true, 256);
+    auto shape = launch_shape(65, 0, 3, 2, 32, 0, true, 256, 32);
     assert(shape.mt == 1 && shape.splits == 1 && shape.tiles == 6);
     for (unsigned routes : {1, 6, 177, 261}) {
-        shape = launch_shape(17 * 64, routes, routes, 1, 128, 16, false, 256);
+        shape = launch_shape(17 * 64, routes, routes, 1, 128, 16, false, 256, 32);
         for (unsigned active : {1u, (routes + 1) / 2, routes}) {
             std::vector<int> visits(active * 17);
             for (unsigned block = 0; block < shape.blocks; ++block) {
@@ -131,7 +147,7 @@ template<class T> struct Buffer {
 
 static size_t exact_comparisons, banded_comparisons;
 static int peak_bf16_ulps;
-static int processors;
+static int processors, cu_lds;
 static bool gfx1151;
 static float f32(uint16_t x) { return __builtin_bit_cast(float, uint32_t(x) << 16); }
 template<class T> void equal(const char* name, const std::vector<T>& actual, const std::vector<T>& want,
@@ -156,6 +172,88 @@ static float fp8(uint8_t byte) {
     int e = (byte & 127) >> 3, f = byte & 7;
     return std::copysign(std::ldexp(float(e ? 8 + f : f), e ? e - 10 : -9), byte & 128 ? -1.f : 1.f);
 }
+
+struct Atom { uint8_t a[16], b[16]; };
+
+extern "C" __global__ void rdna_wmma_atom(const Atom* input, float* out) {
+#if defined(TESSERA_RDNA_GFX11) || defined(TESSERA_RDNA_GFX12)
+    using namespace tessera::rdna;
+    int lane = threadIdx.x;
+    int k = sizeof(Activation) == 8 ? wmma_k_fp8(lane, 0) : 0;
+    Activation a, b;
+    __builtin_memcpy(&a, input[blockIdx.x].a + k, sizeof(a));
+    __builtin_memcpy(&b, input[blockIdx.x].b + k, sizeof(b));
+    auto d = RDNA_WMMA(activation_operand<false>(a, nullptr), activation_operand<false>(b, nullptr), F32Fragment{});
+    out[blockIdx.x * 32 + lane] = d[0];
+#endif
+}
+
+static void probe_atoms() {
+    enum Kind { cancel, all_negative, zero_mass, signed_zero };
+    const char* names[] = {"cancellation", "all-negative", "zero-mass", "signed-zero"};
+    for (auto kind : {cancel, all_negative, zero_mass, signed_zero}) {
+        std::vector<Atom> atoms;
+        int positions = kind == zero_mass ? 1 : 16;
+        for (uint8_t mag : {0x08, 0x30, 0x38, 0x40, 0x70}) for (int i = 0; i < positions; ++i) {
+            for (int j = 0; j < (kind == cancel ? 16 : 1); ++j) {
+                if (kind == cancel && j == i) continue;
+                Atom atom{};
+                for (int k = 0; k < 16; ++k) {
+                    atom.b[k] = mag;
+                    if (kind == all_negative) atom.a[k] = k == i ? 0xb0 : 0xb8; // -0.5 or -1
+                    if (kind == zero_mass || kind == signed_zero) {
+                        if (k & 1) atom.a[k] = 0x80;           // -0 * positive
+                        else atom.b[k] |= 0x80;                // +0 * negative
+                    }
+                }
+                if (kind == cancel) { atom.a[i] = 0x38; atom.a[j] = 0xb8; }
+                if (kind == signed_zero) atom.a[i] = 0x38;
+                atoms.push_back(atom);
+                if (kind == cancel) {
+                    int k = (j + 1) % 16;
+                    atom.a[k == i ? (k + 1) % 16 : k] = 1; // one E4M3FN subnormal
+                    atoms.push_back(atom);
+                }
+            }
+        }
+        Buffer<Atom> input(atoms);
+        Buffer<float> output(std::vector<float>(32 * atoms.size(), NAN));
+        hipLaunchKernelGGL(rdna_wmma_atom, dim3(atoms.size()), dim3(32), 0, nullptr, input.ptr, output.ptr);
+        check(hipGetLastError());
+        auto result = output.read();
+        size_t banded = 0;
+        double peak = 0;
+        bool zero_dot_residual = false;
+        for (size_t i = 0; i < atoms.size(); ++i) {
+            float dot = 0, mass = 0;
+            for (int k = 0; k < 16; ++k) {
+                float term = fp8(atoms[i].a[k]) * fp8(atoms[i].b[k]);
+                dot += term;
+                mass += std::abs(term);
+            }
+            auto b = wmma_bounds(dot, mass, kind == signed_zero, 16, 1);
+            for (int lane = 0; lane < 32; ++lane) {
+                float got = result[32 * i + lane];
+                if (__builtin_bit_cast(uint32_t, got) == __builtin_bit_cast(uint32_t, dot)) continue;
+                if (!(gfx1151 && (kind == cancel || kind == signed_zero) && got >= b.lo && got <= b.hi)) {
+                    std::fprintf(stderr, "probe %s atom %zu lane %d got %a expected %a in [%a,%a]\n",
+                                 names[kind], i, lane, got, dot, b.lo, b.hi);
+                    std::exit(1);
+                }
+                peak = std::max(peak, double(std::abs(got - dot)) / mass);
+                zero_dot_residual |= dot == 0 && got != 0;
+                ++banded;
+            }
+        }
+        std::printf("FP32 probe %s exact=%zu banded=%zu peak_abs_error_over_mass=%a\n",
+                    names[kind], result.size() - banded, banded, peak);
+        if (kind == cancel && gfx1151 && !zero_dot_residual) {
+            std::fprintf(stderr, "missing gfx1151 signed WMMA cancellation residual\n");
+            std::exit(1);
+        }
+    }
+}
+
 static uint16_t bf16(float x) {
     if (std::isnan(x)) return 0x7fff;
     uint32_t bits = __builtin_bit_cast(uint32_t, x);
@@ -188,8 +286,9 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
     int bm = E == 1 ? 0 : (peak > 32 && P == 1 ? 64 : peak > 16 ? 32 : 16);
     int workgroups;
     auto entry = kernel_for(L, P, NT, m_tiles(routes, P, bm, dump_only), dump_only);
-    check(resident_workgroups(entry, processors, workgroups));
-    auto shape = launch_shape(N, routes, E, P, G, bm, dump_only, budget ? budget : workgroups);
+    int bytes_per_block = lds_bytes(L, NT, gfx1151, dump_only);
+    check(resident_workgroups(entry, processors, cu_lds, bytes_per_block, workgroups));
+    auto shape = launch_shape(N, routes, E, P, G, bm, dump_only, budget ? budget : workgroups, processors);
     std::mt19937 gen(1049 + L);
     std::vector<int32_t> words, perm, sums;
     std::vector<int64_t> expert_offsets{0};
@@ -246,7 +345,7 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
     a.experts = E; a.table_experts = table_experts; a.rows = N; a.groups = G; a.window = L;
     a.routes = routes; a.top_k = top; a.a_row_mode = a_mode; a.limit = limit;
     if (dump_only) {
-        check(launch(a, P, NT, true, nullptr, shape));
+        check(launch(a, P, NT, true, nullptr, shape, bytes_per_block));
         equal("DUMP", bytes.read(), decoded);
         return;
     }
@@ -260,7 +359,7 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
         offsets[e + 1] += offsets[e];
     }
     if (positive && E > 1) {
-        int splits = routed_slices(int64_t(prefix.back()) * T, shape.workgroups, shape.splits);
+        int splits = routed_slices(int64_t(prefix.back()) * T, shape.split_target, shape.splits);
         if (splits != 4 || (last_expert && (bm != 64 || prefix[E-1] != 0))) {
             std::fprintf(stderr, "positive routed fixture missed its four-slice tile\n");
             std::exit(1);
@@ -285,10 +384,10 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
     if (E > 1) { a.offsets = off.ptr; a.sorted = sort.ptr; a.prefix = pre.ptr; }
     Buffer<float> partials(std::vector<float>(shape.splits == 1 ? 0 : shape.splits * P * routes * N, NAN));
     a.partials = partials.ptr;
-    check(launch(a, P, NT, false, nullptr, shape));
+    check(launch(a, P, NT, false, nullptr, shape, bytes_per_block));
     std::vector<std::vector<uint16_t>> outputs{out.read()};
     const int reserved = shape.splits;
-    if (E > 1 && shape.splits > 1 && routed_slices(int64_t(prefix.back()) * T, shape.workgroups, shape.splits) == 1) {
+    if (E > 1 && shape.splits > 1 && routed_slices(int64_t(prefix.back()) * T, shape.split_target, shape.splits) == 1) {
         for (float unused : partials.read()) if (!std::isnan(unused)) {
             std::fprintf(stderr, "single live slice wrote split scratch\n");
             std::exit(1);
@@ -298,7 +397,7 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
         for (int slices = shape.splits / 2; slices; slices /= 2) {
             check(hipMemcpy(out.ptr, expected.data(), expected.size() * sizeof(uint16_t), hipMemcpyHostToDevice));
             shape.splits = slices;
-            check(launch(a, P, NT, false, nullptr, shape));
+            check(launch(a, P, NT, false, nullptr, shape, bytes_per_block));
             outputs.push_back(out.read());
             if (positive || !gfx1151) equal("Split-K parity", outputs.back(), outputs.front());
         }
@@ -338,7 +437,7 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
             for (size_t j = 0; banded && j < outputs.size(); ++j) {
                 if (outputs[j][idx] == expected[idx] || !std::isfinite(f32(expected[idx]))) continue;
                 int cap = reserved >> j;
-                int splits = E == 1 ? cap : routed_slices(int64_t(prefix.back()) * T, shape.workgroups, cap);
+                int splits = E == 1 ? cap : routed_slices(int64_t(prefix.back()) * T, shape.split_target, cap);
                 float ends[2][2]{};
                 for (int p = 0; p < P; ++p) {
                     auto b = wmma_bounds(dot[p], mass[p], negzero[p], K, splits);
@@ -404,8 +503,9 @@ static void fp8_products() {
     p.x = acts.ptr; p.tables = tab.ptr; p.a_scale = p.w_scale = scale.ptr; p.out = out.ptr;
     p.experts = p.table_experts = p.top_k = p.groups = 1; p.rows = p.routes = 256; p.window = 10;
     int workgroups;
-    check(resident_workgroups(kernel<10, 1, 1, 4, false>, processors, workgroups));
-    check(launch(p, 1, 1, false, nullptr, launch_shape(256, 256, 1, 1, 1, 0, false, workgroups)));
+    int bytes_per_block = lds_bytes(10, 1, gfx1151, false);
+    check(resident_workgroups(kernel<10, 1, 1, 4, false>, processors, cu_lds, bytes_per_block, workgroups));
+    check(launch(p, 1, 1, false, nullptr, launch_shape(256, 256, 1, 1, 1, 0, false, workgroups, processors), bytes_per_block));
     equal("isolated OCP E4M3FN A x W", out.read(), want);
 }
 
@@ -423,17 +523,26 @@ int main() {
     check(hipGetDeviceProperties(&prop, 0));
     gfx1151 = std::strcmp(prop.gcnArchName, "gfx1151") == 0 || std::strncmp(prop.gcnArchName, "gfx1151:", 8) == 0;
     processors = prop.multiProcessorCount;
+    cu_lds = prop.sharedMemPerBlock;
     std::printf("device=%s wave=%d processors=%d\n", prop.gcnArchName, prop.warpSize, processors);
     if (prop.warpSize != 32) return 1;
+    probe_atoms();
     auto check_variant = [&](int l, int p, int nt, int mt, bool dump, Kernel expected) {
         auto entry = kernel_for(l, p, nt, mt, dump);
         int blocks, capacity;
         check(hipOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, expected, 128, 0));
-        check(resident_workgroups(entry, processors, capacity));
-        if (entry != expected || capacity != blocks * processors) std::exit(1);
+        int bytes = lds_bytes(l, nt, gfx1151, dump);
+        check(resident_workgroups(entry, processors, cu_lds, bytes, capacity));
+        hipFuncAttributes attr{};
+        check(hipFuncGetAttributes(&attr, reinterpret_cast<const void*>(entry)));
+        std::printf("L%d P%d NT%d MT%d dump=%d static=%zu dynamic=%d alu_blocks=%d resident_blocks=%d\n",
+                    l, p, nt, mt, dump, attr.sharedSizeBytes, bytes, blocks, capacity);
+        if (entry != expected || attr.sharedSizeBytes || capacity != std::min(blocks, 2 * cu_lds / bytes) * processors)
+            std::exit(1);
     };
     check_variant(10, 1, 1, 1, true, kernel<10, 1, 1, 1, true>);
     check_variant(12, 1, 1, 4, false, kernel<12, 1, 1, 4, false>);
+    check_variant(14, 1, 1, 1, false, kernel<14, 1, 1, 1, false>);
     check_variant(14, 2, 2, 2, false, kernel<14, 2, 2, 2, false>);
     for (int L : {10, 11, 12, 13, 14}) for (int P : {1, 2})
         for (int tables = 1; tables <= P; ++tables) exercise(L, 4, P, tables, 0, 0, true);

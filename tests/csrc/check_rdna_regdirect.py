@@ -1,5 +1,6 @@
 """Compile the standalone HIP test, check every kernel's ISA and resources, and optionally run it."""
 import argparse
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -33,12 +34,18 @@ def main():
                 spills[name[1]] = tuple(int(re.search(rf"(?m)^    \.{reg}_spill_count:\s+(\d+)", record)[1])
                                         for reg in ("sgpr", "vgpr"))
         reducers = set()
+        probe = False
         for match in re.finditer(r"\.amdhsa_kernel (\w+)\n(.*?)\.end_amdhsa_kernel", text, re.S):
             name, metadata = match.groups()
             private = int(re.search(r"\.amdhsa_private_segment_fixed_size (\d+)", metadata)[1])
+            static = int(re.search(r"\.amdhsa_group_segment_fixed_size (\d+)", metadata)[1])
+            if static:
+                raise ValueError(f"{name} uses {static} static LDS bytes, expected 0")
             sgprs, vgprs = spills[name]
             if private or sgprs or vgprs:
                 raise ValueError(f"{name} uses {private} private bytes and spills {sgprs} SGPRs and {vgprs} VGPRs")
+            if name == "rdna_wmma_atom":
+                probe = opcode in text[text.rindex(name + ":", 0, match.start()):match.start()]
             reducer = re.search(r"reduce_splitsILi([12])ELi([14])E", name)
             if reducer:
                 p, width = map(int, reducer.groups())
@@ -47,10 +54,13 @@ def main():
                 if width == 4 and not (re.search(r"(?:global|flat)_load_(?:b128|dwordx4)\b", body)
                                        and re.search(r"(?:global|flat)_store_(?:b64|dwordx2)\b", body)):
                     raise ValueError(f"{name} lacks a four-column partial load or BF16 store")
+        if not probe:
+            raise ValueError(f"missing rdna_wmma_atom hardware probe with {opcode}")
         if reducers != {(p, width) for p in (1, 2) for width in (1, 4)}:
             raise ValueError(f"missing split reduction widths: found {sorted(reducers)}")
         variants = set()
-        print("arch,L,projections,tables,M_tiles,dump,LDS_bytes,VGPRs_used,next_free_VGPR,private_bytes,SGPR_spills,VGPR_spills", flush=True)
+        prices = set()
+        print("arch,L,projections,tables,M_tiles,dump,static_LDS_bytes,dynamic_LDS_bytes,VGPRs_used,next_free_VGPR,private_bytes,SGPR_spills,VGPR_spills", flush=True)
         for match in re.finditer(r"\.amdhsa_kernel (\w*regdirect6kernelILi(\d+)ELi(\d+)ELi(\d+)ELi(\d+)ELb([01])\w*)\n"
                                  r"(.*?)\.end_amdhsa_kernel", text, re.S):
             name, window, projections, tables, mt, dump, metadata = match.groups()
@@ -63,8 +73,9 @@ def main():
                 if bool(streaming) != (args.arch == "gfx1201"):
                     raise ValueError(f"{name} has the wrong R4 wire cache policy on {args.arch}")
             nbytes = rdna_regdirect.lds_bytes(int(window), int(tables), arch=args.arch, dump=dump == "1")
-            if lds != nbytes:
-                raise ValueError(f"{name} uses {lds} LDS bytes, expected {nbytes}")
+            prices.add(f"static_assert(lds_bytes({window}, {tables}, {int(args.arch == 'gfx1151')}, {dump}) == {nbytes});")
+            if next_free != vgprs:
+                raise ValueError(f"{name} has next_free_vgpr {next_free}, used {vgprs}")
             if dump == "0" and opcode not in body:
                 raise ValueError(f"{name} lacks {opcode}")
             if args.arch == "gfx1151" and dump == "0" and not re.search(r"ds_(?:load|read)_u16(?:_d16(?:_hi)?)?\b", body):
@@ -73,12 +84,16 @@ def main():
                 raise ValueError(f"{name} lacks a 16-byte LDS table copy")
             variant = tuple(map(int, (window, projections, tables, mt, dump)))
             variants.add(variant)
-            print(args.arch, *variant, lds, vgprs, next_free, private, *spills[name], sep=",", flush=True)
+            print(args.arch, *variant, lds, nbytes, vgprs, next_free, private, *spills[name], sep=",", flush=True)
         expected = {(l, p, nt, mt, d) for l in range(10, 15) for p in (1, 2)
                     for nt in range(1, p + 1) for d in (0, 1)
                     for mt in ((1,) if d else (1, 2, 4) if p == 1 else (1, 2))}
         if variants != expected:
             raise ValueError(f"missing or unexpected RDNA kernel variants: {expected ^ variants}")
+        source = ['#include "rdna_regdirect.cuh"', "using tessera::rdna::regdirect::lds_bytes;", *sorted(prices)]
+        subprocess.run([os.environ.get("CXX", "c++"), "-std=c++17", "-x", "c++", "-fsyntax-only",
+                        "-I" + str(here.parents[1] / "src/tessera/serving/csrc"), "-"],
+                       input="\n".join(source), text=True, check=True)
         if not args.compile_only:
             binary = Path(tmp) / "test_rdna_regdirect"
             subprocess.run([*common, "-o", binary], check=True)

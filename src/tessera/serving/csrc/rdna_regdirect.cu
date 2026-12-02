@@ -19,7 +19,7 @@ struct Params {
     uint16_t* out;
     int experts, table_experts, rows, groups, window, routes, top_k, a_row_mode;
     float limit;
-    int workgroups;
+    int split_target;
     float* partials;
 };
 
@@ -200,15 +200,16 @@ __global__ __launch_bounds__(128) void kernel(Params p, unsigned items) {
 #if defined(TESSERA_RDNA_GFX11) || defined(TESSERA_RDNA_GFX12)
     constexpr int size = 1 << L, bm = 16 * MT;
     using Entry = std::conditional_t<Dump, uint8_t, TableEntry>;
-    constexpr bool act_lut = sizeof(Entry) == 2 && (NT * size + 256) * sizeof(Entry) <= 65536;
-    __shared__ __align__(16) Entry table[NT * size + (act_lut ? 256 : 0)];
+    constexpr bool act_lut = lds_bytes(L, NT, sizeof(TableEntry) == 2, Dump) > NT * size * sizeof(Entry);
+    extern __shared__ __align__(16) uint8_t shared_mem[];
+    auto* table = reinterpret_cast<Entry*>(shared_mem);
     int tid = threadIdx.x, lane = tid % 32, wave = tid / 32;
     unsigned tiles = (unsigned(p.rows) + 63) / 64;
     int64_t k = int64_t(p.groups) * 16;
     int splits = gridDim.y;
     if constexpr (!Dump) if (p.prefix) {
         items = p.prefix[p.experts];
-        splits = routed_slices(int64_t(items) * tiles, p.workgroups, splits);
+        splits = routed_slices(int64_t(items) * tiles, p.split_target, splits);
         if (blockIdx.y >= splits) return;
     }
     if (!items) return;
@@ -376,7 +377,7 @@ __global__ void reduce_splits(Params p, int splits, unsigned chunks) {
 #if defined(TESSERA_RDNA_GFX11) || defined(TESSERA_RDNA_GFX12)
     if (p.prefix) {
         int tiles = (p.rows - 1) / 64 + 1;
-        splits = routed_slices(int64_t(p.prefix[p.experts]) * tiles, p.workgroups, splits);
+        splits = routed_slices(int64_t(p.prefix[p.experts]) * tiles, p.split_target, splits);
         if (splits == 1) return;
     }
     int64_t count = int64_t(p.routes) * p.rows;
@@ -432,11 +433,12 @@ inline Kernel kernel_for(int window, int projections, int tables, int mt, bool d
     return nullptr;
 }
 
-inline hipError_t resident_workgroups(Kernel entry, int processors, int& count) {
-    int active;
-    auto status = hipOccupancyMaxActiveBlocksPerMultiprocessor(&active, entry, 128, 0);
-    if (status == hipSuccess) count = active * processors;
-    return status;
+inline hipError_t resident_workgroups(Kernel entry, int processors, int cu_lds, int bytes, int& count) {
+    int alu;
+    auto status = hipOccupancyMaxActiveBlocksPerMultiprocessor(&alu, entry, 128, 0);
+    if (status != hipSuccess) return status;
+    count = processors * blocks_per_wgp(alu, cu_lds, bytes);
+    return count ? hipSuccess : hipErrorInvalidConfiguration;
 }
 
 template<int P>
@@ -454,14 +456,14 @@ inline hipError_t launch_reducer(Params p, LaunchShape shape, hipStream_t stream
 }
 
 inline hipError_t launch(Params p, int projections, int tables, bool dump, hipStream_t stream,
-                         LaunchShape shape) {
+                         LaunchShape shape, int bytes) {
     if (!shape.tiles) return hipSuccess;
-    p.workgroups = shape.workgroups;
+    p.split_target = shape.split_target;
     auto entry = kernel_for(p.window, projections, tables, shape.mt, dump);
     if (!entry) return hipErrorInvalidValue;
     void* args[] = {&p, &shape.items};
     auto status = hipLaunchKernel(reinterpret_cast<const void*>(entry), dim3(shape.blocks, shape.splits),
-                                  dim3(128), args, 0, stream);
+                                  dim3(128), args, bytes, stream);
     if (status != hipSuccess || shape.splits == 1) return status;
     return projections == 1 ? launch_reducer<1>(p, shape, stream) : launch_reducer<2>(p, shape, stream);
 }
@@ -495,7 +497,7 @@ inline hipError_t sum_routes(const uint16_t* routed, const uint16_t* shared, uin
 #include <c10/hip/HIPStream.h>
 #include <torch/csrc/utils/pybind.h>
 #include <pybind11/stl.h>
-#include <unordered_map>
+#include <map>
 
 namespace {
 using namespace tessera::rdna::regdirect;
@@ -512,8 +514,9 @@ at::Tensor aligned(const at::Tensor& t, uintptr_t bytes) {
 }
 
 struct DeviceLimits {
-    int processors, activation_alignment;
-    std::unordered_map<Kernel, int> groups;
+    int processors, cu_lds;
+    bool gfx11;
+    std::map<std::pair<uintptr_t, int>, int> cache;
 };
 
 DeviceLimits& device_limits(int device) {
@@ -524,8 +527,9 @@ DeviceLimits& device_limits(int device) {
         C10_HIP_CHECK(hipGetDeviceProperties(&props, device));
         TORCH_CHECK(props.warpSize == 32, "RDNA requires wave32");
         limits.processors = props.multiProcessorCount;
-        limits.groups.clear();
-        limits.activation_alignment = __builtin_strncmp(props.gcnArchName, "gfx1151", 7) == 0 ? 16 : 8;
+        limits.cu_lds = props.sharedMemPerBlock;
+        limits.gfx11 = __builtin_strncmp(props.gcnArchName, "gfx1151", 7) == 0;
+        limits.cache.clear();
         previous = device;
     }
     return limits;
@@ -565,7 +569,7 @@ void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at:
         int a_rows = a_mode == 0 ? p.routes / top_k : p.routes;
         TORCH_CHECK(inputs[0].sizes() == at::IntArrayRef({a_rows, 16LL * groups}) && inputs[1].numel() == a_rows &&
                     inputs[2].sizes() == at::IntArrayRef({e, proj, rows}), "invalid RDNA activation or scale shape");
-        x = aligned(inputs[0], limits.activation_alignment);
+        x = aligned(inputs[0], limits.gfx11 ? 16 : 8);
         p.x = x.const_data_ptr<uint8_t>(); p.a_scale = inputs[1].const_data_ptr<float>();
         p.w_scale = inputs[2].const_data_ptr<float>();
         p.out = reinterpret_cast<uint16_t*>(out.mutable_data_ptr<at::BFloat16>());
@@ -587,14 +591,16 @@ void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at:
     int bm = routing.empty() ? 0 : routed_bm;
     auto entry = kernel_for(window, proj, tables.size(1), m_tiles(p.routes, proj, bm, dump), dump);
     TORCH_CHECK(entry, "invalid RDNA kernel variant");
-    auto& workgroups = limits.groups[entry];
-    if (!workgroups) C10_HIP_CHECK(resident_workgroups(entry, limits.processors, workgroups));
-    auto shape = launch_shape(rows, p.routes, e, proj, groups, bm, dump, workgroups);
+    int bytes = lds_bytes(window, tables.size(1), limits.gfx11, dump);
+    auto& workgroups = limits.cache[{reinterpret_cast<uintptr_t>(entry), bytes}];
+    if (!workgroups)
+        C10_HIP_CHECK(resident_workgroups(entry, limits.processors, limits.cu_lds, bytes, workgroups));
+    auto shape = launch_shape(rows, p.routes, e, proj, groups, bm, dump, workgroups, limits.processors);
     if (shape.splits > 1) {
         partials = at::empty({shape.splits, proj, p.routes, rows}, out.options().dtype(at::kFloat));
         p.partials = partials.mutable_data_ptr<float>();
     }
-    C10_HIP_CHECK(launch(p, proj, tables.size(1), dump, c10::hip::getCurrentHIPStream(), shape));
+    C10_HIP_CHECK(launch(p, proj, tables.size(1), dump, c10::hip::getCurrentHIPStream(), shape, bytes));
 }
 
 void reduce(const at::Tensor& routed, const Tensors& shared, at::Tensor out, int top_k) {
