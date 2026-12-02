@@ -1049,7 +1049,8 @@ def test_projection_counts_consumed_rows(m, width):
 
 @pytest.mark.parametrize("index,name", [(0, "x"), (1, "topk_ids"), (2, "topk_weights"),
                                         (3, "w13"), (4, "w13"), (5, "w13"),
-                                        (6, "w2"), (7, "w2"), (8, "w2"), (11, "call_counter")])
+                                        (6, "w2"), (7, "w2"), (8, "w2"), (11, "call_counter"),
+                                        (12, "stage_counter")])
 def test_native_routed_refuses_lazy_negative(index, name):
     from tessera.multi_term_nvfp4 import _extension
 
@@ -1059,6 +1060,7 @@ def test_native_routed_refuses_lazy_negative(index, name):
             torch.zeros(1, 1, device="cuda", dtype=torch.int32), torch.ones(1, 1, device="cuda"),
             *w13, *w2, 2, torch.zeros(1, device="cuda", dtype=torch.bool),
             torch.zeros(4, device="cuda", dtype=torch.int64)]
+    args.append(torch.zeros_like(args[11]))
     args[index] = torch._neg_view(args[index])
     with pytest.raises(RuntimeError, match=name):
         _extension().routed_moe(*args)
