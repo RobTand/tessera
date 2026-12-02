@@ -192,3 +192,28 @@ def test_residual_graph_replay(mode, splits, monkeypatch):
         else:
             expected = values[0]
         assert torch.equal(result.cpu(), expected.bfloat16())
+
+
+@pytest.mark.parametrize("mode", [0, 2])
+@pytest.mark.parametrize("splits", [1, 2])
+def test_residual_in_short_tail_of_same_expert(mode, splits):
+    from tessera import sm86_regdirect as rd
+
+    weight, decoded, _ = case(mode, 2)
+    # Expert zero owns one full block and one three-route tail. Expert one owns one route.
+    ids = torch.tensor([[0], [1], *([[0]] * 10)])
+    routing = rd.routes(ids, 2, device="cuda")
+    count, k = len(ids), decoded.size(-1)
+    hi = torch.ones(count, k, device="cuda", dtype=torch.float16)
+    packed = with_zero_row(hi.to(torch.float8_e4m3fn).view(torch.uint8))
+    scale = torch.ones(count, device="cuda")
+    expected = hi.clone()
+    if mode == 0:
+        expected[[1, 9, 10, 11]] *= 2  # Gate reads token order.
+    else:
+        expected[8:] *= 2  # Down reads sorted order.
+    args = dict(routing=routing, splits=splits)
+    reference = rd.forward(weight, with_zero_row(expected), a_mode="fp16", **args)
+    result = rd.forward(weight, packed, a_mode="e4m3", a_scale=scale,
+                        x_lo=packed, a_scale_lo=scale, **args)
+    assert torch.equal(result, reference)
