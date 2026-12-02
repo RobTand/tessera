@@ -4603,7 +4603,7 @@ and path loads through the non-executing resolver
 `tessera._dev.source_dependencies`. Tests that run the handwritten evidence tool
 declare its resolver in `tools/bazel/test_inputs.bzl` for both test lanes.
 A table of module names supplies import edges only to a caller that resolves names at runtime.
-The evidence tracks `python -m` launches as programs and JSON loader names as package data.
+The evidence tracks `python -m` launches by module path and records JSON loader files as data for the contract validator.
 A package `__init__`'s function-level
 imports are inputs of the modules that import the package or one of its
 attributes, not of its submodules, so the vLLM hook `tessera.serving.register`
@@ -10140,6 +10140,9 @@ Default-on promotion requires a separate decision after served evidence.
 The wheel ships the runtime contract and the native sources under
 `tessera/serving/csrc/`. The package-data table in `pyproject.toml` names
 `runtime_contract.json`, `csrc/*.cu` and `csrc/*.cuh`.
+Bazel gives packaging checks that full inventory. Each native loader gets its
+named sources and their local headers. The contract validator gets the JSON
+and the sources it checks in the extension and stock override tables.
 
 The plugin and producer read the same `runtime_contract.json` through
 `contract.contract_path()`. The window GEMV loader resolves its published

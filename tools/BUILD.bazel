@@ -88,6 +88,8 @@ ts_py_library(
     ],
     data = [
         "//:pyproject.toml",
+        "//src/tessera:files/serving/csrc",
+        "//src/tessera:serving/runtime_contract.json",
     ],
     deps = [
         "//src/tessera:__init___cycle",

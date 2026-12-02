@@ -98,6 +98,9 @@ ts_py_library(
         "csrc/check_rdna_regdirect.py",
     ],
     data = [
+        "//src/tessera:serving/csrc/rdna_regdirect.cu",
+        "//src/tessera:serving/csrc/rdna_regdirect.cuh",
+        "//src/tessera:serving/csrc/rdna_wmma.cuh",
         "csrc/test_rdna_regdirect.hip",
     ],
 )
@@ -16265,9 +16268,6 @@ ts_py_test(
     name = "test_rdna_quant_contract",
     path = "tests/test_rdna_quant_contract.py",
     library = ":test_rdna_quant_contract_lib",
-    data = [
-        "//src/tessera:files/serving/csrc",
-    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -16279,9 +16279,6 @@ ts_py_test(
     name = "test_rdna_quant_contract.bytes",
     path = "tests/test_rdna_quant_contract.py",
     library = ":test_rdna_quant_contract_lib",
-    data = [
-        "//src/tessera:files/serving/csrc",
-    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -18113,6 +18110,9 @@ ts_py_library(
     srcs = [
         "test_routed_fused_e2m1.py",
     ],
+    data = [
+        "//src/tessera:serving/csrc/routed_fused_window.cu",
+    ],
     deps = [
         "//experiments:t4_code/fused_e2m1_check",
         "//src/tessera:__init___cycle",
@@ -18650,6 +18650,9 @@ ts_py_library(
     name = "test_routed_terminal_cuda_lib",
     srcs = [
         "test_routed_terminal_cuda.py",
+    ],
+    data = [
+        "//src/tessera:serving/csrc/routed_fused_window.cu",
     ],
     deps = [
         "//src/tessera:__init___cycle",

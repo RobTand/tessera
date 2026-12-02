@@ -3087,6 +3087,9 @@ ts_py_library(
     srcs = [
         "t8r_speed/bench_class_dispatch.py",
     ],
+    data = [
+        "//src/tessera:serving/csrc/routed_fused_window.cu",
+    ],
     deps = [
         "//src/tessera:__init___cycle",
         "//src/tessera:expert_classes",
@@ -3206,6 +3209,9 @@ ts_py_library(
     srcs = [
         "t8r_speed/bench_t8r.py",
     ],
+    data = [
+        "//src/tessera:serving/csrc/routed_fused_window.cu",
+    ],
     deps = [
         "//src/tessera:__init___cycle",
         "//src/tessera:expert_classes",
@@ -3241,6 +3247,9 @@ ts_py_library(
     name = "t8r_speed/bench_uniform_production_arm",
     srcs = [
         "t8r_speed/bench_uniform_production_arm.py",
+    ],
+    data = [
+        "//src/tessera:serving/csrc/routed_fused_window.cu",
     ],
     deps = [
         "//src/tessera:__init___cycle",
@@ -3453,6 +3462,9 @@ ts_py_library(
     name = "t8r_speed/shared_fold_check",
     srcs = [
         "t8r_speed/shared_fold_check.py",
+    ],
+    data = [
+        "//src/tessera:serving/csrc/routed_fused_window.cu",
     ],
     deps = [
         "//src/tessera:__init___cycle",

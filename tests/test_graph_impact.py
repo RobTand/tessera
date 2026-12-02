@@ -267,9 +267,7 @@ def test_a_package_function_import_is_an_edge_of_its_callers_not_its_submodules(
 def test_a_name_table_is_an_edge_only_of_its_dynamic_importer(tessera, tmp_path):
     """A string table of module names (scheme.py's route builders, ext.py's
     loaders) is imported only where a module imports by a computed name, and
-    is no input elsewhere. runtime_contract.json's loaders are files of their
-    package: contract.py checks them with find_spec, which runs none of their
-    imports. A route that reads its own table must not join a cycle."""
+    is no input elsewhere. A route that reads its own table must not join a cycle."""
     sources = {
         'src/tessera/__init__.py': '',
         'src/tessera/table.py': 'BUILDERS = ("tessera.route", "build")\n',
@@ -277,9 +275,8 @@ def test_a_name_table_is_an_edge_only_of_its_dynamic_importer(tessera, tmp_path)
         'src/tessera/leaf.py': 'Y = 1\n',
         'src/tessera/dispatch.py': ('from importlib import import_module\nfrom .table import BUILDERS\n'
                                     'def build():\n    return import_module(BUILDERS[0])\n'),
-        'src/tessera/contract.json': '{"loaded_by": "tessera.route"}\n',
     }
-    pyproject = '[project]\nname = "x"\n[tool.setuptools.package-data]\ntessera = ["*.json"]\n'
+    pyproject = '[project]\nname = "x"\n'
     for path, text in {**sources, 'pyproject.toml': pyproject}.items():
         (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / path).write_text(text)
@@ -287,7 +284,6 @@ def test_a_name_table_is_an_edge_only_of_its_dynamic_importer(tessera, tmp_path)
     assert 'src/tessera/leaf.py' in built.reach('src/tessera/dispatch.py')
     assert 'src/tessera/leaf.py' not in built.reach('src/tessera/table.py')
     assert 'src/tessera/leaf.py' not in built.reach('src/tessera/__init__.py')
-    assert 'src/tessera/route.py' in built.data['src/tessera/__init__.py']
     assert 'src/tessera/route.py' not in built.data['src/tessera/table.py']
     assert max(map(len, tessera.graph.strongly_connected(built.evidence.modules, built.edges))) == 1
 

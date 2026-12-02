@@ -508,6 +508,9 @@ ts_py_library(
     srcs = [
         "kernel_roster.py",
     ],
+    data = [
+        "serving/csrc/window_gemv.cu",
+    ],
     deps = [
         ":__init___cycle",
         ":errors",
@@ -651,6 +654,9 @@ ts_py_library(
         "routed_fused.py",
         "serving/native_window.py",
     ],
+    data = [
+        "serving/csrc/routed_fused_window.cu",
+    ],
     deps = [
         ":__init___cycle",
         ":cached_unit_cycle",
@@ -743,6 +749,11 @@ ts_py_library(
     srcs = [
         "rdna_quant.py",
     ],
+    data = [
+        "serving/csrc/rdna_quant.cu",
+        "serving/csrc/rdna_quant.cuh",
+        "serving/csrc/rdna_wmma.cuh",
+    ],
     deps = [
         ":__init___cycle",
         ":jit_build_lock",
@@ -756,6 +767,11 @@ ts_py_library(
     name = "rdna_regdirect",
     srcs = [
         "rdna_regdirect.py",
+    ],
+    data = [
+        "serving/csrc/rdna_regdirect.cu",
+        "serving/csrc/rdna_regdirect.cuh",
+        "serving/csrc/rdna_wmma.cuh",
     ],
     deps = [
         ":__init___cycle",
@@ -783,6 +799,9 @@ ts_py_library(
     name = "regdirect_routed",
     srcs = [
         "regdirect_routed.py",
+    ],
+    data = [
+        "serving/csrc/regdirect_routed.cu",
     ],
     deps = [
         ":__init___cycle",
@@ -966,15 +985,6 @@ ts_py_library(
     srcs = [
         "serving/__init__.py",
     ],
-    data = [
-        ":files/serving/csrc",
-        "serving/fp8_gemv.py",
-        "serving/mhc_fusion.py",
-        "serving/mla_sparse_sm120.py",
-        "serving/moe_route.py",
-        "serving/nvfp4_moe_route.py",
-        "serving/runtime_contract.json",
-    ],
     deps = [
         ":__init___cycle",
     ],
@@ -1115,6 +1125,15 @@ ts_py_library(
         "//experiments:results/glm53_r768_stub_base_tp2_eager_census.json",
         "//experiments:results/glm53_requal_v68_bf16_census.json",
         "//experiments:results/glm53_requal_v68_e2m1_census.json",
+        "serving/csrc/mhc_fused.cu",
+        "serving/csrc/mla_prefill_mg.cu",
+        "serving/csrc/routed_fused_window.cu",
+        "serving/csrc/window_gemv.cu",
+        "serving/fp8_gemv.py",
+        "serving/mhc_fusion.py",
+        "serving/mla_sparse_sm120.py",
+        "serving/moe_route.py",
+        "serving/nvfp4_moe_route.py",
         "serving/runtime_contract.json",
     ],
     deps = [
@@ -1275,6 +1294,9 @@ ts_py_library(
     srcs = [
         "serving/glm53_prefill.py",
         "serving/mhc_fusion.py",
+    ],
+    data = [
+        "serving/csrc/mhc_fused.cu",
     ],
     deps = [
         ":__init___cycle",
