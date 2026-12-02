@@ -259,38 +259,25 @@ def test_split_k_graphs_share_weights_and_keep_private_partials(two_term_act):
     ("ksa_neg", 3 | (4 << 4) | (-1 << 8)),
     ("ksa_gt_ks", 3 | (4 << 4) | (5 << 8)),
 ])
-@pytest.mark.parametrize("empty_span", [False, True])
-def test_native_forward_refuses_forged_rate_and_preserves_cuda_context(label, packed, empty_span):
+def test_validate_planes_refuses_forged_rate_and_preserves_cuda_context(label, packed):
     _, good_args = _native_case(rt=1, parts=1)
-    bad_args = dict(good_args)
-    planes = list(bad_args["payload"])
+    planes = list(good_args["payload"])
     planes[rr.PAYLOAD_FIELDS.index("rate")] = torch.tensor([packed], dtype=torch.int32, device="cuda")
-    bad_args["payload"] = planes
-    if empty_span:
-        bad_args["e1"] = bad_args["e0"]
-    with pytest.raises(RuntimeError, match="rate|ksa"):
-        rr.forward(**bad_args)
-    # The refusal happened on host before launch, so the CUDA context stays clean and usable.
+    with pytest.raises(rr.GrammarError, match="rates|ksa"):
+        rr.validate_planes(0, planes)
+    # The refusal happened once on host before launch, so the CUDA context stays clean.
     rr.forward(**good_args)
     torch.cuda.synchronize()
 
 
-def test_native_forward_refuses_r3_sized_wire_with_r5_rate():
-    rows, ks, routes = rr.TILE, 4, 4
+def test_validate_planes_refuses_r3_sized_wire_with_r5_rate():
+    rows, ks = rr.TILE, 4
     st = make_stack(0, 1, rows, ks, [(3, 3, 4)], 91, "cuda")
-    geom = rr.Geometry(1, 8, 1, 1, 4)
-    part, arrive = rr.scratch(geom, 1, routes, "cuda")
-    x = torch.ones((routes, ks * rr.KSTEP), device="cuda").to(torch.float8_e4m3fn)
     zeros = torch.zeros(4096, dtype=torch.uint8, device="cuda")
-    planes = [st[name] for name in rr.PAYLOAD_FIELDS[:-1]] + [zeros, part, arrive]
+    planes = [st[name] for name in rr.PAYLOAD_FIELDS[:-1]] + [zeros]
     planes[rr.PAYLOAD_FIELDS.index("rate")] = torch.tensor([5 | (5 << 4) | (4 << 8)], dtype=torch.int32, device="cuda")
-    with pytest.raises(RuntimeError, match="wire|history"):
-        rr.forward(0, planes, geom, rr.with_zero_row(x), torch.ones(routes, device="cuda"),
-                   torch.tensor([0, routes], dtype=torch.int32, device="cuda"),
-                   torch.arange(routes, dtype=torch.int32, device="cuda"), None,
-                   torch.tensor([0, 1], dtype=torch.int32, device="cuda"), 0, 1,
-                   torch.empty(routes, rows, dtype=torch.bfloat16, device="cuda"),
-                   top_k=1, a_row_mode=0, mul_weight=False, limit=LIMIT)
+    with pytest.raises(rr.GrammarError, match="wire|hist"):
+        rr.validate_planes(0, planes)
     torch.cuda.synchronize()
 
 
@@ -321,13 +308,14 @@ def _native_two_expert_case():
     ("expert_hist0", "swapped"),
     ("expert_hist0", "perturbed"),
 ])
-@pytest.mark.parametrize("empty_span", [False, True])
-def test_native_forward_refuses_forged_expert_offsets_and_preserves_cuda_context(field, kind, empty_span):
+def test_validate_planes_refuses_forged_expert_offsets_and_preserves_cuda_context(field, kind):
     st, good_args = _native_two_expert_case()
+    need_wire, need_hist = rr.validate_planes(0, good_args["payload"])
+    assert need_wire == st["wire"].numel()
+    assert need_hist == st["hist"].numel()
     rr.forward(**good_args)
     torch.cuda.synchronize()
-    bad_args = dict(good_args)
-    planes = list(bad_args["payload"])
+    planes = list(good_args["payload"])
     idx = rr.PAYLOAD_FIELDS.index(field)
     orig = st[field]
     total = st["wire" if field == "expert_word0" else "hist"].numel()
@@ -340,14 +328,123 @@ def test_native_forward_refuses_forged_expert_offsets_and_preserves_cuda_context
     else:
         forged = torch.tensor([0, int(orig[1]) + 1], dtype=torch.int64, device="cuda")
     planes[idx] = forged
-    bad_args["payload"] = planes
-    if empty_span:
-        bad_args["e1"] = bad_args["e0"]
-    with pytest.raises(RuntimeError, match=field):
-        rr.forward(**bad_args)
-    # The refusal happened on host before launch, so the CUDA context stays clean and usable.
+    with pytest.raises(rr.GrammarError, match=field):
+        rr.validate_planes(0, planes)
+    # The refusal happened once on host before launch, so the CUDA context stays clean.
     rr.forward(**good_args)
     torch.cuda.synchronize()
+
+
+def test_validate_planes_refuses_during_graph_capture():
+    _, good_args = _native_case(rt=1, parts=1)
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    graph = torch.cuda.CUDAGraph()
+    with pytest.raises(rr.GrammarError, match="capture"):
+        with torch.cuda.graph(graph, stream=side):
+            rr.validate_planes(0, good_args["payload"])
+    torch.cuda.current_stream().wait_stream(side)
+    rr.forward(**good_args)
+    torch.cuda.synchronize()
+
+
+def test_eager_forward_and_class_dispatch_have_zero_host_sync():
+    from torch.profiler import ProfilerActivity, profile
+
+    device = torch.device("cuda")
+    stacks = _stacks(device)
+    kernel = rr.RegDirectClassKernel(E, TOP_K, device)
+    parameters = {"regdirect": {m: st.planes() for m, st in stacks.items()}}
+    resources = _Resources(kernel, device)
+    ids, w = _ids(4, 77, device)
+    routing = _routing(kernel, parameters, ids, w)
+    x0, s0 = _inputs(4, 0, 78, device)
+    xz0, sc0 = kernel.prepare_input(x0, s0, x0.shape[0], "e4m3", x0.device)
+    out0 = torch.zeros(4 * TOP_K, stacks[0].rows, dtype=torch.bfloat16, device=device)
+
+    # Warm up once so JIT/allocators are hot before auditing profiler events.
+    _run(kernel, resources, parameters, 0, x0, s0, routing, out0, classes=CLASSES)
+    _, native_args = _native_case(rt=1, parts=1)
+    rr.forward(**native_args)
+    torch.cuda.synchronize()
+
+    def assert_zero_sync_and_d2h(label, fn):
+        torch.cuda.synchronize()
+        with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as prof:
+            fn()
+        torch.cuda.synchronize()
+        bad = [
+            e.name
+            for e in prof.events()
+            if "cudaStreamSynchronize" in e.name
+            or "DtoH" in e.name
+            or "DeviceToHost" in e.name
+            or "cudaMemcpyAsync" in e.name
+        ]
+        assert not bad, f"{label} issued unexpected host sync / D2H copy: {bad}"
+
+    assert_zero_sync_and_d2h("direct rr.forward", lambda: rr.forward(**native_args))
+    assert_zero_sync_and_d2h(
+        "3-class dispatch_class_projection",
+        lambda: rcd.dispatch_class_projection(
+            0, xz0, sc0, routing, parameters=parameters,
+            starts=[c[0] for c in CLASSES], ends=[c[1] for c in CLASSES],
+            issue_order=list(range(len(CLASSES))), counters=None, resources=resources,
+            mul_weight=False, limit=LIMIT, a_row_mode=0, out=out0,
+        ),
+    )
+
+
+@pytest.mark.parametrize("case,expected_msg", [
+    ("rate_decode", "regdirect_routed: unsupported rate (expected 2..5)"),
+    ("ksa_oob_decode", "regdirect_routed: ksa out of [0, KS]"),
+    ("word0_overflow_decode", "regdirect_routed: expert_word0 out of wire bounds"),
+    ("hist0_neg_prefill", "regdirect_routed: expert_hist0 out of hist bounds"),
+])
+def test_device_kernel_asserts_on_bypassed_forged_rate_and_offset(case, expected_msg):
+    import subprocess
+
+    # Pre-warm extension build in parent so child loads the cached library without JIT compile.
+    rr._ext()
+    script = f"""
+import os, sys, torch
+sys.path.insert(0, os.path.join({os.path.dirname(__file__)!r}, "..", "experiments", "regdirect_stage1"))
+from fragment_synth import make_stack
+from tessera import regdirect_routed as rr
+
+case = {case!r}
+rt = 8 if case == "hist0_neg_prefill" else 1
+rows, ks = rr.TILE, 4
+routes = rt * 8
+st = make_stack(0, 1, rows, ks, [(4, 3, 2)], 13, "cuda")
+stack = rr.FragmentStack(**st)
+geom = rr.Geometry(rt, rt * 8, 1, rows // rr.TILE, 4)
+part, arrive = rr.scratch(geom, 1, routes, "cuda")
+planes = list(stack.planes())
+if case == "rate_decode":
+    planes[rr.PAYLOAD_FIELDS.index("rate")] = torch.tensor([6 | (3 << 4) | (2 << 8)], dtype=torch.int32, device="cuda")
+elif case == "ksa_oob_decode":
+    planes[rr.PAYLOAD_FIELDS.index("rate")] = torch.tensor([3 | (4 << 4) | (5 << 8)], dtype=torch.int32, device="cuda")
+elif case == "word0_overflow_decode":
+    planes[rr.PAYLOAD_FIELDS.index("expert_word0")] = torch.tensor([(1 << 63) - 1], dtype=torch.int64, device="cuda")
+elif case == "hist0_neg_prefill":
+    planes[rr.PAYLOAD_FIELDS.index("expert_hist0")] = torch.tensor([-1], dtype=torch.int64, device="cuda")
+x = torch.ones((routes, stack.k), device="cuda").to(torch.float8_e4m3fn)
+rr.forward(
+    0, planes + [part, arrive], geom, rr.with_zero_row(x), torch.ones(routes, device="cuda"),
+    torch.tensor([0, routes], dtype=torch.int32, device="cuda"),
+    torch.arange(routes, dtype=torch.int32, device="cuda"), None,
+    torch.tensor([0, 1], dtype=torch.int32, device="cuda"), 0, 1,
+    torch.empty(routes, rows, dtype=torch.bfloat16, device="cuda"),
+    top_k=1, a_row_mode=0, mul_weight=False, limit=10.0,
+)
+torch.cuda.synchronize()
+"""
+    proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=60)
+    combined = proc.stdout + "\n" + proc.stderr
+    assert proc.returncode != 0, f"expected device assertion failure for {case}, got exit 0"
+    assert "illegal instruction" not in combined.lower(), f"expected CUDA_KERNEL_ASSERT, got __trap(): {combined}"
+    assert expected_msg in combined, f"expected {expected_msg!r} in output:\n{combined}"
 
 
 @pytest.mark.parametrize("mode", [0, 2])

@@ -45,7 +45,6 @@
 #include <cmath>
 #include <type_traits>
 #include <limits>
-#include <vector>
 
 namespace {
 
@@ -90,6 +89,8 @@ struct Params {
     int32_t* arrive;               // [items * NT]
     uint8_t* dump;                 // DUMP: [E][NTAB][N][Kx]
     const uint8_t* zeros;          // >= 4 KB of zeros
+    int64_t wire_words;            // total uint32 words in wire
+    int64_t hist_words;            // total uint32 words in hist
     int e0, e1;                    // the launch's experts [e0, e1)
     int E, Kx, N, KS, NT, top_k, P, out_stride, a_row_mode, mul_weight, l2_hint, xzero;
     float limit;
@@ -402,6 +403,21 @@ __device__ __forceinline__ void rate_of(const Params& p, int e, int& ra, int& rb
     ksa = v >> 8;
 }
 
+// Validate expert plane bounds once per expert transition; callers break out on
+// non-zero code so CUDA_KERNEL_ASSERT runs post-loop with zero live loop state.
+__device__ __forceinline__ int check_expert_planes(const Params& p, int ra, int rb, int ksa,
+                                                   int64_t word0, int64_t hist0) {
+    if (!supported_rate(ra) || !supported_rate(rb)) return 1;
+    if (ksa < 0 || ksa > p.KS) return 2;
+    const int64_t tile_words = ((int64_t)ksa * ra + (int64_t)(p.KS - ksa) * rb) * WARPS * 32;
+    const int64_t need_wire_e = (int64_t)p.NT * tile_words;
+    if (word0 < 0 || need_wire_e > p.wire_words || word0 > p.wire_words - need_wire_e) return 3;
+    const int64_t need_hist_e = (int64_t)ksa * ra * hist_lanes_of(ra)
+                              + (int64_t)(p.KS - ksa) * rb * hist_lanes_of(rb);
+    if (hist0 < 0 || need_hist_e > p.hist_words || hist0 > p.hist_words - need_hist_e) return 4;
+    return 0;
+}
+
 template <int MODE, bool DUMP>
 __global__ void __launch_bounds__(THREADS, 2) rd_decode(Params p) {
     constexpr int D = 4, NTAB = Mode<MODE>::NTAB;    // D: regdirect_routed.DECODE_DEPTH
@@ -415,6 +431,7 @@ __global__ void __launch_bounds__(THREADS, 2) rd_decode(Params p) {
     const long t0 = u_lo + (long)blockIdx.x * (u_hi - u_lo) / gridDim.x;
     const long t1 = u_lo + (long)(blockIdx.x + 1) * (u_hi - u_lo) / gridDim.x;
     int cur_e = -1;
+    int bad_plane = 0;
     const uint64_t pol_w = l2_policy(p.l2_hint ? 1 : 0), pol_x = l2_policy(p.l2_hint ? 2 : 0);
     for (long u = t0; u < t1; ++u) {
         const Task k = task_of(p, u, 8);
@@ -423,7 +440,16 @@ __global__ void __launch_bounds__(THREADS, 2) rd_decode(Params p) {
         const int n0 = k.T * TILE + warp * BLOCK_ROWS;
         int ra, rb, ksa;
         rate_of(p, k.e, ra, rb, ksa);
-        if (!supported_rate(ra) || !supported_rate(rb) || ksa < 0 || ksa > p.KS) __trap();
+        const int64_t word0 = p.expert_word0[k.e];
+        const int64_t hist0 = p.expert_hist0[k.e];
+        if (k.e != cur_e) {
+            bad_plane = check_expert_planes(p, ra, rb, ksa, word0, hist0);
+            if (bad_plane) break;
+            __syncthreads();
+            load_expert<MODE>(p, k.e, smem, s_kp);
+            __syncthreads();
+            cur_e = k.e;
+        }
         const bool two_term = p.x_lo && k.cnt <= 4;
         auto route = [&](int column) { return two_term ? column % 4 : column; };
         const int i = route(g);
@@ -432,15 +458,9 @@ __global__ void __launch_bounds__(THREADS, 2) rd_decode(Params p) {
         const int arow = i < k.cnt
             ? (p.a_row_mode == 1 ? pos : (p.a_row_mode == 0 ? p.sorted[pos] / p.top_k : p.sorted[pos])) : -1;
         const uint8_t* xrow = xbase + (arow >= 0 ? arow * p.Kx : p.xzero);
-        if (k.e != cur_e) {
-            __syncthreads();
-            load_expert<MODE>(p, k.e, smem, s_kp);
-            __syncthreads();
-            cur_e = k.e;
-        }
         float acc[2][4] = {};
-        const uint32_t* w0 = p.wire + p.expert_word0[k.e];
-        const uint32_t* h0 = p.hist + p.expert_hist0[k.e];
+        const uint32_t* w0 = p.wire + word0;
+        const uint32_t* h0 = p.hist + hist0;
         // segment A: slots [0, ksa) at ra; segment B: [ksa, KS) at rb
         const long tileA = (long)ksa * WARPS * ra * 32, tileB = (long)(p.KS - ksa) * WARPS * rb * 32;
         const long tile_words = tileA + tileB;
@@ -464,7 +484,7 @@ __global__ void __launch_bounds__(THREADS, 2) rd_decode(Params p) {
                 case 3: run(std::integral_constant<int, 3>{}, seg, hseg, a, b, slot0); break;
                 case 4: run(std::integral_constant<int, 4>{}, seg, hseg, a, b, slot0); break;
                 case 5: run(std::integral_constant<int, 5>{}, seg, hseg, a, b, slot0); break;
-                default: __trap();
+                default: break;
             }
         }
 
@@ -510,6 +530,12 @@ __global__ void __launch_bounds__(THREADS, 2) rd_decode(Params p) {
             if (two_term) epilogue<MODE, true>(p, k.e, k.r0, k.cnt, n0, g, t, 0, acc[0], acc[1]);
             else epilogue<MODE>(p, k.e, k.r0, k.cnt, n0, g, t, 0, acc[0], acc[1]);
         }
+    }
+    if (bad_plane && threadIdx.x == 0) {
+        CUDA_KERNEL_ASSERT(bad_plane != 1 && "regdirect_routed: unsupported rate (expected 2..5)");
+        CUDA_KERNEL_ASSERT(bad_plane != 2 && "regdirect_routed: ksa out of [0, KS]");
+        CUDA_KERNEL_ASSERT(bad_plane != 3 && "regdirect_routed: expert_word0 out of wire bounds");
+        CUDA_KERNEL_ASSERT(bad_plane != 4 && "regdirect_routed: expert_hist0 out of hist bounds");
     }
     (void)NTAB;
 }
@@ -639,6 +665,7 @@ __global__ void __launch_bounds__(THREADS, 1) rd_prefill(Params p) {
     const long t0 = u_lo + (long)blockIdx.x * (u_hi - u_lo) / gridDim.x;
     const long t1 = u_lo + (long)(blockIdx.x + 1) * (u_hi - u_lo) / gridDim.x;
     int cur_e = -1;
+    int bad_plane = 0;
     const uint64_t pol_w = l2_policy(p.l2_hint ? 1 : 0);
     const int nch = (p.KS + XKC - 1) / XKC;
     for (long u = t0; u < t1; ++u) {
@@ -660,7 +687,12 @@ __global__ void __launch_bounds__(THREADS, 1) rd_prefill(Params p) {
         const int T128 = row0 / TILE, w128 = (row0 % TILE) / BLOCK_ROWS;
         int ra, rb, ksa;
         rate_of(p, k.e, ra, rb, ksa);
-        if (!supported_rate(ra) || !supported_rate(rb) || ksa < 0 || ksa > p.KS) __trap();
+        const int64_t word0 = p.expert_word0[k.e];
+        const int64_t hist0 = p.expert_hist0[k.e];
+        if (k.e != cur_e) {
+            bad_plane = check_expert_planes(p, ra, rb, ksa, word0, hist0);
+            if (bad_plane) break;
+        }
         int xrow[COPIES];
         #pragma unroll
         for (int c = 0; c < COPIES; ++c) {
@@ -689,8 +721,8 @@ __global__ void __launch_bounds__(THREADS, 1) rd_prefill(Params p) {
         };
         stage(0);
         float acc[G::NACC][RT][4] = {};
-        const uint32_t* w0 = p.wire + p.expert_word0[k.e];
-        const uint32_t* h0 = p.hist + p.expert_hist0[k.e];
+        const uint32_t* w0 = p.wire + word0;
+        const uint32_t* h0 = p.hist + hist0;
         const long tileA = (long)ksa * WARPS * ra * 32, tileB = (long)(p.KS - ksa) * WARPS * rb * 32;
         const long tile_words = tileA + tileB;
         auto enter = [&](int S) -> const uint8_t* {
@@ -729,7 +761,7 @@ __global__ void __launch_bounds__(THREADS, 1) rd_prefill(Params p) {
                 case 3: run(std::integral_constant<int, 3>{}, seg, hseg, 0, b, slot0); break;
                 case 4: run(std::integral_constant<int, 4>{}, seg, hseg, 0, b, slot0); break;
                 case 5: run(std::integral_constant<int, 5>{}, seg, hseg, 0, b, slot0); break;
-                default: __trap();
+                default: break;
             }
         }
         if constexpr (SPLIT) {
@@ -760,6 +792,12 @@ __global__ void __launch_bounds__(THREADS, 1) rd_prefill(Params p) {
             for (int rt = 0; rt < RT; ++rt)
                 if (rt < rt_live) epilogue<MODE>(p, k.e, k.r0, k.cnt, row0, g, t, rt, acc[0][rt], acc[G::NACC - 1][rt]);
         }
+    }
+    if (bad_plane && threadIdx.x == 0) {
+        CUDA_KERNEL_ASSERT(bad_plane != 1 && "regdirect_routed: unsupported rate (expected 2..5)");
+        CUDA_KERNEL_ASSERT(bad_plane != 2 && "regdirect_routed: ksa out of [0, KS]");
+        CUDA_KERNEL_ASSERT(bad_plane != 3 && "regdirect_routed: expert_word0 out of wire bounds");
+        CUDA_KERNEL_ASSERT(bad_plane != 4 && "regdirect_routed: expert_hist0 out of hist bounds");
     }
 }
 
@@ -956,62 +994,17 @@ void forward(int64_t mode, int64_t route_tiles, bool dump,
     p.arrive = arrive.data_ptr<int32_t>();
     p.dump = dump ? dump_buf.data_ptr<uint8_t>() : nullptr;
     p.zeros = zeros.data_ptr<uint8_t>();
+    p.wire_words = wire.numel();
+    p.hist_words = hist.numel();
     p.e0 = (int)e0; p.e1 = (int)e1;
     p.E = E; p.Kx = Kx; p.N = N; p.KS = (int)KS; p.NT = N / TILE;
     p.top_k = (int)top_k; p.P = (int)P; p.out_stride = (int)out.stride(0);
     p.a_row_mode = (int)a_row_mode; p.mul_weight = mul_weight ? 1 : 0; p.l2_hint = l2_hint ? 1 : 0;
     p.xzero = (int)((x.size(0) - 1) * x.size(1));
     p.limit = std::isfinite(limit) ? (float)limit : std::numeric_limits<float>::infinity();
+    // Host callers validate rate/offset invariants once via regdirect_routed.validate_planes();
+    // hot forward() submits directly with zero host sync or D2H copies.
     auto st = at::cuda::getCurrentCUDAStream();
-    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-    C10_CUDA_CHECK(cudaStreamIsCapturing(st, &cap));
-    if (cap == cudaStreamCaptureStatusNone && E > 0) {
-        int32_t stack_rates[512];
-        int64_t stack_word0[512];
-        int64_t stack_hist0[512];
-        std::vector<int32_t> heap_rates;
-        std::vector<int64_t> heap_word0;
-        std::vector<int64_t> heap_hist0;
-        int32_t* host_rates = stack_rates;
-        int64_t* host_word0 = stack_word0;
-        int64_t* host_hist0 = stack_hist0;
-        if (E > 512) {
-            heap_rates.resize(E);
-            heap_word0.resize(E);
-            heap_hist0.resize(E);
-            host_rates = heap_rates.data();
-            host_word0 = heap_word0.data();
-            host_hist0 = heap_hist0.data();
-        }
-        C10_CUDA_CHECK(cudaMemcpyAsync(host_rates, rate.data_ptr<int32_t>(),
-                                       E * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
-        C10_CUDA_CHECK(cudaMemcpyAsync(host_word0, expert_word0.data_ptr<int64_t>(),
-                                       E * sizeof(int64_t), cudaMemcpyDeviceToHost, st));
-        C10_CUDA_CHECK(cudaMemcpyAsync(host_hist0, expert_hist0.data_ptr<int64_t>(),
-                                       E * sizeof(int64_t), cudaMemcpyDeviceToHost, st));
-        C10_CUDA_CHECK(cudaStreamSynchronize(st));
-        int64_t need_wire = 0, need_hist = 0;
-        const int64_t nt = N / TILE;
-        for (int64_t e = 0; e < E; ++e) {
-            const int32_t v = host_rates[e];
-            const int ra = v & 15, rb = (v >> 4) & 15, ksa = v >> 8;
-            TORCH_CHECK(supported_rate(ra) && supported_rate(rb),
-                        "rate[", e, "] has unsupported rate pair (", ra, ", ", rb,
-                        "); expected rates in [", MIN_RATE, ", ", MAX_RATE, "]");
-            TORCH_CHECK(ksa >= 0 && ksa <= KS,
-                        "rate[", e, "] has ksa=", ksa, " outside [0, ", KS, "]");
-            TORCH_CHECK(host_word0[e] == need_wire,
-                        "expert_word0[", e, "]=", host_word0[e],
-                        " does not match rate-implied prefix offset ", need_wire);
-            TORCH_CHECK(host_hist0[e] == need_hist,
-                        "expert_hist0[", e, "]=", host_hist0[e],
-                        " does not match rate-implied prefix offset ", need_hist);
-            need_wire += nt * ((int64_t)ksa * ra + (KS - ksa) * rb) * WARPS * 32;
-            need_hist += (int64_t)ksa * ra * hist_lanes_of(ra) + (KS - ksa) * rb * hist_lanes_of(rb);
-        }
-        TORCH_CHECK(wire.numel() >= need_wire && hist.numel() >= need_hist,
-                    "wire and history are too small for the unpacked rate profile");
-    }
     if (dump) run<true>(mode, route_tiles, &p, (int)grid, st); else run<false>(mode, route_tiles, &p, (int)grid, st);
 }
 
