@@ -128,6 +128,17 @@ class Routing:
     _paired: torch.Tensor | None = field(default=None, init=False, compare=False, repr=False)
     _paired_lock: object = field(default_factory=Lock, init=False, compare=False, repr=False)
 
+    def __getstate__(self):
+        state = vars(self).copy()
+        del state["_paired_lock"]
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state, _paired_lock=Lock())
+        if "_paired_items" in state:
+            self.__dict__["_paired"] = self.__dict__.pop("_paired_items")
+            self.__dict__.setdefault("_spans", ())
+
     @property
     def _paired_items(self):
         if self._paired is not None:

@@ -1,8 +1,10 @@
 """Check the host launch boundary and the exact widening code used by the MMA."""
 from concurrent.futures import ThreadPoolExecutor
+from copy import copy, deepcopy
 import ctypes
 import os
 from pathlib import Path
+import pickle
 import subprocess
 from threading import Event, Lock
 
@@ -170,3 +172,19 @@ def test_concurrent_paired_items_share_one_table(monkeypatch):
         assert building.wait(10)
         second = workers.submit(lambda: routing._paired_items)
         assert first.result(timeout=15) is second.result(timeout=15)
+
+
+@pytest.mark.parametrize("paired", [False, True], ids=["cold", "prepared"])
+@pytest.mark.parametrize("restore", [copy, deepcopy, lambda r: pickle.loads(pickle.dumps(r))],
+                         ids=["copy", "deepcopy", "pickle"])
+def test_routing_copy_restores_independent_lock(paired, restore):
+    from tessera import sm86_regdirect as rd
+
+    routing = rd.routes(torch.zeros((33, 1), dtype=torch.int32), 1, device="cpu", paired=paired)
+    with routing._paired_lock:
+        restored = restore(routing)
+        assert restored._paired_lock is not routing._paired_lock
+        assert (restored._paired is not None) == paired
+        assert torch.equal(restored._sorted, routing._sorted)
+        assert torch.equal(restored._items, routing._items)
+        assert restored._paired_items.tolist() == [[0, 0, 16], [0, 16, 32], [0, 32, 33]]
