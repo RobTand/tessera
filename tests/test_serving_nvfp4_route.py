@@ -230,7 +230,7 @@ def _encode_module(roles, cols=1024, q256=896, seed=0):
 
 
 def _drive(monkeypatch, mode, roles=(("weight", 256),), cols=1024, m=32, seed=0,
-           input_global_scale=4.0):
+           input_global_scale=4.0, mutate_loaded_scale=False):
     # The residency is latched to the first value this process read, so a test
     # that drives both modes clears it here rather than only between tests.
     serving_lane.reset_for_tests()
@@ -252,13 +252,15 @@ def _drive(monkeypatch, mode, roles=(("weight", 256),), cols=1024, m=32, seed=0,
     layer.trellis_input_global_scale.data = torch.tensor(
         [input_global_scale], dtype=torch.float32)
     layer.to(torch.device("cuda"))
+    loaded_scale = layer.trellis_input_global_scale.detach()
+    gscale = loaded_scale.clone()
     method.process_weights_after_loading(layer)
-    gs = float(layer.trellis_input_global_scale.data.reshape(-1)[0])
+    if mutate_loaded_scale:
+        loaded_scale.fill_(2 * input_global_scale)
     x = torch.randn(m, cols, dtype=torch.bfloat16, device="cuda",
                     generator=torch.Generator(device="cuda").manual_seed(seed))
     got = method.apply(layer, x)
-    gscale = layer.trellis_input_global_scale.data.to(torch.float32)
-    want = torch.cat([_stock_product(x, gscale, packed_role, scale_role, global_role / gs)
+    want = torch.cat([_stock_product(x, gscale, packed_role, scale_role, global_role / input_global_scale)
                       for packed_role, scale_role, global_role in zip(packed, scale, global_)], dim=-1)
     return got, want, layer, method, (packed, scale, global_)
 
@@ -282,12 +284,15 @@ def test_fused_roles_stack_with_their_own_row_slices(monkeypatch):
     """The forward preserves each role's global and concatenates its row slice."""
     _requires_native_a4()
     roles = (("q_proj", 256), ("k_proj", 128), ("v_proj", 128))
-    got, want, layer, _method, (_packed, _scale, globals_) = _drive(
-        monkeypatch, MODE_RESIDENT, roles=roles, seed=3)
+    got, want, layer, method, (_packed, _scale, globals_) = _drive(
+        monkeypatch, MODE_RESIDENT, roles=roles, seed=3, mutate_loaded_scale=True)
     assert [role.rows for role in layer.tessera_a4_roles] == [256, 128, 128]
     assert [float(role.ratio[0]) for role in layer.tessera_a4_roles] == [g / 4.0 for g in globals_]
     err = (got.float() - want.float()).abs().max().item()
     assert err <= torch.finfo(torch.bfloat16).eps * want.float().abs().max().item()
+    assert len({role.gs.data_ptr() for role in layer.tessera_a4_roles}) == 1
+    served = {t.untyped_storage().data_ptr() for _, t in method.resident_tensors(layer)}
+    assert all(t.untyped_storage().data_ptr() in served for t in layer.parameters() if t.numel())
 
 
 @requires_cuda
