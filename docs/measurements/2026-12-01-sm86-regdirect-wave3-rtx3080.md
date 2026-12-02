@@ -56,7 +56,7 @@ The fixed-part comparison found 0 differing BF16 bit patterns across 80 routed a
 
 Earlier GPU runs used exported source files. Their population reports have unknown Git identity. The final CUDA run used a Git checkout. Its source verification was `verified`. The kernel, launcher, tests and benchmark manifest SHA-256 is `c67da05769b08225fe260da975cbb12728d79ecb8e356356570256c9e22edf61`. [Manifest](/mnt/shared/flux-jobs/tessera-sm86-wave3-6M519YAF/final/manifest.sha256) · [Exit check](/mnt/shared/flux-jobs/tessera-sm86-wave3-6M519YAF/final/manifest-exit.log) · [Trial manifests](/mnt/shared/flux-jobs/tessera-sm86-wave3-6M519YAF/source-manifests.tsv)
 
-All GPU runs used the trixie lock with one build job, one native math thread and a 2,100 MiB RAM limit. The highest cgroup peak was 1,001.9 MiB. The highest sampled board memory was 775 MiB. NVML sampled memory about every 200 ms. PyTorch recorded 358.8 MiB of peak live tensors in the final routed run. [Resource logs](/mnt/shared/flux-jobs/tessera-sm86-wave3-6M519YAF/resource-peaks.tsv)
+All GPU runs used the trixie lock with one build job, one native math thread and a 2,100 MiB RAM limit. The highest cgroup peak was 1,740.1 MiB. The highest sampled board memory was 775 MiB. NVML sampled memory about every 200 ms. PyTorch recorded 358.8 MiB of peak live tensors in the final routed run. [Resource logs](/mnt/shared/flux-jobs/tessera-sm86-wave3-6M519YAF/resource-peaks.tsv)
 
 BuildBuddy ran the scoped amd64 CPU targets through Flux. The final-head job also checked the generated BUILD files. [Final BuildBuddy log](/mnt/shared/flux-jobs/tessera-sm86-wave3-6M519YAF/final-cpu/buildbuddy.log) · [BUILD-file exit](/mnt/shared/flux-jobs/tessera-sm86-wave3-6M519YAF/final-cpu/build-files-exit)
 
@@ -89,7 +89,7 @@ Static instruction order and the modeled bank conflicts motivated the trials. Ne
 |---|---|---:|---:|---:|---:|---:|
 | widen64 | Control with 64-bit activation loads | · | · | 62.5 / 62.5 | · | 0 / 0 |
 | widen128 | Use 128-bit activation loads and 128 threads | · | · | 61.4 / 62.5 | · | 0 / 0 |
-| widen256 | Use 128-bit activation loads and 256 threads | · | · | 62.5 / 61.4 | · | · |
+| widen256 | Use 128-bit activation loads and 256 threads | · | · | 62.5 / 61.4 | · | 0 / 0 |
 | A | Split byte lookup between shared memory and read-only global memory | 238.8 / 237.8 | 206.9 / 209.1 | · | · | 0 / 0 |
 | B | Read both bytes from global memory with __ldg | 170.6 / 169.9 | 158.8 / 158.8 | · | · | 16 / 20 |
 | C | Use two shared copies and rotate the second copy by 16 banks | 266.6 / 263.6 | 299.7 / 297.2 | · | · | 0 / 0 |
