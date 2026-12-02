@@ -2374,7 +2374,10 @@ subclass for the stock `FLASHINFER_MLA_SPARSE_SM120` enum through the plugin.
 Its stock name, conversions and residency path remain inherited. Only eager
 pure-prefill BF16 queries, 32 heads, latent 512/no RoPE, page 64 packed FP8
 arbitrary-scale KV and 2176 indices can select the qualified MG masked-tile
-kernel; FlashInfer's own resolved plan must say FP8/MG/direct. Mixed, decode,
+kernel. The query, packed KV cache and indices must each start at a 16-byte
+boundary. A lazy negation flag on any of these inputs selects stock because
+the native kernel reads the underlying storage. FlashInfer's own resolved
+plan must say FP8/MG/direct. Mixed, decode,
 staged, unsupported and CUDA stream-capture calls use stock. Dispatch and
 telemetry check capture on the query device. The backend and
 policy sources plus the complete sparse-MLA header tree are hash-bound to
