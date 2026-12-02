@@ -328,6 +328,20 @@ def test_a_population_measured_by_several_processes_must_agree(tmp_path):
     assert "gw1" in silent["reason"], silent
 
 
+def test_worker_refusal_reports_the_measurement_reason():
+    module = _module()
+    identity = {"verification": "verified", "sha256": "1" * 64,
+                "measurement_span": {"agrees": True}}
+    worker = dict(identity, verification="unknown", sha256=None,
+                  measurement_span={"agrees": False}, reason="  source checkout is dirty\n")
+
+    assert module.agreed_source(identity, {"gw0": identity})["verification"] == "verified"
+    refused = module.agreed_source(identity, {"gw0": worker})
+    verdict = refused["workers"]["gw0"]
+    assert verdict.endswith("source checkout is dirty"), verdict
+    assert f"gw0 {verdict}" in refused["reason"], refused
+
+
 def test_a_worker_that_reports_only_its_entry_identity_establishes_nothing(tmp_path):
     """An entry identity is a seed; it was taken before the worker ran (#291).
 
