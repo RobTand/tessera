@@ -217,9 +217,16 @@ __global__ void projection(const uint8_t *q, const uint8_t *sf, const float *a,
               "r"(sa), "h"(zero), "h"(zero), "r"(sb), "h"(zero), "h"(zero));
     }
     double inverse[2] = {};
-    #pragma unroll
-    for (int h = 0; h < 2; ++h)
-        if (act[h] >= 0) inverse[h] = 1.0 / double(a[act[h]]);
+    if constexpr (T == 1) {
+        #pragma unroll
+        for (int h = 0; h < 2; ++h)
+            if (act[h] >= 0) inverse[h] = 1.0 / double(a[act[h]]);
+    } else {
+        const int64_t row = sub == 0 ? act[0] : sub == 1 ? act[1] : -1;
+        double value = row >= 0 ? 1.0 / double(a[row]) : 0.0;
+        inverse[0] = __shfl_sync(FULL, value, 0, 4);
+        inverse[1] = __shfl_sync(FULL, value, 1, 4);
+    }
     #pragma unroll
     for (int j = 0; j < 2; ++j) {
         const int c = col + 2*sub + j;
