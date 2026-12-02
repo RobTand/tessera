@@ -7,6 +7,8 @@ result into the required checks. Any doubt about what to test fails the gate.
 """
 from __future__ import annotations
 
+import ast
+import glob
 import hashlib
 import importlib.util
 import io
@@ -148,6 +150,12 @@ class SelectedWorkspace(bazel_gate.Workspace):
 class SelectedArgs:
     mode, base, head, checkout, branch = 'pr', 'a' * 40, 'b' * 40, '', 'feature'
     repo, cpu, memory, timeout, failed = remote_gate.REPOSITORY, 4, '8GB', 45, ''
+
+
+@pytest.mark.parametrize('full_shard', [None, ('amd64', 0)], ids=['plan-full', 'full-shard'])
+def test_remote_gate_disables_python_bytecode(full_shard):
+    request = remote_gate.run_request(SelectedArgs, full_shard=full_shard)
+    assert request['env']['PYTHONDONTWRITEBYTECODE'] == '1'
 
 
 def test_conftest_is_a_full_fallback_input():
@@ -893,6 +901,47 @@ def test_the_remote_gate_does_not_defer_its_final_scan():
         repo, cpu, memory, timeout = remote_gate.REPOSITORY, 4, '8GB', 45
 
     assert 'BBRUN_FINAL_SCAN' not in json.dumps(remote_gate.run_request(Args))
+
+
+def _assignment(tree, name):
+    return next(statement.value for statement in tree.body if isinstance(statement, ast.Assign)
+                and any(isinstance(target, ast.Name) and target.id == name for target in statement.targets))
+
+
+@pytest.mark.parametrize('rule', ['exports_files', 'filegroup'])
+def test_bazel_tool_inputs_exclude_generated_artifacts(tmp_path, rule):
+    package = ROOT / 'tools/bazel'
+    build = ast.parse((package / 'BUILD.bazel').read_text())
+    generator = ast.parse((package / 'build_files.py').read_text())
+    required_excludes = ast.literal_eval(_assignment(generator, 'GLOB_EXCLUDE'))
+    call = next(statement.value for statement in build.body if isinstance(statement, ast.Expr)
+                and isinstance(statement.value, ast.Call) and statement.value.func.id == rule
+                and (rule == 'exports_files' or any(keyword.arg == 'name' and keyword.value.value == 'files'
+                                                    for keyword in statement.value.keywords)))
+    inputs = call.args[0] if rule == 'exports_files' else next(
+        keyword.value for keyword in call.keywords if keyword.arg == 'srcs')
+    parts = [inputs.left, inputs.right] if isinstance(inputs, ast.BinOp) else [inputs]
+    glob_call = next(part for part in parts if isinstance(part, ast.Call) and part.func.id == 'glob')
+    excludes = next((keyword.value for keyword in glob_call.keywords if keyword.arg == 'exclude'), None)
+    if isinstance(excludes, ast.Name):
+        excludes = _assignment(build, excludes.id)
+    patterns = ast.literal_eval(excludes) if excludes is not None else []
+
+    files = {'BUILD.bazel', 'gate_fallback.py', '__pycache__/gate_fallback.cpython-312.pyc'}
+    for name in files:
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+
+    def matches(globs):
+        return {path for pattern in globs
+                for path in glob.glob(pattern, root_dir=tmp_path, recursive=True, include_hidden=True)} & files
+
+    explicit = {path for part in parts if isinstance(part, ast.List) for path in ast.literal_eval(part)}
+    selected = explicit | (matches(ast.literal_eval(glob_call.args[0])) - matches(patterns))
+    expected = {'BUILD.bazel', 'gate_fallback.py'} if rule == 'exports_files' else {'gate_fallback.py'}
+    assert selected == expected
+    assert set(required_excludes) <= set(patterns)
 
 
 @pytest.mark.parametrize('architecture', ['amd64', 'arm64'])
