@@ -442,7 +442,7 @@ def test_the_file_is_reachable_through_importlib_resources():
 
 
 def test_three_families_and_what_each_one_attests(contract):
-    from tessera.serving.lane import MODES
+    from tessera.serving.scheme import MODES
 
     formats = {entry["family"]: entry for entry in contract["formats"]}
     assert sorted(formats) == ["TESSERA_BF16_K1", "TESSERA_E2M1_K2", "TESSERA_E4M3_K1"]
@@ -638,11 +638,11 @@ def test_every_cell_is_backed_with_a_serve_flag_and_plugin_gated(contract):
     The flag was pinned to the literal ``resident|streamed`` until #111.  That
     read as a formatting rule and was really a claim -- that both residencies
     execute the same thing -- which is false on the E4M3 wire.  The rule is
-    that a cell names residencies from ``lane.MODES``, parsed rather than
+    that a cell names residencies from ``scheme.MODES``, parsed rather than
     matched; which ones it names is the LAWS table's business.
     """
     from tessera.serving.contract import cell_residency_modes
-    from tessera.serving.lane import MODES
+    from tessera.serving.scheme import MODES
 
     for cell in contract["lane_eligibility"]["cells"]:
         assert cell["route_status"] == "backed_with_serve_flag"

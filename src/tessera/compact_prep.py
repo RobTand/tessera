@@ -44,7 +44,7 @@ import torch
 from .errors import GrammarError
 from .manifest import BodyKind, RotationState, ScalePlaneKind
 from .planes import NORMATIVE_ELEMENT_BITS, PlaneKind
-from .unit_artifact import ParsedMetadata, parse_unit_metadata
+from .unit_artifact import CompactWire, ParsedMetadata, parse_compact_wire, parse_unit_metadata
 from .window_geometry import TILE_ROWS, require_window_geometry
 
 #: The highest column rate :func:`prepare_window_compact` admits unless its
@@ -62,8 +62,6 @@ WINDOW_GEMM_RATE_MAX = 8
 DENSE_WINDOW_RATE_MAX = 14
 
 __all__ = [
-    "CompactWire",
-    "parse_compact_wire",
     "parse_compact_expert",
     "require_compact_cut",
     "prepare_span2_compact",
@@ -73,38 +71,6 @@ __all__ = [
     "WindowLutUnit",
     "WINDOW_GEMM_RATE_MAX",
 ]
-
-
-@dataclass(frozen=True)
-class CompactWire:
-    """One verified wire: its metadata, its frame, and no expanded weights.
-
-    ``name``/``rows`` are the fused container's member frame when the wire
-    came through ``parse_compact_expert`` (``""``/the unit's own rows for a
-    bare unit).  ``role_facts`` is the comparison input
-    ``serving.scheme._parse_container`` uses, in that function's own field
-    names.
-    """
-
-    name: str
-    rows: int
-    metadata: ParsedMetadata
-    blob_len: int
-
-    @property
-    def role_facts(self) -> dict:
-        return self.metadata.role_facts()
-
-
-def parse_compact_wire(blob: bytes, device="cuda", *, name: str = "",
-                      memo: "dict | None" = None) -> CompactWire:
-    """One unit's bytes -> verified metadata (digests and every structural
-    refusal included; nothing expanded).  ``memo`` is a caller-owned dict for
-    the geometry-keyed derivations (profile pair, rate schedule, completion
-    depth); see ``unit_artifact.parse_unit_metadata``."""
-    metadata = parse_unit_metadata(bytes(blob), device, memo=memo)
-    return CompactWire(name=str(name), rows=metadata.rows, metadata=metadata,
-                       blob_len=len(blob))
 
 
 def parse_compact_expert(blob: bytes, device="cuda",

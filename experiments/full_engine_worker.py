@@ -663,7 +663,7 @@ class ResourceCaptureWorker(Worker):
             if rank is None or world_size is None:
                 raise ValueError("the plan identity carries no rank/world, so a per-rank "
                                  "startup sample cannot bind to the run that measured it")
-            from experiments.bench_native_operator import observe_workspace
+            from experiments.bench_native_moe_operator import observe_workspace
             from vllm.v1.worker.workspace import lock_workspace
             import torch
             lock_workspace()

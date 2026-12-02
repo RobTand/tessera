@@ -206,11 +206,21 @@ def test_synthetic_decode_is_the_definition(rates_spec, rows):
         assert bool(((y.double() - ref.t()).abs() <= _bound(w, scale, x)).all())
 
 
-@cuda
-def test_native_gemv_refuses_rate_three_item():
+def _assert_native_gemv_traps(probe: str, sentinel: str, message: str) -> None:
     # A device trap invalidates the context. Build in the parent so the child
     # timeout bounds only the trap probe, never a cold extension compile.
     _kg()._ext()
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path))
+    result = subprocess.run([sys.executable, "-c", probe], env=env, capture_output=True, text=True, timeout=60)
+    assert sentinel in result.stdout, result.stderr
+    assert result.returncode != 0, message
+    assert any(trap in result.stderr.lower() for trap in (
+        "illegal instruction", "launch failure", "device-side assert", "queue error",
+    )), result.stderr
+
+
+@cuda
+def test_native_gemv_refuses_rate_three_item():
     probe = """
 import torch
 from tessera import kernel_window_gemv as kg
@@ -222,13 +232,42 @@ print("launching rate 3", flush=True)
 kg.window_gemv(unit, x)
 torch.cuda.synchronize()
 """
-    env = dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path))
-    result = subprocess.run([sys.executable, "-c", probe], env=env, capture_output=True, text=True, timeout=60)
-    assert "launching rate 3" in result.stdout, result.stderr
-    assert result.returncode != 0, "the native GEMV returned normally for a rate-3 item"
-    assert any(message in result.stderr.lower() for message in (
-        "illegal instruction", "launch failure", "device-side assert", "queue error",
-    )), result.stderr
+    _assert_native_gemv_traps(
+        probe, "launching rate 3", "the native GEMV returned normally for a rate-3 item",
+    )
+
+
+@cuda
+@pytest.mark.parametrize(
+    "cols,cols_per_item,item_idx,bad_ncols",
+    [
+        pytest.param(2, 1, 0, 2, id="over-max-cols"),
+        pytest.param(3, 1, 1, 2, id="over-max-cols-prefetch"),
+        pytest.param(1025, 1024, 0, 1025, id="over-max-cols-xs0"),
+        pytest.param(2, 1, 0, -1, id="negative"),
+    ],
+)
+def test_native_gemv_refuses_invalid_item_ncols(cols, cols_per_item, item_idx, bad_ncols):
+    probe = f"""
+import torch
+from tessera import kernel_window_gemv as kg
+cols = {cols}
+x = torch.ones(1, cols, dtype=torch.bfloat16, device="cuda")
+body = torch.zeros(1, cols, dtype=torch.uint8, device="cuda")
+plan = kg.Plan(blocks=1, cols_per_item={cols_per_item}, balanced=False)
+unit = kg.prepare_value_unit(body, (4,) * cols, 14, x.new_ones(1 << 14), plan=plan)
+assert unit.items_for(1)[1] == {cols_per_item}
+assert kg.window_gemv(unit, x).item() == cols
+unit.items[{item_idx}, 3] = {bad_ncols}
+print("launching bad ncols {bad_ncols}", flush=True)
+kg.window_gemv(unit, x)
+torch.cuda.synchronize()
+"""
+    _assert_native_gemv_traps(
+        probe,
+        f"launching bad ncols {bad_ncols}",
+        f"the native GEMV returned normally for item.ncols={bad_ncols} (max_cols={cols_per_item})",
+    )
 
 
 @cuda

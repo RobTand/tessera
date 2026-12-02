@@ -246,10 +246,10 @@ def test_public_operations_on_rdna(family):
 
     if family == "TESSERA_BF16_K1":
         from tessera.alphabet import BF16_GRID
-        from tessera.compact_prep import parse_compact_wire, prepare_window_compact
+        from tessera.compact_prep import prepare_window_compact
         from tessera.decode import materialize_bf16
         from tessera.export import encode_linear_planes
-        from tessera.unit_artifact import parse_unit_artifact
+        from tessera.unit_artifact import parse_compact_wire, parse_unit_artifact
 
         source = torch.randn(32, 32, generator=torch.Generator().manual_seed(1861))
         exported, _, _ = encode_linear_planes(source, grid=BF16_GRID, q256=896, name="weight", verify=False)

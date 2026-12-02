@@ -137,7 +137,7 @@ def test_real_byte_tp2_shards_keep_history_and_values(path, axis, rank, preparat
 
 def test_t4_real_bytes_cannot_inherit_scalar_piece_major_qualification(monkeypatch, preparation):
     from tessera import routed_fused_e2m1 as fp4
-    from tessera.compact_prep import parse_compact_wire
+    from tessera.unit_artifact import parse_compact_wire
     blob = window_blob(512, rows=128, cols=256)
     wire = parse_compact_wire(blob)
     unit = prepare_reference(wire)

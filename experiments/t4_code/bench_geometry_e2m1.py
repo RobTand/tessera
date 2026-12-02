@@ -47,7 +47,7 @@ from tessera.export import encode_linear, served_recipe, wire_recipe
 from tessera.grammar import bresenham_rate_schedule
 from tessera.manifest import BodyKind, body_rate_cap, scale_plane_terminal_flags
 from tessera.structure import STRUCTURE_DENSE, STRUCTURE_ROUTED_MOE
-from tessera.unit_artifact import read_unit_artifact
+from tessera.unit_artifact import parse_compact_wire, read_unit_artifact
 
 MS = (1, 16, 2048, 4096)
 SHAPES = (("routed", "gate_up", 1024, 4096, 0),
@@ -290,7 +290,6 @@ class CompilerCapture:
 
 
 def encoded_unit(grid, q, rows, cols, seed, kind, packed=False):
-    from tessera.compact_prep import parse_compact_wire
     from tessera.serving.native_a4 import prepare_a4_unit
     recipe = served_recipe(grid, q, STRUCTURE_ROUTED_MOE if kind == "routed" else STRUCTURE_DENSE)
     generator = torch.Generator(device="cuda").manual_seed(seed)
@@ -612,7 +611,7 @@ def _check_grouped_segments(actual, expected, segments, *, k, report, physical_d
 
 def run_correctness(args, grid, samples):
     """Byte oracles and attested full stock-reference comparisons, 64 by 256."""
-    from tessera.compact_prep import parse_compact_wire, prepare_a4_wire_compact
+    from tessera.compact_prep import prepare_a4_wire_compact
     from tessera.kernel_a4_wire import PreparedA4Wire, decode_wire_codes
     from tessera.kernel_a4 import a4_quantize_activation
     from tessera.stock import materialize_stock, stock_dequant, _nvfp4_values
@@ -806,7 +805,7 @@ def main():
                     if not stream.read(min(16, entry["bytes"])):
                         raise ValueError("declared input has no readable bytes")
         tiny = []
-        from tessera.compact_prep import parse_compact_wire, prepare_a4_wire_compact
+        from tessera.compact_prep import prepare_a4_wire_compact
         from tessera.kernel_a4_wire import decode_wire_codes
         from tessera.stock import materialize_stock
         from tessera.unit_artifact import parse_unit_artifact

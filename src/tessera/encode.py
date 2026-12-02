@@ -1208,9 +1208,10 @@ def viterbi_window(
     is ``[2^window_bits, arity]`` -- the table's reconstruction per state.
     Returns ``(state[steps, cols] int64, sse)``, ``steps = rows // arity``.
     ``want_sse=False`` returns ``(state, None)``: the states are the same
-    tensor, and the fused path then makes no host round trip at all --
-    reading the float is the one sync a Viterbi call has, and the encoder's
-    batch driver, which discards the cost, is what asks for this.
+    tensor, and both the fused path and the non-CPU torch reference chain
+    skip the ``final.sum()`` reduction and host round trip -- on the fused
+    path, reading the float is the one sync a Viterbi call has, and the
+    encoder's batch driver, which discards the cost, is what asks for this.
 
     The trellis: ``state_t = ((state_{t-1} << R) | bits_t) mod 2^L`` from
     ``state_{-1} = 0``, so a state's ``2^R`` predecessors share its low
@@ -1326,7 +1327,8 @@ def viterbi_window(
             # share one predecessor class.
             cost = best.repeat_interleave(fan, dim=0) + branch
         final, state = cost.min(dim=0)                           # [n]
-        sse += float(final.sum())
+        if want_sse:
+            sse += float(final.sum())
         column = torch.empty(steps, n, dtype=torch.long, device=device)
         for step in range(steps - 1, -1, -1):
             column[step] = state
