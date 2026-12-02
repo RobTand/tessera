@@ -347,6 +347,7 @@ def test_fused_shape_predicate_reads_the_manifest_alone():
 def test_fused_unit_pricing_is_the_lane_tables():
     """The explicit BF16 library owns the composed table and launch descriptors."""
     library = routed_fused.library_for("value")
+    assert serving_parts.NATIVE_WINDOW_BITS == routed_fused.WINDOW_BITS
     assert serving_parts.ROUTED_FUSED_BLOCK_COLS == routed_fused.BK
     assert serving_parts.ROUTED_FUSED_BDESC_INTS == routed_fused.BDESC_INTS
     runs, _ok = routed_fused.run_pair(torch.tensor([[4, 0, 128, 0]], dtype=torch.int32), 128)

@@ -511,8 +511,9 @@ A routed projection declares its native `table_dtype` and includes composed tabl
 Raw grid, permutation and offset planes have no retained native charge.
 Stack inverse maps and class counters use separate inventory allocations, once per stack.
 The byte accountant reads scalar entry widths and needs no tensor runtime.
-Native window layouts derive row padding from `window_geometry.TILE_ROWS`, shared with the compact loader.
-They use `window_geometry.require_window_geometry` to refuse rates wider than the declared window.
+Native window layouts derive row padding from `window_geometry.TILE_ROWS`, shared with the compact loader, and require `window_bits == serving_parts.NATIVE_WINDOW_BITS` (`14`), shared with `residency_plan` and pinned equal to `kernel_roster.WINDOW_BITS_SUPPORTED` (parsed from `window_gemv.cu`) and `routed_fused.WINDOW_BITS`.
+`serving_parts` refuses any `window_bits != NATIVE_WINDOW_BITS` for native dense (`TESSERA_BF16`, `TESSERA_FP8`, `TESSERA_NVFP4`), native routed unit, and routed fused table/unit pricing, while leaving the `torch_window` reference decoder unchanged.
+`residency_plan` refuses `window_bits != NATIVE_WINDOW_BITS` on `<field>.window_bits` for `dense_window`, `routed_window`, and `dense_a4` before byte pricing, and uses `window_geometry.require_window_geometry` to refuse rates wider than the declared window.
 The planner refuses a different declared row tile before byte pricing.
 The planner reports named capacity refusals before load.
 The planner adds no load hook. The shared geometry move preserves loader arithmetic, defaults, pins, and wire bytes.

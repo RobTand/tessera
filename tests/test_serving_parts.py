@@ -113,6 +113,12 @@ def test_serving_parts_loads_by_file_path(tmp_path, monkeypatch):
         spec.loader.exec_module(standalone)
     assert sys.path == search_path
     assert standalone.DISTRIBUTION == parts.DISTRIBUTION
+    assert standalone.NATIVE_WINDOW_BITS == parts.NATIVE_WINDOW_BITS == 14
+    with pytest.raises(ValueError, match=r"window_bits 12 != 14"):
+        standalone.dense_resident_bytes_resident_mode(
+            "TESSERA_BF16", 64, 32,
+            native_roles=[{"rows": 64, "cols": 32, "rates": [4] * 32, "window_bits": 12, "tile_rows": 512}],
+        )
     assert standalone._installed_commit_id() == parts._installed_commit_id()
 
     dist_info = tmp_path / (parts.DISTRIBUTION.replace("-", "_") + "-1.dist-info")
@@ -748,3 +754,87 @@ def test_merge_omits_the_histogram_when_any_part_lacks_it(tmp_path):
     _stamp_observed(paths, ({"2": 1, "8": 2}, None))
     merged = parts.merge_serving_parts(paths, tmp_path / "merged", source)
     assert "encode_batch_observed" not in merged
+
+
+def test_native_window_bits_matches_dense_kernel_roster():
+    from tessera import kernel_roster
+
+    assert (parts.NATIVE_WINDOW_BITS,) == kernel_roster.WINDOW_BITS_SUPPORTED
+
+
+@pytest.mark.parametrize("family", ["TESSERA_BF16", "TESSERA_FP8"])
+@pytest.mark.parametrize("window_bits", [12, 15])
+def test_native_dense_pricing_refuses_non_14_window_bits(family, window_bits):
+    role = {"rows": 64, "cols": 32, "rates": [4] * 32, "window_bits": window_bits, "tile_rows": 512}
+    with pytest.raises(ValueError, match=r"native dense window layout.*window_bits"):
+        parts.dense_resident_bytes_resident_mode(family, 64, 32, native_roles=[role])
+
+
+@pytest.mark.parametrize("window_bits", [12, 15])
+def test_native_dense_nvfp4_pricing_refuses_non_14_window_bits(window_bits):
+    role = {"rows": 32, "cols": 256, "rates": [2] * 256, "arity": 2, "half": 16,
+            "window_bits": window_bits, "tile_rows": 512}
+    with pytest.raises(ValueError, match=r"native E2M1 WINDOW role layout.*window_bits"):
+        parts.dense_resident_bytes_resident_mode("TESSERA_NVFP4", 32, 256, native_roles=[role])
+
+
+@pytest.mark.parametrize("family,elem_bytes,extra_table", [
+    ("TESSERA_BF16", 2, 0),
+    ("TESSERA_FP8", 1, 256),
+])
+def test_native_dense_pricing_accepts_l14_and_keeps_torch_window_reference(family, elem_bytes, extra_table):
+    role = {"rows": 64, "cols": 32, "rates": [4] * 32, "window_bits": 14, "tile_rows": 512}
+    expected_native = (
+        64 * 4                      # route row_scale buffer
+        + 512 * 32 * 4 // 8         # padded words
+        + (1 << 14) * elem_bytes + extra_table
+        + 64 * 4 + 16 + 32 * 8      # role scale, run entry, perm/init
+    )
+    assert parts.dense_resident_bytes_resident_mode(family, 64, 32, native_roles=[role]) == expected_native
+    assert parts.dense_resident_bytes_resident_mode(family, 64, 32, decoder="torch_window") == (
+        64 * 32 * elem_bytes + 64 * 4
+    )
+
+
+@pytest.mark.parametrize("family", ["TESSERA_BF16", "TESSERA_FP8", "TESSERA_NVFP4"])
+@pytest.mark.parametrize("window_bits", [12, 15])
+def test_native_routed_unit_pricing_refuses_non_14_window_bits(family, window_bits):
+    with pytest.raises(ValueError, match=r"native routed window layout.*window_bits"):
+        parts.routed_window_unit_resident_bytes(
+            family, 64, 32, (4,) * 32, window_bits=window_bits, tile_rows=512
+        )
+
+
+@pytest.mark.parametrize("family,expected", [
+    ("TESSERA_BF16", 512 * 32 * 4 // 8 + 64 * 4 + 32 * 4 + 4),
+    ("TESSERA_FP8", 512 * 32 * 4 // 8 + 64 * 4 + 32 * 4 + 4),
+    ("TESSERA_NVFP4", 512 * 32 * 4 // 8 + (1 << 14) + 64 * 32 // 32 + 16 + 4 + 16 + 32 * 8 + 16),
+])
+def test_native_routed_unit_pricing_accepts_l14(family, expected):
+    assert parts.routed_window_unit_resident_bytes(
+        family, 64, 32, (4,) * 32, window_bits=14, tile_rows=512
+    ) == expected
+
+
+@pytest.mark.parametrize("window_bits", [12, 15])
+def test_native_routed_fused_table_and_unit_pricing_refuse_non_14_window_bits(window_bits):
+    for element_bytes in (1, 2):
+        with pytest.raises(ValueError, match=r"window_bits"):
+            parts.routed_fused_table_bytes(window_bits, element_bytes=element_bytes)
+    for family, element_bytes in (("TESSERA_BF16", 2), ("TESSERA_FP8", 1), ("TESSERA_FP8", 2)):
+        with pytest.raises(ValueError, match=r"window_bits"):
+            parts.routed_fused_unit_bytes(window_bits, 128, family=family, table_element_bytes=element_bytes)
+    with pytest.raises(ValueError, match=r"E2M1.*window_bits"):
+        parts.routed_fused_unit_bytes(window_bits, 256, family="TESSERA_NVFP4")
+
+
+def test_native_routed_fused_table_and_unit_pricing_accept_l14():
+    assert parts.routed_fused_table_bytes(14, element_bytes=1) == 1 << 14
+    assert parts.routed_fused_table_bytes(14, element_bytes=2) == 2 * (1 << 14)
+    assert parts.routed_fused_unit_bytes(14, 128, family="TESSERA_BF16", table_element_bytes=2) == (
+        2 * (1 << 14) + 4 * parts.ROUTED_FUSED_RUN_PAIR_INTS + 4 * parts.ROUTED_FUSED_BDESC_INTS * 4
+    )
+    assert parts.routed_fused_unit_bytes(14, 128, family="TESSERA_FP8", table_element_bytes=1) == (
+        (1 << 14) + 4 * parts.ROUTED_FUSED_RUN_PAIR_INTS + 4 * parts.ROUTED_FUSED_BDESC_INTS * 4
+    )
+    assert parts.routed_fused_unit_bytes(14, 256, family="TESSERA_NVFP4") == 32 + 16 * 4 + 4
