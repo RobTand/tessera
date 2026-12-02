@@ -26654,6 +26654,7 @@ ts_py_test(
         "//experiments:t8r_speed/build_ext.sh",
     ],
     deps = [
+        "//experiments:bench_native_moe_operator",
         "//experiments:routed_pair_oracle",
         "//experiments:t8r_speed/bench_class_dispatch",
         "//experiments:t8r_speed/bench_uniform_production_arm",
@@ -26676,6 +26677,7 @@ ts_py_test(
         "//experiments:t8r_speed/build_ext.sh",
     ],
     deps = [
+        "//experiments:bench_native_moe_operator",
         "//experiments:routed_pair_oracle",
         "//experiments:t8r_speed/bench_class_dispatch",
         "//experiments:t8r_speed/bench_uniform_production_arm",
@@ -26695,6 +26697,7 @@ ts_py_library(
     ],
     deps = [
         "//experiments:t4_code/t4_coverage",
+        "//experiments:t4_code/t4_fused_qualify",
         "//src/tessera:__init__",
         "//src/tessera:alphabet",
     ],

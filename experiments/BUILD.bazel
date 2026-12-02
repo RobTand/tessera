@@ -3396,6 +3396,8 @@ ts_py_library(
         "//src/tessera:serving/dispatch_spec",
         "//src/tessera:structure",
         ":t4_code/bench_geometry_e2m1",
+        ":t4_code/t4_fused_qualify",
+        ":t8r_speed/bench_t8r",
         ":t8r_speed/rung_allowability_table",
     ],
 )

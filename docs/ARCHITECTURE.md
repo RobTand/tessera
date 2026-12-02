@@ -1090,9 +1090,16 @@ Issue #1468 freezes the D41 cell scope in
 [coverage.json](reports/t4-pq2364/coverage.json). Inclusive q256 intervals use
 step one. `D49` lists the pure rungs within each recipe's domain. The cell
 roster comes from the D41 publisher and separates balanced routing from
-recorded routing. Combine the rungs with the applicable cells. For WINDOW
-L14, include the residencies from the serving dispatch owner and each
-execution mode in the manifest.
+recorded routing. The WINDOW L14 timing plan uses the exact case keys from
+`t4_fused_qualify.requested_keys`. The producer uses resident weights, seeded
+routes, and rank-local TP cuts. Recorded routing, streamed dense weights,
+mixed rungs, and distributed TP have separate dispositions.
+
+For each applicable producer case, compare T4 and T8 at equal full-container
+bytes. The pair must agree on geometry, TP rank, inputs, weights, and routing.
+The T8 baseline must have successful serving and graph results and valid raw
+samples. The producer requires T4 time divided by T8 time to be at most 1.5
+for both eager and graph timing.
 
 [reuse-plan.json](reports/t4-pq2364/reuse-plan.json) binds historical TCQ
 timings to the corrected build, original action, input read set and actual
@@ -1108,9 +1115,12 @@ for the applicable scope.
 Run `python -m experiments.t4_code.t4_coverage --out docs/reports/t4-pq2364 --check-coverage
 /mnt/shared/tessera-measurements` on the admitted CPU runner. The check
 reconstructs both files and reads the primary receipts. W2 uses the missing
-D49 cells to plan a pilot. The retained timing proxy gives 27.4 GPU minutes
-for D49 and about 3,077 for the full q256 grid. Use a new pilot to estimate
-the current build. A planned campaign above 120 GPU minutes requires CEO
+D49 cells to plan a pilot. The check authenticates the auxiliary receipts
+with the reviewed SHA-256 digests and verifies each cubin against its table
+entry. Inputs and output paths must use regular files and directories without
+symbolic links. The retained timing proxy gives about 41.2 GPU minutes for
+the 672 D49 producer keys. Use a new pilot to estimate the current build.
+A planned campaign above 120 GPU minutes requires CEO
 approval. Obtain fresh D1 disk evidence before the pilot. Refresh the D1
 evidence before publication if it expires.
 

@@ -1,6 +1,6 @@
 {
  "schema": "tessera.t4_retained_evidence_plan.v1",
- "coverage_sha256": "40e07fa714d629ad6d51523ca1f0be5dfe42dd8874693cd09c2d5be58ad634f0",
+ "coverage_sha256": "46d2fd4af342df46cc7d9d4eb877fe9be3835b8cd924ca6b03602028e240e10e",
  "input_sha256": {
   "issue1018-publication-20261008/supplier-smoke-v1/native_span2-sm_121-92e1315ad1b173b0/table.json": "bec7b337a607b67b78061b55f6cb9b556b345ab91c231f608671c50db7eca991",
   "issue1018-publication-20261008/supplier-smoke-v1/native_span2-sm_121-f01b61f906b7d7fe/table.json": "35e1f82998f92116bba30af77161d7c7b1092b368723113ede99ce7a74dad3c6",
@@ -1182,96 +1182,14 @@
   "different_source_or_loaded_build": "missing"
  },
  "sweep": {
-  "D49_gpu_minutes_proxy": 27.446003341674803,
-  "full_grid_gpu_minutes_proxy": 3077.3831246852874,
-  "D49_cells_per_rung": 56,
+  "D49_gpu_minutes_proxy": 41.16900501251221,
   "missing_D49": {
    "lane": "served_window",
-   "q256": [
-    128,
-    256,
-    384,
-    512,
-    640,
-    768,
-    896,
-    1024
-   ],
-   "cell_ids": [
-    "dense:o_proj:M1",
-    "dense:o_proj:M16",
-    "dense:o_proj:M2048",
-    "dense:o_proj:M4096",
-    "dense:q_b:M1",
-    "dense:q_b:M16",
-    "dense:q_b:M2048",
-    "dense:q_b:M4096",
-    "routed:down:M1",
-    "routed:down:M16",
-    "routed:down:M2048",
-    "routed:down:M2048:recorded",
-    "routed:down:M4096",
-    "routed:down:M4096:recorded",
-    "routed:gate_up:M1",
-    "routed:gate_up:M16",
-    "routed:gate_up:M2048",
-    "routed:gate_up:M2048:recorded",
-    "routed:gate_up:M4096",
-    "routed:gate_up:M4096:recorded"
-   ],
-   "axes": [
-    "served_residencies",
-    "served_execution"
-   ]
+   "case_count": 672,
+   "case_keys_sha256": "aefb65a7d9330d651a9eb432009d58fdd7527d7fa8ae3d3231ae919c41aa43fb"
   },
-  "missing_mixed": {
-   "lane": "served_window",
-   "q256_by_kind": {
-    "dense": [
-     128,
-     1024
-    ],
-    "routed": [
-     128,
-     1024
-    ]
-   },
-   "except_q256": [
-    128,
-    256,
-    384,
-    512,
-    640,
-    768,
-    896,
-    1024
-   ],
-   "cell_ids": [
-    "dense:o_proj:M1",
-    "dense:o_proj:M16",
-    "dense:o_proj:M2048",
-    "dense:o_proj:M4096",
-    "dense:q_b:M1",
-    "dense:q_b:M16",
-    "dense:q_b:M2048",
-    "dense:q_b:M4096",
-    "routed:down:M1",
-    "routed:down:M16",
-    "routed:down:M2048",
-    "routed:down:M2048:recorded",
-    "routed:down:M4096",
-    "routed:down:M4096:recorded",
-    "routed:gate_up:M1",
-    "routed:gate_up:M16",
-    "routed:gate_up:M2048",
-    "routed:gate_up:M2048:recorded",
-    "routed:gate_up:M4096",
-    "routed:gate_up:M4096:recorded"
-   ],
-   "reason": "Current production qualification entry accepts pure paired rungs."
-  },
-  "estimate_basis": "Slowest retained corrected TCQ wall seconds per covered cell, scaled to the L14 scope.",
-  "estimate_limit": "The proxy excludes changed launch, prepare, quality and arithmetic costs. Use a pilot before admission.",
+  "estimate_basis": "Slowest retained TCQ wall seconds per measured cell, multiplied by the producer timing case count.",
+  "estimate_limit": "The proxy covers the listed D49 keys only. Use a pilot to price L14 timing and separate qualification work.",
   "timeout_seconds_per_job": 1800,
   "max_attempts": 1,
   "priority": 0,
