@@ -6229,19 +6229,30 @@ The required library is `tessera_routed_fused_e2m1`, built from
 `serving/csrc/routed_fused_window.cu` for sm_121a. It uses the block-scaled
 FP4 instruction `mma.sync.kind::mxf4nvf4.block_scale.scale_vec::4X`
 with E2M1 operands, UE4M3 group scales, and FP32 accumulation.
-Each projection's FP32 epilogue ratio is weight global / activation global.
+Preparation copies the activation global and checks that each FP32 weight global / activation global ratio is finite and positive.
+Each routed E2M1 launch creates its own zero counter on the caller's stream. The adapter retains its priced two-element counter table.
+The BF16, E4M3 and E2M1 SwiGLU clamps preserve NaN in either projection.
 The decoder reads the packed WINDOW words directly; no whole-weight stock
 tile or generic FP8/BF16 substitute exists on this route.
 
 Dense intake prepares `DenseE2M1Role` objects. The forward quantizes the
 activation once, then calls `dense_forward_quantized` for each role.
-Each role writes into its own output view and retains its own LUT/global.
+Dense preparation checks the column order within each rate run. Each role writes into its own output view, including empty batches.
+The roles retain separate LUTs and share one frozen four-byte activation global for quantization and all epilogue ratios.
 The shared `scheme.e2m1_shape_reason` rule checks whole and rank-local
 geometry before costly preparation. K is a multiple of 64 and at least
 256. Dense rows are a positive multiple of 32. Routed gate/up rows are a
 multiple of 128; down rows are a multiple of 256. Gate/up must share a tile
 stride, but their column permutations can differ. Each projection has one
 expert stride; the down projection can use an independent rate.
+
+The native dense and routed entries derive the exact word slot from K and the tile word count.
+Each expert's word slice must hold every padded tile. A tile contains 512 BF16/E4M3 weight rows or 1,024 E2M1 weight rows.
+Each kernel specialization requests shared memory on the device that executes it.
+All operands share that device. Vector loads and stores require aligned pointers, including 16-byte alignment for the run tables.
+Writable buffers must have disjoint contents.
+The work counter must hold all work items and one terminal claim per CUDA block.
+An empty native dense launch makes its terminal claims and omits the split reduction.
 
 The extension and launch rows publish the actual Python entry points.
 Old TCQ cells and T4 attestations remain withdrawn. Contract v68 adds one new IMG-G T4 attestation.
@@ -7530,7 +7541,8 @@ placement and its fixed-order output sum.
 
 The dense and routed owners declare every retained tensor by reference.
 Resident prices include code tables, packed words, scale planes, incoming
-state, run metadata, descriptors, epilogue ratios, and native work counters.
+state, run metadata, descriptors, and epilogue ratios. The routed E2M1 price
+includes its retained two-element counter table. Each launch allocates its own work counter.
 They do not charge a materialized whole weight or obsolete TCQ tables.
 Historical A4ExpertAxis destination and shared-LUT receipts remain history;
 they do not describe the current WINDOW owner.
@@ -8527,7 +8539,8 @@ which way an exact midpoint of the code lattice breaks, whether an over-range
 block scale saturates to 448 or becomes an E4M3 NaN, whether the element path
 carries an intermediate coarser than F32. The document carried no `round`,
 `rcp`, `saturate`, `clamp` or `amax` anywhere. And the answer is not ours to
-give: `nvfp4_route.apply` hands the artifact's `trellis_input_global_scale` to
+give: `nvfp4_route.apply` hands the frozen copy of the artifact's
+`trellis_input_global_scale` (shared by the prepared roles) to
 vLLM's compiled `torch.ops._C.scaled_fp4_quant` (`native_ops.native_fp4_quant`),
 so the rounding belongs to the pinned runtime.
 
