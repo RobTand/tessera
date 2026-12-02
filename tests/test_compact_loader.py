@@ -813,13 +813,9 @@ def test_window_compact_refuses_a_non_channel_plane_by_name():
 
 
 def test_mis_sized_destination_is_a_grammar_error():
-    """A destination of the wrong size is refused as a GrammarError.
-
-    ``kernel_wire._destination`` raised a name its module never imported, so
-    the refusal surfaced as a NameError instead.
-    """
     from tessera import kernel_wire as kw
 
-    with pytest.raises(GrammarError, match="window: destination is 3"):
-        kw._destination(torch.empty(3, dtype=torch.uint8), None, "window", 4,
-                        torch.uint8, "cpu", zero=False)
+    plane = torch.zeros(4, dtype=torch.uint8)
+    with pytest.raises(GrammarError, match="label: destination is 3"):
+        kw.pack_span2_label_cuda(plane, cols=1, groups_per_col=4, col0=0, col_bits=8,
+                                 pair0=0, per=3, label_off=1, device=plane.device, out=plane[:3])

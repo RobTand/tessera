@@ -48,6 +48,7 @@ import triton.language as tl
 from .kernel_bits import _plane_words, _span_of
 from .alphabet import require_hardware_byte_grid
 from .errors import GrammarError
+from .tensor_storage import require_physical
 from .lane_planes import pack_window_planes
 from .manifest import BodyKind, RotationState, ScalePlaneKind
 
@@ -471,6 +472,10 @@ def decode_selected_windows(groups, table, expert_ids, steps, cols, window_bits,
     Caller owns metadata/fingerprint checks. Invalid IDs trigger a device
     assertion, and every plane/table read is independently bounded in-kernel.
     """
+    expert_ids = expert_ids.resolve_neg()
+    require_physical(table=table)
+    for group in groups:
+        require_physical(plane=group.plane, gather=group.gather, shift=group.shift, which=group.which)
     torch._assert_async(torch.all((expert_ids >= 0) & (expert_ids < table.shape[0])),
                         "selected window expert IDs out of range")
     out = table.new_empty((expert_ids.numel(), steps, cols))
@@ -590,8 +595,9 @@ def _decode_impl(plane_words, offsets, rates, initial, table, rows, cols,
                  block_c: int = _DECODE_BLOCK_C):
     """One tile of raw table entries in the table's dtype; no scale applied."""
     out = torch.empty((rows, cols), dtype=table.dtype, device=plane_words.device)
+    require_physical(plane_words=plane_words, offsets=offsets, rates=rates, initial=initial)
     _decode_kernel[(triton.cdiv(rows, lanes * _VEC), triton.cdiv(cols, block_c))](
-        plane_words, offsets, rates, initial, table, out, rows, cols,
+        plane_words, offsets, rates, initial, table.resolve_neg(), out, rows, cols,
         window=window_bits, LANES=lanes, VEC=_VEC, BLOCK_C=block_c,
         num_warps=4,
     )
@@ -707,8 +713,9 @@ def _gemv_impl(x, plane_words, offsets, rates, initial, value_table, row_scale, 
     kb = _KB if kb is None else kb
     split = _gemv_split(rows, lanes, cols, kb, split)
     out = torch.zeros((m, rows), dtype=torch.float32, device=x.device)
+    require_physical(plane_words=plane_words, offsets=offsets, rates=rates, initial=initial)
     _gemv_kernel[(triton.cdiv(rows, lanes * _VEC), split)](
-        x, plane_words, offsets, rates, initial, value_table, out, rows, cols, m,
+        x.resolve_neg(), plane_words, offsets, rates, initial, value_table.resolve_neg(), out, rows, cols, m,
         window=window_bits, LANES=lanes, VEC=_VEC, MBLK=mblk, KB=kb, SPLIT=split,
         num_warps=(_WARPS if warps is None else warps),
     )

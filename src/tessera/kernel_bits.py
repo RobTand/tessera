@@ -5,6 +5,9 @@ import torch
 import triton
 import triton.language as tl
 
+from .tensor_storage import require_disjoint, require_physical
+
+
 @triton.jit
 def _span_of(words_ptr, byte, mask):
     """Eight plane bytes from ``byte`` as one big-endian int64.
@@ -35,7 +38,17 @@ def _span_of(words_ptr, byte, mask):
     return (w0 << s) | ((w1 >> ((64 - s) & 63)) & ((1 << s) - 1))
 
 
-def _plane_words(plane: torch.Tensor, scratch: "dict | None" = None) -> torch.Tensor:
+def _word_scratch(scratch):
+    buffers = scratch.get("plane_words") if scratch is not None else None
+    if buffers is None:
+        return {}
+    src, dst, rev = buffers
+    fields = dict(src=src, dst=dst, rev=rev)
+    require_physical(**fields)
+    return fields
+
+
+def _plane_words(plane: torch.Tensor, scratch: "dict | None" = None, **inputs) -> torch.Tensor:
     """``pack_window_planes``' bytes as int64 words a little-endian load reads
     big-endian: each eight-byte word reversed, padded to a whole number of
     words plus two of slack for the funnel's second load.
@@ -62,14 +75,16 @@ def _plane_words(plane: torch.Tensor, scratch: "dict | None" = None) -> torch.Te
         buf[:n] = plane
         return buf.reshape(-1, 8).flip(1).reshape(-1).view(torch.int64).contiguous()
     need = words * 8
-    cached = scratch.get("plane_words")
-    if cached is None or cached[0].numel() < need:
+    cached = _word_scratch(scratch)
+    if not cached or cached["src"].numel() < need:
         src = torch.zeros(need, dtype=torch.uint8, device=plane.device)
         dst = torch.zeros(need, dtype=torch.uint8, device=plane.device)
         rev = torch.arange(7, -1, -1, dtype=torch.int64, device=plane.device)
         scratch["plane_words"] = (src, dst, rev)
     else:
-        src, dst, rev = cached
+        src, dst, rev = cached["src"], cached["dst"], cached["rev"]
+        require_disjoint("src", src, plane=plane, dst=dst, rev=rev, **inputs)
+        require_disjoint("dst", dst, plane=plane, rev=rev, **inputs)
         src.zero_()
     src[:n].copy_(plane)
     # A strided gather reverses each word with no third buffer: the padded

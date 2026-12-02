@@ -7324,6 +7324,14 @@ wire.
 
 ### 3.6 The Triton kernel lane is the oracle side, and it may copy a strided activation
 
+Triton reads physical storage. The GEMV and GEMM oracles resolve the activation's lazy negative sign before launch.
+The fused LUT, TCQ and window encoders also give Triton the logical values of borrowed inputs.
+Window and A4 readers reject lazy negative packed metadata by field name or use materialized values.
+Wire packers check the destination against the original input views before word preparation.
+They reject a lazy negative destination even for an empty pack.
+They check reused word scratch before clearing or writing either buffer.
+
+
 `tessera.kernel` is Tessera's own decode-in-the-mainloop kernel: the Triton
 GEMVs and the prefill `tessera_gemm`. It is the *oracle side* of the NVFP4
 port and not a serving lane -- `serving/ext.py` states that no tile-language
