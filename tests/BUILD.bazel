@@ -13908,6 +13908,7 @@ ts_py_library(
     ],
     deps = [
         "//experiments:fp4_reeval/live_http",
+        "//experiments:fp4_reeval/route_counts",
     ],
 )
 
