@@ -10065,6 +10065,7 @@ ts_py_library(
         "//src/tessera:footprint.py",
         "//src/tessera:fp4_arithmetic.py",
         "//src/tessera:fp8.py",
+        "//src/tessera:fragment_layout.py",
         "//src/tessera:fragment_wire.py",
         "//src/tessera:fused.py",
         "//src/tessera:fused_frame.py",
@@ -17864,7 +17865,7 @@ ts_py_library(
     deps = [
         "//experiments:regdirect_stage1/fragment_synth",
         "//src/tessera:__init__",
-        "//src/tessera:fragment_wire",
+        "//src/tessera:fragment_layout",
         "//src/tessera:regdirect_routed",
         "//src/tessera:routed_class_dispatch",
         "//src/tessera:routed_fused",

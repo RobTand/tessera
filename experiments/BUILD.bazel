@@ -2655,7 +2655,7 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
-        "//src/tessera:fragment_wire",
+        "//src/tessera:fragment_layout",
     ],
 )
 

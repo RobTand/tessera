@@ -18,7 +18,7 @@ import os
 import torch
 
 from .errors import GrammarError
-from .fragment_wire import FRAGMENT_RATES, history_lanes
+from .fragment_layout import FRAGMENT_RATES, history_lanes
 
 TILE = 128            # rows per task
 KSTEP = 32            # columns per pair group per unit k-step
@@ -444,9 +444,9 @@ def fragment_stack(mode: int, experts) -> dict:
     ``experts`` yields, per expert in storage order, ``(codes [P, rows, cols], rates,
     start [P, cols] | None, table uint8 [P, 2^14], scale fp32 [P, rows])``: P = 2 (gate, up) for
     mode 0, 1 (down) for mode 2, codes in original column order.  Each is repacked with
-    :func:`tessera.fragment_wire.repack_codes` on the codes' device."""
+    :func:`tessera.fragment_layout.repack_codes` on the codes' device."""
     from .errors import GrammarError
-    from .fragment_wire import repack_codes
+    from .fragment_layout import repack_codes
     group = "gate_up" if mode == 0 else "down"
     wire, hist, w0, h0, rate, kperm, table, wscale = [], [], [], [], [], [], [], []
     wo = ho = 0

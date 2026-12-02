@@ -626,8 +626,9 @@ The earlier Wave 6 serve beat the candidate on tokens per joule in all four batc
 ## Register-direct routed kernel (stage 1; not selected)
 
 `tessera.regdirect_routed` owns the register-direct routed T-8 kernel (`serving/csrc/regdirect_routed.cu`).
+`tessera.fragment_layout` packs decoded tensor codes. `tessera.fragment_wire` unpacks disk BODY planes before calling the same packer.
 Each warp decodes its own MMA A fragment from the fragment wire and never stages decoded weights in shared memory.
-It serves the e4m3 family at a 14-bit window with the row-scale epilogue, at R2 through R5 (`tessera.fragment_wire.FRAGMENT_RATES`) and any two-rate k-step mix. History lane widths come from `tessera.fragment_wire.history_lanes` (12 lanes for R2 and 8 for R3 through R5).
+It serves the e4m3 family at a 14-bit window with the row-scale epilogue, at R2 through R5 (`tessera.fragment_layout.FRAGMENT_RATES`) and any two-rate k-step mix. History lane widths come from `tessera.fragment_layout.history_lanes` (12 lanes for R2 and 8 for R3 through R5).
 Today's LUT class kernel stays the default. This kernel is selected nowhere until it passes G3 v2 and an end-to-end serve.
 `build_layer(gate, up, down, classes, device, *, top_k, max_tokens)` reads the class build's full storage-ordered bundles.
 It returns `parameters["regdirect"]`, one tuple of tensors per mode in `PAYLOAD_FIELDS` order, and a tensor-free `RegDirectClassKernel`.
@@ -981,7 +982,7 @@ The final tile contains zero codes outside the declared rows.
 The reference decode returns native E4M3 bytes, with gate rows before up rows.
 It does not apply row scales.
 The byte audit covers encoded BODY bits, fragment words, history size, and decoded bytes for every rate in `FRAGMENT_RATES` (R2 through R5).
-The stage-1 `regdirect_routed` build derives `SUPPORTED_RATES = FRAGMENT_RATES` (`(2, 3, 4, 5)`) and `history_lanes` from `tessera.fragment_wire`. Python `validate_planes` fails closed once per payload with `GrammarError` on invalid rates, splits, prefix offsets, `kperm` permutations, buffer sizes, or graph capture. `FragmentStack` and `regdirect_op.bind` call `validate_planes` unconditionally; direct `forward()` callers must call it themselves. Hot `forward()` performs zero host synchronization, and post-loop `CUDA_KERNEL_ASSERT` guards catch out-of-bounds device reads.
+The stage-1 `regdirect_routed` build derives `SUPPORTED_RATES = FRAGMENT_RATES` (`(2, 3, 4, 5)`) and `history_lanes` from `tessera.fragment_layout`. Python `validate_planes` fails closed once per payload with `GrammarError` on invalid rates, splits, prefix offsets, `kperm` permutations, buffer sizes, or graph capture. `FragmentStack` and `regdirect_op.bind` call `validate_planes` unconditionally; direct `forward()` callers must call it themselves. Hot `forward()` performs zero host synchronization, and post-loop `CUDA_KERNEL_ASSERT` guards catch out-of-bounds device reads.
 This module does not change the encoder, disk format, or selected serving path.
 
 Re-stamped 2026-10-07 for the producer correction in issue #1018.
