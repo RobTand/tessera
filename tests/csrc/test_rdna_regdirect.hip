@@ -43,6 +43,10 @@ extern "C" void rdna_wmma_bounds(size_t n, int k, int splits, const float* dot, 
     }
 }
 
+extern "C" int rdna_lds_bytes(int window, int tables, int is_gfx1151, int dump) {
+    return tessera::rdna::regdirect::lds_bytes(window, tables, is_gfx1151 != 0, dump != 0);
+}
+
 extern "C" void rdna_launch_checks() {
     using tessera::rdna::regdirect::launch_shape;
     for (int m : {1, 2, 4, 8, 16, 17, 32, 33, 64, 128}) {
@@ -213,6 +217,12 @@ static void probe_atoms() {
                     int k = (j + 1) % 16;
                     atom.a[k == i ? (k + 1) % 16 : k] = 1; // one E4M3FN subnormal
                     atoms.push_back(atom);
+                    Atom multi{};
+                    for (int m = 0; m < 16; ++m) {
+                        multi.b[m] = mag;
+                        multi.a[m] = m == i ? 0x38 : (m == j ? 0xb8 : 0x81); // +1, -1, 14 x -subnormal
+                    }
+                    atoms.push_back(multi);
                 }
             }
         }
@@ -537,11 +547,22 @@ int main() {
         check(hipFuncGetAttributes(&attr, reinterpret_cast<const void*>(entry)));
         std::printf("L%d P%d NT%d MT%d dump=%d static=%zu dynamic=%d alu_blocks=%d resident_blocks=%d\n",
                     l, p, nt, mt, dump, attr.sharedSizeBytes, bytes, blocks, capacity);
-        if (entry != expected || attr.sharedSizeBytes || capacity != std::min(blocks, 2 * cu_lds / bytes) * processors)
+        if (entry != expected || attr.sharedSizeBytes || capacity != blocks_per_wgp(blocks, cu_lds, bytes) * processors)
             std::exit(1);
+        if (gfx1151 && !dump) {
+            int base = 2 * nt * (1 << l);
+            bool has_lut = bytes == base + 512;
+            bool keeps_occupancy = blocks_per_wgp(blocks, cu_lds, base + 512) == blocks_per_wgp(blocks, cu_lds, base);
+            if (has_lut != keeps_occupancy) {
+                std::fprintf(stderr, "L%d NT%d MT%d LUT gate disagrees with live occupancy (alu=%d has_lut=%d keeps=%d)\n",
+                             l, nt, mt, blocks, int(has_lut), int(keeps_occupancy));
+                std::exit(1);
+            }
+        }
     };
     check_variant(10, 1, 1, 1, true, kernel<10, 1, 1, 1, true>);
     check_variant(12, 1, 1, 4, false, kernel<12, 1, 1, 4, false>);
+    check_variant(13, 1, 1, 1, false, kernel<13, 1, 1, 1, false>);
     check_variant(14, 1, 1, 1, false, kernel<14, 1, 1, 1, false>);
     check_variant(14, 2, 2, 2, false, kernel<14, 2, 2, 2, false>);
     for (int L : {10, 11, 12, 13, 14}) for (int P : {1, 2})

@@ -68,8 +68,10 @@ def route(expert_ids, routing_weights, experts):
     experts = _count(experts, "experts")
     if experts < 1:
         raise GrammarError("RDNA experts must be positive")
-    # The sentinel gives CPU and eager CUDA (>16 routes) a named GrammarError.
-    # Captured and short CUDA routes check it with _assert_async.
+    # Count invalid IDs in a sentinel bin so out-of-range indices never reach
+    # counts.scatter_add_ in routed_fused._routing_tables (which would abort the GPU context).
+    # CPU and eager CUDA (>16 routes) raise a named GrammarError; captured and short CUDA
+    # routes check the sentinel with _assert_async.
     safe = expert_ids
     if safe.dtype in (torch.int32, torch.int64):
         safe = safe.masked_fill((safe < 0) | (safe >= experts), experts)

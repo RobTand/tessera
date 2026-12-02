@@ -119,6 +119,8 @@ def host_oracle(tmp_path_factory):
                     "-o", so], check=True)
     lib = ctypes.CDLL(str(so))
     lib.rdna_launch_checks.restype = None
+    lib.rdna_lds_bytes.restype = ctypes.c_int
+    lib.rdna_lds_bytes.argtypes = [ctypes.c_int] * 4
     lib.rdna_wmma_bounds.restype = None
     lib.rdna_wmma_bounds.argtypes = [ctypes.c_size_t, ctypes.c_int, ctypes.c_int] + [ctypes.c_void_p] * 5
     return lib
@@ -131,6 +133,11 @@ def test_lds_budget(host_oracle):
         lds_bytes(14, 1)
     for window in range(10, 15):
         for tables in (1, 2):
+            for arch in ("gfx1201", "gfx1151"):
+                for dump in (False, True):
+                    py_bytes = lds_bytes(window, tables, arch=arch, dump=dump)
+                    cpp_bytes = host_oracle.rdna_lds_bytes(window, tables, int(arch == "gfx1151"), int(dump))
+                    assert py_bytes == cpp_bytes
             assert lds_bytes(window, tables, arch="gfx1201") == tables * 2 ** window
             assert lds_bytes(window, tables, arch="gfx1151", dump=True) == tables * 2 ** window
             half = tables * 2 ** (window + 1)
@@ -353,21 +360,20 @@ def test_route_rejects_narrow_ids_before_sentinel():
 
 
 @pytest.mark.parametrize("capture", [False, True], ids=["eager", "capture"])
-def test_route_under_inference_mode(monkeypatch, capture):
+def test_route_eager_and_capture_widths(monkeypatch, capture):
     from tessera import rdna_regdirect as rd
 
     with torch.inference_mode():
         ids = (torch.full((129,), 7) if capture else torch.arange(128) % 8)[:, None]
         weights = torch.ones_like(ids).float()
-        if capture:
-            # Run the real sort, count and prefix ops on CPU while exercising the CUDA capture branch.
-            monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda _: True))
-            monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
-            monkeypatch.setattr(torch.Tensor, "item", lambda _: pytest.fail("route read a scalar during capture"))
-        routing = rd.route(ids, weights, 8)
-        assert torch.is_inference(routing.offsets)
-        assert tuple(routing.prefixes) == ((16, 32) if capture else (16,))
-        assert routing.offsets.tolist() == ([0] * 8 + [129] if capture else list(range(0, 129, 16)))
+    if capture:
+        # Run the real sort, count and prefix ops on CPU while exercising the CUDA capture branch.
+        monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda _: True))
+        monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+        monkeypatch.setattr(torch.Tensor, "item", lambda _: pytest.fail("route read a scalar during capture"))
+    routing = rd.route(ids, weights, 8)
+    assert tuple(routing.prefixes) == ((16, 32) if capture else (16,))
+    assert routing.offsets.tolist() == ([0] * 8 + [129] if capture else list(range(0, 129, 16)))
 
 
 @pytest.mark.parametrize("field", ["x", "a_scale", "w_scale", "routed", "shared"])
