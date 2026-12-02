@@ -1,5 +1,22 @@
 # Tessera plan-to-serve architecture
 
+## Quantized input embeddings
+
+A plan entry for `model.embed_tokens.weight` selects a vocabulary gather.
+The exporter requires an offered `VocabParallelEmbedding` in the construction census and an explicitly untied head.
+The Qwen3 receipt covers this input. Without a quantized entry, the exporter copies the source embedding.
+The sidecar declares `embedding_gather` and one `embed_tokens` role in a standard fused container.
+
+Each rank keeps the bits for its original vocabulary rows and the WINDOW history at its cut.
+Each lookup reads the window ending at the requested tuple. T4 selects the row within the E2M1 pair and applies the LUT16 group scale.
+T8 and T16 apply the channel scale. The gather casts the result to the embedding output dtype.
+vLLM masks nonlocal IDs and reduces rank outputs. A global range check precedes this mask. Padding has no wire rows.
+
+The manifest counts the serialized container and each rank's resident tensor bytes.
+Resident tensors hold the packed columns, bit offsets, rates, lookup values and scales.
+The stock twin stores the dequantized embedding under its original weight name.
+Gather has its own route record. No published dense projection cell qualifies a gather.
+
 ## Standalone RDNA window projections
 
 `tessera.rdna_window` consumes compact channel and group-16 LUT window units on gfx1201.

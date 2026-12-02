@@ -1398,6 +1398,7 @@ ts_py_library(
         "//src/tessera:routed_fused",
         "//src/tessera:scale_channel",
         "//src/tessera:serving/__init__",
+        "//src/tessera:serving/embedding",
         "//src/tessera:serving/scheme",
         "//src/tessera:serving_parts",
         "//src/tessera:structure",
@@ -2543,6 +2544,7 @@ ts_py_library(
         "test_doc_scope_69.py",
         "test_e4m3_ladder.py",
         "test_e4m3_prefill.py",
+        "test_embedding_gather.py",
         "test_encode_host_sync_contract.py",
         "test_encoder_fit_caps.py",
         "test_encoder_identity.py",
@@ -5254,6 +5256,7 @@ ts_py_library(
         "//src/tessera:serving/dense_ownership",
         "//src/tessera:serving/dispatch_spec",
         "//src/tessera:serving/e4m3_prefill",
+        "//src/tessera:serving/embedding",
         "//src/tessera:serving/endpoint_runtime",
         "//src/tessera:serving/ext",
         "//src/tessera:serving/flags",
@@ -5642,6 +5645,50 @@ ts_py_library(
         ":piece_major_reader_boundaries_support",
         ":serving_fp8_route_support",
         ":window_gemm_grouped_support",
+    ],
+)
+
+ts_py_test(
+    name = "test_embedding_gather",
+    path = "tests/test_embedding_gather.py",
+    library = ":test_embedding_gather_lib",
+    deps = [
+        "//src/tessera:identity",
+    ],
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_embedding_gather.bytes",
+    path = "tests/test_embedding_gather.py",
+    library = ":test_embedding_gather_lib",
+    deps = [
+        "//src/tessera:identity",
+    ],
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_embedding_gather_lib",
+    srcs = [
+        "test_embedding_gather.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:export_serving",
+        "//src/tessera:fused",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/embedding",
+        "//src/tessera:unit_artifact",
+        ":serving_dispatch_support",
     ],
 )
 
@@ -10519,6 +10566,8 @@ ts_py_library(
         "//src/tessera:decode.py",
         "//src/tessera:dev_mode.py",
         "//src/tessera:diagonals.py",
+        "//src/tessera:embedding_export.py",
+        "//src/tessera:embedding_layout.py",
         "//src/tessera:encode.py",
         "//src/tessera:encoder_identity.py",
         "//src/tessera:endpoint_observer.py",
@@ -10829,6 +10878,7 @@ ts_py_library(
         "test_doc_scope_69.py",
         "test_e4m3_ladder.py",
         "test_e4m3_prefill.py",
+        "test_embedding_gather.py",
         "test_encode_host_sync_contract.py",
         "test_encoder_fit_caps.py",
         "test_encoder_identity.py",
@@ -11841,6 +11891,7 @@ ts_py_library(
         "//src/tessera:serving/dense_ownership.py",
         "//src/tessera:serving/dispatch_spec.py",
         "//src/tessera:serving/e4m3_prefill.py",
+        "//src/tessera:serving/embedding.py",
         "//src/tessera:serving/endpoint_runtime.py",
         "//src/tessera:serving/ext.py",
         "//src/tessera:serving/flags.py",
@@ -15198,6 +15249,7 @@ ts_py_library(
         "//src/tessera:serving/dense_ownership.py",
         "//src/tessera:serving/dispatch_spec.py",
         "//src/tessera:serving/e4m3_prefill.py",
+        "//src/tessera:serving/embedding.py",
         "//src/tessera:serving/endpoint_runtime.py",
         "//src/tessera:serving/ext.py",
         "//src/tessera:serving/flags.py",
@@ -24568,6 +24620,7 @@ ts_py_library(
         "//src/tessera:serving/dense_ownership.py",
         "//src/tessera:serving/dispatch_spec.py",
         "//src/tessera:serving/e4m3_prefill.py",
+        "//src/tessera:serving/embedding.py",
         "//src/tessera:serving/endpoint_runtime.py",
         "//src/tessera:serving/flags.py",
         "//src/tessera:serving/fp8_route.py",

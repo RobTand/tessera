@@ -445,12 +445,12 @@ def mtp_draft_embed_head_duplicate_bytes(vocab_tensors, tp_size: int) -> int:
 
 
 def per_rank_fit_items(*, tp_size: int, routed_bytes_by_rank, mtp_duplicate_bytes: int,
-                       mtp_layers: int) -> dict:
+                       mtp_layers: int, embedding_bytes_by_rank=()) -> dict:
     """The per-rank fit block: named line items and their sum, one row per rank.
 
     Every item is one named line whose sum is ``total_bytes``; a reader adding
     a budget adds an item rather than folding it into another.  Only the
-    native routed stacks and the MTP draft duplicate are priced here; dense
+    native routed stacks, explicit embedding gathers and the MTP draft duplicate are priced here; dense
     modules and passthrough tensors are not, and the note says so.
     """
     tp_size = int(tp_size)
@@ -458,6 +458,8 @@ def per_rank_fit_items(*, tp_size: int, routed_bytes_by_rank, mtp_duplicate_byte
     for rank, routed in enumerate(routed_bytes_by_rank):
         items = {"routed_moe_resident_mode_bytes": int(routed),
                  "mtp_draft_embed_head_duplicate_bytes": int(mtp_duplicate_bytes)}
+        if embedding_bytes_by_rank:
+            items["embedding_gather_bytes"] = embedding_bytes_by_rank[rank]
         ranks.append({"rank": rank, "items": items, "total_bytes": sum(items.values())})
     if len(ranks) != tp_size:
         raise ValueError(f"{len(ranks)} routed rank figures for tp_size {tp_size}")

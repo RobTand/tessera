@@ -84,8 +84,10 @@ from .dispatch_spec import (
     launch_pairs, moe_census_symbol_base, parse_eager_shape, qualification_launch_pairs,
     regime_of_m, route_launches, routed_class_launch_pair,
 )
+from ..structure import STRUCTURE_EMBEDDING
 
 __all__ = [
+    "STRUCTURE_EMBEDDING",
     "TESSERA_MODE_ENV",
     "MODE_RESIDENT",
     "MODE_STREAMED",
@@ -734,7 +736,8 @@ def _validate_group(group: Mapping, family: str, target: str, *, byte_field: str
             f"has no {route['short']} tile")
     rows = _as_int(group, "rows", target)
     columns = _as_int(group, "columns", target)
-    if family != TESSERA_NVFP4 and columns % route["columns_multiple"]:
+    embedding = group.get("structure") == STRUCTURE_EMBEDDING and experts is None
+    if not embedding and family != TESSERA_NVFP4 and columns % route["columns_multiple"]:
         raise ValueError(
             f"tessera target {target!r}: the {family} mainloop needs "
             f"K % {route['columns_multiple']} == 0, got {columns}")
@@ -751,7 +754,12 @@ def _validate_group(group: Mapping, family: str, target: str, *, byte_field: str
         raise ValueError(
             f"tessera target {target!r}: roles stack to {sum(r[1] for r in roles)} rows, the "
             f"scheme declares {rows}")
-    if family == TESSERA_NVFP4:
+    if embedding:
+        if len(roles) != 1 or roles[0][0] != "embed_tokens":
+            raise ValueError(f"{target}: embedding_gather requires one embed_tokens role")
+        if family == TESSERA_NVFP4 and grid != "E2M1x2":
+            raise ValueError(f"{target}: embedding_gather requires paired E2M1x2, got {grid}")
+    elif family == TESSERA_NVFP4:
         structure = STRUCTURE_ROUTED_MOE if experts is not None else STRUCTURE_DENSE
         for name, role_rows in roles:
             reason = e2m1_shape_reason(role_rows, columns, structure=structure, projection=name)
@@ -818,10 +826,10 @@ def validate_tessera_scheme(scheme: Mapping, target: str) -> dict:
     # A checkpoint written before the field existed is dense by construction:
     # every wire the plugin has ever served is one blob per vLLM Linear.
     structure = scheme.get("structure", STRUCTURE_DENSE)
-    if structure not in STRUCTURES:
+    if structure not in (*STRUCTURES, STRUCTURE_EMBEDDING):
         raise ValueError(
             f"tessera target {target!r}: structure {structure!r} is not served; this plugin "
-            f"serves {STRUCTURES} today. No method is registered for this structure.")
+            f"serves {(*STRUCTURES, STRUCTURE_EMBEDDING)} today. No method is registered for this structure.")
     if structure == STRUCTURE_ROUTED_MOE:
         return validate_tessera_moe_scheme(scheme, target)
     missing = [f for f in _REQUIRED if f not in scheme]

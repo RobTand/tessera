@@ -35,7 +35,8 @@ def export_vocab(path, monkeypatch, plan, **fields):
 
 @pytest.mark.parametrize(("grid", "q256"), [("E4M3", 960), ("BF16", 1792), ("E2M1x2", 896)])
 def test_embedding_wire_gather(tmp_path, monkeypatch, grid, q256, runtime_modules):
-    out = export_vocab(tmp_path, monkeypatch, {KEY: {"grid": grid, "q256": q256}})
+    out = export_vocab(tmp_path, monkeypatch, {KEY: {"grid": grid, "q256": q256},
+                                               "lm_head.weight": "PASSTHROUGH"})
     from tessera.serving.embedding import prepare_embedding
     payload = load_file(out / "model.safetensors")
     assert set(payload) == {TARGET + ".wire_bytes", "lm_head.weight"}

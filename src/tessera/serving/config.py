@@ -98,7 +98,7 @@ from vllm.model_executor.layers.quantization.base_config import (
 
 from .compile_identity import declare_compile_identity
 from .lane import build_tessera_method, serve_mode
-from .scheme import (STRUCTURE_DENSE, STRUCTURE_ROUTED_MOE, TESSERA_MODE_ENV, is_tessera_scheme,
+from .scheme import (STRUCTURE_DENSE, STRUCTURE_EMBEDDING, STRUCTURE_ROUTED_MOE, TESSERA_MODE_ENV, is_tessera_scheme,
                      validate_tessera_scheme)
 from .sharding import require_a_cutter, require_a_cuttable_artifact
 
@@ -534,6 +534,17 @@ class TesseraConfig(QuantizationConfig):
         install_glm53_graphs()
         lookup_prefix, target_scheme, ignored = self._module_lookup(prefix)
 
+        scheme = target_scheme.get(lookup_prefix)
+        if scheme is not None and scheme.get("structure") == STRUCTURE_EMBEDDING:
+            from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead, VocabParallelEmbedding
+            from .embedding import build_embedding_method
+
+            if not isinstance(layer, VocabParallelEmbedding) or isinstance(layer, ParallelLMHead):
+                raise ValueError(f"{prefix}: embedding_gather requires an input VocabParallelEmbedding")
+            self._require_a_cutter(prefix)
+            self._declare_once()
+            return build_embedding_method(scheme, prefix, layer, self._mode)
+
         moe_classes = _moe_layer_classes()
         if (moe_classes and isinstance(layer, moe_classes)) or \
                 type(layer).__name__ in _moe_class_names() or \
@@ -612,7 +623,7 @@ class TesseraConfig(QuantizationConfig):
                 self._require_a_cutter(prefix)
                 self._declare_once()
                 return build_tessera_head_method(scheme, prefix, self._mode, layer)
-        # Embeddings, an undeclared LM head and attention: vLLM's own methods.
+        # vLLM owns undeclared embeddings, heads and attention.
         return None
 
     def get_cache_scale(self, name: str):  # pragma: no cover - vLLM optional hook
