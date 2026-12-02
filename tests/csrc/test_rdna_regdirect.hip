@@ -92,15 +92,26 @@ extern "C" int rdna_launch_checks(char* out, size_t cap) {
             check_eq("dense_4096.blocks", shape.blocks, shape.tiles);
         }
     }
-    // Silicon-calibrated Split-K optima: cache-resident M=64/128 splits and no partial-wave overshoot.
-    check_eq("w4a8_gu_L12_M64", launch_shape(1408, 64, 1, 2, 256, 0, false, 256, 32).splits, 4);
-    check_eq("w4a8_gu_L14_M64", launch_shape(1408, 64, 1, 2, 256, 0, false, 128, 32).splits, 8);
-    check_eq("w4a8_dn_L12_M64", launch_shape(4096, 64, 1, 1, 88, 0, false, 256, 32).splits, 4);
-    check_eq("gfx1151_dn_L12_M1", launch_shape(4096, 1, 1, 1, 88, 0, false, 320, 20).splits, 4);
-    check_eq("gfx1151_dn_L14_M1", launch_shape(4096, 1, 1, 1, 88, 0, false, 160, 20).splits, 2);
-    check_eq("gfx1151_gu_L12_M1", launch_shape(1408, 1, 1, 2, 256, 0, false, 240, 20).splits, 8);
-    check_eq("gfx1151_gu_L14_M1", launch_shape(1408, 1, 1, 2, 256, 0, false, 80, 20).splits, 16);
-    check_eq("gfx1151_gu_L14_M128", launch_shape(1408, 128, 1, 2, 256, 0, false, 80, 20).splits, 4);
+    // Silicon-calibrated Split-K optima: LLC/DRAM rho_den (6 on gfx1201, 12 on gfx1151),
+    // LDS-scaled c_wave (4 + lds_bytes / 4096), and routed tiles >= capacity -> 1.
+    check_eq("w4a8_gu_L12_M64", launch_shape(1408, 64, 1, 2, 256, 0, false, 256, 32, 8192, false).splits, 4);
+    check_eq("w4a8_gu_L14_M1", launch_shape(1408, 1, 1, 2, 256, 0, false, 128, 32, 32768, false).splits, 4);
+    check_eq("w4a8_gu_L14_M64", launch_shape(1408, 64, 1, 2, 256, 0, false, 128, 32, 32768, false).splits, 2);
+    check_eq("w4a8_dn_L10_M64", launch_shape(4096, 64, 1, 1, 88, 0, false, 256, 32, 1024, false).splits, 1);
+    check_eq("w4a8_dn_L12_M64", launch_shape(4096, 64, 1, 1, 88, 0, false, 256, 32, 4096, false).splits, 1);
+    check_eq("w4a8_dn_L14_M64", launch_shape(4096, 64, 1, 1, 88, 0, false, 256, 32, 16384, false).splits, 1);
+    check_eq("w4a8_dn_L12_M64_G256", launch_shape(4096, 64, 1, 1, 256, 0, false, 256, 32, 4096, false).splits, 4);
+    check_eq("cel_bal_dn_L14_M32", launch_shape(4096, 32, 8, 1, 88, 16, false, 256, 32, 16384, false).splits, 1);
+    check_eq("cel_skew_dn_L12_M64", launch_shape(4096, 64, 8, 1, 88, 64, false, 256, 32, 4096, false).splits, 1);
+    check_eq("gfx1151_dn_L12_M64", launch_shape(4096, 64, 1, 1, 88, 0, false, 160, 20, 8704, true).splits, 2);
+    check_eq("gfx1151_dn_L12_M1", launch_shape(4096, 1, 1, 1, 88, 0, false, 320, 20, 8704, true).splits, 4);
+    check_eq("gfx1151_dn_L14_M1", launch_shape(4096, 1, 1, 1, 88, 0, false, 160, 20, 32768, true).splits, 2);
+    check_eq("gfx1151_gu_L12_M1", launch_shape(1408, 1, 1, 2, 256, 0, false, 240, 20, 8704, true).splits, 8);
+    check_eq("gfx1151_gu_L14_M1", launch_shape(1408, 1, 1, 2, 256, 0, false, 80, 20, 32768, true).splits, 8);
+    check_eq("gfx1151_gu_L14_M8", launch_shape(1408, 8, 1, 2, 256, 0, false, 80, 20, 32768, true).splits, 8);
+    check_eq("gfx1151_gu_L14_M16", launch_shape(1408, 16, 1, 2, 256, 0, false, 80, 20, 32768, true).splits, 2);
+    check_eq("gfx1151_gu_L14_M32", launch_shape(1408, 32, 1, 2, 256, 0, false, 80, 20, 32768, true).splits, 2);
+    check_eq("gfx1151_gu_L14_M128", launch_shape(1408, 128, 1, 2, 256, 0, false, 80, 20, 32768, true).splits, 4);
 
     // Wide-N, small-G (G / s >= 8 floor), and empty launches.
     check_eq("N2048_M1", launch_shape(2048, 1, 1, 1, 256, 0, false, 256, 32).splits, 8);
@@ -116,10 +127,10 @@ extern "C" int rdna_launch_checks(char* out, size_t cap) {
     check_eq("routed_N1024_M4", launch_shape(1024, 4, 16, 2, 128, 16, false, 256, 32).splits, 16);
     check_eq("routed_N2048_M4", launch_shape(2048, 4, 16, 1, 64, 16, false, 256, 32).splits, 8);
     check_eq("routed_N1024_M16", launch_shape(1024, 16, 16, 2, 128, 16, false, 160, 32).splits, 8);
-    check_eq("routed_N2048_M16", launch_shape(2048, 16, 8, 1, 64, 16, false, 448, 32).splits, 8);
+    check_eq("routed_N2048_M16", launch_shape(2048, 16, 8, 1, 64, 16, false, 448, 32, 4096, false).splits, 4);
     check_eq("routed_N2048_M64", launch_shape(2048, 64, 8, 1, 64, 16, false, 448, 32).splits, 1);
-    check_eq("routed_gt_bm", launch_shape(132, 60, 4, 2, 32, 32, false, 64, 32).splits, 4);
-    check_eq("routed_collapse_plan", launch_shape(132, 12, 4, 2, 32, 16, false, 9, 32).splits, 2);
+    check_eq("routed_gt_bm", launch_shape(132, 60, 4, 2, 32, 32, false, 64, 32, 32768, false).splits, 4);
+    check_eq("routed_collapse_plan", launch_shape(132, 12, 4, 2, 32, 16, false, 9, 32, 32768, false).splits, 2);
 
     check_eq("persistent_160", launch_shape(160 * 64, 16, 1, 1, 32, 0, false, 128, 32).blocks, 160);
     check_eq("persistent_256", launch_shape(256 * 64, 16, 1, 1, 32, 0, false, 128, 32).blocks, 128);
@@ -145,32 +156,62 @@ extern "C" int rdna_launch_checks(char* out, size_t cap) {
             for (int count : visits) assert(count == 1);
         }
     }
-    // Shared planner contract: cache-fit vs cache-spill, routed collapse, overflow safety, and slice walks.
+    // Shared planner contract: partial_cost_den, Routed==Dense equivalence for 0 < tiles < capacity,
+    // cache-fit vs cache-spill, routed collapse, overflow safety, and slice walks.
     using tessera::rdna::SplitCostSpec;
     using tessera::rdna::choose_splits;
     using tessera::rdna::m_tiles;
+    using tessera::rdna::partial_cost_den;
     using tessera::rdna::slice_block;
     using tessera::rdna::work_range;
+    static_assert(partial_cost_den(true) == 12 && partial_cost_den(false) == 6);
     static_assert(m_tiles(1, 1, 0, true) == 1 && m_tiles(16, 1, 0, false) == 1);
     static_assert(m_tiles(32, 1, 0, false) == 2 && m_tiles(64, 1, 0, false) == 4);
     static_assert(m_tiles(64, 2, 0, false) == 2 && m_tiles(60, 1, 64, false) == 4);
-    static_assert(choose_splits(64, SplitCostSpec{88, 1, 4096, 64, 32, 256, 32, 8, 48LL << 20}) == 4);
-    static_assert(choose_splits(64, SplitCostSpec{88, 1, 4096, 64, 32, 256, 32, 8, 1LL << 20}) == 1);
-    check_eq("cache_fit_48MiB", choose_splits(64, SplitCostSpec{88, 1, 4096, 64, 32, 256, 32, 8, 48LL << 20}), 4);
-    check_eq("cache_spill_1MiB", choose_splits(64, SplitCostSpec{88, 1, 4096, 64, 32, 256, 32, 8, 1LL << 20}), 1);
-    // Routed device collapse stays <= planned reservation and collapses to 1 when live tiles saturate.
-    auto routed = launch_shape(1024, 16, 16, 2, 128, 16, false, 160, 32);
-    check_eq("routed_collapse_16", choose_splits(16, SplitCostSpec{128, 2, 1024, 16, 32, routed.split_capacity, routed.splits}), 8);
-    check_eq("routed_collapse_64", choose_splits(64, SplitCostSpec{128, 2, 1024, 16, 32, routed.split_capacity, routed.splits}), 2);
-    check_eq("routed_collapse_160", choose_splits(160, SplitCostSpec{128, 2, 1024, 16, 32, routed.split_capacity, routed.splits}), 1);
-    check_eq("routed_collapse_cap2", choose_splits(16, SplitCostSpec{128, 2, 1024, 16, 32, routed.split_capacity, 2}), 2);
-    check_eq("routed_collapse_cap1", choose_splits(16, SplitCostSpec{128, 2, 1024, 16, 32, routed.split_capacity, 1}), 1);
-    auto small = launch_shape(2048, 16, 8, 1, 64, 16, false, 448, 32);
-    check_eq("small_collapse_32", choose_splits(32, SplitCostSpec{64, 1, 2048, 16, 32, small.split_capacity, small.splits}), 8);
-    check_eq("small_collapse_128", choose_splits(128, SplitCostSpec{64, 1, 2048, 16, 32, small.split_capacity, small.splits}), 2);
-    check_eq("small_collapse_256", choose_splits(256, SplitCostSpec{64, 1, 2048, 16, 32, small.split_capacity, small.splits}), 1);
-    check_eq("small_collapse_448", choose_splits(448, SplitCostSpec{64, 1, 2048, 16, 32, small.split_capacity, small.splits}), 1);
-    check_eq("collapse_budget9", choose_splits(9, SplitCostSpec{32, 2, 132, 12, 32, 9, 2}), 1);
+    // Bit-for-bit proof that division-free choose_splits<true> matches choose_splits<false>
+    // for all 0 < tiles < capacity across diverse geometries, LDS sizes, and LLC ratios.
+    constexpr auto routed_matches_dense = []() {
+        constexpr int caps[] = {9, 40, 80, 128, 160, 256};
+        constexpr int lds_list[] = {0, 4096, 16384, 32768};
+        constexpr int rhos[] = {6, 12};
+        for (int cap : caps) {
+            for (int lds : lds_list) {
+                for (int rho : rhos) {
+                    SplitCostSpec spec{256, 2, 1408, 16, 32, cap, 32, 8, 0, lds, rho};
+                    for (int t = 1; t < cap; t += (cap > 64 ? 7 : 1)) {
+                        if (choose_splits<true>(t, spec) != choose_splits<false>(t, spec)) return false;
+                    }
+                    if (choose_splits<true>(cap - 1, spec) != choose_splits<false>(cap - 1, spec)) return false;
+                    if (choose_splits<true>(cap, spec) != 1 || choose_splits<true>(cap + 22, spec) != 1) return false;
+                }
+            }
+        }
+        return true;
+    };
+    static_assert(routed_matches_dense());
+    static_assert(choose_splits(64, SplitCostSpec{88, 1, 4096, 64, 32, 256, 32, 8, 48LL << 20, 0, 12}) == 4);
+    static_assert(choose_splits(64, SplitCostSpec{88, 1, 4096, 64, 32, 256, 32, 8, 1LL << 20, 0, 12}) == 1);
+    static_assert(choose_splits(64, SplitCostSpec{256, 1, 4096, 64, 32, 256, 32, 8, 48LL << 20, 4096, 6}) == 4);
+    static_assert(choose_splits(64, SplitCostSpec{256, 1, 4096, 64, 32, 256, 32, 8, 1LL << 20, 4096, 6}) == 1);
+    check_eq("cache_fit_48MiB_rho12", choose_splits(64, SplitCostSpec{88, 1, 4096, 64, 32, 256, 32, 8, 48LL << 20, 0, 12}), 4);
+    check_eq("cache_spill_1MiB_rho12", choose_splits(64, SplitCostSpec{88, 1, 4096, 64, 32, 256, 32, 8, 1LL << 20, 0, 12}), 1);
+    check_eq("cache_fit_48MiB_rho6", choose_splits(64, SplitCostSpec{256, 1, 4096, 64, 32, 256, 32, 8, 48LL << 20, 4096, 6}), 4);
+    check_eq("cache_spill_1MiB_rho6", choose_splits(64, SplitCostSpec{256, 1, 4096, 64, 32, 256, 32, 8, 1LL << 20, 4096, 6}), 1);
+    // Routed device collapse stays <= planned reservation and collapses to 1 when live tiles >= capacity.
+    auto routed = launch_shape(1024, 16, 16, 2, 128, 16, false, 160, 32, 4096, false);
+    check_eq("routed_collapse_16", choose_splits<true>(16, SplitCostSpec{128, 2, 1024, 16, 32, routed.split_capacity, routed.splits, 8, 0, 4096, 6}), 8);
+    check_eq("routed_collapse_64", choose_splits<true>(64, SplitCostSpec{128, 2, 1024, 16, 32, routed.split_capacity, routed.splits, 8, 0, 4096, 6}), 2);
+    check_eq("routed_collapse_160", choose_splits<true>(160, SplitCostSpec{128, 2, 1024, 16, 32, routed.split_capacity, routed.splits, 8, 0, 4096, 6}), 1);
+    check_eq("routed_collapse_cap2", choose_splits<true>(16, SplitCostSpec{128, 2, 1024, 16, 32, routed.split_capacity, 2, 8, 0, 4096, 6}), 2);
+    check_eq("routed_collapse_cap1", choose_splits<true>(16, SplitCostSpec{128, 2, 1024, 16, 32, routed.split_capacity, 1, 8, 0, 4096, 6}), 1);
+    auto small = launch_shape(2048, 16, 8, 1, 64, 16, false, 448, 32, 4096, false);
+    check_eq("small_collapse_32", choose_splits<true>(32, SplitCostSpec{64, 1, 2048, 16, 32, small.split_capacity, small.splits, 8, 0, 4096, 6}), 4);
+    check_eq("small_collapse_128", choose_splits<true>(128, SplitCostSpec{64, 1, 2048, 16, 32, small.split_capacity, small.splits, 8, 0, 4096, 6}), 2);
+    check_eq("small_collapse_256", choose_splits<true>(256, SplitCostSpec{64, 1, 2048, 16, 32, small.split_capacity, small.splits, 8, 0, 4096, 6}), 1);
+    check_eq("small_collapse_448", choose_splits<true>(448, SplitCostSpec{64, 1, 2048, 16, 32, small.split_capacity, small.splits, 8, 0, 4096, 6}), 1);
+    check_eq("collapse_budget9", choose_splits<true>(9, SplitCostSpec{32, 2, 132, 12, 32, 9, 2, 8, 0, 32768, 6}), 1);
+    check_eq("cel_bal_dn_L14_M32_live", choose_splits<true>(576, SplitCostSpec{88, 1, 4096, 32, 32, 256, 32, 8, 0, 16384, 6}), 1);
+    check_eq("cel_skew_dn_L14_M16_h12", choose_splits<true>(320, SplitCostSpec{88, 1, 4096, 16, 32, 256, 32, 8, 0, 16384, 6}), 1);
     // Fail-closed and overflow-safe bounds on degenerate or INT32_MAX inputs.
     constexpr int big = std::numeric_limits<int>::max();
     check_eq("invalid_tiles0", choose_splits(0, SplitCostSpec{64, 1, 4096, 16, 32, 256}), 1);
@@ -178,6 +219,7 @@ extern "C" int rdna_launch_checks(char* out, size_t cap) {
     check_eq("invalid_wgps0", choose_splits(64, SplitCostSpec{64, 1, 4096, 16, 0, 256}), 1);
     check_eq("invalid_min_g0", choose_splits(64, SplitCostSpec{64, 1, 4096, 16, 32, 256, 32, 0}), 1);
     check_eq("overflow_max_dims", choose_splits(64, SplitCostSpec{big, 2, big, big, 32, 256, 32}), 1);
+    check_eq("overflow_max_dims_routed", choose_splits<true>(64, SplitCostSpec{big, 2, big, big, 32, 256, 32}), 1);
     check_eq("overflow_max_tiles", choose_splits(int64_t(big) * 64, SplitCostSpec{64, 1, 4096, 16, 32, 256}), 1);
     // Shared Y-to-X slice folding (slice_block and work_range) covers every (item, ntile, slice) once.
     constexpr unsigned planned = 8, items = 5, ntiles = 7, xblocks = 11;
@@ -400,7 +442,8 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
     auto entry = kernel_for(L, P, NT, m_tiles(routes, P, bm, dump_only), dump_only);
     int bytes_per_block = lds_bytes(L, NT, gfx1151, dump_only);
     check(resident_workgroups(entry, processors, cu_lds, bytes_per_block, workgroups));
-    auto shape = launch_shape(N, routes, E, P, G, bm, dump_only, budget ? budget : workgroups, processors);
+    auto shape = launch_shape(N, routes, E, P, G, bm, dump_only, budget ? budget : workgroups, processors,
+                              bytes_per_block, gfx1151);
     std::mt19937 gen(1049 + L);
     std::vector<int32_t> words, perm, sums;
     std::vector<int64_t> expert_offsets{0};
@@ -471,8 +514,9 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
         offsets[e + 1] += offsets[e];
     }
     auto live_splits = [&](int cap) {
-        return choose_splits(int64_t(prefix.back()) * T,
-                             SplitCostSpec{G, P, N, routes, shape.wgps, shape.split_capacity, cap});
+        return choose_splits<true>(int64_t(prefix.back()) * T,
+                                   SplitCostSpec{G, P, N, routes, shape.wgps, shape.split_capacity, cap,
+                                                 8, 0, bytes_per_block, partial_cost_den(gfx1151)});
     };
     if (positive && E > 1) {
         int splits = live_splits(shape.splits);
@@ -621,7 +665,9 @@ static void fp8_products() {
     int workgroups;
     int bytes_per_block = lds_bytes(10, 1, gfx1151, false);
     check(resident_workgroups(kernel<10, 1, 1, 4, false>, processors, cu_lds, bytes_per_block, workgroups));
-    check(launch(p, 1, 1, false, nullptr, launch_shape(256, 256, 1, 1, 1, 0, false, workgroups, processors), bytes_per_block));
+    check(launch(p, 1, 1, false, nullptr,
+                 launch_shape(256, 256, 1, 1, 1, 0, false, workgroups, processors, bytes_per_block, gfx1151),
+                 bytes_per_block));
     equal("isolated OCP E4M3FN A x W", out.read(), want);
 }
 

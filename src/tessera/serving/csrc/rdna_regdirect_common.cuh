@@ -12,6 +12,14 @@ TESSERA_RDNA_HD constexpr int blocks_per_wgp(int alu_blocks, int lds_per_cu, int
     return alu_blocks < lds_blocks ? alu_blocks : lds_blocks;
 }
 
+// Measured LLC/DRAM partial-traffic denominator relative to rate-4 weights at four blocks/WGP:
+// 512 B partial write+read / 2560 B weight+seed reads = 1/5 at matched bandwidth, scaled by
+// measured LLC/DRAM bandwidth ratio (gfx1151 MALL/DRAM 589.6/226.1 = 2.61x -> 12;
+// gfx1201 Infinity Cache/GDDR6 827.3/610.9 = 1.35x -> 6).
+TESSERA_RDNA_HD constexpr int partial_cost_den(bool gfx11) {
+    return gfx11 ? 12 : 6;
+}
+
 struct TileRange { unsigned item, first, stride; };
 
 TESSERA_RDNA_HD constexpr TileRange tile_range(unsigned block, unsigned blocks, unsigned items) {
@@ -51,6 +59,8 @@ struct SplitCostSpec {
     int max_splits = 32;
     int min_groups_per_slice = 8;
     int64_t cache_bytes = 0;
+    int lds_bytes = 0;
+    int rho_den = 12;
 };
 
 namespace detail {
@@ -71,76 +81,135 @@ TESSERA_RDNA_HD constexpr uint64_t sat_add_u64(uint64_t a, uint64_t b) {
 //   J(s) = G * ceil(T * s / C) / s + c_wave * ceil(T * s / C)
 //          + [s > 1] * (c_launch / P + mult(s) / rho_den * (ntiles * routes * s) / W)
 //
-// At nominal rate 4, each 64-col tile reads 640 B/group/proj (512 B words + 128 B seeds).
-// Four blocks/WGP (four Wave32/SIMD) move 2560 B/WGP/group/proj while write+read FP32 partials
-// move 512 B/tile/proj (ratio 1/5 at matched bandwidth). Cache-resident partials
-// (4 * s * P * routes * rows <= cache_bytes; default 1.5 MiB/WGP) run ~2.4x faster than DRAM
-// weight streaming -> rho = 1/12; overflowing cache prices partials at 4x (1/3).
-// c_launch = 4 / P models the reducer launch/sync floor (~2.8 us at ~0.7 us/group/proj) and
-// c_wave = 4 models per-wave LUT copy, barrier, and epilogue overhead.
+// Per-wave LUT copy + barrier + epilogue cost scales with dynamic LDS:
+//   c_wave = 4 + lds_bytes / 4096.
+// Cache-resident partials (4 * s * P * routes * rows <= cache_bytes; default 1.5 MiB/WGP) use
+// rho = 1 / rho_den (partial_cost_den(gfx11): 12 on gfx1151, 6 on gfx1201); overflowing cache
+// prices partials at 4x (DRAM spill). c_launch = 4 / P models the reducer launch/sync floor.
+// Routed launches (Routed=true) return 1 when tiles >= capacity because heterogeneous experts
+// already fill every WGP, and evaluate ceil(T * s / C) via an exact division-free doubling
+// recurrence with 32x32->64 scalar arithmetic so device code emits zero divisions and minimal ISA.
+template <bool Routed = false>
 TESSERA_RDNA_HD constexpr int choose_splits(int64_t tiles, const SplitCostSpec& spec) {
-    constexpr int c_wave = 4;
     constexpr int c_launch = 4;
-    constexpr int rho_den = 12;
     constexpr int dram_mult = 4;
     if (tiles <= 0 || spec.groups <= 0 || spec.projections <= 0 || spec.rows <= 0 ||
         spec.routes <= 0 || spec.wgps <= 0 || spec.capacity <= 0 ||
         spec.max_splits <= 1 || spec.min_groups_per_slice <= 0)
         return 1;
-    int limit = spec.groups / spec.min_groups_per_slice;
+    if constexpr (Routed) {
+        if (tiles >= spec.capacity) return 1;
+    }
+    const int c_wave = 4 + (spec.lds_bytes > 0 ? spec.lds_bytes >> 12 : 0);
+    const int rho_den = spec.rho_den > 0 ? spec.rho_den : 12;
+    int limit = spec.min_groups_per_slice == 8
+        ? (spec.groups >> 3)
+        : (spec.groups / spec.min_groups_per_slice);
     if (limit > spec.max_splits) limit = spec.max_splits;
     if (limit < 2) return 1;
-    // Exact bound from the objective: for any s >= 2, w(s) - w(1) >= floor(T / C) while the
-    // wave-quantized K-loop saving G * (w(1) - w(s)/s) is strictly below G.
-    if (tiles / spec.capacity >= (int64_t(spec.groups) + c_wave - 1) / c_wave) return 1;
-    int s_max = 1;
-    while (s_max <= limit / 2) s_max *= 2;
-    const uint64_t u_tiles = uint64_t(tiles);
-    const uint64_t u_cap = uint64_t(spec.capacity);
-    const uint64_t u_groups = uint64_t(spec.groups);
-    const uint64_t u_proj = uint64_t(spec.projections);
-    const uint64_t u_wgps = uint64_t(spec.wgps);
-    const uint64_t u_routes = uint64_t(spec.routes);
-    const uint64_t u_rows = uint64_t(spec.rows);
-    const uint64_t u_ntiles = (u_rows - 1) / 64 + 1;
-    const uint64_t u_smax = uint64_t(s_max);
-    const uint64_t cache_bytes = spec.cache_bytes > 0
-        ? uint64_t(spec.cache_bytes)
-        : detail::sat_mul_u64(u_wgps, uint64_t(3) << 19);
-    const uint64_t prod_scale = detail::sat_mul_u64(
-        uint64_t(rho_den), detail::sat_mul_u64(u_proj, u_wgps));
-    const uint64_t launch_cost = detail::sat_mul_u64(
-        uint64_t(rho_den * c_launch), detail::sat_mul_u64(u_wgps, u_smax));
-    const uint64_t partial_unit = detail::sat_mul_u64(
-        detail::sat_mul_u64(u_proj, u_ntiles), detail::sat_mul_u64(u_routes, u_smax));
-    const uint64_t partial_bytes_unit = detail::sat_mul_u64(
-        uint64_t(4), detail::sat_mul_u64(u_proj, detail::sat_mul_u64(u_routes, u_rows)));
+    const int s_max = 1 << (31 - __builtin_clz(unsigned(limit)));
 
-    int best_s = 1;
-    uint64_t best_cost = ~uint64_t(0);
-    uint64_t q = u_smax;
-    for (int s = 1; ; s *= 2, q >>= 1) {
-        const uint64_t u_s = uint64_t(s);
-        const uint64_t work = detail::sat_mul_u64(u_tiles, u_s);
-        const uint64_t waves = work == ~uint64_t(0) ? ~uint64_t(0) : (work - 1) / u_cap + 1;
-        const uint64_t k_part = detail::sat_mul_u64(detail::sat_mul_u64(u_groups, waves), q);
-        const uint64_t w_part = detail::sat_mul_u64(
-            detail::sat_mul_u64(uint64_t(c_wave), waves), u_smax);
-        uint64_t cost = detail::sat_mul_u64(prod_scale, detail::sat_add_u64(k_part, w_part));
-        if (s > 1) {
-            const uint64_t p_bytes = detail::sat_mul_u64(partial_bytes_unit, u_s);
-            const uint64_t mult = p_bytes <= cache_bytes ? 1 : uint64_t(dram_mult);
-            const uint64_t p_cost = detail::sat_mul_u64(
-                detail::sat_mul_u64(mult, partial_unit), u_s);
-            cost = detail::sat_add_u64(cost, detail::sat_add_u64(launch_cost, p_cost));
+    if constexpr (Routed) {
+        // Guaranteed overflow-free 32x32->64 exact path (all intermediates < 2^54 << 2^64).
+        if ((unsigned(spec.groups) | unsigned(spec.rows) | unsigned(spec.routes) |
+             unsigned(spec.lds_bytes > 0 ? spec.lds_bytes : 0)) >= (1u << 20) ||
+            unsigned(spec.wgps) >= (1u << 12) || unsigned(spec.projections) > 4u ||
+            unsigned(rho_den) > 64u || s_max > 64)
+            return 1;
+        const uint32_t u_smax = uint32_t(s_max);
+        const uint32_t u_ntiles = ((uint32_t(spec.rows) - 1u) >> 6) + 1u;
+        const uint32_t prod_scale = uint32_t(rho_den) * uint32_t(spec.projections) * uint32_t(spec.wgps);
+        const uint32_t w_unit = uint32_t(c_wave) * u_smax;
+        const uint64_t launch_cost = uint64_t(uint32_t(rho_den * c_launch) * uint32_t(spec.wgps) * u_smax);
+        const uint64_t cache_bytes = spec.cache_bytes > 0
+            ? uint64_t(spec.cache_bytes)
+            : (uint64_t(uint32_t(spec.wgps) * 3u) << 19);
+        uint64_t p_cost_1 = uint64_t(uint32_t(spec.projections) * u_ntiles * u_smax) * uint64_t(uint32_t(spec.routes));
+        uint64_t p_bytes = uint64_t(4u * uint32_t(spec.projections) * uint32_t(spec.rows)) * uint64_t(uint32_t(spec.routes));
+        uint32_t gq = uint32_t(spec.groups) * u_smax;
+        uint32_t q_ex = 0;
+        uint32_t rem = uint32_t(tiles);
+        const uint32_t cap32 = uint32_t(spec.capacity);
+
+        int best_s = 1;
+        uint64_t best_cost = ~uint64_t(0);
+        for (int s = 1; ; s <<= 1) {
+            const uint32_t waves = q_ex + (rem != 0u ? 1u : 0u);
+            uint64_t cost = uint64_t(prod_scale * waves) * uint64_t(gq + w_unit);
+            if (s > 1) {
+                const uint64_t p_cost = p_bytes <= cache_bytes ? p_cost_1 : (p_cost_1 << 2);
+                cost += launch_cost + p_cost;
+            }
+            if (s == 1 || cost < best_cost) {
+                best_cost = cost;
+                best_s = s;
+            }
+            if (s == s_max) break;
+            gq >>= 1;
+            p_cost_1 <<= 1;
+            p_bytes <<= 1;
+            q_ex <<= 1;
+            rem <<= 1;
+            if (rem >= cap32) {
+                rem -= cap32;
+                ++q_ex;
+            }
         }
-        if (s == 1 || cost < best_cost) {
-            best_cost = cost;
-            best_s = s;
+        return best_s;
+    } else {
+        const uint64_t u_tiles = uint64_t(tiles);
+        const uint64_t u_cap = uint64_t(spec.capacity);
+        const uint64_t u_groups = uint64_t(spec.groups);
+        // Exact division-free objective bound: for T >= C, w(s) - w(1) >= floor(T/C) > (T - C)/C,
+        // while K-loop saving G * (w(1) - w(s)/s) < G. Thus (T - C) * c_wave >= C * G forces s = 1.
+        if (u_tiles >= u_cap &&
+            detail::sat_mul_u64(u_tiles - u_cap, uint64_t(c_wave)) >=
+                detail::sat_mul_u64(u_cap, u_groups))
+            return 1;
+        const uint64_t u_proj = uint64_t(spec.projections);
+        const uint64_t u_wgps = uint64_t(spec.wgps);
+        const uint64_t u_routes = uint64_t(spec.routes);
+        const uint64_t u_rows = uint64_t(spec.rows);
+        const uint64_t u_ntiles = (u_rows - 1) / 64 + 1;
+        const uint64_t u_smax = uint64_t(s_max);
+        const uint64_t u_rho = uint64_t(rho_den);
+        const uint64_t u_cwave = uint64_t(c_wave);
+        const uint64_t cache_bytes = spec.cache_bytes > 0
+            ? uint64_t(spec.cache_bytes)
+            : detail::sat_mul_u64(u_wgps, uint64_t(3) << 19);
+        const uint64_t prod_scale = detail::sat_mul_u64(u_rho, u_proj * u_wgps);
+        const uint64_t launch_cost = detail::sat_mul_u64(
+            u_rho * uint64_t(c_launch), u_wgps * u_smax);
+        const uint64_t partial_unit = detail::sat_mul_u64(
+            u_proj * u_smax, u_ntiles * u_routes);
+        const uint64_t partial_bytes_unit = detail::sat_mul_u64(
+            uint64_t(4) * u_proj, u_routes * u_rows);
+
+        int best_s = 1;
+        uint64_t best_cost = ~uint64_t(0);
+        uint64_t q = u_smax;
+        for (int s = 1; ; s *= 2, q >>= 1) {
+            const uint64_t u_s = uint64_t(s);
+            const uint64_t work = detail::sat_mul_u64(u_tiles, u_s);
+            const uint64_t waves = work == ~uint64_t(0) ? ~uint64_t(0) : (work - 1) / u_cap + 1;
+            const uint64_t k_part = detail::sat_mul_u64(detail::sat_mul_u64(u_groups, waves), q);
+            const uint64_t w_part = detail::sat_mul_u64(
+                detail::sat_mul_u64(u_cwave, waves), u_smax);
+            uint64_t cost = detail::sat_mul_u64(prod_scale, detail::sat_add_u64(k_part, w_part));
+            if (s > 1) {
+                const uint64_t p_bytes = detail::sat_mul_u64(partial_bytes_unit, u_s);
+                const uint64_t mult = p_bytes <= cache_bytes ? 1 : uint64_t(dram_mult);
+                const uint64_t p_cost = detail::sat_mul_u64(partial_unit, mult * u_s);
+                cost = detail::sat_add_u64(cost, detail::sat_add_u64(launch_cost, p_cost));
+            }
+            if (s == 1 || cost < best_cost) {
+                best_cost = cost;
+                best_s = s;
+            }
+            if (s == s_max) break;
         }
-        if (s == s_max) break;
+        return best_s;
     }
-    return best_s;
 }
 
 }  // namespace tessera::rdna

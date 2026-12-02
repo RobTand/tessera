@@ -19,7 +19,7 @@ struct Params {
     uint16_t* out;
     int experts, table_experts, rows, groups, window, routes, top_k, a_row_mode;
     float limit;
-    int split_capacity, wgps;
+    int split_capacity, wgps, lds_bytes;
     float* partials;
 };
 
@@ -209,9 +209,17 @@ __global__ __launch_bounds__(128) void kernel(Params p, unsigned items) {
     int splits = gridDim.y;
     if constexpr (!Dump) if (p.prefix) {
         items = p.prefix[p.experts];
-        SplitCostSpec spec{p.groups, P, p.rows, p.routes, p.wgps, p.split_capacity, splits};
-        splits = choose_splits(int64_t(items) * tiles, spec);
-        if (blockIdx.y >= splits) return;
+        if (splits > 1) {
+#if defined(TESSERA_RDNA_GFX11)
+            constexpr bool kGfx11 = true;
+#else
+            constexpr bool kGfx11 = false;
+#endif
+            SplitCostSpec spec{p.groups, P, p.rows, p.routes, p.wgps, p.split_capacity,
+                               splits, 8, 0, p.lds_bytes, partial_cost_den(kGfx11)};
+            splits = choose_splits<true>(int64_t(items) * tiles, spec);
+            if (blockIdx.y >= splits) return;
+        }
     }
     if (!items) return;
     // Give each live M tile an adjacent range of blocks. Each block keeps its expert's LUT.
@@ -376,10 +384,16 @@ __global__ __launch_bounds__(128) void kernel(Params p, unsigned items) {
 template<int P, int V>
 __global__ void reduce_splits(Params p, int splits, unsigned chunks) {
 #if defined(TESSERA_RDNA_GFX11) || defined(TESSERA_RDNA_GFX12)
-    if (p.prefix) {
+    if (p.prefix && splits > 1) {
         int tiles = (p.rows - 1) / 64 + 1;
-        SplitCostSpec spec{p.groups, P, p.rows, p.routes, p.wgps, p.split_capacity, splits};
-        splits = choose_splits(int64_t(p.prefix[p.experts]) * tiles, spec);
+#if defined(TESSERA_RDNA_GFX11)
+        constexpr bool kGfx11 = true;
+#else
+        constexpr bool kGfx11 = false;
+#endif
+        SplitCostSpec spec{p.groups, P, p.rows, p.routes, p.wgps, p.split_capacity,
+                           splits, 8, 0, p.lds_bytes, partial_cost_den(kGfx11)};
+        splits = choose_splits<true>(int64_t(p.prefix[p.experts]) * tiles, spec);
         if (splits == 1) return;
     }
     int64_t count = int64_t(p.routes) * p.rows;
@@ -463,6 +477,7 @@ inline hipError_t launch(Params p, int projections, int tables, bool dump, hipSt
     if (!shape.tiles) return hipSuccess;
     p.split_capacity = shape.split_capacity;
     p.wgps = shape.wgps;
+    p.lds_bytes = bytes;
     auto entry = kernel_for(p.window, projections, tables, shape.mt, dump);
     if (!entry) return hipErrorInvalidValue;
     void* args[] = {&p, &shape.items};
@@ -599,7 +614,8 @@ void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at:
     auto& workgroups = limits.cache[{reinterpret_cast<uintptr_t>(entry), bytes}];
     if (!workgroups)
         C10_HIP_CHECK(resident_workgroups(entry, limits.processors, limits.cu_lds, bytes, workgroups));
-    auto shape = launch_shape(rows, p.routes, e, proj, groups, bm, dump, workgroups, limits.processors);
+    auto shape = launch_shape(rows, p.routes, e, proj, groups, bm, dump, workgroups, limits.processors,
+                              bytes, limits.gfx11);
     if (shape.splits > 1) {
         partials = at::empty({shape.splits, proj, p.routes, rows}, out.options().dtype(at::kFloat));
         p.partials = partials.mutable_data_ptr<float>();
