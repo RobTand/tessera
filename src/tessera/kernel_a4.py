@@ -307,14 +307,15 @@ class A4Unit:
                 f"a span-2 tile holds whole pairs of codes; {rows} rows at arity "
                 f"{arity} is not a multiple of {2 * arity}")
         lut_bytes = torch.as_tensor(prepared["lut_bytes"])
-        require_physical(lut_bytes=lut_bytes)
+        label_lut = torch.as_tensor(prepared["label_lut"])
+        require_physical(lut_bytes=lut_bytes, label_lut=label_lut)
         return cls(
             select=_unit_dtype(prepared["select"], "select plane"),
             label=_unit_dtype(prepared["label"], "label plane"),
             point=_unit_dtype(prepared["point"], "point plane"),
             nibbles=_unit_dtype(prepared["nibbles"], "LUT scale nibbles"),
             lut_bytes=lut_bytes.view(torch.float8_e4m3fn).contiguous(),
-            label_lut=torch.as_tensor(prepared["label_lut"]).to(torch.int32).contiguous(),
+            label_lut=label_lut.to(torch.int32).contiguous(),
             subset_nibbles=_unit_dtype(prepared["subset_nibbles"], "subset nibbles"),
             code_nibbles=build_code_nibbles(prepared["subset_nibbles"], 1 << (rate - 1), arity),
             rows=rows,
@@ -351,9 +352,9 @@ class A4Unit:
 
     def to(self, device) -> "A4Unit":
         """The bundle on ``device`` (every plane and table moves with it)."""
-        fields = ("select", "label", "point", "nibbles", "lut_bytes", "label_lut",
-                  "subset_nibbles", "code_nibbles")
-        return A4Unit(**{name: getattr(self, name).to(device) for name in fields},
+        fields = dict(self.named_tensors())
+        require_physical(**fields)
+        return A4Unit(**{name: tensor.to(device) for name, tensor in fields.items()},
                       rows=self.rows, cols=self.cols, rate=self.rate, arity=self.arity,
                       memory=self.memory, half=self.half, global_scale=self.global_scale)
 
