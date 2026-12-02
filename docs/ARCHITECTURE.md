@@ -53,6 +53,8 @@ On `sm_89+` (including GB10 `sm_121a`), `FP8_AS_F16=False` keeps the native `tl.
 `uses_fp16_e4m3_operands` reads `tessera.serving.backend.E4M3_MMA_MIN_CAPABILITY` and does not query `get_device_capability` on HIP or non-CUDA devices.
 The dense and grouped Triton kernels use 64-bit row, expert and packed-word offsets.
 A caller-supplied output must occupy a separate byte range from each input and prepared tensor.
+Grouped SoA preparation checks the dtype, device and contiguous storage of each plane.
+Word counts must fit each expert's slice. Run offsets must partition the flat table or match the expert stride in a rectangular table.
 `PreparedWindowGemm` and `PreparedGroupedWindowGemm` keep the same dataclass tensor fields on every platform.
 `prepare_window_gemm` and `PreparedGroupedWindowGemm` validate `(block_m, block_n, block_k)` through `tessera.window_geometry.require_block_sizes` ([issue 1826](https://github.com/RobTand/tessera/issues/1826)).
 
