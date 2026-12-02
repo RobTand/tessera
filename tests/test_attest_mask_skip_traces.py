@@ -409,15 +409,18 @@ def test_source_pin_requires_each_stock_branch(attest, line, replacement):
         _assert_emitter_roles(attest, source.replace(line, replacement))
 
 
-@pytest.mark.parametrize("emission", [
-    'self._emit(q, "stock", refusal)',
-    'self._emit(q,"stock","stock resolver selected another numerical route")',
-])
-def test_source_pin_requires_stock_delegation(attest, emission):
+@pytest.mark.parametrize("branch", [0, 1], ids=["refusal", "resolver"])
+def test_source_pin_requires_stock_delegation(attest, branch):
     source = EMITTER.read_text()
     _assert_emitter_roles(attest, source)
-    delegation = "return super()._run_mqa_kernel(q, kv_cache, topk_indices_physical)"
-    call = f"{emission}\n            {delegation}"
-    assert source.count(call) == 1
+    tree = ast.parse(source)
+    delegates = sorted(
+        (node for node in ast.walk(tree) if isinstance(node, ast.Return)
+         and isinstance(node.value, ast.Call)
+         and ast.unparse(node.value) == "super()._run_mqa_kernel(q, kv_cache, topk_indices_physical)"),
+        key=lambda node: node.lineno,
+    )
+    assert len(delegates) == 2
+    delegates[branch].value = ast.Name(id="output", ctx=ast.Load())
     with pytest.raises(AssertionError):
-        _assert_emitter_roles(attest, source.replace(call, f"{emission}\n            return output"))
+        _assert_emitter_roles(attest, ast.unparse(tree))
