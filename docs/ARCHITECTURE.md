@@ -527,15 +527,17 @@ Held, failed, unsupported and pending results keep their refusal status and carr
 ## Experimental multi-term NVFP4 projection
 
 `tessera.multi_term_nvfp4` packs one to four activation terms into a Blackwell 16-row MMA tile.
-The fused quantizer reads a BF16 row once. Each term encodes the FP32 residual with E2M1 nibbles and one UE4M3 scale per 16 values.
+The fused quantizer reads each active BF16 row once. Each term encodes the FP32 residual with E2M1 nibbles and one UE4M3 scale per 16 values.
 Each term and row has its own FP32 quantization multiplier.
 The activation storage per row is `T * (K/2 + K/16 + 4)` bytes.
-At K = 1024 and 4096, eight lanes share each group of 16 register-resident residuals. Other widths use a shared FP32 residual row.
+At K = 1024, 1792, 2048 and 4096, eight lanes share each group of 16 register-resident residuals. Other widths use a shared FP32 residual row.
 
 Two terms fit eight routes per expert. Three and four terms fit four routes.
-Larger buckets use term zero. The kernel accepts dense weights and equal-sized expert buckets with row-major scale bytes.
+Larger static buckets in `nvfp4_multi_term_gemm` use term zero. The kernel accepts dense weights and equal-sized expert buckets with row-major scale bytes.
+`nvfp4_multi_term_routed_moe` adds a zero-sync, CUDA-graph-capturable GPU-routed MoE path (`build_expert_worklist`, fused `routed_w13_swiglu`, batched intermediate quantization, `routed_w2`, and deterministic FP32 slot-order `reduce_topk`) that chunks per-expert routes at `capacity(T)` so every active route executes all `T` terms across any batch size `M`, with a direct `M=1` specialization that skips the worklist launch.
+An optional `[M]` CUDA `is_padding` mask keeps active (`False`) rows fail-closed on nonfinite inputs while skipping and zeroing padded (`True`) capture/replay rows (addressing the uninitialized `causal_conv1d_fn` `NULL_BLOCK_ID=0` capture buffer in [issue 1950](https://github.com/RobTand/tessera/issues/1950)).
 The MMA accumulates each term in FP32. The epilogue applies the global scales and sums the terms in FP64 before rounding to BF16.
-The caller applies the activation function and its model-specific clipping limit.
+`nvfp4_multi_term_gemm` leaves activation and clipping to the caller; `nvfp4_multi_term_routed_moe` supports `"silu"` and refuses unsupported activations by name.
 The JIT targets sm_120a or sm_121a according to the input device.
 
 The reference rounds FP64 directly to BF16.
