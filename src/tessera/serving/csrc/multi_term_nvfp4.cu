@@ -216,27 +216,26 @@ __global__ void projection(const uint8_t *q, const uint8_t *sf, const float *a,
             : "r"(av[0]), "r"(av[1]), "r"(av[2]), "r"(av[3]), "r"(bv[0]), "r"(bv[1]),
               "r"(sa), "h"(zero), "h"(zero), "r"(sb), "h"(zero), "h"(zero));
     }
+    double inverse[2] = {};
+    #pragma unroll
+    for (int h = 0; h < 2; ++h)
+        if (act[h] >= 0) inverse[h] = 1.0 / double(a[act[h]]);
     #pragma unroll
     for (int j = 0; j < 2; ++j) {
         const int c = col + 2*sub + j;
         float w = c < n ? wg[e*expert_stride + c*row_stride] : 0.f;
-        float v[2] = {};
+        double v[2] = {};
         #pragma unroll
         for (int h = 0; h < 2; ++h) {
-            if (act[h] >= 0) {
-                const float global = a[act[h]], factor = w/global;
-                // Round the product once if the quotient loses its FP32 exponent.
-                const bool normal = fabsf(factor) >= FLT_MIN && fabsf(factor) <= FLT_MAX;
-                v[h] = normal ? d[2*h+j] * factor : float(double(d[2*h+j])*w/global);
-            }
+            if (act[h] >= 0) v[h] = double(d[2*h+j])*w*inverse[h];
             if (T == 1 && act[h] >= 0 && c < n)
-                out[act[h]*n+c] = __float2bfloat16(v[h]);
+                out[act[h]*n+c] = __double2bfloat16(v[h]);
         }
         if (T > 1) {
-            float sum = v[0] + v[1];
+            double sum = v[0] + v[1];
             if (T >= 3) sum += __shfl_down_sync(FULL, sum, 16);
             if (g < routes && g < m && c < n)
-                out[(int64_t(e)*m+g)*n+c] = __float2bfloat16(sum);
+                out[(int64_t(e)*m+g)*n+c] = __double2bfloat16(sum);
         }
     }
 }
