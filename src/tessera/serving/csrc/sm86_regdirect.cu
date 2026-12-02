@@ -32,8 +32,8 @@ DEVICE uint32_t pair16(uint8_t lo, uint8_t hi) {
 #ifndef __CUDACC__
 extern "C" uint32_t sm86_widen_pair(uint8_t lo, uint8_t hi) { return pair16(lo, hi); }
 #else
-// External linkage so extern "C" sm86_launch(const Params*, ...) keeps global
-// symbol visibility under GCC 13+/NVCC 13 (-Wsubobject-linkage / internal linkage).
+// External linkage: in an anonymous namespace, Params gave sm86_launch local
+// linkage (nm: t) in the NVCC 13 GB10 build.
 struct Params {
     const uint32_t* wire;
     const int64_t* word0;
