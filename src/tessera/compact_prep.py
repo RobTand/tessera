@@ -174,12 +174,14 @@ def _plane_u8(data: bytes, device, scratch: "dict | None" = None,
     are consumed by the parser before the next call reuses it.  The committed
     measurement is ``docs/measurements/tessera-a4-loader-staging-20260916.md``.
     """
+    buf = scratch.get(key) if scratch is not None else None
+    if buf is not None:
+        require_physical(**{key: buf})
     if not data:
         return torch.zeros(1, dtype=torch.uint8, device=device)
     src = torch.frombuffer(bytearray(data), dtype=torch.uint8)
     if scratch is None:
         return src.to(device)
-    buf = scratch.get(key)
     if buf is None or buf.numel() < src.numel():
         buf = torch.empty(src.numel(), dtype=torch.uint8, device=device)
         scratch[key] = buf
