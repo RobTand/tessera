@@ -31,13 +31,13 @@ def main():
             name = re.search(r"(?m)^    \.name:\s+(\S+)", record)
             if name:
                 registers[name[1]] = tuple(int(re.search(rf"(?m)^    \.{field}:\s+(\d+)", record)[1])
-                                           for field in ("vgpr_count", "sgpr_spill_count", "vgpr_spill_count", "wavefront_size"))
+                                           for field in ("vgpr_count", "sgpr_spill_count", "vgpr_spill_count", "wavefront_size", "sgpr_count"))
         failures = []
         reducers = set()
         for name, metadata in re.findall(r"\.amdhsa_kernel (\w+)\n(.*?)\.end_amdhsa_kernel", text, re.S):
             private = int(re.search(r"\.amdhsa_private_segment_fixed_size (\d+)", metadata)[1])
             lds = int(re.search(r"\.amdhsa_group_segment_fixed_size (\d+)", metadata)[1])
-            regs, sgprs, vgprs, wave = registers[name]
+            regs, sgprs, vgprs, wave, scalar_regs = registers[name]
             if wave != 32:
                 failures.append(f"{name}: wavefront_size={wave}, expected 32")
             if private or sgprs or vgprs or lds:
@@ -46,18 +46,18 @@ def main():
             if reducer:
                 p, width = map(int, reducer.groups())
                 reducers.add((p, width))
-                print(f"reducer {args.target} P={p} V={width} VGPRs={regs} LDS={lds} private={private} "
+                print(f"reducer {args.target} P={p} V={width} VGPRs={regs} SGPRs={scalar_regs} LDS={lds} private={private} "
                       f"SGPR_spills={sgprs} VGPR_spills={vgprs}", flush=True)
         if reducers != {(p, width) for p in (1, 2) for width in (1, 4)}:
             failures.append(f"unexpected reducers {reducers}")
         variants = set()
-        print("arch,L,projections,tables,M_tiles,dump,static_LDS_bytes,VGPRs_used,next_free_VGPR,private_bytes,SGPR_spills,VGPR_spills", flush=True)
+        print("arch,L,projections,tables,M_tiles,dump,static_LDS_bytes,VGPRs_used,next_free_VGPR,private_bytes,SGPR_spills,VGPR_spills,SGPRs_used", flush=True)
         for match in re.finditer(r"\.amdhsa_kernel (\w*2a46kernelILi(\d+)ELi(\d+)ELi(\d+)ELi(\d+)ELb([01])\w*)\n"
                                  r"(.*?)\.end_amdhsa_kernel", text, re.S):
             name, window, projections, tables, mt, dump, metadata = match.groups()
             lds, next_free, private = [int(re.search(rf"\.amdhsa_{field} (\d+)", metadata)[1])
                                    for field in ("group_segment_fixed_size", "next_free_vgpr", "private_segment_fixed_size")]
-            vgprs, sgpr_spills, vgpr_spills, _ = registers[name]
+            vgprs, sgpr_spills, vgpr_spills, _, sgprs = registers[name]
             body = text[text.rindex(name + ":", 0, match.start()):match.start()]
             reads_lds = re.search(r"\bds_(?:read|load)\w*\b", body)
             if lds or not reads_lds or (dump == "0" and opcode not in body):
@@ -68,7 +68,7 @@ def main():
             if bool(nt) != stream or len(nt) > int(projections) or set(nt) - {"b128", "dwordx4"}:
                 failures.append(f"{variant}: unexpected non-temporal loads {nt}")
             variants.add(variant)
-            print(args.target, *variant, lds, vgprs, next_free, private, sgpr_spills, vgpr_spills, sep=",", flush=True)
+            print(args.target, *variant, lds, vgprs, next_free, private, sgpr_spills, vgpr_spills, sgprs, sep=",", flush=True)
         expected = {(l, p, nt, mt, d) for l in range(10, 15) for p in (1, 2)
                     for nt in range(1, p + 1) for d in (0, 1)
                     for mt in ((1,) if d else (1, 2, 4) if p == 1 else (1, 2))}

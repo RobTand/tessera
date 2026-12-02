@@ -202,7 +202,10 @@ def test_gfx1201_gfx1151_entry_points(rd):
     gu = rd.repack_a4_stack([(pairs[0][0], pairs[1][0])]).to("cuda")
     assert torch.equal(rd.dense(down, ac, sc, input_global=2.).cpu(), projections[0].bfloat16())
     acts = [activate(*projections[i:i+2]) for i in (0, 2)]
-    assert torch.equal(rd.dense_gate_up(gu, ac, sc, input_global=2., limit=1.75).cpu(), acts[0])
+    # At 33 rows the last BM=32 item has one live row and a whole padded M tile.
+    for rows in (16, 33, m):
+        actual = rd.dense_gate_up(gu, ac[:rows], sc[:rows], input_global=2., limit=1.75)
+        assert torch.equal(actual.cpu(), acts[0][:rows])
     gu = rd.repack_a4_stack([(pairs[i][0], pairs[i+1][0]) for i in (0, 2)]).to("cuda")
     down = rd.repack_a4_stack([(pairs[i][0],) for i in (0, 2)]).to("cuda")
     expected = torch.stack([acts[ids.flatten()[f]][f // top] for f in order])

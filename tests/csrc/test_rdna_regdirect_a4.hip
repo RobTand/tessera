@@ -77,11 +77,18 @@ int main() {
             assert(routed.mt * 16 == bm && routed.splits == 1);
         }
     }
-    for (int alu : {4, 8, 14, 16}) for (int window : {10, 11, 12, 13, 14}) for (int nt : {1, 2}) {
-        unsigned bytes = table_bytes(window, nt);
-        unsigned resident = 131072 / bytes;
-        assert(blocks_per_wgp(alu, 65536, bytes) == int(resident < unsigned(alu) ? resident : alu));
-        assert(fits_scale_table(alu, 65536, bytes) == (131072 / (bytes + 512) >= unsigned(alu)));
+    for (int window : {10, 11, 12, 13, 14}) for (int nt : {1, 2}) {
+        unsigned codes = nt * (1u << window);
+        bool stage = nt == 1 || window <= 12;
+        assert(has_scale_table(window, nt, false) == stage);
+        assert(!has_scale_table(window, nt, true));
+        assert(dynamic_lds_bytes(window, nt, true) == codes);
+        unsigned bytes = dynamic_lds_bytes(window, nt, false);
+        assert(bytes == codes + (stage ? 512 : 0));
+        for (int alu : {4, 8, 14, 16}) {
+            int resident = 131072 / bytes;
+            assert(blocks_per_wgp(alu, 65536, bytes) == (resident < alu ? resident : alu));
+        }
     }
 }
 #else
@@ -432,7 +439,7 @@ int main() {
     for (int L : {10, 12, 14}) for (int M : {64, 128}) {
         LaunchShape s;
         check(device_shape(0, L, 1, 4096, M, 1, 1, 256, 0, false, s));
-        std::printf("dense N=K=4096 L=%d M=%d BM=%d SK=%d blocks=%u scale_table=%d\n", L, M, 16*s.mt, s.splits, s.blocks, int(s.scale_table));
+        std::printf("dense N=K=4096 L=%d M=%d BM=%d SK=%d blocks=%u scale_table=%d\n", L, M, 16*s.mt, s.splits, s.blocks, int(has_scale_table(L, 1, false)));
     }
     for (int L : {10, 11, 12, 13, 14}) for (int P : {1, 2})
         for (int tables = 1; tables <= P; ++tables) exercise(L, 4, P, tables, 0, 0, true);

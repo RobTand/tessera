@@ -607,12 +607,15 @@ Each block copies its physical tables to dynamic LDS in aligned 16-byte units.
 The weight scale LUT stays in wave registers. The K loop selects the word stride
 and history conditions once per rate run. Gate/up issues the word, history and
 scale-index loads for both projections in the same K step. It unpacks the
-activation once and updates each projection's own FP32 accumulator.
+activation once and updates each projection's own FP32 accumulator. Gate/up
+reuses the last live input row for padding and writes only live rows. Down
+skips a whole 16-row tile when it contains no live rows.
 Only the current word load in single-M-tile compute kernels on `gfx1201` uses
-the non-temporal hint. Both devices cache history loads. On `gfx1151`, each lane
-unpacks all 16 activation nibbles in K order from its eight input bytes.
+the non-temporal hint. Both devices cache history loads. Each lane unpacks eight
+activation nibbles. On `gfx1151`, the two half-waves exchange their FP16 quarters to
+assemble all 16 values in K order.
 The ISA audit checks Wave32, zero static LDS, zero private bytes and zero
-register spills. It reports VGPR use for each compiled kernel and reducer.
+register spills. It reports SGPR and VGPR use for each compiled kernel and reducer.
 
 Dense and routed down use 16, 32 or 64 activation rows per tile. Gate/up uses
 16 or 32. Eager routing adds width `bm` when `peak > bm // 2`. The largest
@@ -626,9 +629,12 @@ synchronization, and the process may need to restart before further GPU work.
 
 The block capacity is the WGP count times the smaller of two limits. HIP reports
 the kernel's register and wave limit with zero dynamic LDS. The LDS limit is
-`floor(2 * CU_LDS / (Pt * 2**L))` blocks per WGP. For every supported window, a compute
-block stages the 512-byte FP16 activation-scale table when the extra LDS
-preserves the block count. A dump allocates only its code tables.
+`floor(2 * CU_LDS / dynamic_LDS_bytes)` blocks per WGP. Each compute kernel
+stages the 512-byte FP16 activation-scale table when it has one code table or
+its code tables total at most 8 KiB. At L=14, one table uses 16,896 bytes with
+scales. Two tables use 32,768 bytes and convert scales in registers. These
+sizes leave room in 128 KiB of WGP LDS for seven and four blocks respectively.
+A dump allocates only its code tables.
 
 The planner prices split traffic per output column and projection. At nominal
 rate four, each of the G groups reads four bytes of words, half a byte of

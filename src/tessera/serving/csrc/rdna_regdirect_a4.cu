@@ -20,7 +20,6 @@ struct Params {
     uint8_t* dump;
     uint16_t* out;
     int experts, table_experts, rows, groups, window, routes, top_k, a_row_mode, capacity;
-    bool scale_table;
     float limit, input_global;
     float* partials;
 };
@@ -136,32 +135,18 @@ __device__ __forceinline__ uint32_t pack_quartet(uint32_t pairs, int shift) {
     return (pairs | (pairs >> 8)) & 0xffff;
 }
 
-template<int N, class Bits>
-__device__ __forceinline__ Vec<_Float16, 2*N> unpack_scaled(Bits codes, uint16_t scale_bits) {
+__device__ __forceinline__ Fp16Fragment operand(uint32_t codes, uint16_t scale_bits, int lane) {
     // Each E2M1 magnitude maps to a half with a zero low byte. V_PERM
     // puts two high bytes in their FP16 positions with one table lookup.
-    Vec<uint32_t, N> pairs;
+    Quad pairs;
     #pragma unroll
-    for (int j = 0; j < N; ++j) {
+    for (int j = 0; j < 4; ++j) {
         unsigned n = codes >> (8*j);
         unsigned digits = ((n & 15) << 8) | ((n & 0xf0) << 20);
         pairs[j] = __builtin_amdgcn_perm(0x46444240, 0x3e3c3800, digits & 0x07000700)
                    | ((digits & 0x08000800) << 4);
     }
-    return __builtin_bit_cast(Vec<_Float16, 2*N>, pairs) * __builtin_bit_cast(_Float16, scale_bits);
-}
-
-__device__ __forceinline__ Fp16Fragment activation_operand(uint64_t bytes, uint16_t scale_bits, int lane) {
-#if defined(TESSERA_RDNA_GFX11)
-    return unpack_scaled<8>(bytes, scale_bits);
-#else
-    bytes >>= 16 * (lane >> 4);
-    return unpack_scaled<4>(uint32_t((bytes & 0xffff) | ((bytes >> 16) & 0xffff0000u)), scale_bits);
-#endif
-}
-
-__device__ __forceinline__ Fp16Fragment operand(uint32_t codes, uint16_t scale_bits, int lane) {
-    auto local = unpack_scaled<4>(codes, scale_bits);
+    auto local = __builtin_bit_cast(Vec<_Float16, 8>, pairs) * __builtin_bit_cast(_Float16, scale_bits);
 #if defined(TESSERA_RDNA_GFX12)
     return local;
 #else
@@ -178,6 +163,11 @@ __device__ __forceinline__ Fp16Fragment operand(uint32_t codes, uint16_t scale_b
     }
     return __builtin_bit_cast(Fp16Fragment, all);
 #endif
+}
+
+__device__ __forceinline__ Fp16Fragment activation_operand(uint64_t bytes, uint16_t scale_bits, int lane) {
+    bytes >>= 16 * (lane >> 4);
+    return operand(uint32_t((bytes & 0xffff) | ((bytes >> 16) & 0xffff0000u)), scale_bits, lane);
 }
 
 // Sorted rates make equality with R over a prefix monotonic.
@@ -211,7 +201,8 @@ __global__ __launch_bounds__(128) void kernel(Params launch, unsigned items) {
     const int first_group = (uint64_t(launch.groups) * slice) >> shift;
     const int last_group = (uint64_t(launch.groups) * (slice + 1)) >> shift;
     auto* scale_table = reinterpret_cast<uint16_t*>(table + NT * size);
-    if constexpr (!Dump) if (launch.scale_table) {
+    constexpr bool use_scale_table = has_scale_table(L, NT, Dump);
+    if constexpr (use_scale_table) {
         scale_table[tid] = e4m3fn_to_fp16_bits(tid);
         scale_table[tid + 128] = e4m3fn_to_fp16_bits(tid + 128);
     }
@@ -244,7 +235,7 @@ __global__ __launch_bounds__(128) void kernel(Params launch, unsigned items) {
                 lut[proj] = e4m3fn_to_fp16_bits(setup.scale_lut[(int64_t(e) * P + proj) * 16 + (lane & 15)]);
             #pragma unroll
             for (int m = 0; m < MT; ++m) {
-                if (m && 16 * m >= available) continue;
+                if (P == 1 && m && 16 * m >= available) continue;
                 // WMMA rows are independent. Padded input rows can reuse the last live row.
                 int pos = begin + min(16 * m + (lane & 15), available - 1);
                 a_rows[m] = arow(setup, pos, setup.sorted ? setup.sorted[pos] : pos);
@@ -261,34 +252,28 @@ __global__ __launch_bounds__(128) void kernel(Params launch, unsigned items) {
             const int pair = wave * 8 + ((lane & 15) >> 1);
             const int parity = lane & 1, quartet = 2 * parity + (lane >> 4);
             F32Fragment acc[P][MT] = {};
-            // Load the gate/up operand arguments separately from tile geometry.
-            // Both pointers address the same constant kernel arguments.
-            const auto& operands = P == 2 && !Dump ? *phase_args() : weights;
             int s = first_group, last = last_group;
             while (s < last) {
                 int r = prefix[s + 1] - prefix[s], stop = run_end(prefix, s, last, r);
                 const uint32_t* first = plane + int64_t(prefix[s]) * 16;
                 ReadPosition pos = run_position<L>(r, pair, quartet);
                 for (int step = s; step < stop; ++step, first += 16 * r) {
-                    // Keep one uniform K index for gate and up. This avoids separate
-                    // 64-bit lane address increments for each projection and plane.
-                    int group = step;
-                    if constexpr (P == 2 && !Dump) asm("" : "+s"(group));
+                    int original = weights.kperm[int64_t(e) * weights.groups + step];
                     Quad words[P], before[P]{};
                     uint8_t scale_index[P];
                     #pragma unroll
                     for (int proj = 0; proj < P; ++proj) {
                         const uint32_t* src = first + proj * stride + pos.word;
-                        int64_t slot = tile_group + int64_t(proj) * operands.groups + group;
+                        int64_t slot = tile_group + int64_t(proj) * weights.groups + step;
                         words[proj] = load_words<MT == 1 && !Dump>(src);
-                        if constexpr (!Dump) scale_index[proj] = operands.scale_plane[slot * 32 + pair];
+                        if constexpr (!Dump) scale_index[proj] = weights.scale_plane[slot * 32 + pair];
                     }
                     if (pos.use_seed) {
                         #pragma unroll
                         for (int proj = 0; proj < P; ++proj) {
-                            int64_t slot = tile_group + int64_t(proj) * operands.groups + group;
+                            int64_t slot = tile_group + int64_t(proj) * weights.groups + step;
                             Vec<uint16_t, 4> incoming;
-                            __builtin_memcpy(&incoming, operands.seeds + slot * 16 + 4 * quartet, sizeof(incoming));
+                            __builtin_memcpy(&incoming, weights.seeds + slot * 16 + 4 * quartet, sizeof(incoming));
                             before[proj] = __builtin_convertvector(incoming, Quad);
                         }
                     } else if (pos.need_before) {
@@ -296,28 +281,26 @@ __global__ __launch_bounds__(128) void kernel(Params launch, unsigned items) {
                         for (int proj = 0; proj < P; ++proj)
                             before[proj] = load_words<false>(first + proj * stride + pos.word - 4);
                     }
-                    int original = operands.kperm[int64_t(e) * operands.groups + group];
                     auto activation = [&](int m) {
-                        int64_t index = int64_t(a_rows[m]) * operands.groups + original;
+                        int64_t index = int64_t(a_rows[m]) * weights.groups + original;
                         uint64_t bytes;
-                        __builtin_memcpy(&bytes, __builtin_assume_aligned(operands.x + 8 * index, 8), 8);
-                        uint8_t sb = operands.a_scale[index];
-                        uint16_t scale = operands.scale_table ? scale_table[sb] : e4m3fn_to_fp16_bits(sb);
+                        __builtin_memcpy(&bytes, __builtin_assume_aligned(weights.x + 8 * index, 8), 8);
+                        uint8_t sb = weights.a_scale[index];
+                        uint16_t scale = use_scale_table ? scale_table[sb] : e4m3fn_to_fp16_bits(sb);
                         return activation_operand(bytes, scale, lane);
                     };
                     Fp16Fragment acts[MT];
                     if constexpr (!Dump && P == 2) {
                         #pragma unroll
-                        for (int m = 0; m < MT; ++m)
-                            if (!m || 16 * m < available) acts[m] = activation(m);
+                        for (int m = 0; m < MT; ++m) acts[m] = activation(m);
                     }
                     #pragma unroll
                     for (int proj = 0; proj < P; ++proj) {
                         uint32_t mine = lookup<L>(words[proj], before[proj], pos.shift, table + (NT == 1 ? 0 : proj * size));
                         if constexpr (Dump) {
-                            const int64_t k = int64_t(operands.groups) * 16;
-                            if (n < operands.rows) {
-                                auto* out = operands.dump + ((int64_t(e) * P + proj) * operands.rows + (n & ~1)) * k
+                            const int64_t k = int64_t(weights.groups) * 16;
+                            if (n < weights.rows) {
+                                auto* out = weights.dump + ((int64_t(e) * P + proj) * weights.rows + (n & ~1)) * k
                                             + int64_t(original) * 16 + quartet * 4;
                                 uint32_t hi = (mine >> 4) & 0x0f0f0f0f, lo = mine & 0x0f0f0f0f;
                                 __builtin_memcpy(out, &hi, 4);
@@ -333,7 +316,7 @@ __global__ __launch_bounds__(128) void kernel(Params launch, unsigned items) {
                             auto b = operand(low | (high << 16), sb, lane);
                             #pragma unroll
                             for (int m = 0; m < MT; ++m) {
-                                if (m && 16 * m >= available) continue;
+                                if (P == 1 && m && 16 * m >= available) continue;
                                 auto a = P == 2 ? acts[m] : activation(m);
                                 acc[proj][m] = wmma_f32_fp16(a, b, acc[proj][m]);
                             }
@@ -448,7 +431,7 @@ inline hipError_t device_shape(int device, int window, int nt, int rows, int rou
         status = hipDeviceGetAttribute(&info.wgps, hipDeviceAttributeMultiprocessorCount, device);
         if (status != hipSuccess) return status;
     }
-    const unsigned bytes = table_bytes(window, nt);
+    const unsigned bytes = dynamic_lds_bytes(window, nt, dump);
     auto occupancy = [&](int mt) {
         const void* fn = selected_kernel(window, p, nt, mt, dump);
         int& alu = info.alu[fn];
@@ -461,10 +444,6 @@ inline hipError_t device_shape(int device, int window, int nt, int rows, int rou
         return blocks;
     };
     shape = launch_shape(rows, routes, experts, p, groups, bm, dump, info.wgps, occupancy);
-    if (!dump && status == hipSuccess) {
-        const void* fn = selected_kernel(window, p, nt, shape.mt, false);
-        shape.scale_table = fits_scale_table(info.alu.at(fn), info.lds_per_cu, bytes);
-    }
     return status;
 }
 
@@ -474,8 +453,7 @@ inline hipError_t launch(Params p, int projections, int tables, bool dump, hipSt
     const void* fn = selected_kernel(p.window, projections, tables, shape.mt, dump);
     unsigned items = shape.tiles / ((p.rows - 1) / 64 + 1);
     p.capacity = shape.capacity;
-    p.scale_table = shape.scale_table;
-    unsigned bytes = table_bytes(p.window, tables) + (p.scale_table ? scale_table_bytes : 0);
+    unsigned bytes = dynamic_lds_bytes(p.window, tables, dump);
     void* args[] = {&p, &items};
     auto status = hipLaunchKernel(fn, dim3(shape.blocks, shape.splits), dim3(128), args, bytes, stream);
     if (status != hipSuccess || shape.splits == 1) return status;

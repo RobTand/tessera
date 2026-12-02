@@ -8,10 +8,15 @@ struct LaunchShape {
     int mt, splits, capacity;
     int64_t tiles;
     unsigned blocks;
-    bool scale_table = false;
 };
 
-constexpr unsigned table_bytes(int window, int table_count) {
+#ifdef __HIPCC__
+#define A4_HD __attribute__((host)) __attribute__((device))
+#else
+#define A4_HD
+#endif
+
+A4_HD constexpr unsigned table_bytes(int window, int table_count) {
     return unsigned(table_count) << window;
 }
 
@@ -22,15 +27,13 @@ constexpr int blocks_per_wgp(int alu_blocks, int lds_per_cu, unsigned bytes) {
 
 constexpr unsigned scale_table_bytes = 256 * sizeof(uint16_t);
 
-constexpr bool fits_scale_table(int alu, int cu_lds, unsigned bytes) {
-    return blocks_per_wgp(alu, cu_lds, bytes + scale_table_bytes) == blocks_per_wgp(alu, cu_lds, bytes);
+A4_HD constexpr bool has_scale_table(int window, int table_count, bool dump) {
+    return !dump && (table_bytes(window, table_count) <= 8192 || table_count == 1);
 }
 
-#ifdef __HIPCC__
-#define A4_HD __attribute__((host)) __attribute__((device))
-#else
-#define A4_HD
-#endif
+constexpr unsigned dynamic_lds_bytes(int window, int table_count, bool dump) {
+    return table_bytes(window, table_count) + (has_scale_table(window, table_count, dump) ? scale_table_bytes : 0);
+}
 
 A4_HD constexpr int slice_count(int64_t tiles, int capacity, int limit) {
     int splits = 1;
