@@ -11072,6 +11072,7 @@ ts_py_library(
         "//src/tessera:fused",
         "//src/tessera:trellis",
         ":box_artifacts",
+        ":child_env",
     ],
 )
 
