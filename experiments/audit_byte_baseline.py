@@ -803,6 +803,8 @@ def fragment_hashes() -> dict:
             expected_words = steps * (history_lanes(rate) + 2 * 8 * 32) * rate
             if fragment.words.numel() != expected_words:
                 raise AssertionError("fragment footprint differs from data plus compact history")
+            boundaries = torch.cat((fragment.history_offsets, fragment.unit_offsets[0, 0, :1]))
+            result[label + "/history_strides"] = boundaries.diff().tolist()
             payloads = {"body": body * count, "restored_body": restored_body,
                         "decode": decoded.numpy().tobytes(), "reference": expected.numpy().tobytes(),
                         "fragment_words": fragment.words.numpy().tobytes(),

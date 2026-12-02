@@ -93,6 +93,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--routed", action="store_true", help="measure top-8 routing over 32 experts")
+    parser.add_argument("--rates", type=int, choices=rd.SM86_RATES, nargs=2, default=(3, 4))
     args = parser.parse_args()
     device = torch.device("cuda:0")
     prop = torch.cuda.get_device_properties(device)
@@ -111,10 +112,10 @@ def main():
                 cuda=torch.version.cuda, copy_buffer_bytes=nbytes, copy_gbs=copy_gbs,
                 copy_us=times, results=[])
     experts, top_k = (32, 8) if args.routed else (1, 1)
-    data.update(experts=experts, top_k=top_k)
+    data.update(experts=experts, top_k=top_k, rates=args.rates)
     weights = {}
     for mode, rows, ks in [(0, 1024, 128), (2, 4096, 16)]:
-        weights[mode] = rd.prepare(**make_stack(mode, experts, rows, ks, [(3, 4, ks // 2)] * experts, 3080 + mode, device))
+        weights[mode] = rd.prepare(**make_stack(mode, experts, rows, ks, [(*args.rates, ks // 2)] * experts, 3080 + mode, device))
     if not args.routed:
         data["bf16_input_relative_rmse"] = residual_error(weights, device)
     sizes = (1, 4, 8, 16, 64) if args.routed else (1, 4, 16, 64, 256)

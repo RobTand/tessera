@@ -7,7 +7,7 @@ import subprocess
 import pytest
 
 torch = pytest.importorskip("torch")
-from tessera.regdirect_routed import fragment_stack
+from tessera.regdirect_routed import SUPPORTED_RATES, fragment_stack, history_lanes
 
 
 def planes(mode=2, rates=(4, 3, 4, 3), rows=129):
@@ -38,19 +38,21 @@ def test_all_widening_bits(tmp_path):
 
 
 @pytest.mark.parametrize("mode", [0, 2])
-def test_resident_bytes(mode):
+@pytest.mark.parametrize("rates", [(a, b) * 2 for a in SUPPORTED_RATES for b in SUPPORTED_RATES if a <= b])
+def test_resident_bytes(mode, rates):
     from tessera import sm86_regdirect as rd
-    source = planes(mode)
+    source = planes(mode, rates)
     weight = rd.prepare(**source)
     e, p, n = source["wscale"].shape
     tiles = (n + 127) // 128
     groups = source["kperm"].shape[1]
-    rate_sum = sum((4, 3, 4, 3)) // (1 if mode == 0 else 2)
-    expected = 4 * (256 * tiles + 8) * rate_sum + 20 * e + 2 * e * groups + 16384 * e * p + 4 * e * p * n
+    slots = sorted(rates)[::rd.GROUPS[mode]]
+    words = sum(r * (256 * tiles + history_lanes(r)) for r in slots)
+    expected = 4 * words + 20 * e + 2 * e * groups + 16384 * e * p + 4 * e * p * n
     assert rd.resident_bytes(weight) == expected
 
 
-@pytest.mark.parametrize("a,b,ksa", [(0, 4, 1), (2, 4, 1), (3, 5, 1), (9, 3, 1),
+@pytest.mark.parametrize("a,b,ksa", [(0, 4, 1), (1, 4, 1), (3, 6, 1), (9, 3, 1),
                                      (3, 4, -1), (3, 4, 3)])
 def test_packed_rate_requires_two_supported_rates_and_a_valid_boundary(a, b, ksa):
     from tessera import sm86_regdirect as rd
