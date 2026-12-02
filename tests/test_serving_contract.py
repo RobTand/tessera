@@ -1571,6 +1571,13 @@ def test_a_serve_needs_one_route_trace_per_rank(contract):
         validate_serving_contract(bad)
 
 
+def test_a_serve_with_no_route_traces_is_refused(contract):
+    bad = _mutated(contract, lambda c: c["tensor_parallel"]["world_size_receipts"][0]
+                   ["serves"][1]["route_traces"].clear())
+    with pytest.raises(ValueError, match="one route trace per rank"):
+        validate_serving_contract(bad)
+
+
 def test_a_typed_excess_that_the_arms_do_not_derive_is_refused(contract):
     bad = _mutated(contract, lambda c: c["tensor_parallel"]["world_size_receipts"][0]
                    ["single_rank_kl"]["excess_over_control"].__setitem__("abs_dlogprob_p50", 1.0))
@@ -1636,6 +1643,17 @@ def test_executed_units_are_what_every_rank_of_every_serve_traced(contract):
         # Old TCQ bytes remain in the historical receipt, not current T4 qualification.
         assert raised <= on_every_rank
         assert on_every_rank - raised <= {"TESSERA_E2M1_K2", "TESSERA_BF16_K1"}
+
+
+def test_world_size_receipt_shared_trace_between_serves(contract):
+    shared = copy.deepcopy(contract)
+    serves = shared["tensor_parallel"]["world_size_receipts"][0]["serves"]
+    serves[1]["route_traces"][0] = serves[0]["route_traces"][0]
+    try:
+        validate_serving_contract(shared)
+    except ValueError as error:
+        raise AssertionError("Two serves can share a route trace.") from error
+    test_executed_units_are_what_every_rank_of_every_serve_traced(shared)
 
 
 def test_the_single_rank_kl_block_is_the_committed_table(contract):
