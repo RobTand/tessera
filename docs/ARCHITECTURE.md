@@ -11454,10 +11454,16 @@ For a plan with experts, also supply `--cached-expert-units`. The exporter
 checks that both bundles cover their planned units and verifies each
 original wire before packing it. The CPU phase runs encoder identity fixtures
 on CPU and adopts the checkpoint wires without encoding checkpoint weights.
-Both phases check that the source file identities stay stable from planning
-through their last source read. Whole cached export also checks copied
-auxiliary file digests before it publishes the serving config. If packing
-fails, use the same handoff with another fresh output directory.
+Both phases compare the planned tensor-to-shard map and config with the
+sealed source. The exporter stages each shard it reads in a private file.
+It checks the digest of the bytes it copies and compares the staged shapes
+with the shapes it planned. Expert intake and the pack loop read the same
+staged shard. The exporter releases each staged shard after use, so scratch
+space must cover the shards in use and those read ahead by expert intake.
+Whole cached export checks copied auxiliary file digests before it publishes
+the serving config. Each cached run claims its fresh output directory before
+it writes. If packing fails, use the same handoff with another fresh output
+directory.
 
 The GLM CPU campaign launcher (`tools/run_glm_cached_cpu_export.py`) is a
 reuse-only wrapper around this same exporter. It requires digest-bound actual

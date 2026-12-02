@@ -140,6 +140,7 @@ method per module.
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 import copy
 import hashlib
 import json
@@ -1179,7 +1180,7 @@ def _glm_head_shape(src, shards, config):
     return shape
 
 
-def quantizable(src: Path, *, selected=(), config=None, snapshot=None):
+def quantizable(src: Path, *, selected=(), config=None, snapshot=None, inspected_shapes=None):
     """Project the decoder body and explicitly selected GLM head or vision weights.
 
     Returns ``(shards, shapes, expert_shapes, routed_shapes)``:
@@ -1223,6 +1224,9 @@ def quantizable(src: Path, *, selected=(), config=None, snapshot=None):
             config = json.loads((src / "config.json").read_text())
         shapes[GLM_HEAD] = _glm_head_shape(src, shards, config)
     for shard, names in shards.items():
+        observed = inspected_shapes.setdefault(shard, {}) if inspected_shapes is not None else None
+        if observed is not None and GLM_HEAD in shapes and GLM_HEAD in names:
+            observed[GLM_HEAD] = shapes[GLM_HEAD]
         with safe_open(str(src / shard), framework="pt") as handle:
             for name in names:
                 if not BODY_LAYER.match(name) and not (name in selected and VISION_LINEAR.match(name)):
@@ -1245,6 +1249,8 @@ def quantizable(src: Path, *, selected=(), config=None, snapshot=None):
                 if not name.endswith(".weight") and not bare_packed:
                     continue
                 shape = tuple(handle.get_slice(name).get_shape())
+                if observed is not None:
+                    observed[name] = shape
                 if bare_packed:
                     # RANK IS STILL ASKED, and a bare name that fails it is
                     # REFUSED rather than filed.  "Nothing else in a decoder
@@ -2211,7 +2217,7 @@ class CachedExpertIntake:
     closed once the caller has taken the shard's last unit.
     """
 
-    def __init__(self, src: Path, tasks: list, work, *, threads: int,
+    def __init__(self, open_shard, tasks: list, work, *, threads: int,
                  window_units: int, window_bytes: int, estimate):
         import collections
         import threading
@@ -2219,7 +2225,7 @@ class CachedExpertIntake:
 
         if threads < 1 or window_units < 1 or window_bytes < 1:
             raise SystemExit("cached intake needs at least one thread, one unit and one byte of window")
-        self.src = src
+        self.open_shard = open_shard
         self.tasks = tasks
         self.work = work
         self.estimate = estimate
@@ -2241,7 +2247,7 @@ class CachedExpertIntake:
         with self._handle_lock:
             handle = self._handles.get(shard)
             if handle is None:
-                handle = self._handles[shard] = safe_open(str(self.src / shard), framework="pt")
+                handle = self._handles[shard] = self.open_shard(shard)
             return handle
 
     def prime(self):
@@ -2256,8 +2262,9 @@ class CachedExpertIntake:
             from concurrent.futures import Future
             shard, name, unit = self.tasks[0]
             future = Future()
+            handle = self.handle(shard)
             try:
-                future.set_result(self.work(self.handle(shard), shard, name, unit))
+                future.set_result(self.work(handle, shard, name, unit))
             except BaseException as error:
                 future.set_exception(error)
             size = self.estimate(unit)
@@ -2380,7 +2387,48 @@ def sync_directory(path):
         os.close(fd)
 
 
-def write_dense_cache(args, shards, roles_by_tensor, plan, source, snapshot, identity_for, activation):
+def claim_cached_output(output):
+    try:
+        output.mkdir(parents=True)
+    except FileExistsError as exc:
+        raise SystemExit("cached export requires a fresh output directory") from exc
+
+
+class VerifiedShards:
+    """Stage and hash the same bytes before giving safetensors a private path."""
+
+    def __init__(self, source, directory, digests, inspected_shapes):
+        self.source = source
+        self.directory = Path(directory)
+        self.digests = digests
+        self.inspected_shapes = inspected_shapes
+        self._verified = set()
+
+    def open(self, shard):
+        staged = self.directory / shard
+        if shard not in self._verified:
+            expected = self.digests[shard]
+            digest = hashlib.sha256()
+            with (self.source / shard).open("rb") as src, staged.open("xb") as dst:
+                while block := src.read(8 * 1024 * 1024):
+                    digest.update(block)
+                    dst.write(block)
+            if digest.hexdigest() != expected:
+                raise ValueError(f"source changed during export: source shard digest mismatch for {shard}")
+            with safe_open(str(staged), framework="pt") as handle:
+                for name, shape in self.inspected_shapes[shard].items():
+                    if tuple(handle.get_slice(name).get_shape()) != shape:
+                        raise ValueError(f"source shard geometry differs from planning: {name}")
+            self._verified.add(shard)
+        return safe_open(str(staged), framework="pt")
+
+    def discard(self, shard):
+        (self.directory / shard).unlink()
+        self._verified.remove(shard)
+
+
+def write_dense_cache(args, shards, roles_by_tensor, plan, source, snapshot, inspected_shapes,
+                      identity_for, activation):
     from tessera.cached_unit import CACHE_SCHEMA, make_unit_record
 
     parents = []
@@ -2388,31 +2436,34 @@ def write_dense_cache(args, shards, roles_by_tensor, plan, source, snapshot, ide
         parents.append(parent)
         if parent.is_dir():
             break
-    args.out.mkdir(parents=True)
+    claim_cached_output(args.out)
     for parent in reversed(parents):
         sync_directory(parent)
     records = {}
-    for shard, names in sorted(shards.items()):
-        selected = roles_by_tensor.keys() & set(names)
-        if not selected:
-            continue
-        with safe_open(str(args.src / shard), framework="pt") as handle:
-            for tensor in sorted(selected):
-                weight = handle.get_tensor(tensor)
-                grid, q256, _, _ = plan[tensor]
-                for module, part in roles_by_tensor[tensor]:
-                    role_weight = dense_role_weight(weight, part)
-                    identity = identity_for(role_weight, module, part, grid, q256)
-                    exported = encode_dense_role(
-                        role_weight, tensor, identity["dense_role"]["wire_unit_id"], grid, q256,
-                        activation=activation, device=args.device, verify=not args.no_verify)[0]
-                    filename = f"unit-{len(records)}.tessera"
-                    record = make_unit_record(exported.blob, identity, filename=filename)
-                    with (args.out / filename).open("xb") as wire:
-                        wire.write(exported.blob)
-                        wire.flush()
-                        os.fsync(wire.fileno())
-                    records[identity["unit"]] = record
+    with tempfile.TemporaryDirectory(prefix=".verified-source-", dir=args.out) as staging:
+        verified = VerifiedShards(args.src, staging, source["files"], inspected_shapes)
+        for shard, names in sorted(shards.items()):
+            selected = roles_by_tensor.keys() & set(names)
+            if not selected:
+                continue
+            with verified.open(shard) as handle:
+                for tensor in sorted(selected):
+                    weight = handle.get_tensor(tensor)
+                    grid, q256, _, _ = plan[tensor]
+                    for module, part in roles_by_tensor[tensor]:
+                        role_weight = dense_role_weight(weight, part)
+                        identity = identity_for(role_weight, module, part, grid, q256)
+                        exported = encode_dense_role(
+                            role_weight, tensor, identity["dense_role"]["wire_unit_id"], grid, q256,
+                            activation=activation, device=args.device, verify=not args.no_verify)[0]
+                        filename = f"unit-{len(records)}.tessera"
+                        record = make_unit_record(exported.blob, identity, filename=filename)
+                        with (args.out / filename).open("xb") as wire:
+                            wire.write(exported.blob)
+                            wire.flush()
+                            os.fsync(wire.fileno())
+                        records[identity["unit"]] = record
+            verified.discard(shard)
     if len(records) != sum(map(len, roles_by_tensor.values())):
         raise ValueError("dense cache coverage differs from the complete dense role plan")
     staging = args.out / ".manifest.json.partial"
@@ -2427,6 +2478,11 @@ def write_dense_cache(args, shards, roles_by_tensor, plan, source, snapshot, ide
 
 
 def main():
+    with ExitStack() as resources:
+        return _main(resources)
+
+
+def _main(resources):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("src", type=Path)
     ap.add_argument("out", type=Path)
@@ -2709,9 +2765,11 @@ def main():
     selected_names = set(plan_snapshot.entries) if plan_snapshot is not None else set()
     stock_head = (GLM_HEAD in selected_names
                   and plan_snapshot.entries[GLM_HEAD] in ("PASSTHROUGH", "BF16"))
+    cached_export = dense_phase or args.cached_units is not None or args.cached_expert_units is not None
+    inspected_shapes = {} if cached_export else None
     shards, shapes, expert_shapes, routed_shapes = quantizable(
         args.src, selected=selected_names - ({GLM_HEAD} if stock_head else set()),
-        config=src_config, snapshot=source_snapshot)
+        config=src_config, snapshot=source_snapshot, inspected_shapes=inspected_shapes)
     source_tensor_names = {name for names in shards.values() for name in names}
     embedding = None
     if EMBEDDING_WEIGHT in selected_names:
@@ -3238,7 +3296,7 @@ def main():
     cache_scope = "cached_units" if args.cached_units is not None else "cached_expert_units"
     if cache_path is not None and not cache_unit_names:
         raise SystemExit("cached export requires a nonempty planned unit roster")
-    if (cache_path is not None or dense_phase) and args.out.exists():
+    if cached_export and args.out.exists():
         raise SystemExit("cached export requires a fresh output directory")
     partition_record = None
     source_digest_cache = None
@@ -3347,7 +3405,7 @@ def main():
     historical_producer = None
     cached_identity = None
     dense_cache = None
-    if cache_path is not None or dense_phase:
+    if cached_export:
         from tessera.cached_unit import CACHE_SCHEMA, CachedUnitBundle, read_manifest
         from tessera.serving_parts import source_identity
         if source_snapshot is not None:
@@ -3355,10 +3413,17 @@ def main():
             source = source_identity(args.src, digest_cache=source_digest_cache,
                                      snapshot=source_snapshot)
             source_snapshot.require_unchanged()
-            if hashlib.sha256(src_config_bytes).hexdigest() != source["config_sha256"]:
-                raise ValueError("source changed during export: config.json")
         else:
             source = partition_record["identity"]["source"]
+        if hashlib.sha256(src_config_bytes).hexdigest() != source["config_sha256"]:
+            raise ValueError("source changed during export: config.json")
+        inventory = {tensor: shard for shard, names in shards.items() for tensor in names}
+        expected_inventory = source["tensors"]
+        if args.partition:
+            expected_inventory = {name: shard for name, shard in expected_inventory.items()
+                                  if partition_owner(name, count) == index}
+        if inventory != expected_inventory or len(inventory) != sum(map(len, shards.values())):
+            raise ValueError("planned source inventory differs from the sealed tensor-to-shard map")
     if dense_phase:
         roles_by_tensor = {}
         dense_keys = set()
@@ -3449,10 +3514,23 @@ def main():
 
     if args.encode_dense_only:
         write_dense_cache(args, shards, roles_by_tensor, plan, source, source_snapshot,
-                          identity_for, activation)
+                          inspected_shapes, identity_for, activation)
         return
 
-    args.out.mkdir(parents=True, exist_ok=True)
+    if cached_export:
+        claim_cached_output(args.out)
+        staging = resources.enter_context(
+            tempfile.TemporaryDirectory(prefix=".verified-source-", dir=args.out))
+        verified = VerifiedShards(args.src, staging, source["files"], inspected_shapes)
+    else:
+        args.out.mkdir(parents=True, exist_ok=True)
+        verified = None
+
+    def open_shard(shard):
+        if verified is not None:
+            return verified.open(shard)
+        return safe_open(str(args.src / shard), framework="pt")
+
     twin = args.stock_twin
     if twin is not None:
         twin.mkdir(parents=True, exist_ok=True)
@@ -3557,7 +3635,7 @@ def main():
         threads = (default_intake_threads() if args.cached_intake_threads is None
                    else args.cached_intake_threads)
         intake = CachedExpertIntake(
-            args.src,
+            open_shard,
             [(shard, name, unit) for shard, names in sorted(shards.items())
              for name, unit in fresh_expert_units(names, plan, expert_units)],
             intake_unit, threads=threads, window_units=4 * threads,
@@ -3565,6 +3643,7 @@ def main():
         print(f"cached expert intake: {len(intake.tasks)} units on {threads} thread(s), "
               f"window {intake.window_units} units / {intake.window_bytes >> 20} MiB, "
               f"Hessian identity {cached_identity.established}", flush=True)
+        resources.callback(intake.close)
         intake.prime()
 
     def encode_joined(members):
@@ -3588,7 +3667,7 @@ def main():
     for shard, names in sorted(shards.items()):
         shard_payload: dict[str, torch.Tensor] = {}
         twin_payload: dict[str, torch.Tensor] = {}
-        with safe_open(str(args.src / shard), framework="pt") as handle:
+        with open_shard(shard) as handle:
             joined = None
             if args.encode_batch > 1 and intake is None and cached_units is None:
                 joined = JoinedExpertEncode(
@@ -3940,8 +4019,9 @@ def main():
             for key in twin_payload:
                 twin_weight_map[key] = shard
             print(f"wrote twin {shard}: {len(twin_payload)} tensors", flush=True)
+        if verified is not None:
+            verified.discard(shard)
     if intake is not None:
-        intake.close()
         if intake.taken != len(intake.tasks):
             raise SystemExit(f"cached intake took {intake.taken} of {len(intake.tasks)} planned expert units")
     if pending_modules:
