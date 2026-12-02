@@ -17375,9 +17375,6 @@ ts_py_test(
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-        "--deselect=tests/test_projection_smoke.py::test_cpu_dry_run_reads_and_refuses_bad_tensor_bytes[width]",
-        "--deselect=tests/test_projection_smoke.py::test_cpu_dry_run_reads_and_refuses_bad_tensor_bytes[dtype]",
-        "--deselect=tests/test_projection_smoke.py::test_cpu_dry_run_reads_and_refuses_bad_tensor_bytes[bias]",
     ],
     timeout = "moderate",
 )
