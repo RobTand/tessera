@@ -505,11 +505,12 @@ def cpu_linear_construction(*, selected=False) -> dict:
                                 "quant_method": type(layer.quant_method).__name__,
                                 "replicated_shard_ids": sorted(getattr(layer, "replicated_shard_ids", ()))})
     if selected:
+        from tessera.serving.config import TesseraConfig
         from tessera.serving.projection_routes import install
         from tessera.serving.weights_mapper import module_name_mapper
         from vllm.models.glm5next.common.model import Glm5NextForConditionalGeneration
         mapper = module_name_mapper(Glm5NextForConditionalGeneration.hf_to_vllm_mapper)
-        install()
+        install(TesseraConfig)
         with set_current_vllm_config(config, check_compile=False), torch.device("cpu"):
             for case, record in zip(CASES, records):
                 prefix, kind, columns, roles = case
@@ -577,6 +578,7 @@ def selected_config(baseline_path, model_path, table_path, family):
     from pathlib import Path
     from tessera.metadata import direct_consumer_resident_bytes, fused_module
     from tessera.serving import dense_ownership
+    from tessera.serving.config import TesseraConfig
     from tessera.serving.projection_routes import install
     from tessera.serving.weights_mapper import module_name_mapper
 
@@ -633,7 +635,7 @@ def selected_config(baseline_path, model_path, table_path, family):
             ignored.add(_checkpoint_name(prefix, mapper))
     if not selected:
         raise ValueError("The selected construction view has no projection target")
-    install()
+    install(TesseraConfig)
     quant = _observed_config_class()(groups, tuple(sorted(ignored)), {"tp_agnostic": True})
     quant.apply_vllm_mapper(mapper)
     return quant, {"family": family, "targets": selected, "weights_loaded": False,

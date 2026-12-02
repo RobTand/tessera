@@ -133,6 +133,16 @@ def test_every_test_is_in_its_bazel_package(head):
     assert set(head['test_packages'].values()) == {'tests'}
 
 
+@pytest.mark.parametrize('modules', [
+    ('tessera/encode.py', 'tessera/lut_fused.py', 'tessera/tcq_fused.py'),
+    ('tessera/serving/config.py', 'tessera/serving/mtp_draft_lifetime.py', 'tessera/serving/projection_routes.py'),
+])
+def test_modules_have_separate_bazel_libraries(head, modules):
+    singletons = {row[0].removeprefix('src/') for row in head['components'] if len(row) == 1}
+    missing = [name for name in modules if name not in singletons]
+    assert not missing, f"Expected singleton SCCs for {', '.join(missing)}"
+
+
 def test_conftest_reach_is_a_ratcheted_edge_group(head):
     """A new source module in conftest's reach puts it under every test."""
     group = head['edge_groups']['conftest_source']

@@ -177,14 +177,14 @@ def qualify_allocations(rows, views, dense, *, ready_index):
             row = matches[0]
             view = by_id[row["allocation_id"]]
             site = view.get("site") or {}
+            expected_site = (("_encode_tables.py", "_subset_table") if component["name"] == "subsets"
+                             else ("decode.py", "_replay_tables"))
             if (row["bytes"] != component["bytes"] or row.get("scope_stack") or row.get("observed_owners")
                     or row.get("free_requested_index") is not None
                     or row.get("observed_categories") not in ([], ["candidate"])
                     or view["class"] != "candidate" or view.get("rule") != "site:plugin"
                     or site.get("package") != "plugin"
-                    or (site.get("relative"), site.get("name")) != (
-                        ("encode.py", "_subset_table") if component["name"] == "subsets"
-                        else ("decode.py", "_replay_tables"))):
+                    or (site.get("relative"), site.get("name")) != expected_site):
                 _refuse("table witness conflicts with allocation ownership/lifetime/site")
             qualified[row["allocation_id"]] = group["group_id"]
     return qualified
