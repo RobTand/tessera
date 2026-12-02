@@ -2560,7 +2560,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> quantize_t2(torch::Tenso
 }
 
 struct Params {
-    const float* globals;          // T2: [2, rows_x], full logical K
+    const float* globals;          // T2 [2, rows_x]. Caller supplies per-term activation scales.
+                                   // Full logical K for shared TP quantization, rank-local K for local BF16 input.
     unsigned long long* executed;  // optional stage counters, high then low
     const uint8_t* x;              // [rows_x, K / 2] E2M1 codes (scaled_fp4_quant), k even low
     const uint8_t* sfa;            // [rows_x, K / 16] UE4M3 group scales, linear

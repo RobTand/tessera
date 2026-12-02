@@ -19248,6 +19248,7 @@ ts_py_library(
         "//src/tessera:serving/nvfp4_moe_route",
         "//src/tessera:serving/residency",
         "//src/tessera:unit_artifact",
+        ":fused_bound",
     ],
 )
 

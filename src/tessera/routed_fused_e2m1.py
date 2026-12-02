@@ -516,8 +516,9 @@ class FusedRoutedE2M1MoE:
             out, _sm_count(index), *extra)
 
     def _project(self, mode, x, routing, out, row_mode, weighted, limit, counters):
+        """Use the caller's T2 terms or quantize the BF16 columns on this rank."""
         if self.two_term_act:
-            q, sf, globals_ = quantize_t2(x)
+            q, sf, globals_ = x if isinstance(x, tuple) else quantize_t2(x)
         else:
             if counters is not None:
                 raise GrammarError("executed-term counters require two_term_act")
@@ -590,14 +591,24 @@ class FusedRoutedE2M1MoE:
         self._project(1, x, routing, out, 0, False, float("inf"), counters)
         return out
 
-    def down_routes(self, x: torch.Tensor, expert_ids: torch.Tensor, routing_weights: torch.Tensor,
+    def down_routes(self, x: torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+                    expert_ids: torch.Tensor, routing_weights: torch.Tensor,
                     *, counters=None) -> torch.Tensor:
-        """The down projection over the route-indexed activation ``[T * top_k,
-        I]`` (row ``t * top_k + j``), weighted and reduced per token: bf16
-        ``[T, H]`` (each route rounded to bf16 before the fixed-order fp32 sum)."""
+        """Project route-indexed inputs and return the weighted BF16 token sums.
+
+        T2 accepts BF16 rows or the (codes, scales, row multipliers) from quantize_t2.
+        For a TP column shard, slice the full-K codes and group scales and retain both row multipliers.
+        """
         routing = self._routing(expert_ids, routing_weights)
         hidden, inter = self.down.rows, self.down.cols
-        x = self._check_x(x, routing.routes, inter)
+        if isinstance(x, tuple):
+            if not self.two_term_act or len(x) != 3:
+                raise GrammarError("packed down_routes input requires three tensors and two_term_act")
+            x = _t2_operands(*x, inter, self.device)
+            if x[0].size(1) != routing.routes:
+                raise GrammarError("packed down_routes input must have one row per route")
+        else:
+            x = self._check_x(x, routing.routes, inter)
         out = torch.empty((routing.tokens, hidden), dtype=torch.bfloat16, device=self.device)
         if routing.tokens == 0:
             return out
@@ -808,37 +819,44 @@ def quantize_t2(x: torch.Tensor):
     return _ext().quantize_t2(x)
 
 
+def _t2_operands(packed, scales, globals_, cols, device):
+    if (packed.ndim != 3 or packed.shape[0] != 2 or packed.shape[2] != cols // 2
+            or packed.dtype != torch.uint8 or not packed.is_contiguous()):
+        raise GrammarError(f"packed must be contiguous uint8 [2, M, {cols // 2}]")
+    m = packed.size(1)
+    if (scales.dtype not in (torch.uint8, torch.float8_e4m3fn) or not scales.is_contiguous()
+            or scales.shape != (2, m, cols // 16)):
+        raise GrammarError(f"scales must be contiguous UE4M3 [2, M, {cols // 16}]")
+    if globals_.dtype != torch.float32 or globals_.shape != (2, m) or not globals_.is_contiguous():
+        raise GrammarError("globals must be contiguous fp32 [2, M]")
+    if not packed.is_cuda or any(t.device != device for t in (packed, scales, globals_)):
+        raise GrammarError("packed, scales, globals and the role must share a CUDA device")
+    return packed.resolve_neg(), scales.resolve_neg().view(torch.uint8), globals_.resolve_neg()
+
+
 def dense_forward_quantized_t2(role, packed, scales, globals_, *, k_split=1, out=None, counters=None):
-    """Apply both full-K activation terms to one WINDOW role."""
+    """Apply the caller's two terms. A TP column slice retains the full input's row multipliers."""
     if not isinstance(role, DenseE2M1RoleT2):
         raise GrammarError("dense_forward_t2 requires a T2 role with its weight_global")
-    if (packed.ndim != 3 or packed.shape[0] != 2 or packed.shape[2] != role.cols // 2
-            or packed.dtype != torch.uint8 or not packed.is_contiguous()):
-        raise GrammarError(f"packed must be contiguous uint8 [2, M, {role.cols // 2}]")
+    device = role.words.device
+    packed, scales, globals_ = _t2_operands(packed, scales, globals_, role.cols, device)
     if type(k_split) is not int:
         raise GrammarError("k_split must be an integer")
     split = _checked_dense_split(role, k_split)
-    m, device = packed.size(1), packed.device
+    m = packed.size(1)
     out = _dense_output(role, m, device, split, out)
-    if (scales.dtype not in (torch.uint8, torch.float8_e4m3fn) or not scales.is_contiguous()
-            or scales.shape != (2, m, role.cols // 16)):
-        raise GrammarError(f"scales must be contiguous UE4M3 [2, M, {role.cols // 16}]")
-    if not globals_.is_contiguous():
-        raise GrammarError("globals must be contiguous")
-    if device != role.words.device or not packed.is_cuda:
-        raise GrammarError("packed and the role must share a CUDA device")
     slot = torch.zeros(1, dtype=torch.int32, device=device)
     partial = torch.empty(split * m * role.rows * 2 if split > 1 else 0, device=device, dtype=torch.float32)
-    _ext().dense_forward_fp4_t2(packed.resolve_neg(), scales.resolve_neg().view(torch.uint8),
+    _ext().dense_forward_fp4_t2(packed, scales,
                                 role.words, role.codes, role.init, role.has_init, role.plane, role.lut,
                                 role.weight_global, role.runs, role.desc, role.rows, role.tile_words,
                                 role.slot_words, slot, split, partial, out, _sm_count(device.index),
-                                globals_.resolve_neg(), counters)
+                                globals_, counters)
     return out
 
 
 def dense_forward_t2(role, x, *, k_split=1, out=None, counters=None):
-    """Quantize BF16 rows across full K before scheduling any K split."""
+    """Quantize each BF16 row over this rank's columns before splitting the local dot."""
     if (x.ndim != 2 or x.shape[1] != role.cols or x.dtype != torch.bfloat16 or not x.is_contiguous()
             or x.device != role.words.device):
         raise GrammarError(f"x must be contiguous bf16 [M, {role.cols}] on {role.words.device}")

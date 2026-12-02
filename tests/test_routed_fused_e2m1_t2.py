@@ -4,6 +4,7 @@ from dataclasses import replace
 import pytest
 import torch
 
+import fused_bound as fb
 from tessera import multi_term_nvfp4 as stock
 from tessera import routed_fused_e2m1 as window
 from tessera.errors import GrammarError
@@ -19,13 +20,17 @@ def _random(rows, cols, seed):
     return torch.randn(rows, cols, generator=torch.Generator().manual_seed(seed)).cuda().bfloat16()
 
 
-def _encode(rows, cols, rate, seed):
+def _encode_weight(weight, rate):
     from tessera.alphabet import E2M1_GRID, tuple_grid
     from tessera.export import encode_linear
     from tessera.manifest import BodyKind, ScalePlaneKind
 
-    return encode_linear(_random(rows, cols, seed).float() * .02, grid=tuple_grid(E2M1_GRID, 2),
+    return encode_linear(weight.float() * .02, grid=tuple_grid(E2M1_GRID, 2),
                          q256=rate, body=BodyKind.WINDOW, scale_plane=ScalePlaneKind.LUT, window_bits=14).blob
+
+
+def _encode(rows, cols, rate, seed):
+    return _encode_weight(_random(rows, cols, seed), rate)
 
 
 def _unit(blob, **cut):
@@ -43,21 +48,25 @@ def _ref_weight(blob):
     return reconstruct_unit(replace(parsed.unit, scale_global=1.), parsed.grid, parsed.code).double()
 
 
-def _stack(rate):
+def _bundles(projections, rate, cut=None):
     from tessera.native_window_moe import WindowUnitAxis
     from tessera.serving.nvfp4_moe_route import _window_bundles
 
-    axes = {"w13": WindowUnitAxis(4, ["gate_proj", "up_proj"], family="e2m1"),
-            "w2": WindowUnitAxis(4, ["down_proj"], family="e2m1")}
-    weights = []
-    for role, (group, part) in enumerate((("w13", "gate_proj"), ("w13", "up_proj"), ("w2", "down_proj"))):
-        rows, cols = (H, I) if group == "w2" else (I, H)
-        blobs = [_encode(rows, cols, rate, rate + 4 * role + e) for e in range(4)]
-        weights.append([_ref_weight(blob) for blob in blobs])
+    experts = len(projections[0])
+    axes = {"w13": WindowUnitAxis(experts, ["gate_proj", "up_proj"], family="e2m1"),
+            "w2": WindowUnitAxis(experts, ["down_proj"], family="e2m1")}
+    roles = (("w13", "gate_proj"), ("w13", "up_proj"), ("w2", "down_proj"))
+    for (group, part), blobs in zip(roles, projections, strict=True):
         for e, blob in enumerate(blobs):
-            axes[group].put(part, e, _unit(blob))
-    bundles = _window_bundles(axes, 4, [{"start": 0, "end": 4, "q256": {"w13": [rate, rate], "w2": [rate]}}])
-    return (bundles.gate, bundles.up, bundles.down), weights
+            axes[group].put(part, e, _unit(blob, **{"cols" if group == "w2" else "rows": cut}))
+    bundles = _window_bundles(axes, experts, [{"start": 0, "end": experts, "q256": {"w13": [rate, rate], "w2": [rate]}}])
+    return bundles.gate, bundles.up, bundles.down
+
+
+def _stack(rate):
+    projections = [[_encode(rows, cols, rate, rate + 4 * role + e) for e in range(4)]
+                   for role, (rows, cols) in enumerate(((I, H), (I, H), (H, I)))]
+    return _bundles(projections, rate), [[_ref_weight(blob) for blob in blobs] for blobs in projections]
 
 
 def test_t2_entry_points():
@@ -176,6 +185,73 @@ def test_dense_partners(rows, rate):
             replay = window.dense_forward_t2(role, x, k_split=split)
         graph.replay()
         assert torch.equal(replay, want)
+
+
+@gpu
+def test_dense_random_full_k():
+    blob = _encode(128, H, 448, 2141)
+    role = window.prepare_dense_role_t2(_unit(blob))
+    x = _random(65, H, 2142)
+    assert x.unique(dim=0).size(0) == len(x)
+    q, sf, a = stock.quantize_nvfp4_multi_term(x, 2)
+    terms = stock._decode(q, sf, torch.float64) / a.double().unsqueeze(-1)
+    assert terms.unflatten(-1, (-1, window.BK)).ne(0).any(-1).all()
+    weight = _ref_weight(blob) * role.weight_global.double()
+    ref = (terms @ weight.T).sum(0)
+    sigma = (terms.abs() @ weight.abs().T).sum(0)
+    for split in range(1, window.dense_split_max(H) + 1):
+        acc = sigma * (fb.gamma(H + split, fb.U_ACC) + fb.gamma(H + 4, fb.U64))
+        bound = acc + .5 * fb.bf16_ulp(ref.abs() + acc)
+        got = window.dense_forward_t2(role, x, k_split=split)
+        assert ((got.double() - ref).abs() <= bound).all()
+
+
+@gpu
+def test_tp_cuts_use_carried_state_and_full_k_terms():
+    # Shift by one scale group so a rank that reads the other rank's columns fails.
+    half = H // 2
+    rate = 512
+    left_weight = _random(H, half, 2173)
+    down = _encode_weight(torch.cat((left_weight, left_weight.roll(16, 1)), dim=1), rate)
+    projections = ([_encode(H, H, rate, 2174)], [_encode(H, H, rate, 2175)], [down])
+    weight = _ref_weight(down)
+    assert torch.equal(weight[:, :half].roll(16, 1), weight[:, half:])
+    assert not torch.equal(weight[:, :half], weight[:, half:])
+    ctor = window.FusedRoutedE2M1MoE.from_bundles
+    whole = ctor(*_bundles(projections, rate), two_term_act=True)
+    ids = torch.zeros((33, 1), device="cuda", dtype=torch.long)
+    rw = torch.linspace(-1., -.25, len(ids), device="cuda")[:, None]
+    gate_x = _random(len(ids), H, 2176)
+    gate, up = whole.gate_up(gate_x, ids, rw).chunk(2, -1)
+
+    left = _inputs(len(ids), half)
+    # Both ranks contribute. Their sums are 2 or 1/2 times the left dot, exact across BF16 boundaries.
+    right = left.roll(16, 1)
+    right[1::2] *= -.5
+    x = torch.cat((left, right), dim=1)
+    q, sf, a = window.quantize_t2(x)
+    assert (a[:, 1::2] != window.quantize_t2(right)[2][:, 1::2]).all()
+    dense = window.prepare_dense_role_t2(_unit(down))
+    full = window.dense_forward_quantized_t2(dense, q, sf, a)
+    full_down = whole.down_routes(x, ids, rw)
+    ref = _project(x, weight, dense.weight_global)
+    assert torch.equal(full, stock.round_fp64_to_bf16(ref))
+    assert torch.equal(full_down, stock.round_fp64_to_bf16(ref * rw.double()))
+    dense_parts, down_parts = [], []
+    for start, end in ((0, half), (half, H)):
+        cut = (start, end)
+        part = ctor(*_bundles(projections, rate, cut), two_term_act=True)
+        if start:
+            assert part.gate.has_init.any() and part.up.has_init.any()
+        for got, uncut in zip(part.gate_up(gate_x, ids, rw).chunk(2, -1), (gate, up), strict=True):
+            assert torch.equal(got.view(torch.int16), uncut[..., start:end].view(torch.int16))
+        terms = (q[..., start // 2:end // 2].contiguous(), sf[..., start // 16:end // 16].contiguous(), a)
+        role = window.prepare_dense_role_t2(_unit(down, cols=cut))
+        dense_parts.append(window.dense_forward_quantized_t2(role, *terms))
+        down_parts.append(part.down_routes(terms, ids, rw))
+    for (rank0, rank1), uncut in ((dense_parts, full), (down_parts, full_down)):
+        assert rank0.count_nonzero() and rank1.count_nonzero()
+        assert torch.equal(rank0.float() + rank1.float(), uncut.float())
 
 
 @gpu

@@ -6688,7 +6688,9 @@ expert stride; the down projection can use an independent rate.
 
 The WINDOW library also implements `e2m1_group16_ue4m3_dynamic_t2` for dense and routed weights.
 It quantizes each BF16 row twice, using its FP32 residual for the second term.
-Each term has one FP32 multiplier across the full input width and one UE4M3 scale per 16 columns.
+Each term has one FP32 multiplier per input row and one UE4M3 scale per 16 columns.
+The BF16 dense and routed wrappers compute the multipliers over the columns on their rank.
+A caller that quantizes over full logical K passes the same row multipliers to each rank with its slice of codes and group scales.
 Eight logical rows occupy one 16-row MMA tile. Each low term occupies the physical row eight positions after its high term.
 Both partners use the same decoded weight tile and the existing activation ring.
 A 64-row superblock holds 32 logical routes. A partial superblock executes both terms for each active row.
@@ -6699,8 +6701,10 @@ It processes one accumulator fragment at a time to keep the FP64 epilogue in reg
 It adds the terms before direct BF16 rounding. Weighted down applies the route weight before rounding the route.
 Split-K stores an FP32 pair per output and reduces both partners in split order before scaling.
 Routed T2 quantizes the BF16 SwiGLU output again before down. Token reduction keeps its fixed route order.
-The caller can supply INT64 executed-row counters. Dense records high and low counts.
-Routed records gate/up high and low, then down high and low. T2 retains the weight globals and needs no static activation ratios.
+Optional INT64 counters record the high and low terms consumed by the epilogue in `scaled_term`.
+Dense counts each logical row. Routed counts each route once at the gate write and once at down.
+The bit-exact and dense random parity tests check term staging and partner-row copies.
+T2 requires finite positive weight globals and refuses static activation scales.
 
 The native dense and routed entries derive the exact word slot from K and the tile word count.
 Each expert's word slice must hold every padded tile. A tile contains 512 BF16/E4M3 weight rows or 1,024 E2M1 weight rows.
