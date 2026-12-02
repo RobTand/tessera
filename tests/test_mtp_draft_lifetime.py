@@ -484,7 +484,7 @@ def test_nightly_leaves_the_target_head_to_stock(draft_runtime):
     assert not getattr(r.deepseek.ParallelLMHead, "_tessera_mtp_constructor", False)
 
 
-def _tessera_head(r, family="TESSERA_FP8", rows=64, cols=8):
+def _tessera_head(r, family="TESSERA_FP8", rows=64, cols=8, devices=("cpu", "cpu")):
     from tessera.serving.lane import build_tessera_method
 
     grid, plane = {"TESSERA_FP8": ("E4M3", "CHANNEL"), "TESSERA_BF16": ("BF16", "CHANNEL"),
@@ -497,7 +497,7 @@ def _tessera_head(r, family="TESSERA_FP8", rows=64, cols=8):
     head.tessera_family = family
     plane = torch.ones(rows // r.world[0])
     if family == "TESSERA_NVFP4":
-        head.tessera_a4_roles = [plane]
+        head.tessera_a4_roles = [tuple(torch.empty(1, device=device) for device in devices)]
     else:
         head.tessera_native = plane
     head.tessera_rows = rows // r.world[0]
@@ -526,6 +526,16 @@ def test_a_declared_tessera_head_is_shared_on_fd4a15126(draft_runtime, world, ra
     assert r.snapshots[-1] == 0
     assert draft.lm_head is draft.model.layers["4"].shared_head.head is r.target.lm_head
     assert draft.model.embed_tokens is r.target.model.embed_tokens
+
+
+@pytest.mark.parametrize("devices", [(), ("cpu", "meta")], ids=["empty", "second-plane-on-meta"])
+def test_mtp_refuses_a_head_without_one_resident_device(draft_runtime, devices):
+    r = draft_runtime
+    r.target.lm_head = _tessera_head(r, "TESSERA_NVFP4", devices=devices)
+    count = len(r.allocations)
+    with pytest.raises(RuntimeError, match="resident tensors on one device"):
+        _load(r, "v2")
+    assert len(r.allocations) == count
 
 
 @pytest.mark.parametrize("broken", ["rows", "columns", "unprepared", "family", "bias"])

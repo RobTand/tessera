@@ -2686,7 +2686,8 @@ bias to its logits. T4 also loads the checkpoint's static activation scale.
 The route refuses padded and extended vocabularies, non-dense declarations
 and tied heads. It binds the head's prefix for the route trace.
 The fd4a15126 MTP draft shares the prepared target head object. The dense
-method's resident tensors identify its device.
+method must declare at least one resident tensor, and every declared tensor
+must be on the input embedding's device.
 
 The GLM producer still selects only explicit T8 heads. PrismaQuant's head
 allocation decision remains with the owner of #750. Head integration tests use

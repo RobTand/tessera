@@ -313,7 +313,10 @@ def _tessera_head_device(module: Any) -> torch.device | None:
     method = getattr(module, "quant_method", None)
     if (getattr(module, "tessera_family", None) in HEAD_FAMILIES
             and type(method).__module__.startswith("tessera.serving.")):
-        return next((tensor.device for _, tensor in method.resident_tensors(module)), None)
+        devices = {tensor.device for _, tensor in method.resident_tensors(module)}
+        if len(devices) != 1:
+            raise RuntimeError("Tessera MTP requires a prepared head with resident tensors on one device")
+        return devices.pop()
     return None
 
 
