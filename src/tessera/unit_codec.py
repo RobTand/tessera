@@ -1002,6 +1002,9 @@ def _check_scale_plane_shape(plane_kind: ScalePlaneKind, elements, geometry) -> 
                 f"a LUT scale plane carries no SCALE_BASE plane; the terminal "
                 f"declares {n_base} base elements"
             )
+        halves = geometry.positions // geometry.half_weights
+        if n_refine != halves:
+            raise GrammarError(f"SCALE_REFINE declares {n_refine} LUT indices for {halves} scale groups")
 
 
 def _require_state_width(manifest: Manifest, code: "ConvCode | None") -> None:
@@ -1076,10 +1079,8 @@ def parse_unit_metadata(blob: bytes, device="cpu", memo: "dict | None" = None) -
     here, through the same helpers -- so a compact reader and the reference
     reader answer identically about the same bytes -- and the difference is
     what is *not* done: BODY and COMPLETION stay packed bytes and no block
-    scale is materialised.  Scale-plane **shape** rules run here; the
-    value-level scale refusals (the reserved E8M0 word, a LUT index past its
-    table) stay with the materialisers that read those values, because a
-    metadata reader does not read them.
+    scale is materialised. Scale-plane shape checks and LUT index checks
+    operate on the packed representation.
 
     The container parse is unconditional and identical: payload digests,
     canonical padding, sub-byte slack and terminal truncation all run in
@@ -1099,6 +1100,10 @@ def parse_unit_metadata(blob: bytes, device="cpu", memo: "dict | None" = None) -
     plane = manifest.scale_plane
     body, window_bits, span = manifest.body, manifest.window_bits, manifest.span
     elements = _plane_element_lookup(manifest, terminal)
+    if plane.kind is ScalePlaneKind.LUT and len(plane.table) < 16:
+        if any(max(byte >> 4, byte & 15) >= len(plane.table)
+               for byte in set(chunks.get(PlaneKind.SCALE_REFINE, b""))):
+            raise GrammarError(f"SCALE_REFINE index outside the {len(plane.table)}-entry LUT")
     if body is BodyKind.WINDOW:
         # No convolutional code to recover: the profile binds the body kind,
         # the window width, the rates and the grid.
@@ -1112,6 +1117,9 @@ def parse_unit_metadata(blob: bytes, device="cpu", memo: "dict | None" = None) -
                 f"geometry declares {rows} rows, not a whole number of arity-"
                 f"{grid.arity} tuples over grid {grid.name}"
             )
+        body_bits = (rows // grid.arity) * sum(rates)
+        if elements(PlaneKind.BODY) != body_bits:
+            raise GrammarError(f"BODY declares {elements(PlaneKind.BODY)} bits for a {body_bits}-bit WINDOW")
         if elements(PlaneKind.DESCENDANT) or elements(PlaneKind.COMPLETION):
             raise GrammarError(
                 "a window body carries no DESCENDANT or COMPLETION elements; the "

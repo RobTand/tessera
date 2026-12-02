@@ -104,6 +104,8 @@ def test_embedding_wire_gather(tmp_path, monkeypatch, grid, q256, resident_confi
         assert all(t.shape != reference.shape for t in shard.buffers())
         ids = torch.tensor([[stop - start - 1, 0, 1], [1, 2, 0]], dtype=torch.int32)
         assert torch.equal(shard(ids), reference[ids.long() + start])
+        logical = ids.long().unsqueeze(1)
+        assert torch.equal(shard(torch._neg_view(-logical)), reference[logical + start])
         assert shard(ids[:0]).shape == (0, 3, 64)
         for bad in (-1, stop - start):
             with pytest.raises((RuntimeError, ValueError), match="token"):
@@ -111,6 +113,7 @@ def test_embedding_wire_gather(tmp_path, monkeypatch, grid, q256, resident_confi
         if torch.cuda.is_available():
             shard.cuda()
             data = ids.cuda()
+            assert torch.equal(shard(torch._neg_view(-logical.cuda())).cpu(), reference[logical + start])
             eager = shard(data)
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
@@ -180,6 +183,7 @@ def altered_plane(member, kind, missing, short_lut):
             data = bytearray(raw[:(count * plane.element_bits + 7) // 8])
             data[-1] &= 255 << (-(count * plane.element_bits) % 8) & 255
             if short_lut:
+                data[:] = bytes(len(data))
                 data[-1] = 0x0f
             raw = bytes(data).ljust(plane.byte_length(count), b"\0")
             plane = replace(plane, counts=(*plane.counts[:-1], plane.counts[-1] - missing),
@@ -281,15 +285,15 @@ def test_rank_receipt_and_method_replay(resident_config, paired_wire, index, sta
         backing = -source.transpose(0, 1).contiguous()
         ids = torch._neg_view(backing.transpose(0, 1))
         assert ids.is_neg() and not ids.is_contiguous()
-        for data in (ids, ids[:, :0, :]):
-            def expected():
-                cpu = data.cpu().long()
+        for data, known in ((ids, source), (ids[:, :0, :], source[:, :0, :])):
+            def expected(logical):
+                cpu = logical.cpu()
                 return ref[cpu].masked_fill(~((cpu >= start) & (cpu < stop))[..., None], 0)
-            assert torch.equal(rank(data).cpu(), expected())
+            assert torch.equal(rank(data).cpu(), expected(known))
             if device == "cuda":
                 graph = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(graph):
                     result = rank(data)
                 backing.copy_(-source.flip([0]).transpose(0, 1))
                 graph.replay()
-                assert torch.equal(result.cpu(), expected())
+                assert torch.equal(result.cpu(), expected(known.flip([0])))

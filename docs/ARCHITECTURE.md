@@ -3,17 +3,21 @@
 ## Quantized input embeddings
 
 A plan entry for `model.embed_tokens.weight` selects a vocabulary gather.
-The exporter requires an offered `VocabParallelEmbedding` in the construction census and an explicitly untied head.
+The exporter requires an offered `VocabParallelEmbedding` in the construction census and an explicitly untied head with the same vocabulary and hidden dimensions.
+It refuses `--shared-candidate-pricing` for a quantized embedding before it writes the checkpoint.
 The Qwen3 receipt covers this input. Without a quantized entry, the exporter copies the source embedding.
 The sidecar declares `embedding_gather` and one `embed_tokens` role in a standard fused container.
 
 Each rank keeps the bits for its original vocabulary rows and the WINDOW history at its cut.
 Each lookup reads the window ending at the requested tuple. T4 selects the row within the E2M1 pair and applies the LUT16 group scale.
-T8 and T16 apply the channel scale. The gather casts the result to the embedding output dtype.
+T8 and T16 apply the channel scale. The reader checks the BODY bit count, the LUT scale count and each index in a short LUT before taking a rank slice.
+The gather casts the result to the embedding output dtype.
 vLLM masks nonlocal IDs and reduces rank outputs. A global range check precedes this mask. Padding has no wire rows.
 
-The manifest counts the serialized container and each rank's resident tensor bytes.
+The manifest counts the serialized container and each rank's resident tensor bytes. Pricing rounds the vocabulary up to a multiple of 64 and divides it evenly across TP ranks.
+Before allocation, the loader checks the live model's tie setting, padded vocabulary size, partition width and original row interval.
 Resident tensors hold the packed columns, bit offsets, rates, lookup values and scales.
+The endpoint receipt lists each buffer on a populated rank. A padding-only rank holds zero gather bytes.
 The stock twin stores the dequantized embedding under its original weight name.
 Gather has its own route record. No published dense projection cell qualifies a gather.
 

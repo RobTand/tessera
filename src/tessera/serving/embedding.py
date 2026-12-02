@@ -5,6 +5,7 @@ import torch
 
 from ..compact_prep import _nibble_at, _window_codes, _window_cut_state, gather_packed_fields
 from ..embedding_layout import EmbeddingLayout
+from ..vocab_geometry import embedding_partition, require_untied_embedding
 from ..encode import grid_vector_table
 from ..lane_planes import require_no_post_decode_transforms
 from ..planes import PlaneKind
@@ -68,7 +69,7 @@ class EmbeddingShard(torch.nn.Module):
         require_token_ids(ids, self.rows)
         if not self.rows:
             return ids.new_zeros((*ids.shape, self.columns), dtype=self.dtype)
-        rows = ids.long().reshape(-1, 1)
+        rows = ids.long().resolve_neg().reshape(-1, 1)
         steps = (rows + self.phase) // self.arity
         states = gather_packed_fields(self.body, self.offsets + steps * self.rates, self.bits)
         if self.arity == 1:
@@ -90,15 +91,25 @@ def prepare_embedding(blob, scheme, target, start, stop, device, dtype):
 
 
 def build_embedding_method(scheme, prefix, layer, mode):
+    from vllm.config import get_current_vllm_config_or_none
     from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
 
     from .telemetry import emit_route
 
-    layer.prefix = prefix
+    model = getattr(get_current_vllm_config_or_none(), "model_config", None)
+    scopes = (getattr(model, "hf_config", None), getattr(model, "hf_text_config", None))
+    require_untied_embedding([c.tie_word_embeddings for c in scopes if hasattr(c, "tie_word_embeddings")],
+                             prefix)
     if layer.org_vocab_size != layer.num_embeddings or layer.org_vocab_size != scheme["rows"]:
         raise ValueError(f"{prefix}: declared vocabulary must match org_vocab_size without added tokens")
     if layer.embedding_dim != scheme["columns"]:
         raise ValueError(f"{prefix}: embedding_dim differs from declared columns")
+    width, start, stop = embedding_partition(layer.org_vocab_size, layer.tp_size, layer.tp_rank)
+    indices = layer.shard_indices
+    if (layer.num_embeddings_padded != width * layer.tp_size or layer.num_embeddings_per_partition != width
+            or (indices.org_vocab_start_index, indices.org_vocab_end_index) != (start, stop)):
+        raise ValueError(f"{prefix}: padded vocabulary partition differs from the priced rank geometry")
+    layer.prefix = prefix
 
     class TesseraEmbeddingMethod(QuantizeMethodBase):
         def create_weights(self, layer, input_size_per_partition, output_partition_sizes,
@@ -119,12 +130,13 @@ def build_embedding_method(scheme, prefix, layer, mode):
             layer.register_forward_pre_hook(check_global_ids, with_kwargs=True)
 
         def process_weights_after_loading(self, layer):
-            indices = layer.shard_indices
             wire = layer.wire_bytes
             layer.gather = prepare_embedding(wire.detach().cpu().numpy().tobytes(), scheme, prefix,
-                                             indices.org_vocab_start_index, indices.org_vocab_end_index,
-                                             wire.device, self.dtype)
+                                             start, stop, wire.device, self.dtype)
             del layer.wire_bytes
+
+        def resident_tensors(self, layer):
+            return layer.gather.named_buffers()
 
         def embedding(self, layer, input_):
             if layer.gather.rows == 0:

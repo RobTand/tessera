@@ -16,6 +16,7 @@ import subprocess
 from pathlib import Path
 
 if __package__:
+    from .vocab_geometry import vocab_parallel_rows
     from . import DISTRIBUTION
     from .checkpoint_identity import (  # noqa: F401 -- this module's public names before #1588
         OUTPUT_PART_SCHEMA, SOURCE_PART_SCHEMA, SOURCE_ROSTER_FIELDS, _HashAhead, _leaf,
@@ -40,13 +41,17 @@ else:
                 return name
         raise ImportError(f"{path} must declare DISTRIBUTION as one nonempty string literal")
 
+    def _standalone_module(path):
+        spec = util.spec_from_file_location(f"{__name__}_{path.stem}", path)
+        module = util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
     _directory = Path(__file__).parent
     DISTRIBUTION = _read_distribution(_directory / "__init__.py")
-    _identity_path = _directory / "checkpoint_identity.py"
-    _spec = util.spec_from_file_location(f"{__name__}_checkpoint_identity", _identity_path)
-    _identity = util.module_from_spec(_spec)
-    _spec.loader.exec_module(_identity)
+    _identity = _standalone_module(_directory / "checkpoint_identity.py")
     globals().update((name, value) for name, value in vars(_identity).items() if not name.startswith("__"))
+    vocab_parallel_rows = _standalone_module(_directory / "vocab_geometry.py").vocab_parallel_rows
 
 SCHEMA = "tessera.serving-part.v1"
 BODY_LAYER = re.compile(r"^model\.(?:[^.]+\.)*layers\.(\d+)\.")
@@ -416,16 +421,6 @@ def routed_fused_unit_bytes(window_bits: int, cols: int, *, family: str = "TESSE
     return (routed_fused_table_bytes(window_bits, element_bytes=table_element_bytes, backend=backend)
             + 4 * ROUTED_FUSED_RUN_PAIR_INTS
             + 4 * ROUTED_FUSED_BDESC_INTS * (cols // ROUTED_FUSED_BLOCK_COLS))
-
-
-def vocab_parallel_rows(rows: int, tp_size: int, *, padding: int = 64) -> int:
-    """Rows one rank holds of a vocab-parallel table: the runtime pads the
-    vocabulary to a multiple of ``padding`` before cutting it ``tp_size`` ways."""
-    rows, tp_size, padding = int(rows), int(tp_size), int(padding)
-    if rows <= 0 or tp_size <= 0 or padding <= 0:
-        raise ValueError("invalid vocab-parallel geometry")
-    padded = -(-rows // padding) * padding
-    return -(-padded // tp_size)
 
 
 def mtp_draft_embed_head_duplicate_bytes(vocab_tensors, tp_size: int) -> int:

@@ -2602,6 +2602,8 @@ def main():
     if EMBEDDING_WEIGHT in selected_names:
         choice = plan_snapshot.entries[EMBEDDING_WEIGHT]
         if isinstance(choice, dict):
+            if args.shared_candidate_pricing:
+                raise SystemExit(f"{EMBEDDING_WEIGHT}: --shared-candidate-pricing does not price embedding_gather")
             if args.partition or args.cached_units or required_lanes:
                 raise SystemExit(f"{EMBEDDING_WEIGHT}: embedding_gather does not support --partition, "
                                  "--cached-units or --require-lane")

@@ -63,6 +63,9 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
+from ..errors import GrammarError
+from ..grammar import require_column_groups
+
 from ..metadata import (
     BF16_ACTIVATION_CONTRACT, FP8_ACTIVATION_CONTRACT, NVFP4_ACTIVATION_CONTRACT,
     TESSERA_FAMILIES, decide_lane_requirements,
@@ -699,6 +702,18 @@ def refuse_unreachable_lane(lane: str, *, grid: str, q256: int, rate_cap: int,
         + "; ".join(refusals) + "." + notes + " " + still_legal)
 
 
+def require_embedding_shape(grid, rows, columns, target):
+    if grid not in ("BF16", "E4M3", "E2M1x2"):
+        raise ValueError(f"{target}: unsupported embedding grid {grid}")
+    if grid == "E2M1x2":
+        if rows % 2:
+            raise ValueError(f"{target}: incomplete E2M1x2 tuple in {rows} rows")
+        try:
+            require_column_groups(columns, GROUP_SIZE)
+        except GrammarError as exc:
+            raise ValueError(f"{target}: {exc}") from exc
+
+
 def _validate_group(group: Mapping, family: str, target: str, *, byte_field: str,
                     experts: "int | None" = None) -> dict:
     """The geometry half of a scheme, for a dense module or one expert group.
@@ -757,8 +772,7 @@ def _validate_group(group: Mapping, family: str, target: str, *, byte_field: str
     if embedding:
         if len(roles) != 1 or roles[0][0] != "embed_tokens":
             raise ValueError(f"{target}: embedding_gather requires one embed_tokens role")
-        if family == TESSERA_NVFP4 and grid != "E2M1x2":
-            raise ValueError(f"{target}: embedding_gather requires paired E2M1x2, got {grid}")
+        require_embedding_shape(grid, rows, columns, target)
     elif family == TESSERA_NVFP4:
         structure = STRUCTURE_ROUTED_MOE if experts is not None else STRUCTURE_DENSE
         for name, role_rows in roles:

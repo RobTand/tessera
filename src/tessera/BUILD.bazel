@@ -313,14 +313,12 @@ ts_py_library(
         ":embedding_layout",
         ":export",
         ":fused",
-        ":grammar",
-        ":linear_encoding",
         ":serving/__init__",
         ":serving/contract",
         ":serving/scheme",
-        ":serving_parts",
         ":serving_plan",
         ":unit_artifact",
+        ":vocab_geometry",
     ],
 )
 
@@ -1681,6 +1679,7 @@ ts_py_library(
         ":serving/__init__",
         ":serving/scheme",
         ":serving/telemetry",
+        ":vocab_geometry",
         ":wire",
     ],
 )
@@ -2163,6 +2162,7 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
+        ":errors",
         ":expert_classes",
         ":fused",
         ":grammar",
@@ -2302,6 +2302,7 @@ ts_py_library(
         ":serving/scheme",
         ":serving_plan",
         ":shared_candidate",
+        ":vocab_geometry",
     ],
 )
 
@@ -2542,6 +2543,13 @@ ts_py_library(
         ":encode",
         ":manifest",
         ":trellis",
+    ],
+)
+
+ts_py_library(
+    name = "vocab_geometry",
+    srcs = [
+        "vocab_geometry.py",
     ],
 )
 
