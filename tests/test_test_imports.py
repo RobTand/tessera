@@ -71,7 +71,7 @@ def _merge_base(root, explicit=None):
 
 def _base_graph(root, revision):
     """Read the base's test sources and count without checking out another tree."""
-    files = _git(root, "ls-tree", "-r", "--name-only", revision, "--", "tests").splitlines()
+    files = os.fsdecode(_git(root, "ls-tree", "-r", "--name-only", "-z", revision, "--", "tests", binary=True)).split("\0")[:-1]
     archive = _git(root, "archive", "--format=tar", revision, "tests", binary=True)
     with tempfile.TemporaryDirectory() as temporary:
         tree = Path(temporary)
@@ -239,3 +239,10 @@ def test_introducing_the_count_tolerates_edges_gained_on_master(import_repo):
     (import_repo / COUNT).write_text("1\n")
     with pytest.raises(AssertionError, match="Record test-to-test import count 0"):
         _check_test_imports(import_repo)
+
+
+def test_base_graph_preserves_quoted_non_ascii_test_files(import_repo):
+    _git(import_repo, "config", "core.quotePath", "true")
+    (import_repo / "tests/test_caf\u00e9.py").write_text("import test_b\n")
+    edges, _ = _base_graph(import_repo, _commit(import_repo))
+    assert "tests/test_caf\u00e9.py -> tests/test_b.py" in edges

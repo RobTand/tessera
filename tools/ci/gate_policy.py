@@ -31,8 +31,8 @@ def main(argv=None):
         if unknown:
             raise ValueError('quarantine files outside the test population: ' + ', '.join(sorted(unknown)))
         baseline = gate_select.base_quarantine(ROOT, args.base)
-        changed = subprocess.run(['git', 'diff', '--name-only', '--no-renames', args.base, 'HEAD'], cwd=ROOT,
-                                 text=True, capture_output=True, check=True).stdout.splitlines()
+        changed = subprocess.run(['git', 'diff', '--name-only', '--no-renames', '-z', args.base, 'HEAD'], cwd=ROOT,
+                                 capture_output=True, check=True).stdout.decode('utf-8', 'surrogateescape').split('\0')[:-1]
         gate_select.quarantine_policy(entries, gate_select.exclusion_entries(baseline)
                                       if baseline is not None else None, changed)
         gate_select.check_quarantine_owners(entries)
