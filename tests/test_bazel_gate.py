@@ -744,6 +744,207 @@ def test_python_runner_warns_without_overriding_assertions_or_timeouts(
         assert json.loads((outputs/'inventory.json').read_text())['budget_warnings'] == [warning]
 
 
+@pytest.fixture
+def tl3b_run(tmp_path, monkeypatch):
+    import sys
+    from textwrap import dedent
+
+    runner = _load('python_runner', 'tools/bazel/python_runner.py')
+    path = 'tests/test_tl3b_example.py'
+    project = tmp_path / 'project'
+    private = tmp_path / 'private'
+    outputs = tmp_path / 'outputs'
+    private.mkdir()
+    (project / path).parent.mkdir(parents=True)
+    (tmp_path / 'project/conftest.py').write_text(dedent("""\
+        from pathlib import Path
+
+        def pytest_addoption(parser):
+            parser.addoption('--surface-json')
+
+        def pytest_sessionfinish(session):
+            Path(session.config.getoption('--surface-json')).write_text('{}')
+    """))
+    monkeypatch.chdir(project)
+    monkeypatch.syspath_prepend(str(ROOT / 'tools/ci'))
+    monkeypatch.setattr(sys, 'executable', sys.executable)  # The runner selects a temporary venv.
+    for key in ('TS_BAZEL_LANE', 'TS_TRACE', 'TEST_TOTAL_SHARDS', 'TL3B_CPU_CHECK', 'PYTEST_ADDOPTS'):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv('TEST_TMPDIR', str(private))
+    monkeypatch.setenv('TEST_UNDECLARED_OUTPUTS_DIR', str(outputs))
+    monkeypatch.setenv('XML_OUTPUT_FILE', str(private / 'junit.xml'))
+
+    def run(source, *options):
+        (project / path).write_text(dedent(source))
+        monkeypatch.setattr(sys, 'argv', ['runner', path, 'bytes', '--budget={"seconds":80,"slow":{}}', *options])
+        return runner.main()
+
+    return path, outputs / 'tl3b_outcomes.json', run
+
+
+def test_tl3b_native_reports(tl3b_run):
+    path, receipt, run = tl3b_run
+    assert run("""
+        import pytest
+        def test_pass(): pass
+        def test_fail(): assert False, 'broken assertion'
+        def test_error(): raise RuntimeError('call error')
+        def test_skip(): pytest.skip('skip detail')
+        @pytest.mark.xfail(reason='expected failure')
+        def test_xfail(): assert False
+        @pytest.mark.xfail(reason='unexpected pass')
+        def test_xpass(): pass
+    """) == 1
+    doc = json.loads(receipt.read_text())
+    assert doc['schema'] == 'prismaquant.tl3b_outcomes.v1'
+    assert doc['assertion_fidelity'] == 'tl3b_native'
+    assert type(doc['exit_code']) is int and doc['exit_code'] == 1
+    assert doc['session_complete'] is True and doc['cpu_check'] is False
+    assert not doc.get('collection_error') and not doc.get('timed_out')
+    assert doc['torch_import_phase'] == 'none'
+    expected = {'pass': 'pass', 'fail': 'fail', 'error': 'error', 'skip': 'skip', 'xfail': 'skip', 'xpass': 'pass'}
+    assert doc['outcomes'] == {f'{path}::test_{name}': result for name, result in expected.items()}
+    reasons = [(name, 'call', result) for name, result in (
+        ('fail', 'failed'), ('error', 'failed'), ('skip', 'skipped'), ('xfail', 'xfailed'), ('xpass', 'xpassed'))]
+    assert [row[:3] for row in doc['reasons']] == [[f'{path}::test_{name}', phase, result]
+                                                   for name, phase, result in reasons]
+    assert all(len(row) == 4 and row[3].isprintable() and len(row[3]) <= 512 for row in doc['reasons'])
+    assert 'broken assertion' in doc['reasons'][0][3]
+    assert 'skip detail' in doc['reasons'][2][3]
+    times = doc['durations']
+    assert set(times['files']) == {path}
+    file = times['files'][path]
+    cases = times['slowest_cases']
+    assert file['cases'] == len(expected) == len(cases)
+    assert {case['nodeid'] for case in cases} == set(doc['outcomes'])
+    totals = [case['total_s'] for case in cases]
+    assert totals == sorted(totals, reverse=True)
+    for phase in ('setup_s', 'call_s', 'teardown_s'):
+        assert all(case[phase] >= 0 for case in cases)
+        assert file[phase] == pytest.approx(sum(case[phase] for case in cases))
+    for case in cases:
+        assert case['total_s'] == pytest.approx(case['setup_s'] + case['call_s'] + case['teardown_s'])
+    assert file['collect_s'] >= 0
+    assert file['total_s'] == pytest.approx(file['collect_s'] + sum(totals))
+
+
+@pytest.mark.parametrize('option', ['ordinary', 'environment', '--cpu-check'])
+def test_tl3b_device_fixture_skip(tl3b_run, monkeypatch, option):
+    path, receipt, run = tl3b_run
+    if option == 'environment':
+        monkeypatch.setenv('TL3B_CPU_CHECK', '1')
+    assert run("""
+        import pytest
+        @pytest.fixture
+        def device(): pytest.skip('device unavailable')
+        def test_device(device): pass
+        def test_skip(): pytest.skip('device unavailable')
+        def test_pass(): pass
+    """, *(['--cpu-check'] if option == '--cpu-check' else [])) == 0
+    doc = json.loads(receipt.read_text())
+    cpu = option != 'ordinary'
+    assert doc['cpu_check'] is cpu and doc['session_complete'] is True
+    assert doc['assertion_fidelity'] == 'tl3b_native' and doc['exit_code'] == 0
+    assert doc['outcomes'] == {path + '::test_device': 'gpu-skip' if cpu else 'skip',
+                               path + '::test_skip': 'skip', path + '::test_pass': 'pass'}
+    assert doc['reasons'][0][:3] == [path + '::test_device', 'setup', 'skipped']
+
+
+@pytest.mark.parametrize('index,selected,raw_status', [(0, ['test_a'], 0), (1, ['test_b'], 0), (2, [], 5)])
+def test_tl3b_shard_records_only_selected_nodes(tl3b_run, monkeypatch, index, selected, raw_status):
+    path, receipt, run = tl3b_run
+    monkeypatch.setenv('TEST_SHARD_INDEX', str(index))
+    monkeypatch.setenv('TEST_TOTAL_SHARDS', '3')
+    monkeypatch.setenv('TEST_SHARD_STATUS_FILE', str(receipt.parent / 'shard-status'))
+    assert run('def test_a(): pass\ndef test_b(): pass\n') == 0
+    doc = json.loads(receipt.read_text())
+    assert doc['assertion_fidelity'] == 'tl3b_native' and doc['session_complete'] is True
+    assert doc['exit_code'] == raw_status and doc['deselected'] == 2 - len(selected)
+    assert doc['outcomes'] == {path + '::' + name: 'pass' for name in selected}
+
+
+def test_tl3b_collection_failure(tl3b_run):
+    path, receipt, run = tl3b_run
+    run("raise RuntimeError('broken import')")
+    doc = json.loads(receipt.read_text())
+    assert doc['exit_code'] == 2 and doc['session_complete'] is False
+    assert doc['outcomes'] == {path + '::<collection>': 'error'}
+    assert doc['reasons'][0][:3] == [path + '::<collection>', 'collect', 'error']
+
+
+def test_tl3b_uses_the_report_published_after_a_gate_retry(tl3b_run, tmp_path):
+    path, receipt, run = tl3b_run
+    node = path + '::test_retry'
+    policy = tmp_path / 'project/tools/ci/gate_flaky.json'
+    policy.parent.mkdir(parents=True)
+    policy.write_text(json.dumps({node: {'issue': 1, 'reason': 'retry fixture'}}))
+    assert run("""
+        attempts = []
+        def test_retry():
+            attempts.append(1)
+            assert len(attempts) == 2
+    """) == 0
+    doc = json.loads(receipt.read_text())
+    assert doc['outcomes'] == {node: 'pass'} and doc['reasons'] == []
+    assert doc['session_complete'] is True and doc['exit_code'] == 0
+
+
+def test_tl3b_crash_before_session_finish(tl3b_run):
+    _, receipt, run = tl3b_run
+    assert run('import os\ndef test_crash(): os._exit(17)') == 17
+    doc = json.loads(receipt.read_text())
+    assert doc['schema'] == 'prismaquant.tl3b_outcomes.v1' and doc['assertion_fidelity'] == 'incomplete'
+    assert doc['exit_code'] == 17 and doc['session_complete'] is False
+    assert doc['outcomes'] == {} and doc['reasons'] == []
+
+
+def test_tl3b_only_publishes_in_bazel_outputs(tl3b_run, monkeypatch, tmp_path):
+    _, receipt, run = tl3b_run
+    monkeypatch.delenv('TEST_UNDECLARED_OUTPUTS_DIR')
+    assert run('def test_pass(): pass') == 0
+    assert not receipt.exists() and not (tmp_path / 'private' / receipt.name).exists()
+
+
+def test_tl3b_unhashable_xfail_setup_exception_does_not_crash(tl3b_run):
+    path, receipt, run = tl3b_run
+    assert run("""
+        from dataclasses import dataclass
+        import pytest
+
+        @dataclass(eq=True)
+        class UnhashableError(Exception):
+            code: int
+
+        @pytest.fixture
+        def broken():
+            raise UnhashableError(1)
+
+        @pytest.mark.xfail(raises=UnhashableError)
+        def test_xfail_setup(broken):
+            pass
+    """) == 0
+    doc = json.loads(receipt.read_text())
+    assert doc['session_complete'] is True and doc['outcomes'] == {path + '::test_xfail_setup': 'skip'}
+
+
+def test_tl3b_timeout_past_reason_cap_sets_timed_out(tl3b_run):
+    path, receipt, run = tl3b_run
+    assert run("""
+        import pytest
+
+        @pytest.mark.parametrize('i', range(105))
+        def test_many_skips(i):
+            pytest.skip('skip')
+
+        def test_late_timeout():
+            pytest.fail('Timeout (>300.0s) from pytest-timeout')
+    """) == 1
+    doc = json.loads(receipt.read_text())
+    assert len(doc['reasons']) == 100
+    assert doc.get('timed_out') is True
+    assert doc['outcomes'][path + '::test_late_timeout'] == 'fail'
+
+
 @pytest.mark.parametrize('mode', ['pr', 'main', 'fallback'])
 @pytest.mark.parametrize('checker,message', [
     ('full_shards.py', 'full target lists differ from live query; regenerate full_shards.py'),
