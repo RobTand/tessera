@@ -3,8 +3,7 @@
 pytest runs from the repository root with tests/conftest.py, pyproject.toml,
 the gate's environment, its collection plugin, its node-level quarantine and
 its per-test timeouts. The per-test budgets in tools/ci/gate_budget.json apply
-with gate_run's tolerance. A file Bazel shards runs one share of its tests,
-keeping the tests that share a module-scoped fixture together. After the run,
+with gate_run's tolerance. Each Bazel shard runs whole fixture groups. After the run,
 test.outputs/inventory.json records each node's outcome for parity, and the
 file's seconds; test.outputs/tl3b_outcomes.json records the native pytest
 outcomes envelope (prismaquant.tl3b_outcomes.v1) for TL3b. Per-test time
@@ -24,6 +23,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+from statistics import median
 import subprocess
 import sys
 import time
@@ -320,6 +320,10 @@ def main():
     if os.environ.get('TEST_TOTAL_SHARDS'):
         Path(os.environ['TEST_SHARD_STATUS_FILE']).touch()
         pytest_options += ['--gate-shard', os.environ['TEST_SHARD_INDEX'], os.environ['TEST_TOTAL_SHARDS']]
+        if measured := config.get('node_seconds'):
+            pytest_options += ['--gate-shard-costs', json.dumps([median(measured.values()), measured])]
+        elif config['slow']:
+            pytest_options += ['--gate-shard-costs', json.dumps([config['seconds'], config['slow']])]
     # The repository root, as gate_run passes it: gate_collect keeps only the
     # assigned file, and tests/conftest.py's collect_ignore applies, which a
     # file named on the command line would bypass.
