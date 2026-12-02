@@ -53,11 +53,15 @@ def test_batched_edges(terms, k):
     x[0, 1] = -0.0
     x[0, 0] = 2**-133
     x[1, :16] = torch.tensor([.25, .75, 1.25, 1.75] * 4)
-    x[1, 16] = 2688
-    x[2:] = torch.arange(6)[:, None] + 1
+    x[1, 14:17] = torch.tensor([6., -0., 2688.])
+    x[2:7] = torch.arange(5)[:, None] + 1
     a = quantize_nvfp4_multi_term_cuda(x.cuda(), terms)
     cpu = quantize_nvfp4_multi_term(x, terms)
     assert all(torch.equal(p.cpu(), ref) for p, ref in zip(a, cpu))
+    codes = a[0][0, 1].cpu()
+    assert codes[:2].tolist() == [0x20, 0x42]
+    assert codes[7:9].tolist() == [0x87, 0x07]
+    assert a[2][0, 7].item() == 1
     # Exact dyadic weight selects one input. Experts select different columns and signs.
     w = torch.eye(16, k).repeat(2, 1, 1)
     w[1] = -w[1].roll(16, dims=1)
