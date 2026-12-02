@@ -65,3 +65,51 @@ def test_stock_conversion_decision(change, monkeypatch):
                                                   activation_contract="e2m1_group16_ue4m3_dynamic_t2")
     else:
         assert binding is None
+
+
+def test_installed_method_runs_original_converter_once(monkeypatch, tmp_path):
+    import hashlib
+    import sys
+    from types import ModuleType
+    from tessera.serving import stock_nvfp4_t2 as adapter
+
+    path = tmp_path / "stock.py"
+    path.write_bytes(b"inspected stock fixture")
+    modules = tuple(ModuleType(name) for name in adapter._MODULES)
+    for module in modules:
+        module.__file__ = str(path)
+
+    class Stock:
+        is_monolithic = property(lambda self: True)
+
+        def process_weights_after_loading(self, layer):
+            layer.converted.append(layer.w13_weight_packed)
+            return "converted"
+
+        def get_fused_moe_quant_config(self, layer):
+            return "stock"
+
+        def apply(self, layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input):
+            return "stock"
+
+    Stock.process_weights_after_loading.__module__ = modules[0].__name__
+    setattr(modules[0], adapter._METHOD, Stock)
+    monkeypatch.setattr(adapter, "import_modules", lambda _: (modules, ""))
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    monkeypatch.setattr(adapter, "_IMAGE", adapter.InspectedInterface("fixture", (digest,) * len(modules)))
+    layer = SimpleNamespace(layer_name="experts", w13_weight_packed=object(), converted=[])
+    runner = SimpleNamespace(routed_experts=layer, shared_experts=object())
+    config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context={"experts": runner}))
+    monkeypatch.setitem(sys.modules, "vllm.config", SimpleNamespace(get_current_vllm_config=lambda: config))
+    monkeypatch.setitem(sys.modules, "vllm.forward_context", SimpleNamespace(get_forward_context=lambda: None))
+
+    assert adapter.install()
+    installed = Stock.process_weights_after_loading
+    assert adapter.install() and Stock.process_weights_after_loading is installed
+    method = Stock()
+    method.moe = object()
+    assert method.process_weights_after_loading(layer) == "converted"
+    assert layer.converted == [layer.w13_weight_packed]
+    assert method.is_monolithic and method.get_fused_moe_quant_config(layer) == "stock"
+    path.write_bytes(b"replaced stock binary")
+    assert not adapter.install()
