@@ -2054,7 +2054,7 @@ def _validate_allowable_rungs(entry: Mapping[str, Any], route: str, where: str) 
             f"{at}: range {rng} step {rstep} is not inside the reader's grid [{low}, {high}] "
             f"step {step}. An allowable rung is one the decoder reads.")
     ar, cap = _family_arity_cap(entry, where)
-    if rule["code_arity"] != ar or isinstance(rule["code_arity"], bool):
+    if type(rule["code_arity"]) is not int or rule["code_arity"] != ar:
         raise ValueError(
             f"{at}.code_arity is {rule['code_arity']!r}; grid {entry['grid']!r} codes {ar} "
             "weight(s) per code.  A reader resolves a rung to its run table as "

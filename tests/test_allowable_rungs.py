@@ -220,6 +220,8 @@ def test_an_unknown_rule_admits_nothing_and_is_refused(contract):
     ("evidence", ["/abs/path.md"], "repository path"),
     ("evidence", [], "evidence"),
     ("code_arity", 2, "code_arity"),
+    ("code_arity", 1.0, "code_arity"),
+    ("code_arity", True, "code_arity"),
 ])
 def test_a_malformed_rule_is_refused_by_name(contract, field, value, match):
     bad = copy.deepcopy(contract)
