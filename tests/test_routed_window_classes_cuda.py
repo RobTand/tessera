@@ -14,6 +14,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from tessera import routed_fused as rf
 from tessera.native_window_moe import PackedWindowMoeBundles, WindowUnitAxis
+from tessera.serving.native_ops import require_native_fp8_quant
 from tessera.window_gemm_grouped import prepare_grouped_window_gemm_from_soa
 from routed_fused_window_support import _sched
 from window_gemm_grouped_support import Expert
@@ -29,6 +30,8 @@ def _profiles(three=False):
 
 
 def _packed(family, *, three=False, device="cuda"):
+    if family == "e4m3" and device == "cuda":
+        require_native_fp8_quant("routed E4M3 class fixture")
     profiles = _profiles(three)
     qs = [(g, d) for start, end, g, d in profiles for _ in range(start, end)]
     stacks = []
