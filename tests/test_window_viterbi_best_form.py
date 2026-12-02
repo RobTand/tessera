@@ -1,16 +1,4 @@
-"""The best-form step returns the front-form's bytes on the board.
-
-``TESSERA_WINDOW_BEST_FORM`` substitutes the ``2^L`` front out of the step
-loop: the recurrence closes in the class minimum, so the front the reference
-writes every step exists only to be minimised away by the next one.  It is a
-machine knob and never the answer, which is a claim about bytes and is
-therefore tested as one -- states compared exactly, ``sse`` compared as the
-identical float, against BOTH the front-form fused path and the torch
-reference, at every rate the two spellings share.
-
-These are CUDA tests.  The best-form has no CPU path; ``encode.viterbi_window``
-routes CPU inputs to the reference either way.
-"""
+"""Compare the fused class-minimum recurrence to the torch reference on CUDA."""
 from __future__ import annotations
 
 import pytest
@@ -19,7 +7,7 @@ import torch
 from tessera import window_viterbi as wv
 from tessera.encode import viterbi_window
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(),
+pytestmark = pytest.mark.skipif(not wv.fused_available(),
                                 reason="the best-form step is a CUDA path")
 
 # (window_bits, rate, arity, rows, cols)
@@ -27,7 +15,7 @@ SHAPES = [
     (10, 2, 1, 64, 96),
     (10, 3, 2, 64, 96),
     (12, 3, 1, 128, 64),
-    (12, 4, 2, 64, 130),     # a width the batch loop must split
+    (12, 4, 2, 64, 130),     # partial column tiles
     (14, 3, 1, 64, 48),      # the production rate
     (14, 4, 1, 64, 48),      # the other production rate
     (14, 5, 1, 64, 48),      # E4-R1088's other rate at the production width
@@ -44,11 +32,7 @@ def _inputs(window_bits, rate, arity, rows, cols, seed):
     return targets, vectors, weights
 
 
-def _run(monkeypatch, best_form, targets, vectors, window_bits, rate, weights,
-         chunk, graph):
-    # The knob is read per call, but the plan cache is keyed on it, so a
-    # stale plan from the other spelling can never be replayed here.
-    monkeypatch.setenv(wv._BEST_FORM_ENV, "1" if best_form else "0")
+def _run(monkeypatch, targets, vectors, window_bits, rate, weights, chunk, graph):
     monkeypatch.setenv(wv._GRAPH_ENV, "1" if graph else "0")
     wv.window_plan_cache_clear()
     return viterbi_window(targets, vectors, window_bits, rate,
@@ -58,64 +42,32 @@ def _run(monkeypatch, best_form, targets, vectors, window_bits, rate, weights,
 @pytest.mark.parametrize("window_bits,rate,arity,rows,cols", SHAPES)
 @pytest.mark.parametrize("weighted", [False, True])
 @pytest.mark.parametrize("graph", [False, True])
-def test_the_best_form_returns_the_front_forms_bytes(monkeypatch, window_bits,
-                                                     rate, arity, rows, cols,
-                                                     weighted, graph):
+def test_the_best_form_returns_the_reference_bytes(monkeypatch, window_bits, rate,
+                                                   arity, rows, cols, weighted, graph):
     targets, vectors, weights = _inputs(window_bits, rate, arity, rows, cols,
                                         seed=window_bits * 10 + rate)
     w = weights if weighted else None
-    want_states, want_sse = _run(monkeypatch, False, targets, vectors,
-                                 window_bits, rate, w, 512, graph)
-    got_states, got_sse = _run(monkeypatch, True, targets, vectors,
-                               window_bits, rate, w, 512, graph)
-    assert torch.equal(got_states, want_states)
-    assert got_sse.hex() == want_sse.hex()
-
-
-@pytest.mark.parametrize("window_bits,rate,arity,rows,cols", SHAPES)
-def test_the_best_form_returns_the_reference_bytes(monkeypatch, window_bits,
-                                                   rate, arity, rows, cols):
-    """The front-form is already pinned to the reference; pin this one too.
-
-    Comparing only against the fused path would let a shared defect pass, so
-    the definition gets its own assertion.
-    """
-    targets, vectors, weights = _inputs(window_bits, rate, arity, rows, cols,
-                                        seed=99 + window_bits)
     want_states, want_sse = viterbi_window(targets, vectors, window_bits, rate,
-                                           weights=weights, chunk=512,
-                                           impl="reference")
-    got_states, got_sse = _run(monkeypatch, True, targets, vectors,
-                               window_bits, rate, weights, 512, False)
+                                           weights=w, chunk=512, impl="reference")
+    got_states, got_sse = _run(monkeypatch, targets, vectors, window_bits, rate, w, 512, graph)
     assert torch.equal(got_states, want_states)
     assert got_sse.hex() == want_sse.hex()
 
 
-@pytest.mark.parametrize("window_bits,rate", [(12, 3), (14, 3), (14, 4), (14, 5)])
-def test_the_best_form_holds_more_columns_in_the_same_budget(monkeypatch,
-                                                             window_bits, rate):
-    """The width is the lever, so the width is what the test asserts.
-
-    The byte saving per step is arithmetic; what it buys is that the same L2
-    budget admits ``FAN`` times as many columns, which is more blocks over the
-    same serial chain.  A speed claim needs a measurement, but the shape claim
-    does not, and it is the one that would silently regress.
-    """
-    size = 1 << window_bits
-    low = size >> rate
-    dev = torch.device("cuda")
-    _, front_width, _ = wv._layout(dev, size, 4096, 512, size)
-    _, best_width, _ = wv._layout(dev, size, 4096, 512, low)
-    assert best_width >= front_width
-    # Capped by ``nmax`` = min(chunk, cols), never by the budget alone.
-    assert best_width == min(512, front_width * (1 << rate))
-
-
-@pytest.mark.parametrize("raw", ["2", "yes", "true", "-1"])
-def test_the_knob_refuses_a_value_it_cannot_mean(monkeypatch, raw):
-    monkeypatch.setenv(wv._BEST_FORM_ENV, raw)
-    with pytest.raises(ValueError, match=wv._BEST_FORM_ENV):
-        wv._resolve_best_form()
+def test_default_encode_carries_only_class_minima(monkeypatch):
+    """Check the scratch used by a real encode and compare its bytes to torch."""
+    monkeypatch.setenv(wv._GRAPH_ENV, "1")
+    wv.window_plan_cache_clear()
+    window_bits, rate = 10, 3
+    targets, vectors, weights = _inputs(window_bits, rate, 2, 64, 96, seed=483)
+    args = targets, vectors, window_bits, rate
+    states, sse = viterbi_window(*args, weights=weights)
+    reference, reference_sse = viterbi_window(*args, weights=weights, impl="reference")
+    assert torch.equal(states, reference)
+    assert sse.hex() == reference_sse.hex()
+    plan, = wv._window_maps()[0].values()
+    for scratch in (plan.cur, plan.nxt):
+        assert scratch.shape == (plan.width, 1 << (window_bits - rate))
 
 
 def _tied_inputs(window_bits, rate, arity, rows, cols, seed):
@@ -138,17 +90,13 @@ def _tied_inputs(window_bits, rate, arity, rows, cols, seed):
 
 @pytest.mark.parametrize("window_bits,rate,arity,rows,cols", SHAPES)
 @pytest.mark.parametrize("weighted", [False, True])
-def test_the_best_form_breaks_ties_where_the_front_form_breaks_them(
+def test_the_best_form_breaks_ties_where_the_reference_breaks_them(
         monkeypatch, window_bits, rate, arity, rows, cols, weighted):
     targets, vectors, weights = _tied_inputs(window_bits, rate, arity, rows,
                                              cols, seed=7 + window_bits)
     w = weights if weighted else None
-    want_states, want_sse = _run(monkeypatch, False, targets, vectors,
-                                 window_bits, rate, w, 512, False)
-    got_states, got_sse = _run(monkeypatch, True, targets, vectors,
+    got_states, got_sse = _run(monkeypatch, targets, vectors,
                                window_bits, rate, w, 512, False)
-    assert torch.equal(got_states, want_states)
-    assert got_sse.hex() == want_sse.hex()
     ref_states, ref_sse = viterbi_window(targets, vectors, window_bits, rate,
                                          weights=w, chunk=512, impl="reference")
     assert torch.equal(got_states, ref_states)
@@ -185,17 +133,39 @@ def test_the_best_form_holds_on_a_batch_the_chunk_does_not_divide(monkeypatch,
     want_states, want_sse = viterbi_window(targets, vectors, window_bits, rate,
                                            weights=weights, chunk=chunk,
                                            impl="reference")
-    got_states, got_sse = _run(monkeypatch, True, targets, vectors,
+    got_states, got_sse = _run(monkeypatch, targets, vectors,
                                window_bits, rate, weights, chunk, True)
     assert torch.equal(got_states, want_states)
     assert got_sse.hex() == want_sse.hex()
 
 
+@pytest.mark.parametrize("graph", [False, True])
+def test_short_last_batch_keeps_its_column_offset(monkeypatch, graph):
+    window_bits, rate = 12, 3
+    targets, table, weights = _inputs(window_bits, rate, 2, 64, 130, seed=483)
+    low = 1 << (window_bits - rate)
+    monkeypatch.setattr(wv, "_L2_BUDGET", 48 * 2 * low * 4)
+    observed = []
+    layout = wv._layout
+
+    def record_batches(*args):
+        nmax, width, batches = layout(*args)
+        observed.extend(batches)
+        return nmax, width, batches
+
+    monkeypatch.setattr(wv, "_layout", record_batches)
+    states, sse = _run(monkeypatch, targets, table, window_bits, rate, weights, 113, graph)
+    assert observed == [(0, 0, 48), (48, 48, 48), (96, 96, 17), (113, 0, 17)]
+    ref, ref_sse = viterbi_window(targets, table, window_bits, rate, weights,
+                                  chunk=113, impl="reference")
+    assert torch.equal(states, ref)
+    assert sse.hex() == ref_sse.hex()
+
+
 @pytest.mark.parametrize("rows,cols", [(0, 8), (0, 513), (64, 0), (0, 0)])
-@pytest.mark.parametrize("best_form", [False, True])
 @pytest.mark.parametrize("graph", [False, True])
 def test_an_empty_problem_answers_like_the_reference_without_launching(
-    monkeypatch, rows, cols, best_form, graph
+    monkeypatch, rows, cols, graph
 ):
     """Zero rows with positive columns is legal input, and it faulted.
 
@@ -204,7 +174,7 @@ def test_an_empty_problem_answers_like_the_reference_without_launching(
     where ``_init_best`` stored back step 0 into a back of shape
     ``[nmax, 0, LOW]`` and ``_final_best`` would have read step -1.  That is
     an illegal access, not a wrong number: it takes the CUDA context down
-    for the process.  The front form survived the same input by luck.
+    for the process.
 
     ``cols == 0`` is here for the same reason from the other side: the batch
     descriptor list is empty, so a forced-graph call had nothing to replay.
@@ -216,7 +186,7 @@ def test_an_empty_problem_answers_like_the_reference_without_launching(
 
     ref_states, ref_sse = viterbi_window(targets, vectors, 12, 3,
                                          weights=weights, impl="reference")
-    states, sse = _run(monkeypatch, best_form, targets, vectors, 12, 3,
+    states, sse = _run(monkeypatch, targets, vectors, 12, 3,
                        weights, 512, graph)
 
     assert states.shape == ref_states.shape == (rows, cols)
@@ -229,7 +199,6 @@ def test_an_empty_problem_answers_like_the_reference_without_launching(
 @pytest.mark.parametrize("unroll", ["0", "32"])
 @pytest.mark.parametrize("third_code", [2.0, 1e20], ids=["all_nan", "finite_successor"])
 def test_first_nan_predecessor_keeps_state_zero(monkeypatch, unroll, third_code):
-    monkeypatch.setenv(wv._BEST_FORM_ENV, "1")
     monkeypatch.setenv(wv._SCAN_UNROLL_ENV, unroll)
     targets = torch.tensor([0., 1e20, 0., 0.], device="cuda")[:, None]
     weights = torch.tensor([1., 0., 1., 1.], device="cuda")[:, None]

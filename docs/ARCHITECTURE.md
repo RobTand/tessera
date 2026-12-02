@@ -6215,11 +6215,33 @@ throughput of fused `B=8` (`docs/measurements/tessera486-fused-lut-2026-09-15.md
 The fused window Viterbi computes tile offsets and stride products in signed
 64-bit arithmetic. A column's traceback stride is `steps * low` elements (e.g.
 at `L=16, R=4`, column 256 × 8,388,608 bytes reaches `2^31`).
-The fused window body is tiled over an L2-bounded column width
-(`window_viterbi._layout`, width 32 at L=14), so a wider call there is more
-tiles of the same width and the gain is per-call overhead only; the numbers
-are in `docs/measurements/tessera385-batched-ldlq-2026-09-06.md`. Two things
-the batch made necessary: the per-(block, rate) column index is computed once
+The fused CUDA window Viterbi carries one fp32 cost per predecessor class and column.
+The L2 budget holds two buffers of `2^(L-R)` floats per column. Only the last step writes all state costs.
+Each class keeps its first predecessor unless a later cost is strictly smaller.
+A first NaN therefore keeps its state. Torch can choose a later NaN after finite inputs overflow (#2150).
+
+The scan maps adjacent classes to warp lanes. Its tile shrinks when the work per SM is less than one warp.
+It packs columns when the batch has enough columns for every SM.
+On a 48-SM GB10, a 32-column R7 call uses 128 programs. A wide call can fit 512 columns per batch.
+
+The table compares the master front-form with this default on GB10 at L=14 and 1,792 rows.
+Each LDLQ encode used one 1,024-column unit, 32-column blocks and four refit passes.
+All states and SSE matched. Each timing block had power samples at both ends.
+
+| Call | R | Front (s) | Best (s) | Speedup | Work/J ratio |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Viterbi, 32 columns | 4 | 0.00909 | 0.00457 | 1.99× | 1.61× |
+| Viterbi, 32 columns | 5 | 0.00891 | 0.00495 | 1.80× | 1.75× |
+| Viterbi, 32 columns | 7 | 0.01329 | 0.00707 | 1.88× | 2.57× |
+| Viterbi, 1024 columns | 7 | 0.41418 | 0.06543 | 6.33× | 5.39× |
+| Batch-1 LDLQ | 4 | 1.17705 | 0.60245 | 1.95× | 1.70× |
+| Batch-1 LDLQ | 5 | 1.14727 | 0.67483 | 1.70× | 1.78× |
+| Batch-1 LDLQ | 7 | 1.71445 | 0.91948 | 1.86× | 2.71× |
+
+Flux `f5zmKfDB8wy` recorded these default-path runs.
+[Tile screen and method](measurements/tessera-window-viterbi-tiles-2026-12-02.md)
+
+The batch made two changes necessary. The encoder computes the per-(block, rate) column index once
 from the schedule instead of a `torch.nonzero` sync per block per pass, and a
 wide window call now keeps a persistent plan like a narrow one -- under the
 old six-batch rule every batched LDLQ block would have captured a fresh graph

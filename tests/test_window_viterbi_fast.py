@@ -386,7 +386,7 @@ def test_the_crossover_is_movable_for_a_box_whose_crossover_differs(monkeypatch)
 # class-minimum scan's flat unroll spilled 690 bytes per thread at R = 8 and
 # nothing at R <= 7, and 690 bytes of local memory inside a serial dependent
 # chain ran 9.1x SLOWER than the reference the kernel exists to replace.
-# ``window_viterbi._scan_unroll`` spells the scan as a runtime loop instead.
+# ``window_viterbi._resolve_scan_unroll`` spells the scan as a runtime loop instead.
 #
 # These pin the mechanism, not the clock.  A wall-clock assertion would be a
 # flake on a shared box; a spill count is a property of the compiled kernel and
@@ -394,7 +394,7 @@ def test_the_crossover_is_movable_for_a_box_whose_crossover_differs(monkeypatch)
 
 
 def _compiled_step(L, rate, arity=1):
-    """The ``_step`` kernel a real encode launches, after it has launched.
+    """The class-minimum kernel a real encode launches, after it has launched.
 
     ``n_regs``/``n_spills`` are populated on the ``CompiledKernel`` the launch
     returns, so this wraps the module's kernel handle rather than reaching into
@@ -420,12 +420,10 @@ def _compiled_step(L, rate, arity=1):
     torch.manual_seed(0)
     targets = torch.randn(64, 64, device="cuda")
     vectors = torch.randn(1 << L, arity, device="cuda")
-    # The cache holds every kernel the plan launches (the step family and the
-    # best-form trio); only the step is spied on, and the whole tuple goes
-    # back, or a later test in this process unpacks a truncated cache.
+    window_viterbi.window_plan_cache_clear()
     kernels = window_viterbi._kernels()
-    spy = _Spy(kernels[0])
-    window_viterbi._CACHE["k"] = (spy, *kernels[1:])
+    spy = _Spy(kernels.step)
+    window_viterbi._CACHE["k"] = kernels._replace(step=spy)
     try:
         viterbi_window(targets, vectors, L, rate, impl="fused")
     finally:
