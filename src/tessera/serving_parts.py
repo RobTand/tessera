@@ -230,6 +230,12 @@ def export_identity(source: Path, options: dict, runtime_image: str, root: Path,
 NATIVE_WINDOW_BITS = 14
 
 
+def require_resident_pricing_backend(backend: str) -> None:
+    if type(backend) is not str or backend != "cuda":
+        raise ValueError(f"resident pricing for backend {backend!r} ({type(backend).__name__}) is unavailable. "
+                         "Use the string 'cuda'.")
+
+
 def _require_native_window_bits(window_bits: int, context: str) -> int:
     bits = int(window_bits)
     if bits != NATIVE_WINDOW_BITS:
@@ -239,7 +245,8 @@ def _require_native_window_bits(window_bits: int, context: str) -> int:
 
 def dense_resident_bytes_resident_mode(family: str, rows: int, cols: int,
                                      *, trellis_table_bytes: int = 0,
-                                     native_roles=None, decoder: str = "native") -> int:
+                                     native_roles=None, decoder: str = "native",
+                                     backend: str = "cuda") -> int:
     """Persistent tensors of the selected dense decoder, including row scales.
 
     Native window roles carry their verified wire rates/window width and the
@@ -250,6 +257,7 @@ def dense_resident_bytes_resident_mode(family: str, rows: int, cols: int,
     The old expanded tensor formula is available only for an explicitly named
     reference decoder; missing native layout must never silently price it.
     """
+    require_resident_pricing_backend(backend)
     if family == "TESSERA_NVFP4":
         if decoder == "torch_window":
             return rows * cols // 2 + rows * cols // 16 + 4 + trellis_table_bytes
@@ -316,7 +324,7 @@ def dense_resident_bytes_resident_mode(family: str, rows: int, cols: int,
 
 
 def routed_window_unit_resident_bytes(family: str, rows: int, cols: int, rates,
-                                      *, window_bits: int, tile_rows: int) -> int:
+                                      *, window_bits: int, tile_rows: int, backend: str = "cuda") -> int:
     """Retained native words, weight scales, init and has_init for one unit.
 
     Packed words use the existing padded-tile layout. Raw run tables,
@@ -325,6 +333,7 @@ def routed_window_unit_resident_bytes(family: str, rows: int, cols: int, rates,
     table and launch descriptors are priced by routed_fused_unit_bytes.
     Tensor-parallel cuts price the rank-local rows or columns as before.
     """
+    require_resident_pricing_backend(backend)
     if family not in ("TESSERA_BF16", "TESSERA_FP8", "TESSERA_NVFP4"):
         raise ValueError(f"no native routed accounting for family {family!r}")
     rows, cols, tile = int(rows), int(cols), int(tile_rows)
@@ -346,17 +355,19 @@ def routed_window_unit_resident_bytes(family: str, rows: int, cols: int, rates,
     return words + rows * 4 + cols * 4 + 4  # weight scales, init, has_init
 
 
-def routed_window_part_resident_bytes(experts: int) -> int:
+def routed_window_part_resident_bytes(experts: int, *, backend: str = "cuda") -> int:
     """The per-part ``run_off`` the E2M1 lane retains: ``[E + 1]`` int64,
     since ``torch.cumsum`` promotes the int32 run counts it sums
     (``WindowUnitAxis.finish``).  The FP8/BF16 class dispatcher retires it."""
+    require_resident_pricing_backend(backend)
     if int(experts) <= 0:
         raise ValueError("a routed stack needs at least one expert")
     return 8 * (int(experts) + 1)
 
 
-def routed_fused_table_bytes(window_bits: int, *, element_bytes: int) -> int:
+def routed_fused_table_bytes(window_bits: int, *, element_bytes: int, backend: str = "cuda") -> int:
     """Price the selected native table without a tensor-runtime dependency."""
+    require_resident_pricing_backend(backend)
     if type(element_bytes) is not int or element_bytes not in (1, 2):
         raise ValueError("native routed table element_bytes must be 1 or 2")
     bits = _require_native_window_bits(window_bits, "native routed table")
@@ -381,7 +392,7 @@ ROUTED_FUSED_BDESC_INTS = 12
 
 
 def routed_fused_unit_bytes(window_bits: int, cols: int, *, family: str = "TESSERA_FP8",
-                            table_element_bytes: "int | None" = None) -> int:
+                            table_element_bytes: "int | None" = None, backend: str = "cuda") -> int:
     """Price native launch tables beside one projection bundle.
 
     FP8 and BF16: what ``FusedRoutedWindowMoE.resident_bytes`` publishes per
@@ -392,6 +403,7 @@ def routed_fused_unit_bytes(window_bits: int, cols: int, *, family: str = "TESSE
     E2M1 uses the bundle code table directly. It adds a run pair, one
     descriptor per 64 columns and one FP32 epilogue ratio.
     """
+    require_resident_pricing_backend(backend)
     cols = int(cols)
     if family == "TESSERA_NVFP4":
         _require_native_window_bits(window_bits, "invalid fused E2M1 window geometry")
@@ -401,7 +413,8 @@ def routed_fused_unit_bytes(window_bits: int, cols: int, *, family: str = "TESSE
     if cols <= 0 or cols % ROUTED_FUSED_BLOCK_COLS:
         raise ValueError(f"the fused routed lane reads whole {ROUTED_FUSED_BLOCK_COLS}-column "
                          f"blocks; {cols} columns are not")
-    return (routed_fused_table_bytes(window_bits, element_bytes=table_element_bytes) + 4 * ROUTED_FUSED_RUN_PAIR_INTS
+    return (routed_fused_table_bytes(window_bits, element_bytes=table_element_bytes, backend=backend)
+            + 4 * ROUTED_FUSED_RUN_PAIR_INTS
             + 4 * ROUTED_FUSED_BDESC_INTS * (cols // ROUTED_FUSED_BLOCK_COLS))
 
 
