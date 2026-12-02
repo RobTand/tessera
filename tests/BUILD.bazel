@@ -17874,6 +17874,7 @@ ts_py_library(
         "//src/tessera:routed_class_dispatch",
         "//src/tessera:routed_fused",
         "//src/tessera:two_term_fp8",
+        "//src/tessera:two_term_fp8_cuda",
     ],
 )
 

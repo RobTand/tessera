@@ -232,3 +232,40 @@ def test_r2_through_r5_dump_and_gemm_parity(mode, route_tiles, parts, two_term):
                 err = 6 * torch.finfo(torch.float32).eps * want.abs()
                 assert (out[yrow] >= (want - err).float().bfloat16()).all()
                 assert (out[yrow] <= (want + err).float().bfloat16()).all()
+
+
+def test_prepare_input_dispatch_and_packed_bytes(monkeypatch):
+    from unittest.mock import patch
+    from tessera import two_term_fp8, two_term_fp8_cuda
+
+    kernel = RegDirectClassKernel(1, 1, "cuda", two_term_act=True)
+    gen = torch.Generator(device="cuda").manual_seed(2042)
+    x = torch.randn(3, 32, dtype=torch.bfloat16, device="cuda", generator=gen)
+
+    def check(t, fused):
+        with (
+            patch.object(two_term_fp8_cuda, "quantize_e4m3_two_term_packed",
+                         wraps=two_term_fp8_cuda.quantize_e4m3_two_term_packed) as packed,
+            patch.object(two_term_fp8, "quantize_e4m3_two_term",
+                         wraps=two_term_fp8.quantize_e4m3_two_term) as eager,
+        ):
+            codes, scales = kernel.prepare_input(t, None, len(t), "e4m3", t.device)
+            if fused:
+                packed.assert_called_once()
+                assert packed.call_args.kwargs == {"pad_zero_row": True}
+                eager.assert_not_called()
+            else:
+                packed.assert_not_called()
+                eager.assert_called_once_with(t)
+        hi, sh, lo, sl = two_term_fp8.quantize_e4m3_two_term(t)
+        expected = torch.stack((rr.with_zero_row(hi), rr.with_zero_row(lo)))
+        assert (codes.dtype, scales.dtype) == (hi.dtype, sh.dtype)
+        assert torch.equal(codes.view(torch.uint8), expected.view(torch.uint8))
+        assert torch.equal(scales.view(torch.int32), torch.stack((sh, sl)).view(torch.int32))
+
+    for t in (x, x.T, x._neg_view()):
+        check(t, True)
+    for t in (x[:0], x.cpu()._neg_view()):
+        check(t, False)
+    monkeypatch.setattr(torch.version, "hip", "test")
+    check(x, False)
