@@ -6,6 +6,7 @@ decide whether that kernel is ever called.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import re
 import runpy
 from pathlib import Path
@@ -149,6 +150,83 @@ def test_decline_shape_norm_and_device():
     assert mf.decline_reason(**args, kernels=kernels, deep_gemm=dg) == "no fused norm"
     # Every check above passes on these; host tensors are not the kernel's.
     assert "device" in mf.decline_reason(**_call_tensors(64), kernels=kernels, deep_gemm=dg)
+
+
+class _CudaTensor(torch.Tensor):
+    """Use real CPU storage and model the device at the launch boundary."""
+
+    is_cuda = True
+    device = torch.device("cuda:1")
+
+
+@pytest.mark.parametrize("name", ["x", "residual", "fn", "norm_weight"])
+def test_contiguous_vector_input_requires_16_byte_alignment(name):
+    kernels, dg = _deps(None)
+    args = _call_tensors(1)
+    args.update({k: v.as_subclass(_CudaTensor) for k, v in args.items() if isinstance(v, torch.Tensor)})
+    assert mf.decline_reason(**args, kernels=kernels, deep_gemm=dg) is None
+    original = args[name]
+    shifted = torch.empty(original.numel() + 1, dtype=original.dtype)[1:].view(original.shape)
+    args[name] = shifted.as_subclass(_CudaTensor)
+    assert shifted.is_contiguous() and shifted.data_ptr() % 16
+    reason = mf.decline_reason(**args, kernels=kernels, deep_gemm=dg)
+    assert reason and name in reason
+
+
+@pytest.fixture
+def launch_mhc(monkeypatch):
+    kernels, _ = _deps(None)
+    args = _call_tensors(33)
+    args["residual"] = args["residual"].as_subclass(_CudaTensor)
+    empty = torch.empty
+    monkeypatch.setattr(torch, "empty", lambda shape, **kw: empty(shape, **(kw | {"device": "cpu"})))
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda dev: SimpleNamespace(cuda_stream=123))
+    active = torch.device("cuda:0")
+
+    @contextmanager
+    def device(selected):
+        nonlocal active
+        previous, active = active, selected
+        try:
+            yield
+        finally:
+            active = previous
+
+    monkeypatch.setattr(torch.cuda, "device", device)
+    launches = []
+    lib = SimpleNamespace(launch=lambda params, grid, stream: launches.append((active, grid, params.clocks)))
+
+    def launch(clocks):
+        mf.fused_post_pre(lib, kernels, **args, rms_eps=1e-5, hc_pre_eps=1e-6,
+                          hc_sinkhorn_eps=1e-6, hc_post_mult_value=2., norm_eps=1e-5,
+                          grid=1, tile=16, clocks=clocks)
+        return launches
+
+    return launch
+
+
+@pytest.mark.parametrize("invalid", ["short", "dtype", "strided", "alignment", "cpu", "device", "object"])
+def test_clocks_refused_before_launch(launch_mhc, invalid):
+    # 33 tokens at tile height 16 require 15 timestamps, even with one CTA.
+    values = torch.empty(30, dtype=torch.int64)
+    class OtherDevice(_CudaTensor):
+        device = torch.device("cuda:0")
+    clocks = {
+        "short": values[:14].as_subclass(_CudaTensor),
+        "dtype": values.float().as_subclass(_CudaTensor),
+        "strided": values[::2].as_subclass(_CudaTensor),
+        "alignment": torch.frombuffer(bytearray(121), dtype=torch.int64, offset=1).as_subclass(_CudaTensor),
+        "cpu": values,
+        "device": values.as_subclass(OtherDevice),
+        "object": object(),
+    }[invalid]
+    with pytest.raises(ValueError, match="clocks"):
+        launch_mhc(clocks)
+
+
+def test_launch_uses_residual_device_with_exact_clock_capacity(launch_mhc):
+    clocks = torch.empty(15, dtype=torch.int64).as_subclass(_CudaTensor)
+    assert launch_mhc(clocks) == [(clocks.device, 1, clocks.data_ptr())]
 
 
 class _Op:
