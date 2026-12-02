@@ -72,7 +72,7 @@ from collections import Counter
 from types import SimpleNamespace
 from typing import Any
 
-from .glm53_prefill import is_glm5next
+from .glm53_interface import GLM5NEXT_ARCHITECTURES, is_glm5next
 from .graph_equivalence import (EAGER_IR_OPS, branch_bound, branch_capture_bounds,
                                 graph_mode, num_draft_tokens, op_implementation_gap,
                                 padded_families)
@@ -237,7 +237,6 @@ def install_operator_pin() -> bool:
         from vllm.model_executor.models.config import MODELS_CONFIG_MAP, VerifyAndUpdateConfig
     except Exception:  # noqa: BLE001 - no vLLM, or a vLLM without the hook: nothing to pin
         return False
-    from .glm53_prefill import GLM5NEXT_ARCHITECTURES
 
     for arch in sorted(GLM5NEXT_ARCHITECTURES):
         previous = MODELS_CONFIG_MAP.get(arch)

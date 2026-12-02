@@ -16,7 +16,7 @@ import pytest
 import torch
 
 from tessera.serving import contract, ext, flags
-from tessera.serving import glm53_prefill as gp
+from tessera.serving import glm53_interface, glm53_prefill as gp
 from tessera.serving import mhc_fusion as mf
 
 
@@ -294,7 +294,7 @@ def _install_modules(monkeypatch, *, incompatible=False):
     monkeypatch.setenv(mf.FLAG, "1")
     config = SimpleNamespace(model_config=SimpleNamespace(
         hf_config=SimpleNamespace(architectures=["Glm5NextForCausalLM"])))
-    monkeypatch.setattr(gp, "is_glm5next", lambda c: True)
+    monkeypatch.setattr(glm53_interface, "is_glm5next", lambda c: True)
     return config, Layer, modules
 
 

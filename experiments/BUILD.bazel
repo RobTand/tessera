@@ -1949,7 +1949,7 @@ ts_py_library(
     deps = [
         "//src/tessera:__init__",
         "//src/tessera:serving/__init__",
-        "//src/tessera:serving/glm53_prefill_cycle",
+        "//src/tessera:serving/mhc_fusion",
         ":mhc/mhc_probe",
         ":routed_pair_oracle",
     ],
@@ -1963,7 +1963,7 @@ ts_py_library(
     deps = [
         "//src/tessera:__init__",
         "//src/tessera:serving/__init__",
-        "//src/tessera:serving/glm53_prefill_cycle",
+        "//src/tessera:serving/glm53_prefill",
         ":box_power_window",
         ":kda/conv_gate",
         ":kda/conv_progress",
@@ -1980,7 +1980,7 @@ ts_py_library(
     deps = [
         "//src/tessera:__init__",
         "//src/tessera:serving/__init__",
-        "//src/tessera:serving/glm53_prefill_cycle",
+        "//src/tessera:serving/glm53_prefill",
         "//src/tessera:serving/sp_tile_overlap",
         ":bench_native_moe_operator_cycle",
         ":mhc/mhc_probe",
@@ -2937,7 +2937,7 @@ ts_py_library(
     deps = [
         "//src/tessera:__init__",
         "//src/tessera:serving/__init__",
-        "//src/tessera:serving/glm53_prefill_cycle",
+        "//src/tessera:serving/mhc_fusion",
     ],
 )
 

@@ -1505,7 +1505,7 @@ ts_py_library(
         ":serving/compile_identity",
         ":serving/glm53_empty_rope",
         ":serving/glm53_graphs",
-        ":serving/glm53_prefill_cycle",
+        ":serving/glm53_prefill",
         ":serving/glm53_shared_fold",
         ":serving/head_route",
         ":serving/lane",
@@ -1684,8 +1684,20 @@ ts_py_library(
     deps = [
         ":__init__",
         ":serving/__init__",
-        ":serving/glm53_prefill_cycle",
+        ":serving/glm53_interface",
         ":serving/graph_equivalence",
+        ":serving/stock_interface",
+    ],
+)
+
+ts_py_library(
+    name = "serving/glm53_interface",
+    srcs = [
+        "serving/glm53_interface.py",
+    ],
+    deps = [
+        ":__init__",
+        ":serving/__init__",
         ":serving/stock_interface",
     ],
 )
@@ -1705,24 +1717,17 @@ ts_py_library(
 )
 
 ts_py_library(
-    name = "serving/glm53_prefill_cycle",
+    name = "serving/glm53_prefill",
     srcs = [
         "serving/glm53_prefill.py",
-        "serving/mhc_fusion.py",
-    ],
-    data = [
-        "serving/csrc/mhc_fused.cu",
     ],
     deps = [
         ":__init__",
-        ":dev_mode",
-        ":load_built",
         ":serving/__init__",
-        ":serving/backend",
-        ":serving/contract",
-        ":serving/ext",
         ":serving/flags",
+        ":serving/glm53_interface",
         ":serving/method_rebuild",
+        ":serving/mhc_fusion",
         ":serving/stock_interface",
     ],
 )
@@ -1799,6 +1804,28 @@ ts_py_library(
     name = "serving/method_rebuild",
     srcs = [
         "serving/method_rebuild.py",
+    ],
+)
+
+ts_py_library(
+    name = "serving/mhc_fusion",
+    srcs = [
+        "serving/mhc_fusion.py",
+    ],
+    data = [
+        "serving/csrc/mhc_fused.cu",
+    ],
+    deps = [
+        ":__init__",
+        ":dev_mode",
+        ":load_built",
+        ":serving/__init__",
+        ":serving/backend",
+        ":serving/contract",
+        ":serving/ext",
+        ":serving/flags",
+        ":serving/glm53_interface",
+        ":serving/stock_interface",
     ],
 )
 
@@ -2085,7 +2112,7 @@ ts_py_library(
     deps = [
         ":__init__",
         ":serving/__init__",
-        ":serving/glm53_prefill_cycle",
+        ":serving/glm53_prefill",
         ":serving/stock_interface",
     ],
 )

@@ -190,6 +190,12 @@ def test_export_and_producer_modules_have_no_import_cycle(head):
     assert not modules, f"missing graph nodes: {sorted(modules)}"
 
 
+def test_tessera_source_has_no_import_cycles(head):
+    cycles = sorted(sorted(component) for component in head['components']
+                    if len(component) > 1 and any(path.startswith('src/tessera/') for path in component))
+    assert not cycles, f"Unexpected src/tessera import cycles: {cycles}"
+
+
 def test_conftest_reach_is_a_ratcheted_edge_group(head):
     """A new source module in conftest's reach puts it under every test."""
     group = head['edge_groups']['conftest_source']
