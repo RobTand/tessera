@@ -16870,10 +16870,7 @@ ts_py_library(
         "test_rdna_quant_contract.py",
     ],
     data = [
-        "//src/tessera:serving/csrc/rdna_quant.cu",
-        "//src/tessera:serving/csrc/rdna_quant.cuh",
-        "//src/tessera:serving/csrc/rdna_wmma.cuh",
-        "//src/tessera:serving/runtime_contract.json",
+        "//src/tessera:files",
         "csrc/test_rdna_primitives.hip",
     ],
     deps = [
