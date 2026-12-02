@@ -60,3 +60,16 @@ def test_reference_uses_fp32_with_fp64_default():
     finally:
         torch.set_default_dtype(old)
     assert all(torch.equal(p, v) for p, v in zip(before, after))
+
+
+def test_direct_bf16_rounding_at_midpoints():
+    from tessera.multi_term_nvfp4 import round_fp64_to_bf16
+
+    mid = torch.tensor([1 + 1/256, 1 + 3/256, 2**-134], dtype=torch.float64)
+    above = torch.nextafter(mid, torch.full_like(mid, torch.inf))
+    below = torch.nextafter(mid, torch.zeros_like(mid))
+    values = torch.stack((below, mid, above))
+    expected = torch.tensor([[1, 1+1/128, 0], [1, 1+2/128, 0], [1+1/128, 1+2/128, 2**-133]],
+                            dtype=torch.bfloat16)
+    for sign in (-1, 1):
+        assert torch.equal(round_fp64_to_bf16(sign*values), sign*expected)
