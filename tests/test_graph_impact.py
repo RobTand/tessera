@@ -1,8 +1,10 @@
 """Test the merge-base comparison and the replay of test selection (#1588)."""
 import hashlib
-import importlib.util
+import importlib
 import json
+import multiprocessing
 import os
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -10,16 +12,11 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def _load(name, path):
-    spec = importlib.util.spec_from_file_location(name, ROOT / path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
 @pytest.fixture(scope='module')
 def tessera():
-    return _load('graph_impact_tessera', 'tools/ci/graph_impact_tessera.py')
+    with pytest.MonkeyPatch.context() as patch:
+        patch.syspath_prepend(str((ROOT / 'tools/ci/graph_impact_tessera.py').parent))
+        yield importlib.import_module('graph_impact_tessera')
 
 
 @pytest.fixture(scope='module')
@@ -27,10 +24,73 @@ def head(tessera):
     return tessera.measure_tree(ROOT)
 
 
+def _paired_measure(pipe, measure, args):
+    with pipe:
+        pipe.send('ready')
+        assert pipe.poll(60) and pipe.recv() == 'ready', 'the other measurement never started'
+        return measure(*args)
+
+
+def test_check_measures_both_trees_together(tessera, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(tessera, 'ROOT', tmp_path)
+    baseline = tmp_path / tessera.BASELINE
+    baseline.parent.mkdir(parents=True)
+    (tmp_path / tessera.graph.CONFTEST).touch()
+    (tmp_path / 'pyproject.toml').write_text('')
+    test = tmp_path / 'tests/test_probe.py'
+    test.write_text('def test_probe(): pass\n')
+    tool = tmp_path / 'tools/probe_helper.py'
+    tool.parent.mkdir()
+    tool.write_text('VALUE = 1\n')
+    git = tessera._git
+    git(tmp_path, 'init', '-q')
+    baseline.write_text(json.dumps(tessera.core.baseline_record(tessera.measure_tree(tmp_path))))
+    git(tmp_path, 'add', '.')
+    git(tmp_path, '-c', 'user.name=Test', '-c', 'user.email=test@localhost', 'commit', '-qm', 'base')
+    test.write_text('import probe_helper\n')
+    base = tessera.measure_commit(tmp_path, 'HEAD')
+    live = tessera.measure_tree(tmp_path)
+    assert base['reach'] != live['reach']
+
+    def unavailable(**kwargs):
+        raise PermissionError('process pool unavailable')
+
+    monkeypatch.setattr(tessera, 'ProcessPoolExecutor', lambda **_: pytest.fail('unexpected pool'), raising=False)
+    expected = tessera.check(tmp_path, 'HEAD', live)
+    output = capsys.readouterr()
+    assert expected == 1
+
+    monkeypatch.setattr(tessera, 'ProcessPoolExecutor', unavailable)
+    args = ['check', '--base', 'HEAD']
+    assert tessera.main(args) == expected
+    assert capsys.readouterr() == output
+
+    jobs = {}
+    context = multiprocessing.get_context('spawn')
+    left, right = context.Pipe()
+    peers = iter((left, right))
+
+    class Pool(ProcessPoolExecutor):
+        def __init__(self, max_workers):
+            super().__init__(max_workers, mp_context=context)
+
+        def submit(self, measure, *args):
+            jobs[measure] = super().submit(_paired_measure, next(peers), measure, args)
+            return jobs[measure]
+
+    monkeypatch.setattr(tessera, 'ProcessPoolExecutor', Pool)
+    with left, right:
+        assert tessera.main(args) == expected
+    assert capsys.readouterr() == output
+    assert set(jobs) == {tessera.measure_tree, tessera.measure_commit}, 'check measured both trees serially'
+    assert jobs[tessera.measure_tree].result() == live
+    assert jobs[tessera.measure_commit].result() == base
+
+
 @pytest.mark.parametrize(('diff', 'why', 'selected'), [
     ('src/tessera/BUILD.bazel\nsrc/example.py', 'graph', 2),
     ('tests/BUILD.bazel\nsrc/example.py', 'graph', 2),
-    ('tools/bazel/full_targets/example.targets\nsrc/example.py', 'graph', 2),
+    ('tools/ci/full_shard_plan.py\nsrc/example.py', 'global', 3),
     ('tools/bazel/test_inputs.bzl\nsrc/example.py', 'graph', 2),
     ('tests/BUILD.bazel', 'graph', 0),
     ('rules/example.bzl', 'graph', 0),

@@ -19,7 +19,7 @@ The workflow replaces `Mergifyio/gha-mergify-ci` and removes `scopes-upload`, wh
 - **Bazel.** It starts `tools/ci/bazel_gate.py` on a Remote Bazel runner through `tools/ci/remote_gate.py`.
   - bazel-diff v70.0.2 selects the impacted targets.
   - A change to Bazel's own inputs (`MODULE.bazel`, its lock, `.bazelrc`, the root `BUILD.bazel`, `tools/bazel/**`), to `tests/conftest.py`, to `gate.yml` or to the gate scripts tests everything.
-    Two exceptions use impact selection: the shard lists in `tools/bazel/full_targets/` and `tools/bazel/test_inputs.bzl`. Both only add data to existing rules. bazel-diff compares the hashes of those rules, and the inputs check verifies the shard lists at every gate.
+    For `tools/bazel/test_inputs.bzl`, bazel-diff selects the rules whose inputs changed. A change to the full shard planner selects every test.
   - A Python file no target holds fails the gate: the BUILD files are stale. Any other file no target reads selects nothing.
   - Detection that can't establish what to test fails the gate; it never passes empty.
   - The selected tests run on amd64 remote executors, and the runner lane on the runner's own checkout.
@@ -43,9 +43,13 @@ Selected shards use the normal PR cache settings.
 The PR gate uses a 45-minute limit. The post-merge workflow requests 55 minutes and runs the shards in order.
 PR controllers can use up to six concurrent runs with `--jobs=16` each.
 Development runs keep their limit of one invocation per repository.
-Mergify uses a 30-minute `checks_timeout`. The merge conditions stay the same.
+Mergify gives each draft check 30 minutes and requires `gate` to pass before merge.
 Two parallel batch checks can run up to twelve Remote Bazel shards.
-Excess demand queues on the executors. Six shards (Rob, 2026-11-06) aim for a slowest shard of at most 25 minutes inside the 30-minute queue timeout. If six shards exceed the PR limit, report each shard's completed/total targets, wall time and scheduling-wait share; do not raise the timeout or rerun. Per-PR/per-SHA workflow concurrency remains, without a shared job group or scheduler. TL3 keeps BuildBuddy priority when a fallback batch lands while its queue is backed up; no scheduler is added. Every shard uses a committed `tools/bazel/full_targets/*.targets` file through `--target_pattern_file`, never inline full-population labels. The generator reuses `gate_partition.py` to balance tests longest-first by measured per-target Bazel runtimes from `full_target_durations.json`. The inventory takes the maximum observed target-summary runtime, including test startup and excluding scheduling wait, from the retained full-fallback Runs named in that file. It covers all 994 current amd64 targets; arm64 planning reuses those CPU measurements. Unknown targets use the inventory's p90 estimate (one second without timings); without timings this balances by count. Non-test build rules fill the smallest rule populations by count. A live query and the current timing inventory must match the committed lists and manifest. The client requires exactly six disjoint, complete shard results per architecture at the tested HEAD and keeps every invocation ID in the merged record. Missing results, build errors and hard TIMEOUTs fail. Fulls disable both remote result acceptance and local test-result caching.
+Excess demand queues on the executors. Six shards (Rob, 2026-11-06) aim for a slowest shard of at most 25 minutes inside the 30-minute queue timeout. If six shards exceed the PR limit, report each shard's completed/total targets, wall time and scheduling-wait share; do not raise the timeout or rerun. Per-PR/per-SHA workflow concurrency remains, without a shared job group or scheduler. TL3 keeps BuildBuddy priority when a fallback batch lands while its queue is backed up; no scheduler is added.
+
+Each full run uses `tools/ci/full_shard_plan.py` at the tested HEAD. The planner queries Bazel and balances measured tests longest-first across six shards per architecture. Both architectures use the maximum observed amd64 target runtimes in `full_target_durations.json`. These measurements include startup and exclude scheduling wait. New tests use the inventory's nearest-rank p90, or one second when the p90 is zero or the inventory is empty. Non-test rules go to the shard with the fewest rules.
+
+Each runner writes its sorted labels to a fresh temporary file and passes it to Bazel with `--target_pattern_file`. Git holds no shard lists or manifest. Each shard reports the `plan_digest` for both architectures. The controller requires the initial digest, the tested HEAD, and six disjoint results that cover every planned rule and test per requested architecture. The merged record keeps every invocation ID. Missing results, build errors and hard timeouts fail the run. Full runs disable remote cache reads and local test-result caching.
 
 **History.** Before the first Bazel query in every runner, the client hydrates all origin branches, tags and blobs with the approved bbrun full-history preflight. It verifies the tested HEAD is unchanged, that no reachable objects are missing, and that no shallow or promisor metadata remains. Fetch disables automatic GC and maintenance. Cleanup accepts an already-removed promisor marker; other failures retain their stage and type without Git diagnostics or exception messages. Interrupts propagate.
 
@@ -200,19 +204,13 @@ The remaining tests in those modules stay active. The T4 prepare-inputs tests
 validate their declared inputs with Tessera's own reader instead of being quarantined. Hosted failures must be investigated and assigned
 an open issue before exclusion. No exclusion claims CUDA coverage.
 
-## Branch protection transition
+## Branch protection
 
-`ci.yml` provides a separate `branch rule` job using the unchanged branch-rule
-script and legacy exemptions. Authenticated Mergify batch drafts bypass the
-PR naming step in the workflow. `pure` retains that step during rollout and
-runs its bytes tests with xdist. Its boundary and distribution proofs remain.
-Land in this order: merge [the gate PR](https://github.com/RobTand/tessera/pull/1573) through the current queue with `pure` still
-required; the lead lands the queue configuration in a fresh non-draft replacement
-for [the draft queue PR](https://github.com/RobTand/tessera/pull/1563); prove one real Mergify batch ran the full `gate`; only then the lead
-switches classic protection to `branch rule` alone. Check a fresh ordinary PR
-reports `pure`, `branch rule` and `pr-gate` first. Sweep open PRs lacking a
-`branch rule` check before switching protection. The queue judges its configured
-head and batch checks. This PR does not change repository protection or queue rules.
+`ci.yml` provides the required `branch rule` check on pull requests, including edits.
+Authenticated Mergify batch drafts bypass its PR naming step.
+`pure` runs before `publish` on `v*` tag pushes. It also runs when a fork PR opens, reopens or receives new commits.
+Fork PRs lack the BuildBuddy secret. For same-repo PRs and Mergify drafts, `gate.yml` runs the no-torch proofs in `Boundary` and the selected bytes tests in `Bazel`.
+Newer PR code runs cancel older runs in the same PR group. Each PR edit runs in its own per-run group (`github.run_id`) so a body edit cancels neither an active code check nor an overlapping `branch rule` edit run.
 
 ## Qualification
 
