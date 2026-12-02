@@ -428,14 +428,49 @@ def test_fork_during_guard_open_cannot_inherit_a_future_lock(tmp_path):
     assert output.strip() == "available", errors
 
 
-@pytest.mark.parametrize("interruption", ["pid", "registry"])
-def test_interrupted_guard_cleanup_allows_another_owner(tmp_path, monkeypatch, interruption):
+def test_fork_before_guard_registration_releases_the_child_guard(tmp_path):
     directory = tmp_path / ("build" + jbl.GUARDED_BUILD_SUFFIX)
-    getpid, lock = os.getpid, jbl._FD_LOCK
+    contender = textwrap.dedent("""
+        import fcntl, sys
+        with open(sys.argv[1], "a") as guard:
+            fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    """)
+    result = subprocess.run(
+        [sys.executable, "-c", textwrap.dedent(f"""
+            import os, subprocess, sys
+            from pathlib import Path
+            from tessera import jit_build_lock as jbl
 
-    def interrupted_getpid():
-        monkeypatch.setattr(os, "getpid", getpid)
-        raise KeyboardInterrupt
+            getpid, open_file = os.getpid, jbl.FileIO
+            directory = Path({str(directory)!r})
+
+            def fork_once():
+                os.getpid, jbl.FileIO = getpid, open_file
+                child = os.fork()
+                if child:
+                    os._exit(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]))
+
+            def read_pid_and_fork():
+                pid = getpid()
+                fork_once()
+                return pid
+
+            def fork_and_open(path, mode):
+                fork_once()
+                return open_file(path, mode)
+
+            os.getpid, jbl.FileIO = read_pid_and_fork, fork_and_open
+            with jbl.jit_build_lock(directory):
+                pass
+            subprocess.run([sys.executable, "-c", {contender!r}, str(directory / jbl.GUARD_NAME)],
+                           check=True, timeout=30)
+        """)], capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr
+
+
+def test_interrupted_guard_cleanup_allows_another_owner(tmp_path, monkeypatch):
+    directory = tmp_path / ("build" + jbl.GUARDED_BUILD_SUFFIX)
+    lock = jbl._FD_LOCK
 
     class InterruptedAcquire:
         def __enter__(self):
@@ -447,10 +482,7 @@ def test_interrupted_guard_cleanup_allows_another_owner(tmp_path, monkeypatch, i
 
     with pytest.raises(KeyboardInterrupt):
         with jbl.jit_build_lock(directory):
-            if interruption == "pid":
-                monkeypatch.setattr(os, "getpid", interrupted_getpid)
-            else:
-                monkeypatch.setattr(jbl, "_FD_LOCK", InterruptedAcquire())
+            monkeypatch.setattr(jbl, "_FD_LOCK", InterruptedAcquire())
     with (directory / jbl.GUARD_NAME).open("a") as contender:
         fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
 

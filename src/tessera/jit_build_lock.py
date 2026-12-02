@@ -61,14 +61,13 @@ if "_TRANSIENT_FILES" not in globals():
                         after_in_child=_close_inherited_guards)
 
 
-def _close_transient_file(handle: FileIO, pid: int):
+def _close_transient_file(handle: FileIO):
     interrupt = None
     while True:
         try:
-            if os.getpid() == pid:
-                with _FD_LOCK:
-                    handle.close()
-                    _TRANSIENT_FILES.discard(handle)
+            with _FD_LOCK:
+                handle.close()
+                _TRANSIENT_FILES.discard(handle)
             break
         except KeyboardInterrupt as error:
             # FileIO.close is idempotent, even if the fd was reused.
@@ -80,7 +79,7 @@ def _close_transient_file(handle: FileIO, pid: int):
 @contextmanager
 def _transient_file(path: Path, mode: str):
     while True:
-        pid, generation, handle = os.getpid(), _FORK_GENERATION, None
+        generation, handle = _FORK_GENERATION, None
         try:
             handle = FileIO(path, mode)
             with _FD_LOCK:
@@ -92,7 +91,7 @@ def _transient_file(path: Path, mode: str):
             return
         finally:
             if handle is not None:
-                _close_transient_file(handle, pid)
+                _close_transient_file(handle)
 
 
 def clear_stale_baton(build_directory) -> bool:
