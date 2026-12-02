@@ -91,7 +91,8 @@ For R3/R4 routed M=4 FP16 down, the paired release measured 196.61 / 198.66 µs 
 
 A second interleaved run checked five cases from the full sweeps. All five matched warm medians in both orders.
 Dense M=1 FP16 measured 24.58 µs warm for both builds. Its forward cold median remained 1.02 µs higher on Wave 4.
-The other four cases matched cold medians in both orders. [Five-case comparison](/mnt/shared/flux-jobs/tessera-sm86-wave4-O5rRg0wE/paired-tails/pair-34.json)
+Routed M=16 FP16 gate/up took 367.62 µs cold in reverse. Its control took 366.59 µs.
+The other three cases matched cold medians in both orders. [Five-case comparison](/mnt/shared/flux-jobs/tessera-sm86-wave4-O5rRg0wE/paired-tails/pair-34.json)
 
 ## Correctness and hardening
 
