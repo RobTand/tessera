@@ -54,6 +54,7 @@ def test_batched_edges(terms, k):
     x[0, 0] = 2**-133
     x[1, :16] = torch.tensor([.25, .75, 1.25, 1.75] * 4)
     x[1, 14:17] = torch.tensor([6., -0., 2688.])
+    x[1, 18] = -0.0
     x[2:7] = torch.arange(5)[:, None] + 1
     a = quantize_nvfp4_multi_term_cuda(x.cuda(), terms)
     cpu = quantize_nvfp4_multi_term(x, terms)
@@ -61,6 +62,7 @@ def test_batched_edges(terms, k):
     codes = a[0][0, 1].cpu()
     assert codes[:2].tolist() == [0x20, 0x42]
     assert codes[7:9].tolist() == [0x87, 0x07]
+    assert codes[9].item() == 0x08
     assert a[2][0, 7].item() == 1
     # Exact dyadic weight selects one input. Experts select different columns and signs.
     w = torch.eye(16, k).repeat(2, 1, 1)
@@ -107,7 +109,7 @@ def test_aligned_fragment_loads_and_offset_views():
         for t in range(1, 5):
             cpu = quantize_nvfp4_multi_term(x, t)
             expected = round_fp64_to_bf16(nvfp4_multi_term_oracle(cpu, weight))
-            for shift in (0, 1):
+            for shift in (0, 1, 4):
                 packed = quantize_nvfp4_multi_term_cuda(offset(x, shift), t)
                 assert all(torch.equal(a.cpu(), b) for a, b in zip(packed, cpu))
                 planes = tuple(offset(p, shift) for p in packed)
@@ -158,8 +160,9 @@ def test_sum_above_bf16_midpoint(terms):
 
 
 @pytest.mark.parametrize("k", [1024, 4096])
-@pytest.mark.parametrize("value", ["nan", "inf"])
-def test_pairs_reject_nonfinite(k, value):
+@pytest.mark.parametrize("value", ["nan", "inf", "-inf"])
+@pytest.mark.parametrize("index", [0, 1], ids=["even", "odd"])
+def test_pairs_reject_nonfinite(k, value, index):
     import subprocess
     import sys
 
@@ -168,11 +171,12 @@ import sys
 import torch
 from tessera.multi_term_nvfp4 import quantize_nvfp4_multi_term_cuda
 x = torch.ones(1, int(sys.argv[1]), dtype=torch.bfloat16, device="cuda")
-x[0, -1] = float(sys.argv[2])
+x[0, int(sys.argv[3])] = float(sys.argv[2])
 quantize_nvfp4_multi_term_cuda(x, 2)
 torch.cuda.synchronize()
 """
-    run = subprocess.run([sys.executable, "-c", script, str(k), value], capture_output=True, text=True)
+    run = subprocess.run([sys.executable, "-c", script, str(k), value, str(index)],
+                         capture_output=True, text=True, timeout=120)
     assert run.returncode != 0
     assert any("quantize_pairs" in line and "x must be finite" in line
                for line in run.stderr.splitlines()), run.stderr
