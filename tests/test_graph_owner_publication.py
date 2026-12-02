@@ -31,6 +31,7 @@ spec.loader.exec_module(observer)
 observer._ga_flusher = lambda: None
 from vllm.v1.worker.gpu.cudagraph_utils import ModelCudaGraphManager, Descriptor
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+from vllm.v1.worker.worker_base import WorkerWrapperBase
 manager, runner = ModelCudaGraphManager(), GPUModelRunner()
 owner = f"ModelCudaGraphManager@{id(manager):x}"
 path = Path(f"{os.environ['GA_DISPATCH_LOG']}.{os.getpid()}.json")
@@ -38,7 +39,39 @@ path = Path(f"{os.environ['GA_DISPATCH_LOG']}.{os.getpid()}.json")
 def read():
     return json.loads(path.read_text())
 
-if scenario == "non-cartesian":
+if scenario in ("failed-publication", "final-rank"):
+    manager.capture()
+    for token in (1, 2):
+        assert runner.execute_model(manager, Descriptor(token)) is manager.result
+    observer._ga_flush(force=True)
+    prior = read()
+    assert len(prior["owner_evidence"][owner]["replays"]) == 2
+    worker = WorkerWrapperBase(rank=1)
+    if scenario == "failed-publication":
+        original_replace = os.replace
+        attempts = []
+        def fail_publication(source, target):
+            if Path(target) == path:
+                attempts.append(source)
+                raise OSError("write-sentinel")
+            return original_replace(source, target)
+        observer.os.replace = fail_publication
+        manager.fail = True
+        try:
+            manager.capture()
+        except ValueError as exc:
+            assert str(exc) == "capture-sentinel"
+        else:
+            raise AssertionError("capture exception did not propagate")
+        assert worker.shutdown() is worker.result
+        assert len(attempts) >= 2
+        record = read()
+        assert record == prior
+    else:
+        assert worker.shutdown() is worker.result
+        observer._ga_flush(force=True)
+        record = read()
+elif scenario == "non-cartesian":
     from tessera.serving import glm53_graphs as gg
     import vllm.v1.worker.gpu.cudagraph_utils as utils
     gg._STATE = NS(installed=True, bounds=(192, 640, 8448), capture_bound=None,
@@ -161,6 +194,15 @@ def _probe(tmp_path, scenario):
         "        import sys")
     (package / "cudagraph_utils.py").write_text(source)
     (package / "model_runner.py").write_text(RUNNER)
+    (package.parent / "worker_base.py").write_text("""
+from types import SimpleNamespace
+class WorkerWrapperBase:
+    def __init__(self, rank):
+        self.worker = SimpleNamespace(rank=rank)
+        self.result = object()
+    def shutdown(self):
+        return self.result
+""")
     done = subprocess.run(
         [sys.executable, "-c", PROBE, str(HOOK), str(tmp_path), scenario],
         env=child_env(GA_DISPATCH_LOG=str(tmp_path / "dispatch"), T508_DIGEST="",
@@ -178,3 +220,14 @@ def test_competing_flush_cannot_overwrite_recapture_invalidation(tmp_path):
 
 def test_non_cartesian_token_inventory_and_legacy_diagnostic_agree(tmp_path):
     _probe(tmp_path, "non-cartesian")
+
+
+def test_failed_final_write_leaves_a_provisional_snapshot(tmp_path):
+    record = _probe(tmp_path, "failed-publication")
+    assert record["final"] is False
+
+
+def test_shutdown_publishes_the_workers_actual_rank_and_final_state(tmp_path):
+    record = _probe(tmp_path, "final-rank")
+    assert record["rank"] == 1
+    assert record["final"] is True

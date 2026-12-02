@@ -55,7 +55,7 @@ Schema ``tessera.graph_equals_eager.v2`` (JSON object):
   ``flux_job_id``; an arm with no ``arm_schema`` predates it and names it ``pb_action``), each ``{name, arm_schema, flux_job_id, host,
   compilation_config, speculative_tokens, max_model_len, max_num_seqs,
   tensor_parallel_size, resolved: {custom_ops, ir_op_priority},
-  graph: {processes: [{rank, pid, owner_evidence}]},
+  execution, graph: {processes: [{rank, emitter_rank, pid, final, owner_evidence}]},
   passes: [{name, members, choices}], replayed_everything, equal}``;
 - ``attests``: one entry per ``equal`` arm, the scope :func:`verify` matches;
 - ``screens``, ``not_measured``.
@@ -141,9 +141,13 @@ def population_refusal(receipt: dict) -> str | None:
     total = receipt.get("equality_set", {}).get("choices_per_pass")
     if type(total) is not int or total != CHOICES_PER_PASS:
         return "equality_set choices_per_pass contradicts the authoritative protocol"
-    for arm in eager + graph:
-        if not complete_passes(arm):
-            return f"malformed population for arm {arm['name']}: incomplete or invalid required equality passes"
+    for records, role in ((eager, "eager"), (graph, "graph")):
+        for arm in records:
+            observed = arm.get("enforce_eager")
+            if arm.get("execution") != role or (observed is not None and observed is not (role == "eager")):
+                return f"arm {arm['name']} conflicts with its declared {role} role"
+            if not complete_passes(arm):
+                return f"malformed population for arm {arm['name']}: incomplete or invalid required equality passes"
     return None
 
 
@@ -201,7 +205,9 @@ def replayed_everything(graph: dict, tensor_parallel_size: int) -> bool:
         if not isinstance(process, dict):
             return False
         rank, pid, owners = (process.get(k) for k in ("rank", "pid", "owner_evidence"))
+        emitter_rank = process.get("emitter_rank")
         if (type(rank) is not int or not 0 <= rank < tensor_parallel_size
+                or type(emitter_rank) is not int or emitter_rank != rank or process.get("final") is not True
                 or not _positive_int(pid) or (rank, pid) in histories
                 or not isinstance(owners, dict) or not owners):
             return False

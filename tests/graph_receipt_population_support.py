@@ -34,11 +34,11 @@ def _write(path, value):
     path.write_text(json.dumps(value))
 
 
-def _dispatch(pid=1):
+def _dispatch(pid=1, *, rank=0):
     desc = dict(mode="FULL", tokens=1, num_reqs=1, max_seq_len=None,
                 uniform_token_count=1, max_query_len=None, num_active_loras=0, num_ubatches=1)
     return {
-        "pid": pid, "captured": {"ModelCudaGraphManager@a": [1]},
+        "pid": pid, "rank": rank, "final": True, "captured": {"ModelCudaGraphManager@a": [1]},
         "counts": {"ModelCudaGraphManager|FULL|tokens=1|reqs=1": 1},
         "owner_evidence": {"ModelCudaGraphManager@a": dict(
             capture_complete=True, capture_error=None, captured=[desc],
@@ -129,22 +129,21 @@ def _produce(inputs, eager="e1,e2", graph="g"):
     return result, receipt
 
 
-def _serve(receipt):
+def _serve(receipt, *, tensor_parallel_size=1, fabric="none"):
     return {"image": IMAGE, "model_config_sha256": receipt["model"]["config_sha256"],
             "tessera_src_sha256": "b" * 64, "compilation_config": CC,
             "speculative_tokens": 0, "max_model_len": 8448, "max_num_seqs": 8,
-            "tensor_parallel_size": receipt["arms"][0]["tensor_parallel_size"],
-            "fabric": receipt["runtime"]["fabric"]}
+            "tensor_parallel_size": tensor_parallel_size, "fabric": fabric}
 
 
-def _valid(inputs):
+def _valid(inputs, **scope):
     result, receipt = _produce(inputs)
     assert result.returncode == 0, result.stdout + result.stderr
     assert receipt["verdict"] == "equal"
     assert {arm['name']: (arm['arm_schema'], arm['flux_job_id'])
             for arm in [*receipt['eager_pool'], *receipt['arms']]} == {
         name: ('tessera.graph_arm.v2', 'fixture-' + name) for name in ('e1', 'e2', 'g')}
-    assert gr.verify(receipt, _serve(receipt)) is None
+    assert gr.verify(receipt, _serve(receipt, **scope)) is None
     expected = sum(len(specs) for specs, _ in _cases().values())
     assert receipt["equality_set"]["choices_per_pass"] == expected
     assert all(p["choices"] == expected for a in receipt["arms"] for p in a["passes"])
@@ -171,12 +170,12 @@ def _verifier_receipt():
         "tensor_parallel_size": 1, "fabric": "none",
     }
     arm = {
-        "name": "g", "passes": passes("g"), "equal": True,
+        "name": "g", "execution": "graph", "passes": passes("g"), "equal": True,
         "replayed_everything": True,
         "compilation_config": dict(CC), "speculative_tokens": 0,
         "max_model_len": 8448, "max_num_seqs": 8, "tensor_parallel_size": 1,
         "graph": {
-            "processes": [dict(_dispatch(), rank=0)],
+            "processes": [dict(_dispatch(), emitter_rank=0)],
             "managers": {"ModelCudaGraphManager@a": {
                 "captured_sizes": [1], "replayed_sizes": {"1": 1}}},
             "classes": {"captured": {}, "replays": {}},
@@ -188,7 +187,7 @@ def _verifier_receipt():
         "model": {"config_sha256": serve["model_config_sha256"]},
         "tessera": {"src_sha256": serve["tessera_src_sha256"]},
         "equality_set": {"choices_per_pass": total},
-        "eager_pool": [{"name": name, "passes": passes(name)} for name in ("e1", "e2")],
+        "eager_pool": [{"name": name, "execution": "eager", "passes": passes(name)} for name in ("e1", "e2")],
         "arms": [arm],
         "attests": [{**serve, "execution_mode": "compiled", "arm": "g"}],
     }

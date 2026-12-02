@@ -66,10 +66,14 @@ def graph_record(arm_dir: pathlib.Path, arm: str, tensor_parallel_size: int, *, 
             record = graph_equality.load_json_object(path)
         except ValueError as exc:
             raise SystemExit(f"{arm}: unreadable dispatch history ({exc})") from exc
-        pid, owners = record.get("pid"), record.get("owner_evidence")
+        rank = int(found["rank"] or "0")
+        pid, emitter_rank = record.get("pid"), record.get("rank")
         if not eager and (type(pid) is not int or str(pid) != found["pid"]):
             raise SystemExit(f"{path}: dispatch pid {pid!r} does not match the filename")
-        processes.append({"rank": int(found["rank"] or "0"), "pid": pid, "owner_evidence": owners})
+        if not eager and (type(emitter_rank) is not int or emitter_rank != rank):
+            raise SystemExit(f"{path}: dispatch rank {emitter_rank!r} does not match the filename")
+        processes.append({"rank": rank, "emitter_rank": emitter_rank, "pid": pid,
+                          "final": record.get("final"), "owner_evidence": record.get("owner_evidence")})
     return {"processes": processes}
 
 
@@ -182,6 +186,7 @@ def arm_scope(arm_dir: pathlib.Path, arm: str, legacy_scripts: dict | None = Non
             "speculative_tokens": int(spec["num_speculative_tokens"]) if spec else 0,
             **{k: int(v) for k, v in values.items()},
             "equal_script_sha256": script, "hooks_sha256": args["hooks_sha256"],
+            "launch_eager": "--enforce-eager" in argv,
             "serve_flags": _serve_flags(argv), "kernel_config": kernel,
             "tessera_env": args.get("tessera_env") or None,
             "fabric": arm_fabric(args, int(values["tensor_parallel_size"]), arm)}
@@ -216,19 +221,20 @@ def one_measurement(scopes: dict[str, dict]) -> dict:
     return dict(next(iter(scopes.values())))
 
 
-def arm_record(receipts, manifest, flat, arm, pool, legacy_scripts=None) -> dict:
+def arm_record(receipts, manifest, flat, arm, pool, legacy_scripts=None, *, eager: bool) -> dict:
     d = receipts / arm
     args = engine_args(d, arm)
     scope = arm_scope(d, arm, legacy_scripts)
-    eager = args.get("eager") == "1"
+    role = "eager" if eager else "graph"
+    if args.get("eager") != str(int(eager)) or scope["launch_eager"] != eager:
+        raise SystemExit(f"{arm}: recorded eager mode conflicts with its declared {role} role")
     graph = graph_record(d, arm, scope["tensor_parallel_size"], eager=eager)
     log = (d / f"{arm}.engine.log").read_text(errors="replace") if (d / f"{arm}.engine.log").exists() else ""
     serve = read_serve_log(log)
-    spec = json.loads(args["spec_json"]) if args.get("spec_json") else None
     comp = json.loads(args["compilation_json"]) if args.get("compilation_json") else None
     return {
         "name": arm, "arm_schema": "tessera.graph_arm.v2", "flux_job_id": manifest.get(arm, {}).get("flux_job_id"), "host": args.get("host"),
-        "execution": "eager" if eager else "graph",
+        "execution": role,
         "compilation_config": comp,
         "kernel_config": json.loads(args["kernel_json"]) if args.get("kernel_json") else None,
         **{k: v for k, v in scope.items() if k in (
@@ -266,9 +272,9 @@ def main() -> int:
         raise SystemExit(why)
     flat = flat_dir(a.receipts, eager + graph)
     legacy = json.loads(a.legacy_script_provenance.read_text()) if a.legacy_script_provenance else {}
-    pool_records = [arm_record(a.receipts, manifest, flat, e, [p for p in eager if p != e], legacy)
+    pool_records = [arm_record(a.receipts, manifest, flat, e, [p for p in eager if p != e], legacy, eager=True)
                     for e in eager]
-    arms = [arm_record(a.receipts, manifest, flat, g, eager, legacy) for g in graph]
+    arms = [arm_record(a.receipts, manifest, flat, g, eager, legacy, eager=False) for g in graph]
     scope = one_measurement({name: arm_scope(a.receipts / name, name, legacy)
                              for name in eager + graph})
     if a.image is not None and a.image != scope["image"]:

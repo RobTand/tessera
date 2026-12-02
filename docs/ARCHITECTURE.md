@@ -10335,11 +10335,10 @@ also fixed at entry: a replay entering during the outer capture transaction
 cannot earn replacement-generation credit, because old maps may still be
 installed after invalidation. This exclusion holds even if capture completes
 before the replay returns; failures remain separate diagnostics. It does not
-serialize capture/replay execution or assert device concurrency safety. Only an
-eligible underlying serving replay's successful return earns success credit,
-including a return of `None`; exceptions retain their behavior and separate
-failure records. Target
-and drafter class counters likewise increment only after return. Dispatch-only,
+serialize capture/replay execution or assert device concurrency safety. The
+base replay reports the selected graph bound. The target manager must also
+return successfully from its outer replay method before the observer gives
+credit. Exceptions remain in separate failure records. Dispatch-only,
 dummy (including nested dummy), and out-of-serving-scope calls earn no success
 credit. The observer excludes the temporary inventories from memory profiling.
 It preserves original returns and exceptions and records unreadable serving
@@ -10349,17 +10348,19 @@ Fork children reset inherited histories, locks and thread-local scope before
 their first event and establish their own background publisher. Snapshot
 construction and atomic replacement share one ordered writer transaction:
 atomic rename alone would not prevent an older snapshot from overwriting a
-newer recapture invalidation. Logging I/O failures do not replace serving or
-capture outcomes; dirty evidence is retried by the publisher.
+newer recapture invalidation. The publisher retries live writes after an I/O
+failure. The pinned worker wrapper publishes a final snapshot after worker
+shutdown returns successfully. It reads the rank from the worker and closes
+the observer under its state lock. A pending capture or replay prevents
+final publication. A failed final write leaves only provisional evidence.
 
-The producer reads the rank from the configured `GA_DISPATCH_LOG` prefix and
-checks the process ID against the filename. It retains each graph arm's
-histories in `graph.processes` with their original owner records.
-`graph_receipt.py` requires a nonempty history for each rank in the measured
-`tensor_parallel_size`. It rejects duplicate process histories, incomplete
-captures, invalid counters, and missing or mismatched successful replay tuples.
-A failed replay gives no coverage credit. Receipts with only legacy totals
-fail this check.
+The producer checks that the recorded launch mode agrees with the declared arm
+role. For graph arms it checks the worker rank and process ID against the
+configured `GA_DISPATCH_LOG` filename. It retains both ranks and the owner
+records in `graph.processes`. The verifier checks the arm roles and requires
+a final, nonempty history for each rank in the measured `tensor_parallel_size`.
+It rejects mismatched ranks, duplicate histories, incomplete captures, and
+invalid counters. Only successful matching replay tuples give coverage credit.
 
 Successful host returns establish replay coverage for the recorded decode
 descriptors. Long-context traffic can supply replay coverage. Its membership

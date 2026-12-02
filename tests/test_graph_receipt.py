@@ -25,9 +25,10 @@ def _arm(name="rGR", members=48, replays=1, class_replays=1, cc=None):
                                        replays=[dict(small, count=1)]),
     }
     return {
-        "name": name, "compilation_config": cc or dict(RELEASE_CC), "speculative_tokens": 0,
+        "name": name, "execution": "graph", "compilation_config": cc or dict(RELEASE_CC),
+        "speculative_tokens": 0,
         "max_model_len": 8448, "max_num_seqs": 8, "tensor_parallel_size": 1,
-        "graph": {"processes": [dict(rank=0, pid=1, owner_evidence=owners)],
+        "graph": {"processes": [dict(rank=0, emitter_rank=0, pid=1, final=True, owner_evidence=owners)],
                   "managers": {"ModelCudaGraphManager": {"captured_sizes": [1, 2, 4, 8],
                                                          "replayed_sizes": {"1": replays, "2": 3,
                                                                             "4": 2, "8": 1}}},
@@ -139,14 +140,15 @@ def _tp2_arm(**over):
     arm = _arm(**over)
     arm["tensor_parallel_size"] = 2
     processes = arm["graph"]["processes"]
-    processes.append(dict(copy.deepcopy(processes[0]), rank=1))
+    processes.append(dict(copy.deepcopy(processes[0]), rank=1, emitter_rank=1))
     return arm
 
 
 @pytest.mark.parametrize("attack", [
     "marginals-only", "missing-rank", "empty-rank", "wrong-rank", "wrong-owner",
     "wrong-process", "duplicate-process", "wrong-bound", "wrong-requests", "wrong-query-len",
-    "failed-capture", "incomplete-capture", "failed-replay",
+    "failed-capture", "incomplete-capture", "failed-replay", "copied-rank", "unfinalized",
+    "graph-marked-eager", "eager-marked-graph",
 ])
 def test_verify_requires_each_captured_tuple_in_its_own_history(attack):
     receipt = _receipt(_tp2_arm(), fabric="socket")
@@ -183,6 +185,14 @@ def test_verify_requires_each_captured_tuple_in_its_own_history(attack):
         owner["capture_error"] = "capture failed"
     elif attack == "incomplete-capture":
         owner["capture_complete"] = False
+    elif attack == "copied-rank":
+        graph["processes"][1] = dict(first, rank=1)
+    elif attack == "unfinalized":
+        second["final"] = False
+    elif attack == "graph-marked-eager":
+        receipt["arms"][0]["execution"] = "eager"
+    elif attack == "eager-marked-graph":
+        receipt["eager_pool"][0]["execution"] = "graph"
     else:
         owner["replay_failures"].append(dict(owner["replays"].pop(), error="replay failed"))
     assert gr.verify(receipt, serve) is not None

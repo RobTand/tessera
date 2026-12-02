@@ -27,9 +27,12 @@ class CudaGraphManager:
         self.graphs = {}
         self._graphs_captured = False
         self.fail = False
+        self.capture_exception = ValueError("capture-sentinel")
         self.incomplete = False
         self.unreadable = False
+        self.inventory = None
         self.replay_fail = False
+        self.output_error = None
         self.result = object()
         self.fail_bound = self.incomplete_bound = self.bypass_bound = None
     def capture(self, *args):
@@ -40,11 +43,11 @@ class CudaGraphManager:
             gg._record_build(lambda **kw: None)(max_seq_len=8448, for_cudagraph_capture=True)
         self.graphs = {Descriptor(1): object(), Descriptor(2): object()}
         if self.fail or (bound is not None and bound == self.fail_bound):
-            raise ValueError("capture-sentinel")
+            raise self.capture_exception
         self._graphs_captured = not (self.incomplete or
             (bound is not None and bound == self.incomplete_bound))
         if self.unreadable:
-            self.graphs = None
+            self.graphs = self.inventory
         return self.result
     def captured_token_counts(self):
         return [d.num_tokens for d in self.graphs]
@@ -61,6 +64,11 @@ class CudaGraphManager:
 class ModelCudaGraphManager(CudaGraphManager):
     def capture(self, *args):
         return super().capture(*args)
+    def run_fullgraph(self, desc: Descriptor):
+        out = super().run_fullgraph(desc)
+        if self.output_error is not None:
+            raise self.output_error
+        return out
 def _extrapolate_full_graph_memory(samples, total):
     return total
 '''

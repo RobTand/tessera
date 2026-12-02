@@ -125,6 +125,35 @@ elif scenario == "capture-unreadable":
     assert step() is manager.result
     manager.unreadable = True
     assert manager.capture() is manager.result
+elif scenario == "outer-replay-failed":
+    manager.output_error = LookupError("output-sentinel")
+    try:
+        step()
+    except LookupError as exc:
+        assert exc is manager.output_error
+    else:
+        raise AssertionError("outer replay exception did not propagate")
+elif scenario.startswith("bad-repr-"):
+    class Unprintable(ValueError):
+        def __repr__(self):
+            raise RuntimeError("repr-sentinel")
+    error = Unprintable()
+    if scenario == "bad-repr-inventory":
+        class Unreadable:
+            def __iter__(self):
+                raise error
+        manager.inventory = Unreadable()
+        manager.unreadable = True
+        assert manager.capture() is manager.result
+    else:
+        manager.fail = True
+        manager.capture_exception = error
+        try:
+            manager.capture()
+        except Unprintable as exc:
+            assert exc is error
+        else:
+            raise AssertionError("capture exception did not propagate")
 elif scenario == "profiling":
     other = ModelCudaGraphManager()
     assert runner.capture_model(other, profile_only=True) is other.result
@@ -250,6 +279,20 @@ def test_unreadable_inventory_preserves_capture_return_and_refuses_credit(tmp_pa
     assert owner["capture_complete"] is False
     assert "inventory" in owner["capture_error"]
     assert not owner["replays"]
+
+
+def test_outer_replay_failure_does_not_earn_credit(tmp_path):
+    owner = _evidence(_probe(tmp_path, "outer-replay-failed"))
+    assert not owner["replays"]
+    assert len(owner["replay_failures"]) == 1
+    assert "output-sentinel" in owner["replay_failures"][0]["error"]
+
+
+@pytest.mark.parametrize("scenario", ["bad-repr-inventory", "bad-repr-capture"])
+def test_unprintable_error_preserves_original_capture_outcome(tmp_path, scenario):
+    owner = _evidence(_probe(tmp_path, scenario))
+    assert owner["capture_complete"] is False
+    assert "Unprintable" in owner["capture_error"]
 
 
 def test_profile_and_positional_dummy_calls_do_not_enter_serving_inventory(tmp_path):

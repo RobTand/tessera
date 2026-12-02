@@ -87,7 +87,7 @@ def _pooled_outcomes_remain_valid(inputs):
     _valid(inputs)
 
 
-def _refused(inputs, **roles):
+def _refused(inputs, *, tensor_parallel_size=1, fabric="none", **roles):
     out = inputs[2]
     if out.exists():
         out.unlink()  # never mistake the preceding valid receipt for new output
@@ -95,11 +95,12 @@ def _refused(inputs, **roles):
     assert result.returncode != 0, "producer falsely attested equality:\n" + result.stdout
     if receipt is not None:
         assert receipt["verdict"] != "equal"
-        assert gr.verify(receipt, _serve(receipt)) is not None
+        assert gr.verify(receipt, _serve(receipt, tensor_parallel_size=tensor_parallel_size,
+                                        fabric=fabric)) is not None
 
 
-@pytest.mark.parametrize("attack", ["empty", "wrong-pid", "marginals-only", "wrong-owner",
-                                    "wrong-process", "bad-count"])
+@pytest.mark.parametrize("attack", ["empty", "wrong-pid", "copied-rank", "marginals-only",
+                                    "wrong-owner", "wrong-process", "bad-count"])
 def test_producer_requires_rank_local_owner_replay(inputs, attack):
     for name in ("e1", "e2", "g"):
         directory = inputs[0] / name
@@ -108,22 +109,21 @@ def test_producer_requires_rank_local_owner_replay(inputs, attack):
                         + "fabric_requested=socket\nfabric_observed=rank0:Using network Socket;"
                           "rank1:Using network Socket\n")
         (directory / f"{name}.dispatch.1.json").rename(directory / f"{name}.rank0.dispatch.1.json")
-        _write(directory / f"{name}.rank1.dispatch.1.json", _dispatch())
+        _write(directory / f"{name}.rank1.dispatch.1.json", _dispatch(rank=1))
     directory = inputs[0] / "g"
     path = directory / "g.rank1.dispatch.1.json"
-    record = _dispatch()
+    record = _dispatch(rank=1)
     owners = record["owner_evidence"]
     first = owners["ModelCudaGraphManager@a"]
     owners["ModelCudaGraphManager@b"] = copy.deepcopy(first)
     _write(path, record)
-    result, receipt = _produce(inputs)
-    assert result.returncode == 0, result.stdout + result.stderr
-    serve = dict(_serve(receipt), tensor_parallel_size=2, fabric="socket")
-    assert gr.verify(receipt, serve) is None
+    _valid(inputs, tensor_parallel_size=2, fabric="socket")
     if attack == "empty":
         record = {}
     elif attack == "wrong-pid":
         record["pid"] = 2
+    elif attack == "copied-rank":
+        record = json.loads((directory / "g.rank0.dispatch.1.json").read_text())
     elif attack == "marginals-only":
         del record["owner_evidence"]
     elif attack == "wrong-owner":
@@ -134,6 +134,17 @@ def test_producer_requires_rank_local_owner_replay(inputs, attack):
     else:
         first["replays"][0]["count"] = float("nan")
     _write(path, record)
+    _refused(inputs, tensor_parallel_size=2, fabric="socket")
+
+
+@pytest.mark.parametrize("arm, eager", [("g", 1), ("e1", 0)])
+def test_producer_refuses_an_arm_with_the_wrong_execution_role(inputs, arm, eager):
+    _valid(inputs)
+    directory = inputs[0] / arm
+    args = directory / f"engine-args-{arm}.txt"
+    args.write_text(args.read_text().replace(f"eager={1 - eager}\n", f"eager={eager}\n"))
+    if eager:
+        _write(directory / f"{arm}.dispatch.1.json", _dispatch(pid=2))
     _refused(inputs)
 
 
