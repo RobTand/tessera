@@ -56,7 +56,7 @@ def _stack(rate):
         weights.append([_ref_weight(blob) for blob in blobs])
         for e, blob in enumerate(blobs):
             axes[group].put(part, e, _unit(blob))
-    bundles = _window_bundles(axes, 4, [])
+    bundles = _window_bundles(axes, 4, [{"start": 0, "end": 4, "q256": {"w13": [rate, rate], "w2": [rate]}}])
     return (bundles.gate, bundles.up, bundles.down), weights
 
 
