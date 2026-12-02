@@ -130,6 +130,8 @@ class TesseraMLASparseSM120Impl(FlashInferMLASparseSM120Impl):
                 or indices.device != q.device or not indices.is_contiguous()
                 or q.data_ptr() % 16 or kv.data_ptr() % 16 or indices.data_ptr() % 16):
             return "unqualified tensor geometry, dtype, device or alignment"
+        if q.is_neg() or kv.is_neg() or indices.is_neg():
+            return "lazy-negative tensor view"
         if torch.cuda.get_device_capability(q.device) != (12,1):
             return "unqualified GPU capability"
         return None

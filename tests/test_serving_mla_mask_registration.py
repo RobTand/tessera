@@ -68,8 +68,11 @@ def impl(monkeypatch):
 
 
 @pytest.mark.parametrize('device', ['cpu', 'cuda'])
-@pytest.mark.parametrize('operand', ['q', 'kv'])
-def test_raw_tensor_view_uses_stock(impl, monkeypatch, device, operand):
+@pytest.mark.parametrize('operand,view', [
+    ('q', 'shifted'), ('kv', 'shifted'),
+    ('q', 'negative'), ('kv', 'negative'), ('indices', 'negative'),
+])
+def test_raw_tensor_view_uses_stock(impl, monkeypatch, device, operand, view):
     from unittest.mock import Mock
     import torch
 
@@ -86,12 +89,18 @@ def test_raw_tensor_view_uses_stock(impl, monkeypatch, device, operand):
                   indices=torch.empty(65, 2176, device=device, dtype=torch.int32))
     assert instance._refusal(*inputs.values()) is None
     base = inputs[operand]
-    changed = base.as_strided(base.shape, base.stride(), storage_offset=1)
-    assert changed.data_ptr() % 16 == base.element_size()
+    if view == 'shifted':
+        changed = base.as_strided(base.shape, base.stride(), storage_offset=1)
+        assert changed.data_ptr() % 16 == base.element_size()
+        reason = 'unqualified tensor geometry, dtype, device or alignment'
+    else:
+        changed = torch._neg_view(base)
+        assert changed.is_neg() and changed.data_ptr() == base.data_ptr()
+        reason = 'lazy-negative tensor view'
     assert changed.is_contiguous()
     inputs[operand] = changed
     refusal = instance._refusal(*inputs.values())
-    assert refusal == 'unqualified tensor geometry, dtype, device or alignment'
+    assert refusal == reason
 
     stock = Mock(return_value=object())
     monkeypatch.setattr(module.FlashInferMLASparseSM120Impl, '_run_mqa_kernel', stock)
