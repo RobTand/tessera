@@ -23,7 +23,7 @@ from .fragment_layout import FRAGMENT_RATES, history_lanes
 TILE = 128            # rows per task
 KSTEP = 32            # columns per pair group per unit k-step
 KS_MAX = 128          # unit k-steps per expert
-SUPERBLOCK_DECODE = 8                 # routes per decode superblock (one route tile)
+SUPERBLOCK_DECODE = 8    # physical columns per MMA tile and single-term decode routes
 SUPPORTED_RATES = FRAGMENT_RATES      # T-8 R512 .. R1280 (R2 .. R5)
 MODES = {"gate_up": 0, "down": 2}
 GROUPS = {0: 1, 2: 2}                 # activation column groups per unit k-step
@@ -139,7 +139,7 @@ def validate_rate_offsets(
 class Geometry:
     """The launch geometry the kernel owns (the front-end contract's kernel side)."""
     route_tiles: int         # 1: the decode path; 8 or 16: prefill (gate/up at 16 splits by projection)
-    superblock: int          # routes per superblock item (8 x route tiles)
+    superblock: int          # logical routes per superblock item
     k_parts: int             # P
     tiles: int               # task tiles per item
     grid: int
@@ -154,19 +154,21 @@ class Geometry:
         return self.tiles * self.k_parts
 
 
-def route_tiles(m: int, top_k: int, experts: int) -> int:
-    """The decode path (1) until an expert averages more routes than one decode superblock
-    holds (8); then 64-route superblocks (8); above 64 routes per expert, 128 (16), so each
-    expert's wire is read once (stage-1 gpu-01: at M = 4096 two 64-route superblocks per
-    expert doubled the time)."""
+def _columns(two_term_act: bool) -> int:
+    return SUPERBLOCK_DECODE // 2 if two_term_act else SUPERBLOCK_DECODE
+
+
+def route_tiles(m: int, top_k: int, experts: int, *, two_term_act: bool = False) -> int:
+    """Select 1, 8 or 16 physical tiles from the mean number of routes per expert."""
     routes = m * top_k
-    if routes <= SUPERBLOCK_DECODE * experts:
+    capacity = _columns(two_term_act) * experts
+    if routes <= capacity:
         return 1
-    return 8 if routes <= 64 * experts else 16
+    return 8 if routes <= 8 * capacity else 16
 
 
-def is_prefill(m: int, top_k: int, experts: int) -> bool:
-    return route_tiles(m, top_k, experts) > 1
+def is_prefill(m: int, top_k: int, experts: int, *, two_term_act: bool = False) -> bool:
+    return route_tiles(m, top_k, experts, two_term_act=two_term_act) > 1
 
 
 DECODE_DEPTH = 4       # the decode path's prefetch depth (rd_decode D): the pipeline refill, in k-steps
@@ -186,21 +188,23 @@ def k_parts(items: int, tiles: int, grid: int, ks: int) -> int:
     return best
 
 
-def geometry(mode: int, m: int, top_k: int, rows: int, experts: int, ks: int, sms: int) -> Geometry:
-    rt = route_tiles(m, top_k, experts)
+def geometry(mode: int, m: int, top_k: int, rows: int, experts: int, ks: int, sms: int, *,
+             two_term_act: bool = False) -> Geometry:
+    rt = route_tiles(m, top_k, experts, two_term_act=two_term_act)
     task_rows = 64 if (mode == 0 and rt == 16) else TILE      # the split gate/up variant
     tiles = rows // task_rows
-    grid = sms * _ext().blocks_per_sm(mode, rt, False)
+    grid = sms * _ext().blocks_per_sm(mode, rt, False, two_term_act)
     items = min(experts, m * top_k)              # the balanced estimate; the device sees the real count
     parts = 1 if rt > 1 else k_parts(items, tiles, grid, ks)
-    return Geometry(rt, 8 * rt, parts, tiles, grid)
+    return Geometry(rt, _columns(two_term_act) * rt, parts, tiles, grid)
 
 
 def scratch(geom: Geometry, experts: int, routes: int, device) -> tuple[torch.Tensor, torch.Tensor]:
     """Allocate private scratch on the launch stream. Work units use absolute item indices."""
     live = min(experts, routes)
     units = (live + (routes - live) // geom.superblock) * geom.tiles if geom.k_parts > 1 else 0
-    return (torch.empty(units * geom.k_parts * 2 * TILE * geom.superblock, dtype=torch.float32, device=device),
+    physical_columns = geom.route_tiles * SUPERBLOCK_DECODE
+    return (torch.empty(units * geom.k_parts * 2 * TILE * physical_columns, dtype=torch.float32, device=device),
             torch.zeros(units, dtype=torch.int32, device=device))
 
 
@@ -369,6 +373,9 @@ def forward(mode: int, payload, geom: Geometry, x_zero_row: torch.Tensor, a_scal
     dbuf = dump if dump is not None else torch.empty(1, dtype=torch.uint8, device=out.device)
     if (x_lo is None) != (a_scale_lo is None):
         raise ValueError("supply x_lo and a_scale_lo together")
+    width = _columns(x_lo is not None) * geom.route_tiles
+    if geom.superblock != width:
+        raise ValueError(f"x_lo requires superblock {width} for this launch, got {geom.superblock}")
     residual = () if x_lo is None else (x_lo, a_scale_lo)
     _ext().forward(mode, geom.route_tiles, dump is not None, wire, w0, hist, h0, rate, kperm, table, wscale,
                    x_zero_row, a_scale, offsets, sorted_routes, rw, item_off, e0, e1, out, part, arrive, dbuf, zeros,

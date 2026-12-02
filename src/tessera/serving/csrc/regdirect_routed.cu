@@ -15,7 +15,7 @@
 // (g < 3 for R2, g < 2 for R3..R5) the previous 16-row block's trailing lanes
 // (one load of that unit, or of the history unit in front of tile 0).  No
 // decoded weight passes through shared memory; there is no producer warp and
-// no barrier per k-step.  See docs/design/register-direct-routed.md.
+// no barrier per k-step.
 //
 // UNIT GROUPS.  A fragment unit carries two pair groups p in {0, 1}.  MODE 0:
 // p is the projection (gate, up) over the SAME 32 columns.  MODE 2: p is a
@@ -85,7 +85,7 @@ struct Params {
     const float* rw;               // [routes] route weights in sorted order (MODE 2)
     const int32_t* item_off;       // [E + 1] superblock prefix
     uint16_t* out;                 // MODE 0: [routes][N] at sorted pos; MODE 2: at flat id
-    float* part;                   // [work units][2][TILE][SB]
+    float* part;                   // [tile][part][accumulator set][route tile][4][thread]
     int32_t* arrive;               // [items * NT]
     uint8_t* dump;                 // DUMP: [E][NTAB][N][Kx]
     const uint8_t* zeros;          // >= 4 KB of zeros
@@ -255,7 +255,7 @@ __device__ __forceinline__ SegPtr seg_ptr(const Params& p, const uint32_t* seg, 
 template <int R, int MODE, int D, bool DUMP>
 __device__ __forceinline__ void kseg_reg(const Params& p, const SegPtr& sp, int s0, int s1, int slot0,
                                          const int16_t* kp, const uint8_t* xrow, uint64_t pol_w, uint64_t pol_x,
-                                         int g, int t, int e, int n0, bool dump_item, const uint8_t* tab, float (&acc)[2][4]) {
+                                         int g, int t, int e, int n0, bool dump_item, const uint8_t* tab, float (&acc)[2][1][4]) {
     constexpr int NG = Mode<MODE>::NG;
     if (s0 >= s1) return;
     uint32_t wb[D][R], bb[D][R];
@@ -300,9 +300,9 @@ __device__ __forceinline__ void kseg_reg(const Params& p, const SegPtr& sp, int 
                     *reinterpret_cast<uint2*>(row0 + p.Kx) = make_uint2(a[pg][1], a[pg][3]);
                 }
             }
-            mma16832_e4m3(acc[0], a[0], xs[0].x, xs[0].y);
+            mma16832_e4m3(acc[0][0], a[0], xs[0].x, xs[0].y);
             // MODE 2: both column groups add into one output (the prefill path's order too)
-            mma16832_e4m3(acc[MODE == 0 ? 1 : 0], a[1], xs[NG - 1].x, xs[NG - 1].y);
+            mma16832_e4m3(acc[MODE == 0 ? 1 : 0][0], a[1], xs[NG - 1].x, xs[NG - 1].y);
         }
     }
 }
@@ -327,7 +327,8 @@ __device__ __forceinline__ void epilogue(const Params& p, int e, int r0, int cnt
     }
     #pragma unroll
     for (int h = 0; h < 2; ++h) {
-        const int i = rt * 8 + 2 * t + h;
+        if constexpr (TWO_TERM) if (t >= 2) continue;
+        const int i = rt * (TWO_TERM ? 4 : 8) + 2 * t + h;
         if (i >= cnt) continue;
         const int pos = r0 + i;
         const int flat = p.sorted[pos];
@@ -368,12 +369,12 @@ __device__ __forceinline__ void epilogue(const Params& p, int e, int r0, int cnt
 
 // Task decomposition shared by both paths.
 struct Task { int e, item, T, part, r0, cnt; };
-__device__ __forceinline__ Task task_of(const Params& p, long u, int sb) {
+__device__ __forceinline__ Task task_of(const Params& p, long u, int sb, int tiles, int parts) {
     Task k;
-    k.part = (int)(u % p.P);
-    const long rest = u / p.P;
-    k.T = (int)(rest % p.NT);
-    k.item = (int)(rest / p.NT);
+    k.part = (int)(u % parts);
+    const long rest = u / parts;
+    k.T = (int)(rest % tiles);
+    k.item = (int)(rest / tiles);
     int lo = p.e0, hi = p.e1;                 // largest e in [e0, e1) with item_off[e] <= item
     while (hi - lo > 1) {
         const int mid = (lo + hi) >> 1;
@@ -418,9 +419,47 @@ __device__ __forceinline__ int check_expert_planes(const Params& p, int ra, int 
     return 0;
 }
 
-template <int MODE, bool DUMP>
+// Each lane writes all its physical MMA columns. Its partner holds the low dots.
+// The last part sums each column in K order before any lane reads its partner.
+template <int RT, int SETS>
+__device__ __forceinline__ bool finish_parts(const Params& p, long tile, int part,
+                                              float (&acc)[SETS][RT][4], int& last) {
+    constexpr int stride = 2 * TILE * 8 * RT;
+    float* base = p.part + tile * p.P * stride + threadIdx.x;
+    #pragma unroll
+    for (int a = 0; a < SETS; ++a)
+        #pragma unroll
+        for (int rt = 0; rt < RT; ++rt)
+            #pragma unroll
+            for (int c = 0; c < 4; ++c)
+                __stcg(base + (long)part * stride + ((a * RT + rt) * 4 + c) * THREADS, acc[a][rt][c]);
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) last = atomicAdd(p.arrive + tile, 1) == p.P - 1;
+    __syncthreads();
+    const bool finish = last;
+    if (finish) {
+        __threadfence();
+        #pragma unroll
+        for (int a = 0; a < SETS; ++a)
+            #pragma unroll
+            for (int rt = 0; rt < RT; ++rt)
+                #pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    const float* src = base + ((a * RT + rt) * 4 + c) * THREADS;
+                    float sum = 0.f;
+                    for (int q = 0; q < p.P; ++q) sum += __ldcg(src + (long)q * stride);
+                    acc[a][rt][c] = sum;
+                }
+        __syncthreads();
+        if (threadIdx.x == 0) atomicExch(p.arrive + tile, 0);
+    }
+    return finish;
+}
+
+template <int MODE, bool DUMP, bool PAIRED>
 __global__ void __launch_bounds__(THREADS, 2) rd_decode(Params p) {
-    constexpr int D = 4, NTAB = Mode<MODE>::NTAB;    // D: regdirect_routed.DECODE_DEPTH
+    constexpr int D = 4;    // D: regdirect_routed.DECODE_DEPTH
     extern __shared__ __align__(16) uint8_t smem[];
     __shared__ int16_t s_kp[KS_MAX * 2];
     __shared__ int s_last;
@@ -434,7 +473,7 @@ __global__ void __launch_bounds__(THREADS, 2) rd_decode(Params p) {
     int bad_plane = 0;
     const uint64_t pol_w = l2_policy(p.l2_hint ? 1 : 0), pol_x = l2_policy(p.l2_hint ? 2 : 0);
     for (long u = t0; u < t1; ++u) {
-        const Task k = task_of(p, u, 8);
+        const Task k = task_of(p, u, PAIRED ? 4 : 8, p.NT, p.P);
         const int ks0 = (int)((long)k.part * p.KS / p.P);
         const int ks1 = (int)((long)(k.part + 1) * p.KS / p.P);
         const int n0 = k.T * TILE + warp * BLOCK_ROWS;
@@ -450,15 +489,13 @@ __global__ void __launch_bounds__(THREADS, 2) rd_decode(Params p) {
             __syncthreads();
             cur_e = k.e;
         }
-        const bool two_term = p.x_lo && k.cnt <= 4;
-        auto route = [&](int column) { return two_term ? column % 4 : column; };
-        const int i = route(g);
-        const uint8_t* xbase = two_term && g >= 4 ? p.x_lo : p.x;
+        const int i = PAIRED ? g % 4 : g;
+        const uint8_t* xbase = PAIRED && g >= 4 ? p.x_lo : p.x;
         const int pos = k.r0 + i;
         const int arow = i < k.cnt
             ? (p.a_row_mode == 1 ? pos : (p.a_row_mode == 0 ? p.sorted[pos] / p.top_k : p.sorted[pos])) : -1;
         const uint8_t* xrow = xbase + (arow >= 0 ? arow * p.Kx : p.xzero);
-        float acc[2][4] = {};
+        float acc[2][1][4] = {};
         const uint32_t* w0 = p.wire + word0;
         const uint32_t* h0 = p.hist + hist0;
         // segment A: slots [0, ksa) at ra; segment B: [ksa, KS) at rb
@@ -488,48 +525,8 @@ __global__ void __launch_bounds__(THREADS, 2) rd_decode(Params p) {
             }
         }
 
-        bool finish = true;
-        if (p.P > 1) {
-            const long tb = (long)k.item * p.NT + k.T;
-            float* mine = p.part + (tb * p.P + k.part) * 2 * TILE * 8;
-            #pragma unroll
-            for (int pg = 0; pg < 2; ++pg)
-                #pragma unroll
-                for (int c = 0; c < 4; ++c) {
-                    const int ri = 2 * t + (c & 1);
-                    const int rl = warp * BLOCK_ROWS + 2 * g + (c >> 1);
-                    if (route(ri) < k.cnt) __stcg(mine + (pg * TILE + rl) * 8 + ri, acc[pg][c]);
-                }
-            __threadfence();
-            __syncthreads();
-            if (threadIdx.x == 0) s_last = atomicAdd(p.arrive + tb, 1) == p.P - 1;
-            __syncthreads();
-            finish = s_last;
-            if (finish) {
-                __threadfence();
-                const float* all = p.part + tb * p.P * 2 * TILE * 8;
-                #pragma unroll
-                for (int pg = 0; pg < 2; ++pg)
-                    #pragma unroll
-                    for (int c = 0; c < 4; ++c) {
-                        const int ri = 2 * t + (c & 1);
-                        const int rl = warp * BLOCK_ROWS + 2 * g + (c >> 1);
-                        float v = 0.f;
-                        if (route(ri) < k.cnt)
-                            for (int q = 0; q < p.P; ++q) v += __ldcg(all + ((long)q * 2 * TILE + pg * TILE + rl) * 8 + ri);
-                        acc[pg][c] = v;
-                    }
-                __syncthreads();
-                if (threadIdx.x == 0) {
-                    __threadfence();
-                    atomicExch(p.arrive + tb, 0);
-                }
-            }
-        }
-        if (finish) {
-            if (two_term) epilogue<MODE, true>(p, k.e, k.r0, k.cnt, n0, g, t, 0, acc[0], acc[1]);
-            else epilogue<MODE>(p, k.e, k.r0, k.cnt, n0, g, t, 0, acc[0], acc[1]);
-        }
+        if (p.P == 1 || finish_parts(p, (long)k.item * p.NT + k.T, k.part, acc, s_last))
+            epilogue<MODE, PAIRED>(p, k.e, k.r0, k.cnt, n0, g, t, 0, acc[0][0], acc[1][0]);
     }
     if (bad_plane && threadIdx.x == 0) {
         CUDA_KERNEL_ASSERT(bad_plane != 1 && "regdirect_routed: unsupported rate (expected 2..5)");
@@ -537,19 +534,18 @@ __global__ void __launch_bounds__(THREADS, 2) rd_decode(Params p) {
         CUDA_KERNEL_ASSERT(bad_plane != 3 && "regdirect_routed: expert_word0 out of wire bounds");
         CUDA_KERNEL_ASSERT(bad_plane != 4 && "regdirect_routed: expert_hist0 out of hist bounds");
     }
-    (void)NTAB;
 }
 
 // --------------------------------------------------------------- prefill path
-// 8 * RT-route superblocks; the CTA stages each XKC-k-step chunk of its routes'
-// activation rows in shared memory once (cp.async, one barrier per chunk).
+// Each physical tile holds eight single-term or four paired routes. The CTA stages the
+// activation rows in shared memory once per XKC chunk (cp.async).
 // SPLIT (gate/up at RT = 16): each warp owns one projection of one 16-row block,
 // so it holds RT x 4 accumulators; a task is 64 rows; gate and up meet in shared
 // memory after the K walk.  MODE 2 adds both column groups into one set.
 template <int MODE, int RT, bool SPLIT> struct PF {
     static_assert(!SPLIT || MODE == 0, "only gate/up splits by projection");
     static constexpr int NG = Mode<MODE>::NG;
-    static constexpr int SB = 8 * RT;                               // routes per superblock
+    static constexpr int SB = 8 * RT;                               // physical activation rows
     static constexpr int NACC = (MODE == 0 && !SPLIT) ? 2 : 1;      // accumulator sets per warp
     static constexpr int BLOCKS = SPLIT ? 4 : WARPS;                // 16-row blocks per task
     static constexpr int ROWS = BLOCKS * BLOCK_ROWS;
@@ -647,10 +643,11 @@ __device__ __forceinline__ void kseg_xs(const Params& p, const SegPtr& sp, int s
     }
 }
 
-template <int MODE, int RT, bool SPLIT, bool DUMP>
+template <int MODE, int RT, bool SPLIT, bool DUMP, bool PAIRED>
 __global__ void __launch_bounds__(THREADS, 1) rd_prefill(Params p) {
     using G = PF<MODE, RT, SPLIT>;
-    constexpr int NG = G::NG;
+    constexpr int NG = G::NG, columns = PAIRED ? 4 : 8;
+    __shared__ int s_last;
     constexpr int CPR = XKC * NG * 2;                 // 16-byte copies per staged row
     constexpr int COPIES = G::SB * CPR / THREADS;     // per thread per chunk
     static_assert(G::SB * CPR % THREADS == 0, "copies split evenly");
@@ -660,29 +657,18 @@ __global__ void __launch_bounds__(THREADS, 1) rd_prefill(Params p) {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int g = lane >> 2, t = lane & 3;
     const int blk = SPLIT ? warp >> 1 : warp, pr = SPLIT ? warp & 1 : 0;   // warp-uniform role
-    const int NTT = p.N / G::ROWS;                    // task tiles per item; P == 1 on this path
-    const long u_lo = (long)p.item_off[p.e0] * NTT, u_hi = (long)p.item_off[p.e1] * NTT;
+    const int NTT = p.N / G::ROWS, parts = PAIRED ? p.P : 1;
+    const long units = (long)NTT * parts;
+    const long u_lo = (long)p.item_off[p.e0] * units, u_hi = (long)p.item_off[p.e1] * units;
     const long t0 = u_lo + (long)blockIdx.x * (u_hi - u_lo) / gridDim.x;
     const long t1 = u_lo + (long)(blockIdx.x + 1) * (u_hi - u_lo) / gridDim.x;
     int cur_e = -1;
     int bad_plane = 0;
     const uint64_t pol_w = l2_policy(p.l2_hint ? 1 : 0);
-    const int nch = (p.KS + XKC - 1) / XKC;
     for (long u = t0; u < t1; ++u) {
-        Task k;                                       // (item, task tile), task tile fastest
-        {
-            k.T = (int)(u % NTT);
-            k.item = (int)(u / NTT);
-            int lo = p.e0, hi = p.e1;
-            while (hi - lo > 1) {
-                const int mid = (lo + hi) >> 1;
-                if (p.item_off[mid] <= k.item) lo = mid; else hi = mid;
-            }
-            k.e = lo;
-            k.part = 0;
-            k.r0 = p.offsets[k.e] + (k.item - p.item_off[k.e]) * G::SB;
-            k.cnt = min(G::SB, p.offsets[k.e + 1] - k.r0);
-        }
+        const Task k = task_of(p, u, columns * RT, NTT, parts);
+        const int ks0 = PAIRED ? k.part * p.KS / parts : 0;
+        const int ks1 = PAIRED ? (k.part + 1) * p.KS / parts : p.KS;
         const int row0 = k.T * G::ROWS + blk * BLOCK_ROWS;    // this warp's 16 rows
         const int T128 = row0 / TILE, w128 = (row0 % TILE) / BLOCK_ROWS;
         int ra, rb, ksa;
@@ -696,13 +682,14 @@ __global__ void __launch_bounds__(THREADS, 1) rd_prefill(Params p) {
         int xrow[COPIES];
         #pragma unroll
         for (int c = 0; c < COPIES; ++c) {
-            const int i = (threadIdx.x + c * THREADS) / CPR;
+            const int column = (threadIdx.x + c * THREADS) / CPR;
+            const int i = PAIRED ? (column / 8) * 4 + column % 4 : column;
             const int pos = k.r0 + i;
             const int arow = i < k.cnt
                 ? (p.a_row_mode == 1 ? pos : (p.a_row_mode == 0 ? p.sorted[pos] / p.top_k : p.sorted[pos])) : -1;
             xrow[c] = arow >= 0 ? arow * p.Kx : p.xzero;
         }
-        const int rt_live = (k.cnt + 7) >> 3;
+        const int rt_live = (k.cnt + columns - 1) / columns;
         __syncthreads();                       // the previous task no longer reads the buffers
         if (k.e != cur_e) { load_expert<MODE>(p, k.e, smem, s_kp); cur_e = k.e; }
         __syncthreads();                       // s_kp is visible before the first gather
@@ -715,11 +702,12 @@ __global__ void __launch_bounds__(THREADS, 1) rd_prefill(Params p) {
                 const int d = rem / (NG * 2), pg = (rem / 2) % NG, h = rem & 1;
                 const int s = min(c * XKC + d, p.KS - 1);
                 const int cg = s_kp[s * NG + pg];
-                cp_async16(b + i * G::ROW + (d * NG + pg) * KSTEP + h * 16, p.x + xrow[q] + cg * KSTEP + h * 16);
+                const uint8_t* x = PAIRED && (i & 4) ? p.x_lo : p.x;
+                cp_async16(b + i * G::ROW + (d * NG + pg) * KSTEP + h * 16, x + xrow[q] + cg * KSTEP + h * 16);
             }
             cp_async_commit();
         };
-        stage(0);
+        stage(ks0 / XKC);
         float acc[G::NACC][RT][4] = {};
         const uint32_t* w0 = p.wire + word0;
         const uint32_t* h0 = p.hist + hist0;
@@ -727,10 +715,10 @@ __global__ void __launch_bounds__(THREADS, 1) rd_prefill(Params p) {
         const long tile_words = tileA + tileB;
         auto enter = [&](int S) -> const uint8_t* {
             const int c = S / XKC;
-            if (S % XKC == 0) {
+            if (S == ks0 || S % XKC == 0) {
                 cp_async_wait_all();
                 __syncthreads();               // chunk c visible; chunk c - 1 no longer read
-                if (c + 1 < nch) stage(c + 1);
+                if ((c + 1) * XKC < ks1) stage(c + 1);
             }
             return xbase + (c & 1) * G::SB * G::ROW;
         };
@@ -751,19 +739,22 @@ __global__ void __launch_bounds__(THREADS, 1) rd_prefill(Params p) {
         #pragma unroll 1
         for (int seg_id = 0; seg_id < 2; ++seg_id) {
             const int r = seg_id == 0 ? ra : rb;
-            const int b = seg_id == 0 ? ksa : p.KS - ksa;
-            if (b <= 0) continue;
+            const int a = seg_id == 0 ? ks0 : max(ks0, ksa) - ksa;
+            const int b = seg_id == 0 ? min(ks1, ksa) : ks1 - ksa;
+            if (a >= b) continue;
             const uint32_t* seg = seg_id == 0 ? w0 : w0 + tileA;
             const uint32_t* hseg = seg_id == 0 ? h0 : h0 + (long)ksa * ra * hist_lanes_of(ra);
             const int slot0 = seg_id == 0 ? 0 : ksa;
             switch (r) {
-                case 2: run(std::integral_constant<int, 2>{}, seg, hseg, 0, b, slot0); break;
-                case 3: run(std::integral_constant<int, 3>{}, seg, hseg, 0, b, slot0); break;
-                case 4: run(std::integral_constant<int, 4>{}, seg, hseg, 0, b, slot0); break;
-                case 5: run(std::integral_constant<int, 5>{}, seg, hseg, 0, b, slot0); break;
+                case 2: run(std::integral_constant<int, 2>{}, seg, hseg, a, b, slot0); break;
+                case 3: run(std::integral_constant<int, 3>{}, seg, hseg, a, b, slot0); break;
+                case 4: run(std::integral_constant<int, 4>{}, seg, hseg, a, b, slot0); break;
+                case 5: run(std::integral_constant<int, 5>{}, seg, hseg, a, b, slot0); break;
                 default: break;
             }
         }
+        if constexpr (PAIRED)
+            if (parts > 1 && !finish_parts(p, (long)k.item * NTT + k.T, k.part, acc, s_last)) continue;
         if constexpr (SPLIT) {
             // up warps hand their accumulators to the gate warp of the same block
             cp_async_wait_all();
@@ -783,14 +774,14 @@ __global__ void __launch_bounds__(THREADS, 1) rd_prefill(Params p) {
                         float up[4];
                         #pragma unroll
                         for (int c = 0; c < 4; ++c) up[c] = xw[(rt * 4 + c) * 32 + lane];
-                        epilogue<MODE>(p, k.e, k.r0, k.cnt, row0, g, t, rt, acc[0][rt], up);
+                        epilogue<MODE, PAIRED>(p, k.e, k.r0, k.cnt, row0, g, t, rt, acc[0][rt], up);
                     }
                 }
             }
         } else {
             #pragma unroll
             for (int rt = 0; rt < RT; ++rt)
-                if (rt < rt_live) epilogue<MODE>(p, k.e, k.r0, k.cnt, row0, g, t, rt, acc[0][rt], acc[G::NACC - 1][rt]);
+                if (rt < rt_live) epilogue<MODE, PAIRED>(p, k.e, k.r0, k.cnt, row0, g, t, rt, acc[0][rt], acc[G::NACC - 1][rt]);
         }
     }
     if (bad_plane && threadIdx.x == 0) {
@@ -801,40 +792,40 @@ __global__ void __launch_bounds__(THREADS, 1) rd_prefill(Params p) {
     }
 }
 
-template <int MODE, bool DUMP>
+template <int MODE, bool DUMP, bool PAIRED>
 void launch_decode(const Params& p, int grid, cudaStream_t st) {
-    rd_decode<MODE, DUMP><<<grid, THREADS, Mode<MODE>::NTAB * TAB, st>>>(p);
+    rd_decode<MODE, DUMP, PAIRED><<<grid, THREADS, Mode<MODE>::NTAB * TAB, st>>>(p);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
-template <int MODE, int RT, bool SPLIT, bool DUMP>
+template <int MODE, int RT, bool SPLIT, bool DUMP, bool PAIRED>
 void launch_prefill(const Params& p, int grid, cudaStream_t st) {
-    auto k = rd_prefill<MODE, RT, SPLIT, DUMP>;
+    auto k = rd_prefill<MODE, RT, SPLIT, DUMP, PAIRED>;
     C10_CUDA_CHECK(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, PF<MODE, RT, SPLIT>::SMEM));
     k<<<grid, THREADS, PF<MODE, RT, SPLIT>::SMEM, st>>>(p);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
-template <int MODE, int RT, bool SPLIT, bool DUMP>
+template <int MODE, int RT, bool SPLIT, bool DUMP, bool PAIRED>
 int occupancy_prefill() {
-    auto k = rd_prefill<MODE, RT, SPLIT, DUMP>;
+    auto k = rd_prefill<MODE, RT, SPLIT, DUMP, PAIRED>;
     C10_CUDA_CHECK(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, PF<MODE, RT, SPLIT>::SMEM));
     int n = 0;
     C10_CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&n, k, THREADS, PF<MODE, RT, SPLIT>::SMEM));
     return n;
 }
-template <int MODE, bool DUMP>
+template <int MODE, bool DUMP, bool PAIRED>
 int occupancy_decode() {
     int n = 0;
-    C10_CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&n, rd_decode<MODE, DUMP>, THREADS, Mode<MODE>::NTAB * TAB));
+    C10_CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&n, rd_decode<MODE, DUMP, PAIRED>, THREADS, Mode<MODE>::NTAB * TAB));
     return n;
 }
 
 // One dispatch for both entries: route tiles RT (1 = the decode path, 8 or 16 = prefill).
 // Gate/up at RT = 16 is the SPLIT variant.  ``p == nullptr`` returns the occupancy.
-template <bool DUMP>
+template <bool DUMP, bool PAIRED>
 int run(int64_t mode, int64_t rt, const Params* p, int grid, cudaStream_t st) {
     const bool L = p != nullptr;
-#define RD_DEC(M_) if (mode == M_ && rt == 1) { if (L) { launch_decode<M_, DUMP>(*p, grid, st); return 0; } return occupancy_decode<M_, DUMP>(); }
-#define RD_PF(M_, RT_, S_) if (mode == M_ && rt == RT_) { if (L) { launch_prefill<M_, RT_, S_, DUMP>(*p, grid, st); return 0; } return occupancy_prefill<M_, RT_, S_, DUMP>(); }
+#define RD_DEC(M_) if (mode == M_ && rt == 1) { if (L) { launch_decode<M_, DUMP, PAIRED>(*p, grid, st); return 0; } return occupancy_decode<M_, DUMP, PAIRED>(); }
+#define RD_PF(M_, RT_, S_) if (mode == M_ && rt == RT_) { if (L) { launch_prefill<M_, RT_, S_, DUMP, PAIRED>(*p, grid, st); return 0; } return occupancy_prefill<M_, RT_, S_, DUMP, PAIRED>(); }
     RD_DEC(0) RD_DEC(2) RD_PF(0, 8, false) RD_PF(0, 16, true) RD_PF(2, 8, false) RD_PF(2, 16, false)
 #undef RD_DEC
 #undef RD_PF
@@ -860,8 +851,10 @@ bool overlaps(const at::Tensor& a, const at::Tensor& b) {
 
 }  // namespace
 
-int64_t blocks_per_sm(int64_t mode, int64_t route_tiles, bool dump) {
-    return dump ? run<true>(mode, route_tiles, nullptr, 0, 0) : run<false>(mode, route_tiles, nullptr, 0, 0);
+int64_t blocks_per_sm(int64_t mode, int64_t route_tiles, bool dump, bool paired) {
+    auto dispatch = dump ? (paired ? run<true, true> : run<true, false>)
+                         : (paired ? run<false, true> : run<false, false>);
+    return dispatch(mode, route_tiles, nullptr, 0, 0);
 }
 
 // The register-direct launch.  The routing front end owns the sorted routes,
@@ -884,9 +877,9 @@ void forward(int64_t mode, int64_t route_tiles, bool dump,
     TORCH_CHECK(top_k > 0 && top_k <= INT_MAX, "top_k must be a positive int");
     TORCH_CHECK(a_row_mode >= 0 && a_row_mode <= 2, "a_row_mode must be 0, 1 or 2");
     TORCH_CHECK(KS >= 1 && KS <= KS_MAX && P >= 1 && P <= KS, "invalid KS or P");
-    TORCH_CHECK(route_tiles == 1 || P == 1, "the prefill path has no K parts");
     TORCH_CHECK(residual.empty() || residual.size() == 2, "supply x_lo and a_scale_lo together");
     const bool has_residual = !residual.empty();
+    TORCH_CHECK(has_residual || route_tiles == 1 || P == 1, "single-term prefill has no K parts");
     const at::Tensor x_lo = has_residual ? residual[0].cast<torch::Tensor>() : x;
     const at::Tensor a_scale_lo = has_residual ? residual[1].cast<torch::Tensor>() : a_scale;
     TORCH_CHECK(!has_residual || (x_lo.defined() && a_scale_lo.defined()),
@@ -958,10 +951,10 @@ void forward(int64_t mode, int64_t route_tiles, bool dump,
     TORCH_CHECK(!dump || (dump_buf.numel() % Kx == 0 && dump_buf.numel() / Kx == wscale.numel()),
                 "dump_buf [E, NTAB, N, K]");
     if (P > 1) {
-        // Give each active expert one route first. Each further item costs eight routes.
+        const int width = (has_residual ? 4 : 8) * route_tiles;
         const auto live = std::min(E, routes);
-        const auto units = (live + (routes - live) / 8) * (N / TILE);
-        TORCH_CHECK(part.numel() / (P * 2 * TILE * 8) >= units, "part is too small for split-K");
+        const auto units = (live + (routes - live) / width) * (N / (mode == 0 && route_tiles == 16 ? 64 : TILE));
+        TORCH_CHECK(part.numel() / (P * 2 * TILE * 8 * route_tiles) >= units, "part is too small for split-K");
         TORCH_CHECK(arrive.numel() >= units, "arrive is too small for split-K");
     }
     for (const auto& dst : operands) {
@@ -1005,10 +998,13 @@ void forward(int64_t mode, int64_t route_tiles, bool dump,
     // Host callers validate rate/offset invariants once via regdirect_routed.validate_planes();
     // hot forward() submits directly with zero host sync or D2H copies.
     auto st = at::cuda::getCurrentCUDAStream();
-    if (dump) run<true>(mode, route_tiles, &p, (int)grid, st); else run<false>(mode, route_tiles, &p, (int)grid, st);
+    auto dispatch = dump ? (has_residual ? run<true, true> : run<true, false>)
+                         : (has_residual ? run<false, true> : run<false, false>);
+    dispatch(mode, route_tiles, &p, (int)grid, st);
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("forward", &forward);
-    m.def("blocks_per_sm", &blocks_per_sm);
+    m.def("blocks_per_sm", &blocks_per_sm, pybind11::arg("mode"), pybind11::arg("route_tiles"),
+          pybind11::arg("dump"), pybind11::arg("paired") = false);
 }

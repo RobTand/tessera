@@ -18225,6 +18225,10 @@
     "state": "CLOSED",
     "title": "P2: Suite source identity is sampled after execution and is not bound to the measured run"
    },
+   "2192": {
+    "state": "OPEN",
+    "title": "[P1] Implement zero-fallback two-term FP8 (e4m3_per_row_unfloored_t2) across decode and prefill in SM121 regdirect_routed (Order 6A)"
+   },
    "22": {
     "state": "CLOSED",
     "title": "Release can never reach a trailing partial superblock"

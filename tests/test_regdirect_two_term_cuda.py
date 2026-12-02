@@ -26,63 +26,84 @@ def operands(request):
     return rr.FragmentStack(**planes), weights, weighted
 
 
-@pytest.mark.parametrize("route_tiles,parts", [(1, 1), (1, 3), (8, 1), (16, 1)])
-@pytest.mark.parametrize("m", [1, 2, 4, 5, 8, 16])
-def test_idle_columns(operands, route_tiles, parts, m):
+@pytest.mark.parametrize("route_tiles,parts", [(1, 1), (1, 3), (8, 1), (8, 3), (16, 1), (16, 3)])
+@pytest.mark.parametrize("m", [1, 4, 5, 8, 9, 16, 17, 32, 33, 64, 128])
+@pytest.mark.parametrize("dense", [True, False], ids=["dense", "routed"])
+def test_all_routes(operands, route_tiles, parts, m, dense):
+    from tessera.routed_fused import _routing_tables
+
     stack, weights, weighted = operands
-    mode, n = stack.mode, stack.rows
-    gen = torch.Generator(device="cuda").manual_seed(48 + m)
-    ids = torch.stack([(torch.arange(m) % 3 == 0).long() + 1, torch.zeros(m, dtype=torch.long)], dim=1).flatten().cuda()
-    order = ids.argsort(stable=True).int()
-    counts = ids.bincount(minlength=3)
-    sb = 8 * route_tiles
-    def prefix(count):
-        return torch.cat([count.new_zeros(1), count]).cumsum(0, dtype=torch.int32)
-    offsets, items = prefix(counts), prefix((counts + sb - 1) // sb)
-    tiles = 2 if mode == 0 and route_tiles == 16 else 1
-    geom = rr.Geometry(route_tiles, sb, parts, tiles, 8)
-    part, arrive = rr.scratch(geom, 3, len(ids), "cuda")
-    rows = m if mode == 0 else len(ids)
-    xh, xl = (torch.randint(-4, 5, (rows, stack.k), device="cuda", generator=gen).to(torch.float8_e4m3fn)
-              for _ in range(2))
-    sh, sl = ((torch.arange(rows, device="cuda") % 7 + 1).float() / d for d in (4, 32))
-    rw = (torch.arange(len(ids), device="cuda") % 3 + 1).float() / 4
-    out = torch.empty(len(ids), n, dtype=torch.bfloat16, device="cuda")
-    xz = rr.with_zero_row(xh)
-    def launch(**kw):
-        out.fill_(float("nan"))
-        stack.launch(geom, xz, sh, offsets, order, rw, items, 0, 3, out, part, arrive, top_k=2,
-                     a_row_mode=int(mode == 2), mul_weight=weighted, limit=1.5, **kw)
-        return out.clone()
-    baseline = launch()
-    zero = launch(x_lo=rr.with_zero_row(torch.zeros_like(xl)), a_scale_lo=torch.zeros_like(sl))
-    assert torch.equal(zero.view(torch.int16), baseline.view(torch.int16))
-    got = launch(x_lo=rr.with_zero_row(xl), a_scale_lo=sl)
-    off = offsets.tolist()
-    for e in range(3):
-        for start in range(off[e], off[e + 1], sb):
-            pos = torch.arange(start, min(start + sb, off[e + 1]), device="cuda")
-            flat = order[pos].long()
-            arow = flat // 2 if mode == 0 else pos
-            yrow = pos if mode == 0 else flat
-            active = route_tiles == 1 and len(pos) <= 4
-            if not active:
-                assert torch.equal(got[yrow].view(torch.int16), baseline[yrow].view(torch.int16))
-            x = xh.double()[arow] * sh[arow, None]
-            if active:
-                x += xl.double()[arow] * sl[arow, None]
-            z = (x @ weights[e].transpose(1, 2)) * stack.wscale[e, :, None, :]
-            if mode == 2:
-                want = z[0] * rw[pos, None] if weighted else z[0]
-                assert torch.equal(got[yrow], want.bfloat16())
-            else:
-                gate, up = z.bfloat16().double()
-                gate = gate.clamp(max=1.5)
-                want = gate.sigmoid() * gate * up.clamp(-1.5, 1.5)
-                # expf, add, divide and multiply precede the final BF16 rounding.
-                error = 6 * torch.finfo(torch.float32).eps * want.abs()
-                assert (got[yrow] >= (want - error).float().bfloat16()).all()
-                assert (got[yrow] <= (want + error).float().bfloat16()).all()
+    if dense:
+        stack = rr.FragmentStack(stack.mode, stack.wire, stack.expert_word0[:1], stack.hist, stack.expert_hist0[:1],
+                                 stack.rate[:1], stack.kperm[:1], stack.table[:1], stack.wscale[:1], stack.ks)
+    mode, n, device = stack.mode, stack.rows, stack.wire.device
+    # A dense projection uses expert zero. A routed token also visits expert one or two.
+    top_k = 1 if dense else 2
+    ids = torch.zeros((m, top_k), device=device, dtype=torch.int32)
+    if not dense:
+        ids[:, 0] = 1 + (torch.arange(m, device=device) % 3 == 0).int()
+    experts = 1 if dense else 3
+    rw = (torch.arange(ids.numel(), device=device).reshape_as(ids) % 3 + 1).float() / 4
+    rows = m if mode == 0 else ids.numel()
+    gen = torch.Generator(device=device).manual_seed(48)
+    # Each prefix of this population sees the same high and low input bytes.
+    xh, xl = (rr.with_zero_row(torch.randint(-4, 5, (256, stack.k), device=device, generator=gen)[:rows]
+                               .to(torch.float8_e4m3fn)) for _ in range(2))
+    sh, sl = ((torch.arange(rows, device=device) % 7 + 1).float() / d for d in (4, 32))
+    out = torch.empty(ids.numel(), n, dtype=torch.bfloat16, device=device)
+
+    def setup(paired):
+        kernel = RegDirectClassKernel(experts, top_k, device, two_term_act=paired)
+        width = kernel.geometry(mode, 1, stack.planes()).superblock * route_tiles
+        splits = parts if paired or route_tiles == 1 else 1
+        geom = rr.Geometry(route_tiles, width, splits, 2 if mode == 0 and route_tiles == 16 else 1, 8)
+        routing = _routing_tables(ids, rw, experts, device, (width,))
+        work = rr.scratch(geom, experts, ids.numel(), device)
+
+        def launch(**kw):
+            out.fill_(float("nan"))
+            stack.launch(geom, xh, sh, routing.offsets, routing.flat_sorted, routing.rw_sorted,
+                         routing.superblocks(width), 0, experts, out, *work, top_k=top_k,
+                         a_row_mode=int(mode == 2), mul_weight=weighted, limit=1.5, **kw)
+        return routing, launch
+
+    _, single = setup(False)
+    single()
+    baseline = out.clone()
+    routing, paired = setup(True)
+    paired(x_lo=xl, a_scale_lo=sl)
+    got = out.clone()
+    assert (got.view(torch.int16) != baseline.view(torch.int16)).any(dim=1).all(), "low term missing on active rows"
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        paired(x_lo=xl, a_scale_lo=sl)
+    graph.replay()
+    assert torch.equal(out.view(torch.int16), got.view(torch.int16))
+    for term in (xl, sl):
+        original = term.clone()
+        term.zero_()
+        graph.replay()
+        assert torch.equal(out.view(torch.int16), baseline.view(torch.int16))
+        term.copy_(original)
+
+    off = routing.offsets.tolist()
+    for e in range(experts):
+        pos = torch.arange(off[e], off[e + 1], device=device)
+        flat = routing.flat_sorted[pos].long()
+        arow = flat // top_k if mode == 0 else pos
+        yrow = pos if mode == 0 else flat
+        x = xh.double()[arow] * sh[arow, None] + xl.double()[arow] * sl[arow, None]
+        z = (x @ weights[e].transpose(1, 2)) * stack.wscale[e, :, None, :]
+        if mode == 2:
+            want = z[0] * routing.rw_sorted[pos, None] if weighted else z[0]
+            assert torch.equal(got[yrow], want.bfloat16())
+        else:
+            gate, up = z.bfloat16().double()
+            gate = gate.clamp(max=1.5)
+            want = gate.sigmoid() * gate * up.clamp(-1.5, 1.5)
+            error = 6 * torch.finfo(torch.float32).eps * want.abs()
+            assert (got[yrow] >= (want - error).float().bfloat16()).all()
+            assert (got[yrow] <= (want + error).float().bfloat16()).all()
 
 
 def test_residual_pair_checked_before_launch(operands):
@@ -90,7 +111,7 @@ def test_residual_pair_checked_before_launch(operands):
     x = torch.zeros(2, stack.k, device="cuda", dtype=torch.float8_e4m3fn)
     s = torch.ones(1, device="cuda")
     idx = torch.zeros(4, device="cuda", dtype=torch.int32)
-    geom = rr.Geometry(1, 8, 1, 1, 1)
+    geom = rr.Geometry(1, 4, 1, 1, 1)
     out = torch.empty(1, stack.rows, device="cuda", dtype=torch.bfloat16)
     for xl, sl in [(x, None), (None, s), (x[:1], s), (x.float(), s), (x, s.double()),
                    (x, s[None]), (x.cpu(), s), (x.T.contiguous().T, s)]:
@@ -128,7 +149,7 @@ def test_class_dispatch_consumes_both_terms(operands):
         stack.launch(geom, rr.with_zero_row(hi), sh, routing.offsets, routing.flat_sorted, routing.rw_sorted,
                      routing.superblocks(geom.superblock), 0, 3, want, *rr.scratch(geom, 3, routing.routes, device),
                      top_k=2, **options, **kw)
-    direct()
+    direct(x_lo=rr.with_zero_row(torch.zeros_like(lo)), a_scale_lo=sl)
     assert not torch.equal(out, want)
     direct(x_lo=rr.with_zero_row(lo), a_scale_lo=sl)
     assert torch.equal(out, want)
@@ -140,15 +161,19 @@ def test_class_dispatch_consumes_both_terms(operands):
     (1, 3, True),
     (8, 1, False),
     (16, 1, False),
+    (8, 1, True),
+    (16, 1, True),
+    (8, 3, True),
+    (16, 3, True),
 ])
 def test_r2_through_r5_dump_and_gemm_parity(mode, route_tiles, parts, two_term):
     from tessera import fragment_layout
 
     device = torch.device("cuda")
-    # 6 experts covering pure R2/R5 and mixed (2,3), (3,4), (4,5), (2,5), across 2 row tiles (256 rows)
+    # Test every single rate and four mixed profiles across two row tiles (256 rows)
     # and 4 unit k-steps with non-zero start_state so history, intra-tile warp boundary, and inter-tile
     # boundary are all exercised.
-    pairs = [(2, 2), (5, 5), (2, 3), (3, 4), (4, 5), (2, 5)]
+    pairs = [(2, 2), (3, 3), (4, 4), (5, 5), (2, 3), (3, 4), (4, 5), (2, 5)]
     experts_n, rows, ks = len(pairs), 256, 4
     ng = rr.GROUPS[mode]
     projs = rr.TABLES[mode]
@@ -180,15 +205,15 @@ def test_r2_through_r5_dump_and_gemm_parity(mode, route_tiles, parts, two_term):
     for e in range(experts_n):
         assert torch.equal(reference_decode(planes, e), expected_bytes[e])
 
-    m = 3 if route_tiles == 1 else 6
+    m = experts_n if route_tiles == 1 else 5 * experts_n
     gen_cu = torch.Generator(device=device).manual_seed(900 + mode * 31 + route_tiles)
-    # Every expert gets at least one route so DUMP writes all 6 experts.
+    # Give each expert a route so DUMP writes every weight.
     base_ids = torch.arange(experts_n, device=device, dtype=torch.long)
     extra = torch.randint(0, experts_n, (m * 2 - experts_n,), device=device, generator=gen_cu) if m * 2 > experts_n else base_ids[:0]
     ids = torch.cat([base_ids, extra])
     order = ids.argsort(stable=True).int()
     counts = ids.bincount(minlength=experts_n)
-    sb = 8 * route_tiles
+    sb = RegDirectClassKernel(experts_n, 2, device, two_term_act=two_term).geometry(mode, 1, stack.planes()).superblock * route_tiles
     def prefix(count):
         return torch.cat([count.new_zeros(1), count]).cumsum(0, dtype=torch.int32)
     offsets, items = prefix(counts), prefix((counts + sb - 1) // sb)
@@ -217,9 +242,8 @@ def test_r2_through_r5_dump_and_gemm_parity(mode, route_tiles, parts, two_term):
             flat = order[pos].long()
             arow = flat // 2 if mode == 0 else pos
             yrow = pos if mode == 0 else flat
-            active = two_term and route_tiles == 1 and len(pos) <= 4
             x = xh.double()[arow] * sh[arow, None]
-            if active:
+            if two_term:
                 x += xl.double()[arow] * sl[arow, None]
             z = (x @ weights[e].transpose(1, 2)) * stack.wscale[e, :, None, :]
             if mode == 2:
@@ -269,3 +293,50 @@ def test_prepare_input_dispatch_and_packed_bytes(monkeypatch):
         check(t, False)
     monkeypatch.setattr(torch.version, "hip", "test")
     check(x, False)
+
+
+@pytest.mark.parametrize("parts", [1, 3])
+@pytest.mark.parametrize("rt", [1, 8, 16])
+def test_frozen_epilogue(rt, parts):
+    from tessera.two_term_fp8_cuda import quantize_e4m3_two_term_packed
+
+    device = torch.device("cuda")
+    m = 65
+    stack = rr.FragmentStack(**make_stack(2, 1, 128, 5, [(2, 5, 2)], 7, device))
+    stack.table.fill_(0x38)
+    stack.wscale.fill_(1)
+    x = torch.zeros(m, stack.k, device=device, dtype=torch.bfloat16)
+    x[0, 1] = -0.
+    x[1, :2] = torch.tensor([2**-133, -2**-133], device=device, dtype=x.dtype)
+    codes, scales = quantize_e4m3_two_term_packed(x, pad_zero_row=True)
+    assert scales.view(torch.int32)[:, :2].tolist() == [[0, 146], [0, 0]]
+    assert codes.view(torch.uint8)[:, :2, :2].tolist() == [[[0, 128], [126, 254]], [[0, 0], [0, 128]]]
+    hi, lo = codes.unbind()
+    sh, sl = scales.unbind()
+    hi.view(torch.uint8)[2:m, 0] = 0xb8  # -1
+    lo.view(torch.uint8)[2:m, 0] = 0x44  # +3
+    sh[4:], sl[4:] = 3 + 2**-21, 1 + 2**-23
+    sl[3] = 1
+    lo.view(torch.uint8)[3, 0] = 0
+    lo.view(torch.uint8)[-2, 0] = 0x7f
+    sl[-1] = 0
+    width = RegDirectClassKernel(1, 1, device, two_term_act=True).geometry(2, 1, stack.planes()).superblock * rt
+    geom = rr.Geometry(rt, width, parts, 1, 8)
+    offsets = torch.tensor([0, m], device=device, dtype=torch.int32)
+    items = (offsets + width - 1) // width
+    out = torch.empty(m, stack.rows, dtype=torch.bfloat16, device=device)
+    stack.launch(geom, hi, sh, offsets, torch.arange(m, device=device, dtype=torch.int32), None,
+                 items, 0, 1, out, *rr.scratch(geom, 1, m, device), top_k=1, a_row_mode=0,
+                 mul_weight=False, limit=1., x_lo=lo, a_scale_lo=sl)
+    bits = out.view(torch.int16)
+    assert (bits[:2] == 0).all()
+    assert (bits[2:4] == -32768).all()
+    assert (out[4:-1] == -(2**-23)).all()
+    assert out[-1].isnan().all()
+
+
+def test_two_term_binding_requires_both_terms():
+    kernel = RegDirectClassKernel(1, 1, "cuda", two_term_act=True)
+    x = torch.zeros(1, 32, device="cuda", dtype=torch.float8_e4m3fn)
+    with pytest.raises(rr.GrammarError, match="two.term"):
+        kernel.prepare_input(x, torch.ones(1, device=x.device), 1, "e4m3", x.device)
