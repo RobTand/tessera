@@ -30,11 +30,11 @@
 // so the staging is paid ~once per SM, not once per tile.
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
-#include <ATen/EmptyTensor.h>
 #include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -593,18 +593,33 @@ void require_alignment(const torch::Tensor& t, size_t alignment, const char* nam
                 name, " must be ", alignment, "-byte aligned");
 }
 
+bool overlaps_output(const torch::Tensor& out, const torch::Tensor& input) {
+    if (!out.numel() || !input.numel() || out.device() != input.device()) return false;
+    const auto start = reinterpret_cast<uintptr_t>(out.data_ptr());
+    const auto end = start + out.nbytes();
+    const auto first = reinterpret_cast<uintptr_t>(input.data_ptr());
+    if (first >= end) return false;
+    if (input.is_contiguous()) return first + input.nbytes() > start;
+
+    // Only the decoder's four-column runs table can be strided. In each column,
+    // test the last entry that starts before the output ends.
+    const uintptr_t width = input.element_size();
+    const auto row_step = width * input.stride(0);
+    for (int64_t col = 0; col < input.size(1); ++col) {
+        const auto column = first + col * width * input.stride(1);
+        if (column >= end) continue;
+        const auto row = row_step
+            ? std::min<uintptr_t>(input.size(0) - 1, (end - 1 - column) / row_step) : 0;
+        if (column + row * row_step + width > start) return true;
+    }
+    return false;
+}
+
 void require_buffers(const torch::Tensor& out,
                      std::initializer_list<std::pair<const char*, const torch::Tensor&>> inputs) {
     TORCH_CHECK(!out.is_neg(), "out must not be a negative view");
-    for (const auto& [name, t] : inputs) {
-        if (out.numel() && t.numel() && out.device() == t.device()) {
-            const auto start = reinterpret_cast<uintptr_t>(out.data_ptr());
-            const auto first = reinterpret_cast<uintptr_t>(t.data_ptr());
-            const auto bytes = t.is_contiguous() ? t.nbytes() :
-                at::detail::computeStorageNbytes(t.sizes(), t.strides(), t.element_size());
-            TORCH_CHECK(start + out.nbytes() <= first || first + bytes <= start, "out overlaps ", name);
-        }
-    }
+    for (const auto& [name, t] : inputs)
+        TORCH_CHECK(!overlaps_output(out, t), "out overlaps ", name);
     for (const auto& [name, t] : inputs)
         TORCH_CHECK(!t.is_neg(), name, " must not be a negative view");
 }

@@ -1266,6 +1266,32 @@ def test_native_decode_alias_precedes_negative_view():
 
 
 @cuda
+@pytest.mark.parametrize("strides,out_byte,overlaps", [
+    ((8, 1), 16, False), ((8, 1), 30, True),
+    ((1, 4), 8, False), ((1, 4), 6, True),
+], ids=["row-padding", "row-overlap", "column-padding", "column-overlap"])
+def test_native_decode_strided_runs(strides, out_byte, overlaps):
+    kg = _kg()
+    body = torch.tensor([[1, 2]], dtype=torch.uint8, device="cuda")
+    rep = kg.repack_window_body(body, (1, 2))
+    backing = torch.full((16,), -1, dtype=torch.int32, device=body.device)
+    runs = backing.as_strided((2, 4), strides).copy_(rep.runs)
+    out = backing.view(torch.uint8)[out_byte:out_byte + 4].view(torch.bfloat16).view_as(body)
+    table = torch.arange(1 << L, device=body.device).to(torch.bfloat16)
+
+    def decode():
+        kg._ext().window_decode(rep.words, rep.tile_words, rep.n_tiles, runs, rep.perm, table, L, out)
+
+    if overlaps:
+        with pytest.raises(RuntimeError, match="^out overlaps runs"):
+            decode()
+    else:
+        decode()
+        assert torch.equal(out, body.to(torch.bfloat16))
+    assert torch.equal(runs, rep.runs)
+
+
+@cuda
 def test_gemv_interleaved_input_and_output():
     kg = _kg()
     body = torch.zeros(1, 2, dtype=torch.uint8, device="cuda")

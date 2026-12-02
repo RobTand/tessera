@@ -397,6 +397,7 @@ It requires contiguous BF16 query and output tensors of shape `[tokens, 32, 512]
 The FP32 log-sum-exp output has 32 adjacent heads per token and a row pitch of at least 32 elements.
 Caller-owned output buffers must be disjoint from live inputs and from each other.
 A contiguous window GEMV output can occupy gaps between the elements of a strided activation.
+The native decoder also permits output in gaps between entries of a strided run table.
 
 Re-stamped 2026-10-08 for the graph witness rank correction (issue #1062).
 
