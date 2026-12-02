@@ -102,11 +102,20 @@ def test_routed_moe_reference_and_padding_mask():
     w_pad = topk_weights.clone()
     w_pad[3] = float("nan")
 
+    counter = torch.zeros(4, dtype=torch.int64)
     actual = nvfp4_multi_term_routed_moe_reference(
-        x_pad, topk_ids, w_pad, w13, w2, 2, is_padding=is_padding,
+        x_pad, topk_ids, w_pad, w13, w2, 2, is_padding=is_padding, call_counter=counter,
     )
     assert actual.shape == (m, k) and actual.dtype == torch.bfloat16
     assert torch.equal(actual[3], torch.zeros(k, dtype=torch.bfloat16))
+    assert counter.tolist() == [1, 3, 6, 0]
+
+    all_pad = torch.ones(m, dtype=torch.bool)
+    zeros = nvfp4_multi_term_routed_moe_reference(
+        x_pad, topk_ids, w_pad, w13, w2, 2, is_padding=all_pad, call_counter=counter,
+    )
+    assert torch.equal(zeros, torch.zeros_like(zeros))
+    assert counter.tolist() == [1, 3, 6, 1]
 
     # Independently check each active row through single-expert FP64 oracles and FP32 accumulation.
     for row in range(3):
@@ -131,4 +140,7 @@ def test_routed_moe_reference_and_padding_mask():
     with pytest.raises(ValueError, match="is_padding"):
         nvfp4_multi_term_routed_moe_reference(x, topk_ids, topk_weights, w13, w2, 2,
                                               is_padding=torch.zeros(m, dtype=torch.int32))
+    with pytest.raises(ValueError, match="call_counter"):
+        nvfp4_multi_term_routed_moe_reference(x, topk_ids, topk_weights, w13, w2, 2,
+                                              call_counter=torch.zeros(3, dtype=torch.int64))
 

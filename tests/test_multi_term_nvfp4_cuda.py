@@ -389,8 +389,8 @@ def test_routed_moe_sass_zero_spills():
     dump = shutil.which("cuobjdump") or str(Path(CUDA_HOME) / "bin/cuobjdump")
     sass = subprocess.check_output([dump, "-sass", _extension().__file__], text=True)
     routed = [s for s in sass.split("Function : ")[1:]
-              if "routed_w13_swiglu" in s.splitlines()[0] or "routed_w2" in s.splitlines()[0]]
-    assert routed, "no routed MoE projection kernels found in SASS"
+              if "routed_proj" in s.splitlines()[0]]
+    assert routed, "no routed_proj kernels found in SASS"
     for kernel in routed:
         header = kernel.splitlines()[0]
         assert not re.search(r"\b(?:LDL|STL)\b", kernel), f"{header} spills to local memory"
@@ -398,10 +398,71 @@ def test_routed_moe_sass_zero_spills():
         assert not re.search(r"\bLDG\.E\.U8\b", kernel), f"{header} compiled byte loads for packed words"
 
 
+@pytest.mark.parametrize("m", [1, 4])
+@pytest.mark.parametrize("terms", [1, 2])
+def test_routed_moe_call_counter_eager_and_cudagraph(m, terms):
+    from tessera.multi_term_nvfp4 import nvfp4_multi_term_routed_moe
+
+    rng = torch.Generator().manual_seed(900 + m * 10 + terms)
+    k, n, experts, top_k = 2048, 1792, 8, 4
+    w13, w2 = _make_routed_weights(experts, k, n, rng)
+    counter = torch.zeros(4, dtype=torch.int64, device="cuda")
+
+    x_buf = torch.full((m, k), float("nan"), dtype=torch.bfloat16, device="cuda")
+    ids_buf = torch.randint(0, experts, (m, top_k), generator=rng, dtype=torch.int32).cuda()
+    w_buf = torch.softmax(torch.randn(m, top_k, generator=rng), dim=-1).cuda()
+    pad_buf = torch.ones(m, dtype=torch.bool, device="cuda")
+
+    # Eager all-padded call increments padded_calls only.
+    nvfp4_multi_term_routed_moe(x_buf, ids_buf, w_buf, w13, w2, terms, is_padding=pad_buf, call_counter=counter)
+    assert counter.cpu().tolist() == [0, 0, 0, 1]
+
+    # Eager active call increments active calls, active tokens, and active token*terms.
+    x_act = torch.randn(m, k, generator=rng).bfloat16().cuda()
+    nvfp4_multi_term_routed_moe(x_act, ids_buf, w_buf, w13, w2, terms, call_counter=counter)
+    assert counter.cpu().tolist() == [1, m, m * terms, 1]
+
+    # CUDA graph capture on all-padded buffers + active & partial/padded replays.
+    counter.zero_()
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        nvfp4_multi_term_routed_moe(x_buf, ids_buf, w_buf, w13, w2, terms, is_padding=pad_buf, call_counter=counter)
+    torch.cuda.current_stream().wait_stream(stream)
+    assert counter.cpu().tolist() == [0, 0, 0, 1]
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out_buf = nvfp4_multi_term_routed_moe(
+            x_buf, ids_buf, w_buf, w13, w2, terms, is_padding=pad_buf, call_counter=counter,
+        )
+    # Capture does not execute kernels until replay.
+    assert counter.cpu().tolist() == [0, 0, 0, 1]
+
+    x_buf.copy_(x_act)
+    pad_buf.zero_()
+    graph.replay()
+    assert counter.cpu().tolist() == [1, m, m * terms, 1]
+    assert torch.equal(out_buf, nvfp4_multi_term_routed_moe(x_act, ids_buf, w_buf, w13, w2, terms))
+
+    if m > 1:
+        pad_buf.zero_()
+        pad_buf[m // 2:] = True
+        x_buf[m // 2:] = float("nan")
+        graph.replay()
+        active2 = m // 2
+        assert counter.cpu().tolist() == [2, m + active2, (m + active2) * terms, 1]
+    else:
+        pad_buf.fill_(True)
+        x_buf.fill_(float("nan"))
+        graph.replay()
+        assert counter.cpu().tolist() == [1, 1, terms, 2]
+
+
 @pytest.mark.parametrize("bad_arg,match", [
     ("activation", "activation"),
     ("num_terms", "num_terms"),
     ("is_padding", "is_padding"),
+    ("call_counter", "call_counter"),
     ("topk_ids", "topk_ids"),
     ("topk_weights", "topk_weights"),
     ("w13", "w13"),
@@ -427,6 +488,8 @@ def test_routed_moe_refuses_invalid_inputs(bad_arg, match):
         terms = 5
     elif bad_arg == "is_padding":
         kw["is_padding"] = torch.zeros(3, dtype=torch.bool, device="cuda")
+    elif bad_arg == "call_counter":
+        kw["call_counter"] = torch.zeros(4, dtype=torch.int32, device="cuda")
     elif bad_arg == "topk_ids":
         topk_ids = topk_ids.float()
     elif bad_arg == "topk_weights":
