@@ -105,7 +105,7 @@ int main() {
     static_assert(blocks_per_wgp(0, 65536, 4096) == 0 && blocks_per_wgp(16, 0, 4096) == 0);
 
     auto occ = [](int alu, int l, int nt, bool dump = false) {
-        return [=](int mt) { return blocks_per_wgp(alu, 65536, int(dynamic_lds_bytes(l, nt, mt, dump))); };
+        return [=](int mt, int64_t) { return blocks_per_wgp(alu, 65536, int(dynamic_lds_bytes(l, nt, mt, dump))); };
     };
 
     check_eq("a4_dense_gate_up_NT1_MT4_available", has_mt4_kernel(2, 1), true);
@@ -440,7 +440,7 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
         shape = forced;
     } else if (bpw_override) {
         shape = launch_shape(N, routes, E, P, G, bm, dump_only, device_wgps, L, NT, rdna3,
-                             [=](int) { return bpw_override; });
+                             [=](int, int64_t) { return bpw_override; });
     } else {
         check(device_shape(device, L, NT, N, routes, E, P, G, bm, dump_only, shape));
     }
@@ -753,8 +753,8 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
 static void dense_mt4() {
     constexpr int n = 70, groups = 8;
     for (int l : {10, 12, 14}) for (int nt : {1, 2}) {
-        const void* kernel = selected_kernel(l, 2, nt, 4, false);
-        if (!kernel || kernel == selected_kernel(l, 2, nt, 2, false)) {
+        const void* kernel = kernel_for(l, GateUp, nt, 4, false, true);
+        if (!kernel || kernel == kernel_for(l, GateUp, nt, 2, false, true)) {
             std::fprintf(stderr, "Missing distinct gate_up MT4 kernel at L=%d NT=%d\n", l, nt);
             std::exit(1);
         }

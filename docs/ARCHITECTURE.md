@@ -850,6 +850,8 @@ activation nibbles. On `gfx1151`, the two half-waves exchange their FP16 quarter
 assemble all 16 values in K order.
 The ISA audit checks Wave32, zero static LDS, zero private bytes and zero
 register spills. It reports SGPR and VGPR use for each compiled kernel and reducer.
+Each `dense_kernel` must use at most as many VGPRs as its persistent counterpart.
+The audit checks for unsigned multiply-high and rejects integer division in `dense_kernel`.
 
 Dense and routed down use 16, 32 or 64 activation rows per tile. Automatic
 gate/up dispatch uses 16 or 32. A C++ caller of `launch` can pass
@@ -890,12 +892,19 @@ measured `1.0734×` speedup geomean (`+4.16%` `PPT` GFLOP/J) on `gfx1201` and
 (`gfx1151`) and small-`M` `down/M8`, `gate_up/L12/M16` (`gfx1201`) outliers
 recorded in [RDNA W4A16 & W4A4 Split-K Measurements](measurements/2026-12-02-rdna-splitk-bf16-a4.md).
 
-Dense, routed and dump blocks stride over the flat grid of activation and
-output tiles via `work_range` from `rdna_regdirect_common.cuh`. Each K slice launches one block per tile up to the
-HIP X-grid work-item limit of `UINT32_MAX / 128` (33,554,431 blocks).
-Beyond that limit, blocks stride at resident capacity per slice.
-A block copies a new physical code table only when its expert changes.
-Shared code tables and the activation-scale table load once per block.
+Each K slice launches one block per tile up to `hip_max_x`, the HIP X-grid
+work-item limit of `UINT32_MAX / 128` (33,554,431 blocks). At larger sizes,
+the planner limits the grid to resident capacity per slice.
+`use_dense_kernel` selects `dense_kernel` for positive, unrouted compute grids with one block per tile.
+`device_shape` queries the occupancy of the BF16 producer for that grid to plan Split-K.
+`launch` requires a null sort pointer, activation row mode zero, and top-k of one for unrouted compute.
+Unrouted down also requires a null route weight pointer. For `dense_kernel`,
+`launch` checks that the tile count equals the product of the activation tile and output tile counts.
+`dense_strip_421` visits groups of four activation tiles, then a pair and a
+single tile if needed. Each block loads the code tables and executes one tile.
+Persistent blocks use `work_range` to stride over activation and output tiles.
+Each persistent block loads a new code table when its physical expert changes.
+Each block stages the activation-scale table once when its kernel uses the table.
 The device reads the live prefix before any shared-memory barrier. Surplus Y
 groups supply more X blocks per live slice via `work_range`. A planned single slice needs
 no Split-K partial buffer. A live single slice writes BF16 or quantized projection output directly.
