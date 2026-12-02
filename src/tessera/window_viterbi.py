@@ -14,9 +14,7 @@ Two buffers of class minima share the L2 budget. Only the last step writes
 the full state costs for the epilogue. A separate kernel traces the winning
 states through the stored predecessors.
 
-**Bit-exactness is the contract, not an aspiration.**  The states this
-returns are identical to the reference's and the sse is the same float, which
-takes four things the kernels do deliberately:
+For path costs without NaNs, the kernels reproduce the reference states and SSE.
 
   * ``enable_fp_fusion=False`` on every launch.  Triton contracts ``a*b + c``
     into an FFMA by default -- measured here, 246017 differing results in a
@@ -30,7 +28,8 @@ takes four things the kernels do deliberately:
     including the all-``inf`` classes at step 0, where every candidate ties).
     The scan is spelled as a runtime loop rather than a flat unroll
     (``_resolve_scan_unroll``) -- which changes how many loads are in flight and not
-    the order the selects run in, so it changes the clock and not the bytes.
+    the order of the comparisons. A NaN at a later predecessor cannot win
+    the strict comparison. Issue #2150 tracks this difference from torch.
   * the branch cost is associated exactly as the reference associates it:
     ``(d*d) * w`` per coordinate, then the arity sum, then ``best + branch``.
 
@@ -367,11 +366,8 @@ def _build():
         if HAS_W:
             w0 = tl.load(wptr + xoff, mask=mask_c, other=0.0)[:, None]
 
-        # ``inf`` and a strict ``<`` from f = 0 is exactly the reference's
-        # "seed with f = 0, then improve strictly": a finite first candidate
-        # beats ``inf`` and lands at predecessor 0, an all-``inf`` class never
-        # improves and stays at predecessor 0.  Written this way so the loop
-        # body has no ``f == 0`` special case to broadcast against the tile.
+        # Seed each class from its first predecessor, even if overflow times a
+        # zero weight made its cost NaN. Later predecessors must improve strictly.
         best = tl.full([BC, BL], float("inf"), tl.float32)
         pred = tl.zeros([BC, BL], dtype=tl.int32)
         if SCAN_UNROLL <= 0:
@@ -395,7 +391,7 @@ def _build():
                                             other=0.0)[:, None])
                     cost = cost + e
                 cand = prev + cost
-                take = cand < best
+                take = (f == 0) | (cand < best)
                 best = tl.where(take, cand, best)
                 pred = tl.where(take, f, pred)
         else:
@@ -419,7 +415,7 @@ def _build():
                                             other=0.0)[:, None])
                     cost = cost + e
                 cand = prev + cost
-                take = cand < best
+                take = (f == 0) | (cand < best)
                 best = tl.where(take, cand, best)
                 pred = tl.where(take, f, pred)
 
@@ -873,7 +869,7 @@ def viterbi_window_fused(targets, vectors, window_bits: int, rate: int,
                          weights=None, chunk: int = 512, want_sse: bool = True):
     """The fused CUDA path behind ``encode.viterbi_window``.
 
-    Same arguments, same returns, identical states and identical sse.
+    See the module contract for rounding and predecessor selection.
     Callers go through ``viterbi_window``; this entry point exists so the
     tests can pin the implementation.
 

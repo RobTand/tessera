@@ -1180,8 +1180,8 @@ def viterbi_window(
     ``impl`` picks the machine, never the answer.  ``"reference"`` is the
     torch chain below -- the definition, and the only path on CPU;
     ``"fused"`` is the Triton step kernel in ``window_viterbi``, which
-    returns identical states and the identical sse float (see that module for
-    why that is a contract and not a hope); ``"auto"`` takes the fused path
+    matches the reference states and SSE for path costs without NaNs.
+    See #2150 for a finite-input overflow case. ``"auto"`` takes the fused path
     on CUDA inputs when Triton is present **and the rate is at or below
     ``WINDOW_FUSED_MAX_RATE``**, and the reference otherwise.  ``"fused"``
     asked for explicitly is still honoured above the crossover: the crossover

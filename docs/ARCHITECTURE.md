@@ -6212,8 +6212,15 @@ The fused window Viterbi always uses best-form (#483). Each step carries one
 fp32 minimum per predecessor class and column. Only the last step writes the
 full state costs. The L2 budget fits two buffers of `2^(L-R)` floats per column.
 At L=14 and R=7 on GB10, this raised the batch width from 32 to 512 columns.
-The measured encode was 3.34× faster and did 3.98× as much work per joule,
+The September encode was 3.34× faster and did 3.98× as much work per joule,
 with identical states and SSE. [R7 measurement](measurements/window-best-form-r7-2026-09-19.md)
+
+The scan starts with the first predecessor's cost, including NaN. A later
+predecessor wins only on a strict decrease. Torch can select a later NaN
+when finite inputs overflow (#2150). The December R7 check on sparky measured
+0.41475 s per call for front-form and 0.14809 s for best-form. All three
+blocks per arm had bracketed energy samples. Best-form did 3.30× as much
+work per joule with identical states and SSE (Flux `f5zCL7WGBwu`).
 
 The batch made two changes necessary. The encoder computes the per-(block, rate) column index once
 from the schedule instead of a `torch.nonzero` sync per block per pass, and a

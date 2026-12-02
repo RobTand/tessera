@@ -171,3 +171,17 @@ def test_an_empty_problem_answers_like_the_reference_without_launching(
     assert states.device == ref_states.device
     assert sse == ref_sse == 0.0
     assert torch.equal(states, ref_states)
+
+
+@pytest.mark.parametrize("unroll", ["0", "32"])
+def test_zero_weight_after_fp32_overflow_matches_the_reference(monkeypatch, unroll):
+    """Finite inputs can produce a NaN branch cost when a squared error overflows."""
+    monkeypatch.setenv(wv._SCAN_UNROLL_ENV, unroll)
+    targets = torch.tensor([[0.0], [1e20], [0.0], [0.0]], device="cuda")
+    weights = torch.tensor([[1.0], [0.0], [1.0], [1.0]], device="cuda")
+    table = torch.arange(4, device="cuda", dtype=torch.float32).reshape(-1, 1)
+    args = targets, table, 2, 1, weights
+    reference, expected_sse = viterbi_window(*args, impl="reference")
+    states, sse = viterbi_window(*args)
+    assert torch.equal(states, reference)
+    assert sse.hex() == expected_sse.hex()
