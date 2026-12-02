@@ -1,8 +1,9 @@
-# FIFO queue: check one PR at a time, in queue-label order.
-# Each draft contains the newest master and requires a passing "gate".
-# No batches, parallel checks, priority lanes, splits or automatic retries.
-# Add "queue" to queue. Remove it to dequeue. After failure, use "@mergifyio queue".
-# Keep the issue check on original PRs and the TL3b App command allowance.
+# Check PRs in queue order. Check up to two drafts of up to four PRs each.
+# PRs touching tools/ci/gate_quarantine.json run alone (batch_size: 1) so
+# quarantine-only policy checks are never combined with code PRs.
+# Each draft includes earlier batches and needs a passing "gate".
+# Add "queue" to enter the queue. Remove it to dequeue.
+# Mergify retries failed checks once. After dequeue, use "@mergifyio queue".
 commands_restrictions:
   queue:
     conditions:
@@ -17,7 +18,7 @@ commands_restrictions:
 
 merge_queue:
   mode: serial
-  max_parallel_checks: 1
+  max_parallel_checks: 2
   reset_on_external_merge: always
   status_comments: outcomes
   queue_controls_comment: false
@@ -25,18 +26,34 @@ merge_queue:
   dequeued_label: dequeued
 
 queue_rules:
-  - name: default
+  - name: quarantine
     queue_conditions:
       - base = master
       - -draft
       - label = queue
+      - files = tools/ci/gate_quarantine.json
       - check-success = branch rule
       - check-success = pr-gate
     merge_conditions:
       - check-success = gate
     merge_method: merge
     batch_size: 1
-    max_checks_retries: 0
+    max_checks_retries: 1
+    checks_timeout: 30 minutes
+
+  - name: default
+    queue_conditions:
+      - base = master
+      - -draft
+      - label = queue
+      - files != tools/ci/gate_quarantine.json
+      - check-success = branch rule
+      - check-success = pr-gate
+    merge_conditions:
+      - check-success = gate
+    merge_method: merge
+    batch_size: 4
+    max_checks_retries: 1
     checks_timeout: 30 minutes
 
 pull_request_rules:

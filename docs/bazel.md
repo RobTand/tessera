@@ -94,8 +94,14 @@ operationally by the migration leads. Mergify's 30-minute `checks_timeout` and m
 are unchanged. The controller encodes the fallback-only bound; it adds no
 scheduler.
 
-Mergify's `max_parallel_checks: 1` permits one draft gate at a time.
-One fallback can run six Remote Bazel shards. Per-PR workflow concurrency stays in place.
+Mergify uses `mode: serial` with `batch_size: 4`, `max_parallel_checks: 2`, and `max_checks_retries: 1`.
+It checks up to two drafts of up to four PRs each and retries failed checks once.
+Two concurrent fallback gates can run twelve Remote Bazel shards. Workflow concurrency still groups runs by PR.
+
+Bazel and Boundary use the same base and head from `remote_gate.py git-refs`.
+The command uses Git and the Python standard library to read the Mergify batch base from a Git note or draft body.
+Boundary checks the full set of changes in that batch.
+The workflow removes `Mergifyio/gha-mergify-ci` and `scopes-upload`, which could fail with HTTP 618 when they downloaded the CLI.
 
 Excess action demand queues on the executors. Six shards (Rob, 2026-11-06) aim for a slowest shard of at most 25 minutes
 inside the 30-minute queue timeout. If six shards exceed the
@@ -122,6 +128,6 @@ The approved client supplies authentication. Never place credentials in a comman
 
 Artifact uploads use Python 3.14's standard-library zstd decoder and the byte-identical vendored scanner. Native runners select a pinned CPython 3.14.0 build 20251014 archive by `uname -m` (`x86_64` or `aarch64`), verify its SHA256 from Astral uv 0.9.5 metadata, then replace the gate process in place. This needs no pip and gives no key to a child. Other machines fail closed. Bazel's test interpreters remain unchanged. The gate and seeded-breaks harness share one scan-and-publish boundary: scan fixed `gate-artifacts` staging, then publish it to the runner's automatic upload directory. Both entrypoints select the same scanner runtime. Hosted scans use `gate-output`. Any file still reported as not scanned is excluded with a diagnostic, and the remaining set must pass a clean second scan. Secret hits and unknown scanner diagnostics fail and clear the upload set.
 
-Native history hydration requires the standard Remote Bazel clone's object-pack directory at `.git/objects/pack`; an unexpected Git pack location fails closed before marker cleanup. Directory reads use explicit checkout anchors and cleanup consumes the already enumerated path list. The unnamed-directory-read ratchet stays at 117 modules and 171 sites. Its only exemption is the exact path and SHA256 of the byte-identical vendored third-party scanner, not repository code. A changed byte or another path counts again.
+Native history hydration requires the standard Remote Bazel clone's object-pack directory at `.git/objects/pack`; an unexpected Git pack location fails closed before marker cleanup. Directory reads use explicit checkout anchors and cleanup consumes the already enumerated path list. The unnamed-directory-read ratchet stays at 117 modules and 172 sites. Its only exemption is the exact path and SHA256 of the byte-identical vendored third-party scanner, not repository code. A changed byte or another path counts again.
 
-The repository directory-read census is isolated in `test_directory_read_census` on the uncached runner lane. It verifies that every eligible tracked Python source appears in its measured graph before checking the unchanged 117-module/171-site ceiling. Scanner unit tests keep their remote placement.
+The repository directory-read census is isolated in `test_directory_read_census` on the uncached runner lane. It verifies that every eligible tracked Python source appears in its measured graph before checking the unchanged 117-module/172-site ceiling. Scanner unit tests keep their remote placement.
