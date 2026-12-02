@@ -6808,7 +6808,7 @@ The required library is `tessera_routed_fused_e2m1`, built from
 `serving/csrc/routed_fused_window.cu` for sm_121a. It uses the block-scaled
 FP4 instruction `mma.sync.kind::mxf4nvf4.block_scale.scale_vec::4X`
 with E2M1 operands, UE4M3 group scales, and FP32 accumulation.
-Preparation copies the activation global and checks that each FP32 weight global / activation global ratio is finite and positive.
+T1 preparation copies the activation global and checks that each FP32 weight global / activation global ratio is finite and positive.
 Each routed E2M1 launch creates its own zero counter on the caller's stream; the adapter retains no persistent counter table.
 The BF16, E4M3 and E2M1 SwiGLU clamps preserve NaN in either projection.
 The decoder reads the packed WINDOW words directly; no whole-weight stock
@@ -6824,6 +6824,26 @@ geometry before costly preparation. K is a multiple of 64 and at least
 multiple of 128; down rows are a multiple of 256. Gate/up must share a tile
 stride, but their column permutations can differ. Each projection has one
 expert stride; the down projection can use an independent rate.
+
+The WINDOW library also implements `e2m1_group16_ue4m3_dynamic_t2` for dense and routed weights.
+It quantizes each BF16 row twice, using its FP32 residual for the second term.
+Each term has one FP32 multiplier per input row and one UE4M3 scale per 16 columns.
+The BF16 dense and routed wrappers compute the multipliers over the columns on their rank.
+A caller that quantizes over full logical K passes the same row multipliers to each rank with its slice of codes and group scales.
+Eight logical rows occupy one 16-row MMA tile. Each low term occupies the physical row eight positions after its high term.
+Both partners use the same decoded weight tile and the existing activation ring.
+A 64-row superblock holds 32 logical routes. A partial superblock executes both terms for each active row.
+The rate-8 gate/up launch still requests 93,648 bytes of dynamic shared memory.
+
+The consumer multiplies each FP32 dot by its role's weight global and the reciprocal of its term's row multiplier in FP64.
+It processes one accumulator fragment at a time to keep the FP64 epilogue in registers.
+It adds the terms before direct BF16 rounding. Weighted down applies the route weight before rounding the route.
+Split-K stores an FP32 pair per output and reduces both partners in split order before scaling.
+Routed T2 quantizes the BF16 SwiGLU output again before down. Token reduction keeps its fixed route order.
+Optional INT64 counters record the high and low terms consumed by the epilogue in `scaled_term`.
+Dense counts each logical row. Routed counts each route once at the gate write and once at down.
+The bit-exact and dense random parity tests check term staging and partner-row copies.
+T2 requires finite positive weight globals and refuses static activation scales.
 
 The native dense and routed entries derive the exact word slot from K and the tile word count.
 Each expert's word slice must hold every padded tile. A tile contains 512 BF16/E4M3 weight rows or 1,024 E2M1 weight rows.

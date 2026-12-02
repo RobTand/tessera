@@ -2835,6 +2835,7 @@ ts_py_library(
         "test_route_grid_and_census_guard.py",
         "test_route_trace.py",
         "test_routed_fused_e2m1.py",
+        "test_routed_fused_e2m1_t2.py",
         "test_routed_fused_window.py",
         "test_routed_gate_direct_vllm.py",
         "test_routed_gate_framing.py",
@@ -11121,6 +11122,7 @@ ts_py_library(
         "test_route_grid_and_census_guard.py",
         "test_route_trace.py",
         "test_routed_fused_e2m1.py",
+        "test_routed_fused_e2m1_t2.py",
         "test_routed_fused_window.py",
         "test_routed_gate_direct_vllm.py",
         "test_routed_gate_framing.py",
@@ -19727,6 +19729,52 @@ ts_py_library(
         "//src/tessera:window_gemm_grouped",
         ":resident_tensor_protocol_support",
         ":routed_fused_e2m1_support",
+    ],
+)
+
+ts_py_test(
+    name = "test_routed_fused_e2m1_t2",
+    path = "tests/test_routed_fused_e2m1_t2.py",
+    library = ":test_routed_fused_e2m1_t2_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_routed_fused_e2m1_t2.bytes",
+    path = "tests/test_routed_fused_e2m1_t2.py",
+    library = ":test_routed_fused_e2m1_t2_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_routed_fused_e2m1_t2_lib",
+    srcs = [
+        "test_routed_fused_e2m1_t2.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:alphabet",
+        "//src/tessera:compact_prep",
+        "//src/tessera:decode",
+        "//src/tessera:errors",
+        "//src/tessera:export",
+        "//src/tessera:manifest",
+        "//src/tessera:multi_term_nvfp4",
+        "//src/tessera:native_window_moe",
+        "//src/tessera:routed_fused_e2m1",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/nvfp4_moe_route",
+        "//src/tessera:serving/residency",
+        "//src/tessera:unit_artifact",
+        ":fused_bound",
     ],
 )
 
