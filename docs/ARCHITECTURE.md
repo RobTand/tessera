@@ -653,7 +653,7 @@ The [GB10 promotion receipt](measurements/2026-12-02-stock-nvfp4-t2-promotion.md
 `tessera.regdirect_routed` owns the register-direct routed T-8 kernel (`serving/csrc/regdirect_routed.cu`).
 `tessera.fragment_layout` packs decoded tensor codes. `tessera.fragment_wire` unpacks disk BODY planes before calling the same packer.
 Each warp decodes its own MMA A fragment from the fragment wire and never stages decoded weights in shared memory.
-It serves the e4m3 family at a 14-bit window with the row-scale epilogue, at R2 through R5 (`tessera.fragment_layout.FRAGMENT_RATES`) and any two-rate k-step mix. History lane widths come from `tessera.fragment_layout.history_lanes` (12 lanes for R2 and 8 for R3 through R5).
+It serves the e4m3 family at a 14-bit window with the row-scale epilogue, at R2 through R5 (`tessera.fragment_geometry.FRAGMENT_RATES`) and any two-rate k-step mix. History lane widths come from `tessera.fragment_geometry.history_lanes` (12 lanes for R2 and 8 for R3 through R5).
 The resident FP8 routed loader selects this kernel when the checkpoint declares
 `e4m3_per_row_unfloored_t2` on NVIDIA SM121 at TP1. Legacy FP8 and BF16 use their LUT adapters.
 The loader validates the fragment geometry and refuses shared-add folding.
@@ -9152,7 +9152,9 @@ The following are rules rather than measured values:
   tag where the mainloop has one; the op node itself on the fused native
   routes, e.g. `tessera::window_gemm_dense`). A present-but-empty or
   non-string value is a producer defect the consumer refuses; nothing is
-  emitted with a placeholder. The census join and every `lane_eligibility`
+  emitted with a placeholder. `telemetry.ROUTE_FIELDS` also includes `num_terms`.
+  The activation contract supplies the term count. Routed FP8 T2 records 2.
+  Contracts without a declared term count record `None`. The census join and every `lane_eligibility`
   cell are unchanged: the schedule rides the observation for a gate to read,
   it does not move attestation. The census tool's platform key is
   now `backend.platform_of_this_process()` as well: it used to be

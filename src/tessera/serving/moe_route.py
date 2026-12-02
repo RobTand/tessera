@@ -696,7 +696,7 @@ def _require_regdirect_device(device, prefix):
         token = probed_platform_token(device)
     except (RuntimeError, AssertionError, ValueError) as exc:
         raise ValueError(f"{prefix}: {FP8_T2} requires NVIDIA sm_121, got {device}") from exc
-    if torch.version.hip or token != "sm_121":
+    if token != "sm_121":
         raise ValueError(f"{prefix}: {FP8_T2} requires NVIDIA sm_121, got {token}")
 
 

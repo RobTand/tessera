@@ -411,7 +411,8 @@ def test_routed_fp8_t2_serving(monkeypatch):
         return Counter((t.dtype, tuple(t.shape), t.untyped_storage().nbytes()) for t in tensors)
     assert signature(t for _, t in declared) == signature(expected)
     live = resident_storage_bytes(declared)
-    assert live == retained == resident_storage_bytes(enumerate(expected))
+    fragment_t1_bytes = resident_storage_bytes(enumerate(expected))
+    assert live == retained == fragment_t1_bytes
     from tessera.regdirect_routed import PAYLOAD_FIELDS
     named = dict(declared)
     for group, planes in zip(("gate_up", "down"), control[:2]):
@@ -423,7 +424,7 @@ def test_routed_fp8_t2_serving(monkeypatch):
     legacy_bytes = resident_storage_bytes(legacy.resident_tensors(legacy_layer))
     assert sum(lut_stack_resident_bytes("TESSERA_FP8", EXPERTS, layouts, class_count=len(scheme["expert_classes"]),
                                         tile_rows=TILE_ROWS, table_element_bytes=1)) == legacy_bytes
-    print(f"resident bytes: fragment T1={live}, fragment T2={live}, LUT T1={legacy_bytes}")
+    print(f"resident bytes: fragment T1={fragment_t1_bytes}, fragment T2={live}, LUT T1={legacy_bytes}")
     gu, down, gs, ds, resources, key = bind(True)
     starts = [c["start"] for c in definition.expert_classes]
     ends = [c["end"] for c in definition.expert_classes]
