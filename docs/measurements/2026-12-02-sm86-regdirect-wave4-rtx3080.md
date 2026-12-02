@@ -1,9 +1,10 @@
 # RTX 3080 Ampere register-direct Wave 4
 
-The pinned Wave 3 control was `1a389e6c038ad08c587e578e9595bded06866c7a`. The GPU timing checkout was `7a3f2ba4ecdcabadaf52bcfbe446a4f61a3b4adf`.
+The pinned Wave 3 control was `1a389e6c038ad08c587e578e9595bded06866c7a`. The first GPU timing checkout was `7a3f2ba4ecdcabadaf52bcfbe446a4f61a3b4adf`.
 All measurements used the 68-SM RTX 3080 on trixie. The kernels used CUDA 12.4.131 and PyTorch 2.6.0+cu124.
+The final branch also specializes small dense FP16 batches. [Final branch measurements](#final-branch-measurements)
 
-## Results
+## First timing checkout
 
 R3/R4 dense M=64 E4M3 cold latency was 3.70% above FP16 forward and 1.82% above FP16 in reverse. Routed M=4 FP16 gate/up gained 2.94% and 2.64% in cold GB/s against its control.
 
@@ -99,7 +100,7 @@ The other three cases matched cold medians in both orders. [Five-case comparison
 The detached strict-CUDA run used two xdist workers with work stealing.
 All 391 tests passed and allocated on the RTX 3080. No tests skipped, and all selected modules collected. The skip-reason map was empty.
 Both workers agreed on source digest `62266d7fc8f990150514a9ae9e282b0102224f423c19ada2d9b99f3d48c0c378`. The controller marked the source `verified`.
-[CUDA population](/mnt/shared/flux-jobs/tessera-sm86-wave4-O5rRg0wE/release/surface.json) · [CUDA log](/mnt/shared/flux-jobs/tessera-sm86-wave4-O5rRg0wE/release/cuda.log) · [Publication-head population](/mnt/shared/flux-jobs/tessera-sm86-wave4-O5rRg0wE/final-head/surface.json)
+[CUDA population](/mnt/shared/flux-jobs/tessera-sm86-wave4-O5rRg0wE/release/surface.json) · [CUDA log](/mnt/shared/flux-jobs/tessera-sm86-wave4-O5rRg0wE/release/cuda.log) · [First receipt commit](/mnt/shared/flux-jobs/tessera-sm86-wave4-O5rRg0wE/final-head/surface.json)
 
 The dump test compared every E4M3 byte with `fragment_wire.decode_fragment` across all ten unordered rate pairs.
 Six additional mixed pairs reversed their segments. Finite activation controls compared BF16 words against a reference with FP64 dot products.
@@ -121,7 +122,7 @@ The special-value controls checked NaNs, subnormals, signed widening and the RT=
 
 ## Compiler and trial records
 
-The released `sm_86` binary contains 47 kernels. Every entry has zero stack bytes, spill stores and spill loads.
+The first timing checkout compiled 47 `sm_86` kernels. Every entry has zero stack bytes, spill stores and spill loads.
 All original R3/R4 RT=1, RT=2 and RT=4 projection kernels retain their register counts.
 RT=8 FP16 down uses 112 registers, down from 114. Widening uses 17, down from 22.
 The split kernel for widened R2/R5 gate/up uses 128 registers and admits two blocks per SM.
@@ -155,10 +156,87 @@ The replacement used a detached, matching launcher for each library. [Failed wra
 
 [All trial timings and spills](/mnt/shared/flux-jobs/tessera-sm86-wave4-O5rRg0wE/trials.md) · [Machine-readable trials](/mnt/shared/flux-jobs/tessera-sm86-wave4-O5rRg0wE/trials.tsv) · [Launch scripts and sources](/mnt/shared/flux-jobs/tessera-sm86-wave4-O5rRg0wE)
 
-The final amd64 BuildBuddy job covers the Ampere CPU tests, issue references, graph impact and byte baseline.
-It also checks generated BUILD files, import edges against the pinned commit, and diff whitespace.
+The first amd64 BuildBuddy job passed the Ampere CPU tests, issue references, graph impact and byte baseline.
+It also checked generated BUILD files, import edges against the pinned commit, and diff whitespace.
 [BuildBuddy log](/mnt/shared/flux-jobs/tessera-sm86-wave4-O5rRg0wE/final-cpu/buildbuddy.log) · [Child verdict](/mnt/shared/flux-jobs/tessera-sm86-wave4-O5rRg0wE/final-cpu/client.log) · [Executor records](/mnt/shared/flux-jobs/tessera-sm86-wave4-O5rRg0wE/final-cpu/execution.json) · [Graph check](/mnt/shared/flux-jobs/tessera-sm86-wave4-O5rRg0wE/final-cpu/graph.log)
 
-The measured CUDA source has SHA-256 `6c3d2b974810d85dd37fb96d3d91a158bfb7cde27a4602ca3f4d741179364074`. The Python launcher has SHA-256 `a78a37d21a1cc6ec023a82e7164a0d34f1c8d5cb16513be8dfc869c1f09fb796`.
+The first checkout's CUDA source has SHA-256 `6c3d2b974810d85dd37fb96d3d91a158bfb7cde27a4602ca3f4d741179364074`. The Python launcher has SHA-256 `a78a37d21a1cc6ec023a82e7164a0d34f1c8d5cb16513be8dfc869c1f09fb796`.
 The GPU evidence manifest has SHA-256 `cc41504a7c09a1e58b718389d49d78fa616fc304a5e9f09610500d48387b64c9`.
 [GPU evidence manifest](/mnt/shared/flux-jobs/tessera-sm86-wave4-O5rRg0wE/gpu-evidence.sha256) · [Complete archive manifest](/mnt/shared/flux-jobs/tessera-sm86-wave4-O5rRg0wE/archive.sha256)
+
+## Final branch measurements
+
+Timing commit `7c4d64e14999f53868b092ae03bf52167bf677d9` specializes dense RT=1 and RT=2 FP16 gate/up.
+Each pair gives the forward and reverse medians. Both builds used the same inputs for each cell.
+R3/R4 uses the pinned Wave 3 control. R2/R5 uses the first working four-rate control.
+
+| Rates | Projection | Build | Warm µs | Cold µs | Warm GB/s | Cold GB/s | Board W | Tokens/J |
+|---|---|---|---|---|---|---|---|---|
+| R3/R4 | Dense M=1 FP16 gate/up | Wave 3 | 24.58 / 24.58 | 26.62 / 27.65 | 152.01 / 152.01 | 140.32 / 135.12 | 269.26 / 281.22 | 160.36 / 151.10 |
+| R3/R4 | Dense M=1 FP16 gate/up | Wave 4 | 23.55 / 23.55 | 25.60 / 25.60 | 158.62 / 158.62 | 145.93 / 145.93 | 277.19 / 287.84 | 165.41 / 159.21 |
+| R3/R4 | Dense M=16 FP16 gate/up | Wave 3 | 37.89 / 36.86 | 38.91 / 38.91 | 102.66 / 105.51 | 99.95 / 99.95 | 258.70 / 266.04 | 1742.57 / 1677.14 |
+| R3/R4 | Dense M=16 FP16 gate/up | Wave 4 | 35.84 / 35.84 | 36.86 / 36.86 | 108.52 / 108.52 | 105.51 / 105.51 | 260.70 / 267.42 | 1805.14 / 1765.55 |
+| R3/R4 | Dense M=64 E4M3 gate/up | Wave 3 | 59.39 / 60.42 | 62.46 / 62.46 | 69.35 / 68.18 | 65.94 / 65.94 | 288.26 / 293.00 | 3830.03 / 3731.66 |
+| R3/R4 | Dense M=64 E4M3 gate/up | Wave 4 | 54.27 / 54.27 | 57.34 / 57.34 | 75.90 / 75.90 | 71.83 / 71.83 | 300.23 / 305.01 | 4089.43 / 3962.62 |
+| R3/R4 | Dense M=64 FP16 gate/up | Wave 3 | 56.32 / 56.32 | 59.39 / 59.39 | 77.79 / 77.79 | 73.76 / 73.76 | 295.48 / 301.61 | 3999.45 / 3831.49 |
+| R3/R4 | Dense M=64 FP16 gate/up | Wave 4 | 53.25 / 54.27 | 56.32 / 56.32 | 82.27 / 80.72 | 77.79 / 77.79 | 300.56 / 305.51 | 4145.32 / 4035.22 |
+| R3/R4 | Routed M=4 FP16 gate/up | Wave 3 | 358.40 / 361.47 | 361.47 / 364.54 | 332.92 / 330.09 | 330.09 / 327.31 | 348.99 / 349.31 | 31.98 / 31.73 |
+| R3/R4 | Routed M=4 FP16 gate/up | Wave 4 | 349.18 / 351.23 | 351.23 / 354.30 | 341.70 / 339.71 | 339.71 / 336.76 | 348.68 / 349.11 | 32.93 / 32.67 |
+| R2/R5 | Dense M=1 FP16 gate/up | Four-rate control | 24.58 / 24.58 | 27.65 / 27.65 | 152.09 / 152.09 | 135.20 / 135.20 | 286.48 / 283.06 | 148.71 / 147.57 |
+| R2/R5 | Dense M=1 FP16 gate/up | Wave 4 | 23.55 / 23.55 | 25.60 / 25.60 | 158.71 / 158.71 | 146.01 / 146.01 | 294.68 / 289.23 | 153.48 / 155.20 |
+| R2/R5 | Dense M=16 FP16 gate/up | Four-rate control | 37.89 / 37.89 | 39.94 / 39.94 | 102.71 / 102.71 | 97.44 / 97.44 | 268.38 / 266.27 | 1666.07 / 1639.07 |
+| R2/R5 | Dense M=16 FP16 gate/up | Wave 4 | 35.84 / 37.89 | 38.91 / 38.91 | 108.58 / 102.71 | 100.01 / 100.01 | 266.80 / 264.84 | 1719.04 / 1714.91 |
+| R2/R5 | Dense M=64 E4M3 gate/up | Four-rate control | 60.42 / 60.42 | 63.49 / 63.49 | 68.21 / 68.21 | 64.91 / 64.91 | 290.35 / 297.47 | 3773.82 / 3667.85 |
+| R2/R5 | Dense M=64 E4M3 gate/up | Wave 4 | 55.30 / 56.32 | 57.34 / 58.37 | 74.53 / 73.17 | 71.87 / 70.61 | 299.15 / 306.14 | 3981.55 / 3853.39 |
+| R2/R5 | Dense M=64 FP16 gate/up | Four-rate control | 56.32 / 56.32 | 59.39 / 59.39 | 77.82 / 77.82 | 73.80 / 73.80 | 299.48 / 306.90 | 3923.37 / 3792.79 |
+| R2/R5 | Dense M=64 FP16 gate/up | Wave 4 | 56.32 / 56.32 | 59.39 / 59.39 | 77.82 / 77.82 | 73.80 / 73.80 | 298.16 / 305.63 | 3910.62 / 3814.41 |
+| R2/R5 | Routed M=4 FP16 gate/up | Four-rate control | 373.76 / 376.13 | 375.81 / 378.88 | 319.41 / 317.40 | 317.67 / 315.09 | 348.90 / 349.44 | 30.71 / 30.58 |
+| R2/R5 | Routed M=4 FP16 gate/up | Wave 4 | 360.45 / 365.57 | 363.52 / 367.62 | 331.21 / 326.57 | 328.41 / 324.75 | 348.97 / 348.95 | 31.87 / 31.82 |
+
+R3/R4 dense M=64 E4M3 cold latency differed from FP16 by 1.82 / 1.82%.
+Routed M=4 FP16 gained 2.92 / 2.89% cold throughput against its matched control.
+It reached 50.54 / 50.10% of the 672.16 GB/s copy median.
+
+The 70% target for this copy run was 470.51 GB/s.
+Across 50 matched R3/R4 cases, 3 had higher cold medians in both orders. 2 had higher warm medians in both orders.
+Routed M=64 FP16 gate/up had the largest absolute cold increase among these cases. Its medians rose by 3.46 / 3.07 µs.
+Routed M=64 FP16 gate/up had the largest absolute warm increase among these cases. Its medians rose by 3.07 / 3.78 µs.
+
+R2/R5 dense M=64 E4M3 cold latency differed from FP16 by -3.45 / -1.72%.
+Routed M=4 FP16 gained 3.38 / 3.06% cold throughput against its matched control.
+It reached 48.86 / 48.31% of the 672.16 GB/s copy median.
+
+Across 50 matched R2/R5 cases, 10 had higher cold medians in both orders. 12 had higher warm medians in both orders.
+Routed M=64 FP16 gate/up had the largest absolute cold increase among these cases. Its medians rose by 20.48 / 17.41 µs.
+Routed M=64 FP16 gate/up had the largest absolute warm increase among these cases. Its medians rose by 20.48 / 18.27 µs.
+
+The two profiles produced 400 observations. All 200 comparisons returned identical BF16 output words.
+The timing scope used up to 1,259.0 MiB of host memory. The highest sampled GPU memory was 835 MiB.
+[Full timing and energy tables](/mnt/shared/flux-jobs/tessera-sm86-wave4-O5rRg0wE/final-timings/sweeps.md) · [Raw R3/R4 events and power](/mnt/shared/flux-jobs/tessera-sm86-wave4-O5rRg0wE/paired-wave4/pair-34.json) · [Raw R2/R5 events and power](/mnt/shared/flux-jobs/tessera-sm86-wave4-O5rRg0wE/paired-wave4/pair-25.json) · [All paired deltas](/mnt/shared/flux-jobs/tessera-sm86-wave4-O5rRg0wE/final-timings/sweep-deltas.tsv)
+
+The final GPU evidence manifest has SHA-256 `b68aae8d3079c9d25732f14cc065991f84b06c2f5ea27e5faddfec16740bfaf2`.
+[GPU evidence manifest](/mnt/shared/flux-jobs/tessera-sm86-wave4-O5rRg0wE/final-timings/gpu-evidence.sha256) · [Compiler log](/mnt/shared/flux-jobs/tessera-sm86-wave4-O5rRg0wE/wave4/ptxas.log) · [SASS](/mnt/shared/flux-jobs/tessera-sm86-wave4-O5rRg0wE/wave4/sass.log.gz) · [Register table](/mnt/shared/flux-jobs/tessera-sm86-wave4-O5rRg0wE/final-timings/kernels.tsv)
+
+The dense RT=1 FP16 split kernel uses 75 registers and admits three blocks per SM for both profiles.
+At RT=2, R3/R4 uses 90 registers and the four-rate kernel uses 80. Both admit two blocks per SM.
+The dense R3/R4 RT=4 FP16 split kernel uses 128 registers and admits two blocks per SM.
+Its unsplit kernel uses 152 registers. All 51 compiled kernels have zero stack bytes, spill stores and spill loads.
+Routed R3/R4 RT=1 FP16 down uses 75 registers and admits three blocks per SM. [Occupancy records](/mnt/shared/flux-jobs/tessera-sm86-wave4-O5rRg0wE/wave4/occupancy.json)
+
+The last routed trial specialized the singleton kernel for one K part.
+R3/R4 M=4 cold time rose from 346.11 to 347.14 µs in both orders. The branch retains the previous singleton kernel.
+[Singleton trial](/mnt/shared/flux-jobs/tessera-sm86-wave4-O5rRg0wE/singleton-full-paired/pair-34.json) · [Small dense trial](/mnt/shared/flux-jobs/tessera-sm86-wave4-O5rRg0wE/dense-small-paired/pair-34.json)
+[RT=2 R3/R4 trial](/mnt/shared/flux-jobs/tessera-sm86-wave4-O5rRg0wE/dense-rt2-paired/pair-34.json) · [RT=2 R2/R5 trial](/mnt/shared/flux-jobs/tessera-sm86-wave4-O5rRg0wE/dense-rt2-paired/pair-25.json)
+
+The intermediate RT=1 build improved M=1, 4 and 8, but R3/R4 dense M=16 FP16 remained 1.02 µs slower warm in both orders.
+The RT=2 split trial improved M=9 and M=16 in both orders and both profiles. [Intermediate paired data](/mnt/shared/flux-jobs/tessera-sm86-wave4-O5rRg0wE/publication/paired.tsv)
+
+The strict-CUDA timing run passed 391 tests. All 391 allocated on the RTX 3080.
+Both workers verified the detached source. The controller recorded zero failures, skipped tests and uncollected modules.
+[Timing population](/mnt/shared/flux-jobs/tessera-sm86-wave4-O5rRg0wE/wave4/surface.json) · [Branch-head population](/mnt/shared/flux-jobs/tessera-sm86-wave4-O5rRg0wE/published-head/surface.json) · [Branch-head CUDA log](/mnt/shared/flux-jobs/tessera-sm86-wave4-O5rRg0wE/published-head/cuda.log)
+
+The branch-head CPU check covers the four Bazel targets, generated BUILD files, source import edges and whitespace.
+[BuildBuddy verdict](/mnt/shared/flux-jobs/tessera-sm86-wave4-O5rRg0wE/published-cpu/client.log) · [Executor actions](/mnt/shared/flux-jobs/tessera-sm86-wave4-O5rRg0wE/published-cpu/execution.json) · [Graph check](/mnt/shared/flux-jobs/tessera-sm86-wave4-O5rRg0wE/published-cpu/graph.log)
+
+The final CUDA source has SHA-256 `49ada86cfb84a056835943c1e1bd40e607dbd7ce90892308c818ffaa570622ea`.
+[Source hashes](/mnt/shared/flux-jobs/tessera-sm86-wave4-O5rRg0wE/wave4/source.sha256) · [Complete archive manifest](/mnt/shared/flux-jobs/tessera-sm86-wave4-O5rRg0wE/archive.sha256)
