@@ -1824,6 +1824,10 @@ The existing MLA loader now shares one build owner with the CPU experiment
 row. It retains the final DSO and verifies source, selector, flags, compiler,
 header, image declaration and artifact identity before reuse. A required
 retained build cannot silently compile; runtime loading still requires SM121.
+Cold builds share a directory lock across selectors. Each builder publishes its
+manifest after it retains the recipe and executable. Readers verify their hashes.
+The Python launcher serializes host calls per query device and variant because
+the retained DSO shares the configuration flag across handles.
 The generic loader retains the original schedule by default. The existing
 default-off `TESSERA_RESEARCH_MLA_MASK_SKIP` backend explicitly selects the
 pass-buffer schedule and emits `mg_mask_skip_pass_buffers`; no new flag or
@@ -2039,7 +2043,10 @@ actual DRAM traffic have not been measured. The stock small-batch path, an
 incompatible method or dispatch interface, and a layer whose op is not on
 `forward_cuda` stay stock. Recorded source and predicted library-path
 differences stamp and continue in development mode under D32; actual
-interface, shape, launch and safety checks remain active. Required identity
+interface, shape, launch and safety checks remain active. The fused path requires
+16-byte alignment for vector inputs. The launcher configures shared memory on
+the residual device. An optional clock buffer on that device must hold five
+contiguous, 8-byte-aligned int64 timestamps per tile. Required identity
 `bitwise_vs_stock` uses integer-view comparisons in
 `experiments/mhc/mhc_fused_probe.py` and `tests/test_mhc_fusion_cuda.py`.
 The stock TFLOAT32 tensor-map conversion was measured on GB10 as nearest,
@@ -2055,6 +2062,10 @@ The corrected kernel passed the complete sixty-case integer-view probe on GB10
 including tile variants, deterministic reruns and graph replay. Eight random
 FP32/TF32-halfway native tests also passed; their containing action remained
 failed after a population-path error and an insufficient GPU-memory declaration.
+Subsequent host-only alignment, clock-buffer, and per-device shared-memory opt-in
+hardening moved `csrc/mhc_fused.cu` to source SHA256 `2fd0fc12`; on that source,
+only the 8 GB10 integer-view tests in `tests/test_mhc_fusion_cuda.py` re-ran
+(Flux `f5nT2pyjsKu`), and neither the sixty-case probe nor graph replay was re-run.
 Both the code table and packaged contract remove the obsolete value-equality
 receipt labelled bitwise. The metadata correction changes no kernel or default.
 Calls stock runs at split > 1 stay stock. The retained site
@@ -2093,7 +2104,8 @@ Its stock name, conversions and residency path remain inherited. Only eager
 pure-prefill BF16 queries, 32 heads, latent 512/no RoPE, page 64 packed FP8
 arbitrary-scale KV and 2176 indices can select the qualified MG masked-tile
 kernel; FlashInfer's own resolved plan must say FP8/MG/direct. Mixed, decode,
-staged, unsupported and CUDA stream-capture calls use stock. The backend and
+staged, unsupported and CUDA stream-capture calls use stock. Dispatch and
+telemetry check capture on the query device. The backend and
 policy sources plus the complete sparse-MLA header tree are hash-bound to
 image5be13705. Eager host dispatch counts use the existing per-rank telemetry;
 graph replay counts are not claimed. Actual per-rank post-timing CUDA events
