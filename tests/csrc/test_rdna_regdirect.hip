@@ -173,6 +173,8 @@ extern "C" int rdna_launch_checks(char* out, size_t cap) {
     using tessera::rdna::make_split_cost_spec;
     using tessera::rdna::partial_cost_den;
     static_assert(partial_cost_den(true) == 12 && partial_cost_den(false) == 6);
+    static_assert(choose_splits<true>(64, SplitCostSpec{64, 1, 4096, 16, 32, 256}) == 1,
+                  "omitted rho_den must disable Split-K");
     static_assert(make_split_cost_spec(64, 2, 1408, 8, 20, 80, 32, 32768, true, true).rho_den == 12);
     static_assert(make_split_cost_spec(64, 2, 1408, 8, 20, 80, 32, 32768, true, true).partial_width == 2);
     static_assert(make_split_cost_spec(64, 2, 1408, 8, 32, 128, 32, 16384, false, false).rho_den == 6);
@@ -254,17 +256,18 @@ extern "C" int rdna_launch_checks(char* out, size_t cap) {
     check_eq("cel_skew_dn_L14_M16_h12", choose_splits<true>(320, make_split_cost_spec(88, 1, 4096, 16, 32, 256, 32, 16384, false, false)), 1);
     // Fail-closed and overflow-safe bounds on degenerate or INT32_MAX inputs.
     constexpr int big = std::numeric_limits<int>::max();
-    check_eq("invalid_tiles0", choose_splits(0, SplitCostSpec{64, 1, 4096, 16, 32, 256}), 1);
-    check_eq("invalid_cap0", choose_splits(64, SplitCostSpec{64, 1, 4096, 16, 32, 0}), 1);
-    check_eq("invalid_wgps0", choose_splits(64, SplitCostSpec{64, 1, 4096, 16, 0, 256}), 1);
-    check_eq("invalid_min_g0", choose_splits(64, SplitCostSpec{64, 1, 4096, 16, 32, 256, 32, 0}), 1);
+    check_eq("invalid_tiles0", choose_splits(0, make_split_cost_spec(64, 1, 4096, 16, 32, 256, 32, 0, true, false)), 1);
+    check_eq("invalid_cap0", choose_splits(64, make_split_cost_spec(64, 1, 4096, 16, 32, 0, 32, 0, true, false)), 1);
+    check_eq("invalid_wgps0", choose_splits(64, make_split_cost_spec(64, 1, 4096, 16, 0, 256, 32, 0, true, false)), 1);
+    check_eq("invalid_min_g0", choose_splits(64, SplitCostSpec{64, 1, 4096, 16, 32, 256, 32, 0, 0, 0, 12}), 1);
     check_eq("invalid_rho0", choose_splits(64, SplitCostSpec{64, 1, 4096, 16, 32, 256, 32, 8, 0, 0, 0, 1}), 1);
     check_eq("invalid_pw0", choose_splits(64, SplitCostSpec{64, 1, 4096, 16, 32, 256, 32, 8, 0, 0, 12, 0}), 1);
     check_eq("invalid_pw3", choose_splits(64, SplitCostSpec{64, 1, 4096, 16, 32, 256, 32, 8, 0, 0, 12, 3}), 1);
     check_eq("invalid_pw_neg", choose_splits<true>(16, SplitCostSpec{64, 1, 4096, 16, 32, 256, 32, 8, 0, 0, 12, -1}), 1);
-    check_eq("overflow_max_dims", choose_splits(64, SplitCostSpec{big, 2, big, big, 32, 256, 32}), 1);
-    check_eq("overflow_max_dims_routed", choose_splits<true>(64, SplitCostSpec{big, 2, big, big, 32, 256, 32}), 1);
-    check_eq("overflow_max_tiles", choose_splits(int64_t(big) * 64, SplitCostSpec{64, 1, 4096, 16, 32, 256}), 1);
+    auto big_spec = make_split_cost_spec(big, 2, big, big, 32, 256, 32, 0, true, false);
+    check_eq("overflow_max_dims", choose_splits(64, big_spec), 1);
+    check_eq("overflow_max_dims_routed", choose_splits<true>(64, big_spec), 1);
+    check_eq("overflow_max_tiles", choose_splits(int64_t(big) * 64, make_split_cost_spec(64, 1, 4096, 16, 32, 256, 32, 0, true, false)), 1);
     if (out && cap && used < cap) out[used] = '\0';
     return failures;
 }

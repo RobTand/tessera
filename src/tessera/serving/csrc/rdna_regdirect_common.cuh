@@ -75,7 +75,7 @@ struct SplitCostSpec {
     int min_groups_per_slice = 8;
     int64_t cache_bytes = 0;
     int lds_bytes = 0;
-    int rho_den = 12;
+    int rho_den = 0;
     int partial_width = 1;  // 1 for FP32 (4 B), 2 for paired float2 (8 B).
 };
 
