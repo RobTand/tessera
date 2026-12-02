@@ -19,8 +19,13 @@ def _load(arch, family):
     from torch.utils.cpp_extension import _get_build_directory, load
 
     root = Path(__file__).resolve().parent / "serving" / "csrc"
-    files = {name: (root / name).read_bytes() for name in
-             ("rdna_window.cu", "rdna_window_reader.cuh", "rdna_window_prepare.cuh", "rdna_wmma.cuh")}
+    sources = (
+        root / "rdna_window.cu",
+        root / "rdna_window_reader.cuh",
+        root / "rdna_window_prepare.cuh",
+        root / "rdna_wmma.cuh",
+    )
+    files = {path.name: path.read_bytes() for path in sources}
     digest = sha256(b"".join(sha256(data).digest() for data in files.values())).hexdigest()
     name = f"tessera_rdna_window_{arch}_{family}_{digest}"
     build = _get_build_directory(name + GUARDED_BUILD_SUFFIX, verbose=False)
