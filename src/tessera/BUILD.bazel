@@ -36,6 +36,11 @@ ts_py_library(
     srcs = [
         "_dev/pytest_population.py",
     ],
+    deps = [
+        ":__init__",
+        ":_dev/__init__",
+        ":_dev/surface_publication",
+    ],
 )
 
 ts_py_library(

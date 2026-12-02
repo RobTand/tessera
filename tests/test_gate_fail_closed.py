@@ -53,6 +53,8 @@ def test_success_needs_population_and_timing_evidence():
     ({'failed': 1, 'error': 0}, 1),
     ({'failed': 0, 'error': 1}, 1),
     ({'failed': 0}, 75),
+    pytest.param({'failed': 1}, 1, id='partial-failure'),
+    pytest.param(None, 75, id='touched-old-green'),
 ])
 def test_hosted_gate_checks_surface_after_pytest_returns_zero(tmp_path, monkeypatch, counts, expected):
     runner = load('gate_run')
@@ -62,23 +64,46 @@ def test_hosted_gate_checks_surface_after_pytest_returns_zero(tmp_path, monkeypa
                   'counts': counts, 'not_collected': [], 'skip_reasons': {}}
     fake_pytest = tmp_path / 'fake_pytest.py'
     fake_pytest.write_text(
-        'import sys\n'
+        'import os, sys\n'
         'from pathlib import Path\n'
-        'Path(sys.argv[1]).write_text(sys.argv[2])\n'
+        'if sys.argv[2]:\n'
+        '    Path(sys.argv[1]).write_text(sys.argv[2])\n'
+        'else:\n'
+        '    os.chmod(sys.argv[4], 0o600)\n'
+        'if status := os.environ.get("TESSERA_PYTEST_EXIT_STATUS"):\n'
+        '    Path(status).write_text("0")\n'
         'Path(sys.argv[3]).write_text("<testsuites/>")\n'
-        'Path(sys.argv[1]).with_name("collection.gw0.json").write_text(\n'
+        'Path(os.environ["GATE_COLLECTION_DIR"], "collection.gw0.json").write_text(\n'
         '    \'{"collected":["tests/test_a.py"],"items":{}}\')\n'
     )
-    junit = tmp_path / 'junit.xml'
-    def execute(command, **kwargs):
-        surface = next(arg.split('=', 1)[1] for arg in command if arg.startswith('--surface-json='))
-        return subprocess.run([sys.executable, str(fake_pytest), surface, json.dumps(population),
-                               str(junit)], **kwargs)
-    plan = {'selected': [{'lane': 'torch', 'path': 'tests/test_a.py', 'estimated_seconds': 1}]}
-    out = tmp_path / 'result.json'
-    code = runner.run_plan(plan, root=tmp_path, output=out, junit=junit,
-                           workers=1, affinity={0}, execute=execute)
-    assert json.loads(out.read_text())['pytest_exit_code'] == 0
+    plan = {'population': {'version': 'v1'}, 'mode': 'full', 'base_sha': 'a', 'head_sha': 'b',
+            'selected': [{'lane': 'torch', 'path': 'tests/test_a.py', 'estimated_seconds': 1}]}
+    def run_attempt(directory, counts):
+        directory.mkdir()
+        published = directory / 'surface.json'
+        if counts is None:
+            published.write_text(json.dumps(dict(population, counts={'failed': 0, 'error': 0})))
+            published.chmod(0o644)
+        def execute(command, **kwargs):
+            surface = next(arg.split('=', 1)[1] for arg in command if arg.startswith('--surface-json='))
+            junit = next(arg.split('=', 1)[1] for arg in command if arg.startswith('--junitxml='))
+            payload = json.dumps(dict(population, counts=counts)) if counts is not None else ''
+            return subprocess.run([sys.executable, str(fake_pytest), surface, payload, junit,
+                                   str(published)], **kwargs)
+        out = directory / 'result.json'
+        code = runner.run_plan(plan, root=tmp_path, output=out, junit=directory / 'junit.xml',
+                               workers=1, affinity={0}, execute=execute)
+        return code, json.loads(out.read_text())
+    code, first = run_attempt(tmp_path / 'first', counts)
+    assert first['pytest_exit_code'] == 0
+    if counts == {'failed': 1}:
+        control_code, second = run_attempt(tmp_path / 'second', {'failed': 0, 'error': 0})
+        assert control_code == 0
+        result = load('gate_actions').assess_attempts(
+            plan, [{'index': 0, 'lane': 'torch', 'files': ['tests/test_a.py']}],
+            {1: {0: first}, 2: {0: second}})
+        assert result['exit_code'] == 1
+        assert result['retry_indices'] == []
     assert code == expected
 
 
@@ -113,10 +138,8 @@ def test_aggregate_rejects_a_cuda_population_on_a_cpu_lane(tmp_path):
                   'cuda': True, 'cuda_surface': {'executed': 1},
                   'counts': {'passed': 1, 'failed': 0, 'error': 0},
                   'not_collected': [], 'skip_reasons': {}}
-    path = tmp_path / 'surface.json'
-    path.write_text(json.dumps(population))
     with pytest.raises(ValueError, match='CUDA'):
-        runner.cpu_population(path)
+        runner.require_cpu_population(population)
 
 
 @pytest.mark.parametrize('identity', ['name="tests/test_gpu.py"',

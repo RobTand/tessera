@@ -38,7 +38,8 @@ def fixture_plan():
 def verdict(plan, lane, value, code):
     return {**{k: plan[k] for k in ('base_sha', 'head_sha', 'mode')},
             'population_version': 'cpu-v1', 'lane': lane, 'files': ['tests/test_a.py'],
-            'verdict': value, 'pytest_exit_code': code, 'budget': {'status': 'pass'},
+            'verdict': value, 'pytest_exit_code': code, 'pytest_session_exit_code': code,
+            'budget': {'status': 'pass'},
             'boundary': {'status': 'pass'}, 'collection': {'status': 'pass'}, 'surface': {
                 'schema': 'tessera.test_surface.v3', 'role': 'population', 'cuda': False,
                 'counts': {'failed': 0, 'error': 0},
@@ -157,7 +158,15 @@ def test_gate_builds_a_module_fixture_once_across_workers(tmp_path, monkeypatch,
     tests = tmp_path / 'tests'
     tests.mkdir()
     (tests / 'conftest.py').write_text(
-        'def pytest_addoption(parser): parser.addoption("--surface-json")\n')
+        'from pathlib import Path\n'
+        'def pytest_addoption(parser): parser.addoption("--surface-json")\n'
+        'def pytest_sessionfinish(session):\n'
+        '    if not hasattr(session.config, "workerinput"):\n'
+        '        Path(session.config.getoption("--surface-json")).write_text('
+        + repr(json.dumps({'schema': 'tessera.test_surface.v3', 'role': 'population',
+                           'cuda': False, 'cuda_surface': {'executed': 0}, 'not_collected': [],
+                           'device': 'torch CPU', 'skip_reasons': {},
+                           'counts': {'passed': 16, 'failed': 0, 'error': 0}})) + ')\n')
     marker = tmp_path / 'fixture-builds.txt'
     (tests / 'test_shared.py').write_text(
         'import pathlib, pytest, time\n'
@@ -178,9 +187,6 @@ def test_gate_builds_a_module_fixture_once_across_workers(tmp_path, monkeypatch,
         '        time.sleep(.01)\n'
         f'    with pathlib.Path({str(marker.with_name("independent-workers.txt"))!r}).open("a") as log: log.write(worker_id+"\\n")\n')
     monkeypatch.setattr(runner, '_budget_policy', lambda *args: {'seconds': 20, 'slow': {}, 'enforce': True})
-    monkeypatch.setattr(runner, 'cpu_population', lambda *args: {
-        'role': 'population', 'cuda': False, 'cuda_surface': {'executed': 0},
-        'not_collected': [], 'device': 'torch 2.11 reports no CUDA device', 'counts': {'passed': 8}})
     output = tmp_path / 'output'
     output.mkdir()
     plan = {'mode': 'full', 'base_sha': 'base', 'head_sha': 'head',
@@ -266,9 +272,6 @@ def test_budget_overruns_warn_without_changing_test_verdict(tmp_path, monkeypatc
     runner = load('gate_run')
     monkeypatch.setattr(runner, '_budget_policy', lambda *args: {
         'seconds': 20, 'slow': {}, 'enforce': True})
-    monkeypatch.setattr(runner, 'cpu_population', lambda *args: {
-        'role': 'population', 'cuda': False, 'cuda_surface': {'executed': 0},
-        'not_collected': [], 'device': 'torch CPU', 'counts': {'failed' if failure else 'passed': 1}})
     monkeypatch.setattr(runner, 'collection_coverage', lambda *args: {'status': 'pass'})
     summary = tmp_path / 'summary.md'
     monkeypatch.setenv('GITHUB_STEP_SUMMARY', str(summary))
@@ -277,9 +280,17 @@ def test_budget_overruns_warn_without_changing_test_verdict(tmp_path, monkeypatc
 
     def execute(command, **kwargs):
         calls.append(command)
-        junit.write_text('<testsuite><testcase file="tests/test_a.py" classname="tests.test_a" '
-                         f'name="test_one" time="{seconds}">{failure}</testcase></testsuite>')
-        return SimpleNamespace(returncode=1 if failure else 0)
+        outputs = dict(arg.split('=', 1) for arg in command if arg.startswith(('--junitxml=', '--surface-json=')))
+        Path(outputs['--junitxml']).write_text(
+            '<testsuite><testcase file="tests/test_a.py" classname="tests.test_a" '
+            f'name="test_one" time="{seconds}">{failure}</testcase></testsuite>')
+        code = int(bool(failure))
+        Path(outputs['--surface-json']).write_text(json.dumps({
+            'schema': 'tessera.test_surface.v3', 'role': 'population', 'cuda': False,
+            'cuda_surface': {'executed': 0}, 'not_collected': [], 'device': 'torch CPU',
+            'skip_reasons': {}, 'counts': {'failed': code, 'error': 0}}))
+        Path(kwargs['env']['TESSERA_PYTEST_EXIT_STATUS']).write_text(str(code))
+        return SimpleNamespace(returncode=code)
 
     code = runner.run_plan(fixture_plan(), root=tmp_path, output=tmp_path / 'result.json',
                            junit=junit, workers=1, lane='torch', execute=execute, affinity={0})
@@ -343,7 +354,8 @@ def probe_project(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(ROOT / 'tools/bazel'))
     tests = tmp_path / 'tests'
     tests.mkdir()
-    (tests / 'conftest.py').write_text("""import json
+    (tests / 'conftest.py').write_text("""import atexit
+import json
 import os
 from pathlib import Path
 import pytest
@@ -352,6 +364,9 @@ def pytest_addoption(parser):
     parser.addoption('--surface-json')
 
 def pytest_sessionfinish(session):
+    if status := os.environ.get('PROBE_SESSION_EXIT'):
+        session.exitstatus = int(status)
+        atexit.register(os._exit, 0)
     if path := session.config.getoption('--surface-json'):
         Path(path).write_text(json.dumps({
             'schema': 'tessera.test_surface.v3', 'role': 'population',
@@ -465,6 +480,13 @@ def test_bazel_runner_checks_surface_when_junit_and_exit_pass(tmp_path, probe_pr
     path = probe_project.relative_to(tmp_path).as_posix()
     run_bazel_probe(tmp_path, tmp_path / 'clean', path)
     run_bazel_probe(tmp_path, tmp_path / 'error', path, expected=1, PROBE_ERRORS='1')
+
+
+def test_bazel_runner_requires_the_final_pytest_session_status(tmp_path, probe_project):
+    probe_project.write_text('def test_pass(): pass\n')
+    path = probe_project.relative_to(tmp_path).as_posix()
+    run_bazel_probe(tmp_path, tmp_path / 'clean', path)
+    run_bazel_probe(tmp_path, tmp_path / 'usage-error', path, expected=4, PROBE_SESSION_EXIT='4')
 
 
 @pytest.mark.parametrize(('counts', 'expected'), [

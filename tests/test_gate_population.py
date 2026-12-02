@@ -31,7 +31,8 @@ def test_aggregate_refuses_missing_torch_or_uncollected_modules(surface):
     actions = load('gate_actions')
     plan = {'population': {'version': 'v'}, 'mode': 'full', 'base_sha': 'a', 'head_sha': 'b'}
     record = {**plan, 'population_version': 'v', 'lane': 'torch', 'files': ['tests/test_a.py'],
-              'verdict': 'pass', 'pytest_exit_code': 0, 'budget': {'status': 'pass'},
+              'verdict': 'pass', 'pytest_exit_code': 0, 'pytest_session_exit_code': 0,
+              'budget': {'status': 'pass'},
               'collection': {'status': 'pass'}, 'surface': {
                   'schema': 'tessera.test_surface.v3', 'role': 'population',
                   'counts': {'failed': 0, 'error': 0},

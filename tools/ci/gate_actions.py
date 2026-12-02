@@ -10,7 +10,7 @@ import shutil
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'src'))
-from tessera._dev.pytest_population import has_test_failures, require_population
+from tessera._dev.pytest_population import has_test_failures, is_controller, require_population
 
 
 def _verdict(plan, files, record, lane):
@@ -24,6 +24,9 @@ def _verdict(plan, files, record, lane):
             any(not isinstance(path, str) for path in record['files']) or
             sorted(record['files']) != sorted(files)):
         return None
+    surface = record.get('surface')
+    if is_controller(surface) and has_test_failures(surface):
+        return 'fail'
     if record.get('verdict') == 'fail' and record.get('boundary', {}).get('status') == 'fail':
         return 'fail'
     code = record.get('pytest_exit_code')
@@ -38,10 +41,9 @@ def _verdict(plan, files, record, lane):
         return None
     if verdict == 'fail':
         return 'fail'
-    if verdict == 'pass' and code in (0, 5) and isinstance(budget, dict) and budget.get('status') == 'pass':
-        surface = record.get('surface')
-        if has_test_failures(surface):
-            return 'fail'
+    actual = record.get('pytest_session_exit_code')
+    if (verdict == 'pass' and code in (0, 5) and type(actual) is int and actual == code
+            and isinstance(budget, dict) and budget.get('status') == 'pass'):
         try:
             require_population(surface)
         except ValueError:

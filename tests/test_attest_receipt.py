@@ -21,6 +21,8 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import subprocess
+import sys
 
 import pytest
 
@@ -280,7 +282,7 @@ def test_absent_power_is_a_field_and_never_an_exception():
 # --- receipts read from other tools ---------------------------------------
 
 @pytest.mark.parametrize("rocprofiler", [None, "1"])
-def test_main_copies_committed_census_lane_and_runtime(tmp_path, monkeypatch, rocprofiler):
+def test_attestation_copies_committed_census_lane_and_runtime(tmp_path, monkeypatch, rocprofiler):
     """Exercise the CLI's key selection, not a separately supplied reads list."""
     census_path = ROOT / "experiments" / "results" / "glm53_x_stub_tp1_eager_census.json"
     data = census_path.read_bytes()
@@ -298,8 +300,8 @@ def test_main_copies_committed_census_lane_and_runtime(tmp_path, monkeypatch, ro
     monkeypatch.setattr(attest, "versions_block", lambda identity: {})
     out = tmp_path / "attestation.json"
 
-    assert attest.main(["--out", str(out), "--no-power",
-                        "--census-receipt", str(census_path)]) == 0
+    args = attest._parse_args(["--out", str(out), "--no-power", "--census-receipt", str(census_path)])
+    assert attest._run_attestation(args, out) == 0
     receipt = json.loads(out.read_text(encoding="utf-8"))
     result = receipt["steps"][attest.STEP_ROUTE_CENSUS]
     assert result["status"] == attest.STATUS_RAN
@@ -308,6 +310,36 @@ def test_main_copies_committed_census_lane_and_runtime(tmp_path, monkeypatch, ro
     }
     assert result["receipt"] == str(census_path.resolve())
     assert result["sha256"] == hashlib.sha256(data).hexdigest()
+
+
+def test_cli_refuses_a_masked_probe_failure_with_a_prior_receipt(tmp_path):
+    out = tmp_path / "receipt.json"
+    (tmp_path / "torch.py").write_text(
+        "import atexit, os\n"
+        "from types import SimpleNamespace\n"
+        "version = SimpleNamespace(hip='7.13')\n"
+        "def properties(index):\n"
+        "    if os.environ['ROCPROFILER_REGISTER_ENABLED'] == '1':\n"
+        "        atexit.register(os._exit, 0)\n"
+        "    return SimpleNamespace(gcnArchName='gfx1201')\n"
+        "cuda = SimpleNamespace(is_available=lambda: True, get_device_properties=properties)\n"
+    )
+    env = dict(os.environ, ROCPROFILER_REGISTER_ENABLED="1",
+               PYTHONPATH=os.pathsep.join((str(tmp_path), os.environ.get("PYTHONPATH", ""))))
+    def execute(expected):
+        return subprocess.run([sys.executable, str(TOOL), "--out", str(out),
+                               "--expect-platform", expected, "--no-power"],
+                              env=env, capture_output=True, text=True, timeout=30)
+    control = execute("gfx1201")
+    assert control.returncode == 0, control.stderr
+    assert json.loads(out.read_text())["header"]["measured_platform"] == "gfx1201"
+    prior = _receipt()
+    assert prior["header"]["qualification"] == attest.QUALIFICATION_DEVICE
+    out.write_text(json.dumps(prior))
+    result = execute("gfx1151")
+    assert "this device reads 'gfx1201'" in result.stderr
+    assert result.returncode != 0
+    assert not out.exists()
 
 
 @pytest.mark.parametrize("kind,reads", [

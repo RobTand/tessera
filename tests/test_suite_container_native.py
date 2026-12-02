@@ -34,11 +34,12 @@ def test_inside_requires_a_published_pytest_verdict(tmp_path, monkeypatch, publi
         "import json, os, sys\n"
         "from pathlib import Path\n"
         "surface = Path(sys.argv[sys.argv.index('--surface-json') + 1])\n"
-        "surface.with_suffix('.env').write_text(os.environ.get('ROCPROFILER_REGISTER_ENABLED', 'unset'))\n"
+        "Path(sys.argv[3]).write_text(os.environ.get('ROCPROFILER_REGISTER_ENABLED', 'unset'))\n"
         "if sys.argv[1] != 'missing':\n"
         "    counts = json.loads(sys.argv[1]) if sys.argv[1] != '{' else sys.argv[1]\n"
         "    payload = dict(schema='tessera.test_surface.v3', role='population', counts=counts)\n"
         "    surface.write_text(json.dumps(payload) if isinstance(counts, dict) else counts)\n"
+        "Path(os.environ['TESSERA_PYTEST_EXIT_STATUS']).write_text(sys.argv[2])\n"
         "sys.exit(int(sys.argv[2]))\n"
     )
     surface = tmp_path / "surface.json"
@@ -46,7 +47,7 @@ def test_inside_requires_a_published_pytest_verdict(tmp_path, monkeypatch, publi
         "source": {}, "resources": {"gpus": 0},
         "container": {"--deps-site": str(tmp_path), "--deps-sha256": "deps", "surface": str(surface),
                       "inner": [sys.executable, str(pytest_cli), publication or "missing", str(child_exit),
-                                "--surface-json", str(surface)]},
+                                str(surface.with_suffix(".env")), "--surface-json", str(surface)]},
     }
     launch = tmp_path / "launch.json"
     flux.save(launch, intent)

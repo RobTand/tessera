@@ -10,8 +10,11 @@ import runpy
 import signal
 import subprocess
 import sys
+from tempfile import mkdtemp
 
-from tessera._dev.pytest_population import ROCPROFILER_REGISTER, checked_exit, publication_stamp
+from tessera._dev.pytest_population import (
+    ROCPROFILER_REGISTER, checked_exit, configure_attempt, retarget_surface,
+)
 
 RUNNER = "tools/suite_container.py"
 PODMAN = "/usr/bin/podman"
@@ -465,14 +468,15 @@ def inside(directory, digest, *, source, save, runtime_identity):
     save(directory / "container.entry.json", entry)
     command = [*spec["inner"], "--basetemp", str(Path(os.environ["TMPDIR"]) / "pytest")]
     surface = Path(spec["surface"])
-    previous = publication_stamp(surface)
+    attempt = Path(mkdtemp(prefix=f"{surface.stem}.attempt-", dir=surface.parent))
     env = os.environ.copy()
-    env.setdefault(ROCPROFILER_REGISTER, "0")
+    configure_attempt(env, attempt)
+    command = retarget_surface(command, surface, attempt / "surface.json")
     result = subprocess.call(command, env=env)
     exit_record = snapshot()
     save(directory / "container.exit.json", exit_record)
     _require(entry == exit_record, "inside source/runtime/dependencies changed")
-    return checked_exit(result, surface, previous)
+    return checked_exit(result, surface, attempt)
 
 
 def verify_record(directory, intent, digest, native_id, affinity, *, job_id):

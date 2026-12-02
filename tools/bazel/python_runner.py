@@ -30,13 +30,13 @@ import time
 import xml.etree.ElementTree as ET
 
 # Import siblings by path: tools/ci has modules with common names.
-sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'src'))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from runtime import checkout_of, prepare_remote_test  # noqa: E402
 from tessera._dev.pytest_population import (  # noqa: E402
-    ROCPROFILER_REGISTER, has_test_failures, publication_stamp, read_population,
+    configure_attempt, decode_controller, has_test_failures, require_counts, session_status,
 )
-del sys.path[:2]
+sys.path.pop(0)
 
 PYTEST_TIMEOUT_SECONDS = 300
 
@@ -301,9 +301,9 @@ def main():
     outputs = Path(os.environ.get('TEST_UNDECLARED_OUTPUTS_DIR', private))
     outputs.mkdir(parents=True, exist_ok=True)
     junit = Path(os.environ.get('XML_OUTPUT_FILE') or outputs / 'junit.xml')
-    surface = private / 'surface.json'
+    surface = scratch / 'surface.json'
     gate_run, config = budget(root, budget_argument)
-    environment.setdefault(ROCPROFILER_REGISTER, '0')
+    configure_attempt(environment, scratch)
     environment['GATE_ASSIGNED_FILES'] = json.dumps([path])
     environment['GATE_DESELECT'] = json.dumps(deselect)
     environment['GATE_TEST_TIMEOUTS'] = json.dumps({
@@ -343,17 +343,21 @@ def main():
     started = time.monotonic()
     population = None
     try:
-        previous_surface = publication_stamp(surface)
         status = subprocess.run(command, cwd=root, env=environment, check=False).returncode
         try:
-            population = read_population(surface, previous_surface)
+            population = decode_controller(surface.read_bytes())
+            if status in (0, 5):
+                if has_test_failures(population):
+                    status = 1
+                else:
+                    require_counts(population)
+                    actual = session_status(scratch)
+                    if actual != status:
+                        print(f'pytest process exited {status}, session exited {actual}', file=sys.stderr)
+                        status = actual if 0 < actual < 5 else 2
         except (OSError, ValueError) as error:
             print(f'no CPU population for {path}: {error}', file=sys.stderr)
             status = 2 if status in (0, 5) else status
-        if has_test_failures(population) and status in (0, 5):
-            counts = population['counts']
-            print(f'{path} reports {counts["failed"]} failed, {counts["error"]} errors', file=sys.stderr)
-            status = 1
         if snapshot is not None:
             publish_tl3b_outcomes(outputs, snapshot, status)
     finally:

@@ -10,10 +10,13 @@ import shutil
 import signal
 import subprocess
 import sys
+from tempfile import mkdtemp
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from tessera._dev.pytest_population import ROCPROFILER_REGISTER, checked_exit, publication_stamp
+from tessera._dev.pytest_population import (
+    ROCPROFILER_REGISTER, checked_exit, configure_attempt, retarget_surface,
+)
 from tessera._dev.suite_source import measured_source
 from _flux_shape import THREADS, duration_seconds, resource_shape, memory_peak_receipt
 
@@ -500,8 +503,12 @@ def payload(directory, digest):
                "TESSERA_SUITE_DIRECTORY": str(directory), "TESSERA_SUITE_LAUNCH_SHA256": digest}
         env[ROCPROFILER_REGISTER] = intent.get(ROCPROFILER_REGISTER, "0")
         surface = Path(intent["pytest_surface"]) if "pytest_surface" in intent else None
-        previous_surface = publication_stamp(surface) if surface is not None else None
-        child = subprocess.Popen(intent["command"], env=env, start_new_session=True)
+        command = intent["command"]
+        if surface is not None:
+            attempt = Path(mkdtemp(prefix=f"{surface.stem}.attempt-", dir=surface.parent))
+            configure_attempt(env, attempt)
+            command = retarget_surface(command, surface, attempt / "surface.json")
+        child = subprocess.Popen(command, env=env, start_new_session=True)
         for sig in interrupted:
             child.send_signal(sig)
         code = child.wait()
@@ -515,7 +522,7 @@ def payload(directory, digest):
         if runtime_identity(intent["command"][0], Path.cwd(), timeout=intent["timeout_s"], **runtime_options) != intent["runtime"]:
             raise ValueError("interpreter/dependencies changed during payload")
         record["runtime_verified"] = True
-        return checked_exit(code, surface, previous_surface) if surface is not None else code
+        return checked_exit(code, surface, attempt) if surface is not None else code
     except Interrupted:
         record["interrupted_signal"] = interrupted[0]
         return 128 + interrupted[0]

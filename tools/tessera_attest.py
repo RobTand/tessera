@@ -63,10 +63,12 @@ import concurrent.futures
 import hashlib
 import json
 import os
+from pathlib import Path
 import platform as platform_module
 import shutil
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import threading
 import time
 import urllib.request
@@ -804,7 +806,7 @@ def build_receipt(*, identity: dict, steps: dict, power: dict, reference: dict,
     }
 
 
-def main(argv=None) -> int:
+def _parse_args(argv):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--out", required=True, help="where to write the JSON receipt")
     ap.add_argument("--expect-platform", default=None,
@@ -831,8 +833,10 @@ def main(argv=None) -> int:
                     help="TESSERA_SERVE_MODE the serve ran under")
     ap.add_argument("--power-interval", type=float, default=1.0)
     ap.add_argument("--no-power", action="store_true", help="do not sample package power at all")
-    args = ap.parse_args(argv)
+    return ap.parse_args(argv)
 
+
+def _run_attestation(args, out):
     os.environ.setdefault(ROCPROFILER_REGISTER, "0")
     identity = probe_identity()
     measured = identity.get("platform")
@@ -914,17 +918,37 @@ def main(argv=None) -> int:
                             reference=reference, versions=versions_block(identity),
                             image=args.image, claim_platform=args.claim_platform,
                             limitations=limitations)
-    out = os.path.abspath(args.out)
-    os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
-    with open(out, "w") as handle:
-        json.dump(receipt, handle, indent=2, sort_keys=False)
-        handle.write("\n")
-    header = receipt["header"]
-    print(f"{out}\n{header['scope_sentence']}\n"
-          f"platform {header['platform']} (measured {header['measured_platform']}), "
-          f"qualification {header['qualification']}")
-    for problem in receipt["problems"]:
-        print(f"  problem: {problem}")
+    out.write_text(json.dumps(receipt, indent=2) + "\n")
+    return 0
+
+
+def main(argv=None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    args = _parse_args(argv)
+    out = Path(args.out).absolute()
+    try:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.unlink(missing_ok=True)
+        with TemporaryDirectory(prefix=".attest-", dir=out.parent) as directory:
+            staged = Path(directory) / "receipt.json"
+            child = subprocess.run([sys.executable, str(Path(__file__).resolve()),
+                                    "--receipt-worker", str(staged), *argv], check=False)
+            if child.returncode:
+                return child.returncode
+            receipt = json.loads(staged.read_bytes())
+            header = receipt["header"]
+            if (receipt["schema"] != SCHEMA
+                    or args.expect_platform and header["measured_platform"] != args.expect_platform):
+                raise ValueError("attestation receipt does not match the request")
+            summary = (f"{out}\n{header['scope_sentence']}\n"
+                       f"platform {header['platform']} (measured {header['measured_platform']}), "
+                       f"qualification {header['qualification']}")
+            problems = [f"  problem: {problem}" for problem in receipt["problems"]]
+            staged.replace(out)
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        print(f"attestation receipt unavailable: {error}", file=sys.stderr)
+        return 2
+    print(summary, *problems, sep="\n")
     return 0
 
 
@@ -942,4 +966,6 @@ class _NullContext:
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--receipt-worker"]:
+        raise SystemExit(_run_attestation(_parse_args(sys.argv[3:]), Path(sys.argv[2])))
     raise SystemExit(main())
