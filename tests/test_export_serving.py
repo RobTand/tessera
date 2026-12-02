@@ -32,6 +32,7 @@ import shutil
 import subprocess
 import sys
 import types
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -388,41 +389,38 @@ def test_the_scale_binding_seals_the_bytes_the_roles_consumed(tmp_path, monkeypa
     the sealed scalars, or the export had to refuse -- never both."""
     from tessera import encoder_identity
 
-    experts = 1
-    scales = _nvfp4_scales(experts)
+    scales = _nvfp4_scales(1)
     donor = tmp_path / "input_scales.safetensors"
-    safetensors_torch.save_file(
-        {key: torch.tensor([value], dtype=torch.float32) for key, value in scales.items()},
-        str(donor), metadata={"format": "pt"})
+
+    def _write_donor(offset=0.0):
+        scale_tensors = {key: torch.tensor([value + offset], dtype=torch.float32) for key, value in scales.items()}
+        safetensors_torch.save_file(scale_tensors, str(donor), metadata={"format": "pt"})
+
+    _write_donor()
     original = donor.read_bytes()
 
     real_fixture_id = encoder_identity.encoder_fixture_id
 
     def _rewrite_donor_after_seal():
-        # The partition block calls this after the options are sealed; the
-        # rewrite lands in the window the old two-pass read raced through.
         try:
             return real_fixture_id()
         finally:
-            safetensors_torch.save_file(
-                {key: torch.tensor([value + 100.0], dtype=torch.float32)
-                 for key, value in scales.items()},
-                str(donor), metadata={"format": "pt"})
+            _write_donor(100.0)
 
     monkeypatch.setattr(encoder_identity, "encoder_fixture_id",
                         _rewrite_donor_after_seal)
+    monkeypatch.setattr(export, "encode_linear_planes", partial(export.encode_linear_planes, scale_refit=0))
     generator = torch.Generator().manual_seed(492)
     tensors = {f"{STACK}.0.{projection}.weight":
                torch.randn(NVFP4_INTER, NVFP4_HIDDEN, generator=generator) * 0.02
                for projection in ("gate_proj", "up_proj", "down_proj")}
     tensors["model.language_model.layers.0.norm.weight"] = torch.randn(
         NVFP4_HIDDEN, generator=generator).bfloat16()
-    config = _config(experts)
+    config = _config(1)
     config["text_config"].update(hidden_size=NVFP4_HIDDEN, moe_intermediate_size=NVFP4_INTER)
     out = _export(tmp_path, monkeypatch, tensors, {STACK: {"grid": "E2M1x2", "q256": 896}},
                   "--device", "cpu", "--input-scales", str(donor), *PART_ARGV, config=config)
-    manifest = _part_manifest(out)
-    options = manifest["export_partition"]["identity"]["options"]
+    options = _part_manifest(out)["export_partition"]["identity"]["options"]
     assert options["input_scales_sha256"] == hashlib.sha256(original).hexdigest()
     with safetensors_torch.safe_open(str(out / "model.safetensors"), framework="pt") as handle:
         for key, value in scales.items():
