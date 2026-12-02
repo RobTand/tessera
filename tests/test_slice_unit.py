@@ -1584,7 +1584,7 @@ def test_the_release_element_width_is_one_number(monkeypatch, body, plane):
     premise is asserted from that predicate rather than restated.
 
     Both readers are covered because there are two: ``parse_unit_artifact``
-    reads a TCQ unit's RELEASE plane and ``_read_window_unit`` reads a window
+    reads a TCQ unit's RELEASE plane and ``_window_unit`` reads a window
     unit's.  The unit is encoded with ``released_positions=0`` and released by
     hand so the codes are this test's and not an argmin's; they are distinct
     and non-zero, so a reader left at the old width reads different numbers
