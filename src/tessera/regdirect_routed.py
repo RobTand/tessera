@@ -18,7 +18,7 @@ import os
 import torch
 
 from .errors import GrammarError
-from .fragment_wire import FRAGMENT_RATES, history_lanes
+from .fragment_layout import FRAGMENT_RATES, history_lanes
 
 TILE = 128            # rows per task
 KSTEP = 32            # columns per pair group per unit k-step
@@ -375,66 +375,6 @@ def forward(mode: int, payload, geom: Geometry, x_zero_row: torch.Tensor, a_scal
                    ks, top_k, geom.k_parts, a_row_mode, mul_weight, limit, hint, geom.grid, *residual)
 
 
-class RegDirectClassKernel:
-    """The ``routed_class_dispatch.RoutedClassKernel`` binding of this kernel.
-
-    ``parameters["regdirect"]`` maps mode (0 gate/up, 2 down) to one :data:`PAYLOAD_FIELDS`
-    tensor payload holding every expert of the layer in storage order, so a span's absolute
-    ``start``/``end`` index it directly. Each launch owns its split-K scratch. The claim counter
-    is unused: work units are striped over a fixed grid. Set ``two_term_act=True`` (default
-    ``False``) to opt into two-term E4M3 activation residual packing on decode superblocks with
-    ``<= 4`` routes.
-    """
-
-    def __init__(self, experts: int, top_k: int, device, *, two_term_act: bool = False):
-        self.two_term_act = two_term_act
-        self.experts, self.top_k = experts, top_k
-        self.sms = torch.cuda.get_device_properties(torch.device(device)).multi_processor_count
-
-    def geometry(self, mode: int, tokens: int, payload) -> Geometry:
-        _, rows, ks = payload_rows_ks(mode, payload)
-        return geometry(mode, tokens, self.top_k, rows, self.experts, ks, self.sms)
-
-    def work_shape(self, mode, tokens, index, parameters):
-        g = self.geometry(mode, tokens, parameters["regdirect"][mode])
-        return g.superblock, g.units_per_item
-
-    def prepare_input(self, x, a_scale, rows, family, device):
-        from .errors import GrammarError
-        from .routed_fused import quantized_routed_input
-        if family == "value":
-            raise GrammarError("the register-direct kernel takes E4M3 activations, not the value family")
-        if self.two_term_act and x.dtype == torch.bfloat16 and a_scale is None:
-            from .two_term_fp8 import quantize_e4m3_two_term
-            hi, sh, lo, sl = quantize_e4m3_two_term(x)
-            # The dispatcher tracks the lifetime of these two buffers across class streams.
-            codes = hi.new_empty((2, hi.shape[0] + 1, hi.shape[1]))
-            codes[0, :-1].copy_(hi)
-            codes[1, :-1].copy_(lo)
-            codes[:, -1].zero_()
-            return codes, torch.stack((sh, sl))
-        xq, scale = quantized_routed_input(x, a_scale, rows, family, device)
-        return with_zero_row(xq), scale
-
-    def launch(self, mode, x, a_scale, *, index, start, end, prefix, counter, routing, parameters, bm,
-               work_units, empty_scale, a_row_mode, mul_weight, limit, out):
-        from .errors import GrammarError
-        payload = parameters["regdirect"][mode]
-        g = self.geometry(mode, routing.tokens, payload)
-        if (g.superblock, g.units_per_item) != (bm, work_units):
-            raise GrammarError(f"launch shape ({bm}, {work_units}) differs from work_shape "
-                               f"({g.superblock}, {g.units_per_item})")
-        planes = tuple(payload[:len(PAYLOAD_FIELDS)])
-        workspace = scratch(g, self.experts, routing.routes, x.device)
-        x_lo = a_scale_lo = None
-        if x.ndim == 3:
-            x, x_lo = x.unbind()
-            a_scale, a_scale_lo = a_scale.unbind()
-        forward(mode, planes + workspace, g, x, a_scale, routing.offsets, routing.flat_sorted,
-                routing.rw_sorted if mul_weight else None, prefix, start, end, out, top_k=routing.top_k,
-                a_row_mode=a_row_mode, mul_weight=mul_weight, limit=limit, x_lo=x_lo, a_scale_lo=a_scale_lo)
-
-
 # ---------------------------------------------------------------------------
 # the layer build: fragment-order stacks from the class build's construction planes
 # ---------------------------------------------------------------------------
@@ -444,9 +384,8 @@ def fragment_stack(mode: int, experts) -> dict:
     ``experts`` yields, per expert in storage order, ``(codes [P, rows, cols], rates,
     start [P, cols] | None, table uint8 [P, 2^14], scale fp32 [P, rows])``: P = 2 (gate, up) for
     mode 0, 1 (down) for mode 2, codes in original column order.  Each is repacked with
-    :func:`tessera.fragment_wire.repack_codes` on the codes' device."""
-    from .errors import GrammarError
-    from .fragment_wire import repack_codes
+    :func:`tessera.fragment_layout.repack_codes` on the codes' device."""
+    from .fragment_layout import repack_codes
     group = "gate_up" if mode == 0 else "down"
     wire, hist, w0, h0, rate, kperm, table, wscale = [], [], [], [], [], [], [], []
     wo = ho = 0
@@ -504,7 +443,6 @@ def layer_stacks(gate, up, down, tables, rungs: "dict | None" = None) -> dict:
     """``{0: gate/up planes, 2: down planes}`` from the class build's full-layer bundles and their
     composed tables (``routed_fused.compose_table8``: uint8 ``[E, 2^14]``, the E4M3 instruction's).
     ``rungs[e]`` = (gate, up, down) q256: each expert's rates must spend exactly that rung."""
-    from .errors import GrammarError
     for b, t in zip((gate, up, down), tables):
         if b.family != "e4m3" or int(b.window_bits) != 14:
             raise GrammarError(f"the register-direct kernel serves the e4m3 family at a 14-bit window with "
@@ -537,32 +475,3 @@ def layer_stacks(gate, up, down, tables, rungs: "dict | None" = None) -> dict:
             yield c.unsqueeze(0), r, None if s is None else s.unsqueeze(0), tables[2][e].unsqueeze(0), down.scale_all[e].unsqueeze(0)
 
     return {0: fragment_stack(0, gate_up()), 2: fragment_stack(2, down_())}
-
-
-def _field(c, name):
-    return c[name] if isinstance(c, dict) else getattr(c, name)
-
-
-def build_layer(gate, up, down, classes, device, *, top_k: int, max_tokens: int, two_term_act: bool = False):
-    """``(parameters, kernel)`` for ``routed_class_dispatch``: ``parameters["regdirect"]`` maps
-    modes 0 and 2 to read-only planes. Each launch sizes its scratch from the current routes.
-    The layer builder accepts ``max_tokens`` for compatibility.
-
-    ``gate``/``up``/``down`` are the full storage-ordered construction bundles before retirement
-    (TP cut applied); ``classes`` give ``start``, ``end`` and ``q256`` (``w13``: gate, up;
-    ``w2``: down), and every expert's actual rates must spend exactly its class's rung.
-    ``two_term_act`` (default ``False``) forwards to :class:`RegDirectClassKernel`."""
-    from .errors import GrammarError
-    from .routed_fused import compose_table8
-    n = int(down.experts)
-    spans = sorted((int(_field(c, "start")), int(_field(c, "end")), _field(c, "q256")) for c in classes)
-    if [s[0] for s in spans] != [0] + [s[1] for s in spans[:-1]] or spans[-1][1] != n:
-        raise GrammarError(f"classes {[(a, b) for a, b, _ in spans]} do not tile the {n} experts in order")
-    rungs = {}
-    for a, b, q in spans:
-        for e in range(a, b):
-            rungs[e] = (int(q["w13"][0]), int(q["w13"][1]), int(q["w2"][0]))
-    tables = tuple(compose_table8(b).to(device) for b in (gate, up, down))
-    stacks = {mode: FragmentStack(**planes) for mode, planes in layer_stacks(gate, up, down, tables, rungs).items()}
-    kernel = RegDirectClassKernel(n, top_k, device, two_term_act=two_term_act)
-    return {"regdirect": {mode: st.planes() for mode, st in stacks.items()}}, kernel
