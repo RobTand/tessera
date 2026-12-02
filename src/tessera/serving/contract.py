@@ -1547,6 +1547,8 @@ def validate_serving_contract(contract: Mapping[str, Any], *,
         _validate_attested_wire(entry, route, where)
         if "allowable_rungs" in entry:
             _validate_allowable_rungs(entry, route, where)
+        elif contract["contract_version"] >= 71 and ROUTES[route]["body"] == "WINDOW":
+            raise ValueError(f"{where}: contract v71 requires allowable_rungs on a WINDOW reader")
         families[entry["family"]] = entry
 
     block = contract["lane_eligibility"]
@@ -2054,7 +2056,7 @@ def _validate_allowable_rungs(entry: Mapping[str, Any], route: str, where: str) 
             f"{at}: range {rng} step {rstep} is not inside the reader's grid [{low}, {high}] "
             f"step {step}. An allowable rung is one the decoder reads.")
     ar, cap = _family_arity_cap(entry, where)
-    if rule["code_arity"] != ar or isinstance(rule["code_arity"], bool):
+    if type(rule["code_arity"]) is not int or rule["code_arity"] != ar:
         raise ValueError(
             f"{at}.code_arity is {rule['code_arity']!r}; grid {entry['grid']!r} codes {ar} "
             "weight(s) per code.  A reader resolves a rung to its run table as "
@@ -3046,6 +3048,8 @@ def _validate_wire_stamp(item: Mapping[str, Any], route: str, at: str) -> None:
             raise ValueError(
                 f"{at}.{field} is {item[field]!r}; a wire.recipes entry carries integers "
                 "here, and a stamp that does not spell one is nothing a preflight can compare")
+    if "window_bits" in expected and item["window_bits"] != expected["window_bits"]:
+        raise ValueError(f"{at}.window_bits must be {expected['window_bits']} for {route}")
     for field in ("sigma", "channel_sigma"):
         value = item[field]
         if value is not None and not isinstance(value, (int, float)):

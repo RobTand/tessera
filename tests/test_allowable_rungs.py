@@ -25,6 +25,7 @@ from tessera.serving.contract import (ALLOWABLE_RULES, cell_covers_rung, derived
                                       rung_rates, validate_serving_contract)
 
 E4M3 = "TESSERA_E4M3_K1"
+E2M1 = "TESSERA_E2M1_K2"
 ROUTED = "tessera_e4m3_k1_routed_moe_sm121_batch_resident"
 
 
@@ -72,6 +73,49 @@ def test_the_e4m3_rule_admits_every_rung_of_its_attested_run_tables(contract):
 
 
 BF16 = "TESSERA_BF16_K1"
+
+
+def test_e2m1_window_rule_and_cell_coverage(contract):
+    row = _row(contract, E2M1)
+    rule = row["allowable_rungs"]
+    assert contract["changelog"][0]["contract_version"] == contract["contract_version"] >= 71
+    assert rule["rule"] == "window_rate_set" and rule["code_arity"] == 2
+    assert rule["range_q256"] == [128, 1024] and rule["step_q256"] == 1
+    assert rule["wire"] == dict(body="window", span=1, plane="lut16", window_bits=14,
+                                seed=0, sigma=None, channel_sigma=None)
+    rungs = range(128, 1025)
+    assert rule["run_tables"] == [list(t) for t in sorted({rung_rates(row, q) for q in rungs})]
+    assert rule["excluded_run_tables"] == rule["excluded_q256"] == []
+    assert [q for q in range(127, 1026) if rung_allowable(row, q)] == list(rungs)
+    assert row["attested_rungs_q256"] == row["candidate_rungs_q256"] == [896]
+    assert rung_rates(row, 896) == (7,)
+    cells = [c for c in contract["lane_eligibility"]["cells"] if c["family"] == E2M1]
+    assert cells
+    for cell in cells:
+        assert cell["evidence"]["grade"] == "route_only"
+        assert cell["run_tables"] == [[7]]
+        assert [q for q in rungs if cell_covers_rung(cell, q, row)] == [896]
+
+
+def test_v71_requires_the_window_rule_without_cell_tables(contract):
+    table = copy.deepcopy(contract)
+    _row(table, E2M1).pop("allowable_rungs", None)
+    _rederive(table)
+    table["contract_version"] = 70
+    validate_serving_contract(table)
+    table["contract_version"] = 71
+    with pytest.raises(ValueError, match="contract v71 requires allowable_rungs on a WINDOW reader"):
+        validate_serving_contract(table)
+
+
+def test_e2m1_refuses_a_window_width_the_reader_cannot_decode(contract):
+    table = copy.deepcopy(contract)
+    row = _row(table, E2M1)
+    row["allowable_rungs"]["wire"]["window_bits"] = 12
+    for stamp in row["attested_wire"]:
+        stamp["window_bits"] = 12
+    with pytest.raises(ValueError, match="window_bits"):
+        validate_serving_contract(table)
 
 
 def test_the_bf16_rule_admits_every_rate_the_dense_launch_reads(contract):
@@ -220,6 +264,8 @@ def test_an_unknown_rule_admits_nothing_and_is_refused(contract):
     ("evidence", ["/abs/path.md"], "repository path"),
     ("evidence", [], "evidence"),
     ("code_arity", 2, "code_arity"),
+    ("code_arity", 1.0, "code_arity"),
+    ("code_arity", True, "code_arity"),
 ])
 def test_a_malformed_rule_is_refused_by_name(contract, field, value, match):
     bad = copy.deepcopy(contract)
