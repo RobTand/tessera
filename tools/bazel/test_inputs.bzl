@@ -52,6 +52,10 @@ TEST_INPUTS = {
         data = ["//experiments:t4_code/fp4_arithmetic_attest.py"],
         reason = "run_in_image.sh checks the script named by the test's bare filename under the checkout argument; the controlled container does not execute it.",
     ),
+    "//tests:test_bazel_full_shards": struct(
+        data = ["//tests:BUILD.bazel"],
+        reason = "The shard balance test reads test target declarations. The generator excludes BUILD files from inferred inputs.",
+    ),
     "//tests:test_bazel_gate": struct(
         data = ["//tools/bazel:BUILD.bazel"],
         reason = "the pool contract reads the handwritten platform BUILD file; BUILD files are excluded from inferred source inputs.",

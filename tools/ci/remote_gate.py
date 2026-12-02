@@ -19,7 +19,7 @@ import urllib.error
 import urllib.request
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import full_shards  # noqa: E402
+import full_shard_plan  # noqa: E402
 
 API = 'https://app.buildbuddy.io/api/v1/'
 IMAGE = ('docker://gcr.io/flame-public/rbe-ubuntu24-04@sha256:'
@@ -33,7 +33,7 @@ GIT_SHA = r'[0-9a-f]{40}'
 DIAGNOSTICS = ('bazel-remote-grpc.log', 'execution_log.binpb.zst')
 DONE = 'COMPLETE_INVOCATION_STATUS'
 LOST = 'DISCONNECTED_INVOCATION_STATUS'
-GATE_FALLBACK_CONCURRENCY = full_shards.COUNT
+GATE_FALLBACK_CONCURRENCY = full_shard_plan.COUNT
 
 
 class RemoteError(RuntimeError):
@@ -224,8 +224,10 @@ def run_request(args, full_shard=None):
         command.append('--plan-full')
     else:
         arch, index = full_shard
-        if arch not in full_shards.ARCHES or type(index) is not int or index not in range(full_shards.COUNT):
-            raise RemoteError('invalid full-shard coordinates')
+        try:
+            full_shard_plan.require_coordinates(arch, index)
+        except ValueError as error:
+            raise RemoteError(str(error)) from error
         command.extend(['--full-shard', f'{arch}:{index}'])
     return {
         'repo': args.repo,
@@ -316,17 +318,20 @@ def parse_result(raw, head):
 def merge_full_shards(plan, parts):
     """Accept every complete, disjoint shard result per requested arch."""
     arches = ['amd64'] if plan['mode'] == 'pr' else ['amd64', 'arm64']
+    digest = plan.get('full_plan_digest')
+    if not isinstance(digest, str) or not re.fullmatch('[0-9a-f]{64}', digest):
+        raise RemoteError('full plan has no valid plan digest')
     if set(plan.get('full_populations', {})) != set(arches):
         raise RemoteError('full plan has the wrong architecture populations')
-    if len(parts) != full_shards.COUNT * len(arches):
+    if len(parts) != full_shard_plan.COUNT * len(arches):
         raise RemoteError('full run is missing shard records')
     merged = dict(plan, inputs=list(plan.get('inputs', [])))
     records = {}
     for arch in arches:
         expected = plan['full_populations'][arch]
         rows = [part for part in parts if part.get('full_shard', {}).get('architecture') == arch]
-        if (len(rows) != full_shards.COUNT
-                or {part['full_shard'].get('index') for part in rows} != set(range(full_shards.COUNT))
+        if (len(rows) != full_shard_plan.COUNT
+                or {part['full_shard'].get('index') for part in rows} != set(range(full_shard_plan.COUNT))
                 or any(type(part['full_shard'].get('index')) is not int for part in rows)):
             raise RemoteError('full run has missing or duplicate shard coordinates')
         rows.sort(key=lambda row: row['full_shard']['index'])
@@ -337,6 +342,8 @@ def merge_full_shards(plan, parts):
                 raise RemoteError('full shard union differs from the planned ' + kind)
         failed, warnings, bad = set(), [], False
         for row in rows:
+            if row['full_shard'].get('plan_digest') != digest:
+                raise RemoteError('full shard plan digest differs from the initial plan')
             if row.get('head') != plan['head'] or row.get('mode') != plan['mode'] or row.get('error'):
                 raise RemoteError('full shard has the wrong head, mode or an error')
             if (row.get('verdict') not in ('pass', 'fail', 'skipped')
@@ -513,7 +520,7 @@ def execute(client, args):
         result = bisect_verdict(plan, args.failed.split(','))
     elif 'full_populations' in plan and not plan.get('error') and not plan.get('inputs'):
         arches = ['amd64'] if args.mode == 'pr' else ['amd64', 'arm64']
-        coordinates = [(arch, index) for arch in arches for index in range(full_shards.COUNT)]
+        coordinates = [(arch, index) for arch in arches for index in range(full_shard_plan.COUNT)]
         if args.mode == 'pr':
             if plan.get('selection') != 'fallback':
                 raise RemoteError('only gate fallback may submit parallel full shards')
