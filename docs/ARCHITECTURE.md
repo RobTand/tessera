@@ -628,8 +628,10 @@ replay it trips a device assertion. The error can surface at the next stream
 synchronization, and the process may need to restart before further GPU work.
 
 The block capacity is the WGP count times the smaller of two limits. HIP reports
-the kernel's register and wave limit with zero dynamic LDS. The LDS limit is
-`2 * floor(CU_LDS / dynamic_LDS_bytes)` because each block uses one CU.
+the kernel's register and wave limit with zero dynamic LDS. The planner assumes
+that the dynamic LDS of one block must fit in the LDS of one CU. It reads the CU
+LDS size from the HIP per-block limit. The LDS limit is then
+`2 * floor(CU_LDS / dynamic_LDS_bytes)` blocks per WGP.
 Compute kernels stage 512 bytes of FP16 activation scales when the code tables
 total at most 8 KiB or when MT=4 uses one table. At L=14 with one table and
 64 KiB per CU, MT=1 and MT=2 use 16,384 bytes (eight blocks per WGP).
