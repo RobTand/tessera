@@ -816,6 +816,21 @@ K accumulation. Gate/up rounds both projections to BF16 before SwiGLU.
 Down applies the route weight before BF16 rounding. `token_sum_shared`
 rounds the ordered route sum to BF16 before the shared add.
 
+`dense_gate_up_quant` and `routed_gate_up_quant` round SwiGLU to BF16 in registers.
+They return packed E2M1 codes `[routes, rows/2]` and UE4M3 scale bytes `[routes, rows/16]` as uint8 tensors.
+Dense output follows input row order. Routed output follows sorted route order.
+Both calls require two projections, complete groups of 16 output columns and a finite, positive FP32 `output_global`.
+Each half-wave quantizes one group with the same rounding functions as `e2m1_group16_ue4m3_static`.
+With multiple live slices, the reducer applies those functions after summing the FP32 partials.
+Both calls use the BF16 producer's split plan to preserve its arithmetic order.
+
+`routed_down_sum` returns BF16 `[tokens, rows]`. A planned one-slice launch uses flat BF16 route scratch and the ordered sum kernel.
+With multiple planned slices, the producer writes FP32 partials and the inverse route permutation.
+It writes slice zero even when the live route prefix selects one slice.
+Each reducer thread owns a token and one or four output columns.
+It rounds each weighted route to BF16, adds the routes in top-k order and rounds the sum to BF16.
+The reducer then adds the optional shared BF16 row and rounds the result to BF16.
+
 Each block copies its physical tables to dynamic LDS in aligned 16-byte units.
 The weight scale LUT stays in wave registers. The K loop selects the word stride
 and history conditions once per rate run. Gate/up issues the word, history and
@@ -833,8 +848,8 @@ register spills. It reports SGPR and VGPR use for each compiled kernel and reduc
 Dense and routed down use 16, 32 or 64 activation rows per tile. Automatic
 gate/up dispatch uses 16 or 32. A C++ caller of `launch` can pass
 `LaunchShape.mt = 4` for dense gate/up with one or two code tables.
-That kernel decodes both weight operands before it streams one activation
-operand at a time through both projections.
+The BF16 and quantized `MT=4` gate/up kernels decode both weight operands.
+They stream one activation operand at a time through both projections.
 Eager routing adds width `bm` when `peak > bm // 2`. The largest
 expert then needs more than one tile at half that width. Graph capture chooses
 a fixed width from the route and expert counts. Eager calls and graph replays
@@ -857,11 +872,12 @@ in `src/tessera/serving/csrc/rdna_regdirect_common.cuh` (`make_split_cost_spec` 
 `paired = false` and `choose_splits<Routed>`, using full resident `split_capacity`
 and `partial_cost_den(gfx11)`). When all routes fit one activation tile (`routes <= bm`),
 the host plans a routed call for one active expert; for `routes > bm`, the host plans
-on the upper tile bound. Both the projection kernel and `reduce_splits` invoke
-`routed_live_splits` (guarded by `splits > 1`, calling division-free `choose_splits<true>`
+on the upper tile bound. The projection kernel and all Split-K reducers
+(`reduce_splits`, `reduce_splits_quant`, and `reduce_splits_token_sum`) invoke
+`routed_live_splits` (guarded by `splits > 1`, or launched only when planned splits exceed one for `reduce_splits_token_sum`, calling division-free `choose_splits<true>`
 with the host `make_split_cost_spec` parameters capped at `max_splits = planned_splits`) on the live expert prefix.
 `tessera.rdna_regdirect_a4` stages and SHA-256 hashes `rdna_regdirect_common.cuh`
-alongside `rdna_regdirect_a4.{cu,cuh}` and `rdna_wmma.cuh`. Unified single-pass
+and `rdna_quant.cuh` alongside `rdna_regdirect_a4.{cu,cuh}` and `rdna_wmma.cuh`. Unified single-pass
 dual-silicon 58-case ABBA A/B sweeps against the pre-unification heuristic
 measured `1.0734×` speedup geomean (`+4.16%` `PPT` GFLOP/J) on `gfx1201` and
 `1.0313×` (`+0.14%` `PPT` GFLOP/J) on `gfx1151`, with repeated `gate_up/M128`
@@ -875,7 +891,9 @@ A block copies a new physical code table only when its expert changes.
 Shared code tables and the activation-scale table load once per block.
 The device reads the live prefix before any shared-memory barrier. Surplus Y
 groups supply more X blocks per live slice via `work_range`. A planned single slice needs
-no partial buffer or reducer. A live single slice writes output directly.
+no Split-K partial buffer. A live single slice writes BF16 or quantized projection output directly.
+When `routed_down_sum` plans multiple slices, it writes slice-zero partials and runs the
+token reducer even when only one slice remains live.
 The reducer uses four columns when the row width (`rows % 4 == 0`), output pointer (8 B),
 and partials pointer (16 B) permit aligned vector access. It uses one column otherwise.
 The reduction sums FP32 partials in slice order before the epilogue. Eager
