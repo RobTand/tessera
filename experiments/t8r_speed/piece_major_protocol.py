@@ -6,7 +6,7 @@ import json
 import os
 from pathlib import Path
 
-from tessera.native_identity import mapped_file_device
+from tessera.native_identity import executable_mappings_for_fd
 
 SCHEMA = "tessera.routed_piece_major_comparison.v1"
 REPEAT_SCHEMA = "tessera.routed_piece_major_repeatability.v1"
@@ -268,20 +268,12 @@ def mapped_native_identity(lib, expected):
             or lib.__spec__.origin != lib.__file__ or str(path) != expected["origin_path"]):
         raise ValueError("comparison native module is not the declared held-FD artifact")
     with path.open("rb") as stream:
-        stat = os.fstat(stream.fileno())
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
-        device = mapped_file_device(stream.fileno())
-    if digest != expected["sha256"]:
-        raise ValueError("comparison loaded native digest differs")
-    mappings = []
-    for line in Path("/proc/self/maps").read_text().splitlines():
-        fields = line.split(None, 5)
-        if len(fields) == 6 and fields[5] == str(path) and "x" in fields[1]:
-            major, minor = (int(v, 16) for v in fields[3].split(":"))
-            if (major, minor, int(fields[4])) == (*device, stat.st_ino):
-                mappings.append(line)
+        if digest != expected["sha256"]:
+            raise ValueError("comparison loaded native digest differs")
+        mappings, rule = executable_mappings_for_fd(stream.fileno(), path)
     if not mappings:
         raise ValueError("comparison native file inode is not executable-mapped")
     files = native_bank_identity(expected)
     return {"path": str(path), "sha256": digest, "pid": os.getpid(),
-            "executable_mappings": mappings, "files": files}
+            "executable_mappings": mappings, "mapping_rule": rule, "files": files}
