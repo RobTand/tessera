@@ -1002,6 +1002,15 @@ def test_raw_window_launch_contract(library, routed, field):
 
 
 @gpu
+@pytest.mark.parametrize("routed,field", [(True, "x"), (True, "rw_sorted"),
+                                          (False, "wscale"), (False, "partial"), (False, "out")])
+def test_raw_window_refuses_negative_view(routed, field):
+    op, args = _raw_window("value", routed=routed, split=2)
+    args[field] = torch._neg_view(args[field])
+    _check_raw_refusal(op, args, field + ".*negative view")
+
+
+@gpu
 def test_dense_output_allows_a_row_gap_and_refuses_an_overlapping_second_row():
     op, args = _raw_window("value", routed=False)
     m, n = args["out"].shape
