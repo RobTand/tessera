@@ -1179,7 +1179,7 @@ def _glm_head_shape(src, shards, config):
     return shape
 
 
-def quantizable(src: Path, *, selected=(), config=None):
+def quantizable(src: Path, *, selected=(), config=None, snapshot=None):
     """Project the decoder body and explicitly selected GLM head or vision weights.
 
     Returns ``(shards, shapes, expert_shapes, routed_shapes)``:
@@ -1201,13 +1201,20 @@ def quantizable(src: Path, *, selected=(), config=None):
     """
     index = src / "model.safetensors.index.json"
     if index.exists():
+        if snapshot is not None:
+            snapshot.watch(index)
         weight_map = json.loads(index.read_text())["weight_map"]
         shards: dict[str, list[str]] = {}
         for tensor, shard in weight_map.items():
             shards.setdefault(shard, []).append(tensor)
+        if snapshot is not None:
+            for shard in shards:
+                snapshot.watch(src / shard)
     else:
         shards = {}
         for path in sorted(src.glob("*.safetensors")):
+            if snapshot is not None:
+                snapshot.watch(path)
             with safe_open(str(path), framework="pt") as handle:
                 shards[path.name] = list(handle.keys())
     shapes, expert_shapes, routed_shapes = {}, {}, {}
@@ -2365,18 +2372,25 @@ def dense_cache_key(part):
     return f"{part.tensor}[{part.row_offset}:{part.row_offset + part.source_rows}]"
 
 
-def dense_cache_identity(derive, weight, module, part, grid, q256, binding):
-    identity = derive(weight, part.tensor, None, grid, q256)
-    return dict(identity, unit=dense_cache_key(part),
-                dense_role={"module": module, "role": part.role, "tensor": part.tensor,
-                            "row_offset": part.row_offset, "source_rows": part.source_rows,
-                            "padding_rows": part.padding_rows}, export_inputs=binding)
+def sync_directory(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
-def write_dense_cache(args, shards, roles_by_tensor, plan, source, identity_for, activation):
+def write_dense_cache(args, shards, roles_by_tensor, plan, source, snapshot, identity_for, activation):
     from tessera.cached_unit import CACHE_SCHEMA, make_unit_record
 
+    parents = []
+    for parent in args.out.parents:
+        parents.append(parent)
+        if parent.is_dir():
+            break
     args.out.mkdir(parents=True)
+    for parent in reversed(parents):
+        sync_directory(parent)
     records = {}
     for shard, names in sorted(shards.items()):
         selected = roles_by_tensor.keys() & set(names)
@@ -2385,13 +2399,13 @@ def write_dense_cache(args, shards, roles_by_tensor, plan, source, identity_for,
         with safe_open(str(args.src / shard), framework="pt") as handle:
             for tensor in sorted(selected):
                 weight = handle.get_tensor(tensor)
-                grid, q256, source_rows, _ = plan[tensor]
+                grid, q256, _, _ = plan[tensor]
                 for module, part in roles_by_tensor[tensor]:
                     role_weight = dense_role_weight(weight, part)
                     identity = identity_for(role_weight, module, part, grid, q256)
-                    exported, _, _ = encode_dense_role(
-                        role_weight, tensor, dense_role_name(part, source_rows), grid, q256,
-                        activation=activation, device=args.device, verify=not args.no_verify)
+                    exported = encode_dense_role(
+                        role_weight, tensor, identity["dense_role"]["wire_unit_id"], grid, q256,
+                        activation=activation, device=args.device, verify=not args.no_verify)[0]
                     filename = f"unit-{len(records)}.tessera"
                     record = make_unit_record(exported.blob, identity, filename=filename)
                     with (args.out / filename).open("xb") as wire:
@@ -2406,18 +2420,10 @@ def write_dense_cache(args, shards, roles_by_tensor, plan, source, identity_for,
         json.dump({"schema": CACHE_SCHEMA, "source": source, "units": records}, manifest)
         manifest.flush()
         os.fsync(manifest.fileno())
-    directory = os.open(args.out, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(directory)
-        staging.replace(args.out / "manifest.json")
-        os.fsync(directory)
-    finally:
-        os.close(directory)
-    parent = os.open(args.out.parent, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(parent)
-    finally:
-        os.close(parent)
+    sync_directory(args.out)
+    snapshot.require_unchanged()
+    staging.replace(args.out / "manifest.json")
+    sync_directory(args.out)
 
 
 def main():
@@ -2684,7 +2690,16 @@ def main():
     check_recipe(default_grid, args.q256,
                  allow_unserveable=args.allow_unserveable, overrides=gate_overrides)
     check_lanes(required_lanes, default_grid, args.q256)
-    src_config = json.loads((args.src / "config.json").read_text())
+    source_argument = args.src
+    source_snapshot = None
+    if not args.partition and (dense_phase or args.cached_units or args.cached_expert_units):
+        from tessera.serving_parts import SourceSnapshot
+        from tessera.source_digest_cache import SourceDigestCache
+        args.src = args.src.resolve(strict=True)
+        source_snapshot = SourceSnapshot(args.src, SourceDigestCache.fingerprint)
+        source_snapshot.watch(args.src / "config.json")
+    src_config_bytes = (args.src / "config.json").read_bytes()
+    src_config = json.loads(src_config_bytes)
     if args.stock_twin is not None:
         require_stock_target_names(src_config.get("architectures"))
     # The HF architecture name keys the dense-owner rule's per-architecture
@@ -2695,7 +2710,8 @@ def main():
     stock_head = (GLM_HEAD in selected_names
                   and plan_snapshot.entries[GLM_HEAD] in ("PASSTHROUGH", "BF16"))
     shards, shapes, expert_shapes, routed_shapes = quantizable(
-        args.src, selected=selected_names - ({GLM_HEAD} if stock_head else set()), config=src_config)
+        args.src, selected=selected_names - ({GLM_HEAD} if stock_head else set()),
+        config=src_config, snapshot=source_snapshot)
     source_tensor_names = {name for names in shards.values() for name in names}
     embedding = None
     if EMBEDDING_WEIGHT in selected_names:
@@ -3334,9 +3350,15 @@ def main():
     if cache_path is not None or dense_phase:
         from tessera.cached_unit import CACHE_SCHEMA, CachedUnitBundle, read_manifest
         from tessera.serving_parts import source_identity
-        source = (partition_record["identity"]["source"] if partition_record is not None
-                  else (source_identity(args.src, digest_cache=source_digest_cache)
-                        if source_digest_cache is not None else source_identity(args.src)))
+        if source_snapshot is not None:
+            source_snapshot.require_unchanged()
+            source = source_identity(args.src, digest_cache=source_digest_cache,
+                                     snapshot=source_snapshot)
+            source_snapshot.require_unchanged()
+            if hashlib.sha256(src_config_bytes).hexdigest() != source["config_sha256"]:
+                raise ValueError("source changed during export: config.json")
+        else:
+            source = partition_record["identity"]["source"]
     if dense_phase:
         roles_by_tensor = {}
         dense_keys = set()
@@ -3358,7 +3380,12 @@ def main():
             activation, mode=args.cached_hessian_identity)
 
         def identity_for(weight, module, part, grid, q256):
-            return dense_cache_identity(dense_identity, weight, module, part, grid, q256, binding)
+            name = dense_role_name(part, plan[part.tensor][2])
+            identity = dense_identity(weight, part.tensor, None, grid, q256)
+            return dict(identity, unit=dense_cache_key(part), export_inputs=binding,
+                        dense_role={"module": module, "role": part.role, "tensor": part.tensor,
+                                    "wire_unit_id": name, "row_offset": part.row_offset,
+                                    "source_rows": part.source_rows, "padding_rows": part.padding_rows})
 
         if args.dense_cache is not None:
             if args.dense_cache.name != "manifest.json" or args.dense_cache.is_symlink():
@@ -3421,7 +3448,8 @@ def main():
         modules, plan, input_scales, args.input_scales)
 
     if args.encode_dense_only:
-        write_dense_cache(args, shards, roles_by_tensor, plan, source, identity_for, activation)
+        write_dense_cache(args, shards, roles_by_tensor, plan, source, source_snapshot,
+                          identity_for, activation)
         return
 
     args.out.mkdir(parents=True, exist_ok=True)
@@ -4050,19 +4078,26 @@ def main():
             config["quantization_config"] = source_quantization_config
     tessera_fp4_predicate = vllm_fp4_predicate("tessera", MIXED_PRECISION)
     config_name = "tessera_part_config.json" if args.partition else "config.json"
-    (args.out / config_name).write_text(json.dumps(config, indent=2))
     if len(shards) > 1 or args.partition:
         size = sum((args.out / s).stat().st_size for s in shards)
         (args.out / "model.safetensors.index.json").write_text(
             json.dumps({"metadata": {"total_size": size}, "weight_map": new_weight_map}, indent=2))
     aux_patterns = () if args.partition else ("*.json", "*.txt", "*.jinja", "*.model")
-    for pattern in aux_patterns:
-        for aux in args.src.glob(pattern):
-            if aux.name in ("config.json", "model.safetensors.index.json"):
-                continue
-            shutil.copy2(aux, args.out / aux.name)
-            if twin is not None:
-                shutil.copy2(aux, twin / aux.name)
+    auxiliary = ((args.src / name for name in source["auxiliary_sha256"])
+                 if source_snapshot is not None else
+                 (aux for pattern in aux_patterns for aux in args.src.glob(pattern)))
+    for aux in auxiliary:
+        if aux.name in ("config.json", "model.safetensors.index.json"):
+            continue
+        copied = args.out / aux.name
+        shutil.copy2(aux, copied)
+        if source_snapshot is not None and sha256_file(copied) != source["auxiliary_sha256"][aux.name]:
+            raise ValueError(f"source changed during export: {aux}")
+        if twin is not None:
+            shutil.copy2(copied if source_snapshot is not None else aux, twin / aux.name)
+    if source_snapshot is not None:
+        source_snapshot.require_unchanged()
+    (args.out / config_name).write_text(json.dumps(config, indent=2))
 
     totals = summarize_modules(module_records, passthrough_bytes,
                                sum((args.out / s).stat().st_size for s in shards))
@@ -4093,7 +4128,7 @@ def main():
     params = totals["quantized_params"]
     families = sorted({m["family"] for m in module_records.values()})
     manifest = {
-        "source": str(args.src), "git": tessera_commit, "written": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "source": str(source_argument), "git": tessera_commit, "written": time.strftime("%Y-%m-%dT%H:%M:%S"),
         **({"research_selected_moe": research_execution.record()}
            if research_execution is not None else {}),
         **({cache_scope: {"manifest_sha256": cached_units.manifest_sha256,
@@ -4297,7 +4332,7 @@ def main():
                 json.dumps({"metadata": {"total_size": size}, "weight_map": twin_weight_map}, indent=2))
         twin_resident = sum(r["resident_bytes"] for r in twin_records.values())
         write_serving_manifest(twin / "tessera_stock_twin_manifest.json", {
-            "source": str(args.src), "git": tessera_commit, "written": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "source": str(source_argument), "git": tessera_commit, "written": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "wire_checkpoint": str(args.out), "arm": manifest["arm"] + " (stock twin of the same wires)",
             "vllm_fp4_predicate": twin_fp4_predicate,
             # THE TWIN IS THE ARTIFACT THAT GETS SERVED, so it carries what

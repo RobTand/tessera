@@ -1,5 +1,7 @@
 """Exercise the dense handoff across independent exporter processes."""
+from functools import partial
 import json
+import os
 import subprocess
 import sys
 
@@ -20,8 +22,11 @@ from tessera.serving_parts import source_identity
 _RUN = """
 from functools import partial
 import os
+from pathlib import Path
 import sys
 from tessera import export_serving as exporter
+from tessera import linear_encoding
+from tessera.fixture_build import building
 
 def forbidden(*args, **kwargs):
     raise AssertionError("unexpected exporter phase")
@@ -36,16 +41,28 @@ if phase.startswith("produce"):
     exporter.pack_fused = forbidden
     exporter.save_serving_shard = forbidden
     if phase == "produce-interrupt":
-        encode = exporter.encode_linear_planes
-        def interrupted(weight, *, name, **kwargs):
-            if name.endswith("[64:128]"):
+        replace = Path.replace
+        def interrupted(path, target):
+            if path.name == ".manifest.json.partial":
                 os._exit(17)
-            return encode(weight, name=name, **kwargs)
-        exporter.encode_linear_planes = interrupted
+            return replace(path, target)
+        Path.replace = interrupted
 elif phase == "pack":
+    fixture_encodes = []
+    def fixtures_only(encode):
+        def checked(*args, **kwargs):
+            if not building():
+                raise AssertionError("cached pack attempted a checkpoint encode")
+            fixture_encodes.append(encode)
+            return encode(*args, **kwargs)
+        return checked
     exporter.encode_linear_planes = forbidden
     exporter.encode_linears_planes = forbidden
+    linear_encoding.encode_linear_planes = fixtures_only(linear_encoding.encode_linear_planes)
+    linear_encoding.encode_linears_planes = fixtures_only(linear_encoding.encode_linears_planes)
 exporter.main()
+if phase == "pack":
+    assert fixture_encodes, "expected CPU encoder identity fixtures"
 """
 
 
@@ -95,6 +112,14 @@ def test_dense_handoff_across_processes(tmp_path, monkeypatch):
     digests = tmp_path / "digests"
     digests.mkdir()
     digest_cache = ("--source-digest-cache", digests)
+    result = _run("produce-interrupt", src, bundle, plan, "--encode-dense-only",
+                  *calibration, *digest_cache)
+    assert result.returncode == 17, result.stdout + result.stderr
+    assert (bundle / "unit-0.tessera").is_file()
+    assert (bundle / "unit-1.tessera").is_file()
+    assert (bundle / ".manifest.json.partial").is_file()
+    assert not (bundle / "manifest.json").exists()
+    interrupted = bundle.rename(tmp_path / "interrupted")
     producer = _run("produce", src, bundle, plan, "--encode-dense-only",
                     *calibration, *digest_cache)
     assert producer.returncode == 0, producer.stdout + producer.stderr
@@ -105,8 +130,12 @@ def test_dense_handoff_across_processes(tmp_path, monkeypatch):
     assert not (bundle / "model.safetensors").exists()
 
     baseline = tmp_path / "baseline"
-    result = _run("baseline", src, baseline, plan, *calibration)
-    assert result.returncode == 0, result.stdout + result.stderr
+    with monkeypatch.context() as fixture:
+        fixture.setattr(sys, "argv", ["export", *_args(src, baseline, plan, *calibration)])
+        fixture.setattr(export_serving, "encode_linear_planes",
+                        partial(export_serving.encode_linear_planes, scale_refit=0))
+        fixture.setattr(export_serving, "output_partitions", lambda census, module: [64, 64])
+        export_serving.main()
     baseline_tensors = load_file(baseline / "model.safetensors")
     projection = export_serving.project_expert_plan(
         {name: list(tensor.shape) for name, tensor in tensors.items()}, config, {stack: recipe})
@@ -147,14 +176,8 @@ def test_dense_handoff_across_processes(tmp_path, monkeypatch):
             pack_here(label, dense_manifest)
         assert not (tmp_path / label / "tessera_serving_manifest.json").exists()
 
-    interrupted = tmp_path / "interrupted"
-    result = _run("produce-interrupt", src, interrupted, plan, "--encode-dense-only", *calibration)
-    assert result.returncode == 17, result.stdout + result.stderr
-    assert (interrupted / "unit-0.tessera").is_file()
     refuse("incomplete", "manifest.json", interrupted / "manifest.json", FileNotFoundError)
-    unpublished = bundle / ".manifest.json.partial"
-    unpublished.write_text(original_manifest)
-    refuse("unpublished", "published manifest.json", unpublished)
+    refuse("unpublished", "published manifest.json", interrupted / ".manifest.json.partial")
 
     key, other = records
     broken = _read(manifest_path)
@@ -212,3 +235,99 @@ def test_dense_handoff_across_processes(tmp_path, monkeypatch):
     assert actual.keys() == baseline_tensors.keys()
     assert all(torch.equal(actual[name], tensor) for name, tensor in baseline_tensors.items())
     assert _read(packed / "config.json") == _read(baseline / "config.json")
+
+
+@pytest.fixture
+def dense_only(tmp_path, monkeypatch):
+    src = tmp_path / "source"
+    src.mkdir()
+    dense = "model.layers.0.feed_forward.w2.weight"
+    rng = torch.Generator().manual_seed(1467)
+    tensors = {dense: torch.randn(128, 128, generator=rng).bfloat16(),
+               "model.layers.0.input_layernorm.weight": torch.ones(128, dtype=torch.bfloat16)}
+    save_file(tensors, src / "model.safetensors")
+    (src / "config.json").write_text(json.dumps({"architectures": ["Lfm2MoeForCausalLM"],
+                                                 "hidden_size": 128}))
+    (src / "tokenizer.json").write_text('{"version": "1"}')
+    plan = tmp_path / "plan.json"
+    plan.write_text(json.dumps({dense: {"grid": "E4M3", "q256": 1024}}))
+    monkeypatch.setattr(export_serving, "output_partitions", lambda census, module: [64, 64])
+    monkeypatch.setattr(export_serving, "encode_linear_planes",
+                        partial(export_serving.encode_linear_planes, scale_refit=0))
+
+    def run(output, *flags):
+        monkeypatch.setattr(sys, "argv", ["export", *_args(src, output, plan, *flags)])
+        export_serving.main()
+
+    return src, tensors, run
+
+
+@pytest.mark.parametrize("change", ["swap", "config", "auxiliary", "shard"])
+def test_dense_cache_refuses_a_changed_binding(tmp_path, monkeypatch, dense_only, change):
+    src, tensors, run = dense_only
+    bundle = tmp_path / "dense"
+    run(bundle, "--encode-dense-only")
+    manifest = bundle / "manifest.json"
+    match = "source checkpoint identity mismatch|source changed"
+    if change == "swap":
+        document = _read(manifest)
+        first, second = document["units"].values()
+        for field in ("file", "blob_bytes", "blob_sha256"):
+            first[field], second[field] = second[field], first[field]
+        manifest.write_text(json.dumps(document))
+        match = "wire unit_id"
+    elif change == "config":
+        config = src / "config.json"
+        original = config.read_bytes()
+        config.write_text(json.dumps(dict(json.loads(original), review_marker="changed")))
+        quantizable = export_serving.quantizable
+
+        def restore_config(*args, **kwargs):
+            config.write_bytes(original)
+            return quantizable(*args, **kwargs)
+
+        monkeypatch.setattr(export_serving, "quantizable", restore_config)
+    else:
+        bind = cached_unit.CachedUnitBundle
+
+        def bind_then_change(*args, **kwargs):
+            accepted = bind(*args, **kwargs)
+            if change == "auxiliary":
+                (src / "tokenizer.json").write_text('{"version": "2"}')
+            else:
+                tensors["model.layers.0.input_layernorm.weight"].zero_()
+                staging = tmp_path / "updated.safetensors"
+                save_file(tensors, staging)
+                staging.replace(src / "model.safetensors")
+            return accepted
+
+        monkeypatch.setattr(cached_unit, "CachedUnitBundle", bind_then_change)
+
+    output = tmp_path / "packed"
+    with pytest.raises(ValueError, match=match):
+        run(output, "--dense-cache", manifest)
+    assert not (output / "config.json").exists()
+    assert not (output / "tessera_serving_manifest.json").exists()
+    if change == "swap":
+        blob = (bundle / first["file"]).read_bytes()
+        with pytest.raises(ValueError, match=match):
+            cached_unit.make_unit_record(blob, first["identity"], filename=first["file"])
+
+
+def test_dense_cache_syncs_new_ancestors(tmp_path, monkeypatch, dense_only):
+    _, _, run = dense_only
+    synced = set()
+    fsync = os.fsync
+
+    def track(fd):
+        status = os.fstat(fd)
+        synced.add((status.st_dev, status.st_ino))
+        fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", track)
+    output = tmp_path / "new" / "nested" / "dense"
+    run(output, "--encode-dense-only")
+    assert (output / "manifest.json").is_file()
+    for path in (output, output.parent, output.parent.parent, tmp_path):
+        status = path.stat()
+        assert (status.st_dev, status.st_ino) in synced, path

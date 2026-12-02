@@ -19,7 +19,7 @@ if __package__:
     from .vocab_geometry import vocab_parallel_rows
     from . import DISTRIBUTION
     from .checkpoint_identity import (  # noqa: F401 -- this module's public names before #1588
-        OUTPUT_PART_SCHEMA, SOURCE_PART_SCHEMA, SOURCE_ROSTER_FIELDS, _HashAhead, _leaf,
+        OUTPUT_PART_SCHEMA, SOURCE_PART_SCHEMA, SOURCE_ROSTER_FIELDS, SourceSnapshot, _HashAhead, _leaf,
         output_part_identity, output_part_stamp, prove_source_part, read_serving_manifest,
         require_json, sha256_file, sha256_files, source_identity, source_inventory,
         source_part_identity, source_roster_identity, tensor_names, unique_json_pairs,

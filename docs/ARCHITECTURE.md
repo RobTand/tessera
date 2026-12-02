@@ -11442,20 +11442,22 @@ inferred from a filename or a prior digest without its original stat fence.
 Run the exporter with `--encode-dense-only` and a fresh output directory.
 This phase uses the serving plan's dense role slices and padding. It writes
 the original role wires and publishes `manifest.json` after the wire
-files are durable. The manifest uses the existing local cached-unit bundle
-schema. Each receipt binds the exact role geometry, its source and Hessian
-inputs, the recipe, and the producer. It also binds the plan and input-scale
-snapshots. The producer can reuse verified shard digests with
-`--source-digest-cache`.
+files and their directory entries are durable. The manifest uses the
+existing local cached-unit bundle schema. Each receipt binds the exact role
+geometry, the wire's `branch.unit_id`, the source and Hessian inputs, the
+recipe, and the producer. It also binds the plan and input-scale snapshots.
+The producer can reuse verified shard digests with `--source-digest-cache`.
 
 After the producer exits, run the exporter with `--device cpu`,
 `--dense-cache PATH/manifest.json`, and a fresh serving output directory.
 For a plan with experts, also supply `--cached-expert-units`. The exporter
 checks that both bundles cover their planned units and verifies each
-original wire before packing it. The CPU phase copies passthrough tensors
-and writes the serving checkpoint. If packing fails, use the same handoff
-with another fresh output directory. Both phases use a whole source
-checkpoint.
+original wire before packing it. The CPU phase runs encoder identity fixtures
+on CPU and adopts the checkpoint wires without encoding checkpoint weights.
+Both phases check that the source file identities stay stable from planning
+through their last source read. Whole cached export also checks copied
+auxiliary file digests before it publishes the serving config. If packing
+fails, use the same handoff with another fresh output directory.
 
 The GLM CPU campaign launcher (`tools/run_glm_cached_cpu_export.py`) is a
 reuse-only wrapper around this same exporter. It requires digest-bound actual
