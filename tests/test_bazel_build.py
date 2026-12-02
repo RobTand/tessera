@@ -12,6 +12,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shlex
 
 import pytest
 from accounting_source_support import isolated_prismaquant_imports
@@ -119,6 +120,20 @@ def test_shards_fit_the_fixture_components_and_leave_dynamic_matrices_room(tmp_p
     assert build.test_attributes(str(path), 'torch', durations, selected, budget)['shard_count'] >= 2
     (tmp_path / 'conftest.py').write_text('def pytest_generate_tests(metafunc): pass')
     assert build.test_attributes(str(path), 'torch', durations, {}, budget)['shard_count'] == unknown
+
+
+def test_shard_costs_use_only_the_measured_lane(tmp_path):
+    build = _load('build_files', 'tools/bazel/build_files.py')
+    path = 'test_example.py'
+    (tmp_path / path).write_text('def test_a(): pass\ndef test_b(): pass\n')
+    durations = {lane: {path: 2 * build.SHARD_SECONDS} for lane in build.LANES}
+    budget = {'seconds': 80, 'slow': {},
+              'default_source': {'observations': [{'node': path + '::test_a', 'seconds': 38}]}}
+    measured = {'torch': {path: {'test_b': 4}}}
+    for lane, expected in [('torch', {path + '::test_b': 4}), ('bytes', {})]:
+        args = build.test_attributes(path, lane, durations, {}, budget, tmp_path, measured)['args']
+        config = json.loads(shlex.split(args[0])[0].removeprefix('--budget='))
+        assert config.get('node_seconds', {}) == expected
 
 
 @pytest.fixture
@@ -231,7 +246,7 @@ def test_the_hosted_gate_gives_pytest_no_secret():
 
 def test_no_target_timeout_cuts_off_its_slowest_recorded_node():
     build_files = _load('build_files', 'tools/bazel/build_files.py')
-    durations, quarantine = build_files.gate_tables(ROOT)
+    durations, quarantine, _ = build_files.gate_tables(ROOT)
     budget = json.loads((ROOT / build_files.BUDGET).read_text())
     classes = {'moderate': 300, 'long': 900, 'eternal': 3600}
     mismatches = []

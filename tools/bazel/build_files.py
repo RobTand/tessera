@@ -111,10 +111,10 @@ def strings(values, indent='        '):
 
 
 def gate_tables(root):
-    """(per-lane durations, per-lane quarantined nodes) from the hosted gate's own files."""
-    durations = json.loads((root / DURATIONS).read_text())['lanes']
+    """Read file durations, quarantined nodes and per-lane node measurements."""
+    durations = json.loads((root / DURATIONS).read_text())
     quarantine = json.loads((root / QUARANTINE).read_text())['lanes']
-    return durations, quarantine
+    return durations['lanes'], quarantine, durations.get('node_seconds', {})
 
 
 def lane_packages(root):
@@ -124,7 +124,7 @@ def lane_packages(root):
     return {'bytes': sorted(set(bytes_)), 'torch': sorted(set(bytes_) | set(torch))}
 
 
-def test_attributes(path, lane, durations, quarantine, budget, root=ROOT):
+def test_attributes(path, lane, durations, quarantine, budget, root=ROOT, node_seconds=None):
     """args, shard_count and timeout for one test file in one lane.
 
     The file's slice of the gate's budgets travels as an argument, so a budget
@@ -134,8 +134,7 @@ def test_attributes(path, lane, durations, quarantine, budget, root=ROOT):
     deselect = [node for node in quarantine.get(lane, []) if node.split('::', 1)[0] == path]
     own = {'seconds': budget['seconds'], 'enforce': budget.get('enforce', False),
            'slow': {node: limit for node, limit in sorted(budget['slow'].items()) if node.split('::', 1)[0] == path}}
-    # Bazel tokenizes args like a shell, so the JSON is shell-quoted.
-    attributes['args'] = ['--budget=' + shlex.quote(json.dumps(own, sort_keys=True, separators=(',', ':')))]
+    attributes['args'] = []
     if path in deselect:
         attributes['tags'] = ['manual', 'gate-quarantine']
     elif deselect:
@@ -147,6 +146,10 @@ def test_attributes(path, lane, durations, quarantine, budget, root=ROOT):
         shards = min(MAX_SHARDS, math.ceil(seconds / SHARD_SECONDS), limit or MAX_SHARDS)
         attributes['shard_count'] = shards
         seconds /= shards
+        if shards > 1 and (measured := (node_seconds or {}).get(lane, {}).get(path)):
+            own['node_seconds'] = {path + '::' + name: value for name, value in measured.items()}
+    # Bazel tokenizes args like a shell, so the JSON is shell-quoted.
+    attributes['args'].insert(0, '--budget=' + shlex.quote(json.dumps(own, sort_keys=True, separators=(',', ':'))))
     # A slow node stays in one shard. Averaging the file's time across shards
     # must not cut off that node before its existing hosted-gate allowance.
     needed = max(seconds or 0, own['seconds'], *own['slow'].values()) * 3
@@ -168,7 +171,7 @@ def generate(root=ROOT, files=None):
     if cycles:
         raise GenerationError('import cycles: ' + '; '.join(', '.join(component) for component in cycles))
     owner = {path: (package_of(path), library_name(path)) for path in evidence.modules}
-    durations, quarantine = gate_tables(root)
+    durations, quarantine, node_seconds = gate_tables(root)
     budget = json.loads((root / BUDGET).read_text())
     trees = Trees(files)
     # Filegroups tools/bazel/test_inputs.bzl names must exist.
@@ -189,7 +192,7 @@ def generate(root=ROOT, files=None):
             name = stem if lane == 'torch' else f'{stem}.bytes'
             packages[home].append((name, 'ts_py_test', {
                 'path': path, 'library': label(*owner[path], home), 'data': own, 'deps': programs,
-                **test_attributes(path, lane, durations, quarantine, budget, root)}))
+                **test_attributes(path, lane, durations, quarantine, budget, root, node_seconds)}))
     # gate_collect validates the existence of every file named by the flaky
     # table before collecting any assignment. These are data, not imports.
     flaky_files = {node.split('::', 1)[0] for node in json.loads((root / FLAKY).read_text())}
