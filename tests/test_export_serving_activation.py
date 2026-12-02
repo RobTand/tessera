@@ -7,7 +7,7 @@ torch = pytest.importorskip("torch")
 from safetensors.torch import load_file, save_file
 
 from tessera import cached_unit, export_serving as export
-from tessera.metadata import ACTIVATION_OPERATORS, BF16_ACTIVATION_CONTRACT, NVFP4_T2
+from tessera.metadata import ACTIVATION_OPERATORS, BF16_ACTIVATION_CONTRACT, FP8_T2, NVFP4_T2
 from tessera.serving import telemetry
 from tessera.serving.dispatch_spec import FUSED_MODULE_FIELDS
 from tessera.serving_parts import dense_resident_bytes_resident_mode, merge_serving_parts, source_identity
@@ -45,6 +45,40 @@ def test_dense_price_keeps_one_weight_multiplier_per_role():
     assert price("TESSERA_NVFP4", 256, 256, native_roles=[role, role]) == 2 * persistent_role + 4
     assert price("TESSERA_NVFP4", 256, 256, native_roles=[role, role],
                  activation_contract=NVFP4_T2) == 2 * persistent_role
+
+
+@pytest.mark.parametrize("grid,rung,operator", [("E2M1x2", 896, NVFP4_T2), ("E4M3", 1024, FP8_T2)])
+@pytest.mark.parametrize("routed", [False, True], ids=["dense", "routed"])
+@pytest.mark.parametrize("override", [False, True], ids=["strict", "override"])
+def test_unbacked_activation_export(tmp_path, monkeypatch, grid, rung, operator, routed, override):
+    module = "model.layers.2.feed_forward." + ("experts" if routed else "w2")
+    target = module if routed else module + ".weight"
+    names = [f"{module}.0.{role}.weight" for role in ("w1", "w2", "w3")] if routed else [target]
+    generator = torch.Generator().manual_seed(2185)
+    save_file({name: torch.randn(256, 256, generator=generator).bfloat16() for name in names},
+              str(tmp_path / "model.safetensors"))
+    (tmp_path / "config.json").write_text(json.dumps({
+        "architectures": ["Lfm2MoeForCausalLM"], "hidden_size": 256,
+        "moe_intermediate_size": 256, "num_experts": 1}))
+    plan = tmp_path / "plan.json"
+    plan.write_text(json.dumps({target: {"grid": grid, "q256": rung, "activation_contract": operator}}))
+    out = tmp_path / "out"
+    monkeypatch.setattr(export, "output_partitions", lambda census, name: [256])
+    monkeypatch.setattr("sys.argv", ["export", str(tmp_path), str(out), "--plan-json", str(plan),
+                                    "--device", "cpu", "--allow-unrouted",
+                                    *(["--allow-unserveable"] if override else [])])
+    if override:
+        export.main()
+        manifest = json.loads((out / "tessera_serving_manifest.json").read_text())
+        refusal, = manifest["serving_gate"]["unserveable_overrides"]
+        assert module in refusal["target"] and operator in refusal["refusal"]
+        if routed:
+            assert manifest["modules"][module]["attested_by"] == []
+    else:
+        with pytest.raises(SystemExit, match=operator) as caught:
+            export.main()
+        assert module in str(caught.value)
+        assert not out.exists()
 
 
 def test_mixed_export_reuses_every_dense_and_routed_wire(tmp_path, monkeypatch):
@@ -121,7 +155,7 @@ def test_mixed_export_reuses_every_dense_and_routed_wire(tmp_path, monkeypatch):
         partition = ["--partition", "0/1", "--partition-runtime-image", "test/image@sha256:" + "c" * 64]
         monkeypatch.setattr("sys.argv", ["export", str(src), str(destination), "--device", "cpu",
                             "--plan-json", str(plan), "--cached-units", str(cache),
-                            "--allow-unrouted", "--allow-unserveable", "--input-scales", str(scales),
+                            "--allow-unrouted", *(["--allow-unserveable"] if mixed else []), "--input-scales", str(scales),
                             "--fit-tp-size", "2", "--hessian", str(capture), "--ldlq-sigma", "-1",
                             *(partition if mixed else [])])
         export.main()
@@ -136,6 +170,11 @@ def test_mixed_export_reuses_every_dense_and_routed_wire(tmp_path, monkeypatch):
         else:
             assert legacy_registry[method]
         manifest = json.loads((out / "tessera_serving_manifest.json").read_text())
+        refusals = manifest["serving_gate"]["unserveable_overrides"]
+        assert {row["target"] for row in refusals if NVFP4_T2 in row["refusal"]} == (
+            {stack, dense + ".w2"} if mixed else set())
+        if not mixed:
+            assert refusals == []
         captures.append(manifest["activation_aware"])
         ranks.append([entry["items"]["routed_moe_resident_mode_bytes"]
                       for entry in manifest["totals"]["per_rank"]["ranks"]])

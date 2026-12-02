@@ -6743,6 +6743,10 @@ The identity pass-through has the ID `bf16_unquantized`.
 **Checkpoint selection (contract v73).** A quantized entry in
 `tessera.serving_plan.v1` can set `activation_contract`. Fused q/k/v and gate/up
 members must agree. Each routed stack selects one operator for both GEMMs.
+Before encoding, the exporter checks the resolved ID against each platform's
+`activation_contracts` for the payload family. If no platform lists the ID, export
+requires `--allow-unserveable`. The manifest records the target, operator ID and
+reason in `serving_gate.unserveable_overrides`.
 The exporter writes the resolved ID into the module manifest and the config group.
 The loader supplies the family's legacy ID when an older scheme omits the field.
 The compile identity records the operator for each checkpoint target.

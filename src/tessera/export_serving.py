@@ -3090,6 +3090,25 @@ def main():
         print(f"  {len(sliced_modules)} merged module(s) over one source tensor are declared as "
               "row-sliced roles per the attested output partitions", flush=True)
 
+    contract = load_serving_contract()
+    admitted = {(family, operator)
+                for platform in contract["lane_eligibility"]["platforms"].values()
+                for family, operators_for_family in platform["activation_contracts"].items()
+                for operator in operators_for_family}
+    selections = {module: (family_for(plan[first][0]), operators[first])
+                  for module, (first, *_) in modules.items()}
+    selections.update((stack, (record["family"], record["activation_contract"]))
+                      for stack, record in stack_plan.items())
+    for target, (route, operator) in selections.items():
+        family = PAYLOAD_FAMILY_BY_ROUTE[route]
+        if (family, operator) in admitted:
+            continue
+        refusal = (f"{target}: no platform in runtime_contract.json admits "
+                   f"activation_contract {operator!r} for {family}")
+        if not args.allow_unserveable:
+            raise SystemExit(f"{refusal}. Pass --allow-unserveable to record this override.")
+        gate_overrides.append({"target": target, "activation_contract": operator, "refusal": refusal})
+
     cache_unit_names = {ActivationSource.unit_name(unit["tensor"])
                         for record in stack_plan.values() for unit in record["units"]}
     if args.cached_expert_units is not None and not cache_unit_names:
@@ -3313,7 +3332,8 @@ def main():
     for stack, record in stack_plan.items():
         for unit in expert_work_units(stack, record):
             expert_units.setdefault(unit["source_tensor"], []).append(unit)
-    # Cite routed serving cells only when they cover both the activation operator and the rung.
+    # An unbacked operator has empty attested_by only under --allow-unserveable.
+    # Reader-only admission and mixed rungs can also lack a serving cell.
     moe_records = {stack: {"family": record["family"], "activation_contract": record["activation_contract"], "grid": record["grid"].name,
                            "q256": record["q256"], "experts": record["experts"],
                            "expert_ids": record["expert_ids"],
@@ -3980,7 +4000,7 @@ def main():
         # decoder-only, with device qualification still absent.
         "serving_gate": {
             "contract": "tessera/serving/runtime_contract.json",
-            "contract_version": load_serving_contract()["contract_version"],
+            "contract_version": contract["contract_version"],
             "allow_unserveable": bool(args.allow_unserveable),
             "unserveable_overrides": gate_overrides,
             "research_selected_decoder_only": research_gate_records,
