@@ -1382,11 +1382,12 @@ ts_py_library(
         "//:.bazelignore",
         "//:.bazelrc",
         "//:.bazelversion",
+        "//:.github/workflows/ci.yml",
+        "//:.github/workflows/gate.yml",
         "//:.mergify.yml",
         "//:MODULE.bazel",
         "//:MODULE.bazel.lock",
         "//:docs/ARCHITECTURE.md",
-        "//:files/.github/workflows",
         "//tools/bazel:build_files.py",
         "//tools/bazel:gate_fallback.py",
         "//tools/bazel:generate.sh",
@@ -7638,7 +7639,8 @@ ts_py_library(
     ],
     data = [
         "//:.bazelrc",
-        "//:files/.github/workflows",
+        "//:.github/workflows/ci.yml",
+        "//:.github/workflows/gate.yml",
         "//tools:ci/gate_budget.json",
     ],
     deps = [

@@ -200,7 +200,8 @@ def selected_receipts():
     common = {'schema': remote_gate.SCHEMA, 'head': SelectedArgs.head, 'base': SelectedArgs.base,
               'mode': 'pr', 'error': None, 'inputs': []}
     plan = dict(common, selection='impacted', selected=['//tests:a', '//tests:b'], build=['//src:lib'],
-                selected_plan={'shards': shards, 'digest': digest}, graph_impact={'exit': 0})
+                selected_plan={'shards': shards, 'digest': digest},
+                graph_impact={'exit': 0, 'summary': 'unchanged', 'failures': []})
     parts = [dict(common, **shard, failed=[], verdict='pass', bazel_exit=0, budget_warnings=[],
                   selected_shard={'index': i, 'count': len(shards), 'digest': digest})
              for i, shard in enumerate(shards)]
@@ -253,7 +254,7 @@ def execute_selected(tmp_path, monkeypatch, selected_receipts):
     def receipt(invocation_id):
         return plan if invocation_id == 'plan' else parts[int(invocation_id)]
 
-    def wait(client, invocation_id, deadline):
+    def wait(client, invocation_id, deadline, **kwargs):
         if invocation_id != 'plan':
             overlap.wait(timeout=30)
         return {'id': invocation_id, 'success': receipt(invocation_id).get('verdict') != 'fail'}
@@ -1503,3 +1504,185 @@ def test_poll_tolerates_45_seconds_of_consecutive_api_errors(recovers):
     with pytest.raises(remote_gate.RemoteError):
         remote_gate.await_invocation(client, 'id', 120, interval=2, retries=1, **options)
     assert elapsed == [2]
+
+
+def test_cancel_uses_the_buildbuddy_rpc_service(monkeypatch):
+    urls = []
+
+    def open_request(request, timeout):
+        urls.append(request.full_url)
+        return io.BytesIO(b'{}')
+
+    monkeypatch.setattr(remote_gate.urllib.request, 'urlopen', open_request)
+    client = remote_gate.BuildBuddy('fixture', api='https://example.invalid/api/v1/')
+    for method in ('GetInvocation', 'CancelExecutions'):
+        client.call(method, {})
+    assert urls == ['https://example.invalid/api/v1/GetInvocation',
+                    'https://example.invalid/rpc/BuildBuddyService/CancelExecutions']
+
+
+def test_buildbuddy_reports_transport_errors_without_credentials(monkeypatch):
+    key = 'test-api-key'
+    error = urllib.error.HTTPError('', 429, f'quota for https://user:password@example.invalid/{key}', {}, None)
+    monkeypatch.setattr(remote_gate.urllib.request, 'urlopen', Mock(side_effect=error))
+    with pytest.raises(remote_gate.RemoteError, match='HTTP Error 429: quota') as caught:
+        remote_gate.BuildBuddy(key).call('Run', {})
+    assert 'password' not in str(caught.value) and key not in str(caught.value)
+
+
+def test_cancel_visits_live_children_before_parents_and_continues_after_errors(capsys):
+    done = {'invocationStatus': remote_gate.DONE}
+    child = {'invocationId': 'live', 'invocationStatus': 'PARTIAL_INVOCATION_STATUS'}
+    records = {'finished': dict(done, childInvocations=[{'invocationId': 'ended'}]),
+               'parent': {'childInvocations': [child, child, dict(done, invocationId='ended')]},
+               'orphaned': dict(done, childInvocations=[None, {'invocationId': 'orphan'}]), 'ended': done}
+    calls = []
+
+    class Client:
+        def call(self, method, body, **options):
+            if method == 'GetInvocation':
+                parent = body['selector']['invocation_id']
+                if parent in ('ended', 'orphan'):
+                    assert body == {'selector': {'invocation_id': parent}}
+                else:
+                    assert body == {'selector': {'invocation_id': parent}, 'include_child_invocations': True}
+                calls.append(('lookup', parent))
+                if parent in records:
+                    return {'invocation': [records[parent]]}
+            else:
+                assert method == 'CancelExecutions'
+                target = body['invocation_id']
+                calls.append(('cancel', target))
+                if target != 'live':
+                    return {}
+            raise remote_gate.RemoteError('https://private:credential@fixture.invalid')
+
+    remote_gate.cancel_runs(Client(), ['finished', 'parent', 'parent', 'orphaned', 'unavailable'])
+    assert calls == [('lookup', 'finished'), ('lookup', 'ended'), ('lookup', 'parent'), ('cancel', 'live'), ('cancel', 'parent'),
+                     ('lookup', 'orphaned'), ('lookup', 'orphan'), ('cancel', 'orphan'), ('lookup', 'unavailable'),
+                     ('cancel', 'unavailable')]
+    out, err = capsys.readouterr()
+    assert 'credential' not in out + err and 'live' in out + err
+
+
+def test_cancel_command_reads_only_recorded_ids(tmp_path, monkeypatch):
+    record = tmp_path / 'record'
+    args = ['cancel', '--record', str(record)]
+    client = Mock()
+    client.call.return_value = {}
+    constructor = Mock(return_value=client)
+    monkeypatch.setattr(remote_gate, 'BuildBuddy', constructor)
+    monkeypatch.setenv('BUILDBUDDY_API_KEY', 'fixture')
+    assert remote_gate.main(args) == 0
+    record.write_text('  \n')
+    assert remote_gate.main(args) == 0
+    record.write_text('one\ntwo\none\n')
+    monkeypatch.delenv('BUILDBUDDY_API_KEY')
+    assert remote_gate.main(args) == 0
+    constructor.assert_not_called()
+    monkeypatch.setenv('BUILDBUDDY_API_KEY', 'fixture')
+    assert remote_gate.main(args) == 0
+    assert [call.args[1] for call in client.call.call_args_list if call.args[0] == 'CancelExecutions'] == [
+        {'invocation_id': 'one'}, {'invocation_id': 'two'}]
+
+
+@pytest.mark.parametrize('failure', ['poll error', 'red verdict'])
+def test_parallel_gate_records_admissions_and_stops_pending_shards(tmp_path, monkeypatch, selected_receipts, failure):
+    plan, shards = selected_receipts
+    args = SelectedArgs()
+    args.output_dir = tmp_path
+    record = tmp_path / 'record'
+    monkeypatch.setenv('REMOTE_SHARDS', str(record))
+    pending = threading.Event()
+    cancelled = []
+
+    class Client:
+        def call(self, method, body, **options):
+            if method == 'Run':
+                assert body['wait_until'] == 'QUEUED'
+                command = body['steps'][0]['run'].split()
+                return {'invocationId': command[command.index('--selected-shard') + 1]
+                        if '--selected-shard' in command else 'plan'}
+            if method == 'CancelExecutions':
+                cancelled.append(body['invocation_id'])
+                return {}
+            if method == 'GetFile':
+                return json.dumps(plan if body['uri'] == 'plan' else shards[1]).encode()
+            assert method == 'GetInvocation'
+            target = body['selector']['invocation_id']
+            if body.get('include_child_invocations'):
+                return {'invocation': [{'childInvocations': [{'invocationId': target + '-child',
+                                                              'invocationStatus': 'PARTIAL_INVOCATION_STATUS'}]}]}
+            assert record.exists(), 'BuildBuddy admission was not recorded before polling'
+            assert target in record.read_text().splitlines()
+            if target == '0':
+                pending.set()
+                if target not in cancelled:
+                    return {'invocation': [{'invocationStatus': 'PARTIAL_INVOCATION_STATUS'}]}
+                raise AssertionError('controller kept polling a cancelled shard')
+            if target == '1':
+                assert pending.wait(15)
+                if failure == 'poll error':
+                    return {'invocation': [{'invocationStatus': remote_gate.LOST}]}
+                shards[1].update(verdict='fail', failed=['//tests:b'], bazel_exit=3)
+            return {'invocation': [{'invocationStatus': remote_gate.DONE, 'success': target == 'plan',
+                                    'artifacts': [{'name': remote_gate.RESULT, 'uri': target}]}]}
+
+    if failure == 'poll error':
+        with pytest.raises(remote_gate.RemoteError, match='remote run 1 disconnected'):
+            remote_gate.execute(Client(), args)
+        assert cancelled.index('1-child') < cancelled.index('1')
+    else:
+        monkeypatch.setattr(remote_gate, 'BuildBuddy', lambda key: Client())
+        assert remote_gate.main(['pr', '--base', args.base, '--head', args.head, '--branch', args.branch,
+                                 '--output-dir', str(tmp_path)]) == 1
+        result = json.loads((tmp_path / remote_gate.RESULT).read_text())
+        assert result['error'] is None
+        assert result['verdict'] == 'fail' and remote_gate.outputs(result)['tests'] == 'failure'
+        assert result['failed'] == ['//tests:b'] and result['inputs'] == []
+        summary = remote_gate.explain(result, [])
+        assert 'FAILED: //tests:b' in summary and 'Detection failed' not in summary
+        assert [run['id'] for run in result['invocations']] == ['plan', '0', '1']
+    assert cancelled.index('0-child') < cancelled.index('0')
+    assert sorted(record.read_text().splitlines()) == ['0', '1', 'plan']
+    assert 'plan' not in cancelled
+
+
+def test_failure_owns_a_shard_acknowledged_during_cleanup(tmp_path, monkeypatch, selected_receipts):
+    plan, _ = selected_receipts
+    args = SelectedArgs()
+    args.output_dir = tmp_path
+    record = tmp_path / 'record'
+    monkeypatch.setenv('REMOTE_SHARDS', str(record))
+    submitting, cleaning = threading.Event(), threading.Event()
+    cancelled = []
+
+    class Client:
+        def call(self, method, body, **options):
+            if method == 'Run':
+                command = body['steps'][0]['run'].split()
+                target = command[command.index('--selected-shard') + 1] if '--selected-shard' in command else 'plan'
+                if target == '0':
+                    submitting.set()
+                    assert cleaning.wait(15), 'cleanup waited for an in-flight admission'
+                return {'invocationId': target}
+            if method == 'GetFile':
+                return json.dumps(plan)
+            if method == 'CancelExecutions':
+                cancelled.append(body['invocation_id'])
+                if body['invocation_id'] == '1':
+                    cleaning.set()
+                return {}
+            target = body['selector']['invocation_id']
+            if body.get('include_child_invocations'):
+                return {'invocation': [{}]}
+            if target == 'plan':
+                return {'invocation': [{'invocationStatus': remote_gate.DONE, 'success': True,
+                                        'artifacts': [{'name': remote_gate.RESULT, 'uri': 'plan'}]}]}
+            assert target == '1' and submitting.wait(15)
+            return {'invocation': [{'invocationStatus': remote_gate.LOST}]}
+
+    with pytest.raises(remote_gate.RemoteError, match='remote run 1 disconnected'):
+        remote_gate.execute(Client(), args)
+    assert cancelled == ['1', '0']
+    assert sorted(record.read_text().splitlines()) == ['0', '1', 'plan']

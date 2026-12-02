@@ -55,6 +55,7 @@ jobs:
       - id: gate
         name: Select and test on BuildBuddy
         env:
+          REMOTE_SHARDS: ${{ runner.temp }}/remote-shards.txt
           BUILDBUDDY_API_KEY: ${{ secrets.BUILDBUDDY_API_KEY }}
           BASE: ${{ steps.target.outputs.base }}
           HEAD: ${{ steps.target.outputs.head }}
@@ -63,6 +64,12 @@ jobs:
         run: >-
           python3 tools/ci/remote_gate.py pr --base "$BASE" --head "$HEAD"
           --checkout "$CHECKOUT" --branch "$BRANCH"
+      - name: Cancel own Remote Bazel shards
+        if: ${{ !success() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+        env:
+          REMOTE_SHARDS: ${{ runner.temp }}/remote-shards.txt
+          BUILDBUDDY_API_KEY: ${{ secrets.BUILDBUDDY_API_KEY }}
+        run: python3 tools/ci/remote_gate.py cancel --record "$REMOTE_SHARDS"
       - name: Explain fork artifact policy
         if: always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
         run: |
@@ -211,6 +218,7 @@ jobs:
       - id: full
         name: Test everything on amd64 and arm64
         env:
+          REMOTE_SHARDS: ${{ runner.temp }}/remote-shards.txt
           BUILDBUDDY_API_KEY: ${{ secrets.BUILDBUDDY_API_KEY }}
           BEFORE: ${{ steps.window.outputs.before }}
           AFTER: ${{ github.sha }}
@@ -218,6 +226,12 @@ jobs:
         run: >-
           python3 tools/ci/remote_gate.py main --base "$BEFORE" --head "$AFTER"
           --branch master --prs "$PRS" --timeout 55
+      - name: Cancel own Remote Bazel shards
+        if: ${{ !success() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+        env:
+          REMOTE_SHARDS: ${{ runner.temp }}/remote-shards.txt
+          BUILDBUDDY_API_KEY: ${{ secrets.BUILDBUDDY_API_KEY }}
+        run: python3 tools/ci/remote_gate.py cancel --record "$REMOTE_SHARDS"
       - name: Explain fork artifact policy
         if: always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
         run: |
