@@ -59,7 +59,10 @@ struct Params {
     int ks, rows, experts, routes, top_k, items_count, splits, input_order, workers;
     float limit;
 };
-struct Item { int expert, first, end; };
+struct Item {
+    int expert, first, end;
+    __device__ bool residual(const Params& p) const { return p.x_lo && end - first <= 4; }
+};
 
 template<int RT>
 __device__ Item item_at(const Params& p, int i) {
@@ -171,7 +174,7 @@ __device__ __forceinline__ void segment(const Params& p, Item item, int nt, int 
     int warp = threadIdx.x / 32, lane = threadIdx.x % 32, t = lane % 4;
     int n = nt * tile + warp * 16 + 2 * (lane / 4), k = p.ks * groups * 32;
     const auto* perm = p.perm + int64_t(item.expert) * p.ks * groups;
-    const void* input = !Half && RT == 1 && p.x_lo && lane / 4 >= 4 ? p.x_lo : p.x;
+    const void* input = !Half && RT == 1 && item.residual(p) && lane / 4 >= 4 ? p.x_lo : p.x;
     auto unit = p.wire + p.word0[item.expert] + int64_t(nt) * tile_words
               + step_word * wire_threads + warp * R * 32 + lane;
     const uint32_t* boundary = zeros + lane;
@@ -290,7 +293,7 @@ __device__ void output(const Params& p, Item item, int pos, int n, float gate, f
     const float* ws = p.scale + int64_t(item.expert) * Proj * p.rows + n;
     gate = __fmul_rn(gate, as);
     up = __fmul_rn(up, as);
-    if (p.x_lo) {
+    if (item.residual(p)) {
         float ls = p.a_scale_lo[input_row(p, pos, flat)];
         gate = fmaf(gate_lo, ls, gate);
         up = fmaf(up_lo, ls, up);
@@ -320,7 +323,7 @@ __device__ void reduce(const Params& p) {
             for (int a = 0; a < Proj; ++a) {
                 auto ptr = base + (int64_t(s) * planes + a) * p.routes * p.rows;
                 sum[a] = __fadd_rn(sum[a], *ptr);
-                if (p.x_lo) low[a] = __fadd_rn(low[a], ptr[int64_t(Proj) * p.routes * p.rows]);
+                if (item.residual(p)) low[a] = __fadd_rn(low[a], ptr[int64_t(Proj) * p.routes * p.rows]);
             }
         }
         output<Proj>(p, item, pos, n, sum[0], sum[Proj-1], low[0], low[Proj-1]);
@@ -364,7 +367,7 @@ __global__ __launch_bounds__(threads) void project(Params p) {
         if constexpr (!Dump) {
         #pragma unroll
             for (int m = 0; m < RT; ++m) {
-                int off = 8 * m + (p.x_lo ? g % 4 : g);
+                int off = 8 * m + (item.residual(p) ? g % 4 : g);
                 if (off < item.end - item.first) {
                     int pos = item.first + off;
                     xrow[m] = input_row(p, pos, p.sorted ? p.sorted[pos] : pos);
@@ -401,7 +404,7 @@ __global__ __launch_bounds__(threads) void project(Params p) {
                     }
                     float low[Proj] = {};
                     if constexpr (!Half && RT == 1)
-                        if (p.x_lo) {
+                        if (item.residual(p)) {
                         #pragma unroll
                             for (int a = 0; a < Proj; ++a)
                                 low[a] = __shfl_xor_sync(mask, acc[a][m][j], 2);
@@ -415,7 +418,7 @@ __global__ __launch_bounds__(threads) void project(Params p) {
                             int planes = p.x_lo ? 2*Proj : Proj;
                             auto dst = p.partial + ((int64_t(blockIdx.y) * planes + a) * p.routes + pos) * p.rows + n;
                             *dst = acc[a][m][j];
-                            if (p.x_lo) dst[int64_t(Proj) * p.routes * p.rows] = low[a];
+                            if (item.residual(p)) dst[int64_t(Proj) * p.routes * p.rows] = low[a];
                         }
                     }
                 }
