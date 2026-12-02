@@ -168,9 +168,14 @@ def nvfp4_multi_term_oracle(activation, weight):
     experts, n = (1, q.shape[0]) if q.ndim == 2 else q.shape[:2]
     t, rows = activation[0].shape[:2]
     used = packed_terms(t, rows // experts)
-    x = dequantize_nvfp4_multi_term(*(p[:used] for p in activation), dtype=torch.float64)
-    w = dequantize_nvfp4_weight((q, sf, wg))
-    y = x.reshape(experts, -1, x.shape[-1]) @ w.reshape(experts, n, -1).transpose(1, 2)
+    aq, asf, ag = activation
+    w = _decode(q, sf, torch.float64).reshape(experts, n, -1)
+    wg_f64 = wg.to(torch.float64).reshape(experts, 1, n)
+    y = torch.zeros((experts, rows // experts, n), dtype=torch.float64, device=q.device)
+    for term in range(used):
+        x = _decode(aq[term], asf[term], torch.float64).reshape(experts, -1, w.shape[-1])
+        inv_a = (1.0 / ag[term].to(torch.float64)).reshape(experts, -1, 1)
+        y = y + (x @ w.transpose(1, 2)) * wg_f64 * inv_a
     return y[0] if q.ndim == 2 else y
 
 
