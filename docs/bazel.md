@@ -15,6 +15,10 @@ The hosted gate's own files stay the sources of truth:
 
 Bazel disables pytest plugin autoload. It loads `gate_collect` and `pytest_timeout` explicitly. The hosted xdist runner also loads `xdist.plugin`.
 
+When Bazel sets `TEST_UNDECLARED_OUTPUTS_DIR`, the runner loads a pytest plugin for TL3b.
+It writes `test.outputs/tl3b_outcomes.json` with the selected nodes' native outcomes, reasons, timings, and raw pytest exit code.
+An empty shard records pytest exit 5. A missing snapshot marks the receipt incomplete.
+
 Bazel assigns tests that request the same module fixture during collection (or carry the same `xdist_group` mark) to one shard. Tests that bridge two module fixtures or groups connect their consumers into one component.
 Bazel assigns connected components to shards in turn before it assigns individual tests.
 
@@ -70,21 +74,24 @@ The C++ that CPU tests compile at run time (torch's `cpp_extension`, Inductor's 
 
 The same applies after you add a module or an import, or a fixture a test reads. `tests/test_bazel_build.py` fails when a generated file is stale, when a gate file lacks a target in a lane, or when a target the cloud gate leaves out has no reason.
 
-After changing target names, tags or `tools/ci/full_target_durations.json`, run `python3 tools/ci/full_shards.py` and
-commit `tools/bazel/full_targets/`. This performs only a Bazel query. Its six
-lists per architecture must be disjoint and cover every eligible rule and
-test. The gate checks them against a live query and uses each committed file
-with `--target_pattern_file` in a separate Remote Bazel run. The PR gate uses
-its 45-minute default; the post-merge workflow explicitly requests 55 minutes.
-The lists avoid the Run action's single-argument size limit. Test targets are
-balanced longest-first by measured per-target runtimes in the flat `seconds`
-map in `tools/ci/full_target_durations.json`, reusing `gate_partition.py`.
-Both architectures use that inventory; it has no per-lane timing maps.
-Unknown targets use its nearest-rank p90, or one second when that value is
-zero or the inventory is empty, giving count balance without timings. Non-test
-build rules fill the smallest rule populations by count. The manifest records summed estimated
-test seconds, not shard wall time. The <=25-minute wall target needs a real
-gate measurement.
+## Full shard plans
+
+For fallback and post-merge runs, `tools/ci/full_shard_plan.py` reads the live
+Bazel query at the tested commit. It partitions all eligible rules and tests
+into six disjoint shards per architecture. Both architectures use the
+`seconds` map in `tools/ci/full_target_durations.json`.
+`gate_partition.py` assigns the longest tests first. For unmeasured tests, it
+uses the nearest-rank p90, or one second if the inventory is empty or its p90
+is zero. Non-test rules go to the shard with the fewest rules.
+Each shard records the sum of its estimated test seconds. The 25-minute wall
+time target requires a gate measurement.
+
+The planner hashes the complete plan for both architectures into `plan_digest`.
+Each Remote Bazel runner repeats the query, writes only its shard to a fresh
+temporary `--target_pattern_file`, and returns its `plan_digest`. Git holds no
+shard lists or manifest. The controller rejects a shard if its `plan_digest`
+differs from the initial plan or the combined population is incomplete or
+overlaps. PR runs use a 45-minute limit. Post-merge runs use 55 minutes.
 
 Only the fail-closed gate `//...` fallback may execute its six shard Runs in
 parallel, at most six concurrent Remote Bazel runs per gate controller with
@@ -94,8 +101,14 @@ operationally by the migration leads. Mergify's 30-minute `checks_timeout` and m
 are unchanged. The controller encodes the fallback-only bound; it adds no
 scheduler.
 
-Mergify's `max_parallel_checks: 1` permits one draft gate at a time.
-One fallback can run six Remote Bazel shards. Per-PR workflow concurrency stays in place.
+Mergify uses `mode: serial` with `batch_size: 4`, `max_parallel_checks: 2`, and `max_checks_retries: 1`.
+It checks up to two drafts of up to four PRs each and retries failed checks once.
+Two concurrent fallback gates can run twelve Remote Bazel shards. Workflow concurrency still groups runs by PR.
+
+Bazel and Boundary use the same base and head from `remote_gate.py git-refs`.
+The command uses Git and the Python standard library to read the Mergify batch base from a Git note or draft body.
+Boundary checks the full set of changes in that batch.
+The workflow removes `Mergifyio/gha-mergify-ci` and `scopes-upload`, which could fail with HTTP 618 when they downloaded the CLI.
 
 Excess action demand queues on the executors. Six shards (Rob, 2026-11-06) aim for a slowest shard of at most 25 minutes
 inside the 30-minute queue timeout. If six shards exceed the
@@ -122,6 +135,6 @@ The approved client supplies authentication. Never place credentials in a comman
 
 Artifact uploads use Python 3.14's standard-library zstd decoder and the byte-identical vendored scanner. Native runners select a pinned CPython 3.14.0 build 20251014 archive by `uname -m` (`x86_64` or `aarch64`), verify its SHA256 from Astral uv 0.9.5 metadata, then replace the gate process in place. This needs no pip and gives no key to a child. Other machines fail closed. Bazel's test interpreters remain unchanged. The gate and seeded-breaks harness share one scan-and-publish boundary: scan fixed `gate-artifacts` staging, then publish it to the runner's automatic upload directory. Both entrypoints select the same scanner runtime. Hosted scans use `gate-output`. Any file still reported as not scanned is excluded with a diagnostic, and the remaining set must pass a clean second scan. Secret hits and unknown scanner diagnostics fail and clear the upload set.
 
-Native history hydration requires the standard Remote Bazel clone's object-pack directory at `.git/objects/pack`; an unexpected Git pack location fails closed before marker cleanup. Directory reads use explicit checkout anchors and cleanup consumes the already enumerated path list. The unnamed-directory-read ratchet stays at 117 modules and 171 sites. Its only exemption is the exact path and SHA256 of the byte-identical vendored third-party scanner, not repository code. A changed byte or another path counts again.
+Native history hydration requires the standard Remote Bazel clone's object-pack directory at `.git/objects/pack`; an unexpected Git pack location fails closed before marker cleanup. Directory reads use explicit checkout anchors and cleanup consumes the already enumerated path list. The unnamed-directory-read ratchet stays at 117 modules and 172 sites. Its only exemption is the exact path and SHA256 of the byte-identical vendored third-party scanner, not repository code. A changed byte or another path counts again.
 
-The repository directory-read census is isolated in `test_directory_read_census` on the uncached runner lane. It verifies that every eligible tracked Python source appears in its measured graph before checking the unchanged 117-module/171-site ceiling. Scanner unit tests keep their remote placement.
+The repository directory-read census is isolated in `test_directory_read_census` on the uncached runner lane. It verifies that every eligible tracked Python source appears in its measured graph before checking the unchanged 117-module/172-site ceiling. Scanner unit tests keep their remote placement.

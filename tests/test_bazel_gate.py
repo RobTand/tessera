@@ -10,6 +10,7 @@ from __future__ import annotations
 import importlib.util
 import json
 from pathlib import Path
+import subprocess
 
 import pytest
 
@@ -47,7 +48,7 @@ def test_impacted_tests_are_selected_and_packages_become_scopes():
 @pytest.mark.parametrize('path', ['MODULE.bazel', 'MODULE.bazel.lock', '.bazelrc', '.bazelversion',
                                   '.bazelignore', 'BUILD.bazel', 'tools/bazel/python.bzl',
                                   'tools/bazel/requirements.txt', '.github/workflows/gate.yml',
-                                  'tools/ci/bazel_gate.py', 'tools/ci/remote_gate.py'])
+                                  'tools/ci/bazel_gate.py', 'tools/ci/remote_gate.py', 'tools/ci/full_shard_plan.py'])
 def test_build_lock_and_gate_workflow_changes_test_everything(path):
     decision = plan([path, 'src/fixture/wire.py'])
     assert decision['selection'] == 'fallback'
@@ -55,9 +56,8 @@ def test_build_lock_and_gate_workflow_changes_test_everything(path):
     assert decision['build'] == ['//...'] and decision['all_scopes']
 
 
-@pytest.mark.parametrize('path', ['tools/bazel/full_targets/amd64-0.targets', 'tools/bazel/test_inputs.bzl'])
-def test_shard_lists_and_test_inputs_select_by_impact(path):
-    decision = plan([path], ['//tests:test_export'])
+def test_declared_test_inputs_select_by_impact():
+    decision = plan(['tools/bazel/test_inputs.bzl'], ['//tests:test_export'])
     assert decision['selection'] == 'impacted' and decision['selected'] == ['//tests:test_export']
 
 
@@ -123,11 +123,12 @@ def test_budget_warnings_preserve_the_first_verdict_without_rerunning(status, mo
         def inputs_check(self): return []
         def graph_impact(self, base): return None
         def build(self, *args): return True
-        def full_plan(self, architectures):
-            return {arch: [{"tests": ["//tests:test_wire"],
-                            "rules": ["//tests:test_wire"], "path": "/committed/targets"}]
-                    for arch in architectures}
+        def full_shard_target(self, architecture, index):
+            return {'tests': ['//tests:test_wire'], 'rules': ['//tests:test_wire'], 'path': '/tmp/wire.targets',
+                    'plan_digest': 'd' * 64, 'sha256': 'a' * 64}
         def test(self, targets, config, metadata, log_name, extra=(), pattern_file=None):
+            if mode == 'main':
+                assert pattern_file == Path('/tmp/wire.targets')
             self.calls.append(config)
             return {'//tests:test_wire': status}, [warning]
 
@@ -137,8 +138,11 @@ def test_budget_warnings_preserve_the_first_verdict_without_rerunning(status, mo
                 for arch in ('amd64', 'arm64')])
     assert len(workspace.calls) == len(records)
     assert len(set(workspace.calls)) == len(records)
-    for record in records:
+    for arch, record in zip(('amd64', 'arm64'), records):
         assert record['verdict'] == ('pass' if status == 'PASSED' else 'fail')
+        if mode == 'main':
+            assert record['full_shard'] == {'architecture': arch, 'index': 0,
+                                            'plan_digest': 'd' * 64, 'sha256': 'a' * 64}
         assert record['budget_warnings'] == [warning]
         assert 'budget_reruns' not in record
 
@@ -187,22 +191,117 @@ def test_the_remote_run_targets_tessera_on_the_pinned_image():
     assert 'BUILDBUDDY_API_KEY' not in json.dumps(request)
 
 
-def test_the_required_checks_need_scopes_bazel_and_the_boundary():
-    good = {'bazel': {'result': 'success', 'outputs': {'scopes_uploaded': 'true', 'tests': 'success'}},
+@pytest.mark.parametrize('metadata', [
+    'checking_base_sha: {sha}\n',
+    '---\ndraft_pr_number: 42\nchecking_base_sha: "{sha}"\n...\n',
+    "batch_pr_number: 42\nchecking_base_sha: '{sha}'\n",
+])
+def test_batch_refs_use_the_checking_base_in_the_first_yaml_block(metadata):
+    base, head = 'a' * 40, 'b' * 40
+    body = f"Batch\n```yaml\n{metadata.format(sha=base)}```\n```yaml\nchecking_base_sha: {'c' * 40}\n```\n"
+    event = batch_event(head, body)
+    assert remote_gate.extract_checking_base_sha(metadata.format(sha=base)) == base
+    assert remote_gate.resolve_git_refs(event, batch_draft=True, merge_sha='',
+                                        notes_reader=lambda *_: '') == (base, head)
+
+
+def batch_event(head, body):
+    return {'pull_request': {'head': {'sha': head, 'ref': 'mergify/merge-queue/master/42'},
+                             'base': {'sha': 'd' * 40}, 'body': body}}
+
+
+@pytest.fixture
+def merge_history(tmp_path):
+    origin = tmp_path / 'origin'
+    checkout = tmp_path / 'checkout'
+    origin.mkdir()
+
+    def git(*args, root=origin):
+        return subprocess.check_output(['git', '-c', 'user.name=Gate Test', '-c', 'user.email=gate@example.invalid',
+                                        '-c', 'commit.gpgsign=false', *args],
+                                       cwd=root, text=True).strip()
+
+    git('init', '-q', '-b', 'master')
+    git('commit', '-q', '--allow-empty', '-m', 'base')
+    git('switch', '-q', '-c', 'feature')
+    git('commit', '-q', '--allow-empty', '-m', 'feature')
+    git('switch', '-q', 'master')
+    git('commit', '-q', '--allow-empty', '-m', 'current master')
+    base = git('rev-parse', 'HEAD')
+    git('clone', '-q', '--branch', 'feature', str(origin), str(checkout))
+    git('merge', '-q', '--no-ff', '-m', 'merge the feature', 'feature')
+    return git, checkout, base, git('rev-parse', 'HEAD')
+
+
+def test_batch_refs_fetch_the_git_note_and_prefer_it_to_the_body(merge_history):
+    git, checkout, base, head = merge_history
+    event = batch_event(head, f"```yaml\nchecking_base_sha: {'c' * 40}\n```\n")
+    ref = event['pull_request']['head']['ref']
+    git('notes', f'--ref=mergify/{ref}', 'add', '-m', f'checking_base_sha: {base}', head)
+    git('fetch', '-q', 'origin', head, root=checkout)
+    assert remote_gate.resolve_git_refs(event, batch_draft=True, merge_sha='', root=checkout) == (base, head)
+
+
+@pytest.mark.parametrize('body', [None, 'No metadata', '```yaml\ndraft_pr_number: 42\n```',
+                                  '```yaml\nchecking_base_sha: "123"\n```',
+                                  f"```yaml\nchecking_base_sha: '{'a' * 40}\"\n```",
+                                  f"```yaml\nother:\n  checking_base_sha: {'a' * 40}\n```"])
+def test_batch_refs_refuse_missing_or_invalid_checking_base(body):
+    with pytest.raises(remote_gate.RemoteError, match='checking_base_sha'):
+        remote_gate.resolve_git_refs(batch_event('b' * 40, body), batch_draft=True, merge_sha='',
+                                     notes_reader=lambda *_: 'checking_base_sha: invalid')
+
+
+def test_batch_refs_refuse_an_invalid_head():
+    with pytest.raises(remote_gate.RemoteError, match=r'pull_request\.head\.sha'):
+        remote_gate.resolve_git_refs(batch_event('B' * 40, None), batch_draft=True, merge_sha='')
+
+
+def test_ordinary_refs_fetch_the_merge_commit_and_use_its_first_parent(merge_history):
+    git, checkout, base, merge = merge_history
+    feature = git('rev-parse', 'HEAD', root=checkout)
+    assert base != feature
+    with pytest.raises(subprocess.CalledProcessError):
+        git('cat-file', '-e', merge, root=checkout)
+    assert remote_gate.resolve_git_refs({}, batch_draft=False, merge_sha=merge, root=checkout) == (base, merge)
+    git('remote', 'remove', 'origin', root=checkout)
+    assert remote_gate.resolve_git_refs({}, batch_draft=False, merge_sha=merge, root=checkout) == (base, merge)
+    assert git('rev-parse', 'HEAD', root=checkout) == feature
+
+
+@pytest.mark.parametrize('merge_sha', ['HEAD', 'F' * 40, 'f' * 39])
+def test_ordinary_refs_refuse_an_invalid_merge_sha(merge_sha):
+    with pytest.raises(remote_gate.RemoteError, match='--merge-sha'):
+        remote_gate.resolve_git_refs({}, batch_draft=False, merge_sha=merge_sha)
+
+
+def test_git_refs_cli_writes_base_and_head(merge_history, monkeypatch, capsys, tmp_path):
+    _, checkout, base, merge = merge_history
+    event = tmp_path / 'event.json'
+    event.write_text('{}')
+    output = tmp_path / 'github-output'
+    monkeypatch.setenv('GITHUB_EVENT_PATH', str(event))
+    monkeypatch.setenv('GITHUB_OUTPUT', str(output))
+    monkeypatch.setattr(remote_gate, 'ROOT', checkout)
+    assert remote_gate.main(['git-refs', '--batch-draft', 'false', '--merge-sha', merge]) == 0
+    assert output.read_text() == capsys.readouterr().out == f'base={base}\nhead={merge}\n'
+
+
+def test_the_required_checks_need_bazel_and_the_boundary():
+    good = {'bazel': {'result': 'success', 'outputs': {'tests': 'success'}},
             'boundary': {'result': 'success'}}
     remote_gate.aggregate(good)
     for broken in ({**good, 'boundary': {'result': 'failure'}},
-                   {**good, 'bazel': {'result': 'success', 'outputs': {'scopes_uploaded': 'false', 'tests': 'success'}}},
-                   {**good, 'bazel': {'result': 'success', 'outputs': {'scopes_uploaded': 'true', 'tests': 'failure'}}}):
+                   {**good, 'bazel': {'result': 'success', 'outputs': {'tests': 'failure'}}},
+                   {**good, 'bazel': {'result': 'success'}}):
         with pytest.raises(RuntimeError):
             remote_gate.aggregate(broken)
 
 
-def test_required_checks_reject_a_failed_final_scan_after_tests_and_scopes_pass():
-    needs = {'bazel': {'result': 'failure',
-                       'outputs': {'scopes_uploaded': 'true', 'tests': 'success'}},
+def test_required_checks_reject_a_failed_final_scan_after_tests_pass():
+    needs = {'bazel': {'result': 'failure', 'outputs': {'tests': 'success'}},
              'boundary': {'result': 'success'}}
-    with pytest.raises(RuntimeError):
+    with pytest.raises(RuntimeError, match='Bazel job failed'):
         remote_gate.aggregate(needs)
 
 
@@ -217,24 +316,55 @@ def test_postmerge_retains_detection_failure_without_fabricating_selection():
         def tests(self, architecture): return TESTS
         def inputs_check(self): return []
         def full_plan(self, architectures):
-            return {arch: [{'tests': sorted(TESTS), 'rules': sorted(TESTS)}]
-                    for arch in architectures}
+            return {'plan_digest': 'd' * 64, 'architectures': {
+                arch: [{'tests': sorted(TESTS), 'rules': sorted(TESTS)}] for arch in architectures}}
 
     result = bazel_gate.gate_main(Workspace(), 'base', 'head', {})
+    assert result['full_plan_digest'] == 'd' * 64
     assert result['selection_error'] == 'fixture graph unavailable'
     assert result['selection'] == 'error' and result['selected'] == []
     assert set(result['full_populations']) == {'amd64', 'arm64'}
     assert all(set(row['tests']) == TESTS for row in result['full_populations'].values())
 
 
-def test_the_workflow_keeps_its_check_names_refs_and_scopes():
+def test_the_workflow_keeps_its_check_names_and_uses_local_git_refs():
     text = (ROOT / '.github/workflows/gate.yml').read_text()
     assert '    name: pr-gate\n' in text and '    name: gate\n' in text
-    assert 'action: scopes-git-refs' in text and 'action: scopes-upload' in text
+    for job, next_job in [('bazel', 'boundary'), ('boundary', 'pr-gate')]:
+        steps = text.split(f'\n  {job}:\n', 1)[1].split(f'\n  {next_job}:\n', 1)[0]
+        assert 'python3 tools/ci/remote_gate.py git-refs --event "$GITHUB_EVENT_PATH"' in steps
+    for removed in ('Mergifyio/gha-mergify-ci', 'scopes-upload', 'MERGIFY_TOKEN'):
+        assert removed not in text
     assert 'schedule:' not in text and 'workflow_dispatch:' in text  # a timer on dl380g10 starts the record (#1739)
     assert "    if: github.event_name == 'workflow_dispatch'\n    runs-on: ubuntu-24.04\n    timeout-minutes: 335" in text
     assert 'labeled' not in text
     assert 'check_no_secret_leak.py' in text or 'check-no-secret-leak' in text
+
+
+def test_mergify_checks_speculative_batches_and_keeps_the_tl3b_contract():
+    text = (ROOT / '.mergify.yml').read_text()
+    commands = text.split('\ncommands_restrictions:\n', 1)[1].split('\nmerge_queue:\n', 1)[0]
+    queue_rules = text.split('\nqueue_rules:\n', 1)[1].split('\npull_request_rules:\n', 1)[0]
+    assert '\nscopes:' not in '\n' + text
+    # With skip_intermediate_results, a passing batch merges earlier batches whose diffs checking_base_sha omits.
+    assert 'skip_intermediate_results' not in text
+    assert queue_rules.startswith('  - name: quarantine\n')
+    assert '\n  - name: default\n' in queue_rules
+    quarantine_rule, default_rule = queue_rules.split('\n  - name: default\n', 1)
+    assert '      - files = tools/ci/gate_quarantine.json\n' in quarantine_rule
+    assert '    batch_size: 1\n' in quarantine_rule
+    assert '      - files != tools/ci/gate_quarantine.json\n' in default_rule
+    assert '    batch_size: 4\n' in default_rule
+    for rule in (quarantine_rule, default_rule):
+        for entry in ('label = queue', 'check-success = branch rule', 'check-success = pr-gate',
+                      'check-success = gate', 'max_checks_retries: 1', 'checks_timeout: 30 minutes'):
+            assert entry in rule
+    for entry in ('mode: serial', 'max_parallel_checks: 2',
+                  'queued_label: queued', 'dequeued_label: dequeued'):
+        assert entry in text
+    for command in ('queue', 'requeue'):
+        assert f'  {command}:\n    conditions:\n      - or:\n' in commands
+    assert commands.count('sender=tl3-robtand[bot]') == commands.count('sender-permission>=write') == 2
 
 
 def test_impacted_output_is_read_in_either_form():
@@ -618,26 +748,227 @@ def test_python_runner_warns_without_overriding_assertions_or_timeouts(
         assert json.loads((outputs/'inventory.json').read_text())['budget_warnings'] == [warning]
 
 
+@pytest.fixture
+def tl3b_run(tmp_path, monkeypatch):
+    import sys
+    from textwrap import dedent
+
+    runner = _load('python_runner', 'tools/bazel/python_runner.py')
+    path = 'tests/test_tl3b_example.py'
+    project = tmp_path / 'project'
+    private = tmp_path / 'private'
+    outputs = tmp_path / 'outputs'
+    private.mkdir()
+    (project / path).parent.mkdir(parents=True)
+    (tmp_path / 'project/conftest.py').write_text(dedent("""\
+        from pathlib import Path
+
+        def pytest_addoption(parser):
+            parser.addoption('--surface-json')
+
+        def pytest_sessionfinish(session):
+            Path(session.config.getoption('--surface-json')).write_text('{}')
+    """))
+    monkeypatch.chdir(project)
+    monkeypatch.syspath_prepend(str(ROOT / 'tools/ci'))
+    monkeypatch.setattr(sys, 'executable', sys.executable)  # The runner selects a temporary venv.
+    for key in ('TS_BAZEL_LANE', 'TS_TRACE', 'TEST_TOTAL_SHARDS', 'TL3B_CPU_CHECK', 'PYTEST_ADDOPTS'):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv('TEST_TMPDIR', str(private))
+    monkeypatch.setenv('TEST_UNDECLARED_OUTPUTS_DIR', str(outputs))
+    monkeypatch.setenv('XML_OUTPUT_FILE', str(private / 'junit.xml'))
+
+    def run(source, *options):
+        (project / path).write_text(dedent(source))
+        monkeypatch.setattr(sys, 'argv', ['runner', path, 'bytes', '--budget={"seconds":80,"slow":{}}', *options])
+        return runner.main()
+
+    return path, outputs / 'tl3b_outcomes.json', run
+
+
+def test_tl3b_native_reports(tl3b_run):
+    path, receipt, run = tl3b_run
+    assert run("""
+        import pytest
+        def test_pass(): pass
+        def test_fail(): assert False, 'broken assertion'
+        def test_error(): raise RuntimeError('call error')
+        def test_skip(): pytest.skip('skip detail')
+        @pytest.mark.xfail(reason='expected failure')
+        def test_xfail(): assert False
+        @pytest.mark.xfail(reason='unexpected pass')
+        def test_xpass(): pass
+    """) == 1
+    doc = json.loads(receipt.read_text())
+    assert doc['schema'] == 'prismaquant.tl3b_outcomes.v1'
+    assert doc['assertion_fidelity'] == 'tl3b_native'
+    assert type(doc['exit_code']) is int and doc['exit_code'] == 1
+    assert doc['session_complete'] is True and doc['cpu_check'] is False
+    assert not doc.get('collection_error') and not doc.get('timed_out')
+    assert doc['torch_import_phase'] == 'none'
+    expected = {'pass': 'pass', 'fail': 'fail', 'error': 'error', 'skip': 'skip', 'xfail': 'skip', 'xpass': 'pass'}
+    assert doc['outcomes'] == {f'{path}::test_{name}': result for name, result in expected.items()}
+    reasons = [(name, 'call', result) for name, result in (
+        ('fail', 'failed'), ('error', 'failed'), ('skip', 'skipped'), ('xfail', 'xfailed'), ('xpass', 'xpassed'))]
+    assert [row[:3] for row in doc['reasons']] == [[f'{path}::test_{name}', phase, result]
+                                                   for name, phase, result in reasons]
+    assert all(len(row) == 4 and row[3].isprintable() and len(row[3]) <= 512 for row in doc['reasons'])
+    assert 'broken assertion' in doc['reasons'][0][3]
+    assert 'skip detail' in doc['reasons'][2][3]
+    times = doc['durations']
+    assert set(times['files']) == {path}
+    file = times['files'][path]
+    cases = times['slowest_cases']
+    assert file['cases'] == len(expected) == len(cases)
+    assert {case['nodeid'] for case in cases} == set(doc['outcomes'])
+    totals = [case['total_s'] for case in cases]
+    assert totals == sorted(totals, reverse=True)
+    for phase in ('setup_s', 'call_s', 'teardown_s'):
+        assert all(case[phase] >= 0 for case in cases)
+        assert file[phase] == pytest.approx(sum(case[phase] for case in cases))
+    for case in cases:
+        assert case['total_s'] == pytest.approx(case['setup_s'] + case['call_s'] + case['teardown_s'])
+    assert file['collect_s'] >= 0
+    assert file['total_s'] == pytest.approx(file['collect_s'] + sum(totals))
+
+
+@pytest.mark.parametrize('option', ['ordinary', 'environment', '--cpu-check'])
+def test_tl3b_device_fixture_skip(tl3b_run, monkeypatch, option):
+    path, receipt, run = tl3b_run
+    if option == 'environment':
+        monkeypatch.setenv('TL3B_CPU_CHECK', '1')
+    assert run("""
+        import pytest
+        @pytest.fixture
+        def device(): pytest.skip('device unavailable')
+        def test_device(device): pass
+        def test_skip(): pytest.skip('device unavailable')
+        def test_pass(): pass
+    """, *(['--cpu-check'] if option == '--cpu-check' else [])) == 0
+    doc = json.loads(receipt.read_text())
+    cpu = option != 'ordinary'
+    assert doc['cpu_check'] is cpu and doc['session_complete'] is True
+    assert doc['assertion_fidelity'] == 'tl3b_native' and doc['exit_code'] == 0
+    assert doc['outcomes'] == {path + '::test_device': 'gpu-skip' if cpu else 'skip',
+                               path + '::test_skip': 'skip', path + '::test_pass': 'pass'}
+    assert doc['reasons'][0][:3] == [path + '::test_device', 'setup', 'skipped']
+
+
+@pytest.mark.parametrize('index,selected,raw_status', [(0, ['test_a'], 0), (1, ['test_b'], 0), (2, [], 5)])
+def test_tl3b_shard_records_only_selected_nodes(tl3b_run, monkeypatch, index, selected, raw_status):
+    path, receipt, run = tl3b_run
+    monkeypatch.setenv('TEST_SHARD_INDEX', str(index))
+    monkeypatch.setenv('TEST_TOTAL_SHARDS', '3')
+    monkeypatch.setenv('TEST_SHARD_STATUS_FILE', str(receipt.parent / 'shard-status'))
+    assert run('def test_a(): pass\ndef test_b(): pass\n') == 0
+    doc = json.loads(receipt.read_text())
+    assert doc['assertion_fidelity'] == 'tl3b_native' and doc['session_complete'] is True
+    assert doc['exit_code'] == raw_status and doc['deselected'] == 2 - len(selected)
+    assert doc['outcomes'] == {path + '::' + name: 'pass' for name in selected}
+
+
+def test_tl3b_collection_failure(tl3b_run):
+    path, receipt, run = tl3b_run
+    run("raise RuntimeError('broken import')")
+    doc = json.loads(receipt.read_text())
+    assert doc['exit_code'] == 2 and doc['session_complete'] is False
+    assert doc['outcomes'] == {path + '::<collection>': 'error'}
+    assert doc['reasons'][0][:3] == [path + '::<collection>', 'collect', 'error']
+
+
+def test_tl3b_uses_the_report_published_after_a_gate_retry(tl3b_run, tmp_path):
+    path, receipt, run = tl3b_run
+    node = path + '::test_retry'
+    policy = tmp_path / 'project/tools/ci/gate_flaky.json'
+    policy.parent.mkdir(parents=True)
+    policy.write_text(json.dumps({node: {'issue': 1, 'reason': 'retry fixture'}}))
+    assert run("""
+        attempts = []
+        def test_retry():
+            attempts.append(1)
+            assert len(attempts) == 2
+    """) == 0
+    doc = json.loads(receipt.read_text())
+    assert doc['outcomes'] == {node: 'pass'} and doc['reasons'] == []
+    assert doc['session_complete'] is True and doc['exit_code'] == 0
+
+
+def test_tl3b_crash_before_session_finish(tl3b_run):
+    _, receipt, run = tl3b_run
+    assert run('import os\ndef test_crash(): os._exit(17)') == 17
+    doc = json.loads(receipt.read_text())
+    assert doc['schema'] == 'prismaquant.tl3b_outcomes.v1' and doc['assertion_fidelity'] == 'incomplete'
+    assert doc['exit_code'] == 17 and doc['session_complete'] is False
+    assert doc['outcomes'] == {} and doc['reasons'] == []
+
+
+def test_tl3b_only_publishes_in_bazel_outputs(tl3b_run, monkeypatch, tmp_path):
+    _, receipt, run = tl3b_run
+    monkeypatch.delenv('TEST_UNDECLARED_OUTPUTS_DIR')
+    assert run('def test_pass(): pass') == 0
+    assert not receipt.exists() and not (tmp_path / 'private' / receipt.name).exists()
+
+
+def test_tl3b_unhashable_xfail_setup_exception_does_not_crash(tl3b_run):
+    path, receipt, run = tl3b_run
+    assert run("""
+        from dataclasses import dataclass
+        import pytest
+
+        @dataclass(eq=True)
+        class UnhashableError(Exception):
+            code: int
+
+        @pytest.fixture
+        def broken():
+            raise UnhashableError(1)
+
+        @pytest.mark.xfail(raises=UnhashableError)
+        def test_xfail_setup(broken):
+            pass
+    """) == 0
+    doc = json.loads(receipt.read_text())
+    assert doc['session_complete'] is True and doc['outcomes'] == {path + '::test_xfail_setup': 'skip'}
+
+
+def test_tl3b_timeout_past_reason_cap_sets_timed_out(tl3b_run):
+    path, receipt, run = tl3b_run
+    assert run("""
+        import pytest
+
+        @pytest.mark.parametrize('i', range(105))
+        def test_many_skips(i):
+            pytest.skip('skip')
+
+        def test_late_timeout():
+            pytest.fail('Timeout (>300.0s) from pytest-timeout')
+    """) == 1
+    doc = json.loads(receipt.read_text())
+    assert len(doc['reasons']) == 100
+    assert doc.get('timed_out') is True
+    assert doc['outcomes'][path + '::test_late_timeout'] == 'fail'
+
+
 @pytest.mark.parametrize('mode', ['pr', 'main', 'fallback'])
 @pytest.mark.parametrize('checker,message', [
-    ('full_shards.py', 'full target lists differ from live query; regenerate full_shards.py'),
+    ('requirements.py', 'Bazel requirements drifted'),
     ('bazel_parity.py', 'tests/test_wire.py: no bytes target //tests:test_wire.bytes'),
 ])
 @pytest.mark.parametrize('stale', [False, True])
 def test_generated_input_failure_matches_final_verdict(
         tmp_path, monkeypatch, mode, checker, message, stale):
     import shutil
-    import subprocess
 
     root = tmp_path / 'workspace'
     (root / 'tools/ci').mkdir(parents=True)
     (root / 'tools/bazel').mkdir()
     (root / 'tests').mkdir()
-    sources = [ROOT / 'tools/ci/full_shards.py', ROOT / 'tools/ci/bazel_parity.py',
-               ROOT / 'tools/ci/gate_select.py', ROOT / 'tools/ci/gate_partition.py',
-               ROOT / 'tools/ci/full_target_durations.json']
+    sources = [ROOT / 'tools/ci/bazel_parity.py', ROOT / 'tools/ci/gate_select.py',
+               ROOT / 'tools/bazel/requirements.py', ROOT / 'tools/bazel/requirements.txt',
+               ROOT / 'tools/ci/gate_requirements.txt', ROOT / 'tools/ci/gate_torch_requirements.txt',
+               ROOT / 'tools/ci/gate_prismaquant_requirements.txt']
     for source in sources:
-        shutil.copyfile(source, root / 'tools/ci' / source.name)
+        shutil.copyfile(source, root / source.relative_to(ROOT))
     for name in ('nonhermetic.bzl', 'test_inputs.bzl'):
         (root / 'tools/bazel' / name).write_text('')
     (root / 'tools/ci/gate_quarantine.json').write_text('{"lanes": {"bytes": [], "torch": []}}')
@@ -646,13 +977,9 @@ def test_generated_input_failure_matches_final_verdict(
                     '    path = "tests/test_wire.py",\n)\n'
                     for name in ('test_wire', 'test_wire.bytes'))
     (root / 'tests/BUILD.bazel').write_text(build)
-    xml = '<query><rule class="py_test" name="//tests:test_wire"/></query>'
-    bazel_gate.full_shards.generate(root, xml)
-    query = root / 'query.xml'
-    query.write_text(xml)
     subprocess.run(['git', 'init', '--quiet', str(root)], check=True)
-    if stale and checker == 'full_shards.py':
-        query.write_text(xml.replace('</query>', '<rule class="py_test" name="//tests:test_added"/></query>'))
+    if stale and checker == 'requirements.py':
+        (root / 'tools/bazel/requirements.txt').write_text('')
     if stale and checker == 'bazel_parity.py':
         (root / 'tests/BUILD.bazel').write_text(build[:build.index('ts_py_test(', 1)])
     run = subprocess.run
@@ -663,8 +990,6 @@ def test_generated_input_failure_matches_final_verdict(
         if len(command) > 1 and str(command[1]).startswith(('tools/bazel/', 'tools/ci/')):
             if Path(command[1]).name != checker:
                 return subprocess.CompletedProcess(command, 0, stdout='', stderr='')
-            if checker == 'full_shards.py':
-                command = [*command, '--query-xml', str(query)]
         return run(command, **kwargs)
 
     monkeypatch.setattr(bazel_gate.subprocess, 'run', transport)
@@ -687,8 +1012,8 @@ def test_generated_input_failure_matches_final_verdict(
         def build(self, *args): return True
         def test(self, *args): return {'//tests:test_wire': 'PASSED'}, [warning]
         def full_plan(self, architectures):
-            return {arch: [{'rules': ['//tests:test_wire'], 'tests': ['//tests:test_wire']}]
-                    for arch in architectures}
+            return {'plan_digest': 'd' * 64, 'architectures': {
+                arch: [{'rules': ['//tests:test_wire'], 'tests': ['//tests:test_wire']}] for arch in architectures}}
 
     exit_code = bazel_gate.main([mode if mode != 'fallback' else 'pr', '--base', 'a'*40, '--head', 'b'*40],
                                workspace=Workspace(root))
