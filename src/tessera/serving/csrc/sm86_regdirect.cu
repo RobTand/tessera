@@ -67,7 +67,7 @@ struct Item {
 template<int RT>
 __device__ Item item_at(const Params& p, int i) {
     if (!p.items) {
-        int width = p.x_lo ? 4 : 8 * RT;
+        int width = 8 * RT;
         int first = i * width;
         return {0, first, first + min(width, p.routes - first)};
     }
