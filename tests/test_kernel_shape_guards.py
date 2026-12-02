@@ -357,3 +357,79 @@ def test_the_prefill_gemm_copies_a_strided_activation_and_is_off_the_served_path
     assert "contiguous" in doc and "cop" in doc, (
         "the copy is a documented convenience or it is a hidden one; "
         "tessera_gemm's docstring must say a non-contiguous x is copied")
+
+
+@pytest.mark.parametrize("reader", ["dequant", "sliced", "wide", "gemm"])
+def test_packed_fields_at_the_last_byte(reader):
+    import subprocess
+
+    # Interpreter mode affects the Triton module for the lifetime of the process.
+    subprocess.run([sys.executable, "-c",
+                    "import runpy, sys; runpy.run_path(sys.argv[1])['_check_last_byte'](sys.argv[2])",
+                    __file__, reader], env={**os.environ, "TRITON_INTERPRET": "1"}, check=True)
+
+
+def _check_last_byte(reader):
+    from triton.runtime.interpreter import _interpreter
+
+    load = _interpreter.load
+    guard_bytes = set()
+    overreads = set()
+
+    def checked_load(address, mask, other, dtype):
+        for byte in guard_bytes:
+            if ((address == byte) & mask).any():
+                overreads.add(byte)
+                mask = mask & (address != byte)
+        return load(address, mask, other, dtype)
+
+    _interpreter.load = checked_load
+    rows = cols = 16
+    x = torch.eye(cols)[-1]
+    scale = torch.full((rows,), 0x38, dtype=torch.uint8)
+    levels = torch.tensor([0, .5, 1, 1.5, 2, 3, 4, 6])
+    values = torch.cat((levels, -levels))
+    for rate in (4, 1, 2, 3):
+        symbols = (torch.arange(rows)[:, None] + torch.arange(cols)) % (1 << rate)
+        body = kernel._pack_columns(symbols, rate)
+        select, point = kernel.pack_kernel_planes(symbols, rate)
+        # Keep guard bytes in allocated storage so a failing reader stays safe.
+        def guarded(tensor):
+            backing = torch.cat((tensor, torch.zeros(2, dtype=torch.uint8)))
+            view = backing[:tensor.numel()]
+            end = view.data_ptr() + view.numel()
+            guard_bytes.update((end, end + 1))
+            return view
+
+        guard_bytes.clear()
+        body, select, point = map(guarded, (body, select, point))
+        # History parity gives both history bit orders the same lookup value.
+        codes = torch.tensor([(i % (1 << rate)) ^ (8 * ((i >> rate).bit_count() & 1))
+                              for i in range(1 << (6 + rate))], dtype=torch.uint8)
+        lut = values[codes.long()]
+        last = symbols[:, -1]
+        select_bits = last >> (rate - 1)
+        parity = torch.tensor([int(select_bits[max(0, n - 6):n].sum()) % 2 for n in range(rows)])
+        if reader == "dequant":
+            got = kernel.tessera_dequant(body, codes, scale, 1., rows, cols, rate)[:, -1]
+        elif reader == "sliced":
+            got = kernel.tessera_gemv_sliced(x, select, point, codes, scale, 1., rows, cols,
+                                             rate, block_n=32, split_k=1)
+        elif reader == "wide":
+            got = kernel.tessera_gemv_wide(x, select, point, lut, scale, 1., rows, cols,
+                                           rate, lanes=4, split_k=1)
+        else:
+            got = kernel.tessera_gemm(x[None], select, point, lut, scale, 1., rows, cols,
+                                      rate, block_m=16, block_n=16, block_k=16)[0]
+        assert torch.equal(got, values[last ^ (8 * parity)]), f"{reader}: wrong R{rate} field"
+        assert not overreads, f"{reader}: read past the R{rate} plane"
+
+
+def test_wide_reader_refuses_points_larger_than_one_word(monkeypatch):
+    class Launch:
+        def __getitem__(self, grid):
+            pytest.fail("accepted 40 point bits in a 32-bit word")
+
+    monkeypatch.setattr(kernel, "_wide_gemv_kernel", Launch())
+    with pytest.raises(GrammarError, match="40.*32"):
+        _call("tessera_gemv_wide", GOOD_ROWS, GOOD_COLS, rate=6)

@@ -578,6 +578,12 @@ Today's LUT class kernel stays the default. This kernel is selected nowhere unti
 It returns `parameters["regdirect"]`, one tuple of tensors per mode in `PAYLOAD_FIELDS` order, and a tensor-free `RegDirectClassKernel`.
 The payload holds the fragment planes, the zero page, the K-part scratch and the arrival counters, sized for `max_tokens`.
 The binding plugs into `routed_class_dispatch` unchanged and does not use the claim counter.
+With `two_term_act=True`, the binding quantizes each BF16 row and its FP32 residual to E4M3.
+Each term uses an unfloored FP32 scale (`max(|row|) / 448`), so rows below the native scale floor (`< 1/512`) differ from default even on fallback routes.
+Decode superblocks with up to four routes use MMA columns four through seven for the residual.
+Split-K sums both terms in the existing eight-column scratch. The epilogue combines them before weight scaling and BF16 rounding.
+Larger superblocks (`> 4` routes) and prefill use the high term only (so under uneven routing a token's precision depends on batch occupancy; served KL A/Bs must record the two-term route fraction). Inputs supplied as scaled FP8 have only that term.
+This experiment is off by default. Promotion requires served KL against BF16 at matched bytes.
 Each expert must spend exactly its class rung. A per-column (Bresenham) mixed rung splits k-steps and is refused by name.
 `kernel_window_gemv.unpack_tile_words` is the inverse of the tile-order repack that the bundles hold.
 The opaque operation `tessera::routed_regdirect_classes` (`tessera/regdirect_op.py`) takes every tensor explicitly:
@@ -742,6 +748,13 @@ bytes on CPU and in the GPU diagnostic. Before a grouped TCQ launch shares its
 first label lookup, preparation compares every other actual current table
 by shape, dtype and bytes. Unequal tables refuse in both development and
 certified modes; generator names and profile identity are not the criterion.
+Both A4 readers probe native FP4 MMA on the target CUDA device.
+They cache the result by device index, compute capability, Triton build name and version.
+The uniform span-two reader includes every point bit in the tile index limit.
+Grouped span-two dispatch requires one output row per token identifier.
+The grouped wire reader requires contiguous expert offsets and route identifiers.
+The grouped kernels compute each stacked expert base with a 64-bit product.
+Dense and grouped A4 kernels use 64-bit row offsets for activation codes, activation scales and output.
 The quality helper takes `--quality-structure` and
 records each actual served recipe and encoder byte count independently.
 This reader admits served fourteen-bit WINDOW and research twelve-bit WINDOW.
@@ -6427,8 +6440,12 @@ bundle prepared with the native quantizer, and a
 word-stage slot the device's shared memory holds); a refusal names its reason
 (`lane_reason`, logged), `TESSERA_DENSE_FUSED=0` keeps the Triton lane for
 every module, and a build failure of the library after admission is the
-published `when_unavailable` substitution. The module answers its own
-`launch_pair` (`(tessera::fused_window_dense, native_fused_window_dense)` or
+published `when_unavailable` substitution. For 1 to 16 input rows, the
+Triton dense fallback uses BM 16 and caps BN at 32; larger batches use the
+prepared BM and BN, and both schedules keep the prepared BK (GB10 parity and
+ABBA timing/power receipt: `docs/measurements/tessera1447-window-gemm-small-m-2026-12-01.md`,
+tessera#1447). The module
+answers its own `launch_pair` (`(tessera::fused_window_dense, native_fused_window_dense)` or
 `native_fused_window_dense_bf16`), which `fp8_route.apply` / `bf16_route.apply` stamp, and both
 routes publish it beside the Triton pair as `DENSE_LAUNCHES`; the compile
 identity (#91) names whichever op the module runs. The pair sits on the
