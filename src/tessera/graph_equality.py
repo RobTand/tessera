@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import stat
 from pathlib import Path
 
 TOPK = 20
@@ -98,12 +99,13 @@ def _tokens(value, length, context, field):
              context, f"{field} must contain nonnegative integer token IDs")
 
 
-def load_arm(directory, arm):
+def load_arm(directory, arm, *, file_identities=None):
     """Read one complete, paused short-context equality pass.
 
     ``directory`` contains ``<arm>.eq.summary.json`` and exactly the raw case
     files prescribed by :data:`CASES`. ``arm`` may name the first or second
-    pass; independence between passes/roles is the caller's responsibility.
+    pass. Share ``file_identities`` across calls to check file independence
+    across passes and roles.
     Returns ``{case_name: choices}`` in protocol order, each choice list sorted
     by its validated contiguous index. Raises ``ValueError`` on missing,
     extra, malformed or inconsistent evidence (including IO/JSON failures).
@@ -117,10 +119,18 @@ def load_arm(directory, arm):
              and "/" not in arm and "\\" not in arm,
              "arm", "expected a nonempty basename")
     directory = Path(directory).resolve()
+    seen = {} if file_identities is None else file_identities
 
     def read(basename):
         path = directory / basename
-        _require(not path.is_symlink() and path.is_file(), basename, "expected a regular file in its arm directory")
+        try:
+            info = path.lstat()
+        except OSError as exc:
+            raise ValueError(f"{path}: {exc}") from exc
+        _require(stat.S_ISREG(info.st_mode), path, "expected a regular file in its arm directory")
+        identity = (info.st_dev, info.st_ino)
+        _require(identity not in seen, path, f"same file as {seen.get(identity)}")
+        seen[identity] = path
         return load_json_object(path)
 
     summary = read(f"{arm}.eq.summary.json")

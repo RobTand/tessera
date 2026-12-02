@@ -10281,9 +10281,10 @@ not reproduce itself.
 and derives the per-case and total choice counts; the runner exposes its `CASES`
 without startup I/O. The producer validates every summary and raw case against
 that protocol, including prompt/generation geometry, unique choice indices and
-digests. It reads each required pass from regular files in its own arm directory
-and rejects symbolic links. It checks duplicate basenames across arm directories
-for byte equality.
+digests. Each summary and raw case must be a regular file in its own arm
+directory. The producer rejects symbolic links and repeated device and inode
+pairs across all authoritative files. It checks duplicate basenames across arm
+directories for byte equality.
 Both eager and graph populations must be complete, with exactly the distinct
 `<arm>` and `<arm>-r2` passes. Arm roles, arm names and expanded pass names must
 not overlap. The shared receipt gate rechecks those identities and complete
@@ -10363,8 +10364,10 @@ For TP1, use the `<arm>.dispatch` prefix. For TP2 or more, configure a distinct
 rejects an untagged shared prefix for TP2 or more.
 
 The producer checks the declared arm role against every recorded launch command.
-It rejects empty commands and checks their `--compilation-config` values against
-`compilation_json`. Graph arms require both values. The producer checks the worker rank and
+It rejects missing separators and empty commands. Commands must agree on the
+model, tensor parallel size, sequence limits, and speculative configuration.
+The producer checks their `--compilation-config` values against `compilation_json`.
+Graph arms require both values. The producer checks the worker rank and
 process ID against the filename and the attempt against the launch records.
 The verifier requires a final, nonempty history from that attempt for each
 rank in the measured `tensor_parallel_size`. It rejects mismatched ranks,

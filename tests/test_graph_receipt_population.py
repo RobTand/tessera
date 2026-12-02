@@ -170,16 +170,21 @@ def test_producer_requires_case_files_in_the_measured_arms_directory(inputs):
 
 
 @pytest.mark.parametrize("basename", ["summary", "case"])
-def test_producer_refuses_repeat_pass_symlinks(inputs, basename):
+@pytest.mark.parametrize("link", ["symbolic", "hard"])
+def test_producer_refuses_repeat_pass_aliases(inputs, basename, link):
     _valid(inputs)
     name = next(iter(_cases())) if basename == "case" else "summary"
     repeat = inputs[0] / "g" / f"g-r2.eq.{name}.json"
     repeat.unlink()
-    repeat.symlink_to(f"g.eq.{name}.json")
+    first = f"g.eq.{name}.json"
+    if link == "symbolic":
+        repeat.symlink_to(first)
+    else:
+        repeat.hardlink_to(repeat.with_name(first))
     _refused(inputs)
 
 
-@pytest.mark.parametrize("damage", ["conflicting-serve-args", "empty-rank0"])
+@pytest.mark.parametrize("damage", ["conflicting-serve-args", "empty-rank0", "bare-rank0"])
 def test_producer_validates_every_recorded_launch_command(inputs, damage):
     _valid(inputs)
     args = inputs[0] / "g" / "engine-args-g.txt"
@@ -188,9 +193,33 @@ def test_producer_validates_every_recorded_launch_command(inputs, damage):
     if damage == "conflicting-serve-args":
         text = text.replace(f"serve_args={serve}", f"serve_args={serve.replace('FULL_DECODE_ONLY', 'FULL')}")
         text += f"serve_rank0={serve}\n"
-    else:
+    elif damage == "empty-rank0":
         text += "serve_rank0=\n"
+    else:
+        text += "serve_rank0\n"
     args.write_text(text)
+    _refused(inputs)
+
+
+@pytest.mark.parametrize("field, original, changed", [
+    ("--max-num-seqs", "8", "4"),
+    ("--max-model-len", "8448", "4096"),
+    ("--tensor-parallel-size", "1", "2"),
+    ("--speculative-config", "", """'{"num_speculative_tokens": 1}'"""),
+    ("serve", "", ""),
+])
+def test_producer_refuses_conflicting_launch_scope(inputs, field, original, changed):
+    _valid(inputs)
+    args = inputs[0] / "g" / "engine-args-g.txt"
+    text = args.read_text()
+    serve = next(line.removeprefix("serve_args=") for line in text.splitlines() if line.startswith("serve_args="))
+    if field == "serve":
+        secondary = serve.replace("vllm serve ", "vllm serve other-model ", 1)
+    elif original:
+        secondary = serve.replace(f"{field} {original}", f"{field} {changed}")
+    else:
+        secondary = f"{serve} {field} {changed}"
+    args.write_text(text + f"serve_rank1={secondary}\n")
     _refused(inputs)
 
 

@@ -48,9 +48,13 @@ def engine_args(arm_dir: pathlib.Path, arm: str) -> dict[str, str]:
     out = {}
     for line in (arm_dir / f"engine-args-{arm}.txt").read_text().splitlines():
         key, sep, value = line.partition("=")
-        if sep:
-            if key in out and _LAUNCH_ARGV.fullmatch(key):
+        if _LAUNCH_ARGV.fullmatch(key.strip()):
+            key = key.strip()
+            if not sep:
+                raise SystemExit(f"{arm}: {key} launch record requires '='")
+            if key in out:
                 raise SystemExit(f"{arm}: duplicate {key} launch record")
+        if sep:
             out[key] = value
     return out
 
@@ -130,11 +134,19 @@ SHARED_SETUP = ("equal_script_sha256", "hooks_sha256", "serve_flags", "kernel_co
 _BANNER = {"roce": "Using network IB", "socket": "Using network Socket"}
 #: The flags that are the execution mode under test, or compared on their own.
 _MODE_FLAGS = {"--enforce-eager": 0, "--compilation-config": 1, "--kernel-config": 1}
+_SCOPE_FLAGS = {"tensor_parallel_size": "--tensor-parallel-size",
+                "max_model_len": "--max-model-len", "max_num_seqs": "--max-num-seqs"}
+_LAUNCH_VALUE_FLAGS = {*_SCOPE_FLAGS.values(), "--compilation-config", "--speculative-config", "--model"}
 _REFERENCE = re.compile(r"[a-z0-9./:_-]+@sha256:[0-9a-f]{64}")
 
 
-def _flag(argv: list[str], name: str) -> str | None:
-    return argv[argv.index(name) + 1] if name in argv and argv.index(name) + 1 < len(argv) else None
+def _flag(argv: list[str], name: str, source: str) -> str | None:
+    if name not in argv:
+        return None
+    index = argv.index(name) + 1
+    if argv.count(name) != 1 or index == len(argv):
+        raise SystemExit(f"{source}: invalid {name} in the launch argv")
+    return argv[index]
 
 
 def _launch_records(args: dict[str, str], arm: str) -> dict[str, list[str]]:
@@ -149,15 +161,13 @@ def _launch_records(args: dict[str, str], arm: str) -> dict[str, list[str]]:
         if not words:
             raise SystemExit(f"{arm}: empty {key} launch record")
         records[key] = [part for word in words for part in
-                        (word.split("=", 1) if word.startswith("--compilation-config=") else (word,))]
+                        (word.split("=", 1) if word.partition("=")[0] in _LAUNCH_VALUE_FLAGS else (word,))]
     return records
 
 
 def compilation_from_launch(argv: list[str], recorded: str | None, arm: str, *, eager: bool):
     flag = "--compilation-config"
-    value = _flag(argv, flag)
-    if argv.count(flag) > 1 or (flag in argv and value is None):
-        raise SystemExit(f"{arm}: invalid {flag} in the launch argv")
+    value = _flag(argv, flag, arm)
     if not eager and (value is None or not recorded):
         raise SystemExit(f"{arm}: graph launch requires {flag} and compilation_json")
     try:
@@ -168,6 +178,47 @@ def compilation_from_launch(argv: list[str], recorded: str | None, arm: str, *, 
     if (not eager and launch is None) or graph_receipt.canonical(launch) != graph_receipt.canonical(stored):
         raise SystemExit(f"{arm}: compilation_json disagrees with {flag} in the launch argv")
     return launch
+
+
+def _speculative_config(value: str | None, source: str) -> dict | None:
+    try:
+        config = graph_equality.parse_json("null" if value is None else value)
+    except ValueError as exc:
+        raise SystemExit(f"{source}: invalid speculative config ({exc})") from exc
+    if config is None or config == {}:
+        return None
+    tokens = config.get("num_speculative_tokens") if isinstance(config, dict) else None
+    if type(tokens) is not int or tokens < 0:
+        raise SystemExit(f"{source}: invalid num_speculative_tokens in speculative config")
+    return config
+
+
+def _command_scope(argv: list[str], args: dict[str, str], source: str) -> dict:
+    scope = {}
+    for field, flag in _SCOPE_FLAGS.items():
+        try:
+            scope[field] = int(_flag(argv, flag, source))
+        except (TypeError, ValueError):
+            raise SystemExit(f"{source}: {flag} requires a positive integer")
+        if scope[field] < 1:
+            raise SystemExit(f"{source}: {flag} requires a positive integer")
+    model_flag = _flag(argv, "--model", source)
+    option_fragment = argv[0].startswith("--")
+    model = args.get("model") if option_fragment else model_flag
+    if not option_fragment and "serve" in argv:
+        position = argv.index("serve") + 1
+        if position < len(argv) and not argv[position].startswith("-"):
+            model = argv[position]
+    if model != args.get("model") or (model_flag is not None and model_flag != model):
+        raise SystemExit(f"{source}: launch model disagrees with the recorded model")
+    recorded_spec = _speculative_config(args.get("spec_json") or None, source)
+    spec_flag = _flag(argv, "--speculative-config", source)
+    # The archived TP1 shell driver records an option fragment and stores
+    # the speculative config it appends to the actual command separately.
+    spec = recorded_spec if spec_flag is None and option_fragment else _speculative_config(spec_flag, source)
+    if "spec_json" in args and graph_receipt.canonical(spec) != graph_receipt.canonical(recorded_spec):
+        raise SystemExit(f"{source}: --speculative-config disagrees with spec_json")
+    return {**scope, "speculative_config": spec}
 
 
 def _serve_flags(argv: list[str]) -> list[str]:
@@ -194,17 +245,23 @@ def arm_scope(args: dict[str, str], arm: str, legacy_scripts: dict | None = None
     historical producer snapshot) passed in ``legacy_scripts``.
     """
     launches = _launch_records(args, arm)
-    argv = launches.get("serve_rank0", launches.get("serve_args", []))
+    primary = "serve_rank0" if "serve_rank0" in launches else "serve_args"
+    if primary not in launches:
+        raise SystemExit(f"{arm}: no serve_args or serve_rank0 launch record")
+    argv = launches[primary]
+    scopes = {key: _command_scope(launch, args, f"{arm} {key}") for key, launch in launches.items()}
+    values = scopes[primary]
+    for key, scope in scopes.items():
+        differ = [field for field in values if graph_receipt.canonical(scope[field]) != graph_receipt.canonical(values[field])]
+        if differ:
+            raise SystemExit(f"{arm}: {key} disagrees with {primary} in {differ}")
+    spec = values.pop("speculative_config")
     missing = []
     image = args.get("image_resolved_reference") or ""
     if not _REFERENCE.fullmatch(image):
         image = args.get("image", "")
     if not _REFERENCE.fullmatch(image):
         missing.append("image (no resolved or declared repository@sha256 reference)")
-    values = {"tensor_parallel_size": _flag(argv, "--tensor-parallel-size"),
-              "max_model_len": _flag(argv, "--max-model-len"),
-              "max_num_seqs": _flag(argv, "--max-num-seqs")}
-    missing += [f"{k} (not in the recorded serve argv)" for k, v in values.items() if v is None]
     model = args.get("model")
     config = pathlib.Path(model) / "config.json" if model else None
     if config is None or not config.is_file():
@@ -217,18 +274,17 @@ def arm_scope(args: dict[str, str], arm: str, legacy_scripts: dict | None = None
         missing.append("equal_script_sha256 (not recorded, and no legacy provenance for this arm)")
     if missing:
         raise SystemExit(f"{arm}: the arm did not record {missing}; its scope is unknown")
-    spec = json.loads(args["spec_json"]) if args.get("spec_json") else None
-    kernel = json.loads(_flag(argv, "--kernel-config") or args.get("kernel_json") or "{}")
+    kernel = json.loads(_flag(argv, "--kernel-config", arm) or args.get("kernel_json") or "{}")
     kernel.pop("ir_op_priority", None)
     return {"image": image, "model_config_sha256": sha256(config),
             "tessera_src_sha256": args["src_sha256"],
-            "speculative_tokens": int(spec["num_speculative_tokens"]) if spec else 0,
-            **{k: int(v) for k, v in values.items()},
+            "speculative_tokens": spec["num_speculative_tokens"] if spec is not None else 0,
+            **values,
             "equal_script_sha256": script, "hooks_sha256": args["hooks_sha256"],
             "launch_records": launches,
             "serve_flags": _serve_flags(argv), "kernel_config": kernel,
             "tessera_env": args.get("tessera_env") or None,
-            "fabric": arm_fabric(args, int(values["tensor_parallel_size"]), arm)}
+            "fabric": arm_fabric(args, values["tensor_parallel_size"], arm)}
 
 
 def arm_fabric(args: dict, tensor_parallel_size: int, arm: str) -> str:
@@ -319,7 +375,8 @@ def main() -> int:
     if why:
         raise SystemExit(why)
     flat = flat_dir(a.receipts, eager + graph)
-    runs = {name: graph_equality.load_arm(a.receipts / arm, name)
+    file_identities = {}
+    runs = {name: graph_equality.load_arm(a.receipts / arm, name, file_identities=file_identities)
             for arm in eager + graph for name in (arm, f"{arm}-r2")}
     long_passes = [f"{arm}-long" for arm in eager + graph] + [f"{arm}-long-r2" for arm in eager]
     screens = {name: eq_member.load_arm(flat, name) for name in long_passes
