@@ -159,6 +159,18 @@ class _CudaTensor(torch.Tensor):
     device = torch.device("cuda:1")
 
 
+@pytest.mark.parametrize("name", ["x", "residual", "post_layer_mix", "comb_res_mix", "fn",
+                                  "hc_scale", "hc_base", "norm_weight"])
+def test_decline_negative_view(name):
+    kernels, dg = _deps(None)
+    args = {k: v.as_subclass(_CudaTensor) if isinstance(v, torch.Tensor) else v
+            for k, v in _call_tensors(1).items()}
+    assert mf.decline_reason(**args, kernels=kernels, deep_gemm=dg) is None
+    args[name] = torch._neg_view(args[name])
+    reason = mf.decline_reason(**args, kernels=kernels, deep_gemm=dg)
+    assert reason and "negative view" in reason
+
+
 @pytest.mark.parametrize("name", ["x", "residual", "fn", "norm_weight"])
 def test_contiguous_vector_input_requires_16_byte_alignment(name):
     kernels, dg = _deps(None)
