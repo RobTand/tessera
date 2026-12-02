@@ -5828,8 +5828,10 @@ unit-column, host syncs from 11.45 to 1.69 and device time from 0.280 to
 routed-expert units encode 2.49x faster. The encoder draws 27-30 % of the
 envelope, so the host is still the bound, and fused `B=32` has 1.18x the
 throughput of fused `B=8` (`docs/measurements/tessera486-fused-lut-2026-09-15.md`).
-The fused window
-body is tiled over an L2-bounded column width
+The fused window Viterbi computes tile offsets and stride products in signed
+64-bit arithmetic. A column's traceback stride is `steps * low` elements (e.g.
+at `L=16, R=4`, column 256 × 8,388,608 bytes reaches `2^31`).
+The fused window body is tiled over an L2-bounded column width
 (`window_viterbi._layout`, width 32 at L=14), so a wider call there is more
 tiles of the same width and the gain is per-call overhead only; the numbers
 are in `docs/measurements/tessera385-batched-ldlq-2026-09-06.md`. Two things
@@ -5846,10 +5848,10 @@ The pass never waits on the device between chunks (2026-09-11). On the GLM
 census the joined call ended every chunk in `float(final.sum())` and every
 unit began its next LDLQ block with a pageable index upload, each a stream
 sync: the host sat in `cudaStreamSynchronize` 80-85 % of a pass while the GPU
-ran 87-90 % busy and every batch started from an empty queue. Now
-`viterbi_window_fused` adds each chunk's fp32 `final.sum()` into a float64
-device scalar in chunk order -- the reference's float, bit for bit, read once
--- and `want_sse=False` (what `_run_joined` passes) reads nothing; `columns_of`
+ran 87-90 % busy and every batch started from an empty queue. When a caller requests the SSE, `viterbi_window_fused` adds each chunk's fp32 sum to a float64
+device scalar in chunk order and reads the result once, returning the reference
+float bit for bit. With `want_sse=False` (as used by `_run_joined`),
+`viterbi_window_fused` skips the scalar allocation, chunk sums and host read. `columns_of`
 uploads through pinned memory. The blocks' launches queue behind each other
 and the host runs ahead until the pass's refit reads its floats.
 `tests/test_encode_host_sync_contract.py` pins it: a Viterbi call that
