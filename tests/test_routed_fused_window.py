@@ -816,7 +816,6 @@ SLOT16_Q256 = [1792, 1920, 2048]
 
 def test_library_for_reads_the_instruction_choice(monkeypatch):
     monkeypatch.delenv(rf.ENV_E4M3_MMA, raising=False)
-    # The E4M3 instruction is the default: unset reads as ``e4m3``.
     assert rf.library_for("e4m3") == "e4m3mma" and rf.library_for("value") == "value"
     monkeypatch.setenv(rf.ENV_E4M3_MMA, "f16")
     assert rf.library_for("e4m3") == "e4m3"
@@ -1193,3 +1192,27 @@ def test_random_mixes_inside_every_pair_decode_exactly(family, r):
             _decode_exact(family, q256, build, place=place)
         _rate_bound(family, q256, place=place)
         _replays(_fused(_bundles(family, stacks)), seed=7600 + q256)
+
+
+def test_ampere_mma_selection(monkeypatch):
+    for token, library in [(None, "e4m3mma"), ("sm_86", "e4m3"), ("sm_89", "e4m3mma"), ("sm_121", "e4m3mma")]:
+        monkeypatch.delenv(rf.ENV_E4M3_MMA, raising=False)
+        assert rf.library_for("e4m3", token=token) == library
+        monkeypatch.setenv(rf.ENV_E4M3_MMA, "auto")
+        assert rf.library_for("e4m3", token=token) == library
+    monkeypatch.setenv(rf.ENV_E4M3_MMA, "e4m3")
+    with pytest.raises(ValueError, match="sm_89.*sm_86"):
+        rf.library_for("e4m3", token="sm_86")
+
+
+@pytest.mark.parametrize("token", ["sm_100", "sm_103", "sm_110", "sm_86"])
+def test_fp4_refuses_targets_without_block_scaled_mma_sync(token):
+    with pytest.raises(ValueError, match=f"sm_120a or sm_121a.*{token}"):
+        rf._cflags(token, False, fp4=True)
+
+
+def test_ampere_build_targets():
+    with pytest.raises(ValueError, match="sm_89.*sm_86"):
+        rf._cflags("sm_86", True, True)
+    for fp8 in (False, True):
+        assert "arch=compute_86,code=sm_86" in rf._cflags("sm_86", fp8)
