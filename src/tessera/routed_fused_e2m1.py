@@ -147,15 +147,18 @@ def activation_prefetch() -> int:
 
 def _check_library(lib, prefetch: int) -> None:
     """The producer owner's single ABI rule, including retained diagnostic banks."""
+    t2_exports = ("BM_T2", "quantize_t2", "dense_forward_fp4_t2", "routed_fused_forward_fp4_t2")
+    t2_geometry = (("BM_T2", BM_T2),) if any(hasattr(lib, name) for name in t2_exports) else ()
     for name, want in (("BM", BM), ("BN", BN), ("HALF_ROWS", HALF_ROWS), ("BK", BK),
                        ("RATE_MIN", RATE_MIN), ("RATE_MAX", RATE_MAX), ("SLOT_WORDS_MAX", SLOT_WORDS_MAX),
                        ("WORD_STAGES", WORD_STAGES), ("DESC_WORDS", DESC_WORDS),
                        ("WINDOW_BITS", WINDOW_BITS), ("SMEM_FIXED_GATE_UP", SMEM_FIXED[0]),
                        ("SMEM_FIXED_DOWN", SMEM_FIXED[2]), ("FAMILY_FP8", False),
-                       ("FAMILY_MMA8", False), ("FAMILY_FP4", True), ("A_PREFETCH", prefetch)):
-        if getattr(lib, name) != want:
+                       ("FAMILY_MMA8", False), ("FAMILY_FP4", True), ("A_PREFETCH", prefetch), *t2_geometry):
+        got = getattr(lib, name, None)
+        if got != want:
             raise GrammarError(
-                f"{MODULE_NAME} was built with {name}={getattr(lib, name)!r}; this module expects {want!r}")
+                f"{MODULE_NAME} was built with {name}={got!r}; this module expects {want!r}")
 
 
 def _ext():

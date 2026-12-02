@@ -3142,7 +3142,9 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_fp4_kernel(const Para
                         const int ar = DENSE ? pos : input_row(pos, flat, p);
                         double inv0 = __drcp_rn(double(p.globals[ar]));
                         double inv1 = __drcp_rn(double(p.globals[(long)p.rows_x + ar]));
-                        double rw = !DENSE && p.mul_weight ? p.rw_sorted[pos] : 1.;
+                        double rw = 1.;
+                        if constexpr (MODE == 2)
+                            rw = !DENSE && p.mul_weight ? p.rw_sorted[pos] : 1.;
                         // Select one register fragment at a time. Unrolling its FP64 epilogue spills on SM121.
                         #pragma unroll 1
                         for (int t = 0; t < (MODE == 0 ? 4 : 8); ++t) {
@@ -3367,8 +3369,6 @@ void check_fp4_slot(int mode, int64_t slot_words, const torch::Tensor& on) {
                 "-word slots needs ", need, " bytes of dynamic shared memory per block; device ",
                 (int)on.device().index(), " allows ", have);
 }
-
-static_assert(smem_bytes(0, SLOT_WORDS_MAX) <= 101376);
 
 struct TermInputs {
     torch::Tensor globals;

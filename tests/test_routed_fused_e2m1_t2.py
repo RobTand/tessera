@@ -90,6 +90,33 @@ def test_routed_t2_refuses_static_global(valid_bundles, field):
 
 
 @gpu
+def test_library_checks_t2_geometry(monkeypatch):
+    lib = window._ext()
+    monkeypatch.setattr(lib, "BM_T2", window.BM_T2 + 1)
+    with pytest.raises(GrammarError, match="BM_T2"):
+        window._check_library(lib, lib.A_PREFETCH)
+    monkeypatch.delattr(lib, "BM_T2")
+    with pytest.raises(GrammarError, match="BM_T2"):
+        window._check_library(lib, lib.A_PREFETCH)
+
+
+@gpu
+@pytest.mark.parametrize("mode", [0, 1])
+def test_raw_gate_up_ignores_route_weight(valid_bundles, mode):
+    moe = window.FusedRoutedE2M1MoE.from_bundles(*valid_bundles, two_term_act=True)
+    ids = torch.arange(moe.experts, device=moe.device).view(-1, 1)
+    rw = torch.zeros_like(ids, dtype=torch.float32)
+    routing = moe._routing(ids, rw)
+    x = _random(len(ids), H, 2170)
+    expected = moe.gate_up(x, ids, rw) if mode else moe.swiglu(x, ids, rw)
+    assert expected.count_nonzero() > 0
+    q, sf, a = window.quantize_t2(x)
+    out = torch.empty_like(expected)
+    moe._launch(mode, q, sf, routing, a_row_mode=0, mul_weight=True, limit=float("inf"), out=out, globals_=a)
+    assert torch.equal(out, expected)
+
+
+@gpu
 def test_quantizer_bytes():
     quantize = window.quantize_t2
     x = _random(9, 512, 2170)
