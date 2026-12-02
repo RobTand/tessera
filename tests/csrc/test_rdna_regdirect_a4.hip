@@ -81,6 +81,22 @@ int main() {
     assert(!use_dense_kernel(false, false, -1, UINT32_MAX));
     assert(!use_dense_kernel(false, false, max_x + 1, max_x + 1));
     assert(!use_dense_kernel(false, false, max_x, 1));
+    {
+        bool seen_dense = false;
+        auto probe_occ = [&](int, bool dense) { seen_dense = dense; return 8; };
+        auto at_limit = launch_shape(int(max_x) * 64, 16, 1, 1, 8, 0, false, 20, 12, 1, true, probe_occ);
+        check_eq("a4_dense_occ_at_hip_limit.dense", seen_dense, 1);
+        check_eq("a4_dense_occ_at_hip_limit.blocks", at_limit.blocks, max_x);
+        auto over_limit = launch_shape(int(max_x) * 64 + 1, 16, 1, 1, 8, 0, false, 20, 12, 1, true, probe_occ);
+        check_eq("a4_dense_occ_over_hip_limit.dense", seen_dense, 0);
+        check_eq("a4_dense_occ_over_hip_limit.blocks", over_limit.blocks, 20 * 8);
+        launch_shape(64, 0, 1, 1, 8, 0, false, 20, 12, 1, true, probe_occ);
+        check_eq("a4_dense_occ_zero_routes.dense", seen_dense, 0);
+        launch_shape(64, 16, 1, 1, 8, 16, false, 20, 12, 1, true, probe_occ);
+        check_eq("a4_dense_occ_routed.dense", seen_dense, 0);
+        launch_shape(64, 0, 1, 1, 8, 0, true, 20, 12, 1, true, probe_occ);
+        check_eq("a4_dense_occ_dump.dense", seen_dense, 0);
+    }
 
     // Independent oracle checks for dynamic LDS budgets, scale-table staging, and WGP occupancy (L-4, Rule 3).
     static_assert(dynamic_lds_bytes(10, 1, 1, true) == 1024 && dynamic_lds_bytes(10, 1, 1, false) == 1536);
@@ -105,7 +121,7 @@ int main() {
     static_assert(blocks_per_wgp(0, 65536, 4096) == 0 && blocks_per_wgp(16, 0, 4096) == 0);
 
     auto occ = [](int alu, int l, int nt, bool dump = false) {
-        return [=](int mt) { return blocks_per_wgp(alu, 65536, int(dynamic_lds_bytes(l, nt, mt, dump))); };
+        return [=](int mt, bool) { return blocks_per_wgp(alu, 65536, int(dynamic_lds_bytes(l, nt, mt, dump))); };
     };
 
     check_eq("a4_dense_gate_up_NT1_MT4_available", has_mt4_kernel(2, 1), true);
@@ -172,10 +188,10 @@ int main() {
     check_eq("a4_dump_persist.tiles", persistent.tiles, int64_t(INT32_MAX) + 1);
     check_eq("a4_dump_persist.blocks", persistent.blocks, 20 * 12);
     auto huge_cap = launch_shape(64, 0, int(max_blocks_128 + 1), 1, 8, 0, true, 1 << 24, 12, 1, true,
-                                 [](int) { return 4; });
+                                 [](int, bool) { return 4; });
     check_eq("a4_huge_capacity_clamped.blocks", huge_cap.blocks, max_blocks_128);
     auto huge_cap_over_int32 = launch_shape(128, 0, 1 << 30, 1, 8, 0, true, 1 << 24, 12, 1, true,
-                                            [](int) { return 4; });
+                                            [](int, bool) { return 4; });
     check_eq("a4_huge_capacity_over_int32.tiles", huge_cap_over_int32.tiles, int64_t(INT32_MAX) + 1);
     check_eq("a4_huge_capacity_over_int32.blocks", huge_cap_over_int32.blocks, max_blocks_128);
 
@@ -451,7 +467,7 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
         shape = forced;
     } else if (bpw_override) {
         shape = launch_shape(N, routes, E, P, G, bm, dump_only, device_wgps, L, NT, rdna3,
-                             [=](int) { return bpw_override; });
+                             [=](int, bool) { return bpw_override; });
     } else {
         check(device_shape(device, L, NT, N, routes, E, P, G, bm, dump_only, shape));
     }
@@ -764,8 +780,8 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
 static void dense_mt4() {
     constexpr int n = 70, groups = 8;
     for (int l : {10, 12, 14}) for (int nt : {1, 2}) {
-        const void* kernel = selected_kernel(l, 2, nt, 4, false);
-        if (!kernel || kernel == selected_kernel(l, 2, nt, 2, false)) {
+        const void* kernel = kernel_for(l, GateUp, nt, 4, false, true);
+        if (!kernel || kernel == kernel_for(l, GateUp, nt, 2, false, true)) {
             std::fprintf(stderr, "Missing distinct gate_up MT4 kernel at L=%d NT=%d\n", l, nt);
             std::exit(1);
         }
