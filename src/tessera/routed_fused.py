@@ -41,8 +41,9 @@ byte table goes to the B tile as is, the e4m3 activation is staged
 unconverted, 8-bit tables and tiles).  The two E4M3 libraries compute the same
 exact products and differ by fp32 accumulation order only, so each is its
 own decoder identity (``native_routed_fused_window_e4m3mma``,
-``native_fused_window_dense_e4m3mma``); ``TESSERA_FUSED_E4M3_MMA`` picks one
-per process (:func:`library_for`).
+``native_fused_window_dense_e4m3mma``); ``TESSERA_FUSED_E4M3_MMA`` overrides
+the choice (default ``auto``: ``e4m3mma`` offline and on ``sm_89+``, ``e4m3``
+on ``sm_86`` and earlier via :func:`library_for` / :func:`library_for_device`).
 """
 
 from __future__ import annotations

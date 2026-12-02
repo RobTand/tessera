@@ -42,8 +42,6 @@ Both A4 modes use original K order and apply the weight/input global ratio once 
 `a4_mode="folded"` folds each UE4M3 scale into the FP16 operand before WMMA.
 Those scaled E2M1 operands are exactly representable in FP16. The WMMA accumulation order can differ from NVIDIA FP4 MMA.
 
-On Ampere, routed and dense E4M3 window kernels widen E4M3FN operands to FP16 before MMA. Automatic selection uses native E4M3 MMA from sm_89. Block-scaled E2M1 requires sm_100 or later.
-
 Re-stamped 2026-12-01 for Ampere window dispatch and mHC build targets.
 
 On Ampere, routed and dense E4M3 window kernels widen E4M3FN operands to FP16 before MMA. Automatic selection uses native E4M3 MMA from sm_89. Block-scaled E2M1 requires sm_120a or sm_121a. Offline export uses the native E4M3 MMA price by default. Set `TESSERA_FUSED_E4M3_MMA=f16` at export to price the widened tables for Ampere.
