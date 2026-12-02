@@ -54,7 +54,7 @@ def test_manifest_counts_native_e2m1_window_roles_and_shared_activation_scale(mo
     # CPU reference bit packing determine the actual retained allocations.
     monkeypatch.setattr(fp4, '_ext', lambda: None)
     gs = torch.tensor(2.0, dtype=torch.float32)
-    roles = []
+    units = []
     for global_scale in (1.0, 4.0):
         rep = pack_bitstream(torch.zeros((rows // 2, cols), dtype=torch.int64), (rate,) * cols)
         unit = WindowLutUnit(
@@ -63,7 +63,8 @@ def test_manifest_counts_native_e2m1_window_roles_and_shared_activation_scale(mo
             scale_lut=torch.zeros(16, dtype=torch.uint8), global_scale=global_scale,
             window_bits=14, rows=rows, cols=cols, arity=2, half=16,
             initial_state=torch.ones(cols, dtype=torch.int32), row_offset=32)
-        roles.append(fp4.prepare_dense_role(unit, gs))
+        units.append(unit)
+    roles = fp4.prepare_dense_roles(units, gs)
     actual = resident_storage_bytes(
         (f'{i}.{name}', value) for i, role in enumerate(roles)
         for name, value in role.named_tensors())
