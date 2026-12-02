@@ -10369,6 +10369,14 @@ selects on BuildBuddy, through Bazel (#1589): one target per test file and
 hosted lane, bytes-only and torch CPU, on amd64 per pull request and on amd64
 and arm64 after every merge. A hosted boundary job keeps the no-torch proofs
 and the budget and quarantine policies. Neither covers CUDA-gated tests.
+
+Bazel and Boundary use `remote_gate.py git-refs` to check the same tree and base.
+The command uses Git and the Python standard library. For a batch draft, it reads
+Mergify's `checking_base_sha` from a Git note or the draft body. Boundary thus
+checks the changes in every PR in the batch. The workflow removes
+`Mergifyio/gha-mergify-ci` and `scopes-upload`, which could fail with HTTP 618
+during CLI downloads.
+
 Bazel and hosted xdist group tests by the module fixtures they request during collection and by their `xdist_group` marks. Fixture groups are local to each file. One mark name joins its tests across files. Independent groups can run on separate shards or workers. Tests without module fixtures or group marks remain independent.
 Both runners disable pytest plugin autoload. Bazel loads the collector and timeout plugins. The hosted runner also loads xdist.
 [The gate reference](ci_gate.md) describes selection, its fail-closed rules,
@@ -10401,8 +10409,11 @@ The plan binds the base, head and ordered assignments to one digest. Each impact
 The controller checks that coverage before it merges the verdicts.
 If a selected runner fails before reporting its assignment, the controller reports its error with the requested shard index.
 Each runner uses `--jobs=16`. Post-merge shards run in order.
-Mergify checks one draft at a time, with a 30-minute timeout and unchanged merge conditions.
-A fallback can run six shards. Excess demand queues on executors.
+Mergify uses `mode: serial` and checks up to two drafts (`max_parallel_checks: 2`).
+Each draft includes earlier batches. A default batch has up to four PRs (`batch_size: 4`).
+PRs that change `tools/ci/gate_quarantine.json` match the preceding `quarantine` queue rule and form one-PR batches (`batch_size: 1`).
+Mergify retries failed checks once (`max_checks_retries: 1`). Each check has a 30-minute timeout.
+Two parallel batch checks can run up to twelve shards. Excess demand queues on executors.
 Six shards (Rob, 2026-11-06) aim for at most 25 minutes per shard inside the 30-minute queue timeout. If six shards exceed 45 minutes, report completed/total targets, wall time and
 scheduling-wait share per shard; do not raise the timeout or rerun. Agent/development admission stays
 operationally limited to one run per repo. No shared GitHub job group is added.
@@ -10437,13 +10448,11 @@ the ceiling, so partial remote runfiles cannot silently reduce the population.
 Scanner unit tests remain remotely executable. Remote contract tests that read
 BUILD files declare those files explicitly in `tools/bazel/test_inputs.bzl`;
 the generator excludes BUILD files from inferred source inputs. Both test lanes
-share the declaration. The ratchet retains 117/171,
-with only an exact-path, exact-hash
-exemption for pinned vendored third-party scanner code. Only `BBRUN_FINAL_SCAN=1` defers scanning to the
+share the declaration. The census limits are 117 modules and 172 sites.
+The pinned scanner exemption requires an exact path and hash. Only `BBRUN_FINAL_SCAN=1` defers scanning to the
 shared client's final scanner step; `remote_gate.py` does not set that marker.
-Runner scans require the BuildBuddy key. Hosted artifact uploads require both
-the BuildBuddy key and Mergify token in the scan step's environment, and run
-only after a successful scan. Fork PRs log why scans and uploads are skipped.
+Runner and hosted scans require the BuildBuddy key. The hosted workflow uploads
+artifacts only after the scan passes. Fork PRs log why the workflow skips these steps.
 
 The hosted gate it replaced had an evidence command that computes
 hosted wall time through the final verdict step and separates setup from tests,

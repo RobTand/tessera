@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """The Bazel merge gate. Runs on a BuildBuddy Remote Bazel runner (#1589).
 
-pr mode selects the tests a change can affect with bazel-diff, runs them on
-remote execution (and the runner lane on the runner itself), and reports
-Mergify scopes. main mode runs every test on amd64 and arm64 after a merge and
+pr mode selects the tests a change can affect with bazel-diff and runs them on
+remote executors or, for the runner lane, on the runner itself.
+main mode runs every test on amd64 and arm64 after a merge and
 records whether the merged change's own selection would have caught each
 failure. Both write gate-result.json to the BuildBuddy artifacts directory,
 and tools/ci/remote_gate.py reads it back. Any detection failure is a gate

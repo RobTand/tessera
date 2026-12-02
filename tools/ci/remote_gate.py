@@ -10,7 +10,9 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
+import re
 import shlex
+import subprocess
 import sys
 import time
 import urllib.error
@@ -26,6 +28,7 @@ REPOSITORY = 'https://github.com/RobTand/tessera'
 RESULT = 'gate-result.json'
 ROOT = Path(__file__).resolve().parents[2]
 SCHEMA = 'tessera.bazel-gate.v1'
+GIT_SHA = r'[0-9a-f]{40}'
 # Diagnostic logs, by suffix: each test or build run names its own.
 DIAGNOSTICS = ('bazel-remote-grpc.log', 'execution_log.binpb.zst')
 DONE = 'COMPLETE_INVOCATION_STATUS'
@@ -35,6 +38,66 @@ GATE_SHARD_CONCURRENCY = full_shards.COUNT
 
 class RemoteError(RuntimeError):
     pass
+
+
+def _require_sha(value, field):
+    if not isinstance(value, str) or not re.fullmatch(GIT_SHA, value):
+        raise RemoteError(f'{field} must be a full lowercase Git SHA')
+    return value
+
+
+def extract_checking_base_sha(metadata):
+    """Read the top-level SHA from a Mergify YAML mapping."""
+    match = re.search(rf"^checking_base_sha:[ \t]*(['\"]?)({GIT_SHA})\1[ \t]*\r?$",
+                      metadata or '', re.MULTILINE)
+    return match.group(2) if match else None
+
+
+def _read_mergify_note(git, head_ref, head):
+    notes_ref = f'refs/notes/mergify/{head_ref}'
+    if git('check-ref-format', notes_ref).returncode:
+        return None
+    git('fetch', '--no-tags', '--quiet', 'origin', f'+{notes_ref}:{notes_ref}')
+    note = git('notes', f'--ref=mergify/{head_ref}', 'show', head)
+    return note.stdout if note.returncode == 0 else None
+
+
+def resolve_git_refs(event, *, batch_draft, merge_sha, root=ROOT, notes_reader=None):
+    """Return the base and head of the tree that both gate jobs check."""
+    def git(*args):
+        try:
+            return subprocess.run(['git', *args], cwd=root, capture_output=True,
+                                  encoding='utf-8', errors='replace')
+        except OSError as error:
+            raise RemoteError('Cannot run Git to resolve gate commits') from error
+
+    if not batch_draft:
+        head = _require_sha(merge_sha, '--merge-sha')
+        if git('cat-file', '-e', head).returncode:
+            if git('fetch', '--quiet', '--no-tags', 'origin', head).returncode:
+                raise RemoteError('Cannot fetch the GitHub merge commit')
+        parent = git('rev-parse', f'{head}^1')
+        base = parent.stdout.strip() if parent.returncode == 0 else None
+        return _require_sha(base, 'First parent of the GitHub merge commit'), head
+
+    try:
+        pr = event['pull_request']
+        head = pr['head']['sha']
+    except (KeyError, TypeError) as error:
+        raise RemoteError('Missing batch draft pull_request.head.sha') from error
+    head = _require_sha(head, 'Batch draft pull_request.head.sha')
+    head_ref = pr['head'].get('ref')
+    if head_ref:
+        note = notes_reader(head_ref, head) if notes_reader else _read_mergify_note(git, head_ref, head)
+        base = extract_checking_base_sha(note)
+        if base:
+            return base, head
+
+    body = pr.get('body')
+    block = re.search(r'^```yaml[ \t]*\r?\n(.*?)^```[ \t]*\r?$', body,
+                      re.MULTILINE | re.DOTALL) if isinstance(body, str) else None
+    base = extract_checking_base_sha(block.group(1)) if block else None
+    return _require_sha(base, 'Mergify checking_base_sha in the Git note or pull request body'), head
 
 
 class BuildBuddy:
@@ -374,19 +437,13 @@ def merge_full_shards(plan, parts):
 
 
 def outputs(result):
-    """GitHub step outputs. Scopes are ready only when detection succeeded."""
-    ready = result.get('error') is None and result.get('mode') == 'pr'
-    values = {
-        'scopes_ready': str(ready).lower(),
-        'scopes': ','.join(result.get('scopes', [])) if ready else '',
-        'all_scopes': str(bool(result.get('all_scopes'))).lower(),
-    }
-    if result.get('mode') == 'pr':
-        ok = not result.get('error') and not result.get('inputs') and 'selected_plan' not in result
-        impact = result.get('graph_impact') or {}
-        values['tests'] = ('success' if ok and result.get('verdict') in ('pass', 'skipped') and not impact.get('exit')
-                           else 'failure')
-    return values
+    """GitHub step outputs for the pull request gate."""
+    if result.get('mode') != 'pr':
+        return {}
+    impact = result.get('graph_impact') or {}
+    ok = (not result.get('error') and not result.get('inputs') and not impact.get('exit')
+          and 'selected_plan' not in result and result.get('verdict') in ('pass', 'skipped'))
+    return {'tests': 'success' if ok else 'failure'}
 
 
 def bisect_verdict(plan, failed):
@@ -459,13 +516,11 @@ def explain(result, prs):
 
 
 def aggregate(needs):
-    """A required check: the Bazel job finished detection, uploaded scopes and
-    passed, and the hosted boundary job (no-torch proofs, policies) passed."""
+    """Require the Bazel job, its test verdict, and the boundary job to pass."""
     gate = needs.get('bazel', {})
-    values = gate.get('outputs', {})
-    if gate.get('result') != 'success' or values.get('scopes_uploaded') != 'true':
-        raise RuntimeError(f'The Bazel gate did not finish detection and scope upload: {gate}')
-    if values.get('tests') != 'success':
+    if gate.get('result') != 'success':
+        raise RuntimeError('The Bazel job failed: see the Bazel job')
+    if gate.get('outputs', {}).get('tests') != 'success':
         raise RuntimeError('The Bazel gate failed: see the Bazel job')
     if needs.get('boundary', {}).get('result') != 'success':
         raise RuntimeError('The boundary job failed: see it')
@@ -476,6 +531,28 @@ def write_github(path_variable, text):
     if path:
         with open(path, 'a') as handle:
             handle.write(text)
+
+
+def git_refs_main(argv):
+    parser = argparse.ArgumentParser(prog='remote_gate.py git-refs')
+    parser.add_argument('--event', type=Path, default=os.environ.get('GITHUB_EVENT_PATH'))
+    parser.add_argument('--batch-draft', choices=['true', 'false'], required=True)
+    parser.add_argument('--merge-sha', required=True)
+    args = parser.parse_args(argv)
+    if args.event is None:
+        parser.error('set --event or GITHUB_EVENT_PATH')
+    try:
+        event = json.loads(args.event.read_text(encoding='utf-8'))
+        base, head = resolve_git_refs(event, batch_draft=args.batch_draft == 'true',
+                                      merge_sha=args.merge_sha, root=ROOT)
+    except (OSError, ValueError):
+        parser.exit(1, 'Cannot read the GitHub event JSON\n')
+    except RemoteError as error:
+        parser.exit(1, f'{error}\n')
+    refs = f'base={base}\nhead={head}\n'
+    write_github('GITHUB_OUTPUT', refs)
+    print(refs, end='')
+    return 0
 
 
 def execute(client, args):
@@ -549,6 +626,8 @@ def execute(client, args):
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ['git-refs']:
+        return git_refs_main(argv[1:])
     if argv[:1] == ['aggregate']:
         try:
             aggregate(json.loads(os.environ['NEEDS_JSON']))
@@ -578,13 +657,14 @@ def main(argv=None):
         result = execute(client, args)
     except RemoteError as error:
         print(f'::error::{error}', flush=True)
-        write_github('GITHUB_OUTPUT', 'scopes_ready=false\ntests=failure\n')
+        write_github('GITHUB_OUTPUT', 'tests=failure\n')
         return 1
     (args.output_dir / RESULT).write_text(json.dumps(result, indent=2))
     summary = explain(result, prs)
     print(summary, flush=True)
     write_github('GITHUB_STEP_SUMMARY', '```\n' + summary + '\n```\n')
-    write_github('GITHUB_OUTPUT', ''.join(f'{k}={v}\n' for k, v in outputs(result).items()))
+    values = outputs(result)
+    write_github('GITHUB_OUTPUT', ''.join(f'{k}={v}\n' for k, v in values.items()))
     ok = not result.get('error') and not result.get('inputs')
     if args.mode == 'main':
         record = post_merge_record(result, prs, time.monotonic() - started)
@@ -594,7 +674,7 @@ def main(argv=None):
         write_github('GITHUB_STEP_SUMMARY', f'\n`POST_MERGE_RECORD {line}`\n')
         ok = ok and record['verdict'] == 'pass'
     else:
-        ok = ok and outputs(result)['tests'] == 'success'
+        ok = ok and values.get('tests') == 'success'
     return 0 if ok else 1
 
 
