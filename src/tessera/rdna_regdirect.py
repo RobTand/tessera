@@ -2,12 +2,9 @@
 from math import inf
 from operator import index
 
-import torch
-
 from .errors import GrammarError
 from . import rdna_quant
-from .native_window_moe import checked_swiglu_limit
-from .rdna_fragment_wire import _group_rates, _projection_count, _window, table_view
+from .rdna_quant import _window
 
 
 def _count(value, field):
@@ -17,12 +14,20 @@ def _count(value, field):
         raise GrammarError(f"RDNA {field} must be an integer") from None
 
 
-def lds_bytes(window_bits, tables_per_expert):
-    """Return the LDS bytes occupied by the physical tables in one workgroup."""
+def lds_bytes(window_bits, tables_per_expert, *, arch, dump=False):
+    """Return the dynamic LDS allocation for one workgroup."""
     tables_per_expert = _count(tables_per_expert, "tables_per_expert")
     if tables_per_expert not in (1, 2):
         raise GrammarError("RDNA LDS needs one or two tables per expert")
-    return tables_per_expert * _window(window_bits)
+    if arch not in rdna_quant.SUPPORTED_RDNA_ARCHS:
+        raise GrammarError(f"unsupported RDNA LDS architecture {arch}")
+    size = tables_per_expert * _window(window_bits)
+    if arch == "gfx1151" and not dump:
+        size *= 2
+        # Keep the activation table only when eight blocks still fit in a 128 KiB WGP.
+        if size + 512 <= (2 * 65536) // 8:
+            size += 512
+    return size
 
 
 def resident_bytes(rows, rates, *, projection_group, window_bits, experts=None, table_experts=None, tables_per_expert=None):
@@ -34,6 +39,8 @@ def resident_bytes(rows, rates, *, projection_group, window_bits, experts=None, 
     Add Et*Pt*2**L table bytes and 4*E*P*N scale bytes. Et=1 or Pt=1 shares
     the corresponding table axis. Et=0 charges a table already counted in another layer.
     """
+    from .rdna_fragment_wire import _group_rates, _projection_count
+
     groups = _group_rates(rates)
     rows = _count(rows, "rows")
     e = len(groups) if experts is None else _count(experts, "experts")
@@ -53,20 +60,49 @@ def _extension(x):
 
 
 def route(expert_ids, routing_weights, experts):
-    """Sort routes and build a wider prefix when average expert occupancy exceeds 16 rows."""
-    from .routed_fused import _routing_tables
+    """Choose tile widths from the largest live expert once per routing table."""
+    from dataclasses import replace
+    import torch
+    from .routed_fused import _item_off, _routing_tables
 
-    widths = (16, 32) if expert_ids.numel() > 16 * experts else (16,)
-    return _routing_tables(expert_ids, routing_weights, experts, expert_ids.device, widths)
+    experts = _count(experts, "experts")
+    if experts < 1:
+        raise GrammarError("RDNA experts must be positive")
+    # Count invalid IDs in a sentinel bin so out-of-range indices never reach
+    # counts.scatter_add_ in routed_fused._routing_tables (which would abort the GPU context).
+    # CPU and eager CUDA (>16 routes) raise a named GrammarError; captured and short CUDA
+    # routes check the sentinel with _assert_async.
+    safe = expert_ids
+    if safe.dtype in (torch.int32, torch.int64):
+        safe = safe.masked_fill((safe < 0) | (safe >= experts), experts)
+    index = _routing_tables(safe, routing_weights, experts + 1, expert_ids.device, ())
+    offsets = index.offsets[:-1]
+    counts = offsets.diff()
+    valid = offsets[-1] == index.routes
+    msg = f"RDNA expert_ids must satisfy 0 <= expert_ids < {experts}"
+    if expert_ids.is_cuda and (index.routes <= 16 or torch.cuda.is_current_stream_capturing()):
+        torch._assert_async(valid, msg)
+        # A captured launch must keep the same kernel when later batches change their IDs.
+        peak = (index.routes + experts - 1) // experts
+    else:
+        peak = int(torch.where(valid, counts.max(), -1).item())
+        if peak < 0:
+            raise GrammarError(msg)
+    prefixes = {bm: _item_off(counts, bm) for bm in (16, 32, 64) if bm == 16 or peak > bm // 2}
+    return replace(index, offsets=offsets, prefixes=prefixes)
 
 
 def _weights(wire, tables):
+    from .rdna_fragment_wire import table_view
+
     e, _, p = wire.seeds.shape[:3]
     return (*wire.planes(), table_view(tables, e, p, wire.window_bits))
 
 
 def dump(wire, tables):
     """Decode every expert to E4M3FN bytes in original [E,P,N,K] order."""
+    import torch
+
     ext = _extension(wire.words)
     e, _, p, g = wire.seeds.shape[:4]
     out = torch.empty((e, p, wire.rows, 16 * g), device=wire.words.device, dtype=torch.uint8)
@@ -74,24 +110,53 @@ def dump(wire, tables):
     return out
 
 
-def forward(wire, tables, w_scale, x, a_scale, *, routing=None, a_row_mode=None, mul_weight=None, limit=inf):
+def _routed_bm(routing, projections):
+    prefixes = getattr(routing, "prefixes", {})
+    return 64 if projections == 1 and 64 in prefixes else 32 if 32 in prefixes else 16
+
+
+def forward(wire, tables, w_scale, x, a_scale, *, routing=None, a_row_mode=None, mul_weight=None, limit=inf,
+            x_lo=None, a_scale_lo=None):
     """Compute gate/up (P=2) or down (P=1). Dense calls use E=1 and omit routing.
 
     Supply contiguous E4M3FN activation bytes and FP32 scales. Gate/up writes sorted routes.
     Down writes flat routes and by default multiplies their sorted route weights.
     Activation row modes 0, 1 and 2 read token, sorted-route and flat-route rows respectively.
+    Set x_lo and a_scale_lo together to pack a second E4M3FN residual term with its own FP32
+    row scale into rows 8..15 whenever a 16-row tile has at most eight remaining routes.
+    Wider tiles (MT > 1) and tiles with nine or more routes use x alone.
     """
+    import torch
+    from .native_window_moe import checked_swiglu_limit
+
     limit = checked_swiglu_limit(None if limit == inf else limit)
-    ext = _extension(x)
-    p = wire.seeds.shape[2]
     if x.ndim != 2 or x.dtype not in (torch.uint8, torch.float8_e4m3fn):
-        raise GrammarError("RDNA W4A8 requires E4M3FN [rows, K] activations or their uint8 bytes")
+        raise GrammarError("RDNA x needs E4M3FN [rows, K] activations or their uint8 bytes")
+    if (x_lo is None) != (a_scale_lo is None):
+        raise GrammarError("RDNA x_lo and a_scale_lo must be supplied together")
+    residual = ()
+    if x_lo is not None:
+        if (not isinstance(x_lo, torch.Tensor) or x_lo.shape != x.shape or x_lo.dtype != x.dtype
+                or x_lo.device != x.device or not x_lo.is_contiguous()):
+            raise GrammarError("RDNA x_lo must be contiguous and match the shape, dtype and device of x")
+        if (not isinstance(a_scale_lo, torch.Tensor) or not isinstance(a_scale, torch.Tensor)
+                or a_scale_lo.shape != a_scale.shape or a_scale.shape not in ((x.shape[0],), (x.shape[0], 1))
+                or a_scale_lo.dtype != torch.float32 or a_scale.dtype != torch.float32
+                or a_scale_lo.device != x.device or a_scale.device != x.device
+                or not a_scale_lo.is_contiguous() or not a_scale.is_contiguous()):
+            raise GrammarError("RDNA a_scale_lo must match a_scale with FP32 [rows] or [rows, 1] on x.device and be contiguous")
+        residual = (x_lo.view(torch.uint8), a_scale_lo)
+    for name, scale in (("a_scale", a_scale), ("w_scale", w_scale)):
+        if not isinstance(scale, torch.Tensor) or scale.dtype != torch.float32:
+            raise GrammarError(f"RDNA {name} needs float32")
+    weights = _weights(wire, tables)
+    p = wire.seeds.shape[2]
     bm = 16
     if routing is None:
         routes, top, route_index = x.shape[0], 1, []
     else:
         routes, top = routing.routes, routing.top_k
-        bm = 32 if 32 in getattr(routing, "prefixes", {}) else 16
+        bm = _routed_bm(routing, p)
         route_index = [routing.offsets, routing.flat_sorted, routing.superblocks(bm)]
     if a_row_mode is None:
         a_row_mode = int(routing is not None and p == 1)
@@ -101,17 +166,24 @@ def forward(wire, tables, w_scale, x, a_scale, *, routing=None, a_row_mode=None,
         if routing is None or p != 1:
             raise GrammarError("route weights require routed down")
         route_index.append(routing.rw_sorted)
+    ext = _extension(x)
     out = torch.empty((routes, wire.rows), device=x.device, dtype=torch.bfloat16)
-    ext.run(_weights(wire, tables), (x.view(torch.uint8), a_scale, w_scale), route_index, out,
+    ext.run(weights, (x.view(torch.uint8), a_scale, w_scale, *residual), route_index, out,
             wire.rows, wire.window_bits, top, a_row_mode, inf if limit is None else limit, bm)
     return out
 
 
 def token_sum(routed, top_k, *, shared=None):
     """Sum flat BF16 routes in top-k order. Round the routed sum before a shared BF16 add."""
-    ext = _extension(routed)
+    import torch
+
     if routed.ndim != 2 or top_k < 1 or routed.shape[0] % top_k:
         raise GrammarError("routed needs [tokens * top_k, width] and a positive top_k")
+    if routed.dtype != torch.bfloat16:
+        raise GrammarError("RDNA routed needs bfloat16")
+    if shared is not None and shared.dtype != torch.bfloat16:
+        raise GrammarError("RDNA shared needs bfloat16")
+    ext = _extension(routed)
     out = routed.new_empty((routed.shape[0] // top_k, routed.shape[1]))
     ext.reduce(routed, () if shared is None else (shared,), out, top_k)
     return out

@@ -538,11 +538,12 @@ def test_a_planned_stack_outside_the_layer_bound_is_refused(tmp_path, monkeypatc
 
 def test_a_stack_and_a_stock_twin_together_are_refused(tmp_path, monkeypatch):
     """The twin has no per-channel FP8 expert writer, so it would silently lose them."""
-    with pytest.raises(SystemExit) as caught:
+    contract = export.load_serving_contract()
+    construction_entry(_config()["architectures"], contract)["hf_to_vllm_mapper_unstacked"] = {}
+    monkeypatch.setattr("tessera.serving.contract.load_serving_contract", lambda: contract)
+    with pytest.raises(SystemExit, match=r"--stock-twin.*routed-MoE stack"):
         _export(tmp_path, monkeypatch, _checkpoint(), {STACK: {"grid": "E4M3", "q256": 896}},
                 "--stock-twin", str(tmp_path / "twin"))
-
-    assert "--stock-twin" in str(caught.value), str(caught.value)
 
 
 # --------------------------------------------------------------------------

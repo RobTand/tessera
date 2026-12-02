@@ -64,8 +64,9 @@ checkpoint and declaring one would only invite a runtime to look for
 tensors that are not there.
 
 The manifest states what is on disk and what the plugin holds resident per
-mode.  ``lm_head`` and the embeddings stay BF16 (PrismaQuant's body-only
-convention); a Linear whose rows are not a whole number of tuples, or a
+mode. Embeddings and an unselected LM head keep their source precision.
+An explicit GLM head selection uses its own dense wire. A Linear whose
+rows are not a whole number of tuples, or a
 fused module not all of whose roles are quantizable, is passed through as
 BF16 and named in ``ignore``.  Naming it there is not bookkeeping: the plugin
 REFUSES a Linear that is neither declared nor ignored, so one mistyped target
@@ -159,8 +160,8 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 
 from tessera.stock import (  # noqa: E402
-    FP8_INPUTS, FP8_WEIGHTS, NVFP4_INPUTS, NVFP4_WEIGHTS, regex_target,
-    stock_quantization_config)
+    FP8_INPUTS, FP8_WEIGHTS, NVFP4_INPUTS, NVFP4_WEIGHTS,
+    require_stock_linears, stock_quantization_config, stock_targets)
 from tessera import producer_authority as producer_authority_option  # noqa: E402
 from tessera.cached_unit import CachedUnitIdentity, HESSIAN_IDENTITY_MODES  # noqa: E402
 from tessera.alphabet import (  # noqa: E402
@@ -173,10 +174,12 @@ from tessera.export import (  # noqa: E402
     DEFAULT_CODE, DEFAULT_LDLQ_BLOCK, DEFAULT_LDLQ_SIGMA,
     ActivationSource, encode_linear_planes, encode_linears_planes, served_recipe)
 from tessera.fused import pack_fused, shared_input_global_scale  # noqa: E402
+from types import SimpleNamespace
 from tessera.serving.contract import (  # noqa: E402
     PAYLOAD_FAMILY_BY_ROUTE, cell_covers_rung, classify_construction, construction_entry,
-    format_entry, load_serving_contract, output_partitions)
-from tessera.metadata import FUSED, fused_module  # noqa: E402
+    format_entry, load_serving_contract, output_partitions, require_stock_target_names, vllm_module_name)
+from tessera.serving.head_geometry import require_head_geometry
+from tessera.metadata import MOE_OWNER, MOE_ROUTER, fused_module  # noqa: E402
 from tessera.serving.dense_ownership import (  # noqa: E402
     partition_members, source_padding_rows)
 from tessera.serving.scheme import (  # noqa: E402
@@ -196,7 +199,7 @@ from tessera.serving_parts import (  # noqa: E402
     mtp_draft_embed_head_duplicate_bytes, parse_partition, make_artifact_readable,
     partition_owner, per_rank_fit_items, require_json, routed_fused_unit_bytes,
     routed_window_part_resident_bytes, routed_window_unit_resident_bytes, sha256_file,
-    summarize_modules, validate_explicit_plan, write_serving_manifest)
+    summarize_modules, validate_explicit_plan, vocab_parallel_rows, write_serving_manifest)
 from tessera.serving_plan import (  # noqa: E402
     SERVING_PLAN_SCHEMA, family_for, module_scheme_key, validate_serving_plan)
 
@@ -238,18 +241,9 @@ EXPERT_SOURCE_PROJECTIONS = tuple(
 #: from ``mlp.shared_experts.gate_proj``, which is an ordinary dense Linear and
 #: is quantized as one.  The owner is named ``mlp`` by GLM and ``feed_forward``
 #: by LFM; its source projections are respectively gate/up/down and w1/w3/w2.
-#: The MoE owner's two spellings, in ONE place: every MoE pattern below
-#: interpolates this, so a third spelling is one edit rather than three.
-MOE_OWNER = r"(?:mlp|feed_forward)"
-
 ROUTED_EXPERT_2D = re.compile(
     rf"^(?P<moe>.*\.{MOE_OWNER})\.experts\.(?P<expert>\d+)\."
     rf"(?P<proj>{'|'.join(map(re.escape, EXPERT_SOURCE_PROJECTIONS))})\.weight$")
-
-# Routers stay at source precision unless a plan selects them explicitly.
-# The construction census must offer the selected GateLinear route.
-MOE_ROUTER = re.compile(
-    rf"^(?P<moe>.*\.{MOE_OWNER})\.(?:gate|router)\.weight$")
 
 #: A PACKED expert stack: one rank-3 tensor holding every expert of a layer.
 #: Rank alone does NOT identify one -- GLM-5.3-Flash's attention carries
@@ -292,6 +286,7 @@ PACKED_EXPERT_ND = re.compile(
 #: in.  Body attention never reaches here: its q/k/v arrive unmerged and the
 #: FUSED table already names ``qkv_proj``.
 MERGED_ALIASES = ((re.compile(r"^(.*\.)qkv\.weight$"), "qkv_proj"),)
+GLM_HEAD = "lm_head.weight"
 VISION_LINEAR = re.compile(
     r"^model\.visual\.(?:blocks\.\d+\.(?:attn\.(?:qkv|proj)|mlp\.(?:gate_proj|up_proj|down_proj))"
     r"|merger\.(?:proj|gate_proj|up_proj|down_proj))\.weight$")
@@ -1081,8 +1076,48 @@ def ignored_modules(tensor_name: str, shape, architecture: str | None = None, *,
     return tuple(names)
 
 
-def quantizable(src: Path, *, selected=()):
-    """The body's ``.weight`` tensors, split by WHAT KIND OF LAYER OWNS THEM.
+def _glm_head_owner(config):
+    """Map the full checkpoint key. The GLM mapper matches the dot after lm_head."""
+    architectures = config.get("architectures", [])
+    entry = construction_entry(architectures)
+    if entry is None or entry["architecture"] != "Glm5NextForConditionalGeneration":
+        raise SystemExit(f"{GLM_HEAD}: unsupported output head architecture {architectures}")
+    owner = module_of(vllm_module_name(entry, GLM_HEAD))
+    if not any(row["prefix_pattern"] == owner and row["class"] == "ParallelLMHead"
+               for row in entry["offered_non_linear"]):
+        raise SystemExit(f"{GLM_HEAD}: the construction receipt has no ParallelLMHead at {owner}")
+    return owner
+
+
+def _glm_head_shape(src, shards, config):
+    owner = _glm_head_owner(config)
+    text = config.get("text_config", config)
+    top_tie = config.get("tie_word_embeddings")
+    text_tie = text.get("tie_word_embeddings")
+    if top_tie is True or text_tie is True or (top_tie is not False and text_tie is not False):
+        raise SystemExit(f"{GLM_HEAD}: tie_word_embeddings must be explicitly false for independent head selection")
+    sources = [shard for shard, names in shards.items() if GLM_HEAD in names]
+    if not sources:
+        raise SystemExit(f"{GLM_HEAD}: the selected head is missing from the checkpoint")
+    if len(sources) != 1:
+        raise SystemExit(f"{GLM_HEAD}: multiple source shards contain the selected head: {sources}")
+    aliases = {owner + ".weight", owner + ".wire_bytes", module_of(GLM_HEAD) + ".wire_bytes"} - {GLM_HEAD}
+    for names in shards.values():
+        if overlap := aliases.intersection(names):
+            raise SystemExit(f"{GLM_HEAD}: {sorted(overlap)} also targets the selected head")
+    with safe_open(str(src / sources[0]), framework="pt") as handle:
+        shape = tuple(handle.get_slice(GLM_HEAD).get_shape())
+    if len(shape) != 2:
+        raise SystemExit(f"{GLM_HEAD}: expected a rank-2 weight, got shape {shape}")
+    expected = (text.get("vocab_size"), text.get("hidden_size"))
+    if shape != expected or min(shape) <= 0:
+        raise SystemExit(f"{GLM_HEAD}: shape {shape} requires (vocab_size, hidden_size) "
+                         f"to match, got {expected}")
+    return shape
+
+
+def quantizable(src: Path, *, selected=(), config=None):
+    """Project the decoder body and explicitly selected GLM head or vision weights.
 
     Returns ``(shards, shapes, expert_shapes, routed_shapes)``:
 
@@ -1113,6 +1148,10 @@ def quantizable(src: Path, *, selected=()):
             with safe_open(str(path), framework="pt") as handle:
                 shards[path.name] = list(handle.keys())
     shapes, expert_shapes, routed_shapes = {}, {}, {}
+    if GLM_HEAD in selected:
+        if config is None:
+            config = json.loads((src / "config.json").read_text())
+        shapes[GLM_HEAD] = _glm_head_shape(src, shards, config)
     for shard, names in shards.items():
         with safe_open(str(src / shard), framework="pt") as handle:
             for name in names:
@@ -1168,12 +1207,14 @@ def quantizable(src: Path, *, selected=()):
     return shards, shapes, expert_shapes, routed_shapes
 
 
-def body_layer(name: str) -> int:
-    """The decoder-layer index owning this tensor."""
+def body_layer(name: str) -> int | None:
+    """Return the decoder layer, or None for an independently plannable weight."""
     match = BODY_LAYER.match(name)
-    if match is None:
-        raise SystemExit(f"{name} is not a body tensor; BODY_LAYER should have filtered it out")
-    return int(match.group(1))
+    if match:
+        return int(match.group(1))
+    if name == GLM_HEAD or VISION_LINEAR.fullmatch(name):
+        return None
+    raise SystemExit(f"{name} is not a body tensor or an independently plannable weight")
 
 
 def packed_expert_orientation(name: str, shape, config: dict):
@@ -1561,7 +1602,7 @@ def _e2m1_stack_resident_bytes(experts: int, layouts, *, tp_size: int = 1,
     if refused:
         raise SystemExit("the fused E2M1 stack has unequal expert schedules or gate/up strides")
     stack_total = len(parts) * routed_window_part_resident_bytes(experts)
-    return units_total, stack_total + fused_total + 16  # gs13, gs2 and two native counters
+    return units_total, stack_total + fused_total + 16  # gs13, gs2 and the retained two-element counter table
 
 
 def check_native_class_geometry(record, *, fit_tp_size=1, allow_unserveable=False, overrides=None):
@@ -2219,23 +2260,6 @@ class CachedExpertIntake:
             self._close_handle(shard)
 
 
-def stock_targets(modules):
-    """compressed-tensors targets for member modules plus their fused names (the stock exporter's rule)."""
-    found = sorted(set(modules))
-    fused_names = set()
-    by_prefix: dict[str, set[str]] = {}
-    for m in found:
-        for pattern, fused, member_names in FUSED:
-            match = pattern.match(m + ".weight")
-            if match:
-                by_prefix.setdefault(match.group(1) + fused, set()).add(match.group(2))
-    for fused_name, present in by_prefix.items():
-        for pattern, fused, member_names in FUSED:
-            if fused_name.endswith(fused) and present == set(member_names):
-                fused_names.add(fused_name)
-    return [regex_target(m) for m in sorted(set(found) | fused_names)]
-
-
 def load_producer_authority(path):
     """Load a producer's authority file for cached-unit and Hessian-reference intake.
 
@@ -2500,12 +2524,15 @@ def main():
                  allow_unserveable=args.allow_unserveable, overrides=gate_overrides)
     check_lanes(required_lanes, default_grid, args.q256)
     src_config = json.loads((args.src / "config.json").read_text())
+    if args.stock_twin is not None:
+        require_stock_target_names(src_config.get("architectures"))
     # The HF architecture name keys the dense-owner rule's per-architecture
     # data (``SEPARATE_QKV_ARCHITECTURES``, tessera#706); derived once here
     # and threaded to every ``fused_module``/``ignored_modules`` call below.
     architecture = (list(src_config.get("architectures") or ()) or [None])[0]
     selected_names = set(plan_snapshot.entries) if plan_snapshot is not None else set()
-    shards, shapes, expert_shapes, routed_shapes = quantizable(args.src, selected=selected_names)
+    shards, shapes, expert_shapes, routed_shapes = quantizable(
+        args.src, selected=selected_names, config=src_config)
     source_tensor_names = {name for names in shards.values() for name in names}
     if not shapes and not expert_shapes and not routed_shapes:
         raise SystemExit(
@@ -2541,10 +2568,22 @@ def main():
                 overrides[name] = None
             else:
                 g = grid_for(spec["grid"])
+                if name == GLM_HEAD:
+                    rows = shapes[name][0]
+                    try:
+                        require_head_geometry(
+                            {"family": family_for(g), "rows": rows},
+                            _glm_head_owner(src_config),
+                            SimpleNamespace(org_vocab_size=rows, num_embeddings=rows,
+                                            num_embeddings_padded=vocab_parallel_rows(rows, 1)),
+                        )
+                    except ValueError as exc:
+                        raise SystemExit(f"{name}: {exc}") from exc
                 structure = (STRUCTURE_ROUTED_MOE if name in stacks or name in packed_stacks
                              else STRUCTURE_DENSE)
                 check_recipe(g, int(spec["q256"]), where=name, structure=structure,
-                             allow_unserveable=args.allow_unserveable, overrides=gate_overrides,
+                             allow_unserveable=args.allow_unserveable and name != GLM_HEAD,
+                             overrides=gate_overrides,
                              research_selected=(research_execution.config
                                                 if research_execution is not None else None),
                              research_records=research_gate_records)
@@ -2590,7 +2629,7 @@ def main():
             "expert leaf has no packed-source convention to apply.")
     unknown = sorted(set(overrides) - set(shapes))
     if unknown:
-        raise SystemExit(f"plan names tensors that are not 2-D body weights here: {unknown[:5]}; "
+        raise SystemExit(f"plan names tensors that are not plannable checkpoint weights here: {unknown[:5]}; "
                          f"a routed-MoE stack is planned under its own name "
                          f"({sorted(stacks)[0] if stacks else '<moe>.experts'}), not per leaf")
 
@@ -2712,8 +2751,9 @@ def main():
     plan: dict[str, tuple] = {}          # tensor -> (grid, q256, rows, cols)
     passthrough: list[str] = []
     for name, (rows, cols) in shapes.items():
-        layer = body_layer(name) if BODY_LAYER.match(name) else None
-        if args.layers is not None and (args.layers == 0 or layer is not None and layer >= args.layers):
+        layer = body_layer(name)
+        if name != GLM_HEAD and args.layers is not None and (
+                args.layers == 0 or layer is not None and layer >= args.layers):
             if name in explicit:
                 raise SystemExit(
                     f"the plan gives {name} a rung, but --layers {args.layers} stops before "
@@ -2749,7 +2789,8 @@ def main():
     for name in list(plan):
         fused = fused_module(name, architecture, config=src_config, tensor_names=source_tensor_names)
         if fused is None:
-            modules[module_of(name)] = [name]
+            owner = _glm_head_owner(src_config) if name == GLM_HEAD else module_of(name)
+            modules[owner] = [name]
             continue
         key, members = fused
         if key in modules:
@@ -2936,13 +2977,11 @@ def main():
             direct_consumer_costs[module] = direct_consumer_resident_bytes(
                 module, family_for(plan[members[0]][0]), sum(part.rows for part in parts),
                 plan[members[0]][3], [(part.role, part.rows) for part in parts])
-    if args.stock_twin is not None and architecture == "Glm5NextForConditionalGeneration":
-        unsupported_twins = [module for module, members in modules.items()
-                             if (".self_attn." in module or ".visual." in module or MOE_ROUTER.match(members[0]))
-                             and family_for(plan[members[0]][0]) != BF16]
-        if unsupported_twins:
-            raise SystemExit(f"the stock consumer has no quantized constructor for {unsupported_twins}; "
-                             "export the Tessera artifact without a compressed stock twin")
+    if args.stock_twin is not None:
+        for family in (NVFP4, FP8):
+            paths = (module_of(member) for members in modules.values()
+                     if family_for(plan[members[0]][0]) == family for member in members)
+            require_stock_linears(src_config["architectures"], paths, config=src_config, tensor_names=source_tensor_names)
     if not plan and not stack_plan and args.layers != 0:
         # The THIRD way ``plan`` empties, and the same refusal as the two
         # above.  The geometry gate runs after both of them, so a module that
@@ -3314,6 +3353,11 @@ def main():
                     tensor = joined.source(name)
                 else:
                     tensor = handle.get_tensor(name)
+                # The legacy MTP draft allocates both source-sized tables even
+                # when the target head uses a wire.
+                vocab_table = name == GLM_HEAD or name.endswith((".lm_head.weight", "embed_tokens.weight"))
+                if vocab_table and tensor.dim() == 2:
+                    vocab_tensors[name] = (*tensor.shape, tensor.element_size())
                 if name in plan:
                     weights_cache[name] = tensor
                 elif name in expert_units:
@@ -3451,14 +3495,6 @@ def main():
                     shard_payload[name] = tensor
                     twin_payload[name] = tensor
                     passthrough_bytes += tensor.numel() * tensor.element_size()
-                    # The vocab-parallel tables an MTP draft duplicates per
-                    # rank (tessera#645): the target's embedding and head,
-                    # matched by suffix because the embedding's prefix is the
-                    # architecture's (``model.`` or ``model.language_model.``).
-                    if (name.endswith("embed_tokens.weight") or name == "lm_head.weight"
-                            or name.endswith(".lm_head.weight")) and tensor.dim() == 2:
-                        vocab_tensors[name] = (int(tensor.shape[0]), int(tensor.shape[1]),
-                                               tensor.element_size())
                     # EVERY tensor written at source precision is named here,
                     # body or not.  ``ignore`` used to be assembled from three
                     # BODY_LAYER-gated sources, so a Linear outside the decoder
@@ -3764,7 +3800,7 @@ def main():
                                for m in ignored_modules(name, shape, architecture, config=src_config,
                                                         tensor_names=source_tensor_names)
                                if m not in stack_plan}
-    config = src_config
+    config = src_config.copy()
     source_quantization_config = config.get("quantization_config")
     config["quantization_config"] = {
         # The field that selects Tessera's own vLLM plugin (entry point
@@ -4009,15 +4045,17 @@ def main():
         if twin_modules[NVFP4]:
             twin_groups[f"group_{len(twin_groups)}"] = {
                 "format": NVFP4_PACK_QUANTIZED, "weights": dict(NVFP4_WEIGHTS),
-                "input_activations": dict(NVFP4_INPUTS), "targets": stock_targets(twin_modules[NVFP4])}
+                "input_activations": dict(NVFP4_INPUTS), "targets": stock_targets(
+                    twin_modules[NVFP4], architecture, config=src_config, tensor_names=source_tensor_names)}
         if twin_modules[FP8]:
             twin_groups[f"group_{len(twin_groups)}"] = {
                 "format": FLOAT_QUANTIZED, "weights": dict(FP8_WEIGHTS),
-                "input_activations": dict(FP8_INPUTS), "targets": stock_targets(twin_modules[FP8])}
-        twin_config = json.loads((args.src / "config.json").read_text())
+                "input_activations": dict(FP8_INPUTS), "targets": stock_targets(
+                    twin_modules[FP8], architecture, config=src_config, tensor_names=source_tensor_names)}
+        twin_config = src_config.copy()
         # A BF16 module is in no group: its twin tensor is the ordinary
         # ``<module>.weight``, so it is ignored by the quantization config
-        # exactly as ``lm_head`` is.  And when every module decoded to a plain
+        # like an unselected LM head.  And when every module decoded to a plain
         # bf16 tile there are no groups at all -- this IS a BF16 checkpoint, and
         # the helper returns nothing to declare rather than an empty config that
         # would tell a runtime to look for compressed tensors that do not exist.

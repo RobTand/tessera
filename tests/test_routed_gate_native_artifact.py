@@ -128,9 +128,11 @@ def test_mapping_attestation_requires_held_inode(tmp_path, monkeypatch, fault):
     inode = info.st_ino + (fault == "inode")
     minor = device[1] + (fault == "device")
     mapped_path = "/sealed/foreign.so" if fault == "path" else os.readlink(f"/proc/self/fd/{owner.fd}")
-    maps = f"1000-2000 r-xp 00000000 {device[0]:02x}:{minor:02x} {inode} {mapped_path}\n"
+    maps = f"00001000-00002000 r-xp 00000000 {device[0]:02x}:{minor:02x} {inode} {mapped_path}\n"
     original_read = Path.read_text
+    original_stat = os.stat
     monkeypatch.setattr(Path, "read_text", lambda path, *a, **kw: maps if str(path) == "/proc/self/maps" else original_read(path, *a, **kw))
+    monkeypatch.setattr(os, "stat", lambda path, *a, **kw: (_ for _ in ()).throw(PermissionError(path)) if str(path).startswith("/proc/self/map_files/") else original_stat(path, *a, **kw))
     try:
         if fault == "none":
             owner.attest_mapped(lib)

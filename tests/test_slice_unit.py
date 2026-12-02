@@ -103,7 +103,7 @@ CURRENT_ENCODER_UNIT_DIGESTS = {
         "bddea472944c748065b7ce17095ef7f59e46fed318814b73b4c4b3b7284bcea1", 8092),
 }
 
-#: The same, for the encoder-free artifact ``conftest.make_artifact`` builds --
+#: The same, for the encoder-free artifact ``artifact_fixtures.make_artifact`` builds --
 #: the one that exercises the layout, manifest and container alone, which is
 #: precisely the code a schema minor touches.  The LEGACY rows are the
 #: constants pinned at minor 6, untouched: the minor 0-6 writer still writes
@@ -219,7 +219,7 @@ def test_layout_bytes_are_what_each_layout_writes(key, digest):
     must still write them exactly -- that is the reader's compatibility
     promise seen from the writer's side.
     """
-    from conftest import make_artifact
+    from artifact_fixtures import make_artifact
 
     layout, q256, rows, columns, superblock = key
     _m, _region, blob = make_artifact(

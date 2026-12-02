@@ -14,7 +14,7 @@ import pytest
 from tessera.serving.contract import (
     CONSTRUCTION_CENSUS_SCHEMA, CONSTRUCTION_SCHEMA, classify_construction,
     construction_entry, construction_entry_from_receipt, load_serving_contract,
-    normalise_module, validate_serving_contract, vllm_module_name)
+    normalise_module, require_stock_target_names, validate_serving_contract, vllm_module_name)
 
 ROOT = Path(__file__).resolve().parents[1]
 RECEIPTS = [ROOT / entry["receipt"] for entry in
@@ -230,6 +230,40 @@ def _mapper_entry(table):
     """A construction entry carrying nothing but a mapper table."""
     return {"architecture": "StubForCausalLM", "hf_to_vllm_mapper_unstacked": table,
             "offered": [], "never_offered": []}
+
+
+@pytest.mark.parametrize("architectures,detail", [
+    (None, "architectures"), ([], "architectures"), ("Qwen3ForCausalLM", "architectures"),
+    ([""], "architectures"), ([{}], "architectures"),
+    (["UnknownMappedModel"], "UnknownMappedModel"),
+    (["Qwen3ForCausalLM", "UnknownMappedModel"], "UnknownMappedModel"),
+])
+def test_stock_targets_require_a_census_for_every_architecture(architectures, detail):
+    qwen = dict(_mapper_entry({}), architecture="Qwen3ForCausalLM")
+    with pytest.raises(ValueError) as caught:
+        require_stock_target_names(architectures, contract={"construction": {"architectures": [qwen]}})
+    assert detail in str(caught.value) and "#1835" in str(caught.value)
+
+
+def test_stock_targets_accept_only_attested_renames():
+    mapper = {"orig_to_new_prefix": {"model.": "language_model."},
+              "orig_to_new_substr": {".conv.": ".short_conv."}}
+    entry = _mapper_entry(mapper)
+    contract = {"construction": {"architectures": [entry]}}
+    architectures = [entry["architecture"]]
+    require_stock_target_names(architectures, contract=contract)
+    mapper["orig_to_new_prefix"]["model."] = None
+    with pytest.raises(ValueError, match="orig_to_new_prefix"):
+        require_stock_target_names(architectures, contract=contract)
+    mapper["orig_to_new_prefix"].clear()
+    mapper["orig_to_new_suffix"] = {".old": ".new"}
+    with pytest.raises(ValueError, match="orig_to_new_suffix"):
+        require_stock_target_names(architectures, contract=contract)
+    mapper["orig_to_new_suffix"].clear()
+    mapper["orig_to_new_unknown"] = {"model.": "model."}
+    with pytest.raises(ValueError, match="orig_to_new_unknown") as caught:
+        require_stock_target_names(architectures, contract=contract)
+    assert entry["architecture"] in str(caught.value) and "#1835" in str(caught.value)
 
 
 def test_a_substring_rule_replaces_one_occurrence_not_every_one():

@@ -1,0 +1,99 @@
+"""Check the host launch boundary and the exact widening code used by the MMA."""
+import ctypes
+import os
+from pathlib import Path
+import subprocess
+
+import pytest
+
+torch = pytest.importorskip("torch")
+from tessera.regdirect_routed import fragment_stack
+
+
+def planes(mode=2, rates=(4, 3, 4, 3), rows=129):
+    projections = 2 if mode == 0 else 1
+    schedule = tuple(rate for rate in rates for _ in range(32))
+    tables = torch.zeros(projections, 16384, dtype=torch.uint8)
+    scales = torch.ones(projections, rows)
+    return fragment_stack(mode, [(torch.zeros(projections, rows, len(schedule), dtype=torch.uint8),
+                                  schedule, None, tables, scales)])
+
+
+def test_all_widening_bits(tmp_path):
+    src = Path(__file__).resolve().parents[1] / "src/tessera/serving/csrc/sm86_regdirect.cu"
+    lib = tmp_path / "widen.so"
+    subprocess.run([os.environ.get("CXX", "c++"), "-std=c++17", "-x", "c++",
+                    "-shared", "-fPIC", src, "-o", lib], check=True)
+    widen = ctypes.CDLL(str(lib)).sm86_widen_pair
+    widen.argtypes, widen.restype = [ctypes.c_uint8, ctypes.c_uint8], ctypes.c_uint32
+    codes = torch.arange(256, dtype=torch.uint8)
+    finite = (codes & 127) != 127
+    packed = torch.tensor([widen(b, 255-b) for b in range(256)])
+    actual = packed & 65535
+    assert torch.equal(packed >> 16, actual.flip([0]))
+    expected = codes.view(torch.float8_e4m3fn).half().view(torch.int16).int() & 65535
+    assert finite.sum() == 254
+    assert torch.equal(actual[finite], expected[finite])
+    assert actual[[127, 255]].tolist() == [0x7e00, 0xfe00]
+
+
+@pytest.mark.parametrize("mode", [0, 2])
+def test_resident_bytes(mode):
+    from tessera import sm86_regdirect as rd
+    source = planes(mode)
+    weight = rd.prepare(**source)
+    e, p, n = source["wscale"].shape
+    tiles = (n + 127) // 128
+    groups = source["kperm"].shape[1]
+    rate_sum = sum((4, 3, 4, 3)) // (1 if mode == 0 else 2)
+    expected = 4 * (256 * tiles + 8) * rate_sum + 20 * e + 2 * e * groups + 16384 * e * p + 4 * e * p * n
+    assert rd.resident_bytes(weight) == expected
+
+
+@pytest.mark.parametrize("a,b,ksa", [(0, 4, 1), (2, 4, 1), (3, 5, 1), (9, 3, 1),
+                                     (3, 4, -1), (3, 4, 3)])
+def test_packed_rate_requires_two_supported_rates_and_a_valid_boundary(a, b, ksa):
+    from tessera import sm86_regdirect as rd
+    source = planes()
+    rd.prepare(**source)
+    source["rate"][0] = a | (b << 4) | (ksa << 8)
+    with pytest.raises(ValueError, match="rate|ksa"):
+        rd.prepare(**source)
+
+
+@pytest.mark.parametrize("field,change", [
+    ("table", lambda t: t.float()), ("table", lambda t: t[..., :-1]),
+    ("table", lambda t: torch.zeros(t.numel() + 1, dtype=t.dtype)[1:].view_as(t)),
+    ("wire", lambda t: t[:-1]), ("expert_hist0", lambda t: t + 1),
+    ("kperm", lambda t: t * 0), ("wscale", lambda t: t[..., ::2]),
+])
+def test_malformed_planes(field, change):
+    from tessera import sm86_regdirect as rd
+    source = planes()
+    rd.prepare(**source)
+    source[field] = change(source[field])
+    with pytest.raises(ValueError, match=field):
+        rd.prepare(**source)
+
+
+def test_geometry():
+    from tessera import sm86_regdirect as rd
+    assert rd.geometry(routes=1, experts=1, rows=1024, ks=128, sms=68) == (1, 8)
+    assert rd.geometry(routes=1, experts=1, rows=129, ks=2, sms=68) == (1, 2)
+    assert rd.geometry(routes=16, experts=1, rows=1024, ks=128, sms=68) == (2, 8)
+    assert rd.geometry(routes=64, experts=1, rows=1024, ks=128, sms=68) == (4, 4)
+    assert rd.geometry(routes=64, experts=8, rows=1024, ks=128, sms=64) == (1, 1)
+    assert rd.geometry(routes=256, experts=1, rows=1024, ks=128, sms=68) == (4, 1)
+    assert rd.geometry(routes=1, experts=1, rows=4096, ks=16, sms=68, blocks_per_sm=2) == (1, 4)
+    with pytest.raises(ValueError, match="splits"):
+        rd.geometry(routes=1, experts=1, rows=128, ks=2, sms=68, splits=3)
+
+
+def test_dense_down_full_wave_geometry():
+    from tessera import sm86_regdirect as rd
+
+    shape = dict(experts=1, rows=4096, ks=16, sms=68, blocks_per_sm=2, dense_down_blocks_per_sm=2)
+    assert rd.geometry(routes=256, **shape) == (8, 1)
+    assert rd.geometry(routes=64, **shape) == (4, 2)
+    assert rd.geometry(routes=256, splits=2, **shape) == (4, 2)
+    assert rd.geometry(routes=256, **dict(shape, dense_down_blocks_per_sm=1)) == (4, 1)

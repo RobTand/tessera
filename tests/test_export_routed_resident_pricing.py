@@ -9,6 +9,7 @@ from __future__ import annotations
 import fcntl
 import importlib
 import json
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
@@ -410,20 +411,18 @@ def test_a_mixed_rate_stack_is_priced_with_the_fused_lane_tables(monkeypatch):
 def exported(tmp_path_factory, request):
     """Export real E4M3 wires for two experts with native-valid TP2 cuts."""
     base = tmp_path_factory.getbasetemp()
-    root = base.parent if hasattr(request.config, "workerinput") else base
-    out = root / "routed-pricing"
+    out = (base.parent if hasattr(request.config, "workerinput") else base) / "routed-pricing"
     tensors = moe_write._checkpoint(experts=EXPERTS, inter=INTER)
     config = moe_write._config()
-    config["text_config"].update(hidden_size=HIDDEN, n_routed_experts=EXPERTS,
-                                 moe_intermediate_size=INTER, num_nextn_predict_layers=1)
-    with (root / "routed-pricing.lock").open("a") as lock:
+    config["text_config"].update(n_routed_experts=EXPERTS, moe_intermediate_size=INTER, num_nextn_predict_layers=1)
+    with out.with_suffix(".lock").open("a") as lock, pytest.MonkeyPatch.context() as monkeypatch:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if not out.exists():
-            with pytest.MonkeyPatch.context() as monkeypatch:
-                monkeypatch.setenv(routed_fused.ENV_E4M3_MMA, "e4m3")
-                moe_write._export(tmp_path_factory.mktemp("routed-pricing"), monkeypatch,
-                                  tensors, {STACK: {"grid": "E4M3", "q256": 1024}}, "--device", "cpu",
-                                  "--fit-tp-size", str(FIT_TP), config=config).rename(out)
+            monkeypatch.setenv(routed_fused.ENV_E4M3_MMA, "e4m3")
+            monkeypatch.setattr(export, "encode_linear_planes", partial(export.encode_linear_planes, scale_refit=0))
+            moe_write._export(tmp_path_factory.mktemp("routed-pricing"), monkeypatch,
+                              tensors, {STACK: {"grid": "E4M3", "q256": 1024}}, "--device", "cpu",
+                              "--fit-tp-size", str(FIT_TP), config=config).rename(out)
     manifest = json.loads((out / "tessera_serving_manifest.json").read_text())
     with safetensors_torch.safe_open(str(out / "model.safetensors"), framework="pt") as handle:
         wires = {key: handle.get_tensor(key).numpy().tobytes()

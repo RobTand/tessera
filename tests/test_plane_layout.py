@@ -20,7 +20,7 @@ from pathlib import Path
 
 import pytest
 
-from conftest import ALPHABET_BLOB, DESCENDANT_BLOB, make_artifact
+from artifact_fixtures import ALPHABET_BLOB, DESCENDANT_BLOB, make_artifact
 from tessera.container import MX_SCHEMA_MINOR, SCHEMA_MINOR, SCHEMA_MINORS_READ, parse, serialize
 from tessera.errors import GrammarError, ManifestError, PlaneLayoutError, TesseraError
 from tessera.grammar import (

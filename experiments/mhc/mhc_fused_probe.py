@@ -265,7 +265,7 @@ def main() -> int:
     t0 = time.time()
     lib = mf.library()
     meta.update(build_s=time.time() - t0, build_id=lib.build_id, library=lib.path,
-                source_sha256=lib.source_sha256, flags=list(mf.FLAGS), nvcc_version=lib.nvcc_version)
+                source_sha256=lib.source_sha256, flags=list(lib.flags), nvcc_version=lib.nvcc_version)
     log("meta", json.dumps(meta))
     res = {"meta": meta}
     sampler = rpo.PowerSampler()
