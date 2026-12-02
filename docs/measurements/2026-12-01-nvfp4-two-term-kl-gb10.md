@@ -47,7 +47,7 @@ Each call below counts one expert batch, which runs both the gate/up and down pr
 | W4A8-prefill + T2-decode | 0.1660226 | -0.0008250 | 1,791/4,842 | 7,525/90,112 | 45,056/45,056 |
 | W4A16 | 0.1668477 | +0.0000000 | 0/4,834 | 0/90,112 | 0/45,056 |
 | W4A8 | 0.1753292 | +0.0084816 | 0/4,841 | 0/90,112 | 0/45,056 |
-| W4A8-2term | 0.1661823 | -0.0006654 | — | — | — |
+| W4A8-2term | 0.1661823 | -0.0006654 | 0/4,828 | 0/90,112 | 0/45,056 |
 | BF16 | 0.0000000 | -0.1668477 | — | — | — |
 | Static W4A4 | 0.3275368 | +0.1606892 | 0/4,839 | 0/90,112 | 0/45,056 |
 
@@ -57,6 +57,7 @@ Each paired difference subtracts the second arm’s mean KL from the first arm�
 
 | Comparison | Mean paired difference | SE |
 |---|---:|---:|
+| T1 minus T2 | +0.0281297 | 0.0131865 |
 | T2 minus T3 | +0.0054800 | 0.0072522 |
 | T2-chunked-prefill minus T2 | -0.0362711 | 0.0074472 |
 | T2-chunked-prefill minus W4A8 | -0.0161156 | 0.0072713 |
@@ -68,7 +69,7 @@ Each paired difference subtracts the second arm’s mean KL from the first arm�
 
 The original tokenizer call omitted BOS on every prompt. With uncached BF16 and identical targets at all 512 positions, adding the explicit BOS token (124894) reduced perplexity from 155.3077 to 45.1860. BOS omission explains much of the high absolute perplexity on this sample. All scored arms retained the original no-BOS inputs.
 
-On prompt one, cached BF16 and a single uncached BF16 forward agreed on 59 of 64 top tokens. Mean KL from uncached to cached was 0.071388 and the largest absolute logit difference was 4.40625. Cached perplexity was 215.0951 and uncached perplexity was 230.9728. The KL table uses the cached BF16 teacher throughout. The cause of the cache difference remains open.
+On prompt one, cached BF16 and a single uncached BF16 forward agreed on 59 of 64 top tokens. Mean KL from uncached to cached was 0.071388 and the largest absolute logit difference was 4.40625. Cached perplexity was 215.0951 and uncached perplexity was 230.9728. The KL table uses the cached BF16 teacher throughout. The cause of the cache difference remains open and is tracked in [the LFM2.5 BF16 cache discrepancy issue](https://github.com/RobTand/tessera/issues/1934).
 
 ### Reproduction
 
