@@ -293,14 +293,60 @@ def test_select_can_write_a_gap_between_input_bytes():
     assert plane.tolist() == [255] * 3
 
 
-def test_a4_stack_checks_each_unit_before_stacking():
-    from tessera.kernel_a4 import A4Unit, A4UnitStack
+def _a4_unit():
+    from tessera.kernel_a4 import A4Unit
 
     b = torch.ones(4, dtype=torch.uint8)
-    unit = A4Unit(b, b, b, b, b.view(torch.float8_e4m3fn), b.int(), b, b,
+    return A4Unit(b, b, b, b, b.view(torch.float8_e4m3fn), b.int(), b.repeat(16), b,
                   16, 16, 4, 2, 6, 16, 1.)
+
+
+def test_a4_stack_checks_each_unit_before_stacking():
+    from tessera.kernel_a4 import A4UnitStack
+
+    unit = _a4_unit()
     assert A4UnitStack.stack([unit, unit]).code_nibbles.tolist() == [[1] * 4] * 2
     for field in ("select", "label", "point", "nibbles", "lut_bytes", "label_lut", "code_nibbles"):
         flagged = replace(unit, **{field: getattr(unit, field)._neg_view()})
         with pytest.raises(GrammarError, match=field + ".*neg"):
             A4UnitStack.stack([unit, flagged])
+
+
+@cuda
+def test_direct_fp8_decode_checks_code_bytes():
+    from tessera.kernel_window import _decode_impl, prepare_window_values
+
+    unit = prepare_window_values(torch.ones((8, 1), device="cuda", dtype=torch.uint8),
+                                 (1,), 1, torch.ones(2), torch.ones(8))
+    args = unit.plane_words, unit.offsets, unit.rates, unit.initial
+    codes = torch.ones(2, dtype=torch.uint8, device="cuda")
+    assert _decode_impl(*args, codes, 8, 1, 1, 1).flatten().tolist() == [1] * 8
+    with pytest.raises(GrammarError, match="code_table.*neg"):
+        _decode_impl(*args, codes._neg_view(), 8, 1, 1, 1)
+
+
+def test_a4_preparation_checks_label_lut_before_dtype_conversion():
+    from tessera.kernel_a4 import A4Unit
+
+    prepared = vars(_a4_unit()).copy()
+    labels = prepared["label_lut"].long()
+    assert A4Unit.from_prepared(dict(prepared, label_lut=labels)).label_lut.tolist() == [1] * 4
+    with pytest.raises(GrammarError, match="label_lut.*neg"):
+        A4Unit.from_prepared(dict(prepared, label_lut=labels._neg_view()))
+
+
+@cuda
+def test_a4_transfer_checks_planes_before_device_copy():
+    unit = _a4_unit()
+    assert unit.to("cuda").code_nibbles.tolist() == [1] * 4
+    with pytest.raises(GrammarError, match="code_nibbles.*neg"):
+        replace(unit, code_nibbles=unit.code_nibbles._neg_view()).to("cuda")
+
+
+def test_compact_plane_staging_checks_scratch_before_copy():
+    from tessera.compact_prep import _plane_u8
+
+    backing = torch.full((4,), 73, dtype=torch.uint8)
+    with pytest.raises(GrammarError, match="body.*neg"):
+        _plane_u8(bytes([1, 2, 3, 4]), "cpu", {"body": backing._neg_view()}, "body")
+    assert backing.tolist() == [73] * 4
