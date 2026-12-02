@@ -390,12 +390,14 @@ def test_routed_moe_sass_zero_spills():
         header = kernel.splitlines()[0]
         assert not re.search(r"\b(?:LDL|STL)\b", kernel), f"{header} spills to local memory"
     routed = [s for s in funcs if "routed_proj" in s.splitlines()[0]]
-    grouped = [s for s in routed if "routed_proj_grouped<" in s.splitlines()[0]
-               or "19routed_proj_groupedI" in s.splitlines()[0]]
-    grouped_bk256 = [s for s in routed if "routed_proj_grouped_bk256" in s.splitlines()[0]]
     assert routed, "no routed_proj kernels found in SASS"
-    assert grouped, "no routed_proj_grouped kernels found in SASS"
-    assert len(grouped_bk256) == 4, f"expected 4 routed_proj_grouped_bk256 kernels, found {len(grouped_bk256)}"
+    headers = "\n".join(s.partition("\n")[0] for s in routed)
+    names = subprocess.check_output(["c++filt"], input=headers, text=True)
+    for kernel in ("routed_proj_grouped", "routed_proj_grouped_bk256"):
+        # Both stages serve T1 and T2. Only T2 can count both executed terms.
+        for stage in ("false", "true"):
+            for terms, counted in ((1, "false"), (2, "false"), (2, "true")):
+                assert f"{kernel}<{terms}, {stage}, {counted}>" in names
     for kernel in routed:
         header = kernel.splitlines()[0]
         assert "OMMA.SF.16864" in kernel, f"{header} missing OMMA.SF.16864"
