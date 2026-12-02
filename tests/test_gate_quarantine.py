@@ -173,6 +173,14 @@ def test_collection_deselects_only_exact_nodes(tmp_path, target, code):
     assert result.returncode == code, result.stdout + result.stderr
 
 
+def _commit(root, message='fixture'):
+    import subprocess
+    subprocess.run(['git', 'add', '.'], cwd=root, check=True)
+    subprocess.run(['git', '-c', 'user.name=test', '-c', 'user.email=test@example.invalid',
+                    'commit', '-qm', message], cwd=root, check=True)
+    return subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=root, text=True).strip()
+
+
 def test_policy_refuses_a_quarantine_file_outside_the_population(tmp_path, monkeypatch, capsys):
     import json, subprocess
     subprocess.run(['git', 'init', '-q', str(tmp_path)], check=True)
@@ -182,9 +190,7 @@ def test_policy_refuses_a_quarantine_file_outside_the_population(tmp_path, monke
     (config / 'gate_quarantine.json').write_text(json.dumps({
         'lanes': {'bytes': [], 'torch': ['tests/test_missing.py::test_bad']},
         'issues': {'tests/test_missing.py::test_bad': 3201}}))
-    subprocess.run(['git', 'add', '.'], cwd=tmp_path, check=True)
-    subprocess.run(['git', '-c', 'user.name=test', '-c', 'user.email=test@example.invalid',
-                    'commit', '-qm', 'base'], cwd=tmp_path, check=True)
+    _commit(tmp_path, 'base')
     policy = policy_at(tmp_path, monkeypatch)
     monkeypatch.setattr(policy.gate_select, 'base_quarantine', lambda *args: None)
     monkeypatch.setattr(policy.gate_select, 'check_quarantine_owners', lambda entries: None)
@@ -202,20 +208,34 @@ def test_renaming_code_into_docs_cannot_hide_quarantine_growth(tmp_path, monkeyp
     config = tmp_path / 'tools/ci'
     quarantine = config / 'gate_quarantine.json'
     quarantine.write_text(json.dumps({'lanes': {'bytes': [], 'torch': []}, 'issues': {}}))
-    def commit(message):
-        subprocess.run(['git', 'add', '.'], cwd=tmp_path, check=True)
-        subprocess.run(['git', '-c', 'user.name=test', '-c', 'user.email=test@example.invalid',
-                        'commit', '-qm', message], cwd=tmp_path, check=True)
-        return subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=tmp_path, text=True).strip()
-    base = commit('base')
+    base = _commit(tmp_path, 'base')
     (tmp_path / 'src/owner.py').rename(tmp_path / 'docs/owner.md')
     quarantine.write_text(json.dumps({'lanes': {'bytes': [], 'torch': ['tests/test_one.py::test_bad']},
                                      'issues': {'tests/test_one.py::test_bad': 3201}}))
-    commit('rename code and add quarantine')
+    _commit(tmp_path, 'rename code and add quarantine')
     policy = policy_at(tmp_path, monkeypatch)
     monkeypatch.setattr(policy.gate_select, 'check_quarantine_owners', lambda entries: None)
     assert policy.main(['--base', base]) == 1
     assert 'quarantine-only' in capsys.readouterr().err
+
+
+def test_quarantine_growth_with_quoted_docs_path_passes(tmp_path, monkeypatch):
+    import json, subprocess
+    subprocess.run(['git', 'init', '-q', str(tmp_path)], check=True)
+    subprocess.run(['git', 'config', 'core.quotePath', 'true'], cwd=tmp_path, check=True)
+    for directory in ('tools/ci', 'tests', 'docs'):
+        (tmp_path / directory).mkdir(parents=True)
+    (tmp_path / 'tests/test_one.py').write_text('def test_bad(): assert False\n')
+    quarantine = tmp_path / QUARANTINE
+    quarantine.write_text(json.dumps({'lanes': {'bytes': [], 'torch': []}, 'issues': {}}))
+    base = _commit(tmp_path, 'base')
+    (tmp_path / 'docs/caf\u00e9 note.md').write_text('quarantine note\n')
+    quarantine.write_text(json.dumps({'lanes': {'bytes': [], 'torch': ['tests/test_one.py::test_bad']},
+                                      'issues': {'tests/test_one.py::test_bad': 3201}}))
+    _commit(tmp_path, 'quarantine and quoted doc')
+    policy = policy_at(tmp_path, monkeypatch)
+    monkeypatch.setattr(policy.gate_select, 'check_quarantine_owners', lambda entries: None)
+    assert policy.main(['--base', base]) == 0
 
 
 @pytest.mark.parametrize('shape', ['split', 'entries_only', 'extra', 'unknown_lane', 'extra_owner'])
@@ -231,12 +251,7 @@ def test_policy_rejects_unvalidated_quarantine_shapes(tmp_path, monkeypatch, cap
     baseline = {'lanes': {'bytes': [], 'torch': [old]}, 'issues': {old: 1566}}
     quarantine = config / 'gate_quarantine.json'
     quarantine.write_text(json.dumps(baseline))
-    def commit():
-        subprocess.run(['git', 'add', '.'], cwd=tmp_path, check=True)
-        subprocess.run(['git', '-c', 'user.name=test', '-c', 'user.email=test@example.invalid',
-                        'commit', '-qm', 'fixture'], cwd=tmp_path, check=True)
-        return subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=tmp_path, text=True).strip()
-    base = commit()
+    base = _commit(tmp_path)
     current = json.loads(json.dumps(baseline))
     if shape == 'split':
         current['entries'] = [{'lane': 'torch', 'target': old, 'issue': 1566}]
@@ -252,7 +267,7 @@ def test_policy_rejects_unvalidated_quarantine_shapes(tmp_path, monkeypatch, cap
         current['issues'][new] = 1
     quarantine.write_text(json.dumps(current))
     (tmp_path / 'tests/test_new.py').write_text('def test_regress(): assert False\ndef test_fine(): pass\n')
-    commit()
+    _commit(tmp_path)
     def urlopen(request, timeout):
         return io.BytesIO(json.dumps({'state': 'closed' if request.full_url.endswith('/1') else 'open'}).encode())
     policy = policy_at(tmp_path, monkeypatch)

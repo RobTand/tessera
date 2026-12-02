@@ -89,11 +89,11 @@ def test_the_pin_is_the_contract_field_and_nothing_else_holds_it():
                        ".yaml", ".yml"}
     acting_roots = ("src/", "tests/", "tools/", "experiments/")
     exempt_prefixes = ("experiments/results/",)
-    listed = subprocess.run(["git", "-C", str(ROOT), "ls-files"],
-                            capture_output=True, text=True, check=True)
+    listed = subprocess.run(["git", "-C", str(ROOT), "ls-files", "-z"],
+                            capture_output=True, check=True)
     hex_body = digest.split(":", 1)[1]
     holders = []
-    for name in listed.stdout.split():
+    for name in os.fsdecode(listed.stdout).split("\0")[:-1]:
         path = ROOT / name
         if (path.name == "runtime_contract.json"
                 or not name.startswith(acting_roots)
@@ -110,6 +110,20 @@ def test_the_pin_is_the_contract_field_and_nothing_else_holds_it():
     assert holders == [], (
         f"the pin digest is copied into {holders}; it lives in "
         "runtime_contract.json and is read from there")
+
+
+@pytest.mark.parametrize("rel", ["tools/spaced copy.py", "tools/caf\u00e9.py"])
+def test_pin_scan_catches_spaced_and_quoted_tracked_files(tmp_path, monkeypatch, rel):
+    subprocess.run(["git", "-C", str(tmp_path), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "config", "core.quotePath", "true"], check=True)
+    monkeypatch.setattr(sys.modules[__name__], "ROOT", tmp_path)
+    test_the_pin_is_the_contract_field_and_nothing_else_holds_it()
+    leaked = tmp_path / rel
+    leaked.parent.mkdir(parents=True)
+    leaked.write_text(parse_reference(pinned_reference())[2].split(":", 1)[1] + "\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(tmp_path), "add", "--", rel], check=True)
+    with pytest.raises(AssertionError, match=re.escape(rel)):
+        test_the_pin_is_the_contract_field_and_nothing_else_holds_it()
 
 
 def test_a_tag_in_the_contract_is_refused_rather_than_honoured():
