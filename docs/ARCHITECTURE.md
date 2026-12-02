@@ -703,6 +703,8 @@ E4M3 callers select `e4m3_per_row_unfloored_t2` by supplying both `x_lo` and `a_
 Every eight MMA columns hold four high terms and their four low terms.
 An item covers up to 4, 8 or 16 routes at RT = 1, 2 or 4.
 Dense and expert-sorted batches use both terms for every active route, including tails.
+Routed eager calls build the paired route table on first use. `routes(..., paired=True)` prepares
+the table before CUDA graph capture. The native launcher returns `cudaErrorInvalidValue` for FP16 with `x_lo`.
 Both terms read the same decoded weights. Split-K stores two FP32 planes per projection and reduces each in split order.
 The epilogue multiplies the high dot by its row scale, then adds the scaled low dot with one FP32 FMA.
 A finite zero low contribution preserves the sign of the scaled high dot.

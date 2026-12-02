@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import ctypes
 from dataclasses import dataclass
-from functools import lru_cache
+from functools import cached_property, lru_cache
 import math
 import operator
 from pathlib import Path
@@ -94,13 +94,6 @@ def _full_down_candidate(routes, splits):
     return routes >= 64 and splits in (None, 1)
 
 
-def residual_positions(routing, count):
-    """Return sorted positions that read the residual, outside the timed launch."""
-    if routing is None:
-        return list(range(count))
-    return [pos for _, first, end in routing._paired_items.tolist() for pos in range(first, end)]
-
-
 def geometry(*, routes, experts, rows, ks, sms, splits=None, blocks_per_sm=1, items=None,
              dense_down_blocks_per_sm=0, paired=False):
     """Return route tiles and K parts. An optional dense FP16 down capacity admits one full-K wave."""
@@ -130,11 +123,27 @@ class Routing:
     top_k: int
     _sorted: torch.Tensor
     _items: torch.Tensor
-    _paired_items: torch.Tensor
+    _spans: tuple
+
+    @cached_property
+    def _paired_items(self):
+        n = self.tokens * self.top_k
+        width = _route_tile(n, self.experts, True)[1]
+        return (self._items if width == _route_tile(n, self.experts, False)[1]
+                else _route_items(self._spans, width, self._items.device))
 
 
-def routes(expert_ids, experts, *, device):
-    """Prepare expert-sorted routes. Each item holds one expert's nonempty superblock."""
+def _route_items(spans, width, device):
+    tasks, first = [], 0
+    for expert, count in spans:
+        end = first + count
+        tasks.extend((expert, pos, min(end, pos + width)) for pos in range(first, end, width))
+        first = end
+    return torch.tensor(tasks, device=device, dtype=torch.int32)
+
+
+def routes(expert_ids, experts, *, device, paired=False):
+    """Prepare expert-sorted routes. Set paired=True before two-term CUDA graph capture."""
     if expert_ids.ndim != 2 or expert_ids.dtype not in (torch.int32, torch.int64):
         raise ValueError("expert_ids needs integer shape [tokens, top_k]")
     m, top_k = expert_ids.shape
@@ -147,18 +156,12 @@ def routes(expert_ids, experts, *, device):
     active, counts = keys.unique_consecutive(return_counts=True)
     spans = tuple(zip(active.tolist(), counts.tolist()))
 
-    def items(width):
-        tasks, first = [], 0
-        for expert, count in spans:
-            end = first + count
-            tasks.extend((expert, pos, min(end, pos + width)) for pos in range(first, end, width))
-            first = end
-        return torch.tensor(tasks, device=device, dtype=torch.int32)
-
-    width, paired_width = (_route_tile(ids.numel(), experts, paired)[1] for paired in (False, True))
-    single = items(width)
-    return Routing(experts, m, top_k, order.to(device=device, dtype=torch.int32), single,
-                   single if width == paired_width else items(paired_width))
+    width = _route_tile(ids.numel(), experts, False)[1]
+    routing = Routing(experts, m, top_k, order.to(device=device, dtype=torch.int32),
+                      _route_items(spans, width, device), spans)
+    if paired:
+        _ = routing._paired_items
+    return routing
 
 
 _POINTERS = _WEIGHT + ("x", "a_scale", "sorted", "items", "rw", "out", "partial", "dump", "arrivals", "x_lo", "a_scale_lo")
@@ -270,13 +273,12 @@ def forward(weight, x, *, a_mode, a_scale=None, routing=None, route_weight=None,
         if e != 1:
             raise ValueError("multiple experts require routing")
         tokens, top_k = x.size(0) - 1, 1
-        sorted_ids = items = None
+        sorted_ids = None
     else:
         if routing.experts != e or routing._items.device != device:
             raise ValueError("routing experts or device differ from weights")
         tokens, top_k = routing.tokens, routing.top_k
         sorted_ids = routing._sorted
-        items = routing._items if x_lo is None else routing._paired_items
     n = tokens * top_k
     order = input_order or ("token" if weight.mode == 0 else "sorted")
     if order not in ("token", "sorted", "flat"):
@@ -308,6 +310,7 @@ def forward(weight, x, *, a_mode, a_scale=None, routing=None, route_weight=None,
         raise ValueError("sm86_regdirect needs NVIDIA sm_80+")
     paired = x_lo is not None
     rt, width = _route_tile(n, e, paired)
+    items = None if routing is None else (routing._paired_items if paired else routing._items)
     # A raw CUDA pointer reads physical storage, including for PyTorch negative views.
     x, a_scale, route_weight, x_lo, a_scale_lo = (
         _resolve_neg(t) for t in (x, a_scale, route_weight, x_lo, a_scale_lo))

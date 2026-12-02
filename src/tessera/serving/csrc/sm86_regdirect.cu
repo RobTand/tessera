@@ -2,6 +2,7 @@
 #include <stdint.h>
 
 #ifdef __CUDACC__
+#include <c10/util/Exception.h>
 #include <cuda_runtime.h>
 #include <cuda/atomic>
 #include <type_traits>
@@ -635,7 +636,7 @@ __global__ __launch_bounds__(threads, 2) void full_down(Params p) {
 }
 
 template<int Proj, int RT, bool Wide, bool Extended>
-cudaError_t launch_tile(const Params& p, bool half, bool paired, cudaStream_t stream, int* capacity) {
+cudaError_t launch_rt(const Params& p, bool half, bool paired, cudaStream_t stream, int* capacity) {
     constexpr bool wide = Wide || (RT == 4 && Extended && Proj == 1);
     if (half) return launch<Proj,RT,true,false,wide,Extended>(p, stream, capacity);
     if (paired) return launch<Proj,RT,false,false,wide,Extended,false,false,true>(p, stream, capacity);
@@ -653,14 +654,15 @@ cudaError_t dispatch(const Params& p, int rt, bool half, bool paired, cudaStream
         full_down<Extended><<<blocks, threads, full_down_smem, stream>>>(p);
         return cudaGetLastError();
     }
-    if (rt == 1) return launch_tile<Proj,1,Wide,Extended>(p, half, paired, stream, capacity);
-    if (rt == 2) return launch_tile<Proj,2,Wide,Extended>(p, half, paired, stream, capacity);
-    if (rt == 4) return launch_tile<Proj,4,Wide,Extended>(p, half, paired, stream, capacity);
+    if (rt == 1) return launch_rt<Proj,1,Wide,Extended>(p, half, paired, stream, capacity);
+    if (rt == 2) return launch_rt<Proj,2,Wide,Extended>(p, half, paired, stream, capacity);
+    if (rt == 4) return launch_rt<Proj,4,Wide,Extended>(p, half, paired, stream, capacity);
     return cudaErrorInvalidValue;
 }
 template<bool Extended>
-cudaError_t select(const Params& p, int mode, int rt, bool half, bool routed, int single_ks, bool scaled, bool paired,
-                   cudaStream_t stream, int* capacity) {
+cudaError_t launch_tile(const Params& p, int mode, int rt, bool half, bool routed, int single_ks, bool scaled, bool paired,
+                        cudaStream_t stream, int* capacity) {
+    TORCH_CHECK(!(half && p.x_lo), "x_lo requires e4m3");
     if (single_ks) return launch<2,1,true,false,false,Extended,true>(p, stream, capacity);
     if (mode == 0 && half && !routed && p.splits > 1) {
         if (rt == 1) return launch<2,1,true,false,false,Extended,false,true>(p, stream, capacity);
@@ -702,10 +704,14 @@ extern "C" int sm86_capacity(int mode, int rt, int half, int routed, int extende
     Params p{};
     p.ks = single_ks;
     p.splits = splits;
-    return (extended ? select<true> : select<false>)(p, mode, rt, half, routed, single_ks, scaled, paired, nullptr, blocks);
+    return (extended ? launch_tile<true> : launch_tile<false>)(p, mode, rt, half, routed, single_ks, scaled, paired, nullptr, blocks);
 }
 
 extern "C" int sm86_launch(const Params* p, int mode, int rt, int half, int extended, int single_ks, cudaStream_t stream) {
-    return (extended ? select<true> : select<false>)(*p, mode, rt, half, p->items, single_ks, p->a_scale, p->x_lo, stream, nullptr);
+    try {
+        return (extended ? launch_tile<true> : launch_tile<false>)(*p, mode, rt, half, p->items, single_ks, p->a_scale, p->x_lo, stream, nullptr);
+    } catch (const c10::Error&) {
+        return cudaErrorInvalidValue;
+    }
 }
 #endif

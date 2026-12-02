@@ -115,3 +115,23 @@ def test_dense_down_full_wave_geometry():
     assert rd.geometry(routes=64, **shape) == (4, 2)
     assert rd.geometry(routes=256, splits=2, **shape) == (4, 2)
     assert rd.geometry(routes=256, **dict(shape, dense_down_blocks_per_sm=1)) == (4, 1)
+
+
+def test_paired_items_are_lazy(monkeypatch):
+    from tessera import sm86_regdirect as rd
+
+    ids = torch.zeros((33, 1), dtype=torch.int32)
+    made = []
+    tensor = torch.tensor
+
+    def record(*args, **kwargs):
+        table = tensor(*args, **kwargs)
+        made.append(table)
+        return table
+
+    monkeypatch.setattr(torch, "tensor", record)
+    routing = rd.routes(ids, 1, device="cpu")
+    assert len(made) == 1
+    assert routing._paired_items.tolist() == [[0, 0, 16], [0, 16, 32], [0, 32, 33]]
+    assert routing._paired_items is made[-1]
+    assert len(made) == 2
