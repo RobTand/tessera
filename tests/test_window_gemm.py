@@ -15,6 +15,7 @@ so the tests do not depend on the CUDA extension building.
 import dataclasses
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -38,14 +39,14 @@ def _body(rows, cols, rates, seed):
     return (torch.randint(0, 1 << 16, (rows, cols), generator=g) & ((1 << rate) - 1)).to(torch.uint8)
 
 
-def _make(rows, cols, rates, *, seed=0):
+def _make(rows, cols, rates, *, seed=0, device="cuda"):
     body = _body(rows, cols, rates, seed)
     values = (torch.randn(1 << L, generator=torch.Generator().manual_seed(seed + 1))
               * 0.03).bfloat16()
-    scale = (torch.rand(rows, generator=torch.Generator().manual_seed(seed + 2)) * 2 + 0.25).cuda()
-    rep = kg.repack_window_body(body.cuda(), tuple(rates))
+    scale = (torch.rand(rows, generator=torch.Generator().manual_seed(seed + 2)) * 2 + 0.25).to(device)
+    rep = kg.repack_window_body(body.to(device), tuple(rates))
     unit = kg.WindowGemvUnit(
-        rep=rep, table=values.cuda(), scale=scale, window_bits=L,
+        rep=rep, table=values.to(device), scale=scale, window_bits=L,
         plan=kg.default_plan(rows, cols, 1), family="value",
     )
     return unit, body, values
@@ -105,6 +106,58 @@ def _tol(ref):
 
 def _mixed_rates(cols):
     return tuple(1 if c % 5 == 0 else (2 if c % 3 else 4) for c in range(cols))
+
+
+@pytest.mark.parametrize("m,blocks,expected,grid", [
+    (1, (64, 64, 64), (16, 32, 64), (5, 1)),
+    (8, (32, 16, 32), (16, 16, 32), (9, 1)),
+    (16, (64, 128, 32), (16, 32, 32), (5, 1)),
+    (17, (64, 64, 64), (64, 64, 64), (3, 1)),
+    (65, (32, 128, 32), (32, 128, 32), (2, 3)),
+])
+def test_fallback_launch(m, blocks, expected, grid):
+    unit, _, _ = _make(129, 33, (4,) * 33, device="cpu")
+    bm, bn, bk = blocks
+    prepared = wg.prepare_window_gemm(unit, block_m=bm, block_n=bn, block_k=bk)
+    with patch.object(wg._window_gemm_kernel, "run") as launch:
+        prepared(torch.zeros(m, 33, dtype=torch.bfloat16))
+    launch.assert_called_once()
+    meta = launch.call_args.kwargs
+    assert (meta["BM"], meta["BN"], meta["BK"]) == expected
+    assert meta["grid"] == grid
+
+
+@cuda
+@pytest.mark.parametrize("rows,cols", [(12288, 4096), (4096, 16384), (2048, 4096), (517, 67)])
+@pytest.mark.parametrize("family", ["value", "e4m3"])
+@pytest.mark.parametrize("m", [1, 8, 16])
+def test_fallback_bitwise_parity(rows, cols, family, m):
+    tail = rows == 517
+    rates = _mixed_rates(cols) if tail else (4,) * cols
+    make = _make if family == "value" else _make_fp8
+    unit = make(rows, cols, rates, seed=37)[0]
+    g = torch.Generator().manual_seed(m)
+    init = torch.randint(1 << L, (cols,), generator=g, dtype=torch.int32) if tail else None
+    prepared = wg.prepare_window_gemm(unit, initial_state=init, quantizer=None)
+    x = torch.randn(m, cols, generator=g).bfloat16().cuda()
+    a = None
+    if family == "e4m3":
+        x = x.to(torch.float8_e4m3fn)
+        a = torch.rand(m, generator=g).cuda()
+    actual = prepared(x, a_scale=a)
+
+    # Replay the previous launch with the same M, operands and epilogue.
+    run = wg._window_gemm_kernel.run
+
+    def previous_launch(*args, grid, BM, BN, **kwargs):
+        assert (BM, BN) == (16, 32)
+        assert grid == ((rows + 31) // 32, 1)
+        return run(*args, grid=((rows + 63) // 64, 1), BM=64, BN=64, **kwargs)
+
+    with patch.object(wg._window_gemm_kernel, "run", previous_launch):
+        previous = prepared(x, a_scale=a)
+    actual_bits, previous_bits = actual.view(torch.int16), previous.view(torch.int16)
+    assert torch.equal(actual_bits, previous_bits), f"{(actual_bits != previous_bits).sum().item()} mismatched elements"
 
 
 # --- BF16 (value family) -------------------------------------------------------
