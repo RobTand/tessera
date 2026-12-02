@@ -22,6 +22,7 @@ bf16 first only under ``round_routes=True``.  Nothing is fitted.
 import inspect
 import re
 import sys
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -125,12 +126,15 @@ def test_grouped_block_sizes(cpu_stack, prepare, field, value):
 
 
 @pytest.mark.parametrize("invalid_dtype", [torch.int32, torch.float32])
-def test_grouped_word_offsets_do_not_wrap(cpu_stack, invalid_dtype):
+def test_grouped_word_offsets_do_not_wrap(cpu_stack, invalid_dtype, tmp_path):
     width = 1 << 30
     offsets = torch.tensor([0, width, 2 * width], dtype=torch.int64)
-    # Only the rectangular shape matters. Keep the 12 GiB payload off the CPU.
-    args = dict(vars(cpu_stack), words_all=torch.empty((3, width), dtype=torch.int32,
-                                                       device="meta"),
+    # Map a sparse file. Preparation checks the extent and never reads the words.
+    path = tmp_path / "words"
+    with path.open("wb") as stream:
+        stream.truncate(3 * width * torch.int32.itemsize)
+    words = torch.from_file(str(path), size=3 * width, dtype=torch.int32).view(3, width)
+    args = dict(vars(cpu_stack), words_all=words,
                 total_words=torch.full((3,), width, dtype=torch.int32), word_off=offsets)
     prepare = wgg.prepare_grouped_window_gemm_from_soa
     assert torch.equal(prepare(**args).word_off, offsets)
@@ -143,6 +147,114 @@ def test_grouped_expert_word_count_fits_its_header():
     unit.rep.words = torch.empty(1 << 31, dtype=torch.int32, device="meta")
     with pytest.raises(GrammarError, match="total_words"):
         wgg.prepare_grouped_window_gemm([unit])
+
+
+@pytest.mark.parametrize("field", ["words_all", "table_all", "scale_all", "perm_all", "runs_all",
+                                   "init_all", "has_init", "word_off", "tile_words", "total_words", "run_off"])
+@pytest.mark.parametrize("rectangular", [False, True], ids=["flat", "rectangular"])
+def test_grouped_soa_refuses_strided_planes(cpu_stack, field, rectangular):
+    args = vars(cpu_stack).copy()
+    if rectangular:
+        args["words_all"] = args["words_all"].view(cpu_stack.experts, -1)
+        args["runs_all"] = args["runs_all"].view(cpu_stack.experts, -1, 4)
+    prepare = wgg.prepare_grouped_window_gemm_from_soa
+    assert prepare(**args).runs_all is args["runs_all"]
+    plane = args[field]
+    backing = torch.empty((*plane.shape[:-1], 2 * plane.shape[-1]), dtype=plane.dtype)
+    args[field] = backing[..., ::2].copy_(plane)
+    with pytest.raises(GrammarError, match=field):
+        prepare(**args)
+
+
+@pytest.mark.parametrize("field,invalid", [
+    ("words_all", lambda t: t[:1]),
+    ("words_all", lambda t: t.unsqueeze(0)),
+    ("total_words", lambda t: t + 1),
+    ("total_words", lambda t: -t),
+    ("tile_words", lambda t: t.zero_()),
+    ("tile_words", lambda t: t + 1),
+    ("run_off", lambda t: t + 1),
+    ("run_off", lambda t: t.float()),
+    ("run_off", lambda t: torch.tensor([0, 2, 2, 3])),
+    ("runs_all", lambda t: t.view(-1, 2)),
+    ("scale_all", lambda t: t.double()),
+    ("init_all", lambda t: torch.empty_like(t, device="meta")),
+], ids=["word-experts", "word-rank", "word-width", "word-negative", "tile-zero", "tile-width",
+        "run-bounds", "run-dtype", "run-empty-expert", "run-record-width", "scale-dtype",
+        "init-device"])
+def test_grouped_soa_refuses_invalid_rectangular_extents(cpu_stack, field, invalid):
+    args = dict(vars(cpu_stack), words_all=cpu_stack.words_all.view(cpu_stack.experts, -1))
+    prepare = wgg.prepare_grouped_window_gemm_from_soa
+    assert prepare(**args).words_all is args["words_all"]
+    args[field] = invalid(args[field].clone())
+    with pytest.raises(GrammarError, match=field):
+        prepare(**args)
+
+
+@pytest.mark.parametrize("rectangular", [False, True])
+def test_grouped_soa_run_offsets_partition_the_run_table(cpu_stack, rectangular):
+    p = cpu_stack
+    runs = p.runs_all.repeat_interleave(2, dim=0)
+    if rectangular:
+        runs = runs.view(p.experts, 2, 4)
+    args = dict(vars(p), runs_all=runs, run_off=p.run_off * 2)
+    prepare = wgg.prepare_grouped_window_gemm_from_soa
+    assert prepare(**args).runs_all is runs
+    offsets = args["run_off"].clone()
+    if rectangular:
+        offsets[1] += 1  # Still ordered, but crosses the first expert's row.
+    else:
+        offsets = offsets.float()  # Integer-valued floats cannot index a pointer.
+    with pytest.raises(GrammarError, match="run_off"):
+        prepare(**(args | {"run_off": offsets}))
+
+
+@pytest.mark.parametrize("field", ["codes_all", "native_all", "scale_plane_all", "scale_lut_all", "global_all"])
+def test_grouped_soa_refuses_strided_family_planes(cpu_stack, field):
+    p = cpu_stack
+    e, states = p.experts, 1 << p.window_bits
+    args = dict(vars(p), family="e4m3", codes_all=torch.zeros(e, states, dtype=torch.uint8),
+                native_all=torch.zeros(e, 256, dtype=torch.uint8))
+    if field in ("scale_plane_all", "scale_lut_all", "global_all"):
+        args.update(family="e2m1", scale_plane_all=torch.zeros(e, p.rows * p.cols // 32, dtype=torch.uint8),
+                    scale_lut_all=torch.zeros(e, 16, dtype=torch.uint8), global_all=torch.ones(e))
+    prepare = wgg.prepare_grouped_window_gemm_from_soa
+    assert getattr(prepare(**args), field) is args[field]
+    plane = args[field]
+    backing = torch.empty((*plane.shape[:-1], 2 * plane.shape[-1]), dtype=plane.dtype)
+    with pytest.raises(GrammarError, match=field):
+        prepare(**(args | {field: backing[..., ::2].copy_(plane)}))
+
+
+@pytest.mark.parametrize("preserve", [False, True])
+@pytest.mark.parametrize("operand", ["routing_weights", "x", "expert_ids", "a_scale", "table_all"])
+def test_grouped_refuses_overlapping_out(cpu_stack, preserve, operand):
+    p = cpu_stack
+    if operand == "a_scale":
+        unit = Expert(16, 16, (4,) * 16, 7, device="cpu", family="e4m3").unit
+        p = wgg.prepare_grouped_window_gemm([unit], quantizer=None)
+    x_dtype = torch.float8_e4m3fn if operand == "a_scale" else torch.bfloat16
+    args = dict(x=torch.zeros((1, p.cols), dtype=x_dtype),
+                expert_ids=torch.zeros((1, 1), dtype=torch.int32),
+                routing_weights=torch.ones((1, 1), dtype=torch.float32))
+    if operand == "a_scale":
+        args["a_scale"] = torch.ones(1)
+    plane = p.table_all if operand == "table_all" else args[operand]
+    out_dtype = torch.bfloat16 if preserve else torch.float32
+    backing = torch.full((plane.nbytes + 4 * p.rows + 8,), 113, dtype=torch.uint8)
+    view = backing[4:4 + plane.nbytes].view(plane.dtype).view(plane.shape).copy_(plane)
+    if operand == "table_all":
+        p = replace(p, table_all=view)
+    else:
+        args[operand] = view
+    shape = (1, 1, p.rows) if preserve else (1, p.rows)
+    out = backing.view(out_dtype)[4 // out_dtype.itemsize - 1:][:p.rows].view(shape)
+    before = backing.clone()
+    with patch.object(wgg._grouped_window_gemm_kernel, "run") as launch:
+        with pytest.raises(GrammarError, match=f"out overlaps {operand}"):
+            p(**args, out=out, preserve=preserve)
+    launch.assert_not_called()
+    assert torch.equal(backing, before)
 
 
 def test_grouped_e4m3_launch_dispatch_fp16_vs_native(cpu_stack, monkeypatch):

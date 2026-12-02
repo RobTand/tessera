@@ -76,6 +76,7 @@ from .window_geometry import TILE_ROWS, require_block_sizes
 from .window_gemm import (
     _decode_e4m3_bytes,
     _load_activation_tile,
+    _require_disjoint_out,
     e4m3_fp16_lut,
     prepare_window_gemm,
     uses_fp16_e4m3_operands,
@@ -98,9 +99,9 @@ def _grouped_window_gemm_kernel(
     MUL_WEIGHT: tl.constexpr, ROUTE_INPUT: tl.constexpr,
     ROUND_ROUTES: tl.constexpr,
 ):
-    e = tl.program_id(0)
-    pid_n = tl.program_id(1)
-    pid_m = tl.program_id(2)
+    e = tl.program_id(0).to(tl.int64)
+    pid_n = tl.program_id(1).to(tl.int64)
+    pid_m = tl.program_id(2).to(tl.int64)
 
     start = tl.load(offset_ptr + e)
     end = tl.load(offset_ptr + e + 1)
@@ -109,20 +110,20 @@ def _grouped_window_gemm_kernel(
         pos = start + pid_m * BM + tl.arange(0, BM)
         live_tok = pos < end
         safe_pos = tl.minimum(pos, P - 1)
-        flat = tl.load(flat_ptr + safe_pos, mask=live_tok, other=0)
+        flat = tl.load(flat_ptr + safe_pos, mask=live_tok, other=0).to(tl.int64)
         tok = flat // top_k
         rw = tl.load(rw_ptr + safe_pos, mask=live_tok, other=0.0)
 
         n0 = pid_n * BN
         g = n0 // TILE
-        t = n0 - g * TILE
+        t = (n0 % TILE).to(tl.int32)
         offs_n = n0 + tl.arange(0, BN)
         live_n = offs_n < rows
 
-        word_off = tl.load(word_off_ptr + e)
+        word_off = tl.load(word_off_ptr + e).to(tl.int64)
         tile_words = tl.load(tile_words_ptr + e)
         total_words = tl.load(total_words_ptr + e)
-        run_off = tl.load(run_off_ptr + e)
+        run_off = tl.load(run_off_ptr + e).to(tl.int64)
         n_runs = tl.load(run_off_ptr + e + 1) - run_off
         has_init = tl.load(has_init_ptr + e)
         words = words_all + word_off
@@ -131,10 +132,11 @@ def _grouped_window_gemm_kernel(
         acc = tl.zeros((BM, BN), dtype=tl.float32)
 
         for r in range(n_runs):
-            rate = tl.load(runs_all + (run_off + r) * 4 + 0)
-            col0 = tl.load(runs_all + (run_off + r) * 4 + 1)
-            ncols = tl.load(runs_all + (run_off + r) * 4 + 2)
-            word0 = tl.load(runs_all + (run_off + r) * 4 + 3)
+            run = runs_all + (run_off + r) * 4
+            rate = tl.load(run)
+            col0 = tl.load(run + 1)
+            ncols = tl.load(run + 2).to(tl.int64)
+            word0 = tl.load(run + 3)
             CHUNK = 16 * rate
             tile_base = g * tile_words + word0
 
@@ -146,8 +148,7 @@ def _grouped_window_gemm_kernel(
                 base = tile_base + offs_k * CHUNK
 
                 qq = (t + 1 + rows_v) * rate
-                length = tl.where(has_init != 0, L,
-                                  tl.minimum(qq + g * TILE * rate, L))
+                length = tl.where((has_init != 0) | (g > 0), L, tl.minimum(qq, L))
                 qb = qq - L
                 neg = qb < 0
                 wi = tl.where(neg, -1, qb >> 5)
@@ -294,8 +295,6 @@ class PreparedGroupedWindowGemm:
             raise GrammarError("expert_ids and routing_weights must share [T, top_k]")
         if expert_ids.device != self.device or routing_weights.device != self.device:
             raise GrammarError("routing tensors must live on the compute device")
-        if routing_weights.dtype != torch.float32:
-            routing_weights = routing_weights.float()
         t_tokens, top_k = expert_ids.shape
         if preserve and route_input:
             raise GrammarError(
@@ -312,6 +311,7 @@ class PreparedGroupedWindowGemm:
             shape = (0, top_k, self.rows) if preserve else (0, self.rows)
             return torch.empty(shape, dtype=torch.bfloat16, device=self.device)
 
+        input_scale = a_scale
         if self.family == "value":
             if x.dtype != torch.bfloat16 or a_scale is not None:
                 raise GrammarError("the value family takes a bf16 x and no activation scale")
@@ -356,40 +356,31 @@ class PreparedGroupedWindowGemm:
         if ids.dtype not in (torch.int32, torch.int64):
             raise GrammarError("expert_ids must be int32 or int64")
         ids = ids.to(torch.int64)
-        rw = routing_weights.reshape(-1).contiguous()
         p = int(ids.numel())
+        shape = (t_tokens, top_k, self.rows) if preserve else (t_tokens, self.rows)
+        dtype = torch.bfloat16 if preserve else torch.float32
+        result = torch.empty(shape, dtype=dtype, device=self.device) if out is None else out
+        fp8_as_f16 = fp8 and uses_fp16_e4m3_operands(self.device)
+        e4m3_lut = e4m3_fp16_lut(self.device) if fp8_as_f16 else self.scale_all
+        if out is not None:
+            if out.shape != shape or out.dtype != dtype or out.device != self.device:
+                raise GrammarError(f"out must be {dtype} {shape} on {self.device}")
+            if not out.is_contiguous():
+                raise GrammarError("out must be contiguous for row-major output")
+            _require_disjoint_out(out, self, x=x, expert_ids=expert_ids, routing_weights=routing_weights,
+                                  a_scale=input_scale, xq=xq, activation_scale=a_scale, e4m3_lut=e4m3_lut)
 
-        if preserve:
-            result = (torch.empty(t_tokens, top_k, self.rows, dtype=torch.bfloat16,
-                                  device=self.device) if out is None else out)
-            if result.shape != (t_tokens, top_k, self.rows) \
-                    or result.dtype != torch.bfloat16 or result.device != self.device:
-                raise GrammarError(
-                    f"out must be bf16 [{t_tokens}, {top_k}, {self.rows}] on {self.device}"
-                )
-            if not result.is_contiguous():
-                raise GrammarError("out must be contiguous; the kernel writes row-major")
-        else:
-            result = (torch.zeros(t_tokens, self.rows, dtype=torch.float32, device=self.device)
-                      if out is None else out)
-            if result.shape != (t_tokens, self.rows) or result.dtype != torch.float32 \
-                    or result.device != self.device:
-                raise GrammarError(f"out must be fp32 [{t_tokens}, {self.rows}] on {self.device}")
-            if not result.is_contiguous():
-                raise GrammarError("out must be contiguous; the kernel accumulates row-major")
-            result.zero_()          # overwrite semantics: the caller's buffer is consumed
-
+        order = torch.argsort(ids, stable=True)
+        rw_sorted = routing_weights.float().reshape(-1)[order].contiguous()
+        if not preserve:
+            result.zero_()
         if p:
             counts = torch.zeros(self.experts, dtype=torch.int32, device=self.device)
             counts.scatter_add_(0, ids, torch.ones_like(ids, dtype=torch.int32))
             offsets = torch.zeros(self.experts + 1, dtype=torch.int32, device=self.device)
             offsets[1:] = torch.cumsum(counts, 0)
-            order = torch.argsort(ids, stable=True)
             flat_sorted = order.to(torch.int32).contiguous()
-            rw_sorted = rw[order].contiguous()
-            fp8_as_f16 = fp8 and uses_fp16_e4m3_operands(self.device)
             xq_in = xq.view(torch.uint8) if fp8_as_f16 else xq
-            e4m3_lut = e4m3_fp16_lut(self.device) if fp8_as_f16 else self.scale_all
             grid = (self.experts, triton.cdiv(self.rows, self.block_n),
                     triton.cdiv(p, self.block_m))
             _grouped_window_gemm_kernel[grid](
@@ -462,75 +453,74 @@ def prepare_grouped_window_gemm_from_soa(
             "the scale plane, table and global are the e2m1 family's scale and only its: "
             f"family {family!r} got plane={scale_plane_all is not None}, "
             f"table={scale_lut_all is not None}, global={global_all is not None}")
-    for name, t, shape in (("word_off", word_off, (experts,)),
-                           ("tile_words", tile_words, (experts,)),
-                           ("total_words", total_words, (experts,)),
-                           ("run_off", run_off, (experts + 1,)),
-                           ("has_init", has_init, (experts,))):
-        if tuple(t.shape) != shape:
-            raise GrammarError(f"{name} must be [{shape[0]}], got {tuple(t.shape)}")
-    if word_off.dtype not in (torch.int32, torch.int64):
-        raise GrammarError(f"word_off must hold int32 or int64 word offsets, got {word_off.dtype}")
-    if words_all.dim() == 1:
-        # A mixed per-unit stack (#967): one flat int32 word stream and one
-        # flat run table, each expert's slice the exact place its loader
-        # declared.  The kernel indexes words/runs through word_off/run_off
-        # already; what is new here is only accepting non-uniform offsets --
-        # bound to the per-expert totals, so a hole or an overlap refuses by
-        # name instead of reading one expert's words as another's.
-        if int(word_off[0]) != 0:
-            raise GrammarError("word_off must start at expert 0's first word: 0")
-        ends = word_off[:-1].to(torch.int64) + total_words[:-1].to(torch.int64)
-        if not bool((ends == word_off[1:].to(torch.int64)).all()) \
-                or int(word_off[-1]) + int(total_words[-1]) != int(words_all.numel()):
-            raise GrammarError(
-                "word_off must be each expert's exact place in the flat word stream: "
-                "word_off[e + 1] == word_off[e] + total_words[e], ending at the stream's "
-                f"{int(words_all.numel())} word(s)")
-        runs_rows = int(runs_all.reshape(-1, 4).shape[0])
-        if int(run_off[0]) != 0 or int(run_off[-1]) != runs_rows:
-            raise GrammarError(
-                f"run_off must bound the flat run table: 0 to {runs_rows} run(s)")
-        if not bool((run_off[1:] > run_off[:-1]).all()):
-            raise GrammarError("run_off must give every expert a positive, ordered run range")
-    else:
-        word_width = int(words_all.shape[1])
-        expected_off = torch.arange(experts, device=word_off.device, dtype=torch.int64) * word_width
-        if not bool((word_off == expected_off).all()):
-            raise GrammarError("word_off must be the uniform per-expert word stride")
-    shapes = [("perm_all", perm_all, (experts, cols)), ("init_all", init_all, (experts, cols))]
-    if not e2m1:
-        shapes.insert(0, ("scale_all", scale_all, (experts, rows)))
-    for name, t, shape in shapes:
-        if tuple(t.shape) != shape:
-            raise GrammarError(f"{name} must be {shape}, got {tuple(t.shape)}")
+    if experts <= 0:
+        raise GrammarError("a grouped stack needs at least one expert")
+    if e2m1 and (rows % 2 or cols % 16):
+        raise GrammarError(f"e2m1 requires even rows and whole 16-column scale groups, got {rows} x {cols}")
+
+    def plane(name, tensor, dtypes, shape=None):
+        if (not isinstance(tensor, torch.Tensor) or tensor.device != words_all.device
+                or tensor.dtype not in dtypes or not tensor.is_contiguous()):
+            raise GrammarError(f"{name} must be contiguous on {words_all.device} with dtype in {dtypes}")
+        if shape is not None and tensor.shape != shape:
+            raise GrammarError(f"{name} must have shape {shape}, got {tuple(tensor.shape)}")
+
+    i32 = (torch.int32,)
+    offsets = (torch.int32, torch.int64)
+    u8 = (torch.uint8,)
+    plane("words_all", words_all, i32)
+    plane("runs_all", runs_all, i32)
+    plane("word_off", word_off, offsets, (experts,))
+    plane("run_off", run_off, offsets, (experts + 1,))
+    plane("tile_words", tile_words, i32, (experts,))
+    plane("total_words", total_words, i32, (experts,))
+    plane("has_init", has_init, i32, (experts,))
+    plane("init_all", init_all, i32, (experts, cols))
+    plane("perm_all", perm_all, i32, (experts, cols))
+    states = (experts, 1 << window_bits)
+    # Some E4M3 callers pass an empty byte tensor for the unused value table.
+    table_types = (torch.bfloat16,) if family == "value" else (torch.bfloat16, torch.uint8)
+    plane("table_all", table_all, table_types, states if family == "value" else None)
+    plane("codes_all", codes_all, u8, None if family == "value" else states)
+    plane("native_all", native_all, u8, (experts, 256) if family == "e4m3" else None)
+    plane("scale_all", scale_all, (torch.float32,), None if e2m1 else (experts, rows))
     if e2m1:
-        if rows % 2 or cols % 16:
-            raise GrammarError(
-                f"an E2M1x2 stack is whole tuples over whole 16-column scale groups: rows "
-                f"{rows} must be even and cols {cols} a multiple of 16")
-        for name, t, shape, dtype in (
-                ("codes_all", codes_all, (experts, 1 << window_bits), torch.uint8),
-                # two rows' nibbles per byte for each 16-column group
-                ("scale_plane_all", scale_plane_all, (experts, rows * (cols // 16) // 2),
-                 torch.uint8),
-                ("scale_lut_all", scale_lut_all, (experts, 16), torch.uint8),
-                ("global_all", global_all, (experts,), torch.float32)):
-            if tuple(t.shape) != shape or t.dtype != dtype:
-                raise GrammarError(
-                    f"{name} must be {dtype} {shape}, got {t.dtype} {tuple(t.shape)}")
-    elif family == "value":
-        if tuple(table_all.shape) != (experts, 1 << window_bits) or table_all.dtype != torch.bfloat16:
-            raise GrammarError(
-                f"table_all must be bf16 [E, {1 << window_bits}], got "
-                f"{table_all.dtype} {tuple(table_all.shape)}")
+        plane("scale_plane_all", scale_plane_all, u8, (experts, rows * (cols // 16) // 2))
+        plane("scale_lut_all", scale_lut_all, u8, (experts, 16))
+        plane("global_all", global_all, (torch.float32,), (experts,))
+
+    if bool((total_words < 0).any()):
+        raise GrammarError("total_words must be non-negative for every expert")
+    if bool(((tile_words <= 0) | (tile_words > total_words)).any()):
+        raise GrammarError("tile_words must be positive and fit within total_words for every expert")
+    if words_all.ndim == 1:
+        # Compare boundaries with a 64-bit prefix sum, including the final end.
+        ends = total_words.cumsum(0, dtype=torch.int64)
+        if int(word_off[0]) or not torch.equal(word_off[1:], ends[:-1]) or int(ends[-1]) != words_all.numel():
+            raise GrammarError("word_off must partition the flat words_all stream by total_words")
     else:
-        if tuple(codes_all.shape) != (experts, 1 << window_bits) or codes_all.dtype != torch.uint8:
-            raise GrammarError("codes_all must be uint8 [E, 2^L]")
-        if tuple(native_all.shape) != (experts, 256) or native_all.dtype != torch.uint8:
-            raise GrammarError("native_all must be uint8 [E, 256]")
-        if uses_fp16_e4m3_operands(words_all.device):
-            e4m3_fp16_lut(words_all.device)
+        if words_all.ndim != 2 or words_all.shape[0] != experts:
+            raise GrammarError("words_all must be flat or have shape [experts, word_width]")
+        width = words_all.shape[1]
+        if bool((total_words > width).any()):
+            raise GrammarError("total_words exceeds the words_all width for an expert")
+        expected = torch.arange(experts, dtype=torch.int64, device=words_all.device) * width
+        if not torch.equal(word_off, expected):
+            raise GrammarError("word_off must be the uniform per-expert word stride")
+
+    if runs_all.ndim not in (2, 3) or runs_all.shape[-1] != 4:
+        raise GrammarError("runs_all must have shape [R, 4] or [experts, R, 4]")
+    if runs_all.ndim == 3 and runs_all.shape[0] != experts:
+        raise GrammarError("runs_all must have one rectangular run table per expert")
+    if int(run_off[0]) or int(run_off[-1]) != runs_all.numel() // 4:
+        raise GrammarError("run_off must bound the full runs_all table")
+    if not bool((run_off[1:] > run_off[:-1]).all()):
+        raise GrammarError("run_off must give every expert a positive, ordered run range")
+    if runs_all.ndim == 3 and not bool((run_off.diff() == runs_all.shape[1]).all()):
+        raise GrammarError("run_off must match the runs_all stride between experts")
+
+    if family == "e4m3" and uses_fp16_e4m3_operands(words_all.device):
+        e4m3_fp16_lut(words_all.device)
     return PreparedGroupedWindowGemm(
         words_all=words_all, table_all=table_all, codes_all=codes_all, native_all=native_all,
         scale_all=scale_all, runs_all=runs_all, init_all=init_all, has_init=has_init,
