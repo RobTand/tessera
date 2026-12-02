@@ -30,7 +30,7 @@ import shlex
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from evidence import (HANDWRITTEN, PACKAGES, ROOT, Evidence, is_test, is_test_side,  # noqa: E402
+from evidence import (CONTRACT, HANDWRITTEN, PACKAGES, ROOT, Evidence, is_test, is_test_side,  # noqa: E402
                       package_of, repository_files)
 from graph import CONFTEST, Graph, strongly_connected  # noqa: E402
 
@@ -42,7 +42,6 @@ GLOB_EXCLUDE = ['**/BUILD.bazel', 'bazel-*/**', '*bazel-remote-grpc.log', '*exec
 # Files longer than this on hosted runners are split across Bazel test shards.
 SHARD_SECONDS = 40.0
 MAX_SHARDS = 8
-CONTRACT = 'src/tessera/serving/runtime_contract.json'
 CONTRACT_PATH = re.compile(r'[\w.-]+(?:/[\w.-]+)+')
 LANES = ('torch', 'bytes')
 DURATIONS = 'tools/ci/gate_durations.json'
