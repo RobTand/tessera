@@ -138,18 +138,20 @@ def routes(expert_ids, experts, *, device):
     if expert_ids.ndim != 2 or expert_ids.dtype not in (torch.int32, torch.int64):
         raise ValueError("expert_ids needs integer shape [tokens, top_k]")
     m, top_k = expert_ids.shape
-    if not 0 < expert_ids.numel() <= 2**31 - 1 or not 0 < top_k <= experts:
-        raise ValueError("invalid route count or top_k")
+    if not 0 < expert_ids.numel() <= 2**31 - 1 or not 0 < top_k <= operator.index(experts) <= 2**31 - 1:
+        raise ValueError("invalid route count, expert count or top_k")
     ids = expert_ids.detach().cpu().flatten()
-    if ids.min() < 0 or ids.max() >= experts:
+    keys, order = ids.sort(stable=True)
+    if keys[0] < 0 or keys[-1] >= experts:
         raise ValueError("expert_ids outside expert range")
     sb = 8 * _route_tiles(ids.numel(), experts)
     tasks, first = [], 0
-    for e, count in enumerate(ids.bincount(minlength=experts).tolist()):
+    active, counts = keys.unique_consecutive(return_counts=True)
+    for e, count in zip(active.tolist(), counts.tolist()):
         end = first + count
         tasks.extend((e, pos, min(end, pos + sb)) for pos in range(first, end, sb))
         first = end
-    return Routing(experts, m, top_k, ids.argsort(stable=True).to(device=device, dtype=torch.int32),
+    return Routing(experts, m, top_k, order.to(device=device, dtype=torch.int32),
                    torch.tensor(tasks, device=device, dtype=torch.int32))
 
 

@@ -90,6 +90,21 @@ def test_geometry():
         rd.geometry(routes=1, experts=1, rows=128, ks=2, sms=68, splits=3)
 
 
+def test_route_count_bounds():
+    from tessera import sm86_regdirect as rd
+
+    ids = torch.tensor([[4], [1], [4]])
+    routing = rd.routes(ids, 8, device="cpu")
+    assert routing._sorted.tolist() == [1, 0, 2]
+    assert routing._items.tolist() == [[1, 0, 1], [4, 1, 3]]
+    with pytest.raises(ValueError, match="expert count"):
+        rd.routes(ids, 2**63, device="cpu")
+    with pytest.raises(ValueError, match="route count"):
+        rd.routes(ids[:0], 8, device="cpu")
+    last = 2**31 - 2
+    assert rd.routes(torch.tensor([[last]]), last + 1, device="cpu")._items.tolist() == [[last, 0, 1]]
+
+
 def test_dense_down_full_wave_geometry():
     from tessera import sm86_regdirect as rd
 
