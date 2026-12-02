@@ -1080,6 +1080,7 @@ ts_py_library(
         "rdna_regdirect_a4.py",
     ],
     data = [
+        "serving/csrc/rdna_quant.cuh",
         "serving/csrc/rdna_regdirect_a4.cu",
         "serving/csrc/rdna_regdirect_a4.cuh",
         "serving/csrc/rdna_regdirect_common.cuh",
