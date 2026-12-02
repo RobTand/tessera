@@ -178,7 +178,7 @@ def test_routed_native_owner_includes_bundles_tables_and_static_scales():
     from tessera.serving import nvfp4_moe_route, residency
     from tessera import routed_fused_e2m1 as native
     from test_serving_nvfp4_moe_route import _stack
-    from tessera.compact_prep import parse_compact_wire
+    from tessera.unit_artifact import parse_compact_wire
     from tessera.fused import parse_fused
     from tessera.native_window_moe import WindowUnitAxis
     from window_lut_reference import prepare_reference

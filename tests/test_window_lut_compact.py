@@ -20,6 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from window_pack_reference import pack_bitstream  # noqa: E402
 
 from tessera.errors import GrammarError  # noqa: E402
+from tessera.unit_artifact import parse_compact_wire  # noqa: E402
 
 cuda = pytest.mark.skipif(not torch.cuda.is_available(),
                           reason="the compact window repack is a CUDA path")
@@ -96,7 +97,7 @@ def _assert_matches(unit, ref, where):
 def test_whole_unit_matches_the_reader(q256, window_bits):
     """One-run ([4], [8]) and two-run ([1,2], [3,4], [5,6]) tables, at the
     recipe's L=12 and at L=14."""
-    from tessera.compact_prep import parse_compact_wire, prepare_window_lut_compact
+    from tessera.compact_prep import prepare_window_lut_compact
     from tessera.unit_artifact import parse_unit_artifact
 
     blob = _encoded(q256, window_bits, seed=q256 + window_bits)
@@ -115,7 +116,7 @@ def test_tp2_cuts_match_the_sliced_reader(axis, q256):
     """TP2 row and column cuts: the compact prep equals the materialising
     reader's shard, and rank 1's row cut carries the sliced unit's own
     window state before its first tuple."""
-    from tessera.compact_prep import parse_compact_wire, prepare_window_lut_compact
+    from tessera.compact_prep import prepare_window_lut_compact
     from tessera.serving.sharding import shard_parsed_roles
     from tessera.unit_artifact import parse_unit_artifact
 
@@ -136,7 +137,7 @@ def test_tp2_cuts_match_the_sliced_reader(axis, q256):
 def test_refuses_what_it_does_not_read():
     """A TCQ body and a CHANNEL-plane window unit are refused by name."""
     from tessera.alphabet import E4M3_GRID
-    from tessera.compact_prep import parse_compact_wire, prepare_window_lut_compact
+    from tessera.compact_prep import prepare_window_lut_compact
     from tessera.export import encode_linear_planes
     from tessera.manifest import BodyKind, ScalePlaneKind
 

@@ -78,7 +78,8 @@ from typing import List, Optional, Sequence
 
 import torch
 
-from ..compact_prep import DENSE_WINDOW_RATE_MAX, CompactWire, prepare_window_compact
+from ..compact_prep import DENSE_WINDOW_RATE_MAX, prepare_window_compact
+from ..unit_artifact import CompactWire
 from .scheme import (FUSED_WINDOW_DENSE_SYMBOL, ROUTES, TESSERA_BF16, TESSERA_FP8,
                      WINDOW_GEMM_SYMBOL)
 from .sharding import AXIS_ROWS, ShardPlan

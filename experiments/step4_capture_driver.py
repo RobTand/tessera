@@ -60,7 +60,7 @@ from step4_route_qualification import (  # noqa: E402
     DENSE_LAUNCHES, QUALIFICATION_SCHEMA, QualificationRefused, qualify_dispatch,
     qualify_native_route, refusal_record, expected_module_kinds)
 
-#: ``lane.TESSERA_MODE_ENV``: the residency the configuration binds into the
+#: ``scheme.TESSERA_MODE_ENV``: the residency the configuration binds into the
 #: container; the driver reads the same variable the plugin latches.
 SERVE_MODE_ENV = "TESSERA_SERVE_MODE"
 

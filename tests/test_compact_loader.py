@@ -35,6 +35,7 @@ import torch
 import box_artifacts
 
 from tessera.errors import GrammarError
+from tessera.unit_artifact import parse_compact_wire
 
 cuda = pytest.mark.skipif(not torch.cuda.is_available(),
                           reason="the compact plane packers are CUDA paths")
@@ -141,7 +142,7 @@ def _legacy(name: str) -> bytes:
 def test_compact_span2_refusals_are_the_packers(name, message):
     """The compact span-2 path refuses the same units, in the same words,
     before any device work -- so the refusal is testable without a GPU."""
-    from tessera.compact_prep import parse_compact_wire, prepare_span2_compact
+    from tessera.compact_prep import prepare_span2_compact
     from tessera.unit_artifact import parse_unit_artifact
 
     blob = _legacy(name)
@@ -160,7 +161,7 @@ def test_compact_span2_refusal_matches_the_packer_on_the_release_unit():
     """The exact sentence ``prepare_span2_planes`` raises for the RELEASE
     unit, from the compact path's own call."""
     from tessera import lane_planes as lp
-    from tessera.compact_prep import parse_compact_wire, prepare_span2_compact
+    from tessera.compact_prep import prepare_span2_compact
 
     blob = _legacy("e2m1-768-release256-256c.tessera")
     wire = parse_compact_wire(blob, device="cpu")
@@ -242,7 +243,7 @@ def test_encoded_span2_unit_matches_the_packer_at_every_rank(axis, tp):
     rank's compact planes equal ``prepare_span2_planes`` on the shard the
     route would have cut."""
     from tessera.alphabet import E2M1_GRID, tuple_grid
-    from tessera.compact_prep import parse_compact_wire, prepare_span2_compact
+    from tessera.compact_prep import prepare_span2_compact
     from tessera.export import encode_linear_planes
 
     rows, cols = 128, 512
@@ -271,7 +272,7 @@ def _old_whole(blob, name, device="cuda"):
 def test_encoded_span2_unit_matches_the_packer_whole():
     """The whole unit, no cut: the rank-0 identity case (no INITIAL_STATE)."""
     from tessera.alphabet import E2M1_GRID, tuple_grid
-    from tessera.compact_prep import parse_compact_wire, prepare_span2_compact
+    from tessera.compact_prep import prepare_span2_compact
     from tessera.export import encode_linear_planes
 
     rows, cols = 128, 512
@@ -319,7 +320,7 @@ def test_actual_a4_wire_tp2_both_rank_shapes_are_byte_equal(
     in the select pad and is only equal if the packed-tail replay produced the
     parent's own state.
     """
-    from tessera.compact_prep import parse_compact_wire, prepare_span2_compact
+    from tessera.compact_prep import prepare_span2_compact
     from tessera.fused import parse_fused
 
     blob = _a4_wire_blob(projection)
@@ -434,7 +435,7 @@ def test_window_compact_layout_is_general_over_rates(q256):
     the population they share.
     """
     from tessera.alphabet import BF16_GRID
-    from tessera.compact_prep import parse_compact_wire, prepare_window_compact
+    from tessera.compact_prep import prepare_window_compact
     from tessera.kernel_window_gemv import reference_states
     from tessera.unit_artifact import parse_unit_artifact
 
@@ -480,7 +481,7 @@ def test_window_compact_scratch_repack_reuses_one_buffer(cut):
     from 2 MiB small-pool segments and cannot open a 20 MiB slab.
     """
     from tessera.alphabet import BF16_GRID
-    from tessera.compact_prep import parse_compact_wire, prepare_window_compact
+    from tessera.compact_prep import prepare_window_compact
 
     small_pool_bound = 1 << 20  # c10 CUDACachingAllocator kSmallSize
     rows, cols = 2048, 4096
@@ -547,7 +548,7 @@ def test_actual_bf16_r7_wire_tp2_cuts_tile_and_history(tensor, rows, columns):
     ``slicing.slice_unit``'s ``initial_state`` -- computed by the reference
     reader, not by this loader.
     """
-    from tessera.compact_prep import parse_compact_wire, prepare_window_compact
+    from tessera.compact_prep import prepare_window_compact
     from tessera.fused import parse_fused
     from tessera.serving.sharding import shard_parsed_roles
     from tessera.unit_artifact import parse_unit_artifact
@@ -631,7 +632,7 @@ def test_window_compact_whole_unit_is_the_repacked_layout(family, grid_name):
     from tessera import kernel_window_gemv as kg
     from tessera.alphabet import BF16_GRID, E4M3_GRID
     from tessera.bf16_route import window_table_values
-    from tessera.compact_prep import parse_compact_wire, prepare_window_compact
+    from tessera.compact_prep import prepare_window_compact
     from tessera.unit_artifact import parse_unit_artifact
 
     rows, cols = 128, 512
@@ -678,7 +679,7 @@ def test_window_compact_matches_the_packaged_unit_preparers(family, grid_name):
     from tessera import kernel_window_gemv as kg
     from tessera.alphabet import BF16_GRID, E4M3_GRID
     from tessera.bf16_route import window_table_values
-    from tessera.compact_prep import parse_compact_wire, prepare_window_compact
+    from tessera.compact_prep import prepare_window_compact
     from tessera.unit_artifact import parse_unit_artifact
 
     try:
@@ -715,7 +716,7 @@ def test_window_compact_tp_cuts_match_the_reference_repack(family, grid_name, ax
     sliced unit, the row scale is the sliced one, and the row cut's
     ``initial_state`` is the shard's own register -- rank 1 is nonzero."""
     from tessera.alphabet import BF16_GRID, E4M3_GRID
-    from tessera.compact_prep import parse_compact_wire, prepare_window_compact
+    from tessera.compact_prep import prepare_window_compact
 
     rows, cols = 256, 512
     grid = E4M3_GRID if grid_name == "E4M3" else BF16_GRID
@@ -754,7 +755,7 @@ def test_window_compact_carries_no_multiple_of_16_rule(M):
     GEMM's tail rows read."""
     from tessera import kernel_window_gemv as kg
     from tessera.alphabet import E4M3_GRID
-    from tessera.compact_prep import parse_compact_wire, prepare_window_compact
+    from tessera.compact_prep import prepare_window_compact
 
     blob = _encoded_window(128, 512, E4M3_GRID, seed=57)
     wire = parse_compact_wire(blob, device="cuda", name="w")
@@ -803,7 +804,7 @@ def test_window_compact_row_cut_requires_history_at_construction():
 def test_window_compact_refuses_a_non_channel_plane_by_name():
     """The packaged window unit is the CHANNEL plane; a LUT-plane window unit
     (research lane) is refused by the plane's name, not silently served."""
-    from tessera.compact_prep import parse_compact_wire, prepare_window_compact
+    from tessera.compact_prep import prepare_window_compact
 
     blob = _legacy("e2m1x2-640-window-lut-256c.tessera")
     wire = parse_compact_wire(blob, device="cuda", name="w")

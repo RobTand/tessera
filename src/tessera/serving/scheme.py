@@ -80,7 +80,18 @@ for family, builder, symbol in (
 ):
     ROUTES[family].update(builder=builder, gemm_symbol=symbol)
 
+#: The residency a serve declares (``lane.serve_mode``). Here, not in ``lane``,
+#: because the routes and the contract read it and ``lane`` dispatches to them.
+TESSERA_MODE_ENV = "TESSERA_SERVE_MODE"
+MODE_RESIDENT = "resident"
+MODE_STREAMED = "streamed"
+MODES = (MODE_RESIDENT, MODE_STREAMED)
+
 __all__ = [
+    "TESSERA_MODE_ENV",
+    "MODE_RESIDENT",
+    "MODE_STREAMED",
+    "MODES",
     "NVFP4_ACTIVATION_CONTRACT",
     "e2m1_shape_reason",
     "e2m1_expert_rate_reason",
@@ -167,23 +178,10 @@ TESSERA_SCHEME_KEY = "family"
 #: method that would read the wrong tensor rank.
 #: The names live in the core ``tessera.structure`` module, which ``export`` and
 #: ``cached_unit`` read without importing this plugin layer.
-from ..structure import STRUCTURE_DENSE, STRUCTURE_ROUTED_MOE, STRUCTURES  # noqa: E402,F401
+#: The expert groups live there too: ``expert_classes`` reads them below this layer.
+from ..structure import (  # noqa: E402,F401
+    MOE_GROUP_ROLES, MOE_GROUP_SHARDS, MOE_GROUPS, STRUCTURE_DENSE, STRUCTURE_ROUTED_MOE, STRUCTURES)
 
-#: THE TWO EXPERT GROUPS, AND WHY THERE ARE EXACTLY TWO.  vLLM's
-#: ``RoutedExperts`` holds an expert's gate and up in ONE ``w13`` matrix
-#: (gate at rows ``[0:N]``, up at ``[N:2N]`` -- ``RoutedExperts._load_w13``
-#: narrows on ``shard_id``) and its down alone in ``w2``.  A Tessera MoE
-#: checkpoint therefore writes one fused container per projection per expert.
-#: The group's containers stack into the tile the kernel reads, with the same
-#: members in the same order.  ``MOE_GROUP_SHARDS`` is the runtime's own
-#: shard vocabulary for each group, in the row order the group stacks; a
-#: producer reads the order off this table instead of restating it.
-MOE_GROUPS = ("w13", "w2")
-MOE_GROUP_SHARDS: dict[str, tuple[str, ...]] = {"w13": ("w1", "w3"), "w2": ("w2",)}
-#: How many projection containers each group holds. DERIVED from the shard table,
-#: never a second literal: the members of a group are exactly the shards the
-#: runtime loads into it.
-MOE_GROUP_ROLES: dict[str, int] = {g: len(s) for g, s in MOE_GROUP_SHARDS.items()}
 #: The canonical wire role for each runtime shard. Source checkpoints may
 #: spell their tensors with either vocabulary, but wire roles are descriptive.
 #: The exporter and sidecar reader share this table so a self-consistent pair
@@ -1732,7 +1730,7 @@ def _require_role_facts(actual: Mapping, expected: Mapping, target: str, name: s
 
     ONE home for the comparison: the materialising reader builds ``actual``
     off a ``ParsedUnit`` and the compact reader off ``ParsedMetadata``
-    (``compact_prep.CompactWire.role_facts``), and both come through here, so
+    (``unit_artifact.CompactWire.role_facts``), and both come through here, so
     the two can never describe one wire differently.  The sidecar carries no
     span field, so there is nothing to compare the wire's span against except
     the span the route itself reads: a span mismatch was refused nowhere until
@@ -1804,7 +1802,7 @@ def _parse_compact_container(blob: bytes, declared: Mapping, target: str,
     and the expert compact adapters, exactly as ``_parse_container`` is for
     the materialising ones.
     """
-    from tessera.compact_prep import parse_compact_wire
+    from tessera.unit_artifact import parse_compact_wire
 
     members = _declared_members(blob, declared, target, expect_bytes)
     out = []
@@ -1835,7 +1833,7 @@ def parse_compact_blob_for_scheme(blob: bytes, scheme: Mapping, target: str,
     container, validated against the scheme it declares, with no weight plane
     expanded and no reference decode.  ``[(role, CompactWire)]``.
 
-    (It imports ``compact_prep``, which imports torch, so it lives here as a
+    (It imports ``unit_artifact``, which imports torch, so it lives here as a
     function and the module stays torch-free at import.)
     """
     declared = validate_tessera_scheme(scheme, target)

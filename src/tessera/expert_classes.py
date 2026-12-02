@@ -7,12 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
-
-def _group_arities():
-    # Lazy because scheme delegates metadata validation back to this module.
-    from tessera.serving.scheme import MOE_GROUP_ROLES
-
-    return MOE_GROUP_ROLES
+from .structure import MOE_GROUP_ROLES
 
 
 def _integer(value, name, target, *, minimum=0):
@@ -44,11 +39,10 @@ def storage_expert_ids(inverse, expert_ids):
 
 
 def _profile(q256, target):
-    arities = _group_arities()
-    if not isinstance(q256, Mapping) or set(q256) != set(arities):
+    if not isinstance(q256, Mapping) or set(q256) != set(MOE_GROUP_ROLES):
         raise ValueError(f"{target}: class q256 must declare exactly w13 and w2")
     result = {}
-    for group, arity in arities.items():
+    for group, arity in MOE_GROUP_ROLES.items():
         row = q256[group]
         if not isinstance(row, (list, tuple)) or len(row) != arity:
             raise ValueError(f"{target}: class q256 {group} must have {arity} projection rung(s)")
@@ -58,19 +52,18 @@ def _profile(q256, target):
 
 
 def _profile_key(profile):
-    return tuple(r for group in _group_arities() for r in profile[group])
+    return tuple(r for group in MOE_GROUP_ROLES for r in profile[group])
 
 
 def _matrices(group_q256, target):
-    arities = _group_arities()
-    if not isinstance(group_q256, Mapping) or set(group_q256) != set(arities):
+    if not isinstance(group_q256, Mapping) or set(group_q256) != set(MOE_GROUP_ROLES):
         raise ValueError(f"{target}: group rung matrices must declare exactly w13 and w2")
-    if any(not isinstance(group_q256[group], (list, tuple)) for group in arities):
+    if any(not isinstance(group_q256[group], (list, tuple)) for group in MOE_GROUP_ROLES):
         raise ValueError(f"{target}: group rung matrices must be expert-major lists")
-    experts = len(group_q256[next(iter(arities))])
-    if experts < 1 or any(len(group_q256[group]) != experts for group in arities):
+    experts = len(group_q256[next(iter(MOE_GROUP_ROLES))])
+    if experts < 1 or any(len(group_q256[group]) != experts for group in MOE_GROUP_ROLES):
         raise ValueError(f"{target}: group rung matrices must cover the same nonempty expert population")
-    return [_profile({group: group_q256[group][e] for group in arities}, target)
+    return [_profile({group: group_q256[group][e] for group in MOE_GROUP_ROLES}, target)
             for e in range(experts)]
 
 

@@ -359,7 +359,7 @@ def test_the_glob_matches_the_library_torch_actually_writes():
 def test_the_fallback_the_table_publishes_is_the_window_lane_s():
     """``when_unavailable`` is what the window lanes' preparation gates on."""
     pytest.importorskip("torch")
-    from tessera.serving.lane import MODE_RESIDENT, MODE_STREAMED
+    from tessera.serving.scheme import MODE_RESIDENT, MODE_STREAMED
     from tessera.serving.telemetry import DECODERS, DECODER_TORCH_WINDOW
 
     assert ext.substitutes_when_unavailable(

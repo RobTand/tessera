@@ -4,7 +4,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-from tessera.compact_prep import parse_compact_wire
+from tessera.unit_artifact import parse_compact_wire
 from tessera.fused import pack_fused
 from tessera.serving import scheme
 from tessera.serving.contract import load_serving_contract
