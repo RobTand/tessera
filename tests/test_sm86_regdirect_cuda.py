@@ -69,6 +69,52 @@ def test_native_fp16_rejects_low_activation():
     assert torch.all(out == 1).item()
 
 
+@pytest.mark.parametrize("low", [False, True])
+def test_native_single_ks_requires_fp16(low):
+    from tessera import sm86_regdirect as rd
+
+    weight, decoded, _ = case(0, 1)
+    routing = rd.routes(torch.zeros((1, 1), dtype=torch.int32), 1, device="cuda")
+    x = torch.zeros((2, decoded.size(-1)), dtype=torch.float16, device="cuda")
+    out = torch.ones((1, weight.shape[-1]), dtype=torch.bfloat16, device="cuda")
+    params = rd._Params(*(t.data_ptr() for t in weight._planes), x.data_ptr(),
+                        None, routing._sorted.data_ptr(), routing._items.data_ptr(), None, out.data_ptr(),
+                        None, None, None, x.data_ptr() if low else None, None,
+                        weight.ks, out.size(1), 1, 1, 1, 1, 1, 0, 1, float("inf"))
+    launch = rd._native(x.device).sm86_launch
+    assert launch(ctypes.byref(params), 0, 1, 0, weight._extended, 1,
+                  torch.cuda.current_stream().cuda_stream) == 1
+    assert torch.all(out == 1).item()
+
+
+def test_native_capacity_rejects_paired_fp16():
+    from tessera import sm86_regdirect as rd
+
+    x = torch.empty(1, device="cuda")
+    capacity = rd._native(x.device).sm86_capacity
+    blocks = ctypes.c_int(-1)
+    assert capacity(2, 1, 1, 0, 0, 0, 1, 0, 0, ctypes.byref(blocks)) == 0
+    assert blocks.value > 0
+    blocks.value = -1
+    assert capacity(2, 1, 1, 0, 0, 0, 1, 0, 1, ctypes.byref(blocks)) == 1
+    assert blocks.value == -1
+
+
+def test_capture_refuses_cold_paired_items(monkeypatch):
+    from tessera import sm86_regdirect as rd
+
+    weight, decoded, _ = case(2, 1)
+    routing = rd.routes(torch.zeros((33, 1), dtype=torch.int32), 1, device="cuda")
+    x = torch.zeros((34, decoded.size(-1)), dtype=torch.uint8, device="cuda")
+    scale = torch.ones(33, device="cuda")
+    monkeypatch.setattr(rd, "_route_items", lambda *args: pytest.fail("capture tried to build a route table"))
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        scale.add_(0)
+        with pytest.raises(ValueError, match=r"routes\(\.\.\., paired=True\)"):
+            rd.forward(weight, x, a_mode="e4m3", a_scale=scale, x_lo=x, a_scale_lo=scale, routing=routing)
+
+
 @pytest.mark.parametrize("mode", [0, 2])
 @pytest.mark.parametrize("pair", PAIRS)
 def test_dump(mode, pair):

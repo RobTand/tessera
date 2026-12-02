@@ -661,8 +661,9 @@ cudaError_t dispatch(const Params& p, int rt, bool half, bool paired, cudaStream
 }
 template<bool Extended>
 cudaError_t launch_tile(const Params& p, int mode, int rt, bool half, bool routed, int single_ks, bool scaled, bool paired,
-                        cudaStream_t stream, int* capacity) {
-    TORCH_CHECK(!(half && p.x_lo), "x_lo requires e4m3");
+                        cudaStream_t stream, int* capacity) try {
+    TORCH_CHECK(!single_ks || half, "single_ks requires fp16");
+    TORCH_CHECK(!(half && paired), "x_lo requires e4m3");
     if (single_ks) return launch<2,1,true,false,false,Extended,true>(p, stream, capacity);
     if (mode == 0 && half && !routed && p.splits > 1) {
         if (rt == 1) return launch<2,1,true,false,false,Extended,false,true>(p, stream, capacity);
@@ -672,6 +673,8 @@ cudaError_t launch_tile(const Params& p, int mode, int rt, bool half, bool route
     if (mode == 0) return dispatch<2,false,Extended>(p, rt, half, paired, stream, capacity);
     if (mode == 2 && routed) return dispatch<1,true,Extended>(p, rt, half, paired, stream, capacity);
     if (mode == 2) return dispatch<1,false,Extended>(p, rt, half, paired, stream, capacity);
+    return cudaErrorInvalidValue;
+} catch (const c10::Error&) {
     return cudaErrorInvalidValue;
 }
 
@@ -708,10 +711,6 @@ extern "C" int sm86_capacity(int mode, int rt, int half, int routed, int extende
 }
 
 extern "C" int sm86_launch(const Params* p, int mode, int rt, int half, int extended, int single_ks, cudaStream_t stream) {
-    try {
-        return (extended ? launch_tile<true> : launch_tile<false>)(*p, mode, rt, half, p->items, single_ks, p->a_scale, p->x_lo, stream, nullptr);
-    } catch (const c10::Error&) {
-        return cudaErrorInvalidValue;
-    }
+    return (extended ? launch_tile<true> : launch_tile<false>)(*p, mode, rt, half, p->items, single_ks, p->a_scale, p->x_lo, stream, nullptr);
 }
 #endif

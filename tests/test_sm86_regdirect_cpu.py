@@ -1,8 +1,10 @@
 """Check the host launch boundary and the exact widening code used by the MMA."""
+from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import os
 from pathlib import Path
 import subprocess
+from threading import Event, Lock
 
 import pytest
 
@@ -135,3 +137,36 @@ def test_paired_items_are_lazy(monkeypatch):
     assert routing._paired_items.tolist() == [[0, 0, 16], [0, 16, 32], [0, 32, 33]]
     assert routing._paired_items is made[-1]
     assert len(made) == 2
+
+
+def test_concurrent_paired_items_share_one_table(monkeypatch):
+    from tessera import sm86_regdirect as rd
+
+    routing = rd.routes(torch.zeros((33, 1), dtype=torch.int32), 1, device="cpu")
+    building, competing = Event(), Event()
+    lock, make_items = Lock(), rd._route_items
+
+    class ObservedLock:
+        def __enter__(self):
+            if building.is_set():
+                competing.set()
+            lock.acquire()
+
+        def __exit__(self, *exc):
+            lock.release()
+
+    def build(*args):
+        if building.is_set():
+            competing.set()
+        else:
+            building.set()
+            assert competing.wait(10), "second reader did not contend"
+        return make_items(*args)
+
+    object.__setattr__(routing, "_paired_lock", ObservedLock())
+    monkeypatch.setattr(rd, "_route_items", build)
+    with ThreadPoolExecutor(2) as workers:
+        first = workers.submit(lambda: routing._paired_items)
+        assert building.wait(10)
+        second = workers.submit(lambda: routing._paired_items)
+        assert first.result(timeout=15) is second.result(timeout=15)

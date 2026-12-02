@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import ctypes
-from dataclasses import dataclass
-from functools import cached_property, lru_cache
+from dataclasses import dataclass, field
+from functools import lru_cache
 import math
 import operator
 from pathlib import Path
+from threading import Lock
 
 import torch
 
@@ -124,13 +125,26 @@ class Routing:
     _sorted: torch.Tensor
     _items: torch.Tensor
     _spans: tuple
+    _paired: torch.Tensor | None = field(default=None, init=False, compare=False, repr=False)
+    _paired_lock: object = field(default_factory=Lock, init=False, compare=False, repr=False)
 
-    @cached_property
+    @property
     def _paired_items(self):
+        if self._paired is not None:
+            return self._paired
         n = self.tokens * self.top_k
         width = _route_tile(n, self.experts, True)[1]
-        return (self._items if width == _route_tile(n, self.experts, False)[1]
-                else _route_items(self._spans, width, self._items.device))
+        if width == _route_tile(n, self.experts, False)[1]:
+            return self._items
+        device = self._items.device
+        if device.type == "cuda":
+            with torch.cuda.device(device):
+                if torch.cuda.is_current_stream_capturing():
+                    raise ValueError("CUDA graph capture needs paired routes from routes(..., paired=True)")
+        with self._paired_lock:
+            if self._paired is None:
+                object.__setattr__(self, "_paired", _route_items(self._spans, width, device))
+            return self._paired
 
 
 def _route_items(spans, width, device):
