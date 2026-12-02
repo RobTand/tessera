@@ -8,15 +8,16 @@ from .rdna_fragment_wire_a4 import (
     repack_a4_unit, resident_bytes,
 )
 
-__all__ = ["decode_a4_fragment", "dense", "dense_gate_up", "dump", "physical_table_counts", "prepared_bytes", "repack_a4_stack",
-           "repack_a4_unit", "resident_bytes", "route", "routed_down", "routed_gate_up", "token_sum",
-           "token_sum_shared"]
+__all__ = ["decode_a4_fragment", "dense", "dense_gate_up", "dense_gate_up_quant", "dump", "physical_table_counts",
+           "prepared_bytes", "repack_a4_stack", "repack_a4_unit", "resident_bytes", "route", "routed_down",
+           "routed_gate_up", "routed_gate_up_quant", "token_sum", "token_sum_shared"]
 
 
 def _extension(x):
     from .rdna_quant import _extension as load_rdna_extension
     return load_rdna_extension(
-        x, ("rdna_regdirect_a4.cu", "rdna_regdirect_a4.cuh", "rdna_regdirect_common.cuh"), ("-ffp-contract=off",))
+        x, ("rdna_regdirect_a4.cu", "rdna_regdirect_a4.cuh", "rdna_regdirect_common.cuh", "rdna_quant.cuh"),
+        ("-ffp-contract=off",))
 
 
 def _tensor(x, shape, dtype, device, name):
@@ -108,7 +109,8 @@ def dump(wire):
     return out
 
 
-def _forward(wire, a_codes, a_scales, projections, routing, input_global, limit):
+def _forward(wire, a_codes, a_scales, projections, routing, input_global, limit, *,
+             output_global=None):
     import torch
 
     gs = _positive_fp32(input_global, "input_global")
@@ -117,6 +119,8 @@ def _forward(wire, a_codes, a_scales, projections, routing, input_global, limit)
     e, p, g = _wire(wire)
     if p != projections or (routing is None and e != 1):
         raise GrammarError("projection or expert count differs from this operation")
+    if output_global is not None and wire.rows % 16:
+        raise GrammarError("rows must be a positive multiple of 16 for quantized SwiGLU")
     if a_codes.ndim != 2:
         raise GrammarError("activations need [rows, K/2] packed E2M1 bytes")
     rows, device = a_codes.size(0), wire.words.device
@@ -142,10 +146,16 @@ def _forward(wire, a_codes, a_scales, projections, routing, input_global, limit)
         if p == 1:
             _tensor(routing.rw_sorted, (routes,), torch.float32, device, "route weights")
             args.append(routing.rw_sorted)
-    out = a_codes.new_empty((routes, wire.rows), dtype=torch.bfloat16)
+    scales = None
+    if output_global is not None:
+        out = a_codes.new_empty((routes, wire.rows // 2))
+        scales = a_codes.new_empty((routes, wire.rows // 16))
+    else:
+        out = a_codes.new_empty((routes, wire.rows), dtype=torch.bfloat16)
     _extension(a_codes).run(wire.planes(), (a_codes, a_scales), args, out, wire.rows, wire.window_bits,
-                            top, inf if limit is None else limit, gs, bm)
-    return out
+                            top, inf if limit is None else limit, gs, bm, scales,
+                            1. if output_global is None else output_global)
+    return out if scales is None else (out, scales)
 
 
 def dense(wire, a_codes, a_scales, *, input_global=1.):
@@ -159,6 +169,20 @@ def dense_gate_up(wire, a_codes, a_scales, *, input_global=1., limit=None):
 def routed_gate_up(wire, a_codes, a_scales, routing, *, input_global=1., limit=None):
     """Read token-order activations and write SwiGLU in sorted route order."""
     return _forward(wire, a_codes, a_scales, 2, routing, input_global, limit)
+
+
+def dense_gate_up_quant(wire, a_codes, a_scales, *, input_global=1., output_global=1., limit=None):
+    """Quantize each BF16 SwiGLU group of 16 to packed E2M1 and one UE4M3 scale byte."""
+    return _forward(wire, a_codes, a_scales, 2, None, input_global, limit,
+                    output_global=_positive_fp32(output_global, "output_global"))
+
+
+def routed_gate_up_quant(wire, a_codes, a_scales, routing, *, input_global=1., output_global=1., limit=None):
+    """Return packed SwiGLU codes and scale bytes in sorted route order."""
+    if routing is None:
+        raise GrammarError("routed_gate_up_quant requires a route index")
+    return _forward(wire, a_codes, a_scales, 2, routing, input_global, limit,
+                    output_global=_positive_fp32(output_global, "output_global"))
 
 
 def routed_down(wire, a_codes, a_scales, routing, *, input_global=1.):

@@ -149,7 +149,7 @@ def test_api_validation_and_loader(rd, monkeypatch):
     monkeypatch.setattr(rdna_quant, "_load", lambda *args: args)
     assert rd._extension(faux) == (
         "gfx1151",
-        ("rdna_regdirect_a4.cu", "rdna_regdirect_a4.cuh", "rdna_regdirect_common.cuh"),
+        ("rdna_regdirect_a4.cu", "rdna_regdirect_a4.cuh", "rdna_regdirect_common.cuh", "rdna_quant.cuh"),
         ("-ffp-contract=off",),
     )
 
@@ -158,6 +158,30 @@ def test_read_only_source_staging(rd, monkeypatch, tmp_path):
     from _rdna_staging_check import assert_stages_and_hashes_transitive_includes
 
     assert_stages_and_hashes_transitive_includes(rd, monkeypatch, tmp_path)
+
+
+@pytest.mark.parametrize("routed", [False, True])
+def test_gate_quant_refusals(rd, monkeypatch, routed):
+    op = rd.routed_gate_up_quant if routed else rd.dense_gate_up_quant
+    torch = pytest.importorskip("torch")
+    unit, _, _ = sample((4,), n=16, l=10)
+    wire = rd.repack_a4_stack([(unit, unit)])
+    x = torch.zeros((2, 8), dtype=torch.uint8)
+    s = torch.ones((2, 1), dtype=torch.uint8)
+    args = (rd.route(torch.zeros(2, 1, dtype=torch.int32), torch.ones(2, 1), 1),) if routed else ()
+    monkeypatch.delenv("TESSERA_LOAD_BUILT", raising=False)
+    with pytest.raises(ValueError, match="ROCm"):
+        op(wire, x, s.view(torch.float8_e4m3fn), *args, output_global=1.75)
+    monkeypatch.setattr(rd, "_extension", lambda *_: pytest.fail("loaded before validation"))
+    for value in (None, False, 0, -1, float("inf"), float("nan"), 1e-50, 1e50):
+        with pytest.raises(GrammarError, match="output_global"):
+            op(wire, x, s, *args, output_global=value)
+    with pytest.raises(GrammarError, match="rows.*16"):
+        op(replace(wire, rows=14), x, s, *args)
+    with pytest.raises(GrammarError, match="projection"):
+        op(rd.repack_a4_unit(unit), x, s, *args)
+    with pytest.raises(GrammarError, match="activation scales"):
+        op(wire, x, s.float(), *args)
 
 
 def live():
@@ -172,6 +196,55 @@ def e2m1(nib):
     import torch
     mag = torch.tensor([0., .5, 1., 1.5, 2., 3., 4., 6.], device=nib.device)[(nib & 7).long()]
     return torch.where(nib < 8, mag, -mag)
+
+
+def test_fused_graph_parity(rd):
+    dense, gate = rd.dense_gate_up_quant, rd.routed_gate_up_quant
+    torch = live()
+    from tessera.rdna_quant import e2m1_group16_ue4m3_static as quant
+
+    unit, _, _ = sample((4,) * 32, n=80, l=12)
+    experts = [replace(unit, global_scale=(e + 1) / 128) for e in range(4)]
+    single = rd.repack_a4_stack([(unit, unit)]).to("cuda")
+    gu = rd.repack_a4_stack([(u, u) for u in experts]).to("cuda")
+    dn = rd.repack_a4_stack([(u,) for u in experts]).to("cuda")
+    gen = torch.Generator().manual_seed(913)
+    x = torch.randint(256, (8, 256), generator=gen, dtype=torch.uint8).cuda()
+    s = torch.full((8, 32), 0x38, dtype=torch.uint8, device="cuda")
+    s[0] = 0
+    s[1, 0] = 0x7f
+    ids = torch.zeros((4, 2), dtype=torch.int32, device="cuda")
+    rw = torch.tensor([[.5, -.25], [.125, 2.], [-1., .25], [.75, -.5]], device="cuda")
+    ext = rd._extension(x)
+    q, sb = x.new_empty((8, 40)), s.new_empty((8, 5))
+    for wire, n, global_scale, reason in ((dn, 80, 1., "projection"), (single, 78, 1., "rows.*16"),
+                                          (single, 80, float("nan"), "output_global")):
+        with pytest.raises(RuntimeError, match=reason):
+            ext.run(wire.planes(), (x, s), (), q, n, 12, 1, float("inf"), 1., 0, sb, global_scale)
+    with pytest.raises(RuntimeError, match="output scales"):
+        ext.run(single.planes(), (x, s), (), q, 80, 12, 1, float("inf"), 1., 0, sb.float(), 1.)
+    for m in (0, 4):
+        got = dense(single, x[:m], s[:m], output_global=1.75, limit=2.125)
+        want = quant(rd.dense_gate_up(single, x[:m], s[:m], limit=2.125), 1.75)
+        assert all(a.dtype == torch.uint8 and torch.equal(a, b) for a, b in zip(got, want, strict=True))
+
+    def project():
+        r = rd.route(ids, rw, len(experts))
+        gc, gs = gate(gu, x[:4], s[:4], r, output_global=1.75, limit=2.125)
+        rc, rs = quant(rd.routed_gate_up(gu, x[:4], s[:4], r, limit=2.125), 1.75)
+        return ((gc, rc), (gs, rs))
+
+    project()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        replay = project()
+    for current in ([[2, 0], [3, 1], [2, 2], [1, 0]], [[3, 3]] * 4):
+        ids.copy_(torch.tensor(current, dtype=ids.dtype))
+        eager = project()
+        graph.replay()
+        for (a, b), (c, d) in zip(replay, eager, strict=True):
+            for actual in (a, b, c):
+                assert torch.equal(actual.view(torch.uint8), d.view(torch.uint8))
 
 
 def test_gfx1201_gfx1151_entry_points(rd):
