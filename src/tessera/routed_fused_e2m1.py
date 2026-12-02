@@ -426,9 +426,11 @@ class FusedRoutedE2M1MoE:
 
     @property
     def launch_pair(self) -> "tuple[str, str]":
-        from .serving.scheme import ROUTED_FUSED_WINDOW_E2M1_SYMBOL
+        from .serving.dispatch_spec import ROUTED_FUSED_WINDOW_E2M1_SYMBOL, ROUTED_WINDOW_NVFP4_T2
         from .serving.telemetry import DECODER_NATIVE_ROUTED_FUSED_WINDOW_E2M1
 
+        if self.two_term_act:
+            return ROUTED_WINDOW_NVFP4_T2
         return ROUTED_FUSED_WINDOW_E2M1_SYMBOL, DECODER_NATIVE_ROUTED_FUSED_WINDOW_E2M1
 
     def named_tensors(self):

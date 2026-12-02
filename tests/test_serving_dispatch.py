@@ -1138,8 +1138,17 @@ def test_versioned_activation_dispatch(monkeypatch, factory, operator, layer):
     _resolved(_config(factory()))._declare_once()
     assert digest != current.additional_config["tessera"]["activation_contracts"]
     module = LinearBase() if layer == "linear" else RoutedExperts()
-    with pytest.raises(ValueError, match=operator):
-        parsed.get_quant_method(module, TARGET)
+    if parsed.target_scheme[TARGET]["family"] == TESSERA_NVFP4:
+        if layer == "routed":
+            from window_nvfp4_serving_support import install_moe_protocol
+            install_moe_protocol(monkeypatch)
+            module.moe_config = types.SimpleNamespace(
+                is_act_and_mul=True, moe_parallel_config=types.SimpleNamespace(tp_size=1, tp_rank=0))
+        method = parsed.get_quant_method(module, TARGET)
+        assert callable(method.apply)
+    else:
+        with pytest.raises(ValueError, match=operator):
+            parsed.get_quant_method(module, TARGET)
 
 
 def test_stack_activation_cannot_change_between_gemms():

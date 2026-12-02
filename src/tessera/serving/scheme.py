@@ -64,7 +64,7 @@ from __future__ import annotations
 from typing import Any, Mapping
 
 from ..metadata import (
-    BF16_ACTIVATION_CONTRACT, FP8_ACTIVATION_CONTRACT, NVFP4_ACTIVATION_CONTRACT,
+    ACTIVATION_OPERATORS, BF16_ACTIVATION_CONTRACT, FP8_ACTIVATION_CONTRACT, NVFP4_ACTIVATION_CONTRACT, NVFP4_T2,
     TESSERA_FAMILIES, decide_lane_requirements, module_activation_contract,
 )
 from .dispatch_spec import (
@@ -809,6 +809,21 @@ def require_activation_execution(declared: Mapping, target: str) -> None:
     operator = declared["activation_contract"]
     if operator != ROUTES[declared["family"]]["activation_contract"]:
         raise ValueError(f"{target}: no {declared['structure']} execution path for activation_contract {operator!r}")
+
+
+def require_full_activation_k(target: str, operator: str, k_sharded: bool) -> None:
+    if k_sharded and ACTIVATION_OPERATORS[operator]["scale_scope"] == "per_term_per_row_full_logical_k":
+        raise ValueError(f"{target}: {operator} requires a full-logical-K TP collective "
+                         "for K-sharded input. This collective is not implemented.")
+
+
+def window_nvfp4_two_term(declared: Mapping, target: str, mode: str) -> bool:
+    if declared["activation_contract"] == NVFP4_T2:
+        if mode != MODE_RESIDENT:
+            raise ValueError(f"{target}: {NVFP4_T2} requires resident weights, got {mode!r}")
+        return True
+    require_activation_execution(declared, target)
+    return False
 
 
 def validate_tessera_scheme(scheme: Mapping, target: str) -> dict:
