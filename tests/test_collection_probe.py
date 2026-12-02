@@ -1,6 +1,7 @@
 """The torch-free collection probe (tests/conftest.py) and its classifier.
 
-The ``pure`` CI job has pytest and nothing else.  Which test modules it can
+The ``pure`` CI job installs only the pinned no-torch gate requirements (no
+torch).  Which test modules it can
 collect is a question each module answers by importing; the probe asks in ONE
 child interpreter so the collecting process executes no test module before
 collection, and it classifies a failed import by whether the missing name is
@@ -65,11 +66,13 @@ def test_a_probe_child_does_not_probe_again(monkeypatch):
 
 
 def test_the_conftest_collects_without_xdist_installed():
-    """The ``pure`` job has no xdist, so a hook only xdist declares must be
-    optional: a plain ``pytest_testnodedown`` made pluggy refuse the whole
-    conftest at collection (``PluginValidationError: unknown hook``), and the
-    job exited 3 having run nothing (tessera#290).  ``-p no:xdist`` is that
-    job's plugin set on a box where xdist is installed."""
+    """A lane that does not load xdist (such as the Bazel test lane, which
+    disables plugin autoload and loads only ``gate_collect`` and
+    ``pytest_timeout``) needs any xdist-only hook to be optional: a plain
+    ``pytest_testnodedown`` made pluggy refuse the whole conftest at
+    collection (``PluginValidationError: unknown hook``), and the run exited
+    3 having run nothing (tessera#290).  ``-p no:xdist`` reproduces that
+    no-xdist effect on a box where xdist is installed."""
     root = Path(__file__).resolve().parent.parent
     proc = subprocess.run(
         [sys.executable, "-m", "pytest", "-p", "no:xdist", "-p", "no:cacheprovider",

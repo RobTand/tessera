@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -110,17 +111,16 @@ def test_workflow_keeps_boundary_proofs_and_branch_check_separate():
 
 def test_artifact_secrets_are_step_scoped_and_required():
     text = (ROOT / '.github/workflows/gate.yml').read_text()
+    assert 'secrets.MERGIFY_TOKEN' not in text
     for line in text.splitlines():
-        if 'secrets.BUILDBUDDY_API_KEY' in line or 'secrets.MERGIFY_TOKEN' in line:
+        if 'secrets.BUILDBUDDY_API_KEY' in line:
             assert line.startswith('          ') and not line.startswith('           ')
     scans = [step for step in re.split(r'\n      - ', text) if 'id: artifact_scan\n' in step]
     assert len(scans) == 2
     for step in scans:
         assert '        env:\n' in step
-        for name in ('BUILDBUDDY_API_KEY', 'MERGIFY_TOKEN'):
-            assert f'{name}: ${{{{ secrets.{name} }}}}' in step
-            # --require scans the value and rejects a missing or empty key.
-            assert f'--require {name}' in step
+        assert 'BUILDBUDDY_API_KEY: ${{ secrets.BUILDBUDDY_API_KEY }}' in step
+        assert '--require BUILDBUDDY_API_KEY' in step
 
 
 def test_fork_prs_skip_artifact_scans_and_uploads_with_a_reason():
@@ -139,8 +139,18 @@ def test_fork_prs_skip_artifact_scans_and_uploads_with_a_reason():
     assert text.count('fork PR: no secrets, artifact upload skipped') == 2
 
 
+def install_unrequested_plugin(root):
+    dist = root / 'unrequested-1.dist-info'
+    dist.mkdir()
+    (dist / 'METADATA').write_text('Name: unrequested\nVersion: 1\n')
+    (dist / 'entry_points.txt').write_text('[pytest11]\nunrequested = unrequested\n')
+    (root / 'unrequested.py').write_text("raise AssertionError('unrequested pytest11 plugin loaded')")
+
+
 @pytest.mark.parametrize('grouped', [True, False])
 def test_gate_builds_a_module_fixture_once_across_workers(tmp_path, monkeypatch, grouped):
+    install_unrequested_plugin(tmp_path)
+    monkeypatch.delenv('PYTEST_DISABLE_PLUGIN_AUTOLOAD', raising=False)
     runner = load('gate_run')
     tests = tmp_path / 'tests'
     tests.mkdir()
@@ -232,18 +242,17 @@ def test_runner_preserves_a_measured_exception_above_the_global_timeout(tmp_path
 
 
 def test_collector_applies_the_measured_timeout_to_the_exact_node(tmp_path):
-    import os
     (tmp_path/'tests').mkdir()
     (tmp_path/'tests/test_a.py').write_text(
         'def test_slow(request):\n'
         '    assert request.node.get_closest_marker("timeout").args == (535.5,)\n'
         'def test_ordinary(request):\n'
         '    assert request.node.get_closest_marker("timeout") is None\n')
-    env = dict(os.environ, PYTHONPATH=str(ROOT/'tools/ci'),
+    env = dict(os.environ, PYTHONPATH=str(ROOT/'tools/ci'), PYTEST_DISABLE_PLUGIN_AUTOLOAD='1',
                GATE_COLLECTION_DIR=str(tmp_path/'collection'),
                GATE_ASSIGNED_FILES=json.dumps(['tests/test_a.py']), GATE_DESELECT='[]',
                GATE_TEST_TIMEOUTS=json.dumps({'tests/test_a.py::test_slow':535.5}))
-    result = subprocess.run([sys.executable, '-m', 'pytest', '-q', '-p', 'gate_collect',
+    result = subprocess.run([sys.executable, '-m', 'pytest', '-q', '-p', 'gate_collect', '-p', 'pytest_timeout',
                              '--timeout=300', '--rootdir', str(tmp_path), str(tmp_path/'tests')],
                             cwd=tmp_path, env=env, capture_output=True, text=True)
     assert result.returncode == 0, result.stdout + result.stderr
@@ -310,3 +319,172 @@ def test_hosted_aggregate_reports_budget_warnings_without_retry(tmp_path):
         str(tmp_path / 'final.json'), '--summary', str(summary)]) == 0
     assert 'tests/test_a.py::test_one' in summary.read_text()
     assert '10000.000s > 20.000s' in summary.read_text()
+
+
+def run_bazel_probe(root, private, path, **extra):
+    import python_runner
+
+    private.mkdir()
+    env = {key: value for key, value in os.environ.items()
+           if not key.startswith(('GATE_', 'TS_', 'TEST_', 'PYTEST_', 'XML_OUTPUT_'))}
+    env.update(TEST_TMPDIR=str(private), PYTHONPATH=str(ROOT / 'tools/ci'), **extra)
+    result = subprocess.run([sys.executable, python_runner.__file__, path, 'torch',
+                             '--budget={"seconds":300,"slow":{}}'], cwd=root, env=env,
+                            capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stdout + result.stderr
+    return json.loads((private / 'inventory.json').read_text())['nodes']
+
+
+@pytest.fixture
+def probe_project(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / 'tools/bazel'))
+    tests = tmp_path / 'tests'
+    tests.mkdir()
+    (tests / 'conftest.py').write_text("""from pathlib import Path
+import pytest
+
+def pytest_addoption(parser):
+    parser.addoption('--surface-json')
+
+def pytest_sessionfinish(session):
+    if path := session.config.getoption('--surface-json'):
+        Path(path).write_text('{}')
+
+def record(name, config):
+    shard = Path(config.getini('cache_dir')).parent.name
+    with Path('events').open('a') as log:
+        print(name, getattr(config, 'workerinput', {}).get('workerid', shard), file=log)
+
+def pytest_runtest_call(item):
+    grouped_free = item.name.startswith('test_free') and item.get_closest_marker('xdist_group')
+    record(item.name + ('_grouped' if grouped_free else ''), item.config)
+
+@pytest.fixture(scope='module')
+def alpha(pytestconfig):
+    record('alpha', pytestconfig)
+
+@pytest.fixture(scope='module')
+def bravo(pytestconfig):
+    record('bravo', pytestconfig)
+
+@pytest.fixture(scope='module')
+def charlie(pytestconfig):
+    record('charlie', pytestconfig)
+
+@pytest.fixture(scope='module')
+def shadow():
+    raise AssertionError('shadowed fixture built')
+""")
+    return tests / 'test_probe.py'
+
+
+@pytest.mark.parametrize('scheduler', ['bazel', 'xdist'])
+def test_module_fixture_components_run_once_per_owner(tmp_path, probe_project, scheduler):
+    probe_project.write_text("""import pytest
+
+@pytest.fixture
+def alpha(alpha):
+    return alpha
+
+@pytest.fixture
+def shadow():
+    pass
+
+@pytest.fixture
+def indirect(alpha):
+    raise AssertionError('direct parameter shadowed this fixture')
+
+@pytest.fixture(scope='session', autouse=True)
+def session_only():
+    pass
+
+def test_alpha(alpha): pass
+def test_bravo(bravo): pass
+@pytest.mark.xdist_group(name='bridge')
+def test_bridge(alpha, bravo): pass
+def test_charlie(charlie): pass
+def test_charlie_again(charlie): pass
+@pytest.mark.parametrize('indirect', [0, 1])
+def test_free(shadow, indirect): pass
+""")
+    path = probe_project.relative_to(tmp_path).as_posix()
+    connected = ['alpha', 'bravo', 'test_alpha', 'test_bravo', 'test_bridge']
+    separate = ['charlie', 'test_charlie', 'test_charlie_again']
+    free = ['test_free[0]', 'test_free[1]']
+    expected = connected + separate + free
+    if scheduler == 'bazel':
+        nodes = []
+        for i in range(2):
+            private = tmp_path / str(i)
+            nodes.extend(run_bazel_probe(tmp_path, private, path, TEST_TOTAL_SHARDS='2',
+                         TEST_SHARD_INDEX=str(i), TEST_SHARD_STATUS_FILE=str(private / 'status')))
+            assert (private / 'status').exists()
+        assert sorted(nodes) == sorted(path + '::' + n for n in expected if n.startswith('test_'))
+    else:
+        env = dict(os.environ, PYTHONPATH=str(ROOT / 'tools/ci'), GATE_ASSIGNED_FILES=json.dumps([path]),
+                   GATE_DESELECT='[]', GATE_TEST_TIMEOUTS='{}', PYTEST_DISABLE_PLUGIN_AUTOLOAD='1')
+        result = subprocess.run([sys.executable, '-m', 'pytest', '-p', 'xdist.plugin', '-p', 'gate_collect',
+                                 '-n', '2', '--dist=loadgroup', '--no-loadscope-reorder', path],
+                                cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60)
+        assert result.returncode == 0, result.stdout + result.stderr
+    events = [line.split() for line in (tmp_path / 'events').read_text().splitlines()]
+    owners = dict(events)
+    assert {owners[name] for name in connected} == {owners['alpha']}
+    assert {owners[name] for name in separate} == {owners['charlie']}
+    assert owners['alpha'] != owners['charlie']
+    assert sorted(name for name, _ in events) == sorted(expected)
+    if scheduler == 'bazel':
+        assert owners[free[0]] != owners[free[1]]
+
+
+def test_bazel_loads_only_the_required_pytest_plugins(tmp_path, probe_project):
+    install_unrequested_plugin(tmp_path)
+    probe_project.write_text("""import sys
+import pytest
+
+@pytest.mark.xdist_group(name='parallel')
+def test_plugins(pytestconfig):
+    assert pytestconfig.getoption('timeout') == 300
+    assert 'xdist.plugin' not in sys.modules
+""")
+    path = probe_project.relative_to(tmp_path).as_posix()
+    nodes = run_bazel_probe(tmp_path, tmp_path / 'action', path, PYTEST_ADDOPTS='--strict-markers')
+    assert nodes == {path + '::test_plugins': 'passed'}
+
+
+@pytest.mark.parametrize('scheduler', ['bazel', 'xdist'])
+def test_explicit_xdist_group_stays_united_across_fixture_components(tmp_path, probe_project, scheduler):
+    probe_project.write_text("""import pytest
+
+@pytest.mark.xdist_group(name='joined')
+def test_with_alpha(alpha): pass
+
+@pytest.mark.xdist_group(name='joined')
+def test_with_charlie(charlie): pass
+
+@pytest.mark.xdist_group(name='joined')
+def test_plain(): pass
+
+def test_other(bravo): pass
+""")
+    path = probe_project.relative_to(tmp_path).as_posix()
+    joined = ['alpha', 'charlie', 'test_with_alpha', 'test_with_charlie', 'test_plain']
+    other = ['bravo', 'test_other']
+    if scheduler == 'bazel':
+        for i in range(2):
+            private = tmp_path / str(i)
+            run_bazel_probe(tmp_path, private, path, TEST_TOTAL_SHARDS='2',
+                            TEST_SHARD_INDEX=str(i), TEST_SHARD_STATUS_FILE=str(private / 'status'))
+    else:
+        env = dict(os.environ, PYTHONPATH=str(ROOT / 'tools/ci'), GATE_ASSIGNED_FILES=json.dumps([path]),
+                   GATE_DESELECT='[]', GATE_TEST_TIMEOUTS='{}', PYTEST_DISABLE_PLUGIN_AUTOLOAD='1')
+        result = subprocess.run([sys.executable, '-m', 'pytest', '-p', 'xdist.plugin', '-p', 'gate_collect',
+                                 '-n', '2', '--dist=loadgroup', '--no-loadscope-reorder', path],
+                                cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60)
+        assert result.returncode == 0, result.stdout + result.stderr
+    events = [line.split() for line in (tmp_path / 'events').read_text().splitlines()]
+    owners = dict(events)
+    assert {owners[name] for name in joined} == {owners['test_plain']}, events
+    assert {owners[name] for name in other} == {owners['bravo']}, events
+    assert owners['test_plain'] != owners['bravo'], events
+    assert sorted(name for name, _ in events) == sorted(joined + other)

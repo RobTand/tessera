@@ -1,8 +1,9 @@
 """A serving part is incomplete by construction; only its checked union loads."""
-import json
 import hashlib
+import json
 import stat
 import struct
+from importlib import import_module
 from pathlib import Path
 
 import pytest
@@ -201,11 +202,10 @@ def test_existing_output_refuses(tmp_path):
         parts.merge_serving_parts(paths, out, source)
 
 
-def test_exporter_writes_only_owned_tensors_and_withholds_loadable_config(tmp_path, monkeypatch):
-    import importlib.util
+def _dense_partition_source(tmp_path):
     torch = pytest.importorskip("torch")
     safetensors = pytest.importorskip("safetensors.torch")
-    exporter = importlib.import_module("tessera.export_serving")
+    exporter = import_module("tessera.export_serving")
     source = tmp_path / "source"
     source.mkdir()
     tensors = {f"model.layers.{layer}.mlp.down_proj.weight": torch.ones(32, 16)
@@ -213,6 +213,11 @@ def test_exporter_writes_only_owned_tensors_and_withholds_loadable_config(tmp_pa
     tensors["lm_head.weight"] = torch.ones(32, 16)
     safetensors.save_file(tensors, str(source / "model.safetensors"))
     (source / "config.json").write_text(json.dumps({"architectures": ["Example"]}))
+    return exporter, source, tensors
+
+
+def test_exporter_writes_only_owned_tensors_and_withholds_loadable_config(tmp_path, monkeypatch):
+    exporter, source, tensors = _dense_partition_source(tmp_path)
     paths = []
     for rank in range(2):
         out = tmp_path / f"export{rank}"
@@ -237,17 +242,7 @@ def test_a_partition_identity_records_the_producer_authority_content_not_its_pat
     encode. Parts that read byte-identical authority files at different paths
     (one PrismaBuild checkout each) must stamp equal identities and merge.
     """
-    import importlib.util
-    torch = pytest.importorskip("torch")
-    safetensors = pytest.importorskip("safetensors.torch")
-    exporter = importlib.import_module("tessera.export_serving")
-    source = tmp_path / "source"
-    source.mkdir()
-    tensors = {f"model.layers.{layer}.mlp.down_proj.weight": torch.ones(32, 16)
-               for layer in range(2)}
-    tensors["lm_head.weight"] = torch.ones(32, 16)
-    safetensors.save_file(tensors, str(source / "model.safetensors"))
-    (source / "config.json").write_text(json.dumps({"architectures": ["Example"]}))
+    exporter, source, _ = _dense_partition_source(tmp_path)
     authority = (Path(__file__).parent / "reuse_authority_fixture.py").read_bytes()
     paths, options = [], []
     for rank, checkout in ((0, "checkout-a"), (1, "checkout-b")):
@@ -279,11 +274,10 @@ def test_a_non_json_identity_value_refuses_by_its_key():
 
 
 def test_partitioned_expert_wires_equal_one_process_export(tmp_path, monkeypatch):
-    """Actual CPU encode, then compare every emitted tensor and declared scheme."""
-    import importlib.util
+    """Actual CPU encode sharing identical trellis solves, then compare every emitted tensor and declared scheme."""
     torch = pytest.importorskip("torch")
     safetensors = pytest.importorskip("safetensors.torch")
-    exporter = importlib.import_module("tessera.export_serving")
+    exporter = import_module("tessera.export_serving")
     source = tmp_path / "source"
     source.mkdir()
     generator = torch.Generator().manual_seed(5)
@@ -297,6 +291,24 @@ def test_partitioned_expert_wires_equal_one_process_export(tmp_path, monkeypatch
     plan = tmp_path / "plan.json"
     plan.write_text(json.dumps({stack: {"grid": "E4M3", "q256": 896} for stack in stacks}))
     common = ["--grid", "E4M3", "--q256", "1024", "--device", "cpu", "--plan-json", str(plan)]
+    encode = import_module("tessera.encode")
+    building = import_module("tessera.fixture_build").building
+    solve = encode._viterbi_window_cpu
+    solutions = {}
+
+    def solve_once(tuples, wrows, table, window_bits, rate, cols, chunk):
+        args = (tuples, wrows, table, window_bits, rate, cols, chunk)
+        if building():
+            return solve(*args)
+        inputs = tuple(None if t is None else (t.shape, t.stride(), t.dtype, t.numpy().tobytes())
+                       for t in (tuples, wrows, table))
+        key = (inputs, window_bits, rate, cols, chunk)
+        if key not in solutions:
+            solutions[key] = solve(*args)
+        states, sse = solutions[key]
+        return states.clone(), sse
+
+    monkeypatch.setattr(encode, "_viterbi_window_cpu", solve_once)
     paths = []
     for rank in range(2):
         out = tmp_path / f"export{rank}"
@@ -325,7 +337,7 @@ def test_partitioned_expert_wires_equal_one_process_export(tmp_path, monkeypatch
 
 
 def _count_hashes(monkeypatch, source):
-    """Names of the ``source`` files ``serving_parts`` digests, once per digest.
+    """Names of the ``source`` files ``checkpoint_identity`` digests, once per digest.
 
     Part outputs carry the source shard filenames, so only files whose parent
     is the source directory count.
@@ -344,10 +356,9 @@ def _count_hashes(monkeypatch, source):
 
 def test_a_partition_part_stamps_only_the_shards_it_reads(tmp_path, monkeypatch):
     """tessera#495: a part hashes its own input, never the whole checkpoint."""
-    import importlib.util
     torch = pytest.importorskip("torch")
     safetensors = pytest.importorskip("safetensors.torch")
-    exporter = importlib.import_module("tessera.export_serving")
+    exporter = import_module("tessera.export_serving")
     source = tmp_path / "source"
     source.mkdir()
     layout = {SHARD_A: {"model.layers.0.mlp.down_proj.weight": torch.ones(32, 16),
