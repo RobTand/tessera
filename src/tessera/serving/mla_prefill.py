@@ -21,6 +21,8 @@ import subprocess
 import threading
 import torch
 from torch.utils.cpp_extension import load
+from tessera.errors import GrammarError
+from tessera.kernel_buffers import require_kernel_buffers
 from tessera.serving import ext
 
 FLAGS = ['-std=c++17','--threads','1','-use_fast_math','-DTESSERA_MLA_DECLARED_FAST_MATH=1','-O3',
@@ -206,6 +208,32 @@ def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def _require_launch_layout(variant, q, kv, indices, out, lse):
+    if q.ndim != 3 or q.shape[1:] != (32, 512) or not 0 < q.shape[0] < 2**31:
+        raise GrammarError("q must have shape [tokens, 32, 512] with a positive int32 token count")
+    if kv.ndim != 3 or kv.shape[1:] != (64, 656) or not kv.shape[0]:
+        raise GrammarError("kv must contain pages of 64 rows of 656 bytes")
+    if (indices.ndim != 2 or indices.shape[0] != q.shape[0]
+            or not 0 < indices.shape[1] <= 64 * 64 or indices.shape[1] % 64):
+        raise GrammarError("indices must have one row per token and 1 to 64 tiles of 64 indices")
+    if out.shape != q.shape:
+        raise GrammarError("out must have the same shape as q")
+    if lse.shape != q.shape[:2] or lse.stride(1) != 1 or lse.stride(0) < q.shape[1]:
+        raise GrammarError("lse must have one row per token with 32 adjacent heads and a row pitch of at least 32")
+
+    for name, tensor, dtype, alignment in (
+        ("q", q, torch.bfloat16, 16), ("kv", kv, torch.uint8, 16),
+        ("indices", indices, torch.int32, 16 if variant == 1 else 4),
+        ("out", out, torch.bfloat16, 16), ("lse", lse, torch.float32, 4),
+    ):
+        if tensor.device.type != "cuda" or tensor.device != q.device or tensor.dtype != dtype:
+            raise GrammarError(f"{name} must be {dtype} on the query CUDA device")
+        if name != "lse" and not tensor.is_contiguous():
+            raise GrammarError(f"{name} must be contiguous")
+        if tensor.data_ptr() % alignment:
+            raise GrammarError(f"{name} must be {alignment}-byte aligned")
+
+
 class MlaPrefillLibrary:
     # All ctypes handles for one retained DSO share its native configure table.
     _launch_locks = {}
@@ -240,12 +268,13 @@ class MlaPrefillLibrary:
         self.launch.restype=ctypes.c_int
 
     def call(self,variant,q,kv,indices,out,lse):
-        # The qualification harness supplies contiguous, resident tensors.
+        _require_launch_layout(variant, q, kv, indices, out, lse)
+        require_kernel_buffers(dict(q=q, kv=kv, indices=indices), out=out, lse=lse)
         lock = self._launch_locks.setdefault((q.device, variant), threading.Lock())
         with torch.cuda.device(q.device), lock:
             rc = self.launch(variant, q.data_ptr(), kv.data_ptr(), indices.data_ptr(), out.data_ptr(),
-                             lse.data_ptr(), 1.0/16.0, 1.0, q.shape[0], indices.shape[1], 64,
-                             kv.stride(0)*kv.element_size(), lse.stride(0), 656,
+                             lse.data_ptr(), 1.0/16.0, 1.0, q.shape[0], indices.shape[1], kv.shape[1],
+                             kv.shape[1]*kv.shape[2], lse.stride(0), kv.shape[2],
                              torch.cuda.current_stream(q.device).cuda_stream)
         if rc:
             raise RuntimeError(f'kernel variant{variant} refused/failed rc{rc}')
