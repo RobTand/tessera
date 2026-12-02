@@ -24,7 +24,8 @@ def test_packed_gemm(m, k, terms):
     wq, ws, wa = quantize_nvfp4_multi_term(w, 1)
     weight = wq[0], ws[0], wa[0].reciprocal()
     actual = nvfp4_multi_term_gemm(gpu, tuple(p.cuda() for p in weight)).cpu()
-    used = terms if m <= {1: 16, 2: 8, 3: 4, 4: 4}[terms] else 1
+    term_slots = 1 << (terms-1).bit_length()
+    used = terms if m*term_slots <= 16 else 1
     active = tuple(p[:used] for p in cpu)
     expected = nvfp4_multi_term_oracle(active, weight)
     assert actual.dtype == torch.bfloat16
