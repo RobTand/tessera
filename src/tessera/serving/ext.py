@@ -1,13 +1,8 @@
 """Toolchain resolution and the published extension table (no loader of its own).
 
-The package builds **one** JIT extension today: the window-body GEMV
-(``csrc/window_gemv.cu``), asked for by ``tessera.kernel_window_gemv`` and
-published here as the ``tessera_window_gemv`` entry the runtime contract and
-the window lanes' predicates read.  This module owns the parts every JIT build
-in the package shares -- finding an ``nvcc``, a ``ninja`` and the CUDA include
-directories without guessing, and the vocabulary the contract publishes
-(``NATIVE_EXTENSIONS``, the fallback statuses, the lane field lists) -- plus
-the CUDA-resolve helpers ``backend.py`` and the window loader call.
+The registries name the libraries that decode Tessera wires or replace stock
+operations. Native loaders use the entries to resolve their packaged CUDA
+sources. This module also locates nvcc, ninja and CUDA include directories.
 
 The span-2 NVFP4 decoder and its loader (``tessera_nvfp4.cu``,
 ``get_tessera_ext``) were RETIRED with the A4 whole-weight expansion: the A4
