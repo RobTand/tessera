@@ -36,6 +36,21 @@ TESSERA_RDNA_HD constexpr TileRange tile_range(unsigned block, unsigned blocks, 
     return {(first ? 0 : extra) + local / stride, local % stride, stride};
 }
 
+struct SliceBlock { unsigned x, width, slice; };
+
+// Fold inactive Y-slice blocks back into the X walk when live routing collapses splits.
+TESSERA_RDNA_HD constexpr SliceBlock slice_block(unsigned x, unsigned width, unsigned y,
+                                                 unsigned planned, unsigned splits) {
+    unsigned shift = __builtin_ctz(splits);
+    return {x + width * (y >> shift), width * (planned >> shift), y & (splits - 1)};
+}
+
+TESSERA_RDNA_HD constexpr TileRange work_range(unsigned x, unsigned blocks, unsigned y,
+                                               unsigned planned, unsigned splits, unsigned tiles) {
+    auto sb = slice_block(x, blocks, y, planned, splits);
+    return {sb.x / tiles, sb.x % tiles, sb.width};
+}
+
 TESSERA_RDNA_HD constexpr int m_tiles(int routes, int projections, int routed_bm, bool dump) {
     return dump ? 1 : routed_bm ? routed_bm / 16 :
            routes <= 16 ? 1 : (projections == 2 || routes <= 32 ? 2 : 4);

@@ -128,6 +128,7 @@ ts_py_library(
     data = [
         "//src/tessera:serving/csrc/rdna_regdirect_a4.cu",
         "//src/tessera:serving/csrc/rdna_regdirect_a4.cuh",
+        "//src/tessera:serving/csrc/rdna_regdirect_common.cuh",
         "//src/tessera:serving/csrc/rdna_wmma.cuh",
         "csrc/test_rdna_regdirect_a4.hip",
     ],
@@ -141,6 +142,7 @@ ts_py_library(
     data = [
         "//src/tessera:serving/csrc/rdna_regdirect_bf16.cu",
         "//src/tessera:serving/csrc/rdna_regdirect_bf16.cuh",
+        "//src/tessera:serving/csrc/rdna_regdirect_common.cuh",
         "//src/tessera:serving/csrc/rdna_wmma.cuh",
         "csrc/test_rdna_regdirect_bf16.hip",
     ],
@@ -16598,6 +16600,7 @@ ts_py_library(
     data = [
         "//src/tessera:serving/csrc/rdna_regdirect_a4.cu",
         "//src/tessera:serving/csrc/rdna_regdirect_a4.cuh",
+        "//src/tessera:serving/csrc/rdna_regdirect_common.cuh",
         "//src/tessera:serving/csrc/rdna_wmma.cuh",
         "csrc/test_rdna_regdirect_a4.hip",
     ],
@@ -16607,6 +16610,7 @@ ts_py_library(
         "//src/tessera:cached_unit_cycle",
         "//src/tessera:decode",
         "//src/tessera:errors",
+        "//src/tessera:jit_build_lock",
         "//src/tessera:rdna_quant",
         "//src/tessera:rdna_regdirect_a4",
         ":window_lut_reference",
@@ -16644,6 +16648,7 @@ ts_py_library(
     data = [
         "//src/tessera:serving/csrc/rdna_regdirect_bf16.cu",
         "//src/tessera:serving/csrc/rdna_regdirect_bf16.cuh",
+        "//src/tessera:serving/csrc/rdna_regdirect_common.cuh",
         "//src/tessera:serving/csrc/rdna_wmma.cuh",
         "csrc/test_rdna_regdirect_bf16.hip",
     ],
@@ -16652,6 +16657,7 @@ ts_py_library(
         "//src/tessera:bf16_route_cycle",
         "//src/tessera:cached_unit_cycle",
         "//src/tessera:errors",
+        "//src/tessera:jit_build_lock",
         "//src/tessera:rdna_quant",
         "//src/tessera:rdna_regdirect_bf16",
         ":window_pack_reference",

@@ -748,6 +748,7 @@ ts_py_library(
     data = [
         "serving/csrc/rdna_regdirect_a4.cu",
         "serving/csrc/rdna_regdirect_a4.cuh",
+        "serving/csrc/rdna_regdirect_common.cuh",
         "serving/csrc/rdna_wmma.cuh",
     ],
     deps = [
@@ -767,6 +768,7 @@ ts_py_library(
     data = [
         "serving/csrc/rdna_regdirect_bf16.cu",
         "serving/csrc/rdna_regdirect_bf16.cuh",
+        "serving/csrc/rdna_regdirect_common.cuh",
         "serving/csrc/rdna_wmma.cuh",
     ],
     deps = [

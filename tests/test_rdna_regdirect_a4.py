@@ -147,8 +147,42 @@ def test_api_validation_and_loader(rd, monkeypatch):
         rd._extension(faux)
     monkeypatch.setattr(rdna_quant, "probed_platform_token", lambda *_: "gfx1151")
     monkeypatch.setattr(rdna_quant, "_load", lambda *args: args)
-    assert rd._extension(faux) == ("gfx1151", ("rdna_regdirect_a4.cu", "rdna_regdirect_a4.cuh"),
-                                   ("-ffp-contract=off",))
+    assert rd._extension(faux) == (
+        "gfx1151",
+        ("rdna_regdirect_a4.cu", "rdna_regdirect_a4.cuh", "rdna_regdirect_common.cuh"),
+        ("-ffp-contract=off",),
+    )
+
+
+def test_read_only_source_staging(rd, monkeypatch, tmp_path):
+    from hashlib import sha256
+    torch = pytest.importorskip("torch")
+    from torch.utils import cpp_extension
+    from tessera import rdna_quant
+    from tessera.jit_build_lock import GUARDED_BUILD_SUFFIX
+
+    build = tmp_path / ("ext" + GUARDED_BUILD_SUFFIX)
+    build.mkdir()
+    monkeypatch.setattr(cpp_extension, "_get_build_directory", lambda *a, **k: str(build))
+    monkeypatch.setattr(rdna_quant, "ensure_toolchain_on_path", lambda *_: None)
+    monkeypatch.setattr(torch.version, "hip", "7.1")
+    monkeypatch.setattr(rdna_quant, "probed_platform_token", lambda *_: "gfx1151")
+    pinned = []
+    monkeypatch.setattr(rdna_quant, "pin_build_arch", lambda arch, _: pinned.append(arch))
+    monkeypatch.setattr(cpp_extension, "load", lambda **settings: settings)
+    rdna_quant._load.cache_clear()
+    try:
+        call = rd._extension(SimpleNamespace(is_cuda=True, device="cuda:0"))
+    finally:
+        rdna_quant._load.cache_clear()
+    assert pinned == ["gfx1151"]
+    assert call["sources"] == [str(build / "rdna_regdirect_a4.cu")]
+    assert "--offload-arch=gfx1151" in call["extra_cuda_cflags"]
+    source = Path(rd.__file__).parent / "serving" / "csrc"
+    files = ["rdna_regdirect_a4.cu", "rdna_regdirect_a4.cuh", "rdna_regdirect_common.cuh", "rdna_wmma.cuh"]
+    contents = [(source / name).read_bytes() for name in files]
+    assert [(build / name).read_bytes() for name in files] == contents
+    assert sha256(b"".join(sha256(data).digest() for data in contents)).hexdigest() in call["name"]
 
 
 def live():

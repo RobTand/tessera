@@ -700,7 +700,7 @@ At R4, three 16-lane shifts build the histories for all eight columns. Within ea
 The 64-row `gfx1151` tile prefetches the first 16 activation rows and loads the other live subtiles at WMMA.
 The 16-row R4 kernel uses streaming wire loads on `gfx1201` and cached wire loads on `gfx1151`.
 
-The kernels compile in WGP mode (no `-mcumode`) and use zero static LDS. The shared planner header `src/tessera/serving/csrc/rdna_regdirect_common.cuh` owns the WGP occupancy helper (`blocks_per_wgp`), tile/width helpers (`tile_range`, `m_tiles`), the single Split-K spec constructor (`make_split_cost_spec`), and the calibrated Split-K selector (`choose_splits`). Because `hipOccupancyMaxActiveBlocksPerMultiprocessor` returns the per-WGP wave/register cap (`alu_blocks`) at zero dynamic LDS while dividing non-zero dynamic LDS by the 64 KiB per-block/per-CU limit (`sharedMemPerBlock`) rather than the WGP's 128 KiB LDS, the launcher queries HIP at zero dynamic LDS and applies `blocks_per_wgp(alu_blocks, cu_lds, dynamic_lds_bytes) = min(alu_blocks, 2 * floor(cu_lds / dynamic_lds_bytes))` (failing closed to zero on non-positive inputs); live hardware concurrent-residency probes confirm exact agreement on every real `rdna_regdirect` LDS size on `gfx1151` (`16/14/8/4/2` blocks/WGP at `1/8.5/16/32/64 KiB`) and on `gfx1201` (`8/2` blocks/WGP at `16/64 KiB`, with `2 * floor(cu_lds / bytes)` conservative at `16.5 KiB` where `gfx1151` pooled LDS attains `7` blocks/WGP).
+The kernels compile in WGP mode (no `-mcumode`) and use zero static LDS. The shared planner header `src/tessera/serving/csrc/rdna_regdirect_common.cuh` owns the WGP occupancy helper (`blocks_per_wgp`), tile/slice-folding/width helpers (`tile_range`, `slice_block`, `work_range`, `m_tiles`), the single Split-K spec constructor (`make_split_cost_spec`), and the calibrated Split-K selector (`choose_splits`), shared across all three standalone RDNA register-direct kernels (`rdna_regdirect` W4A8, `rdna_regdirect_bf16` W4A16, and `rdna_regdirect_a4` W4A4). Because `hipOccupancyMaxActiveBlocksPerMultiprocessor` returns the per-WGP wave/register cap (`alu_blocks`) at zero dynamic LDS while dividing non-zero dynamic LDS by the 64 KiB per-block/per-CU limit (`sharedMemPerBlock`) rather than the WGP's 128 KiB LDS, the launcher queries HIP at zero dynamic LDS and applies `blocks_per_wgp(alu_blocks, cu_lds, dynamic_lds_bytes) = min(alu_blocks, 2 * floor(cu_lds / dynamic_lds_bytes))` (failing closed to zero on non-positive inputs); live hardware concurrent-residency probes confirm exact agreement on every real `rdna_regdirect` LDS size on `gfx1151` (`16/14/8/4/2` blocks/WGP at `1/8.5/16/32/64 KiB`) and on `gfx1201` (`8/2` blocks/WGP at `16/64 KiB`, with `2 * floor(cu_lds / bytes)` conservative at `16.5 KiB` where `gfx1151` pooled LDS attains `7` blocks/WGP).
 The launcher caches the resident block capacity for the device, kernel and allocation. Grids shorter than two resident grids launch one block per tile so no persistent block runs a second full K-loop pass for a partial tail wave.
 Both dense and routed launches select a power-of-two K-slice count via `choose_splits` subject to at least eight K groups per slice (`groups / splits >= 8`, up to `max_splits = 32`).
 `choose_splits` minimizes an exact integer-scaled objective in K-group units combining wave-quantized producer work `G * ceil(T * s / C) / s`, LDS-scaled per-wave LUT copy/barrier/epilogue overhead `c_wave * ceil(T * s / C)` (`c_wave = 4 + lds_bytes / 4096`), the reducer launch floor `c_launch / P` (`c_launch = 4`), and cache-aware partial write+read traffic `partial_width * (mult / rho_den) * (ntiles * routes * s) / W`, where `partial_width` is `1` for 4 B FP32 partials and `2` for 8 B paired `float2` partials (governed by `split_uses_paired_partials` and passed through `make_split_cost_spec` across host `launch_shape`, `kernel`, `kernel_residual`, `reduce_splits`, and `reduce_splits_paired`).
@@ -785,43 +785,35 @@ An invalid expert ID in eager mode raises a grammar error. During ROCm graph
 replay it trips a device assertion. The error can surface at the next stream
 synchronization, and the process may need to restart before further GPU work.
 
-The block capacity is the WGP count times the smaller of two limits. HIP reports
-the kernel's register and wave limit with zero dynamic LDS. The planner assumes
-that the dynamic LDS of one block must fit in the LDS of one CU. It reads the CU
-LDS size from the HIP per-block limit. The LDS limit is then
-`2 * floor(CU_LDS / dynamic_LDS_bytes)` blocks per WGP.
+The resident block capacity (`split_capacity`) uses `blocks_per_wgp` from `src/tessera/serving/csrc/rdna_regdirect_common.cuh`: `wgps * min(alu_blocks, 2 * floor(cu_lds / dynamic_lds_bytes))`, reading `multiProcessorCount`, `sharedMemPerBlock`, and `gcnArchName` per device from HIP and querying zero-LDS occupancy per kernel.
 Compute kernels stage 512 bytes of FP16 activation scales when the code tables
 total at most 8 KiB or when MT=4 uses one table. At L=14 with one table and
 64 KiB per CU, MT=1 and MT=2 use 16,384 bytes (eight blocks per WGP).
 MT=4 uses 16,896 bytes (six blocks). Two tables use 32,768 bytes (four blocks).
 Dump kernels allocate only their code tables.
 
-The planner prices split traffic per output column and projection. At nominal
-rate four, each of the G groups reads four bytes of words, half a byte of
-seeds and half a byte of scale indices. S slices write and reread FP32
-partials for each effective activation row. The planner requires
-`8 * M_eff * S <= 5 * G` and at least eight groups per slice
-(`S <= floor(G / 8)`) before splitting. Dense calls use `M_eff = routes`.
-Routed calls use `M_eff = min(routes, tile_width)`. Both projections incur
-the same factor, so their count cancels from the bound.
-
-The routed split target is the smaller of resident capacity and four blocks per WGP.
-Four 128-thread blocks supply four Wave32 waves per SIMD on a four-SIMD WGP.
-Dense down halves a 64-row tile when its unsplit grid falls below four blocks
-per WGP. Dense calls target resident capacity up to the same traffic bound.
-When all routes fit one activation tile, the host plans a routed call for one
-active expert. The device chooses the slice count from the live tile count.
+Dense down halves a 64-row tile (`mt = 4 -> 2`) when its unsplit grid falls below
+four blocks per WGP. Split-K slice selection uses the shared calibrated cost model
+in `src/tessera/serving/csrc/rdna_regdirect_common.cuh` (`make_split_cost_spec` with
+`paired = false` and `choose_splits<Routed>`, using full resident `split_capacity`
+and `partial_cost_den(gfx11)`). When all routes fit one activation tile (`routes <= bm`),
+the host plans a routed call for one active expert; for `routes > bm`, the host plans
+on the upper tile bound. Both the projection kernel and `reduce_splits` invoke
+`routed_live_splits` (guarded by `splits > 1`, calling division-free `choose_splits<true>`
+with the exact host `make_split_cost_spec` parameters) on the live expert prefix.
+`tessera.rdna_regdirect_a4` stages and SHA-256 hashes `rdna_regdirect_common.cuh`
+alongside `rdna_regdirect_a4.{cu,cuh}` and `rdna_wmma.cuh`.
 
 Dense, routed and dump blocks stride over the flat grid of activation and
-output tiles. Each K slice launches one block per tile up to the signed 32-bit
+output tiles via `work_range` from `rdna_regdirect_common.cuh`. Each K slice launches one block per tile up to the signed 32-bit
 X-grid limit. Beyond that limit, blocks stride at resident capacity per slice.
 A block copies a new physical code table only when its expert changes.
 Shared code tables and the activation-scale table load once per block.
 The device reads the live prefix before any shared-memory barrier. Surplus Y
-groups supply more X blocks per live slice. A planned single slice needs
+groups supply more X blocks per live slice via `work_range`. A planned single slice needs
 no partial buffer or reducer. A live single slice writes output directly.
-The reducer uses four columns when the row width and both pointers permit
-aligned vector access. It uses one column otherwise.
+The reducer uses four columns when the row width (`rows % 4 == 0`), output pointer (8 B),
+and partials pointer (16 B) permit aligned vector access. It uses one column otherwise.
 The reduction sums FP32 partials in slice order before the epilogue. Eager
 calls and graph replays can choose different tile widths and slice counts.
 Batch size, routing and device can also change the order of the FP32 sum.
@@ -883,24 +875,21 @@ The K loop has no workgroup barrier or LDS weight panel.
 LDS holds only the physical tables. At L=14, one table needs 32,768 bytes and two need 65,536 bytes.
 At L=12, one table needs 8,192 bytes.
 These allocations fit 4, 2 and 16 workgroups respectively in 128 KiB per WGP, or half those counts per 64 KiB CU.
-Each thread caches the device's WGP count and the zero-LDS HIP occupancy for each kernel.
-The smaller of that occupancy and the table limit determines the resident blocks per WGP.
+Each thread caches the device's WGP count, CU LDS limit (`sharedMemPerBlock`), `gfx1151` architecture flag, and zero-LDS HIP occupancy for each kernel, computing resident `split_capacity` via `blocks_per_wgp` from `src/tessera/serving/csrc/rdna_regdirect_common.cuh`.
 Each block owns one M tile and loads its expert's table once for its assigned output columns.
 
-Down uses 16, 32 or 64 activation rows per tile. Gate/up uses 16 or 32. The kernel skips empty 16-row activation tiles.
-For M up to 32, dense launches can split K into four slices. For M up to eight, they can use 16 slices.
-Splitting starts at 32 K groups. The four-slice case sets the floor of eight groups per slice.
-The higher short-batch limit distributes weight reads across WGPs.
+Down uses 16, 32 or 64 activation rows per tile. Gate/up uses 16 or 32 (`m_tiles` in `rdna_regdirect_common.cuh`). The kernel skips empty 16-row activation tiles.
+Both dense and routed launches select power-of-two Split-K slices via the shared calibrated cost model in `src/tessera/serving/csrc/rdna_regdirect_common.cuh` (`make_split_cost_spec` with `paired = false` and `choose_splits<Routed>`, using full resident `split_capacity`, `table_bytes` dynamic LDS, and `partial_cost_den(gfx11)`).
 Eager routing validates all IDs and reads the largest expert count once per routing table.
 Stream capture uses the average count and checks the IDs on the device.
 These policies can select different tile widths and slice counts, changing the FP32 summation order.
-Gate/up and down reuse these prefixes. The routed target is the smaller of resident workgroups and four blocks per WGP.
-Each block has four Wave32 waves. Four blocks give four waves per SIMD on the four-SIMD WGP.
-When all routes fit one M tile, the host plans for one live expert.
-The device prefix can reduce the slice count to match the live expert count.
-Blocks from surplus Y groups then share the output columns of each active slice. The launch grid can use all resident workgroups. The routed target sets only the slice count.
+Gate/up and down reuse these prefixes.
+When all routes fit one M tile (`routes <= bm`), the host plans for one live expert; for `routes > bm`, the host plans on the upper tile bound.
+Both the routed projection kernel and `reduce_splits` invoke `routed_live_splits` (guarded by `splits > 1`, calling division-free `choose_splits<true>` with the exact host `make_split_cost_spec` parameters) on the live expert prefix.
+Blocks from surplus Y groups then share the output columns of each active slice via `slice_block` and `tile_range` from `rdna_regdirect_common.cuh`.
+`tessera.rdna_regdirect_bf16` stages and SHA-256 hashes `rdna_regdirect_common.cuh` alongside `rdna_regdirect_bf16.{cu,cuh}` and `rdna_wmma.cuh`.
 A single slice writes output directly. With multiple slices, the reducer adds FP32 partials in slice order before applying the epilogue.
-It processes four columns together when row length and output alignment permit.
+It processes four columns together when row length (`rows % 4 == 0`), output alignment (8 B), and partial-buffer alignment (16 B) permit.
 The same shape can sum FP32 partials in different orders on different devices.
 The parity tests use exactly representable dot products.
 Gate/up writes sorted BF16 routes. Down writes BF16 outputs in flat slot order and applies route weights when requested.
