@@ -477,3 +477,24 @@ def test_fused_address_products_lower_to_int64():
             if narrow:
                 failures.append(f"{kernel.__name__} (SCAN_UNROLL={unroll}):\n" + "\n".join(narrow))
     assert not failures, "\n".join(failures)
+
+
+@pytest.mark.parametrize("impl", ["reference", "auto"])
+@pytest.mark.parametrize("weighted", [False, True])
+def test_reference_torch_path_skips_sse_sync_when_want_sse_is_false(impl, weighted):
+    """On a non-CPU device, ``want_sse=False`` skips the ``float(final.sum())`` read."""
+    window_bits, rate, steps, cols, chunk = 6, 2, 8, 7, 3
+    targets = torch.empty(steps, cols, device="meta")
+    vectors = torch.empty(1 << window_bits, 1, device="meta")
+    weights = torch.empty(steps, cols, device="meta") if weighted else None
+    # Positive control: want_sse=True performs the host scalar read and fails on meta.
+    with pytest.raises(RuntimeError, match="item|meta"):
+        encode.viterbi_window(
+            targets, vectors, window_bits, rate, weights=weights,
+            chunk=chunk, impl=impl, want_sse=True)
+    # want_sse=False completes on meta without any host scalar read.
+    states, sse = encode.viterbi_window(
+        targets, vectors, window_bits, rate, weights=weights,
+        chunk=chunk, impl=impl, want_sse=False)
+    assert sse is None
+    assert states.shape == (steps, cols)
