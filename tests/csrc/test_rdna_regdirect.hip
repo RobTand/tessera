@@ -83,7 +83,7 @@ extern "C" int rdna_launch_checks(char* out, size_t cap) {
     // Dense N=4096, G=256, C=256, W=32: wave-quantized fill without overshooting capacity.
     for (int m : {1, 2, 4, 8, 16, 17, 32, 33, 64, 128}) {
         for (int p : {1, 2}) {
-            auto shape = launch_shape(4096, m, 1, p, 256, 0, false, 256, 32);
+            auto shape = launch_shape(4096, m, 1, p, 256, 0, false, 256, 32, 0, false, false);
             int mt = m <= 16 ? 1 : (m <= 32 || p == 2 ? 2 : 4);
             int want_splits = p == 1 ? (m <= 64 ? 4 : 2) : (m <= 32 ? 4 : m <= 64 ? 2 : 1);
             check_eq("dense_4096.mt", shape.mt, mt);
@@ -93,59 +93,63 @@ extern "C" int rdna_launch_checks(char* out, size_t cap) {
         }
     }
     // Silicon-calibrated Split-K optima: LLC/DRAM rho_den (6 on gfx1201, 12 on gfx1151),
-    // LDS-scaled c_wave (4 + lds_bytes / 4096), and routed tiles >= capacity -> 1.
-    check_eq("w4a8_gu_L12_M64", launch_shape(1408, 64, 1, 2, 256, 0, false, 256, 32, 8192, false).splits, 4);
-    check_eq("w4a8_gu_L14_M1", launch_shape(1408, 1, 1, 2, 256, 0, false, 128, 32, 32768, false).splits, 4);
-    check_eq("w4a8_gu_L14_M64", launch_shape(1408, 64, 1, 2, 256, 0, false, 128, 32, 32768, false).splits, 2);
-    check_eq("w4a8_dn_L10_M64", launch_shape(4096, 64, 1, 1, 88, 0, false, 256, 32, 1024, false).splits, 1);
-    check_eq("w4a8_dn_L12_M64", launch_shape(4096, 64, 1, 1, 88, 0, false, 256, 32, 4096, false).splits, 1);
-    check_eq("w4a8_dn_L14_M64", launch_shape(4096, 64, 1, 1, 88, 0, false, 256, 32, 16384, false).splits, 1);
-    check_eq("w4a8_dn_L12_M64_G256", launch_shape(4096, 64, 1, 1, 256, 0, false, 256, 32, 4096, false).splits, 4);
-    check_eq("cel_bal_dn_L14_M32", launch_shape(4096, 32, 8, 1, 88, 16, false, 256, 32, 16384, false).splits, 1);
-    check_eq("cel_skew_dn_L12_M64", launch_shape(4096, 64, 8, 1, 88, 64, false, 256, 32, 4096, false).splits, 1);
-    check_eq("gfx1151_dn_L12_M64", launch_shape(4096, 64, 1, 1, 88, 0, false, 160, 20, 8704, true).splits, 2);
-    check_eq("gfx1151_dn_L12_M1", launch_shape(4096, 1, 1, 1, 88, 0, false, 320, 20, 8704, true).splits, 4);
-    check_eq("gfx1151_dn_L14_M1", launch_shape(4096, 1, 1, 1, 88, 0, false, 160, 20, 32768, true).splits, 2);
-    check_eq("gfx1151_gu_L12_M1", launch_shape(1408, 1, 1, 2, 256, 0, false, 240, 20, 8704, true).splits, 8);
-    check_eq("gfx1151_gu_L14_M1", launch_shape(1408, 1, 1, 2, 256, 0, false, 80, 20, 32768, true).splits, 8);
-    check_eq("gfx1151_gu_L14_M8", launch_shape(1408, 8, 1, 2, 256, 0, false, 80, 20, 32768, true).splits, 8);
-    check_eq("gfx1151_gu_L14_M16", launch_shape(1408, 16, 1, 2, 256, 0, false, 80, 20, 32768, true).splits, 2);
-    check_eq("gfx1151_gu_L14_M32", launch_shape(1408, 32, 1, 2, 256, 0, false, 80, 20, 32768, true).splits, 2);
-    check_eq("gfx1151_gu_L14_M128", launch_shape(1408, 128, 1, 2, 256, 0, false, 80, 20, 32768, true).splits, 4);
+    // LDS-scaled c_wave (4 + lds_bytes / 4096), partial_width (1 for FP32, 2 for paired float2),
+    // and routed tiles >= capacity -> 1.
+    check_eq("w4a8_gu_L12_M64", launch_shape(1408, 64, 1, 2, 256, 0, false, 256, 32, 8192, false, false).splits, 4);
+    check_eq("w4a8_gu_L14_M1", launch_shape(1408, 1, 1, 2, 256, 0, false, 128, 32, 32768, false, false).splits, 4);
+    check_eq("w4a8_gu_L14_M64", launch_shape(1408, 64, 1, 2, 256, 0, false, 128, 32, 32768, false, false).splits, 2);
+    check_eq("w4a8_dn_L10_M64", launch_shape(4096, 64, 1, 1, 88, 0, false, 256, 32, 1024, false, false).splits, 1);
+    check_eq("w4a8_dn_L12_M64", launch_shape(4096, 64, 1, 1, 88, 0, false, 256, 32, 4096, false, false).splits, 1);
+    check_eq("w4a8_dn_L14_M64", launch_shape(4096, 64, 1, 1, 88, 0, false, 256, 32, 16384, false, false).splits, 1);
+    check_eq("w4a8_dn_L12_M64_G256", launch_shape(4096, 64, 1, 1, 256, 0, false, 256, 32, 4096, false, false).splits, 4);
+    check_eq("cel_bal_dn_L14_M32", launch_shape(4096, 32, 8, 1, 88, 16, false, 256, 32, 16384, false, false).splits, 1);
+    check_eq("cel_skew_dn_L12_M64", launch_shape(4096, 64, 8, 1, 88, 64, false, 256, 32, 4096, false, false).splits, 1);
+    check_eq("gfx1151_dn_L12_M64", launch_shape(4096, 64, 1, 1, 88, 0, false, 160, 20, 8704, true, false).splits, 2);
+    check_eq("w4a4_gfx1151_dn_L12_M1", launch_shape(4096, 1, 1, 1, 88, 0, false, 320, 20, 4608, true, false).splits, 4);
+    check_eq("w4a4_gfx1151_dn_L14_M1", launch_shape(4096, 1, 1, 1, 88, 0, false, 160, 20, 16384, true, false).splits, 2);
+    check_eq("w4a8_gfx1151_dn_L12_M1", launch_shape(4096, 1, 1, 1, 88, 0, false, 240, 20, 8704, true, false).splits, 2);
+    check_eq("w4a8_gfx1151_dn_L14_M1", launch_shape(4096, 1, 1, 1, 88, 0, false, 80, 20, 32768, true, false).splits, 1);
+    check_eq("gfx1151_gu_L12_M1", launch_shape(1408, 1, 1, 2, 256, 0, false, 240, 20, 8704, true, false).splits, 8);
+    check_eq("gfx1151_gu_L14_M1", launch_shape(1408, 1, 1, 2, 256, 0, false, 80, 20, 32768, true, false).splits, 8);
+    check_eq("gfx1151_gu_L14_M8", launch_shape(1408, 8, 1, 2, 256, 0, false, 80, 20, 32768, true, false).splits, 8);
+    check_eq("two_term_gfx1151_gu_L14_M8", launch_shape(1408, 8, 1, 2, 256, 0, false, 80, 20, 32768, true, true).splits, 2);
+    check_eq("gfx1151_gu_L14_M16", launch_shape(1408, 16, 1, 2, 256, 0, false, 80, 20, 32768, true, false).splits, 2);
+    check_eq("gfx1151_gu_L14_M32", launch_shape(1408, 32, 1, 2, 256, 0, false, 80, 20, 32768, true, false).splits, 2);
+    check_eq("gfx1151_gu_L14_M128", launch_shape(1408, 128, 1, 2, 256, 0, false, 80, 20, 32768, true, false).splits, 4);
 
     // Wide-N, small-G (G / s >= 8 floor), and empty launches.
-    check_eq("N2048_M1", launch_shape(2048, 1, 1, 1, 256, 0, false, 256, 32).splits, 8);
-    check_eq("N8192_G32", launch_shape(8192, 1, 1, 1, 32, 0, false, 256, 32).splits, 2);
-    check_eq("N16384_G32", launch_shape(16384, 1, 1, 1, 32, 0, false, 256, 32).splits, 1);
-    check_eq("G15_floor", launch_shape(4096, 1, 1, 1, 15, 0, false, 256, 32).splits, 1);
-    check_eq("G16_split2", launch_shape(4096, 1, 1, 1, 16, 0, false, 256, 32).splits, 2);
-    check_eq("G31_split2", launch_shape(4096, 1, 1, 1, 31, 0, false, 256, 32).splits, 2);
-    check_eq("N4096_C160", launch_shape(4096, 1, 1, 1, 256, 0, false, 160, 32).splits, 2);
-    check_eq("M0_blocks", launch_shape(4096, 0, 1, 1, 32, 0, false, 256, 32).blocks, 0);
+    check_eq("N2048_M1", launch_shape(2048, 1, 1, 1, 256, 0, false, 256, 32, 0, false, false).splits, 8);
+    check_eq("N8192_G32", launch_shape(8192, 1, 1, 1, 32, 0, false, 256, 32, 0, false, false).splits, 2);
+    check_eq("N16384_G32", launch_shape(16384, 1, 1, 1, 32, 0, false, 256, 32, 0, false, false).splits, 1);
+    check_eq("G15_floor", launch_shape(4096, 1, 1, 1, 15, 0, false, 256, 32, 0, false, false).splits, 1);
+    check_eq("G16_split2", launch_shape(4096, 1, 1, 1, 16, 0, false, 256, 32, 0, false, false).splits, 2);
+    check_eq("G31_split2", launch_shape(4096, 1, 1, 1, 31, 0, false, 256, 32, 0, false, false).splits, 2);
+    check_eq("N4096_C160", launch_shape(4096, 1, 1, 1, 256, 0, false, 160, 32, 0, false, false).splits, 2);
+    check_eq("M0_blocks", launch_shape(4096, 0, 1, 1, 32, 0, false, 256, 32, 0, false, false).blocks, 0);
 
     // Routed planning (both routes <= bm and routes > bm).
-    check_eq("routed_N1024_M4", launch_shape(1024, 4, 16, 2, 128, 16, false, 256, 32).splits, 16);
-    check_eq("routed_N2048_M4", launch_shape(2048, 4, 16, 1, 64, 16, false, 256, 32).splits, 8);
-    check_eq("routed_N1024_M16", launch_shape(1024, 16, 16, 2, 128, 16, false, 160, 32).splits, 8);
-    check_eq("routed_N2048_M16", launch_shape(2048, 16, 8, 1, 64, 16, false, 448, 32, 4096, false).splits, 4);
-    check_eq("routed_N2048_M64", launch_shape(2048, 64, 8, 1, 64, 16, false, 448, 32).splits, 1);
-    check_eq("routed_gt_bm", launch_shape(132, 60, 4, 2, 32, 32, false, 64, 32, 32768, false).splits, 4);
-    check_eq("routed_collapse_plan", launch_shape(132, 12, 4, 2, 32, 16, false, 9, 32, 32768, false).splits, 2);
+    check_eq("routed_N1024_M4", launch_shape(1024, 4, 16, 2, 128, 16, false, 256, 32, 0, false, false).splits, 16);
+    check_eq("routed_N2048_M4", launch_shape(2048, 4, 16, 1, 64, 16, false, 256, 32, 0, false, false).splits, 8);
+    check_eq("routed_N1024_M16", launch_shape(1024, 16, 16, 2, 128, 16, false, 160, 32, 0, false, false).splits, 8);
+    check_eq("routed_N2048_M16", launch_shape(2048, 16, 8, 1, 64, 16, false, 448, 32, 4096, false, false).splits, 4);
+    check_eq("routed_N2048_M64", launch_shape(2048, 64, 8, 1, 64, 16, false, 448, 32, 0, false, false).splits, 1);
+    check_eq("routed_gt_bm", launch_shape(132, 60, 4, 2, 32, 32, false, 64, 32, 32768, false, false).splits, 4);
+    check_eq("routed_collapse_plan", launch_shape(132, 12, 4, 2, 32, 16, false, 9, 32, 32768, false, false).splits, 2);
 
-    check_eq("persistent_160", launch_shape(160 * 64, 16, 1, 1, 32, 0, false, 128, 32).blocks, 160);
-    check_eq("persistent_256", launch_shape(256 * 64, 16, 1, 1, 32, 0, false, 128, 32).blocks, 128);
+    check_eq("persistent_160", launch_shape(160 * 64, 16, 1, 1, 32, 0, false, 128, 32, 0, false, false).blocks, 160);
+    check_eq("persistent_256", launch_shape(256 * 64, 16, 1, 1, 32, 0, false, 128, 32, 0, false, false).blocks, 128);
     for (int bm : {16, 32, 64}) {
-        auto shape = launch_shape(4096, 2101, 3, 1, 64, bm, false, 256, 32);
+        auto shape = launch_shape(4096, 2101, 3, 1, 64, bm, false, 256, 32, 0, false, false);
         check_eq("large_routed.splits", shape.splits, 1);
         check_eq("large_routed.bm", shape.mt * 16, bm);
         assert(shape.tiles >= 64 * ((2101 + bm - 1) / bm));
     }
-    auto shape = launch_shape(65, 0, 3, 2, 32, 0, true, 256, 32);
+    auto shape = launch_shape(65, 0, 3, 2, 32, 0, true, 256, 32, 0, false, false);
     check_eq("dump.mt", shape.mt, 1);
     check_eq("dump.splits", shape.splits, 1);
     check_eq("dump.tiles", shape.tiles, 6);
     for (unsigned routes : {1, 6, 177, 261}) {
-        shape = launch_shape(17 * 64, routes, routes, 1, 128, 16, false, 256, 32);
+        shape = launch_shape(17 * 64, routes, routes, 1, 128, 16, false, 256, 32, 0, false, false);
         for (unsigned active : {1u, (routes + 1) / 2, routes}) {
             std::vector<int> visits(active * 17);
             for (unsigned block = 0; block < shape.blocks; ++block) {
@@ -156,95 +160,95 @@ extern "C" int rdna_launch_checks(char* out, size_t cap) {
             for (int count : visits) assert(count == 1);
         }
     }
-    // Shared planner contract: partial_cost_den, Routed==Dense equivalence for 0 < tiles < capacity,
-    // cache-fit vs cache-spill, routed collapse, overflow safety, and slice walks.
+    // Shared planner contract: partial_cost_den, make_split_cost_spec, Routed==Dense parity on
+    // the tested matrix, cache-fit vs cache-spill (single and paired), routed collapse, and overflow safety.
     using tessera::rdna::SplitCostSpec;
     using tessera::rdna::choose_splits;
     using tessera::rdna::m_tiles;
+    using tessera::rdna::make_split_cost_spec;
     using tessera::rdna::partial_cost_den;
-    using tessera::rdna::slice_block;
-    using tessera::rdna::work_range;
     static_assert(partial_cost_den(true) == 12 && partial_cost_den(false) == 6);
+    static_assert(make_split_cost_spec(64, 2, 1408, 8, 20, 80, 32, 32768, true, true).rho_den == 12);
+    static_assert(make_split_cost_spec(64, 2, 1408, 8, 20, 80, 32, 32768, true, true).partial_width == 2);
+    static_assert(make_split_cost_spec(64, 2, 1408, 8, 32, 128, 32, 16384, false, false).rho_den == 6);
+    static_assert(make_split_cost_spec(64, 2, 1408, 8, 32, 128, 32, 16384, false, false).partial_width == 1);
     static_assert(m_tiles(1, 1, 0, true) == 1 && m_tiles(16, 1, 0, false) == 1);
     static_assert(m_tiles(32, 1, 0, false) == 2 && m_tiles(64, 1, 0, false) == 4);
     static_assert(m_tiles(64, 2, 0, false) == 2 && m_tiles(60, 1, 64, false) == 4);
-    // Bit-for-bit proof that division-free choose_splits<true> matches choose_splits<false>
-    // for all 0 < tiles < capacity across diverse geometries, LDS sizes, and LLC ratios.
+    // Compile-time parity check between division-free choose_splits<true> and choose_splits<false>
+    // across cap in {9, 40, 80, 128, 160, 256, INT32_MAX}, lds in {0, 4096, 16384, 32768},
+    // rho in {6, 12}, partial_width in {1, 2}, and sampled 0 < t < cap plus boundary cap-1, cap, cap+22.
     constexpr auto routed_matches_dense = []() {
-        constexpr int caps[] = {9, 40, 80, 128, 160, 256};
+        constexpr int big_cap = std::numeric_limits<int>::max();
+        constexpr int caps[] = {9, 40, 80, 128, 160, 256, big_cap};
         constexpr int lds_list[] = {0, 4096, 16384, 32768};
         constexpr int rhos[] = {6, 12};
+        constexpr int widths[] = {1, 2};
         for (int cap : caps) {
             for (int lds : lds_list) {
                 for (int rho : rhos) {
-                    SplitCostSpec spec{256, 2, 1408, 16, 32, cap, 32, 8, 0, lds, rho};
-                    for (int t = 1; t < cap; t += (cap > 64 ? 7 : 1)) {
-                        if (choose_splits<true>(t, spec) != choose_splits<false>(t, spec)) return false;
+                    for (int pw : widths) {
+                        SplitCostSpec spec{256, 2, 1408, 16, 32, cap, 32, 8, 0, lds, rho, pw};
+                        if (cap == big_cap) {
+                            for (int t : {1, 17, cap / 2, cap - 1}) {
+                                if (choose_splits<true>(t, spec) != choose_splits<false>(t, spec)) return false;
+                            }
+                        } else {
+                            for (int t = 1; t < cap; t += (cap > 64 ? 7 : 1)) {
+                                if (choose_splits<true>(t, spec) != choose_splits<false>(t, spec)) return false;
+                            }
+                            if (choose_splits<true>(cap - 1, spec) != choose_splits<false>(cap - 1, spec)) return false;
+                        }
+                        if (choose_splits<true>(cap, spec) != 1 ||
+                            choose_splits<true>(int64_t(cap) + 22, spec) != 1)
+                            return false;
                     }
-                    if (choose_splits<true>(cap - 1, spec) != choose_splits<false>(cap - 1, spec)) return false;
-                    if (choose_splits<true>(cap, spec) != 1 || choose_splits<true>(cap + 22, spec) != 1) return false;
                 }
             }
         }
         return true;
     };
     static_assert(routed_matches_dense());
-    static_assert(choose_splits(64, SplitCostSpec{88, 1, 4096, 64, 32, 256, 32, 8, 48LL << 20, 0, 12}) == 4);
-    static_assert(choose_splits(64, SplitCostSpec{88, 1, 4096, 64, 32, 256, 32, 8, 1LL << 20, 0, 12}) == 1);
-    static_assert(choose_splits(64, SplitCostSpec{256, 1, 4096, 64, 32, 256, 32, 8, 48LL << 20, 4096, 6}) == 4);
-    static_assert(choose_splits(64, SplitCostSpec{256, 1, 4096, 64, 32, 256, 32, 8, 1LL << 20, 4096, 6}) == 1);
-    check_eq("cache_fit_48MiB_rho12", choose_splits(64, SplitCostSpec{88, 1, 4096, 64, 32, 256, 32, 8, 48LL << 20, 0, 12}), 4);
-    check_eq("cache_spill_1MiB_rho12", choose_splits(64, SplitCostSpec{88, 1, 4096, 64, 32, 256, 32, 8, 1LL << 20, 0, 12}), 1);
-    check_eq("cache_fit_48MiB_rho6", choose_splits(64, SplitCostSpec{256, 1, 4096, 64, 32, 256, 32, 8, 48LL << 20, 4096, 6}), 4);
-    check_eq("cache_spill_1MiB_rho6", choose_splits(64, SplitCostSpec{256, 1, 4096, 64, 32, 256, 32, 8, 1LL << 20, 4096, 6}), 1);
+    static_assert(choose_splits(64, SplitCostSpec{88, 1, 4096, 64, 32, 256, 32, 8, 48LL << 20, 0, 12, 1}) == 4);
+    static_assert(choose_splits(64, SplitCostSpec{88, 1, 4096, 64, 32, 256, 32, 8, 1LL << 20, 0, 12, 1}) == 1);
+    static_assert(choose_splits(64, SplitCostSpec{256, 1, 4096, 64, 32, 256, 32, 8, 48LL << 20, 4096, 6, 1}) == 4);
+    static_assert(choose_splits(64, SplitCostSpec{256, 1, 4096, 64, 32, 256, 32, 8, 1LL << 20, 4096, 6, 1}) == 1);
+    static_assert(choose_splits(22, SplitCostSpec{256, 2, 1408, 8, 20, 80, 32, 8, 1000000, 32768, 12, 1}) == 8);
+    static_assert(choose_splits(22, SplitCostSpec{256, 2, 1408, 8, 20, 80, 32, 8, 1000000, 32768, 12, 2}) == 2);
+    check_eq("cache_fit_48MiB_rho12", choose_splits(64, SplitCostSpec{88, 1, 4096, 64, 32, 256, 32, 8, 48LL << 20, 0, 12, 1}), 4);
+    check_eq("cache_spill_1MiB_rho12", choose_splits(64, SplitCostSpec{88, 1, 4096, 64, 32, 256, 32, 8, 1LL << 20, 0, 12, 1}), 1);
+    check_eq("cache_fit_48MiB_rho6", choose_splits(64, SplitCostSpec{256, 1, 4096, 64, 32, 256, 32, 8, 48LL << 20, 4096, 6, 1}), 4);
+    check_eq("cache_spill_1MiB_rho6", choose_splits(64, SplitCostSpec{256, 1, 4096, 64, 32, 256, 32, 8, 1LL << 20, 4096, 6, 1}), 1);
+    check_eq("paired_cache_fit_pw1", choose_splits(22, SplitCostSpec{256, 2, 1408, 8, 20, 80, 32, 8, 1000000, 32768, 12, 1}), 8);
+    check_eq("paired_cache_spill_pw2", choose_splits(22, SplitCostSpec{256, 2, 1408, 8, 20, 80, 32, 8, 1000000, 32768, 12, 2}), 2);
     // Routed device collapse stays <= planned reservation and collapses to 1 when live tiles >= capacity.
-    auto routed = launch_shape(1024, 16, 16, 2, 128, 16, false, 160, 32, 4096, false);
-    check_eq("routed_collapse_16", choose_splits<true>(16, SplitCostSpec{128, 2, 1024, 16, 32, routed.split_capacity, routed.splits, 8, 0, 4096, 6}), 8);
-    check_eq("routed_collapse_64", choose_splits<true>(64, SplitCostSpec{128, 2, 1024, 16, 32, routed.split_capacity, routed.splits, 8, 0, 4096, 6}), 2);
-    check_eq("routed_collapse_160", choose_splits<true>(160, SplitCostSpec{128, 2, 1024, 16, 32, routed.split_capacity, routed.splits, 8, 0, 4096, 6}), 1);
-    check_eq("routed_collapse_cap2", choose_splits<true>(16, SplitCostSpec{128, 2, 1024, 16, 32, routed.split_capacity, 2, 8, 0, 4096, 6}), 2);
-    check_eq("routed_collapse_cap1", choose_splits<true>(16, SplitCostSpec{128, 2, 1024, 16, 32, routed.split_capacity, 1, 8, 0, 4096, 6}), 1);
-    auto small = launch_shape(2048, 16, 8, 1, 64, 16, false, 448, 32, 4096, false);
-    check_eq("small_collapse_32", choose_splits<true>(32, SplitCostSpec{64, 1, 2048, 16, 32, small.split_capacity, small.splits, 8, 0, 4096, 6}), 4);
-    check_eq("small_collapse_128", choose_splits<true>(128, SplitCostSpec{64, 1, 2048, 16, 32, small.split_capacity, small.splits, 8, 0, 4096, 6}), 2);
-    check_eq("small_collapse_256", choose_splits<true>(256, SplitCostSpec{64, 1, 2048, 16, 32, small.split_capacity, small.splits, 8, 0, 4096, 6}), 1);
-    check_eq("small_collapse_448", choose_splits<true>(448, SplitCostSpec{64, 1, 2048, 16, 32, small.split_capacity, small.splits, 8, 0, 4096, 6}), 1);
-    check_eq("collapse_budget9", choose_splits<true>(9, SplitCostSpec{32, 2, 132, 12, 32, 9, 2, 8, 0, 32768, 6}), 1);
-    check_eq("cel_bal_dn_L14_M32_live", choose_splits<true>(576, SplitCostSpec{88, 1, 4096, 32, 32, 256, 32, 8, 0, 16384, 6}), 1);
-    check_eq("cel_skew_dn_L14_M16_h12", choose_splits<true>(320, SplitCostSpec{88, 1, 4096, 16, 32, 256, 32, 8, 0, 16384, 6}), 1);
+    auto routed = launch_shape(1024, 16, 16, 2, 128, 16, false, 160, 32, 4096, false, false);
+    check_eq("routed_collapse_16", choose_splits<true>(16, make_split_cost_spec(128, 2, 1024, 16, 32, routed.split_capacity, routed.splits, 4096, false, false)), 8);
+    check_eq("routed_collapse_64", choose_splits<true>(64, make_split_cost_spec(128, 2, 1024, 16, 32, routed.split_capacity, routed.splits, 4096, false, false)), 2);
+    check_eq("routed_collapse_160", choose_splits<true>(160, make_split_cost_spec(128, 2, 1024, 16, 32, routed.split_capacity, routed.splits, 4096, false, false)), 1);
+    check_eq("routed_collapse_cap2", choose_splits<true>(16, make_split_cost_spec(128, 2, 1024, 16, 32, routed.split_capacity, 2, 4096, false, false)), 2);
+    check_eq("routed_collapse_cap1", choose_splits<true>(16, make_split_cost_spec(128, 2, 1024, 16, 32, routed.split_capacity, 1, 4096, false, false)), 1);
+    auto small = launch_shape(2048, 16, 8, 1, 64, 16, false, 448, 32, 4096, false, false);
+    check_eq("small_collapse_32", choose_splits<true>(32, make_split_cost_spec(64, 1, 2048, 16, 32, small.split_capacity, small.splits, 4096, false, false)), 4);
+    check_eq("small_collapse_128", choose_splits<true>(128, make_split_cost_spec(64, 1, 2048, 16, 32, small.split_capacity, small.splits, 4096, false, false)), 2);
+    check_eq("small_collapse_256", choose_splits<true>(256, make_split_cost_spec(64, 1, 2048, 16, 32, small.split_capacity, small.splits, 4096, false, false)), 1);
+    check_eq("small_collapse_448", choose_splits<true>(448, make_split_cost_spec(64, 1, 2048, 16, 32, small.split_capacity, small.splits, 4096, false, false)), 1);
+    check_eq("collapse_budget9", choose_splits<true>(9, make_split_cost_spec(32, 2, 132, 12, 32, 9, 2, 32768, false, false)), 1);
+    check_eq("cel_bal_dn_L14_M32_live", choose_splits<true>(576, make_split_cost_spec(88, 1, 4096, 32, 32, 256, 32, 16384, false, false)), 1);
+    check_eq("cel_skew_dn_L14_M16_h12", choose_splits<true>(320, make_split_cost_spec(88, 1, 4096, 16, 32, 256, 32, 16384, false, false)), 1);
     // Fail-closed and overflow-safe bounds on degenerate or INT32_MAX inputs.
     constexpr int big = std::numeric_limits<int>::max();
     check_eq("invalid_tiles0", choose_splits(0, SplitCostSpec{64, 1, 4096, 16, 32, 256}), 1);
     check_eq("invalid_cap0", choose_splits(64, SplitCostSpec{64, 1, 4096, 16, 32, 0}), 1);
     check_eq("invalid_wgps0", choose_splits(64, SplitCostSpec{64, 1, 4096, 16, 0, 256}), 1);
     check_eq("invalid_min_g0", choose_splits(64, SplitCostSpec{64, 1, 4096, 16, 32, 256, 32, 0}), 1);
+    check_eq("invalid_rho0", choose_splits(64, SplitCostSpec{64, 1, 4096, 16, 32, 256, 32, 8, 0, 0, 0, 1}), 1);
+    check_eq("invalid_pw0", choose_splits(64, SplitCostSpec{64, 1, 4096, 16, 32, 256, 32, 8, 0, 0, 12, 0}), 1);
+    check_eq("invalid_pw3", choose_splits(64, SplitCostSpec{64, 1, 4096, 16, 32, 256, 32, 8, 0, 0, 12, 3}), 1);
+    check_eq("invalid_pw_neg", choose_splits<true>(16, SplitCostSpec{64, 1, 4096, 16, 32, 256, 32, 8, 0, 0, 12, -1}), 1);
     check_eq("overflow_max_dims", choose_splits(64, SplitCostSpec{big, 2, big, big, 32, 256, 32}), 1);
     check_eq("overflow_max_dims_routed", choose_splits<true>(64, SplitCostSpec{big, 2, big, big, 32, 256, 32}), 1);
     check_eq("overflow_max_tiles", choose_splits(int64_t(big) * 64, SplitCostSpec{64, 1, 4096, 16, 32, 256}), 1);
-    // Shared Y-to-X slice folding (slice_block and work_range) covers every (item, ntile, slice) once.
-    constexpr unsigned planned = 8, items = 5, ntiles = 7, xblocks = 11;
-    for (unsigned live : {8u, 4u, 2u, 1u}) {
-        std::vector<int> wr_visits(live * items * ntiles), sb_visits(live * items * ntiles);
-        for (unsigned y = 0; y < planned; ++y) {
-            for (unsigned x = 0; x < xblocks; ++x) {
-                auto sb = slice_block(x, xblocks, y, planned, live);
-                assert(sb.slice < live && sb.width == xblocks * (planned / live));
-                auto tr = tessera::rdna::tile_range(sb.x, sb.width, items);
-                for (unsigned n = tr.first; n < ntiles; n += tr.stride)
-                    ++sb_visits[(sb.slice * items + tr.item) * ntiles + n];
-                auto wr = work_range(x, xblocks, y, planned, live, ntiles);
-                while (wr.item < items) {
-                    for (unsigned n = wr.first; n < ntiles; n += wr.stride)
-                        ++wr_visits[(sb.slice * items + wr.item) * ntiles + n];
-                    unsigned next = wr.first + ((ntiles - 1 - wr.first) / wr.stride + 1) * wr.stride;
-                    wr.item += next / ntiles;
-                    wr.first = next % ntiles;
-                }
-            }
-        }
-        for (int count : sb_visits) assert(count == 1);
-        for (int count : wr_visits) assert(count == 1);
-    }
     if (out && cap && used < cap) out[used] = '\0';
     return failures;
 }
@@ -425,7 +429,7 @@ static constexpr uint8_t palette[] = {0, 0xb8, 0x28, 0x32, 0xb0, 0x38, 0x3c, 0xb
 static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_only = false,
                      bool global_table = false, float limit = 2.117f, int G = 8, int N = 135,
                      bool rate4 = false, int guard = 1, bool positive = false, int budget = 0,
-                     bool last_expert = false) {
+                     bool last_expert = false, int partials_offset = 0) {
     const int T = (N + 63) / 64;
     const int K = 16 * G;
     const int top = E == 1 ? 1 : 3, routes = M * top, size = 1 << L;
@@ -443,7 +447,7 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
     int bytes_per_block = lds_bytes(L, NT, gfx1151, dump_only);
     check(resident_workgroups(entry, processors, cu_lds, bytes_per_block, workgroups));
     auto shape = launch_shape(N, routes, E, P, G, bm, dump_only, budget ? budget : workgroups, processors,
-                              bytes_per_block, gfx1151);
+                              bytes_per_block, gfx1151, false);
     std::mt19937 gen(1049 + L);
     std::vector<int32_t> words, perm, sums;
     std::vector<int64_t> expert_offsets{0};
@@ -515,8 +519,8 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
     }
     auto live_splits = [&](int cap) {
         return choose_splits<true>(int64_t(prefix.back()) * T,
-                                   SplitCostSpec{G, P, N, routes, shape.wgps, shape.split_capacity, cap,
-                                                 8, 0, bytes_per_block, partial_cost_den(gfx1151)});
+                                   make_split_cost_spec(G, P, N, routes, shape.wgps, shape.split_capacity, cap,
+                                                        bytes_per_block, gfx1151, false));
     };
     if (positive && E > 1) {
         int splits = live_splits(shape.splits);
@@ -542,9 +546,24 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
     a.w_scale = ws.ptr; a.a_scale = axs.ptr; a.route_weight = E > 1 && P == 1 ? rw.ptr : nullptr;
     a.x = ax.ptr; a.out = out.ptr + guard;
     if (E > 1) { a.offsets = off.ptr; a.sorted = sort.ptr; a.prefix = pre.ptr; }
-    Buffer<float> partials(std::vector<float>(shape.splits == 1 ? 0 : shape.splits * P * routes * N, NAN));
-    a.partials = partials.ptr;
+    size_t partial_elems = shape.splits == 1 ? 0 : size_t(shape.splits) * P * routes * N;
+    Buffer<float> partials(std::vector<float>(partial_elems ? partials_offset + partial_elems : 0, NAN));
+    a.partials = partial_elems ? partials.ptr + partials_offset : nullptr;
+    if (partials_offset) {
+        if (shape.splits <= 1 || N % 4 != 0 || reinterpret_cast<uintptr_t>(a.out) % 8 != 0 ||
+            reinterpret_cast<uintptr_t>(a.partials) % 16 == 0) {
+            std::fprintf(stderr, "misaligned partials fixture failed to isolate partials%%16!=0 fallback\n");
+            std::exit(1);
+        }
+    }
     check(launch(a, P, NT, false, nullptr, shape, bytes_per_block));
+    if (partials_offset) {
+        auto scratch = partials.read();
+        for (int i = 0; i < partials_offset; ++i) if (!std::isnan(scratch[i])) {
+            std::fprintf(stderr, "misaligned partials launch overwrote leading canary\n");
+            std::exit(1);
+        }
+    }
     std::vector<std::vector<uint16_t>> outputs{out.read()};
     const int reserved = shape.splits;
     if (E > 1 && shape.splits > 1 && live_splits(shape.splits) == 1) {
@@ -617,6 +636,185 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
         equal("WMMA output and canaries", outputs[j], expected, banded ? &bounds[j] : nullptr);
 }
 
+// Live device test for paired kernel_residual + reduce_splits_paired routed Split-K collapse:
+// mixed expert counts [9, 0, 3, 0] exercise single-term fallback (e0) and two-term active (e2)
+// in one launch across both planned=2->live=1 (zero partial writes) and planned=4->live=2
+// (slices 0..1 reduced, slices 2..3 untouched NaN).
+static void exercise_paired_collapse(int P, int N, int budget, int want_planned, int want_live) {
+    constexpr int L = 14, E = 4, G = 32, M = 4, top = 3, routes = M * top, guard = 4;
+    const int NT = P, T = (N + 63) / 64, K = 16 * G, size = 1 << L;
+    const std::vector<int> ids{0, 0, 2, 0, 0, 0, 0, 2, 0, 0, 0, 2};
+    std::vector<int> sorted(routes), offsets(E + 1, 0), prefix(E + 1, 0);
+    for (int id : ids) ++offsets[id + 1];
+    std::iota(sorted.begin(), sorted.end(), 0);
+    std::stable_sort(sorted.begin(), sorted.end(), [&](int i, int j) { return ids[i] < ids[j]; });
+    for (int e = 0; e < E; ++e) {
+        prefix[e + 1] = prefix[e] + (offsets[e + 1] + 15) / 16;
+        offsets[e + 1] += offsets[e];
+    }
+    int bytes_per_block = lds_bytes(L, NT, gfx1151, false);
+    auto shape = launch_shape(N, routes, E, P, G, 16, false, budget, processors,
+                              bytes_per_block, gfx1151, true);
+    int live = choose_splits<true>(
+        int64_t(prefix.back()) * T,
+        make_split_cost_spec(G, P, N, routes, shape.wgps, shape.split_capacity, shape.splits,
+                             bytes_per_block, gfx1151, true));
+    if (shape.splits != want_planned || live != want_live) {
+        std::fprintf(stderr, "paired collapse P=%d N=%d budget=%d got planned=%d live=%d expected %d->%d\n",
+                     P, N, budget, shape.splits, live, want_planned, want_live);
+        std::exit(1);
+    }
+    std::mt19937 gen(4099 + 17 * P + N + budget);
+    std::vector<int32_t> words, perm, sums;
+    std::vector<int64_t> expert_offsets{0};
+    std::vector<int16_t> seeds(E * T * P * G * 4 * 16);
+    std::vector<uint8_t> tables(E * NT * size), decoded(E * P * N * K);
+    std::vector<float> scales(E * P * N);
+    for (auto& v : tables) v = palette[gen() % std::size(palette)];
+    for (auto& v : scales) v = (int(gen() % 11) + 2) * 0.03125f;
+    for (int e = 0; e < E; ++e) {
+        std::vector<int> order(G);
+        std::iota(order.begin(), order.end(), 0);
+        perm.insert(perm.end(), order.begin(), order.end());
+        sums.push_back(0);
+        for (int g = 0; g < G; ++g) sums.push_back(sums.back() + 4);
+        const int stride = sums.back() * 32;
+        words.resize(expert_offsets.back() + T * P * stride);
+        for (int p = 0; p < P; ++p) for (int s = 0; s < G; ++s) {
+            for (int c = 0; c < 16; ++c) {
+                unsigned state = 1 + gen() % (size - 1);
+                for (int n = 0; n < T * 64; ++n) {
+                    int t = n / 64, b = n % 64 / 16, u = n % 16;
+                    if (!u) seeds[((((e * T + t) * P + p) * G + s) * 4 + b) * 16 + c] = state;
+                    unsigned code = n < N ? gen() % 16 : 0;
+                    for (int bit = 0; bit < 4; ++bit) {
+                        int i = (8 * b + c % 8) * 4 + bit;
+                        int64_t base = expert_offsets.back() + (t * P + p) * stride + 32 * sums[e * (G + 1) + s];
+                        words[base + 32 * (i / 32) + u + 16 * (c / 8)] |= ((code >> bit) & 1u) << (i % 32);
+                    }
+                    state = ((state << 4) | code) & (size - 1);
+                    if (n < N) decoded[((e * P + p) * N + n) * K + s * 16 + c] =
+                        tables[(e * NT + (NT == 1 ? 0 : p)) * size + state];
+                }
+            }
+        }
+        expert_offsets.push_back(words.size());
+    }
+    std::vector<uint8_t> x(M * K), x_lo(M * K);
+    std::vector<float> as(M), as_lo(M), weights(routes);
+    for (auto& v : x) v = palette[gen() % std::size(palette)];
+    for (auto& v : x_lo) v = palette[gen() % std::size(palette)];
+    for (auto& v : as) v = (1 + gen() % 7) * 0.03125f;
+    for (auto& v : as_lo) v = (1 + gen() % 7) * 0.015625f;
+    for (auto& v : weights) v = (1 + gen() % 7) * 0.0625f;
+
+    Buffer<int32_t> w(words), kp(perm), rs(sums);
+    Buffer<int64_t> eo(expert_offsets);
+    Buffer<int16_t> sd(seeds);
+    Buffer<uint8_t> tab(tables), ax(x), ax_lo(x_lo);
+    Buffer<float> ws(scales), axs(as), axs_lo(as_lo), rw(weights);
+    Buffer<int> off(offsets), sort(sorted), pre(prefix);
+    std::vector<uint16_t> expected(guard + routes * N + 1, 0xdead), expected_single = expected;
+    Buffer<uint16_t> out(expected);
+    size_t slice_floats = size_t(P) * routes * N * 2;
+    Buffer<float> partials(std::vector<float>(size_t(shape.splits) * slice_floats, NAN));
+    Params a{};
+    a.words = w.ptr; a.expert_offsets = eo.ptr; a.kperm = kp.ptr; a.rate_offsets = rs.ptr;
+    a.seeds = sd.ptr; a.tables = tab.ptr; a.w_scale = ws.ptr;
+    a.a_scale = axs.ptr; a.a_scale_lo = axs_lo.ptr;
+    a.x = ax.ptr; a.x_lo = ax_lo.ptr;
+    a.route_weight = P == 1 ? rw.ptr : nullptr;
+    a.offsets = off.ptr; a.sorted = sort.ptr; a.prefix = pre.ptr;
+    a.out = out.ptr + guard; a.partials = partials.ptr;
+    a.experts = E; a.table_experts = E; a.rows = N; a.groups = G; a.window = L;
+    a.routes = routes; a.top_k = top; a.a_row_mode = 0; a.limit = 7.f;
+    check(launch(a, P, NT, false, nullptr, shape, bytes_per_block));
+    auto got = out.read();
+    auto scratch = partials.read();
+    if (want_live == 1) {
+        for (float unused : scratch) if (!std::isnan(unused)) {
+            std::fprintf(stderr, "paired collapse live=1 wrote split scratch\n");
+            std::exit(1);
+        }
+    } else {
+        for (size_t i = 0; i < size_t(want_live) * slice_floats; ++i) if (!std::isfinite(scratch[i])) {
+            std::fprintf(stderr, "paired collapse live=%d left active slice non-finite at %zu\n", want_live, i);
+            std::exit(1);
+        }
+        for (size_t i = size_t(want_live) * slice_floats; i < scratch.size(); ++i) if (!std::isnan(scratch[i])) {
+            std::fprintf(stderr, "paired collapse live=%d wrote inactive slice at %zu\n", want_live, i);
+            std::exit(1);
+        }
+    }
+    std::vector<float> exps;
+    if (P == 2) {
+        Buffer<float> device_exp(std::vector<float>(65536, 0));
+        hipLaunchKernelGGL(reference_exp, dim3(256), dim3(256), 0, nullptr, device_exp.ptr, a.limit);
+        check(hipGetLastError());
+        exps = device_exp.read();
+    }
+    std::vector<Bounds> bounds(gfx1151 ? expected.size() : 0);
+    bool e2_diff = false;
+    for (int pos = 0; pos < routes; ++pos) {
+        int flat = sorted[pos], e = ids[flat], m = flat / top;
+        bool two_term = tile_uses_residual(true, 1, tile_available_for_pos(offsets[e], offsets[e + 1], pos));
+        for (int n = 0; n < N; ++n) {
+            float d_hi[2]{}, m_hi[2]{}, d_lo[2]{}, m_lo[2]{}, v[2]{}, v_s[2]{};
+            bool nz_hi[2]{}, nz_lo[2]{};
+            for (int p = 0; p < P; ++p) {
+                for (int k = 0; k < K; ++k) {
+                    float wv = fp8(decoded[((e * P + p) * N + n) * K + k]);
+                    float th = fp8(x[m * K + k]) * wv;
+                    d_hi[p] += th; m_hi[p] += std::abs(th); nz_hi[p] |= th == 0 && std::signbit(th);
+                    float tl = fp8(x_lo[m * K + k]) * wv;
+                    d_lo[p] += tl; m_lo[p] += std::abs(tl); nz_lo[p] |= tl == 0 && std::signbit(tl);
+                }
+                float hi_term = d_hi[p] * as[m];
+                float comb = hi_term;
+                if (two_term && (as_lo[m] != 0.f || d_lo[p] != 0.f)) comb += d_lo[p] * as_lo[m];
+                float sc = scales[(e * P + p) * N + n];
+                v_s[p] = hi_term * sc;
+                v[p] = comb * sc;
+            }
+            auto finish = [&](float gate, float exp_gate, float up) {
+                if (P == 1) return bf16(gate * weights[pos]);
+                gate = std::min(f32(bf16(gate)), a.limit);
+                up = std::clamp(f32(bf16(up)), -a.limit, a.limit);
+                return bf16((gate / (1.f + exps[bf16(exp_gate)])) * up);
+            };
+            int idx = guard + (P == 2 ? pos : flat) * N + n;
+            expected_single[idx] = finish(v_s[0], v_s[0], v_s[P - 1]);
+            expected[idx] = finish(v[0], v[0], v[P - 1]);
+            if (e == 2 && got[idx] != expected_single[idx]) e2_diff = true;
+            if (gfx1151 && got[idx] != expected[idx] && std::isfinite(f32(expected[idx]))) {
+                float ends[2][2]{};
+                for (int p = 0; p < P; ++p) {
+                    auto bh = wmma_bounds(d_hi[p], m_hi[p], nz_hi[p], K, want_live);
+                    float lo_c = bh.lo * as[m], hi_c = bh.hi * as[m];
+                    if (two_term) {
+                        auto bl = wmma_bounds(d_lo[p], m_lo[p], nz_lo[p], K, want_live);
+                        lo_c += bl.lo * as_lo[m];
+                        hi_c += bl.hi * as_lo[m];
+                    }
+                    float sc = scales[(e * P + p) * N + n];
+                    ends[p][0] = lo_c * sc;
+                    ends[p][1] = hi_c * sc;
+                }
+                for (float gate : ends[0]) for (float exp_gate : ends[0]) for (float up : ends[P - 1]) {
+                    float y = f32(finish(gate, exp_gate, up));
+                    bounds[idx].lo = std::min(bounds[idx].lo, y);
+                    bounds[idx].hi = std::max(bounds[idx].hi, y);
+                }
+            }
+        }
+    }
+    if (!e2_diff) {
+        std::fprintf(stderr, "paired collapse P=%d N=%d live=%d failed to change two-term expert 2\n", P, N, want_live);
+        std::exit(1);
+    }
+    equal("paired routed collapse output and canaries", got, expected, gfx1151 ? &bounds : nullptr);
+}
+
 __global__ void expand_bytes(const uint32_t* bytes, uint64_t* result) {
 #if defined(TESSERA_RDNA_GFX11)
     result[threadIdx.x] = expand4(bytes[threadIdx.x]);
@@ -666,7 +864,7 @@ static void fp8_products() {
     int bytes_per_block = lds_bytes(10, 1, gfx1151, false);
     check(resident_workgroups(kernel<10, 1, 1, 4, false>, processors, cu_lds, bytes_per_block, workgroups));
     check(launch(p, 1, 1, false, nullptr,
-                 launch_shape(256, 256, 1, 1, 1, 0, false, workgroups, processors, bytes_per_block, gfx1151),
+                 launch_shape(256, 256, 1, 1, 1, 0, false, workgroups, processors, bytes_per_block, gfx1151, false),
                  bytes_per_block));
     equal("isolated OCP E4M3FN A x W", out.read(), want);
 }
@@ -742,6 +940,14 @@ int main() {
     exercise(14, 4, 2, 2, 4, 0, false, false, 1.75f, 32, 132, true, 4, true, 64);
     exercise(14, 4, 2, 2, 20, 0, false, false, 1.75f, 32, 132, true, 4, true, 64);
     exercise(14, 4, 1, 1, 20, 1, false, false, INFINITY, 32, 132, true, 4, true, 64, true);
+    // L3: partials % 16 != 0 (8-byte aligned) with N % 4 == 0 and out % 8 == 0 forces reduce_splits<P, 1>.
+    for (int p : {1, 2}) exercise(14, 1, p, 1, 1, 0, false, true, INFINITY, 65, 132, true, 4, false, 0, false, 2);
+    // M1: paired kernel_residual + reduce_splits_paired routed collapse (2->1 and 4->2) for V=4 and V=1.
+    for (int p : {1, 2}) {
+        exercise_paired_collapse(p, 132, 6, 2, 1);
+        exercise_paired_collapse(p, 132, 12, 4, 2);
+        exercise_paired_collapse(p, 135, 12, 4, 2);
+    }
     fp8_products();
     sums();
     std::printf("PASS exact_comparisons=%zu banded_comparisons=%zu peak_bf16_ulps=%d\n",

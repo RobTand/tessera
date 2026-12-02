@@ -213,15 +213,15 @@ __device__ __forceinline__ int run_end(const int* prefix, int s, int last, int r
     }
     return lo;
 }
-template<int P>
+template<int P, bool Paired>
 __device__ __forceinline__ int routed_live_splits(const Params& p, unsigned items, unsigned tiles, int planned_splits) {
 #if defined(TESSERA_RDNA_GFX11)
     constexpr bool kGfx11 = true;
 #else
     constexpr bool kGfx11 = false;
 #endif
-    SplitCostSpec spec{p.groups, P, p.rows, p.routes, p.wgps, p.split_capacity,
-                       planned_splits, 8, 0, p.lds_bytes, partial_cost_den(kGfx11)};
+    auto spec = make_split_cost_spec(p.groups, P, p.rows, p.routes, p.wgps, p.split_capacity,
+                                     planned_splits, p.lds_bytes, kGfx11, Paired);
     return choose_splits<true>(int64_t(items) * tiles, spec);
 }
 #endif
@@ -242,7 +242,7 @@ __device__ __forceinline__ void kernel_impl(Params p, unsigned items) {
     if constexpr (!Dump) if (p.prefix) {
         items = p.prefix[p.experts];
         if (splits > 1) {
-            splits = routed_live_splits<P>(p, items, tiles, splits);
+            splits = routed_live_splits<P, Residual>(p, items, tiles, splits);
             if (blockIdx.y >= splits) return;
         }
     }
@@ -463,7 +463,7 @@ template<int P, int V>
 __global__ void reduce_splits(Params p, int splits, unsigned chunks) {
 #if defined(TESSERA_RDNA_GFX11) || defined(TESSERA_RDNA_GFX12)
     if (p.prefix && splits > 1) {
-        splits = routed_live_splits<P>(p, p.prefix[p.experts], (unsigned(p.rows) + 63) / 64, splits);
+        splits = routed_live_splits<P, false>(p, p.prefix[p.experts], (unsigned(p.rows) + 63) / 64, splits);
         if (splits == 1) return;
     }
     int64_t count = int64_t(p.routes) * p.rows;
@@ -501,7 +501,7 @@ template<int P, int V>
 __global__ void reduce_splits_paired(Params p, int splits, unsigned chunks) {
 #if defined(TESSERA_RDNA_GFX11) || defined(TESSERA_RDNA_GFX12)
     if (p.prefix && splits > 1) {
-        splits = routed_live_splits<P>(p, p.prefix[p.experts], (unsigned(p.rows) + 63) / 64, splits);
+        splits = routed_live_splits<P, true>(p, p.prefix[p.experts], (unsigned(p.rows) + 63) / 64, splits);
         if (splits == 1) return;
     }
     int64_t count = int64_t(p.routes) * p.rows;
@@ -776,7 +776,7 @@ void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at:
     if (!workgroups)
         C10_HIP_CHECK(resident_workgroups(entry, limits.processors, limits.cu_lds, bytes, workgroups));
     auto shape = launch_shape(rows, p.routes, e, proj, groups, bm, dump, workgroups, limits.processors,
-                              bytes, limits.gfx11);
+                              bytes, limits.gfx11, paired);
     TORCH_CHECK(shape.mt == mt, "RDNA launch_shape mt disagrees with selected kernel");
     if (shape.splits > 1) {
         partials = at::empty({shape.splits, proj, p.routes, int64_t(rows) * (paired ? 2LL : 1LL)},
