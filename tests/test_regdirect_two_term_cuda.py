@@ -131,3 +131,103 @@ def test_class_dispatch_consumes_both_terms(operands):
     assert not torch.equal(out, want)
     direct(x_lo=rr.with_zero_row(lo), a_scale_lo=sl)
     assert torch.equal(out, want)
+
+
+@pytest.mark.parametrize("mode", [0, 2])
+@pytest.mark.parametrize("route_tiles,parts,two_term", [
+    (1, 1, False),
+    (1, 3, True),
+    (8, 1, False),
+    (16, 1, False),
+])
+def test_r2_through_r5_dump_and_gemm_parity(mode, route_tiles, parts, two_term):
+    from tessera import fragment_wire
+
+    device = torch.device("cuda")
+    # 6 experts covering pure R2/R5 and mixed (2,3), (3,4), (4,5), (2,5), across 2 row tiles (256 rows)
+    # and 4 unit k-steps with non-zero start_state so history, intra-tile warp boundary, and inter-tile
+    # boundary are all exercised.
+    pairs = [(2, 2), (5, 5), (2, 3), (3, 4), (4, 5), (2, 5)]
+    experts_n, rows, ks = len(pairs), 256, 4
+    ng = rr.GROUPS[mode]
+    projs = rr.TABLES[mode]
+    cols = ks * ng * rr.KSTEP
+    group_name = "gate_up" if mode == 0 else "down"
+    gen = torch.Generator().manual_seed(700 + mode * 17 + route_tiles * 3 + parts)
+    expert_inputs = []
+    expected_bytes = []
+    for e, (ra, rb) in enumerate(pairs):
+        half = cols // 2
+        rates = (ra,) * half + (rb,) * (cols - half)
+        codes = torch.stack([
+            torch.stack([torch.randint(0, 1 << r, (rows,), generator=gen, dtype=torch.int64) for r in rates], dim=1)
+            for _ in range(projs)
+        ])
+        start = torch.randint(0, 1 << 14, (projs, cols), generator=gen, dtype=torch.int64)
+        # Ensure bit 0..13 sensitivity on the first 14 columns.
+        start[:, :14] = (1 << torch.arange(14))
+        tab_vals = (torch.randint(0, 9, (projs, 1 << 14), generator=gen) - 4).to(torch.float8_e4m3fn).view(torch.uint8)
+        scale = (torch.randint(1, 9, (projs, rows), generator=gen).float()) / 256.0
+        fw = fragment_wire.repack_codes(codes, rates, projection_group=group_name, start_state=start)
+        dec = fragment_wire.decode_fragment(fw, tab_vals).reshape(projs, rows, cols)
+        expected_bytes.append(dec.to(device))
+        expert_inputs.append((codes.to(device), rates, start.to(device), tab_vals.to(device), scale.to(device)))
+
+    planes = rr.fragment_stack(mode, expert_inputs)
+    stack = rr.FragmentStack(**planes)
+    # Verify fragment_synth.reference_decode matches fragment_wire.decode_fragment for every expert.
+    for e in range(experts_n):
+        assert torch.equal(reference_decode(planes, e), expected_bytes[e])
+
+    m = 3 if route_tiles == 1 else 6
+    gen_cu = torch.Generator(device=device).manual_seed(900 + mode * 31 + route_tiles)
+    # Every expert gets at least one route so DUMP writes all 6 experts.
+    base_ids = torch.arange(experts_n, device=device, dtype=torch.long)
+    extra = torch.randint(0, experts_n, (m * 2 - experts_n,), device=device, generator=gen_cu) if m * 2 > experts_n else base_ids[:0]
+    ids = torch.cat([base_ids, extra])
+    order = ids.argsort(stable=True).int()
+    counts = ids.bincount(minlength=experts_n)
+    sb = 8 * route_tiles
+    def prefix(count):
+        return torch.cat([count.new_zeros(1), count]).cumsum(0, dtype=torch.int32)
+    offsets, items = prefix(counts), prefix((counts + sb - 1) // sb)
+    task_rows = 64 if (mode == 0 and route_tiles == 16) else rr.TILE
+    geom = rr.Geometry(route_tiles, sb, parts, rows // task_rows, 8)
+    part, arrive = rr.scratch(geom, experts_n, len(ids), device)
+    arows = m if mode == 0 else len(ids)
+    xh = torch.randint(-4, 5, (arows, cols), device=device, generator=gen_cu).to(torch.float8_e4m3fn)
+    xl = torch.randint(-4, 5, (arows, cols), device=device, generator=gen_cu).to(torch.float8_e4m3fn)
+    sh = (torch.arange(arows, device=device) % 5 + 1).float() / 4.0
+    sl = (torch.arange(arows, device=device) % 3 + 1).float() / 32.0
+    rw = (torch.arange(len(ids), device=device) % 3 + 1).float() / 4.0
+    out = torch.full((len(ids), rows), float("nan"), dtype=torch.bfloat16, device=device)
+    dump = torch.full((experts_n, projs, rows, cols), 0xFF, dtype=torch.uint8, device=device)
+    kw = dict(x_lo=rr.with_zero_row(xl), a_scale_lo=sl) if two_term else {}
+    stack.launch(geom, rr.with_zero_row(xh), sh, offsets, order, rw, items, 0, experts_n, out, part, arrive,
+                 top_k=2, a_row_mode=int(mode == 2), mul_weight=(mode == 2), limit=1.5, dump=dump, **kw)
+    torch.cuda.synchronize()
+    for e in range(experts_n):
+        assert torch.equal(dump[e], expected_bytes[e]), f"DUMP mismatch for expert {e} profile {pairs[e]}"
+    off = offsets.tolist()
+    weights = [b.view(torch.float8_e4m3fn).double() for b in expected_bytes]
+    for e in range(experts_n):
+        for start_pos in range(off[e], off[e + 1], sb):
+            pos = torch.arange(start_pos, min(start_pos + sb, off[e + 1]), device=device)
+            flat = order[pos].long()
+            arow = flat // 2 if mode == 0 else pos
+            yrow = pos if mode == 0 else flat
+            active = two_term and route_tiles == 1 and len(pos) <= 4
+            x = xh.double()[arow] * sh[arow, None]
+            if active:
+                x += xl.double()[arow] * sl[arow, None]
+            z = (x @ weights[e].transpose(1, 2)) * stack.wscale[e, :, None, :]
+            if mode == 2:
+                want = z[0] * rw[pos, None]
+                assert torch.equal(out[yrow], want.bfloat16()), f"down mismatch for expert {e} profile {pairs[e]}"
+            else:
+                gate, up = z.bfloat16().double()
+                gate = gate.clamp(max=1.5)
+                want = gate.sigmoid() * gate * up.clamp(-1.5, 1.5)
+                err = 6 * torch.finfo(torch.float32).eps * want.abs()
+                assert (out[yrow] >= (want - err).float().bfloat16()).all()
+                assert (out[yrow] <= (want + err).float().bfloat16()).all()

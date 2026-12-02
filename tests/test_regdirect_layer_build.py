@@ -13,6 +13,7 @@ import sys
 import pytest
 import torch
 
+from tessera import fragment_wire
 from tessera import regdirect_routed as rr
 from tessera.decode import replay_window
 from tessera.errors import GrammarError
@@ -116,13 +117,107 @@ def test_layer_stacks_require_each_expert_to_spend_its_class_rung():
         rr.layer_stacks(gate, up, down, tables, wrong)
 
 
-@pytest.mark.parametrize("rate", [2, 5])
-def test_layer_stacks_refuse_fragment_only_rate(rate):
+def test_rate_and_history_geometry_derived_from_fragment_wire():
+    assert rr.SUPPORTED_RATES == fragment_wire.FRAGMENT_RATES
+    assert not hasattr(rr, "HIST_LANES")
+    assert [rr.history_lanes(r) for r in rr.SUPPORTED_RATES] == [12, 8, 8, 8]
+
+
+def test_pack_rate_validates_fragment_rates_and_ksa_with_grammar_error():
+    for ra in fragment_wire.FRAGMENT_RATES:
+        for rb in fragment_wire.FRAGMENT_RATES:
+            for ksa in (0, 1, rr.KS_MAX):
+                packed = rr.pack_rate(ra, rb, ksa)
+                assert (packed & 15, (packed >> 4) & 15, packed >> 8) == (ra, rb, ksa)
+    for bad in ((0, 3, 1), (1, 3, 1), (6, 3, 1), (3, 1, 1), (3, 6, 1), (3, 4, -1), (3, 4, rr.KS_MAX + 1),
+                (True, 3, 1), (3, 4, False)):
+        with pytest.raises(GrammarError):
+            rr.pack_rate(*bad)
+
+
+@pytest.mark.parametrize("pair", [(2, 2), (5, 5), (2, 3), (4, 5), (2, 5)])
+def test_layer_stacks_serve_r2_through_r5_and_mixed_pairs(pair):
+    ra, rb = pair
+    gu_cols, dn_cols = SHAPES["gate"][1], SHAPES["down"][1]
+    gu_pattern = (ra,) * (gu_cols // 2) + (rb,) * (gu_cols // 2)
+    dn_pattern = (ra,) * (dn_cols // 2) + (rb,) * (dn_cols // 2)
+    gu_rates = [gu_pattern] * E
+    dn_rates = [dn_pattern] * E
+    (gate, gc, gs), (up, uc, us) = _bundle("gate", gu_rates, 11), _bundle("up", gu_rates, 12)
+    down, dc, ds = _bundle("down", dn_rates, 13)
+    tables = tuple(_table(b) for b in (gate, up, down))
+    rungs = {e: tuple(sum(r) * 256 // len(r) for r in (gu_rates[e], gu_rates[e], dn_rates[e])) for e in range(E)}
+    stacks = rr.layer_stacks(gate, up, down, tables, rungs)
+    for mode, stack in stacks.items():
+        rr.FragmentStack(**stack)
+    for e in range(E):
+        got = reference_decode(stacks[0], e)
+        fw_gu = fragment_wire.repack_codes(torch.stack([gc[e], uc[e]]), gu_rates[e], projection_group="gate_up",
+                                           start_state=torch.stack([gs[e], us[e]]) if e == 1 else None)
+        dec_gu = fragment_wire.decode_fragment(fw_gu, torch.stack([tables[0][e], tables[1][e]])).reshape(2, *gc[e].shape)
+        assert torch.equal(got, dec_gu)
+        assert torch.equal(got[0], _expected(tables[0][e], gc[e], gu_rates[e], gs[e]))
+        assert torch.equal(got[1], _expected(tables[1][e], uc[e], gu_rates[e], us[e]))
+        got_dn = reference_decode(stacks[2], e)
+        fw_dn = fragment_wire.repack_codes(dc[e].unsqueeze(0), dn_rates[e], projection_group="down",
+                                           start_state=ds[e].unsqueeze(0) if e == 1 else None)
+        dec_dn = fragment_wire.decode_fragment(fw_dn, tables[2][e].unsqueeze(0)).unsqueeze(0)
+        assert torch.equal(got_dn, dec_dn)
+        assert torch.equal(got_dn[0], _expected(tables[2][e], dc[e], dn_rates[e], ds[e]))
+
+
+@pytest.mark.parametrize("rate", [1, 6])
+def test_layer_stacks_refuse_unsupported_rate(rate):
     cols = SHAPES["gate"][1]
     layer = _layer([(3,) * cols] * (E - 1) + [(rate,) * cols])
-    with pytest.raises(ValueError) as exc:
+    with pytest.raises(GrammarError, match=f"rate {rate}"):
         rr.layer_stacks(*layer)
-    assert str(exc.value) == f"stage 1 serves rates {rr.STAGE1_RATES}, got ({rate}, {rate})"
+
+
+def test_fragment_stack_refuses_three_rate_expert():
+    cols = 32 * 3
+    rates = (2,) * 32 + (3,) * 32 + (4,) * 32
+    codes = torch.zeros(2, 128, cols, dtype=torch.int64)
+    table = torch.zeros(2, 1 << 14, dtype=torch.uint8)
+    scale = torch.ones(2, 128, dtype=torch.float32)
+    with pytest.raises(GrammarError, match="at most two rates"):
+        rr.fragment_stack(0, [(codes, rates, None, table, scale)])
+
+
+@pytest.mark.parametrize("bad_packed", [
+    1 | (3 << 4) | (2 << 8),
+    6 | (3 << 4) | (2 << 8),
+    3 | (1 << 4) | (2 << 8),
+    3 | (6 << 4) | (2 << 8),
+    3 | (4 << 4) | (-1 << 8),
+    3 | (4 << 4) | (5 << 8),
+])
+def test_fragment_stack_post_init_refuses_invalid_rate_profile(bad_packed):
+    cols = 128
+    rates = (3,) * 64 + (4,) * 64
+    codes = torch.zeros(2, 128, cols, dtype=torch.int64)
+    table = torch.zeros(2, 1 << 14, dtype=torch.uint8)
+    scale = torch.ones(2, 128, dtype=torch.float32)
+    planes = rr.fragment_stack(0, [(codes, rates, None, table, scale)])
+    planes["rate"] = torch.tensor([bad_packed], dtype=torch.int32)
+    with pytest.raises(GrammarError, match="rates|ksa"):
+        rr.FragmentStack(**planes)
+
+
+def test_fragment_stack_post_init_refuses_undersized_wire_or_hist():
+    cols = 128
+    rates = (2,) * 64 + (5,) * 64
+    codes = torch.zeros(2, 128, cols, dtype=torch.int64)
+    table = torch.zeros(2, 1 << 14, dtype=torch.uint8)
+    scale = torch.ones(2, 128, dtype=torch.float32)
+    planes = rr.fragment_stack(0, [(codes, rates, None, table, scale)])
+    rr.FragmentStack(**planes)
+    short_wire = dict(planes, wire=planes["wire"][:-1])
+    with pytest.raises(GrammarError, match="wire"):
+        rr.FragmentStack(**short_wire)
+    short_hist = dict(planes, hist=planes["hist"][:-1])
+    with pytest.raises(GrammarError, match="hist"):
+        rr.FragmentStack(**short_hist)
 
 
 def test_a_bresenham_mixed_unit_is_refused_by_name():

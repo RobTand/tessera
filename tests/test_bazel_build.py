@@ -17,6 +17,7 @@ import pytest
 from accounting_source_support import isolated_prismaquant_imports
 
 ROOT = Path(__file__).resolve().parents[1]
+_RDNA_WINDOW_TEST = 'test_rdna_window'
 
 
 def _load(name, path):
@@ -265,6 +266,33 @@ def native_inputs(tmp_path):
 def test_native_inputs_follow_readers(native_inputs, module, expected):
     graph, serving = native_inputs
     assert {Path(path).name for path in graph.data[serving + module]} == expected
+
+
+def _generated_rules(path, kind):
+    for statement in ast.parse((ROOT / path).read_text()).body:
+        if isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call):
+            call = statement.value
+            if isinstance(call.func, ast.Name) and call.func.id == kind:
+                yield {field.arg: ast.literal_eval(field.value) for field in call.keywords}
+
+
+def test_rdna_window_lanes_get_native_inputs_from_libraries():
+    rules = _generated_rules('tests/BUILD.bazel', 'ts_py_test')
+    lanes = [rule for rule in rules if rule['path'] == f'tests/{_RDNA_WINDOW_TEST}.py']
+    assert {'torch', 'bytes'} <= {rule['lane'] for rule in lanes}
+    assert not [(rule['name'], label) for rule in lanes for label in rule.get('data', ())
+                if 'serving/csrc' in label]
+
+
+def test_rdna_window_library_matches_loader_native_inputs():
+    tests = _generated_rules('tests/BUILD.bazel', 'ts_py_library')
+    sources = _generated_rules('src/tessera/BUILD.bazel', 'ts_py_library')
+    test = next(rule for rule in tests if rule['name'] == f'{_RDNA_WINDOW_TEST}_lib')
+    loader = next(rule for rule in sources if rule['name'] == 'rdna_window')
+    assert '//src/tessera:files/serving/csrc' not in test['data'], test['name']
+    expected = {f'//src/tessera:{label}' for label in loader['data'] if label.startswith('serving/csrc/')}
+    assert expected
+    assert {label for label in test['data'] if 'serving/csrc/' in label} == expected
 
 
 def test_contract_loaders_and_leaf_closure(native_inputs):

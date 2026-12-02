@@ -436,8 +436,13 @@ def test_loader_stages_sources_and_keeps_intermediates(monkeypatch, tmp_path):
     assert call["sources"] == [str(build / "rdna_window.cu")]
     assert call["build_directory"] == str(build)
     assert call.get("keep_intermediates", True) is True
-    for name in ("rdna_window.cu", "rdna_window_reader.cuh", "rdna_window_prepare.cuh", "rdna_wmma.cuh"):
-        assert (build / name).read_bytes() == (ROOT / "src/tessera/serving/csrc" / name).read_bytes()
+    for path in (
+        ROOT / "src/tessera/serving/csrc/rdna_window.cu",
+        ROOT / "src/tessera/serving/csrc/rdna_window_reader.cuh",
+        ROOT / "src/tessera/serving/csrc/rdna_window_prepare.cuh",
+        ROOT / "src/tessera/serving/csrc/rdna_wmma.cuh",
+    ):
+        assert (build / path.name).read_bytes() == path.read_bytes()
 
 
 def test_route_plan_only_schedules_active_blocks():

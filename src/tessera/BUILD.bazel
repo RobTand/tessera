@@ -827,9 +827,9 @@ ts_py_library(
     deps = [
         ":__init___cycle",
         ":errors",
+        ":native_window_moe_cycle",
         ":rdna_fragment_wire_a4",
         ":rdna_quant",
-        ":rdna_regdirect",
     ],
 )
 

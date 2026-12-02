@@ -10,8 +10,9 @@
 // HOW IT DECODES.  The weight is the A operand of mma.sync m16n8k32 E4M3.  A
 // warp owns 16 rows (tile rows g and g + 8 are rows 2g and 2g + 1) and walks K;
 // lane (g, t) decodes its two rows of eight columns straight into its A
-// fragment.  A row's window reaches into the two rows before it: lanes g - 1
-// and g - 2 (shuffles), and for g < 2 the previous 16-row block's lanes 6 and 7
+// fragment.  A row's window reaches into the preceding rows: lanes g - 1,
+// g - 2 (and g - 3 for R2) via shuffles, and for the leading lane-groups
+// (g < 3 for R2, g < 2 for R3..R5) the previous 16-row block's trailing lanes
 // (one load of that unit, or of the history unit in front of tile 0).  No
 // decoded weight passes through shared memory; there is no producer warp and
 // no barrier per k-step.  See docs/design/register-direct-routed.md.
@@ -44,6 +45,7 @@
 #include <cmath>
 #include <type_traits>
 #include <limits>
+#include <vector>
 
 namespace {
 
@@ -54,10 +56,17 @@ constexpr int TILE = WARPS * BLOCK_ROWS;        // 128 rows per task
 constexpr int KSTEP = 32;                       // columns per pair group per unit k-step
 constexpr int WIN = 14;
 constexpr int TAB = 1 << WIN;
-constexpr int HIST_LANES = 8;                   // a history unit keeps lanes (6, t) and (7, t)
+constexpr int MIN_RATE = 2;
+constexpr int MAX_RATE = 5;
 constexpr int KS_MAX = 128;                     // unit k-steps per expert (K = 4096 gate/up)
 constexpr int XKC = 4;                          // prefill: unit k-steps per staged activation chunk
 constexpr uint32_t FULL = 0xffffffffu;
+
+// Matches tessera.fragment_wire.history_lanes(R): 12 lanes (20..31) for R2, 8 lanes (24..31) for R3..R5.
+__host__ __device__ constexpr int hist_lanes_of(int R) { return R == 2 ? 12 : 8; }
+__host__ __device__ constexpr bool supported_rate(int R) { return R >= MIN_RATE && R <= MAX_RATE; }
+// min(R * hist_lanes_of(R)) over R in {2, 3, 4, 5}: 2 * 12 == 3 * 8 == 24.
+constexpr int MIN_HIST_WORDS_PER_SLOT = 24;
 
 struct Params {
     const uint32_t* wire;          // fragment words, all experts
@@ -108,7 +117,8 @@ __device__ __forceinline__ uint32_t field(const uint32_t (&W)[R], int off) {
     const int wi = off >> 5, bo = off & 31;
     constexpr uint32_t MASK = (1u << LEN) - 1u;
     if (bo + LEN <= 32) return (W[wi] >> (32 - bo - LEN)) & MASK;
-    return __funnelshift_r(W[wi + 1], W[wi], 64 - bo - LEN) & MASK;
+    const int wi1 = wi + 1 < R ? wi + 1 : wi;
+    return __funnelshift_r(W[wi1], W[wi], 64 - bo - LEN) & MASK;
 }
 
 // L2 eviction policies: the wire is streamed once (evict_first); the activation
@@ -140,11 +150,12 @@ __device__ __forceinline__ void cp_async16(void* smem_dst, const void* gsrc) {
 __device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;"); }
 __device__ __forceinline__ void cp_async_wait_all() { asm volatile("cp.async.wait_group 0;" ::: "memory"); }
 
-// Both pair groups of one unit k-step: the 24-bit context pp | p1 | own of each
-// column gives the windows of rows 2g (c >> R) and 2g + 1 (c), looked up in the
-// group's table.
+// Both pair groups of one unit k-step: the multi-group context of each column
+// gives the 14-bit windows of rows 2g (c >> R) and 2g + 1 (c), looked up in
+// the group's table.
 template <int R, int PG>
-__device__ __forceinline__ void decode_group(const uint32_t (&o)[R], const uint32_t (&p1)[R], const uint32_t (&pp)[R],
+__device__ __forceinline__ void decode_group(const uint32_t (&o)[R], const uint32_t (&p1)[R],
+                                             const uint32_t (&pp)[R], const uint32_t (&ppp)[R],
                                              const uint8_t* tab, uint32_t (&a)[4]) {
     uint32_t v0[8], v1[8];
     #pragma unroll
@@ -155,6 +166,14 @@ __device__ __forceinline__ void decode_group(const uint32_t (&o)[R], const uint3
             const int w = q >> 2, b = 3 - (q & 3);     // a pair is one byte, MSB-first
             const uint32_t lo = __byte_perm(o[w], p1[w], b | ((4 + b) << 4));
             c = __byte_perm(lo, pp[w], 0x0010 | ((4 + b) << 8));
+        } else if constexpr (R == 2) {
+            const int off = q * 4;
+            c = (field<2, 4>(ppp, off) << 12) | (field<2, 4>(pp, off) << 8)
+              | (field<2, 4>(p1, off) << 4) | field<2, 4>(o, off);
+        } else if constexpr (R == 5) {
+            // p1 (10b) | o (10b) = 20 bits covers both 14-bit windows (bits [18:5] and [13:0]).
+            const int off = q * 10;
+            c = (field<5, 10>(p1, off) << 10) | field<5, 10>(o, off);
         } else {
             const int off = q * 2 * R;
             c = (field<R, 2 * R>(pp, off) << (4 * R)) | (field<R, 2 * R>(p1, off) << (2 * R)) | field<R, 2 * R>(o, off);
@@ -168,34 +187,38 @@ __device__ __forceinline__ void decode_group(const uint32_t (&o)[R], const uint3
     a[3] = pack4(v1[4], v1[5], v1[6], v1[7]);
 }
 
-// The history pairs of one unit k-step: pp from lane g - 2 and p1 from lane
-// g - 1, or (g < 2) from the boundary words bb, which hold the previous 16-row
-// block's lane g + 6.
-template <int R>
-__device__ __forceinline__ void history(const uint32_t (&o)[R], const uint32_t (&bb)[R], int g,
-                                        uint32_t (&p1)[R], uint32_t (&pp)[R]) {
-    #pragma unroll
-    for (int i = 0; i < R; ++i) {
-        const uint32_t up4 = __shfl_up_sync(FULL, o[i], 4);
-        const uint32_t up8 = __shfl_up_sync(FULL, o[i], 8);
-        const uint32_t dn4 = __shfl_down_sync(FULL, bb[i], 4);
-        pp[i] = g < 2 ? bb[i] : up8;
-        p1[i] = g == 0 ? dn4 : up4;
-    }
-}
-
-// The same for words [W0, W1] only: a split warp's projection lies in those words.
+// The history pairs of words [W0, W1] for one unit k-step:
+// - R2: ppp (g - 3), pp (g - 2), p1 (g - 1), from bb at g < 3 (previous block's lanes 20..31).
+// - R3/R4: pp (g - 2), p1 (g - 1), from bb at g < 2 (previous block's lanes 24..31).
+// - R5: p1 (g - 1) only, from bb at g == 1 via dn4 (previous block's lanes 28..31).
 template <int R, int W0, int W1>
 __device__ __forceinline__ void history_range(const uint32_t (&o)[R], const uint32_t (&bb)[R], int g,
-                                              uint32_t (&p1)[R], uint32_t (&pp)[R]) {
+                                              uint32_t (&p1)[R], uint32_t (&pp)[R], uint32_t (&ppp)[R]) {
     #pragma unroll
     for (int i = W0; i <= W1; ++i) {
         const uint32_t up4 = __shfl_up_sync(FULL, o[i], 4);
-        const uint32_t up8 = __shfl_up_sync(FULL, o[i], 8);
         const uint32_t dn4 = __shfl_down_sync(FULL, bb[i], 4);
-        pp[i] = g < 2 ? bb[i] : up8;
-        p1[i] = g == 0 ? dn4 : up4;
+        if constexpr (R == 2) {
+            const uint32_t up8 = __shfl_up_sync(FULL, o[i], 8);
+            const uint32_t up12 = __shfl_up_sync(FULL, o[i], 12);
+            const uint32_t dn8 = __shfl_down_sync(FULL, bb[i], 8);
+            ppp[i] = g < 3 ? bb[i] : up12;
+            pp[i] = g < 2 ? dn4 : up8;
+            p1[i] = g == 0 ? dn8 : up4;
+        } else if constexpr (R == 5) {
+            p1[i] = g == 0 ? dn4 : up4;
+        } else {
+            const uint32_t up8 = __shfl_up_sync(FULL, o[i], 8);
+            pp[i] = g < 2 ? bb[i] : up8;
+            p1[i] = g == 0 ? dn4 : up4;
+        }
     }
+}
+
+template <int R>
+__device__ __forceinline__ void history(const uint32_t (&o)[R], const uint32_t (&bb)[R], int g,
+                                        uint32_t (&p1)[R], uint32_t (&pp)[R], uint32_t (&ppp)[R]) {
+    history_range<R, 0, R - 1>(o, bb, g, p1, pp, ppp);
 }
 
 // Where a lane reads its own words and its boundary words in one rate segment.
@@ -209,17 +232,19 @@ template <int R>
 __device__ __forceinline__ SegPtr seg_ptr(const Params& p, const uint32_t* seg, long seg_tile_words,
                                           const uint32_t* hseg, int T, int warp, int lane, int g, int t) {
     constexpr int UNIT = WARPS * R * 32;
+    constexpr int H = hist_lanes_of(R);
+    constexpr int H_GROUPS = H / 4;                  // 3 for R2 (lanes 20..31), 2 for R3..R5 (lanes 24..31)
     SegPtr s;
     s.own = seg + (long)T * seg_tile_words + warp * R * 32 + lane;
     s.ostride = UNIT;
     s.bnd = reinterpret_cast<const uint32_t*>(p.zeros) + lane;
     s.bstride = 0;
     s.bistride = 32;
-    if (g < 2) {
-        const int bl = (g + 6) * 4 + t;
+    if (g < H_GROUPS) {
+        const int bl = (g + (8 - H_GROUPS)) * 4 + t;
         if (warp > 0) { s.bnd = seg + (long)T * seg_tile_words + (warp - 1) * R * 32 + bl; s.bstride = UNIT; }
         else if (T > 0) { s.bnd = seg + (long)(T - 1) * seg_tile_words + (WARPS - 1) * R * 32 + bl; s.bstride = UNIT; }
-        else { s.bnd = hseg + g * 4 + t; s.bstride = R * HIST_LANES; s.bistride = HIST_LANES; }
+        else { s.bnd = hseg + g * 4 + t; s.bstride = R * H; s.bistride = H; }
     }
     return s;
 }
@@ -252,18 +277,18 @@ __device__ __forceinline__ void kseg_reg(const Params& p, const SegPtr& sp, int 
         #pragma unroll
         for (int d = 0; d < D; ++d) {
             const bool live = s + d < s1;
-            uint32_t o[R], p1[R], pp[R], bv[R];
+            uint32_t o[R], p1[R] = {}, pp[R] = {}, ppp[R] = {}, bv[R];
             #pragma unroll
             for (int i = 0; i < R; ++i) { o[i] = wb[d][i]; bv[i] = bb[d][i]; }
-            history<R>(o, bv, g, p1, pp);
+            history<R>(o, bv, g, p1, pp, ppp);
             uint2 xs[NG];
             #pragma unroll
             for (int pg = 0; pg < NG; ++pg) xs[pg] = xb[d][pg];
             load(d, min(s + d + D, s1 - 1));
             if (!live) continue;
             uint32_t a[2][4];
-            decode_group<R, 0>(o, p1, pp, tab, a[0]);
-            decode_group<R, 1>(o, p1, pp, tab + (MODE == 0 ? TAB : 0), a[1]);
+            decode_group<R, 0>(o, p1, pp, ppp, tab, a[0]);
+            decode_group<R, 1>(o, p1, pp, ppp, tab + (MODE == 0 ? TAB : 0), a[1]);
             if (DUMP && dump_item) {
                 #pragma unroll
                 for (int pg = 0; pg < 2; ++pg) {
@@ -398,6 +423,7 @@ __global__ void __launch_bounds__(THREADS, 2) rd_decode(Params p) {
         const int n0 = k.T * TILE + warp * BLOCK_ROWS;
         int ra, rb, ksa;
         rate_of(p, k.e, ra, rb, ksa);
+        if (!supported_rate(ra) || !supported_rate(rb) || ksa < 0 || ksa > p.KS) __trap();
         const bool two_term = p.x_lo && k.cnt <= 4;
         auto route = [&](int column) { return two_term ? column % 4 : column; };
         const int i = route(g);
@@ -424,17 +450,22 @@ __global__ void __launch_bounds__(THREADS, 2) rd_decode(Params p) {
             const SegPtr sp = seg_ptr<RR>(p, seg, tile_words, hseg, k.T, warp, lane, g, t);
             kseg_reg<RR, MODE, D, DUMP>(p, sp, a, b, slot0, s_kp, xrow, pol_w, pol_x, g, t, k.e, n0, dump_item, smem, acc);
         };
-        {
-            const int a = ks0, b = min(ks1, ksa);
-            if (ra == 4) run(std::integral_constant<int, 4>{}, w0, h0, a, b, 0);
-            else run(std::integral_constant<int, 3>{}, w0, h0, a, b, 0);
-        }
-        if (ksa < p.KS) {
-            const int a = max(ks0, ksa) - ksa, b = ks1 - ksa;
-            const uint32_t* wB = w0 + tileA;
-            const uint32_t* hB = h0 + (long)ksa * ra * HIST_LANES;
-            if (rb == 4) run(std::integral_constant<int, 4>{}, wB, hB, a, b, ksa);
-            else run(std::integral_constant<int, 3>{}, wB, hB, a, b, ksa);
+        #pragma unroll 1
+        for (int seg_id = 0; seg_id < 2; ++seg_id) {
+            const int r = seg_id == 0 ? ra : rb;
+            const int a = seg_id == 0 ? ks0 : max(ks0, ksa) - ksa;
+            const int b = seg_id == 0 ? min(ks1, ksa) : ks1 - ksa;
+            if (a >= b) continue;
+            const uint32_t* seg = seg_id == 0 ? w0 : w0 + tileA;
+            const uint32_t* hseg = seg_id == 0 ? h0 : h0 + (long)ksa * ra * hist_lanes_of(ra);
+            const int slot0 = seg_id == 0 ? 0 : ksa;
+            switch (r) {
+                case 2: run(std::integral_constant<int, 2>{}, seg, hseg, a, b, slot0); break;
+                case 3: run(std::integral_constant<int, 3>{}, seg, hseg, a, b, slot0); break;
+                case 4: run(std::integral_constant<int, 4>{}, seg, hseg, a, b, slot0); break;
+                case 5: run(std::integral_constant<int, 5>{}, seg, hseg, a, b, slot0); break;
+                default: __trap();
+            }
         }
 
         bool finish = true;
@@ -535,10 +566,10 @@ __device__ __forceinline__ void kseg_xs(const Params& p, const SegPtr& sp, int s
         #pragma unroll
         for (int d = 0; d < D; ++d) {
             const bool live = s + d < s1;
-            uint32_t o[R] = {}, bv[R] = {}, p1[R] = {}, pp[R] = {};
+            uint32_t o[R] = {}, bv[R] = {}, p1[R] = {}, pp[R] = {}, ppp[R] = {};
             #pragma unroll
             for (int i = W0; i <= W1; ++i) { o[i] = wb[d][i]; bv[i] = bb[d][i]; }
-            history_range<R, W0, W1>(o, bv, g, p1, pp);
+            history_range<R, W0, W1>(o, bv, g, p1, pp, ppp);
             load(d, min(s + d + D, s1 - 1));
             if (!live) continue;
             const int S = slot0 + s + d;
@@ -547,7 +578,7 @@ __device__ __forceinline__ void kseg_xs(const Params& p, const SegPtr& sp, int s
             if constexpr (SPLIT) {
                 constexpr int PR = PRC < 0 ? 0 : PRC;
                 uint32_t a[4];
-                decode_group<R, PR>(o, p1, pp, tab + PR * TAB, a);
+                decode_group<R, PR>(o, p1, pp, ppp, tab + PR * TAB, a);
                 if (DUMP && dump_item) {
                     const int cg = kp[S];
                     uint8_t* row0 = p.dump + (((long)e * 2 + PR) * p.N + n0 + 2 * g) * p.Kx + cg * KSTEP + 8 * t;
@@ -563,8 +594,8 @@ __device__ __forceinline__ void kseg_xs(const Params& p, const SegPtr& sp, int s
                 }
             } else {
                 uint32_t a[2][4];
-                decode_group<R, 0>(o, p1, pp, tab, a[0]);
-                decode_group<R, 1>(o, p1, pp, tab + (MODE == 0 ? TAB : 0), a[1]);
+                decode_group<R, 0>(o, p1, pp, ppp, tab, a[0]);
+                decode_group<R, 1>(o, p1, pp, ppp, tab + (MODE == 0 ? TAB : 0), a[1]);
                 if (DUMP && dump_item) {
                     #pragma unroll
                     for (int pg = 0; pg < 2; ++pg) {
@@ -629,6 +660,7 @@ __global__ void __launch_bounds__(THREADS, 1) rd_prefill(Params p) {
         const int T128 = row0 / TILE, w128 = (row0 % TILE) / BLOCK_ROWS;
         int ra, rb, ksa;
         rate_of(p, k.e, ra, rb, ksa);
+        if (!supported_rate(ra) || !supported_rate(rb) || ksa < 0 || ksa > p.KS) __trap();
         int xrow[COPIES];
         #pragma unroll
         for (int c = 0; c < COPIES; ++c) {
@@ -684,13 +716,21 @@ __global__ void __launch_bounds__(THREADS, 1) rd_prefill(Params p) {
                                                            smem, rt_live, s_kp, acc);
             }
         };
-        if (ra == 4) run(std::integral_constant<int, 4>{}, w0, h0, 0, ksa, 0);
-        else run(std::integral_constant<int, 3>{}, w0, h0, 0, ksa, 0);
-        if (ksa < p.KS) {
-            const uint32_t* wB = w0 + tileA;
-            const uint32_t* hB = h0 + (long)ksa * ra * HIST_LANES;
-            if (rb == 4) run(std::integral_constant<int, 4>{}, wB, hB, 0, p.KS - ksa, ksa);
-            else run(std::integral_constant<int, 3>{}, wB, hB, 0, p.KS - ksa, ksa);
+        #pragma unroll 1
+        for (int seg_id = 0; seg_id < 2; ++seg_id) {
+            const int r = seg_id == 0 ? ra : rb;
+            const int b = seg_id == 0 ? ksa : p.KS - ksa;
+            if (b <= 0) continue;
+            const uint32_t* seg = seg_id == 0 ? w0 : w0 + tileA;
+            const uint32_t* hseg = seg_id == 0 ? h0 : h0 + (long)ksa * ra * hist_lanes_of(ra);
+            const int slot0 = seg_id == 0 ? 0 : ksa;
+            switch (r) {
+                case 2: run(std::integral_constant<int, 2>{}, seg, hseg, 0, b, slot0); break;
+                case 3: run(std::integral_constant<int, 3>{}, seg, hseg, 0, b, slot0); break;
+                case 4: run(std::integral_constant<int, 4>{}, seg, hseg, 0, b, slot0); break;
+                case 5: run(std::integral_constant<int, 5>{}, seg, hseg, 0, b, slot0); break;
+                default: __trap();
+            }
         }
         if constexpr (SPLIT) {
             // up warps hand their accumulators to the gate warp of the same block
@@ -855,8 +895,9 @@ void forward(int64_t mode, int64_t route_tiles, bool dump,
     const auto N = wscale.size(2), Kx = KS * ng * KSTEP;
     TORCH_CHECK(N > 0 && N <= INT_MAX && N % TILE == 0, "rows must be a positive multiple of ", TILE);
     TORCH_CHECK(kperm.numel() == E * KS * ng, "kperm [E, KS * groups]");
-    TORCH_CHECK(wire.numel() / (N / TILE * KS * WARPS * 3 * 32) >= E && hist.numel() >= E * KS * 3 * HIST_LANES,
-                "wire and history must hold at least the R3 units for each expert");
+    TORCH_CHECK(wire.numel() / (N / TILE * KS * WARPS * MIN_RATE * 32) >= E &&
+                hist.numel() >= E * KS * MIN_HIST_WORDS_PER_SLOT,
+                "wire and history must hold at least the R2 units for each expert");
     TORCH_CHECK(offsets.numel() == E + 1 && item_off.numel() == E + 1, "offsets and item_off [E + 1]");
     TORCH_CHECK(routes <= INT_MAX && routes % top_k == 0, "sorted must hold whole tokens of top_k routes");
     const auto rows = a_row_mode == 0 ? routes / top_k : routes;
@@ -920,6 +961,35 @@ void forward(int64_t mode, int64_t route_tiles, bool dump,
     p.xzero = (int)((x.size(0) - 1) * x.size(1));
     p.limit = std::isfinite(limit) ? (float)limit : std::numeric_limits<float>::infinity();
     auto st = at::cuda::getCurrentCUDAStream();
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    C10_CUDA_CHECK(cudaStreamIsCapturing(st, &cap));
+    if (cap == cudaStreamCaptureStatusNone && E > 0) {
+        int32_t stack_rates[512];
+        std::vector<int32_t> heap_rates;
+        int32_t* host_rates = stack_rates;
+        if (E > 512) {
+            heap_rates.resize(E);
+            host_rates = heap_rates.data();
+        }
+        C10_CUDA_CHECK(cudaMemcpyAsync(host_rates, rate.data_ptr<int32_t>(),
+                                       E * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+        C10_CUDA_CHECK(cudaStreamSynchronize(st));
+        int64_t need_wire = 0, need_hist = 0;
+        const int64_t nt = N / TILE;
+        for (int64_t e = 0; e < E; ++e) {
+            const int32_t v = host_rates[e];
+            const int ra = v & 15, rb = (v >> 4) & 15, ksa = v >> 8;
+            TORCH_CHECK(supported_rate(ra) && supported_rate(rb),
+                        "rate[", e, "] has unsupported rate pair (", ra, ", ", rb,
+                        "); expected rates in [", MIN_RATE, ", ", MAX_RATE, "]");
+            TORCH_CHECK(ksa >= 0 && ksa <= KS,
+                        "rate[", e, "] has ksa=", ksa, " outside [0, ", KS, "]");
+            need_wire += nt * ((int64_t)ksa * ra + (KS - ksa) * rb) * WARPS * 32;
+            need_hist += (int64_t)ksa * ra * hist_lanes_of(ra) + (KS - ksa) * rb * hist_lanes_of(rb);
+        }
+        TORCH_CHECK(wire.numel() >= need_wire && hist.numel() >= need_hist,
+                    "wire and history are too small for the unpacked rate profile");
+    }
     if (dump) run<true>(mode, route_tiles, &p, (int)grid, st); else run<false>(mode, route_tiles, &p, (int)grid, st);
 }
 

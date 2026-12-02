@@ -604,7 +604,7 @@ The [Wave 1 measurement](measurements/2026-12-01-nvfp4-multi-term-reevaluation.m
 
 `tessera.regdirect_routed` owns the register-direct routed T-8 kernel (`serving/csrc/regdirect_routed.cu`).
 Each warp decodes its own MMA A fragment from the fragment wire and never stages decoded weights in shared memory.
-It serves the e4m3 family at a 14-bit window with the row-scale epilogue, at R3, R4 and their k-step mix.
+It serves the e4m3 family at a 14-bit window with the row-scale epilogue, at R2 through R5 (`tessera.fragment_wire.FRAGMENT_RATES`) and any two-rate k-step mix. History lane widths come from `tessera.fragment_wire.history_lanes` (12 lanes for R2 and 8 for R3 through R5).
 Today's LUT class kernel stays the default. This kernel is selected nowhere until it passes G3 v2 and an end-to-end serve.
 `build_layer(gate, up, down, classes, device, *, top_k, max_tokens)` reads the class build's full storage-ordered bundles.
 It returns `parameters["regdirect"]`, one tuple of tensors per mode in `PAYLOAD_FIELDS` order, and a tensor-free `RegDirectClassKernel`.
@@ -621,7 +621,7 @@ Each expert must spend exactly its class rung. A per-column (Bresenham) mixed ru
 `kernel_window_gemv.unpack_tile_words` is the inverse of the tile-order repack that the bundles hold.
 The opaque operation `tessera::routed_regdirect_classes` takes nine planes per mode and accepts the two original scratch lists for call compatibility.
 Input weighting requires one route per token. The SwiGLU clamp preserves NaNs in both BF16-rounded projections.
-The native launch checks tensor devices, buffer sizes, strides, alignment and writable overlap before submitting work.
+The native launch checks tensor devices, buffer sizes, strides, alignment and writable overlap before submitting work. Outside CUDA graph capture, it copies each expert's packed rate to host (synchronizing the launch stream in eager mode) and validates `(ra, rb, ksa)` and rate-implied wire/history sizes with `TORCH_CHECK`. Device kernels dispatch explicitly over `R in {2, 3, 4, 5}` with a fail-closed guard instead of falling back to R3 (closing [issue 1907](https://github.com/RobTand/tessera/issues/1907)).
 Only the first route superblock of an active expert writes its decoded weight dump.
 Its resource registry entry holds only streams, events and the tensor-free binding. The LUT planes stay loaded:
 they retire only with a serving default switch, after G3 v2, an end-to-end serve and Rob's approval.
@@ -762,24 +762,71 @@ K accumulation. Gate/up rounds both projections to BF16 before SwiGLU.
 Down applies the route weight before BF16 rounding. `token_sum_shared`
 rounds the ordered route sum to BF16 before the shared add.
 
-The K loop dispatches once per rate run and has no workgroup barrier.
-LDS holds only the physical code tables. At L=14 the LDS capacity is eight
-single-table or four two-table workgroups per 128 KiB WGP. The scale LUT
-stays in wave registers. A persistent block replaces its LDS contents only
-when the physical table changes. Dense down reuses weights for 16, 32 or
-64 activation rows. Gate/up and routed down use 16 or 32. Routed calls use
-the prefix for their tile height. Dense down uses 32 rows when the 64-row
-grid would leave capacity idle. With at least 32 K groups, dense calls can
-split K into two, four or eight slices. HIP reports the register and wave limit of the
-selected kernel with zero dynamic LDS. Each launch supplies exactly `Pt * 2**L`
-bytes of dynamic LDS for the tables. The block budget uses the smaller of
-the HIP limit and the number of blocks whose tables fit in one WGP's LDS.
-The launcher caches this count per device and kernel.
-A dense grid shorter than two resident waves launches one block per tile and slice.
-Batch size, L, Pt, WGP count and kernel occupancy determine the slice count.
-The reduction sums FP32 partials in slice order before the epilogue. Changes
-in batch size, routing or device can change that order. The same input can
-therefore round to different BF16 outputs on `gfx1151` and `gfx1201`.
+Each block copies its physical tables to dynamic LDS in aligned 16-byte units.
+The weight scale LUT stays in wave registers. The K loop selects the word stride
+and history conditions once per rate run. Gate/up issues the word, history and
+scale-index loads for both projections in the same K step. It unpacks the
+activation once and updates each projection's own FP32 accumulator. Gate/up
+reuses the last live input row for padding and writes only live rows. Down
+skips a whole 16-row tile when it contains no live rows.
+Only the current word load in single-M-tile compute kernels on `gfx1201` uses
+the non-temporal hint. Both devices cache history loads. Each lane unpacks eight
+activation nibbles. On `gfx1151`, the two half-waves exchange their FP16 quarters to
+assemble all 16 values in K order.
+The ISA audit checks Wave32, zero static LDS, zero private bytes and zero
+register spills. It reports SGPR and VGPR use for each compiled kernel and reducer.
+
+Dense and routed down use 16, 32 or 64 activation rows per tile. Gate/up uses
+16 or 32. Eager routing adds width `bm` when `peak > bm // 2`. The largest
+expert then needs more than one tile at half that width. Graph capture chooses
+a fixed width from the route and expert counts. Eager calls and graph replays
+both compute the live prefix on the device. The input word plane needs 16-byte
+alignment. A routed call must supply a prefix for a supported width.
+An invalid expert ID in eager mode raises a grammar error. During ROCm graph
+replay it trips a device assertion. The error can surface at the next stream
+synchronization, and the process may need to restart before further GPU work.
+
+The block capacity is the WGP count times the smaller of two limits. HIP reports
+the kernel's register and wave limit with zero dynamic LDS. The planner assumes
+that the dynamic LDS of one block must fit in the LDS of one CU. It reads the CU
+LDS size from the HIP per-block limit. The LDS limit is then
+`2 * floor(CU_LDS / dynamic_LDS_bytes)` blocks per WGP.
+Compute kernels stage 512 bytes of FP16 activation scales when the code tables
+total at most 8 KiB or when MT=4 uses one table. At L=14 with one table and
+64 KiB per CU, MT=1 and MT=2 use 16,384 bytes (eight blocks per WGP).
+MT=4 uses 16,896 bytes (six blocks). Two tables use 32,768 bytes (four blocks).
+Dump kernels allocate only their code tables.
+
+The planner prices split traffic per output column and projection. At nominal
+rate four, each of the G groups reads four bytes of words, half a byte of
+seeds and half a byte of scale indices. S slices write and reread FP32
+partials for each effective activation row. The planner requires
+`8 * M_eff * S <= 5 * G` and at least eight groups per slice
+(`S <= floor(G / 8)`) before splitting. Dense calls use `M_eff = routes`.
+Routed calls use `M_eff = min(routes, tile_width)`. Both projections incur
+the same factor, so their count cancels from the bound.
+
+The routed split target is the smaller of resident capacity and four blocks per WGP.
+Four 128-thread blocks supply four Wave32 waves per SIMD on a four-SIMD WGP.
+Dense down halves a 64-row tile when its unsplit grid falls below four blocks
+per WGP. Dense calls target resident capacity up to the same traffic bound.
+When all routes fit one activation tile, the host plans a routed call for one
+active expert. The device chooses the slice count from the live tile count.
+
+Dense, routed and dump blocks stride over the flat grid of activation and
+output tiles. Each K slice launches one block per tile up to the signed 32-bit
+X-grid limit. Beyond that limit, blocks stride at resident capacity per slice.
+A block copies a new physical code table only when its expert changes.
+Shared code tables and the activation-scale table load once per block.
+The device reads the live prefix before any shared-memory barrier. Surplus Y
+groups supply more X blocks per live slice. A planned single slice needs
+no partial buffer or reducer. A live single slice writes output directly.
+The reducer uses four columns when the row width and both pointers permit
+aligned vector access. It uses one column otherwise.
+The reduction sums FP32 partials in slice order before the epilogue. Eager
+calls and graph replays can choose different tile widths and slice counts.
+Batch size, routing and device can also change the order of the FP32 sum.
+These changes can round the same input to different BF16 outputs.
 
 For E experts, P projections, G groups, T = ceil(rows/64), and physical table
 axes Et and Pt, `resident_bytes` charges
@@ -891,7 +938,7 @@ The final tile contains zero codes outside the declared rows.
 The reference decode returns native E4M3 bytes, with gate rows before up rows.
 It does not apply row scales.
 The byte audit covers encoded BODY bits, fragment words, history size, and decoded bytes for every rate in `FRAGMENT_RATES` (R2 through R5).
-The stage-1 `regdirect_routed` build accepts `STAGE1_RATES = (3, 4)` and refuses R2 and R5 before kernel launch.
+The stage-1 `regdirect_routed` build derives `SUPPORTED_RATES = FRAGMENT_RATES` (`(2, 3, 4, 5)`) and `history_lanes` from `tessera.fragment_wire`. It fails closed with `GrammarError` (Python) or `TORCH_CHECK` (native eager launch) on unsupported rates, three-rate experts, or out-of-range k-step splits before kernel launch.
 This module does not change the encoder, disk format, or selected serving path.
 
 Re-stamped 2026-10-07 for the producer correction in issue #1018.
