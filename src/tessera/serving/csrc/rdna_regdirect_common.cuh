@@ -9,7 +9,7 @@ namespace tessera::rdna {
 // cap (alu_blocks), whereas passing dynamic LDS > 0 divides by the 64 KiB per-block/per-CU limit
 // rather than the WGP's 128 KiB LDS. Applying min(alu_blocks, 2 * floor(lds_per_cu / bytes))
 // matches atomic-counter hardware residency probes on all probed power-of-two/8704 B sizes
-// (gfx1151: 0/1024/8704/16384/32768/65536 B; gfx1201: 1024/4096/8192/16384/32768/65536 B;
+// (gfx1151: 1024/8704/16384/32768/65536 B; gfx1201: 1024/4096/8192/16384/32768/65536 B;
 // conservative at 16896 B where both GPUs reach 7/WGP), failing closed to 0 on non-positive inputs.
 TESSERA_RDNA_HD constexpr int blocks_per_wgp(int alu_blocks, int lds_per_cu, int bytes) {
     if (alu_blocks <= 0 || lds_per_cu <= 0 || bytes <= 0) return 0;

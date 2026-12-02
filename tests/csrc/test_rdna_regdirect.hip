@@ -65,7 +65,7 @@ extern "C" int rdna_launch_checks(char* out, size_t cap) {
         }
     };
     // WGP LDS occupancy: 2 * floor(cu_lds / bytes) matches measured hardware concurrency on probed
-    // rdna_regdirect LDS sizes and is conservative at 16896 B (6 vs 7/WGP measured on gfx1151).
+    // rdna_regdirect LDS sizes and is conservative at 16896 B (6 vs 7/WGP measured on gfx1151 and gfx1201).
     static_assert(blocks_per_wgp(16, 65536, lds_bytes(14, 1, true, false)) == 4);
     static_assert(blocks_per_wgp(16, 65536, lds_bytes(14, 2, true, false)) == 2);
     static_assert(blocks_per_wgp(16, 65536, lds_bytes(14, 1, false, false)) == 8);
