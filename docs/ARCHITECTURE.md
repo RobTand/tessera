@@ -670,7 +670,7 @@ Other E4M3 prefill kernels widen each tile in shared memory. FP16 uses a shared 
 Preparation selects the R3/R4 kernel when all active slots use those rates.
 Dense split RT = 4 gate/up uses one block per output tile and K part on this path.
 The four-rate kernel also uses this split schedule for widened dense E4M3.
-Dense split RT = 1 FP16 gate/up uses this schedule for every rate pair.
+Dense split FP16 gate/up uses this schedule for every rate pair at RT = 1 and RT = 2.
 The planner uses the full-K kernel capacity to choose the part count.
 The four-rate kernel uses a widened table for RT = 4 FP16 down.
 When each active expert has one route, FP16 gate/up can stage its permuted input row with its lookup table.
