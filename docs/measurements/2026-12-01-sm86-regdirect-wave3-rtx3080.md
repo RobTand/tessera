@@ -23,7 +23,7 @@ A pair gives the forward and reverse sweep results, in that order.
 
 Routed M=4 FP16 gate/up reached 51.3% in the forward sweep and 51.2% in reverse. The 70% target requires 472.9 GB/s. Each alternative LUT placement reduced throughput. The production kernel retains the shared lookup.
 
-Routed FP16 down at M=1 slowed by 15.5% / 15.2% cold and 18.0% / 17.6% warm. Tokens/J fell by 10.1% / 10.5%. A possible cause is the occupancy change after `d040c47a` removed the FP16 residual branch at compile time. RT=1 fell from 127 to 75 registers and rose from two to three blocks per SM. Trial C at two blocks took 58.4 / 59.4 µs and Trial D at three took 68.6 / 68.6 µs. These trials did not isolate occupancy. Routed FP16 down cold time improved 1.5–6.5% at M≥4. The capacity decision remains open. [Issue 1940](https://github.com/RobTand/tessera/issues/1940)
+Routed FP16 down at M=1 slowed by 15.5% / 15.2% cold and 18.0% / 17.6% warm. Tokens/J fell by 10.1% / 10.5%. A possible cause is the occupancy change after `d040c47a` removed the FP16 residual branch at compile time. RT=1 fell from 126–128 in the Wave 3 trials to 75 registers and rose from two to three blocks per SM. Trial C at two blocks took 58.4 / 59.4 µs and Trial D at three took 68.6 / 68.6 µs. These trials did not isolate occupancy. Routed FP16 down cold time improved 1.5–6.6% at M≥4. The capacity decision remains open. [Issue 1940](https://github.com/RobTand/tessera/issues/1940)
 
 At routed M=64, preserving the route groups cut cold time by 3.6× for gate/up and 3.2× for down. All groups in this workload used the high term only. Smaller groups still read the residual and retained the error reduction shown below.
 
@@ -31,7 +31,7 @@ Dense M=256 FP16 down took 68.6 µs in both orders and delivered 11,734 / 11,819
 
 The broad one-stage trial slowed routed M=1 down and dense M=16 E4M3 gate/up. Both retain two stages. [Dense trial](/mnt/shared/flux-jobs/tessera-sm86-wave3-6M519YAF/mix/dense.json) · [Routed trial](/mnt/shared/flux-jobs/tessera-sm86-wave3-6M519YAF/mix/routed.json)
 
-Dense M=256 FP16 gate/up lost 4.5% / 8.6% in tokens/J while cold time stayed within about one timer tick. Reverse-sweep board power rose from 324.6 to 343.3 W.
+Dense M=256 FP16 gate/up lost 4.5% / 8.6% in tokens/J while cold time rose 1.0 / 1.9 µs (0.7% / 1.4%). Reverse-sweep board power rose from 324.6 to 343.3 W.
 
 In the preconditioned widening trial, the 64-bit load took 62.46 µs in both orders. The 128-bit load took 61.44 / 62.46 µs with 128 threads and 62.46 / 61.44 µs with 256 threads. Both improved tokens/J but neither reduced cold time in both orders. The production kernel keeps the 64-bit load. Its RT=4 FP16 gate/up MMA uses 152 registers and one resident block per SM. The 128-register target remains open.
 
