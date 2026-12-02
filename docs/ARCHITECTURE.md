@@ -628,7 +628,7 @@ Gate/up and down reuse these prefixes. The routed target is the smaller of resid
 Each block has four Wave32 waves. Four blocks give four waves per SIMD on the four-SIMD WGP.
 When all routes fit one M tile, the host plans for one live expert.
 The device prefix can reduce the slice count to match the live expert count.
-Blocks from surplus Y groups then share the output columns of each active slice, keeping the full resident workgroup budget when `workgroups > 4 * wgps`.
+Blocks from surplus Y groups then share the output columns of each active slice. The launch grid can use all resident workgroups. The routed target sets only the slice count.
 A single slice writes output directly. With multiple slices, the reducer adds FP32 partials in slice order before applying the epilogue.
 It processes four columns together when row length and output alignment permit.
 The same shape can sum FP32 partials in different orders on different devices.
