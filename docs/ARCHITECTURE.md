@@ -7337,6 +7337,7 @@ Selected-expert decode retains the groups it validates for every launch chunk.
 Wire packers check the destination against the original input views before word preparation.
 A destination may use a gap between strided input elements. It cannot overlap any occupied byte.
 They give Triton contiguous words, column offsets and permutations after the overlap check.
+Borrowed word buffers must include both slack words used by the final unaligned read.
 They reject a lazy negative destination even for an empty pack.
 They check reused word scratch before clearing or writing either buffer.
 The compact A4 loader checks all seven factory slots before it stages input bytes or writes any slot.

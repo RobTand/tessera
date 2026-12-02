@@ -11,7 +11,7 @@ import triton.language as tl
 
 from .errors import GrammarError
 from .tensor_storage import require_disjoint, require_physical, word_scratch
-from .kernel_bits import _plane_words, _span_of
+from .kernel_bits import _plane_words, _span_of, padded_word_count
 
 #: Public name for the prepared word view a caller can compute once per plane
 #: and hand to several packers (``_plane_words`` is the same function).
@@ -219,6 +219,9 @@ def _pack_buffers(plane, scratch, words, out, out_factory, field, size, device, 
     if words is None:
         words = _plane_words(plane, scratch, **indices)
     else:
+        need = padded_word_count(plane.numel())
+        if words.dtype != torch.int64 or words.device != plane.device or words.numel() < need:
+            raise GrammarError(f"words: expected at least {need} int64 words on {plane.device}")
         words = words.resolve_neg().contiguous()
     if out is None:
         out = torch.zeros(size, dtype=torch.uint8, device=device)

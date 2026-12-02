@@ -38,6 +38,11 @@ def _span_of(words_ptr, byte, mask):
     return (w0 << s) | ((w1 >> ((64 - s) & 63)) & ((1 << s) - 1))
 
 
+def padded_word_count(nbytes):
+    """Two slack words cover the final unaligned 128-bit read."""
+    return (nbytes + 7) // 8 + 2
+
+
 def _plane_words(plane: torch.Tensor, scratch: "dict | None" = None, **inputs) -> torch.Tensor:
     """``pack_window_planes``' bytes as int64 words a little-endian load reads
     big-endian: each eight-byte word reversed, padded to a whole number of
@@ -59,7 +64,7 @@ def _plane_words(plane: torch.Tensor, scratch: "dict | None" = None, **inputs) -
     grown to; without ``scratch`` this is the original single-buffer path.
     """
     n = plane.numel()
-    words = (n + 7) // 8 + 2
+    words = padded_word_count(n)
     if scratch is None:
         buf = torch.zeros(words * 8, dtype=torch.uint8, device=plane.device)
         buf[:n] = plane
