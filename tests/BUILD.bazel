@@ -2204,6 +2204,7 @@ ts_py_library(
         "test_regdirect_layer_build.py",
         "test_regdirect_op_cuda.py",
         "test_regdirect_run_sh.py",
+        "test_regdirect_two_term_cuda.py",
         "test_release_tail_sharding.py",
         "test_remote_history.py",
         "test_report_full_engine_resources_evidence.py",
@@ -2365,6 +2366,7 @@ ts_py_library(
         "test_ts5_stage_attempt.py",
         "test_ts5_stage_cleanup.py",
         "test_ts944_caller_forwarding.py",
+        "test_two_term_fp8.py",
         "test_uniform_control.py",
         "test_uniform_control_model_cli.py",
         "test_unpack_tile_words.py",
@@ -9709,6 +9711,7 @@ ts_py_library(
         "//src/tessera:t4_route_admission.py",
         "//src/tessera:tcq_fused.py",
         "//src/tessera:trellis.py",
+        "//src/tessera:two_term_fp8.py",
         "//src/tessera:uniform_control.py",
         "//src/tessera:unit_artifact.py",
         "//src/tessera:window_gemm.py",
@@ -10159,6 +10162,7 @@ ts_py_library(
         "test_regdirect_layer_build.py",
         "test_regdirect_op_cuda.py",
         "test_regdirect_run_sh.py",
+        "test_regdirect_two_term_cuda.py",
         "test_release_tail_sharding.py",
         "test_remote_history.py",
         "test_report_full_engine_resources_evidence.py",
@@ -10318,6 +10322,7 @@ ts_py_library(
         "test_ts5_stage_attempt.py",
         "test_ts5_stage_cleanup.py",
         "test_ts944_caller_forwarding.py",
+        "test_two_term_fp8.py",
         "test_uniform_control.py",
         "test_uniform_control_model_cli.py",
         "test_unpack_tile_words.py",
@@ -16808,6 +16813,43 @@ ts_py_library(
     ],
     data = [
         "//experiments:regdirect_stage1/run.sh",
+    ],
+)
+
+ts_py_test(
+    name = "test_regdirect_two_term_cuda",
+    path = "tests/test_regdirect_two_term_cuda.py",
+    library = ":test_regdirect_two_term_cuda_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_regdirect_two_term_cuda.bytes",
+    path = "tests/test_regdirect_two_term_cuda.py",
+    library = ":test_regdirect_two_term_cuda_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_regdirect_two_term_cuda_lib",
+    srcs = [
+        "test_regdirect_two_term_cuda.py",
+    ],
+    deps = [
+        "//experiments:regdirect_stage1/fragment_synth",
+        "//src/tessera:__init___cycle",
+        "//src/tessera:bf16_route_cycle",
+        "//src/tessera:regdirect_routed",
+        "//src/tessera:routed_class_dispatch",
+        "//src/tessera:two_term_fp8",
     ],
 )
 
@@ -27046,6 +27088,39 @@ ts_py_library(
     deps = [
         "//src/tessera:producer_authority",
         ":box_artifacts",
+    ],
+)
+
+ts_py_test(
+    name = "test_two_term_fp8",
+    path = "tests/test_two_term_fp8.py",
+    library = ":test_two_term_fp8_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_two_term_fp8.bytes",
+    path = "tests/test_two_term_fp8.py",
+    library = ":test_two_term_fp8_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_two_term_fp8_lib",
+    srcs = [
+        "test_two_term_fp8.py",
+    ],
+    deps = [
+        "//src/tessera:__init___cycle",
+        "//src/tessera:two_term_fp8",
     ],
 )
 
