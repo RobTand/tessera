@@ -16,6 +16,9 @@ and the first-minimal-index rule decides the bytes, and on continuous ones.
 The edge cases drive the inputs on which the tournament minimum must stand
 down for ``torch.min`` (NaN, infinities, negative weights, overflow), the
 arity above 2, the rates above 8, and the degenerate shapes.
+``test_fused_address_products_lower_to_int64`` also compiles all seven fused
+Triton kernels to TTIR on CPU and verifies that every integer multiplication
+uses signed 64-bit arithmetic.
 """
 from __future__ import annotations
 
@@ -432,3 +435,45 @@ def test_gradient_inputs_preserve_the_reference(grad_enabled, grad_input, arity)
         new = encode.viterbi_window(targets, vectors, 8, 2, weights, 4,
                                     impl="reference")
         _same(new, old)
+
+
+def test_fused_address_products_lower_to_int64():
+    """Check address arithmetic before the optimizer folds strides into pointer offsets."""
+    pytest.importorskip("triton")
+    from triton._C.libtriton import ir
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler import ASTSource, make_backend
+
+    from tessera.window_viterbi import _kernels
+
+    target = GPUTarget("cuda", 120, 32)
+    backend = make_backend(target)
+    options = backend.parse_options({})
+    context = ir.context()
+    ir.load_dialects(context)
+    backend.load_dialects(context)
+
+    constants = dict(ARITY=3, FAN=4, RATE=2, SHIFT=4, SIZE=64, LOW=16,
+                     HAS_W=True, BACK_U8=True, BL=8, BS=8, BC=2)
+    types = dict(back="*u8", ctl="*i32", final_state="*i32", states="*i64",
+                 cols="i32", steps="i32", step="i32", back_step="i32", low="i32",
+                 n="i32", col0="i32")
+    failures: list[str] = []
+    for kernel in _kernels():
+        for unroll in ((0, 1) if "SCAN_UNROLL" in kernel.arg_names else (0,)):
+            values = dict(constants, SCAN_UNROLL=unroll)
+            constexprs = {name: values[name] for name in kernel.arg_names if name in values}
+            signature = {name: "constexpr" if name in constexprs else types.get(name, "*fp32")
+                         for name in kernel.arg_names}
+            source = ASTSource(kernel, signature, constexprs)
+            module = source.make_ir(target, options, backend.get_codegen_implementation(options),
+                                    backend.get_module_map(), context)
+            assert module.verify()
+            products = [line.strip().split(" loc(")[0] for line in str(module).splitlines()
+                        if " = arith.muli " in line]
+            # These kernels use integer multiplication only to compute addresses.
+            assert products, kernel.__name__
+            narrow = [line for line in products if "i64" not in line.split(" : ")[-1]]
+            if narrow:
+                failures.append(f"{kernel.__name__} (SCAN_UNROLL={unroll}):\n" + "\n".join(narrow))
+    assert not failures, "\n".join(failures)
