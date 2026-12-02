@@ -6630,6 +6630,44 @@ A pair encodes two weights, so the column rates bracket q256 / 128.
 The four IMG-G cells cover only R896, where the run table is `[7]`. Their grade is `route_only`.
 [E2M1 decode sweep](measurements/2026-12-02-e2m1-window-run-tables.md)
 
+**Activation operators (contract v72).** The `activation_operators` registry describes two
+operators for each quantized family. A format lists compatible IDs in `activation_contracts`.
+Its singular field selects the legacy default. A platform lists its implemented IDs by family.
+The operator registry and `supported_quant_methods` describe compatibility.
+Serving admission requires a matching qualification cell.
+
+| Weight grid | Legacy activation under `tessera` | Two-term activation under `tessera_activation_v1` |
+| --- | --- | --- |
+| E2M1x2 | `e2m1_group16_ue4m3_static` | `e2m1_group16_ue4m3_dynamic_t2` |
+| E4M3 | `fp8_per_token_dynamic` | `e4m3_per_row_unfloored_t2` |
+
+Both T2 operators take a full logical K row and quantize its FP32 residual for term two.
+Each active row receives both terms. A K-sharded implementation needs the full-row peak
+for each term, including values on remote ranks. NVFP4 returns packed low-nibble-first
+codes, linear group-16 UE4M3 scales and one FP32 quantization multiplier per term and row.
+FP8 returns E4M3FN codes and unfloored FP32 dequantization scales.
+`two_term_fp8.dequantize_e4m3_two_term` reconstructs the FP32 row for PACT's input error.
+Projection replay keeps both terms separate.
+
+The `tessera.activation-quantizer.v3` block retains v2 static tables.
+Its `row_terms_v1` vectors encode inputs as flat row-major four-digit BF16 words.
+Each term carries contiguous logical `codes_hex` and one eight-digit `row_scale_f32_bits` word per row.
+NVFP4 adds `group_scales_hex`. Each vector names the backend, op and SHA-256 of the loaded library.
+Retain that library for verification. A fresh CUDA build in the same image can have a different SHA-256.
+The generator publishes single rows, their ordered batch and the batch with padding at both ends.
+It also compares reversed, split and padded batches with the single-row outputs.
+A GB10 produced eight NVFP4 vectors and nine FP8 vectors. For the BF16 row starting
+with ±2⁻¹³³, the FP8 high scale has bits `00000092` and the first two codes are `7efe`.
+The low scale has bits `00000000` and the first two codes are `0080`.
+A device-vector receipt qualifies the quantizer at its measured scope. Serving cells require separate launch evidence.
+
+Cell lookup resolves an omitted activation ID to the family default and an omitted graph mode to `none`.
+A graph request requires `full_replay`. Nondefault operators and full replay add their names to the cell ID.
+The empty `stock_activation_overrides` table mirrors `ext.STOCK_ACTIVATION_OVERRIDES`.
+Each entry names its stock target, activation operator, required quant method, loader and evidence.
+An optional library specifies its source, prefix, basename glob and match rule.
+The validator checks for filename collisions across all three library registries.
+
 The required library is `tessera_routed_fused_e2m1`, built from
 `serving/csrc/routed_fused_window.cu` for sm_121a. It uses the block-scaled
 FP4 instruction `mma.sync.kind::mxf4nvf4.block_scale.scale_vec::4X`

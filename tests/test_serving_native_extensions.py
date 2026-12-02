@@ -302,9 +302,10 @@ def scan_jit_extension_loads(src: Path, roots: list[str]) -> list[dict[str, obje
 
 
 def _declared_libraries() -> list[dict[str, object]]:
-    """Every library the contract publishes, from BOTH blocks that publish one."""
+    """Return the wire libraries and the libraries for both stock registries."""
     return [*ext.NATIVE_EXTENSIONS,
-            *(entry["library"] for entry in ext.STOCK_KERNEL_OVERRIDES if entry["library"])]
+            *(entry["library"] for entry in ext.STOCK_KERNEL_OVERRIDES if entry["library"]),
+            *(entry["library"] for entry in ext.STOCK_ACTIVATION_OVERRIDES if entry.get("library"))]
 
 
 def _undeclared(sites: list[dict[str, object]],
@@ -399,7 +400,7 @@ def test_every_native_load_reachable_from_serving_is_declared():
     undeclared = _undeclared(sites, _declared_libraries())
     assert not undeclared, (
         f"{undeclared} is loadable from tessera.serving and is not in "
-        "runtime_contract.json's native_extensions or stock_kernel_overrides. Either it belongs "
+        "the wire or stock library registries in runtime_contract.json. Either it belongs "
         "there -- a library that can be resident in a serving process is a library a "
         "fingerprint must be able to see -- or the route that reaches it should not.")
 
@@ -725,6 +726,33 @@ def test_a_legible_override_is_admitted(monkeypatch, changes):
     # the real empty packaged contract while a prior synthetic table is still
     # installed correctly fails its authority check.
     validate_serving_contract(_with_overrides(monkeypatch, _override(**changes)))
+
+
+def test_stock_activation_override_binds_the_installed_library(monkeypatch):
+    contract = load_serving_contract()
+    library = _override()["library"]
+    row = dict(activation_operator="e2m1_group16_ue4m3_dynamic_t2",
+               required_quant_method="tessera_activation_v1",
+               overrides={"method": "CompressedTensorsW4A4Nvfp4MoEMethod"},
+               loaded_by="tessera.serving.ext", evidence=[])
+    assert contract["stock_activation_overrides"] == list(ext.STOCK_ACTIVATION_OVERRIDES)
+    contract["stock_activation_overrides"] = [row]
+    with pytest.raises(ValueError, match="what this build installs"):
+        validate_serving_contract(contract)
+    monkeypatch.setattr(ext, "STOCK_ACTIVATION_OVERRIDES", (row,))
+    validate_serving_contract(contract)
+    row["library"] = library
+    validate_serving_contract(contract)
+    assert library in _declared_libraries()
+    assert Path(ext.native_source_path(library["module_name_prefix"])).name == Path(library["source"]).name
+    row["enabled_by"] = "TESSERA_SYNTHETIC_OVERRIDE"
+    with pytest.raises(ValueError, match="enabled_by"):
+        validate_serving_contract(contract)
+    del row["enabled_by"]
+    for other in (ext.NATIVE_EXTENSIONS[0], ext.STOCK_KERNEL_OVERRIDES[0]["library"]):
+        row["library"] = {k: other[k] for k in library}
+        with pytest.raises(ValueError, match="also matches"):
+            validate_serving_contract(contract)
 
 
 def test_a_missing_overrides_block_is_refused():
