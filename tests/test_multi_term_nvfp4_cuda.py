@@ -405,26 +405,27 @@ def test_routed_moe_sass_zero_spills():
         assert not re.search(r"\b(?:LDL|STL)\b", kernel), f"{header} spills to local memory"
 
 
-@pytest.mark.parametrize("m,k,n,experts,top_k,terms,skewed,alt_dtypes", [
-    (128, 2048, 1792, 32, 4, 1, False, False),
-    (128, 2048, 1792, 32, 4, 2, False, False),
-    (256, 2048, 1792, 32, 4, 2, False, False),
-    (33, 256, 256, 2, 4, 1, True, False),
-    (33, 256, 256, 2, 4, 2, True, False),
-    (64, 256, 256, 4, 2, 1, False, True),
-    (64, 256, 256, 4, 2, 2, False, True),
+@pytest.mark.parametrize("m,k,n,experts,top_k,terms,skew_expert0,alt_dtypes", [
+    (128, 2048, 1792, 32, 4, 1, 0, False),
+    (128, 2048, 1792, 32, 4, 2, 0, False),
+    (256, 2048, 1792, 32, 4, 2, 0, False),
+    (33, 256, 256, 2, 4, 1, 105, False),
+    (33, 256, 256, 2, 4, 2, 105, False),
+    (52, 256, 256, 2, 4, 1, 201, False),
+    (64, 256, 256, 4, 2, 1, 0, True),
+    (64, 256, 256, 4, 2, 2, 0, True),
 ])
-def test_routed_moe_grouped_prefill_parity(m, k, n, experts, top_k, terms, skewed, alt_dtypes):
+def test_routed_moe_grouped_prefill_parity(m, k, n, experts, top_k, terms, skew_expert0, alt_dtypes):
     from tessera.multi_term_nvfp4 import (
         nvfp4_multi_term_routed_moe, nvfp4_multi_term_routed_moe_reference,
     )
 
     rng = torch.Generator().manual_seed(50000 + m * 17 + k + n + terms)
     x = torch.randn(m, k, generator=rng).bfloat16().cuda()
-    if skewed:
-        # Force >96 routes (105) to expert 0 across multi-group G=12 boundary and 27 to expert 1.
+    if skew_expert0:
+        # Force multi-group splitting on expert 0 (>96 routes for T=2, >192 routes and chunk idx >= 8 for T=1).
         flat_ids = torch.zeros(m * top_k, dtype=torch.int32)
-        flat_ids[105:] = 1
+        flat_ids[skew_expert0:] = 1
         perm = torch.randperm(m * top_k, generator=rng)
         topk_ids = flat_ids[perm].view(m, top_k).contiguous().cuda()
     else:
@@ -437,6 +438,72 @@ def test_routed_moe_grouped_prefill_parity(m, k, n, experts, top_k, terms, skewe
     actual = nvfp4_multi_term_routed_moe(x, topk_ids, topk_weights, w13, w2, terms)
     expected = nvfp4_multi_term_routed_moe_reference(x, topk_ids, topk_weights, w13, w2, terms)
     assert actual.shape == (m, k) and actual.dtype == torch.bfloat16
+    assert torch.equal(actual, expected)
+
+
+def test_routed_moe_grouped_prefill_dispatch():
+    from tessera.multi_term_nvfp4 import (
+        nvfp4_multi_term_routed_moe, nvfp4_multi_term_routed_moe_reference,
+    )
+
+    def kernel_names(fn):
+        fn()
+        torch.cuda.synchronize()
+        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
+            fn()
+            torch.cuda.synchronize()
+        return [ev.key for ev in prof.key_averages() if ev.device_time_total > 0]
+
+    def make_case(m, k, n, experts, top_k, seed):
+        rng = torch.Generator().manual_seed(seed)
+        x = torch.randn(m, k, generator=rng).bfloat16().cuda()
+        ids = torch.randint(0, experts, (m, top_k), generator=rng, dtype=torch.int32).cuda()
+        weights = torch.softmax(torch.randn(m, top_k, generator=rng), dim=-1).cuda()
+        w13, w2 = _make_routed_weights(experts, k, n, rng)
+        return x, ids, weights, w13, w2
+
+    # Positive controls: predicate holds -> must launch routed_proj_grouped.
+    for idx, (m, k, n, experts, top_k, terms) in enumerate([
+        (64, 2048, 1792, 32, 4, 2),
+        (128, 2048, 1792, 32, 4, 1),
+        (128, 2048, 1792, 32, 4, 2),
+    ]):
+        x, ids, weights, w13, w2 = make_case(m, k, n, experts, top_k, 52000 + idx)
+        names = kernel_names(lambda: nvfp4_multi_term_routed_moe(x, ids, weights, w13, w2, terms))
+        assert any("routed_proj_grouped" in name for name in names), (
+            f"expected routed_proj_grouped for M={m} T={terms}, launched={names}"
+        )
+
+    # Negative controls: predicate false -> must stay on routed_proj and never launch routed_proj_grouped.
+    for idx, (m, k, n, experts, top_k, terms) in enumerate([
+        (1, 2048, 1792, 32, 4, 2),
+        (4, 2048, 1792, 32, 4, 2),
+        (32, 2048, 1792, 32, 4, 2),
+        (64, 2048, 1792, 32, 4, 1),
+        (64, 256, 256, 2, 4, 3),
+        (64, 256, 192, 2, 4, 2),
+        (64, 192, 256, 2, 4, 2),
+    ]):
+        x, ids, weights, w13, w2 = make_case(m, k, n, experts, top_k, 53000 + idx)
+        names = kernel_names(lambda: nvfp4_multi_term_routed_moe(x, ids, weights, w13, w2, terms))
+        assert not any("routed_proj_grouped" in name for name in names), (
+            f"unexpected routed_proj_grouped for M={m} K={k} N={n} T={terms}, launched={names}"
+        )
+        assert any("routed_proj<" in name for name in names), (
+            f"expected routed_proj fallback for M={m} K={k} N={n} T={terms}, launched={names}"
+        )
+
+    # Unaligned 4-byte (non-16-byte) w13_q view must fall back to routed_proj and stay bit-exact.
+    x, ids, weights, w13, w2 = make_case(64, 256, 256, 2, 4, 54000)
+    buf = torch.empty(w13[0].numel() + 4, dtype=torch.uint8, device="cuda")
+    w13_q_unaligned = buf[4:].view(w13[0].shape).copy_(w13[0])
+    assert w13_q_unaligned.data_ptr() % 4 == 0 and w13_q_unaligned.data_ptr() % 16 != 0
+    w13_unaligned = (w13_q_unaligned, w13[1], w13[2])
+    names = kernel_names(lambda: nvfp4_multi_term_routed_moe(x, ids, weights, w13_unaligned, w2, 2))
+    assert not any("routed_proj_grouped" in name for name in names), f"launched grouped on 4B-aligned w13_q: {names}"
+    assert any("routed_proj<" in name for name in names)
+    actual = nvfp4_multi_term_routed_moe(x, ids, weights, w13_unaligned, w2, 2)
+    expected = nvfp4_multi_term_routed_moe_reference(x, ids, weights, w13_unaligned, w2, 2)
     assert torch.equal(actual, expected)
 
 
@@ -532,6 +599,7 @@ torch.cuda.synchronize()
 @pytest.mark.parametrize("m", [4, 64])
 @pytest.mark.parametrize("terms", [1, 2])
 def test_routed_moe_epilogue_exact_boundaries(m, terms):
+    import struct
     from tessera.multi_term_nvfp4 import (
         nvfp4_multi_term_routed_moe, nvfp4_multi_term_routed_moe_reference,
     )
@@ -540,11 +608,11 @@ def test_routed_moe_epilogue_exact_boundaries(m, terms):
     x = torch.zeros((m, k), dtype=torch.bfloat16, device="cuda")
     # Row 0: tiny subnormal-quotient regime (exercises FP64 scale fallback).
     x[0, :] = 2.0 ** -90
-    # Row 1: large dynamic-range two-term cancellation + BF16 midpoint neighborhood.
+    # Row 1: large dynamic-range two-term residual cancellation.
     x[1, 0] = 2688.0
     x[1, 16] = 1.0 + 1.0 / 256.0
     x[1, 17] = -(1.0 + 1.0 / 256.0)
-    # Remaining rows: varied scale magnitudes including zero rows and exact ties.
+    # Remaining rows: varied random magnitudes plus an exact zero row.
     rng = torch.Generator().manual_seed(6000 + m * 10 + terms)
     x[2:, :] = torch.randn(m - 2, k, generator=rng).bfloat16().cuda()
     x[-1, :] = 0.0
@@ -570,6 +638,33 @@ def test_routed_moe_epilogue_exact_boundaries(m, terms):
     actual = nvfp4_multi_term_routed_moe(x, ids, weights, (w13_q, w13_s, w13_g), (w2_q, w2_s, w2_g), terms)
     expected = nvfp4_multi_term_routed_moe_reference(x, ids, weights, (w13_q, w13_s, w13_g), (w2_q, w2_s, w2_g), terms)
     assert torch.equal(actual, expected)
+
+    # Direct synthetic BF16 midpoint tie-flip witness on both decode (M=4) and grouped prefill (M=64):
+    # With x[:, 0] = 5.0 (a0 = 2688/5 = 537.5999755859375, d0 = 2688.0) and w = 0x3e4d9999 (~0.2007812411),
+    # naive FP32 (d0*w)*(1/a0) lands on the exact BF16 tie 1.00390625 (0x8000) and rounds to 1.0 (0x3f80),
+    # whereas exact FP64 gives 1.003906250886974 and rounds up to 1.0078125 (0x3f81).
+    w_tie = struct.unpack("<f", struct.pack("<I", 0x3E4D9999))[0]
+    x_mid = torch.zeros((m, k), dtype=torch.bfloat16, device="cuda")
+    x_mid[:, 0] = 5.0
+    m_ids = torch.zeros((m, top_k), dtype=torch.int32, device="cuda")
+    m_weights = torch.full((m, top_k), 0.5, dtype=torch.float32, device="cuda")
+    m_w13_q = torch.zeros((experts, 2 * n, k // 2), dtype=torch.uint8, device="cuda")
+    m_w13_q[0, 0, 0] = 0x02   # gate[0] = 1.0 * x[0]
+    m_w13_q[0, n, 0] = 0x02   # up[0]   = 1.0 * x[0]
+    m_w13_s = torch.full((experts, 2 * n, k // 16), 0x38, dtype=torch.uint8, device="cuda")
+    m_w13_g = torch.ones((experts, 2 * n), dtype=torch.float32, device="cuda")
+    m_w13_g[0, 0] = w_tie
+    m_w2_q = torch.zeros((experts, k, n // 2), dtype=torch.uint8, device="cuda")
+    m_w2_q[0, 0, 0] = 0x02    # out[0]  = 1.0 * inter[0]
+    m_w2_s = torch.full((experts, k, n // 16), 0x38, dtype=torch.uint8, device="cuda")
+    m_w2_g = torch.ones((experts, k), dtype=torch.float32, device="cuda")
+    actual_mid = nvfp4_multi_term_routed_moe(
+        x_mid, m_ids, m_weights, (m_w13_q, m_w13_s, m_w13_g), (m_w2_q, m_w2_s, m_w2_g), terms,
+    )
+    expected_mid = nvfp4_multi_term_routed_moe_reference(
+        x_mid, m_ids, m_weights, (m_w13_q, m_w13_s, m_w13_g), (m_w2_q, m_w2_s, m_w2_g), terms,
+    )
+    assert torch.equal(actual_mid, expected_mid)
 
 
 @pytest.mark.parametrize("m", [1, 4])
@@ -711,6 +806,7 @@ def test_routed_moe_refuses_m_above_grid_limit():
     ("oob_m4_neg", "topk_ids out of range"),
     ("oob_m4_hi", "topk_ids out of range"),
     ("nonfinite_swiglu", "x must be finite"),
+    ("nonfinite_swiglu_grouped", "x must be finite"),
 ])
 def test_routed_moe_traps_oob_topk_and_nonfinite_swiglu(case, expected_err):
     import subprocess
@@ -731,6 +827,21 @@ if case == "nonfinite_swiglu":
           torch.zeros(2, 2048, 112, dtype=torch.uint8, device="cuda"),
           torch.ones(2, dtype=torch.float32, device="cuda"))
     nvfp4_multi_term_routed_moe(x, ids, weights, w13, w2, 2)
+elif case == "nonfinite_swiglu_grouped":
+    # Grouped prefill path (M=128, E=32, top_k=4, T=2) with partial padding so num_active < total_routes.
+    x = torch.ones(128, 2048, dtype=torch.bfloat16, device="cuda")
+    pad = torch.zeros(128, dtype=torch.bool, device="cuda")
+    pad[73:] = True
+    x[73:] = float("nan")
+    ids = torch.zeros(128, 4, dtype=torch.int32, device="cuda")
+    weights = torch.full((128, 4), 0.25, dtype=torch.float32, device="cuda")
+    w13 = (torch.full((32, 3584, 1024), 0x77, dtype=torch.uint8, device="cuda"),
+           torch.full((32, 3584, 128), 0x7e, dtype=torch.uint8, device="cuda"),
+           torch.full((32,), 1e38, dtype=torch.float32, device="cuda"))
+    w2 = (torch.zeros(32, 2048, 896, dtype=torch.uint8, device="cuda"),
+          torch.zeros(32, 2048, 112, dtype=torch.uint8, device="cuda"),
+          torch.ones(32, dtype=torch.float32, device="cuda"))
+    nvfp4_multi_term_routed_moe(x, ids, weights, w13, w2, 2, is_padding=pad)
 else:
     m = 1 if "m1" in case else 4
     x = torch.ones(m, 64, dtype=torch.bfloat16, device="cuda")
@@ -749,6 +860,6 @@ torch.cuda.synchronize()
     run = subprocess.run([sys.executable, "-c", script, case], capture_output=True, text=True, timeout=120)
     assert run.returncode != 0
     assert expected_err in run.stderr, run.stderr
-    if case == "nonfinite_swiglu":
+    if case.startswith("nonfinite_swiglu"):
         assert "quantize_pairs" in run.stderr, run.stderr
 
