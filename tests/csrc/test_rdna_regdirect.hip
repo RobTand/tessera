@@ -169,22 +169,27 @@ extern "C" int rdna_launch_checks(char* out, size_t cap) {
     check_eq("overflow.tiles exceed limit", overflow.tiles > INT32_MAX, true);
     check_eq("overflow.blocks", overflow.blocks, 65);
     check_eq("overflow.items", overflow.items, 65);
-    // Synthetic capacity lets the planner choose two slices even for this grid.
-    auto split = launch_shape(INT32_MAX, 2049, 1, 1, 256, 0, false, 3 << 28, 1 << 28, 8192, false, false);
-    check_eq("overflow_split.splits", split.splits, 2);
-    check_eq("overflow_split.tiles exceed limit", split.tiles > INT32_MAX / 2, true);
-    check_eq("overflow_split.blocks", split.blocks, 3 << 28);
-    check_eq("overflow_split.blocks fit", split.blocks >= split.items && split.blocks <= INT32_MAX / 2, true);
-    auto oversized_cap = launch_shape(INT32_MAX, 2049, 1, 1, 256, 0, false, 1 << 30, 1 << 28, 8192, false, false);
-    check_eq("oversized_cap.splits", oversized_cap.splits, 1);
-    check_eq("oversized_cap.blocks", oversized_cap.blocks, oversized_cap.tiles);
+    // Synthetic capacity lets the cost model choose two slices before the grid limit applies.
+    constexpr int capacity = 3 << 28, wgps = 1 << 28;
+    auto split = launch_shape(INT32_MAX, 2049, 1, 1, 256, 0, false, capacity, wgps, 8192, false, false);
+    check_eq("oversized_cap.planned_splits", tessera::rdna::plan_splits(
+        256, 1, INT32_MAX, 2049, wgps, capacity, 8192, false, false, split.tiles), 2);
+    check_eq("oversized_cap.splits", split.splits, 1);
+    check_eq("oversized_cap.blocks", split.blocks, capacity);
     auto shape = launch_shape(65, 0, 3, 2, 32, 0, true, 256, 32, 0, false, false);
     check_eq("dump.mt", shape.mt, 1);
     check_eq("dump.splits", shape.splits, 1);
     check_eq("dump.tiles", shape.tiles, 6);
     check_eq("dump.blocks", shape.blocks, shape.tiles);
-    shape = launch_shape(INT32_MAX - 63, 0, 64, 1, 32, 0, true, 128, 32, 0, false, false);
-    check_eq("dump_near_limit.blocks", shape.blocks, int64_t(INT32_MAX) - 63);
+    shape = launch_shape(1'082'401 * 64, 0, 31, 1, 32, 0, true, 128, 32, 0, false, false);
+    check_eq("dump_at_hip_limit.tiles", shape.tiles, 33'554'431);
+    check_eq("dump_at_hip_limit.blocks", shape.blocks, shape.tiles);
+    shape = launch_shape(INT32_MAX, 0, 1, 1, 32, 0, true, 128, 32, 0, false, false);
+    check_eq("dump_over_hip_limit.tiles", shape.tiles, 33'554'432);
+    check_eq("dump_over_hip_limit.blocks", shape.blocks, 128);
+    shape = launch_shape(11'184'811 * 64, 0, 3, 1, 32, 0, true, 128, 32, 0, false, false);
+    check_eq("dump_three_experts.tiles", shape.tiles, 33'554'433);
+    check_eq("dump_three_experts.blocks", shape.blocks, 128);
     shape = launch_shape(INT32_MAX, 0, 64, 1, 32, 0, true, 128, 32, 0, false, false);
     check_eq("dump_overflow.tiles", shape.tiles, int64_t(INT32_MAX) + 1);
     check_eq("dump_overflow.blocks", shape.blocks, 128);
