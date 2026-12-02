@@ -227,7 +227,10 @@ class A4UnitStack:
         if not units:
             raise GrammarError("an expert stack needs at least one unit")
         first = units[0]
+        fields = ("select", "label", "point", "nibbles", "lut_bytes", "label_lut",
+                  "code_nibbles")
         for unit in units:
+            require_physical(**{name: getattr(unit, name) for name in fields})
             if (unit.rows, unit.cols, unit.rate, unit.arity, unit.memory,
                     unit.half) != (first.rows, first.cols, first.rate, first.arity,
                                    first.memory, first.half):
@@ -235,8 +238,6 @@ class A4UnitStack:
                     "a grouped launch takes one geometry for the expert axis; "
                     f"{first.rows}x{first.cols} R{first.rate} and "
                     f"{unit.rows}x{unit.cols} R{unit.rate} are different units")
-        fields = ("select", "label", "point", "nibbles", "lut_bytes", "label_lut",
-                  "code_nibbles")
         return cls(
             **{name: torch.stack([getattr(unit, name) for unit in units])
                for name in fields},
