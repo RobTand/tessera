@@ -139,6 +139,15 @@ def test_conftest_reach_is_a_ratcheted_edge_group(head):
     assert group and all(edge.startswith('tests/conftest.py -> ') for edge in group)
 
 
+def test_core_import_boundaries(head):
+    init = 'src/tessera/__init__.py'
+    grammar = 'src/tessera/grammar.py'
+    for module in (init, grammar):
+        assert [module] in head['components'], f'{module} must be a singleton import component'
+    assert not any(source == init and target.startswith('src/tessera/') for source, target in head['edges'])
+    assert [grammar, 'src/tessera/alphabet.py'] not in head['edges']
+
+
 def test_the_change_does_not_deepen_the_graph(tessera, head, capsys):
     """base -> head, with the merge base GRAPH_IMPACT_BASE or origin/master names."""
     base = tessera.merge_base(ROOT, os.environ.get('GRAPH_IMPACT_BASE'))
