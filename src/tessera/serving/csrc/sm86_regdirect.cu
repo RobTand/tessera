@@ -467,7 +467,7 @@ DEVICE void full_down_segment(const Params& p, int nt, int step, int stop, int w
                               float (&acc)[full_down_rt][4]) {
     int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     for (; step < stop; ++step, word += R) {
-        auto unit = p.wire + int64_t(nt) * tile_words + word * threads + warp * R * 32;
+        auto unit = p.wire + int64_t(nt) * tile_words + word * wire_threads + warp * R * 32;
         const uint32_t* boundary = nullptr;
         int stride = 32;
         if (lane < 8) {
@@ -524,14 +524,15 @@ __global__ __launch_bounds__(threads, 2) void full_down(Params p) {
     #pragma unroll
     for (int m = 0; m < full_down_rt; ++m) xrow[m] = first + min(8 * m + g, p.routes - first);
     int packed = p.rate[0], ra = packed & 15, rb = (packed >> 4) & 15, ksa = packed >> 8;
-    int tile_words = (ksa * ra + (p.ks - ksa) * rb) * threads;
+    int tile_words = (ksa * ra + (p.ks - ksa) * rb) * wire_threads;
     auto staging = reinterpret_cast<uint16_t*>(lut + tab);
     float acc[full_down_rt][4] = {};
     for (int start = 0; start < p.ks;) {
         int rate = start < ksa ? ra : rb, stop = start < ksa ? ksa : p.ks;
         int word = min(start, ksa) * ra + max(0, start - ksa) * rb;
         if (rate == 3) full_down_segment<3>(p, nt, start, stop, word, tile_words, lut, staging, xrow, acc);
-        else full_down_segment<4>(p, nt, start, stop, word, tile_words, lut, staging, xrow, acc);
+        else if (rate == 4) full_down_segment<4>(p, nt, start, stop, word, tile_words, lut, staging, xrow, acc);
+        else asm volatile("trap;");
         start = stop;
     }
     #pragma unroll
