@@ -12,7 +12,8 @@ import torch
 from safetensors import safe_open
 
 from tessera.multi_term_nvfp4 import (
-    dequantize_nvfp4_weight, nvfp4_multi_term_gemm, nvfp4_multi_term_oracle, packed_terms, quantize_nvfp4_multi_term_cuda,
+    dequantize_nvfp4_weight, nvfp4_multi_term_gemm, nvfp4_multi_term_oracle, packed_terms,
+    quantize_nvfp4_multi_term_cuda, round_fp64_to_bf16,
 )
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -187,15 +188,18 @@ def packed_units(codes, scales):
 
 def routed_oracle(packed, weight):
     actual = nvfp4_multi_term_gemm(packed, weight).cpu()
-    gpu_fp64 = nvfp4_multi_term_oracle(packed, weight).cpu()
+    gpu_reference = nvfp4_multi_term_oracle(packed, weight)
+    gpu_rounded = round_fp64_to_bf16(gpu_reference).cpu()
+    gpu_cast = gpu_reference.bfloat16().cpu()
+    gpu_fp64 = gpu_reference.cpu()
     cpu_packed = tuple(p.cpu() for p in packed)
     cpu_weight = tuple(p.cpu() for p in weight)
     cpu_fp64 = nvfp4_multi_term_oracle(cpu_packed, cpu_weight)
     def ordered(t):
-        bits = t.bfloat16().view(torch.int16).int()
+        bits = t.view(torch.int16).int()
         return torch.where(bits < 0, -32768-bits, bits)
-    gpu_ulps = (ordered(actual)-ordered(gpu_fp64)).abs()
-    cpu_ulps = (ordered(actual)-ordered(cpu_fp64)).abs()
+    gpu_ulps = (ordered(actual)-ordered(gpu_rounded)).abs()
+    cpu_ulps = (ordered(actual)-ordered(round_fp64_to_bf16(cpu_fp64))).abs()
     mismatches = ((gpu_ulps != 0) | (cpu_ulps != 0)).nonzero().tolist()
     cancellations = []
     q, sf, a = cpu_packed
@@ -209,6 +213,8 @@ def routed_oracle(packed, weight):
                                       cpu_fp64=cpu_fp64[expert, row, col].item(),
                                       gpu_fp64=gpu_fp64[expert, row, col].item()))
     return dict(count=actual.numel(), nonzero=actual.count_nonzero().item(),
+                torch_gpu_cast_different=(actual != gpu_cast).count_nonzero().item(),
+                torch_cpu_cast_different=(actual != cpu_fp64.bfloat16()).count_nonzero().item(),
                 different=gpu_ulps.count_nonzero().item(), max_bf16_ulp=gpu_ulps.max().item(),
                 cpu_different=cpu_ulps.count_nonzero().item(), cpu_max_bf16_ulp=cpu_ulps.max().item(),
                 cancellations=cancellations, accepted_different=len(mismatches)-len(cancellations))

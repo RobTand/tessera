@@ -3,7 +3,7 @@ import torch
 
 from tessera.multi_term_nvfp4 import (
     nvfp4_multi_term_gemm, nvfp4_multi_term_oracle,
-    quantize_nvfp4_multi_term, quantize_nvfp4_multi_term_cuda,
+    quantize_nvfp4_multi_term, quantize_nvfp4_multi_term_cuda, round_fp64_to_bf16,
 )
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 1),
@@ -28,7 +28,7 @@ def test_packed_gemm(m, k, terms):
     active = tuple(p[:used] for p in cpu)
     expected = nvfp4_multi_term_oracle(active, weight)
     assert actual.dtype == torch.bfloat16
-    assert torch.equal(actual, expected.bfloat16())
+    assert torch.equal(actual, round_fp64_to_bf16(expected))
 
     # An impulse selects one component exactly at every requested geometry.
     edge = torch.zeros(m, k, dtype=torch.bfloat16)
@@ -42,7 +42,7 @@ def test_packed_gemm(m, k, terms):
     packed = quantize_nvfp4_multi_term_cuda(edge.cuda(), terms)
     expected = nvfp4_multi_term_oracle(quantize_nvfp4_multi_term(edge, terms), weights)
     assert torch.equal(nvfp4_multi_term_gemm(packed, tuple(p.cuda() for p in weights)).cpu(),
-                       expected.bfloat16())
+                       round_fp64_to_bf16(expected))
 
 
 @pytest.mark.parametrize('terms', [1, 2, 3, 4])
@@ -60,7 +60,7 @@ def test_batched_edges(terms):
     w[1] = -w[1].roll(16, dims=1)
     q, s, g = quantize_nvfp4_multi_term(w.view(32, 256), 1)
     weight = q.reshape(2, 16, -1), s.reshape(2, 16, -1), g.reciprocal().reshape(2, 16)
-    expected = nvfp4_multi_term_oracle(cpu, weight).bfloat16()
+    expected = round_fp64_to_bf16(nvfp4_multi_term_oracle(cpu, weight))
     weight = tuple(v.cuda() for v in weight)
     actual = nvfp4_multi_term_gemm(a, weight)
     assert torch.equal(actual.cpu(), expected)
@@ -99,7 +99,7 @@ def test_aligned_fragment_loads_and_offset_views():
         weight = wq.view(8, 13, -1), ws.view(8, 13, -1), wa.view(8, 13).reciprocal()
         for t in range(1, 5):
             cpu = quantize_nvfp4_multi_term(x, t)
-            expected = nvfp4_multi_term_oracle(cpu, weight).bfloat16()
+            expected = round_fp64_to_bf16(nvfp4_multi_term_oracle(cpu, weight))
             for shift in (0, 1):
                 packed = quantize_nvfp4_multi_term_cuda(offset(x, shift), t)
                 assert all(torch.equal(a.cpu(), b) for a, b in zip(packed, cpu))
