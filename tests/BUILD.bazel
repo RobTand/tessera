@@ -103,6 +103,10 @@ ts_py_library(
         "//src/tessera:serving/csrc/rdna_wmma.cuh",
         "csrc/test_rdna_regdirect.hip",
     ],
+    deps = [
+        "//src/tessera:__init___cycle",
+        "//src/tessera:rdna_regdirect",
+    ],
 )
 
 ts_py_library(
