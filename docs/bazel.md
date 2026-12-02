@@ -93,17 +93,21 @@ shard lists or manifest. The controller rejects a shard if its `plan_digest`
 differs from the initial plan or the combined population is incomplete or
 overlaps. PR runs use a 45-minute limit. Post-merge runs use 55 minutes.
 
-Only the fail-closed gate `//...` fallback may execute its six shard Runs in
-parallel, at most six concurrent Remote Bazel runs per gate controller with
-`--jobs=16` each. Actions use the amd64 pool or hosted arm64 executors. Selected gates and post-merge controllers each run one invocation at
-a time. Agent/development runs stay at one per repository, enforced
-operationally by the migration leads. Mergify's 30-minute `checks_timeout` and merge conditions
-are unchanged. The controller encodes the fallback-only bound; it adds no
-scheduler.
+A change to `tests/conftest.py` goes directly to the six full amd64 shards.
+Every CPU test reads this file. Other PRs use the bazel-diff selection unless another fallback rule applies.
 
+The PR gate fits a small selection into the planning run. A larger selection uses up to six concurrent runs.
+Each shard can take at most one sixth of the eligible amd64 test count, rounded up.
+The gate also divides the selected test seconds by one sixth of the full population's estimated seconds.
+It rounds each count up and uses the larger one, limited by six and the number of selected tests.
+An individual test stays on one runner. The planner balances the tests by duration and assigns each impacted build rule once.
+Selected shards accept cached results. Full shards run uncached.
+
+Each PR controller permits up to six concurrent runs with `--jobs=16` each. Post-merge runs stay serial.
+Development runs keep their separate limit of one invocation per repository.
 Mergify uses `mode: serial` with `batch_size: 4`, `max_parallel_checks: 2`, and `max_checks_retries: 1`.
 It checks up to two drafts of up to four PRs each and retries failed checks once.
-Two concurrent fallback gates can run twelve Remote Bazel shards. Workflow concurrency still groups runs by PR.
+Two parallel batch checks can run up to twelve Remote Bazel shards. Workflow concurrency still groups runs by PR.
 
 Bazel and Boundary use the same base and head from `remote_gate.py git-refs`.
 The command uses Git and the Python standard library to read the Mergify batch base from a Git note or draft body.

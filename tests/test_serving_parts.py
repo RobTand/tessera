@@ -1,8 +1,11 @@
 """A serving part is incomplete by construction; only its checked union loads."""
 import hashlib
+import hashlib
+import importlib.util
 import json
 import stat
 import struct
+import sys
 from importlib import import_module
 from pathlib import Path
 
@@ -97,6 +100,72 @@ def _change(path, mutate):
     value = json.loads(manifest_path.read_text())
     mutate(value)
     manifest_path.write_text(json.dumps(value))
+
+
+def test_serving_parts_loads_by_file_path(tmp_path, monkeypatch):
+    spec = importlib.util.spec_from_file_location("pb_tessera_serving_parts", parts.__file__)
+    standalone = importlib.util.module_from_spec(spec)
+    search_path = sys.path[:]
+    assert not standalone.__package__
+    with monkeypatch.context() as isolated:
+        isolated.setitem(sys.modules, "tessera", None)
+        isolated.setitem(sys.modules, "tessera.checkpoint_identity", None)
+        spec.loader.exec_module(standalone)
+    assert sys.path == search_path
+    assert standalone.DISTRIBUTION == parts.DISTRIBUTION
+    assert standalone._installed_commit_id() == parts._installed_commit_id()
+
+    dist_info = tmp_path / (parts.DISTRIBUTION.replace("-", "_") + "-1.dist-info")
+    dist_info.mkdir()
+    commit = "abcd" * 10
+    (dist_info / "direct_url.json").write_text(json.dumps({"vcs_info": {"vcs": "git", "commit_id": commit}}))
+    with monkeypatch.context() as installed:
+        for module in (standalone, parts):
+            installed.setattr(module, "__file__", str(tmp_path / "tessera" / "serving_parts.py"))
+            assert module._installed_commit_id() == commit
+
+    assert {name for name in vars(parts) if not name.startswith("__")} <= vars(standalone).keys()
+    for name in ("source_identity", "source_inventory", "partition_owner", "merge_serving_parts"):
+        assert callable(getattr(standalone, name)), name
+    assert parts.source_identity is checkpoint_identity.source_identity
+    assert parts.sha256_file is checkpoint_identity.sha256_file
+
+    assert standalone.parse_partition("1/2") == (1, 2)
+    assert standalone.partition_owner("model.layers.1.norm.weight", 2) == 1
+    source, paths = _fixture(tmp_path)
+    shard, config = source / "model.safetensors", source / "config.json"
+    shard_hash = hashlib.sha256(shard.read_bytes()).hexdigest()
+    config_hash = hashlib.sha256(config.read_bytes()).hexdigest()
+    names = {"model.layers.0.norm.weight", "model.layers.1.norm.weight", "lm_head.weight"}
+    assert standalone.tensor_names(shard) == names
+    inventory = dict.fromkeys(names, shard.name)
+    assert standalone.source_inventory(source) == inventory
+    roster = {"config_sha256": config_hash, "auxiliary_sha256": {config.name: config_hash},
+              "tensors": inventory}
+    assert standalone.SOURCE_ROSTER_FIELDS == tuple(roster)
+    assert standalone.source_roster_identity(source) == roster
+    files = {shard.name: shard_hash}
+    whole = {**roster, "files": files}
+    assert standalone.source_identity(source) == whole
+    stamp = standalone.source_part_identity(source)
+    assert stamp == {"schema": standalone.SOURCE_PART_SCHEMA, **whole}
+    assert standalone.validate_serving_part(paths[0], source, partition=(0, 2))["manifest_sha256"] == hashlib.sha256(
+        (paths[0] / "tessera_serving_manifest.json").read_bytes()).hexdigest()
+    with pytest.raises(ValueError, match="source identity changed"):
+        standalone.prove_source_part({**stamp, "files": {shard.name: "wrong"}}, whole, "partition 0")
+    output = {"schema": standalone.OUTPUT_PART_SCHEMA, "files": files}
+    assert standalone.output_part_stamp(files) == standalone.output_part_identity(source, files) == output
+    assert standalone.sha256_file(shard) == shard_hash
+    assert standalone.sha256_files([shard, config]) == [shard_hash, config_hash]
+
+    manifest = tmp_path / "manifest.json"
+    standalone.write_serving_manifest(manifest, {"rank": 1})
+    assert manifest.read_bytes() == b'{"rank":1}'
+    assert standalone.read_serving_manifest(manifest) == {"rank": 1}
+    with pytest.raises(ValueError, match="duplicate JSON object key"):
+        standalone.unique_json_pairs([("rank", 1), ("rank", 2)])
+    with pytest.raises(ValueError, match="rank"):
+        standalone.require_json({"rank": manifest}, "manifest")
 
 
 def test_partitions_keep_whole_layers_and_balance_lfm_routed_stack_range():

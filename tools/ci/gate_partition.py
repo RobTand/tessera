@@ -19,7 +19,7 @@ def default_unknown_seconds(durations: Mapping[str, float]) -> float:
 
 
 def shards(files: Sequence[str], durations: Mapping[str, float], count: int,
-           *, unknown_seconds: float) -> list[dict]:
+           *, unknown_seconds: float, max_files: int | None = None) -> list[dict]:
     """Assign longest files first, breaking cost ties by path and shard index."""
     if isinstance(count, bool) or not isinstance(count, int) or count < 1:
         raise ValueError('count must be a positive integer')
@@ -30,7 +30,9 @@ def shards(files: Sequence[str], durations: Mapping[str, float], count: int,
     result = [{'index': index, 'files': [], 'estimated_seconds': 0.0, 'unknown_files': []}
               for index in range(count)]
     for path in sorted(files, key=lambda path: (-costs.get(path, unknown), path)):
-        row = min(result, key=lambda row: (row['estimated_seconds'], row['index']))
+        available = (row for row in result if max_files is None or len(row['files']) < max_files)
+        row = min(available, key=lambda row: (row['estimated_seconds'], len(row['files']) if max_files else 0,
+                                              row['index']))
         row['files'].append(path)
         row['estimated_seconds'] += costs.get(path, unknown)
         if path not in costs:
