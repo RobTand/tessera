@@ -165,8 +165,10 @@ def _window_gemm_kernel(
 
 @dataclasses.dataclass(frozen=True)
 class PreparedWindowGemm:
-    """The frozen bundle: constants, geometry, launch shape.  ``__call__``
-    is the hot path and performs no tensor-content validation."""
+    """The frozen bundle: constants, geometry, default launch shape.  For
+    ``1 <= M <= MIN_BLOCK`` (16), ``__call__`` overrides the stored blocks to
+    ``BM=MIN_BLOCK`` and ``BN=min(block_n, 32)`` while keeping ``block_k``.
+    ``__call__`` is the hot path and performs no tensor-content validation."""
 
     words: torch.Tensor
     table: torch.Tensor
@@ -256,14 +258,17 @@ class PreparedWindowGemm:
             raise GrammarError(f"out must be bf16 [{m}, {self.rows}] on {self.device}")
         if not y.is_contiguous():
             raise GrammarError("out must be contiguous; the kernel writes row-major")
-        grid = (triton.cdiv(self.rows, self.block_n), triton.cdiv(m, self.block_m))
+        bm, bn = self.block_m, self.block_n
+        if m <= MIN_BLOCK:
+            bm, bn = MIN_BLOCK, min(bn, 32)
+        grid = (triton.cdiv(self.rows, bn), triton.cdiv(m, bm))
         _window_gemm_kernel[grid](
             self.words, self.table, self.codes, self.native, x_perm, y,
             self.scale, a, self.runs, self.init_perm,
             int(self.runs.shape[0]), self.tile_words, self.total_words,
             m, self.rows, self.cols,
             L=self.window_bits, TILE=TILE_ROWS,
-            BM=self.block_m, BN=self.block_n, BK=self.block_k,
+            BM=bm, BN=bn, BK=self.block_k,
             HAS_INIT=self.has_init, FP8=fp8,
             num_warps=8,
         )
