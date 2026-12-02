@@ -8,6 +8,7 @@ struct LaunchShape {
     int mt, splits, capacity;
     int64_t tiles;
     unsigned blocks;
+    bool scale_table = false;
 };
 
 constexpr unsigned table_bytes(int window, int table_count) {
@@ -17,6 +18,14 @@ constexpr unsigned table_bytes(int window, int table_count) {
 constexpr int blocks_per_wgp(int alu_blocks, int lds_per_cu, unsigned bytes) {
     const int lds_blocks = (2 * lds_per_cu) / bytes;
     return alu_blocks < lds_blocks ? alu_blocks : lds_blocks;
+}
+
+constexpr bool can_stage_scales(int window) { return window <= 12; }
+
+constexpr unsigned scale_table_bytes = 256 * sizeof(uint16_t);
+
+constexpr bool fits_scale_table(int alu, int cu_lds, unsigned bytes) {
+    return blocks_per_wgp(alu, cu_lds, bytes + scale_table_bytes) == blocks_per_wgp(alu, cu_lds, bytes);
 }
 
 #ifdef __HIPCC__

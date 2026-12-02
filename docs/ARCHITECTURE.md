@@ -603,11 +603,12 @@ K accumulation. Gate/up rounds both projections to BF16 before SwiGLU.
 Down applies the route weight before BF16 rounding. `token_sum_shared`
 rounds the ordered route sum to BF16 before the shared add.
 
-Each block loads its physical tables into dynamic LDS in aligned 16-byte copies.
-The scale LUT stays in wave registers. Each rate run selects its word stride and
-history source conditions before the K loop. The loop preloads the next group
-before it consumes the current group. Single-M-tile compute kernels on
-`gfx1201` use non-temporal word loads. `gfx1151` uses cached loads.
+Each block copies its physical tables to dynamic LDS in aligned 16-byte units.
+The weight scale LUT stays in wave registers. The K loop selects the word stride
+and history conditions once per rate run. It decodes one group at a time.
+Only the current word load in single-M-tile compute kernels on `gfx1201` uses
+the non-temporal hint. Both devices cache history loads. On `gfx1151`, each lane
+unpacks all 16 activation nibbles in K order from its eight input bytes.
 
 Dense and routed down use 16, 32 or 64 activation rows per tile. Gate/up uses
 16 or 32. Eager routing adds width `bm` when `peak > bm // 2`. The largest
@@ -618,7 +619,9 @@ alignment. A routed call must supply a prefix for a supported width.
 
 The block capacity is the WGP count times the smaller of two limits. HIP reports
 the kernel's register and wave limit with zero dynamic LDS. The LDS limit is
-`floor(2 * CU_LDS / (Pt * 2**L))` blocks per WGP.
+`floor(2 * CU_LDS / (Pt * 2**L))` blocks per WGP. For L=10..12, a compute
+block adds a 512-byte FP16 activation-scale LUT only when both sizes permit
+the same block count. L=13..14 and dump kernels allocate only the code tables.
 
 For each output column, a slice writes and rereads an FP32 partial for each
 of M activation rows (8 * M bytes). Its packed weights use R bits per pair

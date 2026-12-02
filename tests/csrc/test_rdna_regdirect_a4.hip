@@ -24,6 +24,12 @@ int main() {
         assert(wide.mt == 4 && wide.splits == 1);
     }
     using namespace tessera::rdna::a4;
+    for (int alu : {4, 8, 14, 16}) for (int window : {10, 11, 12}) for (int nt : {1, 2}) {
+        auto bytes = table_bytes(window, nt);
+        bool stage = fits_scale_table(alu, 65536, bytes);
+        assert(stage == (131072 / (bytes + 512) >= unsigned(alu)));
+        assert(blocks_per_wgp(alu, 65536, bytes + 512 * stage) == blocks_per_wgp(alu, 65536, bytes));
+    }
     for (unsigned splits : {1u, 2u}) {
         int seen[2][3][4] = {};
         for (unsigned y = 0; y < 4; ++y) for (unsigned x = 0; x < 3; ++x) {

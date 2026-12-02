@@ -61,6 +61,14 @@ def main():
             if lds or not reads_lds or (dump == "0" and opcode not in body):
                 raise ValueError(f"{name} has incorrect LDS or WMMA instructions")
             variant = tuple(map(int, (window, projections, tables, mt, dump)))
+            nt = re.findall(r"^\s*(?:global|flat)_load_(\w+)\b[^\n]*\b(?:TH_LOAD_NT\w*|nt|slc)\b", body, re.M)
+            stream = args.target == "gfx1201" and mt == "1" and dump == "0"
+            if bool(nt) != stream or len(nt) > int(projections) or set(nt) - {"b128", "dwordx4"}:
+                failures.append(f"{variant}: unexpected non-temporal loads {nt}")
+            caps = (105, 140, 156) if args.target == "gfx1151" else (95, 128, 156)
+            limit = caps[(1, 2, 4).index(int(mt))]
+            if vgprs > limit:
+                failures.append(f"{variant} {args.target}: {vgprs} VGPRs exceed {limit}")
             variants.add(variant)
             print(args.target, *variant, lds, vgprs, next_free, private, sgpr_spills, vgpr_spills, sep=",", flush=True)
         expected = {(l, p, nt, mt, d) for l in range(10, 15) for p in (1, 2)
