@@ -433,3 +433,52 @@ def test_wide_reader_refuses_points_larger_than_one_word(monkeypatch):
     monkeypatch.setattr(kernel, "_wide_gemv_kernel", Launch())
     with pytest.raises(GrammarError, match="40.*32"):
         _call("tessera_gemv_wide", GOOD_ROWS, GOOD_COLS, rate=6)
+
+
+def _lower_kernel_ttir(fn, types, const):
+    """Lower a Triton kernel in tessera.kernel to public-function TTIR on CPU."""
+    import re
+    from triton._C.libtriton import ir
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler import ASTSource, make_backend
+
+    target = GPUTarget("cuda", 120, 32)
+    backend = make_backend(target)
+    options = backend.parse_options({})
+    context = ir.context()
+    ir.load_dialects(context)
+    backend.load_dialects(context)
+    pointers = iter(types.split())
+    signature = {k: "constexpr" if k in const else next(pointers, "i32") for k in fn.arg_names}
+    source = ASTSource(fn, signature, const)
+    module = source.make_ir(target, options, backend.get_codegen_implementation(options),
+                            backend.get_module_map(), context)
+    assert module.verify()
+    text = str(module).split("tt.func private", 1)[0]
+    args = re.findall(r"(%[\w.-]+): ", text.split("tt.func public", 1)[1].split("\n", 1)[0])
+    names = dict(zip((k for k in signature if k not in const), args, strict=True))
+    return text, names
+
+
+def _check_direct_pointer_products(text, names, pointers):
+    import re
+
+    products = dict(re.findall(r"(%[\w.-]+) = arith\.muli .*? : (\S+)", text))
+    splats = dict(re.findall(r"(%[\w.-]+) = tt\.splat (%[\w.-]+) :", text))
+    additions = re.findall(r"tt\.addptr (%[\w.-]+), (%[\w.-]+) :", text)
+    for pointer in pointers:
+        operands = [products.get(offset) for base, offset in additions if splats.get(base, base) == names[pointer]]
+        assert operands and all(t and t.rstrip(">").endswith("i64") for t in operands), (pointer, operands)
+
+
+@pytest.mark.parametrize("wide", [False, True])
+def test_gemm_kernel_pointer_products_use_int64(wide):
+    """_gemm_kernel widens activation, output, and scale stride products to int64."""
+    types = "*fp32 *u8 *u8 *fp32 *u8 *fp32 fp32"
+    const = dict(
+        memory=6, rate=3, half=16, pad=8,
+        BLOCK_M=64, BLOCK_N=64, BLOCK_K=64,
+        BF16=False, GROUP_M=8, WIDE=wide,
+    )
+    text, names = _lower_kernel_ttir(kernel._gemm_kernel, types, const)
+    _check_direct_pointer_products(text, names, ("x_ptr", "out_ptr", "scale_ptr"))
