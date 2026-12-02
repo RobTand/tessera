@@ -23,6 +23,7 @@ int main() {
     static_assert(dynamic_lds_bytes(13, 1, 1, false) == 8704 && dynamic_lds_bytes(13, 2, 1, false) == 16384);
     static_assert(!has_scale_table(14, 1, 1, false) && !has_scale_table(14, 1, 2, false));
     static_assert(has_scale_table(14, 1, 4, false) && !has_scale_table(14, 1, 4, true));
+    static_assert(!has_scale_table(14, 2, 4, false) && dynamic_lds_bytes(14, 2, 4, false) == 32768);
     static_assert(dynamic_lds_bytes(14, 1, 1, false) == 16384 && dynamic_lds_bytes(14, 1, 2, false) == 16384);
     static_assert(dynamic_lds_bytes(14, 1, 4, false) == 16896 && dynamic_lds_bytes(14, 2, 2, false) == 32768);
     static_assert(blocks_per_wgp(16, 65536, int(dynamic_lds_bytes(10, 1, 1, false))) == 16);
@@ -40,6 +41,13 @@ int main() {
     auto occ = [](int alu, int l, int nt, bool dump = false) {
         return [=](int mt) { return blocks_per_wgp(alu, 65536, int(dynamic_lds_bytes(l, nt, mt, dump))); };
     };
+
+    check_eq("a4_dense_gate_up_NT1_MT4_available", has_mt4_kernel(2, 1), true);
+    check_eq("a4_dense_gate_up_NT2_MT4_available", has_mt4_kernel(2, 2), true);
+    auto wide_gate = launch_shape(1408, 512, 1, 2, 256, 0, false, 32, 14, 1, false, occ(12, 14, 1));
+    check_eq("a4_dense_gate_up_default.mt", wide_gate.mt, 2);
+    check_eq("a4_dense_gate_up_default.blocks", wide_gate.blocks, 352);
+    check_eq("a4_dense_gate_up_default.split_capacity", wide_gate.split_capacity, 256);
 
     // Silicon-derived Split-K pins (capacities derived via blocks_per_wgp, Rule 3).
     auto gu12_128 = launch_shape(1408, 128, 1, 2, 256, 0, false, 32, 12, 2, false, occ(8, 12, 2));
@@ -264,7 +272,8 @@ __global__ void reference_dots(const uint16_t* acts, const uint16_t* weights, co
 
 static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_only = false, bool global_table = false, float limit = 2.117f, int G = 8, int N = 70,
                      int live_slices = 0, int guard = 0, int partial_offset = 0, bool expect_collapse = false,
-                     int bpw_override = 0, int expected_planned = 0, int expected_live = 0) {
+                     int bpw_override = 0, int expected_planned = 0, int expected_live = 0,
+                     LaunchShape forced = {}) {
     const int T = (N + 63) / 64;
     const int K = 16 * G;
     const int top = E == 1 ? 1 : 3, routes = M * top, size = 1 << L;
@@ -272,7 +281,9 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
     LaunchShape shape;
     int device;
     check(hipGetDevice(&device));
-    if (bpw_override) {
+    if (forced.mt) {
+        shape = forced;
+    } else if (bpw_override) {
         shape = launch_shape(N, routes, E, P, G, bm, dump_only, device_wgps, L, NT, rdna3,
                              [=](int) { return bpw_override; });
     } else {
@@ -295,7 +306,7 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
     for (auto& x : lut) x = 0x30 + gen() % 16;
     if (expect_collapse) std::fill(lut.begin(), lut.end(), 0x38);
     for (auto& x : scale_plane) x = uint8_t(gen());
-    const bool positive_splits = expect_collapse || (rdna3 && shape.splits > 1);
+    const bool positive_splits = expect_collapse || (rdna3 && shape.splits > 1 && !forced.mt);
     for (auto& x : tables) x = uint8_t(gen()) & (positive_splits ? 0x77 : 0xff);
     for (auto& x : scales) x = (int(gen() % 23) + 3) * .0713f;
     for (int e = 0; e < E; ++e) {
@@ -424,7 +435,7 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
                 std::exit(1);
             }
     }
-    if (shape.splits > 1) {
+    if (shape.splits > 1 && !forced.mt) {
         for (int slices = shape.splits / 2; slices; slices /= 2) {
             check(hipMemcpy(partials.ptr, unwritten.data(), unwritten.size() * sizeof(float), hipMemcpyHostToDevice));
             check(hipMemcpy(out.ptr, expected.data(), expected.size() * sizeof(uint16_t), hipMemcpyHostToDevice));
@@ -483,9 +494,11 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
                     float reference = signed_reference[(pos*P+p)*N+n];
                     // Each of G instructions aligns 16 products and its accumulator,
                     // then rounds its output. One FP32 ulp at the absolute-sum
-                    // exponent bounds each loss. Same-sign fixture sums are exact.
+                    // exponent bounds each loss and each extra slice addition.
+                    // Same-sign fixture sums are exact.
                     float norm = positive + negative;
-                    float bound = positive && negative ? (K+2*G)*std::ldexp(1.f, std::ilogb(norm)-23) : 0.f;
+                    float bound = positive && negative
+                        ? (K + 2 * G + shape.splits - 1) * std::ldexp(1.f, std::ilogb(norm) - 23) : 0.f;
                     if (!(std::abs(reference-v[p]) <= bound)) {
                         std::fprintf(stderr, "reference dot %g, scalar %g, bound %g\n", reference, v[p], bound);
                         std::exit(1);
@@ -503,6 +516,22 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
         }
     }
     equal("WMMA output and canaries", actual, expected);
+}
+
+static void dense_mt4() {
+    constexpr int n = 70, groups = 8;
+    for (int l : {10, 12, 14}) for (int nt : {1, 2}) {
+        const void* kernel = selected_kernel(l, 2, nt, 4, false);
+        if (!kernel || kernel == selected_kernel(l, 2, nt, 2, false)) {
+            std::fprintf(stderr, "Missing distinct gate_up MT4 kernel at L=%d NT=%d\n", l, nt);
+            std::exit(1);
+        }
+        for (int m : {1, 33, 63, 64, 65, 128}) for (int splits : {1, 2, 4}) {
+            unsigned blocks = ((m + 63) / 64) * ((n + 63) / 64);
+            LaunchShape shape{4, splits, 0, 0, blocks, blocks};
+            exercise(l, 1, 2, nt, m, 0, false, false, 2.117f, groups, n, 0, 0, 0, false, 0, 0, 0, shape);
+        }
+    }
 }
 
 static void sums() {
@@ -554,6 +583,7 @@ int main() {
         exercise(12, 1, p, 1, 4, 0, false, true, INFINITY, 32, 132, 0, 1);
         exercise(12, 1, p, 1, 4, 0, false, true, INFINITY, 32, 132, 0, 4, 1);
     }
+    dense_mt4();
     sums();
     std::printf("PASS %zu E2M1 nibbles and BF16 outputs\n", comparisons);
 }
