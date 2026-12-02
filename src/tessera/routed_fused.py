@@ -141,12 +141,13 @@ LIBRARIES = {
     "e4m3": (MODULE_NAME_E4M3, "e4m3", False),
     "e4m3mma": (MODULE_NAME_E4M3MMA, "e4m3", True),
 }
+from .serving.backend import E4M3_MMA_MIN_SM
+
 #: Automatic selection uses native E4M3 MMA from sm_89 and FP16 MMA on Ampere.
 #: Offline plans default to native E4M3 MMA. Select f16 to price the widened tables.
 ENV_E4M3_MMA = "TESSERA_FUSED_E4M3_MMA"
 E4M3_MMA_CHOICES = ("auto", "f16", "e4m3")
 E4M3_MMA_DEFAULT = "auto"
-E4M3_MMA_MIN_SM = 89
 # Build-scoped experiment, frozen before the first extension load. Off/on arms
 # require distinct processes and build directories, never a cached-module retarget.
 ENV_MMA8_GATE_UP_B_PREFETCH = "TESSERA_ROUTED_FUSED_MMA8_GATE_UP_B_PREFETCH"
