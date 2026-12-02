@@ -1,11 +1,13 @@
 """Check the RDNA reader on CPU and the public window operations on HIP."""
-from math import exp, ldexp
+from math import exp
 import os
 from pathlib import Path
 import subprocess
 from types import SimpleNamespace
 
 import pytest
+
+from _rdna_wmma_bounds import negative_zero_mask, wmma_bounds
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -73,16 +75,26 @@ def _window_history(rows, col, bits):
     return codes, rates, initial, torch.stack(states)
 
 
+def test_window_signed_zero_bounds():
+    torch = pytest.importorskip("torch")
+    x = torch.eye(32)[:1]
+    weight = torch.ones(3, 32)
+    weight[0, 1] = -1
+    weight[2] = -1
+    dot = torch.tensor([[1., 1., -1.]])
+    assert torch.equal(_window_bounds("gfx1201", x, weight), dot.expand(2, -1, -1))
+    bounds = _window_bounds("gfx1151", x, weight)
+    for row, end in zip(bounds, (-float("inf"), float("inf"))):
+        assert torch.equal(row[0, ::2], torch.nextafter(dot[0, ::2], torch.tensor(end)))
+        assert row[0, 1] == dot[0, 1]
+
+
 def _window_bounds(arch, x, weight, a_scale=1., channel=1.):
     import torch
 
     dot = x @ weight.T
-    error = 0.
-    if arch == "gfx1151":
-        # gfx1151.wmma.ones_complement.v1 bounds signed cancellation in each 16-product group.
-        mass = x.abs() @ weight.abs().T
-        error = ldexp(1., -22) * (x.size(1) // 16 + 1) * mass * (mass > dot.abs())
-    return torch.stack((dot - error, dot + error)) * a_scale * channel
+    endpoints = wmma_bounds(arch, dot, x.abs() @ weight.abs().T, negative_zero_mask(x, weight.T), x.shape[-1])
+    return torch.stack(endpoints) * a_scale * channel
 
 
 def _check_bounds(actual, bounds):
@@ -130,7 +142,10 @@ def test_window_cancellation_bounds():
         bounds = _window_bounds("gfx1151", x, weight, scale)
         _check_bounds(observed, bounds)
         _check_bounds(observed[:0], bounds[:, :0])
-        assert bounds[:, 0, 0].tolist() == [-bound, bound]
+        # This residual exceeds the shared two-atom bound.
+        gap = torch.tensor(5 * 110 * 2.**-23 * scale).bfloat16()
+        assert bounds[1, 0, 0].bfloat16() < gap
+        assert bounds[0, 0, 0].bfloat16() > -gap
         assert bounds[:, 0, 1].tolist() == [110 * scale, 110 * scale]
         assert bounds[:, 0, 2].tolist() == [0., 0.]
         for column, invalid in [(0, -2 * bound), (0, 2 * bound), (1, 111 * scale), (2, residual)]:
@@ -351,7 +366,7 @@ def test_public_operations_on_rdna(family):
         prepared = w.prepare_window(compact)
         compact.rep.words.zero_()
         x = torch.eye(compact.cols, device="cuda", dtype=torch.bfloat16)
-        assert torch.equal(w.dense(x, prepared).cpu(), (values.T.float() * channel).bfloat16())
+        _check_bounds(w.dense(x, prepared).cpu(), _window_bounds(arch, x.cpu().float(), values.float(), 1., channel))
 
 
 @pytest.fixture(scope="module")
