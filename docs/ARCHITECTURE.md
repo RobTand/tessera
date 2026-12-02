@@ -795,8 +795,8 @@ The ISA audit checks Wave32, zero static LDS, zero private bytes and zero
 register spills. It reports SGPR and VGPR use for each compiled kernel and reducer.
 
 Dense and routed down use 16, 32 or 64 activation rows per tile. Automatic
-gate/up dispatch uses 16 or 32. Standalone dense gate/up can pass
-`LaunchShape.mt = 4` to `launch` for a 64-row tile with one or two code tables.
+gate/up dispatch uses 16 or 32. A C++ caller of `launch` can pass
+`LaunchShape.mt = 4` for dense gate/up with one or two code tables.
 That kernel decodes both weight operands before it streams one activation
 operand at a time through both projections.
 Eager routing adds width `bm` when `peak > bm // 2`. The largest
@@ -867,6 +867,8 @@ residual when products cancel. Its standalone test checks signed dots against
 a separate WMMA kernel that reads materialized FP16 operands. Both targets
 compare decoded nibbles and nonnegative test outputs exactly. Split-K parity
 uses nonnegative inputs on `gfx1151` and includes signed inputs on `gfx1201`.
+Forced dense `MT=4` Split-K tests on `gfx1151` also use signed inputs checked
+against `reference_dots` in slice order.
 
 ## Standalone RDNA register-direct W4A16
 
