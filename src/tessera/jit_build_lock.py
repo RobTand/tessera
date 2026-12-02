@@ -6,8 +6,8 @@ lets the next builder remove an abandoned torch baton. A live torch flock
 holder on the baton still has priority.
 
 The build flock serializes source conversion and links. A second flock
-reserves the output until the process exits. Other processes get private
-output directories.
+reserves the output until its last holder exits or calls exec. Other
+processes get private output directories.
 """
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ import errno
 import fcntl
 import os
 from pathlib import Path
+import signal
 from tempfile import mkdtemp
 from threading import Lock
 
@@ -55,18 +56,29 @@ if "_TRANSIENT_FDS" not in globals():
 
 
 @contextmanager
-def _transient_fd(path: Path, flags: int):
-    pid = os.getpid()
-    with _FD_LOCK:
-        fd = os.open(path, flags | os.O_CLOEXEC, 0o644)
-        _TRANSIENT_FDS.add(fd)
+def _change_transient_fds():
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
     try:
+        with _FD_LOCK:
+            yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+
+
+@contextmanager
+def _transient_fd(path: Path, flags: int):
+    pid, fd = os.getpid(), None
+    try:
+        # Pair each descriptor change with its registry update before fork.
+        with _change_transient_fds():
+            fd = os.open(path, flags | os.O_CLOEXEC | os.O_NONBLOCK, 0o644)
+            _TRANSIENT_FDS.add(fd)
         yield fd
     finally:
-        if os.getpid() == pid:
-            with _FD_LOCK:
-                _TRANSIENT_FDS.remove(fd)
+        if fd is not None and os.getpid() == pid:
+            with _change_transient_fds():
                 os.close(fd)
+                _TRANSIENT_FDS.discard(fd)
 
 
 def clear_stale_baton(build_directory) -> bool:
@@ -90,8 +102,10 @@ def clear_stale_baton(build_directory) -> bool:
                 raise
             path.unlink(missing_ok=True)
             return True
-    except FileNotFoundError:
-        return False
+    except OSError as error:
+        if error.errno in (errno.ENOENT, errno.EACCES):
+            return False
+        raise
 
 
 @contextmanager
@@ -113,38 +127,45 @@ def jit_build_lock(build_directory):
         yield removed
 
 
-def _worker_directory(directory: Path, pid: int) -> Path:
+def _reserve_reusable_directory(directory: Path) -> Path | None:
     stem = directory.name.removesuffix(GUARDED_BUILD_SUFFIX)
     reusable = directory.with_name(f"{stem}_leased{GUARDED_BUILD_SUFFIX}")
     reusable.mkdir(exist_ok=True)
     # A failed build can leave a compiler running in this directory.
-    if not (reusable / _BUILDING).exists():
-        with _FD_LOCK:
-            lease = os.open(reusable / "tessera.library.flock", os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o644)
-            try:
-                fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BaseException as error:
-                os.close(lease)
-                if not isinstance(error, OSError) or error.errno not in _LOCK_CONFLICTS:
-                    raise
-            else:
-                # The kernel closes this lease when the last owner exits or execs.
-                return reusable
-    return Path(mkdtemp(prefix=f"{stem}_worker-{pid}-", suffix=GUARDED_BUILD_SUFFIX, dir=directory.parent))
+    if (reusable / _BUILDING).exists():
+        return None
+    lease = os.open(reusable / "tessera.library.flock", os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o644)
+    try:
+        fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BaseException as error:
+        os.close(lease)
+        if not isinstance(error, OSError) or error.errno not in _LOCK_CONFLICTS:
+            raise
+        return None
+    # The kernel closes this lease when the last holder exits or calls exec.
+    return reusable
 
 
 @contextmanager
 def jit_build_directory(build_directory):
     """Hold the shared guard and yield a build directory owned by this process."""
     directory = Path(build_directory).resolve()
-    key = directory, os.getpid()
+    pid = os.getpid()
+    key = directory, pid
     with jit_build_lock(directory):
-        workspace = _WORKSPACES.get(key)
-        if workspace is None or (workspace / _BUILDING).exists():
-            workspace = _WORKSPACES[key] = _worker_directory(*key)
-        with jit_build_lock(workspace):
-            marker = workspace / _BUILDING
-            marker.touch(exist_ok=False)
-            yield str(workspace)
-            if os.getpid() == key[1]:
-                marker.unlink()
+        workspace = _WORKSPACES.get(key) or _reserve_reusable_directory(directory)
+        stem = directory.name.removesuffix(GUARDED_BUILD_SUFFIX)
+        while True:
+            if workspace is None or (workspace / _BUILDING).exists():
+                workspace = Path(mkdtemp(prefix=f"{stem}_worker-{pid}-",
+                                         suffix=GUARDED_BUILD_SUFFIX, dir=directory.parent))
+            with jit_build_lock(workspace):
+                if not (workspace / TORCH_BATON_NAME).exists():
+                    _WORKSPACES[key] = workspace
+                    marker = workspace / _BUILDING
+                    marker.touch(exist_ok=False)
+                    yield str(workspace)
+                    if os.getpid() == pid:
+                        marker.unlink()
+                    return
+            workspace = None

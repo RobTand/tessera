@@ -3688,8 +3688,8 @@ child separately, including its verified reads and commitment-only uses.
 The single-reference document, binding and receipt retain their v1 spelling.
 No serving lane, wire, encoder recipe or runtime pin changes.
 
-Tessera's guarded JIT loaders reserve each library's output directory until the
-process exits (tessera#1161). When workers share `TORCH_EXTENSIONS_DIR`,
+The reusable JIT output lease lasts until its last holder exits or calls
+`exec` (tessera#1161). When workers share `TORCH_EXTENSIONS_DIR`,
 the first worker can reuse a completed build. Other workers create private
 directories atomically and compile their own copies. Only a successful build
 clears its marker. Retries use a fresh directory if a marker remains. Test
