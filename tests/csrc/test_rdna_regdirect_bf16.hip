@@ -413,9 +413,9 @@ int main(int argc, char** argv) {
         exercise(14, 1, p, 1, 1, 0, false, true, INFINITY, 128, n);
         exercise(14, 4, p, 1, 45, p == 1 ? 1 : 0, false, false, INFINITY, 64, n);
     }
-    for (int p : {1, 2}) {
-        exercise(14, 4, p, 1, 5, p == 1, false, false, INFINITY, 32, 2752, 1);
-        exercise(14, 4, p, 1, 5, p == 1, false, false, INFINITY, 32, 1408, 2, p == 1);
+    for (int L : {12, 14}) for (int p : {1, 2}) {
+        exercise(L, 4, p, 1, 5, p == 1, false, false, INFINITY, 32, 2752, 1);
+        exercise(L, 4, p, 1, 5, p == 1, false, false, INFINITY, 32, 1408, 2, p == 1);
     }
     signed_controls();
     sums();
