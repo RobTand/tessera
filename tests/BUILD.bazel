@@ -120,6 +120,24 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "csrc/check_rdna_regdirect_two_term",
+    srcs = [
+        "csrc/check_rdna_regdirect_two_term.py",
+    ],
+    data = [
+        "//src/tessera:serving/csrc/rdna_regdirect.cu",
+        "//src/tessera:serving/csrc/rdna_regdirect.cuh",
+        "//src/tessera:serving/csrc/rdna_wmma.cuh",
+        "csrc/test_rdna_regdirect.hip",
+    ],
+    deps = [
+        "//src/tessera:__init___cycle",
+        "//src/tessera:rdna_fragment_wire",
+        "//src/tessera:rdna_regdirect",
+    ],
+)
+
+ts_py_library(
     name = "csrc/check_rdna_wmma_arith",
     srcs = [
         "csrc/check_rdna_wmma_arith.py",
@@ -2222,6 +2240,7 @@ ts_py_library(
         "test_rate_menu.py",
         "test_rdna_quant_contract.py",
         "test_rdna_regdirect.py",
+        "test_rdna_regdirect_two_term.py",
         "test_rdna_window.py",
         "test_rdna_wmma_arith.py",
         "test_rdna_wmma_arith_probe.py",
@@ -10197,6 +10216,7 @@ ts_py_library(
         "test_rate_menu.py",
         "test_rdna_quant_contract.py",
         "test_rdna_regdirect.py",
+        "test_rdna_regdirect_two_term.py",
         "test_rdna_window.py",
         "test_rdna_wmma_arith.py",
         "test_rdna_wmma_arith_probe.py",
@@ -16493,6 +16513,41 @@ ts_py_library(
         "//src/tessera:rdna_fragment_wire",
         "//src/tessera:rdna_regdirect",
         "//src/tessera:wire",
+    ],
+)
+
+ts_py_test(
+    name = "test_rdna_regdirect_two_term",
+    path = "tests/test_rdna_regdirect_two_term.py",
+    library = ":test_rdna_regdirect_two_term_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_rdna_regdirect_two_term.bytes",
+    path = "tests/test_rdna_regdirect_two_term.py",
+    library = ":test_rdna_regdirect_two_term_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_rdna_regdirect_two_term_lib",
+    srcs = [
+        "test_rdna_regdirect_two_term.py",
+    ],
+    deps = [
+        "//src/tessera:__init___cycle",
+        "//src/tessera:errors",
+        "//src/tessera:rdna_regdirect",
+        ":csrc/check_rdna_regdirect_two_term",
     ],
 )
 
