@@ -2322,6 +2322,8 @@ ts_py_library(
         "test_shipped_checkpoint_minor7.py",
         "test_slice_unit.py",
         "test_sm86_probe_cpu.py",
+        "test_sm86_regdirect_cpu.py",
+        "test_sm86_regdirect_cuda.py",
         "test_source_dependencies.py",
         "test_source_digest_cache.py",
         "test_source_profiles.py",
@@ -9719,6 +9721,7 @@ ts_py_library(
         "//src/tessera:serving_plan.py",
         "//src/tessera:shared_candidate.py",
         "//src/tessera:slicing.py",
+        "//src/tessera:sm86_regdirect.py",
         "//src/tessera:source_digest_cache.py",
         "//src/tessera:source_profiles.py",
         "//src/tessera:stock.py",
@@ -10282,6 +10285,8 @@ ts_py_library(
         "test_shipped_checkpoint_minor7.py",
         "test_slice_unit.py",
         "test_sm86_probe_cpu.py",
+        "test_sm86_regdirect_cpu.py",
+        "test_sm86_regdirect_cuda.py",
         "test_source_dependencies.py",
         "test_source_digest_cache.py",
         "test_source_profiles.py",
@@ -16378,6 +16383,7 @@ ts_py_test(
         "//src/tessera:serving/csrc/rdna_wmma.cuh",
         "//src/tessera:serving/csrc/regdirect_routed.cu",
         "//src/tessera:serving/csrc/routed_fused_window.cu",
+        "//src/tessera:serving/csrc/sm86_regdirect.cu",
         "//src/tessera:serving/csrc/window_gemv.cu",
     ],
     lane = "torch",
@@ -16402,6 +16408,7 @@ ts_py_test(
         "//src/tessera:serving/csrc/rdna_wmma.cuh",
         "//src/tessera:serving/csrc/regdirect_routed.cu",
         "//src/tessera:serving/csrc/routed_fused_window.cu",
+        "//src/tessera:serving/csrc/sm86_regdirect.cu",
         "//src/tessera:serving/csrc/window_gemv.cu",
     ],
     lane = "bytes",
@@ -23366,6 +23373,90 @@ ts_py_library(
     ],
     deps = [
         "//experiments:sm86/probe_sm86",
+    ],
+)
+
+ts_py_test(
+    name = "test_sm86_regdirect_cpu",
+    path = "tests/test_sm86_regdirect_cpu.py",
+    library = ":test_sm86_regdirect_cpu_lib",
+    data = [
+        "//src/tessera:wire.py",
+    ],
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_sm86_regdirect_cpu.bytes",
+    path = "tests/test_sm86_regdirect_cpu.py",
+    library = ":test_sm86_regdirect_cpu_lib",
+    data = [
+        "//src/tessera:wire.py",
+    ],
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_sm86_regdirect_cpu_lib",
+    srcs = [
+        "test_sm86_regdirect_cpu.py",
+    ],
+    data = [
+        "//src/tessera:serving/csrc/sm86_regdirect.cu",
+    ],
+    deps = [
+        "//src/tessera:__init___cycle",
+        "//src/tessera:regdirect_routed",
+        "//src/tessera:sm86_regdirect",
+    ],
+)
+
+ts_py_test(
+    name = "test_sm86_regdirect_cuda",
+    path = "tests/test_sm86_regdirect_cuda.py",
+    library = ":test_sm86_regdirect_cuda_lib",
+    data = [
+        "//src/tessera:wire.py",
+    ],
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_sm86_regdirect_cuda.bytes",
+    path = "tests/test_sm86_regdirect_cuda.py",
+    library = ":test_sm86_regdirect_cuda_lib",
+    data = [
+        "//src/tessera:wire.py",
+    ],
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_sm86_regdirect_cuda_lib",
+    srcs = [
+        "test_sm86_regdirect_cuda.py",
+    ],
+    deps = [
+        "//src/tessera:__init___cycle",
+        "//src/tessera:fragment_wire",
+        "//src/tessera:regdirect_routed",
+        "//src/tessera:sm86_regdirect",
     ],
 )
 

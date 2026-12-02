@@ -616,6 +616,43 @@ Its resource registry entry holds only streams, events and the tensor-free bindi
 they retire only with a serving default switch, after G3 v2, an end-to-end serve and Rob's approval.
 The module stays outside `tessera.serving` until serving selects it; the selecting call sites also declare its native library in `runtime_contract.json`.
 
+## Standalone Ampere register-direct
+
+`tessera.sm86_regdirect.prepare` owns copies of eight fragment-stack planes:
+wire words, expert word offsets, boundary history, expert history offsets,
+packed rates, column permutation, E4M3 lookup tables and FP32 row scales.
+Preparation checks mode, R3/R4 rates, rate boundaries, offsets, permutation,
+dtype, shape, alignment and contiguity. `resident_bytes` sums the eight allocations.
+For E experts, P projections, N output rows, T = ceil(N/128) wire tiles,
+G column groups per expert and S the sum of the per-slot rates across all experts,
+the total is `4*(256*T+8)*S + 20*E + 2*E*G + 16384*E*P + 4*E*P*N` bytes.
+
+`forward` accepts NVIDIA sm_80+ and has live validation on sm_86.
+It uses FP16 Tensor Core MMA with FP16 or E4M3 activations. Each block owns
+128 output rows. Route tiles normally cover 8, 16 or 32 positions (RT of 1, 2 or 4).
+Dense FP16 down can use 64 positions at RT = 8 without a K split. It does
+so when the smaller tiles need multiple waves and the larger tiles fill at
+least one CTA per SM in one resident wave. Each lane stages its own FP16
+fragments and the CTA writes its output directly.
+The launch fills one wave using the SM count, kernel occupancy and actual
+route-item count. Dense RT = 4 gate/up widens the E4M3 input once into an
+FP16 scratch tensor. The epilogue still applies the FP32 activation scale.
+Other E4M3 prefill kernels widen each tile in shared memory. FP16 uses a shared tile at RT = 2 and vector loads at RT = 4.
+At RT = 2, FP16 and down kernels prefetch one wire slot. Other kernels
+prefetch two slots. Routed down blocks widen the lookup table into FP16 shared memory.
+The other projections keep byte tables and select the finite fast path
+after checking the bytes. Single-part blocks reuse their lookup table across
+successive tiles of the same expert. The last block for a split tile sums
+FP32 partials in part order. Batch size and device can change the part
+count and the rounding of inexact sums. Callers can specify the part count.
+
+E4M3 callers can supply `x_lo` and `a_scale_lo` together. Dense and routed inputs
+keep their single-term grouping. A one-tile superblock with up to four routes
+uses both terms. All other superblocks use the high term. The same MMA computes both terms
+in separate columns. Each term accumulates in FP32 through split reduction.
+The epilogue combines the scaled terms before applying the weight scale,
+SwiGLU or route weight, and BF16 rounding. This module has no serving-plugin entry.
+
 ## Standalone RDNA register-direct W4A8
 
 `tessera.rdna_fragment_wire` repacks disk BODY codes for `TESSERA_E4M3_K1` at load time.
