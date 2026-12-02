@@ -669,6 +669,8 @@ The epilogue still applies the FP32 activation scale.
 Other E4M3 prefill kernels widen each tile in shared memory. FP16 uses a shared tile at RT = 2 and vector loads at RT = 4.
 Preparation selects the R3/R4 kernel when all active slots use those rates.
 The four-rate kernel uses a widened table for RT = 4 FP16 down.
+When each active expert has one route, FP16 gate/up can stage its permuted input row with its lookup table.
+Each worker then processes tiles from one expert. Rows that exceed the shared memory limit use direct loads.
 At RT = 2, FP16 and down kernels prefetch one wire slot. Other kernels
 prefetch two slots. Routed down blocks widen the lookup table into FP16 shared memory.
 The other projections keep byte tables and select the finite fast path

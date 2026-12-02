@@ -177,11 +177,11 @@ def _library(token):
         so = load(name, [str(source)], build_directory=build, is_python_module=False,
                   extra_cuda_cflags=["-O3", "-std=c++17", "-lineinfo", *offload_flags(token)])
     lib = ctypes.CDLL(so)
-    ptr = ctypes.c_void_p
     launch = lib.sm86_launch
-    launch.argtypes = [ctypes.POINTER(_Params), ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+    ptr = ctypes.c_void_p
+    launch.argtypes = [ctypes.POINTER(_Params)] + [ctypes.c_int] * 5 + [ptr]
     launch.restype = ctypes.c_int
-    lib.sm86_capacity.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
+    lib.sm86_capacity.argtypes = [ctypes.c_int] * 6 + [ctypes.POINTER(ctypes.c_int)]
     lib.sm86_capacity.restype = ctypes.c_int
     lib.sm86_widen_rows.argtypes = [ptr, ptr, ctypes.c_int64, ptr, ctypes.c_int64, ptr]
     lib.sm86_widen_rows.restype = ctypes.c_int
@@ -198,10 +198,11 @@ def _native(device):
 
 
 @lru_cache(None)
-def _capacity(device, mode, rt, fp16, routed=False, extended=False):
+def _capacity(device, mode, rt, fp16, routed=False, extended=False, single_ks=0):
     blocks = ctypes.c_int()
     with torch.cuda.device(device):
-        torch.cuda.check_error(_native(device).sm86_capacity(mode, rt, fp16, routed, extended, ctypes.byref(blocks)))
+        torch.cuda.check_error(_native(device).sm86_capacity(
+            mode, rt, fp16, routed, extended, single_ks, ctypes.byref(blocks)))
     return blocks.value
 
 
@@ -217,13 +218,14 @@ def _widen_rows(x, arrivals=None):
     return out
 
 
-def _launch(weight, tensors, dimensions, limit, rt, fp16):
+def _launch(weight, tensors, dimensions, limit, rt, fp16, single_ks=0):
     device = weight.device
     args = _Params(*(t.data_ptr() if t is not None else 0 for t in (*weight._planes, *tensors)),
                    *dimensions, limit)
     with torch.cuda.device(device):
         stream = torch.cuda.current_stream(device)
-        err = _native(device).sm86_launch(ctypes.byref(args), weight.mode, rt, fp16, weight._extended, stream.cuda_stream)
+        err = _native(device).sm86_launch(ctypes.byref(args), weight.mode, rt, fp16,
+                                          weight._extended, single_ks, stream.cuda_stream)
         torch.cuda.check_error(err)
         for t in (*weight._planes, *tensors):
             if t is not None:
@@ -300,7 +302,11 @@ def forward(weight, x, *, a_mode, a_scale=None, routing=None, route_weight=None,
     width = 8 * rt
     count = len(items) if items is not None else (n + width - 1) // width
     sms = torch.cuda.get_device_properties(device).multi_processor_count
-    capacity = _capacity(device, weight.mode, rt, fp16, routing is not None, weight._extended)
+    single_ks = weight.ks if routing is not None and weight.mode == 0 and fp16 and n == count else 0
+    capacity = _capacity(device, weight.mode, rt, fp16, routing is not None, weight._extended, single_ks)
+    if single_ks and not capacity:
+        single_ks = 0
+        capacity = _capacity(device, weight.mode, rt, fp16, True, weight._extended)
     full_capacity = 0
     if routing is None and weight.mode == 2 and fp16 and _full_down_candidate(n, splits):
         full_capacity = _capacity(device, weight.mode, 8, True, extended=weight._extended)
@@ -319,5 +325,5 @@ def forward(weight, x, *, a_mode, a_scale=None, routing=None, route_weight=None,
     out = torch.empty((n, rows), device=device, dtype=torch.bfloat16)
     _launch(weight, (x, a_scale, sorted_ids, items, route_weight, out, partial, None, arrivals, x_lo, a_scale_lo),
             (weight.ks, rows, e, n, top_k, count, splits, ("token", "sorted", "flat").index(order), sms * capacity),
-            limit, rt, fp16)
+            limit, rt, fp16, single_ks)
     return out
