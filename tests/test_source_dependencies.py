@@ -32,7 +32,7 @@ from pathlib import Path
 
 import pytest
 
-from tessera._dev.source_dependencies import _MAX_LINK_DEPTH, file_imports
+from tessera._dev.source_dependencies import _MAX_LINK_DEPTH, _Scanner, file_imports
 
 #: A reader anchored with ``__file__``: its base does not depend on the process directory.
 _HERE = "from pathlib import Path\nHERE = Path(__file__).resolve().parent\n"
@@ -1321,3 +1321,35 @@ def test_only_a_filesystem_walk_is_a_directory_read(tmp_path):
     unnamed = []
     file_imports(ast.parse(source), tmp_path / "consumer.py", tmp_path, unnamed=unnamed)
     assert unnamed == [6]
+
+
+@pytest.mark.parametrize("suffix, expected_lines", [("", [7, 9]), ("from os import *", [7, 8, 9])])
+def test_file_imports_reuses_a_module_scan(tmp_path, monkeypatch, suffix, expected_lines):
+    path = tmp_path / "reader.py"
+    tree = ast.parse("""from os import scandir as entries
+from . import scandir as relative
+from pathlib import Path as P
+def walk(value): return value
+def collect(items):
+    match items:
+        case [base]: return ([entries(base) for base in items],
+                             walk(base),
+                             relative(base))
+read = P(__file__).read_text
+read()
+""" + suffix)
+    expected = ({path}, False, False)
+    lines = []
+    assert file_imports(tree, path, tmp_path, unnamed=lines) == expected
+    assert lines == expected_lines
+
+    scanner = _Scanner(path, "pkg.reader")
+    scanner.visit(tree)
+
+    def unexpected_visit(*args):
+        pytest.fail("file_imports visited a pre-scanned tree again")
+
+    monkeypatch.setattr(_Scanner, "visit", unexpected_visit)
+    lines = []
+    assert file_imports(tree, path, tmp_path, scanner=scanner, unnamed=lines) == expected
+    assert lines == expected_lines

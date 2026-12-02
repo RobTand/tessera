@@ -7,8 +7,10 @@ stale. tools/ci/bazel_parity.py holds Bazel's test population to the hosted
 gate's: every gate test file has one target per lane, and a target the cloud
 gate leaves out says why.
 """
+import ast
 import importlib.util
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -31,10 +33,59 @@ def parity():
 
 def test_the_generated_build_files_are_current():
     build_files = _load('build_files', 'tools/bazel/build_files.py')
-    generated = build_files.generate(ROOT)
-    stale = [key for key, text in generated.items()
-             if build_files.output_path(ROOT, key).read_text() != text]
-    assert stale == [], 'run tools/bazel/generate.sh'
+    assert build_files.main(['--check', '--root', str(ROOT)]) == 0
+
+
+@pytest.fixture
+def evidence(monkeypatch):
+    monkeypatch.syspath_prepend(str((ROOT / 'tools/bazel/build_files.py').parent))
+    import evidence
+    return evidence
+
+
+def test_snippet_walk_keeps_the_module_nodes(evidence):
+    tree = ast.parse("script = 'import sys'")
+    nodes = evidence.walk(tree)
+    evidence.walk(ast.parse(tree.body[0].value.value))
+    assert evidence.walk(tree) is nodes, 'walking a snippet evicted its module'
+
+
+def test_path_queries_use_the_file_indexes(evidence, tmp_path, monkeypatch):
+    files = ['one/two/common.toml', 'one/common.toml', 'three/common.toml', 'one/run.sh']
+    for file in files:
+        dest = tmp_path / file
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text('cat common.toml')
+    # Package data is independent of the file indexes.
+    monkeypatch.setattr(evidence, 'package_data', lambda *_: {})
+    indexed = evidence.Evidence(tmp_path, files)
+    assert indexed.files_by_name['common.toml'] == files[:3]
+    assert indexed.directories == {'one/', 'one/two/', 'three/'}
+    indexed.files = ()  # The three queries below must get their files from the indexes.
+    assert indexed.siblings(ast.parse('p.with_name("common.toml")')) == set(files[:3])
+    assert indexed.matching('one/*/*.toml') == {files[0]}
+    assert indexed.read_script(files[-1]) == (set(), set(files[:2]))
+
+
+def test_place_preserves_directory_facts_without_stat_per_candidate(evidence, tmp_path, monkeypatch):
+    (tmp_path / 'populated').mkdir()
+    (tmp_path / 'populated/item').touch()
+    (tmp_path / 'empty').mkdir()
+    monkeypatch.setattr(evidence, 'package_data', lambda *_: {})
+    indexed = evidence.Evidence(tmp_path, ['populated/item'])
+    facts = evidence.Facts()
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, 'stat', lambda *_: pytest.fail('place called stat for a repository candidate'))
+        with patch.context() as known:
+            known.setattr(os, 'listdir', lambda *_: pytest.fail('place listed an indexed directory'))
+            indexed.note(facts, 'populated', '')
+        for value in ('populated/item', 'absent'):
+            indexed.note(facts, value, '')
+    indexed.note(facts, 'empty', '')
+    assert facts.paths == {'populated/item'}
+    assert facts.bases == facts.directories == {'populated/', 'empty/'}
+    indexed.facts['reader'] = facts
+    assert indexed.tree_reads('reader') == {'populated/item'}
 
 
 def test_the_lock_export_names_the_gate_pins():
@@ -144,15 +195,19 @@ def test_the_runner_points_box_artifacts_at_an_installed_prismaquant(
 @pytest.mark.parametrize('target,required_input', [
     ('//tests:test_bazel_gate', '//tools/bazel:BUILD.bazel'),
     ('//tests:test_seeded_breaks', '//tests:BUILD.bazel'),
+    *((f'//tests:{name}', '//src/tessera:_dev/source_dependencies') for name in (
+        'test_bazel_build', 'test_graph_impact', 'test_kernel_shape_guards')),
 ])
-def test_build_contract_readers_declare_the_files_they_open(target, required_input):
+def test_build_contract_readers_declare_their_inputs(parity, target, required_input):
     import ast
+    targets = {f"//tests:{item['name']}" for item in parity.parse_targets((ROOT / 'tests/BUILD.bazel').read_text())}
+    assert {target, target + '.bytes'} <= targets
     tree = ast.parse((ROOT / 'tools/bazel/test_inputs.bzl').read_text())
-    table = next(node.value for node in tree.body if isinstance(node, ast.Assign)
-                 and any(isinstance(name, ast.Name) and name.id == 'TEST_INPUTS'
-                         for name in node.targets))
+    assignments = {name.id: node.value for node in tree.body if isinstance(node, ast.Assign)
+                   for name in node.targets if isinstance(name, ast.Name)}
+    table = assignments['TEST_INPUTS']
     entry = next((value for key, value in zip(table.keys, table.values)
                   if ast.literal_eval(key) == target), None)
-    data = [] if entry is None else next(ast.literal_eval(field.value)
-                                        for field in entry.keywords if field.arg == 'data')
-    assert required_input in data, f'{target} must carry its BUILD file read in both runfiles lanes'
+    items = [] if entry is None else next(field.value.elts for field in entry.keywords if field.arg == 'data')
+    data = [ast.literal_eval(assignments[item.id] if isinstance(item, ast.Name) else item) for item in items]
+    assert required_input in data, f'{target} must declare {required_input} in both test lanes'

@@ -27,6 +27,8 @@ from __future__ import annotations
 import ast
 from collections import defaultdict
 import fnmatch
+from functools import lru_cache
+import os
 import posixpath
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
@@ -60,16 +62,10 @@ LAUNCHERS = frozenset({
 LAUNCH_MODULES = frozenset({'subprocess', 'os', 'runpy', 'importlib', 'asyncio'})
 
 
-_WALKED = {}
-
-
+@lru_cache(maxsize=16)
 def walk(tree):
-    """ast.walk, once per tree: every reader below visits the same nodes."""
-    key = id(tree)
-    if key not in _WALKED or _WALKED[key][0] is not tree:
-        _WALKED.clear()
-        _WALKED[key] = (tree, list(ast.walk(tree)))
-    return _WALKED[key][1]
+    """Keep recent walks for readers that share a module or snippet."""
+    return list(ast.walk(tree))
 
 
 def repository_files(root=ROOT):
@@ -152,9 +148,10 @@ def import_names(node, path):
 def deferred_imports(tree, path):
     """Names a module imports only inside functions: they run when a function
     is called, not when the module is imported."""
-    nested = {id(node) for function in walk(tree) if isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef))
+    nodes = walk(tree)
+    nested = {id(node) for function in nodes if isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef))
               for node in ast.walk(function)}
-    imports = [node for node in walk(tree) if isinstance(node, (ast.Import, ast.ImportFrom))]
+    imports = [node for node in nodes if isinstance(node, (ast.Import, ast.ImportFrom))]
     inside, outside = (set().union(set(), *(import_names(node, path) for node in imports if (id(node) in nested) == want))
                        for want in (True, False))
     return inside - outside
@@ -190,12 +187,22 @@ def named_imports(tree):
             and MODULE_NAME.fullmatch(call.args[0].value)}
 
 
+def snippet_imports(nodes, path):
+    names = set()
+    for node in nodes:
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and 'import ' in node.value:
+            for snippet in parse_snippets(node.value):
+                names |= statement_imports(snippet, path) | named_imports(snippet)
+    return names
+
+
 def launches(tree):
     """Whether this file starts a program or loads a file as code."""
-    imported = {alias.name.split('.')[0] for node in walk(tree) if isinstance(node, (ast.Import, ast.ImportFrom))
+    nodes = walk(tree)
+    imported = {alias.name.split('.')[0] for node in nodes if isinstance(node, (ast.Import, ast.ImportFrom))
                 for alias in (node.names if isinstance(node, ast.Import) else [ast.alias(node.module or '')])}
     return bool(imported & LAUNCH_MODULES) and any(
-        isinstance(call, ast.Call) and callee(call) in LAUNCHERS for call in walk(tree))
+        isinstance(call, ast.Call) and callee(call) in LAUNCHERS for call in nodes)
 
 
 def _leaves(expression):
@@ -256,8 +263,15 @@ class Evidence:
         self.root = Path(root).resolve()
         self.files = repository_files(self.root) if files is None else files
         self.file_set = set(self.files)
-        self.directories = {'/'.join(parts[:end]) + '/' for parts in (file.split('/') for file in self.files)
-                            for end in range(1, len(parts))}
+        self.directories = set()
+        self.files_by_name = defaultdict(list)
+        self.files_by_depth = defaultdict(list)
+        for file in self.files:
+            parts = file.split('/')
+            self.directories.update('/'.join(parts[:end]) + '/' for end in range(1, len(parts)))
+            self.files_by_name[PurePosixPath(file).name].append(file)
+            self.files_by_depth[len(parts)].append((parts, file))
+        self._disk_names = {}
         self.modules = sorted(path for path in self.files if is_module(path))
         self.aliases = defaultdict(set)
         for path in self.modules:
@@ -271,46 +285,49 @@ class Evidence:
 
     def place(self, value, path):
         """A repository-relative file or directory for one resolved value, or None."""
-        if isinstance(value, Path):
-            candidate = value
-        elif isinstance(value, str) and value and '\n' not in value and len(value) < 300:
-            candidate = Path(value)
-        else:
+        if isinstance(value, str) and value and '\n' not in value and len(value) < 300:
+            value = Path(value)
+        if not isinstance(value, Path):
             return None
         try:
-            if candidate.is_absolute():
-                relative = candidate.relative_to(self.root)
-            else:
-                relative = candidate
-            text = PurePosixPath(relative.as_posix()).as_posix()
+            relative = value.relative_to(self.root) if value.is_absolute() else value
+            if '..' in relative.parts:
+                relative = (self.root / relative).resolve().relative_to(self.root)
         except ValueError:
             return None
-        if '..' in PurePosixPath(text).parts:
-            try:
-                text = (self.root / text).resolve().relative_to(self.root.resolve()).as_posix()
-            except ValueError:
-                return None
-        if text in ('', '.'):
+        if not relative.parts:
             return None
+        text = relative.as_posix()
         if text in self.file_set:
             return text
+        if text.startswith(SKIPPED):
+            return None
+        directory = text + '/'
+        if directory in self.directories:
+            return directory
         try:
-            # Prose can reach here; a name too long for the filesystem names nothing.
-            directory = (self.root / text).is_dir()
+            return directory if self._unlisted_directory(relative) else None
         except OSError:
             return None
-        return text.rstrip('/') + '/' if directory and not text.startswith(SKIPPED) else None
+
+    def _unlisted_directory(self, relative):
+        """Empty and ignored directories still count as bases. List only indexed parents."""
+        child, parent = relative, relative.parent
+        while parent.parts and parent.as_posix() + '/' not in self.directories:
+            child, parent = parent, parent.parent
+        if parent not in self._disk_names:
+            try:
+                self._disk_names[parent] = set(os.listdir(self.root / parent))
+            except OSError:
+                # A directory can grant search permission without granting read permission.
+                return (self.root / relative).is_dir()
+        return child.name in self._disk_names[parent] and (self.root / relative).is_dir()
 
     def read(self, path):
         source = (self.root / path).read_text()
         tree = ast.parse(source)
         nodes = walk(tree)
-        trees = [tree] + [snippet for node in nodes
-                          if isinstance(node, ast.Constant) and isinstance(node.value, str) and 'import ' in node.value
-                          for snippet in parse_snippets(node.value)]
-        facts = Facts(launches=launches(tree))
-        for each in trees:
-            facts.names |= statement_imports(each, path) | named_imports(each)
+        facts = Facts(launches=launches(tree), names=statement_imports(tree, path) | named_imports(tree))
         facts.tabled, facts.dynamic = self.tabled_imports(tree, path)
         if PurePosixPath(path).name == '__init__.py':
             facts.deferred = deferred_imports(tree, path)
@@ -334,10 +351,11 @@ class Evidence:
         # Enumerated directories: the base of a glob, iterdir, listdir, scandir
         # or walk, resolved exactly.
         for call, scope in scanner.calls:
-            if callee(call) not in sd._ENUMERATIONS:
+            name = callee(call)
+            if name not in sd._ENUMERATIONS:
                 continue
-            if isinstance(call.func, ast.Attribute) and callee(call) in ('glob', 'rglob', 'iterdir') \
-                    and not ast.unparse(call.func.value) == 'glob':
+            if (isinstance(call.func, ast.Attribute) and name in ('glob', 'rglob', 'iterdir')
+                    and not (isinstance(call.func.value, ast.Name) and call.func.value.id == 'glob')):
                 base = call.func.value
             elif call.args:
                 base = call.args[0]
@@ -384,6 +402,8 @@ class Evidence:
         facts.weak = self._weak - facts.paths - facts.patterns - {path}
         facts.paths.discard(path)
         facts.patterns.discard(path)
+        # Finish the module walks before snippets enter the bounded cache.
+        facts.names |= snippet_imports(nodes, path)
         return facts
 
     def built_paths(self, tree, scanner):
@@ -396,8 +416,6 @@ class Evidence:
         a directory below the top level. `os.path.join` and `joinpath` chains
         count as `/` chains, and a chain that resolves fully is an exact file.
         """
-        scopes = {id(node): scope for node, scope in scanner.references}
-        parents = {child: node for node in walk(tree) for child in ast.iter_child_nodes(node)}
         found, bases = set(), self._bases
 
         def text(node):
@@ -407,10 +425,13 @@ class Evidence:
                 return ''.join(value.value if isinstance(value, ast.Constant) else '*' for value in node.values)
             return None
 
+        nodes = walk(tree)
+        division_operands = {child for node in nodes if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div)
+                             for child in (node.left, node.right)}
         chains = []
-        for node in walk(tree):
+        for node in nodes:
             if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
-                if isinstance(parents.get(node), ast.BinOp) and isinstance(parents[node].op, ast.Div):
+                if node in division_operands:
                     continue
                 operands = []
                 while isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
@@ -418,10 +439,12 @@ class Evidence:
                     node = node.left
                 chains.append((node, operands[::-1]))
             elif isinstance(node, ast.Call) and node.args and not node.keywords:
-                if ast.unparse(node.func).endswith('path.join'):
+                name = callee(node)
+                if name in ('join', '') and ast.unparse(node.func).endswith('path.join'):
                     chains.append((node.args[0], node.args[1:]))
-                elif callee(node) == 'joinpath' and isinstance(node.func, ast.Attribute):
+                elif name == 'joinpath' and isinstance(node.func, ast.Attribute):
                     chains.append((node.func.value, node.args))
+        scopes = {id(node): scope for node, scope in scanner.references} if chains else {}
         for base, rest in chains:
             scope = next((scopes[id(name)] for name in ast.walk(base) if id(name) in scopes), scanner.scope)
             try:
@@ -504,14 +527,14 @@ class Evidence:
         names = {call.args[0].value for call in walk(tree)
                  if isinstance(call, ast.Call) and callee(call) == 'with_name' and call.args
                  and isinstance(call.args[0], ast.Constant) and isinstance(call.args[0].value, str)}
-        return {file for file in self.files if PurePosixPath(file).name in names} if names else set()
+        return {file for name in names for file in self.files_by_name.get(name, ())}
 
     def matching(self, pattern):
         """Repository files a segment-wise glob names."""
         wanted = pattern.split('/')
         literal = '/'.join(part for part in wanted if '*' not in part and '?' not in part)
-        return {file for file in self.files if len(file.split('/')) == len(wanted)
-                and all(fnmatch.fnmatchcase(have, want) for have, want in zip(file.split('/'), wanted))} \
+        return {file for parts, file in self.files_by_depth.get(len(wanted), ())
+                if all(fnmatch.fnmatchcase(have, want) for have, want in zip(parts, wanted))} \
             if literal else set()
 
     def note(self, facts, value, path, directories=True):
@@ -550,8 +573,7 @@ class Evidence:
                 if candidate in self.file_set:
                     files.add(candidate)
             if '/' not in token:
-                files |= {file for file in self.files if PurePosixPath(file).name == token
-                          and file.startswith(here + '/')}
+                files.update(file for file in self.files_by_name.get(token, ()) if file.startswith(here + '/'))
         files.discard(path)
         modules |= {file for file in files if is_module(file)}
         return modules, files - modules

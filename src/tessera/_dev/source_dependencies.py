@@ -7,38 +7,23 @@ is. A boundary refusal retains module or data uncertainty; an outside spelling
 does not prove independence from this tree. An unresolved target retains the
 consumer's corresponding uncertainty instead of silently dropping its edge.
 
-**An unresolved target is a wildcard over Python only when the reader can run
-Python.**  A loader always can, by definition.  A plain read cannot: bytes are
-a Python dependency only once something parses or executes them, so a module
-that never does is reading data, and calling its unnameable path "any module
-in the tree" made the whole tree depend on the whole tree.  ``_SOURCE_*`` is
-the recognition set for that -- the standard library's source-execution API,
-which this repository does not own and cannot derive from its own code, and
-which qualifies common attribute names (``re.compile`` and ``model.eval()``
-are not source execution). ``source_execution_modules`` propagates this capability over
-recognized calls to imported source-executing helpers; import presence alone
-is not execution, and helper capability never proves a read's external origin.
-What it misses is a source read this module never sees at all,
-``subprocess.run([sys.executable, path])`` above all; that was never an edge
-here and this does not change it.
+A loader can execute Python. A plain read can supply Python source if the
+module calls a recognized executor, directly or through an imported helper.
+An import alone does not establish that capability. The source API names
+below distinguish qualified calls such as ``ast.parse`` from names that also
+occur outside the source API, such as ``re.compile`` and ``model.eval``.
+A process that runs a script through ``subprocess`` is outside this scan.
 
-**A target this resolver could not NAME and one it named and then declined to
-PLACE are different facts, and only the first is silence.**  A read whose
-filename is runtime state states no dependency, and reading that as "any
-module in the tree" is what held every verdict at ``full`` (#148).  But the
-boundary guard refuses a path this module named exactly -- an absolute
-spelling outside the tree, which a local alias directory can carry straight
-back into it -- and refusing to resolve it does not make the file it names
-stop changing.  That refusal is reported as its own kind of uncertainty, a
-data read with no placeable target, so a caller can keep the reader coupled
-to the diff without promoting a plain reader into an unknown Python importer
-(#338).
+An unresolved runtime filename in a plain reader gives no dependency (#148).
+A named file outside the tree can refer to repository data through an alias.
+The scanner refuses to follow it but reports an unplaced read (#338).
 """
 from __future__ import annotations
 
 import ast
 import os.path
 from collections import defaultdict
+from functools import cache
 from pathlib import Path, PurePath
 
 _LOADERS = {"spec_from_file_location": (1, "location"),
@@ -70,10 +55,18 @@ class _Scope:
         self.class_body = class_body
         self.bindings = defaultdict(list)
 
-    def bind(self, target, value):
-        for node in ast.walk(target):
-            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
-                self.bindings[node.id].append(value)
+    def bind(self, target, value, references=None, *, delete=False):
+        if isinstance(target, ast.Name):
+            names = (target,)
+        elif isinstance(target, (ast.Tuple, ast.List)) and all(isinstance(n, ast.Name) for n in target.elts):
+            names = target.elts
+        else:
+            names = (n for n in ast.walk(target) if isinstance(n, ast.Name))
+        for name in names:
+            if references is not None:
+                references.append((name, self))
+            if delete or isinstance(name.ctx, ast.Store):
+                self.bindings[name.id].append(value)
 
     def bind_iteration(self, target, iterable):
         # Sequence elements are alternatives only when the loop iterates them.
@@ -85,7 +78,32 @@ class _Scope:
             self.bind(target, iterable if isinstance(target, ast.Name) else None)
 
 
-class _Scanner(ast.NodeVisitor):
+@cache
+def _child_fields(cls):
+    """Constant values and expression contexts contain no calls or bindings."""
+    return () if cls is ast.Constant else tuple(f for f in cls._fields if f != "ctx")
+
+
+def _children(node):
+    for field in _child_fields(type(node)):
+        value = getattr(node, field, None)
+        if isinstance(value, list):
+            for child in value:
+                if isinstance(child, ast.AST):
+                    yield child
+        elif isinstance(value, ast.AST):
+            yield value
+
+
+def _nodes(root):
+    pending = [root]
+    while pending:
+        node = pending.pop()
+        yield node
+        pending.extend(_children(node))
+
+
+class _Scanner:
     def __init__(self, path, module=None):
         self.module = module
         self.path_is_package = path.name == "__init__.py"
@@ -94,16 +112,25 @@ class _Scanner(ast.NodeVisitor):
         self.calls = []
         self.references = []
         self.functions = defaultdict(list)
+        self.aliases = defaultdict(set)
+        self.alias_targets = defaultdict(set)
+
+    @classmethod
+    def scan(cls, tree, path, module=None):
+        scanner = cls(path, module)
+        scanner.visit(tree)
+        return scanner
+
+    def visit(self, node):
+        _HANDLERS.get(type(node), _Scanner.generic_visit)(self, node)
+
+    def generic_visit(self, node):
+        for child in _children(node):
+            self.visit(child)
 
     def visit_Name(self, node):
         if isinstance(node.ctx, ast.Load):
             self.references.append((node, self.scope))
-
-    def _target_references(self, target):
-        # Assignment/deletion targets can inspect an imported object's
-        # namespace too. Record references without changing executor facts.
-        self.references.extend((node, self.scope) for node in ast.walk(target)
-                               if isinstance(node, ast.Name))
 
     def visit_Import(self, node):
         for alias in node.names:
@@ -119,26 +146,34 @@ class _Scanner(ast.NodeVisitor):
             parts = parts[:len(parts) - climb] if climb else parts
             prefix = ".".join(parts + ([node.module] if node.module else []))
         for alias in node.names:
-            self.scope.bindings[alias.asname or alias.name].append(
-                ("symbol", f"{prefix}.{alias.name}")
+            name = alias.asname or alias.name
+            if alias.name in _KINDS:
+                self.aliases[name].add(alias.name)
+            self.scope.bindings[name].append(
+                ("qualified" if node.level else "symbol", f"{prefix}.{alias.name}")
                 if prefix and (not node.level or self.module is not None) else None)
+
+    def _assign(self, target, value):
+        self.scope.bind(target, value, self.references)
+        if isinstance(target, ast.Name):
+            if isinstance(value, ast.Name):
+                self.alias_targets[value.id].add(target.id)
+            elif isinstance(value, ast.Attribute) and value.attr in _KINDS:
+                self.aliases[target.id].add(value.attr)
 
     def visit_Assign(self, node):
         for target in node.targets:
-            self.scope.bind(target, node.value)
-            self._target_references(target)
+            self._assign(target, node.value)
         self.visit(node.value)
 
     def visit_AnnAssign(self, node):
-        self.scope.bind(node.target, node.value)
-        self._target_references(node.target)
+        self._assign(node.target, node.value)
         self.visit(node.annotation)
         if node.value:
             self.visit(node.value)
 
     def visit_AugAssign(self, node):
-        self.scope.bind(node.target, None)
-        self._target_references(node.target)
+        self.scope.bind(node.target, None, self.references)
         self.visit(node.value)
 
     def visit_NamedExpr(self, node):
@@ -149,8 +184,7 @@ class _Scanner(ast.NodeVisitor):
         self.scope.bind_iteration(node.target, node.iter)
         self.generic_visit(node)
 
-    def visit_AsyncFor(self, node):
-        self.visit_For(node)
+    visit_AsyncFor = visit_For
 
     def visit_With(self, node: ast.With | ast.AsyncWith):
         for item in node.items:
@@ -158,8 +192,7 @@ class _Scanner(ast.NodeVisitor):
                 self.scope.bind(item.optional_vars, None)
         self.generic_visit(node)
 
-    def visit_AsyncWith(self, node):
-        self.visit_With(node)
+    visit_AsyncWith = visit_With
 
     def visit_ExceptHandler(self, node):
         if node.name:
@@ -175,15 +208,11 @@ class _Scanner(ast.NodeVisitor):
                     parent.bindings[name].append(None)
                 parent = parent.parent
 
-    def visit_Nonlocal(self, node):
-        self.visit_Global(node)
+    visit_Nonlocal = visit_Global
 
     def visit_Delete(self, node):
         for target in node.targets:
-            self._target_references(target)
-            for name in ast.walk(target):
-                if isinstance(name, ast.Name):
-                    self.scope.bindings[name.id].append(None)
+            self.scope.bind(target, None, self.references, delete=True)
 
     def visit_match_case(self, node):
         for pattern in ast.walk(node.pattern):
@@ -226,27 +255,27 @@ class _Scanner(ast.NodeVisitor):
             self.functions[node.name].append(node)
         if hasattr(node, "name"):
             prior.bindings[node.name].append(
-                ("symbol", f"{self.module}.{node.name}")
+                ("qualified", f"{self.module}.{node.name}")
                 if self.module is not None and prior.parent is None else None)
         parent = prior.parent if prior.class_body and not class_body else prior
         self.scope = _Scope(parent, class_body=class_body)
         if hasattr(node, "args"):
-            for arg in ast.walk(node.args):
-                if isinstance(arg, ast.arg):
+            for arg in parameters:
+                if arg is not None:
                     self.scope.bindings[arg.arg].append(None)
+            # A lambda in a default or annotation can also bind a name.
+            for expr in (*node.args.defaults, *node.args.kw_defaults,
+                         *(arg.annotation for arg in parameters if arg is not None)):
+                if expr is not None and not isinstance(expr, (ast.Constant, ast.Name)):
+                    for arg in ast.walk(expr):
+                        if isinstance(arg, ast.arg):
+                            self.scope.bindings[arg.arg].append(None)
         body = node.body if isinstance(node.body, list) else [node.body]
         for statement in body:
             self.visit(statement)
         self.scope = prior
 
-    def visit_FunctionDef(self, node):
-        self._nested(node)
-
-    def visit_AsyncFunctionDef(self, node):
-        self._nested(node)
-
-    def visit_Lambda(self, node):
-        self._nested(node)
+    visit_FunctionDef = visit_AsyncFunctionDef = visit_Lambda = _nested
 
     def visit_ClassDef(self, node):
         self._nested(node, class_body=True)
@@ -263,41 +292,11 @@ class _Scanner(ast.NodeVisitor):
         self.generic_visit(node)
         self.scope = prior
 
-    def visit_SetComp(self, node):
-        self.visit_ListComp(node)
-
-    def visit_DictComp(self, node):
-        self.visit_ListComp(node)
-
-    def visit_GeneratorExp(self, node):
-        self.visit_ListComp(node)
+    visit_SetComp = visit_DictComp = visit_GeneratorExp = visit_ListComp
 
 
-#: Calls that turn bytes into running Python.  Bare names only for the
-#: builtins -- ``model.eval()`` and ``re.compile()`` are attributes and are not
-#: this.  Attribute names only where the name itself is the API.
-_SOURCE_BUILTINS = {"exec", "eval", "compile", "execfile", "__import__"}
-_SOURCE_ATTRIBUTES = {"run_path", "run_module", "spec_from_file_location",
-                      "SourceFileLoader", "SourcelessFileLoader", "exec_module",
-                      "source_to_code", "get_code", "compile_command"}
-#: ``module: attribute`` pairs whose attribute is too common to match alone.
-_SOURCE_QUALIFIED = {"ast": {"parse"}, "py_compile": {"compile"}}
-
-
-def _source_call(call, symbols):
-    """One conservative recognition predicate for module and helper facts."""
-    function = call.func
-    if isinstance(function, ast.Name) and function.id in _SOURCE_BUILTINS:
-        return True
-    if isinstance(function, ast.Attribute) and function.attr in _SOURCE_ATTRIBUTES:
-        return True
-    for symbol in symbols:
-        module, _, name = symbol.rpartition(".")
-        if (name in _SOURCE_ATTRIBUTES
-                or name in _SOURCE_QUALIFIED.get(module, ())
-                or module == "builtins" and name in _SOURCE_BUILTINS):
-            return True
-    return False
+_HANDLERS = {getattr(ast, name[6:]): handler for name, handler in vars(_Scanner).items()
+             if name.startswith("visit_")}
 
 
 #: A symlink chain longer than this is a loop for our purposes, and the walk
@@ -416,7 +415,8 @@ def _values(node, scope, root, visiting=frozenset(), refused=None, links=None):
     ``None`` return caused by an unnameable expression.
     """
     if isinstance(node, tuple):
-        return {node}
+        # Only the execution graph resolves package-relative imports and local definitions.
+        return None if node[0] == "qualified" else {node}
     if isinstance(node, ast.Constant) and isinstance(node.value, (str, int)):
         return {node.value}
     if isinstance(node, ast.Name):
@@ -543,43 +543,50 @@ def _values(node, scope, root, visiting=frozenset(), refused=None, links=None):
     return None
 
 
-def _file_consumer_scan(tree, path):
-    """Lexical facts and recognition aliases; neither classifies dependencies."""
-    scanner = _Scanner(path)
-    scanner.visit(tree)
+def _consumer_kinds(scanner):
+    """Propagate recognized consumer names through assignment aliases."""
     aliases = {name: {name} for name in _KINDS}
-    assignments = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom):
-            for alias in node.names:
-                if alias.name in _KINDS:
-                    aliases.setdefault(alias.asname or alias.name, set()).add(alias.name)
-        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
-            assignments.append(node)
-
-    def kind(expression):
-        if isinstance(expression, ast.Attribute) and expression.attr in _KINDS:
-            return {expression.attr}
-        if isinstance(expression, ast.Name):
-            return aliases.get(expression.id, set())
-        return set()
-
-    # Aliases recognize possible consumers; lexical resolution proves targets.
-    while True:
-        before = {name: set(kinds) for name, kinds in aliases.items()}
-        for assignment in assignments:
-            loader = kind(assignment.value)
-            if loader:
-                targets = assignment.targets if isinstance(assignment, ast.Assign) else [assignment.target]
-                for target in targets:
-                    if isinstance(target, ast.Name):
-                        aliases.setdefault(target.id, set()).update(loader)
-        if aliases == before:
-            break
-    return scanner, kind
+    for name, kinds in scanner.aliases.items():
+        aliases.setdefault(name, set()).update(kinds)
+    pending = list(aliases)
+    while pending:
+        name = pending.pop()
+        for target in scanner.alias_targets.get(name, ()):
+            kinds = aliases.setdefault(target, set())
+            if not aliases[name] <= kinds:
+                kinds.update(aliases[name])
+                pending.append(target)
+    return aliases
 
 
-def _possible_symbols(expression, scope):
+#: Calls that turn bytes into running Python.  Bare names only for the
+#: builtins -- ``model.eval()`` and ``re.compile()`` are attributes and are not
+#: this.  Attribute names only where the name itself is the API.
+_SOURCE_BUILTINS = {"exec", "eval", "compile", "execfile", "__import__"}
+_SOURCE_ATTRIBUTES = {"run_path", "run_module", "spec_from_file_location",
+                      "SourceFileLoader", "SourcelessFileLoader", "exec_module",
+                      "source_to_code", "get_code", "compile_command"}
+#: ``module: attribute`` pairs whose attribute is too common to match alone.
+_SOURCE_QUALIFIED = {"ast": {"parse"}, "py_compile": {"compile"}}
+
+
+def _source_call(call, symbols):
+    """One conservative recognition predicate for module and helper facts."""
+    function = call.func
+    if isinstance(function, ast.Name) and function.id in _SOURCE_BUILTINS:
+        return True
+    if isinstance(function, ast.Attribute) and function.attr in _SOURCE_ATTRIBUTES:
+        return True
+    for symbol in symbols:
+        module, _, name = symbol.rpartition(".")
+        if (name in _SOURCE_ATTRIBUTES
+                or name in _SOURCE_QUALIFIED.get(module, ())
+                or module == "builtins" and name in _SOURCE_BUILTINS):
+            return True
+    return False
+
+
+def _possible_symbols(expression, scope, *, qualified=False):
     """Recognition only: union aliases, including shadowed alternatives.
 
     The worklist walks finite binding paths without consuming Python's call
@@ -591,7 +598,7 @@ def _possible_symbols(expression, scope):
     pending = [(expression, scope, "", frozenset())]
     while pending:
         value, here, suffix, visiting = pending.pop()
-        if isinstance(value, tuple) and value[0] == "symbol":
+        if isinstance(value, tuple) and (value[0] == "symbol" or qualified and value[0] == "qualified"):
             result.add(value[1] + suffix)
         elif isinstance(value, ast.Attribute):
             pending.append((value.value, here, "." + value.attr + suffix, visiting))
@@ -615,30 +622,25 @@ def _helper_capability(capable, edges):
         capable = expanded
 
 
-def source_execution_modules(trees, modules, targets):
+def source_execution_modules(trees, modules, targets, *, scanners=None):
     """Files that call a source executor, including known imported helpers.
 
     ``targets`` is the caller's ambiguity-preserving module spelling
-    resolver. Only top-level functions are exported summaries. Their
-    source-execution capability grows to a fixed point over helper calls; it
-    never depends on import presence alone and never proves read provenance.
-    Unknown external origins and generic read parameters remain unknown.
+    resolver. Only top-level functions export their source-execution capability.
+    Follow calls to those helpers to a fixed point.
+    Supply scans made with the same module names to reuse their lexical scopes.
     """
-    functions = {}
-    scopes = {}
-    calls = {}
+    functions, scopes, calls = {}, {}, {}
     for path, tree in trees.items():
-        scanner = _Scanner(path, modules[path])
-        scanner.visit(tree)
+        scanner = scanners[path] if scanners is not None else _Scanner.scan(tree, path, modules[path])
         functions[path] = scanner.functions
         scopes[path] = scanner.scope
-        calls[path] = {
-            call: _possible_symbols(call.func, scope)
-            for call, scope in scanner.calls
-        }
+        calls[path] = {call: _possible_symbols(call.func, scope, qualified=True)
+                       for call, scope in scanner.calls}
 
-    def helpers(symbols):
-        pending, seen = set(symbols), set()
+    @cache
+    def helpers(symbol):
+        pending, seen, found = [symbol], set(), set()
         while pending:
             symbol = pending.pop()
             if symbol in seen:
@@ -647,31 +649,29 @@ def source_execution_modules(trees, modules, targets):
             module, _, name = symbol.rpartition(".")
             for path in targets(module):
                 if name in functions.get(path, {}):
-                    yield path, name
+                    found.add((path, name))
                 if path in scopes:
-                    pending.update(_possible_symbols(ast.Name(id=name), scopes[path]) - seen)
+                    pending.extend(_possible_symbols(ast.Name(id=name), scopes[path], qualified=True) - seen)
+        return found
 
-    capable = {
-        (path, name) for path, defined in functions.items()
-        for name, alternatives in defined.items()
-        if any(_source_call(node, calls[path].get(node, ()))
-               for function in alternatives for node in ast.walk(function)
-               if isinstance(node, ast.Call))
-    }
-    edges = {
-        (path, name): {
-            helper for function in alternatives
-            for node in ast.walk(function) if isinstance(node, ast.Call)
-            for helper in helpers(calls[path].get(node, ()))
-        }
-        for path, defined in functions.items() for name, alternatives in defined.items()
-    }
+    capable, edges = set(), defaultdict(set)
+    for path, defined in functions.items():
+        for name, alternatives in defined.items():
+            key = (path, name)
+            for function in alternatives:
+                for node in _nodes(function):
+                    if isinstance(node, ast.Call):
+                        symbols = calls[path].get(node, ())
+                        if _source_call(node, symbols):
+                            capable.add(key)
+                        for symbol in symbols:
+                            edges[key].update(helpers(symbol))
     capable = _helper_capability(capable, edges)
     return {
-        path for path, tree in trees.items()
+        path for path in trees
         if any(_source_call(call, symbols) for call, symbols in calls[path].items())
         or any(helper in capable for symbols in calls[path].values()
-               for helper in helpers(symbols))
+               for symbol in symbols for helper in helpers(symbol))
     }
 
 
@@ -996,14 +996,12 @@ def _sole_plain_definitions(tree):
     file can bind the name:
     one ``def`` and no parameter, assignment, import, ``global``, loop or
     ``with`` target, ``except`` name, pattern capture, type parameter, decorator
-    or class.  A star import anywhere voids the proof for every name, since it
-    can rebind any of them.  Anything this cannot prove keeps its warning.
+    or class. A star import can rebind every name and keeps every warning.
     """
     count, plain = defaultdict(int), set()
-    for node in ast.walk(tree):
+    for node in _nodes(tree):
         if isinstance(node, ast.ImportFrom) and any(alias.name == "*" for alias in node.names):
             return set()
-        names = []
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             names = [node.name]
             if not node.decorator_list:
@@ -1024,33 +1022,26 @@ def _sole_plain_definitions(tree):
             names = [node.rest] if node.rest else []
         elif type(node).__name__ in ("TypeVar", "ParamSpec", "TypeVarTuple"):
             names = [node.name]
+        else:
+            continue
         for name in names:
             count[name] += 1
     return {name for name in plain if count[name] == 1}
 
 
-def file_imports(tree, path, root, *, executes_source=None, unnamed=None):
+def file_imports(tree, path, root, *, executes_source=None, unnamed=None, scanner=None):
     """Return in-tree dependencies, an unknown-loader flag, and an unplaced-read flag.
 
-    ``unnamed``, when a list is given, receives the line of each directory read
-    whose base nothing names in a module that executes nothing: the limit that
-    selects no test and forces no run, listed so it is seen (PB1496).
+    Supply a scanner for this tree and path to reuse its lexical facts.
+    File resolution uses the same local bindings with or without a module name.
+    An unknown loader can execute Python from a file the scan cannot name.
+    An unplaced read names a path the scan cannot follow inside the tree.
 
-    The third value is the one #338 exists for.  ``unknown`` says this module
-    may import Python it cannot name; ``unplaced`` says it reads a file it
-    named exactly and this resolver refused to place -- an outside spelling
-    that an alias directory can carry back into the tree.  A caller that
-    collapsed the two either lost the dependency (a plain reader is not an
-    unknown importer, so it recorded nothing at all) or lost #148 (an
-    unnameable read is not "every module in the tree").
-
-    Directory-enumeration calls (``glob``, ``rglob``, ``iterdir``, ``os.listdir``/
-    ``scandir``/``walk``) resolve to the base directory itself, under the same
-    boundary guard and the same named/unnamed split: a resolvable base comes
-    back in ``found`` as one directory node, a named-but-refused one as
-    ``unplaced``, a base nothing names as neither (#923).
+    A directory read contributes its base directory. If the scan cannot name
+    the base in a module that executes no source, ``unnamed`` receives its line.
     """
-    scanner, kind = _file_consumer_scan(tree, path)
+    scanner = scanner if scanner is not None else _Scanner.scan(tree, path)
+    aliases = _consumer_kinds(scanner)
     executes = (any(_source_call(call, _possible_symbols(call.func, scope)) for call, scope in scanner.calls)
                 if executes_source is None
                 else executes_source)
@@ -1060,7 +1051,10 @@ def file_imports(tree, path, root, *, executes_source=None, unnamed=None):
         return executes or not reading
 
     found, unknown, unplaced = set(), False, False
-    own_definitions = _sole_plain_definitions(tree) if unnamed is not None else set()
+
+    @cache
+    def own_definitions():
+        return _sole_plain_definitions(tree)
 
     def refuse(reading):
         """Record a target this resolver named and then declined to place.
@@ -1079,7 +1073,13 @@ def file_imports(tree, path, root, *, executes_source=None, unnamed=None):
             unplaced = True
 
     for call, scope in scanner.calls:
-        loaders = kind(call.func)
+        function = call.func
+        if isinstance(function, ast.Attribute) and function.attr in _KINDS:
+            loaders = {function.attr}
+        elif isinstance(function, ast.Name):
+            loaders = aliases.get(function.id)
+        else:
+            continue
         if not loaders:
             continue
         reading = loaders <= _READ_METHODS | _ENUMERATIONS
@@ -1107,7 +1107,7 @@ def file_imports(tree, path, root, *, executes_source=None, unnamed=None):
                 else:
                     if (unnamed is not None and not wildcard(True)
                             and not (isinstance(call.func, ast.Name)
-                                     and call.func.id in own_definitions)):
+                                     and call.func.id in own_definitions())):
                         # A directory read of a base nothing names, in a module
                         # that executes nothing, states no dependency (#148).
                         # It is the one case the selector can neither select

@@ -1018,6 +1018,38 @@ ts_py_library(
 )
 
 ts_py_test(
+    name = "test_author_guide_record",
+    path = "tests/test_author_guide_record.py",
+    library = ":test_author_guide_record_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_author_guide_record.bytes",
+    path = "tests/test_author_guide_record.py",
+    library = ":test_author_guide_record_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_author_guide_record_lib",
+    srcs = [
+        "test_author_guide_record.py",
+    ],
+    data = [
+        "//:docs/test-author-guide.md",
+    ],
+)
+
+ts_py_test(
     name = "test_b770_producer_review",
     path = "tests/test_b770_producer_review.py",
     library = ":test_b770_producer_review_lib",
@@ -1196,12 +1228,10 @@ ts_py_test(
     library = ":test_bazel_full_shards_lib",
     data = [
         "//tools/bazel:build_files.py",
-        "//tools/bazel:full_targets/manifest.json",
         "//tools/bazel:generate.sh",
         "//tools/bazel:requirements.py",
     ],
     deps = [
-        "//tools:ci/bazel_parity",
         "//tools:ci/gate_select",
         "//tools:ci/graph_impact",
         "//tools:ci/graph_impact_tessera",
@@ -1219,12 +1249,10 @@ ts_py_test(
     library = ":test_bazel_full_shards_lib",
     data = [
         "//tools/bazel:build_files.py",
-        "//tools/bazel:full_targets/manifest.json",
         "//tools/bazel:generate.sh",
         "//tools/bazel:requirements.py",
     ],
     deps = [
-        "//tools:ci/bazel_parity",
         "//tools:ci/gate_select",
         "//tools:ci/graph_impact",
         "//tools:ci/graph_impact_tessera",
@@ -1242,12 +1270,13 @@ ts_py_library(
         "test_bazel_full_shards.py",
     ],
     data = [
-        "//tools/bazel:full_targets/manifest.json",
+        "//tools/bazel:nonhermetic.bzl",
         "//tools:ci/full_target_durations.json",
     ],
     deps = [
         "//tools:ci/bazel_gate",
-        "//tools:ci/full_shards",
+        "//tools:ci/bazel_parity",
+        "//tools:ci/full_shard_plan",
         "//tools:ci/remote_gate",
     ],
 )
@@ -1258,7 +1287,6 @@ ts_py_test(
     library = ":test_bazel_gate_lib",
     data = [
         "//tools/bazel:build_files.py",
-        "//tools/bazel:full_targets/manifest.json",
         "//tools/bazel:generate.sh",
         "//tools/bazel:requirements.py",
     ],
@@ -1282,7 +1310,6 @@ ts_py_test(
     library = ":test_bazel_gate_lib",
     data = [
         "//tools/bazel:build_files.py",
-        "//tools/bazel:full_targets/manifest.json",
         "//tools/bazel:generate.sh",
         "//tools/bazel:requirements.py",
     ],
@@ -1309,26 +1336,28 @@ ts_py_library(
         "//:.bazelignore",
         "//:.bazelrc",
         "//:.bazelversion",
+        "//:.mergify.yml",
         "//:MODULE.bazel",
         "//:MODULE.bazel.lock",
         "//:docs/ARCHITECTURE.md",
         "//:files/.github/workflows",
-        "//tools/bazel:full_targets/amd64-0.targets",
         "//tools/bazel:generate.sh",
         "//tools/bazel:nonhermetic.bzl",
         "//tools/bazel:python.bzl",
         "//tools/bazel:python_runner.py",
+        "//tools/bazel:requirements.py",
         "//tools/bazel:requirements.txt",
         "//tools/bazel:test_inputs.bzl",
-        "//tools:ci/full_target_durations.json",
+        "//tools:ci/gate_prismaquant_requirements.txt",
         "//tools:ci/gate_quarantine.json",
+        "//tools:ci/gate_requirements.txt",
+        "//tools:ci/gate_torch_requirements.txt",
     ],
     deps = [
         "//tools:ci/bazel_gate",
         "//tools:ci/bazel_parity",
         "//tools:ci/check_no_secret_leak",
-        "//tools:ci/full_shards",
-        "//tools:ci/gate_partition",
+        "//tools:ci/full_shard_plan",
         "//tools:ci/gate_run",
         "//tools:ci/gate_select",
         "//tools:ci/remote_gate",
@@ -1840,6 +1869,7 @@ ts_py_library(
         "test_audit_doc_claims.py",
         "test_audit_sec2.py",
         "test_audit_type_discipline.py",
+        "test_author_guide_record.py",
         "test_b770_producer_review.py",
         "test_batched_encode_identity.py",
         "test_bazel_build.py",
@@ -9802,6 +9832,7 @@ ts_py_library(
         "test_audit_doc_claims.py",
         "test_audit_sec2.py",
         "test_audit_type_discipline.py",
+        "test_author_guide_record.py",
         "test_b770_producer_review.py",
         "test_batched_encode_identity.py",
         "test_bazel_build.py",

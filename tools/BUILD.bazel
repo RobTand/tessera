@@ -109,7 +109,7 @@ ts_py_library(
     ],
     deps = [
         ":ci/check_no_secret_leak",
-        ":ci/full_shards",
+        ":ci/full_shard_plan",
         ":ci/remote_gate",
     ],
 )
@@ -135,9 +135,9 @@ ts_py_library(
 )
 
 ts_py_library(
-    name = "ci/full_shards",
+    name = "ci/full_shard_plan",
     srcs = [
-        "ci/full_shards.py",
+        "ci/full_shard_plan.py",
     ],
     data = [
         "ci/full_target_durations.json",
@@ -289,7 +289,7 @@ ts_py_library(
         "ci/remote_gate.py",
     ],
     deps = [
-        ":ci/full_shards",
+        ":ci/full_shard_plan",
     ],
 )
 
