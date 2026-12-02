@@ -476,7 +476,7 @@ void launch_quantize(const __nv_bfloat16 *input, uint8_t *q, uint8_t *sf, float 
 }
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor> quantize(at::Tensor x, int64_t terms) {
-    TORCH_CHECK(x.is_cuda() && x.scalar_type() == at::kBFloat16 && x.is_contiguous(),
+    TORCH_CHECK(!x.is_neg() && x.is_cuda() && x.scalar_type() == at::kBFloat16 && x.is_contiguous(),
                 "x must be contiguous CUDA BF16");
     TORCH_CHECK(x.dim() == 2 && x.numel() && x.size(1) % 64 == 0 && x.size(0) <= INT_MAX &&
                 terms >= 1 && terms <= 4, "invalid x shape or num_terms");
@@ -593,7 +593,7 @@ at::Tensor gemm(at::Tensor q, at::Tensor sf, at::Tensor a, at::Tensor wq, at::Te
     TORCH_CHECK((wq.dim() == 2 || wq.dim() == 3) && wq.size(-1) == q.size(2) && wq.numel(),
                 "invalid wq geometry");
     auto plane = [&](const at::Tensor &p, const char *name) {
-        TORCH_CHECK(p.device() == q.device() && p.is_contiguous() && p.scalar_type() == at::kByte,
+        TORCH_CHECK(!p.is_neg() && p.device() == q.device() && p.is_contiguous() && p.scalar_type() == at::kByte,
                     name, " must contain contiguous CUDA bytes on the q device");
     };
     plane(q, "q");
@@ -604,9 +604,9 @@ at::Tensor gemm(at::Tensor q, at::Tensor sf, at::Tensor a, at::Tensor wq, at::Te
     int64_t m = q.size(1) / experts, t = q.size(0);
     TORCH_CHECK(t <= 4 && terms >= 1 && terms <= t, "invalid num_terms");
     TORCH_CHECK(q.size(1) % experts == 0 && (terms == 1 || m <= capacity(terms)), "invalid expert bucket");
-    TORCH_CHECK(a.device() == q.device() && a.scalar_type() == at::kFloat && a.is_contiguous() &&
+    TORCH_CHECK(!a.is_neg() && a.device() == q.device() && a.scalar_type() == at::kFloat && a.is_contiguous() &&
                 a.sizes() == q.sizes().slice(0, 2), "invalid a scale");
-    TORCH_CHECK(wg.device() == q.device() && wg.scalar_type() == at::kFloat &&
+    TORCH_CHECK(!wg.is_neg() && wg.device() == q.device() && wg.scalar_type() == at::kFloat &&
                 wg.sizes() == wq.sizes().slice(0, wq.dim() - 1), "invalid wg scale");
     TORCH_CHECK(sf.sizes() == at::IntArrayRef({t, q.size(1), k / 16}), "invalid sf shape");
     TORCH_CHECK(ws.dim() == wq.dim() && ws.sizes().slice(0, ws.dim() - 1) == wg.sizes() &&
@@ -1615,25 +1615,25 @@ at::Tensor routed_moe(at::Tensor x, at::Tensor topk_ids, at::Tensor topk_weights
                       at::Tensor w13_q, at::Tensor w13_sf, at::Tensor w13_wg,
                       at::Tensor w2_q, at::Tensor w2_sf, at::Tensor w2_wg,
                       int64_t terms, at::Tensor is_padding, at::Tensor call_counter) {
-    TORCH_CHECK(x.is_cuda() && x.scalar_type() == at::kBFloat16 && x.is_contiguous() &&
+    TORCH_CHECK(!x.is_neg() && x.is_cuda() && x.scalar_type() == at::kBFloat16 && x.is_contiguous() &&
                 x.dim() == 2 && x.numel() && x.size(1) % 64 == 0,
                 "x must be contiguous 2-D CUDA BF16 with K % 64 == 0");
     TORCH_CHECK(terms >= 1 && terms <= 4, "invalid num_terms");
     const int64_t m = x.size(0), k = x.size(1);
     TORCH_CHECK(m <= 65535, "m must be <= 65535");
-    TORCH_CHECK(topk_ids.device() == x.device() && topk_ids.is_contiguous() &&
+    TORCH_CHECK(!topk_ids.is_neg() && topk_ids.device() == x.device() && topk_ids.is_contiguous() &&
                 topk_ids.dim() == 2 && topk_ids.size(0) == m && topk_ids.size(1) >= 1 &&
                 (topk_ids.scalar_type() == at::kInt || topk_ids.scalar_type() == at::kLong),
                 "topk_ids must be contiguous CUDA int32/int64 of shape [M, top_k]");
     const int64_t top_k = topk_ids.size(1);
     TORCH_CHECK(m * top_k <= INT_MAX, "M * top_k exceeds INT_MAX");
-    TORCH_CHECK(topk_weights.device() == x.device() && topk_weights.is_contiguous() &&
+    TORCH_CHECK(!topk_weights.is_neg() && topk_weights.device() == x.device() && topk_weights.is_contiguous() &&
                 topk_weights.sizes() == topk_ids.sizes() &&
                 (topk_weights.scalar_type() == at::kFloat || topk_weights.scalar_type() == at::kBFloat16),
                 "topk_weights must be contiguous CUDA float32/bf16 matching topk_ids shape");
     const bool *pad_ptr = nullptr;
     if (is_padding.defined() && is_padding.numel() > 0) {
-        TORCH_CHECK(is_padding.device() == x.device() && is_padding.is_contiguous() &&
+        TORCH_CHECK(!is_padding.is_neg() && is_padding.device() == x.device() && is_padding.is_contiguous() &&
                     is_padding.scalar_type() == at::kBool && is_padding.dim() == 1 &&
                     is_padding.size(0) == m,
                     "is_padding must be contiguous CUDA bool of shape [M]");
@@ -1641,14 +1641,14 @@ at::Tensor routed_moe(at::Tensor x, at::Tensor topk_ids, at::Tensor topk_weights
     }
     int64_t *counter_ptr = nullptr;
     if (call_counter.defined() && call_counter.numel() > 0) {
-        TORCH_CHECK(call_counter.device() == x.device() && call_counter.is_contiguous() &&
+        TORCH_CHECK(!call_counter.is_neg() && call_counter.device() == x.device() && call_counter.is_contiguous() &&
                     call_counter.scalar_type() == at::kLong && call_counter.dim() == 1 &&
                     call_counter.size(0) == 4,
                     "call_counter must be contiguous CUDA int64 of shape [4]");
         counter_ptr = call_counter.data_ptr<int64_t>();
     }
     auto byte_plane = [&](const at::Tensor &p, const char *name) {
-        TORCH_CHECK(p.device() == x.device() && p.is_contiguous() && p.scalar_type() == at::kByte &&
+        TORCH_CHECK(!p.is_neg() && p.device() == x.device() && p.is_contiguous() && p.scalar_type() == at::kByte &&
                     p.dim() == 3 && p.numel(),
                     name, " must be contiguous 3-D CUDA uint8 on the x device");
     };
@@ -1662,11 +1662,11 @@ at::Tensor routed_moe(at::Tensor x, at::Tensor topk_ids, at::Tensor topk_weights
     const int64_t n = w13_q.size(1) / 2;
     TORCH_CHECK(n > 0 && n % 64 == 0, "w13 intermediate N must be a positive multiple of 64");
     TORCH_CHECK(w13_sf.sizes() == at::IntArrayRef({experts, 2 * n, k / 16}), "w13 scale shape mismatch");
-    TORCH_CHECK(w13_wg.device() == x.device() && w13_wg.scalar_type() == at::kFloat &&
+    TORCH_CHECK(!w13_wg.is_neg() && w13_wg.device() == x.device() && w13_wg.scalar_type() == at::kFloat &&
                 w13_wg.sizes() == at::IntArrayRef({experts, 2 * n}), "w13 global scale mismatch");
     TORCH_CHECK(w2_q.sizes() == at::IntArrayRef({experts, k, n / 2}) &&
                 w2_sf.sizes() == at::IntArrayRef({experts, k, n / 16}), "w2 shape mismatch");
-    TORCH_CHECK(w2_wg.device() == x.device() && w2_wg.scalar_type() == at::kFloat &&
+    TORCH_CHECK(!w2_wg.is_neg() && w2_wg.device() == x.device() && w2_wg.scalar_type() == at::kFloat &&
                 w2_wg.sizes() == at::IntArrayRef({experts, k}), "w2 global scale mismatch");
 
     c10::cuda::CUDAGuard guard(x.device());
