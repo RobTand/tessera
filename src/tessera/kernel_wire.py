@@ -210,7 +210,7 @@ def _pack_buffers(plane, scratch, words, out, out_factory, field, size, device, 
     if words is None:
         words = _plane_words(plane, scratch, **indices)
     else:
-        words = words.resolve_neg()
+        words = words.resolve_neg().contiguous()
     if out is None:
         out = torch.zeros(size, dtype=torch.uint8, device=device)
     elif field == "select":
@@ -357,7 +357,7 @@ def window_repack_stream_cuda(plane: torch.Tensor, *, col_starts: torch.Tensor,
     if total:
         with torch.cuda.device(device):
             _window_repack_kernel[(triton.cdiv(total, 256),)](
-                words, out, col_starts, perm, row0, rows_local, rate,
+                words, out, col_starts.contiguous(), perm.contiguous(), row0, rows_local, rate,
                 tile_rows, tile_bytes, chunk_bytes, group_col0, group_byte0,
                 n_cols, bytes_per_col, 256)
     return out
