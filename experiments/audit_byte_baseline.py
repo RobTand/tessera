@@ -772,7 +772,7 @@ def fragment_hashes() -> dict:
     from tessera.rdna_regdirect import resident_bytes
     from tessera.regdirect_routed import FragmentStack, KSTEP, MODES, ZERO_PAGE_BYTES, fragment_stack
     from tessera.serving.residency import resident_storage_bytes
-    from tessera.serving_parts import regdirect_unit_bytes
+    from tessera.fragment_geometry import regdirect_unit_bytes
     from tessera.trellis import ConvCode
     from tessera.unit_artifact import build_unit_artifact, parse_unit_artifact
     from tessera.wire import pack_body

@@ -369,7 +369,9 @@ def test_routed_fp8_t2_serving(monkeypatch):
     import resource
     from collections import Counter
     from tessera import regdirect_binding, regdirect_op, two_term_fp8_cuda
-    from tessera.export_serving import routed_stack_resident_bytes
+    from tessera.fragment_geometry import regdirect_stack_resident_bytes
+    from tessera.resident_pricing import lut_stack_resident_bytes
+    from tessera.window_geometry import TILE_ROWS
     from tessera.metadata import FP8_T2
     from tessera.serving.residency import resident_storage_bytes
     from tessera.serving.telemetry import read_route
@@ -398,7 +400,7 @@ def test_routed_fp8_t2_serving(monkeypatch):
     def bind(two_terms):
         params, kernel = regdirect_binding.build_layer(
             definition.gate, definition.up, definition.down, definition.expert_classes,
-            definition.device, top_k=TOP_K, max_tokens=64, two_term_act=two_terms)
+            definition.device, top_k=TOP_K, two_term_act=two_terms)
         return regdirect_op.bind(params, kernel, definition.device)
 
     declared = list(method.resident_tensors(layer))
@@ -417,15 +419,10 @@ def test_routed_fp8_t2_serving(monkeypatch):
             actual = named[f"tessera_packed.{group}.{field}"]
             assert torch.equal(actual.view(torch.uint8), plane.view(torch.uint8)), (group, field)
 
-    def price(operator):
-        return sum(routed_stack_resident_bytes("TESSERA_FP8", EXPERTS, layouts,
-                   expert_classes=scheme["expert_classes"],
-                   native_library="tessera_regdirect_routed" if operator == FP8_T2 else "e4m3mma",
-                   activation_contract=operator))
-
-    assert price(FP8_T2) == live
+    assert sum(regdirect_stack_resident_bytes(EXPERTS, layouts)) == live
     legacy_bytes = resident_storage_bytes(legacy.resident_tensors(legacy_layer))
-    assert price("fp8_per_token_dynamic") == legacy_bytes
+    assert sum(lut_stack_resident_bytes("TESSERA_FP8", EXPERTS, layouts, class_count=len(scheme["expert_classes"]),
+                                        tile_rows=TILE_ROWS, table_element_bytes=1)) == legacy_bytes
     print(f"resident bytes: fragment T1={live}, fragment T2={live}, LUT T1={legacy_bytes}")
     gu, down, gs, ds, resources, key = bind(True)
     starts = [c["start"] for c in definition.expert_classes]

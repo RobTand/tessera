@@ -148,6 +148,7 @@ ts_py_library(
         "//src/tessera:encode",
         "//src/tessera:export",
         "//src/tessera:export_serving",
+        "//src/tessera:fragment_geometry",
         "//src/tessera:fragment_wire",
         "//src/tessera:fused",
         "//src/tessera:kernel_window_gemv",

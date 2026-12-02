@@ -2,7 +2,7 @@
 from math import ceil
 
 from .errors import GrammarError
-from .grammar import bresenham_rate_schedule, root_from_q256
+from .resident_pricing import require_resident_pricing_backend
 
 FRAGMENT_RATES = (2, 3, 4, 5)
 TILE_ROWS = 128
@@ -55,10 +55,11 @@ def require_routed_stack(hidden, intermediate, classes, tp_size):
             raise GrammarError("register-direct gate and up must share one rate schedule")
         for group, cols, groups in (("w13", hidden, 1), ("w2", intermediate, 2)):
             rung = span["q256"][group][0]
+            rate, remainder = divmod(rung, 256)
             try:
-                rates = bresenham_rate_schedule(root_from_q256(rung), cols, cap=None)
-                _, slots = ordered_slots(rates, cols, groups)
-                require_rate_profile(slots)
+                if remainder:
+                    raise GrammarError("a fractional Bresenham rate changes inside a fragment k-step")
+                projection_slots((rate,) * cols, cols, groups)
             except GrammarError as exc:
                 raise GrammarError(f"register-direct {group} q256={rung}: {exc}") from exc
 
@@ -85,3 +86,39 @@ def require_rate_profile(slots):
     distinct = sorted(set(slots))
     if len(distinct) > 2:
         raise GrammarError(f"register-direct expert rate profile supports at most two rates, got {tuple(distinct)}")
+
+
+def projection_slots(rates, cols, groups):
+    _, slots = ordered_slots(rates, cols, groups)
+    require_rate_profile(slots)
+    return slots
+
+
+def regdirect_unit_bytes(layout, *, backend: str = "cuda"):
+    """Price one projection. Gate owns the fragment slots that it shares with up."""
+    require_resident_pricing_backend(backend)
+    rows, cols = layout["rows"], layout["cols"]
+    groups = 2 if layout["group"] == "w2" else 1
+    require_dimensions(rows, cols // (groups * KSTEP))
+    if layout["window_bits"] != WINDOW_BITS:
+        raise GrammarError(f"register-direct requires a {WINDOW_BITS}-bit window")
+    slots = projection_slots(layout["rates"], cols, groups)
+    price = (1 << WINDOW_BITS) + 4 * rows
+    if layout["projection"] != "up_proj":
+        # Two int64 offsets, an int32 rate and the int16 column-group permutation.
+        price += 2 * 8 + 4 + 2 * len(slots) * groups
+        price += 4 * sum(sum(slot_words(rows, rate)) for rate in slots)
+    return price
+
+
+def regdirect_stack_resident_bytes(experts, layouts, *, tp_size=1, tp_rank=0, backend: str = "cuda"):
+    """Price each projection, the two zero pages and the inverse expert map."""
+    require_resident_pricing_backend(backend)
+    if tp_size != 1 or tp_rank != 0:
+        raise ValueError("register-direct FP8 T2 residency requires TP1")
+    units, gates = 0, {}
+    for part in layouts:
+        if part["group"] == "w13" and gates.setdefault(part["expert"], part["rates"]) != part["rates"]:
+            raise ValueError(f"expert {part['expert']}: register-direct gate and up differ in rate")
+        units += regdirect_unit_bytes(part, backend=backend)
+    return units, (2 * ZERO_PAGE_BYTES + 4 * experts if units else 0)

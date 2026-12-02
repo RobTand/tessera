@@ -41,16 +41,9 @@ class RegDirectClassKernel:
             if x.dtype != torch.bfloat16 or a_scale is not None:
                 raise GrammarError("two-term E4M3 requires BF16 input without an activation scale")
             from . import two_term_fp8_cuda
-            if two_term_fp8_cuda.supports(x, pad_zero_row=True):
-                return two_term_fp8_cuda.quantize_e4m3_two_term_packed(x.contiguous(), pad_zero_row=True)
-            from .two_term_fp8 import quantize_e4m3_two_term
-            hi, sh, lo, sl = quantize_e4m3_two_term(x)
-            # The dispatcher tracks the lifetime of these two buffers across class streams.
-            codes = hi.new_empty((2, hi.shape[0] + 1, hi.shape[1]))
-            codes[0, :-1].copy_(hi)
-            codes[1, :-1].copy_(lo)
-            codes[:, -1].zero_()
-            return codes, torch.stack((sh, sl))
+            if not two_term_fp8_cuda.supports(x, pad_zero_row=True):
+                raise GrammarError("tessera_two_term_fp8_quant requires a nonempty NVIDIA CUDA activation")
+            return two_term_fp8_cuda.quantize_e4m3_two_term_packed(x.contiguous(), pad_zero_row=True)
         if x.is_neg() or (a_scale is not None and a_scale.is_neg()):
             raise GrammarError("single-term x and a_scale cannot be lazy negative views")
         xq, scale = quantized_routed_input(x, a_scale, rows, family, device)
@@ -78,10 +71,9 @@ def _field(c, name):
     return c[name] if isinstance(c, dict) else getattr(c, name)
 
 
-def build_layer(gate, up, down, classes, device, *, top_k: int, max_tokens: int | None = None, two_term_act: bool = False):
+def build_layer(gate, up, down, classes, device, *, top_k: int, two_term_act: bool = False):
     """``(parameters, kernel)`` for ``routed_class_dispatch``: ``parameters["regdirect"]`` maps
     modes 0 and 2 to read-only planes. Each launch sizes its scratch from the current routes.
-    The layer builder accepts ``max_tokens`` for compatibility.
 
     ``gate``/``up``/``down`` are the full storage-ordered construction bundles before retirement
     (TP cut applied); ``classes`` give ``start``, ``end`` and ``q256`` (``w13``: gate, up;

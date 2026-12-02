@@ -23,6 +23,10 @@ if __package__:
         require_json, sha256_file, sha256_files, source_identity, source_inventory,
         source_part_identity, source_roster_identity, tensor_names, unique_json_pairs,
         write_serving_manifest)
+    from .resident_pricing import (
+        NATIVE_WINDOW_BITS, ROUTED_FUSED_BDESC_INTS, ROUTED_FUSED_BLOCK_COLS, ROUTED_FUSED_RUN_PAIR_INTS,
+        _require_native_window_bits, lut_launch_bytes, require_resident_pricing_backend,
+        routed_fused_table_bytes, routed_window_unit_resident_bytes)
     from .metadata import (
         SUPPORTED_QUANT_METHODS, activation_quant_method, fp4_predicate_record, module_activation_contract,
         requires_input_global_scale)
@@ -51,6 +55,8 @@ else:
     sys.modules[_namespace] = _siblings
     _identity = import_module(".checkpoint_identity", _namespace)
     globals().update((name, value) for name, value in vars(_identity).items() if not name.startswith("__"))
+    _pricing = import_module(".resident_pricing", _namespace)
+    globals().update((name, value) for name, value in vars(_pricing).items() if not name.startswith("__"))
     _metadata = import_module(".metadata", _namespace)
     SUPPORTED_QUANT_METHODS = _metadata.SUPPORTED_QUANT_METHODS
     activation_quant_method = _metadata.activation_quant_method
@@ -233,27 +239,6 @@ def export_identity(source: Path, options: dict, runtime_image: str, root: Path,
             "runtime_image": runtime_image, "options": options}
 
 
-#: The native dense and routed window width (restated here so this module
-#: stays torch-free and standalone-loadable; ``tests/test_serving_parts.py``
-#: pins ``(NATIVE_WINDOW_BITS,) == kernel_roster.WINDOW_BITS_SUPPORTED`` and
-#: ``tests/test_export_routed_resident_pricing.py`` pins it equal to
-#: ``routed_fused.WINDOW_BITS``).
-NATIVE_WINDOW_BITS = 14
-
-
-def require_resident_pricing_backend(backend: str) -> None:
-    if type(backend) is not str or backend != "cuda":
-        raise ValueError(f"resident pricing for backend {backend!r} ({type(backend).__name__}) is unavailable. "
-                         "Use the string 'cuda'.")
-
-
-def _require_native_window_bits(window_bits: int, context: str) -> int:
-    bits = int(window_bits)
-    if bits != NATIVE_WINDOW_BITS:
-        raise ValueError(f"{context}: window_bits {bits} != {NATIVE_WINDOW_BITS}")
-    return bits
-
-
 def static_input_scale_bytes(family, activation_contract):
     fields = {} if activation_contract is None else {"activation_contract": activation_contract}
     operator = module_activation_contract(family, fields, "resident pricing")
@@ -341,59 +326,6 @@ def dense_resident_bytes_resident_mode(family: str, rows: int, cols: int,
     return total
 
 
-def routed_window_unit_resident_bytes(family: str, rows: int, cols: int, rates,
-                                      *, window_bits: int, tile_rows: int, backend: str = "cuda") -> int:
-    """Retained native words, weight scales, init and has_init for one unit.
-
-    Packed words use the existing padded-tile layout. Raw run tables,
-    permutations, offsets, grid codes and native-grid planes are load-time
-    inputs only and are retired by the sole class dispatcher. Its composed
-    table and launch descriptors are priced by routed_fused_unit_bytes.
-    Tensor-parallel cuts price the rank-local rows or columns as before.
-    """
-    require_resident_pricing_backend(backend)
-    if family not in ("TESSERA_BF16", "TESSERA_FP8", "TESSERA_NVFP4"):
-        raise ValueError(f"no native routed accounting for family {family!r}")
-    rows, cols, tile = int(rows), int(cols), int(tile_rows)
-    rates = tuple(int(rate) for rate in rates)
-    if rows <= 0 or cols <= 0 or len(rates) != cols or tile <= 0 or tile % 8:
-        raise ValueError("invalid native routed unit geometry")
-    bits = _require_native_window_bits(window_bits, "invalid native routed window layout")
-    if any(rate < 1 or rate > 8 for rate in rates):
-        raise ValueError("invalid native routed window layout")
-    if family == "TESSERA_NVFP4":
-        if tile != 512 or rows % 2 or cols % 16:
-            raise ValueError("invalid paired LUT window layout")
-        padded = -(-(rows // 2) // tile) * tile
-        words = padded * sum(rates) // 8
-        return (words + (1 << bits) + rows * cols // 32 + 16 + 4
-                + len(set(rates)) * 16 + cols * 8 + 16)
-    padded = -(-rows // tile) * tile
-    words = padded * sum(rates) // 8
-    return words + rows * 4 + cols * 4 + 4  # weight scales, init, has_init
-
-
-def regdirect_unit_bytes(layout, *, backend: str = "cuda"):
-    """Price one projection. Gate owns the fragment slots that it shares with up."""
-    from .fragment_geometry import KSTEP, WINDOW_BITS, ordered_slots, require_dimensions, require_rate_profile, slot_words
-    from .errors import GrammarError
-
-    require_resident_pricing_backend(backend)
-    rows, cols = layout["rows"], layout["cols"]
-    groups = 2 if layout["group"] == "w2" else 1
-    require_dimensions(rows, cols // (groups * KSTEP))
-    if layout["window_bits"] != WINDOW_BITS:
-        raise GrammarError(f"register-direct requires a {WINDOW_BITS}-bit window")
-    _, slots = ordered_slots(layout["rates"], cols, groups)
-    require_rate_profile(slots)
-    price = (1 << WINDOW_BITS) + 4 * rows
-    if layout["projection"] != "up_proj":
-        # Two int64 offsets, an int32 rate and the int16 column-group permutation.
-        price += 2 * 8 + 4 + 2 * len(slots) * groups
-        price += 4 * sum(sum(slot_words(rows, rate)) for rate in slots)
-    return price
-
-
 def routed_window_part_resident_bytes(experts: int, *, backend: str = "cuda") -> int:
     """The per-part ``run_off`` the E2M1 lane retains: ``[E + 1]`` int64,
     since ``torch.cumsum`` promotes the int32 run counts it sums
@@ -404,30 +336,11 @@ def routed_window_part_resident_bytes(experts: int, *, backend: str = "cuda") ->
     return 8 * (int(experts) + 1)
 
 
-def routed_fused_table_bytes(window_bits: int, *, element_bytes: int, backend: str = "cuda") -> int:
-    """Price the selected native table without a tensor-runtime dependency."""
-    require_resident_pricing_backend(backend)
-    if type(element_bytes) is not int or element_bytes not in (1, 2):
-        raise ValueError("native routed table element_bytes must be 1 or 2")
-    bits = _require_native_window_bits(window_bits, "native routed table")
-    return element_bytes * (1 << bits)
-
-
 #: The dense loader's column-rate bound (tessera#750 item 4: every rate a
 #: 14-bit window holds), restated from ``compact_prep.DENSE_WINDOW_RATE_MAX``
 #: so this module stays torch-free (``tests/test_export_routed_resident_
 #: pricing.py`` pins them equal).  The routed stacks' bound stays 8.
 NATIVE_DENSE_WINDOW_RATE_MAX = 14
-
-
-#: The fused routed lane's per-projection launch tables since contract v45
-#: (tessera#694), restated from ``tessera.routed_fused`` so this module stays
-#: torch-free (``tests/test_export_routed_resident_pricing.py`` pins them
-#: equal): the run pair is int32 ``[8]`` per expert, and each ``BK``-column
-#: block carries an int32 ``[BDESC_INTS]`` descriptor.
-ROUTED_FUSED_RUN_PAIR_INTS = 8
-ROUTED_FUSED_BLOCK_COLS = 32
-ROUTED_FUSED_BDESC_INTS = 12
 
 
 def routed_fused_unit_bytes(window_bits: int, cols: int, *, family: str = "TESSERA_FP8",
@@ -450,12 +363,7 @@ def routed_fused_unit_bytes(window_bits: int, cols: int, *, family: str = "TESSE
         if cols < 256 or cols % 64:
             raise ValueError("invalid fused E2M1 window geometry")
         return 32 + 16 * (cols // 64) + static_input_scale_bytes(family, activation_contract)
-    if cols <= 0 or cols % ROUTED_FUSED_BLOCK_COLS:
-        raise ValueError(f"the fused routed lane reads whole {ROUTED_FUSED_BLOCK_COLS}-column "
-                         f"blocks; {cols} columns are not")
-    return (routed_fused_table_bytes(window_bits, element_bytes=table_element_bytes, backend=backend)
-            + 4 * ROUTED_FUSED_RUN_PAIR_INTS
-            + 4 * ROUTED_FUSED_BDESC_INTS * (cols // ROUTED_FUSED_BLOCK_COLS))
+    return lut_launch_bytes(window_bits, cols, table_element_bytes, backend)
 
 
 def vocab_parallel_rows(rows: int, tp_size: int, *, padding: int = 64) -> int:

@@ -16,7 +16,7 @@ torch = pytest.importorskip('torch')
 
 from tessera.serving import moe_route
 from tessera.serving.scheme import validate_tessera_moe_scheme
-from serving_moe_route_support import _stack, EXPERTS, HIDDEN, INTER  # the tests dir is on sys.path (conftest)
+from serving_moe_route_support import _stack, _stack_scheme, EXPERTS, HIDDEN, INTER  # the tests dir is on sys.path (conftest)
 
 from serving_moe_selected_support import (
     _layer,
@@ -324,12 +324,11 @@ def test_routed_fp8_t2_admission(stub_runtime, monkeypatch, field, reason):
     from tessera.metadata import FP8_T2
     from tessera.serving import backend, flags, glm53_shared_fold
     from tessera.errors import GrammarError
-    from serving_dispatch_support import _moe_scheme
 
-    def build(**kwargs):
+    def build(inter=256, q256=1024, **kwargs):
+        scheme = _stack_scheme(EXPERTS, 128, inter, q256, 4096, 4096)
         return moe_route.build_tessera_moe_method(
-            _moe_scheme(inter=kwargs.pop("inter", 256), activation_contract=FP8_T2, **kwargs),
-            "model.experts", mode, layer)
+            dict(scheme, activation_contract=FP8_T2, **kwargs), "model.experts", mode, layer)
 
     layer, mode = _layer(), "resident"
     platform = "sm_121"

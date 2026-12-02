@@ -668,7 +668,7 @@ The binding plugs into `routed_class_dispatch` unchanged and does not use the cl
 With `two_term_act=True`, the binding quantizes each BF16 row and its FP32 residual to E4M3.
 For eligible NVIDIA CUDA inputs, `tessera_two_term_fp8_quant` writes both terms, their scales, and the zero padding row in one launch.
 The binding makes strided views contiguous when needed. The packed quantizer reads the sign of a lazy negative view.
-CPU, HIP, and zero-row inputs use the eager two-term quantizer.
+The binding refuses CPU, HIP and empty inputs.
 Each term uses an unfloored FP32 scale (`max(|row|) / 448`). The binding requires BF16 input to produce both terms.
 In decode and prefill, each eight-column MMA tile holds four routes. Columns 0 through 3 read high codes. Columns 4 through 7 read their partners' low codes.
 T2 selects geometry from the rounded-up mean routes per expert, `ceil(M * top_k / experts)`.
@@ -681,8 +681,8 @@ The epilogue rounds the high product to FP32 and combines the low product with a
 A finite zero contribution from the low term preserves the sign of the high product.
 Both activation modes use the same resident weight planes. Each T2 projection quantizes its own input, including the BF16 SwiGLU result before down.
 The native launch refuses lazy negative views of borrowed tensors. [GB10 measurements](measurements/2026-12-02-regdirect-routed-zero-fallback-t2-gb10.md)
-Each expert must spend exactly its class rung. Export and loader admission both check the encoder's Bresenham schedule.
-They name the group and q256 if the rate changes inside a fragment k-step.
+Each expert must spend exactly its class rung. Export and loader admission require integer rates for the encoder's Bresenham schedule.
+They name the group and q256 when a fractional rung would split a fragment k-step.
 `kernel_window_gemv.unpack_tile_words` is the inverse of the tile-order repack that the bundles hold.
 The opaque operation `tessera::routed_regdirect_classes` takes nine planes per mode and accepts the two original scratch lists for call compatibility.
 Input weighting requires one route per token. The SwiGLU clamp preserves NaNs in both BF16-rounded projections.

@@ -443,6 +443,7 @@ ts_py_library(
         ":metadata",
         ":moe_execution",
         ":producer_authority",
+        ":resident_pricing",
         ":routed_fused",
         ":serving/__init__",
         ":serving/contract",
@@ -523,6 +524,7 @@ ts_py_library(
     deps = [
         ":__init__",
         ":errors",
+        ":resident_pricing",
     ],
 )
 
@@ -1163,7 +1165,6 @@ ts_py_library(
         ":errors",
         ":regdirect_routed",
         ":routed_fused",
-        ":two_term_fp8",
         ":two_term_fp8_cuda",
     ],
 )
@@ -1216,6 +1217,13 @@ ts_py_library(
         ":errors",
         ":serving_parts",
         ":window_geometry",
+    ],
+)
+
+ts_py_library(
+    name = "resident_pricing",
+    srcs = [
+        "resident_pricing.py",
     ],
 )
 
@@ -2284,11 +2292,10 @@ ts_py_library(
     deps = [
         ":__init__",
         ":checkpoint_identity",
-        ":errors",
         ":expert_classes",
-        ":fragment_geometry",
         ":metadata",
         ":moe_execution",
+        ":resident_pricing",
         ":serving/__init__",
         ":serving/scheme",
         ":serving_plan",
