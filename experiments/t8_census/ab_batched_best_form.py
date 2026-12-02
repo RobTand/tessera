@@ -1,4 +1,4 @@
-"""Batched units x best-form window Viterbi on the census's own unit path: identity, then time.
+"""Compare sequential and batched unit encodes with the same production Viterbi.
 
 THE COMMON OWNER, ON THE ORIGINAL SOURCE.  The stack is planned exactly as the
 exporter plans it -- ``plan_expert_stack`` over the REAL checkpoint config and
@@ -80,8 +80,6 @@ from tessera.structure import STRUCTURE_ROUTED_MOE                         # noq
 from profile_unit_encode import (DEFAULT_DIGEST_CACHE, SRC,                    # noqa: E402
                                  Power, bind_source, read_tensor)
 
-BEST_ENV = "TESSERA_WINDOW_BEST_FORM"
-
 #: Planning prior only, never a result: the coarse batch-1 profile at the
 #: historical 1280 rung.  A batch with no warm measurement of its own is
 #: staged against this and the plan says so.
@@ -95,13 +93,6 @@ RESTORED_RUNGS = ("GA layer3 E4M3@768, layer4 BF16@960, layer5 BF16@1088, "
 
 def utc() -> str:
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-
-
-def set_best(on: bool):
-    if on:
-        os.environ[BEST_ENV] = "1"
-    else:
-        os.environ.pop(BEST_ENV, None)
 
 
 def leg_evidence(*, s_per_unit: float, units: int, wall_s: float, power: dict) -> dict:
@@ -236,7 +227,6 @@ def anchor_units(positions, units, src, grid, q256, recipe, activation, out: Pat
     from tessera.export_serving import packed_expert_weight
     # Match the owner's timing boundary: source reads precede both timers.
     members = [(units[i], read_tensor(src, units[i]["source_tensor"])) for i in positions]
-    set_best(False)
     synchronize_device(device)
     power = Power()
     start = utc()
@@ -278,7 +268,6 @@ def run_owner_batch(positions, units, stack_plan, recipe, activation, src, out: 
     """
     members = [(units[i], read_tensor(src, units[i]["source_tensor"])) for i in positions]
     observed = []
-    set_best(True)
     synchronize_device(device)
     power = Power()
     start = utc()
@@ -290,7 +279,6 @@ def run_owner_batch(positions, units, stack_plan, recipe, activation, src, out: 
     synchronize_device(device)
     wall = time.perf_counter() - t0
     pw = power.stop(series_path=out / f"{label}-owner-power.jsonl")
-    set_best(False)
     digests = {unit["tensor"]: sha256_bytes(result[1])
                for (unit, _source), result in zip(members, results)}
     del members, results
@@ -463,7 +451,7 @@ def main() -> int:
         raise SystemExit(f"source {args.src} holds no routed stack {stack}")
 
     rec = {
-        "schema": "tessera.t8_census.ab_batched_best_form.v4",
+        "schema": "tessera.t8_census.ab_batched_best_form.v5",
         "auth": auth,
         "tree": subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True,
                                cwd=ROOT).stdout.strip() or None,

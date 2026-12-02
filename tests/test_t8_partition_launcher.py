@@ -182,7 +182,7 @@ def _launch_env(tmp_path, **over):
     env = {k: v for k, v in os.environ.items()
            if not k.startswith("TESSERA_PRODUCER")
            and k not in ("INPUT_SCALES", "PART_BOUND_S", "ENCODE_BATCH",
-                         "BEST_FORM", "PROFILE", "PRODUCER_AUTHORITY",
+                         "PROFILE", "PRODUCER_AUTHORITY",
                          "PART_IMAGE", "CENSUS_ROOT", "TESSERA_ENV_DUMP")}
     env["PRODUCER_AUTHORITY"] = str(tmp_path / "producer_authority.py")
     (tmp_path / "producer_authority.py").write_text("authority-placeholder\n")
@@ -213,7 +213,7 @@ def _full_stamp(tmp_path, producer, source, input_scales=None,
         "stub": STUB, "partition": "0/8",
         "producer_python": str(producer),
         "producer_source": str(source),
-        "image": IMG, "encode_batch": 1, "window_best_form": None,
+        "image": IMG, "encode_batch": 1,
         "input_scales": scales,
         "content": {
             "plan_sha256": sha_file(PLAN),

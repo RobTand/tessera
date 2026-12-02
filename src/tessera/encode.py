@@ -2825,11 +2825,8 @@ def encode_units(
     ``steps``-deep chain of launches over ``ldl_block`` columns; the coset
     trellis (``_TCQPlan``) is launch-bound at that width and the campaign's
     ``[1792, 2048]`` experts ran it at 32 columns a call.  Joined, one chain
-    covers ``B * ldl_block`` columns for the same launches.  The fused window
-    body is a different case, and this does not pretend otherwise: its step
-    kernel is already tiled over an L2-bounded column width
-    (``window_viterbi._layout``), so a wider call there is more tiles of the
-    same width, and the gain is the per-call overhead only.
+    covers ``B * ldl_block`` columns for the same launches.  For the fused window body, the L2 budget limits the
+    column width of each batch by the size of two buffers of class minima.
 
     Per-unit arguments are sequences of ``len(weights)``: ``weights``, and
     optionally ``diagonals``, ``ldl``, ``refit_metric`` and

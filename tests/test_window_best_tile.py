@@ -33,6 +33,17 @@ from tessera.encode import viterbi_window
 TILES = [(128, 2, 4), (128, 8, 4), (256, 4, 8), (64, 4, 2), (1024, 4, 8)]
 
 
+def test_column_budget_holds_two_buffers_of_class_minima(monkeypatch):
+    pytest.importorskip("triton")
+    size, rate, columns = 1024, 3, 17
+    budget = 2 * (size >> rate) * columns * torch.float32.itemsize
+    monkeypatch.setattr(wv, "_L2_BUDGET", budget)
+    monkeypatch.setenv(wv._GRAPH_ENV, "0")
+    plan, _ = wv._plan_for_call(device=torch.device("cpu"), rows=2, cols=32,
+                                arity=1, size=size, rate=rate, chunk=32, has_weights=False)
+    assert plan.width == columns
+
+
 def test_an_unset_knob_is_the_derived_tile():
     for low, n in ((2048, 192), (1024, 64), (256, 8)):
         assert wv._resolve_tile_best(low, n) == wv._tile_best(low, n)
@@ -107,7 +118,6 @@ def test_every_tile_returns_the_same_bytes(monkeypatch, window_bits, rate,
     wv.window_plan_cache_clear()
     ref_states, ref_sse = viterbi_window(targets, vectors, window_bits, rate,
                                          weights=weights, impl="reference")
-    monkeypatch.setenv(wv._BEST_FORM_ENV, "1")
     seen = {}
     for tile in TILES:
         monkeypatch.setenv(wv._BEST_TILE_ENV, ",".join(str(x) for x in tile))

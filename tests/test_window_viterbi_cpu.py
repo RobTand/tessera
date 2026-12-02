@@ -16,7 +16,7 @@ and the first-minimal-index rule decides the bytes, and on continuous ones.
 The edge cases drive the inputs on which the tournament minimum must stand
 down for ``torch.min`` (NaN, infinities, negative weights, overflow), the
 arity above 2, the rates above 8, and the degenerate shapes.
-``test_fused_address_products_lower_to_int64`` also compiles all seven fused
+``test_fused_address_products_lower_to_int64`` also compiles all fused
 Triton kernels to TTIR on CPU and verifies that every integer multiplication
 uses signed 64-bit arithmetic.
 """

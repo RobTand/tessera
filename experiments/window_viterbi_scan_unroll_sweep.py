@@ -1,10 +1,6 @@
 """The class scan's unroll factor, swept, so the default is a measurement.
 
-``_scan_unroll`` picks the spelling of the window Viterbi's class-minimum
-scan: the flat ``tl.static_range`` below a live-register threshold, and a
-runtime ``tl.range`` with an unroll factor above it.  The threshold is derived
-(``(FAN - 1) * elements_per_thread`` against 255 architectural registers); the
-FACTOR is not derivable and has to be measured, which is what this does.
+Zero selects a flat scan. Positive factors control the runtime loop unroll.
 
 For each rate it times the whole fused encode at every candidate factor and
 prints the compiled kernel's ``n_regs``/``n_spills`` beside it, so a factor
@@ -42,22 +38,9 @@ def timed(targets, vectors, L, rate, impl, warm):
     return time.perf_counter() - t0, float(sse), states
 
 
-def compiled(targets, vectors, L, rate, warm):
-    """``(n_regs, n_spills)`` of the ``_step`` kernel this configuration runs."""
-    from window_viterbi_r8_diagnosis import _Spy
-
-    step, tb, init, copy = wv._kernels()[:4]
-    spy = _Spy(step)
-    wv._CACHE["k"] = (spy, tb, init, copy)
-    try:
-        viterbi_window(warm, vectors, L, rate, impl="fused")
-    finally:
-        wv._CACHE["k"] = (step, tb, init, copy)
-    ck = spy.compiled[-1][1]
-    return getattr(ck, "n_regs", None), getattr(ck, "n_spills", None)
-
-
 def main() -> int:
+    from window_viterbi_r8_diagnosis import compiled_step
+
     ap = argparse.ArgumentParser()
     ap.add_argument("--rates", default="6,7,8,9,10")
     ap.add_argument("--factors", default="0,1,2,4,8,16")
@@ -97,7 +80,8 @@ def main() -> int:
             os.environ[wv._SCAN_UNROLL_ENV] = str(factor)
             try:
                 s, sse, states = timed(targets, vectors, L, rate, "fused", warm)
-                regs, spills = compiled(targets, vectors, L, rate, warm)
+                _, kernel = compiled_step(targets[:64], vectors, L, rate)
+                regs, spills = kernel.n_regs, kernel.n_spills
             except Exception as exc:                                # noqa: BLE001
                 print(f"{rate:2d} {factor:7d} {'raised':>9s}  {type(exc).__name__}: {exc}")
                 continue

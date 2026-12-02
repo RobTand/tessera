@@ -2,7 +2,7 @@
 
 ``window_viterbi.viterbi_window_fused`` is the machine behind the WINDOW body,
 which is the default E4M3 wire -- the shipping per-channel recipe.  Its batch is
-``2 + steps`` Triton launches at fixed pointers with a three-integer descriptor
+``1 + steps`` Triton launches at fixed pointers with a three-integer descriptor
 on the device, so one capture replays for every batch.
 
 LDLQ makes the calls narrow instead of few.  ``ldl_block`` columns is ONE batch,
@@ -138,10 +138,12 @@ def test_a_wide_call_keeps_a_plan_on_a_repeat(monkeypatch):
     wide shape earns a persistent plan exactly as a narrow one does -- and
     returns the reference's bytes from it."""
     monkeypatch.delenv("TESSERA_WINDOW_GRAPH", raising=False)
-    from tessera.window_viterbi import _layout
+    from tessera import window_viterbi as wv
 
     targets, vectors, _ = _case(14, 4, 1, 64, 512, False, seed=51)
-    assert len(_layout(targets.device, 1 << 14, 512, 512)[2]) >= 6
+    low = 1 << (14 - 4)
+    monkeypatch.setattr(wv, "_L2_BUDGET", 64 * 2 * low * torch.float32.itemsize)
+    assert len(wv._layout(targets.device, low, 512, 512)[2]) == 8
     window_plan_cache_clear()
     ref, sse_ref = viterbi_window(targets, vectors, 14, 4, impl="reference")
     got, sse = viterbi_window(targets, vectors, 14, 4, impl="fused")
@@ -207,7 +209,6 @@ def test_a_cache_hit_on_a_second_stream_orders_behind_the_first_calls_traceback(
     torch.cuda.synchronize()
 
     real = wv._kernels()
-    step_k, tb_k, init_k, copy_k = real[:4]
 
     class _HeldTraceback:
         """The first traceback launch waits on the flag; later ones run bare."""
@@ -216,7 +217,7 @@ def test_a_cache_hit_on_a_second_stream_orders_behind_the_first_calls_traceback(
             self.calls = 0
 
         def __getitem__(self, grid):
-            launcher = tb_k[grid]
+            launcher = real.traceback[grid]
 
             def run(*args, **kwargs):
                 self.calls += 1
@@ -238,7 +239,7 @@ def test_a_cache_hit_on_a_second_stream_orders_behind_the_first_calls_traceback(
             flag.fill_(1)
 
     keeper = threading.Thread(target=watchdog)
-    wv._CACHE["k"] = (step_k, _HeldTraceback(), init_k, copy_k) + tuple(real[4:])
+    wv._CACHE["k"] = real._replace(traceback=_HeldTraceback())
     keeper.start()
     try:
         with torch.cuda.stream(s1):

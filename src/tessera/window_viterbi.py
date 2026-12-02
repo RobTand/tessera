@@ -9,16 +9,10 @@ sum, an add -- so a step moves eight fronts through memory to do one front's
 worth of arithmetic.  That is why the reference reads 96% "utilisation" at a
 third of this board's power envelope: it is bandwidth-bound on scratch.
 
-This module is the same recurrence with the scratch removed:
-
-  * one Triton kernel per step does the class minimum, the traceback write
-    and the branch cost together -- one front in, one front out;
-  * the column batch is sized so both fronts stay in L2 across the whole step
-    loop, which is what turns the front traffic from DRAM into cache -- at
-    L=12 the step measures 398 GB/s of front traffic against this board's
-    273 GB/s of DRAM, so the cache is doing the work;
-  * the traceback is one kernel down the stored predecessor bytes, instead of
-    a gather launched per step.
+The fused step keeps one minimum and one predecessor per class and column.
+Two buffers of class minima share the L2 budget. Only the last step writes
+the full state costs for the epilogue. A separate kernel traces the winning
+states through the stored predecessors.
 
 **Bit-exactness is the contract, not an aspiration.**  The states this
 returns are identical to the reference's and the sse is the same float, which
@@ -35,7 +29,7 @@ takes four things the kernels do deliberately:
     ``torch.min(dim=0)`` returns (verified on this box for CPU and CUDA,
     including the all-``inf`` classes at step 0, where every candidate ties).
     The scan is spelled as a runtime loop rather than a flat unroll
-    (``_scan_unroll``) -- which changes how many loads are in flight and not
+    (``_resolve_scan_unroll``) -- which changes how many loads are in flight and not
     the order the selects run in, so it changes the clock and not the bytes.
   * the branch cost is associated exactly as the reference associates it:
     ``(d*d) * w`` per coordinate, then the arity sum, then ``best + branch``.
@@ -56,7 +50,7 @@ import torch
 
 __all__ = ["fused_available", "viterbi_window_fused", "window_plan_cache_clear"]
 
-#: The step loop's working set is two fronts of ``width`` columns; this is the
+#: The step loop's working set is two class-minimum buffers of ``width`` columns; this is the
 #: byte budget that sets ``width``.  GB10's L2 is 24 MB and a sixth of it is
 #: the knee, with a cliff after it: at L=16, 5.34 s at 4 MB, 6.23 s at 8 MB,
 #: 14.59 s at 16 MB (L=14: 1.31 / 1.59 / 3.78 s).  It is a measurement knob,
@@ -302,6 +296,9 @@ def _build_mul():
     return _mul
 
 
+_Kernels = collections.namedtuple("_Kernels", "init step final traceback")
+
+
 def _build():
     import triton
     import triton.language as tl
@@ -313,117 +310,12 @@ def _build():
         return tl.program_id(axis).to(tl.int64) * block + tl.arange(0, block)
 
     @triton.jit
-    def _init(front, ctl, SIZE: tl.constexpr, BS: tl.constexpr, BC: tl.constexpr):
-        """The pinned start: state 0 free, every other state unreachable."""
-        m = tl.load(ctl + 2)
-        ci = _tile_indices(1, BC)
-        si = _tile_indices(0, BS)
-        val = tl.broadcast_to(tl.where(si[None, :] == 0, 0.0, float("inf")), (BC, BS))
-        tl.store(front + ci[:, None] * SIZE + si[None, :], val,
-                 mask=(ci < m)[:, None] & (si < SIZE)[None, :])
-
-    @triton.jit
-    def _copy_front(src, dst, ctl, SIZE: tl.constexpr, BS: tl.constexpr,
-                    BC: tl.constexpr):
-        """The batch's final front, into the chunk-wide front the epilogue reads."""
-        loff = tl.load(ctl + 1)
-        m = tl.load(ctl + 2)
-        ci = _tile_indices(1, BC)
-        si = _tile_indices(0, BS)
-        mask = (ci < m)[:, None] & (si < SIZE)[None, :]
-        v = tl.load(src + ci[:, None] * SIZE + si[None, :], mask=mask)
-        tl.store(dst + (loff + ci)[:, None] * SIZE + si[None, :], v, mask=mask)
-
-    @triton.jit(do_not_specialize=["step"])
-    def _step(front_in, front_out, back, xptr, wptr, table, ctl,
-              cols, steps, step, low,
-              ARITY: tl.constexpr, FAN: tl.constexpr, SIZE: tl.constexpr,
-              HAS_W: tl.constexpr, BACK_U8: tl.constexpr,
-              BL: tl.constexpr, BC: tl.constexpr, SCAN_UNROLL: tl.constexpr):
-        """One trellis step over a tile of ``BL`` classes x ``BC`` columns.
-
-        The front is ``[width, SIZE]`` -- a column's states contiguous -- so
-        the class minimum reads a run of ``BL`` floats per predecessor and
-        the new front is written as a run of ``BL * FAN``.  ``low`` is
-        ``2^(L-R)``; the traceback is ``[n, steps, low]``.  ``goff`` is the
-        batch's first column in the tensor, ``loff`` its first column inside
-        the chunk and ``m`` its width -- all three read from ``ctl`` on the
-        device, so one captured graph replays for every batch.
-        """
-        goff = tl.load(ctl + 0)
-        loff = tl.load(ctl + 1)
-        m = tl.load(ctl + 2)
-        cols = tl.cast(cols, tl.int64)
-        low = tl.cast(low, tl.int64)
-        li = _tile_indices(0, BL)            # classes
-        ci = _tile_indices(1, BC)            # columns
-        mask_l = li < low
-        mask_c = ci < m
-        m2 = mask_c[:, None] & mask_l[None, :]
-        base = ci[:, None] * SIZE                                # [BC, 1]
-
-        # --- the class minimum over 2^R predecessors, first minimal index.
-        # Two spellings of ONE scan.  The body is the same six lines either
-        # way -- load, compare strictly, two selects -- so the answer is the
-        # same answer; what differs is how many of the ``FAN - 1`` loads the
-        # compiler is allowed to have in flight, which is the whole of the
-        # R = 8 cliff (see ``_scan_unroll``).
-        best = tl.load(front_in + base + li[None, :], mask=m2, other=float("inf"))
-        pred = tl.zeros([BC, BL], dtype=tl.int32)
-        if SCAN_UNROLL <= 0:
-            for f in tl.static_range(1, FAN):
-                v = tl.load(front_in + base + (f * low + li)[None, :], mask=m2,
-                            other=float("inf"))
-                take = v < best
-                best = tl.where(take, v, best)
-                pred = tl.where(take, f, pred)
-        else:
-            for f in tl.range(1, FAN, loop_unroll_factor=SCAN_UNROLL):
-                v = tl.load(front_in + base + (f * low + li)[None, :], mask=m2,
-                            other=float("inf"))
-                take = v < best
-                best = tl.where(take, v, best)
-                pred = tl.where(take, f, pred)
-
-        # --- the traceback: the winning predecessor's top R bits, per class.
-        slot = back + (loff + ci)[:, None] * (steps * low) \
-            + step * low + li[None, :]
-        if BACK_U8:
-            tl.store(slot, pred.to(tl.uint8), mask=m2)
-        else:
-            tl.store(slot, pred, mask=m2)
-
-        # --- the branch cost per state, then the new front.
-        state = li[None, :, None] * FAN + tl.arange(0, FAN)[None, None, :]
-        ml3 = mask_l[None, :, None]
-        mc3 = mask_c[:, None, None]
-        xoff = step * (ARITY * cols) + goff + ci
-        d = tl.load(xptr + xoff, mask=mask_c, other=0.0)[:, None, None] \
-            - tl.load(table + state * ARITY, mask=ml3, other=0.0)
-        cost = _mul(d, d)
-        if HAS_W:
-            cost = _mul(cost, tl.load(wptr + xoff, mask=mask_c, other=0.0)[:, None, None])
-        for k in tl.static_range(1, ARITY):
-            d = tl.load(xptr + xoff + k * cols, mask=mask_c, other=0.0)[:, None, None] \
-                - tl.load(table + state * ARITY + k, mask=ml3, other=0.0)
-            e = _mul(d, d)
-            if HAS_W:
-                e = _mul(e, tl.load(wptr + xoff + k * cols, mask=mask_c,
-                                    other=0.0)[:, None, None])
-            cost = cost + e
-        cost = best[:, :, None] + cost
-        tl.store(front_out + base[:, :, None] + state, cost, mask=mc3 & ml3)
-
-    @triton.jit
     def _init_best(best, back, ctl, steps, LOW: tl.constexpr,
                    BACK_U8: tl.constexpr, BS: tl.constexpr, BC: tl.constexpr):
         """The pinned start, already reduced to its class minimum.
 
-        Step 0's scan reads the front ``_init`` writes -- 0 at state 0 and
-        ``inf`` everywhere else -- so its answer is closed form: class 0 takes
-        the 0, every other class ties at ``inf``, and ``inf < inf`` is false,
-        so the predecessor is 0 for every class.  That is asserted against the
-        reference's step 0 in the tests, not argued here.
+        State 0 starts at zero cost. All other states start at infinity.
+        The first predecessor wins ties, so every initial predecessor is 0.
         """
         loff = tl.load(ctl + 1)
         m = tl.load(ctl + 2)
@@ -454,18 +346,8 @@ def _build():
             best_s[c]  = min over f of that sum        (first minimal f)
             back[s][c] = that argmin
 
-        The scan therefore compares the *same sums* ``_step`` stores and then
-        scans, in the same order, under the same strict ``<``, built from the
-        same ``_mul`` and the same ``(d*d) * w`` association.  The tie rule and
-        the rounding are unchanged. The carried state is class-wide, and
-        its store writes one float per class.
-
-        Loads are unchanged too: ``FAN`` best loads and ``FAN * ARITY`` table
-        loads, where ``_step`` does ``FAN`` front loads and the same
-        ``FAN * ARITY``.  Stores drop from ``BL * BC * FAN`` to ``BL * BC``,
-        and the ``[BC, BL, FAN]`` intermediate ``_step`` holds for its store is
-        never formed. This reduces the logical intermediate, but compiled
-        register pressure still requires measurement.
+        Compare candidates in state order with a strict minimum. This keeps the
+        first predecessor on ties and preserves the reference's fp32 rounding.
         """
         goff = tl.load(ctl + 0)
         loff = tl.load(ctl + 1)
@@ -480,16 +362,7 @@ def _build():
         base = ci[:, None] * low                                 # [BC, 1]
         xoff = step * (ARITY * cols) + goff + ci
 
-        # The target and its weight do not depend on ``f``.  ``_step`` reads
-        # them once, because its branch cost is built after its scan; the scan
-        # here IS the branch cost, so left inside the loop the same ``[BC]``
-        # run would be re-read ``FAN`` times and the two arms would differ in
-        # loads as well as in algebra.  Triton's frontend takes neither a list
-        # nor ``append``, so the hoist is written as plain locals and covers
-        # coordinate 0 -- which is every coordinate at ARITY 1, the production
-        # arity and the arity the A/B runs.  At ARITY > 1 the trailing
-        # coordinates are still read inside the loop; both spellings stay
-        # exact, and an ARITY > 1 timing would carry that asymmetry.
+        # Reuse the first target and weight across all predecessors.
         x0 = tl.load(xptr + xoff, mask=mask_c, other=0.0)[:, None]
         if HAS_W:
             w0 = tl.load(wptr + xoff, mask=mask_c, other=0.0)[:, None]
@@ -564,10 +437,8 @@ def _build():
                     HAS_W: tl.constexpr, BL: tl.constexpr, BC: tl.constexpr):
         """The last step, written as a front, so the epilogue sees the reference's tensor.
 
-        ``front[s] = best[s >> R] + B(s)`` is exactly ``_step``'s closing line
-        (``best.repeat_interleave(FAN) + branch``), so the ``min`` and the
-        ``float(final.sum())`` downstream sum the reference's floats in the
-        reference's order.
+        Write each class minimum plus the last branch cost. The epilogue then
+        reduces the same state costs in the same order as the reference.
         """
         goff = tl.load(ctl + 0)
         loff = tl.load(ctl + 1)
@@ -617,8 +488,7 @@ def _build():
             p = tl.load(back + cbase + t * low + lowbits, mask=mask, other=0).to(tl.int32)
             s = (p << SHIFT) | lowbits
 
-    return (_step, _traceback, _init, _copy_front,
-            _init_best, _step_best, _final_best)
+    return _Kernels(_init_best, _step_best, _final_best, _traceback)
 
 
 _CACHE: dict = {}
@@ -630,70 +500,14 @@ def _kernels():
     return _CACHE["k"]
 
 
-#: How many iterations of the class scan the IR unroller may fuse.  ``<= 0``
-#: is ``tl.static_range`` -- the flat unroll every rate ran until 2026-09-02,
-#: kept reachable so the measurement below can be reproduced and so a box
-#: whose scheduler behaves differently can have it back.  A measurement knob,
-#: never a correctness one: both spellings run the same six-line body in the
-#: same order and return the same states and the same ``sse`` float, which
-#: ``test_window_viterbi_fast`` pins at every rate.
+#: Zero selects a flat scan. Positive values unroll the runtime loop.
 _SCAN_UNROLL_ENV = "TESSERA_WINDOW_SCAN_UNROLL"
 
 
-def _scan_unroll(fan: int, bl: int, bc: int, warps: int) -> int:
-    """How the class-minimum scan is spelled, and the measurement that fixed it.
-
-    The class minimum is ``FAN - 1`` INDEPENDENT masked loads feeding a
-    dependent select chain.  Flat-unrolled, the scheduler hoists the loads to
-    cover their latency and holds one live value per hoisted load per element
-    a thread owns; the tile ``[BC, BL]`` shrinks as ``2048 / FAN`` while the
-    iteration count grows as ``FAN``, so the live set grows like ``FAN``
-    however the tile is sized.  Reading ``n_regs``/``n_spills`` off the
-    launched kernel on GB10 at L = 14
-    (``experiments/window_viterbi_r8_diagnosis.py``):
-
-        R          4     5     6     7      8
-        n_regs    40    64    96   128     40
-        n_spills   0     0     0     0    690    <- ptxas gives up and spills
-
-    690 bytes of local memory inside a serial chain is issue #11's cliff:
-    38.2 s against the reference's 4.2 s, where R = 7 took 0.93 s.  It is a
-    step function, not a trend -- R = 7's live set fits in 128 registers and
-    R = 8's does not fit in 255.  So the fix is not a wider tile (issue #11's
-    candidate, which puts MORE elements under each hoisted load): it is to
-    stop asking for the flat unroll.
-
-    A runtime ``tl.range`` holds one load live whatever ``FAN`` is, and the
-    sweep says it is not merely a rescue at R = 8 but faster at every rate --
-    the flat unroll was costing 2-3x wherever the live set was large enough to
-    crowd the file and not yet large enough to spill
-    (``experiments/window_viterbi_scan_unroll_sweep.py``, 1024x1024 at L = 14,
-    seconds, states and ``sse`` identical to the reference in every cell):
-
-        R              4      6      7       8
-        flat unroll  0.173  0.498  0.927  38.190
-        loop x32     0.161  0.193  0.290   0.490
-                     1.07x  2.58x  3.20x   77.9x
-
-    which is why the policy is uniform rather than a threshold: there is no
-    rate at which the flat unroll wins, so there is no rate that needs it.
-    It holds off L = 14 too -- L = 12 (R = 4/6/8: 2.7x / 2.2x / 74x) and
-    L = 16 (R = 4/8: 1.04x / 81x), and at arity 2 (R = 7/8: 1.54x / 2.4x).
-
-    THE FACTOR IS MEASURED, NOT DERIVED.  1, 2, 4, 8, 16, 32, 64 and 128 were
-    timed at R = 8 (1.49, 0.84, 0.55, 0.57, 0.50, 0.49, 0.48, 0.48 s) and
-    8/16/32 across R = 4..8; 32 is at or within 3% of the best in every cell
-    and spills nowhere, at L = 12, 14 and 16.  The tile arguments are taken
-    because a future ``_tile`` may make the right factor depend on them; today
-    it does not, and saying so is cheaper than pretending it does.
-    """
-    return 32
-
-
-def _resolve_scan_unroll(fan: int, bl: int, bc: int, warps: int) -> int:
+def _resolve_scan_unroll() -> int:
     raw = os.environ.get(_SCAN_UNROLL_ENV)
     if raw is None or raw == "":
-        return _scan_unroll(fan, bl, bc, warps)
+        return 32  # The GB10 scan sweep for #11 selected this factor.
     try:
         return int(raw)
     except ValueError as exc:
@@ -701,9 +515,7 @@ def _resolve_scan_unroll(fan: int, bl: int, bc: int, warps: int) -> int:
 
 
 def _tile(fan: int, low: int, n: int):
-    """Class/column tile and warp count: about two thousand elements a
-    program, never wider than the problem.  Every choice writes identical
-    bytes; this one is the fast one."""
+    """Tile the final step over states and columns."""
     bl = 1
     while bl < low and bl * fan < 1024:
         bl *= 2
@@ -713,38 +525,6 @@ def _tile(fan: int, low: int, n: int):
         bc *= 2
     warps = max(1, min(8, (bl * fan * bc) // 512))
     return bl, bc, warps
-
-
-#: Whether the step loop carries the class minimum instead of the front.
-#: The recurrence closes in ``best`` alone -- see ``_step_best`` -- so the
-#: ``2^L`` front the reference writes every step exists only to be minimised
-#: away by the next one. The two resident buffers use ``2*LOW*4`` bytes per
-#: column instead of ``2*SIZE*4``, letting ``_layout`` fit up to ``FAN`` times
-#: as many columns in the same L2 budget. These are buffer sizes, not a
-#: measurement of physical cache or DRAM traffic.
-#:
-#: A candidate, so it is off by default and read per CALL, not at import:
-#: an A/B must be able to put both spellings on one tensor seconds apart in
-#: one process, which is the only way to measure either of them on a shared
-#: box.  It is a machine knob and never the answer -- both spellings return
-#: identical states and the identical ``sse`` float, which the tests pin.
-#: Measured 2026-09-19 at the shipping case (L=14, R=7, [1792, 1024],
-#: weighted, sparklina): best 3.34x wall / 3.98x work-per-joule over front,
-#: byte-identical, all of it from the width the smaller resident set earns
-#: (512 cols, 2 batches vs 32 and 32 -- the width-held control is 1.003x per
-#: joule).  ``docs/measurements/window-best-form-r7-2026-09-19.md``.  The
-#: default is unchanged: promoting this moves the shipping schedule, which
-#: only Rob prices (tessera#483).
-_BEST_FORM_ENV = "TESSERA_WINDOW_BEST_FORM"
-
-
-def _resolve_best_form() -> bool:
-    raw = os.environ.get(_BEST_FORM_ENV)
-    if raw is None or raw == "":
-        return False
-    if raw not in ("0", "1"):
-        raise ValueError(f"{_BEST_FORM_ENV}={raw!r} is not 0 or 1")
-    return raw == "1"
 
 
 def _tile_best(low: int, n: int):
@@ -810,27 +590,14 @@ def _resolve_tile_best(low: int, n: int):
     return bl, bc, warps
 
 
-def _layout(device, size: int, cols: int, chunk: int, resident: int = 0):
-    """``(nmax, width, descs)`` for one shape: how the columns are batched.
+def _layout(device, low: int, cols: int, chunk: int):
+    """Fit two fp32 buffers of class minima in the column budget.
 
-    ``width`` is set so both of the step loop's buffers stay in L2 across the
-    loop, which is what turns their traffic from DRAM into cache; ``descs`` is
-    one triple per batch -- its first column in the tensor, its first column
-    inside the chunk, and its width -- which the kernels read from the device
-    so that one captured graph replays for every batch.
-
-    ``resident`` is the per-column float count of one buffer, ``size`` under
-    the reference spelling and ``2^(L-R)`` under the best-form; it defaults to
-    ``size`` so the front-form call site reads as it always did.
+    Each descriptor holds the global column offset, the offset in the chunk,
+    and the number of columns in the batch.
     """
-    resident = resident or size
-    budget = _l2_budget(device)
     nmax = min(chunk, cols)
-    # ``resident`` is the per-column float count of EACH of the two buffers
-    # the step loop alternates between: a front under the reference spelling,
-    # a class minimum under the best-form.  The budget is unchanged; what
-    # changes is how many columns it holds.
-    width = max(1, min(budget // (2 * resident * 4), nmax))
+    width = max(1, min(_l2_budget(device) // (2 * low * 4), nmax))
     descs = []
     for start in range(0, cols, chunk):
         n = min(chunk, cols - start)
@@ -850,7 +617,7 @@ class _WindowPlan:
     stable enough to capture once and replay for every later call.
 
     Why a persistent plan at all (issue #94): every batch is the same
-    ``2 + steps`` launches at the same pointers, with only the three-integer
+    ``1 + steps`` launches at the same pointers, with only the three-integer
     descriptor moving, and the descriptor lives on the device so one capture
     covers every batch.  A call wide enough to run six batches used to
     capture inside itself, and keep nothing.  LDLQ makes the calls narrow
@@ -868,10 +635,10 @@ class _WindowPlan:
                  "bl", "bc", "warps", "scan_unroll", "grid", "cgrid", "bs",
                  "cbc", "owns_input", "tuples", "wrows", "table", "front_all",
                  "back", "cur", "nxt", "ctl", "desc", "batches", "graph",
-                 "done", "best_form", "bbl", "bbc", "bwarps", "bgrid", "bscan")
+                 "done", "bbl", "bbc", "bwarps", "bgrid")
 
     def __init__(self, *, device, rows, cols, arity, size, rate, chunk,
-                 has_weights, owns_input, best_form=False):
+                 has_weights, owns_input):
         import triton
 
         self.device, self.rows, self.cols = device, rows, cols
@@ -882,29 +649,24 @@ class _WindowPlan:
         self.low = low = size >> rate
         self.back_u8 = back_u8 = fan <= 256
 
-        self.best_form = best_form
-        # The best-form's two buffers are class-wide, so the same L2 budget
-        # holds FAN times as many columns.
-        resident = low if best_form else size
-        nmax, width, descs = _layout(device, size, cols, chunk, resident)
+        nmax, width, descs = _layout(device, low, cols, chunk)
         self.nmax, self.width = nmax, width
 
         self.front_all = torch.empty(nmax, size, dtype=torch.float32, device=device)
         self.back = torch.empty(nmax, steps, low,
                                 dtype=torch.uint8 if back_u8 else torch.int32,
                                 device=device)
-        self.cur = torch.empty(width, resident, dtype=torch.float32, device=device)
-        self.nxt = torch.empty(width, resident, dtype=torch.float32, device=device)
+        self.cur = torch.empty(width, low, dtype=torch.float32, device=device)
+        self.nxt = torch.empty(width, low, dtype=torch.float32, device=device)
 
         self.bl, self.bc, self.warps = _tile(fan, low, width)
         self.bbl, self.bbc, self.bwarps = _resolve_tile_best(low, width)
-        self.bscan = _resolve_scan_unroll(fan, self.bbl, self.bbc, self.bwarps)
-        self.scan_unroll = _resolve_scan_unroll(fan, self.bl, self.bc, self.warps)
+        self.scan_unroll = _resolve_scan_unroll()
         self.grid = (triton.cdiv(low, self.bl), triton.cdiv(width, self.bc))
         self.bgrid = (triton.cdiv(low, self.bbl), triton.cdiv(width, self.bbc))
-        self.bs = bs = min(resident, 1024)
+        self.bs = bs = min(low, 1024)
         self.cbc = cbc = max(1, 2048 // bs)
-        self.cgrid = (triton.cdiv(resident, bs), triton.cdiv(width, cbc))
+        self.cgrid = (triton.cdiv(low, bs), triton.cdiv(width, cbc))
 
         # A persistent plan ships the descriptors to the device once instead
         # of once per call: ``torch.tensor(descs, device=...)`` is a host
@@ -984,53 +746,24 @@ class _WindowPlan:
             self.table = vectors.float().to(self.device).contiguous()
 
     def one_batch(self):
-        """The exact batch: init, run the step loop, keep the last front."""
-        if self.best_form:
-            return self.one_batch_best()
-        step_kernel, _, init_kernel, copy_kernel = _kernels()[:4]
-        init_kernel[self.cgrid](self.cur, self.ctl, SIZE=self.size, BS=self.bs,
-                                BC=self.cbc, num_warps=4)
-        a, b = self.cur, self.nxt
-        for step in range(self.steps):
-            step_kernel[self.grid](
-                a, b, self.back, self.tuples,
-                self.tuples if self.wrows is None else self.wrows, self.table,
-                self.ctl, self.cols, self.steps, step, self.low,
-                ARITY=self.arity, FAN=self.fan, SIZE=self.size,
-                HAS_W=self.wrows is not None, BACK_U8=self.back_u8,
-                BL=self.bl, BC=self.bc, SCAN_UNROLL=self.scan_unroll,
-                num_warps=self.warps, enable_fp_fusion=False,
-            )
-            a, b = b, a
-        copy_kernel[self.cgrid](a, self.front_all, self.ctl, SIZE=self.size,
-                                BS=self.bs, BC=self.cbc, num_warps=4)
-
-    def one_batch_best(self):
-        """The same batch with the front substituted out of the recurrence.
-
-        ``steps + 1`` launches against the front form's ``steps + 2``: the
-        pinned start needs no scan (its class minimum is closed form), the
-        middle steps carry ``best``, and the last one writes the front the
-        epilogue is defined on -- straight into ``front_all``, so there is no
-        copy kernel either.
-        """
-        _, _, _, _, init_best, step_best, final_best = _kernels()
-        init_best[self.cgrid](self.cur, self.back, self.ctl, self.steps,
-                              LOW=self.low, BACK_U8=self.back_u8,
-                              BS=self.bs, BC=self.cbc, num_warps=4)
+        """Carry class minima between steps. Write full state costs once at the end."""
+        kernels = _kernels()
+        kernels.init[self.cgrid](self.cur, self.back, self.ctl, self.steps,
+                                 LOW=self.low, BACK_U8=self.back_u8,
+                                 BS=self.bs, BC=self.cbc, num_warps=4)
         a, b = self.cur, self.nxt
         for step in range(self.steps - 1):
-            step_best[self.bgrid](
+            kernels.step[self.bgrid](
                 a, b, self.back, self.tuples,
                 self.tuples if self.wrows is None else self.wrows, self.table,
                 self.ctl, self.cols, self.steps, step, step + 1, self.low,
                 ARITY=self.arity, FAN=self.fan, RATE=self.rate,
                 HAS_W=self.wrows is not None, BACK_U8=self.back_u8,
-                BL=self.bbl, BC=self.bbc, SCAN_UNROLL=self.bscan,
+                BL=self.bbl, BC=self.bbc, SCAN_UNROLL=self.scan_unroll,
                 num_warps=self.bwarps, enable_fp_fusion=False,
             )
             a, b = b, a
-        final_best[self.grid](
+        kernels.final[self.grid](
             a, self.front_all, self.tuples,
             self.tuples if self.wrows is None else self.wrows, self.table,
             self.ctl, self.cols, self.steps - 1, self.low,
@@ -1101,20 +834,15 @@ def _plan_for_call(*, device, rows, cols, arity, size, rate, chunk, has_weights)
     that rule went.
     """
     forced = _resolve_graph()
-    best_form = _resolve_best_form()
     plans, seen = _window_maps()
-    # ``best_form`` is in the key because it changes the buffer shapes and the
-    # ``width`` they admit: a cached plan built under the other spelling would
-    # replay the wrong graph, and an A/B flips this knob inside one process.
     key = (device, rows, cols, arity, size, rate, chunk, has_weights,
-           _L2_BUDGET, os.environ.get(_SCAN_UNROLL_ENV, ""), best_form,
+           _L2_BUDGET, os.environ.get(_SCAN_UNROLL_ENV, ""),
            os.environ.get(_BEST_TILE_ENV, ""))
 
     def fresh(owns):
         return _WindowPlan(device=device, rows=rows, cols=cols, arity=arity,
                            size=size, rate=rate, chunk=chunk,
-                           has_weights=has_weights, owns_input=owns,
-                           best_form=best_form)
+                           has_weights=has_weights, owns_input=owns)
 
     if forced is False:
         # Ahead of the lookup on purpose: ``0`` is the eager control, and a
@@ -1170,7 +898,7 @@ def viterbi_window_fused(targets, vectors, window_bits: int, rate: int,
     """
     import triton
 
-    traceback_kernel = _kernels()[1]
+    traceback_kernel = _kernels().traceback
     device = targets.device
     rows, cols = targets.shape
     size, arity = vectors.shape
@@ -1178,16 +906,7 @@ def viterbi_window_fused(targets, vectors, window_bits: int, rate: int,
     low = size >> rate
 
     if steps == 0 or cols == 0:
-        # An empty problem, and the reference answers it without a trellis:
-        # both its loops are over an empty range, so it returns an empty
-        # states and an sse of exactly 0.0.  Return the same and launch
-        # nothing.  The front form survived reaching the machine here by
-        # luck -- its init writes a front the step loop then skips -- but
-        # ``_init_best`` stores back step 0 into a back of shape
-        # ``[nmax, 0, LOW]``, and ``_final_best`` would read step -1, which
-        # is an illegal access and not a wrong number.  Answering above the
-        # plan covers both spellings and both graph modes, and touches no
-        # call that has work to do.
+        # Empty inputs have no initial predecessor or final branch cost.
         return (torch.empty(steps, cols, dtype=torch.long, device=device),
                 0.0 if want_sse else None)
 

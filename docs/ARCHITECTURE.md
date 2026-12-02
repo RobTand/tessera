@@ -6208,11 +6208,14 @@ throughput of fused `B=8` (`docs/measurements/tessera486-fused-lut-2026-09-15.md
 The fused window Viterbi computes tile offsets and stride products in signed
 64-bit arithmetic. A column's traceback stride is `steps * low` elements (e.g.
 at `L=16, R=4`, column 256 × 8,388,608 bytes reaches `2^31`).
-The fused window body is tiled over an L2-bounded column width
-(`window_viterbi._layout`, width 32 at L=14), so a wider call there is more
-tiles of the same width and the gain is per-call overhead only; the numbers
-are in `docs/measurements/tessera385-batched-ldlq-2026-09-06.md`. Two things
-the batch made necessary: the per-(block, rate) column index is computed once
+The fused window Viterbi always uses best-form (#483). Each step carries one
+fp32 minimum per predecessor class and column. Only the last step writes the
+full state costs. The L2 budget fits two buffers of `2^(L-R)` floats per column.
+At L=14 and R=7 on GB10, this raised the batch width from 32 to 512 columns.
+The measured encode was 3.34× faster and did 3.98× as much work per joule,
+with identical states and SSE. [R7 measurement](measurements/window-best-form-r7-2026-09-19.md)
+
+The batch made two changes necessary. The encoder computes the per-(block, rate) column index once
 from the schedule instead of a `torch.nonzero` sync per block per pass, and a
 wide window call now keeps a persistent plan like a narrow one -- under the
 old six-batch rule every batched LDLQ block would have captured a fresh graph
