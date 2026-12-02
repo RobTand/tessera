@@ -32,7 +32,7 @@ __device__ float decode(uint8_t code, float s, float a) {
 template<int K>
 __global__ void quantize_pairs(const __nv_bfloat16 *x, uint8_t *q, uint8_t *sf,
                                float *globals, int rows, int terms) {
-    constexpr int lanes = 512, pairs = K/(2*lanes);
+    constexpr int lanes = K == 1024 ? 512 : 1024, pairs = K/(2*lanes);
     const int lane = threadIdx.x;
     float lo[pairs], hi[pairs], peak = 0;
     #pragma unroll
@@ -64,8 +64,11 @@ __global__ void quantize_pairs(const __nv_bfloat16 *x, uint8_t *q, uint8_t *sf,
             uint8_t l = encode(lo[j], s, a), h = encode(hi[j], s, a);
             q[index] = l | (h<<4);
             if (term+1 < terms) {
-                lo[j] -= decode(l, s, a);
-                hi[j] -= decode(h, s, a);
+                float magnitude = decode(lane%8, s, a);
+                float low = __shfl_sync(FULL, magnitude, l & 7, 8);
+                float high = __shfl_sync(FULL, magnitude, h & 7, 8);
+                lo[j] -= l & 8 ? -low : low;
+                hi[j] -= h & 8 ? -high : high;
                 peak = fmaxf(peak, fmaxf(fabsf(lo[j]), fabsf(hi[j])));
             }
         }
@@ -140,7 +143,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> quantize(at::Tensor x, int64_t te
     auto input = reinterpret_cast<const __nv_bfloat16*>(x.data_ptr());
     if (k == 1024 || k == 4096) {
         auto kernel = k == 1024 ? quantize_pairs<1024> : quantize_pairs<4096>;
-        kernel<<<rows, 512, 0, stream>>>(input, q.data_ptr<uint8_t>(), sf.data_ptr<uint8_t>(),
+        kernel<<<rows, k == 1024 ? 512 : 1024, 0, stream>>>(input, q.data_ptr<uint8_t>(), sf.data_ptr<uint8_t>(),
                                           a.data_ptr<float>(), rows, terms);
     } else {
         quantize_row<<<rows, THREADS, k*sizeof(float), stream>>>(input, q.data_ptr<uint8_t>(),
