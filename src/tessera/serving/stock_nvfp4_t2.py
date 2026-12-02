@@ -1,10 +1,9 @@
 """Bind the inspected stock NVFP4 expert method before vLLM shuffles its weights."""
+from __future__ import annotations
+
 from dataclasses import dataclass
 from functools import wraps
 
-import torch
-
-from ..multi_term_nvfp4 import _extension
 from .backend import probed_platform_token
 from .stock_interface import InspectedInterface, import_modules, match_modules, signature_parameters
 
@@ -22,20 +21,6 @@ _IMAGE = InspectedInterface("IMG-N", (
     "f8defdd0f8aa1f7a4cb68aca64f9d8e737eb9c65f00fa2d66571704aa1532916",
     "228494efab185ee17374f762874f4c8b9a26aac9decfa8c906ce38446e0de51a",
 ))
-_SYMBOL = "tessera::stock_nvfp4_routed_moe_t2"
-_LIBRARIES = {}
-
-
-@torch.library.custom_op(_SYMBOL, mutates_args={"calls", "stages"}, device_types="cuda")
-def _run(x: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor, w13: list[torch.Tensor],
-         w2: list[torch.Tensor], padding: torch.Tensor, calls: torch.Tensor,
-         stages: torch.Tensor | None) -> torch.Tensor:
-    return _LIBRARIES[x.device](x, ids, weights, *w13, *w2, 2, padding, calls, stages)
-
-
-@_run.register_fake
-def _fake(x, ids, weights, w13, w2, padding, calls, stages):
-    return torch.empty_like(x)
 
 
 @dataclass
@@ -54,11 +39,13 @@ class Binding:
 
     @staticmethod
     def launch_identity():
-        return dict(symbol=_SYMBOL, decoder="stock_nvfp4_multi_term_t2",
+        return dict(symbol="tessera::stock_nvfp4_routed_moe_t2", decoder="stock_nvfp4_multi_term_t2",
                     activation_contract="e2m1_group16_ue4m3_dynamic_t2", num_terms=2)
 
 
 def _plane(tensor, shape, dtype, device):
+    import torch
+
     return (isinstance(tensor, torch.Tensor) and tensor.shape == shape and tensor.dtype == dtype
             and tensor.device == device and tensor.is_contiguous() and not tensor.is_neg()
             and tensor.data_ptr() % 16 == 0)
@@ -66,6 +53,8 @@ def _plane(tensor, shape, dtype, device):
 
 def prepare(method, layer, runner):
     """Return the binding, or leave all stock parameters available for stock conversion."""
+    import torch
+
     m = method.moe
     if (runner is None or runner.routed_experts is not layer or runner.shared_experts is not None
             or method.use_a16 or method.group_size != 16 or m.in_dtype != torch.bfloat16
@@ -104,7 +93,14 @@ def prepare(method, layer, runner):
         if not torch.all(torch.isfinite(inverse) & (inverse > 0)):
             return None
         weights.append((q, s.view(torch.uint8), inverse[:, None].expand(e, rows)))
-    _LIBRARIES[dev] = _extension(dev).routed_moe
+    from .stock_nvfp4_native import bind
+
+    try:
+        bind(dev)
+    except (ImportError, OSError, RuntimeError) as exc:
+        import logging
+        logging.getLogger(__name__).warning("Stock NVFP4 T2 library unavailable: %s", exc)
+        return None
     return Binding(*weights, torch.empty(0, dtype=torch.bool, device=dev),
                    torch.empty(0, dtype=torch.int64, device=dev))
 
@@ -135,6 +131,7 @@ def install():
                ("self", "layer", "x", "topk_weights", "topk_ids", "shared_experts", "shared_experts_input")
             or not isinstance(cls.is_monolithic, property)):
         return False
+    from .stock_nvfp4_native import run
     from vllm.config import get_current_vllm_config
     from vllm.forward_context import get_forward_context
 
@@ -149,7 +146,7 @@ def install():
                 raise ValueError("stock NVFP4 T2 cannot execute shared experts")
             b = self.stock_t2
             pad = get_forward_context().is_padding
-            output = _run(x, topk_ids, topk_weights, b.w13, b.w2,
+            output = run(x, topk_ids, topk_weights, b.w13, b.w2,
                           b.no_padding if pad is None else pad[:x.shape[0]], b.calls, b.stages)
             layer.tessera_stock_launch = b.launch_identity()
             return output

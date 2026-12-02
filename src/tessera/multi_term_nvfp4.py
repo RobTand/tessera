@@ -1,14 +1,11 @@
 """Group-16 NVFP4 residual terms for one 16-row Blackwell MMA tile."""
-from functools import cache
-from pathlib import Path
 
 import torch
 
 from .alphabet import E2M1_VALUES
-from .serving.backend import offload_flags, probed_platform_token
+from .serving.stock_nvfp4_native import ROUTE_CAPACITIES as _CAPACITIES, extension as _extension
 
 _PEAK = 6 * torch.finfo(torch.float8_e4m3fn).max
-_CAPACITIES = (16, 8, 4, 4)
 _FP32_MAX = torch.finfo(torch.float32).max
 
 
@@ -100,25 +97,6 @@ def dequantize_nvfp4_multi_term(q, sf, a_global, *, dtype=torch.float32):
         raise ValueError("q, sf or a_global has an invalid shape or dtype")
     decoded = _decode(q, sf, dtype) / a_global.to(dtype).unsqueeze(-1)
     return decoded.clamp(-torch.finfo(dtype).max, torch.finfo(dtype).max).sum(0)
-
-
-def _extension(device=None):
-    token = probed_platform_token(device, torch)
-    if token not in ("sm_120", "sm_121"):
-        raise ValueError(f"{token} cannot run multi-term NVFP4. It requires sm_120a or sm_121a")
-    return _load(token)
-
-
-@cache
-def _load(token):
-    from torch.utils.cpp_extension import load
-
-    suffix = "" if token == "sm_121" else "_sm120"
-    name = f"tessera_multi_term_nvfp4{suffix}"
-    return load(name, [str(Path(__file__).parent / "serving/csrc/multi_term_nvfp4.cu")],
-                extra_cuda_cflags=["-O3", "--fmad=false",
-                                   *(f"-DROUTES_T{t}={routes}" for t, routes in enumerate(_CAPACITIES, 1)),
-                                   *offload_flags(token, joined=True, arch_specific=True)])
 
 
 def quantize_nvfp4_multi_term_cuda(x, num_terms):
