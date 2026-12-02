@@ -14,6 +14,7 @@ so the tests do not depend on the CUDA extension building.
 
 import dataclasses
 import inspect
+import re
 import sys
 from pathlib import Path
 from unittest.mock import patch
@@ -305,6 +306,78 @@ def test_window_gemm_e4m3_launch_dispatch_fp16_vs_native(monkeypatch):
         val_prepared(torch.zeros(16, 32, dtype=torch.bfloat16))
     meta = launch.call_args.kwargs
     assert meta["FP8"] is False and meta["FP8_AS_F16"] is False
+
+
+@pytest.mark.parametrize("operand", ["x", "table", "a_scale"])
+def test_dense_refuses_overlapping_out(operand):
+    unit = _make(16, 16, (4,) * 16, device="cpu")[0]
+    prepared = wg.prepare_window_gemm(unit)
+    x = torch.ones(1, 16, dtype=torch.bfloat16)
+    scale = None
+    if operand == "a_scale":
+        prepared = dataclasses.replace(prepared, family="e4m3")
+        x = x.to(torch.float8_e4m3fn)
+        scale = torch.ones(1)
+    plane = {"x": x, "table": prepared.table, "a_scale": scale}[operand]
+    backing = torch.ones(plane.nbytes + 32, dtype=torch.uint8)
+    view = backing[4:4 + plane.nbytes].view(plane.dtype).view_as(plane).copy_(plane)
+    if operand == "table":
+        prepared = dataclasses.replace(prepared, table=view)
+    elif operand == "x":
+        x = view
+    else:
+        scale = view
+    out = backing[:32].view(torch.bfloat16).reshape(1, 16)
+    before = backing.clone()
+    with patch.object(wg._window_gemm_kernel, "run") as launch:
+        with pytest.raises(GrammarError, match=f"out overlaps {operand}"):
+            prepared(x, a_scale=scale, out=out)
+    launch.assert_not_called()
+    assert torch.equal(backing, before)
+
+
+@pytest.mark.parametrize("mode", ["dense", "preserve", "reduce", "route_input"])
+def test_window_row_products_fit_int64(mode):
+    """Check the compiled products for row 32768 at stride 65536."""
+    import triton
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler import ASTSource
+    from tessera import window_gemm_grouped as wgg
+
+    const = dict(L=L, TILE=wg.TILE_ROWS, BM=16, BN=16, BK=16, FP8=False, FP8_AS_F16=False)
+    if mode == "dense":
+        kernel = wg._window_gemm_kernel
+        types = "*i32 *bf16 *u8 *u8 *bf16 *bf16 *fp32 *fp32 *i32 *i32"
+        const.update(HAS_INIT=False)
+    else:
+        kernel = wgg._grouped_window_gemm_kernel
+        out_type = "*bf16" if mode == "preserve" else "*fp32"
+        types = (f"*i32 *bf16 *u8 *u8 *bf16 {out_type} *fp32 *fp32 *fp32 *i32 *i32 "
+                 "*i32 *i32 *i32 *i64 *i32 *i32 *i64 *i32")
+        const.update(PRESERVE=mode == "preserve", ROUTE_INPUT=mode == "route_input",
+                     MUL_WEIGHT=True, ROUND_ROUTES=False)
+    signature = dict(zip(kernel.arg_names, types.split()))
+    signature.update({k: "i32" for k in kernel.arg_names if k not in signature})
+    signature.update(e4m3_lut_ptr="*fp16", **dict.fromkeys(const, "constexpr"))
+    # Keep rows and cols as independent int32 arguments, as in the live launch.
+    target = None if torch.cuda.is_available() else GPUTarget("cuda", 120, 32)
+    ir = triton.compile(ASTSource(kernel, signature, const), target=target).asm["ttir"]
+    header = ir.split("tt.func public", 1)[1].splitlines()[0]
+    args = re.findall(r"(%[\w.-]+): ", header)
+    widths = {}
+    for stride in ("rows", "cols"):
+        values = {args[kernel.arg_names.index(stride)]}
+        products = []
+        for line in ir.splitlines():
+            op = re.search(r"(%[\w.]+) = ([\w.]+) (.*?) : (\S+)", line)
+            if op and values.intersection(re.findall(r"%[\w.]+", op[3])):
+                if op[2] in {"tt.splat", "arith.extsi", "arith.extui", "tt.broadcast"}:
+                    values.add(op[1])
+                elif op[2] == "arith.muli":
+                    products.append(op[4])
+        widths[stride] = products
+    assert all(ts and all(t.rstrip(">").endswith("i64") for t in ts) for ts in widths.values()), (
+        f"{mode} stride products at 2^31: {widths}")
 
 
 @cuda
