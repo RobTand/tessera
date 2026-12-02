@@ -1242,7 +1242,7 @@ def test_native_decode_negative_view(field):
 
 
 @cuda
-def test_native_window_alias_precedes_negative_view():
+def test_native_gemv_alias_precedes_negative_view():
     kg = _kg()
     body = torch.zeros(1, 2, dtype=torch.uint8, device="cuda")
     unit = kg.prepare_value_unit(body, (4, 4), L, torch.ones(1 << L, device="cuda"))
@@ -1252,6 +1252,14 @@ def test_native_window_alias_precedes_negative_view():
         kg._ext().window_gemv(rep.words, items, rep.tile_words, rep.perm, unit.table,
                               unit.scale._neg_view(), body.to(torch.bfloat16), unit.scale.view(1, 1),
                               L, unit.plan.rpl, unit.plan.warps, unit.plan.blocks, cap, 0)
+
+
+@cuda
+def test_native_decode_alias_precedes_negative_view():
+    kg = _kg()
+    body = torch.zeros(1, 2, dtype=torch.uint8, device="cuda")
+    rep = kg.repack_window_body(body, (4, 4))
+    table = torch.ones(1 << L, device="cuda", dtype=torch.bfloat16)
     with pytest.raises(RuntimeError, match="^out overlaps of_state"):
         kg._ext().window_decode(rep.words, rep.tile_words, rep.n_tiles, rep.runs.cpu(), rep.perm,
-                                unit.table._neg_view(), L, unit.table[:2].view(1, 2))
+                                table._neg_view(), L, table[-2:].view(1, 2))
