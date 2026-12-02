@@ -821,6 +821,64 @@ def fragment_hashes() -> dict:
             payloads["rdna_restored_body"] = b"".join(pack_body(plane, rates) for plane in codes)
             for key, payload in payloads.items():
                 result[label + "/" + key] = hashlib.sha256(payload).hexdigest()
+    result.update(fragment_a4_hashes())
+    return result
+
+
+def fragment_a4_hashes() -> dict:
+    """Compare resident W4A4 row pairs and scales to the serialized unit."""
+    from dataclasses import replace
+    from tessera.compact_prep import WindowLutUnit
+    from tessera.decode import decode_codes_mixed
+    from tessera.encode import encode_unit
+    from tessera.export import _plan_for
+    from tessera.kernel_window_gemv import repack_window_body
+    from tessera.lane_planes import lut_scale_bytes, pack_scale_nibbles
+    from tessera.planes import PlaneKind
+    from tessera.rdna_fragment_wire_a4 import decode_a4_fragment, prepared_bytes, repack_a4_stack, resident_bytes
+    from tessera.stock import e2m1_nibbles
+    from tessera.unit_artifact import build_unit_artifact, parse_unit_artifact, parse_unit_metadata
+    from tessera.wire import pack_body
+
+    grid, q256, rows, cols = tuple_grid(E2M1_GRID, 2), 512, 128, 256
+    recipe = wire_recipe(grid, q256)
+    rates, _ = _plan_for(grid, q256, cols, recipe.body)
+    units, references, bodies = [], [], []
+    for seed in (41, 42):
+        weight = torch.randn(rows, cols, generator=torch.Generator().manual_seed(seed)) * .02
+        unit = encode_unit(weight, grid, rates, completion=0, body=recipe.body, span=recipe.span,
+                           scale_plane=recipe.scale_plane, window_bits=recipe.window_bits,
+                           window_seed=recipe.window_seed, window_sigma=recipe.window_sigma, scale_refit=2)
+        _, _, blob = build_unit_artifact(unit, "fragment-a4", grid, q256 * grid.arity)
+        parsed = parse_unit_artifact(blob)
+        u = parsed.unit
+        bodies.append(parse_unit_metadata(blob).chunks[PlaneKind.BODY])
+        units.append(WindowLutUnit(repack_window_body(u.body_bits, u.rates), u.window_codes.byte(),
+                                   pack_scale_nibbles(u.scale_refine, rows, cols), lut_scale_bytes(u.scale_lut, "cpu"),
+                                   u.scale_global, u.window_bits, rows, cols, grid.arity, u.half, None, 0))
+        nibbles = e2m1_nibbles(decode_codes_mixed(u, parsed.forests, parsed.code), parsed.grid)
+        scales = u.scale_lut[u.scale_refine.long()].reshape(rows, -1)
+        references.append(torch.cat((nibbles, scales), dim=1).numpy().tobytes())
+
+    result = {}
+    for group, count in (("gate_up", 2), ("down", 1)):
+        label = f"fragment-a4-{group}/"
+        wire = repack_a4_stack([units[:count]], tables_per_expert=1)
+        result[label + "rdna_a4_resident_bytes"] = prepared_bytes(wire)
+        result[label + "rdna_a4_priced_bytes"] = resident_bytes(
+            rows, rates, projection_group=group, window_bits=wire.window_bits, tables_per_expert=1)
+        decoded = decode_a4_fragment(wire)[0]
+        packed = wire.scale_plane[0].permute(1, 2, 0, 3).flatten(2)
+        indices = torch.stack((packed >> 4, packed & 15), dim=-1).flatten(2)[:, :, :rows]
+        scales = wire.scale_lut[0, torch.arange(count)[:, None, None], indices.long()]
+        scales = scales[:, wire.kperm[0].argsort()].transpose(1, 2)
+        identity = torch.arange(1 << wire.window_bits).byte().reshape(1, 1, -1)
+        digits = decode_a4_fragment(replace(wire, tables=identity))[0]
+        body_codes = ((digits[:, 0::2] << 4) | digits[:, 1::2]) & ((1 << torch.tensor(rates)) - 1)
+        payloads = {"rdna_a4_decode": torch.cat((decoded, scales), dim=-1).numpy().tobytes(),
+                    "reference": b"".join(references[:count]), "body": b"".join(bodies[:count]),
+                    "rdna_a4_restored_body": b"".join(pack_body(b, rates) for b in body_codes)}
+        result.update({label + key: hashlib.sha256(value).hexdigest() for key, value in payloads.items()})
     return result
 
 

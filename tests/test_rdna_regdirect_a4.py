@@ -1,0 +1,451 @@
+"""Compare the RDNA W4A4 fragment to the original column streams and scale plane."""
+from dataclasses import replace
+from pathlib import Path
+import os
+import subprocess
+from types import SimpleNamespace
+
+import pytest
+
+from tessera.errors import GrammarError
+
+
+@pytest.fixture
+def rd():
+    import tessera.rdna_regdirect_a4 as module
+    return module
+
+
+def test_byte_price(rd):
+    rates = [1] * 16 + [8] * 16
+    # Two tiles, three experts, two projections and two K groups.
+    planes = 2 * 3 * 2 * (64 * 9 + 2 * (32 + 32))
+    indices = 4 * 3 * (2 * 2 + 1) + 8 * 4
+    for te in (0, 1, 3):
+        for nt in (1, 2):
+            assert rd.resident_bytes(66, rates, projection_group="gate_up", window_bits=14,
+                                     experts=3, table_experts=te, tables_per_expert=nt) == (
+                planes + indices + 3 * 2 * (16 + 4) + te * nt * 16384)
+
+
+@pytest.mark.parametrize("field,value,match", [
+    ("rows", 1, "rows"), ("rows", 1.5, "rows"), ("rates", (1,) * 17, "16"),
+    ("rates", (2,) * 15 + (3,), "16"), ("rates", (9,) * 16, "rate"),
+    ("rates", (1.5,) * 16, "rate"), ("window_bits", 15, "window"),
+    ("projection_group", "gate", "projection"), ("experts", 0, "expert"),
+    ("tables_per_expert", 2, "table"), ("table_experts", 2, "table")])
+def test_price_refusals(rd, field, value, match):
+    args = dict(rows=16, rates=(1,) * 16, projection_group="down", window_bits=10)
+    args[field] = value
+    with pytest.raises(GrammarError, match=match):
+        rd.resident_bytes(**args)
+
+
+def test_launch_geometry(rd, tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    exe = tmp_path / "launch_shape"
+    subprocess.run([os.environ.get("CXX", "c++"), "-std=c++17", "-x", "c++", "-I", root / "src/tessera/serving/csrc",
+                    root / "tests/csrc/test_rdna_regdirect_a4.hip", "-o", exe], check=True)
+    subprocess.run([exe], check=True)
+
+
+def sample(steps, n=134, l=14, seed=1):
+    torch = pytest.importorskip("torch")
+    from tessera.compact_prep import WindowLutUnit
+    from tessera.decode import replay_window
+    from tessera.lane_planes import pack_scale_nibbles
+    from window_pack_reference import pack_bitstream
+
+    rng = torch.Generator().manual_seed(seed)
+    k = 16 * len(steps)
+    rates = tuple(r for r in steps for _ in range(16))
+    body = torch.stack([torch.randint(1 << r, (n // 2,), generator=rng) for r in rates], -1)
+    initial = torch.randint(1 << l, (k,), generator=rng)
+    tab = torch.randint(256, (1 << l,), dtype=torch.uint8, generator=rng)
+    scales = torch.randint(16, (n, len(steps)), generator=rng)
+    lut = torch.arange(0x30, 0x40, dtype=torch.uint8)
+    unit = WindowLutUnit(pack_bitstream(body, rates), tab, pack_scale_nibbles(scales, n, k),
+                         lut, 0.5 * seed, l, n, k, 2, 16, initial.int(), 0)
+    pairs = torch.cat([tab[replay_window(b, l, r, s)] for r, b, s in
+                       zip(steps, body.split(16, -1), initial.split(16))], -1)
+    codes = torch.stack((pairs >> 4, pairs & 15), 1).reshape(n, k)
+    return unit, codes, lut[scales]
+
+
+@pytest.mark.parametrize("l", range(10, 15))
+def test_all_rates_and_physical_storage(rd, l):
+    torch = pytest.importorskip("torch")
+    first = (7, 1, 8, 3, 5, 2, 6, 4, 1)
+    a, wa, sa = sample(first, l=l)
+    b, wb, sb = sample(tuple(reversed(first)), l=l, seed=2)
+    for distinct in (False, True):
+        u = replace(a, codes=a.codes ^ 0xff) if distinct else a
+        v = replace(b, codes=b.codes ^ 0xff) if distinct else b
+        wire = rd.repack_a4_stack([(a, u), (b, v)], tables_per_expert=1 + distinct)
+        assert torch.equal(rd.decode_a4_fragment(wire), torch.stack([
+            torch.stack((w, w ^ (15 if distinct else 0))) for w in (wa, wb)]))
+        assert wire.kperm[0].tolist() == sorted(range(len(first)), key=first.__getitem__)
+        for e, scale in enumerate((sa, sb)):
+            for p in range(2):
+                packed = wire.scale_plane[e, :, p].transpose(0, 1).reshape(len(first), -1)
+                plane = torch.stack((packed >> 4, packed & 15), -1).flatten(1)[:, :a.rows]
+                assert torch.equal(wire.scale_lut[e, p][plane.long()], scale.T[wire.kperm[e].long()])
+        opts = dict(projection_group="gate_up", window_bits=l, tables_per_expert=1 + distinct)
+        rates = [a.rep.rates, b.rep.rates]
+        physical = sum(t.untyped_storage().nbytes() for t in wire.planes())
+        assert rd.prepared_bytes(wire) == rd.resident_bytes(a.rows, rates, **opts) == physical
+        assert rd.resident_bytes(a.rows, rates, table_experts=0, **opts) == physical - wire.tables.nbytes
+    one = rd.repack_a4_unit(a)
+    shared = rd.repack_a4_stack([(a,), (a,)], tables=one.tables)
+    assert shared.tables.data_ptr() == one.tables.data_ptr()
+    assert rd.prepared_bytes(one, shared) == rd.prepared_bytes(one) + rd.prepared_bytes(shared) - one.tables.nbytes
+
+
+def test_serialized_window(rd):
+    torch = pytest.importorskip("torch")
+    from tessera.compact_prep import parse_compact_wire
+    from tessera.decode import replay_window
+    from tessera.unit_artifact import _window_unit
+    from window_lut_reference import prepare_reference, window_blob
+
+    disk = parse_compact_wire(window_blob(512, rows=128, cols=256), "cpu")
+    unit = prepare_reference(disk)
+    src = _window_unit(disk.metadata, "cpu").unit
+    pairs = src.window_codes.long()[replay_window(src.body_bits, 14, 4)]
+    codes = torch.stack((pairs >> 4, pairs & 15), 1).reshape(128, 256).byte()
+    assert torch.equal(rd.decode_a4_fragment(rd.repack_a4_unit(unit))[0, 0], codes)
+
+
+def test_api_validation_and_loader(rd, monkeypatch):
+    torch = pytest.importorskip("torch")
+    from tessera import rdna_quant
+    unit, _, _ = sample((3,), n=2)
+    for field, value in [("arity", 1), ("half", 32), ("initial_state", torch.full((16,), 1 << 14)),
+                         ("codes", unit.codes.float()), ("scale_plane", unit.scale_plane[:0]),
+                         ("scale_lut", unit.scale_lut[:2])]:
+        with pytest.raises(GrammarError, match=field):
+            rd.repack_a4_unit(replace(unit, **{field: value}))
+    down, gu = rd.repack_a4_unit(unit), rd.repack_a4_stack([(unit, unit)])
+    x, s = torch.zeros(1, 8, dtype=torch.uint8), torch.zeros(1, 1, dtype=torch.uint8)
+    with monkeypatch.context() as guard:
+        guard.setattr(rd, "_extension", lambda *_: pytest.fail("loaded before validation"))
+        for invalid in (0, -1, float("nan"), float("inf")):
+            with pytest.raises(GrammarError, match="input_global"):
+                rd.dense(down, x, s, input_global=invalid)
+            with pytest.raises(GrammarError, match="swiglu_limit"):
+                rd.dense_gate_up(gu, x, s, limit=invalid)
+        for bad_x, bad_s in ((x.float(), s), (x[:, :-1], s), (x, s.float()), (x, s[:0])):
+            with pytest.raises(GrammarError, match="activat"):
+                rd.dense(down, bad_x, bad_s)
+    monkeypatch.delenv("TESSERA_LOAD_BUILT", raising=False)
+    with pytest.raises(ValueError, match="ROCm"):
+        rd.dense(down, x, s)
+    monkeypatch.setattr(torch.version, "hip", "7.1")
+    monkeypatch.setattr(rdna_quant, "probed_platform_token", lambda *_: "gfx1100")
+    faux = SimpleNamespace(is_cuda=True, device="cuda:0")
+    with pytest.raises(ValueError, match="gfx1100"):
+        rd._extension(faux)
+    monkeypatch.setattr(rdna_quant, "probed_platform_token", lambda *_: "gfx1151")
+    monkeypatch.setattr(rdna_quant, "_load", lambda *args: args)
+    assert rd._extension(faux) == ("gfx1151", ("rdna_regdirect_a4.cu", "rdna_regdirect_a4.cuh"),
+                                   ("-ffp-contract=off",))
+
+
+def live():
+    torch = pytest.importorskip("torch")
+    from tessera.rdna_quant import probed_platform_token
+    if not torch.version.hip or not torch.cuda.is_available() or probed_platform_token(0, torch) not in {"gfx1151", "gfx1201"}:
+        pytest.skip("requires a gfx1151 or gfx1201 ROCm device")
+    return torch
+
+
+def e2m1(nib):
+    import torch
+    mag = torch.tensor([0., .5, 1., 1.5, 2., 3., 4., 6.], device=nib.device)[(nib & 7).long()]
+    return torch.where(nib < 8, mag, -mag)
+
+
+def test_gfx1201_gfx1151_entry_points(rd):
+    torch = live()
+    from tessera.rdna_quant import e2m1_group16_ue4m3_static
+    from tessera.compact_prep import parse_compact_wire
+    from window_lut_reference import prepare_reference, window_blob
+
+    source = prepare_reference(parse_compact_wire(window_blob(512, rows=128, cols=256), "cpu"))
+    wire = rd.repack_a4_unit(source)
+    assert torch.equal(rd.dump(wire.to("cuda")).cpu(), rd.decode_a4_fragment(wire))
+    steps = (8, 1, 7, 3, 4, 2, 6, 5)
+    pairs = [sample(steps, n=70, seed=i) for i in (1, 2, 3, 4)]
+    m, k, top = 37, len(steps) * 16, 2
+    from tessera.rdna_quant import probed_platform_token
+    rdna3 = probed_platform_token(0, torch) == "gfx1151"
+    if rdna3:
+        pairs = [(replace(u, codes=u.codes & 0x77), w & 7, sb) for u, w, sb in pairs]
+    x = ((torch.arange(m * k, device="cuda").reshape(m, k) % 13 - 6) * .5).half()
+    ac, sc = e2m1_group16_ue4m3_static(x.abs() if rdna3 else x, 2.)
+    a = e2m1(torch.stack((ac & 15, ac >> 4), -1).flatten(1)).cpu()
+    a *= sc.view(torch.float8_e4m3fn).float().repeat_interleave(16, 1).cpu()
+    def dots(case):
+        u, nib, sb = case
+        w = e2m1(nib) * sb.view(torch.float8_e4m3fn).float().repeat_interleave(16, 1)
+        return (a @ w.T) * (u.global_scale / 2.)
+    def activate(gate, up):
+        g = gate.bfloat16().cuda().float().clamp(max=1.75)
+        u = up.bfloat16().cuda().float().clamp(-1.75, 1.75)
+        return ((g / (1 + (-g).exp())) * u).bfloat16().cpu()
+    ids = torch.tensor([[0, 1] if i % 4 else [0, 0] for i in range(m)])
+    rw = torch.linspace(.125, .5, m * top).reshape(m, top)
+    routes = rd.route(ids.cuda(), rw.cuda(), 2)
+    order = ids.flatten().argsort(stable=True)
+    projections = [dots(s) for s in pairs]
+    down = rd.repack_a4_unit(pairs[0][0]).to("cuda")
+    gu = rd.repack_a4_stack([(pairs[0][0], pairs[1][0])]).to("cuda")
+    assert torch.equal(rd.dense(down, ac, sc, input_global=2.).cpu(), projections[0].bfloat16())
+    acts = [activate(*projections[i:i+2]) for i in (0, 2)]
+    # At 33 rows the last BM=32 item has one live row and a whole padded M tile.
+    for rows in (16, 33, m):
+        actual = rd.dense_gate_up(gu, ac[:rows], sc[:rows], input_global=2., limit=1.75)
+        assert torch.equal(actual.cpu(), acts[0][:rows])
+    gu = rd.repack_a4_stack([(pairs[i][0], pairs[i+1][0]) for i in (0, 2)]).to("cuda")
+    down = rd.repack_a4_stack([(pairs[i][0],) for i in (0, 2)]).to("cuda")
+    expected = torch.stack([acts[ids.flatten()[f]][f // top] for f in order])
+    assert torch.equal(rd.routed_gate_up(gu, ac, sc, routes, input_global=2., limit=1.75).cpu(), expected)
+    token = (order // top).cuda()
+    actual = rd.routed_down(down, ac[token], sc[token], routes, input_global=2.)
+    flat = torch.stack([(projections[2 * ids.flatten()[f]][f // top] * rw.flatten()[f]).bfloat16()
+                        for f in range(m * top)])
+    assert torch.equal(actual.cpu(), flat)
+    total = flat.reshape(m, top, -1).float().sum(1).bfloat16()
+    assert torch.equal(rd.token_sum(actual, top).cpu(), total)
+    shared = torch.linspace(-2, 2, total.numel()).reshape_as(total).bfloat16()
+    assert torch.equal(rd.token_sum_shared(actual, shared.cuda(), top).cpu(), total + shared)
+
+
+def test_route_graph_replays_new_ids(rd):
+    torch = live()
+    ids = torch.zeros((64, 1), dtype=torch.int32, device="cuda")
+    rw = torch.arange(64, device=ids.device, dtype=torch.float32).reshape_as(ids)
+    rd.route(ids, rw, 4)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        index = rd.route(ids, rw, 4)
+    assert set(index.prefixes) == {16}
+    for current in (torch.arange(64) % 4, torch.full((64,), 3)):
+        ids.copy_(current.reshape_as(ids))
+        graph.replay()
+        order = current.argsort(stable=True)
+        ends = current.bincount(minlength=4).cumsum(0)
+        assert index.offsets.tolist() == [0, *ends.tolist()]
+        assert index.flat_sorted.tolist() == order.tolist()
+        assert index.rw_sorted.tolist() == order.float().tolist()
+        blocks = ((current.bincount(minlength=4) + 15) // 16).cumsum(0)
+        assert index.superblocks(16).tolist() == [0, *blocks.tolist()]
+
+
+def test_routed_projections_replay_new_experts(rd):
+    torch = live()
+    from tessera.rdna_quant import e2m1_group16_ue4m3_static
+
+    # Constant positive operands give exact FP32 partial sums for each slice count.
+    source, _, _ = sample((4,) * 64, n=1024, l=12)
+    unit = replace(source, codes=torch.full_like(source.codes, 0x22),
+                   scale_lut=torch.full_like(source.scale_lut, 0x38))
+    experts = [replace(unit, global_scale=(e + 1) / 1024) for e in range(4)]
+    gu = rd.repack_a4_stack([(u, u) for u in experts]).to("cuda")
+    down = rd.repack_a4_stack([(u,) for u in experts]).to("cuda")
+    ids = torch.zeros((4, 1), device="cuda", dtype=torch.int32)
+    rw = torch.ones_like(ids, dtype=torch.float32)
+    codes = torch.full((4, 512), 0x22, device="cuda", dtype=torch.uint8)
+    scales = torch.full((4, 64), 0x38, device="cuda", dtype=torch.uint8)
+
+    def project():
+        routes = rd.route(ids, rw, len(experts))
+        gate = rd.routed_gate_up(gu, codes, scales, routes)
+        ac, sc = e2m1_group16_ue4m3_static(gate, 1.)
+        return routes.superblocks(16), gate, rd.routed_down(down, ac, sc, routes)
+
+    skew = project()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        replay = project()
+    for current, items in (([3, 1, 0, 2], 4), ([0, 0, 0, 0], 1)):
+        ids.copy_(torch.tensor(current, dtype=ids.dtype).reshape_as(ids))
+        eager = project()
+        assert eager[0][-1].item() == items
+        if items == 4:
+            assert all(not torch.equal(before, after) for before, after in zip(skew[1:], eager[1:]))
+        graph.replay()
+        assert all(torch.equal(actual, expected) for actual, expected in zip(replay, eager))
+
+
+def test_gfx1201_gfx1151_split_k(rd):
+    torch = live()
+    # Powers of two and small integers give exact FP32 sums in either reduction order.
+    steps = (7, 2, 1, 8, 5, 4, 6, 3) * 4 + (2,)
+    u, w, _ = sample(steps, n=66)
+    a = torch.randint(256, (65, len(steps) * 8), generator=torch.Generator().manual_seed(31),
+                      dtype=torch.uint8)
+    from tessera.rdna_quant import probed_platform_token
+    if probed_platform_token(0, torch) == "gfx1151":
+        u, w, a = replace(u, codes=u.codes & 0x77), w & 7, a & 0x77
+    wire = rd.repack_a4_unit(replace(u, scale_lut=torch.full_like(u.scale_lut, 0x38))).to("cuda")
+    scales = torch.full((65, len(steps)), 0x38, device="cuda", dtype=torch.uint8)
+    ref = (e2m1(torch.stack((a & 15, a >> 4), -1).flatten(1)) @ e2m1(w).T * u.global_scale).bfloat16()
+    ids = torch.zeros((65, 1), dtype=torch.int32, device="cuda")
+    routes = rd.route(ids, torch.ones_like(ids, dtype=torch.float32), 1)
+    one = rd.routed_down(wire, a.cuda(), scales, routes)
+    assert torch.equal(one.cpu(), ref)
+    for m in (1, 16, 17, 32):
+        assert torch.equal(rd.dense(wire, a[:m].cuda(), scales[:m]), one[:m])
+
+
+def test_gfx1201_gfx1151_signed_cancellation(rd):
+    torch = live()
+    from tessera.rdna_quant import probed_platform_token
+    from window_pack_reference import pack_bitstream
+
+    unit, _, _ = sample((8,), n=2, l=10)
+    # The first two activation columns equal +1. Each weight row reads two
+    # products of magnitude one. Its sign comes from the second table byte.
+    codes = torch.zeros(1, 8, device="cuda", dtype=torch.uint8)
+    codes[0, 0] = 0x22
+    scales = torch.full((1, 1), 0x38, device="cuda", dtype=torch.uint8)
+    for second in (0x22, 0xaa):
+        body = torch.zeros(1, 16, dtype=torch.uint8)
+        body[0, :2] = torch.tensor([0x22, second])
+        u = replace(unit, rep=pack_bitstream(body, (8,) * 16),
+                    codes=torch.arange(1024).byte(), initial_state=torch.zeros(16, dtype=torch.int32),
+                    scale_lut=torch.full((16,), 0x38, dtype=torch.uint8), global_scale=1.)
+        result = rd.dense(rd.repack_a4_unit(u, device="cuda"), codes, scales).float()
+        if second == 0x22:
+            assert torch.equal(result, torch.full_like(result, 2.))
+        elif probed_platform_token(0, torch) == "gfx1151":
+            # The aligned +1 and -1 products may leave one negative half-ulp at 1.
+            assert torch.all((result >= -(2. ** -24)) & (result <= 0))
+        else:
+            assert torch.equal(result, torch.zeros_like(result))
+
+
+def test_initial_state_omitted_at_origin(rd):
+    torch = pytest.importorskip("torch")
+    from tessera.decode import replay_window
+    from tessera.kernel_window_gemv import unpack_tile_words
+
+    unit, _, _ = sample((7, 1), n=70)
+    unit = replace(unit, initial_state=None)
+    wire = rd.repack_a4_unit(unit)
+    assert wire.seeds[0, 0].count_nonzero() == 0
+    body = unpack_tile_words(unit.rep)
+    pairs = torch.cat([unit.codes[replay_window(group, unit.window_bits, r)]
+                       for group, r in zip(body.split(16, dim=1), (7, 1))], dim=1)
+    expected = torch.stack((pairs >> 4, pairs & 15), dim=1).reshape(unit.rows, unit.cols)
+    assert torch.equal(rd.decode_a4_fragment(wire)[0, 0], expected)
+    with pytest.raises(GrammarError, match="initial_state.*row_offset"):
+        rd.repack_a4_unit(replace(unit, row_offset=64))
+
+
+def test_table_sharing_contract(rd):
+    torch = pytest.importorskip("torch")
+    a, _, _ = sample((4,), n=2, l=10)
+    b = replace(a, codes=a.codes ^ 255)
+    price = dict(projection_group="gate_up", experts=2, window_bits=10)
+    for stack in ([(a, a), (a, a)], [(a, b), (a, b)], [(a, a), (b, b)]):
+        full = rd.repack_a4_stack(stack)
+        assert rd.prepared_bytes(full) == rd.resident_bytes(2, a.rep.rates, **price)
+        et, pt = rd.physical_table_counts([[u.codes for u in row] for row in stack])
+        for counts in ((et, pt), (2, pt), (et, 2), (2, 2)):
+            axes = dict(table_experts=counts[0], tables_per_expert=counts[1])
+            w = rd.repack_a4_stack(stack, **axes)
+            assert tuple(w.tables.shape[:2]) == counts
+            assert rd.prepared_bytes(w) == rd.resident_bytes(2, a.rep.rates, **price, **axes)
+    for stack, field in (([(a, a), (b, b)], "table_experts"), ([(a, b)], "tables_per_expert")):
+        with pytest.raises(GrammarError, match=field):
+            rd.repack_a4_stack(stack, **{field: 1})
+    bank = torch.stack((a.codes, b.codes))[None]
+    with pytest.raises(GrammarError, match="tables_per_expert"):
+        rd.repack_a4_stack([(a, b)], tables=bank, tables_per_expert=1)
+    with pytest.raises(GrammarError, match="device"):
+        rd.repack_a4_unit(a, tables=a.codes, device="meta")
+
+
+def test_table_counts_without_torch(rd):
+    assert rd.physical_table_counts([[b'a', b'b'], [b'a', b'b']]) == (1, 2)
+    assert rd.physical_table_counts([[b'a', b'a'], [b'b', b'b']]) == (2, 1)
+
+
+@pytest.mark.parametrize("value", [True, "1"])
+def test_positive_fp32_type(rd, value):
+    with pytest.raises(GrammarError, match="input_global"):
+        rd._positive_fp32(value, "input_global")
+
+
+@pytest.mark.parametrize("plane,slot,value", [
+    ("expert_offsets", (0,), 1), ("expert_offsets", (1,), 2**60),
+    ("rate_offsets", (0, 0), 1), ("rate_offsets", (0, 1), 9),
+    ("kperm", (0, 0), -1), ("kperm", (0, 0), 1)])
+def test_invalid_fragment_index(rd, plane, slot, value):
+    unit, _, _ = sample((1, 2), n=2)
+    wire = rd.repack_a4_unit(unit)
+    assert rd._wire(wire) == (1, 1, 2)
+    getattr(wire, plane)[slot] = value
+    with pytest.raises(GrammarError, match=plane):
+        rd._wire(wire)
+
+
+@pytest.mark.parametrize("bad", [-1, 2])
+def test_route_expert_id_bounds(rd, bad):
+    torch = pytest.importorskip("torch")
+    ids = torch.tensor([[0, 1]])
+    weights = torch.ones_like(ids, dtype=torch.float)
+    assert rd.route(ids, weights, 2).offsets.tolist() == [0, 1, 2]
+    ids[0, 1] = bad
+    with pytest.raises(GrammarError, match="expert_ids"):
+        rd.route(ids, weights, 2)
+
+
+def test_inference_fragment_checks_indices_once(rd, monkeypatch):
+    torch = pytest.importorskip("torch")
+    unit, _, _ = sample((1, 2), n=2)
+    source = rd.repack_a4_unit(unit)
+    with torch.inference_mode():
+        names = ("expert_offsets", "rate_offsets", "kperm")
+        wire = replace(source, **{name: getattr(source, name).clone() for name in names})
+        assert rd._wire(wire) == (1, 1, 2)
+        with monkeypatch.context() as warm:
+            warm.setattr(torch.Tensor, "tolist", lambda _: pytest.fail("warm forward read indices on the host"))
+            assert rd._wire(wire) == (1, 1, 2)
+        wire.kperm[0, 0] = -1
+        with pytest.raises(GrammarError, match="kperm"):
+            rd._wire(wire)
+
+
+def test_skewed_expert_tile_widths(rd):
+    torch = pytest.importorskip("torch")
+    ids = torch.tensor([[2]] * 33 + [[3]], dtype=torch.int32)
+    index = rd.route(ids, torch.ones_like(ids, dtype=torch.float32), 16)
+    for width, hot in ((16, 3), (32, 2), (64, 1)):
+        assert index.superblocks(width).tolist() == [0, 0, 0, hot] + [hot + 1] * 13
+    with pytest.raises(GrammarError, match="expert_ids must be int32 or int64"):
+        rd.route(ids.to(torch.int8), torch.ones_like(ids).float(), 256)
+
+
+@pytest.mark.parametrize("prefixes", [None, {}, {8: None}, {64: None}, {16: None}])
+def test_bad_gate_prefixes(rd, prefixes, monkeypatch):
+    torch = pytest.importorskip("torch")
+    unit, _, _ = sample((3,), n=2)
+    wire = rd.repack_a4_stack([(unit, unit)])
+    x = torch.zeros((1, 8), dtype=torch.uint8)
+    routing = rd.route(torch.zeros((1, 1), dtype=torch.int32), torch.ones(1, 1), 1)
+    monkeypatch.setattr(rd, "_extension", lambda *_: pytest.fail("loaded before validation"))
+    with pytest.raises(GrammarError, match="prefixes"):
+        rd.routed_gate_up(wire, x, x[:, :1], replace(routing, prefixes=prefixes))
+
+
+def test_unaligned_words(rd):
+    torch = pytest.importorskip("torch")
+    unit, _, _ = sample((3,), n=2)
+    wire = rd.repack_a4_unit(unit)
+    words = torch.empty(wire.words.numel() + 1, dtype=torch.int32)[1:]
+    words.copy_(wire.words)
+    with pytest.raises(GrammarError, match="words.*16"):
+        rd._wire(replace(wire, words=words))

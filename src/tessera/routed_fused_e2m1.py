@@ -364,7 +364,6 @@ class FusedRoutedE2M1MoE:
     ratio_gate: torch.Tensor
     ratio_up: torch.Tensor
     ratio_down: torch.Tensor
-    counters: torch.Tensor
     activation: str = "silu"
     library: str = "e2m1"
     family: str = "e2m1"
@@ -394,7 +393,6 @@ class FusedRoutedE2M1MoE:
                    ratio_gate=_ratio(gate.global_all, g13, "gate"),
                    ratio_up=_ratio(up.global_all, g13, "up"),
                    ratio_down=_ratio(down.global_all, g2, "down"),
-                   counters=torch.zeros(2, dtype=torch.int32, device=device),
                    activation=activation)
 
     @property
@@ -413,7 +411,7 @@ class FusedRoutedE2M1MoE:
         return ROUTED_FUSED_WINDOW_E2M1_SYMBOL, DECODER_NATIVE_ROUTED_FUSED_WINDOW_E2M1
 
     def named_tensors(self):
-        """The retained native inputs and the priced two-element counter table."""
+        """The retained native inputs, launch tables, and static activation scales."""
         for part in ("gate", "up", "down"):
             bundle = getattr(self, part)
             for field in dataclasses.fields(bundle):
@@ -433,7 +431,6 @@ class FusedRoutedE2M1MoE:
             yield f"routed_fused.ratio_{part}", getattr(self, f"ratio_{part}")
         yield "routed_fused.gs13", self.gs13
         yield "routed_fused.gs2", self.gs2
-        yield "routed_fused.counters", self.counters
 
     def resident_bytes(self) -> int:
         from .serving.residency import resident_storage_bytes
@@ -452,7 +449,7 @@ class FusedRoutedE2M1MoE:
         return codes.contiguous(), scales.view(torch.uint8).contiguous()
 
     def _launch(self, mode: int, xq: torch.Tensor, sfa: torch.Tensor, routing: _Routing, *,
-                a_row_mode: int, mul_weight: bool, limit: float, out: torch.Tensor, counter: int) -> None:
+                a_row_mode: int, mul_weight: bool, limit: float, out: torch.Tensor) -> None:
         lib = _ext()
         if mode == 2:
             b0 = b1 = self.down
@@ -468,7 +465,7 @@ class FusedRoutedE2M1MoE:
             d0, d1 = self.desc_gate, self.desc_up
             q0, q1 = self.ratio_gate, self.ratio_up
             tile_words, slot_words = self.tile_words_gate_up, self.slot_words_gate_up
-        slot = torch.zeros_like(self.counters[counter:counter + 1])
+        slot = torch.zeros(1, dtype=torch.int32, device=self.device)
         index = self.device.index if self.device.index is not None else torch.cuda.current_device()
         lib.routed_fused_forward_fp4(
             int(mode), xq, sfa, w0, w1, b0.codes_all, b1.codes_all,
@@ -511,11 +508,11 @@ class FusedRoutedE2M1MoE:
         xq, sfa = self._quantized(x, self.gs13)
         act = torch.empty((routing.routes, inter), dtype=torch.bfloat16, device=self.device)
         self._launch(0, xq, sfa, routing, a_row_mode=0, mul_weight=False,
-                     limit=limit if limit is not None else float("inf"), out=act, counter=0)
+                     limit=limit if limit is not None else float("inf"), out=act)
         aq, sfa2 = self._quantized(act, self.gs2)
         routed = torch.empty((routing.routes, hidden), dtype=torch.bfloat16, device=self.device)
         self._launch(2, aq, sfa2, routing, a_row_mode=1, mul_weight=not apply_router_weight_on_input,
-                     limit=float("inf"), out=routed, counter=1)
+                     limit=float("inf"), out=routed)
         out = torch.empty((tokens, hidden), dtype=torch.bfloat16, device=self.device)
         _ext().token_sum(routed, out, int(routing.top_k))
         return out
@@ -530,7 +527,7 @@ class FusedRoutedE2M1MoE:
             return out
         xq, sfa = self._quantized(x, self.gs13)
         self._launch(1, xq, sfa, routing, a_row_mode=0, mul_weight=False, limit=float("inf"),
-                     out=out, counter=0)
+                     out=out)
         return out
 
     def down_routes(self, x: torch.Tensor, expert_ids: torch.Tensor, routing_weights: torch.Tensor) -> torch.Tensor:
@@ -546,7 +543,7 @@ class FusedRoutedE2M1MoE:
         xq, sfa = self._quantized(x, self.gs2)
         routed = torch.empty((routing.routes, hidden), dtype=torch.bfloat16, device=self.device)
         self._launch(2, xq, sfa, routing, a_row_mode=2, mul_weight=True, limit=float("inf"),
-                     out=routed, counter=1)
+                     out=routed)
         _ext().token_sum(routed, out, int(routing.top_k))
         return out
 
