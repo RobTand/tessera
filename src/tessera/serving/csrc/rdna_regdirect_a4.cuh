@@ -7,7 +7,9 @@ namespace tessera::rdna::a4 {
 
 using tessera::rdna::blocks_per_wgp;
 using tessera::rdna::choose_splits;
+using tessera::rdna::hip_max_x;
 using tessera::rdna::is_gfx1151;
+using tessera::rdna::launch_threads;
 using tessera::rdna::m_tiles;
 using tessera::rdna::make_split_cost_spec;
 using tessera::rdna::plan_splits;
@@ -73,7 +75,7 @@ inline LaunchShape launch_shape(int rows, int routes, int experts, int p, int gr
     }
     // The command processor assigns each tile until the X grid exceeds the HIP limit.
     int64_t cap = split_capacity < splits ? 1 : split_capacity / splits;
-    return {mt, splits, split_capacity, wgps, tiles, unsigned(tiles <= INT32_MAX ? tiles : cap)};
+    return {mt, splits, split_capacity, wgps, tiles, unsigned(tiles <= hip_max_x ? tiles : cap)};
 }
 
 }  // namespace tessera::rdna::a4

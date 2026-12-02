@@ -4,6 +4,9 @@
 
 namespace tessera::rdna {
 
+constexpr int launch_threads = 128;
+constexpr int64_t hip_max_x = int64_t(UINT32_MAX / unsigned(launch_threads));
+
 // Each RDNA WGP pairs two 64 KiB CU LDS slices (128 KiB total).
 // hipOccupancyMaxActiveBlocksPerMultiprocessor(..., 128, 0) reports the per-WGP wave/register
 // cap (alu_blocks), whereas passing dynamic LDS > 0 divides by the 64 KiB per-block/per-CU limit

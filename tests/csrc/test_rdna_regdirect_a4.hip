@@ -120,9 +120,10 @@ int main() {
     auto dump_grid = [&](int experts, int rows) {
         return launch_shape(rows, 0, experts, 1, 8, 0, true, 20, 12, 1, true, occ(12, 12, 1, true));
     };
-    check_eq("a4_dump_max.blocks", dump_grid(INT32_MAX, 64).blocks, INT32_MAX);
-    auto persistent = dump_grid(1 << 30, 128);
-    check_eq("a4_dump_persist.tiles", persistent.tiles, int64_t(INT32_MAX) + 1);
+    constexpr int max_blocks = UINT32_MAX / 128u;
+    check_eq("a4_dump_max.blocks", dump_grid(max_blocks, 64).blocks, max_blocks);
+    auto persistent = dump_grid(max_blocks + 1, 64);
+    check_eq("a4_dump_persist.tiles", persistent.tiles, int64_t(max_blocks) + 1);
     check_eq("a4_dump_persist.blocks", persistent.blocks, 20 * 12);
 
     for (int bm : {16, 32, 64}) {

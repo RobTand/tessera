@@ -891,8 +891,9 @@ measured `1.0734×` speedup geomean (`+4.16%` `PPT` GFLOP/J) on `gfx1201` and
 recorded in [RDNA W4A16 & W4A4 Split-K Measurements](measurements/2026-12-02-rdna-splitk-bf16-a4.md).
 
 Dense, routed and dump blocks stride over the flat grid of activation and
-output tiles via `work_range` from `rdna_regdirect_common.cuh`. Each K slice launches one block per tile up to the signed 32-bit
-X-grid limit. Beyond that limit, blocks stride at resident capacity per slice.
+output tiles via `work_range` from `rdna_regdirect_common.cuh`. Each K slice launches one block per tile up to the
+HIP X-grid work-item limit of `UINT32_MAX / 128` (33,554,431 blocks).
+Beyond that limit, blocks stride at resident capacity per slice.
 A block copies a new physical code table only when its expert changes.
 Shared code tables and the activation-scale table load once per block.
 The device reads the live prefix before any shared-memory barrier. Surplus Y
