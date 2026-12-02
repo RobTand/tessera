@@ -8,6 +8,16 @@ def require_physical(**fields):
             raise GrammarError(f"{name}: raw storage cannot represent a lazy negative view")
 
 
+def word_scratch(scratch):
+    buffers = scratch.get("plane_words") if scratch is not None else None
+    if buffers is None:
+        return {}
+    src, dst, rev = buffers
+    fields = dict(src=src, dst=dst, rev=rev)
+    require_physical(**fields)
+    return fields
+
+
 def _occupies(tensor, start, end):
     """Does any element of this view occupy a byte in [start, end)?"""
     first = tensor.data_ptr()
@@ -36,16 +46,22 @@ def _occupies(tensor, start, end):
     return intersects(0, (start - first) // width, (end - 1 - first) // width, span)
 
 
+def views_overlap(left, right):
+    """Test the occupied bytes. Split a strided index table only when both views have gaps."""
+    if right is None or left.device != right.device or not left.numel() or not right.numel():
+        return False
+    if left.is_contiguous():
+        start = left.data_ptr()
+        return _occupies(right, start, start + left.nbytes)
+    if right.is_contiguous():
+        return views_overlap(right, left)
+    return any(views_overlap(left, part) for part in right.unbind())
+
+
 def require_disjoint(name, out, **inputs):
     """Check the occupied bytes of each original view against a contiguous output."""
     if not out.is_contiguous():
         raise GrammarError(f"{name}: writable storage must be contiguous")
-    if not out.numel():
-        return
-    start = out.data_ptr()
-    end = start + out.nbytes
     for field, tensor in inputs.items():
-        if tensor is None or tensor.device != out.device or not tensor.numel():
-            continue
-        if _occupies(tensor, start, end):
+        if views_overlap(out, tensor):
             raise GrammarError(f"{name} overlaps {field}")

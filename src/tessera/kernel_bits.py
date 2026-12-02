@@ -5,7 +5,7 @@ import torch
 import triton
 import triton.language as tl
 
-from .tensor_storage import require_disjoint, require_physical
+from .tensor_storage import require_disjoint, word_scratch
 
 
 @triton.jit
@@ -38,16 +38,6 @@ def _span_of(words_ptr, byte, mask):
     return (w0 << s) | ((w1 >> ((64 - s) & 63)) & ((1 << s) - 1))
 
 
-def _word_scratch(scratch):
-    buffers = scratch.get("plane_words") if scratch is not None else None
-    if buffers is None:
-        return {}
-    src, dst, rev = buffers
-    fields = dict(src=src, dst=dst, rev=rev)
-    require_physical(**fields)
-    return fields
-
-
 def _plane_words(plane: torch.Tensor, scratch: "dict | None" = None, **inputs) -> torch.Tensor:
     """``pack_window_planes``' bytes as int64 words a little-endian load reads
     big-endian: each eight-byte word reversed, padded to a whole number of
@@ -75,7 +65,7 @@ def _plane_words(plane: torch.Tensor, scratch: "dict | None" = None, **inputs) -
         buf[:n] = plane
         return buf.reshape(-1, 8).flip(1).reshape(-1).view(torch.int64).contiguous()
     need = words * 8
-    cached = _word_scratch(scratch)
+    cached = word_scratch(scratch)
     if not cached or cached["src"].numel() < need:
         src = torch.zeros(need, dtype=torch.uint8, device=plane.device)
         dst = torch.zeros(need, dtype=torch.uint8, device=plane.device)

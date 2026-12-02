@@ -42,7 +42,7 @@ from fractions import Fraction
 import torch
 
 from .errors import GrammarError
-from .tensor_storage import require_disjoint, require_physical
+from .tensor_storage import require_disjoint, require_physical, views_overlap, word_scratch
 from .manifest import BodyKind, RotationState, ScalePlaneKind
 from .planes import NORMATIVE_ELEMENT_BITS, PlaneKind
 from .unit_artifact import CompactWire, ParsedMetadata, parse_compact_wire, parse_unit_metadata
@@ -161,6 +161,28 @@ def require_compact_cut(wire: CompactWire, rows=None, cols=None,
 # ---------------------------------------------------------------------------
 
 
+def _cached_plane(data, scratch, key):
+    """The part of the cached buffer that staging will write, if it can be reused."""
+    buf = scratch.get(key) if scratch is not None else None
+    if buf is None:
+        return None
+    require_physical(**{key: buf})
+    if data and buf.numel() >= len(data):
+        view = buf[:len(data)]
+        if views_overlap(view, word_scratch(scratch).get("rev")):
+            raise GrammarError(f"{key} overlaps rev")
+        return view
+    return None
+
+
+def _staging_inputs(metadata, scratch):
+    if scratch is None:
+        return {}
+    return {key: _cached_plane(metadata.chunks[kind], scratch, key)
+            for key, kind in (("body", PlaneKind.BODY), ("scale_refine", PlaneKind.SCALE_REFINE))
+            if kind in metadata.chunks}
+
+
 def _plane_u8(data: bytes, device, scratch: "dict | None" = None,
               key: str = "plane") -> torch.Tensor:
     """A packed plane's bytes on ``device``; empty planes get one zero byte so
@@ -174,18 +196,15 @@ def _plane_u8(data: bytes, device, scratch: "dict | None" = None,
     are consumed by the parser before the next call reuses it.  The committed
     measurement is ``docs/measurements/tessera-a4-loader-staging-20260916.md``.
     """
-    buf = scratch.get(key) if scratch is not None else None
-    if buf is not None:
-        require_physical(**{key: buf})
+    view = _cached_plane(data, scratch, key)
     if not data:
         return torch.zeros(1, dtype=torch.uint8, device=device)
     src = torch.frombuffer(bytearray(data), dtype=torch.uint8)
     if scratch is None:
         return src.to(device)
-    if buf is None or buf.numel() < src.numel():
-        buf = torch.empty(src.numel(), dtype=torch.uint8, device=device)
-        scratch[key] = buf
-    view = buf[: src.numel()]
+    if view is None:
+        view = torch.empty(src.numel(), dtype=torch.uint8, device=device)
+        scratch[key] = view
     view.copy_(src)
     return view
 
@@ -482,9 +501,7 @@ def prepare_span2_compact(wire: CompactWire, *, rows=None, cols=None,
     if out_factory is not None:
         # Acquire all slots before a packer or a scratch copy can change any of them.
         inputs = dict(scale_lut=scale_lut, shard_state=metadata.shard_state)
-        if scratch is not None:
-            inputs.update(body=scratch.get("body"), scale_refine=scratch.get("scale_refine"),
-                          **kw._word_scratch(scratch))
+        inputs.update(_staging_inputs(metadata, scratch), **word_scratch(scratch))
         for field, size, dtype in (
             ("select", kw.select_size(cols_local, select_groups), torch.uint8),
             ("label", cols_local * label_groups, torch.uint8),
@@ -543,7 +560,7 @@ def prepare_span2_compact(wire: CompactWire, *, rows=None, cols=None,
 # ---------------------------------------------------------------------------
 
 
-def _repack_destination(size: int, device, scratch: "dict | None") -> torch.Tensor:
+def _repack_destination(size: int, device, scratch: "dict | None", **staging) -> torch.Tensor:
     """The uint8 buffer that all rate groups fill, one disjoint slice per group.
 
     Without ``scratch`` it is a fresh tensor the unit keeps (the dense route
@@ -565,7 +582,7 @@ def _repack_destination(size: int, device, scratch: "dict | None") -> torch.Tens
         scratch["window_repack"] = buf
     flat = buf[:size]
     require_physical(window_repack=flat)
-    require_disjoint("window_repack", flat, body=scratch.get("body"))
+    require_disjoint("window_repack", flat, **staging)
     return flat
 
 
@@ -637,7 +654,7 @@ def _repack_window_compact(metadata: ParsedMetadata, rows: "tuple[int, int]",
     for present in sorted(set(rates_local)):
         groups[present] = [c for c in order if rates_local[c] == present]
     tile_bytes = sum(len(which) * 64 * present for present, which in groups.items())
-    flat = _repack_destination(n_tiles * tile_bytes, device, scratch)
+    flat = _repack_destination(n_tiles * tile_bytes, device, scratch, **_staging_inputs(metadata, scratch))
     body = _plane_u8(metadata.chunks[PlaneKind.BODY], device, scratch, "body")
     runs, word0, group_col0, group_byte0 = [], 0, 0, 0
     for present in sorted(groups):

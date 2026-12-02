@@ -7341,7 +7341,8 @@ They reject a lazy negative destination even for an empty pack.
 They check reused word scratch before clearing or writing either buffer.
 The compact A4 loader checks all seven factory slots before it stages input bytes or writes any slot.
 The compact loader checks the sign of its scratch buffer before copying each source plane.
-It checks its window destination before staging BODY bytes. Each rate group writes its own slice, including padding.
+Reused BODY and scale staging views must leave the cached byte-reversal index intact.
+The window destination must be disjoint from the bytes that either staging view will write. Each rate group writes its own slice, including padding.
 
 
 `tessera.kernel` is Tessera's own decode-in-the-mainloop kernel: the Triton

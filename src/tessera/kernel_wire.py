@@ -10,8 +10,8 @@ import triton
 import triton.language as tl
 
 from .errors import GrammarError
-from .tensor_storage import require_disjoint, require_physical
-from .kernel_bits import _plane_words, _span_of, _word_scratch
+from .tensor_storage import require_disjoint, require_physical, word_scratch
+from .kernel_bits import _plane_words, _span_of
 
 #: Public name for the prepared word view a caller can compute once per plane
 #: and hand to several packers (``_plane_words`` is the same function).
@@ -47,7 +47,7 @@ def unpack_body_cuda(data: bytes, rates: tuple[int, ...], rows: int,
     cols = len(rates)
     out = torch.empty((rows, cols), dtype=torch.uint8, device=device)
     if not out.numel():
-        _word_scratch(scratch)
+        word_scratch(scratch)
         return out
     offsets = []
     cursor = 0
@@ -214,7 +214,7 @@ def _pack_buffers(plane, scratch, words, out, out_factory, field, size, device, 
         out = out_factory(field, size, torch.uint8)
     if out is not None:
         require_destination(field, out, size, torch.uint8, device, plane=plane, words=words,
-                            **indices, **_word_scratch(scratch))
+                            **indices, **word_scratch(scratch))
     require_physical(**indices)
     if words is None:
         words = _plane_words(plane, scratch, **indices)
