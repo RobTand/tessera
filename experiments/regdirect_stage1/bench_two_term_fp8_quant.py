@@ -8,7 +8,6 @@ import torch
 
 from bench_stage1 import EXPERTS, SHAPES, SWIGLU_LIMIT, TOP_K, RegDirect, balanced_routing, graph_of
 from bench_two_term_act import Sampler, measure
-from tessera import regdirect_routed as rr
 from tessera.regdirect_binding import RegDirectClassKernel
 from tessera.routed_fused import _routing_tables
 from tessera.serving.native_ops import require_native_fp8_quant
@@ -30,23 +29,26 @@ def projection_graphs(mode, x, arm, prepare):
     dev = x.device
     stack = RegDirect(mode, "R896", dev, arm.sms).stack
     n, _ = SHAPES[mode]
-    geom = rr.geometry(mode, 1, TOP_K, n, EXPERTS, stack.ks, arm.sms)
-    routing = _routing_tables(balanced_routing(1, dev), torch.full((1, TOP_K), 1 / TOP_K, device=dev),
-                              EXPERTS, dev, (geom.superblock,))
-    payload = stack.planes() + rr.scratch(geom, EXPERTS, TOP_K, dev)
+    ids = balanced_routing(1, dev)
+    rw = torch.full((1, TOP_K), 1 / TOP_K, device=dev)
     out = torch.empty(TOP_K, n, dtype=torch.bfloat16, device=dev)
-    args = dict(index=0, start=0, end=EXPERTS, prefix=routing.superblocks(geom.superblock), counter=None,
-                routing=routing, parameters={"regdirect": {mode: payload}}, bm=geom.superblock,
-                work_units=geom.units_per_item, empty_scale=None, a_row_mode=int(mode == 2),
-                mul_weight=mode == 2, limit=SWIGLU_LIMIT, out=out)
     graphs, operands = {}, {}
+    launches = []
     for name, pack in prepare.items():
+        kernel = arm if name == "native" else RegDirectClassKernel(EXPERTS, TOP_K, dev, two_term_act=True)
+        geom = kernel.geometry(mode, 1, stack.planes())
+        routing = _routing_tables(ids, rw, EXPERTS, dev, (geom.superblock,))
+        args = dict(index=0, start=0, end=EXPERTS, prefix=routing.superblocks(geom.superblock), counter=None,
+                    routing=routing, parameters={"regdirect": {mode: stack.planes()}}, bm=geom.superblock,
+                    work_units=geom.units_per_item, empty_scale=None, a_row_mode=int(mode == 2),
+                    mul_weight=mode == 2, limit=SWIGLU_LIMIT, out=out)
+        launches.append(args)
         if name == "fused":
             pack = partial(quantize_e4m3_two_term_packed, x, pad_zero_row=True)
         else:
             operands[name] = pack()
-            graphs[name, "kernel"] = graph_of(partial(arm.launch, mode, *operands[name], **args))
-        graphs[name, "combined"] = graph_of(lambda: arm.launch(mode, *pack(), **args))
+            graphs[name, "kernel"] = graph_of(partial(kernel.launch, mode, *operands[name], **args))
+        graphs[name, "combined"] = graph_of(lambda: kernel.launch(mode, *pack(), **args))
         if name == "eager":
             graphs[name, "combined"].replay()
             reference = out.clone()
@@ -54,7 +56,7 @@ def projection_graphs(mode, x, arm, prepare):
             graphs[name, "combined"].replay()
             assert torch.equal(out, reference)
     # CUDA graphs retain addresses. Keep all externally allocated tensors alive through replay.
-    return graphs, (args, operands)
+    return graphs, (launches, operands)
 
 
 @torch.inference_mode()
