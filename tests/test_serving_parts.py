@@ -4,6 +4,7 @@ import importlib.util
 import json
 import stat
 import sys
+from collections import UserString
 from importlib import import_module
 from pathlib import Path
 
@@ -803,7 +804,8 @@ def test_native_routed_fused_table_and_unit_pricing_accept_l14():
         "fused-fp8", "fused-a4"])
 def test_resident_pricing_requires_a_supported_backend(price, args, layout, expected):
     assert price(*args, **layout) == expected
-    for backend in ("rocm", "amd", "hip", "metal", "unknown"):
+    for backend in ("rocm", "amd", "hip", "metal", "unknown", None, True, False,
+                    "", " cuda ", "CUDA", UserString("cuda")):
         with pytest.raises(ValueError, match=rf"backend {backend!r}.*cuda"):
             price(*args, **layout, backend=backend)
     assert price(*args, **layout, backend="cuda") == expected

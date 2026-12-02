@@ -516,7 +516,7 @@ Re-stamped 2026-10-07 for shared window geometry in the offline planner (#1037),
 It includes explicit copies, padded shards, temporary buffers, and rank reserves.
 Native dense and routed layouts use the `serving_parts` byte accountant with `backend="cuda"` by default.
 The planner reads an optional `backend` from each native allocation's `storage` object.
-The byte accountant accepts only `cuda`. The planner reports other backends at the allocation's `storage.backend` field.
+The byte accountant accepts only the exact string `cuda`. The planner reports invalid values at the allocation's `storage.backend` field.
 A routed projection declares its native `table_dtype` and includes composed tables, run pairs and block descriptors.
 Raw grid, permutation and offset planes have no retained native charge.
 Stack inverse maps and class counters use separate inventory allocations, once per stack.

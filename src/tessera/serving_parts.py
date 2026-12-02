@@ -231,8 +231,9 @@ NATIVE_WINDOW_BITS = 14
 
 
 def require_resident_pricing_backend(backend: str) -> None:
-    if backend != "cuda":
-        raise ValueError(f"resident pricing for backend {backend!r} is unavailable. Use backend 'cuda'.")
+    if type(backend) is not str or backend != "cuda":
+        raise ValueError(f"resident pricing for backend {backend!r} ({type(backend).__name__}) is unavailable. "
+                         "Use the string 'cuda'.")
 
 
 def _require_native_window_bits(window_bits: int, context: str) -> int:
