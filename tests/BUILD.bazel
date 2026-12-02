@@ -16488,7 +16488,6 @@ ts_py_test(
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-        "--deselect=tests/test_plan_from_layer_config.py::test_the_unit_table_carries_the_shape_the_rate_was_charged_on",
     ],
     timeout = "moderate",
 )

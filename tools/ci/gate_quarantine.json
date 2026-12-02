@@ -2,7 +2,6 @@
   "lanes": {
     "bytes": [],
     "torch": [
-      "tests/test_plan_from_layer_config.py::test_the_unit_table_carries_the_shape_the_rate_was_charged_on",
       "tests/test_kernel_a4.py::test_code_nibbles_match_subset_semantics[0]",
       "tests/test_kernel_a4.py::test_code_nibbles_match_subset_semantics[1]",
       "tests/test_kernel_a4.py::test_plane_decode_matches_materialize_stock[w13-0]",
@@ -13,7 +12,6 @@
     ]
   },
   "issues": {
-    "tests/test_plan_from_layer_config.py::test_the_unit_table_carries_the_shape_the_rate_was_charged_on": 1567,
     "tests/test_kernel_a4.py::test_code_nibbles_match_subset_semantics[0]": 1568,
     "tests/test_kernel_a4.py::test_code_nibbles_match_subset_semantics[1]": 1568,
     "tests/test_kernel_a4.py::test_plane_decode_matches_materialize_stock[w13-0]": 1568,
