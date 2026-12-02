@@ -587,6 +587,18 @@ __global__ void scale_rows_inplace_kernel(
     }
 }
 
+void require_alignment(const torch::Tensor& t, size_t alignment, const char* name) {
+    TORCH_CHECK(reinterpret_cast<uintptr_t>(t.data_ptr()) % alignment == 0,
+                name, " must be ", alignment, "-byte aligned");
+}
+
+const uint32_t* checked_words(const torch::Tensor& words) {
+    TORCH_CHECK(words.is_cuda() && words.dtype() == torch::kInt32 && words.is_contiguous(),
+                "words must be a contiguous CUDA int32 tensor");
+    require_alignment(words, alignof(uint2), "words");
+    return reinterpret_cast<const uint32_t*>(words.data_ptr<int>());
+}
+
 }  // namespace
 
 // out [M, rows] fp32 must be zeroed by the caller.
@@ -595,13 +607,15 @@ void window_gemv(
     torch::Tensor table, torch::Tensor scale, torch::Tensor x, torch::Tensor out,
     int window_bits, int rpl, int warps, int blocks, int max_cols, int ablation)
 {
-    TORCH_CHECK(words.is_cuda() && words.dtype() == torch::kInt32 && words.is_contiguous());
+    const auto* w = checked_words(words);
     TORCH_CHECK(items.is_cuda() && items.dtype() == torch::kInt32 && items.is_contiguous() && items.size(1) == 8);
     TORCH_CHECK(perm.numel() == 0 || (perm.is_cuda() && perm.dtype() == torch::kInt32 && perm.is_contiguous()));
     TORCH_CHECK(x.is_cuda() && x.dtype() == torch::kBFloat16 && x.is_contiguous() && x.dim() == 2);
     TORCH_CHECK(out.is_cuda() && out.dtype() == torch::kFloat32 && out.is_contiguous() && out.dim() == 2);
     TORCH_CHECK(scale.is_cuda() && scale.dtype() == torch::kFloat32 && scale.is_contiguous());
     TORCH_CHECK(table.is_cuda() && table.is_contiguous() && table.numel() == (1L << window_bits));
+    require_alignment(items, alignof(Item), "items");
+    require_alignment(table, alignof(uint4), "table");
     // The unit's device owns the launch: every tensor on it, the guard on it,
     // its stream for the kernel -- never the caller's current device, which a
     // multi-device process may have left elsewhere (issue #241).
@@ -628,7 +642,7 @@ void window_gemv(
     TORCH_CHECK(max_cols * mt <= X_PREFETCH * warps * 32, "x prefetch capacity");
 
     Params p;
-    p.words = reinterpret_cast<const uint32_t*>(words.data_ptr<int>());
+    p.words = w;
     p.items = reinterpret_cast<const Item*>(items.data_ptr<int>());
     p.n_items = (int)items.size(0);
     p.tile_words = tile_words;
@@ -666,8 +680,11 @@ void window_decode(
     torch::Tensor words, long tile_words, int n_tiles, torch::Tensor runs, torch::Tensor perm,
     torch::Tensor of_state, int window_bits, torch::Tensor out)
 {
-    TORCH_CHECK(words.is_cuda() && words.dtype() == torch::kInt32);
+    const auto* w = checked_words(words);
     TORCH_CHECK(out.is_cuda() && out.is_contiguous() && out.dim() == 2);
+    TORCH_CHECK(perm.is_cuda() && perm.dtype() == torch::kInt32 && perm.is_contiguous()
+                    && perm.dim() == 1 && perm.numel() == out.size(1),
+                "perm must be a contiguous CUDA int32 vector with one entry per output column");
     TORCH_CHECK(of_state.is_cuda() && of_state.is_contiguous() && of_state.numel() == (1L << window_bits));
     TORCH_CHECK(window_bits == TESSERA_GEMV_WINDOW_BITS,
                 "this build instantiates L=", TESSERA_GEMV_WINDOW_BITS, " only");
@@ -684,7 +701,6 @@ void window_decode(
     auto runs_cpu = runs.to(torch::kCPU).contiguous();
     const int rows = (int)out.size(0), cols = (int)out.size(1);
     auto stream = at::cuda::getCurrentCUDAStream();
-    const auto* w = reinterpret_cast<const uint32_t*>(words.data_ptr<int>());
     if (of_state.dtype() == torch::kUInt8) {
         TORCH_CHECK(out.dtype() == torch::kUInt8);
         decode_typed<uint8_t>(w, tile_words, n_tiles, runs_cpu, perm, of_state.data_ptr<uint8_t>(), rows, cols, out.data_ptr<uint8_t>(), stream);
