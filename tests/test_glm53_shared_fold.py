@@ -23,10 +23,9 @@ import types
 import pytest
 import torch
 
-import test_serving_dispatch as dispatch
-from test_serving_dispatch import TARGET, TESSERA_MODE_ENV, _config, _layer
-from test_serving_dispatch import runtime_modules as _runtime_modules
-from test_serving_dispatch import _the_platform_these_tests_are_about  # noqa: F401  (autouse)
+from serving_dispatch_support import TARGET, TESSERA_MODE_ENV, _config, _layer
+from serving_dispatch_support import runtime_modules as _runtime_modules
+from serving_dispatch_support import _the_platform_these_tests_are_about  # noqa: F401  (autouse)
 
 runtime_modules = _runtime_modules  # pytest discovers the isolated runtime fixture
 
@@ -224,7 +223,8 @@ def test_installs_from_the_production_quant_config_entry(runtime_modules, shared
                                                          monkeypatch, caplog):
     monkeypatch.setenv(TESSERA_MODE_ENV, "resident")
     monkeypatch.setenv(shared_fold.mod.FLAG, "1")
-    config = dispatch.TesseraConfig.from_config(_config())
+    from tessera.serving.config import TesseraConfig
+    config = TesseraConfig.from_config(_config())
     with caplog.at_level(logging.WARNING):
         config.get_quant_method(_layer(), TARGET)
         config.get_quant_method(_layer(), TARGET)

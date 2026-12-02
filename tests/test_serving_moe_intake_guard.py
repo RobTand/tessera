@@ -13,8 +13,8 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-import test_serving_dispatch as dispatch
-import test_serving_moe_dispatch as moe_dispatch
+import serving_dispatch_support as dispatch
+import serving_moe_dispatch_support as moe_dispatch
 
 
 def _save_vllm():

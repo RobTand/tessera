@@ -21,11 +21,15 @@ def load(name, path):
     return module
 
 
-@pytest.fixture
-def suite():
+def _module():
     module = load("native_merge_suite", ROOT / "tools/merge_suite.py")
     module.ARMS["x86"]["python"] = "/opt/test-cpu/bin/python"
     return module
+
+
+@pytest.fixture
+def suite():
+    return _module()
 
 
 def publication(suite, tmp_path):

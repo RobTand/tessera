@@ -100,7 +100,7 @@ def check_runner(moe, config, x, desired_ids, oracle_partial, *, diagnostic_path
     import torch
     import vllm.model_executor.layers.fused_moe.runner.moe_runner as runner_module
     from vllm.forward_context import set_forward_context
-    from experiments.glm_packed_moe_control import compare
+    from experiments.glm_expert_comparison import compare
     assert entrypoint in ('runner','glm')
     runner = moe.experts
     router = runner.router

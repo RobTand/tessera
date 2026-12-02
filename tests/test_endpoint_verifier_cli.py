@@ -238,7 +238,7 @@ def test_cli_input_errors_return_one_json_refusal(sample, change):
 
 
 def test_default_live_mode_refuses_a_stopped_listener(sample):
-    from test_endpoint_observer import server
+    from endpoint_observer_support import server
 
     root, value, witness, args = sample
     with server(value, root.parent / "public") as (_, observed, _):

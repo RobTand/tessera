@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from experiments.t4_code import t4_fused_qualify as q
+from experiments.t4_code import t4_measurement as q
 
 KINDS = {"gate_up": ("mode0", "mode1"), "down": ("mode2",),
          "chain": ("chain", "router_input"), "dense": ("dense",)}
