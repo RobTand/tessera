@@ -65,6 +65,30 @@ def test_t2_entry_points():
     assert callable(window.dense_forward_quantized_t2)
 
 
+@pytest.fixture(scope="module")
+def valid_bundles():
+    return _stack(448)[0]
+
+
+@gpu
+@pytest.mark.parametrize("part", ["gate", "up", "down"])
+@pytest.mark.parametrize("value", [0., -1., float("nan"), float("inf")])
+def test_routed_t2_refuses_weight_global(valid_bundles, part, value):
+    roles = dict(zip(("gate", "up", "down"), valid_bundles, strict=True))
+    scale = roles[part].global_all.clone()
+    scale[-1] = value
+    roles[part] = replace(roles[part], global_all=scale)
+    with pytest.raises(GrammarError, match=rf"{part} global_all.*finite positive"):
+        window.FusedRoutedE2M1MoE.from_bundles(**roles, two_term_act=True)
+
+
+@gpu
+@pytest.mark.parametrize("field", ["gs13", "gs2"])
+def test_routed_t2_refuses_static_global(valid_bundles, field):
+    with pytest.raises(GrammarError, match=field):
+        window.FusedRoutedE2M1MoE.from_bundles(*valid_bundles, two_term_act=True, **{field: 1.})
+
+
 @gpu
 def test_quantizer_bytes():
     quantize = window.quantize_t2

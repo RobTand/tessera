@@ -387,8 +387,16 @@ class FusedRoutedE2M1MoE:
             raise GrammarError(f"activation {activation!r} is not served; the fused lane computes silu")
         _ext()
         device = down.device
-        g13 = None if two_term_act else _static_global(gs13, device, "gs13")
-        g2 = None if two_term_act else _static_global(gs2, device, "gs2")
+        if two_term_act:
+            for field, value in (("gs13", gs13), ("gs2", gs2)):
+                if value is not None:
+                    raise GrammarError(f"two_term_act uses dynamic activation scales and refuses static {field}")
+            for part, bundle in (("gate", gate), ("up", up), ("down", down)):
+                _positive_scale(bundle.global_all, f"{part} global_all")
+            g13 = g2 = None
+        else:
+            g13 = _static_global(gs13, device, "gs13")
+            g2 = _static_global(gs2, device, "gs2")
         runs_gate, desc_gate, tw_gate, sw_gate = projection_tables(gate)
         runs_up, desc_up, _tw_up, sw_up = projection_tables(up)
         runs_down, desc_down, tw_down, sw_down = projection_tables(down)
