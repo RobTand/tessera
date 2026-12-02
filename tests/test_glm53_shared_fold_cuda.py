@@ -68,6 +68,43 @@ def test_token_sum_shared_is_token_sum_then_the_bf16_add(lib, tokens, data):
 
 
 @cuda
+@pytest.mark.parametrize("fold,negative", [(False, "routed"), (True, "routed"), (True, "shared")])
+def test_token_sum_reads_negative_view(fold, negative):
+    lib = rf._ext("value")
+    out = torch.empty(1, 8, device="cuda", dtype=torch.bfloat16)
+    routed = torch.zeros_like(out)
+    shared = torch.zeros_like(out)
+    if negative == "routed":
+        routed = torch._neg_view(routed.fill_(1))
+    else:
+        shared = torch._neg_view(shared.fill_(1))
+    inputs = (routed, shared) if fold else (routed,)
+    op = lib.token_sum_shared if fold else lib.token_sum
+    # Resolving the input must not hide a write into its original storage.
+    backing = routed if negative == "routed" else shared
+    with pytest.raises(RuntimeError, match=f"out must not overlap {negative}"):
+        op(*inputs, torch._neg_view(backing), 1)
+    op(*inputs, out, 1)
+    torch.testing.assert_close(out, torch.full_like(out, -1), rtol=0, atol=0)
+
+
+@cuda
+@pytest.mark.parametrize("fold", [False, True])
+@pytest.mark.parametrize("tokens", [0, 1])
+def test_token_sum_refuses_negative_view_output(fold, tokens):
+    lib = rf._ext("value")
+    routed = torch.ones(1, 8, device="cuda", dtype=torch.bfloat16)[:tokens]
+    backing = torch.full_like(routed, 7)
+    out = torch._neg_view(backing)
+    with pytest.raises(RuntimeError, match="out.*negative view"):
+        if fold:
+            lib.token_sum_shared(routed, routed, out, 1)
+        else:
+            lib.token_sum(routed, out, 1)
+    assert torch.all(backing == 7)
+
+
+@cuda
 @pytest.mark.parametrize("lib", LIBRARY_IDS)
 def test_token_sum_shared_refuses_a_shared_output_it_cannot_read_in_place(lib):
     routed, shared = adversarial(4, GLM_HIDDEN, GLM_TOP_K, 7, rf._ext(lib).token_sum)

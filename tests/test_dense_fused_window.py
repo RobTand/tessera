@@ -1487,6 +1487,16 @@ def test_a_module_launch_captures_and_replays_against_eager(family, monkeypatch)
 
 
 @cuda
+@pytest.mark.parametrize("family", ["e4m3"], indirect=True)
+def test_dense_forward_roles_refuses_negative_view_in_second_role(family):
+    role = rf.prepare_dense_role(_role(family)[1])
+    _, x, scale = _inputs(family, 1, COLS, 2112)
+    second = dataclasses.replace(role, wscale=torch._neg_view(role.wscale))
+    with pytest.raises(RuntimeError, match="wscale.*negative view"):
+        _roles_out([role, second], x, scale)
+
+
+@cuda
 @pytest.mark.parametrize("family", LIBRARY_IDS, indirect=True)
 def test_dense_forward_roles_takes_one_rung_of_one_e4m3_library(family):
     """A launch's roles share the rung (cols, tile_words, slot_words) and the
