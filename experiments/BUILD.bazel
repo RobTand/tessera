@@ -830,6 +830,7 @@ ts_py_library(
     deps = [
         "//src/tessera:__init___cycle",
         "//src/tessera:bf16_route_cycle",
+        "//src/tessera:multi_term_nvfp4",
     ],
 )
 

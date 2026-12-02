@@ -9,6 +9,7 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 from vllm import _custom_ops
 
+from tessera.multi_term_nvfp4 import _PEAK
 from tessera.stock import NVFP4_INPUTS, NVFP4_PACK_QUANTIZED, NVFP4_WEIGHTS, stock_quantization_config
 
 
@@ -31,7 +32,7 @@ def export(source, dest):
                 prefix = f"model.layers.{layer}.feed_forward.experts.{expert}."
                 for projections in (("w1", "w3"), ("w2",)):
                     weights = [tensors.get_tensor(prefix + p + ".weight").cuda() for p in projections]
-                    divisor = (2688 / torch.stack([w.abs().amax().float() for w in weights]).max()).reshape(1)
+                    divisor = (_PEAK / torch.stack([w.abs().amax().float() for w in weights]).max()).reshape(1)
                     for proj, weight in zip(projections, weights, strict=True):
                         q, sf = _custom_ops.scaled_fp4_quant(weight, divisor, is_sf_swizzled_layout=False)
                         base = prefix + proj + "."
