@@ -21,6 +21,8 @@ tensor seconds apart in one process.  That is what
 """
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -30,26 +32,27 @@ from tessera.encode import viterbi_window
 # (BL, BC, WARPS) -- the incumbent, a wider column tile, a taller class tile,
 # and one that overshoots ``low`` on the 12-bit shape so ``mask_l`` is
 # exercised rather than assumed.
+GB10 = SimpleNamespace(multi_processor_count=48, warp_size=32)
 TILES = [(128, 2, 4), (128, 8, 4), (256, 4, 8), (64, 4, 2), (1024, 4, 8)]
 
 
 def test_an_unset_knob_is_the_derived_tile():
     for low, n in ((2048, 192), (1024, 64), (256, 8)):
-        assert wv._resolve_tile_best(low, n) == wv._tile_best(low, n)
+        assert wv._resolve_tile_best(low, n, GB10) == wv._tile_best(low, n, GB10)
 
 
 def test_an_empty_knob_is_the_derived_tile(monkeypatch):
     monkeypatch.setenv(wv._BEST_TILE_ENV, "")
-    assert wv._resolve_tile_best(2048, 192) == wv._tile_best(2048, 192)
+    assert wv._resolve_tile_best(2048, 192, GB10) == wv._tile_best(2048, 192, GB10)
 
 
 def test_a_set_knob_is_taken_verbatim(monkeypatch):
     monkeypatch.setenv(wv._BEST_TILE_ENV, "256,4,8")
-    assert wv._resolve_tile_best(2048, 192) == (256, 4, 8)
+    assert wv._resolve_tile_best(2048, 192, GB10) == (256, 4, 8)
     # Not clamped to the problem.  The kernel masks, and clamping would
     # silently collapse two arms of a screen onto one point.
     monkeypatch.setenv(wv._BEST_TILE_ENV, "4096,16,8")
-    assert wv._resolve_tile_best(2048, 192) == (4096, 16, 8)
+    assert wv._resolve_tile_best(2048, 192, GB10) == (4096, 16, 8)
 
 
 @pytest.mark.parametrize("raw,says", [
@@ -66,7 +69,7 @@ def test_a_set_knob_is_taken_verbatim(monkeypatch):
 def test_a_bad_knob_is_refused_by_name(monkeypatch, raw, says):
     monkeypatch.setenv(wv._BEST_TILE_ENV, raw)
     with pytest.raises(ValueError) as exc:
-        wv._resolve_tile_best(2048, 192)
+        wv._resolve_tile_best(2048, 192, GB10)
     assert wv._BEST_TILE_ENV in str(exc.value)
     assert says in str(exc.value)
 
@@ -125,3 +128,21 @@ def test_every_tile_returns_the_same_bytes(monkeypatch, window_bits, rate,
     assert torch.equal(states, ref_states)
     assert sse == ref_sse, (sse.hex(), ref_sse.hex())
     assert len(set(seen.values())) == 1, seen
+
+
+@cuda
+@pytest.mark.parametrize("rate", [4, 5, 7, 8])
+def test_narrow_grid_supplies_each_sm_with_work(monkeypatch, rate):
+    """Each SM can run a tile when the 32-column input has enough classes."""
+    monkeypatch.setenv(wv._BEST_FORM_ENV, "1")
+    monkeypatch.setenv(wv._GRAPH_ENV, "1")
+    wv.window_plan_cache_clear()
+    targets, table, weights = _inputs(14, rate, 8, 32, seed=483)
+    args = targets, table, 14, rate, weights
+    states, sse = viterbi_window(*args)
+    ref, ref_sse = viterbi_window(*args, impl="reference")
+    assert torch.equal(states, ref)
+    assert sse.hex() == ref_sse.hex()
+    plan, = wv._window_maps()[0].values()
+    sm_count = torch.cuda.get_device_properties(targets.device).multi_processor_count
+    assert plan.bgrid[0] * plan.bgrid[1] >= sm_count

@@ -744,48 +744,27 @@ def _resolve_best_form() -> bool:
     return raw == "1"
 
 
-def _tile_best(low: int, n: int):
-    """Class/column tile for the best-form step.
-
-    ``_tile`` sizes a program by its ``FAN``-wide *output*; the best-form's
-    output is one float per class with the ``FAN`` in a loop, so the same rule
-    would leave a program ``FAN`` times too small.  Size it by the lanes
-    instead -- about 256 class-column elements a program, never wider than the
-    problem. The grid is ``(cdiv(low, bl), cdiv(width, bc))``; its overall
-    dimensions also change when ``_layout`` admits a wider column batch.
-    """
-    bl = 1
-    while bl < low and bl < 128:
-        bl *= 2
-    bl = min(bl, low)
-    bc = 1
-    while bc < n and bl * bc < 256:
-        bc *= 2
-    warps = max(1, min(8, (bl * bc) // 64))
-    return bl, bc, warps
+def _tile_best(low: int, n: int, props):
+    """Give each SM work before packing columns into a larger tile."""
+    sms, lanes = props.multi_processor_count, props.warp_size
+    # Split the classes if one warp per tile would leave SMs idle.
+    per_sm = max(1, low * n // sms)
+    bl = min(low, lanes, 1 << (per_sm.bit_length() - 1))
+    # Pack columns only when each SM can take one column group. The wide
+    # screen used up to four warps with two elements per lane.
+    columns = max(1, n // sms)
+    bc = min(8, 1 << (columns.bit_length() - 1))
+    return bl, bc, max(1, bl * bc // (2 * lanes))
 
 
-#: An explicit ``BL,BC,WARPS`` for the best-form step, so its tile can be
-#: screened instead of assumed.  ``_tile_best``'s rule caps ``bl`` at 128 and
-#: then admits only ``bc = 2``, because its budget test is ``bl * bc < 256``;
-#: both production shapes therefore land on the same 128x2 at 4 warps, a point
-#: chosen before ``_layout`` began admitting ``FAN`` times as many columns.
-#: Whether that point is still right in the wider column shape is a
-#: measurement, and this is the knob that takes it.
-#:
-#: Read per call and carried in the plan-cache key, like the other two window
-#: knobs, so one process can put several tiles on one tensor.  Every tile
-#: writes identical bytes: ``_step_best`` masks both axes (``li < low``,
-#: ``ci < m``), so an oversized tile wastes lanes and changes nothing else.
-#: A screen that cannot show identical states and an identical ``sse`` for
-#: every configuration has measured something other than this tile.
+#: Override BL, BC and WARPS for tile screens. The plan key includes the override.
 _BEST_TILE_ENV = "TESSERA_WINDOW_BEST_TILE"
 
 
-def _resolve_tile_best(low: int, n: int):
+def _resolve_tile_best(low: int, n: int, props):
     raw = os.environ.get(_BEST_TILE_ENV)
     if raw is None or raw == "":
-        return _tile_best(low, n)
+        return _tile_best(low, n, props)
     parts = raw.split(",")
     if len(parts) != 3:
         raise ValueError(
@@ -894,7 +873,7 @@ class _WindowPlan:
         self.nxt = torch.empty(width, resident, dtype=torch.float32, device=device)
 
         self.bl, self.bc, self.warps = _tile(fan, low, width)
-        self.bbl, self.bbc, self.bwarps = _resolve_tile_best(low, width)
+        self.bbl, self.bbc, self.bwarps = _resolve_tile_best(low, width, torch.cuda.get_device_properties(device))
         self.bscan = _resolve_scan_unroll(fan, self.bbl, self.bbc, self.bwarps)
         self.scan_unroll = _resolve_scan_unroll(fan, self.bl, self.bc, self.warps)
         self.grid = (triton.cdiv(low, self.bl), triton.cdiv(width, self.bc))
