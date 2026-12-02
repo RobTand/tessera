@@ -295,7 +295,7 @@ ts_py_library(
     deps = [
         "//experiments:full_engine_resource_partition",
         "//experiments:full_engine_resources",
-        "//experiments:full_engine_timing_observation_cycle",
+        "//experiments:full_engine_timing_observation",
         "//experiments:report_full_engine_resources",
         ":test_full_engine_timing_tp2_lib",
     ],
@@ -4276,7 +4276,7 @@ ts_py_library(
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/contract",
         "//tools:__init__",
-        "//tools:tessera_construction_census_cycle",
+        "//tools:tessera_construction_census",
     ],
 )
 
@@ -7534,6 +7534,9 @@ ts_py_test(
     name = "test_full_engine_timing_observation",
     path = "tests/test_full_engine_timing_observation.py",
     library = ":test_full_engine_timing_observation_lib",
+    deps = [
+        "//experiments:bench_native_moe_operator",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -7545,6 +7548,9 @@ ts_py_test(
     name = "test_full_engine_timing_observation.bytes",
     path = "tests/test_full_engine_timing_observation.py",
     library = ":test_full_engine_timing_observation_lib",
+    deps = [
+        "//experiments:bench_native_moe_operator",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -7558,7 +7564,7 @@ ts_py_library(
         "test_full_engine_timing_observation.py",
     ],
     deps = [
-        "//experiments:full_engine_timing_observation_cycle",
+        "//experiments:full_engine_timing_observation",
     ],
 )
 
@@ -7566,6 +7572,9 @@ ts_py_test(
     name = "test_full_engine_timing_tp2",
     path = "tests/test_full_engine_timing_tp2.py",
     library = ":test_full_engine_timing_tp2_lib",
+    deps = [
+        "//experiments:bench_native_moe_operator",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -7577,6 +7586,9 @@ ts_py_test(
     name = "test_full_engine_timing_tp2.bytes",
     path = "tests/test_full_engine_timing_tp2.py",
     library = ":test_full_engine_timing_tp2_lib",
+    deps = [
+        "//experiments:bench_native_moe_operator",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -7591,7 +7603,8 @@ ts_py_library(
     ],
     deps = [
         "//experiments:capture_full_engine_resources",
-        "//experiments:full_engine_timing_observation_cycle",
+        "//experiments:full_engine_timing_observation",
+        "//experiments:full_engine_timing_world",
         "//experiments:full_engine_timings",
     ],
 )
@@ -7600,6 +7613,9 @@ ts_py_test(
     name = "test_full_engine_timings",
     path = "tests/test_full_engine_timings.py",
     library = ":test_full_engine_timings_lib",
+    deps = [
+        "//experiments:bench_native_moe_operator",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -7611,6 +7627,9 @@ ts_py_test(
     name = "test_full_engine_timings.bytes",
     path = "tests/test_full_engine_timings.py",
     library = ":test_full_engine_timings_lib",
+    deps = [
+        "//experiments:bench_native_moe_operator",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -7659,7 +7678,7 @@ ts_py_library(
         "fixtures/full_engine_resource_ledger.json",
     ],
     deps = [
-        "//experiments:bench_native_moe_operator_cycle",
+        "//experiments:bench_native_operator",
         "//experiments:capture_full_engine_resources",
         "//experiments:full_engine_bootstrap",
         "//experiments:full_engine_ownership",
@@ -8621,7 +8640,7 @@ ts_py_library(
         "test_glm_packed_tp2_control.py",
     ],
     deps = [
-        "//experiments:glm_packed_moe_control_cycle",
+        "//experiments:glm_packed_tp2_control",
     ],
 )
 
@@ -8779,7 +8798,7 @@ ts_py_library(
         "test_glm_selected_expert_control.py",
     ],
     deps = [
-        "//experiments:glm_repeated_expert_control_cycle",
+        "//experiments:glm_selected_expert_control",
     ],
 )
 
@@ -13570,6 +13589,9 @@ ts_py_test(
     name = "test_native_a4_serving",
     path = "tests/test_native_a4_serving.py",
     library = ":test_native_a4_serving_lib",
+    deps = [
+        "//experiments:bench_native_moe_operator",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -13581,6 +13603,9 @@ ts_py_test(
     name = "test_native_a4_serving.bytes",
     path = "tests/test_native_a4_serving.py",
     library = ":test_native_a4_serving_lib",
+    deps = [
+        "//experiments:bench_native_moe_operator",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -13594,7 +13619,7 @@ ts_py_library(
         "test_native_a4_serving.py",
     ],
     deps = [
-        "//experiments:t4_code/t4_fused_qualify_cycle",
+        "//experiments:t4_code/t4_fused_qualify",
     ],
 )
 
@@ -13639,6 +13664,9 @@ ts_py_test(
     name = "test_native_dense_tp",
     path = "tests/test_native_dense_tp.py",
     library = ":test_native_dense_tp_lib",
+    deps = [
+        "//experiments:bench_native_moe_operator",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -13650,6 +13678,9 @@ ts_py_test(
     name = "test_native_dense_tp.bytes",
     path = "tests/test_native_dense_tp.py",
     library = ":test_native_dense_tp_lib",
+    deps = [
+        "//experiments:bench_native_moe_operator",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -13663,11 +13694,10 @@ ts_py_library(
         "test_native_dense_tp.py",
     ],
     deps = [
-        "//experiments:bench_native_moe_operator_cycle",
+        "//experiments:bench_native_operator",
         "//src/tessera:__init__",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/lane",
-        ":test_native_operator_receipt_lib",
     ],
 )
 
@@ -13852,6 +13882,9 @@ ts_py_test(
     name = "test_native_measurement_acceptance",
     path = "tests/test_native_measurement_acceptance.py",
     library = ":test_native_measurement_acceptance_lib",
+    deps = [
+        "//experiments:bench_native_moe_operator",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -13863,6 +13896,9 @@ ts_py_test(
     name = "test_native_measurement_acceptance.bytes",
     path = "tests/test_native_measurement_acceptance.py",
     library = ":test_native_measurement_acceptance_lib",
+    deps = [
+        "//experiments:bench_native_moe_operator",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -13876,7 +13912,7 @@ ts_py_library(
         "test_native_measurement_acceptance.py",
     ],
     deps = [
-        "//experiments:bench_native_moe_operator_cycle",
+        "//experiments:bench_native_operator",
     ],
 )
 
@@ -13908,7 +13944,8 @@ ts_py_library(
         "test_native_moe_glm_owner.py",
     ],
     deps = [
-        "//experiments:bench_native_moe_operator_cycle",
+        "//experiments:bench_native_moe_operator",
+        "//experiments:bench_native_operator",
     ],
 )
 
@@ -13943,7 +13980,8 @@ ts_py_library(
         "//experiments:configs/lfm25_first_model_clean_20260907.json",
     ],
     deps = [
-        "//experiments:bench_native_moe_operator_cycle",
+        "//experiments:bench_native_moe_operator",
+        "//experiments:bench_native_operator",
         "//experiments:measure_glm_native_execution",
         "//src/tessera:__init__",
         "//src/tessera:serving/__init__",
@@ -13979,7 +14017,7 @@ ts_py_library(
         "test_native_moe_request_artifacts.py",
     ],
     deps = [
-        "//experiments:bench_native_moe_operator_cycle",
+        "//experiments:bench_native_moe_operator",
     ],
 )
 
@@ -14015,7 +14053,7 @@ ts_py_library(
         "//experiments:configs/glm53_routed_owner_tp2_20260917.json",
     ],
     deps = [
-        "//experiments:bench_native_moe_operator_cycle",
+        "//experiments:bench_native_moe_operator",
     ],
 )
 
@@ -14052,7 +14090,8 @@ ts_py_library(
         "//experiments:configs/lfm25_first_model_clean_20260907.json",
     ],
     deps = [
-        "//experiments:bench_native_moe_operator_cycle",
+        "//experiments:bench_native_moe_operator",
+        "//experiments:bench_native_operator",
         "//src/tessera:__init__",
         "//src/tessera:fused",
         "//src/tessera:routed_fused",
@@ -14071,6 +14110,9 @@ ts_py_test(
         "//src/tessera:identity.py",
         "//src/tessera:projection.py",
     ],
+    deps = [
+        "//experiments:bench_native_moe_operator",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -14086,6 +14128,9 @@ ts_py_test(
         "//src/tessera:identity.py",
         "//src/tessera:projection.py",
     ],
+    deps = [
+        "//experiments:bench_native_moe_operator",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -14099,7 +14144,7 @@ ts_py_library(
         "test_native_operator_receipt.py",
     ],
     deps = [
-        "//experiments:bench_native_moe_operator_cycle",
+        "//experiments:bench_native_operator",
         "//experiments:native_operator_resources",
         "//src/tessera:__init__",
         "//src/tessera:alphabet",
@@ -14227,7 +14272,8 @@ ts_py_test(
     path = "tests/test_native_shape_gitless.py",
     library = ":test_native_shape_gitless_lib",
     deps = [
-        "//experiments:full_engine_timing_observation_cycle",
+        "//experiments:bench_native_moe_operator",
+        "//experiments:full_engine_timing_observation",
         "//experiments:step4_capture_driver",
         "//experiments:step4_route_qualification",
         "//experiments:step4_tp2_peer",
@@ -14245,7 +14291,8 @@ ts_py_test(
     path = "tests/test_native_shape_gitless.py",
     library = ":test_native_shape_gitless_lib",
     deps = [
-        "//experiments:full_engine_timing_observation_cycle",
+        "//experiments:bench_native_moe_operator",
+        "//experiments:full_engine_timing_observation",
         "//experiments:step4_capture_driver",
         "//experiments:step4_route_qualification",
         "//experiments:step4_tp2_peer",
@@ -14275,7 +14322,8 @@ ts_py_test(
     path = "tests/test_native_shape_time_application.py",
     library = ":test_native_shape_time_application_lib",
     deps = [
-        "//experiments:full_engine_timing_observation_cycle",
+        "//experiments:bench_native_moe_operator",
+        "//experiments:full_engine_timing_observation",
         "//experiments:step4_capture_driver",
         "//experiments:step4_route_qualification",
         "//experiments:step4_tp2_peer",
@@ -14293,7 +14341,8 @@ ts_py_test(
     path = "tests/test_native_shape_time_application.py",
     library = ":test_native_shape_time_application_lib",
     deps = [
-        "//experiments:full_engine_timing_observation_cycle",
+        "//experiments:bench_native_moe_operator",
+        "//experiments:full_engine_timing_observation",
         "//experiments:step4_capture_driver",
         "//experiments:step4_route_qualification",
         "//experiments:step4_tp2_peer",
@@ -14315,7 +14364,7 @@ ts_py_library(
         "//:README.md",
     ],
     deps = [
-        "//experiments:bench_native_moe_operator_cycle",
+        "//experiments:bench_native_operator",
         "//experiments:step4_capture_launch",
         "//src/tessera:__init__",
         "//src/tessera:routed_fused",
@@ -14342,7 +14391,8 @@ ts_py_test(
     path = "tests/test_native_shape_time_scopes.py",
     library = ":test_native_shape_time_scopes_lib",
     deps = [
-        "//experiments:full_engine_timing_observation_cycle",
+        "//experiments:bench_native_moe_operator",
+        "//experiments:full_engine_timing_observation",
         "//experiments:step4_capture_driver",
         "//experiments:step4_route_qualification",
         "//experiments:step4_tp2_peer",
@@ -14361,7 +14411,8 @@ ts_py_test(
     path = "tests/test_native_shape_time_scopes.py",
     library = ":test_native_shape_time_scopes_lib",
     deps = [
-        "//experiments:full_engine_timing_observation_cycle",
+        "//experiments:bench_native_moe_operator",
+        "//experiments:full_engine_timing_observation",
         "//experiments:step4_capture_driver",
         "//experiments:step4_route_qualification",
         "//experiments:step4_tp2_peer",
@@ -16387,7 +16438,7 @@ ts_py_test(
         "//src/tessera:serving/build_identity",
         "//tools:_flux_gpu_jobspec",
         "//tools:comparison_arm_identity",
-        "//tools:tessera_construction_census_cycle",
+        "//tools:tessera_construction_census",
         "//tools:tessera_lane_preflight",
         "//tools:tessera_route_census",
         "//tools:tessera_update_construction_block",
@@ -16561,7 +16612,7 @@ ts_py_test(
         "//src/tessera:serving/build_identity",
         "//tools:_flux_gpu_jobspec",
         "//tools:comparison_arm_identity",
-        "//tools:tessera_construction_census_cycle",
+        "//tools:tessera_construction_census",
         "//tools:tessera_lane_preflight",
         "//tools:tessera_route_census",
         "//tools:tessera_update_construction_block",
@@ -16888,7 +16939,7 @@ ts_py_library(
         "//src/tessera:serving/bf16_route",
         "//src/tessera:unit_artifact",
         "//tools:__init__",
-        "//tools:tessera_construction_census_cycle",
+        "//tools:tessera_projection_smoke",
     ],
 )
 
@@ -18352,6 +18403,7 @@ ts_py_library(
         "//experiments:full_engine_snapshot_codec.py",
         "//experiments:full_engine_timing_boundaries.py",
         "//experiments:full_engine_timing_observation.py",
+        "//experiments:full_engine_timing_witness.py",
         "//experiments:full_engine_timing_worker.py",
         "//experiments:full_engine_timing_world.py",
         "//experiments:full_engine_timings.py",
@@ -18371,6 +18423,7 @@ ts_py_library(
         "//experiments:glm53_full_body_cost.py",
         "//experiments:glm53_nope_check.py",
         "//experiments:glm_control_pytest_python.py",
+        "//experiments:glm_expert_comparison.py",
         "//experiments:glm_native_construction.py",
         "//experiments:glm_packed_intake_observer.py",
         "//experiments:glm_packed_moe_control.py",
@@ -21417,6 +21470,7 @@ ts_py_library(
         "//experiments:full_engine_snapshot_codec.py",
         "//experiments:full_engine_timing_boundaries.py",
         "//experiments:full_engine_timing_observation.py",
+        "//experiments:full_engine_timing_witness.py",
         "//experiments:full_engine_timing_worker.py",
         "//experiments:full_engine_timing_world.py",
         "//experiments:full_engine_timings.py",
@@ -21436,6 +21490,7 @@ ts_py_library(
         "//experiments:glm53_full_body_cost.py",
         "//experiments:glm53_nope_check.py",
         "//experiments:glm_control_pytest_python.py",
+        "//experiments:glm_expert_comparison.py",
         "//experiments:glm_native_construction.py",
         "//experiments:glm_packed_intake_observer.py",
         "//experiments:glm_packed_moe_control.py",
@@ -22046,6 +22101,7 @@ ts_py_library(
         "//experiments:full_engine_snapshot_codec.py",
         "//experiments:full_engine_timing_boundaries.py",
         "//experiments:full_engine_timing_observation.py",
+        "//experiments:full_engine_timing_witness.py",
         "//experiments:full_engine_timing_worker.py",
         "//experiments:full_engine_timing_world.py",
         "//experiments:full_engine_timings.py",
@@ -22065,6 +22121,7 @@ ts_py_library(
         "//experiments:glm53_full_body_cost.py",
         "//experiments:glm53_nope_check.py",
         "//experiments:glm_control_pytest_python.py",
+        "//experiments:glm_expert_comparison.py",
         "//experiments:glm_native_construction.py",
         "//experiments:glm_packed_intake_observer.py",
         "//experiments:glm_packed_moe_control.py",
@@ -22706,7 +22763,7 @@ ts_py_library(
         "//src/tessera:__init__",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/contract",
-        "//tools:tessera_construction_census_cycle",
+        "//tools:tessera_construction_census",
     ],
 )
 
@@ -23381,7 +23438,7 @@ ts_py_library(
         "test_serving_moe_dispatch.py",
     ],
     deps = [
-        "//experiments:glm_packed_moe_control_cycle",
+        "//experiments:glm_packed_moe_control",
         "//src/tessera:__init__",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/config",
@@ -25065,7 +25122,8 @@ ts_py_test(
     path = "tests/test_step4_capture_launch.py",
     library = ":test_step4_capture_launch_lib",
     deps = [
-        "//experiments:full_engine_timing_observation_cycle",
+        "//experiments:bench_native_moe_operator",
+        "//experiments:full_engine_timing_observation",
         "//src/tessera:serving/runtime_image",
     ],
     lane = "torch",
@@ -25080,7 +25138,8 @@ ts_py_test(
     path = "tests/test_step4_capture_launch.py",
     library = ":test_step4_capture_launch_lib",
     deps = [
-        "//experiments:full_engine_timing_observation_cycle",
+        "//experiments:bench_native_moe_operator",
+        "//experiments:full_engine_timing_observation",
         "//src/tessera:serving/runtime_image",
     ],
     lane = "bytes",
@@ -25107,7 +25166,8 @@ ts_py_test(
     path = "tests/test_step4_route_kinds.py",
     library = ":test_step4_route_kinds_lib",
     deps = [
-        "//experiments:full_engine_timing_observation_cycle",
+        "//experiments:bench_native_moe_operator",
+        "//experiments:full_engine_timing_observation",
         "//experiments:step4_tp2_peer",
         "//src/tessera:serving/runtime_image",
     ],
@@ -25123,7 +25183,8 @@ ts_py_test(
     path = "tests/test_step4_route_kinds.py",
     library = ":test_step4_route_kinds_lib",
     deps = [
-        "//experiments:full_engine_timing_observation_cycle",
+        "//experiments:bench_native_moe_operator",
+        "//experiments:full_engine_timing_observation",
         "//experiments:step4_tp2_peer",
         "//src/tessera:serving/runtime_image",
     ],
@@ -26093,6 +26154,9 @@ ts_py_test(
     name = "test_t4_fused_qualify",
     path = "tests/test_t4_fused_qualify.py",
     library = ":test_t4_fused_qualify_lib",
+    deps = [
+        "//experiments:bench_native_moe_operator",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -26104,6 +26168,9 @@ ts_py_test(
     name = "test_t4_fused_qualify.bytes",
     path = "tests/test_t4_fused_qualify.py",
     library = ":test_t4_fused_qualify_lib",
+    deps = [
+        "//experiments:bench_native_moe_operator",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -26117,7 +26184,8 @@ ts_py_library(
         "test_t4_fused_qualify.py",
     ],
     deps = [
-        "//experiments:t4_code/t4_fused_qualify_cycle",
+        "//experiments:t4_code/t4_fused_qualify",
+        "//experiments:t4_code/t4_t8_baseline",
         "//experiments:t8r_speed/declared_inputs",
         "//src/tessera:__init__",
         "//src/tessera:routed_fused",
@@ -26177,6 +26245,9 @@ ts_py_test(
     name = "test_t4_prepare_inputs_release_gate",
     path = "tests/test_t4_prepare_inputs_release_gate.py",
     library = ":test_t4_prepare_inputs_release_gate_lib",
+    deps = [
+        "//experiments:bench_native_moe_operator",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -26188,6 +26259,9 @@ ts_py_test(
     name = "test_t4_prepare_inputs_release_gate.bytes",
     path = "tests/test_t4_prepare_inputs_release_gate.py",
     library = ":test_t4_prepare_inputs_release_gate_lib",
+    deps = [
+        "//experiments:bench_native_moe_operator",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -26853,7 +26927,8 @@ ts_py_test(
     path = "tests/test_tp2_run_plan_bootstrap_env.py",
     library = ":test_tp2_run_plan_bootstrap_env_lib",
     deps = [
-        "//experiments:full_engine_timing_observation_cycle",
+        "//experiments:bench_native_moe_operator",
+        "//experiments:full_engine_timing_observation",
     ],
     lane = "torch",
     args = [
@@ -26867,7 +26942,8 @@ ts_py_test(
     path = "tests/test_tp2_run_plan_bootstrap_env.py",
     library = ":test_tp2_run_plan_bootstrap_env_lib",
     deps = [
-        "//experiments:full_engine_timing_observation_cycle",
+        "//experiments:bench_native_moe_operator",
+        "//experiments:full_engine_timing_observation",
     ],
     lane = "bytes",
     args = [
@@ -27325,6 +27401,7 @@ ts_py_library(
         "//experiments:full_engine_snapshot_codec.py",
         "//experiments:full_engine_timing_boundaries.py",
         "//experiments:full_engine_timing_observation.py",
+        "//experiments:full_engine_timing_witness.py",
         "//experiments:full_engine_timing_worker.py",
         "//experiments:full_engine_timing_world.py",
         "//experiments:full_engine_timings.py",
@@ -27344,6 +27421,7 @@ ts_py_library(
         "//experiments:glm53_full_body_cost.py",
         "//experiments:glm53_nope_check.py",
         "//experiments:glm_control_pytest_python.py",
+        "//experiments:glm_expert_comparison.py",
         "//experiments:glm_native_construction.py",
         "//experiments:glm_packed_intake_observer.py",
         "//experiments:glm_packed_moe_control.py",
@@ -28090,6 +28168,7 @@ ts_py_library(
         "//experiments:full_engine_snapshot_codec.py",
         "//experiments:full_engine_timing_boundaries.py",
         "//experiments:full_engine_timing_observation.py",
+        "//experiments:full_engine_timing_witness.py",
         "//experiments:full_engine_timing_worker.py",
         "//experiments:full_engine_timing_world.py",
         "//experiments:full_engine_timings.py",
@@ -28109,6 +28188,7 @@ ts_py_library(
         "//experiments:glm53_full_body_cost.py",
         "//experiments:glm53_nope_check.py",
         "//experiments:glm_control_pytest_python.py",
+        "//experiments:glm_expert_comparison.py",
         "//experiments:glm_native_construction.py",
         "//experiments:glm_packed_intake_observer.py",
         "//experiments:glm_packed_moe_control.py",
