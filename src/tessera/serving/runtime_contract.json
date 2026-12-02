@@ -4,7 +4,8 @@
  "quant_method": {
   "canonical": "tessera",
   "accepted": [
-   "tessera"
+   "tessera",
+   "tessera_activation_v1"
   ],
   "legacy": []
  },

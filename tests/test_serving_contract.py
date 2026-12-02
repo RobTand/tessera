@@ -430,6 +430,7 @@ def test_the_packaged_contract_loads_and_validates(contract):
     assert contract["schema"] == CONTRACT_SCHEMA
     assert contract["lane_eligibility"]["schema"] == LANE_ELIGIBILITY_SCHEMA
     assert contract["quant_method"]["canonical"] == REQUIRES_PLUGIN
+    assert contract["quant_method"]["accepted"] == contract["supported_quant_methods"]
 
 
 def test_the_file_is_reachable_through_importlib_resources():
