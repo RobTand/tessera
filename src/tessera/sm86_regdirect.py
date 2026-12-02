@@ -116,7 +116,6 @@ class Routing:
     top_k: int
     _sorted: torch.Tensor
     _items: torch.Tensor
-    _four: torch.Tensor
 
 
 def routes(expert_ids, experts, *, device):
@@ -130,15 +129,13 @@ def routes(expert_ids, experts, *, device):
     if ids.min() < 0 or ids.max() >= experts:
         raise ValueError("expert_ids outside expert range")
     sb = 8 * _route_tiles(ids.numel(), experts)
-    tasks, four, first = [], [], 0
+    tasks, first = [], 0
     for e, count in enumerate(ids.bincount(minlength=experts).tolist()):
         end = first + count
         tasks.extend((e, pos, min(end, pos + sb)) for pos in range(first, end, sb))
-        four.extend((e, pos, min(end, pos + 4)) for pos in range(first, end, 4))
         first = end
     return Routing(experts, m, top_k, ids.argsort(stable=True).to(device=device, dtype=torch.int32),
-                   torch.tensor(tasks, device=device, dtype=torch.int32),
-                   torch.tensor(four, device=device, dtype=torch.int32))
+                   torch.tensor(tasks, device=device, dtype=torch.int32))
 
 
 _POINTERS = _WEIGHT + ("x", "a_scale", "sorted", "items", "rw", "out", "partial", "dump", "arrivals", "x_lo", "a_scale_lo")
@@ -251,8 +248,6 @@ def forward(weight, x, *, a_mode, a_scale=None, routing=None, route_weight=None,
             raise ValueError("x_lo requires e4m3")
         _plane("x_lo", x_lo, dtype, x.shape, 16, device)
         _plane("a_scale_lo", a_scale_lo, torch.float32, (arows,), device=device)
-        if routing is not None:
-            items = routing._four
     if route_weight is not None:
         if weight.mode != 2:
             raise ValueError("only down takes route_weight")
@@ -261,7 +256,9 @@ def forward(weight, x, *, a_mode, a_scale=None, routing=None, route_weight=None,
         raise ValueError("limit must be positive")
     if device.type != "cuda":
         raise ValueError("sm86_regdirect needs NVIDIA sm_80+")
-    rt = 1 if x_lo is not None else _route_tiles(n, e)
+    rt = 1 if routing is None and x_lo is not None else _route_tiles(n, e)
+    if rt > 1:
+        x_lo = a_scale_lo = None
     width = 4 if x_lo is not None else 8 * rt
     count = len(items) if items is not None else (n + width - 1) // width
     sms = torch.cuda.get_device_properties(device).multi_processor_count

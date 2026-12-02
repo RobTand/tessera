@@ -567,7 +567,9 @@ FP32 partials in part order. Batch size and device can change the part
 count and the rounding of inexact sums. Callers can specify the part count.
 
 E4M3 callers can supply `x_lo` and `a_scale_lo` together. The launcher
-groups up to four routes per tile. The same MMA computes the two terms
+groups dense inputs into tiles of up to four routes. Routed inputs keep their
+single-term grouping. A one-tile superblock with up to four routes uses both
+terms. All other routed superblocks use the high term. The same MMA computes both terms
 in separate columns. Each term accumulates in FP32 through split reduction.
 The epilogue combines the scaled terms before applying the weight scale,
 SwiGLU or route weight, and BF16 rounding. This module has no serving-plugin entry.
