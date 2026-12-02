@@ -13,6 +13,9 @@ using tessera::rdna::make_split_cost_spec;
 using tessera::rdna::partial_cost_den;
 using tessera::rdna::tile_range;
 
+constexpr unsigned launch_threads = 128;
+constexpr int64_t hip_max_x = int64_t(UINT32_MAX / launch_threads);
+
 struct LaunchShape {
     int mt, splits, split_capacity, wgps;
     int64_t tiles;
@@ -49,14 +52,8 @@ inline LaunchShape launch_shape(int rows, int routes, int experts, int projectio
                              lds_bytes, gfx11, routed_bm != 0, plan_tiles, paired);
     }
     int64_t cap = items > workgroups ? items : workgroups;
-    constexpr int64_t hip_max_x = int64_t(UINT32_MAX / 128);
-    auto limit = [&](int s) {
-        int64_t split_lim = INT32_MAX / s;
-        return split_lim < hip_max_x ? split_lim : hip_max_x;
-    };
-    while (splits > 1 && tiles > limit(splits) && cap > limit(splits)) splits /= 2;
     return {mt, splits, workgroups, processors, tiles, unsigned(items),
-            unsigned(tiles <= limit(splits) ? tiles : cap)};
+            unsigned(tiles <= hip_max_x ? tiles : cap)};
 }
 
 // A 16-row tile with 1..8 remaining routes packs the residual FP8 term into WMMA rows 8..15.
