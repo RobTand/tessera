@@ -66,6 +66,7 @@ def test_packed_rate_requires_two_supported_rates_and_a_valid_boundary(a, b, ksa
     ("table", lambda t: torch.zeros(t.numel() + 1, dtype=t.dtype)[1:].view_as(t)),
     ("wire", lambda t: t[:-1]), ("expert_hist0", lambda t: t + 1),
     ("kperm", lambda t: t * 0), ("wscale", lambda t: t[..., ::2]),
+    ("wscale", lambda t: torch.frombuffer(bytearray(t.nbytes + 1), dtype=t.dtype, offset=1).view_as(t)),
 ])
 def test_malformed_planes(field, change):
     from tessera import sm86_regdirect as rd
