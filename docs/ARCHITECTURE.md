@@ -9345,8 +9345,10 @@ Both stock exporters require a construction census for each architecture in
 the source `config.json`. Stock targets accept prefix and substring renames
 to strings. The exporters refuse other populated mapper fields. GLM stock
 constructors suppress quantization for attention, vision and router Linears.
-The exporters refuse those targets and any numbered routed expert member.
-Stock MoE dispatch still needs a separate attestation.
+The exporters refuse those targets, any numbered routed expert member, and
+any `lm_head` (`ParallelLMHead`) output head target. Stock MoE dispatch and
+`ParallelLMHead` stock quantization still need separate attestations, and
+bare `lm_head` has no dotted checkpoint path.
 
 Each stock group lists sorted, unique, bare dotted checkpoint paths. All
 members of a fused Linear must use the same stock kind or all stay at source
@@ -10954,7 +10956,7 @@ A plan can select the E4M3 grid (`TESSERA_FP8`) and a supported dense rung for t
 The exporter refuses missing or true `tie_word_embeddings`, padded vocabularies, unsupported families or architectures (delegating family/padding checks to `head_route.require_head_geometry`), and does not let `--allow-unserveable` bypass head recipe validation.
 Because GLM's weight mapper requires the dot after `lm_head.`, the exporter writes `language_model.lm_head.wire_bytes` and declares the target `language_model.lm_head` in the runtime namespace in `config_groups`.
 Its manifest records the source name, shape, grid, rung, and container bytes, while MTP draft accounting still counts a planned head at its source precision size.
-When `--stock-twin` is requested, the twin declares the head in an FP8 `compressed-tensors` group.
+When `--stock-twin` is requested with a quantized head, the exporter refuses before encoding because IMG-N has not attested `ParallelLMHead` stock quantization and bare `lm_head` has no dotted checkpoint path.
 Decoder `--layers` limits apply independently of this head selection.
 An omitted head or a plan entry of `"BF16"` or `"PASSTHROUGH"` keeps the source weight.
 

@@ -3659,7 +3659,7 @@ def main():
                         for key, value in stock_tensors[m].items():
                             twin_payload[f"{module_of(m)}.{key}"] = value.cpu()
             if twin is not None:
-                twin_modules[family].extend(module if m == GLM_HEAD else module_of(m) for m in members)
+                twin_modules[family].extend(module_of(m) for m in members)
                 twin_records[module] = {"family": family, "members": [module_of(m) for m in members],
                                         "resident_bytes": sum(stock_bytes(stock_tensors[m]) for m in members)}
             if module in direct_consumer_costs:

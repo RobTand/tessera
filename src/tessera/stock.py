@@ -542,7 +542,15 @@ def stock_targets(modules, architecture=None, *, config=None, tensor_names=None)
 
 def require_stock_linears(architectures, modules, *, config=None, tensor_names=None):
     """Check one planned stock kind before encoding and return its fused weight rosters."""
-    paths = {_stock_path(module) for module in modules}
+    raw = sorted(set(modules))
+    for module in raw:
+        if module == "lm_head" or module.endswith(".lm_head"):
+            raise SystemExit(
+                f"stock export of output head {module!r} is unattested: "
+                "IMG-N has not attested ParallelLMHead stock quantization and bare "
+                "'lm_head' has no dotted checkpoint path; keep lm_head at source "
+                "precision for a stock export")
+    paths = {_stock_path(module) for module in raw}
     glm = "Glm5NextForConditionalGeneration" in architectures
     unsupported = []
     for module in sorted(paths):
