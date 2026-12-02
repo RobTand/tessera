@@ -6467,7 +6467,7 @@ The required library is `tessera_routed_fused_e2m1`, built from
 FP4 instruction `mma.sync.kind::mxf4nvf4.block_scale.scale_vec::4X`
 with E2M1 operands, UE4M3 group scales, and FP32 accumulation.
 Preparation copies the activation global and checks that each FP32 weight global / activation global ratio is finite and positive.
-Each routed E2M1 launch creates its own zero counter on the caller's stream. The adapter retains its priced two-element counter table.
+Each routed E2M1 launch creates its own zero counter on the caller's stream; the adapter retains no persistent counter table.
 The BF16, E4M3 and E2M1 SwiGLU clamps preserve NaN in either projection.
 The decoder reads the packed WINDOW words directly; no whole-weight stock
 tile or generic FP8/BF16 substitute exists on this route.
@@ -7792,8 +7792,8 @@ placement and its fixed-order output sum.
 
 The dense and routed owners declare every retained tensor by reference.
 Resident prices include code tables, packed words, scale planes, incoming
-state, run metadata, descriptors, and epilogue ratios. The routed E2M1 price
-includes its retained two-element counter table. Each launch allocates its own work counter.
+state, run metadata, descriptors, epilogue ratios, and static input scales.
+The routed E2M1 owner retains no persistent counter table; each launch allocates its own work counter.
 They do not charge a materialized whole weight or obsolete TCQ tables.
 Historical A4ExpertAxis destination and shared-LUT receipts remain history;
 they do not describe the current WINDOW owner.
