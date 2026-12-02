@@ -10,9 +10,11 @@ from pathlib import Path
 
 import torch
 
-from .regdirect_routed import GROUPS, TABLES, TILE, KSTEP, STAGE1_RATES
+from .regdirect_routed import GROUPS, TABLES, TILE, KSTEP
 from .serving.backend import backend, ensure_toolchain_on_path, offload_flags, platform_token, probed_platform_token
 from .jit_build_lock import GUARDED_BUILD_SUFFIX, jit_build_lock
+
+SM86_RATES = (3, 4)
 
 
 _WEIGHT = ("wire", "expert_word0", "hist", "expert_hist0", "rate", "kperm", "table", "wscale")
@@ -67,7 +69,7 @@ def prepare(*, mode, ks, wire, expert_word0, hist, expert_hist0, rate, kperm, ta
     wo = ho = 0
     for packed, w0, h0 in zip(rate.tolist(), expert_word0.tolist(), expert_hist0.tolist()):
         ra, rb, ksa = packed & 15, (packed >> 4) & 15, packed >> 8
-        if ra not in STAGE1_RATES or rb not in STAGE1_RATES or not 0 <= ksa <= ks:
+        if ra not in SM86_RATES or rb not in SM86_RATES or not 0 <= ksa <= ks:
             raise ValueError(f"unsupported rate profile ra={ra}, rb={rb}, ksa={ksa}, ks={ks}")
         if w0 != wo or h0 != ho:
             raise ValueError("expert_word0 or expert_hist0 differs from the packed rate profile")
