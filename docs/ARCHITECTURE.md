@@ -10922,7 +10922,7 @@ the ceiling, so partial remote runfiles cannot silently reduce the population.
 Scanner unit tests remain remotely executable. Remote contract tests that read
 BUILD files declare those files explicitly in `tools/bazel/test_inputs.bzl`;
 the generator excludes BUILD files from inferred source inputs. Both test lanes
-share the declaration. The census limits are 117 modules and 172 sites.
+share the declaration. The census limits are 116 modules and 168 sites.
 The pinned scanner exemption requires an exact path and hash. Only `BBRUN_FINAL_SCAN=1` defers scanning to the
 shared client's final scanner step; `remote_gate.py` does not set that marker.
 Runner and hosted scans require the BuildBuddy key. The hosted workflow uploads
