@@ -881,3 +881,14 @@ def test_compact_staging_preserves_cached_reversal(field):
     with pytest.raises(GrammarError, match=f"{field} overlaps rev"):
         _plane_u8(bytes(8), "cpu", scratch, field)
     assert rev.tolist() == list(range(7, -1, -1))
+
+
+def test_supplied_word_buffer_has_both_slack_words_before_an_empty_pack():
+    from tessera.kernel_wire import pack_span2_select_cuda, plane_words
+
+    plane = torch.zeros(16, dtype=torch.uint8)
+    words = plane_words(plane)
+    args = dict(cols=0, groups_per_col=0, col0=0, col_bits=64, pair0=0, per=3, device="cpu")
+    assert pack_span2_select_cuda(plane, words=words, **args).tolist() == [0] * 8
+    with pytest.raises(GrammarError, match="words"):
+        pack_span2_select_cuda(plane, words=words[:-1], **args)
