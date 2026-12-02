@@ -1,12 +1,10 @@
 """Tessera wire format, codecs, kernels, allocation, and serving integration.
 
-This lightweight initializer exposes the schema ID and package version without
-loading the encoder or serving modules. See ``docs/ARCHITECTURE.md`` for the
+This lightweight initializer exposes the distribution name and package version
+without loading any Tessera submodule. See ``docs/ARCHITECTURE.md`` for the
 current system map and ``docs/schema/prismaquant.tessera.v1.md`` for the wire.
 
-WHERE THE VERSION COMES FROM.  ``pyproject.toml``'s ``[project] version`` is
-the one declaration in this repository; nothing else states it.  Two readers,
-in this order:
+``pyproject.toml`` declares the version once. The readers check these sources in order.
 
 * **the checkout** -- a ``pyproject.toml`` beside this package's ``src/``
   whose ``[project] name`` is this distribution.  It is read FIRST because it
@@ -17,19 +15,14 @@ in this order:
 * **the installed distribution** -- ``importlib.metadata.version`` of
   :data:`DISTRIBUTION`, which is what a wheel has and a checkout does not.
 
-Neither found is a refusal, not a placeholder: the string is an input to the
-vLLM compile-cache key (``serving/compile_identity.py``) and is published by
-the route census, so a guessed version is a wrong receipt and a wrong cache
-key.  ``tests/test_packaging.py`` holds every remaining copy -- the serving
-package's re-export, the packaged runtime contract, the documentation URL --
-to this one declaration.
+If both readers fail, import fails. The vLLM compile-cache key and route census
+require the version. ``tests/test_packaging.py`` checks the serving re-export,
+packaged runtime contract and documentation URL against the declaration.
 """
 
 from pathlib import Path
 
-from .manifest import SCHEMA_ID
-
-__all__ = ["SCHEMA_ID", "DISTRIBUTION", "__version__"]
+__all__ = ["DISTRIBUTION", "__version__"]
 
 #: The distribution name on PyPI.  The import name is ``tessera``.
 DISTRIBUTION = "tessera-quant"
