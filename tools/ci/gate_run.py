@@ -17,7 +17,11 @@ BUDGET_ENFORCEMENT_TOLERANCE = 1.5
 PYTEST_TIMEOUT_SECONDS = 300
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'src'))
 from gate_junit import test_name
+from tessera._dev.pytest_population import (
+    ROCPROFILER_REGISTER, has_test_failures, publication_stamp, read_population,
+)
 
 
 SECRET_NAMES = {'BUILDBUDDY_API_KEY', 'MERGIFY_TOKEN', 'GITHUB_TOKEN'}
@@ -128,13 +132,11 @@ def _write_budget_warnings(junit, warnings):
                          (f'{len(messages) - 25} more warnings in junit.xml.\n' if len(messages) > 25 else ''))
 
 
-def cpu_population(path):
-    surface = json.loads(path.read_text())
-    if surface.get('role') != 'population':
-        raise ValueError('CPU population is missing its controller report')
+def cpu_population(path, previous=None):
+    surface = read_population(path, previous)
     if surface.get('cuda') is not False or surface.get('cuda_surface', {}).get('executed') != 0:
         raise ValueError('CPU lane unexpectedly exercised CUDA')
-    if not all(key in surface for key in ('counts', 'not_collected', 'skip_reasons', 'device')):
+    if not all(key in surface for key in ('not_collected', 'skip_reasons', 'device')):
         raise ValueError('CPU population is incomplete')
     return surface
 
@@ -187,6 +189,7 @@ def run_plan(plan: dict, *, root: Path, output: Path, junit: Path,
         # setup-python exports loader overrides; proof capture must see the actual
         # installed interpreter rather than an ambient dynamic-loader override.
         environment = {name: value for name, value in environment.items() if not name.startswith('LD_')}
+        environment.setdefault(ROCPROFILER_REGISTER, '0')
         environment['GATE_DESELECT'] = json.dumps([target for target in plan.get('deselect', {}).get(lane, [])
                                                   if target.split('::', 1)[0] in files])
         environment['GATE_ASSIGNED_FILES'] = json.dumps(files)
@@ -203,10 +206,11 @@ def run_plan(plan: dict, *, root: Path, output: Path, junit: Path,
         if prismaquant is not None and prismaquant.origin and not environment.get('TESSERA_PRISMAQUANT_DIR'):
             environment['TESSERA_PRISMAQUANT_DIR'] = str(Path(prismaquant.origin).resolve().parent.parent)
         junit.parent.mkdir(parents=True, exist_ok=True)
+        surface = output.with_name('surface.json')
         profile = ['-X', 'importtime'] if os.environ.get('GATE_PROFILE_STARTUP') == '1' else []
         command = [sys.executable, *profile, '-m', 'pytest', '-p', 'pytest_timeout', '-p', 'xdist.plugin',
                    '-n', str(workers), '--dist=loadgroup', '--no-loadscope-reorder',
-                   '-q', '-ra', '--durations=30', f'--timeout={PYTEST_TIMEOUT_SECONDS}', '-p', 'gate_collect', '--surface-json=' + str(output.with_name('surface.json')), '--rootdir=' + str(root), '--junitxml=' + str(junit), '-o', 'junit_family=xunit1',
+                   '-q', '-ra', '--durations=30', f'--timeout={PYTEST_TIMEOUT_SECONDS}', '-p', 'gate_collect', '--surface-json=' + str(surface), '--rootdir=' + str(root), '--junitxml=' + str(junit), '-o', 'junit_family=xunit1',
                    str(root)]
         if lane == 'bytes':
             record['boundary'] = {'status': 'pending'}
@@ -220,10 +224,12 @@ def run_plan(plan: dict, *, root: Path, output: Path, junit: Path,
             record['boundary']['status'] = 'pass'
         print('GATE_PYTEST_START', flush=True)
         environment['PYTEST_DISABLE_PLUGIN_AUTOLOAD'] = '1'
+        previous_surface = publication_stamp(surface)
         result = execute(command, cwd=root, env=environment, check=False)
         print('GATE_PYTEST_END', flush=True)
         record['pytest_exit_code'] = result.returncode
         record['verdict'] = 'fail' if result.returncode == 1 else None
+        junit_error = None
         try:
             # Preserve a recorded failure even if pytest subsequently interrupts
             # or leaves a truncated report during an internal error.
@@ -231,14 +237,15 @@ def run_plan(plan: dict, *, root: Path, output: Path, junit: Path,
                 if element.tag in {'failure', 'error'}:
                     record['verdict'] = 'fail'
         except (OSError, ET.ParseError) as error:
-            if record['verdict'] != 'fail':
-                raise RuntimeError('JUnit verdict unavailable: ' + str(error)) from error
-        if record['verdict'] != 'fail':
-            if result.returncode not in (0, 5):
-                raise RuntimeError(f'pytest exited {result.returncode}, without a complete test verdict')
-            record['verdict'] = 'pass'
+            junit_error = error
         try:
-            record['surface'] = cpu_population(output.with_name('surface.json'))
+            record['surface'] = cpu_population(surface, previous_surface)
+            if has_test_failures(record['surface']):
+                record['verdict'] = 'fail'
+            if junit_error is not None:
+                raise ValueError(f'JUnit verdict unavailable: {junit_error}')
+            if result.returncode not in (0, 1, 5) and record['verdict'] != 'fail':
+                raise ValueError(f'pytest exited {result.returncode}, without a complete test verdict')
             if lane == 'torch' and (record['surface']['not_collected'] or
                                     not record['surface']['device'].startswith('torch ')):
                 raise ValueError('torch lane requires torch and zero uncollected modules')
@@ -255,6 +262,7 @@ def run_plan(plan: dict, *, root: Path, output: Path, junit: Path,
             if record['verdict'] != 'fail':
                 record['verdict'] = None
                 raise RuntimeError(str(error)) from error
+        record['verdict'] = record['verdict'] or 'pass'
         code = 0 if record['verdict'] == 'pass' else 1
     except BoundaryFailure as error:
         record['verdict'] = 'fail'

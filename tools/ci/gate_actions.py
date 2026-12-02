@@ -9,6 +9,9 @@ from pathlib import Path
 import shutil
 import sys
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'src'))
+from tessera._dev.pytest_population import has_test_failures, require_population
+
 
 def _verdict(plan, files, record, lane):
     if not isinstance(record, dict) or record.get('lane') != lane:
@@ -36,11 +39,17 @@ def _verdict(plan, files, record, lane):
     if verdict == 'fail':
         return 'fail'
     if verdict == 'pass' and code in (0, 5) and isinstance(budget, dict) and budget.get('status') == 'pass':
-        surface = record.get('surface', {})
+        surface = record.get('surface')
+        if has_test_failures(surface):
+            return 'fail'
+        try:
+            require_population(surface)
+        except ValueError:
+            return None
         boundary_ok = lane != 'bytes' or record.get('boundary', {}).get('status') == 'pass'
         torch_ok = lane != 'torch' or (surface.get('not_collected') == [] and
                                        surface.get('device', '').startswith('torch '))
-        if (surface.get('role') == 'population' and surface.get('cuda') is False and
+        if (surface.get('cuda') is False and
                 surface.get('cuda_surface', {}).get('executed') == 0 and boundary_ok and torch_ok and
                 record.get('collection', {}).get('status') == 'pass'):
             return 'pass'

@@ -19,6 +19,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -278,14 +279,22 @@ def test_absent_power_is_a_field_and_never_an_exception():
 
 # --- receipts read from other tools ---------------------------------------
 
-def test_main_copies_committed_census_lane_and_runtime(tmp_path, monkeypatch):
+@pytest.mark.parametrize("rocprofiler", [None, "1"])
+def test_main_copies_committed_census_lane_and_runtime(tmp_path, monkeypatch, rocprofiler):
     """Exercise the CLI's key selection, not a separately supplied reads list."""
     census_path = ROOT / "experiments" / "results" / "glm53_x_stub_tp1_eager_census.json"
     data = census_path.read_bytes()
     census = json.loads(data)
     # Use the existing CPU-only identity stub without probing this host's device.
     identity = attest.probe_identity(_Torch())
-    monkeypatch.setattr(attest, "probe_identity", lambda: identity)
+    if rocprofiler is None:
+        monkeypatch.delenv("ROCPROFILER_REGISTER_ENABLED", raising=False)
+    else:
+        monkeypatch.setenv("ROCPROFILER_REGISTER_ENABLED", rocprofiler)
+    def probe_identity():
+        assert os.environ.get("ROCPROFILER_REGISTER_ENABLED") == ("0" if rocprofiler is None else rocprofiler)
+        return identity
+    monkeypatch.setattr(attest, "probe_identity", probe_identity)
     monkeypatch.setattr(attest, "versions_block", lambda identity: {})
     out = tmp_path / "attestation.json"
 

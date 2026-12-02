@@ -32,6 +32,13 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "_dev/pytest_population",
+    srcs = [
+        "_dev/pytest_population.py",
+    ],
+)
+
+ts_py_library(
     name = "_dev/source_dependencies",
     srcs = [
         "_dev/source_dependencies.py",

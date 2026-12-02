@@ -5148,6 +5148,13 @@ and terminal summary must match the one publication snapshot read into the
 receipt. Missing or conflicting evidence leaves the exit unobserved. Published
 failures remain conclusive; their absence cannot prove a successful ending.
 
+On ROCm 7.13, libkineto can replace a nonzero pytest exit status with zero
+after HIP initialization (#2129). Test runners set
+`ROCPROFILER_REGISTER_ENABLED=0` before they start pytest and preserve a
+value the caller sets. A successful run requires a fresh pytest controller
+population with integer zero values in `counts.failed` and `counts.error`.
+A worker share, missing count, or malformed report cannot establish success.
+
 That publication line has **one home**, `tessera._dev.surface_publication`:
 `tests/conftest.py` writes it from there and `tools/merge_suite.py` reads it
 with the same module. Until tessera#331 each spelled the sentence itself, so

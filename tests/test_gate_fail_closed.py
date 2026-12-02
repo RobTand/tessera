@@ -5,6 +5,7 @@ import importlib.util
 import json
 from pathlib import Path
 import subprocess
+import sys
 
 import pytest
 
@@ -47,6 +48,40 @@ def test_success_needs_population_and_timing_evidence():
     assert actions._verdict(plan, ['tests/test_a.py'], record, 'torch') is None
 
 
+@pytest.mark.parametrize(('counts', 'expected'), [
+    ({'failed': 0, 'error': 0}, 0),
+    ({'failed': 1, 'error': 0}, 1),
+    ({'failed': 0, 'error': 1}, 1),
+    ({'failed': 0}, 75),
+])
+def test_hosted_gate_checks_surface_after_pytest_returns_zero(tmp_path, monkeypatch, counts, expected):
+    runner = load('gate_run')
+    monkeypatch.setattr(runner, '_budget_policy', lambda *args: {'seconds': 20, 'slow': {}})
+    population = {'schema': 'tessera.test_surface.v3', 'role': 'population', 'cuda': False,
+                  'cuda_surface': {'executed': 0}, 'device': 'torch CPU',
+                  'counts': counts, 'not_collected': [], 'skip_reasons': {}}
+    fake_pytest = tmp_path / 'fake_pytest.py'
+    fake_pytest.write_text(
+        'import sys\n'
+        'from pathlib import Path\n'
+        'Path(sys.argv[1]).write_text(sys.argv[2])\n'
+        'Path(sys.argv[3]).write_text("<testsuites/>")\n'
+        'Path(sys.argv[1]).with_name("collection.gw0.json").write_text(\n'
+        '    \'{"collected":["tests/test_a.py"],"items":{}}\')\n'
+    )
+    junit = tmp_path / 'junit.xml'
+    def execute(command, **kwargs):
+        surface = next(arg.split('=', 1)[1] for arg in command if arg.startswith('--surface-json='))
+        return subprocess.run([sys.executable, str(fake_pytest), surface, json.dumps(population),
+                               str(junit)], **kwargs)
+    plan = {'selected': [{'lane': 'torch', 'path': 'tests/test_a.py', 'estimated_seconds': 1}]}
+    out = tmp_path / 'result.json'
+    code = runner.run_plan(plan, root=tmp_path, output=out, junit=junit,
+                           workers=1, affinity={0}, execute=execute)
+    assert json.loads(out.read_text())['pytest_exit_code'] == 0
+    assert code == expected
+
+
 def test_enforced_budget_cannot_be_disabled(tmp_path):
     runner = load('gate_run')
     subprocess.run(['git', 'init', '-q', str(tmp_path)], check=True)
@@ -74,8 +109,10 @@ def test_quarantine_requires_an_open_owner():
 
 def test_aggregate_rejects_a_cuda_population_on_a_cpu_lane(tmp_path):
     runner = load('gate_run')
-    population = {'role': 'population', 'cuda': True, 'cuda_surface': {'executed': 1},
-                  'counts': {'passed': 1}, 'not_collected': [], 'skip_reasons': {}}
+    population = {'schema': 'tessera.test_surface.v3', 'role': 'population',
+                  'cuda': True, 'cuda_surface': {'executed': 1},
+                  'counts': {'passed': 1, 'failed': 0, 'error': 0},
+                  'not_collected': [], 'skip_reasons': {}}
     path = tmp_path / 'surface.json'
     path.write_text(json.dumps(population))
     with pytest.raises(ValueError, match='CUDA'):

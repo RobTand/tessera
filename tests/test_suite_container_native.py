@@ -17,6 +17,55 @@ import merge_suite as merge
 import _suite_flux as flux
 
 
+@pytest.mark.parametrize(("publication", "override", "child_exit", "expected"), [
+    pytest.param('{"failed": 0, "error": 0}', None, 0, 0, id="default"),
+    pytest.param('{"failed": 0, "error": 0}', "1", 0, 0, id="tracing"),
+    pytest.param('{"failed": 1, "error": 0}', "1", 0, 1, id="failure"),
+    pytest.param('{"failed": 0, "error": 1}', "0", 0, 1, id="error"),
+    pytest.param(None, "0", 0, 2, id="missing"),
+    pytest.param("{", "0", 0, 2, id="bad-json"),
+    pytest.param('{"failed": 0}', "0", 0, 2, id="missing-count"),
+    pytest.param('{"failed": false, "error": 0}', "0", 0, 2, id="boolean-count"),
+    pytest.param('{"failed": 0, "error": 0}', "0", 7, 7, id="child-exit"),
+])
+def test_inside_requires_a_published_pytest_verdict(tmp_path, monkeypatch, publication, override, child_exit, expected):
+    pytest_cli = tmp_path / "fake_pytest.py"
+    pytest_cli.write_text(
+        "import json, os, sys\n"
+        "from pathlib import Path\n"
+        "surface = Path(sys.argv[sys.argv.index('--surface-json') + 1])\n"
+        "surface.with_suffix('.env').write_text(os.environ.get('ROCPROFILER_REGISTER_ENABLED', 'unset'))\n"
+        "if sys.argv[1] != 'missing':\n"
+        "    counts = json.loads(sys.argv[1]) if sys.argv[1] != '{' else sys.argv[1]\n"
+        "    payload = dict(schema='tessera.test_surface.v3', role='population', counts=counts)\n"
+        "    surface.write_text(json.dumps(payload) if isinstance(counts, dict) else counts)\n"
+        "sys.exit(int(sys.argv[2]))\n"
+    )
+    surface = tmp_path / "surface.json"
+    intent = {
+        "source": {}, "resources": {"gpus": 0},
+        "container": {"--deps-site": str(tmp_path), "--deps-sha256": "deps", "surface": str(surface),
+                      "inner": [sys.executable, str(pytest_cli), publication or "missing", str(child_exit),
+                                "--surface-json", str(surface)]},
+    }
+    launch = tmp_path / "launch.json"
+    flux.save(launch, intent)
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    monkeypatch.setenv("FLUX_JOB_ID", "f123")
+    if override is None:
+        monkeypatch.delenv("ROCPROFILER_REGISTER_ENABLED", raising=False)
+    else:
+        monkeypatch.setenv("ROCPROFILER_REGISTER_ENABLED", override)
+    monkeypatch.setattr(flux, "source", lambda path: {})
+    monkeypatch.setattr(container, "dependency_manifest", lambda site: ({}, "deps"))
+    digest = flux.hashlib.sha256(launch.read_bytes()).hexdigest()
+
+    assert container.main(["inside", str(tmp_path), digest], transport=flux,
+                          runtime_identity=lambda **kw: {}) == expected
+    assert surface.with_suffix(".env").read_text() == ("0" if override is None else override)
+    assert (tmp_path / "container.exit.json").is_file()
+
+
 def composed(tmp_path, targets=None, cpus=2):
     arm = {**merge.ARMS["gpu"], "python": "/usr/bin/python3", "container": True,
            "fans_out": True, "targets": targets or ["tests/test_grammar.py"]}

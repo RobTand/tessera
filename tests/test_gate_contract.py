@@ -39,7 +39,9 @@ def verdict(plan, lane, value, code):
     return {**{k: plan[k] for k in ('base_sha', 'head_sha', 'mode')},
             'population_version': 'cpu-v1', 'lane': lane, 'files': ['tests/test_a.py'],
             'verdict': value, 'pytest_exit_code': code, 'budget': {'status': 'pass'},
-            'boundary': {'status': 'pass'}, 'collection': {'status': 'pass'}, 'surface': {'role': 'population', 'cuda': False,
+            'boundary': {'status': 'pass'}, 'collection': {'status': 'pass'}, 'surface': {
+                'schema': 'tessera.test_surface.v3', 'role': 'population', 'cuda': False,
+                'counts': {'failed': 0, 'error': 0},
                                                      'cuda_surface': {'executed': 0}, 'not_collected': [], 'device': 'torch 2.11 reports no CUDA device'}}
 
 
@@ -321,7 +323,7 @@ def test_hosted_aggregate_reports_budget_warnings_without_retry(tmp_path):
     assert '10000.000s > 20.000s' in summary.read_text()
 
 
-def run_bazel_probe(root, private, path, **extra):
+def run_bazel_probe(root, private, path, *, expected=0, **extra):
     import python_runner
 
     private.mkdir()
@@ -331,8 +333,9 @@ def run_bazel_probe(root, private, path, **extra):
     result = subprocess.run([sys.executable, python_runner.__file__, path, 'torch',
                              '--budget={"seconds":300,"slow":{}}'], cwd=root, env=env,
                             capture_output=True, text=True, timeout=60)
-    assert result.returncode == 0, result.stdout + result.stderr
-    return json.loads((private / 'inventory.json').read_text())['nodes']
+    assert result.returncode == expected, result.stdout + result.stderr
+    if expected == 0:
+        return json.loads((private / 'inventory.json').read_text())['nodes']
 
 
 @pytest.fixture
@@ -340,7 +343,9 @@ def probe_project(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(ROOT / 'tools/bazel'))
     tests = tmp_path / 'tests'
     tests.mkdir()
-    (tests / 'conftest.py').write_text("""from pathlib import Path
+    (tests / 'conftest.py').write_text("""import json
+import os
+from pathlib import Path
 import pytest
 
 def pytest_addoption(parser):
@@ -348,7 +353,10 @@ def pytest_addoption(parser):
 
 def pytest_sessionfinish(session):
     if path := session.config.getoption('--surface-json'):
-        Path(path).write_text('{}')
+        Path(path).write_text(json.dumps({
+            'schema': 'tessera.test_surface.v3', 'role': 'population',
+            'counts': {'failed': 0, 'error': int(os.environ.get('PROBE_ERRORS', '0'))},
+        }))
 
 def record(name, config):
     shard = Path(config.getini('cache_dir')).parent.name
@@ -450,6 +458,27 @@ def test_plugins(pytestconfig):
     path = probe_project.relative_to(tmp_path).as_posix()
     nodes = run_bazel_probe(tmp_path, tmp_path / 'action', path, PYTEST_ADDOPTS='--strict-markers')
     assert nodes == {path + '::test_plugins': 'passed'}
+
+
+def test_bazel_runner_checks_surface_when_junit_and_exit_pass(tmp_path, probe_project):
+    probe_project.write_text('def test_pass(): pass\n')
+    path = probe_project.relative_to(tmp_path).as_posix()
+    run_bazel_probe(tmp_path, tmp_path / 'clean', path)
+    run_bazel_probe(tmp_path, tmp_path / 'error', path, expected=1, PROBE_ERRORS='1')
+
+
+@pytest.mark.parametrize(('counts', 'expected'), [
+    ({'failed': 0, 'error': 0}, 'pass'),
+    ({'failed': 1, 'error': 0}, 'fail'),
+    ({'failed': 0, 'error': 1}, 'fail'),
+    ({'failed': 0}, None),
+])
+def test_hosted_aggregate_checks_reported_failures(counts, expected):
+    actions = load('gate_actions')
+    plan = fixture_plan()
+    record = verdict(plan, 'torch', 'pass', 0)
+    record['surface']['counts'] = counts
+    assert actions._verdict(plan, record['files'], record, 'torch') == expected
 
 
 @pytest.mark.parametrize('scheduler', ['bazel', 'xdist'])

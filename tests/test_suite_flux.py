@@ -87,7 +87,8 @@ def test_late_nonzero_native_exit_stays_red(suite, tmp_path, monkeypatch):
     assert suite._verdict([record]).startswith("red")
 
 
-def test_submit_environment_and_runtime_budget_are_explicit(suite, tmp_path, monkeypatch):
+@pytest.mark.parametrize("rocprofiler", [None, "1"])
+def test_submit_environment_and_runtime_budget_are_explicit(suite, tmp_path, monkeypatch, rocprofiler):
     flux = suite.suite_flux
     source = {"snapshot_commit": "a" * 40, "sha256": "b" * 64}
     monkeypatch.setattr(flux, "source", lambda path: source)
@@ -95,6 +96,10 @@ def test_submit_environment_and_runtime_budget_are_explicit(suite, tmp_path, mon
     monkeypatch.setattr(flux, "require_capacity", lambda *a, **kw: None)
     monkeypatch.setenv("FLUX_URI", "local:///test-instance")
     monkeypatch.setenv("FLUX_CLIENT", "/usr/bin/python3")
+    if rocprofiler is None:
+        monkeypatch.delenv("ROCPROFILER_REGISTER_ENABLED", raising=False)
+    else:
+        monkeypatch.setenv("ROCPROFILER_REGISTER_ENABLED", rocprofiler)
     monkeypatch.setattr(flux, "instance_settings", lambda: tmp_path)
     budgets, calls = [], []
     def runtime(python, checkout, *, timeout=None):
@@ -127,6 +132,8 @@ def test_submit_environment_and_runtime_budget_are_explicit(suite, tmp_path, mon
                "OPENBLAS_NUM_THREADS", "TORCH_NUM_THREADS", "NUMEXPR_NUM_THREADS",
                "MAX_JOBS", "CMAKE_BUILD_PARALLEL_LEVEL"))
     assert environment["MAKEFLAGS"] == environment["NINJAFLAGS"] == "-j1"
+    launch = json.loads((tmp_path / "new" / "launch.json").read_bytes())
+    assert launch.get("ROCPROFILER_REGISTER_ENABLED") == rocprofiler
 
 
 def test_resource_shape_is_the_stock_slot_with_no_node_wrapper_or_core_class(suite):

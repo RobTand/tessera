@@ -76,6 +76,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(
 
 from tessera.serving.backend import capability_token, gcn_arch_token  # noqa: E402
 from tessera.checkpoint_identity import read_serving_manifest  # noqa: E402
+from tessera._dev.pytest_population import ROCPROFILER_REGISTER  # noqa: E402
 
 #: Bumped when the receipt's shape changes.  A consumer keys on it, and #460
 #: mints cells from receipts that carry it.
@@ -832,6 +833,7 @@ def main(argv=None) -> int:
     ap.add_argument("--no-power", action="store_true", help="do not sample package power at all")
     args = ap.parse_args(argv)
 
+    os.environ.setdefault(ROCPROFILER_REGISTER, "0")
     identity = probe_identity()
     measured = identity.get("platform")
     if args.expect_platform and measured != args.expect_platform:

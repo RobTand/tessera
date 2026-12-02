@@ -25,6 +25,7 @@ from typing import NamedTuple
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from tessera._dev.suite_deadline import positive_seconds as _positive_seconds  # noqa: E402
+from tessera._dev.pytest_population import SURFACE_SCHEMAS, has_test_failures, require_counts  # noqa: E402
 import _suite_flux as suite_flux  # noqa: E402
 import _suite_container as suite_container  # noqa: E402
 from tessera._dev.surface_publication import (  # noqa: E402
@@ -328,6 +329,7 @@ def _submit(name: str, arm: dict, args, receipt_dir: Path) -> dict:
     suite_flux.submit(directory, args.checkout, command, cpus, args.mem_gb,
                       args.timeout_s, roots,
                       application=getattr(args, "selection_binding", None),
+                      pytest_surface=surface_json if not arm.get("container") else None,
                       **({"gpus": 1, "architecture": "aarch64",
                           "host": args.gpu_tag if getattr(args, "gpu_tag", "") in ("sparky", "sparklina") else None}
                          if arm.get("container") else {}))
@@ -663,8 +665,11 @@ def _native_binding_refusal(native: dict, published: "_Publication | None", stdo
     if published.digest not in announced:
         return "native job did not announce this exact population digest and path"
     counts, _ = _summary_counts(stdout)
-    held = published.payload.get("counts") or {}
-    if counts is None or any(counts[key] != int(held.get(key) or 0) for key in _COMPARED_COUNTS):
+    try:
+        held = require_counts(published.payload, "passed", "skipped")
+    except ValueError as error:
+        return str(error)
+    if counts is None or any(counts[key] != held.get(key, 0) for key in _COMPARED_COUNTS):
         return "native job terminal summary disagrees with population counts"
     return None
 
@@ -709,11 +714,6 @@ def _resume(name: str, arm: dict, receipt_dir: Path) -> dict:
     return record
 
 
-#: The surface schemas this tool knows how to read.  An unrecognised string is
-#: not a population it can reason about, and a population it cannot reason
-#: about is not evidence for green.
-_SURFACE_SCHEMAS = ("tessera.test_surface.v1", "tessera.test_surface.v2",
-                    "tessera.test_surface.v3")
 #: The first schema that publishes what the run EXECUTED on the device rather
 #: than only which device it saw.  Older files cannot answer tessera#152's
 #: question, and "cannot answer" is not "yes".
@@ -735,7 +735,7 @@ def _evidence_problem(record: dict) -> str | None:
     arm = record["arm"]
     surface = record.get("surface") or {}
     schema = surface.get("schema")
-    if schema not in _SURFACE_SCHEMAS:
+    if schema not in SURFACE_SCHEMAS:
         return (f"the {arm} arm's population states no schema this tool "
                 f"recognises ({schema!r}), so what its fields mean is unknown")
     role = surface.get("role")
@@ -744,12 +744,10 @@ def _evidence_problem(record: dict) -> str | None:
                 f"'population' ({role!r}); a worker's share and a file written "
                 "before the role field existed are both slices as far as this "
                 "tool can tell")
-    counts = surface.get("counts")
-    if not isinstance(counts, dict) or not all(
-            isinstance(counts.get(key), int)
-            for key in ("passed", "failed", "skipped")):
-        return (f"the {arm} arm's population publishes no readable counts "
-                f"({counts!r}), so nothing establishes that it ran")
+    try:
+        counts = require_counts(surface, "passed", "skipped")
+    except ValueError as error:
+        return f"the {arm} arm's {error}"
     if not counts.get("passed"):
         skipped = counts.get("skipped") or 0
         return (f"the {arm} arm published a population in which nothing ran "
@@ -837,10 +835,10 @@ def _arm_results(arms: list[dict]) -> dict:
 
     results = {}
     for record in arms:
-        counts = (record.get("surface") or {}).get("counts") or {}
         if record.get("status"):
             results[record["arm"]] = record["status"]
-        elif counts.get("failed") or counts.get("error"):
+        elif has_test_failures(record.get("surface")):
+            counts = record["surface"]["counts"]
             results[record["arm"]] = (
                 f"red: {counts.get('failed', 0)} failed, "
                 f"{counts.get('error', 0)} error")
@@ -879,10 +877,7 @@ def _verdict(arms: list[dict], commits: dict | None = None) -> str:
     # failures from the surface, and refuse "green" for any arm whose exit
     # status nobody observed.
     for record in arms:
-        counts = (record.get("surface") or {}).get("counts") or {}
-        if counts.get("failed") or counts.get("error"):
-            return f"red on one of: {names}"
-        if record.get("returncode") not in (0, None):
+        if has_test_failures(record.get("surface")) or record.get("returncode") not in (0, None):
             return f"red on one of: {names}"
     if any(record.get("status") for record in arms):
         return "not run"

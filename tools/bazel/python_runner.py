@@ -31,8 +31,12 @@ import xml.etree.ElementTree as ET
 
 # Import siblings by path: tools/ci has modules with common names.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'src'))
 from runtime import checkout_of, prepare_remote_test  # noqa: E402
-sys.path.pop(0)
+from tessera._dev.pytest_population import (  # noqa: E402
+    ROCPROFILER_REGISTER, has_test_failures, publication_stamp, read_population,
+)
+del sys.path[:2]
 
 PYTEST_TIMEOUT_SECONDS = 300
 
@@ -299,6 +303,7 @@ def main():
     junit = Path(os.environ.get('XML_OUTPUT_FILE') or outputs / 'junit.xml')
     surface = private / 'surface.json'
     gate_run, config = budget(root, budget_argument)
+    environment.setdefault(ROCPROFILER_REGISTER, '0')
     environment['GATE_ASSIGNED_FILES'] = json.dumps([path])
     environment['GATE_DESELECT'] = json.dumps(deselect)
     environment['GATE_TEST_TIMEOUTS'] = json.dumps({
@@ -336,23 +341,31 @@ def main():
         environment['PYTHONPATH'] = str(site) + os.pathsep + environment['PYTHONPATH']
         environment['TS_TRACE_DIR'], environment['TS_TRACE_ROOT'] = str(trace), str(root)
     started = time.monotonic()
+    population = None
     try:
+        previous_surface = publication_stamp(surface)
         status = subprocess.run(command, cwd=root, env=environment, check=False).returncode
+        try:
+            population = read_population(surface, previous_surface)
+        except (OSError, ValueError) as error:
+            print(f'no CPU population for {path}: {error}', file=sys.stderr)
+            status = 2 if status in (0, 5) else status
+        if has_test_failures(population) and status in (0, 5):
+            counts = population['counts']
+            print(f'{path} reports {counts["failed"]} failed, {counts["error"]} errors', file=sys.stderr)
+            status = 1
         if snapshot is not None:
             publish_tl3b_outcomes(outputs, snapshot, status)
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
+    if population is None:
+        return status
     record = {'file': path, 'lane': lane, 'shard': os.environ.get('TEST_SHARD_INDEX'),
               'seconds': round(time.monotonic() - started, 3)}
     if trace is not None:
         record['executed'] = traced(trace, root)
-    try:
-        population = json.loads(surface.read_text())
-        not_collected = {name if name.startswith('tests/') else 'tests/' + name
-                         for name in population.get('not_collected', [])}
-    except (OSError, ValueError) as error:
-        print(f'no CPU population for {path}: {error}', file=sys.stderr)
-        return status or 1
+    not_collected = {name if name.startswith('tests/') else 'tests/' + name
+                     for name in population.get('not_collected', [])}
     if population.get('cuda_surface', {}).get('executed'):
         print(f'{path} exercised CUDA in a CPU lane', file=sys.stderr)
         return 1

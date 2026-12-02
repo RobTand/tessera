@@ -68,4 +68,5 @@ py_library(
         "python_runner.py",
         "runtime.py",
     ],
+    deps = ["//src/tessera:_dev/pytest_population"],
 )
