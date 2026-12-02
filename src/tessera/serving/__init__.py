@@ -43,7 +43,7 @@ from .. import SUPPORTED_QUANT_METHODS
 
 __all__ = ["__version__", "QUANT_METHOD", "register"]
 
-#: The ``quantization_config.quant_method`` value this plugin registers under.
+#: The checkpoint method for legacy activation operators.
 QUANT_METHOD = SUPPORTED_QUANT_METHODS[0]
 
 
@@ -58,7 +58,13 @@ def register() -> None:
     from .config import TesseraConfig
 
     for method in SUPPORTED_QUANT_METHODS:
-        register_quantization_config(method)(TesseraConfig)
+        try:
+            register_quantization_config(method)(TesseraConfig)
+        except ValueError:
+            from vllm.model_executor.layers.quantization import get_quantization_config
+
+            if get_quantization_config(method) is not TesseraConfig:
+                raise
 
     from .endpoint_runtime import install as install_endpoint_observer
 

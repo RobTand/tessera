@@ -96,9 +96,21 @@ def test_versioned_activation_method_registration(registry, monkeypatch):
     from tessera.serving.config import TesseraConfig
 
     configs = {}
+
     def register_method(name):
-        return lambda config: configs.setdefault(name, config)
-    monkeypatch.setattr(sys.modules["vllm.model_executor.layers.quantization"],
-                        "register_quantization_config", register_method)
+        def add(config):
+            if name in configs:
+                raise ValueError(f"{name} already registered")
+            configs[name] = config
+            return config
+        return add
+
+    registry_module = sys.modules["vllm.model_executor.layers.quantization"]
+    monkeypatch.setattr(registry_module, "register_quantization_config", register_method)
+    monkeypatch.setattr(registry_module, "get_quantization_config", configs.__getitem__, raising=False)
+    register()
     register()
     assert configs == dict.fromkeys(SUPPORTED_QUANT_METHODS, TesseraConfig)
+    configs["tessera"] = object()
+    with pytest.raises(ValueError, match="tessera already registered"):
+        register()
