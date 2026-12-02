@@ -41,7 +41,7 @@ from tessera import routed_fused as rf                   # noqa: E402
 from tessera import routed_fused_e2m1 as fe              # noqa: E402
 from tessera.errors import GrammarError                  # noqa: E402
 
-from routed_fused_e2m1_support import _a_deq, _check, _encode, _ref_weight, _ulp, _unit
+from routed_fused_e2m1_support import _a_deq, _encode, _ref_weight, _ulp, _unit
 
 
 def _sm121() -> bool:
@@ -53,7 +53,7 @@ gpu = pytest.mark.skipif(not _sm121(), reason="the block-scaled FP4 instruction 
 E, H, I = 4, 512, 1280
 COUNTS = [1, 37, 64, 130]          # a single route, partial and whole superblocks
 TOP_K = 2
-#: q256 128 (rate 1), 448 (rates 3/4), 512 (rate 2), 960 (7/8), 1024 (rate
+#: q256 128 (rate 1), 448 (rates 3/4), 512 (rate 4), 960 (7/8), 1024 (rate
 #: 8): both one-run extremes, an even rate, and two two-run tables, one at
 #: the largest slot.
 Q256 = [128, 448, 512, 960, 1024]
@@ -426,6 +426,15 @@ def _per_expert(w, a, expert_of_row):
     return acc, absacc
 
 
+def _check(got, ref, bound, exact, what):
+    """``exact``: the reference's one rounding sequence, bit for bit; else
+    within one bf16 rounding plus the accumulation ``bound``."""
+    from experiments.t4_code.fused_e2m1_check import compare
+
+    result = compare(got, ref, bound, exact)
+    assert result["ok"], f"{what}: {result}"
+
+
 def _moe(q256, cut=None, gs13=1.0, gs2=1.0):
     (gate, up, down), _ = _stack(q256, cut)
     return fe.FusedRoutedE2M1MoE.from_bundles(gate, up, down, gs13=gs13, gs2=gs2)
@@ -564,9 +573,57 @@ def _mode0(moe, x, ids, rw, limit=float("inf")):
     """The gate/up launch with the SwiGLU epilogue into route-sorted rows."""
     routing = moe._routing(ids, rw)
     xq, sfa = moe._quantized(x, moe.gs13)
-    act = torch.empty((routing.routes, I), dtype=torch.bfloat16, device="cuda")
+    act = torch.empty((routing.routes, moe.down.cols), dtype=torch.bfloat16, device="cuda")
     moe._launch(0, xq, sfa, routing, a_row_mode=0, mul_weight=False, limit=limit, out=act)
     return act, routing
+
+
+@gpu
+@pytest.mark.parametrize("q256", range(rf.RATE_MIN * 128, rf.RATE_MAX * 128 + 1, 64))
+def test_each_e2m1_run_table_against_the_reader(q256):
+    """Exercise every input column on both experts, then check dense input sums."""
+    width = 256
+    parts = ("gate_proj", "up_proj", "down_proj")
+    blobs = [[_encode(width, width, q256, q256 * 10 + 2 * part + e) for e in range(2)]
+             for part in range(len(parts))]
+    bundles = [_bundle(pair, part) for pair, part in zip(blobs, parts)]
+    weights = [[_ref_weight(blob, None) for blob in pair] for pair in blobs]
+    gs = 2.0
+    moe = fe.FusedRoutedE2M1MoE.from_bundles(*bundles, gs13=gs, gs2=gs)
+    role = fe.prepare_dense_role(_unit(blobs[2][0]), gs)
+    rate, remainder = divmod(q256, 128)
+    for runs in (moe.runs_gate, moe.runs_up, moe.runs_down, role.runs):
+        assert runs[:, (0, 4)].tolist() == [[rate, rate + 1 if remainder else 0]] * len(runs)
+
+    flat = torch.tensor([1, 0], device="cuda").repeat(width)
+    ids = flat[:, None]
+    rw = torch.ones_like(ids, dtype=torch.float32)
+    dense_rows = flat == 0
+    for kind in ("onehot", "random"):
+        exact = kind == "onehot"
+        x = (torch.eye(width, device="cuda", dtype=torch.bfloat16).repeat_interleave(2, dim=0)
+             if exact else _x(len(flat), width, kind, q256))
+        a = _a_deq(x, gs)
+        gu = moe.gate_up(x, ids, rw).reshape(len(flat), 2 * width)
+        gate, up = gu.chunk(2, dim=1)
+        down = moe.down_routes(x, ids, rw)
+        for bundle, w, got, part in zip(bundles, weights, (gate, up, down), parts):
+            acc, absolute = _per_expert(w, a, flat)
+            scale = (bundle.global_all / gs)[flat, None]
+            ref = (acc.float() * scale).double() if exact else acc * scale
+            bound = absolute * scale * width * 2.0 ** -23
+            _check(got, ref, bound, exact, part)
+            if part == "down_proj":
+                for split in (1, 2):
+                    dense = fe.dense_forward(role, x[dense_rows], k_split=split)
+                    _check(dense, ref[dense_rows], bound[dense_rows], exact, f"dense split={split}")
+
+        act, _ = _mode0(moe, x, ids, rw)
+        g, u = gate.float(), up.float()
+        sorted_rows = flat.argsort(stable=True)
+        swiglu = ((g / (1.0 + torch.exp(-g))) * u)[sorted_rows].double()
+        _check(act, swiglu, torch.zeros_like(swiglu), exact, "swiglu")
+
 
 
 @gpu
