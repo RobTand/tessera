@@ -959,6 +959,13 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "fp4_reeval/stock_t2_smoke",
+    srcs = [
+        "fp4_reeval/stock_t2_smoke.py",
+    ],
+)
+
+ts_py_library(
     name = "fp4_reeval/vllm_worker/expert_hook",
     srcs = [
         "fp4_reeval/vllm_worker/expert_hook.py",
@@ -966,6 +973,8 @@ ts_py_library(
     deps = [
         "//src/tessera:__init__",
         "//src/tessera:multi_term_nvfp4",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/stock_nvfp4_t2",
     ],
 )
 
@@ -1487,6 +1496,7 @@ ts_py_library(
         "//src/tessera:serving/mla_sparse_sm120",
         "//src/tessera:serving/moe_route",
         "//src/tessera:serving/projection_routes",
+        "//src/tessera:serving/stock_nvfp4_t2",
         "//src/tessera:unit_artifact",
         "//tools:__init__",
         "//tools:tessera_construction_census_cycle",

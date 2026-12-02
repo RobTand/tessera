@@ -625,6 +625,26 @@ For 128+128 at one and four requests, candidate TTFT exceeded the slower Wave 6 
 The Wave 6 serves differed by 1.11 and 3.03 ms, respectively. One batch per cell cannot resolve a serving regression at that scale.
 The earlier Wave 6 serve beat the candidate on tokens per joule in all four batches. The cause of the served decode output differences remains unknown. [Wave 7 measurements and verification](measurements/2026-12-02-nvfp4-wave7-prefill-gb10.md#measurements-after-the-driver-update)
 
+### Stock-layout NVFP4 routed serving
+
+The general vLLM plugin installs the T2 adapter on the inspected IMG-N weight converter.
+At load it checks the stock method, runner, device, parallel sizes, activation and weight layout.
+The adapter accepts single-device BF16 SiLU experts on SM120 and SM121 with shared gate/up global scales.
+It retains the original packed parameters and views the linear scales as bytes.
+It calculates both weight multipliers and binds the native library before graph capture.
+Ineligible layers use the original stock converter with their original parameters.
+
+The routed operator is `tessera::stock_nvfp4_routed_moe_t2`.
+Its decoder is `stock_nvfp4_multi_term_t2`. It uses two `e2m1_group16_ue4m3_dynamic_t2` terms.
+The forward uses the router's weights, indices and device padding mask on the current stream.
+For IMG-N ShortConv layers in the same model, the adapter copies the stock profile result to the caller's output.
+
+An observer can enable per-layer counters before capture. The reducer reports calls and token counts.
+The two projection kernels report `[w13_hi, w13_lo, w2_hi, w2_lo]` for active logical routes.
+Each instrumented epilogue counts its live accumulator rows in one output tile.
+The uninstrumented kernels omit the votes and atomic additions.
+The [GB10 promotion receipt](measurements/2026-12-02-stock-nvfp4-t2-promotion.md) records each layer's counts during eager execution and full graph replay.
+
 ## Register-direct routed kernel (stage 1; not selected)
 
 `tessera.regdirect_routed` owns the register-direct routed T-8 kernel (`serving/csrc/regdirect_routed.cu`).
