@@ -403,12 +403,11 @@ def test_prepared_dispatch_requires_contiguous_indices(monkeypatch, strided):
         prepared(torch.zeros((2, 128), dtype=torch.bfloat16), **indices, num_routes=2)
 
 
-@pytest.fixture(scope="module")
-def a4_pointer_products(request):
-    """Read the index products that feed each kernel's pointer additions in TTIR."""
+def _lower_a4_ttir(kernel, types, const):
+    """Lower an A4 Triton kernel to public-function TTIR on CPU and map argument names."""
     import re
     from importlib import import_module
-    from tessera import kernel_a4 as a4, kernel_a4_wire as wire
+    from tessera import kernel_a4 as a4
 
     name = a4.native_fp4_backend()
     if name is None:
@@ -421,6 +420,67 @@ def a4_pointer_products(request):
     context = ir.context()
     ir.load_dialects(context)
     backend.load_dialects(context)
+    pointers = iter(types.split())
+    signature = {k: "constexpr" if k in const else next(pointers, "i32") for k in kernel.arg_names}
+    source = compiler.ASTSource(kernel, signature, const)
+    module = source.make_ir(target, options, backend.get_codegen_implementation(options),
+                            backend.get_module_map(), context)
+    assert module.verify()
+    text = str(module).split("tt.func private", 1)[0]
+    args = re.findall(r"(%[\w.-]+): ", text.split("tt.func public", 1)[1].split("\n", 1)[0])
+    names = dict(zip((k for k in signature if k not in const), args, strict=True))
+    return text, names
+
+
+def _ttir_defs(text):
+    import re
+
+    defs = {}
+    for line in text.splitlines():
+        match = re.match(r"\s*(%[\w.-]+)\s*=\s*([\w.]+)\s+(.*)", line)
+        if not match:
+            continue
+        lhs, op, rest = match.group(1), match.group(2), match.group(3).split(" loc(", 1)[0]
+        body, _, typ = rest.partition(" : ")
+        defs[lhs] = (op, re.findall(r"%[\w.-]+", body), typ.strip())
+    return defs
+
+
+def _ttir_ptr_root(defs, value):
+    seen = set()
+    while value in defs and value not in seen:
+        seen.add(value)
+        op, ops, _ = defs[value]
+        if op in ("tt.splat", "tt.addptr", "tt.broadcast", "tt.expand_dims") and ops:
+            value = ops[0]
+        else:
+            break
+    return value
+
+
+def _ttir_ancestors(defs, roots):
+    seen = set()
+    stack = list(roots)
+    while stack:
+        val = stack.pop()
+        if val in seen:
+            continue
+        seen.add(val)
+        if val in defs:
+            stack.extend(defs[val][1])
+    return seen
+
+
+def _is_i64_type(typ):
+    return bool(typ) and typ.strip().rstrip(">").endswith("i64")
+
+
+@pytest.fixture(scope="module")
+def a4_pointer_products(request):
+    """Read the index products that feed each kernel's pointer additions in TTIR."""
+    import re
+    from tessera import kernel_a4 as a4, kernel_a4_wire as wire
+
     kernels = {
         "dense": (a4._a4_span2_gemm_kernel, "*u8 *u8 *u8 *u8 *u8 *u8 *u8 *i32 *u8 *fp32 *fp32"),
         "grouped": (a4._a4_span2_grouped_kernel,
@@ -431,15 +491,7 @@ def a4_pointer_products(request):
     kernel, types = kernels[request.param]
     const = dict(MEMORY=6, BK=128, BM=64, BN=64)
     const.update(dict(L=14, WINDOW=True, GROUPED=True) if request.param == "wire" else dict(PAD=8, RATE=7))
-    pointers = iter(types.split())
-    signature = {k: "constexpr" if k in const else next(pointers, "i32") for k in kernel.arg_names}
-    source = compiler.ASTSource(kernel, signature, const)
-    module = source.make_ir(target, options, backend.get_codegen_implementation(options),
-                            backend.get_module_map(), context)
-    assert module.verify()
-    text = str(module).split("tt.func private", 1)[0]
-    args = re.findall(r"(%[\w.-]+): ", text.split("tt.func public", 1)[1].split("\n", 1)[0])
-    names = dict(zip((k for k in signature if k not in const), args, strict=True))
+    text, names = _lower_a4_ttir(kernel, types, const)
     products = dict(re.findall(r"(%[\w.-]+) = arith\.muli .*? : (\S+)", text))
     splats = dict(re.findall(r"(%[\w.-]+) = tt\.splat (%[\w.-]+) :", text))
     additions = re.findall(r"tt\.addptr (%[\w.-]+), (%[\w.-]+) :", text)
@@ -471,3 +523,80 @@ def test_a4_activation_row_products(a4_pointer_products):
     kind, check = a4_pointer_products
     for plane in (("a", "sa") if kind == "wire" else ("a_ptr", "a_scale_ptr")):
         check(plane)
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+@pytest.mark.parametrize("window", [True, False])
+def test_a4_wire_gemm_scale_index_uses_int64_products(grouped, window):
+    """_a4_wire_gemm_kernel's scale-nibble address widens its group*rows product to int64."""
+    from tessera import kernel_a4_wire as wire
+
+    types = "*u8 *u8 *u8 *i64 *i32 *i64 *u8 *i32 *i32 *u8 *u8 *fp32 *i32 *i32 *fp32"
+    const = dict(MEMORY=6, L=14, WINDOW=window, GROUPED=grouped, BK=128, BM=64, BN=64)
+    text, names = _lower_a4_ttir(wire._a4_wire_gemm_kernel, types, const)
+    defs = _ttir_defs(text)
+    nib_adds = [
+        (lhs, ops[1], typ.split(",")[-1].strip())
+        for lhs, (op, ops, typ) in defs.items()
+        if op == "tt.addptr" and len(ops) >= 2 and _ttir_ptr_root(defs, ops[0]) == names["nibbles"]
+    ]
+    assert len(nib_adds) >= (2 if grouped else 1), nib_adds
+    narrow_add = [(lhs, off_typ) for lhs, _off, off_typ in nib_adds if not _is_i64_type(off_typ)]
+    assert not narrow_add, f"narrow nibbles addptr offsets: {narrow_add}"
+
+    anc = _ttir_ancestors(defs, [off for _lhs, off, _typ in nib_adds])
+    row_mulis = [
+        (lhs, defs[lhs][2])
+        for lhs in anc
+        if lhs in defs and defs[lhs][0] == "arith.muli"
+        and names["rows"] in _ttir_ancestors(defs, [lhs])
+    ]
+    assert row_mulis, "expected group*rows product feeding nibbles pointer"
+    narrow_muli = [(lhs, typ) for lhs, typ in row_mulis if not _is_i64_type(typ)]
+    assert not narrow_muli, f"narrow scale index products: {narrow_muli}"
+
+
+@pytest.mark.parametrize("window", [True, False])
+def test_wire_dump_kernel_index_and_bounds_use_int64_products(window):
+    """_wire_dump_kernel widens element index, live/scale bounds, and nibble index to int64."""
+    from tessera import kernel_a4_wire as wire
+
+    types = "*u8 *i64 *i32 *i64 *u8 *i32 *i32 *u8 *u8 *u8 *u8"
+    const = dict(MEMORY=6, L=14, WINDOW=window, BLOCK=128)
+    text, names = _lower_a4_ttir(wire._wire_dump_kernel, types, const)
+    defs = _ttir_defs(text)
+
+    for pointer in ("out", "scales", "nibbles"):
+        adds = [
+            (lhs, ops[1], typ.split(",")[-1].strip())
+            for lhs, (op, ops, typ) in defs.items()
+            if op == "tt.addptr" and len(ops) >= 2 and _ttir_ptr_root(defs, ops[0]) == names[pointer]
+        ]
+        assert adds, f"missing addptr for {pointer}"
+        narrow_add = [(lhs, off_typ) for lhs, _off, off_typ in adds if not _is_i64_type(off_typ)]
+        assert not narrow_add, f"narrow {pointer} addptr offsets: {narrow_add}"
+        anc = _ttir_ancestors(defs, [off for _lhs, off, _typ in adds])
+        mulis = [(lhs, defs[lhs][2]) for lhs in anc if lhs in defs and defs[lhs][0] == "arith.muli"]
+        assert mulis, f"expected index product feeding {pointer}"
+        narrow_muli = [(lhs, typ) for lhs, typ in mulis if not _is_i64_type(typ)]
+        assert not narrow_muli, f"narrow index products feeding {pointer}: {narrow_muli}"
+
+    bound_cmps = [
+        (lhs, ops, typ)
+        for lhs, (op, ops, typ) in defs.items()
+        if op == "arith.cmpi"
+        and {names["rows"], names["cols"]} <= _ttir_ancestors(defs, [lhs])
+    ]
+    assert len(bound_cmps) >= 2, f"expected live and slive bounds: {bound_cmps}"
+    narrow_cmp = [(lhs, typ) for lhs, _ops, typ in bound_cmps if not _is_i64_type(typ)]
+    assert not narrow_cmp, f"narrow dump bound comparisons: {narrow_cmp}"
+    bound_anc = _ttir_ancestors(defs, [lhs for lhs, _ops, _typ in bound_cmps])
+    bound_mulis = [
+        (lhs, defs[lhs][2])
+        for lhs in bound_anc
+        if lhs in defs and defs[lhs][0] == "arith.muli"
+        and names["rows"] in _ttir_ancestors(defs, [lhs])
+    ]
+    assert len(bound_mulis) >= 2, f"expected rows*(cols//2) and rows*(cols//16) products: {bound_mulis}"
+    narrow_bound = [(lhs, typ) for lhs, typ in bound_mulis if not _is_i64_type(typ)]
+    assert not narrow_bound, f"narrow dump bound products: {narrow_bound}"
