@@ -4748,10 +4748,13 @@ allocator sees is `docs/tessera-one-format.md` §5.
 
 ### 1.1 Integration suite placement
 
-`tests/test_no_tautological_tests.py` scans the complete `tests/` tree without
-importing the tests it checks. Both Bazel lanes declare that tree as input.
-The guard reports self-comparisons, constant assertions, and swallowed
-assertion failures as `path:line: test: rule`. It has no allowlist.
+`tests/test_no_tautological_tests.py` checks the Python sources listed in the
+generated `tests/BUILD.bazel`. In a Git checkout, it also checks the Python
+sources listed by Git. Both Bazel lanes include the inventory and test tree.
+The guard fails if an expected source is missing, unreadable, or invalid.
+It also fails if SB156 skips an expected `test_*.py` or `*_test.py` file.
+SB156 parses these files without importing them and reports its findings as
+`path:line: test: rule`.
 The scanner in `tests/_tautology.py` is the byte-for-byte copy of PrismaGraph's
 SB156 integration at `62ebb239081588e1c18d5599cbe6614352541b7a`.
 

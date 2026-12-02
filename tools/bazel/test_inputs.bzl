@@ -19,8 +19,8 @@ _EVIDENCE_REASON = "The test runs tools/bazel/evidence.py, which imports tessera
 
 TEST_INPUTS = {
     "//tests:test_no_tautological_tests": struct(
-        data = ["//tests:files"],
-        reason = "The static guard scans the full tests tree, including tests outside the selected lane.",
+        data = ["//tests:files", "//tests:BUILD.bazel"],
+        reason = "The static guard uses the generated BUILD inventory to verify the Python files in runfiles.",
     ),
     "//tests:test_activation_attestation": struct(
         data = ["//experiments:attest_activation_quantizer.py"],
