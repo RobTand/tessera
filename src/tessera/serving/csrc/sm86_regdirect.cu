@@ -310,9 +310,11 @@ __device__ void output(const Params& p, Item item, bool residual, int pos, int n
     }
     float y = __fmul_rn(gate, ws[0]);
     if constexpr (Proj == 2) {
-        float g = fminf(__bfloat162float(__float2bfloat16_rn(y)), p.limit);
+        float g = __bfloat162float(__float2bfloat16_rn(y));
         float u = __bfloat162float(__float2bfloat16_rn(__fmul_rn(up, ws[p.rows])));
-        y = __fmul_rn(g / (1.f + expf(-g)), fmaxf(-p.limit, fminf(p.limit, u)));
+        g = g > p.limit ? p.limit : g;
+        u = u > p.limit ? p.limit : (u < -p.limit ? -p.limit : u);
+        y = __fmul_rn(g / (1.f + expf(-g)), u);
         p.out[int64_t(pos) * p.rows + n] = __float2bfloat16_rn(y);
     } else store_down(p, pos, flat, n, y);
 }
