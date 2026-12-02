@@ -2,32 +2,18 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from math import ceil
 from typing import Literal
 
 import numpy as np
 import torch
 
 from .errors import GrammarError
+from .fragment_geometry import (
+    FRAGMENT_RATES, KSTEP, TILE_ROWS as _TILE_ROWS, WINDOW_BITS as _WINDOW,
+    history_lanes, ordered_slots, rates_per_step,
+)
 
 __all__ = ["FRAGMENT_RATES", "history_lanes", "FragmentWire", "repack_codes", "decode_fragment"]
-
-FRAGMENT_RATES = (2, 3, 4, 5)
-_TILE_ROWS = 128
-KSTEP = 32
-_WINDOW = 14
-
-
-def history_lanes(rate: int) -> int:
-    """Return the trailing lanes that supply the first window's incoming bits.
-
-    Four lanes hold two rows. R5 needs one such group. The eight-lane minimum
-    gives R5 the same four-row history layout as R3 and R4.
-    """
-    if rate not in FRAGMENT_RATES:
-        raise GrammarError(f"unsupported fragment rate {rate}, expected one of {FRAGMENT_RATES}")
-    return max(8, 4 * ceil((_WINDOW - rate) / (2 * rate)))
-
 
 @dataclass(frozen=True)
 class FragmentWire:
@@ -78,20 +64,6 @@ def _start_state(state: torch.Tensor | None, projections: int, cols: int, device
     return values
 
 
-def rates_per_step(rates, cols: int) -> list[int]:
-    if len(rates) != cols:
-        raise GrammarError(f"{len(rates)} rates for {cols} fragment columns")
-    step_rates = []
-    for start in range(0, cols, KSTEP):
-        rate = rates[start]
-        if rate not in FRAGMENT_RATES:
-            raise GrammarError(f"rate {rate} is not in {FRAGMENT_RATES} at k-step {start // KSTEP}")
-        if any(r != rate for r in rates[start:start + KSTEP]):
-            raise GrammarError(f"rate changes inside k-step {start // KSTEP}")
-        step_rates.append(rate)
-    return step_rates
-
-
 def _lane_words(fields: torch.Tensor, rate: int) -> torch.Tensor:
     """int64 fields ``[..., lanes, 32]`` in pair order ``(p, j, row)`` -> int32 words ``[..., R, lanes]``:
     pair ``q = p * 8 + j`` holds rows ``2g`` then ``2g + 1`` at bit ``q * 2R`` of the MSB-first lane stream."""
@@ -126,15 +98,10 @@ def repack_codes(
         raise GrammarError("k-step permutation does not fit int16")
     if word_offset < 0:
         raise GrammarError("word_offset must be nonnegative")
-    step_rates = rates_per_step(rates, cols)
+    permutation, sorted_rates = ordered_slots(rates, cols, groups)
     device = codes.device
     state = _start_state(start_state, projections, cols, device)
-    permutation = sorted(range(len(step_rates)), key=step_rates.__getitem__)
     originals = torch.tensor(permutation, dtype=torch.int64).reshape(-1, groups)
-    sorted_rates = [step_rates[int(pair[0])] for pair in originals]
-    if any(step_rates[int(original)] != rate
-           for pair, rate in zip(originals, sorted_rates) for original in pair):
-        raise GrammarError("down needs an even 32-column group count at each rate")
     n_tiles = (rows + _TILE_ROWS - 1) // _TILE_ROWS
     rows_p = n_tiles * _TILE_ROWS
     padded = torch.zeros((projections, rows_p, cols), dtype=torch.int64, device=device)

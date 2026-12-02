@@ -76,6 +76,14 @@ def test_unbacked_activation_export(tmp_path, monkeypatch, grid, rung, operator,
         assert module in refusal["target"] and operator in refusal["refusal"]
         if routed:
             assert manifest["modules"][module]["attested_by"] == []
+            if operator == FP8_T2:
+                # One expert, 256 rows/columns, R4. Two projections share gate/up slots.
+                slots = 256 // 32 + 256 // 64
+                wire_history = slots * 4 * (2 * 8 * 32 + 8) * 4
+                descriptors = 2 * (8 + 8 + 4 + 8 * 2)
+                expected = wire_history + descriptors + 3 * (16384 + 256 * 4) + 2 * 4096 + 4
+                assert manifest["modules"][module]["resident_bytes_resident_mode"] == expected
+                assert manifest["totals"]["per_rank"]["ranks"][0]["items"]["routed_moe_resident_mode_bytes"] == expected
     else:
         with pytest.raises(SystemExit, match=operator) as caught:
             export.main()

@@ -313,3 +313,48 @@ def test_native_window_constructor_refuses_expert_bias(original_wires, stub_runt
     layer.moe_config.has_bias = True
     with pytest.raises(ValueError, match="bias"):
         moe_route.build_tessera_moe_method(original_wires[2], 'm', 'resident', layer)
+
+
+@pytest.mark.parametrize("field,reason", [
+    ("streamed", "resident"), ("tp", "TP1"), ("platform", "sm_121"),
+    ("rocm", "sm_121"), ("family", "TESSERA_BF16"), ("rows", "128"),
+    ("rate", "rate"), ("shared_fold", "TESSERA_GLM53_FOLD_SHARED_ADD"),
+])
+def test_routed_fp8_t2_admission(stub_runtime, monkeypatch, field, reason):
+    from tessera.metadata import FP8_T2
+    from tessera.serving import backend, flags, glm53_shared_fold
+    from tessera.errors import GrammarError
+    from serving_dispatch_support import _moe_scheme
+
+    def build(**kwargs):
+        return moe_route.build_tessera_moe_method(
+            _moe_scheme(inter=kwargs.pop("inter", 256), activation_contract=FP8_T2, **kwargs),
+            "model.experts", mode, layer)
+
+    layer, mode = _layer(), "resident"
+    platform = "sm_121"
+    monkeypatch.setattr(backend, "probed_platform_token", lambda *a, **k: platform)
+    flags.reset_for_tests(glm53_shared_fold.FLAG)
+    monkeypatch.delenv(glm53_shared_fold.FLAG, raising=False)
+    assert build().is_monolithic is False
+    kwargs = {}
+    if field == "streamed":
+        mode = field
+    elif field == "tp":
+        layer.moe_config.moe_parallel_config.tp_size = 2
+    elif field in ("platform", "rocm"):
+        platform = "sm_120" if field == "platform" else "gfx1151"
+    elif field == "family":
+        kwargs.update(family="TESSERA_BF16", grid="BF16", q256=1792)
+    elif field == "rows":
+        kwargs["inter"] = 64
+    elif field == "rate":
+        kwargs["q256"] = 1536
+    else:
+        flags.reset_for_tests(glm53_shared_fold.FLAG)
+        monkeypatch.setenv(glm53_shared_fold.FLAG, "1")
+    try:
+        with pytest.raises((ValueError, GrammarError), match=reason):
+            build(**kwargs)
+    finally:
+        flags.reset_for_tests(glm53_shared_fold.FLAG)

@@ -395,6 +395,11 @@ WINDOW_CLASS_LAUNCHES = {
 }
 
 
+REGDIRECT_T2_PAIR = ("tessera::routed_regdirect_classes", "native_routed_regdirect_e4m3_t2")
+_REGDIRECT_T2_LAUNCH = dict(_window_class_launch(REGDIRECT_T2_PAIR[1], "tessera_regdirect_routed"),
+                            symbol=REGDIRECT_T2_PAIR[0])
+
+
 WINDOW_UNIFORM_LAUNCHES = {library: dict(launch, symbol=ROUTED_FUSED_WINDOW_SYMBOL)
                           for library, launch in WINDOW_CLASS_LAUNCHES.items()}
 
@@ -450,7 +455,7 @@ ROUTE_LAUNCHES: dict[str, tuple[dict, ...]] = {
         {"symbol": DECODE_ONCE_DENSE_SYMBOL, "decoder": _DECODER_NATIVE_WINDOW_DECODE_ONCE_E4M3,
          "regimes": _ALL_REGIMES, "modes": ("resident",), "lane": None,
          "structures": (STRUCTURE_DENSE,), "when_lane_absent": False},
-    ) + (WINDOW_CLASS_LAUNCHES["e4m3"], WINDOW_CLASS_LAUNCHES["e4m3mma"],
+    ) + (_REGDIRECT_T2_LAUNCH, WINDOW_CLASS_LAUNCHES["e4m3"], WINDOW_CLASS_LAUNCHES["e4m3mma"],
          WINDOW_UNIFORM_LAUNCHES["e4m3"], WINDOW_UNIFORM_LAUNCHES["e4m3mma"]),
     # Both WINDOW families share the class owner and keep distinct arithmetic.
     TESSERA_BF16: _dense_native_window_launch(
@@ -588,6 +593,7 @@ ROUTE_LAUNCHES: dict[str, tuple[dict, ...]] = {
 #:
 # v68 scopes BF16 dense and class receipts to TP1, IMG-N and the named rungs.
 EXPERIMENTAL_LAUNCHES: frozenset = frozenset({
+    REGDIRECT_T2_PAIR,
     (DECODE_ONCE_DENSE_SYMBOL, _DECODER_NATIVE_WINDOW_DECODE_ONCE_E4M3),
     (WINDOW_GEMM_SYMBOL, _DECODER_NATIVE_WINDOW_GEMM_BF16),
     (FUSED_WINDOW_DENSE_SYMBOL, _DECODER_NATIVE_FUSED_WINDOW_DENSE_BF16),

@@ -1,6 +1,6 @@
 {
  "schema": "tessera.runtime-contract.v1",
- "contract_version": 74,
+ "contract_version": 75,
  "quant_method": {
   "canonical": "tessera",
   "accepted": [
@@ -381,6 +381,65 @@
       2
      ]
     }
+   },
+   "when_unavailable": {
+    "resident": {
+     "status": "refused",
+     "decoder": null
+    },
+    "streamed": {
+     "status": "refused",
+     "decoder": null
+    }
+   }
+  },
+  {
+   "module_name_prefix": "tessera_regdirect_routed",
+   "filename_glob": "tessera_regdirect_routed*.so",
+   "match": "basename_fnmatch",
+   "source": "csrc/regdirect_routed.cu",
+   "loaded_by": "tessera.serving.moe_route",
+   "routes": [
+    "TESSERA_FP8"
+   ],
+   "lane": {
+    "decoder": "native_routed_regdirect_e4m3_t2",
+    "requires": {
+     "column_rates": [
+      2,
+      3,
+      4,
+      5
+     ],
+     "window_bits": [
+      14
+     ],
+     "body": "window",
+     "plane": "channel"
+    }
+   },
+   "when_unavailable": {
+    "resident": {
+     "status": "refused",
+     "decoder": null
+    },
+    "streamed": {
+     "status": "refused",
+     "decoder": null
+    }
+   }
+  },
+  {
+   "module_name_prefix": "tessera_two_term_fp8_quant",
+   "filename_glob": "tessera_two_term_fp8_quant*.so",
+   "match": "basename_fnmatch",
+   "source": "csrc/two_term_fp8_quant.cu",
+   "loaded_by": "tessera.serving.moe_route",
+   "routes": [
+    "TESSERA_FP8"
+   ],
+   "lane": {
+    "decoder": "native_routed_regdirect_e4m3_t2"
    },
    "when_unavailable": {
     "resident": {
@@ -4445,6 +4504,11 @@
   }
  },
  "changelog": [
+  {
+   "contract_version": 75,
+   "date": "2026-12-02",
+   "change": "Publish the SM121 resident TP1 routed FP8 fragment kernel and two-term activation quantizer. Both projections use the checkpoint activation contract."
+  },
   {
    "contract_version": 74,
    "date": "2026-12-02",

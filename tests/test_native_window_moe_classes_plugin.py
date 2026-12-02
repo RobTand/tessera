@@ -90,12 +90,13 @@ def test_cpu_missing_storage_metadata_is_a_load_time_error(field):
         validate_tessera_moe_scheme(bad, "missing storage metadata")
 
 
-def _new_method(family, layout, degree, rank):
+def _new_method(family, layout, degree, rank, **selection):
     # Reuse the established real-vLLM layer fixture, not its CPU stub_runtime.
     from native_window_moe_method_support import _native_layer
     from vllm.model_executor.layers.fused_moe.fused_moe_method_base import FusedMoEMethodBase
 
     scheme, wires = wire_fixture(family, layout)
+    scheme = {**scheme, **selection}
     layer = _native_layer(tp_rank=rank, tp_size=degree, hidden=HIDDEN,
                           inter=INTERMEDIATE, experts=EXPERTS)
     layer.global_num_experts = EXPERTS
@@ -360,3 +361,116 @@ def test_real_plugin_load_refuses_projection_errors(family, defect):
                 _callback(layer, storage, shard, blob)
         with pytest.raises(GrammarError, match="wire length 0"):
             method.process_weights_after_loading(layer)
+
+
+@cuda
+def test_routed_fp8_t2_serving(monkeypatch):
+    import gc
+    import resource
+    from collections import Counter
+    from tessera import regdirect_binding, regdirect_op, two_term_fp8_cuda
+    from tessera.export_serving import routed_stack_resident_bytes
+    from tessera.metadata import FP8_T2
+    from tessera.serving.residency import resident_storage_bytes
+    from tessera.serving.telemetry import read_route
+
+    method, layer, scheme, wires = _new_method("e4m3", "fragment", 1, 0, activation_contract=FP8_T2)
+    torch.cuda.synchronize()
+    before = torch.cuda.memory_stats()["requested_bytes.all.current"]
+    for (storage, shard), blob in reversed(wires.items()):
+        _callback(layer, storage, shard, blob)
+    method.process_weights_after_loading(layer)
+    gc.collect()
+    torch.cuda.synchronize()
+    retained = torch.cuda.memory_stats()["requested_bytes.all.current"] - before
+    assert not list(layer.parameters()) and not list(layer.buffers())
+    definition = _independent_packed(scheme, wires, 1, 0)
+    legacy, legacy_layer, _, _ = _new_method("e4m3", "fragment", 1, 0)
+    _finish(legacy, legacy_layer, wires)
+    inverse = torch.tensor([scheme["expert_ids"].index(e) for e in range(EXPERTS)], device="cuda",
+                           dtype=torch.int32)
+    layouts = []
+    for storage in range(EXPERTS):
+        for group, index, shard, name, rows, cols in ROLES:
+            rate = scheme["groups"][group]["q256"][storage][index] // 256
+            layouts.append(dict(expert=storage, group=group, projection=name, rates=(rate,) * cols,
+                                rows=rows, cols=cols, window_bits=14))
+    def bind(two_terms):
+        params, kernel = regdirect_binding.build_layer(
+            definition.gate, definition.up, definition.down, definition.expert_classes,
+            definition.device, top_k=TOP_K, max_tokens=64, two_term_act=two_terms)
+        return regdirect_op.bind(params, kernel, definition.device)
+
+    declared = list(method.resident_tensors(layer))
+    control = bind(False)
+    expected = [*control[0], *control[1], control[4].empty, inverse]
+
+    def signature(tensors):
+        return Counter((t.dtype, tuple(t.shape), t.untyped_storage().nbytes()) for t in tensors)
+    assert signature(t for _, t in declared) == signature(expected)
+    live = resident_storage_bytes(declared)
+    assert live == retained == resident_storage_bytes(enumerate(expected))
+    from tessera.regdirect_routed import PAYLOAD_FIELDS
+    named = dict(declared)
+    for group, planes in zip(("gate_up", "down"), control[:2]):
+        for field, plane in zip(PAYLOAD_FIELDS, planes, strict=True):
+            actual = named[f"tessera_packed.{group}.{field}"]
+            assert torch.equal(actual.view(torch.uint8), plane.view(torch.uint8)), (group, field)
+
+    def price(operator):
+        return sum(routed_stack_resident_bytes("TESSERA_FP8", EXPERTS, layouts,
+                   expert_classes=scheme["expert_classes"],
+                   native_library="tessera_regdirect_routed" if operator == FP8_T2 else "e4m3mma",
+                   activation_contract=operator))
+
+    assert price(FP8_T2) == live
+    legacy_bytes = resident_storage_bytes(legacy.resident_tensors(legacy_layer))
+    assert price("fp8_per_token_dynamic") == legacy_bytes
+    print(f"resident bytes: fragment T1={live}, fragment T2={live}, LUT T1={legacy_bytes}")
+    gu, down, gs, ds, resources, key = bind(True)
+    starts = [c["start"] for c in definition.expert_classes]
+    ends = [c["end"] for c in definition.expert_classes]
+    for m in (1, 4, 5, 8, 9, 32, 64):
+        x = torch.randn(m, HIDDEN, generator=torch.Generator().manual_seed(m)).bfloat16().cuda()
+        balanced = torch.arange(EXPERTS, device="cuda", dtype=torch.int32).repeat(m, 1)
+        weights = torch.linspace(.125, .875, m * TOP_K, device="cuda").reshape(m, TOP_K)
+        ids = balanced.clone()
+        def apply():
+            return method.apply(layer, x, weights, ids, None, None)
+        apply()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            result = apply()
+        for routes in (balanced, torch.zeros_like(balanced)):
+            ids.copy_(routes)
+            stored = inverse[ids.long()]
+            want = regdirect_op.routed_regdirect_classes(
+                x, stored, weights, None, gu, down, gs, ds, starts, ends,
+                list(range(len(ends))), key, False, layer.swiglu_limit)
+            _bits(apply(), want)
+            result.fill_(float("nan"))
+            graph.replay()
+            _bits(result, want)
+            t1 = definition.adapter()(x, stored, weights, swiglu_limit=layer.swiglu_limit)
+            _bits(legacy.apply(legacy_layer, x, weights, ids, None, None), t1)
+        pool_bytes = sum(segment["total_size"] for segment in torch.cuda.memory_snapshot()
+                         if tuple(segment["segment_pool_id"]) == graph.pool())
+        print(f"M={m} balanced/skewed eager/replay matched direct T2, LUT T1 matched, "
+              f"graph pool reserved={pool_bytes} bytes")
+    print(f"CUDA allocator peak={torch.cuda.max_memory_allocated()} bytes, "
+          f"worker peak RSS={resource.getrusage(resource.RUSAGE_SELF).ru_maxrss} KiB")
+    record = read_route(layer)
+    assert (record["symbol"], record["decoder"], record["contract"], record["num_terms"]) == (
+        "tessera::routed_regdirect_classes", "native_routed_regdirect_e4m3_t2", FP8_T2, 2)
+    quantize = two_term_fp8_cuda.quantize_e4m3_two_term_packed
+    for stage_rows in (m, m * TOP_K):
+        def zero_low(x, **kwargs):
+            codes, scales = quantize(x, **kwargs)
+            if len(x) == stage_rows:
+                scales[1].zero_()
+            return codes, scales
+        with monkeypatch.context() as patch:
+            patch.setattr(two_term_fp8_cuda, "quantize_e4m3_two_term_packed", zero_low)
+            changed = (apply().view(torch.int16) != want.view(torch.int16)).sum().item()
+            assert changed > 0
+            print(f"zero low term at {stage_rows} rows changed {changed} output elements")

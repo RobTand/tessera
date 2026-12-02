@@ -78,7 +78,7 @@ def _field(c, name):
     return c[name] if isinstance(c, dict) else getattr(c, name)
 
 
-def build_layer(gate, up, down, classes, device, *, top_k: int, max_tokens: int, two_term_act: bool = False):
+def build_layer(gate, up, down, classes, device, *, top_k: int, max_tokens: int | None = None, two_term_act: bool = False):
     """``(parameters, kernel)`` for ``routed_class_dispatch``: ``parameters["regdirect"]`` maps
     modes 0 and 2 to read-only planes. Each launch sizes its scratch from the current routes.
     The layer builder accepts ``max_tokens`` for compatibility.

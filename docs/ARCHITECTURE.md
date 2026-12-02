@@ -646,13 +646,18 @@ The stock T2 serve retains the device assertion on nonfinite active rows in `mul
 The uninstrumented kernels omit the votes and atomic additions.
 The [GB10 promotion receipt](measurements/2026-12-02-stock-nvfp4-t2-promotion.md) records each layer's counts during eager execution and full graph replay.
 
-## Register-direct routed kernel (stage 1; not selected)
+## Register-direct routed FP8 kernel
 
 `tessera.regdirect_routed` owns the register-direct routed T-8 kernel (`serving/csrc/regdirect_routed.cu`).
 `tessera.fragment_layout` packs decoded tensor codes. `tessera.fragment_wire` unpacks disk BODY planes before calling the same packer.
 Each warp decodes its own MMA A fragment from the fragment wire and never stages decoded weights in shared memory.
 It serves the e4m3 family at a 14-bit window with the row-scale epilogue, at R2 through R5 (`tessera.fragment_layout.FRAGMENT_RATES`) and any two-rate k-step mix. History lane widths come from `tessera.fragment_layout.history_lanes` (12 lanes for R2 and 8 for R3 through R5).
-Today's LUT class kernel stays the default. This kernel is selected nowhere until it passes G3 v2 and an end-to-end serve.
+The resident FP8 routed loader selects this kernel when the checkpoint declares
+`e4m3_per_row_unfloored_t2` on NVIDIA SM121 at TP1. Legacy FP8 and BF16 use their LUT adapters.
+The loader validates the fragment geometry and refuses shared-add folding.
+Its dispatch receipt records the activation ID, `num_terms=2`, the symbol `tessera::routed_regdirect_classes` and the decoder `native_routed_regdirect_e4m3_t2`.
+Contract v75 publishes the fragment and quantizer libraries. The existing E4M3 MMA library supplies token sum.
+Issue [#2230](https://github.com/RobTand/tessera/issues/2230) covers this binding. Qualification requires G3 v2 and a matched served comparison.
 `tessera.regdirect_binding.build_layer` reads the class build's full storage-ordered bundles.
 It returns `parameters["regdirect"]`, one tuple of tensors per mode in `PAYLOAD_FIELDS` order, and a tensor-free `RegDirectClassKernel`.
 The layer owns the read-only fragment planes and the zero page. Each split-K class launch allocates private partials and counters on its stream.
@@ -674,16 +679,17 @@ The epilogue rounds the high product to FP32 and combines the low product with a
 A finite zero contribution from the low term preserves the sign of the high product.
 Both activation modes use the same resident weight planes. Each T2 projection quantizes its own input, including the BF16 SwiGLU result before down.
 The native launch refuses lazy negative views of borrowed tensors. [GB10 measurements](measurements/2026-12-02-regdirect-routed-zero-fallback-t2-gb10.md)
-This experiment is off by default. Promotion requires served KL against BF16 at matched bytes.
 Each expert must spend exactly its class rung. A per-column (Bresenham) mixed rung splits k-steps and is refused by name.
 `kernel_window_gemv.unpack_tile_words` is the inverse of the tile-order repack that the bundles hold.
 The opaque operation `tessera::routed_regdirect_classes` takes nine planes per mode and accepts the two original scratch lists for call compatibility.
 Input weighting requires one route per token. The SwiGLU clamp preserves NaNs in both BF16-rounded projections.
 The native launch checks tensor devices, buffer sizes, strides, alignment, and writable overlap before submitting work. Hot `forward()` performs zero host synchronization and zero device-to-host copies in eager or CUDA-graph mode (addressing [issue 2044](https://github.com/RobTand/tessera/issues/2044)). GB10 eager, R2–R5 sweep, and `ptxas` receipts live in `docs/measurements/2026-12-02-regdirect-routed-r2-r5-no-eager-sync.md`. Python `validate_planes` is the single host validator for CPU and CUDA payloads, sharing `validate_rate_offsets` and `validate_kperm` with `tessera.sm86_regdirect.prepare`. It checks plane dtypes, shapes, contiguity, devices, packed rates, exact prefix-sum offsets, wire/history lengths, and `kperm` column-group permutations ([issue 2090](https://github.com/RobTand/tessera/issues/2090)), raising `GrammarError` uniformly. It refuses CUDA graph capture with `GrammarError` before copying any tensor to host. `FragmentStack.__post_init__` and `regdirect_op.bind` call `validate_planes` unconditionally once per payload. Direct native `forward()` callers must call `validate_planes()` themselves because `forward()` does not validate rates, offsets, or `kperm` on the host. Device kernels dispatch over `R in {2, 3, 4, 5}` and check rates, `ksa`, `expert_word0`, and `expert_hist0` once per expert transition. With post-loop `CUDA_KERNEL_ASSERT` guards, all 24 SM121 kernels compiled with 0 stack bytes, 0 spill stores and 0 spill loads. Their SASS contained zero `LDL` and `STL` instructions. [GB10 compiler audit](measurements/2026-12-02-regdirect-routed-zero-fallback-t2-gb10.md#decode-only-split-k) · [Issue #1907](https://github.com/RobTand/tessera/issues/1907). Device assertions catch out-of-bounds reads only; in-bounds wrong offsets execute. Device kernels omit a `kperm` check because checking `kperm` in `load_expert` spills registers on `sm_121` ([ptxas receipt](measurements/2026-12-02-regdirect-routed-kperm-ptxas.md)).
 Only the first route superblock of an active expert writes its decoded weight dump.
-Its resource registry entry holds only streams, events and the tensor-free binding. The LUT planes stay loaded:
-they retire only with a serving default switch, after G3 v2, an end-to-end serve and Rob's approval.
-The module stays outside `tessera.serving` until serving selects it; the selecting call sites also declare its native library in `runtime_contract.json`.
+The adapter retains the two fragment payloads, their stream resources and one int32 inverse expert map.
+Each payload owns its packed words, incoming history, two int64 offsets and one int32 rate per expert,
+int16 column-group permutations, byte tables, FP32 weight scales and a 4096-byte zero page.
+The two projection weights share one gate/up fragment stream. The exporter prices those allocations once.
+The loader releases the construction bundles after binding. Both term counts use the same fragment representation.
 
 ## Standalone Ampere register-direct
 
@@ -6783,7 +6789,7 @@ The compile identity includes the SHA-256 digest of the sorted mapping from chec
 A checkpoint that selects either T2 operator uses the vLLM quantization method
 `tessera_activation_v1`. T1-only checkpoints use `tessera`. vLLM registers both
 names with `TesseraConfig`. A reader registered only for `tessera` rejects a T2
-checkpoint. The current dense and routed builders refuse T2 execution by operator ID.
+checkpoint. The resident SM121 TP1 routed FP8 builder executes its T2 operator. The dense builders and routed WINDOW NVFP4 builder refuse T2 execution.
 
 Cached export verifies the same original weight and calibration identities for
 both choices. Changing only the activation contract reuses every dense

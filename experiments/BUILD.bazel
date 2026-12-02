@@ -163,6 +163,7 @@ ts_py_library(
         "//src/tessera:regdirect_routed",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/dense_ownership",
+        "//src/tessera:serving/residency",
         "//src/tessera:serving/scheme",
         "//src/tessera:serving_parts",
         "//src/tessera:slicing",

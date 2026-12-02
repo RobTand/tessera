@@ -434,6 +434,7 @@ ts_py_library(
         ":errors",
         ":expert_classes",
         ":export",
+        ":fragment_geometry",
         ":fused",
         ":grammar",
         ":hessian_capture",
@@ -515,6 +516,17 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "fragment_geometry",
+    srcs = [
+        "fragment_geometry.py",
+    ],
+    deps = [
+        ":__init__",
+        ":errors",
+    ],
+)
+
+ts_py_library(
     name = "fragment_layout",
     srcs = [
         "fragment_layout.py",
@@ -522,6 +534,7 @@ ts_py_library(
     deps = [
         ":__init__",
         ":errors",
+        ":fragment_geometry",
     ],
 )
 
@@ -1163,9 +1176,13 @@ ts_py_library(
     deps = [
         ":__init__",
         ":errors",
+        ":regdirect_binding",
         ":regdirect_routed",
         ":routed_class_dispatch",
         ":routed_fused",
+        ":serving/__init__",
+        ":serving/dispatch_spec",
+        ":two_term_fp8_cuda",
     ],
 )
 
@@ -1174,18 +1191,17 @@ ts_py_library(
     srcs = [
         "regdirect_routed.py",
     ],
-    data = [
-        "serving/csrc/regdirect_routed.cu",
-    ],
     deps = [
         ":__init__",
         ":errors",
+        ":fragment_geometry",
         ":fragment_layout",
         ":jit_build_lock",
         ":kernel_window_gemv",
         ":load_built",
         ":serving/__init__",
         ":serving/backend",
+        ":serving/ext",
         ":window_geometry",
     ],
 )
@@ -1559,7 +1575,9 @@ ts_py_library(
         "serving/csrc/mhc_fused.cu",
         "serving/csrc/mla_prefill_mg.cu",
         "serving/csrc/multi_term_nvfp4.cu",
+        "serving/csrc/regdirect_routed.cu",
         "serving/csrc/routed_fused_window.cu",
+        "serving/csrc/two_term_fp8_quant.cu",
         "serving/csrc/window_gemv.cu",
         "serving/fp8_gemv.py",
         "serving/mhc_fusion.py",
@@ -1646,7 +1664,10 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
+        ":fragment_geometry",
         ":kernel_roster",
+        ":serving/__init__",
+        ":serving/dispatch_spec",
     ],
 )
 
@@ -1901,11 +1922,14 @@ ts_py_library(
         ":decode",
         ":errors",
         ":expert_classes",
+        ":fragment_geometry",
         ":grammar",
         ":kernel_window_gemv",
+        ":metadata",
         ":moe_execution",
         ":moe_layout",
         ":native_window_moe",
+        ":regdirect_op",
         ":routed_fused",
         ":serving/__init__",
         ":serving/backend",
@@ -2195,6 +2219,7 @@ ts_py_library(
         ":metadata",
         ":serving/__init__",
         ":serving/backend",
+        ":serving/dispatch_spec",
         ":serving/flags",
         ":serving/scheme",
         ":serving/source_identity",
@@ -2259,7 +2284,9 @@ ts_py_library(
     deps = [
         ":__init__",
         ":checkpoint_identity",
+        ":errors",
         ":expert_classes",
+        ":fragment_geometry",
         ":metadata",
         ":moe_execution",
         ":serving/__init__",
@@ -2433,15 +2460,13 @@ ts_py_library(
     srcs = [
         "two_term_fp8_cuda.py",
     ],
-    data = [
-        "serving/csrc/two_term_fp8_quant.cu",
-    ],
     deps = [
         ":__init__",
         ":jit_build_lock",
         ":load_built",
         ":serving/__init__",
         ":serving/backend",
+        ":serving/ext",
     ],
 )
 

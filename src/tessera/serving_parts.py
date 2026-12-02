@@ -365,6 +365,26 @@ def routed_window_unit_resident_bytes(family: str, rows: int, cols: int, rates,
     return words + rows * 4 + cols * 4 + 4  # weight scales, init, has_init
 
 
+def regdirect_unit_bytes(layout):
+    """Price one projection. Gate owns the fragment slots that it shares with up."""
+    from .fragment_geometry import KSTEP, WINDOW_BITS, ordered_slots, require_dimensions, require_rate_profile, slot_words
+    from .errors import GrammarError
+
+    rows, cols = layout["rows"], layout["cols"]
+    groups = 2 if layout["group"] == "w2" else 1
+    require_dimensions(rows, cols // (groups * KSTEP))
+    if layout["window_bits"] != WINDOW_BITS:
+        raise GrammarError(f"register-direct requires a {WINDOW_BITS}-bit window")
+    _, slots = ordered_slots(layout["rates"], cols, groups)
+    require_rate_profile(slots)
+    price = (1 << WINDOW_BITS) + 4 * rows
+    if layout["projection"] != "up_proj":
+        # Two int64 offsets, an int32 rate and the int16 column-group permutation.
+        price += 2 * 8 + 4 + 2 * len(slots) * groups
+        price += 4 * sum(sum(slot_words(rows, rate)) for rate in slots)
+    return price
+
+
 def routed_window_part_resident_bytes(experts: int) -> int:
     """The per-part ``run_off`` the E2M1 lane retains: ``[E + 1]`` int64,
     since ``torch.cumsum`` promotes the int32 run counts it sums

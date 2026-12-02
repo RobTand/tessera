@@ -1138,7 +1138,14 @@ def test_versioned_activation_dispatch(monkeypatch, factory, operator, layer):
     _resolved(_config(factory()))._declare_once()
     assert digest != current.additional_config["tessera"]["activation_contracts"]
     module = LinearBase() if layer == "linear" else RoutedExperts()
-    with pytest.raises(ValueError, match=operator):
+    refusal = operator
+    if layer == "routed" and operator == "e4m3_per_row_unfloored_t2":
+        from tessera.serving import backend
+
+        module.moe_config = types.SimpleNamespace(device=torch.device("cpu"))
+        monkeypatch.setattr(backend, "probed_platform_token", lambda *args, **kwargs: "sm_86")
+        refusal = operator + ".*sm_121"
+    with pytest.raises(ValueError, match=refusal):
         parsed.get_quant_method(module, TARGET)
 
 

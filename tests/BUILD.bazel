@@ -1271,6 +1271,7 @@ ts_py_library(
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/census",
         "//src/tessera:serving/contract",
+        "//src/tessera:serving/ext",
         "//src/tessera:serving/scheme",
     ],
 )
@@ -1623,6 +1624,7 @@ ts_py_test(
     deps = [
         "//experiments:merge_tessera_parts",
         "//experiments:t8_census/profile_unit_encode",
+        "//src/tessera:projection",
     ],
     lane = "torch",
     args = [
@@ -1646,6 +1648,7 @@ ts_py_test(
     deps = [
         "//experiments:merge_tessera_parts",
         "//experiments:t8_census/profile_unit_encode",
+        "//src/tessera:projection",
     ],
     lane = "bytes",
     args = [
@@ -3113,6 +3116,7 @@ ts_py_test(
     deps = [
         "//experiments:glm53_508_graph_qual/eq-member-508",
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "torch",
     args = [
@@ -3133,6 +3137,7 @@ ts_py_test(
     deps = [
         "//experiments:glm53_508_graph_qual/eq-member-508",
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "bytes",
     args = [
@@ -3177,6 +3182,7 @@ ts_py_test(
     ],
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "torch",
     args = [
@@ -3195,6 +3201,7 @@ ts_py_test(
     ],
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "bytes",
     args = [
@@ -3808,6 +3815,7 @@ ts_py_test(
         "//experiments:window_gemv_trace_summary",
         "//src/tessera:export_serving",
         "//src/tessera:identity",
+        "//src/tessera:projection",
         "//src/tessera:serving/build_identity",
         "//src/tessera:serving_parts",
         "//src/tessera:source_digest_cache",
@@ -3979,6 +3987,7 @@ ts_py_test(
         "//experiments:window_gemv_trace_summary",
         "//src/tessera:export_serving",
         "//src/tessera:identity",
+        "//src/tessera:projection",
         "//src/tessera:serving/build_identity",
         "//src/tessera:serving_parts",
         "//src/tessera:source_digest_cache",
@@ -4399,6 +4408,7 @@ ts_py_test(
     library = ":test_collection_probe_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "torch",
     args = [
@@ -4413,6 +4423,7 @@ ts_py_test(
     library = ":test_collection_probe_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "bytes",
     args = [
@@ -6202,6 +6213,7 @@ ts_py_test(
         "//experiments:window_gemv_trace_summary",
         "//src/tessera:export_serving",
         "//src/tessera:identity",
+        "//src/tessera:projection",
         "//src/tessera:serving/build_identity",
         "//src/tessera:serving_parts",
         "//src/tessera:source_digest_cache",
@@ -6371,6 +6383,7 @@ ts_py_test(
         "//experiments:window_gemv_trace_summary",
         "//src/tessera:export_serving",
         "//src/tessera:identity",
+        "//src/tessera:projection",
         "//src/tessera:serving/build_identity",
         "//src/tessera:serving_parts",
         "//src/tessera:source_digest_cache",
@@ -6449,6 +6462,7 @@ ts_py_test(
     library = ":test_expert_classes_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "torch",
     args = [
@@ -6463,6 +6477,7 @@ ts_py_test(
     library = ":test_expert_classes_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "bytes",
     args = [
@@ -6514,6 +6529,7 @@ ts_py_test(
     library = ":test_export_attention_owners_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "torch",
     args = [
@@ -6528,6 +6544,7 @@ ts_py_test(
     library = ":test_export_attention_owners_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "bytes",
     args = [
@@ -6562,6 +6579,7 @@ ts_py_test(
     library = ":test_export_construction_gate_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "torch",
     args = [
@@ -6576,6 +6594,7 @@ ts_py_test(
     library = ":test_export_construction_gate_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "bytes",
     args = [
@@ -6606,6 +6625,7 @@ ts_py_test(
     library = ":test_export_explicit_plan_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "torch",
     args = [
@@ -6620,6 +6640,7 @@ ts_py_test(
     library = ":test_export_explicit_plan_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "bytes",
     args = [
@@ -6650,6 +6671,7 @@ ts_py_test(
     library = ":test_export_fail_fast_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "torch",
     args = [
@@ -6664,6 +6686,7 @@ ts_py_test(
     library = ":test_export_fail_fast_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "bytes",
     args = [
@@ -6690,6 +6713,7 @@ ts_py_test(
     library = ":test_export_ignore_completeness_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "torch",
     args = [
@@ -6704,6 +6728,7 @@ ts_py_test(
     library = ":test_export_ignore_completeness_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "bytes",
     args = [
@@ -6730,6 +6755,7 @@ ts_py_test(
     library = ":test_export_input_scale_join_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "torch",
     args = [
@@ -6744,6 +6770,7 @@ ts_py_test(
     library = ":test_export_input_scale_join_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "bytes",
     args = [
@@ -6789,6 +6816,7 @@ ts_py_test(
     library = ":test_export_manifest_resident_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
         "//src/tessera:serving/runtime_image",
     ],
     lane = "torch",
@@ -6804,6 +6832,7 @@ ts_py_test(
     library = ":test_export_manifest_resident_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
         "//src/tessera:serving/runtime_image",
     ],
     lane = "bytes",
@@ -6834,6 +6863,7 @@ ts_py_test(
     library = ":test_export_moe_layouts_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "torch",
     args = [
@@ -6848,6 +6878,7 @@ ts_py_test(
     library = ":test_export_moe_layouts_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "bytes",
     args = [
@@ -6875,6 +6906,7 @@ ts_py_test(
     library = ":test_export_moe_write_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "torch",
     args = [
@@ -6890,6 +6922,7 @@ ts_py_test(
     library = ":test_export_moe_write_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "bytes",
     args = [
@@ -6964,6 +6997,7 @@ ts_py_test(
     library = ":test_export_progress_contract_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "torch",
     args = [
@@ -6978,6 +7012,7 @@ ts_py_test(
     library = ":test_export_progress_contract_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "bytes",
     args = [
@@ -7004,6 +7039,7 @@ ts_py_test(
     library = ":test_export_routed_resident_pricing_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "torch",
     args = [
@@ -7019,6 +7055,7 @@ ts_py_test(
     library = ":test_export_routed_resident_pricing_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "bytes",
     args = [
@@ -7060,6 +7097,7 @@ ts_py_test(
     library = ":test_export_serving_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "torch",
     args = [
@@ -7075,6 +7113,7 @@ ts_py_test(
     library = ":test_export_serving_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "bytes",
     args = [
@@ -7093,6 +7132,7 @@ ts_py_test(
     ],
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "torch",
     args = [
@@ -7111,6 +7151,7 @@ ts_py_test(
     ],
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "bytes",
     args = [
@@ -7146,6 +7187,7 @@ ts_py_test(
     library = ":test_export_serving_glm_head_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "torch",
     args = [
@@ -7160,6 +7202,7 @@ ts_py_test(
     library = ":test_export_serving_glm_head_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "bytes",
     args = [
@@ -8345,6 +8388,7 @@ ts_py_test(
     library = ":test_fused_member_rungs_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "torch",
     args = [
@@ -8359,6 +8403,7 @@ ts_py_test(
     library = ":test_fused_member_rungs_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "bytes",
     args = [
@@ -8395,6 +8440,7 @@ ts_py_test(
     library = ":test_fused_qkv_architecture_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "torch",
     args = [
@@ -8409,6 +8455,7 @@ ts_py_test(
     library = ":test_fused_qkv_architecture_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "bytes",
     args = [
@@ -9001,6 +9048,7 @@ ts_py_test(
     deps = [
         "//src/tessera:export_serving",
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "torch",
     args = [
@@ -9016,6 +9064,7 @@ ts_py_test(
     deps = [
         "//src/tessera:export_serving",
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "bytes",
     args = [
@@ -9190,6 +9239,7 @@ ts_py_test(
     library = ":test_glm_routed_owner_inputs_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "torch",
     args = [
@@ -9204,6 +9254,7 @@ ts_py_test(
     library = ":test_glm_routed_owner_inputs_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "bytes",
     args = [
@@ -9232,6 +9283,7 @@ ts_py_test(
     ],
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "torch",
     args = [
@@ -9250,6 +9302,7 @@ ts_py_test(
     ],
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "bytes",
     args = [
@@ -10151,6 +10204,7 @@ ts_py_test(
     ],
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "torch",
     args = [
@@ -10169,6 +10223,7 @@ ts_py_test(
     ],
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "bytes",
     args = [
@@ -10205,6 +10260,7 @@ ts_py_test(
     ],
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "torch",
     args = [
@@ -10223,6 +10279,7 @@ ts_py_test(
     ],
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "bytes",
     args = [
@@ -10427,6 +10484,7 @@ ts_py_test(
     library = ":test_ig790_verify_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "torch",
     args = [
@@ -10441,6 +10499,7 @@ ts_py_test(
     library = ":test_ig790_verify_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "bytes",
     args = [
@@ -10595,6 +10654,7 @@ ts_py_library(
         "//src/tessera:footprint.py",
         "//src/tessera:fp4_arithmetic.py",
         "//src/tessera:fp8.py",
+        "//src/tessera:fragment_geometry.py",
         "//src/tessera:fragment_layout.py",
         "//src/tessera:fragment_wire.py",
         "//src/tessera:fused.py",
@@ -12409,6 +12469,7 @@ ts_py_test(
     library = ":test_lane_reachability_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "torch",
     args = [
@@ -12423,6 +12484,7 @@ ts_py_test(
     library = ":test_lane_reachability_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "bytes",
     args = [
@@ -12544,6 +12606,7 @@ ts_py_test(
     library = ":test_ldlq_block_budget_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
         "//src/tessera:serving/runtime_image",
     ],
     lane = "torch",
@@ -12559,6 +12622,7 @@ ts_py_test(
     library = ":test_ldlq_block_budget_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
         "//src/tessera:serving/runtime_image",
     ],
     lane = "bytes",
@@ -13066,6 +13130,7 @@ ts_py_test(
     library = ":test_menu_selection_requirement_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "torch",
     args = [
@@ -13080,6 +13145,7 @@ ts_py_test(
     library = ":test_menu_selection_requirement_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "bytes",
     args = [
@@ -13110,6 +13176,7 @@ ts_py_test(
     ],
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
         "//src/tessera:serving/runtime_image",
     ],
     lane = "torch",
@@ -13129,6 +13196,7 @@ ts_py_test(
     ],
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
         "//src/tessera:serving/runtime_image",
     ],
     lane = "bytes",
@@ -13161,6 +13229,7 @@ ts_py_test(
     library = ":test_merge_suite_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
         "//tools:_suite_runtime",
         "//tools:suite_container",
     ],
@@ -13177,6 +13246,7 @@ ts_py_test(
     library = ":test_merge_suite_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
         "//tools:_suite_runtime",
         "//tools:suite_container",
     ],
@@ -13345,6 +13415,7 @@ ts_py_test(
     library = ":test_merge_tessera_parts_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
         "//src/tessera:serving/runtime_image",
     ],
     lane = "torch",
@@ -13360,6 +13431,7 @@ ts_py_test(
     library = ":test_merge_tessera_parts_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
         "//src/tessera:serving/runtime_image",
     ],
     lane = "bytes",
@@ -13391,6 +13463,7 @@ ts_py_test(
     library = ":test_merged_linear_partitions_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "torch",
     args = [
@@ -13405,6 +13478,7 @@ ts_py_test(
     library = ":test_merged_linear_partitions_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "bytes",
     args = [
@@ -13694,6 +13768,7 @@ ts_py_test(
         "//experiments:ts5_lfm_served_bound",
         "//experiments:ts5_lfm_teacher_bound",
         "//src/tessera:identity",
+        "//src/tessera:projection",
         "//src/tessera:serving/build_identity",
         "//src/tessera:serving/runtime_image",
         "//src/tessera:serving_parts",
@@ -13730,6 +13805,7 @@ ts_py_test(
         "//experiments:ts5_lfm_served_bound",
         "//experiments:ts5_lfm_teacher_bound",
         "//src/tessera:identity",
+        "//src/tessera:projection",
         "//src/tessera:serving/build_identity",
         "//src/tessera:serving/runtime_image",
         "//src/tessera:serving_parts",
@@ -13776,6 +13852,7 @@ ts_py_test(
         "//experiments:ts5_lfm_served_bound",
         "//experiments:ts5_lfm_teacher_bound",
         "//src/tessera:identity",
+        "//src/tessera:projection",
         "//src/tessera:serving/build_identity",
         "//src/tessera:serving/runtime_image",
         "//src/tessera:serving_parts",
@@ -13811,6 +13888,7 @@ ts_py_test(
         "//experiments:ts5_lfm_served_bound",
         "//experiments:ts5_lfm_teacher_bound",
         "//src/tessera:identity",
+        "//src/tessera:projection",
         "//src/tessera:serving/build_identity",
         "//src/tessera:serving/runtime_image",
         "//src/tessera:serving_parts",
@@ -14389,6 +14467,7 @@ ts_py_test(
     library = ":test_native_manifest_footprint_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "torch",
     args = [
@@ -14403,6 +14482,7 @@ ts_py_test(
     library = ":test_native_manifest_footprint_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "bytes",
     args = [
@@ -14820,6 +14900,7 @@ ts_py_test(
         "//experiments:step4_route_qualification",
         "//experiments:step4_tp2_peer",
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "torch",
     args = [
@@ -14839,6 +14920,7 @@ ts_py_test(
         "//experiments:step4_route_qualification",
         "//experiments:step4_tp2_peer",
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "bytes",
     args = [
@@ -14870,6 +14952,7 @@ ts_py_test(
         "//experiments:step4_route_qualification",
         "//experiments:step4_tp2_peer",
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "torch",
     args = [
@@ -14889,6 +14972,7 @@ ts_py_test(
         "//experiments:step4_route_qualification",
         "//experiments:step4_tp2_peer",
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "bytes",
     args = [
@@ -14939,6 +15023,7 @@ ts_py_test(
         "//experiments:step4_route_qualification",
         "//experiments:step4_tp2_peer",
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "torch",
     args = [
@@ -14959,6 +15044,7 @@ ts_py_test(
         "//experiments:step4_route_qualification",
         "//experiments:step4_tp2_peer",
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "bytes",
     args = [
@@ -15129,6 +15215,10 @@ ts_py_test(
     name = "test_native_window_moe_classes_plugin",
     path = "tests/test_native_window_moe_classes_plugin.py",
     library = ":test_native_window_moe_classes_plugin_lib",
+    deps = [
+        "//src/tessera:identity",
+        "//src/tessera:projection",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -15140,6 +15230,10 @@ ts_py_test(
     name = "test_native_window_moe_classes_plugin.bytes",
     path = "tests/test_native_window_moe_classes_plugin.py",
     library = ":test_native_window_moe_classes_plugin_lib",
+    deps = [
+        "//src/tessera:identity",
+        "//src/tessera:projection",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -15156,15 +15250,23 @@ ts_py_library(
         "//src/tessera:__init__",
         "//src/tessera:compact_prep",
         "//src/tessera:errors",
+        "//src/tessera:export_serving",
         "//src/tessera:fused_frame",
         "//src/tessera:kernel_window_gemv",
+        "//src/tessera:metadata",
         "//src/tessera:native_window_moe",
+        "//src/tessera:regdirect_binding",
+        "//src/tessera:regdirect_op",
+        "//src/tessera:regdirect_routed",
         "//src/tessera:routed_fused",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/flags",
         "//src/tessera:serving/moe_route",
         "//src/tessera:serving/native_window",
+        "//src/tessera:serving/residency",
         "//src/tessera:serving/scheme",
+        "//src/tessera:serving/telemetry",
+        "//src/tessera:two_term_fp8_cuda",
         "//src/tessera:window_gemm_grouped",
         ":_routed_classes_plugin_fixture",
         ":native_window_moe_method_support",
@@ -15925,6 +16027,7 @@ ts_py_test(
     library = ":test_parallel_merge_hash_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
         "//src/tessera:serving/runtime_image",
     ],
     lane = "torch",
@@ -15940,6 +16043,7 @@ ts_py_test(
     library = ":test_parallel_merge_hash_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
         "//src/tessera:serving/runtime_image",
     ],
     lane = "bytes",
@@ -15967,6 +16071,7 @@ ts_py_test(
     library = ":test_parallel_source_hash_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
         "//src/tessera:serving/runtime_image",
     ],
     lane = "torch",
@@ -15982,6 +16087,7 @@ ts_py_test(
     library = ":test_parallel_source_hash_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
         "//src/tessera:serving/runtime_image",
     ],
     lane = "bytes",
@@ -16554,6 +16660,7 @@ ts_py_test(
     library = ":test_plan_from_layer_config_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "torch",
     args = [
@@ -16569,6 +16676,7 @@ ts_py_test(
     library = ":test_plan_from_layer_config_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "bytes",
     args = [
@@ -16709,6 +16817,7 @@ ts_py_test(
     library = ":test_pq2459_fixture_export_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "torch",
     args = [
@@ -16723,6 +16832,7 @@ ts_py_test(
     library = ":test_pq2459_fixture_export_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "bytes",
     args = [
@@ -16788,6 +16898,7 @@ ts_py_test(
     library = ":test_priced_inputs_snapshot_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "torch",
     args = [
@@ -16802,6 +16913,7 @@ ts_py_test(
     library = ":test_priced_inputs_snapshot_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "bytes",
     args = [
@@ -16973,6 +17085,7 @@ ts_py_test(
         "//experiments:window_gemv_load",
         "//experiments:window_gemv_trace_summary",
         "//src/tessera:identity",
+        "//src/tessera:projection",
         "//src/tessera:serving/build_identity",
         "//tools:_flux_gpu_jobspec",
         "//tools:comparison_arm_identity",
@@ -17147,6 +17260,7 @@ ts_py_test(
         "//experiments:window_gemv_load",
         "//experiments:window_gemv_trace_summary",
         "//src/tessera:identity",
+        "//src/tessera:projection",
         "//src/tessera:serving/build_identity",
         "//tools:_flux_gpu_jobspec",
         "//tools:comparison_arm_identity",
@@ -17239,6 +17353,7 @@ ts_py_test(
     library = ":test_producer_plan_public_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "torch",
     args = [
@@ -17254,6 +17369,7 @@ ts_py_test(
     library = ":test_producer_plan_public_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "bytes",
     args = [
@@ -17983,6 +18099,7 @@ ts_py_test(
     library = ":test_refit_trailing_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "torch",
     args = [
@@ -17997,6 +18114,7 @@ ts_py_test(
     library = ":test_refit_trailing_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "bytes",
     args = [
@@ -18026,6 +18144,7 @@ ts_py_test(
         "//experiments:refit_trailing_pair",
         "//experiments:serving_compile_divergence",
         "//src/tessera:identity",
+        "//src/tessera:projection",
         "//src/tessera:serving/build_identity",
         "//src/tessera:serving/runtime_image",
         ":test_refit_trailing_serve_lib",
@@ -18058,6 +18177,7 @@ ts_py_test(
         "//experiments:refit_trailing_pair",
         "//experiments:serving_compile_divergence",
         "//src/tessera:identity",
+        "//src/tessera:projection",
         "//src/tessera:serving/build_identity",
         "//src/tessera:serving/runtime_image",
         ":test_refit_trailing_serve_lib",
@@ -18158,6 +18278,7 @@ ts_py_test(
         "//experiments:refit_trailing_pair",
         "//experiments:serving_compile_divergence",
         "//src/tessera:identity",
+        "//src/tessera:projection",
         "//src/tessera:serving/build_identity",
         "//src/tessera:serving/runtime_image",
         ":test_refit_trailing_bytes_lib",
@@ -18191,6 +18312,7 @@ ts_py_test(
         "//experiments:refit_trailing_pair",
         "//experiments:serving_compile_divergence",
         "//src/tessera:identity",
+        "//src/tessera:projection",
         "//src/tessera:serving/build_identity",
         "//src/tessera:serving/runtime_image",
         ":test_refit_trailing_bytes_lib",
@@ -18702,6 +18824,7 @@ ts_py_test(
         "//experiments:window_gemv_trace_summary",
         "//src/tessera:export_serving",
         "//src/tessera:identity",
+        "//src/tessera:projection",
         "//src/tessera:serving/build_identity",
         "//src/tessera:serving/runtime_image",
         "//src/tessera:serving_parts",
@@ -18827,6 +18950,7 @@ ts_py_test(
         "//experiments:window_gemv_trace_summary",
         "//src/tessera:export_serving",
         "//src/tessera:identity",
+        "//src/tessera:projection",
         "//src/tessera:serving/build_identity",
         "//src/tessera:serving/runtime_image",
         "//src/tessera:serving_parts",
@@ -19181,6 +19305,7 @@ ts_py_test(
     library = ":test_residency_plan_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
         "//src/tessera:serving/runtime_image",
     ],
     lane = "torch",
@@ -19196,6 +19321,7 @@ ts_py_test(
     library = ":test_residency_plan_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
         "//src/tessera:serving/runtime_image",
     ],
     lane = "bytes",
@@ -19397,6 +19523,7 @@ ts_py_test(
     ],
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "torch",
     args = [
@@ -19416,6 +19543,7 @@ ts_py_test(
     ],
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "bytes",
     args = [
@@ -20779,6 +20907,7 @@ ts_py_test(
         "//experiments:window_gemv_trace_summary",
         "//src/tessera:export_serving",
         "//src/tessera:identity",
+        "//src/tessera:projection",
         "//src/tessera:serving/build_identity",
         "//src/tessera:serving_parts",
         "//src/tessera:source_digest_cache",
@@ -20950,6 +21079,7 @@ ts_py_test(
         "//experiments:window_gemv_trace_summary",
         "//src/tessera:export_serving",
         "//src/tessera:identity",
+        "//src/tessera:projection",
         "//src/tessera:serving/build_identity",
         "//src/tessera:serving_parts",
         "//src/tessera:source_digest_cache",
@@ -21204,6 +21334,7 @@ ts_py_test(
         "//experiments:t8_census/profile_unit_encode",
         "//experiments:t8r_speed/stageprev_probe",
         "//src/tessera:identity",
+        "//src/tessera:projection",
         "//src/tessera:provenance",
         "//src/tessera:rung_allowability",
         "//tools:check_wheel",
@@ -21236,6 +21367,7 @@ ts_py_test(
         "//experiments:t8_census/profile_unit_encode",
         "//experiments:t8r_speed/stageprev_probe",
         "//src/tessera:identity",
+        "//src/tessera:projection",
         "//src/tessera:provenance",
         "//src/tessera:rung_allowability",
         "//tools:check_wheel",
@@ -21482,6 +21614,7 @@ ts_py_test(
         "//src/tessera:export_serving",
         "//src/tessera:identity",
         "//src/tessera:kernel_window_gemv",
+        "//src/tessera:projection",
         "//src/tessera:routed_fused",
         "//src/tessera:serving/backend",
         "//src/tessera:source_digest_cache",
@@ -21654,6 +21787,7 @@ ts_py_test(
         "//src/tessera:export_serving",
         "//src/tessera:identity",
         "//src/tessera:kernel_window_gemv",
+        "//src/tessera:projection",
         "//src/tessera:routed_fused",
         "//src/tessera:serving/backend",
         "//src/tessera:source_digest_cache",
@@ -21801,6 +21935,7 @@ ts_py_test(
         "//experiments:window_gemv_trace_summary",
         "//src/tessera:export_serving",
         "//src/tessera:identity",
+        "//src/tessera:projection",
         "//src/tessera:serving/build_identity",
         "//src/tessera:serving/runtime_image",
         "//src/tessera:serving_parts",
@@ -21926,6 +22061,7 @@ ts_py_test(
         "//experiments:window_gemv_trace_summary",
         "//src/tessera:export_serving",
         "//src/tessera:identity",
+        "//src/tessera:projection",
         "//src/tessera:serving/build_identity",
         "//src/tessera:serving/runtime_image",
         "//src/tessera:serving_parts",
@@ -22433,6 +22569,7 @@ ts_py_test(
         "//experiments:window_gemv_trace_summary",
         "//src/tessera:export_serving",
         "//src/tessera:identity",
+        "//src/tessera:projection",
         "//src/tessera:serving/build_identity",
         "//src/tessera:serving/runtime_image",
         "//src/tessera:serving_parts",
@@ -22558,6 +22695,7 @@ ts_py_test(
         "//experiments:window_gemv_trace_summary",
         "//src/tessera:export_serving",
         "//src/tessera:identity",
+        "//src/tessera:projection",
         "//src/tessera:serving/build_identity",
         "//src/tessera:serving/runtime_image",
         "//src/tessera:serving_parts",
@@ -22911,6 +23049,7 @@ ts_py_test(
     library = ":test_served_e2m1_window_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "torch",
     args = [
@@ -22925,6 +23064,7 @@ ts_py_test(
     library = ":test_served_e2m1_window_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "bytes",
     args = [
@@ -23016,6 +23156,7 @@ ts_py_test(
     ],
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "torch",
     args = [
@@ -23034,6 +23175,7 @@ ts_py_test(
     ],
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "bytes",
     args = [
@@ -23262,6 +23404,7 @@ ts_py_library(
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/census",
         "//src/tessera:serving/contract",
+        "//src/tessera:serving/ext",
     ],
 )
 
@@ -23443,6 +23586,7 @@ ts_py_library(
     deps = [
         "//src/tessera:__init__",
         "//src/tessera:serving/__init__",
+        "//src/tessera:serving/backend",
         "//src/tessera:serving/config",
         "//src/tessera:serving/lane",
         "//src/tessera:serving/moe_route",
@@ -23461,6 +23605,7 @@ ts_py_test(
     library = ":test_serving_export_gate_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "torch",
     args = [
@@ -23475,6 +23620,7 @@ ts_py_test(
     library = ":test_serving_export_gate_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "bytes",
     args = [
@@ -23679,6 +23825,7 @@ ts_py_test(
     library = ":test_serving_identity_1095_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
         "//src/tessera:serving/runtime_image",
     ],
     lane = "torch",
@@ -23694,6 +23841,7 @@ ts_py_test(
     library = ":test_serving_identity_1095_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
         "//src/tessera:serving/runtime_image",
     ],
     lane = "bytes",
@@ -23813,6 +23961,7 @@ ts_py_test(
     ],
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
         "//src/tessera:serving/runtime_image",
         "//tools:_flux_gpu_jobspec",
         "//tools:tessera_lane_preflight",
@@ -23841,6 +23990,7 @@ ts_py_test(
     ],
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
         "//src/tessera:serving/runtime_image",
         "//tools:_flux_gpu_jobspec",
         "//tools:tessera_lane_preflight",
@@ -24166,12 +24316,18 @@ ts_py_library(
         "//src/tessera:__init__",
         "//src/tessera:alphabet",
         "//src/tessera:decode",
+        "//src/tessera:errors",
         "//src/tessera:export",
         "//src/tessera:fused",
+        "//src/tessera:metadata",
         "//src/tessera:serving/__init__",
+        "//src/tessera:serving/backend",
+        "//src/tessera:serving/flags",
+        "//src/tessera:serving/glm53_shared_fold",
         "//src/tessera:serving/moe_route",
         "//src/tessera:serving/scheme",
         "//src/tessera:unit_artifact",
+        ":serving_dispatch_support",
         ":serving_moe_route_support",
         ":serving_moe_selected_support",
     ],
@@ -24520,6 +24676,7 @@ ts_py_test(
     library = ":test_serving_parts_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "torch",
     args = [
@@ -24534,6 +24691,7 @@ ts_py_test(
     library = ":test_serving_parts_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "bytes",
     args = [
@@ -24567,6 +24725,7 @@ ts_py_test(
     library = ":test_serving_plan_schema_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "torch",
     args = [
@@ -24581,6 +24740,7 @@ ts_py_test(
     library = ":test_serving_plan_schema_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "bytes",
     args = [
@@ -25024,6 +25184,7 @@ ts_py_test(
     library = ":test_shared_candidate_pricing_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
         "//src/tessera:serving/runtime_image",
     ],
     lane = "torch",
@@ -25039,6 +25200,7 @@ ts_py_test(
     library = ":test_shared_candidate_pricing_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
         "//src/tessera:serving/runtime_image",
     ],
     lane = "bytes",
@@ -25320,6 +25482,7 @@ ts_py_test(
     library = ":test_source_digest_cache_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
         "//src/tessera:serving/runtime_image",
     ],
     lane = "torch",
@@ -25335,6 +25498,7 @@ ts_py_test(
     library = ":test_source_digest_cache_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
         "//src/tessera:serving/runtime_image",
     ],
     lane = "bytes",
@@ -25993,6 +26157,7 @@ ts_py_test(
         "//src/tessera:export_serving",
         "//src/tessera:identity",
         "//src/tessera:kernel_window_gemv",
+        "//src/tessera:projection",
         "//src/tessera:routed_fused",
         "//src/tessera:serving/backend",
         "//src/tessera:serving/build_identity",
@@ -26167,6 +26332,7 @@ ts_py_test(
         "//src/tessera:export_serving",
         "//src/tessera:identity",
         "//src/tessera:kernel_window_gemv",
+        "//src/tessera:projection",
         "//src/tessera:routed_fused",
         "//src/tessera:serving/backend",
         "//src/tessera:serving/build_identity",
@@ -26940,6 +27106,7 @@ ts_py_test(
     ],
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "torch",
     args = [
@@ -26957,6 +27124,7 @@ ts_py_test(
     ],
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "bytes",
     args = [
@@ -27001,6 +27169,7 @@ ts_py_test(
         "//experiments:merge_tessera_parts",
         "//experiments:t8_census/profile_unit_encode",
         "//src/tessera:export_serving",
+        "//src/tessera:projection",
         "//src/tessera:serving/runtime_image",
         "//src/tessera:source_digest_cache",
     ],
@@ -27027,6 +27196,7 @@ ts_py_test(
         "//experiments:merge_tessera_parts",
         "//experiments:t8_census/profile_unit_encode",
         "//src/tessera:export_serving",
+        "//src/tessera:projection",
         "//src/tessera:serving/runtime_image",
         "//src/tessera:source_digest_cache",
     ],
@@ -27397,6 +27567,7 @@ ts_py_test(
     library = ":test_tessera_producer_plan_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "torch",
     args = [
@@ -27411,6 +27582,7 @@ ts_py_test(
     library = ":test_tessera_producer_plan_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "bytes",
     args = [
@@ -27766,6 +27938,7 @@ ts_py_test(
         "//experiments:window_gemv_trace_summary",
         "//src/tessera:export_serving",
         "//src/tessera:identity",
+        "//src/tessera:projection",
         "//src/tessera:serving/build_identity",
         "//src/tessera:serving/runtime_image",
         "//src/tessera:serving_parts",
@@ -27891,6 +28064,7 @@ ts_py_test(
         "//experiments:window_gemv_trace_summary",
         "//src/tessera:export_serving",
         "//src/tessera:identity",
+        "//src/tessera:projection",
         "//src/tessera:serving/build_identity",
         "//src/tessera:serving/runtime_image",
         "//src/tessera:serving_parts",
@@ -28256,6 +28430,7 @@ ts_py_test(
         "//experiments:serving_compile_divergence",
         "//experiments:ts5_census_check",
         "//src/tessera:identity",
+        "//src/tessera:projection",
         "//src/tessera:serving/runtime_image",
     ],
     lane = "torch",
@@ -28284,6 +28459,7 @@ ts_py_test(
         "//experiments:serving_compile_divergence",
         "//experiments:ts5_census_check",
         "//src/tessera:identity",
+        "//src/tessera:projection",
         "//src/tessera:serving/runtime_image",
     ],
     lane = "bytes",
@@ -28309,6 +28485,7 @@ ts_py_test(
     library = ":test_ts5_census_check_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "torch",
     args = [
@@ -28323,6 +28500,7 @@ ts_py_test(
     library = ":test_ts5_census_check_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "bytes",
     args = [
@@ -28353,6 +28531,7 @@ ts_py_test(
     library = ":test_ts5_mixed_census_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "torch",
     args = [
@@ -28367,6 +28546,7 @@ ts_py_test(
     library = ":test_ts5_mixed_census_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "bytes",
     args = [
@@ -28397,6 +28577,7 @@ ts_py_test(
     deps = [
         "//experiments:ts5_sidecar_check",
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "torch",
     args = [
@@ -28412,6 +28593,7 @@ ts_py_test(
     deps = [
         "//experiments:ts5_sidecar_check",
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "bytes",
     args = [
@@ -28534,6 +28716,7 @@ ts_py_test(
         "//experiments:window_gemv_trace_summary",
         "//src/tessera:export_serving",
         "//src/tessera:identity",
+        "//src/tessera:projection",
         "//src/tessera:serving/build_identity",
         "//src/tessera:serving/runtime_image",
         "//src/tessera:serving_parts",
@@ -28659,6 +28842,7 @@ ts_py_test(
         "//experiments:window_gemv_trace_summary",
         "//src/tessera:export_serving",
         "//src/tessera:identity",
+        "//src/tessera:projection",
         "//src/tessera:serving/build_identity",
         "//src/tessera:serving/runtime_image",
         "//src/tessera:serving_parts",
@@ -29009,6 +29193,7 @@ ts_py_test(
     library = ":test_ts5_sidecar_check_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
         "//src/tessera:serving/runtime_image",
     ],
     lane = "torch",
@@ -29024,6 +29209,7 @@ ts_py_test(
     library = ":test_ts5_sidecar_check_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
         "//src/tessera:serving/runtime_image",
     ],
     lane = "bytes",
@@ -29062,6 +29248,7 @@ ts_py_test(
         "//experiments:serving_compile_divergence",
         "//experiments:ts5_census_check",
         "//src/tessera:identity",
+        "//src/tessera:projection",
         "//src/tessera:serving/runtime_image",
     ],
     lane = "torch",
@@ -29090,6 +29277,7 @@ ts_py_test(
         "//experiments:serving_compile_divergence",
         "//experiments:ts5_census_check",
         "//src/tessera:identity",
+        "//src/tessera:projection",
         "//src/tessera:serving/runtime_image",
     ],
     lane = "bytes",
@@ -29159,6 +29347,7 @@ ts_py_test(
         "//experiments:merge_tessera_parts",
         "//src/tessera:export_serving",
         "//src/tessera:identity",
+        "//src/tessera:projection",
         "//src/tessera:serving/runtime_image",
         "//src/tessera:source_digest_cache",
         "//tools:_flux_gpu_jobspec",
@@ -29188,6 +29377,7 @@ ts_py_test(
         "//experiments:merge_tessera_parts",
         "//src/tessera:export_serving",
         "//src/tessera:identity",
+        "//src/tessera:projection",
         "//src/tessera:serving/runtime_image",
         "//src/tessera:source_digest_cache",
         "//tools:_flux_gpu_jobspec",
@@ -29290,6 +29480,7 @@ ts_py_test(
     library = ":test_uniform_control_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "torch",
     args = [
@@ -29305,6 +29496,7 @@ ts_py_test(
     library = ":test_uniform_control_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "bytes",
     args = [
@@ -29340,6 +29532,7 @@ ts_py_test(
     library = ":test_uniform_control_model_cli_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "torch",
     args = [
@@ -29354,6 +29547,7 @@ ts_py_test(
     library = ":test_uniform_control_model_cli_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:projection",
     ],
     lane = "bytes",
     args = [

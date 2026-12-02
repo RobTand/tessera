@@ -21,6 +21,7 @@ import torch
 
 from ..errors import GrammarError
 from ..expert_classes import storage_expert_ids
+from ..metadata import FP8_T2
 from ..moe_execution import ResearchSelectedMoeConfig
 from ..moe_layout import W13_PROJECTIONS, validate_moe_wire_lengths
 from .glm53_shared_fold import native_call
@@ -478,7 +479,8 @@ class _RankLocalPackedIntake:
                 "a non-uniform class stack must use the common packed word layout")
         # Only the native E4M3 MMA reader accepts piece-major words.
         # The first wire load supplies the device that selects the reader.
-        self._piece_major = (rungs == [1024] and self.family == TESSERA_FP8 and
+        self._piece_major = (declared.get("activation_contract") != FP8_T2 and rungs == [1024]
+                             and self.family == TESSERA_FP8 and
                              latched_bool(ENV_PIECE_MAJOR, default=True, meaning="the routed piece-major layout"))
         if len(self.roles['w13']) != 2:
             raise ValueError(f"{target}: routed w13 must carry gate and up")
@@ -687,6 +689,39 @@ def _selected_bf16_apply(x, selected, weights, ids, expert_map, *, layer, prefix
     return out.to(x.dtype)
 
 
+def _require_regdirect_device(device, prefix):
+    from .backend import probed_platform_token
+
+    try:
+        token = probed_platform_token(device)
+    except (RuntimeError, AssertionError, ValueError) as exc:
+        raise ValueError(f"{prefix}: {FP8_T2} requires NVIDIA sm_121, got {device}") from exc
+    if torch.version.hip or token != "sm_121":
+        raise ValueError(f"{prefix}: {FP8_T2} requires NVIDIA sm_121, got {token}")
+
+
+def _require_regdirect_stack(declared, prefix, mode, moe, research_selected):
+    from .. import routed_fused
+    from ..fragment_geometry import require_routed_stack
+    from .flags import latched_bool
+    from .glm53_shared_fold import FLAG
+
+    if mode != MODE_RESIDENT or research_selected is not None:
+        raise ValueError(f"{prefix}: {FP8_T2} requires resident routed weights")
+    _require_regdirect_device(getattr(moe, "device", None), prefix)
+    if latched_bool(FLAG, meaning="folding the shared-expert add"):
+        raise ValueError(f"{prefix}: {FP8_T2} does not support {FLAG}")
+    if _piece_major_requested():
+        raise ValueError(f"{prefix}: {FP8_T2} cannot retain {ENV_PIECE_MAJOR} weights")
+    if not routed_fused.library_mma8(routed_fused.library_for("e4m3", token="sm_121")):
+        raise ValueError(f"{prefix}: {FP8_T2} conflicts with {routed_fused.ENV_E4M3_MMA}=f16")
+    parallel = moe.moe_parallel_config
+    if getattr(parallel, "use_ep", False) or getattr(parallel, "enable_eplb", False):
+        raise ValueError(f"{prefix}: {FP8_T2} requires local experts without EP/EPLB")
+    require_routed_stack(declared["hidden_size"], declared["intermediate_size"],
+                         declared["expert_classes"], parallel.tp_size)
+
+
 def build_tessera_moe_method(scheme: Mapping, prefix: str, mode: str, layer, *,
                              research_selected: ResearchSelectedMoeConfig | None = None):
     """Construct the one native routed class method over storage-ordered wires."""
@@ -695,7 +730,11 @@ def build_tessera_moe_method(scheme: Mapping, prefix: str, mode: str, layer, *,
     if research_selected is not None and not isinstance(research_selected, ResearchSelectedMoeConfig):
         raise ValueError("research_selected requires an explicit ResearchSelectedMoeConfig")
     declared = validate_tessera_moe_scheme(scheme, prefix)
-    require_activation_execution(declared, prefix)
+    two_term = declared["activation_contract"] == FP8_T2
+    if two_term:
+        _require_regdirect_stack(declared, prefix, mode, layer.moe_config, research_selected)
+    else:
+        require_activation_execution(declared, prefix)
     family = declared["family"]
     from .scheme import refuse_a_family_with_no_expert_route
     refuse_a_family_with_no_expert_route(family, prefix)
@@ -847,8 +886,14 @@ def build_tessera_moe_method(scheme: Mapping, prefix: str, mode: str, layer, *,
             self._research_phase = 'failed'
             intake, self._rank_local_intake = self._rank_local_intake, None
             prepared = intake.finish(self._w13_len, self._w2_len)
-            self._native = prepared.adapter()
-            self._packed = prepared.native_owner()
+            if two_term:
+                from ..regdirect_op import ResidentRegDirect
+
+                _require_regdirect_device(prepared.device, prefix)
+                self._native = self._packed = ResidentRegDirect(prepared, self.moe.experts_per_token)
+            else:
+                self._native = prepared.adapter()
+                self._packed = prepared.native_owner()
             self._expert_inverse = torch.tensor(inverse_expert_ids(declared['expert_ids']),
                                                 dtype=torch.int32, device=self._packed.device)
             del layer.w13_wire, layer.w2_wire

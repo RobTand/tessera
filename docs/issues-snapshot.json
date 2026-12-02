@@ -27817,6 +27817,10 @@
         "state": "CLOSED",
         "title": "[P1] Forest partition selection compares representatives that the emitted trees cannot use"
       },
+      "2230": {
+        "state": "OPEN",
+        "title": "[P1] Wire resident routed FP8 register-direct two-term (T=2) serving route (Order 6C)"
+      },
       "224": {
         "state": "CLOSED",
         "title": "[P1] Plane promotion accepts invalid KL/GLM evidence and allows weakening the pinned GLM bar"
