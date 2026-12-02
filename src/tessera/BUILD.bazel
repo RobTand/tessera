@@ -1797,6 +1797,23 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "two_term_fp8_cuda",
+    srcs = [
+        "two_term_fp8_cuda.py",
+    ],
+    data = [
+        "serving/csrc/two_term_fp8_quant.cu",
+    ],
+    deps = [
+        ":__init___cycle",
+        ":jit_build_lock",
+        ":load_built",
+        ":serving/__init__",
+        ":serving/backend",
+    ],
+)
+
+ts_py_library(
     name = "uniform_control",
     srcs = [
         "uniform_control.py",

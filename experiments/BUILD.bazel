@@ -848,6 +848,59 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "fp4_reeval/export_lfm_experts",
+    srcs = [
+        "fp4_reeval/export_lfm_experts.py",
+    ],
+    deps = [
+        "//src/tessera:__init___cycle",
+        "//src/tessera:stock",
+    ],
+)
+
+ts_py_library(
+    name = "fp4_reeval/live_http",
+    srcs = [
+        "fp4_reeval/live_http.py",
+    ],
+)
+
+ts_py_library(
+    name = "fp4_reeval/route_counts",
+    srcs = [
+        "fp4_reeval/route_counts.py",
+    ],
+)
+
+ts_py_library(
+    name = "fp4_reeval/score_live",
+    srcs = [
+        "fp4_reeval/score_live.py",
+    ],
+)
+
+ts_py_library(
+    name = "fp4_reeval/vllm_worker/expert_hook",
+    srcs = [
+        "fp4_reeval/vllm_worker/expert_hook.py",
+    ],
+    deps = [
+        "//src/tessera:__init___cycle",
+        "//src/tessera:multi_term_nvfp4",
+    ],
+)
+
+ts_py_library(
+    name = "fp4_reeval/vllm_worker/sitecustomize",
+    srcs = [
+        "fp4_reeval/vllm_worker/sitecustomize.py",
+    ],
+    deps = [
+        ":fp4_reeval/vllm_worker/expert_hook",
+    ],
+)
+
+ts_py_library(
     name = "fp8_band",
     srcs = [
         "fp8_band.py",
@@ -2441,6 +2494,24 @@ ts_py_library(
         ":regdirect_stage1/bench_stage1",
         ":regdirect_stage1/fragment_synth",
         ":routed_census",
+    ],
+)
+
+ts_py_library(
+    name = "regdirect_stage1/bench_two_term_fp8_quant",
+    srcs = [
+        "regdirect_stage1/bench_two_term_fp8_quant.py",
+    ],
+    deps = [
+        "//src/tessera:__init___cycle",
+        "//src/tessera:native_window_moe_cycle",
+        "//src/tessera:regdirect_routed",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/native_ops",
+        "//src/tessera:two_term_fp8",
+        "//src/tessera:two_term_fp8_cuda",
+        ":regdirect_stage1/bench_stage1",
+        ":regdirect_stage1/bench_two_term_act",
     ],
 )
 
