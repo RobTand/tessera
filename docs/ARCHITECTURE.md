@@ -1562,14 +1562,15 @@ parent verification runs the actual checks. Historical context:
 remain immutable history.
 
 
-Re-stamped 2026-10-04 for strict native mapped-file mount provenance (#915).
-Both qualification owners derive the mapping device from the held FD's
-exact mount ID and require that backing device plus inode on an executable
-mapping. A subvolume's virtual `st_dev` is not the kernel mapping device.
-The piece-major comparison uses the same held-FD mount device, retaining
-the executable path and inode match.
-Unknown or ambiguous mount provenance fails closed; hash and FD fences stay
-strict. No native kernel, serving, timing or energy claim is changed.
+Re-stamped 2026-12-01 for `/proc/self/map_files` native mapping identity (#1666).
+Native mapping checks match the path and execute bit in `/proc/self/maps` and
+`os.stat` the unpadded `/proc/self/map_files/<start>-<end>` entry against the
+held descriptor's `(st_dev, st_ino)`. Only `PermissionError` falls back to the
+held-FD mount device and inode rule; a missing entry fails closed. Receipts
+record `fd_mount_fallback` in `mapping_rule` if any accepted entry uses the
+fallback, and `map_files` otherwise. Without `CAP_CHECKPOINT_RESTORE`, a
+process always hits `PermissionError` and uses `fd_mount_fallback`, leaving
+the unprivileged btrfs residual open (tracked separately).
 
 Re-stamped 2026-11-10 for merge-batch input declarations (#915).
 The published manifest/lease SDK controls are archived. Live consumers use
