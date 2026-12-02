@@ -15,6 +15,10 @@ from types import SimpleNamespace as NS
 class Descriptor:
     num_tokens: int
     num_reqs: int = 1
+    uniform_token_count: int | None = 1
+    max_query_len: int | None = None
+    num_active_loras: int = 0
+    num_ubatches: int = 1
     @property
     def cg_mode(self):
         return NS(name="FULL")
@@ -24,6 +28,7 @@ class CudaGraphManager:
         self._graphs_captured = False
         self.fail = False
         self.incomplete = False
+        self.unreadable = False
         self.replay_fail = False
         self.result = object()
         self.fail_bound = self.incomplete_bound = self.bypass_bound = None
@@ -38,6 +43,8 @@ class CudaGraphManager:
             raise ValueError("capture-sentinel")
         self._graphs_captured = not (self.incomplete or
             (bound is not None and bound == self.incomplete_bound))
+        if self.unreadable:
+            self.graphs = None
         return self.result
     def captured_token_counts(self):
         return [d.num_tokens for d in self.graphs]
@@ -61,9 +68,11 @@ def _extrapolate_full_graph_memory(samples, total):
 
 RUNNER = '''
 class GPUModelRunner:
-    def execute_model(self, manager, desc, *, replay=True, dummy_run=False):
+    def execute_model(self, manager, desc, dummy_run=False, *, replay=True, is_profile=False):
         selected = manager.dispatch(desc)
         return manager.run_fullgraph(selected) if replay else selected
     def sample_tokens(self, manager, desc):
         return manager.run_fullgraph(manager.dispatch(desc))
+    def capture_model(self, manager, *, profile_only=False):
+        return manager.capture()
 '''

@@ -13,7 +13,8 @@ import pytest
 from tessera import graph_receipt as gr
 
 from graph_receipt_population_support import (
-    _arm, _cases, _digest, _new_inputs, _produce, _serve, _valid, _write, inputs as inputs, RUNNER,
+    _arm, _cases, _digest, _dispatch, _new_inputs, _produce, _serve, _valid, _write,
+    inputs as inputs, RUNNER,
 )
 
 
@@ -95,6 +96,45 @@ def _refused(inputs, **roles):
     if receipt is not None:
         assert receipt["verdict"] != "equal"
         assert gr.verify(receipt, _serve(receipt)) is not None
+
+
+@pytest.mark.parametrize("attack", ["empty", "wrong-pid", "marginals-only", "wrong-owner",
+                                    "wrong-process", "bad-count"])
+def test_producer_requires_rank_local_owner_replay(inputs, attack):
+    for name in ("e1", "e2", "g"):
+        directory = inputs[0] / name
+        args = directory / f"engine-args-{name}.txt"
+        args.write_text(args.read_text().replace("--tensor-parallel-size 1", "--tensor-parallel-size 2")
+                        + "fabric_requested=socket\nfabric_observed=rank0:Using network Socket;"
+                          "rank1:Using network Socket\n")
+        (directory / f"{name}.dispatch.1.json").rename(directory / f"{name}.rank0.dispatch.1.json")
+        _write(directory / f"{name}.rank1.dispatch.1.json", _dispatch())
+    directory = inputs[0] / "g"
+    path = directory / "g.rank1.dispatch.1.json"
+    record = _dispatch()
+    owners = record["owner_evidence"]
+    first = owners["ModelCudaGraphManager@a"]
+    owners["ModelCudaGraphManager@b"] = copy.deepcopy(first)
+    _write(path, record)
+    result, receipt = _produce(inputs)
+    assert result.returncode == 0, result.stdout + result.stderr
+    serve = dict(_serve(receipt), tensor_parallel_size=2, fabric="socket")
+    assert gr.verify(receipt, serve) is None
+    if attack == "empty":
+        record = {}
+    elif attack == "wrong-pid":
+        record["pid"] = 2
+    elif attack == "marginals-only":
+        del record["owner_evidence"]
+    elif attack == "wrong-owner":
+        first["replays"].clear()
+    elif attack == "wrong-process":
+        _write(directory / "g.rank1.dispatch.2.json", dict(record, pid=2))
+        first["replays"].clear()
+    else:
+        first["replays"][0]["count"] = float("nan")
+    _write(path, record)
+    _refused(inputs)
 
 
 def test_runner_exposes_its_population_without_startup_io(monkeypatch):

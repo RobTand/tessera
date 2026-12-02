@@ -67,7 +67,8 @@ def _constant(value):
     raise ValueError(f"non-finite JSON constant {value}")
 
 
-def _read(path):
+def load_json_object(path):
+    """Read a JSON object and reject duplicate keys and nonstandard constants."""
     try:
         value = json.loads(path.read_text(), object_pairs_hook=_object,
                            parse_constant=_constant)
@@ -112,7 +113,7 @@ def load_arm(directory, arm):
              and "/" not in arm and "\\" not in arm,
              "arm", "expected a nonempty basename")
     directory = Path(directory)
-    summary = _read(directory / f"{arm}.eq.summary.json")
+    summary = load_json_object(directory / f"{arm}.eq.summary.json")
     _require(summary.get("_admission") == "paused", arm,
              "batches were not admitted paused")
     _require(set(summary) == set(CASES) | {"_admission"}, arm,
@@ -145,7 +146,7 @@ def load_arm(directory, arm):
         digests = row.get("digests")
         _require(isinstance(digests, list) and len(digests) == len(specs),
                  context, "summary digest population differs from protocol")
-        raw = _read(directory / f"{arm}.eq.{name}.json")
+        raw = load_json_object(directory / f"{arm}.eq.{name}.json")
         choices = raw.get("choices")
         _require(isinstance(choices, list) and len(choices) == len(specs),
                  context, "raw choice population differs from protocol")

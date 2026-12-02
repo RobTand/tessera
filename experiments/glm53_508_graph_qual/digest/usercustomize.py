@@ -750,13 +750,16 @@ _GA_DISPATCH_LOG = os.environ.get("GA_DISPATCH_LOG")
 
 if _GA_DISPATCH_LOG:
     import importlib.abc as _ga_abc
+    import inspect as _ga_inspect
     import json as _ga_json
     import sys as _ga_sys
     import threading as _ga_threading
     import time as _ga_time
+    import weakref as _ga_weakref
 
     def _ga_state():
         return {"pid": os.getpid(), "counts": {}, "captured": {}, "owner_evidence": {},
+                "managers": _ga_weakref.WeakKeyDictionary(),
                 "flusher_started": False, "depth": {}, "serving": _ga_threading.local(), "last": 0.0,
                 "lock": _ga_threading.Lock(), "write_lock": _ga_threading.Lock(), "dirty": False}
 
@@ -779,18 +782,32 @@ if _GA_DISPATCH_LOG:
             _ga_threading.Thread(target=_ga_flusher, name="ga702-flush", daemon=True).start()
 
     def _ga_owner(manager):
-        key = f"{type(manager).__name__}@{id(manager):x}"
+        key = _GA["managers"].get(manager)
+        if key is None:
+            name = type(manager).__name__
+            key = f"{name}@{id(manager):x}"
+            if key in _GA["owner_evidence"]:
+                # A new manager can reuse a freed address. Keep both histories.
+                key = f"{name}@0{len(_GA['owner_evidence']):x}"
+            _GA["managers"][manager] = key
         return key, _GA["owner_evidence"].setdefault(key, dict(
             capture_complete=False, capture_error=None, captured=[], replays=[], replay_failures=[]))
 
     def _ga_descriptor(desc, bound):
-        return dict(mode=getattr(getattr(desc, "cg_mode", None), "name", "?"),
-                    tokens=getattr(desc, "num_tokens", None),
-                    num_reqs=getattr(desc, "num_reqs", None), max_seq_len=bound)
+        try:
+            record = dict(mode=desc.cg_mode.name, tokens=desc.num_tokens, num_reqs=desc.num_reqs,
+                          max_seq_len=bound, uniform_token_count=desc.uniform_token_count,
+                          max_query_len=desc.max_query_len, num_active_loras=desc.num_active_loras,
+                          num_ubatches=desc.num_ubatches)
+        except Exception:
+            return {}
+        return record if all(type(v) in (int, str, type(None)) for v in record.values()) else {}
 
     def _ga_capture_wrapper(original):
         def capture(self, *args, **kwargs):
             _ga_process()
+            if getattr(_GA["serving"], "profiling", False):
+                return original(self, *args, **kwargs)
             with _GA["lock"]:
                 key, owner = _ga_owner(self)
                 depth = _GA["depth"].get(key, 0)
@@ -812,31 +829,33 @@ if _GA_DISPATCH_LOG:
             completed = False
             try:
                 out = original(self, *args, **kwargs)
-                gg = _ga_sys.modules.get("tessera.serving.glm53_graphs")
-                bound = gg._STATE.capture_bound if gg is not None else None
-                # Read the actual keys, never extrapolate a size-by-class product.
-                inventory = getattr(self, "_tessera_graphs_by_bound", None)
-                graphs = inventory.items() if inventory and bound is None else [(bound, self.graphs)]
-                records = [_ga_descriptor(desc, applied)
-                           for applied, captured in graphs for desc in captured]
+            except BaseException as exc:
+                with _GA["lock"]:
+                    owner["capture_error"] = repr(exc)
+                raise
+            else:
+                try:
+                    gg = _ga_sys.modules.get("tessera.serving.glm53_graphs")
+                    bound = gg._STATE.capture_bound if gg is not None else None
+                    inventory = getattr(self, "_tessera_graphs_by_bound", None)
+                    graphs = inventory.items() if inventory and bound is None else [(bound, self.graphs)]
+                    records = [_ga_descriptor(desc, applied)
+                               for applied, captured in graphs for desc in captured]
+                    if any(not record for record in records):
+                        raise ValueError("unreadable graph descriptor")
+                    completed = getattr(self, "_graphs_captured", False) is True
+                except Exception as exc:
+                    with _GA["lock"]:
+                        owner["capture_error"] = owner["capture_error"] or f"unreadable capture inventory ({exc!r})"
+                    return out
                 with _GA["lock"]:
                     if depth == 0:
                         # The outer result is authoritative: a model override
                         # may remove/replace graphs after an inner capture.
                         owner["captured"] = records
-                    else:
-                        for record in records:
-                            if record not in owner["captured"]:
-                                owner["captured"].append(record)
-                    if not getattr(self, "_graphs_captured", False):
+                    if not completed:
                         owner["capture_error"] = owner["capture_error"] or "capture incomplete"
-                    completed = True
                 return out  # None is a successful return too.
-            except BaseException as exc:
-                with _GA["lock"]:
-                    owner["capture_complete"] = False
-                    owner["capture_error"] = repr(exc)
-                raise
             finally:
                 with _GA["lock"]:
                     _GA["depth"][key] -= 1
@@ -844,7 +863,8 @@ if _GA_DISPATCH_LOG:
                         # self.graphs points at only the final bound after split
                         # capture. This diagnostic is the actual inventory's token
                         # marginal, not the final bound's or a Cartesian guess.
-                        _GA["captured"][key] = sorted({d["tokens"] for d in owner["captured"]})
+                        _GA["captured"][key] = sorted({d["tokens"] for d in owner["captured"]
+                                                       if type(d["tokens"]) is int})
                         owner["capture_complete"] = completed and owner["capture_error"] is None
                         _GA["dirty"] = True
                 if depth == 0:
@@ -857,10 +877,16 @@ if _GA_DISPATCH_LOG:
         return capture
 
     def _ga_replay_bound(manager):
-        for applied, graphs in (getattr(manager, "_tessera_graphs_by_bound", None) or {}).items():
-            if manager.graphs is graphs:
-                return applied
-        return None
+        try:
+            inventory = getattr(manager, "_tessera_graphs_by_bound", None)
+            if inventory is None:
+                return None
+            for applied, graphs in inventory.items():
+                if manager.graphs is graphs and type(applied) is int:
+                    return applied
+        except Exception:
+            pass
+        return "unreadable capture bound"
 
     def _ga_replay_wrapper(original, layered=False):
         def run_fullgraph(self, desc, *args, **kwargs):
@@ -898,7 +924,7 @@ if _GA_DISPATCH_LOG:
                 if records is not None:
                     with _GA["lock"]:
                         for item in records:
-                            if all(item.get(k) == v for k, v in record.items()):
+                            if len(item) == len(record) + 1 and all(item.get(k) == v for k, v in record.items()):
                                 item["count"] += 1
                                 break
                         else:
@@ -979,11 +1005,18 @@ if _GA_DISPATCH_LOG:
         # sample_tokens. Dummy and profiling runs pass dummy_run=True.
         cls = module.GPUModelRunner
         orig_exec, orig_sample = cls.execute_model, cls.sample_tokens
+        orig_capture = cls.capture_model
+        exec_signature = _ga_inspect.signature(orig_exec)
 
         def execute_model(self, *args, **kwargs):
             _ga_process()
+            try:
+                options = exec_signature.bind(self, *args, **kwargs).arguments
+            except TypeError:
+                return orig_exec(self, *args, **kwargs)
             previous = getattr(_GA["serving"], "on", False)
-            _GA["serving"].on = not kwargs.get("dummy_run", False)
+            _GA["serving"].on = not (options.get("dummy_run") or options.get("is_profile")
+                                     or getattr(_GA["serving"], "profiling", False))
             try:
                 return orig_exec(self, *args, **kwargs)
             finally:
@@ -992,14 +1025,24 @@ if _GA_DISPATCH_LOG:
         def sample_tokens(self, *args, **kwargs):
             _ga_process()
             previous = getattr(_GA["serving"], "on", False)
-            _GA["serving"].on = not kwargs.get("dummy_run", False)
+            _GA["serving"].on = not (kwargs.get("dummy_run") or getattr(_GA["serving"], "profiling", False))
             try:
                 return orig_sample(self, *args, **kwargs)
             finally:
                 _GA["serving"].on = previous
 
+        def capture_model(self, *args, **kwargs):
+            _ga_process()
+            previous = getattr(_GA["serving"], "profiling", False)
+            _GA["serving"].profiling = previous or kwargs.get("profile_only", False)
+            try:
+                return orig_capture(self, *args, **kwargs)
+            finally:
+                _GA["serving"].profiling = previous
+
         cls.execute_model = execute_model
         cls.sample_tokens = sample_tokens
+        cls.capture_model = capture_model
         print(f"[ga702] GPUModelRunner.execute_model/sample_tokens patched (pid {os.getpid()})",
               flush=True)
 

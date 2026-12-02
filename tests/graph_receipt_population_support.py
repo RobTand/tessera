@@ -34,6 +34,18 @@ def _write(path, value):
     path.write_text(json.dumps(value))
 
 
+def _dispatch(pid=1):
+    desc = dict(mode="FULL", tokens=1, num_reqs=1, max_seq_len=None,
+                uniform_token_count=1, max_query_len=None, num_active_loras=0, num_ubatches=1)
+    return {
+        "pid": pid, "captured": {"ModelCudaGraphManager@a": [1]},
+        "counts": {"ModelCudaGraphManager|FULL|tokens=1|reqs=1": 1},
+        "owner_evidence": {"ModelCudaGraphManager@a": dict(
+            capture_complete=True, capture_error=None, captured=[desc],
+            replays=[dict(desc, count=1)], replay_failures=[])},
+    }
+
+
 def _digest(choice):
     h = hashlib.sha256()
     h.update(json.dumps(choice["token_ids"]).encode())
@@ -77,10 +89,7 @@ def _arm(receipts, model, name, eager):
         "".join(f"{k}={v}\n" for k, v in args.items()))
     (directory / f"{name}.engine.log").write_text(
         f"Initializing a V1 LLM engine (v0.fixture) with config: enforce_eager={eager}\n")
-    _write(directory / f"{name}.dispatch.1.json", {
-        "captured": {"ModelCudaGraphManager@fixture": [1]},
-        "counts": {"ModelCudaGraphManager|FULL|tokens=1|reqs=1": 1},
-    })
+    _write(directory / f"{name}.dispatch.1.json", _dispatch())
     for p in (name, f"{name}-r2"):
         _pass(directory, p)
 
@@ -124,7 +133,8 @@ def _serve(receipt):
     return {"image": IMAGE, "model_config_sha256": receipt["model"]["config_sha256"],
             "tessera_src_sha256": "b" * 64, "compilation_config": CC,
             "speculative_tokens": 0, "max_model_len": 8448, "max_num_seqs": 8,
-            "tensor_parallel_size": 1, "fabric": "none"}
+            "tensor_parallel_size": receipt["arms"][0]["tensor_parallel_size"],
+            "fabric": receipt["runtime"]["fabric"]}
 
 
 def _valid(inputs):
@@ -166,7 +176,8 @@ def _verifier_receipt():
         "compilation_config": dict(CC), "speculative_tokens": 0,
         "max_model_len": 8448, "max_num_seqs": 8, "tensor_parallel_size": 1,
         "graph": {
-            "managers": {"ModelCudaGraphManager@fixture": {
+            "processes": [dict(_dispatch(), rank=0)],
+            "managers": {"ModelCudaGraphManager@a": {
                 "captured_sizes": [1], "replayed_sizes": {"1": 1}}},
             "classes": {"captured": {}, "replays": {}},
         },

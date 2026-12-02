@@ -121,6 +121,15 @@ elif scenario == "branch":
     for seq_len in (64, 500, 1000):
         gg._STATE.step_max_seq_len = seq_len
         assert step() is manager.result
+elif scenario == "capture-unreadable":
+    assert step() is manager.result
+    manager.unreadable = True
+    assert manager.capture() is manager.result
+elif scenario == "profiling":
+    other = ModelCudaGraphManager()
+    assert runner.capture_model(other, profile_only=True) is other.result
+    assert runner.execute_model(manager, desc, is_profile=True) is manager.result
+    assert runner.execute_model(manager, desc, True) is manager.result
 elif scenario.startswith("branch-"):
     gg._STATE.step_max_seq_len = 64
     assert step() is manager.result
@@ -234,6 +243,27 @@ def test_broken_capture_cannot_reuse_earlier_success(tmp_path, scenario):
     assert broken["capture_complete"] is False and not broken["replays"]
     other = result["RECORD"]["owner_evidence"][result["OTHER"]]
     assert other["capture_complete"] is True and _count(other) == 1
+
+
+def test_unreadable_inventory_preserves_capture_return_and_refuses_credit(tmp_path):
+    owner = _evidence(_probe(tmp_path, "capture-unreadable"))
+    assert owner["capture_complete"] is False
+    assert "inventory" in owner["capture_error"]
+    assert not owner["replays"]
+
+
+def test_profile_and_positional_dummy_calls_do_not_enter_serving_inventory(tmp_path):
+    result = _probe(tmp_path, "profiling")
+    assert {*result["RECORD"]["owner_evidence"]} == {result["OWNER"]}
+    assert not _evidence(result)["replays"]
+
+
+def test_hook_records_the_complete_vllm_descriptor(tmp_path):
+    owner = _evidence(_probe(tmp_path, "success"))
+    expected = dict(mode="FULL", tokens=1, num_reqs=1, max_seq_len=None,
+                    uniform_token_count=1, max_query_len=None, num_active_loras=0, num_ubatches=1)
+    assert expected in owner["captured"]
+    assert owner["replays"] == [dict(expected, count=2)]
 
 
 @pytest.mark.parametrize("scenario", ["branch-failed", "branch-incomplete", "branch-unobserved"])

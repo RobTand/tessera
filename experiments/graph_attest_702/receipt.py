@@ -22,7 +22,6 @@ import re
 import shlex
 import sys
 import tempfile
-from collections import defaultdict
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
@@ -34,9 +33,8 @@ _spec = importlib.util.spec_from_file_location("eq_member", QUAL / "eq-member-50
 eq_member = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(eq_member)
 
-_COUNT = re.compile(r"^(?P<manager>\w+)\|FULL\|tokens=(?P<tokens>\d+)\|reqs=")
-#: <arm>.dispatch.<pid>.json (one box) or <arm>.rank<r>.dispatch.<pid>.json (archive/flux-migration/R-CONTESTED/experiments/graph_attest_702/arm_tp2.sh, per rank).
-_DISPATCH = r"{arm}(?:\.rank(?P<rank>\d+))?\.dispatch\.\d+\.json"
+#: The observer appends the PID to the arm's configured prefix.
+_DISPATCH = r"{arm}(?:\.rank(?P<rank>[0-9]+))?\.dispatch\.(?P<pid>[0-9]+)\.json"
 
 
 def sha256(path: pathlib.Path) -> str:
@@ -52,34 +50,27 @@ def engine_args(arm_dir: pathlib.Path, arm: str) -> dict[str, str]:
     return out
 
 
-def graph_record(arm_dir: pathlib.Path, arm: str) -> dict:
-    """Captured and replayed FULL sizes per manager class, and Tessera's per-class counts.
-
-    A tensor-parallel arm writes one dispatch log per rank; each rank's managers are
-    keyed ``rank<r>:<class>``, so every rank must replay what it captured on its own.
-    """
-    captured, replayed = defaultdict(set), defaultdict(lambda: defaultdict(int))
-    classes = {"captured": {}, "replays": {}}
+def graph_record(arm_dir: pathlib.Path, arm: str, tensor_parallel_size: int, *, eager: bool) -> dict:
+    """Read the rank and process provenance before passing owner evidence to the shared gate."""
     pattern = re.compile(_DISPATCH.format(arm=re.escape(arm)))
-    for path in sorted(arm_dir.iterdir()):
-        if not (found := pattern.fullmatch(path.name)):
-            continue
-        tag = f"rank{found['rank']}:" if found["rank"] is not None else ""
-        rec = json.loads(path.read_text())
-        for owner, sizes in rec.get("captured", {}).items():
-            if isinstance(sizes, list):
-                captured[tag + owner.split("@")[0]].update(int(s) for s in sizes)
-        for key, count in rec.get("counts", {}).items():
-            if (m := _COUNT.match(key)):
-                replayed[tag + m["manager"]][int(m["tokens"])] += count
-        tc = rec.get("tessera_classes") or {}
-        for manager, by_bound in tc.get("captured", {}).items():
-            classes["captured"].setdefault(tag + manager, {}).update(by_bound)
-        for key, count in tc.get("replays", {}).items():
-            classes["replays"][tag + key] = max(classes["replays"].get(tag + key, 0), count)
-    managers = {m: {"captured_sizes": sorted(s), "replayed_sizes": dict(sorted(replayed[m].items()))}
-                for m, s in sorted(captured.items()) if s}
-    return {"managers": managers, "classes": classes}
+    paths = [(p, m) for p in sorted(arm_dir.iterdir()) if (m := pattern.fullmatch(p.name))]
+    ranks = {m["rank"] for _, m in paths}
+    want = {None} if tensor_parallel_size == 1 else {str(r) for r in range(tensor_parallel_size)}
+    if ranks != want:
+        have = sorted("untagged" if r is None else f"rank{r}" for r in ranks)
+        need = sorted("untagged" if r is None else f"rank{r}" for r in want)
+        raise SystemExit(f"{arm}: dispatch logs from {have}, need {need}")
+    processes = []
+    for path, found in paths:
+        try:
+            record = graph_equality.load_json_object(path)
+        except ValueError as exc:
+            raise SystemExit(f"{arm}: unreadable dispatch history ({exc})") from exc
+        pid, owners = record.get("pid"), record.get("owner_evidence")
+        if not eager and (type(pid) is not int or str(pid) != found["pid"]):
+            raise SystemExit(f"{path}: dispatch pid {pid!r} does not match the filename")
+        processes.append({"rank": int(found["rank"] or "0"), "pid": pid, "owner_evidence": owners})
+    return {"processes": processes}
 
 
 def flat_dir(receipts: pathlib.Path, arms: list[str]) -> pathlib.Path:
@@ -225,30 +216,19 @@ def one_measurement(scopes: dict[str, dict]) -> dict:
     return dict(next(iter(scopes.values())))
 
 
-def require_every_rank(arm_dir: pathlib.Path, arm: str, tensor_parallel_size: int) -> None:
-    """A tensor-parallel arm's replay check reads one dispatch log per rank, or none of them."""
-    pattern = re.compile(_DISPATCH.format(arm=re.escape(arm)))
-    ranks = {m["rank"] for p in arm_dir.iterdir() if (m := pattern.fullmatch(p.name))}
-    want = {None} if tensor_parallel_size == 1 else {str(r) for r in range(tensor_parallel_size)}
-    if ranks != want:
-        have = sorted("untagged" if r is None else f"rank{r}" for r in ranks)
-        need = sorted("untagged" if r is None else f"rank{r}" for r in want)
-        raise SystemExit(f"{arm}: dispatch logs from {have}, need {need}: "
-                         "a rank without its log cannot show it replayed what it captured")
-
-
 def arm_record(receipts, manifest, flat, arm, pool, legacy_scripts=None) -> dict:
     d = receipts / arm
     args = engine_args(d, arm)
     scope = arm_scope(d, arm, legacy_scripts)
-    require_every_rank(d, arm, scope["tensor_parallel_size"])
+    eager = args.get("eager") == "1"
+    graph = graph_record(d, arm, scope["tensor_parallel_size"], eager=eager)
     log = (d / f"{arm}.engine.log").read_text(errors="replace") if (d / f"{arm}.engine.log").exists() else ""
     serve = read_serve_log(log)
     spec = json.loads(args["spec_json"]) if args.get("spec_json") else None
     comp = json.loads(args["compilation_json"]) if args.get("compilation_json") else None
     return {
         "name": arm, "arm_schema": "tessera.graph_arm.v2", "flux_job_id": manifest.get(arm, {}).get("flux_job_id"), "host": args.get("host"),
-        "execution": "eager" if args.get("eager") == "1" else "graph",
+        "execution": "eager" if eager else "graph",
         "compilation_config": comp,
         "kernel_config": json.loads(args["kernel_json"]) if args.get("kernel_json") else None,
         **{k: v for k, v in scope.items() if k in (
@@ -257,7 +237,7 @@ def arm_record(receipts, manifest, flat, arm, pool, legacy_scripts=None) -> dict
         "image_id": args.get("image_id"), "src_sha256": args.get("src_sha256"),
         "model": args.get("model"), "vllm": serve.get("vllm_version"),
         "resolved": serve.get("dispatch"), "enforce_eager": serve.get("enforce_eager"),
-        "graph": graph_record(d, arm),
+        "graph": graph,
         "passes": passes(flat, [arm, f"{arm}-r2"], pool),
         "screen_long": passes(flat, [f"{arm}-long"], [f"{p}-long" for p in pool], screen=True),
     }
@@ -318,14 +298,14 @@ def main() -> int:
             "arms": {r["name"]: r["screen_long"] for r in arms}}},
         "not_measured": [
             # Every receipt: the > index_topk class replays only under screen traffic (review #2).
-            "equality of the max_seq_len > index_topk class: screen only, its replays come from "
-            "the long-context screen, which no verdict reads",
+            "equality of the max_seq_len > index_topk class. The long-context screen supplies "
+            "replay evidence only.",
             *(a.not_measured if a.not_measured is not None else [
                 "tensor_parallel_size 2", "the full GLM-5.3 artifact (u1 stub B, 8 layers)",
                 "served KL against BF16 under graphs", "graph-vs-eager speed"])],
     }
     graph_receipt.finish(receipt)
-    a.out.write_text(json.dumps(receipt, indent=1, sort_keys=True))
+    a.out.write_text(json.dumps(receipt, indent=1, sort_keys=True, allow_nan=False))
     for arm in [*pool_records, *arms]:
         print(f"{arm['name']:6s} {arm['execution']:5s} "
               + " ".join(f"{p['name']}={p['members']}/{p['choices']}" for p in arm["passes"])
