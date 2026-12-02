@@ -620,7 +620,7 @@ ts_py_library(
         "//src/tessera:__init__",
         "//src/tessera:alphabet",
         "//src/tessera:cached_unit_cycle",
-        "//src/tessera:encode_cycle",
+        "//src/tessera:encode",
         "//src/tessera:fused",
         "//src/tessera:manifest",
         "//src/tessera:metadata",

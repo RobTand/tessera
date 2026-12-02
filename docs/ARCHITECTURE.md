@@ -2916,6 +2916,7 @@ once per qualified group. Report v4 carries the process witness. Requalification
 requires a unique original ownership-view roster matching every allocation,
 exact agreement with the ledger's independently derived `ready_for_workload`
 checkpoint, and group membership covering the complete NVFP4 module roster.
+The subset table allocation site is `_encode_tables._subset_table`.
 Missing, stale, ambiguous or aliased proof refuses; unknown candidates never cost zero.
 The weak observation index retains no tensors and changes no cache lifetime,
 wire bytes, tables, numerical path, serving gate or pin. CPU contracts only;

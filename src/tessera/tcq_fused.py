@@ -66,6 +66,7 @@ from dataclasses import dataclass
 import torch
 
 from .alphabet import SUBSET_COUNT
+from ._encode_tables import _descendant_values, _subset_table, _transition_tables
 from .window_viterbi import _FUSED_UNAVAILABLE_REASON, _build_mul, fused_available
 
 __all__ = ["fused_available", "tcq_fused_refusal", "viterbi_columns_fused"]
@@ -132,12 +133,9 @@ class _Tables:
 def _tables(forest, completion: int, code, device) -> _Tables:
     """The reference's own tables, laid out for the kernels.
 
-    Built FROM ``encode``'s memoised tables, so the two paths cannot read
-    different trellises.  ``dsub`` is a gather of float values, which is
-    exact; the integer tables are narrowed to int32, which every index here
-    fits.
+    Both encoders read the same cached tensors. The gather preserves the float
+    values. Every index fits in the int32 tables used by the kernels.
     """
-    from .encode import _descendant_values, _subset_table, _transition_tables
     from .trellis import TCQ
 
     dvals = _descendant_values(forest, completion, device)          # [A, 2^c, k]
