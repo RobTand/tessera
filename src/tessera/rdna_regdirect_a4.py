@@ -15,7 +15,8 @@ __all__ = ["decode_a4_fragment", "dense", "dense_gate_up", "dump", "physical_tab
 
 def _extension(x):
     from .rdna_quant import _extension as load_rdna_extension
-    return load_rdna_extension(x, ("rdna_regdirect_a4.cu", "rdna_regdirect_a4.cuh"), ("-ffp-contract=off",))
+    return load_rdna_extension(
+        x, ("rdna_regdirect_a4.cu", "rdna_regdirect_a4.cuh", "rdna_regdirect_common.cuh"), ("-ffp-contract=off",))
 
 
 def _tensor(x, shape, dtype, device, name):

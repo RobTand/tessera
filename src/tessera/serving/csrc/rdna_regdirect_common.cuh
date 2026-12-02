@@ -36,9 +36,32 @@ TESSERA_RDNA_HD constexpr TileRange tile_range(unsigned block, unsigned blocks, 
     return {(first ? 0 : extra) + local / stride, local % stride, stride};
 }
 
+struct SliceBlock { unsigned x, width, slice; };
+
+// Fold inactive Y-slice blocks back into the X walk when live routing collapses splits.
+TESSERA_RDNA_HD constexpr SliceBlock slice_block(unsigned x, unsigned width, unsigned y,
+                                                 unsigned planned, unsigned splits) {
+    unsigned shift = __builtin_ctz(splits);
+    return {x + width * (y >> shift), width * (planned >> shift), y & (splits - 1)};
+}
+
+TESSERA_RDNA_HD constexpr TileRange work_range(unsigned x, unsigned blocks, unsigned y,
+                                               unsigned planned, unsigned splits, unsigned tiles) {
+    auto sb = slice_block(x, blocks, y, planned, splits);
+    return {sb.x / tiles, sb.x % tiles, sb.width};
+}
+
 TESSERA_RDNA_HD constexpr int m_tiles(int routes, int projections, int routed_bm, bool dump) {
     return dump ? 1 : routed_bm ? routed_bm / 16 :
            routes <= 16 ? 1 : (projections == 2 || routes <= 32 ? 2 : 4);
+}
+
+TESSERA_RDNA_HD constexpr int reducer_vec_width(int rows, uintptr_t out_addr, uintptr_t partials_addr) {
+    return (rows % 4 == 0 && out_addr % 8 == 0 && partials_addr % 16 == 0) ? 4 : 1;
+}
+
+inline bool is_gfx1151(const char* gcn_arch_name) {
+    return __builtin_strncmp(gcn_arch_name, "gfx1151", 7) == 0;
 }
 
 struct SplitCostSpec {
@@ -223,5 +246,31 @@ TESSERA_RDNA_HD constexpr int choose_splits(int64_t tiles, const SplitCostSpec& 
         return best_s;
     }
 }
+
+// Host Split-K selector shared by W4A16 (bf16) and W4A4 (a4) lanes (standard max_splits = 32 cap).
+TESSERA_RDNA_HD constexpr int plan_splits(
+    int groups, int projections, int rows, int routes, int wgps, int split_capacity,
+    int lds_bytes, bool gfx11, bool routed, int64_t plan_tiles) {
+    auto spec = make_split_cost_spec(groups, projections, rows, routes, wgps, split_capacity,
+                                     32, lds_bytes, gfx11, false);
+    return routed ? choose_splits<true>(plan_tiles, spec) : choose_splits<false>(plan_tiles, spec);
+}
+
+#if defined(TESSERA_RDNA_GFX11) || defined(TESSERA_RDNA_GFX12)
+// Device live-collapse selector shared by W4A16 (bf16) and W4A4 (a4) routed kernels and split reducers.
+// Uses the host make_split_cost_spec parameters capped at max_splits = planned_splits.
+template <int P, class Params>
+__device__ __forceinline__ int routed_live_splits(const Params& p, unsigned items, unsigned tiles,
+                                                  int planned_splits) {
+#if defined(TESSERA_RDNA_GFX11)
+    constexpr bool kGfx11 = true;
+#else
+    constexpr bool kGfx11 = false;
+#endif
+    auto spec = make_split_cost_spec(p.groups, P, p.rows, p.routes, p.wgps, p.split_capacity,
+                                     planned_splits, p.lds_bytes, kGfx11, false);
+    return choose_splits<true>(int64_t(items) * tiles, spec);
+}
+#endif
 
 }  // namespace tessera::rdna
