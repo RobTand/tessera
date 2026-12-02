@@ -150,6 +150,12 @@ def test_cli_refuses_bad_options(attest, capsys, options, problem):
     assert problem in capsys.readouterr().err
 
 
+def test_receipt_accepts_existing_platform_abbreviation(attest, monkeypatch, capsys, tmp_path):
+    monkeypatch.setattr(attest, "probe_identity", lambda: {"platform": "gfx1201"})
+    assert attest.main(["--out", str(tmp_path / "receipt.json"), "--expect", "gfx1151"]) == 2
+    assert "this device reads 'gfx1201'" in capsys.readouterr().err
+
+
 def _assert_emitter_roles(attest, source):
     methods = {node.name: node for node in ast.walk(ast.parse(source))
                if isinstance(node, ast.FunctionDef)}

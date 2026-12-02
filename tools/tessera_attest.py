@@ -938,8 +938,13 @@ def build_receipt(*, identity: dict, steps: dict, power: dict, reference: dict,
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--out", help="where to write the JSON receipt (required for receipt mode)")
+    argv = list(sys.argv[1:] if argv is None else argv)
+    audit_mode = any(arg.split("=", 1)[0] == "--mask-skip-traces" for arg in argv)
+    ap = argparse.ArgumentParser(
+        description=__doc__.split("\n\n")[0],
+        epilog="For a trace audit, use --mask-skip-traces PATH --expect-world-size N --audit-out PATH.",
+    )
+    ap.add_argument("--out", required=not audit_mode, help="where to write the JSON receipt")
     ap.add_argument("--expect-platform", default=None,
                     help="refuse before doing anything unless the device reads as this token")
     ap.add_argument("--claim-platform", default=None,
@@ -964,13 +969,14 @@ def main(argv=None) -> int:
                     help="TESSERA_SERVE_MODE the serve ran under")
     ap.add_argument("--power-interval", type=float, default=1.0)
     ap.add_argument("--no-power", action="store_true", help="do not sample package power at all")
-    ap.add_argument("--mask-skip-traces", action="append",
-                    help="per-rank route traces, as repeated options or comma-separated paths")
-    ap.add_argument("--expect-world-size", type=int, help="number of ranks to audit")
-    ap.add_argument("--audit-out", help="where to write the JSON audit record")
+    if audit_mode:
+        ap.add_argument("--mask-skip-traces", action="append",
+                        help="per-rank route traces, as repeated options or comma-separated paths")
+        ap.add_argument("--expect-world-size", type=int, help="number of ranks to audit")
+        ap.add_argument("--audit-out", help="where to write the JSON audit record")
     args = ap.parse_args(argv)
 
-    if args.mask_skip_traces is not None:
+    if audit_mode:
         if args.out is not None:
             print("refusing: --out cannot be used with --mask-skip-traces", file=sys.stderr)
             return 2
@@ -995,8 +1001,6 @@ def main(argv=None) -> int:
             print(f"  problem: {problem}")
         return 0 if record["passed"] else 1
 
-    if args.out is None:
-        ap.error("the following arguments are required: --out")
     identity = probe_identity()
     measured = identity.get("platform")
     if args.expect_platform and measured != args.expect_platform:
