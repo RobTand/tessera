@@ -15,13 +15,38 @@ import stat
 import subprocess
 from pathlib import Path
 
-from . import DISTRIBUTION
-from .checkpoint_identity import (  # noqa: F401 -- this module's public names before #1588
-    OUTPUT_PART_SCHEMA, SOURCE_PART_SCHEMA, SOURCE_ROSTER_FIELDS, _HashAhead, _leaf,
-    output_part_identity, output_part_stamp, prove_source_part, read_serving_manifest,
-    require_json, sha256_file, sha256_files, source_identity, source_inventory,
-    source_part_identity, source_roster_identity, tensor_names, unique_json_pairs,
-    write_serving_manifest)
+if __package__:
+    from . import DISTRIBUTION
+    from .checkpoint_identity import (  # noqa: F401 -- this module's public names before #1588
+        OUTPUT_PART_SCHEMA, SOURCE_PART_SCHEMA, SOURCE_ROSTER_FIELDS, _HashAhead, _leaf,
+        output_part_identity, output_part_stamp, prove_source_part, read_serving_manifest,
+        require_json, sha256_file, sha256_files, source_identity, source_inventory,
+        source_part_identity, source_roster_identity, tensor_names, unique_json_pairs,
+        write_serving_manifest)
+else:
+    # PrismaQuant loads this file by path without an installed Tessera package (#1804).
+    import ast
+    from importlib import util
+
+    def _read_distribution(path):
+        declarations = [
+            node.value for node in ast.parse(path.read_bytes(), filename=str(path)).body
+            if isinstance(node, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id == "DISTRIBUTION"
+                    for target in node.targets)
+        ]
+        match declarations:
+            case [ast.Constant(value=str(name))] if name:
+                return name
+        raise ImportError(f"{path} must declare DISTRIBUTION as one nonempty string literal")
+
+    _directory = Path(__file__).parent
+    DISTRIBUTION = _read_distribution(_directory / "__init__.py")
+    _identity_path = _directory / "checkpoint_identity.py"
+    _spec = util.spec_from_file_location(f"{__name__}_checkpoint_identity", _identity_path)
+    _identity = util.module_from_spec(_spec)
+    _spec.loader.exec_module(_identity)
+    globals().update((name, value) for name, value in vars(_identity).items() if not name.startswith("__"))
 
 SCHEMA = "tessera.serving-part.v1"
 BODY_LAYER = re.compile(r"^model\.(?:[^.]+\.)*layers\.(\d+)\.")
