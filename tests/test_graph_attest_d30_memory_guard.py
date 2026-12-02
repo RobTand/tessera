@@ -85,7 +85,8 @@ class CleanupProcesses(FakeClock):
                 self.returncode = -9
 
     def wait(self, *, timeout):
-        self.advance(timeout)
+        if self.returncode is None:
+            self.advance(timeout)
         self.reaped = True
         self.events.append(("reaped", self.monotonic()))
         return self.returncode
