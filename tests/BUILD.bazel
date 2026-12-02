@@ -16349,6 +16349,7 @@ ts_py_test(
     data = [
         "//src/tessera:serving/csrc/mhc_fused.cu",
         "//src/tessera:serving/csrc/mla_prefill_mg.cu",
+        "//src/tessera:serving/csrc/multi_term_nvfp4.cu",
         "//src/tessera:serving/csrc/rdna_quant.cu",
         "//src/tessera:serving/csrc/rdna_quant.cuh",
         "//src/tessera:serving/csrc/rdna_regdirect.cu",
@@ -16372,6 +16373,7 @@ ts_py_test(
     data = [
         "//src/tessera:serving/csrc/mhc_fused.cu",
         "//src/tessera:serving/csrc/mla_prefill_mg.cu",
+        "//src/tessera:serving/csrc/multi_term_nvfp4.cu",
         "//src/tessera:serving/csrc/rdna_quant.cu",
         "//src/tessera:serving/csrc/rdna_quant.cuh",
         "//src/tessera:serving/csrc/rdna_regdirect.cu",
