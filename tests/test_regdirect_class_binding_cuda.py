@@ -122,20 +122,40 @@ def test_graph_replay_follows_new_routing(mode, m):
         assert torch.equal(out, want), f"replay with routing seed {seed} differs from eager"
 
 
-def _native_case(rt=1, parts=2):
+def _native_case(rt=1, parts=2, mode=0):
     rows, ks, routes = rr.TILE, 4, rt * 8 + 2
-    st = make_stack(0, 1, rows, ks, [(4, 3, 2)], 13, "cuda")
+    st = make_stack(mode, 1, rows, ks, [(4, 3, 2)], 13, "cuda")
     stack = rr.FragmentStack(**st)
     geom = rr.Geometry(rt, rt * 8, parts, rows // (64 if rt == 16 else rr.TILE), 8)
     part, arrive = rr.scratch(geom, 1, routes, "cuda")
     x = torch.ones((routes, stack.k), device="cuda").to(torch.float8_e4m3fn)
-    args = dict(mode=0, payload=stack.planes() + (part, arrive), geom=geom, x_zero_row=rr.with_zero_row(x),
+    args = dict(mode=mode, payload=stack.planes() + (part, arrive), geom=geom, x_zero_row=rr.with_zero_row(x),
                 a_scale=torch.ones(routes, device="cuda"), offsets=torch.tensor([0, routes], dtype=torch.int32, device="cuda"),
                 sorted_routes=torch.arange(routes, dtype=torch.int32, device="cuda"), route_weight=None,
                 item_off=torch.tensor([0, 2], dtype=torch.int32, device="cuda"), e0=0, e1=1,
                 out=torch.empty(routes, rows + 2, dtype=torch.bfloat16, device="cuda")[:, :rows],
                 top_k=1, a_row_mode=0, mul_weight=False, limit=LIMIT)
     return st, args
+
+
+@pytest.mark.parametrize("dtype", [torch.float8_e5m2, torch.int8, torch.bool, torch.uint8])
+def test_native_abi_requires_e4m3_x(dtype):
+    st, args = _native_case(parts=1, mode=2)
+    st["table"].fill_(0x38)  # E4M3 1.0
+    st["wscale"].fill_(1)
+    codes = torch.zeros_like(args["x_zero_row"], dtype=torch.uint8)
+    codes[:-1, 0] = 0x38
+    args["x_zero_row"] = codes.view(torch.float8_e4m3fn)
+    rr.forward(**args)
+    assert torch.all(args["out"] == 1)
+
+    args["x_zero_row"] = args["x_zero_row"].float().to(dtype)
+    x = args["x_zero_row"][:-1]
+    with pytest.raises(rr.GrammarError, match="E4M3"):
+        rr.RegDirectClassKernel(1, 1, x.device).prepare_input(x, args["a_scale"], len(x), "e4m3", x.device)
+    with pytest.raises(RuntimeError, match=r"\bx requires .*Float8_e4m3fn"):
+        rr.forward(**args)
+        pytest.fail(f"native forward accepted {dtype} and returned {args['out'][0, 0].item()}")
 
 
 @pytest.mark.parametrize("rt,parts,two_term", [(1, 2, False), (1, 2, True), (8, 1, False), (16, 1, False)])

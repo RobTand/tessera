@@ -905,9 +905,9 @@ void forward(int64_t mode, int64_t route_tiles, bool dump,
     const Operand operands[] = {
         {"wire", wire, at::kInt}, {"expert_word0", expert_word0, at::kLong}, {"hist", hist, at::kInt},
         {"expert_hist0", expert_hist0, at::kLong}, {"rate", rate, at::kInt}, {"kperm", kperm, at::kShort},
-        {"table", table, at::kByte, 16}, {"wscale", wscale, at::kFloat}, {"x", x, x.scalar_type(), route_tiles == 1 ? 8 : 16},
+        {"table", table, at::kByte, 16}, {"wscale", wscale, at::kFloat}, {"x", x, at::kFloat8_e4m3fn, route_tiles == 1 ? 8 : 16},
         {"a_scale", a_scale, at::kFloat},
-        {"x_lo", x_lo, has_residual ? at::kFloat8_e4m3fn : x.scalar_type(), route_tiles == 1 ? 8 : 16, res_access},
+        {"x_lo", x_lo, at::kFloat8_e4m3fn, route_tiles == 1 ? 8 : 16, res_access},
         {"a_scale_lo", a_scale_lo, at::kFloat, 1, res_access},
         {"offsets", offsets, at::kInt}, {"sorted", sorted, at::kInt},
         {"rw", rw, at::kFloat, 1, mul_weight ? read : unused}, {"item_off", item_off, at::kInt},
@@ -941,12 +941,11 @@ void forward(int64_t mode, int64_t route_tiles, bool dump,
     TORCH_CHECK(offsets.numel() == E + 1 && item_off.numel() == E + 1, "offsets and item_off [E + 1]");
     TORCH_CHECK(routes <= INT_MAX && routes % top_k == 0, "sorted must hold whole tokens of top_k routes");
     const auto rows = a_row_mode == 0 ? routes / top_k : routes;
-    TORCH_CHECK(x.dim() == 2 && x.element_size() == 1 && x.size(0) == rows + 1 && x.size(1) == Kx &&
-                x.numel() <= INT_MAX, "x requires one byte per element, [rows + 1, K] and 32-bit offsets");
+    TORCH_CHECK(x.dim() == 2 && x.size(0) == rows + 1 && x.size(1) == Kx &&
+                x.numel() <= INT_MAX, "x requires [rows + 1, K] and 32-bit offsets");
     TORCH_CHECK(a_scale.numel() >= rows, "a_scale requires one scale per activation row");
     if (has_residual) {
-        TORCH_CHECK(x.scalar_type() == at::kFloat8_e4m3fn && x_lo.sizes() == x.sizes(),
-                    "x_lo and x must be E4M3 with matching [rows + 1, K] shapes");
+        TORCH_CHECK(x_lo.sizes() == x.sizes(), "x_lo and x must have matching [rows + 1, K] shapes");
         TORCH_CHECK(a_scale.dim() == 1 && a_scale.size(0) == rows && a_scale_lo.sizes() == a_scale.sizes(),
                     "a_scale_lo and a_scale must be [rows]");
     }
