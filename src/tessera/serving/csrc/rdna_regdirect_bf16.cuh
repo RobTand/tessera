@@ -24,6 +24,17 @@ inline TileRange tile_range(unsigned block, unsigned blocks, unsigned items) {
     return {(first ? 0 : extra) + local / stride, local % stride, stride};
 }
 
+struct SliceBlock { unsigned x, width, slice; };
+
+#ifdef __HIPCC__
+__host__ __device__
+#endif
+inline SliceBlock slice_block(unsigned x, unsigned width, unsigned y, unsigned planned, unsigned splits) {
+    // Each group of active slices adds another width of X blocks to that slice.
+    unsigned shift = __builtin_ctz(splits);
+    return {x + width * (y >> shift), width * (planned >> shift), y & (splits - 1)};
+}
+
 struct LaunchShape {
     int mt, splits, routed_target;
     int64_t tiles;
@@ -55,8 +66,8 @@ inline LaunchShape launch_shape(int rows, int routes, int experts, int projectio
     }
     int ntiles = (rows - 1) / 64 + 1;
     int64_t tiles = items * ntiles;
-    // Two slices already occupy 16 four-wave blocks per WGP at eight output tiles per WGP.
-    int routed_target = workgroups < 8 * wgps ? workgroups : 8 * wgps;
+    // Four 128-thread blocks per four-SIMD WGP give four Wave32 waves per SIMD.
+    int routed_target = workgroups < 4 * wgps ? workgroups : 4 * wgps;
     int splits = 1;
     if (!dump && routes && groups >= 32 && routed_bm) {
         // When all routes fit one M tile, the device prefix decides how many experts need work.
@@ -64,11 +75,14 @@ inline LaunchShape launch_shape(int rows, int routes, int experts, int projectio
     } else if (!dump && !routed_bm && routes && groups >= 32 && routes <= 32 && tiles < workgroups) {
         bool short_dense = routes <= 8;
         int target = workgroups * (short_dense ? 2 : 1);
-        // Leave at least eight K groups per slice, as in the 32-group, four-slice launch.
+        // The 32-group, four-slice launch gives eight K groups per slice.
+        // For M <= 8, allow up to 16 slices to distribute weight reads across WGPs.
         while (splits < (short_dense ? 16 : 4) && tiles * splits * 2 <= target && groups >= 16 * splits)
             splits *= 2;
     }
-    int64_t cap = workgroups / splits;
+    // Bound the speculative grid by the same target used to refine its slices.
+    bool refine = routed_bm && routes <= bm && splits > 1;
+    int64_t cap = (refine ? routed_target : workgroups) / splits;
     if (items > cap) cap = items;
     if (!dump && !routed_bm && tiles < 2 * cap) cap = tiles;
     return {mt, splits, routed_target, tiles, unsigned(items), unsigned(tiles < cap ? tiles : cap)};

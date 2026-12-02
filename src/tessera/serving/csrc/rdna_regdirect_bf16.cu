@@ -164,17 +164,18 @@ __global__ __launch_bounds__(128) void kernel(Params p, unsigned items) {
     unsigned tiles = (unsigned(p.rows) + 63) / 64;
     int64_t k = int64_t(p.groups) * 16;
     int splits = gridDim.y;
+    SliceBlock block{blockIdx.x, gridDim.x, blockIdx.y};
     if constexpr (Routed) {
         items = p.prefix[p.experts];
         splits = routed_slices(int64_t(items) * tiles, p.routed_target, splits);
-        if (blockIdx.y >= splits) return;
+        block = slice_block(block.x, block.width, block.slice, gridDim.y, splits);
     }
     if (!items) return;
     // Give each live M tile an adjacent range of blocks. Each block keeps its expert's LUT.
-    auto range = tile_range(blockIdx.x, gridDim.x, items);
+    auto range = tile_range(block.x, block.width, items);
     unsigned item = range.item;
     if (range.first >= tiles) return;
-    const unsigned slice = blockIdx.y, shift = __ffs(splits) - 1;
+    const unsigned slice = block.slice, shift = __ffs(splits) - 1;
     const int first_group = (uint64_t(p.groups) * slice) >> shift;
     const int last_group = (uint64_t(p.groups) * (slice + 1)) >> shift;
     int e = 0, begin = 0, end = p.routes;
@@ -184,12 +185,13 @@ __global__ __launch_bounds__(128) void kernel(Params p, unsigned items) {
         begin = p.offsets[e] + (item - p.prefix[e]) * bm;
         end = p.offsets[e + 1];
     } else begin = item * bm;
+    const int available = end - begin;
+    if constexpr (Routed) if (available <= 0) return;
     int physical = p.table_experts == 1 ? 0 : e;
     auto src = p.tables + int64_t(physical) * NT * size;
     for (int i = tid * 8; i < NT * size; i += 128 * 8)
         reinterpret_cast<uint4*>(table)[i / 8] = reinterpret_cast<const uint4*>(src)[i / 8];
     __syncthreads();
-    const int available = end - begin;
     const uint16_t* x[MT] = {};
     if constexpr (!Dump) {
         #pragma unroll

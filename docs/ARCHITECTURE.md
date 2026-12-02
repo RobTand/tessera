@@ -618,10 +618,15 @@ Each block owns one M tile and loads its expert's table once for its assigned ou
 
 Down uses 16, 32 or 64 activation rows per tile. Gate/up uses 16 or 32. The kernel skips empty 16-row activation tiles.
 For M up to 32, dense launches can split K into four slices. For M up to eight, they can use 16 slices.
-Each split requires at least 32 K groups in total and eight K groups per slice.
+Splitting starts at 32 K groups. The four-slice case sets the floor of eight groups per slice.
+The higher short-batch limit distributes weight reads across WGPs.
 Eager routing reads the largest expert count once when it builds a routing table with more than 16 routes.
 Small batches and stream capture select tile widths from the average count without a host read.
-Gate/up and down reuse these prefixes. Routed launches use the live device prefix to select one, two or four slices.
+Gate/up and down reuse these prefixes. The routed target is the smaller of resident workgroups and four blocks per WGP.
+Each block has four Wave32 waves. Four blocks give four waves per SIMD on the four-SIMD WGP.
+When all routes fit one M tile, the host plans for one live expert.
+The device prefix can reduce the slice count to match the live expert count.
+Blocks from surplus Y groups then share the output columns of each active slice.
 A single slice writes output directly. With multiple slices, the reducer adds FP32 partials in slice order before applying the epilogue.
 It processes four columns together when row length and output alignment permit.
 The same shape can sum FP32 partials in different orders on different devices.

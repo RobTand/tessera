@@ -1,7 +1,8 @@
 #include "rdna_regdirect_bf16.cuh"
 
-#ifndef __HIPCC__
 #include <cassert>
+
+#ifndef __HIPCC__
 #include <initializer_list>
 
 int main() {
@@ -29,8 +30,26 @@ int main() {
     }
     auto routed = launch_shape(64, 16, 16, 2, 64, 16, false, 16, 1);
     assert(routed.splits == 4 && routed.items == 16);
-    assert(routed_slices(4, routed.routed_target, routed.splits) == 2);
-    assert(routed_slices(8, routed.routed_target, routed.splits) == 1);
+    assert(routed.routed_target == 4);
+    assert(routed_slices(2, routed.routed_target, routed.splits) == 2);
+    assert(routed_slices(4, routed.routed_target, routed.splits) == 1);
+    // Three live experts occupy one M tile each. Count work for every launched block.
+    for (int capacity : {128, 256}) for (unsigned columns : {43u, 22u, 15u}) {
+        auto plan = launch_shape(64 * columns, 15, 4, 1, 32, 16, false, capacity, 32);
+        unsigned splits = routed_slices(3 * columns, plan.routed_target, plan.splits);
+        assert(plan.splits == 4 && splits == (columns == 43 ? 1 : columns == 22 ? 2 : 4));
+        unsigned visits[4][3][43]{};
+        for (unsigned y = 0; y < 4; ++y) for (unsigned x = 0; x < plan.blocks; ++x) {
+            auto block = slice_block(x, plan.blocks, y, plan.splits, splits);
+            assert(block.width >= 3 && block.slice < splits);
+            auto range = tile_range(block.x, block.width, 3);
+            assert(range.item < 3 && range.first < columns);
+            for (unsigned t = range.first; t < columns; t += range.stride)
+                ++visits[block.slice][range.item][t];
+        }
+        for (unsigned k = 0; k < splits; ++k) for (auto& row : visits[k])
+            for (unsigned t = 0; t < columns; ++t) assert(row[t] == 1);
+    }
     // Five blocks divide three M tiles into adjacent ranges of two, two and one.
     unsigned visits[3][7]{};
     for (unsigned block = 0; block < 5; ++block) {
@@ -131,7 +150,7 @@ __global__ void reference_exp(float* values, float limit) {
 // Exact dyadic products keep the reference independent of FP32 association.
 static constexpr uint16_t palette[] = {0, 0x8000, 0x3e80, 0x3f00, 0xbf80, 0x3f80, 0xbf40, 0x4000};
 
-static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_only = false, bool global_table = false, float limit = 2.117f, int G = 8, int N = 135) {
+static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_only = false, bool global_table = false, float limit = 2.117f, int G = 8, int N = 135, int expected_slices = 0, bool misalign = false) {
     const int T = (N + 63) / 64;
     const int K = 16 * G;
     const int top = E == 1 ? 1 : 3, routes = M * top, size = 1 << L;
@@ -212,13 +231,17 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
         prefix[e + 1] = prefix[e] + (offsets[e + 1] + width - 1) / width;
         offsets[e + 1] += offsets[e];
     }
+    if (expected_slices) {
+        assert(routes <= bm && G >= 32 && shape.splits == 4);
+        assert(routed_slices(int64_t(prefix.back()) * T, shape.routed_target, shape.splits) == expected_slices);
+    }
     const int xrows = a_mode == 0 ? M : routes;
     std::vector<uint16_t> x(xrows * K);
     for (auto& v : x) v = palette[gen() % std::size(palette)];
     if (!x.empty()) x.back() = 0x7fc1;
     for (auto& v : weights) v = (1 + gen() % 9) * .0931f;
     // Canaries surround the output. In particular M=0 must leave both intact.
-    const int pad = N % 4 ? 1 : 4;
+    const int pad = misalign || N % 4 ? 1 : 4;
     std::vector<uint16_t> expected(pad + routes * N + 1, 0xdead);
     Buffer<uint16_t> out(expected);
     Buffer<float> ws(scales), rw(weights);
@@ -226,11 +249,18 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
     Buffer<int> off(offsets), sort(sorted), pre(prefix);
     a.w_scale = ws.ptr; a.route_weight = E > 1 && P == 1 ? rw.ptr : nullptr;
     a.x = ax.ptr; a.out = out.ptr + pad;
+    if (misalign) assert(N % 4 == 0 && uintptr_t(a.out) % 8 == 2 && expected_slices > 1);
     if (E > 1) { a.offsets = off.ptr; a.sorted = sort.ptr; a.prefix = pre.ptr; }
     Buffer<float> partials(std::vector<float>(shape.splits == 1 ? 0 : shape.splits * P * routes * N, NAN));
     a.partials = partials.ptr;
     check(launch(a, P, NT, false, nullptr, shape));
     std::vector<std::vector<uint16_t>> results{out.read()};
+    if (expected_slices) {
+        auto raw = partials.read();
+        auto used = expected_slices == 1 ? 0 : int64_t(expected_slices) * P * routes * N;
+        if (used) assert(std::isfinite(raw.front()));
+        assert(std::all_of(raw.begin() + used, raw.end(), [](float v) { return std::isnan(v); }));
+    }
     if (shape.splits > 1) {
         for (int slices : {2, 1}) {
             check(hipMemcpy(out.ptr, expected.data(), expected.size() * sizeof(uint16_t), hipMemcpyHostToDevice));
@@ -373,6 +403,10 @@ int main(int argc, char** argv) {
     for (int n : {132, 135}) for (int p : {1, 2}) {
         exercise(14, 1, p, 1, 1, 0, false, true, INFINITY, 128, n);
         exercise(14, 4, p, 1, 45, p == 1 ? 1 : 0, false, false, INFINITY, 64, n);
+    }
+    for (int p : {1, 2}) {
+        exercise(14, 4, p, 1, 5, p == 1, false, false, INFINITY, 32, 2752, 1);
+        exercise(14, 4, p, 1, 5, p == 1, false, false, INFINITY, 32, 1408, 2, p == 1);
     }
     signed_controls();
     sums();
