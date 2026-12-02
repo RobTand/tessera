@@ -2473,6 +2473,24 @@
     "world_size": 2,
     "platform": "sm_121",
     "receipt": "docs/measurements/tessera-glm53-a4-stub-tp2-world-size-2026-09-15.md",
+    "route_trace_bindings": {
+     "experiments/results/glm53_a4_stub_tp2_route_trace_rank0.json": {
+      "sha256": "98b06898c63298dfc9c75cd05c6ad32f8cc003c2fecf78b793d1fe629db5ae53",
+      "size": 10134
+     },
+     "experiments/results/glm53_a4_stub_tp2_route_trace_rank1.json": {
+      "sha256": "92c116c073b238b060a0474e85b072bb241e1e90fed1e8e1e7fcd5dd31da4374",
+      "size": 10134
+     },
+     "experiments/results/glm53_a4_stub_tp2_kl_arm_route_trace_rank0.json": {
+      "sha256": "c3ae7b61eebc4def08bc5449a713bb0e06b0f656ffdf2f78a07edb49eb4e64ac",
+      "size": 7714
+     },
+     "experiments/results/glm53_a4_stub_tp2_kl_arm_route_trace_rank1.json": {
+      "sha256": "7b739bf6e9dc6c5582830aebe02bb0848172a837ee9c4d21dfa0b9cae9172e24",
+      "size": 7714
+     }
+    },
     "serves": [
      {
       "role": "route_census",

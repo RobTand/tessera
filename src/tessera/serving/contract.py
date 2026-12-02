@@ -102,7 +102,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import stat
+from contextlib import ExitStack
 from functools import lru_cache
 from pathlib import Path
 from types import MappingProxyType
@@ -197,6 +200,7 @@ __all__ = [
     "stock_kernel_override_refusal",
     "route_wire_spelling",
     "validate_serving_contract",
+    "verify_world_size_evidence",
     "ALLOWABLE_RULES",
     "cell_covers_rung",
     "derived_cell_run_tables",
@@ -632,6 +636,12 @@ def cell_runtime_id_suffix(cell: Mapping[str, Any]) -> str:
 #: single-rank KL table.  A repository path, never a box path, for the reason
 #: ``EVIDENCE_RECEIPT_ROOT`` is one (tests/test_contract_is_portable.py).
 WORLD_SIZE_DATA_ROOT = "experiments/results/"
+WORLD_SIZE_TRACE_EMPTY = "must not be empty"
+WORLD_SIZE_TRACE_DUPLICATE = "is named twice"
+WORLD_SIZE_TRACE_BINDING = "requires a sha256 and size binding"
+WORLD_SIZE_TRACE_ESCAPE = "resolves outside the evidence root"
+WORLD_SIZE_TRACE_SIZE = "size mismatch"
+WORLD_SIZE_TRACE_DIGEST = "sha256 mismatch"
 
 #: The one grade a world-size receipt carries.  Its KL compares a checkpoint
 #: with ITSELF at another world size, never with its reference, so it attests
@@ -670,16 +680,76 @@ SINGLE_RANK_KL_EXCESS = ("abs_dlogprob_p50", "abs_dlogprob_p99")
 def _require_data_path(value: Any, where: str) -> str:
     """A repository path under :data:`WORLD_SIZE_DATA_ROOT`, or raise.
 
-    The grammar only, as :func:`_require_receipt_path`: the wheel ships no
-    ``experiments/``, so the file's existence and content are a tree test's
-    business (``tests/test_serving_contract.py``).
+    The wheel ships no ``experiments/``. See :func:`verify_world_size_evidence`
+    for verification of retained bytes.
     """
-    if (not isinstance(value, str) or not value.startswith(WORLD_SIZE_DATA_ROOT)
+    if (not isinstance(value, str) or "\x00" in value or not value.startswith(WORLD_SIZE_DATA_ROOT)
             or len(value) == len(WORLD_SIZE_DATA_ROOT)
             or any(part in ("", ".", "..") for part in value.split("/"))):
         raise ValueError(
             f"{where} must be a repository path under {WORLD_SIZE_DATA_ROOT!r}, got {value!r}")
     return value
+
+
+def _read_world_size_trace(root: Path, trace: str, where: str, size: int) -> bytes:
+    try:
+        resolved = (root / trace).resolve()
+        if not resolved.is_relative_to(root):
+            raise ValueError(f"{where} {WORLD_SIZE_TRACE_ESCAPE}")
+        parts = resolved.relative_to(root).parts
+        # Open the resolved components without following any replacement symlink.
+        with ExitStack() as handles:
+            fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            handles.callback(os.close, fd)
+            for part in parts[:-1]:
+                fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                handles.callback(os.close, fd)
+            leaf = os.open(parts[-1] if parts else ".",
+                           os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+            handles.callback(os.close, leaf)
+            info = os.fstat(leaf)
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError(f"{where} must be a regular file")
+            if info.st_size != size:
+                raise ValueError(f"{where} {WORLD_SIZE_TRACE_SIZE}: expected {size}, got {info.st_size}")
+            with os.fdopen(leaf, "rb", closefd=False) as file:
+                return file.read(size + 1)
+    except (OSError, RuntimeError, OverflowError) as error:
+        raise ValueError(f"{where} cannot read the retained trace: {error}") from error
+
+
+def verify_world_size_evidence(contract: Mapping[str, Any], *,
+                               evidence_root: Path | str) -> dict[str, bytes]:
+    """Validate the contract and return the verified raw bytes by trace path.
+
+    The evidence root is the directory to which receipt paths are relative.
+    Each receipt supplies ``route_trace_bindings`` keyed by trace path.
+    """
+    validate_serving_contract(contract)
+    if not evidence_root:
+        raise ValueError("world-size evidence requires an explicit evidence root")
+    root = Path(evidence_root).resolve()
+    if not root.is_dir():
+        raise ValueError(f"evidence root {root} must be a directory")
+    verified = {}
+    for receipt in contract["tensor_parallel"].get("world_size_receipts", []):
+        bindings = receipt.get("route_trace_bindings", {})
+        for serve in receipt["serves"]:
+            for trace in serve["route_traces"]:
+                where = f"{receipt['id']} {serve['role']} route_traces {trace!r}"
+                binding = bindings.get(trace) if isinstance(bindings, Mapping) else None
+                if (not isinstance(binding, Mapping) or set(binding) != {"sha256", "size"}
+                        or not isinstance(binding["sha256"], str)
+                        or not re.fullmatch(r"[0-9a-f]{64}", binding["sha256"])):
+                    raise ValueError(f"{where} {WORLD_SIZE_TRACE_BINDING}")
+                size = _require_count(binding["size"], f"{where} binding.size", 0)
+                raw = _read_world_size_trace(root, trace, where, size)
+                if len(raw) != size:
+                    raise ValueError(f"{where} {WORLD_SIZE_TRACE_SIZE}: expected {size}, got {len(raw)}")
+                if hashlib.sha256(raw).hexdigest() != binding["sha256"]:
+                    raise ValueError(f"{where} {WORLD_SIZE_TRACE_DIGEST}")
+                verified[trace] = raw
+    return verified
 
 
 def _require_distinct_strings(value: Any, where: str) -> list:
@@ -761,14 +831,13 @@ def _validate_world_size_receipt(receipt: Any, where: str, platforms: Mapping[st
                                  declared_units: set) -> None:
     """One two-rank (or wider) receipt: the serves, their traces, the KL.
 
-    Every value a consumer could gate on is checked for its grammar here; that
-    the named files exist and that ``executed_units`` is what the traces in
-    them actually executed is a tree test's business, because the wheel ships
-    neither ``docs/`` nor ``experiments/``.
+    This check uses only the packaged grammar. Qualification uses
+    :func:`verify_world_size_evidence` before it reads the contents of a trace.
     """
     _require_keys(receipt, where,
                   required={"id", "world_size", "platform", "receipt", "serves",
-                            "executed_units", "single_rank_kl", "grade"})
+                            "executed_units", "single_rank_kl", "grade"},
+                  optional={"route_trace_bindings"})
     if not isinstance(receipt["id"], str) or not re.fullmatch(r"[a-z0-9_]+", receipt["id"]):
         raise ValueError(f"{where}.id must be a lower-case identifier, got {receipt['id']!r}")
     world = _require_count(receipt["world_size"], f"{where}.world_size", 2)
@@ -779,7 +848,6 @@ def _validate_world_size_receipt(receipt: Any, where: str, platforms: Mapping[st
     serves = receipt["serves"]
     if not isinstance(serves, list) or not serves:
         raise ValueError(f"{where}.serves must be a non-empty list of serve records")
-    traces_seen: set = set()
     for j, serve in enumerate(serves):
         at = f"{where}.serves[{j}]"
         _require_keys(serve, at, required={"role", "image", "tessera_tree", "hosts", "flags",
@@ -804,15 +872,17 @@ def _validate_world_size_receipt(receipt: Any, where: str, platforms: Mapping[st
                 f"{at}.flags ask for tensor_parallel_size {asked or 'nothing'}, and this receipt "
                 f"covers a world of {world}: a serve record must be the serve at that world")
         traces = serve["route_traces"]
+        if traces == []:
+            raise ValueError(f"{at}.route_traces {WORLD_SIZE_TRACE_EMPTY}")
         if not isinstance(traces, list) or len(traces) != world:
             raise ValueError(
                 f"{at}.route_traces must name one route trace per rank, {world} of them, "
                 f"got {traces!r}")
+        traces_seen: set[str] = set()
         for k, trace in enumerate(traces):
             _require_data_path(trace, f"{at}.route_traces[{k}]")
             if trace in traces_seen:
-                raise ValueError(f"{at}.route_traces[{k}] {trace!r} is named twice; each rank of "
-                                 "each serve writes its own trace")
+                raise ValueError(f"{at}.route_traces[{k}] {trace!r} {WORLD_SIZE_TRACE_DUPLICATE}")
             traces_seen.add(trace)
     executed = _require_distinct_strings(receipt["executed_units"], f"{where}.executed_units")
     undeclared = sorted(set(executed) - declared_units)

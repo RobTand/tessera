@@ -16,6 +16,7 @@ Tessera bytes, so the table travels inside it and a producer reads it through
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -25,6 +26,7 @@ import pytest
 from glm_nightly_cells import NIGHTLY_RUNGS, NIGHTLY_RUNTIME, nightly_id
 from withdrawn_cells import withdrawn_cells, withdrawn_v38_cells, withdrawn_v39_cells
 
+from tessera.serving import contract as serving_contract
 from tessera.serving.contract import (
     CENSUS_PHASE_REGIMES,
     CONTRACT_SCHEMA,
@@ -1571,6 +1573,98 @@ def test_a_serve_needs_one_route_trace_per_rank(contract):
         validate_serving_contract(bad)
 
 
+@pytest.fixture
+def retained_traces(contract, tmp_path):
+    candidate = copy.deepcopy(contract)
+    receipt = candidate["tensor_parallel"]["world_size_receipts"][0]
+    receipt["route_trace_bindings"] = bindings = {}
+    root = tmp_path / "evidence"
+    raw_by_path = {}
+    for serve in receipt["serves"]:
+        for trace in serve["route_traces"]:
+            raw = trace.encode()
+            path = root / trace
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(raw)
+            bindings[trace] = {"sha256": hashlib.sha256(raw).hexdigest(), "size": len(raw)}
+            raw_by_path[trace] = raw
+    return candidate, receipt, root, raw_by_path
+
+
+def test_world_size_receipt_shared_trace_between_serves(retained_traces):
+    contract, receipt, root, raw_by_path = retained_traces
+    first, second = (serve["route_traces"] for serve in receipt["serves"])
+    unused, second[0] = second[0], first[0]
+    del receipt["route_trace_bindings"][unused]
+    del raw_by_path[unused]
+    grammar_only = copy.deepcopy(contract)
+    del grammar_only["tensor_parallel"]["world_size_receipts"][0]["route_trace_bindings"]
+    validate_serving_contract(grammar_only)
+    assert serving_contract.verify_world_size_evidence(contract, evidence_root=root) == raw_by_path
+
+
+def test_world_size_receipt_grammar_without_evidence_files(retained_traces):
+    contract, _, root, raw_by_path = retained_traces
+    for trace in raw_by_path:
+        (root / trace).unlink()
+    assert validate_serving_contract(contract) is None
+
+
+@pytest.mark.parametrize("defect,reason", [
+    ("changed_bytes", "WORLD_SIZE_TRACE_DIGEST"),
+    ("wrong_digest", "WORLD_SIZE_TRACE_DIGEST"),
+    ("wrong_size", "WORLD_SIZE_TRACE_SIZE"),
+    ("outside_symlink", "WORLD_SIZE_TRACE_ESCAPE"),
+    ("missing_binding", "WORLD_SIZE_TRACE_BINDING"),
+])
+def test_world_size_receipt_refuses_unverified_trace(retained_traces, defect, reason):
+    contract, receipt, root, raw_by_path = retained_traces
+    verify = serving_contract.verify_world_size_evidence
+    assert verify(contract, evidence_root=root) == raw_by_path
+    trace = receipt["serves"][0]["route_traces"][0]
+    raw = raw_by_path[trace]
+    binding = receipt["route_trace_bindings"][trace]
+    if defect == "changed_bytes":
+        (root / trace).write_bytes(bytes([raw[0] ^ 1]) + raw[1:])
+    elif defect == "wrong_digest":
+        binding["sha256"] = "0" * 64
+    elif defect == "wrong_size":
+        binding["size"] += 1
+    elif defect == "outside_symlink":
+        outside = root.parent / "outside.json"
+        outside.write_bytes(raw)
+        (root / trace).unlink()
+        (root / trace).symlink_to(outside)
+    else:
+        del receipt["route_trace_bindings"][trace]
+    message = getattr(serving_contract, reason)
+    with pytest.raises(ValueError, match=rf"{re.escape(trace)}.*{re.escape(message)}"):
+        verify(contract, evidence_root=root)
+
+
+@pytest.mark.parametrize("defect,reason", [
+    ("empty", "WORLD_SIZE_TRACE_EMPTY"),
+    ("duplicate", "WORLD_SIZE_TRACE_DUPLICATE"),
+    ("traversal", None),
+])
+def test_world_size_receipt_trace_path_grammar(contract, defect, reason):
+    candidate = copy.deepcopy(contract)
+    traces = candidate["tensor_parallel"]["world_size_receipts"][0]["serves"][0]["route_traces"]
+    if defect == "empty":
+        traces.clear()
+    elif defect == "duplicate":
+        traces[1] = traces[0]
+    else:
+        traces[0] = "experiments/results/../../outside.json"
+    field = "route_traces"
+    if traces:
+        field += rf".*{re.escape(traces[0])}"
+    if reason:
+        field += rf".*{re.escape(getattr(serving_contract, reason))}"
+    with pytest.raises(ValueError, match=field):
+        validate_serving_contract(candidate)
+
+
 def test_a_typed_excess_that_the_arms_do_not_derive_is_refused(contract):
     bad = _mutated(contract, lambda c: c["tensor_parallel"]["world_size_receipts"][0]
                    ["single_rank_kl"]["excess_over_control"].__setitem__("abs_dlogprob_p50", 1.0))
@@ -1611,19 +1705,24 @@ def test_every_file_a_world_size_receipt_names_is_in_the_tree(contract):
         assert missing == [], f"{receipt['id']} names files that are not here: {missing}"
 
 
-def test_executed_units_are_what_every_rank_of_every_serve_traced(contract):
+def test_executed_units_are_what_every_rank_of_every_serve_traced(contract, tmp_path):
     """Each attested unit appears in every trace of its named receipt."""
-    import hashlib
-
     from tessera.serving.contract import PAYLOAD_FAMILY_BY_ROUTE
 
     units = contract["tensor_parallel"]["units"]
+    for receipt in _world_size_receipts(contract).values():
+        for serve in receipt["serves"]:
+            for path in serve["route_traces"]:
+                staged = tmp_path / path
+                staged.parent.mkdir(parents=True, exist_ok=True)
+                staged.write_bytes((_REPO / path).read_bytes())
+    verified = serving_contract.verify_world_size_evidence(contract, evidence_root=tmp_path)
     for name, receipt in _world_size_receipts(contract).items():
         receipt_text = (_REPO / receipt["receipt"]).read_text(encoding="utf-8")
         per_rank = []
         for serve in receipt["serves"]:
             for path in serve["route_traces"]:
-                raw = (_REPO / path).read_bytes()
+                raw = verified[path]
                 trace = json.loads(raw)
                 assert trace["schema"] == "tessera.route_trace/1", path
                 per_rank.append({PAYLOAD_FAMILY_BY_ROUTE[e["policy"].partition(":")[0]]

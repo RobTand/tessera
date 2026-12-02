@@ -7481,6 +7481,16 @@ a no-Tessera control TP2 vs TP1, a single-rank floor -- with the quantized
 arm's excess over the control derived from the metrics, not typed; and the
 grade, which may only be `route_only`, because every arm compares a
 checkpoint with itself at another world size and never with its reference.
+
+The packaged validator checks the receipt grammar without opening evidence files.
+For qualification, `contract.verify_world_size_evidence` requires an explicit
+root for the repository paths. The receipt's `route_trace_bindings` supplies
+the SHA-256 and byte count for each path. The verifier returns the bytes it
+checked so the caller can read the trace without reopening the file.
+It refuses any path that resolves outside the root, including through a symlink.
+Each serve must list a distinct trace path for each rank. Two serves can share
+a path if the bytes match the binding for each serve.
+
 The receipt is `docs/measurements/tessera-glm53-a4-stub-tp2-world-size-2026-09-15.md`
 (the A4 excess over the BF16 control is 4.26x at the median shared-id
 |d logprob| and 1.11x at the p99, tessera#514). **Read that excess as a
