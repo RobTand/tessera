@@ -11,7 +11,7 @@ The hosted gate's own files stay the sources of truth:
 - `tools/ci/gate_quarantine.json` holds the node-level quarantine.
 - `tools/ci/gate_flaky.json` names recorded retry nodes. Its referenced test files are shared data inputs because the collection plugin validates every file before collecting an assignment.
 - `tools/ci/gate_budget.json` sets per-test budgets.
-- `tools/ci/gate_durations.json` gives per-file times; a file over 40 s is split into Bazel test shards.
+- `tools/ci/gate_durations.json` gives file times by lane and node times where measured.
 
 Bazel disables pytest plugin autoload. It loads `gate_collect` and `pytest_timeout` explicitly. The hosted xdist runner also loads `xdist.plugin`.
 
@@ -19,8 +19,21 @@ When Bazel sets `TEST_UNDECLARED_OUTPUTS_DIR`, the runner loads a pytest plugin 
 It writes `test.outputs/tl3b_outcomes.json` with the selected nodes' native outcomes, reasons, timings, and raw pytest exit code.
 An empty shard records pytest exit 5. A missing snapshot marks the receipt incomplete.
 
-Bazel assigns tests that request the same module fixture during collection (or carry the same `xdist_group` mark) to one shard. Tests that bridge two module fixtures or groups connect their consumers into one component.
-Bazel assigns connected components to shards in turn before it assigns individual tests.
+Bazel and hosted xdist keep consumers of a module fixture or an `xdist_group` mark together.
+A test that uses two fixtures or marks joins their consumers into one component.
+
+The generator requests one shard per 40 seconds of file time, rounded up, with a maximum of eight.
+It caps this count when the source gives an upper bound on independent components.
+It counts test methods and functions, literal parameter lists, shared fixture requests and group marks.
+Dynamic collection and node quarantine keep the duration-based count when the generator cannot prove a bound.
+
+Each sharded target receives its own scheduling data with its budget argument.
+The collector sums node estimates for each component and assigns the longest component to the least loaded shard first.
+Equal costs use collection order. Equal loads use the shard with fewer components, then the lower shard index.
+The generator reads node times from that lane and file in `gate_durations.json`.
+Unmeasured nodes use the median of the available times for that file.
+If only slow-node budgets are available, the collector uses the node limits and the default limit as cost estimates.
+Without node estimates, it assigns components in turn. The runner checks each node against its original budget.
 
 ## Running tests
 
