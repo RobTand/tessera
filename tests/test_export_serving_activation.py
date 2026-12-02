@@ -1,6 +1,7 @@
 """One activation choice per served module, with the same frozen weights."""
 import hashlib
 import json
+from functools import partial
 
 import pytest
 torch = pytest.importorskip("torch")
@@ -63,6 +64,7 @@ def test_unbacked_activation_export(tmp_path, monkeypatch, grid, rung, operator,
     plan = tmp_path / "plan.json"
     plan.write_text(json.dumps({target: {"grid": grid, "q256": rung, "activation_contract": operator}}))
     out = tmp_path / "out"
+    monkeypatch.setattr(export, "encode_linear_planes", partial(export.encode_linear_planes, scale_refit=0))
     monkeypatch.setattr(export, "output_partitions", lambda census, name: [256])
     monkeypatch.setattr("sys.argv", ["export", str(tmp_path), str(out), "--plan-json", str(plan),
                                     "--device", "cpu", "--allow-unrouted",

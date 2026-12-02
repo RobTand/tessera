@@ -475,7 +475,9 @@ def per_rank_fit_items(*, tp_size: int, routed_bytes_by_rank, mtp_duplicate_byte
                  "descriptors, the expert inverse and class counters); "
                  "mtp_draft_embed_head_duplicate_bytes is the MTP draft's own rank-local "
                  "embed_tokens + lm_head (0 when the config declares no draft layers). "
-                 "dense_static_input_scale_bytes counts the replicated dense NVFP4 input scales. The other dense tensors and passthrough tensors are outside this sum."),
+                 "dense_static_input_scale_bytes counts one replicated 4-byte input scale per static NVFP4 module. "
+                 "Each dense module already includes its scale in resident_bytes_resident_mode. "
+                 "This per-rank sum excludes other dense tensors and passthrough tensors."),
     }
 
 

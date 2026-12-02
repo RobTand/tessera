@@ -6731,7 +6731,7 @@ operators for each quantized family. A format lists compatible IDs in `activatio
 The v72 reader also checks each activation field that an older document supplies.
 The format's singular `activation_contract` field selects the legacy default. A platform lists its implemented IDs by family.
 The operator registry and `supported_quant_methods` describe compatibility.
-Serving admission requires a matching qualification cell.
+A serving qualification claim requires a matching cell.
 The BF16 route passes its input through unchanged. The registry lists only quantized operators.
 The identity pass-through has the ID `bf16_unquantized`.
 
@@ -6749,7 +6749,7 @@ requires `--allow-unserveable`. The manifest records the target, operator ID and
 reason in `serving_gate.unserveable_overrides`.
 The exporter writes the resolved ID into the module manifest and the config group.
 The loader supplies the family's legacy ID when an older scheme omits the field.
-The compile identity records the operator for each checkpoint target.
+The compile identity includes the SHA-256 digest of the sorted mapping from checkpoint targets to activation operators.
 
 A checkpoint that selects either T2 operator uses the vLLM quantization method
 `tessera_activation_v1`. T1-only checkpoints use `tessera`. vLLM registers both

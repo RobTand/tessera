@@ -2482,11 +2482,8 @@ def main():
                          "encoded, and stamped into the manifest as requires_lanes so the "
                          "census requires it off the bytes. Repeatable.")
     ap.add_argument("--allow-unserveable", action="store_true",
-                    help="write wires this plugin build publishes no decode for (see check_recipe). "
-                         "The checkpoint is then a RESEARCH artifact that will not load under this "
-                         "plugin; every refusal is stamped verbatim into the manifest's "
-                         "serving_gate block. Admission depends on the selected recipe's "
-                         "published runtime contract, including BF16 recipes.")
+                    help="write research checkpoints with an unsupported wire or activation operator. "
+                         "The manifest records each refusal in serving_gate.unserveable_overrides.")
     args = ap.parse_args()
     if bool(args.cached_producer_package) != bool(args.cached_producer_source_sha256):
         ap.error("historical cached producer package and source SHA256 must be paired")
