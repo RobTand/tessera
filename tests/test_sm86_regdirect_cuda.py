@@ -89,7 +89,7 @@ def test_identity_reaches_every_k_column(a_mode):
 
 
 @pytest.mark.parametrize("m,pair", [(m, None) for m in (1, 4, 8, 16, 64, 128)] +
-                         [(4, pair) for pair in PAIRS] + [(16, (2, 5)), (64, (2, 5))])
+                         [(4, pair) for pair in PAIRS] + [(m, (2, 5)) for m in (1, 16, 64)])
 @pytest.mark.parametrize("experts", [1, 3])
 @pytest.mark.parametrize("mode,mul", [(0, False), (2, False), (2, True)])
 @pytest.mark.parametrize("a_mode", ["fp16", "e4m3", "two-term"])
@@ -138,6 +138,29 @@ def test_integer_products_against_fp64(m, pair, experts, mode, mul, a_mode):
     for splits in (*range(1, weight.ks + 1), None):
         out = rd.forward(weight, xbuf, splits=splits, **args)
         assert torch.equal(out.cpu().view(torch.int16), expected.view(torch.int16))
+
+
+def test_singleton_row_exceeds_capacity(monkeypatch):
+    from unittest.mock import Mock
+    from tessera import sm86_regdirect as rd
+
+    weight, decoded, _ = case(0, 2, (2, 5))
+    routes = rd.routes(torch.tensor([[0, 1]]), 2, device="cuda")
+    x = with_zero_row(torch.ones(1, decoded.size(-1), device="cuda", dtype=torch.float16))
+    launch = Mock(wraps=rd._launch)
+    monkeypatch.setattr(rd, "_launch", launch)
+    expected = rd.forward(weight, x, routing=routes, a_mode="fp16")
+    assert launch.call_args.args[-1] == weight.ks
+
+    capacity = rd._capacity
+
+    def oversized(device, mode, rt, fp16, routed, extended, single_ks=0):
+        return 0 if single_ks else capacity(device, mode, rt, fp16, routed, extended)
+
+    monkeypatch.setattr(rd, "_capacity", oversized)
+    actual = rd.forward(weight, x, routing=routes, a_mode="fp16")
+    assert launch.call_args.args[-1] == 0
+    assert torch.equal(actual, expected)
 
 
 def test_launch_refusals():
