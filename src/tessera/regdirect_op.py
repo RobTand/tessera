@@ -1,11 +1,9 @@
 """The register-direct routed MoE as one opaque Torch operation (stage 1; not selected).
 
 ``tessera::routed_regdirect_classes`` is the explicit argument list of the register-direct
-kernel behind ``routed_class_dispatch``.  Every tensor the kernel reads or writes is an
-argument: each mode's nine weight planes (``regdirect_routed.PAYLOAD_FIELDS`` without the
-scratch) and each mode's two mutable scratch tensors, which ``mutates_args`` declares.  The
-resource registry holds only streams, events and the tensor-free binding
-(``routed_fused._make_dispatch_resources``); it owns no weight and no scratch.
+kernel behind ``routed_class_dispatch``. Each mode supplies nine read-only weight planes.
+The two scratch lists remain in the call signature for existing callers. Each launch allocates
+its own workspace on its CUDA stream. The resource registry holds streams, events and the binding.
 
 The flow is the LUT class operation's (``serving.native_window._routed_window_classes``):
 gate/up with the SwiGLU epilogue at sorted route positions, the activation quantizer, down with
@@ -26,7 +24,7 @@ import torch
 TOKEN_SUM_LIBRARY = "e4m3mma"
 
 
-@torch.library.custom_op("tessera::routed_regdirect_classes", mutates_args=("gate_up_scratch", "down_scratch"))
+@torch.library.custom_op("tessera::routed_regdirect_classes", mutates_args=())
 def routed_regdirect_classes(
     x: torch.Tensor, expert_ids: torch.Tensor, routing_weights: torch.Tensor, shared: Optional[torch.Tensor],
     gate_up_planes: List[torch.Tensor], down_planes: List[torch.Tensor],
@@ -37,17 +35,21 @@ def routed_regdirect_classes(
     """One routed MoE forward on the register-direct kernel.
 
     ``*_planes``: wire, expert_word0, hist, expert_hist0, rate, kperm, table, wscale, zeros.
-    ``*_scratch``: part (fp32 K-part partials), arrive (int32 self-resetting counters).
+    ``*_scratch``: accepted for callers that supply the original argument list.
     """
     from . import regdirect_routed as rr
     from . import routed_class_dispatch
     from . import routed_fused as rf
+    from .errors import GrammarError
 
+    if expert_ids.dim() != 2 or routing_weights.shape != expert_ids.shape:
+        raise GrammarError("expert_ids and routing_weights must share [T, top_k]")
+    if input_weight and expert_ids.shape[1] != 1:
+        raise GrammarError("apply_router_weight_on_input is only implemented for topk=1")
     tokens = expert_ids.shape[0]
     resources = rf.resolve_dispatch_resources(resource_key)
     kernel = resources.kernel
-    parameters = {"regdirect": {0: tuple(gate_up_planes) + tuple(gate_up_scratch),
-                                2: tuple(down_planes) + tuple(down_scratch)}}
+    parameters = {"regdirect": {0: gate_up_planes, 2: down_planes}}
     hidden = int(down_planes[rr.PAYLOAD_FIELDS.index("wscale")].shape[2])
     inter = int(gate_up_planes[rr.PAYLOAD_FIELDS.index("wscale")].shape[2])
     if input_weight:
@@ -85,8 +87,10 @@ def bind(parameters: dict, kernel, device) -> tuple:
     """The operation's argument groups for one layer from :func:`regdirect_routed.build_layer`:
     ``(gate_up_planes, down_planes, gate_up_scratch, down_scratch, resources, resource_key)``.
     The caller keeps ``resources`` alive (the registry holds it weakly) for the layer's life."""
+    from . import regdirect_routed as rr
     from . import routed_fused as rf
     payload = parameters["regdirect"]
     resources = rf._make_dispatch_resources(torch.device(device), kernel)
-    return (list(payload[0][:-2]), list(payload[2][:-2]), list(payload[0][-2:]), list(payload[2][-2:]),
+    n = len(rr.PAYLOAD_FIELDS)
+    return (list(payload[0][:n]), list(payload[2][:n]), [], [],
             resources, rf._retain_dispatch_resources(resources))
