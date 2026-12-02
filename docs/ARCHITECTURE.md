@@ -7332,7 +7332,7 @@ Batch and incremental expert stacking check the same seven source planes before 
 The incremental axis also checks a joined LUT before replacing its slot.
 The five public window operators pass the Negative dispatch key through to their implementations.
 This keeps sign handling inside the opaque operator during full-graph compilation.
-They resolve numeric activations, value tables and row scales. Direct FP8 tile decode also checks its packed code table.
+They resolve activations before casts, value tables before kernel reads, and row scales before multiplication. Direct FP8 tile decode also checks its packed code table.
 Selected-expert decode retains the groups it validates for every launch chunk.
 Wire packers check the destination against the original input views before word preparation.
 A destination may use a gap between strided input elements. It cannot overlap any occupied byte.

@@ -718,11 +718,11 @@ def _gemv_impl(x, plane_words, offsets, rates, initial, value_table, row_scale, 
     out = torch.zeros((m, rows), dtype=torch.float32, device=x.device)
     require_physical(plane_words=plane_words, offsets=offsets, rates=rates, initial=initial)
     _gemv_kernel[(triton.cdiv(rows, lanes * _VEC), split)](
-        x.resolve_neg(), plane_words, offsets, rates, initial, value_table.resolve_neg(), out, rows, cols, m,
+        x.resolve_neg().contiguous(), plane_words, offsets, rates, initial, value_table.resolve_neg(), out, rows, cols, m,
         window=window_bits, LANES=lanes, VEC=_VEC, MBLK=mblk, KB=kb, SPLIT=split,
         num_warps=(_WARPS if warps is None else warps),
     )
-    return out.mul_(row_scale.reshape(rows))
+    return out.mul_(row_scale.resolve_neg().reshape(rows))
 
 
 # --- the ops ----------------------------------------------------------------
@@ -854,7 +854,7 @@ def window_gemv(
             "the register accumulator past what the launch holds; decode the tile and "
             "run the GEMM (window_linear does this on its own)"
         )
-    return _gemv_impl(x.contiguous(), plane_words, offsets, rates, initial, value_table,
+    return _gemv_impl(x, plane_words, offsets, rates, initial, value_table,
                       row_scale, int(rows), int(cols), int(window_bits), int(max_rate))
 
 
@@ -909,7 +909,7 @@ def window_linear(
     """
     require_physical(code_table=code_table)
     orig = x.shape
-    x2 = x.reshape(-1, int(cols))
+    x2 = x.resolve_neg().reshape(-1, int(cols))
     if x2.dtype != torch.bfloat16:
         x2 = x2.to(torch.bfloat16)
     if 0 < x2.shape[0] <= min(int(gemv_max), GEMV_MAX_M):
@@ -921,7 +921,7 @@ def window_linear(
         a_q, a_scale = _fp8_per_token(x2.contiguous())
         y = torch._scaled_mm(
             a_q, tile.view(torch.float8_e4m3fn).t(),
-            scale_a=a_scale, scale_b=row_scale.view(1, int(rows)),
+            scale_a=a_scale, scale_b=row_scale.resolve_neg().view(1, int(rows)),
             out_dtype=torch.bfloat16,
         )
     return y.reshape(*orig[:-1], int(rows))
@@ -959,7 +959,7 @@ def window_value_linear(
     Neither branch adds a per-weight BF16 conversion.
     """
     orig = tuple(x.shape)
-    x2 = x.reshape(-1, int(cols))
+    x2 = x.resolve_neg().reshape(-1, int(cols))
     if x2.shape[0] <= int(gemv_max):
         y = window_gemv(x2.contiguous(), plane_words, offsets, rates, initial,
                         value_table, row_scale, rows, cols, window_bits, max_rate)
@@ -967,7 +967,7 @@ def window_value_linear(
         tile = decode_value_tile(plane_words, offsets, rates, initial, value_table,
                                  rows, cols, window_bits, max_rate)
         y = torch.matmul(x2.to(torch.float32), tile.t().to(torch.float32))
-        y = y * row_scale.to(torch.float32).reshape(1, int(rows))
+        y = y * row_scale.resolve_neg().to(torch.float32).reshape(1, int(rows))
     return y.to(value_table.dtype).reshape(*orig[:-1], int(rows))
 
 
