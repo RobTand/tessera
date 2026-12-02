@@ -25,3 +25,11 @@ MOE_GROUP_SHARDS: dict[str, tuple[str, ...]] = {"w13": ("w1", "w3"), "w2": ("w2"
 #: never a second literal: the members of a group are exactly the shards the
 #: runtime loads into it.
 MOE_GROUP_ROLES: dict[str, int] = {g: len(s) for g, s in MOE_GROUP_SHARDS.items()}
+
+ROUTED_UNIT_ASSIGNMENT = {
+    "schema": "tessera.routed-unit-assignment.v1",
+    "plannable_unit": "expert_projection",
+    "plan_field": "unit_q256",
+    "q256_spelling": "int_or_per_role_or_expert_role_matrix",
+    "production_admission": "requires_lane_qualification",
+}

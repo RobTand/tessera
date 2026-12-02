@@ -46,7 +46,6 @@ from __future__ import annotations
 import argparse
 import json
 from contextlib import redirect_stdout
-import re
 import subprocess
 import sys
 from typing import Any, Callable, Mapping
@@ -54,7 +53,8 @@ from typing import Any, Callable, Mapping
 from tessera.dev_mode import dev_mode_enabled, seal_check
 from tessera.image_metadata import (
     CENSUS_DECLARATION_ENV, CENSUS_IMAGE_ENV, DECLARATION_SCHEMA,
-    DECLARATION_SOURCE, RuntimeImageError, declared_reference,
+    DECLARATION_SOURCE, RuntimeImageError, _DIGEST_REFERENCE, declared_reference,
+    parse_reference,
 )
 __all__ = [
     "CENSUS_DECLARATION_ENV",
@@ -72,18 +72,9 @@ __all__ = [
     "require_pinned",
 ]
 
+
 #: Where the one literal lives.  Read, never copied.
 PIN_CONTRACT_FIELD = ("versions", "default_serve_image")
-
-#: A pull reference that names *bytes*: ``repo/name@sha256:<64 hex>``.
-#: A tag reference does not match, which is the entire point of the pin.
-_DIGEST_REFERENCE = re.compile(
-    r"^(?P<repository>[a-z0-9][a-z0-9._/-]*[a-z0-9])@(?P<digest>sha256:[0-9a-f]{64})$")
-
-#: A tag reference, for naming what was found when the pin is malformed.
-_TAG_REFERENCE = re.compile(
-    r"^(?P<repository>[a-z0-9][a-z0-9._/-]*[a-z0-9])(?::(?P<tag>[\w][\w.-]*))?$")
-
 
 # -------------------------------------------------------------- the pin ---
 
@@ -113,21 +104,6 @@ def pinned_reference(contract: Mapping[str, Any] | None = None) -> str:
             "is a name upstream can repoint, not a pin.",
             {"refused": True, "reason": "pin_not_a_digest", "pinned": node})
     return node
-
-
-def parse_reference(reference: str) -> tuple[str, str | None, str | None]:
-    """``(repository, tag, digest)`` for a pull reference; tag/digest may be None.
-
-    An unparsable reference yields ``(reference, None, None)`` rather than
-    raising: the caller's job is to decide whether the *pinned* repository is
-    involved, and an image name this does not understand is definitionally not
-    the pinned one.
-    """
-    if (m := _DIGEST_REFERENCE.match(reference)):
-        return m.group("repository"), None, m.group("digest")
-    if (m := _TAG_REFERENCE.match(reference)):
-        return m.group("repository"), m.group("tag"), None
-    return reference, None, None
 
 
 # ------------------------------------------------------------ inspection ---

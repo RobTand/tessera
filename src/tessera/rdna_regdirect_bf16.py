@@ -249,7 +249,7 @@ def dump(weight):
 
 def _route_index(expert_ids, routing_weights, experts, *, capture):
     import torch
-    from .routed_fused import _item_off, _routing_tables
+    from .routed_class_dispatch import _item_off, _routing_tables
 
     # A sentinel bin keeps invalid indices out of the scatter operation.
     ids = expert_ids.masked_fill((expert_ids < 0) | (expert_ids >= experts), experts)

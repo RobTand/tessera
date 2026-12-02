@@ -768,7 +768,7 @@ def test_the_dense_launch_table_is_the_launch_apply_makes(monkeypatch):
     dense launches beside the native GEMM while ``apply`` made only the GEMM.
     """
     pytest.importorskip("torch")
-    from tessera.serving import bf16_route, fp8_route, scheme, telemetry
+    from tessera.serving import bf16_route, dispatch_spec, fp8_route, scheme, telemetry
     from tessera.serving.scheme import (FUSED_WINDOW_DENSE_SYMBOL, STRUCTURE_DENSE,
                                         TESSERA_BF16, TESSERA_FP8, WINDOW_GEMM_SYMBOL,
                                         launch_pairs)
@@ -809,12 +809,12 @@ def test_the_dense_launch_table_is_the_launch_apply_makes(monkeypatch):
     # ...and it BITES.  Put back a launch no ``apply`` makes -- the shape the
     # table was in before this commit -- and the check fails.  The DRIVER is
     # mutated; nothing about ``DENSE_LAUNCH`` or the assertion above moves.
-    revived = dict(scheme.ROUTE_LAUNCHES)
-    revived[TESSERA_FP8] = scheme.ROUTE_LAUNCHES[TESSERA_FP8] + (
+    revived = dict(dispatch_spec.ROUTE_LAUNCHES)
+    revived[TESSERA_FP8] = dispatch_spec.ROUTE_LAUNCHES[TESSERA_FP8] + (
         {"symbol": "torch._scaled_mm", "decoder": "torch_window",
          "regimes": ("batch", "decode"), "modes": ("resident", "streamed"),
          "lane": None, "structures": (STRUCTURE_DENSE,), "when_lane_absent": True},)
-    monkeypatch.setattr(scheme, "ROUTE_LAUNCHES", revived)
+    monkeypatch.setattr(dispatch_spec, "ROUTE_LAUNCHES", revived)
     assert launch_pairs(TESSERA_FP8, structure=STRUCTURE_DENSE,
                         include_experimental=True) != set(fp8_route.DENSE_LAUNCHES)
 
@@ -956,7 +956,7 @@ def test_a_reminted_cell_id_names_its_image_and_rung(contract):
 
 def test_every_cell_retains_its_attested_launch_identity(contract):
     """Historical receipts do not claim current class execution."""
-    from tessera.serving.contract import cell_executes, cell_residency_modes
+    from tessera.serving.contract import cell_residency_modes
     from tessera.serving.scheme import qualification_launch_pairs
 
     by_family = {"TESSERA_E2M1_K2": "TESSERA_NVFP4", "TESSERA_E4M3_K1": "TESSERA_FP8",
@@ -1461,15 +1461,15 @@ def test_a_new_dispatch_structure_is_not_attested_without_a_served_cell(
         contract, monkeypatch):
     """Dispatch capability cannot mint an attestation by itself.
 
-    A structure enters ``scheme.STRUCTURES`` when this build can execute it;
+    A structure enters ``dispatch_spec.STRUCTURES`` when this build can execute it;
     it enters ``lane_eligibility.structures`` only when a published cell says
     which served receipt covers it.  Growing the former must therefore leave
     the latter fail-closed until that cell exists.
     """
-    from tessera.serving import scheme
+    from tessera.serving import dispatch_spec
 
     future = "future_dispatch_structure"
-    monkeypatch.setattr(scheme, "STRUCTURES", (*scheme.STRUCTURES, future))
+    monkeypatch.setattr(dispatch_spec, "STRUCTURES", (*dispatch_spec.STRUCTURES, future))
     bad = _mutated(
         contract, lambda c: c["lane_eligibility"]["structures"].append(future))
 

@@ -64,13 +64,13 @@ def route(expert_ids, routing_weights, experts):
     """Choose tile widths from the largest live expert once per routing table."""
     from dataclasses import replace
     import torch
-    from .routed_fused import _item_off, _routing_tables
+    from .routed_class_dispatch import _item_off, _routing_tables
 
     experts = _count(experts, "experts")
     if experts < 1:
         raise GrammarError("RDNA experts must be positive")
     # Count invalid IDs in a sentinel bin so out-of-range indices never reach
-    # counts.scatter_add_ in routed_fused._routing_tables (which would abort the GPU context).
+    # counts.scatter_add_ in routed_class_dispatch._routing_tables (which would abort the GPU context).
     # CPU and eager CUDA (>16 routes) raise a named GrammarError; captured and short CUDA
     # routes check the sentinel with _assert_async.
     safe = expert_ids

@@ -13,7 +13,6 @@ new serving contract row. Unsupported classes and unavailable native builds
 refuse; no feature switch selects a second routed implementation.
 
 
-
 THE DENSE CASE (contract v43).  A dense window Linear is the E = 1, top_k = 1,
 unweighted case of the down projection, and the same kernel serves it: one
 launch per role of a merged Linear (``routed_fused_kernel<FP8, 2, DENSE>``),
@@ -53,13 +52,15 @@ import functools
 import glob as _glob
 import logging
 import os
-import threading
-import weakref
 
 import torch
 
 from .errors import GrammarError
 from .window_geometry import TILE_ROWS
+from .routed_class_dispatch import (
+    RoutedWindowKernel, _DispatchResources, _make_dispatch_resources,
+    _retain_dispatch_resources, _routing_tables, resolve_dispatch_resources as resolve_dispatch_resources,
+)
 
 __all__ = [
     "ENV_E4M3_MMA",
@@ -98,8 +99,6 @@ __all__ = [
 ]
 
 log = logging.getLogger(__name__)
-
-
 
 
 #: ``TESSERA_DENSE_FUSED=0`` keeps the Triton ``tessera::window_gemm_dense``
@@ -1039,57 +1038,6 @@ def projection_tables(bundle) -> "tuple[torch.Tensor, torch.Tensor, int, int]":
             pair_tile_words(pair), slot_words_for_pair(pair))
 
 
-@dataclasses.dataclass(frozen=True)
-class _Routing:
-    offsets: torch.Tensor      # [E + 1] int32
-    flat_sorted: torch.Tensor  # [P] int32
-    rw_sorted: torch.Tensor    # [P] fp32
-    prefixes: dict[int, torch.Tensor]  # Each declared width: [E + 1] int32
-    tokens: int
-    top_k: int
-
-    @property
-    def routes(self) -> int:
-        return self.tokens * self.top_k
-
-    def superblocks(self, bm: int) -> torch.Tensor:
-        """Return the absolute prefix for a bound-kernel superblock width."""
-        try:
-            return self.prefixes[bm]
-        except KeyError:
-            raise GrammarError(f"no {bm}-route superblock offsets for this step") from None
-
-
-def _item_off(counts: torch.Tensor, bm: int) -> torch.Tensor:
-    """The prefix sum of ``ceil(counts_e / bm)``: [E + 1] int32."""
-    item_off = torch.zeros(counts.numel() + 1, dtype=torch.int32, device=counts.device)
-    item_off[1:] = torch.cumsum((counts + (bm - 1)) // bm, 0, dtype=torch.int32)
-    return item_off
-
-
-def _routing_tables(expert_ids: torch.Tensor, routing_weights: torch.Tensor, experts: int,
-                    device: torch.device, widths: tuple[int, ...]) -> _Routing:
-    """Sort the routes once and derive every declared width from the same counts."""
-    if expert_ids.dim() != 2 or routing_weights.shape != expert_ids.shape:
-        raise GrammarError("expert_ids and routing_weights must share [T, top_k]")
-    if expert_ids.device != device or routing_weights.device != device:
-        raise GrammarError("routing tensors must live on the compute device")
-    if expert_ids.dtype not in (torch.int32, torch.int64):
-        raise GrammarError("expert_ids must be int32 or int64")
-    tokens, top_k = (int(v) for v in expert_ids.shape)
-    ids = expert_ids.reshape(-1).to(torch.int64)
-    counts = torch.zeros(experts, dtype=torch.int32, device=device)
-    counts.scatter_add_(0, ids, torch.ones_like(ids, dtype=torch.int32))
-    offsets = torch.zeros(experts + 1, dtype=torch.int32, device=device)
-    offsets[1:] = torch.cumsum(counts, 0, dtype=torch.int32)
-    order = torch.argsort(ids, stable=True)
-    flat_sorted = order.to(torch.int32).contiguous()
-    rw_sorted = routing_weights.reshape(-1).to(torch.float32)[order].contiguous()
-    prefixes = {bm: _item_off(counts, bm) for bm in widths}
-    return _Routing(offsets=offsets, flat_sorted=flat_sorted, rw_sorted=rw_sorted,
-                    prefixes=prefixes, tokens=tokens, top_k=top_k)
-
-
 @functools.lru_cache(maxsize=None)
 def _sm_count(device_index: int) -> int:
     return int(torch.cuda.get_device_properties(device_index).multi_processor_count)
@@ -1186,11 +1134,21 @@ class _WindowClass:
     slot_words_down: int
 
 
+def _token_sum(module, routed, shared, out, top_k):
+    if shared is None:
+        module.token_sum(routed, out, top_k)
+    else:
+        module.token_sum_shared(routed, shared, out, top_k)
+
+
 @dataclasses.dataclass(frozen=True)
-class _LutClassKernel:
+class _LutClassKernel(RoutedWindowKernel):
     """Today's native LUT binding; routing orchestration owns no launch details."""
     library: str
     module: object
+
+    def token_sum(self, routed, shared, out, top_k):
+        _token_sum(self.module, routed, shared, out, top_k)
 
     def work_shape(self, mode, tokens, index, parameters):
         down = mode == 2
@@ -1296,58 +1254,8 @@ class _UniformWindowKernel:
         self.launch(2, aq, a2, routing, a_row_mode=1, mul_weight=not input_weight,
                     limit=float("inf"), out=routed)
         out = torch.empty((tokens, self.down.bundle.rows), dtype=torch.bfloat16, device=device)
-        if shared is None:
-            self.module.token_sum(routed, out, routing.top_k)
-        else:
-            self.module.token_sum_shared(routed, shared, out, routing.top_k)
+        _token_sum(self.module, routed, shared, out, routing.top_k)
         return out
-
-
-
-@dataclasses.dataclass(frozen=True)
-class _DispatchResources:
-    streams: tuple
-    ready: object
-    finished: tuple
-    empty: torch.Tensor
-    kernel: object
-    lock: object = dataclasses.field(default_factory=threading.Lock, compare=False, repr=False)
-
-
-# The registry holds no weights or adapters. The adapter owns these resources.
-_dispatch_resources = weakref.WeakValueDictionary()
-
-
-def _make_dispatch_resources(device: torch.device, kernel) -> _DispatchResources:
-    resources = _DispatchResources(
-        streams=tuple(torch.cuda.Stream(device=device) for _ in range(2)),
-        ready=torch.cuda.Event(), finished=tuple(torch.cuda.Event() for _ in range(2)),
-        empty=torch.empty(0, dtype=torch.float32, device=device), kernel=kernel)
-    # CUDA creates event handles at the first record. Create them at load,
-    # before graph capture or a timed forward uses this adapter.
-    caller = torch.cuda.current_stream(device)
-    resources.ready.record(caller)
-    for stream, finished in zip(resources.streams, resources.finished):
-        stream.wait_event(resources.ready)
-        finished.record(stream)
-        caller.wait_event(finished)
-    return resources
-
-
-def _retain_dispatch_resources(resources: _DispatchResources) -> str:
-    key = str(id(resources))
-    _dispatch_resources[key] = resources
-    return key
-
-
-def resolve_dispatch_resources(key: str) -> _DispatchResources:
-    resources = _dispatch_resources.get(key)
-    if resources is None:
-        raise GrammarError("the routed dispatcher resource owner no longer exists")
-    return resources
-
-
-
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1520,7 +1428,7 @@ class FusedRoutedWindowMoE:
 
     def __call__(self, x, expert_ids, routing_weights, *, apply_router_weight_on_input=False,
                  swiglu_limit=None, shared=None):
-        from .native_window_moe import checked_swiglu_limit
+        from .moe_activation import checked_swiglu_limit
 
         limit = checked_swiglu_limit(swiglu_limit)
         if expert_ids.dim() != 2 or routing_weights.shape != expert_ids.shape:
@@ -1543,7 +1451,7 @@ class FusedRoutedWindowMoE:
         if self.uniform is not None:
             return self.uniform.forward(x, expert_ids, routing_weights,
                 input_weight=apply_router_weight_on_input, limit=limit if limit is not None else float("inf"), shared=shared)
-        from .serving.native_window import _routed_window_classes
+        from .routed_window_op import _routed_window_classes
         return _routed_window_classes(x, expert_ids, routing_weights, shared,
             **self.operands, issue_order=list(self.class_issue_order), counters=torch.empty_like(self.counters),
             library=self.library, resource_key=self.resource_key,
@@ -1595,9 +1503,6 @@ def quantized_routed_input(x, a_scale, rows, family, device):
     from .serving.native_ops import native_fp8_quant
     xq, scale = native_fp8_quant(x)
     return xq, scale.reshape(-1)
-
-
-
 
 
 # ---------------------------------------------------------------------------

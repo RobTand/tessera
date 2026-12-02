@@ -29,7 +29,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from bench_geometry import geometry, kernel_usage, resource_usage
-from bench_rates import Clock, EXPERTS, HIDDEN, INTER, TOP_K, sha
+from bench_rates import Clock, EXPERTS, HIDDEN, INTER, TOP_K
 from bench_t8r import PowerSampler, kernel_profile, summarize
 from class_dispatch_inputs import (SCHEDULES, Invocation, activations, packed_constants,
                                    routing_generations, stitched_references)
@@ -115,7 +115,7 @@ def parse_args():
 def cpu_preflight(args, report):
     # Exercise imports used only by the GPU legs, without touching CUDA.
     from torch.profiler import ProfilerActivity, profile  # noqa: F401
-    from tessera.serving.native_window import _routed_window_classes  # noqa: F401
+    from tessera import routed_window_op  # noqa: F401 - Register torch.ops.tessera.routed_window_classes.
     from class_dispatch_inputs import PureControlWorkspace
     workspace = PureControlWorkspace(torch.device("cpu"))
     counters = workspace.counters
@@ -408,7 +408,7 @@ def measure(args, report, name, rates, tokens, timer, order, arm, usage, power, 
             observed_call()
             torch.cuda.synchronize()
             torch.cuda.profiler.stop()
-        del graph, invocation
+        graph = invocation = work = None
     del adapter, packed, x, down_x
     torch.cuda.synchronize()
     torch.cuda.empty_cache()

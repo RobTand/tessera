@@ -83,7 +83,7 @@ MODULES = (
 
 def _interfaces() -> tuple[InspectedInterface, ...]:
     """These modules' pins, read from the SP interface table that already holds them."""
-    from .glm53_prefill import SP_MODULES, _INTERFACES
+    from .glm53_interface import SP_MODULES, _INTERFACES
 
     index = [SP_MODULES.index(name) for name in MODULES]
     return tuple(InspectedInterface(i.name, tuple(i.digests[k] for k in index)) for i in _INTERFACES)
@@ -351,7 +351,7 @@ def install_mhc_fusion(config: Any) -> bool:
         raise RuntimeError(refusal)
     if id(config) in _DECIDED:
         return _DECIDED[id(config)]
-    from .glm53_prefill import is_glm5next
+    from .glm53_interface import is_glm5next
 
     reasons = [] if config is not None and is_glm5next(config) else ["not a Glm5Next model"]
     modules = None

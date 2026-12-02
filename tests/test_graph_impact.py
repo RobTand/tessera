@@ -190,6 +190,12 @@ def test_export_and_producer_modules_have_no_import_cycle(head):
     assert not modules, f"missing graph nodes: {sorted(modules)}"
 
 
+def test_tessera_source_has_no_import_cycles(head):
+    cycles = sorted(sorted(component) for component in head['components']
+                    if len(component) > 1 and any(path.startswith('src/tessera/') for path in component))
+    assert not cycles, f"Unexpected src/tessera import cycles: {cycles}"
+
+
 def test_conftest_reach_is_a_ratcheted_edge_group(head):
     """A new source module in conftest's reach puts it under every test."""
     group = head['edge_groups']['conftest_source']
@@ -331,7 +337,7 @@ def test_a_package_function_import_is_an_edge_of_its_callers_not_its_submodules(
 
 
 def test_a_name_table_is_an_edge_only_of_its_dynamic_importer(tessera, tmp_path):
-    """A string table of module names (scheme.py's route builders, ext.py's
+    """A string table of module names (dispatch_spec.py's route builders, ext.py's
     loaders) is imported only where a module imports by a computed name, and
     is no input elsewhere. A route that reads its own table must not join a cycle."""
     sources = {
