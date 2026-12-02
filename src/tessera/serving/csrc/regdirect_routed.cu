@@ -68,6 +68,8 @@ struct Params {
     const float* wscale;           // [E][NTAB][N]
     const uint8_t* x;              // activations [rows + 1][Kx], row xzero / Kx is zero
     const float* a_scale;          // [rows]
+    const uint8_t* x_lo;           // optional residual codes, with the same sentinel row
+    const float* a_scale_lo;       // optional residual scales
     const int32_t* offsets;        // [E + 1] absolute route offsets
     const int32_t* sorted;         // [routes] flat route ids, expert-sorted
     const float* rw;               // [routes] route weights in sorted order (MODE 2)
@@ -224,7 +226,7 @@ __device__ __forceinline__ SegPtr seg_ptr(const Params& p, const uint32_t* seg, 
 // RT route tiles in registers, activations prefetched with the wire (depth D).
 template <int R, int MODE, int D, bool DUMP>
 __device__ __forceinline__ void kseg_reg(const Params& p, const SegPtr& sp, int s0, int s1, int slot0,
-                                         const int16_t* kp, int xrow, uint64_t pol_w, uint64_t pol_x,
+                                         const int16_t* kp, const uint8_t* xrow, uint64_t pol_w, uint64_t pol_x,
                                          int g, int t, int e, int n0, const uint8_t* tab, float (&acc)[2][4]) {
     constexpr int NG = Mode<MODE>::NG;
     if (s0 >= s1) return;
@@ -240,7 +242,7 @@ __device__ __forceinline__ void kseg_reg(const Params& p, const SegPtr& sp, int 
         }
         #pragma unroll
         for (int pg = 0; pg < NG; ++pg)
-            xb[d][pg] = ld_nc2(p.x + xrow + (int)kp[(slot0 + s) * NG + pg] * KSTEP + 8 * t, pol_x);
+            xb[d][pg] = ld_nc2(xrow + (int)kp[(slot0 + s) * NG + pg] * KSTEP + 8 * t, pol_x);
     };
     #pragma unroll
     for (int d = 0; d < D; ++d) load(d, min(s0 + d, s1 - 1));
@@ -279,13 +281,22 @@ __device__ __forceinline__ void kseg_reg(const Params& p, const SegPtr& sp, int 
 
 // The epilogue of one lane: rows n0 + 2g (c = h) and n0 + 2g + 1 (c = 2 + h)
 // at route 2t + h of route tile rt.
-template <int MODE>
+template <int MODE, bool TWO_TERM = false>
 __device__ __forceinline__ void epilogue(const Params& p, int e, int r0, int cnt, int n0, int g, int t, int rt,
                                          const float (&a0)[4], const float (&a1)[4]) {
     const float* ws0 = p.wscale + ((long)e * Mode<MODE>::NTAB) * p.N;
     const float* ws1 = ws0 + (MODE == 0 ? p.N : 0);
     const float s00 = ws0[n0 + 2 * g], s01 = ws0[n0 + 2 * g + 1];
     const float s10 = ws1[n0 + 2 * g], s11 = ws1[n0 + 2 * g + 1];
+    // Every lane supplies its value before the route predicate excludes the upper columns.
+    float lo0[4], lo1[4];
+    if constexpr (TWO_TERM) {
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            lo0[c] = __shfl_down_sync(FULL, a0[c], 2);
+            if constexpr (MODE == 0) lo1[c] = __shfl_down_sync(FULL, a1[c], 2);
+        }
+    }
     #pragma unroll
     for (int h = 0; h < 2; ++h) {
         const int i = rt * 8 + 2 * t + h;
@@ -294,12 +305,21 @@ __device__ __forceinline__ void epilogue(const Params& p, int e, int r0, int cnt
         const int flat = p.sorted[pos];
         const int arow = p.a_row_mode == 1 ? pos : (p.a_row_mode == 0 ? flat / p.top_k : flat);
         const float a_s = p.a_scale[arow];
+        const float s_lo = TWO_TERM ? p.a_scale_lo[arow] : 0.f;
+        auto scaled = [&](float hi, const float* lo, int c, float ws) {
+            float sum = __fmul_rn(hi, a_s);
+            if constexpr (TWO_TERM) {
+                // Keep the high term's signed zero when the residual contributes zero.
+                if (s_lo != 0.f && lo[c] != 0.f) sum = __fmaf_rn(lo[c], s_lo, sum);
+            }
+            return __fmul_rn(sum, ws);
+        };
         uint32_t packed = 0;
         #pragma unroll
         for (int r = 0; r < 2; ++r) {
             if constexpr (MODE == 0) {
-                float gv = __fmul_rn(__fmul_rn(a0[2 * r + h], a_s), r ? s01 : s00);
-                float uv = __fmul_rn(__fmul_rn(a1[2 * r + h], a_s), r ? s11 : s10);
+                float gv = scaled(a0[2 * r + h], lo0, 2 * r + h, r ? s01 : s00);
+                float uv = scaled(a1[2 * r + h], lo1, 2 * r + h, r ? s11 : s10);
                 float gf = bf16_bits_to_f32(bf16_bits_rn(gv));
                 float uf = bf16_bits_to_f32(bf16_bits_rn(uv));
                 gf = fminf(gf, p.limit);
@@ -307,7 +327,7 @@ __device__ __forceinline__ void epilogue(const Params& p, int e, int r0, int cnt
                 const float act = __fmul_rn(gf / (1.0f + expf(-gf)), uf);
                 packed |= (uint32_t)bf16_bits_rn(act) << (16 * r);
             } else {
-                float y = __fmul_rn(__fmul_rn(a0[2 * r + h], a_s), r ? s01 : s00);   // both groups are in a0
+                float y = scaled(a0[2 * r + h], lo0, 2 * r + h, r ? s01 : s00);   // both groups are in a0
                 if (p.mul_weight) y = __fmul_rn(y, p.rw[pos]);
                 packed |= (uint32_t)bf16_bits_rn(y) << (16 * r);
             }
@@ -375,11 +395,14 @@ __global__ void __launch_bounds__(THREADS, 2) rd_decode(Params p) {
         const int n0 = k.T * TILE + warp * BLOCK_ROWS;
         int ra, rb, ksa;
         rate_of(p, k.e, ra, rb, ksa);
-        const int i = g;                      // route g of the one route tile
+        const bool two_term = p.x_lo && k.cnt <= 4;
+        auto route = [&](int column) { return two_term ? column % 4 : column; };
+        const int i = route(g);
+        const uint8_t* xbase = two_term && g >= 4 ? p.x_lo : p.x;
         const int pos = k.r0 + i;
         const int arow = i < k.cnt
             ? (p.a_row_mode == 1 ? pos : (p.a_row_mode == 0 ? p.sorted[pos] / p.top_k : p.sorted[pos])) : -1;
-        const int xrow = arow >= 0 ? arow * p.Kx : p.xzero;
+        const uint8_t* xrow = xbase + (arow >= 0 ? arow * p.Kx : p.xzero);
         if (k.e != cur_e) {
             __syncthreads();
             load_expert<MODE>(p, k.e, smem, s_kp);
@@ -420,7 +443,7 @@ __global__ void __launch_bounds__(THREADS, 2) rd_decode(Params p) {
                 for (int c = 0; c < 4; ++c) {
                     const int ri = 2 * t + (c & 1);
                     const int rl = warp * BLOCK_ROWS + 2 * g + (c >> 1);
-                    if (ri < k.cnt) __stcg(mine + (pg * TILE + rl) * 8 + ri, acc[pg][c]);
+                    if (route(ri) < k.cnt) __stcg(mine + (pg * TILE + rl) * 8 + ri, acc[pg][c]);
                 }
             __threadfence();
             __syncthreads();
@@ -440,13 +463,16 @@ __global__ void __launch_bounds__(THREADS, 2) rd_decode(Params p) {
                         const int ri = 2 * t + (c & 1);
                         const int rl = warp * BLOCK_ROWS + 2 * g + (c >> 1);
                         float v = 0.f;
-                        if (ri < k.cnt)
+                        if (route(ri) < k.cnt)
                             for (int q = 0; q < p.P; ++q) v += __ldcg(all + ((long)q * 2 * TILE + pg * TILE + rl) * 8 + ri);
                         acc[pg][c] = v;
                     }
             }
         }
-        if (finish) epilogue<MODE>(p, k.e, k.r0, k.cnt, n0, g, t, 0, acc[0], acc[1]);
+        if (finish) {
+            if (two_term) epilogue<MODE, true>(p, k.e, k.r0, k.cnt, n0, g, t, 0, acc[0], acc[1]);
+            else epilogue<MODE>(p, k.e, k.r0, k.cnt, n0, g, t, 0, acc[0], acc[1]);
+        }
     }
     (void)NTAB;
 }
@@ -748,7 +774,7 @@ void forward(int64_t mode, int64_t route_tiles, bool dump,
              torch::Tensor rw, torch::Tensor item_off, int64_t e0, int64_t e1,
              torch::Tensor out, torch::Tensor part, torch::Tensor arrive, torch::Tensor dump_buf,
              torch::Tensor zeros, int64_t KS, int64_t top_k, int64_t P, int64_t a_row_mode, bool mul_weight,
-             double limit, bool l2_hint, int64_t grid) {
+             double limit, bool l2_hint, int64_t grid, const pybind11::args& residual) {
     const at::cuda::CUDAGuard guard(wire.device());
     TORCH_CHECK(mode == 0 || mode == 2, "mode is 0 (gate/up) or 2 (down)");
     const int ntab = mode == 0 ? 2 : 1, ng = mode == 0 ? 1 : 2;
@@ -770,7 +796,26 @@ void forward(int64_t mode, int64_t route_tiles, bool dump,
     TORCH_CHECK(0 <= e0 && e0 <= e1 && e1 <= E, "expert range");
     TORCH_CHECK(!dump || dump_buf.numel() == (long)E * ntab * N * Kx, "dump [E, NTAB, N, K]");
     TORCH_CHECK(zeros.dtype() == torch::kUInt8 && zeros.numel() >= 4096, "zeros: >= 4096 u8");
-    Params p;
+    Params p{};
+    TORCH_CHECK(residual.empty() || residual.size() == 2, "supply x_lo and a_scale_lo together");
+    if (!residual.empty()) {
+        const auto xl = residual[0].cast<torch::Tensor>(), sl = residual[1].cast<torch::Tensor>();
+        const auto rows = x.size(0) - 1;
+        TORCH_CHECK(top_k > 0 && a_row_mode >= 0 && a_row_mode <= 2, "x_lo: invalid route indexing");
+        TORCH_CHECK(x.dim() == 2 && rows >= 0 &&
+                    (a_row_mode == 0 ? sorted.numel() <= rows * top_k : sorted.numel() <= rows) && x.dtype() == at::kFloat8_e4m3fn &&
+                    x.device() == wire.device() && xl.device() == x.device() && xl.dtype() == x.dtype() &&
+                    xl.sizes() == x.sizes() && xl.is_contiguous() &&
+                    (reinterpret_cast<uintptr_t>(xl.data_ptr()) | reinterpret_cast<uintptr_t>(x.data_ptr())) % (route_tiles == 1 ? 8 : 16) == 0,
+                    "x_lo and x must be aligned contiguous E4M3 [rows + 1, K] on the kernel device");
+        TORCH_CHECK(a_scale.dim() == 1 && a_scale.size(0) == x.size(0) - 1 && a_scale.is_contiguous() &&
+                    a_scale.device() == wire.device() && a_scale.dtype() == at::kFloat &&
+                    sl.sizes() == a_scale.sizes() && sl.device() == a_scale.device() &&
+                    sl.dtype() == at::kFloat && sl.is_contiguous(),
+                    "a_scale_lo and a_scale must be contiguous FP32 [rows] on the kernel device");
+        p.x_lo = reinterpret_cast<const uint8_t*>(xl.data_ptr());
+        p.a_scale_lo = sl.data_ptr<float>();
+    }
     p.wire = reinterpret_cast<const uint32_t*>(wire.data_ptr<int32_t>());
     p.expert_word0 = expert_word0.data_ptr<int64_t>();
     p.hist = reinterpret_cast<const uint32_t*>(hist.data_ptr<int32_t>());
