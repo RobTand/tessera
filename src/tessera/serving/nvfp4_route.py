@@ -21,7 +21,7 @@ import torch
 from .lane import MODES
 from .residency import layer_resident_tensors
 from ..kernel_a4 import a4_quantize_activation
-from ..routed_fused_e2m1 import dense_forward_quantized, prepare_dense_role
+from ..routed_fused_e2m1 import dense_forward_quantized, prepare_dense_roles
 from .scheme import (FUSED_WINDOW_DENSE_E2M1_SYMBOL, GROUP_SIZE, ROUTES, STRUCTURE_DENSE,
                      TESSERA_NVFP4, e2m1_shape_reason, launch_pairs,
                      parse_compact_blob_for_scheme, validate_tessera_scheme)
@@ -173,24 +173,20 @@ def build_tessera_nvfp4_method(scheme, prefix: str, mode: str):
             members = parse_compact_blob_for_scheme(
                 blob.contiguous().numpy().tobytes(), scheme, prefix, device=device)
             plan = layer.tessera_shard_plan
-            gs_tensor = layer.trellis_input_global_scale.data.to(device)
             native_ops.require_native_fp4_quant(f"{prefix}: the Tessera NVFP4 route's A side")
-            roles = []
-            for name, member in members:
-                shard = plan.role(name)
-                if plan.axis == "row":
-                    rows, cols = (shard.lo, shard.hi), None
-                elif plan.axis == "column":
-                    rows, cols = None, (shard.lo, shard.hi)
-                else:
-                    rows = cols = None
-                unit = prepare_window_lut_compact(member, rows=rows, cols=cols, device=device)
-                roles.append(prepare_dense_role(unit, gs_tensor))
-            layer.tessera_a4_roles = roles
+
+            def local_units():
+                for name, member in members:
+                    shard = plan.role(name)
+                    cut = (shard.lo, shard.hi)
+                    yield prepare_window_lut_compact(member, rows=cut if plan.axis == "row" else None,
+                                                     cols=cut if plan.axis == "column" else None, device=device)
+
+            layer.tessera_a4_roles = prepare_dense_roles(local_units(), layer.trellis_input_global_scale)
             layer.tessera_decoder = DECODER_NATIVE_FUSED_WINDOW_DENSE_E2M1
             layer.tessera_symbol = FUSED_WINDOW_DENSE_E2M1_SYMBOL
             layer.tessera_roles = [name for name, _wire in members]
-            del layer.wire_bytes
+            del layer.wire_bytes, layer.trellis_input_global_scale
 
         # -- residency declaration (#580) -------------------------------
         def resident_tensors(self, layer):
@@ -207,8 +203,7 @@ def build_tessera_nvfp4_method(scheme, prefix: str, mode: str):
             y = torch.empty((int(x2.shape[0]), layer.tessera_rows),
                             dtype=torch.bfloat16, device=x2.device)
             if x2.shape[0]:
-                gs = layer.trellis_input_global_scale.data.reshape(())
-                packed, scales = a4_quantize_activation(x2.contiguous(), gs)
+                packed, scales = a4_quantize_activation(x2.contiguous(), layer.tessera_a4_roles[0].gs)
                 first = 0
                 for role in layer.tessera_a4_roles:
                     dense_forward_quantized(role, packed, scales,
