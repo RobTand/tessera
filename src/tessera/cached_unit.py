@@ -4,6 +4,8 @@ A unit's wire does not record the source weight or calibration Hessian. Those
 inputs belong to this receipt; the wire still owns geometry, recipe and encoder
 identity. Acceptance compares both against freshly supplied producer inputs.
 This is an intake gate, not evidence that a serving runtime supports the unit.
+The capabilities trust Python code in this process that can inspect closures
+or replace functions. The readers check capability identity in private state.
 """
 from __future__ import annotations
 
@@ -422,30 +424,42 @@ def make_unit_record(blob: bytes, identity: dict, *, filename: str) -> dict:
             "blob_bytes": len(blob), "identity": _json_copy(identity)}
 
 
-_observed_wires: WeakKeyDictionary[ObservedWire, tuple[bytes, str]] = WeakKeyDictionary()
+def _observed_wire_reader():
+    bindings: WeakKeyDictionary[ObservedWire, tuple[bytes, str]] = WeakKeyDictionary()
 
 
-class ObservedWire:
-    """Compute SHA-256 once for this exact immutable bytes object.
+    class ObservedWire:
+        """Compute SHA-256 once for this exact immutable bytes object.
 
-    The binding lasts while the caller holds the observation.
-    """
+        The binding lasts while the caller holds the observation.
+        """
 
-    __slots__ = ("__weakref__",)
+        __slots__ = ("__weakref__",)
 
-    def __init_subclass__(cls):
-        raise TypeError("observed wire does not support subclasses")
+        def __init_subclass__(cls):
+            raise TypeError("observed wire does not support subclasses")
 
-    def __new__(cls, blob: bytes) -> ObservedWire:
-        if type(blob) is not bytes:
-            raise TypeError("observed wire requires an immutable bytes object")
-        observation = super().__new__(cls)
-        _observed_wires[observation] = (blob, hashlib.sha256(blob).hexdigest())
-        return observation
+        def __new__(cls, blob: bytes) -> ObservedWire:
+            if type(blob) is not bytes:
+                raise TypeError("observed wire requires an immutable bytes object")
+            observation = super().__new__(cls)
+            bindings[observation] = (blob, hashlib.sha256(blob).hexdigest())
+            return observation
 
-    @property
-    def sha256(self) -> str:
-        return _observed_wires[self][1]
+        @property
+        def sha256(self) -> str:
+            return bindings[self][1]
+
+    def observed_digest(blob: bytes, observation: ObservedWire) -> str:
+        binding = bindings.get(observation) if type(observation) is ObservedWire else None
+        if binding is None or binding[0] is not blob:
+            raise ValueError("observed wire does not bind this bytes object")
+        return binding[1]
+
+    return ObservedWire, observed_digest
+
+
+ObservedWire, _observed_digest = _observed_wire_reader()
 
 
 def _verify_cached_wire(blob: bytes, record: dict, expected_identity: dict,
@@ -453,12 +467,7 @@ def _verify_cached_wire(blob: bytes, record: dict, expected_identity: dict,
     if set(record) != {"file", "blob_sha256", "blob_bytes", "identity"}:
         raise ValueError("cached unit record has missing or unknown fields")
     _local_filename(record["file"])
-    digest = None
-    if observed_wire is not None:
-        binding = _observed_wires.get(observed_wire) if type(observed_wire) is ObservedWire else None
-        if binding is None or binding[0] is not blob:
-            raise ValueError("observed wire does not bind this bytes object")
-        digest = binding[1]
+    digest = None if observed_wire is None else _observed_digest(blob, observed_wire)
     if record["blob_bytes"] != len(blob) or record["blob_sha256"] != (
             digest if digest is not None else hashlib.sha256(blob).hexdigest()):
         raise ValueError("cached unit blob size/sha256 mismatch")

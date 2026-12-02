@@ -231,6 +231,8 @@ def test_observed_wire_reuses_only_one_whole_wire_hash(encoded, monkeypatch):
 
 
 def test_observed_wire_rejects_substituted_inputs(encoded):
+    from collections.abc import MutableMapping
+
     api = _api()
     record, identity = _record(encoded)
     blob = encoded[1]
@@ -253,6 +255,8 @@ def test_observed_wire_rejects_substituted_inputs(encoded):
         object.__setattr__(observation, "sha256", "0" * 64)
     with pytest.raises(TypeError, match="subclasses"):
         type("OtherObservation", (api.ObservedWire,), {})
+    assert not any(isinstance(value, MutableMapping) and observation in value
+                   for value in vars(api).values())
 
 
 def test_observed_wire_preserves_record_and_plane_checks(encoded):
