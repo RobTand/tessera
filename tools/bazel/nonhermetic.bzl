@@ -45,7 +45,6 @@ NONHERMETIC = {
     "//tests:test_stock": struct(tags = ["gpu"], reason = _GPU),
     "//tests:test_tcq_fused": struct(tags = ["gpu"], reason = _GPU),
     "//tests:test_tcq_graph": struct(tags = ["gpu"], reason = _GPU),
-    "//tests:test_window_gemm": struct(tags = ["gpu"], reason = _GPU),
     "//tests:test_window_gemm_grouped": struct(tags = ["gpu"], reason = _GPU),
     "//tests:test_window_graph": struct(tags = ["gpu"], reason = _GPU),
     "//tests:test_window_lut_axis": struct(tags = ["gpu"], reason = _GPU),
