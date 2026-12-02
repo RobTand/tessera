@@ -201,6 +201,24 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "bench_rdna_suite",
+    srcs = [
+        "bench_rdna_suite.py",
+    ],
+    data = [
+        "//src/tessera:serving/csrc/rdna_quant.cuh",
+        "//src/tessera:serving/csrc/rdna_wmma.cuh",
+    ],
+    deps = [
+        "//src/tessera:__init___cycle",
+        "//src/tessera:bf16_route_cycle",
+        "//src/tessera:rdna_fragment_wire",
+        "//src/tessera:rdna_quant",
+        "//src/tessera:rdna_regdirect",
+    ],
+)
+
+ts_py_library(
     name = "bench_routed_load",
     srcs = [
         "bench_routed_load.py",
