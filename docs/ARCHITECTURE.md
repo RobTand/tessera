@@ -51,6 +51,7 @@ The lookup preserves signed zeros, all 14 subnormals, normals up to `+-448`, and
 FP16 MMA accumulation order can differ from native E4M3 MMA.
 On `sm_89+` (including GB10 `sm_121a`), `FP8_AS_F16=False` keeps the native `tl.float8e4nv` decode and `tl.dot` path and allocates no LUT (passing a dummy pointer for the unused LUT argument).
 `uses_fp16_e4m3_operands` reads `tessera.serving.backend.E4M3_MMA_MIN_CAPABILITY` and does not query `get_device_capability` on HIP or non-CUDA devices.
+The dense and grouped Triton kernels use 64-bit row, expert and packed-word offsets.
 `PreparedWindowGemm` and `PreparedGroupedWindowGemm` keep the same dataclass tensor fields on every platform.
 `prepare_window_gemm` and `PreparedGroupedWindowGemm` validate `(block_m, block_n, block_k)` through `tessera.window_geometry.require_block_sizes` ([issue 1826](https://github.com/RobTand/tessera/issues/1826)).
 

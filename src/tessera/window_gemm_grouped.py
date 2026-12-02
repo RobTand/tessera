@@ -98,9 +98,9 @@ def _grouped_window_gemm_kernel(
     MUL_WEIGHT: tl.constexpr, ROUTE_INPUT: tl.constexpr,
     ROUND_ROUTES: tl.constexpr,
 ):
-    e = tl.program_id(0)
-    pid_n = tl.program_id(1)
-    pid_m = tl.program_id(2)
+    e = tl.program_id(0).to(tl.int64)
+    pid_n = tl.program_id(1).to(tl.int64)
+    pid_m = tl.program_id(2).to(tl.int64)
 
     start = tl.load(offset_ptr + e)
     end = tl.load(offset_ptr + e + 1)
@@ -109,20 +109,20 @@ def _grouped_window_gemm_kernel(
         pos = start + pid_m * BM + tl.arange(0, BM)
         live_tok = pos < end
         safe_pos = tl.minimum(pos, P - 1)
-        flat = tl.load(flat_ptr + safe_pos, mask=live_tok, other=0)
+        flat = tl.load(flat_ptr + safe_pos, mask=live_tok, other=0).to(tl.int64)
         tok = flat // top_k
         rw = tl.load(rw_ptr + safe_pos, mask=live_tok, other=0.0)
 
         n0 = pid_n * BN
         g = n0 // TILE
-        t = n0 - g * TILE
+        t = (n0 % TILE).to(tl.int32)
         offs_n = n0 + tl.arange(0, BN)
         live_n = offs_n < rows
 
-        word_off = tl.load(word_off_ptr + e)
+        word_off = tl.load(word_off_ptr + e).to(tl.int64)
         tile_words = tl.load(tile_words_ptr + e)
         total_words = tl.load(total_words_ptr + e)
-        run_off = tl.load(run_off_ptr + e)
+        run_off = tl.load(run_off_ptr + e).to(tl.int64)
         n_runs = tl.load(run_off_ptr + e + 1) - run_off
         has_init = tl.load(has_init_ptr + e)
         words = words_all + word_off
@@ -131,10 +131,11 @@ def _grouped_window_gemm_kernel(
         acc = tl.zeros((BM, BN), dtype=tl.float32)
 
         for r in range(n_runs):
-            rate = tl.load(runs_all + (run_off + r) * 4 + 0)
-            col0 = tl.load(runs_all + (run_off + r) * 4 + 1)
-            ncols = tl.load(runs_all + (run_off + r) * 4 + 2)
-            word0 = tl.load(runs_all + (run_off + r) * 4 + 3)
+            run = runs_all + (run_off + r) * 4
+            rate = tl.load(run)
+            col0 = tl.load(run + 1)
+            ncols = tl.load(run + 2).to(tl.int64)
+            word0 = tl.load(run + 3)
             CHUNK = 16 * rate
             tile_base = g * tile_words + word0
 
@@ -146,8 +147,7 @@ def _grouped_window_gemm_kernel(
                 base = tile_base + offs_k * CHUNK
 
                 qq = (t + 1 + rows_v) * rate
-                length = tl.where(has_init != 0, L,
-                                  tl.minimum(qq + g * TILE * rate, L))
+                length = tl.where((has_init != 0) | (g > 0), L, tl.minimum(qq, L))
                 qb = qq - L
                 neg = qb < 0
                 wi = tl.where(neg, -1, qb >> 5)

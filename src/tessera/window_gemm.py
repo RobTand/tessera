@@ -152,11 +152,11 @@ def _window_gemm_kernel(
     BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
     HAS_INIT: tl.constexpr, FP8: tl.constexpr, FP8_AS_F16: tl.constexpr,
 ):
-    pid_n = tl.program_id(0)
-    pid_m = tl.program_id(1)
+    pid_n = tl.program_id(0).to(tl.int64)
+    pid_m = tl.program_id(1).to(tl.int64)
     n0 = pid_n * BN
     g = n0 // TILE                     # BN divides TILE: one block is one tile
-    t = n0 - g * TILE                  # local first row inside the tile
+    t = (n0 % TILE).to(tl.int32)       # local first row inside the tile
 
     offs_n = n0 + tl.arange(0, BN)
     offs_m = pid_m * BM + tl.arange(0, BM)
@@ -167,10 +167,11 @@ def _window_gemm_kernel(
     acc = tl.zeros((BM, BN), dtype=tl.float32)
 
     for r in range(n_runs):
-        rate = tl.load(runs_ptr + r * 4 + 0)
-        col0 = tl.load(runs_ptr + r * 4 + 1)
-        ncols = tl.load(runs_ptr + r * 4 + 2)
-        word0 = tl.load(runs_ptr + r * 4 + 3)
+        run = runs_ptr + r.to(tl.int64) * 4
+        rate = tl.load(run)
+        col0 = tl.load(run + 1)
+        ncols = tl.load(run + 2).to(tl.int64)
+        word0 = tl.load(run + 3)
         CHUNK = 16 * rate              # words per column chunk (512 rows)
         tile_base = g * tile_words + word0
 
@@ -187,7 +188,7 @@ def _window_gemm_kernel(
                 length = tl.full((BN,), L, tl.int32)
             else:
                 # the first tile's opening is zero-padded; later tiles are not
-                length = tl.minimum(qq + g * TILE * rate, L)
+                length = tl.where(g == 0, tl.minimum(qq, L), L)
             qb = qq - L
             neg = qb < 0
             # stream word holding the first field bit, relative to `base`:
