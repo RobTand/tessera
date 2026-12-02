@@ -133,6 +133,24 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "csrc/check_rdna_regdirect_two_term",
+    srcs = [
+        "csrc/check_rdna_regdirect_two_term.py",
+    ],
+    data = [
+        "//src/tessera:serving/csrc/rdna_regdirect.cu",
+        "//src/tessera:serving/csrc/rdna_regdirect.cuh",
+        "//src/tessera:serving/csrc/rdna_wmma.cuh",
+        "csrc/test_rdna_regdirect.hip",
+    ],
+    deps = [
+        "//src/tessera:__init___cycle",
+        "//src/tessera:rdna_fragment_wire",
+        "//src/tessera:rdna_regdirect",
+    ],
+)
+
+ts_py_library(
     name = "csrc/check_rdna_wmma_arith",
     srcs = [
         "csrc/check_rdna_wmma_arith.py",
@@ -1383,6 +1401,7 @@ ts_py_library(
         "//:docs/ARCHITECTURE.md",
         "//:files/.github/workflows",
         "//tools/bazel:build_files.py",
+        "//tools/bazel:gate_fallback.py",
         "//tools/bazel:generate.sh",
         "//tools/bazel:nonhermetic.bzl",
         "//tools/bazel:python.bzl",
@@ -2164,6 +2183,7 @@ ts_py_library(
         "test_native_dense_tp.py",
         "test_native_fd_loader_lifetime.py",
         "test_native_fp8_quant.py",
+        "test_native_identity_map_files.py",
         "test_native_manifest_footprint.py",
         "test_native_measurement_acceptance.py",
         "test_native_moe_glm_owner.py",
@@ -2186,6 +2206,7 @@ ts_py_library(
         "test_native_window_moe_method.py",
         "test_no_gridbook_import.py",
         "test_nope_execution_identity.py",
+        "test_nvfp4_vllm_http.py",
         "test_original_wire_generation_origins.py",
         "test_p0_buffers_runner_cache_record.py",
         "test_pack_levels_device.py",
@@ -2233,6 +2254,7 @@ ts_py_library(
         "test_rdna_quant_contract.py",
         "test_rdna_regdirect.py",
         "test_rdna_regdirect_bf16.py",
+        "test_rdna_regdirect_two_term.py",
         "test_rdna_window.py",
         "test_rdna_wmma_arith.py",
         "test_rdna_wmma_arith_probe.py",
@@ -2411,6 +2433,7 @@ ts_py_library(
         "test_ts5_stage_cleanup.py",
         "test_ts944_caller_forwarding.py",
         "test_two_term_fp8.py",
+        "test_two_term_fp8_cuda.py",
         "test_uniform_control.py",
         "test_uniform_control_model_cli.py",
         "test_unpack_tile_words.py",
@@ -3093,6 +3116,7 @@ ts_py_test(
         "//experiments:dense4_block_byte_identity_pair.sh",
         "//experiments:dense4_comparator_one_teacher.sh",
         "//experiments:dense_fused_oracle.sh",
+        "//experiments:fp4_reeval/serve_live.sh",
         "//experiments:gemv_chain.sh",
         "//experiments:gemv_pf_chain.sh",
         "//experiments:glm53_508_graph_qual/mhc_split_run.sh",
@@ -3263,6 +3287,7 @@ ts_py_test(
         "//experiments:dense4_block_byte_identity_pair.sh",
         "//experiments:dense4_comparator_one_teacher.sh",
         "//experiments:dense_fused_oracle.sh",
+        "//experiments:fp4_reeval/serve_live.sh",
         "//experiments:gemv_chain.sh",
         "//experiments:gemv_pf_chain.sh",
         "//experiments:glm53_508_graph_qual/mhc_split_run.sh",
@@ -5363,6 +5388,7 @@ ts_py_test(
         "//experiments:dense4_block_byte_identity_pair.sh",
         "//experiments:dense4_comparator_one_teacher.sh",
         "//experiments:dense_fused_oracle.sh",
+        "//experiments:fp4_reeval/serve_live.sh",
         "//experiments:gemv_chain.sh",
         "//experiments:gemv_pf_chain.sh",
         "//experiments:glm53_508_graph_qual/mhc_split_run.sh",
@@ -5531,6 +5557,7 @@ ts_py_test(
         "//experiments:dense4_block_byte_identity_pair.sh",
         "//experiments:dense4_comparator_one_teacher.sh",
         "//experiments:dense_fused_oracle.sh",
+        "//experiments:fp4_reeval/serve_live.sh",
         "//experiments:gemv_chain.sh",
         "//experiments:gemv_pf_chain.sh",
         "//experiments:glm53_508_graph_qual/mhc_split_run.sh",
@@ -9759,6 +9786,7 @@ ts_py_library(
         "//src/tessera:tcq_fused.py",
         "//src/tessera:trellis.py",
         "//src/tessera:two_term_fp8.py",
+        "//src/tessera:two_term_fp8_cuda.py",
         "//src/tessera:uniform_control.py",
         "//src/tessera:unit_artifact.py",
         "//src/tessera:window_gemm.py",
@@ -10133,6 +10161,7 @@ ts_py_library(
         "test_native_dense_tp.py",
         "test_native_fd_loader_lifetime.py",
         "test_native_fp8_quant.py",
+        "test_native_identity_map_files.py",
         "test_native_manifest_footprint.py",
         "test_native_measurement_acceptance.py",
         "test_native_moe_glm_owner.py",
@@ -10155,6 +10184,7 @@ ts_py_library(
         "test_native_window_moe_method.py",
         "test_no_gridbook_import.py",
         "test_nope_execution_identity.py",
+        "test_nvfp4_vllm_http.py",
         "test_original_wire_generation_origins.py",
         "test_p0_buffers_runner_cache_record.py",
         "test_pack_levels_device.py",
@@ -10202,6 +10232,7 @@ ts_py_library(
         "test_rdna_quant_contract.py",
         "test_rdna_regdirect.py",
         "test_rdna_regdirect_bf16.py",
+        "test_rdna_regdirect_two_term.py",
         "test_rdna_window.py",
         "test_rdna_wmma_arith.py",
         "test_rdna_wmma_arith_probe.py",
@@ -10378,6 +10409,7 @@ ts_py_library(
         "test_ts5_stage_cleanup.py",
         "test_ts944_caller_forwarding.py",
         "test_two_term_fp8.py",
+        "test_two_term_fp8_cuda.py",
         "test_uniform_control.py",
         "test_uniform_control_model_cli.py",
         "test_unpack_tile_words.py",
@@ -13240,6 +13272,71 @@ ts_py_library(
 )
 
 ts_py_test(
+    name = "test_native_identity_map_files",
+    path = "tests/test_native_identity_map_files.py",
+    library = ":test_native_identity_map_files_lib",
+    data = [
+        "//:pyproject.toml",
+        "//experiments:t8r_speed/bench_t8r.sh",
+        "//experiments:t8r_speed/build_ext.sh",
+    ],
+    deps = [
+        "//experiments:routed_pair_oracle",
+        "//experiments:t8r_speed/bench_class_dispatch",
+        "//experiments:t8r_speed/bench_geometry",
+        "//experiments:t8r_speed/bench_t8r",
+        "//experiments:t8r_speed/bench_uniform_production_arm",
+        "//experiments:t8r_speed/finalize_native_build",
+        "//src/tessera:bf16_route_cycle",
+        "//src/tessera:serving/__init__",
+    ],
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_native_identity_map_files.bytes",
+    path = "tests/test_native_identity_map_files.py",
+    library = ":test_native_identity_map_files_lib",
+    data = [
+        "//:pyproject.toml",
+        "//experiments:t8r_speed/bench_t8r.sh",
+        "//experiments:t8r_speed/build_ext.sh",
+    ],
+    deps = [
+        "//experiments:routed_pair_oracle",
+        "//experiments:t8r_speed/bench_class_dispatch",
+        "//experiments:t8r_speed/bench_geometry",
+        "//experiments:t8r_speed/bench_t8r",
+        "//experiments:t8r_speed/bench_uniform_production_arm",
+        "//experiments:t8r_speed/finalize_native_build",
+        "//src/tessera:bf16_route_cycle",
+        "//src/tessera:serving/__init__",
+    ],
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_native_identity_map_files_lib",
+    srcs = [
+        "test_native_identity_map_files.py",
+    ],
+    deps = [
+        "//experiments:t8r_speed/declared_inputs",
+        "//experiments:t8r_speed/piece_major_protocol",
+        "//src/tessera:__init___cycle",
+        "//src/tessera:native_identity",
+    ],
+)
+
+ts_py_test(
     name = "test_native_manifest_footprint",
     path = "tests/test_native_manifest_footprint.py",
     library = ":test_native_manifest_footprint_lib",
@@ -14141,6 +14238,39 @@ ts_py_library(
         "//src/tessera:bf16_route_cycle",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/graph_equivalence",
+    ],
+)
+
+ts_py_test(
+    name = "test_nvfp4_vllm_http",
+    path = "tests/test_nvfp4_vllm_http.py",
+    library = ":test_nvfp4_vllm_http_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_nvfp4_vllm_http.bytes",
+    path = "tests/test_nvfp4_vllm_http.py",
+    library = ":test_nvfp4_vllm_http_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_nvfp4_vllm_http_lib",
+    srcs = [
+        "test_nvfp4_vllm_http.py",
+    ],
+    deps = [
+        "//experiments:fp4_reeval/live_http",
+        "//experiments:fp4_reeval/route_counts",
     ],
 )
 
@@ -15578,6 +15708,7 @@ ts_py_test(
         "//experiments:dense4_block_byte_identity_pair.sh",
         "//experiments:dense4_comparator_one_teacher.sh",
         "//experiments:dense_fused_oracle.sh",
+        "//experiments:fp4_reeval/serve_live.sh",
         "//experiments:gemv_chain.sh",
         "//experiments:gemv_pf_chain.sh",
         "//experiments:glm53_508_graph_qual/mhc_split_run.sh",
@@ -15751,6 +15882,7 @@ ts_py_test(
         "//experiments:dense4_block_byte_identity_pair.sh",
         "//experiments:dense4_comparator_one_teacher.sh",
         "//experiments:dense_fused_oracle.sh",
+        "//experiments:fp4_reeval/serve_live.sh",
         "//experiments:gemv_chain.sh",
         "//experiments:gemv_pf_chain.sh",
         "//experiments:glm53_508_graph_qual/mhc_split_run.sh",
@@ -16445,6 +16577,41 @@ ts_py_library(
 )
 
 ts_py_test(
+    name = "test_rdna_regdirect_two_term",
+    path = "tests/test_rdna_regdirect_two_term.py",
+    library = ":test_rdna_regdirect_two_term_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_rdna_regdirect_two_term.bytes",
+    path = "tests/test_rdna_regdirect_two_term.py",
+    library = ":test_rdna_regdirect_two_term_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_rdna_regdirect_two_term_lib",
+    srcs = [
+        "test_rdna_regdirect_two_term.py",
+    ],
+    deps = [
+        "//src/tessera:__init___cycle",
+        "//src/tessera:errors",
+        "//src/tessera:rdna_regdirect",
+        ":csrc/check_rdna_regdirect_two_term",
+    ],
+)
+
+ts_py_test(
     name = "test_rdna_window",
     path = "tests/test_rdna_window.py",
     library = ":test_rdna_window_lib",
@@ -16462,6 +16629,7 @@ ts_py_test(
         "//src/tessera:serving/csrc/regdirect_routed.cu",
         "//src/tessera:serving/csrc/routed_fused_window.cu",
         "//src/tessera:serving/csrc/sm86_regdirect.cu",
+        "//src/tessera:serving/csrc/two_term_fp8_quant.cu",
         "//src/tessera:serving/csrc/window_gemv.cu",
     ],
     lane = "torch",
@@ -16489,6 +16657,7 @@ ts_py_test(
         "//src/tessera:serving/csrc/regdirect_routed.cu",
         "//src/tessera:serving/csrc/routed_fused_window.cu",
         "//src/tessera:serving/csrc/sm86_regdirect.cu",
+        "//src/tessera:serving/csrc/two_term_fp8_quant.cu",
         "//src/tessera:serving/csrc/window_gemv.cu",
     ],
     lane = "bytes",
@@ -19182,6 +19351,7 @@ ts_py_test(
         "//experiments:dense4_block_byte_identity_pair.sh",
         "//experiments:dense4_comparator_one_teacher.sh",
         "//experiments:dense_fused_oracle.sh",
+        "//experiments:fp4_reeval/serve_live.sh",
         "//experiments:gemv_chain.sh",
         "//experiments:gemv_pf_chain.sh",
         "//experiments:glm53_508_graph_qual/mhc_split_run.sh",
@@ -19352,6 +19522,7 @@ ts_py_test(
         "//experiments:dense4_block_byte_identity_pair.sh",
         "//experiments:dense4_comparator_one_teacher.sh",
         "//experiments:dense_fused_oracle.sh",
+        "//experiments:fp4_reeval/serve_live.sh",
         "//experiments:gemv_chain.sh",
         "//experiments:gemv_pf_chain.sh",
         "//experiments:glm53_508_graph_qual/mhc_split_run.sh",
@@ -19872,6 +20043,7 @@ ts_py_test(
         "//experiments:dense4_block_byte_identity_pair.sh",
         "//experiments:dense4_comparator_one_teacher.sh",
         "//experiments:dense_fused_oracle.sh",
+        "//experiments:fp4_reeval/serve_live.sh",
         "//experiments:gemv_chain.sh",
         "//experiments:gemv_pf_chain.sh",
         "//experiments:glm53_508_graph_qual/mhc_split_run.sh",
@@ -20040,6 +20212,7 @@ ts_py_test(
         "//experiments:dense4_block_byte_identity_pair.sh",
         "//experiments:dense4_comparator_one_teacher.sh",
         "//experiments:dense_fused_oracle.sh",
+        "//experiments:fp4_reeval/serve_live.sh",
         "//experiments:gemv_chain.sh",
         "//experiments:gemv_pf_chain.sh",
         "//experiments:glm53_508_graph_qual/mhc_split_run.sh",
@@ -24168,6 +24341,7 @@ ts_py_test(
         "//experiments:dense4_block_byte_identity_pair.sh",
         "//experiments:dense4_comparator_one_teacher.sh",
         "//experiments:dense_fused_oracle.sh",
+        "//experiments:fp4_reeval/serve_live.sh",
         "//experiments:gemv_chain.sh",
         "//experiments:gemv_pf_chain.sh",
         "//experiments:glm53_508_graph_qual/mhc_split_run.sh",
@@ -24338,6 +24512,7 @@ ts_py_test(
         "//experiments:dense4_block_byte_identity_pair.sh",
         "//experiments:dense4_comparator_one_teacher.sh",
         "//experiments:dense_fused_oracle.sh",
+        "//experiments:fp4_reeval/serve_live.sh",
         "//experiments:gemv_chain.sh",
         "//experiments:gemv_pf_chain.sh",
         "//experiments:glm53_508_graph_qual/mhc_split_run.sh",
@@ -27446,6 +27621,40 @@ ts_py_test(
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
     ],
     timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_two_term_fp8_cuda",
+    path = "tests/test_two_term_fp8_cuda.py",
+    library = ":test_two_term_fp8_cuda_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_two_term_fp8_cuda.bytes",
+    path = "tests/test_two_term_fp8_cuda.py",
+    library = ":test_two_term_fp8_cuda_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_two_term_fp8_cuda_lib",
+    srcs = [
+        "test_two_term_fp8_cuda.py",
+    ],
+    deps = [
+        "//src/tessera:__init___cycle",
+        "//src/tessera:two_term_fp8",
+        "//src/tessera:two_term_fp8_cuda",
+    ],
 )
 
 ts_py_library(
