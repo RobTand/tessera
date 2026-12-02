@@ -93,6 +93,22 @@ def test_value_down_applies_row_scale_before_router_weight_without_weight_roundi
 
 @cuda
 @pytest.mark.parametrize("family", LIBRARY_IDS, indirect=True)
+def test_swiglu_preserves_nan_scale_rows(family):
+    fused = _fused(_bundles(family, _stacks(family, experts=1, cut=False)))
+    fused.gate.scale_all[0, 0] = float("nan")
+    fused.up.scale_all[0, 1] = float("nan")
+    ids = torch.zeros((1, 1), dtype=torch.int32, device="cuda")
+    routing = fused._routing(ids, torch.ones_like(ids, dtype=torch.float32))
+    x, scale = fused._quantized(torch.ones(1, HIDDEN, dtype=torch.bfloat16, device="cuda"), None, 1)
+    out = torch.empty(1, INTER, dtype=torch.bfloat16, device="cuda")
+    expected = torch.arange(INTER, device="cuda") < 2
+    for limit in (0.5, float("inf")):
+        fused._launch(0, x, scale, routing, a_row_mode=0, mul_weight=False, limit=limit, out=out)
+        assert torch.equal(out[0].isnan(), expected), "SwiGLU must preserve both NaN scale rows"
+
+
+@cuda
+@pytest.mark.parametrize("family", LIBRARY_IDS, indirect=True)
 @pytest.mark.parametrize("t", [1, 7, 71])
 def test_fused_forward_matches_the_per_expert_oracle_and_the_compact_adapter(family, t):
     """M = 1 (decode), a short batch, and 71 x 3 = 213 routes so at least one
