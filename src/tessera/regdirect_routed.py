@@ -160,7 +160,9 @@ def _columns(two_term_act: bool) -> int:
 
 
 def route_tiles(m: int, top_k: int, experts: int, *, two_term_act: bool = False) -> int:
-    """Select 1, 8 or 16 physical tiles from the mean number of routes per expert."""
+    """Select 1, 8 or 16 tiles from the mean routes per expert. At M=4096 in stage-1
+    gpu-01, two 64-route superblocks doubled the time. A 128-route single-term
+    superblock let the kernel read each expert's wire once."""
     routes = m * top_k
     capacity = _columns(two_term_act) * experts
     if routes <= capacity:
@@ -176,10 +178,8 @@ DECODE_DEPTH = 4       # the decode path's prefetch depth (rd_decode D): the pip
 
 
 def k_parts(items: int, tiles: int, grid: int, ks: int) -> int:
-    """K parts for the decode path: the P in 1..8 with the least estimated time per CTA,
-    rounds x (k-steps per part + the pipeline refill of DECODE_DEPTH k-steps).  A part costs a
-    refill and a partial-sum exchange, so P > 1 pays only where it fills idle CTAs (gate/up at
-    M = 1: P = 3; M = 16 and down at M = 1: P = 1)."""
+    """Choose the K part count for decode (rt=1). Minimize CTA rounds times
+    the sum of K steps per part and pipeline refill depth."""
     best, best_cost = 1, None
     for p in range(1, min(8, ks) + 1):
         rounds = -(-(items * tiles * p) // grid)
@@ -378,7 +378,8 @@ def forward(mode: int, payload, geom: Geometry, x_zero_row: torch.Tensor, a_scal
         raise ValueError("supply x_lo and a_scale_lo together")
     width = _columns(x_lo is not None) * geom.route_tiles
     if geom.superblock != width:
-        raise ValueError(f"x_lo requires superblock {width} for this launch, got {geom.superblock}")
+        terms = "single-term" if x_lo is None else "two-term"
+        raise ValueError(f"{terms} launch requires superblock {width}, got {geom.superblock}")
     residual = () if x_lo is None else (x_lo, a_scale_lo)
     _ext().forward(mode, geom.route_tiles, dump is not None, wire, w0, hist, h0, rate, kperm, table, wscale,
                    x_zero_row, a_scale, offsets, sorted_routes, rw, item_off, e0, e1, out, part, arrive, dbuf, zeros,
