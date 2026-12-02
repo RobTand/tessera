@@ -6673,7 +6673,8 @@ The four IMG-G cells cover only R896, where the run table is `[7]`. Their grade 
 
 **Activation operators (contract v72).** The `activation_operators` registry describes two
 operators for each quantized family. A format lists compatible IDs in `activation_contracts`.
-Its singular field selects the legacy default. A platform lists its implemented IDs by family.
+The v72 reader also checks each activation field that an older document supplies.
+The format’s singular `activation_contract` field selects the legacy default. A platform lists its implemented IDs by family.
 The operator registry and `supported_quant_methods` describe compatibility.
 Serving admission requires a matching qualification cell.
 The BF16 route passes its input through unchanged. The registry lists only quantized operators.

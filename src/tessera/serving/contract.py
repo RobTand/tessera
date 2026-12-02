@@ -396,7 +396,7 @@ def _validate_platform_entries(block: Mapping[str, Any],
         required = {"backend", arch_key, "serve_image", "executes"}
         if v72:
             required.add("activation_contracts")
-        _require_keys(entry, where, required=required, optional=_PLATFORM_OPTIONAL_KEYS)
+        _require_keys(entry, where, required=required, optional=_PLATFORM_OPTIONAL_KEYS | {"activation_contracts"})
         if backend == "cuda":
             capability = entry[arch_key]
             if (not isinstance(capability, list) or len(capability) != 2
@@ -434,17 +434,17 @@ def _validate_platform_entries(block: Mapping[str, Any],
                     "does not get to name a contract the dispatch does not run: the value "
                     "is DERIVED from the route or it is a claim about a runtime nobody "
                     "read. Publish null to say the route is unbacked here.")
-        if v72:
+        if "activation_contracts" in entry:
             supported = entry["activation_contracts"]
             _require_keys(supported, where + ".activation_contracts", required=set(contracts_by_family))
             for family, ids in supported.items():
                 compatible = ROUTES[_FAMILY_TO_ROUTE[family]]["activation_contracts"]
                 if (not isinstance(ids, list) or any(i not in compatible for i in ids)
                         or len(set(ids)) != len(ids)):
-                    raise ValueError(f"{where}.activation_contracts[{family!r}] must list distinct compatible operators")
+                    raise ValueError(f"{where}.activation_contracts[{family!r}] must list distinct operators from {compatible!r}, got {ids!r}")
                 if (contracts_by_family[family] in ids) != (executes[family] is not None):
                     raise ValueError(f"{where}.activation_contracts[{family!r}] makes the opposite claim "
-                                     "to executes about the legacy operator")
+                                     f"to executes about {contracts_by_family[family]!r}")
 
 
 def contract_path():
@@ -1498,11 +1498,19 @@ def validate_serving_contract(contract: Mapping[str, Any], *,
     if contract["contract_version"] >= 57 and "routed_units" not in contract["producer_interface"]:
         raise ValueError("runtime_contract v57 requires producer_interface.routed_units")
 
-    if v72:
-        if contract["supported_quant_methods"] != list(SUPPORTED_QUANT_METHODS):
-            raise ValueError("supported_quant_methods disagrees with the operator registry")
-        if json.dumps(contract["activation_operators"], sort_keys=True) != json.dumps(ACTIVATION_OPERATORS, sort_keys=True):
-            raise ValueError("activation_operators disagrees with the operator registry")
+    if "supported_quant_methods" in contract and contract["supported_quant_methods"] != list(SUPPORTED_QUANT_METHODS):
+        raise ValueError(f"runtime_contract.supported_quant_methods must list {SUPPORTED_QUANT_METHODS!r}, "
+                         f"got {contract['supported_quant_methods']!r}")
+    if "activation_operators" in contract:
+        operators = contract["activation_operators"]
+        _require_keys(operators, "runtime_contract.activation_operators", required=set(ACTIVATION_OPERATORS))
+        for name, fields in ACTIVATION_OPERATORS.items():
+            where = f"runtime_contract.activation_operators[{name!r}]"
+            _require_keys(operators[name], where, required=set(fields))
+            for field, expected in fields.items():
+                value = operators[name][field]
+                if type(value) is not type(expected) or value != expected:
+                    raise ValueError(f"{where}.{field} must be {expected!r}, got {value!r}")
     families = {}
     for i, entry in enumerate(contract["formats"]):
         where = f"runtime_contract.formats[{i}]"
@@ -1534,8 +1542,10 @@ def validate_serving_contract(contract: Mapping[str, Any], *,
                 f"{route} route executes {expected_contract!r} "
                 "(tessera.serving.scheme.ROUTES). The route is the authority; a document that "
                 "disagreed with it would price an A side the runtime does not execute.")
-        if v72 and entry.get("activation_contracts") != list(ROUTES[route]["activation_contracts"]):
-            raise ValueError(f"{where}.activation_contracts must list the route's compatible operators")
+        if v72 or "activation_contracts" in entry:
+            compatible = list(ROUTES[route]["activation_contracts"])
+            if entry.get("activation_contracts") != compatible:
+                raise ValueError(f"{where}.activation_contracts must list {compatible!r}, got {entry.get('activation_contracts')!r}")
         if entry["kind"] != FORMAT_KIND:
             raise ValueError(f"{where}.kind must be {FORMAT_KIND!r}, got {entry['kind']!r}")
         # The residency, where a gate can read it.  It belongs on the ROW and
@@ -1650,7 +1660,7 @@ def validate_serving_contract(contract: Mapping[str, Any], *,
     # sentence an AMD box needs said: this family has NO native route on this
     # device.  Silence had to stand in for it, and a silence is not an
     # attestation.  An entry says it now, per family, in ``executes``.
-    _validate_platform_entries(block, contracts_by_family, v72=v72 or "activation_operators" in contract)
+    _validate_platform_entries(block, contracts_by_family, v72=v72)
     _cell_scope: dict = {}
     cell_ids: set[str] = set()
     cell_structures: list[str] = []

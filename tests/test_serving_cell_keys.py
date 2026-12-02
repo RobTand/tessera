@@ -173,7 +173,7 @@ def test_published_activation_operator_abi(operator, grid, row_scale, scope, ter
         num_terms=terms, term_policy="all_active_rows", requires_input_global_scale=static,
         required_quant_method="tessera_activation_v1" if terms == 2 else "tessera")
     payload["activation_operators"][operator]["requires_input_global_scale"] = int(static)
-    with pytest.raises(ValueError, match="activation_operators"):
+    with pytest.raises(ValueError, match=rf"{operator}.*requires_input_global_scale"):
         contract.validate_serving_contract(payload)
 
 
@@ -187,3 +187,36 @@ def test_explicit_platform_operator_needs_its_own_backing():
     contract.validate_serving_contract(payload)
     assert contract.platform_execution_contract(family, platform, payload) == ("unbacked", None)
     assert contract.platform_execution_contract(family, platform, payload, activation_contract=t2) == ("backed", t2)
+
+
+@pytest.mark.parametrize("version", [71, 72])
+@pytest.mark.parametrize("block", ["supported_quant_methods", "activation_operators", "format", "platform"])
+def test_activation_fields_name_bad_values_when_present(version, block):
+    payload = contract.load_serving_contract()
+    payload["contract_version"] = version
+    if version == 71:
+        for key in ("supported_quant_methods", "activation_operators", "stock_activation_overrides"):
+            if key != block:
+                del payload[key]
+        for i, entry in enumerate(payload["formats"]):
+            if block != "format" or i:
+                del entry["activation_contracts"]
+        for name, platform in payload["lane_eligibility"]["platforms"].items():
+            if block != "platform" or name != "sm_121":
+                del platform["activation_contracts"]
+    contract.validate_serving_contract(payload)
+    operator = "e4m3_per_row_unfloored_t2"
+    if block == "supported_quant_methods":
+        payload[block].append("unknown_method")
+        reason = "supported_quant_methods.*unknown_method"
+    elif block == "activation_operators":
+        payload[block][operator]["scale_scope"] = "unknown_scope"
+        reason = operator + ".*scale_scope"
+    elif block == "format":
+        payload["formats"][0]["activation_contracts"].append("unknown_operator")
+        reason = "activation_contracts.*unknown_operator"
+    else:
+        payload["lane_eligibility"]["platforms"]["sm_121"]["activation_contracts"]["TESSERA_E4M3_K1"].append("unknown_operator")
+        reason = "activation_contracts.*unknown_operator"
+    with pytest.raises(ValueError, match=reason):
+        contract.validate_serving_contract(payload)
