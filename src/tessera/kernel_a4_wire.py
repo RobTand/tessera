@@ -143,21 +143,22 @@ if _TL is not None:
                           nibbles, lut, out, scales, rows, cols, size,
                           MEMORY: _TL.constexpr, L: _TL.constexpr,
                           WINDOW: _TL.constexpr, BLOCK: _TL.constexpr):
-        idx = _TL.program_id(0) * BLOCK + _TL.arange(0, BLOCK)
-        live = idx < rows * (cols // 2)
+        rows64 = _TL.cast(rows, _TL.int64)
+        idx = _TL.program_id(0).to(_TL.int64) * BLOCK + _TL.arange(0, BLOCK)
+        live = idx < rows64 * (cols // 2)
         r = idx // (cols // 2)
         k = 2 * (idx % (cols // 2))
         a = _pair(body, starts, rates, code_starts, codes, labels, initial, k, r // 2, size, live, MEMORY, L, WINDOW)
         b = _pair(body, starts, rates, code_starts, codes, labels, initial, k + 1, r // 2, size, live, MEMORY, L, WINDOW)
-        shift = 4 * (r & 1)
+        shift = 4 * (r & 1).to(_TL.int32)
         _TL.store(out + idx, ((a >> shift) & 15) | (((b >> shift) & 15) << 4), mask=live)
         sidx = idx
-        slive = sidx < rows * (cols // 16)
+        slive = sidx < rows64 * (cols // 16)
         sr = sidx // (cols // 16)
         sg = sidx % (cols // 16)
-        ni = sg * rows + sr
+        ni = sg * rows64 + sr
         nb = _TL.load(nibbles + ni // 2, mask=slive, other=0)
-        nib = (nb >> (4 * (1 - (ni & 1)))) & 15
+        nib = (nb >> (4 * (1 - (ni & 1).to(_TL.int32)))) & 15
         scale = _TL.load(lut + nib, mask=slive, other=0)
         _TL.store(scales + sidx, scale, mask=slive)
 
@@ -199,9 +200,9 @@ if _TL is not None:
             odd = ((ca >> 4) | (cb & 240)).to(_TL.uint8)
             w = _TL.interleave(even, odd)
             g = _TL.arange(0, BK // 16)
-            si = (k0 // 16 + g)[None, :] * rows + ni[:, None]
+            si = (k0 // 16 + g).to(_TL.int64)[None, :] * rows + ni[:, None]
             nb = _TL.load(nibbles + e * NS + si // 2).to(_TL.int32)
-            nib = (nb >> (4 * (1 - (si & 1)))) & 15
+            nib = (nb >> (4 * (1 - (si & 1).to(_TL.int32)))) & 15
             sw = _TL.load(lut + e * 16 + nib).to(_TL.float8e4nv, bitcast=True)
             kp = k0 // 2 + _TL.arange(0, BK // 2)
             av = _TL.load(a + token[:, None] * (cols // 2) + kp[None, :], mask=live_m[:, None], other=0)

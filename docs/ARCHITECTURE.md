@@ -1018,6 +1018,7 @@ Grouped span-two dispatch requires one output row per token identifier.
 The grouped wire reader requires contiguous expert offsets and route identifiers.
 The grouped kernels compute each stacked expert base with a 64-bit product.
 Dense and grouped A4 kernels use 64-bit row offsets for activation codes, activation scales and output.
+In `kernel_a4_wire`, `_a4_wire_gemm_kernel` also widens its scale-nibble group-by-row product to 64 bits, and `_wire_dump_kernel` widens its element index, code and scale extent bounds, and nibble index to 64 bits.
 The quality helper takes `--quality-structure` and
 records each actual served recipe and encoder byte count independently.
 This reader admits served fourteen-bit WINDOW and research twelve-bit WINDOW.
@@ -7119,7 +7120,11 @@ pricing does not see -- and would be refused by name; here every caller
 hands the wrapper a fresh contiguous batch, the copy is free, and a refusal
 would only move the same `contiguous()` into the benchmark. The docstring
 says so. The day a route or the encoder imports `tessera.kernel`, that test
-fails naming the importer, and the copy becomes a refusal.
+fails naming the importer, and the copy becomes a refusal. `_gemm_kernel`
+computes its activation, output, and scale-plane stride products in 64 bits
+(`offs_m` and `k // half` widened to `tl.int64` before multiplication), and the
+legacy sliced, nvfp4_sliced, wide, and tuple GEMV kernels widen their `g * rows` scale-plane
+products to `tl.int64`.
 
 ### 3.7 A registered grid whose forest has no wire has no forest
 
