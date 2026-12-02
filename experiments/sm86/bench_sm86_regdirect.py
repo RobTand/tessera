@@ -152,10 +152,18 @@ def main():
             logical = rd.resident_bytes(weight) * active // experts + values.nbytes + out.nbytes
             if scale is not None:
                 logical += scale.nbytes
-            if extra:
-                logical += values.nbytes + scale.nbytes
+            low_rows = 0
+            if extra and rd._route_tiles(ids.numel(), experts) == 1:
+                sorted_routes = ids.flatten().argsort(stable=True)
+                used = set()
+                for _, first, end in routing._items.tolist():
+                    if end - first <= 4:
+                        flat = sorted_routes[first:end].tolist()
+                        used.update(route // top_k if mode == 0 else route for route in flat)
+                low_rows = len(used)
+                logical += low_rows * (k * values.element_size() + scale.element_size())
             warm_us, cold_us = statistics.median(warm), statistics.median(cold)
-            result = dict(direction=direction, mode=mode, m=m, a_mode=a_mode, active_experts=active, logical_bytes=logical,
+            result = dict(direction=direction, mode=mode, m=m, a_mode=a_mode, active_experts=active, low_rows=low_rows, logical_bytes=logical,
                           warm_us=warm_us, cold_us=cold_us, warm_gbs=logical/(1000*warm_us),
                           cold_gbs=logical/(1000*cold_us), warm_samples_us=warm, cold_samples_us=cold,
                           **energy(graph, power, m, warm_us))
