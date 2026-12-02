@@ -709,6 +709,29 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "rdna_window",
+    srcs = [
+        "rdna_window.py",
+    ],
+    data = [
+        "serving/csrc/rdna_window.cu",
+        "serving/csrc/rdna_window_prepare.cuh",
+        "serving/csrc/rdna_window_reader.cuh",
+        "serving/csrc/rdna_wmma.cuh",
+    ],
+    deps = [
+        ":__init___cycle",
+        ":bf16_route_cycle",
+        ":errors",
+        ":jit_build_lock",
+        ":load_built",
+        ":rdna_quant",
+        ":serving/__init__",
+        ":serving/residency",
+    ],
+)
+
+ts_py_library(
     name = "regdirect_op",
     srcs = [
         "regdirect_op.py",
