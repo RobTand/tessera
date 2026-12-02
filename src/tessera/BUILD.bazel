@@ -1153,6 +1153,7 @@ ts_py_library(
         ":regdirect_routed",
         ":routed_fused",
         ":two_term_fp8",
+        ":two_term_fp8_cuda",
     ],
 )
 

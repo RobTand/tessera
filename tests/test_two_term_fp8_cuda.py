@@ -22,8 +22,9 @@ dtypes = (torch.bfloat16, torch.float16, torch.float32)
     (torch.ones(2, 3).T, "contiguous"),
 ])
 def test_invalid_input(x, reason):
-    from tessera.two_term_fp8_cuda import quantize_e4m3_two_term_cuda
+    from tessera.two_term_fp8_cuda import quantize_e4m3_two_term_cuda, supports
 
+    assert not supports(x)
     with pytest.raises(ValueError, match=reason):
         quantize_e4m3_two_term_cuda(x)
 

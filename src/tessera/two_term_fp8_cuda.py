@@ -31,18 +31,34 @@ def _ext():
                     extra_cuda_cflags=["-O3", "-lineinfo", *backend.offload_flags(token)])
 
 
-def quantize_e4m3_two_term_packed(x: torch.Tensor, *, pad_zero_row: bool = False):
-    """Return codes [2, rows + pad, K] and FP32 scales [2, rows] in the routed-dispatcher layout."""
+def _input_error(x: torch.Tensor, pad_zero_row: bool) -> str | None:
     if x.ndim != 2:
-        raise ValueError("expected a 2-D activation")
-    if min(x.shape) == 0:
-        raise ValueError("rows and columns must be positive")
+        return "expected a 2-D activation"
+    rows, columns = x.shape
+    if rows == 0 or columns == 0:
+        return "rows and columns must be positive"
+    if rows + pad_zero_row > torch.iinfo(torch.int32).max:
+        return "padded rows exceed the CUDA grid limit"
     if x.dtype not in (torch.bfloat16, torch.float16, torch.float32):
-        raise ValueError("expected BF16, FP16 or FP32 dtype")
+        return "expected BF16, FP16 or FP32 dtype"
+    if not x.is_cuda or torch.version.hip:
+        return "expected an NVIDIA CUDA activation"
+    if x.layout != torch.strided:
+        return "expected a strided activation"
+    return None
+
+
+def supports(x: torch.Tensor, *, pad_zero_row: bool = False) -> bool:
+    """Return whether CUDA can quantize this activation after any required contiguous copy."""
+    return _input_error(x, pad_zero_row) is None
+
+
+def quantize_e4m3_two_term_packed(x: torch.Tensor, *, pad_zero_row: bool = False):
+    """Quantize contiguous input into codes [2, rows + pad, K] and FP32 scales [2, rows]."""
     if not x.is_contiguous():
         raise ValueError("expected a contiguous activation")
-    if not x.is_cuda or torch.version.hip:
-        raise ValueError("expected an NVIDIA CUDA activation")
+    if reason := _input_error(x, pad_zero_row):
+        raise ValueError(reason)
     with torch.cuda.device(x.device):
         return _ext().packed(x, pad_zero_row)
 
