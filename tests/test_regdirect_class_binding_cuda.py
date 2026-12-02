@@ -123,17 +123,18 @@ def test_graph_replay_follows_new_routing(mode, m):
         assert torch.equal(out, want), f"replay with routing seed {seed} differs from eager"
 
 
-def _native_case(rt=1, parts=2, mode=0):
+def _native_case(rt=1, parts=2, mode=0, two_term=False):
     rows, ks, routes = rr.TILE, 4, rt * 8 + 2
     st = make_stack(mode, 1, rows, ks, [(4, 3, 2)], 13, "cuda")
     stack = rr.FragmentStack(**st)
-    geom = rr.Geometry(rt, rt * 8, parts, rows // (64 if rt == 16 else rr.TILE), 8)
+    width = RegDirectClassKernel(1, 1, "cuda", two_term_act=two_term).geometry(mode, 1, stack.planes()).superblock * rt
+    geom = rr.Geometry(rt, width, parts, rows // (64 if mode == 0 and rt == 16 else rr.TILE), 8)
     part, arrive = rr.scratch(geom, 1, routes, "cuda")
     x = torch.ones((routes, stack.k), device="cuda").to(torch.float8_e4m3fn)
     args = dict(mode=mode, payload=stack.planes() + (part, arrive), geom=geom, x_zero_row=rr.with_zero_row(x),
                 a_scale=torch.ones(routes, device="cuda"), offsets=torch.tensor([0, routes], dtype=torch.int32, device="cuda"),
                 sorted_routes=torch.arange(routes, dtype=torch.int32, device="cuda"), route_weight=None,
-                item_off=torch.tensor([0, 2], dtype=torch.int32, device="cuda"), e0=0, e1=1,
+                item_off=torch.tensor([0, (routes + width - 1) // width], dtype=torch.int32, device="cuda"), e0=0, e1=1,
                 out=torch.empty(routes, rows + 2, dtype=torch.bfloat16, device="cuda")[:, :rows],
                 top_k=1, a_row_mode=0, mul_weight=False, limit=LIMIT)
     return st, args
@@ -159,11 +160,11 @@ def test_native_abi_requires_e4m3_x(dtype):
         pytest.fail(f"native forward accepted {dtype} and returned {args['out'][0, 0].item()}")
 
 
-@pytest.mark.parametrize("rt,parts,two_term", [(1, 2, False), (1, 2, True), (8, 1, False), (16, 1, False)])
+@pytest.mark.parametrize("rt,parts,two_term", [(1, 2, False), (1, 2, True), (8, 1, False), (16, 1, False), (8, 1, True), (16, 1, True)])
 def test_swiglu_preserves_nan_and_dumps_each_experts_weights(rt, parts, two_term):
     from fragment_synth import reference_decode
 
-    st, args = _native_case(rt, parts)
+    st, args = _native_case(rt, parts, two_term=two_term)
     expected = reference_decode(st, 0)
     args["dump"] = torch.full_like(expected.unsqueeze(0), 0xff)
     st["wscale"][0, 0, 0] = float("nan")
@@ -188,9 +189,11 @@ def test_swiglu_preserves_nan_and_dumps_each_experts_weights(rt, parts, two_term
 @pytest.mark.parametrize("field", ["table_device", "table_alignment", "x_alignment", "out_stride", "top_k",
                                    "a_row_mode", "part", "arrive", "overlap", "x_lo_overlap"])
 def test_native_abi_refuses_invalid_operands(field):
-    _, args = _native_case()
+    _, args = _native_case(two_term=field == "x_lo_overlap")
     # No work items. Even the unfixed kernel cannot dereference the invalid operand.
     args["e1"] = args["e0"]
+    if field == "x_lo_overlap":
+        args.update(x_lo=args["x_zero_row"], a_scale_lo=args["a_scale"])
     rr.forward(**args)
     planes = list(args["payload"])
     table = planes[rr.PAYLOAD_FIELDS.index("table")]
@@ -549,3 +552,37 @@ def test_r2_through_r5_graph_capture_and_replay(mode):
             err = 6 * torch.finfo(torch.float32).eps * ref.abs()
             assert (out[yrow] >= (ref - err).float().bfloat16()).all()
             assert (out[yrow] <= (ref + err).float().bfloat16()).all()
+
+
+@pytest.mark.parametrize("field", ["x_zero_row", "a_scale", "x_lo", "a_scale_lo", "route_weight", "out", "wscale"])
+def test_borrowed_negative_view(field):
+    _, args = _native_case(mode=2, two_term=True)
+    args.update(x_lo=args["x_zero_row"], a_scale_lo=args["a_scale"], mul_weight=True,
+                route_weight=torch.ones_like(args["a_scale"]))
+    if field == "wscale":
+        planes = list(args["payload"])
+        index = rr.PAYLOAD_FIELDS.index(field)
+        planes[index] = planes[index]._neg_view()
+        args["payload"] = planes
+    else:
+        args[field] = args[field]._neg_view()
+    with pytest.raises(RuntimeError, match="negative view"):
+        rr.forward(**args)
+
+
+@pytest.mark.parametrize("field", ["bf16", "fp8", "scale"])
+def test_single_term_prepare_refuses_borrowed_negative_view(field):
+    from tessera.serving.native_ops import require_native_fp8_quant
+
+    require_native_fp8_quant("single-term input validation")
+    x = torch.ones(1, 32, device="cuda", dtype=torch.bfloat16)
+    scale = None
+    if field != "bf16":
+        x = x.to(torch.float8_e4m3fn)
+        scale = torch.ones(1, device=x.device)
+    if field == "scale":
+        scale = scale._neg_view()
+    else:
+        x = x._neg_view()
+    with pytest.raises(rr.GrammarError, match="negative view"):
+        RegDirectClassKernel(1, 1, x.device).prepare_input(x, scale, 1, "e4m3", x.device)

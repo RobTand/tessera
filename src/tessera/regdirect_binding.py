@@ -17,8 +17,7 @@ class RegDirectClassKernel:
     tensor payload holding every expert of the layer in storage order, so a span's absolute
     ``start``/``end`` index it directly. Each launch owns its split-K scratch. The claim counter
     is unused: work units are striped over a fixed grid. Set ``two_term_act=True`` (default
-    ``False``) to opt into two-term E4M3 activation residual packing on decode superblocks with
-    ``<= 4`` routes.
+    ``False``) to use two E4M3 terms per active route in decode and prefill.
     """
 
     def __init__(self, experts: int, top_k: int, device, *, two_term_act: bool = False):
@@ -28,7 +27,7 @@ class RegDirectClassKernel:
 
     def geometry(self, mode: int, tokens: int, payload) -> Geometry:
         _, rows, ks = payload_rows_ks(mode, payload)
-        return geometry(mode, tokens, self.top_k, rows, self.experts, ks, self.sms)
+        return geometry(mode, tokens, self.top_k, rows, self.experts, ks, self.sms, two_term_act=self.two_term_act)
 
     def work_shape(self, mode, tokens, index, parameters):
         g = self.geometry(mode, tokens, parameters["regdirect"][mode])
@@ -38,7 +37,9 @@ class RegDirectClassKernel:
         from .routed_fused import quantized_routed_input
         if family == "value":
             raise GrammarError("the register-direct kernel takes E4M3 activations, not the value family")
-        if self.two_term_act and x.dtype == torch.bfloat16 and a_scale is None:
+        if self.two_term_act:
+            if x.dtype != torch.bfloat16 or a_scale is not None:
+                raise GrammarError("two-term E4M3 requires BF16 input without an activation scale")
             from . import two_term_fp8_cuda
             if two_term_fp8_cuda.supports(x, pad_zero_row=True):
                 return two_term_fp8_cuda.quantize_e4m3_two_term_packed(x.contiguous(), pad_zero_row=True)
@@ -50,6 +51,8 @@ class RegDirectClassKernel:
             codes[1, :-1].copy_(lo)
             codes[:, -1].zero_()
             return codes, torch.stack((sh, sl))
+        if x.is_neg() or (a_scale is not None and a_scale.is_neg()):
+            raise GrammarError("single-term x and a_scale cannot be lazy negative views")
         xq, scale = quantized_routed_input(x, a_scale, rows, family, device)
         return with_zero_row(xq), scale
 
@@ -63,7 +66,7 @@ class RegDirectClassKernel:
         planes = tuple(payload[:len(PAYLOAD_FIELDS)])
         workspace = scratch(g, self.experts, routing.routes, x.device)
         x_lo = a_scale_lo = None
-        if x.ndim == 3:
+        if self.two_term_act:
             x, x_lo = x.unbind()
             a_scale, a_scale_lo = a_scale.unbind()
         forward(mode, planes + workspace, g, x, a_scale, routing.offsets, routing.flat_sorted,
