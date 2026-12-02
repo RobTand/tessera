@@ -515,6 +515,17 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "fragment_layout",
+    srcs = [
+        "fragment_layout.py",
+    ],
+    deps = [
+        ":__init__",
+        ":errors",
+    ],
+)
+
+ts_py_library(
     name = "fragment_wire",
     srcs = [
         "fragment_wire.py",
@@ -522,6 +533,7 @@ ts_py_library(
     deps = [
         ":__init__",
         ":errors",
+        ":fragment_layout",
         ":wire",
     ],
 )
@@ -1131,6 +1143,20 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "regdirect_binding",
+    srcs = [
+        "regdirect_binding.py",
+    ],
+    deps = [
+        ":__init__",
+        ":errors",
+        ":regdirect_routed",
+        ":routed_fused",
+        ":two_term_fp8",
+    ],
+)
+
+ts_py_library(
     name = "regdirect_op",
     srcs = [
         "regdirect_op.py",
@@ -1155,14 +1181,12 @@ ts_py_library(
     deps = [
         ":__init__",
         ":errors",
-        ":fragment_wire",
+        ":fragment_layout",
         ":jit_build_lock",
         ":kernel_window_gemv",
         ":load_built",
-        ":routed_fused",
         ":serving/__init__",
         ":serving/backend",
-        ":two_term_fp8",
         ":window_geometry",
     ],
 )

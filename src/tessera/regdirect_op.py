@@ -81,7 +81,7 @@ def _routed_regdirect_classes_fake(x, expert_ids, routing_weights, shared, gate_
 
 
 def bind(parameters: dict, kernel, device) -> tuple:
-    """The operation's argument groups for one layer from :func:`regdirect_routed.build_layer`:
+    """The operation's argument groups for one layer from :func:`regdirect_binding.build_layer`:
     ``(gate_up_planes, down_planes, gate_up_scratch, down_scratch, resources, resource_key)``.
     Validates each mode's planes once at bind time.
     The caller keeps ``resources`` alive (the registry holds it weakly) for the layer's life."""

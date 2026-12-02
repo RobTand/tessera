@@ -19,6 +19,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "experiments", 
 from fragment_synth import make_stack  # noqa: E402
 
 from tessera import regdirect_routed as rr  # noqa: E402
+from tessera.regdirect_binding import RegDirectClassKernel  # noqa: E402
 from tessera import routed_class_dispatch as rcd  # noqa: E402
 from tessera.routed_fused import _make_dispatch_resources, _routing_tables  # noqa: E402
 
@@ -67,7 +68,7 @@ def _run(kernel, resources, parameters, mode, x, a_scale, routing, out, *, class
 def test_class_dispatch_equals_one_launch(mode, m):
     device = torch.device("cuda")
     stacks = _stacks(device)
-    kernel = rr.RegDirectClassKernel(E, TOP_K, device)
+    kernel = RegDirectClassKernel(E, TOP_K, device)
     parameters = {"regdirect": {m: st.planes() for m, st in stacks.items()}}
     resources = _make_dispatch_resources(device, kernel)
     stack = stacks[mode]
@@ -89,7 +90,7 @@ def test_class_dispatch_equals_one_launch(mode, m):
 def test_graph_replay_follows_new_routing(mode, m):
     device = torch.device("cuda")
     stacks = _stacks(device)
-    kernel = rr.RegDirectClassKernel(E, TOP_K, device)
+    kernel = RegDirectClassKernel(E, TOP_K, device)
     parameters = {"regdirect": {m: st.planes() for m, st in stacks.items()}}
     resources = _make_dispatch_resources(device, kernel)
     stack = stacks[mode]
@@ -207,7 +208,7 @@ def test_split_k_graphs_share_weights_and_keep_private_partials(two_term_act):
     stack = rr.FragmentStack(**make_stack(2, 1, rr.TILE, 4, [(4, 3, 2)], 31, "cuda"))
     stack.table.fill_(0x38)  # E4M3 1.0.
     stack.wscale.fill_(1)
-    kernel = rr.RegDirectClassKernel(1, 1, "cuda", two_term_act=two_term_act)
+    kernel = RegDirectClassKernel(1, 1, "cuda", two_term_act=two_term_act)
     geom = kernel.geometry(2, 1, stack.planes())
     assert geom.k_parts > 1
     part, arrive = rr.scratch(geom, 1, 1, "cuda")
@@ -361,7 +362,7 @@ def test_eager_forward_and_class_dispatch_have_zero_host_sync():
 
     device = torch.device("cuda")
     stacks = _stacks(device)
-    kernel = rr.RegDirectClassKernel(E, TOP_K, device)
+    kernel = RegDirectClassKernel(E, TOP_K, device)
     parameters = {"regdirect": {m: st.planes() for m, st in stacks.items()}}
     resources = _make_dispatch_resources(device, kernel)
     ids, w = _ids(4, 77, device)
@@ -470,7 +471,7 @@ def test_r2_through_r5_graph_capture_and_replay(mode):
         st["table"] = (st["table"].int() % 9 - 4).to(torch.float8_e4m3fn).view(torch.uint8)
         st["wscale"] = (st["wscale"] * 1024).ceil() / 256
     stacks = {k: rr.FragmentStack(**st) for k, st in raw.items()}
-    kernel = rr.RegDirectClassKernel(E, TOP_K, device)
+    kernel = RegDirectClassKernel(E, TOP_K, device)
     parameters = {"regdirect": {k: st.planes() for k, st in stacks.items()}}
     resources = _make_dispatch_resources(device, kernel)
     stack = stacks[mode]
