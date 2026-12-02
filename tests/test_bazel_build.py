@@ -7,8 +7,10 @@ stale. tools/ci/bazel_parity.py holds Bazel's test population to the hosted
 gate's: every gate test file has one target per lane, and a target the cloud
 gate leaves out says why.
 """
+import ast
 import importlib.util
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -31,10 +33,59 @@ def parity():
 
 def test_the_generated_build_files_are_current():
     build_files = _load('build_files', 'tools/bazel/build_files.py')
-    generated = build_files.generate(ROOT)
-    stale = [key for key, text in generated.items()
-             if build_files.output_path(ROOT, key).read_text() != text]
-    assert stale == [], 'run tools/bazel/generate.sh'
+    assert build_files.main(['--check', '--root', str(ROOT)]) == 0
+
+
+@pytest.fixture
+def evidence(monkeypatch):
+    monkeypatch.syspath_prepend(str((ROOT / 'tools/bazel/build_files.py').parent))
+    import evidence
+    return evidence
+
+
+def test_snippet_walk_keeps_the_module_nodes(evidence):
+    tree = ast.parse("script = 'import sys'")
+    nodes = evidence.walk(tree)
+    evidence.walk(ast.parse(tree.body[0].value.value))
+    assert evidence.walk(tree) is nodes, 'walking a snippet evicted its module'
+
+
+def test_path_queries_use_the_file_indexes(evidence, tmp_path, monkeypatch):
+    files = ['one/two/common.toml', 'one/common.toml', 'three/common.toml', 'one/run.sh']
+    for file in files:
+        dest = tmp_path / file
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text('cat common.toml')
+    # Package data is independent of the file indexes.
+    monkeypatch.setattr(evidence, 'package_data', lambda *_: {})
+    indexed = evidence.Evidence(tmp_path, files)
+    assert indexed.files_by_name['common.toml'] == files[:3]
+    assert indexed.directories == {'one/', 'one/two/', 'three/'}
+    indexed.files = ()  # The three queries below must get their files from the indexes.
+    assert indexed.siblings(ast.parse('p.with_name("common.toml")')) == set(files[:3])
+    assert indexed.matching('one/*/*.toml') == {files[0]}
+    assert indexed.read_script(files[-1]) == (set(), set(files[:2]))
+
+
+def test_place_preserves_directory_facts_without_stat_per_candidate(evidence, tmp_path, monkeypatch):
+    (tmp_path / 'populated').mkdir()
+    (tmp_path / 'populated/item').touch()
+    (tmp_path / 'empty').mkdir()
+    monkeypatch.setattr(evidence, 'package_data', lambda *_: {})
+    indexed = evidence.Evidence(tmp_path, ['populated/item'])
+    facts = evidence.Facts()
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, 'stat', lambda *_: pytest.fail('place called stat for a repository candidate'))
+        with patch.context() as known:
+            known.setattr(os, 'listdir', lambda *_: pytest.fail('place listed an indexed directory'))
+            indexed.note(facts, 'populated', '')
+        for value in ('populated/item', 'absent'):
+            indexed.note(facts, value, '')
+    indexed.note(facts, 'empty', '')
+    assert facts.paths == {'populated/item'}
+    assert facts.bases == facts.directories == {'populated/', 'empty/'}
+    indexed.facts['reader'] = facts
+    assert indexed.tree_reads('reader') == {'populated/item'}
 
 
 def test_the_lock_export_names_the_gate_pins():
