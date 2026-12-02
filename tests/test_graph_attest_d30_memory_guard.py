@@ -37,7 +37,8 @@ class CleanupProcesses(FakeClock):
     def __init__(self, monkeypatch, *, cooperative=False, descendants=False):
         super().__init__()
         self.cooperative, self.pid, self.returncode = cooperative, 4242, None
-        self.groups = {4242: {4242, 4243} if descendants else {4242}, 9000: {9000}}
+        self.descendants = descendants
+        self.groups = {9000: {9000}}
         self.exit_at, self.events, self.reaped = None, [], False
         monkeypatch.setattr(window, "time", self)
         monkeypatch.setattr(window, "subprocess", SimpleNamespace(
@@ -50,6 +51,9 @@ class CleanupProcesses(FakeClock):
         return 1_800_000_000 + self.monotonic() - 100
 
     def launch(self, argv, **kwargs):
+        pgid = self.pid if kwargs.get("start_new_session") else 9000
+        self.groups.setdefault(pgid, set()).update(
+            {self.pid, *({self.pid + 1} if self.descendants else set())})
         return self
 
     def advance(self, seconds):
@@ -73,7 +77,9 @@ class CleanupProcesses(FakeClock):
         return self.returncode
 
     def killpg(self, pgid, sig):
-        members = self.groups[pgid]
+        members = self.groups.get(pgid)
+        if members is None:
+            raise ProcessLookupError(pgid)
         if not members:
             raise ProcessLookupError(pgid)
         if sig:
