@@ -105,27 +105,29 @@ def test_dtype_bytes_and_scalar_shape(planner, dtype, width):
 
 
 def test_native_dense_uses_rank_local_padding_and_tables(planner):
+    from tessera.serving_parts import NATIVE_WINDOW_BITS
     from tessera.window_geometry import TILE_ROWS
     storage = {"kind": "dense_window", "family": "TESSERA_FP8", "rates": [4] * 32,
-               "window_bits": 8, "tile_rows": TILE_ROWS}
+               "window_bits": NATIVE_WINDOW_BITS, "tile_rows": TILE_ROWS}
+    expected = TILE_ROWS * 32 * 4 // 8 + (1 << NATIVE_WINDOW_BITS) + 256 + 32 * 4 + 16 + 32 * 8 + 32 * 4
     placement = plan(allocation("dense", ranks=(0, 1), shard_axis=0, storage=storage),
-                     capacities=(9232, 9232))
+                     capacities=(expected, expected))
     report = planner.plan_residency(spec(dense=([64, 32], "bfloat16")), placement)
     # Each rank has 32 rows. The compact loader pads these rows to its row tile.
-    expected = TILE_ROWS * 32 * 4 // 8 + 256 + 256 + 32 * 4 + 16 + 32 * 8 + 32 * 4
     assert [r["peak_bytes"] for r in report["ranks"]] == [expected] * 2
-    assert expected == 9232
+    assert expected == 25360
 
 
 @pytest.mark.parametrize("table_dtype,element_bytes", [("uint8", 1), ("float16", 2)])
 def test_native_routed_slices_rates_in_placement_order(planner, table_dtype, element_bytes):
+    from tessera.serving_parts import NATIVE_WINDOW_BITS
     from tessera.window_geometry import TILE_ROWS
     storage = {"kind": "routed_window", "family": "TESSERA_FP8", "rates": [3] * 32 + [5] * 32,
-               "window_bits": 8, "tile_rows": TILE_ROWS, "table_dtype": table_dtype}
+               "window_bits": NATIVE_WINDOW_BITS, "tile_rows": TILE_ROWS, "table_dtype": table_dtype}
 
     def expected(rate):
         unit = TILE_ROWS * 32 * rate // 8 + 64 * 4 + 32 * 4 + 4
-        tables = 256 * element_bytes + 4 * 8 + 4 * 12
+        tables = (1 << NATIVE_WINDOW_BITS) * element_bytes + 4 * 8 + 4 * 12
         return 2 * (unit + tables) + 2 * 4 + 2 * 4
 
     placement = plan(allocation("experts", ranks=(1, 0), shard_axis=2, storage=storage),
@@ -249,9 +251,10 @@ def test_import_needs_no_tensor_runtime(planner):
 @pytest.mark.parametrize("kind", ["dense_window", "routed_window"])
 @pytest.mark.parametrize("tile_rows", [64, 1024])
 def test_native_tile_geometry_refuses_before_pricing(planner, kind, tile_rows):
+    from tessera.serving_parts import NATIVE_WINDOW_BITS
     shape = [64, 32] if kind == "dense_window" else [2, 64, 32]
     storage = {"kind": kind, "family": "TESSERA_FP8", "rates": [4] * 32,
-               "window_bits": 8, "tile_rows": tile_rows}
+               "window_bits": NATIVE_WINDOW_BITS, "tile_rows": tile_rows}
     if kind == "routed_window":
         storage["table_dtype"] = "uint8"
     with pytest.raises(planner.ResidencyRefusal) as caught:
@@ -263,57 +266,65 @@ def test_native_tile_geometry_refuses_before_pricing(planner, kind, tile_rows):
 
 
 def test_routed_rate_wider_than_window_refuses(planner):
+    from tessera.serving_parts import NATIVE_WINDOW_BITS
     from tessera.window_geometry import TILE_ROWS
-    storage = {"kind": "routed_window", "family": "TESSERA_FP8", "rates": [5] * 32,
-               "window_bits": 4, "tile_rows": TILE_ROWS, "table_dtype": "uint8"}
+    storage = {"kind": "routed_window", "family": "TESSERA_FP8",
+               "rates": [NATIVE_WINDOW_BITS + 1] * 32,
+               "window_bits": NATIVE_WINDOW_BITS, "tile_rows": TILE_ROWS, "table_dtype": "uint8"}
     with pytest.raises(planner.ResidencyRefusal) as caught:
         planner.plan_residency(spec(x=([2, 64, 32], "bfloat16")),
                               plan(allocation("x", storage=storage), capacities=(100000,)))
     reason = caught.value.report["reasons"][0]
     assert reason["code"] == "invalid_storage"
     assert reason["field"].endswith(".rates")
-    assert "5" in reason["message"] and "4-bit window" in reason["message"]
+    assert f"{NATIVE_WINDOW_BITS + 1}" in reason["message"]
+    assert f"{NATIVE_WINDOW_BITS}-bit window" in reason["message"]
 
 
 
-@pytest.mark.parametrize("rows,expected", [(31, 9224), (512, 13072), (513, 21272)])
+@pytest.mark.parametrize("rows,expected", [(31, 25352), (512, 29200), (513, 37400)])
 def test_dense_row_padding_matches_loader_tiles(planner, rows, expected):
+    from tessera.serving_parts import NATIVE_WINDOW_BITS
     from tessera.window_geometry import TILE_ROWS
     storage = {"kind": "dense_window", "family": "TESSERA_FP8", "rates": [4] * 32,
-               "window_bits": 8, "tile_rows": TILE_ROWS}
+               "window_bits": NATIVE_WINDOW_BITS, "tile_rows": TILE_ROWS}
     report = planner.plan_residency(spec(x=([rows, 32], "bfloat16")),
                                     plan(allocation("x", storage=storage), capacities=(expected,)))
     assert report["ranks"][0]["peak_bytes"] == expected
 
 
 def test_dense_loader_padding_refuses_the_old_small_capacity(planner):
+    from tessera.serving_parts import NATIVE_WINDOW_BITS
     from tessera.window_geometry import TILE_ROWS
     storage = {"kind": "dense_window", "family": "TESSERA_FP8", "rates": [4] * 32,
-               "window_bits": 8, "tile_rows": TILE_ROWS}
+               "window_bits": NATIVE_WINDOW_BITS, "tile_rows": TILE_ROWS}
     with pytest.raises(planner.ResidencyRefusal) as caught:
         planner.plan_residency(spec(x=([64, 32], "bfloat16")),
                               plan(allocation("x", ranks=(0, 1), shard_axis=0, storage=storage),
-                                   capacities=(2064, 2064)))
-    assert [rank["peak_bytes"] for rank in caught.value.report["ranks"]] == [9232, 9232]
+                                   capacities=(18192, 18192)))
+    assert [rank["peak_bytes"] for rank in caught.value.report["ranks"]] == [25360, 25360]
     assert [reason["excess_bytes"] for reason in caught.value.report["reasons"]] == [7168, 7168]
 
 
 
 @pytest.mark.parametrize("kind,invalid,expected", [
-    ("dense_window", None, 9232), ("routed_window", None, 17832),
+    ("dense_window", None, 25360), ("routed_window", None, 50088),
     ("dense_window", "tile_rows", None), ("routed_window", "rates", None),
+    ("dense_window", "window_bits", None), ("routed_window", "window_bits", None),
 ])
 def test_native_plan_and_refusal_use_only_stdlib(planner, kind, invalid, expected):
     from pathlib import Path
     storage = {"kind": kind, "family": "TESSERA_FP8", "rates": [4] * 32,
-               "window_bits": 8, "tile_rows": 512}
+               "window_bits": 14, "tile_rows": 512}
     shape = [32, 32] if kind == "dense_window" else [2, 64, 32]
     if kind == "routed_window":
         storage["table_dtype"] = "uint8"
     if invalid == "tile_rows":
         storage["tile_rows"] = 64
     elif invalid == "rates":
-        storage.update(rates=[5] * 32, window_bits=4)
+        storage.update(rates=[15] * 32)
+    elif invalid == "window_bits":
+        storage["window_bits"] = 12
     payload = json.dumps([spec(x=(shape, "bfloat16")),
                           plan(allocation("x", storage=storage), capacities=(100000,))])
     source = str(Path(__file__).resolve().parents[1] / "src")
@@ -340,3 +351,42 @@ print(json.dumps(report))
         assert report["fits"] is False
         assert report["reasons"][0]["code"] == "invalid_storage"
         assert report["reasons"][0]["field"].endswith("." + invalid)
+
+
+@pytest.mark.parametrize("kind,family", [
+    ("dense_window", "TESSERA_BF16"),
+    ("dense_window", "TESSERA_FP8"),
+    ("routed_window", "TESSERA_BF16"),
+    ("routed_window", "TESSERA_FP8"),
+    ("dense_a4", None),
+])
+@pytest.mark.parametrize("window_bits", [12, 14, 15])
+def test_native_window_storage_requires_native_window_bits(planner, kind, family, window_bits):
+    from tessera.serving_parts import NATIVE_WINDOW_BITS
+    from tessera.window_geometry import TILE_ROWS
+    if kind == "dense_a4":
+        shape = [32, 256]
+        storage = {"kind": "dense_a4", "rates": [2] * 256, "arity": 2, "half": 16,
+                   "window_bits": window_bits, "tile_rows": TILE_ROWS}
+    elif kind == "dense_window":
+        shape = [64, 32]
+        storage = {"kind": "dense_window", "family": family, "rates": [4] * 32,
+                   "window_bits": window_bits, "tile_rows": TILE_ROWS}
+    else:
+        shape = [2, 64, 32]
+        storage = {"kind": "routed_window", "family": family, "rates": [4] * 32,
+                   "window_bits": window_bits, "tile_rows": TILE_ROWS,
+                   "table_dtype": "bfloat16" if family == "TESSERA_BF16" else "uint8"}
+    if window_bits == NATIVE_WINDOW_BITS:
+        report = planner.plan_residency(spec(x=(shape, "bfloat16")),
+                                        plan(allocation("x", storage=storage), capacities=(1_000_000,)))
+        assert report["fits"] is True
+        assert report["ranks"][0]["peak_bytes"] > 0
+    else:
+        with pytest.raises(planner.ResidencyRefusal) as caught:
+            planner.plan_residency(spec(x=(shape, "bfloat16")),
+                                   plan(allocation("x", storage=storage), capacities=(1_000_000,)))
+        reason = caught.value.report["reasons"][0]
+        assert reason["code"] == "invalid_storage"
+        assert reason["field"].endswith(".window_bits")
+        assert str(NATIVE_WINDOW_BITS) in reason["message"]
