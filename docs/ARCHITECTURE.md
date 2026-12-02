@@ -628,7 +628,7 @@ With `two_term_act=True`, the binding quantizes each BF16 row and its FP32 resid
 Each term uses an unfloored FP32 scale (`max(|row|) / 448`), so rows below the native scale floor (`< 1/512`) differ from default even on fallback routes.
 Decode superblocks with up to four routes use MMA columns four through seven for the residual.
 Split-K sums both terms in the existing eight-column scratch. The epilogue combines them before weight scaling and BF16 rounding.
-Larger superblocks (`> 4` routes) and prefill use the high term only (so under uneven routing a token's precision depends on batch occupancy; served KL A/Bs must record the two-term route fraction). Inputs supplied as scaled FP8 have only that term.
+Larger superblocks (`> 4` routes) and prefill use the high term only (so under uneven routing a token's precision depends on batch occupancy; served KL A/Bs must record the two-term route fraction). The native launch requires `float8_e4m3fn` for both activation terms. Inputs supplied as scaled E4M3 have only one term.
 This experiment is off by default. Promotion requires served KL against BF16 at matched bytes.
 Each expert must spend exactly its class rung. A per-column (Bresenham) mixed rung splits k-steps and is refused by name.
 `kernel_window_gemv.unpack_tile_words` is the inverse of the tile-order repack that the bundles hold.
@@ -7706,6 +7706,11 @@ pass tensors to the extension. They require legacy word order and apply the
 published column-rate, window-width and start-state rules. The native GEMV
 also traps on both CUDA and HIP if an item has no kernel for its rate and
 rows per lane, or if `item.ncols` is negative or exceeds `max_cols`.
+
+The native GEMV requires 16-byte alignment for the value table and item descriptors.
+GEMV and window decode require contiguous, 8-byte aligned int32 words for their paired loads.
+Window decode requires a contiguous CUDA int32 permutation vector with one entry per output column.
+Value-unit preparation copies a misaligned table into aligned storage.
 
 The GEMV applies the FP32 row scale once. When one item covers all columns,
 the kernel scales its completed sum. When items split the columns, they add
