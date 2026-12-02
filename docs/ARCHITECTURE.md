@@ -11452,8 +11452,11 @@ After the producer exits, run the exporter with `--device cpu`,
 `--dense-cache PATH/manifest.json`, and a fresh serving output directory.
 For a plan with experts, also supply `--cached-expert-units`. The exporter
 checks that both bundles cover their planned units and verifies each
-original wire before packing it. The CPU phase runs encoder identity fixtures
-on CPU and adopts the checkpoint wires without encoding checkpoint weights.
+original wire before packing it. Each routed wire must carry the logical
+projection tensor as its `branch.unit_id`, including the `.weight` suffix.
+A format-only ID cannot identify a routed projection and the exporter
+refuses it. The CPU phase runs encoder identity fixtures on CPU and adopts
+the checkpoint wires without encoding checkpoint weights.
 Both phases compare the planned tensor-to-shard map and config with the
 sealed source. The exporter stages each shard it reads in a private file.
 It checks the digest of the bytes it copies and compares the staged shapes

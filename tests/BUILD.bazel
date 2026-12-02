@@ -129,6 +129,7 @@ ts_py_library(
         "//src/tessera:__init__",
         "//src/tessera:alphabet",
         "//src/tessera:cached_unit",
+        "//src/tessera:container",
         "//src/tessera:export",
         "//src/tessera:export_serving",
     ],

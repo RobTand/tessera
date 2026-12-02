@@ -29,7 +29,7 @@ def _weight():
 
 
 def _encode(weight, q256, recipe):
-    return encode_linear(weight.float(), grid=E2M1X2, q256=q256, name="unit",
+    return encode_linear(weight.float(), grid=E2M1X2, q256=q256, name=TENSOR,
         verify=False, body=recipe.body, span=recipe.span, scale_plane=recipe.scale_plane,
         window_bits=recipe.window_bits, window_seed=recipe.window_seed,
         window_sigma=recipe.window_sigma, channel_sigma=recipe.channel_sigma).blob
