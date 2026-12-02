@@ -143,6 +143,7 @@ class Geometry:
     k_parts: int             # P
     tiles: int               # task tiles per item
     grid: int
+    projections: int = TABLES[0]  # Old five-field geometries reserve space for gate and up.
 
     @property
     def prefill(self) -> bool:
@@ -196,15 +197,15 @@ def geometry(mode: int, m: int, top_k: int, rows: int, experts: int, ks: int, sm
     grid = sms * _ext().blocks_per_sm(mode, rt, False, two_term_act)
     items = min(experts, m * top_k)              # the balanced estimate; the device sees the real count
     parts = 1 if rt > 1 else k_parts(items, tiles, grid, ks)
-    return Geometry(rt, _columns(two_term_act) * rt, parts, tiles, grid)
+    return Geometry(rt, _columns(two_term_act) * rt, parts, tiles, grid, TABLES[mode])
 
 
 def scratch(geom: Geometry, experts: int, routes: int, device) -> tuple[torch.Tensor, torch.Tensor]:
     """Allocate private scratch on the launch stream. Work units use absolute item indices."""
     live = min(experts, routes)
-    units = (live + (routes - live) // geom.superblock) * geom.tiles if geom.k_parts > 1 else 0
-    physical_columns = geom.route_tiles * SUPERBLOCK_DECODE
-    return (torch.empty(units * geom.k_parts * 2 * TILE * physical_columns, dtype=torch.float32, device=device),
+    units = (live + (routes - live) // geom.superblock) * geom.tiles if geom.route_tiles == 1 and geom.k_parts > 1 else 0
+    stride = geom.projections * TILE * SUPERBLOCK_DECODE
+    return (torch.empty(units * geom.k_parts * stride, dtype=torch.float32, device=device),
             torch.zeros(units, dtype=torch.int32, device=device))
 
 
@@ -366,6 +367,8 @@ def forward(mode: int, payload, geom: Geometry, x_zero_row: torch.Tensor, a_scal
             mul_weight: bool, limit: float, l2_hint: bool | None = None, dump: torch.Tensor | None = None,
             x_lo: torch.Tensor | None = None, a_scale_lo: torch.Tensor | None = None) -> None:
     """Launch with the layer planes followed by caller-owned part and arrive buffers."""
+    if geom.prefill and geom.k_parts != 1:
+        raise ValueError("prefill requires k_parts=1")
     wire, w0, hist, h0, rate, kperm, table, wscale, zeros, part, arrive = payload
     _, _, ks = payload_rows_ks(mode, payload)
     hint = geom.prefill if l2_hint is None else l2_hint      # activation reuse exists at prefill only

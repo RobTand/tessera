@@ -89,3 +89,6 @@ The regression suite checks sorted and flat output positions, each low-term muta
 The receipts cover standalone projections and the experimental routed operation. Served KL and end-to-end serving performance require separate runs.
 
 Raw GPU samples, assembly, per-case regressions, source identities and run verdicts are in the [receipt directory](/mnt/shared/flux-jobs/prismaquant-tessera-2192-fCDWNvZR/RESULTS.md).
+
+All measured prefill shapes used one K part. Both T1 and T2 now require one K part for prefill.
+The dense M=8 crossover and the cost of pairing at RT=16 await an exclusive GB10 comparison. [Issue #2202](https://github.com/RobTand/tessera/issues/2202)

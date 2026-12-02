@@ -643,7 +643,12 @@ The binding makes strided views contiguous when needed. The packed quantizer rea
 CPU, HIP, and zero-row inputs use the eager two-term quantizer.
 Each term uses an unfloored FP32 scale (`max(|row|) / 448`). The binding requires BF16 input to produce both terms.
 In decode and prefill, each eight-column MMA tile holds four routes. Columns 0 through 3 read high codes. Columns 4 through 7 read their partners' low codes.
-Route prefixes count logical routes. Scratch uses physical columns. The last split-K CTA sums each term in part order before the lanes exchange partner dots.
+T2 selects geometry from the rounded-up mean routes per expert, `ceil(M * top_k / experts)`.
+Up to 4 routes select decode (`rt=1`), where the cost model chooses the K part count.
+From 5 through 32 routes, prefill uses `rt=8`. Above 32, it uses `rt=16`. Both prefill sizes require `parts=1`.
+Issue [#2202](https://github.com/RobTand/tessera/issues/2202) tracks the dense M=8 crossover and the RT=16 pairing cost.
+Route prefixes count logical routes. Only split-K decode uses scratch, with eight physical columns per projection.
+The last CTA sums each term in part order before the lanes exchange partner dots.
 The epilogue rounds the high product to FP32 and combines the low product with an FP32 FMA before weight scaling.
 A finite zero contribution from the low term preserves the sign of the high product.
 Both activation modes use the same resident weight planes. Each T2 projection quantizes its own input, including the BF16 SwiGLU result before down.

@@ -18241,6 +18241,10 @@
     "state": "CLOSED",
     "title": "P2: Issue snapshot --check accepts removed issue IDs as current"
    },
+   "2202": {
+    "state": "OPEN",
+    "title": "[P2] SM121 regdirect_routed T2 decode/prefill crossover cliff (M=8) and RT=16 prefill pairing loss"
+   },
    "221": {
     "state": "CLOSED",
     "title": "[P0] Grid key boundaries are absent from the digest, allowing a registered grid to decode different weights"

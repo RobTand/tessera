@@ -15,6 +15,9 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "experiments", 
 from fragment_synth import make_stack, reference_decode
 
 
+LAUNCH_SHAPES = [(1, 1), (1, 3), (8, 1), (16, 1)]
+
+
 @pytest.fixture(scope="module", params=[(0, False), (2, False), (2, True)])
 def operands(request):
     mode, weighted = request.param
@@ -26,7 +29,7 @@ def operands(request):
     return rr.FragmentStack(**planes), weights, weighted
 
 
-@pytest.mark.parametrize("route_tiles,parts", [(1, 1), (1, 3), (8, 1), (8, 3), (16, 1), (16, 3)])
+@pytest.mark.parametrize("route_tiles,parts", LAUNCH_SHAPES)
 @pytest.mark.parametrize("m", [1, 4, 5, 8, 9, 16, 17, 32, 33, 64, 128])
 @pytest.mark.parametrize("dense", [True, False], ids=["dense", "routed"])
 def test_all_routes(operands, route_tiles, parts, m, dense):
@@ -55,8 +58,7 @@ def test_all_routes(operands, route_tiles, parts, m, dense):
     def setup(paired):
         kernel = RegDirectClassKernel(experts, top_k, device, two_term_act=paired)
         width = kernel.geometry(mode, 1, stack.planes()).superblock * route_tiles
-        splits = parts if paired or route_tiles == 1 else 1
-        geom = rr.Geometry(route_tiles, width, splits, 2 if mode == 0 and route_tiles == 16 else 1, 8)
+        geom = rr.Geometry(route_tiles, width, parts, 2 if mode == 0 and route_tiles == 16 else 1, 8, rr.TABLES[mode])
         routing = _routing_tables(ids, rw, experts, device, (width,))
         work = rr.scratch(geom, experts, ids.numel(), device)
 
@@ -104,6 +106,37 @@ def test_all_routes(operands, route_tiles, parts, m, dense):
             error = 6 * torch.finfo(torch.float32).eps * want.abs()
             assert (got[yrow] >= (want - error).float().bfloat16()).all()
             assert (got[yrow] <= (want + error).float().bfloat16()).all()
+
+
+@pytest.mark.parametrize("rt", [8, 16])
+@pytest.mark.parametrize("two_term", [False, True], ids=["T1", "T2"])
+@pytest.mark.parametrize("native", [False, True], ids=["python", "native"])
+def test_prefill_refuses_split_k(rt, two_term, native):
+    stack = rr.FragmentStack(**make_stack(2, 1, rr.TILE, 4, [(3, 4, 2)], 13, "cuda"))
+    geom = rr.Geometry(rt, (4 if two_term else 8) * rt, 2, 1, 1)
+    x = torch.zeros(2, stack.k, dtype=torch.float8_e4m3fn, device="cuda")
+    scale = torch.ones(1, device="cuda")
+    offsets = torch.tensor([0, 1], dtype=torch.int32, device="cuda")
+    out = torch.empty(1, stack.rows, dtype=torch.bfloat16, device="cuda")
+    part, arrive = rr.scratch(geom, 1, 1, "cuda")
+    with pytest.raises(RuntimeError if native else ValueError, match="prefill requires k_parts=1"):
+        if native:
+            rr._ext().forward(2, rt, False, *stack.planes()[:-1], x, scale, offsets, offsets[:1],
+                              scale, offsets, 0, 1, out, part, arrive, stack.zeros, stack.zeros,
+                              stack.ks, 1, 2, 0, False, 1., False, 1, *((x, scale) if two_term else ()))
+        else:
+            stack.launch(geom, x, scale, offsets, offsets[:1], None, offsets, 0, 1, out, part, arrive,
+                         top_k=1, a_row_mode=0, mul_weight=False, limit=1.,
+                         x_lo=x if two_term else None, a_scale_lo=scale if two_term else None)
+
+
+@pytest.mark.parametrize("two_term", [False, True], ids=["T1", "T2"])
+def test_decode_scratch_size(operands, two_term):
+    stack, _, _ = operands
+    geom = rr.geometry(stack.mode, 1, 1, stack.rows, 1, stack.ks, 64, two_term_act=two_term)
+    part, arrive = rr.scratch(geom, 1, 1, "cuda")
+    assert geom.k_parts > 1 and arrive.numel() == 1
+    assert part.numel() == geom.k_parts * stack.wscale.shape[1] * stack.rows * 8
 
 
 def test_residual_pair_checked_before_launch(operands):
@@ -156,16 +189,8 @@ def test_class_dispatch_consumes_both_terms(operands):
 
 
 @pytest.mark.parametrize("mode", [0, 2])
-@pytest.mark.parametrize("route_tiles,parts,two_term", [
-    (1, 1, False),
-    (1, 3, True),
-    (8, 1, False),
-    (16, 1, False),
-    (8, 1, True),
-    (16, 1, True),
-    (8, 3, True),
-    (16, 3, True),
-])
+@pytest.mark.parametrize("route_tiles,parts", LAUNCH_SHAPES)
+@pytest.mark.parametrize("two_term", [False, True])
 def test_r2_through_r5_dump_and_gemm_parity(mode, route_tiles, parts, two_term):
     from tessera import fragment_layout
 
@@ -218,7 +243,7 @@ def test_r2_through_r5_dump_and_gemm_parity(mode, route_tiles, parts, two_term):
         return torch.cat([count.new_zeros(1), count]).cumsum(0, dtype=torch.int32)
     offsets, items = prefix(counts), prefix((counts + sb - 1) // sb)
     task_rows = 64 if (mode == 0 and route_tiles == 16) else rr.TILE
-    geom = rr.Geometry(route_tiles, sb, parts, rows // task_rows, 8)
+    geom = rr.Geometry(route_tiles, sb, parts, rows // task_rows, 8, projs)
     part, arrive = rr.scratch(geom, experts_n, len(ids), device)
     arows = m if mode == 0 else len(ids)
     xh = torch.randint(-4, 5, (arows, cols), device=device, generator=gen_cu).to(torch.float8_e4m3fn)
@@ -295,8 +320,7 @@ def test_prepare_input_dispatch_and_packed_bytes(monkeypatch):
     check(x, False)
 
 
-@pytest.mark.parametrize("parts", [1, 3])
-@pytest.mark.parametrize("rt", [1, 8, 16])
+@pytest.mark.parametrize("rt,parts", LAUNCH_SHAPES)
 def test_frozen_epilogue(rt, parts):
     from tessera.two_term_fp8_cuda import quantize_e4m3_two_term_packed
 
@@ -321,7 +345,7 @@ def test_frozen_epilogue(rt, parts):
     lo.view(torch.uint8)[-2, 0] = 0x7f
     sl[-1] = 0
     width = RegDirectClassKernel(1, 1, device, two_term_act=True).geometry(2, 1, stack.planes()).superblock * rt
-    geom = rr.Geometry(rt, width, parts, 1, 8)
+    geom = rr.Geometry(rt, width, parts, 1, 8, 1)
     offsets = torch.tensor([0, m], device=device, dtype=torch.int32)
     items = (offsets + width - 1) // width
     out = torch.empty(m, stack.rows, dtype=torch.bfloat16, device=device)
