@@ -669,13 +669,13 @@ The eight allocations occupy `4*W + 20*E + 2*E*G + 16384*E*P + 4*E*P*N` bytes.
 
 `forward` accepts NVIDIA sm_80+ and has live validation on sm_86.
 It uses FP16 Tensor Core MMA with FP16 or E4M3 activations. Each block owns
-128 output rows. Route tiles normally cover 8, 16 or 32 positions (RT of 1, 2 or 4).
+128 output rows. Single-term route tiles cover 8, 16 or 32 positions at RT = 1, 2 or 4.
 Dense FP16 down can use 64 positions at RT = 8 without a K split. It does
 so when the smaller tiles need multiple waves and the larger tiles fill at
 least one CTA per SM in one resident wave. Each lane stages its own FP16
 fragments and the CTA writes its output directly.
 The planner uses the SM count, kernel occupancy and route-item count to choose K parts.
-Dense RT = 4 gate/up widens E4M3 input once into an FP16 scratch tensor.
+Dense RT = 4 gate/up widens single-term E4M3 input once into an FP16 scratch tensor.
 The widening kernel also clears the split arrival counters.
 The epilogue still applies the FP32 activation scale.
 Other E4M3 prefill kernels widen each tile in shared memory. FP16 uses a shared tile at RT = 2 and vector loads at RT = 4.
@@ -684,7 +684,7 @@ Dense split RT = 4 gate/up uses one block per output tile and K part on this pat
 The four-rate kernel also uses this split schedule for widened dense E4M3.
 Dense split FP16 gate/up uses this schedule for every rate pair at RT = 1 and RT = 2.
 The planner uses the full-K kernel capacity to choose the part count.
-The four-rate kernel uses a widened table for RT = 4 FP16 down.
+The four-rate kernel uses a widened table for RT = 4 FP16 down and paired E4M3 down.
 When each active expert has one route, FP16 gate/up can stage its permuted input row with its lookup table.
 Each worker then processes tiles from one expert. Rows that exceed the shared memory limit use direct loads.
 At RT = 2, FP16 and down kernels prefetch one wire slot. Other kernels
@@ -695,12 +695,17 @@ successive tiles of the same expert. The last block for a split tile sums
 FP32 partials in part order. Batch size and device can change the part
 count and the rounding of inexact sums. Callers can specify the part count.
 
-E4M3 callers can supply `x_lo` and `a_scale_lo` together. Dense and routed inputs
-keep their single-term grouping. A one-tile superblock with up to four routes
-uses both terms. All other superblocks use the high term. The same MMA computes both terms
-in separate columns. Each term accumulates in FP32 through split reduction.
-The epilogue combines the scaled terms before applying the weight scale,
-SwiGLU or route weight, and BF16 rounding. Gate/up clipping preserves NaNs.
+E4M3 callers select `e4m3_per_row_unfloored_t2` by supplying both `x_lo` and `a_scale_lo`.
+Every eight MMA columns hold four high terms and their four low terms.
+An item covers up to 4, 8 or 16 routes at RT = 1, 2 or 4.
+Dense and expert-sorted batches use both terms for every active route, including tails.
+Both terms read the same decoded weights. Split-K stores two FP32 planes per projection and reduces each in split order.
+The epilogue multiplies the high dot by its row scale, then adds the scaled low dot with one FP32 FMA.
+A finite zero low contribution preserves the sign of the scaled high dot.
+The weight scale follows the sum. Gate/up rounds both projections to BF16 before its NaN-preserving SwiGLU clamp.
+Down applies the sorted route weight before BF16 rounding and scatters to flat route order.
+Single-term and two-term calls share one `Weights` object. [RTX 3080 two-term measurements](measurements/2026-12-02-sm86-regdirect-zero-fallback-t2.md)
+
 The launcher resolves negative input views before passing storage pointers to CUDA.
 The module runs as a standalone kernel. [RTX 3080 timing and occupancy](measurements/2026-12-02-sm86-regdirect-wave4-rtx3080.md#final-branch-measurements)
 
