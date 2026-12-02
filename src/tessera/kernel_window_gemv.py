@@ -1087,6 +1087,8 @@ def prepare_value_unit(body_bits: torch.Tensor, rates: "tuple[int, ...]", window
     device = body_bits.device if body_bits.is_cuda else torch.device("cuda")
     rep = repack_window_body(body_bits.to(device), tuple(rates))
     table = values.to(device=device, dtype=torch.float32).to(table_dtype).contiguous()
+    if table.data_ptr() % 16:  # The kernel stages the table with uint4 loads.
+        table = table.clone()
     if scale is None:
         scale = torch.ones(rep.rows, dtype=torch.float32, device=device)
     scale = scale.to(device=device, dtype=torch.float32).reshape(-1).contiguous()

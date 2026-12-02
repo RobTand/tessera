@@ -7696,6 +7696,10 @@ published column-rate, window-width and start-state rules. The native GEMV
 also traps on both CUDA and HIP if an item has no kernel for its rate and
 rows per lane, or if `item.ncols` is negative or exceeds `max_cols`.
 
+The native GEMV requires 16-byte alignment for the value table and item descriptors.
+Its paired word loads require 8-byte alignment for the packed words.
+Value-unit preparation copies a misaligned table into aligned storage.
+
 The GEMV applies the FP32 row scale once. When one item covers all columns,
 the kernel scales its completed sum. When items split the columns, they add
 unscaled FP32 partials into the caller's zeroed output and a small in-place
