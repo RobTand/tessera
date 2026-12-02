@@ -12,6 +12,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shlex
 
 import pytest
 from accounting_source_support import isolated_prismaquant_imports
@@ -52,6 +53,87 @@ def test_generation_refuses_an_import_cycle(tmp_path, other):
     with pytest.raises(build_files.GenerationError) as failure:
         build_files.generate(tmp_path, files=[first, other, 'tests/conftest.py'])
     assert str(failure.value) == f'import cycles: {first}, {other}'
+
+
+@pytest.mark.parametrize('fixture', [
+    'def _make(request): return request.param\nvalue = pytest.fixture(params=[1, 2, 3, 4, 5, 6])(_make)',
+    'fixture = pytest.fixture\n@fixture(params=[1, 2, 3, 4, 5, 6])\ndef value(request): return request.param',
+], ids=['assignment', 'decorator-alias'])
+def test_unrecognized_fixture_keeps_duration_shards(tmp_path, fixture):
+    build = _load('build_files', 'tools/bazel/build_files.py')
+    path = tmp_path / 'test_example.py'
+    path.write_text('import pytest\n' + fixture + '\ndef test_x(value): pass\n')
+    assert build.component_limit(path, tmp_path) is None
+    durations = {'torch': {path.name: 6 * build.SHARD_SECONDS}}
+    attrs = build.test_attributes(path.name, 'torch', durations, {}, {'seconds': 80, 'slow': {}}, tmp_path)
+    assert attrs['shard_count'] == 6
+
+
+def test_shards_fit_the_fixture_components_and_leave_dynamic_matrices_room(tmp_path):
+    build = _load('build_files', 'tools/bazel/build_files.py')
+    path = tmp_path / 'test_example.py'
+    budget = {'seconds': 80, 'slow': {}}
+    durations = {'torch': {str(path): 8 * build.SHARD_SECONDS}}
+    methods = 'def test_one(): pass\nclass TestPair:\n    def test_two(self): pass\n'
+    fixture = "@pytest.fixture(scope='module')\ndef shared(): pass\n"
+    marked = "@pytest.mark.xdist_group(name='team')\n"
+    params = "@pytest.mark.parametrize('x', [1, 2])\n"
+    unknown = build.MAX_SHARDS
+    examples = [
+        ('generate hook', methods + 'def pytest_generate_tests(metafunc): pass', unknown),
+        ('generated class', methods + "TestMore = type('TestMore', bases, methods)", unknown),
+        ('inherited methods', methods + 'class TestMore(Base): pass', unknown),
+        ('dynamic matrix', "@pytest.mark.parametrize('x', cases())\ndef test_x(x): pass", unknown),
+        ('expanded sequence', "@pytest.mark.parametrize('x', [*cases])\ndef test_x(x): pass", unknown),
+        ('fixture matrix', '@pytest.fixture(params=cases)\ndef value(request): pass\ndef test_x(value): pass', unknown),
+        ('imported tests', methods + 'from elsewhere import test_matrix', unknown),
+        ('namespace mutation', methods + "globals()['test_' + name] = generated", unknown),
+        ('installer', methods + "def add_tests(): globals().update(generated)\ninstalled = add_tests()", unknown),
+        ('two methods', methods, 2),
+        ('literal matrix', params + "@pytest.mark.parametrize('y', ['a', 'b'])\ndef test_x(x, y): pass", 4),
+        ('range and tuple', "PAIR = (0, 1)\n@pytest.mark.parametrize('x', range(1, 5, 2))\n"
+         "@pytest.mark.parametrize('y', PAIR)\ndef test_each(x, y): pass", 4),
+        ('parameter shadows fixture', fixture + "@pytest.mark.parametrize('shared', [1, 2, 3])\n"
+         'def test_each(shared): pass', 3),
+        ('shared requests', fixture + 'def test_a(shared): pass\ndef test_b(shared): pass', 1),
+        ('shared matrix', fixture + "@pytest.mark.parametrize('x', cases())\ndef test_a(shared, x): pass", 1),
+        ('fixture dependency', fixture + '@pytest.fixture\ndef wrapper(shared): pass\n'
+         'def test_a(wrapper): pass\ndef test_b(shared): pass', 1),
+        ('fixture and group bridge', fixture + marked + 'def test_a(shared): pass\n' + marked
+         + 'def test_b(): pass\ndef test_c(shared): pass\ndef test_d(): pass', 2),
+        ('class group', marked + 'class TestTeam:\n    def test_a(self): pass\n    def test_b(self): pass\n'
+         'def test_free(): pass', 2),
+        ('module group', "pytestmark = pytest.mark.xdist_group('all')\n" + methods, 1),
+    ]
+    for scope, expected in [('module', 1), ('package', 2), ('session', 2)]:
+        autouse = f"@pytest.fixture(scope='{scope}', autouse=True)\ndef shared(): pass\n"
+        examples.append((scope, autouse + methods, expected))
+    counts = {}
+    for case, source, expected in examples:
+        path.write_text('import pytest\n' + source)
+        attrs = build.test_attributes(str(path), 'torch', durations, {}, budget)
+        counts[case] = attrs.get('shard_count', 1)
+    assert counts == {case: expected for case, _, expected in examples}
+    path.write_text('import pytest\n' + fixture + marked + 'def test_bridge(shared): pass\n'
+                    + marked + 'def test_marked(): pass\ndef test_consumer(shared): pass')
+    selected = {'torch': [str(path) + '::test_bridge']}
+    assert build.test_attributes(str(path), 'torch', durations, selected, budget)['shard_count'] >= 2
+    (tmp_path / 'conftest.py').write_text('def pytest_generate_tests(metafunc): pass')
+    assert build.test_attributes(str(path), 'torch', durations, {}, budget)['shard_count'] == unknown
+
+
+def test_shard_costs_use_only_the_measured_lane(tmp_path):
+    build = _load('build_files', 'tools/bazel/build_files.py')
+    path = 'test_example.py'
+    (tmp_path / path).write_text('def test_a(): pass\ndef test_b(): pass\n')
+    durations = {lane: {path: 2 * build.SHARD_SECONDS} for lane in build.LANES}
+    budget = {'seconds': 80, 'slow': {},
+              'default_source': {'observations': [{'node': path + '::test_a', 'seconds': 38}]}}
+    measured = {'torch': {path: {'test_b': 4}}}
+    for lane, expected in [('torch', {path + '::test_b': 4}), ('bytes', {})]:
+        args = build.test_attributes(path, lane, durations, {}, budget, tmp_path, measured)['args']
+        config = json.loads(shlex.split(args[0])[0].removeprefix('--budget='))
+        assert config.get('node_seconds', {}) == expected
 
 
 @pytest.fixture
@@ -164,7 +246,7 @@ def test_the_hosted_gate_gives_pytest_no_secret():
 
 def test_no_target_timeout_cuts_off_its_slowest_recorded_node():
     build_files = _load('build_files', 'tools/bazel/build_files.py')
-    durations, quarantine = build_files.gate_tables(ROOT)
+    durations, quarantine, _ = build_files.gate_tables(ROOT)
     budget = json.loads((ROOT / build_files.BUDGET).read_text())
     classes = {'moderate': 300, 'long': 900, 'eternal': 3600}
     mismatches = []
