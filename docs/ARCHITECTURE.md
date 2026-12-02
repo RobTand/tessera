@@ -7330,6 +7330,7 @@ Window and A4 readers reject lazy negative packed metadata by field name or use 
 Wire packers check the destination against the original input views before word preparation.
 They reject a lazy negative destination even for an empty pack.
 They check reused word scratch before clearing or writing either buffer.
+The compact loader checks its window destination before staging BODY bytes. Each rate group writes its own slice, including padding.
 
 
 `tessera.kernel` is Tessera's own decode-in-the-mainloop kernel: the Triton

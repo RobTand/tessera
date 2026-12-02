@@ -42,6 +42,7 @@ from fractions import Fraction
 import torch
 
 from .errors import GrammarError
+from .tensor_storage import require_disjoint, require_physical
 from .manifest import BodyKind, RotationState, ScalePlaneKind
 from .planes import NORMATIVE_ELEMENT_BITS, PlaneKind
 from .unit_artifact import CompactWire, ParsedMetadata, parse_compact_wire, parse_unit_metadata
@@ -555,7 +556,7 @@ def prepare_span2_compact(wire: CompactWire, *, rows=None, cols=None,
 
 
 def _repack_destination(size: int, device, scratch: "dict | None") -> torch.Tensor:
-    """The zeroed uint8 ``[size]`` buffer one unit's repacked words land in.
+    """The uint8 buffer that all rate groups fill, one disjoint slice per group.
 
     Without ``scratch`` it is a fresh tensor the unit keeps (the dense route
     retains its ``Repacked``).  With the loader's **caller-owned** scratch it
@@ -569,13 +570,14 @@ def _repack_destination(size: int, device, scratch: "dict | None") -> torch.Tens
     tessera-a4-loader-staging-20260916.md`` measured for the A4 loader.
     """
     if scratch is None:
-        return torch.zeros(size, dtype=torch.uint8, device=device)
+        return torch.empty(size, dtype=torch.uint8, device=device)
     buf = scratch.get("window_repack")
     if buf is None or buf.numel() < size:
         buf = torch.empty(size, dtype=torch.uint8, device=device)
         scratch["window_repack"] = buf
     flat = buf[:size]
-    flat.zero_()
+    require_physical(window_repack=flat)
+    require_disjoint("window_repack", flat, body=scratch.get("body"))
     return flat
 
 

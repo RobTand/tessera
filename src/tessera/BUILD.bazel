@@ -213,6 +213,7 @@ ts_py_library(
         ":planes",
         ":slicing",
         ":stock",
+        ":tensor_storage",
         ":unit_artifact",
         ":window_geometry",
         ":wire",

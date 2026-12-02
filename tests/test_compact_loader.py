@@ -819,3 +819,13 @@ def test_mis_sized_destination_is_a_grammar_error():
     with pytest.raises(GrammarError, match="label: destination is 3"):
         kw.pack_span2_label_cuda(plane, cols=1, groups_per_col=4, col0=0, col_bits=8,
                                  pair0=0, per=3, label_off=1, device=plane.device, out=plane[:3])
+
+
+def test_window_scratch_refuses_negative_destination_before_staging():
+    from tessera.compact_prep import _repack_destination
+
+    backing = torch.full((8,), 73, dtype=torch.uint8)
+    scratch = {"window_repack": backing._neg_view()}
+    with pytest.raises(GrammarError, match="window_repack.*neg"):
+        _repack_destination(8, "cpu", scratch)
+    assert backing.tolist() == [73] * 8
