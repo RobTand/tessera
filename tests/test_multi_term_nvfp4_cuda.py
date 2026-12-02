@@ -205,33 +205,6 @@ def _make_routed_weights(experts, k, n, rng, *, per_expert_scale=True):
     return w13, w2
 
 
-def _cuda_unfused_routed_moe(x, topk_ids, topk_weights, w13, w2, terms, is_padding=None):
-    m, k = x.shape
-    top_k = topk_ids.shape[1]
-    out = torch.zeros((m, k), dtype=torch.bfloat16, device=x.device)
-    pad = is_padding.cpu().tolist() if is_padding is not None else [False] * m
-    ids = topk_ids.cpu().tolist()
-    weights = topk_weights.float()
-    for row in range(m):
-        if pad[row]:
-            continue
-        px = quantize_nvfp4_multi_term_cuda(x[row:row + 1].contiguous(), terms)
-        acc = torch.zeros(k, dtype=torch.float32, device=x.device)
-        for slot in range(top_k):
-            e = ids[row][slot]
-            w13_e = tuple(p[e] for p in w13)
-            w2_e = tuple(p[e] for p in w2)
-            gu = nvfp4_multi_term_gemm(px, w13_e)
-            gate, up = gu.chunk(2, dim=-1)
-            gf, uf = gate.float(), up.float()
-            inter = (gf / (1.0 + torch.exp(-gf)) * uf).bfloat16()
-            pi = quantize_nvfp4_multi_term_cuda(inter.contiguous(), terms)
-            y = nvfp4_multi_term_gemm(pi, w2_e)
-            acc = acc + weights[row, slot] * y[0].float()
-        out[row] = acc.bfloat16()
-    return out
-
-
 @pytest.mark.parametrize("m,k,n,experts,top_k", [
     (1, 2048, 1792, 8, 4),
     (4, 2048, 1792, 8, 4),
@@ -242,7 +215,9 @@ def _cuda_unfused_routed_moe(x, topk_ids, topk_weights, w13, w2, terms, is_paddi
 ])
 @pytest.mark.parametrize("terms", [1, 2, 3, 4])
 def test_routed_moe_exact_parity(m, k, n, experts, top_k, terms):
-    from tessera.multi_term_nvfp4 import nvfp4_multi_term_routed_moe
+    from tessera.multi_term_nvfp4 import (
+        nvfp4_multi_term_routed_moe, nvfp4_multi_term_routed_moe_reference,
+    )
 
     rng = torch.Generator().manual_seed(m * 1000 + k + n + terms)
     x = torch.randn(m, k, generator=rng).bfloat16().cuda()
@@ -260,7 +235,26 @@ def test_routed_moe_exact_parity(m, k, n, experts, top_k, terms):
     w13, w2 = _make_routed_weights(experts, k, n, rng, per_expert_scale=(m != 5))
 
     actual = nvfp4_multi_term_routed_moe(x, topk_ids, topk_weights, w13, w2, terms)
-    expected = _cuda_unfused_routed_moe(x, topk_ids, topk_weights, w13, w2, terms)
+    expected = nvfp4_multi_term_routed_moe_reference(x, topk_ids, topk_weights, w13, w2, terms)
+    assert actual.shape == (m, k) and actual.dtype == torch.bfloat16
+    assert torch.equal(actual, expected)
+
+
+@pytest.mark.parametrize("terms", [1, 2])
+def test_routed_moe_lfm_m64_parity(terms):
+    from tessera.multi_term_nvfp4 import (
+        nvfp4_multi_term_routed_moe, nvfp4_multi_term_routed_moe_reference,
+    )
+
+    rng = torch.Generator().manual_seed(6400 + terms)
+    m, k, n, experts, top_k = 64, 2048, 1792, 32, 4
+    x = torch.randn(m, k, generator=rng).bfloat16().cuda()
+    topk_ids = torch.randint(0, experts, (m, top_k), generator=rng, dtype=torch.int32).cuda()
+    topk_weights = torch.softmax(torch.randn(m, top_k, generator=rng), dim=-1).cuda()
+    w13, w2 = _make_routed_weights(experts, k, n, rng)
+
+    actual = nvfp4_multi_term_routed_moe(x, topk_ids, topk_weights, w13, w2, terms)
+    expected = nvfp4_multi_term_routed_moe_reference(x, topk_ids, topk_weights, w13, w2, terms)
     assert actual.shape == (m, k) and actual.dtype == torch.bfloat16
     assert torch.equal(actual, expected)
 
@@ -270,7 +264,9 @@ def test_routed_moe_exact_parity(m, k, n, experts, top_k, terms):
 def test_routed_moe_padding_mask_and_active_nonfinite(m, terms):
     import subprocess
     import sys
-    from tessera.multi_term_nvfp4 import nvfp4_multi_term_routed_moe
+    from tessera.multi_term_nvfp4 import (
+        nvfp4_multi_term_routed_moe, nvfp4_multi_term_routed_moe_reference,
+    )
 
     rng = torch.Generator().manual_seed(300 + m * 10 + terms)
     k, n, experts, top_k = 2048, 1792, 6, 4
@@ -287,7 +283,7 @@ def test_routed_moe_padding_mask_and_active_nonfinite(m, terms):
     assert torch.equal(out_all, torch.zeros_like(x))
 
     if m > 1:
-        # Partially padded replay: active rows match unfused reference bit-for-bit, padded rows are zero.
+        # Partially padded replay: active rows match FP64 reference bit-for-bit, padded rows are zero.
         part_pad = torch.zeros(m, dtype=torch.bool, device="cuda")
         part_pad[m // 2:] = True
         x_mix = x.clone()
@@ -295,7 +291,7 @@ def test_routed_moe_padding_mask_and_active_nonfinite(m, terms):
         w_mix = topk_weights.clone()
         w_mix[m // 2:] = float("nan")
         out_mix = nvfp4_multi_term_routed_moe(x_mix, topk_ids, w_mix, w13, w2, terms, is_padding=part_pad)
-        expected = _cuda_unfused_routed_moe(x_mix, topk_ids, w_mix, w13, w2, terms, is_padding=part_pad)
+        expected = nvfp4_multi_term_routed_moe_reference(x_mix, topk_ids, w_mix, w13, w2, terms, is_padding=part_pad)
         assert torch.equal(out_mix, expected)
         assert torch.equal(out_mix[m // 2:], torch.zeros_like(out_mix[m // 2:]))
 
@@ -500,4 +496,81 @@ def test_routed_moe_refuses_invalid_inputs(bad_arg, match):
         w2 = (w2[0][:, :32, :], w2[1][:, :32, :], w2[2])
     with pytest.raises((ValueError, RuntimeError), match=match):
         nvfp4_multi_term_routed_moe(x, topk_ids, topk_weights, w13, w2, terms, **kw)
+
+
+def test_no_dead_quantize_masked_export():
+    from tessera.multi_term_nvfp4 import _extension
+
+    assert not hasattr(_extension(), "quantize_masked")
+
+
+def test_routed_moe_refuses_m_above_grid_limit():
+    from tessera.multi_term_nvfp4 import _extension, nvfp4_multi_term_routed_moe
+
+    ext = _extension()
+    m, k, n, experts = 65536, 64, 64, 1
+    x = torch.zeros((m, k), dtype=torch.bfloat16, device="cuda")
+    ids = torch.zeros((m, 1), dtype=torch.int32, device="cuda")
+    weights = torch.ones((m, 1), dtype=torch.float32, device="cuda")
+    w13 = (torch.zeros((experts, 2 * n, k // 2), dtype=torch.uint8, device="cuda"),
+           torch.zeros((experts, 2 * n, k // 16), dtype=torch.uint8, device="cuda"),
+           torch.ones((experts, 2 * n), dtype=torch.float32, device="cuda"))
+    w2 = (torch.zeros((experts, k, n // 2), dtype=torch.uint8, device="cuda"),
+          torch.zeros((experts, k, n // 16), dtype=torch.uint8, device="cuda"),
+          torch.ones((experts, k), dtype=torch.float32, device="cuda"))
+    empty_pad = torch.empty(0, dtype=torch.bool, device="cuda")
+    empty_cnt = torch.empty(0, dtype=torch.int64, device="cuda")
+
+    with pytest.raises(RuntimeError, match=r"m must be <= 65535"):
+        ext.routed_moe(x, ids, weights, *w13, *w2, 1, empty_pad, empty_cnt)
+    with pytest.raises(ValueError, match=r"m must be <= 65535"):
+        nvfp4_multi_term_routed_moe(x, ids, weights, w13, w2, 1)
+
+
+@pytest.mark.parametrize("case,expected_err", [
+    ("oob_m1_neg", "topk_ids out of range"),
+    ("oob_m1_hi", "topk_ids out of range"),
+    ("oob_m4_neg", "topk_ids out of range"),
+    ("oob_m4_hi", "topk_ids out of range"),
+    ("nonfinite_swiglu", "x must be finite"),
+])
+def test_routed_moe_traps_oob_topk_and_nonfinite_swiglu(case, expected_err):
+    import subprocess
+    import sys
+
+    script = """
+import sys, torch
+from tessera.multi_term_nvfp4 import nvfp4_multi_term_routed_moe
+case = sys.argv[1]
+if case == "nonfinite_swiglu":
+    x = torch.ones(1, 2048, dtype=torch.bfloat16, device="cuda")
+    ids = torch.zeros(1, 4, dtype=torch.int32, device="cuda")
+    weights = torch.full((1, 4), 0.25, dtype=torch.float32, device="cuda")
+    w13 = (torch.full((2, 3584, 1024), 0x77, dtype=torch.uint8, device="cuda"),
+           torch.full((2, 3584, 128), 0x7e, dtype=torch.uint8, device="cuda"),
+           torch.full((2,), 1e38, dtype=torch.float32, device="cuda"))
+    w2 = (torch.zeros(2, 2048, 896, dtype=torch.uint8, device="cuda"),
+          torch.zeros(2, 2048, 112, dtype=torch.uint8, device="cuda"),
+          torch.ones(2, dtype=torch.float32, device="cuda"))
+    nvfp4_multi_term_routed_moe(x, ids, weights, w13, w2, 2)
+else:
+    m = 1 if "m1" in case else 4
+    x = torch.ones(m, 64, dtype=torch.bfloat16, device="cuda")
+    ids = torch.zeros(m, 2, dtype=torch.int32, device="cuda")
+    ids[-1, 1] = -1 if "neg" in case else 2
+    weights = torch.full((m, 2), 0.5, dtype=torch.float32, device="cuda")
+    w13 = (torch.zeros(2, 128, 32, dtype=torch.uint8, device="cuda"),
+           torch.zeros(2, 128, 4, dtype=torch.uint8, device="cuda"),
+           torch.ones(2, dtype=torch.float32, device="cuda"))
+    w2 = (torch.zeros(2, 64, 32, dtype=torch.uint8, device="cuda"),
+          torch.zeros(2, 64, 4, dtype=torch.uint8, device="cuda"),
+          torch.ones(2, dtype=torch.float32, device="cuda"))
+    nvfp4_multi_term_routed_moe(x, ids, weights, w13, w2, 2)
+torch.cuda.synchronize()
+"""
+    run = subprocess.run([sys.executable, "-c", script, case], capture_output=True, text=True, timeout=120)
+    assert run.returncode != 0
+    assert expected_err in run.stderr, run.stderr
+    if case == "nonfinite_swiglu":
+        assert "quantize_pairs" in run.stderr, run.stderr
 
