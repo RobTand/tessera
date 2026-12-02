@@ -16431,11 +16431,6 @@ ts_py_library(
     srcs = [
         "test_rdna_regdirect_two_term.py",
     ],
-    data = [
-        "//src/tessera:serving/csrc/rdna_regdirect.cu",
-        "//src/tessera:serving/csrc/rdna_regdirect.cuh",
-        "//src/tessera:serving/csrc/rdna_wmma.cuh",
-    ],
     deps = [
         "//src/tessera:__init___cycle",
         "//src/tessera:errors",

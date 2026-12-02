@@ -233,13 +233,20 @@ def active_rows(ids, experts, dense, *, bm=None):
                       for count in counts])
 
 
-def check_case(args, w, sw, ids, rw, mode, dense, *, arch, oracle, comparisons, positive=False):
+def fixture_scales(rows, *, positive=False):
+    # Positive-only K=560 sums are ~2000; power-of-two scaling keeps P=2 inside the active SwiGLU curve (< 3.125).
+    divisors = (2048, 65536) if positive else (16, 512)
+    return tuple(torch.randint(1, 8, (rows, 1)).float() / d for d in divisors)
+
+
+def check_case(args, w, sw, ids, rw, mode, dense, *, arch, oracle, comparisons,
+               positive=False, require_split=False):
     p, n, k = w.shape[1:]
     routing = None if dense else rd.route(ids.cuda(), rw.cuda(), len(w))
     bm = None if dense else rd._routed_bm(routing, p)
     rows = len(ids) if mode == 0 else ids.numel()
     hi, lo = (torch.randint(1, 7, (2, rows, k)) if positive else torch.randint(-6, 7, (2, rows, k))).to(torch.float8_e4m3fn)
-    sh, sl = (torch.randint(1, 8, (rows, 1)).float() / d for d in (16, 512))
+    sh, sl = fixture_scales(rows, positive=positive)
     options = dict(routing=routing, a_row_mode=mode, limit=3.125)
     inputs = (*args, hi.cuda(), sh.cuda())
 
@@ -256,6 +263,8 @@ def check_case(args, w, sw, ids, rw, mode, dense, *, arch, oracle, comparisons, 
     with RecordPartials() as pair_rec:
         actual = rd.forward(*inputs, **options, x_lo=lo.cuda(), a_scale_lo=sl.cuda())
     pair_splits = pair_rec.live_slices()
+    if require_split:
+        assert pair_splits > 1, f"expected multi-slice Split-K for P={p} K={k} routes={ids.numel()}, got splits={pair_splits}"
 
     active = active_rows(ids, len(w), dense, bm=bm)
     paired_expected = (len(ids) <= 8 if dense else bm == 16) and ids.numel() > 0
@@ -384,7 +393,53 @@ def main():
                 case = fixture(len(counts), p, 67, k)
                 for mode in range(3):
                     check_case(*case, ids, rw, mode, False,
-                               arch=args.arch, oracle=oracle, comparisons=comparisons)
+                               arch=args.arch, oracle=oracle, comparisons=comparisons,
+                               require_split=(counts == [8, 9, 15, 2] and k == 560))
+    # Under graph capture, route() sizes bm from ceil(routes/experts), so [24, 2, 1, 1] stays on bm=16
+    # and expert 0 exercises the multi-tile tail branch (tile 0: 24->single, tile 1: 8->two-term).
+    tail_counts = [24, 2, 1, 1]
+    tail_ids = torch.repeat_interleave(torch.arange(len(tail_counts)), torch.tensor(tail_counts))
+    tail_ids = tail_ids[torch.randperm(len(tail_ids))].reshape(-1, 2)
+    tail_rw = torch.randint(1, 16, tail_ids.shape).float() / 16
+    tail_active = active_rows(tail_ids, len(tail_counts), False, bm=16)
+    assert int(tail_active.sum()) == 12
+    tail_ids_d, tail_rw_d = tail_ids.cuda(), tail_rw.cuda()
+    for p in (1, 2):
+        case_args, w, sw = fixture(len(tail_counts), p, 67, 112)
+        hi, lo = torch.randint(-6, 7, (2, len(tail_ids), 112)).to(torch.float8_e4m3fn)
+        sh, sl = fixture_scales(len(tail_ids))
+        hi_d, lo_d, sh_d, sl_d = hi.cuda(), lo.cuda(), sh.cuda(), sl.cuda()
+        # Warm up eager before capturing to keep graph capture free of allocator/JIT init.
+        warm_routing = rd.route(tail_ids_d, tail_rw_d, len(w))
+        rd.forward(*case_args, hi_d, sh_d, routing=warm_routing, a_row_mode=0, limit=3.125)
+        rd.forward(*case_args, hi_d, sh_d, routing=warm_routing, a_row_mode=0, limit=3.125, x_lo=lo_d, a_scale_lo=sl_d)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            cap_routing = rd.route(tail_ids_d, tail_rw_d, len(w))
+            assert rd._routed_bm(cap_routing, p) == 16
+            cap_single = rd.forward(*case_args, hi_d, sh_d, routing=cap_routing, a_row_mode=0, limit=3.125)
+            cap_actual = rd.forward(*case_args, hi_d, sh_d, routing=cap_routing, a_row_mode=0, limit=3.125,
+                                    x_lo=lo_d, a_scale_lo=sl_d)
+        graph.replay()
+        torch.cuda.synchronize()
+        single_ref = two_term_reference(
+            w, sw, hi, sh, None, None, torch.zeros_like(tail_active), tail_ids, tail_rw, 0, 3.125,
+            arch=args.arch, splits=1, oracle=oracle,
+        )
+        pair_ref = two_term_reference(
+            w, sw, hi, sh, lo, sl, tail_active, tail_ids, tail_rw, 0, 3.125,
+            arch=args.arch, splits=1, oracle=oracle,
+        )
+        comparisons.check(cap_single, *single_ref)
+        exact, banded, peak = comparisons.check(cap_actual, *pair_ref)
+        order = tail_ids.flatten().argsort(stable=True)
+        row_idx = order if p == 1 else torch.arange(len(order))
+        # Expert 0 tile 0 (sorted 0..15) stays single-term; expert 0 tail tile (sorted 16..23) gets two-term.
+        assert torch.equal(cap_single.cpu()[row_idx[:16]], cap_actual.cpu()[row_idx[:16]])
+        assert not torch.equal(cap_single.cpu()[row_idx[16:24]], cap_actual.cpu()[row_idx[16:24]])
+        print(f"CAPTURED_TAIL P={p} K=112 routes={tail_ids.numel()} bm=16 residual_routes={int(tail_active.sum())} "
+              f"exact={exact} banded={banded} peak_bf16_ulps={peak}", flush=True)
     counts = comparisons.counts
     print(f"PASS arch={args.arch} exact_comparisons={counts['exact_comparisons']} "
           f"banded_comparisons={counts['banded_comparisons']} peak_bf16_ulps={counts['peak_bf16_ulps']}", flush=True)

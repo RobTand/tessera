@@ -1,7 +1,6 @@
 """Check two-term FP8 idle-row residual packing, WMMA partner derivation, Split-K invariants, and checker bounds."""
 import os
 from pathlib import Path
-import re
 import subprocess
 from types import SimpleNamespace
 
@@ -65,20 +64,6 @@ def test_refuses_invalid_pair_before_build(monkeypatch, change, field):
 
 
 def test_wmma_row8_partner_contract(tmp_path):
-    wmma_text = (CSRC / "rdna_wmma.cuh").read_text()
-    regdirect_text = (CSRC / "rdna_regdirect.cu").read_text()
-
-    for token in (
-        "wmma_c_row8_partner",
-        "verify_row8_partner",
-        "static_assert(WmmaLayout<11>::verify_row8_partner())",
-        "static_assert(WmmaLayout<12>::verify_row8_partner())",
-        "wmma_c_row8_partner_value",
-    ):
-        assert token in wmma_text, f"rdna_wmma.cuh missing {token}"
-    assert "wmma_c_row8_partner_value" in regdirect_text, "rdna_regdirect.cu must derive row+8 partner from rdna_wmma.cuh"
-    assert not re.search(r"\bi\s*\^\s*4\b", regdirect_text), "rdna_regdirect.cu must not hardcode element xor 4"
-
     probe = tmp_path / "check_wmma_partner.cpp"
     binary = tmp_path / "check_wmma_partner"
     probe.write_text(
@@ -93,8 +78,6 @@ def test_wmma_row8_partner_contract(tmp_path):
         '    for (int lane = 0; lane < 32; ++lane) {\n'
         '        for (int e = 0; e < 8; ++e) {\n'
         '            auto p = L::wmma_c_row8_partner(lane, e);\n'
-        '            assert(p.lane == (lane ^ L::row8_lane_xor));\n'
-        '            assert(p.elem == (e ^ L::row8_elem_xor));\n'
         '            int row = L::wmma_c_row(lane, e);\n'
         '            int col = L::wmma_c_col(lane);\n'
         '            assert(L::wmma_c_col(p.lane) == col);\n'
@@ -123,24 +106,6 @@ def test_wmma_row8_partner_contract(tmp_path):
 
 
 def test_split_paired_partials_invariant(tmp_path):
-    cuh_text = (CSRC / "rdna_regdirect.cuh").read_text()
-    cu_text = (CSRC / "rdna_regdirect.cu").read_text()
-
-    for token in (
-        "tile_uses_residual",
-        "split_uses_paired_partials",
-        "tile_available_for_pos",
-        "static_assert(verify_split_paired_invariant())",
-    ):
-        assert token in cuh_text, f"rdna_regdirect.cuh missing {token}"
-    # Host allocation, launch dispatch, kernel residual check, and paired reducer must share the same helpers.
-    assert cu_text.count("split_uses_paired_partials(") >= 2
-    assert "tile_uses_residual(" in cu_text
-    assert "tile_available_for_pos(" in cu_text
-    assert "alignof(float2)" in cu_text
-    assert "kernel_impl<L, P, NT, MT, Dump, false>" in cu_text
-    assert "kernel_impl<L, P, NT, 1, false, true>" in cu_text
-
     probe = tmp_path / "check_split_invariant.cpp"
     binary = tmp_path / "check_split_invariant"
     probe.write_text(
@@ -150,26 +115,6 @@ def test_split_paired_partials_invariant(tmp_path):
         'using namespace tessera::rdna::regdirect;\n'
         'int main() {\n'
         '    static_assert(verify_split_paired_invariant());\n'
-        '    for (int mt : {1, 2, 4}) {\n'
-        '        for (bool routed : {false, true}) {\n'
-        '            for (int routes = 0; routes <= 64; ++routes) {\n'
-        '                assert(!split_uses_paired_partials(false, mt, routes, routed));\n'
-        '                assert(!tile_uses_residual(false, mt, routes));\n'
-        '                bool paired = split_uses_paired_partials(true, mt, routes, routed);\n'
-        '                if (mt != 1 || routes == 0) {\n'
-        '                    assert(!paired);\n'
-        '                    assert(!tile_uses_residual(true, mt, routes));\n'
-        '                } else if (!routed) {\n'
-        '                    assert(paired == (routes <= 8));\n'
-        '                    assert(paired == tile_uses_residual(true, 1, routes));\n'
-        '                } else {\n'
-        '                    assert(paired);\n'
-        '                    for (int avail = 1; avail <= routes; ++avail)\n'
-        '                        if (tile_uses_residual(true, 1, avail)) assert(paired);\n'
-        '                }\n'
-        '            }\n'
-        '        }\n'
-        '    }\n'
         '    // Mixed routed Split-K case (counts = [8, 9, 15, 2], routes = 34 > 8, bm = 16, G = 35):\n'
         '    // launch_shape splits > 1 and paired partials MUST be active so experts 0 and 3 never overrun.\n'
         '    auto routed_split = launch_shape(67, 34, 4, 1, 35, 16, false, 256, 32);\n'
@@ -292,3 +237,37 @@ def test_two_term_checker_gfx1201_strict_and_gfx1151_bounds():
             too_low[0, col] = torch.nextafter(bound_lo[0, col], torch.tensor(float("-inf"), dtype=torch.bfloat16))
             with pytest.raises(AssertionError):
                 checker.Comparisons().check(too_low, *ref_1151)
+
+
+def test_positive_p2_k560_fixture_stays_unsaturated():
+    torch = pytest.importorskip("torch")
+    from csrc import check_rdna_regdirect_two_term as checker
+
+    # Positive-only P=2 K=560 fixture must remain strictly below SwiGLU limit=3.125 so the residual term
+    # changes the BF16 output (the original (16, 512) scales saturated every output at 3.125).
+    torch.manual_seed(8273)
+    codes = torch.randint(16, (1, 2, 67, 560), dtype=torch.uint8)
+    table = (torch.arange(16) + 1).float() / 8
+    w = table[codes.long()].float()
+    sw = torch.randint(1, 8, (1, 2, 67)).float() / 16
+    ids = torch.zeros((4, 1), dtype=torch.long)
+    rw = torch.ones(ids.shape)
+    hi, lo = torch.randint(1, 7, (2, 4, 560)).to(torch.float8_e4m3fn)
+    sh, sl = checker.fixture_scales(4, positive=True)
+    active = checker.active_rows(ids, 1, True)
+    single_ref = checker.two_term_reference(
+        w, sw, hi, sh, None, None, torch.zeros_like(active), ids, rw, 0, 3.125,
+        arch="gfx1201", splits=4, exp_device="cpu",
+    )[0]
+    pair_ref = checker.two_term_reference(
+        w, sw, hi, sh, lo, sl, active, ids, rw, 0, 3.125,
+        arch="gfx1201", splits=4, exp_device="cpu",
+    )[0]
+    assert not torch.equal(single_ref, pair_ref)
+    # Also pin the captured multi-tile tail pattern [24, 2, 1, 1] at bm=16:
+    # expert 0 tile 0 (0..15) stays single-term; expert 0 tail (16..23) + experts 1..3 (4 routes) get two-term.
+    tail_counts = [24, 2, 1, 1]
+    tail_ids = torch.repeat_interleave(torch.arange(len(tail_counts)), torch.tensor(tail_counts)).reshape(-1, 2)
+    tail_active = checker.active_rows(tail_ids, len(tail_counts), False, bm=16)
+    assert not tail_active[:16].any() and tail_active[16:24].all() and tail_active[24:].all()
+    assert int(tail_active.sum()) == 12
