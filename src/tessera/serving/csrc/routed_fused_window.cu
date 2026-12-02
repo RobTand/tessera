@@ -2129,8 +2129,10 @@ void check_disjoint(Operand writer, Operand input) {
 
 void check_buffers(c10::Device device, Operands writes, Operands reads) {
     for (auto operands : {reads, writes})
-        for (const auto& [name, t] : operands)
+        for (const auto& [name, t] : operands) {
             TORCH_CHECK(t.device() == device, name, " must be on device ", device);
+            TORCH_CHECK(!t.is_neg(), name, " must not be a negative view");
+        }
     for (auto w = writes.begin(); w != writes.end(); ++w) {
         for (const auto& input : reads) check_disjoint(*w, input);
         for (auto next = w + 1; next != writes.end(); ++next) check_disjoint(*w, *next);

@@ -1777,6 +1777,9 @@ The published manifest/lease SDK controls are archived. Live consumers use
 Portable numeric, history and cleanup controls do not establish native mapping
 or GPU qualification.
 
+The native routed and dense window projection launches refuse PyTorch negative
+views on all input, output and workspace tensors. Each refusal names the buffer.
+
 Re-stamped 2026-10-04 for the token-sum output-device input gate (tessera#859).
 Both native bindings require their output on the routed tensor's CUDA device
 before even the zero-token return. The shared-add lever remains default-off;
