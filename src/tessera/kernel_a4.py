@@ -221,16 +221,21 @@ class A4UnitStack:
     memory: int
     half: int
 
+    PLANE_FIELDS = ("select", "label", "point", "nibbles", "lut_bytes", "label_lut", "code_nibbles")
+
+    @classmethod
+    def checked_planes(cls, unit):
+        planes = {name: getattr(unit, name) for name in cls.PLANE_FIELDS}
+        require_physical(**planes)
+        return planes
+
     @classmethod
     def stack(cls, units) -> "A4UnitStack":
         units = list(units)
         if not units:
             raise GrammarError("an expert stack needs at least one unit")
         first = units[0]
-        fields = ("select", "label", "point", "nibbles", "lut_bytes", "label_lut",
-                  "code_nibbles")
         for unit in units:
-            require_physical(**{name: getattr(unit, name) for name in fields})
             if (unit.rows, unit.cols, unit.rate, unit.arity, unit.memory,
                     unit.half) != (first.rows, first.cols, first.rate, first.arity,
                                    first.memory, first.half):
@@ -238,9 +243,9 @@ class A4UnitStack:
                     "a grouped launch takes one geometry for the expert axis; "
                     f"{first.rows}x{first.cols} R{first.rate} and "
                     f"{unit.rows}x{unit.cols} R{unit.rate} are different units")
+        planes = [cls.checked_planes(unit) for unit in units]
         return cls(
-            **{name: torch.stack([getattr(unit, name) for unit in units])
-               for name in fields},
+            **{name: torch.stack([expert[name] for expert in planes]) for name in cls.PLANE_FIELDS},
             globals=torch.tensor([unit.global_scale for unit in units],
                                  dtype=torch.float32, device=first.select.device),
             rows=first.rows, cols=first.cols, rate=first.rate, arity=first.arity,

@@ -7327,7 +7327,9 @@ wire.
 Triton reads physical storage. The GEMV and GEMM oracles resolve the activation's lazy negative sign before launch.
 The fused LUT, TCQ and window encoders also give Triton the logical values of borrowed inputs.
 Window and A4 readers reject lazy negative packed metadata by field name.
-A4 checks the source fields before label conversion, device copies and expert stacking.
+A4 checks the source fields before label conversion and device copies.
+Batch and incremental expert stacking check the same seven source planes before copying any field.
+The incremental axis also checks a joined LUT before replacing its slot.
 The five public window operators pass the Negative dispatch key through to their implementations.
 This keeps sign handling inside the opaque operator during full-graph compilation.
 They resolve numeric activations, value tables and row scales. Direct FP8 tile decode also checks its packed code table.
