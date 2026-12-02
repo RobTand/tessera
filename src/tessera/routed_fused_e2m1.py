@@ -78,6 +78,10 @@ __all__ = [
     "DenseE2M1Role",
     "dense_forward",
     "dense_forward_quantized",
+    "dense_forward_t2",
+    "dense_forward_quantized_t2",
+    "quantize_t2",
+    "prepare_dense_role_t2",
     "dense_role_reason",
     "dense_split_max",
     "fused_routed_e2m1_supported",
@@ -92,6 +96,7 @@ MODULE_NAME = "tessera_routed_fused_e2m1"
 ENV_TOGGLE_E2M1 = "TESSERA_ROUTED_FUSED"
 #: The family's geometry (``fp4`` in the kernel source), checked against the
 #: built library's attributes by :func:`_ext`.
+BM_T2 = BM // 2
 BN = 256
 HALF_ROWS = 128
 BK = 64
@@ -359,17 +364,19 @@ class FusedRoutedE2M1MoE:
     tile_words_down: int
     slot_words_gate_up: int
     slot_words_down: int
-    gs13: torch.Tensor
-    gs2: torch.Tensor
-    ratio_gate: torch.Tensor
-    ratio_up: torch.Tensor
-    ratio_down: torch.Tensor
+    gs13: "torch.Tensor | None"
+    gs2: "torch.Tensor | None"
+    ratio_gate: "torch.Tensor | None"
+    ratio_up: "torch.Tensor | None"
+    ratio_down: "torch.Tensor | None"
     activation: str = "silu"
     library: str = "e2m1"
     family: str = "e2m1"
+    two_term_act: bool = False
 
     @classmethod
-    def from_bundles(cls, gate, up, down, *, gs13, gs2, activation: str = "silu") -> "FusedRoutedE2M1MoE":
+    def from_bundles(cls, gate, up, down, *, gs13=None, gs2=None, activation: str = "silu",
+                     two_term_act: bool = False) -> "FusedRoutedE2M1MoE":
         reason = fused_routed_e2m1_supported(gate, up, down)
         if reason is not None:
             raise GrammarError(f"the fused E2M1 lane refuses this stack: {reason}")
@@ -377,8 +384,8 @@ class FusedRoutedE2M1MoE:
             raise GrammarError(f"activation {activation!r} is not served; the fused lane computes silu")
         _ext()
         device = down.device
-        g13 = _static_global(gs13, device, "gs13")
-        g2 = _static_global(gs2, device, "gs2")
+        g13 = None if two_term_act else _static_global(gs13, device, "gs13")
+        g2 = None if two_term_act else _static_global(gs2, device, "gs2")
         runs_gate, desc_gate, tw_gate, sw_gate = projection_tables(gate)
         runs_up, desc_up, _tw_up, sw_up = projection_tables(up)
         runs_down, desc_down, tw_down, sw_down = projection_tables(down)
@@ -390,10 +397,10 @@ class FusedRoutedE2M1MoE:
                    tile_words_gate_up=tw_gate, tile_words_down=tw_down,
                    slot_words_gate_up=max(sw_gate, sw_up), slot_words_down=sw_down,
                    gs13=g13, gs2=g2,
-                   ratio_gate=_ratio(gate.global_all, g13, "gate"),
-                   ratio_up=_ratio(up.global_all, g13, "up"),
-                   ratio_down=_ratio(down.global_all, g2, "down"),
-                   activation=activation)
+                   ratio_gate=None if two_term_act else _ratio(gate.global_all, g13, "gate"),
+                   ratio_up=None if two_term_act else _ratio(up.global_all, g13, "up"),
+                   ratio_down=None if two_term_act else _ratio(down.global_all, g2, "down"),
+                   activation=activation, two_term_act=two_term_act)
 
     @property
     def experts(self) -> int:
@@ -428,9 +435,11 @@ class FusedRoutedE2M1MoE:
         for part in ("gate", "up", "down"):
             yield f"routed_fused.runs_{part}", getattr(self, f"runs_{part}")
             yield f"routed_fused.desc_{part}", getattr(self, f"desc_{part}")
-            yield f"routed_fused.ratio_{part}", getattr(self, f"ratio_{part}")
-        yield "routed_fused.gs13", self.gs13
-        yield "routed_fused.gs2", self.gs2
+            if not self.two_term_act:
+                yield f"routed_fused.ratio_{part}", getattr(self, f"ratio_{part}")
+        if not self.two_term_act:
+            yield "routed_fused.gs13", self.gs13
+            yield "routed_fused.gs2", self.gs2
 
     def resident_bytes(self) -> int:
         from .serving.residency import resident_storage_bytes
@@ -438,7 +447,14 @@ class FusedRoutedE2M1MoE:
         return resident_storage_bytes(self.named_tensors())
 
     def _routing(self, expert_ids: torch.Tensor, routing_weights: torch.Tensor) -> _Routing:
-        return _routing_tables(expert_ids, routing_weights, self.experts, self.device, (BM,))
+        if self.two_term_act:
+            if routing_weights.dtype != torch.float32 or not routing_weights.is_contiguous():
+                raise GrammarError("routing_weights must be contiguous fp32")
+            if not expert_ids.is_contiguous():
+                raise GrammarError("expert_ids must be contiguous")
+            expert_ids, routing_weights = expert_ids.resolve_neg(), routing_weights.resolve_neg()
+        return _routing_tables(expert_ids, routing_weights, self.experts, self.device,
+                               (BM_T2 if self.two_term_act else BM,))
 
     def _quantized(self, x: torch.Tensor, gs: torch.Tensor):
         from .kernel_a4 import a4_quantize_activation
@@ -449,7 +465,8 @@ class FusedRoutedE2M1MoE:
         return codes.contiguous(), scales.view(torch.uint8).contiguous()
 
     def _launch(self, mode: int, xq: torch.Tensor, sfa: torch.Tensor, routing: _Routing, *,
-                a_row_mode: int, mul_weight: bool, limit: float, out: torch.Tensor) -> None:
+                a_row_mode: int, mul_weight: bool, limit: float, out: torch.Tensor,
+                globals_=None, counters=None) -> None:
         lib = _ext()
         if mode == 2:
             b0 = b1 = self.down
@@ -467,24 +484,55 @@ class FusedRoutedE2M1MoE:
             tile_words, slot_words = self.tile_words_gate_up, self.slot_words_gate_up
         slot = torch.zeros(1, dtype=torch.int32, device=self.device)
         index = self.device.index if self.device.index is not None else torch.cuda.current_device()
-        lib.routed_fused_forward_fp4(
+        if self.two_term_act:
+            launch = lib.routed_fused_forward_fp4_t2
+            q0, q1 = b0.global_all.resolve_neg(), b1.global_all.resolve_neg()
+            extra = (globals_, counters)
+        else:
+            launch = lib.routed_fused_forward_fp4
+            extra = ()
+        launch(
             int(mode), xq, sfa, w0, w1, b0.codes_all, b1.codes_all,
             b0.init_all, b1.init_all, b0.has_init, b1.has_init,
             b0.scale_plane_all, b1.scale_plane_all, b0.scale_lut_all, b1.scale_lut_all,
             q0, q1, r0, r1, d0, d1,
             int(b0.rows), int(tile_words), int(slot_words),
-            routing.offsets, routing.flat_sorted, routing.rw_sorted, routing.superblocks(BM), slot,
+            routing.offsets, routing.flat_sorted, routing.rw_sorted, routing.superblocks(BM_T2 if self.two_term_act else BM), slot,
             int(routing.top_k), int(a_row_mode), bool(mul_weight), float(limit),
-            out, _sm_count(index))
+            out, _sm_count(index), *extra)
+
+    def _project(self, mode, x, routing, out, row_mode, weighted, limit, counters):
+        if self.two_term_act:
+            q, sf, globals_ = quantize_t2(x)
+        else:
+            if counters is not None:
+                raise GrammarError("executed-term counters require two_term_act")
+            q, sf = self._quantized(x, self.gs2 if mode == 2 else self.gs13)
+            globals_ = None
+        self._launch(mode, q, sf, routing, a_row_mode=row_mode, mul_weight=weighted, limit=limit,
+                     out=out, globals_=globals_, counters=counters)
+
+    def _swiglu(self, x, routing, limit, counters):
+        act = torch.empty((routing.routes, self.down.cols), dtype=torch.bfloat16, device=self.device)
+        if routing.routes:
+            self._project(0, x, routing, act, 0, False, limit, counters)
+        return act
+
+    def swiglu(self, x, expert_ids, routing_weights, *, limit=float("inf"), counters=None):
+        """Return BF16 SwiGLU rows in expert-sorted order."""
+        routing = self._routing(expert_ids, routing_weights)
+        return self._swiglu(self._check_x(x, routing.tokens, self.gate.cols), routing, limit, counters)
 
     def _check_x(self, x: torch.Tensor, rows: int, cols: int) -> torch.Tensor:
         if x.dim() != 2 or tuple(x.shape) != (rows, cols) or x.device != self.device:
             raise GrammarError(f"x must be [{rows}, {cols}] on {self.device}, got {tuple(x.shape)} on {x.device}")
+        if self.two_term_act and (not x.is_contiguous() or x.dtype != torch.bfloat16):
+            raise GrammarError("x must be contiguous bf16")
         return x if x.is_contiguous() else x.contiguous()
 
     def __call__(self, x: torch.Tensor, expert_ids: torch.Tensor, routing_weights: torch.Tensor,
                  *, apply_router_weight_on_input: bool = False,
-                 swiglu_limit: "float | None" = None) -> torch.Tensor:
+                 swiglu_limit: "float | None" = None, counters=None) -> torch.Tensor:
         """The routed forward: bf16 ``[T, H]``."""
         from .native_window_moe import SUPPORTED_ACTIVATIONS, checked_swiglu_limit
 
@@ -501,23 +549,19 @@ class FusedRoutedE2M1MoE:
                     "apply_router_weight_on_input is only implemented for topk=1 (vLLM's own "
                     f"prepare asserts this); got topk={int(expert_ids.shape[1])}")
             x = x * routing_weights.reshape(-1, 1).to(x.dtype)
-        hidden, inter = self.down.rows, self.down.cols
+        hidden = self.down.rows
         if tokens == 0:
             return torch.empty((0, hidden), dtype=torch.bfloat16, device=self.device)
         routing = self._routing(expert_ids, routing_weights)
-        xq, sfa = self._quantized(x, self.gs13)
-        act = torch.empty((routing.routes, inter), dtype=torch.bfloat16, device=self.device)
-        self._launch(0, xq, sfa, routing, a_row_mode=0, mul_weight=False,
-                     limit=limit if limit is not None else float("inf"), out=act)
-        aq, sfa2 = self._quantized(act, self.gs2)
+        act = self._swiglu(x, routing, limit if limit is not None else float("inf"), counters)
         routed = torch.empty((routing.routes, hidden), dtype=torch.bfloat16, device=self.device)
-        self._launch(2, aq, sfa2, routing, a_row_mode=1, mul_weight=not apply_router_weight_on_input,
-                     limit=float("inf"), out=routed)
+        self._project(2, act, routing, routed, 1, not apply_router_weight_on_input, float("inf"), counters)
         out = torch.empty((tokens, hidden), dtype=torch.bfloat16, device=self.device)
         _ext().token_sum(routed, out, int(routing.top_k))
         return out
 
-    def gate_up(self, x: torch.Tensor, expert_ids: torch.Tensor, routing_weights: torch.Tensor) -> torch.Tensor:
+    def gate_up(self, x: torch.Tensor, expert_ids: torch.Tensor, routing_weights: torch.Tensor,
+                *, counters=None) -> torch.Tensor:
         """Both projections, route-preserved: bf16 ``[T, top_k, 2I]`` (gate | up)."""
         routing = self._routing(expert_ids, routing_weights)
         x = self._check_x(x, routing.tokens, self.gate.cols)
@@ -525,12 +569,11 @@ class FusedRoutedE2M1MoE:
         out = torch.empty((routing.tokens, routing.top_k, 2 * inter), dtype=torch.bfloat16, device=self.device)
         if routing.tokens == 0:
             return out
-        xq, sfa = self._quantized(x, self.gs13)
-        self._launch(1, xq, sfa, routing, a_row_mode=0, mul_weight=False, limit=float("inf"),
-                     out=out)
+        self._project(1, x, routing, out, 0, False, float("inf"), counters)
         return out
 
-    def down_routes(self, x: torch.Tensor, expert_ids: torch.Tensor, routing_weights: torch.Tensor) -> torch.Tensor:
+    def down_routes(self, x: torch.Tensor, expert_ids: torch.Tensor, routing_weights: torch.Tensor,
+                    *, counters=None) -> torch.Tensor:
         """The down projection over the route-indexed activation ``[T * top_k,
         I]`` (row ``t * top_k + j``), weighted and reduced per token: bf16
         ``[T, H]`` (each route rounded to bf16 before the fixed-order fp32 sum)."""
@@ -540,10 +583,8 @@ class FusedRoutedE2M1MoE:
         out = torch.empty((routing.tokens, hidden), dtype=torch.bfloat16, device=self.device)
         if routing.tokens == 0:
             return out
-        xq, sfa = self._quantized(x, self.gs2)
         routed = torch.empty((routing.routes, hidden), dtype=torch.bfloat16, device=self.device)
-        self._launch(2, xq, sfa, routing, a_row_mode=2, mul_weight=True, limit=float("inf"),
-                     out=routed)
+        self._project(2, x, routing, routed, 2, True, float("inf"), counters)
         _ext().token_sum(routed, out, int(routing.top_k))
         return out
 
@@ -567,12 +608,13 @@ class DenseE2M1Role:
     has_init: torch.Tensor    # int32 [1]
     plane: torch.Tensor       # uint8 [1, rows * cols / 32]
     lut: torch.Tensor         # uint8 [1, 16]
-    gs: torch.Tensor          # fp32 scalar
-    ratio: torch.Tensor       # fp32 [1]
+    gs: "torch.Tensor | None"          # fp32 scalar
+    ratio: "torch.Tensor | None"       # fp32 [1]
     runs: torch.Tensor        # int32 [1, 8]
     desc: torch.Tensor        # int32 [1, K / 64, 4]
     tile_words: int
     slot_words: int
+    weight_global: "torch.Tensor | None" = None
 
     def named_tensors(self):
         """The actual dense launch tensors, including static scale and ratio."""
@@ -618,7 +660,12 @@ def prepare_dense_role(unit, gs) -> DenseE2M1Role:
     return prepare_dense_roles((unit,), gs)[0]
 
 
-def prepare_dense_roles(units, gs) -> list[DenseE2M1Role]:
+def prepare_dense_role_t2(unit) -> DenseE2M1Role:
+    """Prepare the weight global and WINDOW tables for dynamic T2."""
+    return prepare_dense_roles((unit,), None, two_term_act=True)[0]
+
+
+def prepare_dense_roles(units, gs=None, *, two_term_act=False) -> list[DenseE2M1Role]:
     """Freeze a module's projections with one shared FP32 activation global."""
     roles = []
     for unit in units:
@@ -628,15 +675,16 @@ def prepare_dense_roles(units, gs) -> list[DenseE2M1Role]:
         device = unit.codes.device
         if not roles:
             _ext()
-            gs = _static_global(gs, device, "gs")
-        elif device != gs.device:
+            gs = None if two_term_act else _static_global(gs, device, "gs")
+        elif device != roles[0].words.device:
             raise GrammarError("dense roles must share one device")
         roles.append(_dense_role(unit, gs))
     return roles
 
 
-def _dense_role(unit, g: torch.Tensor) -> DenseE2M1Role:
-    device = g.device
+def _dense_role(unit, g: "torch.Tensor | None") -> DenseE2M1Role:
+    device = unit.codes.device
+    weight = torch.tensor([unit.global_scale], device=device, dtype=torch.float32)
     pair, _ = run_pair(unit.rep.runs, unit.cols)
     init = unit.permuted_start_state()
     cols = int(unit.cols)
@@ -650,7 +698,8 @@ def _dense_role(unit, g: torch.Tensor) -> DenseE2M1Role:
         plane=unit.scale_plane.reshape(1, -1).contiguous(),
         lut=unit.scale_lut.reshape(1, 16).contiguous(),
         gs=g,
-        ratio=_ratio(g.new_tensor([unit.global_scale]), g, "dense"),
+        ratio=_ratio(weight, g, "dense") if g is not None else None,
+        weight_global=_positive_scale(weight, "weight_global") if g is None else None,
         runs=pair.reshape(1, 8).to(device=device, dtype=torch.int32).contiguous(),
         desc=chunk_desc(unit.rep.perm.reshape(1, -1), int(pair[2]), cols).to(device),
         tile_words=pair_tile_words(pair), slot_words=slot_words_for_pair(pair))
@@ -727,3 +776,43 @@ def dense_forward(role: DenseE2M1Role, x: torch.Tensor, *, k_split: int = 1,
         return _dense_output(role, 0, x.device, split, out)
     codes, scales = a4_quantize_activation(x.contiguous(), role.gs)
     return dense_forward_quantized(role, codes, scales, k_split=split, out=out)
+
+
+def quantize_t2(x: torch.Tensor):
+    """Return contiguous term-major codes, UE4M3 bytes, and FP32 row multipliers."""
+    return _ext().quantize_t2(x)
+
+
+def dense_forward_quantized_t2(role, packed, scales, globals_, *, k_split=1, out=None, counters=None):
+    """Apply both full-K activation terms to one WINDOW role."""
+    if role.weight_global is None:
+        raise GrammarError("dense_forward_t2 requires a T2 role with its weight_global")
+    if (packed.ndim != 3 or packed.shape[0] != 2 or packed.shape[2] != role.cols // 2
+            or packed.dtype != torch.uint8 or not packed.is_contiguous()):
+        raise GrammarError(f"packed must be contiguous uint8 [2, M, {role.cols // 2}]")
+    if type(k_split) is not int:
+        raise GrammarError("k_split must be an integer")
+    split = _checked_dense_split(role, k_split)
+    m, device = packed.size(1), packed.device
+    out = _dense_output(role, m, device, split, out)
+    if (scales.dtype not in (torch.uint8, torch.float8_e4m3fn) or not scales.is_contiguous()
+            or scales.shape != (2, m, role.cols // 16)):
+        raise GrammarError(f"scales must be contiguous UE4M3 [2, M, {role.cols // 16}]")
+    if device != role.words.device or not packed.is_cuda:
+        raise GrammarError("packed and the role must share a CUDA device")
+    slot = torch.zeros(1, dtype=torch.int32, device=device)
+    partial = torch.empty(split * m * role.rows * 2 if split > 1 else 0, device=device, dtype=torch.float32)
+    _ext().dense_forward_fp4_t2(packed.resolve_neg(), scales.resolve_neg().view(torch.uint8),
+                                role.words, role.codes, role.init, role.has_init, role.plane, role.lut,
+                                role.weight_global, role.runs, role.desc, role.rows, role.tile_words,
+                                role.slot_words, slot, split, partial, out, _sm_count(device.index),
+                                globals_.resolve_neg(), counters)
+    return out
+
+
+def dense_forward_t2(role, x, *, k_split=1, out=None, counters=None):
+    """Quantize BF16 rows across full K before scheduling any K split."""
+    if (x.ndim != 2 or x.shape[1] != role.cols or x.dtype != torch.bfloat16 or not x.is_contiguous()
+            or x.device != role.words.device):
+        raise GrammarError(f"x must be contiguous bf16 [M, {role.cols}] on {role.words.device}")
+    return dense_forward_quantized_t2(role, *quantize_t2(x), k_split=k_split, out=out, counters=counters)
