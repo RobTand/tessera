@@ -276,9 +276,9 @@ The class guard integration test waits for explicit workload readiness and retai
 
 Documentation-only gate changes run the fast standalone, packaging and provenance tier, except wire schema documentation which still forces full. The reverse-import selector excludes only three named kernel-generated proc records from unknown repository reads; arbitrary external paths and proc aliases retain conservative consumers. Unknown data reads respect the same proven lazy import guards as unknown source loaders; explicit changed-module edges remain conservative. Selector edits force the full gate.
 
-The workflow executes the tested Python event-identity decision before planning and uses its output for both final check names. Torch lanes require a CPU torch installation and zero uncollected modules at both runner and aggregate boundaries.
+The Bazel and Boundary jobs use `tools/ci/remote_gate.py git-refs` to select the base and head commits. Torch lanes require CPU torch and zero uncollected modules at the runner and aggregate boundaries.
 
-The Bazel build described in `docs/bazel.md` derives one target per test file and CPU lane from dependency evidence (#1589). It shares the hosted pins and collection policy, including file inputs validated by the flaky-node table. Repository-wide Git checks use the uncached amd64 runner lane; hermetic actions use the amd64 pool or BuildBuddy hosted arm64 executors.
+The Bazel build described in `docs/bazel.md` derives one target per test file and CPU lane from dependency evidence (#1589). BUILD generation rejects every multi-module import cycle and names its members. It shares the hosted pins and collection policy, including file inputs validated by the flaky-node table. Repository-wide Git checks use the uncached amd64 runner lane; hermetic actions use the amd64 pool or BuildBuddy hosted arm64 executors.
 
 Final gate summaries report each CPU lane’s pass, failure, skip and uncollected counts, verbatim skip reasons, device details and zero CUDA allocation. CPU passes do not cover CUDA.
 

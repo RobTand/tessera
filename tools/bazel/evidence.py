@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import ast
 from collections import defaultdict
+from copy import copy
 import fnmatch
 from functools import lru_cache
 import json
@@ -121,6 +122,14 @@ def module_aliases(path):
     if path.startswith('src/'):
         return {'.'.join(parts[1:])}
     return {'.'.join(parts[start:]) for start in range(len(parts))}
+
+
+def alias_index(modules):
+    aliases = defaultdict(set)
+    for path in modules:
+        for name in module_aliases(path):
+            aliases[name].add(path)
+    return aliases
 
 
 def parse_snippets(text):
@@ -370,10 +379,7 @@ class Evidence:
             self.files_by_depth[len(parts)].append((parts, file))
         self._disk_names = {}
         self.modules = sorted(path for path in self.files if is_module(path))
-        self.aliases = defaultdict(set)
-        for path in self.modules:
-            for alias in module_aliases(path):
-                self.aliases[alias].add(path)
+        self.aliases = alias_index(self.modules)
         self.inventory = package_data(self.root, self.files)
         self.native = {file for file in self.files if file.startswith(CSRC) and file.endswith(('.cu', '.cuh'))}
         self.includes = {}
@@ -389,6 +395,14 @@ class Evidence:
             reader.paths.update(self.file_set.intersection(SERVING + library['source'] for library in libraries))
             for entry in [*extensions, *overrides]:
                 reader.spec_files.update(self.aliases.get(entry['loaded_by'], ()))
+
+    def repository_edges(self):
+        """Resolve imports through handwritten tools and standalone scripts as well as generated libraries."""
+        full = copy(self)
+        full.modules = [path for path in self.files if path.endswith('.py')]
+        full.aliases = alias_index(full.modules)
+        full.facts = self.facts | {path: full.read(path) for path in full.modules if path not in self.facts}
+        return {path: full.edges(path) for path in full.modules}
 
     def place(self, value, path):
         """A repository-relative file or directory for one resolved value, or None."""
@@ -733,9 +747,9 @@ class Evidence:
             tables = facts.tabled.union(*(self.facts[module].tabled for module in modules))
             modules |= set().union(set(), *(self.imported(name) for name in tables))
         if is_test_side(path):
-            modules |= {file for file in facts.paths if is_module(file)}
+            modules |= facts.paths & self.facts.keys()
             if facts.launches:
-                modules |= {file for file in facts.patterns if is_module(file)}
+                modules |= facts.patterns & self.facts.keys()
         modules.discard(path)
         return modules
 

@@ -1740,9 +1740,11 @@ ts_py_library(
         "//tools:ci/gate_torch_requirements.txt",
     ],
     deps = [
+        "//src/tessera:__init__",
         "//tools:ci/bazel_parity",
         "//tools:ci/gate_run",
         ":accounting_source_support",
+        ":conftest",
     ],
 )
 
