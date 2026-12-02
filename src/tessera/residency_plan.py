@@ -17,6 +17,7 @@ from .errors import GrammarError
 from .serving_parts import (
     NATIVE_WINDOW_BITS,
     dense_resident_bytes_resident_mode,
+    require_resident_pricing_backend,
     routed_fused_unit_bytes,
     routed_window_unit_resident_bytes,
 )
@@ -125,11 +126,16 @@ def _storage_layout(raw, global_shape: tuple, field: str) -> Mapping:
     kind = storage.get("kind")
     if kind not in ("dense_window", "routed_window", "dense_a4"):
         _refuse("unknown_storage", field + ".kind", f"{field}.kind {kind!r} is not supported")
-    allowed = {"kind", "rates", "window_bits", "tile_rows"}
+    allowed = {"kind", "backend", "rates", "window_bits", "tile_rows"}
     allowed |= {"arity", "half"} if kind == "dense_a4" else {"family"}
     if kind == "routed_window":
         allowed.add("table_dtype")
     _fields(storage, allowed, field)
+    backend = storage.get("backend", "cuda")
+    try:
+        require_resident_pricing_backend(backend)
+    except ValueError as exc:
+        _refuse("invalid_storage", field + ".backend", str(exc))
     expected_ndim = 3 if kind == "routed_window" else 2
     if len(global_shape) != expected_ndim:
         _refuse("invalid_storage", field, f"{field} needs a {expected_ndim}-axis tensor")
@@ -160,7 +166,7 @@ def _storage_layout(raw, global_shape: tuple, field: str) -> Mapping:
         if not isinstance(dtype, str) or dtype not in DTYPE_BYTES:
             _refuse("invalid_storage", field + ".table_dtype",
                     f"{field}.table_dtype must name a supported data type")
-    return storage
+    return {**storage, "backend": backend}
 
 
 def _storage_bytes(shape: tuple, width: int, allocation: Mapping, storage, offset: int, field: str) -> int:
@@ -174,16 +180,19 @@ def _storage_bytes(shape: tuple, width: int, allocation: Mapping, storage, offse
         _refuse("invalid_storage", field + ".rates", f"{field}.rates cannot describe padded columns")
     rows, cols = shape[-2:]
     kind = storage["kind"]
+    backend = storage["backend"]
     try:
         if kind in ("dense_window", "dense_a4"):
             role = {**storage, "rows": rows, "cols": cols, "rates": rates}
             family = "TESSERA_NVFP4" if kind == "dense_a4" else storage["family"]
-            return dense_resident_bytes_resident_mode(family, rows, cols, native_roles=[role])
+            return dense_resident_bytes_resident_mode(family, rows, cols, native_roles=[role], backend=backend)
         experts = shape[0]
         unit = routed_window_unit_resident_bytes(storage["family"], rows, cols, rates,
-                                                window_bits=storage["window_bits"], tile_rows=storage["tile_rows"])
+                                                window_bits=storage["window_bits"],
+                                                tile_rows=storage["tile_rows"], backend=backend)
         unit += routed_fused_unit_bytes(
-            storage["window_bits"], cols, table_element_bytes=DTYPE_BYTES[storage["table_dtype"]])
+            storage["window_bits"], cols, table_element_bytes=DTYPE_BYTES[storage["table_dtype"]],
+            backend=backend)
         return experts * unit
     except ValueError as exc:
         _refuse("invalid_storage", field, f"{field}: {exc}")
