@@ -74,7 +74,9 @@ from .errors import GrammarError
 from .kernel_window_gemv import WindowGemvUnit
 from .window_geometry import TILE_ROWS, require_block_sizes
 from .window_gemm import (
-    _e4m3_fp16_lut,
+    _decode_e4m3_bytes,
+    _load_activation_tile,
+    e4m3_fp16_lut,
     prepare_window_gemm,
     uses_fp16_e4m3_operands,
 )
@@ -172,10 +174,7 @@ def _grouped_window_gemm_kernel(
                 if FP8:
                     code = tl.load(codes_all + e * (1 << L) + state, mask=live_k2, other=0)
                     byte = tl.load(native_all + e * 256 + code.to(tl.int32), mask=live_k2, other=0)
-                    if FP8_AS_F16:
-                        val = tl.load(e4m3_lut_ptr + byte.to(tl.int32), mask=live_k2, other=0.0)
-                    else:
-                        val = byte.to(tl.float8e4nv, bitcast=True)
+                    val = _decode_e4m3_bytes(byte, e4m3_lut_ptr, live_k2, FP8_AS_F16)
                 else:
                     val = tl.load(table_all + e * (1 << L) + state, mask=live_k2, other=0.0)
 
@@ -184,20 +183,10 @@ def _grouped_window_gemm_kernel(
                     xrow = flat
                 else:
                     xrow = tok
-                if FP8_AS_F16:
-                    xk_byte = tl.load(
-                        x_ptr + xrow[:, None] * cols + kcol[None, :],
-                        mask=live_tok[:, None] & live_k[None, :], other=0,
-                    )
-                    xk = tl.load(
-                        e4m3_lut_ptr + xk_byte.to(tl.int32),
-                        mask=live_tok[:, None] & live_k[None, :], other=0.0,
-                    )
-                else:
-                    xk = tl.load(
-                        x_ptr + xrow[:, None] * cols + kcol[None, :],
-                        mask=live_tok[:, None] & live_k[None, :], other=0.0,
-                    )
+                xk = _load_activation_tile(
+                    x_ptr, e4m3_lut_ptr, xrow[:, None] * cols + kcol[None, :],
+                    live_tok[:, None] & live_k[None, :], FP8_AS_F16,
+                )
                 acc += tl.dot(xk, val, out_dtype=tl.float32)
 
         wscale = tl.load(scale_all + e * rows + offs_n, mask=live_n, other=0.0)
@@ -400,7 +389,7 @@ class PreparedGroupedWindowGemm:
             rw_sorted = rw[order].contiguous()
             fp8_as_f16 = fp8 and uses_fp16_e4m3_operands(self.device)
             xq_in = xq.view(torch.uint8) if fp8_as_f16 else xq
-            e4m3_lut = _e4m3_fp16_lut(self.device) if fp8_as_f16 else self.scale_all
+            e4m3_lut = e4m3_fp16_lut(self.device) if fp8_as_f16 else self.scale_all
             grid = (self.experts, triton.cdiv(self.rows, self.block_n),
                     triton.cdiv(p, self.block_m))
             _grouped_window_gemm_kernel[grid](
@@ -541,7 +530,7 @@ def prepare_grouped_window_gemm_from_soa(
         if tuple(native_all.shape) != (experts, 256) or native_all.dtype != torch.uint8:
             raise GrammarError("native_all must be uint8 [E, 256]")
         if uses_fp16_e4m3_operands(words_all.device):
-            _e4m3_fp16_lut(words_all.device)
+            e4m3_fp16_lut(words_all.device)
     return PreparedGroupedWindowGemm(
         words_all=words_all, table_all=table_all, codes_all=codes_all, native_all=native_all,
         scale_all=scale_all, runs_all=runs_all, init_all=init_all, has_init=has_init,

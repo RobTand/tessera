@@ -177,6 +177,7 @@ def test_grouped_e4m3_launch_dispatch_fp16_vs_native(cpu_stack, monkeypatch):
         bound["e4m3_lut_ptr"].view(torch.uint16),
         wg.e4m3_to_fp16_table().view(torch.uint16),
     )
+    assert bound["e4m3_lut_ptr"] is wg.e4m3_fp16_lut(prepared.device)
 
     monkeypatch.setattr(wgg, "uses_fp16_e4m3_operands", lambda _dev: False)
     with patch.object(wgg._grouped_window_gemm_kernel, "run") as launch:

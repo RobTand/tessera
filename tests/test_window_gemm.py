@@ -194,6 +194,28 @@ def test_e4m3_to_fp16_table_exact_across_all_256_bytes():
     assert fresh.view(torch.uint16)[0].item() == 0x0000
 
 
+def test_e4m3_fp16_lut_public_accessor_caches_per_device(monkeypatch):
+    assert "e4m3_fp16_lut" in wg.__all__
+    monkeypatch.setattr(wg, "_E4M3_FP16_LUT_CACHE", {})
+
+    lut_str = wg.e4m3_fp16_lut("cpu")
+    lut_dev = wg.e4m3_fp16_lut(torch.device("cpu"))
+    assert lut_str is lut_dev
+    assert lut_str.dtype == torch.float16 and lut_str.shape == (256,)
+
+    built = []
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
+    monkeypatch.setattr(
+        wg,
+        "e4m3_to_fp16_table",
+        lambda dev=None: (built.append(dev), torch.empty(256, dtype=torch.float16))[1],
+    )
+    cuda_default = wg.e4m3_fp16_lut("cuda")
+    cuda_explicit = wg.e4m3_fp16_lut(torch.device("cuda", 1))
+    assert cuda_default is cuda_explicit
+    assert built == [torch.device("cuda", 1)]
+
+
 def test_uses_fp16_e4m3_operands_dispatch(monkeypatch):
     from tessera.serving import backend as serving_backend
 
@@ -263,6 +285,7 @@ def test_window_gemm_e4m3_launch_dispatch_fp16_vs_native(monkeypatch):
         bound["e4m3_lut_ptr"].view(torch.uint16),
         wg.e4m3_to_fp16_table().view(torch.uint16),
     )
+    assert bound["e4m3_lut_ptr"] is wg.e4m3_fp16_lut(prepared.device)
 
     monkeypatch.setattr(wg, "uses_fp16_e4m3_operands", lambda _dev: False)
     with patch.object(wg._window_gemm_kernel, "run") as launch:
