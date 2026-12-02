@@ -823,6 +823,17 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "fp4_reeval/eval_nvfp4_kl",
+    srcs = [
+        "fp4_reeval/eval_nvfp4_kl.py",
+    ],
+    deps = [
+        "//src/tessera:__init___cycle",
+        "//src/tessera:multi_term_nvfp4",
+    ],
+)
+
+ts_py_library(
     name = "fp4_reeval/export_lfm_experts",
     srcs = [
         "fp4_reeval/export_lfm_experts.py",

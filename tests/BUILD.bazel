@@ -1994,6 +1994,7 @@ ts_py_library(
         "test_endpoint_verifier_cli.py",
         "test_endpoint_witness.py",
         "test_enum_domain_rejection.py",
+        "test_eval_nvfp4_kl.py",
         "test_evidence_artifact.py",
         "test_experiment_import_roots.py",
         "test_expert_axis.py",
@@ -5313,6 +5314,40 @@ ts_py_library(
         "//src/tessera:container",
         "//src/tessera:errors",
         ":artifact_fixtures",
+    ],
+)
+
+ts_py_test(
+    name = "test_eval_nvfp4_kl",
+    path = "tests/test_eval_nvfp4_kl.py",
+    library = ":test_eval_nvfp4_kl_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_eval_nvfp4_kl.bytes",
+    path = "tests/test_eval_nvfp4_kl.py",
+    library = ":test_eval_nvfp4_kl_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_eval_nvfp4_kl_lib",
+    srcs = [
+        "test_eval_nvfp4_kl.py",
+    ],
+    deps = [
+        "//experiments:fp4_reeval/eval_nvfp4_kl",
+        "//src/tessera:__init___cycle",
+        "//src/tessera:multi_term_nvfp4",
     ],
 )
 
@@ -9971,6 +10006,7 @@ ts_py_library(
         "test_endpoint_verifier_cli.py",
         "test_endpoint_witness.py",
         "test_enum_domain_rejection.py",
+        "test_eval_nvfp4_kl.py",
         "test_evidence_artifact.py",
         "test_experiment_import_roots.py",
         "test_expert_axis.py",
