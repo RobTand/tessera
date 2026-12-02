@@ -67,6 +67,7 @@ __all__ = [
     "FP8_NATIVE_MIN_CAPABILITY",
     "uses_fp16_e4m3_operands",
     "e4m3_to_fp16_table",
+    "e4m3_fp16_lut",
 ]
 
 from .serving.backend import E4M3_MMA_MIN_CAPABILITY as FP8_NATIVE_MIN_CAPABILITY
@@ -114,18 +115,33 @@ def e4m3_to_fp16_table(device: "torch.device | str | None" = None) -> torch.Tens
     return table
 
 
-def _e4m3_fp16_lut(device: torch.device) -> torch.Tensor:
-    """Process-cached immutable 256-entry E4M3FN->FP16 LUT on ``device``."""
-    if device.type == "cuda":
-        index = torch.cuda.current_device() if device.index is None else device.index
-        key = torch.device("cuda", index)
-    else:
-        key = device
-    lut = _E4M3_FP16_LUT_CACHE.get(key)
+def e4m3_fp16_lut(device: "torch.device | str") -> torch.Tensor:
+    """Return the process-cached 256-entry E4M3FN->FP16 LUT on ``device``; do not mutate in place."""
+    dev = device if isinstance(device, torch.device) else torch.device(device)
+    if dev.type == "cuda":
+        dev = torch.device("cuda", torch.cuda.current_device() if dev.index is None else dev.index)
+    lut = _E4M3_FP16_LUT_CACHE.get(dev)
     if lut is None:
-        lut = e4m3_to_fp16_table(key)
-        _E4M3_FP16_LUT_CACHE[key] = lut
+        lut = e4m3_to_fp16_table(dev)
+        _E4M3_FP16_LUT_CACHE[dev] = lut
     return lut
+
+
+@triton.jit
+def _decode_e4m3_bytes(byte, e4m3_lut_ptr, mask, FP8_AS_F16: tl.constexpr):
+    if FP8_AS_F16:
+        return tl.load(e4m3_lut_ptr + byte.to(tl.int32), mask=mask, other=0.0)
+    else:
+        return byte.to(tl.float8e4nv, bitcast=True)
+
+
+@triton.jit
+def _load_activation_tile(x_ptr, e4m3_lut_ptr, offsets, mask, FP8_AS_F16: tl.constexpr):
+    if FP8_AS_F16:
+        byte = tl.load(x_ptr + offsets, mask=mask, other=0)
+        return _decode_e4m3_bytes(byte, e4m3_lut_ptr, mask, FP8_AS_F16)
+    else:
+        return tl.load(x_ptr + offsets, mask=mask, other=0.0)
 
 
 @triton.jit
@@ -207,27 +223,14 @@ def _window_gemm_kernel(
             if FP8:
                 code = tl.load(codes_ptr + state, mask=live_k2, other=0)
                 byte = tl.load(native_ptr + code.to(tl.int32), mask=live_k2, other=0)
-                if FP8_AS_F16:
-                    val = tl.load(e4m3_lut_ptr + byte.to(tl.int32), mask=live_k2, other=0.0)
-                else:
-                    val = byte.to(tl.float8e4nv, bitcast=True)
+                val = _decode_e4m3_bytes(byte, e4m3_lut_ptr, live_k2, FP8_AS_F16)
             else:
                 val = tl.load(table_ptr + state, mask=live_k2, other=0.0)
 
-            if FP8_AS_F16:
-                xk_byte = tl.load(
-                    x_ptr + offs_m[:, None] * cols + kglob[None, :],
-                    mask=live_m[:, None] & live_k[None, :], other=0,
-                )
-                xk = tl.load(
-                    e4m3_lut_ptr + xk_byte.to(tl.int32),
-                    mask=live_m[:, None] & live_k[None, :], other=0.0,
-                )
-            else:
-                xk = tl.load(
-                    x_ptr + offs_m[:, None] * cols + kglob[None, :],
-                    mask=live_m[:, None] & live_k[None, :], other=0.0,
-                )
+            xk = _load_activation_tile(
+                x_ptr, e4m3_lut_ptr, offs_m[:, None] * cols + kglob[None, :],
+                live_m[:, None] & live_k[None, :], FP8_AS_F16,
+            )
             acc += tl.dot(xk, val, out_dtype=tl.float32)
 
     # The row scale multiplies the fp32 accumulator once per output, after
@@ -353,7 +356,7 @@ class PreparedWindowGemm:
             x_in = x_perm_u8 if fp8_as_f16 else x_perm_u8.view(torch.float8_e4m3fn)
         else:
             x_in = x_perm
-        e4m3_lut = _e4m3_fp16_lut(self.device) if fp8_as_f16 else self.scale
+        e4m3_lut = e4m3_fp16_lut(self.device) if fp8_as_f16 else self.scale
         grid = (triton.cdiv(self.rows, bn), triton.cdiv(m, bm))
         _window_gemm_kernel[grid](
             self.words, self.table, self.codes, self.native, x_in, y,
@@ -448,7 +451,7 @@ def prepare_window_gemm(
         elif quantizer is not None:
             raise GrammarError(f"unknown quantizer {quantizer!r}; use 'native' or None")
         if uses_fp16_e4m3_operands(device):
-            _e4m3_fp16_lut(device)
+            e4m3_fp16_lut(device)
 
     resolved = _resolve_initial_state(unit, initial_state)
     limit = 1 << int(unit.window_bits)
