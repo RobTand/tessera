@@ -60,6 +60,8 @@ struct Params {
 
 namespace {
 constexpr int tile = 128, threads = 2 * tile, wire_threads = 256, tab = 16384;
+__host__ __device__ constexpr int row_tiles(int rows) { return 1 + (rows - 1) / tile; }
+static_assert(row_tiles(INT32_MAX) == 1 << 24);
 constexpr unsigned mask = 0xffffffffu;
 
 struct Item { int expert, first, end; };
@@ -343,7 +345,7 @@ __device__ void reduce(const Params& p, Item item, bool residual, int nt) {
 template<int Proj, int RT, bool Half, bool Dump, bool Wide>
 __global__ __launch_bounds__(threads) void project(Params p) {
     extern __shared__ __align__(16) uint8_t smem[];
-    int tiles = (p.rows + tile - 1) / tile;
+    int tiles = row_tiles(p.rows);
     int64_t tasks = int64_t(tiles) * p.items_count;
     int last_expert = -1;
     bool finite = false;
@@ -456,7 +458,7 @@ cudaError_t launch(const Params& p, cudaStream_t stream, int* capacity = nullptr
     constexpr int smem = sizeof(Entry<Wide>) * Proj * tab + (shared_act<RT,Half> ? 2 * 32 * RT * 8 * sizeof(uint16_t) : 0);
     if (capacity)
         return cudaOccupancyMaxActiveBlocksPerMultiprocessor(capacity, project<Proj,RT,Half,Dump,Wide>, threads, smem);
-    int64_t blocks = int64_t((p.rows + tile - 1) / tile) * p.items_count;
+    int64_t blocks = int64_t(row_tiles(p.rows)) * p.items_count;
     if (blocks < 1 || blocks > INT32_MAX || p.splits < 1 || p.splits > p.ks) return cudaErrorInvalidValue;
     if (p.splits == 1 && !Dump && blocks > p.workers) blocks = p.workers;
     project<Proj,RT,Half,Dump,Wide><<<dim3(blocks, p.splits), threads, smem, stream>>>(p);
@@ -519,7 +521,7 @@ DEVICE void full_down_segment(const Params& p, int nt, int step, int stop, int w
 
 __global__ __launch_bounds__(threads, 2) void full_down(Params p) {
     extern __shared__ __align__(16) uint8_t lut[];
-    int tiles = (p.rows + tile - 1) / tile, nt = blockIdx.x % tiles;
+    int tiles = row_tiles(p.rows), nt = blockIdx.x % tiles;
     int first = 8 * full_down_rt * (blockIdx.x / tiles);
     int lane = threadIdx.x % 32, g = lane / 4;
     for (int i = threadIdx.x; i < tab / 16; i += threads)
@@ -558,7 +560,7 @@ cudaError_t dispatch(const Params& p, int rt, bool half, cudaStream_t stream, in
     if constexpr (Proj == 1 && !Wide) if (rt == full_down_rt && half) {
         if (capacity)
             return cudaOccupancyMaxActiveBlocksPerMultiprocessor(capacity, full_down, threads, full_down_smem);
-        int64_t blocks = int64_t((p.rows + tile - 1) / tile) * p.items_count;
+        int64_t blocks = int64_t(row_tiles(p.rows)) * p.items_count;
         if (p.items || p.splits != 1 || p.a_scale || blocks < 1 || blocks > INT32_MAX) return cudaErrorInvalidValue;
         full_down<<<blocks, threads, full_down_smem, stream>>>(p);
         return cudaGetLastError();
