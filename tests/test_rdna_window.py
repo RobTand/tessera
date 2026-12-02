@@ -462,3 +462,31 @@ def test_route_plan_only_schedules_active_blocks():
                 assert rows and all(ids.flatten()[slot].item() == expert for slot in rows)
                 items.extend(rows)
         assert sorted(items) == list(range(ids.numel()))
+
+
+@pytest.mark.parametrize("n,k", [(20, 16), (2112, 512)], ids=["single-slice", "split-k"])
+def test_swiglu_clamp_preserves_nan(n, k):
+    torch = pytest.importorskip("torch")
+    if not torch.version.hip or not torch.cuda.is_available():
+        pytest.skip("requires a ROCm wave32 device")
+    if torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] not in ("gfx1151", "gfx1201"):
+        pytest.skip("requires gfx1151 or gfx1201")
+    from tessera import rdna_window as w
+
+    words = torch.zeros(((n + 511) // 512) * k * 16, dtype=torch.int32, device="cuda")
+    rep = SimpleNamespace(words=words, perm=torch.arange(k, dtype=torch.int32, device="cuda"),
+                          runs=words.new_tensor([[1, 0, k, 0]]))
+    unit = SimpleNamespace(rep=rep, rows=n, cols=k, window_bits=10, row_offset=0, initial_state=None,
+                           family="value", table=words.new_ones((1024,)).bfloat16())
+    nan = float("nan")
+    unit.scale = torch.tensor([nan, 4., 4., 4.], dtype=torch.float32, device="cuda").repeat(n // 4)
+    gate = w.prepare_window(unit)
+    unit.scale = torch.tensor([4., nan, 4., -4.], dtype=torch.float32, device="cuda").repeat(n // 4)
+    up = w.prepare_window(unit, table=gate.table)
+
+    x = torch.full((1, k), 1. / k, dtype=torch.bfloat16, device="cuda")
+    routes = w.route_plan(words.new_zeros((1, 1)), 1)
+    actual = w.routed_gate_up(x, [gate], [up], routes, limit=2.).cpu()
+    clamped = 2. * torch.nn.functional.silu(torch.tensor(2.)).item()
+    expected = torch.tensor([[nan, nan, clamped, -clamped]], dtype=torch.bfloat16).repeat(1, n // 4)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
