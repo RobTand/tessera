@@ -100,6 +100,7 @@ on a machine with no GPU.
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -639,7 +640,7 @@ WORLD_SIZE_DATA_ROOT = "experiments/results/"
 WORLD_SIZE_TRACE_EMPTY = "must not be empty"
 WORLD_SIZE_TRACE_DUPLICATE = "is named twice"
 WORLD_SIZE_TRACE_BINDING = "requires a sha256 and size binding"
-WORLD_SIZE_TRACE_ESCAPE = "resolves outside the evidence root"
+WORLD_SIZE_TRACE_ESCAPE = "must open beneath the evidence root without symlinks"
 WORLD_SIZE_TRACE_SIZE = "size mismatch"
 WORLD_SIZE_TRACE_DIGEST = "sha256 mismatch"
 
@@ -691,65 +692,84 @@ def _require_data_path(value: Any, where: str) -> str:
     return value
 
 
-def _read_world_size_trace(root: Path, trace: str, where: str, size: int) -> bytes:
+def _open_world_size_path(directory: int | None, parts: tuple[str, ...], flags: int) -> int:
+    with ExitStack() as parents:
+        for part in parts[:-1]:
+            directory = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+            parents.callback(os.close, directory)
+        return os.open(parts[-1], flags | os.O_NOFOLLOW, dir_fd=directory)
+
+
+def _read_world_size_trace(root: int, trace: str, where: str, size: int,
+                           sha256: str) -> tuple[tuple[int, int], bytes]:
     try:
-        resolved = (root / trace).resolve()
-        if not resolved.is_relative_to(root):
-            raise ValueError(f"{where} {WORLD_SIZE_TRACE_ESCAPE}")
-        parts = resolved.relative_to(root).parts
-        # Open the resolved components without following any replacement symlink.
-        with ExitStack() as handles:
-            fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-            handles.callback(os.close, fd)
-            for part in parts[:-1]:
-                fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
-                handles.callback(os.close, fd)
-            leaf = os.open(parts[-1] if parts else ".",
-                           os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
-            handles.callback(os.close, leaf)
-            info = os.fstat(leaf)
+        fd = _open_world_size_path(root, tuple(trace.split("/")), os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode):
                 raise ValueError(f"{where} must be a regular file")
+            if info.st_nlink > 1:
+                raise ValueError(f"{where} has multiple hard links")
             if info.st_size != size:
                 raise ValueError(f"{where} {WORLD_SIZE_TRACE_SIZE}: expected {size}, got {info.st_size}")
-            with os.fdopen(leaf, "rb", closefd=False) as file:
-                return file.read(size + 1)
-    except (OSError, RuntimeError, OverflowError) as error:
+            with os.fdopen(fd, "rb", closefd=False) as file:
+                raw = file.read(size + 1)
+        finally:
+            os.close(fd)
+    except OSError as error:
+        if error.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise ValueError(f"{where} {WORLD_SIZE_TRACE_ESCAPE}") from error
         raise ValueError(f"{where} cannot read the retained trace: {error}") from error
+    if len(raw) != size:
+        raise ValueError(f"{where} {WORLD_SIZE_TRACE_SIZE}: expected {size}, got {len(raw)}")
+    if hashlib.sha256(raw).hexdigest() != sha256:
+        raise ValueError(f"{where} {WORLD_SIZE_TRACE_DIGEST}")
+    return (info.st_dev, info.st_ino), raw
 
 
 def verify_world_size_evidence(contract: Mapping[str, Any], *,
                                evidence_root: Path | str) -> dict[str, bytes]:
     """Validate the contract and return the verified raw bytes by trace path.
 
-    The evidence root is the directory to which receipt paths are relative.
+    The evidence root is the absolute directory to which receipt paths are relative.
     Each receipt supplies ``route_trace_bindings`` keyed by trace path.
     """
     validate_serving_contract(contract)
-    if not evidence_root:
-        raise ValueError("world-size evidence requires an explicit evidence root")
-    root = Path(evidence_root).resolve()
-    if not root.is_dir():
-        raise ValueError(f"evidence root {root} must be a directory")
-    verified = {}
-    for receipt in contract["tensor_parallel"].get("world_size_receipts", []):
-        bindings = receipt.get("route_trace_bindings", {})
-        for serve in receipt["serves"]:
-            for trace in serve["route_traces"]:
-                where = f"{receipt['id']} {serve['role']} route_traces {trace!r}"
-                binding = bindings.get(trace) if isinstance(bindings, Mapping) else None
-                if (not isinstance(binding, Mapping) or set(binding) != {"sha256", "size"}
-                        or not isinstance(binding["sha256"], str)
-                        or not re.fullmatch(r"[0-9a-f]{64}", binding["sha256"])):
-                    raise ValueError(f"{where} {WORLD_SIZE_TRACE_BINDING}")
-                size = _require_count(binding["size"], f"{where} binding.size", 0)
-                raw = _read_world_size_trace(root, trace, where, size)
-                if len(raw) != size:
-                    raise ValueError(f"{where} {WORLD_SIZE_TRACE_SIZE}: expected {size}, got {len(raw)}")
-                if hashlib.sha256(raw).hexdigest() != binding["sha256"]:
-                    raise ValueError(f"{where} {WORLD_SIZE_TRACE_DIGEST}")
-                verified[trace] = raw
-    return verified
+    root = Path(evidence_root) if evidence_root else Path()
+    if not root.is_absolute() or ".." in root.parts:
+        raise ValueError("evidence root must be an absolute directory without traversal")
+    snapshots = {}
+    try:
+        directory = _open_world_size_path(None, root.parts, os.O_RDONLY | os.O_DIRECTORY)
+    except OSError as error:
+        raise ValueError(f"cannot open evidence root {root} without symlinks: {error}") from error
+    try:
+        for receipt in contract["tensor_parallel"].get("world_size_receipts", []):
+            bindings = receipt.get("route_trace_bindings", {})
+            for serve in receipt["serves"]:
+                files = {}
+                for trace in serve["route_traces"]:
+                    where = f"{receipt['id']} {serve['role']} route_traces {trace!r}"
+                    _require_data_path(trace, where)
+                    binding = bindings.get(trace) if isinstance(bindings, Mapping) else None
+                    if (not isinstance(binding, Mapping) or set(binding) != {"sha256", "size"}
+                            or not isinstance(binding["sha256"], str)
+                            or not re.fullmatch(r"[0-9a-f]{64}", binding["sha256"])):
+                        raise ValueError(f"{where} {WORLD_SIZE_TRACE_BINDING}")
+                    size = _require_count(binding["size"], f"{where} binding.size", 0)
+                    key = size, binding["sha256"]
+                    if trace not in snapshots:
+                        identity, raw = _read_world_size_trace(directory, trace, where, *key)
+                        snapshots[trace] = key, identity, raw
+                    recorded, identity, _ = snapshots[trace]
+                    if key != recorded:
+                        raise ValueError(f"{where} has a conflicting sha256 or size binding")
+                    if identity in files:
+                        raise ValueError(f"{where} is the same file as {files[identity]!r}")
+                    files[identity] = trace
+    finally:
+        os.close(directory)
+    return {trace: raw for trace, (_, _, raw) in snapshots.items()}
 
 
 def _require_distinct_strings(value: Any, where: str) -> list:

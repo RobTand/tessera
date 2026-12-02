@@ -7483,13 +7483,15 @@ grade, which may only be `route_only`, because every arm compares a
 checkpoint with itself at another world size and never with its reference.
 
 The packaged validator checks the receipt grammar without opening evidence files.
-For qualification, `contract.verify_world_size_evidence` requires an explicit
-root for the repository paths. The receipt's `route_trace_bindings` supplies
-the SHA-256 and byte count for each path. The verifier returns the bytes it
-checked so the caller can read the trace without reopening the file.
-It refuses any path that resolves outside the root, including through a symlink.
-Each serve must list a distinct trace path for each rank. Two serves can share
-a path if the bytes match the binding for each serve.
+For qualification, `contract.verify_world_size_evidence` requires an absolute
+directory for the repository paths. It keeps that directory open for the full
+call and opens each path component without following symlinks.
+It refuses traversal and trace files with multiple hard links.
+The receipt's `route_trace_bindings` supplies the SHA-256 and byte count for
+each path. All references to a path must agree on one binding.
+The verifier returns the bytes it checked without reopening the file for
+shared references. Each serve must list a different file for each rank,
+as identified by its device and inode. Different serves can share a file.
 
 The receipt is `docs/measurements/tessera-glm53-a4-stub-tp2-world-size-2026-09-15.md`
 (the A4 excess over the BF16 control is 4.26x at the median shared-id

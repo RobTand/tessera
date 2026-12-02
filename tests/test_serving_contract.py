@@ -18,6 +18,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 
@@ -1610,6 +1611,126 @@ def test_world_size_receipt_grammar_without_evidence_files(retained_traces):
     assert validate_serving_contract(contract) is None
 
 
+@pytest.mark.parametrize("relative", ["evidence", ""])
+def test_world_size_receipt_requires_absolute_root(retained_traces, monkeypatch, relative):
+    contract, _, root, raw_by_path = retained_traces
+    verify = serving_contract.verify_world_size_evidence
+    assert verify(contract, evidence_root=root) == raw_by_path
+    monkeypatch.chdir(root.parent if relative else root)
+    with pytest.raises(ValueError, match="evidence root must be an absolute directory"):
+        verify(contract, evidence_root=Path(relative))
+
+
+def test_world_size_receipt_pins_root_during_reads(retained_traces, monkeypatch):
+    contract, receipt, root, raw_by_path = retained_traces
+    first, second = receipt["serves"][0]["route_traces"]
+    replacement = root.with_name("replacement")
+    for trace, raw in raw_by_path.items():
+        path = replacement / trace
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(raw + b"changed" if trace == second else raw)
+    original_open = os.open
+
+    def swap_after_first_open(path, *args, **kwargs):
+        fd = original_open(path, *args, **kwargs)
+        if Path(path).name == Path(first).name and replacement.exists():
+            root.rename(root.with_name("original"))
+            replacement.rename(root)
+        return fd
+
+    monkeypatch.setattr(os, "open", swap_after_first_open)
+    assert serving_contract.verify_world_size_evidence(contract, evidence_root=root) == raw_by_path
+    assert (root / second).read_bytes() != raw_by_path[second]
+
+
+def test_world_size_receipt_refuses_symlink_in_root_path(retained_traces):
+    contract, _, root, raw_by_path = retained_traces
+    verify = serving_contract.verify_world_size_evidence
+    assert verify(contract, evidence_root=root) == raw_by_path
+    alias = root.with_name("alias")
+    alias.symlink_to(root.parent, target_is_directory=True)
+    with pytest.raises(ValueError, match="evidence root.*without symlinks"):
+        verify(contract, evidence_root=alias / root.name)
+
+
+def test_world_size_receipt_refuses_conflicting_path_binding(retained_traces, monkeypatch):
+    contract, receipt, root, raw_by_path = retained_traces
+    tensor_parallel = contract["tensor_parallel"]
+    other = copy.deepcopy(receipt)
+    other["id"] = "second_valid_receipt"
+    tensor_parallel["world_size_receipts"].append(other)
+    unit = next(unit for unit in tensor_parallel["units"] if unit["max_world_size"] == 1)
+    unit.update(max_world_size=other["world_size"], world_size_receipt=other["id"])
+    other["executed_units"] = sorted({*other["executed_units"], unit["unit"]})
+    verify = serving_contract.verify_world_size_evidence
+    assert verify(contract, evidence_root=root) == raw_by_path
+
+    trace = other["serves"][0]["route_traces"][0]
+    new_raw = raw_by_path[trace] + b"changed"
+    other["route_trace_bindings"][trace] = {
+        "sha256": hashlib.sha256(new_raw).hexdigest(), "size": len(new_raw),
+    }
+    original_open = os.open
+    opens = 0
+
+    def replace_before_second_open(path, *args, **kwargs):
+        nonlocal opens
+        if Path(path).name == Path(trace).name:
+            opens += 1
+            if opens == 2:
+                (root / trace).write_bytes(new_raw)
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", replace_before_second_open)
+    with pytest.raises(ValueError, match=rf"{re.escape(trace)}.*conflicting sha256 or size binding"):
+        verify(contract, evidence_root=root)
+
+
+@pytest.mark.parametrize("alias", ["symlink", "hardlink", "outside_hardlink"])
+def test_world_size_receipt_refuses_file_alias(retained_traces, alias):
+    contract, receipt, root, raw_by_path = retained_traces
+    verify = serving_contract.verify_world_size_evidence
+    assert verify(contract, evidence_root=root) == raw_by_path
+    first, second = receipt["serves"][0]["route_traces"]
+    path = root / second
+    path.unlink()
+    if alias == "outside_hardlink":
+        outside = root.parent / "outside.json"
+        outside.write_bytes(raw_by_path[second])
+        path.hardlink_to(outside)
+    else:
+        receipt["route_trace_bindings"][second] = receipt["route_trace_bindings"][first]
+        if alias == "symlink":
+            path.symlink_to(root / first)
+        else:
+            path.hardlink_to(root / first)
+    trace = first if alias == "hardlink" else second
+    reason = "symlinks" if alias == "symlink" else "multiple hard links"
+    with pytest.raises(ValueError, match=rf"{re.escape(trace)}.*{reason}"):
+        verify(contract, evidence_root=root)
+
+
+def test_world_size_receipt_refuses_repeated_open_file_identity(retained_traces, monkeypatch):
+    contract, receipt, root, raw_by_path = retained_traces
+    verify = serving_contract.verify_world_size_evidence
+    assert verify(contract, evidence_root=root) == raw_by_path
+    first, second = receipt["serves"][0]["route_traces"]
+    original = (root / first).stat()
+    alias = (root / second).stat()
+    original_fstat = os.fstat
+
+    def same_identity(fd):
+        actual = original_fstat(fd)
+        if (actual.st_dev, actual.st_ino) != (alias.st_dev, alias.st_ino):
+            return actual
+        # Model a second mount of the same inode. The file still has one link.
+        return os.stat_result((actual.st_mode, original.st_ino, original.st_dev, *actual[3:]))
+
+    monkeypatch.setattr(os, "fstat", same_identity)
+    with pytest.raises(ValueError, match=rf"{re.escape(second)}.*same file as"):
+        verify(contract, evidence_root=root)
+
+
 @pytest.mark.parametrize("defect,reason", [
     ("changed_bytes", "WORLD_SIZE_TRACE_DIGEST"),
     ("wrong_digest", "WORLD_SIZE_TRACE_DIGEST"),
@@ -1705,18 +1826,12 @@ def test_every_file_a_world_size_receipt_names_is_in_the_tree(contract):
         assert missing == [], f"{receipt['id']} names files that are not here: {missing}"
 
 
-def test_executed_units_are_what_every_rank_of_every_serve_traced(contract, tmp_path):
+def test_executed_units_are_what_every_rank_of_every_serve_traced(contract):
     """Each attested unit appears in every trace of its named receipt."""
     from tessera.serving.contract import PAYLOAD_FAMILY_BY_ROUTE
 
     units = contract["tensor_parallel"]["units"]
-    for receipt in _world_size_receipts(contract).values():
-        for serve in receipt["serves"]:
-            for path in serve["route_traces"]:
-                staged = tmp_path / path
-                staged.parent.mkdir(parents=True, exist_ok=True)
-                staged.write_bytes((_REPO / path).read_bytes())
-    verified = serving_contract.verify_world_size_evidence(contract, evidence_root=tmp_path)
+    verified = serving_contract.verify_world_size_evidence(contract, evidence_root=_REPO)
     for name, receipt in _world_size_receipts(contract).items():
         receipt_text = (_REPO / receipt["receipt"]).read_text(encoding="utf-8")
         per_rank = []
