@@ -210,6 +210,14 @@ def _producible_name(expr: ast.expr | None, tree: ast.AST, lineno: int,
         return None if name.rsplit("/", 1)[-1].startswith(_VARIES) else name
     if isinstance(expr, ast.Name):
         bound = _assigned_in_scope(tree, expr.id, lineno)
+        if bound is None:
+            # A loader can import its name from the same registry the census reads.
+            for node in tree.body:
+                if isinstance(node, ast.ImportFrom) and node.module == "tessera.serving.ext" and not node.level:
+                    for alias in node.names:
+                        if (alias.asname or alias.name) == expr.id:
+                            value = getattr(ext, alias.name, None)
+                            return value if isinstance(value, str) else None
         if bound is None or isinstance(bound, ast.Name):
             return None
         return read(bound)
@@ -732,10 +740,12 @@ def test_a_legible_override_is_admitted(monkeypatch, changes):
 def stock_activation(monkeypatch):
     contract = load_serving_contract()
     entries = contract["stock_activation_overrides"]
-    assert entries == list(ext.STOCK_ACTIVATION_OVERRIDES) == []
+    assert entries == list(ext.STOCK_ACTIVATION_OVERRIDES)
+    entries.clear()
     entries.append(dict(activation_operator="e2m1_group16_ue4m3_dynamic_t2",
                         stock_quant_method="compressed-tensors",
-                        qualified_runtime={"platform": "sm_121", "mode": "eager"},
+                        qualified_runtime={"platform": "sm_121", "runtime_image": contract["versions"]["default_serve_image"],
+                                           "source_digests": {"vllm.test": "ab" * 32}},
                         overrides={"method": "CompressedTensorsW4A4Nvfp4MoEMethod"},
                         loaded_by="tessera.serving.ext", evidence=[]))
     with pytest.raises(ValueError, match="what this build installs"):
@@ -764,6 +774,8 @@ def test_stock_activation_override_binds_the_installed_library(stock_activation)
 def test_stock_activation_scope_can_select_a_distinct_override(stock_activation, change):
     contract, entries = stock_activation
     entries[0]["library"] = _override()["library"]
+    if "qualified_runtime" in change:
+        change = {"qualified_runtime": entries[0]["qualified_runtime"] | change["qualified_runtime"]}
     entries.append(dict(entries[0], **change))
     validate_serving_contract(contract)
 
@@ -771,7 +783,7 @@ def test_stock_activation_scope_can_select_a_distinct_override(stock_activation,
 def test_stock_activation_rejects_duplicate_scope(stock_activation):
     contract, entries = stock_activation
     entries.append(dict(entries[0], overrides={"method": "OtherMethod"}, library=None,
-                        qualified_runtime={"mode": "eager", "platform": "sm_121"}))
+                        qualified_runtime=dict(reversed(entries[0]["qualified_runtime"].items()))))
     with pytest.raises(ValueError, match="duplicate.*compressed-tensors"):
         validate_serving_contract(contract)
 
@@ -786,6 +798,28 @@ def test_stock_activation_rejects_invalid_fields(stock_activation, field, invali
     row[field] = invalid
     with pytest.raises(ValueError, match=field):
         validate_serving_contract(contract)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("platform", []), ("platform", "SM121"), ("mode", "eager"), ("runtime_image", "floating"),
+    ("source_digests", {}), ("source_digests", []), ("source_digests", {"": "ab" * 32}),
+    ("source_digests", {"vllm.test": "abcd"}),
+])
+def test_stock_activation_names_invalid_runtime_field(stock_activation, field, value):
+    contract, [row] = stock_activation
+    row["qualified_runtime"][field] = value
+    with pytest.raises(ValueError, match=field):
+        validate_serving_contract(contract)
+
+
+def test_stock_t2_publishes_packaged_cuda_source():
+    import hashlib
+
+    [row] = [r for r in load_serving_contract()["stock_activation_overrides"]
+             if r["loaded_by"] == "tessera.serving.stock_nvfp4_t2"]
+    lib = row["library"]
+    source = Path(ext.native_source_path(lib["module_name_prefix"]))
+    assert hashlib.sha256(source.read_bytes()).hexdigest() == lib["source_sha256"]
 
 
 @pytest.mark.parametrize("field", ["stock_quant_method", "qualified_runtime"])

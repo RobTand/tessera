@@ -902,14 +902,11 @@ ts_py_library(
     srcs = [
         "multi_term_nvfp4.py",
     ],
-    data = [
-        "serving/csrc/multi_term_nvfp4.cu",
-    ],
     deps = [
         ":__init__",
         ":alphabet",
         ":serving/__init__",
-        ":serving/backend",
+        ":serving/stock_nvfp4_native",
     ],
 )
 
@@ -1305,6 +1302,8 @@ filegroup(
         "//:docs/measurements/2026-10-04-e4m3-decode-once-prefill.md",
         "//:docs/measurements/2026-11-15-cell-requalification-v68.md",
         "//:docs/measurements/2026-12-02-e2m1-window-run-tables.md",
+        "//:docs/measurements/2026-12-02-nvfp4-wave7-prefill-gb10.md",
+        "//:docs/measurements/2026-12-02-stock-nvfp4-t2-promotion.md",
         "//:docs/measurements/census/lfm25-8b-a1b-served-r4.json",
         "//:docs/measurements/construction/2026-10-07/glm53-flash-4layer-selected-t8.json",
         "//:docs/measurements/construction/lfm25-8b-a1b-eugr-0281rc1.json",
@@ -1558,6 +1557,7 @@ ts_py_library(
         "//experiments:results/glm53_requal_v68_e2m1_census.json",
         "serving/csrc/mhc_fused.cu",
         "serving/csrc/mla_prefill_mg.cu",
+        "serving/csrc/multi_term_nvfp4.cu",
         "serving/csrc/routed_fused_window.cu",
         "serving/csrc/window_gemv.cu",
         "serving/fp8_gemv.py",
@@ -1566,6 +1566,7 @@ ts_py_library(
         "serving/moe_route.py",
         "serving/nvfp4_moe_route.py",
         "serving/runtime_contract.json",
+        "serving/stock_nvfp4_t2.py",
     ],
     deps = [
         ":__init__",
@@ -1635,8 +1636,10 @@ ts_py_library(
         "serving/ext.py",
     ],
     data = [
+        "//:docs/measurements/2026-12-02-stock-nvfp4-t2-promotion.md",
         "serving/csrc/mhc_fused.cu",
         "serving/csrc/mla_prefill_mg.cu",
+        "serving/csrc/multi_term_nvfp4.cu",
         "serving/csrc/routed_fused_window.cu",
         "serving/csrc/window_gemv.cu",
     ],
@@ -2149,6 +2152,35 @@ ts_py_library(
     name = "serving/stock_interface",
     srcs = [
         "serving/stock_interface.py",
+    ],
+)
+
+ts_py_library(
+    name = "serving/stock_nvfp4_native",
+    srcs = [
+        "serving/stock_nvfp4_native.py",
+    ],
+    deps = [
+        ":__init__",
+        ":serving/__init__",
+        ":serving/backend",
+        ":serving/ext",
+    ],
+)
+
+ts_py_library(
+    name = "serving/stock_nvfp4_t2",
+    srcs = [
+        "serving/stock_nvfp4_t2.py",
+    ],
+    deps = [
+        ":__init__",
+        ":serving/__init__",
+        ":serving/backend",
+        ":serving/ext",
+        ":serving/stock_interface",
+        ":serving/stock_nvfp4_native",
+        ":serving/telemetry",
     ],
 )
 
