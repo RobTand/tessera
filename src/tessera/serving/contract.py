@@ -1334,6 +1334,22 @@ def _validate_stock_kernel_override(entry, at, flags):
             f"an override behind a stock name may claim is {IDENTITY_BITWISE_VS_STOCK!r}")
 
 
+def _validate_stock_activation_override(entry, at):
+    from .ext import STOCK_ACTIVATION_OVERRIDE_FIELDS
+
+    _require_keys(entry, at, required=set(STOCK_ACTIVATION_OVERRIDE_FIELDS), optional={"library"})
+    method, operator, runtime = (entry[k] for k in ("stock_quant_method", "activation_operator", "qualified_runtime"))
+    if not isinstance(method, str) or not method.strip():
+        raise ValueError(f"{at}.stock_quant_method must name the stock checkpoint quant method, got {method!r}")
+    if not isinstance(operator, str) or operator not in ACTIVATION_OPERATORS:
+        raise ValueError(f"{at}.activation_operator {operator!r} must name a published quantizer")
+    if not isinstance(runtime, dict) or not runtime:
+        raise ValueError(f"{at}.qualified_runtime must be a non-empty object, got {runtime!r}")
+    if not isinstance(entry["overrides"], Mapping) or not entry["overrides"]:
+        raise ValueError(f"{at}.overrides must name the stock target")
+    return method, operator, json.dumps(runtime, sort_keys=True)
+
+
 def _validate_stock_overrides(contract):
     """Check both installed registries and every glob that names a serving library."""
     import fnmatch
@@ -1346,6 +1362,7 @@ def _validate_stock_overrides(contract):
     if "stock_activation_overrides" in contract:
         registries.append(("stock_activation_overrides", STOCK_ACTIVATION_OVERRIDES))
     flags, selectors = set(), set()
+    activation_libraries = []
     for registry, installed in registries:
         where = "runtime_contract." + registry
         entries = contract[registry]
@@ -1356,19 +1373,7 @@ def _validate_stock_overrides(contract):
             if registry == "stock_kernel_overrides":
                 _validate_stock_kernel_override(entry, at, flags)
             else:
-                _require_keys(entry, at, required={"activation_operator", "required_quant_method",
-                                                   "overrides", "loaded_by", "evidence"}, optional={"library"})
-                operator = entry["activation_operator"]
-                if not isinstance(operator, str) or operator not in ACTIVATION_OPERATORS:
-                    raise ValueError(f"{at}.activation_operator must name a published operator")
-                if entry["required_quant_method"] != ACTIVATION_OPERATORS[operator]["required_quant_method"]:
-                    raise ValueError(f"{at}.required_quant_method disagrees with {operator}")
-                if not isinstance(entry["overrides"], Mapping) or not entry["overrides"]:
-                    raise ValueError(f"{at}.overrides must name the stock target")
-                selector = (operator, json.dumps(entry["overrides"], sort_keys=True))
-                if selector in selectors:
-                    raise ValueError(f"{at} repeats a stock activation override")
-                selectors.add(selector)
+                scope = _validate_stock_activation_override(entry, at)
             for field, value in entry["overrides"].items():
                 if not isinstance(value, str) or not value:
                     raise ValueError(f"{at}.overrides.{field} must name the stock object replaced, got {value!r}")
@@ -1385,6 +1390,15 @@ def _validate_stock_overrides(contract):
             if library is not None:
                 _require_keys(library, f"{at}.library", required=set(STOCK_KERNEL_LIBRARY_FIELDS))
                 _validate_library(library, f"{at}.library")
+            if registry == "stock_activation_overrides":
+                selector = (*scope, library["module_name_prefix"] if library else None)
+                if selector in selectors:
+                    raise ValueError(f"{at} has duplicate stock activation override {selector!r}")
+                selectors.add(selector)
+                if library in activation_libraries:
+                    continue
+                activation_libraries.append(library)
+            if library is not None:
                 libraries.append((f"{at}.library", library))
     # Each mapped name identifies exactly one registered library.
     for spot, block in libraries:

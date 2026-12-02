@@ -6708,8 +6708,11 @@ A device-vector receipt qualifies the quantizer at its measured scope. Serving c
 Cell lookup resolves an omitted activation ID to the family default and an omitted graph mode to `none`.
 A graph request requires `full_replay`. Nondefault operators and full replay add their names to the cell ID.
 The empty `stock_activation_overrides` table mirrors `ext.STOCK_ACTIVATION_OVERRIDES`.
-Each entry names its stock target, activation operator, required quant method, loader and evidence.
+Each entry names the checkpoint's `stock_quant_method`, activation operator, stock target, loader and evidence.
+The nonempty `qualified_runtime` object scopes the override to a measured runtime.
+The stock method, operator, runtime and library prefix together identify an override.
 An optional library specifies its source, prefix, basename glob and match rule.
+Distinct activation scopes can share the same library declaration.
 The validator checks for filename collisions across all three library registries.
 
 The required library is `tessera_routed_fused_e2m1`, built from

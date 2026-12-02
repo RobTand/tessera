@@ -728,31 +728,72 @@ def test_a_legible_override_is_admitted(monkeypatch, changes):
     validate_serving_contract(_with_overrides(monkeypatch, _override(**changes)))
 
 
-def test_stock_activation_override_binds_the_installed_library(monkeypatch):
+@pytest.fixture
+def stock_activation(monkeypatch):
     contract = load_serving_contract()
-    library = _override()["library"]
-    row = dict(activation_operator="e2m1_group16_ue4m3_dynamic_t2",
-               required_quant_method="tessera_activation_v1",
-               overrides={"method": "CompressedTensorsW4A4Nvfp4MoEMethod"},
-               loaded_by="tessera.serving.ext", evidence=[])
-    assert contract["stock_activation_overrides"] == list(ext.STOCK_ACTIVATION_OVERRIDES)
-    contract["stock_activation_overrides"] = [row]
+    entries = contract["stock_activation_overrides"]
+    assert entries == list(ext.STOCK_ACTIVATION_OVERRIDES) == []
+    entries.append(dict(activation_operator="e2m1_group16_ue4m3_dynamic_t2",
+                        stock_quant_method="compressed-tensors",
+                        qualified_runtime={"platform": "sm_121", "mode": "eager"},
+                        overrides={"method": "CompressedTensorsW4A4Nvfp4MoEMethod"},
+                        loaded_by="tessera.serving.ext", evidence=[]))
     with pytest.raises(ValueError, match="what this build installs"):
         validate_serving_contract(contract)
-    monkeypatch.setattr(ext, "STOCK_ACTIVATION_OVERRIDES", (row,))
+    monkeypatch.setattr(ext, "STOCK_ACTIVATION_OVERRIDES", entries)
     validate_serving_contract(contract)
-    row["library"] = library
+    return contract, entries
+
+
+def test_stock_activation_override_binds_the_installed_library(stock_activation):
+    contract, [row] = stock_activation
+    library = row["library"] = _override()["library"]
     validate_serving_contract(contract)
     assert library in _declared_libraries()
     assert Path(ext.native_source_path(library["module_name_prefix"])).name == Path(library["source"]).name
-    row["enabled_by"] = "TESSERA_SYNTHETIC_OVERRIDE"
-    with pytest.raises(ValueError, match="enabled_by"):
-        validate_serving_contract(contract)
-    del row["enabled_by"]
     for other in (ext.NATIVE_EXTENSIONS[0], ext.STOCK_KERNEL_OVERRIDES[0]["library"]):
         row["library"] = {k: other[k] for k in library}
         with pytest.raises(ValueError, match="also matches"):
             validate_serving_contract(contract)
+
+
+@pytest.mark.parametrize("change", [
+    {"stock_quant_method": "another-method"}, {"activation_operator": "e4m3_per_row_unfloored_t2"},
+    {"qualified_runtime": {"platform": "gfx1151"}}, {"library": None},
+])
+def test_stock_activation_scope_can_select_a_distinct_override(stock_activation, change):
+    contract, entries = stock_activation
+    entries[0]["library"] = _override()["library"]
+    entries.append(dict(entries[0], **change))
+    validate_serving_contract(contract)
+
+
+def test_stock_activation_rejects_duplicate_scope(stock_activation):
+    contract, entries = stock_activation
+    entries.append(dict(entries[0], overrides={"method": "OtherMethod"}, library=None,
+                        qualified_runtime={"mode": "eager", "platform": "sm_121"}))
+    with pytest.raises(ValueError, match="duplicate.*compressed-tensors"):
+        validate_serving_contract(contract)
+
+
+@pytest.mark.parametrize("field,invalid", [
+    ("stock_quant_method", " "), ("stock_quant_method", 1), ("qualified_runtime", {}),
+    ("qualified_runtime", "sm_121"), ("required_quant_method", "tessera_activation_v1"),
+    ("enabled_by", "TESSERA_SYNTHETIC_OVERRIDE"),
+])
+def test_stock_activation_rejects_invalid_fields(stock_activation, field, invalid):
+    contract, [row] = stock_activation
+    row[field] = invalid
+    with pytest.raises(ValueError, match=field):
+        validate_serving_contract(contract)
+
+
+@pytest.mark.parametrize("field", ["stock_quant_method", "qualified_runtime"])
+def test_stock_activation_requires_checkpoint_and_scope(stock_activation, field):
+    contract, [row] = stock_activation
+    del row[field]
+    with pytest.raises(ValueError, match=field):
+        validate_serving_contract(contract)
 
 
 def test_a_missing_overrides_block_is_refused():

@@ -498,6 +498,8 @@ OVERRIDE_DEFAULT_OFF = "off"
 #: ``{gate, receipt}``; it is ``[]`` until one has.
 STOCK_KERNEL_EVIDENCE_FIELDS = ("gate", "receipt")
 
+STOCK_ACTIVATION_OVERRIDE_FIELDS = ("stock_quant_method", "activation_operator", "qualified_runtime",
+                                    "overrides", "loaded_by", "evidence")
 STOCK_ACTIVATION_OVERRIDES: tuple[dict, ...] = ()
 
 STOCK_KERNEL_OVERRIDES: list[dict] = [{
