@@ -53,7 +53,11 @@ def test_stock_conversion_decision(change, monkeypatch):
     if change == "negative": layer.w2_weight_scale = torch._neg_view(layer.w2_weight_scale)
     if change == "geometry": moe.hidden_dim = 128
     if change == "globals": layer.w13_weight_global_scale[1, 1] = 2
-    if change == "arch": monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_: (9, 0))
+    if change == "arch":
+        from tessera.serving import stock_nvfp4_native
+
+        monkeypatch.setattr(adapter, "probed_platform_token", lambda *_: "sm_120")
+        monkeypatch.setattr(stock_nvfp4_native, "bind", lambda _: None)
     packed = layer.w13_weight_packed
     binding = adapter.prepare(method, layer, runner)
     assert layer.w13_weight_packed is packed
@@ -67,7 +71,7 @@ def test_stock_conversion_decision(change, monkeypatch):
         assert binding is None
 
 
-def test_installed_method_runs_original_converter_once(monkeypatch, tmp_path):
+def test_installed_method_runs_original_converter_once(monkeypatch, tmp_path, caplog):
     import hashlib
     import sys
     from types import ModuleType
@@ -103,6 +107,7 @@ def test_installed_method_runs_original_converter_once(monkeypatch, tmp_path):
     monkeypatch.setitem(sys.modules, "vllm.config", SimpleNamespace(get_current_vllm_config=lambda: config))
     monkeypatch.setitem(sys.modules, "vllm.forward_context", SimpleNamespace(get_forward_context=lambda: None))
 
+    modules[3].ShortConv = type("ShortConv", (), {})
     assert adapter.install()
     installed = Stock.process_weights_after_loading
     assert adapter.install() and Stock.process_weights_after_loading is installed
@@ -111,5 +116,15 @@ def test_installed_method_runs_original_converter_once(monkeypatch, tmp_path):
     assert method.process_weights_after_loading(layer) == "converted"
     assert layer.converted == [layer.w13_weight_packed]
     assert method.is_monolithic and method.get_fused_moe_quant_config(layer) == "stock"
+    binding = object()
+    with monkeypatch.context() as patch:
+        patch.setattr(adapter, "prepare", lambda *_: binding)
+        method.process_weights_after_loading(layer)
+    assert type(method) is not Stock and method.stock_t2 is binding
+    assert method.process_weights_after_loading(layer) == "converted"
+    assert type(method) is Stock and not hasattr(method, "stock_t2")
+    assert layer.converted == [layer.w13_weight_packed] * 2
+    caplog.set_level("INFO", logger=adapter.__name__)
     path.write_bytes(b"replaced stock binary")
     assert not adapter.install()
+    assert "no inspected interface matches" in caplog.text

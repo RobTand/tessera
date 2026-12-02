@@ -67,10 +67,10 @@ On the live-serving commit, the amd64 BuildBuddy run passed 14 of 16 targets.
 The Torch and bytes-only native-extension census targets both reported the reachable, undeclared `tessera_multi_term_nvfp4` library.
 The packaged serving-contract tests passed in both targets. [BuildBuddy log](https://app.buildbuddy.io/invocation/87023f11-1e85-46b5-abff-8c8d440b2d5c)
 
-The registry publication belongs to Order 2. Its v72 snapshot was `1abaa67aae10a1eb983c8f394a66594d6dfa9b29`.
+The initial registry experiment used Order 2 v72 snapshot `1abaa67aae10a1eb983c8f394a66594d6dfa9b29`.
 A scratch checkout combined that snapshot, the Order 4 serving files, and the proposed entry in both v72 registries.
 All 164 serving-contract and native-extension tests passed with Torch 2.10.0+cpu, zero skips and zero uncollected modules.
-The Order 4 branch alone still requires that registry entry at integration.
+The standalone branch lacked that entry. The joined v73 build publishes it.
 
 ## Receipts
 
@@ -86,3 +86,37 @@ Flux saved the inputs, job scripts, job IDs, allocation records, logs and verdic
 | Strict-CUDA tests | `final-gpu/surface.json`, `final-gpu/status.json` |
 | CPU checks | `final-cpu/stdout`, `bb2/buildbuddy.log` |
 | Proposed Order 2 registry entry and test | `v72-join/row.json`, `v72-join/run.sh`, `v72-join/surface.json` |
+
+## Hook and plugin parity
+
+Flux job `ƒ61U5ZAQbaP` ran the legacy hook and the installed v73 adapter on one IMG-N GB10.
+Both used layer 2 of the LFM checkpoint, with 32 experts, four routes per token, hidden width 2048 and intermediate width 1792.
+The runs used the same seeded BF16 inputs and route weights. Each forward included gate/up, SiLU, down and router reduction.
+
+The reference ran the original hook with the retained Wave 6 library in a separate process.
+A second process ran that hook with the joined library and enabled its projection counters.
+A third process installed the packaged adapter, converted the stock layer and called its bound forward.
+Both joined paths matched every reference BF16 output bit. The two counter sets agreed.
+
+| Rows | BF16 words compared per forward | Differing words | W13 [high, low] | W2 [high, low] |
+|---:|---:|---:|---|---|
+| 1 | 2,048 | 0 | [4, 4] | [4, 4] |
+| 4 | 8,192 | 0 | [16, 16] | [16, 16] |
+| 32 | 65,536 | 0 | [128, 128] | [128, 128] |
+| 128 | 262,144 | 0 | [512, 512] | [512, 512] |
+
+The Wave 6 graph serve measured a mean top-20 KL lower bound of 0.079714 nats per position against BF16.
+Stock W4A4 measured 0.209933 on the same 256 decode positions. The Wave 6 value was 62.0% lower.
+This KL measurement used the legacy hook. The v73 comparison above measured forward parity. [Wave 6 and stock KL receipt](2026-12-02-nvfp4-wave7-prefill-gb10.md#live-graph-serving)
+
+## Contract v73 verification
+
+The eight SM121 NVFP4 probe vectors name library SHA-256 `01becc88d2ef5fbf0e5922801a80a200586feb22da9633edba695c480cfa21a7`.
+The CUDA source SHA-256 is `3c345d38703fd8965d8bb98dd63dd1944c71307c26fe2856de831de319e38292`.
+The Order 4 assembly audit used those same source bytes.
+
+The v73 receipts are under `/mnt/shared/flux-jobs/prismaquant-tessera-2189-MSrSyDaU/`.
+`extensions/` holds the loaded library. `emit/row-terms.json` holds the generated v3 vectors.
+`parity/` holds the Wave 6, instrumented hook and packaged output hashes and counters.
+`RESULTS.md` records the pushed commit, final populations and job verdicts.
+The joined amd64 run includes both native-extension census targets. [Uncached v73 BuildBuddy invocation](https://app.buildbuddy.io/invocation/c246a8f8-ac0f-406d-be68-cf5b27bba141)

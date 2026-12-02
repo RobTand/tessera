@@ -1,6 +1,6 @@
 {
  "schema": "tessera.runtime-contract.v1",
- "contract_version": 72,
+ "contract_version": 73,
  "quant_method": {
   "canonical": "tessera",
   "accepted": [
@@ -62,7 +62,47 @@
    "required_quant_method": "tessera_activation_v1"
   }
  },
- "stock_activation_overrides": [],
+ "stock_activation_overrides": [
+  {
+   "stock_quant_method": "compressed-tensors",
+   "activation_operator": "e2m1_group16_ue4m3_dynamic_t2",
+   "qualified_runtime": {
+    "platform": "sm_121",
+    "runtime_image": "localhost/prismaquant/spark-vllm-nccl230@sha256:5be13705acaecc7b4aaf342a84f80d67844c9970ff8375bf9fbeecc9c98ce84a",
+    "source_digests": {
+     "vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4a4_nvfp4": "d8338a897c8665824e025a27598a75db0b05087b3bf43d666ab667a0ff74019f",
+     "vllm.model_executor.layers.fused_moe.runner.moe_runner": "2c6e1fffba1f4fd2e4c5d3981c4d26f7c0de802fc9c35865748b113c30235da5",
+     "vllm.model_executor.layers.fused_moe.fused_moe_method_base": "f8defdd0f8aa1f7a4cb68aca64f9d8e737eb9c65f00fa2d66571704aa1532916",
+     "vllm.model_executor.layers.mamba.short_conv": "228494efab185ee17374f762874f4c8b9a26aac9decfa8c906ce38446e0de51a"
+    }
+   },
+   "overrides": {
+    "method": "CompressedTensorsW4A4Nvfp4MoEMethod"
+   },
+   "loaded_by": "tessera.serving.stock_nvfp4_t2",
+   "evidence": [
+    {
+     "gate": "LFM eager and CUDA graph executed routes",
+     "receipt": "docs/measurements/2026-12-02-stock-nvfp4-t2-promotion.md"
+    },
+    {
+     "gate": "Wave 6 hook, BF16 teacher top-20 KL lower bound: 0.079714 vs stock 0.209933 nats/position",
+     "receipt": "docs/measurements/2026-12-02-nvfp4-wave7-prefill-gb10.md#live-graph-serving"
+    },
+    {
+     "gate": "Legacy hook and installed T2 forward: bitwise BF16 outputs and both projection counters",
+     "receipt": "docs/measurements/2026-12-02-stock-nvfp4-t2-promotion.md#hook-and-plugin-parity"
+    }
+   ],
+   "library": {
+    "module_name_prefix": "tessera_multi_term_nvfp4",
+    "filename_glob": "tessera_multi_term_nvfp4*.so",
+    "match": "basename_fnmatch",
+    "source": "csrc/multi_term_nvfp4.cu",
+    "source_sha256": "3c345d38703fd8965d8bb98dd63dd1944c71307c26fe2856de831de319e38292"
+   }
+  }
+ ],
  "versions": {
   "tessera": "0.1.0",
   "plugin_entry_point": "tessera = tessera.serving:register",
@@ -3609,7 +3649,7 @@
          ],
          "backend": "cuda",
          "op": "tessera.multi_term_nvfp4.quantize_nvfp4_multi_term_cuda",
-         "kernel_build": "sha256:490b68417fc46c654f9fd935022270a386196b770aa31d94fc8057edfefac4cc",
+         "kernel_build": "sha256:01becc88d2ef5fbf0e5922801a80a200586feb22da9633edba695c480cfa21a7",
          "terms": [
           {
            "codes_hex": "0000000000000000000000000000000000000000000000000000000000000000",
@@ -3645,7 +3685,7 @@
          ],
          "backend": "cuda",
          "op": "tessera.multi_term_nvfp4.quantize_nvfp4_multi_term_cuda",
-         "kernel_build": "sha256:490b68417fc46c654f9fd935022270a386196b770aa31d94fc8057edfefac4cc",
+         "kernel_build": "sha256:01becc88d2ef5fbf0e5922801a80a200586feb22da9633edba695c480cfa21a7",
          "terms": [
           {
            "codes_hex": "f700000000000000000000000000000000000000000000000000000000000000",
@@ -3681,7 +3721,7 @@
          ],
          "backend": "cuda",
          "op": "tessera.multi_term_nvfp4.quantize_nvfp4_multi_term_cuda",
-         "kernel_build": "sha256:490b68417fc46c654f9fd935022270a386196b770aa31d94fc8057edfefac4cc",
+         "kernel_build": "sha256:01becc88d2ef5fbf0e5922801a80a200586feb22da9633edba695c480cfa21a7",
          "terms": [
           {
            "codes_hex": "f7204264e6a8caec070000000000000000000000000000000700000000000000",
@@ -3717,7 +3757,7 @@
          ],
          "backend": "cuda",
          "op": "tessera.multi_term_nvfp4.quantize_nvfp4_multi_term_cuda",
-         "kernel_build": "sha256:490b68417fc46c654f9fd935022270a386196b770aa31d94fc8057edfefac4cc",
+         "kernel_build": "sha256:01becc88d2ef5fbf0e5922801a80a200586feb22da9633edba695c480cfa21a7",
          "terms": [
           {
            "codes_hex": "f7103254e698badc070000000000000000000000000000000700000000000000",
@@ -3753,7 +3793,7 @@
          ],
          "backend": "cuda",
          "op": "tessera.multi_term_nvfp4.quantize_nvfp4_multi_term_cuda",
-         "kernel_build": "sha256:490b68417fc46c654f9fd935022270a386196b770aa31d94fc8057edfefac4cc",
+         "kernel_build": "sha256:01becc88d2ef5fbf0e5922801a80a200586feb22da9633edba695c480cfa21a7",
          "terms": [
           {
            "codes_hex": "f7214365f7a9cbed070000000000000005000000000000000700000000000000",
@@ -3789,7 +3829,7 @@
          ],
          "backend": "cuda",
          "op": "tessera.multi_term_nvfp4.quantize_nvfp4_multi_term_cuda",
-         "kernel_build": "sha256:490b68417fc46c654f9fd935022270a386196b770aa31d94fc8057edfefac4cc",
+         "kernel_build": "sha256:01becc88d2ef5fbf0e5922801a80a200586feb22da9633edba695c480cfa21a7",
          "terms": [
           {
            "codes_hex": "f780000000000000000000000000000000000000000000000000000000000000",
@@ -3850,7 +3890,7 @@
          ],
          "backend": "cuda",
          "op": "tessera.multi_term_nvfp4.quantize_nvfp4_multi_term_cuda",
-         "kernel_build": "sha256:490b68417fc46c654f9fd935022270a386196b770aa31d94fc8057edfefac4cc",
+         "kernel_build": "sha256:01becc88d2ef5fbf0e5922801a80a200586feb22da9633edba695c480cfa21a7",
          "terms": [
           {
            "codes_hex": "0000000000000000000000000000000000000000000000000000000000000000f700000000000000000000000000000000000000000000000000000000000000f7204264e6a8caec070000000000000000000000000000000700000000000000f7103254e698badc070000000000000000000000000000000700000000000000f7214365f7a9cbed070000000000000005000000000000000700000000000000f780000000000000000000000000000000000000000000000000000000000000",
@@ -3931,7 +3971,7 @@
          ],
          "backend": "cuda",
          "op": "tessera.multi_term_nvfp4.quantize_nvfp4_multi_term_cuda",
-         "kernel_build": "sha256:490b68417fc46c654f9fd935022270a386196b770aa31d94fc8057edfefac4cc",
+         "kernel_build": "sha256:01becc88d2ef5fbf0e5922801a80a200586feb22da9633edba695c480cfa21a7",
          "terms": [
           {
            "codes_hex": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000f700000000000000000000000000000000000000000000000000000000000000f7204264e6a8caec070000000000000000000000000000000700000000000000f7103254e698badc070000000000000000000000000000000700000000000000f7214365f7a9cbed070000000000000005000000000000000700000000000000f7800000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
@@ -4403,6 +4443,11 @@
   }
  },
  "changelog": [
+  {
+   "contract_version": 73,
+   "date": "2026-12-02",
+   "change": "Publish the SM121 stock compressed-tensors NVFP4 T2 override, its inspected IMG-N modules, native source and evidence. Bind its eight GB10 row-term vectors to the joined library."
+  },
   {
    "contract_version": 72,
    "date": "2026-12-02",

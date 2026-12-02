@@ -1,8 +1,9 @@
 """Build the stock-layout kernels before capture and expose the routed T2 launch."""
 from functools import cache
-from pathlib import Path
 
 import torch
+
+from tessera.serving.ext import STOCK_NVFP4_MODULE_NAME, STOCK_NVFP4_T2_OP, native_source_path
 
 from .backend import offload_flags, probed_platform_token
 
@@ -21,8 +22,8 @@ def _load(token):
     from torch.utils.cpp_extension import load
 
     suffix = "" if token == "sm_121" else "_sm120"
-    name = f"tessera_multi_term_nvfp4{suffix}"
-    return load(name, [str(Path(__file__).parent / "csrc/multi_term_nvfp4.cu")],
+    name = f"{STOCK_NVFP4_MODULE_NAME}{suffix}"
+    return load(name, [native_source_path(STOCK_NVFP4_MODULE_NAME)],
                 extra_cuda_cflags=["-O3", "--fmad=false",
                                    *(f"-DROUTES_T{t}={routes}" for t, routes in enumerate(ROUTE_CAPACITIES, 1)),
                                    *offload_flags(token, joined=True, arch_specific=True)])
@@ -35,7 +36,7 @@ def bind(device):
 _LIBRARIES = {}
 
 
-@torch.library.custom_op("tessera::stock_nvfp4_routed_moe_t2", mutates_args={"calls", "stages"}, device_types="cuda")
+@torch.library.custom_op(STOCK_NVFP4_T2_OP, mutates_args={"calls", "stages"}, device_types="cuda")
 def run(x: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor, w13: list[torch.Tensor],
          w2: list[torch.Tensor], padding: torch.Tensor, calls: torch.Tensor,
          stages: torch.Tensor | None) -> torch.Tensor:

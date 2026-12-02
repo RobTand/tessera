@@ -1,26 +1,23 @@
 """Bind the inspected stock NVFP4 expert method before vLLM shuffles its weights."""
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from functools import wraps
 
 from .backend import probed_platform_token
+from .ext import STOCK_NVFP4_T2, STOCK_NVFP4_T2_OP
 from .stock_interface import InspectedInterface, import_modules, match_modules, signature_parameters
 
-_METHOD = "CompressedTensorsW4A4Nvfp4MoEMethod"
-_MODULES = (
-    "vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe."
-    "compressed_tensors_moe_w4a4_nvfp4",
-    "vllm.model_executor.layers.fused_moe.runner.moe_runner",
-    "vllm.model_executor.layers.fused_moe.fused_moe_method_base",
-    "vllm.model_executor.layers.mamba.short_conv",
-)
-_IMAGE = InspectedInterface("IMG-N", (
-    "d8338a897c8665824e025a27598a75db0b05087b3bf43d666ab667a0ff74019f",
-    "2c6e1fffba1f4fd2e4c5d3981c4d26f7c0de802fc9c35865748b113c30235da5",
-    "f8defdd0f8aa1f7a4cb68aca64f9d8e737eb9c65f00fa2d66571704aa1532916",
-    "228494efab185ee17374f762874f4c8b9a26aac9decfa8c906ce38446e0de51a",
-))
+_LOG = logging.getLogger(__name__)
+_RUNTIME = STOCK_NVFP4_T2["qualified_runtime"]
+_METHOD = STOCK_NVFP4_T2["overrides"]["method"]
+_MODULES = tuple(_RUNTIME["source_digests"])
+_IMAGE = InspectedInterface(_RUNTIME["runtime_image"], tuple(_RUNTIME["source_digests"].values()))
+
+
+def _decline(reason):
+    _LOG.info("Stock NVFP4 T2 declined: %s", reason)
 
 
 @dataclass
@@ -29,7 +26,6 @@ class Binding:
     w2: tuple
     no_padding: torch.Tensor
     calls: torch.Tensor
-    platform: str
     stages: torch.Tensor | None = None
 
     def enable_attestation(self):
@@ -40,8 +36,8 @@ class Binding:
 
     @staticmethod
     def launch_identity():
-        return dict(symbol="tessera::stock_nvfp4_routed_moe_t2", decoder="stock_nvfp4_multi_term_t2",
-                    activation_contract="e2m1_group16_ue4m3_dynamic_t2", num_terms=2)
+        return dict(symbol=STOCK_NVFP4_T2_OP, decoder="stock_nvfp4_multi_term_t2",
+                    activation_contract=STOCK_NVFP4_T2["activation_operator"], num_terms=2)
 
 
 def _plane(tensor, shape, dtype, device):
@@ -65,21 +61,21 @@ def prepare(method, layer, runner):
             or getattr(layer.activation, "value", layer.activation) != "silu"
             or any(getattr(layer, key, None) is not None for key in
                    ("swiglu_limit", "swiglu_alpha", "swiglu_beta"))):
-        return None
+        return _decline("runner, parallelism or activation is unsupported")
     e, k, n = m.num_experts, m.hidden_dim, m.intermediate_size_per_partition
     if (not 1 <= m.experts_per_token <= e <= 4096 or m.num_logical_experts != e
             or m.num_local_experts != e or min(k, n) <= 0 or k % 64 or n % 64):
-        return None
+        return _decline("expert counts or projection widths are unsupported")
     q13 = getattr(layer, "w13_weight_packed", None)
     if q13 is None or not q13.is_cuda:
-        return None
+        return _decline("w13_weight_packed requires CUDA storage")
     dev = q13.device
     platform = probed_platform_token(dev, torch)
-    if platform not in ("sm_120", "sm_121"):
-        return None
+    if platform != _RUNTIME["platform"]:
+        return _decline(f"platform {platform} is outside the measured scope")
     # The generic quantizer needs one FP32 residual per column and one warp-sum array.
     if 4 * max(k, n) + 32 > torch.cuda.get_device_properties(dev).shared_memory_per_block:
-        return None
+        return _decline("projection width exceeds block shared memory")
     weights = []
     for name, rows, width, gshape in (("w13", 2*n, k, (e, 2)), ("w2", k, n, (e,))):
         q = getattr(layer, name + "_weight_packed", None)
@@ -88,29 +84,32 @@ def prepare(method, layer, runner):
         if (not _plane(q, (e, rows, width//2), torch.uint8, dev)
                 or not _plane(s, (e, rows, width//16), torch.float8_e4m3fn, dev)
                 or not _plane(g, gshape, torch.float32, dev)):
-            return None
+            return _decline(f"{name} packed weights, scales or global scales have an unsupported layout")
         if name == "w13":
             if not torch.equal(g[:, 0], g[:, 1]):
-                return None
+                return _decline("gate and up global scales differ")
             g = g[:, 0]
         inverse = g.reciprocal()
         if not torch.all(torch.isfinite(inverse) & (inverse > 0)):
-            return None
+            return _decline(f"{name} reciprocal global scales must be finite and positive")
         weights.append((q, s.view(torch.uint8), inverse[:, None].expand(e, rows)))
     from .stock_nvfp4_native import bind
+
+    from .telemetry import record_platform
 
     try:
         bind(dev)
     except (ImportError, OSError, RuntimeError) as exc:
-        import logging
-        logging.getLogger(__name__).warning("Stock NVFP4 T2 library unavailable: %s", exc)
+        _LOG.warning("Stock NVFP4 T2 library unavailable: %s", exc)
         return None
+    record_platform()
     return Binding(*weights, torch.empty(0, dtype=torch.bool, device=dev),
-                   torch.empty(0, dtype=torch.int64, device=dev), platform)
+                   torch.empty(0, dtype=torch.int64, device=dev))
 
 
 def _profile_output(original):
-    # IMG-N's custom op discards the return value and reads its output argument.
+    # During profiling, IMG-N ShortConv returns finite states without filling output.
+    # The custom op consumes output. Copy the states so active rows reach the finiteness check.
     @wraps(original)
     def forward(hidden_states, output):
         result = original(hidden_states=hidden_states, output=output)
@@ -121,8 +120,11 @@ def _profile_output(original):
 
 
 def install():
-    modules, _ = import_modules(_MODULES)
-    if modules is None or match_modules(modules, _MODULES, (_IMAGE,))[0] is None:
+    modules, reason = import_modules(_MODULES)
+    if modules is not None:
+        _, reason = match_modules(modules, _MODULES, (_IMAGE,))
+    if reason:
+        _decline(reason)
         return False
     cls = getattr(modules[0], _METHOD)
     original = cls.process_weights_after_loading
@@ -134,6 +136,7 @@ def install():
             or signature_parameters(cls, "apply") !=
                ("self", "layer", "x", "topk_weights", "topk_ids", "shared_experts", "shared_experts_input")
             or not isinstance(cls.is_monolithic, property)):
+        _decline("stock method signatures differ from the inspected interface")
         return False
     from .telemetry import emit_route
     from .stock_nvfp4_native import run
@@ -156,8 +159,7 @@ def install():
             launch = b.launch_identity()
             emit_route(layer, kind="routed_moe", policy="stock_nvfp4", symbol=launch["symbol"],
                        decoder=launch["decoder"], contract=launch["activation_contract"],
-                       shape=str(tuple(x.shape)), platform=b.platform)
-            layer.tessera_stock_launch = launch
+                       shape=str(tuple(x.shape)))
             return output
 
     @wraps(original)

@@ -24104,7 +24104,6 @@ ts_py_library(
         "//src/tessera:serving/sp_tile_overlap.py",
         "//src/tessera:serving/stock_interface.py",
         "//src/tessera:serving/stock_nvfp4_native.py",
-        "//src/tessera:serving/stock_nvfp4_t2.py",
         "//src/tessera:serving/timing_panel.py",
         "//src/tessera:serving/topology.py",
         "//src/tessera:serving/weights_mapper.py",
@@ -24126,6 +24125,7 @@ ts_py_library(
         "//src/tessera:serving/moe_route",
         "//src/tessera:serving/native_ops",
         "//src/tessera:serving/nvfp4_moe_route",
+        "//src/tessera:serving/stock_nvfp4_t2",
         "//src/tessera:serving/telemetry",
     ],
 )
@@ -25750,6 +25750,7 @@ ts_py_library(
         "//src/tessera:serving/glm53_graphs",
         "//src/tessera:serving/mla_sparse_sm120",
         "//src/tessera:serving/projection_routes",
+        "//src/tessera:serving/stock_nvfp4_native",
         "//src/tessera:serving/stock_nvfp4_t2",
     ],
 )

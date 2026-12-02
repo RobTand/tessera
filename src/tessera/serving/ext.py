@@ -500,7 +500,48 @@ STOCK_KERNEL_EVIDENCE_FIELDS = ("gate", "receipt")
 
 STOCK_ACTIVATION_OVERRIDE_FIELDS = ("stock_quant_method", "activation_operator", "qualified_runtime",
                                     "overrides", "loaded_by", "evidence")
-STOCK_ACTIVATION_OVERRIDES: tuple[dict, ...] = ()
+STOCK_NVFP4_T2 = {
+    "stock_quant_method": "compressed-tensors",
+    "activation_operator": "e2m1_group16_ue4m3_dynamic_t2",
+    "qualified_runtime": {
+        "platform": "sm_121",
+        "runtime_image": "localhost/prismaquant/spark-vllm-nccl230@sha256:5be13705acaecc7b4aaf342a84f80d67844c9970ff8375bf9fbeecc9c98ce84a",
+        "source_digests": {
+            "vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4a4_nvfp4": "d8338a897c8665824e025a27598a75db0b05087b3bf43d666ab667a0ff74019f",
+            "vllm.model_executor.layers.fused_moe.runner.moe_runner": "2c6e1fffba1f4fd2e4c5d3981c4d26f7c0de802fc9c35865748b113c30235da5",
+            "vllm.model_executor.layers.fused_moe.fused_moe_method_base": "f8defdd0f8aa1f7a4cb68aca64f9d8e737eb9c65f00fa2d66571704aa1532916",
+            "vllm.model_executor.layers.mamba.short_conv": "228494efab185ee17374f762874f4c8b9a26aac9decfa8c906ce38446e0de51a"
+        }
+    },
+    "overrides": {
+        "method": "CompressedTensorsW4A4Nvfp4MoEMethod"
+    },
+    "loaded_by": "tessera.serving.stock_nvfp4_t2",
+    "evidence": [
+        {
+            "gate": "LFM eager and CUDA graph executed routes",
+            "receipt": "docs/measurements/2026-12-02-stock-nvfp4-t2-promotion.md"
+        },
+        {
+            "gate": "Wave 6 hook, BF16 teacher top-20 KL lower bound: 0.079714 vs stock 0.209933 nats/position",
+            "receipt": "docs/measurements/2026-12-02-nvfp4-wave7-prefill-gb10.md#live-graph-serving"
+        },
+        {
+            "gate": "Legacy hook and installed T2 forward: bitwise BF16 outputs and both projection counters",
+            "receipt": "docs/measurements/2026-12-02-stock-nvfp4-t2-promotion.md#hook-and-plugin-parity"
+        }
+    ],
+    "library": {
+        "module_name_prefix": "tessera_multi_term_nvfp4",
+        "filename_glob": "tessera_multi_term_nvfp4*.so",
+        "match": MATCH_BASENAME_FNMATCH,
+        "source": "csrc/multi_term_nvfp4.cu",
+        "source_sha256": "3c345d38703fd8965d8bb98dd63dd1944c71307c26fe2856de831de319e38292"
+    }
+}
+STOCK_ACTIVATION_OVERRIDES = (STOCK_NVFP4_T2,)
+STOCK_NVFP4_MODULE_NAME = STOCK_NVFP4_T2["library"]["module_name_prefix"]
+STOCK_NVFP4_T2_OP = "tessera::stock_nvfp4_routed_moe_t2"
 
 STOCK_KERNEL_OVERRIDES: list[dict] = [{
     "kind": "attention_backend",

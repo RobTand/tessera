@@ -30,11 +30,13 @@ class CounterWorker(Worker):
         return self.snapshot()
 
     def snapshot(self):
+        from tessera.serving.telemetry import read_route
+
         result = {}
         for name, layer in self.layers.items():
             b = layer.quant_method.stock_t2
             result[name] = dict(calls=b.calls.tolist(), stages=b.stages.tolist(),
-                                launch=getattr(layer, "tessera_stock_launch", None))
+                                route=read_route(layer))
         return dict(layers=result, full_replays=self.full_replays)
 
 
@@ -61,9 +63,10 @@ def smoke(model, mode, path):
         old = before["layers"][name]
         assert row["calls"][1] - old["calls"][1] == expected_tokens, name
         assert [v-u for u, v in zip(old["stages"], row["stages"])] == [expected_tokens * 4] * 4, name
-        assert row["launch"] == dict(symbol="tessera::stock_nvfp4_routed_moe_t2",
-                                     decoder="stock_nvfp4_multi_term_t2", num_terms=2,
-                                     activation_contract="e2m1_group16_ue4m3_dynamic_t2"), name
+        route = row["route"]
+        assert (route["symbol"], route["decoder"], route["contract"], route["platform"], route["state"]) == (
+            "tessera::stock_nvfp4_routed_moe_t2", "stock_nvfp4_multi_term_t2", "e2m1_group16_ue4m3_dynamic_t2",
+            "sm_121", "served"), name
 
 
 if __name__ == "__main__":

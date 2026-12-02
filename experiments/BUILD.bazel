@@ -963,6 +963,11 @@ ts_py_library(
     srcs = [
         "fp4_reeval/stock_t2_smoke.py",
     ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/telemetry",
+    ],
 )
 
 ts_py_library(
