@@ -693,9 +693,8 @@ def validate_nvfp4_routed_input_scales(
             donor_key = unit["tensor"].removesuffix(".weight") + ".input_global_scale"
             if donor_key not in input_scales:
                 raise SystemExit(
-                    f"no {donor_key} in {input_scales_source}; W4A4 cannot serve "
-                    f"{unit['stack']} expert {unit['expert']} {unit['projection']} "
-                    "(one static input scale per expert projection)")
+                    f"--input-scales {input_scales_source or '(unset)'} lacks {donor_key} "
+                    f"for {unit['stack']} expert {unit['expert']} {unit['projection']}")
             a_scale = input_scales[donor_key]
             if not (math.isfinite(a_scale) and a_scale > 0.0):
                 raise SystemExit(
@@ -729,7 +728,7 @@ def validate_nvfp4_dense_input_scales(
         scale_keys = list(dict.fromkeys(f"{module_of(m)}.input_global_scale" for m in members))
         missing = [k for k in scale_keys if k not in input_scales]
         if missing:
-            raise SystemExit(f"no {missing} in {input_scales_source}; W4A4 cannot serve {module}")
+            raise SystemExit(f"--input-scales {input_scales_source or '(unset)'} lacks {missing} for {module}")
         resolved[module] = shared_input_global_scale(
             [input_scales[k] for k in scale_keys], scale_keys)
     return resolved
