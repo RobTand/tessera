@@ -7,6 +7,7 @@ import numpy as np
 import torch
 
 from .errors import GrammarError
+from .rdna_quant import _window
 from .wire import unpack_body
 
 
@@ -35,12 +36,6 @@ def _projection_count(group):
     if group not in ("gate_up", "down"):
         raise GrammarError(f"projection_group must be gate_up or down, got {group!r}")
     return 2 if group == "gate_up" else 1
-
-
-def _window(window_bits):
-    if type(window_bits) is not int or not 10 <= window_bits <= 14:
-        raise GrammarError(f"RDNA window_bits must be an integer from 10 to 14, got {window_bits!r}")
-    return 1 << window_bits
 
 
 def _group_rates(rates, cols=None):
