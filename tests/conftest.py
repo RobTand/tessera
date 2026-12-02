@@ -239,9 +239,8 @@ def pytest_addoption(parser):
 def pytest_configure(config):
     if destination := config.getoption("--surface-json"):
         path = Path(destination).resolve()
-        checkout = CHECKOUT.resolve()
-        if path.is_relative_to(checkout):
-            raise pytest.UsageError(f"--surface-json must resolve outside the checkout at {checkout}.")
+        if path.is_relative_to(CHECKOUT):
+            raise pytest.UsageError(f"--surface-json must resolve outside the checkout at {CHECKOUT}.")
         config.option.surface_json = str(path)
 
 

@@ -4953,11 +4953,16 @@ too late: the controller could observe completion and tear down a worker before
 its share reached disk, even while the aggregate and final identities were
 correct. Terminal summary writes only the controller or serial population now;
 every worker writes exactly once, including workers with no assigned tests.
-Pytest requires `--surface-json` to resolve outside the checkout to keep report
-files out of source measurements. If a worker cannot verify its source, the
-population includes the reason from its entry-bound measurement when available.
 The schema, named worker-share paths and `_keep_any_previous` retention rule
-are unchanged. An entry identity remains
+are unchanged.
+
+The pytest harness (`tests/conftest.py`) refuses any `--surface-json` destination
+that resolves inside the checkout before session start, keeping report files out
+of source measurements, and rewrites the configured option to its canonical
+resolved path. When a worker or controller cannot verify its source, the
+population preserves that process's entry-bound refusal reason when available.
+
+An entry identity remains
 a seed and never establishes agreement: only an entry-BOUND record -- one
 carrying a `measurement_span`, which `suite_source.is_entry_bound` is the one
 home for -- counts, and a worker that supplies only the seed, or no identity at
@@ -5005,7 +5010,9 @@ validation or the measured commit reported by each population.
 A resumed receipt reads the known Flux ID's terminal status. It does not
 search for candidate producers. The original jobspec must equal the saved
 command/resources/environment, and the population must match the launch's
-verified source. The effective pytest `--surface-json` path, announced SHA-256
+verified source. The effective pytest `--surface-json` path (canonicalized by
+`tests/conftest.py` via `Path.resolve()` before session start, so the announced
+publication line carries the resolved path), announced SHA-256
 and terminal summary must match the one publication snapshot read into the
 receipt. Missing or conflicting evidence leaves the exit unobserved. Published
 failures remain conclusive; their absence cannot prove a successful ending.
