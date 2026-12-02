@@ -31,8 +31,19 @@ ROOT = Path(__file__).resolve().parents[1]
 # tessera#1701 deleted guarded_reexport, whose ast.parse call marked the resolver as
 # source-executing, so its existing caller-based reads now count: source_dependencies.py
 # uses base.glob and os.scandir. ast.walk no longer counts as a directory walk.
-_UNNAMED_DIRECTORY_READ_MODULES = 117
-_UNNAMED_DIRECTORY_READ_SITES = 172
+# tessera#1877 tightens the ceiling to the exact post-#1815/#2008 count on 5e9f33153
+# (116 modules, 168 sites). Since #1701 (117/172): #1815 (#1804) marked
+# serving_parts.py source-executing (-1/-5) and five other modules became
+# source-executing (kernel_window_gemv.py, routed_fused.py,
+# value_prefetch_numeric.py, tessera_attest.py, test_producer_plan_public.py; -5/-6),
+# while #1799 split checkpoint_identity.py out of serving_parts.py (+1/+0),
+# #1848 added the first unnamed read in tools/check_wheel.py (+1/+1), #1866 added
+# a site in tests/test_serving_plan_schema.py (+0/+1), #1839 added the first
+# unnamed reads in tests/test_mla_build_reuse.py (+1/+2), #1936 added the first
+# unnamed reads in tools/ci/bazel_gate.py (+1/+2), and #1970 added
+# experiments/fp4_reeval/export_lfm_experts.py (+1/+1).
+_UNNAMED_DIRECTORY_READ_MODULES = 116
+_UNNAMED_DIRECTORY_READ_SITES = 168
 
 
 def _unnamed_directory_reads(root):
