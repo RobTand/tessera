@@ -9,6 +9,7 @@ The loader double uses atomic rename to model the linker's output.
 """
 from __future__ import annotations
 
+import errno
 import fcntl
 import hashlib
 import importlib.util
@@ -42,9 +43,9 @@ class Wedged(RuntimeError):
     pass
 
 
-def _baton_load(build_directory, calls):
+def _baton_load(calls):
     """A stand-in for ``load`` with torch's ``FileBaton`` serialization."""
-    def load(name, **_kwargs):
+    def load(name, *, build_directory, **_kwargs):
         baton = Path(build_directory) / jbl.TORCH_BATON_NAME
         deadline = time.monotonic() + WAIT_DEADLINE_S
         while True:
@@ -134,13 +135,14 @@ def ext_build_directory(tmp_path, monkeypatch):
 def test_ext_survives_a_killed_builder(ext_build_directory, monkeypatch):
     import tessera.kernel_window_gemv as kg
 
-    ext_build_directory.mkdir(parents=True)
-    _killed_builder(ext_build_directory)
+    with jbl.jit_build_directory(ext_build_directory) as workspace:
+        pass
+    _killed_builder(workspace)
     calls: list = []
-    monkeypatch.setattr(cpp_extension, "load", _baton_load(ext_build_directory, calls))
+    monkeypatch.setattr(cpp_extension, "load", _baton_load(calls))
     kg._ext()
     assert calls == ["tessera_window_gemv"]
-    assert not (ext_build_directory / jbl.TORCH_BATON_NAME).exists()
+    assert not (Path(workspace) / jbl.TORCH_BATON_NAME).exists()
 
 
 def test_ext_does_not_steal_a_live_legacy_builders_baton(
@@ -172,7 +174,7 @@ def test_ext_does_not_steal_a_live_legacy_builders_baton(
         def load(name, *, build_directory, **_kwargs):
             directory = Path(build_directory)
             calls = []
-            result = _baton_load(directory, calls)(name)
+            result = _baton_load(calls)(name, build_directory=directory)
             seen.update(directory=directory, legacy_still_building=child.poll() is None,
                         calls=calls)
             return result
@@ -215,8 +217,7 @@ def test_ext_holds_the_guard_while_load_runs(ext_build_directory, monkeypatch):
     assert held_during_load == {"locked": True}
 
 
-@pytest.mark.parametrize("loader", ["window", "routed"])
-def test_concurrent_loads_preserve_mapped_inode(loader, ext_build_directory, monkeypatch):
+def _load_mapped_library(loader, monkeypatch):
     from tessera import kernel_window_gemv as kg
 
     def link(name, *, build_directory, **_kwargs):
@@ -229,27 +230,33 @@ def test_concurrent_loads_preserve_mapped_inode(loader, ext_build_directory, mon
             return library, os.fstat(handle.fileno()).st_ino, mapped
 
     monkeypatch.setattr(cpp_extension, "load", link)
-    monkeypatch.setattr(routed_fused, "torch", kg.torch)
+    torch = _cuda_torch()
+    monkeypatch.setattr(kg, "torch", torch)
+    monkeypatch.setattr(kg, "_ensure_toolchain_on_path", lambda: None)
+    monkeypatch.setattr(routed_fused, "torch", torch)
     monkeypatch.setattr(backend, "ensure_toolchain_on_path", lambda *_: None)
-    context = multiprocessing.get_context("fork")
-    start, linked = context.Barrier(2), context.Barrier(2)
-    results = context.Queue()
+    if loader == "window":
+        return kg._ext()
+    name = "tessera_routed_fused_value"
+    return routed_fused.build_library(
+        name, name, lambda _source, directory, *_: link(name, build_directory=directory))
 
-    def load():
-        if loader == "window":
-            return kg._ext()
-        name = "tessera_routed_fused_value"
-        return routed_fused.build_library(
-            name, name, lambda _source, directory, *_: link(name, build_directory=directory))
 
-    def worker():
+def _mapped_worker(loader, start, linked, results):
+    with pytest.MonkeyPatch.context() as monkeypatch:
         start.wait(timeout=30)
-        path, inode, mapped = load()
+        path, inode, mapped = _load_mapped_library(loader, monkeypatch)
         with mapped:
             linked.wait(timeout=30)
             results.put((str(path), inode, path.stat().st_ino, mapped[:]))
 
-    workers = [context.Process(target=worker) for _ in range(2)]
+
+@pytest.mark.parametrize("loader", ["window", "routed"])
+def test_concurrent_loads_preserve_mapped_inode(loader, ext_build_directory, monkeypatch):
+    context = multiprocessing.get_context("spawn")
+    start, linked = context.Barrier(2), context.Barrier(2)
+    results = context.Queue()
+    workers = [context.Process(target=_mapped_worker, args=(loader, start, linked, results)) for _ in range(2)]
     try:
         for process in workers:
             process.start()
@@ -268,19 +275,117 @@ def test_concurrent_loads_preserve_mapped_inode(loader, ext_build_directory, mon
         assert contents == b"library"
     paths = {record[0] for record in observed}
     assert len(paths) == 2
-    path, _, mapped = load()
+    path, _, mapped = _load_mapped_library(loader, monkeypatch)
     with mapped:
         assert str(path) in paths
+
+
+def test_raising_load_quarantines_workspace_and_retries(ext_build_directory, monkeypatch):
+    from tessera import kernel_window_gemv as kg
+
+    attempts = []
+
+    def load(name, *, build_directory, **_kwargs):
+        attempts.append(Path(build_directory))
+        if len(attempts) == 1:
+            raise RuntimeError("link interrupted")
+        return name
+
+    monkeypatch.setattr(cpp_extension, "load", load)
+    with pytest.raises(RuntimeError, match="link interrupted"):
+        kg._ext()
+    assert (attempts[0] / "tessera.building").is_file()
+    assert kg._ext() == "tessera_window_gemv"
+    assert attempts[1] != attempts[0]
+    assert not (attempts[1] / "tessera.building").exists()
+
+
+@pytest.mark.parametrize("ending", ["interrupt", "crash"])
+def test_next_process_avoids_abandoned_build(tmp_path, ending):
+    directory = tmp_path / ("build" + jbl.GUARDED_BUILD_SUFFIX)
+    signal_name = "SIGINT" if ending == "interrupt" else "SIGKILL"
+    child = subprocess.run(
+        [sys.executable, "-c", textwrap.dedent(f"""
+            import os, signal
+            from tessera.jit_build_lock import jit_build_directory
+
+            try:
+                with jit_build_directory({str(directory)!r}) as workspace:
+                    print(workspace, flush=True)
+                    os.kill(os.getpid(), signal.{signal_name})
+            except KeyboardInterrupt:
+                raise SystemExit(23)
+        """)], capture_output=True, text=True, timeout=60)
+    expected_exit = 23 if ending == "interrupt" else -signal.SIGKILL
+    assert child.returncode == expected_exit, child.stderr
+    abandoned = Path(child.stdout.splitlines()[-1])
+    with jbl.jit_build_directory(directory) as workspace:
+        assert Path(workspace) != abandoned
+    assert (abandoned / "tessera.building").is_file()
+
+
+def test_reload_keeps_the_mapped_library_lease(tmp_path):
+    directory = tmp_path / ("build" + jbl.GUARDED_BUILD_SUFFIX)
+    with jbl.jit_build_directory(directory) as workspace:
+        library = Path(workspace) / "library.so"
+        library.write_bytes(b"library")
+    with library.open("rb") as handle, mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ):
+        importlib.reload(jbl)
+        with (Path(workspace) / "tessera.library.flock").open("a") as contender:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with jbl.jit_build_directory(directory) as reloaded:
+            assert reloaded == workspace
+
+
+def test_fork_keeps_mapping_leases_and_releases_transient_descriptors(tmp_path):
+    directory = tmp_path / ("build" + jbl.GUARDED_BUILD_SUFFIX)
+    with subprocess.Popen(
+        [sys.executable, "-c", textwrap.dedent(f"""
+            import fcntl, mmap, os, sys
+            from pathlib import Path
+            from tessera.jit_build_lock import GUARD_NAME, jit_build_directory, jit_build_lock
+
+            directory = Path({str(directory)!r})
+            with jit_build_directory(directory) as workspace:
+                library = Path(workspace) / "library.so"
+                library.write_bytes(b"library")
+            with library.open("rb") as handle, mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ):
+                with jit_build_lock(directory):
+                    if os.fork() != 0:
+                        os._exit(0)
+                    sys.stdin.readline()
+                    for path in (directory / GUARD_NAME, Path(workspace) / "tessera.library.flock"):
+                        with path.open("a") as contender:
+                            try:
+                                fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            except BlockingIOError:
+                                print("locked", flush=True)
+                            else:
+                                print("available", flush=True)
+                    os._exit(0)
+        """)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as parent:
+        assert parent.wait(timeout=60) == 0
+        output, errors = parent.communicate("continue\n", timeout=60)
+    assert output.splitlines() == ["available", "locked"], errors
 
 
 # --------------------------------------------------------------------------
 # tessera.jit_build_lock itself (mirrors PQ's test_jit_build_lock_1174.py)
 # --------------------------------------------------------------------------
 
-def test_a_stale_baton_without_any_builder_is_cleared(tmp_path):
+def test_a_stale_baton_without_any_builder_is_cleared(tmp_path, monkeypatch):
     directory = tmp_path / "torch_extensions" / ("pkg" + jbl.GUARDED_BUILD_SUFFIX)
     directory.mkdir(parents=True)
     os.close(os.open(directory / jbl.TORCH_BATON_NAME, os.O_CREAT | os.O_EXCL))
+    flock = fcntl.flock
+
+    def nfs_flock(fd, operation):
+        if operation & fcntl.LOCK_EX and fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY:
+            raise OSError(errno.EBADF, "NFS requires a writable fd for LOCK_EX")
+        flock(fd, operation)
+
+    monkeypatch.setattr(fcntl, "flock", nfs_flock)
     with jbl.jit_build_lock(directory) as removed:
         assert removed is True
     assert not (directory / jbl.TORCH_BATON_NAME).exists()
@@ -356,9 +461,9 @@ def test_load_after_a_killed_builder_finishes(tmp_path, monkeypatch):
     directory.mkdir(parents=True)
     _killed_builder(directory)
     calls: list = []
-    monkeypatch.setattr(cpp_extension, "load", _baton_load(directory, calls))
+    monkeypatch.setattr(cpp_extension, "load", _baton_load(calls))
     with jbl.jit_build_lock(directory):
-        cpp_extension.load(name="pkg")
+        cpp_extension.load(name="pkg", build_directory=directory)
     assert calls == ["pkg"]
     assert not (directory / jbl.TORCH_BATON_NAME).exists()
 

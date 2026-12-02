@@ -14,10 +14,10 @@ from __future__ import annotations
 from contextlib import contextmanager
 import errno
 import fcntl
-from functools import cache
 import os
 from pathlib import Path
 from tempfile import mkdtemp
+from threading import Lock
 
 __all__ = [
     "GUARD_NAME",
@@ -36,6 +36,37 @@ GUARDED_BUILD_SUFFIX = "_tessera_guarded_v1"
 #: The file ``torch.utils.cpp_extension`` serializes a build with.
 TORCH_BATON_NAME = "lock"
 _BUILDING = "tessera.building"
+_LOCK_CONFLICTS = (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES)
+
+# Keep the descriptor registry and workspace choices across module reloads.
+if "_TRANSIENT_FDS" not in globals():
+    _TRANSIENT_FDS: set[int] = set()
+    _FD_LOCK = Lock()
+    _WORKSPACES: dict[tuple[Path, int], Path] = {}
+
+    def _close_inherited_guards():
+        for fd in _TRANSIENT_FDS:
+            os.close(fd)
+        _TRANSIENT_FDS.clear()
+        _FD_LOCK.release()
+
+    os.register_at_fork(before=_FD_LOCK.acquire, after_in_parent=_FD_LOCK.release,
+                        after_in_child=_close_inherited_guards)
+
+
+@contextmanager
+def _transient_fd(path: Path, flags: int):
+    pid = os.getpid()
+    with _FD_LOCK:
+        fd = os.open(path, flags | os.O_CLOEXEC, 0o644)
+        _TRANSIENT_FDS.add(fd)
+    try:
+        yield fd
+    finally:
+        if os.getpid() == pid:
+            with _FD_LOCK:
+                _TRANSIENT_FDS.remove(fd)
+                os.close(fd)
 
 
 def clear_stale_baton(build_directory) -> bool:
@@ -48,24 +79,19 @@ def clear_stale_baton(build_directory) -> bool:
     directory = Path(build_directory)
     if not directory.name.endswith(GUARDED_BUILD_SUFFIX):
         raise ValueError(f"refusing to clear a legacy JIT build directory: {directory}")
-    path = directory / TORCH_BATON_NAME
     try:
-        fd = os.open(path, os.O_RDONLY)
+        path = directory / TORCH_BATON_NAME
+        with _transient_fd(path, os.O_RDWR) as fd:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as error:
+                if error.errno in _LOCK_CONFLICTS:
+                    return False
+                raise
+            path.unlink(missing_ok=True)
+            return True
     except FileNotFoundError:
         return False
-    try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as error:
-            if error.errno in (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES):
-                return False  # a live torch flock holder owns it
-            raise
-        # Only a baton this process just flocked is removed; the flock is
-        # released with the descriptor below.
-        path.unlink(missing_ok=True)
-        return True
-    finally:
-        os.close(fd)
 
 
 @contextmanager
@@ -78,49 +104,47 @@ def jit_build_lock(build_directory):
     if not directory.name.endswith(GUARDED_BUILD_SUFFIX):
         raise ValueError(f"refusing to guard a legacy JIT build directory: {directory}")
     directory.mkdir(parents=True, exist_ok=True)
-    fd = os.open(directory / GUARD_NAME, os.O_RDWR | os.O_CREAT, 0o644)
-    try:
+    with _transient_fd(directory / GUARD_NAME, os.O_RDWR | os.O_CREAT) as fd:
         fcntl.flock(fd, fcntl.LOCK_EX)
         removed = clear_stale_baton(directory)
         if removed:
             print(f"[jit-build-lock] removed a stale torch build lock left by a "
                   f"killed builder: {directory / TORCH_BATON_NAME}", flush=True)
         yield removed
-    finally:
-        os.close(fd)  # closing the only descriptor releases the flock
 
 
-@cache
-def _worker_directory(directory: Path, pid: int):
+def _worker_directory(directory: Path, pid: int) -> Path:
     stem = directory.name.removesuffix(GUARDED_BUILD_SUFFIX)
     reusable = directory.with_name(f"{stem}_leased{GUARDED_BUILD_SUFFIX}")
     reusable.mkdir(exist_ok=True)
-    # A killed builder can leave a compiler running in this directory.
+    # A failed build can leave a compiler running in this directory.
     if not (reusable / _BUILDING).exists():
-        lease = (reusable / "tessera.library.flock").open("a")
-        try:
-            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            lease.close()
-        except BaseException:
-            lease.close()
-            raise
-        else:
-            return reusable, lease  # The cache holds the lease while the library can be mapped.
-    private = mkdtemp(prefix=f"{stem}_worker-{pid}-", suffix=GUARDED_BUILD_SUFFIX, dir=directory.parent)
-    return Path(private), None
+        with _FD_LOCK:
+            lease = os.open(reusable / "tessera.library.flock", os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o644)
+            try:
+                fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BaseException as error:
+                os.close(lease)
+                if not isinstance(error, OSError) or error.errno not in _LOCK_CONFLICTS:
+                    raise
+            else:
+                # The kernel closes this lease when the last owner exits or execs.
+                return reusable
+    return Path(mkdtemp(prefix=f"{stem}_worker-{pid}-", suffix=GUARDED_BUILD_SUFFIX, dir=directory.parent))
 
 
 @contextmanager
 def jit_build_directory(build_directory):
     """Hold the shared guard and yield a build directory owned by this process."""
     directory = Path(build_directory).resolve()
+    key = directory, os.getpid()
     with jit_build_lock(directory):
-        workspace, _lease = _worker_directory(directory, os.getpid())
+        workspace = _WORKSPACES.get(key)
+        if workspace is None or (workspace / _BUILDING).exists():
+            workspace = _WORKSPACES[key] = _worker_directory(*key)
         with jit_build_lock(workspace):
             marker = workspace / _BUILDING
             marker.touch(exist_ok=False)
-            try:
-                yield str(workspace)
-            finally:
+            yield str(workspace)
+            if os.getpid() == key[1]:
                 marker.unlink()

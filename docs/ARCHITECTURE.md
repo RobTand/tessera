@@ -3691,14 +3691,15 @@ No serving lane, wire, encoder recipe or runtime pin changes.
 Tessera's guarded JIT loaders reserve each library's output directory until the
 process exits (tessera#1161). When workers share `TORCH_EXTENSIONS_DIR`,
 the first worker can reuse a completed build. Other workers create private
-directories atomically and compile their own copies. If a builder dies
-before it clears its marker, later workers use private directories. Test
+directories atomically and compile their own copies. Only a successful build
+clears its marker. Retries use a fresh directory if a marker remains. Test
 harnesses can remove their cache root after all workers exit.
 
 The original `_tessera_guarded_v1` directory holds the shared build flock
 (tessera#600). That flock serializes torch's `load` and permits stale baton
-cleanup. A separate flock reserves the reusable output directory. The
-retained MLA builder checks its build manifest under its own lock.
+cleanup. A forked child closes its inherited build guards and retains the
+output lease for its inherited mappings. The retained MLA builder checks its
+build manifest under its own lock.
 
 Native operator research receipts may freeze an execution-only panel before
 joint distortion completes. Dense and whole-MoE raw schemas carry original
