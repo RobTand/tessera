@@ -86,11 +86,14 @@ def _routed_regdirect_classes_fake(x, expert_ids, routing_weights, shared, gate_
 def bind(parameters: dict, kernel, device) -> tuple:
     """The operation's argument groups for one layer from :func:`regdirect_routed.build_layer`:
     ``(gate_up_planes, down_planes, gate_up_scratch, down_scratch, resources, resource_key)``.
+    Validates each mode's planes once at bind time.
     The caller keeps ``resources`` alive (the registry holds it weakly) for the layer's life."""
     from . import regdirect_routed as rr
     from . import routed_fused as rf
     payload = parameters["regdirect"]
-    resources = rf._make_dispatch_resources(torch.device(device), kernel)
     n = len(rr.PAYLOAD_FIELDS)
+    for mode in (0, 2):
+        rr.validate_planes(mode, payload[mode][:n])
+    resources = rf._make_dispatch_resources(torch.device(device), kernel)
     return (list(payload[0][:n]), list(payload[2][:n]), [], [],
             resources, rf._retain_dispatch_resources(resources))
