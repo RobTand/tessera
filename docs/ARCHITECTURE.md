@@ -7330,6 +7330,7 @@ Window and A4 readers reject lazy negative packed metadata by field name. A4 che
 The five public window operators handle PyTorch's Negative dispatch key before its fallback can copy packed fields.
 They resolve numeric activations, value tables and row scales.
 Wire packers check the destination against the original input views before word preparation.
+A destination may use a gap between strided input elements. It cannot overlap any occupied byte.
 They give Triton contiguous words, column offsets and permutations after the overlap check.
 They reject a lazy negative destination even for an empty pack.
 They check reused word scratch before clearing or writing either buffer.
