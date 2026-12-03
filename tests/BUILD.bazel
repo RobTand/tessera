@@ -730,6 +730,7 @@ ts_py_library(
     ],
     data = [
         "//src/tessera:serving/csrc/routed_fused_window.cu",
+        "//src/tessera:serving/csrc/two_term_fp8_quant.cuh",
         "data/legacy/e4m3-1024-window-channel-256c.tessera",
     ],
     deps = [
@@ -841,6 +842,7 @@ ts_py_library(
     ],
     data = [
         "//src/tessera:serving/csrc/routed_fused_window.cu",
+        "//src/tessera:serving/csrc/two_term_fp8_quant.cuh",
     ],
     deps = [
         "//experiments:t8r_speed/declared_inputs",
@@ -1286,6 +1288,7 @@ ts_py_library(
     data = [
         "//src/tessera:serving/csrc/multi_term_nvfp4.cu",
         "//src/tessera:serving/csrc/two_term_fp8_quant.cu",
+        "//src/tessera:serving/csrc/two_term_fp8_quant.cuh",
     ],
     deps = [
         "//experiments:activation_row_terms",
@@ -2778,6 +2781,7 @@ ts_py_library(
         "test_decode_regime_subset.py",
         "test_dense_fused_census_cells.py",
         "test_dense_fused_window.py",
+        "test_dense_fused_window_t2.py",
         "test_dense_prefill_cross_check_merge.py",
         "test_dense_prefill_native_closure.py",
         "test_dense_prepared_census.py",
@@ -3245,6 +3249,7 @@ ts_py_library(
         "test_vllm_stub_cohort_isolation.py",
         "test_window_best_tile.py",
         "test_window_body.py",
+        "test_window_fp8_dense_serving_t2.py",
         "test_window_gemm.py",
         "test_window_gemm_grouped.py",
         "test_window_gemm_state_math.py",
@@ -5430,6 +5435,47 @@ ts_py_library(
         ":dense_fused_window_support",
         ":fused_bound",
         ":window_gemm_grouped_support",
+    ],
+)
+
+ts_py_test(
+    name = "test_dense_fused_window_t2",
+    path = "tests/test_dense_fused_window_t2.py",
+    library = ":test_dense_fused_window_t2_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_dense_fused_window_t2.bytes",
+    path = "tests/test_dense_fused_window_t2.py",
+    library = ":test_dense_fused_window_t2_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_dense_fused_window_t2_lib",
+    srcs = [
+        "test_dense_fused_window_t2.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:grammar",
+        "//src/tessera:metadata",
+        "//src/tessera:routed_fused",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/activation_attestation",
+        "//src/tessera:two_term_fp8",
+        "//src/tessera:two_term_fp8_cuda",
+        ":dense_fused_window_support",
+        ":fused_bound",
     ],
 )
 
@@ -11260,6 +11306,7 @@ ts_py_library(
         "test_decode_regime_subset.py",
         "test_dense_fused_census_cells.py",
         "test_dense_fused_window.py",
+        "test_dense_fused_window_t2.py",
         "test_dense_prefill_cross_check_merge.py",
         "test_dense_prefill_native_closure.py",
         "test_dense_prepared_census.py",
@@ -11724,6 +11771,7 @@ ts_py_library(
         "test_vllm_stub_cohort_isolation.py",
         "test_window_best_tile.py",
         "test_window_body.py",
+        "test_window_fp8_dense_serving_t2.py",
         "test_window_gemm.py",
         "test_window_gemm_grouped.py",
         "test_window_gemm_state_math.py",
@@ -16847,6 +16895,7 @@ ts_py_library(
     ],
     data = [
         "//src/tessera:serving/csrc/routed_fused_window.cu",
+        "//src/tessera:serving/csrc/two_term_fp8_quant.cuh",
     ],
     deps = [
         ":piece_major_comparison_protocol_support",
@@ -20244,6 +20293,7 @@ ts_py_library(
     ],
     data = [
         "//src/tessera:serving/csrc/routed_fused_window.cu",
+        "//src/tessera:serving/csrc/two_term_fp8_quant.cuh",
     ],
     deps = [
         "//experiments:t4_code/fused_e2m1_check",
@@ -20766,6 +20816,7 @@ ts_py_library(
     ],
     data = [
         "//src/tessera:serving/csrc/routed_fused_window.cu",
+        "//src/tessera:serving/csrc/two_term_fp8_quant.cuh",
     ],
     deps = [
         "//src/tessera:__init__",
@@ -20803,6 +20854,7 @@ ts_py_library(
     ],
     data = [
         "//src/tessera:serving/csrc/routed_fused_window.cu",
+        "//src/tessera:serving/csrc/two_term_fp8_quant.cuh",
     ],
 )
 
@@ -20835,6 +20887,7 @@ ts_py_library(
     ],
     data = [
         "//src/tessera:serving/csrc/routed_fused_window.cu",
+        "//src/tessera:serving/csrc/two_term_fp8_quant.cuh",
     ],
     deps = [
         "//src/tessera:__init__",
@@ -26101,6 +26154,7 @@ ts_py_library(
         "//experiments:configs/stageprev_793_expected.json",
         "//experiments:t8r_speed/ab_arms.sh",
         "//src/tessera:serving/csrc/routed_fused_window.cu",
+        "//src/tessera:serving/csrc/two_term_fp8_quant.cuh",
     ],
     deps = [
         "//experiments:t8r_speed/ab_stageprev_accept",
@@ -30235,6 +30289,61 @@ ts_py_library(
         "//src/tessera:scale_channel",
         "//src/tessera:trellis",
         "//src/tessera:unit_artifact",
+    ],
+)
+
+ts_py_test(
+    name = "test_window_fp8_dense_serving_t2",
+    path = "tests/test_window_fp8_dense_serving_t2.py",
+    library = ":test_window_fp8_dense_serving_t2_lib",
+    deps = [
+        "//src/tessera:identity",
+    ],
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_window_fp8_dense_serving_t2.bytes",
+    path = "tests/test_window_fp8_dense_serving_t2.py",
+    library = ":test_window_fp8_dense_serving_t2_lib",
+    deps = [
+        "//src/tessera:identity",
+    ],
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_window_fp8_dense_serving_t2_lib",
+    srcs = [
+        "test_window_fp8_dense_serving_t2.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:export_serving",
+        "//src/tessera:fused",
+        "//src/tessera:metadata",
+        "//src/tessera:routed_fused",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/e4m3_prefill",
+        "//src/tessera:serving/flags",
+        "//src/tessera:serving/fp8_route",
+        "//src/tessera:serving/native_ops",
+        "//src/tessera:serving/residency",
+        "//src/tessera:serving/telemetry",
+        "//src/tessera:serving_parts",
+        "//src/tessera:two_term_fp8",
+        "//src/tessera:unit_artifact",
+        ":export_serving_support",
+        ":fused_bound",
+        ":serving_fp8_route_support",
     ],
 )
 
