@@ -4,6 +4,28 @@
 
 namespace tessera::rdna {
 
+constexpr unsigned launch_threads = 128;
+constexpr int64_t hip_max_x = int64_t(hip_max_x_blocks(launch_threads));
+
+TESSERA_RDNA_HD constexpr bool valid_producer_grid(unsigned blocks, int splits) {
+    return blocks > 0 && blocks <= hip_max_x && splits > 0 && splits <= 32 &&
+           (splits & (splits - 1)) == 0;
+}
+
+TESSERA_RDNA_HD constexpr unsigned reducer_chunks(int rows) {
+    return rows > 0 ? (unsigned(rows) + launch_threads - 1) / launch_threads : 0u;
+}
+
+TESSERA_RDNA_HD constexpr unsigned reducer_grid_x(int rows, int64_t routes, int vec_width) {
+    if (rows <= 0 || routes <= 0 || (vec_width != 1 && vec_width != 4)) return 0u;
+    return clamp_grid_x(int64_t(reducer_chunks(rows)) * routes, launch_threads / unsigned(vec_width));
+}
+
+TESSERA_RDNA_HD constexpr unsigned sum_routes_grid_x(int64_t count) {
+    if (count <= 0) return 0u;
+    return clamp_grid_x((count - 1) / launch_threads + 1, launch_threads);
+}
+
 // Each RDNA WGP pairs two 64 KiB CU LDS slices (128 KiB total).
 // hipOccupancyMaxActiveBlocksPerMultiprocessor(..., 128, 0) reports the per-WGP wave/register
 // cap (alu_blocks), whereas passing dynamic LDS > 0 divides by the 64 KiB per-block/per-CU limit

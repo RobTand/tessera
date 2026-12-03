@@ -8,12 +8,16 @@ using tessera::rdna::SplitCostSpec;
 using tessera::rdna::TileRange;
 using tessera::rdna::blocks_per_wgp;
 using tessera::rdna::choose_splits;
+using tessera::rdna::clamp_grid_x;
+using tessera::rdna::hip_max_x;
+using tessera::rdna::launch_threads;
 using tessera::rdna::make_split_cost_spec;
 using tessera::rdna::partial_cost_den;
+using tessera::rdna::reducer_chunks;
+using tessera::rdna::reducer_grid_x;
+using tessera::rdna::sum_routes_grid_x;
 using tessera::rdna::tile_range;
-
-constexpr unsigned launch_threads = 128;
-constexpr int64_t hip_max_x = int64_t(UINT32_MAX / launch_threads);
+using tessera::rdna::valid_producer_grid;
 
 struct LaunchShape {
     int mt, splits, split_capacity, wgps;
@@ -57,9 +61,11 @@ constexpr LaunchShape launch_shape(int rows, int routes, int experts, int projec
         splits = plan_splits(groups, projections, rows, routes, processors, workgroups,
                              lds_bytes, gfx11, routed_bm != 0, plan_tiles, paired);
     }
+    if (items > hip_max_x)
+        return {mt, splits, workgroups, processors, tiles, unsigned(items), 0u};
     int64_t cap = items > workgroups ? items : workgroups;
     return {mt, splits, workgroups, processors, tiles, unsigned(items),
-            unsigned(tiles <= hip_max_x ? tiles : cap)};
+            tiles <= hip_max_x ? unsigned(tiles) : clamp_grid_x(cap, launch_threads)};
 }
 
 static_assert([] {

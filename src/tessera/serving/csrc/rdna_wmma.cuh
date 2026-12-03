@@ -28,6 +28,18 @@
 
 namespace tessera::rdna {
 
+// ROCm 7.1 computes eager HIP work-item counts as uint32_t(gridDim.x) * uint32_t(blockDim.x),
+// wrapping at 2^32, while graph capture rejects counts above UINT32_MAX.
+TESSERA_RDNA_HD constexpr unsigned hip_max_x_blocks(unsigned threads) {
+    return threads ? UINT32_MAX / threads : 0u;
+}
+
+TESSERA_RDNA_HD constexpr unsigned clamp_grid_x(int64_t blocks, unsigned threads) {
+    if (blocks <= 0 || !threads) return 0u;
+    const uint64_t limit = hip_max_x_blocks(threads);
+    return uint64_t(blocks) < limit ? unsigned(blocks) : unsigned(limit);
+}
+
 // A and B use the same K coordinate. Lane u reads X[u,k] or W[u,k].
 template<int Gfx> struct WmmaLayout {
     static_assert(Gfx == 11 || Gfx == 12);

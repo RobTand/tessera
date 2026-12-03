@@ -553,36 +553,43 @@ inline hipError_t resident_workgroups(Kernel entry, int processors, int cu_lds, 
 
 template<int P>
 inline hipError_t launch_reducer(Params p, LaunchShape shape, hipStream_t stream) {
-    auto reduce = [&](auto tag) {
+    auto reduce = [&](auto tag) -> hipError_t {
         constexpr int V = decltype(tag)::value;
-        unsigned chunks = (p.rows - 1) / 128 + 1;
-        int64_t blocks = int64_t(chunks) * p.routes;
-        hipLaunchKernelGGL((reduce_splits<P, V>), dim3(unsigned(blocks < INT32_MAX ? blocks : INT32_MAX)),
-                           dim3(128 / V), 0, stream, p, shape.splits, chunks);
+        constexpr unsigned threads = launch_threads / V;
+        unsigned chunks = reducer_chunks(p.rows);
+        unsigned grid_x = reducer_grid_x(p.rows, p.routes, V);
+        if (!grid_x) return hipErrorInvalidConfiguration;
+        hipLaunchKernelGGL((reduce_splits<P, V>), dim3(grid_x),
+                           dim3(threads), 0, stream, p, shape.splits, chunks);
+        return hipGetLastError();
     };
     if (reducer_vec_width(p.rows, uintptr_t(p.out), uintptr_t(p.partials)) == 4)
-        reduce(std::integral_constant<int, 4>{});
-    else reduce(std::integral_constant<int, 1>{});
-    return hipGetLastError();
+        return reduce(std::integral_constant<int, 4>{});
+    return reduce(std::integral_constant<int, 1>{});
 }
 
 template<int P>
 inline hipError_t launch_reducer_paired(Params p, LaunchShape shape, hipStream_t stream) {
-    auto reduce = [&](auto tag) {
+    auto reduce = [&](auto tag) -> hipError_t {
         constexpr int V = decltype(tag)::value;
-        unsigned chunks = (p.rows - 1) / 128 + 1;
-        int64_t blocks = int64_t(chunks) * p.routes;
-        hipLaunchKernelGGL((reduce_splits_paired<P, V>), dim3(unsigned(blocks < INT32_MAX ? blocks : INT32_MAX)),
-                           dim3(128 / V), 0, stream, p, shape.splits, chunks);
+        constexpr unsigned threads = launch_threads / V;
+        unsigned chunks = reducer_chunks(p.rows);
+        unsigned grid_x = reducer_grid_x(p.rows, p.routes, V);
+        if (!grid_x) return hipErrorInvalidConfiguration;
+        hipLaunchKernelGGL((reduce_splits_paired<P, V>), dim3(grid_x),
+                           dim3(threads), 0, stream, p, shape.splits, chunks);
+        return hipGetLastError();
     };
-    if (p.rows % 4 == 0 && uintptr_t(p.out) % 8 == 0) reduce(std::integral_constant<int, 4>{});
-    else reduce(std::integral_constant<int, 1>{});
-    return hipGetLastError();
+    if (p.rows % 4 == 0 && uintptr_t(p.out) % 8 == 0) return reduce(std::integral_constant<int, 4>{});
+    return reduce(std::integral_constant<int, 1>{});
 }
 
 inline hipError_t launch(Params p, int projections, int tables, bool dump, hipStream_t stream,
                          LaunchShape shape, int bytes) {
+    if (shape.tiles < 0) return hipErrorInvalidConfiguration;
     if (!shape.tiles) return hipSuccess;
+    if (!valid_producer_grid(shape.blocks, shape.splits) || !shape.items || shape.items > shape.blocks)
+        return hipErrorInvalidConfiguration;
     if ((p.x_lo != nullptr) != (p.a_scale_lo != nullptr)) return hipErrorInvalidValue;
     p.split_capacity = shape.split_capacity;
     p.wgps = shape.wgps;
@@ -616,9 +623,8 @@ __global__ void sum_kernel(const uint16_t* routed, const uint16_t* shared, uint1
 inline hipError_t sum_routes(const uint16_t* routed, const uint16_t* shared, uint16_t* out, int tokens,
                              int top_k, int width, hipStream_t stream) {
     int64_t count = int64_t(tokens) * width;
-    if (!count) return hipSuccess;
-    int64_t blocks = (count + 127) / 128;
-    hipLaunchKernelGGL(sum_kernel, dim3(unsigned(blocks < INT32_MAX ? blocks : INT32_MAX)), dim3(128),
+    if (count <= 0) return hipSuccess;
+    hipLaunchKernelGGL(sum_kernel, dim3(sum_routes_grid_x(count)), dim3(launch_threads),
                        0, stream, routed, shared, out, count, top_k, width);
     return hipGetLastError();
 }
@@ -750,6 +756,11 @@ void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at:
     auto shape = launch_shape(rows, p.routes, e, proj, groups, bm, dump, workgroups, limits.processors,
                               bytes, limits.gfx11, paired);
     TORCH_CHECK(shape.mt == mt, "RDNA launch_shape mt disagrees with selected kernel");
+    TORCH_CHECK(!shape.tiles || shape.items <= hip_max_x,
+                "RDNA launch requires ", shape.items, " items, exceeding the ", hip_max_x,
+                "-block HIP X-grid limit for ", launch_threads, "-thread blocks");
+    TORCH_CHECK(!shape.tiles || valid_producer_grid(shape.blocks, shape.splits),
+                "RDNA launch produced invalid grid blocks=", shape.blocks, " splits=", shape.splits);
     if (shape.splits > 1) {
         partials = at::empty({shape.splits, proj, p.routes, int64_t(rows) * (paired ? 2LL : 1LL)},
                              out.options().dtype(at::kFloat));

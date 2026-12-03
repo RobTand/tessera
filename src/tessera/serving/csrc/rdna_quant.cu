@@ -8,6 +8,7 @@
 #include <c10/hip/HIPStream.h>
 #include <torch/csrc/utils/pybind.h>
 
+#include <algorithm>
 #include <cmath>
 #include <tuple>
 #include <type_traits>
@@ -26,7 +27,8 @@ void require_wave32(const at::Tensor& x, bool two_term = false, bool pad = false
     C10_HIP_CHECK(hipDeviceGetAttribute(&wave, hipDeviceAttributeWarpSize, x.device().index()));
     C10_HIP_CHECK(hipDeviceGetAttribute(&max_grid_x, hipDeviceAttributeMaxGridDimX, x.device().index()));
     TORCH_CHECK(wave == 32, "RDNA quantization requires wave32 on ", x.device());
-    TORCH_CHECK(x.size(0) <= max_grid_x - int(pad), "rows exceed the device grid limit");
+    int64_t limit = std::min<int64_t>(max_grid_x, quant_max_grid_x);
+    TORCH_CHECK(x.size(0) <= limit - int(pad), "rows exceed the device grid limit");
 }
 
 Outputs fp8_per_token_dynamic(const at::Tensor& x) {

@@ -29,6 +29,7 @@ On gfx1151, `tests/test_rdna_window.py` checks the public operations against the
 On gfx1201, the test requires bit parity.
 There are no gfx1151 performance measurements.
 Its Python entry points cover dense projections, routed gate/up, SwiGLU, routed down and both token sums.
+`token_sum` runs a grid-stride 128-thread kernel and clamps its X grid to `min(MaxGridDimX, UINT32_MAX / 128)` (`33,554,431`) via `sum_grid_x`.
 The vLLM plugin has a separate serving contract. These entry points have no served quality receipt.
 
 The reader uses 512 codes per tile. Each column at rate R occupies 16R dwords per tile.
@@ -1004,10 +1005,15 @@ Their launchers share `reducer_vec_width` and `is_gfx1151`.
 Because `hipOccupancyMaxActiveBlocksPerMultiprocessor` returns the per-WGP wave/register cap (`alu_blocks`) at zero dynamic LDS while dividing non-zero dynamic LDS by the 64 KiB per-block/per-CU limit (`sharedMemPerBlock`) rather than the WGP's 128 KiB LDS, the launcher queries HIP at zero dynamic LDS and applies `blocks_per_wgp(alu_blocks, cu_lds, dynamic_lds_bytes) = min(alu_blocks, 2 * floor(cu_lds / dynamic_lds_bytes))` (failing closed to zero on non-positive inputs); atomic-counter hardware residency probes confirm exact agreement on all probed power-of-two/`8704` B sizes (`gfx1151`: `1024/8704/16384/32768/65536` B -> `16/14/8/4/2` blocks/WGP; `gfx1201`: `1024/4096/8192/16384/32768/65536` B -> `16/16/16/8/4/2` blocks/WGP; intermediate smaller sizes are ALU-capped by inference, and `16896` B is conservative at `6` vs `7` blocks/WGP measured on both GPUs).
 The launcher caches the resident block capacity for the device, kernel and allocation.
 W4A8 plans one 128-thread block per tile up to `UINT32_MAX / 128` (33,554,431) X blocks per slice.
-Above this limit, `max(items, workgroups)` blocks share the tiles.
-W4A16 sets `cap = max(workgroups / splits, items)`.
-It plans one block per tile for dense grids with `tiles < 2 * cap` and for routed or DUMP grids with `tiles < cap`.
-Other W4A16 grids use `cap` blocks.
+Above that tile count, it uses `min(max(items, workgroups), 33,554,431)` blocks when `items <= 33,554,431`.
+When `items > 33,554,431`, planning sets `blocks = 0`, `run()` fails closed with the item count, and `launch()` returns `hipErrorInvalidConfiguration`.
+W4A16 sets `cap = min(max(workgroups / splits, items), 33,554,431)` when `items <= 33,554,431`.
+It plans one block per tile for dense grids with `tiles < 2 * cap` and `tiles <= 33,554,431`, and for routed or DUMP grids with `tiles < cap`.
+Other W4A16 grids use `cap` blocks; for `items > 33,554,431`, planning sets `blocks = 0`, `run()` fails closed with the item count, and `launch()` returns `hipErrorInvalidConfiguration`.
+On nonempty tiles, all three register-direct producer `launch()` entry points check `valid_producer_grid` and return `hipErrorInvalidConfiguration` for `blocks == 0`, `blocks > 33,554,431`, or `splits` outside `{1, 2, 4, 8, 16, 32}`.
+On nonempty tiles, W4A8 and W4A16 also return `hipErrorInvalidConfiguration` for `items == 0` or `items > blocks`, while W4A4 returns `hipErrorInvalidValue` for nonpositive rows and `hipErrorInvalidConfiguration` for item counts outside `1..INT32_MAX`.
+All seven grid-stride Split-K reducer and route-sum launches clamp their X grid to `UINT32_MAX / threads` (`33,554,431` for 128 threads, `134,217,727` for 32 threads).
+They share `hip_max_x_blocks` and `clamp_grid_x` in `rdna_wmma.cuh` with `reducer_grid_x` and `sum_routes_grid_x` in `rdna_regdirect_common.cuh`.
 Both dense and routed launches select a power-of-two K-slice count via `choose_splits` subject to at least eight K groups per slice (`groups / splits >= 8`, up to `max_splits = 32`).
 `choose_splits` minimizes an exact integer-scaled objective in K-group units combining wave-quantized producer work `G * ceil(T * s / C) / s`, LDS-scaled per-wave LUT copy/barrier/epilogue overhead `c_wave * ceil(T * s / C)` (`c_wave = 4 + lds_bytes / 4096`), the reducer launch floor `c_launch / P` (`c_launch = 4`), and cache-aware partial write+read traffic `partial_width * (mult / rho_den) * (ntiles * routes * s) / W`, where `partial_width` is `1` for 4 B FP32 partials and `2` for 8 B paired `float2` partials (set by `make_split_cost_spec` from the selected term count).
 When the partial buffer `4 * partial_width * s * P * routes * rows` fits in the last-level cache working-set budget (default `1.5 MiB` per WGP: `30 MiB` inside the `32 MiB` MALL on 20-WGP `gfx1151`, `48 MiB` inside the `64 MiB` Infinity Cache on 32-WGP `gfx1201`), partials use `mult = 1` and `rho_den = partial_cost_den(gfx11)` (`12` on `gfx1151`, `6` on `gfx1201`); overflowing that budget applies `dram_mult = 4`. The fitted constants (`rho_den`, `c_wave`, `c_launch`, `dram_mult`, `cache_bytes`, `max_splits`) and their dual-silicon calibration and large-M ABBA sweeps are recorded in [RDNA Split-K Cost Model Measurements](measurements/2026-12-02-rdna-splitk-cost-model.md).
@@ -1144,8 +1150,7 @@ measured `1.0734×` speedup geomean (`+4.16%` `PPT` GFLOP/J) on `gfx1201` and
 recorded in [RDNA W4A16 & W4A4 Split-K Measurements](measurements/2026-12-02-rdna-splitk-bf16-a4.md).
 
 Dense, routed and dump blocks stride over the flat grid of activation and
-output tiles via `work_range` from `rdna_regdirect_common.cuh`. Each K slice launches one block per tile up to the signed 32-bit
-X-grid limit. Beyond that limit, blocks stride at resident capacity per slice.
+output tiles via `work_range` from `rdna_regdirect_common.cuh`. Each K slice launches one block per tile up to `UINT32_MAX / 128` (33,554,431) X blocks. Beyond that limit, blocks stride at `min(max(1, split_capacity / splits), 33,554,431)`.
 A block copies a new physical code table only when its expert changes.
 Shared code tables and the activation-scale table load once per block.
 The device reads the live prefix before any shared-memory barrier. Surplus Y
@@ -11542,6 +11547,7 @@ It stages the source and headers under the build lock. Torch hipifies these copi
 and keeps its build files for warm-cache loads. The installed files stay read-only.
 The quantizer uses HIP device attributes and the current PyTorch HIP stream.
 Its binding needs no hipBLASLt headers.
+Its 256-thread row kernels refuse row counts (including any padding row) above `min(MaxGridDimX, UINT32_MAX / 256)` (`16,777,215`).
 
 `fp8_per_token_dynamic` reads eight aligned inputs per lane and writes eight code bytes.
 It keeps up to 8,192 inputs per row in registers. Longer rows make two passes.

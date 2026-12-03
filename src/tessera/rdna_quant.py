@@ -15,6 +15,8 @@ __all__ = [
 
 
 _QUANT_SOURCES = ("rdna_quant.cu", "rdna_quant.cuh")
+_QUANT_THREADS = 256
+_QUANT_MAX_GRID_X = (2**32 - 1) // _QUANT_THREADS
 
 
 def _window(window_bits):
@@ -91,7 +93,7 @@ def e4m3_per_row_unfloored_t2_packed(x, *, pad_zero_row: bool = False):
     rows, columns = x.shape
     if rows == 0 or columns == 0:
         raise ValueError("rows and columns must be positive")
-    if rows + pad_zero_row > 2**31 - 1:
+    if rows + pad_zero_row > _QUANT_MAX_GRID_X:
         raise ValueError("padded rows exceed the device grid limit")
     if x.dtype not in (torch.bfloat16, torch.float16, torch.float32):
         raise ValueError("expected BF16, FP16 or FP32 dtype")

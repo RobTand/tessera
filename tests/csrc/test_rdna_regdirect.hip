@@ -177,6 +177,62 @@ extern "C" int rdna_launch_checks(char* out, size_t cap) {
     shape = launch_shape(INT32_MAX, 0, 64, 1, 32, 0, true, 128, 32, 0, false, false);
     check_eq("dump_overflow.tiles", shape.tiles, int64_t(INT32_MAX) + 1);
     check_eq("dump_overflow.blocks", shape.blocks, 128);
+    // Producer HIP 32-bit work-item limit (UINT32_MAX / 128 = 33,554,431 blocks):
+    // items <= limit stay launchable and cap workgroups <= limit; items > limit fail closed (blocks == 0).
+    constexpr int64_t max_blocks_128 = int64_t(UINT32_MAX / 128u);
+    auto at_items = launch_shape(64, 0, int(max_blocks_128), 1, 32, 0, true, 128, 32, 0, false, false);
+    check_eq("dump_items_at_hip_limit.items", at_items.items, max_blocks_128);
+    check_eq("dump_items_at_hip_limit.blocks", at_items.blocks, max_blocks_128);
+    auto at_items_multi = launch_shape(128, 0, int(max_blocks_128), 1, 32, 0, true, 128, 32, 0, false, false);
+    check_eq("dump_items_at_hip_limit_multi.tiles", at_items_multi.tiles, 2 * max_blocks_128);
+    check_eq("dump_items_at_hip_limit_multi.blocks", at_items_multi.blocks, max_blocks_128);
+    auto over_dump = launch_shape(64, 0, int(max_blocks_128 + 1), 1, 32, 0, true, 128, 32, 0, false, false);
+    check_eq("dump_items_over_hip_limit.items", over_dump.items, max_blocks_128 + 1);
+    check_eq("dump_items_over_hip_limit.tiles", over_dump.tiles, max_blocks_128 + 1);
+    check_eq("dump_items_over_hip_limit.blocks", over_dump.blocks, 0);
+    auto over_dense = launch_shape(64, INT32_MAX, 1, 1, 32, 0, false, 128, 32, 0, false, false);
+    check_eq("dense_items_over_hip_limit.items", over_dense.items, max_blocks_128 + 1);
+    check_eq("dense_items_over_hip_limit.blocks", over_dense.blocks, 0);
+    auto over_routed = launch_shape(64, int(max_blocks_128 + 1), int(max_blocks_128 + 1), 1, 32, 16, false,
+                                    128, 32, 0, false, false);
+    check_eq("routed_items_over_hip_limit.items", over_routed.items, max_blocks_128 + 1);
+    check_eq("routed_items_over_hip_limit.blocks", over_routed.blocks, 0);
+    auto huge_wg = launch_shape(INT32_MAX, 1, 1, 1, 8, 0, false, 40'000'000, 1 << 20, 0, false, false);
+    check_eq("huge_workgroups_clamped.blocks", huge_wg.blocks, max_blocks_128);
+    // Shared HIP work-item grid helpers (hip_max_x_blocks, clamp_grid_x, reducer_grid_x, sum_routes_grid_x, valid_producer_grid).
+    using tessera::rdna::clamp_grid_x;
+    using tessera::rdna::hip_max_x_blocks;
+    using tessera::rdna::reducer_grid_x;
+    using tessera::rdna::sum_routes_grid_x;
+    using tessera::rdna::valid_producer_grid;
+    static_assert(hip_max_x_blocks(0) == 0u);
+    static_assert(hip_max_x_blocks(128) == 33'554'431u);
+    static_assert(hip_max_x_blocks(32) == 134'217'727u);
+    static_assert(hip_max_x_blocks(256) == 16'777'215u);
+    static_assert(clamp_grid_x(-1, 128) == 0u && clamp_grid_x(0, 128) == 0u && clamp_grid_x(10, 0) == 0u);
+    static_assert(clamp_grid_x(33'554'431, 128) == 33'554'431u);
+    static_assert(clamp_grid_x(33'554'432, 128) == 33'554'431u);
+    static_assert(clamp_grid_x(INT32_MAX, 128) == 33'554'431u);
+    static_assert(clamp_grid_x(134'217'727, 32) == 134'217'727u);
+    static_assert(clamp_grid_x(134'217'728, 32) == 134'217'727u);
+    static_assert(clamp_grid_x(INT32_MAX, 32) == 134'217'727u);
+    static_assert(reducer_grid_x(128, 33'554'431, 1) == 33'554'431u);
+    static_assert(reducer_grid_x(128, 33'554'432, 1) == 33'554'431u);
+    static_assert(reducer_grid_x(4096, 2'000'000, 1) == 33'554'431u);
+    static_assert(reducer_grid_x(128, 134'217'727, 4) == 134'217'727u);
+    static_assert(reducer_grid_x(128, 134'217'728, 4) == 134'217'727u);
+    static_assert(reducer_grid_x(4096, 5'000'000, 4) == 134'217'727u);
+    static_assert(reducer_grid_x(0, 10, 1) == 0u && reducer_grid_x(128, 0, 1) == 0u && reducer_grid_x(128, 10, 2) == 0u);
+    static_assert(sum_routes_grid_x(0) == 0u && sum_routes_grid_x(-1) == 0u && sum_routes_grid_x(1) == 1u);
+    static_assert(sum_routes_grid_x(33'554'431LL * 128) == 33'554'431u);
+    static_assert(sum_routes_grid_x(33'554'431LL * 128 + 1) == 33'554'431u);
+    static_assert(sum_routes_grid_x(std::numeric_limits<int64_t>::max()) == 33'554'431u);
+    static_assert(valid_producer_grid(1u, 1) && valid_producer_grid(33'554'431u, 32));
+    static_assert(!valid_producer_grid(0u, 1) && !valid_producer_grid(33'554'432u, 1));
+    static_assert(!valid_producer_grid(1u, 0) && !valid_producer_grid(1u, 3) && !valid_producer_grid(1u, 64));
+    check_eq("reducer_v1_clamped", reducer_grid_x(4096, 2'000'000, 1), max_blocks_128);
+    check_eq("reducer_v4_clamped", reducer_grid_x(4096, 5'000'000, 4), int64_t(UINT32_MAX / 32u));
+    check_eq("sum_routes_clamped", sum_routes_grid_x(int64_t(INT32_MAX) * 4096), max_blocks_128);
     for (unsigned routes : {1, 6, 177, 261}) {
         shape = launch_shape(17 * 64, routes, routes, 1, 128, 16, false, 256, 32, 0, false, false);
         for (unsigned active : {1u, (routes + 1) / 2, routes}) {
@@ -940,6 +996,49 @@ static void sums() {
     equal("token_sum", o.read(), {bf16(1.f), bf16(0.f)});
     check(sum_routes(r.ptr, s.ptr, o.ptr, 1, 3, 2, nullptr));
     equal("token_sum_shared", o.read(), {bf16(0.f), bf16(2.f)});
+    // Invariant check (already grid-stride on master): verify sum_kernel covers every element when clamped to 1 block.
+    constexpr int stride_tokens = 3, stride_top = 2, stride_width = 130;
+    std::vector<uint16_t> sr(stride_tokens * stride_top * stride_width), want(stride_tokens * stride_width);
+    for (int t = 0; t < stride_tokens; ++t) for (int c = 0; c < stride_width; ++c) {
+        float a = float((t * 17 + c) % 13 - 6) * 0.25f, b = float((t * 7 + c * 3) % 11 - 5) * 0.5f;
+        sr[(t * stride_top + 0) * stride_width + c] = bf16(a);
+        sr[(t * stride_top + 1) * stride_width + c] = bf16(b);
+        want[t * stride_width + c] = bf16(a + b);
+    }
+    Buffer<uint16_t> dsr(sr), dso(std::vector<uint16_t>(want.size(), 0xdead));
+    hipLaunchKernelGGL(sum_kernel, dim3(1), dim3(128), 0, nullptr,
+                       dsr.ptr, static_cast<const uint16_t*>(nullptr), dso.ptr,
+                       int64_t(want.size()), stride_top, stride_width);
+    check(hipGetLastError());
+    equal("token_sum_grid_stride", dso.read(), want);
+}
+
+static void refuse_grid_overflow() {
+    // Tiny valid DUMP buffers so an unguarded ROCm 7.1 wrapped launch (33,554,433 * 128 == 128 mod 2^32)
+    // executes one block and fails the refusal check cleanly instead of faulting the device.
+    Buffer<int32_t> w(std::vector<int32_t>(32, 0)), perm({0}), rates({0, 1});
+    Buffer<int16_t> seed(std::vector<int16_t>(64, 0));
+    Buffer<int64_t> pos({0, 32});
+    Buffer<uint8_t> tab(std::vector<uint8_t>(1024, 0)), out(std::vector<uint8_t>(64 * 16, 0xad));
+    Params p{};
+    p.words = w.ptr; p.kperm = perm.ptr; p.rate_offsets = rates.ptr; p.seeds = seed.ptr; p.expert_offsets = pos.ptr;
+    p.tables = tab.ptr; p.dump = out.ptr;
+    p.experts = p.table_experts = p.top_k = p.groups = 1; p.rows = 64; p.window = 10;
+    int bytes = lds_bytes(10, 1, gfx1151, true);
+    constexpr unsigned max_blocks = UINT32_MAX / 128u;
+    auto expect_invalid = [&](const char* label, LaunchShape bad) {
+        auto status = launch(p, 1, 1, true, nullptr, bad, bytes);
+        if (status != hipErrorInvalidConfiguration) {
+            if (status == hipSuccess) (void)hipDeviceSynchronize();
+            std::fprintf(stderr, "FAIL %s: got %s expected hipErrorInvalidConfiguration\n",
+                         label, hipGetErrorName(status));
+            std::exit(1);
+        }
+    };
+    expect_invalid("w4a8_blocks_wrap_1", {1, 1, 128, 32, 1, 1, max_blocks + 2});
+    expect_invalid("w4a8_blocks_wrap_0", {1, 1, 128, 32, 1, 1, max_blocks + 1});
+    expect_invalid("w4a8_items_over_limit", launch_shape(64, 0, int(max_blocks + 1), 1, 1, 0, true, 128, 32, bytes, gfx1151, false));
+    expect_invalid("w4a8_items_gt_blocks", {1, 1, 128, 32, 2, 2, 1});
 }
 
 int main() {
@@ -1026,6 +1125,7 @@ int main() {
     exercise_paired_collapse(paired_width_boundary(gfx1151));
     fp8_products();
     sums();
+    refuse_grid_overflow();
     std::printf("PASS exact_comparisons=%zu banded_comparisons=%zu peak_bf16_ulps=%d\n",
                 exact_comparisons, banded_comparisons, peak_bf16_ulps);
 }

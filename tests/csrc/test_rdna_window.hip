@@ -338,6 +338,19 @@ static void sums() {
         std::fill_n(want.begin(), width, bf16(add ? -1 : 0));
         equal("ordered sum", out.read(want.size()), want);
     }
+    // Exercise grid-stride sum_kernel when gridDim.x < ceil(count / threads).
+    constexpr int stride_tokens = 3, stride_top = 2, stride_width = 130;
+    std::vector<uint16_t> sr(stride_tokens * stride_top * stride_width), swant(stride_tokens * stride_width);
+    for (int t = 0; t < stride_tokens; ++t) for (int c = 0; c < stride_width; ++c) {
+        float a = float((t * 17 + c) % 13 - 6) * 0.25f, b = float((t * 7 + c * 3) % 11 - 5) * 0.5f;
+        sr[(t * stride_top + 0) * stride_width + c] = bf16(a);
+        sr[(t * stride_top + 1) * stride_width + c] = bf16(b);
+        swant[t * stride_width + c] = bf16(a + b);
+    }
+    Device<uint16_t> dsr(sr), dso(std::vector<uint16_t>(swant.size(), 0xdead));
+    sum_kernel<<<1, threads>>>(dsr.p, nullptr, dso.p, int64_t(swant.size()), stride_width, stride_top);
+    hip(hipGetLastError());
+    equal("grid-stride sum", dso.read(swant.size()), swant);
 }
 
 template<bool Fold> __global__ void probe(const Code* a, const Code* b, float* out) {
@@ -441,6 +454,12 @@ static void hardware() {
 #endif
 
 int main() {
+    static_assert(sum_grid_x(0, INT32_MAX) == 0u && sum_grid_x(1, 0) == 0u);
+    static_assert(sum_grid_x(1, INT32_MAX) == 1u && sum_grid_x(128, INT32_MAX) == 1u && sum_grid_x(129, INT32_MAX) == 2u);
+    static_assert(sum_grid_x(33'554'431LL * 128, INT32_MAX) == 33'554'431u);
+    static_assert(sum_grid_x(33'554'431LL * 128 + 1, INT32_MAX) == 33'554'431u);
+    static_assert(sum_grid_x(int64_t(INT32_MAX) * 128, INT32_MAX) == 33'554'431u);
+    static_assert(sum_grid_x(33'554'431LL * 128, 1000) == 1000u);
     banks<0, 11>(); banks<0, 12>(); banks<1, 11>(); banks<1, 12>(); banks<2, 11>(); banks<2, 12>();
     host_checks<10>(); host_checks<11>(); host_checks<12>(); host_checks<13>(); host_checks<14>();
 #ifdef __HIPCC__
