@@ -71,6 +71,12 @@ def test_t2_dense_serving_bytes_and_replay(monkeypatch, roles, tp):
         pair = (("tessera::fused_window_dense_e2m1_t2", "native_fused_window_dense_e2m1_t2") if t2 else
                 (dense.GEMM_SYMBOL, telemetry.DECODER_NATIVE_FUSED_WINDOW_DENSE_E2M1))
         digest = compare_forwards(layer, operator, pair, cols, lambda x: method.apply(layer, x), reference)
+        run = torch.compile(method.apply, backend="eager", fullgraph=True, dynamic=True)
+        for m in (3, 7):
+            x = torch.randn(m, cols, generator=torch.Generator().manual_seed(m)).bfloat16().cuda()
+            compiled = run(layer, x)
+            assert torch.equal(compiled, method.apply(layer, x))
+            assert torch.equal(compiled, reference(x))
         print(f"dense roles={len(roles)} tp={tp} {operator} resident={measured[-1]} weights={weight_tables[-1]} output_sha256={digest}")
     assert weight_tables[0] == weight_tables[1] == measured[1]
     assert measured[0] - measured[1] == 4
@@ -108,6 +114,8 @@ def test_t2_routed_serving_bytes_and_replay(monkeypatch):
         t2 = operator == NVFP4_T2
         layer = _layer()
         layer.moe_config.experts_per_token = 1
+        layer.moe_config.dp_size = layer.moe_config.pcp_size = 1
+        layer.moe_config.is_sequence_parallel = False
         method = route.build_tessera_nvfp4_moe_method(
             dict(scheme, activation_contract=operator), "model.mlp.experts", MODE_RESIDENT, layer)
         with torch.device("cuda"):
@@ -152,6 +160,35 @@ def test_t2_routed_serving_bytes_and_replay(monkeypatch):
     quantize = window.quantize_t2
     x = torch.randn(9, HIDDEN, generator=torch.Generator().manual_seed(2229)).bfloat16().cuda()
     expected = direct(x)
+    from types import SimpleNamespace
+    from vllm import envs, forward_context
+
+    padding = torch.arange(len(x), device=x.device) % 2 == 0
+    with monkeypatch.context() as patch:
+        patch.setattr(forward_context, "_forward_context", SimpleNamespace(is_padding=padding))
+        patch.setattr(envs, "VLLM_MOE_SKIP_PADDING", False)
+        padding.fill_(True)
+        served = run(x)
+        assert torch.equal(served, expected), "stale is_padding changed active WINDOW rows"
+        patch.setattr(envs, "VLLM_MOE_SKIP_PADDING", True)
+        padding[1::2] = False
+        served = run(x)
+        assert torch.equal(served[~padding], expected[~padding])
+        assert served[padding].count_nonzero() == 0, "padded expert rows contributed to the output"
+        capture_input = x.clone()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            replay = run(capture_input)
+        padding.logical_not_()
+        capture_input.masked_fill_(padding[:, None], torch.nan)
+        graph.replay()
+        assert torch.equal(replay[~padding], expected[~padding])
+        assert replay[padding].count_nonzero() == 0
+        for invalid in (padding[:1], padding[:-1], padding[:, None], padding.int(),
+                        padding.cpu(), padding.repeat_interleave(2)[::2], True):
+            patch.setattr(forward_context._forward_context, "is_padding", invalid)
+            with pytest.raises(ValueError, match="is_padding"):
+                run(x)
     for stage in (0, 1):
         calls = []
 

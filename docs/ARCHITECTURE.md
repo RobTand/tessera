@@ -832,6 +832,15 @@ For 128+128 at one and four requests, candidate TTFT exceeded the slower Wave 6 
 The Wave 6 serves differed by 1.11 and 3.03 ms, respectively. One batch per cell cannot resolve a serving regression at that scale.
 The earlier Wave 6 serve beat the candidate on tokens per joule in all four batches. The cause of the served decode output differences remains unknown. [Wave 7 measurements and verification](measurements/2026-12-02-nvfp4-wave7-prefill-gb10.md#measurements-after-the-driver-update)
 
+Dense WINDOW NVFP4 loads its native libraries during weight preparation.
+Each dense layer exposes one functional Torch operator for its activation contract.
+The operator quantizes the input once and writes each role into its output columns.
+Its fake implementation preserves the symbolic token count during compilation.
+
+Routed WINDOW NVFP4 T2 uses the runtime mask only when `VLLM_MOE_SKIP_PADDING` is enabled and expert rows retain local token order.
+The mask must contain one contiguous boolean entry per input row on the input device.
+Padded rows still execute on expert 0 with zero activations and zero routing weights. Active rows retain the native finiteness check.
+
 ### Stock-layout NVFP4 routed serving
 
 The general vLLM plugin installs the T2 adapter on the inspected IMG-N weight converter.
@@ -843,7 +852,8 @@ Ineligible layers use the original stock converter with their original parameter
 
 The routed operator is `tessera::stock_nvfp4_routed_moe_t2`.
 Its decoder is `stock_nvfp4_multi_term_t2`. It uses two `e2m1_group16_ue4m3_dynamic_t2` terms.
-The forward uses the router's weights, indices and device padding mask on the current stream.
+Stock NVFP4 T2 uses the same validated runtime mask as WINDOW T2 when `VLLM_MOE_SKIP_PADDING` is enabled.
+The forward uses the router's weights and indices on the current stream.
 The stock NVFP4 T2 adapter and all native `tessera_activation_v1` two-term routes share the inspected IMG-N `ShortConv.forward_cuda` guard.
 During profiling, the guard copies returned states into the caller's output. During serving, ShortConv writes that output directly.
 

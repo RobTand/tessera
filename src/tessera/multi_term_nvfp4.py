@@ -3,6 +3,7 @@
 import torch
 
 from .alphabet import E2M1_VALUES
+from .serving.padding_mask import validate_padding
 from .serving.nvfp4_quant import (ROUTE_CAPACITIES as _CAPACITIES, extension as _extension,
                                   quantize_nvfp4_multi_term_cuda, require_input as _input,
                                   require_terms as _terms)
@@ -15,16 +16,6 @@ def packed_terms(num_terms, routes):
     """Return the term count that fits one tile at this expert's route count."""
     _terms(num_terms)
     return num_terms if routes <= _CAPACITIES[num_terms - 1] else 1
-
-
-def _padding(is_padding, rows, device):
-    if is_padding is None:
-        return None
-    if (not isinstance(is_padding, torch.Tensor) or is_padding.ndim != 1
-            or is_padding.shape[0] != rows or is_padding.dtype != torch.bool
-            or not is_padding.is_contiguous() or is_padding.device != device):
-        raise ValueError("is_padding must be a contiguous bool tensor of shape [rows] on the x device")
-    return is_padding
 
 
 def _activation(activation):
@@ -170,7 +161,7 @@ def _validate_routed_moe(
     m, k = x.shape
     if m > 65535:
         raise ValueError("m must be <= 65535")
-    pad = _padding(is_padding, m, x.device)
+    pad = validate_padding(is_padding, m, x.device)
     counter = _call_counter(call_counter, x.device)
     if (topk_ids.ndim != 2 or topk_ids.shape[0] != m or topk_ids.shape[1] < 1
             or topk_ids.dtype not in (torch.int32, torch.int64) or not topk_ids.is_contiguous()

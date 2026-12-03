@@ -72,7 +72,8 @@ def test_stock_conversion_decision(change, monkeypatch):
         assert binding is None
 
 
-def test_installed_method_runs_original_converter_once(monkeypatch, tmp_path, caplog):
+@pytest.fixture
+def stock_interface(monkeypatch, tmp_path):
     import hashlib
     import sys
     from types import ModuleType
@@ -118,6 +119,13 @@ def test_installed_method_runs_original_converter_once(monkeypatch, tmp_path, ca
     from tessera.serving import short_conv_profile
     monkeypatch.setattr(short_conv_profile, "_DIGEST", digest)
     monkeypatch.setitem(sys.modules, modules[3].__name__, modules[3])
+    return Stock, layer, conv, path
+
+
+def test_installed_method_runs_original_converter_once(stock_interface, monkeypatch, caplog):
+    from tessera.serving import stock_nvfp4_t2 as adapter
+
+    Stock, layer, conv, path = stock_interface
     assert adapter.install()
     installed = Stock.process_weights_after_loading
     assert adapter.install() and Stock.process_weights_after_loading is installed
@@ -141,3 +149,58 @@ def test_installed_method_runs_original_converter_once(monkeypatch, tmp_path, ca
     path.write_bytes(b"replaced stock binary")
     assert not adapter.install()
     assert "no inspected interface matches" in caplog.text
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 1),
+    reason="requires GB10 SM121 NVFP4 MMA"))])
+def test_stock_runtime_padding(stock_interface, monkeypatch, device):
+    import sys
+    from tessera.serving import stock_nvfp4_native as native, stock_nvfp4_t2 as adapter
+
+    Stock, layer, _, _ = stock_interface
+    mask = torch.ones(3, device=device, dtype=torch.bool)
+    context = SimpleNamespace(is_padding=mask)
+    envs = SimpleNamespace(VLLM_MOE_SKIP_PADDING=False)
+    monkeypatch.setitem(sys.modules, "vllm", SimpleNamespace(envs=envs))
+    monkeypatch.setitem(sys.modules, "vllm.forward_context", SimpleNamespace(
+        get_forward_context=lambda: context, is_forward_context_available=lambda: True))
+    x = torch.ones(3, 64, device=device, dtype=torch.bfloat16)
+    ids = torch.zeros(3, 1, device=device, dtype=torch.int32)
+    weights = torch.ones_like(ids, dtype=torch.float32)
+
+    def planes(rows):
+        return (x.new_full((1, rows, 32), 0x22, dtype=torch.uint8),
+                x.new_full((1, rows, 4), 0x38, dtype=torch.uint8),
+                x.new_ones(1, dtype=torch.float32)[:, None].expand(1, rows))
+
+    binding = adapter.Binding(planes(128), planes(64), mask[:0], ids.new_empty(0, dtype=torch.int64))
+    monkeypatch.setattr(adapter, "prepare", lambda *_: binding)
+    if device == "cuda":
+        native.bind(x.device)
+    else:
+        # The CPU boundary returns the exact mask that would reach the CUDA kernel.
+        monkeypatch.setattr(native, "run", lambda x, ids, weights, w13, w2, pad, calls, stages: pad)
+    assert adapter.install()
+    method = Stock()
+    method.moe = SimpleNamespace(dp_size=1, pcp_size=1, is_sequence_parallel=False)
+    method.process_weights_after_loading(layer)
+
+    def serve():
+        return method.apply(layer, x, weights, ids, None, None)
+
+    if device == "cpu":
+        assert serve() is binding.no_padding, "stock T2 passed stale is_padding to the kernel"
+    else:
+        expected = native.run(x, ids, weights, binding.w13, binding.w2, binding.no_padding, binding.calls, None)
+        assert expected.isfinite().all() and expected.any(dim=1).all()
+        served = serve()
+        assert torch.equal(served, expected), "stock T2 zeroed active rows with VLLM_MOE_SKIP_PADDING=0"
+    envs.VLLM_MOE_SKIP_PADDING = True
+    mask[1] = False
+    served = serve()
+    if device == "cpu":
+        assert torch.equal(served, mask)
+    else:
+        assert torch.equal(served[~mask], expected[~mask])
+        assert served[mask].count_nonzero() == 0

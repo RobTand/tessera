@@ -21,7 +21,8 @@ from .short_conv_profile import install_short_conv_profile_output
 from .scheme import MODES
 from .residency import layer_resident_tensors
 from ..kernel_a4 import a4_quantize_activation
-from ..routed_fused_e2m1 import dense_forward_quantized, dense_forward_quantized_t2, prepare_dense_roles
+from ..routed_fused_e2m1 import (DenseE2M1Role, DenseE2M1RoleT2, dense_forward_quantized,
+                                 dense_forward_quantized_t2, prepare_dense_roles)
 from .dispatch_spec import DENSE_WINDOW_NVFP4_T2
 from .scheme import (FUSED_WINDOW_DENSE_E2M1_SYMBOL, GROUP_SIZE, ROUTES, STRUCTURE_DENSE,
                      TESSERA_NVFP4, e2m1_shape_reason, launch_pairs,
@@ -91,6 +92,56 @@ def blocked_scales(plane: torch.Tensor) -> torch.Tensor:
                  .flatten()
 
 
+def _project(x, gs, rows, tile_words, slot_words, words, codes, init, has_init, plane, lut, scales, runs, desc):
+    y = x.new_empty((x.shape[0], sum(rows)), dtype=torch.bfloat16)
+    if not x.shape[0]:
+        return y
+    if gs is None:
+        from .nvfp4_quant import quantize_nvfp4_multi_term_cuda
+
+        quantized = quantize_nvfp4_multi_term_cuda(x.resolve_neg().contiguous(), 2)
+        forward = dense_forward_quantized_t2
+    else:
+        quantized = a4_quantize_activation(x.contiguous(), gs)
+        forward = dense_forward_quantized
+    first = 0
+    for i, width in enumerate(rows):
+        weights = dict(rows=width, cols=init[i].shape[1], words=words[i], codes=codes[i], init=init[i],
+                       has_init=has_init[i], plane=plane[i], lut=lut[i], runs=runs[i], desc=desc[i],
+                       tile_words=tile_words[i], slot_words=slot_words[i])
+        role = (DenseE2M1RoleT2(**weights, weight_global=scales[i]) if gs is None
+                else DenseE2M1Role(**weights, gs=gs, ratio=scales[i]))
+        forward(role, *quantized, out=y.narrow(1, first, width))
+        first += width
+    return y
+
+
+@torch.library.custom_op("tessera::fused_window_dense_e2m1", mutates_args=())
+def _dense(x: torch.Tensor, gs: torch.Tensor, rows: list[int], tile_words: list[int], slot_words: list[int],
+           words: list[torch.Tensor], codes: list[torch.Tensor], init: list[torch.Tensor], has_init: list[torch.Tensor],
+           plane: list[torch.Tensor], lut: list[torch.Tensor], ratios: list[torch.Tensor],
+           runs: list[torch.Tensor], desc: list[torch.Tensor]) -> torch.Tensor:
+    return _project(x, gs, rows, tile_words, slot_words, words, codes, init, has_init, plane, lut, ratios, runs, desc)
+
+
+@torch.library.custom_op(DENSE_WINDOW_NVFP4_T2[0], mutates_args=())
+def _dense_t2(x: torch.Tensor, rows: list[int], tile_words: list[int], slot_words: list[int],
+              words: list[torch.Tensor], codes: list[torch.Tensor], init: list[torch.Tensor], has_init: list[torch.Tensor],
+              plane: list[torch.Tensor], lut: list[torch.Tensor], globals_: list[torch.Tensor],
+              runs: list[torch.Tensor], desc: list[torch.Tensor]) -> torch.Tensor:
+    return _project(x, None, rows, tile_words, slot_words, words, codes, init, has_init, plane, lut, globals_, runs, desc)
+
+
+@_dense.register_fake
+def _dense_fake(x, gs, rows, *args):
+    return x.new_empty((x.shape[0], sum(rows)), dtype=torch.bfloat16)
+
+
+@_dense_t2.register_fake
+def _dense_t2_fake(x, rows, *args):
+    return x.new_empty((x.shape[0], sum(rows)), dtype=torch.bfloat16)
+
+
 def build_tessera_nvfp4_method(scheme, prefix: str, mode: str):
     """Construct the vLLM linear method serving a Tessera NVFP4 module.
 
@@ -106,7 +157,6 @@ def build_tessera_nvfp4_method(scheme, prefix: str, mode: str):
         raise ValueError(f"{prefix}: the NVFP4 route serves {TESSERA_NVFP4}, not {declared['family']}")
     operator = declared["activation_contract"]
     two_term = window_nvfp4_two_term(declared, prefix, mode)
-    forward = dense_forward_quantized_t2 if two_term else dense_forward_quantized
     columns, wire_bytes = declared["columns"], declared["wire_bytes"]
     assert columns % GROUP_SIZE == 0
 
@@ -207,19 +257,13 @@ def build_tessera_nvfp4_method(scheme, prefix: str, mode: str):
             x2 = x.reshape(-1, orig[-1])
             if x2.dtype != torch.bfloat16:
                 x2 = x2.to(torch.bfloat16)
-            y = torch.empty((int(x2.shape[0]), layer.tessera_rows),
-                            dtype=torch.bfloat16, device=x2.device)
-            if x2.shape[0]:
-                if two_term:
-                    from .nvfp4_quant import quantize_nvfp4_multi_term_cuda
-
-                    quantized = quantize_nvfp4_multi_term_cuda(x2.resolve_neg().contiguous(), 2)
-                else:
-                    quantized = a4_quantize_activation(x2.contiguous(), layer.tessera_a4_roles[0].gs)
-                first = 0
-                for role in layer.tessera_a4_roles:
-                    forward(role, *quantized, out=y[:, first:first + role.rows])
-                    first += role.rows
+            roles = layer.tessera_a4_roles
+            operands = ([r.rows for r in roles], [r.tile_words for r in roles], [r.slot_words for r in roles],
+                        [r.words for r in roles], [r.codes for r in roles], [r.init for r in roles],
+                        [r.has_init for r in roles], [r.plane for r in roles], [r.lut for r in roles],
+                        [r.weight_global if two_term else r.ratio for r in roles],
+                        [r.runs for r in roles], [r.desc for r in roles])
+            y = _dense_t2(x2, *operands) if two_term else _dense(x2, roles[0].gs, *operands)
             symbol = getattr(layer, "tessera_symbol", GEMM_SYMBOL)
             try:
                 emit_route(
