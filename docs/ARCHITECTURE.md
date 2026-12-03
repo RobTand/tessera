@@ -123,7 +123,7 @@ Re-stamped 2026-11-17T12:42:09Z for retained native library loading.
 Set loads native extensions without compilation, locks or directory creation.
 Triton still compiles. This identity record covers native extension libraries only.
 The routed, E2M1, window-GEMV, register-direct and two-term FP8 loaders can load retained libraries.
-The MLA-prefill, mHC, multi-term NVFP4, RDNA quant and RDNA window loaders refuse builds in retained mode.
+The MLA-prefill, mHC, multi-term NVFP4, RDNA quant, RDNA window and sm86 register-direct loaders refuse builds in retained mode.
 Missing libraries, wrong platforms and raw SHA-256 mismatches refuse before loading.
 The shipped inode reader checks executable mappings. Retained mode also works from the wheel.
 `NATIVE_LIBRARY_RECORD_DIR` names an existing writable directory outside the build tree.
