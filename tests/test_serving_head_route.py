@@ -5,13 +5,8 @@ the family's dense method.  vLLM calls that method on the head exactly as it
 calls it on a Linear, but positionally from ``VocabParallelEmbedding``:
 ``create_weights(layer, embedding_dim, [num_embeddings_per_partition],
 embedding_dim, num_embeddings_padded, params_dtype=..., weight_loader=...)``.
-These tests drive that call on a head-shaped layer with a real E4M3 wire, at
-one rank and at each rank of two, and compare every rank's logits against the
-stock pair's product over that rank's vocabulary rows.
-
-The layer is a stand-in carrying what ``ParallelLMHead`` has set when it asks
-for a method: its TP coordinates and its vocabulary geometry, and no
-``prefix``.  The vLLM classes are stubbed as in ``test_serving_fp8_route``.
+The T8 tests use a head-shaped layer and the stock FP8 product. The T16
+and T4 tests use vLLM's head constructor and weight loader on both TP2 ranks.
 """
 from __future__ import annotations
 
@@ -19,6 +14,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
+from _nvfp4_stock import stock_w4a4_product
 from serving_fp8_route_support import (_LAST_A, _encode_module, _install_vllm_stubs,  # noqa: E402
                                     _reference_fp8_quant, requires_cuda)
 from tessera.serving import lane as serving_lane                     # noqa: E402
@@ -105,3 +101,71 @@ def test_the_route_trace_names_the_head(monkeypatch):
     record = read_route(head)
     assert record is not None and record["state"] == "served" and record["kind"] == "dense"
     assert record["policy"] == f"{TESSERA_FP8}:{MODE_RESIDENT}"
+
+
+@requires_cuda
+@pytest.mark.parametrize(("family", "grid_name"), [("TESSERA_BF16", "BF16"),
+                                                   ("TESSERA_NVFP4", "E2M1x2")])
+def test_vllm_head_loads_and_projects_both_vocab_shards(monkeypatch, family, grid_name):
+    """Use vLLM's head constructor, weight loader and bias shard on each TP2 rank."""
+    from dataclasses import asdict
+    from types import SimpleNamespace
+
+    if torch.cuda.get_device_capability() != (12, 1):
+        pytest.skip("the native vocab-head integration runs on SM121")
+    from vllm.distributed import parallel_state
+    from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
+
+    from tessera import alphabet, export, fused, stock
+    from tessera.unit_artifact import read_unit_artifact
+
+    vocab, cols = 256, 256
+    grid = alphabet.grid_for_name(grid_name)
+    recipe = export.served_recipe(grid, 768)
+    weights = torch.randn(vocab, cols, device="cuda",
+                          generator=torch.Generator(device="cuda").manual_seed(1334))
+    encoded, unit, forests = export.encode_linear_planes(
+        weights, grid=grid, q256=768, name="lm_head", verify=False, **asdict(recipe))
+    wire = fused.pack_fused([("lm_head", vocab, encoded.blob)])
+    scheme = dict(family=family, grid=grid_name, body="WINDOW", plane=recipe.scale_plane.name,
+                  q256=768, rows=vocab, columns=cols, roles=[["lm_head", vocab]], wire_bytes=len(wire))
+    monkeypatch.setenv(TESSERA_MODE_ENV, MODE_RESIDENT)
+
+    def get_quant_method(layer, prefix):
+        assert prefix == PREFIX
+        return build_tessera_head_method(scheme, prefix, MODE_RESIDENT, layer)
+
+    config = SimpleNamespace(online_quantization_config=None, get_quant_method=get_quant_method)
+
+    x = weights.new_zeros((3, cols), dtype=torch.bfloat16)
+    x[0, 0], x[1, -1] = 3, -3
+    x[2, 0], x[2, 1] = 3.125, 0.8125  # Both round in the same FP4 block.
+    reference = read_unit_artifact(encoded.blob, device="cuda")
+    unquantized = (x.double() @ reference.double().T).bfloat16()
+    logits = unquantized
+    if family == "TESSERA_NVFP4":
+        input_global_scale = weights.new_tensor([2.0])
+        tile = stock.materialize_stock(unit, forests, export.DEFAULT_CODE)
+        epilogue = 1 / (input_global_scale * tile["weight_global_scale"].to(input_global_scale))
+        logits = stock_w4a4_product(x, input_global_scale, tile["weight_packed"],
+                                    tile["weight_scale"], epilogue)
+    bias = torch.linspace(-1, 1, vocab, dtype=torch.bfloat16, device="cuda")
+    for rank in (0, 1):
+        monkeypatch.setattr(parallel_state, "_TP", SimpleNamespace(rank_in_group=rank, world_size=2))
+        head = ParallelLMHead(vocab, cols, bias=True, params_dtype=torch.bfloat16,
+                              quant_config=config, prefix=PREFIX).cuda()
+        head.weight_loader(head.wire_bytes, torch.frombuffer(bytearray(wire), dtype=torch.uint8))
+        head.weight_loader(head.bias, bias)
+        if family == "TESSERA_NVFP4":
+            head.weight_loader(head.trellis_input_global_scale, input_global_scale)
+        method = head.quant_method
+        method.process_weights_after_loading(head)
+        local = slice(rank * vocab // 2, (rank + 1) * vocab // 2)
+        if family == "TESSERA_NVFP4":
+            assert not torch.equal(logits[2, local], unquantized[2, local])
+        for m in (1, 2, 3):
+            for local_bias in (None, head.bias):
+                got = method.apply(head, x[:m], bias=local_bias)
+                want = logits[:m, local] if local_bias is None else (logits + bias)[:m, local]
+                assert got.dtype == torch.bfloat16
+                assert torch.equal(got, want)
