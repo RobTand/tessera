@@ -10,6 +10,7 @@ from dataclasses import dataclass, fields
 import torch
 
 from .errors import GrammarError
+from .tensor_storage import require_physical
 from .kernel_a4 import _TRITON, _TL, require_native_fp4_mma, a4_quantize_activation
 
 
@@ -59,6 +60,7 @@ def _cpu_field(body, offset, width):
 def decode_wire_codes(unit):
     """Diagnostic only: stock-layout code and scale bytes, on CPU or CUDA."""
     if unit.body.device.type == "cuda":
+        require_physical(**dict(unit.named_tensors()))
         codes = torch.empty((unit.rows, unit.cols // 2), dtype=torch.uint8,
                             device=unit.body.device)
         scales = torch.empty((unit.rows, unit.cols // 16), dtype=torch.uint8,
@@ -219,6 +221,8 @@ class PreparedA4Wire:
         if not self.units:
             raise GrammarError("a packed A4 preparation needs at least one unit")
         self.unit = first = self.units[0]
+        for unit in self.units:
+            require_physical(**dict(unit.named_tensors()))
         for unit in self.units[1:]:
             if (unit.rows, unit.cols, unit.body_kind, unit.memory, unit.window_bits, unit.layout) != (first.rows, first.cols, first.body_kind, first.memory, first.window_bits, first.layout):
                 raise GrammarError("expert packed layouts differ")
@@ -247,6 +251,7 @@ class PreparedA4Wire:
         if not grouped and len(self.units) != 1:
             raise GrammarError("a dense packed A4 launch needs exactly one unit")
         if grouped:
+            require_physical(expert_offsets=expert_offsets, route_ids=route_ids)
             if expert_offsets.numel() != len(self.units) + 1 or route_ids.numel() != num_routes:
                 raise GrammarError("dispatch shapes do not match the expert and route axes")
             if expert_offsets.dtype != torch.int32 or route_ids.dtype != torch.int32 or expert_offsets.device != x.device or route_ids.device != x.device:

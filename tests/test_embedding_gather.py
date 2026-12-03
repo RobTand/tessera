@@ -302,3 +302,14 @@ def test_rank_receipt_and_method_replay(resident_config, paired_wire, index, sta
                 backing.copy_(-source.flip([0]).transpose(0, 1))
                 graph.replay()
                 assert torch.equal(result.cpu(), expected(known.flip([0])))
+
+
+@pytest.mark.parametrize("options", [
+    ("--encode-dense-only",),
+    ("--dense-cache", "unused/manifest.json"),
+])
+def test_dense_handoff_refuses_quantized_embedding(tmp_path, monkeypatch, options):
+    with pytest.raises(SystemExit, match="embedding_gather.*dense handoff"):
+        export_vocab(tmp_path, monkeypatch, {KEY: {"grid": "E4M3", "q256": 960},
+                                             "lm_head.weight": "PASSTHROUGH"}, options=options)
+    assert not (tmp_path / "out").exists()

@@ -20,6 +20,8 @@ Use the pinned image for these CUDA tests.
 """
 from __future__ import annotations
 
+from dataclasses import replace
+
 import torch
 
 import pytest
@@ -217,3 +219,32 @@ def test_scratch_reuse_leaves_written_experts_untouched():
     for field in axis._FIELDS:
         assert bool(torch.equal(snapshot[field], axis._planes[field][0])), \
             f"{field}: scratch reuse mutated an expert already written"
+
+
+@cuda
+def test_incremental_axis_refuses_before_first_field_copy():
+    unit = _unit()
+    axis = A4ExpertAxis(2)
+    axis.put(0, unit)
+    for _, tensor in axis.named_tensors():
+        tensor[1].fill_(73)
+    for field in axis._FIELDS:
+        flagged = replace(unit, **{field: getattr(unit, field)._neg_view()})
+        with pytest.raises(GrammarError, match=field + ".*neg"):
+            axis.put(1, flagged)
+        for _, tensor in axis.named_tensors():
+            assert bool((tensor[1] == 73).all())
+    axis.put(1, unit)
+    assert torch.equal(axis.finish().code_nibbles[1], unit.code_nibbles)
+
+
+@cuda
+def test_incremental_axis_refuses_flagged_joined_lut():
+    unit = _unit()
+    axis = A4ExpertAxis(1)
+    axis.put(0, unit)
+    table = torch.full_like(unit.lut_bytes, 73)
+    axis.set_lut_bytes(0, table)
+    with pytest.raises(GrammarError, match="lut_bytes.*neg"):
+        axis.set_lut_bytes(0, table._neg_view())
+    assert torch.equal(axis.finish().lut_bytes[0], table)

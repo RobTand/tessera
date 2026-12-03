@@ -27817,6 +27817,10 @@
         "state": "CLOSED",
         "title": "[P1] Forest partition selection compares representatives that the emitted trees cannot use"
       },
+      "2239": {
+        "state": "OPEN",
+        "title": "[P2] Migrate src/tessera/_dev/source_dependencies.py AST scanner to Rust (tessera-srcdeps-rs)"
+      },
       "224": {
         "state": "CLOSED",
         "title": "[P1] Plane promotion accepts invalid KL/GLM evidence and allows weakening the pinned GLM bar"

@@ -55,6 +55,9 @@ SHAPES = (("routed", "gate_up", 1024, 4096, 0),
           ("dense", "o_proj", 4096, 4096, 2),
           ("dense", "q_b", 8192, 1536, 2))
 GRID_OWNER = "prismaquant.tessera_menu.menu_families; tessera_formats.family_q256_bounds/realisable_rungs(step_q256=1); tessera.alphabet.SERIALISABLE_GRIDS"
+ACTIVATION_CONTRACT = "e2m1_group16_ue4m3_static; BF16 inputs, fixed static global448*6/3, native quantizer"
+PAIRED_SEEDS = "fixed full-shape weight and activation seeds independent of rung; identical routing IDs and uniform weights1/8"
+TIMING_STATISTIC = "mean of forward and reverse pass medians; graph replay with event fallback recorded"
 
 
 def dump(path, value):
@@ -388,13 +391,13 @@ def run_gpu(args, grid):
             "architecture": f"sm_{props.major}{props.minor}", "library": "native_packed" if args.packed_reader else "native_span2",
             "kernel_sha": source_sha, "library_sha256": None, "tessera_head": os.environ.get("TESSERA_HEAD"),
             "library_kind": "actual Triton compiled CUDA binary set, not an ELF extension",
-            "activation_contract": "e2m1_group16_ue4m3_static; BF16 inputs, fixed static global448*6/3, native quantizer",
+            "activation_contract": ACTIVATION_CONTRACT,
             "image": os.environ.get(CENSUS_IMAGE_ENV, os.environ.get("ORACLE_IMAGE")),
             "requested_image": os.environ.get("ORACLE_IMAGE"),
             "torch": torch.__version__, "host": os.environ.get("HOST_NAME"),
             "meta_schema": "tessera.geometry_meta.v2", "flux_job_id": os.environ.get("FLUX_JOB_ID"),
-            "paired_seed_contract": "fixed full-shape weight and activation seeds independent of rung; identical routing IDs and uniform weights1/8",
-            "statistic": "mean of forward and reverse pass medians; graph replay with event fallback recorded",
+            "paired_seed_contract": PAIRED_SEEDS,
+            "statistic": TIMING_STATISTIC,
             "cases": ",".join(f"q{q}" for q in args.qs), "ms": args.ms, "part": args.part,
             "recorded": recorded, "power_source": power.source, "envelope_w": 140,
             "execution_scope": "actual native span2 decoded projections; prepared routing, gate/up activation and route-weighted down; no complete served MoE or TP collective",
