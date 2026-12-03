@@ -7408,6 +7408,29 @@ wire.
 
 ### 3.6 The Triton kernel lane is the oracle side, and it may copy a strided activation
 
+Triton reads physical storage. The GEMV and GEMM oracles resolve the activation's lazy negative sign before launch.
+The fused LUT, TCQ and window encoders also give Triton the logical values of borrowed inputs.
+Window and A4 readers reject lazy negative packed metadata by field name.
+A4 checks the source fields before label conversion and device copies.
+Batch and incremental expert stacking check the same seven source planes before copying any field.
+The incremental axis also checks a joined LUT before replacing its slot.
+The five public window operators register a fallthrough for PyTorch's Negative dispatch key.
+Their opaque implementations receive the original views during full-graph execution.
+They resolve activations before casts, value tables before kernel reads, and row scales before multiplication.
+Direct FP8 tile decode also checks its packed code table.
+Selected-expert decode retains the groups it validates for every launch chunk.
+Wire packers check the destination against the original input views before word preparation.
+A destination may use a gap between strided input elements. It cannot overlap any occupied byte.
+They give Triton contiguous words, column offsets and permutations after the overlap check.
+Borrowed word buffers must include both slack words used by the final unaligned read.
+They reject a lazy negative destination even for an empty pack.
+They check reused word scratch before clearing or writing either buffer.
+The compact A4 loader checks all seven factory slots before it stages input bytes or writes any slot.
+The compact loader checks the sign of its scratch buffer before copying each source plane.
+Reused BODY and scale staging views must leave the cached byte-reversal index intact.
+The window destination must be disjoint from the bytes that either staging view will write. Each rate group writes its own slice, including padding.
+
+
 `tessera.kernel` is Tessera's own decode-in-the-mainloop kernel: the Triton
 GEMVs and the prefill `tessera_gemm`. It is the *oracle side* of the NVFP4
 port and not a serving lane -- `serving/ext.py` states that no tile-language

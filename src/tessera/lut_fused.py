@@ -474,8 +474,8 @@ def position_costs(targets: torch.Tensor, weights: torch.Tensor, table: torch.Te
     import triton
 
     kernels = _kernels()
-    s, w = targets.contiguous(), weights.contiguous()
-    tab, vals = table.contiguous(), values.contiguous()
+    s, w = targets.contiguous().resolve_neg(), weights.contiguous().resolve_neg()
+    tab, vals = table.contiguous().resolve_neg(), values.contiguous().resolve_neg()
     n, entries, trials = s.numel(), tab.numel(), vals.numel()
     if not 0 <= position < entries:
         raise ValueError(f"position {position} is not an entry of a {entries}-entry table")
@@ -534,13 +534,13 @@ def swap_passes_fused(targets: torch.Tensor, weights: torch.Tensor, table: torch
 
     kernels = _kernels()
     device = targets.device
-    s, w = targets.contiguous(), weights.contiguous()
+    s, w = targets.contiguous().resolve_neg(), weights.contiguous().resolve_neg()
     n = s.numel()
     plan = _plan(s)
     tile = _resolve_tile()
     first_byte = E4M3_NORMAL_BYTES[0]
 
-    grid = grid_values[first:last].contiguous()
+    grid = grid_values[first:last].contiguous().resolve_neg()
     tab = table.contiguous().clone()
     cand = (candidate_bytes - (first + first_byte)).to(torch.int32)
     inuse = torch.zeros(bracket, dtype=torch.int8, device=device)

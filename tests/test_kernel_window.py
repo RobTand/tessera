@@ -607,9 +607,12 @@ def test_gemv_launch_uses_only_live_k_chunks(monkeypatch, requested):
     kw = _kw()
     kernel = MagicMock()
     monkeypatch.setattr(kw, "_gemv_kernel", kernel)
-    x = torch.ones(1, 17)
-    kw._gemv_impl(x, None, None, None, None, None, torch.ones(16),
-                  16, 17, 14, 4, kb=16, split=requested)
+    rows, cols = 16, 17
+    unit = kw.prepare_window_values(torch.zeros(rows, cols, dtype=torch.uint8), (4,) * cols,
+                                    14, torch.ones(1 << 14), torch.ones(rows), device="cpu")
+    kw._gemv_impl(torch.ones(1, cols), unit.plane_words, unit.offsets, unit.rates,
+                  unit.initial, unit.value_table, unit.row_scale, rows, cols,
+                  unit.window_bits, unit.max_rate, kb=16, split=requested)
     assert kernel.__getitem__.call_args.args[0] == (1, 2)
 
 

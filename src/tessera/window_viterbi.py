@@ -718,10 +718,10 @@ class _WindowPlan:
                 self.wrows.copy_(weights.reshape(steps, arity, cols))
             self.table.copy_(vectors)
         else:
-            self.tuples = targets.float().reshape(steps, arity, cols).contiguous()
+            self.tuples = targets.float().reshape(steps, arity, cols).contiguous().resolve_neg()
             self.wrows = (None if weights is None else
-                          weights.float().reshape(steps, arity, cols).contiguous())
-            self.table = vectors.float().to(self.device).contiguous()
+                          weights.float().reshape(steps, arity, cols).contiguous().resolve_neg())
+            self.table = vectors.float().to(self.device).contiguous().resolve_neg()
 
     def one_batch(self):
         """Carry class minima between steps. Write full state costs once at the end."""
