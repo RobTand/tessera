@@ -10,7 +10,7 @@ import subprocess
 import pytest
 
 from tessera._dev.source_dependencies import (
-    RUST_SCANNER, _from_reply, _python_scan, _rust_scan, _Scanner, _scan_facts, scan_files)
+    RUST_SCANNER, _from_reply, _python_scan, _rust_binary, _rust_scan, _Scanner, _scan_facts, scan_files)
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -165,7 +165,7 @@ def _canonical(scanned):
 @_needs_rust
 def test_the_rust_scan_answers_this_repository_as_the_python_reference_does():
     modules, spellings = _repository_modules(ROOT)
-    reply = _rust_scan(os.environ[RUST_SCANNER], 'scan', ROOT, modules, spellings)
+    reply = _rust_scan(_rust_binary(), 'scan', ROOT, modules, spellings)
     assert 'declined' not in reply, reply.get('declined')
     rust, python = _canonical(_from_reply(reply, modules)), _canonical(
         _python_scan(ROOT, modules, spellings, lambda path: ast.parse(path.read_text())))
@@ -177,7 +177,7 @@ def test_the_rust_scan_answers_this_repository_as_the_python_reference_does():
 @_needs_rust
 def test_the_rust_scan_visits_this_repository_in_the_python_order():
     modules, spellings = _repository_modules(ROOT)
-    reply = _rust_scan(os.environ[RUST_SCANNER], 'facts', ROOT, modules, spellings)
+    reply = _rust_scan(_rust_binary(), 'facts', ROOT, modules, spellings)
     assert 'declined' not in reply, reply.get('declined')
     python = [_scan_facts(path, _Scanner.scan(ast.parse(path.read_text()), path, module))
               for path, module in modules.items()]

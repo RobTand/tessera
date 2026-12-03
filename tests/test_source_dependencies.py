@@ -27,6 +27,7 @@ plain reader must never become (#148).
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
 import os.path
 from pathlib import Path
@@ -34,8 +35,8 @@ from pathlib import Path
 import pytest
 
 from tessera._dev.source_dependencies import (
-    _MAX_LINK_DEPTH, RUST_SCANNER, FileScan, _from_reply, _python_scan, _rust_scan, _Scanner, _scan_facts,
-    file_imports, scan_files)
+    _MAX_LINK_DEPTH, RUST_SCANNER, RUST_SCANNER_SHA256, FileScan, _from_reply, _python_scan, _rust_binary,
+    _rust_scan, _Scanner, _scan_facts, file_imports, scan_files)
 
 #: A reader anchored with ``__file__``: its base does not depend on the process directory.
 _HERE = "from pathlib import Path\nHERE = Path(__file__).resolve().parent\n"
@@ -1541,11 +1542,11 @@ def _python_reference(root, modules, spellings):
 @_needs_rust
 def test_the_rust_scan_answers_adversarial_fixtures_as_python_does(fixture_tree):
     root, modules, spellings = fixture_tree
-    reply = _rust_scan(os.environ[RUST_SCANNER], "scan", root, modules, spellings)
+    reply = _rust_scan(_rust_binary(), "scan", root, modules, spellings)
     assert "declined" not in reply, reply.get("declined")
     python = _python_reference(root, modules, spellings)
     assert _from_reply(reply, modules) == python
-    facts = _rust_scan(os.environ[RUST_SCANNER], "facts", root, modules, spellings)
+    facts = _rust_scan(_rust_binary(), "facts", root, modules, spellings)
     assert facts["files"] == [_scan_facts(path, _Scanner.scan(ast.parse(path.read_text()), path, module))
                               for path, module in modules.items()]
     # The fixtures exercise each outcome, so agreement is not agreement on nothing.
@@ -1579,7 +1580,7 @@ def test_a_file_the_rust_scan_declines_is_answered_by_the_python_reference(tmp_p
     path = tmp_path / "deep.py"
     path.write_text(source)
     modules, spellings = {path: "deep"}, {"deep": [path]}
-    reply = _rust_scan(os.environ[RUST_SCANNER], "scan", tmp_path, modules, spellings)
+    reply = _rust_scan(_rust_binary(), "scan", tmp_path, modules, spellings)
     assert reason in reply["declined"][0][1]
 
     def outcome(scan):
@@ -1597,7 +1598,7 @@ def test_a_module_that_is_not_a_regular_file_is_left_to_the_python_reference(tmp
     path.mkdir()
     modules, spellings = {path: "package"}, {"package": [path]}
     assert "not a regular file" in _rust_scan(
-        os.environ[RUST_SCANNER], "scan", tmp_path, modules, spellings)["declined"][0][1]
+        _rust_binary(), "scan", tmp_path, modules, spellings)["declined"][0][1]
     with pytest.raises(IsADirectoryError):
         scan_files(tmp_path, modules, spellings, lambda p: ast.parse(p.read_text()))
 
@@ -1609,7 +1610,7 @@ def test_an_unreadable_file_is_left_to_the_python_reference(tmp_path):
     path.write_text("")
     path.chmod(0)
     modules, spellings = {path: "locked"}, {"locked": [path]}
-    assert "unreadable" in _rust_scan(os.environ[RUST_SCANNER], "scan", tmp_path, modules, spellings)["declined"][0][1]
+    assert "unreadable" in _rust_scan(_rust_binary(), "scan", tmp_path, modules, spellings)["declined"][0][1]
     with pytest.raises(PermissionError):
         scan_files(tmp_path, modules, spellings, lambda p: ast.parse(p.read_text()))
 
@@ -1621,6 +1622,7 @@ def _stub_scanner(tmp_path, monkeypatch, body):
     binary.write_text(f"#!/bin/sh\ncat >/dev/null\n{body}\n")
     binary.chmod(0o755)
     monkeypatch.setenv(RUST_SCANNER, str(binary))
+    monkeypatch.setenv(RUST_SCANNER_SHA256, hashlib.sha256(binary.read_bytes()).hexdigest())
     path = root / "a.py"
     path.write_text("from pathlib import Path\nopen(Path(__file__).parent / 'b')\n")
     return root, {path: "a"}, {"a": [path]}
@@ -1697,3 +1699,54 @@ def test_a_batch_the_rust_scanner_declines_is_scanned_by_the_python_reference(tm
     expected = _python_reference(root, modules, spellings)
     assert expected[path].found == {root / "b"}
     assert scan_files(root, modules, spellings, lambda p: ast.parse(p.read_text())) == expected
+
+
+_CONFIG_FAULTS = ["empty path", "blank path", "relative path", "bare name", "unnormalized path", "pin without path",
+                  "path without pin", "uppercase pin", "short pin", "final link", "parent link", "fifo", "directory",
+                  "not executable", "changed after pinning", "missing file"]
+
+
+@pytest.mark.parametrize("fault", _CONFIG_FAULTS)
+def test_a_faulty_rust_scanner_configuration_raises_before_any_scan(tmp_path, monkeypatch, fault):
+    root = tmp_path.resolve()
+    binary = root / "scanner"
+    binary.write_text("#!/bin/sh\ncat >/dev/null\necho '{\"version\": 1, \"files\": {}}'\n")
+    binary.chmod(0o755)
+    path, pin = str(binary), hashlib.sha256(binary.read_bytes()).hexdigest()
+    monkeypatch.chdir(root)
+    if fault == "final link":
+        (root / "link").symlink_to(binary)
+    elif fault == "parent link":
+        (root / "dir").symlink_to(root)
+    elif fault == "fifo":
+        os.mkfifo(root / "fifo")
+    elif fault == "not executable":
+        binary.chmod(0o644)
+    elif fault == "changed after pinning":
+        binary.write_text(binary.read_text() + "\n")
+    path = {"empty path": "", "blank path": "   ", "relative path": "scanner", "bare name": "sh",
+            "unnormalized path": f"{root}/x/../scanner", "pin without path": None, "final link": str(root / "link"),
+            "parent link": str(root / "dir/scanner"), "fifo": str(root / "fifo"), "directory": str(root),
+            "missing file": str(root / "missing")}.get(fault, path)
+    pin = {"path without pin": None, "uppercase pin": pin.upper(), "short pin": pin[:63]}.get(fault, pin)
+    for name, value in ((RUST_SCANNER, path), (RUST_SCANNER_SHA256, pin)):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+    with pytest.raises(RuntimeError, match=RUST_SCANNER):
+        scan_files(root, {}, {}, lambda p: pytest.fail("no file is scanned"))
+
+
+def test_the_verified_bytes_run_even_when_the_file_changes_after_verification(tmp_path, monkeypatch):
+    root, modules, spellings = _stub_scanner(tmp_path, monkeypatch, "true")
+    path = next(iter(modules))
+    _stub_scanner(tmp_path, monkeypatch, _reply_file(tmp_path, {"version": 1, "files": {str(path): _ROW}}))
+    import tessera._dev.source_dependencies as dependencies
+    sealed = dependencies._sealed
+
+    def swap_then_seal(content):
+        (root / "scanner").write_text("#!/bin/sh\nexit 7\n")
+        return sealed(content)
+    monkeypatch.setattr(dependencies, "_sealed", swap_then_seal)
+    assert scan_files(root, modules, spellings, ast.parse) == {path: FileScan(set(), False, False, [], False)}

@@ -21,8 +21,12 @@ The scanner refuses to follow it but reports an unplaced read (#338).
 from __future__ import annotations
 
 import ast
+import ctypes
+import fcntl
+import hashlib
 import json
 import os.path
+import stat
 import subprocess
 from collections import defaultdict, namedtuple
 from functools import cache
@@ -1227,8 +1231,9 @@ def file_imports(tree, path, root, *, executes_source=None, unnamed=None, scanne
 FileScan = namedtuple("FileScan", "found unknown unplaced unnamed executes")
 
 
-#: Names the ``tessera-srcdeps-rs`` binary (``rust/crates/tessera-srcdeps-rs``).
-RUST_SCANNER = "TESSERA_SRCDEPS_RS"
+#: The absolute path of the ``tessera-srcdeps-rs`` binary (``rust/crates/tessera-srcdeps-rs``),
+#: and the SHA-256 that pins it. Both are set or neither.
+RUST_SCANNER, RUST_SCANNER_SHA256 = "TESSERA_SRCDEPS_RS", "TESSERA_SRCDEPS_RS_SHA256"
 
 
 def scan_files(root, modules, spellings, parse):
@@ -1239,13 +1244,14 @@ def scan_files(root, modules, spellings, parse):
     one path. ``unnamed`` lists the lines of directory reads whose base
     nothing names.
 
-    When ``TESSERA_SRCDEPS_RS`` names the Rust port, it answers instead. It
-    reads each file as ``ast.parse(path.read_text())`` sees it, so *parse*
-    must be that. A batch it declines is scanned here; this implementation is
-    the reference it is tested against.
+    When ``TESSERA_SRCDEPS_RS`` names the Rust port, pinned by
+    ``TESSERA_SRCDEPS_RS_SHA256``, it answers instead. It reads each file as
+    ``ast.parse(path.read_text())`` sees it, so *parse* must be that. A batch
+    it declines is scanned here; this implementation is the reference it is
+    tested against. A configuration or reply fault raises; it never falls back.
     """
-    binary = os.environ.get(RUST_SCANNER)
-    reply = _rust_scan(binary, "scan", root, modules, spellings) if binary else None
+    binary = _rust_binary()
+    reply = _rust_scan(binary, "scan", root, modules, spellings) if binary is not None else None
     if reply is not None and "files" in reply:
         return _from_reply(reply, modules)
     return _python_scan(root, modules, spellings, parse)
@@ -1258,13 +1264,97 @@ def _from_reply(reply, modules):
             for path, scan in ((path, files[str(path)]) for path in modules)}
 
 
+def _rust_binary():
+    """The verified bytes of the binary the environment pins, or None when it names none.
+
+    The path must be absolute and normalized, and no component of it may be a
+    link: each directory is opened from the one before with ``O_NOFOLLOW``.
+    The file must be regular and executable by this process, and the bytes
+    read once from that descriptor must hash to the pin.
+    """
+    path, pin = os.environ.get(RUST_SCANNER), os.environ.get(RUST_SCANNER_SHA256)
+    if path is None and pin is None:
+        return None
+    if not path or not path.strip() or not os.path.isabs(path) or os.path.normpath(path) != path:
+        raise _refused(f"{path!r} is not an absolute, normalized path")
+    if pin is None or len(pin) != 64 or not set(pin) <= set("0123456789abcdef"):
+        raise _refused(f"{RUST_SCANNER_SHA256}={pin!r} is not 64 lowercase hex digits")
+    *directories, name = path.split("/")[1:]
+    directory = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in directories:
+            parent, directory = directory, -1
+            try:
+                directory = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            finally:
+                os.close(parent)
+        descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    except OSError as error:
+        raise _refused(f"{path} cannot be opened without following a link: {error}") from error
+    finally:
+        if directory >= 0:
+            os.close(directory)
+    with open(descriptor, "rb") as binary:
+        status = os.fstat(binary.fileno())
+        if not stat.S_ISREG(status.st_mode):
+            raise _refused(f"{path} is not a regular file")
+        if not status.st_mode & _execute_bit(status):
+            raise _refused(f"{path} is not executable by this process")
+        content = binary.read()
+    if hashlib.sha256(content).hexdigest() != pin:
+        raise _refused(f"{path} does not hash to {RUST_SCANNER_SHA256}")
+    return content
+
+
+def _execute_bit(status):
+    if status.st_uid == os.geteuid():
+        return stat.S_IXUSR
+    if status.st_gid == os.getegid() or status.st_gid in os.getgroups():
+        return stat.S_IXGRP
+    return stat.S_IXOTH
+
+
+# linux/memfd.h and linux/fcntl.h; CPython 3.12 builds can lack os.memfd_create and the F_SEAL names.
+_MFD_FLAGS = 0x1 | 0x2 | 0x10  # MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_EXEC
+_F_ADD_SEALS, _SEALS = 1033, 0x1 | 0x2 | 0x4 | 0x8  # F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE
+
+
+def _sealed(content):
+    """A read-only descriptor of a sealed in-memory copy of *content*, ready to execute.
+
+    The verified bytes are what runs: no later change to the file on disk can
+    reach the process. The writable descriptor is closed before the copy runs,
+    because the kernel refuses to execute a file that is open for writing.
+    """
+    if hasattr(os, "memfd_create"):
+        writable = os.memfd_create("tessera-srcdeps-rs", _MFD_FLAGS)
+    else:
+        create = ctypes.CDLL(None, use_errno=True).memfd_create
+        create.argtypes, create.restype = (ctypes.c_char_p, ctypes.c_uint), ctypes.c_int
+        writable = create(b"tessera-srcdeps-rs", _MFD_FLAGS)
+        if writable < 0:
+            raise OSError(ctypes.get_errno(), "memfd_create failed")
+    try:
+        with os.fdopen(writable, "wb", closefd=False) as copy:
+            copy.write(content)
+        fcntl.fcntl(writable, _F_ADD_SEALS, _SEALS)
+        return os.open(f"/proc/self/fd/{writable}", os.O_RDONLY)
+    finally:
+        os.close(writable)
+
+
 def _rust_scan(binary, mode, root, modules, spellings):
-    """The checked reply of the Rust port to one batch; any fault raises by name."""
+    """The checked reply of the sealed copy of *binary* to one batch; any fault raises by name."""
     request = {"version": 1, "mode": mode, "root": str(root), "jobs": len(os.sched_getaffinity(0)),
                "files": [[str(path), module] for path, module in modules.items()],
                "spellings": {name: [str(path) for path in paths] for name, paths in spellings.items()}}
     try:
-        process = subprocess.run([binary], input=json.dumps(request).encode(), capture_output=True, check=False)
+        sealed = _sealed(binary)
+        try:
+            process = subprocess.run([f"/proc/self/fd/{sealed}"], input=json.dumps(request).encode(),
+                                     capture_output=True, pass_fds=(sealed,), check=False)
+        finally:
+            os.close(sealed)
     except OSError as error:
         raise _refused(f"did not run: {error}") from error
     if process.returncode != 0:
