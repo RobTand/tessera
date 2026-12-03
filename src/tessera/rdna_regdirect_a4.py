@@ -7,7 +7,7 @@ from .rdna_fragment_wire_a4 import (
     _geometry, _integer, _positive_fp32, decode_a4_fragment, physical_table_counts, prepared_bytes, repack_a4_stack,
     repack_a4_unit, resident_bytes,
 )
-from .rdna_quant import _resolve_neg
+from .lazy_neg import resolve_neg_float as _resolve_neg
 
 __all__ = ["decode_a4_fragment", "dense", "dense_gate_up", "dense_gate_up_quant", "dump", "physical_table_counts",
            "prepared_bytes", "repack_a4_stack", "repack_a4_unit", "resident_bytes", "route", "routed_down",

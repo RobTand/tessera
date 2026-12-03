@@ -4,7 +4,8 @@ from operator import index
 
 from .errors import GrammarError
 from . import rdna_quant
-from .rdna_quant import _resolve_neg, _window
+from .lazy_neg import resolve_neg_float as _resolve_neg
+from .rdna_quant import _window
 
 
 def _count(value, field):
