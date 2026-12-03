@@ -6863,7 +6863,7 @@ Dense output-row cuts retain full K. Dense input-column cuts and routed TP down 
 The loader refuses those cuts. Contract v74 has no qualification cell for either T2 launch.
 
 The WINDOW library implements the T2 projections for dense and routed weights.
-It quantizes each BF16 row twice, using its FP32 residual for the second term.
+Dense T2 serving quantizes BF16 rows with `tessera_multi_term_nvfp4` through `src/tessera/serving/nvfp4_quant.py`. Routed T2 serving uses the WINDOW quantizer in `routed_fused_e2m1.py`. Both use the FP32 residual for the second term.
 Each term has one FP32 multiplier per input row and one UE4M3 scale per 16 columns.
 The BF16 dense and routed wrappers compute the multipliers over the columns on their rank.
 A caller that quantizes over full logical K passes the same row multipliers to each rank with its slice of codes and group scales.
