@@ -130,7 +130,7 @@ def extension_boundary(monkeypatch):
     from types import SimpleNamespace
     from torch.utils import cpp_extension
 
-    fields = dict(BM=rf.BM, BN=fe.BN, HALF_ROWS=fe.HALF_ROWS, BK=fe.BK,
+    fields = dict(BM=rf.BM, BM_T2=fe.BM_T2, BN=fe.BN, HALF_ROWS=fe.HALF_ROWS, BK=fe.BK,
                   RATE_MIN=rf.RATE_MIN, RATE_MAX=rf.RATE_MAX, SLOT_WORDS_MAX=rf.SLOT_WORDS_MAX,
                   WORD_STAGES=fe.WORD_STAGES, DESC_WORDS=fe.DESC_WORDS, WINDOW_BITS=rf.WINDOW_BITS,
                   SMEM_FIXED_GATE_UP=fe.SMEM_FIXED[0], SMEM_FIXED_DOWN=fe.SMEM_FIXED[2],
@@ -175,12 +175,21 @@ def test_extension_consumer_freezes_distinct_compiled_arm(monkeypatch, extension
     assert len(builds) == len(loads) == 1
 
 
-@pytest.mark.parametrize("field,value", [("A_PREFETCH", 4), ("BK", 32), ("FAMILY_FP4", False)])
+@pytest.mark.parametrize("field,value", [("A_PREFETCH", 4), ("BK", 32), ("BM_T2", 16), ("FAMILY_FP4", False)])
 def test_extension_consumer_refuses_incompatible_binary(monkeypatch, extension_boundary, field, value):
     compiled, builds, loads = extension_boundary
     monkeypatch.setenv(fe.PREFETCH_ENV, "0")
     setattr(compiled, field, value)
     with pytest.raises(GrammarError, match=f"built with {field}"):
+        fe._ext()
+    assert fe._LIB is None and len(builds) == len(loads) == 1
+
+
+def test_extension_consumer_refuses_missing_bm_t2(monkeypatch, extension_boundary):
+    compiled, builds, loads = extension_boundary
+    monkeypatch.setenv(fe.PREFETCH_ENV, "0")
+    delattr(compiled, "BM_T2")
+    with pytest.raises(GrammarError, match="built with BM_T2"):
         fe._ext()
     assert fe._LIB is None and len(builds) == len(loads) == 1
 
