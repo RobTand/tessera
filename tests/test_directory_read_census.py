@@ -153,10 +153,12 @@ _needs_rust = pytest.mark.skipif(
 
 
 def _canonical(scanned):
-    """One byte string per scan result, for a parity hash both sides can recompute."""
-    return json.dumps({str(path): {'found': sorted(map(str, scan.found)), 'unknown': scan.unknown,
-                                   'unplaced': scan.unplaced, 'unnamed': scan.unnamed,
-                                   'executes': scan.executes} for path, scan in scanned.items()},
+    """One byte string per scan result, with repository-relative paths, so any checkout of a commit hashes alike."""
+    def relative(path):
+        return path.relative_to(ROOT).as_posix()
+    return json.dumps({relative(path): {'found': sorted(map(relative, scan.found)), 'unknown': scan.unknown,
+                                        'unplaced': scan.unplaced, 'unnamed': scan.unnamed,
+                                        'executes': scan.executes} for path, scan in scanned.items()},
                       sort_keys=True, separators=(',', ':')).encode()
 
 
