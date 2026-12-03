@@ -436,20 +436,19 @@ def test_eager_forward_and_class_dispatch_have_zero_host_sync():
 def test_device_kernel_asserts_on_bypassed_forged_rate_and_offset(case, expected_msg):
     import subprocess
 
-    # Pre-warm extension build in parent so child loads the cached library without JIT compile.
-    rr._ext()
+    native = rr._ext()
     script = f"""
-import os, sys, torch
-sys.path.insert(0, os.path.join({os.path.dirname(__file__)!r}, "..", "experiments", "regdirect_stage1"))
+import sys, torch
+sys.path[:0] = {[os.path.dirname(native.__file__), os.path.dirname(sys.modules["fragment_synth"].__file__)]!r}
+import {native.__name__} as native
 from fragment_synth import make_stack
 from tessera import regdirect_routed as rr
 
+rr._ext = lambda: native
 case = {case!r}
 rt = 8 if case == "hist0_neg_prefill" else 1
-rows, ks = rr.TILE, 4
-routes = rt * 8
-st = make_stack(0, 1, rows, ks, [(4, 3, 2)], 13, "cuda")
-stack = rr.FragmentStack(**st)
+rows, ks, routes = rr.TILE, 4, rt * 8
+stack = rr.FragmentStack(**make_stack(0, 1, rows, ks, [(4, 3, 2)], 13, "cuda"))
 geom = rr.Geometry(rt, rt * 8, 1, rows // rr.TILE, 4)
 part, arrive = rr.scratch(geom, 1, routes, "cuda")
 planes = list(stack.planes())
