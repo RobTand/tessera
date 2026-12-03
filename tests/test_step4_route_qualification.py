@@ -273,7 +273,12 @@ def test_every_family_holding_qualifies_and_says_what_it_does_not_claim():
                       "decoder": "native_fused_window_dense_e4m3mma"},
                      # contract v56: the decode-once prefill lane
                      {"symbol": "tessera.serving.e4m3_prefill.prefill_apply",
-                      "decoder": "native_window_decode_once_e4m3"}],
+                      "decoder": "native_window_decode_once_e4m3"},
+                     # experimental dense two-term FP8 fused-window launches
+                     {"symbol": "tessera::fused_window_dense_t2",
+                      "decoder": "native_fused_window_dense_t2"},
+                     {"symbol": "tessera::fused_window_dense_t2",
+                      "decoder": "native_fused_window_dense_e4m3mma_t2"}],
         "modules": 2, "names_checked": True}
     assert fp8["observed"]["symbol"] == WINDOW_GEMM_SYMBOL
     assert fp8["observed"]["decoder"] == NATIVE_WINDOW_GEMM_DECODER
