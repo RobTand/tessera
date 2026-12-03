@@ -542,7 +542,7 @@ impl Scan<'_> {
                 && !module_names.contains("range")
                 && keywords.is_empty() =>
             {
-                let numbers: Option<Vec<i128>> =
+                let numbers: Option<Vec<Int>> =
                     args.iter().map(|&a| literal_int(tree, a)).collect();
                 numbers
                     .and_then(|n| range_len(&n))
@@ -554,39 +554,189 @@ impl Scan<'_> {
     }
 }
 
-/// `ast.literal_eval` of an int (a bool is one), with at most one sign; else None.
-fn literal_int(tree: &Tree, node: Id) -> Option<i128> {
-    let constant = |n: Id| match tree.k(n) {
-        K::Constant(Const::Int(_, digits)) => digits.parse::<i128>().ok(),
-        K::Constant(Const::Bool(value)) => Some(*value as i128),
-        _ => None,
-    };
-    match tree.k(node) {
-        K::UnaryOp { op: '-', operand } => constant(*operand).map(|value| -value),
-        K::UnaryOp { op: '+', operand } => constant(*operand),
-        _ => constant(node),
+/// A non-negative integer of any size: little-endian base-2^32 limbs, no
+/// trailing zero limb. Python's ints are unbounded; range() reads them as such.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Magnitude(Vec<u32>);
+
+impl Magnitude {
+    fn small(value: u64) -> Self {
+        Self(vec![value as u32, (value >> 32) as u32]).trimmed()
+    }
+
+    fn trimmed(mut self) -> Self {
+        while self.0.last() == Some(&0) {
+            self.0.pop();
+        }
+        self
+    }
+
+    fn decimal(digits: &str) -> Option<Self> {
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let mut limbs: Vec<u32> = Vec::new();
+        for digit in digits.bytes() {
+            let mut carry = u64::from(digit - b'0');
+            for limb in &mut limbs {
+                let value = u64::from(*limb) * 10 + carry;
+                *limb = value as u32;
+                carry = value >> 32;
+            }
+            if carry > 0 {
+                limbs.push(carry as u32);
+            }
+        }
+        Some(Self(limbs).trimmed())
+    }
+
+    fn is_zero(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn add(&self, other: &Self) -> Self {
+        let mut out = Vec::new();
+        let mut carry = 0u64;
+        for index in 0..self.0.len().max(other.0.len()) {
+            let sum = u64::from(*self.0.get(index).unwrap_or(&0))
+                + u64::from(*other.0.get(index).unwrap_or(&0))
+                + carry;
+            out.push(sum as u32);
+            carry = sum >> 32;
+        }
+        out.push(carry as u32);
+        Self(out).trimmed()
+    }
+
+    /// `self - other`, for `self >= other`.
+    fn sub(&self, other: &Self) -> Self {
+        let mut out = Vec::new();
+        let mut borrow = 0i64;
+        for index in 0..self.0.len() {
+            let mut value =
+                i64::from(self.0[index]) - i64::from(*other.0.get(index).unwrap_or(&0)) - borrow;
+            borrow = i64::from(value < 0);
+            if value < 0 {
+                value += 1 << 32;
+            }
+            out.push(value as u32);
+        }
+        Self(out).trimmed()
+    }
+
+    fn mul_small(&self, factor: u64) -> Self {
+        let mut out = Vec::new();
+        let mut carry = 0u128;
+        for &limb in &self.0 {
+            let value = u128::from(limb) * u128::from(factor) + carry;
+            out.push(value as u32);
+            carry = value >> 32;
+        }
+        while carry > 0 {
+            out.push(carry as u32);
+            carry >>= 32;
+        }
+        Self(out).trimmed()
     }
 }
 
-/// `len(range(*args))`, or None where Python raises (wrong arity, step 0, overflow).
-fn range_len(args: &[i128]) -> Option<u128> {
-    let (start, stop, step) = match *args {
-        [stop] => (0, stop, 1),
-        [start, stop] => (start, stop, 1),
+impl PartialOrd for Magnitude {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Magnitude {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0
+            .len()
+            .cmp(&other.0.len())
+            .then_with(|| self.0.iter().rev().cmp(other.0.iter().rev()))
+    }
+}
+
+/// A signed integer of any size.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Int {
+    negative: bool,
+    magnitude: Magnitude,
+}
+
+impl Int {
+    fn new(negative: bool, magnitude: Magnitude) -> Self {
+        Self {
+            negative: negative && !magnitude.is_zero(),
+            magnitude,
+        }
+    }
+
+    /// `self - other`.
+    fn minus(&self, other: &Self) -> Self {
+        if self.negative != other.negative {
+            return Self::new(self.negative, self.magnitude.add(&other.magnitude));
+        }
+        if self.magnitude >= other.magnitude {
+            Self::new(self.negative, self.magnitude.sub(&other.magnitude))
+        } else {
+            Self::new(!self.negative, other.magnitude.sub(&self.magnitude))
+        }
+    }
+}
+
+/// `ast.literal_eval` of an int, else None. A bool is an int, but literal_eval
+/// refuses a sign on one (`-True`); one sign on a plain int is allowed.
+fn literal_int(tree: &Tree, node: Id) -> Option<Int> {
+    let int = |n: Id| match tree.k(n) {
+        K::Constant(Const::Int(_, digits)) => Magnitude::decimal(digits),
+        _ => None,
+    };
+    match tree.k(node) {
+        K::UnaryOp { op: '-', operand } => int(*operand).map(|m| Int::new(true, m)),
+        K::UnaryOp { op: '+', operand } => int(*operand).map(|m| Int::new(false, m)),
+        K::Constant(Const::Bool(value)) => {
+            Some(Int::new(false, Magnitude::small(u64::from(*value))))
+        }
+        _ => int(node).map(|m| Int::new(false, m)),
+    }
+}
+
+/// `len(range(*args))`, or None where Python raises: wrong arity, a zero step,
+/// or a length above `sys.maxsize` (OverflowError).
+fn range_len(args: &[Int]) -> Option<u128> {
+    let zero = Int::new(false, Magnitude(Vec::new()));
+    let one = Int::new(false, Magnitude::small(1));
+    let (start, stop, step) = match args {
+        [stop] => (&zero, stop, &one),
+        [start, stop] => (start, stop, &one),
         [start, stop, step] => (start, stop, step),
         _ => return None,
     };
-    if step == 0 {
+    if step.magnitude.is_zero() {
         return None;
     }
-    let span = if step > 0 { stop - start } else { start - stop };
-    let step = step.abs();
-    let len = if span <= 0 {
-        0
+    let span = if step.negative {
+        start.minus(stop)
     } else {
-        ((span + step - 1) / step) as u128
+        stop.minus(start)
     };
-    (len <= i64::MAX as u128).then_some(len)
+    if span.negative || span.magnitude.is_zero() {
+        return Some(0);
+    }
+    // The length is the least L with L * |step| >= span, if it is at most sys.maxsize.
+    let maximum = i64::MAX as u64;
+    if step.magnitude.mul_small(maximum) < span.magnitude {
+        return None;
+    }
+    let (mut low, mut high) = (1u64, maximum);
+    while low < high {
+        let middle = low + (high - low) / 2;
+        if step.magnitude.mul_small(middle) >= span.magnitude {
+            high = middle;
+        } else {
+            low = middle + 1;
+        }
+    }
+    Some(u128::from(low))
 }
 
 fn count(tree: &Tree, external: &FxHashSet<String>) -> Found<u128> {
@@ -668,7 +818,7 @@ fn count(tree: &Tree, external: &FxHashSet<String>) -> Found<u128> {
     let nodes: Vec<(String, String)> = parent.keys().cloned().collect();
     let components: FxHashSet<(String, String)> =
         nodes.iter().map(|k| find(&mut parent, k)).collect();
-    Ok((singles + components.len() as u128).max(1))
+    Ok(singles.saturating_add(components.len() as u128).max(1))
 }
 
 /// `component_limit(path, root)`: None when collection can add items the file does not declare.
@@ -751,10 +901,48 @@ mod tests {
             python_str(&Const::Bytes(b"a'\x00".to_vec())),
             "b\"a'\\x00\""
         );
-        assert!(
-            range_len(&[0, 10, 3]) == Some(4)
-                && range_len(&[5, 0, -2]) == Some(3)
-                && range_len(&[1, 2, 3, 4]).is_none()
+    }
+
+    fn int(text: &str) -> Int {
+        let (negative, digits) = text.strip_prefix('-').map_or((false, text), |d| (true, d));
+        Int::new(negative, Magnitude::decimal(digits).unwrap())
+    }
+
+    fn len(args: &[&str]) -> Option<u128> {
+        range_len(&args.iter().map(|a| int(a)).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn range_lengths_follow_python_for_ints_of_any_size() {
+        assert_eq!(len(&["0", "10", "3"]), Some(4));
+        assert_eq!(len(&["5", "0", "-2"]), Some(3));
+        assert_eq!(len(&["1", "2", "3", "4"]), None);
+        assert_eq!(len(&["1", "9", "0"]), None);
+        assert_eq!(
+            len(&[
+                "340282366920938463463374607431768211456",
+                "340282366920938463463374607431768211458"
+            ]),
+            Some(2)
         );
+        assert_eq!(
+            len(&["1", "3", "170141183460469231731687303715884105727"]),
+            Some(1)
+        );
+        assert_eq!(len(&["9223372036854775807"]), Some(9223372036854775807));
+        assert_eq!(len(&["9223372036854775808"]), None);
+        assert_eq!(
+            len(&["-5", "-340282366920938463463374607431768211456"]),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn a_sign_on_a_bool_is_no_literal_and_counts_saturate() {
+        let source = "import pytest\n@pytest.mark.parametrize('x', range(+True, 3))\ndef test_a(x):\n    pass\n";
+        assert_eq!(limit(source), None);
+        assert_eq!(limit(&source.replace("+True", "True")), Some(2));
+        let huge = "import pytest\n@pytest.mark.parametrize('a', range(9223372036854775807))\n@pytest.mark.parametrize('b', range(9223372036854775807))\n@pytest.mark.parametrize('c', range(9223372036854775807))\ndef test_a(a, b, c):\n    pass\n@pytest.mark.xdist_group('g')\ndef test_b():\n    pass\n";
+        assert_eq!(limit(huge), Some(u128::MAX));
     }
 }
