@@ -62,6 +62,7 @@ __all__ = [
     "TCQ",
     "SUBSET_COUNT",
     "body_bits",
+    "body_bits_total",
     "replayable_codes",
     "is_replayable_code",
     "require_replayable_code",
@@ -468,6 +469,31 @@ def body_bits(rate: int, positions: int, span: int = 1) -> int:
             "super-symbols"
         )
     return (span * rate + span - 1) * (positions // span)
+
+
+def body_bits_total(rates, positions: int, span: int = 1) -> int:
+    """``sum(body_bits(rate, positions, span) for rate in rates)``, in closed form.
+
+    ``body_bits`` is affine in the rate, so the sum over a schedule is
+    ``(span * sum(rates) + len(rates) * (span - 1)) * (positions // span)``:
+    one C-level ``sum`` instead of a Python call per column.  It is exact
+    whenever ``sum(rates)`` and the extents are exact ``int``; anything else
+    -- another element type, or a ``sum`` that raises where the per-column
+    products do not (``nan`` beside ``10**4300`` at zero positions) -- takes
+    the per-column sum, so the answer never differs from it.  An empty
+    schedule is 0 with no check, as the per-column sum calls nothing.
+    """
+    rates = tuple(rates)
+    if not rates:
+        return 0
+    body_bits(0, positions, span)  # the same refusals, by the same messages
+    try:
+        total = sum(rates)
+    except (TypeError, OverflowError):
+        total = None
+    if not type(total) is type(positions) is type(span) is int:
+        return sum(body_bits(rate, positions, span) for rate in rates)
+    return (span * total + len(rates) * (span - 1)) * (positions // span)
 
 
 def _label_assignments(count: int):

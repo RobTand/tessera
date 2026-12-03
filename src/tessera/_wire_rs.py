@@ -19,14 +19,14 @@ file cannot be swapped between the check and the load.
 With no library configured every function returns ``None`` and the caller runs
 its Python reference, which is also the differential oracle
 (``tests/test_wire_rs_parity.py``).  With one, a function still returns
-``None`` for an input outside the domain the engine reproduces exactly, or
-where the engine reports that the reference would raise; the reference then
-raises with its own message.  Any other engine status -- a bad argument, a
-caught panic -- raises :class:`WireEngineError`.  That error is deliberately
-not a ``TesseraError``, so no loader that catches domain refusals can absorb
-it.
+``None`` for an input outside the domain the engine reproduces exactly; the
+reference then runs and raises with its own message.  Any engine status but
+OK -- a bad argument, a caught panic -- raises :class:`WireEngineError`.  That
+error is deliberately not a ``TesseraError``, so no loader that catches domain
+refusals can absorb it.
 
-Only the bulk paths that beat CPython across ``ctypes`` live here
+Only paths that beat the best CPython across ``ctypes`` live here; today that
+is the S6b word census
 (``docs/measurements/2026-12-03-tessera-wire-rs-benchmark.md``).  This module
 imports nothing from ``tessera``.
 """
@@ -41,18 +41,15 @@ import re
 import shutil
 import stat
 import tempfile
-from array import array
 
-ABI_VERSION = 1
-_OK, _REFUSED = 0, 1
+ABI_VERSION = 2
+_OK = 0
 _ENV = ("TESSERA_WIRE_ENGINE", "TESSERA_WIRE_RS_LIB", "TESSERA_WIRE_RS_SHA256")
 _MODES = frozenset({"auto", "python", "rust"})
 _PIN = re.compile(r"[0-9a-f]{64}")
 _INT32 = range(-(1 << 31), 1 << 31)
-_INT64 = range(-(1 << 63), 1 << 63)
 _SIGNATURES = {
     "twr_scale_classes": (ctypes.c_int32, ctypes.c_void_p, ctypes.c_size_t),
-    "twr_body_bits_sum": (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int64, ctypes.c_int64, ctypes.c_void_p),
 }
 #: Words in the S6b census: 256 base bytes times 256 refinement bytes.
 SCALE_WORDS = 1 << 16
@@ -146,11 +143,10 @@ def engine() -> "ctypes.CDLL | None":
     return _LOADED[selected]
 
 
-def _call(lib, name: str, *args) -> bool:
+def _call(lib, name: str, *args) -> None:
     status = getattr(lib, name)(*args)
-    if status not in (_OK, _REFUSED):
+    if status != _OK:
         raise WireEngineError(f"tessera-wire-rs {name} returned status {status}: an engine defect")
-    return status == _OK
 
 
 def scale_classes(clip_exponent) -> "bytes | None":
@@ -159,21 +155,6 @@ def scale_classes(clip_exponent) -> "bytes | None":
     if lib is None or type(clip_exponent) is not int or clip_exponent not in _INT32:
         return None
     out = ctypes.create_string_buffer(SCALE_WORDS)
-    return out.raw if _call(lib, "twr_scale_classes", clip_exponent, out, SCALE_WORDS) else None
+    _call(lib, "twr_scale_classes", clip_exponent, out, SCALE_WORDS)
+    return out.raw
 
-
-def body_bits_sum(rates, steps, span) -> "int | None":
-    """``sum(trellis.body_bits(rate, steps, span) for rate in rates)``."""
-    lib = engine()
-    if lib is None or type(steps) is not int or type(span) is not int or steps not in _INT64 or span not in _INT64:
-        return None
-    if type(rates) not in (tuple, list) or not set(map(type, rates)) <= {int}:
-        return None
-    try:
-        buffer = array("q", rates)
-    except OverflowError:
-        return None
-    out = ctypes.c_int64()
-    pointer = buffer.buffer_info()[0] if buffer else None
-    ok = _call(lib, "twr_body_bits_sum", pointer, len(buffer), steps, span, ctypes.byref(out))
-    return out.value if ok else None

@@ -2363,6 +2363,39 @@ ts_py_library(
 )
 
 ts_py_test(
+    name = "test_body_bits_total",
+    path = "tests/test_body_bits_total.py",
+    library = ":test_body_bits_total_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_body_bits_total.bytes",
+    path = "tests/test_body_bits_total.py",
+    library = ":test_body_bits_total_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_body_bits_total_lib",
+    srcs = [
+        "test_body_bits_total.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:trellis",
+    ],
+)
+
+ts_py_test(
     name = "test_box_artifacts",
     path = "tests/test_box_artifacts.py",
     library = ":test_box_artifacts_lib",
@@ -2487,6 +2520,7 @@ ts_py_library(
         "test_bench_routed_load_nvfp4.py",
         "test_bench_t8r_routed_builder.py",
         "test_bf16_route.py",
+        "test_body_bits_total.py",
         "test_box_power_window.py",
         "test_cached_cohort_composition.py",
         "test_cached_producer.py",
@@ -10774,6 +10808,7 @@ ts_py_library(
         "test_bench_routed_load_nvfp4.py",
         "test_bench_t8r_routed_builder.py",
         "test_bf16_route.py",
+        "test_body_bits_total.py",
         "test_box_artifacts.py",
         "test_box_power_window.py",
         "test_cached_cohort_composition.py",
@@ -30193,9 +30228,7 @@ ts_py_library(
     deps = [
         "//src/tessera:__init__",
         "//src/tessera:_wire_rs",
-        "//src/tessera:calculator",
         "//src/tessera:scale_codec",
-        "//src/tessera:trellis",
     ],
 )
 

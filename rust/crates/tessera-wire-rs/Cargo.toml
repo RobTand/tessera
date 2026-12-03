@@ -3,7 +3,7 @@ name = "tessera-wire-rs"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
-description = "Native bulk paths of the Tessera wire: S6b scale census, BODY bit sums, region digests"
+description = "Native S6b scale-word census for tessera.scale_codec"
 license-file = "../../../LICENSE"
 publish = false
 

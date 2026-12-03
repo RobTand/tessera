@@ -616,33 +616,33 @@ It builds a cdylib with a C ABI. `tessera._wire_rs` loads it with `ctypes`. The 
 fallback and the differential oracle (`tests/test_wire_rs_parity.py`). No wire byte, plane layout or digest changes,
 and no public API changes.
 
-The engine serves only the bulk paths that beat CPython across `ctypes` on the CI executor
-(`docs/measurements/2026-12-03-tessera-wire-rs-benchmark.md`):
-- `scale_codec.classification_census` and `legal_set_digest`: the class of all 65,536 S6b words.
-- `layout`'s BODY bit sums, which `build_plane_extents`, `build_terminal_extent` and `calculator.terminal_rate` use.
-
-These stay in Python, with the receipt in the same file:
+The engine serves one path: the class of all 65,536 S6b words behind `scale_codec.classification_census` and
+`legal_set_digest` (1.1 s in Python, 0.6-3.8 ms native). Today only tests call those two functions.
+Everything else in `container`, `canonical`, `scale_codec`, `trellis` and `layout` stays in Python, because nothing
+native beat the best Python on the CI executor (`docs/measurements/2026-12-03-tessera-wire-rs-benchmark.md`):
 - Every SHA-256 path: `container.parse`, `serialize` and `verify_plane_region`, `canonical.digest`, and the plane
   hashes in `layout.build_planes`. `hashlib` (OpenSSL) hashes faster than `ring` and `sha2` on the executor, which has
-  no SHA extensions. A native batch verifier would be slower.
+  no SHA extensions, so there is no native batch verifier. Hosts with SHA extensions and aarch64 were not measured.
 - `canonical.encode_uint`/`decode_uint`, `trellis.body_bits` and `replayable_codes`: one call costs less than, or
   about the same as, the `ctypes` call floor.
+- The BODY plane's bit count. `trellis.body_bits_total` sums `body_bits` over a rate schedule in closed form
+  (`body_bits` is affine in the rate). It is exact for `int` rates and takes the per-column sum for any other type.
+  It is 8x faster than a native sum behind `ctypes`, and the layout uses it.
 
 **Selection.** `TESSERA_WIRE_ENGINE` is `auto` (default), `python` or `rust`. `TESSERA_WIRE_RS_LIB` is the absolute
 path of the library, and `TESSERA_WIRE_RS_SHA256` is its pinned digest. Each hooked call reads the configuration
 before it examines its input. A configuration fault raises `_wire_rs.WireEngineError`: an unknown mode, `rust`
 without a library, a library without a well-formed pin, a pin without a library, a relative path, a symlink, a
-non-regular file, a digest mismatch, bytes that do not load, a wrong ABI, or a configuration that changed after the
-first call in the process. The loader reads the file once through an `O_NOFOLLOW` descriptor, hashes it, and
-`dlopen`s a copy of the verified bytes from a new `0o700` directory. `WireEngineError` is not a `TesseraError`, so a
-loader that catches domain refusals cannot absorb it.
+non-regular file, a digest mismatch, bytes that do not load, a wrong ABI, a missing symbol, or a configuration that
+changed after the first call in the process. The loader reads the file once through an `O_NOFOLLOW` descriptor, hashes
+it, and `dlopen`s a copy of the verified bytes from a new `0o700` directory. `WireEngineError` is not a
+`TesseraError`, so a loader that catches domain refusals cannot absorb it.
 
-**Parity contract.** For an input outside the engine's exact domain (not exact `int`, outside `int32`/`int64`, a sum
-that leaves `i64`), or where the engine reports that the reference raises, the bridge returns `None` and the Python
-reference runs and raises with its own message. Every other engine status (bad argument, caught panic) raises
-`WireEngineError`. Each `extern "C"` function runs inside `catch_unwind` and checks null, alignment, extent and
-output aliasing. The parity tests run in every pytest session. They count what the engine served: 0 when no library
-is set, and every in-domain case when one is.
+**Parity contract.** For a clip exponent outside the engine's exact domain (not an exact `int`, or outside `int32`),
+the bridge returns `None` and the Python reference runs and raises with its own message. Every engine status but OK
+(bad argument, caught panic) raises `WireEngineError`. The `extern "C"` function runs inside `catch_unwind` and checks
+the pointer and length. The parity tests run in every pytest session. They count what the engine served: 0 when no
+library is set, and every in-domain call when one is.
 
 ## Experimental multi-term NVFP4 projection
 

@@ -1,6 +1,4 @@
-//! Pure engines. Each returns `None` where the Python reference would raise or
-//! where its exact integer result leaves the native domain; the bridge then
-//! runs the reference, which owns every message.
+//! The pure S6b census engine. It returns `None` only for a buffer of the wrong length.
 
 /// `scale_codec.legal_set_digest`'s ordinals for `GroupClass`.
 pub const ILLEGAL: u8 = 0;
@@ -55,25 +53,6 @@ pub fn scale_classes(clip: i32, out: &mut [u8]) -> Option<()> {
     Some(())
 }
 
-/// `sum(trellis.body_bits(rate, steps, span) for rate in rates)`.
-///
-/// An empty schedule is 0 without a check, as the generator never calls `body_bits`. A span
-/// `body_bits` refuses, or a sum outside `i64`, is `None`.
-pub fn body_bits_sum(rates: &[i64], steps: i64, span: i64) -> Option<i64> {
-    if rates.is_empty() {
-        return Some(0);
-    }
-    if span < 1 || steps.rem_euclid(span) != 0 {
-        return None;
-    }
-    let (span, symbols) = (i128::from(span), i128::from(steps.div_euclid(span)));
-    let total = rates.iter().try_fold(0i128, |acc, &rate| {
-        let bits = span.checked_mul(i128::from(rate))?.checked_add(span - 1)?;
-        acc.checked_add(bits.checked_mul(symbols)?)
-    })?;
-    i64::try_from(total).ok()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -110,16 +89,5 @@ mod tests {
         assert!(!half_legal(117, 0, 0, 0));
         assert!(!half_legal(100, 0, 0, i32::MIN));
         assert!(!half_legal(100, 0, 0, i32::MAX));
-    }
-
-    #[test]
-    fn body_bits_sum_matches_the_closed_form_and_refuses_overflow() {
-        assert_eq!(body_bits_sum(&[], 7, 0), Some(0));
-        assert_eq!(body_bits_sum(&[1, 2, 3], 8, 1), Some(48));
-        assert_eq!(body_bits_sum(&[2, 2], 8, 2), Some(2 * 5 * 4));
-        assert_eq!(body_bits_sum(&[2], 7, 2), None);
-        assert_eq!(body_bits_sum(&[2], 8, 0), None);
-        assert_eq!(body_bits_sum(&[i64::MAX, i64::MAX], 2, 1), None);
-        assert_eq!(body_bits_sum(&[-3], 8, 1), Some(-24));
     }
 }

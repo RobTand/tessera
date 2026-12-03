@@ -800,7 +800,6 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
-        ":_wire_rs",
         ":errors",
         ":exact",
         ":grammar",

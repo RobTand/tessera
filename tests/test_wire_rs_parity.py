@@ -4,20 +4,17 @@ Every test here runs whether or not ``TESSERA_WIRE_RS_LIB`` is set.  The
 configuration tests need no library.  The parity tests compare the engine the
 environment selects against the Python reference and count what the engine
 served: with no library that count is 0, and with one it equals every case in
-the engine's domain, so a library that quietly refused would fail here rather
-than compare Python with Python.
+the engine's domain, so a library that quietly stopped serving would fail
+here rather than compare Python with Python.
 """
 
 import hashlib
 import os
-import random
 import types
 
 import pytest
 
 from tessera import _wire_rs, scale_codec
-from tessera.calculator import terminal_rate
-from tessera.trellis import body_bits
 
 LIB = os.environ.get("TESSERA_WIRE_RS_LIB")
 _PIN = "0" * 64
@@ -48,9 +45,8 @@ def served(monkeypatch):
     real = _wire_rs._call
 
     def counting(*args):
-        ok = real(*args)
-        count["ok"] += ok
-        return ok
+        real(*args)
+        count["ok"] += 1
 
     monkeypatch.setattr(_wire_rs, "_call", counting)
     return count
@@ -61,7 +57,7 @@ def served(monkeypatch):
 #: Inputs the engine would never serve: the configuration must still be read first.
 _INELIGIBLE = (
     lambda: _wire_rs.scale_classes(0.5),
-    lambda: _wire_rs.body_bits_sum((True,), 8, 1),
+    lambda: _wire_rs.scale_classes(True),
 )
 
 
@@ -92,7 +88,6 @@ def test_bad_configuration_raises_before_eligibility(fresh, call, mode, lib, pin
 def test_unset_and_python_mode_serve_nothing(fresh):
     assert _wire_rs.engine() is None
     assert _wire_rs.scale_classes(0) is None
-    assert _wire_rs.body_bits_sum((1, 2), 8, 1) is None
     fresh("python", "/nonexistent/lib.so", _PIN)
     _wire_rs._SEEN = None
     assert _wire_rs.engine() is None
@@ -129,12 +124,38 @@ def test_symlink_fifo_directory_and_wrong_pin_are_refused(fresh, tmp_path):
             _wire_rs.load(path, pin)
 
 
-def test_an_engine_defect_status_raises():
-    for status in (2, 3, -1, 99):
-        lib = types.SimpleNamespace(twr_x=lambda *args, status=status: status)
-        with pytest.raises(_wire_rs.WireEngineError, match=f"returned status {status}"):
-            _wire_rs._call(lib, "twr_x")
-    assert _wire_rs._call(types.SimpleNamespace(twr_x=lambda: 1), "twr_x") is False
+def _stub(**symbols):
+    """A stand-in for the loaded library: ``ctypes`` sets attributes on each symbol."""
+    return types.SimpleNamespace(**{name: lambda *args, value=value: value for name, value in symbols.items()})
+
+
+def test_wrong_abi_and_missing_symbols_are_refused(fresh, tmp_path, monkeypatch):
+    lib = tmp_path / "lib.so"
+    lib.write_bytes(b"pinned bytes")
+    stubs = iter([
+        _stub(twr_abi_version=1, twr_scale_classes=0),
+        _stub(twr_abi_version=_wire_rs.ABI_VERSION),
+        _stub(twr_scale_classes=0),
+        _stub(twr_abi_version=_wire_rs.ABI_VERSION, twr_scale_classes=0),
+    ])
+    monkeypatch.setattr(_wire_rs.ctypes, "CDLL", lambda path: next(stubs))
+    with pytest.raises(_wire_rs.WireEngineError, match="speaks ABI 1, not 2"):
+        _wire_rs.load(str(lib), _pin_of(lib))
+    for _ in range(2):
+        with pytest.raises(_wire_rs.WireEngineError, match="lacks a tessera-wire-rs symbol"):
+            _wire_rs.load(str(lib), _pin_of(lib))
+    assert _wire_rs.load(str(lib), _pin_of(lib)).twr_scale_classes() == 0
+
+
+@pytest.mark.parametrize("status", [1, 2, 3, -1, 99])
+def test_an_engine_defect_status_raises(fresh, tmp_path, monkeypatch, status):
+    lib = tmp_path / "lib.so"
+    lib.write_bytes(b"pinned bytes")
+    stub = _stub(twr_abi_version=_wire_rs.ABI_VERSION, twr_scale_classes=status)
+    monkeypatch.setattr(_wire_rs.ctypes, "CDLL", lambda path: stub)
+    fresh("rust", str(lib), _pin_of(lib))
+    with pytest.raises(_wire_rs.WireEngineError, match=f"returned status {status}: an engine defect"):
+        scale_codec.legal_set_digest(0)
 
 
 # -- parity: the engine the environment selects against the reference --------
@@ -163,99 +184,10 @@ def test_scale_census_matches_the_reference(served, clip):
 
 
 def test_scale_census_out_of_domain_falls_back_to_the_reference(served):
-    for clip in (1 << 31, -(1 << 31) - 1, True, 0.5, 10**4300):
+    for clip in (1 << 31, -(1 << 31) - 1, True, 0.5, 10**4300, float("nan"), float("inf"), -0.0):
         assert _wire_rs.scale_classes(clip) is None
-    with pytest.raises(TypeError, match="clip exponent must be an exact integer"):
-        scale_codec.classification_census(0.5)
+    for clip in (0.5, float("nan"), float("-inf"), -0.0):
+        with pytest.raises(TypeError, match="clip exponent must be an exact integer"):
+            scale_codec.classification_census(clip)
     assert scale_codec.legal_set_digest(True) == scale_codec.legal_set_digest(1)
     assert served["ok"] == (1 if LIB else 0)
-
-
-def _reference_sum(rates, steps, span):
-    try:
-        return sum(body_bits(rate, steps, span) for rate in rates)
-    except Exception as exc:  # noqa: BLE001 -- the outcome is what is compared
-        return type(exc)
-
-
-def _in_domain(rates, steps, span):
-    """Whether the engine must serve this case: exact ints, and every partial result in range."""
-    words = range(-(1 << 63), 1 << 63)
-    if type(rates) not in (tuple, list) or any(type(r) is not int or r not in words for r in rates):
-        return False
-    if type(steps) is not int or type(span) is not int or steps not in words or span not in words:
-        return False
-    if not rates:
-        return True
-    if span < 1 or steps % span:
-        return False
-    wide, total = range(-(1 << 127), 1 << 127), 0
-    for rate in rates:
-        term = span * rate
-        if term not in wide or term + span - 1 not in wide or (term + span - 1) * (steps // span) not in wide:
-            return False
-        total += (term + span - 1) * (steps // span)
-        if total not in wide:
-            return False
-    return total in words
-
-
-def _fuzz_cases(count, seed=2255):
-    rng = random.Random(seed)
-    edges = [0, 1, 2, 3, -1, -(1 << 63), (1 << 63) - 1, 1 << 63, 1 << 64, 10**4300, True, False]
-    for _ in range(count):
-        shape = rng.random()
-        if shape < 0.6:
-            rates = tuple(rng.choice((1, 2, 3)) for _ in range(rng.randrange(0, 600)))
-        elif shape < 0.8:
-            rates = tuple(rng.randrange(-(1 << 40), 1 << 40) for _ in range(rng.randrange(0, 40)))
-        else:
-            rates = tuple(rng.choice(edges + [rng.randrange(-9, 9)]) for _ in range(rng.randrange(0, 6)))
-        if rng.random() < 0.1:
-            rates = list(rates)
-        span = rng.choice((1, 1, 2, 3, 4, 0, -1, rng.choice(edges)))
-        steps = rng.choice((rng.randrange(0, 1 << 14), rng.randrange(-64, 64), rng.choice(edges)))
-        if type(span) is int and span >= 1 and type(steps) is int and rng.random() < 0.7:
-            steps -= steps % span
-        yield rates, steps, span
-
-
-def test_body_bits_sum_differential_fuzz(served):
-    in_domain = 0
-    for rates, steps, span in _fuzz_cases(4000):
-        reference = _reference_sum(rates, steps, span)
-        native = _wire_rs.body_bits_sum(rates, steps, span)
-        if _in_domain(rates, steps, span):
-            in_domain += 1
-            assert native == (reference if LIB else None), (rates[:8], steps, span)
-        else:
-            assert native is None, (rates[:8], steps, span)
-    assert in_domain > 1500
-    assert served["ok"] == (in_domain if LIB else 0)
-
-
-@pytest.mark.parametrize(
-    "q256, rows, columns, shape",
-    [
-        (512, 4096, 4096, {}),
-        (512, 4096, 16384, dict(superblock_columns=256)),
-        (1024, 1024, 1024, dict(with_scale_refine=True, cap=7, completion=3)),
-        (512, 64, 64, dict(arity=2, span=2)),
-        (512, 8, 0, {}),
-    ],
-)
-def test_layout_pricing_matches_the_reference(served, monkeypatch, q256, rows, columns, shape):
-    def price():
-        try:
-            return terminal_rate(q256, rows, columns, **shape)
-        except Exception as exc:  # noqa: BLE001 -- the outcome is what is compared
-            return type(exc), str(exc)
-
-    selected = price()
-    calls = served["ok"]
-    with monkeypatch.context() as patch:
-        patch.setattr(_wire_rs, "engine", lambda: None)
-        assert price() == selected
-    if columns:
-        assert not isinstance(selected, tuple), selected
-        assert (calls > 0) == bool(LIB)
