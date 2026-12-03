@@ -234,3 +234,38 @@ def test_vector_quantizers_match_all_bf16_encodings_and_row_edges(record_propert
         with pytest.raises(RuntimeError, match="contiguous"):
             fn(gapped, *args)
     record_property("rdna_quant_sha256", digest.hexdigest())
+
+
+def test_quantizers_refuse_hip_work_item_grid_overflow():
+    torch = pytest.importorskip("torch")
+    if not torch.version.hip or not torch.cuda.is_available():
+        pytest.skip("requires a ROCm wave32 device")
+    from tessera import rdna_quant
+
+    if rdna_quant.probed_platform_token(torch.cuda.current_device(), torch) not in rdna_quant.SUPPORTED_RDNA_ARCHS:
+        pytest.skip("requires gfx1151 or gfx1201")
+    max_grid_x = (2**32 - 1) // 256
+    over = torch.zeros((max_grid_x + 1, 1), device="cuda", dtype=torch.bfloat16)
+    over[0, 0] = 1.5
+    over[max_grid_x - 1, 0] = 1.5
+    at_limit = over[:max_grid_x]
+    q, s = rdna_quant.fp8_per_token_dynamic(at_limit)
+    torch.cuda.synchronize()
+    assert q.shape == (max_grid_x, 1) and s.shape == (max_grid_x, 1)
+    assert q[-1, 0].view(torch.uint8).item() == q[0, 0].view(torch.uint8).item() != 0
+    assert s[-1, 0].item() == s[0, 0].item() > 0
+    codes, scales = rdna_quant.e4m3_per_row_unfloored_t2_packed(at_limit, pad_zero_row=False)
+    torch.cuda.synchronize()
+    assert codes.shape == (2, max_grid_x, 1) and scales.shape == (2, max_grid_x)
+    assert torch.equal(codes[:, -1].view(torch.uint8), codes[:, 0].view(torch.uint8))
+    assert codes[0, -1, 0].view(torch.uint8).item() != 0
+    assert torch.equal(scales[:, -1], scales[:, 0])
+    del q, s, codes, scales
+    with pytest.raises(RuntimeError, match="grid limit"):
+        rdna_quant.fp8_per_token_dynamic(over)
+    ext = rdna_quant._extension(over)
+    with pytest.raises(RuntimeError, match="grid limit"):
+        ext.e4m3_per_row_unfloored_t2_packed(at_limit, True)
+    over16 = torch.zeros((max_grid_x + 1, 16), device="cuda", dtype=torch.bfloat16)
+    with pytest.raises(RuntimeError, match="grid limit"):
+        rdna_quant.e2m1_group16_ue4m3_static(over16, 1.)

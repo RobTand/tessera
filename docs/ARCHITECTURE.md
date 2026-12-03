@@ -11537,6 +11537,7 @@ It stages the source and headers under the build lock. Torch hipifies these copi
 and keeps its build files for warm-cache loads. The installed files stay read-only.
 The quantizer uses HIP device attributes and the current PyTorch HIP stream.
 Its binding needs no hipBLASLt headers.
+Its 256-thread row kernels refuse row counts (including any padding row) above `min(MaxGridDimX, UINT32_MAX / 256)` (`16,777,215`).
 
 `fp8_per_token_dynamic` reads eight aligned inputs per lane and writes eight code bytes.
 It keeps up to 8,192 inputs per row in registers. Longer rows make two passes.

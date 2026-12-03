@@ -7,9 +7,9 @@ def assert_rdna_quant_source_digests():
     root = Path(__file__).resolve().parents[1]
     for path, digest in (
         ("src/tessera/serving/csrc/rdna_quant.cu",
-         "7dbb54aebea9ff9a317428fff261626862a859980bc36bd3e9d8dddd70c9c8d2"),
+         "ceae0267242126e7e2ddf3d44046bbfefe0706cdedaeb4c5a31798e2fabafab2"),
         ("src/tessera/serving/csrc/rdna_quant.cuh",
-         "100213a32444852ab2e58b8383cca75f9700bd2bb28cf9637dc8bdcf77c5c4a3"),
+         "0c40e8381244d38090a025aadd8fcccb39bc8fe17aff149114044dad50b02d3b"),
         ("src/tessera/serving/csrc/rdna_wmma.cuh",
          "e32c0b69f3203d27b533d190d293370cce3571587ebf46cbf5b1ad66d5947201"),
     ):
