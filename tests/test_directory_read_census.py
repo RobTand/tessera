@@ -6,7 +6,7 @@ import subprocess
 
 import pytest
 
-from tessera._dev.source_dependencies import _Scanner, file_imports, source_execution_modules
+from tessera._dev.source_dependencies import scan_files
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -53,24 +53,22 @@ def _unnamed_directory_reads(root):
     such a read as a wildcard, so it is not listed. Every dotted suffix of a
     module's name resolves to it, as the import roots on sys.path allow.
     """
+    scanned = scan_files(root, *_repository_modules(root), lambda path: ast.parse(path.read_text()))
+    return {path.relative_to(root).as_posix(): scan.unnamed for path, scan in scanned.items() if scan.unnamed}
+
+
+def _repository_modules(root):
+    """Each tracked module's name, and the paths each dotted suffix can name."""
     tracked = subprocess.check_output(['git', 'ls-files', '-z', '--', '*.py'], cwd=root).decode().split('\0')[:-1]
-    trees = {root / path: ast.parse((root / path).read_text()) for path in tracked}
     names, spellings = {}, defaultdict(set)
-    for path in trees:
-        parts = list(path.relative_to(root).with_suffix('').parts)
+    for relative in tracked:
+        path = root / relative
+        parts = list(Path(relative).with_suffix('').parts)
         parts = parts[1:] if parts[0] == 'src' else parts
         names[path] = '.'.join(parts[:-1] if parts[-1] == '__init__' else parts)
         for start in range(len(parts)):
             spellings['.'.join(parts[start:])].add(path)
-    scans = {path: _Scanner.scan(tree, path, names[path]) for path, tree in trees.items()}
-    executing = source_execution_modules(trees, names, lambda name: sorted(spellings.get(name, ())), scanners=scans)
-    found = {}
-    for path, tree in trees.items():
-        lines = []
-        file_imports(tree, path, root, executes_source=path in executing, unnamed=lines, scanner=scans[path])
-        if lines:
-            found[path.relative_to(root).as_posix()] = lines
-    return found
+    return names, spellings
 
 
 def _ratcheted_directory_reads(root, listed):

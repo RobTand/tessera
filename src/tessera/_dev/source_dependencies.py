@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import ast
 import os.path
-from collections import defaultdict
+from collections import defaultdict, namedtuple
 from functools import cache
 from pathlib import Path, PurePath
 
@@ -1216,3 +1216,28 @@ def file_imports(tree, path, root, *, executes_source=None, unnamed=None, scanne
             found.update(placed)
             found.update(links)
     return found, unknown, unplaced
+
+
+#: One file of a repository scan: ``file_imports`` and the source-execution verdict.
+FileScan = namedtuple("FileScan", "found unknown unplaced unnamed executes")
+
+
+def scan_files(root, modules, spellings, parse):
+    """``{path: FileScan}`` for every path in *modules*, scanned together.
+
+    *modules* maps each path to its module name, *spellings* maps each module
+    spelling to the paths it can name, and ``parse(path)`` returns the tree of
+    one path. ``unnamed`` lists the lines of directory reads whose base
+    nothing names.
+    """
+    trees = {path: parse(path) for path in modules}
+    scans = {path: _Scanner.scan(tree, path, modules[path]) for path, tree in trees.items()}
+    executing = source_execution_modules(
+        trees, modules, lambda name: sorted(spellings.get(name, ())), scanners=scans)
+    scanned = {}
+    for path, tree in trees.items():
+        lines = []
+        found, unknown, unplaced = file_imports(
+            tree, path, root, executes_source=path in executing, unnamed=lines, scanner=scans[path])
+        scanned[path] = FileScan(found, unknown, unplaced, lines, path in executing)
+    return scanned
