@@ -215,10 +215,10 @@ def test_refused_inputs_still_return_the_reference(monkeypatch, samples):
 @pytest.mark.parametrize("entry,run", [
     ("tas_group_scaled_source", lambda: GROUP_SCALED_SOURCE(1.0, 2**64 + 1, 4)),
     ("tas_lloyd_levels", lambda: alphabet._lloyd_levels((0.0, 2.0, 3.0), 2, 2**64)),
-    ("tas_lloyd_levels", lambda: alphabet._lloyd_levels((0.0, 2.0, 3.0), True, 3)),
+    ("tas_lloyd_levels", lambda: alphabet._lloyd_levels((0.0, 2.0, 3.0), 2, True)),
     ("tas_gaussian_source", lambda: GAUSSIAN_SOURCE(True, 1.0)),
     ("tas_gaussian_source", lambda: GAUSSIAN_SOURCE(3, 1)),
-], ids=["group-past-size_t", "iterations-past-size_t", "bool-size", "bool-count", "int-sigma"])
+], ids=["group-past-size_t", "iterations-past-size_t", "bool-iterations", "bool-count", "int-sigma"])
 def test_an_integer_the_abi_cannot_carry_is_declined(monkeypatch, entry, run):
     """An argument past its C type, or not an exact ``int``/``float``, never wraps at ctypes: the reference runs."""
     spy = _Spy(ENGINE.lib)
