@@ -1,13 +1,7 @@
 """CPU checks for ``tessera.serving.glm53_prefill``.
 
-The KDA output-norm hook and the sequence-parallel mHC rebind, without vLLM:
-config stand-ins for the decline rules, file digests for the source-identity
-guard, and two threads standing in for the two TP ranks (a barrier-backed
-all-reduce, all-gather and reduce-scatter) for the forward itself.  The
-forward check runs a toy decoder stack whose mHC, attention and MLP are
-per-token and row-parallel the way the model's are, and holds the rebound
-forward to the stock one exactly, with and without the SP branch, at an even
-and an odd token count.
+Two threads stand in for the tensor-parallel ranks. The tests compare the
+sequence-parallel forward with the stock forward at even and odd token counts.
 """
 from __future__ import annotations
 
@@ -30,8 +24,7 @@ from glm53_prefill_support import (
 
 @pytest.fixture(autouse=True)
 def _reset_prefill_flag_latches():
-    flags = ("TESSERA_GLM53_ONORM_CUDA", "TESSERA_GLM53_SP_MHC",
-             "TESSERA_GLM53_KDA_CONV_SPLIT")
+    flags = ("TESSERA_GLM53_SP_MHC", "TESSERA_GLM53_KDA_CONV_SPLIT")
     for flag in flags:
         reset_for_tests(flag)
     yield
@@ -52,60 +45,11 @@ def _config(**over):
     text = NS(mhc=over.pop("mhc", True))
     cfg = NS(model_config=NS(hf_config=NS(architectures=arch, text_config=text)),
              parallel_config=NS(**par),
-             compilation_config=NS(custom_ops=over.pop("custom_ops", ["none"])),
+             compilation_config=NS(custom_ops=["none"]),
              scheduler_config=NS(max_num_batched_tokens=2048),
              speculative_config=over.pop("speculative", None))
     assert not over
     return cfg
-
-
-def test_onorm_hook_appends_for_glm5next_only(monkeypatch):
-    monkeypatch.setenv("TESSERA_GLM53_ONORM_CUDA", "1")
-    cfg = _config()
-    assert gp.enable_onorm_cuda(cfg) is True
-    assert cfg.compilation_config.custom_ops == ["none", "+fused_rms_norm_gated"]
-    assert gp.enable_onorm_cuda(cfg) is True  # idempotent: no second append
-    assert cfg.compilation_config.custom_ops.count("+fused_rms_norm_gated") == 1
-
-    other = _config(architectures=["Qwen3ForCausalLM"])
-    assert gp.enable_onorm_cuda(other) is False
-    assert other.compilation_config.custom_ops == ["none"]
-
-
-def test_onorm_hook_is_not_fooled_by_a_reused_id(monkeypatch):
-    """CPython hands a dead object's id to a new one.  A config this hook enabled can die and
-    its id go to a config whose serve named the op itself, which is the serve's decision."""
-    monkeypatch.setenv("TESSERA_GLM53_ONORM_CUDA", "1")
-    monkeypatch.setattr(gp, "_ONORM_DONE", type(gp._ONORM_DONE)())
-    monkeypatch.setattr(gp, "id", lambda obj: 42, raising=False)  # every config gets one id
-    assert gp.enable_onorm_cuda(_config()) is True
-    assert gp.enable_onorm_cuda(_config(custom_ops=["all", "+fused_rms_norm_gated"])) is False
-
-
-@pytest.mark.parametrize("ops", [["none", "-fused_rms_norm_gated"], ["all", "+fused_rms_norm_gated"]])
-def test_onorm_hook_respects_the_serve_either_way(monkeypatch, ops):
-    monkeypatch.setenv("TESSERA_GLM53_ONORM_CUDA", "1")
-    cfg = _config(custom_ops=list(ops))
-    assert gp.enable_onorm_cuda(cfg) is False
-    assert cfg.compilation_config.custom_ops == ops
-
-
-@pytest.mark.parametrize("value", [None, "0"])
-def test_onorm_hook_is_off_unless_the_serve_asks(monkeypatch, value):
-    # Off by default: outside mode NONE the hook changes a stock default.
-    if value is None:
-        monkeypatch.delenv("TESSERA_GLM53_ONORM_CUDA", raising=False)
-    else:
-        monkeypatch.setenv("TESSERA_GLM53_ONORM_CUDA", value)
-    cfg = _config()
-    assert gp.enable_onorm_cuda(cfg) is False
-    assert cfg.compilation_config.custom_ops == ["none"]
-
-
-def test_onorm_flag_refuses_an_unknown_value(monkeypatch):
-    monkeypatch.setenv("TESSERA_GLM53_ONORM_CUDA", "yes")
-    with pytest.raises(ValueError, match="TESSERA_GLM53_ONORM_CUDA"):
-        gp.enable_onorm_cuda(_config())
 
 
 def test_sp_eligible_config_has_no_decline_reason(monkeypatch):
@@ -682,46 +626,55 @@ def test_kda_recompile_compiles_exactly_the_edited_stock_method(tmp_path):
     assert new.__globals__["_tessera_glm53_conv_split"] is gp.conv_split
 
 
-def test_serve_start_imports_and_install_order(monkeypatch):
-    """What ``install_for_current_config`` does at serve start with every flag on and no
-    inspected interface matching: the ONORM append, then SP mHC (importing ``SP_MODULES``
-    in order), then the KDA conv split (importing ``KDA_MODULES``), and nothing else."""
+@pytest.fixture
+def current_config(monkeypatch):
     import sys
-    import types
 
     cfg = _config()
-    vllm = types.ModuleType("vllm")
-    vllm_config = types.ModuleType("vllm.config")
-    vllm_config.get_current_vllm_config_or_none = lambda: cfg
-    vllm.config = vllm_config
-    monkeypatch.setitem(sys.modules, "vllm", vllm)
-    monkeypatch.setitem(sys.modules, "vllm.config", vllm_config)
-    for name, value in (("TESSERA_GLM53_ONORM_CUDA", "1"), ("TESSERA_GLM53_SP_MHC", "force"),
-                        ("TESSERA_GLM53_KDA_CONV_SPLIT", "on")):
-        monkeypatch.setenv(name, value)
+    vllm_config = NS(get_current_vllm_config_or_none=lambda: cfg)
+    monkeypatch.setitem(sys.modules, "vllm", NS(config=vllm_config))
+    return cfg
+
+
+@pytest.mark.parametrize("value", ["1", "yes"])
+def test_install_ignores_retired_onorm_flag(monkeypatch, current_config, value):
+    monkeypatch.setenv("TESSERA_GLM53_ONORM_CUDA", value)
+    gp.install_for_current_config()
+    assert current_config.compilation_config.custom_ops == ["none"]
+    for name in ("onorm_cuda_enabled", "enable_onorm_cuda", "ONORM_OP", "_ONORM_DONE"):
+        assert not hasattr(gp, name), name
+
+
+def test_serve_start_imports_and_install_order(monkeypatch, current_config):
+    """SP and KDA check their module digests before the mHC fusion install."""
+    import types
+
+    from tessera.serving import mhc_fusion, stock_interface
+
+    monkeypatch.setenv("TESSERA_GLM53_SP_MHC", "force")
+    monkeypatch.setenv("TESSERA_GLM53_KDA_CONV_SPLIT", "on")
     monkeypatch.setattr(gp, "_INSTALLED", {})
-    monkeypatch.setattr(gp, "_ONORM_DONE", type(gp._ONORM_DONE)())
     events = []
 
     def fake_import(name):
         events.append(("import", name))
         return types.ModuleType(name)  # no __file__, so no digest and no interface matches
 
-    from tessera.serving import stock_interface
     monkeypatch.setattr(stock_interface, "importlib", NS(import_module=fake_import))
-    for fn_name in ("enable_onorm_cuda", "install_sp_mhc", "install_kda_conv_split"):
-        def wrapped(config, orig=getattr(gp, fn_name), fn_name=fn_name):
+    for module, fn_name in ((gp, "install_sp_mhc"), (gp, "install_kda_conv_split"),
+                            (mhc_fusion, "install_mhc_fusion")):
+        def wrapped(config, orig=getattr(module, fn_name), fn_name=fn_name):
             events.append(("install", fn_name))
             return orig(config)
-        monkeypatch.setattr(gp, fn_name, wrapped)
+        monkeypatch.setattr(module, fn_name, wrapped)
 
     gp.install_for_current_config()
 
-    assert events == ([("install", "enable_onorm_cuda"), ("install", "install_sp_mhc")]
+    assert events == ([("install", "install_sp_mhc")]
                       + [("import", n) for n in gp.SP_MODULES]
                       + [("install", "install_kda_conv_split")]
-                      + [("import", n) for n in gp.KDA_MODULES])
-    assert cfg.compilation_config.custom_ops == ["none", "+fused_rms_norm_gated"]
+                      + [("import", n) for n in gp.KDA_MODULES]
+                      + [("install", "install_mhc_fusion")])
 
 
 def test_kda_install_off_by_default_and_declines_on_digest_mismatch(monkeypatch, tmp_path):
