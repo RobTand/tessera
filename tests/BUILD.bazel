@@ -1335,19 +1335,6 @@ ts_py_test(
     timeout = "moderate",
 )
 
-ts_py_library(
-    name = "test_alphabet_lib",
-    srcs = [
-        "test_alphabet.py",
-    ],
-    deps = [
-        "//src/tessera:__init__",
-        "//src/tessera:alphabet",
-        "//src/tessera:errors",
-        "//src/tessera:grammar",
-    ],
-)
-
 ts_py_test(
     name = "test_alphabet_engine_slot",
     path = "tests/test_alphabet_engine_slot.py",
@@ -1378,6 +1365,19 @@ ts_py_library(
     deps = [
         "//src/tessera:__init__",
         "//src/tessera:alphabet",
+    ],
+)
+
+ts_py_library(
+    name = "test_alphabet_lib",
+    srcs = [
+        "test_alphabet.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:alphabet",
+        "//src/tessera:errors",
+        "//src/tessera:grammar",
     ],
 )
 
