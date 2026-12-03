@@ -2431,6 +2431,7 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
+        "//src/tessera:errors",
         "//src/tessera:trellis",
     ],
 )
