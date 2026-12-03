@@ -639,14 +639,17 @@ def test_dense_split_k_matches_one_slice_and_window_replay(comparisons):
                                                           limit=float("inf") if p == 2 else None)
             return references[splits]
 
+        ntiles = (n - 1) // 64 + 1
+        limit = min(32, len(fw.kperm[0]) // 8, 256 // ntiles)
+        parts = 1 if limit < 2 else 1 << (limit.bit_length() - 1)
         single = rd.forward(wire, table, sw.cuda(), xbytes, sa.cuda())
-        comparisons.check(single, *reference(1))
+        comparisons.check(single, *reference(parts))
         for m in (1, 2, 4, 8, 16, 17, 32, 33, 64, 65):
             args = (wire, table, sw.cuda(), xbytes[:m], sa[:m].cuda())
             with RecordPartials() as dense_call:
                 dense = rd.forward(*args)
             splits = dense_call.live_slices()
-            assert splits >= 2 and splits & (splits - 1) == 0
+            assert splits >= 2 and splits <= parts and splits & (splits - 1) == 0
             scratch = dense_call.scratch
             assert scratch is not None and scratch.shape == (splits, p, m, n)
             perm = fw.kperm[0].long()
@@ -654,17 +657,151 @@ def test_dense_split_k_matches_one_slice_and_window_replay(comparisons):
                 groups = perm[i * len(perm) // splits:(i + 1) * len(perm) // splits]
                 cols = (groups[:, None] * 16 + torch.arange(16)).flatten()
                 act, mat_slice = x.float()[:m, cols], w[:, :, cols].transpose(1, 2)
-                comparisons.check(scratch[i], *raw_reference(dot_products(act, mat_slice, arch), 1))
+                comparisons.check(scratch[i], *raw_reference(dot_products(act, mat_slice, arch), parts // splits))
             ids = torch.zeros(m, 1, device="cuda", dtype=torch.int32)
             with RecordPartials() as routed_call:
                 routed = rd.forward(*args, routing=rd.route(ids, torch.ones_like(ids).float(), 1),
                                     a_row_mode=0, mul_weight=False)
             routed_splits = routed_call.live_slices()
-            assert routed_splits >= 1 and routed_splits & (routed_splits - 1) == 0
+            assert routed_splits >= 1 and routed_splits <= parts and routed_splits & (routed_splits - 1) == 0
             if m <= (16 if m <= 16 else 32 if p == 2 or m <= 32 else 64):
                 assert routed_splits == splits
+            comparisons.check(routed, single[:m].cpu())
+            comparisons.check(dense, single[:m].cpu())
+            for result in (dense, routed):
+                comparisons.check(result, *(v[:m] for v in reference(parts)))
+
+
+@pytest.mark.skipif(not torch.version.hip or not torch.cuda.is_available(), reason="requires a ROCm device")
+def test_split_k_order_invariant_across_batches_and_routing():
+    """Verify #1864: fixed per-layer canonical Split-K order eliminates batch-size and routing drift."""
+    from torch.utils._python_dispatch import TorchDispatchMode
+    from tessera import rdna_regdirect as rd
+    from tessera.rdna_fragment_wire import repack_codes
+
+    arch = rd.rdna_quant.probed_platform_token(0, torch)
+    if arch not in rd.rdna_quant.SUPPORTED_RDNA_ARCHS:
+        pytest.skip("requires gfx1151 or gfx1201")
+
+    class RecordPartials(TorchDispatchMode):
+        scratch = None
+
+        def __torch_dispatch__(self, op, types, args=(), kwargs=None):
+            out = op(*args, **(kwargs or {}))
+            if op == torch.ops.aten.empty.memory_format and out.ndim == 4 and out.dtype == torch.float32:
+                assert self.scratch is None
+                self.scratch = out.fill_(float("nan"))
+            return out
+
+        def live_slices(self):
+            if self.scratch is None:
+                return 1
+            finite = self.scratch.isfinite().flatten(1).cpu()
+            written = int(finite.all(1).sum())
+            assert finite[:written].all() and not finite[written:].any()
+            return max(1, written)
+
+    n, g = 4096, 256
+    k = 16 * g
+    # Rate-4 wire where low nibble == 1 selects 448.0 (0x7e) and all other nibbles select 1.0 (0x38).
+    table = torch.full((4096,), 0x38, dtype=torch.uint8)
+    table[1::16] = 0x7E
+    codes = torch.zeros((1, 1, n, k), dtype=torch.uint8)
+    for grp in (0, 128, 192):
+        codes[:, :, :, grp * 16] = 1
+    fw = repack_codes(codes, [4] * k, projection_group="down", window_bits=12)
+    wire_d, tab_d = fw.to("cuda"), table.cuda()
+    sw_d = torch.ones((1, 1, n), device="cuda")
+
+    # Row A separates 4-part vs 2-part/1-part: P0=+200704, P1=+0.5, P2=0, P3=-200704 -> tree=0.5 (0x3f00), 2-part=0.0.
+    # Row B separates balanced binary tree from left-fold: P0=+0.0078125 (at g=1), P1=0, P2=+200704, P3=-200704
+    # -> binary tree = 0.0078125 (0x3c00), left-fold = 0.0 (0x0000).
+    row_a = torch.zeros((k,), dtype=torch.uint8)
+    row_a[0] = 0x7E
+    row_a[64 * 16:128 * 16:16] = 0x04  # 2^-7 = 0.0078125
+    row_a[192 * 16] = 0xFE
+    row_b = torch.zeros((k,), dtype=torch.uint8)
+    row_b[16] = 0x04
+    row_b[128 * 16] = 0x7E
+    row_b[192 * 16] = 0xFE
+    pair_rows = torch.stack((row_a, row_b), dim=0)
+
+    seen_slices = set()
+    ref_dense = None
+    for m in (2, 16, 32, 64, 128, 256):
+        x = pair_rows.repeat(m // 2, 1).cuda()
+        sa = torch.ones((m,), device="cuda")
+        with RecordPartials() as rec:
+            y = rd.forward(wire_d, tab_d, sw_d, x, sa)
+        seen_slices.add(rec.live_slices())
+        y_bits = y.view(torch.int16).cpu()
+        if ref_dense is None:
+            ref_dense = y_bits[:2]
             if arch == "gfx1201":
-                comparisons.check(routed, single[:m].cpu())
-                comparisons.check(dense, single[:m].cpu())
-            for result, count in ((dense, splits), (routed, routed_splits)):
-                comparisons.check(result, *(v[:m] for v in reference(count)))
+                want_a = torch.tensor(0.5, dtype=torch.bfloat16).view(torch.int16).item()
+                want_b = torch.tensor(0.0078125, dtype=torch.bfloat16).view(torch.int16).item()
+                assert (ref_dense[0] == want_a).all(), f"row A got {ref_dense[0, 0].item():#x} expected {want_a:#x}"
+                assert (ref_dense[1] == want_b).all(), f"row B got {ref_dense[1, 0].item():#x} expected {want_b:#x}"
+        assert torch.equal(y_bits, ref_dense.repeat(m // 2, 1)), f"dense drift at M={m}"
+    assert len(seen_slices) >= 2 and 1 in seen_slices, f"expected varying live_slices including 1, got {sorted(seen_slices)}"
+
+    # Paired two-term FP8: high term = Row A, low term = Row B must also stay invariant across M=2..64.
+    ref_paired = None
+    paired_slices = set()
+    for m in (2, 8, 32, 64):
+        x_hi = row_a.unsqueeze(0).repeat(m, 1).cuda()
+        x_lo = row_b.unsqueeze(0).repeat(m, 1).cuda()
+        sa = torch.ones((m,), device="cuda")
+        with RecordPartials() as rec:
+            y = rd.forward(wire_d, tab_d, sw_d, x_hi, sa, x_lo=x_lo, a_scale_lo=sa)
+        paired_slices.add(rec.live_slices())
+        y_bits = y.view(torch.int16).cpu()
+        if ref_paired is None:
+            ref_paired = y_bits[:1]
+            if arch == "gfx1201":
+                want_p = torch.tensor(0.5078125, dtype=torch.bfloat16).view(torch.int16).item()
+                assert (ref_paired[0] == want_p).all()
+        assert torch.equal(y_bits, ref_paired.repeat(m, 1)), f"paired dense drift at M={m}"
+    assert len(paired_slices) >= 2, f"expected varying paired live_slices, got {sorted(paired_slices)}"
+
+    # Routed E=4: expert 0 gets 2 rows alone, 2 rows alongside 62 rows to expert 1, or 128 rows.
+    e_codes = codes.expand(4, 1, n, k).contiguous()
+    fw_e = repack_codes(e_codes, [4] * k, projection_group="down", window_bits=12).to("cuda")
+    sw_e = torch.ones((4, 1, n), device="cuda")
+    routed_slices = set()
+    for ids_list, check_rows in (([0, 0], 2), ([0, 0] + [1] * 62, 2), ([0] * 128, 128)):
+        ids = torch.tensor(ids_list, dtype=torch.int32, device="cuda")[:, None]
+        rw = torch.ones((len(ids_list), 1), device="cuda")
+        x = pair_rows.repeat(len(ids_list) // 2, 1).cuda()
+        sa = torch.ones((len(ids_list),), device="cuda")
+        routing = rd.route(ids, rw, 4)
+        with RecordPartials() as rec:
+            y = rd.forward(fw_e, tab_d, sw_e, x, sa, routing=routing, a_row_mode=0)
+        routed_slices.add(rec.live_slices())
+        assert torch.equal(y[:check_rows].view(torch.int16).cpu(), ref_dense.repeat(check_rows // 2, 1)), (
+            f"routed drift for routes={len(ids_list)}"
+        )
+    assert len(routed_slices) >= 2 and 1 in routed_slices, (
+        f"expected varying routed live_slices including 1, got {sorted(routed_slices)}"
+    )
+
+    # Gate/up (P=2, N=1408, G=256 -> canonical_parts=8): verify invariance across splits 8 -> 4 -> 2 -> 1.
+    n_gu = 1408
+    gu_codes = torch.zeros((1, 2, n_gu, k), dtype=torch.uint8)
+    for grp in (0, 128, 192):
+        gu_codes[:, :, :, grp * 16] = 1
+    fw_gu = repack_codes(gu_codes, [4] * k, projection_group="gate_up", window_bits=12).to("cuda")
+    sw_gu = torch.ones((1, 2, n_gu), device="cuda")
+    gu_slices = set()
+    ref_gu = None
+    for m in (2, 16, 64, 128, 256):
+        x = pair_rows.repeat(m // 2, 1).cuda()
+        sa = torch.ones((m,), device="cuda")
+        with RecordPartials() as rec:
+            y = rd.forward(fw_gu, tab_d, sw_gu, x, sa)
+        gu_slices.add(rec.live_slices())
+        y_bits = y.view(torch.int16).cpu()
+        if ref_gu is None:
+            ref_gu = y_bits[:2]
+        assert torch.equal(y_bits, ref_gu.repeat(m // 2, 1)), f"gate_up dense drift at M={m}"
+    assert len(gu_slices) >= 3 and 1 in gu_slices, f"expected varying gate_up slices including 1, got {sorted(gu_slices)}"

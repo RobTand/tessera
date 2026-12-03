@@ -196,9 +196,18 @@ def fixture_scales(rows, *, positive=False):
     return tuple(torch.randint(1, 8, (rows, 1)).float() / d for d in divisors)
 
 
+def canonical_parts(rows, groups):
+    if rows <= 0 or groups < 16:
+        return 1
+    ntiles = (rows - 1) // 64 + 1
+    limit = min(groups >> 3, 32, 256 // ntiles)
+    return 1 << (limit.bit_length() - 1) if limit >= 2 else 1
+
+
 def check_case(args, w, sw, ids, rw, mode, dense, *, arch, comparisons,
                positive=False, require_split=False):
     p, n, k = w.shape[1:]
+    parts = canonical_parts(n, k // 16)
     routing = None if dense else rd.route(ids.cuda(), rw.cuda(), len(w))
     bm = None if dense else rd._routed_bm(routing, p, paired=True)
     rows = len(ids) if mode == 0 else ids.numel()
@@ -209,13 +218,11 @@ def check_case(args, w, sw, ids, rw, mode, dense, *, arch, comparisons,
 
     with RecordPartials() as single_rec:
         single = rd.forward(*inputs, **options)
-    single_splits = single_rec.live_slices()
     if single_rec.scratch is not None:
         assert single_rec.scratch.shape[-1] == n
 
     with RecordPartials() as zero_rec:
         zero = rd.forward(*inputs, **options, x_lo=torch.zeros_like(inputs[-2]), a_scale_lo=torch.zeros_like(inputs[-1]))
-    zero_splits = zero_rec.live_slices()
 
     with RecordPartials() as pair_rec:
         actual = rd.forward(*inputs, **options, x_lo=lo.cuda(), a_scale_lo=sl.cuda())
@@ -231,21 +238,14 @@ def check_case(args, w, sw, ids, rw, mode, dense, *, arch, comparisons,
     no_active = torch.zeros_like(active)
     single_ref = two_term_reference(
         w, sw, hi, sh, None, None, no_active, ids, rw, mode, options["limit"],
-        arch=arch, splits=single_splits,
+        arch=arch, splits=parts,
     )
     comparisons.check(single, *single_ref)
-    if arch == "gfx1201" or single_splits == zero_splits:
-        assert torch.equal(single.view(torch.int16), zero.view(torch.int16))
-    else:
-        zero_ref = two_term_reference(
-            w, sw, hi, sh, None, None, no_active, ids, rw, mode, options["limit"],
-            arch=arch, splits=zero_splits,
-        )
-        comparisons.check(zero, *zero_ref)
+    assert torch.equal(single.view(torch.int16), zero.view(torch.int16))
 
     pair_ref = two_term_reference(
         w, sw, hi, sh, lo, sl, active, ids, rw, mode, options["limit"],
-        arch=arch, splits=pair_splits,
+        arch=arch, splits=parts,
     )
     exact, banded, peak = comparisons.check(actual, *pair_ref)
     if positive:
