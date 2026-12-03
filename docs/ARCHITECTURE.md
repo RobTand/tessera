@@ -630,6 +630,94 @@ It is not numerical, native or serving qualification; those `*_qualification_inh
 Derived (inherited) timing, and tables without v3 scoped semantics, publish `menu_admitted` false.
 Held, failed, unsupported and pending results keep their refusal status and carry no `menu_admitted` key.
 
+## Standalone Rust alphabet engine (tessera-alphabet-rs, #2238)
+
+`rust/crates/tessera-alphabet-rs` is a standalone crate (empty `[workspace]`, committed `Cargo.lock`, `sha2` the
+only dependency). It builds a cdylib with a C ABI. The reference stays in `alphabet.py`. It is the default, the
+fallback and the differential oracle.
+
+**Opt-in registration contract.** `alphabet` holds a process-wide engine slot, `_ENGINE`, which is `None` by
+default. Only `alphabet.set_alphabet_engine(engine)` sets it, and the function returns the engine it replaces.
+`alphabet.use_alphabet_engine(engine)` overrides the slot for one `with` body. A `ContextVar` holds the override, so
+each thread and each asyncio task sees only its own, and the reset token restores exactly what the body replaced.
+Both functions refuse, with `TypeError`, an object that is not `None` and does not answer every name in
+`alphabet.ENGINE_METHODS`. Each dispatch reads the active engine once. `alphabet` never
+imports `tessera._alphabet_rs`, and no other package module imports it either. The loader imports `alphabet`, so the
+dependency points down. `tessera.serving` reaches `alphabet` and the whole producer side, but it cannot reach the
+loader. A serving process therefore never maps the library, and `runtime_contract.json` does not change
+(`tests/test_serving_native_extensions.py` checks this). A producer, a benchmark or a test opts in explicitly:
+`_alphabet_rs.enable()` installs the engine process-wide, `use_alphabet_rs()` scopes it to a `with` body through
+`use_alphabet_engine`, and `load()` returns it without installing it. The library is named by `TESSERA_ALPHABET_RS`, and its SHA-256 by
+`TESSERA_ALPHABET_RS_SHA256`. Both can also be passed as arguments.
+
+**Load contract (fail closed, by field).** The path and the pin are both required, and they are validated before
+any file is opened:
+- the pin must be 64 lowercase hex digits;
+- both must be `str`;
+- the path must be absolute, with no leading `//`, no surrounding whitespace and no NUL byte;
+- the path must have no empty, `.` or `..` component.
+
+The loader opens every directory of the path with `O_DIRECTORY | O_NOFOLLOW`, and the leaf with
+`O_NOFOLLOW | O_NONBLOCK`. A symlink anywhere on the path is refused, and so is a FIFO at the leaf. The leaf must be
+a regular file (`S_ISREG`). Each descriptor is closed by its own `finally`, so an exception at any point,
+`KeyboardInterrupt` included, leaves none open. The loader reads and hashes the leaf once from that descriptor, and
+the digest must equal the pin. It writes those bytes to a `memfd` and seals it (`F_SEAL_SEAL`, `F_SEAL_SHRINK`,
+`F_SEAL_GROW`, `F_SEAL_WRITE`), then `dlopen`s `/proc/self/fd/<memfd>`. No file is written, so a `noexec` temp
+directory does not matter, and after the seal the checked bytes cannot be changed. The memfd is closed on any
+exception before the load returns. Otherwise the engine keeps it, in a cache that holds one engine per digest and
+never removes one. A lock guards the load. The loader refuses a library whose ABI version
+differs. It also refuses an interpreter whose `sum()` is not compensated (CPython older than 3.12).
+`tests/test_alphabet_rs_loader.py` covers each refusal without a built library.
+
+**FFI contract.** Every entry point checks every buffer before it makes a slice:
+- the pointer is not null and is aligned (`align_offset`);
+- the byte length is computed with a checked multiplication and stays at or below `isize::MAX`;
+- the end address is computed with a checked addition;
+- every output is disjoint from every input and from every other output.
+
+Outputs are written through `&mut [MaybeUninit<T>]`, so caller storage that is not initialized is never read or
+referenced as `T`. On the Python side, every integer argument must be an exact `int` that fits its C type
+(`size_t`, or `uint32_t` for the depth). Any other value, including a `bool`, is declined before ctypes can wrap
+it, and the reference runs. A buffer that fails a check returns `REFUSED`, and a panic returns `PANICKED`. No panic
+unwinds into Python.
+
+The engine owns the CPU-bound Stage-C work. That work was more than 90% of a forest build in the profile.
+- `GAUSSIAN_SOURCE` (the erf bisection) and `GROUP_SCALED_SOURCE`.
+- `_lloyd_levels`, and through it `lloyd_max_grid`.
+- The scalar `build_forest` body below the cap: the contiguous and mass-balanced candidates, the Lloyd routing of
+  `_partition_cost`, `_order_block` and the `_emitted_cost` choice.
+- `_build_forest_kd` for k-tuple grids.
+- The SHA-256 payload of `grid_digest`.
+
+Python keeps these items:
+- the grid objects and their validation, `value_order`, `tuple_grid` and the registry;
+- the `require_*` refusals and the registered-digest cache;
+- the tree-partition forest;
+- `AnchorForest` validation, `reachable`, `decode`, `alphabet_plane` and `descendant_plane`.
+
+The kept items are not on the hot path. On E4M3, `descendant_plane()` takes 17 µs per call and `AnchorForest`
+validation takes 52 µs. With the engine, the 17 forest builds of the benchmark take 1.0 s together. A ctypes
+round trip that marshals the codes in and out takes 3.6 µs. The plane refusals stay in their Python homes
+(AGENTS.md rule 4) in every case. No wire byte, plane layout or digest changes.
+
+**Parity contract.** The engine returns the reference's bits, or it refuses and the reference runs. It reproduces the
+compensated `sum()` of CPython 3.12 and later and `float_pow`'s special cases. It calls `erf`, `exp` and `pow` from the
+libm of the same process, and the exponent of `pow` is opaque to LLVM. It uses Python's first-extremum `min`/`max`,
+stable `<`-only sorts and `bisect_right`. It refuses an element that is not an exact `float`, a non-finite value, and
+any `x ** 2` that CPython could raise on (overflow or underflow). An opt-in that cannot load the pinned library
+raises. It never falls back silently.
+
+**Evidence.** `tests/test_alphabet_rs_parity.py` runs each case with the engine and with the reference, and compares
+type and bit pattern. It also asserts that the engine accepted every call. The cases are: every rung of every
+registered grid that has a forest body, the call shape of `linear_encoding`, 40 random seeds, k-tuple grids of
+arity 2 (both partitions) and 3, Lloyd fits, both sources, every registered digest and refused inputs. Without the
+library the file skips with that reason, so BuildBuddy proves only the fallback and the loader refusals. The engine population runs on Flux.
+Crate mutants (plain sum, left bisect, last-minimum ties, last-maximum axis, big-endian digest) fail the file.
+`pow(x, 2.0)` against `x * x`, and stable `<` against `total_cmp` sorting, show no difference on these inputs. The
+Python reference makes these choices, so the engine keeps them. Measured before and after:
+`docs/measurements/2026-12-02-tessera-alphabet-rs-benchmark.md`. Open items: nothing ships the cdylib yet. To make
+the engine available, a build or packaging step must provide the library and its pin, and a producer must opt in.
+
 ## Experimental multi-term NVFP4 projection
 
 `tessera.multi_term_nvfp4` packs one to four activation terms into a Blackwell 16-row MMA tile.

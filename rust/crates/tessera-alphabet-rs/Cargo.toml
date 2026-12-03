@@ -1,0 +1,22 @@
+[package]
+name = "tessera-alphabet-rs"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Stage-C anchor forests, Gaussian sources, Lloyd levels and grid digests for tessera.alphabet, bit for bit"
+license-file = "../../../LICENSE"
+publish = false
+
+# A standalone crate: no root rust/Cargo.toml owns it.
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+sha2 = "0.10"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
