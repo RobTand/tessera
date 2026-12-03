@@ -10,7 +10,7 @@ from tessera import compact_prep
 from tessera.metadata import FP8_T2, NVFP4_T2
 from tessera.routed_fused_e2m1 import FusedRoutedE2M1MoE
 from tessera.serving import backend, fp8_route, native_ops, nvfp4_moe_route, nvfp4_quant, nvfp4_route
-from tessera.serving import short_conv_profile
+from tessera.serving import moe_route, short_conv_profile
 import serving_fp8_route_support as fp8
 import serving_nvfp4_moe_route_support as moe
 import window_nvfp4_serving_support as nvfp4
@@ -65,10 +65,28 @@ def load_dense(monkeypatch, route, two_term):
     method.process_weights_after_loading(layer)
 
 
-def load_experts(monkeypatch, two_term):
+def load_experts(monkeypatch, route, two_term):
     nvfp4.install_moe_protocol(monkeypatch)
     monkeypatch.setattr(backend, "require_platform_backs", lambda *a, **kw: None)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    if route is moe_route:
+        from tessera import regdirect_op
+        from serving_moe_route_support import _stack_scheme
+        from serving_moe_selected_support import _layer
+
+        layer = _layer()
+        scheme = _stack_scheme(2, 128, 256, 1024, 4096, 4096)
+        if two_term:
+            scheme.update(activation_contract=FP8_T2, native_library="tessera_regdirect_routed")
+        monkeypatch.setattr(backend, "probed_platform_token", lambda *a, **kw: "sm_121")
+        owner = SimpleNamespace(launch_pair=("symbol", "decoder"), device=torch.device("cpu"))
+        prepared = SimpleNamespace(adapter=lambda: owner, native_owner=lambda: owner, device=owner.device)
+        monkeypatch.setattr(moe_route._RankLocalPackedIntake, "finish", lambda *a: prepared)
+        monkeypatch.setattr(regdirect_op, "ResidentRegDirect", lambda *a: owner, raising=False)
+        method = route.build_tessera_moe_method(scheme, "experts", "resident", layer)
+        method.create_weights(layer, 2, 128, 256, torch.bfloat16)
+        method.process_weights_after_loading(layer)
+        return
     monkeypatch.setattr(native_ops, "require_window_nvfp4_t2_device", lambda *_: None)
     monkeypatch.setattr(compact_prep, "prepare_window_lut_compact", prepare_reference)
     monkeypatch.setattr(FusedRoutedE2M1MoE, "from_bundles",
@@ -86,11 +104,12 @@ def load_experts(monkeypatch, two_term):
     method.process_weights_after_loading(layer)
 
 
-@pytest.mark.parametrize("route", [nvfp4_route, fp8_route, nvfp4_moe_route], ids=["nvfp4", "fp8", "nvfp4_moe"])
+@pytest.mark.parametrize("route", [nvfp4_route, fp8_route, nvfp4_moe_route, moe_route],
+                         ids=["nvfp4", "fp8", "nvfp4_moe", "fp8_moe"])
 @pytest.mark.parametrize("two_term", [False, True], ids=["T1", "T2"])
 def test_load_short_conv(monkeypatch, short_conv, route, two_term):
-    if route is nvfp4_moe_route:
-        load_experts(monkeypatch, two_term)
+    if route in (nvfp4_moe_route, moe_route):
+        load_experts(monkeypatch, route, two_term)
     else:
         load_dense(monkeypatch, route, two_term)
     states, output = torch.tensor([1., 2.]), torch.full((2,), float("nan"))

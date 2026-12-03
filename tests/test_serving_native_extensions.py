@@ -1124,3 +1124,12 @@ def test_legacy_dense_dispatch_borrows_planes_without_owning_vectors():
     assert "std::vector" not in body
     views = re.findall(r"c10::ArrayRef<torch::Tensor>\(&\w+,\s*1\)", body)
     assert len(views) == len(planes), "every legacy plane must borrow its live Tensor parameter"
+
+
+@pytest.mark.parametrize("name", ["tessera_regdirect_routed", "tessera_two_term_fp8_quant"])
+def test_routed_fp8_t2_library_identity(name):
+    matches = [lib for lib in _declared_libraries() if fnmatch.fnmatch(name + ".so", lib["filename_glob"])]
+    assert [lib["module_name_prefix"] for lib in matches] == [name]
+    assert Path(ext.native_source_path(name)).name == name.removeprefix("tessera_") + ".cu"
+    assert matches[0]["lane"]["decoder"] == "native_routed_regdirect_e4m3_t2"
+    assert all(row["status"] == "refused" for row in matches[0]["when_unavailable"].values())

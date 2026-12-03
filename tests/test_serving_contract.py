@@ -437,6 +437,8 @@ def test_v74_requires_the_fused_activation_field(contract):
     doc = copy.deepcopy(contract)
     del doc["fused_module"]["fields"]["activation_contract"]
     doc["contract_version"] = 73
+    from tessera.serving.ext import native_extensions_for_version
+    doc["native_extensions"] = native_extensions_for_version(doc["contract_version"])
     validate_serving_contract(doc)
     doc["contract_version"] = 74
     with pytest.raises(ValueError, match=r"fused_module\.fields.*activation_contract"):
@@ -1921,3 +1923,19 @@ def test_format_structures_follow_the_dispatch_builders(contract):
     for entry in older["formats"]:
         del entry["structures"]
     validate_serving_contract(older)
+
+
+def test_routed_fp8_t2_inventory_and_launch(contract):
+    from tessera.serving.dispatch_spec import experimental_launch_pairs
+
+    assert contract["contract_version"] == 76
+    pair = ("tessera::routed_regdirect_classes", "native_routed_regdirect_e4m3_t2")
+    assert pair in experimental_launch_pairs("TESSERA_FP8", structure="routed_moe", mode="resident")
+    for version in (73, 74, 75):
+        historical = copy.deepcopy(contract)
+        historical["contract_version"] = version
+        historical["native_extensions"] = [entry for entry in historical["native_extensions"]
+                                           if entry["lane"]["decoder"] != pair[1]]
+        if version == 73:
+            del historical["fused_module"]["fields"]["activation_contract"]
+        validate_serving_contract(historical)

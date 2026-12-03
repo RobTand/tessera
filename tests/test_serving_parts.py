@@ -813,14 +813,14 @@ def test_part_activation_agrees_with_its_plan_and_method(tmp_path, tamper):
     config_path = path / "tessera_part_config.json"
     config = json.loads(config_path.read_text())
     qconfig = config["quantization_config"]
-    qconfig["config_groups"]["stack1"]["scheme"]["activation_contract"] = FP8_T2
+    qconfig["config_groups"]["stack1"]["scheme"].update(activation_contract=FP8_T2, native_library="tessera_regdirect_routed")
     if tamper == "group":
         qconfig["config_groups"]["stack1"]["scheme"]["groups"]["w2"]["activation_contract"] = "fp8_per_token_dynamic"
     if tamper != "method":
         qconfig["quant_method"] = "tessera_activation_v1"
     config_path.write_text(json.dumps(config))
     if tamper != "manifest":
-        _change(path, lambda m: m["modules"][stack].update(activation_contract=FP8_T2))
+        _change(path, lambda m: m["modules"][stack].update(activation_contract=FP8_T2, native_library="tessera_regdirect_routed"))
     out = tmp_path / "merged"
     if tamper:
         reason = {"method": "activation_contract selections require quant_method 'tessera_activation_v1'",

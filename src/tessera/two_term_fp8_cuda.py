@@ -5,7 +5,7 @@ from pathlib import Path
 
 import torch
 
-from .serving.ext import GUARDED_BUILD_SUFFIX, jit_build_directory
+from .serving.ext import GUARDED_BUILD_SUFFIX, jit_build_directory, native_source_path
 from .load_built import load_built
 from .serving import backend
 
@@ -25,9 +25,9 @@ def _ext():
     backend.pin_build_arch(token, torch)
     root = Path(os.getenv("TORCH_EXTENSIONS_DIR") or Path.home() / "tmp/torch-ext-routed-fused")
     build = root / (f"{name}_{token}" + GUARDED_BUILD_SUFFIX)
-    src = Path(__file__).parent / "serving/csrc/two_term_fp8_quant.cu"
+    src = native_source_path(name)
     with jit_build_directory(build) as build:
-        return load(name=name, sources=[str(src)], build_directory=build,
+        return load(name=name, sources=[src], build_directory=build,
                     extra_cuda_cflags=["-O3", "-lineinfo", *backend.offload_flags(token)])
 
 

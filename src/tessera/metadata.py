@@ -642,10 +642,17 @@ ROUTES: dict[str, dict] = {
 TESSERA_FAMILIES = tuple(ROUTES)
 
 
+REGDIRECT_LIBRARY = "tessera_regdirect_routed"
+
+
 def routed_native_library(family: str, fields: Mapping, target: str) -> str | None:
     """A missing library uses the historical offline table price for this family."""
     libraries = {TESSERA_FP8: ("e4m3mma", "e4m3"), TESSERA_BF16: ("value",), TESSERA_NVFP4: (None,)}[family]
     library = fields.get("native_library")
+    if family == TESSERA_FP8 and fields.get("activation_contract") == FP8_T2:
+        if library != REGDIRECT_LIBRARY:
+            raise ValueError(f"{target}: {FP8_T2} requires native_library={REGDIRECT_LIBRARY!r}, got {library!r}")
+        return library
     if library is None:
         return libraries[0]
     if library not in libraries:
