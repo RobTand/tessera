@@ -348,6 +348,32 @@ def test_gained_consumers_must_reach_a_base_importer_of_this_source(tessera, ent
     assert bad_edge[1] not in core.promoted_sources(base, head)
 
 
+def test_promotion_requires_the_entry_caller_in_measured_test_reach(tessera):
+    core = tessera.core
+    caller, staged = _PROMOTION
+    imports = {'tests/route': {caller, 'src/peer'}, 'tests/scan': {'src/x', 'src/peer'},
+               'tests/other': {staged, 'src/peer'}}
+    edges = {(test, source) for test, sources in imports.items() for source in sources}
+    edges.update({('tools/a', caller), ('tools/cli', 'src/x')})
+    # tests/scan reads tools/a as data, so its reach stops before tools/a's imports.
+    reach = {**imports, 'tests/scan': imports['tests/scan'] | {'tools/a'}}
+    base = core.measure(reach, edges)
+    baseline = core.baseline_record(base)
+    route_reach = {**reach, 'tests/route': reach['tests/route'] | {staged}}
+    entry = core.measure(route_reach, edges | {_PROMOTION})
+    assert core.compare(base, entry, baseline) == []
+    assert core.promoted_sources(base, entry) == {staged: 'src'}
+
+    head = core.measure({**route_reach, 'tests/scan': reach['tests/scan'] | {staged}},
+                        edges | {_PROMOTION, ('src/x', staged)})
+    errors = core.compare(base, head, baseline)
+    edge = 'src/x -> src/staged'
+    assert any(e.startswith('existing source fanout grew:') and edge in e for e in errors), (
+        f'gate accepted {edge} although tests/scan never reached serving/route in the base: {errors}')
+    assert any(e.startswith('existing test reach grew:') and 'tests/scan +1' in e and edge in e for e in errors)
+    assert core.promoted_sources(base, head) == {}
+
+
 @pytest.mark.parametrize('diff_source', ['argument', 'measurement', 'accepted-test-edge'])
 def test_summary_reports_only_structural_promotions(tessera, tmp_path, capsys, diff_source):
     core = tessera.core
