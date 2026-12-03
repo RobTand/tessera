@@ -34,13 +34,12 @@ no-torch proofs in `Boundary` and the selected bytes tests in `Bazel`.
 
 ## What happens to a PR
 
-Mergify checks one PR at a time, in `queue` label order. There are no priority lanes.
-For each PR, Mergify opens a temporary draft on a `mergify/merge-queue/` branch.
-The draft contains the newest `master` and that PR. Its `gate` must pass before merge.
-An external merge resets the check. Original PR heads stay unchanged.
+Mergify checks up to two batch drafts at once in queue order.
+Each `mergify/merge-queue/` draft includes its batch and earlier batches on the latest `master`.
+An external merge resets the draft check. Original PR heads stay unchanged.
 
-Mergify merges each passing PR with a merge commit. A failed PR leaves the queue.
-Mergify adds `dequeued` and links the failure. Checks have a 60-minute timeout and no automatic retries.
+Mergify allows 60 minutes per check and retries failed checks once. After `gate` passes, it merges each PR with a merge commit.
+When Mergify dequeues a PR, it adds `dequeued` and links the failure.
 
 ## Requeue after a failure
 

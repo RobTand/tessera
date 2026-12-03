@@ -282,10 +282,10 @@ cites its one-test strict-CUDA transport canary receipt. The lane is not yet
 qualified. Until it is, the CUDA-gated surface has no qualified route.
 
 
-Re-stamped 2026-11-15 for the FIFO queue. Source: `.mergify.yml`.
-One serial queue requires `queue`, `branch rule` and `pr-gate` on the original PR.
-Each draft checks one PR on the newest master, in `queue` label order.
-The batch draft requires `gate`. The retired TL3 approval path is removed.
+`.mergify.yml` defines two queue rules in serial mode. The first, `quarantine`, handles PRs that change `tools/ci/gate_quarantine.json` (`batch_size: 1`). The `default` rule handles the rest (`batch_size: 4`).
+Original PRs need the `queue` label and passing `branch rule` and `pr-gate` checks. Each batch draft includes earlier batches and requires `gate` to pass.
+Mergify checks up to two drafts at once (`max_parallel_checks: 2`). Both rules set `checks_timeout: 60 minutes` and retry failed checks once (`max_checks_retries: 1`).
+Tessera retired the TL3 approval path.
 
 The hosted `branch rule` check enforces branch rule 12 for pull requests.
 The branch must match `tessera-<issue>` or `tessera-<issue>-<word>` and link that issue in the body.
