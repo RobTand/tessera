@@ -142,6 +142,7 @@ ts_py_library(
         ":structure",
         ":tensor_digest",
         ":unit_artifact",
+        ":unit_codec",
         ":wire_recipes",
     ],
 )
