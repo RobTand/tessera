@@ -186,3 +186,18 @@ def test_qualified_operation_equality_and_mismatch_are_preserved():
     assert actual != other
     assert S.moe_census_symbol_base(S.MOE_GEMM_SYMBOL + ":triton") == S.MOE_GEMM_SYMBOL
 
+
+
+@pytest.mark.parametrize("family,grid,library", [
+    (S.TESSERA_FP8, "E4M3", "value"), (S.TESSERA_FP8, "E4M3", "bogus"),
+    (S.TESSERA_FP8, "E4M3", []), (S.TESSERA_BF16, "BF16", "e4m3"),
+    (S.TESSERA_NVFP4, "E2M1x2", "e4m3mma"),
+])
+def test_native_library_must_belong_to_family(family, grid, library):
+    scheme = _moe(family=family, grid=grid, hidden=256, inter=256,
+                  plane="LUT" if family == S.TESSERA_NVFP4 else "CHANNEL")
+    expected = {S.TESSERA_FP8: "e4m3mma", S.TESSERA_BF16: "value", S.TESSERA_NVFP4: None}
+    legacy = S.validate_tessera_moe_scheme(scheme, "experts")
+    with pytest.raises(ValueError, match=f"experts.*{family}.*native_library"):
+        S.validate_tessera_moe_scheme(dict(scheme, native_library=library), "experts")
+    assert legacy["native_library"] == expected[family]

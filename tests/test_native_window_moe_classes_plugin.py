@@ -90,12 +90,13 @@ def test_cpu_missing_storage_metadata_is_a_load_time_error(field):
         validate_tessera_moe_scheme(bad, "missing storage metadata")
 
 
-def _new_method(family, layout, degree, rank):
+def _new_method(family, layout, degree, rank, *, native_library=None):
     # Reuse the established real-vLLM layer fixture, not its CPU stub_runtime.
     from native_window_moe_method_support import _native_layer
     from vllm.model_executor.layers.fused_moe.fused_moe_method_base import FusedMoEMethodBase
 
     scheme, wires = wire_fixture(family, layout)
+    scheme = dict(scheme, native_library=native_library) if native_library else scheme
     layer = _native_layer(tp_rank=rank, tp_size=degree, hidden=HIDDEN,
                           inter=INTERMEDIATE, experts=EXPERTS)
     layer.global_num_experts = EXPERTS
@@ -360,3 +361,22 @@ def test_real_plugin_load_refuses_projection_errors(family, defect):
                 _callback(layer, storage, shard, blob)
         with pytest.raises(GrammarError, match="wire length 0"):
             method.process_weights_after_loading(layer)
+
+
+@cuda
+@pytest.mark.parametrize("choice", ["auto", "f16"])
+def test_plugin_refuses_unpriced_native_library(monkeypatch, choice):
+    monkeypatch.setenv(rf.ENV_E4M3_MMA, choice)
+    major, minor = torch.cuda.get_device_capability()
+    native = choice == "auto" and 10 * major + minor >= rf.E4M3_MMA_MIN_SM
+    selected, other = ("e4m3mma", "e4m3") if native else ("e4m3", "e4m3mma")
+    for declared in (selected, None, other):
+        method, layer, _, wires = _new_method("e4m3", "mixed", 1, 0, native_library=declared)
+        storage, shard = next(iter(wires))
+        if declared == selected or (declared is None and native):
+            _callback(layer, storage, shard, wires[storage, shard])
+            assert method._rank_local_intake.placed_projections() == 1
+        else:
+            with pytest.raises(ValueError, match="synthetic.experts.*native_library.*--target-platform"):
+                _callback(layer, storage, shard, wires[storage, shard])
+            assert method._rank_local_intake is None

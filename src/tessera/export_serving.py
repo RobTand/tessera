@@ -176,6 +176,7 @@ from tessera.export import (  # noqa: E402
     ActivationSource, encode_linear_planes, encode_linears_planes, served_recipe)
 from tessera.fused import pack_fused, shared_input_global_scale  # noqa: E402
 from types import SimpleNamespace
+from tessera.serving.backend import validate_platform_token
 from tessera.serving.contract import (  # noqa: E402
     PAYLOAD_FAMILY_BY_ROUTE, cell_activation_contract, cell_covers_rung, classify_construction, construction_entry,
     format_entry, load_serving_contract, output_partitions, require_stock_target_names, vllm_module_name)
@@ -1400,6 +1401,7 @@ def packed_expert_stacks(expert_shapes):
 
 def plan_expert_stack(stack: str, experts: dict, grid, q256: int, *,
                       source_layout: str = MOE_SOURCE_UNPACKED, config: dict,
+                      target_platform: str | None = None,
                       allow_unserveable: bool = False):
     """Everything about a planned expert stack that must be refused BEFORE the encode.
 
@@ -1431,6 +1433,8 @@ def plan_expert_stack(stack: str, experts: dict, grid, q256: int, *,
       routed stack cannot be half passed through, because vLLM builds ONE
       method for it.
     """
+    if target_platform is not None:
+        validate_platform_token(target_platform)
     family = family_for(grid)
     try:
         refuse_a_family_with_no_expert_route(family, stack)
@@ -1518,7 +1522,10 @@ def plan_expert_stack(stack: str, experts: dict, grid, q256: int, *,
     if family != NVFP4:
         from tessera.routed_fused import library_for
 
-        record["native_library"] = library_for("value" if family == BF16 else "e4m3")
+        try:
+            record["native_library"] = library_for("value" if family == BF16 else "e4m3", token=target_platform)
+        except (ValueError, GrammarError) as exc:
+            raise SystemExit(f"{stack}: {exc}") from exc
     assign_expert_unit_rungs(record, {})
     check_native_class_geometry(record, allow_unserveable=allow_unserveable)
     return record
@@ -1731,7 +1738,7 @@ def check_native_class_geometry(record, *, fit_tp_size=1, allow_unserveable=Fals
 
 
 def plan_packed_expert_stack(stack: str, sources: dict, grid, q256: int, *,
-                             source_layout: str, config: dict,
+                             source_layout: str, config: dict, target_platform: str | None = None,
                              allow_unserveable: bool = False):
     """Normalise one explicitly-described packed source to canonical units.
 
@@ -1782,7 +1789,7 @@ def plan_packed_expert_stack(stack: str, sources: dict, grid, q256: int, *,
         }
     record = plan_expert_stack(
         stack, synthetic, grid, q256, source_layout=source_layout, config=config,
-        allow_unserveable=allow_unserveable)
+        target_platform=target_platform, allow_unserveable=allow_unserveable)
     for unit in record["units"]:
         projection = unit["projection"]
         physical_projection = ("gate_up_proj" if projection in
@@ -1834,7 +1841,7 @@ def packed_expert_weight(source: torch.Tensor, unit: dict) -> torch.Tensor:
 
 
 def project_expert_plan(source_shapes: dict, source_config: dict,
-                        stack_plan: dict) -> dict:
+                        stack_plan: dict, *, target_platform: str | None = None) -> dict:
     """JSON producer view of source slices and the groups the exporter writes.
 
     Header shapes and explicit stack choices go through the same planners as
@@ -1843,6 +1850,8 @@ def project_expert_plan(source_shapes: dict, source_config: dict,
     """
     from tessera.control import grid_for_name
 
+    if target_platform is not None:
+        validate_platform_token(target_platform)
     routed = {name: tuple(shape) for name, shape in source_shapes.items()
               if ROUTED_EXPERT_2D.fullmatch(name)}
     packed = {name: tuple(shape) for name, shape in source_shapes.items()
@@ -1870,13 +1879,13 @@ def project_expert_plan(source_shapes: dict, source_config: dict,
         if stack in packed_stacks:
             planned = plan_packed_expert_stack(
                 stack, packed_stacks[stack], grid, choice["q256"],
-                source_layout=choice.get("source_layout"), config=source_config)
+                source_layout=choice.get("source_layout"), config=source_config, target_platform=target_platform)
         else:
             layout = choice.get("source_layout", MOE_SOURCE_UNPACKED)
             if layout != MOE_SOURCE_UNPACKED:
                 raise SystemExit(f"{stack}: unpacked source requires source_layout={MOE_SOURCE_UNPACKED}")
             planned = plan_expert_stack(stack, unpacked_stacks[stack], grid,
-                                        choice["q256"], config=source_config)
+                                        choice["q256"], config=source_config, target_platform=target_platform)
         planned["activation_contract"] = module_activation_contract(planned["family"], choice, stack)
         assign_expert_unit_rungs(planned, choice.get("unit_q256", {}))
         check_native_class_geometry(planned)
@@ -2499,6 +2508,8 @@ def _main(resources):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("src", type=Path)
     ap.add_argument("out", type=Path)
+    ap.add_argument("--target-platform", type=validate_platform_token,
+                    help="price routed lookup tables for this platform (for example, sm_86)")
     ap.add_argument("--shared-candidate-pricing", action="store_true",
                     help="add versioned per-process/rank replay-table composition; legacy unit prices stay intact")
     ap.add_argument("--grid", default="E2M1x2",
@@ -2935,12 +2946,12 @@ def _main(resources):
         if stack in packed_stacks:
             record = plan_packed_expert_stack(
                 stack, packed_stacks[stack], grid, q256,
-                source_layout=source_layout, config=src_config,
+                source_layout=source_layout, config=src_config, target_platform=args.target_platform,
                 allow_unserveable=args.allow_unserveable)
         else:
             record = plan_expert_stack(
                 stack, stacks[stack], grid, q256, source_layout=source_layout,
-                config=src_config,
+                config=src_config, target_platform=args.target_platform,
                 allow_unserveable=args.allow_unserveable)
         if record["family"] == NVFP4:
             from tessera.serving.scheme import e2m1_shape_reason
@@ -3375,6 +3386,7 @@ def _main(resources):
             options["research_selected_moe"] = research_execution.record()
         if priced_inputs is not None:
             options["priced_inputs_sha256"] = priced_inputs.sha256
+        options["native_libraries"] = {stack: spec["native_library"] for stack, spec in stack_plan.items()}
         options["plan"] = plan_snapshot.published() if plan_snapshot is not None else None
         options["plan_sha256"] = plan_snapshot.sha256 if plan_snapshot is not None else None
         # The authority file's digest also binds the canonical capture it
@@ -4084,7 +4096,7 @@ def _main(resources):
                 "roles": spec["groups"][group]["roles"], "wire_stride": max(lengths)}
         scheme = {
             "family": spec["family"], "structure": STRUCTURE_ROUTED_MOE, "activation_contract": spec["activation_contract"],
-            "source_layout": spec["source_layout"],
+            "source_layout": spec["source_layout"], "native_library": spec["native_library"],
             "expert_ids": spec["expert_ids"], "expert_classes": spec["expert_classes"],
             "grid": spec["grid"].name, "body": recipe.body.name,
             "plane": recipe.scale_plane.name, "experts": spec["experts"], "groups": groups,
@@ -4375,6 +4387,8 @@ def _main(resources):
         "vllm_fp4_predicate": tessera_fp4_predicate,
         "totals": totals, "modules": module_records,
     }
+    if args.target_platform is not None:
+        manifest["target_platform"] = args.target_platform
     if args.shared_candidate_pricing:
         from tessera.serving_parts import shared_candidate_pricing
         manifest["shared_candidate_resident_pricing"] = shared_candidate_pricing(

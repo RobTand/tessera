@@ -148,7 +148,7 @@ LIBRARIES = {
 from .serving.backend import E4M3_MMA_MIN_SM
 
 #: Automatic selection uses native E4M3 MMA from sm_89 and FP16 MMA on Ampere.
-#: Offline plans default to native E4M3 MMA. Select f16 to price the widened tables.
+#: Offline plans use --target-platform when supplied. Without a target, auto prices native E4M3 MMA.
 ENV_E4M3_MMA = "TESSERA_FUSED_E4M3_MMA"
 E4M3_MMA_CHOICES = ("auto", "f16", "e4m3")
 E4M3_MMA_DEFAULT = "auto"
@@ -318,7 +318,7 @@ def smem_bytes(mode: int, slot_words: int, *, mma8: bool = False) -> int:
 
 
 def library_for(family: str, token: str | None = None) -> str:
-    """Select the library for a target. Offline plans have no device token."""
+    """Select the library for the device token or the optional offline --target-platform."""
     if family != "e4m3":
         return family
     choice = os.environ.get(ENV_E4M3_MMA, E4M3_MMA_DEFAULT)
@@ -333,12 +333,24 @@ def library_for(family: str, token: str | None = None) -> str:
     return "e4m3mma"
 
 
-def library_for_device(family: str, device: torch.device) -> str:
+def library_for_device(family: str, device: torch.device, *, target: str | None = None,
+                       native_library: str | None = None) -> str:
     from .serving.backend import probed_platform_token
 
-    if family == "e4m3" and device.type == "cuda":
-        return library_for(family, token=probed_platform_token(device, torch))
-    return library_for(family)
+    token = probed_platform_token(device, torch) if family == "e4m3" and device.type == "cuda" else None
+    selected = library_for(family, token=token)
+    if native_library is not None and native_library != selected:
+        def width(library):
+            return "1-byte uint8" if library_mma8(library) else "2-byte int16"
+
+        choice = os.environ.get(ENV_E4M3_MMA, E4M3_MMA_DEFAULT)
+        platform_option = f" --target-platform {token} and" if token else ""
+        raise ValueError(
+            f"{target or 'routed stack'}: priced native_library={native_library!r} ({width(native_library)} LUT). "
+            f"{token or device} with {ENV_E4M3_MMA}={choice} selects {selected} ({width(selected)} LUT). "
+            f"Re-export with{platform_option} the same {ENV_E4M3_MMA} setting, "
+            "or serve on a matching device.")
+    return selected
 
 
 def library_mma8(library: str) -> bool:
@@ -1293,7 +1305,7 @@ class FusedRoutedWindowMoE:
     uniform: _UniformWindowKernel | None = None
 
     @classmethod
-    def from_bundles(cls, gate, up, down, *, expert_classes,
+    def from_bundles(cls, gate, up, down, *, expert_classes, native_library=None, target=None,
                      activation: str = "silu") -> "FusedRoutedWindowMoE":
         from .expert_classes import normalize_expert_classes, validate_gate_up_schedule
 
@@ -1302,7 +1314,7 @@ class FusedRoutedWindowMoE:
             raise GrammarError(f"activation {activation!r} is not served; the class dispatcher computes silu")
         if any(b.experts != down.experts for b in (gate, up)):
             raise GrammarError("gate/up/down expert counts disagree")
-        library = library_for_device(down.family, down.device)
+        library = library_for_device(down.family, down.device, native_library=native_library, target=target)
         views = []
         for desc in descriptors:
             start, end = desc["start"], desc["end"]

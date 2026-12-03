@@ -510,6 +510,7 @@ ts_py_library(
         ":producer_authority",
         ":routed_fused",
         ":serving/__init__",
+        ":serving/backend",
         ":serving/contract",
         ":serving/dense_ownership",
         ":serving/head_geometry",

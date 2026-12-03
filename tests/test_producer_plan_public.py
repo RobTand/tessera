@@ -117,7 +117,8 @@ def test_mixed_rank_layout_refuses_unpredictable_cut_before_write():
     with pytest.raises(SystemExit, match="unit-X.*TP2.*rank"):
         owner.require_plannable_unit_layout(wrong, 1088, "unit-X")
 
-def test_public_producer_api_and_safe_path_cli_use_real_expert_geometry(tmp_path):
+@pytest.mark.parametrize("target,library", [(None, "e4m3mma"), ("sm_86", "e4m3")])
+def test_public_producer_api_and_safe_path_cli_use_real_expert_geometry(tmp_path, monkeypatch, target, library):
     """An installed producer needs no experiment/sibling repository imports."""
     import hashlib
     from tessera import producer_plan
@@ -133,13 +134,7 @@ def test_public_producer_api_and_safe_path_cli_use_real_expert_geometry(tmp_path
     plan = tmp_path / "plan.json"
     plan.write_text(json.dumps({stack: {"grid": "E4M3", "q256": 1024,
                                         "source_layout": "unpacked_per_expert"}}))
-    expected = producer_plan.producer_projection(source, plan)
-    assert expected["schema"] == "tessera.expert_projection.v1"
-    assert [u["projection"] for u in expected["stacks"][stack]["units"]] == [
-        "gate_proj", "up_proj", "down_proj"] * 2
-    assert expected["stacks"][stack]["groups"]["w13"]["rows"] == 256
-    assert expected["source"]["files"]["model.safetensors"] == hashlib.sha256(
-        (source / "model.safetensors").read_bytes()).hexdigest()
+    monkeypatch.delenv("TESSERA_FUSED_E4M3_MMA", raising=False)
     output = tmp_path / "projection.json"
     env = {key: value for key, value in os.environ.items()
            if key not in {"TESSERA_REPO", "PRISMAQUANT_REPO", "PRISMABUILD_REPO"}}
@@ -150,8 +145,16 @@ def test_public_producer_api_and_safe_path_cli_use_real_expert_geometry(tmp_path
     env["PYTHONPATH"] = str(Path(producer_plan.__file__).resolve().parent.parent)
     result = subprocess.run(
         [sys.executable, "-m", "tessera.producer_plan", str(source),
-         "--stack-plan", str(plan), "--out", str(output)],
+         "--stack-plan", str(plan), "--out", str(output), *(["--target-platform", target] if target else [])],
         cwd=tmp_path, env=env, capture_output=True, text=True)
     assert result.returncode == 0, result.stderr or result.stdout
+    expected = producer_plan.producer_projection(source, plan, **({"target_platform": target} if target else {}))
+    assert expected["stacks"][stack]["native_library"] == library
+    assert expected["schema"] == "tessera.expert_projection.v1"
+    assert [u["projection"] for u in expected["stacks"][stack]["units"]] == [
+        "gate_proj", "up_proj", "down_proj"] * 2
+    assert expected["stacks"][stack]["groups"]["w13"]["rows"] == 256
+    assert expected["source"]["files"]["model.safetensors"] == hashlib.sha256(
+        (source / "model.safetensors").read_bytes()).hexdigest()
     # tensor_names returns a set; JSON object member order is not the v1 contract.
     assert json.loads(output.read_text()) == expected

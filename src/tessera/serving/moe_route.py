@@ -464,6 +464,7 @@ class _RankLocalPackedIntake:
         family = declared['family']
         if family not in (TESSERA_FP8, TESSERA_BF16):
             raise ValueError(f"{target}: packed routed intake has no {family} decoder")
+        self.native_library = declared["native_library"]
         self.routed_family = "value" if family == TESSERA_BF16 else "e4m3"
         self.plans = {g: _packed_group_shard_plan(declared, g, target, tp_rank, tp_size)
                       for g in MOE_GROUPS}
@@ -504,9 +505,10 @@ class _RankLocalPackedIntake:
         target = f'{self.target} {group} expert {logical_expert} (storage {expert})'
         if device.type != "cuda":
             raise ValueError(f"{target}: the routed class lane requires a CUDA load device; got {device}")
-        if self._piece_major and not self._has_loaded:
+        if not self._has_loaded:
             from ..routed_fused import library_for_device, library_mma8
-            self._piece_major = library_mma8(library_for_device("e4m3", device))
+            library = library_for_device(self.routed_family, device, native_library=self.native_library, target=self.target)
+            self._piece_major = self._piece_major and library_mma8(library)
         blob = wire.detach().cpu().contiguous().numpy().tobytes()
         name, unit = _compact_expert_units(
             blob, expert_role_declarations(self.declared['groups'][group], expert=expert)[index],
@@ -547,7 +549,7 @@ class _RankLocalPackedIntake:
         return PackedWindowMoeBundles(
             gate=bundle('w13', names['w13'][0]), up=bundle('w13', names['w13'][1]),
             down=bundle('w2', names['w2'][0]), family=self.routed_family,
-            expert_classes=self.declared['expert_classes'])
+            expert_classes=self.declared['expert_classes'], native_library=self.native_library, target=self.target)
 
 
 def prepare_tessera_moe_experts(blobs: Mapping[str, Sequence[Sequence[bytes]]],
