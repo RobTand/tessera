@@ -1,6 +1,6 @@
 """Check BF16 fragment storage, independent window replay and the Wave32 entry points."""
 from dataclasses import replace
-from math import inf, ldexp
+from math import inf
 import os
 from pathlib import Path
 import subprocess
@@ -8,6 +8,7 @@ import sys
 
 import pytest
 
+from _rdna_wmma_bounds import negative_zero_mask, wmma_bounds
 from tessera.errors import GrammarError
 
 
@@ -238,20 +239,6 @@ def live():
     return torch, arch
 
 
-def wmma_bounds(torch, arch, dot, mass, groups, *, signed_zero=None):
-    if arch != "gfx1151":
-        return dot, dot
-    if signed_zero is not None:
-        # An identity row has one selected product. Negative zero terms can shift it by one FP32 ULP.
-        return tuple(torch.where(signed_zero, torch.nextafter(dot, torch.full_like(dot, end)), dot)
-                     for end in (-inf, inf))
-    # gfx1151.wmma.ones_complement.v1 (tests/csrc/check_rdna_wmma_arith.py, #1873).
-    # At each atom, |incoming exact dot| + group mass <= total mass. Earlier error may
-    # grow by 1 + eps. For G <= 256, (1 + eps)**G - 1 <= (G + 1)*eps, eps = 2**-22.
-    error = ldexp(1., -22) * (groups + 1) * mass * (mass > dot.abs())
-    return dot - error, dot + error
-
-
 @pytest.mark.parametrize("groups", [2, 35, 256])
 def test_chained_wmma_residual(groups):
     from math import expm1, log1p
@@ -259,15 +246,19 @@ def test_chained_wmma_residual(groups):
     torch = pytest.importorskip("torch")
     dot = torch.tensor([0., -2., 2.])
     mass = torch.full_like(dot, 2.)
-    lo, hi = wmma_bounds(torch, "gfx1151", dot, mass, groups)
+    k = 16 * groups
+    negative_zero = torch.zeros_like(dot, dtype=torch.bool)
+    lo, hi = wmma_bounds("gfx1151", dot, mass, negative_zero, k)
     # Put all mass in the first atom. The next atoms can propagate its error in C.
     eps = 2.**-22
     propagated = 2 * expm1(groups * log1p(eps))
-    budget = 2 * (groups + 1) * eps
-    assert propagated <= hi[0].item() <= budget
-    assert propagated <= -lo[0].item() <= budget
+    gap = 2 * (groups + .5) * eps
+    assert propagated <= hi[0].item() < gap
+    assert propagated <= -lo[0].item() < gap
+    split_lo, split_hi = wmma_bounds("gfx1151", dot, mass, negative_zero, k, splits=2)
+    assert lo[0] < split_lo[0] < 0 < split_hi[0] < hi[0]
     assert torch.equal(lo[1:], dot[1:]) and torch.equal(hi[1:], dot[1:])
-    assert all(torch.equal(v, dot) for v in wmma_bounds(torch, "gfx1201", dot, mass, groups))
+    assert all(torch.equal(v, dot) for v in wmma_bounds("gfx1201", dot, mass, negative_zero, k))
 
 
 def test_signed_zero_rounding_neighbors():
@@ -279,18 +270,29 @@ def test_signed_zero_rounding_neighbors():
     assert torch.equal(dot * scale, exact)
     mixed = torch.ones_like(dot, dtype=torch.bool)
     for sign in (1, -1):
-        lo, hi = wmma_bounds(torch, "gfx1151", sign * dot, dot, 2, signed_zero=mixed)
+        lo, hi = wmma_bounds("gfx1151", sign * dot, dot, mixed, 32)
         low_words = torch.tensor([0x3fa3, 0x3fa3, 0x3fa0], dtype=torch.int16).view(torch.bfloat16)
         high_words = torch.tensor([0x3fa4, 0x3fa4, 0x3fa1], dtype=torch.int16).view(torch.bfloat16)
         assert torch.equal((lo * scale).bfloat16(), low_words if sign == 1 else -high_words)
         assert torch.equal((hi * scale).bfloat16(), high_words if sign == 1 else -low_words)
         assert all(torch.equal(v, sign * dot) for v in
-                   wmma_bounds(torch, "gfx1151", sign * dot, dot, 2, signed_zero=~mixed))
+                   wmma_bounds("gfx1151", sign * dot, dot, ~mixed, 32))
+    lo, hi = wmma_bounds("gfx1151", dot, 2 * dot, ~mixed, 32)
+    combined = wmma_bounds("gfx1151", dot, 2 * dot, mixed, 32)
+    for actual, edge, end in zip(combined, (lo, hi), (-inf, inf)):
+        assert torch.equal(actual, torch.nextafter(edge, torch.full_like(edge, end)))
+
+    left = torch.tensor([[1., 0., -0.], [-2., -0., 1.]])
+    right = torch.tensor([[-1., 3., 1.], [2., 5., -0.], [-3., 4., -3.]])
+    for a, b in ((left, right), (torch.stack((left, -left)), right), (left, torch.stack((right, -right)))):
+        terms = a[..., :, :, None] * b[..., None, :, :]
+        assert torch.equal(negative_zero_mask(a, b), ((terms == 0) & terms.signbit()).any(-2))
 
 
-def projection_bounds(torch, arch, dots, mass, groups, scales, *, weights=1., limit=inf):
+def projection_bounds(torch, arch, dots, mass, negative_zero, k, scales, *, weights=1., limit=inf):
     """Bound signed WMMA cancellation before each BF16 rounding and the SwiGLU epilogue."""
-    low, high = ((v * scales * weights).cuda().bfloat16() for v in wmma_bounds(torch, arch, dots, mass, groups))
+    low, high = ((v * scales * weights).cuda().bfloat16()
+                 for v in wmma_bounds(arch, dots, mass, negative_zero, k))
     if len(dots) == 1:
         return low[0], high[0]
     gates = [v[0].float().clamp(max=limit) for v in (low, high)]
@@ -319,23 +321,23 @@ def test_live_routes(rd):
     ids_buf, rw_buf = ids.cuda(), weights.cuda()
     slots = rd.route(ids_buf, rw_buf, len(experts))
     order = ids.flatten().argsort(stable=True)
-    def products(absolute):
-        return torch.stack([torch.stack([(w.float().abs() @ xs[f//top].float().abs() if absolute
-                                          else w.float() @ xs[f//top].float()) for _, w in experts[e]])
-                            for f, e in enumerate(ids.flatten())]).transpose(0, 1)
-
-    dots, mass = products(False), products(True)
-    groups = xs.shape[1] // 16
+    replay_x = xs.repeat_interleave(top, dim=0).float()[None, :, None, :]
+    tiles = torch.stack([torch.stack([w.T for _, w in experts[e]]) for e in ids.flatten()]).transpose(0, 1).float()
+    dots = (replay_x @ tiles).squeeze(-2)
+    mass = (replay_x.abs() @ tiles.abs()).squeeze(-2)
+    negzero = negative_zero_mask(replay_x, tiles).squeeze(-2)
+    k = xs.shape[-1]
     scales = torch.stack([torch.stack([u.scale for u, _ in experts[e]]) for e in ids.flatten()]).transpose(0, 1)
     assert torch.equal(rd.dump(gates).cpu(), torch.stack([torch.stack([w for _, w in pair]) for pair in experts]))
     y = rd.routed_gate_up(xs.cuda(), gates, slots, limit=2.)
-    check_bounds(torch, y, *projection_bounds(torch, arch, dots[:, order], mass[:, order], groups, scales[:, order], limit=2.))
+    check_bounds(torch, y, *projection_bounds(
+        torch, arch, dots[:, order], mass[:, order], negzero[:, order], k, scales[:, order], limit=2.))
     vals = rd.routed_down(xs[order//top].cuda(), down, slots)
     unweighted = rd.routed_down(xs.repeat_interleave(top, dim=0).cuda(), down, slots,
                                 sorted_input=False, mul_weight=False)
-    check_bounds(torch, unweighted, *projection_bounds(torch, arch, dots[:1], mass[:1], groups, scales[:1]))
+    check_bounds(torch, unweighted, *projection_bounds(torch, arch, dots[:1], mass[:1], negzero[:1], k, scales[:1]))
     rw = weights.reshape(-1, 1)
-    check_bounds(torch, vals, *projection_bounds(torch, arch, dots[:1], mass[:1], groups, scales[:1], weights=rw))
+    check_bounds(torch, vals, *projection_bounds(torch, arch, dots[:1], mass[:1], negzero[:1], k, scales[:1], weights=rw))
     # Capture rejects a synchronous device-to-host transfer. Prepare all inputs before capture.
     acts = xs.cuda()
     flat_acts = acts.repeat_interleave(top, dim=0)
@@ -394,17 +396,9 @@ def test_live_dense_and_split_k(rd):
                                   source.window_bits, 1, 0, inf)
     eye = torch.eye(32, device="cuda", dtype=torch.bfloat16)
     got = rd.dense(eye, prepared).cpu()
-    dot = tile.float()
-    exact = dot * scales[:, None]
-    if arch == "gfx1151":
-        # Zero times a negative weight contributes -0. One residual can tip an exact BF16 tie.
-        signs = dot.signbit()
-        mixed = signs.any(1) & ~signs.all(1)
-        lo, hi = wmma_bounds(torch, arch, dot, dot.abs(), dot.shape[1] // 16,
-                             signed_zero=mixed[:, None])
-        check_bounds(torch, got, (lo * scales[:, None]).T.bfloat16(), (hi * scales[:, None]).T.bfloat16())
-    else:
-        assert torch.equal(got, exact.T.bfloat16())
+    dot = tile.float().T
+    lo, hi = wmma_bounds(arch, dot, dot.abs(), negative_zero_mask(eye.cpu().float(), dot), eye.shape[-1])
+    check_bounds(torch, got, (lo * scales).bfloat16(), (hi * scales).bfloat16())
 
     n, m = 65, 65
     steps = (8, 1, 3, 7, 2, 5, 4, 6) * 4 + (3,)
@@ -416,10 +410,10 @@ def test_live_dense_and_split_k(rd):
     for p in (1, 2):
         wt = rd.repack_bf16_stack([tuple(unit for unit, _ in cases[:p])], device="cuda")
         acts = x.cpu().float()
-        dots = torch.stack([acts @ w.float().T for _, w in cases[:p]])
-        mass = torch.stack([acts.abs() @ w.float().abs().T for _, w in cases[:p]])
+        tiles = torch.stack([w.T for _, w in cases[:p]]).float()
         scales = torch.stack([unit.scale for unit, _ in cases[:p]])[:, None, :]
-        low, high = projection_bounds(torch, arch, dots, mass, len(steps), scales)
+        low, high = projection_bounds(torch, arch, acts @ tiles, acts.abs() @ tiles.abs(),
+                                      negative_zero_mask(acts, tiles), k, scales)
         for batch in (0, 1, 16, 17, 32, 33, 65):
             got = (rd.dense if p == 1 else rd.dense_gate_up)(x[:batch], wt)
             ids = torch.zeros(batch, 1, device="cuda", dtype=torch.int32)

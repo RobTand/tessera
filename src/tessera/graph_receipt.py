@@ -15,11 +15,9 @@ mode, run the tessera#508 equality set
 top-20 logprobs, batch 1 at prompt lengths 1..2000 and batches 2..8 admitted
 paused, 48 choices per pass, two passes per serve.  A graph choice is a
 MEMBER when its token ids and every top-20 list are bit-identical to the same
-choice of some eager run of the same batch.  An arm is ``equal`` when every
-choice of every pass is a member AND the serve replayed what it captured:
-each captured decode size at least once, and, when Tessera captured per
-``max_seq_len`` class (``glm53_graphs``), each class it captured.  A pass
-count without replays reads graphs that never ran.
+choice of some eager run of the same batch. An arm is ``equal`` when every
+choice is a member and every captured FULL graph descriptor has a successful
+host replay in the same rank, process, owner and capture bound.
 
 THE SCOPE.  An arm attests exactly the serve it ran: image, model (by config
 digest), Tessera source digest, ``compilation_config`` as given, speculative
@@ -57,8 +55,7 @@ Schema ``tessera.graph_equals_eager.v2`` (JSON object):
   ``flux_job_id``; an arm with no ``arm_schema`` predates it and names it ``pb_action``), each ``{name, arm_schema, flux_job_id, host,
   compilation_config, speculative_tokens, max_model_len, max_num_seqs,
   tensor_parallel_size, resolved: {custom_ops, ir_op_priority},
-  graph: {managers: {<manager class>: {captured_sizes, replayed_sizes}},
-  classes: {captured, replays}},
+  execution, dispatch_attempt, graph: {processes: [{rank, emitter_rank, pid, final, attempt, owner_evidence}]},
   passes: [{name, members, choices}], replayed_everything, equal}``;
 - ``attests``: one entry per ``equal`` arm, the scope :func:`verify` matches;
 - ``screens``, ``not_measured``.
@@ -66,6 +63,7 @@ Schema ``tessera.graph_equals_eager.v2`` (JSON object):
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 from tessera.graph_equality import CHOICES_PER_PASS
@@ -84,8 +82,14 @@ FABRICS = ("socket", "roce")
 NO_FABRIC = "none"
 
 
+def _positive_int(value: Any) -> bool:
+    return type(value) is int and value > 0
+
+
 def fabric_refusal(fabric: Any, tensor_parallel_size: Any) -> str | None:
     """Why ``fabric`` cannot be this serve's, or None: socket/roce above one rank, none at one."""
+    if not _positive_int(tensor_parallel_size):
+        return f"invalid tensor_parallel_size {tensor_parallel_size!r}"
     if tensor_parallel_size == 1:
         return None if fabric == NO_FABRIC else (
             f"fabric {fabric!r} at tensor_parallel_size 1, which reduces across nothing ({NO_FABRIC!r})")
@@ -137,9 +141,13 @@ def population_refusal(receipt: dict) -> str | None:
     total = receipt.get("equality_set", {}).get("choices_per_pass")
     if type(total) is not int or total != CHOICES_PER_PASS:
         return "equality_set choices_per_pass contradicts the authoritative protocol"
-    for arm in eager + graph:
-        if not complete_passes(arm):
-            return f"malformed population for arm {arm['name']}: incomplete or invalid required equality passes"
+    for records, role in ((eager, "eager"), (graph, "graph")):
+        for arm in records:
+            observed = arm.get("enforce_eager")
+            if arm.get("execution") != role or (observed is not None and observed is not (role == "eager")):
+                return f"arm {arm['name']} conflicts with its declared {role} role"
+            if not complete_passes(arm):
+                return f"malformed population for arm {arm['name']}: incomplete or invalid required equality passes"
     return None
 
 
@@ -150,24 +158,72 @@ def arm_equal(arm: dict) -> bool:
             and bool(arm.get("replayed_everything")))
 
 
-def replayed_everything(graph: dict) -> bool:
-    """Each manager's captured decode sizes replayed at least once, and each captured class too."""
-    managers = graph.get("managers") or {}
-    if not managers:
+_DESCRIPTOR_FIELDS = ("mode", "tokens", "num_reqs", "max_seq_len", "uniform_token_count",
+                      "max_query_len", "num_active_loras", "num_ubatches")
+
+
+def _descriptor(record: Any, *outcome_fields: str) -> tuple | None:
+    if not isinstance(record, dict) or record.keys() != {*_DESCRIPTOR_FIELDS, *outcome_fields}:
+        return None
+    key = tuple(record[k] for k in _DESCRIPTOR_FIELDS)
+    mode, tokens, reqs, bound, uniform, query, loras, ubatches = key
+    if (type(mode) is str and mode == "FULL" and all(_positive_int(v) for v in (tokens, reqs, ubatches))
+            and all(v is None or _positive_int(v) for v in (bound, uniform, query))
+            and type(loras) is int and loras >= 0):
+        return key
+    return None
+
+
+def _owner_replayed(owner: Any) -> bool:
+    if (not isinstance(owner, dict) or owner.get("capture_complete") is not True
+            or "capture_error" not in owner or owner["capture_error"] is not None):
         return False
-    for record in managers.values():
-        sizes = record.get("captured_sizes") or []
-        replayed = {int(k): v for k, v in (record.get("replayed_sizes") or {}).items()}
-        if not sizes or any(replayed.get(int(s), 0) < 1 for s in sizes):
+    inventory, successes, failures = (owner.get(k) for k in ("captured", "replays", "replay_failures"))
+    if not all(isinstance(records, list) for records in (inventory, successes, failures)):
+        return False
+    captured = {_descriptor(record) for record in inventory}
+    if not captured or None in captured or len(captured) != len(inventory):
+        return False
+    replayed = set()
+    for record in successes:
+        key = _descriptor(record, "count")
+        if key not in captured or key in replayed or not _positive_int(record["count"]):
             return False
-    classes = graph.get("classes") or {}
-    captured = classes.get("captured") or {}
-    replays = classes.get("replays") or {}
-    for manager, by_bound in captured.items():
-        for bound in by_bound:
-            if replays.get(f"{manager}|{bound}", 0) < 1:
-                return False
-    return True
+        replayed.add(key)
+    return replayed == captured and all(
+        _descriptor(record, "count", "error") is not None and _positive_int(record["count"])
+        and isinstance(record.get("error"), str) and record["error"] for record in failures)
+
+
+def valid_dispatch_attempt(attempt: Any) -> bool:
+    """Require the launcher's opaque UUID hex value."""
+    return type(attempt) is str and re.fullmatch(r"[0-9a-f]{32}", attempt) is not None
+
+
+def replayed_everything(graph: dict, tensor_parallel_size: int, dispatch_attempt: str | None = None) -> bool:
+    """Require every rank and prove replay coverage within each process and owner."""
+    processes = graph.get("processes") if isinstance(graph, dict) else None
+    if (not isinstance(processes, list) or not _positive_int(tensor_parallel_size)
+            or not valid_dispatch_attempt(dispatch_attempt)):
+        return False
+    ranks, histories = set(), set()
+    for process in processes:
+        if not isinstance(process, dict):
+            return False
+        rank, pid, owners = (process.get(k) for k in ("rank", "pid", "owner_evidence"))
+        emitter_rank = process.get("emitter_rank")
+        if (type(rank) is not int or not 0 <= rank < tensor_parallel_size
+                or type(emitter_rank) is not int or emitter_rank != rank or process.get("final") is not True
+                or process.get("attempt") != dispatch_attempt
+                or not _positive_int(pid) or (rank, pid) in histories
+                or not isinstance(owners, dict) or not owners):
+            return False
+        if any(not isinstance(key, str) or not re.fullmatch(r"\w+@[0-9a-f]+", key)
+               or not _owner_replayed(owner) for key, owner in owners.items()):
+            return False
+        ranks.add(rank)
+        histories.add((rank, pid))
+    return len(ranks) == tensor_parallel_size
 
 
 def attestation(receipt: dict, arm: dict) -> dict:
@@ -186,7 +242,8 @@ def finish(receipt: dict) -> dict:
     """Set each arm's ``equal``, the ``attests`` list and the ``verdict`` from the rule."""
     why = population_refusal(receipt)
     for arm in receipt["arms"]:
-        arm["replayed_everything"] = replayed_everything(arm["graph"])
+        arm["replayed_everything"] = replayed_everything(
+            arm["graph"], arm["tensor_parallel_size"], arm.get("dispatch_attempt"))
         arm["equal"] = why is None and arm_equal(arm)
     receipt["attests"] = [attestation(receipt, a) for a in receipt["arms"] if a["equal"]]
     receipt["verdict"] = ("equal" if receipt["arms"] and all(a["equal"] for a in receipt["arms"])
@@ -225,7 +282,7 @@ def _verify(receipt: dict, serve: dict) -> str | None:
     why = population_refusal(receipt)
     if why:
         return why
-    rederived = finish(json.loads(json.dumps(receipt)))
+    rederived = finish({**receipt, "arms": [arm.copy() for arm in receipt["arms"]]})
     for entry in rederived["attests"]:
         why = fabric_refusal(entry["fabric"], entry["tensor_parallel_size"])
         if why:
@@ -245,4 +302,5 @@ def _verify(receipt: dict, serve: dict) -> str | None:
 
 
 __all__ = ["FABRICS", "NO_FABRIC", "SCHEMA", "SCHEMA_V1", "SCOPE_FIELDS", "arm_equal",
-           "attestation", "canonical", "fabric_refusal", "finish", "replayed_everything", "verify"]
+           "attestation", "canonical", "fabric_refusal", "finish", "replayed_everything",
+           "valid_dispatch_attempt", "verify"]

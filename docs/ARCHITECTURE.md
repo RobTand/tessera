@@ -390,6 +390,15 @@ scale. Each K split owns at least one column chunk. The compact grouped GEMM
 requires each N block to divide the wire tile height. When it stacks units,
 it stores each word count in int32 and each starting offset in int64.
 
+The native window GEMV and decoder reject lazy-negative tensor views by argument name.
+The dense and grouped Triton window GEMMs check the original operands before the empty-batch return or an output write.
+The direct sparse MLA launcher checks query, cache, indices, output and log-sum-exp tensors before it passes their addresses to the DSO.
+It requires contiguous BF16 query and output tensors of shape `[tokens, 32, 512]`, packed byte cache pages of shape `[pages, 64, 656]`, and contiguous int32 index rows.
+The FP32 log-sum-exp output has 32 adjacent heads per token and a row pitch of at least 32 elements.
+Caller-owned output buffers must be disjoint from live inputs and from each other.
+A contiguous window GEMV output can occupy gaps between the elements of a strided activation.
+The native decoder also permits output in gaps between entries of a strided run table.
+
 Re-stamped 2026-10-08 for the graph witness rank correction (issue #1062).
 
 The witness joins the explicit rank and world size from each receipt row.
@@ -662,18 +671,26 @@ CUDA graph capture retains those allocations for replay. The last CTA resets its
 The binding plugs into `routed_class_dispatch` unchanged and does not use the claim counter.
 With `two_term_act=True`, the binding quantizes each BF16 row and its FP32 residual to E4M3.
 For eligible NVIDIA CUDA inputs, `tessera_two_term_fp8_quant` writes both terms, their scales, and the zero padding row in one launch.
-The binding makes strided views contiguous when needed. The kernel reads the sign of a lazy negative view.
+The binding makes strided views contiguous when needed. The packed quantizer reads the sign of a lazy negative view.
 CPU, HIP, and zero-row inputs use the eager two-term quantizer.
-Each term uses an unfloored FP32 scale (`max(|row|) / 448`), so rows below the native scale floor (`< 1/512`) differ from default even on fallback routes.
-Decode superblocks with up to four routes use MMA columns four through seven for the residual.
-Split-K sums both terms in the existing eight-column scratch. The epilogue combines them before weight scaling and BF16 rounding.
-Larger superblocks (`> 4` routes) and prefill use the high term only (so under uneven routing a token's precision depends on batch occupancy; served KL A/Bs must record the two-term route fraction). The native launch requires `float8_e4m3fn` for both activation terms. Inputs supplied as scaled E4M3 have only one term.
+Each term uses an unfloored FP32 scale (`max(|row|) / 448`). The binding requires BF16 input to produce both terms.
+In decode and prefill, each eight-column MMA tile holds four routes. Columns 0 through 3 read high codes. Columns 4 through 7 read their partners' low codes.
+T2 selects geometry from the rounded-up mean routes per expert, `ceil(M * top_k / experts)`.
+Up to 4 routes select decode (`rt=1`), where the cost model chooses the K part count.
+From 5 through 32 routes, prefill uses `rt=8`. Above 32, it uses `rt=16`. Both prefill sizes require `parts=1`.
+Issue [#2202](https://github.com/RobTand/tessera/issues/2202) tracks the dense M=8 crossover and the RT=16 pairing cost.
+Route prefixes count logical routes. Only split-K decode uses scratch, with eight physical columns per projection.
+The last CTA sums each term in part order before the lanes exchange partner dots.
+The epilogue rounds the high product to FP32 and combines the low product with an FP32 FMA before weight scaling.
+A finite zero contribution from the low term preserves the sign of the high product.
+Both activation modes use the same resident weight planes. Each T2 projection quantizes its own input, including the BF16 SwiGLU result before down.
+The native launch refuses lazy negative views of borrowed tensors. [GB10 measurements](measurements/2026-12-02-regdirect-routed-zero-fallback-t2-gb10.md)
 This experiment is off by default. Promotion requires served KL against BF16 at matched bytes.
 Each expert must spend exactly its class rung. A per-column (Bresenham) mixed rung splits k-steps and is refused by name.
 `kernel_window_gemv.unpack_tile_words` is the inverse of the tile-order repack that the bundles hold.
 The opaque operation `tessera::routed_regdirect_classes` takes nine planes per mode and accepts the two original scratch lists for call compatibility.
 Input weighting requires one route per token. The SwiGLU clamp preserves NaNs in both BF16-rounded projections.
-The native launch checks tensor devices, buffer sizes, strides, alignment, and writable overlap before submitting work. Hot `forward()` performs zero host synchronization and zero device-to-host copies in eager or CUDA-graph mode (addressing [issue 2044](https://github.com/RobTand/tessera/issues/2044)). GB10 eager, R2–R5 sweep, and `ptxas` receipts live in `docs/measurements/2026-12-02-regdirect-routed-r2-r5-no-eager-sync.md`. Python `validate_planes` is the single host validator for CPU and CUDA payloads, sharing `validate_rate_offsets` and `validate_kperm` with `tessera.sm86_regdirect.prepare`. It checks plane dtypes, shapes, contiguity, devices, packed rates, exact prefix-sum offsets, wire/history lengths, and `kperm` column-group permutations ([issue 2090](https://github.com/RobTand/tessera/issues/2090)), raising `GrammarError` uniformly. It refuses CUDA graph capture with `GrammarError` before copying any tensor to host. `FragmentStack.__post_init__` and `regdirect_op.bind` call `validate_planes` unconditionally once per payload. Direct native `forward()` callers must call `validate_planes()` themselves because `forward()` does not validate rates, offsets, or `kperm` on the host. Device kernels dispatch over `R in {2, 3, 4, 5}` and check rates, `ksa`, `expert_word0`, and `expert_hist0` once per expert transition. Post-loop `CUDA_KERNEL_ASSERT` guards replace `__trap()` and keep 0 B stack and 0 spills across all 12 kernels (closing [issue 1907](https://github.com/RobTand/tessera/issues/1907)). Device assertions catch out-of-bounds reads only; in-bounds wrong offsets execute. Device kernels omit a `kperm` check because checking `kperm` in `load_expert` spills registers on `sm_121` ([ptxas receipt](measurements/2026-12-02-regdirect-routed-kperm-ptxas.md)).
+The native launch checks tensor devices, buffer sizes, strides, alignment, and writable overlap before submitting work. Hot `forward()` performs zero host synchronization and zero device-to-host copies in eager or CUDA-graph mode (addressing [issue 2044](https://github.com/RobTand/tessera/issues/2044)). GB10 eager, R2–R5 sweep, and `ptxas` receipts live in `docs/measurements/2026-12-02-regdirect-routed-r2-r5-no-eager-sync.md`. Python `validate_planes` is the single host validator for CPU and CUDA payloads, sharing `validate_rate_offsets` and `validate_kperm` with `tessera.sm86_regdirect.prepare`. It checks plane dtypes, shapes, contiguity, devices, packed rates, exact prefix-sum offsets, wire/history lengths, and `kperm` column-group permutations ([issue 2090](https://github.com/RobTand/tessera/issues/2090)), raising `GrammarError` uniformly. It refuses CUDA graph capture with `GrammarError` before copying any tensor to host. `FragmentStack.__post_init__` and `regdirect_op.bind` call `validate_planes` unconditionally once per payload. Direct native `forward()` callers must call `validate_planes()` themselves because `forward()` does not validate rates, offsets, or `kperm` on the host. Device kernels dispatch over `R in {2, 3, 4, 5}` and check rates, `ksa`, `expert_word0`, and `expert_hist0` once per expert transition. With post-loop `CUDA_KERNEL_ASSERT` guards, all 24 SM121 kernels compiled with 0 stack bytes, 0 spill stores and 0 spill loads. Their SASS contained zero `LDL` and `STL` instructions. [GB10 compiler audit](measurements/2026-12-02-regdirect-routed-zero-fallback-t2-gb10.md#decode-only-split-k) · [Issue #1907](https://github.com/RobTand/tessera/issues/1907). Device assertions catch out-of-bounds reads only; in-bounds wrong offsets execute. Device kernels omit a `kperm` check because checking `kperm` in `load_expert` spills registers on `sm_121` ([ptxas receipt](measurements/2026-12-02-regdirect-routed-kperm-ptxas.md)).
 Only the first route superblock of an active expert writes its decoded weight dump.
 Its resource registry entry holds only streams, events and the tensor-free binding. The LUT planes stay loaded:
 they retire only with a serving default switch, after G3 v2, an end-to-end serve and Rob's approval.
@@ -726,6 +743,9 @@ E4M3 callers select `e4m3_per_row_unfloored_t2` by supplying both `x_lo` and `a_
 Every eight MMA columns hold four high terms and their four low terms.
 An item covers up to 4, 8 or 16 routes at RT = 1, 2 or 4.
 Dense and expert-sorted batches use both terms for every active route, including tails.
+Routed eager calls build the paired route table on first use. If the paired tile width differs,
+CUDA graph capture requires a prepared table. `routes(..., paired=True)` prepares it.
+The native launch and capacity query refuse paired FP16 and require FP16 for `single_ks`.
 Both terms read the same decoded weights. Split-K stores two FP32 planes per projection and reduces each in split order.
 The epilogue multiplies the high dot by its row scale, then adds the scaled low dot with one FP32 FMA.
 A finite zero low contribution preserves the sign of the scaled high dot.
@@ -972,10 +992,10 @@ On `gfx1201`, the half-waves exchange two dwords for the BF16 WMMA operand.
 On `gfx1151`, both half-waves use the same 16 BF16 values.
 The probe in `tests/csrc/check_rdna_wmma_arith.py` measures the `gfx1151.wmma.ones_complement.v1`
 model on Strix Halo. Signed BF16 products can leave an FP32 residual when they cancel.
-For signed cancellation the tests allow `(G+1) * 2^-22 * sum(abs(products))` before row scale
-and BF16 rounding, for up to 256 chained 16-column atoms. In an identity projection, a signed
-zero product can shift the selected value by one FP32 neighbor and change its BF16 rounding.
-Same-sign controls and dumped table words require exact results on both targets.
+The BF16 and window tests use the shared oracle in `tests/csrc/rdna_wmma_bounds.h`.
+It bounds signed cancellation before row scaling and BF16 rounding using the longest WMMA chain; the native HIP harness passes each launch's live slice count while Python callers use the `splits=1` envelope (`S <= G` keeps `t(S) <= t(1)`).
+A negative-zero product can move each endpoint by one FP32 value when the product mass is nonzero; same-sign `gfx1151` results without a `-0` product stay exact.
+Tests require exact results on `gfx1201` and exact dumped table words on both targets.
 The coordinator schedules live checks on both targets with `tests/csrc/check_rdna_regdirect_bf16.py`.
 Its `--compile-only` mode checks the ISA and register spills.
 The kernel decodes each weight fragment into registers and reuses it across the activation tiles.
@@ -3711,15 +3731,18 @@ child separately, including its verified reads and commitment-only uses.
 The single-reference document, binding and receipt retain their v1 spelling.
 No serving lane, wire, encoder recipe or runtime pin changes.
 
-The window-GEMV JIT loader uses a guarded build directory ending in
-`_tessera_guarded_v1` (2026-09-26, tessera#600). A pre-upgrade builder may
-still hold torch's ownerless `FileBaton` in the old directory, so the new
-loader never enters or reaps that legacy directory. Builders in the new
-namespace hold Tessera's kernel-released flock around torch's `load`; only
-there may a later caller remove a leftover baton after a killed builder.
-The extension module name, source, flags and kernel ABI are unchanged. The
-first load in the new directory recompiles; that startup cost has not been
-measured.
+The reusable JIT output lease lasts until its last holder exits or calls
+`exec` (tessera#1161). When workers share `TORCH_EXTENSIONS_DIR`,
+the first worker can reuse a completed build. Other workers create private
+directories atomically and compile their own copies. Only a successful build
+clears its marker. Retries use a fresh directory if a marker remains. Test
+harnesses can remove their cache root after all workers exit.
+
+The original `_tessera_guarded_v1` directory holds the shared build flock
+(tessera#600). That flock serializes torch's `load` and permits stale baton
+cleanup. A forked child closes its inherited build guards and retains the
+output lease for its inherited mappings. The retained MLA builder checks its
+build manifest under its own lock.
 
 Native operator research receipts may freeze an execution-only panel before
 joint distortion completes. Dense and whole-MoE raw schemas carry original
@@ -10318,9 +10341,10 @@ at `max_model_len <= index_topk`, need no class split.
 `tessera.graph_equals_eager.v2` receipt, its rule and `verify(receipt,
 serve)`. It sits outside `tessera.serving` so a producer (PrismaQuant's
 ship-card check) can import it without the serving plugin. An arm is equal
-when every choice of both passes of the tessera#508 equality set is
-bit-identical to some eager run of the same batch, and every captured size
-and class replayed. `verify` re-applies the rule and matches the serve's
+when every choice of both tessera#508 equality passes is bit-identical to a
+choice from an eager run of the same batch. Each captured FULL descriptor also
+requires a successful replay in the same rank, process, owner, and capture
+bound. `verify` re-applies the rule and matches the serve's
 image, model config digest, Tessera source digest, compilation config,
 speculative tokens, `max_model_len`, `max_num_seqs`, TP size and fabric
 exactly; nothing is extrapolated. The fabric (v2, CEO decision
@@ -10335,8 +10359,10 @@ not reproduce itself.
 and derives the per-case and total choice counts; the runner exposes its `CASES`
 without startup I/O. The producer validates every summary and raw case against
 that protocol, including prompt/generation geometry, unique choice indices and
-digests. Missing, substituted or conflicting equality basenames refuse, rather
-than selecting the first input directory; byte-identical copies are admissible.
+digests. Each summary and raw case must be a regular file in its own arm
+directory. The producer rejects symbolic links and repeated device and inode
+pairs across all authoritative files. It checks duplicate basenames across arm
+directories for byte equality.
 Both eager and graph populations must be complete, with exactly the distinct
 `<arm>` and `<arm>-r2` passes. Arm roles, arm names and expanded pass names must
 not overlap. The shared receipt gate rechecks those identities and complete
@@ -10357,18 +10383,19 @@ replace artifact byte-integrity checks or add an identity seal; runtime pins,
 serving defaults and fabric comparability remain unchanged. It does not expand
 the batch/decode evidence boundary.
 
-#### Additive owner evidence (W2 handoff to W3)
+#### Graph replay evidence
 
 The optional `GA_DISPATCH_LOG` observer retains `pid`, `captured`, `counts`
 and `tessera_classes` diagnostics and adds `owner_evidence`. This mapping uses
 process-local `<ManagerClass>@<instance-hex>` keys consistently for capture and
 replay. Each current owner contains `capture_complete` (boolean), `capture_error`
 (null or an error string), `captured` (descriptor records), `replays` (successful
-host-return records) and `replay_failures` (failed-call records). A descriptor has
-`mode`, `tokens`, `num_reqs`, and `max_seq_len`; the last is null for unsplit
-capture or the actual applied branch bound. Outcome records add `count`, and
-failure records add `error`. A failure before branch selection has a null bound,
-not the bound left selected by an earlier replay.
+host-return records) and `replay_failures` (failed-call records). Each record
+includes the pinned vLLM descriptor fields `mode`, `tokens`, `num_reqs`,
+`uniform_token_count`, `max_query_len`, `num_active_loras`, and `num_ubatches`.
+It also includes `max_seq_len`, which is null for an unsplit graph or holds the
+applied branch bound. Outcomes add a positive integer `count`. A failure adds
+`error` and has a null bound if branch selection did not occur.
 
 Inventories describe actual descriptor/bound tuples, not a Cartesian product.
 The completed outer capture's final graph maps are authoritative; intermediate
@@ -10388,31 +10415,53 @@ also fixed at entry: a replay entering during the outer capture transaction
 cannot earn replacement-generation credit, because old maps may still be
 installed after invalidation. This exclusion holds even if capture completes
 before the replay returns; failures remain separate diagnostics. It does not
-serialize capture/replay execution or assert device concurrency safety. Only an
-eligible underlying serving replay's successful return earns success credit,
-including a return of `None`; exceptions retain their behavior and separate
-failure records. Target
-and drafter class counters likewise increment only after return. Dispatch-only,
+serialize capture/replay execution or assert device concurrency safety. The
+base replay reports the selected graph bound. The target manager must also
+return successfully from its outer replay method before the observer gives
+credit. Exceptions remain in separate failure records. Dispatch-only,
 dummy (including nested dummy), and out-of-serving-scope calls earn no success
-credit. Eager behavior and original returns/exceptions are preserved.
+credit. The observer excludes the temporary inventories from memory profiling.
+It preserves original returns and exceptions and records unreadable serving
+capture inventories as capture errors.
 
 Fork children reset inherited histories, locks and thread-local scope before
 their first event and establish their own background publisher. Snapshot
 construction and atomic replacement share one ordered writer transaction:
 atomic rename alone would not prevent an older snapshot from overwriting a
-newer recapture invalidation. Logging I/O failures do not replace serving or
-capture outcomes; dirty evidence is retried by the publisher.
+newer recapture invalidation. The publisher retries live writes after an I/O
+failure. The pinned worker wrapper publishes a final snapshot after worker
+shutdown returns successfully. It reads the rank from the worker and closes
+the observer under its state lock. A pending capture or replay prevents
+final publication. A failed final write leaves only provisional evidence.
 
-Owner keys and generations are local joins, not identity seals. Rank association
-continues through the configured rank-specific `GA_DISPATCH_LOG` prefixes in
-[archive/flux-migration/R-CONTESTED/experiments/graph_attest_702/tp2_recipe.py](https://github.com/RobTand/tessera/blob/62c88591a92516002cbcc0e3e81918be2c0b22a9/archive/flux-migration/R-CONTESTED/experiments/graph_attest_702/tp2_recipe.py) and existing rank/PID filename handling
-in `receipt.py`; no rank count or deployment identity is introduced here.
-Main's producer still aggregates legacy diagnostics unchanged. Strict admission
-of every rank/process/owner's successful descriptor coverage belongs to W3;
-this additive emitter does not implement or claim that consumer conversion.
-These CPU-validated host returns are not device completion, synchronization,
-compiled qualification, a GPU campaign or expanded equality coverage. Runtime
-pins, serving defaults, fabric/scope and byte-integrity boundaries are unchanged.
+Before each graph launch, generate a fresh UUID hex value. Record it as
+`dispatch_attempt` in the current manifest and the arm's engine arguments.
+Pass the same value as `GA_DISPATCH_ATTEMPT` to every worker in that arm.
+For TP1, use the `<arm>.dispatch` prefix. For TP2 or more, configure a distinct
+`<arm>.rank<rank>.dispatch` prefix per worker, also on one node. The producer
+rejects an untagged shared prefix for TP2 or more.
+
+The producer checks the declared arm role against every recorded launch command.
+It rejects missing separators and empty commands. Commands must agree on the
+model, tensor parallel size, sequence limits, and speculative configuration.
+The producer normalizes underscores and short aliases before it checks scope
+options. It rejects abbreviations of scope option names. Use whole JSON objects
+for compilation and speculative settings. The producer refuses config files
+because it cannot read their effects from the recorded command.
+Only the archived `serve_args` option fragment can use separate model and
+speculative metadata. Each `serve_rank<N>` record must start with `vllm serve`
+or the path to `vllm` followed by `serve`.
+The producer checks their `--compilation-config` values against `compilation_json`.
+Graph arms require both values. The producer checks the worker rank and
+process ID against the filename and the attempt against the launch records.
+The verifier requires a final, nonempty history from that attempt for each
+rank in the measured `tensor_parallel_size`. It rejects mismatched ranks,
+duplicate histories, incomplete captures, and invalid counters. Only
+successful matching replay tuples give coverage credit.
+
+Successful host returns establish replay coverage for the recorded decode
+descriptors. Long-context traffic can supply replay coverage. Its membership
+results stay in the screen, outside the numerical equality verdict.
 
 Implementation and review evidence:
 [owner outcomes](measurements/graph-owner-outcomes-implementation.md).

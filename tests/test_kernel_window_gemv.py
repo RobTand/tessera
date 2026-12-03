@@ -1196,3 +1196,122 @@ def test_the_shared_memory_opt_in_is_granted_per_device():
         y = kg.window_gemv(unit, x)
         ref = (w * scale[:, None]).double() @ x.double().t()
         assert bool(((y.double() - ref.t()).abs() <= _bound(w, scale, x).to(y.device)).all()), device
+
+
+@cuda
+@pytest.mark.parametrize("field", ["words", "items", "perm", "table", "scale", "x", "out"])
+@pytest.mark.parametrize("m", [0, 1])
+def test_native_gemv_negative_view(field, m):
+    kg = _kg()
+    body = torch.zeros(1, 2, dtype=torch.uint8, device="cuda")
+    unit = kg.prepare_value_unit(body, (4, 4), L, torch.ones(1 << L, device="cuda"))
+    items, cap = unit.items_for(1)
+    args = dict(words=unit.rep.words, items=items, perm=unit.rep.perm, table=unit.table,
+                scale=unit.scale, x=torch.ones(m, 2, dtype=torch.bfloat16, device="cuda"), out=torch.zeros(m, 1, device="cuda"))
+
+    def launch(words, items, perm, table, scale, x, out):
+        kg._ext().window_gemv(words, items, unit.rep.tile_words, perm, table, scale, x, out,
+                              L, unit.plan.rpl, unit.plan.warps, unit.plan.blocks, cap, 0)
+    if m:
+        launch(**args)
+        assert args["out"].item() == 2
+        args["out"].zero_()
+    with pytest.raises(RuntimeError, match=rf"^{field} .*negative view"):
+        launch(**(args | {field: args[field]._neg_view()}))
+    assert torch.count_nonzero(args["out"]) == 0
+
+
+@cuda
+@pytest.mark.parametrize("field", ["words", "runs", "perm", "of_state", "out"])
+def test_native_decode_negative_view(field):
+    kg = _kg()
+    body = torch.zeros(1, 2, dtype=torch.uint8, device="cuda")
+    rep = kg.repack_window_body(body, (4, 4))
+    args = dict(words=rep.words, runs=rep.runs.cpu(), perm=rep.perm,
+                of_state=torch.ones(1 << L, dtype=torch.bfloat16, device="cuda"),
+                out=torch.zeros_like(body, dtype=torch.bfloat16))
+
+    def launch(words, runs, perm, of_state, out):
+        kg._ext().window_decode(words, rep.tile_words, rep.n_tiles, runs, perm, of_state, L, out)
+    launch(**args)
+    assert torch.all(args["out"] == 1)
+    args["out"].zero_()
+    with pytest.raises(RuntimeError, match=rf"^{field} .*negative view"):
+        launch(**(args | {field: args[field]._neg_view()}))
+    assert torch.count_nonzero(args["out"]) == 0
+
+
+@cuda
+def test_native_gemv_alias_precedes_negative_view():
+    kg = _kg()
+    body = torch.zeros(1, 2, dtype=torch.uint8, device="cuda")
+    unit = kg.prepare_value_unit(body, (4, 4), L, torch.ones(1 << L, device="cuda"))
+    rep = unit.rep
+    items, cap = unit.items_for(1)
+    with pytest.raises(RuntimeError, match="^out overlaps scale"):
+        kg._ext().window_gemv(rep.words, items, rep.tile_words, rep.perm, unit.table,
+                              unit.scale._neg_view(), body.to(torch.bfloat16), unit.scale.view(1, 1),
+                              L, unit.plan.rpl, unit.plan.warps, unit.plan.blocks, cap, 0)
+
+
+@cuda
+def test_native_decode_alias_precedes_negative_view():
+    kg = _kg()
+    body = torch.zeros(1, 2, dtype=torch.uint8, device="cuda")
+    rep = kg.repack_window_body(body, (4, 4))
+    table = torch.ones(1 << L, device="cuda", dtype=torch.bfloat16)
+    with pytest.raises(RuntimeError, match="^out overlaps of_state"):
+        kg._ext().window_decode(rep.words, rep.tile_words, rep.n_tiles, rep.runs.cpu(), rep.perm,
+                                table._neg_view(), L, table[-2:].view(1, 2))
+
+
+@cuda
+@pytest.mark.parametrize("strides,out_byte,overlaps", [
+    ((8, 1), 16, False), ((8, 1), 30, True),
+    ((1, 4), 8, False), ((1, 4), 6, True),
+], ids=["row-padding", "row-overlap", "column-padding", "column-overlap"])
+def test_native_decode_strided_runs(strides, out_byte, overlaps):
+    kg = _kg()
+    body = torch.tensor([[1, 2]], dtype=torch.uint8, device="cuda")
+    rep = kg.repack_window_body(body, (1, 2))
+    backing = torch.full((16,), -1, dtype=torch.int32, device=body.device)
+    runs = backing.as_strided((2, 4), strides).copy_(rep.runs)
+    out = backing.view(torch.uint8)[out_byte:out_byte + 4].view(torch.bfloat16).view_as(body)
+    table = torch.arange(1 << L, device=body.device).to(torch.bfloat16)
+
+    def decode():
+        kg._ext().window_decode(rep.words, rep.tile_words, rep.n_tiles, runs, rep.perm, table, L, out)
+
+    if overlaps:
+        with pytest.raises(RuntimeError, match="^out overlaps runs"):
+            decode()
+    else:
+        decode()
+        assert torch.equal(out, body.to(torch.bfloat16))
+    assert torch.equal(runs, rep.runs)
+
+
+@cuda
+def test_gemv_interleaved_input_and_output():
+    kg = _kg()
+    body = torch.zeros(1, 2, dtype=torch.uint8, device="cuda")
+    unit = kg.prepare_value_unit(body, (4, 4), L, torch.ones(1 << L, device="cuda"))
+    backing = torch.zeros(8, dtype=torch.bfloat16, device="cuda")
+    x = backing[::4].view(1, 2)
+    x.fill_(3)
+    out = backing[2:4].view(torch.float32).view(1, 1)
+    assert kg.window_gemv(unit, x, out=out).item() == 6
+    assert x.tolist() == [[3, 3]]
+
+
+@cuda
+def test_gemv_refuses_strided_input_overlapping_output(monkeypatch):
+    kg = _kg()
+    body = torch.zeros(1, 2, dtype=torch.uint8, device="cuda")
+    unit = kg.prepare_value_unit(body, (4, 4), L, torch.ones(1 << L, device="cuda"))
+    backing = torch.zeros(8, dtype=torch.bfloat16, device="cuda")
+    x = backing[::4].view(1, 2)
+    out = backing[4:6].view(torch.float32).view(1, 1)
+    monkeypatch.setattr(kg, "_ext", lambda: pytest.fail("overlap reached the extension"))
+    with pytest.raises(GrammarError, match="^out overlaps x"):
+        kg.window_gemv(unit, x, out=out)

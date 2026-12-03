@@ -42,6 +42,17 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "_rdna_wmma_bounds",
+    srcs = [
+        "_rdna_wmma_bounds.py",
+    ],
+    data = [
+        "csrc/rdna_wmma_bounds.cpp",
+        "csrc/rdna_wmma_bounds.h",
+    ],
+)
+
+ts_py_library(
     name = "_routed_classes_plugin_fixture",
     srcs = [
         "_routed_classes_plugin_fixture.py",
@@ -135,6 +146,7 @@ ts_py_library(
         "//src/tessera:serving/csrc/rdna_regdirect.cuh",
         "//src/tessera:serving/csrc/rdna_regdirect_common.cuh",
         "//src/tessera:serving/csrc/rdna_wmma.cuh",
+        "csrc/rdna_wmma_bounds.h",
         "csrc/test_rdna_regdirect.hip",
     ],
     deps = [
@@ -168,6 +180,7 @@ ts_py_library(
         "//src/tessera:serving/csrc/rdna_regdirect_bf16.cuh",
         "//src/tessera:serving/csrc/rdna_regdirect_common.cuh",
         "//src/tessera:serving/csrc/rdna_wmma.cuh",
+        "csrc/rdna_wmma_bounds.h",
         "csrc/test_rdna_regdirect_bf16.hip",
     ],
 )
@@ -182,6 +195,7 @@ ts_py_library(
         "//src/tessera:serving/csrc/rdna_regdirect.cuh",
         "//src/tessera:serving/csrc/rdna_regdirect_common.cuh",
         "//src/tessera:serving/csrc/rdna_wmma.cuh",
+        "csrc/rdna_wmma_bounds.h",
         "csrc/test_rdna_regdirect.hip",
     ],
     deps = [
@@ -2396,6 +2410,7 @@ ts_py_library(
         "_endpoint_fixture.py",
         "_endpoint_runtime_fixture.py",
         "_rdna_staging_check.py",
+        "_rdna_wmma_bounds.py",
         "_routed_classes_plugin_fixture.py",
         "accounting_source_support.py",
         "artifact_fixtures.py",
@@ -10612,6 +10627,7 @@ ts_py_library(
         "//src/tessera:kernel_a4.py",
         "//src/tessera:kernel_a4_wire.py",
         "//src/tessera:kernel_bits.py",
+        "//src/tessera:kernel_buffers.py",
         "//src/tessera:kernel_roster.py",
         "//src/tessera:kernel_window.py",
         "//src/tessera:kernel_window_gemv.py",
@@ -10744,6 +10760,7 @@ ts_py_library(
         "_endpoint_fixture.py",
         "_endpoint_runtime_fixture.py",
         "_rdna_staging_check.py",
+        "_rdna_wmma_bounds.py",
         "_routed_classes_plugin_fixture.py",
         "accounting_source_support.py",
         "artifact_fixtures.py",
@@ -13575,6 +13592,7 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
+        "//src/tessera:errors",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/mla_prefill",
     ],
@@ -16558,7 +16576,6 @@ ts_py_test(
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-        "--deselect=tests/test_plan_from_layer_config.py::test_the_unit_table_carries_the_shape_the_rate_was_charged_on",
     ],
     timeout = "moderate",
 )
@@ -17445,9 +17462,6 @@ ts_py_test(
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-        "--deselect=tests/test_projection_smoke.py::test_cpu_dry_run_reads_and_refuses_bad_tensor_bytes[width]",
-        "--deselect=tests/test_projection_smoke.py::test_cpu_dry_run_reads_and_refuses_bad_tensor_bytes[dtype]",
-        "--deselect=tests/test_projection_smoke.py::test_cpu_dry_run_reads_and_refuses_bad_tensor_bytes[bias]",
     ],
     timeout = "moderate",
 )
@@ -17742,6 +17756,7 @@ ts_py_library(
         "//src/tessera:serving/csrc/rdna_regdirect_bf16.cuh",
         "//src/tessera:serving/csrc/rdna_regdirect_common.cuh",
         "//src/tessera:serving/csrc/rdna_wmma.cuh",
+        "csrc/rdna_wmma_bounds.h",
         "csrc/test_rdna_regdirect_bf16.hip",
     ],
     deps = [
@@ -17755,6 +17770,7 @@ ts_py_library(
         "//src/tessera:rdna_regdirect_bf16",
         "//src/tessera:unit_artifact",
         ":_rdna_staging_check",
+        ":_rdna_wmma_bounds",
         ":window_pack_reference",
     ],
 )
@@ -17769,6 +17785,7 @@ ts_py_library(
         "//src/tessera:serving/csrc/rdna_regdirect.cuh",
         "//src/tessera:serving/csrc/rdna_regdirect_common.cuh",
         "//src/tessera:serving/csrc/rdna_wmma.cuh",
+        "csrc/rdna_wmma_bounds.h",
         "csrc/test_rdna_regdirect.hip",
     ],
     deps = [
@@ -17861,6 +17878,7 @@ ts_py_library(
         "//src/tessera:export",
         "//src/tessera:rdna_window",
         "//src/tessera:unit_artifact",
+        ":_rdna_wmma_bounds",
         ":window_pack_reference",
     ],
 )
@@ -18278,6 +18296,8 @@ ts_py_library(
         "//src/tessera:regdirect_routed",
         "//src/tessera:routed_class_dispatch",
         "//src/tessera:routed_fused",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/native_ops",
     ],
 )
 
