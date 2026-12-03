@@ -328,6 +328,7 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
+        "//src/tessera:export",
         "//src/tessera:export_serving",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/contract",
@@ -3042,6 +3043,7 @@ ts_py_library(
         "test_window_graph.py",
         "test_window_lut_axis.py",
         "test_window_lut_compact.py",
+        "test_window_nvfp4_serving_t2.py",
         "test_window_rate_group.py",
         "test_window_reader_zero_planes.py",
         "test_window_viterbi_best_form.py",
@@ -3056,6 +3058,7 @@ ts_py_library(
         "vllm_stub_support.py",
         "window_gemm_grouped_support.py",
         "window_lut_reference.py",
+        "window_nvfp4_serving_support.py",
         "window_pack_reference.py",
         "withdrawn_cells.py",
     ],
@@ -5325,6 +5328,7 @@ ts_py_library(
         "//src/tessera:serving/native_ops",
         "//src/tessera:serving/native_window",
         "//src/tessera:serving/nvfp4_moe_route",
+        "//src/tessera:serving/nvfp4_quant",
         "//src/tessera:serving/nvfp4_route",
         "//src/tessera:serving/panel_baseline",
         "//src/tessera:serving/projection_routes",
@@ -7230,6 +7234,7 @@ ts_py_library(
         "//src/tessera:serving_parts",
         "//src/tessera:serving_plan",
         "//src/tessera:wire_recipes",
+        ":export_serving_support",
     ],
 )
 
@@ -11508,6 +11513,7 @@ ts_py_library(
         "test_window_graph.py",
         "test_window_lut_axis.py",
         "test_window_lut_compact.py",
+        "test_window_nvfp4_serving_t2.py",
         "test_window_rate_group.py",
         "test_window_reader_zero_planes.py",
         "test_window_viterbi_best_form.py",
@@ -11522,6 +11528,7 @@ ts_py_library(
         "vllm_stub_support.py",
         "window_gemm_grouped_support.py",
         "window_lut_reference.py",
+        "window_nvfp4_serving_support.py",
         "window_pack_reference.py",
         "withdrawn_cells.py",
     ],
@@ -12093,6 +12100,7 @@ ts_py_library(
         "//src/tessera:serving/native_ops.py",
         "//src/tessera:serving/native_window.py",
         "//src/tessera:serving/nvfp4_moe_route.py",
+        "//src/tessera:serving/nvfp4_quant.py",
         "//src/tessera:serving/nvfp4_route.py",
         "//src/tessera:serving/panel_baseline.py",
         "//src/tessera:serving/projection_routes.py",
@@ -15453,6 +15461,7 @@ ts_py_library(
         "//src/tessera:serving/native_ops.py",
         "//src/tessera:serving/native_window.py",
         "//src/tessera:serving/nvfp4_moe_route.py",
+        "//src/tessera:serving/nvfp4_quant.py",
         "//src/tessera:serving/nvfp4_route.py",
         "//src/tessera:serving/panel_baseline.py",
         "//src/tessera:serving/projection_routes.py",
@@ -23651,6 +23660,7 @@ ts_py_library(
         "//src/tessera:serving/sharding",
         "//src/tessera:slicing",
         ":serving_dispatch_support",
+        ":window_nvfp4_serving_support",
     ],
 )
 
@@ -24669,6 +24679,7 @@ ts_py_library(
         "//src/tessera:__init__",
         "//src/tessera:compact_prep",
         "//src/tessera:errors",
+        "//src/tessera:metadata",
         "//src/tessera:native_window_moe",
         "//src/tessera:routed_fused",
         "//src/tessera:serving/__init__",
@@ -24678,6 +24689,7 @@ ts_py_library(
         "//src/tessera:unit_artifact",
         ":serving_nvfp4_moe_route_support",
         ":window_lut_reference",
+        ":window_nvfp4_serving_support",
     ],
 )
 
@@ -24710,13 +24722,16 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
+        "//src/tessera:metadata",
         "//src/tessera:serving/__init__",
+        "//src/tessera:serving/backend",
         "//src/tessera:serving/lane",
         "//src/tessera:serving/native_ops",
         "//src/tessera:serving/nvfp4_route",
         "//src/tessera:serving/scheme",
         "//src/tessera:serving/telemetry",
         ":_nvfp4_stock",
+        ":window_nvfp4_serving_support",
     ],
 )
 
@@ -24873,6 +24888,7 @@ ts_py_library(
         "//src/tessera:serving/mtp_draft_shards.py",
         "//src/tessera:serving/native_a4.py",
         "//src/tessera:serving/native_window.py",
+        "//src/tessera:serving/nvfp4_quant.py",
         "//src/tessera:serving/nvfp4_route.py",
         "//src/tessera:serving/panel_baseline.py",
         "//src/tessera:serving/projection_routes.py",
@@ -30261,6 +30277,61 @@ ts_py_library(
 )
 
 ts_py_test(
+    name = "test_window_nvfp4_serving_t2",
+    path = "tests/test_window_nvfp4_serving_t2.py",
+    library = ":test_window_nvfp4_serving_t2_lib",
+    deps = [
+        "//src/tessera:identity",
+    ],
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_window_nvfp4_serving_t2.bytes",
+    path = "tests/test_window_nvfp4_serving_t2.py",
+    library = ":test_window_nvfp4_serving_t2_lib",
+    deps = [
+        "//src/tessera:identity",
+    ],
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_window_nvfp4_serving_t2_lib",
+    srcs = [
+        "test_window_nvfp4_serving_t2.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:compact_prep",
+        "//src/tessera:export_serving",
+        "//src/tessera:fused",
+        "//src/tessera:metadata",
+        "//src/tessera:routed_fused_e2m1",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/lane",
+        "//src/tessera:serving/nvfp4_moe_route",
+        "//src/tessera:serving/nvfp4_quant",
+        "//src/tessera:serving/nvfp4_route",
+        "//src/tessera:serving/scheme",
+        "//src/tessera:serving/telemetry",
+        "//src/tessera:serving_parts",
+        ":export_serving_support",
+        ":serving_nvfp4_moe_route_support",
+        ":window_lut_reference",
+        ":window_nvfp4_serving_support",
+    ],
+)
+
+ts_py_test(
     name = "test_window_rate_group",
     path = "tests/test_window_rate_group.py",
     library = ":test_window_rate_group_lib",
@@ -30690,6 +30761,20 @@ ts_py_library(
         "//src/tessera:slicing",
         "//src/tessera:unit_artifact",
         ":window_pack_reference",
+    ],
+)
+
+ts_py_library(
+    name = "window_nvfp4_serving_support",
+    srcs = [
+        "window_nvfp4_serving_support.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/residency",
+        "//src/tessera:serving/scheme",
+        "//src/tessera:serving/telemetry",
     ],
 )
 
