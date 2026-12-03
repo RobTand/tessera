@@ -275,11 +275,8 @@ def prepare_fp8_gemv(parsed_roles, device=None, *, expected) -> PreparedFp8Gemv:
         (words, items_1, items_4, perm, table, scale,
          tile_words, unit_rows, window_bits, rpl, warps, blocks,
          max_cols_1, max_cols_4, rate_one, uniform) = kg._op_args(unit)
-        # ``runs`` is read on the host only (``decode_typed`` takes its fields
-        # through ``.item()`` and never passes the tensor to the device), so it
-        # is kept on CPU: a CUDA ``.item()`` synchronises the device on every
-        # prefill decode, and the op's other inputs stay graph-captured device
-        # tensors either way.
+        # window_decode reads runs on the host. Keep runs on the CPU at load
+        # time so runs.to(torch::kCPU) needs no synchronous copy during capture (#203).
         tensors = (words, items_1, items_4, perm, table, scale,
                    unit.rep.runs.cpu(), unit.codes_of_state, unit.native)
         meta = (tile_words, unit_rows, window_bits, rpl, warps, blocks,
