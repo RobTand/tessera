@@ -930,6 +930,82 @@ static void refuse_grid_overflow() {
     expect_compute("a4_misaligned_carry", cp, {1, 1, 4, 128, 32, 1, 1}, hipErrorInvalidValue);
 }
 
+static void empty_launch_contract() {
+    uint8_t dummy_u8 = 0;
+    uint16_t dummy_u16 = 0;
+    int dummy_i32 = 0;
+    float dummy_f32 = 0.f;
+    auto expect = [&](const char* label, Params p, int proj, int tables, bool dump,
+                      LaunchShape shape, QuantOutput q, TokenOutput t, hipError_t want) {
+        auto status = launch(p, proj, tables, dump, nullptr, shape, q, t);
+        if (status != want) {
+            if (status == hipSuccess) (void)hipDeviceSynchronize();
+            std::fprintf(stderr, "FAIL %s: got %s expected %s\n",
+                         label, hipGetErrorName(status), hipGetErrorName(want));
+            std::exit(1);
+        }
+    };
+    const LaunchShape empty_single{1, 1, 1, 128, 32, 0, 0};
+    const LaunchShape empty_split{1, 4, 4, 128, 32, 0, 0};
+    const LaunchShape nonempty_single{1, 1, 1, 128, 32, 1, 1};
+    const LaunchShape nonempty_split{1, 4, 4, 128, 32, 1, 1};
+
+    Params qbase{};
+    qbase.rows = 64; qbase.groups = 8; qbase.window = 10; qbase.experts = qbase.table_experts = 1;
+    qbase.top_k = 1; qbase.routes = 0;
+    // Zero-tile GateQuant with non-null zero-row slice on one buffer and null sibling must succeed.
+    expect("empty_quant_codes_only", qbase, 2, 1, false, empty_single, {&dummy_u8, nullptr, 1.f}, {}, hipSuccess);
+    expect("empty_quant_scales_only", qbase, 2, 1, false, empty_single, {nullptr, &dummy_u8, 1.f}, {}, hipSuccess);
+    // Route-independent GateQuant invariants still fail closed on empty tiles.
+    expect("empty_quant_bad_global", qbase, 2, 1, false, empty_single, {&dummy_u8, nullptr, NAN}, {}, hipErrorInvalidValue);
+    expect("empty_quant_bad_proj", qbase, 1, 1, false, empty_single, {&dummy_u8, nullptr, 1.f}, {}, hipErrorInvalidValue);
+    expect("empty_quant_bad_rows", [&] { auto p = qbase; p.rows = 66; return p; }(), 2, 1, false, empty_single,
+           {&dummy_u8, nullptr, 1.f}, {}, hipErrorInvalidValue);
+    expect("empty_quant_bad_tables", qbase, 2, 3, false, empty_single, {&dummy_u8, nullptr, 1.f}, {}, hipErrorInvalidValue);
+    expect("empty_quant_dump", qbase, 2, 1, true, empty_single, {&dummy_u8, nullptr, 1.f}, {}, hipErrorInvalidValue);
+    expect("empty_quant_token_conflict", qbase, 2, 1, false, empty_single, {&dummy_u8, nullptr, 1.f},
+           {&dummy_u16, nullptr, nullptr}, hipErrorInvalidValue);
+    // Nonempty GateQuant still refuses missing codes or scales.
+    expect("nonempty_quant_missing_scales", [&] { auto p = qbase; p.routes = 1; return p; }(), 2, 1, false,
+           nonempty_single, {&dummy_u8, nullptr, 1.f}, {}, hipErrorInvalidValue);
+    expect("nonempty_quant_missing_codes", [&] { auto p = qbase; p.routes = 1; return p; }(), 2, 1, false,
+           nonempty_single, {nullptr, &dummy_u8, 1.f}, {}, hipErrorInvalidValue);
+
+    Params tbase{};
+    tbase.rows = 64; tbase.groups = 32; tbase.window = 10; tbase.experts = tbase.table_experts = 2;
+    tbase.prefix = &dummy_i32; tbase.top_k = 2; tbase.routes = 0;
+    // Zero-tile routed token-sum (single-slice and split-K) with non-null sliced output and null
+    // route-dependent pointers must succeed.
+    expect("empty_token_sum_single_slice", tbase, 1, 1, false, empty_single, {}, {&dummy_u16, nullptr, nullptr}, hipSuccess);
+    expect("empty_token_sum_split_k", tbase, 1, 1, false, empty_split, {}, {&dummy_u16, nullptr, nullptr}, hipSuccess);
+    // Route-independent token-sum invariants still fail closed on empty tiles.
+    expect("empty_token_sum_dense", [&] { auto p = tbase; p.prefix = nullptr; p.top_k = 1; return p; }(),
+           1, 1, false, empty_single, {}, {&dummy_u16, nullptr, nullptr}, hipErrorInvalidValue);
+    expect("empty_token_sum_bad_proj", tbase, 2, 1, false, empty_single, {}, {&dummy_u16, nullptr, nullptr}, hipErrorInvalidValue);
+    expect("empty_token_sum_bad_tables", tbase, 1, 2, false, empty_single, {}, {&dummy_u16, nullptr, nullptr}, hipErrorInvalidValue);
+    expect("empty_token_sum_bad_topk", [&] { auto p = tbase; p.top_k = 0; return p; }(),
+           1, 1, false, empty_single, {}, {&dummy_u16, nullptr, nullptr}, hipErrorInvalidValue);
+    expect("empty_token_sum_neg_routes", [&] { auto p = tbase; p.routes = -2; return p; }(),
+           1, 1, false, empty_single, {}, {&dummy_u16, nullptr, nullptr}, hipErrorInvalidValue);
+    expect("empty_token_sum_unaligned_routes", [&] { auto p = tbase; p.routes = 3; return p; }(),
+           1, 1, false, empty_single, {}, {&dummy_u16, nullptr, nullptr}, hipErrorInvalidValue);
+    expect("empty_token_sum_dump", tbase, 1, 1, true, empty_single, {}, {&dummy_u16, nullptr, nullptr}, hipErrorInvalidValue);
+    // Nonempty token-sum still refuses every missing route-dependent pointer.
+    Params tlive = tbase;
+    tlive.routes = 2;
+    tlive.offsets = &dummy_i32; tlive.sorted = &dummy_i32; tlive.route_weight = &dummy_f32; tlive.out = &dummy_u16;
+    expect("nonempty_token_missing_offsets", [&] { auto p = tlive; p.offsets = nullptr; return p; }(),
+           1, 1, false, nonempty_single, {}, {&dummy_u16, nullptr, nullptr}, hipErrorInvalidValue);
+    expect("nonempty_token_missing_sorted", [&] { auto p = tlive; p.sorted = nullptr; return p; }(),
+           1, 1, false, nonempty_single, {}, {&dummy_u16, nullptr, nullptr}, hipErrorInvalidValue);
+    expect("nonempty_token_missing_rw", [&] { auto p = tlive; p.route_weight = nullptr; return p; }(),
+           1, 1, false, nonempty_single, {}, {&dummy_u16, nullptr, nullptr}, hipErrorInvalidValue);
+    expect("nonempty_token_missing_out", [&] { auto p = tlive; p.out = nullptr; return p; }(),
+           1, 1, false, nonempty_single, {}, {&dummy_u16, nullptr, nullptr}, hipErrorInvalidValue);
+    expect("nonempty_token_missing_inverse", tlive, 1, 1, false, nonempty_split, {},
+           {&dummy_u16, nullptr, nullptr}, hipErrorInvalidValue);
+}
+
 // Verify deterministic per-layer Split-K order on non-associative W4A4 FP32 cancellation
 // across parts = 4 (N = 4096, G = 256, M in {2, 16, 64, 128}, dense_kernel and persistent kernel)
 // and parts = 32 (N = 64, G = 256, splits in {32, 16, 8, 4, 2, 1} across Down, GateUp, GateQuant,
@@ -1223,6 +1299,7 @@ int main() {
     dense_persistent_parity();
     sums();
     refuse_grid_overflow();
+    empty_launch_contract();
     exercise_deterministic_split_order();
     for (int L : {10, 12, 14}) for (int planned : {1, 4}) {
         for (int m : {8, 33}) for (int e : {1, 4}) {
