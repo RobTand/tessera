@@ -29,7 +29,7 @@ import types
 import pytest
 import torch.utils.cpp_extension as cpp_extension
 
-from tessera import jit_build_lock as jbl
+from tessera.serving import ext
 from tessera import load_built as retained
 from tessera import routed_fused
 from tessera.serving import backend
@@ -46,7 +46,7 @@ class Wedged(RuntimeError):
 def _baton_load(calls):
     """A stand-in for ``load`` with torch's ``FileBaton`` serialization."""
     def load(name, *, build_directory, **_kwargs):
-        baton = Path(build_directory) / jbl.TORCH_BATON_NAME
+        baton = Path(build_directory) / ext.TORCH_BATON_NAME
         deadline = time.monotonic() + WAIT_DEADLINE_S
         while True:
             try:
@@ -77,7 +77,7 @@ def _killed_builder(build_directory) -> None:
     script = textwrap.dedent(f"""
         import os, time
         from pathlib import Path
-        from tessera.jit_build_lock import jit_build_lock, TORCH_BATON_NAME
+        from tessera.serving.ext import jit_build_lock, TORCH_BATON_NAME
         d = Path({str(build_directory)!r})
         with jit_build_lock(d):
             os.open(d / TORCH_BATON_NAME, os.O_CREAT | os.O_EXCL)
@@ -95,7 +95,7 @@ def _killed_builder(build_directory) -> None:
         child.send_signal(signal.SIGKILL)
         child.wait()
     assert child.returncode == -signal.SIGKILL
-    assert (Path(build_directory) / jbl.TORCH_BATON_NAME).exists()
+    assert (Path(build_directory) / ext.TORCH_BATON_NAME).exists()
 
 
 def _cuda_torch(capability=(12, 1)):
@@ -124,7 +124,7 @@ def ext_build_directory(tmp_path, monkeypatch):
     monkeypatch.setattr(kg, "torch", _cuda_torch())
     monkeypatch.setattr(kg, "_ensure_toolchain_on_path", lambda: None)
     kg._ext.cache_clear()
-    yield tmp_path / ("tessera_window_gemv_sm_121" + jbl.GUARDED_BUILD_SUFFIX)
+    yield tmp_path / ("tessera_window_gemv_sm_121" + ext.GUARDED_BUILD_SUFFIX)
     kg._ext.cache_clear()
 
 
@@ -135,14 +135,14 @@ def ext_build_directory(tmp_path, monkeypatch):
 def test_ext_survives_a_killed_builder(ext_build_directory, monkeypatch):
     import tessera.kernel_window_gemv as kg
 
-    with jbl.jit_build_directory(ext_build_directory) as workspace:
+    with ext.jit_build_directory(ext_build_directory) as workspace:
         pass
     _killed_builder(workspace)
     calls: list = []
     monkeypatch.setattr(cpp_extension, "load", _baton_load(calls))
     kg._ext()
     assert calls == ["tessera_window_gemv"]
-    assert not (Path(workspace) / jbl.TORCH_BATON_NAME).exists()
+    assert not (Path(workspace) / ext.TORCH_BATON_NAME).exists()
 
 
 def test_ext_does_not_steal_a_live_legacy_builders_baton(
@@ -151,7 +151,7 @@ def test_ext_does_not_steal_a_live_legacy_builders_baton(
     import tessera.kernel_window_gemv as kg
 
     legacy = ext_build_directory.with_name(
-        ext_build_directory.name.removesuffix(jbl.GUARDED_BUILD_SUFFIX))
+        ext_build_directory.name.removesuffix(ext.GUARDED_BUILD_SUFFIX))
     legacy.mkdir(parents=True)
     ready = legacy.parent / "legacy.ready"
     child = _run_child(textwrap.dedent(f"""
@@ -184,7 +184,7 @@ def test_ext_does_not_steal_a_live_legacy_builders_baton(
         assert seen["calls"] == ["tessera_window_gemv"]
         assert seen["legacy_still_building"]
         assert seen["directory"] != legacy
-        assert (legacy / jbl.TORCH_BATON_NAME).exists(), "live legacy baton was removed"
+        assert (legacy / ext.TORCH_BATON_NAME).exists(), "live legacy baton was removed"
     finally:
         child.kill()
         child.wait(timeout=5)
@@ -199,7 +199,7 @@ def test_ext_holds_the_guard_while_load_runs(ext_build_directory, monkeypatch):
     held_during_load = {}
 
     def fake_load(name, *, build_directory, **_kwargs):
-        guard = os.open(Path(ext_build_directory) / jbl.GUARD_NAME, os.O_RDWR)
+        guard = os.open(Path(ext_build_directory) / ext.GUARD_NAME, os.O_RDWR)
         try:
             fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -302,12 +302,12 @@ def test_raising_load_quarantines_workspace_and_retries(ext_build_directory, mon
 
 @pytest.mark.parametrize("ending", ["interrupt", "crash"])
 def test_next_process_avoids_abandoned_build(tmp_path, ending):
-    directory = tmp_path / ("build" + jbl.GUARDED_BUILD_SUFFIX)
+    directory = tmp_path / ("build" + ext.GUARDED_BUILD_SUFFIX)
     signal_name = "SIGINT" if ending == "interrupt" else "SIGKILL"
     child = subprocess.run(
         [sys.executable, "-c", textwrap.dedent(f"""
             import os, signal
-            from tessera.jit_build_lock import jit_build_directory
+            from tessera.serving.ext import jit_build_directory
 
             try:
                 with jit_build_directory({str(directory)!r}) as workspace:
@@ -319,32 +319,40 @@ def test_next_process_avoids_abandoned_build(tmp_path, ending):
     expected_exit = 23 if ending == "interrupt" else -signal.SIGKILL
     assert child.returncode == expected_exit, child.stderr
     abandoned = Path(child.stdout.splitlines()[-1])
-    with jbl.jit_build_directory(directory) as workspace:
+    with ext.jit_build_directory(directory) as workspace:
         assert Path(workspace) != abandoned
     assert (abandoned / "tessera.building").is_file()
 
 
 def test_reload_keeps_the_mapped_library_lease(tmp_path):
-    directory = tmp_path / ("build" + jbl.GUARDED_BUILD_SUFFIX)
-    with jbl.jit_build_directory(directory) as workspace:
-        library = Path(workspace) / "library.so"
-        library.write_bytes(b"library")
-    with library.open("rb") as handle, mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ):
-        importlib.reload(jbl)
-        with (Path(workspace) / "tessera.library.flock").open("a") as contender:
-            with pytest.raises(BlockingIOError):
-                fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        with jbl.jit_build_directory(directory) as reloaded:
-            assert reloaded == workspace
+    subprocess.run([sys.executable, "-c", textwrap.dedent(f"""
+        import fcntl, importlib, mmap
+        from pathlib import Path
+        import pytest
+        from tessera.serving import ext
+
+        assert not ext._FORK_REGISTERED
+        directory = Path({str(tmp_path)!r}) / ("build" + ext.GUARDED_BUILD_SUFFIX)
+        with ext.jit_build_directory(directory) as workspace:
+            library = Path(workspace) / "library.so"
+            library.write_bytes(b"library")
+        with library.open("rb") as handle, mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ):
+            importlib.reload(ext)
+            with (Path(workspace) / "tessera.library.flock").open("a") as contender:
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with ext.jit_build_directory(directory) as reloaded:
+                assert reloaded == workspace, "reload lost the reserved workspace"
+    """)], check=True, timeout=60)
 
 
 def test_fork_keeps_mapping_leases_and_releases_transient_descriptors(tmp_path):
-    directory = tmp_path / ("build" + jbl.GUARDED_BUILD_SUFFIX)
+    directory = tmp_path / ("build" + ext.GUARDED_BUILD_SUFFIX)
     with subprocess.Popen(
         [sys.executable, "-c", textwrap.dedent(f"""
             import fcntl, mmap, os, sys
             from pathlib import Path
-            from tessera.jit_build_lock import GUARD_NAME, jit_build_directory, jit_build_lock
+            from tessera.serving.ext import GUARD_NAME, jit_build_directory, jit_build_lock
 
             directory = Path({str(directory)!r})
             with jit_build_directory(directory) as workspace:
@@ -370,14 +378,10 @@ def test_fork_keeps_mapping_leases_and_releases_transient_descriptors(tmp_path):
     assert output.splitlines() == ["available", "locked"], errors
 
 
-# --------------------------------------------------------------------------
-# tessera.jit_build_lock itself (mirrors PQ's test_jit_build_lock_1174.py)
-# --------------------------------------------------------------------------
-
 def test_a_stale_baton_without_any_builder_is_cleared(tmp_path, monkeypatch):
-    directory = tmp_path / "torch_extensions" / ("pkg" + jbl.GUARDED_BUILD_SUFFIX)
+    directory = tmp_path / "torch_extensions" / ("pkg" + ext.GUARDED_BUILD_SUFFIX)
     directory.mkdir(parents=True)
-    os.close(os.open(directory / jbl.TORCH_BATON_NAME, os.O_CREAT | os.O_EXCL))
+    os.close(os.open(directory / ext.TORCH_BATON_NAME, os.O_CREAT | os.O_EXCL))
     flock = fcntl.flock
 
     def nfs_flock(fd, operation):
@@ -386,26 +390,26 @@ def test_a_stale_baton_without_any_builder_is_cleared(tmp_path, monkeypatch):
         flock(fd, operation)
 
     monkeypatch.setattr(fcntl, "flock", nfs_flock)
-    with jbl.jit_build_lock(directory) as removed:
+    with ext.jit_build_lock(directory) as removed:
         assert removed is True
-    assert not (directory / jbl.TORCH_BATON_NAME).exists()
+    assert not (directory / ext.TORCH_BATON_NAME).exists()
 
 
 def test_fork_during_guard_open_cannot_inherit_a_future_lock(tmp_path):
-    directory = tmp_path / ("build" + jbl.GUARDED_BUILD_SUFFIX)
+    directory = tmp_path / ("build" + ext.GUARDED_BUILD_SUFFIX)
     with subprocess.Popen(
         [sys.executable, "-c", textwrap.dedent(f"""
             import fcntl, os, sys
             from pathlib import Path
-            from tessera import jit_build_lock as jbl
+            from tessera.serving import ext
 
-            open_file = jbl.FileIO
+            open_file = ext.FileIO
 
             def open_and_fork(path, mode):
                 handle = open_file(path, mode)
-                jbl.FileIO = open_file
-                assert jbl._FD_LOCK.acquire(blocking=False), "open held the fork registry"
-                jbl._FD_LOCK.release()
+                ext.FileIO = open_file
+                assert ext._FD_LOCK.acquire(blocking=False), "open held the fork registry"
+                ext._FD_LOCK.release()
                 if os.fork() == 0:
                     sys.stdin.readline()
                     with path.open("a") as contender:
@@ -414,8 +418,8 @@ def test_fork_during_guard_open_cannot_inherit_a_future_lock(tmp_path):
                     os._exit(0)
                 return handle
 
-            jbl.FileIO = open_and_fork
-            with jbl.jit_build_lock(Path({str(directory)!r})):
+            ext.FileIO = open_and_fork
+            with ext.jit_build_lock(Path({str(directory)!r})):
                 os._exit(0)
         """)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as parent:
         try:
@@ -429,7 +433,7 @@ def test_fork_during_guard_open_cannot_inherit_a_future_lock(tmp_path):
 
 
 def test_fork_before_guard_registration_releases_the_child_guard(tmp_path):
-    directory = tmp_path / ("build" + jbl.GUARDED_BUILD_SUFFIX)
+    directory = tmp_path / ("build" + ext.GUARDED_BUILD_SUFFIX)
     contender = textwrap.dedent("""
         import fcntl, sys
         with open(sys.argv[1], "a") as guard:
@@ -439,13 +443,13 @@ def test_fork_before_guard_registration_releases_the_child_guard(tmp_path):
         [sys.executable, "-c", textwrap.dedent(f"""
             import os, subprocess, sys
             from pathlib import Path
-            from tessera import jit_build_lock as jbl
+            from tessera.serving import ext
 
-            getpid, open_file = os.getpid, jbl.FileIO
+            getpid, open_file = os.getpid, ext.FileIO
             directory = Path({str(directory)!r})
 
             def fork_once():
-                os.getpid, jbl.FileIO = getpid, open_file
+                os.getpid, ext.FileIO = getpid, open_file
                 child = os.fork()
                 if child:
                     os._exit(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]))
@@ -459,51 +463,51 @@ def test_fork_before_guard_registration_releases_the_child_guard(tmp_path):
                 fork_once()
                 return open_file(path, mode)
 
-            os.getpid, jbl.FileIO = read_pid_and_fork, fork_and_open
-            with jbl.jit_build_lock(directory):
+            os.getpid, ext.FileIO = read_pid_and_fork, fork_and_open
+            with ext.jit_build_lock(directory):
                 pass
-            subprocess.run([sys.executable, "-c", {contender!r}, str(directory / jbl.GUARD_NAME)],
+            subprocess.run([sys.executable, "-c", {contender!r}, str(directory / ext.GUARD_NAME)],
                            check=True, timeout=30)
         """)], capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, result.stderr
 
 
 def test_interrupted_guard_cleanup_allows_another_owner(tmp_path, monkeypatch):
-    directory = tmp_path / ("build" + jbl.GUARDED_BUILD_SUFFIX)
-    lock = jbl._FD_LOCK
+    directory = tmp_path / ("build" + ext.GUARDED_BUILD_SUFFIX)
+    lock = ext._FD_LOCK
 
     class InterruptedAcquire:
         def __enter__(self):
-            monkeypatch.setattr(jbl, "_FD_LOCK", lock)
+            monkeypatch.setattr(ext, "_FD_LOCK", lock)
             raise KeyboardInterrupt
 
         def __exit__(self, *_):
             raise AssertionError("the interrupted acquire did not enter the lock")
 
     with pytest.raises(KeyboardInterrupt):
-        with jbl.jit_build_lock(directory):
-            monkeypatch.setattr(jbl, "_FD_LOCK", InterruptedAcquire())
-    with (directory / jbl.GUARD_NAME).open("a") as contender:
+        with ext.jit_build_lock(directory):
+            monkeypatch.setattr(ext, "_FD_LOCK", InterruptedAcquire())
+    with (directory / ext.GUARD_NAME).open("a") as contender:
         fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
 @pytest.mark.parametrize("location", ["shared guard", "workspace"])
 def test_read_only_baton_uses_a_safe_workspace(tmp_path, monkeypatch, location):
-    directory = tmp_path / ("build" + jbl.GUARDED_BUILD_SUFFIX)
-    with jbl.jit_build_directory(directory) as workspace:
+    directory = tmp_path / ("build" + ext.GUARDED_BUILD_SUFFIX)
+    with ext.jit_build_directory(directory) as workspace:
         pass
-    baton = (directory if location == "shared guard" else Path(workspace)) / jbl.TORCH_BATON_NAME
+    baton = (directory if location == "shared guard" else Path(workspace)) / ext.TORCH_BATON_NAME
     baton.touch(mode=0o444)
-    open_file = jbl.FileIO
+    open_file = ext.FileIO
 
     def open_with_permissions(path, mode):
         if path == baton and mode == "r+":
             raise PermissionError(errno.EACCES, "read-only baton", path)
         return open_file(path, mode)
 
-    monkeypatch.setattr(jbl, "FileIO", open_with_permissions)
-    with jbl.jit_build_directory(directory) as selected:
-        assert not (Path(selected) / jbl.TORCH_BATON_NAME).exists()
+    monkeypatch.setattr(ext, "FileIO", open_with_permissions)
+    with ext.jit_build_directory(directory) as selected:
+        assert not (Path(selected) / ext.TORCH_BATON_NAME).exists()
         if location == "workspace":
             assert selected != workspace
     assert baton.is_file()
@@ -512,12 +516,12 @@ def test_read_only_baton_uses_a_safe_workspace(tmp_path, monkeypatch, location):
 def test_legacy_directory_is_never_reaped(tmp_path):
     legacy = tmp_path / "tessera_window_gemv_sm_121"
     legacy.mkdir()
-    baton = legacy / jbl.TORCH_BATON_NAME
+    baton = legacy / ext.TORCH_BATON_NAME
     baton.touch()
     with pytest.raises(ValueError, match="legacy JIT build directory"):
-        jbl.clear_stale_baton(legacy)
+        ext.clear_stale_baton(legacy)
     with pytest.raises(ValueError, match="legacy JIT build directory"):
-        with jbl.jit_build_lock(legacy):
+        with ext.jit_build_lock(legacy):
             pass
     assert baton.exists()
 
@@ -525,29 +529,29 @@ def test_legacy_directory_is_never_reaped(tmp_path):
 def test_a_live_flock_holder_keeps_its_lock(tmp_path):
     """A torch that flocks ``lock`` itself (pytorch#189245): a live holder is
     never robbed."""
-    directory = tmp_path / ("pkg" + jbl.GUARDED_BUILD_SUFFIX)
+    directory = tmp_path / ("pkg" + ext.GUARDED_BUILD_SUFFIX)
     directory.mkdir()
-    baton = directory / jbl.TORCH_BATON_NAME
+    baton = directory / ext.TORCH_BATON_NAME
     holder = os.open(baton, os.O_RDWR | os.O_CREAT)
     try:
         # A separate open file description conflicts with this one's flock,
         # exactly as another process's would.
         fcntl.flock(holder, fcntl.LOCK_EX)
-        assert jbl.clear_stale_baton(directory) is False
+        assert ext.clear_stale_baton(directory) is False
         assert baton.exists()
     finally:
         os.close(holder)
-    assert jbl.clear_stale_baton(directory) is True
+    assert ext.clear_stale_baton(directory) is True
     assert not baton.exists()
 
 
 def test_the_guard_serializes_builders_and_is_released_by_a_kill(tmp_path):
-    directory = tmp_path / ("build" + jbl.GUARDED_BUILD_SUFFIX)
+    directory = tmp_path / ("build" + ext.GUARDED_BUILD_SUFFIX)
     ready = tmp_path / "builder.ready"
     script = textwrap.dedent(f"""
         import time
         from pathlib import Path
-        from tessera.jit_build_lock import jit_build_lock
+        from tessera.serving.ext import jit_build_lock
         with jit_build_lock({str(directory)!r}):
             Path({str(ready)!r}).write_text('ready')
             time.sleep(600)
@@ -558,7 +562,7 @@ def test_the_guard_serializes_builders_and_is_released_by_a_kill(tmp_path):
         while not ready.exists():
             assert child.poll() is None and time.monotonic() < deadline
             time.sleep(0.02)
-        guard = os.open(directory / jbl.GUARD_NAME, os.O_RDWR)
+        guard = os.open(directory / ext.GUARD_NAME, os.O_RDWR)
         try:
             with pytest.raises(BlockingIOError):
                 fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -567,7 +571,7 @@ def test_the_guard_serializes_builders_and_is_released_by_a_kill(tmp_path):
     finally:
         child.send_signal(signal.SIGKILL)
         child.wait()
-    with jbl.jit_build_lock(directory) as removed:
+    with ext.jit_build_lock(directory) as removed:
         assert removed is False  # the kill left no baton behind, only the guard
 
 
@@ -575,15 +579,15 @@ def test_load_after_a_killed_builder_finishes(tmp_path, monkeypatch):
     """The guard module's own contract, independent of ``_ext()``: a real
     child takes the guard and the baton in one directory, is SIGKILLed, and a
     later caller of the guard proceeds instead of waiting on the corpse."""
-    directory = tmp_path / "torch_extensions" / ("pkg" + jbl.GUARDED_BUILD_SUFFIX)
+    directory = tmp_path / "torch_extensions" / ("pkg" + ext.GUARDED_BUILD_SUFFIX)
     directory.mkdir(parents=True)
     _killed_builder(directory)
     calls: list = []
     monkeypatch.setattr(cpp_extension, "load", _baton_load(calls))
-    with jbl.jit_build_lock(directory):
+    with ext.jit_build_lock(directory):
         cpp_extension.load(name="pkg", build_directory=directory)
     assert calls == ["pkg"]
-    assert not (directory / jbl.TORCH_BATON_NAME).exists()
+    assert not (directory / ext.TORCH_BATON_NAME).exists()
 
 
 def create_built(tmp_path, monkeypatch):

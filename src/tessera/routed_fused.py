@@ -590,7 +590,6 @@ def build_library(module: str, source_module: str, compile_fn):
         retained_flags_match,
     )
 
-    from .jit_build_lock import GUARDED_BUILD_SUFFIX, jit_build_directory
     from .load_built import load_built
     if (retained := load_built(module, torch=torch, platform_token=platform_token,
                                probed_platform_token=probed_platform_token,
@@ -605,11 +604,11 @@ def build_library(module: str, source_module: str, compile_fn):
             "process's torch is not a CUDA build")
     root = os.environ.get("TORCH_EXTENSIONS_DIR") or os.path.expanduser("~/tmp/torch-ext-routed-fused")
     token = platform_token(torch=torch)
-    build = os.path.join(root, f"{module}_{token}") + GUARDED_BUILD_SUFFIX
+    build = os.path.join(root, f"{module}_{token}") + serving_ext.GUARDED_BUILD_SUFFIX
     pin_build_arch(token, torch)
     verbose = bool(os.environ.get("TESSERA_ROUTED_FUSED_VERBOSE"))
     try:
-        with jit_build_directory(build) as build:
+        with serving_ext.jit_build_directory(build) as build:
             lib = compile_fn(src, build, token, verbose)
     except Exception as exc:
         probed = _probed_or_none(probed_platform_token)
