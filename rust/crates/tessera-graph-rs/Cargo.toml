@@ -17,7 +17,7 @@ ruff_python_parser = { git = "https://github.com/astral-sh/ruff.git", rev = "ce5
 ruff_text_size = { git = "https://github.com/astral-sh/ruff.git", rev = "ce5f7b6127a5d684e96fd0f8e387f73c41c7a1b0" }
 rustc-hash = "2"
 rustix = { version = "1", features = ["fs"] }
-serde_json = { version = "1", features = ["preserve_order"] }
+serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
 toml = "0.8"
 
 [dev-dependencies]

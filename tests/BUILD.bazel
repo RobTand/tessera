@@ -10482,9 +10482,18 @@ ts_py_library(
     ],
     data = [
         "//:pyproject.toml",
+        "//src/tessera:serving/runtime_contract.json",
         "//tools/bazel:build_files.py",
         "//tools/bazel:evidence.py",
         "//tools/bazel:graph_rs.py",
+        "//tools/bazel:shard_count.py",
+        "//tools/bazel:test_inputs.bzl",
+        "//tools:ci/gate_budget.json",
+        "//tools:ci/gate_durations.json",
+        "//tools:ci/gate_flaky.json",
+        "//tools:ci/gate_quarantine.json",
+        "//tools:ci/gate_requirements.txt",
+        "//tools:ci/gate_torch_requirements.txt",
     ],
     deps = [
         "//src/tessera:__init__",

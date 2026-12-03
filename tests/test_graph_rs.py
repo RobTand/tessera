@@ -439,3 +439,46 @@ def test_a_lone_surrogate_escape_is_refused_by_name(tools, rust, tmp_path, liter
     assert ast.parse((tmp_path / 'src/tessera/x.py').read_text())  # CPython keeps the surrogate.
     with pytest.raises(tools.graph_rs.GraphRsError, match='lone surrogate'):
         tools.graph_rs.measure(rust, tmp_path, ['pyproject.toml', 'src/tessera/x.py'])
+
+
+SHARD_EDGES = {
+    # Each file shards (100 s in the timing table below); its fixture count caps the shards.
+    'tests/test_big_range.py': "@pytest.mark.parametrize('x', range("
+                               "340282366920938463463374607431768211456, 340282366920938463463374607431768211458))\n"
+                               "def test_a(x):\n    pass\n",
+    'tests/test_big_step.py': "@pytest.mark.parametrize('x', range(1, 3, 170141183460469231731687303715884105727))\n"
+                              "def test_a(x):\n    pass\n",
+    'tests/test_signed_bool.py': "@pytest.mark.parametrize('x', range(+True, 3))\ndef test_a(x):\n    pass\n",
+    'tests/test_bool.py': "@pytest.mark.parametrize('x', range(True, 3))\ndef test_a(x):\n    pass\n",
+    'tests/test_huge_matrix.py': "@pytest.mark.parametrize('a', range(9223372036854775807))\n"
+                                 "@pytest.mark.parametrize('b', range(9223372036854775807))\n"
+                                 "@pytest.mark.parametrize('c', range(9223372036854775807))\n"
+                                 "def test_a(a, b, c):\n    pass\n"
+                                 "@pytest.mark.xdist_group('g')\ndef test_b():\n    pass\n",
+}
+GATE_INPUTS = ('pyproject.toml', 'tools/ci/gate_quarantine.json', 'tools/ci/gate_budget.json', 'tools/ci/gate_flaky.json',
+               'tools/ci/gate_requirements.txt', 'tools/ci/gate_torch_requirements.txt', 'tools/bazel/test_inputs.bzl',
+               'src/tessera/serving/runtime_contract.json')
+
+
+@pytest.mark.parametrize('case', [*SHARD_EDGES, 'node_seconds 0.9999999999999999'])
+def test_rust_caps_shards_and_writes_node_seconds_as_python_does(tools, rust, tmp_path, monkeypatch, case):
+    """#2198's shard cap and node_seconds budgets: ints of any size, a signed bool, a saturated
+    matrix, and a float that only an exact parser keeps. Each case is one sharded test file."""
+    for relative in GATE_INPUTS:
+        (tmp_path / relative).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / relative).write_bytes((ROOT / relative).read_bytes())
+    (tmp_path / 'tests').mkdir()
+    (tmp_path / 'tests/conftest.py').write_text('import pytest\n')
+    edge = 'tests/test_bool.py' if case.startswith('node_seconds') else case
+    (tmp_path / edge).write_text('import pytest\n\n' + SHARD_EDGES[edge])
+    measured = {'test_a[1]': 0.9999999999999999, 'test_a[2]': 12} if case.startswith('node_seconds') else {}
+    (tmp_path / 'tools/ci/gate_durations.json').write_text(json.dumps({
+        'lanes': {'torch': {edge: 100.0}, 'bytes': {edge: 100.0}}, 'node_seconds': {'torch': {edge: measured}}}))
+    files = sorted([*GATE_INPUTS, 'tests/conftest.py', 'tools/ci/gate_durations.json', edge])
+    generated = tools.build_files.generate(tmp_path, files)
+    expected = _python(monkeypatch, lambda: tools.build_files.generate(tmp_path, files))
+    assert generated['tests'] == expected['tests']
+    assert generated == expected
+    if measured:
+        assert '0.9999999999999999' in expected['tests']

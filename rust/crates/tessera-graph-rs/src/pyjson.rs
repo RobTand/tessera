@@ -179,6 +179,15 @@ mod tests {
     }
 
     #[test]
+    fn json_floats_round_trip_like_python() {
+        let parsed: Value = serde_json::from_str("[0.9999999999999999, 1e-07, 123.456]").unwrap();
+        assert_eq!(
+            dumps(&parsed, false, false),
+            "[0.9999999999999999, 1e-07, 123.456]"
+        );
+    }
+
+    #[test]
     fn strings_escape_like_python() {
         assert_eq!(string("a\"é\u{1F600}"), "\"a\\\"\\u00e9\\ud83d\\ude00\"");
         assert_eq!(shell_quote("{\"a\":1}"), "'{\"a\":1}'");
