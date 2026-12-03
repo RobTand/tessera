@@ -1,0 +1,197 @@
+"""One activation choice per served module, with the same frozen weights."""
+import hashlib
+import json
+
+import pytest
+torch = pytest.importorskip("torch")
+from safetensors.torch import load_file, save_file
+
+from tessera import cached_unit, export_serving as export
+from tessera.metadata import ACTIVATION_OPERATORS, BF16_ACTIVATION_CONTRACT, FP8_T2, NVFP4_T2
+from tessera.serving import telemetry
+from tessera.serving.dispatch_spec import FUSED_MODULE_FIELDS
+from tessera.serving_parts import dense_resident_bytes_resident_mode, merge_serving_parts, source_identity
+from tessera.serving_plan import module_scheme_key, validate_serving_plan
+from export_serving_support import activation_checkpoint
+from tessera.wire_recipes import _recipe_kwargs, served_recipe
+
+
+def test_activation_is_shared_and_recordable():
+    assert FUSED_MODULE_FIELDS.get("activation_contract") == "shared"
+    assert telemetry.ROUTE_CONTRACTS == set(ACTIVATION_OPERATORS) | {BF16_ACTIVATION_CONTRACT}
+
+
+def test_fused_key_includes_the_legal_activation():
+    grid = export.grid_for("E2M1x2")
+    assert module_scheme_key(grid, 896) != module_scheme_key(grid, 896, activation_contract=NVFP4_T2)
+    for invalid in ("unknown", "fp8_per_token_dynamic", None):
+        with pytest.raises(ValueError, match=rf"activation_contract.*{invalid}"):
+            validate_serving_plan({"q.weight": {"grid": grid.name, "q256": 896,
+                                                "activation_contract": invalid}})
+
+
+def test_dynamic_stack_needs_no_donor():
+    stack = "model.layers.0.mlp.experts"
+    record = {"family": "TESSERA_NVFP4", "activation_contract": NVFP4_T2,
+              "units": [{"expert": 0, "projection": "w1", "wire": stack + ".0.w1.wire", "tensor": stack + ".0.w1.weight"}]}
+    assert export.validate_nvfp4_routed_input_scales({stack: record}, {}, None) == {}
+
+
+def test_dense_price_keeps_one_weight_multiplier_per_role():
+    role = dict(rows=128, cols=256, rates=[6] * 256, arity=2, half=16,
+                tile_rows=512, window_bits=14)
+    price = dense_resident_bytes_resident_mode
+    # Two weight multipliers remain. Only the shared FP32 activation scalar goes.
+    persistent_role = 512 * 256 * 6 // 8 + 16384 + 128 * 256 // 32 + 16 + 256 * 4 + 64 + 4 + 4 + 32
+    assert price("TESSERA_NVFP4", 256, 256, native_roles=[role, role]) == 2 * persistent_role + 4
+    assert price("TESSERA_NVFP4", 256, 256, native_roles=[role, role],
+                 activation_contract=NVFP4_T2) == 2 * persistent_role
+
+
+@pytest.mark.parametrize("grid,rung,operator", [("E2M1x2", 896, NVFP4_T2), ("E4M3", 1024, FP8_T2)])
+@pytest.mark.parametrize("routed", [False, True], ids=["dense", "routed"])
+@pytest.mark.parametrize("override", [False, True], ids=["strict", "override"])
+def test_unbacked_activation_export(tmp_path, monkeypatch, grid, rung, operator, routed, override):
+    module, out = activation_checkpoint(tmp_path, monkeypatch, grid, rung, operator, routed, override)
+    if override:
+        export.main()
+        manifest = json.loads((out / "tessera_serving_manifest.json").read_text())
+        refusal, = manifest["serving_gate"]["unserveable_overrides"]
+        assert module in refusal["target"] and operator in refusal["refusal"]
+        if routed:
+            assert manifest["modules"][module]["attested_by"] == []
+    else:
+        with pytest.raises(SystemExit, match=operator) as caught:
+            export.main()
+        assert module in str(caught.value)
+        assert not out.exists()
+
+
+def test_mixed_export_reuses_every_dense_and_routed_wire(tmp_path, monkeypatch):
+    from tessera.export import encode_linear
+    from tessera.fused import parse_fused
+
+    dense = "model.layers.0.feed_forward"
+    stack = "model.layers.2.feed_forward.experts"
+    hidden, inter, rung = 256, 512, 896
+    grid = export.grid_for("E2M1x2")
+    recipe = {"grid": grid.name, "q256": rung}
+    choices = {f"{dense}.{key}.weight": recipe.copy() for key in ("w1", "w2", "w3")}
+    choices[stack] = recipe.copy()
+    names = [name for name in choices if name != stack] + [
+        f"{stack}.0.{key}.weight" for key in ("w1", "w2", "w3")]
+    src = tmp_path / "source"
+    src.mkdir()
+    generator = torch.Generator().manual_seed(2185)
+    shapes = {name: (hidden, hidden) if name.startswith(dense) else
+              (hidden, inter) if name.endswith(".w2.weight") else (inter, hidden) for name in names}
+    weights = {name: torch.randn(shape, generator=generator).bfloat16() for name, shape in shapes.items()}
+    source_scales = {dense + ".w2.trellis_input_global_scale": torch.tensor([-1.]),
+                     stack + ".0.w2.input_global_scale": torch.tensor([-1.])}
+    save_file({**weights, **source_scales}, str(src / "model.safetensors"))
+    config = {"architectures": ["Lfm2MoeForCausalLM"], "hidden_size": hidden,
+              "moe_intermediate_size": inter, "num_experts": 1}
+    (src / "config.json").write_text(json.dumps(config))
+    capture = tmp_path / "capture.pt"
+    hessians = {name.removesuffix(".weight"): torch.diag(torch.linspace(1., 2., cols))
+                for name, (_, cols) in shapes.items()}
+    torch.save({"H": hessians,
+                "provenance": {"text_sha256": "a" * 64, "fit_ids_sha256": "b" * 64,
+                               "fit_tokens": 32, "hessian_role": "fit"}}, capture)
+    activation = export.ActivationSource.from_capture(capture, ldlq_sigma=-1)
+    projected = export.project_expert_plan(shapes, config,
+                                           {stack: recipe})["stacks"][stack]["units"]
+    units = {unit["tensor"]: unit for unit in projected}
+    records, frozen = {}, {}
+    for name, weight in weights.items():
+        wire_recipe = served_recipe(grid, rung)
+        fit = activation.for_unit(name, weight.shape[1], scale_plane=wire_recipe.scale_plane)
+        blob = encode_linear(weight.float(), grid=grid, q256=rung, verify=False, scale_refit=1,
+                             **_recipe_kwargs(wire_recipe), **fit).blob
+        frozen[name] = blob
+        identity = export.cached_input_identity(None, weight, name, units.get(name), grid, rung, activation=activation)
+        filename = identity["unit"] + ".wire"
+        (tmp_path / filename).write_bytes(blob)
+        records[identity["unit"]] = cached_unit.make_unit_record(blob, identity, filename=filename)
+    assert len(set(frozen.values())) == len(names)
+    cache = tmp_path / "cache.json"
+    cache.write_text(json.dumps({"schema": cached_unit.CACHE_SCHEMA, "source": source_identity(src),
+                                 "units": records}))
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("cached export called the weight encoder")
+
+    monkeypatch.setattr(export, "encode_linear_planes", forbidden)
+    monkeypatch.setattr(export, "encode_linears_planes", forbidden)
+    monkeypatch.setattr(export, "output_partitions",
+                        lambda census, name: [hidden, hidden] if name.endswith(".w13") else [hidden])
+    digests, ranks, captures = [], [], []
+    for mixed in (False, True):
+        if mixed:
+            for name in (stack, dense + ".w2.weight"):
+                choices[name]["activation_contract"] = NVFP4_T2
+        plan = tmp_path / "plan.json"
+        plan.write_text(json.dumps(choices))
+        donors = {name.removesuffix(".weight") + ".input_global_scale": torch.tensor([2.])
+                  for name in names if not mixed or name in (dense + ".w1.weight", dense + ".w3.weight")}
+        scales = tmp_path / "scales.safetensors"
+        save_file(donors, str(scales))
+        out = tmp_path / ("mixed" if mixed else "legacy")
+        destination = tmp_path / "part" if mixed else out
+        partition = ["--partition", "0/1", "--partition-runtime-image", "test/image@sha256:" + "c" * 64]
+        monkeypatch.setattr("sys.argv", ["export", str(src), str(destination), "--device", "cpu",
+                            "--plan-json", str(plan), "--cached-units", str(cache),
+                            "--allow-unrouted", *(["--allow-unserveable"] if mixed else []), "--input-scales", str(scales),
+                            "--fit-tp-size", "2", "--hessian", str(capture), "--ldlq-sigma", "-1",
+                            *(partition if mixed else [])])
+        export.main()
+        if mixed:
+            merge_serving_parts([destination], out, src)
+        qconfig = json.loads((out / "config.json").read_text())["quantization_config"]
+        method = qconfig["quant_method"]
+        legacy_registry = {"tessera": object()}
+        if mixed:
+            with pytest.raises(KeyError, match="tessera_activation_v1"):
+                legacy_registry[method]
+        else:
+            assert legacy_registry[method]
+        manifest = json.loads((out / "tessera_serving_manifest.json").read_text())
+        assert manifest["vllm_fp4_predicate"]["quant_method"] == method
+        refusals = manifest["serving_gate"]["unserveable_overrides"]
+        assert {row["target"] for row in refusals if NVFP4_T2 in row["refusal"]} == (
+            {stack, dense + ".w2"} if mixed else set())
+        if not mixed:
+            assert refusals == []
+        captures.append(manifest["activation_aware"])
+        ranks.append([entry["items"]["routed_moe_resident_mode_bytes"]
+                      for entry in manifest["totals"]["per_rank"]["ranks"]])
+        assert [entry["items"]["dense_static_input_scale_bytes"]
+                for entry in manifest["totals"]["per_rank"]["ranks"]] == ([4, 4] if mixed else [8, 8])
+        shard = "model.safetensors"
+        if mixed:
+            shard, = set(json.loads((out / "model.safetensors.index.json").read_text())["weight_map"].values())
+        tensors = load_file(str(out / shard))
+        wires = {key: value.numpy().tobytes() for key, value in tensors.items()
+                 if key.endswith((".wire", ".wire_bytes"))}
+        assert len(wires) == 5
+        digests.append({key: hashlib.sha256(value).digest() for key, value in wires.items()})
+        expected_scales = {dense + ".w13.trellis_input_global_scale"}
+        if not mixed:
+            expected_scales.add(dense + ".w2.trellis_input_global_scale")
+            expected_scales.update(key.removesuffix(".wire") + ".input_global_scale"
+                                   for key in wires if key.endswith(".wire"))
+        assert set(tensors) - wires.keys() == expected_scales
+        assert all(tensors[key].item() == 2. for key in expected_scales)
+        for group in qconfig["config_groups"].values():
+            name, = group["targets"]
+            expected = NVFP4_T2 if mixed and name in (stack, dense + ".w2") else "e2m1_group16_ue4m3_static"
+            assert group["scheme"].get("activation_contract") == expected
+            assert manifest["modules"][name].get("activation_contract") == expected
+            for role in manifest["modules"][name]["roles"]:
+                blob = frozen[role["tensor"]]
+                assert role["cached_blob_sha256"] == hashlib.sha256(blob).hexdigest()
+                members = parse_fused(wires[role.get("wire", name + ".wire_bytes")])
+                assert {member.name: member.blob for member in members}[role["role"]] == blob
+    assert captures[0] == captures[1] == activation.config_block()
+    assert digests[0] == digests[1]
+    assert [a - b for a, b in zip(*ranks)] == [3 * 4 + 2 * 4] * 2
