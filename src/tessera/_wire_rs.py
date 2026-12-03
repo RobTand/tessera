@@ -53,6 +53,7 @@ import threading
 from _ctypes import dlclose as _dlclose
 from collections import deque
 from contextlib import ExitStack
+from itertools import compress, islice
 
 from . import scale_codec
 
@@ -141,9 +142,8 @@ def load(path: str, pin: str) -> ctypes.CDLL:
     The path is opened one component at a time without following a link.
     Every descriptor is owned by an ``ExitStack`` from before it exists
     (``_open_owned``), so an exception at any line -- an interrupt included --
-    leaves nothing open and nothing closed twice.  The memfd stays in its
-    rollback until the ABI and every symbol check out; only then is it kept,
-    in ``_SEALED``.
+    leaves nothing open and nothing closed twice.  The memfd is kept, in
+    ``_SEALED``, whenever a library may be mapped from it, and closed otherwise.
     """
     parts = path.split("/")[1:]  # a leading "//" leaves an empty first part, refused below
     if "\x00" in path or not path.startswith("/") or any(p in ("", ".", "..") for p in parts):
@@ -169,38 +169,57 @@ def load(path: str, pin: str) -> ctypes.CDLL:
     digest = hashlib.sha256(data).hexdigest()
     if not hmac.compare_digest(digest, pin):
         raise WireEngineError(f"TESSERA_WIRE_RS_LIB={path} hashes to {digest}, not the pinned {pin}")
-    stage = "the verified bytes do not load"
+    # Who owns the memfd at exit is one list, flipped by one C call (state.reverse()):
+    # [1, 0] closes it, [0, 1] keeps it in _SEALED.  It flips to "keep" just before
+    # dlopen, because from then on a library may be mapped under "/proc/self/fd/N", and
+    # glibc would answer a later dlopen of a reused N by name; it flips back only after
+    # dlopen failed in C, or after dlclose returned.
+    memfd: "list[int]" = []
+    state = [1, 0]
     try:
-        with ExitStack() as rollback:
-            memfd: "list[int]" = []
-            sealed = _open_owned(rollback, memfd, _memfd_create, b"tessera-wire-rs", _MFD_FLAGS)
-            if sealed < 0:
+        with ExitStack() as owner:
+            owner.callback(deque, map(_SEALED.append, compress(memfd, islice(state, 1, 2))), 0)
+            owner.callback(deque, map(os.close, filter((0).__le__, compress(memfd, state))), 0)
+            memfd.append(_memfd_create(b"tessera-wire-rs", _MFD_FLAGS))
+            if memfd[0] < 0:
                 error = ctypes.get_errno()
                 raise OSError(error, f"memfd_create: {os.strerror(error)}")
-            with os.fdopen(sealed, "wb", closefd=False) as handle:
+            with os.fdopen(memfd[0], "wb", closefd=False) as handle:
                 handle.write(data)
-            fcntl.fcntl(sealed, _F_ADD_SEALS, _SEALS)
-            lib = ctypes.CDLL(f"/proc/self/fd/{sealed}")
-            # A failed validation unloads the library before the memfd closes (callbacks run
-            # last-in first-out): glibc answers a dlopen by name first, so a library left
-            # loaded under "/proc/self/fd/N" would answer the next load whose memfd reuses N.
-            rollback.callback(_dlclose, lib._handle)
-            stage = "lacks a tessera-wire-rs symbol"
-            lib.twr_abi_version.restype = ctypes.c_uint32
-            version = lib.twr_abi_version()
-            for name, argtypes in _SIGNATURES.items():
-                function = getattr(lib, name)
-                function.argtypes, function.restype = argtypes, ctypes.c_int32
-            if version != ABI_VERSION:
-                raise WireEngineError(f"TESSERA_WIRE_RS_LIB={path} speaks ABI {version}, not {ABI_VERSION}")
-            # Kept open for the life of the process: a closed number could be reused, and
-            # glibc answers a later dlopen of the same "/proc/self/fd/N" name with this library.
-            # One expression moves the memfd from the rollback's list to _SEALED, so no line
-            # leaves it owned by neither; then the rollback drops the unload.
-            _SEALED.append(memfd.pop())
-            rollback.pop_all()
-    except (OSError, AttributeError) as exc:
-        raise WireEngineError(f"TESSERA_WIRE_RS_LIB={path}: {stage}: {exc}") from exc
+            fcntl.fcntl(memfd[0], _F_ADD_SEALS, _SEALS)
+            state.reverse()
+            return _dlopen_checked(path, memfd[0], state)
+    except OSError as exc:
+        raise WireEngineError(f"TESSERA_WIRE_RS_LIB={path}: the verified bytes do not load: {exc}") from exc
+    except AttributeError as exc:
+        raise WireEngineError(f"TESSERA_WIRE_RS_LIB={path} lacks a tessera-wire-rs symbol: {exc}") from exc
+
+
+def _dlopen_checked(path: str, sealed: int, state: "list[int]") -> ctypes.CDLL:
+    """dlopen the sealed memfd and check its ABI and every symbol, or unload it and raise.
+
+    ``state`` is ``load``'s owner flag, already at "keep".  It flips back to "close"
+    only when nothing is mapped: dlopen failed in C, or dlclose returned.  An interrupt
+    anywhere else leaves the memfd open and in ``_SEALED``, never closed under a
+    library still loaded by its name.
+    """
+    try:
+        lib = ctypes.CDLL(f"/proc/self/fd/{sealed}")
+    except OSError:
+        state.reverse()
+        raise
+    try:
+        lib.twr_abi_version.restype = ctypes.c_uint32
+        version = lib.twr_abi_version()
+        for name, argtypes in _SIGNATURES.items():
+            function = getattr(lib, name)
+            function.argtypes, function.restype = argtypes, ctypes.c_int32
+        if version != ABI_VERSION:
+            raise WireEngineError(f"TESSERA_WIRE_RS_LIB={path} speaks ABI {version}, not {ABI_VERSION}")
+    except (WireEngineError, AttributeError):
+        _dlclose(lib._handle)
+        state.reverse()
+        raise
     return lib
 
 
