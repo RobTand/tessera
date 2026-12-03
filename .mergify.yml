@@ -39,7 +39,7 @@ queue_rules:
     merge_method: merge
     batch_size: 1
     max_checks_retries: 1
-    checks_timeout: 30 minutes
+    checks_timeout: 60 minutes
 
   - name: default
     queue_conditions:
@@ -54,7 +54,7 @@ queue_rules:
     merge_method: merge
     batch_size: 4
     max_checks_retries: 1
-    checks_timeout: 30 minutes
+    checks_timeout: 60 minutes
 
 pull_request_rules:
   - name: queue pull requests labelled "queue"
