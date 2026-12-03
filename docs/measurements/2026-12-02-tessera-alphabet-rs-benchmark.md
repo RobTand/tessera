@@ -179,9 +179,11 @@ xdist worker. `476c458f` also checks every FFI buffer before it makes a slice. T
 | `lloyd_max_grid(16)` | 2.2912 | 2.3420 | 0.3019 | 7.6x | 2.774 | 2.756 | 0.928 | 31.1 | 31.7 | 31.7 |
 | `grid_digest` of an unregistered BF16 copy | 0.0483 | 0.0689 | 0.0388 | 1.2x | 0.412 | 0.600 | 0.625 | 31.0 | 31.3 | 31.8 |
 
-The host was saturated during this run. Netdata on dl380g10 recorded these values for the exact window, at 1 s
-resolution. The raw `/api/v1/data` responses are in `2026-12-02-tessera-alphabet-rs-netdata/`, one untruncated
-JSON file per chart, fetched with `curl -s -o`.
+Netdata on dl380g10 recorded these values for the exact window. The chart intervals are not all the same:
+`system.cpu`, `system.ram`, `system.io` and `system.processes` have 1 s points (253), the three pressure charts
+have 2 s points (126), and `system.load` has 5 s points (51). Each JSON file gives its interval in `update_every`.
+The raw `/api/v1/data` responses are in `2026-12-02-tessera-alphabet-rs-netdata/`, one untruncated JSON file per
+chart, fetched with `curl -s -o`.
 
 | Chart | Mean | Min | Max |
 |---|---|---|---|
@@ -194,10 +196,13 @@ JSON file per chart, fetched with `curl -s -o`.
 | `system.processes`, running | 73.94 | 51 | 137 |
 | `system.ram`, free MiB | 145549 | 139232 | 155284 |
 
-On this load, every arm is 1.4–1.9x slower than in run 1. The ratios hold: 5.3x (4.8x before), 12.0x (10.8x
-and 12.4x) and 7.6x (5.5x and 6.6x). The opt-in costs about 0.18 s, once per process: the `import` row of the `on`
-arm (0.476 s) against the `off` arm (0.296 s). That time reads, hashes and copies the 0.6 MiB library, then `dlopen`s
-it. The `grid_digest` speed-up again does not repeat, and the `off` arm again shows no consistent cost.
+Over all 15 workload-and-arm cells, run 3's wall medians are 1.33x (`grid_digest`, `master`) to 2.14x (`import`,
+`on`) those of run 1. The `import`/`on` cell of run 3 includes `enable()`, and the same cell of run 1 does not. These
+runs do not establish the cause of the difference between runs. The engine speed-ups are 5.3x (4.8x in run 1),
+12.0x (10.8x and 12.4x) and 7.6x (5.5x and 6.6x). In run 3, the `import` row of the `on` arm (0.476 s) is 0.18 s
+above the `off` arm (0.296 s). In that row `enable()` reads, hashes and copies the 0.6 MiB library and `dlopen`s it.
+That time was not profiled further. The `grid_digest` speed-up again does not repeat, and the `off` arm again shows
+no consistent cost.
 
 ### Parity, loader and RED at `476c458f`
 
