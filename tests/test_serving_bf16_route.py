@@ -173,7 +173,7 @@ def test_selected_bf16_effective_weights_match_the_canonical_wire_reader():
 def test_the_route_contract_set_is_derived_from_the_table():
     from tessera.serving import scheme as sch
     assert telemetry.ROUTE_CONTRACTS == {
-        r["activation_contract"] for r in sch.ROUTES.values()}, \
+        op for r in sch.ROUTES.values() for op in r["activation_contracts"]}, \
         "a hand-written contract set is a second place to remember"
 
 

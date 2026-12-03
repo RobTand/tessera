@@ -99,14 +99,14 @@ def _forward_is_compiled(config: Any) -> bool:
     return name is not None and name != "NONE"
 
 
-def declare_compile_identity_in(config: Any, **facts: str) -> dict | None:
+def declare_compile_identity_in(config: Any, **facts: Any) -> dict | None:
     """Record ``facts`` under ``config.additional_config["tessera"]``.
 
     Returns the record.  Returns None, declaring nothing, when the config's
     ``additional_config`` is not a dict and the forward is not compiled (there
     is no cache key to protect).  Refuses a non-dict ``additional_config``
     under a compiled forward, and a fact that contradicts one declared earlier
-    in this process: one process serves one residency mode.
+    for the same config.
     """
     compiled = _forward_is_compiled(config)
     # The construction context need not still be current during weight load.
@@ -117,7 +117,7 @@ def declare_compile_identity_in(config: Any, **facts: str) -> dict | None:
             raise RuntimeError(
                 f"cannot fold the Tessera serving identity {facts!r} into vLLM's "
                 f"compile-cache key: additional_config is a {type(extra).__name__}, not "
-                "a dict, and the forward is compiled, so two residency modes would share "
+                "a dict, and the forward is compiled, so different serving configurations could share "
                 "one cached forward; serve with --enforce-eager or pass a dict "
                 "--additional-config")
         return None
@@ -131,8 +131,7 @@ def declare_compile_identity_in(config: Any, **facts: str) -> dict | None:
         prior = record.get(key)
         if prior is not None and prior != value:
             raise RuntimeError(
-                f"Tessera serving identity {key}={value!r} contradicts {key}={prior!r} "
-                "declared earlier in this process; one process serves one residency mode")
+                f"Tessera compile identity {key}={value!r} contradicts the declared {key}={prior!r}")
         record[key] = value
     # Remember the record the late per-module facts are written into, and start
     # a fresh accumulation when it is a different record: one process serves one
@@ -228,7 +227,7 @@ def declared_forward_is_compiled() -> bool:
     return _STATE["compiled"]
 
 
-def declare_compile_identity(**facts: str) -> dict | None:
+def declare_compile_identity(**facts: Any) -> dict | None:
     """``declare_compile_identity_in`` on vLLM's current config.
 
     None when vLLM is absent or no config is current (methods built bare in

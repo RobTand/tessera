@@ -3,14 +3,14 @@
 Tessera is a wire format.  Until now the only runtime that could serve it was
 Gridbook, which imported Tessera's reader and added the serving half.  This
 package IS that serving half, owned by the format it serves: a vLLM
-``general_plugins`` entry point registering ``quant_method = "tessera"``, two
+``general_plugins`` entry point registering both Tessera checkpoint methods, two
 dense routes (NVFP4 W4A4 and per-channel FP8 W8A8), a streamed window decoder,
 the span-2 NVFP4 CUDA decoder, the route telemetry a census reads, and the
 ``runtime_contract.json`` a producer reads to decide whether a rung is
 servable at all.  Nothing here imports ``gridbook``; a test asserts it.
 
-WHAT SELECTS IT.  The checkpoint: ``quantization_config.quant_method:
-"tessera"``.  vLLM's own dispatch then builds :class:`config.TesseraConfig`.
+The checkpoint selects the plugin through ``quantization_config.quant_method``.
+vLLM builds :class:`config.TesseraConfig`.
 The single operator knob is the residency, ``TESSERA_SERVE_MODE=resident|
 streamed`` (``lane``), which is declared rather than defaulted because it
 changes the footprint the artifact occupies, and is folded into vLLM's
@@ -39,29 +39,32 @@ from __future__ import annotations
 # library's into vLLM's compile-cache key, so they are the same string by
 # construction rather than by review.
 from .. import __version__ as __version__
+from .. import SUPPORTED_QUANT_METHODS
 
 __all__ = ["__version__", "QUANT_METHOD", "register"]
 
-#: The ``quantization_config.quant_method`` value this plugin registers under.
-QUANT_METHOD = "tessera"
+#: The checkpoint method for legacy activation operators.
+QUANT_METHOD = SUPPORTED_QUANT_METHODS[0]
 
 
 def register() -> None:
     """vLLM's ``general_plugins`` entry point.
 
-    Registers the quantization config under ``tessera``.  Idempotent across
-    repeated plugin loads (vLLM loads plugins in the engine core and in every
-    worker process).
+    Registers the quantization config under both checkpoint methods. Repeated
+    plugin loads use the same config class.
     """
     from vllm.model_executor.layers.quantization import register_quantization_config
 
     from .config import TesseraConfig
 
-    try:
-        register_quantization_config(QUANT_METHOD)(TesseraConfig)
-    except ValueError:
-        # Already registered.
-        pass
+    for method in SUPPORTED_QUANT_METHODS:
+        try:
+            register_quantization_config(method)(TesseraConfig)
+        except ValueError:
+            from vllm.model_executor.layers.quantization import get_quantization_config
+
+            if get_quantization_config(method) is not TesseraConfig:
+                raise
 
     from .stock_nvfp4_t2 import install as install_stock_nvfp4_t2
 

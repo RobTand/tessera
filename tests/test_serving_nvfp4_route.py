@@ -8,9 +8,6 @@ no common LUT/global remap is required by the native reader.
 """
 from __future__ import annotations
 
-import sys
-import types
-
 import pytest
 
 torch = pytest.importorskip("torch")
@@ -21,6 +18,8 @@ from tessera.serving import nvfp4_route as route                     # noqa: E40
 from tessera.serving.lane import build_tessera_method  # noqa: E402
 from tessera.serving.scheme import (                                 # noqa: E402
     MODE_RESIDENT, MODE_STREAMED, TESSERA_MODE_ENV, FUSED_WINDOW_DENSE_E2M1_SYMBOL, TESSERA_NVFP4, is_tessera_scheme, validate_tessera_scheme)
+
+from window_nvfp4_serving_support import _install_vllm_stubs, _register_runtime_fp4_op, _scheme
 
 CUDA = torch.cuda.is_available()
 requires_cuda = pytest.mark.skipif(not CUDA, reason="needs a CUDA device")
@@ -46,14 +45,6 @@ def _fresh_env(monkeypatch):
     monkeypatch.delenv(TESSERA_MODE_ENV, raising=False)
     yield
     serving_lane.reset_for_tests()
-
-
-def _scheme(rows=256, columns=1024, roles=None, **over):
-    s = {"family": TESSERA_NVFP4, "grid": "E2M1x2", "body": "WINDOW", "plane": "LUT", "span": 1, "q256": 896,
-         "rows": rows, "columns": columns, "wire_bytes": 4096,
-         "roles": roles if roles is not None else [["weight", rows]]}
-    s.update(over)
-    return s
 
 
 # --- the scheme --------------------------------------------------------------
@@ -116,49 +107,6 @@ def test_the_residency_is_the_only_flag_and_it_refuses_by_name(monkeypatch):
 
 
 # --- the numerics ------------------------------------------------------------
-
-def _install_vllm_stubs(monkeypatch):
-    class _LinearMethodBase:
-        pass
-
-    def _param(data, **_kw):
-        return torch.nn.Parameter(data, requires_grad=False)
-
-    linear = types.ModuleType("vllm.model_executor.layers.linear")
-    linear.LinearMethodBase = _LinearMethodBase
-    parameter = types.ModuleType("vllm.model_executor.parameter")
-    parameter.ModelWeightParameter = _param
-    parameter.BasevLLMParameter = _param
-    for name, mod in (("vllm", types.ModuleType("vllm")),
-                      ("vllm.model_executor", types.ModuleType("vllm.model_executor")),
-                      ("vllm.model_executor.layers", types.ModuleType("vllm.model_executor.layers")),
-                      ("vllm.model_executor.layers.linear", linear),
-                      ("vllm.model_executor.parameter", parameter)):
-        monkeypatch.setitem(sys.modules, name, mod)
-
-
-
-
-def _register_runtime_fp4_op():
-    """Register the runtime's ``scaled_fp4_quant`` BEFORE the stubs go in.
-
-    ``_install_vllm_stubs`` replaces ``sys.modules['vllm']`` with a bare module,
-    so after it runs the real ``vllm._custom_ops`` cannot be imported and the
-    operator the route executes never registers.  The suite only worked when an
-    earlier test file had already registered it as a side effect (this file
-    passes in the A4 group, where ``test_kernel_a4.py`` runs first, and fails
-    when it is collected alone); the bootstrap cannot depend on test order.
-    """
-    if callable(getattr(torch.ops._C, "scaled_fp4_quant", None)):
-        return
-    try:
-        import vllm._custom_ops  # noqa: F401  (registers torch.ops._C)
-    except Exception as exc:  # noqa: BLE001 -- one diagnosis for every cause
-        raise RuntimeError(
-            "this suite drives the route's own A side, the runtime's registered "
-            f"scaled_fp4_quant, which could not be registered ({type(exc).__name__}: "
-            f"{exc})") from exc
-
 
 def _stock_product(x, gscale, packed, scale, epilogue):
     """The executed W4A4 product, built from the RUNTIME'S OWN operators.
@@ -424,3 +372,38 @@ def test_a_valid_finite_scale_still_loads_and_sets_the_epilogue(monkeypatch):
     _got, _want, layer, _method, (_packed, _scale, globals_) = _drive(
         monkeypatch, MODE_STREAMED, input_global_scale=4.0)
     assert [float(role.ratio[0]) for role in layer.tessera_a4_roles] == [g / 4.0 for g in globals_]
+
+
+def test_t2_dense_admission(monkeypatch):
+    from tessera.metadata import NVFP4_T2
+    from tessera.serving.scheme import experimental_launch_pairs
+
+    _install_vllm_stubs(monkeypatch)
+    def build(operator, mode=MODE_RESIDENT):
+        return build_tessera_method(_scheme(activation_contract=operator), "projection", mode)
+
+    for invalid in ("unknown", "e4m3_per_row_unfloored_t2"):
+        with pytest.raises(ValueError, match=invalid):
+            build(invalid)
+    method = build(NVFP4_T2)
+    with pytest.raises(ValueError, match="resident"):
+        build(NVFP4_T2, MODE_STREAMED)
+    layer = _Layer()
+    layer.tp_size, layer.tp_rank = 2, 1
+    with pytest.raises(ValueError, match="full-logical-K TP collective") as caught:
+        method.create_weights(layer, 512, [256], 1024, 256, torch.bfloat16)
+    assert NVFP4_T2 in str(caught.value)
+    method.create_weights(layer, 1024, [128], 1024, 256, torch.bfloat16)
+    assert set(dict(layer.named_parameters())) == {"wire_bytes"}
+    pair = ("tessera::fused_window_dense_e2m1_t2", "native_fused_window_dense_e2m1_t2")
+    for regime in ("decode", "batch"):
+        assert pair in experimental_launch_pairs(TESSERA_NVFP4, regime=regime, mode="resident")
+        assert pair not in experimental_launch_pairs(TESSERA_NVFP4, regime=regime, mode="streamed")
+    with pytest.raises(ValueError, match="sm_121") as caught:
+        method.process_weights_after_loading(layer)
+    assert NVFP4_T2 in str(caught.value)
+    from tessera.serving import backend
+    monkeypatch.setattr(backend, "probed_platform_token", lambda device: "sm_120")
+    with pytest.raises(ValueError, match="sm_121.*sm_120") as caught:
+        native_ops.require_window_nvfp4_t2_device(torch.device("cuda:1"), "projection")
+    assert NVFP4_T2 in str(caught.value)

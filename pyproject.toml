@@ -46,7 +46,7 @@ Documentation = "https://github.com/RobTand/tessera/blob/v0.1.0/docs/ARCHITECTUR
 Issues = "https://github.com/RobTand/tessera/issues"
 
 [project.entry-points."vllm.general_plugins"]
-# Tessera's serving half: registers quant_method="tessera" with vLLM.  The
+# Tessera's serving half: registers "tessera" and "tessera_activation_v1" with vLLM.  The
 # checkpoint selects it; the only operator knob is TESSERA_SERVE_MODE.
 tessera = "tessera.serving:register"
 

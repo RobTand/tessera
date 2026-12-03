@@ -160,7 +160,7 @@ def test_the_grouping_key_compares_exactly_the_fields_the_contract_calls_shared(
     ``validate_tessera_scheme`` checks them per module against the roles.
     """
     export = _exporter()
-    key_fields = ("family", "grid", "body", "plane")
+    key_fields = ("family", "grid", "body", "plane", "activation_contract")
     shared = {name for name, kind in FUSED_MODULE_FIELDS.items() if kind == "shared"}
     assert set(key_fields) == shared - {"structure", "columns"}
     assert len(export.module_scheme_key(grid_for_name("E4M3"), 900)) == len(key_fields)
