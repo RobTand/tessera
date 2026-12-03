@@ -10486,7 +10486,6 @@ ts_py_library(
         "//tools/bazel:build_files.py",
         "//tools/bazel:evidence.py",
         "//tools/bazel:graph_rs.py",
-        "//tools/bazel:shard_count.py",
         "//tools/bazel:test_inputs.bzl",
         "//tools:ci/gate_budget.json",
         "//tools:ci/gate_durations.json",
