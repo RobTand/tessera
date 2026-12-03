@@ -1,4 +1,4 @@
-"""Shared, stdlib-only graph-impact core. Vendor this file byte-identically.
+"""Shared, stdlib-only graph-impact policy.
 
 Input contract: ``tests: {test_id: set(source_file)}``, ``edges: set((from, to))``,
 and optional ``loc: {source_file: lines}``. Adapters also supply exactly
@@ -20,6 +20,9 @@ edge-group exceptions, never a full graph. ``baseline_record`` accepts extra
 figure tolerances for migrating an existing check. ``check`` reads caller-given
 baseline/allowlist paths, always prints the summary, and returns an exit code.
 Adapters own graph discovery, git, source classification, and external blame.
+Adapters can pass ``non_production_sources`` to compare, check and summary.
+An existing production caller in another package can promote a staged source.
+Each existing test that gains the source must already reach one of its entry callers in the base.
 Baseline option ``test_to_test`` defaults to ``strict``. Transitional ``reach``
 permits a new test edge within its importer's base package reach, while the
 total ``test_to_test_count`` retains its minimum and permits growth of five.
@@ -33,7 +36,7 @@ prints on failure. The built-in shortest path supports pre-Bazel bridges.
 Exceptions use exact diagnostic keys: ``reach:<test>``, ``edge:<group>:<a> ->
 <b>``, ``figure:<name>``, and ``scc:<comma-separated sorted members>``. Reasons
 must be nonempty, and allowlist_errors rejects new entries or changed reasons.
-Update graph_impact.sha256 only when this core changes in all consuming repos.
+graph_impact.sha256 pins this repository's copy. Update downstream copies explicitly when syncing.
 """
 from __future__ import annotations
 
@@ -260,9 +263,7 @@ def shortest_hub_path(live, test, targets=None):
     choose the greatest shortest-path distance from the test. If the graph
     source has no connecting evidence, say so instead of inventing an edge.
     """
-    adjacency = {}
-    for source, target in live.get('path_edges', live['edges']):
-        adjacency.setdefault(source, set()).add(target)
+    adjacency = _adjacency(live.get('path_edges', live['edges']))
     parent, depth, pending = {test: None}, {test: 0}, deque([test])
     while pending:
         node = pending.popleft()
@@ -320,45 +321,95 @@ def diff_edges(base, head):
     return result
 
 
-def inherited_sources(base, head):
-    """New files inherit a package when their existing-test consumers fit a peer.
+def _peer_matches(base, head, sources):
+    """Yield each source that fits a base peer, its package and its gained consumers."""
+    if not sources:
+        return
+    tests = base['reach'].keys() & head['reach'].keys()
 
-    New tests never inflate existing-file fanout for structural comparisons.
-    A peer is an existing source in the same package. Its BASE consumers must
-    contain the new file's existing-test consumers, so a newly widened peer
-    cannot legitimize another widening in the same PR.
-    """
+    def consumers(graph):
+        by_source = {source: set() for source in graph['loc']}
+        for test in tests:
+            for source in graph['reach'][test]:
+                by_source[source].add(test)
+        return by_source
+
+    previous, current = consumers(base), consumers(head)
+    peers = {}
+    for source, users in previous.items():
+        peers.setdefault(package_of(source), []).append(users)
+    for source in sorted(sources):
+        package = package_of(source)
+        users = current[source]
+        if any(users <= peer for peer in peers.get(package, ())):
+            yield source, package, users - previous.get(source, set())
+
+
+def inherited_sources(base, head):
+    """New sources inherit a package if one base peer covers their existing-test consumers."""
     if base is None:
         return {}
-    existing_tests = set(base['reach']) & head['reach'].keys()
-    consumers, peers = {}, {}
-    for source in base['loc']:
-        consumers[source] = {t for t in existing_tests if source in base['reach'][t]}
-        peers.setdefault(package_of(source), []).append(consumers[source])
-    inherited = {}
-    for source in head['loc'].keys() - base['loc'].keys():
-        users = {t for t in existing_tests if source in head['reach'][t]}
-        package = package_of(source)
-        if any(users <= previous for previous in peers.get(package, ())):
-            inherited[source] = package
-    return inherited
+    new_sources = head['loc'].keys() - base['loc'].keys()
+    return {s: pkg for s, pkg, _ in _peer_matches(base, head, new_sources)}
+
+
+def _adjacency(edges, *, reverse=False):
+    adjacency = {}
+    for a, b in edges:
+        if reverse:
+            a, b = b, a
+        adjacency.setdefault(a, set()).add(b)
+    return adjacency
+
+
+def _walk(starts, adjacency):
+    pending = list(starts)
+    seen = set(pending)
+    while pending:
+        node = pending.pop()
+        yield node
+        for child in adjacency.get(node, ()):
+            if child not in seen:
+                seen.add(child)
+                pending.append(child)
+
+
+def promoted_sources(base, head, structural_added=None, *, non_production_sources=()):
+    """Find staged sources whose gained consumers already reached a cross-package entry caller."""
+    if base is None:
+        return {}
+    base_edges = set(map(tuple, base['edges']))
+    if structural_added is None:
+        structural_added = set(map(tuple, head['edges'])) - base_edges
+    else:
+        structural_added = set(map(tuple, structural_added))
+    if not structural_added:
+        return {}
+    base_prod = base['loc'].keys() - set(non_production_sources)
+    production_edges = {(a, b) for a, b in base_edges if a in base_prod and b in base_prod}
+    wired = {b for a, b in production_edges if package_of(a) != package_of(b)}
+    staged = (base_prod & head['loc'].keys()).difference(_walk(wired, _adjacency(production_edges)))
+    cross = {(a, b) for a, b in structural_added if a in base_prod and b in staged and package_of(a) != package_of(b)}
+    if not cross:
+        return {}
+    internal = _adjacency((a, b) for a, b in production_edges | structural_added if a in staged and b in staged)
+    entry_importers = {}
+    for target, importers in _adjacency(cross, reverse=True).items():
+        for source in _walk([target], internal):
+            entry_importers.setdefault(source, set()).update(importers)
+
+    base_reach = {t: set(base['reach'][t]) for t in base['reach'].keys() & head['reach'].keys()}
+    promoted = {}
+    for source, package, gained in _peer_matches(base, head, entry_importers):
+        if gained and all(not entry_importers[source].isdisjoint(base_reach[t]) for t in gained):
+            promoted[source] = package
+    return promoted
 
 
 def _causing_edges(head, added, targets, tests):
-    forward, reverse = {}, {}
-    for source, target in head.get('path_edges', head['edges']):
-        forward.setdefault(source, set()).add(target)
-        reverse.setdefault(target, set()).add(source)
-    def closure(starts, adjacency):
-        seen, pending = set(starts), list(starts)
-        while pending:
-            for node in adjacency.get(pending.pop(), ()):
-                if node not in seen:
-                    seen.add(node)
-                    pending.append(node)
-        return seen
-    reached = closure(tests, forward)
-    ancestors = closure(targets, reverse)
+    edges = head.get('path_edges', head['edges'])
+    reached = set(_walk(tests, _adjacency(edges)))
+    ancestors = set(_walk(targets, _adjacency(edges, reverse=True)))
     return sorted((a, b) for a, b in added if a in reached and b in ancestors)
 
 
@@ -366,32 +417,63 @@ def importer_reach(graph, importer):
     """Adapters may classify non-runnable test helpers in their edge groups."""
     if importer in graph['reach']:
         return set(graph['reach'][importer])
-    adjacency = {}
-    for source, target in graph.get('path_edges', graph['edges']):
-        adjacency.setdefault(source, set()).add(target)
-    seen, pending = {importer}, [importer]
-    while pending:
-        for target in adjacency.get(pending.pop(), ()):
-            if target not in seen:
-                seen.add(target)
-                pending.append(target)
-    return seen & graph['loc'].keys()
+    adjacency = _adjacency(graph.get('path_edges', graph['edges']))
+    return set(_walk([importer], adjacency)) & graph['loc'].keys()
+
+
+class _Comparison:
+    """Edge and reach decisions shared by the verdict and its summary."""
+
+    def __init__(self, base, head, baseline, *, edge_diff=None, test_packages=None,
+                 base_package_max_reach=None, test_to_test=None, non_production_sources=()):
+        self.mode = policy_mode(baseline, test_to_test)
+        self.budget = baseline['reach_budget']
+        self.packages = test_packages if test_packages is not None else head.get('test_packages', {})
+        maxima = base_package_max_reach if base_package_max_reach is not None else head.get('base_package_max_reach')
+        self.maxima = maxima if maxima is not None else package_max_reach(base) if base else {}
+        changes = edge_diff if edge_diff is not None else head.get('edge_diff') or None
+        if changes is None:
+            self.added = set(map(tuple, head['edges'])) - (set(map(tuple, base['edges'])) if base else set())
+        else:
+            self.added = {tuple(edge) for kind in ('rule_to_rule', 'rule_to_source') for edge in changes['added'][kind]}
+        self.test_errors = []
+        allowed = set()
+        if self.mode == 'reach':
+            prior_edges = test_to_test_edges(base if base is not None else baseline)
+            for edge in sorted(test_to_test_edges(head) - prior_edges):
+                importer, target = edge.split(' -> ', 1)
+                reached = importer_reach(head, importer)
+                previous = importer_reach(base, importer) if base else set()
+                _, limit = self.reach_limit(importer, previous)
+                if len(reached) > limit:
+                    self.test_errors.append(f'new test_to_test edge deepens package: {edge}; '
+                                            f'reach {len(reached)} exceeds package max {limit}')
+                else:
+                    allowed.add((importer, target))
+        self.structural = self.added - allowed
+        self.promoted = promoted_sources(base, head, self.structural, non_production_sources=non_production_sources)
+        self.inherited = inherited_sources(base, head)
+
+    def reach_limit(self, test, previous):
+        package = self.packages.get(test, package_of(test))
+        return package, max(self.maxima.get(package, self.budget), len(previous))
 
 
 def compare(base, head, baseline, *, changed_tests=(), allowlist=None, record_gains=False,
             test_packages=None, base_package_max_reach=None, edge_diff=None, edge_tolerance=0,
-            test_to_test=None):
-    """Package reach and structural growth; U/LOC U never fail a PR.
+            test_to_test=None, non_production_sources=()):
+    """Check package reach, structural growth and SCCs. U and LOC-weighted U are diagnostic.
 
-    Adapters supply test_packages, base_package_max_reach, and edge_diff with
-    added/removed -> rule_to_rule/rule_to_source lists of (from, to) pairs.
-    Pure callers may omit them: helpers derive the same fields from measures.
-    The default structural tolerance is zero files/tests, since these counts
-    are deterministic, rather than a floating-point trend.
+    Omitted adapter inputs come from the measurements. Deterministic counts use zero tolerance by default.
     """
-    allowlist = allowlist or {}
-    mode = policy_mode(baseline, test_to_test)
-    policy = {**baseline, 'test_to_test': mode}
+    change = _Comparison(base, head, baseline, edge_diff=edge_diff, test_packages=test_packages,
+                         base_package_max_reach=base_package_max_reach, test_to_test=test_to_test,
+                         non_production_sources=non_production_sources)
+    return _errors(base, head, baseline, change, changed_tests, allowlist or {}, record_gains, edge_tolerance)
+
+
+def _errors(base, head, baseline, change, changed_tests, allowlist, record_gains, edge_tolerance):
+    policy = {**baseline, 'test_to_test': change.mode}
     # With history, strict means newly introduced edges at this PR's base.
     # This also permits the one-line switch after accepted transition edges.
     if base is not None:
@@ -400,34 +482,16 @@ def compare(base, head, baseline, *, changed_tests=(), allowlist=None, record_ga
     errors = regressions(head, policy, allowlist)
     if not record_gains:
         errors += stale_entries(head, policy)
-    packages = test_packages if test_packages is not None else head.get('test_packages', {})
-    maxima = (base_package_max_reach if base_package_max_reach is not None else
-              head.get('base_package_max_reach') if head.get('base_package_max_reach') is not None else
-              package_max_reach(base) if base else {})
-    inherited = inherited_sources(base, head)
-    prior_edges = test_to_test_edges(base if base is not None else baseline)
-    allowed_test_edges = set()
-    if mode == 'reach':
-        for edge in sorted(test_to_test_edges(head) - prior_edges):
-            importer, target = edge.split(' -> ', 1)
-            reached = importer_reach(head, importer)
-            previous = importer_reach(base, importer) if base else set()
-            package = packages.get(importer, package_of(importer))
-            limit = max(maxima.get(package, baseline['reach_budget']), len(previous))
-            if len(reached) > len(previous) and len(reached) > limit:
-                errors.append(f'new test_to_test edge deepens package: {edge}; '
-                              f'reach {len(reached)} exceeds package max {limit}')
-            else:
-                allowed_test_edges.add((importer, target))
+    errors += change.test_errors
+    exempt = change.inherited.keys() | change.promoted.keys()
     changed = set(head['reach']) - (base['reach'].keys() if base else set())
     changed |= set(changed_tests)
     if base is None:
         changed = set(head['reach'])
     for test in sorted(changed & head['reach'].keys()):
-        package = packages.get(test, package_of(test))
         own_base = set(base['reach'].get(test, ())) if base else set()
-        limit = max(maxima.get(package, baseline['reach_budget']), len(own_base))
-        effective = set(head['reach'][test]) - inherited.keys()
+        package, limit = change.reach_limit(test, own_base)
+        effective = set(head['reach'][test]) - (exempt - own_base)
         if len(effective) > limit and f'reach:{test}' not in allowlist:
             siblings = [t for t in base['reach'] if base.get('test_packages', {}).get(t, package_of(t)) == package] if base else []
             reference = max(siblings, key=lambda t: (len(base['reach'][t]), t), default=None)
@@ -438,34 +502,33 @@ def compare(base, head, baseline, *, changed_tests=(), allowlist=None, record_ga
                           + shortest_hub_path(head, test, extra))
     if base is None:
         return errors
-    changes = edge_diff if edge_diff is not None else head.get('edge_diff') or diff_edges(base, head)
-    added = {tuple(edge) for kind in ('rule_to_rule', 'rule_to_source')
-             for edge in changes['added'][kind]}
-    structural_added = added - allowed_test_edges
     old_tests = set(base['reach']) & head['reach'].keys()
     # Fanout is judged as a count: the test -> existing source pairs of every
     # base test against those of every head test, so an edge that moves to
     # another source while others go is not growth. Growth is attributed to
     # the tests that remain; a new test alone is judged by its reach budget.
     fanout_growth, affected_tests, net = {}, set(), 0
-    for source in base['loc'].keys() & head['loc'].keys():
+    for source in (base['loc'].keys() & head['loc'].keys()) - change.promoted.keys():
         previous = {t for t in base['reach'] if source in base['reach'][t]}
         current = {t for t in old_tests if source in head['reach'][t]}
         net += sum(source in reach for reach in head['reach'].values()) - len(previous)
         if len(current) > len(previous):
             fanout_growth[source] = len(current) - len(previous)
             affected_tests |= current - previous
-    causes = (_causing_edges(head, structural_added, fanout_growth, affected_tests)
+    causes = (_causing_edges(head, change.structural, fanout_growth, affected_tests)
               if fanout_growth and net > edge_tolerance else [])
     if causes:
         files = ', '.join(f'{p} +{n}' for p, n in sorted(fanout_growth.items(), key=lambda row: (-row[1], row[0])))
         errors.append('existing source fanout grew: ' + files + '; added edges: '
                       + ', '.join(f'{a} -> {b}' for a, b in causes))
-    reach_growth = {t: set(head['reach'][t]) - inherited.keys() - set(base['reach'][t]) for t in old_tests}
-    reach_growth = {t: gained for t, gained in reach_growth.items()
-                    if len(set(head['reach'][t]) - inherited.keys()) > len(base['reach'][t]) + edge_tolerance}
+    reach_growth = {}
+    for test in old_tests:
+        previous = set(base['reach'][test])
+        effective = set(head['reach'][test]) - (exempt - previous)
+        if len(effective) > len(previous) + edge_tolerance:
+            reach_growth[test] = effective - previous
     gained = set().union(*reach_growth.values()) if reach_growth else set()
-    causes = _causing_edges(head, structural_added, gained, reach_growth) if gained else []
+    causes = _causing_edges(head, change.structural, gained, reach_growth) if gained else []
     if causes:
         errors.append('existing test reach grew: ' + ', '.join(f'{t} +{len(reach_growth[t])}' for t in sorted(reach_growth))
                       + '; added edges: ' + ', '.join(f'{a} -> {b}' for a, b in causes))
@@ -478,13 +541,13 @@ def compare(base, head, baseline, *, changed_tests=(), allowlist=None, record_ga
         previous = old_component.get(component[0], frozenset())
         if len(members) <= 1 or members <= previous:
             continue
-        causes = {(a, b) for a, b in added if a in members and b in members
+        causes = {(a, b) for a, b in change.added if a in members and b in members
                   and (a not in old_component or b not in old_component[a])}
         if causes and 'scc:' + ','.join(component) not in allowlist:
             errors.append(f'SCC grew or merged ({len(component)} nodes): {", ".join(component)}'
                           + _attribution(base, head, causes, members=members))
     for group, rows in head.get('edge_groups', {}).items():
-        if mode == 'reach' and group in TEST_EDGE_GROUPS:
+        if change.mode == 'reach' and group in TEST_EDGE_GROUPS:
             continue
         for edge in sorted(set(rows) - set(base.get('edge_groups', {}).get(group, ()))):
             message = f'new {group} edge: {edge}'
@@ -493,55 +556,60 @@ def compare(base, head, baseline, *, changed_tests=(), allowlist=None, record_ga
     return errors
 
 
-def summary(base, head, budget, *, test_to_test='strict'):
+def summary(base, head, budget, *, test_to_test='strict', non_production_sources=(), edge_diff=None,
+            test_packages=None, base_package_max_reach=None):
+    change = _Comparison(base, head, {'reach_budget': budget}, test_to_test=test_to_test, edge_diff=edge_diff,
+                         test_packages=test_packages, base_package_max_reach=base_package_max_reach,
+                         non_production_sources=non_production_sources)
+    return _summary(base, head, change)
+
+
+def _summary(base, head, change):
+    budget = change.budget
     tests = sorted(set(head['reach']) - (base['reach'].keys() if base else set()))
     sizes = ', '.join(str(len(head['reach'][test])) for test in tests) or 'none'
     relation = '≤' if all(len(head['reach'][test]) <= budget for test in tests) else '>'
     reach_detail = f'reach {sizes} {relation} budget {budget}'
     if base is not None and tests:
-        maxima = package_max_reach(base)
-        limits = [maxima.get(head.get('test_packages', {}).get(test, package_of(test)), budget) for test in tests]
+        limits = [change.reach_limit(test, ())[1] for test in tests]
         if any(limit != budget for limit in limits):
             reach_detail = f'reach {sizes}; package max {", ".join(map(str, limits))}; global budget {budget}'
-    added = set(map(tuple, head['edges'])) - (set(map(tuple, base['edges'])) if base else set())
-    hubs = {p for p, n in head['dependents'].items() if n > head['test_count'] / 2}
-    hub_edges = sum(target in hubs for _, target in added)
+    hub_edges = sum(head['dependents'].get(target, 0) > head['test_count'] / 2 for _, target in change.added)
     last = f'{hub_edges} to a hub' if hub_edges else 'none to a hub'
     prior_u = f'{base["u_pct"]:.1f}%' if base else 'no base available'
     prior_scc = str(base['scc_max']) if base else 'no base available'
-    inherited = inherited_sources(base, head)
     additions = []
-    for package in sorted(set(inherited.values())):
-        files = [source for source, owner in inherited.items() if owner == package]
-        fraction = 100 * statistics.mean(head['dependents'][source] for source in files) / max(head['test_count'], 1)
-        additions.append(f'{len(files)} new sources inherit {package} fan-out {fraction:.0f}%')
+    for sources, action in ((change.inherited, 'new sources inherit'), (change.promoted, 'staged sources promoted into')):
+        for package in sorted(set(sources.values())):
+            files = [source for source, owner in sources.items() if owner == package]
+            fraction = 100 * statistics.mean(head['dependents'][s] for s in files) / max(head['test_count'], 1)
+            additions.append(f'{len(files)} {action} {package} fan-out {fraction:.0f}%')
     suffix = '; ' + '; '.join(additions) if additions else ''
-    if test_to_test == 'reach':
+    if change.mode == 'reach':
         old_count = len(test_to_test_edges(base)) if base else 0
         count = len(test_to_test_edges(head))
         suffix += f'; test→test edges {old_count} → {count} ({count-old_count:+d}, reach)'
     return (f'U {prior_u} → {head["u_pct"]:.1f}%, SCC max {prior_scc} → {head["scc_max"]}, '
-            f'new tests {len(tests)} ({reach_detail}), new edges {len(added)}, {last}{suffix}')
+            f'new tests {len(tests)} ({reach_detail}), new edges {len(change.added)}, {last}{suffix}')
 
 
 def check(base, head, baseline_path, allowlist_path=None, *, changed_tests=(),
           base_allowlist=None, previous_baseline=None, write_baseline=False, explain=None,
           test_packages=None, base_package_max_reach=None, edge_diff=None, edge_tolerance=0,
-          test_to_test=None):
+          test_to_test=None, non_production_sources=()):
     """Run the check with caller-owned paths, printing a summary on pass or fail."""
     baseline_path = Path(baseline_path)
     baseline = json.loads(baseline_path.read_text())
-    mode = policy_mode(baseline, test_to_test)
     allowlist = json.loads(Path(allowlist_path).read_text()) if allowlist_path else {}
-    print(summary(base, head, baseline['reach_budget'], test_to_test=mode), flush=True)
-    for reminder in policy_reminders(head, {**baseline, 'test_to_test': mode}):
+    change = _Comparison(base, head, baseline, edge_diff=edge_diff, test_packages=test_packages,
+                         base_package_max_reach=base_package_max_reach, test_to_test=test_to_test,
+                         non_production_sources=non_production_sources)
+    print(_summary(base, head, change), flush=True)
+    for reminder in policy_reminders(head, {**baseline, 'test_to_test': change.mode}):
         print(reminder, flush=True)
     errors = allowlist_errors(allowlist, base_allowlist if base_allowlist is not None else allowlist)
     errors += baseline_errors(baseline, previous_baseline)
-    errors += compare(base, head, baseline, changed_tests=changed_tests, allowlist=allowlist,
-                      record_gains=write_baseline, test_packages=test_packages,
-                      base_package_max_reach=base_package_max_reach, edge_diff=edge_diff, edge_tolerance=edge_tolerance,
-                      test_to_test=mode)
+    errors += _errors(base, head, baseline, change, changed_tests, allowlist, write_baseline, edge_tolerance)
     if errors:
         if write_baseline:
             print('refusing to record a loss:', file=sys.stderr)
@@ -551,18 +619,9 @@ def check(base, head, baseline_path, allowlist_path=None, *, changed_tests=(),
             if base is not None:
                 affected.update(test for test, files in head['reach'].items()
                                 if files != base['reach'].get(test))
-                added = set(map(tuple, head['edges'])) - set(map(tuple, base['edges']))
-                reverse = {}
-                for source, target in head['edges']:
-                    reverse.setdefault(target, set()).add(source)
-                pending = [source for source, _ in added]
-                seen = set(pending)
-                while pending:
-                    for source in reverse.get(pending.pop(), ()):
-                        if source not in seen:
-                            seen.add(source)
-                            pending.append(source)
-                affected.update(seen & head['reach'].keys())
+                reverse = _adjacency(head['edges'], reverse=True)
+                callers = {source for source, _ in change.added}
+                affected.update(head['reach'].keys() & set(_walk(callers, reverse)))
             affected = sorted(affected & head['reach'].keys())
             # A broad regression can affect thousands of tests. Native explain
             # is an external process; bound diagnostic work independently of T.
