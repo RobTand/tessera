@@ -990,6 +990,7 @@ ts_py_library(
         ":alphabet",
         ":serving/__init__",
         ":serving/nvfp4_quant",
+        ":serving/padding_mask",
     ],
 )
 
@@ -2124,6 +2125,7 @@ ts_py_library(
         ":serving/contract",
         ":serving/moe_route",
         ":serving/native_ops",
+        ":serving/padding_mask",
         ":serving/residency",
         ":serving/scheme",
         ":serving/short_conv_profile",
@@ -2165,6 +2167,13 @@ ts_py_library(
         ":serving/sharding",
         ":serving/short_conv_profile",
         ":serving/telemetry",
+    ],
+)
+
+ts_py_library(
+    name = "serving/padding_mask",
+    srcs = [
+        "serving/padding_mask.py",
     ],
 )
 

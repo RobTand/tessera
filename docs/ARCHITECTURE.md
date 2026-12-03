@@ -837,6 +837,10 @@ Each dense layer exposes one functional Torch operator for its activation contra
 The operator quantizes the input once and writes each role into its output columns.
 Its fake implementation preserves the symbolic token count during compilation.
 
+Routed WINDOW NVFP4 T2 uses the runtime mask only when `VLLM_MOE_SKIP_PADDING` is enabled and expert rows retain local token order.
+The mask must contain one contiguous boolean entry per input row on the input device.
+Padded rows still execute on expert 0 with zero activations and zero routing weights. Active rows retain the native finiteness check.
+
 ### Stock-layout NVFP4 routed serving
 
 The general vLLM plugin installs the T2 adapter on the inspected IMG-N weight converter.

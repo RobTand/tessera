@@ -23,6 +23,7 @@ from typing import Mapping
 
 import torch
 
+from .padding_mask import local_t2_rows, runtime_padding_mask
 from .short_conv_profile import install_short_conv_profile_output
 from ..errors import GrammarError
 from ..moe_layout import W13_PROJECTIONS, validate_moe_wire_lengths
@@ -216,6 +217,7 @@ def build_tessera_nvfp4_moe_method(scheme: Mapping, prefix: str, mode: str, laye
 
         def __init__(self, moe) -> None:
             super().__init__(moe)
+            self._local_t2_rows = two_term and local_t2_rows(moe)
             parallel = moe.moe_parallel_config
             if not moe.is_act_and_mul:
                 raise ValueError(
@@ -570,6 +572,12 @@ def build_tessera_nvfp4_moe_method(scheme: Mapping, prefix: str, mode: str, laye
                 raise ValueError(
                     f"tessera target {prefix!r}: routing must be [tokens, {top_k}], "
                     f"got {tuple(topk_ids.shape)}")
+            padding = runtime_padding_mask(x.shape[0], x.device, local_rows=self._local_t2_rows)
+            if padding is not None:
+                pad = padding[:, None]
+                x = x.masked_fill(pad, 0)
+                topk_ids = topk_ids.masked_fill(pad, 0)
+                topk_weights = topk_weights.masked_fill(pad, 0)
             out = layer.tessera_routed_fused(
                 x, topk_ids, topk_weights,
                 apply_router_weight_on_input=bool(getattr(layer, "apply_router_weight_on_input", False)),
