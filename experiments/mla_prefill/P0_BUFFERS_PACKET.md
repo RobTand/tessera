@@ -270,3 +270,10 @@ checkout read-only at `/work`, and unchanged HEAD plus eight relevant source
 files were verified against that commit immediately afterward. The raw surface
 is not relabeled as a verified PB snapshot. Root still owns full-model serving
 acceptance and activation; the optimization remains default-off.
+
+## 2026-12-03 update for #2108
+
+The C ABI now checks cache geometry, log-sum-exp row pitch, and pointer validity before launch.
+The build-v2 CUDA source has SHA-256 `57e3f5bfb8f169dfbfd3c634b9ec598c666664d5e86067e28a3dbeba122be54e`.
+All 3,048 copy-kernel SASS instructions match build-v1 byte for byte.
+[Retained build-v2 files](/mnt/shared/tessera-measurements/mla-pass-buffers-20261203/build-v2/)
