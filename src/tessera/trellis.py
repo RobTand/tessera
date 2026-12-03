@@ -53,6 +53,8 @@ table of ODS codes) -- a textbook object, chosen so the choice is checkable.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from itertools import repeat
+from operator import is_
 
 from .alphabet import SUBSET_COUNT, AnchorForest, value_order
 from .errors import GrammarError
@@ -476,24 +478,28 @@ def body_bits_total(rates, positions: int, span: int = 1) -> int:
 
     ``body_bits`` is affine in the rate, so the sum over a schedule is
     ``(span * sum(rates) + len(rates) * (span - 1)) * (positions // span)``:
-    one C-level ``sum`` instead of a Python call per column.  It is exact
-    whenever ``sum(rates)`` and the extents are exact ``int``; anything else
-    -- another element type, or a ``sum`` that raises where the per-column
-    products do not (``nan`` beside ``10**4300`` at zero positions) -- takes
-    the per-column sum, so the answer never differs from it.  An empty
+    one C-level ``sum`` instead of a Python call per column.
+
+    The closed form runs only where it is the per-column sum by
+    construction: a ``tuple`` or ``list`` whose every element, and both
+    extents, are exactly ``int`` -- never a subclass, whose ``__rmul__`` the
+    per-column product would call.  Anything else, a lazy iterable included
+    (the per-column sum refuses a span at the first rate, before a later
+    element is ever drawn), takes the per-column sum itself.  An empty
     schedule is 0 with no check, as the per-column sum calls nothing.
     """
-    rates = tuple(rates)
+    exact = (
+        (type(rates) is tuple or type(rates) is list)
+        and type(positions) is int
+        and type(span) is int
+        and all(map(is_, map(type, rates), repeat(int)))
+    )
+    if not exact:
+        return sum(body_bits(rate, positions, span) for rate in rates)
     if not rates:
         return 0
     body_bits(0, positions, span)  # the same refusals, by the same messages
-    try:
-        total = sum(rates)
-    except (TypeError, OverflowError):
-        total = None
-    if not type(total) is type(positions) is type(span) is int:
-        return sum(body_bits(rate, positions, span) for rate in rates)
-    return (span * total + len(rates) * (span - 1)) * (positions // span)
+    return (span * sum(rates) + len(rates) * (span - 1)) * (positions // span)
 
 
 def _label_assignments(count: int):

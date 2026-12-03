@@ -7,6 +7,9 @@ The layout prices the BODY plane with it, so any input where the two disagree
 import random
 from fractions import Fraction
 
+import pytest
+
+from tessera.errors import GrammarError
 from tessera.trellis import body_bits, body_bits_total
 
 _EDGES = [0, 1, 2, 3, -1, -(1 << 63), (1 << 63) - 1, 1 << 64, 10**4300, True, False,
@@ -47,6 +50,33 @@ def test_closed_form_matches_the_per_column_sum():
         assert _outcome(lambda: body_bits_total(rates, positions, span)) == reference, (rates[:8], positions, span)
         agreed += reference[0] is int
     assert agreed > 1500
+
+
+class _Seven(int):
+    """An int whose reflected product the per-column sum calls and the closed form must not skip."""
+
+    def __rmul__(self, other):
+        return 7
+
+
+def test_an_int_subclass_takes_the_per_column_sum():
+    rates = (_Seven(2),)
+    reference = sum(body_bits(rate, 8, 1) for rate in rates)
+    assert reference == 7 * 8  # 1 * _Seven(2) is 7 by __rmul__; the closed form would give 2 * 8
+    assert body_bits_total(rates, 8) == reference
+
+
+def test_a_lazy_schedule_is_refused_at_its_first_rate():
+    """The per-column sum refuses span 0 at the first rate; a later element is never drawn."""
+
+    def schedule():
+        yield 2
+        raise AssertionError("drew a second rate")
+
+    with pytest.raises(GrammarError, match="span must be positive, got 0"):
+        sum(body_bits(rate, 8, 0) for rate in schedule())
+    with pytest.raises(GrammarError, match="span must be positive, got 0"):
+        body_bits_total(schedule(), 8, 0)
 
 
 def test_closed_form_accepts_any_iterable_once():
