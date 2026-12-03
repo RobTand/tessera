@@ -7,8 +7,11 @@ namespace tessera::rdna::regdirect {
 using tessera::rdna::SplitCostSpec;
 using tessera::rdna::TileRange;
 using tessera::rdna::blocks_per_wgp;
+using tessera::rdna::canonical_parts;
+using tessera::rdna::carry_planes_for;
 using tessera::rdna::choose_splits;
 using tessera::rdna::clamp_grid_x;
+using tessera::rdna::default_llc_bytes;
 using tessera::rdna::hip_max_x;
 using tessera::rdna::launch_threads;
 using tessera::rdna::make_split_cost_spec;
@@ -17,10 +20,11 @@ using tessera::rdna::reducer_chunks;
 using tessera::rdna::reducer_grid_x;
 using tessera::rdna::sum_routes_grid_x;
 using tessera::rdna::tile_range;
+using tessera::rdna::valid_canonical_parts;
 using tessera::rdna::valid_producer_grid;
 
 struct LaunchShape {
-    int mt, splits, split_capacity, wgps;
+    int mt, splits, parts, split_capacity, wgps;
     int64_t tiles;
     unsigned items, blocks;
 };
@@ -53,18 +57,36 @@ constexpr LaunchShape launch_shape(int rows, int routes, int experts, int projec
     }
     int ntiles = (rows - 1) / 64 + 1;
     int64_t tiles = items * ntiles;
+    int parts = dump ? 1 : canonical_parts(rows, groups);
     int splits = 1;
-    if (!dump && routes) {
+    if (!dump && routes && parts > 1) {
         // When all routes fit one M tile, reserve for the single-expert minimum and let
         // device code collapse slices from the live expert prefix.
         int64_t plan_tiles = routed_bm && routes <= bm ? ntiles : tiles;
         splits = plan_splits(groups, projections, rows, routes, processors, workgroups,
-                             lds_bytes, gfx11, routed_bm != 0, plan_tiles, paired);
+                             lds_bytes, gfx11, routed_bm != 0, plan_tiles, paired, parts);
     }
     if (items > hip_max_x)
-        return {mt, splits, workgroups, processors, tiles, unsigned(items), 0u};
+        return {mt, splits, parts, workgroups, processors, tiles, unsigned(items), 0u};
+    int carry_planes = dump ? 0 : carry_planes_for(parts, splits, routed_bm != 0);
+    if (carry_planes > 0) {
+        // Keep one block per tile whenever per-block binary-tree carry fits inside the
+        // hardware LLC working-set budget (default_llc_bytes), capping larger grids to
+        // keep carry scratch bounded while preserving full WGP occupancy.
+        uint64_t bytes_per_block = uint64_t(carry_planes) * uint64_t(projections) * uint64_t(mt)
+                                   * 8u * launch_threads * sizeof(float);
+        uint64_t llc_blocks = bytes_per_block ? default_llc_bytes(processors) / bytes_per_block : 0u;
+        int64_t target_blocks = routed_bm ? int64_t(workgroups) : int64_t(workgroups / splits);
+        if (llc_blocks > uint64_t(target_blocks)) {
+            target_blocks = llc_blocks > uint64_t(hip_max_x) ? hip_max_x : int64_t(llc_blocks);
+        }
+        int64_t carry_cap = items > target_blocks ? items : target_blocks;
+        unsigned limit = clamp_grid_x(carry_cap, launch_threads);
+        return {mt, splits, parts, workgroups, processors, tiles, unsigned(items),
+                tiles <= limit ? unsigned(tiles) : limit};
+    }
     int64_t cap = items > workgroups ? items : workgroups;
-    return {mt, splits, workgroups, processors, tiles, unsigned(items),
+    return {mt, splits, parts, workgroups, processors, tiles, unsigned(items),
             tiles <= hip_max_x ? unsigned(tiles) : clamp_grid_x(cap, launch_threads)};
 }
 
