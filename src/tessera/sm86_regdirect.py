@@ -12,6 +12,7 @@ from threading import Lock
 
 import torch
 
+from .lazy_neg import resolve_neg
 from .regdirect_routed import GROUPS, TABLES, TILE, KSTEP, SUPPORTED_RATES as SM86_RATES, validate_kperm, validate_rate_offsets
 from .serving.backend import backend, ensure_toolchain_on_path, offload_flags, platform_token, probed_platform_token
 from .serving.ext import GUARDED_BUILD_SUFFIX, jit_build_directory, refuse_build
@@ -286,15 +287,6 @@ def dump(weight):
     return out
 
 
-def _resolve_neg(t):
-    if t is None or not t.is_neg():
-        return t
-    if t.dtype == torch.float8_e4m3fn:
-        # PyTorch 2.6 has no FP8 CUDA negation. Toggle the sign on the physical bytes.
-        return t._neg_view().view(torch.uint8).bitwise_xor(0x80).view(t.dtype)
-    return t.resolve_neg()
-
-
 def forward(weight, x, *, a_mode, a_scale=None, routing=None, route_weight=None, limit=math.inf,
             splits=None, input_order=None, x_lo=None, a_scale_lo=None):
     """Project activations with one padding row. Gate emits sorted rows. Down emits flat routes.
@@ -351,7 +343,7 @@ def forward(weight, x, *, a_mode, a_scale=None, routing=None, route_weight=None,
     items = None if routing is None else (routing._paired_items if paired else routing._items)
     # A raw CUDA pointer reads physical storage, including for PyTorch negative views.
     x, a_scale, route_weight, x_lo, a_scale_lo = (
-        _resolve_neg(t) for t in (x, a_scale, route_weight, x_lo, a_scale_lo))
+        resolve_neg(t) for t in (x, a_scale, route_weight, x_lo, a_scale_lo))
     widen = routing is None and weight.mode == 0 and rt == 4 and not fp16 and not paired
     fp16 = fp16 or widen
     count = len(items) if items is not None else (n + width - 1) // width

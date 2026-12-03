@@ -2994,6 +2994,7 @@ ts_py_library(
         "test_lane_planes_refusals.py",
         "test_lane_reachability.py",
         "test_layout_extents.py",
+        "test_lazy_neg.py",
         "test_ldl_block_penalty.py",
         "test_ldlq_block_budget.py",
         "test_ldlq_lut_plane.py",
@@ -11159,6 +11160,7 @@ ts_py_library(
         "//src/tessera:kernel_wire.py",
         "//src/tessera:lane_planes.py",
         "//src/tessera:layout.py",
+        "//src/tessera:lazy_neg.py",
         "//src/tessera:linear_encoding.py",
         "//src/tessera:load_built.py",
         "//src/tessera:lut_fused.py",
@@ -11596,6 +11598,7 @@ ts_py_library(
         "test_lane_planes_refusals.py",
         "test_lane_reachability.py",
         "test_layout_extents.py",
+        "test_lazy_neg.py",
         "test_ldl_block_penalty.py",
         "test_ldlq_block_budget.py",
         "test_ldlq_lut_plane.py",
@@ -13077,6 +13080,39 @@ ts_py_library(
         "//src/tessera:layout",
         "//src/tessera:manifest",
         "//src/tessera:planes",
+    ],
+)
+
+ts_py_test(
+    name = "test_lazy_neg",
+    path = "tests/test_lazy_neg.py",
+    library = ":test_lazy_neg_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_lazy_neg.bytes",
+    path = "tests/test_lazy_neg.py",
+    library = ":test_lazy_neg_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_lazy_neg_lib",
+    srcs = [
+        "test_lazy_neg.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:lazy_neg",
     ],
 )
 
@@ -25987,6 +26023,7 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
+        "//src/tessera:lazy_neg",
         "//src/tessera:regdirect_routed",
         "//src/tessera:sm86_regdirect",
     ],

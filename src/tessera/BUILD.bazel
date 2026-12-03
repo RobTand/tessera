@@ -901,6 +901,13 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "lazy_neg",
+    srcs = [
+        "lazy_neg.py",
+    ],
+)
+
+ts_py_library(
     name = "linear_encoding",
     srcs = [
         "linear_encoding.py",
@@ -1177,6 +1184,7 @@ ts_py_library(
     deps = [
         ":__init__",
         ":errors",
+        ":lazy_neg",
         ":native_window_moe",
         ":rdna_fragment_wire",
         ":rdna_quant",
@@ -1199,6 +1207,7 @@ ts_py_library(
     deps = [
         ":__init__",
         ":errors",
+        ":lazy_neg",
         ":rdna_fragment_wire_a4",
         ":rdna_quant",
         ":routed_class_dispatch",
@@ -1220,6 +1229,7 @@ ts_py_library(
         ":__init__",
         ":errors",
         ":kernel_window_gemv",
+        ":lazy_neg",
         ":native_window_moe",
         ":rdna_fragment_wire",
         ":rdna_quant",
@@ -1243,6 +1253,7 @@ ts_py_library(
     deps = [
         ":__init__",
         ":errors",
+        ":lazy_neg",
         ":native_window_moe",
         ":rdna_quant",
         ":serving/__init__",
@@ -2541,6 +2552,7 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
+        ":lazy_neg",
         ":regdirect_routed",
         ":serving/__init__",
         ":serving/backend",
