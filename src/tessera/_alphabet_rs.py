@@ -10,7 +10,7 @@ or a test opts in::
     from tessera import _alphabet_rs
     _alphabet_rs.enable()               # TESSERA_ALPHABET_RS + TESSERA_ALPHABET_RS_SHA256
     with _alphabet_rs.use_alphabet_rs():
-        ...                             # engine installed, then the previous one restored
+        ...                             # engine for this thread or task, then the previous one
 
 **The load fails closed.**  The path and its SHA-256 pin are a pair: both are
 required, and both are validated before any file is opened.  The path must be
@@ -169,13 +169,9 @@ def enable(path: "str | None" = None, sha256: "str | None" = None) -> "Engine":
 
 @contextmanager
 def use_alphabet_rs(path: "str | None" = None, sha256: "str | None" = None):
-    """The engine installed for the ``with`` body; the previous engine restored after."""
-    engine = load(path, sha256)
-    previous = alphabet.set_alphabet_engine(engine)
-    try:
+    """The engine for the ``with`` body, in this thread or task only (``alphabet.use_alphabet_engine``)."""
+    with alphabet.use_alphabet_engine(load(path, sha256)) as engine:
         yield engine
-    finally:
-        alphabet.set_alphabet_engine(previous)
 
 
 def _floats(seq) -> "array | None":

@@ -68,6 +68,8 @@ map the library into a serving process.  This Python is the reference and the di
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 
 from .errors import GrammarError
@@ -84,22 +86,64 @@ TREE_PARTITION = "tree"
 
 SUBSET_COUNT = 4
 
-#: The opt-in engine, or ``None`` for the Python reference.  Installed only by
+#: The calls an engine answers.  Each returns the reference's value, or
+#: ``None`` to decline, after which the Python reference runs.
+ENGINE_METHODS = (
+    "gaussian_source", "group_scaled_source", "lloyd_levels",
+    "scalar_blocks", "kd_blocks", "grid_digest",
+)
+
+#: The process-wide engine, or ``None`` for the Python reference.  Set only by
 #: :func:`set_alphabet_engine`, which ``tessera._alphabet_rs.enable`` calls.
 _ENGINE = None
 
+_UNSCOPED = object()
+#: A ``with use_alphabet_engine(...)`` override, private to its thread or task.
+_SCOPED: "ContextVar[object]" = ContextVar("tessera_alphabet_engine", default=_UNSCOPED)
+
+
+def _checked_engine(engine):
+    missing = [name for name in ENGINE_METHODS if not callable(getattr(engine, name, None))]
+    if engine is not None and missing:
+        raise TypeError(
+            f"an alphabet engine is None or answers {', '.join(ENGINE_METHODS)}; "
+            f"{type(engine).__name__} lacks {', '.join(missing)}"
+        )
+    return engine
+
+
+def _active_engine():
+    """The engine this call uses: the context's override, else the process default."""
+    scoped = _SCOPED.get()
+    return _ENGINE if scoped is _UNSCOPED else scoped
+
 
 def set_alphabet_engine(engine):
-    """Install ``engine`` (``None`` restores the reference); return the one it replaces.
+    """Install ``engine`` process-wide (``None`` restores the reference); return the one it replaces.
 
     The hook is how the dependency points downward: ``tessera._alphabet_rs``
     imports this module, never the reverse, so the native library stays out of
     every import closure the serving contract scans
-    (``tests/test_serving_native_extensions.py``).
+    (``tests/test_serving_native_extensions.py``).  An object that does not
+    answer :data:`ENGINE_METHODS` is refused with ``TypeError``.
     """
     global _ENGINE
-    previous, _ENGINE = _ENGINE, engine
+    previous, _ENGINE = _ENGINE, _checked_engine(engine)
     return previous
+
+
+@contextmanager
+def use_alphabet_engine(engine):
+    """``engine`` for the ``with`` body, in this thread or task only.
+
+    A ``ContextVar`` holds the override, so concurrent threads and tasks each
+    see their own, and the token restores exactly the value the body replaced.
+    """
+    token = _SCOPED.set(_checked_engine(engine))
+    try:
+        yield engine
+    finally:
+        _SCOPED.reset(token)
 
 __all__ = [
     "E2M1_VALUES",
@@ -123,6 +167,7 @@ __all__ = [
     "grid_digest",
     "SERIALISABLE_GRIDS",
     "set_alphabet_engine",
+    "use_alphabet_engine",
 ]
 
 _E2M1_MAGNITUDES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
@@ -524,7 +569,8 @@ def grid_digest(grid: PayloadGrid) -> str:
     import struct
 
     prefix = f"tessera-grid-v1|{grid.name}|{grid.arity}|{grid.size}|".encode() + grid.partition.encode()
-    fast = _ENGINE and _ENGINE.grid_digest(prefix, grid.values, grid.native, grid.keys)
+    engine = _active_engine()
+    fast = None if engine is None else engine.grid_digest(prefix, grid.values, grid.native, grid.keys)
     if fast is not None:
         return fast
     hasher = hashlib.sha256(prefix)
@@ -674,7 +720,8 @@ def GAUSSIAN_SOURCE(count: int = 1 << 14, sigma: float = 1.0) -> tuple[float, ..
     is the honest default source.  Deterministic, because an alphabet that
     changed run to run would make artifacts irreproducible.
     """
-    fast = _ENGINE and _ENGINE.gaussian_source(count, sigma)
+    engine = _active_engine()
+    fast = None if engine is None else engine.gaussian_source(count, sigma)
     if fast is not None:
         return fast
     from math import erf, sqrt
@@ -1040,7 +1087,9 @@ def build_forest(
         return AnchorForest(
             rate=rate, blocks=tuple((code,) for code in order), grid=grid
         )
-    fast = _ENGINE and _ENGINE.scalar_blocks(grid.values, order, samples, anchors, width, depth)
+    engine = _active_engine()
+    fast = None if engine is None else engine.scalar_blocks(
+        grid.values, order, samples, anchors, width, depth)
     if fast is not None:
         return AnchorForest(rate=rate, blocks=fast, grid=grid)
     # Two candidate partitions, and the SOURCE picks between them.
@@ -1088,7 +1137,8 @@ def _lloyd_levels(
     ``iterations`` is only the safety backstop bounding the pass count; every
     forest-build source tried reaches the fixed point in the low hundreds.
     """
-    fast = _ENGINE and _ENGINE.lloyd_levels(source, size, iterations)
+    engine = _active_engine()
+    fast = None if engine is None else engine.lloyd_levels(source, size, iterations)
     if fast is not None:
         return fast
     from bisect import bisect
@@ -1136,7 +1186,8 @@ def GROUP_SCALED_SOURCE(
     that groups are representative rather than sorted runs, and nothing here
     reads a seed from the environment or the clock.
     """
-    fast = _ENGINE and _ENGINE.group_scaled_source(peak, group, count)
+    engine = _active_engine()
+    fast = None if engine is None else engine.group_scaled_source(peak, group, count)
     if fast is not None:
         return fast
     base = list(GAUSSIAN_SOURCE(count))
@@ -1447,7 +1498,9 @@ def _build_forest_kd(
     value order" replaced by "compact under k-d bisection", which is the only
     part of it that assumed one dimension.
     """
-    fast = _ENGINE and _ENGINE.kd_blocks(grid.values, grid.arity, grid.keys, anchors, width, depth)
+    engine = _active_engine()
+    fast = None if engine is None else engine.kd_blocks(
+        grid.values, grid.arity, grid.keys, anchors, width, depth)
     if fast is not None:
         return AnchorForest(rate=rate, blocks=fast, grid=grid)
     density = _code_density(grid)

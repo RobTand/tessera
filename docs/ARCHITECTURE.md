@@ -615,14 +615,18 @@ Held, failed, unsupported and pending results keep their refusal status and carr
 only dependency). It builds a cdylib with a C ABI. The reference stays in `alphabet.py`. It is the default, the
 fallback and the differential oracle.
 
-**Opt-in registration contract.** `alphabet` holds one engine slot, `_ENGINE`, which is `None` by default. Only
-`alphabet.set_alphabet_engine(engine)` sets it, and the function returns the engine it replaces. `alphabet` never
+**Opt-in registration contract.** `alphabet` holds a process-wide engine slot, `_ENGINE`, which is `None` by
+default. Only `alphabet.set_alphabet_engine(engine)` sets it, and the function returns the engine it replaces.
+`alphabet.use_alphabet_engine(engine)` overrides the slot for one `with` body. A `ContextVar` holds the override, so
+each thread and each asyncio task sees only its own, and the reset token restores exactly what the body replaced.
+Both functions refuse, with `TypeError`, an object that is not `None` and does not answer every name in
+`alphabet.ENGINE_METHODS`. Each dispatch reads the active engine once. `alphabet` never
 imports `tessera._alphabet_rs`, and no other package module imports it either. The loader imports `alphabet`, so the
 dependency points down. `tessera.serving` reaches `alphabet` and the whole producer side, but it cannot reach the
 loader. A serving process therefore never maps the library, and `runtime_contract.json` does not change
 (`tests/test_serving_native_extensions.py` checks this). A producer, a benchmark or a test opts in explicitly:
-`_alphabet_rs.enable()` installs the engine, `use_alphabet_rs()` installs it for a `with` body, and `load()` returns
-it without installing it. The library is named by `TESSERA_ALPHABET_RS`, and its SHA-256 by
+`_alphabet_rs.enable()` installs the engine process-wide, `use_alphabet_rs()` scopes it to a `with` body through
+`use_alphabet_engine`, and `load()` returns it without installing it. The library is named by `TESSERA_ALPHABET_RS`, and its SHA-256 by
 `TESSERA_ALPHABET_RS_SHA256`. Both can also be passed as arguments.
 
 **Load contract (fail closed, by field).** The path and the pin are both required, and they are validated before

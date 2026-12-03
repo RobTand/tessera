@@ -1325,6 +1325,39 @@ ts_py_library(
 )
 
 ts_py_test(
+    name = "test_alphabet_engine_slot",
+    path = "tests/test_alphabet_engine_slot.py",
+    library = ":test_alphabet_engine_slot_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_alphabet_engine_slot.bytes",
+    path = "tests/test_alphabet_engine_slot.py",
+    library = ":test_alphabet_engine_slot_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_alphabet_engine_slot_lib",
+    srcs = [
+        "test_alphabet_engine_slot.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:alphabet",
+    ],
+)
+
+ts_py_test(
     name = "test_alphabet_rs_loader",
     path = "tests/test_alphabet_rs_loader.py",
     library = ":test_alphabet_rs_loader_lib",
@@ -2553,6 +2586,7 @@ ts_py_library(
         "test_activation_attestation_runtime.py",
         "test_allowable_rungs.py",
         "test_alphabet.py",
+        "test_alphabet_engine_slot.py",
         "test_alphabet_rs_loader.py",
         "test_alphabet_rs_parity.py",
         "test_attest_receipt.py",
@@ -10842,6 +10876,7 @@ ts_py_library(
         "test_activation_attestation_runtime.py",
         "test_allowable_rungs.py",
         "test_alphabet.py",
+        "test_alphabet_engine_slot.py",
         "test_alphabet_rs_loader.py",
         "test_alphabet_rs_parity.py",
         "test_attest_receipt.py",

@@ -176,8 +176,9 @@ def test_the_real_engine_installs_and_restores(monkeypatch):
     monkeypatch.setattr(tempfile, "mkdtemp", recorded)
     monkeypatch.setattr(alphabet, "_ENGINE", None)
     with _alphabet_rs.use_alphabet_rs() as engine:
-        assert alphabet._ENGINE is engine
+        assert alphabet._active_engine() is engine
+        assert alphabet._ENGINE is None, "a scoped engine must not touch the process default"
         assert engine.sha256 == os.environ[PIN_ENV]
-    assert alphabet._ENGINE is None
+    assert alphabet._active_engine() is None
     assert _alphabet_rs.load() is engine, "one digest maps to one loaded library"
     assert all(not os.path.exists(directory) for directory in made)
