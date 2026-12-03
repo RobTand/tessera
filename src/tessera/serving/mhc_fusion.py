@@ -353,7 +353,7 @@ def make_hc_fused_post_pre(stock: Callable, op_cls: Any, lib_getter: Callable[[]
     return hc_fused_post_pre
 
 
-_DECIDED: dict[int, bool] = {}
+_DECIDED: dict = {}
 
 
 def install_mhc_fusion(config: Any) -> bool:
@@ -366,8 +366,12 @@ def install_mhc_fusion(config: Any) -> bool:
                                                      loaded_by=__name__, library_prefix=MODULE_PREFIX)
     if refusal:
         raise RuntimeError(refusal)
-    if id(config) in _DECIDED:
-        return _DECIDED[id(config)]
+    from .glm53_interface import cached_install
+
+    return cached_install(_DECIDED, id(config), config, _install_mhc_fusion)
+
+
+def _install_mhc_fusion(config: Any) -> bool:
     from .glm53_interface import is_glm5next
 
     reasons = [] if config is not None and is_glm5next(config) else ["not a Glm5Next model"]
@@ -404,7 +408,6 @@ def install_mhc_fusion(config: Any) -> bool:
                     reasons = ["stock mHC dispatch interface unavailable"]
     if reasons:
         _log.warning("tessera.mhc_fusion: declined, stock mHC: %s", "; ".join(reasons))
-        _DECIDED[id(config)] = False
         return False
     model, layers, _tilelang, kernels, deep_gemm = modules
     cls = model.Glm5NextDecoderLayer
@@ -413,5 +416,4 @@ def install_mhc_fusion(config: Any) -> bool:
                                                        library, kernels, deep_gemm)
     _log.warning("tessera.mhc_fusion: installed (interface %s): split-k mHC sites run one fused "
                  "post/GEMM/pre kernel, bitwise to stock at the stock split", interface_name)
-    _DECIDED[id(config)] = True
     return True
