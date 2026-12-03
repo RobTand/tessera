@@ -124,11 +124,12 @@ def _pack_tables(experts, device, shared, table_experts, tables_per_expert):
     e, p = len(tables), len(tables[0])
     et, pt = _table_axes(e, p, table_experts, tables_per_expert)
     if shared is not None:
+        if shared.is_neg():
+            raise GrammarError("shared tables must not be a negative view")
         size = tables[0][0].numel()
         if (shared.device != device or shared.ndim != 3 or shared.shape[0] not in (1, e)
                 or shared.shape[1] not in (1, p) or shared.shape[2] != size or not shared.is_contiguous()
-                or shared.is_neg() or shared.dtype != torch.bfloat16
-                or shared.nbytes != shared.untyped_storage().nbytes()):
+                or shared.dtype != torch.bfloat16 or shared.nbytes != shared.untyped_storage().nbytes()):
             raise GrammarError("shared tables require full contiguous BF16 storage [1 or E, 1 or P, 2**L] on the target device")
         if table_experts is not None and et not in (0, shared.shape[0]):
             raise GrammarError("table_experts disagrees with the shared bank")
@@ -319,7 +320,7 @@ def _project(x, weight, p, routing, mode, limit, mul_weight):
         bm = 64 if p == 1 and 64 in routing.prefixes else 32 if 32 in routing.prefixes else 16
         routes = [routing.offsets, routing.flat_sorted, routing.superblocks(bm)]
         if mul_weight:
-            routes.append(routing.rw_sorted)
+            routes.append(_resolve_neg(routing.rw_sorted))
         if not 0 < top <= 2**31-1 or routing.tokens < 0:
             raise GrammarError("route index requires positive top_k and nonnegative tokens")
         fields = (("offsets", e+1, torch.int32), ("flat_sorted", count, torch.int32),
@@ -330,8 +331,6 @@ def _project(x, weight, p, routing, mode, limit, mul_weight):
                 raise GrammarError(f"{name} requires contiguous {dtype} [{length}] on the activation device")
     if count > 2**31-1 or x.dtype != torch.bfloat16 or not x.is_contiguous() or x.shape != (m, 16*g):
         raise GrammarError("activations must be contiguous BF16 [M,K] with matching rows and columns")
-    if routing is not None and mul_weight:
-        routes[-1] = _resolve_neg(routes[-1])
     ext = _extension(x)
     out = x.new_empty((count, w.rows))
     ext.run((*w.planes(), _resolve_neg(tables)), (_resolve_neg(x), _resolve_neg(scales)),

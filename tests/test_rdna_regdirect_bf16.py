@@ -431,7 +431,7 @@ def test_lazy_negative_views_cpu_and_boundary(rd, monkeypatch):
 
     unit, _ = make_unit((4,), 4, 10, 3)
     wt = rd.repack_bf16_unit(unit)
-    with pytest.raises(GrammarError, match="shared tables"):
+    with pytest.raises(GrammarError, match="negative view"):
         rd.repack_bf16_unit(unit, tables=wt.tables._neg_view())
     neg_unit = rd.repack_bf16_unit(replace(unit, table=unit.table._neg_view()))
     assert torch.equal(rd.dump(neg_unit), -rd.dump(wt))

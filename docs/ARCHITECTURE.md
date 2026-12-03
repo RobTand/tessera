@@ -42,9 +42,11 @@ It checks a supplied `table=` against the composed table byte for byte.
 It retains an exact-size allocation by reference and copies a view backed by a larger allocation.
 Native RDNA window and register-direct entry points refuse every lazy-negative view (`is_neg()`) before launch or empty-batch return.
 Window `prepare_window` refuses every negative plane, including E4M3 `native` and `codes_of_state`.
-BF16 and A4 repacking refuse a negative shared table bank; BF16 repacking resolves a negative unit table.
+BF16 and A4 repacking refuse a negative shared table bank.
+A4 repacking also refuses negative unit `codes`, while BF16 repacking resolves a negative unit table.
 Projection, dump, and token-sum wrappers resolve contiguous floating-point negative views via `tessera.rdna_quant._resolve_neg`, flipping bit `0x80` on `float8_e4m3fn`.
-Non-floating-point and non-contiguous negative views pass through unchanged and fail at the native boundary.
+`_resolve_neg` leaves non-floating-point and non-contiguous negative views unchanged.
+They fail closed before launch, in the Python wrapper or at the native entry point.
 
 Four wave32 waves compute 64 output columns in K steps of 16 for every batch size.
 Each wave reads adjacent wire words. Wave shuffles supply the two words for each lookup.

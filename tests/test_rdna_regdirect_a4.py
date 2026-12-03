@@ -624,6 +624,8 @@ def test_lazy_negative_fp8_scales_and_uint8_passthrough(rd, monkeypatch):
     zero_wire = rd.repack_a4_unit(zero_unit)
     with pytest.raises(GrammarError, match="negative view"):
         rd.repack_a4_unit(zero_unit, tables=zero_wire.tables._neg_view())
+    with pytest.raises(GrammarError, match="negative view"):
+        rd.repack_a4_unit(replace(unit, codes=unit.codes._neg_view()))
 
 
 def test_native_refuses_lazy_negative_views_on_rdna(rd):
