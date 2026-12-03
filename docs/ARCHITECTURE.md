@@ -11447,6 +11447,7 @@ existing local cached-unit bundle schema. Each receipt binds the exact role
 geometry, the wire's `branch.unit_id`, the source and Hessian inputs, the
 recipe, and the producer. It also binds the plan and input-scale snapshots.
 The producer can reuse verified shard digests with `--source-digest-cache`.
+Both dense handoff phases refuse plans that select `embedding_gather`.
 
 After the producer exits, run the exporter with `--device cpu`,
 `--dense-cache PATH/manifest.json`, and a fresh serving output directory.

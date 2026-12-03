@@ -2787,6 +2787,8 @@ def _main(resources):
     if EMBEDDING_WEIGHT in selected_names:
         choice = plan_snapshot.entries[EMBEDDING_WEIGHT]
         if isinstance(choice, dict):
+            if dense_phase:
+                raise SystemExit(f"{EMBEDDING_WEIGHT}: embedding_gather does not support the dense handoff")
             if args.shared_candidate_pricing:
                 raise SystemExit(f"{EMBEDDING_WEIGHT}: --shared-candidate-pricing does not price embedding_gather")
             if args.partition or args.cached_units or required_lanes:
