@@ -23,30 +23,41 @@ if __package__:
         require_json, sha256_file, sha256_files, source_identity, source_inventory,
         source_part_identity, source_roster_identity, tensor_names, unique_json_pairs,
         write_serving_manifest)
+    from .metadata import (
+        SUPPORTED_QUANT_METHODS, activation_quant_method, fp4_predicate_record, module_activation_contract,
+        requires_input_global_scale)
 else:
-    # PrismaQuant loads this file by path without an installed Tessera package (#1804).
+    # A producer can import this file by path without installing Tessera.
     import ast
-    from importlib import util
-
-    def _read_distribution(path):
-        declarations = [
-            node.value for node in ast.parse(path.read_bytes(), filename=str(path)).body
-            if isinstance(node, ast.Assign)
-            and any(isinstance(target, ast.Name) and target.id == "DISTRIBUTION"
-                    for target in node.targets)
-        ]
-        match declarations:
-            case [ast.Constant(value=str(name))] if name:
-                return name
-        raise ImportError(f"{path} must declare DISTRIBUTION as one nonempty string literal")
+    import sys
+    from importlib import import_module
+    from types import ModuleType
 
     _directory = Path(__file__).parent
-    DISTRIBUTION = _read_distribution(_directory / "__init__.py")
-    _identity_path = _directory / "checkpoint_identity.py"
-    _spec = util.spec_from_file_location(f"{__name__}_checkpoint_identity", _identity_path)
-    _identity = util.module_from_spec(_spec)
-    _spec.loader.exec_module(_identity)
+    _init = _directory / "__init__.py"
+    _constants = {
+        target.id: ast.literal_eval(node.value)
+        for node in ast.parse(_init.read_bytes(), filename=str(_init)).body if isinstance(node, ast.Assign)
+        for target in node.targets if isinstance(target, ast.Name)
+        and target.id in {"DISTRIBUTION", "SUPPORTED_QUANT_METHODS"}
+    }
+    DISTRIBUTION = _constants.get("DISTRIBUTION")
+    if not isinstance(DISTRIBUTION, str) or not DISTRIBUTION:
+        raise ImportError(f"{_init} must declare DISTRIBUTION as a nonempty string literal")
+    _namespace = f"{__name__}_siblings_{hashlib.sha256(bytes(_directory.resolve())).hexdigest()}"
+    _siblings = ModuleType(_namespace)
+    _siblings.SUPPORTED_QUANT_METHODS = _constants["SUPPORTED_QUANT_METHODS"]
+    _siblings.__path__ = [str(_directory)]
+    sys.modules[_namespace] = _siblings
+    _identity = import_module(".checkpoint_identity", _namespace)
     globals().update((name, value) for name, value in vars(_identity).items() if not name.startswith("__"))
+    _metadata = import_module(".metadata", _namespace)
+    SUPPORTED_QUANT_METHODS = _metadata.SUPPORTED_QUANT_METHODS
+    activation_quant_method = _metadata.activation_quant_method
+    fp4_predicate_record = _metadata.fp4_predicate_record
+    module_activation_contract = _metadata.module_activation_contract
+    requires_input_global_scale = _metadata.requires_input_global_scale
+
 
 SCHEMA = "tessera.serving-part.v1"
 BODY_LAYER = re.compile(r"^model\.(?:[^.]+\.)*layers\.(\d+)\.")
@@ -243,10 +254,16 @@ def _require_native_window_bits(window_bits: int, context: str) -> int:
     return bits
 
 
+def static_input_scale_bytes(family, activation_contract):
+    fields = {} if activation_contract is None else {"activation_contract": activation_contract}
+    operator = module_activation_contract(family, fields, "resident pricing")
+    return 4 if requires_input_global_scale(operator) else 0
+
+
 def dense_resident_bytes_resident_mode(family: str, rows: int, cols: int,
                                      *, trellis_table_bytes: int = 0,
                                      native_roles=None, decoder: str = "native",
-                                     backend: str = "cuda") -> int:
+                                     backend: str = "cuda", activation_contract: str | None = None) -> int:
     """Persistent tensors of the selected dense decoder, including row scales.
 
     Native window roles carry their verified wire rates/window width and the
@@ -258,16 +275,19 @@ def dense_resident_bytes_resident_mode(family: str, rows: int, cols: int,
     reference decoder; missing native layout must never silently price it.
     """
     require_resident_pricing_backend(backend)
+    if family not in ("TESSERA_BF16", "TESSERA_FP8", "TESSERA_NVFP4"):
+        raise ValueError(f"no resident-mode accounting for family {family!r}")
+    scale_bytes = static_input_scale_bytes(family, activation_contract)
     if family == "TESSERA_NVFP4":
         if decoder == "torch_window":
-            return rows * cols // 2 + rows * cols // 16 + 4 + trellis_table_bytes
+            return rows * cols // 2 + rows * cols // 16 + scale_bytes + trellis_table_bytes
         if decoder != "native" or not native_roles:
             raise ValueError("native A4 resident accounting requires per-role layout")
         if trellis_table_bytes:
             raise ValueError("native E2M1 WINDOW roles retain no TCQ trellis tables")
         from .serving.scheme import e2m1_shape_reason
 
-        total, role_rows = 4, 0  # the static activation global is shared
+        total, role_rows = scale_bytes, 0
         for role in native_roles:
             count, width = int(role["rows"]), int(role["cols"])
             rates = tuple(int(rate) for rate in role["rates"])
@@ -293,8 +313,6 @@ def dense_resident_bytes_resident_mode(family: str, rows: int, cols: int,
         if role_rows != rows:
             raise ValueError("native E2M1 WINDOW role rows do not cover the fused module")
         return total
-    if family not in ("TESSERA_BF16", "TESSERA_FP8"):
-        raise ValueError(f"no resident-mode accounting for family {family!r}")
     if decoder == "torch_window":
         return rows * cols * (2 if family == "TESSERA_BF16" else 1) + rows * 4
     if decoder != "native":
@@ -392,7 +410,8 @@ ROUTED_FUSED_BDESC_INTS = 12
 
 
 def routed_fused_unit_bytes(window_bits: int, cols: int, *, family: str = "TESSERA_FP8",
-                            table_element_bytes: "int | None" = None, backend: str = "cuda") -> int:
+                            table_element_bytes: "int | None" = None, backend: str = "cuda",
+                            activation_contract: str | None = None) -> int:
     """Price native launch tables beside one projection bundle.
 
     FP8 and BF16: what ``FusedRoutedWindowMoE.resident_bytes`` publishes per
@@ -401,7 +420,7 @@ def routed_fused_unit_bytes(window_bits: int, cols: int, *, family: str = "TESSE
     pair and the block descriptors (``routed_fused.projection_tables``).
     ``cols`` is the rank-local column count, which sets the descriptor count.
     E2M1 uses the bundle code table directly. It adds a run pair, one
-    descriptor per 64 columns and one FP32 epilogue ratio.
+    descriptor per 64 columns and, for static activation, one FP32 ratio.
     """
     require_resident_pricing_backend(backend)
     cols = int(cols)
@@ -409,7 +428,7 @@ def routed_fused_unit_bytes(window_bits: int, cols: int, *, family: str = "TESSE
         _require_native_window_bits(window_bits, "invalid fused E2M1 window geometry")
         if cols < 256 or cols % 64:
             raise ValueError("invalid fused E2M1 window geometry")
-        return 32 + 16 * (cols // 64) + 4
+        return 32 + 16 * (cols // 64) + static_input_scale_bytes(family, activation_contract)
     if cols <= 0 or cols % ROUTED_FUSED_BLOCK_COLS:
         raise ValueError(f"the fused routed lane reads whole {ROUTED_FUSED_BLOCK_COLS}-column "
                          f"blocks; {cols} columns are not")
@@ -445,18 +464,17 @@ def mtp_draft_embed_head_duplicate_bytes(vocab_tensors, tp_size: int) -> int:
 
 
 def per_rank_fit_items(*, tp_size: int, routed_bytes_by_rank, mtp_duplicate_bytes: int,
-                       mtp_layers: int) -> dict:
+                       mtp_layers: int, dense_static_scale_bytes: int = 0) -> dict:
     """The per-rank fit block: named line items and their sum, one row per rank.
 
-    Every item is one named line whose sum is ``total_bytes``; a reader adding
-    a budget adds an item rather than folding it into another.  Only the
-    native routed stacks and the MTP draft duplicate are priced here; dense
-    modules and passthrough tensors are not, and the note says so.
+    Dense static scales are replicated. The remaining dense weights require
+    each layer's TP geometry and are priced separately.
     """
     tp_size = int(tp_size)
     ranks = []
     for rank, routed in enumerate(routed_bytes_by_rank):
         items = {"routed_moe_resident_mode_bytes": int(routed),
+                 "dense_static_input_scale_bytes": int(dense_static_scale_bytes),
                  "mtp_draft_embed_head_duplicate_bytes": int(mtp_duplicate_bytes)}
         ranks.append({"rank": rank, "items": items, "total_bytes": sum(items.values())})
     if len(ranks) != tp_size:
@@ -470,8 +488,16 @@ def per_rank_fit_items(*, tp_size: int, routed_bytes_by_rank, mtp_duplicate_byte
                  "descriptors, the expert inverse and class counters); "
                  "mtp_draft_embed_head_duplicate_bytes is the MTP draft's own rank-local "
                  "embed_tokens + lm_head (0 when the config declares no draft layers). "
-                 "Dense modules and passthrough tensors are not priced per rank here."),
+                 "dense_static_input_scale_bytes counts one replicated 4-byte input scale per static NVFP4 module. "
+                 "Each dense module already includes its scale in resident_bytes_resident_mode. "
+                 "This per-rank sum excludes other dense tensors and passthrough tensors."),
     }
+
+
+def dense_static_scale_bytes(modules):
+    """FP32 input scales replicated on each rank, including fused dense modules."""
+    return sum(static_input_scale_bytes(m["family"], m.get("activation_contract"))
+               for m in modules.values() if m.get("structure") != "routed_moe")
 
 
 def shared_candidate_pricing(modules: dict, module_groups: dict) -> dict:
@@ -511,33 +537,60 @@ def summarize_modules(modules: dict, passthrough_bytes: int, checkpoint_bytes: i
             "checkpoint_bytes": checkpoint_bytes}
 
 
+def checkpoint_quant_method(config_groups):
+    methods = (activation_quant_method(module_activation_contract(
+        group["scheme"]["family"], group["scheme"], name)) for name, group in config_groups.items())
+    return max(methods, key=SUPPORTED_QUANT_METHODS.index, default=SUPPORTED_QUANT_METHODS[0])
+
+
+def _validate_part_schemes(qconfig, modules, rank):
+    groups = qconfig["config_groups"]
+    method = checkpoint_quant_method(groups)
+    if qconfig["quant_method"] != method:
+        raise ValueError(f"partition {rank}: activation_contract selections require quant_method {method!r}")
+    declared = {}
+    for group in groups.values():
+        scheme = group["scheme"]
+        for target in group["targets"]:
+            if target in declared:
+                raise ValueError(f"partition {rank}: duplicate config target {target}")
+            declared[target] = scheme
+    if declared.keys() != modules.keys():
+        raise ValueError(f"partition {rank}: config targets disagree with manifest modules")
+    for target, scheme in declared.items():
+        module = modules[target]
+        if module_activation_contract(scheme["family"], scheme, target) != module_activation_contract(
+                module["family"], module, target):
+            raise ValueError(f"partition {rank}: {target} activation_contract disagrees with manifest")
+
+
+def source_input_scale_key(tensor: str) -> str:
+    """Return the donor key under the original expert ID."""
+    return tensor.removesuffix(".weight") + ".input_global_scale"
+
+
+def wire_input_scale_key(wire: str) -> str:
+    stem, suffix = wire.rsplit(".", 1)
+    return stem + {"wire": ".input_global_scale", "wire_bytes": ".trellis_input_global_scale"}[suffix]
+
+
 def _expected_outputs(owned: set[str], modules: dict) -> set[str]:
     consumed, outputs = set(), set()
     for name, module in modules.items():
+        static = requires_input_global_scale(module_activation_contract(module["family"], module, name))
         for role in module["roles"]:
             consumed.add(role.get("source_tensor", role["tensor"]))
-        if module.get("structure") == "routed_moe":
-            for role in module["roles"]:
-                stem = role["tensor"].removesuffix(".weight")
-                outputs.add(stem + ".wire")
-                # The NVFP4 routed builder reads one A-side scale per expert
-                # projection, ``experts.{e}.{proj}.input_global_scale``
-                # (``nvfp4_moe_route._load_input_global_scale``) -- the same
-                # quantity the dense route reads as
-                # ``trellis_input_global_scale`` (``nvfp4_route``), written
-                # beside each wire by ``tessera.export_serving`` (NVFP4 routed
-                # write loop, validated by
-                # ``validate_nvfp4_routed_input_scales``).  The role declares
-                # the scale exactly when the export wrote one, so expect it
-                # from the declaration rather than from the family: a role
-                # that declares a scale and wrote none is as broken as a
-                # missing wire, and this set is what proves it.
-                if "input_global_scale" in role:
-                    outputs.add(stem + ".input_global_scale")
-        else:
-            outputs.add(name + ".wire_bytes")
-            if module["family"] == "TESSERA_NVFP4":
-                outputs.add(name + ".trellis_input_global_scale")
+        wires = ([(r["tensor"].removesuffix(".weight") + ".wire", r) for r in module["roles"]]
+                 if module.get("structure") == "routed_moe" else [(name + ".wire_bytes", module)])
+        for wire, record in wires:
+            scale = wire_input_scale_key(wire)
+            if static != ("input_global_scale" in record):
+                raise ValueError(f"{wire}: input_global_scale disagrees with activation_contract")
+            outputs.add(wire)
+            if scale in owned:
+                consumed.add(scale)
+            if static:
+                outputs.add(scale)
     if not consumed <= owned:
         raise ValueError(f"module consumes source tensors outside its partition: {sorted(consumed - owned)[:3]}")
     return (owned - consumed) | outputs
@@ -601,15 +654,16 @@ def validate_explicit_plan(plan, modules: dict, config_groups: dict, *, source_t
                 f"explicit plan tensor {name}: planned {spelling} but {len(emitted)} "
                 f"quantized role(s) were emitted for it, e.g. {emitted[0].get('grid')} "
                 f"q256={emitted[0].get('q256')}")
-    stack_schemes = {}
+    schemes = {}
     for group in config_groups.values():
-        scheme = group.get("scheme", {})
-        if scheme.get("structure") != "routed_moe":
-            continue
-        for name in group.get("targets", ()):
-            if name in stack_schemes:
-                raise ValueError(f"explicit plan stack {name}: declared twice")
-            stack_schemes[name] = scheme
+        for target in group.get("targets", ()):
+            if target in schemes:
+                raise ValueError(f"explicit plan target {target}: declared twice")
+            schemes[target] = group["scheme"]
+    stack_schemes = {name: scheme for name, scheme in schemes.items()
+                     if scheme.get("structure") == "routed_moe"}
+    tensor_owners = {role["tensor"]: name for name, module in modules.items()
+                     for role in module.get("roles", ()) if "tensor" in role}
     if planned_stacks != emitted_stacks or planned_stacks != set(stack_schemes):
         raise ValueError(
             "explicit plan stack coverage differs: "
@@ -646,7 +700,9 @@ def validate_explicit_plan(plan, modules: dict, config_groups: dict, *, source_t
             if source_tensors is not None:
                 expected_sources = {n for n in source_tensors if n.startswith(name + ".")}
                 consumed = {r.get("source_tensor", r["tensor"]) for r in roles}
-                if consumed != expected_sources:
+                source_scales = {source_input_scale_key(r["tensor"])
+                                 for r in roles if "tensor" in r}
+                if consumed != expected_sources - source_scales:
                     raise ValueError(f"explicit plan stack {name}: source projection coverage differs")
             if record.get("grid") != wanted_grid or scheme.get("grid") != wanted_grid:
                 raise ValueError(f"explicit plan stack {name}: manifest/declared grid differs from plan")
@@ -705,6 +761,15 @@ def validate_explicit_plan(plan, modules: dict, config_groups: dict, *, source_t
                     raise ValueError(
                         f"explicit plan tensor {name}: {len(roles)} emitted roles do not tile "
                         f"the tensor by row (windows {windows}, source rows {sorted(totals)})")
+        target = name if name in planned_stacks else tensor_owners[name]
+        record = modules[target]
+        if target not in schemes:
+            raise ValueError(f"explicit plan {name}: missing config scheme for {target}")
+        scheme = schemes[target]
+        operator = module_activation_contract(record["family"], spec, name)
+        if (module_activation_contract(record["family"], record, target) != operator
+                or module_activation_contract(scheme["family"], scheme, target) != operator):
+            raise ValueError(f"explicit plan {name}: manifest or scheme differs from activation_contract {operator!r}")
         for role in roles:
             overrides = spec.get("unit_q256", {})
             want = (overrides.get(role["tensor"].removesuffix(".weight"), wanted_rung)
@@ -759,9 +824,7 @@ def validate_serving_part(path, source, *, partition=None, producer=None, encode
     if {k: v for k, v in config.items() if k != "quantization_config"} != source_config:
         raise ValueError(f"partition {rank}: model config disagrees with source identity")
     qconfig = config["quantization_config"]
-    declarations = {target for group in qconfig["config_groups"].values() for target in group["targets"]}
-    if qconfig["quant_method"] != "tessera" or declarations != set(manifest["modules"]):
-        raise ValueError(f"partition {rank}: config targets disagree with manifest modules")
+    _validate_part_schemes(qconfig, manifest["modules"], rank)
     return {"manifest_sha256": sha256_file(path / "tessera_serving_manifest.json"),
             "source_proof": source_digest_cache.receipt() if source_digest_cache is not None else None}
 
@@ -951,7 +1014,7 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
                 raise ValueError(f"partition {rank}: research_selected_moe disagrees with sealed export identity")
             if {k: v for k, v in config.items() if k != "quantization_config"} != source_config:
                 raise ValueError(f"partition {rank}: model config disagrees with source identity")
-            if qconfig["quant_method"] != "tessera" or qconfig["format"] != base_format:
+            if qconfig["format"] != base_format:
                 raise ValueError("partition quantization config disagrees")
             if {k: qconfig[k] for k in ("schema_minor", "tp_agnostic")
                     if k in qconfig} != base_slicing:
@@ -959,9 +1022,7 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
                     f"partition {rank}: the parts disagree about what their bytes admit at load "
                     "(schema_minor / tp_agnostic) -- they were written by different exporters, "
                     "and a merged artifact may not declare more than every part of it does")
-            declarations = {target for group in qconfig["config_groups"].values() for target in group["targets"]}
-            if declarations != set(manifest["modules"]):
-                raise ValueError(f"partition {rank}: config targets disagree with manifest modules")
+            _validate_part_schemes(qconfig, manifest["modules"], rank)
             if modules.keys() & manifest["modules"].keys() or groups.keys() & qconfig["config_groups"].keys():
                 raise ValueError("module or config group is claimed by two partitions")
             modules.update(manifest["modules"])
@@ -984,12 +1045,15 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
         research_execution.config.require_targets(
             {target: group["scheme"] for group in groups.values() for target in group["targets"]},
             "resident")
-    config["quantization_config"] = {"quant_method": "tessera", "format": base_format,
+    config["quantization_config"] = {"quant_method": checkpoint_quant_method(groups), "format": base_format,
                                       **base_slicing,
                                       **execution_config,
                                       "config_groups": groups, "ignore": sorted(ignore)}
     manifest = copy.deepcopy(loaded[0][3])
     manifest.pop("export_partition")
+    if "vllm_fp4_predicate" in manifest:
+        manifest["vllm_fp4_predicate"] = fp4_predicate_record(
+            config["quantization_config"]["quant_method"], base_format, manifest["vllm_fp4_predicate"]["attested"])
     observed = _merged_batch_widths(loaded)
     if observed is not None:
         manifest["encode_batch_observed"] = observed
@@ -1013,6 +1077,22 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
                           else "mixed" if moe["quantized_stacks"] else "passed_through_bf16")
     size = sum(payload.stat().st_size for payload, _ in copies)
     manifest["totals"] = summarize_modules(modules, passthrough_bytes, size)
+    fit = [row[3]["totals"].get("per_rank") for row in loaded]
+    if any(block is not None for block in fit):
+        tp = identity["options"]["fit_tp_size"]
+        draft = int(source_config.get("text_config", source_config).get("num_nextn_predict_layers") or 0)
+        routed = [0] * tp
+        duplicate = 0
+        for block in fit:
+            if (block is None or block["tp_size"] != tp or block["mtp_draft_layers"] != draft
+                    or [row["rank"] for row in block["ranks"]] != list(range(tp))):
+                raise ValueError("partition per_rank pricing differs from the export geometry")
+            for rank, row in enumerate(block["ranks"]):
+                routed[rank] += row["items"]["routed_moe_resident_mode_bytes"]
+            duplicate += block["ranks"][0]["items"]["mtp_draft_embed_head_duplicate_bytes"]
+        manifest["totals"]["per_rank"] = per_rank_fit_items(
+            tp_size=tp, routed_bytes_by_rank=routed, mtp_duplicate_bytes=duplicate,
+            mtp_layers=draft, dense_static_scale_bytes=dense_static_scale_bytes(modules))
     # No output directory or loadable config exists until every proof above passes.
     out.mkdir(parents=True)
     transfer = shutil.move if move else shutil.copy2

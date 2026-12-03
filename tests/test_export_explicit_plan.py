@@ -403,7 +403,8 @@ def test_a_passthrough_plan_entry_refuses_a_quantized_emitted_role():
     modules = {MODULE: {"family": "TESSERA_FP8", "structure": "dense", "roles": [
         {"tensor": NAME, "role": "down_proj", "rows": 32, "cols": 32,
          "grid": "E4M3", "q256": 1024}]}}
-    validate_explicit_plan({NAME: dict(QUANTIZED)}, modules, {})   # the control
+    groups = {"dense": {"targets": [MODULE], "scheme": {"family": "TESSERA_FP8"}}}
+    validate_explicit_plan({NAME: dict(QUANTIZED)}, modules, groups)   # the control
     for spelling in ("PASSTHROUGH", "BF16"):
         with pytest.raises(ValueError) as caught:
             validate_explicit_plan({NAME: spelling}, modules, {})
@@ -505,3 +506,19 @@ def test_plan_snapshot_hashes_the_exact_crlf_bytes(tmp_path):
     plan.write_bytes(b"{}")
     assert snapshot.sha256 == hashlib.sha256(raw).hexdigest()
     assert snapshot.published() == entries
+
+
+@pytest.mark.parametrize("leaves,owner", [
+    (("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"), "self_attn.qkv_proj"),
+    (("mlp.gate_proj", "mlp.up_proj"), "mlp.gate_up_proj"),
+])
+def test_fused_activation_disagreement_precedes_encoding(tmp_path, monkeypatch, leaves, owner):
+    from tessera.metadata import FP8_T2
+
+    names = [BODY + "0." + leaf + ".weight" for leaf in leaves]
+    plan = {name: {"grid": "E4M3", "q256": 1024} for name in names}
+    plan[names[-1]]["activation_contract"] = FP8_T2
+    with pytest.raises(SystemExit, match=rf"fused module .*{owner}.*{FP8_T2}"):
+        _run(tmp_path, monkeypatch, {name: _tensor(64, 256, i) for i, name in enumerate(names)},
+             plan, architecture=FUSED_QKV_ARCHITECTURE)
+    assert not (tmp_path / "out").exists()
