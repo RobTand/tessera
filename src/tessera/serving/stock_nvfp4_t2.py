@@ -130,7 +130,7 @@ def install():
     from .telemetry import emit_route
     from .stock_nvfp4_native import run
     from vllm.config import get_current_vllm_config
-    from vllm.forward_context import get_forward_context
+    from .padding_mask import local_t2_rows, runtime_padding_mask
 
     class Bound(cls):
         is_monolithic = False
@@ -142,9 +142,9 @@ def install():
             if shared_experts is not None:
                 raise ValueError("stock NVFP4 T2 cannot execute shared experts")
             b = self.stock_t2
-            pad = get_forward_context().is_padding
+            pad = runtime_padding_mask(x.shape[0], x.device, local_rows=local_t2_rows(self.moe))
             output = run(x, topk_ids, topk_weights, b.w13, b.w2,
-                          b.no_padding if pad is None else pad[:x.shape[0]], b.calls, b.stages)
+                          b.no_padding if pad is None else pad, b.calls, b.stages)
             launch = b.launch_identity()
             emit_route(layer, kind="routed_moe", policy="stock_nvfp4", symbol=launch["symbol"],
                        decoder=launch["decoder"], contract=launch["activation_contract"],

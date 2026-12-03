@@ -184,6 +184,36 @@ def _drive(monkeypatch, mode, roles=(("weight", 256),), cols=1024, m=32, seed=0,
     return got, want, layer, method, (packed, scale, global_)
 
 
+@pytest.mark.parametrize("two_term", [False, True], ids=["T1", "T2"])
+def test_compile_dense_meta(monkeypatch, two_term):
+    from tessera.metadata import NVFP4_T2
+    from tessera.routed_fused_e2m1 import DenseE2M1Role, DenseE2M1RoleT2
+
+    from torch._dynamo.testing import EagerAndRecordGraphs
+
+    backend = EagerAndRecordGraphs()
+    _install_vllm_stubs(monkeypatch)
+    operator = NVFP4_T2 if two_term else route.ACTIVATION_CONTRACT
+    method = route.build_tessera_nvfp4_method(_scheme(activation_contract=operator), "dense", MODE_RESIDENT)
+    layer = _Layer()
+    method.create_weights(layer, 1024, [256], 1024, 256, torch.bfloat16)
+    t = torch.empty(1, device="meta")
+    role = dict(cols=1024, words=t, codes=t, init=t.expand(1, 1024), has_init=t, plane=t, lut=t,
+                runs=t, desc=t, tile_words=1, slot_words=1)
+    layer.tessera_a4_roles = [DenseE2M1RoleT2(**role, rows=n, weight_global=t) if two_term
+                              else DenseE2M1Role(**role, rows=n, gs=t, ratio=t) for n in (64, 192)]
+    layer.tessera_decoder = "test"
+    run = torch.compile(method.apply, backend=backend, dynamic=True, fullgraph=True)
+    for m in (3, 7):
+        y = run(layer, torch.empty(m, 1024, device="meta"))
+        assert y.shape == (m, 256) and y.dtype == torch.bfloat16
+    graph, = backend.graphs
+    calls = [n.target for n in graph.graph.nodes if isinstance(n.target, torch._ops.OpOverload)
+             and n.target.namespace == "tessera"]
+    name = "fused_window_dense_e2m1_t2" if two_term else "fused_window_dense_e2m1"
+    assert calls == [getattr(torch.ops.tessera, name).default]
+
+
 @requires_cuda
 @pytest.mark.parametrize("mode", [MODE_RESIDENT, MODE_STREAMED])
 def test_the_native_forward_matches_the_stock_product(monkeypatch, mode):
