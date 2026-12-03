@@ -10,6 +10,7 @@ Python.
 """
 
 import errno
+import fcntl
 import hashlib
 import os
 import types
@@ -220,6 +221,24 @@ def test_an_embedded_nul_is_refused_by_name():
 def _stub(**symbols):
     """A stand-in for the loaded library: ``ctypes`` sets attributes on each symbol."""
     return types.SimpleNamespace(**{name: lambda *args, value=value: value for name, value in symbols.items()})
+
+
+def test_dlopen_maps_a_sealed_copy_of_the_verified_bytes(fresh, tmp_path, monkeypatch):
+    lib = tmp_path / "lib.so"
+    lib.write_bytes(b"pinned bytes")
+    seen = []
+
+    def cdll(path):
+        fd = int(path.removeprefix("/proc/self/fd/"))
+        assert path == f"/proc/self/fd/{fd}"
+        seen.append((fcntl.fcntl(fd, fcntl.F_GET_SEALS), os.pread(fd, 64, 0)))
+        return _stub(twr_abi_version=_wire_rs.ABI_VERSION, twr_scale_classes=0)
+
+    monkeypatch.setattr(_wire_rs.ctypes, "CDLL", cdll)
+    _wire_rs.load(str(lib), _pin_of(lib))
+    every = fcntl.F_SEAL_SEAL | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_WRITE
+    assert seen == [(every, b"pinned bytes")]
+    assert os.fstat(_wire_rs._SEALED[-1]).st_size == len(b"pinned bytes")
 
 
 def test_wrong_abi_and_missing_symbols_are_refused(fresh, tmp_path, monkeypatch):

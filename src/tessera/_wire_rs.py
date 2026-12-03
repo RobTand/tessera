@@ -22,8 +22,9 @@ mismatch, a file ``dlopen`` refuses, a wrong ABI, a missing symbol, or a
 configuration that differs from the one the first call saw.  The path is
 walked one component at a time with ``O_NOFOLLOW``; the file is read once
 through that descriptor and hashed, and ``dlopen`` maps a copy of the verified
-bytes from a fresh ``0o700`` directory, so the file cannot be swapped between
-the check and the load.  The first load is serialized by a lock.
+bytes from a ``memfd`` sealed against every write, grow, shrink and further
+seal, so nothing can change the bytes between the check and the load.  The
+first load is serialized by a lock.
 
 With no library configured every function returns ``None`` and the caller runs
 its Python reference, which is also the differential oracle
@@ -42,13 +43,12 @@ is the S6b word census
 from __future__ import annotations
 
 import ctypes
+import fcntl
 import hashlib
 import hmac
 import os
 import re
-import shutil
 import stat
-import tempfile
 import threading
 
 from . import scale_codec
@@ -69,6 +69,9 @@ SCALE_WORDS = 1 << 16
 _SEEN: "tuple | None" = None
 _LOADED: "dict[tuple[str, str], ctypes.CDLL]" = {}
 _LOCK = threading.Lock()
+#: Sealed memfds holding every library loaded so far; append-only, never closed.
+_SEALED: "list[int]" = []
+_SEALS = fcntl.F_SEAL_SEAL | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_WRITE
 
 
 class WireEngineError(RuntimeError):
@@ -150,23 +153,22 @@ def load(path: str, pin: str) -> ctypes.CDLL:
     if not hmac.compare_digest(digest, pin):
         raise WireEngineError(f"TESSERA_WIRE_RS_LIB={path} hashes to {digest}, not the pinned {pin}")
     try:
-        private = tempfile.mkdtemp(prefix="tessera-wire-rs-")
+        sealed = os.memfd_create("tessera-wire-rs", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
     except OSError as exc:
-        raise WireEngineError(f"TESSERA_WIRE_RS_LIB={path}: no private directory for the verified bytes: {exc}") from exc
+        raise WireEngineError(f"TESSERA_WIRE_RS_LIB={path}: no memfd for the verified bytes: {exc}") from exc
     try:
-        copy = os.path.join(private, "libtessera_wire_rs.so")
-        out = os.open(copy, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o500)
-        try:
-            view = memoryview(data)
-            while view:
-                view = view[os.write(out, view):]
-        finally:
-            os.close(out)
-        lib = ctypes.CDLL(copy)
-    except OSError as exc:
-        raise WireEngineError(f"TESSERA_WIRE_RS_LIB={path}: the verified bytes do not load: {exc}") from exc
-    finally:
-        shutil.rmtree(private, ignore_errors=True)
+        with os.fdopen(sealed, "wb", closefd=False) as handle:
+            handle.write(data)
+        fcntl.fcntl(sealed, fcntl.F_ADD_SEALS, _SEALS)
+        lib = ctypes.CDLL(f"/proc/self/fd/{sealed}")
+    except BaseException as exc:
+        os.close(sealed)
+        if isinstance(exc, OSError):
+            raise WireEngineError(f"TESSERA_WIRE_RS_LIB={path}: the verified bytes do not load: {exc}") from exc
+        raise
+    # Held for the life of the process: a closed number could be reused, and glibc
+    # answers a later dlopen of the same "/proc/self/fd/N" name with this library.
+    _SEALED.append(sealed)
     try:
         lib.twr_abi_version.restype = ctypes.c_uint32
         version = lib.twr_abi_version()

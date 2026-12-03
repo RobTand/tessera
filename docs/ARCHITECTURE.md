@@ -664,8 +664,9 @@ mode, `rust` without a library, a library without a well-formed pin, a pin witho
 normalized absolute path (relative, a leading `//`, an empty, `.` or `..` component), a symlink at any component, a
 non-regular file, a digest mismatch, bytes that do not load, a wrong ABI, a missing symbol, or a configuration that
 changed after the first call in the process. The loader opens the path one component at a time with `O_NOFOLLOW`,
-reads the file once through that descriptor, hashes it, and `dlopen`s a copy of the verified bytes from a new `0o700`
-directory. A lock serializes the first load. `WireEngineError` is not a
+reads the file once through that descriptor, hashes it, and `dlopen`s a copy of the verified bytes from a `memfd`
+sealed with `F_SEAL_SEAL`, `F_SEAL_SHRINK`, `F_SEAL_GROW` and `F_SEAL_WRITE`. The process keeps that `memfd` open, so
+glibc cannot match a later `dlopen` of a reused `/proc/self/fd/N` name to it. A lock serializes the first load. `WireEngineError` is not a
 `TesseraError`, so a loader that catches domain refusals cannot absorb it.
 
 **Parity contract.** For a clip exponent outside the engine's exact domain (not an exact `int`, or outside `int32`),
