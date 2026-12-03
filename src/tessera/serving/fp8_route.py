@@ -37,7 +37,7 @@ import torch
 
 from ..alphabet import require_hardware_byte_grid
 from .compile_identity import declared_forward_is_compiled, note_traced_dispatch
-from .scheme import DENSE_WINDOW_FP8_E4M3MMA_T2, DENSE_WINDOW_FP8_T2, MODES
+from .scheme import DENSE_WINDOW_FP8_E4M3MMA_T2, DENSE_WINDOW_FP8_T2, FP8_T2, MODES
 from . import e4m3_prefill
 from .native_window import prepare_dense_native_module
 from .residency import layer_resident_tensors
@@ -480,7 +480,7 @@ def build_tessera_fp8_method(scheme, prefix: str, mode: str):
                     f"{prefix}: the Tessera FP8 module was not prepared "
                     "(tessera_native missing); refusing to fall back to a "
                     "materialised weight path this build no longer wires")
-            if two_term:
+            if layer.tessera_activation_contract == FP8_T2:
                 y = native.apply(x2.contiguous())
             else:
                 a_q, a_scale = native_ops.native_fp8_quant(x2.contiguous())
