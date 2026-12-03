@@ -423,3 +423,120 @@ def test_regdirect_routed_cu_uses_kernel_assert_not_trap():
         assert "CUDA_KERNEL_ASSERT(" in body, f"{name} missing CUDA_KERNEL_ASSERT"
         assert "expert_word0 out of wire bounds" in body, f"{name} missing expert_word0 device assert"
         assert "expert_hist0 out of hist bounds" in body, f"{name} missing expert_hist0 device assert"
+
+
+def _gb10_blocks(rt: int) -> int:
+    return {1: 2, 8: 1, 16: 1}[rt]
+
+
+def test_regdirect_host_constants_match_cuda_source():
+    import re
+    from pathlib import Path
+
+    src = (Path(rr.__file__).resolve().parent / "serving" / "csrc" / "regdirect_routed.cu").read_text()
+    for name, expected in (
+        ("WARPS", rr.WARPS),
+        ("TILE", rr.TILE),
+        ("KSTEP", rr.KSTEP),
+        ("KS_MAX", rr.KS_MAX),
+        ("XKC", rr.PREFILL_XKC),
+    ):
+        match = re.search(rf"constexpr\s+int\s+{name}\s*=\s*([^;]+);", src)
+        assert match is not None, f"missing constexpr {name} in regdirect_routed.cu"
+        expr = match.group(1).strip()
+        if name == "TILE":
+            assert expr == "WARPS * BLOCK_ROWS"
+            block_rows = int(re.search(r"constexpr\s+int\s+BLOCK_ROWS\s*=\s*(\d+);", src).group(1))
+            assert rr.WARPS * block_rows == expected
+            assert 4 * block_rows == rr.SPLIT_GATE_UP_TILE
+        else:
+            assert int(expr) == expected
+    assert "constexpr int THREADS = WARPS * 32;" in src and rr.THREADS == rr.WARPS * 32
+    assert f"constexpr int D = {rr.DECODE_DEPTH};" in src
+    assert "kseg_xs<RR, MODE, RT, SPLIT, XKC, DUMP," in src
+    assert f"static constexpr int SB = {rr.SUPERBLOCK_DECODE} * RT;" in src
+    assert "static constexpr int BLOCKS = SPLIT ? 4 : WARPS;" in src
+    assert "static constexpr int ROWS = BLOCKS * BLOCK_ROWS;" in src
+    assert "constexpr int W0 = PRC < 0 ? 0 : (PRC * 16 * R) / 32;" in src
+    assert "constexpr int W1 = PRC < 0 ? R - 1 : ((PRC + 1) * 16 * R - 1) / 32;" in src
+    assert "RD_PF(0, 8, false) RD_PF(0, 16, true) RD_PF(2, 8, false) RD_PF(2, 16, false)" in src
+
+
+def test_t2_geometry_partial_spill_rt8_to_rt16_crossovers():
+    # Regression pins of the uniform-R4 byte model on GB10 shapes (48 SMs, blocks {1:2, 8:1, 16:1}).
+    # Uniform-R4 model crossovers differ from warm latency by 1-2 tokens at boundaries:
+    # LFM gate/up crosses at M=261 (warm latency 262, cold tok/J 261),
+    # LFM down at M=259 (warm latency 260, warm tok/J 259),
+    # GLM gate/up at M=1174 (warm latency 1176, warm tok/J 1175, cold tok/J 1174),
+    # and GLM down at M=1164 (matches warm latency and tok/J).
+    for m in (256, 257, 260):
+        assert rr.geometry(0, m, 4, 1792, 32, 64, 48, two_term_act=True,
+                           blocks_per_sm=_gb10_blocks).route_tiles == 8
+    for m in (261, 262, 264, 320, 512):
+        g = rr.geometry(0, m, 4, 1792, 32, 64, 48, two_term_act=True, blocks_per_sm=_gb10_blocks)
+        assert (g.route_tiles, g.tiles, g.k_parts) == (16, 1792 // 64, 1)
+
+    for m in (256, 257, 258):
+        assert rr.geometry(2, m, 4, 2048, 32, 28, 48, two_term_act=True,
+                           blocks_per_sm=_gb10_blocks).route_tiles == 8
+    for m in (259, 264, 320, 512):
+        g = rr.geometry(2, m, 4, 2048, 32, 28, 48, two_term_act=True, blocks_per_sm=_gb10_blocks)
+        assert (g.route_tiles, g.tiles, g.k_parts) == (16, 2048 // 128, 1)
+
+    for m in (1152, 1153, 1170, 1173):
+        assert rr.geometry(0, m, 8, 2048, 288, 128, 48, two_term_act=True,
+                           blocks_per_sm=_gb10_blocks).route_tiles == 8
+    for m in (1174, 1176, 1188, 2304):
+        assert rr.geometry(0, m, 8, 2048, 288, 128, 48, two_term_act=True,
+                           blocks_per_sm=_gb10_blocks).route_tiles == 16
+
+    for m in (1152, 1153, 1163):
+        assert rr.geometry(2, m, 8, 4096, 288, 32, 48, two_term_act=True,
+                           blocks_per_sm=_gb10_blocks).route_tiles == 8
+    for m in (1164, 1188, 2304):
+        assert rr.geometry(2, m, 8, 4096, 288, 32, 48, two_term_act=True,
+                           blocks_per_sm=_gb10_blocks).route_tiles == 16
+
+
+def test_t2_prefill_byte_cost_uses_distinct_rt8_and_rt16_occupancies():
+    # At LFM gate/up M=320 (48 SMs), equal occupancy {8:1, 16:1} picks RT16 (grid 48).
+    # Asymmetric occupancy flips the winner and must propagate the selected width's grid.
+    g_rt8_higher = rr.geometry(0, 320, 4, 1792, 32, 64, 48, two_term_act=True,
+                               blocks_per_sm=lambda rt: {1: 2, 8: 2, 16: 1}[rt])
+    assert (g_rt8_higher.route_tiles, g_rt8_higher.grid) == (8, 96)
+    g_rt16_higher = rr.geometry(0, 320, 4, 1792, 32, 64, 48, two_term_act=True,
+                                blocks_per_sm=lambda rt: {1: 2, 8: 1, 16: 2}[rt])
+    assert (g_rt16_higher.route_tiles, g_rt16_higher.grid) == (16, 96)
+
+
+def test_t2_geometry_preserves_decode_boundary_and_route_tiles_is_t1_only():
+    # Decode <= 4*E stays RT=1; 4*E < routes <= 32*E stays RT=8 (preserves tok/J across decode).
+    for mode in (0, 2):
+        g = rr.geometry(mode, 1, 1, 128, 1, 4, 64, two_term_act=True, blocks_per_sm=_gb10_blocks)
+        assert (g.route_tiles, g.superblock, g.k_parts) == (1, 4, 4)
+        g0 = rr.geometry(mode, 0, 1, 128, 1, 4, 64, two_term_act=True, blocks_per_sm=_gb10_blocks)
+        assert (g0.route_tiles, g0.superblock, g0.k_parts) == (1, 4, 1)
+    assert rr.geometry(0, 4, 1, 1024, 1, 128, 48, two_term_act=True, blocks_per_sm=_gb10_blocks).route_tiles == 1
+    assert rr.geometry(0, 5, 1, 1024, 1, 128, 48, two_term_act=True, blocks_per_sm=_gb10_blocks).route_tiles == 8
+    assert rr.geometry(0, 32, 1, 1024, 1, 128, 48, two_term_act=True, blocks_per_sm=_gb10_blocks).route_tiles == 8
+    assert rr.geometry(0, 33, 1, 1024, 1, 128, 48, two_term_act=True, blocks_per_sm=_gb10_blocks).route_tiles == 16
+
+    # Shape-less route_tiles serves single-term activations only; two_term_act fails closed by signature.
+    with pytest.raises(TypeError):
+        rr.route_tiles(257, 4, 32, two_term_act=True)
+
+    # T1 retains its measured rounded-mean rule unchanged.
+    assert rr.route_tiles(8, 1, 1) == 1
+    assert rr.route_tiles(9, 1, 1) == 8
+    assert rr.route_tiles(64, 1, 1) == 8
+    assert rr.route_tiles(65, 1, 1) == 16
+    g_t1 = rr.geometry(0, 9, 1, 1024, 1, 128, 48, two_term_act=False, blocks_per_sm=_gb10_blocks)
+    assert (g_t1.route_tiles, g_t1.superblock, g_t1.k_parts) == (8, 64, 1)
+
+
+@pytest.mark.parametrize("bad_blocks", [0, -1, True])
+@pytest.mark.parametrize("two_term_act,m", [(False, 9), (True, 1), (True, 5), (True, 33)])
+def test_geometry_refuses_invalid_blocks_per_sm(bad_blocks, two_term_act, m):
+    with pytest.raises(GrammarError, match="^blocks_per_sm must"):
+        rr.geometry(0, m, 1, 128, 1, 4, 48, two_term_act=two_term_act,
+                    blocks_per_sm=lambda _rt: bad_blocks)
