@@ -1,6 +1,6 @@
 {
  "default_repo": "RobTand/tessera",
- "generated": "2026-12-03T01:59:44Z",
+ "generated": "2026-12-03T03:34:55Z",
  "repos": {
   "RobTand/prismaquant": {
    "1": {
@@ -20783,13 +20783,85 @@
     "state": "OPEN",
     "title": "#5467 Reuse module-scoped campaign base and drop eager torch import in AURA journal reader"
    },
+   "5675": {
+    "state": "CLOSED",
+    "title": "merge queue: checking #5618 + #5617 + #5614 + #5654 + #5623 + #5624 + #5641 + #5627 together on main (6c0016a)"
+   },
+   "5676": {
+    "state": "OPEN",
+    "title": "Add pq-resource-report-rs: optional Rust engine for the full-engine resource report consumer"
+   },
+   "5677": {
+    "state": "OPEN",
+    "title": "#5467 Prefilter whole-repo scans in test_prismabuild_ban.py"
+   },
+   "5678": {
+    "state": "OPEN",
+    "title": "Add pq-tessera-allocator-rs, an opt-in fail-closed Rust engine for the Tessera allocator"
+   },
+   "5679": {
+    "state": "OPEN",
+    "title": "#5666 Break name_projection, source_format_contracts, and joint_stageb_resources cycle edges"
+   },
    "568": {
     "state": "CLOSED",
     "title": "Price the fp4 route where it could win: sweep M until the device is loaded"
    },
+   "5680": {
+    "state": "OPEN",
+    "title": "Add pq-rate-surface-rs: Rust core for the Tessera rate-surface hot loops"
+   },
+   "5681": {
+    "state": "CLOSED",
+    "title": "merge queue: checking #5618 + #5617 + #5614 + #5654 together on main (6c0016a)"
+   },
+   "5682": {
+    "state": "CLOSED",
+    "title": "merge queue: checking #5618 + #5654 + #5623 + #5624 + #5641 + #5614 + #5627 + #5637 together on main (6c0016a)"
+   },
+   "5683": {
+    "state": "CLOSED",
+    "title": "merge queue: checking #5618 + #5654 + #5623 + #5624 together on main (6c0016a)"
+   },
+   "5684": {
+    "state": "OPEN",
+    "title": "#5467 Trim synthetic fixture dimensions in prepare-ahead and joint-AURA wire tests"
+   },
+   "5685": {
+    "state": "OPEN",
+    "title": "#5467 Reuse staged Stage A split snapshots across tests in test_stage_a_chain_split.py"
+   },
+   "5686": {
+    "state": "OPEN",
+    "title": "#5467 Reuse staged sweep and replay snapshots in test_prefill_frontier_replay.py"
+   },
+   "5687": {
+    "state": "OPEN",
+    "title": "#5467 Reuse campaign base and trim killed-child imports in test_stage_b_streamed_handoff.py"
+   },
+   "5688": {
+    "state": "OPEN",
+    "title": "[P1] Integrate Tessera T=2 two-term activation pricing, serving_plan.v1, and cache retry invariants (#5602 Order 3)"
+   },
+   "5689": {
+    "state": "OPEN",
+    "title": "#5665 Break NVFP4 codec, render levers, batched GPTQ, routed experts, and format registry sub-cycle (85\u219279)"
+   },
    "569": {
     "state": "CLOSED",
     "title": "Let the prefill frontier sweep run on a table whose fixed charge is refused, by reading none of the refused terms"
+   },
+   "5690": {
+    "state": "OPEN",
+    "title": "Add opt-in pq-allocator-core-rs cdylib for the solve_allocation DP (Refs #5660)"
+   },
+   "5691": {
+    "state": "CLOSED",
+    "title": "merge queue: checking #5618 + #5654 together on main (6c0016a)"
+   },
+   "5692": {
+    "state": "OPEN",
+    "title": "merge queue: checking #5618 + #5641 + #5623 + #5624 + #5671 + #5627 + #5614 + #5637 together on main (6c0016a)"
    },
    "57": {
     "state": "CLOSED",
@@ -23754,7 +23826,7 @@
     "title": "[P2] Fold the GLM-5.3 MoE shared-expert add into the routed token sum (opt-in, bitwise)"
    },
    "1235": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Reject tautological tests with the approved static guard"
    },
    "1236": {
@@ -24730,11 +24802,11 @@
     "title": "[P2] Measure actual A8SE TP2 retirement effects and retain the joined acceptance receipt"
    },
    "1455": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Reuse cached-unit verification's parsed container when decoding the accepted wire"
    },
    "1456": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Provide a byte-bound observed-wire digest capability to avoid a second whole-blob hash"
    },
    "1457": {
@@ -24778,7 +24850,7 @@
     "title": "[P2] Complete exact-zero and per-segment packed-stock arithmetic regression controls"
    },
    "1466": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Expose a durable dense-encode handoff for a separate CPU-only cached export"
    },
    "1467": {
@@ -27990,7 +28062,7 @@
     "title": "#2176 Publish frozen T2 activation contract (v72), stock_activation_overrides schema, and cross-ISA v3 device probes"
    },
    "2189": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Promote mainline stock NVFP4 T=2 serving adapter with stage counters and contract v73 stock_activation_overrides entry (Order 4)"
    },
    "219": {
@@ -28018,7 +28090,7 @@
     "title": "merge queue: merged #2174: #1805 Publish allowable_rungs on TESSERA_E2M1_K2 (contract v71) with 15-table GB10 production attestation"
    },
    "2195": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Mainline T2 Order 6C: RDNA zero-fallback two-term FP8 (e4m3_per_row_unfloored_t2) and native HIP quantizer"
    },
    "2196": {
@@ -28034,7 +28106,7 @@
     "title": "#2106 Cap Bazel shard_count at static fixture components and duration-balance collector"
    },
    "2199": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P0] Honor lazy-negative tensors at implicit Triton launches after the NVFP4 comparator returned the opposite sign"
    },
    "22": {
@@ -28062,7 +28134,7 @@
     "title": "merge queue: checking #2198 on master (6acb219), stacked on #2196"
    },
    "2204": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "#2189 Package Stock NVFP4 two-term (T=2) vLLM adapter and publish Contract v73"
    },
    "2205": {
@@ -28134,11 +28206,11 @@
     "title": "[P1] The memory-3 default generators never read the current select bit and waste the terminal decision"
    },
    "2220": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "Parse cached units once and bind observed digests to wire bytes"
    },
    "2221": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "RDNA: native two-term E4M3FN quantizer, zero-fallback paired FP8 regdirect, and lazy-neg guard (#2195)"
    },
    "2222": {
@@ -28154,7 +28226,7 @@
     "title": "Reserve JIT library output atomically and harden build locks (#1161)"
    },
    "2225": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "Add a durable dense-encode handoff with verified shards, routed IDs, and exclusive output claims"
    },
    "2226": {
@@ -28202,11 +28274,11 @@
     "title": "[P1] Bind graph replay to captured rank/owner tuples and harden receipt validation (#1271, #1230)"
    },
    "2236": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P0] Honor lazy-negative tensors (is_neg) at implicit Triton launches (#2199)"
    },
    "2237": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Add SB156 static tautology guard with complete test-tree coverage (#1235)"
    },
    "2238": {
@@ -28214,7 +28286,7 @@
     "title": "[P2] Migrate src/tessera/alphabet.py anchor-forest and blob engine to Rust (tessera-alphabet-rs)"
    },
    "2239": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Migrate src/tessera/_dev/source_dependencies.py AST scanner to Rust (tessera-srcdeps-rs)"
    },
    "224": {
@@ -28222,7 +28294,7 @@
     "title": "[P1] Plane promotion accepts invalid KL/GLM evidence and allows weakening the pinned GLM bar"
    },
    "2240": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P0] Extend explicitly declared vocab-parallel heads to T16 and T4 (Refs #1334)"
    },
    "2241": {
@@ -28242,7 +28314,7 @@
     "title": "merge queue: checking #2214 + #2204 together on master (e827ae2), stacked on #2216"
    },
    "2245": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "Freeze owner-derived T4 coverage manifest and retained-evidence reuse plan (Refs #1468)"
    },
    "2246": {
@@ -28254,7 +28326,7 @@
     "title": "RDNA: unify gfx1151 WMMA cancellation bounds and -0 clause onto shared oracle (#2141)"
    },
    "2248": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P0] Implement opt-in quantized embedding gather without permanent dequantized vocab copy (Refs #1337)"
    },
    "2249": {
@@ -28338,16 +28410,56 @@
     "title": "merge queue: checking #2245 on master (bb86d0d), stacked on 4 pull requests ahead"
    },
    "2267": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "merge queue: checking #2204 + #2251 together on master (bb86d0d)"
    },
    "2268": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "merge queue: checking #2221 on master (bb86d0d), stacked on #2204 and #2251"
+   },
+   "2269": {
+    "state": "CLOSED",
+    "title": "merge queue: checking #2204 + #2251 together on master (bb86d0d)"
    },
    "227": {
     "state": "CLOSED",
     "title": "[P1] Learned-codebook distance cancellation collapses a translated finite point cloud into duplicate codes"
+   },
+   "2270": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #2237, #2220, #2248, #2240: [P1] Add SB156 static tautology guard with complete test-tree coverage (#1235) (+3 more)"
+   },
+   "2271": {
+    "state": "CLOSED",
+    "title": "merge queue: checking #2221 + #2236 + #2245 together on master (c318dfd), stacked on 4 pull requests ahead"
+   },
+   "2272": {
+    "state": "CLOSED",
+    "title": "merge queue: checking #2221 + #2236 + #2245 together on master (c318dfd), stacked on 4 pull requests ahead"
+   },
+   "2273": {
+    "state": "CLOSED",
+    "title": "#2239 Port the repository scan of source_dependencies to Rust (tessera-srcdeps-rs)"
+   },
+   "2274": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #2221: RDNA: native two-term E4M3FN quantizer, zero-fallback paired FP8 regdirect, and lazy-neg guard (#2195)"
+   },
+   "2275": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #2236: [P0] Honor lazy-negative tensors (is_neg) at implicit Triton launches (#2199)"
+   },
+   "2276": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #2245: Freeze owner-derived T4 coverage manifest and retained-evidence reuse plan (Refs #1468)"
+   },
+   "2277": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #2225: Add a durable dense-encode handoff with verified shards, routed IDs, and exclusive output claims"
+   },
+   "2278": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #2273: #2239 Port the repository scan of source_dependencies to Rust (tessera-srcdeps-rs)"
    },
    "228": {
     "state": "CLOSED",

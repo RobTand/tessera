@@ -47,9 +47,6 @@ ts_py_library(
     srcs = [
         "_dev/source_dependencies.py",
     ],
-    data = [
-        "_dev/__init__.py",
-    ],
 )
 
 ts_py_library(

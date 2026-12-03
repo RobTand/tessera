@@ -3395,6 +3395,29 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "t4_code/t4_coverage",
+    srcs = [
+        "t4_code/t4_coverage.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:alphabet",
+        "//src/tessera:export",
+        "//src/tessera:manifest",
+        "//src/tessera:metadata",
+        "//src/tessera:routed_fused",
+        "//src/tessera:rung_allowability",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/dispatch_spec",
+        "//src/tessera:structure",
+        ":t4_code/bench_geometry_e2m1",
+        ":t4_code/t4_fused_qualify",
+        ":t8r_speed/bench_t8r",
+        ":t8r_speed/rung_allowability_table",
+    ],
+)
+
+ts_py_library(
     name = "t4_code/t4_fused_qualify",
     srcs = [
         "t4_code/t4_fused_qualify.py",

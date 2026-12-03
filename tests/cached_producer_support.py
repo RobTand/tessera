@@ -1,6 +1,7 @@
 """Shared cached-unit wires and identities."""
 from __future__ import annotations
 
+from dataclasses import replace
 import hashlib
 import shutil
 import importlib
@@ -10,6 +11,7 @@ import pytest
 import torch
 
 from tessera.alphabet import E4M3_GRID
+from tessera.container import parse, serialize
 from tessera.export import encode_linear
 
 
@@ -40,8 +42,15 @@ def _exporter():
 def encoded():
     weight = torch.randn(DIM, DIM, generator=torch.Generator().manual_seed(183)).bfloat16()
     unit = encode_linear(weight.float(), grid=E4M3_GRID, q256=1024,
-                         name="TESSERA_E4M3_K1_R1024", verify=False)
+                         name=TENSOR, verify=False)
     return weight, unit.blob
+
+
+def with_unit_id(blob, unit_id):
+    """Build a fixture for a different projection with the same payload."""
+    artifact = parse(blob)
+    branch = replace(artifact.manifest.branch, unit_id=unit_id)
+    return serialize(replace(artifact.manifest, branch=branch), artifact.plane_region)
 
 
 def _projection():
