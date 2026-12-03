@@ -64,8 +64,8 @@ from __future__ import annotations
 from typing import Any, Mapping
 
 from ..metadata import (
-    BF16_ACTIVATION_CONTRACT, FP8_ACTIVATION_CONTRACT, NVFP4_ACTIVATION_CONTRACT,
-    TESSERA_FAMILIES, decide_lane_requirements,
+    ACTIVATION_OPERATORS, BF16_ACTIVATION_CONTRACT, FP8_ACTIVATION_CONTRACT, NVFP4_ACTIVATION_CONTRACT, NVFP4_T2,
+    TESSERA_FAMILIES, decide_lane_requirements, module_activation_contract,
 )
 from .dispatch_spec import (
     A4_DENSE_GEMM_SYMBOL, A4_GROUPED_GEMM_SYMBOL,
@@ -805,6 +805,27 @@ def _validate_group(group: Mapping, family: str, target: str, *, byte_field: str
     }
 
 
+def require_activation_execution(declared: Mapping, target: str) -> None:
+    operator = declared["activation_contract"]
+    if operator != ROUTES[declared["family"]]["activation_contract"]:
+        raise ValueError(f"{target}: no {declared['structure']} execution path for activation_contract {operator!r}")
+
+
+def require_full_activation_k(target: str, operator: str, k_sharded: bool) -> None:
+    if k_sharded and ACTIVATION_OPERATORS[operator]["scale_scope"] == "per_term_per_row_full_logical_k":
+        raise ValueError(f"{target}: {operator} requires a full-logical-K TP collective "
+                         "for K-sharded input. This collective is not implemented.")
+
+
+def window_nvfp4_two_term(declared: Mapping, target: str, mode: str) -> bool:
+    if declared["activation_contract"] == NVFP4_T2:
+        if mode != MODE_RESIDENT:
+            raise ValueError(f"{target}: {NVFP4_T2} requires resident weights, got {mode!r}")
+        return True
+    require_activation_execution(declared, target)
+    return False
+
+
 def validate_tessera_scheme(scheme: Mapping, target: str) -> dict:
     """Resolve a declared Tessera scheme without parsing the blob.
 
@@ -830,6 +851,7 @@ def validate_tessera_scheme(scheme: Mapping, target: str) -> dict:
             f"tessera target {target!r}: scheme is missing {missing}; a Tessera scheme "
             "declares its route, grid, body, plane, rate, geometry, byte count and roles")
     declared = _validate_group(scheme, family, target, byte_field="wire_bytes")
+    declared["activation_contract"] = module_activation_contract(family, scheme, target)
     declared["structure"] = structure
     return declared
 
@@ -879,6 +901,7 @@ def validate_tessera_moe_scheme(scheme: Mapping, target: str) -> dict:
             "fused-MoE kernel reads, so a third group names a tile no kernel takes and a "
             "missing one names a tile with no bytes")
     shared = {k: scheme.get(k) for k in ("family", "grid", "body", "plane")}
+    operator = module_activation_contract(family, scheme, target)
     declared_groups: dict[str, dict] = {}
     for name in MOE_GROUPS:
         group = groups[name]
@@ -937,7 +960,7 @@ def validate_tessera_moe_scheme(scheme: Mapping, target: str) -> dict:
                 target=f"{target} class {descriptor['start']}:{descriptor['end']}")
     return {
         "family": family, "structure": STRUCTURE_ROUTED_MOE, "experts": experts,
-        **metadata,
+        **metadata, "activation_contract": operator,
         "source_layout": source_layout,
         "grid": declared_groups["w13"]["grid"], "body": declared_groups["w13"]["body"],
         "plane": declared_groups["w13"]["plane"],
