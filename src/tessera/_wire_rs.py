@@ -71,7 +71,23 @@ _LOADED: "dict[tuple[str, str], ctypes.CDLL]" = {}
 _LOCK = threading.Lock()
 #: Sealed memfds holding every library loaded so far; append-only, never closed.
 _SEALED: "list[int]" = []
-_SEALS = fcntl.F_SEAL_SEAL | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_WRITE
+# linux/memfd.h and linux/fcntl.h: CPython builds can lack os.memfd_create and every seal name.
+_MFD_FLAGS = 0x1 | 0x2  # MFD_CLOEXEC | MFD_ALLOW_SEALING
+_F_ADD_SEALS = 1033
+_SEALS = 0x1 | 0x2 | 0x4 | 0x8  # F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE
+
+if hasattr(os, "memfd_create"):
+    _memfd_create = os.memfd_create
+else:
+    _libc_memfd_create = ctypes.CDLL(None, use_errno=True).memfd_create
+    _libc_memfd_create.argtypes, _libc_memfd_create.restype = (ctypes.c_char_p, ctypes.c_uint), ctypes.c_int
+
+    def _memfd_create(name: str, flags: int) -> int:
+        fd = _libc_memfd_create(name.encode(), flags)
+        if fd < 0:
+            error = ctypes.get_errno()
+            raise OSError(error, f"memfd_create: {os.strerror(error)}")
+        return fd
 
 
 class WireEngineError(RuntimeError):
@@ -153,13 +169,13 @@ def load(path: str, pin: str) -> ctypes.CDLL:
     if not hmac.compare_digest(digest, pin):
         raise WireEngineError(f"TESSERA_WIRE_RS_LIB={path} hashes to {digest}, not the pinned {pin}")
     try:
-        sealed = os.memfd_create("tessera-wire-rs", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+        sealed = _memfd_create("tessera-wire-rs", _MFD_FLAGS)
     except OSError as exc:
         raise WireEngineError(f"TESSERA_WIRE_RS_LIB={path}: no memfd for the verified bytes: {exc}") from exc
     try:
         with os.fdopen(sealed, "wb", closefd=False) as handle:
             handle.write(data)
-        fcntl.fcntl(sealed, fcntl.F_ADD_SEALS, _SEALS)
+        fcntl.fcntl(sealed, _F_ADD_SEALS, _SEALS)
         lib = ctypes.CDLL(f"/proc/self/fd/{sealed}")
     except BaseException as exc:
         os.close(sealed)

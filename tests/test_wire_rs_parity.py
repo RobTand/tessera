@@ -20,6 +20,7 @@ import pytest
 from tessera import _wire_rs, scale_codec
 
 LIB = os.environ.get("TESSERA_WIRE_RS_LIB")
+_F_GET_SEALS = 1034  # linux/fcntl.h; CPython builds can lack the name
 _PIN = "0" * 64
 
 
@@ -232,13 +233,12 @@ def test_dlopen_maps_a_sealed_copy_of_the_verified_bytes(fresh, tmp_path, monkey
     def cdll(path):
         fd = int(path.removeprefix("/proc/self/fd/"))
         assert path == f"/proc/self/fd/{fd}"
-        seen.append((fcntl.fcntl(fd, fcntl.F_GET_SEALS), os.pread(fd, 64, 0)))
+        seen.append((fcntl.fcntl(fd, _F_GET_SEALS), os.pread(fd, 64, 0)))
         return _stub(twr_abi_version=_wire_rs.ABI_VERSION, twr_scale_classes=0)
 
     monkeypatch.setattr(_wire_rs.ctypes, "CDLL", cdll)
     _wire_rs.load(str(lib), _pin_of(lib))
-    every = fcntl.F_SEAL_SEAL | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_WRITE
-    assert seen == [(every, b"pinned bytes")]
+    assert seen == [(0x1 | 0x2 | 0x4 | 0x8, b"pinned bytes")]  # SEAL, SHRINK, GROW, WRITE
     assert os.fstat(_wire_rs._SEALED[-1]).st_size == len(b"pinned bytes")
 
 
