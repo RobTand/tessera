@@ -283,7 +283,7 @@ def test_fanout_is_judged_as_a_count_of_test_to_source_pairs(tessera):
 _PROMOTION = ('serving/route', 'src/staged')
 
 
-def _stage_graph(core, *extra_edges, missing_peer=None):
+def _stage_graph(core, *extra_edges, missing_peer=None, extra_sources=()):
     tests = ('tests/stage', 'tests/route', 'tests/data', 'tests/unrelated')
     edges = {
         *((test, 'src/peer') for test in tests if test != missing_peer),
@@ -295,7 +295,7 @@ def _stage_graph(core, *extra_edges, missing_peer=None):
     }
     # The data test reaches the caller without an import. Only blame sees this path.
     paths = edges | {('tests/data', 'serving/route')}
-    sources = {node for edge in paths for node in edge if not node.startswith('tests/')}
+    sources = {node for edge in paths for node in edge if not node.startswith('tests/')} | set(extra_sources)
 
     def reach(start):
         seen = {start}
@@ -313,9 +313,9 @@ def _stage_graph(core, *extra_edges, missing_peer=None):
 @pytest.mark.parametrize('harness', [False, True], ids=['production', 'experiment-consumer'])
 def test_promote_a_staged_chain_with_a_data_consumer(tessera, harness):
     core = tessera.core
-    before = [('experiments/harness', 'src/staged')] if harness else []
+    before = [('experiments/harness', 'src/staged'), ('experiments/harness', 'src/leaf')] if harness else []
     base = _stage_graph(core, *before)
-    head = _stage_graph(core, *before, _PROMOTION, ('src/helper', 'src/new'), ('src/new', 'src/leaf'))
+    head = _stage_graph(core, *before, _PROMOTION, ('src/helper', 'src/leaf'), ('src/helper', 'src/new'))
     options = {'non_production_sources': tessera.non_production_sources(base, head)} if harness else {}
     baseline = core.baseline_record(base)
     assert core.compare(base, head, baseline, changed_tests=head['reach'], **options) == []
@@ -325,6 +325,55 @@ def test_promote_a_staged_chain_with_a_data_consumer(tessera, harness):
     fraction = '100%' if harness else '75%'
     assert f'1 new sources inherit src fan-out {fraction}' in summary
     assert f'3 staged sources promoted into src fan-out {fraction}' in summary
+
+
+@pytest.mark.parametrize(('entries', 'base_sources', 'bad_edge'), [
+    ((('src/hub', 'lib/shim'),), (), ('lib/shim', 'src/staged')),
+    ((('tools/dummy', 'src/staged'),), (), ('src/staged', 'src/staged_other')),
+    ((('tools/dummy', 'src/staged'),), ('tools/dummy',), ('src/staged', 'src/staged_other')),
+    ((_PROMOTION,), (), ('src/staged', 'src/staged_other')),
+    ((_PROMOTION, ('src/helper', 'src/new')), (), ('src/new', 'src/leaf')),
+    ((_PROMOTION, ('other/route', 'src/leaf')), (), ('src/staged', 'src/staged_other')),
+], ids=['new-shim', 'new-unused-caller', 'existing-unused-caller', 'old-stage-consumer',
+        'new-intermediate', 'unrelated-entry'])
+def test_gained_consumers_must_reach_a_base_importer_of_this_source(tessera, entries, base_sources, bad_edge):
+    core = tessera.core
+    before = [('tests/unrelated', 'lib/peer'), ('tests/stage', 'other/route')]
+    base = _stage_graph(core, *before, extra_sources=base_sources)
+    head = _stage_graph(core, *before, *entries, bad_edge, extra_sources=base_sources)
+    errors = core.compare(base, head, core.baseline_record(base))
+    edge = ' -> '.join(bad_edge)
+    assert any(e.startswith('existing source fanout grew:') and edge in e for e in errors), f'gate accepted {edge}: {errors}'
+    assert any(e.startswith('existing test reach grew:') and edge in e for e in errors)
+    assert bad_edge[1] not in core.promoted_sources(base, head)
+
+
+@pytest.mark.parametrize('diff_source', ['argument', 'measurement', 'accepted-test-edge'])
+def test_summary_reports_only_structural_promotions(tessera, tmp_path, capsys, diff_source):
+    core = tessera.core
+    base = _stage_graph(core)
+    head = _stage_graph(core, _PROMOTION)
+    baseline = core.baseline_record(base)
+    path = tmp_path / 'baseline.json'
+    path.write_text(json.dumps(baseline))
+    changed = ['tests/route']
+    assert core.check(base, head, path, changed_tests=changed) == 0
+    assert '2 staged sources promoted' in capsys.readouterr().out
+
+    options = {}
+    if diff_source == 'accepted-test-edge':
+        head['edge_groups']['test_to_test'] = [' -> '.join(_PROMOTION)]
+        options['test_to_test'] = 'reach'
+    elif diff_source == 'measurement':
+        head['edge_diff'] = core.diff_edges(base, base)
+    else:
+        head['edge_diff'] = core.diff_edges(base, head)
+        options['edge_diff'] = core.diff_edges(base, base)
+    assert core.check(base, head, path, changed_tests=changed, **options) == 1
+    output = capsys.readouterr()
+    assert 'tests/route reach 4 exceeds budget 2' in output.err
+    assert 'staged sources promoted' not in output.out
+    assert core.summary(base, head, baseline['reach_budget'], **options) == output.out.strip()
 
 
 @pytest.mark.parametrize(('bad_edge', 'other_edges', 'promoted'), [
