@@ -619,6 +619,12 @@ def test_lazy_negative_fp8_scales_and_uint8_passthrough(rd, monkeypatch):
     rd.dense(replace(wire, words=wire.words._neg_view()), x._neg_view(), s_fp8.view(torch.uint8)._neg_view())
     assert calls[-1][0][0].is_neg() and calls[-1][1][0].is_neg() and calls[-1][1][1].is_neg()
 
+    # All-zero shared table bank would pass torch.equal under _neg_view() unless rejected at pack time.
+    zero_unit = replace(unit, codes=torch.zeros_like(unit.codes))
+    zero_wire = rd.repack_a4_unit(zero_unit)
+    with pytest.raises(GrammarError, match="negative view"):
+        rd.repack_a4_unit(zero_unit, tables=zero_wire.tables._neg_view())
+
 
 def test_native_refuses_lazy_negative_views_on_rdna(rd):
     torch = live()

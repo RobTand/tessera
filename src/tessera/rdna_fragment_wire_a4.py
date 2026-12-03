@@ -160,6 +160,8 @@ def _physical_tables(stack, tables, device, table_experts, tables_per_expert):
     if tables is not None:
         if tables.device != device:
             raise GrammarError(f"shared tables must already be on device {device}")
+        if tables.is_neg():
+            raise GrammarError("shared tables must not be a negative view")
         tables = table_view(tables, e, p, stack[0][0].window_bits)
         if tables.untyped_storage().nbytes() != tables.nbytes:
             raise GrammarError("shared tables must occupy their full backing allocation")

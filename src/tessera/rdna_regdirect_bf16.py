@@ -7,6 +7,7 @@ from operator import index
 from typing import TYPE_CHECKING
 
 from .errors import GrammarError
+from .rdna_quant import _resolve_neg
 
 if TYPE_CHECKING:
     import torch
@@ -51,7 +52,6 @@ def _same_words(a, b):
     if isinstance(a, bytes) and isinstance(b, bytes):
         return a == b
     import torch
-    from .rdna_quant import _resolve_neg
     return torch.equal(_resolve_neg(a).view(torch.int16), _resolve_neg(b).to(a.device).view(torch.int16))
 
 
@@ -119,7 +119,6 @@ def prepared_bytes(*stacks):
 
 def _pack_tables(experts, device, shared, table_experts, tables_per_expert):
     import torch
-    from .rdna_quant import _resolve_neg
 
     tables = [[_resolve_neg(u.table).view(torch.bfloat16) for u in pair] for pair in experts]
     e, p = len(tables), len(tables[0])
@@ -237,8 +236,6 @@ def dump(weight):
     import torch
     from .rdna_fragment_wire import decode_rdna_fragment
 
-    from .rdna_quant import _resolve_neg
-
     w, tab = weight.wire, weight.tables
     e, p, g = _weight_shape(weight)
     if w.words.device.type == "cpu":
@@ -333,7 +330,6 @@ def _project(x, weight, p, routing, mode, limit, mul_weight):
                 raise GrammarError(f"{name} requires contiguous {dtype} [{length}] on the activation device")
     if count > 2**31-1 or x.dtype != torch.bfloat16 or not x.is_contiguous() or x.shape != (m, 16*g):
         raise GrammarError("activations must be contiguous BF16 [M,K] with matching rows and columns")
-    from .rdna_quant import _resolve_neg
     if routing is not None and mul_weight:
         routes[-1] = _resolve_neg(routes[-1])
     ext = _extension(x)
@@ -372,8 +368,6 @@ def token_sum(routed, top_k, *, shared=None):
     if shared is not None and (shared.shape != shape or shared.dtype != routed.dtype
                                or shared.device != routed.device or not shared.is_contiguous()):
         raise GrammarError("shared must be contiguous BF16 [tokens, width] on the routed device")
-    from .rdna_quant import _resolve_neg
-
     ext = _extension(routed)
     out = routed.new_empty(shape)
     ext.reduce(_resolve_neg(routed), () if shared is None else (_resolve_neg(shared),), out, top_k)

@@ -40,8 +40,11 @@ For uniform R, this adds 1/(16R) of the body bytes.
 `prepared_bytes` counts each backing allocation once. Preparation verifies all tile predecessors.
 It checks a supplied `table=` against the composed table byte for byte.
 It retains an exact-size allocation by reference and copies a view backed by a larger allocation.
-Native RDNA window (`prepare`, `project`, `token_sum`) and register-direct (`run`, `reduce` across W4A8, W4A4, and W4A16) C++/HIP entry points refuse PyTorch lazy-negative views (`is_neg()`) on all input, routing, shared, and output buffers before launch or empty-batch early returns.
-Their Python wrappers materialize contiguous floating-point lazy-negative inputs through `tessera.rdna_quant._resolve_neg` (flipping sign bit `0x80` on `float8_e4m3fn`), while refusing negative shared tables and passing non-floating-point or non-contiguous negative views through to native refusal rather than two's-complement mangling packed bytes.
+Native RDNA window and register-direct entry points refuse every lazy-negative view (`is_neg()`) before launch or empty-batch return.
+Window `prepare_window` refuses every negative plane, including E4M3 `native` and `codes_of_state`.
+BF16 and A4 repacking refuse a negative shared table bank; BF16 repacking resolves a negative unit table.
+Projection, dump, and token-sum wrappers resolve contiguous floating-point negative views via `tessera.rdna_quant._resolve_neg`, flipping bit `0x80` on `float8_e4m3fn`.
+Non-floating-point and non-contiguous negative views pass through unchanged and fail at the native boundary.
 
 Four wave32 waves compute 64 output columns in K steps of 16 for every batch size.
 Each wave reads adjacent wire words. Wave shuffles supply the two words for each lookup.

@@ -691,12 +691,13 @@ def test_lazy_negative_inputs_reach_native(monkeypatch, case):
         assert not calls[0][0].is_neg() and torch.equal(calls[0][0].view(torch.uint8), (-routed).view(torch.uint8))
         assert not calls[0][2].is_neg() and torch.equal(calls[0][2].view(torch.uint8), (-shared).view(torch.uint8))
     elif case == "e2m1_uint8_passthrough":
-        # Non-floating-point packed bytes must stay flagged so C++ refuses them instead of two's-complement mangling.
+        # Boundary guard: non-floating-point packed bytes must stay flagged so C++ refuses them instead of two's-complement mangling.
         x = torch.full((1, 8), 0x22, dtype=torch.uint8)
         s = torch.full((1, 1), 0x38, dtype=torch.uint8)
         w.dense(x._neg_view(), w.Window(2, None), a_scale=s._neg_view())
         assert calls[0][0].is_neg() and calls[0][3].is_neg()
     else:
+        # Boundary guard: non-contiguous negative views must stay uncloned so C++ refuses them.
         src = torch.arange(32, dtype=torch.bfloat16).reshape(2, 16).t()
         assert not src.is_contiguous()
         w.dense(src._neg_view(), w.Window(0, None))
