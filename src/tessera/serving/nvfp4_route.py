@@ -17,6 +17,7 @@ from typing import Optional
 
 import torch
 
+from .short_conv_profile import install_short_conv_profile_output
 from .scheme import MODES
 from .residency import layer_resident_tensors
 from ..kernel_a4 import a4_quantize_activation
@@ -189,7 +190,9 @@ def build_tessera_nvfp4_method(scheme, prefix: str, mode: str):
                 DENSE_WINDOW_NVFP4_T2 if two_term else (GEMM_SYMBOL, DECODER_NATIVE_FUSED_WINDOW_DENSE_E2M1))
             layer.tessera_roles = [name for name, _wire in members]
             del layer.wire_bytes
-            if not two_term:
+            if two_term:
+                install_short_conv_profile_output()
+            else:
                 del layer.trellis_input_global_scale
 
         # -- residency declaration (#580) -------------------------------
