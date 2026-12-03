@@ -369,6 +369,6 @@ def test_route_record_names_the_family_mode_contract_and_decoder(monkeypatch, fu
         assert (rec["symbol"], rec["decoder"]) in (route.DENSE_FUSED_LAUNCH, route.DENSE_FUSED_MMA_E4M3_LAUNCH)
     else:
         assert rec["symbol"] == WINDOW_GEMM_SYMBOL == "tessera::window_gemm_dense"
-        assert (rec["symbol"], rec["decoder"]) == route.DENSE_LAUNCH
-        assert rec["decoder"] == telemetry.DECODER_NATIVE_WINDOW_GEMM
+        assert rec["decoder"] == (telemetry.DECODER_NATIVE_WINDOW_GEMM_F16 if torch.cuda.get_device_capability() < (8, 9)
+                                  else telemetry.DECODER_NATIVE_WINDOW_GEMM)
     assert rec["decoder"] in telemetry.DECODERS

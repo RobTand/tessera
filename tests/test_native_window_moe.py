@@ -236,3 +236,16 @@ def test_native_window_moe_call_captures_in_a_graph():
         out = prepared(x, ids, rw)
     graph.replay()
     assert torch.equal(out, y)
+
+
+@pytest.mark.parametrize("cap,suffix", [((8, 6), "_f16"), ((8, 9), ""), ((9, 0), ""), ((12, 1), "")])
+def test_compact_e4m3_stamp(monkeypatch, cap, suffix):
+    from types import SimpleNamespace
+
+    device = torch.device("cuda:1")
+    monkeypatch.setattr(torch.version, "hip", None)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", {device: cap}.__getitem__)
+    down = SimpleNamespace(family="e4m3", device=device)
+    adapter = nwm.NativeWindowMoE(None, None, None, down)
+    assert adapter.launch_pair == ("tessera.native_window_moe.NativeWindowMoE.__call__",
+                                   "native_window_moe_compact" + suffix)

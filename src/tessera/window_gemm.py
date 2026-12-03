@@ -56,6 +56,7 @@ import triton.language as tl
 from .errors import GrammarError
 from .kernel_buffers import require_kernel_buffers
 from .kernel_window_gemv import WindowGemvUnit
+from .serving.backend import uses_fp16_e4m3_operands
 from .window_geometry import MIN_BLOCK, TILE_ROWS, require_block_sizes
 
 __all__ = [
@@ -63,38 +64,13 @@ __all__ = [
     "prepare_window_gemm",
     "PreparedWindowGemm",
     "MIN_BLOCK",
-    "FP8_NATIVE_MIN_CAPABILITY",
     "uses_fp16_e4m3_operands",
     "e4m3_to_fp16_table",
     "e4m3_fp16_lut",
     "require_runs_and_perm",
 ]
 
-from .serving.backend import E4M3_MMA_MIN_CAPABILITY as FP8_NATIVE_MIN_CAPABILITY
-
 _E4M3_FP16_LUT_CACHE: dict[torch.device, torch.Tensor] = {}
-
-
-def uses_fp16_e4m3_operands(device: "torch.device | str | None") -> bool:
-    """Whether E4M3 Triton window kernels widen E4M3FN operands to FP16 on ``device``.
-
-    Returns ``True`` only on NVIDIA CUDA devices with compute capability below
-    ``(8, 9)`` (such as Ampere ``sm_80`` / ``sm_86``), where Triton rejects
-    ``tl.float8e4nv``.  Returns ``False`` on ``sm_89+`` (Ada, Hopper, Blackwell),
-    on ROCm/HIP (never queries ``get_device_capability`` on HIP, whose tuple
-    collides with NVIDIA), and on non-CUDA devices (``cpu``, ``meta``).
-    """
-    if device is None:
-        return False
-    dev = device if isinstance(device, torch.device) else torch.device(device)
-    if dev.type != "cuda":
-        return False
-    from .serving.backend import backend
-
-    if backend(torch) != "cuda":
-        return False
-    major, minor = torch.cuda.get_device_capability(dev)
-    return (int(major), int(minor)) < FP8_NATIVE_MIN_CAPABILITY
 
 
 def e4m3_to_fp16_table(device: "torch.device | str | None" = None) -> torch.Tensor:
