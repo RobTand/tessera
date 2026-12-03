@@ -1,14 +1,16 @@
 """Use IMG-N's router and row-major expert weights via GPU-routed multi-term NVFP4 on GB10."""
 import atexit
+from functools import wraps
+from types import MethodType
 import json
 import os
 import socket
 import threading
 
 import torch
-from tessera.multi_term_nvfp4 import _activation, nvfp4_multi_term_routed_moe
+from tessera.multi_term_nvfp4 import nvfp4_multi_term_routed_moe
+from tessera.serving import stock_nvfp4_t2
 from vllm.forward_context import get_forward_context
-from vllm.model_executor.layers.mamba.short_conv import ShortConv
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4a4_nvfp4 import (
     CompressedTensorsW4A4Nvfp4MoEMethod,
 )
@@ -78,82 +80,34 @@ def install(terms):
                 pass
         atexit.register(_dump_final)
 
+    cls = CompressedTensorsW4A4Nvfp4MoEMethod
+    if not stock_nvfp4_t2.install():
+        raise RuntimeError("NVFP4 experiment requires the inspected stock adapter")
+    original = cls.process_weights_after_loading
+
+    def apply_t1(self, layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input):
+        if shared_experts is not None:
+            raise ValueError("T1 control requires separate routed experts")
+        pad = get_forward_context().is_padding
+        return nvfp4_multi_term_routed_moe(
+            x, topk_ids, topk_weights, self.stock_t2.w13, self.stock_t2.w2, 1,
+            is_padding=None if pad is None else pad[:x.shape[0]], call_counter=self.stock_t2.calls)
+
+    @wraps(original)
     def loaded(self, layer):
-        act = getattr(layer, "activation", None)
-        act_name = act.value if hasattr(act, "value") else act
-        _activation(act_name)
-        for attr in ("swiglu_alpha", "swiglu_beta", "swiglu_limit"):
-            if getattr(layer, attr, None) is not None:
-                raise ValueError(f"unsupported non-default {attr}={getattr(layer, attr)!r}")
-        if not torch.equal(layer.w13_weight_global_scale[:, 0], layer.w13_weight_global_scale[:, 1]):
-            raise ValueError("w1 and w3 need a shared scale")
-        for name in ("w13", "w2"):
-            setattr(layer, name + "_weight", getattr(layer, name + "_weight_packed").contiguous())
-            delattr(layer, name + "_weight_packed")
-            scale = getattr(layer, name + "_weight_global_scale")
-            if name == "w13":
-                scale = scale[:, 0]
-            setattr(layer, name + "_weight_scale_2", scale.reciprocal().contiguous())
-        layer._tessera_w13 = (
-            layer.w13_weight,
-            layer.w13_weight_scale.view(torch.uint8).contiguous(),
-            layer.w13_weight_scale_2,
-        )
-        layer._tessera_w2 = (
-            layer.w2_weight,
-            layer.w2_weight_scale.view(torch.uint8).contiguous(),
-            layer.w2_weight_scale_2,
-        )
-        dev = layer.w13_weight.device
+        original(self, layer)
+        binding = getattr(self, "stock_t2", None)
+        if binding is None:
+            raise ValueError(f"{layer.layer_name} is outside the inspected NVFP4 experiment scope")
+        dev = binding.w13[0].device
+        binding.calls = torch.zeros(4, dtype=torch.int64, device=dev)
+        if terms == 1:
+            self.apply = MethodType(apply_t1, self)
         device_holder[0] = dev
-        counter = torch.zeros(4, dtype=torch.int64, device=dev)
-        layer._tessera_counter = counter
         with _LOCK:
-            layer_name = getattr(layer, "layer_name", f"layer-{len(_COUNTERS)}")
-            _COUNTERS[layer_name] = counter
-            _META["terms"] = terms
-            _META["activation"] = act_name
+            _COUNTERS[layer.layer_name] = binding.calls
+            _META.update(terms=terms, activation="silu")
         if sock_path:
             _start_counter_server(sock_path, dev)
 
-    def apply(self, layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input):
-        if shared_experts is not None or layer.apply_router_weight_on_input or layer.use_ep:
-            raise ValueError("this experiment requires single-device LFM experts")
-        ctx = get_forward_context()
-        ip = getattr(ctx, "is_padding", None)
-        is_padding = ip if isinstance(ip, torch.Tensor) else None
-        return nvfp4_multi_term_routed_moe(
-            x.contiguous(),
-            topk_ids.contiguous(),
-            topk_weights.contiguous(),
-            layer._tessera_w13,
-            layer._tessera_w2,
-            terms,
-            is_padding=is_padding,
-            activation="silu",
-            call_counter=layer._tessera_counter,
-        )
-
-    cls = CompressedTensorsW4A4Nvfp4MoEMethod
     cls.process_weights_after_loading = loaded
-    cls.is_monolithic = property(lambda self: False)
-    cls.get_fused_moe_quant_config = lambda self, layer: None
-    cls.apply = apply
-
-    # Upstream vLLM ShortConv.forward_cuda (short_conv.py:253-258) computes
-    # contextualized_states when attn_metadata is None (is_profile=True during
-    # profile_run and flashinfer_autotune) and returns it without writing the
-    # in-place `output` buffer, leaving torch.empty_like(hidden_states)
-    # uninitialized while is_padding is False. Copy that finite result into
-    # `output` on the profile-only path while keeping active tokens fail-closed.
-    if not getattr(ShortConv.forward_cuda, "_tessera_profile_copy_patched", False):
-        orig_short_conv = ShortConv.forward_cuda
-
-        def _short_conv_forward_cuda(self, hidden_states, output):
-            res = orig_short_conv(self, hidden_states, output)
-            if res is not None:
-                output.copy_(res)
-            return res
-
-        _short_conv_forward_cuda._tessera_profile_copy_patched = True
-        ShortConv.forward_cuda = _short_conv_forward_cuda
