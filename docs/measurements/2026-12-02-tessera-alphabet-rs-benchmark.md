@@ -236,3 +236,65 @@ children `1386c2ee…` and `c3d528aa…`: `bazelExitCode` OK and SUCCESS, `--noc
 (parents `c2adf7ea`, `b6814c93` and `66be8bac`). Every failure there was resolved later: `test_issue_refs` by the
 snapshot refresh, and the serving pair by this change. The full 1100-target population has not run at
 `476c458f`.
+
+## Addendum 2026-12-03 (2): review R9 v1 changes, at `aa479aae17abcf4253edff5637a977db0da53494`
+
+The changes after `da778a1b` follow the review findings:
+- `cargo fmt`;
+- outputs written through `MaybeUninit`;
+- a validated engine slot, scoped per context;
+- integers declined that the ABI cannot carry;
+- a load path with one cleanup per descriptor, a NUL refusal, a sealed memfd, and a libc `memfd_create` for builds
+  without `os.memfd_create`.
+
+The release cdylib now has sha256 `ab3b20c4fe836ebe381c75f7a5ebf3a25644e8cc062aa43f47460c06369279c4`.
+
+### Run 4: the previous engine against the new one (Flux `f64y73vZgLf`, `Cpus_allowed_list: 5-6,45-46`, window 1796268717–1796268830)
+
+The run has three arms in one window: `master` (`253b5fdc`, no engine), `prev` (`da778a1b` with its own cdylib
+`9ed09e04…`) and `new` (`134b5366` with `ab3b20c4…`; the later commits change no code). Both engine arms opt in
+with `enable()`, so their `import` row includes the pinned load. Medians of 5 fresh processes, CPython 3.12.11:
+
+| Workload | Wall master (s) | Wall prev (s) | Wall new (s) | new / prev | prev runs (s) | new runs (s) |
+|---|---|---|---|---|---|---|
+| `import` (+ `enable()` for prev, new) | 0.2476 | 0.2333 | 0.2145 | 0.919 | 0.2189–0.2555 | 0.2100–0.3006 |
+| `build_forest`, default source | 5.2730 | 1.0225 | 0.9846 | 0.963 | 0.9917–1.0574 | 0.9406–0.9912 |
+| `build_forest`, `linear_encoding` call shape | 8.0524 | 0.6688 | 0.6281 | 0.939 | 0.6339–0.6961 | 0.6197–0.6781 |
+| `lloyd_max_grid(16)` | 1.2733 | 0.1994 | 0.2048 | 1.027 | 0.1987–0.2020 | 0.2040–0.2094 |
+| `grid_digest` of an unregistered BF16 copy | 0.0363 | 0.0195 | 0.0193 | 0.994 | 0.0192–0.0208 | 0.0191–0.0198 |
+
+On the forest builds, the new engine's runs are at or below the previous engine's. On `lloyd_max_grid(16)`, every new
+run (0.2040–0.2094 s) is above every previous run (0.1987–0.2020 s). The medians differ by 5.4 ms (2.7%), and this run does
+not explain it. The CPU times are in `bench.json` of the job. Speed-ups against master in this
+window: 5.4x, 12.8x and 6.2x.
+
+Netdata for this window is in `2026-12-02-tessera-alphabet-rs-netdata-run4/`, one untruncated JSON file per chart.
+The intervals match run 3: 1 s points for `system.cpu`, `system.ram`, `system.io` and `system.processes` (114
+points), 2 s for the three pressure charts (57), and 5 s for `system.load` (23).
+
+| Chart | Mean | Min | Max |
+|---|---|---|---|
+| `system.cpu`, busy % (sum of all dimensions) | 66.0 | 28.7 | 92.7 |
+| `system.cpu`, iowait % | 3.15 | 0.50 | 15.46 |
+| `system.load`, load1 (80 hardware threads) | 103.35 | 68.25 | 133.88 |
+| `system.cpu_some_pressure`, some 10 s % | 4.81 | 0.12 | 12.11 |
+| `system.io_some_pressure`, some 10 s % | 3.99 | 2.19 | 5.68 |
+| `system.memory_some_pressure`, some 10 s % | 0.28 | 0.00 | 0.99 |
+| `system.processes`, running | 58.86 | 22 | 132 |
+| `system.ram`, free MiB | 171540 | 167782 | 177776 |
+
+### Receipts at `134b5366` (code) and `aa479aae` (BUILD order)
+
+| Run | Result |
+|---|---|
+| Flux `f64rNcfHmrw`, CPython 3.12.11, engine loaded | `cargo fmt --check`, `cargo build --release --locked`, `cargo clippy --all-targets -- -D warnings`, `cargo test --locked` and `--release` (9 each) pass; pytest 282 passed, 1 skipped ("this CPython build has no os.memfd_create; the libc case covers it") over parity, loader, engine slot, `test_serving_native_extensions`, `test_collection_probe`, `test_issue_refs` and `test_audit_doc_claims` |
+| Flux `f64rNjznDju`, CPython 3.14.4 | 166 passed, 0 skipped (parity, loader, engine slot; both memfd paths) |
+| Flux `f64oWvXFEb9`, RED: these tests against `da778a1b` with its own engine | 10 failed, 6 errors: the engine-slot file does not import (`ENGINE_METHODS`); NUL and non-`str` requests, the interrupted walk, the file copy and the sealed memfd fail in the loader file; the size_t and uint32 cases reach the old ABI in the parity file. One of the 10 failures, a `bool-size` case, was
+invalid: the reference raises for it on any code. `134b5366` replaced it |
+| Flux `f64oWvXFEb9`, RED: `cargo fmt --check` on `da778a1b` | exit 1, `Diff in …/src/engine.rs:118` |
+| Flux `f64oMAEwZRq` and `f64oQzsuhyH`, at `e8b46ec9` | 16 errors and an aborted engine-on suite: `AttributeError: module 'fcntl' has no attribute 'F_SEAL_SEAL'` on the 3.12 build, fixed in `8d76bd80` |
+| Flux `f64rU8TQrZ5`, suites with the engine loaded (110 files, `git clone`, `-n 8`) | 2262 passed, 25 failed, 917 skipped, 9 errors; source identity verified at `134b5366`; `cuda_surface.executed` 0; nothing uncollected. Every failure also fails with the engine unset or on master: the earlier 33 (`triton`), and `test_compact_loader`'s two (`f64xqDztMMZ` engine unset, `f64xqP5BxPy` master `6bc74373`, identical) |
+| Flux `f64wZxceta3`, merged with master `6bc74373` | `build_files.py --check` and `graph_impact_tessera.py check` pass on the committed tree before any regeneration; the generator then changes nothing; SCC max 1 → 1 |
+| BuildBuddy parent `2afc37d7` at `134b5366` | "Executed 36 out of 36 tests: 36 tests pass" (both lanes of parity, loader, engine slot, serving-native, collection-probe, issue-refs, doc-claims, byte-baseline audit, and the alphabet, digest-cache, graph-impact, fit-caps, payload-grid, k-tuple, forest-roster, E4M3-ladder and hardware-byte files) |
+
+The crate mutants were not rerun after `cargo fmt` moved their match strings.
