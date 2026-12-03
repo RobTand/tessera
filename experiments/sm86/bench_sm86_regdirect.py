@@ -155,11 +155,7 @@ def main():
                 logical += scale.nbytes
             low_rows = 0
             if extra:
-                positions = rd.residual_positions(routing, ids.numel())
-                low_rows = len(positions)
-                if mode == 0:
-                    sorted_routes = ids.flatten().argsort(stable=True)
-                    low_rows = len({int(sorted_routes[pos]) // top_k for pos in positions})
+                low_rows = arows
                 logical += low_rows * (k * values.element_size() + scale.element_size())
             warm_us, cold_us = statistics.median(warm), statistics.median(cold)
             result = dict(direction=direction, mode=mode, m=m, a_mode=a_mode, active_experts=active, low_rows=low_rows, logical_bytes=logical,

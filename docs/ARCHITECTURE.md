@@ -514,7 +514,9 @@ The contract history records this change as the assigned version 61. This reques
 Re-stamped 2026-10-07 for shared window geometry in the offline planner (#1037), against base `19275e1e5`.
 `tessera.residency_plan` computes rank-local peaks from concrete tensor shapes, data types, placements, and allocation lifetimes.
 It includes explicit copies, padded shards, temporary buffers, and rank reserves.
-Native dense and routed layouts reuse the existing `serving_parts` byte accountant.
+Native dense and routed layouts use the `serving_parts` byte accountant with `backend="cuda"` by default.
+The planner reads an optional `backend` from each native allocation's `storage` object.
+The byte accountant accepts only the exact string `cuda`. The planner reports invalid values at the allocation's `storage.backend` field.
 A routed projection declares its native `table_dtype` and includes composed tables, run pairs and block descriptors.
 Raw grid, permutation and offset planes have no retained native charge.
 Stack inverse maps and class counters use separate inventory allocations, once per stack.
@@ -724,6 +726,9 @@ E4M3 callers select `e4m3_per_row_unfloored_t2` by supplying both `x_lo` and `a_
 Every eight MMA columns hold four high terms and their four low terms.
 An item covers up to 4, 8 or 16 routes at RT = 1, 2 or 4.
 Dense and expert-sorted batches use both terms for every active route, including tails.
+Routed eager calls build the paired route table on first use. If the paired tile width differs,
+CUDA graph capture requires a prepared table. `routes(..., paired=True)` prepares it.
+The native launch and capacity query refuse paired FP16 and require FP16 for `single_ks`.
 Both terms read the same decoded weights. Split-K stores two FP32 planes per projection and reduces each in split order.
 The epilogue multiplies the high dot by its row scale, then adds the scaled low dot with one FP32 FMA.
 A finite zero low contribution preserves the sign of the scaled high dot.

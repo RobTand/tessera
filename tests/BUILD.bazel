@@ -16567,7 +16567,6 @@ ts_py_test(
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-        "--deselect=tests/test_plan_from_layer_config.py::test_the_unit_table_carries_the_shape_the_rate_was_charged_on",
     ],
     timeout = "moderate",
 )
@@ -17454,9 +17453,6 @@ ts_py_test(
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-        "--deselect=tests/test_projection_smoke.py::test_cpu_dry_run_reads_and_refuses_bad_tensor_bytes[width]",
-        "--deselect=tests/test_projection_smoke.py::test_cpu_dry_run_reads_and_refuses_bad_tensor_bytes[dtype]",
-        "--deselect=tests/test_projection_smoke.py::test_cpu_dry_run_reads_and_refuses_bad_tensor_bytes[bias]",
     ],
     timeout = "moderate",
 )
