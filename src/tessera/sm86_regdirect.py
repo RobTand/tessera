@@ -14,7 +14,7 @@ import torch
 
 from .regdirect_routed import GROUPS, TABLES, TILE, KSTEP, SUPPORTED_RATES as SM86_RATES, validate_kperm, validate_rate_offsets
 from .serving.backend import backend, ensure_toolchain_on_path, offload_flags, platform_token, probed_platform_token
-from .serving.ext import GUARDED_BUILD_SUFFIX, jit_build_directory
+from .serving.ext import GUARDED_BUILD_SUFFIX, jit_build_directory, refuse_build
 
 _WEIGHT = ("wire", "expert_word0", "hist", "expert_hist0", "rate", "kperm", "table", "wscale")
 
@@ -214,8 +214,9 @@ class _Params(ctypes.Structure):
 def _library(token):
     from torch.utils.cpp_extension import _get_build_directory, load
 
-    ensure_toolchain_on_path(torch)
     name = "tessera_sm86_regdirect_" + token
+    refuse_build(name)
+    ensure_toolchain_on_path(torch)
     build = _get_build_directory(name, False) + GUARDED_BUILD_SUFFIX
     source = Path(__file__).parent / "serving/csrc/sm86_regdirect.cu"
     with jit_build_directory(build) as build:
