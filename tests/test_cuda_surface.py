@@ -458,6 +458,31 @@ def test_a_box_artifact_skip_is_declared_not_pattern_matched(tmp_path):
     assert "TESSERA_RUNS_DIR" in reason and "no-such-checkpoint-anywhere" in reason
 
 
+@pytest.mark.parametrize("destination", ["outside", "absolute", "relative", "symlink"])
+def test_surface_json_requires_an_out_of_checkout_path(tmp_path, destination):
+    probe = tmp_path / "test_probe.py"
+    probe.write_text("def test_probe(): pass\n")
+    surface = tmp_path / "surface.json"
+    args = [str(probe), "-p", "conftest"]
+    if destination != "outside":
+        link = tmp_path / "checkout"
+        link.symlink_to(ROOT, target_is_directory=True)
+        surface = {"absolute": ROOT / surface.name, "relative": Path(surface.name),
+                   "symlink": link / surface.name}[destination]
+        # Disable publication so the unfixed child cannot write to the checkout.
+        args += ["-p", "no:terminal"]
+
+    result = _run([*args, "--surface-json", str(surface)],
+                  CUDA_VISIBLE_DEVICES="", TESSERA_STRICT_CUDA="")
+    if destination == "outside":
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert surface.is_file()
+    else:
+        assert result.returncode == pytest.ExitCode.USAGE_ERROR, result.stdout + result.stderr
+        assert "--surface-json" in result.stderr
+        assert str(ROOT) in result.stderr
+
+
 def test_the_population_is_published_as_a_table_not_scraped(tmp_path):
     """A receipt reads the run's own table, never a rendering of it.
 
@@ -764,6 +789,8 @@ def test_a_worker_whose_final_identity_refuses_is_not_reported_as_agreeing(tmp_p
     # one run cannot be quoted against each other.
     assert share["verification"] == "unknown", share
     assert share["sha256"] is None, share
+    assert share["reason"] in identity["workers"]["gw0"], identity
+    assert share["reason"] in identity["reason"], identity
 
 
 def test_a_worker_that_reports_only_its_entry_seed_is_refused_by_name(tmp_path):
