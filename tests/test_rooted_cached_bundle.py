@@ -79,7 +79,7 @@ def mixed_producer_inputs(tmp_path_factory):
     from tessera.historical_producer import load_historical_producer
     from tessera.serving_parts import source_identity
     from cached_producer_support import _distinct_producer
-    from cached_producer_support import _exporter, STACK, DIM
+    from cached_producer_support import _exporter, STACK, DIM, with_unit_id
 
     exporter = _exporter()
     root = tmp_path_factory.mktemp('mixed-producer-inputs')
@@ -102,12 +102,13 @@ def mixed_producer_inputs(tmp_path_factory):
                                              config, {STACK: choices[STACK]})
     units = [(name, None, 'old') for name in dense]
     units += [(unit['tensor'], unit, 'added') for unit in projected['stacks'][STACK]['units']]
-    records, owners, adoptions = {}, {}, {}
+    records, owners, adoptions, originals = {}, {}, {}, {}
     for index, (name, unit, owner) in enumerate(units):
         identity = exporter.cached_input_identity(producers[owner], weight, name, unit, E4M3_GRID, 1024)
         key = identity['unit']
-        records[key] = {'file': f'unit-{index % 3}.tessera', 'blob_bytes': len(blob),
-                        'blob_sha256': hashlib.sha256(blob).hexdigest(), 'identity': identity}
+        original = originals[key] = with_unit_id(blob, name) if unit is not None else blob
+        records[key] = {'file': f'unit-{index % 3}.tessera', 'blob_bytes': len(original),
+                        'blob_sha256': hashlib.sha256(original).hexdigest(), 'identity': identity}
         owners[key] = owner
         if owner == 'added':
             reference = exporter.cached_input_identity(producers['old'], weight, name, unit, E4M3_GRID, 1024)
@@ -119,7 +120,7 @@ def mixed_producer_inputs(tmp_path_factory):
     manifest = {'schema': 'tessera.cached_units.v2', 'source': source_identity(source),
         'units': records, 'unit_roots': owners, 'producer_packages': packages,
         'served_activation_policy': None, 'served_activations': {}, 'encoder_adoptions': adoptions}
-    return source, tuple(tensors), choices, blob, manifest, (old, new, fixture_id)
+    return source, tuple(tensors), choices, originals, manifest, (old, new, fixture_id)
 
 
 @pytest.mark.parametrize('composed', [False, True])
@@ -131,11 +132,11 @@ def test_actual_mixed_producers_export_complete_dense_and_expert_roster(
     from tessera.fused import parse_fused
     from cached_producer_support import _exporter, DIM
 
-    source, tensors, choices, blob, template, (old, new, fixture_id) = mixed_producer_inputs
+    source, tensors, choices, originals, template, (old, new, fixture_id) = mixed_producer_inputs
     records, owners, packages = (template[k] for k in ('units', 'unit_roots', 'producer_packages'))
     roots = {key: tmp_path / key for key in ('old', 'added')}
     for root in roots.values(): root.mkdir()
-    for key, record in records.items(): (roots[owners[key]] / record['file']).write_bytes(blob)
+    for key, record in records.items(): (roots[owners[key]] / record['file']).write_bytes(originals[key])
     def bound(name, value, root=tmp_path):
         path = root / (name + '.json'); path.write_text(json.dumps(value))
         return {'path': str(path), 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
@@ -180,7 +181,8 @@ def test_actual_mixed_producers_export_complete_dense_and_expert_roster(
     with safe_open(str(out / 'model.safetensors'), framework='pt') as handle:
         actual = [member.blob for name in handle.keys() if name.endswith(('.wire', '.wire_bytes'))
                   for member in parse_fused(handle.get_tensor(name).numpy().tobytes())]
-    assert len(actual) == len(tensors) == 6 and all(item == blob for item in actual)
+    assert len(actual) == len(tensors) == 6
+    assert sorted(actual) == sorted(originals.values())
     assert all((p.stat().st_ino, p.stat().st_ctime_ns) == fence for p, fence in before.items())
     receipt = json.loads((out / 'tessera_serving_manifest.json').read_text())
     assert receipt['cached_units']['source_digest_receipt']['hashed_shards'] == 1
