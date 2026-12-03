@@ -96,6 +96,17 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "_wire_rs",
+    srcs = [
+        "_wire_rs.py",
+    ],
+    deps = [
+        ":__init__",
+        ":scale_codec",
+    ],
+)
+
+ts_py_library(
     name = "activation_source",
     srcs = [
         "activation_source.py",

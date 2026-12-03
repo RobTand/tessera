@@ -37,6 +37,7 @@ not take a clip at all, so its clip-independence is structural.
 from __future__ import annotations
 
 import hashlib
+from collections import Counter
 from dataclasses import dataclass
 from enum import Enum
 from fractions import Fraction
@@ -261,18 +262,55 @@ def classify_group(base: int, refinement: int, clip_exponent: int = 0) -> GroupC
     )
 
 
+#: The native census ``tessera._wire_rs.enable()`` registered, or ``None``:
+#: ``clip_exponent -> bytes | None``, where ``None`` defers to the loop below.
+#: Registered, never imported: ``tessera.serving`` reaches this module, and
+#: nothing it reaches may load a library its runtime contract does not declare
+#: (``tests/test_serving_native_extensions.py``).
+_census_engine = None
+
+
+def register_census_engine(engine) -> None:
+    """Route the census through ``engine``; ``None`` restores the Python loop."""
+    global _census_engine
+    if engine is not None and not callable(engine):
+        raise TypeError(f"a census engine is a callable or None, not {type(engine).__name__}: {engine!r}")
+    _census_engine = engine
+
+
+def _group_ordinals(clip_exponent: int) -> bytes:
+    """Each of the 65,536 words' class ordinal, in ascending ``(base, refinement)`` order.
+
+    A registered engine answers first; this loop is the reference and the
+    differential oracle.
+    """
+    engine = _census_engine  # read once: a concurrent register cannot split the test from the call
+    native = None if engine is None else engine(clip_exponent)
+    if native is not None:
+        return native
+    return bytes(
+        _ORDINALS[classify_group(base, refinement, clip_exponent)]
+        for base in range(256)
+        for refinement in range(256)
+    )
+
+
+_ORDINALS = {
+    GroupClass.ILLEGAL: 0,
+    GroupClass.LEGAL_CANONICAL: 1,
+    GroupClass.LEGAL_NONCANONICAL: 2,
+}
+_CLASSES = {ordinal: cls for cls, ordinal in _ORDINALS.items()}
+
+
 def classification_census(clip_exponent: int = 0) -> dict[str, int]:
     """Count every one of the 65,536 words by class.
 
     The full word space is 256 base bytes * 256 refinement bytes; this is the
     exhaustive classification the S6b test obligation names.
     """
-    census: dict[str, int] = {}
-    for base in range(256):
-        for refinement in range(256):
-            key = classify_group(base, refinement, clip_exponent).value
-            census[key] = census.get(key, 0) + 1
-    return census
+    counts = Counter(_group_ordinals(clip_exponent))
+    return {_CLASSES[ordinal].value: count for ordinal, count in counts.items()}
 
 
 def legal_set_digest(clip_exponent: int = 0) -> str:
@@ -281,13 +319,4 @@ def legal_set_digest(clip_exponent: int = 0) -> str:
     The digest domain is integers only: for each word in ascending
     ``(base, refinement)`` order, one byte carrying the group class ordinal.
     """
-    ordinals = {
-        GroupClass.ILLEGAL: 0,
-        GroupClass.LEGAL_CANONICAL: 1,
-        GroupClass.LEGAL_NONCANONICAL: 2,
-    }
-    buffer = bytearray()
-    for base in range(256):
-        for refinement in range(256):
-            buffer.append(ordinals[classify_group(base, refinement, clip_exponent)])
-    return hashlib.sha256(bytes(buffer)).hexdigest()
+    return hashlib.sha256(_group_ordinals(clip_exponent)).hexdigest()

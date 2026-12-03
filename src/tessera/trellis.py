@@ -53,6 +53,8 @@ table of ODS codes) -- a textbook object, chosen so the choice is checkable.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from itertools import repeat
+from operator import is_
 
 from .alphabet import SUBSET_COUNT, AnchorForest, value_order
 from .errors import GrammarError
@@ -62,6 +64,7 @@ __all__ = [
     "TCQ",
     "SUBSET_COUNT",
     "body_bits",
+    "body_bits_total",
     "replayable_codes",
     "is_replayable_code",
     "require_replayable_code",
@@ -468,6 +471,35 @@ def body_bits(rate: int, positions: int, span: int = 1) -> int:
             "super-symbols"
         )
     return (span * rate + span - 1) * (positions // span)
+
+
+def body_bits_total(rates, positions: int, span: int = 1) -> int:
+    """``sum(body_bits(rate, positions, span) for rate in rates)``, in closed form.
+
+    ``body_bits`` is affine in the rate, so the sum over a schedule is
+    ``(span * sum(rates) + len(rates) * (span - 1)) * (positions // span)``:
+    one C-level ``sum`` instead of a Python call per column.
+
+    The closed form runs only where it is the per-column sum by
+    construction: a ``tuple`` or ``list`` whose every element, and both
+    extents, are exactly ``int`` -- never a subclass, whose ``__rmul__`` the
+    per-column product would call.  Anything else, a lazy iterable included
+    (the per-column sum refuses a span at the first rate, before a later
+    element is ever drawn), takes the per-column sum itself.  An empty
+    schedule is 0 with no check, as the per-column sum calls nothing.
+    """
+    exact = (
+        (type(rates) is tuple or type(rates) is list)
+        and type(positions) is int
+        and type(span) is int
+        and all(map(is_, map(type, rates), repeat(int)))
+    )
+    if not exact:
+        return sum(body_bits(rate, positions, span) for rate in rates)
+    if not rates:
+        return 0
+    body_bits(0, positions, span)  # the same refusals, by the same messages
+    return (span * sum(rates) + len(rates) * (span - 1)) * (positions // span)
 
 
 def _label_assignments(count: int):
