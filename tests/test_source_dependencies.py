@@ -33,7 +33,8 @@ from pathlib import Path
 import pytest
 
 from tessera._dev.source_dependencies import (
-    _MAX_LINK_DEPTH, RUST_SCANNER, _from_reply, _python_scan, _rust_scan, _Scanner, file_imports, scan_files)
+    _MAX_LINK_DEPTH, RUST_SCANNER, _from_reply, _python_scan, _rust_scan, _Scanner, _scan_facts, file_imports,
+    scan_files)
 
 #: A reader anchored with ``__file__``: its base does not depend on the process directory.
 _HERE = "from pathlib import Path\nHERE = Path(__file__).resolve().parent\n"
@@ -1484,6 +1485,21 @@ x = f"{HERE}" f"{(lambda: open(HERE / 'data' / 'nested' / 'leaf.txt'))()}"
 """,
     "crlf.py": "from pathlib import Path\r\nHERE = Path(__file__).parent\ropen(HERE / '''da\rta''')\r\n"
                "def g(d):\r    return list(d.iterdir())\r\n",
+    "lines.py": """import os
+
+def reads(d, e):
+    (
+        os
+        .listdir
+    )(d)
+    text = f"{os.listdir(e)}"
+    return [
+        os.walk(
+            e)
+    ]
+""",
+    # Brackets in strings are not tokens; an f-string replacement field is one level.
+    "brackets.py": 'a = "("\n' * 201 + 'x = f"{' + "(" * 199 + "1" + ")" * 199 + '}"\n',
 }
 
 
@@ -1502,8 +1518,9 @@ def _fixture_tree(tmp_path):
     (root / "data/locked").mkdir(mode=0)
     for name, source in _FIXTURES.items():
         (root / name).write_bytes(source.encode())
-    modules = {root / name: name[:-3] for name in _FIXTURES}
-    return root, modules, {name[:-3]: [root / name] for name in _FIXTURES}
+    (root / "alias.py").symlink_to("helper.py")
+    names = [*_FIXTURES, "alias.py"]
+    return root, {root / name: name[:-3] for name in names}, {name[:-3]: [root / name] for name in names}
 
 
 def _python_reference(root, modules, spellings):
@@ -1517,6 +1534,9 @@ def test_the_rust_scan_answers_adversarial_fixtures_as_python_does(tmp_path):
     assert "declined" not in reply, reply.get("declined")
     python = _python_reference(root, modules, spellings)
     assert _from_reply(reply, modules) == python
+    facts = _rust_scan(os.environ[RUST_SCANNER], "facts", root, modules, spellings)
+    assert facts["files"] == [_scan_facts(path, _Scanner.scan(ast.parse(path.read_text()), path, module))
+                              for path, module in modules.items()]
     # The fixtures exercise each outcome, so agreement is not agreement on nothing.
     reader = python[root / "reader.py"]
     assert {root / "data/nested/leaf.txt", root / "data/ü\tx.txt", root / "data"} <= reader.found
@@ -1524,20 +1544,29 @@ def test_the_rust_scan_answers_adversarial_fixtures_as_python_does(tmp_path):
     assert root / "link_in" in python[root / "loader.py"].found
     assert python[root / "loader.py"].executes and python[root / "user.py"].executes
     assert python[root / "unnamed.py"].unnamed and python[root / "crlf.py"].unnamed
+    assert python[root / "lines.py"].unnamed == [4, 8, 10]
+    assert python[root / "alias.py"].executes
 
 
-@pytest.mark.parametrize("expression, reason", [
-    ("not " * 300 + "x", "deeper"),
-    ("+".join(["'a'"] * 300), "deeper"),
-    ("lambda: " * 300 + "x", "deeper"),
-    ("x" + ".a" * 300, "deeper"),
-    ("(" * 250 + "x" + ")" * 250, "brackets"),
-    ("not " * 20000 + "x", "deeper"),
+def _deep(expression):
+    return f"from pathlib import Path\nvalue = {expression}\nopen(Path(__file__).parent / 'a')\n"
+
+
+@pytest.mark.parametrize("source, reason", [
+    (_deep("not " * 300 + "x"), "deeper"),
+    (_deep("+".join(["'a'"] * 300)), "deeper"),
+    (_deep("lambda: " * 300 + "x"), "deeper"),
+    (_deep("x" + ".a" * 300), "deeper"),
+    (_deep("not " * 20000 + "x"), "deeper"),
+    (_deep("(" * 201 + "x" + ")" * 201), "brackets"),
+    (_deep('f"{' + "(" * 200 + "1" + ")" * 200 + '}"'), "brackets"),
+    ("x = (  # )\n" + "(  # )\n" * 249 + "1\n" + ")\n" * 250, "brackets"),
+    (_deep("(" * 20000 + "x" + ")" * 20000), "stack guard"),
 ])
 @_needs_rust
-def test_a_tree_the_rust_scan_declines_is_answered_by_the_python_reference(tmp_path, expression, reason):
+def test_a_file_the_rust_scan_declines_is_answered_by_the_python_reference(tmp_path, source, reason):
     path = tmp_path / "deep.py"
-    path.write_text(f"from pathlib import Path\nvalue = {expression}\nopen(Path(__file__).parent / 'a')\n")
+    path.write_text(source)
     modules, spellings = {path: "deep"}, {"deep": [path]}
     reply = _rust_scan(os.environ[RUST_SCANNER], "scan", tmp_path, modules, spellings)
     assert reason in reply["declined"][0][1]
@@ -1549,6 +1578,17 @@ def test_a_tree_the_rust_scan_declines_is_answered_by_the_python_reference(tmp_p
             return type(error)
     assert outcome(lambda: scan_files(tmp_path, modules, spellings, lambda p: ast.parse(p.read_text()))) == outcome(
         lambda: _python_reference(tmp_path, modules, spellings))
+
+
+@_needs_rust
+def test_a_module_that_is_not_a_regular_file_is_left_to_the_python_reference(tmp_path):
+    path = tmp_path / "package.py"
+    path.mkdir()
+    modules, spellings = {path: "package"}, {"package": [path]}
+    assert "not a regular file" in _rust_scan(
+        os.environ[RUST_SCANNER], "scan", tmp_path, modules, spellings)["declined"][0][1]
+    with pytest.raises(IsADirectoryError):
+        scan_files(tmp_path, modules, spellings, lambda p: ast.parse(p.read_text()))
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads a mode-000 file")

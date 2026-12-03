@@ -6,6 +6,7 @@
 //! An `elif` becomes a nested `If`, implicit string concatenation one
 //! `Constant`, and an f-string a `JoinedStr` of its interpolations.
 
+use ruff_python_ast::token::TokenKind;
 use ruff_python_ast::{self as ast, Expr, Pattern, Stmt};
 use ruff_python_parser::{Mode, ParseOptions};
 use ruff_text_size::Ranged;
@@ -16,8 +17,13 @@ pub type Id = usize;
 /// frames per level under a 1000-frame limit, so a deeper tree is declined
 /// and left to it rather than answered differently.
 pub const MAX_DEPTH: usize = 200;
-/// CPython's tokenizer refuses more nested brackets than this (`MAXLEVEL`).
+/// CPython's tokenizer refuses an opening bracket token at this depth
+/// (`MAXLEVEL`); a replacement-field `{` in an f-string counts as one.
 const MAX_BRACKETS: usize = 200;
+/// Raw bracket bytes, strings and comments included, that ruff's recursive
+/// parser is never asked to nest: a stack guard for the worker thread, not
+/// CPython's rule. 20000 nested `not` parse within the stack in the tests.
+const STACK_GUARD_BRACKETS: usize = 10_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ctx {
@@ -257,6 +263,11 @@ pub fn parse_file(path: &str) -> Result<Tree, Decline> {
     if path.contains('\0') {
         return Err("path holds a NUL".into());
     }
+    // `read_text` follows a link; anything but a regular file there is left to it.
+    let meta = std::fs::metadata(path).map_err(|e| format!("unreadable: {e}"))?;
+    if !meta.is_file() {
+        return Err("not a regular file".into());
+    }
     let bytes = std::fs::read(path).map_err(|e| format!("unreadable: {e}"))?;
     let text = String::from_utf8(bytes).map_err(|_| "source is not UTF-8".to_owned())?;
     parse_source(&text)
@@ -278,8 +289,8 @@ pub fn parse_source(text: &str) -> Result<Tree, Decline> {
             b')' | b']' | b'}' => depth = depth.saturating_sub(1),
             _ => {}
         }
-        if depth > MAX_BRACKETS {
-            return Err("more nested brackets than CPython's tokenizer allows".into());
+        if depth > STACK_GUARD_BRACKETS {
+            return Err("bracket bytes beyond the parser's stack guard".into());
         }
     }
     let options = ParseOptions::from(Mode::Module).with_target_version(ast::PythonVersion::PY312);
@@ -289,6 +300,19 @@ pub fn parse_source(text: &str) -> Result<Tree, Decline> {
     }
     if let Some(error) = parsed.unsupported_syntax_errors().first() {
         return Err(format!("not Python 3.12 syntax: {error}"));
+    }
+    let mut level = 0usize;
+    for token in parsed.tokens().iter() {
+        match token.kind() {
+            TokenKind::Lpar | TokenKind::Lsqb | TokenKind::Lbrace if level >= MAX_BRACKETS => {
+                return Err("more nested brackets than CPython's tokenizer allows".into());
+            }
+            TokenKind::Lpar | TokenKind::Lsqb | TokenKind::Lbrace => level += 1,
+            TokenKind::Rpar | TokenKind::Rsqb | TokenKind::Rbrace => {
+                level = level.saturating_sub(1)
+            }
+            _ => {}
+        }
     }
     let ast::Mod::Module(module) = parsed.into_syntax() else {
         return Err("not a module".into());

@@ -10,7 +10,7 @@ import subprocess
 import pytest
 
 from tessera._dev.source_dependencies import (
-    RUST_SCANNER, _from_reply, _python_scan, _rust_scan, _Scanner, scan_files)
+    RUST_SCANNER, _from_reply, _python_scan, _rust_scan, _Scanner, _scan_facts, scan_files)
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -172,25 +172,6 @@ def test_the_rust_scan_answers_this_repository_as_the_python_reference_does():
     print(f'parity: files={len(modules)} rust_sha256={hashlib.sha256(rust).hexdigest()} '
           f'python_sha256={hashlib.sha256(python).hexdigest()}')
     assert rust == python
-
-
-def _scan_facts(path, scanner):
-    """The ordered calls and per-scope bindings of one scan, as the Rust facts mode spells them."""
-    ranks, calls = [scanner.scope], []
-    for call, scope in scanner.calls:
-        if not any(rank is scope for rank in ranks):
-            ranks.append(scope)
-        calls.append([call.lineno, call.col_offset, next(i for i, rank in enumerate(ranks) if rank is scope)])
-
-    def describe(value):
-        if value is None:
-            return 'None'
-        if isinstance(value, tuple):
-            return f'{value[0]}:{value[1]}'
-        return f'{type(value).__name__}@{value.lineno}:{value.col_offset}' if hasattr(value, 'lineno') else 'file'
-    return {'path': str(path), 'calls': calls, 'functions': sorted(scanner.functions),
-            'scopes': [{name: [describe(v) for v in values] for name, values in rank.bindings.items()}
-                       for rank in ranks]}
 
 
 @_needs_rust

@@ -870,7 +870,9 @@ impl<'s, 't> Resolver<'s, 't> {
             // A NUL makes Python's readlink raise ValueError, which the walk
             // treats like "not a link": the name stands.
             let text = candidate.to_string();
-            let link = (!text.contains('\0')).then(|| std::fs::read_link(&text).ok()).flatten();
+            let link = (!text.contains('\0'))
+                .then(|| std::fs::read_link(&text).ok())
+                .flatten();
             let Some(link) = link else {
                 current = candidate;
                 continue;

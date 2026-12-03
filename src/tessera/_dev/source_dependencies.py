@@ -1273,6 +1273,25 @@ def _rust_scan(binary, mode, root, modules, spellings):
     return reply
 
 
+def _scan_facts(path, scanner):
+    """The Python side of the port's ``facts`` reply: ordered calls and scope bindings."""
+    ranks, calls = [scanner.scope], []
+    for call, scope in scanner.calls:
+        if not any(rank is scope for rank in ranks):
+            ranks.append(scope)
+        calls.append([call.lineno, call.col_offset, next(i for i, rank in enumerate(ranks) if rank is scope)])
+
+    def describe(value):
+        if value is None:
+            return "None"
+        if isinstance(value, tuple):
+            return f"{value[0]}:{value[1]}"
+        return f"{type(value).__name__}@{value.lineno}:{value.col_offset}" if hasattr(value, "lineno") else "file"
+    return {"path": str(path), "calls": calls, "functions": sorted(scanner.functions),
+            "scopes": [{name: [describe(v) for v in values] for name, values in rank.bindings.items()}
+                       for rank in ranks]}
+
+
 def _python_scan(root, modules, spellings, parse):
     trees = {path: parse(path) for path in modules}
     scans = {path: _Scanner.scan(tree, path, modules[path]) for path, tree in trees.items()}
