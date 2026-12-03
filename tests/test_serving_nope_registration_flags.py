@@ -89,3 +89,28 @@ def test_registration_latches_the_first_normalized_value(registry, monkeypatch, 
     assert "restart" in str(error.value)
     assert calls == before, "a changed flag must be refused before backend registration"
     assert backend.path == (BACKEND_PATH if enabled else None)
+
+
+def test_versioned_activation_method_registration(registry, monkeypatch):
+    from tessera.metadata import SUPPORTED_QUANT_METHODS
+    from tessera.serving.config import TesseraConfig
+
+    configs = {}
+
+    def register_method(name):
+        def add(config):
+            if name in configs:
+                raise ValueError(f"{name} already registered")
+            configs[name] = config
+            return config
+        return add
+
+    registry_module = sys.modules["vllm.model_executor.layers.quantization"]
+    monkeypatch.setattr(registry_module, "register_quantization_config", register_method)
+    monkeypatch.setattr(registry_module, "get_quantization_config", configs.__getitem__, raising=False)
+    register()
+    register()
+    assert configs == dict.fromkeys(SUPPORTED_QUANT_METHODS, TesseraConfig)
+    configs["tessera"] = object()
+    with pytest.raises(ValueError, match="tessera already registered"):
+        register()

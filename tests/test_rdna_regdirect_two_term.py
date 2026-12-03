@@ -142,7 +142,6 @@ def test_two_term_checker_gfx1201_strict_and_gfx1151_bounds():
     torch = pytest.importorskip("torch")
     from csrc import check_rdna_regdirect_two_term as checker
 
-    oracle = checker.load_host_oracle()
     k = 112
     # Three output columns:
     #   col 0: exact 0.0 cancellation (mass > 0, dot == 0)
@@ -170,14 +169,14 @@ def test_two_term_checker_gfx1201_strict_and_gfx1151_bounds():
 
         ref_1201 = checker.two_term_reference(
             w, sw, hi, sh, lo, sl, active, ids, rw, 0, 3.125,
-            arch="gfx1201", splits=1, oracle=oracle, exp_device="cpu",
+            arch="gfx1201", splits=1, exp_device="cpu",
         )
         assert len(ref_1201) == 1
         want = ref_1201[0]
 
         ref_1151 = checker.two_term_reference(
             w, sw, hi, sh, lo, sl, active, ids, rw, 0, 3.125,
-            arch="gfx1151", splits=1, oracle=oracle, exp_device="cpu",
+            arch="gfx1151", splits=1, exp_device="cpu",
         )
         assert len(ref_1151) == 3
         want_1151, bound_lo, bound_hi = ref_1151

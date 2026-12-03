@@ -19,9 +19,11 @@ container run.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import types
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -797,9 +799,10 @@ def test_the_config_declares_its_resolved_mode_once(monkeypatch):
                         lambda **facts: seen.append(facts))
     config = _resolved()
     config.get_quant_method(_layer(), TARGET)
-    assert seen == [{"serve_mode": "streamed"}]
+    expected = hashlib.sha256(f'{{"{TARGET}":"e2m1_group16_ue4m3_static"}}'.encode()).hexdigest()
+    assert seen == [{"serve_mode": "streamed", "activation_contracts": expected}]
     config.get_quant_method(_layer(), TARGET)
-    assert seen == [{"serve_mode": "streamed"}]
+    assert len(seen) == 1
 
 
 # --- refusals at config parse ------------------------------------------------
@@ -1101,3 +1104,51 @@ def test_the_body_is_checked_against_the_route_not_the_vocabulary(monkeypatch, h
     other = next(b for b in ("TCQ", "WINDOW") if b != route["body"])
     with pytest.raises(ValueError, match=f"serves {route['body']} bodies"):
         validate_tessera_scheme(helper(body=other), "m.otherbody")
+
+
+@pytest.mark.parametrize("factory,operator,layer", [
+    (_fp8_scheme, "e4m3_per_row_unfloored_t2", "linear"),
+    (_scheme, "e2m1_group16_ue4m3_dynamic_t2", "linear"),
+    (_moe_scheme, "e4m3_per_row_unfloored_t2", "routed"),
+    (partial(_moe_scheme, hidden=256, inter=256, family=TESSERA_NVFP4, grid="E2M1x2",
+             plane="LUT", q256=896), "e2m1_group16_ue4m3_dynamic_t2", "routed"),
+])
+def test_versioned_activation_dispatch(monkeypatch, factory, operator, layer):
+    monkeypatch.setenv(TESSERA_MODE_ENV, "resident")
+    import vllm.config as runtime
+    from vllm.model_executor.layers.fused_moe import RoutedExperts
+    from vllm.model_executor.layers.linear import LinearBase
+
+    config = _config(factory(activation_contract=operator))
+    with pytest.raises(ValueError, match=operator):
+        _resolved(config)
+    config["quant_method"] = "tessera_activation_v1"
+    parsed = _resolved(config)
+    assert parsed.target_scheme[TARGET]["activation_contract"] == operator
+    current = types.SimpleNamespace(additional_config={})
+    monkeypatch.setattr(runtime, "get_current_vllm_config_or_none", lambda: current)
+    parsed._declare_once()
+    digest = current.additional_config["tessera"]["activation_contracts"]
+    assert re.fullmatch("[0-9a-f]{64}", digest)
+    current.additional_config = {}
+    _resolved(_config(factory()))._declare_once()
+    assert digest != current.additional_config["tessera"]["activation_contracts"]
+    module = LinearBase() if layer == "linear" else RoutedExperts()
+    if parsed.target_scheme[TARGET]["family"] == TESSERA_NVFP4:
+        if layer == "routed":
+            from window_nvfp4_serving_support import install_moe_protocol
+            install_moe_protocol(monkeypatch)
+            module.moe_config = types.SimpleNamespace(
+                is_act_and_mul=True, moe_parallel_config=types.SimpleNamespace(tp_size=1, tp_rank=0))
+        method = parsed.get_quant_method(module, TARGET)
+        assert callable(method.apply)
+    else:
+        with pytest.raises(ValueError, match=operator):
+            parsed.get_quant_method(module, TARGET)
+
+
+def test_stack_activation_cannot_change_between_gemms():
+    scheme = _moe_scheme(activation_contract="e4m3_per_row_unfloored_t2")
+    scheme["groups"]["w2"]["activation_contract"] = "fp8_per_token_dynamic"
+    with pytest.raises(ValueError, match="activation_contract.*fp8_per_token_dynamic"):
+        validate_tessera_scheme(scheme, TARGET)

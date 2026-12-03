@@ -1,8 +1,7 @@
 """Fail-closed bindings to the compiled quantization ops vLLM already ships.
 
-The two routes with a quantized A side -- ``TESSERA_NVFP4`` (W4A4) and
-``TESSERA_FP8`` (W8A8); ``TESSERA_BF16`` is W16A16 and reaches none of this --
-quantize their activations with vLLM's own registered CUDA operators.
+The T1 NVFP4 and FP8 routes use vLLM's registered CUDA activation quantizers.
+The WINDOW NVFP4 T2 routes use Tessera's native quantizers on SM121.
 Tessera's packed native GEMM routes consume those activation codes. These
 bindings share the stock compressed-tensors activation primitives; the
 weight reader and GEMM remain the route's own implementations.
@@ -163,6 +162,15 @@ def require_native_fp8_quant(context: str) -> None:
     if not has_fp8_quant():
         raise NativeKernelUnavailableError(
             f"{context}: the pinned vLLM ABI is missing native operator {FP8_QUANT_OP}")
+
+
+def require_window_nvfp4_t2_device(device, target: str) -> None:
+    from ..metadata import NVFP4_T2
+    from .backend import probed_platform_token
+
+    platform = probed_platform_token(device) if device.type == "cuda" else device.type
+    if platform != "sm_121":
+        raise ValueError(f"{target}: {NVFP4_T2} requires CUDA sm_121, got {platform}")
 
 
 def require_native_fp4_quant(context: str) -> None:
