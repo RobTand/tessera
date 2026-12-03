@@ -509,15 +509,34 @@ def test_t2_prefill_byte_cost_uses_distinct_rt8_and_rt16_occupancies():
     assert (g_rt16_higher.route_tiles, g_rt16_higher.grid) == (16, 96)
 
 
+def test_dense_t2_width_and_parts_on_gb10():
+    # Width and part counts from the paired GB10 sweep.
+    for mode, tiles, ks, m, width, parts in (
+        (0, 8, 128, 5, 1, 6), (0, 8, 128, 16, 1, 3), (0, 8, 128, 20, 8, 1),
+        (0, 8, 128, 24, 1, 2), (0, 12, 128, 8, 1, 4), (2, 16, 112, 8, 1, 3),
+        (0, 20, 128, 8, 8, 1), (2, 20, 112, 8, 1, 2), (0, 24, 128, 8, 1, 2),
+        (0, 32, 128, 5, 8, 1), (2, 96, 112, 24, 8, 1),
+    ):
+        g = rr.geometry(mode, m, 1, tiles * rr.TILE, 1, ks, 48, two_term_act=True, blocks_per_sm=_gb10_blocks)
+        assert (g.route_tiles, g.k_parts) == (width, parts)
+
+    # With nine K steps, each uniform rate prefers RT1. An R2/R3 split at step five favors RT8.
+    g = rr.geometry(0, 5, 1, 8 * rr.TILE, 1, 9, 48, two_term_act=True, blocks_per_sm=_gb10_blocks)
+    assert g.route_tiles == 8
+
+    for m, width in ((8, 1), (9, 8), (64, 8)):
+        g = rr.geometry(0, m, 2, 8 * rr.TILE, 4, 128, 48, two_term_act=True, blocks_per_sm=_gb10_blocks)
+        assert g.route_tiles == width
+
+
 def test_t2_geometry_preserves_decode_boundary_and_route_tiles_is_t1_only():
-    # Decode <= 4*E stays RT=1; 4*E < routes <= 32*E stays RT=8 (preserves tok/J across decode).
     for mode in (0, 2):
         g = rr.geometry(mode, 1, 1, 128, 1, 4, 64, two_term_act=True, blocks_per_sm=_gb10_blocks)
         assert (g.route_tiles, g.superblock, g.k_parts) == (1, 4, 4)
         g0 = rr.geometry(mode, 0, 1, 128, 1, 4, 64, two_term_act=True, blocks_per_sm=_gb10_blocks)
         assert (g0.route_tiles, g0.superblock, g0.k_parts) == (1, 4, 1)
     assert rr.geometry(0, 4, 1, 1024, 1, 128, 48, two_term_act=True, blocks_per_sm=_gb10_blocks).route_tiles == 1
-    assert rr.geometry(0, 5, 1, 1024, 1, 128, 48, two_term_act=True, blocks_per_sm=_gb10_blocks).route_tiles == 8
+    assert rr.geometry(0, 5, 1, 1024, 1, 128, 48, two_term_act=True, blocks_per_sm=_gb10_blocks).route_tiles == 1
     assert rr.geometry(0, 32, 1, 1024, 1, 128, 48, two_term_act=True, blocks_per_sm=_gb10_blocks).route_tiles == 8
     assert rr.geometry(0, 33, 1, 1024, 1, 128, 48, two_term_act=True, blocks_per_sm=_gb10_blocks).route_tiles == 16
 

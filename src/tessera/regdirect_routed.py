@@ -221,6 +221,42 @@ def k_parts(items: int, tiles: int, grid: int, ks: int) -> int:
     return best
 
 
+@functools.lru_cache
+def _dense_t2_geometry(mode: int, items: int, tiles: int, ks: int, grid1: int, grid8: int) -> Geometry:
+    """Select RT1 only when every legal rate profile costs fewer source bytes than RT8."""
+    cols = _columns(True)
+    parts = k_parts(items, tiles, grid1, ks)
+    rounds1 = _ceildiv(items * tiles * parts, grid1)
+    rounds8 = _ceildiv(tiles, grid8)  # All routes fit in one RT8 item.
+    groups = GROUPS[mode]
+    projections = TABLES[mode]
+    # Write and read four FP32 accumulators per thread and projection.
+    partials = 2 * projections * 4 * THREADS * WORD_BYTES if parts > 1 else 0
+    stage = _ceildiv(ks, PREFILL_XKC) * PREFILL_XKC * SUPERBLOCK_DECODE * 8 * groups * KSTEP
+    prefill = Geometry(8, 8 * cols, 1, tiles, grid8, projections)
+
+    def loads(steps: int, depth: int) -> int:
+        return (1 + _ceildiv(steps, depth)) * depth * THREADS if steps else 0
+
+    single = tuple((rate, rate) for rate in SUPPORTED_RATES)
+    mixed = tuple((a, b) for a in SUPPORTED_RATES for b in SUPPORTED_RATES if a != b)
+    wire = WIRE_WORDS_PER_LANE * WORD_BYTES
+    for split in range(1, ks + 1):
+        profiles = single if split == ks else mixed
+        a8, b8 = loads(split, PREFILL_XKC), loads(ks - split, PREFILL_XKC)
+        for part in range(parts):
+            lo, hi = part * ks // parts, (part + 1) * ks // parts
+            first = max(0, min(split, hi) - lo)
+            a1, b1 = loads(first, DECODE_DEPTH), loads(hi - lo - first, DECODE_DEPTH)
+            # For each part, RT1 minus RT8 is affine in the two wire rates.
+            delta_a = (rounds1 * a1 - rounds8 * a8) * wire
+            delta_b = (rounds1 * b1 - rounds8 * b8) * wire
+            fixed = rounds1 * ((a1 + b1) * 2 * WORD_BYTES * groups + partials) - rounds8 * stage
+            if any(delta_a * ra + delta_b * rb + fixed >= 0 for ra, rb in profiles):
+                return prefill
+    return Geometry(1, cols, parts, tiles, grid1, projections)
+
+
 def _t2_prefill_route_tiles(
     mode: int,
     routes: int,
@@ -264,6 +300,9 @@ def geometry(mode: int, m: int, top_k: int, rows: int, experts: int, ks: int, sm
     cols = _columns(two_term_act)
     routes = m * top_k
     rt = _width_for_routes(routes, experts, cols)
+    if two_term_act and experts == 1 and rt == 8:
+        return _dense_t2_geometry(mode, _ceildiv(routes, cols), rows // TILE, ks,
+                                  sms * _require_occupancy(occupancy(1)), sms * _require_occupancy(occupancy(8)))
     if two_term_act and rt == 16:
         b8 = _require_occupancy(occupancy(8))
         b16 = _require_occupancy(occupancy(16))
