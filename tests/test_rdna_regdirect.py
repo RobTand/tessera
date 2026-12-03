@@ -429,6 +429,79 @@ def test_lazy_negative_forward_and_token_sum_on_rdna():
     assert torch.equal(actual, -rd.token_sum(y, 2, shared=shared))
 
 
+def test_lazy_negative_uint8_and_noncontig_not_mangled(monkeypatch):
+    from tessera import rdna_regdirect as rd
+    from tessera.rdna_fragment_wire import repack_codes
+
+    calls = []
+    monkeypatch.setattr(rd, "_extension", lambda _: SimpleNamespace(run=lambda *args: calls.append(args)))
+    wire = repack_codes(torch.zeros(1, 1, 1, 16, dtype=torch.uint8), [1] * 16,
+                        projection_group="down", window_bits=10)
+    x_u8 = torch.full((1, 16), 0x38, dtype=torch.uint8)
+    rd.forward(wire, torch.zeros(1024, dtype=torch.uint8), torch.ones(1, 1, 1), x_u8._neg_view(), torch.ones(1))
+    assert calls[-1][1][0].is_neg()
+    s_nc = torch.arange(4, dtype=torch.float32)[::2]
+    assert not s_nc.is_contiguous()
+    rd.forward(wire, torch.zeros(1024, dtype=torch.uint8), torch.ones(1, 1, 1),
+               torch.zeros(2, 16, dtype=torch.uint8), s_nc._neg_view())
+    assert calls[-1][1][1].is_neg() and not calls[-1][1][1].is_contiguous()
+
+
+@pytest.mark.skipif(not torch.version.hip or not torch.cuda.is_available(), reason="requires a ROCm device")
+def test_native_refuses_lazy_negative_views_on_rdna():
+    from tessera import rdna_regdirect as rd
+    from tessera.rdna_fragment_wire import repack_codes
+
+    if rd.rdna_quant.probed_platform_token(0, torch) not in rd.rdna_quant.SUPPORTED_RDNA_ARCHS:
+        pytest.skip("requires gfx1151 or gfx1201")
+    wire = repack_codes(torch.zeros(1, 1, 5, 16, dtype=torch.uint8), [1] * 16,
+                        projection_group="down", window_bits=10).to("cuda")
+    table = torch.full((1, 1, 1024), 0x38, dtype=torch.uint8, device="cuda")
+    sw = torch.ones(1, 1, 5, device="cuda")
+    x_u8 = torch.full((2, 16), 0x38, dtype=torch.uint8, device="cuda")
+    sa = torch.ones(2, device="cuda")
+    ext = rd._extension(x_u8)
+
+    with pytest.raises(RuntimeError, match="negative view"):
+        rd.forward(wire, table, sw, x_u8._neg_view(), sa)
+
+    for rows_n in (2, 0):
+        xr, sar = x_u8[:rows_n], sa[:rows_n]
+        ids = torch.zeros(rows_n, 1, dtype=torch.int32, device="cuda")
+        routing = rd.route(ids, torch.ones(rows_n, 1, device="cuda"), 1)
+        weights = [*wire.planes(), table]
+        inputs = [xr, sar, sw, xr, sar]
+        route_idx = [routing.offsets, routing.flat_sorted, routing.superblocks(8), routing.rw_sorted]
+        out = torch.empty((rows_n, 5), device="cuda", dtype=torch.bfloat16)
+
+        with pytest.raises(RuntimeError, match="negative view"):
+            ext.run(weights, inputs, route_idx, out._neg_view(), 5, 10, 1, 1, float("inf"), 8)
+        for i in range(len(weights)):
+            bad = list(weights)
+            bad[i] = bad[i]._neg_view()
+            with pytest.raises(RuntimeError, match="negative view"):
+                ext.run(bad, inputs, route_idx, out, 5, 10, 1, 1, float("inf"), 8)
+        for i in range(len(inputs)):
+            bad = list(inputs)
+            bad[i] = bad[i]._neg_view()
+            with pytest.raises(RuntimeError, match="negative view"):
+                ext.run(weights, bad, route_idx, out, 5, 10, 1, 1, float("inf"), 8)
+        for i in range(len(route_idx)):
+            bad = list(route_idx)
+            bad[i] = bad[i]._neg_view()
+            with pytest.raises(RuntimeError, match="negative view"):
+                ext.run(weights, inputs, bad, out, 5, 10, 1, 1, float("inf"), 8)
+
+        routed = torch.ones((rows_n, 5), device="cuda", dtype=torch.bfloat16)
+        shared = torch.ones((rows_n, 5), device="cuda", dtype=torch.bfloat16)
+        with pytest.raises(RuntimeError, match="negative view"):
+            ext.reduce(routed, [shared], out._neg_view(), 1)
+        with pytest.raises(RuntimeError, match="negative view"):
+            ext.reduce(routed._neg_view(), [shared], out, 1)
+        with pytest.raises(RuntimeError, match="negative view"):
+            ext.reduce(routed, [shared._neg_view()], out, 1)
+
+
 @pytest.mark.skipif(not torch.version.hip or not torch.cuda.is_available(), reason="requires a ROCm device")
 def test_wheel_entry_points_on_rdna(comparisons):
     from tessera import rdna_regdirect as rd

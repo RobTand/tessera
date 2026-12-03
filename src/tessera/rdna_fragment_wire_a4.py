@@ -160,6 +160,8 @@ def _physical_tables(stack, tables, device, table_experts, tables_per_expert):
     if tables is not None:
         if tables.device != device:
             raise GrammarError(f"shared tables must already be on device {device}")
+        if tables.is_neg():
+            raise GrammarError("shared tables must not be a negative view")
         tables = table_view(tables, e, p, stack[0][0].window_bits)
         if tables.untyped_storage().nbytes() != tables.nbytes:
             raise GrammarError("shared tables must occupy their full backing allocation")
@@ -267,6 +269,8 @@ def repack_a4_stack(units, *, tables=None, device=None, table_experts=None, tabl
                 raise GrammarError("inconsistent rows, cols, rates or window_bits")
             if u.codes.dtype != torch.uint8 or u.codes.shape != (1 << l,):
                 raise GrammarError("codes must be one byte per window state")
+            if u.codes.is_neg():
+                raise GrammarError("codes must not be a negative view")
             if (u.scale_lut.dtype != torch.uint8 or u.scale_lut.shape != (16,)
                     or bool((u.scale_lut > 126).any())):
                 raise GrammarError("scale_lut needs 16 finite UE4M3 bytes")
