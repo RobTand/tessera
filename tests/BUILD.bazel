@@ -69,6 +69,13 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "_tautology",
+    srcs = [
+        "_tautology.py",
+    ],
+)
+
+ts_py_library(
     name = "accounting_source_support",
     srcs = [
         "accounting_source_support.py",
@@ -321,6 +328,11 @@ ts_py_library(
         "//src/tessera:serving/contract",
         "//src/tessera:source_profiles",
     ],
+)
+
+filegroup(
+    name = "files",
+    srcs = glob(["**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", ".pytest_cache/**", "**/__pycache__/**", "**/*.pyc"]),
 )
 
 filegroup(
@@ -2413,6 +2425,7 @@ ts_py_library(
         "_rdna_staging_check.py",
         "_rdna_wmma_bounds.py",
         "_routed_classes_plugin_fixture.py",
+        "_tautology.py",
         "accounting_source_support.py",
         "artifact_fixtures.py",
         "box_artifacts.py",
@@ -2768,6 +2781,7 @@ ts_py_library(
         "test_native_window_moe_classes_plugin.py",
         "test_native_window_moe_method.py",
         "test_no_gridbook_import.py",
+        "test_no_tautological_tests.py",
         "test_nope_execution_identity.py",
         "test_nvfp4_vllm_http.py",
         "test_original_wire_generation_origins.py",
@@ -10767,6 +10781,7 @@ ts_py_library(
         "_rdna_staging_check.py",
         "_rdna_wmma_bounds.py",
         "_routed_classes_plugin_fixture.py",
+        "_tautology.py",
         "accounting_source_support.py",
         "artifact_fixtures.py",
         "box_artifacts.py",
@@ -11121,6 +11136,7 @@ ts_py_library(
         "test_native_window_moe_classes_plugin.py",
         "test_native_window_moe_method.py",
         "test_no_gridbook_import.py",
+        "test_no_tautological_tests.py",
         "test_nope_execution_identity.py",
         "test_nvfp4_vllm_http.py",
         "test_original_wire_generation_origins.py",
@@ -15333,6 +15349,38 @@ ts_py_library(
         "//src/tessera:serving/topology.py",
         "//src/tessera:serving/weights_mapper.py",
         "//src/tessera:serving/window.py",
+    ],
+)
+
+ts_py_test(
+    name = "test_no_tautological_tests",
+    path = "tests/test_no_tautological_tests.py",
+    library = ":test_no_tautological_tests_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_no_tautological_tests.bytes",
+    path = "tests/test_no_tautological_tests.py",
+    library = ":test_no_tautological_tests_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_no_tautological_tests_lib",
+    srcs = [
+        "test_no_tautological_tests.py",
+    ],
+    deps = [
+        ":_tautology",
     ],
 )
 
