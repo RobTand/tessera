@@ -206,12 +206,18 @@ def test_synthetic_decode_is_the_definition(rates_spec, rows):
         assert bool(((y.double() - ref.t()).abs() <= _bound(w, scale, x)).all())
 
 
-def _assert_native_gemv_traps(probe: str, sentinel: str, message: str) -> None:
+def _assert_native_traps(probe: str, sentinel: str, message: str) -> None:
     # A device trap invalidates the context. Build in the parent so the child
     # timeout bounds only the trap probe, never a cold extension compile.
-    _kg()._ext()
-    env = dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path))
-    result = subprocess.run([sys.executable, "-c", probe], env=env, capture_output=True, text=True, timeout=60)
+    native = _kg()._ext()
+    paths = [str(Path(native.__file__).parent), *sys.path]
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(paths))
+    preload = f"""from importlib import import_module
+from tessera import kernel_window_gemv as kg
+native = import_module({native.__name__!r})
+kg._ext = lambda: native
+"""
+    result = subprocess.run([sys.executable, "-c", preload + probe], env=env, capture_output=True, text=True, timeout=60)
     assert sentinel in result.stdout, result.stderr
     assert result.returncode != 0, message
     assert any(trap in result.stderr.lower() for trap in (
@@ -232,7 +238,7 @@ print("launching rate 3", flush=True)
 kg.window_gemv(unit, x)
 torch.cuda.synchronize()
 """
-    _assert_native_gemv_traps(
+    _assert_native_traps(
         probe, "launching rate 3", "the native GEMV returned normally for a rate-3 item",
     )
 
@@ -263,7 +269,7 @@ print("launching bad ncols {bad_ncols}", flush=True)
 kg.window_gemv(unit, x)
 torch.cuda.synchronize()
 """
-    _assert_native_gemv_traps(
+    _assert_native_traps(
         probe,
         f"launching bad ncols {bad_ncols}",
         f"the native GEMV returned normally for item.ncols={bad_ncols} (max_cols={cols_per_item})",
