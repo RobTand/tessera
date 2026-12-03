@@ -11,6 +11,7 @@ this one passes D41 rows, a G3 v2 check and an end-to-end serve (CEO, 2026-10-07
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 import dataclasses
 import functools
 import os
@@ -21,6 +22,7 @@ from .errors import GrammarError
 from .fragment_layout import FRAGMENT_RATES, history_lanes
 
 TILE = 128            # rows per task
+SPLIT_GATE_UP_TILE = 64  # rows per task for split gate/up (mode 0, rt=16)
 KSTEP = 32            # columns per pair group per unit k-step
 KS_MAX = 128          # unit k-steps per expert
 SUPERBLOCK_DECODE = 8    # physical columns per MMA tile and single-term decode routes
@@ -120,7 +122,7 @@ def validate_rate_offsets(
     Callers must have already checked 1D ``[E]`` shapes and dtypes of ``rate``,
     ``expert_word0``, and ``expert_hist0``. Returns ``(need_wire, need_hist)``.
     """
-    n_tiles = (rows + TILE - 1) // TILE
+    n_tiles = _ceildiv(rows, TILE)
     need_wire = need_hist = 0
     for e, (packed, w0, h0) in enumerate(zip(rate.tolist(), expert_word0.tolist(), expert_hist0.tolist())):
         ra, rb, ksa = _validate_packed_rate(
@@ -155,8 +157,16 @@ class Geometry:
         return self.tiles * self.k_parts
 
 
+def _ceildiv(a: int, b: int) -> int:
+    return -(-a // b)
+
+
 def _columns(two_term_act: bool) -> int:
     return SUPERBLOCK_DECODE // 2 if two_term_act else SUPERBLOCK_DECODE
+
+
+def _task_rows(mode: int, rt: int) -> int:
+    return SPLIT_GATE_UP_TILE if (mode == 0 and rt == 16) else TILE
 
 
 def route_tiles(m: int, top_k: int, experts: int, *, two_term_act: bool = False) -> int:
@@ -182,7 +192,7 @@ def k_parts(items: int, tiles: int, grid: int, ks: int) -> int:
     the sum of K steps per part and pipeline refill depth."""
     best, best_cost = 1, None
     for p in range(1, min(8, ks) + 1):
-        rounds = -(-(items * tiles * p) // grid)
+        rounds = _ceildiv(items * tiles * p, grid)
         cost = rounds * (ks / p + DECODE_DEPTH)
         if best_cost is None or cost < best_cost - 1e-9:
             best, best_cost = p, cost
@@ -190,11 +200,13 @@ def k_parts(items: int, tiles: int, grid: int, ks: int) -> int:
 
 
 def geometry(mode: int, m: int, top_k: int, rows: int, experts: int, ks: int, sms: int, *,
-             two_term_act: bool = False) -> Geometry:
+             two_term_act: bool = False, blocks_per_sm: Callable[[int], int] | None = None) -> Geometry:
     rt = route_tiles(m, top_k, experts, two_term_act=two_term_act)
-    task_rows = 64 if (mode == 0 and rt == 16) else TILE      # the split gate/up variant
-    tiles = rows // task_rows
-    grid = sms * _ext().blocks_per_sm(mode, rt, False, two_term_act)
+    tiles = rows // _task_rows(mode, rt)
+    occupancy = blocks_per_sm if blocks_per_sm is not None else (
+        lambda width: _ext().blocks_per_sm(mode, width, False, two_term_act)
+    )
+    grid = sms * occupancy(rt)
     items = min(experts, m * top_k)              # the balanced estimate; the device sees the real count
     parts = 1 if rt > 1 else k_parts(items, tiles, grid, ks)
     return Geometry(rt, _columns(two_term_act) * rt, parts, tiles, grid, TABLES[mode])
@@ -432,7 +444,7 @@ def _bundle_expert(bundle, e: int):
     words = words[e, :total] if words.dim() == 2 else words.narrow(0, int(bundle.word_off[e]), total)
     runs = bundle.runs_all[int(bundle.run_off[e]):int(bundle.run_off[e + 1])].reshape(-1, 4)
     perm = bundle.perm_all[e].long()
-    n_tiles = -(-int(bundle.rows) // window_geometry.TILE_ROWS)
+    n_tiles = _ceildiv(int(bundle.rows), window_geometry.TILE_ROWS)
     rep = Repacked(words=words, tile_words=int(bundle.tile_words[e]), n_tiles=n_tiles, rows=int(bundle.rows),
                    cols=int(bundle.cols), rows_p=n_tiles * window_geometry.TILE_ROWS, perm=perm, runs=runs, rates=(),
                    word_layout=str(bundle.word_layout))
