@@ -159,3 +159,75 @@ so these items are not on the hot path. The plane refusals stay in their Python 
 - aarch64 (the Sparks). The cdylib was built and measured on x86_64 only.
 - Served KL. No wire byte changes, so the change has nothing to price.
 - CPython 3.10 and 3.11. There the bridge refuses to load, because `sum()` is not compensated.
+
+## Addendum 2026-12-03: opt-in engine at `476c458f8cc1b64692c07e091f871ab52b00c60a`
+
+This section supersedes the sections above where they differ. Since `f4c581d1`, the engine is opt-in.
+`alphabet` no longer imports `tessera._alphabet_rs`, and a caller installs the engine with `_alphabet_rs.enable()`.
+The loader requires the path and its `TESSERA_ALPHABET_RS_SHA256` pin. In every run below, the engine arm opted in
+explicitly: the benchmark calls `enable()`, and the suite run uses a pytest plugin that calls `enable()` in every
+xdist worker. `476c458f` also checks every FFI buffer before it makes a slice. The release cdylib now has sha256
+`9ed09e04b9eada26…`. The branch merges master `bb86d0d19af7d20e8aeda0661a6235b446219103`.
+
+### Run 3 (Flux `f64b3W1sHdh`, `Cpus_allowed_list: 38-39,78-79`, window 1796265799–1796266051)
+
+| Workload | Wall master (s) | Wall off (s) | Wall on (s) | Speed-up | CPU master (s) | CPU off (s) | CPU on (s) | RSS master (MiB) | RSS off (MiB) | RSS on (MiB) |
+|---|---|---|---|---|---|---|---|---|---|---|
+| `import tessera.alphabet` (on: + pinned `enable()`) | 0.3805 | 0.2962 | 0.4764 | — | 0.427 | 0.352 | 0.563 | 31.1 | 31.3 | 31.3 |
+| `build_forest`, default source | 7.3334 | 6.9461 | 1.3758 | 5.3x | 7.734 | 7.385 | 1.951 | 33.4 | 33.7 | 32.2 |
+| `build_forest`, `linear_encoding` call shape | 11.3455 | 10.8797 | 0.9442 | 12.0x | 11.660 | 11.139 | 1.353 | 32.8 | 33.1 | 32.4 |
+| `lloyd_max_grid(16)` | 2.2912 | 2.3420 | 0.3019 | 7.6x | 2.774 | 2.756 | 0.928 | 31.1 | 31.7 | 31.7 |
+| `grid_digest` of an unregistered BF16 copy | 0.0483 | 0.0689 | 0.0388 | 1.2x | 0.412 | 0.600 | 0.625 | 31.0 | 31.3 | 31.8 |
+
+The host was saturated during this run. Netdata on dl380g10 recorded these values for the exact window, at 1 s
+resolution. The raw `/api/v1/data` responses are in `2026-12-02-tessera-alphabet-rs-netdata/`, one untruncated
+JSON file per chart, fetched with `curl -s -o`.
+
+| Chart | Mean | Min | Max |
+|---|---|---|---|
+| `system.cpu`, busy % (sum of all dimensions) | 83.0 | 68.4 | 95.2 |
+| `system.cpu`, iowait % | 2.89 | — | 10.29 |
+| `system.load`, load1 (80 hardware threads) | 83.17 | 71.32 | 93.69 |
+| `system.cpu_some_pressure`, some 10 s % | 5.61 | 1.75 | 12.12 |
+| `system.io_some_pressure`, some 10 s % | 5.57 | 0.06 | 14.62 |
+| `system.memory_some_pressure`, some 10 s % | 0.04 | 0.00 | 0.42 |
+| `system.processes`, running | 73.94 | 51 | 137 |
+| `system.ram`, free MiB | 145549 | 139232 | 155284 |
+
+On this load, every arm is 1.4–1.9x slower than in run 1. The ratios hold: 5.3x (4.8x before), 12.0x (10.8x
+and 12.4x) and 7.6x (5.5x and 6.6x). The opt-in costs about 0.18 s, once per process: the `import` row of the `on`
+arm (0.476 s) against the `off` arm (0.296 s). That time reads, hashes and copies the 0.6 MiB library, then `dlopen`s
+it. The `grid_digest` speed-up again does not repeat, and the `off` arm again shows no consistent cost.
+
+### Parity, loader and RED at `476c458f`
+
+| Run | Result |
+|---|---|
+| Flux `f64MpgTJgYP`, CPython 3.12.11, engine loaded | 241 passed, 0 skipped: parity 119, loader 27, `test_serving_native_extensions` 88, `test_collection_probe` 7 |
+| Flux `f64MvwGYvWs`, CPython 3.14.4 | 146 passed (parity 119, loader 27) |
+| Flux `f64MpgTJgYP` | `cargo build --release`, `cargo clippy --all-targets -- -D warnings` and `cargo test --release` (9 tests) pass |
+| Flux `f64Mvn4qP4j`, crate mutants | as above: 6 of 8 fail the parity file, and the same 2 are equivalent on its inputs |
+| Flux `f64Mve9FDhq`, RED: loader tests on `4323b1d6` | `ImportError: cannot import name 'PATH_ENV' from 'tessera._alphabet_rs'` |
+| Flux `f64Mve9FDhq`, RED: the ABI aliasing test on the old `lib.rs` | `assertion left == right failed, left: 0, right: 1`: the old ABI accepted an output that overlaps its input |
+
+The pre-fix failure of `test_serving_native_extensions` is BuildBuddy child `cef613fd` at `0b40ec12` (quoted in
+the section above), and the `.bytes` lane in the run with parent `66be8bac` at `8db526b6`.
+
+### Suites with the engine loaded at `476c458f`
+
+The suites ran on 107 test files that import `tessera.alphabet` or the loader, with the plugin installing the
+engine (Flux `f64MppxzZPD`, `git clone`, `-n 8`). Result: 2221 passed, 24 failed, 847 skipped, 9 errors.
+`source_identity` is verified at `476c458f`. `cuda_surface.executed`: 0. No modules were left uncollected. The 33
+failures and errors are the same tests as at `0b40ec12`, where they also failed with the engine unset and on master.
+
+### BuildBuddy at `476c458f` (engine not loaded)
+
+The run used 222 targets: both lanes of the 107 files above, plus `test_serving_native_extensions`,
+`test_collection_probe`, `test_issue_refs`, `test_audit_doc_claims` and `test_graph_impact`. The command had no
+`--` before the targets, so no executor flag was read as a target pattern. Parents `64894417…` and `f7137e3d…`,
+children `1386c2ee…` and `c3d528aa…`: `bazelExitCode` OK and SUCCESS, `--nocache_test_results`. "Executed 113 out of
+113 tests: 113 tests pass" and "Executed 109 out of 109 tests: 109 tests pass". `test_serving_native_extensions` and
+`test_collection_probe` pass in both lanes. The 576 targets that the first run did not reach ran at `8db526b6`
+(parents `c2adf7ea`, `b6814c93` and `66be8bac`). Every failure there was resolved later: `test_issue_refs` by the
+snapshot refresh, and the serving pair by this change. The full 1100-target population has not run at
+`476c458f`.
