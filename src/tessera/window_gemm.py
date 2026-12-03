@@ -67,6 +67,7 @@ __all__ = [
     "uses_fp16_e4m3_operands",
     "e4m3_to_fp16_table",
     "e4m3_fp16_lut",
+    "require_runs_and_perm",
 ]
 
 from .serving.backend import E4M3_MMA_MIN_CAPABILITY as FP8_NATIVE_MIN_CAPABILITY
@@ -384,6 +385,45 @@ def _resolve_initial_state(unit: WindowGemvUnit,
     return initial_state
 
 
+def require_runs_and_perm(
+    runs: torch.Tensor,
+    perm: torch.Tensor,
+    cols: int,
+    window_bits: int,
+    tile_words: "int | torch.Tensor",
+    *,
+    runs_name: str = "runs",
+    perm_name: str = "perm",
+) -> None:
+    """Refuse out-of-range run records or column permutation entries.
+
+    Every run record ``(rate, col0, ncols, word0)`` must keep its column range
+    within ``[0, cols]``, its rate within ``1..window_bits``, and its word span
+    within ``[0, tile_words]`` for its expert; every ``perm`` entry must lie in
+    ``[0, cols)``.  Bounds checks widen to ``int64`` and avoid sum overflow.
+    """
+    flat_runs = runs.reshape(-1, 4)
+    rate = flat_runs[:, 0].to(torch.int64)
+    col0 = flat_runs[:, 1].to(torch.int64)
+    ncols = flat_runs[:, 2].to(torch.int64)
+    word0 = flat_runs[:, 3].to(torch.int64)
+    if bool(((col0 < 0) | (ncols < 0) | (ncols > cols - col0)).any()):
+        raise GrammarError(
+            f"{runs_name} column ranges must satisfy 0 <= col0, 0 <= ncols, "
+            f"and col0 + ncols <= {cols}"
+        )
+    wb = int(window_bits)
+    if bool(((rate < 1) | (rate > wb)).any()):
+        raise GrammarError(f"{runs_name} rates must lie in 1..{wb}")
+    chunk_words = 16 * rate
+    tile_limit = tile_words.to(torch.int64) if isinstance(tile_words, torch.Tensor) else int(tile_words)
+    if bool(((word0 < 0) | (ncols * chunk_words > tile_limit - word0)).any()):
+        raise GrammarError(f"{runs_name} word ranges must fit within tile_words")
+    perm64 = perm.to(torch.int64)
+    if bool(((perm64 < 0) | (perm64 >= cols)).any()):
+        raise GrammarError(f"{perm_name} entries must lie in [0, {cols})")
+
+
 def prepare_window_gemm(
     unit: WindowGemvUnit,
     *,
@@ -413,6 +453,9 @@ def prepare_window_gemm(
     words = unit.rep.words.contiguous()
     runs = unit.rep.runs.contiguous()
     perm = unit.rep.perm.contiguous()
+    if perm.shape != (int(unit.cols),):
+        raise GrammarError(f"perm must have shape ({int(unit.cols)},), got {tuple(perm.shape)}")
+    require_runs_and_perm(runs, perm, int(unit.cols), int(unit.window_bits), int(unit.rep.tile_words))
 
     table = unit.table
     codes = unit.codes_of_state
@@ -473,7 +516,7 @@ def prepare_window_gemm(
                 f"in [0, {limit})"
             )
         init_perm = resolved.to(device=device, dtype=torch.int32)
-        init_perm = init_perm.index_select(0, unit.rep.perm.long()).contiguous()
+        init_perm = init_perm.index_select(0, perm.long()).contiguous()
         has_init = True
 
     return PreparedWindowGemm(

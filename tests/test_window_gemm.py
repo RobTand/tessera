@@ -151,6 +151,59 @@ def test_window_gemm_and_grouped_share_block_size_contract(field, value):
     assert len(set(errors)) == 1, f"divergent GrammarError messages: {errors}"
 
 
+@pytest.mark.parametrize("field,row_idx,col_idx,val_fn,expected", [
+    ("runs", 0, 1, lambda c: -1, "column ranges"),
+    ("runs", 0, 2, lambda c: c + 1, "column ranges"),
+    ("runs", 0, 0, lambda c: 0, "rates"),
+    ("runs", 0, 3, lambda c: 1, "word ranges"),
+    ("perm", None, 0, lambda c: -1, "entries must lie"),
+    ("perm", None, -1, lambda c: c, "entries must lie"),
+], ids=["col0-neg", "col-overflow", "rate-zero", "word-overflow", "perm-neg", "perm-oob"])
+def test_window_gemm_and_grouped_share_runs_and_perm_contract(field, row_idx, col_idx, val_fn, expected):
+    from tessera import window_gemm_grouped as wgg
+
+    cols = 32
+    unit, _, _ = _make(64, cols, (4,) * cols, device="cpu")
+    grouped = wgg.prepare_grouped_window_gemm([unit])
+    grouped_args = dict(vars(grouped))
+    assert wg.prepare_window_gemm(unit).cols == cols
+    assert wgg.prepare_grouped_window_gemm_from_soa(**grouped_args).cols == cols
+
+    val = val_fn(cols)
+    bad_val = getattr(unit.rep, field).clone()
+    soa_field = f"{field}_all"
+    bad_soa = grouped_args[soa_field].clone()
+    if field == "runs":
+        bad_val[row_idx, col_idx] = val
+        bad_soa[row_idx, col_idx] = val
+    else:
+        bad_val[col_idx] = val
+        bad_soa[0, col_idx] = val
+
+    bad_unit = dataclasses.replace(unit, rep=dataclasses.replace(unit.rep, **{field: bad_val}))
+    suffixes = []
+    for name, call in (
+        (field, lambda: wg.prepare_window_gemm(bad_unit)),
+        (field, lambda: wgg.prepare_grouped_window_gemm([bad_unit])),
+        (soa_field, lambda: wgg.prepare_grouped_window_gemm_from_soa(**(grouped_args | {soa_field: bad_soa}))),
+    ):
+        with pytest.raises(GrammarError, match=expected) as exc_info:
+            call()
+        msg = str(exc_info.value)
+        assert msg.startswith(f"{name} "), f"expected message prefixed with {name!r}, got {msg!r}"
+        suffixes.append(msg.removeprefix(name))
+    assert len(set(suffixes)) == 1, f"divergent GrammarError messages: {suffixes}"
+
+
+def test_prepare_window_gemm_refuses_short_perm():
+    cols = 32
+    unit, _, _ = _make(64, cols, (4,) * cols, device="cpu")
+    assert wg.prepare_window_gemm(unit).cols == cols
+    bad_unit = dataclasses.replace(unit, rep=dataclasses.replace(unit.rep, perm=unit.rep.perm[:-1].clone()))
+    with pytest.raises(GrammarError, match=r"perm must have shape"):
+        wg.prepare_window_gemm(bad_unit)
+
+
 def _expected_e4m3_to_fp16_bits(byte: int) -> int:
     """Independent OCP FP8 E4M3FN -> IEEE-754 binary16 bit conversion."""
     sign = (byte >> 7) & 1

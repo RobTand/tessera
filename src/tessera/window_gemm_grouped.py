@@ -73,12 +73,13 @@ import triton.language as tl
 from .errors import GrammarError
 from .kernel_buffers import require_kernel_buffers
 from .kernel_window_gemv import WindowGemvUnit
-from .window_geometry import TILE_ROWS, require_block_sizes
+from .window_geometry import TILE_ROWS, require_block_sizes, require_window_geometry
 from .window_gemm import (
     _decode_e4m3_bytes,
     _load_activation_tile,
     e4m3_fp16_lut,
     prepare_window_gemm,
+    require_runs_and_perm,
     uses_fp16_e4m3_operands,
 )
 
@@ -455,6 +456,7 @@ def prepare_grouped_window_gemm_from_soa(
             f"table={scale_lut_all is not None}, global={global_all is not None}")
     if experts <= 0:
         raise GrammarError("a grouped stack needs at least one expert")
+    require_window_geometry(window_bits, ())
     if e2m1 and (rows % 2 or cols % 16):
         raise GrammarError(f"e2m1 requires even rows and whole 16-column scale groups, got {rows} x {cols}")
 
@@ -518,6 +520,11 @@ def prepare_grouped_window_gemm_from_soa(
         raise GrammarError("run_off must give every expert a positive, ordered run range")
     if runs_all.ndim == 3 and not bool((run_off.diff() == runs_all.shape[1]).all()):
         raise GrammarError("run_off must match the runs_all stride between experts")
+    run_tile_words = torch.repeat_interleave(tile_words.to(torch.int64), run_off.diff().to(torch.int64))
+    require_runs_and_perm(
+        runs_all, perm_all, cols, window_bits, run_tile_words,
+        runs_name="runs_all", perm_name="perm_all",
+    )
 
     if family == "e4m3" and uses_fp16_e4m3_operands(words_all.device):
         e4m3_fp16_lut(words_all.device)
