@@ -67,6 +67,13 @@ class GrammarError(TesseraError):
     refinement grammar (doc S6)."""
 
 
+class NonFiniteWindowCost(GrammarError, ValueError):
+    """A window branch, winning path, or requested SSE is non-finite."""
+
+    def __init__(self):
+        super().__init__("window Viterbi has a non-finite branch cost, winning path cost or SSE")
+
+
 class IdentityError(TesseraError):
     """Descriptor/record identity rejection.
 

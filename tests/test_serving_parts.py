@@ -328,15 +328,17 @@ def test_partitioned_expert_wires_equal_one_process_export(tmp_path, monkeypatch
     solve = encode._viterbi_window_cpu
     solutions = {}
 
-    def solve_once(tuples, wrows, table, window_bits, rate, cols, chunk):
-        args = (tuples, wrows, table, window_bits, rate, cols, chunk)
+    def solve_once(tuples, wrows, table, window_bits, rate, cols, chunk, want_sse=True, nonfinite=None):
+        args = (tuples, wrows, table, window_bits, rate, cols, chunk, want_sse)
         if building():
-            return solve(*args)
+            return solve(*args, nonfinite)
         inputs = tuple(None if t is None else (t.shape, t.stride(), t.dtype, t.numpy().tobytes())
                        for t in (tuples, wrows, table))
-        key = (inputs, window_bits, rate, cols, chunk)
+        key = (inputs, window_bits, rate, cols, chunk, want_sse)
         if key not in solutions:
-            solutions[key] = solve(*args)
+            solutions[key] = solve(*args, nonfinite)
+        elif nonfinite is not None:
+            nonfinite.logical_or_(solutions[key][0].lt(0).any())
         states, sse = solutions[key]
         return states.clone(), sse
 

@@ -386,6 +386,7 @@ ts_py_library(
         ":scale_codec",
         ":tcq_fused",
         ":trellis",
+        ":window_cost",
         ":window_viterbi",
     ],
 )
@@ -2655,6 +2656,17 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "window_cost",
+    srcs = [
+        "window_cost.py",
+    ],
+    deps = [
+        ":__init__",
+        ":errors",
+    ],
+)
+
+ts_py_library(
     name = "window_gemm",
     srcs = [
         "window_gemm.py",
@@ -2704,6 +2716,10 @@ ts_py_library(
     name = "window_viterbi",
     srcs = [
         "window_viterbi.py",
+    ],
+    deps = [
+        ":__init__",
+        ":window_cost",
     ],
 )
 

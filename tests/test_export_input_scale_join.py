@@ -50,15 +50,17 @@ def solve_once():
     building = importlib.import_module("tessera.fixture_build").building
     solutions = {}
 
-    def solve(tuples, wrows, table, window_bits, rate, cols, chunk):
-        args = (tuples, wrows, table, window_bits, rate, cols, chunk)
+    def solve(tuples, wrows, table, window_bits, rate, cols, chunk, want_sse=True, nonfinite=None):
+        args = (tuples, wrows, table, window_bits, rate, cols, chunk, want_sse)
         if building():
-            return solve_cpu(*args)
+            return solve_cpu(*args, nonfinite)
         tensors = tuple(None if t is None else (t.shape, t.stride(), t.dtype, t.numpy().tobytes())
                         for t in (tuples, wrows, table))
-        key = (tensors, window_bits, rate, cols, chunk)
+        key = (tensors, window_bits, rate, cols, chunk, want_sse)
         if key not in solutions:
-            solutions[key] = solve_cpu(*args)
+            solutions[key] = solve_cpu(*args, nonfinite)
+        elif nonfinite is not None:
+            nonfinite.logical_or_(solutions[key][0].lt(0).any())
         states, sse = solutions[key]
         return states.clone(), sse
 

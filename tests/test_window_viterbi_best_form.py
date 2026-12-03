@@ -5,7 +5,7 @@ import pytest
 import torch
 
 from tessera import window_viterbi as wv
-from tessera.encode import viterbi_window
+from tessera.encode import GrammarError, viterbi_window
 
 pytestmark = pytest.mark.skipif(not wv.fused_available(),
                                 reason="the best-form step is a CUDA path")
@@ -196,16 +196,120 @@ def test_an_empty_problem_answers_like_the_reference_without_launching(
     assert torch.equal(states, ref_states)
 
 
+@pytest.mark.parametrize("impl", ["reference", "fused", "direct"])
+@pytest.mark.parametrize("want_sse", [False, True])
+@pytest.mark.parametrize("graph", ["0", "1"])
 @pytest.mark.parametrize("unroll", ["0", "32"])
-@pytest.mark.parametrize("third_code", [2.0, 1e20], ids=["all_nan", "finite_successor"])
-def test_first_nan_predecessor_keeps_state_zero(monkeypatch, unroll, third_code):
+def test_later_non_finite_branch_refused(monkeypatch, impl, want_sse, graph, unroll):
+    monkeypatch.setenv(wv._GRAPH_ENV, graph)
     monkeypatch.setenv(wv._SCAN_UNROLL_ENV, unroll)
-    targets = torch.tensor([0., 1e20, 0., 0.], device="cuda")[:, None]
-    weights = torch.tensor([1., 0., 1., 1.], device="cuda")[:, None]
-    table = torch.tensor([0., 1., third_code, 3.], device="cuda")[:, None]
-    args = targets, table, 2, 1, weights
-    reference, ref_sse = viterbi_window(*args, impl="reference")
-    assert reference.flatten().tolist() == [0, 0, 0, 0]
-    states, sse = viterbi_window(*args, impl="fused")
-    assert states.flatten().tolist() == [0, 0, 0, 0]
-    assert sse.hex() == ref_sse.hex() == "nan"
+    targets = torch.zeros(4, 1, device="cuda")
+    table = torch.arange(4., device="cuda")[:, None]
+    weights = torch.ones_like(targets)
+    weights[0] = 0
+
+    def run():
+        args = targets, table, 2, 1, weights
+        if impl == "direct":
+            return wv.viterbi_window_fused(*args, want_sse=want_sse)
+        return viterbi_window(*args, impl=impl, want_sse=want_sse)
+
+    for value in (2., 1e20, 2.):
+        table[2] = value
+        if value == 2.:
+            states, sse = run()
+            assert states.flatten().tolist() == [0, 0, 0, 0]
+            assert sse == (0. if want_sse else None)
+        elif want_sse:
+            with pytest.raises(GrammarError, match="non-finite") as error:
+                states, sse = run()
+                pytest.fail(f"{impl} returned {states.flatten().tolist()}, SSE {sse}")
+            assert type(error.value).__name__ == "NonFiniteWindowCost"
+        else:
+            states, sse = run()
+            assert states.flatten().tolist() == [-1] * 4
+            assert sse is None
+
+
+@pytest.mark.parametrize("case", [
+    "square", "product", "arity-sum", "last-step", "cumulative", "negative-cumulative",
+    "nan-target", "inf-target", "-inf-target", "nan-table", "inf-table", "-inf-table",
+    "nan-weight", "inf-weight", "-inf-weight",
+])
+@pytest.mark.parametrize("want_sse", [False, True])
+def test_non_finite_cost_in_one_chunk(case, want_sse):
+    # A valid last column must not erase an error in the first chunk.
+    targets = torch.zeros(8, 3, device="cuda")
+    table = torch.zeros(4, 2, device="cuda")
+    weights = torch.ones_like(targets)
+    if case == "square":
+        targets = targets[:2]
+        weights = weights[:2]
+        table[2, 0] = 1e20
+    elif case == "last-step":
+        targets[-1, 0] = 1e20
+    elif case == "product":
+        targets[0, 0], weights[0, 0] = 1e19, -4.
+    elif case == "arity-sum":
+        targets[:2, 0] = 1.4e19
+    elif case.endswith("cumulative"):
+        targets[::2, 0] = 1e19
+        if case == "negative-cumulative":
+            weights.neg_()
+    else:
+        value, field = case.rsplit("-", 1)
+        {"target": targets, "weight": weights, "table": table}[field][2, 0] = float(value)
+    for impl in ("reference", "fused"):
+        args = targets, table, 2, 1, weights
+        if want_sse:
+            with pytest.raises(GrammarError, match="non-finite"):
+                viterbi_window(*args, chunk=2, impl=impl)
+        else:
+            states, sse = viterbi_window(*args, chunk=2, impl=impl, want_sse=False)
+            assert sse is None
+            bad_columns = 3 if case == "square" or case.endswith("table") else 1
+            assert (states[:, :bad_columns] == -1).all()
+            assert (states[:, bad_columns:] == 0).all()
+
+
+@pytest.mark.parametrize("impl", ["reference", "fused", "direct"])
+def test_deferred_window_cost_preserves_other_columns(impl):
+    targets, table, weights = _inputs(6, 2, 1, 8, 5, 2150)
+    expected, _ = viterbi_window(targets, table, 6, 2, weights, impl="reference")
+    flag = torch.zeros((), device="cuda", dtype=torch.bool)
+    def run():
+        args = targets, table, 6, 2, weights
+        kwargs = dict(chunk=3, want_sse=False, nonfinite=flag)
+        if impl == "direct":
+            return wv.viterbi_window_fused(*args, **kwargs)
+        return viterbi_window(*args, impl=impl, **kwargs)
+
+    states, sse = run()
+    assert torch.equal(states, expected) and sse is None
+    assert not flag.item()
+    targets[-1, 1] = 1e20
+    expected[:, 1] = -1
+    states, sse = run()
+    assert torch.equal(states, expected) and sse is None
+    assert flag.item()
+
+
+def test_signed_weights_match_on_all_three_paths():
+    targets, table, weights = _inputs(6, 2, 2, 24, 7, 317)
+    weights -= 1
+    weights[::4] = -0.
+    weights[1::4] = 0.
+    cpu_table = table.cpu()
+    columns = [viterbi_window(x.cpu(), cpu_table, 6, 2, w.cpu())
+               for x, w in zip(targets.split(1, 1), weights.split(1, 1))]
+    expected = torch.cat([states for states, _ in columns], dim=1)
+    costs = [cost for _, cost in columns]
+    for device, impl in (("cpu", "reference"), ("cuda", "reference"), ("cuda", "fused")):
+        for chunk in (1, 3):
+            # Torch can reduce three fp32 columns in a different order on each device.
+            parts = torch.tensor(costs, device=device).split(chunk)
+            expected_sse = sum(float(part.sum()) for part in parts)
+            states, sse = viterbi_window(targets.to(device), table.to(device), 6, 2,
+                                          weights.to(device), chunk=chunk, impl=impl)
+            assert torch.equal(states.cpu(), expected)
+            assert sse.hex() == expected_sse.hex()
