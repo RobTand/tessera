@@ -706,16 +706,20 @@ inline hipError_t sum_routes(const uint16_t*, const uint16_t*, uint16_t*, int, i
 
 inline hipError_t launch(Params p, int projections, int tables, bool dump, hipStream_t stream,
                          LaunchShape shape, QuantOutput quant = {}, TokenOutput token = {}) {
-    if ((quant.codes || quant.scales) && (!quant.codes || !quant.scales || quant_error(projections, p.rows, quant.global) ||
-                                         (tables != 1 && tables != 2) || dump || token.out))
+    const bool want_quant = quant.codes || quant.scales;
+    if (want_quant && (quant_error(projections, p.rows, quant.global) ||
+                       (tables != 1 && tables != 2) || dump || token.out))
         return hipErrorInvalidValue;
-    if (token.out && (projections != 1 || tables != 1 || !p.prefix || !p.sorted || !p.offsets || !p.route_weight ||
-                      p.top_k < 1 || p.routes % p.top_k || dump ||
-                      (shape.splits > 1 ? !token.inverse : !p.out))) return hipErrorInvalidValue;
+    if (token.out && (projections != 1 || tables != 1 || !p.prefix ||
+                      p.top_k < 1 || p.routes < 0 || p.routes % p.top_k || dump))
+        return hipErrorInvalidValue;
     if (!p.prefix && !dump && (p.sorted || p.a_row_mode != 0 || p.top_k != 1 ||
                                (projections == 1 && p.route_weight))) return hipErrorInvalidValue;
     if (shape.tiles < 0) return hipErrorInvalidConfiguration;
     if (!shape.tiles) return hipSuccess;
+    if (want_quant && (!quant.codes || !quant.scales)) return hipErrorInvalidValue;
+    if (token.out && (!p.offsets || !p.sorted || !p.route_weight ||
+                      (shape.splits > 1 ? !token.inverse : !p.out))) return hipErrorInvalidValue;
     if (!valid_producer_grid(shape.blocks, shape.splits)) return hipErrorInvalidConfiguration;
     if (p.rows <= 0 || (projections != 1 && projections != 2)) return hipErrorInvalidValue;
     const int expected_parts = dump ? 1 : canonical_parts(p.rows, p.groups);
@@ -926,7 +930,7 @@ void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at:
             inverse = at::empty({p.routes}, out.options().dtype(at::kInt));
             token.inverse = inverse.mutable_data_ptr<int>();
         }
-    } else if (sum_tokens) {
+    } else if (shape.tiles && sum_tokens) {
         routed = at::empty({p.routes, rows}, out.options());
         p.out = reinterpret_cast<uint16_t*>(routed.mutable_data_ptr<at::BFloat16>());
     }
