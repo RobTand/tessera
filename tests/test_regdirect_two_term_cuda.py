@@ -364,3 +364,98 @@ def test_two_term_binding_requires_both_terms():
     x = torch.zeros(1, 32, device="cuda", dtype=torch.float8_e4m3fn)
     with pytest.raises(rr.GrammarError, match="two.term"):
         kernel.prepare_input(x, torch.ones(1, device=x.device), 1, "e4m3", x.device)
+
+
+def test_t2_prefill_partial_and_full_spill_match_fp64_oracle():
+    """Verify T2 partial-spill RT8 and full-spill RT16 dispatch through RegDirectClassKernel,
+    CUDA graph capture/replay, and independent FP64 reference_decode across all experts."""
+    from tessera import routed_fused as rf
+    from tessera.routed_class_dispatch import dispatch_class_projection
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    sms = torch.cuda.get_device_properties(device).multi_processor_count
+    b8 = rr._ext().blocks_per_sm(0, 8, False, True)
+    b16 = rr._ext().blocks_per_sm(0, 16, False, True)
+    assert b8 == 1 and b16 == 1 and sms >= 12, (
+        f"test requires prefill occupancy (1, 1) and sms >= 12, got ({b8}, {b16}) on {sms} SMs"
+    )
+    # With b8 == b16 == 1 and E = sms - 4 (sms >= 12), M = 8*E + 1 spills 4 experts so
+    # RT8 runs 1 round (sms tasks) while split RT16 needs 2 rounds (2*E tasks) -> RT8;
+    # M = 16*E runs 2 rounds for both -> RT16.
+    experts = sms - 4
+    top_k = 4
+    rows_gu, ks_gu = 128, 4
+    planes_gu = make_stack(0, experts, rows_gu, ks_gu, [(3, 4, 2)] * experts, 2202, device)
+    planes_gu["table"] = (planes_gu["table"].int() % 9 - 4).to(torch.float8_e4m3fn).view(torch.uint8)
+    # Dyadic scales keep preactivations > 1.5 (unclamped) and well below FP32 expf overflow.
+    planes_gu["wscale"] = (planes_gu["wscale"] * 1024).ceil() / 256
+    weights = [reference_decode(planes_gu, e).view(torch.float8_e4m3fn).double() for e in range(experts)]
+
+    stack = rr.FragmentStack(**planes_gu)
+    params = {"regdirect": {0: stack.planes()}}
+    kernel = RegDirectClassKernel(experts, top_k, device, two_term_act=True)
+    resources = rf._make_dispatch_resources(device, kernel)
+
+    m_partial = 8 * experts + 1   # routes = 32*E + 4 (partial spill: RT8)
+    m_full = 16 * experts         # routes = 64*E (full spill: RT16)
+
+    for m, want_rt, want_sb in ((m_partial, 8, 32), (m_full, 16, 64)):
+        g = kernel.geometry(0, m, params["regdirect"][0])
+        assert (g.route_tiles, g.superblock, g.k_parts) == (want_rt, want_sb, 1)
+
+        gen = torch.Generator(device=device).manual_seed(2202 + want_rt)
+        # Row max 7 gives exact dyadic sh = 7/448 = 2^-6; 4 + 7/32 rounds hi to 4 with residual 7/32 (sl = 2^-11).
+        x = torch.randint(-4, 5, (m, ks_gu * rr.KSTEP), device=device, generator=gen).bfloat16()
+        x[:, 0] = 7.0
+        x[:, 1] = 4.0 + 7.0 / 32.0
+        flat = torch.arange(m * top_k, device=device, dtype=torch.int32)
+        ids = (flat % experts).reshape(m, top_k)
+        rw = torch.ones((m, top_k), dtype=torch.float32, device=device)
+        routing = rf._routing_tables(ids, rw, experts, device, (g.superblock,))
+        xq, scales = kernel.prepare_input(x, None, m, "e4m3", device)
+
+        out_eager = torch.empty((m * top_k, rows_gu), dtype=torch.bfloat16, device=device)
+        dispatch_class_projection(0, xq, scales, routing, parameters=params, starts=[0], ends=[experts],
+                                  issue_order=[0], counters=None, resources=resources,
+                                  a_row_mode=0, mul_weight=False, limit=float("inf"), out=out_eager)
+        out_graph = torch.empty_like(out_eager)
+        side = torch.cuda.Stream()
+        side.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side):
+            dispatch_class_projection(0, xq, scales, routing, parameters=params, starts=[0], ends=[experts],
+                                      issue_order=[0], counters=None, resources=resources,
+                                      a_row_mode=0, mul_weight=False, limit=float("inf"), out=out_graph)
+        torch.cuda.current_stream().wait_stream(side)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            dispatch_class_projection(0, xq, scales, routing, parameters=params, starts=[0], ends=[experts],
+                                      issue_order=[0], counters=None, resources=resources,
+                                      a_row_mode=0, mul_weight=False, limit=float("inf"), out=out_graph)
+        out_graph.zero_()
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(out_graph.view(torch.int16), out_eager.view(torch.int16))
+        assert torch.isfinite(out_eager).all()
+
+        # Independent FP64 oracle across every expert and every route (unclamped SwiGLU).
+        hi, lo = xq.unbind()
+        sh, sl = scales.unbind()
+        assert (lo[:-1].view(torch.uint8) != 0).any(), "low term must be active"
+        max_preact = 0.0
+        for e in range(experts):
+            r0, r1 = int(routing.offsets[e]), int(routing.offsets[e + 1])
+            expected_count = (33 if e < 4 else 32) if want_rt == 8 else 64
+            assert r1 - r0 == expected_count
+            tok_idx = (routing.flat_sorted[r0:r1] // top_k).long()
+            x_exact = (hi[tok_idx].double() * sh[tok_idx, None].double()
+                       + lo[tok_idx].double() * sl[tok_idx, None].double())
+            z = (x_exact @ weights[e].transpose(1, 2)) * planes_gu["wscale"][e, :, None, :].double()
+            max_preact = max(max_preact, float(z.abs().max()))
+            gate, up = z.bfloat16().double()
+            want = gate.sigmoid() * gate * up
+            error = 6 * torch.finfo(torch.float32).eps * want.abs()
+            got = out_eager[r0:r1]
+            assert (got >= (want - error).float().bfloat16()).all()
+            assert (got <= (want + error).float().bfloat16()).all()
+        assert 1.5 < max_preact < 80.0, f"unexpected preactivation range {max_preact}"
+        assert out_eager.abs().sum() > 0
