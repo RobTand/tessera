@@ -6812,6 +6812,21 @@ FP8 returns E4M3FN codes and unfloored FP32 dequantization scales.
 `two_term_fp8.dequantize_e4m3_two_term` reconstructs the FP32 row for PACT's input error.
 Projection replay keeps both terms separate.
 
+The dense FP8 WINDOW route selects `e4m3_per_row_unfloored_t2` from resident checkpoint metadata.
+Each rank must see all input columns. An output-row shard can start inside the wire.
+The loader refuses input-column shards, decode-once prefill, and roles that the fused library cannot serve.
+The functional op `tessera::fused_window_dense_t2` quantizes one BF16 input for all roles.
+Both E4M3 libraries use the same row quantizer as the standalone extension.
+The native E4M3 MMA library reports `native_fused_window_dense_e4m3mma_t2`.
+The FP16 instruction library reports `native_fused_window_dense_t2`.
+
+Each 16-row MMA tile holds eight logical rows. Its two halves accumulate the high and low dots against the same weights.
+Split-K stores both FP32 dots and sums each in split order.
+The epilogue scales the high dot, adds the scaled residual with one FP32 FMA, and applies the weight scale before BF16 rounding.
+A finite zero residual contribution preserves the high product's signed zero.
+T1 and T2 retain the same weight tensors for a given library. The dense manifest omits the fused table, start flag, run pair and block descriptors.
+Both T2 launch pairs remain experimental pending served quality and throughput measurements.
+
 The normative NVFP4 T2 epilogue for two active terms is
 `__double2bfloat16(double(d0)*double(w)*(1.0/double(a0)) + double(d1)*double(w)*(1.0/double(a1)))`.
 Here `d0` and `d1` are term dots, `w` is the weight scale, and `a0` and `a1` are activation multipliers.

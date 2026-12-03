@@ -64,11 +64,12 @@ from __future__ import annotations
 from typing import Any, Mapping
 
 from ..metadata import (
-    ACTIVATION_OPERATORS, BF16_ACTIVATION_CONTRACT, FP8_ACTIVATION_CONTRACT, NVFP4_ACTIVATION_CONTRACT, NVFP4_T2,
+    ACTIVATION_OPERATORS, BF16_ACTIVATION_CONTRACT, FP8_ACTIVATION_CONTRACT, FP8_T2, NVFP4_ACTIVATION_CONTRACT, NVFP4_T2,
     TESSERA_FAMILIES, decide_lane_requirements, module_activation_contract,
 )
 from .dispatch_spec import (
     A4_DENSE_GEMM_SYMBOL, A4_GROUPED_GEMM_SYMBOL,
+    DENSE_WINDOW_FP8_T2, DENSE_WINDOW_FP8_E4M3MMA_T2, FUSED_WINDOW_DENSE_T2_SYMBOL,
     DECODE_ONCE_DENSE_SYMBOL, EAGER_ONLY_LAUNCHES, EXPERIMENTAL_LAUNCHES,
     FUSED_CONTAINER, FUSED_MODULE_FIELDS, FUSED_MODULE_SCHEMA,
     FUSED_Q256_SPELLING, FUSED_WINDOW_DENSE_E2M1_SYMBOL, FUSED_WINDOW_DENSE_SYMBOL, GROUP_SIZE,
@@ -124,7 +125,8 @@ __all__ = [
     "A4_GROUPED_GEMM_SYMBOL",
     "WINDOW_MOE_COMPACT_SYMBOL",
     "ROUTED_FUSED_WINDOW_SYMBOL",
-    "FUSED_WINDOW_DENSE_SYMBOL",
+    "FUSED_WINDOW_DENSE_SYMBOL", "FUSED_WINDOW_DENSE_T2_SYMBOL",
+    "DENSE_WINDOW_FP8_T2", "DENSE_WINDOW_FP8_E4M3MMA_T2", "window_fp8_two_term",
     "EXPERIMENTAL_LAUNCHES",
     "DECODE_ONCE_DENSE_SYMBOL",
     "EAGER_ONLY_LAUNCHES",
@@ -818,9 +820,17 @@ def require_full_activation_k(target: str, operator: str, k_sharded: bool) -> No
 
 
 def window_nvfp4_two_term(declared: Mapping, target: str, mode: str) -> bool:
-    if declared["activation_contract"] == NVFP4_T2:
+    return _window_two_term(declared, target, mode, NVFP4_T2)
+
+
+def window_fp8_two_term(declared: Mapping, target: str, mode: str) -> bool:
+    return _window_two_term(declared, target, mode, FP8_T2)
+
+
+def _window_two_term(declared, target, mode, operator):
+    if declared["activation_contract"] == operator:
         if mode != MODE_RESIDENT:
-            raise ValueError(f"{target}: {NVFP4_T2} requires resident weights, got {mode!r}")
+            raise ValueError(f"{target}: {operator} requires resident weights, got {mode!r}")
         return True
     require_activation_execution(declared, target)
     return False

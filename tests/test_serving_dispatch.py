@@ -1138,7 +1138,7 @@ def test_versioned_activation_dispatch(monkeypatch, factory, operator, layer):
     _resolved(_config(factory()))._declare_once()
     assert digest != current.additional_config["tessera"]["activation_contracts"]
     module = LinearBase() if layer == "linear" else RoutedExperts()
-    if parsed.target_scheme[TARGET]["family"] == TESSERA_NVFP4:
+    if layer == "linear" or parsed.target_scheme[TARGET]["family"] == TESSERA_NVFP4:
         if layer == "routed":
             from window_nvfp4_serving_support import install_moe_protocol
             install_moe_protocol(monkeypatch)

@@ -2,8 +2,8 @@
 
 The compact reader loads the E4M3 WINDOW body and CHANNEL scale plane.
 Every module retains its packed words, lookup tables and fp32 row scales.
-The activation uses vLLM's per-token dynamic E4M3 quantizer.
-The executed activation contract remains fp8_per_token_dynamic.
+The checkpoint selects vLLM's per-token E4M3 quantizer or the fused two-term row quantizer.
+Two-term activations require resident weights and the fused WINDOW kernel.
 The route records the symbol and decoder that each forward uses.
 
 Under TESSERA_E4M3_DECODE_ONCE=1 (default off), each resident module with an
@@ -37,13 +37,13 @@ import torch
 
 from ..alphabet import require_hardware_byte_grid
 from .compile_identity import declared_forward_is_compiled, note_traced_dispatch
-from .scheme import MODES
+from .scheme import DENSE_WINDOW_FP8_E4M3MMA_T2, DENSE_WINDOW_FP8_T2, MODES
 from . import e4m3_prefill
 from .native_window import prepare_dense_native_module
 from .residency import layer_resident_tensors
 from .scheme import (DECODE_ONCE_DENSE_SYMBOL, FUSED_WINDOW_DENSE_SYMBOL, ROUTES, TESSERA_FP8, WINDOW_GEMM_SYMBOL,
-                     parse_compact_blob_for_scheme, require_activation_execution, validate_tessera_scheme)
-from .sharding import plan_shard_for_layer, require_axis_supported
+                     parse_compact_blob_for_scheme, require_full_activation_k, validate_tessera_scheme, window_fp8_two_term)
+from .sharding import AXIS_COLUMNS, plan_shard_for_layer, require_axis_supported
 from .telemetry import (DECODER_NATIVE_FUSED_WINDOW_DENSE,
                         DECODER_NATIVE_FUSED_WINDOW_DENSE_E4M3MMA, DECODER_NATIVE_WINDOW_GEMM,
                         DECODER_NATIVE_WINDOW_DECODE_ONCE_E4M3,
@@ -56,7 +56,7 @@ __all__ = [
     "DENSE_LAUNCH",
     "DENSE_FUSED_LAUNCH",
     "DENSE_FUSED_MMA_E4M3_LAUNCH",
-    "DENSE_LAUNCHES",
+    "DENSE_LAUNCHES", "DENSE_FUSED_T2_LAUNCH", "DENSE_FUSED_MMA_E4M3_T2_LAUNCH",
     "PreparedTesseraFp8Module",
     "PreparedTesseraFp8Batch",
     "prepare_tessera_fp8_module",
@@ -104,8 +104,10 @@ DENSE_FUSED_MMA_E4M3_LAUNCH = (FUSED_WINDOW_DENSE_SYMBOL, DECODER_NATIVE_FUSED_W
 #: ``e4m3_prefill.MIN_M`` with ``torch._scaled_mm``; ``apply`` stamps
 #: ``launch_pair_for(M)``, the pair that ran.
 DENSE_DECODE_ONCE_LAUNCH = (DECODE_ONCE_DENSE_SYMBOL, DECODER_NATIVE_WINDOW_DECODE_ONCE_E4M3)
+DENSE_FUSED_T2_LAUNCH = DENSE_WINDOW_FP8_T2
+DENSE_FUSED_MMA_E4M3_T2_LAUNCH = DENSE_WINDOW_FP8_E4M3MMA_T2
 DENSE_LAUNCHES = (DENSE_LAUNCH, DENSE_FUSED_LAUNCH, DENSE_FUSED_MMA_E4M3_LAUNCH,
-                  DENSE_DECODE_ONCE_LAUNCH)
+                  DENSE_DECODE_ONCE_LAUNCH, DENSE_FUSED_T2_LAUNCH, DENSE_FUSED_MMA_E4M3_T2_LAUNCH)
 
 
 class _Fp8Role:
@@ -344,9 +346,10 @@ def build_tessera_fp8_method(scheme, prefix: str, mode: str):
     if resolved not in MODES:
         raise ValueError(f"unknown residency mode {resolved!r}")
     declared = validate_tessera_scheme(scheme, prefix)
-    require_activation_execution(declared, prefix)
     if declared["family"] != TESSERA_FP8:
         raise ValueError(f"{prefix}: the FP8 route serves {TESSERA_FP8}, not {declared['family']}")
+    operator = declared["activation_contract"]
+    two_term = window_fp8_two_term(declared, prefix, resolved)
     columns, wire_bytes = declared["columns"], declared["wire_bytes"]
 
     from vllm.model_executor.layers.linear import LinearMethodBase
@@ -381,6 +384,7 @@ def build_tessera_fp8_method(scheme, prefix: str, mode: str):
                                         input_size_per_partition=input_size_per_partition,
                                         output_partition_sizes=output_partition_sizes,
                                         input_size=input_size, output_size=output_size)
+            require_full_activation_k(prefix, operator, plan.axis == AXIS_COLUMNS)
             require_axis_supported(TESSERA_FP8, plan)
             weight_loader = extra_weight_attrs.get("weight_loader")
             # The whole container as one opaque blob: a blob has no output axis
@@ -406,6 +410,8 @@ def build_tessera_fp8_method(scheme, prefix: str, mode: str):
             its load-time ``materialize_fp8`` agreement) stays as the test
             oracle and is no longer reached from a serve.
             """
+            if two_term and e4m3_prefill.enabled():
+                raise RuntimeError(f"{prefix}: {e4m3_prefill.FLAG}=1 is not supported with {operator}")
             blob = layer.wire_bytes.data
             if blob.device.type != "cpu":
                 blob = blob.cpu()
@@ -415,7 +421,7 @@ def build_tessera_fp8_method(scheme, prefix: str, mode: str):
             roles = parse_compact_blob_for_scheme(
                 blob.contiguous().numpy().tobytes(), scheme, prefix, device=device)
             prepared = prepare_dense_native_module(
-                roles, layer.tessera_shard_plan, family=TESSERA_FP8, device=device)
+                roles, layer.tessera_shard_plan, family=TESSERA_FP8, device=device, two_term=two_term)
             if prepared.launch_pair not in DENSE_LAUNCHES:
                 # ``apply`` stamps the module's pair; a module on a launch this
                 # route does not publish would serve one function and record
@@ -443,7 +449,8 @@ def build_tessera_fp8_method(scheme, prefix: str, mode: str):
             layer.register_buffer("scale_b",
                                   prepared.row_scale().view(1, layer.tessera_rows).contiguous(),
                                   persistent=False)
-            native_ops.require_native_fp8_quant(f"{prefix}: the Tessera FP8 route's A side")
+            if not two_term:
+                native_ops.require_native_fp8_quant(f"{prefix}: the Tessera FP8 route's A side")
             del layer.wire_bytes
             # The dispatch is ONE graph for every M and both residencies, and
             # the op it contains is a property of this module: declare it here
@@ -467,35 +474,23 @@ def build_tessera_fp8_method(scheme, prefix: str, mode: str):
             x2 = x.reshape(-1, orig[-1])
             if x2.dtype != torch.bfloat16:
                 x2 = x2.to(torch.bfloat16)
-            # A side: per-token dynamic E4M3.  bf16 x fp8 is refused by
-            # _scaled_mm on this hardware, so W8A8 is the only native shape.
-            # The quantiser runs on EVERY path, including the GEMV one: the
-            # lane is handed these codes and applies ``a_scale`` to its fp32
-            # output (``fp8_gemv``, #110 -- folding the scale into a bf16
-            # operand is a rounding ``_scaled_mm`` does not do), so the
-            # activation contract the census reads is the one that ran.
-            a_q, a_scale = native_ops.native_fp8_quant(x2.contiguous())
-            # The packed native GEMM, every M and both residencies.  The
-            # quantizer above is the contract the bundle was prepared against;
-            # the bundle attests it once at preparation and this call runs the
-            # same bytes.  ``layer.tessera_native`` is set by
-            # ``process_weights_after_loading`` or the module does not serve;
-            # the materialised/decode-per-forward branches this replaced are
-            # retired with the decode-to-global paths (the reference decoders
-            # themselves stay, as tests' oracle).
             native = getattr(layer, "tessera_native", None)
             if native is None:
                 raise RuntimeError(
                     f"{prefix}: the Tessera FP8 module was not prepared "
                     "(tessera_native missing); refusing to fall back to a "
                     "materialised weight path this build no longer wires")
-            y = native.apply(a_q, a_scale)
+            if two_term:
+                y = native.apply(x2.contiguous())
+            else:
+                a_q, a_scale = native_ops.native_fp8_quant(x2.contiguous())
+                y = native.apply(a_q, a_scale)
             # Only a module holding a decode-once copy (eager-only) has a pair
             # that depends on M; every other module stamps its one pair without
             # reading the token count, which ``int()`` would pin under compile
             # (``telemetry.route_shape``).
             pair = (native.launch_pair if native.decoded is None
-                    else native.launch_pair_for(int(a_q.shape[0])))
+                    else native.launch_pair_for(int(x2.shape[0])))
             (symbol, decoder), tile_m = pair, 0
             try:
                 emit_route(
