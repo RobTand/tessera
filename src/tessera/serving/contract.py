@@ -1343,8 +1343,19 @@ def _validate_stock_activation_override(entry, at):
         raise ValueError(f"{at}.stock_quant_method must name the stock checkpoint quant method, got {method!r}")
     if not isinstance(operator, str) or operator not in ACTIVATION_OPERATORS:
         raise ValueError(f"{at}.activation_operator {operator!r} must name a published quantizer")
-    if not isinstance(runtime, dict) or not runtime:
-        raise ValueError(f"{at}.qualified_runtime must be a non-empty object, got {runtime!r}")
+    where = f"{at}.qualified_runtime"
+    _require_keys(runtime, where, required={"platform", "runtime_image", "source_digests"})
+    platform = runtime["platform"]
+    if not isinstance(platform, str) or not re.fullmatch(r"sm_[0-9]+|gfx[0-9a-f]+", platform):
+        raise ValueError(f"{where}.platform must name a CUDA or ROCm architecture, got {platform!r}")
+    require_runtime_image(runtime["runtime_image"], f"{where}.runtime_image")
+    sources = runtime["source_digests"]
+    if not isinstance(sources, Mapping) or not sources:
+        raise ValueError(f"{where}.source_digests must map inspected module names to SHA-256 digests")
+    for module, digest in sources.items():
+        if (not isinstance(module, str) or not all(part.isidentifier() for part in module.split("."))
+                or not isinstance(digest, str) or not _SHA256.fullmatch(digest)):
+            raise ValueError(f"{where}.source_digests[{module!r}] must name an inspected module and its SHA-256")
     if not isinstance(entry["overrides"], Mapping) or not entry["overrides"]:
         raise ValueError(f"{at}.overrides must name the stock target")
     return method, operator, json.dumps(runtime, sort_keys=True)
@@ -1388,7 +1399,11 @@ def _validate_stock_overrides(contract):
                         raise ValueError(f"{at}.evidence[{j}].{field} must be a non-empty string")
             library = entry.get("library")
             if library is not None:
-                _require_keys(library, f"{at}.library", required=set(STOCK_KERNEL_LIBRARY_FIELDS))
+                optional = {"source_sha256"} if registry == "stock_activation_overrides" else set()
+                _require_keys(library, f"{at}.library", required=set(STOCK_KERNEL_LIBRARY_FIELDS), optional=optional)
+                if "source_sha256" in library and (
+                        not isinstance(library["source_sha256"], str) or not _SHA256.fullmatch(library["source_sha256"])):
+                    raise ValueError(f"{at}.library.source_sha256 must be a lowercase SHA-256 digest")
                 _validate_library(library, f"{at}.library")
             if registry == "stock_activation_overrides":
                 selector = (*scope, library["module_name_prefix"] if library else None)
@@ -2965,27 +2980,11 @@ PLATFORM_BACKING_STATES = (PLATFORM_BACKED, PLATFORM_UNBACKED, PLATFORM_UNSTATED
 
 def platform_execution_contract(family: str, platform: str, contract: Mapping[str, Any] | None = None,
                                 *, activation_contract: str | None = None) -> tuple[str, str | None]:
-    """Read the operator backing state. An omitted ID selects the legacy family default.
+    """Return the platform backing state and the backed activation ID, if any.
 
-    Returns ``(state, activation_contract)`` where ``state`` is one of
-    :data:`PLATFORM_BACKING_STATES`:
-
-    * ``backed`` -- the platform's ``executes`` entry names an activation
-      contract, and it is that route's own constant.  The contract string is
-      returned beside it so a caller can stamp what it was told rather than
-      re-derive it.
-    * ``unbacked`` -- the entry is present and null.  The platform is declared
-      and this family is attested as having no native route on it.
-    * ``unstated`` -- the platform is not declared, or the platform entry
-      carries no ``executes`` key (every contract before the platform axis,
-      i.e. ``contract_version`` 22 and earlier).  Nothing is attested either
-      way; the contract is ``None``.
-
-    The read is deliberately tolerant of a malformed table: this is consulted
-    on a model-load hot path, and the document's SHAPE is validated once, by
-    ``validate_serving_contract``, not again on every Linear.  A table that
-    cannot be read the way this expects yields ``unstated`` -- the state that
-    changes no behaviour -- and the validator is what refuses it.
+    An omitted or legacy ID reads the family's `executes` entry. Null means unbacked.
+    A nondefault ID reads the family's `activation_contracts` list. Membership means
+    backed and absence means unbacked. Missing platform or lookup tables mean unstated.
     """
     if family not in _FAMILY_TO_ROUTE:
         raise KeyError(
