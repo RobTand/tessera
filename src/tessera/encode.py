@@ -52,7 +52,8 @@ from .diagonals import (
     undo_diagonals,
 )
 from .manifest import WINDOW_BITS_MAX, BodyKind, RotationState, ScalePlaneKind
-from .errors import GrammarError
+from .errors import GrammarError, NonFiniteWindowCost
+from .window_cost import WindowCost
 from .grammar import release_quota, require_release_defined, require_scale_groups
 from .scale_codec import GROUP_WEIGHTS
 from .trellis import SUBSET_COUNT, ConvCode, TCQ
@@ -917,12 +918,6 @@ def _fused_max_rate() -> int:
         ) from None
 
 
-#: Below this, a float32 branch cost cannot overflow: ``(|t| + |x|)^2 * w``
-#: summed over the arity, with every rounding factor ``(1 + 2^-24)`` it can
-#: pick up, stays under the float32 maximum (just below ``2^128``) with a
-#: factor of four to spare.
-_BRANCH_FINITE_BOUND = 2.0 ** 126
-
 #: The CPU class minimum is a comparison tournament up to this rate and
 #: ``torch.min(dim=0)`` above it.  A speed choice, never an answer: both
 #: return the same bytes.  ``torch.min`` with indices runs a scalar loop per
@@ -941,31 +936,8 @@ _BRANCH_FINITE_BOUND = 2.0 ** 126
 _TOURNAMENT_MAX_RATE = 5
 
 
-def _branch_cannot_be_nan(tuples, table, wrows) -> bool:
-    """True when no path cost of this call can ever be NaN.
-
-    Every branch cost is then finite and non-negative (or a signed zero), so
-    a path cost is either finite or ``+inf`` and never NaN.  That is the
-    condition under which a strict ``<`` comparison picks exactly what
-    ``torch.min(dim=0)`` picks: ``torch.min`` treats NaN as the minimum, and
-    a comparison does not.  Any non-finite input, any negative weight, or a
-    magnitude that could overflow a squared difference answers False.
-    """
-    for tensor in (tuples, table) + (() if wrows is None else (wrows,)):
-        if tensor.numel() and not bool(torch.isfinite(tensor).all()):
-            return False
-    if tuples.numel() == 0:
-        return True
-    peak = 1.0
-    if wrows is not None and wrows.numel():
-        if bool((wrows < 0).any()):
-            return False
-        peak = float(wrows.max())
-    reach = float(tuples.abs().max()) + float(table.abs().max())
-    return reach * reach * peak * table.shape[1] < _BRANCH_FINITE_BOUND
-
-
-def _viterbi_window_cpu(tuples, wrows, table, window_bits, rate, cols, chunk):
+def _viterbi_window_cpu(tuples, wrows, table, window_bits, rate, cols, chunk, want_sse=True,
+                        nonfinite: torch.Tensor | None = None):
     """The reference trellis on CPU, step for step, without its copies.
 
     It returns the reference's states and the reference's ``sse`` float,
@@ -996,10 +968,9 @@ def _viterbi_window_cpu(tuples, wrows, table, window_bits, rate, cols, chunk):
       side's ``k + fan/4``, and the property test caught exactly that.
       The value side is ``torch.minimum``, which on equal operands returns
       their common value, and the index rides along as uint8 arithmetic.  A
-      comparison and ``torch.min`` disagree only on NaN, so the tournament
-      runs only when :func:`_branch_cannot_be_nan` holds, and only up to
-      ``_TOURNAMENT_MAX_RATE``, above which ``torch.min`` is as fast;
-      otherwise ``torch.min`` runs as before.
+      finite branch added to any predecessor cannot produce NaN, even
+      when a signed path cost has already overflowed. The rate alone
+      selects between the tournament and ``torch.min``.
     * Four buffers are allocated once per call instead of four to six
       ``[size, n]`` tensors per step.
     """
@@ -1009,10 +980,9 @@ def _viterbi_window_cpu(tuples, wrows, table, window_bits, rate, cols, chunk):
     fan = 1 << rate
     low = size >> rate
     states = torch.empty(steps, cols, dtype=torch.long, device=device)
-    sse = 0.0
+    result = WindowCost(device, want_sse, nonfinite)
     width = max(min(chunk, cols), 0)
-    tournament = (rate <= _TOURNAMENT_MAX_RATE
-                  and _branch_cannot_be_nan(tuples, table, wrows))
+    tournament = rate <= _TOURNAMENT_MAX_RATE
     front = torch.empty(size * width, device=device, dtype=torch.float32)
     spare = torch.empty(size * width, device=device, dtype=torch.float32)
     term = (torch.empty(size * width, device=device, dtype=torch.float32)
@@ -1040,6 +1010,7 @@ def _viterbi_window_cpu(tuples, wrows, table, window_bits, rate, cols, chunk):
         nxt = spare[: size * n].view(size, n)
         cost.fill_(float("inf"))
         cost[0] = 0.0
+        bad_branch = torch.zeros(n, dtype=torch.bool, device=device)
         best = best_flat[: low * n].view(low, n)
         back = back_flat[: steps * low * n].view(steps, low, n)
         for step in range(steps):
@@ -1094,18 +1065,19 @@ def _viterbi_window_cpu(tuples, wrows, table, window_bits, rate, cols, chunk):
                 if w is not None:
                     diff = diff * w[step].t().unsqueeze(1)
                 nxt.copy_(diff.sum(dim=2).t())
+            bad_branch.logical_or_(~nxt.isfinite().all(dim=0))
             nxt.view(low, fan, n).add_(best.unsqueeze(1))
             cost, nxt = nxt, cost
         final, state = cost.min(dim=0)                           # [n]
-        sse += float(final.sum())
         column = torch.empty(steps, n, dtype=torch.long, device=device)
         for step in range(steps - 1, -1, -1):
             column[step] = state
             lowbits = state >> rate
             pred_bits = back[step].gather(0, lowbits.unsqueeze(0)).squeeze(0).long()
             state = (pred_bits << (window_bits - rate)) | lowbits
+        result.record(column, final, bad_branch)
         states[:, start : start + chunk] = column
-    return states, sse
+    return states, result.sse()
 
 
 def viterbi_window(
@@ -1117,17 +1089,18 @@ def viterbi_window(
     chunk: int = 512,
     impl: str = "auto",
     want_sse: bool = True,
+    nonfinite: torch.Tensor | None = None,
 ) -> "tuple[torch.Tensor, float | None]":
     """Exact Viterbi over the bitshift trellis, down every column at once.
 
     ``targets`` is ``[rows, cols]`` already divided by its scale; ``vectors``
     is ``[2^window_bits, arity]`` -- the table's reconstruction per state.
     Returns ``(state[steps, cols] int64, sse)``, ``steps = rows // arity``.
-    ``want_sse=False`` returns ``(state, None)``: the states are the same
-    tensor, and both the fused path and the non-CPU torch reference chain
-    skip the ``final.sum()`` reduction and host round trip -- on the fused
-    path, reading the float is the one sync a Viterbi call has, and the
-    encoder's batch driver, which discards the cost, is what asks for this.
+    With ``want_sse=True``, a non-finite branch, winning cost or SSE raises
+    ``NonFiniteWindowCost``. Each fp32 chunk sum can overflow, so refusal can depend on ``chunk``.
+    With ``want_sse=False``, every state in an invalid column is -1 and the SSE is None.
+    An invalid column sets the optional scalar bool ``nonfinite`` on the targets device.
+    This mode never reads the costs on the host.
 
     The trellis: ``state_t = ((state_{t-1} << R) | bits_t) mod 2^L`` from
     ``state_{-1} = 0``, so a state's ``2^R`` predecessors share its low
@@ -1156,8 +1129,7 @@ def viterbi_window(
     ``impl`` picks the machine, never the answer.  ``"reference"`` is the
     torch chain below -- the definition, and the only path on CPU;
     ``"fused"`` is the Triton step kernel in ``window_viterbi``, which
-    matches the reference states and SSE for path costs without NaNs.
-    See #2150 for a finite-input overflow case. ``"auto"`` takes the fused path
+    matches the reference states and SSE for valid costs. ``"auto"`` takes the fused path
     on CUDA inputs when Triton is present **and the rate is at or below
     ``WINDOW_FUSED_MAX_RATE``**, and the reference otherwise.  ``"fused"``
     asked for explicitly is still honoured above the crossover: the crossover
@@ -1202,7 +1174,7 @@ def viterbi_window(
         if targets.is_cuda and fused_available() and wanted:
             return viterbi_window_fused(targets, vectors, window_bits, rate,
                                         weights=weights, chunk=chunk,
-                                        want_sse=want_sse)
+                                        want_sse=want_sse, nonfinite=nonfinite)
         if impl == "fused":
             raise GrammarError(
                 "the fused window Viterbi is a CUDA path and needs triton; "
@@ -1217,16 +1189,16 @@ def viterbi_window(
             tuples.requires_grad or table.requires_grad
             or (wrows is not None and wrows.requires_grad))
         if not needs_autograd:
-            states, sse = _viterbi_window_cpu(tuples, wrows, table, window_bits, rate,
-                                              cols, chunk)
-            return states, (sse if want_sse else None)
+            return _viterbi_window_cpu(tuples, wrows, table, window_bits, rate,
+                                       cols, chunk, want_sse, nonfinite)
     states = torch.empty(steps, cols, dtype=torch.long, device=device)
-    sse = 0.0
+    result = WindowCost(device, want_sse, nonfinite)
     for start in range(0, cols, chunk):
         x = tuples[:, :, start : start + chunk]                  # [steps, arity, n]
         n = x.shape[2]
         cost = torch.full((size, n), float("inf"), device=device)
         cost[0] = 0.0
+        bad_branch = torch.zeros(n, dtype=torch.bool, device=device)
         # The traceback stores the winning predecessor's top R bits per
         # (step, low class, column).  A byte holds it up to rate 8.
         back = torch.empty(steps, low, n, dtype=torch.uint8 if fan <= 256 else torch.int32,
@@ -1239,20 +1211,21 @@ def viterbi_window(
             if wrows is not None:
                 diff = diff * wrows[step, :, start : start + chunk].t().unsqueeze(1)
             branch = diff.sum(dim=2).t()                          # [size, n]
+            bad_branch.logical_or_(~branch.isfinite().all(dim=0))
             # new state = (low class << R) | new bits: consecutive states
             # share one predecessor class.
             cost = best.repeat_interleave(fan, dim=0) + branch
         final, state = cost.min(dim=0)                           # [n]
-        if want_sse:
-            sse += float(final.sum())
         column = torch.empty(steps, n, dtype=torch.long, device=device)
         for step in range(steps - 1, -1, -1):
             column[step] = state
             lowbits = state >> rate
             pred = back[step].gather(0, lowbits.unsqueeze(0)).squeeze(0).long()
             state = (pred << (window_bits - rate)) | lowbits
+        result.record(column, final, bad_branch)
         states[:, start : start + chunk] = column
-    return states, (sse if want_sse else None)
+    return states, result.sse()
+
 
 
 def _pack_scales(
@@ -2860,6 +2833,8 @@ def encode_units(
                 "units' trellis calls in step"
             )
 
+    nonfinite = (torch.zeros((), dtype=torch.bool, device=weights[0].device)
+                 if BodyKind(body) is BodyKind.WINDOW else None)
     steps = [
         _encode_unit_steps(
             weights[i], forest, rates, code,
@@ -2877,6 +2852,7 @@ def encode_units(
             scale_plane=scale_plane,
             trellis_weighting=trellis_weighting,
             body=body,
+            nonfinite=nonfinite if i == 0 else None,
             window_bits=window_bits,
             window_seed=window_seed,
             window_sigma=window_sigma,
@@ -2892,7 +2868,13 @@ def encode_units(
         )
         for i in range(count)
     ]
-    return _drive_in_step(steps)
+    try:
+        return _drive_in_step(steps, nonfinite)
+    except GrammarError as error:
+        # A refit can reject an invalid pass before the final SSE read.
+        if not isinstance(error, NonFiniteWindowCost) and nonfinite is not None and bool(nonfinite):
+            raise NonFiniteWindowCost() from error
+        raise
 
 
 def _encode_unit_steps(
@@ -2926,6 +2908,7 @@ def _encode_unit_steps(
     refit_gauss_seidel: bool = False,
     refit_lut_exact: bool = False,
     refit_coupled_landing: bool | str = False,
+    nonfinite: torch.Tensor | None = None,
 ):
     """``encode_unit``'s body as a generator: every trellis call is yielded.
 
@@ -3714,7 +3697,13 @@ def _encode_unit_steps(
     error = work - units * scale
     if fitted is not None:
         error = undo_diagonals(error, fitted)
-    sse = float((error ** 2).sum())
+    squared_error = (error ** 2).sum()
+    if nonfinite is not None:
+        # The first unit reads the whole batch flag with its nonnegative SSE.
+        squared_error.masked_fill_(nonfinite, -1)
+    sse = float(squared_error)
+    if sse == -1:
+        raise NonFiniteWindowCost()
 
     if _LUT_LANDING_SINK is not None:
         # Debug-only, floats out, no byte in.  In a non-default landing mode
@@ -3798,7 +3787,7 @@ class _TrellisCall:
         )
 
 
-def _run_joined(calls: "list[_TrellisCall]"):
+def _run_joined(calls: "list[_TrellisCall]", nonfinite):
     """Run one Viterbi over every call's columns; return each call's answer.
 
     At one call the tensor handed to the Viterbi IS that call's tensor -- no
@@ -3814,13 +3803,10 @@ def _run_joined(calls: "list[_TrellisCall]"):
         joined_w = (None if lead.weights is None
                     else torch.cat([c.weights for c in calls], dim=1))
     if lead.body is BodyKind.WINDOW:
-        # ``want_sse=False``: the cost is discarded (the unit's ``sse`` is
-        # computed once at the end from its codes), and not reading it is
-        # what lets the host queue the next block's Viterbi, and the next
-        # unit's, behind this one instead of waiting for it.
+        # The unit computes its SSE from the codes after this pass.
         state, _ = viterbi_window(
             joined, lead.window_vectors, lead.window_bits, lead.rate, weights=joined_w,
-            want_sse=False,
+            want_sse=False, nonfinite=nonfinite,
         )
         if len(calls) == 1:
             return [state]
@@ -3858,13 +3844,12 @@ def _rate_streams(device: torch.device, count: int) -> "list[torch.cuda.Stream]"
     return held[:count]
 
 
-def _run_group(groups: "list[list[_TrellisCall]]") -> list:
+def _run_group(groups: "list[list[_TrellisCall]]", nonfinite) -> list:
     """Run each rate's joined call and return each one's per-call answers.
 
     ``groups[k]`` is rate ``k``'s call from every unit.  On CUDA each rate
     runs on its own side stream, forked from and joined back to the caller's
-    stream, so the window Viterbi's latency-bound step chains of two rates
-    overlap instead of queueing one behind the other.  The calls are the ones
+    stream. Each rate records invalid costs on its own stream. The calls are the ones
     ``_run_joined`` makes one at a time -- same tensors, same plans, same
     kernels -- and share nothing: each reads its own columns and each rate
     has its own plan (the plan key carries the rate), so the answers are the
@@ -3878,12 +3863,13 @@ def _run_group(groups: "list[list[_TrellisCall]]") -> list:
     lead = groups[0][0]
     if (len(groups) < 2 or not lead.targets.is_cuda
             or os.environ.get(_RATE_STREAMS_ENV, "") == "0"):
-        return [_run_joined(calls) for calls in groups]
+        return [_run_joined(calls, nonfinite) for calls in groups]
     device = lead.targets.device
     main = torch.cuda.current_stream(device)
     streams = _rate_streams(device, len(groups))
     ready = main.record_event()
     out = []
+    flags = []
     for stream, calls in zip(streams, groups):
         stream.wait_event(ready)
         for call in calls:
@@ -3893,9 +3879,13 @@ def _run_group(groups: "list[list[_TrellisCall]]") -> list:
             if call.window_vectors is not None:
                 call.window_vectors.record_stream(stream)
         with torch.cuda.stream(stream):
-            out.append(_run_joined(calls))
-    for stream, answers in zip(streams, out):
+            flag = torch.zeros_like(nonfinite)
+            flags.append(flag)
+            out.append(_run_joined(calls, flag))
+    for stream, answers, flag in zip(streams, out, flags):
         main.wait_stream(stream)
+        nonfinite.logical_or_(flag)
+        flag.record_stream(main)
         for answer in answers:
             answer.record_stream(main)
     return out
@@ -3909,7 +3899,7 @@ def _same_request(a, b) -> bool:
     return a.same_call_as(b)
 
 
-def _drive_in_step(steps: list) -> "list[EncodedUnit]":
+def _drive_in_step(steps: list, nonfinite) -> "list[EncodedUnit]":
     """Advance every unit's generator together, joining each round's calls.
 
     Every unit runs the same schedule -- the same passes over the same blocks
@@ -3950,10 +3940,10 @@ def _drive_in_step(steps: list) -> "list[EncodedUnit]":
             # A window span's rate calls, yielded together: join each rate
             # across the units, run the rates as a group, hand each unit its
             # tuple of answers back in its own order.
-            per_rate = _run_group([[pending[i][k] for i in live] for k in range(len(lead))])
+            per_rate = _run_group([[pending[i][k] for i in live] for k in range(len(lead))], nonfinite)
             answers = [tuple(rate[j] for rate in per_rate) for j in range(len(live))]
         else:
-            answers = _run_joined([pending[i] for i in live])
+            answers = _run_joined([pending[i] for i in live], nonfinite)
         for i, answer in zip(live, answers):
             advance(i, answer)
     return results

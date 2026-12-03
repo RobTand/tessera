@@ -11,16 +11,12 @@ the CPU path existed. The seeded matrix covers arities 1 and 2, window widths
 12 and 14, rates 1, 4 and 8, optional weights, and partial column chunks.
 It checks continuous inputs and integer inputs with tied path costs, where
 the first-minimal-index rule decides the bytes.
-The edge cases drive the inputs on which the tournament minimum must stand
-down for ``torch.min`` (NaN, infinities, negative weights, overflow), the
-arity above 2, the rates above 8, and the degenerate shapes.
+Edge cases cover non-finite costs, signed weights, higher arities and rates, and empty inputs.
 ``test_fused_address_products_lower_to_int64`` also compiles all fused
 Triton kernels to TTIR on CPU and verifies that every integer multiplication
 uses signed 64-bit arithmetic.
 """
 from __future__ import annotations
-
-import math
 
 import pytest
 import torch
@@ -146,8 +142,6 @@ def _same(new, old):
     assert torch.equal(new_states, old_states)
     if old_sse is None or new_sse is None:
         assert old_sse is None and new_sse is None
-    elif math.isnan(old_sse):
-        assert math.isnan(new_sse)
     else:
         assert new_sse == old_sse
 
@@ -180,11 +174,6 @@ def test_the_cpu_path_is_the_reference_byte_for_byte(window_bits, rate, arity,
             + 2 * (chunk == 32) + 4 * tied)
     targets, vectors, weights = _problem(window_bits, arity, STEPS, cols,
                                          weighted, tied, seed)
-    tuples = targets.float().reshape(STEPS, arity, cols)
-    wrows = None if weights is None else weights.reshape(STEPS, arity, cols)
-    # These are the inputs the tournament minimum runs on; the edge cases
-    # below are the ones it stands down on.
-    assert encode._branch_cannot_be_nan(tuples, vectors.float(), wrows)
     _same(*_both(targets, vectors, window_bits, rate, weights, chunk))
 
 
@@ -228,71 +217,89 @@ def _edge(window_bits, arity, steps, cols, seed=11):
     return targets, vectors, weights
 
 
-def _poison_target(value):
-    def poison(targets, vectors, weights):
-        targets[3, 5] = value
-        return targets, vectors, weights
-    return poison
+@pytest.mark.parametrize("gradient", [False, True], ids=["cpu", "torch"])
+@pytest.mark.parametrize("case", [
+    "nan-target", "inf-target", "-inf-target", "nan-weight", "inf-weight",
+    "-inf-weight", "nan-table", "inf-table", "-inf-table", "overflow", "issue2150",
+    "final-inf", "final-negative-inf",
+])
+@pytest.mark.parametrize("want_sse", [False, True])
+def test_non_finite_costs(case, gradient, want_sse):
+    targets = torch.zeros(4, 1)
+    table = torch.arange(4.)[:, None]
+    weights = torch.ones_like(targets)
+    if case == "issue2150":
+        weights[0] = 0
+        table[2] = 1e20
+    elif case == "overflow":
+        targets[-1] = 1e20
+    elif case.startswith("final-"):
+        targets.fill_(1e19)
+        if case == "final-negative-inf":
+            weights.neg_()
+    else:
+        value, field = case.rsplit("-", 1)
+        {"target": targets, "weight": weights, "table": table}[field][2] = float(value)
+    targets.requires_grad_(gradient)  # Select the functional torch chain on CPU.
+    args = targets, table, 2, 1, weights
+    if want_sse:
+        with pytest.raises(GrammarError, match="non-finite") as error:
+            states, sse = encode.viterbi_window(*args, impl="reference")
+            pytest.fail(f"{case} returned {states.flatten().tolist()}, SSE {sse}")
+        assert type(error.value).__name__ == "NonFiniteWindowCost"
+        assert isinstance(error.value, ValueError)
+    else:
+        states, sse = encode.viterbi_window(*args, impl="reference", want_sse=False)
+        assert states.flatten().tolist() == [-1] * 4
+        assert sse is None
 
 
-def _poison_weight(value):
-    def poison(targets, vectors, weights):
-        weights[2, 1] = value
-        weights[7, 4] = value
-        return targets, vectors, weights
-    return poison
+@pytest.mark.parametrize("gradient", [False, True], ids=["cpu", "torch"])
+def test_deferred_window_cost_marks_only_invalid_columns(gradient):
+    x = torch.tensor([[0., 1., 2.]] * 4, requires_grad=gradient)
+    table = torch.arange(4.)[:, None]
+    args = table, 2, 1
+    expected, _ = viterbi_window(x, *args)
+    flag = torch.tensor(False)
+    def run(targets):
+        states, sse = encode.viterbi_window(targets, *args, chunk=2, impl="reference",
+                                            want_sse=False, nonfinite=flag)
+        assert sse is None
+        return states
+
+    assert torch.equal(run(x), expected)
+    assert not flag.item()
+    poisoned = x.detach().clone()
+    poisoned[-1, 1] = 1e20
+    expected_bad = expected.clone()
+    expected_bad[:, 1] = -1
+    assert torch.equal(run(poisoned.requires_grad_(gradient)), expected_bad)
+    assert flag.item()
+    assert torch.equal(run(x), expected)
+    assert flag.item()
 
 
-def _negative_weights(targets, vectors, weights):
-    return targets, vectors, weights - 0.75
+
+@pytest.mark.parametrize("gradient", [False, True])
+def test_finite_columns_can_overflow_the_requested_sse(gradient):
+    targets = torch.full((1, 4), 1e19, requires_grad=gradient)
+    table = torch.zeros(4, 1)
+    args = targets, table, 2, 1
+    with pytest.raises(GrammarError, match="non-finite"):
+        encode.viterbi_window(*args, impl="reference")
+    states, sse = encode.viterbi_window(*args, impl="reference", want_sse=False)
+    assert states.tolist() == [[0, 0, 0, 0]] and sse is None
 
 
-def _signed_zero_weights(targets, vectors, weights):
-    weights[::2] = -0.0
-    weights[1::4] = 0.0
-    return targets, vectors, weights
-
-
-def _overflowing_targets(targets, vectors, weights):
-    # (1e20)^2 overflows float32, and a zero weight then makes inf * 0 = NaN.
-    targets[4, 2] = 1e20
-    weights[4, 2] = 0.0
-    targets[6, 3] = -3e19
-    return targets, vectors, weights
-
-
-def _inf_table_row(targets, vectors, weights):
-    vectors[5] = float("inf")
-    return targets, vectors, weights
-
-
-# (name, mutate, expect_safe)
-POISONS = [
-    ("nan-target", _poison_target(float("nan")), False),
-    ("inf-target", _poison_target(float("inf")), False),
-    ("-inf-target", _poison_target(float("-inf")), False),
-    ("nan-weight", _poison_weight(float("nan")), False),
-    ("inf-weight", _poison_weight(float("inf")), False),
-    ("negative-weights", _negative_weights, False),
-    ("overflow", _overflowing_targets, False),
-    ("inf-table", _inf_table_row, False),
-    ("signed-zero-weights", _signed_zero_weights, True),
-]
-
-
-@pytest.mark.parametrize("name,mutate,expect_safe", POISONS,
-                         ids=[p[0] for p in POISONS])
+@pytest.mark.parametrize("rate", [1, 3, 6])
 @pytest.mark.parametrize("arity", [1, 2])
-@pytest.mark.parametrize("rate", [1, 3])
-def test_non_finite_and_signed_inputs_match_the_reference(name, mutate, expect_safe,
-                                                          arity, rate):
-    window_bits, steps, cols = 8, 12, 9
-    targets, vectors, weights = mutate(*_edge(window_bits, arity, steps, cols))
-    wrows = weights.reshape(steps, arity, cols)
-    assert encode._branch_cannot_be_nan(
-        targets.reshape(steps, arity, cols), vectors, wrows) is expect_safe
-    _same(*_both(targets, vectors, window_bits, rate, weights, chunk=4))
-    _same(*_both(targets, vectors, window_bits, rate, None, chunk=4))
+@pytest.mark.parametrize("seed", [11, 17])
+def test_signed_weights_match_the_reference(rate, arity, seed):
+    targets, vectors, weights = _edge(8, arity, 12, 9, seed)
+    weights -= 0.75
+    weights[::4] = -0.
+    weights[1::4] = 0.
+    _same(*_both(targets, vectors, 8, rate, weights, chunk=4))
 
 
 @pytest.mark.parametrize("window_bits,rate,arity,steps,cols,chunk", [
@@ -316,7 +323,7 @@ def test_odd_shapes_match_the_reference(window_bits, rate, arity, steps, cols,
 
 def test_zero_rows_match_the_reference():
     targets = torch.empty(0, 6)
-    vectors = torch.randn(256, 1)
+    vectors = torch.full((256, 1), float("nan"))
     new, old = _both(targets, vectors, 8, 2)
     _same(new, old)
     assert new[0].shape == (0, 6)
