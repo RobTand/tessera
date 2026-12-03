@@ -4682,19 +4682,15 @@ as a value on the receipt, and `device_qualified` withheld for any platform
 the run did not measure. Tooling and protocol only: no contract version, no
 cell, no default moves, and no AMD cell exists. See §4.5d.
 
-Re-stamped 2026-09-11 for the encoder's boundary feed (PrismaQuant
-boundary-feed measurement on the GLM census, sparky, `b81c038ea327`): the
-window Viterbi's chunk loop no longer waits on the device -- the reference's
-per-chunk `float(final.sum())` is accumulated in float64 on the device in the
-same order and read once, or not at all under `want_sse=False`, which is what
-the batch driver asks for -- the per-(block, rate) column index is uploaded
-through pinned memory without a stream sync, and the capture seal's per-unit
-digest is taken ahead of consumption (a plain mapping while sealing, a bound
-`ReferenceHessians` on a helper thread) and accepted at consumption only for
-the same tensor whose bytes re-read to the same exact fingerprint
-(`TESSERA_SEAL_PREFETCH=0` is the inline control). Wire bytes are unchanged
-by construction; `tests/test_encode_host_sync_contract.py` and
-`tests/test_seal_prefetch.py` pin the contracts. See §3.1 and §2.2.
+Re-stamped 2026-09-11 for the encoder's boundary feed. PrismaQuant measured the GLM census on sparky at `b81c038ea327`.
+The fused window Viterbi adds fp32 chunk sums in order on the device and reads the requested SSE once.
+With `want_sse=False`, the call makes no host read.
+The encoder uploads each block's rate indices through pinned memory without a stream sync.
+The capture seal takes the per-unit digest before consumption.
+It uses a plain mapping during sealing or a bound `ReferenceHessians` on a helper thread.
+At consumption, the seal accepts the digest only if the tensor is the same object and its current fingerprint matches the recorded fingerprint.
+`TESSERA_SEAL_PREFETCH=0` selects the inline control. These changes leave the wire bytes unchanged.
+`tests/test_encode_host_sync_contract.py` and `tests/test_seal_prefetch.py` check these contracts. See §3.1 and §2.2.
 
 Re-stamped 2026-09-09 for the OCP MX scale plane (#443, bullets 1 and 2):
 schema minor 8, `ScalePlaneKind.MX`, one E8M0 per 32 weights on SCALE_BASE
@@ -6692,7 +6688,12 @@ at `L=16, R=4`, column 256 × 8,388,608 bytes reaches `2^31`).
 The fused CUDA window Viterbi carries one fp32 cost per predecessor class and column.
 The L2 budget holds two buffers of `2^(L-R)` floats per column. Only the last step writes all state costs.
 Each class keeps its first predecessor unless a later cost is strictly smaller.
-A first NaN therefore keeps its state. Torch can choose a later NaN after finite inputs overflow (#2150).
+A non-finite branch or winning path invalidates its column (#2150).
+The fused kernel assigns negative infinity to an invalid branch. Each minimum carries the error to the final column check.
+An unreachable state can have a positive infinite predecessor cost.
+With `want_sse=True`, a non-finite cost or chunk sum raises `NonFiniteWindowCost`.
+CPU and CUDA can round a chunk sum differently for identical winning costs.
+With `want_sse=False`, each state in an invalid column is -1. The call sets the optional device flag when it encounters an invalid column.
 
 The scan maps adjacent classes to warp lanes. Its tile shrinks when the work per SM is less than one warp.
 It packs columns when the batch has enough columns for every SM.
@@ -6728,19 +6729,16 @@ The pass never waits on the device between chunks (2026-09-11). On the GLM
 census the joined call ended every chunk in `float(final.sum())` and every
 unit began its next LDLQ block with a pageable index upload, each a stream
 sync: the host sat in `cudaStreamSynchronize` 80-85 % of a pass while the GPU
-ran 87-90 % busy and every batch started from an empty queue. When a caller requests the SSE, `viterbi_window_fused` adds each chunk's fp32 sum to a float64
-device scalar in chunk order and reads the result once, returning the reference
-float bit for bit. With `want_sse=False` (as used by `_run_joined`),
-`viterbi_window_fused` skips the scalar allocation, chunk sums and host read,
-and the non-CPU torch reference chain in `encode.viterbi_window` likewise skips
-its per-chunk `float(final.sum())` reduction and host read. `columns_of`
-uploads through pinned memory. The blocks' launches queue behind each other
-and the host runs ahead until the pass's refit reads its floats.
-`tests/test_encode_host_sync_contract.py` pins the fused path (a Viterbi call
-that discards its cost makes no host sync, one that reads it makes one, and an
-LDLQ encode makes the same number of syncs at eight blocks as at two), and
-`tests/test_window_viterbi_cpu.py` pins the non-CPU torch reference chain on
-`meta` tensors.
+ran 87-90 % busy and every batch started from an empty queue. When a caller requests the SSE, the fused Viterbi adds each chunk's fp32 sum to a float64 device scalar.
+It reads that scalar once.
+With `want_sse=False`, the CUDA trellises skip the chunk sums and host read.
+The batch driver gives each concurrent rate a separate error flag.
+The caller's stream waits for each rate and combines its flag with the batch flag.
+The encoder checks the batch flag when it reads the first unit's reconstruction SSE, before it returns any codes.
+If a refit refuses the pass first, the encoder checks the flag before it reports the error.
+`columns_of` uploads the indices through pinned memory.
+`tests/test_encode_host_sync_contract.py` measures the waits for a fused call and for LDLQ encodes with two and eight blocks.
+`tests/test_window_viterbi_cpu.py` checks the reference path on `meta` tensors.
 
 **A window span's rates run concurrently (2026-09-27, tessera#668).** At a
 mixed-rate window rung -- BF16_K1 at q256 1088 or 1152, where every 32-column

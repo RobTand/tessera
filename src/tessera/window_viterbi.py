@@ -14,7 +14,7 @@ Two buffers of class minima share the L2 budget. Only the last step writes
 the full state costs for the epilogue. A separate kernel traces the winning
 states through the stored predecessors.
 
-For path costs without NaNs, the kernels reproduce the reference states and SSE.
+Finite branch costs and winning path costs are required, even when the caller omits the SSE.
 
   * ``enable_fp_fusion=False`` on every launch.  Triton contracts ``a*b + c``
     into an FFMA by default -- measured here, 246017 differing results in a
@@ -28,15 +28,13 @@ For path costs without NaNs, the kernels reproduce the reference states and SSE.
     including the all-``inf`` classes at step 0, where every candidate ties).
     The scan is spelled as a runtime loop rather than a flat unroll
     (``_resolve_scan_unroll``) -- which changes how many loads are in flight and not
-    the order of the comparisons. A NaN at a later predecessor cannot win
-    the strict comparison. Issue #2150 tracks this difference from torch.
+    the order of the comparisons.
   * the branch cost is associated exactly as the reference associates it:
     ``(d*d) * w`` per coordinate, then the arity sum, then ``best + branch``.
 
-The epilogue -- the final ``min`` over states and ``sse += float(final.sum())``
--- is left to torch on the assembled front, so the summation order over a
-chunk is the reference's summation order and the sse is the same float, not
-merely the same number to a tolerance.
+Torch finds the minimum cost for each column. When the caller requests SSE,
+Torch sums each chunk in fp32 and adds the sums in order to a float64 device scalar.
+The caller reads the scalar once.
 """
 from __future__ import annotations
 
@@ -46,6 +44,8 @@ import os
 import threading
 
 import torch
+
+from .window_cost import WindowCost
 
 __all__ = ["fused_available", "viterbi_window_fused", "window_plan_cache_clear"]
 
@@ -330,6 +330,12 @@ def _build():
             tl.store(slot, tl.zeros([BC, BS], dtype=tl.int32), mask=mask)
 
     @triton.jit
+    def _path_cost(prev, branch):
+        # A non-finite branch must win even in an unreachable class. Its
+        # -inf survives every later finite addition and minimum in the column.
+        return tl.where(tl.abs(branch) < float("inf"), prev + branch, -float("inf"))
+
+    @triton.jit
     def _candidate(best_in, base, f, low, li, mask_c, mask_l, x0, w0,
                    xptr, wptr, table, xoff, cols, ARITY: tl.constexpr,
                    RATE: tl.constexpr, HAS_W: tl.constexpr):
@@ -351,7 +357,7 @@ def _build():
                 e = _mul(e, tl.load(wptr + xoff + k * cols, mask=mask_c,
                                     other=0.0)[:, None])
             cost = cost + e
-        return prev + cost
+        return _path_cost(prev, cost)
 
     @triton.jit(do_not_specialize=["step", "back_step"])
     def _step_best(best_in, best_out, back, xptr, wptr, table, ctl,
@@ -389,26 +395,23 @@ def _build():
         x0 = tl.load(xptr + xoff, mask=mask_c, other=0.0)[:, None]
         if HAS_W:
             w0 = tl.load(wptr + xoff, mask=mask_c, other=0.0)[:, None]
-
         else:
             w0 = 1.
 
-        # Seed each class from its first predecessor, including NaN.
-        # Later predecessors win only on a strict decrease.
         best = tl.full([BC, BL], float("inf"), tl.float32)
         pred = tl.zeros([BC, BL], dtype=tl.int32)
         if SCAN_UNROLL <= 0:
             for f in tl.static_range(0, FAN):
                 cand = _candidate(best_in, base, f, low, li, mask_c, mask_l, x0, w0,
                                   xptr, wptr, table, xoff, cols, ARITY, RATE, HAS_W)
-                take = (f == 0) | (cand < best)
+                take = cand < best
                 best = tl.where(take, cand, best)
                 pred = tl.where(take, f, pred)
         else:
             for f in tl.range(0, FAN, loop_unroll_factor=SCAN_UNROLL):
                 cand = _candidate(best_in, base, f, low, li, mask_c, mask_l, x0, w0,
                                   xptr, wptr, table, xoff, cols, ARITY, RATE, HAS_W)
-                take = (f == 0) | (cand < best)
+                take = cand < best
                 best = tl.where(take, cand, best)
                 pred = tl.where(take, f, pred)
 
@@ -424,10 +427,10 @@ def _build():
     def _final_best(best_in, dst, xptr, wptr, table, ctl, cols, step, low,
                     ARITY: tl.constexpr, FAN: tl.constexpr, SIZE: tl.constexpr,
                     HAS_W: tl.constexpr, BL: tl.constexpr, BC: tl.constexpr):
-        """The last step, written as a front, so the epilogue sees the reference's tensor.
+        """Write the final path cost for each state and column.
 
-        Write each class minimum plus the last branch cost. The epilogue then
-        reduces the same state costs in the same order as the reference.
+        A non-finite branch contributes negative infinity. The column minimum
+        carries this value to the cost check after traceback.
         """
         goff = tl.load(ctl + 0)
         loff = tl.load(ctl + 1)
@@ -456,7 +459,7 @@ def _build():
                 e = _mul(e, tl.load(wptr + xoff + k * cols, mask=mask_c,
                                     other=0.0)[:, None, None])
             cost = cost + e
-        cost = best[:, :, None] + cost
+        cost = _path_cost(best[:, :, None], cost)
         tl.store(dst + (loff + ci)[:, None, None] * SIZE
                  + state, cost, mask=mc3 & ml3)
 
@@ -841,7 +844,8 @@ def _plan_for_call(*, device, rows, cols, arity, size, rate, chunk, has_weights)
 
 
 def viterbi_window_fused(targets, vectors, window_bits: int, rate: int,
-                         weights=None, chunk: int = 512, want_sse: bool = True):
+                         weights=None, chunk: int = 512, want_sse: bool = True,
+                         nonfinite: torch.Tensor | None = None):
     """The fused CUDA path behind ``encode.viterbi_window``.
 
     See the module contract for rounding and predecessor selection.
@@ -876,6 +880,7 @@ def viterbi_window_fused(targets, vectors, window_bits: int, rate: int,
     steps = rows // arity
     low = size >> rate
 
+    result = WindowCost(device, want_sse, nonfinite)
     if steps == 0 or cols == 0:
         # Empty inputs have no initial predecessor or final branch cost.
         return (torch.empty(steps, cols, dtype=torch.long, device=device),
@@ -890,8 +895,6 @@ def viterbi_window_fused(targets, vectors, window_bits: int, rate: int,
         plan.capture()
 
     states = torch.empty(steps, cols, dtype=torch.long, device=device)
-    if want_sse:
-        sse_acc = torch.zeros((), dtype=torch.float64, device=device)
     b = 0
     for start in range(0, cols, chunk):
         n = min(chunk, cols - start)
@@ -902,18 +905,17 @@ def viterbi_window_fused(targets, vectors, window_bits: int, rate: int,
 
         cost = plan.front_all[:n].t().contiguous()            # [size, n]
         final, state = cost.min(dim=0)                        # [n]
-        if want_sse:
-            sse_acc.add_(final.sum().to(torch.float64))
         tb = 128
         traceback_kernel[(triton.cdiv(n, tb),)](
             plan.back, state.to(torch.int32), states, n, cols, steps, low, start,
             RATE=rate, SHIFT=window_bits - rate, BC=tb,
             num_warps=4, enable_fp_fusion=False,
         )
+        result.record(states[:, start:start + n], final)
     if plan.owns_input:
         # A persistent plan outlives this call and nothing above waited on
         # the device, so the last traceback is still reading ``plan.back``
         # when this returns; the event is what the next cache hit (possibly
         # on another stream) orders itself behind.
         plan.record_done()
-    return states, (float(sse_acc) if want_sse else None)
+    return states, result.sse()

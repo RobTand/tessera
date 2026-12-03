@@ -23,8 +23,9 @@ import torch
 from tessera.alphabet import BF16_GRID
 from tessera.compensate import block_ldl, regularize_hessian
 from tessera.encode import _TrellisCall, _encode_unit_steps
+from tessera.errors import GrammarError
 from tessera.export import (
-    DEFAULT_CODE, ActivationSource, _plan_for, _resolve_recipe, encode_linears_planes,
+    DEFAULT_CODE, ActivationSource, _plan_for, _resolve_recipe, encode_linear, encode_linears, encode_linears_planes,
     wire_recipe)
 from tessera.manifest import BodyKind, ScalePlaneKind
 
@@ -121,3 +122,26 @@ def test_rate_streams_write_the_serial_bytes(monkeypatch):
             else:
                 assert a[key] == b[key] == c[key], key
     assert serial[0][0].blob != serial[1][0].blob
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=cuda)])
+@pytest.mark.parametrize("count", [1, 2])
+@pytest.mark.parametrize("refits", [0, 2])
+def test_overflowing_window_encode_refuses_bytes(count, refits, device):
+    weights = [_weights(i, device) for i in range(count)]
+    factors = [torch.eye(COLS, device=device) for _ in weights]
+    kwargs = dict(grid=BF16_GRID, q256=Q256, ldl_block=BLOCK, scale_refit=refits,
+                  refit_reach_floor=bool(refits))
+
+    def run():
+        if count == 1:
+            return [encode_linear(weights[0], name="u0", ldl=factors[0], **kwargs)]
+        return encode_linears(weights, names=["u0", "u1"], ldl=factors, **kwargs)
+
+    assert all(unit.blob for unit in run())
+    # The last block feeds a finite residual through this off-diagonal coefficient.
+    factors[-1][-1, 0] = 1e35
+    with pytest.raises(GrammarError, match="non-finite") as error:
+        units = run()
+        pytest.fail(f"overflowing LDLQ pass returned {len(units)} encoded units")
+    assert type(error.value).__name__ == "NonFiniteWindowCost"
