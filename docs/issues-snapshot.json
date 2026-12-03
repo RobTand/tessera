@@ -27829,6 +27829,10 @@
         "state": "CLOSED",
         "title": "[P1] The uniform-control gate accepts invalid byte totals and publishes victories for unmatched arms"
       },
+      "2254": {
+        "state": "OPEN",
+        "title": "[P2] Migrate Tessera CI graph/AST/impacted-test scanner to Rust (tessera-graph-rs)"
+      },
       "226": {
         "state": "CLOSED",
         "title": "[P2] A nonhex denylist digest passes the populated provenance gate while matching no valid input"
