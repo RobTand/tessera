@@ -11617,9 +11617,15 @@ bank-free LDS panel layout (contiguous 64- or 128-bit row reads require a
 different layout), and all 4,096 one-hot WMMA coordinates confirming both
 operands share the same K coordinate mapping per target. On NaN inputs,
 `fp8_per_token_dynamic` propagates NaN through the row scale and codes, whereas
-`e2m1_group16_ue4m3_static` currently clamps a NaN group scale to `0x00`
-(signed zero codes); that unpublished NaN boundary is tracked separately
-pending measurement of vLLM's `scaled_fp4_quant` and a cross-vendor decision.
+`e2m1_group16_ue4m3_static` (and the fused `GateQuant` epilogue in
+`rdna_regdirect_a4.cu`) matches pinned vLLM's `torch.ops._C.scaled_fp4_quant`
+on `sm_121` (#1845):
+group `amax` ignores NaNs (`nan_ignoring_max` / `wave_fmax_f32`) so a mixed
+group takes the non-NaN scale (`0x00` for NaN plus zeros/underflow, `0x7e` for
+NaN plus overflow/Inf) and an all-NaN group emits UE4M3 NaN (`0x7f`), while
+every NaN element (and every element of an all-NaN group) encodes to E2M1
+nibble `7` (`+6.0`, matching PTX `cvt.rn.satfinite.e2m1x2.f32`). Both engines
+are tested against the shared `VLLM_SM121_NAN_PROBES` table.
 
 When a build is unavailable the outcome is per extension
 and per residency, and it is a value the route record stamps, never a

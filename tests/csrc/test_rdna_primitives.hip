@@ -72,7 +72,7 @@ static const auto e4 = [] {
 template<size_t N>
 static uint8_t nearest(float x, const std::array<float, N>& grid) {
     const int sign = std::signbit(x) ? (N == 8 ? 8 : 128) : 0;
-    if (std::isnan(x)) return sign | (N == 8 ? 0 : 127);
+    if (std::isnan(x)) return N == 8 ? 7 : (sign | 127);
     double a = std::fabs(x);
     for (size_t i = 1; i < N; ++i) {
         double mid = (grid[i - 1] + grid[i]) * .5;
@@ -110,7 +110,7 @@ static void check_observation(const Observation& y, size_t i, float x, uint32_t 
     equal("nib-byte", b, y.nib_byte, nearest(nibble, e4));
     equal("encode-fp8", i, y.fp8, nearest(x, e4));
     equal("encode-fp4", i, y.fp4, nearest(x, e2));
-    equal("encode-scale", i, y.scale, nearest(x > 0.f ? x : 0.f, e4));
+    equal("encode-scale", i, y.scale, std::isnan(x) ? 0x7fu : nearest(x > 0.f ? x : 0.f, e4));
     for (int j = 0; j < 8; ++j) {
         float n = nib_value(word >> (4 * j));
         uint16_t half = __builtin_bit_cast(uint16_t, (_Float16)n);
@@ -315,6 +315,8 @@ static void check_fp4_rows(float global, int offset) {
         int i = j % 7;
         float v = (j == 0 ? 6.f : (e2[i] + e2[i + 1]) * .5f) * factors[g % 7];
         if (j == 11 && g == groups) v = NAN;
+        if (g == groups + 1) v = NAN;
+        if (g == groups + 2) v = j == 3 ? NAN : 0.f;
         if (j == 7 && g == 2 * groups) v = INFINITY;
         x.host[offset + g * 16 + j] = T(std::copysign(v, j % 2 ? -1.f : 1.f));
     }
@@ -324,14 +326,17 @@ static void check_fp4_rows(float global, int offset) {
     q.get();
     scales.get();
     for (int g = 0; g < rows * groups; ++g) {
-        float a = 0;
-        for (int j = 0; j < 16; ++j) a = std::max(a, std::fabs(float(x.host[offset + g * 16 + j])));
-        uint8_t sb = g == groups ? 0 : nearest(float(double(float(double(a) / 6.)) * global), e4);
+        float a = NAN;
+        for (int j = 0; j < 16; ++j) {
+            float m = std::fabs(float(x.host[offset + g * 16 + j]));
+            if (!std::isnan(m) && (std::isnan(a) || m > a)) a = m;
+        }
+        uint8_t sb = std::isnan(a) ? 0x7fu : nearest(float(double(float(double(a) / 6.)) * global), e4);
         equal("group scale", g, scales.host[g], sb);
-        float step = float(double(e4[sb]) / global);
+        float step = sb == 0x7fu ? NAN : float(double(e4[sb]) / global);
         for (int j = 0; j < 16; ++j) {
             float v = float(x.host[offset + g * 16 + j]);
-            float norm = sb ? float(double(v) / step) : std::copysign(0.f, v);
+            float norm = sb ? float(double(v) / step) : (std::isfinite(v) ? std::copysign(0.f, v) : NAN);
             equal("packed group code", g * 16 + j, (q.host[g * 8 + j / 2] >> (4 * (j % 2))) & 15,
                   nearest(norm, e2));
         }
@@ -469,13 +474,14 @@ int main(int argc, char** argv) {
         }
         uint32_t bits;
         while (std::scanf("%x", &bits) == 1) {
-            float g = __builtin_bit_cast(float, bits), a = 0;
+            float g = __builtin_bit_cast(float, bits);
             float x[16];
             for (float& v : x) {
                 if (std::scanf("%x", &bits) != 1) return 2;
                 v = __builtin_bit_cast(float, uint32_t(bits << 16));
-                a = std::max(a, std::fabs(v));
             }
+            float a = std::fabs(x[0]);
+            for (int j = 1; j < 16; ++j) a = nan_ignoring_max(a, std::fabs(x[j]));
             uint8_t sb = group16_scale_byte(a, g);
             std::printf("%u", sb);
             for (float v : x) std::printf(" %u", group16_code(v, sb, g));

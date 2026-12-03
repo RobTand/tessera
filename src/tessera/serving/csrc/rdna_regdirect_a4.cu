@@ -114,8 +114,8 @@ __device__ __forceinline__ void write_quant(QuantOutput out, int64_t at, Vec<uin
     static_assert(V == 1 || V == 4);
     float peak = fabsf(widen(bits[0]));
     #pragma unroll
-    for (int j = 1; j < V; ++j) peak = nan_propagating_max(peak, fabsf(widen(bits[j])));
-    uint8_t sb = group16_scale_byte(wave_max_f32<16 / V>(peak), out.global);
+    for (int j = 1; j < V; ++j) peak = nan_ignoring_max(peak, fabsf(widen(bits[j])));
+    uint8_t sb = group16_scale_byte(wave_fmax_f32<16 / V>(peak), out.global);
     if (!(at & 15)) out.scales[at / 16] = sb;
     uint16_t packed = 0;
     #pragma unroll
