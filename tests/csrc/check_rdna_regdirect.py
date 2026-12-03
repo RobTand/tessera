@@ -48,6 +48,11 @@ def main():
             if name == "rdna_wmma_atom":
                 probe = opcode in text[text.rindex(name + ":", 0, match.start()):match.start()]
             reducer = re.search(r"13reduce_splitsILi([12])ELi([14])E", name)
+            if reducer or re.search(r"20reduce_splits_pairedILi", name):
+                next_free = int(re.search(r"\.amdhsa_next_free_vgpr (\d+)", metadata)[1])
+                used = int(re.search(rf"\.set {re.escape(name)}\.num_vgpr, (\d+)", text)[1])
+                if next_free != used:
+                    raise ValueError(f"{name} has next_free_vgpr {next_free}, used {used}")
             if reducer:
                 p, width = map(int, reducer.groups())
                 reducers.add((p, width))
@@ -70,18 +75,20 @@ def main():
             raise ValueError(f"missing paired split reduction widths: found {sorted(paired_reducers)}")
         variants = set()
         prices = set()
-        print("arch,L,projections,tables,M_tiles,dump,static_LDS_bytes,dynamic_LDS_bytes,VGPRs_used,next_free_VGPR,private_bytes,SGPR_spills,VGPR_spills", flush=True)
-        for match in re.finditer(r"\.amdhsa_kernel (\w*regdirect6kernelILi(\d+)ELi(\d+)ELi(\d+)ELi(\d+)ELb([01])\w*)\n"
+        print("arch,paired,L,projections,tables,M_tiles,dump,static_LDS_bytes,dynamic_LDS_bytes,VGPRs_used,next_free_VGPR,private_bytes,SGPR_spills,VGPR_spills", flush=True)
+        for match in re.finditer(r"\.amdhsa_kernel (\w*regdirect(6kernel|13kernel_paired)"
+                                 r"ILi(\d+)ELi(\d+)ELi(\d+)ELi(\d+)E(?:Lb([01])E)?\w*)\n"
                                  r"(.*?)\.end_amdhsa_kernel", text, re.S):
-            name, window, projections, tables, mt, dump, metadata = match.groups()
+            name, variant_name, window, projections, tables, mt, dump, metadata = match.groups()
+            paired = int(variant_name == "13kernel_paired")
+            dump = dump or "0"
             lds, next_free, private = [int(re.search(rf"\.amdhsa_{field} (\d+)", metadata)[1])
                                    for field in ("group_segment_fixed_size", "next_free_vgpr", "private_segment_fixed_size")]
             vgprs = int(re.search(rf"\.set {re.escape(name)}\.num_vgpr, (\d+)", text)[1])
             body = text[text.rindex(name + ":", 0, match.start()):match.start()]
-            if mt == "1" and dump == "0":
-                streaming = re.search(r"(?:global|flat)_load_(?:b32|dword)\b[^\n]*(?:TH_LOAD_NT|\bslc\s+dlc\b)", body)
-                if bool(streaming) != (args.arch == "gfx1201"):
-                    raise ValueError(f"{name} has the wrong R4 wire cache policy on {args.arch}")
+            streaming = re.search(r"(?:global|flat)_load_(?:b32|dword)\b[^\n]*(?:TH_LOAD_NT|\bslc\s+dlc\b)", body)
+            if bool(streaming) != (args.arch == "gfx1201" and mt == "1" and dump == "0"):
+                raise ValueError(f"{name} has the wrong R4 wire cache policy on {args.arch}")
             nbytes = rdna_regdirect.lds_bytes(int(window), int(tables), arch=args.arch, dump=dump == "1")
             prices.add(f"static_assert(lds_bytes({window}, {tables}, {int(args.arch == 'gfx1151')}, {dump}) == {nbytes});")
             if next_free != vgprs:
@@ -92,40 +99,14 @@ def main():
                 raise ValueError(f"{name} lacks a halfword LDS lookup")
             if not re.search(r"ds_(?:store|write)_b128\b|global_load_lds_b128\b", body):
                 raise ValueError(f"{name} lacks a 16-byte LDS table copy")
-            variant = tuple(map(int, (window, projections, tables, mt, dump)))
+            variant = (paired, *map(int, (window, projections, tables, mt, dump)))
             variants.add(variant)
             print(args.arch, *variant, lds, nbytes, vgprs, next_free, private, *spills[name], sep=",", flush=True)
-        expected = {(l, p, nt, mt, d) for l in range(10, 15) for p in (1, 2)
-                    for nt in range(1, p + 1) for d in (0, 1)
+        expected = {(pair, l, p, nt, mt, d) for l in range(10, 15) for p in (1, 2)
+                    for nt in range(1, p + 1) for pair, d in ((0, 0), (0, 1), (1, 0))
                     for mt in ((1,) if d else (1, 2, 4) if p == 1 else (1, 2))}
         if variants != expected:
             raise ValueError(f"missing or unexpected RDNA kernel variants: {expected ^ variants}")
-        residual_variants = set()
-        for match in re.finditer(r"\.amdhsa_kernel (\w*regdirect15kernel_residualILi(\d+)ELi(\d+)ELi(\d+)E\w*)\n"
-                                 r"(.*?)\.end_amdhsa_kernel", text, re.S):
-            name, window, projections, tables, metadata = match.groups()
-            lds, next_free, private = [int(re.search(rf"\.amdhsa_{field} (\d+)", metadata)[1])
-                                       for field in ("group_segment_fixed_size", "next_free_vgpr", "private_segment_fixed_size")]
-            vgprs = int(re.search(rf"\.set {re.escape(name)}\.num_vgpr, (\d+)", text)[1])
-            body = text[text.rindex(name + ":", 0, match.start()):match.start()]
-            streaming = re.search(r"(?:global|flat)_load_(?:b32|dword)\b[^\n]*(?:TH_LOAD_NT|\bslc\s+dlc\b)", body)
-            if bool(streaming) != (args.arch == "gfx1201"):
-                raise ValueError(f"{name} has the wrong R4 wire cache policy on {args.arch}")
-            if next_free != vgprs:
-                raise ValueError(f"{name} has next_free_vgpr {next_free}, used {vgprs}")
-            if opcode not in body:
-                raise ValueError(f"{name} lacks {opcode}")
-            if args.arch == "gfx1151" and not re.search(r"ds_(?:load|read)_u16(?:_d16(?:_hi)?)?\b", body):
-                raise ValueError(f"{name} lacks a halfword LDS lookup")
-            if not re.search(r"ds_(?:store|write)_b128\b|global_load_lds_b128\b", body):
-                raise ValueError(f"{name} lacks a 16-byte LDS table copy")
-            variant = tuple(map(int, (window, projections, tables)))
-            residual_variants.add(variant)
-            nbytes = rdna_regdirect.lds_bytes(int(window), int(tables), arch=args.arch, dump=False)
-            print("residual", args.arch, *variant, 1, 0, lds, nbytes, vgprs, next_free, private, *spills[name], sep=",", flush=True)
-        expected_residual = {(l, p, nt) for l in range(10, 15) for p in (1, 2) for nt in range(1, p + 1)}
-        if residual_variants != expected_residual:
-            raise ValueError(f"missing or unexpected RDNA residual kernel variants: {expected_residual ^ residual_variants}")
         source = ['#include "rdna_regdirect.cuh"', "using tessera::rdna::regdirect::lds_bytes;", *sorted(prices)]
         subprocess.run([os.environ.get("CXX", "c++"), "-std=c++17", "-x", "c++", "-fsyntax-only",
                         "-I" + str(here.parents[1] / "src/tessera/serving/csrc"), "-"],
