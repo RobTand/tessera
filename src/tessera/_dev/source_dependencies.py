@@ -388,9 +388,10 @@ def _walk_within_root(current, parts, base, budget, links=None):
             # ``readlink`` on an in-root path: the only filesystem question
             # this walk ever asks, and never about a location outside root.
             link = os.readlink(candidate)
-        except OSError:
-            # Not a link, or nothing there to be one.  The name stands, which
-            # is what ``resolve(strict=False)`` does with it too.
+        except (OSError, ValueError):
+            # Not a link, nothing there to be one, or a name no file can have
+            # (a NUL, where ``readlink`` raises ValueError).  The name stands,
+            # which is what ``resolve(strict=False)`` does with it too.
             current = candidate
             continue
         if links is not None:

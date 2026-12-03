@@ -867,7 +867,11 @@ impl<'s, 't> Resolver<'s, 't> {
                 continue;
             }
             let candidate = current.join(&PyPath::parse(part));
-            let Ok(link) = std::fs::read_link(os_path(&candidate)?) else {
+            // A NUL makes Python's readlink raise ValueError, which the walk
+            // treats like "not a link": the name stands.
+            let text = candidate.to_string();
+            let link = (!text.contains('\0')).then(|| std::fs::read_link(&text).ok()).flatten();
+            let Some(link) = link else {
                 current = candidate;
                 continue;
             };

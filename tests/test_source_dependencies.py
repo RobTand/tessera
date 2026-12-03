@@ -1356,6 +1356,17 @@ read()
     assert lines == expected_lines
 
 
+def test_a_nul_in_a_resolved_name_is_an_exact_edge(tmp_path):
+    """``readlink`` raises ValueError on a NUL. Raised past the walk, it lost the
+    read without a flag, or -- beside a refused alternative -- decided by set
+    order between that and an unplaced read."""
+    source = 'from pathlib import Path\nPath("a\\x00b").resolve().read_text()\n'
+    assert _scan_full(source, tmp_path) == ({tmp_path / "a\x00b"}, False, False)
+    either = ('from pathlib import Path\nimport sys\nif sys.argv:\n    name = "a\\x00b"\nelse:\n'
+              '    name = "/outside/x"\nPath(name).resolve().read_text()\n')
+    assert _scan_full(either, tmp_path) == (set(), False, True)
+
+
 _needs_rust = pytest.mark.skipif(
     not os.environ.get(RUST_SCANNER), reason=f"{RUST_SCANNER} names no tessera-srcdeps-rs binary")
 
