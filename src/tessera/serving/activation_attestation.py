@@ -21,6 +21,8 @@ __all__ = [
     "E4M3_MAX_FINITE",
     "E4M3_NAN_BYTES",
     "BOUNDARIES",
+    "ROW_TERM_CONTRACTS",
+    "ROW_TERM_OPS_BY_BACKEND",
     "Probe",
     "PROBES",
     "bf16_bits",
@@ -30,6 +32,7 @@ __all__ = [
     "nearest_e4m3_bytes",
     "probe_coverage",
     "nearest_e2m1_codes",
+    "platform_allows_bare_metal",
     "validate_activation_quantizers",
     "validate_attestation",
 ]
@@ -361,11 +364,26 @@ ROW_TERM_OPS = {
     NVFP4_T2: "tessera.multi_term_nvfp4.quantize_nvfp4_multi_term_cuda",
     FP8_T2: "tessera.two_term_fp8_cuda.quantize_e4m3_two_term_packed",
 }
+ROW_TERM_OPS_BY_BACKEND = {
+    "cuda": ROW_TERM_OPS,
+    "rocm": {FP8_T2: "tessera.rdna_quant.e4m3_per_row_unfloored_t2_packed"},
+}
+ROW_TERM_CONTRACTS = frozenset(name for ops in ROW_TERM_OPS_BY_BACKEND.values() for name in ops)
+_ROCM_PLATFORM = re.compile(r"gfx[0-9a-f]+")
+
+
+def platform_allows_bare_metal(platform: str, platforms: Mapping[str, Any]) -> bool:
+    """Check for an explicit null serve image on a published ROCm platform."""
+    if not isinstance(platforms, Mapping) or platform not in platforms:
+        return False
+    meta = platforms[platform]
+    return (isinstance(meta, Mapping) and "serve_image" in meta and meta["serve_image"] is None
+            and _ROCM_PLATFORM.fullmatch(platform or "") is not None)
 
 
 def row_term_probes(name, width=64):
     """Return the frozen probe rows as BF16 words. Extend production rows with +0."""
-    if name not in ROW_TERM_OPS or width < 64 or width % 64:
+    if name not in ROW_TERM_CONTRACTS or width < 64 or width % 64:
         raise ValueError(f"invalid row_terms_v1 operator or width: {name!r}, {width!r}")
 
     def row(*values):
@@ -416,10 +434,8 @@ def check_term_rows(terms, labels, singles, at):
 
 def _row_terms(contract, name, platform, generated, at):
     _keys(contract, at, {"vectors"})
-    if re.fullmatch(r"gfx[0-9a-f]+", platform or ""):
+    if _ROCM_PLATFORM.fullmatch(platform or ""):
         backend = "rocm"
-        if generated["gcn_arch"] != platform:
-            raise ValueError(f"{at}: platform {platform!r} disagrees with gcn_arch {generated['gcn_arch']!r}")
     elif re.fullmatch(r"sm_[0-9]+", platform or ""):
         backend = "cuda"
         capability = generated["compute_capability"]
@@ -427,8 +443,7 @@ def _row_terms(contract, name, platform, generated, at):
             raise ValueError(f"{at}: platform {platform!r} disagrees with compute_capability {capability!r}")
     else:
         raise ValueError(f"{at}: invalid row-term platform {platform!r}")
-    if not re.fullmatch(r"[0-9a-f]{64}", generated["generator_sha256"]):
-        raise ValueError(f"{at}: invalid generator_sha256")
+    expected_op = ROW_TERM_OPS_BY_BACKEND[backend].get(name)
     rows = row_term_probes(name)
     placements = published_placements(rows)
     vectors = contract["vectors"]
@@ -447,7 +462,7 @@ def _row_terms(contract, name, platform, generated, at):
         if v["backend"] != backend:
             raise ValueError(f"{at}.{ident}.backend must be {backend!r} for {platform}, got {v['backend']!r}")
         op = v["op"]
-        if not isinstance(op, str) or not op.strip() or (backend == "cuda" and op != ROW_TERM_OPS[name]):
+        if expected_op is None or op != expected_op:
             raise ValueError(f"{at}.{ident}.op {op!r} does not identify the {backend} operator for {name}")
         if not isinstance(v["kernel_build"], str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", v["kernel_build"]):
             raise ValueError(f"{at}.kernel_build must identify the loaded binary by SHA-256")
@@ -499,17 +514,17 @@ def _keys(payload: Any, where: str, required: frozenset, optional=frozenset()) -
         raise ValueError(f"{where} carries unknown field(s) {unknown}")
 
 
-def validate_activation_quantizers(block: Any, *, platforms: Iterable[str],
+def validate_activation_quantizers(block: Any, *, platforms: Mapping[str, Any] | Iterable[str],
                                    cell_contracts: Mapping[str, Iterable[str]],
                                    require_image,
                                    where: str = "runtime_contract.activation_quantizers",
                                    ) -> None:
-    """Validate each platform's image-scoped activation measurements.
+    """Validate the activation measurements for each platform.
 
     Static v2 tables identify a quantizer used by a serving cell on the platform.
     A v3 row-term vector identifies the device operator and its loaded binary.
     Its measurement can precede serving qualification. Each image has one entry
-    on a platform. An empty platform mapping publishes no measurements.
+    on a platform. A ROCm platform without a serve image can have a bare-metal entry.
     """
     _keys(block, where, frozenset({"schema", "generator", "platforms"}))
     if block["schema"] not in (ACTIVATION_QUANTIZER_SCHEMA, ACTIVATION_QUANTIZER_V3_SCHEMA):
@@ -537,19 +552,19 @@ def validate_activation_quantizers(block: Any, *, platforms: Iterable[str],
                 f"{at} must be a non-empty list of one attestation per image "
                 f"the platform publishes, got {type(attestations).__name__}")
         served = set(cell_contracts.get(platform, ()))
+        allow_bare_metal = (isinstance(platforms, Mapping)
+                            and platform_allows_bare_metal(platform, platforms))
         seen_images: set = set()
         row_term_scopes = set()
         for index, entry in enumerate(attestations):
             validate_attestation(entry, served, require_image, f"{at}[{index}]",
-                                 schema=block["schema"], platform=platform)
+                                 schema=block["schema"], platform=platform, allow_bare_metal=allow_bare_metal)
             image = entry["generated"]["image"]
             if image in seen_images:
                 raise ValueError(
-                    f"{at}[{index}].generated.image {image!r} is already "
-                    "attested on this platform; two entries naming one image "
-                    "is a shadowed attestation, not a second one")
+                    f"{at}[{index}].generated.image {image!r} is already attested on this platform")
             seen_images.add(image)
-            for name in entry["contracts"].keys() & ROW_TERM_OPS.keys():
+            for name in entry["contracts"].keys() & ROW_TERM_CONTRACTS:
                 backend = entry["contracts"][name]["vectors"][0]["backend"]
                 scope = (name, platform, backend)
                 if scope in row_term_scopes:
@@ -558,32 +573,47 @@ def validate_activation_quantizers(block: Any, *, platforms: Iterable[str],
 
 
 def validate_attestation(entry: Any, served: set, require_image, at: str, *,
-                         schema=ACTIVATION_QUANTIZER_SCHEMA, platform=None) -> None:
-    """One image's ``{generated, contracts}`` attestation, validated alone.
-
-    The unit the generator's own ``emit`` output checks against before it is
-    merged into a platform's list: a single-image block is valid input to the
-    merge exactly when this passes it.
-    """
+                         schema=ACTIVATION_QUANTIZER_SCHEMA, platform=None,
+                         allow_bare_metal: bool = False) -> None:
+    """Validate one ``{generated, contracts}`` entry before it joins a platform's list."""
     _keys(entry, at, frozenset({"generated", "contracts"}))
+    v3 = schema == ACTIVATION_QUANTIZER_V3_SCHEMA
+    rocm = v3 and _ROCM_PLATFORM.fullmatch(platform or "") is not None
     generated_keys = _GENERATED_KEYS
-    if schema == ACTIVATION_QUANTIZER_V3_SCHEMA and (platform or "").startswith("gfx"):
+    if rocm:
         generated_keys = generated_keys - {"compute_capability"} | {"gcn_arch"}
-    _keys(entry["generated"], at + ".generated", generated_keys)
-    require_image(entry["generated"]["image"], at + ".generated.image")
-    for field in sorted(generated_keys - {"image"}):
-        value = entry["generated"][field]
-        if not isinstance(value, str) or not value:
-            raise ValueError(f"{at}.generated.{field} must be a non-empty string")
+    generated = entry["generated"]
+    _keys(generated, at + ".generated", generated_keys)
     contracts = entry["contracts"]
     if not isinstance(contracts, Mapping) or not contracts:
         raise ValueError(f"{at}.contracts must be a non-empty object")
+    image, vllm = generated["image"], generated["vllm"]
+    if (image is None) != (vllm is None):
+        raise ValueError(f"{at}.generated.image and vllm must both be null or both identify a runtime")
+    optional = {"image"}
+    if image is None:
+        if not (allow_bare_metal and rocm and contracts.keys() <= ROW_TERM_CONTRACTS):
+            raise ValueError(
+                f"{at}.generated.image can be null only for bare-metal ROCm v3 row_terms_v1 "
+                "on a platform without a serve_image")
+        optional.add("vllm")
+    else:
+        require_image(image, at + ".generated.image")
+    for field in sorted(generated_keys - optional):
+        value = generated[field]
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"{at}.generated.{field} must be a non-empty string")
+    if rocm and generated["gcn_arch"] != platform:
+        raise ValueError(f"{at}.generated.gcn_arch must match platform {platform!r}, got {generated['gcn_arch']!r}")
+    if v3 and (rocm or contracts.keys() & ROW_TERM_CONTRACTS):
+        if not re.fullmatch(r"[0-9a-f]{64}", generated["generator_sha256"]):
+            raise ValueError(f"{at}.generated.generator_sha256 must be a 64-digit lowercase hex digest")
     for name, contract in contracts.items():
         where = f"{at}.contracts[{name!r}]"
-        if name in ROW_TERM_OPS:
-            if schema != ACTIVATION_QUANTIZER_V3_SCHEMA:
+        if name in ROW_TERM_CONTRACTS:
+            if not v3:
                 raise ValueError(f"{where} requires schema {ACTIVATION_QUANTIZER_V3_SCHEMA!r}, got {schema!r}")
-            _row_terms(contract, name, platform, entry["generated"], where)
+            _row_terms(contract, name, platform, generated, where)
         else:
             _validate_contract(contract, name, served, where)
 

@@ -9,9 +9,9 @@ torch = pytest.importorskip("torch", reason="the device quantizers require torch
 
 @cache
 def _width64(contract):
-    from experiments import attest_activation_quantizer as generator
+    from experiments.activation_row_terms import cuda_row_term_vectors
 
-    return generator.row_term_vectors(contract)
+    return cuda_row_term_vectors(contract)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip is not None, reason="requires an NVIDIA CUDA device")
@@ -39,11 +39,11 @@ def test_gb10_reproduces_packaged_row_terms(contract, source, digest):
 @pytest.mark.parametrize("contract", ["e2m1_group16_ue4m3_dynamic_t2", "e4m3_per_row_unfloored_t2"])
 @pytest.mark.parametrize("width", [64, 1024, 1792, 2048, 4096])
 def test_native_row_terms_batch_invariance(contract, width):
-    from experiments import attest_activation_quantizer as generator
+    from experiments.activation_row_terms import cuda_row_term_vectors
 
     if contract.startswith("e2m1") and torch.cuda.get_device_capability() not in ((12, 0), (12, 1)):
         pytest.skip("NVFP4 requires SM120 or SM121")
-    vectors = _width64(contract) if width == 64 else generator.row_term_vectors(contract, width)
+    vectors = _width64(contract) if width == 64 else cuda_row_term_vectors(contract, width)
     singles = {v["id"]: v["terms"] for v in vectors if v["shape"] == [1, width]}
     narrow = {v["id"]: v["terms"] for v in _width64(contract) if v["shape"][0] == 1}
     assert singles.keys() == narrow.keys()

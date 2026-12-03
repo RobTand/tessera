@@ -7066,16 +7066,33 @@ The `tessera.activation-quantizer.v3` block retains v2 static tables.
 Each T2 operator has one receipt per platform and backend, across images.
 CUDA receipts bind an `sm_<digits>` platform to the measured `compute_capability` and a CUDA operator.
 ROCm receipts bind a `gfx<hex>` platform to the measured `gcn_arch` and a ROCm operator.
+The ROCm FP8 T2 operator is `tessera.rdna_quant.e4m3_per_row_unfloored_t2_packed`.
+A ROCm v3 receipt can set both `generated.image` and `generated.vllm` to
+`null` when the platform's `serve_image` is `null` and every contract uses
+`row_terms_v1`. Each platform can have one bare-metal receipt. Image-backed
+receipts require an image digest and a vLLM version.
+For ROCm receipts, `generated.driver` records the `amdgpu` driver version or
+the host kernel release.
+`generated.generator_sha256` is the SHA-256 of
+`experiments/attest_activation_quantizer.py`. The measurement helpers are in
+`experiments/activation_row_terms.py` and `experiments/static_nvfp4_attestation.py`.
+The digest does not cover these modules.
+Use `verify --verdict-json PATH` to record the verification status, exit code,
+scope, vector count, matches, and differences. The status is `pass` for a
+match, `fail` for a mismatch, or `error` if verification cannot complete.
 The `row_terms_v1` vectors encode inputs as flat row-major four-digit BF16 words.
 Each term carries contiguous logical `codes_hex` and one eight-digit `row_scale_f32_bits` word per row.
 NVFP4 adds `group_scales_hex`. Each vector names the backend, op and SHA-256 of the loaded library.
 Verify with the retained library. Rebuilding in the same image can change the SHA-256.
 Order 2 retained its libraries under `/mnt/shared/flux-jobs/prismaquant-tessera-order2-cLYRKw81/extensions/`.
 Order 4 retained the v73 NVFP4 library under `/mnt/shared/flux-jobs/prismaquant-tessera-2189-MSrSyDaU/extensions/`.
+Contract v75 publishes bare-metal ROCm FP8 T2 (`e4m3_per_row_unfloored_t2`) receipts for `gfx1151` and `gfx1201`, and retained both compiled libraries under `/mnt/shared/flux-jobs/rocm-v3-attestation-20261202/libs/`.
 The generator publishes single rows, their ordered batch and the batch with padding at both ends.
 It also compares reversed, split and padded batches with the single-row outputs.
-A GB10 produced eight NVFP4 vectors and nine FP8 vectors. For the BF16 row starting
-with ±2⁻¹³³, the FP8 high scale has bits `00000092` and the first two codes are `7efe`.
+A GB10 produced eight NVFP4 vectors and nine FP8 vectors. The `gfx1151` and
+`gfx1201` captures each produced the same nine FP8 vectors, with bit-identical
+terms across all three devices. For the BF16 row starting with ±2⁻¹³³, the
+FP8 high scale has bits `00000092` and the first two codes are `7efe`.
 The low scale has bits `00000000` and the first two codes are `0080`.
 A device-vector receipt qualifies the quantizer at its measured scope. Serving cells require separate launch evidence.
 
