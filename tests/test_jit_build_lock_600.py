@@ -326,23 +326,41 @@ def test_next_process_avoids_abandoned_build(tmp_path, ending):
 
 def test_reload_keeps_the_mapped_library_lease(tmp_path):
     subprocess.run([sys.executable, "-c", textwrap.dedent(f"""
-        import fcntl, importlib, mmap
+        import fcntl, importlib, mmap, os, sys
         from pathlib import Path
         import pytest
-        from tessera.serving import ext
+        register = os.register_at_fork
+        registrations = []
 
-        assert not ext._FORK_REGISTERED
+        def observe(**callbacks):
+            child = callbacks.get("after_in_child")
+            if getattr(child, "__module__", None) == "tessera.serving.ext":
+                lock = sys.modules[child.__module__]._FD_LOCK
+                assert lock.acquire(blocking=False), "fork registration held the descriptor lock"
+                lock.release()
+                registrations.append(lock)
+            register(**callbacks)
+
+        os.register_at_fork = observe
+        from tessera.serving import ext
+        eager = list(registrations)
         directory = Path({str(tmp_path)!r}) / ("build" + ext.GUARDED_BUILD_SUFFIX)
         with ext.jit_build_directory(directory) as workspace:
             library = Path(workspace) / "library.so"
             library.write_bytes(b"library")
         with library.open("rb") as handle, mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ):
+            registry, workspaces = ext._TRANSIENT_FILES, ext._WORKSPACES
+            generation = ext._FORK_GENERATION
             importlib.reload(ext)
+            assert eager == registrations == [ext._FD_LOCK]
+            assert ext._TRANSIENT_FILES is registry and ext._WORKSPACES is workspaces
+            assert ext._FORK_GENERATION == generation
             with (Path(workspace) / "tessera.library.flock").open("a") as contender:
                 with pytest.raises(BlockingIOError):
                     fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
             with ext.jit_build_directory(directory) as reloaded:
                 assert reloaded == workspace, "reload lost the reserved workspace"
+            assert registrations == eager
     """)], check=True, timeout=60)
 
 

@@ -960,13 +960,10 @@ def _close_inherited_guards():
     _release_after_fork()
 
 
-def _ensure_fork_handler():
-    global _FORK_REGISTERED
-    with _FD_LOCK:
-        if not _FORK_REGISTERED:
-            os.register_at_fork(before=_FD_LOCK.acquire, after_in_parent=_release_after_fork,
-                                after_in_child=_close_inherited_guards)
-            _FORK_REGISTERED = True
+if not _FORK_REGISTERED and hasattr(os, "register_at_fork"):
+    os.register_at_fork(before=_FD_LOCK.acquire, after_in_parent=_release_after_fork,
+                        after_in_child=_close_inherited_guards)
+    _FORK_REGISTERED = True
 
 
 def _close_transient_file(handle: FileIO):
@@ -986,7 +983,6 @@ def _close_transient_file(handle: FileIO):
 
 @contextmanager
 def _transient_file(path: Path, mode: str):
-    _ensure_fork_handler()
     while True:
         generation, handle = _FORK_GENERATION, None
         try:
