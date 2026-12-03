@@ -1294,13 +1294,16 @@ def _rust_binary():
     finally:
         if directory >= 0:
             os.close(directory)
-    with open(descriptor, "rb") as binary:
-        status = os.fstat(binary.fileno())
+    try:
+        status = os.fstat(descriptor)
         if not stat.S_ISREG(status.st_mode):
             raise _refused(f"{path} is not a regular file")
         if not status.st_mode & _execute_bit(status):
             raise _refused(f"{path} is not executable by this process")
-        content = binary.read()
+        with open(descriptor, "rb", closefd=False) as binary:
+            content = binary.read()
+    finally:
+        os.close(descriptor)
     if hashlib.sha256(content).hexdigest() != pin:
         raise _refused(f"{path} does not hash to {RUST_SCANNER_SHA256}")
     return content
