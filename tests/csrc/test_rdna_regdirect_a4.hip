@@ -40,6 +40,64 @@ int main() {
         assert(std::strstr(quant_error(2, 16, g), "output_global"));
     static_assert(owns_quant_groups<11>() && owns_quant_groups<12>());
 
+    const auto max_x = unsigned(hip_max_x);
+    for (unsigned d : {2u, 3u, 4u, 5u, 7u, 8u, 31u, 64u, 88u, 128u, 132u, 65521u, 65536u,
+                       max_x, 4u * max_x, 1u << 31, (1u << 31) + 1u, 4294967291u, UINT32_MAX}) {
+        const auto div = make_fast_div(d);
+        for (unsigned x : {0u, 1u, d - 1, d, d + (d < UINT32_MAX), max_x, UINT32_MAX - 1u, UINT32_MAX})
+            check_eq("fast_div_u32", fast_div_u32(x, div), x / d);
+    }
+    for (unsigned items = 1; items <= 17; ++items) for (unsigned rows : {1u, 2u, 3u, 22u, 64u}) {
+        unsigned bx = 0, item = 0;
+        auto div = make_fast_div(4 * rows);
+        for (unsigned width : {4u, 2u, 1u}) while (items - item >= width) {
+            for (unsigned tile = 0; tile < rows; ++tile) for (unsigned i = 0; i < width; ++i) {
+                auto block = dense_strip_421(bx++, items, rows, div);
+                check_eq("dense strip item", block.item, item + i);
+                check_eq("dense strip tile", block.tile, tile);
+            }
+            item += width;
+        }
+        check_eq("dense strip coverage", bx, items * rows);
+    }
+    {
+        constexpr unsigned items = 31, rows = unsigned(hip_max_x) / items;
+        static_assert(items * rows == hip_max_x);
+        auto div = make_fast_div(4 * rows);
+        for (auto edge : {28 * rows - 1, 28 * rows, 30 * rows - 1, 30 * rows, items * rows - 1}) {
+            auto block = dense_strip_421(edge, items, rows, div);
+            unsigned width = edge < 28 * rows ? 4 : edge < 30 * rows ? 2 : 1;
+            unsigned strip = edge < 28 * rows ? 24 : edge < 30 * rows ? 28 : 30;
+            unsigned offset = edge - strip * rows;
+            check_eq("dense max grid item", block.item, strip + offset % width);
+            check_eq("dense max grid tile", block.tile, offset / width);
+        }
+    }
+    assert(use_dense_kernel(false, false, 1, 1));
+    assert(use_dense_kernel(false, false, max_x, max_x));
+    assert(!use_dense_kernel(true, false, 1, 1));
+    assert(!use_dense_kernel(false, true, 1, 1));
+    assert(!use_dense_kernel(false, false, 0, 0));
+    assert(!use_dense_kernel(false, false, -1, UINT32_MAX));
+    assert(!use_dense_kernel(false, false, max_x + 1, max_x + 1));
+    assert(!use_dense_kernel(false, false, max_x, 1));
+    {
+        bool seen_dense = false;
+        auto probe_occ = [&](int, bool dense) { seen_dense = dense; return 8; };
+        auto at_limit = launch_shape(int(max_x) * 64, 16, 1, 1, 8, 0, false, 20, 12, 1, true, probe_occ);
+        check_eq("a4_dense_occ_at_hip_limit.dense", seen_dense, 1);
+        check_eq("a4_dense_occ_at_hip_limit.blocks", at_limit.blocks, max_x);
+        auto over_limit = launch_shape(int(max_x) * 64 + 1, 16, 1, 1, 8, 0, false, 20, 12, 1, true, probe_occ);
+        check_eq("a4_dense_occ_over_hip_limit.dense", seen_dense, 0);
+        check_eq("a4_dense_occ_over_hip_limit.blocks", over_limit.blocks, 20 * 8);
+        launch_shape(64, 0, 1, 1, 8, 0, false, 20, 12, 1, true, probe_occ);
+        check_eq("a4_dense_occ_zero_routes.dense", seen_dense, 0);
+        launch_shape(64, 16, 1, 1, 8, 16, false, 20, 12, 1, true, probe_occ);
+        check_eq("a4_dense_occ_routed.dense", seen_dense, 0);
+        launch_shape(64, 0, 1, 1, 8, 0, true, 20, 12, 1, true, probe_occ);
+        check_eq("a4_dense_occ_dump.dense", seen_dense, 0);
+    }
+
     // Independent oracle checks for dynamic LDS budgets, scale-table staging, and WGP occupancy (L-4, Rule 3).
     static_assert(dynamic_lds_bytes(10, 1, 1, true) == 1024 && dynamic_lds_bytes(10, 1, 1, false) == 1536);
     static_assert(dynamic_lds_bytes(11, 2, 1, true) == 4096 && dynamic_lds_bytes(11, 2, 1, false) == 4608);
@@ -63,7 +121,7 @@ int main() {
     static_assert(blocks_per_wgp(0, 65536, 4096) == 0 && blocks_per_wgp(16, 0, 4096) == 0);
 
     auto occ = [](int alu, int l, int nt, bool dump = false) {
-        return [=](int mt) { return blocks_per_wgp(alu, 65536, int(dynamic_lds_bytes(l, nt, mt, dump))); };
+        return [=](int mt, bool) { return blocks_per_wgp(alu, 65536, int(dynamic_lds_bytes(l, nt, mt, dump))); };
     };
 
     check_eq("a4_dense_gate_up_NT1_MT4_available", has_mt4_kernel(2, 1), true);
@@ -130,10 +188,10 @@ int main() {
     check_eq("a4_dump_persist.tiles", persistent.tiles, int64_t(INT32_MAX) + 1);
     check_eq("a4_dump_persist.blocks", persistent.blocks, 20 * 12);
     auto huge_cap = launch_shape(64, 0, int(max_blocks_128 + 1), 1, 8, 0, true, 1 << 24, 12, 1, true,
-                                 [](int) { return 4; });
+                                 [](int, bool) { return 4; });
     check_eq("a4_huge_capacity_clamped.blocks", huge_cap.blocks, max_blocks_128);
     auto huge_cap_over_int32 = launch_shape(128, 0, 1 << 30, 1, 8, 0, true, 1 << 24, 12, 1, true,
-                                            [](int) { return 4; });
+                                            [](int, bool) { return 4; });
     check_eq("a4_huge_capacity_over_int32.tiles", huge_cap_over_int32.tiles, int64_t(INT32_MAX) + 1);
     check_eq("a4_huge_capacity_over_int32.blocks", huge_cap_over_int32.blocks, max_blocks_128);
 
@@ -280,8 +338,36 @@ struct Fusion {
     int top = 0, planned = 0;
 };
 
+static void check_dense_contract(Params a, LaunchShape shape, const int* sorted, const float* route_weight) {
+    auto reject = [](const char* field, Params p, LaunchShape s) {
+        auto status = launch(p, 1, 1, false, nullptr, s);
+        if (status != hipErrorInvalidValue) {
+            std::fprintf(stderr, "dense launch accepted %s: %s\n", field, hipGetErrorString(status));
+            std::exit(1);
+        }
+    };
+    for (auto s : {shape, LaunchShape{shape.mt, shape.splits, 0, 0, shape.tiles, 1}}) {
+        auto p = a;
+        p.sorted = sorted;
+        reject("sorted", p, s);
+        p = a;
+        p.a_row_mode = 1;
+        reject("a_row_mode", p, s);
+        p = a;
+        p.top_k = 2;
+        reject("top_k", p, s);
+        p = a;
+        p.route_weight = route_weight;
+        reject("route_weight", p, s);
+    }
+    --shape.tiles;
+    --shape.blocks;
+    reject("shape.tiles", a, shape);
+}
+
 static void fused_parity(Params a, int P, int NT, LaunchShape shape, int guard,
-                         const std::vector<int>& sorted, const std::vector<float>& unwritten, int partial_offset) {
+                         const std::vector<int>& sorted, const std::vector<float>& unwritten, int partial_offset,
+                         bool compare_dense = false) {
     const int width = a.rows, routes = a.routes, tokens = routes / a.top_k;
     Buffer<float> fresh(unwritten);
     a.partials = fresh.size ? fresh.ptr + partial_offset : nullptr;
@@ -298,6 +384,15 @@ static void fused_parity(Params a, int P, int NT, LaunchShape shape, int guard,
         check(launch(a, P, NT, false, nullptr, shape, {q.ptr + 8, s.ptr + 1, global}));
         equal("fused gate/up codes and canaries", q.read(), rq.read());
         equal("fused gate/up scales and canaries", s.read(), rs.read());
+        if (compare_dense) {
+            Buffer<uint8_t> pq(codes), ps(scales);
+            Buffer<float> scratch(unwritten);
+            a.partials = scratch.size ? scratch.ptr + partial_offset : nullptr;
+            shape.blocks = 1;
+            check(launch(a, P, NT, false, nullptr, shape, {pq.ptr + 8, ps.ptr + 1, global}));
+            equal("dense and persistent gate/up codes and canaries", q.read(), pq.read());
+            equal("dense and persistent gate/up scales and canaries", s.read(), ps.read());
+        }
     } else {
         std::vector<uint16_t> want(tokens * width + guard + 1, 0xdead), shared(tokens * width + 1);
         for (size_t i = 0; i < shared.size(); ++i) shared[i] = bf16((int(i % 71) - 35) / 8.f);
@@ -360,7 +455,7 @@ __global__ void reference_dots(const uint16_t* acts, const uint16_t* weights, co
 static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_only = false, bool global_table = false, float limit = 2.117f, int G = 8, int N = 70,
                      int live_slices = 0, int guard = 0, int partial_offset = 0, bool expect_collapse = false,
                      int bpw_override = 0, int expected_planned = 0, int expected_live = 0,
-                     Fusion fusion = {}, LaunchShape forced = {}) {
+                     Fusion fusion = {}, LaunchShape forced = {}, bool compare_dense = false) {
     const int T = (N + 63) / 64;
     const int K = 16 * G;
     const int top = fusion.top ? fusion.top : (E == 1 ? 1 : 3), routes = M * top, size = 1 << L;
@@ -372,7 +467,7 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
         shape = forced;
     } else if (bpw_override) {
         shape = launch_shape(N, routes, E, P, G, bm, dump_only, device_wgps, L, NT, rdna3,
-                             [=](int) { return bpw_override; });
+                             [=](int, bool) { return bpw_override; });
     } else {
         check(device_shape(device, L, NT, N, routes, E, P, G, bm, dump_only, shape));
     }
@@ -547,6 +642,28 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
     if (partials.size) a.partials = partials.ptr + partial_offset;
     check(launch(a, P, NT, false, nullptr, shape));
     auto actual = out.read();
+    if (compare_dense) {
+        auto persistent = shape;
+        persistent.blocks = 1;
+        if (!use_dense_kernel(false, a.prefix != nullptr, shape.tiles, shape.blocks) ||
+            use_dense_kernel(false, a.prefix != nullptr, persistent.tiles, persistent.blocks) ||
+            std::find(actual.begin() + guard, actual.end() - 1, 0xdead) != actual.end() - 1) {
+            std::fprintf(stderr, "invalid dense parity case or unwritten output (MT=%d splits=%d M=%d P=%d NT=%d)\n",
+                         shape.mt, shape.splits, M, P, NT);
+            std::exit(1);
+        }
+        Buffer<uint16_t> ref(expected);
+        Buffer<float> scratch(unwritten);
+        Params fallback = a;
+        fallback.out = ref.ptr + guard;
+        fallback.partials = scratch.size ? scratch.ptr + partial_offset : nullptr;
+        check(launch(fallback, P, NT, false, nullptr, persistent));
+        equal("dense and persistent BF16 outputs and canaries", actual, ref.read());
+        if (L == 10 && P == 1 && shape.mt == 1 && shape.splits == 1 && shape.tiles == T)
+            check_dense_contract(a, shape, sort.ptr, rw.ptr);
+        if (P == 2) fused_parity(a, P, NT, shape, guard, sorted, unwritten, partial_offset, true);
+        return;
+    }
     if (fusion.top) {
         if (edges) {
             int pos = std::find(sorted.begin(), sorted.end(), 0) - sorted.begin();
@@ -663,8 +780,8 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
 static void dense_mt4() {
     constexpr int n = 70, groups = 8;
     for (int l : {10, 12, 14}) for (int nt : {1, 2}) {
-        const void* kernel = selected_kernel(l, 2, nt, 4, false);
-        if (!kernel || kernel == selected_kernel(l, 2, nt, 2, false)) {
+        const void* kernel = kernel_for(l, GateUp, nt, 4, false, true);
+        if (!kernel || kernel == kernel_for(l, GateUp, nt, 2, false, true)) {
             std::fprintf(stderr, "Missing distinct gate_up MT4 kernel at L=%d NT=%d\n", l, nt);
             std::exit(1);
         }
@@ -686,6 +803,21 @@ static void dense_gate_quant_mt4() {
             exercise(l, 1, 2, nt, m, 0, false, false, 2.125f, groups, n,
                      0, 0, partial_offset, false, 0, 0, 0, {1, splits}, shape);
         }
+}
+
+static void dense_persistent_parity() {
+    constexpr int rows = 80, groups = 32;
+    for (int window : {10, 12, 14}) for (int mt : {1, 2, 4}) for (int splits : {1, 2, 4}) {
+        for (int items : {1, 2, 7}) {
+            int routes = items * 16 * mt - 3;
+            unsigned tiles = items * ((rows + 63) / 64);
+            LaunchShape shape{mt, splits, 0, 0, tiles, tiles};
+            for (int p : {1, 2}) for (int nt = 1; nt <= p; ++nt)
+                exercise(window, 1, p, nt, routes, 0, false, false, 2.117f, groups, rows,
+                         0, 0, 0, false, 0, 0, 0, {}, shape, true);
+        }
+    }
+    std::printf("PASS dense and persistent Down, GateUp and GateQuant parity\n");
 }
 
 static void sums() {
@@ -778,6 +910,7 @@ int main() {
     }
     dense_mt4();
     dense_gate_quant_mt4();
+    dense_persistent_parity();
     sums();
     refuse_grid_overflow();
     for (int L : {10, 12, 14}) for (int planned : {1, 4}) {
