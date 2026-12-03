@@ -67,10 +67,10 @@ NVFP4_ACTIVATION_CONTRACT = "e2m1_group16_ue4m3_static"
 
 # The shared metadata owner decides the current operations for each structure.
 # Order follows ROUTE_LAUNCHES; qualification compares as sets elsewhere.
-def _current_pairs(family, structure):
+def _current_pairs(family, structure, **scope):
     return tuple(dict.fromkeys(
         (row["symbol"], row["decoder"]) for row in route_launches(
-            family, structure=structure, include_experimental=True)))
+            family, structure=structure, include_experimental=True, **scope)))
 
 
 DENSE_LAUNCHES = {family: (ROUTES[family]["activation_contract"], _current_pairs(
@@ -251,10 +251,8 @@ def _qualify_kind(route_trace, *, family, kind, mode, members, require_names):
     if kind == "moe" and mode != "resident":
         raise QualificationRefused("routed MoE has no streamed native launch")
     contract = KIND_LAUNCHES[kind][family][0]
-    pairs = tuple(dict.fromkeys(
-        (row["symbol"], row["decoder"]) for row in route_launches(
-            family, structure="routed_moe" if kind == "moe" else "dense",
-            mode=mode, include_experimental=True)))
+    pairs = _current_pairs(family, "routed_moe" if kind == "moe" else "dense",
+                           mode=mode, platform=route_trace.get("platform"))
     policy = f"{family}:{mode}"
     launches = trace_launches_by_contract(route_trace, contract, policy=policy, kind=kind)
     expected_keys = [_pair_key(symbol, decoder) for symbol, decoder in pairs]

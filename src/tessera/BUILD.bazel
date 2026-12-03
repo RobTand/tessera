@@ -335,6 +335,13 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "e4m3_operands",
+    srcs = [
+        "e4m3_operands.py",
+    ],
+)
+
+ts_py_library(
     name = "embedding_export",
     srcs = [
         "embedding_export.py",
@@ -1036,6 +1043,7 @@ ts_py_library(
         ":moe_activation",
         ":routed_fused",
         ":serving/__init__",
+        ":serving/backend",
         ":serving/residency",
         ":serving/scheme",
         ":serving/telemetry",
@@ -1567,6 +1575,7 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
+        ":e4m3_operands",
         ":serving/__init__",
         ":serving/contract",
         ":serving/ext",
@@ -1614,6 +1623,7 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
+        ":e4m3_operands",
         ":serving/__init__",
         ":serving/contract",
         ":serving/scheme",
@@ -1729,6 +1739,7 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
+        ":e4m3_operands",
         ":metadata",
         ":regdirect_launch",
         ":structure",
@@ -2146,6 +2157,7 @@ ts_py_library(
         ":routed_fused",
         ":routed_window_op",
         ":serving/__init__",
+        ":serving/backend",
         ":serving/e4m3_prefill",
         ":serving/scheme",
         ":serving/sharding",
@@ -2391,6 +2403,7 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
+        ":e4m3_operands",
         ":metadata",
         ":regdirect_launch",
         ":serving/__init__",

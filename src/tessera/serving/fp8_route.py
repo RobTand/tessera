@@ -38,7 +38,7 @@ import torch
 from .short_conv_profile import install_short_conv_profile_output
 from ..alphabet import require_hardware_byte_grid
 from .compile_identity import declared_forward_is_compiled, note_traced_dispatch
-from .scheme import DENSE_WINDOW_FP8_E4M3MMA_T2, DENSE_WINDOW_FP8_T2, FP8_T2, MODES
+from .scheme import DENSE_WINDOW_FP8_F16, DENSE_WINDOW_FP8_E4M3MMA_T2, DENSE_WINDOW_FP8_T2, FP8_T2, MODES
 from . import e4m3_prefill
 from .native_window import prepare_dense_native_module
 from .residency import layer_resident_tensors
@@ -86,7 +86,7 @@ GEMM_SYMBOL = ROUTES[TESSERA_FP8]["gemm_symbol"]
 #: publishing the window-GEMV lane's three and the ``lane_eligibility`` cells
 #: derived from it kept naming arithmetic the build cannot launch.
 #:
-#: ``DENSE_LAUNCH`` is the Triton window GEMM every dense module can run;
+#: ``DENSE_LAUNCH`` uses native E4M3 MMA. Below sm_89, Triton uses FP16 MMA.
 #: ``DENSE_FUSED_LAUNCH`` (contract v43) is the fused window kernel's dense
 #: identity, which ``native_window.prepare_dense_native_module`` takes for
 #: every module whose roles ``routed_fused.fused_dense_window_supported``
@@ -108,7 +108,7 @@ DENSE_DECODE_ONCE_LAUNCH = (DECODE_ONCE_DENSE_SYMBOL, DECODER_NATIVE_WINDOW_DECO
 DENSE_FUSED_T2_LAUNCH = DENSE_WINDOW_FP8_T2
 DENSE_FUSED_MMA_E4M3_T2_LAUNCH = DENSE_WINDOW_FP8_E4M3MMA_T2
 DENSE_LAUNCHES = (DENSE_LAUNCH, DENSE_FUSED_LAUNCH, DENSE_FUSED_MMA_E4M3_LAUNCH,
-                  DENSE_DECODE_ONCE_LAUNCH, DENSE_FUSED_T2_LAUNCH, DENSE_FUSED_MMA_E4M3_T2_LAUNCH)
+                  DENSE_DECODE_ONCE_LAUNCH, DENSE_FUSED_T2_LAUNCH, DENSE_FUSED_MMA_E4M3_T2_LAUNCH, DENSE_WINDOW_FP8_F16)
 
 
 class _Fp8Role:

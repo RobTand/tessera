@@ -456,11 +456,12 @@ def test_the_sixteen_bit_expectation_survives_on_the_same_platform(platform):
         bf16_route.census_expected(compiled=False)
 
 
-def test_an_unstated_platform_narrows_nothing():
-    from tessera.serving import fp8_gemv
+def test_an_unattested_hopper_platform_uses_native_e4m3():
+    from tessera.serving import fp8_gemv, scheme
 
-    assert fp8_gemv.census_expected(compiled=False, platform="sm_90") == \
-        fp8_gemv.census_expected(compiled=False)
+    all_platforms = fp8_gemv.census_expected(compiled=False)
+    assert fp8_gemv.census_expected(compiled=False, platform="sm_90") == {
+        regime: pairs - {scheme.DENSE_WINDOW_FP8_F16} for regime, pairs in all_platforms.items()}
 
 
 # --------------------------------------------------------------------------
@@ -496,3 +497,14 @@ def test_the_packaged_contract_is_what_all_of_this_reads():
         assert contract_module.platform_execution_contract(
             "TESSERA_BF16_K1", platform, shipped) == (
                 contract_module.PLATFORM_BACKED, "bf16_unquantized")
+
+
+@pytest.mark.parametrize("platform,suffix", [("sm_86", "_f16"), ("sm_89", ""), ("sm_90", ""), ("sm_121", "")])
+def test_triton_e4m3_census_platform(platform, suffix):
+    from tessera.serving import fp8_gemv, moe_route, scheme
+
+    dense = {("tessera::window_gemm_dense", "native_window_gemm" + suffix)}
+    for pairs in fp8_gemv.census_expected(compiled=False, platform=platform).values():
+        assert {pair for pair in pairs if pair[0] == scheme.WINDOW_GEMM_SYMBOL} == dense
+    for pairs in moe_route.census_expected(platform=platform).values():
+        assert all(symbol != scheme.WINDOW_MOE_COMPACT_SYMBOL for symbol, decoder in pairs)

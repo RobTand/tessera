@@ -539,8 +539,7 @@ def test_the_census_expectations_come_from_the_route():
     third, experimental pair: a census reads the experimental view, so the
     expectation is three.  Contract v56 adds the decode-once prefill lane as a
     fourth experimental pair, eager-only: a compiled census does not expect it.
-    Two experimental dense two-term FP8 fused-window pairs (``DENSE_FUSED_T2_LAUNCH``
-    and ``DENSE_FUSED_MMA_E4M3_T2_LAUNCH``) bring ``DENSE_LAUNCHES`` to six.
+    The unscoped census includes both Triton operand types and both two-term launches.
     Asserted as EQUALITY, because the defect this whole file is about was an
     expectation wider than the dispatch.
 
@@ -552,7 +551,7 @@ def test_the_census_expectations_come_from_the_route():
     expected = set(route.DENSE_LAUNCHES)
     assert (WINDOW_GEMM_SYMBOL, telemetry.DECODER_NATIVE_WINDOW_GEMM) in expected
     assert {route.DENSE_FUSED_T2_LAUNCH, route.DENSE_FUSED_MMA_E4M3_T2_LAUNCH} <= expected
-    assert len(expected) == 6
+    assert scheme.DENSE_WINDOW_FP8_F16 in expected
     go = fp8_gemv.census_expected(compiled=False)
     assert go["decode"] == expected
     assert go["batch"] == expected
