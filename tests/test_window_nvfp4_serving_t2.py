@@ -71,6 +71,12 @@ def test_t2_dense_serving_bytes_and_replay(monkeypatch, roles, tp):
         pair = (("tessera::fused_window_dense_e2m1_t2", "native_fused_window_dense_e2m1_t2") if t2 else
                 (dense.GEMM_SYMBOL, telemetry.DECODER_NATIVE_FUSED_WINDOW_DENSE_E2M1))
         digest = compare_forwards(layer, operator, pair, cols, lambda x: method.apply(layer, x), reference)
+        run = torch.compile(method.apply, backend="eager", fullgraph=True, dynamic=True)
+        for m in (3, 7):
+            x = torch.randn(m, cols, generator=torch.Generator().manual_seed(m)).bfloat16().cuda()
+            compiled = run(layer, x)
+            assert torch.equal(compiled, method.apply(layer, x))
+            assert torch.equal(compiled, reference(x))
         print(f"dense roles={len(roles)} tp={tp} {operator} resident={measured[-1]} weights={weight_tables[-1]} output_sha256={digest}")
     assert weight_tables[0] == weight_tables[1] == measured[1]
     assert measured[0] - measured[1] == 4

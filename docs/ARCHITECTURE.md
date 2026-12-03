@@ -832,6 +832,11 @@ For 128+128 at one and four requests, candidate TTFT exceeded the slower Wave 6 
 The Wave 6 serves differed by 1.11 and 3.03 ms, respectively. One batch per cell cannot resolve a serving regression at that scale.
 The earlier Wave 6 serve beat the candidate on tokens per joule in all four batches. The cause of the served decode output differences remains unknown. [Wave 7 measurements and verification](measurements/2026-12-02-nvfp4-wave7-prefill-gb10.md#measurements-after-the-driver-update)
 
+Dense WINDOW NVFP4 loads its native libraries during weight preparation.
+Each dense layer exposes one functional Torch operator for its activation contract.
+The operator quantizes the input once and writes each role into its output columns.
+Its fake implementation preserves the symbolic token count during compilation.
+
 ### Stock-layout NVFP4 routed serving
 
 The general vLLM plugin installs the T2 adapter on the inspected IMG-N weight converter.
