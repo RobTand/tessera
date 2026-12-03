@@ -28,6 +28,24 @@ It includes activation loads for each width and both transfers of split-K partia
 Each width's score equals CTA rounds times the largest part's byte count.
 Only a strict RT1 win across all legal one-rate and two-segment profiles changes the width.
 
+RT1 measured faster on 55 additional dense cells where the rule kept RT8.
+The COO deferred dispatch by per-cell rate.
+
+## Crossover sweep
+
+Flux job `ƒ6DotjahYZM` applied geometry at `4f60b3a51` to the original #2202 crossover sweep.
+Each count includes only strict winners where the selected width was in the measured pair.
+
+| RT1/RT8 decode | Prefill rule latency | Dense rule latency | Prefill rule tok/J | Dense rule tok/J |
+|---|---:|---:|---:|---:|
+| Warm | 69/102 | 89/102 | 86/102 | 80/102 |
+| Cold | 57/100 | 77/100 | 95/102 | 75/102 |
+
+Across decode and prefill, the dense rule won 520/573 latency comparisons and 515/576 tok/J comparisons.
+The prefill rule from [PR 2306](https://github.com/RobTand/tessera/pull/2306) won 480/573 and 541/576, respectively. [Flux recount](/mnt/shared/flux-jobs/tessera-2202-dense-v2-20261203/b2-recompute/stdout)
+
+## Multi-expert control
+
 Four experts with identical geometry gave opposite warm winners at M=9 for the 32-tile down projection.
 With balanced routes, RT8 took 59.89 µs and RT1 took 51.41 µs.
 With skewed routes, RT8 took 42.29 µs and RT1 took 51.54 µs.
