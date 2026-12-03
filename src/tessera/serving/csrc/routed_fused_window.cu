@@ -1661,9 +1661,8 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_kernel(const Params p
             // is warp-uniform around ``mma.sync``, and a live row's
             // accumulator sees the same MMAs in the same order either way.
             // The 64-route launch keeps its published code (every block live).
-            constexpr int rows_per_mma = T2 ? 8 : 16;
             const int live = (!T2 && BMT == BM) ? MI :
-                min(MI, max(0, (mb - MI * rows_per_mma * mw + rows_per_mma - 1) / rows_per_mma));
+                min(MI, max(0, (mb - (WROWS / (T2 ? 2 : 1)) * mw + (T2 ? 7 : 15)) >> (T2 ? 3 : 4)));
             float acc[MI][4][4];
             #pragma unroll
             for (int mi = 0; mi < MI; ++mi)
@@ -3681,7 +3680,8 @@ void dense_launch(
     if (fp8) {
         TORCH_CHECK(x.scalar_type() == torch::kFloat8_e4m3fn, "the E4M3 family takes an e4m3 x");
         TORCH_CHECK(a_scale.is_cuda() && a_scale.scalar_type() == torch::kFloat32
-                    && a_scale.is_contiguous() && a_scale.numel() == (T2 ? 2 : 1) * M, "a_scale must be fp32 [M]");
+                    && a_scale.is_contiguous() && a_scale.numel() == (T2 ? 2 : 1) * M,
+                    T2 ? "a_scale must be fp32 [2, M]" : "a_scale must be fp32 [M]");
     } else {
         TORCH_CHECK(x.scalar_type() == torch::kBFloat16, "the value family takes a bf16 x");
     }
