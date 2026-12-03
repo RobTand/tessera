@@ -5249,6 +5249,28 @@ announces the resolved path, so a resume binds only when the launch names a
 canonical path. Missing or conflicting evidence leaves the exit unobserved. Published
 failures remain conclusive; their absence cannot prove a successful ending.
 
+On ROCm 7.13, libkineto can replace a nonzero pytest exit status with zero
+after HIP initialization (#2129). Test runners set
+`ROCPROFILER_REGISTER_ENABLED=0` before they start pytest and preserve a
+value the caller sets. Each attempt gets a private report directory. The
+entrypoint records the return value only after `pytest.main()` returns.
+This includes pytest's unconfigure hooks. Success requires exit 0 from both
+the process and the entrypoint, and
+integer zeros for both failure counts in the controller report. The CPU gates
+require a JUnit report with zero executed testcases to accept matching exit 5.
+A positive failure count in a new controller report stays final if the other
+count is missing. A closed JUnit failure or error element also stays final if
+the rest of the report is truncated. Native receipt directories retain each
+attempt's reports and worker shares. The parent publishes the controller report
+at the path named in the launch and announces the digest of the published bytes.
+
+The standalone attestation CLI locks a sibling file and creates a staging
+directory for the attempt. The kernel releases the lock when the parent exits.
+The parent forwards termination to the probe process group and gives it time
+to stop. It then kills any remaining group members before it reaps the leader.
+The parent checks the new receipt and cancellation before the atomic rename.
+After that check, termination signals cannot cancel publication.
+
 That publication line has **one home**, `tessera._dev.surface_publication`:
 `tests/conftest.py` writes it from there and `tools/merge_suite.py` reads it
 with the same module. Until tessera#331 each spelled the sentence itself, so

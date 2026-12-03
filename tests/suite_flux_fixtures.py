@@ -39,7 +39,7 @@ def publication(suite, tmp_path):
                 "sha256": "b" * 64}
     payload = {"schema": "tessera.test_surface.v3", "role": "population",
                "commit": "a" * 40, "source_identity": identity,
-               "counts": {"passed": 3, "failed": 0, "skipped": 0}}
+               "counts": {"passed": 3, "failed": 0, "error": 0, "skipped": 0}}
     path.write_text(json.dumps(payload))
     published = suite._read_publication(path)
     native = {"command": ["/usr/bin/python3", "-m", "pytest", "tests/test_a.py",
