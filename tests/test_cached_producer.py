@@ -22,7 +22,7 @@ from reuse_authority_fixture import CANONICAL_CAPTURE, PATH as AUTHORITY_PATH
 
 from cached_producer_support import (
     _api, _distinct_producer, _exporter, _projection, _record, DIM, encoded, STACK, TENSOR,
-    UNIT,
+    UNIT, with_unit_id,
 )
 
 
@@ -91,6 +91,26 @@ def test_historical_namespace_refuses_serving_and_absolute_current_import(tmp_pa
         load_historical_producer(altered_package, altered_sha256)
 
 
+def test_routed_intake_refuses_equal_shape_wire_substitution(encoded):
+    api, exporter = _api(), _exporter()
+    expected = api.unit_input_identity(encoded[0], _projection(), E4M3_GRID, 1024)
+    original = encode_linear(encoded[0].float(), grid=E4M3_GRID, q256=1024,
+                             name=TENSOR, verify=False, scale_refit=0).blob
+    record = api.make_unit_record(original, expected, filename="original.tessera")
+    accepted, _ = exporter.pack_cached_expert_unit(original, record, expected)
+    assert accepted.blob == original
+
+    other = TENSOR.replace(".experts.0.", ".experts.1.")
+    substituted = encode_linear(encoded[0].float(), grid=E4M3_GRID, q256=1024,
+                                name=other, verify=False, scale_refit=0).blob
+    changed = dict(record, file="other.tessera", blob_bytes=len(substituted),
+                   blob_sha256=hashlib.sha256(substituted).hexdigest())
+    with pytest.raises(ValueError, match="wire unit_id"):
+        exporter.pack_cached_expert_unit(substituted, changed, expected)
+    with pytest.raises(ValueError, match="wire unit_id"):
+        api.make_unit_record(substituted, expected, filename=changed["file"])
+
+
 def test_cached_blob_round_trip_keeps_original_unit_name_and_bytes(encoded, monkeypatch):
     api = _api()
     record, expected = _record(encoded)
@@ -112,7 +132,7 @@ def test_cached_blob_round_trip_keeps_original_unit_name_and_bytes(encoded, monk
     assert calls[0] is accepted.blob is blob
     assert parsed.manifest == ordinary.manifest == accepted.manifest
     assert torch.equal(unit_codec.reconstruct_unit(parsed.unit, parsed.forests, parsed.code), weights)
-    assert accepted.manifest.branch.unit_id == "TESSERA_E4M3_K1_R1024"
+    assert accepted.manifest.branch.unit_id == TENSOR
     assert accepted.wire_bytes < len(accepted.blob)
 
     copied_blob = memoryview(blob).tobytes()
@@ -214,10 +234,13 @@ def test_observed_wire_reuses_only_one_whole_wire_hash(encoded, monkeypatch):
     api = _api()
     record, identity = _record(encoded)
     blob = encoded[1]
-    artifact = container.parse(blob)
-    renamed = replace(artifact.manifest.branch, unit_id="second")
-    second = container.serialize(replace(artifact.manifest, branch=renamed), artifact.plane_region)
-    second_record = api.make_unit_record(second, identity, filename="second.tessera")
+    second_tensor = TENSOR.replace(".experts.0.", ".experts.1.")
+    projection = _projection()
+    projection.update(tensor=second_tensor, source_tensor=second_tensor, expert=1,
+                      source_slice=dict(projection["source_slice"], expert=1))
+    second_identity = api.unit_input_identity(encoded[0], projection, E4M3_GRID, 1024)
+    second = with_unit_id(blob, second_tensor)
+    second_record = api.make_unit_record(second, second_identity, filename="second.tessera")
     calls = []
     sha256 = hashlib.sha256
 
@@ -229,15 +252,15 @@ def test_observed_wire_reuses_only_one_whole_wire_hash(encoded, monkeypatch):
     monkeypatch.setattr(hashlib, "sha256", count_sha256)
     ready = Barrier(2)
 
-    def verify(wire, receipt):
+    def verify(wire, receipt, expected):
         observation = api.ObservedWire(wire)
         assert observation.sha256 == receipt["blob_sha256"]
         ready.wait(timeout=15)
-        return api.verify_cached_unit(wire, receipt, identity, observed_wire=observation)
+        return api.verify_cached_unit(wire, receipt, expected, observed_wire=observation)
 
     with ThreadPoolExecutor(max_workers=2) as workers:
-        first_job = workers.submit(verify, blob, record)
-        second_job = workers.submit(verify, second, second_record)
+        first_job = workers.submit(verify, blob, record, identity)
+        second_job = workers.submit(verify, second, second_record, second_identity)
         assert first_job.result().blob is blob
         assert second_job.result().blob is second
     assert sum(data is blob for data in calls) == 1
@@ -486,14 +509,16 @@ def test_export_consumes_complete_bundle_without_encoder(tmp_path, encoded, monk
     cache = tmp_path / "cache"
     cache.mkdir()
     records = {}
+    originals = {}
     for index, unit in enumerate(projection["stacks"][STACK]["units"]):
         identity = exporter.cached_input_identity(api if historical else None,
             tensors[unit["source_tensor"]], unit["tensor"], unit, E4M3_GRID, 1024)
         filename = f"unit-{index}.tessera"
-        (cache / filename).write_bytes(encoded[1])
-        records[identity["unit"]] = ({"file": filename, "blob_bytes": len(encoded[1]),
-            "blob_sha256": hashlib.sha256(encoded[1]).hexdigest(), "identity": identity}
-            if historical else api.make_unit_record(encoded[1], identity, filename=filename))
+        blob = originals[unit["tensor"]] = with_unit_id(encoded[1], unit["tensor"])
+        (cache / filename).write_bytes(blob)
+        records[identity["unit"]] = ({"file": filename, "blob_bytes": len(blob),
+            "blob_sha256": hashlib.sha256(blob).hexdigest(), "identity": identity}
+            if historical else api.make_unit_record(blob, identity, filename=filename))
     manifest = {"schema": _api().CACHE_SCHEMA, "source": source_identity(src), "units": records}
     manifest_path = cache / "manifest.json"
     manifest_path.write_text(json.dumps(manifest))
@@ -510,7 +535,7 @@ def test_export_consumes_complete_bundle_without_encoder(tmp_path, encoded, monk
     with safe_open(str(out / "model.safetensors"), framework="pt") as handle:
         for name in tensors:
             packed = bytes(handle.get_tensor(name.removesuffix(".weight") + ".wire").tolist())
-            assert parse_fused(packed)[0].blob == encoded[1]
+            assert parse_fused(packed)[0].blob == originals[name]
     receipt = json.loads((out / "tessera_serving_manifest.json").read_text())
     assert receipt["cached_expert_units"]["planned_units"] == 3
     if historical:
@@ -554,10 +579,14 @@ def test_complete_cached_export_preserves_dense_and_expert_originals(
         identities.extend(api.unit_input_identity(tensors[unit["source_tensor"]], unit,
                           E4M3_GRID, 1024) for unit in projection["stacks"][STACK]["units"])
     records = {}
+    originals = []
     for index, identity in enumerate(identities):
         filename = f"unit-{index}.tessera"
-        (cache / filename).write_bytes(encoded[1])
-        records[identity["unit"]] = api.make_unit_record(encoded[1], identity, filename=filename)
+        blob = (with_unit_id(encoded[1], identity["projection"]["tensor"])
+                if "projection" in identity else encoded[1])
+        originals.append(blob)
+        (cache / filename).write_bytes(blob)
+        records[identity["unit"]] = api.make_unit_record(blob, identity, filename=filename)
     if omit_dense:
         del records[next(iter(dense)).removesuffix(".weight")]
     manifest_path = cache / "manifest.json"
@@ -598,7 +627,7 @@ def test_complete_cached_export_preserves_dense_and_expert_originals(
         members = [unit for name in handle.keys() if name.endswith((".wire", ".wire_bytes"))
                    for unit in parse_fused(handle.get_tensor(name).numpy().tobytes())]
     assert len(members) == len(tensors)
-    assert all(unit.blob == encoded[1] for unit in members)
+    assert sorted(unit.blob for unit in members) == sorted(originals)
     receipt = json.loads((out / "tessera_serving_manifest.json").read_text())
     assert receipt["cached_units"]["planned_units"] == len(tensors)
     assert all(role["cached_blob_sha256"] for module in receipt["modules"].values()
@@ -838,7 +867,11 @@ def _calibrated_packed_export(tmp_path, calibrated_wires, monkeypatch, layout, *
     activation.hessians.close()
     records = {}
     for index, identity in enumerate(identities):
-        blob = logical[identity["unit"]][2]
+        key = identity["unit"]
+        weight, hessian, blob = logical[key]
+        if "projection" in identity:
+            blob = with_unit_id(blob, identity["projection"]["tensor"])
+            logical[key] = weight, hessian, blob
         filename = f"unit-{index}.tessera"
         (cache / filename).write_bytes(blob)
         records[identity["unit"]] = api.make_unit_record(blob, identity, filename=filename)
