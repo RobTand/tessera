@@ -484,31 +484,32 @@ def test_nightly_leaves_the_target_head_to_stock(draft_runtime):
     assert not getattr(r.deepseek.ParallelLMHead, "_tessera_mtp_constructor", False)
 
 
-class _TesseraHeadMethod:
-    """Stands in for the method ``head_route`` builds: a Tessera route's class."""
+def _tessera_head(r, family="TESSERA_FP8", rows=64, cols=8, devices=("cpu", "cpu")):
+    from tessera.serving.lane import build_tessera_method
 
-
-_TesseraHeadMethod.__module__ = "tessera.serving.fp8_route"
-
-
-def _tessera_head(r, rows=64, cols=8):
-    """The target head as ``head_route`` leaves it after preparation: a Tessera
-    method, a prepared module and a row scale, and no ``weight``."""
-    from tessera.serving.scheme import TESSERA_FP8
-
+    grid, plane = {"TESSERA_FP8": ("E4M3", "CHANNEL"), "TESSERA_BF16": ("BF16", "CHANNEL"),
+                   "TESSERA_NVFP4": ("E2M1x2", "LUT")}[family]
     head = r.Head(rows, cols, prefix="target.lm_head")
     del head.weight
-    head.quant_method = _TesseraHeadMethod()
-    head.tessera_family = TESSERA_FP8
-    head.tessera_native = object()
+    scheme = dict(family=family, grid=grid, body="WINDOW", plane=plane, q256=768,
+                  rows=rows, columns=256, roles=[["lm_head", rows]], wire_bytes=1024)
+    head.quant_method = build_tessera_method(scheme, "target.lm_head", "resident")
+    head.tessera_family = family
+    plane = torch.ones(rows // r.world[0])
+    if family == "TESSERA_NVFP4":
+        head.tessera_a4_roles = [tuple(torch.empty(1, device=device) for device in devices)]
+    else:
+        head.tessera_native = plane
     head.tessera_rows = rows // r.world[0]
     head.tessera_columns = cols
-    head.register_buffer("scale_b", torch.ones(1, rows // r.world[0]), persistent=False)
+    if family == "TESSERA_FP8":
+        head.register_buffer("scale_b", plane.reshape(1, -1), persistent=False)
     return head
 
 
 @pytest.mark.parametrize("world, rank", [(1, 0), (2, 1)])
-def test_a_declared_tessera_head_is_shared_on_fd4a15126(draft_runtime, world, rank):
+@pytest.mark.parametrize("family", ["TESSERA_FP8", "TESSERA_BF16", "TESSERA_NVFP4"])
+def test_a_declared_tessera_head_is_shared_on_fd4a15126(draft_runtime, world, rank, family):
     """tessera#750 WP3: a checkpoint may declare its LM head as a Tessera wire.
 
     On fd4a15126 the draft builds a per-layer head that stock sharing replaces
@@ -520,11 +521,21 @@ def test_a_declared_tessera_head_is_shared_on_fd4a15126(draft_runtime, world, ra
     r = draft_runtime
     r.world[0], r.rank[0] = world, rank
     r.target.model.embed_tokens = r.Vocab(64, 8, prefix="target.embed_tokens")
-    r.target.lm_head = _tessera_head(r)
+    r.target.lm_head = _tessera_head(r, family)
     draft = _load(r, "v2")
     assert r.snapshots[-1] == 0
     assert draft.lm_head is draft.model.layers["4"].shared_head.head is r.target.lm_head
     assert draft.model.embed_tokens is r.target.model.embed_tokens
+
+
+@pytest.mark.parametrize("devices", [(), ("cpu", "meta")], ids=["empty", "second-plane-on-meta"])
+def test_mtp_refuses_a_head_without_one_resident_device(draft_runtime, devices):
+    r = draft_runtime
+    r.target.lm_head = _tessera_head(r, "TESSERA_NVFP4", devices=devices)
+    count = len(r.allocations)
+    with pytest.raises(RuntimeError, match="resident tensors on one device"):
+        _load(r, "v2")
+    assert len(r.allocations) == count
 
 
 @pytest.mark.parametrize("broken", ["rows", "columns", "unprepared", "family", "bias"])
@@ -538,7 +549,7 @@ def test_a_tessera_head_that_does_not_fit_the_vocabulary_is_refused(draft_runtim
     elif broken == "unprepared":
         head.tessera_native = None
     elif broken == "family":
-        head.tessera_family = "TESSERA_NVFP4"
+        head.tessera_family = "unknown"
     else:
         head.bias = torch.nn.Parameter(torch.zeros(64), requires_grad=False)
     r.target.lm_head = head
