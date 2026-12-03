@@ -630,6 +630,56 @@ It is not numerical, native or serving qualification; those `*_qualification_inh
 Derived (inherited) timing, and tables without v3 scoped semantics, publish `menu_admitted` false.
 Held, failed, unsupported and pending results keep their refusal status and carry no `menu_admitted` key.
 
+## Opt-in Rust wire engine (tessera-wire-rs, #2255)
+
+`rust/crates/tessera-wire-rs` is a standalone crate (empty `[workspace]`, committed `Cargo.lock`, no dependencies).
+It builds a cdylib with a C ABI. `tessera._wire_rs` loads it with `ctypes`. The Python modules stay the default, the
+fallback and the differential oracle (`tests/test_wire_rs_parity.py`). No wire byte, plane layout or digest changes,
+and no public API changes.
+
+**Opt-in is a call, not an import.** `tessera.serving` reaches `scale_codec`, and nothing that serving reaches may
+load a library its runtime contract does not declare (`tests/test_serving_native_extensions.py`). So `scale_codec`
+does not import `_wire_rs`. It holds a hook, `register_census_engine`, which is `None` by default. A caller opts in
+with `tessera._wire_rs.enable()`. That call reads the configuration, loads and verifies the library, and registers
+the engine. It returns `False` when no library is configured. Without that call, the environment variables below have
+no effect.
+
+The engine serves one path: the class of all 65,536 S6b words behind `scale_codec.classification_census` and
+`legal_set_digest`. In the same-core A/B of Flux job `f65F5SrvgVu` (`19580a821`, library `b04d36a5`), the census took
+1.08-1.51 s in Python and 3.6-3.7 ms native, and `legal_set_digest` 1.04-1.17 s and 0.44-0.54 ms. Today only tests
+call those two functions.
+Everything else in `container`, `canonical`, `scale_codec`, `trellis` and `layout` stays in Python, because nothing
+native beat the best Python on the CI executor (`docs/measurements/2026-12-03-tessera-wire-rs-benchmark.md`):
+- Every SHA-256 path: `container.parse`, `serialize` and `verify_plane_region`, `canonical.digest`, and the plane
+  hashes in `layout.build_planes`. `hashlib` (OpenSSL) hashes faster than `ring` and `sha2` on the executor, which has
+  no SHA extensions, so there is no native batch verifier. Hosts with SHA extensions and aarch64 were not measured.
+- `canonical.encode_uint`/`decode_uint`, `trellis.body_bits` and `replayable_codes`: one call costs less than, or
+  about the same as, the `ctypes` call floor.
+- The BODY plane's bit count. `trellis.body_bits_total` sums `body_bits` over a rate schedule in closed form
+  (`body_bits` is affine in the rate). It takes the closed form only for a `tuple` or `list` whose elements and extents
+  are exactly `int`, and the per-column sum for anything else. On a 16,384-column schedule it took 0.71-0.77 ms,
+  against 3.1-4.9 ms for the per-column sum and 1.02-1.04 ms for the native sum this branch measured and removed. The
+  layout uses it.
+
+**Selection.** `TESSERA_WIRE_ENGINE` is `auto` (default), `python` or `rust`. `TESSERA_WIRE_RS_LIB` is the absolute
+path of the library, and `TESSERA_WIRE_RS_SHA256` is its pinned digest. `enable()` and each engine call read the
+configuration before they examine any input. A configuration fault raises `_wire_rs.WireEngineError`: an unknown
+mode, `rust` without a library, a library without a well-formed pin, a pin without a library, a path that is not a
+normalized absolute path (relative, a leading `//`, an empty, `.` or `..` component), a symlink at any component, a
+non-regular file, a digest mismatch, bytes that do not load, a wrong ABI, a missing symbol, or a configuration that
+changed after the first call in the process. The loader opens the path one component at a time with `O_NOFOLLOW`,
+reads the file once through that descriptor, hashes it, and `dlopen`s a copy of the verified bytes from a `memfd`
+sealed with `F_SEAL_SEAL`, `F_SEAL_SHRINK`, `F_SEAL_GROW` and `F_SEAL_WRITE`. The process keeps that `memfd` open, so
+glibc cannot match a later `dlopen` of a reused `/proc/self/fd/N` name to it. A lock serializes the first load. `WireEngineError` is not a
+`TesseraError`, so a loader that catches domain refusals cannot absorb it.
+
+**Parity contract.** For a clip exponent outside the engine's exact domain (not an exact `int`, or outside `int32`),
+the bridge returns `None` and the Python reference runs and raises with its own message. Every engine status but OK
+(bad argument, caught panic) raises `WireEngineError`. The `extern "C"` function runs inside `catch_unwind`. Before it
+writes, it checks that the pointer is not null and is aligned, and that the extent is at most `isize::MAX` bytes and
+does not wrap the address space. All of this arithmetic is checked, not saturating. The parity tests run in every pytest session. They count what the engine served: 0 when no
+library is set, and every in-domain call when one is.
+
 ## Standalone Rust alphabet engine (tessera-alphabet-rs, #2238)
 
 `rust/crates/tessera-alphabet-rs` is a standalone crate (empty `[workspace]`, committed `Cargo.lock`, `sha2` the
