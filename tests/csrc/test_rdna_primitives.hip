@@ -33,6 +33,35 @@ static float e4_value(int b) {
     return std::copysign(value, b & 128 ? -1.f : 1.f);
 }
 
+constexpr int frozen_width = 64;
+
+static int dump_two_term_rows() {
+    uint32_t bits;
+    while (std::scanf("%x", &bits) == 1) {
+        float x[frozen_width];
+        x[0] = __builtin_bit_cast(float, bits << 16);
+        float peak = std::fabs(x[0]);
+        for (int col = 1; col < frozen_width; ++col) {
+            if (std::scanf("%x", &bits) != 1) return 2;
+            x[col] = __builtin_bit_cast(float, bits << 16);
+            peak = std::max(peak, std::fabs(x[col]));
+        }
+        for (int term = 0; term < 2; ++term) {
+            float scale = two_term_row_scale(peak);
+            std::printf("%u", __builtin_bit_cast(uint32_t, scale));
+            peak = 0.f;
+            for (float& v : x) {
+                uint8_t q = two_term_encode(v, scale);
+                std::printf(" %u", q);
+                v = two_term_residual(v, q, scale);
+                peak = std::max(peak, std::fabs(v));
+            }
+            std::puts("");
+        }
+    }
+    return 0;
+}
+
 static constexpr std::array<float, 8> e2 = {0, .5f, 1, 1.5f, 2, 3, 4, 6};
 static const auto e4 = [] {
     std::array<float, 127> grid{};
@@ -309,6 +338,73 @@ static void check_fp4_rows(float global, int offset) {
     }
 }
 
+static float device_two_term_sample(int row, int col) {
+    if (row == 0) return col % 2 ? -0.f : 0.f;
+    if (row == 1) return col == 0 ? 0x1p-133f : col == 1 ? -0x1p-133f : 0.f;
+    if (row == 2) return col == 0 ? 32768.f : col == 1 ? -32768.f : (col & 1 ? -1.f : 1.f);
+    if (row == 3) return col == 0 ? 0x1p-10f : col == 1 ? -0x1p-10f : col == 2 ? 0x1.8p-12f : 0.f;
+    float mag = float((col % 13) + 1) * 0.125f;
+    return (col & 1) ? -mag : mag;
+}
+
+template<class T, int pack>
+static void check_two_term_fp8_rows(int k, int offset, bool pad, unsigned sign) {
+    constexpr int two_term_rows = 5;
+    const int output_rows = two_term_rows + int(pad);
+    Buffer<T> x(offset + two_term_rows * k);
+    Buffer<uint8_t> codes(2 * output_rows * k);
+    Buffer<float> scales(2 * two_term_rows);
+    for (int row = 0; row < two_term_rows; ++row)
+        for (int col = 0; col < k; ++col)
+            x.host[offset + row * k + col] = T(device_two_term_sample(row, col));
+    x.put();
+    hip_ok(hipMemset(codes.device, 0xff, codes.host.size()));
+    if (k <= two_term_cached_columns) {
+        rdna_e4m3_two_term_kernel<T, pack, true><<<output_rows, quant_threads, k * sizeof(float)>>>(
+            x.device + offset, two_term_rows, k, output_rows, codes.device, scales.device, sign);
+    } else {
+        rdna_e4m3_two_term_kernel<T, pack, false><<<output_rows, quant_threads>>>(
+            x.device + offset, two_term_rows, k, output_rows, codes.device, scales.device, sign);
+    }
+    hip_ok(hipGetLastError());
+    scales.get();
+    codes.get();
+    for (int row = 0; row < two_term_rows; ++row) {
+        std::vector<float> values(k);
+        for (int col = 0; col < k; ++col) {
+            float v = float(x.host[offset + row * k + col]);
+            values[col] = __builtin_bit_cast(float, __builtin_bit_cast(uint32_t, v) ^ sign);
+        }
+        for (int term = 0; term < 2; ++term) {
+            float peak = 0.f;
+            for (float v : values) peak = std::max(peak, std::fabs(v));
+            float scale = float(double(peak) / 448.);
+            equal("two-term scale", row, __builtin_bit_cast(uint32_t, scales.host[term * two_term_rows + row]),
+                  __builtin_bit_cast(uint32_t, scale));
+            for (int col = 0; col < k; ++col) {
+                float v = values[col];
+                uint8_t q = nearest(scale ? float(double(v) / scale) : v, e4);
+                equal("two-term code", row * k + col, codes.host[(term * output_rows + row) * k + col], q);
+                float dequantized = float(double(e4_value(q)) * scale);
+                values[col] = float(double(v) - dequantized);
+            }
+        }
+    }
+    if (pad)
+        for (int term = 0; term < 2; ++term)
+            for (int col = 0; col < k; ++col)
+                equal("two-term sentinel", col, codes.host[(term * output_rows + two_term_rows) * k + col], 0);
+}
+
+template<class T>
+static void check_two_term_fp8_rows() {
+    constexpr int pack = 16 / sizeof(T);
+    for (int k : {1, 7, 64, 127, 4096, 12288, 12289}) {
+        if (k % pack == 0) check_two_term_fp8_rows<T, pack>(k, 0, false, 0);
+        check_two_term_fp8_rows<T, 1>(k, 1, true, 0x80000000u);
+    }
+}
+
 static void run_gpu(const std::vector<float>& xs) {
     hipDeviceProp_t props{};
     hip_ok(hipGetDeviceProperties(&props, 0));
@@ -338,6 +434,9 @@ static void run_gpu(const std::vector<float>& xs) {
         check_fp4_rows<hip_bfloat16>(g, offset);
         check_fp4_rows<_Float16>(g, offset);
     }
+    check_two_term_fp8_rows<hip_bfloat16>();
+    check_two_term_fp8_rows<_Float16>();
+    check_two_term_fp8_rows<float>();
     check_wmma<Kind::fp16>();
     check_wmma<Kind::bf16>();
     if (!std::strncmp(props.gcnArchName, "gfx12", 5)) check_wmma<Kind::fp8>();
@@ -346,6 +445,9 @@ static void run_gpu(const std::vector<float>& xs) {
 #endif
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--dump-two-term") == 0) {
+        return dump_two_term_rows();
+    }
     std::vector<float> xs = {INFINITY, -INFINITY, NAN, -NAN, 449.f, -449.f};
     add_edges(xs, e4);
     add_edges(xs, e2);

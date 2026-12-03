@@ -8,7 +8,6 @@ using tessera::rdna::SplitCostSpec;
 using tessera::rdna::TileRange;
 using tessera::rdna::blocks_per_wgp;
 using tessera::rdna::choose_splits;
-using tessera::rdna::m_tiles;
 using tessera::rdna::make_split_cost_spec;
 using tessera::rdna::partial_cost_den;
 using tessera::rdna::tile_range;
@@ -30,11 +29,18 @@ TESSERA_RDNA_HD constexpr int lds_bytes(int window, int tables, bool gfx11, bool
     return bytes + (bytes + act_bytes <= 65536 / 4 ? act_bytes : 0);
 }
 
-inline LaunchShape launch_shape(int rows, int routes, int experts, int projections,
-                                int groups, int routed_bm, bool dump, int workgroups, int processors,
-                                int lds_bytes, bool gfx11, bool paired) {
-    int mt = m_tiles(routes, projections, routed_bm, dump);
-    int bm = 16 * mt;
+TESSERA_RDNA_HD constexpr int m_tiles_for(int routes, int projections, int routed_bm, bool dump, bool paired) {
+    if (dump) return 1;
+    int per_tile = paired ? 8 : 16;
+    if (routed_bm) return routed_bm / per_tile;
+    return routes <= per_tile ? 1 : (projections == 2 || routes <= 2 * per_tile ? 2 : 4);
+}
+
+constexpr LaunchShape launch_shape(int rows, int routes, int experts, int projections,
+                                   int groups, int routed_bm, bool dump, int workgroups, int processors,
+                                   int lds_bytes, bool gfx11, bool paired) {
+    int mt = m_tiles_for(routes, projections, routed_bm, dump, paired);
+    int bm = (paired ? 8 : 16) * mt;
     int64_t items = (int64_t(routes) + bm - 1) / bm;
     if (dump) items = experts;
     else if (routed_bm) {
@@ -56,47 +62,28 @@ inline LaunchShape launch_shape(int rows, int routes, int experts, int projectio
             unsigned(tiles <= hip_max_x ? tiles : cap)};
 }
 
-// A 16-row tile with 1..8 remaining routes packs the residual FP8 term into WMMA rows 8..15.
-TESSERA_RDNA_HD constexpr bool tile_uses_residual(bool has_residual, int mt, int available) {
-    return has_residual && mt == 1 && available > 0 && available <= 8;
-}
-
-// Single authoritative Split-K paired-partials and residual-kernel eligibility invariant.
-// Shared by host partial-buffer allocation, kernel/reducer dispatch, kernel writes, and reducer reads.
-// Dense MT=1 launches have one tile (available == routes), so paired partials activate iff 1 <= routes <= 8.
-// Routed MT=1 launches can have expert tail tiles with 1 <= available <= 8 even when total routes > 8,
-// so paired float2 partials activate across the routed MT=1 Split-K launch to prevent buffer overrun.
-TESSERA_RDNA_HD constexpr bool split_uses_paired_partials(bool has_residual, int mt, int routes, bool routed) {
-    return has_residual && mt == 1 && routes > 0 && (routed || routes <= 8);
-}
-
-// Reconstruct a route's 16-row tile remaining count so the paired Split-K reducer matches the kernel's
-// per-tile residual decision on both dense and mixed-count routed launches.
-TESSERA_RDNA_HD constexpr int tile_available_for_pos(int expert_begin, int expert_end, int pos) {
-    int tile_begin = expert_begin + ((pos - expert_begin) & ~15);
-    return expert_end - tile_begin;
-}
-
-constexpr bool verify_split_paired_invariant() {
-    constexpr int mts[] = {1, 2, 4};
-    for (int has_res = 0; has_res <= 1; ++has_res) {
-        for (int mt : mts) {
-            for (int routed = 0; routed <= 1; ++routed) {
-                for (int routes = 0; routes <= 32; ++routes) {
-                    bool paired = split_uses_paired_partials(has_res != 0, mt, routes, routed != 0);
-                    if (!routed) {
-                        if (paired != tile_uses_residual(has_res != 0, mt, routes)) return false;
-                    } else {
-                        for (int avail = 1; avail <= routes; ++avail) {
-                            if (tile_uses_residual(has_res != 0, mt, avail) && !paired) return false;
-                        }
-                    }
+static_assert([] {
+    for (int paired = 0; paired <= 1; ++paired) {
+        for (int p = 1; p <= 2; ++p) {
+            for (int m = 0; m <= 65; ++m) {
+                int mt = tessera::rdna::m_tiles(m << paired, p, 0, false);
+                int width = (16 >> paired) * mt;
+                auto dense = launch_shape(67, m, 1, p, 7, 0, false, 128, 32, 1024, false, paired);
+                if (m_tiles_for(m, p, 0, false, paired) != mt ||
+                    dense.mt != mt || dense.items != (m + width - 1) / width) return false;
+                for (int routed_bm = 8; routed_bm <= 64; routed_bm *= 2) {
+                    int physical = routed_bm << paired;
+                    if (physical < 16 || physical > (p == 1 ? 64 : 32)) continue;
+                    auto route = launch_shape(67, m, 4, p, 7, routed_bm, false, 128, 32, 1024, false, paired);
+                    if (m_tiles_for(m, p, routed_bm, false, paired) != physical / 16 ||
+                        route.mt != physical / 16) return false;
                 }
+                auto dump = launch_shape(67, m, 4, p, 7, 0, true, 128, 32, 1024, false, paired);
+                if (m_tiles_for(m, p, 0, true, paired) != 1 || dump.mt != 1 || dump.items != 4) return false;
             }
         }
     }
     return true;
-}
-static_assert(verify_split_paired_invariant());
+}());
 
 }  // namespace tessera::rdna::regdirect
