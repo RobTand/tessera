@@ -7,6 +7,7 @@
 
 pub mod engine;
 
+use std::mem::MaybeUninit;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 /// Bumped whenever a signature below changes.
@@ -80,25 +81,35 @@ unsafe fn read<'a, T>(ptr: *const T, len: usize) -> &'a [T] {
 
 /// # Safety
 /// As [`read`], and [`exclusive`] accepted the span: nothing else aliases it.
-unsafe fn write<'a, T>(ptr: *mut T, len: usize) -> &'a mut [T] {
+/// The memory may be uninitialized, so the slice is of `MaybeUninit<T>` and is only written.
+unsafe fn write<'a, T>(ptr: *mut T, len: usize) -> &'a mut [MaybeUninit<T>] {
     if len == 0 {
         &mut []
     } else {
-        unsafe { std::slice::from_raw_parts_mut(ptr, len) }
+        unsafe { std::slice::from_raw_parts_mut(ptr.cast::<MaybeUninit<T>>(), len) }
     }
+}
+
+/// Write `src` into `out`, which must be exactly as long.
+fn fill<T: Copy>(out: &mut [MaybeUninit<T>], src: &[T]) -> Option<()> {
+    (out.len() == src.len()).then(|| {
+        out.iter_mut().zip(src).for_each(|(slot, &value)| {
+            slot.write(value);
+        })
+    })
 }
 
 fn codes(raw: &[u32]) -> Vec<usize> {
     raw.iter().map(|&c| c as usize).collect()
 }
 
-fn fill_blocks(out: &mut [u32], blocks: &[Vec<usize>]) -> Option<()> {
+fn fill_blocks(out: &mut [MaybeUninit<u32>], blocks: &[Vec<usize>]) -> Option<()> {
     let flat: Vec<u32> = blocks
         .iter()
         .flatten()
         .map(|&c| u32::try_from(c).ok())
         .collect::<Option<_>>()?;
-    (flat.len() == out.len()).then(|| out.copy_from_slice(&flat))
+    fill(out, &flat)
 }
 
 #[unsafe(no_mangle)]
@@ -115,8 +126,7 @@ pub unsafe extern "C" fn tas_gaussian_source(count: usize, sigma: f64, out: *mut
     guard(|| {
         exclusive(&[span(out, count)?], &[])?;
         let out = unsafe { write(out, count) };
-        out.copy_from_slice(&engine::gaussian_source(count, sigma));
-        Some(())
+        fill(out, &engine::gaussian_source(count, sigma))
     })
 }
 
@@ -136,9 +146,8 @@ pub unsafe extern "C" fn tas_group_scaled_source(
         exclusive(&[span(out, count)?, span(out_len, 1)?], &[])?;
         let (out, out_len) = unsafe { (write(out, count), write(out_len, 1)) };
         let source = engine::group_scaled_source(peak, group, count)?;
-        out.get_mut(..source.len())?.copy_from_slice(&source);
-        out_len[0] = source.len();
-        Some(())
+        fill(out.get_mut(..source.len())?, &source)?;
+        fill(out_len, &[source.len()])
     })
 }
 
@@ -157,8 +166,7 @@ pub unsafe extern "C" fn tas_lloyd_levels(
     guard(|| {
         exclusive(&[span(out, size)?], &[span(source, n)?])?;
         let (source, out) = unsafe { (read(source, n), write(out, size)) };
-        out.copy_from_slice(&engine::lloyd_levels(source, size, iterations)?);
-        Some(())
+        fill(out, &engine::lloyd_levels(source, size, iterations)?)
     })
 }
 
@@ -258,8 +266,7 @@ pub unsafe extern "C" fn tas_grid_digest(
         };
         let native = (has_native != 0).then(|| unsafe { read(native, n_native) });
         let out = unsafe { write(out, 64) };
-        out.copy_from_slice(&engine::grid_digest(prefix, values, native, keys));
-        Some(())
+        fill(out, &engine::grid_digest(prefix, values, native, keys))
     })
 }
 
