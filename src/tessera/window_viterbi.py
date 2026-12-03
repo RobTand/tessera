@@ -329,6 +329,30 @@ def _build():
         else:
             tl.store(slot, tl.zeros([BC, BS], dtype=tl.int32), mask=mask)
 
+    @triton.jit
+    def _candidate(best_in, base, f, low, li, mask_c, mask_l, x0, w0,
+                   xptr, wptr, table, xoff, cols, ARITY: tl.constexpr,
+                   RATE: tl.constexpr, HAS_W: tl.constexpr):
+        state = f * low + li                             # [BL]
+        prev = tl.load(best_in + base + (state >> RATE)[None, :],
+                       mask=mask_c[:, None] & mask_l[None, :], other=float("inf"))
+        d = x0 - tl.load(table + state * ARITY, mask=mask_l,
+                         other=0.0)[None, :]
+        cost = _mul(d, d)
+        if HAS_W:
+            cost = _mul(cost, w0)
+        for k in tl.static_range(1, ARITY):
+            d = tl.load(xptr + xoff + k * cols, mask=mask_c,
+                        other=0.0)[:, None] \
+                - tl.load(table + state * ARITY + k, mask=mask_l,
+                          other=0.0)[None, :]
+            e = _mul(d, d)
+            if HAS_W:
+                e = _mul(e, tl.load(wptr + xoff + k * cols, mask=mask_c,
+                                    other=0.0)[:, None])
+            cost = cost + e
+        return prev + cost
+
     @triton.jit(do_not_specialize=["step", "back_step"])
     def _step_best(best_in, best_out, back, xptr, wptr, table, ctl,
                    cols, steps, step, back_step, low,
@@ -366,55 +390,24 @@ def _build():
         if HAS_W:
             w0 = tl.load(wptr + xoff, mask=mask_c, other=0.0)[:, None]
 
+        else:
+            w0 = 1.
+
         # Seed each class from its first predecessor, including NaN.
         # Later predecessors win only on a strict decrease.
         best = tl.full([BC, BL], float("inf"), tl.float32)
         pred = tl.zeros([BC, BL], dtype=tl.int32)
         if SCAN_UNROLL <= 0:
             for f in tl.static_range(0, FAN):
-                state = f * low + li                             # [BL]
-                prev = tl.load(best_in + base + (state >> RATE)[None, :],
-                               mask=m2, other=float("inf"))
-                d = x0 - tl.load(table + state * ARITY, mask=mask_l,
-                                 other=0.0)[None, :]
-                cost = _mul(d, d)
-                if HAS_W:
-                    cost = _mul(cost, w0)
-                for k in tl.static_range(1, ARITY):
-                    d = tl.load(xptr + xoff + k * cols, mask=mask_c,
-                                other=0.0)[:, None] \
-                        - tl.load(table + state * ARITY + k, mask=mask_l,
-                                  other=0.0)[None, :]
-                    e = _mul(d, d)
-                    if HAS_W:
-                        e = _mul(e, tl.load(wptr + xoff + k * cols, mask=mask_c,
-                                            other=0.0)[:, None])
-                    cost = cost + e
-                cand = prev + cost
+                cand = _candidate(best_in, base, f, low, li, mask_c, mask_l, x0, w0,
+                                  xptr, wptr, table, xoff, cols, ARITY, RATE, HAS_W)
                 take = (f == 0) | (cand < best)
                 best = tl.where(take, cand, best)
                 pred = tl.where(take, f, pred)
         else:
             for f in tl.range(0, FAN, loop_unroll_factor=SCAN_UNROLL):
-                state = f * low + li
-                prev = tl.load(best_in + base + (state >> RATE)[None, :],
-                               mask=m2, other=float("inf"))
-                d = x0 - tl.load(table + state * ARITY, mask=mask_l,
-                                 other=0.0)[None, :]
-                cost = _mul(d, d)
-                if HAS_W:
-                    cost = _mul(cost, w0)
-                for k in tl.static_range(1, ARITY):
-                    d = tl.load(xptr + xoff + k * cols, mask=mask_c,
-                                other=0.0)[:, None] \
-                        - tl.load(table + state * ARITY + k, mask=mask_l,
-                                  other=0.0)[None, :]
-                    e = _mul(d, d)
-                    if HAS_W:
-                        e = _mul(e, tl.load(wptr + xoff + k * cols, mask=mask_c,
-                                            other=0.0)[:, None])
-                    cost = cost + e
-                cand = prev + cost
+                cand = _candidate(best_in, base, f, low, li, mask_c, mask_l, x0, w0,
+                                  xptr, wptr, table, xoff, cols, ARITY, RATE, HAS_W)
                 take = (f == 0) | (cand < best)
                 best = tl.where(take, cand, best)
                 pred = tl.where(take, f, pred)
