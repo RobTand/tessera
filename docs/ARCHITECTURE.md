@@ -11625,11 +11625,12 @@ verdict; assertions and hard TIMEOUTs fail without a rerun.
 After checkout, three Python checks run alongside Bazel. They check generated
 BUILD files, the lock export and population parity. The gate prints their output
 in command order. The PR gate also checks graph impact against a Git archive of
-the base. A staged source can inherit its package's fanout when another production
-package first reaches it. Tessera excludes experiment callers from this decision.
-One base peer must cover all existing test consumers. Each gained consumer must
-already reach the promotion path through base edges or a base data dependency.
-The gate charges each test for any other reach growth.
+the base. A staged source has no cross-package production ancestor in the base.
+Promotion starts at an added edge from a base production caller in another package.
+It can continue through staged sources. Tessera excludes experiment callers.
+One same-package base peer must cover all existing test consumers. Every test
+that gains the source must already reach one of its entry callers in the base.
+The gate exempts that fanout and reach growth and reports the promoted sources.
 
 The initial PR runner and each selected shard use one Bazel command
 for their assigned tests and build targets. Bazel builds explicitly named manual
