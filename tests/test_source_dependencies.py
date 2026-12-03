@@ -1503,8 +1503,18 @@ def reads(d, e):
 }
 
 
+@pytest.fixture
+def fixture_tree(tmp_path):
+    """The fixture modules, data files and links: ``(root, modules, spellings)``.
+
+    The unreadable directory gets its mode back, so pytest can remove the tree.
+    """
+    tree = _fixture_tree(tmp_path)
+    yield tree
+    (tree[0] / "data/locked").chmod(0o755)
+
+
 def _fixture_tree(tmp_path):
-    """The fixture modules, data files and links; returns ``(root, modules, spellings)``."""
     root, outside = tmp_path / "repo", tmp_path / "outside"
     for relative in ("data/nested/leaf.txt", "data/nested/zeta.txt", "data/a.txt", "data/b.txt",
                      "data/ü\tx.txt", "top.txt", "tool.py", "x.py"):
@@ -1528,8 +1538,8 @@ def _python_reference(root, modules, spellings):
 
 
 @_needs_rust
-def test_the_rust_scan_answers_adversarial_fixtures_as_python_does(tmp_path):
-    root, modules, spellings = _fixture_tree(tmp_path)
+def test_the_rust_scan_answers_adversarial_fixtures_as_python_does(fixture_tree):
+    root, modules, spellings = fixture_tree
     reply = _rust_scan(os.environ[RUST_SCANNER], "scan", root, modules, spellings)
     assert "declined" not in reply, reply.get("declined")
     python = _python_reference(root, modules, spellings)
