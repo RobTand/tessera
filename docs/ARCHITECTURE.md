@@ -11524,6 +11524,39 @@ are computed through the existing affinity-bounded parallel hasher. The cached
 export receipt records which hashes were read or reused; no cache entry is
 inferred from a filename or a prior digest without its original stat fence.
 
+### Dense encode handoff
+
+Run the exporter with `--encode-dense-only` and a fresh output directory.
+This phase uses the serving plan's dense role slices and padding. It writes
+the original role wires and publishes `manifest.json` after the wire
+files and their directory entries are durable. The manifest uses the
+existing local cached-unit bundle schema. Each receipt binds the exact role
+geometry, the wire's `branch.unit_id`, the source and Hessian inputs, the
+recipe, and the producer. It also binds the plan and input-scale snapshots.
+The producer can reuse verified shard digests with `--source-digest-cache`.
+Both dense handoff phases refuse plans that select `embedding_gather`.
+
+After the producer exits, run the exporter with `--device cpu`,
+`--dense-cache PATH/manifest.json`, and a fresh serving output directory.
+For a plan with experts, also supply `--cached-expert-units`. The exporter
+checks that both bundles cover their planned units and verifies each
+original wire before packing it. Each routed wire must carry the logical
+projection tensor as its `branch.unit_id`, including the `.weight` suffix.
+A format-only ID cannot identify a routed projection and the exporter
+refuses it. The CPU phase runs encoder identity fixtures on CPU and adopts
+the checkpoint wires without encoding checkpoint weights.
+Both phases compare the planned tensor-to-shard map and config with the
+sealed source. The exporter stages each shard it reads in a private file.
+It checks the digest of the bytes it copies and compares the staged shapes
+with the shapes it planned. Expert intake and the pack loop read the same
+staged shard. The exporter releases each staged shard after use, so scratch
+space must cover the shards in use and those read ahead by expert intake.
+Whole cached export checks copied auxiliary file digests before it publishes
+the serving config. Each cached run claims its output directories before it
+writes. If you supply `--stock-twin`, use a distinct, fresh directory for
+the twin. If packing fails, use the same handoff with fresh output
+directories.
+
 The GLM CPU campaign launcher (`tools/run_glm_cached_cpu_export.py`) is a
 reuse-only wrapper around this same exporter. It requires digest-bound actual
 assignment, PACT result, export plan, selected-manifest receipt, H reference,

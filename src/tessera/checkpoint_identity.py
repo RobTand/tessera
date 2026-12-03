@@ -170,7 +170,37 @@ def tensor_names(path: Path) -> set[str]:
     return set(header) - {"__metadata__"}
 
 
-def source_identity(source: Path, *, workers=None, digest_cache=None) -> dict:
+class SourceSnapshot:
+    """Keep source file identities stable from hashing through consumption."""
+
+    def __init__(self, source: Path, fingerprint):
+        self._source = source
+        self._fingerprint = fingerprint
+        self._directory = self._directory_identity()
+        self._files = {}
+
+    def _directory_identity(self):
+        status = self._source.stat()
+        return status.st_dev, status.st_ino, status.st_mtime_ns, status.st_ctime_ns
+
+    def watch(self, path: Path) -> None:
+        if path not in self._files:
+            self._files[path] = self._fingerprint(path)
+
+    def require_unchanged(self) -> None:
+        path = self._source
+        try:
+            if self._directory_identity() != self._directory:
+                raise ValueError(f"source changed during export: {path}")
+            for path, expected in self._files.items():
+                if self._fingerprint(path) != expected:
+                    raise ValueError(f"source changed during export: {path}")
+        except OSError as exc:
+            raise ValueError(f"source changed during export: {path}") from exc
+
+
+def source_identity(source: Path, *, workers=None, digest_cache=None,
+                    snapshot: SourceSnapshot | None = None) -> dict:
     """Exact whole-source identity, with the same fenced shard reuse as parts.
 
     Config, auxiliaries and complete header coverage are always read. Only
@@ -178,39 +208,25 @@ def source_identity(source: Path, *, workers=None, digest_cache=None) -> dict:
     must retain its receipt. Parallel hashing preserves path/error order.
     """
     source = Path(source)
-    index_path = source / "model.safetensors.index.json"
-    if index_path.exists():
-        tensors = json.loads(index_path.read_text())["weight_map"]
-        files = sorted({_leaf(name) for name in tensors.values()})
-        actual = {}
-        for name in files:
-            for tensor in tensor_names(source / name):
-                if tensor in actual:
-                    raise ValueError(f"source tensor appears twice: {tensor}")
-                actual[tensor] = name
-        if actual != tensors:
-            raise ValueError("source index does not exactly cover the source tensor files")
-    else:
-        files = sorted(path.name for path in source.glob("*.safetensors"))
-        tensors = {}
-        for name in files:
-            for tensor in tensor_names(source / name):
-                if tensor in tensors:
-                    raise ValueError(f"source tensor appears twice: {tensor}")
-                tensors[tensor] = name
-    if not tensors:
-        raise ValueError("source has no safetensors tensors")
-    return {"config_sha256": sha256_file(source / "config.json"),
-            "auxiliary_sha256": _auxiliary_sha256(source),
+    tensors = source_inventory(source, snapshot=snapshot)
+    files = sorted(set(tensors.values()))
+    config = source / "config.json"
+    if snapshot is not None:
+        snapshot.watch(config)
+    return {"config_sha256": sha256_file(config),
+            "auxiliary_sha256": _auxiliary_sha256(source, snapshot=snapshot),
             "files": dict(zip(files, sha256_files([source / name for name in files], workers,
                 digest_cache.sha256 if digest_cache is not None else None))),
             "tensors": tensors}
 
 
-def _auxiliary_sha256(source: Path) -> dict:
+def _auxiliary_sha256(source: Path, *, snapshot: SourceSnapshot | None = None) -> dict:
     """The small non-tensor files every source identity binds, by name."""
     auxiliary = sorted({p for pattern in ("*.json", "*.txt", "*.jinja", "*.model")
                         for p in source.glob(pattern)})
+    if snapshot is not None:
+        for path in auxiliary:
+            snapshot.watch(path)
     return {p.name: sha256_file(p) for p in auxiliary}
 
 
@@ -249,7 +265,7 @@ def source_roster_identity(source: Path) -> dict:
 SOURCE_PART_SCHEMA = "tessera.source-part.v1"
 
 
-def source_inventory(source: Path) -> dict:
+def source_inventory(source: Path, *, snapshot: SourceSnapshot | None = None) -> dict:
     """``tensor -> shard`` for a checkpoint, the headers' word on it.
 
     ``source_identity``'s inventory step on its own: with an index, every
@@ -264,13 +280,18 @@ def source_inventory(source: Path) -> dict:
     index_path = source / "model.safetensors.index.json"
     tensors: dict = {}
     if index_path.exists():
+        if snapshot is not None:
+            snapshot.watch(index_path)
         declared = json.loads(index_path.read_text())["weight_map"]
         files = sorted({_leaf(name) for name in declared.values()})
     else:
         declared = None
         files = sorted(path.name for path in source.glob("*.safetensors"))
     for name in files:
-        for tensor in sorted(tensor_names(source / name)):
+        path = source / name
+        if snapshot is not None:
+            snapshot.watch(path)
+        for tensor in sorted(tensor_names(path)):
             if tensor in tensors:
                 raise ValueError(f"source tensor appears twice: {tensor}")
             tensors[tensor] = name
