@@ -29,6 +29,7 @@ On gfx1151, `tests/test_rdna_window.py` checks the public operations against the
 On gfx1201, the test requires bit parity.
 There are no gfx1151 performance measurements.
 Its Python entry points cover dense projections, routed gate/up, SwiGLU, routed down and both token sums.
+`token_sum` runs a grid-stride 128-thread kernel and clamps its X grid to `min(MaxGridDimX, UINT32_MAX / 128)` (`33,554,431`) via `sum_grid_x`.
 The vLLM plugin has a separate serving contract. These entry points have no served quality receipt.
 
 The reader uses 512 codes per tile. Each column at rate R occupies 16R dwords per tile.
