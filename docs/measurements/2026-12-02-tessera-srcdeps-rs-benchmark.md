@@ -52,10 +52,10 @@ copy; the Python arms run with both unset.
 - The binary's peak RSS is the lowered trees of all 1269 files, which the
   batch holds at the same time because source execution is a fixed point over
   every file.
-- The host was busy with other work: the last column is the mean of
-  Netdata's `system.cpu` total over the seconds of each arm's runs. The
-  absolute times are therefore higher than in the earlier, quieter runs below;
-  the ratios are the same.
+- The last column is the mean of Netdata's `system.cpu` total over the
+  seconds of each arm's runs. Other work ran on the host during the job. This
+  record does not separate the effect of that load on the times from other
+  causes; the earlier runs below have no host telemetry to compare with.
 
 Earlier runs, kept as history: `ecd0461` (job `f63ZnFZjuvX`) gave 20.22 s to
 1.34 s wall and 841 MiB to 493 MiB; `1ce1f3a` (job `f63skGMtP7u`), before the
@@ -71,11 +71,12 @@ cumulative time in `before.cumulative.txt` and `after.cumulative.txt`.
 | Side | Function calls | Profiled time | Largest costs |
 |---|---|---|---|
 | before | 40,586,711 | 36.68 s | `ast.parse` ×1269 12.56 s; `source_execution_modules` 11.32 s; `_Scanner.scan` ×1269 10.21 s; `_children` 7.23 s; `_nodes` 6.91 s |
-| after | 322,310 | 1.94 s | `scan_files` 1.514 s, of which `_rust_scan` 1.486 s, nearly all in `subprocess.run` waiting for the binary |
+| after | 322,310 | 1.94 s | `scan_files` 1.5136 s: `_rust_scan` 1.4863 s, of which `subprocess.run` 1.4601 s waiting for the binary |
 
-The pin check, the hash and the sealed copy take the 0.03 s difference
-between `scan_files` and `_rust_scan`. The profiler's own cost is why the
-profiled times are higher than the timed runs.
+In `after.prof`, `_rust_binary` (path walk, checks, read and SHA-256 of the
+binary) has 0.0120 s cumulative time, and `_sealed` (the sealed copy, called
+inside `_rust_scan`) has 0.0017 s. `_check_reply` has 0.0068 s. The profiled
+times include the profiler's own cost, so they are higher than the timed runs.
 
 ## Host telemetry (Netdata)
 
@@ -84,8 +85,8 @@ profiled times are higher than the timed runs.
 covers the job from `t_run` to `t_cleanup` of `status.json`, one point per
 second, untruncated. The file is in the job directory
 (`sha256 f3f153c71d3bd431390019ea83935ad8aa11451a62e0171964af55432b923973`,
-317 rows). Over the job, dl380g10's total CPU busy was 76.3 % on average and
-95.7 % at most.
+317 rows). Over the job window, the sum of the `system.cpu` dimensions on
+dl380g10 was 76.3 % on average and 95.7 % at most.
 
 ## Parity on the same commit
 
