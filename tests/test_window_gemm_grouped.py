@@ -33,7 +33,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from tessera import window_gemm_grouped as wgg   # noqa: E402
 from tessera.errors import GrammarError          # noqa: E402
-from tessera.window_geometry import MIN_BLOCK    # noqa: E402
+from tessera.window_geometry import MIN_BLOCK, WINDOW_BITS_MAX    # noqa: E402
 
 import fused_bound as fb                         # noqa: E402
 
@@ -207,6 +207,120 @@ def test_grouped_soa_run_offsets_partition_the_run_table(cpu_stack, rectangular)
         offsets = offsets.float()  # Integer-valued floats cannot index a pointer.
     with pytest.raises(GrammarError, match="run_off"):
         prepare(**(args | {"run_off": offsets}))
+
+
+def _mutate_run(runs: torch.Tensor, row: int, col: int, value: int) -> torch.Tensor:
+    out = runs.clone()
+    out.reshape(-1, 4)[row, col] = value
+    return out
+
+
+def _mutate_run_pair(runs: torch.Tensor, row: int, col0: int, ncols: int) -> torch.Tensor:
+    out = runs.clone()
+    flat = out.reshape(-1, 4)
+    flat[row, 1] = col0
+    flat[row, 2] = ncols
+    return out
+
+
+def _mutate_perm(perm: torch.Tensor, expert: int, col: int, value: int) -> torch.Tensor:
+    out = perm.clone()
+    out[expert, col] = value
+    return out
+
+
+@pytest.mark.parametrize("rectangular", [False, True], ids=["flat", "rectangular"])
+@pytest.mark.parametrize("field,mutate,pattern", [
+    ("runs_all", lambda t, c: _mutate_run(t, 1, 1, -1), "runs_all.*column ranges"),
+    ("runs_all", lambda t, c: _mutate_run(t, 1, 2, -1), "runs_all.*column ranges"),
+    ("runs_all", lambda t, c: _mutate_run_pair(t, 1, 1, c), "runs_all.*column ranges"),
+    ("runs_all", lambda t, c: _mutate_run_pair(t, 1, c, 1), "runs_all.*column ranges"),
+    ("runs_all", lambda t, c: _mutate_run_pair(t, 1, 2_000_000_000, 2_000_000_000), "runs_all.*column ranges"),
+    ("runs_all", lambda t, c: _mutate_run(t, 2, 0, 0), "runs_all.*rates"),
+    ("runs_all", lambda t, c: _mutate_run(t, 2, 0, L + 1), "runs_all.*rates"),
+    ("runs_all", lambda t, c: _mutate_run(t, 2, 3, -1), "runs_all.*word ranges"),
+    ("runs_all", lambda t, c: _mutate_run(t, 2, 3, 1), "runs_all.*word ranges"),
+    ("perm_all", lambda t, c: _mutate_perm(t, 2, 0, -1), "perm_all"),
+    ("perm_all", lambda t, c: _mutate_perm(t, 2, c - 1, c), "perm_all"),
+    ("perm_all", lambda t, c: _mutate_perm(t, 1, 0, -(1 << 31)), "perm_all"),
+    ("perm_all", lambda t, c: _mutate_perm(t, 1, c - 1, (1 << 31) - 1), "perm_all"),
+], ids=["col0-neg", "ncols-neg", "col0-plus-ncols-gt-cols", "col0-at-cols-ncols-1",
+        "int32-col-sum-wrap", "rate-zero", "rate-gt-window", "word0-neg", "word-span-overflow",
+        "perm-neg", "perm-eq-cols", "perm-int32-min", "perm-int32-max"])
+def test_grouped_soa_refuses_out_of_range_runs_and_perm(cpu_stack, rectangular, field, mutate, pattern):
+    args = vars(cpu_stack).copy()
+    if rectangular:
+        args["words_all"] = args["words_all"].view(cpu_stack.experts, -1)
+        args["runs_all"] = args["runs_all"].view(cpu_stack.experts, -1, 4)
+    prepare = wgg.prepare_grouped_window_gemm_from_soa
+    assert prepare(**args).cols == cpu_stack.cols
+    args[field] = mutate(args[field], cpu_stack.cols)
+    with pytest.raises(GrammarError, match=pattern):
+        prepare(**args)
+
+
+def test_grouped_soa_validates_run_words_against_each_experts_tile_words():
+    # Expert 0 has rate 4 (1 run) and larger tile_words than expert 1 (mixed rates 1 and 2,
+    # 2 runs). Shifting expert 1's second run past expert 1's tile_words while staying below
+    # expert 0's tile_words must be refused against expert 1's own tile_words.
+    u0 = Expert(16, 16, (4,) * 16, 11, device="cpu").unit
+    u1 = Expert(16, 16, (1,) * 8 + (2,) * 8, 13, device="cpu").unit
+    stack = wgg.prepare_grouped_window_gemm([u0, u1])
+    args = vars(stack).copy()
+    prepare = wgg.prepare_grouped_window_gemm_from_soa
+    assert prepare(**args).experts == 2
+    bad_runs = args["runs_all"].clone()
+    row = int(args["run_off"][1]) + 1
+    rate, _, ncols, _ = (int(v) for v in bad_runs[row].tolist())
+    span = ncols * 16 * rate
+    expert1_limit = int(args["tile_words"][1])
+    expert0_limit = int(args["tile_words"][0])
+    bad_word0 = expert1_limit - span + 1
+    assert bad_word0 + span > expert1_limit and bad_word0 + span < expert0_limit
+    bad_runs[row, 3] = bad_word0
+    with pytest.raises(GrammarError, match="runs_all.*word ranges"):
+        prepare(**(args | {"runs_all": bad_runs}))
+
+
+@pytest.mark.parametrize("window_bits", [0, -1, WINDOW_BITS_MAX + 1], ids=["zero", "negative", "above-max"])
+def test_grouped_soa_refuses_invalid_window_bits(cpu_stack, window_bits):
+    args = vars(cpu_stack).copy()
+    prepare = wgg.prepare_grouped_window_gemm_from_soa
+    assert prepare(**args).window_bits == L
+    with pytest.raises(GrammarError, match="window_bits"):
+        prepare(**(args | {"window_bits": window_bits}))
+
+
+def test_grouped_soa_accepts_zero_width_boundary_run(cpu_stack):
+    args = vars(cpu_stack).copy()
+    # Appending an empty run at the exact upper column and word boundaries stays legal.
+    extra = torch.tensor([[4, cpu_stack.cols, 0, int(cpu_stack.tile_words[0])]], dtype=torch.int32)
+    args["runs_all"] = torch.cat([extra, args["runs_all"]], dim=0)
+    run_off = args["run_off"].clone()
+    run_off[1:] += 1
+    args["run_off"] = run_off
+    assert wgg.prepare_grouped_window_gemm_from_soa(**args).runs_all.shape == (int(run_off[-1]), 4)
+
+
+@cuda
+def test_grouped_soa_refuses_out_of_range_runs_and_perm_cuda():
+    experts = _stack(64, 32, "value", seeds=(17, 19))
+    stack = wgg.prepare_grouped_window_gemm([e.unit for e in experts], block_m=16, block_n=32, block_k=32)
+    args = vars(stack).copy()
+    prepare = wgg.prepare_grouped_window_gemm_from_soa
+    ok = prepare(**args)
+    x = torch.randn(4, 32, dtype=torch.bfloat16, device="cuda")
+    ids = torch.tensor([[0], [1], [0], [1]], dtype=torch.int32, device="cuda")
+    rw = torch.ones(4, 1, dtype=torch.float32, device="cuda")
+    assert ok(x, ids, rw).shape == (4, 64)
+
+    bad_runs = _mutate_run_pair(args["runs_all"], 0, 1, stack.cols)
+    with pytest.raises(GrammarError, match="runs_all.*column ranges"):
+        prepare(**(args | {"runs_all": bad_runs}))
+
+    bad_perm = _mutate_perm(args["perm_all"], 1, stack.cols - 1, stack.cols)
+    with pytest.raises(GrammarError, match="perm_all"):
+        prepare(**(args | {"perm_all": bad_perm}))
 
 
 @pytest.mark.parametrize("field", ["codes_all", "native_all", "scale_plane_all", "scale_lut_all", "global_all"])
