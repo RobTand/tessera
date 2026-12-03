@@ -60,6 +60,8 @@ import subprocess
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from ..e4m3_operands import E4M3_MMA_MIN_CAPABILITY, E4M3_MMA_MIN_SM, platform_uses_fp16_e4m3_operands
+
 __all__ = [
     "E4M3_MMA_MIN_CAPABILITY",
     "E4M3_MMA_MIN_SM",
@@ -81,10 +83,6 @@ __all__ = [
     "toolchain_report",
     "validate_platform_token",
 ]
-
-#: Minimum NVIDIA CUDA compute capability with native E4M3 MMA / Triton ``fp8e4nv`` support (Ada Lovelace / ``sm_89``).
-E4M3_MMA_MIN_CAPABILITY: tuple[int, int] = (8, 9)
-E4M3_MMA_MIN_SM: int = 10 * E4M3_MMA_MIN_CAPABILITY[0] + E4M3_MMA_MIN_CAPABILITY[1]
 
 #: Build-only override for the probed platform token.  Names a token, not a
 #: device: it decides what the compiler targets and where the build lands, and
@@ -146,6 +144,14 @@ def capability_token(capability) -> str:
     """
     major, minor = capability
     return f"sm_{int(major)}{int(minor)}"
+
+
+def uses_fp16_e4m3_operands(device) -> bool:
+    """Select FP16 operands from the CUDA device that holds the packed weights."""
+    torch = _torch()
+    if device is None or torch.device(device).type != "cuda" or backend(torch) != "cuda":
+        return False
+    return platform_uses_fp16_e4m3_operands(capability_token(torch.cuda.get_device_capability(torch.device(device))))
 
 
 def gcn_arch_token(gcn_arch_name: str) -> str:

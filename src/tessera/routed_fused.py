@@ -145,7 +145,7 @@ LIBRARIES = {
     "e4m3": (MODULE_NAME_E4M3, "e4m3", False),
     "e4m3mma": (MODULE_NAME_E4M3MMA, "e4m3", True),
 }
-from .serving.backend import E4M3_MMA_MIN_SM
+from .serving.backend import E4M3_MMA_MIN_SM, platform_uses_fp16_e4m3_operands
 
 #: Automatic selection uses native E4M3 MMA from sm_89 and FP16 MMA on Ampere.
 #: Offline plans use --target-platform when supplied. Without a target, auto prices native E4M3 MMA.
@@ -326,7 +326,7 @@ def library_for(family: str, token: str | None = None) -> str:
         raise GrammarError(f"{ENV_E4M3_MMA}={choice!r}; one of {E4M3_MMA_CHOICES}")
     if choice == "f16":
         return "e4m3"
-    if token and token.startswith("sm_") and int(token[3:]) < E4M3_MMA_MIN_SM:
+    if platform_uses_fp16_e4m3_operands(token):
         if choice != "auto":
             raise ValueError(f"{ENV_E4M3_MMA}={choice} requires sm_{E4M3_MMA_MIN_SM} or later, got {token}")
         return "e4m3"

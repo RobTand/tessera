@@ -291,3 +291,18 @@ def test_a_refusal_record_is_never_a_price():
     record = refusal_record("native_preflight", "no Triton", triton_cache_dir="/jit/triton")
     assert record["qualified"] is False and record["phase"] == "native_preflight"
     assert json.loads(json.dumps(record))["triton_cache_dir"] == "/jit/triton"
+
+
+def test_triton_operand_precision_follows_trace_platform():
+    routes = good_trace(identity=True)
+    routes["platform"] = "sm_86"
+    with pytest.raises(QualificationRefused, match="native_window_gemm"):
+        qualify_dispatch(routes, mode="resident", expected_modules=EXPECTED)
+    for row in routes["entries"]:
+        if row["decoder"] == "native_window_gemm":
+            row["decoder"] = "native_window_gemm_f16"
+    result = qualify_dispatch(routes, mode="resident", expected_modules=EXPECTED)
+    assert result["TESSERA_FP8"]["observed"]["decoder"] == "native_window_gemm_f16"
+    routes["platform"] = "sm_121"
+    with pytest.raises(QualificationRefused, match="native_window_gemm_f16"):
+        qualify_dispatch(routes, mode="resident", expected_modules=EXPECTED)

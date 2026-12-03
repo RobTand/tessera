@@ -375,35 +375,17 @@ def _cell_modes(cell):
 
 
 def platform_expectation(family: str, platform, pairs: Mapping[str, Any]) -> dict:
-    """``pairs``, or empty sets on a platform the contract publishes as unbacked.
-
-    THE EXPECTATION IS PER ``(platform, family)`` (#457).  A route's
-    ``census_expected`` names the ``(symbol, decoder)`` launches a module of
-    its family MAY report.  That set was written when one platform existed;
-    on a platform whose ``lane_eligibility`` entry executes null for the
-    family, a module of it cannot load at all
-    (``backend.require_platform_backs`` refuses at ``get_quant_method``), so
-    the honest expectation is that NOTHING is reported -- and a record that
-    turns up anyway is a disagreement a census must raise rather than quietly
-    match against the sm_121 pairs.
-
-    ``platform=None`` is the caller that did not say, and it gets exactly
-    today's answer: this is a narrowing, never a widening, and a census run
-    without a platform is unchanged.  ``unstated`` -- a contract with no
-    platform axis, or a platform the table has not reached -- is unchanged for
-    the same reason the gate does nothing there: a silence is not a refusal.
-
-    Lives here rather than in each route module because it is one rule three
-    routes state, and the second copy is where the two would drift.
-    """
+    """Remove launches with incompatible operands. An unbacked family has no launches."""
     if platform is None:
         return dict(pairs)
     from .contract import PLATFORM_UNBACKED, platform_execution_contract
+    from ..e4m3_operands import decoder_matches_platform
 
     state, _ = platform_execution_contract(family, platform)
-    if state != PLATFORM_UNBACKED:
-        return dict(pairs)
-    return {regime: set() for regime in pairs}
+    if state == PLATFORM_UNBACKED:
+        return {regime: set() for regime in pairs}
+    return {regime: {pair for pair in options if decoder_matches_platform(pair[1], platform)}
+            for regime, options in pairs.items()}
 
 
 #: Bumped when a per-rank record's shape changes.  A consumer keys on it.

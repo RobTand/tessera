@@ -288,3 +288,14 @@ def test_the_registered_op_is_functional_and_faked():
     eager = module.apply(x)
     compiled = torch.compile(lambda a: module.apply(a), fullgraph=True)(x)
     assert torch.equal(compiled, eager)
+
+
+@pytest.mark.parametrize("cap,suffix", [((8, 6), "_f16"), ((8, 9), ""), ((9, 0), ""), ((12, 1), "")])
+def test_triton_e4m3_stamp(monkeypatch, cap, suffix):
+    from tessera.serving.native_window import PreparedDenseNativeModule
+
+    device = torch.device("cuda:1")
+    monkeypatch.setattr(torch.version, "hip", None)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", {device: cap}.__getitem__)
+    module = PreparedDenseNativeModule([], rows=0, columns=16, device=device, family="e4m3")
+    assert module.launch_pair == ("tessera::window_gemm_dense", "native_window_gemm" + suffix)
