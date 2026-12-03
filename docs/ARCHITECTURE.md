@@ -1,5 +1,26 @@
 # Tessera plan-to-serve architecture
 
+## Quantized input embeddings
+
+A plan entry for `model.embed_tokens.weight` selects a vocabulary gather.
+The exporter requires an offered `VocabParallelEmbedding` in the construction census and an explicitly untied head with the same vocabulary and hidden dimensions.
+It refuses `--shared-candidate-pricing` for a quantized embedding before it writes the checkpoint.
+The Qwen3 receipt covers this input. Without a quantized entry, the exporter copies the source embedding.
+The sidecar declares `embedding_gather` and one `embed_tokens` role in a standard fused container.
+
+Each rank keeps the bits for its original vocabulary rows and the WINDOW history at its cut.
+Each lookup reads the window ending at the requested tuple. T4 selects the row within the E2M1 pair and applies the LUT16 group scale.
+T8 and T16 apply the channel scale. The reader checks the BODY bit count, the LUT scale count and each index in a short LUT before taking a rank slice.
+The gather casts the result to the embedding output dtype.
+vLLM masks nonlocal IDs and reduces rank outputs. The loader's forward hook checks the global range and resolves lazy-negative ID views before the compiled mask reads them. Padding has no wire rows.
+
+The manifest counts the serialized container and each rank's resident tensor bytes. Pricing rounds the vocabulary up to a multiple of 64 and divides it evenly across TP ranks.
+Before allocation, the loader checks the live model's tie setting, padded vocabulary size, partition width and original row interval.
+Resident tensors hold the packed columns, bit offsets, rates, lookup values and scales.
+The endpoint receipt lists each buffer on a populated rank. A padding-only rank holds zero gather bytes.
+The stock twin stores the dequantized embedding under its original weight name.
+Gather has its own route record. No published dense projection cell qualifies a gather.
+
 ## Standalone RDNA window projections
 
 `tessera.rdna_window` consumes compact channel and group-16 LUT window units on gfx1201.
@@ -2701,12 +2722,21 @@ checkpoint that declares no head gets `None` as before, and vLLM serves the
 head BF16. vLLM calls the dense method on the head as it does on a Linear:
 `create_weights` receives the layer's TP coordinates, one output partition of
 `num_embeddings_per_partition` rows and `num_embeddings_padded` as the output
-size, so the shard plan cuts each rank's vocabulary rows. Before any weight
-exists, the route refuses a family no test has served as a head (only
-`TESSERA_FP8` today), a structure other than dense, a padded or extended
-vocabulary, and a tie. It also binds the head's prefix so the route trace can
-name it. `serving.mtp_draft_lifetime` accepts a prepared Tessera head as the
-target head the fd4a15126 draft shares.
+size, so the shard plan cuts each rank's vocabulary rows. A declared head can
+use the T8, T16 or T4 dense method (#1334). The method applies the rank's
+bias to its logits. T4 also loads the checkpoint's static activation scale.
+The route refuses padded and extended vocabularies, non-dense declarations
+and tied heads. It binds the head's prefix for the route trace.
+The fd4a15126 MTP draft shares the prepared target head object. The dense
+method must declare at least one resident tensor, and every declared tensor
+must be on the input embedding's device.
+
+The GLM producer still selects only explicit T8 heads. PrismaQuant's head
+allocation decision remains with the owner of #750. The T16 and T4 head tests
+check sampled-row logits on both TP2 ranks. T16 uses decoded weights as its
+reference. T4 uses the stock W4A4 product with vLLM's FP4 activation quantizer.
+Performance qualification requires the 77440 × 4096 TP2 rank shape, eager and graph replay,
+matched-byte D41 timing, and measured power and work per joule.
 
 Re-stamped 2026-09-30 for one dense launch per module on the E4M3 libraries
 (tessera#750 WP2). `routed_fused.dense_forward_roles` launches all of a merged
@@ -4769,6 +4799,17 @@ allocator sees is `docs/tessera-one-format.md` §5.
 
 ### 1.1 Integration suite placement
 
+`tests/test_no_tautological_tests.py` checks the Python sources listed in the
+generated `tests/BUILD.bazel`. In a Git checkout, it also checks the Python
+sources listed by Git. Both Bazel lanes include the inventory and test tree.
+The guard fails if the BUILD inventory is empty or an expected source is
+missing, unreadable, or fails Python compilation.
+It also fails if SB156 skips an expected `test_*.py` or `*_test.py` file.
+SB156 parses these files without importing them and reports its findings as
+`path:line: test: rule`.
+The scanner in `tests/_tautology.py` is the byte-for-byte copy of PrismaGraph's
+SB156 integration at `62ebb239081588e1c18d5599cbe6614352541b7a`.
+
 Re-stamped 2026-11-08 for parent startup-isolation review. Native wrapper,
 deadline, container host/inside launcher and pytest invocations all use Python
 `-s`. The original native argv authenticates that flag. Runtime measurement
@@ -6486,6 +6527,18 @@ research `wire_recipe` spelling unchanged (tessera#662).
 Both use the same unit-record construction and wire verifier. Expert export
 requires the projected identity; dense export uses the common encoding identity.
 Both require exact field equality against freshly supplied source and capture.
+For immutable bytes, the verifier keeps the parsed container while its
+`AcceptedUnit` handle lives. The accepted-wire reader checks the handle and
+the bytes object against private verifier state. It isolates the checked
+metadata from caller changes and shares the immutable plane bytes. The reader
+discards the binding if decode fails. Dense export releases the handle when
+decode ends, including on failure.
+`ObservedWire` computes SHA-256 and binds the digest to the exact immutable
+bytes object. The verifier can reuse this digest and still checks the receipt,
+identity, container, and planes. Both capabilities keep their bindings private
+to the loaded Tessera namespace. They trust Python code in the process that
+can inspect closures, replace functions, or change shared enum constants
+such as scale kinds.
 `tessera.export_serving --cached-expert-units MANIFEST` requires exact
 coverage of the planned experts and the full source checkpoint seal. It
 checks those receipts against the actual source slices and capture, validates

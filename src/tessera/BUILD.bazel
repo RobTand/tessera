@@ -142,6 +142,7 @@ ts_py_library(
         ":structure",
         ":tensor_digest",
         ":unit_artifact",
+        ":unit_codec",
         ":wire_recipes",
     ],
 )
@@ -303,6 +304,38 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "embedding_export",
+    srcs = [
+        "embedding_export.py",
+    ],
+    deps = [
+        ":__init__",
+        ":alphabet",
+        ":embedding_layout",
+        ":export",
+        ":fused",
+        ":serving/__init__",
+        ":serving/contract",
+        ":serving/scheme",
+        ":serving_plan",
+        ":unit_artifact",
+        ":vocab_geometry",
+    ],
+)
+
+ts_py_library(
+    name = "embedding_layout",
+    srcs = [
+        "embedding_layout.py",
+    ],
+    deps = [
+        ":__init__",
+        ":manifest",
+        ":unit_codec",
+    ],
+)
+
+ts_py_library(
     name = "encode",
     srcs = [
         "encode.py",
@@ -430,6 +463,7 @@ ts_py_library(
         ":cached_unit",
         ":container",
         ":control",
+        ":embedding_export",
         ":encoder_identity",
         ":errors",
         ":expert_classes",
@@ -1508,6 +1542,7 @@ ts_py_library(
         ":serving/__init__",
         ":serving/contract",
         ":serving/scheme",
+        ":structure",
     ],
 )
 
@@ -1544,6 +1579,7 @@ ts_py_library(
         ":metadata",
         ":serving/__init__",
         ":serving/compile_identity",
+        ":serving/embedding",
         ":serving/glm53_empty_rope",
         ":serving/glm53_graphs",
         ":serving/glm53_prefill",
@@ -1629,6 +1665,26 @@ ts_py_library(
         ":__init__",
         ":serving/__init__",
         ":serving/flags",
+    ],
+)
+
+ts_py_library(
+    name = "serving/embedding",
+    srcs = [
+        "serving/embedding.py",
+    ],
+    deps = [
+        ":__init__",
+        ":compact_prep",
+        ":embedding_layout",
+        ":encode",
+        ":lane_planes",
+        ":planes",
+        ":serving/__init__",
+        ":serving/scheme",
+        ":serving/telemetry",
+        ":vocab_geometry",
+        ":wire",
     ],
 )
 
@@ -2129,6 +2185,7 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
+        ":errors",
         ":expert_classes",
         ":fused",
         ":grammar",
@@ -2136,6 +2193,7 @@ ts_py_library(
         ":serving/__init__",
         ":serving/contract",
         ":serving/dispatch_spec",
+        ":structure",
         ":unit_artifact",
         ":unit_codec",
     ],
@@ -2299,6 +2357,7 @@ ts_py_library(
         ":serving/scheme",
         ":serving_plan",
         ":shared_candidate",
+        ":vocab_geometry",
     ],
 )
 
@@ -2539,6 +2598,13 @@ ts_py_library(
         ":encode",
         ":manifest",
         ":trellis",
+    ],
+)
+
+ts_py_library(
+    name = "vocab_geometry",
+    srcs = [
+        "vocab_geometry.py",
     ],
 )
 
