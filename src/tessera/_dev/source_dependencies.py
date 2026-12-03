@@ -1259,18 +1259,64 @@ def _from_reply(reply, modules):
 
 
 def _rust_scan(binary, mode, root, modules, spellings):
-    """The reply of the Rust port to one batch; a failure raises by name."""
+    """The checked reply of the Rust port to one batch; any fault raises by name."""
     request = {"version": 1, "mode": mode, "root": str(root), "jobs": len(os.sched_getaffinity(0)),
                "files": [[str(path), module] for path, module in modules.items()],
                "spellings": {name: [str(path) for path in paths] for name, paths in spellings.items()}}
     try:
-        process = subprocess.run([binary], input=json.dumps(request), capture_output=True, text=True, check=False)
-        reply = json.loads(process.stdout) if process.returncode == 0 else None
-    except (OSError, ValueError) as error:
-        raise RuntimeError(f"{RUST_SCANNER}={binary} did not run: {error}") from error
-    if not isinstance(reply, dict) or reply.get("version") != 1 or not ("files" in reply or "declined" in reply):
-        raise RuntimeError(f"{RUST_SCANNER}={binary} exited {process.returncode}: {process.stderr.strip()}")
+        process = subprocess.run([binary], input=json.dumps(request).encode(), capture_output=True, check=False)
+    except OSError as error:
+        raise _refused(f"did not run: {error}") from error
+    if process.returncode != 0:
+        raise _refused(f"exited {process.returncode}: {process.stderr.decode(errors='replace').strip()}")
+    try:
+        reply = json.loads(process.stdout.decode("utf-8"), object_pairs_hook=_unique_keys, parse_constant=_no_constant)
+    except ValueError as error:  # UnicodeDecodeError and JSONDecodeError both are
+        raise _refused(f"replied with malformed JSON: {error}") from error
+    _check_reply(reply, mode, {str(path) for path in modules})
     return reply
+
+
+def _refused(why):
+    return RuntimeError(f"{RUST_SCANNER}: {why}")
+
+
+def _unique_keys(pairs):
+    keys = [key for key, _ in pairs]
+    if len(set(keys)) != len(keys):
+        raise ValueError(f"duplicate keys in {keys}")
+    return dict(pairs)
+
+
+def _no_constant(name):
+    raise ValueError(f"{name} is not JSON")
+
+
+_FILE_KEYS = {"found", "unknown", "unplaced", "unnamed", "executes"}
+
+
+def _check_reply(reply, mode, paths):
+    """Schema version 1 exactly: one of ``files`` or ``declined``, for the requested paths only."""
+    def strings(value):
+        return type(value) is list and all(type(item) is str for item in value)
+
+    if (type(reply) is not dict or set(reply) not in ({"version", "files"}, {"version", "declined"})
+            or type(reply["version"]) is not int or reply["version"] != 1):
+        raise _refused("replied outside schema version 1")
+    if "declined" in reply:
+        declined = reply["declined"]
+        if type(declined) is not list or not declined or not all(
+                strings(item) and len(item) == 2 and item[0] in paths for item in declined):
+            raise _refused("replied with a malformed decline")
+    elif mode == "facts":
+        if type(reply["files"]) is not list or len(reply["files"]) != len(paths):
+            raise _refused("replied with malformed facts")
+    elif type(reply["files"]) is not dict or set(reply["files"]) != paths or not all(
+            type(scan) is dict and set(scan) == _FILE_KEYS and strings(scan["found"])
+            and all(type(scan[flag]) is bool for flag in ("unknown", "unplaced", "executes"))
+            and type(scan["unnamed"]) is list and all(type(line) is int for line in scan["unnamed"])
+            for scan in reply["files"].values()):
+        raise _refused("replied with malformed file rows")
 
 
 def _scan_facts(path, scanner):

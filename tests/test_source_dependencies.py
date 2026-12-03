@@ -27,14 +27,15 @@ plain reader must never become (#148).
 from __future__ import annotations
 
 import ast
+import json
 import os.path
 from pathlib import Path
 
 import pytest
 
 from tessera._dev.source_dependencies import (
-    _MAX_LINK_DEPTH, RUST_SCANNER, _from_reply, _python_scan, _rust_scan, _Scanner, _scan_facts, file_imports,
-    scan_files)
+    _MAX_LINK_DEPTH, RUST_SCANNER, FileScan, _from_reply, _python_scan, _rust_scan, _Scanner, _scan_facts,
+    file_imports, scan_files)
 
 #: A reader anchored with ``__file__``: its base does not depend on the process directory.
 _HERE = "from pathlib import Path\nHERE = Path(__file__).resolve().parent\n"
@@ -1613,28 +1614,86 @@ def test_an_unreadable_file_is_left_to_the_python_reference(tmp_path):
         scan_files(tmp_path, modules, spellings, lambda p: ast.parse(p.read_text()))
 
 
-@pytest.mark.parametrize("script", [None, "exit 3", "kill -9 $$", "echo '{\"version\": 2, \"files\": {}}'",
-                                    "echo not-json", "echo '[1]'"])
-def test_a_named_rust_scanner_that_fails_raises_by_name(tmp_path, monkeypatch, script):
-    binary = tmp_path / "scanner"
-    if script is not None:
-        binary.write_text(f"#!/bin/sh\ncat >/dev/null\n{script}\n")
-        binary.chmod(0o755)
+def _stub_scanner(tmp_path, monkeypatch, body):
+    """A shell script standing in for the Rust port; returns the one-module batch it is asked about."""
+    root = tmp_path.resolve()
+    binary = root / "scanner"
+    binary.write_text(f"#!/bin/sh\ncat >/dev/null\n{body}\n")
+    binary.chmod(0o755)
     monkeypatch.setenv(RUST_SCANNER, str(binary))
-    path = tmp_path / "a.py"
-    path.write_text("")
+    path = root / "a.py"
+    path.write_text("from pathlib import Path\nopen(Path(__file__).parent / 'b')\n")
+    return root, {path: "a"}, {"a": [path]}
+
+
+def _reply_file(tmp_path, reply):
+    """``cat`` of a file holding *reply*: bytes as given, or JSON of an object."""
+    data = tmp_path.resolve() / "reply"
+    data.write_bytes(reply if isinstance(reply, bytes) else json.dumps(reply).encode())
+    return f"cat '{data}'"
+
+
+_ROW = {"found": [], "unknown": False, "unplaced": False, "unnamed": [], "executes": False}
+
+
+def _malformed_replies(path):
+    def row(**change):
+        return {"version": 1, "files": {path: {**_ROW, **change}}}
+    return {
+        "not UTF-8": b"\xff",
+        "not JSON": b"not-json",
+        "duplicate top key": b'{"version": 1, "version": 1, "files": {}}',
+        "duplicate row key": ('{"version": 1, "files": {%s: {"found": [], "found": [], "unknown": false, '
+                              '"unplaced": false, "unnamed": [], "executes": false}}}' % json.dumps(path)).encode(),
+        "NaN": json.dumps(row(unknown=float("nan"))).encode(),
+        "extra key": {"version": 1, "files": {path: _ROW}, "extra": 1},
+        "bool version": {"version": True, "files": {path: _ROW}},
+        "version 2": {"version": 2, "files": {path: _ROW}},
+        "files and declined": {"version": 1, "files": {path: _ROW}, "declined": [[path, "r"]]},
+        "null decline": {"version": 1, "declined": None},
+        "empty decline": {"version": 1, "declined": []},
+        "string decline": {"version": 1, "declined": "r"},
+        "non-string decline": {"version": 1, "declined": [[1, "r"]]},
+        "decline of another file": {"version": 1, "declined": [["/elsewhere/a.py", "r"]]},
+        "missing row": {"version": 1, "files": {}},
+        "extra row": {"version": 1, "files": {path: _ROW, "/elsewhere/a.py": _ROW}},
+        "missing field": {"version": 1, "files": {path: {k: v for k, v in _ROW.items() if k != "executes"}}},
+        "found as a string": row(found="abc"),
+        "null flag": row(unplaced=None),
+        "bool line": row(unnamed=[True]),
+        "list reply": [1],
+    }
+
+
+@pytest.mark.parametrize("fault", list(_malformed_replies("/p.py")))
+def test_a_malformed_rust_reply_raises_by_name(tmp_path, monkeypatch, fault):
+    root, modules, spellings = _stub_scanner(tmp_path, monkeypatch, "true")
+    reply = _malformed_replies(str(next(iter(modules))))[fault]
+    _stub_scanner(tmp_path, monkeypatch, _reply_file(tmp_path, reply))
     with pytest.raises(RuntimeError, match=RUST_SCANNER):
-        scan_files(tmp_path, {path: "a"}, {"a": [path]}, lambda p: ast.parse(p.read_text()))
+        scan_files(root, modules, spellings, lambda p: ast.parse(p.read_text()))
+
+
+def test_a_well_formed_rust_reply_is_the_scan(tmp_path, monkeypatch):
+    root, modules, spellings = _stub_scanner(tmp_path, monkeypatch, "true")
+    path = next(iter(modules))
+    row = {**_ROW, "found": [str(root / "b")], "unnamed": [2], "unplaced": True}
+    _stub_scanner(tmp_path, monkeypatch, _reply_file(tmp_path, {"version": 1, "files": {str(path): row}}))
+    scanned = scan_files(root, modules, spellings, lambda p: pytest.fail("the reply answers this batch"))
+    assert scanned == {path: FileScan({root / "b"}, False, True, [2], False)}
+
+
+@pytest.mark.parametrize("body", ["exit 3", "kill -9 $$"])
+def test_a_rust_scanner_that_fails_raises_by_name(tmp_path, monkeypatch, body):
+    root, modules, spellings = _stub_scanner(tmp_path, monkeypatch, body)
+    with pytest.raises(RuntimeError, match=RUST_SCANNER):
+        scan_files(root, modules, spellings, lambda p: ast.parse(p.read_text()))
 
 
 def test_a_batch_the_rust_scanner_declines_is_scanned_by_the_python_reference(tmp_path, monkeypatch):
-    binary = tmp_path / "scanner"
-    binary.write_text("#!/bin/sh\ncat >/dev/null\necho '{\"version\": 1, \"declined\": [[\"a.py\", \"r\"]]}'\n")
-    binary.chmod(0o755)
-    monkeypatch.setenv(RUST_SCANNER, str(binary))
-    path = tmp_path / "a.py"
-    path.write_text("from pathlib import Path\nopen(Path(__file__).parent / 'b')\n")
-    modules, spellings = {path: "a"}, {"a": [path]}
-    expected = _python_reference(tmp_path, modules, spellings)
-    assert expected[path].found == {tmp_path / "b"}
-    assert scan_files(tmp_path, modules, spellings, lambda p: ast.parse(p.read_text())) == expected
+    root, modules, spellings = _stub_scanner(tmp_path, monkeypatch, "true")
+    path = next(iter(modules))
+    _stub_scanner(tmp_path, monkeypatch, _reply_file(tmp_path, {"version": 1, "declined": [[str(path), "r"]]}))
+    expected = _python_reference(root, modules, spellings)
+    assert expected[path].found == {root / "b"}
+    assert scan_files(root, modules, spellings, lambda p: ast.parse(p.read_text())) == expected
