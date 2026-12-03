@@ -80,6 +80,13 @@ def test_prepare_dense_roles_t2_refuses_static_global(gs):
         window.prepare_dense_roles((), gs, two_term_act=True)
 
 
+def test_static_t1_refuses_missing_global():
+    with pytest.raises(GrammarError, match="gs13.*required"):
+        window._static_global(None, torch.device("cpu"), "gs13")
+    with pytest.raises(GrammarError, match="gs.*required"):
+        window.prepare_dense_roles((), two_term_act=False)
+
+
 @pytest.fixture(scope="module")
 def valid_bundles():
     return _stack(448)[0]

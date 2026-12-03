@@ -327,7 +327,13 @@ def _positive_scale(scale: torch.Tensor, what: str) -> torch.Tensor:
     return scale
 
 
+def _require_static_global_present(what: str, value) -> None:
+    if value is None:
+        raise GrammarError(f"{what} is required when two_term_act=False")
+
+
 def _static_global(value, device: torch.device, what: str) -> torch.Tensor:
+    _require_static_global_present(what, value)
     g = torch.as_tensor(value, dtype=torch.float32, device=device).detach().clone()
     if g.numel() != 1:
         raise GrammarError(f"{what} is one static scalar per GEMM input; got {g.numel()} values")
@@ -716,6 +722,8 @@ def prepare_dense_roles(units, gs=None, *, two_term_act=False) -> list[DenseE2M1
     """Prepare the projections. Only T1 shares an FP32 activation global."""
     if two_term_act:
         _refuse_t2_static_global("gs", gs)
+    else:
+        _require_static_global_present("gs", gs)
     roles = []
     for unit in units:
         reason = dense_role_reason(unit)
