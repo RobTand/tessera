@@ -36,8 +36,9 @@ from pathlib import Path
 import pytest
 
 from tessera._dev.source_dependencies import (
-    _MAX_LINK_DEPTH, RUST_SCANNER, RUST_SCANNER_SHA256, FileScan, _from_reply, _python_scan, _rust_binary,
-    _rust_scan, _Scanner, _scan_facts, file_imports, scan_files)
+    _MAX_LINK_DEPTH, RUST_SCANNER, RUST_SCANNER_SHA256, FileScan, PinnedBinaryError, _from_reply, _python_scan,
+    _rust_binary, _rust_scan, _Scanner, _scan_facts, file_imports, pinned_binary, run_pinned, scan_files,
+    strict_json)
 
 #: A reader anchored with ``__file__``: its base does not depend on the process directory.
 _HERE = "from pathlib import Path\nHERE = Path(__file__).resolve().parent\n"
@@ -1800,3 +1801,205 @@ def test_a_failing_fstat_of_the_binary_raises_by_name(tmp_path, monkeypatch):
         patch.setattr(os, "fstat", failing_fstat)
         with pytest.raises(RuntimeError, match=RUST_SCANNER):
             scan_files(root, modules, spellings, ast.parse)
+
+
+def test_a_path_with_a_nul_is_refused_by_name():
+    # No directory component: the walk reaches the NUL itself, not a link such as /bin.
+    with pytest.raises(PinnedBinaryError, match=RUST_SCANNER):
+        pinned_binary(RUST_SCANNER, RUST_SCANNER_SHA256, {RUST_SCANNER: "/eng\0ine", RUST_SCANNER_SHA256: "a" * 64})
+
+
+@pytest.mark.parametrize("data", [b"[1e400]", b"[-1e400]", b'{"a": 1e999}'])
+def test_a_number_that_is_not_finite_is_no_json(data):
+    with pytest.raises(PinnedBinaryError, match="not a finite number"):
+        strict_json(data, RUST_SCANNER)
+
+
+def test_an_interrupt_while_the_writable_copy_closes_leaks_no_descriptor(monkeypatch):
+    """The read-only copy that _sealed would return is closed when closing the writable one is interrupted."""
+    import tessera._dev.source_dependencies as dependencies
+    real_open, real_close, real_create, opened, closes = os.open, os.close, os.memfd_create, {}, []
+
+    def recording_create(name, flags):
+        opened["writable"] = real_create(name, flags)
+        return opened["writable"]
+
+    def recording_open(name, flags, *args, **kwargs):
+        descriptor = real_open(name, flags, *args, **kwargs)
+        if str(name).startswith("/proc/self/fd/"):
+            opened["readable"] = descriptor
+        return descriptor
+
+    def interrupting_close(descriptor):
+        closes.append(descriptor)
+        real_close(descriptor)
+        if descriptor == opened.get("writable"):
+            raise KeyboardInterrupt
+    with monkeypatch.context() as patch:
+        patch.setattr(dependencies.os, "memfd_create", recording_create)
+        patch.setattr(os, "open", recording_open)
+        patch.setattr(os, "close", interrupting_close)
+        with pytest.raises(KeyboardInterrupt):
+            run_pinned(b"#!/bin/sh\ntrue\n", RUST_SCANNER, (), b"")
+    for descriptor in opened.values():
+        with pytest.raises(OSError) as closed:
+            os.fstat(descriptor)
+        assert closed.value.errno == errno.EBADF
+        assert closes.count(descriptor) == 1
+
+
+def test_the_sealed_copy_runs_on_a_kernel_without_mfd_exec(monkeypatch):
+    """Before Linux 6.3, memfd_create refuses MFD_EXEC with EINVAL and every memfd is executable."""
+    import tessera._dev.source_dependencies as dependencies
+    real_create = os.memfd_create
+
+    def old_kernel_create(name, flags):
+        if flags & dependencies._MFD_EXEC:
+            raise OSError(errno.EINVAL, "Invalid argument")
+        return real_create(name, flags)
+    monkeypatch.setattr(os, "memfd_create", old_kernel_create)
+    process = run_pinned(b"#!/bin/sh\necho sealed\n", RUST_SCANNER, (), b"")
+    assert (process.returncode, process.stdout) == (0, b"sealed\n")
+
+
+def _pinned_stub(tmp_path):
+    binary = tmp_path.resolve() / "scanner"
+    binary.write_text("#!/bin/sh\ntrue\n")
+    binary.chmod(0o755)
+    return {RUST_SCANNER: str(binary), RUST_SCANNER_SHA256: hashlib.sha256(binary.read_bytes()).hexdigest()}
+
+
+def test_a_root_that_cannot_be_opened_raises_by_name(tmp_path, monkeypatch):
+    environ, real_open = _pinned_stub(tmp_path), os.open
+
+    def failing_open(name, *args, **kwargs):
+        if name == "/":
+            raise OSError(errno.EACCES, "injected")
+        return real_open(name, *args, **kwargs)
+    monkeypatch.setattr(os, "open", failing_open)
+    with pytest.raises(PinnedBinaryError, match=RUST_SCANNER):
+        pinned_binary(RUST_SCANNER, RUST_SCANNER_SHA256, environ)
+
+
+def _module_lines(call):
+    """Every (code, line) of source_dependencies.py that *call* runs, in order, each once."""
+    import sys
+    import tessera._dev.source_dependencies as dependencies
+    module, hits = dependencies.__file__, {}
+
+    def local(frame, event, arg):
+        if event == "line":
+            hits.setdefault((frame.f_code, frame.f_lineno))
+        return local
+    previous = sys.gettrace()
+    sys.settrace(lambda frame, event, arg: local if frame.f_code.co_filename == module else None)
+    try:
+        call()
+    finally:
+        sys.settrace(previous)
+    return list(hits)
+
+
+def _interrupting_trace(target):
+    """A trace that raises KeyboardInterrupt once, the first time *target* (code, line) runs."""
+    fired = []
+
+    def local(frame, event, arg):
+        if event == "line" and not fired and (frame.f_code, frame.f_lineno) == target:
+            fired.append(True)
+            raise KeyboardInterrupt
+        return local
+    return lambda frame, event, arg: local if frame.f_code is target[0] else None
+
+
+class _RecordingCall:
+    """A ctypes function that records each descriptor it returns; argtypes and restype pass through."""
+
+    def __init__(self, function, opened):
+        self.function, self.opened = function, opened
+
+    def __setattr__(self, name, value):
+        if name in ("argtypes", "restype"):
+            setattr(self.function, name, value)
+        else:
+            object.__setattr__(self, name, value)
+
+    def __call__(self, *args):
+        descriptor = self.function(*args)
+        if descriptor >= 0:
+            self.opened.append(descriptor)
+        return descriptor
+
+
+def _interrupt_everywhere(monkeypatch, call):
+    """Interrupt *call* once at each line it runs in source_dependencies.py, in every frame:
+    each time, every descriptor it opened is closed exactly once.
+
+    The descriptors are tracked as they are opened (os.open, os.memfd_create and
+    libc's memfd_create through ctypes), not found by probing a range of numbers
+    or by listing /proc/self/fd, so a descriptor of any number is checked."""
+    import ctypes
+    import sys
+    real_open, real_close, real_cdll = os.open, os.close, ctypes.CDLL
+    opened, closes = [], []
+
+    def recording_open(*args, **kwargs):
+        descriptor = real_open(*args, **kwargs)
+        opened.append(descriptor)
+        return descriptor
+
+    def recording_close(descriptor):
+        closes.append(descriptor)
+        real_close(descriptor)
+
+    def recording_cdll(name, *args, **kwargs):
+        library = real_cdll(name, *args, **kwargs)
+        library.memfd_create = _RecordingCall(library.memfd_create, opened)
+        return library
+    monkeypatch.setattr(os, "open", recording_open)
+    monkeypatch.setattr(os, "close", recording_close)
+    monkeypatch.setattr(ctypes, "CDLL", recording_cdll)
+    if hasattr(os, "memfd_create"):
+        real_create = os.memfd_create
+
+        def recording_create(*args):
+            descriptor = real_create(*args)
+            opened.append(descriptor)
+            return descriptor
+        monkeypatch.setattr(os, "memfd_create", recording_create)
+    targets = _module_lines(call)
+    assert targets, "the call ran no line of source_dependencies.py"
+    assert opened and sorted(closes) == sorted(opened), "the uninterrupted call must open and close descriptors"
+    for target in targets:
+        opened.clear()
+        closes.clear()
+        interrupted = False
+        previous = sys.gettrace()
+        sys.settrace(_interrupting_trace(target))
+        try:
+            call()
+        except KeyboardInterrupt:
+            interrupted = True
+        finally:
+            sys.settrace(previous)
+        where = f"{target[0].co_name}:{target[1]}"
+        assert interrupted, where
+        assert sorted(closes) == sorted(opened), (where, opened, closes)
+        for descriptor in opened:
+            with pytest.raises(OSError) as closed:
+                os.fstat(descriptor)
+            assert closed.value.errno == errno.EBADF, (where, descriptor)
+
+
+def test_an_interrupt_at_any_line_of_the_loader_leaks_no_descriptor(tmp_path, monkeypatch):
+    environ = _pinned_stub(tmp_path)
+    _interrupt_everywhere(monkeypatch, lambda: pinned_binary(RUST_SCANNER, RUST_SCANNER_SHA256, environ))
+
+
+@pytest.mark.parametrize("memfd", ["os.memfd_create", "ctypes memfd_create"])
+def test_an_interrupt_at_any_line_of_the_sealed_run_leaks_no_descriptor(monkeypatch, memfd):
+    import subprocess
+    monkeypatch.setattr(subprocess, "run", lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0, b"", b""))
+    if memfd.startswith("ctypes"):
+        monkeypatch.delattr(os, "memfd_create")
+    _interrupt_everywhere(monkeypatch, lambda: run_pinned(b"#!/bin/sh\ntrue\n", RUST_SCANNER, (), b""))

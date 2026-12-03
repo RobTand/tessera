@@ -2932,6 +2932,7 @@ ts_py_library(
         "test_graph_receipt.py",
         "test_graph_receipt_population.py",
         "test_graph_receipt_population_isolation.py",
+        "test_graph_rs.py",
         "test_grid_digest_cache.py",
         "test_grid_space_continuity.py",
         "test_hardware_byte_grid.py",
@@ -10477,6 +10478,66 @@ ts_py_library(
 )
 
 ts_py_test(
+    name = "test_graph_rs",
+    path = "tests/test_graph_rs.py",
+    library = ":test_graph_rs_lib",
+    data = [
+        "//tools/bazel:graph.py",
+    ],
+    deps = [
+        "//tools:ci/graph_impact",
+    ],
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_graph_rs.bytes",
+    path = "tests/test_graph_rs.py",
+    library = ":test_graph_rs_lib",
+    data = [
+        "//tools/bazel:graph.py",
+    ],
+    deps = [
+        "//tools:ci/graph_impact",
+    ],
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_graph_rs_lib",
+    srcs = [
+        "test_graph_rs.py",
+    ],
+    data = [
+        "//:pyproject.toml",
+        "//src/tessera:serving/runtime_contract.json",
+        "//tools/bazel:build_files.py",
+        "//tools/bazel:evidence.py",
+        "//tools/bazel:graph_rs.py",
+        "//tools/bazel:test_inputs.bzl",
+        "//tools:ci/gate_budget.json",
+        "//tools:ci/gate_durations.json",
+        "//tools:ci/gate_flaky.json",
+        "//tools:ci/gate_quarantine.json",
+        "//tools:ci/gate_requirements.txt",
+        "//tools:ci/gate_torch_requirements.txt",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//tools:ci/graph_impact_tessera",
+        ":conftest",
+    ],
+)
+
+ts_py_test(
     name = "test_grid_digest_cache",
     path = "tests/test_grid_digest_cache.py",
     library = ":test_grid_digest_cache_lib",
@@ -11460,6 +11521,7 @@ ts_py_library(
         "test_graph_receipt.py",
         "test_graph_receipt_population.py",
         "test_graph_receipt_population_isolation.py",
+        "test_graph_rs.py",
         "test_grid_digest_cache.py",
         "test_grid_space_continuity.py",
         "test_hardware_byte_grid.py",

@@ -74,6 +74,7 @@ TEST_INPUTS = {
     ),
     "//tests:test_bazel_build": struct(data = [_EVIDENCE_INPUT], reason = _EVIDENCE_REASON),
     "//tests:test_graph_impact": struct(data = [_EVIDENCE_INPUT], reason = _EVIDENCE_REASON),
+    "//tests:test_graph_rs": struct(data = [_EVIDENCE_INPUT], reason = _EVIDENCE_REASON),
     "//tests:test_kernel_shape_guards": struct(data = [_EVIDENCE_INPUT], reason = _EVIDENCE_REASON),
     "//tests:test_standalone_boundary": struct(
         data = ["//src/tessera:files"],
