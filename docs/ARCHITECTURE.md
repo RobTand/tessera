@@ -5098,8 +5098,11 @@ configuration, the run or the reply raises an error that names
 tests compare the port with the reference on every tracked Python file, for
 the results and for the order of calls and bindings.
 `tests/test_source_dependencies.py` compares them on adversarial fixtures.
-Bazel does not build the crate, so these tests skip there. The Flux runner
-`rust/crates/tessera-srcdeps-rs/flux.sh` builds the binary and runs them.
+Bazel does not build the crate, so these tests skip there. A Flux job builds
+the binary, sets both variables to it and runs them; the runner scripts are
+fleet tooling and stay out of the repository. The measurement record
+`docs/measurements/2026-12-02-tessera-srcdeps-rs-benchmark.md` names the
+scripts and the receipts of each run.
 `tools/bazel/evidence.py` calls the Python functions directly and does not use
 the port.
 A delegated runner-fix task records
