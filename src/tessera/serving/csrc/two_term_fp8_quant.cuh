@@ -1,5 +1,4 @@
-#pragma once
-// One CTA writes both E4M3 terms of a row. A sentinel CTA reads no input.
+#pragma once  // One CTA writes both E4M3 terms of a row. A sentinel CTA reads no input.
 #include <torch/extension.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>

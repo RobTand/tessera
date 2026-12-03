@@ -20,7 +20,7 @@ def _width64(contract):
         "multi_term_nvfp4.cu": "3c345d38703fd8965d8bb98dd63dd1944c71307c26fe2856de831de319e38292"}),
     ("e4m3_per_row_unfloored_t2", {
         "two_term_fp8_quant.cu": "abf20a1d8d80bb3e0c0df3dfca15b0210c051df00a40ea4c64eb5c2014375819",
-        "two_term_fp8_quant.cuh": "0e1945863666cd4c2b23fa515b5cb08fe3a2c125058cb2a9cf3aa680201fec73"}),
+        "two_term_fp8_quant.cuh": "d7e2781c4397bbabbd5d918629a678ff32b6e39925b04a5a708911121bfcea72"}),
 ])
 def test_gb10_reproduces_packaged_row_terms(contract, sources):
     from tessera.serving.contract import contract_path, load_serving_contract
