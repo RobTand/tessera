@@ -26,7 +26,7 @@ if __package__:
         write_serving_manifest)
     from .metadata import (
         SUPPORTED_QUANT_METHODS, activation_quant_method, fp4_predicate_record, module_activation_contract,
-        requires_input_global_scale)
+        requires_input_global_scale, routed_native_library)
 else:
     # A producer can import this file by path without installing Tessera.
     import ast
@@ -58,6 +58,7 @@ else:
     fp4_predicate_record = _metadata.fp4_predicate_record
     module_activation_contract = _metadata.module_activation_contract
     requires_input_global_scale = _metadata.requires_input_global_scale
+    routed_native_library = _metadata.routed_native_library
     vocab_parallel_rows = import_module(".vocab_geometry", _namespace).vocab_parallel_rows
 
 SCHEMA = "tessera.serving-part.v1"
@@ -540,7 +541,7 @@ def checkpoint_quant_method(config_groups):
     return max(methods, key=SUPPORTED_QUANT_METHODS.index, default=SUPPORTED_QUANT_METHODS[0])
 
 
-def _validate_part_schemes(qconfig, modules, rank):
+def _validate_part_schemes(qconfig, modules, rank, options):
     groups = qconfig["config_groups"]
     method = checkpoint_quant_method(groups)
     if qconfig["quant_method"] != method:
@@ -559,6 +560,15 @@ def _validate_part_schemes(qconfig, modules, rank):
         if module_activation_contract(scheme["family"], scheme, target) != module_activation_contract(
                 module["family"], module, target):
             raise ValueError(f"partition {rank}: {target} activation_contract disagrees with manifest")
+        if module.get("structure") == "routed_moe":
+            library = routed_native_library(module["family"], module, target)
+            if routed_native_library(scheme["family"], scheme, target) != library:
+                raise ValueError(f"partition {rank}: {target} native_library disagrees with manifest")
+            if "native_libraries" in options:
+                sealed = options["native_libraries"]
+                if (not isinstance(sealed, dict) or target not in sealed
+                        or not (library == sealed[target] == module.get("native_library") == scheme.get("native_library"))):
+                    raise ValueError(f"partition {rank}: {target} native_library disagrees with sealed export identity")
 
 
 def source_input_scale_key(tensor: str) -> str:
@@ -783,6 +793,8 @@ def _require_part_carriers(part, manifest):
         if not isinstance(identity.get("producer"), dict) or manifest.get("producer") != identity["producer"]:
             raise ValueError(f"partition {rank}: producer disagrees with sealed export identity")
     options = identity["options"]
+    if manifest.get("target_platform") != options.get("target_platform"):
+        raise ValueError(f"partition {rank}: target_platform disagrees with sealed export identity")
     if "encode_batch" in manifest or "encode_batch" in options:
         batch = manifest.get("encode_batch")
         sealed = options.get("encode_batch")
@@ -821,7 +833,7 @@ def validate_serving_part(path, source, *, partition=None, producer=None, encode
     if {k: v for k, v in config.items() if k != "quantization_config"} != source_config:
         raise ValueError(f"partition {rank}: model config disagrees with source identity")
     qconfig = config["quantization_config"]
-    _validate_part_schemes(qconfig, manifest["modules"], rank)
+    _validate_part_schemes(qconfig, manifest["modules"], rank, part["identity"]["options"])
     return {"manifest_sha256": sha256_file(path / "tessera_serving_manifest.json"),
             "source_proof": source_digest_cache.receipt() if source_digest_cache is not None else None}
 
@@ -1019,7 +1031,7 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
                     f"partition {rank}: the parts disagree about what their bytes admit at load "
                     "(schema_minor / tp_agnostic) -- they were written by different exporters, "
                     "and a merged artifact may not declare more than every part of it does")
-            _validate_part_schemes(qconfig, manifest["modules"], rank)
+            _validate_part_schemes(qconfig, manifest["modules"], rank, part["identity"]["options"])
             if modules.keys() & manifest["modules"].keys() or groups.keys() & qconfig["config_groups"].keys():
                 raise ValueError("module or config group is claimed by two partitions")
             modules.update(manifest["modules"])

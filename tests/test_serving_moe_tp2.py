@@ -107,9 +107,9 @@ def test_window_intake_reuses_one_body_staging_buffer_across_experts(wires, monk
         owners.append(scratch)
         return original(data, device, scratch, key)
 
-    def observed_words(plane, scratch=None):
+    def observed_words(plane, scratch=None, **inputs):
         word_owners.append(scratch)
-        return original_words(plane, scratch)
+        return original_words(plane, scratch, **inputs)
 
     monkeypatch.setattr(compact_prep, '_plane_u8', observed)
     monkeypatch.setattr(kernel_wire, '_plane_words', observed_words)
@@ -558,6 +558,7 @@ def test_cpu_created_tp2_intake_uses_current_cuda_device_before_first_parse(wire
     method.create_weights(layer, E, H, N // 2, torch.bfloat16)
     assert layer.w13_wire.device.type == 'cpu'
     monkeypatch.setattr(torch.cuda, 'current_device', lambda: 1)
+    monkeypatch.setattr(torch.cuda, 'get_device_capability', lambda device: (12, 1))
     observed = []
 
     class StopBeforeDeviceWork(Exception):

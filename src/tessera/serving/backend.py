@@ -79,6 +79,7 @@ __all__ = [
     "require_platform_backs",
     "retained_flags_match",
     "toolchain_report",
+    "validate_platform_token",
 ]
 
 #: Minimum NVIDIA CUDA compute capability with native E4M3 MMA / Triton ``fp8e4nv`` support (Ada Lovelace / ``sm_89``).
@@ -175,7 +176,7 @@ def gcn_arch_token(gcn_arch_name: str) -> str:
     return token
 
 
-def _validate_token(token: Any, where: str) -> str:
+def validate_platform_token(token: Any, where: str = "target_platform") -> str:
     if not isinstance(token, str) or not _TOKEN.match(token):
         raise PlatformTokenError(
             f"{where} must be a platform token -- 'sm_121' or 'gfx1201' -- got {token!r}. "
@@ -214,7 +215,7 @@ def platform_token(device=0, torch=None) -> str:
     """
     override = os.environ.get(PLATFORM_TOKEN_ENV)
     if override:
-        return _validate_token(override.strip(), PLATFORM_TOKEN_ENV)
+        return validate_platform_token(override.strip(), PLATFORM_TOKEN_ENV)
     return probed_platform_token(device, torch)
 
 
@@ -238,7 +239,7 @@ def offload_flags(token: str, *, joined: bool = False, arch_specific: bool = Fal
     HIP gets ``--offload-arch=<token>``. :func:`pin_build_arch` sets
     torch's own architecture flag to the same token.
     """
-    _validate_token(token, "offload_flags(token)")
+    validate_platform_token(token, "offload_flags(token)")
     if token.startswith("gfx"):
         if arch_specific:
             raise PlatformTokenError(
@@ -258,7 +259,7 @@ def retained_flags_match(token: str, flags: Sequence[str]) -> bool:
     ``code=<token>`` (or its architecture-specific ``code=<token>a``) token so
     a shorter prefix like ``sm_12`` cannot match ``sm_121``.
     """
-    _validate_token(token, "retained_flags_match(token)")
+    validate_platform_token(token, "retained_flags_match(token)")
     if token.startswith("gfx"):
         return offload_flags(token)[0] in flags
     return re.search(rf"(?:^|[\s,])code={re.escape(token)}a?(?:$|[\s,])", " ".join(flags)) is not None
@@ -281,7 +282,7 @@ def pin_build_arch(token: str, torch=None) -> None:
     """
     if backend(torch) != "hip":
         return
-    os.environ["PYTORCH_ROCM_ARCH"] = _validate_token(token, "pin_build_arch(token)")
+    os.environ["PYTORCH_ROCM_ARCH"] = validate_platform_token(token, "pin_build_arch(token)")
 
 
 def _rocm_home() -> "str | None":
