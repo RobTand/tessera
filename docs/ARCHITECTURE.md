@@ -893,7 +893,10 @@ In decode and prefill, each eight-column MMA tile holds four routes. Columns 0 t
 T2 selects geometry in `regdirect_routed.geometry(..., two_term_act=True)`.
 Shape-less `route_tiles` serves single-term activations only.
 Up to `4 * experts` routes select decode (`rt=1`), where `k_parts` sets the K split.
-Route counts from `4 * experts + 1` through `32 * experts` select prefill `rt=8`.
+With one expert and 5 through 32 routes, the item count is exact for both widths.
+RT1 must use fewer source bytes than RT8 for every supported single rate and every two-segment rate profile.
+The score multiplies CTA rounds by the largest K part's wire, activation, and split-K scratch traffic. A tie keeps RT8.
+With multiple experts, geometry cannot observe route skew. Above `4 * experts` and through `32 * experts`, it keeps RT8.
 Above `32 * experts`, a byte model chooses `rt=8` or `rt=16` (`parts=1`).
 It counts `rd_prefill` wire and staging bytes per task times rounds, using balanced items, `blocks_per_sm`, and assumed uniform rate R4.
 It models one single-class launch per layer. The sweep tested only uniform R4 and an R3/R4 mix above `32 * experts`.
@@ -917,7 +920,8 @@ Changing the assumed rate shifts those in-pair totals (real rate uses per-cell R
 | R5 | 476/573 | 539/576 |
 | Real rate per cell | 480/573 | 533/576 |
 
-Issue [#2202](https://github.com/RobTand/tessera/issues/2202) stays open for the dense `M=5..8` decode trade-off and rate choice; served KL and throughput remain unmeasured here.
+The dense decode sweep measures isolated projection latency and checks outputs against an independent FP64 reference.
+See the [dense GB10 measurement](measurements/2026-12-03-regdirect-t2-dense-latency-dispatch-gb10.md) for power, accuracy, and route-skew controls.
 Route prefixes count logical routes. Only split-K decode uses scratch, with eight physical columns per projection.
 The last CTA sums each term in part order before the lanes exchange partner dots.
 The epilogue rounds the high product to FP32 and combines the low product with an FP32 FMA before weight scaling.

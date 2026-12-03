@@ -455,3 +455,67 @@ def test_t2_prefill_partial_and_full_spill_match_fp64_oracle():
             assert (got <= (want + error).float().bfloat16()).all()
         assert 1.5 < max_preact < 80.0, f"unexpected preactivation range {max_preact}"
         assert out_eager.abs().sum() > 0
+
+
+def _dense_t2_reference(stack, weight, hi, sh, lo, sl, rw):
+    """Bound both FP32 dot products and the serving epilogue against FP64."""
+    xh = hi.double() * sh[:, None]
+    xl = lo.double() * sl[:, None]
+    scale = stack.wscale[0, :, None, :].double()
+    z = ((xh + xl) @ weight.transpose(1, 2)) * scale
+    # Higham gamma_n covers K products, the two-term scale and sum, and the output scales.
+    u = torch.finfo(torch.float32).eps / 2
+    nu = (stack.k + 4) * u
+    dz = nu / (1 - nu) * ((xh.abs() + xl.abs()) @ weight.abs().transpose(1, 2)) * scale
+    if stack.mode == 2:
+        return z[0] * rw, dz[0] * rw.abs()
+
+    def rounded(values):
+        gate, up = values.bfloat16().double()
+        return gate.clamp(max=10), up.clamp(-10, 10)
+
+    gate, up = rounded(z)
+    gate_lo, up_lo = rounded(z - dz)
+    gate_hi, up_hi = rounded(z + dz)
+    dg = torch.maximum(gate - gate_lo, gate_hi - gate)
+    du = torch.maximum(up - up_lo, up_hi - up)
+    silu = gate * gate.sigmoid()
+    # |SiLU'| < 1.1. Include FP32 epilogue rounding and expf overflow at negative gates.
+    want = silu * up
+    overflow = torch.where(torch.isinf((-gate_lo.float()).exp()), want.abs(), 0.)
+    return want, 1.1 * dg * up.abs() + (silu.abs() + 1.1 * dg) * du + 6 * u * want.abs() + overflow
+
+
+@pytest.mark.parametrize("mode,tiles,ks,m", [(0, 8, 128, 24), (2, 16, 112, 12)])
+def test_dense_t2_split_matches_fp64(mode, tiles, ks, m):
+    from tessera.routed_class_dispatch import _routing_tables
+    from tessera.two_term_fp8 import quantize_e4m3_two_term
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    planes = make_stack(mode, 1, tiles * rr.TILE, ks, [(3, 4, ks // 2)], 981, device)
+    stack = rr.FragmentStack(**planes)
+    geom = RegDirectClassKernel(1, 1, device, two_term_act=True).geometry(mode, m, stack.planes())
+    assert geom.route_tiles == 1 and geom.k_parts > 1
+    ids = torch.zeros(m, 1, device=device, dtype=torch.int32)
+    rw = (torch.arange(m, device=device).reshape_as(ids) % 3 + 1).float() / 4
+    routing = _routing_tables(ids, rw, 1, device, (geom.superblock,))
+    gen = torch.Generator(device=device).manual_seed(20261203 + m)
+    x = torch.randn(m, stack.k, device=device, generator=gen).bfloat16()
+    hi, sh, lo, sl = quantize_e4m3_two_term(x)
+    weights = reference_decode(planes, 0).view(torch.float8_e4m3fn).double()
+    want, bound = _dense_t2_reference(stack, weights, hi, sh, lo, sl, rw)
+    hi, lo = rr.with_zero_row(hi), rr.with_zero_row(lo)
+    out = torch.empty(m, stack.rows, device=device, dtype=torch.bfloat16)
+    buffers = rr.scratch(geom, 1, m, device)
+    for trial in range(2):
+        out.fill_(float("nan"))
+        stack.launch(geom, hi, sh, routing.offsets, routing.flat_sorted, routing.rw_sorted,
+                     routing.superblocks(geom.superblock), 0, 1, out, *buffers, top_k=1,
+                     a_row_mode=int(mode == 2), mul_weight=mode == 2, limit=10., x_lo=lo, a_scale_lo=sl)
+        assert torch.isfinite(out).all()
+        assert (out >= (want - bound).float().bfloat16()).all()
+        assert (out <= (want + bound).float().bfloat16()).all()
+        if trial == 0:
+            first = out.clone()
+        else:
+            assert torch.equal(out.view(torch.int16), first.view(torch.int16))
