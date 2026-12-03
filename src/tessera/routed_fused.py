@@ -82,6 +82,10 @@ __all__ = [
     "compose_table8",
     "dense_forward",
     "dense_forward_roles",
+    "dense_forward_roles_t2",
+    "dense_forward_t2",
+    "quantize_e4m3_two_term_packed",
+    "BM_T2",
     "dense_k_split",
     "dense_fixup_split_max",
     "dense_k_split_bandwidth",
@@ -172,6 +176,7 @@ SOURCE = "csrc/routed_fused_window.cu"
 # The kernel's geometry, restated for the support predicate (the library's
 # attributes of the same names are checked against these at load).
 BM = 64
+BM_T2 = BM // 2
 #: The wide superblock (``BM_WIDE`` in the kernel, tessera#741): 128 routes
 #: per item, so one decoded B tile feeds twice the rows.  The E4M3 family's
 #: one-table launch (routed down, dense) has it in both libraries, and its
@@ -687,6 +692,8 @@ def _ext(library: str):
         if getattr(lib, name) != want:
             raise GrammarError(
                 f"{module} was built with {name}={getattr(lib, name)!r}; this module expects {want!r}")
+    if fp8 and getattr(lib, "BM_T2", None) != BM_T2:
+        raise GrammarError(f"{module} must provide BM_T2={BM_T2}")
     if mma8:
         actual = getattr(lib, "MMA8_GATE_UP_B_PREFETCH", None)
         if actual != bool(MMA8_GATE_UP_B_PREFETCH):
@@ -1509,7 +1516,17 @@ def quantized_routed_input(x, a_scale, rows, family, device):
 # the dense identity: one role of a dense Linear as the E = 1 case
 # ---------------------------------------------------------------------------
 
-def fused_dense_window_supported(bundle) -> "str | None":
+def quantize_e4m3_two_term_packed(x: torch.Tensor, *, library=None, pad_zero_row=False):
+    """Return both E4M3 code planes and their FP32 row scales."""
+    if not x.is_cuda or torch.version.hip:
+        raise ValueError("the two-term FP8 quantizer requires NVIDIA CUDA")
+    library = library or library_for_device("e4m3", x.device)
+    if library not in ("e4m3", "e4m3mma"):
+        raise ValueError(f"two-term quantization requires an E4M3 library, got {library!r}")
+    return _ext(library).quantize_t2_packed(x, pad_zero_row)
+
+
+def fused_dense_window_supported(bundle, *, two_term: bool = False) -> "str | None":
     """Why the dense identity refuses a prepared role, or ``None`` when it serves it.
 
     ``bundle`` is a ``window_gemm.PreparedWindowGemm`` (the frozen role the
@@ -1533,13 +1550,17 @@ def fused_dense_window_supported(bundle) -> "str | None":
     if not fused_dense_window_enabled():
         return f"disabled by {ENV_TOGGLE_DENSE}=0"
     fam = bundle.family
+    if two_term and fam != "e4m3":
+        return "the two-term dense kernel requires the E4M3 family"
     if fam not in ("value", "e4m3"):
         return f"family {fam!r} is not a window family"
     if bundle.device.type != "cuda":
         return f"the role lives on {bundle.device}; the kernel is CUDA"
     if bundle.window_bits != WINDOW_BITS:
         return f"window_bits {bundle.window_bits} != {WINDOW_BITS}"
-    if fam == "e4m3" and bundle.quantizer != "native":
+    if two_term and bundle.quantizer is not None:
+        return "two-term FP8 requires a role prepared without a one-term quantizer"
+    if not two_term and fam == "e4m3" and bundle.quantizer != "native":
         return "the role was prepared without the native activation quantizer"
     cols, rows = int(bundle.cols), int(bundle.rows)
     if cols % BK != 0 or cols < MIN_COLS:
@@ -1646,9 +1667,9 @@ class FusedDenseWindowRole:
         yield "fused_bdesc", self.bdesc
 
 
-def prepare_dense_role(bundle) -> FusedDenseWindowRole:
+def prepare_dense_role(bundle, *, two_term: bool = False) -> FusedDenseWindowRole:
     """The kernel inputs for an admitted role; builds the family's library first."""
-    reason = fused_dense_window_supported(bundle)
+    reason = fused_dense_window_supported(bundle, two_term=True) if two_term else fused_dense_window_supported(bundle)
     if reason is not None:
         raise GrammarError(f"the fused dense identity refuses this role: {reason}")
     library = library_for_device(bundle.family, bundle.device)
@@ -1696,17 +1717,17 @@ def dense_fixup_split_max(cols: int) -> int:
 
 
 def dense_k_split(m: int, rows: int, cols: int, sms: int, *, tile_words: "int | None" = None,
-                  blocks: "int | None" = None) -> int:
+                  blocks: "int | None" = None, two_term: bool = False) -> int:
     """The K split a dense launch runs at ``m`` rows: :func:`dense_k_split_makespan`
     under ``TESSERA_DENSE_MODULE_LAUNCH=1``, :func:`dense_k_split_bandwidth`
     otherwise (:data:`ENV_DENSE_MODULE`).  Every launch asks this name, so a
     test or bench that forces a split replaces it here."""
     model = dense_k_split_makespan if dense_module_launch_enabled() else dense_k_split_bandwidth
-    return model(m, rows, cols, sms, tile_words=tile_words, blocks=blocks)
+    return model(m, rows, cols, sms, tile_words=tile_words, blocks=blocks, two_term=two_term)
 
 
 def dense_k_split_bandwidth(m: int, rows: int, cols: int, sms: int, *, tile_words: "int | None" = None,
-                            blocks: "int | None" = None) -> int:
+                            blocks: "int | None" = None, two_term: bool = False) -> int:
     """How many ways to split K for one launch at ``m`` rows: the bandwidth
     model, the default (:data:`ENV_DENSE_MODULE`).
 
@@ -1736,21 +1757,22 @@ def dense_k_split_bandwidth(m: int, rows: int, cols: int, sms: int, *, tile_word
     """
     if m <= 0:
         return 1
-    items0 = -(-m // BM) * (-(-rows // BN) if blocks is None else int(blocks))
+    logical_bm = BM_T2 if two_term else BM
+    items0 = -(-m // logical_bm) * (-(-rows // BN) if blocks is None else int(blocks))
     nk = cols // BK
     if items0 >= sms:
         return 1
     wire = rows * cols // 2 if tile_words is None else rows * int(tile_words) * 4 // 512
     best_s, best_t = 1, None
     for s in range(1, min(dense_split_max(cols), -(-sms // items0)) + 1):
-        t = wire * sms / min(s * items0, sms) + 2.0 * s * m * rows * 4
+        t = wire * sms / min(s * items0, sms) + 2.0 * s * m * rows * (8 if two_term else 4)
         if best_t is None or t < best_t:
             best_s, best_t = s, t
     return best_s
 
 
 def dense_k_split_makespan(m: int, rows: int, cols: int, sms: int, *, tile_words: "int | None" = None,
-                           blocks: "int | None" = None) -> int:
+                           blocks: "int | None" = None, two_term: bool = False) -> int:
     """How many ways to split K for one launch at ``m`` rows: the makespan
     model, under ``TESSERA_DENSE_MODULE_LAUNCH=1`` (:data:`ENV_DENSE_MODULE`).
 
@@ -1783,7 +1805,8 @@ def dense_k_split_makespan(m: int, rows: int, cols: int, sms: int, *, tile_words
     """
     if m <= 0:
         return 1
-    items0 = -(-m // BM) * (-(-rows // BN) if blocks is None else int(blocks))
+    logical_bm = BM_T2 if two_term else BM
+    items0 = -(-m // logical_bm) * (-(-rows // BN) if blocks is None else int(blocks))
     nk = cols // BK
     words = 64 * cols if tile_words is None else int(tile_words)
     item = BN * words * 4 / 512
@@ -1792,7 +1815,7 @@ def dense_k_split_makespan(m: int, rows: int, cols: int, sms: int, *, tile_words
         waves = -(-(s * items0) // sms)
         t = waves * sms * (item * -(-nk // s) / nk + DENSE_ITEM_FIXED_BYTES)
         if s > 1:
-            t += 2.0 * s * m * rows * 4
+            t += 2.0 * s * m * rows * (8 if two_term else 4)
         if best_t is None or t < best_t:
             best_s, best_t = s, t
     return best_s
@@ -1857,26 +1880,51 @@ def dense_forward_roles(roles: "list[FusedDenseWindowRole]", x: torch.Tensor, a_
     counts are one int32 buffer zeroed in-stream here, and the workspace is
     the caching allocator's, so a captured forward replays.
     """
+    _dense_roles(roles, x, a_scale, out, fixup=fixup, two_term=False)
+
+
+def dense_forward_roles_t2(roles, x, a_scale, out, *, fixup=True, executed=None):
+    """Run packed high and low codes through the same MMA tile for each role."""
+    _dense_roles(roles, x, a_scale, out, fixup=fixup, two_term=True, executed=executed)
+
+
+def dense_forward_t2(role, x, a_scale, out, counter, *, zeroed=False, executed=None):
+    """Run one role with external split reduction and a caller-owned work counter."""
+    _dense_roles([role], x, a_scale, out, fixup=False, two_term=True,
+                 counter_slot=counter, zeroed=zeroed, executed=executed)
+
+
+def _dense_roles(roles, x, a_scale, out, *, fixup, two_term, counter_slot=None, zeroed=False, executed=None):
     if not roles:
         return
-    lib = _ext(roles[0].library)
     first = roles[0]
     for role in roles:
         if not role.fp8 or role.library != first.library:
             raise ValueError("dense_forward_roles takes roles of one E4M3 library")
         if (role.cols, role.tile_words, role.slot_words) != (first.cols, first.tile_words, first.slot_words):
             raise ValueError("the roles of one launch share cols, tile_words and slot_words (one rung)")
-    m = int(x.shape[0])
-    if m == 0:
+    lib = _ext(first.library)
+    if two_term:
+        if x.ndim != 3 or x.shape[0] != 2 or x.shape[2] != first.cols:
+            raise ValueError(f"expected E4M3 codes [2, M, {first.cols}]")
+        m = x.shape[1]
+        if a_scale is None or a_scale.shape != (2, m):
+            raise ValueError("two-term FP8 requires a_scale [2, M]")
+        if out.shape != (m, sum(r.rows for r in roles)):
+            raise ValueError("out must contain each logical row and each role column")
+    else:
+        m = int(x.shape[0])
+    if m == 0 and not two_term:
         return
     index = x.device.index if x.device.index is not None else torch.cuda.current_device()
     sms = _sm_count(index)
     offset = 0
-    for g0 in range(0, len(roles), MAX_ROLES):
-        group = roles[g0:g0 + MAX_ROLES]
+    group_size = 1 if two_term and not fixup else MAX_ROLES
+    for g0 in range(0, len(roles), group_size):
+        group = roles[g0:g0 + group_size]
         rows = sum(r.rows for r in group)
         blocks = sum(-(-r.rows // BN) for r in group)
-        s = dense_k_split(m, rows, first.cols, sms, tile_words=first.tile_words, blocks=blocks)
+        s = dense_k_split(m, rows, first.cols, sms, tile_words=first.tile_words, blocks=blocks, two_term=two_term)
         if fixup:
             # The in-kernel fixup's range (the library refuses past it).  The
             # makespan model never leaves it; the bandwidth model can, for a
@@ -1887,14 +1935,22 @@ def dense_forward_roles(roles: "list[FusedDenseWindowRole]", x: torch.Tensor, a_
         if s > 1 and not fixup and out.stride(0) % 4 != 0:
             s = 1                     # the reduce kernel stores uint2 at 4-aligned columns
         bm = superblock_rows(first.library, 2, m, dense=True) if s == 1 else BM
-        nsb = -(-m // bm)
-        counter = torch.zeros(1 + (blocks * nsb if s > 1 and fixup else 0), dtype=torch.int32, device=x.device)
-        partial = (torch.empty((s, m, rows), dtype=torch.float32, device=x.device) if s > 1
+        nsb = -(-m // (bm // 2 if two_term else bm))
+        count = 1 + (blocks * nsb if s > 1 and fixup else 0)
+        counter = counter_slot
+        if counter is None:
+            alloc = torch.empty if two_term else torch.zeros
+            counter = alloc((count,), dtype=torch.int32, device=x.device)
+        shape = (s, m, rows, 2) if two_term else (s, m, rows)
+        partial = (torch.empty(shape, dtype=torch.float32, device=x.device) if s > 1
                    else x.new_empty(0, dtype=torch.float32))
-        lib.dense_forward_roles(
-            True, x, a_scale,
+        planes = (x, a_scale,
             [r.words for r in group], [r.table16 for r in group], [r.init for r in group],
             [r.has_init for r in group], [r.wscale for r in group], [r.runs for r in group],
             [r.bdesc for r in group], int(first.tile_words), int(first.slot_words), counter, int(s), partial,
             out.narrow(1, offset, rows), sms, int(bm), bool(fixup))
+        if two_term:
+            lib.dense_forward_roles_t2(*planes, executed if g0 == 0 else None, not zeroed)
+        else:
+            lib.dense_forward_roles(True, *planes)
         offset += rows

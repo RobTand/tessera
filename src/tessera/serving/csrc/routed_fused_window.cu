@@ -89,6 +89,10 @@
 #error "compile with -DTESSERA_ROUTED_FUSED_FP8=0 (the value family's library) or =1 (the E4M3 family's)"
 #endif
 
+#if TESSERA_ROUTED_FUSED_FP8 && !TESSERA_ROUTED_FUSED_FP4
+#include "two_term_fp8_quant.cuh"
+#endif
+
 namespace {
 
 // One library per family (``ext.NATIVE_EXTENSIONS`` publishes two entries,
@@ -861,7 +865,31 @@ struct Params {
     int fixup;                     // MULTI && SPLIT: 1 = the last split of a tile reduces it
     int32_t* tile_sem;             // MULTI && SPLIT && fixup: [n_blocks * superblocks] arrivals
     DenseRoles roles;              // MULTI: the module's roles (N = the module's total rows)
+    unsigned long long* executed;
 };
+
+__device__ __forceinline__ uint16_t dense_t2_bits(float2 dot, float hi, float lo, float weight,
+                                                  unsigned long long* executed, bool first_column) {
+    float sum = __fmul_rn(dot.x, hi);
+    if ((dot.y != 0.f && lo != 0.f) || !isfinite(dot.y) || !isfinite(lo))
+        sum = __fmaf_rn(dot.y, lo, sum);
+    if (first_column && executed) {
+        atomicAdd(executed, 1ULL);
+        atomicAdd(executed + 1, 1ULL);
+    }
+    return bf16_bits_rn(__fmul_rn(sum, weight));
+}
+
+__device__ __forceinline__ float2 reduce_term_pair(const Params& p, long m, int n) {
+    const auto partial = reinterpret_cast<const float2*>(p.partial);
+    float2 sum = make_float2(0.f, 0.f);
+    for (int s = 0; s < p.k_split; ++s) {
+        const float2 v = __ldcg(partial + ((s * (long)p.rows_x + m) * p.N + n));
+        sum.x += v.x;
+        sum.y += v.y;
+    }
+    return sum;
+}
 
 // ``RL``, ``TWO``: the launch's run pair (``pair_of``) -- the low (or only)
 // rate, and whether a second run at ``RL + 1`` exists.
@@ -870,8 +898,10 @@ struct Params {
 // rate's 16-byte alignment depends on the piece index in a way the piece-major
 // address (t64 * ncols + c) does not preserve, so the odd-rate copy path is
 // deliberately not ported.
-template <bool FP8, int MODE, bool DENSE, bool SPLIT, int RL, bool TWO, int BMT, bool PM = false, bool PAIRED = false>
+template <bool FP8, int MODE, bool DENSE, bool SPLIT, int RL, bool TWO, int BMT, bool PM = false, bool PAIRED = false, bool T2 = false>
 __global__ void __launch_bounds__(THREADS, 1) routed_fused_kernel(const Params p) {
+    static_assert(!T2 || (FP8 && MODE == 2 && DENSE), "term pairing requires dense FP8");
+    constexpr int LOGICAL_BMT = T2 ? BMT / 2 : BMT;
     static_assert(!DENSE || MODE == 2, "the dense case is the single-projection (down) mode");
     static_assert(!SPLIT || DENSE, "a K split is a dense scheduling device");
     // PM is only ever instantiated for the one-run rate-4 routed case; the
@@ -927,7 +957,7 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_kernel(const Params p
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int nk = p.K / BK;
-    const int dense_nsb = (int)ceil_blocks(p.rows_x, BMT);    // DENSE: superblocks of x
+    const int dense_nsb = (int)ceil_blocks(p.rows_x, LOGICAL_BMT);    // DENSE: superblocks of x
     const int total_items = DENSE ? dense_nsb * p.k_split * p.n_blocks
                                   : routed_items(p.item_off[p.E], p.n_blocks);
     unsigned gc = 0;          // global chunk counter: the stage is gc & 1
@@ -976,8 +1006,8 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_kernel(const Params p
                         if (r < p.roles.n && nb >= p.roles.block0[r]) e = r;
                     nb -= role_pick(p.roles.block0, e);
                 }
-                pos0 = sb * BMT;
-                mb = min(BMT, p.rows_x - pos0);
+                pos0 = sb * LOGICAL_BMT;
+                mb = min(LOGICAL_BMT, p.rows_x - pos0);
                 kc0 = (int)(((long)ks * nk) / p.k_split);
                 nkc = (int)(((long)(ks + 1) * nk) / p.k_split) - kc0;
             } else {
@@ -1129,11 +1159,13 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_kernel(const Params p
             // producer, four per row.
             long arow = -1;
             {
-                const int r = FP8 ? (tid >> 1) : (tid >> 2);
+                const int physical = FP8 ? (tid >> 1) : (tid >> 2);
+                const int r = T2 ? (physical >> 4) * 8 + (physical & 7) : physical;
                 if ((!FP8 || tid < 2 * BMT) && r < mb) {
                     const int pos = pos0 + r;
                     if constexpr (DENSE) {
-                        arow = pos;                       // row m of x is route m
+                        arow = pos;
+                        if constexpr (T2) arow += ((physical >> 3) & 1) * (long)p.rows_x;
                     } else {
                         const int flat = p.flat_sorted[pos];
                         arow = (p.a_row_mode == 1) ? pos : (p.a_row_mode == 0 ? flat / p.top_k : flat);
@@ -1629,7 +1661,9 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_kernel(const Params p
             // is warp-uniform around ``mma.sync``, and a live row's
             // accumulator sees the same MMAs in the same order either way.
             // The 64-route launch keeps its published code (every block live).
-            const int live = (BMT == BM) ? MI : min(MI, max(0, (mb - WROWS * mw + 15) >> 4));
+            constexpr int rows_per_mma = T2 ? 8 : 16;
+            const int live = (!T2 && BMT == BM) ? MI :
+                min(MI, max(0, (mb - MI * rows_per_mma * mw + rows_per_mma - 1) / rows_per_mma));
             float acc[MI][4][4];
             #pragma unroll
             for (int mi = 0; mi < MI; ++mi)
@@ -1753,8 +1787,8 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_kernel(const Params p
             #pragma unroll
             for (int mi = 0; mi < MI; ++mi) {
                 #pragma unroll
-                for (int hr = 0; hr < 2; ++hr) {
-                    const int r = WROWS * mw + 16 * mi + 8 * hr + (lane >> 2);
+                for (int hr = 0; hr < (T2 ? 1 : 2); ++hr) {
+                    const int r = (WROWS * mw + 16 * mi) / (T2 ? 2 : 1) + 8 * hr + (lane >> 2);
                     if (r >= mb) continue;
                     const int pos = pos0 + r;
                     const int flat = DENSE ? pos : p.flat_sorted[pos];
@@ -1765,7 +1799,27 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_kernel(const Params p
                         a_s = p.a_scale[arow];
                     }
                     if (MODE == 2 && !DENSE && p.mul_weight) rw = p.rw_sorted[pos];
-                    if constexpr (SPLIT) {
+                    if constexpr (T2) {
+                        #pragma unroll
+                        for (int sg = 0; sg < NSEG; ++sg) {
+                            const int cb = 32 * nw + SEGSTRIDE * sg + SEGW * q4;
+                            if (n0 + cb >= n_role) continue;
+                            const int col = col0 + n0 + cb;
+                            uint32_t w[SEGW / 2] = {};
+                            #pragma unroll
+                            for (int c = 0; c < SEGW; ++c) {
+                                const float2 dot = make_float2(accv(mi, sg, c, 0), accv(mi, sg, c, 1));
+                                if constexpr (SPLIT) {
+                                    reinterpret_cast<float2*>(p.partial)[((long)ks * p.rows_x + pos) * p.N + col + c] = dot;
+                                } else {
+                                    const auto bits = dense_t2_bits(dot, a_s, p.a_scale[(long)p.rows_x + pos],
+                                                                    wsc[slot * BN + cb + c], p.executed, col + c == 0);
+                                    w[c >> 1] |= uint32_t(bits) << (16 * (c & 1));
+                                }
+                            }
+                            if constexpr (!SPLIT) store_seg(out + (long)pos * p.out_stride + col, w);
+                        }
+                    } else if constexpr (SPLIT) {
                         // The raw fp32 accumulator of this K range; the reduce
                         // kernel forms the sum in split order and applies the
                         // epilogue once.
@@ -1872,8 +1926,8 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_kernel(const Params p
                         #pragma unroll
                         for (int mi = 0; mi < MI; ++mi) {
                             #pragma unroll
-                            for (int hr = 0; hr < 2; ++hr) {
-                                const int r = WROWS * mw + 16 * mi + 8 * hr + (lane >> 2);
+                            for (int hr = 0; hr < (T2 ? 1 : 2); ++hr) {
+                                const int r = (WROWS * mw + 16 * mi) / (T2 ? 2 : 1) + 8 * hr + (lane >> 2);
                                 if (r >= mb) continue;
                                 const int pos = pos0 + r;
                                 const float a_s = p.a_scale[pos];
@@ -1881,6 +1935,19 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_kernel(const Params p
                                 for (int sg = 0; sg < NSEG; ++sg) {
                                     const int cb = 32 * nw + SEGSTRIDE * sg + SEGW * q4;
                                     if (n0 + cb >= n_role) continue;
+                                    if constexpr (T2) {
+                                        const int col = col0 + n0 + cb;
+                                        uint32_t w[SEGW / 2] = {};
+                                        #pragma unroll
+                                        for (int c = 0; c < SEGW; ++c) {
+                                            const auto dot = reduce_term_pair(p, pos, col + c);
+                                            const auto bits = dense_t2_bits(dot, a_s, p.a_scale[(long)p.rows_x + pos],
+                                                                            wsc[slot * BN + cb + c], p.executed, col + c == 0);
+                                            w[c >> 1] |= uint32_t(bits) << (16 * (c & 1));
+                                        }
+                                        store_seg(out + (long)pos * p.out_stride + col, w);
+                                        continue;
+                                    }
                                     float y[SEGW];
                                     #pragma unroll
                                     for (int c = 0; c < SEGW; ++c) y[c] = 0.f;
@@ -2002,15 +2069,15 @@ void opt_in_smem(int bytes) {
     });
 }
 
-template <bool FP8, int MODE, bool DENSE, bool SPLIT, int RL, bool TWO, int BMT, bool PM, bool PAIRED = false>
+template <bool FP8, int MODE, bool DENSE, bool SPLIT, int RL, bool TWO, int BMT, bool PM, bool PAIRED = false, bool T2 = false>
 void launch_variant(const Params& p, int grid, cudaStream_t stream) {
     const int smem = launch_smem_bytes(MODE, p.slot_words, BMT, PAIRED);
-    opt_in_smem<routed_fused_kernel<FP8, MODE, DENSE, SPLIT, RL, TWO, BMT, PM, PAIRED>>(smem);
-    routed_fused_kernel<FP8, MODE, DENSE, SPLIT, RL, TWO, BMT, PM, PAIRED><<<grid, THREADS, smem, stream>>>(p);
+    opt_in_smem<routed_fused_kernel<FP8, MODE, DENSE, SPLIT, RL, TWO, BMT, PM, PAIRED, T2>>(smem);
+    routed_fused_kernel<FP8, MODE, DENSE, SPLIT, RL, TWO, BMT, PM, PAIRED, T2><<<grid, THREADS, smem, stream>>>(p);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-template <bool FP8, int MODE, bool DENSE, bool SPLIT, int RL, bool TWO, int BMT, bool PM = false>
+template <bool FP8, int MODE, bool DENSE, bool SPLIT, int RL, bool TWO, int BMT, bool PM = false, bool T2 = false>
 void launch_pair(const Params& p, int grid, cudaStream_t stream) {
     // The paired schedule is admitted only inside its matching family/scope
     // and never on a piece-major launch (PM is compiled out above): a shape
@@ -2022,7 +2089,7 @@ void launch_pair(const Params& p, int grid, cudaStream_t stream) {
             return;
         }
     }
-    launch_variant<FP8, MODE, DENSE, SPLIT, RL, TWO, BMT, PM>(p, grid, stream);
+    launch_variant<FP8, MODE, DENSE, SPLIT, RL, TWO, BMT, PM, false, T2>(p, grid, stream);
 }
 
 // The launch's run pair, from its ``tile_words`` (``pair_of``), picks the
@@ -2030,7 +2097,7 @@ void launch_pair(const Params& p, int grid, cudaStream_t stream) {
 // (``launch_decodes``) is refused here, before any launch; the Python owner
 // refuses it first (``fused_routed_window_supported``: the device's shared
 // memory; ``run_pair``: adjacency).
-template <bool FP8, int MODE, bool DENSE = false, bool SPLIT = false, int BMT = BM>
+template <bool FP8, int MODE, bool DENSE = false, bool SPLIT = false, int BMT = BM, bool T2 = false>
 void launch(const Params& p, int grid, cudaStream_t stream) {
     const PairKey k = pair_of(p.tile_words, p.K);
     // One case per (r_lo, two); a two-run key is offset past every rate.
@@ -2058,7 +2125,7 @@ void launch(const Params& p, int grid, cudaStream_t stream) {
 #define TESSERA_ROUTED_FUSED_PAIR(R, T)                                                        \
         case (T ? KEY_TWO : 0) + R:                                                            \
             if constexpr (launch_decodes(MODE, R, T, DENSE)) {                                 \
-                launch_pair<FP8, MODE, DENSE, SPLIT, R, T, BMT>(p, grid, stream);              \
+                launch_pair<FP8, MODE, DENSE, SPLIT, R, T, BMT, false, T2>(p, grid, stream);              \
                 return;                                                                        \
             }                                                                                  \
             break;
@@ -2270,6 +2337,23 @@ __global__ void dense_reduce_kernel(const float* __restrict__ partial, const flo
     o.y = bf16_bits_rn(y[2]) | ((uint32_t)bf16_bits_rn(y[3]) << 16);
     *reinterpret_cast<uint2*>(out + m * out_stride + n) = o;
 }
+
+#if TESSERA_ROUTED_FUSED_FP8
+__global__ void dense_reduce_t2_kernel(Params p) {
+    const long quad = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (quad >= (long)p.rows_x * (p.N / 4)) return;
+    const long m = quad / (p.N / 4);
+    const int n = (quad % (p.N / 4)) * 4;
+    uint2 result{};
+    #pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        const auto bits = dense_t2_bits(reduce_term_pair(p, m, n + c), p.a_scale[m], p.a_scale[p.rows_x + m],
+                                        p.wscale0[n + c], p.executed, n + c == 0);
+        (c < 2 ? result.x : result.y) |= uint32_t(bits) << (16 * (c & 1));
+    }
+    *reinterpret_cast<uint2*>(static_cast<uint16_t*>(p.out) + m * p.out_stride + n) = result;
+}
+#endif
 
 const int32_t* i32_ptr(const torch::Tensor& t) { return t.data_ptr<int32_t>(); }
 const float* f32_ptr(const torch::Tensor& t) { return t.data_ptr<float>(); }
@@ -3564,19 +3648,28 @@ void routed_fused_forward(
 // reduces it after the launch (one role).  Both sum in split order from 0.f.
 // More than one role needs the E4M3 libraries' launch (``DenseRoles``).  The
 // caller zeroes ``counter`` in-stream before the call.
+template<bool T2 = false>
 void dense_launch(
     bool fp8, const torch::Tensor& x, const torch::Tensor& a_scale,
     c10::ArrayRef<torch::Tensor> words, c10::ArrayRef<torch::Tensor> tables,
     c10::ArrayRef<torch::Tensor> inits, c10::ArrayRef<torch::Tensor> has_inits,
     c10::ArrayRef<torch::Tensor> wscales, c10::ArrayRef<torch::Tensor> runs,
     c10::ArrayRef<torch::Tensor> bdescs, int64_t tile_words, int64_t slot_words, const torch::Tensor& counter,
-    int64_t k_split, const torch::Tensor& partial, const torch::Tensor& out, int64_t grid, int64_t bm, bool fixup) {
+    int64_t k_split, const torch::Tensor& partial, const torch::Tensor& out, int64_t grid, int64_t bm, bool fixup,
+    const torch::Tensor& executed = {}, bool zero_counter = false) {
     TORCH_CHECK(fp8 == FAMILY_FP8, "this library serves the ", FAMILY_FP8 ? "E4M3" : "value",
                 " family only; the other family's library is a separate native extension");
-    TORCH_CHECK(x.is_cuda() && x.dim() == 2 && x.is_contiguous(), "x must be a contiguous 2-D CUDA tensor");
-    const int64_t M = x.size(0);
+    TORCH_CHECK(x.is_cuda() && x.dim() == (T2 ? 3 : 2) && x.is_contiguous(),
+                T2 ? "x must be contiguous CUDA [2, M, K]" : "x must be a contiguous 2-D CUDA tensor");
+    const int64_t M = x.size(-2);
+    if constexpr (T2) {
+        TORCH_CHECK(x.size(0) == 2 && a_scale.dim() == 2 && a_scale.size(0) == 2 && a_scale.size(1) == M,
+                    "expected x [2, M, K] and a_scale [2, M]");
+        TORCH_CHECK(!executed.defined() || (executed.dim() == 1 && executed.numel() == 2 &&
+                    executed.is_contiguous() && executed.scalar_type() == torch::kInt64), "executed must be contiguous int64 [2]");
+    }
     check_alignment(x, 16, "x");
-    const int64_t K = x.size(1);
+    const int64_t K = x.size(-1);
     TORCH_CHECK(K % BK == 0 && K >= 4 * BK, "K must be a multiple of ", BK, " and at least ", 4 * BK);
     const int R = (int)words.size();
     TORCH_CHECK(R >= 1 && R <= MAX_ROLES, "a dense launch takes 1 .. ", MAX_ROLES, " roles, not ", R);
@@ -3588,7 +3681,7 @@ void dense_launch(
     if (fp8) {
         TORCH_CHECK(x.scalar_type() == torch::kFloat8_e4m3fn, "the E4M3 family takes an e4m3 x");
         TORCH_CHECK(a_scale.is_cuda() && a_scale.scalar_type() == torch::kFloat32
-                    && a_scale.is_contiguous() && a_scale.numel() == M, "a_scale must be fp32 [M]");
+                    && a_scale.is_contiguous() && a_scale.numel() == (T2 ? 2 : 1) * M, "a_scale must be fp32 [M]");
     } else {
         TORCH_CHECK(x.scalar_type() == torch::kBFloat16, "the value family takes a bf16 x");
     }
@@ -3597,7 +3690,7 @@ void dense_launch(
     roles.n = R;
     int64_t n_total = 0;
     int blocks_total = 0;
-    const Operands writes = {{"out", out}, {"counter", counter}, {"partial", partial}};
+    const Operands writes = {{"out", out}, {"counter", counter}, {"partial", partial}, {"executed", executed}};
     check_buffers(x.device(), writes, {{"x", x}, {"a_scale", a_scale}});
     for (int r = 0; r < R; ++r) {
         check_buffers(x.device(), writes, {{"words", words[r]}, {"table", tables[r]}, {"init", inits[r]},
@@ -3664,7 +3757,12 @@ void dense_launch(
                 ": the dense launch takes ", BM, "-row superblocks, or ", BM_WIDE,
                 " unsplit in the E4M3 family's library");
     TORCH_CHECK(k_split == 1 || fixup || R == 1, "a split reduced after the launch takes one role");
-    const unsigned reduce_grid = check_dense_output(out, partial, counter, M, n_total, k_split, bm, blocks_total, grid, fixup);
+    const unsigned reduce_grid = check_dense_output(out, partial, counter, M, n_total, k_split, T2 ? bm / 2 : bm, blocks_total, grid, fixup, T2 ? 2 : 1);
+    if constexpr (T2) {
+        TORCH_CHECK(k_split == 1 || (partial.dim() == 4 && partial.size(0) == k_split &&
+                    partial.size(1) == M && partial.size(2) == n_total && partial.size(3) == 2),
+                    "two-term partial must have shape [S, M, N, 2]");
+    }
     check_slot(2, slot_words, x, (int)bm);
 
     Params p{};
@@ -3709,22 +3807,31 @@ void dense_launch(
     p.fixup = (k_split > 1 && fixup) ? 1 : 0;
     p.tile_sem = p.fixup ? counter.data_ptr<int32_t>() + 1 : nullptr;
     p.roles = roles;
+    if constexpr (T2) {
+        if (executed.defined()) p.executed = reinterpret_cast<unsigned long long*>(executed.data_ptr<int64_t>());
+        if (M == 0) return;
+        if (zero_counter) counter.zero_();
+    }
 
     const c10::cuda::CUDAGuard guard(x.device());
     auto stream = at::cuda::getCurrentCUDAStream();
     const int g = (int)grid;
     if (k_split > 1) {
-        launch<FAMILY_FP8, 2, true, true>(p, g, stream);
+        launch<FAMILY_FP8, 2, true, true, BM, T2>(p, g, stream);
         if (reduce_grid) {
+#if TESSERA_ROUTED_FUSED_FP8
+            if constexpr (T2) dense_reduce_t2_kernel<<<reduce_grid, REDUCE_THREADS, 0, stream>>>(p);
+            else
+#endif
             dense_reduce_kernel<FAMILY_FP8><<<reduce_grid, REDUCE_THREADS, 0, stream>>>(
                 p.partial, p.a_scale, p.wscale0, reinterpret_cast<uint16_t*>(p.out), p.out_stride,
                 (int)k_split, M, n_total);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
         }
     } else if (bm == BM) {
-        launch<FAMILY_FP8, 2, true, false>(p, g, stream);
+        launch<FAMILY_FP8, 2, true, false, BM, T2>(p, g, stream);
     } else if constexpr (has_width(FAMILY_FP8, FAMILY_MMA8, 2, BM_WIDE)) {
-        launch<FAMILY_FP8, 2, true, false, BM_WIDE>(p, g, stream);
+        launch<FAMILY_FP8, 2, true, false, BM_WIDE, T2>(p, g, stream);
     }
 }
 
@@ -3755,6 +3862,28 @@ void dense_forward_roles(
     dense_launch(fp8, x, a_scale, words, tables, inits, has_inits, wscales, runs, bdescs, tile_words, slot_words,
                  counter, k_split, partial, out, grid, bm, fixup);
 }
+#if TESSERA_ROUTED_FUSED_FP8
+std::tuple<at::Tensor, at::Tensor> quantize_t2_packed(const at::Tensor& x, bool pad) {
+    if (x.dim() != 2 || x.size(0) != 0) return tessera_two_term_fp8_quant::packed(x, pad);
+    TORCH_CHECK(x.is_cuda() && x.is_contiguous() && x.size(1) > 0,
+                "empty x must be contiguous CUDA [0, K] with positive K");
+    TORCH_CHECK(x.scalar_type() == at::kBFloat16 || x.scalar_type() == at::kHalf || x.scalar_type() == at::kFloat,
+                "expected BF16, FP16 or FP32 dtype");
+    return {at::zeros({2, int(pad), x.size(1)}, x.options().dtype(at::kFloat8_e4m3fn)),
+            at::empty({2, 0}, x.options().dtype(at::kFloat))};
+}
+
+void dense_forward_roles_t2(
+    torch::Tensor x, torch::Tensor scale, std::vector<torch::Tensor> words, std::vector<torch::Tensor> tables,
+    std::vector<torch::Tensor> inits, std::vector<torch::Tensor> has_inits, std::vector<torch::Tensor> wscales,
+    std::vector<torch::Tensor> runs, std::vector<torch::Tensor> bdescs, int64_t tile_words, int64_t slot_words,
+    torch::Tensor counter, int64_t split, torch::Tensor partial, torch::Tensor out, int64_t grid,
+    int64_t bm, bool fixup, std::optional<torch::Tensor> executed, bool zero_counter) {
+    dense_launch<true>(true, x, scale, words, tables, inits, has_inits, wscales, runs, bdescs, tile_words,
+                       slot_words, counter, split, partial, out, grid, bm, fixup,
+                       executed.value_or(torch::Tensor()), zero_counter);
+}
+#endif
 #else  // TESSERA_ROUTED_FUSED_FP4
 
 // The E2M1 family's launch (``fp4`` above).  ``mode`` as in the other
@@ -4024,6 +4153,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 #if !TESSERA_ROUTED_FUSED_FP4
     m.def("routed_fused_forward", &routed_fused_forward);
     m.def("dense_forward", &dense_forward);
+#if TESSERA_ROUTED_FUSED_FP8
+    m.attr("BM_T2") = BM / 2;
+    m.def("dense_forward_roles_t2", &dense_forward_roles_t2);
+    m.def("quantize_t2_packed", &quantize_t2_packed,
+          pybind11::arg("x"), pybind11::arg("pad_zero_row") = false);
+#endif
     if constexpr (FAMILY_FP8) m.def("dense_forward_roles", &dense_forward_roles);
     m.attr("MAX_ROLES") = MAX_ROLES;
     m.attr("STAGES") = STAGES;

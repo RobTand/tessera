@@ -1221,6 +1221,7 @@ ts_py_library(
     ],
     data = [
         "serving/csrc/routed_fused_window.cu",
+        "serving/csrc/two_term_fp8_quant.cuh",
     ],
     deps = [
         ":__init__",
@@ -1561,6 +1562,7 @@ ts_py_library(
         "serving/csrc/mla_prefill_mg.cu",
         "serving/csrc/multi_term_nvfp4.cu",
         "serving/csrc/routed_fused_window.cu",
+        "serving/csrc/two_term_fp8_quant.cuh",
         "serving/csrc/window_gemv.cu",
         "serving/fp8_gemv.py",
         "serving/mhc_fusion.py",
@@ -1643,6 +1645,7 @@ ts_py_library(
         "serving/csrc/mla_prefill_mg.cu",
         "serving/csrc/multi_term_nvfp4.cu",
         "serving/csrc/routed_fused_window.cu",
+        "serving/csrc/two_term_fp8_quant.cuh",
         "serving/csrc/window_gemv.cu",
     ],
     deps = [
