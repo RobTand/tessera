@@ -314,6 +314,18 @@ TESSERA_RDNA_HD constexpr int carry_planes_for(int parts, int planned_splits, bo
     return best;
 }
 
+// Number of per-block carry planes when surplus Y-slice blocks remain active via
+// slice_block/work_range folding (W4A16 and W4A4):
+//   - Dense: planned_splits * log2(parts / planned_splits) (0 when planned_splits == parts).
+//   - Routed: planned_splits * log2(parts) (all planned_splits * blocks workgroups remain
+//     active even when live routing collapses splits to 1).
+TESSERA_RDNA_HD constexpr int carry_planes_folded(int parts, int planned_splits, bool routed) {
+    if (parts <= 1 || planned_splits <= 0 || planned_splits > parts) return 0;
+    if ((parts & (parts - 1)) != 0 || (planned_splits & (planned_splits - 1)) != 0) return 0;
+    return routed ? planned_splits * __builtin_ctz(unsigned(parts))
+                  : planned_splits * __builtin_ctz(unsigned(parts / planned_splits));
+}
+
 // The host plans at most max_splits (default 32) Split-K slices.
 TESSERA_RDNA_HD constexpr int plan_splits(
     int groups, int projections, int rows, int routes, int wgps, int split_capacity,
@@ -326,6 +338,71 @@ TESSERA_RDNA_HD constexpr int plan_splits(
 }
 
 #if defined(TESSERA_RDNA_GFX11) || defined(TESSERA_RDNA_GFX12)
+template<int V>
+__device__ __forceinline__ Vec<float, V> fadd_vec(Vec<float, V> a, Vec<float, V> b) {
+    Vec<float, V> out;
+    #pragma unroll
+    for (int j = 0; j < V; ++j) out[j] = __fadd_rn(a[j], b[j]);
+    return out;
+}
+
+template<int V>
+__device__ __forceinline__ Vec<float, V> load_partial_vec(const float* src) {
+    Vec<float, V> v;
+    __builtin_memcpy(&v, __builtin_assume_aligned(src, sizeof(v)), sizeof(v));
+    return v;
+}
+
+template<int S, int V>
+__device__ __forceinline__ Vec<float, V> tree_reduce_fixed(const float* base, int64_t stride) {
+    if constexpr (S == 2) {
+        auto v0 = load_partial_vec<V>(base);
+        auto v1 = load_partial_vec<V>(base + stride);
+        return fadd_vec<V>(v0, v1);
+    } else if constexpr (S == 4) {
+        auto v0 = load_partial_vec<V>(base);
+        auto v1 = load_partial_vec<V>(base + stride);
+        auto v2 = load_partial_vec<V>(base + 2 * stride);
+        auto v3 = load_partial_vec<V>(base + 3 * stride);
+        return fadd_vec<V>(fadd_vec<V>(v0, v1), fadd_vec<V>(v2, v3));
+    } else {
+        static_assert(S == 8);
+        auto v0 = load_partial_vec<V>(base);
+        auto v1 = load_partial_vec<V>(base + stride);
+        auto v2 = load_partial_vec<V>(base + 2 * stride);
+        auto v3 = load_partial_vec<V>(base + 3 * stride);
+        auto v4 = load_partial_vec<V>(base + 4 * stride);
+        auto v5 = load_partial_vec<V>(base + 5 * stride);
+        auto v6 = load_partial_vec<V>(base + 6 * stride);
+        auto v7 = load_partial_vec<V>(base + 7 * stride);
+        return fadd_vec<V>(fadd_vec<V>(fadd_vec<V>(v0, v1), fadd_vec<V>(v2, v3)),
+                           fadd_vec<V>(fadd_vec<V>(v4, v5), fadd_vec<V>(v6, v7)));
+    }
+}
+
+// Balanced binary FP32 pairwise reduction across power-of-two Split-K slices (1..32).
+// Single authoritative implementation shared by W4A8, W4A16, and W4A4 reducers.
+template<int V, bool AllowSingle = false>
+__device__ __forceinline__ Vec<float, V> tree_reduce_slices(const float* base, int64_t stride, int splits) {
+    if constexpr (AllowSingle) {
+        if (splits == 1) return load_partial_vec<V>(base);
+    }
+    if (splits == 2) return tree_reduce_fixed<2, V>(base, stride);
+    if (splits == 4) return tree_reduce_fixed<4, V>(base, stride);
+    if (splits == 8) return tree_reduce_fixed<8, V>(base, stride);
+    int nchunks = splits >> 3;
+    Vec<float, V> c0{}, c1{}, root{};
+    #pragma clang loop unroll(disable)
+    for (int ch = 0; ch < nchunks; ++ch) {
+        auto v = tree_reduce_fixed<8, V>(base + int64_t(ch * 8) * stride, stride);
+        if ((ch & 1) == 0) { c0 = v; continue; }
+        v = fadd_vec<V>(c0, v);
+        if ((ch & 2) == 0) { c1 = v; continue; }
+        root = fadd_vec<V>(c1, v);
+    }
+    return nchunks == 2 ? c1 : root;
+}
+
 // Routed kernels and reducers use the host cost model, with the host reservation as the limit.
 template <int P, bool Paired = false, class Params>
 __device__ __forceinline__ int routed_live_splits(const Params& p, unsigned items, unsigned tiles,

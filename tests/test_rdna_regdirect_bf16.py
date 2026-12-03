@@ -520,3 +520,116 @@ def test_lazy_negative_views_on_rdna(rd):
             ext.reduce(routed._neg_view(), [sh], out, 1)
         with pytest.raises(RuntimeError, match="negative view"):
             ext.reduce(routed, [sh._neg_view()], out, 1)
+
+
+def test_split_k_order_invariant_across_batches_and_routing(rd):
+    """Non-associative FP32 cancellation must produce identical BF16 bits across M and routing."""
+    torch, arch = live()
+    from torch.utils._python_dispatch import TorchDispatchMode
+    from tessera.kernel_window_gemv import Plan, WindowGemvUnit
+    from window_pack_reference import pack_bitstream
+
+    class RecordPartials(TorchDispatchMode):
+        scratch = None
+
+        def __torch_dispatch__(self, op, types, args=(), kwargs=None):
+            out = op(*args, **(kwargs or {}))
+            if op == torch.ops.aten.empty.memory_format and out.ndim == 4 and out.dtype == torch.float32:
+                assert self.scratch is None
+                self.scratch = out.fill_(float("nan"))
+            return out
+
+        def live_slices(self):
+            if self.scratch is None:
+                return 1
+            finite = self.scratch.isfinite().flatten(1).cpu()
+            written = int(finite.all(1).sum())
+            assert finite[:written].all() and not finite[written:].any()
+            return max(1, written)
+
+    n, g, window = 4096, 256, 12
+    k = 16 * g
+    # Table maps even states -> 1.0 and odd states -> 4096.0.
+    table = torch.where(
+        (torch.arange(1 << window) & 1) == 1,
+        torch.tensor(4096., dtype=torch.bfloat16),
+        torch.tensor(1., dtype=torch.bfloat16),
+    )
+
+    def make_cancel_unit(rows):
+        body = torch.zeros((rows, k), dtype=torch.uint16)
+        for grp in (0, 128, 192):
+            body[:, grp * 16] = 1
+        rep = pack_bitstream(body, (4,) * k)
+        return WindowGemvUnit(
+            rep, table, torch.ones(rows, dtype=torch.float32), window, Plan(),
+            family="value", initial_state=torch.zeros(k, dtype=torch.int32),
+        )
+
+    unit = make_cancel_unit(n)
+    wt_d = rd.repack_bf16_unit(unit, device="cuda")
+
+    # 4096 * 4096 = 2^24 (ULP = 2.0, half-ULP = 1.0):
+    #   Row A: P0=+2^24 (g=0), P1=+32.0 (64 x 0.5 in g=64..127), P2=0, P3=-2^24 (g=192) -> tree=32.0, 2-part/1-part=0.0.
+    #   Row B: P0=+0.5 (g=1), P1=0, P2=+2^24 (g=128), P3=-2^24 (g=192) -> tree=0.5, left-fold/1-part=0.0.
+    row_a = torch.zeros((k,), dtype=torch.bfloat16)
+    row_a[0] = 4096.
+    row_a[64 * 16:128 * 16:16] = 0.5
+    row_a[192 * 16] = -4096.
+    row_b = torch.zeros((k,), dtype=torch.bfloat16)
+    row_b[16] = 0.5
+    row_b[128 * 16] = 4096.
+    row_b[192 * 16] = -4096.
+    pair_rows = torch.stack((row_a, row_b), dim=0)
+
+    seen_slices = set()
+    ref_dense = None
+    for m in (2, 16, 32, 64, 128, 256):
+        x = pair_rows.repeat(m // 2, 1).cuda()
+        with RecordPartials() as rec:
+            y = rd.dense(x, wt_d)
+        seen_slices.add(rec.live_slices())
+        y_bits = y.view(torch.int16).cpu()
+        if ref_dense is None:
+            ref_dense = y_bits[:2]
+            if arch == "gfx1201":
+                want_a = torch.tensor(32., dtype=torch.bfloat16).view(torch.int16).item()
+                want_b = torch.tensor(0.5, dtype=torch.bfloat16).view(torch.int16).item()
+                assert (ref_dense[0] == want_a).all(), f"row A got {ref_dense[0, 0].item():#x} expected {want_a:#x}"
+                assert (ref_dense[1] == want_b).all(), f"row B got {ref_dense[1, 0].item():#x} expected {want_b:#x}"
+        assert torch.equal(y_bits, ref_dense.repeat(m // 2, 1)), f"W4A16 dense drift at M={m}"
+    assert len(seen_slices) >= 2 and 1 in seen_slices, f"expected varying live_slices including 1, got {sorted(seen_slices)}"
+
+    # Routed E=4: expert 0 gets 2 rows alone, 2 rows alongside 62 rows to expert 1, or 128 rows.
+    wt_e = rd.repack_bf16_stack([unit] * 4, table_experts=1, tables_per_expert=1, device="cuda")
+    routed_slices = set()
+    for ids_list, check_rows in (([0, 0], 2), ([0, 0] + [1] * 62, 2), ([0] * 128, 128)):
+        ids = torch.tensor(ids_list, dtype=torch.int32, device="cuda")[:, None]
+        rw = torch.ones((len(ids_list), 1), device="cuda")
+        x = pair_rows.repeat(len(ids_list) // 2, 1).cuda()
+        routing = rd.route(ids, rw, 4)
+        with RecordPartials() as rec:
+            y = rd.routed_down(x, wt_e, routing, sorted_input=False)
+        routed_slices.add(rec.live_slices())
+        assert torch.equal(y[:check_rows].view(torch.int16).cpu(), ref_dense.repeat(check_rows // 2, 1)), (
+            f"W4A16 routed drift for routes={len(ids_list)}"
+        )
+    assert len(routed_slices) >= 2 and 1 in routed_slices, (
+        f"expected varying routed live_slices including 1, got {sorted(routed_slices)}"
+    )
+
+    # Gate/up (P=2, N=1408, G=256 -> canonical_parts=8): verify invariance across slices including 1.
+    u_gu = make_cancel_unit(1408)
+    wt_gu = rd.repack_bf16_stack([(u_gu, u_gu)], table_experts=1, tables_per_expert=1, device="cuda")
+    gu_slices = set()
+    ref_gu = None
+    for m in (2, 16, 64, 128, 256):
+        x = pair_rows.repeat(m // 2, 1).cuda()
+        with RecordPartials() as rec:
+            y = rd.dense_gate_up(x, wt_gu)
+        gu_slices.add(rec.live_slices())
+        y_bits = y.view(torch.int16).cpu()
+        if ref_gu is None:
+            ref_gu = y_bits[:2]
+        assert torch.equal(y_bits, ref_gu.repeat(m // 2, 1)), f"W4A16 gate_up dense drift at M={m}"
+    assert len(gu_slices) >= 3 and 1 in gu_slices, f"expected varying gate_up slices including 1, got {sorted(gu_slices)}"

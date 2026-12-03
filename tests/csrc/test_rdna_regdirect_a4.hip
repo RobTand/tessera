@@ -119,6 +119,11 @@ int main() {
     static_assert(blocks_per_wgp(3, 65536, int(dynamic_lds_bytes(14, 2, 2, false))) == 3);
     static_assert(blocks_per_wgp(16, 65536, 65537) == 0 && blocks_per_wgp(16, 65536, 0) == 0);
     static_assert(blocks_per_wgp(0, 65536, 4096) == 0 && blocks_per_wgp(16, 0, 4096) == 0);
+    static_assert(canonical_parts(4096, 256) == 4 && canonical_parts(1408, 256) == 8);
+    static_assert(canonical_parts(64, 256) == 32 && canonical_parts(70, 8) == 1);
+    static_assert(carry_planes_folded(1, 1, false) == 0 && carry_planes_folded(4, 4, false) == 0);
+    static_assert(carry_planes_folded(4, 2, false) == 2 && carry_planes_folded(4, 1, false) == 2);
+    static_assert(carry_planes_folded(4, 4, true) == 8 && carry_planes_folded(32, 16, true) == 80);
 
     auto occ = [](int alu, int l, int nt, bool dump = false) {
         return [=](int mt, bool) { return blocks_per_wgp(alu, 65536, int(dynamic_lds_bytes(l, nt, mt, dump))); };
@@ -128,6 +133,7 @@ int main() {
     check_eq("a4_dense_gate_up_NT2_MT4_available", has_mt4_kernel(2, 2), true);
     auto wide_gate = launch_shape(1408, 512, 1, 2, 256, 0, false, 32, 14, 1, false, occ(12, 14, 1));
     check_eq("a4_dense_gate_up_default.mt", wide_gate.mt, 2);
+    check_eq("a4_dense_gate_up_default.parts", wide_gate.parts, 8);
     check_eq("a4_dense_gate_up_default.blocks", wide_gate.blocks, 352);
     check_eq("a4_dense_gate_up_default.split_capacity", wide_gate.split_capacity, 256);
 
@@ -135,6 +141,7 @@ int main() {
     auto gu12_128 = launch_shape(1408, 128, 1, 2, 256, 0, false, 32, 12, 2, false, occ(8, 12, 2));
     check_eq("a4_gfx1201_gu_L12_M128.mt", gu12_128.mt, 2);
     check_eq("a4_gfx1201_gu_L12_M128.splits", gu12_128.splits, 2);
+    check_eq("a4_gfx1201_gu_L12_M128.parts", gu12_128.parts, 8);
     check_eq("a4_gfx1201_gu_L12_M128.split_capacity", gu12_128.split_capacity, 256);
     check_eq("a4_gfx1201_gu_L12_M128.wgps", gu12_128.wgps, 32);
     check_eq("a4_gfx1201_gu_L14_NT1_M128",
@@ -144,6 +151,7 @@ int main() {
     auto dn12_32 = launch_shape(4096, 32, 1, 1, 88, 0, false, 20, 12, 1, true, occ(8, 12, 1));
     check_eq("a4_gfx1151_dn_L12_M32.mt", dn12_32.mt, 2);
     check_eq("a4_gfx1151_dn_L12_M32.splits", dn12_32.splits, 2);
+    check_eq("a4_gfx1151_dn_L12_M32.parts", dn12_32.parts, 4);
     check_eq("a4_gfx1151_dn_L12_M32.split_capacity", dn12_32.split_capacity, 160);
     check_eq("a4_gfx1151_dn_L12_M32.wgps", dn12_32.wgps, 20);
     check_eq("a4_gfx1151_dn_L14_M32",
@@ -167,11 +175,13 @@ int main() {
         check_eq("a4_balanced.splits", balanced.splits, 1);
         check_eq("a4_balanced.blocks", balanced.blocks, balanced.tiles);
         auto large = launch_shape(4096, 1025, 8, 1, 88, 16, false, wgps, 12, 1, gfx11, occ(8, 12, 1));
-        check_eq("a4_large.blocks", large.blocks, large.tiles);
+        // On 20-WGP gfx1151 (30 MiB LLC), 4544 tiles at 2 carry planes (8 KiB/block) caps at 3840 blocks.
+        check_eq("a4_large.blocks", large.blocks, wgps == 20 ? 3840 : large.tiles);
     }
 
     auto tiny = launch_shape(64, 1, 1, 1, 1024, 0, false, 20, 12, 1, true, occ(8, 12, 1));
     check_eq("a4_tiny.splits", tiny.splits, 32);
+    check_eq("a4_tiny.parts", tiny.parts, 32);
     check_eq("a4_tiny.blocks", tiny.blocks, 1);
 
     // Dump grid overflow to persistent capacity grid at the HIP 32-bit work-item limit (UINT32_MAX / 128).
@@ -263,6 +273,7 @@ int main() {
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <numeric>
 #include <random>
 #include <string>
@@ -346,7 +357,7 @@ static void check_dense_contract(Params a, LaunchShape shape, const int* sorted,
             std::exit(1);
         }
     };
-    for (auto s : {shape, LaunchShape{shape.mt, shape.splits, 0, 0, shape.tiles, 1}}) {
+    for (auto s : {shape, LaunchShape{shape.mt, shape.splits, shape.parts, 0, 0, shape.tiles, 1}}) {
         auto p = a;
         p.sorted = sorted;
         reject("sorted", p, s);
@@ -423,9 +434,10 @@ static void fused_parity(Params a, int P, int NT, LaunchShape shape, int guard,
 
 // One reference wave computes 16 output columns for a single activation row.
 // The host expands every operand independently. This reproduces the signed
-// WMMA cancellation and slice order without reading production fragment planes.
+// WMMA cancellation and canonical balanced-binary-tree order without reading
+// production fragment planes.
 __global__ void reference_dots(const uint16_t* acts, const uint16_t* weights, const int* experts,
-                               const int* rows, const int* order, float* out, int N, int G, int P, int splits) {
+                               const int* rows, const int* order, float* out, int N, int G, int P, int parts) {
 #if defined(TESSERA_RDNA_GFX11)
     using namespace tessera::rdna;
     const int lane = threadIdx.x, n = 16 * blockIdx.x + (lane & 15);
@@ -433,10 +445,10 @@ __global__ void reference_dots(const uint16_t* acts, const uint16_t* weights, co
     const int k = G * 16;
     const uint16_t* x = acts + int64_t(rows[pos]) * k;
     const uint16_t* w = weights + ((int64_t(e)*P + proj)*N + min(n, N-1)) * k;
-    float total = 0;
-    for (int slice = 0; slice < splits; ++slice) {
+    float c0 = 0.f, c1 = 0.f, c2 = 0.f, c3 = 0.f, c4 = 0.f, total = 0.f;
+    for (int part = 0; part < parts; ++part) {
         F32Fragment c{};
-        for (int s = G*slice/splits; s < G*(slice+1)/splits; ++s) {
+        for (int s = int((int64_t(G) * part) / parts); s < int((int64_t(G) * (part + 1)) / parts); ++s) {
             int start = order[e*G+s] * 16;
             Fp16Fragment a, b;
             #pragma unroll
@@ -446,8 +458,23 @@ __global__ void reference_dots(const uint16_t* acts, const uint16_t* weights, co
             }
             c = wmma_f32_fp16(a, b, c);
         }
-        total = __fadd_rn(total, c[0]);
+        float v = c[0];
+        if ((part & 1) == 0) { c0 = v; continue; }
+        v = __fadd_rn(c0, v);
+        if ((part & 2) == 0) { c1 = v; continue; }
+        v = __fadd_rn(c1, v);
+        if ((part & 4) == 0) { c2 = v; continue; }
+        v = __fadd_rn(c2, v);
+        if ((part & 8) == 0) { c3 = v; continue; }
+        v = __fadd_rn(c3, v);
+        if ((part & 16) == 0) { c4 = v; continue; }
+        total = __fadd_rn(c4, v);
     }
+    if (parts == 1) total = c0;
+    else if (parts == 2) total = c1;
+    else if (parts == 4) total = c2;
+    else if (parts == 8) total = c3;
+    else if (parts == 16) total = c4;
     if (lane < 16 && n < N) out[(int64_t(pos)*P+proj)*N+n] = total;
 #endif
 }
@@ -640,6 +667,10 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
     const std::vector<float> unwritten(shape.splits == 1 ? 0 : partial_offset + shape.splits * P * routes * N, NAN);
     Buffer<float> partials(unwritten);
     if (partials.size) a.partials = partials.ptr + partial_offset;
+    int max_carry_planes = carry_planes_folded(shape.parts, shape.parts, true);
+    size_t carry_elems = max_carry_planes ? size_t(max_carry_planes) * shape.blocks * P * shape.mt * 8 * launch_threads : 0;
+    Buffer<float> carry(std::vector<float>(carry_elems, NAN));
+    a.carry = carry_elems ? carry.ptr : nullptr;
     check(launch(a, P, NT, false, nullptr, shape));
     auto actual = out.read();
     if (compare_dense) {
@@ -731,7 +762,7 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
         Buffer<int> re(er), rr(ar);
         Buffer<float> ref(std::vector<float>(routes*P*N, NAN));
         hipLaunchKernelGGL(reference_dots, dim3((N+15)/16, routes, P), dim3(32), 0, nullptr,
-                           ra.ptr, rb.ptr, re.ptr, rr.ptr, kp.ptr, ref.ptr, N, G, P, shape.splits);
+                           ra.ptr, rb.ptr, re.ptr, rr.ptr, kp.ptr, ref.ptr, N, G, P, shape.parts);
         check(hipGetLastError());
         signed_reference = ref.read();
     }
@@ -753,11 +784,11 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
                     float reference = signed_reference[(pos*P+p)*N+n];
                     // Each of G instructions aligns 16 products and its accumulator,
                     // then rounds its output. One FP32 ulp at the absolute-sum
-                    // exponent bounds each loss and each extra slice addition.
+                    // exponent bounds each loss and each extra part addition.
                     // Same-sign fixture sums are exact.
                     float norm = positive + negative;
                     float bound = positive && negative
-                        ? (K + 2 * G + shape.splits - 1) * std::ldexp(1.f, std::ilogb(norm) - 23) : 0.f;
+                        ? (K + 2 * G + shape.parts - 1) * std::ldexp(1.f, std::ilogb(norm) - 23) : 0.f;
                     if (!(std::abs(reference-v[p]) <= bound)) {
                         std::fprintf(stderr, "reference dot %g, scalar %g, bound %g\n", reference, v[p], bound);
                         std::exit(1);
@@ -778,7 +809,8 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
 }
 
 static void dense_mt4() {
-    constexpr int n = 70, groups = 8;
+    constexpr int n = 70, groups = 32;
+    const int parts = canonical_parts(n, groups);
     for (int l : {10, 12, 14}) for (int nt : {1, 2}) {
         const void* kernel = kernel_for(l, GateUp, nt, 4, false, true);
         if (!kernel || kernel == kernel_for(l, GateUp, nt, 2, false, true)) {
@@ -787,7 +819,7 @@ static void dense_mt4() {
         }
         for (int m : {1, 33, 63, 64, 65, 128}) for (int splits : {1, 2, 4}) {
             unsigned blocks = ((m + 63) / 64) * ((n + 63) / 64);
-            LaunchShape shape{4, splits, 0, 0, blocks, blocks};
+            LaunchShape shape{4, splits, parts, 0, 0, blocks, blocks};
             exercise(l, 1, 2, nt, m, 0, false, false, 2.117f, groups, n, 0, 0, 0, false, 0, 0, 0, {}, shape);
         }
     }
@@ -795,10 +827,11 @@ static void dense_mt4() {
 
 static void dense_gate_quant_mt4() {
     constexpr int n = 80, groups = 64;
+    const int parts = canonical_parts(n, groups);
     for (int l : {10, 12, 14}) for (int nt : {1, 2})
         for (int m : {1, 33, 63, 64, 65, 128}) for (int splits : {1, 2, 4}) {
             unsigned blocks = ((m + 63) / 64) * ((n + 63) / 64);
-            LaunchShape shape{4, splits, 0, 0, blocks, blocks};
+            LaunchShape shape{4, splits, parts, 0, 0, blocks, blocks};
             int partial_offset = m == 65 && splits == 4;
             exercise(l, 1, 2, nt, m, 0, false, false, 2.125f, groups, n,
                      0, 0, partial_offset, false, 0, 0, 0, {1, splits}, shape);
@@ -807,11 +840,12 @@ static void dense_gate_quant_mt4() {
 
 static void dense_persistent_parity() {
     constexpr int rows = 80, groups = 32;
+    const int parts = canonical_parts(rows, groups);
     for (int window : {10, 12, 14}) for (int mt : {1, 2, 4}) for (int splits : {1, 2, 4}) {
         for (int items : {1, 2, 7}) {
             int routes = items * 16 * mt - 3;
             unsigned tiles = items * ((rows + 63) / 64);
-            LaunchShape shape{mt, splits, 0, 0, tiles, tiles};
+            LaunchShape shape{mt, splits, parts, 0, 0, tiles, tiles};
             for (int p : {1, 2}) for (int nt = 1; nt <= p; ++nt)
                 exercise(window, 1, p, nt, routes, 0, false, false, 2.117f, groups, rows,
                          0, 0, 0, false, 0, 0, 0, {}, shape, true);
@@ -863,9 +897,285 @@ static void refuse_grid_overflow() {
             std::exit(1);
         }
     };
-    expect_invalid("a4_blocks_wrap_1", {1, 1, 128, 32, 1, max_blocks + 2});
-    expect_invalid("a4_blocks_wrap_0", {1, 1, 128, 32, 1, max_blocks + 1});
-    expect_invalid("a4_blocks_zero", {1, 1, 128, 32, 1, 0});
+    expect_invalid("a4_blocks_wrap_1", {1, 1, 1, 128, 32, 1, max_blocks + 2});
+    expect_invalid("a4_blocks_wrap_0", {1, 1, 1, 128, 32, 1, max_blocks + 1});
+    expect_invalid("a4_blocks_zero", {1, 1, 1, 128, 32, 1, 0});
+    expect_invalid("a4_dump_parts_gt_1", {1, 1, 2, 128, 32, 1, 1});
+
+    // Fail-closed canonical parts & carry alignment validation on compute launches.
+    Buffer<uint8_t> ax(std::vector<uint8_t>(8 * 32, 0)), as(std::vector<uint8_t>(32, 0x38));
+    Buffer<uint8_t> sp(std::vector<uint8_t>(32 * 32, 0)), sl(std::vector<uint8_t>(16, 0x38));
+    Buffer<float> wg({1.f}), carry(std::vector<float>(8 * 128 + 4, 0.f));
+    Buffer<uint16_t> cout(std::vector<uint16_t>(64, 0xdead));
+    Params cp = p;
+    cp.dump = nullptr; cp.x = ax.ptr; cp.a_scale = as.ptr; cp.scale_plane = sp.ptr; cp.scale_lut = sl.ptr;
+    cp.weight_global = wg.ptr; cp.input_global = 1.f; cp.out = cout.ptr;
+    cp.groups = 32; cp.routes = 1;
+    // canonical_parts(64, 32) == 4.
+    auto expect_compute = [&](const char* label, Params pc, LaunchShape sc, hipError_t want) {
+        auto status = launch(pc, 1, 1, false, nullptr, sc);
+        if (status != want) {
+            if (status == hipSuccess) (void)hipDeviceSynchronize();
+            std::fprintf(stderr, "FAIL %s: got %s expected %s\n",
+                         label, hipGetErrorName(status), hipGetErrorName(want));
+            std::exit(1);
+        }
+    };
+    cp.carry = carry.ptr;
+    expect_compute("a4_noncanonical_parts", cp, {1, 1, 2, 128, 32, 1, 1}, hipErrorInvalidConfiguration);
+    expect_compute("a4_splits_gt_parts", cp, {1, 8, 4, 128, 32, 1, 1}, hipErrorInvalidConfiguration);
+    cp.carry = nullptr;
+    expect_compute("a4_missing_carry", cp, {1, 1, 4, 128, 32, 1, 1}, hipErrorInvalidValue);
+    cp.carry = carry.ptr + 1;
+    expect_compute("a4_misaligned_carry", cp, {1, 1, 4, 128, 32, 1, 1}, hipErrorInvalidValue);
+}
+
+// Verify deterministic per-layer Split-K order on non-associative W4A4 FP32 cancellation
+// across parts = 4 (N = 4096, G = 256, M in {2, 16, 64, 128}, dense_kernel and persistent kernel)
+// and parts = 32 (N = 64, G = 256, splits in {32, 16, 8, 4, 2, 1} across Down, GateUp, GateQuant,
+// and DownPartials / routed_down_sum including live collapse to 1).
+static void exercise_deterministic_split_order() {
+    constexpr int L = 12, N = 4096, G = 256, K = 16 * G, T = N / 64;
+    if (canonical_parts(N, G) != 4) {
+        std::fprintf(stderr, "expected canonical_parts(4096, 256) == 4, got %d\n", canonical_parts(N, G));
+        std::exit(1);
+    }
+    std::vector<int32_t> perm(G), sums(G + 1);
+    std::iota(perm.begin(), perm.end(), 0);
+    for (int g = 0; g <= G; ++g) sums[g] = 4 * g;
+    const int stride = sums.back() * 16;
+    std::vector<int32_t> words(size_t(T) * stride, 0);
+    std::vector<int16_t> seeds(size_t(T) * G * 16, 0);
+    // Every weight nibble decodes to +4.0 (0x66). scale_lut[0]=1.0 (0x38), scale_lut[1]=256.0 (0x78).
+    // Groups {0, 128, 192} use scale_lut[1] -> w=+1024.0; all other groups use scale_lut[0] -> w=+4.0.
+    std::vector<uint8_t> table(1 << L, 0x66);
+    std::vector<uint8_t> scale_lut(16, 0x38);
+    scale_lut[1] = 0x78;
+    std::vector<uint8_t> scale_plane(size_t(T) * G * 32, 0x00);
+    for (int t = 0; t < T; ++t)
+        for (int g : {0, 128, 192})
+            std::fill_n(scale_plane.data() + (size_t(t) * G + g) * 32, 32, uint8_t(0x11));
+
+    // Exact power-of-2 FP16/FP32 cancellation rows (16 * 1024 * 1024 = 2^24, ULP = 2.0, half-ULP = 1.0):
+    //   Row A: P0=+2^24 (g=0), P1=+32.0 (64 x 0.125 * 4.0 in g=64..127), P2=0, P3=-2^24 (g=192).
+    //     4-part binary tree -> +32.0; 2-part or 1-part chain -> 0.0.
+    //   Row B: P0=+0.5 (g=1 col 0: 0.125 * 4.0), P1=0, P2=+2^24 (g=128), P3=-2^24 (g=192).
+    //     Balanced binary tree -> +0.5; left-fold or 1-part -> 0.0.
+    std::vector<uint8_t> row_a_x(K / 2, 0), row_a_s(G, 0x38);
+    std::vector<uint8_t> row_b_x(K / 2, 0), row_b_s(G, 0x38);
+    std::fill_n(row_a_x.data() + 0 * 8, 8, uint8_t(0x66));
+    row_a_s[0] = 0x78;
+    for (int g = 64; g < 128; ++g) { row_a_x[g * 8] = 0x01; row_a_s[g] = 0x28; }
+    std::fill_n(row_a_x.data() + 192 * 8, 8, uint8_t(0xee));
+    row_a_s[192] = 0x78;
+    row_b_x[1 * 8] = 0x01;
+    row_b_s[1] = 0x28;
+    std::fill_n(row_b_x.data() + 128 * 8, 8, uint8_t(0x66));
+    row_b_s[128] = 0x78;
+    std::fill_n(row_b_x.data() + 192 * 8, 8, uint8_t(0xee));
+    row_b_s[192] = 0x78;
+
+    auto tree_ref = [&](const std::vector<uint8_t>& rx, const std::vector<uint8_t>& rs) {
+        float psum[4]{};
+        for (int part = 0; part < 4; ++part) {
+            float acc = 0.f;
+            for (int g = (G * part) / 4; g < (G * (part + 1)) / 4; ++g) {
+                float wv = (g == 0 || g == 128 || g == 192) ? 1024.f : 4.f;
+                float asv = fp8(rs[g]);
+                for (int c = 0; c < 16; ++c) {
+                    unsigned nib = (rx[g * 8 + c / 2] >> (4 * (c % 2))) & 15u;
+                    acc += (fp4(nib) * asv) * wv;
+                }
+            }
+            psum[part] = acc;
+        }
+        return bf16((psum[0] + psum[1]) + (psum[2] + psum[3]));
+    };
+    const uint16_t want_a = tree_ref(row_a_x, row_a_s), want_b = tree_ref(row_b_x, row_b_s);
+    if (want_a != bf16(32.f) || want_b != bf16(0.5f)) {
+        std::fprintf(stderr, "unexpected a4 oracle want_a=%#x want_b=%#x\n", want_a, want_b);
+        std::exit(1);
+    }
+
+    Buffer<int32_t> w(words), kp(perm), rs(sums);
+    Buffer<int64_t> eo({0, int64_t(words.size())});
+    Buffer<int16_t> sd(seeds);
+    Buffer<uint8_t> tab(table), sp(scale_plane), sl(scale_lut);
+    Buffer<float> wg({1.f});
+    std::vector<uint16_t> ref_a_out, ref_b_out;
+
+    int device;
+    check(hipGetDevice(&device));
+    for (int M : {2, 16, 64, 128}) {
+        std::vector<uint8_t> x(size_t(M) * (K / 2)), as(size_t(M) * G);
+        for (int r = 0; r < M; ++r) {
+            std::memcpy(x.data() + size_t(r) * (K / 2), (r & 1) ? row_b_x.data() : row_a_x.data(), K / 2);
+            std::memcpy(as.data() + size_t(r) * G, (r & 1) ? row_b_s.data() : row_a_s.data(), G);
+        }
+        Buffer<uint8_t> ax(x), axs(as);
+        LaunchShape shape;
+        check(device_shape(device, L, 1, N, M, 1, 1, G, 0, false, shape));
+        if (shape.parts != 4) { std::fprintf(stderr, "a4 M=%d parts=%d != 4\n", M, shape.parts); std::exit(1); }
+        for (bool force_persistent : {false, true}) {
+            for (int forced_splits : {4, 2, 1}) {
+                auto s = shape;
+                s.splits = forced_splits;
+                if (force_persistent) s.blocks = 1;
+                int cplanes = carry_planes_folded(s.parts, s.splits, false);
+                Buffer<float> partials(std::vector<float>(s.splits > 1 ? size_t(s.splits) * M * N : 0, NAN));
+                Buffer<float> carry(std::vector<float>(cplanes ? size_t(cplanes) * s.blocks * s.mt * 8 * launch_threads : 0, NAN));
+                Buffer<uint16_t> out(std::vector<uint16_t>(size_t(M) * N, 0xdead));
+                Params a{};
+                a.words = w.ptr; a.expert_offsets = eo.ptr; a.kperm = kp.ptr; a.rate_offsets = rs.ptr;
+                a.seeds = sd.ptr; a.tables = tab.ptr; a.scale_plane = sp.ptr; a.scale_lut = sl.ptr;
+                a.weight_global = wg.ptr; a.input_global = 1.f; a.x = ax.ptr; a.a_scale = axs.ptr;
+                a.out = out.ptr; a.partials = s.splits > 1 ? partials.ptr : nullptr;
+                a.carry = cplanes ? carry.ptr : nullptr;
+                a.experts = a.table_experts = a.top_k = 1; a.rows = N; a.groups = G; a.window = L; a.routes = M;
+                check(launch(a, 1, 1, false, nullptr, s));
+                auto got = out.read();
+                std::vector<uint16_t> row0(got.begin(), got.begin() + N);
+                std::vector<uint16_t> row1(got.begin() + N, got.begin() + 2 * N);
+                if (ref_a_out.empty()) { ref_a_out = row0; ref_b_out = row1; }
+                else {
+                    equal("a4 deterministic split order row A", row0, ref_a_out);
+                    equal("a4 deterministic split order row B", row1, ref_b_out);
+                }
+                if (!rdna3) {
+                    equal("a4 binary tree oracle row A", row0, std::vector<uint16_t>(N, want_a));
+                    equal("a4 binary tree oracle row B", row1, std::vector<uint16_t>(N, want_b));
+                }
+            }
+        }
+    }
+
+    // Maximum canonical partition count (parts = 32: N = 64, G = 256) across all six slice
+    // counts (32, 16, 8, 4, 2, 1) and all four operations: Down, GateUp, GateQuant, and
+    // DownPartials / routed_down_sum (including live collapse from planned 32 down to 1).
+    constexpr int N32 = 64, G32 = 256, K32 = 16 * G32, T32 = N32 / 64;
+    if (canonical_parts(N32, G32) != 32) {
+        std::fprintf(stderr, "expected canonical_parts(64, 256) == 32, got %d\n", canonical_parts(N32, G32));
+        std::exit(1);
+    }
+    // Every weight decodes to +4.0 * 256.0 = +1024.0:
+    //   P0 = +2^25 (g=0,1), P31 = -2^25 (g=248,249), P16..P19 = +1.0 each (0.5 * 2^-9 * 1024).
+    //   2^25 has ULP = 4.0 (half-ULP = 2.0), so balanced tree -> +4.0; left-fold / non-tree -> 0.0.
+    std::vector<uint8_t> x32(K32 / 2, 0), s32(G32, 0x38);
+    for (int g : {0, 1}) { std::fill_n(x32.data() + g * 8, 8, uint8_t(0x66)); s32[g] = 0x78; }
+    for (int g : {248, 249}) { std::fill_n(x32.data() + g * 8, 8, uint8_t(0xee)); s32[g] = 0x78; }
+    for (int g : {128, 136, 144, 152}) { x32[g * 8] = 0x01; s32[g] = 0x01; }
+    auto tree32_ref = [&]() {
+        float lvl[32]{};
+        for (int part = 0; part < 32; ++part) {
+            float acc = 0.f;
+            for (int g = part * 8; g < (part + 1) * 8; ++g) {
+                float asv = fp8(s32[g]);
+                for (int c = 0; c < 16; ++c) {
+                    unsigned nib = (x32[g * 8 + c / 2] >> (4 * (c % 2))) & 15u;
+                    acc += (fp4(nib) * asv) * 1024.f;
+                }
+            }
+            lvl[part] = acc;
+        }
+        for (int n = 32; n > 1; n >>= 1)
+            for (int i = 0; i < n / 2; ++i) lvl[i] = lvl[2 * i] + lvl[2 * i + 1];
+        return lvl[0];
+    };
+    const float ref32 = tree32_ref();
+    if (ref32 != 4.f) {
+        std::fprintf(stderr, "unexpected a4 32-part oracle %g\n", ref32);
+        std::exit(1);
+    }
+    Buffer<uint8_t> ax32(x32), as32(s32);
+    for (int proj : {1, 2}) {
+        std::vector<int32_t> words32(size_t(T32) * proj * stride, 0);
+        std::vector<int16_t> seeds32(size_t(T32) * proj * G32 * 16, 0);
+        std::vector<uint8_t> sp32(size_t(T32) * proj * G32 * 32, 0x11);
+        std::vector<uint8_t> sl32(size_t(proj) * 16, 0x78);
+        std::vector<float> wg32(proj, 1.f);
+        Buffer<int32_t> w32(words32);
+        Buffer<int64_t> eo32({0, int64_t(words32.size())});
+        Buffer<int16_t> sd32(seeds32);
+        Buffer<uint8_t> dsp32(sp32), dsl32(sl32);
+        Buffer<float> dwg32(wg32);
+        LaunchShape shape;
+        check(device_shape(device, L, 1, N32, 1, 1, proj, G32, 0, false, shape));
+        if (shape.parts != 32) {
+            std::fprintf(stderr, "a4 parts32 P=%d got parts=%d\n", proj, shape.parts);
+            std::exit(1);
+        }
+        std::vector<uint16_t> ref_bf16;
+        std::vector<uint8_t> ref_qcodes, ref_qscales;
+        for (int forced_splits : {32, 16, 8, 4, 2, 1}) {
+            auto s = shape;
+            s.splits = forced_splits;
+            int cplanes = carry_planes_folded(s.parts, s.splits, false);
+            Buffer<float> partials(std::vector<float>(s.splits > 1 ? size_t(s.splits) * proj * N32 : 0, NAN));
+            Buffer<float> carry(std::vector<float>(cplanes ? size_t(cplanes) * s.blocks * proj * s.mt * 8 * launch_threads : 0, NAN));
+            Buffer<uint16_t> out(std::vector<uint16_t>(N32, 0xdead));
+            Params a{};
+            a.words = w32.ptr; a.expert_offsets = eo32.ptr; a.kperm = kp.ptr; a.rate_offsets = rs.ptr;
+            a.seeds = sd32.ptr; a.tables = tab.ptr; a.scale_plane = dsp32.ptr; a.scale_lut = dsl32.ptr;
+            a.weight_global = dwg32.ptr; a.input_global = 1.f; a.limit = INFINITY;
+            a.x = ax32.ptr; a.a_scale = as32.ptr; a.out = out.ptr;
+            a.partials = s.splits > 1 ? partials.ptr : nullptr;
+            a.carry = cplanes ? carry.ptr : nullptr;
+            a.experts = a.table_experts = a.top_k = 1;
+            a.rows = N32; a.groups = G32; a.window = L; a.routes = 1;
+            check(launch(a, proj, 1, false, nullptr, s));
+            auto got = out.read();
+            if (ref_bf16.empty()) ref_bf16 = got;
+            else equal("a4 deterministic 32-part split order", got, ref_bf16);
+            if (!rdna3 && proj == 1) {
+                equal("a4 32-part Down oracle", got, std::vector<uint16_t>(N32, bf16(ref32)));
+            }
+            if (proj == 2) {
+                Buffer<uint8_t> qc(std::vector<uint8_t>(N32 / 2, 0xd3)), qs(std::vector<uint8_t>(N32 / 16, 0xa5));
+                a.out = nullptr;
+                check(launch(a, 2, 1, false, nullptr, s, {qc.ptr, qs.ptr, 1.f}));
+                auto gc = qc.read(), gs = qs.read();
+                if (ref_qcodes.empty()) { ref_qcodes = gc; ref_qscales = gs; }
+                else {
+                    equal("a4 deterministic 32-part GateQuant codes", gc, ref_qcodes);
+                    equal("a4 deterministic 32-part GateQuant scales", gs, ref_qscales);
+                }
+            }
+        }
+        // Routed DownPartials / reduce_splits_token_sum across planned splits {32, 16, 8, 4, 2, 1}
+        // plus forced live collapse (planned = 32, split_capacity = 1 -> live = 1).
+        if (proj == 1) {
+            Buffer<int> roff({0, 1}), rsort({0}), rpre({0, 1}), rinv({-1});
+            Buffer<float> rrw({1.f});
+            LaunchShape rshape;
+            check(device_shape(device, L, 1, N32, 1, 1, 1, G32, 16, false, rshape));
+            for (int forced_splits : {32, 16, 8, 4, 2, 1}) {
+                for (bool collapse_to_1 : {false, true}) {
+                    if (collapse_to_1 && forced_splits != 32) continue;
+                    auto s = rshape;
+                    s.splits = forced_splits;
+                    if (collapse_to_1) s.split_capacity = 1;
+                    int cplanes = carry_planes_folded(s.parts, s.splits, true);
+                    Buffer<float> partials(std::vector<float>(s.splits > 1 ? size_t(s.splits) * N32 : 0, NAN));
+                    Buffer<float> carry(std::vector<float>(cplanes ? size_t(cplanes) * s.blocks * s.mt * 8 * launch_threads : 0, NAN));
+                    Buffer<uint16_t> scratch(std::vector<uint16_t>(s.splits == 1 ? N32 : 0, 0x7fff));
+                    Buffer<uint16_t> tok_out(std::vector<uint16_t>(N32, 0xdead));
+                    Params a{};
+                    a.words = w32.ptr; a.expert_offsets = eo32.ptr; a.kperm = kp.ptr; a.rate_offsets = rs.ptr;
+                    a.seeds = sd32.ptr; a.tables = tab.ptr; a.scale_plane = dsp32.ptr; a.scale_lut = dsl32.ptr;
+                    a.weight_global = dwg32.ptr; a.input_global = 1.f; a.route_weight = rrw.ptr;
+                    a.offsets = roff.ptr; a.sorted = rsort.ptr; a.prefix = rpre.ptr;
+                    a.x = ax32.ptr; a.a_scale = as32.ptr;
+                    a.out = s.splits == 1 ? scratch.ptr : nullptr;
+                    a.partials = s.splits > 1 ? partials.ptr : nullptr;
+                    a.carry = cplanes ? carry.ptr : nullptr;
+                    a.experts = a.table_experts = a.top_k = 1; a.a_row_mode = 1;
+                    a.rows = N32; a.groups = G32; a.window = L; a.routes = 1;
+                    check(launch(a, 1, 1, false, nullptr, s, {}, {tok_out.ptr, nullptr, s.splits > 1 ? rinv.ptr : nullptr}));
+                    equal("a4 deterministic 32-part DownPartials token_sum", tok_out.read(), ref_bf16);
+                }
+            }
+        }
+    }
 }
 
 int main() {
@@ -913,6 +1223,7 @@ int main() {
     dense_persistent_parity();
     sums();
     refuse_grid_overflow();
+    exercise_deterministic_split_order();
     for (int L : {10, 12, 14}) for (int planned : {1, 4}) {
         for (int m : {8, 33}) for (int e : {1, 4}) {
             for (int live = e == 1 ? planned : 1; live <= planned; live *= 2)

@@ -6,8 +6,11 @@ namespace tessera::rdna::regdirect_bf16 {
 
 using tessera::rdna::SliceBlock;
 using tessera::rdna::blocks_per_wgp;
+using tessera::rdna::canonical_parts;
+using tessera::rdna::carry_planes_folded;
 using tessera::rdna::choose_splits;
 using tessera::rdna::clamp_grid_x;
+using tessera::rdna::default_llc_bytes;
 using tessera::rdna::hip_max_x;
 using tessera::rdna::is_gfx1151;
 using tessera::rdna::launch_threads;
@@ -20,6 +23,7 @@ using tessera::rdna::reducer_vec_width;
 using tessera::rdna::slice_block;
 using tessera::rdna::sum_routes_grid_x;
 using tessera::rdna::tile_range;
+using tessera::rdna::valid_canonical_parts;
 using tessera::rdna::valid_producer_grid;
 
 TESSERA_RDNA_HD constexpr int table_bytes(int window, int tables) {
@@ -32,7 +36,7 @@ constexpr int resident_workgroups(int alu, int wgps, int cu_lds, int window, int
 }
 
 struct LaunchShape {
-    int mt, splits, split_capacity, wgps;
+    int mt, splits, parts, split_capacity, wgps;
     int64_t tiles;
     unsigned items, blocks;
 };
@@ -50,21 +54,34 @@ inline LaunchShape launch_shape(int rows, int routes, int experts, int projectio
     }
     int ntiles = (rows - 1) / 64 + 1;
     int64_t tiles = items * ntiles;
+    int parts = dump ? 1 : canonical_parts(rows, groups);
     int splits = 1;
-    if (!dump && routes) {
+    if (!dump && routes && parts > 1) {
         // When all routes fit one M tile, reserve for the single-expert minimum and let
         // device code collapse slices from the live expert prefix.
         int64_t plan_tiles = routed_bm && routes <= bm ? ntiles : tiles;
         splits = plan_splits(groups, projections, rows, routes, processors, workgroups,
-                             lds_bytes, gfx11, routed_bm != 0, plan_tiles);
+                             lds_bytes, gfx11, routed_bm != 0, plan_tiles, false, parts);
     }
     if (items > hip_max_x)
-        return {mt, splits, workgroups, processors, tiles, unsigned(items), 0u};
+        return {mt, splits, parts, workgroups, processors, tiles, unsigned(items), 0u};
+    int carry_planes = dump ? 0 : carry_planes_folded(parts, splits, routed_bm != 0);
     int64_t cap = workgroups / splits;
     if (items > cap) cap = items;
-    if (!dump && !routed_bm && tiles < 2 * cap && tiles <= hip_max_x) cap = tiles;
+    if (!dump && !routed_bm && tiles < 2 * cap && tiles <= hip_max_x) {
+        if (carry_planes > 0) {
+            uint64_t bytes_per_block = uint64_t(carry_planes) * uint64_t(projections) * uint64_t(mt)
+                                       * 8u * launch_threads * sizeof(float);
+            uint64_t llc_blocks = bytes_per_block ? default_llc_bytes(processors) / bytes_per_block : 0u;
+            int64_t llc_cap = llc_blocks > uint64_t(hip_max_x) ? hip_max_x : int64_t(llc_blocks);
+            if (tiles <= llc_cap) cap = tiles;
+            else if (llc_cap > cap) cap = llc_cap;
+        } else {
+            cap = tiles;
+        }
+    }
     unsigned limit = clamp_grid_x(cap, launch_threads);
-    return {mt, splits, workgroups, processors, tiles, unsigned(items), tiles < limit ? unsigned(tiles) : limit};
+    return {mt, splits, parts, workgroups, processors, tiles, unsigned(items), tiles < limit ? unsigned(tiles) : limit};
 }
 
 }  // namespace tessera::rdna::regdirect_bf16
