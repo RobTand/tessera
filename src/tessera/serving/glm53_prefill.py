@@ -124,7 +124,7 @@ from types import SimpleNamespace
 from typing import Any, Callable
 
 from .glm53_interface import GLM5NEXT_ARCHITECTURES as GLM5NEXT_ARCHITECTURES
-from .glm53_interface import SP_MODULES, _INTERFACES, is_glm5next
+from .glm53_interface import SP_MODULES, _INTERFACES, cached_install, is_glm5next
 from .stock_interface import InspectedInterface as _Interface
 from .stock_interface import import_modules, match_modules, stock_attribute
 
@@ -642,7 +642,7 @@ def _vllm_ops(modules: tuple[Any, ...], tp_size: int) -> Any:
         full_split=forcer.full_batch)
 
 
-_INSTALLED: dict[str, Any] = {}
+_INSTALLED: dict[str | tuple[str, int], Any] = {}
 
 
 def install_sp_mhc(config: Any) -> bool:
@@ -650,12 +650,7 @@ def install_sp_mhc(config: Any) -> bool:
     mode = sp_mode()
     if mode == "off":
         return False
-    decided = _INSTALLED.get(("decided", id(config)))
-    if decided is not None:
-        return decided
-    active = _install_sp_mhc(config, mode)
-    _INSTALLED[("decided", id(config))] = active
-    return active
+    return cached_install(_INSTALLED, ("decided", id(config)), config, _install_sp_mhc, mode)
 
 
 def _install_sp_mhc(config: Any, mode: str) -> bool:
@@ -810,11 +805,7 @@ def install_kda_conv_split(config: Any) -> bool:
     """Rebind ``Glm5NextLinearAttention._forward`` when this serve is the inspected one."""
     if kda_conv_split_mode() == "off":
         return False
-    decided = _INSTALLED.get(("kda", id(config)))
-    if decided is not None:
-        return decided
-    _INSTALLED[("kda", id(config))] = active = _install_kda_conv_split(config)
-    return active
+    return cached_install(_INSTALLED, ("kda", id(config)), config, _install_kda_conv_split)
 
 
 def _install_kda_conv_split(config: Any) -> bool:
