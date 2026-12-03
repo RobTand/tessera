@@ -71,12 +71,12 @@ import triton
 import triton.language as tl
 
 from .errors import GrammarError
+from .kernel_buffers import require_kernel_buffers
 from .kernel_window_gemv import WindowGemvUnit
 from .window_geometry import TILE_ROWS, require_block_sizes
 from .window_gemm import (
     _decode_e4m3_bytes,
     _load_activation_tile,
-    _require_disjoint_out,
     e4m3_fp16_lut,
     prepare_window_gemm,
     uses_fp16_e4m3_operands,
@@ -307,11 +307,12 @@ class PreparedGroupedWindowGemm:
                 f"x has {x.shape[0]} rows, the routing calls for {expected_rows} "
                 f"({'route' if route_input else 'token'}-indexed input)"
             )
+        require_kernel_buffers(vars(self) | dict(x=x, a_scale=a_scale, expert_ids=expert_ids,
+                                                 routing_weights=routing_weights), out=out)
         if t_tokens == 0:
             shape = (0, top_k, self.rows) if preserve else (0, self.rows)
             return torch.empty(shape, dtype=torch.bfloat16, device=self.device)
 
-        input_scale = a_scale
         if self.family == "value":
             if x.dtype != torch.bfloat16 or a_scale is not None:
                 raise GrammarError("the value family takes a bf16 x and no activation scale")
@@ -367,8 +368,7 @@ class PreparedGroupedWindowGemm:
                 raise GrammarError(f"out must be {dtype} {shape} on {self.device}")
             if not out.is_contiguous():
                 raise GrammarError("out must be contiguous for row-major output")
-            _require_disjoint_out(out, self, x=x, expert_ids=expert_ids, routing_weights=routing_weights,
-                                  a_scale=input_scale, xq=xq, activation_scale=a_scale, e4m3_lut=e4m3_lut)
+            require_kernel_buffers(dict(xq=xq, activation_scale=a_scale, e4m3_lut=e4m3_lut), out=out)
 
         order = torch.argsort(ids, stable=True)
         rw_sorted = routing_weights.float().reshape(-1)[order].contiguous()
