@@ -2250,6 +2250,18 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "serving/short_conv_profile",
+    srcs = [
+        "serving/short_conv_profile.py",
+    ],
+    deps = [
+        ":__init__",
+        ":serving/__init__",
+        ":serving/ext",
+    ],
+)
+
+ts_py_library(
     name = "serving/source_identity",
     srcs = [
         "serving/source_identity.py",
@@ -2303,6 +2315,7 @@ ts_py_library(
         ":serving/__init__",
         ":serving/backend",
         ":serving/ext",
+        ":serving/short_conv_profile",
         ":serving/stock_interface",
         ":serving/stock_nvfp4_native",
         ":serving/telemetry",

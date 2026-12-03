@@ -7,6 +7,7 @@ from functools import wraps
 
 from .backend import probed_platform_token
 from .ext import STOCK_NVFP4_T2, STOCK_NVFP4_T2_OP
+from .short_conv_profile import install_short_conv_profile_output
 from .stock_interface import InspectedInterface, import_modules, match_modules, signature_parameters
 
 _LOG = logging.getLogger(__name__)
@@ -107,18 +108,6 @@ def prepare(method, layer, runner):
                    torch.empty(0, dtype=torch.int64, device=dev))
 
 
-def _profile_output(original):
-    # During profiling, IMG-N ShortConv returns finite states without filling output.
-    # The custom op consumes output. Copy the states so active rows reach the finiteness check.
-    @wraps(original)
-    def forward(hidden_states, output):
-        result = original(hidden_states=hidden_states, output=output)
-        if result is not None:
-            output.copy_(result)
-        return result
-    return forward
-
-
 def install():
     modules, reason = import_modules(_MODULES)
     if modules is not None:
@@ -172,9 +161,7 @@ def install():
                 self.__class__ = cls
                 del self.stock_t2
             return original(self, layer)
-        for conv in context.values():
-            if type(conv) is modules[3].ShortConv and "forward_cuda" not in vars(conv):
-                conv.forward_cuda = _profile_output(conv.forward_cuda)
+        install_short_conv_profile_output(context)
         self.stock_t2 = binding
         self.__class__ = Bound
 
