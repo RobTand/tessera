@@ -4,7 +4,7 @@ from hashlib import sha256
 from pathlib import Path
 
 from .errors import GrammarError
-from .jit_build_lock import GUARDED_BUILD_SUFFIX, jit_build_lock
+from .jit_build_lock import GUARDED_BUILD_SUFFIX, jit_build_directory
 from .load_built import refuse_build
 from .serving.backend import ensure_toolchain_on_path, offload_flags, pin_build_arch, probed_platform_token
 
@@ -32,7 +32,7 @@ def _load(arch, sources=_QUANT_SOURCES, flags=()):
     digest = sha256(b"".join(sha256(data).digest() for data in contents)).hexdigest()
     name = f"tessera_{files[0].stem}_{arch}_{digest}"
     build = _get_build_directory(name + GUARDED_BUILD_SUFFIX, verbose=False)
-    with jit_build_lock(build):
+    with jit_build_directory(build) as build:
         # Hipify writes beside its inputs. Give each build its own writable copies so
         # read-only installs stay untouched and warm-cache loads keep their intermediates.
         for path, data in zip(files, contents):
