@@ -8,6 +8,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from _rdna_wmma_bounds import negative_zero_mask, wmma_bounds
+
 torch = pytest.importorskip("torch")
 from tessera.decode import replay_window
 from tessera.errors import GrammarError
@@ -121,8 +123,6 @@ def host_oracle(tmp_path_factory):
     lib.rdna_launch_checks.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
     lib.rdna_lds_bytes.restype = ctypes.c_int
     lib.rdna_lds_bytes.argtypes = [ctypes.c_int] * 4
-    lib.rdna_wmma_bounds.restype = None
-    lib.rdna_wmma_bounds.argtypes = [ctypes.c_size_t, ctypes.c_int, ctypes.c_int] + [ctypes.c_void_p] * 5
     return lib
 
 
@@ -201,21 +201,15 @@ def dot_products(a, b, arch):
     dot = a @ b
     if arch != "gfx1151":
         return dot, None
-    left, right = a.unsqueeze(-1), b.unsqueeze(-3)
-    negative_zero = (((left == 0) | (right == 0)) & (left.signbit() != right.signbit())).any(-2)
-    return dot, (a.abs() @ b.abs(), negative_zero, a.shape[-1])
+    return dot, (a.abs() @ b.abs(), negative_zero_mask(a, b), a.shape[-1])
 
 
-def raw_reference(oracle, products, splits):
+def raw_reference(products, splits):
     """Use the same FP32 bounds that the standalone HIP atom probe checks on silicon."""
     dot, model = products
     if model is None:
         return (dot,)
-    mass, negzero, k = model
-    lo, hi = torch.empty_like(dot).contiguous(), torch.empty_like(dot).contiguous()
-    tensors = [v.contiguous() for v in (dot, mass, negzero, lo, hi)]
-    oracle.rdna_wmma_bounds(dot.numel(), k, splits, *(v.data_ptr() for v in tensors))
-    return dot, lo, hi
+    return dot, *wmma_bounds("gfx1151", dot, *model, splits)
 
 
 def projection_reference(raw, sa, sw, *, limit=None, weight=1.):
@@ -275,14 +269,14 @@ def comparisons(request, capsys):
         print(request.node.name, *(f"{k}={v}" for k, v in counts.items()))
 
 
-def test_cancelling_wmma_residual(host_oracle):
+def test_cancelling_wmma_residual():
     # Columns exercise cancellation, a negative zero term, a positive dot and zero mass.
     a = torch.zeros(1, 16)
     a[0, :2] = 1
     b = torch.zeros(16, 4)
     b[:3] = torch.tensor([[1, 1, 1, -0.], [-1, 0, 0, 0], [0, -1, 0, 0]])
     products = dot_products(a, b, "gfx1151")
-    want, lo, hi = raw_reference(host_oracle, products, 1)
+    want, lo, hi = raw_reference(products, 1)
     assert products[1][1].tolist() == [[False, True, False, True]]
     up = torch.nextafter(want, torch.full_like(want, float("inf")))
     probe = torch.tensor([[-2.**-24, up[0, 1], 1., 0.]])
@@ -291,7 +285,7 @@ def test_cancelling_wmma_residual(host_oracle):
     assert check.counts["banded_comparisons"] == check.counts["exact_comparisons"] == 2
     assert hi[0, 1] == up[0, 1] and torch.equal(lo[0, 2:], hi[0, 2:])
     with pytest.raises(AssertionError):
-        check.check(probe, *raw_reference(host_oracle, dot_products(a, b, "gfx1201"), 1))
+        check.check(probe, *raw_reference(dot_products(a, b, "gfx1201"), 1))
     for i in range(4):
         bad = probe.clone()
         bad[0, i] = torch.nextafter(hi[0, i], torch.tensor(float("inf")))
@@ -299,7 +293,7 @@ def test_cancelling_wmma_residual(host_oracle):
             check.check(bad, want, lo, hi)
     # The same repeated products have a shorter WMMA accumulation chain with four slices.
     long = dot_products(a.repeat(1, 4), b.repeat(4, 1), "gfx1151")
-    assert raw_reference(host_oracle, long, 4)[2][0, 0] < raw_reference(host_oracle, long, 1)[2][0, 0]
+    assert raw_reference(long, 4)[2][0, 0] < raw_reference(long, 1)[2][0, 0]
 
 
 @pytest.mark.parametrize("counts,single,paired", [
@@ -436,7 +430,7 @@ def test_lazy_negative_forward_and_token_sum_on_rdna():
 
 
 @pytest.mark.skipif(not torch.version.hip or not torch.cuda.is_available(), reason="requires a ROCm device")
-def test_wheel_entry_points_on_rdna(host_oracle, comparisons):
+def test_wheel_entry_points_on_rdna(comparisons):
     from tessera import rdna_regdirect as rd
     from tessera.rdna_fragment_wire import decode_rdna_fragment, repack_codes
 
@@ -467,7 +461,7 @@ def test_wheel_entry_points_on_rdna(host_oracle, comparisons):
         experts, tokens = ids.flatten()[flat], flat // top
         act = a.float()[tokens, :, None]
         mat = w[experts]
-        raw = raw_reference(host_oracle, dot_products(mat, act[:, None], arch), 1)
+        raw = raw_reference(dot_products(mat, act[:, None], arch), 1)
         reference = projection_reference([v.squeeze(-1).transpose(0, 1) for v in raw],
                                          sa[tokens, None], sw[experts].transpose(0, 1),
                                          limit=1.73 if p == 2 else None, weight=weight.flatten()[flat, None])
@@ -489,7 +483,7 @@ def test_wheel_entry_points_on_rdna(host_oracle, comparisons):
     scale = torch.ones(1, 1, rows, device="cuda")
     actual = rd.forward(one.to("cuda"), tab.cuda(), scale, a.cuda(), sa.cuda())
     w = decode_rdna_fragment(one, tab)[0, 0].view(torch.float8_e4m3fn).float()
-    raw = raw_reference(host_oracle, dot_products(a.float(), w.T[None], arch), 1)
+    raw = raw_reference(dot_products(a.float(), w.T[None], arch), 1)
     comparisons.check(actual, *projection_reference(raw, sa[:, None], 1.))
 
     tokens = 16 * 257
@@ -513,7 +507,7 @@ def test_wheel_entry_points_on_rdna(host_oracle, comparisons):
 
 
 @pytest.mark.skipif(not torch.version.hip or not torch.cuda.is_available(), reason="requires a ROCm device")
-def test_dense_split_k_matches_one_slice_and_window_replay(host_oracle, comparisons):
+def test_dense_split_k_matches_one_slice_and_window_replay(comparisons):
     from torch.utils._python_dispatch import TorchDispatchMode
     from tessera import rdna_regdirect as rd
     from tessera.rdna_fragment_wire import decode_rdna_fragment, repack_codes
@@ -567,7 +561,7 @@ def test_dense_split_k_matches_one_slice_and_window_replay(host_oracle, comparis
 
         def reference(splits):
             if splits not in references:
-                references[splits] = projection_reference(raw_reference(host_oracle, products, splits),
+                references[splits] = projection_reference(raw_reference(products, splits),
                                                           sa[:, None], sw[0, :, None, :],
                                                           limit=float("inf") if p == 2 else None)
             return references[splits]
@@ -587,7 +581,7 @@ def test_dense_split_k_matches_one_slice_and_window_replay(host_oracle, comparis
                 groups = perm[i * len(perm) // splits:(i + 1) * len(perm) // splits]
                 cols = (groups[:, None] * 16 + torch.arange(16)).flatten()
                 act, mat_slice = x.float()[:m, cols], w[:, :, cols].transpose(1, 2)
-                comparisons.check(scratch[i], *raw_reference(host_oracle, dot_products(act, mat_slice, arch), 1))
+                comparisons.check(scratch[i], *raw_reference(dot_products(act, mat_slice, arch), 1))
             ids = torch.zeros(m, 1, device="cuda", dtype=torch.int32)
             with RecordPartials() as routed_call:
                 routed = rd.forward(*args, routing=rd.route(ids, torch.ones_like(ids).float(), 1),

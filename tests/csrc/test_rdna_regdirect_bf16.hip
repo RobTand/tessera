@@ -3,6 +3,12 @@
 
 #include <cassert>
 
+static int host_live_splits(int experts, const int* prefix, int tiles,
+                            const tessera::rdna::SplitCostSpec& spec) {
+    if (!prefix || spec.max_splits == 1) return spec.max_splits;
+    return tessera::rdna::choose_splits<true>(int64_t(prefix[experts]) * tiles, spec);
+}
+
 #ifndef __HIPCC__
 #include <cstdio>
 #include <initializer_list>
@@ -94,6 +100,11 @@ int main() {
         check_eq("bf16_large_routed.bm", shape.mt * 16, bm);
         check_eq("bf16_large_routed.blocks", shape.blocks, shape.items);
     }
+
+    // Two live tiles fill capacity even when both belong to one expert.
+    const int single_expert_prefix[] = {0, 2};
+    auto single_expert = make_split_cost_spec(32, 1, 64, 17, 1, 2, 4, table_bytes(10, 1), false, false);
+    check_eq("bf16_single_expert_routed.live", host_live_splits(1, single_expert_prefix, 1, single_expert), 1);
 
     // Routed collapse (routes <= bm) + slice_block + tile_range single-coverage verification.
     {
@@ -337,17 +348,6 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
         prefix[e + 1] = prefix[e] + (offsets[e + 1] + width - 1) / width;
         offsets[e + 1] += offsets[e];
     }
-    auto live_splits = [&](int slices) {
-        if (E == 1 || slices == 1) return slices;
-        return choose_splits<true>(
-            int64_t(prefix.back()) * T,
-            make_split_cost_spec(G, P, N, routes, shape.wgps, shape.split_capacity, slices,
-                                 lds_bytes, gfx1151, false));
-    };
-    if (expected_slices) {
-        assert(routes <= bm && G >= 32 && shape.splits == expected_planned);
-        assert(live_splits(shape.splits) == expected_slices);
-    }
     const int xrows = a_mode == 0 ? M : routes;
     std::vector<uint16_t> x(xrows * K);
     for (auto& v : x) v = palette[gen() % std::size(palette)];
@@ -364,6 +364,15 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
     a.x = ax.ptr; a.out = out.ptr + pad;
     if (misalign) assert(N % 4 == 0 && uintptr_t(a.out) % 8 == 2 && expected_slices > 1);
     if (E > 1) { a.offsets = off.ptr; a.sorted = sort.ptr; a.prefix = pre.ptr; }
+    auto live_splits = [&](int slices) {
+        auto spec = make_split_cost_spec(G, P, N, routes, shape.wgps, shape.split_capacity, slices,
+                                         lds_bytes, gfx1151, false);
+        return host_live_splits(E, a.prefix ? prefix.data() : nullptr, T, spec);
+    };
+    if (expected_slices) {
+        assert(routes <= bm && G >= 32 && shape.splits == expected_planned);
+        assert(live_splits(shape.splits) == expected_slices);
+    }
     size_t partial_elems = shape.splits == 1 ? 0 : size_t(shape.splits) * P * routes * N;
     Buffer<float> partials(std::vector<float>(partial_elems ? partials_offset + partial_elems : 0, NAN));
     a.partials = partial_elems ? partials.ptr + partials_offset : nullptr;
@@ -417,7 +426,7 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
                     float product = a_val * b_val;
                     dot[p] += product;
                     mass[p] += std::fabs(product);
-                    negzero[p] |= (a_val == 0.f || b_val == 0.f) && std::signbit(a_val) != std::signbit(b_val);
+                    negzero[p] |= rdna_negative_zero_product(a_val, b_val);
                 }
             }
             int slot = pad + (P == 2 ? pos : flat) * N + n;
@@ -478,17 +487,22 @@ static void signed_controls() {
     p.seeds = seeds.ptr; p.tables = table.ptr; p.x = acts.ptr; p.w_scale = scale.ptr;
     p.experts = p.table_experts = p.rows = p.top_k = 1; p.window = 10; p.routes = M; p.groups = G;
     p.out = out.ptr; p.partials = partials.ptr;
-    check(launch(p, 1, 1, false, nullptr,
-                 launch_shape(1, M, 1, 1, G, 0, false, 80, 20, table_bytes(10, 1), gfx1151)));
+    auto shape = launch_shape(1, M, 1, 1, G, 0, false, 80, 20, table_bytes(10, 1), gfx1151);
+    const int splits = shape.splits;
+    if (splits <= 1 || size_t(splits) > partials.size / M) {
+        std::fprintf(stderr, "signed controls need 2 to %zu slices, got %d\n", partials.size / M, splits);
+        std::exit(1);
+    }
+    check(launch(p, 1, 1, false, nullptr, shape));
     auto raw = partials.read();
     auto rounded = out.read();
     for (int m = 0; m < M; ++m) {
         float want = m == 1 ? 2.f : m == 2 ? -2.f : 0.f;
-        auto output = gfx1151 ? rdna_wmma_bounds_one(want, 2.f, false, K, 4) : RdnaWmmaBounds{want, want};
+        auto output = gfx1151 ? rdna_wmma_bounds_one(want, 2.f, false, K, splits) : RdnaWmmaBounds{want, want};
         check_bf16("signed output", m, rounded[m], output.lo, output.hi);
-        for (int slice = 0; slice < 4; ++slice) {
+        for (int slice = 0; slice < splits; ++slice) {
             float got = raw[slice*M + m], expected = slice == 0 ? want : 0.f;
-            auto bounds = gfx1151 && slice == 0 ? rdna_wmma_bounds_one(want, 2.f, false, K / 4, 1)
+            auto bounds = gfx1151 && slice == 0 ? rdna_wmma_bounds_one(want, 2.f, false, K / splits, 1)
                                                : RdnaWmmaBounds{expected, expected};
             bool banded = bounds.lo != bounds.hi;
             bool valid = banded ? bounds.lo <= got && got <= bounds.hi :
