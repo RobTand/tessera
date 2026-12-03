@@ -1881,19 +1881,6 @@ def test_a_root_that_cannot_be_opened_raises_by_name(tmp_path, monkeypatch):
         pinned_binary(RUST_SCANNER, RUST_SCANNER_SHA256, environ)
 
 
-def _open_descriptors():
-    """The descriptors this process holds, probed with fstat (no listing of /proc)."""
-    held = set()
-    for descriptor in range(1024):
-        try:
-            os.fstat(descriptor)
-        except OSError as error:
-            assert error.errno == errno.EBADF
-            continue
-        held.add(descriptor)
-    return held
-
-
 def _module_lines(call):
     """Every (code, line) of source_dependencies.py that *call* runs, in order, each once."""
     import sys
@@ -1925,21 +1912,68 @@ def _interrupting_trace(target):
     return lambda frame, event, arg: local if frame.f_code is target[0] else None
 
 
+class _RecordingCall:
+    """A ctypes function that records each descriptor it returns; argtypes and restype pass through."""
+
+    def __init__(self, function, opened):
+        self.function, self.opened = function, opened
+
+    def __setattr__(self, name, value):
+        if name in ("argtypes", "restype"):
+            setattr(self.function, name, value)
+        else:
+            object.__setattr__(self, name, value)
+
+    def __call__(self, *args):
+        descriptor = self.function(*args)
+        if descriptor >= 0:
+            self.opened.append(descriptor)
+        return descriptor
+
+
 def _interrupt_everywhere(monkeypatch, call):
     """Interrupt *call* once at each line it runs in source_dependencies.py, in every frame:
-    each time, every descriptor it opened is closed, and none is closed twice."""
+    each time, every descriptor it opened is closed exactly once.
+
+    The descriptors are tracked as they are opened (os.open, os.memfd_create and
+    libc's memfd_create through ctypes), not found by probing a range of numbers
+    or by listing /proc/self/fd, so a descriptor of any number is checked."""
+    import ctypes
     import sys
-    real_close, closes = os.close, []
+    real_open, real_close, real_cdll = os.open, os.close, ctypes.CDLL
+    opened, closes = [], []
+
+    def recording_open(*args, **kwargs):
+        descriptor = real_open(*args, **kwargs)
+        opened.append(descriptor)
+        return descriptor
 
     def recording_close(descriptor):
         closes.append(descriptor)
         real_close(descriptor)
+
+    def recording_cdll(name, *args, **kwargs):
+        library = real_cdll(name, *args, **kwargs)
+        library.memfd_create = _RecordingCall(library.memfd_create, opened)
+        return library
+    monkeypatch.setattr(os, "open", recording_open)
     monkeypatch.setattr(os, "close", recording_close)
+    monkeypatch.setattr(ctypes, "CDLL", recording_cdll)
+    if hasattr(os, "memfd_create"):
+        real_create = os.memfd_create
+
+        def recording_create(*args):
+            descriptor = real_create(*args)
+            opened.append(descriptor)
+            return descriptor
+        monkeypatch.setattr(os, "memfd_create", recording_create)
     targets = _module_lines(call)
     assert targets, "the call ran no line of source_dependencies.py"
+    assert opened and sorted(closes) == sorted(opened), "the uninterrupted call must open and close descriptors"
     for target in targets:
-        before, interrupted = _open_descriptors(), False
+        opened.clear()
         closes.clear()
+        interrupted = False
         previous = sys.gettrace()
         sys.settrace(_interrupting_trace(target))
         try:
@@ -1950,8 +1984,11 @@ def _interrupt_everywhere(monkeypatch, call):
             sys.settrace(previous)
         where = f"{target[0].co_name}:{target[1]}"
         assert interrupted, where
-        assert _open_descriptors() == before, where
-        assert len(closes) == len(set(closes)), (where, closes)
+        assert sorted(closes) == sorted(opened), (where, opened, closes)
+        for descriptor in opened:
+            with pytest.raises(OSError) as closed:
+                os.fstat(descriptor)
+            assert closed.value.errno == errno.EBADF, (where, descriptor)
 
 
 def test_an_interrupt_at_any_line_of_the_loader_leaks_no_descriptor(tmp_path, monkeypatch):
