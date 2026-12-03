@@ -20,7 +20,8 @@ the NVFP4 routes execute. When ``two_term_act=True`` (T2), the activation
 contract is ``e2m1_group16_ue4m3_dynamic_t2``: each term's dot accumulates in
 fp32; the epilogue multiplies it by the role's or expert's weight global and
 the reciprocal of its row multiplier in FP64, adds the two terms, and rounds
-once to bf16.  The launches are the other families': gate/up with the
+the sum once to bf16; in gate/up mode 0, SwiGLU then reads those bf16 values
+and rounds its output to bf16.  The launches are the other families': gate/up with the
 SwiGLU epilogue (mode 0) or route-preserved (mode 1), the down projection
 into route-sorted rows reduced per token in fixed order (mode 2), and the
 dense identity (E = 1) with an optional K split.
