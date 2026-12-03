@@ -425,7 +425,17 @@ def test_rust_parses_this_tree_as_cpython_does(tools, rust):
     assert trees.keys() == {path for path in files if path.endswith('.py')}
     assert [path for path, dump in trees.items() if dump != _ast_dump((ROOT / path).read_text())] == []
 
+
 def test_a_command_that_is_not_utf8_is_a_malformed_request(tools, rust, tmp_path):
     with pytest.raises(tools.graph_rs.GraphRsError, match='exited 2: tessera-graph-rs: '):
         tools.graph_rs.run(rust, b'\xff', tmp_path, [])
 
+
+@pytest.mark.parametrize('literal', ['"\\ud800"', "'a\\U0000dfff'", 'f"{x}\\udc80"', 't"\\ud83d\\ude00"'])
+def test_a_lone_surrogate_escape_is_refused_by_name(tools, rust, tmp_path, literal):
+    for relative, text in {'pyproject.toml': '', 'src/tessera/x.py': f'X = {literal}\n'}.items():
+        (tmp_path / relative).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / relative).write_text(text)
+    assert ast.parse((tmp_path / 'src/tessera/x.py').read_text())  # CPython keeps the surrogate.
+    with pytest.raises(tools.graph_rs.GraphRsError, match='lone surrogate'):
+        tools.graph_rs.measure(rust, tmp_path, ['pyproject.toml', 'src/tessera/x.py'])

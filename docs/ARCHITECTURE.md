@@ -5250,7 +5250,9 @@ the port.
 `build_files.generate` and `graph_impact_tessera.measure_tree`. The crate is
 standalone: it has its own empty `[workspace]` and its own `Cargo.lock`. It
 parses with Ruff and rebuilds the tree that CPython 3.14's `ast` builds, with
-the same node kinds, the same walk order and the same joined string parts. The
+the same node kinds, the same walk order and the same joined string parts. It
+refuses a file that spells a lone-surrogate string escape such as `"\ud800"`:
+CPython keeps that surrogate, and a Rust string cannot hold it. The
 Python code stays the default and the oracle. Set `TESSERA_GRAPH_RS` to the
 absolute path of the release binary and `TESSERA_GRAPH_RS_SHA256` to its
 digest to select Rust. `tools/bazel/graph_rs.py` checks this configuration

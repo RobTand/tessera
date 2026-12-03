@@ -1084,6 +1084,62 @@ impl Builder<'_> {
         list.iter().map(|p| self.pattern(p)).collect()
     }
 
+    /// CPython keeps a `\uD800`..`\uDFFF` escape as a lone surrogate, which a Rust
+    /// string cannot hold; a file that spells one is refused rather than changed.
+    fn refuse_surrogates(&self, range: TextRange, raw: bool) -> Result<()> {
+        if raw {
+            return Ok(());
+        }
+        let text = &self.source[range];
+        let bytes = text.as_bytes();
+        let mut index = 0;
+        while index < bytes.len() {
+            if bytes[index] != b'\\' {
+                index += 1;
+                continue;
+            }
+            let width = match bytes.get(index + 1) {
+                Some(b'u') => 4,
+                Some(b'U') => 8,
+                _ => {
+                    index += 2;
+                    continue;
+                }
+            };
+            let escape = text.get(index..index + 2 + width).unwrap_or("");
+            let code = escape
+                .get(2..)
+                .and_then(|hex| u32::from_str_radix(hex, 16).ok());
+            if code.is_some_and(|code| (0xD800..=0xDFFF).contains(&code)) {
+                bail!(
+                    "the string escape {escape} is a lone surrogate, which CPython keeps and a Rust string cannot hold"
+                );
+            }
+            index += 2;
+        }
+        Ok(())
+    }
+
+    fn refuse_element_surrogates(
+        &self,
+        elements: &[ast::InterpolatedStringElement],
+        raw: bool,
+    ) -> Result<()> {
+        for element in elements {
+            match element {
+                ast::InterpolatedStringElement::Literal(literal) => {
+                    self.refuse_surrogates(literal.range, raw)?
+                }
+                ast::InterpolatedStringElement::Interpolation(interpolation) => {
+                    if let Some(spec) = &interpolation.format_spec {
+                        self.refuse_element_surrogates(&spec.elements, raw)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn constant(&mut self, value: Const, range: TextRange) -> Id {
         self.push(K::Constant(value), range, false)
     }
@@ -1280,9 +1336,11 @@ impl Builder<'_> {
                 for part in e.value.iter() {
                     match part {
                         ast::FStringPart::Literal(literal) => {
+                            self.refuse_surrogates(literal.range, literal.flags.prefix().is_raw())?;
                             parts.push(Part::Text(&literal.value, literal.range))
                         }
                         ast::FStringPart::FString(f) => {
+                            self.refuse_element_surrogates(&f.elements, f.flags.prefix().is_raw())?;
                             parts.extend(f.elements.iter().map(Part::Element))
                         }
                     }
@@ -1292,6 +1350,9 @@ impl Builder<'_> {
                 }
             }
             Expr::TString(e) => {
+                for t in e.value.iter() {
+                    self.refuse_element_surrogates(&t.elements, t.flags.prefix().is_raw())?;
+                }
                 let parts: Vec<Part> = e
                     .value
                     .iter()
@@ -1301,7 +1362,12 @@ impl Builder<'_> {
                     values: self.interpolated(parts, true, range)?,
                 }
             }
-            Expr::StringLiteral(e) => K::Constant(Const::Str(e.value.to_str().to_string())),
+            Expr::StringLiteral(e) => {
+                for part in e.value.iter() {
+                    self.refuse_surrogates(part.range, part.flags.prefix().is_raw())?;
+                }
+                K::Constant(Const::Str(e.value.to_str().to_string()))
+            }
             Expr::BytesLiteral(_) => K::Constant(Const::Bytes),
             Expr::NumberLiteral(e) => K::Constant(match &e.value {
                 ast::Number::Int(int) => Const::Int(int.as_i64(), decimal(&int.to_string())),
@@ -1539,6 +1605,32 @@ mod tests {
             "Constant Ellipsis",
         ] {
             assert!(kinds.contains(&constant.to_string()), "{constant}");
+        }
+    }
+
+    #[test]
+    fn lone_surrogate_escapes_are_refused() {
+        for source in [
+            "x = '\\ud800'\n",
+            "x = 'a' 'b\\U0000DFFF'\n",
+            "x = f'{y}\\udc80'\n",
+            "x = f'{y:\\udc80}'\n",
+            "x = t'\\ud83d\\ude00'\n",
+        ] {
+            let error = parse(source)
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default();
+            assert!(error.contains("lone surrogate"), "{source}: {error}");
+        }
+        for source in [
+            "x = r'\\ud800'\n",
+            "x = '\\\\ud800'\n",
+            "x = b'\\ud800'\n",
+            "x = '\\U0001F600 \\uE000'\n",
+            "x = fr'{y}\\udc80'\n",
+        ] {
+            assert!(parse(source).is_ok(), "{source}");
         }
     }
 
