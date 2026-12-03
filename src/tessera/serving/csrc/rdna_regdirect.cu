@@ -72,65 +72,8 @@ __device__ __forceinline__ uint16_t output(const Params& p, const float (&hi)[P]
 }
 
 #if defined(TESSERA_RDNA_GFX11) || defined(TESSERA_RDNA_GFX12)
-template<int V>
-__device__ __forceinline__ Vec<float, V> fadd_vec(Vec<float, V> a, Vec<float, V> b) {
-    Vec<float, V> out;
-    #pragma unroll
-    for (int j = 0; j < V; ++j) out[j] = __fadd_rn(a[j], b[j]);
-    return out;
-}
-
-template<int V>
-__device__ __forceinline__ Vec<float, V> load_partial_vec(const float* src) {
-    Vec<float, V> v;
-    __builtin_memcpy(&v, __builtin_assume_aligned(src, sizeof(v)), sizeof(v));
-    return v;
-}
-
-template<int S, int V>
-__device__ __forceinline__ Vec<float, V> tree_reduce_fixed(const float* base, int64_t stride) {
-    if constexpr (S == 2) {
-        auto v0 = load_partial_vec<V>(base);
-        auto v1 = load_partial_vec<V>(base + stride);
-        return fadd_vec<V>(v0, v1);
-    } else if constexpr (S == 4) {
-        auto v0 = load_partial_vec<V>(base);
-        auto v1 = load_partial_vec<V>(base + stride);
-        auto v2 = load_partial_vec<V>(base + 2 * stride);
-        auto v3 = load_partial_vec<V>(base + 3 * stride);
-        return fadd_vec<V>(fadd_vec<V>(v0, v1), fadd_vec<V>(v2, v3));
-    } else {
-        static_assert(S == 8);
-        auto v0 = load_partial_vec<V>(base);
-        auto v1 = load_partial_vec<V>(base + stride);
-        auto v2 = load_partial_vec<V>(base + 2 * stride);
-        auto v3 = load_partial_vec<V>(base + 3 * stride);
-        auto v4 = load_partial_vec<V>(base + 4 * stride);
-        auto v5 = load_partial_vec<V>(base + 5 * stride);
-        auto v6 = load_partial_vec<V>(base + 6 * stride);
-        auto v7 = load_partial_vec<V>(base + 7 * stride);
-        return fadd_vec<V>(fadd_vec<V>(fadd_vec<V>(v0, v1), fadd_vec<V>(v2, v3)),
-                           fadd_vec<V>(fadd_vec<V>(v4, v5), fadd_vec<V>(v6, v7)));
-    }
-}
-
-template<int V>
-__device__ __forceinline__ Vec<float, V> tree_reduce_slices(const float* base, int64_t stride, int splits) {
-    if (splits == 2) return tree_reduce_fixed<2, V>(base, stride);
-    if (splits == 4) return tree_reduce_fixed<4, V>(base, stride);
-    if (splits == 8) return tree_reduce_fixed<8, V>(base, stride);
-    int nchunks = splits >> 3;
-    Vec<float, V> c0{}, c1{}, root{};
-    #pragma clang loop unroll(disable)
-    for (int ch = 0; ch < nchunks; ++ch) {
-        auto v = tree_reduce_fixed<8, V>(base + int64_t(ch * 8) * stride, stride);
-        if ((ch & 1) == 0) { c0 = v; continue; }
-        v = fadd_vec<V>(c0, v);
-        if ((ch & 2) == 0) { c1 = v; continue; }
-        root = fadd_vec<V>(c1, v);
-    }
-    return nchunks == 2 ? c1 : root;
-}
+using tessera::rdna::fadd_vec;
+using tessera::rdna::tree_reduce_slices;
 
 template<int V>
 struct PairVec { Vec<float, V> hi, lo; };

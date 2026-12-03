@@ -6,8 +6,11 @@
 namespace tessera::rdna::a4 {
 
 using tessera::rdna::blocks_per_wgp;
+using tessera::rdna::canonical_parts;
+using tessera::rdna::carry_planes_folded;
 using tessera::rdna::choose_splits;
 using tessera::rdna::clamp_grid_x;
+using tessera::rdna::default_llc_bytes;
 using tessera::rdna::hip_max_x;
 using tessera::rdna::is_gfx1151;
 using tessera::rdna::launch_threads;
@@ -18,6 +21,7 @@ using tessera::rdna::reducer_chunks;
 using tessera::rdna::reducer_grid_x;
 using tessera::rdna::reducer_vec_width;
 using tessera::rdna::sum_routes_grid_x;
+using tessera::rdna::valid_canonical_parts;
 using tessera::rdna::valid_producer_grid;
 using tessera::rdna::work_range;
 
@@ -62,7 +66,7 @@ TESSERA_RDNA_HD constexpr bool use_dense_kernel(bool dump, bool routed, int64_t 
 }
 
 struct LaunchShape {
-    int mt, splits, split_capacity, wgps;
+    int mt, splits, parts, split_capacity, wgps;
     int64_t tiles;
     unsigned blocks;
 };
@@ -111,18 +115,32 @@ inline LaunchShape launch_shape(int rows, int routes, int experts, int p, int gr
     const int64_t tiles = items * row_tiles;
     const bool dense = use_dense_grid(dump, routed_bm != 0, tiles);
     const int split_capacity = wgps * active_blocks_per_wgp(mt, dense);
+    const int parts = dump ? 1 : canonical_parts(rows, groups);
     int splits = 1;
-    if (!dump && routes) {
+    if (!dump && routes && parts > 1) {
         // When all routes fit one M tile, reserve for the single-expert minimum and let
         // device code collapse slices from the live expert prefix.
         int64_t plan_tiles = routed_bm && routes <= bm ? minimum * row_tiles : tiles;
         splits = plan_splits(groups, p, rows, routes, wgps, split_capacity,
-                             lds_bytes, gfx11, routed_bm != 0, plan_tiles);
+                             lds_bytes, gfx11, routed_bm != 0, plan_tiles, false, parts);
     }
-    // The command processor assigns each tile until the X grid exceeds the HIP work-item limit.
+    int carry_planes = dump ? 0 : carry_planes_folded(parts, splits, routed_bm != 0);
+    // The command processor assigns each tile until the X grid exceeds the HIP work-item limit
+    // or active per-block carry scratch exceeds the hardware LLC working-set budget.
     int64_t cap = split_capacity < splits ? 1 : split_capacity / splits;
+    if (carry_planes > 0) {
+        uint64_t bytes_per_block = uint64_t(carry_planes) * uint64_t(p) * uint64_t(mt)
+                                   * 8u * launch_threads * sizeof(float);
+        uint64_t llc_blocks = bytes_per_block ? default_llc_bytes(wgps) / bytes_per_block : 0u;
+        int64_t target = cap;
+        if (llc_blocks > uint64_t(target))
+            target = llc_blocks > uint64_t(hip_max_x) ? hip_max_x : int64_t(llc_blocks);
+        unsigned limit = clamp_grid_x(target, launch_threads);
+        unsigned blocks = tiles <= limit ? unsigned(tiles) : limit;
+        return {mt, splits, parts, split_capacity, wgps, tiles, blocks};
+    }
     unsigned blocks = tiles <= hip_max_x ? unsigned(tiles) : clamp_grid_x(cap, launch_threads);
-    return {mt, splits, split_capacity, wgps, tiles, blocks};
+    return {mt, splits, parts, split_capacity, wgps, tiles, blocks};
 }
 
 }  // namespace tessera::rdna::a4

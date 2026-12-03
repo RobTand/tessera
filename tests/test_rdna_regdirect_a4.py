@@ -713,3 +713,162 @@ def test_native_refuses_lazy_negative_views_on_rdna(rd):
             ext.reduce(routed._neg_view(), [shared], out, 1)
         with pytest.raises(RuntimeError, match="negative view"):
             ext.reduce(routed, [shared._neg_view()], out, 1)
+
+
+def test_split_k_order_invariant_across_batches_and_routing(rd):
+    """Non-associative FP32 cancellation must produce identical outputs across M, routing, and fused ops."""
+    torch = live()
+    from torch.utils._python_dispatch import TorchDispatchMode
+    from tessera.compact_prep import WindowLutUnit
+    from tessera.lane_planes import pack_scale_nibbles
+    from tessera.rdna_quant import probed_platform_token
+    from window_pack_reference import pack_bitstream
+
+    arch = probed_platform_token(0, torch)
+
+    class RecordPartials(TorchDispatchMode):
+        scratch = None
+
+        def __torch_dispatch__(self, op, types, args=(), kwargs=None):
+            out = op(*args, **(kwargs or {}))
+            if op == torch.ops.aten.empty.memory_format and out.ndim == 4 and out.dtype == torch.float32:
+                assert self.scratch is None
+                self.scratch = out.fill_(float("nan"))
+            return out
+
+        def live_slices(self):
+            if self.scratch is None:
+                return 1
+            finite = self.scratch.isfinite().flatten(1).cpu()
+            written = int(finite.all(1).sum())
+            assert finite[:written].all() and not finite[written:].any()
+            return max(1, written)
+
+    n, g, window = 4096, 256, 12
+    k = 16 * g
+    # Every weight nibble decodes to +4.0 (0x66). scale_lut[0]=1.0 (0x38), scale_lut[1]=256.0 (0x78).
+    # Groups {0, 128, 192} use scale_lut[1] -> w=+1024.0; all other groups use scale_lut[0] -> w=+4.0.
+    tab = torch.full((1 << window,), 0x66, dtype=torch.uint8)
+    lut = torch.full((16,), 0x38, dtype=torch.uint8)
+    lut[1] = 0x78
+
+    def make_cancel_unit(rows):
+        body = torch.zeros((rows // 2, k), dtype=torch.uint8)
+        rep = pack_bitstream(body, (4,) * k)
+        s_idx = torch.zeros((rows, g), dtype=torch.int64)
+        for grp in (0, 128, 192):
+            s_idx[:, grp] = 1
+        return WindowLutUnit(
+            rep, tab, pack_scale_nibbles(s_idx, rows, k), lut, 1.0,
+            window, rows, k, 2, 16, torch.zeros(k, dtype=torch.int32), 0,
+        )
+
+    unit = make_cancel_unit(n)
+    wt_d = rd.repack_a4_unit(unit).to("cuda")
+
+    # 16 * 1024 * 1024 = 2^24 (ULP = 2.0, half-ULP = 1.0):
+    #   Row A: P0=+2^24 (g=0), P1=+32.0 (64 x 0.125 * 4.0 in g=64..127), P2=0, P3=-2^24 (g=192) -> tree=32.0.
+    #   Row B: P0=+0.5 (g=1 col 0: 0.125 * 4.0), P1=0, P2=+2^24 (g=128), P3=-2^24 (g=192) -> tree=0.5.
+    row_a_x = torch.zeros((k // 2,), dtype=torch.uint8)
+    row_a_s = torch.full((g,), 0x38, dtype=torch.uint8)
+    row_a_x[0:8] = 0x66
+    row_a_s[0] = 0x78
+    row_a_x[64 * 8:128 * 8:8] = 0x01
+    row_a_s[64:128] = 0x28
+    row_a_x[192 * 8:193 * 8] = 0xEE
+    row_a_s[192] = 0x78
+
+    row_b_x = torch.zeros((k // 2,), dtype=torch.uint8)
+    row_b_s = torch.full((g,), 0x38, dtype=torch.uint8)
+    row_b_x[8] = 0x01
+    row_b_s[1] = 0x28
+    row_b_x[128 * 8:129 * 8] = 0x66
+    row_b_s[128] = 0x78
+    row_b_x[192 * 8:193 * 8] = 0xEE
+    row_b_s[192] = 0x78
+
+    pair_x = torch.stack((row_a_x, row_b_x), dim=0)
+    pair_s = torch.stack((row_a_s, row_b_s), dim=0)
+
+    seen_slices = set()
+    ref_dense = None
+    for m in (2, 16, 32, 64, 128, 256):
+        x = pair_x.repeat(m // 2, 1).cuda()
+        s = pair_s.repeat(m // 2, 1).cuda()
+        with RecordPartials() as rec:
+            y = rd.dense(wt_d, x, s)
+        seen_slices.add(rec.live_slices())
+        y_bits = y.view(torch.int16).cpu()
+        if ref_dense is None:
+            ref_dense = y_bits[:2]
+            if arch == "gfx1201":
+                want_a = torch.tensor(32., dtype=torch.bfloat16).view(torch.int16).item()
+                want_b = torch.tensor(0.5, dtype=torch.bfloat16).view(torch.int16).item()
+                assert (ref_dense[0] == want_a).all(), f"row A got {ref_dense[0, 0].item():#x} expected {want_a:#x}"
+                assert (ref_dense[1] == want_b).all(), f"row B got {ref_dense[1, 0].item():#x} expected {want_b:#x}"
+        assert torch.equal(y_bits, ref_dense.repeat(m // 2, 1)), f"W4A4 dense drift at M={m}"
+    assert len(seen_slices) >= 2 and 1 in seen_slices, f"expected varying live_slices including 1, got {sorted(seen_slices)}"
+
+    # Routed down & routed_down_sum (E=4): verify invariance across live split collapse and token sum.
+    wt_e = rd.repack_a4_stack([(unit,)] * 4, table_experts=1, tables_per_expert=1).to("cuda")
+    routed_slices = set()
+    sum_slices = set()
+    for ids_list, check_rows in (([0, 0], 2), ([0, 0] + [1] * 62, 2), ([0] * 128, 128)):
+        ids = torch.tensor(ids_list, dtype=torch.int32, device="cuda")[:, None]
+        rw = torch.ones((len(ids_list), 1), device="cuda")
+        x = pair_x.repeat(len(ids_list) // 2, 1).cuda()
+        s = pair_s.repeat(len(ids_list) // 2, 1).cuda()
+        routing = rd.route(ids, rw, 4)
+        with RecordPartials() as rec:
+            y = rd.routed_down(wt_e, x, s, routing)
+        routed_slices.add(rec.live_slices())
+        assert torch.equal(y[:check_rows].view(torch.int16).cpu(), ref_dense.repeat(check_rows // 2, 1)), (
+            f"W4A4 routed_down drift for routes={len(ids_list)}"
+        )
+        with RecordPartials() as rec_sum:
+            y_sum = rd.routed_down_sum(wt_e, x, s, routing)
+        sum_slices.add(rec_sum.live_slices())
+        assert torch.equal(y_sum[:check_rows].view(torch.int16).cpu(), ref_dense.repeat(check_rows // 2, 1)), (
+            f"W4A4 routed_down_sum drift for routes={len(ids_list)}"
+        )
+    assert len(routed_slices) >= 2 and 1 in routed_slices, f"expected varying routed slices, got {sorted(routed_slices)}"
+    assert len(sum_slices) >= 2 and 1 in sum_slices, f"expected varying routed_down_sum slices, got {sorted(sum_slices)}"
+
+    # Gate/up BF16 + fused GateQuant (P=2, N=1408, G=256 -> canonical_parts=8) across dense & routed.
+    u_gu = make_cancel_unit(1408)
+    wt_gu = rd.repack_a4_stack([(u_gu, u_gu)], table_experts=1, tables_per_expert=1).to("cuda")
+    gu_slices = set()
+    ref_gu, ref_qc, ref_qs = None, None, None
+    for m in (2, 16, 64, 128, 256, 512):
+        x = pair_x.repeat(m // 2, 1).cuda()
+        s = pair_s.repeat(m // 2, 1).cuda()
+        with RecordPartials() as rec:
+            y = rd.dense_gate_up(wt_gu, x, s)
+        gu_slices.add(rec.live_slices())
+        qc, qs = rd.dense_gate_up_quant(wt_gu, x, s, output_global=1.0)
+        y_bits, qc_cpu, qs_cpu = y.view(torch.int16).cpu(), qc.cpu(), qs.cpu()
+        if ref_gu is None:
+            ref_gu, ref_qc, ref_qs = y_bits[:2], qc_cpu[:2], qs_cpu[:2]
+        assert torch.equal(y_bits, ref_gu.repeat(m // 2, 1)), f"W4A4 gate_up drift at M={m}"
+        assert torch.equal(qc_cpu, ref_qc.repeat(m // 2, 1)), f"W4A4 gate_up_quant codes drift at M={m}"
+        assert torch.equal(qs_cpu, ref_qs.repeat(m // 2, 1)), f"W4A4 gate_up_quant scales drift at M={m}"
+    assert len(gu_slices) >= 3 and 1 in gu_slices, f"expected varying gate_up slices including 1, got {sorted(gu_slices)}"
+
+    wt_gu_e = rd.repack_a4_stack([(u_gu, u_gu)] * 4, table_experts=1, tables_per_expert=1).to("cuda")
+    rgu_slices = set()
+    for ids_list, check_rows in (([0, 0], 2), ([0, 0] + [1] * 62, 2), ([0] * 768, 768)):
+        ids = torch.tensor(ids_list, dtype=torch.int32, device="cuda")[:, None]
+        rw = torch.ones((len(ids_list), 1), device="cuda")
+        x = pair_x.repeat(len(ids_list) // 2, 1).cuda()
+        s = pair_s.repeat(len(ids_list) // 2, 1).cuda()
+        routing = rd.route(ids, rw, 4)
+        with RecordPartials() as rec:
+            qc, qs = rd.routed_gate_up_quant(wt_gu_e, x, s, routing, output_global=1.0)
+        rgu_slices.add(rec.live_slices())
+        assert torch.equal(qc[:check_rows].cpu(), ref_qc.repeat(check_rows // 2, 1)), (
+            f"W4A4 routed_gate_up_quant codes drift for routes={len(ids_list)}"
+        )
+        assert torch.equal(qs[:check_rows].cpu(), ref_qs.repeat(check_rows // 2, 1)), (
+            f"W4A4 routed_gate_up_quant scales drift for routes={len(ids_list)}"
+        )
+    assert len(rgu_slices) >= 2 and 1 in rgu_slices, f"expected varying routed_gate_up_quant slices, got {sorted(rgu_slices)}"
