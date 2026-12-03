@@ -10,7 +10,8 @@ import triton
 import triton.language as tl
 
 from .errors import GrammarError
-from .kernel_bits import _plane_words, _span_of
+from .tensor_storage import require_disjoint, require_physical, word_scratch
+from .kernel_bits import _plane_words, _span_of, padded_word_count
 
 #: Public name for the prepared word view a caller can compute once per plane
 #: and hand to several packers (``_plane_words`` is the same function).
@@ -46,6 +47,7 @@ def unpack_body_cuda(data: bytes, rates: tuple[int, ...], rows: int,
     cols = len(rates)
     out = torch.empty((rows, cols), dtype=torch.uint8, device=device)
     if not out.numel():
+        word_scratch(scratch)
         return out
     offsets = []
     cursor = 0
@@ -189,32 +191,43 @@ def _span2_point_kernel(words, out, cols, groups_per_col, col0, col_bits,
     tl.store(out + j * out_bytes_per_col + k, acc.to(tl.uint8), mask=mask)
 
 
-def _destination(out, out_factory, field: str, size: int, dtype, device,
-                *, zero: bool):
-    """The output buffer a packer writes into.
-
-    ``out_factory`` (optional) lets a caller hand a **preallocated
-    destination** -- the expert's slot in its axis -- so the loader stops
-    allocating a fresh several-megabyte output per wire; the runtime's
-    ``max_split_size_mb=20`` context turned each such request into a pooled
-    20 MiB block that was never reused (the ml19 diagnostic: 288 inactive
-    blocks whose last request was the 1.5 MiB point plane).  A caller-provided
-    buffer is checked for exact size and dtype, and ``zero`` selects whether
-    the original ``torch.zeros`` semantics need the unwritten bytes cleared
-    (the select kernel leaves one pad byte per column and its trailing slack
-    untouched; label and point write every byte).
-    """
-    if out is None and out_factory is not None:
-        out = out_factory(field, size, dtype)
-    if out is None:
-        return torch.zeros(size, dtype=dtype, device=device)
+def require_destination(field, out, size, dtype, device, **inputs):
+    require_physical(**{field: out})
     if out.numel() != size or out.dtype != dtype:
-        raise GrammarError(
-            f"{field}: destination is {out.numel()} x {out.dtype}, the packer "
-            f"writes {size} x {dtype}")
-    if zero:
+        raise GrammarError(f"{field}: destination is {out.numel()} x {out.dtype}, "
+                           f"the packer writes {size} x {dtype}")
+    target = torch.device(device)
+    if target.type == "cuda" and target.index is None:
+        target = torch.device("cuda", torch.cuda.current_device())
+    if out.device != target:
+        raise GrammarError(f"{field}: destination must be on {target}")
+    require_disjoint(field, out, **inputs)
+
+
+def select_size(cols, groups_per_col):
+    return cols * (groups_per_col + 1) + 8
+
+
+def _pack_buffers(plane, scratch, words, out, out_factory, field, size, device, **indices):
+    """Check original storage before preparing words or clearing the select pad."""
+    if out is None and out_factory is not None:
+        out = out_factory(field, size, torch.uint8)
+    if out is not None:
+        require_destination(field, out, size, torch.uint8, device, plane=plane, words=words,
+                            **indices, **word_scratch(scratch))
+    require_physical(**indices)
+    if words is None:
+        words = _plane_words(plane, scratch, **indices)
+    else:
+        need = padded_word_count(plane.numel())
+        if words.dtype != torch.int64 or words.device != plane.device or words.numel() < need:
+            raise GrammarError(f"words: expected at least {need} int64 words on {plane.device}")
+        words = words.resolve_neg().contiguous()
+    if out is None:
+        out = torch.zeros(size, dtype=torch.uint8, device=device)
+    elif field == "select":
         out.zero_()
-    return out
+    return words, out
 
 
 def pack_span2_select_cuda(plane: torch.Tensor, *, cols: int, groups_per_col: int,
@@ -231,11 +244,8 @@ def pack_span2_select_cuda(plane: torch.Tensor, *, cols: int, groups_per_col: in
     ``groups_per_col`` the cut's shape.  Returns uint8
     ``[cols * groups_per_col + 8]`` -- the destination's own trailing slack.
     """
-    if words is None:
-        words = _plane_words(plane, scratch)
-    size = cols * (groups_per_col + 1) + 8
-    out = _destination(out, out_factory, "select", size, torch.uint8, device,
-                       zero=True)
+    size = select_size(cols, groups_per_col)
+    words, out = _pack_buffers(plane, scratch, words, out, out_factory, "select", size, device)
     total = cols * groups_per_col
     if total:
         with torch.cuda.device(device):
@@ -253,11 +263,8 @@ def pack_span2_label_cuda(plane: torch.Tensor, *, cols: int, groups_per_col: int
                            out: "torch.Tensor | None" = None,
                            out_factory=None) -> torch.Tensor:
     """The label plane of a span-2 unit (see ``_span2_label_kernel``)."""
-    if words is None:
-        words = _plane_words(plane, scratch)
     size = cols * groups_per_col
-    out = _destination(out, out_factory, "label", size, torch.uint8, device,
-                       zero=False)  # the kernel writes every output byte
+    words, out = _pack_buffers(plane, scratch, words, out, out_factory, "label", size, device)
     total = cols * groups_per_col
     if total:
         with torch.cuda.device(device):
@@ -276,12 +283,9 @@ def pack_span2_point_cuda(plane: torch.Tensor, *, cols: int, groups_per_col: int
                            out: "torch.Tensor | None" = None,
                            out_factory=None) -> torch.Tensor:
     """The point plane of a span-2 unit (see ``_span2_point_kernel``)."""
-    if words is None:
-        words = _plane_words(plane, scratch)
     wid = rate - 1
     size = cols * (steps_per_col * wid // 8)
-    out = _destination(out, out_factory, "point", size, torch.uint8, device,
-                       zero=False)  # the kernel writes every output byte
+    words, out = _pack_buffers(plane, scratch, words, out, out_factory, "point", size, device)
     total = cols * groups_per_col
     if total:
         with torch.cuda.device(device):
@@ -358,15 +362,14 @@ def window_repack_stream_cuda(plane: torch.Tensor, *, col_starts: torch.Tensor,
     ``max_split_size_mb=20`` context each such fresh ~2 MB request could
     strand a 20 MiB allocator slab).
     """
-    words = _plane_words(plane, scratch)
-    out = _destination(out, None, "window", n_tiles * tile_bytes, torch.uint8, device,
-                       zero=False)
+    words, out = _pack_buffers(plane, scratch, None, out, None, "window", n_tiles * tile_bytes,
+                               device, col_starts=col_starts, perm=perm)
     bytes_per_col = n_tiles * chunk_bytes
     total = n_cols * bytes_per_col
     if total:
         with torch.cuda.device(device):
             _window_repack_kernel[(triton.cdiv(total, 256),)](
-                words, out, col_starts, perm, row0, rows_local, rate,
+                words, out, col_starts.contiguous(), perm.contiguous(), row0, rows_local, rate,
                 tile_rows, tile_bytes, chunk_bytes, group_col0, group_byte0,
                 n_cols, bytes_per_col, 256)
     return out

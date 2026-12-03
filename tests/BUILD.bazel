@@ -3015,6 +3015,7 @@ ts_py_library(
         "test_tp2_run_plan_bootstrap_env.py",
         "test_transform_refusals.py",
         "test_trellis.py",
+        "test_triton_negative_views.py",
         "test_ts5_bound_collision.py",
         "test_ts5_bound_model_seal.py",
         "test_ts5_census_check.py",
@@ -10703,6 +10704,7 @@ ts_py_library(
         "//src/tessera:t4_route_admission.py",
         "//src/tessera:tcq_fused.py",
         "//src/tessera:tensor_digest.py",
+        "//src/tessera:tensor_storage.py",
         "//src/tessera:trellis.py",
         "//src/tessera:two_term_fp8.py",
         "//src/tessera:two_term_fp8_cuda.py",
@@ -11361,6 +11363,7 @@ ts_py_library(
         "test_tp2_run_plan_bootstrap_env.py",
         "test_transform_refusals.py",
         "test_trellis.py",
+        "test_triton_negative_views.py",
         "test_ts5_bound_collision.py",
         "test_ts5_bound_model_seal.py",
         "test_ts5_census_check.py",
@@ -27744,6 +27747,50 @@ ts_py_library(
         "//src/tessera:alphabet",
         "//src/tessera:errors",
         "//src/tessera:trellis",
+    ],
+)
+
+ts_py_test(
+    name = "test_triton_negative_views",
+    path = "tests/test_triton_negative_views.py",
+    library = ":test_triton_negative_views_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_triton_negative_views.bytes",
+    path = "tests/test_triton_negative_views.py",
+    library = ":test_triton_negative_views_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_triton_negative_views_lib",
+    srcs = [
+        "test_triton_negative_views.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:alphabet",
+        "//src/tessera:encode",
+        "//src/tessera:errors",
+        "//src/tessera:kernel",
+        "//src/tessera:kernel_a4",
+        "//src/tessera:kernel_a4_wire",
+        "//src/tessera:kernel_bits",
+        "//src/tessera:kernel_window",
+        "//src/tessera:kernel_wire",
+        "//src/tessera:lut_fused",
+        "//src/tessera:trellis",
+        "//src/tessera:window_viterbi",
     ],
 )
 

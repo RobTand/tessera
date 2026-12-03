@@ -42,6 +42,7 @@ from fractions import Fraction
 import torch
 
 from .errors import GrammarError
+from .tensor_storage import require_disjoint, require_physical, views_overlap, word_scratch
 from .manifest import BodyKind, RotationState, ScalePlaneKind
 from .planes import NORMATIVE_ELEMENT_BITS, PlaneKind
 from .unit_artifact import CompactWire, ParsedMetadata, parse_compact_wire, parse_unit_metadata
@@ -160,6 +161,28 @@ def require_compact_cut(wire: CompactWire, rows=None, cols=None,
 # ---------------------------------------------------------------------------
 
 
+def _cached_plane(data, scratch, key):
+    """The part of the cached buffer that staging will write, if it can be reused."""
+    buf = scratch.get(key) if scratch is not None else None
+    if buf is None:
+        return None
+    require_physical(**{key: buf})
+    if data and buf.numel() >= len(data):
+        view = buf[:len(data)]
+        if views_overlap(view, word_scratch(scratch).get("rev")):
+            raise GrammarError(f"{key} overlaps rev")
+        return view
+    return None
+
+
+def _staging_inputs(metadata, scratch):
+    if scratch is None:
+        return {}
+    return {key: _cached_plane(metadata.chunks[kind], scratch, key)
+            for key, kind in (("body", PlaneKind.BODY), ("scale_refine", PlaneKind.SCALE_REFINE))
+            if kind in metadata.chunks}
+
+
 def _plane_u8(data: bytes, device, scratch: "dict | None" = None,
               key: str = "plane") -> torch.Tensor:
     """A packed plane's bytes on ``device``; empty planes get one zero byte so
@@ -173,16 +196,15 @@ def _plane_u8(data: bytes, device, scratch: "dict | None" = None,
     are consumed by the parser before the next call reuses it.  The committed
     measurement is ``docs/measurements/tessera-a4-loader-staging-20260916.md``.
     """
+    view = _cached_plane(data, scratch, key)
     if not data:
         return torch.zeros(1, dtype=torch.uint8, device=device)
     src = torch.frombuffer(bytearray(data), dtype=torch.uint8)
     if scratch is None:
         return src.to(device)
-    buf = scratch.get(key)
-    if buf is None or buf.numel() < src.numel():
-        buf = torch.empty(src.numel(), dtype=torch.uint8, device=device)
-        scratch[key] = buf
-    view = buf[: src.numel()]
+    if view is None:
+        view = torch.empty(src.numel(), dtype=torch.uint8, device=device)
+        scratch[key] = view
     view.copy_(src)
     return view
 
@@ -462,74 +484,61 @@ def prepare_span2_compact(wire: CompactWire, *, rows=None, cols=None,
     per = span * rate + span - 1
     col_bits = (steps_total // span) * per
     cols_local = c1 - c0
-    body = _plane_u8(metadata.chunks[PlaneKind.BODY], device, scratch, "body")
-    # One byte-reversed word view per wire, shared by the three packers: each
-    # packer rebuilding it was two extra full-plane passes per wire, and the
-    # kernels only read it.
-    words = kw.plane_words(body, scratch)
+    half = int(metadata.manifest.geometry.half_weights)
     if on_layout is not None:
-        # Asked before any destination is written, so a geometry the axis
-        # already committed is refused without touching a slot.
-        on_layout(rows_local, cols_local, rate, arity, code.memory,
-                  int(metadata.manifest.geometry.half_weights))
-    select = kw.pack_span2_select_cuda(
-        body, cols=cols_local, groups_per_col=pairs_local // 8, col0=c0,
-        col_bits=col_bits, pair0=s0 // span, per=per, device=device,
-        scratch=scratch, words=words,
-        out_factory=(lambda _field, size, dtype: out_factory("select", size, dtype))
-        if out_factory is not None else None)
-    state = _tcq_cut_state(metadata, s0, c0, c1, device, scratch)
-    if state is not None:
-        _write_select_pad(select, state, cols_local, pairs_local, code.memory)
-    label = kw.pack_span2_label_cuda(
-        body, cols=cols_local, groups_per_col=pairs_local // 4, col0=c0,
-        col_bits=col_bits, pair0=s0 // span, per=per, label_off=rate,
-        device=device, scratch=scratch, words=words,
-        out_factory=(lambda _field, size, dtype: out_factory("label", size, dtype))
-        if out_factory is not None else None)
-    wid = rate - 1
-    point = kw.pack_span2_point_cuda(
-        body, cols=cols_local, groups_per_col=(steps_local * wid) // 8, col0=c0,
-        col_bits=col_bits, step0=s0, per=per, rate=rate,
-        steps_per_col=steps_local, device=device, scratch=scratch, words=words,
-        out_factory=(lambda _field, size, dtype: out_factory("point", size, dtype))
-        if out_factory is not None else None)
+        on_layout(rows_local, cols_local, rate, arity, code.memory, half)
     scale_lut = metadata.scale_lut
     label_lut, _subset_lut = lp.build_span2_luts(forest, code, device)
-    nibbles = _compact_scale_nibbles(
-        metadata, r0=r0, r1=r1, c0=c0, c1=c1, device=device, scratch=scratch)
     lut_bytes = lp.lut_scale_bytes(scale_lut, device)
     subset_nibbles = lp.build_subset_nibbles(forest, code, device)
     from .kernel_a4 import build_code_nibbles
 
     code_nibbles = build_code_nibbles(subset_nibbles, 1 << (rate - 1), arity)
+    select_groups = pairs_local // 8
+    label_groups = pairs_local // 4
+    point_groups = steps_local * (rate - 1) // 8
+    slots = {}
     if out_factory is not None:
-        # Write the stored fields into their destination slots, once.  The LUT
-        # plane's slot is e4m3-typed like ``A4Unit.lut_bytes`` (the kernels and
-        # the dense bundles read it that way); its bytes are written through a
-        # uint8 view, exactly the byte reinterpretation the allocating path
-        # performs in ``A4Unit.from_prepared``.
-        dest = {}
-        for field, tensor, dtype in (
-            ("nibbles", nibbles, torch.uint8),
-            ("lut_bytes", lut_bytes, torch.float8_e4m3fn),
-            ("label_lut", label_lut, torch.int32),
-            ("code_nibbles", code_nibbles, torch.uint8),
+        # Acquire all slots before a packer or a scratch copy can change any of them.
+        inputs = dict(scale_lut=scale_lut, shard_state=metadata.shard_state)
+        inputs.update(_staging_inputs(metadata, scratch), **word_scratch(scratch))
+        for field, size, dtype in (
+            ("select", kw.select_size(cols_local, select_groups), torch.uint8),
+            ("label", cols_local * label_groups, torch.uint8),
+            ("point", cols_local * point_groups, torch.uint8),
+            ("nibbles", rows_local // 2 * (cols_local // half), torch.uint8),
+            ("lut_bytes", lut_bytes.numel(), torch.float8_e4m3fn),
+            ("label_lut", label_lut.numel(), label_lut.dtype),
+            ("code_nibbles", code_nibbles.numel(), code_nibbles.dtype),
         ):
-            slot = out_factory(field, tensor.numel(), dtype)
-            if slot.numel() != tensor.numel() or slot.dtype != dtype:
-                raise GrammarError(
-                    f"{field}: destination is {slot.numel()} x {slot.dtype}, "
-                    f"the prepared field is {tensor.numel()} x {dtype}")
-            if dtype is torch.float8_e4m3fn:
-                slot.view(torch.uint8).copy_(tensor.view(torch.uint8))
-            else:
-                slot.copy_(tensor)
-            dest[field] = slot
-        nibbles, label_lut = dest["nibbles"], dest["label_lut"]
-        lut_bytes_view, code_nibbles = dest["lut_bytes"], dest["code_nibbles"]
-    else:
-        lut_bytes_view = lut_bytes
+            slot = out_factory(field, size, dtype)
+            kw.require_destination(field, slot, size, dtype, device, **inputs, **slots)
+            slots[field] = slot
+
+    body = _plane_u8(metadata.chunks[PlaneKind.BODY], device, scratch, "body")
+    words = kw.plane_words(body, scratch)
+    select = kw.pack_span2_select_cuda(
+        body, cols=cols_local, groups_per_col=select_groups, col0=c0,
+        col_bits=col_bits, pair0=s0 // span, per=per, device=device,
+        scratch=scratch, words=words, out=slots.get("select"))
+    state = _tcq_cut_state(metadata, s0, c0, c1, device, scratch)
+    if state is not None:
+        _write_select_pad(select.view(-1), state, cols_local, pairs_local, code.memory)
+    label = kw.pack_span2_label_cuda(
+        body, cols=cols_local, groups_per_col=label_groups, col0=c0,
+        col_bits=col_bits, pair0=s0 // span, per=per, label_off=rate,
+        device=device, scratch=scratch, words=words, out=slots.get("label"))
+    point = kw.pack_span2_point_cuda(
+        body, cols=cols_local, groups_per_col=point_groups, col0=c0,
+        col_bits=col_bits, step0=s0, per=per, rate=rate,
+        steps_per_col=steps_local, device=device, scratch=scratch, words=words, out=slots.get("point"))
+    nibbles = _compact_scale_nibbles(
+        metadata, r0=r0, r1=r1, c0=c0, c1=c1, device=device, scratch=scratch)
+    if slots:
+        nibbles = slots["nibbles"].copy_(nibbles.view_as(slots["nibbles"]))
+        lut_bytes = slots["lut_bytes"].copy_(lut_bytes.view(torch.float8_e4m3fn).view_as(slots["lut_bytes"]))
+        label_lut = slots["label_lut"].copy_(label_lut.view_as(slots["label_lut"]))
+        code_nibbles = slots["code_nibbles"].copy_(code_nibbles.view_as(slots["code_nibbles"]))
     return {
         "kind": "span2",
         "select": select, "label": label, "point": point,
@@ -542,10 +551,7 @@ def prepare_span2_compact(wire: CompactWire, *, rows=None, cols=None,
         "memory": code.memory, "half": int(metadata.manifest.geometry.half_weights),
         "subset_nibbles": subset_nibbles,
         "code_nibbles": code_nibbles,
-        # The stored LUT plane, as e4m3 bytes: a factory slot is a uint8 view
-        # of the axis's e4m3 buffer, the allocating path is the byte tensor
-        # ``A4Unit.from_prepared`` views.
-        "lut_bytes": lut_bytes_view,
+        "lut_bytes": lut_bytes,
     }
 
 
@@ -554,8 +560,8 @@ def prepare_span2_compact(wire: CompactWire, *, rows=None, cols=None,
 # ---------------------------------------------------------------------------
 
 
-def _repack_destination(size: int, device, scratch: "dict | None") -> torch.Tensor:
-    """The zeroed uint8 ``[size]`` buffer one unit's repacked words land in.
+def _repack_destination(size: int, device, scratch: "dict | None", **staging) -> torch.Tensor:
+    """The uint8 buffer that all rate groups fill, one disjoint slice per group.
 
     Without ``scratch`` it is a fresh tensor the unit keeps (the dense route
     retains its ``Repacked``).  With the loader's **caller-owned** scratch it
@@ -569,13 +575,14 @@ def _repack_destination(size: int, device, scratch: "dict | None") -> torch.Tens
     tessera-a4-loader-staging-20260916.md`` measured for the A4 loader.
     """
     if scratch is None:
-        return torch.zeros(size, dtype=torch.uint8, device=device)
+        return torch.empty(size, dtype=torch.uint8, device=device)
     buf = scratch.get("window_repack")
     if buf is None or buf.numel() < size:
         buf = torch.empty(size, dtype=torch.uint8, device=device)
         scratch["window_repack"] = buf
     flat = buf[:size]
-    flat.zero_()
+    require_physical(window_repack=flat)
+    require_disjoint("window_repack", flat, **staging)
     return flat
 
 
@@ -647,7 +654,7 @@ def _repack_window_compact(metadata: ParsedMetadata, rows: "tuple[int, int]",
     for present in sorted(set(rates_local)):
         groups[present] = [c for c in order if rates_local[c] == present]
     tile_bytes = sum(len(which) * 64 * present for present, which in groups.items())
-    flat = _repack_destination(n_tiles * tile_bytes, device, scratch)
+    flat = _repack_destination(n_tiles * tile_bytes, device, scratch, **_staging_inputs(metadata, scratch))
     body = _plane_u8(metadata.chunks[PlaneKind.BODY], device, scratch, "body")
     runs, word0, group_col0, group_byte0 = [], 0, 0, 0
     for present in sorted(groups):
