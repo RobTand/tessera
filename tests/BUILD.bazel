@@ -17703,11 +17703,13 @@ ts_py_library(
         "csrc/test_rdna_primitives.hip",
     ],
     deps = [
-        "//experiments:routed_pair_oracle",
         "//src/tessera:__init__",
         "//src/tessera:alphabet",
         "//src/tessera:fp8",
         "//src/tessera:rdna_quant",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/activation_attestation",
+        "//src/tessera:two_term_fp8",
     ],
 )
 
