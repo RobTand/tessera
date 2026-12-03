@@ -31,6 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from evidence import (CONTRACT, HANDWRITTEN, PACKAGES, ROOT, Evidence, is_test, is_test_side,  # noqa: E402
                       package_of, repository_files)
 from graph import CONFTEST, Graph, strongly_connected  # noqa: E402
+import graph_rs  # noqa: E402
 from shard_count import component_limit  # noqa: E402
 
 FIX = 'tools/bazel/generate.sh'
@@ -162,7 +163,10 @@ def test_attributes(path, lane, durations, quarantine, budget, root=ROOT, node_s
 
 def generate(root=ROOT, files=None):
     """{package directory: BUILD.bazel text} for every generated package."""
+    rust = graph_rs.configured()
     files = repository_files(root) if files is None else files
+    if rust is not None:
+        return graph_rs.generate(rust, root, files, ('', *PACKAGES, 'tools/bazel/lanes.bzl'), GenerationError)
     graph = Graph(Evidence(root, files))
     evidence, edges, data = graph.evidence, graph.edges, graph.data
     repository_edges = evidence.repository_edges()
