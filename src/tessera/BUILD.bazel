@@ -2329,6 +2329,7 @@ ts_py_library(
         ":serving/__init__",
         ":serving/backend",
         ":serving/ext",
+        ":serving/padding_mask",
         ":serving/short_conv_profile",
         ":serving/stock_interface",
         ":serving/stock_nvfp4_native",
