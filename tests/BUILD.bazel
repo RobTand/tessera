@@ -10219,6 +10219,7 @@ ts_py_library(
         "test_graph_rs.py",
     ],
     data = [
+        "//:pyproject.toml",
         "//tools/bazel:build_files.py",
         "//tools/bazel:evidence.py",
         "//tools/bazel:graph_rs.py",

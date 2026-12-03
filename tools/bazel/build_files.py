@@ -159,7 +159,7 @@ def generate(root=ROOT, files=None):
     """{package directory: BUILD.bazel text} for every generated package."""
     rust = graph_rs.configured()
     files = repository_files(root) if files is None else files
-    if rust:
+    if rust is not None:
         return graph_rs.generate(rust, root, files, ('', *PACKAGES, 'tools/bazel/lanes.bzl'), GenerationError)
     graph = Graph(Evidence(root, files))
     evidence, edges, data = graph.evidence, graph.edges, graph.data

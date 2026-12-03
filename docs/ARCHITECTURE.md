@@ -5254,10 +5254,13 @@ the same node kinds, the same walk order and the same joined string parts. The
 Python code stays the default and the oracle. Set `TESSERA_GRAPH_RS` to the
 absolute path of the release binary and `TESSERA_GRAPH_RS_SHA256` to its
 digest to select Rust. `tools/bazel/graph_rs.py` checks this configuration
-before it lists any file. It refuses a missing or malformed pin, a relative
-path, a link, a file that is not regular and a digest mismatch. It runs a
-private copy of the verified bytes. A nonzero exit or an answer outside the
-schema raises `GraphRsError`; nothing falls back to Python. Python still lists
+before it lists any file, with the loader of the `TESSERA_SRCDEPS_RS` bridge
+(`source_dependencies.pinned_binary`): an absolute, normalized path whose
+every component opens without following a link, a regular file that the caller
+may execute, and bytes that hash to the pin. Those bytes run from a sealed
+`memfd`. A nonzero exit, a reply that is not strict UTF-8 JSON, and an answer
+outside the schema, nested fields included, raise `GraphRsError`; nothing
+falls back to Python. Python still lists
 the files and writes or checks the BUILD files, and `core.check` still decides.
 `tests/test_graph_rs.py` compares the two engines byte for byte on this tree
 and on syntax edge cases. The CI gate does not select Rust. See the [parity and

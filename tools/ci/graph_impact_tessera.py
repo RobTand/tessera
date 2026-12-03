@@ -73,7 +73,7 @@ def inputs(built: graph.Graph):
 def measure_tree(root: Path, files=None) -> dict:
     """The core's measurement of a tree, with Tessera's packages and edge groups."""
     rust = graph_rs.configured()
-    if rust:
+    if rust is not None:
         return graph_rs.measure(rust, root, evidence.repository_files(root) if files is None else files)
     built = graph.Graph(evidence.Evidence(root, files))
     tests, edges, loc, closures = inputs(built)
@@ -106,6 +106,7 @@ def merge_base(root, explicit=None):
 
 def measure_commit(root, commit):
     """The measurement of a commit's tree, read from git without a checkout."""
+    graph_rs.configured()  # A bad engine configuration fails before git reads the tree.
     files = [path for path in _git(root, 'ls-tree', '-r', '--name-only', '-z', commit).split('\0')[:-1]
              if not path.startswith(evidence.SKIPPED) and Path(path).name != 'BUILD.bazel']
     archive = subprocess.run(['git', 'archive', '--format=tar', commit], cwd=root, capture_output=True,

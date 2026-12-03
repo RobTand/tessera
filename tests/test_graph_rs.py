@@ -5,6 +5,7 @@ rust/crates/tessera-graph-rs with the Python implementation, the oracle; they
 need TESSERA_GRAPH_RS and TESSERA_GRAPH_RS_SHA256 set to the release binary.
 """
 import ast
+import errno
 import hashlib
 import importlib
 import json
@@ -15,6 +16,7 @@ from types import SimpleNamespace
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
+BINARY, PIN = 'TESSERA_GRAPH_RS', 'TESSERA_GRAPH_RS_SHA256'
 
 
 @pytest.fixture(scope='module')
@@ -26,15 +28,25 @@ def tools():
                                  ('graph_rs', 'build_files', 'evidence', 'graph_impact_tessera')})
 
 
-def _stub(directory, script):
-    path = directory / 'engine'
-    path.write_text('#!/bin/sh\n' + script)
+def _engine(tmp_path, monkeypatch, script):
+    """A shell script standing in for the engine, selected by both variables; returns its path."""
+    path = tmp_path.resolve() / 'engine'
+    path.write_text('#!/bin/sh\ncat > /dev/null\n' + script)
     path.chmod(0o755)
-    return path, hashlib.sha256(path.read_bytes()).hexdigest()
+    monkeypatch.setenv(BINARY, str(path))
+    monkeypatch.setenv(PIN, hashlib.sha256(path.read_bytes()).hexdigest())
+    return path
+
+
+def _reply(tmp_path, data):
+    """The script line that answers *data*: bytes as given, or the JSON of an object."""
+    reply = tmp_path.resolve() / 'reply'
+    reply.write_bytes(data if isinstance(data, bytes) else json.dumps(data).encode())
+    return f"cat '{reply}'\n"
 
 
 def _answer(command, **fields):
-    return json.dumps({'schema': 'tessera-graph-rs.v1', 'command': command, **fields})
+    return {'schema': 'tessera-graph-rs.v1', 'command': command, **fields}
 
 
 def _figures(**changes):
@@ -48,18 +60,25 @@ def _figures(**changes):
 
 # ---- configuration: checked first, fails closed ----
 
-@pytest.mark.parametrize('environ, message', [
-    ({'TESSERA_GRAPH_RS_SHA256': 'a' * 64}, 'is set but TESSERA_GRAPH_RS is not'),
-    ({'TESSERA_GRAPH_RS': '/opt/engine'}, 'must be the 64-digit'),
-    ({'TESSERA_GRAPH_RS': '/opt/engine', 'TESSERA_GRAPH_RS_SHA256': ''}, 'must be the 64-digit'),
-    ({'TESSERA_GRAPH_RS': '/opt/engine', 'TESSERA_GRAPH_RS_SHA256': 'A' * 64}, 'must be the 64-digit'),
-    ({'TESSERA_GRAPH_RS': '/opt/engine', 'TESSERA_GRAPH_RS_SHA256': 'a' * 63}, 'must be the 64-digit'),
-    ({'TESSERA_GRAPH_RS': 'tessera-graph-rs', 'TESSERA_GRAPH_RS_SHA256': 'a' * 64}, 'absolute path'),
-    ({'TESSERA_GRAPH_RS': 'bin/tessera-graph-rs', 'TESSERA_GRAPH_RS_SHA256': 'a' * 64}, 'absolute path'),
-    ({'TESSERA_GRAPH_RS': '', 'TESSERA_GRAPH_RS_SHA256': 'a' * 64}, 'absolute path'),
-])
-def test_configuration_fails_closed(tools, environ, message):
-    with pytest.raises(tools.graph_rs.GraphRsError, match=message):
+@pytest.mark.parametrize('environ', [
+    {PIN: 'a' * 64},
+    {BINARY: '/opt/engine'},
+    {BINARY: '/opt/engine', PIN: ''},
+    {BINARY: '/opt/engine', PIN: 'A' * 64},
+    {BINARY: '/opt/engine', PIN: 'a' * 63},
+    {BINARY: 'tessera-graph-rs', PIN: 'a' * 64},
+    {BINARY: 'bin/tessera-graph-rs', PIN: 'a' * 64},
+    {BINARY: '', PIN: 'a' * 64},
+    {BINARY: '   ', PIN: 'a' * 64},
+    {BINARY: '//opt/engine', PIN: 'a' * 64},
+    {BINARY: '/opt//engine', PIN: 'a' * 64},
+    {BINARY: '/opt/./engine', PIN: 'a' * 64},
+    {BINARY: '/opt/x/../engine', PIN: 'a' * 64},
+    {BINARY: '/opt/engine/', PIN: 'a' * 64},
+    {BINARY: '/opt/en\0gine', PIN: 'a' * 64},
+], ids=lambda environ: repr(environ))
+def test_configuration_fails_closed(tools, environ):
+    with pytest.raises(tools.graph_rs.GraphRsError, match=f'^{BINARY}: '):
         tools.graph_rs.configured(environ)
 
 
@@ -68,82 +87,153 @@ def test_no_configuration_selects_python(tools):
 
 
 def test_configuration_is_checked_before_the_inventory(tools, tmp_path, monkeypatch):
-    # tmp_path is no checkout: listing its files would fail with a git error first.
-    monkeypatch.setenv('TESSERA_GRAPH_RS', str(tmp_path / 'engine'))
-    monkeypatch.delenv('TESSERA_GRAPH_RS_SHA256', raising=False)
-    with pytest.raises(tools.graph_rs.GraphRsError, match='must be the 64-digit'):
-        tools.build_files.generate(tmp_path)
-    with pytest.raises(tools.graph_rs.GraphRsError, match='must be the 64-digit'):
-        tools.graph_impact_tessera.measure_tree(tmp_path)
+    # tmp_path is no checkout: listing or archiving its files would fail with a git error first.
+    monkeypatch.setenv(BINARY, str(tmp_path / 'engine'))
+    monkeypatch.delenv(PIN, raising=False)
+    for compute in (lambda: tools.build_files.generate(tmp_path), lambda: tools.graph_impact_tessera.measure_tree(tmp_path),
+                    lambda: tools.graph_impact_tessera.measure_commit(tmp_path, 'HEAD')):
+        with pytest.raises(tools.graph_rs.GraphRsError, match=f'^{BINARY}: '):
+            compute()
 
 
-# ---- the binary: a regular file whose bytes match the pin ----
+# ---- the binary: a regular executable file, reached without links, whose bytes match the pin ----
 
-def test_binary_must_be_the_pinned_regular_file(tools, tmp_path):
-    engine, pin = _stub(tmp_path, 'exit 0\n')
-    link = tmp_path / 'link'
-    link.symlink_to(engine)
-    fifo = tmp_path / 'fifo'
-    os.mkfifo(fifo)
-    for path, message in ((link, 'without following links'), (fifo, 'not a regular file'),
-                          (tmp_path, 'not a regular file'), (tmp_path / 'absent', 'cannot open')):
-        with pytest.raises(tools.graph_rs.GraphRsError, match=message):
-            tools.graph_rs.pinned_bytes(path, pin)
-    with pytest.raises(tools.graph_rs.GraphRsError, match='has SHA-256'):
-        tools.graph_rs.pinned_bytes(engine, 'b' * 64)
-    assert tools.graph_rs.pinned_bytes(engine, pin) == engine.read_bytes()
-
-
-def test_the_run_executes_a_private_copy_of_the_verified_bytes(tools, tmp_path):
-    record = tmp_path / 'record'
-    keys = ('', 'tests')
-    engine, pin = _stub(tmp_path, f'cat > /dev/null; stat -c %a "$(dirname "$0")" > {record}; echo "$0" >> {record}\n'
-                                  f"printf '%s' '{_answer('generate', result={'': 'a', 'tests': 'b'})}'\n")
-    outputs = tools.graph_rs.generate((engine, pin), tmp_path, ['x.py'], keys, RuntimeError)
-    assert outputs == {'': 'a', 'tests': 'b'}
-    mode, executed = record.read_text().split()
-    assert mode == '700' and Path(executed) != engine and not Path(executed).exists()
+@pytest.mark.parametrize('fault', ['final link', 'parent link', 'fifo', 'directory', 'missing file',
+                                   'not executable', 'changed after pinning'])
+def test_the_binary_must_be_the_pinned_file(tools, tmp_path, monkeypatch, fault):
+    root = tmp_path.resolve()
+    engine = _engine(root, monkeypatch, _reply(root, _answer('generate', result={'': 'a'})))
+    path = {'final link': root / 'link', 'parent link': root / 'dir/engine', 'fifo': root / 'fifo',
+            'directory': root, 'missing file': root / 'missing'}.get(fault, engine)
+    if fault == 'final link':
+        path.symlink_to(engine)
+    elif fault == 'parent link':
+        (root / 'dir').symlink_to(root)
+    elif fault == 'fifo':
+        os.mkfifo(path)
+    elif fault == 'not executable':
+        engine.chmod(0o644)
+    elif fault == 'changed after pinning':
+        engine.write_text(engine.read_text() + '\n')
+    monkeypatch.setenv(BINARY, str(path))
+    with pytest.raises(tools.graph_rs.GraphRsError, match=f'^{BINARY}: '):
+        tools.build_files.generate(root, files=[])
 
 
-def test_a_pinned_file_that_cannot_run_fails_closed(tools, tmp_path):
-    engine = tmp_path / 'engine'
+def test_the_verified_bytes_run_from_a_sealed_copy(tools, tmp_path, monkeypatch):
+    root = tmp_path.resolve()
+    record = root / 'record'
+    engine = _engine(root, monkeypatch, f'echo "$0" > {record}\n' + _reply(root, _answer('generate', result={'': 'a'})))
+    selected = tools.graph_rs.configured()
+    engine.write_text('#!/bin/sh\nexit 7\n')  # A change after the check does not reach the run.
+    assert tools.graph_rs.generate(selected, root, ['x.py'], ('',), RuntimeError) == {'': 'a'}
+    assert record.read_text().startswith('/proc/self/fd/')
+
+
+def test_a_pinned_file_that_cannot_run_fails_closed(tools, tmp_path, monkeypatch):
+    engine = _engine(tmp_path, monkeypatch, '')
     engine.write_bytes(b'not an executable format')
-    pin = hashlib.sha256(engine.read_bytes()).hexdigest()
-    with pytest.raises(tools.graph_rs.GraphRsError, match='could not run'):
-        tools.graph_rs.measure((engine, pin), tmp_path, [])
+    monkeypatch.setenv(PIN, hashlib.sha256(engine.read_bytes()).hexdigest())
+    with pytest.raises(tools.graph_rs.GraphRsError, match='did not run'):
+        tools.graph_rs.measure(tools.graph_rs.configured(), tmp_path, [])
 
 
-@pytest.mark.parametrize('script, message', [
-    ('exit 3\n', 'exited 3'),
-    ('echo not json\n', 'wrote no JSON object'),
-    ("printf '%s' '[]'\n", 'outside schema'),
-    ("printf '%s' '{\"schema\": \"other\", \"command\": \"measure\", \"result\": {}}'\n", 'outside schema'),
-    (f"printf '%s' '{_answer('generate', result={})}'\n", 'outside schema'),
-    (f"printf '%s' '{_answer('measure', result={}, extra=1)}'\n", 'outside schema'),
-    (f"printf '%s' '{_answer('measure', refusal='no')}'\n", 'other figures'),
-    (f"printf '%s' '{_answer('measure', result=_figures(reach_max=True))}'\n", 'other figures'),
-    (f"printf '%s' '{_answer('measure', result=_figures(u_pct=1))}'\n", 'other figures'),
-    (f"printf '%s' '{_answer('measure', result=_figures(selectors=None))}'\n", 'other figures'),
-    (f"printf '%s' '{_answer('measure', result=_figures(edge_groups={'test_to_test': []}))}'\n", 'other figures'),
-    (f"printf '%s' '{_answer('measure', result=_figures())}'; exit 1\n", 'exited 1'),
-])
-def test_an_answer_outside_the_contract_fails_closed(tools, tmp_path, script, message):
-    engine, pin = _stub(tmp_path, script)
-    with pytest.raises(tools.graph_rs.GraphRsError, match=message):
-        tools.graph_rs.measure((engine, pin), tmp_path, [])
+def test_an_interrupt_while_the_sealed_copy_is_made_leaks_no_descriptor(tools, tmp_path, monkeypatch):
+    _engine(tmp_path, monkeypatch, _reply(tmp_path, _answer('measure', result=_figures())))
+    selected = tools.graph_rs.configured()
+    real_create, real_open, real_close, opened, closes = os.memfd_create, os.open, os.close, {}, []
+
+    def recording_create(name, flags):
+        opened['writable'] = real_create(name, flags)
+        return opened['writable']
+
+    def recording_open(name, flags, *args, **kwargs):
+        descriptor = real_open(name, flags, *args, **kwargs)
+        if str(name).startswith('/proc/self/fd/'):
+            opened['readable'] = descriptor
+        return descriptor
+
+    def interrupting_close(descriptor):
+        closes.append(descriptor)
+        real_close(descriptor)
+        if descriptor == opened.get('writable'):
+            raise KeyboardInterrupt
+    with monkeypatch.context() as patch:
+        patch.setattr(os, 'memfd_create', recording_create)
+        patch.setattr(os, 'open', recording_open)
+        patch.setattr(os, 'close', interrupting_close)
+        with pytest.raises(KeyboardInterrupt):
+            tools.graph_rs.measure(selected, tmp_path, [])
+    assert set(opened) == {'writable', 'readable'}
+    for descriptor in opened.values():
+        with pytest.raises(OSError) as closed:
+            os.fstat(descriptor)
+        assert closed.value.errno == errno.EBADF
+        assert closes.count(descriptor) == 1
 
 
-def test_generate_answers_exactly_the_build_keys(tools, tmp_path):
+# ---- the answer: strict JSON, in the schema, every nested field checked ----
+
+def _bad_answers():
+    figures = json.dumps(_answer('measure', result=_figures()))
+    return {
+        'exit 3': 'exit 3\n',
+        'kill': 'kill -9 $$\n',
+        'not UTF-8': b'\xff',
+        'UTF-16': figures.encode('utf-16'),
+        'not JSON': b'not json',
+        'list': [],
+        'other schema': {'schema': 'other', 'command': 'measure', 'result': _figures()},
+        'other command': _answer('generate', result=_figures()),
+        'extra key': _answer('measure', result=_figures(), extra=1),
+        'refusal': _answer('measure', refusal='no'),
+        'duplicate top key': figures.replace('"schema"', '"command": "measure", "schema"', 1).encode(),
+        'duplicate nested key': figures.replace('"scc_max": 0', '"scc_max": 0, "scc_max": 0').encode(),
+        'NaN': figures.replace('"u_pct": 0.0', '"u_pct": NaN').encode(),
+        'Infinity': figures.replace('"u_pct": 0.0', '"u_pct": Infinity').encode(),
+        '1e400': figures.replace('"u_pct": 0.0', '"u_pct": 1e400').encode(),
+        'lone surrogate value': figures.replace('"scc_members": []', '"scc_members": ["\\ud800"]').encode(),
+        'lone surrogate key': figures.replace('"reach": {}', '"reach": {"\\udc80": []}').encode(),
+        'bool figure': _answer('measure', result=_figures(reach_max=True)),
+        'int percentage': _answer('measure', result=_figures(u_pct=1)),
+        'null selectors': _answer('measure', result=_figures(selectors=None)),
+        'null selector': _answer('measure', result=_figures(selectors={'f': None})),
+        'null edge group': _answer('measure', result=_figures(edge_groups={'test_to_test': None,
+                                                                           'conftest_source': []})),
+        'missing edge group': _answer('measure', result=_figures(edge_groups={'test_to_test': []})),
+        'short edge': _answer('measure', result=_figures(edges=[['a']])),
+        'float LOC': _answer('measure', result=_figures(loc={'m': 1.5})),
+        'int package': _answer('measure', result=_figures(test_packages={'t': 1})),
+        'non-text reach': _answer('measure', result=_figures(reach={'t': [1]})),
+        'non-text component': _answer('measure', result=_figures(components=[[1]])),
+        'missing figure': _answer('measure', result={k: v for k, v in _figures().items() if k != 'loc'}),
+    }
+
+
+@pytest.mark.parametrize('fault', list(_bad_answers()))
+def test_an_answer_outside_the_contract_fails_closed(tools, tmp_path, monkeypatch, fault):
+    answer = _bad_answers()[fault]
+    _engine(tmp_path, monkeypatch, answer if isinstance(answer, str) else _reply(tmp_path, answer))
+    with pytest.raises(tools.graph_rs.GraphRsError, match=f'^{BINARY}: '):
+        tools.graph_impact_tessera.measure_tree(tmp_path, [])
+
+
+def test_a_surrogate_pair_in_an_answer_is_one_character(tools, tmp_path, monkeypatch):
+    figures = json.dumps(_answer('measure', result=_figures(scc_members=['\U0001f600'])))
+    assert '\\ud83d\\ude00' in figures
+    _engine(tmp_path, monkeypatch, _reply(tmp_path, figures.encode()))
+    assert tools.graph_impact_tessera.measure_tree(tmp_path, [])['scc_members'] == ['\U0001f600']
+
+
+def test_generate_answers_exactly_the_build_keys(tools, tmp_path, monkeypatch):
     for result in ({'': 'a'}, {'': 'a', 'tests': 'b', 'extra': 'c'}, {'': 'a', 'tests': 1}):
-        engine, pin = _stub(tmp_path, f"printf '%s' '{_answer('generate', result=result)}'\n")
+        _engine(tmp_path, monkeypatch, _reply(tmp_path, _answer('generate', result=result)))
         with pytest.raises(tools.graph_rs.GraphRsError, match='other BUILD keys'):
-            tools.graph_rs.generate((engine, pin), tmp_path, [], ('', 'tests'), RuntimeError)
+            tools.graph_rs.generate(tools.graph_rs.configured(), tmp_path, [], ('', 'tests'), RuntimeError)
 
 
 def test_a_refusal_is_the_generation_error(tools, tmp_path, monkeypatch):
-    engine, pin = _stub(tmp_path, f"printf '%s' '{_answer('generate', refusal='import cycles: a, b')}'\n")
-    monkeypatch.setenv('TESSERA_GRAPH_RS', str(engine))
-    monkeypatch.setenv('TESSERA_GRAPH_RS_SHA256', pin)
+    _engine(tmp_path, monkeypatch, _reply(tmp_path, _answer('generate', refusal='import cycles: a, b')))
     with pytest.raises(tools.build_files.GenerationError, match='^import cycles: a, b$'):
         tools.build_files.generate(tmp_path, files=[])
 
@@ -334,3 +424,4 @@ def test_rust_parses_this_tree_as_cpython_does(tools, rust):
     trees = tools.graph_rs.run(rust, 'ast', ROOT, files)['result']
     assert trees.keys() == {path for path in files if path.endswith('.py')}
     assert [path for path, dump in trees.items() if dump != _ast_dump((ROOT / path).read_text())] == []
+
