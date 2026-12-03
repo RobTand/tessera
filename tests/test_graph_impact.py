@@ -280,6 +280,107 @@ def test_fanout_is_judged_as_a_count_of_test_to_source_pairs(tessera):
     assert 'tools/hub.py +1' in ' '.join(fanout({'tests/test_a.py': {'tools/hub.py'}, 'tests/test_b.py': {'tools/hub.py'},
                                                  'tests/test_c.py': {'tools/old.py'}}))
 
+_PROMOTION = ('serving/route', 'src/staged')
+
+
+def _stage_graph(core, *extra_edges, missing_peer=None):
+    tests = ('tests/stage', 'tests/route', 'tests/data', 'tests/unrelated')
+    edges = {
+        *((test, 'src/peer') for test in tests if test != missing_peer),
+        *((test, 'tests/conftest') for test in tests),
+        ('tests/stage', 'src/staged'), ('src/staged', 'src/helper'), ('tests/stage', 'src/leaf'),
+        ('tests/route', 'serving/route'), ('tests/unrelated', 'experiments/harness'),
+        ('tests/unrelated', 'src/hub'), ('tools/cli', 'src/hub'), ('src/hub', 'src/wired'),
+        ('tests/unrelated', 'src/staged_other'), *extra_edges,
+    }
+    # The data test reaches the caller without an import. Only blame sees this path.
+    paths = edges | {('tests/data', 'serving/route')}
+    sources = {node for edge in paths for node in edge if not node.startswith('tests/')}
+
+    def reach(start):
+        seen = {start}
+        while more := {b for a, b in paths if a in seen} - seen:
+            seen.update(more)
+        return seen & sources
+
+    graph = core.measure({t: reach(t) for t in tests}, edges, dict.fromkeys(sources, 1),
+                         test_packages={t: t for t in tests})
+    graph['path_edges'] = sorted(paths)
+    graph['edge_groups']['conftest_source'] = [f'tests/conftest -> {p}' for p in sorted(reach('tests/conftest'))]
+    return graph
+
+
+@pytest.mark.parametrize('harness', [False, True], ids=['production', 'experiment-consumer'])
+def test_promote_a_staged_chain_with_a_data_consumer(tessera, harness):
+    core = tessera.core
+    before = [('experiments/harness', 'src/staged')] if harness else []
+    base = _stage_graph(core, *before)
+    head = _stage_graph(core, *before, _PROMOTION, ('src/helper', 'src/new'), ('src/new', 'src/leaf'))
+    options = {'non_production_sources': tessera.non_production_sources(base, head)} if harness else {}
+    baseline = core.baseline_record(base)
+    assert core.compare(base, head, baseline, changed_tests=head['reach'], **options) == []
+    assert core.promoted_sources(base, head, **options) == dict.fromkeys(('src/staged', 'src/helper', 'src/leaf'), 'src')
+    assert core.promoted_sources(None, head, **options) == {}
+    summary = core.summary(base, head, baseline['reach_budget'], **options)
+    fraction = '100%' if harness else '75%'
+    assert f'1 new sources inherit src fan-out {fraction}' in summary
+    assert f'3 staged sources promoted into src fan-out {fraction}' in summary
+
+
+@pytest.mark.parametrize(('bad_edge', 'other_edges', 'promoted'), [
+    (('serving/route', 'src/wired'), (), ()),
+    (('src/hub', 'src/staged'), (), ()),
+    (('tests/unrelated', 'src/staged'), (), ()),
+    (('tests/unrelated', 'src/staged'), (_PROMOTION,), ()),
+    (('src/hub', 'src/helper'), (_PROMOTION,), ('src/staged',)),
+    (('src/staged_other', 'src/staged'), (_PROMOTION,), ()),
+    (('experiments/harness', 'src/staged'), (), ()),
+    (('tests/conftest', 'src/staged'), (_PROMOTION,), ()),
+], ids=['already-wired', 'same-package-hub', 'test', 'extra-test', 'extra-hub',
+        'unrelated-staged', 'experiment-only', 'conftest'])
+def test_promotion_refuses_unrelated_growth(tessera, bad_edge, other_edges, promoted):
+    core = tessera.core
+    base = _stage_graph(core)
+    head = _stage_graph(core, bad_edge, *other_edges)
+    options = {'non_production_sources': {'experiments/harness'}}
+    errors = core.compare(base, head, core.baseline_record(base), **options)
+    edge = ' -> '.join(bad_edge)
+    assert any(e.startswith('existing source fanout grew:') and edge in e for e in errors)
+    assert any(e.startswith('existing test reach grew:') and edge in e for e in errors)
+    if bad_edge[0] == 'tests/conftest':
+        assert f'new conftest_source edge: {edge}' in errors
+    assert core.promoted_sources(base, head, **options) == dict.fromkeys(promoted, 'src')
+
+
+def test_a_single_package_cannot_promote_a_staged_source(tessera):
+    core = tessera.core
+    tests = {'a': {'pkg/used', 'pkg/peer'}, 'b': {'pkg/other', 'pkg/peer'}}
+    edges = {(t, s) for t, sources in tests.items() for s in sources}
+    base = core.measure(tests, edges)
+    head = core.measure({**tests, 'b': tests['b'] | {'pkg/used'}}, edges | {('pkg/other', 'pkg/used')})
+    assert any('pkg/other -> pkg/used' in e for e in core.compare(base, head, core.baseline_record(base)))
+    assert core.promoted_sources(base, head) == {}
+
+
+def test_promoted_sources_give_an_existing_consumer_no_reach_budget(tessera):
+    core = tessera.core
+    base = _stage_graph(core)
+    head = _stage_graph(core, _PROMOTION, ('tests/stage', 'src/wired'))
+    errors = core.compare(base, head, core.baseline_record(base), changed_tests=['tests/stage'])
+    assert any(e.startswith('tests/stage reach 5 exceeds budget 4') for e in errors)
+    assert any(e.startswith('existing source fanout grew: src/wired +1;') for e in errors)
+    assert any(e.startswith('existing test reach grew: tests/stage +1;') for e in errors)
+    assert core.promoted_sources(base, head) == dict.fromkeys(('src/staged', 'src/helper'), 'src')
+
+
+def test_promotion_requires_a_peer_that_reached_every_head_consumer_in_base(tessera):
+    core = tessera.core
+    base = _stage_graph(core, missing_peer='tests/data')
+    head = _stage_graph(core, _PROMOTION, missing_peer='tests/data')
+    assert any('src/staged +2' in e for e in core.compare(base, head, core.baseline_record(base)))
+    assert core.promoted_sources(base, head) == {}
+
+
 _LOADS_A_TOOL = '''import importlib.util
 from pathlib import Path
 
