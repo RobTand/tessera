@@ -1039,9 +1039,10 @@ def tl3b_run(tmp_path, monkeypatch):
     monkeypatch.setenv('TEST_UNDECLARED_OUTPUTS_DIR', str(outputs))
     monkeypatch.setenv('XML_OUTPUT_FILE', str(private / 'junit.xml'))
 
-    def run(source, *options):
+    def run(source, *options, budget=None):
         (project / path).write_text(dedent(source))
-        monkeypatch.setattr(sys, 'argv', ['runner', path, 'bytes', '--budget={"seconds":80,"slow":{}}', *options])
+        limits = {'seconds': 80, 'slow': {}} if budget is None else budget
+        monkeypatch.setattr(sys, 'argv', ['runner', path, 'bytes', '--budget=' + json.dumps(limits), *options])
         return runner.main()
 
     return path, outputs / 'tl3b_outcomes.json', run
@@ -1126,6 +1127,34 @@ def test_tl3b_shard_records_only_selected_nodes(tl3b_run, monkeypatch, index, se
     assert doc['assertion_fidelity'] == 'tl3b_native' and doc['session_complete'] is True
     assert doc['exit_code'] == raw_status and doc['deselected'] == 2 - len(selected)
     assert doc['outcomes'] == {path + '::' + name: 'pass' for name in selected}
+
+
+@pytest.mark.parametrize('scope,first_shard', [
+    ('module', {'test_zulu', 'test_alpha', 'test_a_tie'}),
+    ('package', {'test_middle', 'test_zulu'}),
+    ('session', {'test_middle', 'test_zulu'}),
+])
+def test_shards_balance_whole_components_in_collection_order(tl3b_run, monkeypatch, scope, first_shard):
+    path, receipt, run = tl3b_run
+    source = f"""
+        import pytest
+        @pytest.fixture(scope='{scope}')
+        def shared(): pass
+        def test_zulu(shared): pass
+        def test_middle(): pass
+        def test_alpha(shared): pass
+        def test_z_tie(): pass
+        def test_a_tie(): pass
+    """
+    seconds = {'test_zulu': 6, 'test_middle': 11, 'test_alpha': 6, 'test_z_tie': 7, 'test_a_tie': 7}
+    budget = {'seconds': 80, 'slow': {}, 'node_seconds': {path + '::' + k: v for k, v in seconds.items()}}
+    monkeypatch.setenv('TEST_TOTAL_SHARDS', '2')
+    monkeypatch.setenv('TEST_SHARD_STATUS_FILE', str(receipt.parent / 'shard-status'))
+    expected = [first_shard, seconds.keys() - first_shard]
+    for index in (1, 0, 1):
+        monkeypatch.setenv('TEST_SHARD_INDEX', str(index))
+        assert run(source, budget=budget) == 0
+        assert json.loads(receipt.read_text())['outcomes'] == {path + '::' + n: 'pass' for n in expected[index]}
 
 
 def test_tl3b_collection_failure(tl3b_run):

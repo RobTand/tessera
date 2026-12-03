@@ -11457,7 +11457,11 @@ checks the changes in every PR in the batch. The workflow removes
 `Mergifyio/gha-mergify-ci` and `scopes-upload`, which could fail with HTTP 618
 during CLI downloads.
 
-Bazel and hosted xdist group tests by the module fixtures they request during collection and by their `xdist_group` marks. Fixture groups are local to each file. One mark name joins its tests across files. Independent groups can run on separate shards or workers. Tests without module fixtures or group marks remain independent.
+Bazel and hosted xdist group tests by their module fixture requests and `xdist_group` marks.
+Fixture groups are local to each file. A common mark can join tests across files on hosted xdist.
+The BUILD generator caps each lane's shard count when the source bounds the number of independent components.
+Bazel assigns whole components by decreasing estimated node time when the file has node measurements or slow-node budgets.
+The generator sends the target's per-lane JUnit times from `gate_durations.json` in its budget argument.
 Both runners disable pytest plugin autoload. Bazel loads the collector and timeout plugins. The hosted runner also loads xdist.
 When Bazel requests test outputs, a pytest plugin records the selected nodes for TL3b.
 The runner publishes `test.outputs/tl3b_outcomes.json` before it applies the JUnit and budget rules.
