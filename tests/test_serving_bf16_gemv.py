@@ -528,12 +528,11 @@ def test_rate1_columns_keep_dense_dispatch_across_decode_sizes(monkeypatch):
 
 @requires_cuda
 def test_the_retained_run_descriptor_lives_on_the_host(monkeypatch):
-    """#203: ``runs`` is host-read metadata -- ``ext.window_decode`` moves it
-    to the CPU and reads its scalars through ``.item()`` to build the kernel
-    launches -- so the holder keeps it on CPU from preparation, the way
-    ``fp8_gemv.prepare_fp8_gemv`` already does.  Retaining the repack-device
-    tensor made every materialised forward a synchronous device-to-host copy.
-    Every other retained tensor stays on the device."""
+    """Keep runs on the CPU and the other retained tensors on CUDA (#203).
+
+    window_decode reads runs on the host. Keeping runs on CUDA would make
+    runs.to(torch::kCPU) synchronize each materialised forward.
+    """
     _g, layer, _m, _x, _r = _drive(
         monkeypatch, MODE_STREAMED, q256=1024, with_gemv_reference=True)
     holder = layer.reference_gemv

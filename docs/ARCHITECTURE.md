@@ -424,6 +424,9 @@ The FP32 log-sum-exp output has 32 adjacent heads per token and a row pitch of a
 Caller-owned output buffers must be disjoint from live inputs and from each other.
 A contiguous window GEMV output can occupy gaps between the elements of a strided activation.
 The native decoder also permits output in gaps between entries of a strided run table.
+Before launch, it checks each run's rate, column range, packed word range and vector alignment.
+It checks that all tiles fit in the word buffer and skips empty launches.
+The device traps if a permutation entry falls outside the output columns.
 
 Re-stamped 2026-10-08 for the graph witness rank correction (issue #1062).
 

@@ -578,15 +578,8 @@ def prepare_bf16_gemv(parsed_roles, device=None, *, expected) -> PreparedBf16Gem
         (words, items_1, items_4, perm, ktable, kscale,
          tile_words, urows, wb, rpl, warps, blocks,
          mc1, mc4, rate_one, uniform) = kg._op_args(gemv_unit)
-        # ``runs`` is read on the host only (``decode_typed`` takes its fields
-        # through ``.item()`` and never passes the tensor to the device), so it
-        # is kept on CPU -- the same rule ``fp8_gemv.prepare_fp8_gemv`` states
-        # for its holder.  Retaining the repack-device (CUDA) tensor instead
-        # made every materialised forward (M > GEMV_MAX_M, or M >= 4 over a
-        # rate-1 column) a synchronous device-to-host copy inside
-        # ``ext.window_decode`` (``runs.to(torch::kCPU)``), which CUDA graph
-        # capture cannot record (#203).  The descriptor is static at load;
-        # load is where it is placed.
+        # window_decode reads runs on the host. Keep runs on the CPU at load
+        # time so runs.to(torch::kCPU) needs no synchronous copy during capture (#203).
         tensors = (words, items_1, items_4, perm, ktable, kscale, gemv_unit.rep.runs.cpu())
         meta = (tile_words, urows, wb, rpl, warps, blocks,
                 mc1, mc4, rate_one, uniform, gemv_unit.rep.n_tiles)

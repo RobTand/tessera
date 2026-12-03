@@ -37,6 +37,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <climits>
 #include <cstdint>
 #include <mutex>
 
@@ -421,13 +422,15 @@ __global__ void __launch_bounds__(512, (MT >= 8) ? 1 : 2) window_gemv_kernel(Par
 // Decode: every (row, col) -> the L-bit state -> ``of_state[state]``: the
 // table's grid code (u8, the E4M3 family) or its raw bf16 value (u16, the
 // value family -- the row scale is NOT folded in: it goes to the GEMM epilogue).
+constexpr int DECODE_RPL = TILE_ROWS / WARP_LANES;
+
 template <int L, int R, typename T>
 __global__ void window_decode_kernel(
     const uint32_t* __restrict__ words, long tile_words, int word0, int col0, int ncols,
     const int* __restrict__ perm, const T* __restrict__ of_state,
     int rows, int cols, T* __restrict__ out)
 {
-    constexpr int RPL = 16, CHUNK_WORDS = 16 * R, NB = RPL * R;
+    constexpr int RPL = DECODE_RPL, CHUNK_WORDS = RPL * R, NB = RPL * R;
     constexpr uint32_t MASK = (1u << L) - 1u;
     static_assert(chunk_width_supported(NB), "chunk width");
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nwarps = blockDim.x >> 5;
@@ -449,6 +452,7 @@ __global__ void window_decode_kernel(
     uint32_t up = shfl_up_one(lo);
     const uint32_t prev = (lane == 0) ? p0 : up;
     const int col = perm[col0 + jj];
+    if (static_cast<unsigned>(col) >= static_cast<unsigned>(cols)) device_trap();
 #pragma unroll
     for (int t = 0; t < RPL; ++t) {
         uint32_t state;
@@ -461,27 +465,53 @@ __global__ void window_decode_kernel(
         } else {
             state = (((prev << 16) | lo) >> (R * (RPL - 1 - t))) & MASK;
         }
-        const int row = tile * TILE_ROWS + lane * RPL + t;
-        if (row < rows) out[(long)row * cols + col] = of_state[state];
+        const int64_t row = int64_t(tile) * TILE_ROWS + lane * RPL + t;
+        if (row < rows) out[row * cols + col] = of_state[state];
+    }
+}
+
+using DecodeRuns = torch::TensorAccessor<int, 2>;
+
+void check_decode_runs(DecodeRuns runs, int64_t cols, int n_tiles, int64_t tile_words, int64_t words) {
+    TORCH_CHECK(n_tiles >= 0, "n_tiles must be nonnegative");
+    TORCH_CHECK(tile_words >= 0, "tile_words must be nonnegative");
+    TORCH_CHECK(!n_tiles || tile_words <= words / n_tiles, "n_tiles * tile_words exceeds words");
+    for (int64_t r = 0; r < runs.size(0); ++r) {
+        const auto run = runs[r];
+        const int rate = run[0], col0 = run[1], ncols = run[2], word0 = run[3];
+#define TESSERA_GEMV_MATCH_RATE(R) || rate == R
+        TORCH_CHECK((false TESSERA_GEMV_RATES(TESSERA_GEMV_MATCH_RATE)), "runs[", r, "] rate ", rate, " has no kernel");
+#undef TESSERA_GEMV_MATCH_RATE
+        TORCH_CHECK(col0 >= 0, "runs[", r, "] col0 must be nonnegative");
+        TORCH_CHECK(ncols >= 0 && int64_t(col0) + ncols <= cols, "runs[", r, "] ncols exceeds the column range or is negative");
+        TORCH_CHECK(word0 >= 0, "runs[", r, "] word0 must be nonnegative");
+        const int chunk_words = DECODE_RPL * rate;
+        TORCH_CHECK(!ncols || word0 + int64_t(ncols) * chunk_words <= tile_words,
+                    "runs[", r, "] word0 and ncols exceed tile_words");
+        if (DECODE_RPL * rate == 64 && ncols && n_tiles) {
+            TORCH_CHECK(word0 % 2 == 0, "runs[", r, "] word0 must be even for a uint2 load");
+            TORCH_CHECK(n_tiles == 1 || tile_words % 2 == 0, "tile_words must be even for uint2 loads across tiles");
+        }
     }
 }
 
 template <typename T>
-void decode_typed(const uint32_t* w, long tile_words, int n_tiles, torch::Tensor runs_cpu, torch::Tensor perm,
+void decode_typed(const uint32_t* w, long tile_words, int n_tiles, DecodeRuns runs, torch::Tensor perm,
                   const T* of_state, int rows, int cols, T* out, cudaStream_t stream)
 {
-    for (int r = 0; r < runs_cpu.size(0); ++r) {
-        const int rate = runs_cpu[r][0].item<int>(), col0 = runs_cpu[r][1].item<int>();
-        const int ncols = runs_cpu[r][2].item<int>(), word0 = runs_cpu[r][3].item<int>();
-        const int warps = 8;
-        dim3 grid((ncols + warps - 1) / warps, n_tiles);
+    if (!n_tiles) return;
+    for (int64_t r = 0; r < runs.size(0); ++r) {
+        const auto run = runs[r];
+        const int rate = run[0], col0 = run[1], ncols = run[2], word0 = run[3];
+        if (!ncols) continue;
+        constexpr int warps = 8;
+        dim3 grid(1 + (ncols - 1) / warps, n_tiles);
 #define TESSERA_GEMV_DECODE_CASE(R)                                                    \
     case R: window_decode_kernel<TESSERA_GEMV_WINDOW_BITS, R, T>                       \
                 <<<grid, warps * 32, 0, stream>>>(w, tile_words, word0, col0, ncols,    \
                     perm.data_ptr<int>(), of_state, rows, cols, out); break;
         switch (rate) {
             TESSERA_GEMV_RATES(TESSERA_GEMV_DECODE_CASE)
-            default: TORCH_CHECK(false, "rate ", rate, " has no kernel");
         }
 #undef TESSERA_GEMV_DECODE_CASE
         C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -624,6 +654,12 @@ void require_buffers(const torch::Tensor& out,
         TORCH_CHECK(!t.is_neg(), name, " must not be a negative view");
 }
 
+void check_window_table(const torch::Tensor& table, int window_bits) {
+    TORCH_CHECK(window_bits == TESSERA_GEMV_WINDOW_BITS,
+                "this build instantiates L=", TESSERA_GEMV_WINDOW_BITS, " only");
+    TORCH_CHECK(table.is_cuda() && table.is_contiguous() && table.numel() == (1L << TESSERA_GEMV_WINDOW_BITS));
+}
+
 const uint32_t* checked_words(const torch::Tensor& words) {
     TORCH_CHECK(words.is_cuda() && words.dtype() == torch::kInt32 && words.is_contiguous(),
                 "words must be a contiguous CUDA int32 tensor");
@@ -645,7 +681,7 @@ void window_gemv(
     TORCH_CHECK(x.is_cuda() && x.dtype() == torch::kBFloat16 && x.is_contiguous() && x.dim() == 2);
     TORCH_CHECK(out.is_cuda() && out.dtype() == torch::kFloat32 && out.is_contiguous() && out.dim() == 2);
     TORCH_CHECK(scale.is_cuda() && scale.dtype() == torch::kFloat32 && scale.is_contiguous());
-    TORCH_CHECK(table.is_cuda() && table.is_contiguous() && table.numel() == (1L << window_bits));
+    check_window_table(table, window_bits);
     require_buffers(out, {{"words", words}, {"items", items}, {"perm", perm},
                           {"table", table}, {"scale", scale}, {"x", x}});
     require_alignment(items, alignof(Item), "items");
@@ -664,8 +700,6 @@ void window_gemv(
                 (perm.numel() ? perm.device().str() : std::string("<empty>")));
     const c10::cuda::CUDAGuard guard(device);
     TESSERA_REQUIRE_WARP_LANES(device.index());
-    TORCH_CHECK(window_bits == TESSERA_GEMV_WINDOW_BITS,
-                "this build instantiates L=", TESSERA_GEMV_WINDOW_BITS, " only");
     const int M = (int)x.size(0), K = (int)x.size(1), rows = (int)out.size(1);
     TORCH_CHECK(out.size(0) == M && (perm.numel() == K || perm.numel() == 0) && scale.numel() == rows);
     TORCH_CHECK(M >= 1 && M <= 8);
@@ -719,10 +753,9 @@ void window_decode(
     TORCH_CHECK(perm.is_cuda() && perm.dtype() == torch::kInt32 && perm.is_contiguous()
                     && perm.dim() == 1 && perm.numel() == out.size(1),
                 "perm must be a contiguous CUDA int32 vector with one entry per output column");
-    TORCH_CHECK(of_state.is_cuda() && of_state.is_contiguous() && of_state.numel() == (1L << window_bits));
-    TORCH_CHECK(window_bits == TESSERA_GEMV_WINDOW_BITS,
-                "this build instantiates L=", TESSERA_GEMV_WINDOW_BITS, " only");
-    TORCH_CHECK(runs.dtype() == torch::kInt32 && runs.dim() == 2 && runs.size(1) == 4);
+    check_window_table(of_state, window_bits);
+    TORCH_CHECK(runs.dtype() == torch::kInt32 && runs.dim() == 2 && runs.size(1) == 4,
+                "runs must be an int32 table with four columns");
     require_buffers(out, {{"words", words}, {"runs", runs}, {"perm", perm}, {"of_state", of_state}});
     // Same ownership rule as window_gemv above (issue #241).
     const auto device = words.device();
@@ -733,15 +766,19 @@ void window_decode(
                 of_state.device(), "/", perm.device());
     const c10::cuda::CUDAGuard guard(device);
     TESSERA_REQUIRE_WARP_LANES(device.index());
+    const auto rows = out.size(0), cols = out.size(1);
+    TORCH_CHECK(rows <= INT_MAX && cols <= INT_MAX,
+                "out rows and columns must fit nonnegative int32");
     auto runs_cpu = runs.to(torch::kCPU).contiguous();
-    const int rows = (int)out.size(0), cols = (int)out.size(1);
+    const auto records = runs_cpu.accessor<int, 2>();
+    check_decode_runs(records, cols, n_tiles, tile_words, words.numel());
     auto stream = at::cuda::getCurrentCUDAStream();
     if (of_state.dtype() == torch::kUInt8) {
         TORCH_CHECK(out.dtype() == torch::kUInt8);
-        decode_typed<uint8_t>(w, tile_words, n_tiles, runs_cpu, perm, of_state.data_ptr<uint8_t>(), rows, cols, out.data_ptr<uint8_t>(), stream);
+        decode_typed<uint8_t>(w, tile_words, n_tiles, records, perm, of_state.data_ptr<uint8_t>(), rows, cols, out.data_ptr<uint8_t>(), stream);
     } else if (of_state.dtype() == torch::kBFloat16) {
         TORCH_CHECK(out.dtype() == torch::kBFloat16);
-        decode_typed<uint16_t>(w, tile_words, n_tiles, runs_cpu, perm, reinterpret_cast<const uint16_t*>(of_state.data_ptr()), rows, cols, reinterpret_cast<uint16_t*>(out.data_ptr()), stream);
+        decode_typed<uint16_t>(w, tile_words, n_tiles, records, perm, reinterpret_cast<const uint16_t*>(of_state.data_ptr()), rows, cols, reinterpret_cast<uint16_t*>(out.data_ptr()), stream);
     } else {
         TORCH_CHECK(false, "of_state must be u8 codes or bf16 values");
     }
