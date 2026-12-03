@@ -273,6 +273,8 @@ _census_engine = None
 def register_census_engine(engine) -> None:
     """Route the census through ``engine``; ``None`` restores the Python loop."""
     global _census_engine
+    if engine is not None and not callable(engine):
+        raise TypeError(f"a census engine is a callable or None, not {type(engine).__name__}: {engine!r}")
     _census_engine = engine
 
 
@@ -282,7 +284,8 @@ def _group_ordinals(clip_exponent: int) -> bytes:
     A registered engine answers first; this loop is the reference and the
     differential oracle.
     """
-    native = None if _census_engine is None else _census_engine(clip_exponent)
+    engine = _census_engine  # read once: a concurrent register cannot split the test from the call
+    native = None if engine is None else engine(clip_exponent)
     if native is not None:
         return native
     return bytes(

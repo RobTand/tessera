@@ -286,6 +286,13 @@ def test_the_first_load_runs_under_the_lock(fresh, tmp_path, monkeypatch):
     assert held == [True]
 
 
+@pytest.mark.parametrize("engine", [False, 0, "scale_classes", b""])
+def test_only_a_callable_or_none_registers(fresh, engine):
+    with pytest.raises(TypeError, match="a census engine is a callable or None"):
+        scale_codec.register_census_engine(engine)
+    assert scale_codec._census_engine is None
+
+
 def test_nothing_reaches_the_engine_until_enable(fresh, monkeypatch):
     """``scale_codec`` holds a hook, not an import: a configured library is inert until registered."""
     monkeypatch.setattr(_wire_rs, "scale_classes", lambda clip: pytest.fail("engine reached without enable()"))
