@@ -2,20 +2,22 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from math import ceil
 from typing import Literal
 
 import numpy as np
 import torch
 
 from .errors import GrammarError
+from .fragment_rates import (
+    FRAGMENT_RATES,
+    FRAGMENT_WINDOW as _WINDOW,
+    history_lanes as _history_lanes,
+)
 
 __all__ = ["FRAGMENT_RATES", "history_lanes", "FragmentWire", "repack_codes", "decode_fragment"]
 
-FRAGMENT_RATES = (2, 3, 4, 5)
 _TILE_ROWS = 128
 KSTEP = 32
-_WINDOW = 14
 
 
 def history_lanes(rate: int) -> int:
@@ -24,9 +26,10 @@ def history_lanes(rate: int) -> int:
     Four lanes hold two rows. R5 needs one such group. The eight-lane minimum
     gives R5 the same four-row history layout as R3 and R4.
     """
-    if rate not in FRAGMENT_RATES:
-        raise GrammarError(f"unsupported fragment rate {rate}, expected one of {FRAGMENT_RATES}")
-    return max(8, 4 * ceil((_WINDOW - rate) / (2 * rate)))
+    try:
+        return _history_lanes(rate)
+    except ValueError as exc:
+        raise GrammarError(str(exc)) from None
 
 
 @dataclass(frozen=True)
