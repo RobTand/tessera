@@ -23,6 +23,7 @@ import torch
 
 from ..compact_prep import prepare_span2_compact
 from ..errors import GrammarError
+from ..tensor_storage import require_physical
 from ..kernel_a4 import (A4Unit, A4UnitStack, a4_quantize_activation,
                          a4_span2_gemm, a4_span2_grouped_gemm)
 
@@ -113,8 +114,7 @@ class A4ExpertAxis:
     """
 
     #: The stacked tensor fields ``A4UnitStack`` reads, in its own order.
-    _FIELDS = ("select", "label", "point", "nibbles", "lut_bytes", "label_lut",
-               "code_nibbles")
+    _FIELDS = A4UnitStack.PLANE_FIELDS
 
     def __init__(self, experts: int):
         if experts < 1:
@@ -123,7 +123,6 @@ class A4ExpertAxis:
         self._planes: "dict | None" = None
         self._globals: "torch.Tensor | None" = None
         self._filled: "set[int]" = set()
-        self._layout = None
         self._meta = None
 
     def bind_geometry(self, rows: int, cols: int, rate: int, arity: int,
@@ -200,6 +199,7 @@ class A4ExpertAxis:
         plane = (self._planes or {}).get("lut_bytes")
         if plane is None:
             raise GrammarError("lut_bytes was never written for this axis")
+        require_physical(lut_bytes=table)
         slot = plane[expert].view(torch.uint8)
         if slot.numel() != table.numel():
             raise GrammarError(
@@ -219,26 +219,6 @@ class A4ExpertAxis:
             raise GrammarError(f"expert {expert} was placed twice")
         self._filled.add(expert)
 
-    def _layout_of(self, unit: A4Unit) -> tuple:
-        return (
-            (unit.rows, unit.cols, unit.rate, unit.arity, unit.memory, unit.half),
-            tuple((field, tuple(getattr(unit, field).shape),
-                   str(getattr(unit, field).dtype)) for field in self._FIELDS),
-        )
-
-    def _alloc(self, unit: A4Unit) -> None:
-        planes = {}
-        for field in self._FIELDS:
-            tensor = getattr(unit, field)
-            planes[field] = torch.empty((self.experts, *tensor.shape),
-                                        dtype=tensor.dtype, device=tensor.device)
-        self._planes = planes
-        self._globals = torch.empty(self.experts, dtype=torch.float32,
-                                    device=unit.select.device)
-        self._layout = self._layout_of(unit)
-        self._meta = (unit.rows, unit.cols, unit.rate, unit.arity, unit.memory,
-                      unit.half)
-
     def put(self, expert: int, unit: A4Unit) -> None:
         """Copy a prepared unit into its slot (the allocating-path adapter).
 
@@ -251,21 +231,16 @@ class A4ExpertAxis:
                 f"expert {expert} is outside the axis's {self.experts}")
         if expert in self._filled:
             raise GrammarError(f"expert {expert} was placed twice")
+        planes = A4UnitStack.checked_planes(unit)
         self.bind_geometry(unit.rows, unit.cols, unit.rate, unit.arity,
                            unit.memory, unit.half)
-        if self._layout is not None and self._layout_of(unit) != self._layout:
-            raise GrammarError(
-                f"expert {expert}: the prepared layout differs from the first "
-                "expert's; one grouped launch takes one layout per axis")
-        for field in self._FIELDS:
-            tensor = getattr(unit, field)
-            slot = self.destination(expert, field, tensor.numel(), tensor.dtype,
-                                    tensor.device, shape=tensor.shape)
-            slot.copy_(tensor)
+        slots = {field: self.destination(expert, field, tensor.numel(), tensor.dtype,
+                                         tensor.device, shape=tensor.shape)
+                 for field, tensor in planes.items()}
+        for field, tensor in planes.items():
+            slots[field].copy_(tensor)
         self.set_global(expert, unit.global_scale)
         self.mark_filled(expert)
-        if self._layout is None:
-            self._layout = self._layout_of(unit)
 
     def finish(self) -> A4UnitStack:
         missing = [index for index in range(self.experts)
@@ -281,7 +256,6 @@ class A4ExpertAxis:
         self._planes = None
         self._globals = None
         self._filled = set()
-        self._layout = None
         self._meta = None
         return stack
 
