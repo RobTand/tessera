@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import ast
 import ctypes
+import errno
 import fcntl
 import hashlib
 import json
@@ -1335,8 +1336,20 @@ def _execute_bit(status):
 
 
 # linux/memfd.h and linux/fcntl.h; CPython 3.12 builds can lack os.memfd_create and the F_SEAL names.
-_MFD_FLAGS = 0x1 | 0x2 | 0x10  # MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_EXEC
+_MFD_EXEC = 0x10
+_MFD_FLAGS = 0x1 | 0x2 | _MFD_EXEC  # MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_EXEC
 _F_ADD_SEALS, _SEALS = 1033, 0x1 | 0x2 | 0x4 | 0x8  # F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE
+
+
+def _memfd(flags):
+    if hasattr(os, "memfd_create"):
+        return os.memfd_create("tessera-pinned-binary", flags)
+    create = ctypes.CDLL(None, use_errno=True).memfd_create
+    create.argtypes, create.restype = (ctypes.c_char_p, ctypes.c_uint), ctypes.c_int
+    descriptor = create(b"tessera-pinned-binary", flags)
+    if descriptor < 0:
+        raise OSError(ctypes.get_errno(), "memfd_create failed")
+    return descriptor
 
 
 def _sealed(content):
@@ -1346,14 +1359,13 @@ def _sealed(content):
     reach the process. The writable descriptor is closed before the copy runs,
     because the kernel refuses to execute a file that is open for writing.
     """
-    if hasattr(os, "memfd_create"):
-        writable = os.memfd_create("tessera-srcdeps-rs", _MFD_FLAGS)
-    else:
-        create = ctypes.CDLL(None, use_errno=True).memfd_create
-        create.argtypes, create.restype = (ctypes.c_char_p, ctypes.c_uint), ctypes.c_int
-        writable = create(b"tessera-srcdeps-rs", _MFD_FLAGS)
-        if writable < 0:
-            raise OSError(ctypes.get_errno(), "memfd_create failed")
+    try:
+        writable = _memfd(_MFD_FLAGS)
+    except OSError as error:
+        # Before Linux 6.3 MFD_EXEC is unknown (EINVAL), and every memfd is executable.
+        if error.errno != errno.EINVAL:
+            raise
+        writable = _memfd(_MFD_FLAGS & ~_MFD_EXEC)
     readable = -1
     try:
         with os.fdopen(writable, "wb", closefd=False) as copy:

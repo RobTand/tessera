@@ -1846,3 +1846,17 @@ def test_an_interrupt_while_the_writable_copy_closes_leaks_no_descriptor(monkeyp
             os.fstat(descriptor)
         assert closed.value.errno == errno.EBADF
         assert closes.count(descriptor) == 1
+
+
+def test_the_sealed_copy_runs_on_a_kernel_without_mfd_exec(monkeypatch):
+    """Before Linux 6.3, memfd_create refuses MFD_EXEC with EINVAL and every memfd is executable."""
+    import tessera._dev.source_dependencies as dependencies
+    real_create = os.memfd_create
+
+    def old_kernel_create(name, flags):
+        if flags & dependencies._MFD_EXEC:
+            raise OSError(errno.EINVAL, "Invalid argument")
+        return real_create(name, flags)
+    monkeypatch.setattr(os, "memfd_create", old_kernel_create)
+    process = run_pinned(b"#!/bin/sh\necho sealed\n", RUST_SCANNER, (), b"")
+    assert (process.returncode, process.stdout) == (0, b"sealed\n")
