@@ -609,6 +609,41 @@ It is not numerical, native or serving qualification; those `*_qualification_inh
 Derived (inherited) timing, and tables without v3 scoped semantics, publish `menu_admitted` false.
 Held, failed, unsupported and pending results keep their refusal status and carry no `menu_admitted` key.
 
+## Opt-in Rust wire engine (tessera-wire-rs, #2255)
+
+`rust/crates/tessera-wire-rs` is a standalone crate (empty `[workspace]`, committed `Cargo.lock`, no dependencies).
+It builds a cdylib with a C ABI. `tessera._wire_rs` loads it with `ctypes`. The Python modules stay the default, the
+fallback and the differential oracle (`tests/test_wire_rs_parity.py`). No wire byte, plane layout or digest changes,
+and no public API changes.
+
+The engine serves only the bulk paths that beat CPython across `ctypes` on the CI executor
+(`docs/measurements/2026-12-03-tessera-wire-rs-benchmark.md`):
+- `scale_codec.classification_census` and `legal_set_digest`: the class of all 65,536 S6b words.
+- `layout`'s BODY bit sums, which `build_plane_extents`, `build_terminal_extent` and `calculator.terminal_rate` use.
+
+These stay in Python, with the receipt in the same file:
+- Every SHA-256 path: `container.parse`, `serialize` and `verify_plane_region`, `canonical.digest`, and the plane
+  hashes in `layout.build_planes`. `hashlib` (OpenSSL) hashes faster than `ring` and `sha2` on the executor, which has
+  no SHA extensions. A native batch verifier would be slower.
+- `canonical.encode_uint`/`decode_uint`, `trellis.body_bits` and `replayable_codes`: one call costs less than, or
+  about the same as, the `ctypes` call floor.
+
+**Selection.** `TESSERA_WIRE_ENGINE` is `auto` (default), `python` or `rust`. `TESSERA_WIRE_RS_LIB` is the absolute
+path of the library, and `TESSERA_WIRE_RS_SHA256` is its pinned digest. Each hooked call reads the configuration
+before it examines its input. A configuration fault raises `_wire_rs.WireEngineError`: an unknown mode, `rust`
+without a library, a library without a well-formed pin, a pin without a library, a relative path, a symlink, a
+non-regular file, a digest mismatch, bytes that do not load, a wrong ABI, or a configuration that changed after the
+first call in the process. The loader reads the file once through an `O_NOFOLLOW` descriptor, hashes it, and
+`dlopen`s a copy of the verified bytes from a new `0o700` directory. `WireEngineError` is not a `TesseraError`, so a
+loader that catches domain refusals cannot absorb it.
+
+**Parity contract.** For an input outside the engine's exact domain (not exact `int`, outside `int32`/`int64`, a sum
+that leaves `i64`), or where the engine reports that the reference raises, the bridge returns `None` and the Python
+reference runs and raises with its own message. Every other engine status (bad argument, caught panic) raises
+`WireEngineError`. Each `extern "C"` function runs inside `catch_unwind` and checks null, alignment, extent and
+output aliasing. The parity tests run in every pytest session. They count what the engine served: 0 when no library
+is set, and every in-domain case when one is.
+
 ## Experimental multi-term NVFP4 projection
 
 `tessera.multi_term_nvfp4` packs one to four activation terms into a Blackwell 16-row MMA tile.

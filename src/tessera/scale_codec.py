@@ -37,10 +37,12 @@ not take a clip at all, so its clip-independence is structural.
 from __future__ import annotations
 
 import hashlib
+from collections import Counter
 from dataclasses import dataclass
 from enum import Enum
 from fractions import Fraction
 
+from . import _wire_rs as _rs
 from .errors import ScaleCodecError
 from .exact import require_index
 from .fp8 import (
@@ -261,18 +263,38 @@ def classify_group(base: int, refinement: int, clip_exponent: int = 0) -> GroupC
     )
 
 
+def _group_ordinals(clip_exponent: int) -> bytes:
+    """Each of the 65,536 words' class ordinal, in ascending ``(base, refinement)`` order.
+
+    The Rust engine (``_wire_rs``) answers when one is configured; this loop
+    is the reference and the differential oracle.
+    """
+    native = _rs.scale_classes(clip_exponent)
+    if native is not None:
+        return native
+    return bytes(
+        _ORDINALS[classify_group(base, refinement, clip_exponent)]
+        for base in range(256)
+        for refinement in range(256)
+    )
+
+
+_ORDINALS = {
+    GroupClass.ILLEGAL: 0,
+    GroupClass.LEGAL_CANONICAL: 1,
+    GroupClass.LEGAL_NONCANONICAL: 2,
+}
+_CLASSES = {ordinal: cls for cls, ordinal in _ORDINALS.items()}
+
+
 def classification_census(clip_exponent: int = 0) -> dict[str, int]:
     """Count every one of the 65,536 words by class.
 
     The full word space is 256 base bytes * 256 refinement bytes; this is the
     exhaustive classification the S6b test obligation names.
     """
-    census: dict[str, int] = {}
-    for base in range(256):
-        for refinement in range(256):
-            key = classify_group(base, refinement, clip_exponent).value
-            census[key] = census.get(key, 0) + 1
-    return census
+    counts = Counter(_group_ordinals(clip_exponent))
+    return {_CLASSES[ordinal].value: count for ordinal, count in counts.items()}
 
 
 def legal_set_digest(clip_exponent: int = 0) -> str:
@@ -281,13 +303,4 @@ def legal_set_digest(clip_exponent: int = 0) -> str:
     The digest domain is integers only: for each word in ascending
     ``(base, refinement)`` order, one byte carrying the group class ordinal.
     """
-    ordinals = {
-        GroupClass.ILLEGAL: 0,
-        GroupClass.LEGAL_CANONICAL: 1,
-        GroupClass.LEGAL_NONCANONICAL: 2,
-    }
-    buffer = bytearray()
-    for base in range(256):
-        for refinement in range(256):
-            buffer.append(ordinals[classify_group(base, refinement, clip_exponent)])
-    return hashlib.sha256(bytes(buffer)).hexdigest()
+    return hashlib.sha256(_group_ordinals(clip_exponent)).hexdigest()

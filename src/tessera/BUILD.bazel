@@ -76,6 +76,13 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "_wire_rs",
+    srcs = [
+        "_wire_rs.py",
+    ],
+)
+
+ts_py_library(
     name = "activation_source",
     srcs = [
         "activation_source.py",
@@ -793,6 +800,7 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
+        ":_wire_rs",
         ":errors",
         ":exact",
         ":grammar",
@@ -1423,6 +1431,7 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
+        ":_wire_rs",
         ":errors",
         ":exact",
         ":fp8",

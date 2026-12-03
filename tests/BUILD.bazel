@@ -3008,6 +3008,7 @@ ts_py_library(
         "test_wire.py",
         "test_wire_device_unpack.py",
         "test_wire_packed_uniform.py",
+        "test_wire_rs_parity.py",
         "test_wire_unpack_memory.py",
         "ts5_census_check_support.py",
         "vllm_stub_support.py",
@@ -10504,6 +10505,7 @@ ts_py_library(
     data = [
         "//src/tessera:__init__.py",
         "//src/tessera:_encode_tables.py",
+        "//src/tessera:_wire_rs.py",
         "//src/tessera:activation_source.py",
         "//src/tessera:alphabet.py",
         "//src/tessera:bf16_route.py",
@@ -11291,6 +11293,7 @@ ts_py_library(
         "test_wire.py",
         "test_wire_device_unpack.py",
         "test_wire_packed_uniform.py",
+        "test_wire_rs_parity.py",
         "test_wire_unpack_memory.py",
         "ts5_census_check_support.py",
         "vllm_stub_support.py",
@@ -30157,6 +30160,42 @@ ts_py_library(
         "//src/tessera:__init__",
         "//src/tessera:errors",
         "//src/tessera:wire",
+    ],
+)
+
+ts_py_test(
+    name = "test_wire_rs_parity",
+    path = "tests/test_wire_rs_parity.py",
+    library = ":test_wire_rs_parity_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_wire_rs_parity.bytes",
+    path = "tests/test_wire_rs_parity.py",
+    library = ":test_wire_rs_parity_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_wire_rs_parity_lib",
+    srcs = [
+        "test_wire_rs_parity.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:_wire_rs",
+        "//src/tessera:calculator",
+        "//src/tessera:scale_codec",
+        "//src/tessera:trellis",
     ],
 )
 

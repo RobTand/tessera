@@ -1,0 +1,20 @@
+[package]
+name = "tessera-wire-rs"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Native bulk paths of the Tessera wire: S6b scale census, BODY bit sums, region digests"
+license-file = "../../../LICENSE"
+publish = false
+
+# A standalone crate: no root rust/Cargo.toml owns it.
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"

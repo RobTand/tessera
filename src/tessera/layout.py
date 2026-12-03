@@ -37,6 +37,7 @@ import hashlib
 from dataclasses import dataclass, replace
 from fractions import Fraction
 
+from . import _wire_rs as _rs
 from .errors import GrammarError, PlaneLayoutError
 from .exact import bits_to_bytes
 from .grammar import (
@@ -174,7 +175,7 @@ def _counts_for(
     if kind is PlaneKind.BODY:
         # ``span * R + span - 1`` bits per super-symbol (``trellis.body_bits``);
         # at span 1 that is ``R * steps`` per column, the count it always was.
-        return sum(_body_bits(rate, steps, span) for rate in rates)
+        return _body_bits_total(rates, steps, span)
     if kind is PlaneKind.SCALE_BASE:
         if spec is not None and not spec.with_scale_base:
             return 0
@@ -233,6 +234,12 @@ def _counts_for(
     raise GrammarError(f"unhandled plane kind {kind}")
 
 
+def _body_bits_total(rates: "tuple[int, ...]", steps: int, span: int) -> int:
+    """BODY bits of ``rates``' columns; the Rust engine answers when configured."""
+    native = _rs.body_bits_sum(rates, steps, span)
+    return sum(_body_bits(rate, steps, span) for rate in rates) if native is None else native
+
+
 def _superblock_counts(
     kind: PlaneKind,
     geometry: Geometry,
@@ -260,7 +267,7 @@ def _superblock_counts(
     for index in range(superblocks):
         window = slice(index * superblock, (index + 1) * superblock)
         if kind is PlaneKind.BODY:
-            counts.append(sum(_body_bits(rate, steps, span) for rate in rates[window]))
+            counts.append(_body_bits_total(rates[window], steps, span))
         elif spec is None:
             counts.append(
                 sum(completion_capacity(rate, cap) for rate in rates[window]) * steps
