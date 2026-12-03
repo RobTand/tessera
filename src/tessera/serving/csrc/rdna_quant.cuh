@@ -2,6 +2,8 @@
 
 #include "rdna_wmma.cuh"
 
+#include <cstdio>
+
 namespace tessera::rdna {
 
 // Clamp infinity to 448. Preserve the sign of zero and NaN.
@@ -38,6 +40,26 @@ TESSERA_RDNA_HD inline float divide_rn(float x, float y) {
     return x / y;
 }
 
+TESSERA_RDNA_HD inline float two_term_row_scale(float peak) {
+    return divide_rn(peak, 448.f);
+}
+
+TESSERA_RDNA_HD inline uint8_t two_term_encode(float x, float scale) {
+    return f32_to_ocp_e4m3fn_rne(scale == 0.f ? x : divide_rn(x, scale));
+}
+
+TESSERA_RDNA_HD inline float two_term_residual(float x, uint8_t code, float scale) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return __fsub_rn(x, __fmul_rn(e4m3fn_byte_to_f32(code), scale));
+#else
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    const volatile float decoded = e4m3fn_byte_to_f32(code) * scale;
+    return x - decoded;
+#endif
+}
+
 TESSERA_RDNA_HD inline uint8_t group16_scale_byte(float amax, float global_scale) {
     return f32_to_ue4m3_rne(divide_rn(amax, 6.f) * global_scale);
 }
@@ -50,6 +72,103 @@ TESSERA_RDNA_HD inline uint8_t group16_code(float x, uint8_t scale_byte, float g
 
 #if defined(__HIPCC__)
 constexpr int quant_threads = 256;
+constexpr int two_term_cached_columns = 48 * 1024 / sizeof(float);
+
+template<class T, int n>
+struct alignas(sizeof(T) * n) Pack { T value[n]; };
+
+__device__ __forceinline__ uint32_t wave32_max_bits(uint32_t value) {
+    #pragma unroll
+    for (int delta = 16; delta; delta /= 2)
+        value = max(value, __shfl_xor(value, delta, 32));
+    return value;
+}
+
+__device__ __forceinline__ float reduce_two_term_scale(uint32_t bits) {
+    constexpr int waves = quant_threads / 32;
+    __shared__ uint32_t maxima[waves];
+    __shared__ float scale;
+    int lane = threadIdx.x;
+    bits = wave32_max_bits(bits);
+    if (lane % 32 == 0) maxima[lane / 32] = bits;
+    __syncthreads();
+    if (lane < 32) {
+        float peak = __uint_as_float(wave32_max_bits(lane < waves ? maxima[lane] : 0));
+        if (!lane) {
+            if (!isfinite(peak)) {
+                printf("expected finite FP32 activations and residuals\n");
+                __builtin_trap();
+            }
+            scale = two_term_row_scale(peak);
+        }
+    }
+    __syncthreads();
+    return scale;
+}
+
+template<class T>
+__device__ __forceinline__ float two_term_value(T value, unsigned sign) {
+    return __uint_as_float(__float_as_uint(float(value)) ^ sign);
+}
+
+template<class T, int n, bool cached>
+__global__ __launch_bounds__(quant_threads)
+void rdna_e4m3_two_term_kernel(const T* x, int64_t rows, int64_t width, int64_t output_rows,
+                             uint8_t* codes, float* scales, unsigned sign) {
+    extern __shared__ float buffer[];
+    const int64_t row = blockIdx.x, packs = width / n;
+    auto hi = reinterpret_cast<Pack<uint8_t, n>*>(codes + row * width);
+    auto lo = reinterpret_cast<Pack<uint8_t, n>*>(codes + (output_rows + row) * width);
+    if (row == rows) {
+        for (int64_t g = threadIdx.x; g < packs; g += quant_threads) hi[g] = lo[g] = {};
+        return;
+    }
+
+    const auto input = reinterpret_cast<const Pack<T, n>*>(x + row * width);
+    uint32_t peak = 0;
+    for (int64_t g = threadIdx.x; g < packs; g += quant_threads) {
+        const auto v = input[g];
+        #pragma unroll
+        for (int i = 0; i < n; ++i) {
+            float a = two_term_value(v.value[i], sign);
+            if constexpr (cached) buffer[g * n + i] = a;
+            // Nonfinite magnitudes sort above every finite FP32 bit pattern.
+            peak = max(peak, __float_as_uint(fabsf(a)));
+        }
+    }
+    float sh = reduce_two_term_scale(peak);
+    peak = 0;
+    for (int64_t g = threadIdx.x; g < packs; g += quant_threads) {
+        Pack<T, n> v;
+        if constexpr (!cached) v = input[g];
+        Pack<uint8_t, n> q;
+        #pragma unroll
+        for (int i = 0; i < n; ++i) {
+            float a = cached ? buffer[g * n + i] : two_term_value(v.value[i], sign);
+            q.value[i] = two_term_encode(a, sh);
+            float r = two_term_residual(a, q.value[i], sh);
+            if constexpr (cached) buffer[g * n + i] = r;
+            peak = max(peak, __float_as_uint(fabsf(r)));
+        }
+        hi[g] = q;
+    }
+    float sl = reduce_two_term_scale(peak);
+    for (int64_t g = threadIdx.x; g < packs; g += quant_threads) {
+        Pack<T, n> v;
+        Pack<uint8_t, n> q;
+        if constexpr (!cached) { v = input[g]; q = hi[g]; }
+        #pragma unroll
+        for (int i = 0; i < n; ++i) {
+            float r = cached ? buffer[g * n + i] : two_term_residual(two_term_value(v.value[i], sign), q.value[i], sh);
+            q.value[i] = two_term_encode(r, sl);
+        }
+        lo[g] = q;
+    }
+    if (!threadIdx.x) {
+        scales[row] = sh;
+        scales[rows + row] = sl;
+    }
+}
 
 // A vector spans eight adjacent 16-bit inputs. Offset rows keep the scalar lane order.
 using Half8 = uint16_t __attribute__((ext_vector_type(8)));
