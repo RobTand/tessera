@@ -282,6 +282,31 @@ def test_fused_graph_parity(rd):
         got = dense(single, x[:m], s[:m], output_global=1.75, limit=2.125)
         want = quant(rd.dense_gate_up(single, x[:m], s[:m], limit=2.125), 1.75)
         assert all(a.dtype == torch.uint8 and torch.equal(a, b) for a, b in zip(got, want, strict=True))
+        if m == 4:
+            # Row 1 carries s[1, 0] = 0x7f (all-NaN output groups): scale 0x7f and E2M1 nibble 7 everywhere.
+            assert (got[1][1] == 0x7F).all() and (got[0][1] == 0x77).all()
+    # Mixed NaN + finite group in fused GateQuant (single output column n=3 has NaN weight scale),
+    # covering both single-slice producer write_quant<1> (G=8) and Split-K reducer write_quant<4> (G=32).
+    from tessera.lane_planes import pack_scale_nibbles
+    for g_steps in (8, 32):
+        u_base, _, _ = sample((4,) * g_steps, n=80, l=12)
+        mixed_idx = torch.zeros((80, g_steps), dtype=torch.int64)
+        mixed_idx[3, 0] = 1
+        mixed_lut = torch.full((16,), 0x38, dtype=torch.uint8)
+        mixed_unit = replace(u_base, scale_plane=pack_scale_nibbles(mixed_idx, 80, 16 * g_steps),
+                             scale_lut=mixed_lut)
+        mixed_wire = rd.repack_a4_stack([(mixed_unit, mixed_unit)]).to("cuda")
+        # Fault-inject one NaN scale byte on device (repack_a4_stack rightly refuses non-finite weight LUTs).
+        mixed_wire.scale_lut[0, 0, 1] = 0x7F
+        x_g = x[:4, :8 * g_steps].contiguous()
+        s_fin = torch.full((4, g_steps), 0x38, dtype=torch.uint8, device="cuda")
+        gate_mixed = rd.dense_gate_up(mixed_wire, x_g, s_fin, limit=2.125)
+        assert gate_mixed[:, 3].isnan().all() and gate_mixed[:, :3].isfinite().all() and gate_mixed[:, 4:16].isfinite().all()
+        got_mixed = dense(mixed_wire, x_g, s_fin, output_global=1.75, limit=2.125)
+        want_mixed = quant(gate_mixed, 1.75)
+        assert all(torch.equal(a, b) for a, b in zip(got_mixed, want_mixed, strict=True))
+        assert (got_mixed[1][:, 0] > 0).all() and (got_mixed[1][:, 0] < 0x7F).all()
+        assert ((got_mixed[0][:, 1] >> 4) == 7).all()
 
     def project():
         r = rd.route(ids, rw, len(experts))

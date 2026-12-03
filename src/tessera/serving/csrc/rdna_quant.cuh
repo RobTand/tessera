@@ -20,17 +20,30 @@ TESSERA_RDNA_HD inline uint8_t f32_to_ocp_e4m3fn_rne(float y) {
     return ((bits >> 24) & 128u) | select_bits(mag > 0x7f800000u, 127u, code);
 }
 
+TESSERA_RDNA_HD inline bool is_nan_f32(float x) {
+    return (__builtin_bit_cast(uint32_t, x) & 0x7fffffffu) > 0x7f800000u;
+}
+
+// IEEE maxNum over non-negative magnitudes, ignoring both qNaN and sNaN when paired with a non-NaN.
+TESSERA_RDNA_HD inline float nan_ignoring_max(float x, float y) {
+    return is_nan_f32(x) ? y : (is_nan_f32(y) ? x : (x > y ? x : y));
+}
+
 TESSERA_RDNA_HD inline uint8_t f32_to_e2m1_rne(float y) {
     uint32_t bits = __builtin_bit_cast(uint32_t, y);
-    float a = __builtin_bit_cast(float, uint32_t(bits & 0x7fffffffu));
-    // Include each midpoint whose upper code is even. E2M1 has no NaN code.
+    uint32_t mag = bits & 0x7fffffffu;
+    // E2M1 has no NaN code; match PTX cvt.rn.satfinite.e2m1x2.f32 (vLLM scaled_fp4_quant) -> 7 (+6.0).
+    if (mag > 0x7f800000u) return 7u;
+    float a = __builtin_bit_cast(float, mag);
+    // Include each midpoint whose upper code is even.
     unsigned code = (a > .25f) + (a >= .75f) + (a > 1.25f) + (a >= 1.75f)
                     + (a > 2.5f) + (a >= 3.5f) + (a > 5.f);
     return ((bits >> 28) & 8u) | code;
 }
 
 TESSERA_RDNA_HD inline uint8_t f32_to_ue4m3_rne(float s) {
-    return f32_to_ocp_e4m3fn_rne(s > 0.f ? s : 0.f);
+    // Match PTX cvt.rn.satfinite.e4m3x2.f32 (vLLM scaled_fp4_quant): NaN -> 0x7f, <= 0 -> 0x00, > 448 -> 0x7e.
+    return f32_to_ocp_e4m3fn_rne(s <= 0.f ? 0.f : s) & 0x7fu;
 }
 
 TESSERA_RDNA_HD inline float divide_rn(float x, float y) {
@@ -66,7 +79,11 @@ TESSERA_RDNA_HD inline uint8_t group16_scale_byte(float amax, float global_scale
 
 TESSERA_RDNA_HD inline uint8_t group16_code(float x, uint8_t scale_byte, float global_scale) {
     // Round both FP32 divisions in x / (decode(scale_byte) / G).
-    if (!scale_byte) return (__builtin_bit_cast(uint32_t, x) >> 28) & 8u;
+    // At zero scale, finite inputs encode to signed zero while nonfinite inputs match 0 * x -> NaN -> 7.
+    if (!scale_byte) {
+        uint32_t bits = __builtin_bit_cast(uint32_t, x);
+        return (bits & 0x7fffffffu) >= 0x7f800000u ? 7u : ((bits >> 28) & 8u);
+    }
     return f32_to_e2m1_rne(divide_rn(x, divide_rn(e4m3fn_byte_to_f32(scale_byte), global_scale)));
 }
 
@@ -296,6 +313,13 @@ void rdna_fp8_per_token_dynamic_kernel(const T* input, uint8_t* codes, float* sc
     else fp8_row<0>(input + row, codes + row, scales, k);
 }
 
+template<int Width> __device__ __forceinline__ float wave_fmax_f32(float x) {
+#pragma unroll
+    for (int delta = Width / 2; delta; delta /= 2)
+        x = nan_ignoring_max(x, __shfl_xor(x, delta, Width));
+    return x;
+}
+
 // Four adjacent lanes own one group. Wave lane t reads bytes [8t, 8t+7].
 // A full wave reads 256 consecutive bytes and writes 64 consecutive code bytes.
 template<class T> __global__ __launch_bounds__(quant_threads)
@@ -311,13 +335,13 @@ void rdna_e2m1_group16_ue4m3_static_kernel(const T* input, uint8_t* codes, uint8
         else
             __builtin_memcpy(&pair, at, sizeof(pair));
         Half4 bits = __builtin_bit_cast(Half4, pair);
-        float values[4], peak = 0.f;
+        float values[4];
 #pragma unroll
-        for (int e = 0; e < 4; ++e) {
-            values[e] = unpack_half<T>(bits[e]);
-            peak = nan_propagating_max(peak, fabsf(values[e]));
-        }
-        uint8_t sb = group16_scale_byte(wave_max_f32<4>(peak), global_scale);
+        for (int e = 0; e < 4; ++e) values[e] = unpack_half<T>(bits[e]);
+        float peak = fabsf(values[0]);
+#pragma unroll
+        for (int e = 1; e < 4; ++e) peak = nan_ignoring_max(peak, fabsf(values[e]));
+        uint8_t sb = group16_scale_byte(wave_fmax_f32<4>(peak), global_scale);
         if (!(col & 15)) scales[(row + col) / 16] = sb;
         uint16_t packed = 0;
 #pragma unroll
