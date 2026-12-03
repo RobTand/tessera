@@ -3318,6 +3318,7 @@ ts_py_library(
     ],
     data = [
         "//src/tessera:serving/csrc/routed_fused_window.cu",
+        "//src/tessera:serving/csrc/two_term_fp8_quant.cuh",
     ],
     deps = [
         "//src/tessera:__init__",
@@ -3466,6 +3467,7 @@ ts_py_library(
     ],
     data = [
         "//src/tessera:serving/csrc/routed_fused_window.cu",
+        "//src/tessera:serving/csrc/two_term_fp8_quant.cuh",
     ],
     deps = [
         "//src/tessera:__init__",
@@ -3584,6 +3586,7 @@ ts_py_library(
     ],
     data = [
         "//src/tessera:serving/csrc/routed_fused_window.cu",
+        "//src/tessera:serving/csrc/two_term_fp8_quant.cuh",
     ],
     deps = [
         "//src/tessera:__init__",
@@ -3713,6 +3716,7 @@ ts_py_library(
     ],
     data = [
         "//src/tessera:serving/csrc/routed_fused_window.cu",
+        "//src/tessera:serving/csrc/two_term_fp8_quant.cuh",
     ],
     deps = [
         "//src/tessera:__init__",
@@ -3752,6 +3756,7 @@ ts_py_library(
     ],
     data = [
         "//src/tessera:serving/csrc/routed_fused_window.cu",
+        "//src/tessera:serving/csrc/two_term_fp8_quant.cuh",
     ],
     deps = [
         "//src/tessera:__init__",
@@ -3864,6 +3869,7 @@ ts_py_library(
     ],
     data = [
         "//src/tessera:serving/csrc/routed_fused_window.cu",
+        "//src/tessera:serving/csrc/two_term_fp8_quant.cuh",
         "t8r_speed/bench_t8r.sh",
     ],
     deps = [
@@ -3912,6 +3918,7 @@ ts_py_library(
     ],
     data = [
         "//src/tessera:serving/csrc/routed_fused_window.cu",
+        "//src/tessera:serving/csrc/two_term_fp8_quant.cuh",
         "t8r_speed/bench_t8r.py",
         "t8r_speed/bench_t8r.sh",
         "t8r_speed/declared_inputs.py",
@@ -3976,6 +3983,7 @@ ts_py_library(
     ],
     data = [
         "//src/tessera:serving/csrc/routed_fused_window.cu",
+        "//src/tessera:serving/csrc/two_term_fp8_quant.cuh",
     ],
     deps = [
         "//src/tessera:__init__",
@@ -4010,6 +4018,7 @@ ts_py_library(
     ],
     data = [
         "//src/tessera:serving/csrc/routed_fused_window.cu",
+        "//src/tessera:serving/csrc/two_term_fp8_quant.cuh",
     ],
     deps = [
         "//src/tessera:__init__",
