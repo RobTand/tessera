@@ -191,3 +191,14 @@ def test_routed_moe_reference_and_padding_mask():
     with pytest.raises(ValueError, match=r"m must be <= 65535"):
         nvfp4_multi_term_routed_moe_reference(x_big, ids_big, w_big, w13, w2, 1, is_padding=pad_big)
 
+
+def test_nvfp4_refuses_to_build_in_retained_mode(monkeypatch, tmp_path):
+    from torch.utils import cpp_extension
+    from tessera.serving.nvfp4_quant import _load
+
+    monkeypatch.setenv("TESSERA_LOAD_BUILT", str(tmp_path))
+    monkeypatch.setenv("TORCH_EXTENSIONS_DIR", str(tmp_path))
+    monkeypatch.setattr(cpp_extension, "load", lambda *a, **kw: pytest.fail("NVFP4 started a retained build"))
+    with pytest.raises(RuntimeError, match="tessera_multi_term_nvfp4: TESSERA_LOAD_BUILT"):
+        _load.__wrapped__("sm_121")
+    assert not list(tmp_path.iterdir())

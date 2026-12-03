@@ -5,6 +5,7 @@ import torch
 
 from tessera.serving.ext import STOCK_NVFP4_MODULE_NAME, native_source_path
 
+from . import ext
 from .backend import offload_flags, probed_platform_token
 
 ROUTE_CAPACITIES = (16, 8, 4, 4)
@@ -23,6 +24,7 @@ def _load(token):
 
     suffix = "" if token == "sm_121" else "_sm120"
     name = f"{STOCK_NVFP4_MODULE_NAME}{suffix}"
+    ext.refuse_build(name)
     return load(name, [native_source_path(STOCK_NVFP4_MODULE_NAME)],
                 extra_cuda_cflags=["-O3", "--fmad=false",
                                    *(f"-DROUTES_T{t}={routes}" for t, routes in enumerate(ROUTE_CAPACITIES, 1)),
