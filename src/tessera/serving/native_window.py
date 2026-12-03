@@ -80,7 +80,7 @@ import torch
 
 from ..compact_prep import DENSE_WINDOW_RATE_MAX, prepare_window_compact
 from .. import routed_window_op  # noqa: F401 - Register tessera::routed_window_classes with Torch.
-from ..unit_artifact import CompactWire
+from ..unit_codec import CompactWire
 from .scheme import (DENSE_WINDOW_FP8_E4M3MMA_T2, DENSE_WINDOW_FP8_T2, FUSED_WINDOW_DENSE_T2_SYMBOL,
                      FUSED_WINDOW_DENSE_SYMBOL, ROUTES, TESSERA_BF16, TESSERA_FP8,
                      WINDOW_GEMM_SYMBOL)

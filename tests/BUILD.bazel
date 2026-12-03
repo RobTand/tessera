@@ -25400,6 +25400,7 @@ ts_py_library(
         "//src/tessera:slicing",
         "//src/tessera:trellis",
         "//src/tessera:unit_artifact",
+        "//src/tessera:unit_codec",
     ],
 )
 

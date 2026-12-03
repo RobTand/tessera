@@ -938,21 +938,21 @@ def test_a_cut_role_is_served_without_writing_the_shard(monkeypatch):
     load (tessera#501).  The manifest is still the shard's own when asked for:
     written by the same writer, on first read.
     """
-    from tessera import unit_artifact
+    from tessera import unit_codec
     from tessera.serving.fp8_route import prepare_tessera_fp8_module
 
     parsed = _legacy("e4m3-1024-window-channel-256c")
     plan = _window_plan(parsed, AXIS_ROWS, 1)
-    writer = unit_artifact.build_unit_artifact
+    writer = unit_codec.serialize_unit
 
     def refuse(*args, **kwargs):
         raise AssertionError("a load serialised a shard it only had to cut")
 
-    monkeypatch.setattr(unit_artifact, "build_unit_artifact", refuse)
+    monkeypatch.setattr(unit_codec, "serialize_unit", refuse)
     [(role, shard)] = shard_parsed_roles([("weight", parsed)], plan)
     prepared = prepare_tessera_fp8_module([(role, shard)], device="cpu")
     assert prepared.rows == plan.shard_rows
-    monkeypatch.setattr(unit_artifact, "build_unit_artifact", writer)
+    monkeypatch.setattr(unit_codec, "serialize_unit", writer)
     geometry = shard.manifest.geometry
     assert (geometry.rows, geometry.columns) == (plan.shard_rows, plan.shard_columns)
     assert shard.manifest.shard.parent_digest == parsed.manifest.manifest_digest()

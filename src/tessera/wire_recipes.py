@@ -5,7 +5,9 @@ from dataclasses import dataclass
 
 from .alphabet import PayloadGrid
 from .errors import GrammarError
-from .manifest import BodyKind, ScalePlaneKind
+from .manifest import (
+    BodyKind, E2M1X2_SERVED_WINDOW_BITS, E2M1X2_SUBCAP_WINDOW_BITS, ScalePlaneKind,
+)
 from .structure import STRUCTURE_DENSE, STRUCTURES
 
 
@@ -158,7 +160,6 @@ TCQ_RECIPE = WireRecipe(
 #: at (1.06-1.10x EXL3 at 2.5-3.5 bpp); L=14 there is a measurement to run,
 #: not a default to assume.
 E4M3_WINDOW_BITS = 14
-E2M1X2_SUBCAP_WINDOW_BITS = 12
 
 #: E4M3 (schema minor 3 plane, minor 2 body): the bitshift-window trellis
 #: over the CHANNEL plane -- one fp16 per output row on DIAG_SV times a
@@ -237,7 +238,6 @@ E2M1X2_SUBCAP_RECIPE = WireRecipe(
 
 #: Native fused T-4 uses this wire for dense and routed serving.
 #: The research recipe stays unchanged. Each tuple-code table uses 16,384 bytes.
-E2M1X2_SERVED_WINDOW_BITS = 14
 E2M1X2_SERVED_RECIPE = WireRecipe(
     body=BodyKind.WINDOW, span=1, scale_plane=ScalePlaneKind.LUT,
     window_bits=E2M1X2_SERVED_WINDOW_BITS, window_seed=DEFAULT_WINDOW_SEED,

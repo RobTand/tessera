@@ -904,7 +904,7 @@ def _unit_extent(unit) -> Tuple[int, int]:
     place.  A bare ``EncodedUnit`` carries no arity, and arity 1 is then the
     same assumption ``slicing.slice_unit`` itself makes for one.
     """
-    from tessera.unit_artifact import ParsedUnit
+    from tessera.unit_codec import ParsedUnit
 
     if isinstance(unit, ParsedUnit):
         geometry = unit.manifest.geometry
@@ -1030,7 +1030,7 @@ def _shard_parse_type():
     global _SHARD_PARSE
     if _SHARD_PARSE is not None:
         return _SHARD_PARSE
-    from tessera.unit_artifact import ParsedUnit
+    from tessera.unit_codec import ParsedUnit
 
     class _ShardParse(ParsedUnit):
         """A shard's ``ParsedUnit``: the cut unit now, the shard's manifest when read.
@@ -1063,13 +1063,13 @@ def _shard_parse_type():
         def manifest(self):
             if self._shard_manifest is None:
                 from tessera.trellis import ConvCode
-                from tessera.unit_artifact import build_unit_artifact, parse_unit_artifact
+                from tessera.unit_codec import parse_unit_artifact, serialize_unit
 
                 root_q256, superblock, container, fixture_id = self._shard_writer
-                _m, _region, blob = build_unit_artifact(
+                _m, _region, blob = serialize_unit(
                     self.unit, self._shard_label, self.forests, root_q256,
                     self.code or ConvCode(), superblock=superblock, container=container,
-                    fixture_id=fixture_id)
+                    stamp=lambda: fixture_id)
                 self._shard_manifest = parse_unit_artifact(
                     blob, device=self.unit.body_bits.device).manifest
             return self._shard_manifest

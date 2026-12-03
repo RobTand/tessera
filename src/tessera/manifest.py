@@ -60,6 +60,8 @@ __all__ = [
     "ScalePlane",
     "BodyKind",
     "WINDOW_BITS_MAX",
+    "E2M1X2_SUBCAP_WINDOW_BITS",
+    "E2M1X2_SERVED_WINDOW_BITS",
     "ReachParams",
     "ShardOrigin",
     "TerminalExtent",
@@ -321,6 +323,10 @@ def body_rate_cap(body: "BodyKind | int", grid) -> int:
 #: is 1 MiB per unit, and the ALPHABET plane is charged per unit, so nothing
 #: above this is a rate anyone would ship.  A bound, not a tuning constant.
 WINDOW_BITS_MAX = 20
+#: E2M1x2 LUT-plane window table widths: 12-bit research sub-cap wire and
+#: 14-bit served wire (16,384-byte tuple-code table).
+E2M1X2_SUBCAP_WINDOW_BITS = 12
+E2M1X2_SERVED_WINDOW_BITS = 14
 
 
 #: The wire writes a global scale as an exact ``Fraction`` through

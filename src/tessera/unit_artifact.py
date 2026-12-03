@@ -13,19 +13,18 @@ the artifact would not be self-describing and the format would not be a format.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from functools import partial
 
 from .encoder_identity import _AUTO, _resolve_fixture_id
 from .unit_codec import (
-    AnchorForest, ContainerClass, ConvCode, EncodedUnit, ParsedMetadata, ParsedUnit, PlaneLayout,
-    TERMINAL_SLOT_ID, _reach_attrs, _shard_release_counts, _window_table, _window_unit,
-    encoder_profile_id, parse, parse_unit_artifact, parse_unit_metadata, read_unit_artifact,
-    reconstruct_unit, serialize_unit,
+    AnchorForest, CompactWire, ContainerClass, ConvCode, EncodedUnit, ParsedMetadata, ParsedUnit,
+    PlaneLayout, TERMINAL_SLOT_ID, _reach_attrs, _shard_release_counts, _window_table,
+    _window_unit, encoder_profile_id, parse, parse_compact_wire, parse_unit_artifact,
+    parse_unit_metadata, read_unit_artifact, reconstruct_unit, serialize_unit,
 )
 
 __all__ = ["build_unit_artifact", "read_unit_artifact", "encoder_profile_id",
-           "TERMINAL_SLOT_ID"]
+           "TERMINAL_SLOT_ID", "CompactWire", "parse_compact_wire"]
 
 
 def build_unit_artifact(
@@ -68,35 +67,3 @@ def build_unit_artifact(
     """
     return serialize_unit(unit, unit_id, forests, q256, code, superblock, alignment_bytes,
                           container, layout, stamp=partial(_resolve_fixture_id, fixture_id))
-
-
-@dataclass(frozen=True)
-class CompactWire:
-    """One verified wire: its metadata, its frame, and no expanded weights.
-
-    ``name``/``rows`` are the fused container's member frame when the wire
-    came through ``parse_compact_expert`` (``""``/the unit's own rows for a
-    bare unit).  ``role_facts`` is the comparison input
-    ``serving.scheme._parse_container`` uses, in that function's own field
-    names.
-    """
-
-    name: str
-    rows: int
-    metadata: ParsedMetadata
-    blob_len: int
-
-    @property
-    def role_facts(self) -> dict:
-        return self.metadata.role_facts()
-
-
-def parse_compact_wire(blob: bytes, device="cuda", *, name: str = "",
-                      memo: "dict | None" = None) -> CompactWire:
-    """One unit's bytes -> verified metadata (digests and every structural
-    refusal included; nothing expanded).  ``memo`` is a caller-owned dict for
-    the geometry-keyed derivations (profile pair, rate schedule, completion
-    depth); see :func:`parse_unit_metadata`."""
-    metadata = parse_unit_metadata(bytes(blob), device, memo=memo)
-    return CompactWire(name=str(name), rows=metadata.rows, metadata=metadata,
-                       blob_len=len(blob))

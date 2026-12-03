@@ -211,7 +211,6 @@ ts_py_library(
         ":bf16_route",
         ":decode",
         ":errors",
-        ":export",
         ":fused",
         ":kernel_a4",
         ":kernel_a4_wire",
@@ -223,7 +222,7 @@ ts_py_library(
         ":slicing",
         ":stock",
         ":tensor_storage",
-        ":unit_artifact",
+        ":unit_codec",
         ":window_geometry",
         ":wire",
     ],
@@ -2086,7 +2085,7 @@ ts_py_library(
         ":serving/scheme",
         ":serving/sharding",
         ":serving/telemetry",
-        ":unit_artifact",
+        ":unit_codec",
         ":window_gemm",
     ],
 )
@@ -2216,7 +2215,6 @@ ts_py_library(
         ":serving/contract",
         ":serving/dispatch_spec",
         ":structure",
-        ":unit_artifact",
         ":unit_codec",
     ],
 )
@@ -2233,7 +2231,7 @@ ts_py_library(
         ":serving/dispatch_spec",
         ":slicing",
         ":trellis",
-        ":unit_artifact",
+        ":unit_codec",
     ],
 )
 
