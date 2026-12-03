@@ -1,12 +1,8 @@
 """Run exact/bounded output checks and a matched routed benchmark on an admitted RDNA device."""
 import argparse
-import atexit
-import ctypes
-import os
 from pathlib import Path
 from statistics import median
-import subprocess
-from tempfile import TemporaryDirectory
+import sys
 
 import torch
 from torch.utils._python_dispatch import TorchDispatchMode
@@ -14,30 +10,10 @@ from torch.utils._python_dispatch import TorchDispatchMode
 from tessera import rdna_regdirect as rd
 from tessera.rdna_fragment_wire import repack_codes
 
-_ORACLE = None
-_ORACLE_DIR = None
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-
-def load_host_oracle():
-    """Compile the shared probe-derived host WMMA bound oracle from test_rdna_regdirect.hip."""
-    global _ORACLE, _ORACLE_DIR
-    if _ORACLE is not None:
-        return _ORACLE
-    root = Path(__file__).resolve().parents[2]
-    _ORACLE_DIR = TemporaryDirectory(prefix="rdna-two-term-oracle-")
-    atexit.register(_ORACLE_DIR.cleanup)
-    so = Path(_ORACLE_DIR.name) / "host.so"
-    subprocess.run(
-        [os.environ.get("CXX", "c++"), "-x", "c++", "-std=c++17", "-O2", "-shared", "-fPIC",
-         "-I", root / "src/tessera/serving/csrc", root / "tests/csrc/test_rdna_regdirect.hip",
-         "-o", so],
-        check=True,
-    )
-    lib = ctypes.CDLL(str(so))
-    lib.rdna_wmma_bounds.restype = None
-    lib.rdna_wmma_bounds.argtypes = [ctypes.c_size_t, ctypes.c_int, ctypes.c_int] + [ctypes.c_void_p] * 5
-    _ORACLE = lib
-    return lib
+from _rdna_wmma_bounds import negative_zero_mask, wmma_bounds
 
 
 class Comparisons:
@@ -106,19 +82,13 @@ def fixture(experts, projections, n, k, *, positive=False):
             scales.cuda()), weights, scales
 
 
-def dot_bounds(oracle, acts, weights, arch, splits):
-    dot = acts[None] @ weights.transpose(1, 2)
+def dot_bounds(acts, weights, arch, splits):
+    rhs = weights.transpose(1, 2)
+    dot = acts[None] @ rhs
     if arch != "gfx1151":
         return dot, None
-    mass = acts.abs()[None] @ weights.abs().transpose(1, 2)
-    left = acts[None, :, None, :]
-    right = weights[:, None, :, :]
-    negzero = (((left == 0) | (right == 0)) & (left.signbit() != right.signbit())).any(-1)
-    lo = torch.empty_like(dot).contiguous()
-    hi = torch.empty_like(dot).contiguous()
-    tensors = [v.contiguous() for v in (dot, mass, negzero, lo, hi)]
-    oracle.rdna_wmma_bounds(dot.numel(), acts.shape[-1], splits, *(v.data_ptr() for v in tensors))
-    return dot, (lo, hi)
+    mass = acts.abs()[None] @ rhs.abs()
+    return dot, wmma_bounds(arch, dot, mass, negative_zero_mask(acts, rhs), acts.shape[-1], splits)
 
 
 def add_residual(high, low, scale, active):
@@ -127,10 +97,8 @@ def add_residual(high, low, scale, active):
 
 
 def two_term_reference(w, sw, hi, sh, lo, sl, active, ids, rw, mode, limit, *,
-                       arch, splits=1, oracle=None, exp_device="cuda"):
+                       arch, splits=1, exp_device="cuda"):
     """Compute exact reference output and (on gfx1151) the probe-derived one's-complement BF16 bounds."""
-    if arch == "gfx1151" and oracle is None:
-        oracle = load_host_oracle()
     order = ids.flatten().argsort(stable=True)
     top = ids.shape[1]
     experts, p, n, _ = w.shape
@@ -154,14 +122,14 @@ def two_term_reference(w, sw, hi, sh, lo, sl, active, ids, rw, mode, limit, *,
         sw_e = sw[e, :, None, :].float()
         sh_e = sh_flat[idx][None, :, None]
         rw_flat = rw_all[flat, None]
-        hi_dot, hi_band = dot_bounds(oracle, hi_f32[idx], w_e, arch, splits)
+        hi_dot, hi_band = dot_bounds(hi_f32[idx], w_e, arch, splits)
         dot = hi_dot * sh_e
         act_e = active[pos][None, :, None]
         lo_band = None
         sl_e = None
         if lo_f32 is not None and act_e.any():
             sl_e = sl_flat[idx][None, :, None]
-            lo_dot, lo_band = dot_bounds(oracle, lo_f32[idx], w_e, arch, splits)
+            lo_dot, lo_band = dot_bounds(lo_f32[idx], w_e, arch, splits)
             dot = add_residual(dot, lo_dot, sl_e, act_e)
         scaled = dot * sw_e
         if p == 1:
@@ -228,7 +196,7 @@ def fixture_scales(rows, *, positive=False):
     return tuple(torch.randint(1, 8, (rows, 1)).float() / d for d in divisors)
 
 
-def check_case(args, w, sw, ids, rw, mode, dense, *, arch, oracle, comparisons,
+def check_case(args, w, sw, ids, rw, mode, dense, *, arch, comparisons,
                positive=False, require_split=False):
     p, n, k = w.shape[1:]
     routing = None if dense else rd.route(ids.cuda(), rw.cuda(), len(w))
@@ -263,7 +231,7 @@ def check_case(args, w, sw, ids, rw, mode, dense, *, arch, oracle, comparisons,
     no_active = torch.zeros_like(active)
     single_ref = two_term_reference(
         w, sw, hi, sh, None, None, no_active, ids, rw, mode, options["limit"],
-        arch=arch, splits=single_splits, oracle=oracle,
+        arch=arch, splits=single_splits,
     )
     comparisons.check(single, *single_ref)
     if arch == "gfx1201" or single_splits == zero_splits:
@@ -271,13 +239,13 @@ def check_case(args, w, sw, ids, rw, mode, dense, *, arch, oracle, comparisons,
     else:
         zero_ref = two_term_reference(
             w, sw, hi, sh, None, None, no_active, ids, rw, mode, options["limit"],
-            arch=arch, splits=zero_splits, oracle=oracle,
+            arch=arch, splits=zero_splits,
         )
         comparisons.check(zero, *zero_ref)
 
     pair_ref = two_term_reference(
         w, sw, hi, sh, lo, sl, active, ids, rw, mode, options["limit"],
-        arch=arch, splits=pair_splits, oracle=oracle,
+        arch=arch, splits=pair_splits,
     )
     exact, banded, peak = comparisons.check(actual, *pair_ref)
     if positive:
@@ -348,7 +316,6 @@ def main():
     args = parser.parse_args()
     assert torch.version.hip and rd.rdna_quant.probed_platform_token(0, torch) == args.arch
     print(f"arch={args.arch} torch={torch.__version__} HIP={torch.version.hip}", flush=True)
-    oracle = load_host_oracle() if args.arch == "gfx1151" else None
     comparisons = Comparisons()
     torch.manual_seed(8273)
     for k in (112, 560):  # Seven groups use one slice. 35 groups use multiple slices for short shapes.
@@ -357,14 +324,14 @@ def main():
             for m in DENSE_ROWS:
                 ids = torch.zeros((m, 1), dtype=torch.long)
                 check_case(*case, ids, torch.ones(ids.shape), 0, True,
-                           arch=args.arch, oracle=oracle, comparisons=comparisons)
+                           arch=args.arch, comparisons=comparisons)
     # Positive-only fixtures must remain strictly bit-exact even on gfx1151.
     for p in (1, 2):
         check_row_placement(p)
         pos_case = fixture(1, p, 67, 560, positive=True)
         ids = torch.zeros((4, 1), dtype=torch.long)
         check_case(*pos_case, ids, torch.ones(ids.shape), 0, True,
-                   arch=args.arch, oracle=oracle, comparisons=comparisons, positive=True)
+                   arch=args.arch, comparisons=comparisons, positive=True)
     for k in (112, 560):
         case, _, _ = fixture(1, 1, 17, k)
         zero = torch.zeros((1, k), dtype=torch.uint8, device="cuda")
@@ -387,7 +354,7 @@ def main():
                 case = fixture(len(counts), p, 67, k)
                 for mode in range(3):
                     check_case(*case, ids, rw, mode, False,
-                               arch=args.arch, oracle=oracle, comparisons=comparisons,
+                               arch=args.arch, comparisons=comparisons,
                                require_split=(counts == [8, 9, 15, 2] and k == 560))
     # Capture uses ceil(routes / experts) = 7. Expert zero spans three paired tiles.
     tail_counts = [24, 2, 1, 1]
@@ -418,11 +385,11 @@ def main():
         torch.cuda.synchronize()
         single_ref = two_term_reference(
             w, sw, hi, sh, None, None, torch.zeros_like(tail_active), tail_ids, tail_rw, 0, 3.125,
-            arch=args.arch, splits=1, oracle=oracle,
+            arch=args.arch, splits=1,
         )
         pair_ref = two_term_reference(
             w, sw, hi, sh, lo, sl, tail_active, tail_ids, tail_rw, 0, 3.125,
-            arch=args.arch, splits=1, oracle=oracle,
+            arch=args.arch, splits=1,
         )
         comparisons.check(cap_single, *single_ref)
         exact, banded, peak = comparisons.check(cap_actual, *pair_ref)
