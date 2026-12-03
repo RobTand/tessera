@@ -5244,6 +5244,24 @@ fleet tooling and stay out of the repository. The measurement record
 scripts and the receipts of each run.
 `tools/bazel/evidence.py` calls the Python functions directly and does not use
 the port.
+**An opt-in Rust engine computes the same evidence (#2254).** The crate
+`rust/crates/tessera-graph-rs` ports `evidence.py`, the parts of
+`source_dependencies` that the evidence reads, `graph.py`, the Tarjan check,
+`build_files.generate` and `graph_impact_tessera.measure_tree`. The crate is
+standalone: it has its own empty `[workspace]` and its own `Cargo.lock`. It
+parses with Ruff and rebuilds the tree that CPython 3.14's `ast` builds, with
+the same node kinds, the same walk order and the same joined string parts. The
+Python code stays the default and the oracle. Set `TESSERA_GRAPH_RS` to the
+absolute path of the release binary and `TESSERA_GRAPH_RS_SHA256` to its
+digest to select Rust. `tools/bazel/graph_rs.py` checks this configuration
+before it lists any file. It refuses a missing or malformed pin, a relative
+path, a link, a file that is not regular and a digest mismatch. It runs a
+private copy of the verified bytes. A nonzero exit or an answer outside the
+schema raises `GraphRsError`; nothing falls back to Python. Python still lists
+the files and writes or checks the BUILD files, and `core.check` still decides.
+`tests/test_graph_rs.py` compares the two engines byte for byte on this tree
+and on syntax edge cases. The CI gate does not select Rust. See the [parity and
+benchmark report](measurements/2026-12-03-tessera-graph-rs-benchmark.md).
 A delegated runner-fix task records
 its targeted regression evidence while the coordinator owns the final full
 dual-population integration run.

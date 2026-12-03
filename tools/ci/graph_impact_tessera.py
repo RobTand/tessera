@@ -44,6 +44,7 @@ sys.path.insert(0, str((ROOT / 'tools/bazel/gate_fallback.py').parent))
 import evidence  # noqa: E402
 from gate_fallback import fallback_files  # noqa: E402
 import graph  # noqa: E402
+import graph_rs  # noqa: E402
 
 
 def _core():
@@ -71,6 +72,9 @@ def inputs(built: graph.Graph):
 
 def measure_tree(root: Path, files=None) -> dict:
     """The core's measurement of a tree, with Tessera's packages and edge groups."""
+    rust = graph_rs.configured()
+    if rust:
+        return graph_rs.measure(rust, root, evidence.repository_files(root) if files is None else files)
     built = graph.Graph(evidence.Evidence(root, files))
     tests, edges, loc, closures = inputs(built)
     figures = core.measure(tests, edges, loc, test_packages=dict.fromkeys(tests, TEST_PACKAGE))
