@@ -508,3 +508,40 @@ def test_triton_e4m3_census_platform(platform, suffix):
         assert {pair for pair in pairs if pair[0] == scheme.WINDOW_GEMM_SYMBOL} == dense
     for pairs in moe_route.census_expected(platform=platform).values():
         assert all(symbol != scheme.WINDOW_MOE_COMPACT_SYMBOL for symbol, decoder in pairs)
+
+
+@pytest.mark.parametrize("platform,mma", [
+    ("sm_80", False), ("sm_86", False), ("sm_89", True), ("sm_121", True), (None, True), ("", True),
+])
+def test_fused_e4m3_platform(platform, mma):
+    from tessera.e4m3_operands import decoder_matches_platform
+    from tessera.serving import dispatch_spec as spec
+
+    for family, current in spec.ROUTE_LAUNCHES.items():
+        historical = spec.HISTORICAL_QUALIFIED_LAUNCHES.get(family, ())
+        for row in (*current, *historical):
+            pair = (row["symbol"], row["decoder"])
+            decoder = row["decoder"]
+            uses_mma = row["lane"] == "tessera_routed_fused_mma_e4m3"
+            assert ("e4m3mma" in decoder.split("_")) == uses_mma
+            if not (uses_mma or row["lane"] == "tessera_routed_fused_e4m3"
+                    or row in (spec.WINDOW_CLASS_LAUNCHES["e4m3"], spec.WINDOW_UNIFORM_LAUNCHES["e4m3"])):
+                continue
+            allowed = mma or not uses_mma
+            assert decoder_matches_platform(decoder, platform) == allowed
+            options = census_module.platform_expectation("TESSERA_E4M3_K1", platform, {"decode": {pair}})
+            assert (pair in options["decode"]) == allowed
+            for structure in row["structures"]:
+                scope = dict(structure=structure, platform=platform)
+                launches = spec.route_launches(family, include_experimental=True, **scope)
+                assert (row in launches) == (allowed and row in current)
+                qualified = spec.qualification_launch_pairs(family, **scope)
+                assert (pair in qualified) == (allowed and pair not in spec.EXPERIMENTAL_LAUNCHES)
+
+
+def test_fused_e4m3_build_flags():
+    from tessera.routed_fused import _cflags
+
+    with pytest.raises(ValueError, match="^E4M3 MMA requires sm_89 or later, got sm_86$"):
+        _cflags("sm_86", fp8=True, mma8=True)
+    assert "-DTESSERA_ROUTED_FUSED_MMA8=1" in _cflags("sm_89", fp8=True, mma8=True)

@@ -9699,7 +9699,7 @@ The following are rules rather than measured values:
   The earlier capability-based key mislabeled gfx1201 as NVIDIA `sm_120`.
   `census.platform_expectation` returns no launches for a family the contract marks as unbacked on the stated platform.
   It also removes Triton E4M3 launches whose decoder stamp the operand predicate does not select for the stated platform.
-  This precision check applies even when the contract does not name the platform.
+  It excludes fused `e4m3mma` launches below `sm_89`. Both checks apply even when the contract does not name the platform.
   Missing or mismatched runtime context prevents attestation. The gate refuses a covered launch disagreement.
   The route census writes that context with the block. Compiled dense agreement remains unsupported
   because its trace combines launches as `a+b`; a compiled routed single-launch

@@ -306,3 +306,30 @@ def test_triton_operand_precision_follows_trace_platform():
     routes["platform"] = "sm_121"
     with pytest.raises(QualificationRefused, match="native_window_gemm_f16"):
         qualify_dispatch(routes, mode="resident", expected_modules=EXPECTED)
+
+
+@pytest.mark.parametrize("platform,mma", [
+    ("sm_80", False), ("sm_86", False), ("sm_89", True), ("sm_121", True), (None, True), ("", True),
+])
+def test_fused_e4m3_trace_platform(platform, mma):
+    from tessera.serving import dispatch_spec as spec
+
+    family = spec.TESSERA_FP8
+    current = spec.ROUTE_LAUNCHES[family]
+    for row in (*current, *spec.HISTORICAL_QUALIFIED_LAUNCHES[family]):
+        uses_mma = row["lane"] == "tessera_routed_fused_mma_e4m3"
+        if not (uses_mma or row["lane"] == "tessera_routed_fused_e4m3"
+                or row in (spec.WINDOW_CLASS_LAUNCHES["e4m3"], spec.WINDOW_UNIFORM_LAUNCHES["e4m3"])):
+            continue
+        for structure in row["structures"]:
+            kind = "dense" if structure == spec.STRUCTURE_DENSE else "moe"
+            members = {"count": 1, "names": ["layer"]}
+            expected = {family: {**members, "kinds": {kind: members}}}
+            record = entry(family, symbol=row["symbol"], decoder=row["decoder"], names=["layer"])
+            routes = dict(trace(dict(record, kind=kind)), platform=platform)
+            if row in current and (mma or not uses_mma):
+                result = qualify_dispatch(routes, mode="resident", expected_modules=expected)
+                assert result[family]["kinds"][kind]["observed"]["modules"] == 1
+            else:
+                with pytest.raises(QualificationRefused, match=row["decoder"]):
+                    qualify_dispatch(routes, mode="resident", expected_modules=expected)
