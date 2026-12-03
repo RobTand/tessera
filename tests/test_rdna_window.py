@@ -598,6 +598,7 @@ def test_swiglu_clamp_preserves_nan(n, k):
     clamped = 2. * torch.nn.functional.silu(torch.tensor(2.)).item()
     expected = torch.tensor([[nan, nan, clamped, -clamped]], dtype=torch.bfloat16).repeat(1, n // 4)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
+    assert torch.all(actual.view(torch.int16)[actual.isnan()] == 0x7fff)
 
 
 @pytest.mark.parametrize("field", [

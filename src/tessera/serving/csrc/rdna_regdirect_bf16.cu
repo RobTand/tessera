@@ -25,13 +25,6 @@ struct Params {
     float* carry;
 };
 
-__device__ __forceinline__ uint16_t round_bf16(float x) {
-    uint32_t u = __float_as_uint(x);
-    if ((u & 0x7fffffff) > 0x7f800000) return 0x7fff;
-    return (u + 0x7fff + ((u >> 16) & 1)) >> 16;
-}
-__device__ __forceinline__ float widen(uint16_t x) { return __uint_as_float(uint32_t(x) << 16); }
-
 __device__ __forceinline__ int arow(const Params& p, int pos, int flat) {
     return p.a_row_mode == 1 ? pos : (p.a_row_mode == 0 ? int(unsigned(flat) / unsigned(p.top_k)) : flat);
 }
@@ -42,11 +35,7 @@ __device__ __forceinline__ uint16_t output(const Params& p, float gate, float up
     const float* scale = p.w_scale + int64_t(e) * P * p.rows + n;
     float y = __fmul_rn(gate, scale[0]);
     if constexpr (P == 2) {
-        float gf = widen(round_bf16(y));
-        float uf = widen(round_bf16(__fmul_rn(up, scale[p.rows])));
-        gf = gf > p.limit ? p.limit : gf;
-        uf = uf > p.limit ? p.limit : (uf < -p.limit ? -p.limit : uf);
-        y = __fmul_rn(gf / (1.f + expf(-gf)), uf);
+        y = swiglu_bf16(round_bf16(y), round_bf16(__fmul_rn(up, scale[p.rows])), p.limit);
     } else if (p.route_weight) {
         y = __fmul_rn(y, p.route_weight[pos]);
     }
