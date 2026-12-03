@@ -118,7 +118,10 @@ fn bisect_right(cuts: &[f64], x: f64) -> usize {
 }
 
 fn midpoints(ladder: &[f64]) -> Vec<f64> {
-    ladder.windows(2).map(|pair| (pair[0] + pair[1]) / 2.0).collect()
+    ladder
+        .windows(2)
+        .map(|pair| (pair[0] + pair[1]) / 2.0)
+        .collect()
 }
 
 /// The first index whose key is strictly below every earlier one: `min()`.
@@ -170,7 +173,9 @@ pub fn group_scaled_source(peak: f64, group: usize, count: usize) -> Option<Vec<
     }
     let mut out = Vec::with_capacity(base.len());
     for chunk in base.chunks_exact(group) {
-        let amax = chunk.iter().fold(0.0f64, |held, value| held.max(value.abs()));
+        let amax = chunk
+            .iter()
+            .fold(0.0f64, |held, value| held.max(value.abs()));
         if amax == 0.0 {
             continue;
         }
@@ -233,7 +238,10 @@ pub fn scalar_blocks(
     let size = values.len();
     let permutation = {
         let mut seen = vec![false; size];
-        order.len() == size && order.iter().all(|&c| c < size && !std::mem::replace(&mut seen[c], true))
+        order.len() == size
+            && order
+                .iter()
+                .all(|&c| c < size && !std::mem::replace(&mut seen[c], true))
     };
     if depth == 0
         || width != 1usize.checked_shl(depth)?
@@ -275,7 +283,12 @@ fn mass_balanced_blocks(
     let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
     pairs.try_reserve_exact(anchors.checked_mul(size)?).ok()?;
     for (t, target) in targets.iter().enumerate() {
-        pairs.extend(values.iter().enumerate().map(|(c, value)| ((target - value).abs(), t, c)));
+        pairs.extend(
+            values
+                .iter()
+                .enumerate()
+                .map(|(c, value)| ((target - value).abs(), t, c)),
+        );
     }
     pairs.sort_by(|a, b| lt_order(a.0, b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
     let mut rep_of: Vec<Option<usize>> = vec![None; anchors];
@@ -358,7 +371,9 @@ fn partition_routing(
             }
             let count = assigned.len() as f64;
             let first = py_sum(assigned.iter().copied());
-            let best = first_min(block, |c| Some(count * py_sq(values[c])? - 2.0 * values[c] * first))?;
+            let best = first_min(block, |c| {
+                Some(count * py_sq(values[c])? - 2.0 * values[c] * first)
+            })?;
             if best != reps[index] {
                 reps[index] = best;
                 moved = true;
@@ -373,7 +388,12 @@ fn partition_routing(
 }
 
 /// `_order_block`: one block into completion order, representative first.
-fn order_block(values: &[f64], block: &[usize], assigned: &[f64], depth: u32) -> Option<Vec<usize>> {
+fn order_block(
+    values: &[f64],
+    block: &[usize],
+    assigned: &[f64],
+    depth: u32,
+) -> Option<Vec<usize>> {
     if depth == 0 {
         return Some(block.to_vec());
     }
@@ -389,17 +409,30 @@ fn order_block(values: &[f64], block: &[usize], assigned: &[f64], depth: u32) ->
         let (a, b) = (values[l0].abs(), values[r0].abs());
         if b < a || (b == a && r0 < l0) { r0 } else { l0 }
     } else {
-        first_min(&[l0, r0], |code| try_sum(assigned.iter().map(|s| py_sq(s - values[code]))))?
+        first_min(&[l0, r0], |code| {
+            try_sum(assigned.iter().map(|s| py_sq(s - values[code])))
+        })?
     };
-    Some(if pick == l0 { [left, right].concat() } else { [right, left].concat() })
+    Some(if pick == l0 {
+        [left, right].concat()
+    } else {
+        [right, left].concat()
+    })
 }
 
 /// `_emitted_cost`: SSE at `c = 0` of a completed forest's roots.
 fn emitted_cost(values: &[f64], samples: &[f64], blocks: &[Vec<usize>]) -> Option<f64> {
-    let mut roots = blocks.iter().map(|block| block.first().map(|&c| values[c])).collect::<Option<Vec<f64>>>()?;
+    let mut roots = blocks
+        .iter()
+        .map(|block| block.first().map(|&c| values[c]))
+        .collect::<Option<Vec<f64>>>()?;
     roots.sort_by(|a, b| lt_order(*a, *b));
     let cuts = midpoints(&roots);
-    try_sum(samples.iter().map(|&s| py_sq(s - roots[bisect_right(&cuts, s)])))
+    try_sum(
+        samples
+            .iter()
+            .map(|&s| py_sq(s - roots[bisect_right(&cuts, s)])),
+    )
 }
 
 /// `_build_forest_kd`'s blocks: k-d bisection of a k-tuple grid's codes.
@@ -413,7 +446,12 @@ pub struct KdGrid<'a> {
 impl<'a> KdGrid<'a> {
     /// `None` unless `values` and `keys` are whole arity-`arity` codes.
     pub fn new(values: &'a [f64], keys: &'a [usize], arity: usize) -> Option<Self> {
-        if arity == 0 || values.is_empty() || values.len() % arity != 0 || keys.len() != values.len() || !all_finite(values) {
+        if arity == 0
+            || values.is_empty()
+            || values.len() % arity != 0
+            || keys.len() != values.len()
+            || !all_finite(values)
+        {
             return None;
         }
         // `_code_density`: product-Gaussian mass at each code, sigma = peak / 6.
@@ -421,10 +459,17 @@ impl<'a> KdGrid<'a> {
         let density = values
             .chunks_exact(arity)
             .map(|vector| {
-                vector.iter().try_fold(1.0f64, |mass, v| Some(mass * exp(-0.5 * py_sq(v / sigma)?)))
+                vector
+                    .iter()
+                    .try_fold(1.0f64, |mass, v| Some(mass * exp(-0.5 * py_sq(v / sigma)?)))
             })
             .collect::<Option<Vec<f64>>>()?;
-        Some(KdGrid { values, keys, arity, density })
+        Some(KdGrid {
+            values,
+            keys,
+            arity,
+            density,
+        })
     }
 
     fn vector(&self, code: usize) -> &[f64] {
@@ -445,25 +490,43 @@ impl<'a> KdGrid<'a> {
     fn centroid(&self, codes: &[usize]) -> Vec<f64> {
         let total = self.total(codes);
         (0..self.arity)
-            .map(|axis| py_sum(codes.iter().map(|&c| self.density[c] * self.vector(c)[axis])) / total)
+            .map(|axis| {
+                py_sum(
+                    codes
+                        .iter()
+                        .map(|&c| self.density[c] * self.vector(c)[axis]),
+                ) / total
+            })
             .collect()
     }
 
     /// `_kd_bisect`: two equal halves across the widest axis.
     fn bisect(&self, codes: &[usize]) -> Option<(Vec<usize>, Vec<usize>)> {
         let mean = self.centroid(codes);
-        let spread = (0..self.arity)
-            .map(|axis| try_sum(codes.iter().map(|&c| Some(self.density[c] * py_sq(self.vector(c)[axis] - mean[axis])?))))
-            .collect::<Option<Vec<f64>>>()?;
+        let spread =
+            (0..self.arity)
+                .map(|axis| {
+                    try_sum(codes.iter().map(|&c| {
+                        Some(self.density[c] * py_sq(self.vector(c)[axis] - mean[axis])?)
+                    }))
+                })
+                .collect::<Option<Vec<f64>>>()?;
         if !all_finite(&spread) {
             return None;
         }
-        let axis = (1..self.arity).fold(0, |best, i| if spread[i] > spread[best] { i } else { best });
+        let axis =
+            (1..self.arity).fold(0, |best, i| if spread[i] > spread[best] { i } else { best });
         let mut order = codes.to_vec();
         order.sort_by(|&a, &b| {
             let (va, vb) = (self.vector(a), self.vector(b));
             lt_order(va[axis], vb[axis])
-                .then_with(|| va.iter().zip(vb).map(|(x, y)| lt_order(*x, *y)).find(|o| o.is_ne()).unwrap_or(Ordering::Equal))
+                .then_with(|| {
+                    va.iter()
+                        .zip(vb)
+                        .map(|(x, y)| lt_order(*x, *y))
+                        .find(|o| o.is_ne())
+                        .unwrap_or(Ordering::Equal)
+                })
                 .then(a.cmp(&b))
         });
         let high = order.split_off(order.len() / 2);
@@ -482,19 +545,31 @@ impl<'a> KdGrid<'a> {
         let centroid = self.centroid(&pair);
         let mut best: Option<(f64, usize)> = None;
         for code in pair {
-            let cost = try_sum(self.vector(code).iter().zip(&centroid).map(|(v, m)| py_sq(v - m)))?;
-            if best.is_none_or(|(held, held_code)| cost < held || (cost == held && code < held_code)) {
+            let cost = try_sum(
+                self.vector(code)
+                    .iter()
+                    .zip(&centroid)
+                    .map(|(v, m)| py_sq(v - m)),
+            )?;
+            if best
+                .is_none_or(|(held, held_code)| cost < held || (cost == held && code < held_code))
+            {
                 best = Some((cost, code));
             }
         }
         let (_, pick) = best?;
-        Some(if pick == pair[0] { [left, right].concat() } else { [right, left].concat() })
+        Some(if pick == pair[0] {
+            [left, right].concat()
+        } else {
+            [right, left].concat()
+        })
     }
 
     /// The blocks `_build_forest_kd` builds, in anchor order.
     pub fn blocks(&self, anchors: usize, width: usize, depth: u32) -> Option<Vec<Vec<usize>>> {
         let size = self.density.len();
-        if depth == 0 || width != 1usize.checked_shl(depth)? || anchors.checked_mul(width)? != size {
+        if depth == 0 || width != 1usize.checked_shl(depth)? || anchors.checked_mul(width)? != size
+        {
             return None;
         }
         let mut blocks: Vec<Vec<usize>> = vec![(0..size).collect()];
@@ -506,13 +581,19 @@ impl<'a> KdGrid<'a> {
             }
             blocks = halves;
         }
-        let mut ordered = blocks.iter().map(|block| self.order(block, depth)).collect::<Option<Vec<_>>>()?;
+        let mut ordered = blocks
+            .iter()
+            .map(|block| self.order(block, depth))
+            .collect::<Option<Vec<_>>>()?;
         if ordered.iter().any(|block| block.len() != width) {
             return None;
         }
         ordered.sort_by(|a, b| {
             let (ka, kb) = (self.key(a[0]), self.key(b[0]));
-            ka.iter().sum::<usize>().cmp(&kb.iter().sum::<usize>()).then_with(|| ka.cmp(kb))
+            ka.iter()
+                .sum::<usize>()
+                .cmp(&kb.iter().sum::<usize>())
+                .then_with(|| ka.cmp(kb))
         });
         Some(ordered)
     }
@@ -520,7 +601,12 @@ impl<'a> KdGrid<'a> {
 
 /// `grid_digest`'s SHA-256 after its text prefix: values as little-endian
 /// float64, then the native map (or `none`), then the keys flat, as `<I`.
-pub fn grid_digest(prefix: &[u8], values: &[f64], native: Option<&[u32]>, keys: &[u32]) -> [u8; 64] {
+pub fn grid_digest(
+    prefix: &[u8],
+    values: &[f64],
+    native: Option<&[u32]>,
+    keys: &[u32],
+) -> [u8; 64] {
     let mut hasher = Sha256::new();
     hasher.update(prefix);
     values.iter().for_each(|v| hasher.update(v.to_le_bytes()));
@@ -567,14 +653,25 @@ mod tests {
 
     #[test]
     fn first_min_keeps_the_first_tie() {
-        assert_eq!(first_min(&[3usize, 1, 2], |c| Some((c % 2) as f64)), Some(2));
+        assert_eq!(
+            first_min(&[3usize, 1, 2], |c| Some((c % 2) as f64)),
+            Some(2)
+        );
         assert_eq!(first_min(&[5usize, 7], |_| Some(0.0)), Some(5));
     }
 
     #[test]
     fn scalar_forest_partitions_the_grid() {
         let magnitudes = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
-        let values: Vec<f64> = (0..16).map(|c| if c >> 3 == 1 { -magnitudes[c & 7] } else { magnitudes[c & 7] }).collect();
+        let values: Vec<f64> = (0..16)
+            .map(|c| {
+                if c >> 3 == 1 {
+                    -magnitudes[c & 7]
+                } else {
+                    magnitudes[c & 7]
+                }
+            })
+            .collect();
         let mut order: Vec<usize> = (0..16).collect();
         order.sort_by(|a, b| lt_order(values[*a], values[*b]).then(a.cmp(b)));
         let samples = group_scaled_source(6.0, 16, 1 << 10).unwrap_or_default();

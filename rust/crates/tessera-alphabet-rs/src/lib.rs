@@ -51,13 +51,19 @@ fn span<T>(ptr: *const T, len: usize) -> Option<Span> {
         return None;
     }
     let start = ptr.addr();
-    Some(Span { start, end: start.checked_add(bytes)? })
+    Some(Span {
+        start,
+        end: start.checked_add(bytes)?,
+    })
 }
 
 /// `Some` when every output is disjoint from every input and every other output.
 fn exclusive(outputs: &[Span], inputs: &[Span]) -> Option<()> {
     let clash = outputs.iter().enumerate().any(|(i, out)| {
-        inputs.iter().chain(&outputs[i + 1..]).any(|other| out.overlaps(*other))
+        inputs
+            .iter()
+            .chain(&outputs[i + 1..])
+            .any(|other| out.overlaps(*other))
     });
     (!clash).then_some(())
 }
@@ -65,13 +71,21 @@ fn exclusive(outputs: &[Span], inputs: &[Span]) -> Option<()> {
 /// # Safety
 /// [`span`] accepted `(ptr, len)`, and the memory is live for `'a`.
 unsafe fn read<'a, T>(ptr: *const T, len: usize) -> &'a [T] {
-    if len == 0 { &[] } else { unsafe { std::slice::from_raw_parts(ptr, len) } }
+    if len == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(ptr, len) }
+    }
 }
 
 /// # Safety
 /// As [`read`], and [`exclusive`] accepted the span: nothing else aliases it.
 unsafe fn write<'a, T>(ptr: *mut T, len: usize) -> &'a mut [T] {
-    if len == 0 { &mut [] } else { unsafe { std::slice::from_raw_parts_mut(ptr, len) } }
+    if len == 0 {
+        &mut []
+    } else {
+        unsafe { std::slice::from_raw_parts_mut(ptr, len) }
+    }
 }
 
 fn codes(raw: &[u32]) -> Vec<usize> {
@@ -79,7 +93,11 @@ fn codes(raw: &[u32]) -> Vec<usize> {
 }
 
 fn fill_blocks(out: &mut [u32], blocks: &[Vec<usize>]) -> Option<()> {
-    let flat: Vec<u32> = blocks.iter().flatten().map(|&c| u32::try_from(c).ok()).collect::<Option<_>>()?;
+    let flat: Vec<u32> = blocks
+        .iter()
+        .flatten()
+        .map(|&c| u32::try_from(c).ok())
+        .collect::<Option<_>>()?;
     (flat.len() == out.len()).then(|| out.copy_from_slice(&flat))
 }
 
@@ -129,7 +147,13 @@ pub unsafe extern "C" fn tas_group_scaled_source(
 /// # Safety
 /// `source` addresses `n` doubles and `out` `size` writable doubles.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tas_lloyd_levels(source: *const f64, n: usize, size: usize, iterations: usize, out: *mut f64) -> i32 {
+pub unsafe extern "C" fn tas_lloyd_levels(
+    source: *const f64,
+    n: usize,
+    size: usize,
+    iterations: usize,
+    out: *mut f64,
+) -> i32 {
     guard(|| {
         exclusive(&[span(out, size)?], &[span(source, n)?])?;
         let (source, out) = unsafe { (read(source, n), write(out, size)) };
@@ -155,10 +179,22 @@ pub unsafe extern "C" fn tas_scalar_blocks(
     out: *mut u32,
 ) -> i32 {
     guard(|| {
-        exclusive(&[span(out, size)?], &[span(values, size)?, span(order, size)?, span(samples, n)?])?;
-        let (values, order, samples) = unsafe { (read(values, size), codes(read(order, size)), read(samples, n)) };
+        exclusive(
+            &[span(out, size)?],
+            &[span(values, size)?, span(order, size)?, span(samples, n)?],
+        )?;
+        let (values, order, samples) = unsafe {
+            (
+                read(values, size),
+                codes(read(order, size)),
+                read(samples, n),
+            )
+        };
         let out = unsafe { write(out, size) };
-        fill_blocks(out, &engine::scalar_blocks(values, &order, samples, anchors, width, depth)?)
+        fill_blocks(
+            out,
+            &engine::scalar_blocks(values, &order, samples, anchors, width, depth)?,
+        )
     })
 }
 
@@ -206,9 +242,20 @@ pub unsafe extern "C" fn tas_grid_digest(
 ) -> i32 {
     guard(|| {
         let native_len = if has_native == 0 { 0 } else { n_native };
-        let inputs = [span(prefix, prefix_len)?, span(values, n_values)?, span(native, native_len)?, span(keys, n_keys)?];
+        let inputs = [
+            span(prefix, prefix_len)?,
+            span(values, n_values)?,
+            span(native, native_len)?,
+            span(keys, n_keys)?,
+        ];
         exclusive(&[span(out, 64)?], &inputs)?;
-        let (prefix, values, keys) = unsafe { (read(prefix, prefix_len), read(values, n_values), read(keys, n_keys)) };
+        let (prefix, values, keys) = unsafe {
+            (
+                read(prefix, prefix_len),
+                read(values, n_values),
+                read(keys, n_keys),
+            )
+        };
         let native = (has_native != 0).then(|| unsafe { read(native, n_native) });
         let out = unsafe { write(out, 64) };
         out.copy_from_slice(&engine::grid_digest(prefix, values, native, keys));
@@ -224,9 +271,15 @@ mod tests {
     fn span_refuses_what_no_slice_may_start_at() {
         let words = [0u64; 4];
         let base = words.as_ptr();
-        assert_eq!(span(std::ptr::null::<u64>(), 0), Some(Span { start: 0, end: 0 }));
+        assert_eq!(
+            span(std::ptr::null::<u64>(), 0),
+            Some(Span { start: 0, end: 0 })
+        );
         assert_eq!(span(std::ptr::null::<u64>(), 1), None);
-        assert_eq!(span(base.cast::<u8>().wrapping_add(1).cast::<u64>(), 1), None);
+        assert_eq!(
+            span(base.cast::<u8>().wrapping_add(1).cast::<u64>(), 1),
+            None
+        );
         assert_eq!(span(base, usize::MAX / 4), None);
         assert_eq!(span(base, (isize::MAX as usize) / 8 + 1), None);
         assert_eq!(span(base, 4).map(|s| s.end - s.start), Some(32));
@@ -245,7 +298,13 @@ mod tests {
     fn an_aliased_output_is_refused_at_the_abi() {
         let mut buffer = [0.0f64; 8];
         let ptr = buffer.as_mut_ptr();
-        assert_eq!(unsafe { tas_lloyd_levels(ptr, 8, 4, 10, ptr.wrapping_add(4)) }, REFUSED);
-        assert_eq!(unsafe { tas_gaussian_source(4, 1.0, std::ptr::null_mut()) }, REFUSED);
+        assert_eq!(
+            unsafe { tas_lloyd_levels(ptr, 8, 4, 10, ptr.wrapping_add(4)) },
+            REFUSED
+        );
+        assert_eq!(
+            unsafe { tas_gaussian_source(4, 1.0, std::ptr::null_mut()) },
+            REFUSED
+        );
     }
 }
