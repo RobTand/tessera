@@ -9,6 +9,7 @@ that quietly stopped serving would fail here rather than compare Python with
 Python.
 """
 
+import errno
 import hashlib
 import os
 import types
@@ -140,6 +141,80 @@ def test_symlink_fifo_directory_and_wrong_pin_are_refused(fresh, tmp_path):
     for path, pin, message in cases:
         with pytest.raises(_wire_rs.WireEngineError, match=message):
             _wire_rs.load(path, pin)
+
+
+class _Descriptors:
+    """Record every descriptor ``_wire_rs`` opens and closes; ``interrupt`` may fire after a real close."""
+
+    def __init__(self, patch, interrupt):
+        self.opened, self.closed, self.fired = [], [], False
+        real_open, real_close = os.open, os.close
+
+        def opening(*args, **kwargs):
+            fd = real_open(*args, **kwargs)
+            self.opened.append((fd, args[1]))
+            return fd
+
+        def closing(fd):
+            real_close(fd)
+            self.closed.append(fd)
+            if not self.fired and interrupt(self):
+                self.fired = True
+                raise KeyboardInterrupt
+
+        patch.setattr(_wire_rs.os, "open", opening)
+        patch.setattr(_wire_rs.os, "close", closing)
+
+    def assert_each_closed_once(self):
+        assert self.opened
+        assert sorted(self.closed) == sorted(fd for fd, _ in self.opened)
+        for fd, _ in self.opened:
+            with pytest.raises(OSError) as closed:
+                os.fstat(fd)
+            assert closed.value.errno == errno.EBADF
+
+
+def _leaf_opened(descriptors):
+    return any(flags & os.O_NONBLOCK for _, flags in descriptors.opened)
+
+
+@pytest.mark.parametrize(
+    "interrupt",
+    [lambda d: not _leaf_opened(d), _leaf_opened],
+    ids=["during-the-walk", "at-the-final-parent-close"],
+)
+def test_an_interrupt_leaks_and_double_closes_no_descriptor(fresh, tmp_path, monkeypatch, interrupt):
+    lib = tmp_path / "lib.so"
+    lib.write_bytes(b"pinned bytes")
+    pin = _pin_of(lib)
+    with monkeypatch.context() as patch:
+        descriptors = _Descriptors(patch, interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            _wire_rs.load(str(lib), pin)
+    assert descriptors.fired
+    descriptors.assert_each_closed_once()
+
+
+@pytest.mark.parametrize("call", ["fstat", "read"])
+def test_a_read_fault_is_a_wire_engine_error_and_closes_the_file(fresh, tmp_path, monkeypatch, call):
+    lib = tmp_path / "lib.so"
+    lib.write_bytes(b"pinned bytes")
+    pin = _pin_of(lib)
+
+    def fault(*args):
+        raise OSError(errno.EIO, "injected fault")
+
+    with monkeypatch.context() as patch:
+        descriptors = _Descriptors(patch, lambda d: False)
+        patch.setattr(_wire_rs.os, call, fault)
+        with pytest.raises(_wire_rs.WireEngineError, match="cannot read: .*injected fault"):
+            _wire_rs.load(str(lib), pin)
+    descriptors.assert_each_closed_once()
+
+
+def test_an_embedded_nul_is_refused_by_name():
+    with pytest.raises(_wire_rs.WireEngineError, match="not a normalized absolute path"):
+        _wire_rs.load("/nonexistent/lib\x00.so", _PIN)
 
 
 def _stub(**symbols):

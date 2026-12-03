@@ -105,21 +105,34 @@ def _configured() -> "tuple[str, str] | None":
 
 
 def _open_without_links(path: str) -> int:
-    """A read descriptor for ``path``, opened one component at a time without following a link."""
+    """A read descriptor for ``path``, opened one component at a time without following a link.
+
+    Every descriptor opened here is closed exactly once, whatever escapes:
+    each name is bound in the same statement that opens it, and the leaf is
+    closed if anything -- an interrupt included -- escapes the final close of
+    its parent.
+    """
     parts = path.split("/")[1:]  # a leading "//" leaves an empty first part, refused below
-    if not path.startswith("/") or any(p in ("", ".", "..") for p in parts):
+    if "\x00" in path or not path.startswith("/") or any(p in ("", ".", "..") for p in parts):
         raise WireEngineError(f"TESSERA_WIRE_RS_LIB={path!r} is not a normalized absolute path")
-    directory = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    leaf = None
     try:
-        for part in parts[:-1]:
-            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=directory)
+        directory = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            for part in parts[:-1]:
+                previous, directory = directory, os.open(
+                    part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=directory)
+                os.close(previous)
+            leaf = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=directory)
+        finally:
             os.close(directory)
-            directory = child
-        return os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=directory)
-    except OSError as exc:
-        raise WireEngineError(f"TESSERA_WIRE_RS_LIB={path}: cannot open without following links: {exc}") from exc
-    finally:
-        os.close(directory)
+    except BaseException as exc:
+        if leaf is not None:
+            os.close(leaf)
+        if isinstance(exc, OSError):
+            raise WireEngineError(f"TESSERA_WIRE_RS_LIB={path}: cannot open without following links: {exc}") from exc
+        raise
+    return leaf
 
 
 def load(path: str, pin: str) -> ctypes.CDLL:
@@ -129,6 +142,8 @@ def load(path: str, pin: str) -> ctypes.CDLL:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise WireEngineError(f"TESSERA_WIRE_RS_LIB={path} is not a regular file")
         data = b"".join(iter(lambda: os.read(fd, 1 << 20), b""))
+    except OSError as exc:
+        raise WireEngineError(f"TESSERA_WIRE_RS_LIB={path}: cannot read: {exc}") from exc
     finally:
         os.close(fd)
     digest = hashlib.sha256(data).hexdigest()
