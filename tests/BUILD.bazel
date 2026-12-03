@@ -31,6 +31,18 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "_nvfp4_stock",
+    srcs = [
+        "_nvfp4_stock.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/nvfp4_route",
+    ],
+)
+
+ts_py_library(
     name = "_rdna_staging_check",
     srcs = [
         "_rdna_staging_check.py",
@@ -38,6 +50,17 @@ ts_py_library(
     deps = [
         "//src/tessera:__init__",
         "//src/tessera:rdna_quant",
+    ],
+)
+
+ts_py_library(
+    name = "_rdna_wmma_bounds",
+    srcs = [
+        "_rdna_wmma_bounds.py",
+    ],
+    data = [
+        "csrc/rdna_wmma_bounds.cpp",
+        "csrc/rdna_wmma_bounds.h",
     ],
 )
 
@@ -54,6 +77,13 @@ ts_py_library(
         "//src/tessera:grammar",
         "//src/tessera:manifest",
         "//src/tessera:unit_artifact",
+    ],
+)
+
+ts_py_library(
+    name = "_tautology",
+    srcs = [
+        "_tautology.py",
     ],
 )
 
@@ -135,6 +165,7 @@ ts_py_library(
         "//src/tessera:serving/csrc/rdna_regdirect.cuh",
         "//src/tessera:serving/csrc/rdna_regdirect_common.cuh",
         "//src/tessera:serving/csrc/rdna_wmma.cuh",
+        "csrc/rdna_wmma_bounds.h",
         "csrc/test_rdna_regdirect.hip",
     ],
     deps = [
@@ -168,6 +199,7 @@ ts_py_library(
         "//src/tessera:serving/csrc/rdna_regdirect_bf16.cuh",
         "//src/tessera:serving/csrc/rdna_regdirect_common.cuh",
         "//src/tessera:serving/csrc/rdna_wmma.cuh",
+        "csrc/rdna_wmma_bounds.h",
         "csrc/test_rdna_regdirect_bf16.hip",
     ],
 )
@@ -182,6 +214,7 @@ ts_py_library(
         "//src/tessera:serving/csrc/rdna_regdirect.cuh",
         "//src/tessera:serving/csrc/rdna_regdirect_common.cuh",
         "//src/tessera:serving/csrc/rdna_wmma.cuh",
+        "csrc/rdna_wmma_bounds.h",
         "csrc/test_rdna_regdirect.hip",
     ],
     deps = [
@@ -306,6 +339,11 @@ ts_py_library(
         "//src/tessera:serving/contract",
         "//src/tessera:source_profiles",
     ],
+)
+
+filegroup(
+    name = "files",
+    srcs = glob(["**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", ".pytest_cache/**", "**/__pycache__/**", "**/*.pyc"]),
 )
 
 filegroup(
@@ -1398,6 +1436,7 @@ ts_py_library(
         "//src/tessera:routed_fused",
         "//src/tessera:scale_channel",
         "//src/tessera:serving/__init__",
+        "//src/tessera:serving/embedding",
         "//src/tessera:serving/scheme",
         "//src/tessera:serving_parts",
         "//src/tessera:structure",
@@ -2395,8 +2434,11 @@ ts_py_library(
         ":files/fixtures",
         "_endpoint_fixture.py",
         "_endpoint_runtime_fixture.py",
+        "_nvfp4_stock.py",
         "_rdna_staging_check.py",
+        "_rdna_wmma_bounds.py",
         "_routed_classes_plugin_fixture.py",
+        "_tautology.py",
         "accounting_source_support.py",
         "artifact_fixtures.py",
         "box_artifacts.py",
@@ -2543,6 +2585,7 @@ ts_py_library(
         "test_doc_scope_69.py",
         "test_e4m3_ladder.py",
         "test_e4m3_prefill.py",
+        "test_embedding_gather.py",
         "test_encode_host_sync_contract.py",
         "test_encoder_fit_caps.py",
         "test_encoder_identity.py",
@@ -2751,6 +2794,7 @@ ts_py_library(
         "test_native_window_moe_classes_plugin.py",
         "test_native_window_moe_method.py",
         "test_no_gridbook_import.py",
+        "test_no_tautological_tests.py",
         "test_nope_execution_identity.py",
         "test_nvfp4_vllm_http.py",
         "test_original_wire_generation_origins.py",
@@ -2939,6 +2983,7 @@ ts_py_library(
         "test_stock_declared_format.py",
         "test_stock_input_scale_join.py",
         "test_stock_interface.py",
+        "test_stock_nvfp4_t2.py",
         "test_stock_shard_scheduling.py",
         "test_suite_container_native.py",
         "test_suite_deadline.py",
@@ -3159,6 +3204,7 @@ ts_py_library(
         "//src/tessera:manifest",
         "//src/tessera:moe_execution",
         "//src/tessera:serving_parts",
+        "//src/tessera:unit_codec",
         ":cached_producer_support",
         ":hessian_reference_support",
         ":reuse_authority_fixture",
@@ -5254,6 +5300,7 @@ ts_py_library(
         "//src/tessera:serving/dense_ownership",
         "//src/tessera:serving/dispatch_spec",
         "//src/tessera:serving/e4m3_prefill",
+        "//src/tessera:serving/embedding",
         "//src/tessera:serving/endpoint_runtime",
         "//src/tessera:serving/ext",
         "//src/tessera:serving/flags",
@@ -5290,6 +5337,8 @@ ts_py_library(
         "//src/tessera:serving/source_identity",
         "//src/tessera:serving/sp_tile_overlap",
         "//src/tessera:serving/stock_interface",
+        "//src/tessera:serving/stock_nvfp4_native",
+        "//src/tessera:serving/stock_nvfp4_t2",
         "//src/tessera:serving/telemetry",
         "//src/tessera:serving/timing_panel",
         "//src/tessera:serving/topology",
@@ -5642,6 +5691,56 @@ ts_py_library(
         ":piece_major_reader_boundaries_support",
         ":serving_fp8_route_support",
         ":window_gemm_grouped_support",
+    ],
+)
+
+ts_py_test(
+    name = "test_embedding_gather",
+    path = "tests/test_embedding_gather.py",
+    library = ":test_embedding_gather_lib",
+    deps = [
+        "//src/tessera:identity",
+    ],
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_embedding_gather.bytes",
+    path = "tests/test_embedding_gather.py",
+    library = ":test_embedding_gather_lib",
+    deps = [
+        "//src/tessera:identity",
+    ],
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_embedding_gather_lib",
+    srcs = [
+        "test_embedding_gather.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:container",
+        "//src/tessera:errors",
+        "//src/tessera:export_serving",
+        "//src/tessera:fused",
+        "//src/tessera:planes",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/embedding",
+        "//src/tessera:serving/endpoint_runtime",
+        "//src/tessera:serving/lane",
+        "//src/tessera:serving/scheme",
+        "//src/tessera:unit_artifact",
+        ":serving_dispatch_support",
     ],
 )
 
@@ -10519,6 +10618,8 @@ ts_py_library(
         "//src/tessera:decode.py",
         "//src/tessera:dev_mode.py",
         "//src/tessera:diagonals.py",
+        "//src/tessera:embedding_export.py",
+        "//src/tessera:embedding_layout.py",
         "//src/tessera:encode.py",
         "//src/tessera:encoder_identity.py",
         "//src/tessera:endpoint_observer.py",
@@ -10549,6 +10650,7 @@ ts_py_library(
         "//src/tessera:kernel_a4.py",
         "//src/tessera:kernel_a4_wire.py",
         "//src/tessera:kernel_bits.py",
+        "//src/tessera:kernel_buffers.py",
         "//src/tessera:kernel_roster.py",
         "//src/tessera:kernel_window.py",
         "//src/tessera:kernel_window_gemv.py",
@@ -10608,6 +10710,7 @@ ts_py_library(
         "//src/tessera:unit_artifact.py",
         "//src/tessera:unit_codec.py",
         "//src/tessera:unit_types.py",
+        "//src/tessera:vocab_geometry.py",
         "//src/tessera:window_gemm.py",
         "//src/tessera:window_gemm_grouped.py",
         "//src/tessera:window_geometry.py",
@@ -10680,8 +10783,11 @@ ts_py_library(
     data = [
         "_endpoint_fixture.py",
         "_endpoint_runtime_fixture.py",
+        "_nvfp4_stock.py",
         "_rdna_staging_check.py",
+        "_rdna_wmma_bounds.py",
         "_routed_classes_plugin_fixture.py",
+        "_tautology.py",
         "accounting_source_support.py",
         "artifact_fixtures.py",
         "box_artifacts.py",
@@ -10828,6 +10934,7 @@ ts_py_library(
         "test_doc_scope_69.py",
         "test_e4m3_ladder.py",
         "test_e4m3_prefill.py",
+        "test_embedding_gather.py",
         "test_encode_host_sync_contract.py",
         "test_encoder_fit_caps.py",
         "test_encoder_identity.py",
@@ -11035,6 +11142,7 @@ ts_py_library(
         "test_native_window_moe_classes_plugin.py",
         "test_native_window_moe_method.py",
         "test_no_gridbook_import.py",
+        "test_no_tautological_tests.py",
         "test_nope_execution_identity.py",
         "test_nvfp4_vllm_http.py",
         "test_original_wire_generation_origins.py",
@@ -11221,6 +11329,7 @@ ts_py_library(
         "test_stock_declared_format.py",
         "test_stock_input_scale_join.py",
         "test_stock_interface.py",
+        "test_stock_nvfp4_t2.py",
         "test_stock_shard_scheduling.py",
         "test_suite_container_native.py",
         "test_suite_deadline.py",
@@ -11840,6 +11949,7 @@ ts_py_library(
         "//src/tessera:serving/dense_ownership.py",
         "//src/tessera:serving/dispatch_spec.py",
         "//src/tessera:serving/e4m3_prefill.py",
+        "//src/tessera:serving/embedding.py",
         "//src/tessera:serving/endpoint_runtime.py",
         "//src/tessera:serving/ext.py",
         "//src/tessera:serving/flags.py",
@@ -11875,6 +11985,8 @@ ts_py_library(
         "//src/tessera:serving/source_identity.py",
         "//src/tessera:serving/sp_tile_overlap.py",
         "//src/tessera:serving/stock_interface.py",
+        "//src/tessera:serving/stock_nvfp4_native.py",
+        "//src/tessera:serving/stock_nvfp4_t2.py",
         "//src/tessera:serving/timing_panel.py",
         "//src/tessera:serving/topology.py",
         "//src/tessera:serving/weights_mapper.py",
@@ -13508,6 +13620,7 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
+        "//src/tessera:errors",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/mla_prefill",
     ],
@@ -13871,7 +13984,6 @@ ts_py_library(
         "//src/tessera:serving/config",
         "//src/tessera:serving/lane",
         "//src/tessera:serving/mtp_draft_lifetime",
-        "//src/tessera:serving/scheme",
         ":serving_dispatch_support",
     ],
 )
@@ -15196,6 +15308,7 @@ ts_py_library(
         "//src/tessera:serving/dense_ownership.py",
         "//src/tessera:serving/dispatch_spec.py",
         "//src/tessera:serving/e4m3_prefill.py",
+        "//src/tessera:serving/embedding.py",
         "//src/tessera:serving/endpoint_runtime.py",
         "//src/tessera:serving/ext.py",
         "//src/tessera:serving/flags.py",
@@ -15232,11 +15345,45 @@ ts_py_library(
         "//src/tessera:serving/source_identity.py",
         "//src/tessera:serving/sp_tile_overlap.py",
         "//src/tessera:serving/stock_interface.py",
+        "//src/tessera:serving/stock_nvfp4_native.py",
+        "//src/tessera:serving/stock_nvfp4_t2.py",
         "//src/tessera:serving/telemetry.py",
         "//src/tessera:serving/timing_panel.py",
         "//src/tessera:serving/topology.py",
         "//src/tessera:serving/weights_mapper.py",
         "//src/tessera:serving/window.py",
+    ],
+)
+
+ts_py_test(
+    name = "test_no_tautological_tests",
+    path = "tests/test_no_tautological_tests.py",
+    library = ":test_no_tautological_tests_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_no_tautological_tests.bytes",
+    path = "tests/test_no_tautological_tests.py",
+    library = ":test_no_tautological_tests_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_no_tautological_tests_lib",
+    srcs = [
+        "test_no_tautological_tests.py",
+    ],
+    deps = [
+        ":_tautology",
     ],
 )
 
@@ -15525,6 +15672,7 @@ ts_py_library(
         "//src/tessera:serving/moe_route",
         "//src/tessera:serving/nvfp4_moe_route",
         "//src/tessera:serving/projection_routes",
+        "//src/tessera:serving/stock_nvfp4_t2",
         "//tools:__init__",
         "//tools:check_wheel",
     ],
@@ -17668,6 +17816,7 @@ ts_py_library(
         "//src/tessera:serving/csrc/rdna_regdirect_bf16.cuh",
         "//src/tessera:serving/csrc/rdna_regdirect_common.cuh",
         "//src/tessera:serving/csrc/rdna_wmma.cuh",
+        "csrc/rdna_wmma_bounds.h",
         "csrc/test_rdna_regdirect_bf16.hip",
     ],
     deps = [
@@ -17681,6 +17830,7 @@ ts_py_library(
         "//src/tessera:rdna_regdirect_bf16",
         "//src/tessera:unit_artifact",
         ":_rdna_staging_check",
+        ":_rdna_wmma_bounds",
         ":window_pack_reference",
     ],
 )
@@ -17695,6 +17845,7 @@ ts_py_library(
         "//src/tessera:serving/csrc/rdna_regdirect.cuh",
         "//src/tessera:serving/csrc/rdna_regdirect_common.cuh",
         "//src/tessera:serving/csrc/rdna_wmma.cuh",
+        "csrc/rdna_wmma_bounds.h",
         "csrc/test_rdna_regdirect.hip",
     ],
     deps = [
@@ -17787,6 +17938,7 @@ ts_py_library(
         "//src/tessera:export",
         "//src/tessera:rdna_window",
         "//src/tessera:unit_artifact",
+        ":_rdna_wmma_bounds",
         ":window_pack_reference",
     ],
 )
@@ -18204,6 +18356,8 @@ ts_py_library(
         "//src/tessera:regdirect_routed",
         "//src/tessera:routed_class_dispatch",
         "//src/tessera:routed_fused",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/native_ops",
     ],
 )
 
@@ -23227,6 +23381,7 @@ ts_py_library(
         "//src/tessera:serving/mla_sparse_sm120",
         "//src/tessera:serving/projection_routes",
         "//src/tessera:serving/scheme",
+        "//src/tessera:serving/stock_nvfp4_t2",
     ],
 )
 
@@ -23553,6 +23708,7 @@ ts_py_library(
         "//src/tessera:serving/glm53_nope",
         "//src/tessera:serving/mla_sparse_sm120",
         "//src/tessera:serving/projection_routes",
+        "//src/tessera:serving/stock_nvfp4_t2",
     ],
 )
 
@@ -23585,12 +23741,18 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
+        "//src/tessera:alphabet",
+        "//src/tessera:export",
+        "//src/tessera:fused",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/head_route",
         "//src/tessera:serving/lane",
         "//src/tessera:serving/native_ops",
         "//src/tessera:serving/scheme",
         "//src/tessera:serving/telemetry",
+        "//src/tessera:stock",
+        "//src/tessera:unit_artifact",
+        ":_nvfp4_stock",
         ":serving_fp8_route_support",
     ],
 )
@@ -23832,6 +23994,7 @@ ts_py_library(
         "//src/tessera:serving/glm53_graphs",
         "//src/tessera:serving/mla_sparse_sm120",
         "//src/tessera:serving/projection_routes",
+        "//src/tessera:serving/stock_nvfp4_t2",
     ],
 )
 
@@ -24227,6 +24390,7 @@ ts_py_library(
         "//src/tessera:serving/mla_sparse_sm120",
         "//src/tessera:serving/projection_routes",
         "//src/tessera:serving/scheme",
+        "//src/tessera:serving/stock_nvfp4_t2",
         "//src/tessera:serving/telemetry",
     ],
 )
@@ -24347,6 +24511,7 @@ ts_py_library(
         "//src/tessera:serving/glm53_graphs",
         "//src/tessera:serving/mla_sparse_sm120",
         "//src/tessera:serving/projection_routes",
+        "//src/tessera:serving/stock_nvfp4_t2",
     ],
 )
 
@@ -24428,6 +24593,7 @@ ts_py_library(
         "//src/tessera:serving/nvfp4_route",
         "//src/tessera:serving/scheme",
         "//src/tessera:serving/telemetry",
+        ":_nvfp4_stock",
     ],
 )
 
@@ -24564,6 +24730,7 @@ ts_py_library(
         "//src/tessera:serving/dense_ownership.py",
         "//src/tessera:serving/dispatch_spec.py",
         "//src/tessera:serving/e4m3_prefill.py",
+        "//src/tessera:serving/embedding.py",
         "//src/tessera:serving/endpoint_runtime.py",
         "//src/tessera:serving/flags.py",
         "//src/tessera:serving/fp8_route.py",
@@ -24593,6 +24760,7 @@ ts_py_library(
         "//src/tessera:serving/source_identity.py",
         "//src/tessera:serving/sp_tile_overlap.py",
         "//src/tessera:serving/stock_interface.py",
+        "//src/tessera:serving/stock_nvfp4_native.py",
         "//src/tessera:serving/timing_panel.py",
         "//src/tessera:serving/topology.py",
         "//src/tessera:serving/weights_mapper.py",
@@ -24614,6 +24782,7 @@ ts_py_library(
         "//src/tessera:serving/moe_route",
         "//src/tessera:serving/native_ops",
         "//src/tessera:serving/nvfp4_moe_route",
+        "//src/tessera:serving/stock_nvfp4_t2",
         "//src/tessera:serving/telemetry",
     ],
 )
@@ -26204,6 +26373,47 @@ ts_py_library(
         "//src/tessera:stock",
         "//src/tessera:unit_artifact",
         ":box_artifacts",
+    ],
+)
+
+ts_py_test(
+    name = "test_stock_nvfp4_t2",
+    path = "tests/test_stock_nvfp4_t2.py",
+    library = ":test_stock_nvfp4_t2_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_stock_nvfp4_t2.bytes",
+    path = "tests/test_stock_nvfp4_t2.py",
+    library = ":test_stock_nvfp4_t2_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_stock_nvfp4_t2_lib",
+    srcs = [
+        "test_stock_nvfp4_t2.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/config",
+        "//src/tessera:serving/endpoint_runtime",
+        "//src/tessera:serving/flags",
+        "//src/tessera:serving/glm53_graphs",
+        "//src/tessera:serving/mla_sparse_sm120",
+        "//src/tessera:serving/projection_routes",
+        "//src/tessera:serving/stock_nvfp4_native",
+        "//src/tessera:serving/stock_nvfp4_t2",
     ],
 )
 
@@ -29439,6 +29649,7 @@ ts_py_library(
         "//src/tessera:serving/glm53_graphs",
         "//src/tessera:serving/mla_sparse_sm120",
         "//src/tessera:serving/projection_routes",
+        "//src/tessera:serving/stock_nvfp4_t2",
         ":vllm_stub_support",
     ],
 )
@@ -30218,6 +30429,7 @@ ts_py_library(
         "//src/tessera:serving/glm53_graphs",
         "//src/tessera:serving/mla_sparse_sm120",
         "//src/tessera:serving/projection_routes",
+        "//src/tessera:serving/stock_nvfp4_t2",
     ],
 )
 

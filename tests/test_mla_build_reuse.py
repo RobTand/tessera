@@ -1,5 +1,6 @@
 """Retained native build identity must be checked before compiler or dlopen."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
 import sys
 import threading
@@ -8,6 +9,7 @@ from types import ModuleType, SimpleNamespace
 import pytest
 
 pytest.importorskip('torch')
+from tessera.errors import GrammarError
 from tessera.serving import mla_prefill as mla
 
 
@@ -199,6 +201,23 @@ def test_stale_build_ninja_from_another_selector_is_refused(native_build, monkey
     assert not list(native_build.root.glob('*.manifest.json'))
 
 
+def _launch_tensors(device, *, physical_device="cpu"):
+    torch = mla.torch
+
+    class DeviceTensor(torch.Tensor):
+        @property
+        def device(self):
+            return device
+
+    def empty(shape, dtype):
+        t = torch.empty(shape, dtype=dtype, device=physical_device)
+        return t if t.device == device else t.as_subclass(DeviceTensor)
+
+    return [empty((2, 32, 512), torch.bfloat16), empty((1, 64, 656), torch.uint8),
+            empty((2, 2176), torch.int32), empty((2, 32, 512), torch.bfloat16),
+            empty((2, 40), torch.float32)[:, :32]]
+
+
 def test_retained_launch_configures_on_query_device(native_build, monkeypatch):
     from contextlib import contextmanager
 
@@ -219,16 +238,12 @@ def test_retained_launch_configures_on_query_device(native_build, monkeypatch):
     lib = mla.MlaPrefillLibrary(native_build.root)
     seen = []
     lib.launch = lambda *args: seen.append(current) or 0
-    tensor = SimpleNamespace(device=query_device, shape=(65,2176), data_ptr=lambda: 16,
-                             stride=lambda dim: 1, element_size=lambda: 1)
-    lib.call(1, tensor, tensor, tensor, tensor, tensor)
+    lib.call(1, *_launch_tensors(query_device))
     assert seen == [query_device]
     assert current == mla.torch.device('cuda:0')
 
 
 def test_retained_handles_serialize_native_configuration(native_build, monkeypatch):
-    from contextlib import nullcontext
-
     device = mla.torch.device('cuda:0')
     monkeypatch.setattr(mla.torch.cuda, 'device', lambda dev: nullcontext())
     monkeypatch.setattr(mla.torch.cuda, 'current_stream', lambda dev: SimpleNamespace(cuda_stream=1))
@@ -261,11 +276,76 @@ def test_retained_handles_serialize_native_configuration(native_build, monkeypat
         return 0
 
     first.launch, second.launch = initialize, reuse
-    tensor = SimpleNamespace(device=device, shape=(65,2176), data_ptr=lambda: 16,
-                             stride=lambda dim: 1, element_size=lambda: 1)
+    tensors = _launch_tensors(device)
     with ThreadPoolExecutor(2) as pool:
-        one = pool.submit(first.call, 1, *[tensor] * 5)
+        one = pool.submit(first.call, 1, *tensors)
         assert active.wait(30)
-        two = pool.submit(second.call, 1, *[tensor] * 5)
+        two = pool.submit(second.call, 1, *tensors)
         one.result()
         two.result()
+
+
+@pytest.fixture
+def recorded_launch(monkeypatch):
+    torch = mla.torch
+    real_cuda = torch.cuda.is_available()
+    tensors = _launch_tensors(torch.device("cuda", 0), physical_device="cuda" if real_cuda else "cpu")
+    args = dict(zip(("q", "kv", "indices", "out", "lse"), tensors))
+    if not real_cuda:
+        monkeypatch.setattr(torch.cuda, "device", lambda dev: nullcontext())
+        monkeypatch.setattr(torch.cuda, "current_stream", lambda dev: SimpleNamespace(cuda_stream=1))
+    calls = []
+    lib = object.__new__(mla.MlaPrefillLibrary)
+    lib.launch = lambda *pointers: calls.append(pointers) or 0
+    lib.call(1, **args)
+    assert len(calls) == 1
+    assert calls[0][1:6] == tuple(t.data_ptr() for t in tensors)
+    assert calls[0][-4:-1] == (64 * 656, 40, 656)
+    return lib, args, calls
+
+
+@pytest.mark.parametrize("field", ["q", "kv", "indices", "out", "lse"])
+def test_library_refuses_negative_view_before_launch(field, recorded_launch):
+    lib, args, calls = recorded_launch
+    args[field] = args[field]._neg_view()
+    with pytest.raises(GrammarError, match=rf"^{field} .*negative view"):
+        lib.call(1, **args)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("field,change,reason", [
+    ("q", lambda t: t[:1].expand_as(t), "contiguous"),
+    ("kv", lambda t: t[:, :1].expand_as(t), "contiguous"),
+    ("indices", lambda t: t[:, :1].expand_as(t), "contiguous"),
+    ("out", lambda t: t[:, :, :511], "shape"),
+    ("out", lambda t: t.view(mla.torch.float16), "bfloat16"),
+    ("out", lambda t: t.new_empty(t.numel() + 1)[1:].view_as(t), "16-byte aligned"),
+    ("lse", lambda t: t[:, :1].expand_as(t), "adjacent heads"),
+    ("lse", lambda t: t.as_strided(t.shape, (31, 1)), "row pitch"),
+], ids=["query-stride", "cache-stride", "index-stride", "output-shape", "output-dtype",
+        "output-alignment", "lse-inner-stride", "lse-row-pitch"])
+def test_mla_refuses_invalid_layout(field, change, reason, recorded_launch):
+    lib, args, calls = recorded_launch
+    args[field] = change(args[field])
+    with pytest.raises(GrammarError, match=rf"^{field} .*{reason}"):
+        lib.call(1, **args)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("case,reason", [
+    ("output-input", "out overlaps q"),
+    ("output-output", "lse overlaps out"),
+    ("expanded-output", "out .*contiguous"),
+])
+def test_mla_refuses_aliased_outputs(case, reason, recorded_launch):
+    lib, args, calls = recorded_launch
+    if case == "output-input":
+        args["out"] = args["q"]
+    else:
+        backing = args["out"].flatten()
+        args["lse"] = backing[8:136].view(mla.torch.float32).view(2, 32)
+        if case == "expanded-output":
+            args["out"] = backing[:1].expand_as(args["q"])
+    with pytest.raises(GrammarError, match=reason):
+        lib.call(1, **args)
+    assert len(calls) == 1

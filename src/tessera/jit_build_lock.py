@@ -1,52 +1,31 @@
-"""Serialize a JIT extension build with a lock the kernel releases (#600).
+"""Guard JIT builds and reserve their output paths (#600, #1161).
 
-``kernel_window_gemv._ext`` builds ``tessera_window_gemv`` through
-``torch.utils.cpp_extension.load``, which serializes concurrent builds of one
-extension with a ``lock`` file in its build directory. In the torch releases
-this fleet runs that file is a ``FileBaton``: an ``O_EXCL`` file the builder
-deletes on completion, and every waiter polls for it to disappear with no
-timeout and no owner check. A builder killed mid-build -- an OOM kill, a
-withdrawn run, a container torn down under it -- never deletes it, and every
-later load of the extension then waits forever: the observed failure mode is
-a build directory holding a 0-byte ``lock`` with no process behind it, and
-``_ext()`` wedged on the next serve. Later torch releases hold an advisory
-``flock`` on the same path instead (pytorch#189245), which the kernel
-releases when its holder dies; a leftover file there blocks nobody.
+Torch's FileBaton can survive a killed builder. The kernel releases Tessera's
+flock when the builder exits. In the guarded namespace, a held Tessera flock
+lets the next builder remove an abandoned torch baton. A live torch flock
+holder on the baton still has priority.
 
-:func:`jit_build_lock` holds an ``fcntl.flock`` on a separate file,
-``tessera.build.flock``, around ``load``. Its build directory has a fresh,
-guarded namespace: pre-upgrade builders use the legacy directory and do not
-hold our flock. Only guarded builders can enter the new directory, so a
-``lock`` file found there under the guard is a dead builder's baton and can
-be removed without an age threshold. A non-blocking ``flock`` on ``lock``
-also protects a live torch release that owns that file directly.
-
-This module is Tessera's own copy of the mechanism PrismaQuant carries at
-``prismaquant/kernels/jit_build_lock.py`` (PQ #1174) -- not imported from
-there. Tessera stands alone (tessera#599, ``AGENTS.md``): a wire, encoder,
-decoders, kernels and a vLLM plugin that a served process loads have no
-business depending on a sibling repository's package to build their own
-extension. The two copies share a hazard, not a dependency.
-
-Kept stdlib-only on purpose: a build-lock guard is exactly the kind of thing
-a producer with no torch installed -- or a test proving this module's own
-correctness on CPU -- needs to reach without paying for a torch import (see
-the byte-layer proof in ``.github/workflows/ci.yml``). The caller names the
-build directory; ``_ext`` already computes its own.
+The build flock serializes source conversion and links. A second flock
+reserves the output until its last holder exits or calls exec. Other
+processes get private output directories.
 """
 from __future__ import annotations
 
 from contextlib import contextmanager
 import errno
 import fcntl
+from io import FileIO
 import os
 from pathlib import Path
+from tempfile import mkdtemp
+from threading import Lock
 
 __all__ = [
     "GUARD_NAME",
     "GUARDED_BUILD_SUFFIX",
     "TORCH_BATON_NAME",
     "clear_stale_baton",
+    "jit_build_directory",
     "jit_build_lock",
 ]
 
@@ -57,6 +36,62 @@ GUARD_NAME = "tessera.build.flock"
 GUARDED_BUILD_SUFFIX = "_tessera_guarded_v1"
 #: The file ``torch.utils.cpp_extension`` serializes a build with.
 TORCH_BATON_NAME = "lock"
+_BUILDING = "tessera.building"
+_LOCK_CONFLICTS = (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES)
+
+# Keep the descriptor registry and workspace choices across module reloads.
+if "_TRANSIENT_FILES" not in globals():
+    _TRANSIENT_FILES: set[FileIO] = set()
+    _FD_LOCK = Lock()
+    _FORK_GENERATION = 0
+    _WORKSPACES: dict[tuple[Path, int], Path] = {}
+
+    def _release_after_fork():
+        global _FORK_GENERATION
+        _FORK_GENERATION += 1
+        _FD_LOCK.release()
+
+    def _close_inherited_guards():
+        for handle in _TRANSIENT_FILES:
+            handle.close()
+        _TRANSIENT_FILES.clear()
+        _release_after_fork()
+
+    os.register_at_fork(before=_FD_LOCK.acquire, after_in_parent=_release_after_fork,
+                        after_in_child=_close_inherited_guards)
+
+
+def _close_transient_file(handle: FileIO):
+    interrupt = None
+    while True:
+        try:
+            with _FD_LOCK:
+                handle.close()
+                _TRANSIENT_FILES.discard(handle)
+            break
+        except KeyboardInterrupt as error:
+            # FileIO.close is idempotent, even if the fd was reused.
+            interrupt = error
+    if interrupt is not None:
+        raise interrupt
+
+
+@contextmanager
+def _transient_file(path: Path, mode: str):
+    while True:
+        generation, handle = _FORK_GENERATION, None
+        try:
+            handle = FileIO(path, mode)
+            with _FD_LOCK:
+                # A fork during open may inherit this handle before registration.
+                if generation != _FORK_GENERATION:
+                    continue
+                _TRANSIENT_FILES.add(handle)
+            yield handle
+            return
+        finally:
+            if handle is not None:
+                _close_transient_file(handle)
 
 
 def clear_stale_baton(build_directory) -> bool:
@@ -69,24 +104,21 @@ def clear_stale_baton(build_directory) -> bool:
     directory = Path(build_directory)
     if not directory.name.endswith(GUARDED_BUILD_SUFFIX):
         raise ValueError(f"refusing to clear a legacy JIT build directory: {directory}")
-    path = directory / TORCH_BATON_NAME
     try:
-        fd = os.open(path, os.O_RDONLY)
-    except FileNotFoundError:
-        return False
-    try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as error:
-            if error.errno in (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES):
-                return False  # a live torch flock holder owns it
-            raise
-        # Only a baton this process just flocked is removed; the flock is
-        # released with the descriptor below.
-        path.unlink(missing_ok=True)
-        return True
-    finally:
-        os.close(fd)
+        path = directory / TORCH_BATON_NAME
+        with _transient_file(path, "r+") as fd:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as error:
+                if error.errno in _LOCK_CONFLICTS:
+                    return False
+                raise
+            path.unlink(missing_ok=True)
+            return True
+    except OSError as error:
+        if error.errno in (errno.ENOENT, errno.EACCES):
+            return False
+        raise
 
 
 @contextmanager
@@ -99,13 +131,54 @@ def jit_build_lock(build_directory):
     if not directory.name.endswith(GUARDED_BUILD_SUFFIX):
         raise ValueError(f"refusing to guard a legacy JIT build directory: {directory}")
     directory.mkdir(parents=True, exist_ok=True)
-    fd = os.open(directory / GUARD_NAME, os.O_RDWR | os.O_CREAT, 0o644)
-    try:
+    with _transient_file(directory / GUARD_NAME, "a+") as fd:
         fcntl.flock(fd, fcntl.LOCK_EX)
         removed = clear_stale_baton(directory)
         if removed:
             print(f"[jit-build-lock] removed a stale torch build lock left by a "
                   f"killed builder: {directory / TORCH_BATON_NAME}", flush=True)
         yield removed
-    finally:
-        os.close(fd)  # closing the only descriptor releases the flock
+
+
+def _reserve_reusable_directory(directory: Path) -> Path | None:
+    stem = directory.name.removesuffix(GUARDED_BUILD_SUFFIX)
+    reusable = directory.with_name(f"{stem}_leased{GUARDED_BUILD_SUFFIX}")
+    reusable.mkdir(exist_ok=True)
+    # A failed build can leave a compiler running in this directory.
+    if (reusable / _BUILDING).exists():
+        return None
+    lease = os.open(reusable / "tessera.library.flock", os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o644)
+    try:
+        fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BaseException as error:
+        os.close(lease)
+        if not isinstance(error, OSError) or error.errno not in _LOCK_CONFLICTS:
+            raise
+        return None
+    # The kernel closes this lease when the last holder exits or calls exec.
+    return reusable
+
+
+@contextmanager
+def jit_build_directory(build_directory):
+    """Hold the shared guard and yield a build directory owned by this process."""
+    directory = Path(build_directory).resolve()
+    pid = os.getpid()
+    key = directory, pid
+    with jit_build_lock(directory):
+        workspace = _WORKSPACES.get(key) or _reserve_reusable_directory(directory)
+        stem = directory.name.removesuffix(GUARDED_BUILD_SUFFIX)
+        while True:
+            if workspace is None or (workspace / _BUILDING).exists():
+                workspace = Path(mkdtemp(prefix=f"{stem}_worker-{pid}-",
+                                         suffix=GUARDED_BUILD_SUFFIX, dir=directory.parent))
+            with jit_build_lock(workspace):
+                if not (workspace / TORCH_BATON_NAME).exists():
+                    _WORKSPACES[key] = workspace
+                    marker = workspace / _BUILDING
+                    marker.touch(exist_ok=False)
+                    yield str(workspace)
+                    if os.getpid() == pid:
+                        marker.unlink()
+                    return
+            workspace = None

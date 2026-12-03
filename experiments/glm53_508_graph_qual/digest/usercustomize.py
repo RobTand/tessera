@@ -743,20 +743,25 @@ if _DIGEST_PATH or _MOE_DET or (_PROF_DIR and _PROF_TRIGGER) or _CAPTURE_LOG:
 #     descriptors and successful/failed host replay returns, separately from
 #     dispatch attempts. Successful return is not device completion.
 #     Each engine process rewrites ``<prefix>.<pid>.json`` with
-#     the running totals at most once a second and after every capture, so an
-#     equality arm can check owner-local captured tuple coverage. Host-side
-#     bookkeeping only: no device work, no arithmetic change.
+#     its live totals. Successful worker shutdown publishes the final snapshot
+#     with the worker's rank. Give every TP worker a distinct rank-tagged
+#     prefix and pass the launch UUID hex in GA_DISPATCH_ATTEMPT.
 _GA_DISPATCH_LOG = os.environ.get("GA_DISPATCH_LOG")
+_GA_DISPATCH_ATTEMPT = os.environ.get("GA_DISPATCH_ATTEMPT")
 
 if _GA_DISPATCH_LOG:
     import importlib.abc as _ga_abc
+    import inspect as _ga_inspect
     import json as _ga_json
     import sys as _ga_sys
     import threading as _ga_threading
     import time as _ga_time
+    import weakref as _ga_weakref
 
     def _ga_state():
         return {"pid": os.getpid(), "counts": {}, "captured": {}, "owner_evidence": {},
+                "managers": _ga_weakref.WeakKeyDictionary(),
+                "closed": False, "active_replays": 0,
                 "flusher_started": False, "depth": {}, "serving": _ga_threading.local(), "last": 0.0,
                 "lock": _ga_threading.Lock(), "write_lock": _ga_threading.Lock(), "dirty": False}
 
@@ -779,30 +784,56 @@ if _GA_DISPATCH_LOG:
             _ga_threading.Thread(target=_ga_flusher, name="ga702-flush", daemon=True).start()
 
     def _ga_owner(manager):
-        key = f"{type(manager).__name__}@{id(manager):x}"
+        key = _GA["managers"].get(manager)
+        if key is None:
+            name = type(manager).__name__
+            key = f"{name}@{id(manager):x}"
+            if key in _GA["owner_evidence"]:
+                # A new manager can reuse a freed address. Keep both histories.
+                key = f"{name}@0{len(_GA['owner_evidence']):x}"
+            _GA["managers"][manager] = key
         return key, _GA["owner_evidence"].setdefault(key, dict(
             capture_complete=False, capture_error=None, captured=[], replays=[], replay_failures=[]))
 
     def _ga_descriptor(desc, bound):
-        return dict(mode=getattr(getattr(desc, "cg_mode", None), "name", "?"),
-                    tokens=getattr(desc, "num_tokens", None),
-                    num_reqs=getattr(desc, "num_reqs", None), max_seq_len=bound)
+        try:
+            record = dict(mode=desc.cg_mode.name, tokens=desc.num_tokens, num_reqs=desc.num_reqs,
+                          max_seq_len=bound, uniform_token_count=desc.uniform_token_count,
+                          max_query_len=desc.max_query_len, num_active_loras=desc.num_active_loras,
+                          num_ubatches=desc.num_ubatches)
+        except Exception:
+            return {}
+        return record if all(type(v) in (int, str, type(None)) for v in record.values()) else {}
+
+    def _ga_error(exc):
+        try:
+            return repr(exc)
+        except BaseException:
+            try:
+                return type(exc).__name__
+            except BaseException:
+                return "<exception>"
 
     def _ga_capture_wrapper(original):
         def capture(self, *args, **kwargs):
             _ga_process()
+            if getattr(_GA["serving"], "profiling", False):
+                return original(self, *args, **kwargs)
             with _GA["lock"]:
-                key, owner = _ga_owner(self)
-                depth = _GA["depth"].get(key, 0)
-                if depth == 0:
-                    # Replace, rather than mutate, the generation: an in-flight
-                    # old replay cannot add its return to this new capture.
-                    owner = dict(capture_complete=False, capture_error=None, captured=[],
-                                 replays=[], replay_failures=[])
-                    _GA["owner_evidence"][key] = owner
-                    _GA["captured"][key] = []
-                    _GA["dirty"] = True
-                _GA["depth"][key] = depth + 1
+                owner = None
+                if not _GA["closed"]:
+                    key, owner = _ga_owner(self)
+                    depth = _GA["depth"].get(key, 0)
+                    if depth == 0:
+                        # Keep an in-flight replay attached to its old capture.
+                        owner = dict(capture_complete=False, capture_error=None, captured=[],
+                                     replays=[], replay_failures=[])
+                        _GA["owner_evidence"][key] = owner
+                        _GA["captured"][key] = []
+                        _GA["dirty"] = True
+                    _GA["depth"][key] = depth + 1
+            if owner is None:
+                return original(self, *args, **kwargs)
             if depth == 0:
                 # Publish invalidation before capture work can fail or be interrupted.
                 try:
@@ -812,31 +843,35 @@ if _GA_DISPATCH_LOG:
             completed = False
             try:
                 out = original(self, *args, **kwargs)
-                gg = _ga_sys.modules.get("tessera.serving.glm53_graphs")
-                bound = gg._STATE.capture_bound if gg is not None else None
-                # Read the actual keys, never extrapolate a size-by-class product.
-                inventory = getattr(self, "_tessera_graphs_by_bound", None)
-                graphs = inventory.items() if inventory and bound is None else [(bound, self.graphs)]
-                records = [_ga_descriptor(desc, applied)
-                           for applied, captured in graphs for desc in captured]
+            except BaseException as exc:
+                error = _ga_error(exc)
+                with _GA["lock"]:
+                    owner["capture_error"] = error
+                raise
+            else:
+                try:
+                    gg = _ga_sys.modules.get("tessera.serving.glm53_graphs")
+                    bound = gg._STATE.capture_bound if gg is not None else None
+                    inventory = getattr(self, "_tessera_graphs_by_bound", None)
+                    graphs = inventory.items() if inventory and bound is None else [(bound, self.graphs)]
+                    records = [_ga_descriptor(desc, applied)
+                               for applied, captured in graphs for desc in captured]
+                    if any(not record for record in records):
+                        raise ValueError("unreadable graph descriptor")
+                    completed = getattr(self, "_graphs_captured", False) is True
+                except Exception as exc:
+                    error = _ga_error(exc)
+                    with _GA["lock"]:
+                        owner["capture_error"] = owner["capture_error"] or f"unreadable capture inventory ({error})"
+                    return out
                 with _GA["lock"]:
                     if depth == 0:
                         # The outer result is authoritative: a model override
                         # may remove/replace graphs after an inner capture.
                         owner["captured"] = records
-                    else:
-                        for record in records:
-                            if record not in owner["captured"]:
-                                owner["captured"].append(record)
-                    if not getattr(self, "_graphs_captured", False):
+                    if not completed:
                         owner["capture_error"] = owner["capture_error"] or "capture incomplete"
-                    completed = True
                 return out  # None is a successful return too.
-            except BaseException as exc:
-                with _GA["lock"]:
-                    owner["capture_complete"] = False
-                    owner["capture_error"] = repr(exc)
-                raise
             finally:
                 with _GA["lock"]:
                     _GA["depth"][key] -= 1
@@ -844,7 +879,8 @@ if _GA_DISPATCH_LOG:
                         # self.graphs points at only the final bound after split
                         # capture. This diagnostic is the actual inventory's token
                         # marginal, not the final bound's or a Cartesian guess.
-                        _GA["captured"][key] = sorted({d["tokens"] for d in owner["captured"]})
+                        _GA["captured"][key] = sorted({d["tokens"] for d in owner["captured"]
+                                                       if type(d["tokens"]) is int})
                         owner["capture_complete"] = completed and owner["capture_error"] is None
                         _GA["dirty"] = True
                 if depth == 0:
@@ -857,48 +893,63 @@ if _GA_DISPATCH_LOG:
         return capture
 
     def _ga_replay_bound(manager):
-        for applied, graphs in (getattr(manager, "_tessera_graphs_by_bound", None) or {}).items():
-            if manager.graphs is graphs:
-                return applied
-        return None
+        try:
+            inventory = getattr(manager, "_tessera_graphs_by_bound", None)
+            if inventory is None:
+                return None
+            for applied, graphs in inventory.items():
+                if manager.graphs is graphs and type(applied) is int:
+                    return applied
+        except Exception:
+            pass
+        return "unreadable capture bound"
 
     def _ga_replay_wrapper(original, layered=False):
         def run_fullgraph(self, desc, *args, **kwargs):
             _ga_process()
             if not getattr(_GA["serving"], "on", False):
                 return original(self, desc, *args, **kwargs)
-            with _GA["lock"]:
-                key, owner = _ga_owner(self)
-                # Invalidation replaces the owner before underlying capture
-                # replaces the installed maps. A call entering that transition
-                # may still replay old graphs, even if it returns after capture
-                # completes. Freeze eligibility here, not at return.
-                success_eligible = _GA["depth"].get(key, 0) == 0
             active = getattr(_GA["serving"], "replaying", None)
             if active is None:
                 active = _GA["serving"].replaying = {}
-            if key in active:
-                # The inner call sees the map selected by serving. The outer
-                # observer owns the outcome, including failures before selection.
-                active[key]["max_seq_len"] = _ga_replay_bound(self)
+            with _GA["lock"]:
+                owner = None
+                if not _GA["closed"]:
+                    key, owner = _ga_owner(self)
+                    outer = key not in active
+                    if outer:
+                        # A replay entering during recapture may use the old maps.
+                        success_eligible = _GA["depth"].get(key, 0) == 0
+                        _GA["active_replays"] += 1
+            if owner is None or (not outer and layered):
                 return original(self, desc, *args, **kwargs)
             record = _ga_descriptor(desc, None if layered else _ga_replay_bound(self))
-            active[key] = record
+            if not outer:
+                active[key] = (record, False)
+                out = original(self, desc, *args, **kwargs)
+                active[key] = (record, True)
+                return out
+            active[key] = (record, False)
+            records, error = None, None
             try:
                 out = original(self, desc, *args, **kwargs)
             except BaseException as exc:
-                record["error"] = repr(exc)
+                error = _ga_error(exc)
                 records = owner["replay_failures"]
                 raise
             else:
-                records = owner["replays"] if success_eligible else None
+                if success_eligible and (not layered or active[key][1]):
+                    records = owner["replays"]
                 return out
             finally:
-                del active[key]
-                if records is not None:
-                    with _GA["lock"]:
+                record, _ = active.pop(key)
+                if error is not None:
+                    record["error"] = error
+                with _GA["lock"]:
+                    _GA["active_replays"] -= 1
+                    if records is not None:
                         for item in records:
-                            if all(item.get(k) == v for k, v in record.items()):
+                            if len(item) == len(record) + 1 and all(item.get(k) == v for k, v in record.items()):
                                 item["count"] += 1
                                 break
                         else:
@@ -907,7 +958,7 @@ if _GA_DISPATCH_LOG:
         run_fullgraph._ga_replay_wrapper = lambda fn: _ga_replay_wrapper(fn, layered=True)
         return run_fullgraph
 
-    def _ga_flush(force=False):
+    def _ga_flush(force=False, *, final_rank=None):
         _ga_process()
         # Snapshot and atomic publication are ONE writer transaction. Taking
         # the snapshot before this lock lets a delayed older writer overwrite
@@ -915,13 +966,22 @@ if _GA_DISPATCH_LOG:
         with _GA["write_lock"]:
             now = _ga_time.monotonic()
             with _GA["lock"]:
-                if not force and now - _GA["last"] < 1.0:
+                final = final_rank is not None
+                if _GA["closed"] or (not (force or final) and now - _GA["last"] < 1.0):
                     return
+                if final:
+                    _GA["closed"] = True
+                    if _GA["active_replays"] or any(_GA["depth"].values()):
+                        return
                 _GA["last"] = now
-                rec = {"pid": os.getpid(), "captured": dict(_GA["captured"]),
+                rec = {"pid": os.getpid(), "rank": final_rank, "final": final,
+                       "attempt": _GA_DISPATCH_ATTEMPT,
+                       "captured": dict(_GA["captured"]),
                        "counts": dict(_GA["counts"]),
                        "owner_evidence": _ga_json.loads(_ga_json.dumps(_GA["owner_evidence"]))}
                 _GA["dirty"] = False
+            path = f"{_GA_DISPATCH_LOG}.{os.getpid()}.json"
+            tmp = f"{path}.{_ga_threading.get_ident()}.tmp"
             try:
                 # Do not nest the serving and observer state locks. Both are
                 # released before I/O, so accounting can continue during a write.
@@ -932,15 +992,17 @@ if _GA_DISPATCH_LOG:
                             "captured": {m: {str(b): n for b, n in by.items()}
                                          for m, by in gg.CAPTURED.items()},
                             "replays": {f"{m}|{b}": n for (m, b), n in gg.REPLAYS.items()}}
-                path = f"{_GA_DISPATCH_LOG}.{os.getpid()}.json"
                 # Thread-local temporary + atomic replace preserve byte integrity.
-                tmp = f"{path}.{_ga_threading.get_ident()}.tmp"
                 with open(tmp, "w") as fh:
                     _ga_json.dump(rec, fh, indent=0, sort_keys=True)
                 os.replace(tmp, path)
             except Exception:
                 with _GA["lock"]:
                     _GA["dirty"] = True
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
                 raise
 
     def _ga_patch_cudagraph(module):
@@ -969,6 +1031,8 @@ if _GA_DISPATCH_LOG:
         model = getattr(module, "ModelCudaGraphManager", None)
         if model is not None and "capture" in model.__dict__:
             model.capture = _ga_capture_wrapper(model.capture)
+        if model is not None and "run_fullgraph" in model.__dict__:
+            model.run_fullgraph = _ga_replay_wrapper(model.run_fullgraph, layered=True)
         cls.capture = _ga_capture_wrapper(cls.capture)
         cls.run_fullgraph = _ga_replay_wrapper(cls.run_fullgraph)
         _ga_process()
@@ -979,11 +1043,18 @@ if _GA_DISPATCH_LOG:
         # sample_tokens. Dummy and profiling runs pass dummy_run=True.
         cls = module.GPUModelRunner
         orig_exec, orig_sample = cls.execute_model, cls.sample_tokens
+        orig_capture = cls.capture_model
+        exec_signature = _ga_inspect.signature(orig_exec)
 
         def execute_model(self, *args, **kwargs):
             _ga_process()
+            try:
+                options = exec_signature.bind(self, *args, **kwargs).arguments
+            except TypeError:
+                return orig_exec(self, *args, **kwargs)
             previous = getattr(_GA["serving"], "on", False)
-            _GA["serving"].on = not kwargs.get("dummy_run", False)
+            _GA["serving"].on = not (options.get("dummy_run") or options.get("is_profile")
+                                     or getattr(_GA["serving"], "profiling", False))
             try:
                 return orig_exec(self, *args, **kwargs)
             finally:
@@ -992,21 +1063,47 @@ if _GA_DISPATCH_LOG:
         def sample_tokens(self, *args, **kwargs):
             _ga_process()
             previous = getattr(_GA["serving"], "on", False)
-            _GA["serving"].on = not kwargs.get("dummy_run", False)
+            _GA["serving"].on = not (kwargs.get("dummy_run") or getattr(_GA["serving"], "profiling", False))
             try:
                 return orig_sample(self, *args, **kwargs)
             finally:
                 _GA["serving"].on = previous
 
+        def capture_model(self, *args, **kwargs):
+            _ga_process()
+            previous = getattr(_GA["serving"], "profiling", False)
+            _GA["serving"].profiling = previous or kwargs.get("profile_only", False)
+            try:
+                return orig_capture(self, *args, **kwargs)
+            finally:
+                _GA["serving"].profiling = previous
+
         cls.execute_model = execute_model
         cls.sample_tokens = sample_tokens
+        cls.capture_model = capture_model
         print(f"[ga702] GPUModelRunner.execute_model/sample_tokens patched (pid {os.getpid()})",
               flush=True)
+
+    def _ga_patch_worker(module):
+        cls = module.WorkerWrapperBase
+        original = cls.shutdown
+
+        def shutdown(self):
+            out = original(self)
+            try:
+                rank = self.worker.rank
+                if type(rank) is int and rank >= 0:
+                    _ga_flush(final_rank=rank)
+            except Exception:
+                pass
+            return out
+
+        cls.shutdown = shutdown
 
     def _ga_flusher():
         # The last dispatches of a burst land inside the one-second window; a
         # daemon writes them once the burst is over.
-        seen = -1
+        seen = 0
         while True:
             _ga_time.sleep(1.0)
             gg = _ga_sys.modules.get("tessera.serving.glm53_graphs")
@@ -1016,6 +1113,8 @@ if _GA_DISPATCH_LOG:
             else:
                 replays = 0
             with _GA["lock"]:
+                if _GA["closed"]:
+                    return
                 dirty = _GA["dirty"]
             if dirty or replays != seen:
                 seen = replays
@@ -1027,6 +1126,7 @@ if _GA_DISPATCH_LOG:
     _GA_PATCHES = {
         "vllm.v1.worker.gpu.cudagraph_utils": _ga_patch_cudagraph,
         "vllm.v1.worker.gpu.model_runner": _ga_patch_runner,
+        "vllm.v1.worker.worker_base": _ga_patch_worker,
     }
 
     class _GAFinder(_ga_abc.MetaPathFinder):

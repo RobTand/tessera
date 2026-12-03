@@ -121,6 +121,49 @@ elif scenario == "branch":
     for seq_len in (64, 500, 1000):
         gg._STATE.step_max_seq_len = seq_len
         assert step() is manager.result
+elif scenario == "capture-unreadable":
+    assert step() is manager.result
+    manager.unreadable = True
+    assert manager.capture() is manager.result
+elif scenario == "outer-replay-failed":
+    manager.output_error = LookupError("output-sentinel")
+    try:
+        step()
+    except LookupError as exc:
+        assert exc is manager.output_error
+    else:
+        raise AssertionError("outer replay exception did not propagate")
+elif scenario.startswith("bad-repr-"):
+    class ExceptionName(type):
+        def __getattribute__(cls, name):
+            if name == "__name__" and scenario == "bad-repr-metaclass":
+                raise RuntimeError("name-sentinel")
+            return super().__getattribute__(name)
+    class Unprintable(ValueError, metaclass=ExceptionName):
+        def __repr__(self):
+            raise RuntimeError("repr-sentinel")
+    error = Unprintable()
+    if scenario != "bad-repr-capture":
+        class Unreadable:
+            def __iter__(self):
+                raise error
+        manager.inventory = Unreadable()
+        manager.unreadable = True
+        assert manager.capture() is manager.result
+    else:
+        manager.fail = True
+        manager.capture_exception = error
+        try:
+            manager.capture()
+        except Unprintable as exc:
+            assert exc is error
+        else:
+            raise AssertionError("capture exception did not propagate")
+elif scenario == "profiling":
+    other = ModelCudaGraphManager()
+    assert runner.capture_model(other, profile_only=True) is other.result
+    assert runner.execute_model(manager, desc, is_profile=True) is manager.result
+    assert runner.execute_model(manager, desc, True) is manager.result
 elif scenario.startswith("branch-"):
     gg._STATE.step_max_seq_len = 64
     assert step() is manager.result
@@ -234,6 +277,42 @@ def test_broken_capture_cannot_reuse_earlier_success(tmp_path, scenario):
     assert broken["capture_complete"] is False and not broken["replays"]
     other = result["RECORD"]["owner_evidence"][result["OTHER"]]
     assert other["capture_complete"] is True and _count(other) == 1
+
+
+def test_unreadable_inventory_preserves_capture_return_and_refuses_credit(tmp_path):
+    owner = _evidence(_probe(tmp_path, "capture-unreadable"))
+    assert owner["capture_complete"] is False
+    assert "inventory" in owner["capture_error"]
+    assert not owner["replays"]
+
+
+def test_outer_replay_failure_does_not_earn_credit(tmp_path):
+    owner = _evidence(_probe(tmp_path, "outer-replay-failed"))
+    assert not owner["replays"]
+    assert len(owner["replay_failures"]) == 1
+    assert "output-sentinel" in owner["replay_failures"][0]["error"]
+
+
+@pytest.mark.parametrize("scenario", ["bad-repr-inventory", "bad-repr-capture", "bad-repr-metaclass"])
+def test_unprintable_error_preserves_original_capture_outcome(tmp_path, scenario):
+    owner = _evidence(_probe(tmp_path, scenario))
+    assert owner["capture_complete"] is False
+    expected = "<exception>" if scenario == "bad-repr-metaclass" else "Unprintable"
+    assert expected in owner["capture_error"]
+
+
+def test_profile_and_positional_dummy_calls_do_not_enter_serving_inventory(tmp_path):
+    result = _probe(tmp_path, "profiling")
+    assert {*result["RECORD"]["owner_evidence"]} == {result["OWNER"]}
+    assert not _evidence(result)["replays"]
+
+
+def test_hook_records_the_complete_vllm_descriptor(tmp_path):
+    owner = _evidence(_probe(tmp_path, "success"))
+    expected = dict(mode="FULL", tokens=1, num_reqs=1, max_seq_len=None,
+                    uniform_token_count=1, max_query_len=None, num_active_loras=0, num_ubatches=1)
+    assert expected in owner["captured"]
+    assert owner["replays"] == [dict(expected, count=2)]
 
 
 @pytest.mark.parametrize("scenario", ["branch-failed", "branch-incomplete", "branch-unobserved"])
