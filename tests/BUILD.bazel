@@ -43,6 +43,30 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "_rdna_quant_build",
+    srcs = [
+        "_rdna_quant_build.py",
+    ],
+    data = [
+        "//src/tessera:serving/csrc/rdna_quant.cuh",
+        "//src/tessera:serving/csrc/rdna_wmma.cuh",
+        "csrc/test_rdna_primitives.hip",
+    ],
+)
+
+ts_py_library(
+    name = "_rdna_quant_sources",
+    srcs = [
+        "_rdna_quant_sources.py",
+    ],
+    data = [
+        "//src/tessera:serving/csrc/rdna_quant.cu",
+        "//src/tessera:serving/csrc/rdna_quant.cuh",
+        "//src/tessera:serving/csrc/rdna_wmma.cuh",
+    ],
+)
+
+ts_py_library(
     name = "_rdna_staging_check",
     srcs = [
         "_rdna_staging_check.py",
@@ -1176,6 +1200,43 @@ ts_py_library(
     ],
 )
 
+ts_py_test(
+    name = "test_activation_attestation_generator",
+    path = "tests/test_activation_attestation_generator.py",
+    library = ":test_activation_attestation_generator_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_activation_attestation_generator.bytes",
+    path = "tests/test_activation_attestation_generator.py",
+    library = ":test_activation_attestation_generator_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_activation_attestation_generator_lib",
+    srcs = [
+        "test_activation_attestation_generator.py",
+    ],
+    deps = [
+        "//experiments:attest_activation_quantizer",
+        "//src/tessera:__init__",
+        "//src/tessera:metadata",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/activation_attestation",
+        "//src/tessera:serving/contract",
+    ],
+)
+
 ts_py_library(
     name = "test_activation_attestation_lib",
     srcs = [
@@ -1191,6 +1252,7 @@ ts_py_library(
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/activation_attestation",
         "//src/tessera:serving/contract",
+        ":_rdna_quant_sources",
     ],
 )
 
@@ -1226,10 +1288,48 @@ ts_py_library(
         "//src/tessera:serving/csrc/two_term_fp8_quant.cu",
     ],
     deps = [
-        "//experiments:attest_activation_quantizer",
+        "//experiments:activation_row_terms",
         "//src/tessera:__init__",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/contract",
+    ],
+)
+
+ts_py_test(
+    name = "test_activation_attestation_row_terms_rocm",
+    path = "tests/test_activation_attestation_row_terms_rocm.py",
+    library = ":test_activation_attestation_row_terms_rocm_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_activation_attestation_row_terms_rocm.bytes",
+    path = "tests/test_activation_attestation_row_terms_rocm.py",
+    library = ":test_activation_attestation_row_terms_rocm_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_activation_attestation_row_terms_rocm_lib",
+    srcs = [
+        "test_activation_attestation_row_terms_rocm.py",
+    ],
+    deps = [
+        "//experiments:attest_activation_quantizer",
+        "//src/tessera:__init__",
+        "//src/tessera:rdna_quant",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/backend",
+        "//src/tessera:serving/contract",
+        ":_rdna_quant_sources",
     ],
 )
 
@@ -2532,6 +2632,8 @@ ts_py_library(
         "_endpoint_fixture.py",
         "_endpoint_runtime_fixture.py",
         "_nvfp4_stock.py",
+        "_rdna_quant_build.py",
+        "_rdna_quant_sources.py",
         "_rdna_staging_check.py",
         "_rdna_wmma_bounds.py",
         "_routed_classes_plugin_fixture.py",
@@ -2604,7 +2706,9 @@ ts_py_library(
         "test_accounting_source.py",
         "test_activation_attestation.py",
         "test_activation_attestation_empty.py",
+        "test_activation_attestation_generator.py",
         "test_activation_attestation_row_terms_cuda.py",
+        "test_activation_attestation_row_terms_rocm.py",
         "test_activation_attestation_runtime.py",
         "test_allowable_rungs.py",
         "test_alphabet.py",
@@ -2944,6 +3048,7 @@ ts_py_library(
         "test_r768_tp2_census.py",
         "test_rate_menu.py",
         "test_rdna_quant_contract.py",
+        "test_rdna_quant_two_term.py",
         "test_rdna_regdirect.py",
         "test_rdna_regdirect_a4.py",
         "test_rdna_regdirect_bf16.py",
@@ -11009,6 +11114,8 @@ ts_py_library(
         "_endpoint_fixture.py",
         "_endpoint_runtime_fixture.py",
         "_nvfp4_stock.py",
+        "_rdna_quant_build.py",
+        "_rdna_quant_sources.py",
         "_rdna_staging_check.py",
         "_rdna_wmma_bounds.py",
         "_routed_classes_plugin_fixture.py",
@@ -11080,7 +11187,9 @@ ts_py_library(
         "test_accounting_source.py",
         "test_activation_attestation.py",
         "test_activation_attestation_empty.py",
+        "test_activation_attestation_generator.py",
         "test_activation_attestation_row_terms_cuda.py",
+        "test_activation_attestation_row_terms_rocm.py",
         "test_activation_attestation_runtime.py",
         "test_allowable_rungs.py",
         "test_alphabet.py",
@@ -11420,6 +11529,7 @@ ts_py_library(
         "test_r768_tp2_census.py",
         "test_rate_menu.py",
         "test_rdna_quant_contract.py",
+        "test_rdna_quant_two_term.py",
         "test_rdna_regdirect.py",
         "test_rdna_regdirect_a4.py",
         "test_rdna_regdirect_bf16.py",
@@ -17936,16 +18046,53 @@ ts_py_library(
         "//src/tessera:serving/csrc/rdna_quant.cuh",
         "//src/tessera:serving/csrc/rdna_wmma.cuh",
         "//src/tessera:serving/runtime_contract.json",
-        "csrc/test_rdna_primitives.hip",
     ],
     deps = [
         "//src/tessera:__init__",
         "//src/tessera:alphabet",
         "//src/tessera:fp8",
         "//src/tessera:rdna_quant",
+        ":_rdna_quant_build",
+    ],
+)
+
+ts_py_test(
+    name = "test_rdna_quant_two_term",
+    path = "tests/test_rdna_quant_two_term.py",
+    library = ":test_rdna_quant_two_term_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_rdna_quant_two_term.bytes",
+    path = "tests/test_rdna_quant_two_term.py",
+    library = ":test_rdna_quant_two_term_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_rdna_quant_two_term_lib",
+    srcs = [
+        "test_rdna_quant_two_term.py",
+    ],
+    data = [
+        "//src/tessera:serving/runtime_contract.json",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:rdna_quant",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/activation_attestation",
         "//src/tessera:two_term_fp8",
+        ":_rdna_quant_build",
     ],
 )
 
@@ -19173,6 +19320,7 @@ ts_py_library(
     data = [
         "//experiments:README.md",
         "//experiments:a4_fused_discriminator.py",
+        "//experiments:activation_row_terms.py",
         "//experiments:assert_render_export_identity.py",
         "//experiments:attest_activation_quantizer.py",
         "//experiments:audit_byte_baseline.py",
@@ -22272,6 +22420,7 @@ ts_py_library(
     data = [
         "//experiments:README.md",
         "//experiments:a4_fused_discriminator.py",
+        "//experiments:activation_row_terms.py",
         "//experiments:assert_render_export_identity.py",
         "//experiments:attest_activation_quantizer.py",
         "//experiments:audit_byte_baseline.py",
@@ -22904,6 +23053,7 @@ ts_py_library(
     data = [
         "//experiments:README.md",
         "//experiments:a4_fused_discriminator.py",
+        "//experiments:activation_row_terms.py",
         "//experiments:assert_render_export_identity.py",
         "//experiments:attest_activation_quantizer.py",
         "//experiments:audit_byte_baseline.py",
@@ -28355,6 +28505,7 @@ ts_py_library(
     data = [
         "//experiments:README.md",
         "//experiments:a4_fused_discriminator.py",
+        "//experiments:activation_row_terms.py",
         "//experiments:assert_render_export_identity.py",
         "//experiments:attest_activation_quantizer.py",
         "//experiments:audit_byte_baseline.py",
@@ -29123,6 +29274,7 @@ ts_py_library(
     data = [
         "//experiments:README.md",
         "//experiments:a4_fused_discriminator.py",
+        "//experiments:activation_row_terms.py",
         "//experiments:assert_render_export_identity.py",
         "//experiments:attest_activation_quantizer.py",
         "//experiments:audit_byte_baseline.py",
