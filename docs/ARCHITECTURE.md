@@ -5186,7 +5186,15 @@ its share reached disk, even while the aggregate and final identities were
 correct. Terminal summary writes only the controller or serial population now;
 every worker writes exactly once, including workers with no assigned tests.
 The schema, named worker-share paths and `_keep_any_previous` retention rule
-are unchanged. An entry identity remains
+are unchanged.
+
+The pytest harness (`tests/conftest.py`) refuses any `--surface-json` destination
+that resolves inside the checkout before session start, keeping report files out
+of source measurements, and rewrites the configured option to its canonical
+resolved path. When a worker or controller cannot verify its source, the
+population preserves that process's entry-bound refusal reason when available.
+
+An entry identity remains
 a seed and never establishes agreement: only an entry-BOUND record -- one
 carrying a `measurement_span`, which `suite_source.is_entry_bound` is the one
 home for -- counts, and a worker that supplies only the seed, or no identity at
@@ -5236,7 +5244,9 @@ search for candidate producers. The original jobspec must equal the saved
 command/resources/environment, and the population must match the launch's
 verified source. The effective pytest `--surface-json` path, announced SHA-256
 and terminal summary must match the one publication snapshot read into the
-receipt. Missing or conflicting evidence leaves the exit unobserved. Published
+receipt. `tests/conftest.py` resolves the path before session start and
+announces the resolved path, so a resume binds only when the launch names a
+canonical path. Missing or conflicting evidence leaves the exit unobserved. Published
 failures remain conclusive; their absence cannot prove a successful ending.
 
 That publication line has **one home**, `tessera._dev.surface_publication`:
