@@ -11619,7 +11619,7 @@ operands share the same K coordinate mapping per target. On NaN inputs,
 `fp8_per_token_dynamic` propagates NaN through the row scale and codes, whereas
 `e2m1_group16_ue4m3_static` (and the fused `GateQuant` epilogue in
 `rdna_regdirect_a4.cu`) matches pinned vLLM's `torch.ops._C.scaled_fp4_quant`
-on `sm_121` (#1845):
+on `sm_121` (#1845; receipt in `docs/measurements/2026-12-03-rdna-e2m1-nan-parity.md`):
 group `amax` ignores NaNs (`nan_ignoring_max` / `wave_fmax_f32`) so a mixed
 group takes the non-NaN scale (`0x00` for NaN plus zeros/underflow, `0x7e` for
 NaN plus overflow/Inf) and an all-NaN group emits UE4M3 NaN (`0x7f`), while
