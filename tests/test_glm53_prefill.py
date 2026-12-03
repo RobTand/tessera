@@ -704,3 +704,37 @@ def test_kda_pinned_interface_names_every_module():
     for interface in gp._KDA_INTERFACES:
         assert len(interface.digests) == len(gp.KDA_MODULES)
         assert all(len(d) == 64 for d in interface.digests)
+
+
+@pytest.mark.parametrize("name, flag, mode", [
+    ("install_sp_mhc", "TESSERA_GLM53_SP_MHC", "force"),
+    ("install_kda_conv_split", "TESSERA_GLM53_KDA_CONV_SPLIT", "on"),
+])
+def test_install_decision_follows_config(monkeypatch, name, flag, mode):
+    import weakref
+
+    class Config(NS):
+        pass
+
+    calls = []
+
+    def decide(config, *args):
+        active = bool(config and config.active)
+        calls.append(active)
+        return active
+
+    monkeypatch.setenv(flag, mode)
+    monkeypatch.setattr(gp, "_INSTALLED", {})
+    monkeypatch.setattr(gp, "id", lambda config: 1, raising=False)
+    monkeypatch.setattr(gp, "_" + name, decide)
+    install = getattr(gp, name)
+    first = Config(active=True)
+    ref = weakref.ref(first)
+    assert install(first) and install(first)
+    del first
+    assert ref() is None
+    second = NS(active=False)
+    assert install(second) is False
+    assert install(second) is False
+    assert install(None) is False
+    assert calls == [True, False, False]

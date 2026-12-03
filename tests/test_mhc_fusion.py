@@ -402,3 +402,25 @@ def test_second_link_preserves_mhc_mapping(tmp_path, explicit):
     paths = check_mapped_output(_load_mhc, tmp_path, explicit)
     root = tmp_path / ("explicit" if explicit else "cache")
     assert all(path.is_relative_to(root) for path in paths)
+
+
+def test_install_decision_follows_config(monkeypatch):
+    import weakref
+
+    class Config(SimpleNamespace):
+        pass
+
+    stub, layer, _ = _install_modules(monkeypatch)
+    first = Config(**vars(stub))
+    ref = weakref.ref(first)
+    monkeypatch.setattr(mf, "id", lambda config: 1, raising=False)
+    assert mf.install_mhc_fusion(first)
+    assert layer.hc_fused_post_pre._tessera_mhc_fused
+    monkeypatch.setattr(glm53_interface, "is_glm5next", lambda config: False)
+    assert mf.install_mhc_fusion(first)
+    del first
+    assert ref() is None
+    assert mf.install_mhc_fusion(stub) is False
+    monkeypatch.setattr(glm53_interface, "is_glm5next", lambda config: True)
+    assert mf.install_mhc_fusion(stub) is False
+    assert mf.install_mhc_fusion(None) is False
