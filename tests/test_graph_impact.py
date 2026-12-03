@@ -280,6 +280,182 @@ def test_fanout_is_judged_as_a_count_of_test_to_source_pairs(tessera):
     assert 'tools/hub.py +1' in ' '.join(fanout({'tests/test_a.py': {'tools/hub.py'}, 'tests/test_b.py': {'tools/hub.py'},
                                                  'tests/test_c.py': {'tools/old.py'}}))
 
+_PROMOTION = ('serving/route', 'src/staged')
+
+
+def _stage_graph(core, *extra_edges, missing_peer=None, extra_sources=()):
+    tests = ('tests/stage', 'tests/route', 'tests/data', 'tests/unrelated')
+    edges = {
+        *((test, 'src/peer') for test in tests if test != missing_peer),
+        *((test, 'tests/conftest') for test in tests),
+        ('tests/stage', 'src/staged'), ('src/staged', 'src/helper'), ('tests/stage', 'src/leaf'),
+        ('tests/route', 'serving/route'), ('tests/unrelated', 'experiments/harness'),
+        ('tests/unrelated', 'src/hub'), ('tools/cli', 'src/hub'), ('src/hub', 'src/wired'),
+        ('tests/unrelated', 'src/staged_other'), *extra_edges,
+    }
+    # The data test reaches the caller without an import. Only blame sees this path.
+    paths = edges | {('tests/data', 'serving/route')}
+    sources = {node for edge in paths for node in edge if not node.startswith('tests/')} | set(extra_sources)
+
+    def reach(start):
+        seen = {start}
+        while more := {b for a, b in paths if a in seen} - seen:
+            seen.update(more)
+        return seen & sources
+
+    graph = core.measure({t: reach(t) for t in tests}, edges, dict.fromkeys(sources, 1),
+                         test_packages={t: t for t in tests})
+    graph['path_edges'] = sorted(paths)
+    graph['edge_groups']['conftest_source'] = [f'tests/conftest -> {p}' for p in sorted(reach('tests/conftest'))]
+    return graph
+
+
+@pytest.mark.parametrize('harness', [False, True], ids=['production', 'experiment-consumer'])
+def test_promote_a_staged_chain_with_a_data_consumer(tessera, harness):
+    core = tessera.core
+    before = [('experiments/harness', 'src/staged'), ('experiments/harness', 'src/leaf')] if harness else []
+    base = _stage_graph(core, *before)
+    head = _stage_graph(core, *before, _PROMOTION, ('src/helper', 'src/leaf'), ('src/helper', 'src/new'))
+    options = {'non_production_sources': tessera.non_production_sources(base, head)} if harness else {}
+    baseline = core.baseline_record(base)
+    assert core.compare(base, head, baseline, changed_tests=head['reach'], **options) == []
+    assert core.promoted_sources(base, head, **options) == dict.fromkeys(('src/staged', 'src/helper', 'src/leaf'), 'src')
+    assert core.promoted_sources(None, head, **options) == {}
+    summary = core.summary(base, head, baseline['reach_budget'], **options)
+    fraction = '100%' if harness else '75%'
+    assert f'1 new sources inherit src fan-out {fraction}' in summary
+    assert f'3 staged sources promoted into src fan-out {fraction}' in summary
+
+
+@pytest.mark.parametrize(('entries', 'base_sources', 'bad_edge'), [
+    ((('src/hub', 'lib/shim'),), (), ('lib/shim', 'src/staged')),
+    ((('tools/dummy', 'src/staged'),), (), ('src/staged', 'src/staged_other')),
+    ((('tools/dummy', 'src/staged'),), ('tools/dummy',), ('src/staged', 'src/staged_other')),
+    ((_PROMOTION,), (), ('src/staged', 'src/staged_other')),
+    ((_PROMOTION, ('src/helper', 'src/new')), (), ('src/new', 'src/leaf')),
+    ((_PROMOTION, ('other/route', 'src/leaf')), (), ('src/staged', 'src/staged_other')),
+], ids=['new-shim', 'new-unused-caller', 'existing-unused-caller', 'old-stage-consumer',
+        'new-intermediate', 'unrelated-entry'])
+def test_gained_consumers_must_reach_a_base_importer_of_this_source(tessera, entries, base_sources, bad_edge):
+    core = tessera.core
+    before = [('tests/unrelated', 'lib/peer'), ('tests/stage', 'other/route')]
+    base = _stage_graph(core, *before, extra_sources=base_sources)
+    head = _stage_graph(core, *before, *entries, bad_edge, extra_sources=base_sources)
+    errors = core.compare(base, head, core.baseline_record(base))
+    edge = ' -> '.join(bad_edge)
+    assert any(e.startswith('existing source fanout grew:') and edge in e for e in errors), f'gate accepted {edge}: {errors}'
+    assert any(e.startswith('existing test reach grew:') and edge in e for e in errors)
+    assert bad_edge[1] not in core.promoted_sources(base, head)
+
+
+def test_promotion_requires_the_entry_caller_in_measured_test_reach(tessera):
+    core = tessera.core
+    caller, staged = _PROMOTION
+    imports = {'tests/route': {caller, 'src/peer'}, 'tests/scan': {'src/x', 'src/peer'},
+               'tests/other': {staged, 'src/peer'}}
+    edges = {(test, source) for test, sources in imports.items() for source in sources}
+    edges.update({('tools/a', caller), ('tools/cli', 'src/x')})
+    # tests/scan reads tools/a as data, so its reach stops before tools/a's imports.
+    reach = {**imports, 'tests/scan': imports['tests/scan'] | {'tools/a'}}
+    base = core.measure(reach, edges)
+    baseline = core.baseline_record(base)
+    route_reach = {**reach, 'tests/route': reach['tests/route'] | {staged}}
+    entry = core.measure(route_reach, edges | {_PROMOTION})
+    assert core.compare(base, entry, baseline) == []
+    assert core.promoted_sources(base, entry) == {staged: 'src'}
+
+    head = core.measure({**route_reach, 'tests/scan': reach['tests/scan'] | {staged}},
+                        edges | {_PROMOTION, ('src/x', staged)})
+    errors = core.compare(base, head, baseline)
+    edge = 'src/x -> src/staged'
+    assert any(e.startswith('existing source fanout grew:') and edge in e for e in errors), (
+        f'gate accepted {edge} although tests/scan never reached serving/route in the base: {errors}')
+    assert any(e.startswith('existing test reach grew:') and 'tests/scan +1' in e and edge in e for e in errors)
+    assert core.promoted_sources(base, head) == {}
+
+
+@pytest.mark.parametrize('diff_source', ['argument', 'measurement', 'accepted-test-edge'])
+def test_summary_reports_only_structural_promotions(tessera, tmp_path, capsys, diff_source):
+    core = tessera.core
+    base = _stage_graph(core)
+    head = _stage_graph(core, _PROMOTION)
+    baseline = core.baseline_record(base)
+    path = tmp_path / 'baseline.json'
+    path.write_text(json.dumps(baseline))
+    changed = ['tests/route']
+    assert core.check(base, head, path, changed_tests=changed) == 0
+    assert '2 staged sources promoted' in capsys.readouterr().out
+
+    options = {}
+    if diff_source == 'accepted-test-edge':
+        head['edge_groups']['test_to_test'] = [' -> '.join(_PROMOTION)]
+        options['test_to_test'] = 'reach'
+    elif diff_source == 'measurement':
+        head['edge_diff'] = core.diff_edges(base, base)
+    else:
+        head['edge_diff'] = core.diff_edges(base, head)
+        options['edge_diff'] = core.diff_edges(base, base)
+    assert core.check(base, head, path, changed_tests=changed, **options) == 1
+    output = capsys.readouterr()
+    assert 'tests/route reach 4 exceeds budget 2' in output.err
+    assert 'staged sources promoted' not in output.out
+    assert core.summary(base, head, baseline['reach_budget'], **options) == output.out.strip()
+
+
+@pytest.mark.parametrize(('bad_edge', 'other_edges', 'promoted'), [
+    (('serving/route', 'src/wired'), (), ()),
+    (('src/hub', 'src/staged'), (), ()),
+    (('tests/unrelated', 'src/staged'), (), ()),
+    (('tests/unrelated', 'src/staged'), (_PROMOTION,), ()),
+    (('src/hub', 'src/helper'), (_PROMOTION,), ('src/staged',)),
+    (('src/staged_other', 'src/staged'), (_PROMOTION,), ()),
+    (('experiments/harness', 'src/staged'), (), ()),
+    (('tests/conftest', 'src/staged'), (_PROMOTION,), ()),
+], ids=['already-wired', 'same-package-hub', 'test', 'extra-test', 'extra-hub',
+        'unrelated-staged', 'experiment-only', 'conftest'])
+def test_promotion_refuses_unrelated_growth(tessera, bad_edge, other_edges, promoted):
+    core = tessera.core
+    base = _stage_graph(core)
+    head = _stage_graph(core, bad_edge, *other_edges)
+    options = {'non_production_sources': {'experiments/harness'}}
+    errors = core.compare(base, head, core.baseline_record(base), **options)
+    edge = ' -> '.join(bad_edge)
+    assert any(e.startswith('existing source fanout grew:') and edge in e for e in errors)
+    assert any(e.startswith('existing test reach grew:') and edge in e for e in errors)
+    if bad_edge[0] == 'tests/conftest':
+        assert f'new conftest_source edge: {edge}' in errors
+    assert core.promoted_sources(base, head, **options) == dict.fromkeys(promoted, 'src')
+
+
+def test_a_single_package_cannot_promote_a_staged_source(tessera):
+    core = tessera.core
+    tests = {'a': {'pkg/used', 'pkg/peer'}, 'b': {'pkg/other', 'pkg/peer'}}
+    edges = {(t, s) for t, sources in tests.items() for s in sources}
+    base = core.measure(tests, edges)
+    head = core.measure({**tests, 'b': tests['b'] | {'pkg/used'}}, edges | {('pkg/other', 'pkg/used')})
+    assert any('pkg/other -> pkg/used' in e for e in core.compare(base, head, core.baseline_record(base)))
+    assert core.promoted_sources(base, head) == {}
+
+
+def test_promoted_sources_give_an_existing_consumer_no_reach_budget(tessera):
+    core = tessera.core
+    base = _stage_graph(core)
+    head = _stage_graph(core, _PROMOTION, ('tests/stage', 'src/wired'))
+    errors = core.compare(base, head, core.baseline_record(base), changed_tests=['tests/stage'])
+    assert any(e.startswith('tests/stage reach 5 exceeds budget 4') for e in errors)
+    assert any(e.startswith('existing source fanout grew: src/wired +1;') for e in errors)
+    assert any(e.startswith('existing test reach grew: tests/stage +1;') for e in errors)
+    assert core.promoted_sources(base, head) == dict.fromkeys(('src/staged', 'src/helper'), 'src')
+
+
+def test_promotion_requires_a_peer_that_reached_every_head_consumer_in_base(tessera):
+    core = tessera.core
+    base = _stage_graph(core, missing_peer='tests/data')
+    head = _stage_graph(core, _PROMOTION, missing_peer='tests/data')
+    assert any('src/staged +2' in e for e in core.compare(base, head, core.baseline_record(base)))
+    assert core.promoted_sources(base, head) == {}
+
+
 _LOADS_A_TOOL = '''import importlib.util
 from pathlib import Path
 
