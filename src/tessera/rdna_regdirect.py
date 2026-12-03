@@ -4,7 +4,7 @@ from operator import index
 
 from .errors import GrammarError
 from . import rdna_quant
-from .rdna_quant import _window
+from .rdna_quant import _resolve_neg, _window
 
 
 def _count(value, field):
@@ -58,17 +58,6 @@ def resident_bytes(rows, rates, *, projection_group, window_bits, experts=None, 
 def _extension(x):
     return rdna_quant._extension(
         x, ("rdna_regdirect.cu", "rdna_regdirect.cuh", "rdna_regdirect_common.cuh"), ("-ffp-contract=off",))
-
-
-def _resolve_neg(t):
-    if t is None or not t.is_neg():
-        return t
-    import torch
-
-    if t.dtype == torch.float8_e4m3fn:
-        # PyTorch has no FP8 negation op. Flip the sign bit in the physical bytes.
-        return t._neg_view().view(torch.uint8).bitwise_xor(0x80).view(t.dtype)
-    return t.resolve_neg()
 
 
 def route(expert_ids, routing_weights, experts):
@@ -183,10 +172,14 @@ def forward(wire, tables, w_scale, x, a_scale, *, routing=None, a_row_mode=None,
         route_index.append(_resolve_neg(routing.rw_sorted))
     if x.dtype == torch.float8_e4m3fn:
         x, x_lo = _resolve_neg(x), _resolve_neg(x_lo)
-    residual = () if x_lo is None else (x_lo.view(torch.uint8), _resolve_neg(a_scale_lo))
+        x_bytes = x.view(torch.uint8)
+        x_lo_bytes = None if x_lo is None else x_lo.view(torch.uint8)
+    else:
+        x_bytes, x_lo_bytes = x, x_lo
+    residual = () if x_lo_bytes is None else (x_lo_bytes, _resolve_neg(a_scale_lo))
     ext = _extension(x)
     out = torch.empty((routes, wire.rows), device=x.device, dtype=torch.bfloat16)
-    ext.run(weights, (x.view(torch.uint8), _resolve_neg(a_scale), _resolve_neg(w_scale), *residual), route_index, out,
+    ext.run(weights, (x_bytes, _resolve_neg(a_scale), _resolve_neg(w_scale), *residual), route_index, out,
             wire.rows, wire.window_bits, top, a_row_mode, inf if limit is None else limit, bm)
     return out
 

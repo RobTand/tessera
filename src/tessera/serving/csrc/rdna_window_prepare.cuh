@@ -8,6 +8,7 @@ using at::Tensor;
 using Maybe = std::optional<Tensor>;
 
 inline void plane(const Tensor& t, const Tensor& ref, at::ScalarType dtype, int64_t size, const char* name) {
+    TORCH_CHECK_VALUE(!t.is_neg(), name, " must not be a negative view");
     TORCH_CHECK_VALUE(t.device() == ref.device() && t.is_contiguous() && t.scalar_type() == dtype && t.numel() == size,
                 name, " must be contiguous on ", ref.device(), " with dtype ", dtype, " and ", size, " elements");
 }

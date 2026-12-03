@@ -7,6 +7,7 @@ from operator import index
 from typing import TYPE_CHECKING
 
 from .errors import GrammarError
+from .rdna_quant import _resolve_neg
 
 if TYPE_CHECKING:
     import torch
@@ -51,7 +52,7 @@ def _same_words(a, b):
     if isinstance(a, bytes) and isinstance(b, bytes):
         return a == b
     import torch
-    return torch.equal(a.view(torch.int16), b.to(a.device).view(torch.int16))
+    return torch.equal(_resolve_neg(a).view(torch.int16), _resolve_neg(b).to(a.device).view(torch.int16))
 
 
 def physical_table_counts(tables):
@@ -119,10 +120,12 @@ def prepared_bytes(*stacks):
 def _pack_tables(experts, device, shared, table_experts, tables_per_expert):
     import torch
 
-    tables = [[u.table.view(torch.bfloat16) for u in pair] for pair in experts]
+    tables = [[_resolve_neg(u.table).view(torch.bfloat16) for u in pair] for pair in experts]
     e, p = len(tables), len(tables[0])
     et, pt = _table_axes(e, p, table_experts, tables_per_expert)
     if shared is not None:
+        if shared.is_neg():
+            raise GrammarError("shared tables must not be a negative view")
         size = tables[0][0].numel()
         if (shared.device != device or shared.ndim != 3 or shared.shape[0] not in (1, e)
                 or shared.shape[1] not in (1, p) or shared.shape[2] != size or not shared.is_contiguous()
@@ -238,12 +241,12 @@ def dump(weight):
     e, p, g = _weight_shape(weight)
     if w.words.device.type == "cpu":
         # Replay both bytes through the same Wave32 reference decoder.
-        octets = tab.view(torch.uint8).reshape(*tab.shape, 2)
+        octets = _resolve_neg(tab).view(torch.uint8).reshape(*tab.shape, 2)
         parts = [decode_rdna_fragment(w, octets[..., i].contiguous()) for i in range(2)]
         return torch.stack(parts, -1).view(torch.bfloat16).squeeze(-1)
     ext = _extension(w.words)
     out = tab.new_empty((e, p, w.rows, 16*g))
-    ext.run((*w.planes(), tab), (), (), out, w.rows, w.window_bits, 1, 0, inf, 16)
+    ext.run((*w.planes(), _resolve_neg(tab)), (), (), out, w.rows, w.window_bits, 1, 0, inf, 16)
     return out
 
 
@@ -317,7 +320,7 @@ def _project(x, weight, p, routing, mode, limit, mul_weight):
         bm = 64 if p == 1 and 64 in routing.prefixes else 32 if 32 in routing.prefixes else 16
         routes = [routing.offsets, routing.flat_sorted, routing.superblocks(bm)]
         if mul_weight:
-            routes.append(routing.rw_sorted)
+            routes.append(_resolve_neg(routing.rw_sorted))
         if not 0 < top <= 2**31-1 or routing.tokens < 0:
             raise GrammarError("route index requires positive top_k and nonnegative tokens")
         fields = (("offsets", e+1, torch.int32), ("flat_sorted", count, torch.int32),
@@ -330,7 +333,8 @@ def _project(x, weight, p, routing, mode, limit, mul_weight):
         raise GrammarError("activations must be contiguous BF16 [M,K] with matching rows and columns")
     ext = _extension(x)
     out = x.new_empty((count, w.rows))
-    ext.run((*w.planes(), tables), (x, scales), routes, out, w.rows, w.window_bits, top, mode, limit, bm)
+    ext.run((*w.planes(), _resolve_neg(tables)), (_resolve_neg(x), _resolve_neg(scales)),
+            routes, out, w.rows, w.window_bits, top, mode, limit, bm)
     return out
 
 
@@ -365,7 +369,7 @@ def token_sum(routed, top_k, *, shared=None):
         raise GrammarError("shared must be contiguous BF16 [tokens, width] on the routed device")
     ext = _extension(routed)
     out = routed.new_empty(shape)
-    ext.reduce(routed, () if shared is None else (shared,), out, top_k)
+    ext.reduce(_resolve_neg(routed), () if shared is None else (_resolve_neg(shared),), out, top_k)
     return out
 
 

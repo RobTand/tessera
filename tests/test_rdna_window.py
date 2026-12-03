@@ -598,3 +598,198 @@ def test_swiglu_clamp_preserves_nan(n, k):
     clamped = 2. * torch.nn.functional.silu(torch.tensor(2.)).item()
     expected = torch.tensor([[nan, nan, clamped, -clamped]], dtype=torch.bfloat16).repeat(1, n // 4)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
+
+
+@pytest.mark.parametrize("field", [
+    "words", "perm", "runs", "table", "scale", "initial_state", "tile_seeds", "shared_table",
+])
+def test_prepare_window_refuses_negative_views(compact_unit, field):
+    import torch
+    from tessera.errors import GrammarError
+    from tessera.rdna_window import prepare_window
+
+    unit = compact_unit
+    rep = unit.rep
+    kwargs = {}
+    if field in ("words", "perm", "runs"):
+        setattr(rep, field, getattr(rep, field)._neg_view())
+    elif field == "tile_seeds":
+        seeds = torch.zeros((3, unit.cols), dtype=torch.int32)
+        seeds[0] = unit.initial_state
+        kwargs["tile_seeds"] = seeds._neg_view()
+    elif field == "shared_table":
+        kwargs["table"] = unit.table.clone()._neg_view()
+    else:
+        setattr(unit, field, getattr(unit, field)._neg_view())
+    with pytest.raises(GrammarError, match="negative view"):
+        prepare_window(unit, **kwargs)
+
+
+@pytest.mark.parametrize("field", ["native", "codes_of_state"])
+def test_prepare_window_e4m3_refuses_negative_table_inputs(monkeypatch, field):
+    torch = pytest.importorskip("torch")
+    from tessera import rdna_window as w
+    from tessera.errors import GrammarError
+
+    monkeypatch.setattr(w, "_extension", lambda *_: pytest.fail("entered JIT before negative-view check"))
+    rep = SimpleNamespace(words=torch.zeros(16, dtype=torch.int32))
+    unit = SimpleNamespace(
+        rep=rep, family="e4m3", rows=4, cols=16, window_bits=10, row_offset=0, initial_state=None,
+        scale=torch.ones(4), native=torch.zeros(4, dtype=torch.uint8),
+        codes_of_state=torch.zeros(1024, dtype=torch.uint8),
+    )
+    setattr(unit, field, getattr(unit, field)._neg_view())
+    with pytest.raises(GrammarError, match="negative view"):
+        w.prepare_window(unit)
+
+
+@pytest.mark.parametrize("case", [
+    "bf16_x", "e4m3_x", "e4m3_scale", "route_weight", "token_sum", "token_sum_shared",
+    "e2m1_uint8_passthrough", "noncontig_passthrough",
+])
+def test_lazy_negative_inputs_reach_native(monkeypatch, case):
+    torch = pytest.importorskip("torch")
+    from tessera import rdna_window as w
+
+    calls = []
+    monkeypatch.setattr(w, "_extension", lambda *_: SimpleNamespace(
+        project=lambda *args: calls.append(args),
+        token_sum=lambda *args: calls.append(args),
+    ))
+    if case == "bf16_x":
+        src = torch.tensor([[1., -0.] * 8], dtype=torch.bfloat16)
+        w.dense(src._neg_view(), w.Window(0, None))
+        actual = calls[0][0]
+        assert not actual.is_neg() and torch.equal(actual.view(torch.uint8), (-src).view(torch.uint8))
+    elif case == "e4m3_x":
+        src = torch.tensor([[1., -0.] * 8]).to(torch.float8_e4m3fn)
+        w.dense(src._neg_view(), w.Window(1, None), a_scale=torch.ones(1))
+        actual = calls[0][0]
+        assert not actual.is_neg() and torch.equal(actual.view(torch.uint8), src.view(torch.uint8) ^ 0x80)
+    elif case == "e4m3_scale":
+        x = torch.ones(1, 16).to(torch.float8_e4m3fn)
+        src = torch.tensor([1.5])
+        w.dense(x, w.Window(1, None), a_scale=src._neg_view())
+        actual = calls[0][3]
+        assert not actual.is_neg() and torch.equal(actual.view(torch.uint8), (-src).view(torch.uint8))
+    elif case == "route_weight":
+        x = torch.ones(1, 16, dtype=torch.bfloat16)
+        routes = w.route_plan(torch.zeros(1, 1, dtype=torch.int32), 1)
+        src = torch.tensor([0.5])
+        w.routed_down(x, [w.Window(0, None)], routes, route_weight=src._neg_view())
+        actual = calls[0][6]
+        assert not actual.is_neg() and torch.equal(actual.view(torch.uint8), (-src).view(torch.uint8))
+    elif case == "token_sum":
+        src = torch.tensor([[1., -0.]], dtype=torch.bfloat16)
+        w.token_sum(src._neg_view(), 1)
+        actual = calls[0][0]
+        assert not actual.is_neg() and torch.equal(actual.view(torch.uint8), (-src).view(torch.uint8))
+    elif case == "token_sum_shared":
+        routed = torch.tensor([[1., -2.]], dtype=torch.bfloat16)
+        shared = torch.tensor([[3., -0.]], dtype=torch.bfloat16)
+        w.token_sum_shared(routed._neg_view(), 1, shared._neg_view())
+        assert not calls[0][0].is_neg() and torch.equal(calls[0][0].view(torch.uint8), (-routed).view(torch.uint8))
+        assert not calls[0][2].is_neg() and torch.equal(calls[0][2].view(torch.uint8), (-shared).view(torch.uint8))
+    elif case == "e2m1_uint8_passthrough":
+        # Boundary guard: non-floating-point packed bytes must stay flagged so C++ refuses them instead of two's-complement mangling.
+        x = torch.full((1, 8), 0x22, dtype=torch.uint8)
+        s = torch.full((1, 1), 0x38, dtype=torch.uint8)
+        w.dense(x._neg_view(), w.Window(2, None), a_scale=s._neg_view())
+        assert calls[0][0].is_neg() and calls[0][3].is_neg()
+    else:
+        # Boundary guard: non-contiguous negative views must stay uncloned so C++ refuses them.
+        src = torch.arange(32, dtype=torch.bfloat16).reshape(2, 16).t()
+        assert not src.is_contiguous()
+        w.dense(src._neg_view(), w.Window(0, None))
+        assert calls[0][0].is_neg() and not calls[0][0].is_contiguous()
+
+
+@pytest.mark.parametrize("family", ["TESSERA_BF16_K1", "TESSERA_E4M3_K1", "TESSERA_E2M1_K2"])
+def test_lazy_negative_views_on_rdna(family):
+    torch = pytest.importorskip("torch")
+    if not torch.version.hip or not torch.cuda.is_available():
+        pytest.skip("requires a ROCm wave32 device")
+    if torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] not in ("gfx1151", "gfx1201"):
+        pytest.skip("requires gfx1151 or gfx1201")
+    from tessera import rdna_window as w
+
+    n, k, bits = 8, 16, 10
+    pair = family == "TESSERA_E2M1_K2"
+    fam_id = 2 if pair else (0 if family == "TESSERA_BF16_K1" else 1)
+    words = torch.zeros(k * 16, dtype=torch.int32, device="cuda")
+    rep = SimpleNamespace(words=words, perm=torch.arange(k, dtype=torch.int32, device="cuda"),
+                          runs=words.new_tensor([[1, 0, k, 0]]))
+    common = dict(rep=rep, rows=n, cols=k, window_bits=bits, row_offset=0, initial_state=None)
+    if pair:
+        unit = SimpleNamespace(**common, arity=2, half=16, codes=words.new_full((1024,), 0x22).byte(),
+                               scale_plane=words.new_zeros((1, n // 2)).byte(),
+                               scale_lut=words.new_full((16,), 0x38).byte(), global_scale=1.)
+        x = words.new_full((2, k // 2), 0x22).byte()
+        a_scale = words.new_full((2, 1), 0x38).byte()
+    else:
+        unit = SimpleNamespace(**common, family="value" if fam_id == 0 else "e4m3",
+                               scale=words.new_ones((n,)).float(), table=words.new_ones((1024,)).bfloat16(),
+                               native=words.new_full((1,), 0x38).byte(),
+                               codes_of_state=words.new_zeros((1024,)).byte())
+        x = torch.ones((2, k), device="cuda", dtype=torch.bfloat16 if fam_id == 0 else torch.float8_e4m3fn)
+        a_scale = None if fam_id == 0 else torch.ones((2,), device="cuda", dtype=torch.float32)
+
+    prepared = w.prepare_window(unit)
+    ext = w._extension(x, fam_id)
+    routes = w.route_plan(torch.zeros((2, 1), dtype=torch.int32, device="cuda"), 1)
+    rw = torch.full((2,), 0.5, dtype=torch.float32, device="cuda")
+
+    if not pair:
+        y = w.dense(x, prepared, a_scale=a_scale)
+        assert torch.equal(w.dense(x._neg_view(), prepared, a_scale=a_scale), -y)
+        if a_scale is not None:
+            assert torch.equal(w.dense(x, prepared, a_scale=a_scale._neg_view()), -y)
+        down = w.routed_down(x, [prepared], routes, a_scale=a_scale, route_weight=rw)
+        assert torch.equal(w.routed_down(x, [prepared], routes, a_scale=a_scale, route_weight=rw._neg_view()), -down)
+        if fam_id == 0:
+            shared = torch.full((1, n), 3., device="cuda", dtype=torch.bfloat16)
+            assert torch.equal(w.token_sum(down._neg_view(), 2), -w.token_sum(down, 2))
+            assert torch.equal(w.token_sum_shared(down._neg_view(), 2, shared._neg_view()),
+                               -w.token_sum_shared(down, 2, shared))
+    else:
+        # Packed uint8 E2M1 inputs must be refused rather than two's-complement mangled.
+        with pytest.raises(ValueError, match="negative view"):
+            w.dense(x._neg_view(), prepared, a_scale=a_scale)
+        with pytest.raises(ValueError, match="negative view"):
+            w.dense(x, prepared, a_scale=a_scale._neg_view())
+
+    # Direct native C++ entry points must refuse lazy-negative views on every operand, including M=0.
+    for rows_n in (2, 0):
+        xr = x[:rows_n]
+        sr = None if a_scale is None else a_scale[:rows_n]
+        rr = w.route_plan(torch.zeros((rows_n, 1), dtype=torch.int32, device="cuda"), 1)
+        rwr = rw[:rows_n]
+        with pytest.raises(ValueError, match="negative view"):
+            ext.project(xr._neg_view(), [prepared._native], [], sr, None, None, None, 1, 0, 0, 0., 1., False)
+        if sr is not None:
+            with pytest.raises(ValueError, match="negative view"):
+                ext.project(xr, [prepared._native], [], sr._neg_view(), None, None, None, 1, 0, 0, 0., 1., False)
+        with pytest.raises(ValueError, match="negative view"):
+            ext.project(xr, [prepared._native], [], sr, rr._order._neg_view(), rr._schedule, rwr, 1, 0, 1, 0., 1., False)
+        with pytest.raises(ValueError, match="negative view"):
+            ext.project(xr, [prepared._native], [], sr, rr._order, rr._schedule._neg_view(), rwr, 1, 0, 1, 0., 1., False)
+        with pytest.raises(ValueError, match="negative view"):
+            ext.project(xr, [prepared._native], [], sr, rr._order, rr._schedule, rwr._neg_view(), 1, 0, 1, 0., 1., False)
+        if fam_id == 0:
+            routed_bf16 = torch.ones((rows_n, n), device="cuda", dtype=torch.bfloat16)
+            shared_bf16 = torch.ones((rows_n, n), device="cuda", dtype=torch.bfloat16)
+            with pytest.raises(ValueError, match="negative view"):
+                ext.token_sum(routed_bf16._neg_view(), 1, None)
+            with pytest.raises(ValueError, match="negative view"):
+                ext.token_sum(routed_bf16, 1, shared_bf16._neg_view())
+
+    # Direct native prepare refusal on GPU (words, scale, table, shared_table, lut).
+    unit_table = unit.codes if pair else (unit.table if fam_id == 0 else unit.native[unit.codes_of_state.long()])
+    unit_scale = unit.scale_plane if pair else unit.scale
+    unit_lut = unit.scale_lut if pair else None
+    for idx in (0, 3, 4, 12, *( (5,) if pair else () )):
+        args = [rep.words, rep.perm, rep.runs, unit_table, unit_scale, unit_lut, None, None,
+                n, k, bits, 1., unit_table.clone()]
+        args[idx] = args[idx]._neg_view()
+        with pytest.raises(ValueError, match="negative view"):
+            ext.prepare(*args)

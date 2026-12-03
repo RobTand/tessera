@@ -7,7 +7,7 @@ from operator import index
 from pathlib import Path
 
 from .errors import GrammarError
-from .rdna_quant import SUPPORTED_RDNA_ARCHS
+from .rdna_quant import SUPPORTED_RDNA_ARCHS, _resolve_neg
 from .jit_build_lock import GUARDED_BUILD_SUFFIX, jit_build_directory
 from .load_built import refuse_build
 from .serving.backend import ensure_toolchain_on_path, offload_flags, pin_build_arch, probed_platform_token
@@ -82,6 +82,8 @@ def prepare_window(unit, *, table=None, tile_seeds=None):
         if family is None:
             raise ValueError(f"unsupported RDNA window family {unit.family!r}")
         scale, lut, weight_global = unit.scale, None, 1.
+        if family == 1 and (unit.native.is_neg() or unit.codes_of_state.is_neg()):
+            raise GrammarError("native table and codes_of_state must not be negative views")
         unit_table = unit.table if family == 0 else unit.native[unit.codes_of_state.long()]
     init = unit.initial_state
     if unit.row_offset and init is None and tile_seeds is None:
@@ -168,8 +170,9 @@ def _project(x, gate, up, routes, op, source, a_scale, input_global, a4_mode, li
         raise GrammarError("input_global must equal 1 for BF16 and E4M3")
     if a4_mode not in ("grouped", "folded") or (a4_mode == "folded" and family != 2):
         raise ValueError("a4_mode must be grouped, or folded for E2M1")
-    return _extension(x, family).project(x, [w._native for w in gate], [w._native for w in up], a_scale,
-        routes._order if routes else None, routes._schedule if routes else None, route_weight,
+    ext = _extension(x, family)
+    return ext.project(_resolve_neg(x), [w._native for w in gate], [w._native for w in up], _resolve_neg(a_scale),
+        routes._order if routes else None, routes._schedule if routes else None, _resolve_neg(route_weight),
         routes.top_k if routes else 1, op, source, limit, input_global, a4_mode == "folded")
 
 
@@ -197,9 +200,11 @@ def routed_down(x, weights, routes, *, a_scale=None, input_global=1., a4_mode="g
 
 def token_sum(routed, top_k):
     """Add flat BF16 slots in ascending top-k order and return BF16 [tokens,N]."""
-    return _extension(routed, 0).token_sum(routed, top_k, None)
+    ext = _extension(routed, 0)
+    return ext.token_sum(_resolve_neg(routed), top_k, None)
 
 
 def token_sum_shared(routed, top_k, shared):
     """Add shared BF16 expert output after the routed BF16 rounding boundary."""
-    return _extension(routed, 0).token_sum(routed, top_k, shared)
+    ext = _extension(routed, 0)
+    return ext.token_sum(_resolve_neg(routed), top_k, _resolve_neg(shared))
