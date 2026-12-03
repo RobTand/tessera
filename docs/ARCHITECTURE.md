@@ -11035,22 +11035,21 @@ requiring a process restart.
 
 | Variable | Default | What it changes |
 |---|---|---|
-| `TESSERA_GLM53_ONORM_CUDA` | `0` | `1` adds `+fused_rms_norm_gated` to `custom_ops` when the serve's own `custom_ops` names that op neither way, so the KDA output norm runs vLLM's `forward_cuda`. Nothing is rebound. Under compilation mode NONE (§5.1.2) `custom_ops` is already `all`, so it changes nothing there; in any other mode it changes a stock default, which is why it is opt-in. |
 | `TESSERA_GLM53_SP_MHC` | `off` | `force` or `auto` rebinds `Glm5NextDecoderLayer.forward` so that each TP 2 rank keeps the mHC state for half the batch's tokens. Every mHC call on an SP pass runs at the full batch's pre-norm split-k (`SplitForcer`), which is what makes it bitwise. `auto` measures `T*` per serve, and that measurement is known to be wrong at small token counts. |
 | `TESSERA_GLM53_SP_MHC_SPEC` | unset | `1` allows SP with speculative decoding. Without it, a speculative serve declines SP. |
 | `TESSERA_GLM53_MHC_FUSED` | unset | `glm53_interface` supplies the model check and source pins shared with prefill. `1` installs `mhc_fusion` (contract `stock_kernel_overrides`, kind `model_method`): `Glm5NextDecoderLayer.hc_fused_post_pre` runs one fused post/GEMM/pre kernel per mHC site that stock runs at split 1, the split read at call time, so it composes with `TESSERA_GLM53_SP_MHC`. It must be bitwise to stock, and it stays default-off until the GPU gate and a served A/B land (#783). Unlike the rows above, an install whose contract entry has drifted raises instead of declining. |
 | `TESSERA_GLM53_KDA_CONV_SPLIT` | `off` | `on` rebinds `Glm5NextLinearAttention._forward` to run the KDA prefill's short conv once per q/k/v slice, so FlashKDA's three `.contiguous()` copies become no-ops. The rebind compiles the stock method's own source with one block replaced, and only when that block occurs exactly once. `glm53_prefill.py` reads and digest-checks the file; `src/tessera/serving/method_rebuild.py` compiles the text and reads no file. The #808 selector follows that helper call, so the generic source parameter remains unknown. The frozen `202d1f07` receipt established a static predecessor path through layout's lazy slicing import; the guarded-re-export analyzer now distinguishes direct layout names from slicing demands. Runtime callable reachability and source origin remain unproved. |
 
-ONORM, SP mHC and KDA conv split use the shared `serving.flags` latch on
-their first successfully parsed read, independently of installation caches.
-ONORM strips whitespace and accepts empty, `0` or `1` (only `1` enables it).
-SP accepts `auto`/`off`/`force` and KDA accepts `on`/`off`, with whitespace
-stripped and case normalized. Their `off` defaults apply only when the key is
-absent; explicit empty or whitespace-only modes are invalid. Invalid reads
-raise before latching and do not poison a later valid read. A changed valid
-setting, including unsetting an enabled flag, requires restart; equivalent
-normalized mode reads remain valid. `latched_mode` callers that do not opt
-into a default still require an explicit selector.
+SP mHC and KDA conv split each use `serving.flags` to latch the first valid setting.
+These latches operate independently of the installation caches.
+SP accepts `auto`, `off` and `force`. KDA accepts `on` and `off`.
+Both selectors ignore case and trim surrounding whitespace.
+Each selector defaults to `off` only when its environment variable is absent.
+An empty or whitespace-only value is invalid.
+An invalid read raises `ValueError` and leaves the latch unchanged.
+A change to the normalized mode requires a process restart.
+This includes unsetting an enabled flag.
+Callers of `latched_mode` that omit the default must supply an explicit selector.
 
 The module docstring records the decline rules and the exactness argument.
 The SP source read set includes the CUDA communicator, AG/RS route rule,

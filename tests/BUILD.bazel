@@ -9329,6 +9329,7 @@ ts_py_library(
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/flags",
         "//src/tessera:serving/glm53_prefill",
+        "//src/tessera:serving/mhc_fusion",
         "//src/tessera:serving/stock_interface",
         ":glm53_prefill_support",
     ],
