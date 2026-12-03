@@ -882,3 +882,18 @@ def test_window_gemm_decodes_every_rate_through_the_bitstream_layout():
                                  family="value")
         y = wg.window_gemm(unit, x, block_m=16, block_n=64, block_k=64)
         assert torch.equal(y.long().t(), (_states(body_r, rates, L) & 127).cuda()), f"rate {rate}"
+
+
+@pytest.mark.parametrize("field", ["table", "out", "x"])
+@pytest.mark.parametrize("m", [0, 1])
+def test_dense_negative_view(field, m):
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    unit, _, _ = _make(16, 16, (4,) * 16, device=device)
+    p = wg.prepare_window_gemm(unit)
+    x = torch.ones(m, p.cols, dtype=torch.bfloat16, device=device)
+    out = torch.ones(m, p.rows, dtype=torch.bfloat16, device=device)
+    if field == "table":
+        p = dataclasses.replace(p, table=p.table._neg_view())
+    with pytest.raises(GrammarError, match=rf"^{field} .*negative view"):
+        p(x._neg_view() if field == "x" else x, out=out._neg_view() if field == "out" else out)
+    assert torch.all(out == 1)
