@@ -18,7 +18,7 @@ def binding(path):
 
 
 def finalize(directory, source):
-    from tessera.jit_build_lock import jit_build_lock
+    from tessera.serving.ext import jit_build_lock
 
     directory, source = Path(directory), Path(source)
     with jit_build_lock(directory):

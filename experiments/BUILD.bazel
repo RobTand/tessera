@@ -3816,7 +3816,8 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
-        "//src/tessera:jit_build_lock",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/ext",
     ],
 )
 
