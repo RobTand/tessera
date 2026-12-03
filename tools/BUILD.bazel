@@ -56,6 +56,8 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
+        "//src/tessera:_dev/__init__",
+        "//src/tessera:_dev/pytest_population",
         "//src/tessera:native_identity",
     ],
 )
@@ -68,6 +70,7 @@ ts_py_library(
     deps = [
         "//src/tessera:__init__",
         "//src/tessera:_dev/__init__",
+        "//src/tessera:_dev/pytest_population",
         "//src/tessera:_dev/suite_source",
         ":_flux_shape",
         ":_suite_container",
@@ -165,6 +168,11 @@ ts_py_library(
     name = "ci/gate_actions",
     srcs = [
         "ci/gate_actions.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:_dev/__init__",
+        "//src/tessera:_dev/pytest_population",
     ],
 )
 
@@ -265,6 +273,9 @@ ts_py_library(
         "ci/gate_budget.json",
     ],
     deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:_dev/__init__",
+        "//src/tessera:_dev/pytest_population",
         ":ci/gate_junit",
     ],
 )
@@ -386,6 +397,7 @@ ts_py_library(
     deps = [
         "//src/tessera:__init__",
         "//src/tessera:_dev/__init__",
+        "//src/tessera:_dev/pytest_population",
         "//src/tessera:_dev/suite_deadline",
         "//src/tessera:_dev/surface_publication",
         ":_suite_container",
@@ -627,6 +639,8 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
+        "//src/tessera:_dev/__init__",
+        "//src/tessera:_dev/pytest_population",
         "//src/tessera:checkpoint_identity",
         "//src/tessera:fused",
         "//src/tessera:kernel_window_gemv",

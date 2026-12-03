@@ -3,8 +3,7 @@
 pytest runs from the repository root with tests/conftest.py, pyproject.toml,
 the gate's environment, its collection plugin, its node-level quarantine and
 its per-test timeouts. The per-test budgets in tools/ci/gate_budget.json apply
-with gate_run's tolerance. A file Bazel shards runs one share of its tests,
-keeping the tests that share a module-scoped fixture together. After the run,
+with gate_run's tolerance. Each Bazel shard runs whole fixture groups. After the run,
 test.outputs/inventory.json records each node's outcome for parity, and the
 file's seconds; test.outputs/tl3b_outcomes.json records the native pytest
 outcomes envelope (prismaquant.tl3b_outcomes.v1) for TL3b. Per-test time
@@ -24,14 +23,20 @@ import json
 import os
 from pathlib import Path
 import shutil
+from statistics import median
 import subprocess
 import sys
 import time
 import xml.etree.ElementTree as ET
 
 # Import siblings by path: tools/ci has modules with common names.
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'src'))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from runtime import checkout_of, prepare_remote_test  # noqa: E402
+from tessera._dev.pytest_population import (  # noqa: E402
+    JUNIT_READ_ERRORS, configure_attempt, decode_controller, has_test_failures, junit_outcomes,
+    publish_report, pytest_command, require_counts, session_status,
+)
 sys.path.pop(0)
 
 PYTEST_TIMEOUT_SECONDS = 300
@@ -259,20 +264,28 @@ def publish_tl3b_outcomes(outputs, snapshot, status):
 
 
 def outcomes(junit):
-    """Node ID to passed, skipped or failed, from an xunit1 report."""
+    """Return node outcomes and whether any testcase ran."""
     found = {}
-    for case in ET.parse(junit).iter('testcase'):
+    executed = False
+    for case, outcome in junit_outcomes(junit):
         filename = case.get('file', '').removeprefix('./')
         module = filename.removesuffix('.py').replace('/', '.')
         classes = case.get('classname', '')[len(module):].lstrip('.').replace('.', '::')
         node = filename + '::' + (classes + '::' if classes else '') + case.get('name', '')
-        if case.find('failure') is not None or case.find('error') is not None:
-            found[node] = 'failed'
-        elif case.find('skipped') is not None:
-            found[node] = 'skipped' if found.get(node) != 'failed' else 'failed'
-        else:
-            found.setdefault(node, 'passed')
-    return found
+        executed |= outcome != 'skipped'
+        if outcome == 'passed':
+            found.setdefault(node, outcome)
+        elif found.get(node) != 'failed':
+            found[node] = outcome
+    return found, executed
+
+
+def write_junit_error(junit, path):
+    suite = ET.Element('testsuite', name='pytest', tests='1', errors='1',
+                       failures='0', skipped='0', time='0')
+    case = ET.SubElement(suite, 'testcase', file=path, name='junit_report', time='0')
+    ET.SubElement(case, 'error', message='pytest JUnit report is missing or invalid')
+    ET.ElementTree(suite).write(junit, encoding='utf-8', xml_declaration=True)
 
 
 def budget(root, argument):
@@ -296,9 +309,12 @@ def main():
     private = Path(os.environ['TEST_TMPDIR'])
     outputs = Path(os.environ.get('TEST_UNDECLARED_OUTPUTS_DIR', private))
     outputs.mkdir(parents=True, exist_ok=True)
-    junit = Path(os.environ.get('XML_OUTPUT_FILE') or outputs / 'junit.xml')
-    surface = private / 'surface.json'
+    public_junit = Path(os.environ.get('XML_OUTPUT_FILE') or outputs / 'junit.xml')
+    public_junit.parent.mkdir(parents=True, exist_ok=True)
+    junit = scratch / 'junit.xml'
+    surface = scratch / 'surface.json'
     gate_run, config = budget(root, budget_argument)
+    configure_attempt(environment, scratch)
     environment['GATE_ASSIGNED_FILES'] = json.dumps([path])
     environment['GATE_DESELECT'] = json.dumps(deselect)
     environment['GATE_TEST_TIMEOUTS'] = json.dumps({
@@ -320,6 +336,10 @@ def main():
     if os.environ.get('TEST_TOTAL_SHARDS'):
         Path(os.environ['TEST_SHARD_STATUS_FILE']).touch()
         pytest_options += ['--gate-shard', os.environ['TEST_SHARD_INDEX'], os.environ['TEST_TOTAL_SHARDS']]
+        if measured := config.get('node_seconds'):
+            pytest_options += ['--gate-shard-costs', json.dumps([median(measured.values()), measured])]
+        elif config['slow']:
+            pytest_options += ['--gate-shard-costs', json.dumps([config['seconds'], config['slow']])]
     # The repository root, as gate_run passes it: gate_collect keeps only the
     # assigned file, and tests/conftest.py's collect_ignore applies, which a
     # file named on the command line would bypass.
@@ -336,61 +356,87 @@ def main():
         environment['PYTHONPATH'] = str(site) + os.pathsep + environment['PYTHONPATH']
         environment['TS_TRACE_DIR'], environment['TS_TRACE_ROOT'] = str(trace), str(root)
     started = time.monotonic()
+    population = None
+    junit_to_publish = None
     try:
-        status = subprocess.run(command, cwd=root, env=environment, check=False).returncode
+        status = subprocess.run(pytest_command(command), cwd=root, env=environment, check=False).returncode
+        try:
+            population = decode_controller(surface.read_bytes())
+            if status in (0, 5):
+                if has_test_failures(population):
+                    status = 1
+                else:
+                    require_counts(population)
+                    actual = session_status(scratch)
+                    if actual != status:
+                        print(f'pytest process exited {status}, session exited {actual}', file=sys.stderr)
+                        status = actual if 0 < actual < 5 else 2
+        except (OSError, ValueError) as error:
+            print(f'no CPU population for {path}: {error}', file=sys.stderr)
+            status = 2 if status in (0, 5) else status
+        try:
+            nodes, executed = outcomes(junit)
+        except JUNIT_READ_ERRORS as error:
+            print(f'no JUnit verdict for {path}: {error}', file=sys.stderr)
+            replacement = scratch / 'junit-error.xml'
+            write_junit_error(replacement, path)
+            junit_to_publish = replacement
+            nodes = None
+            status = 2 if status in (0, 5) else status
+        else:
+            junit_to_publish = junit
+        if nodes is not None and 'failed' in nodes.values() and status in (0, 5):
+            status = 1
+        elif nodes is not None and status == 5 and executed:
+            print('pytest reported exit 5 with executed JUnit testcases', file=sys.stderr)
+            status = 2
         if snapshot is not None:
             publish_tl3b_outcomes(outputs, snapshot, status)
-    finally:
-        shutil.rmtree(scratch, ignore_errors=True)
-    record = {'file': path, 'lane': lane, 'shard': os.environ.get('TEST_SHARD_INDEX'),
-              'seconds': round(time.monotonic() - started, 3)}
-    if trace is not None:
-        record['executed'] = traced(trace, root)
-    try:
-        population = json.loads(surface.read_text())
+        if population is None or nodes is None:
+            return status
+        record = {'file': path, 'lane': lane, 'shard': os.environ.get('TEST_SHARD_INDEX'),
+                  'seconds': round(time.monotonic() - started, 3)}
+        if trace is not None:
+            record['executed'] = traced(trace, root)
         not_collected = {name if name.startswith('tests/') else 'tests/' + name
                          for name in population.get('not_collected', [])}
-    except (OSError, ValueError) as error:
-        print(f'no CPU population for {path}: {error}', file=sys.stderr)
-        return status or 1
-    if population.get('cuda_surface', {}).get('executed'):
-        print(f'{path} exercised CUDA in a CPU lane', file=sys.stderr)
-        return 1
-    if path in not_collected:
-        if lane == 'torch':
-            print(f'the torch lane must collect {path}', file=sys.stderr)
+        if population.get('cuda_surface', {}).get('executed'):
+            print(f'{path} exercised CUDA in a CPU lane', file=sys.stderr)
             return 1
-        print(f'{path} is not collected without torch, as on the hosted no-torch lane')
-        (outputs / 'inventory.json').write_text(json.dumps(dict(record, collected=False, nodes={})))
-        return 0 if status in (0, 5) else status
-    try:
-        nodes = outcomes(junit)
-    except (OSError, ET.ParseError) as error:
-        print(f'no JUnit verdict for {path}: {error}', file=sys.stderr)
-        return status or 1
-    if any(outcome == 'failed' for outcome in nodes.values()):
-        status = status or 1
-    if status == 5:
-        # gate_run's rule: no collected test, such as a module-level
-        # importorskip, or a shard that holds no group of a small file.
-        status = 0
-    warnings = []
-    if any(outcome != 'skipped' for outcome in nodes.values()):
-        try:
-            timings = gate_run._budget_timings(junit, [path], config, require_all=False)
-        except ValueError as error:
-            print(f'no per-test timings for {path}: {error}', file=sys.stderr)
-            return 1
-        warnings = timings
-        if warnings:
-            gate_run._write_budget_warnings(junit, warnings)
-            (outputs / 'budget_warnings.json').write_text(json.dumps({'warnings': warnings}))
+        if path in not_collected:
+            if lane == 'torch':
+                print(f'the torch lane must collect {path}', file=sys.stderr)
+                return 1
+            print(f'{path} is not collected without torch, as on the hosted no-torch lane')
+            (outputs / 'inventory.json').write_text(json.dumps(dict(record, collected=False, nodes={})))
+            return 0 if status in (0, 5) else status
+        if status == 5:
+            # gate_run's rule: no collected test, such as a module-level
+            # importorskip, or a shard that holds no group of a small file.
+            status = 0
+        warnings = []
+        if any(outcome != 'skipped' for outcome in nodes.values()):
+            try:
+                timings = gate_run._budget_timings(junit, [path], config, require_all=False)
+            except ValueError as error:
+                print(f'no per-test timings for {path}: {error}', file=sys.stderr)
+                return 1
+            warnings = timings
+            if warnings:
+                gate_run._write_budget_warnings(junit, warnings)
+                (outputs / 'budget_warnings.json').write_text(json.dumps({'warnings': warnings}))
 
-    if status == 0:
-        (outputs / 'inventory.json').write_text(json.dumps(
-            dict(record, collected=True, nodes=nodes, budget_warnings=warnings,
-                 skip_reasons=population.get('skip_reasons', {}))))
-    return status
+        if status == 0:
+            (outputs / 'inventory.json').write_text(json.dumps(
+                dict(record, collected=True, nodes=nodes, budget_warnings=warnings,
+                     skip_reasons=population.get('skip_reasons', {}))))
+        return status
+    finally:
+        try:
+            if junit_to_publish is not None:
+                publish_report(junit_to_publish, public_junit)
+        finally:
+            shutil.rmtree(scratch, ignore_errors=True)
 
 
 if __name__ == '__main__':

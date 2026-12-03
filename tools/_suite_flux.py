@@ -10,9 +10,13 @@ import shutil
 import signal
 import subprocess
 import sys
+from tempfile import mkdtemp
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from tessera._dev.pytest_population import (
+    ROCPROFILER_REGISTER, checked_exit, configure_attempt, pytest_command, retarget_surface,
+)
 from tessera._dev.suite_source import measured_source
 from _flux_shape import THREADS, duration_seconds, resource_shape, memory_peak_receipt
 
@@ -259,7 +263,7 @@ def require_original_launch(intent, digest, jobspec):
 
 
 def submit(directory, checkout, command, cores, memory, timeout, environment, *, application=None,
-           gpus=0, architecture="x86_64", host=None, client=None):
+           gpus=0, architecture="x86_64", host=None, client=None, pytest_surface=None):
     validate(cores, memory, timeout, environment)
     demand = resources(cores, memory, timeout, gpus=gpus, architecture=architecture, host=host)
     container = container_spec(command)
@@ -291,6 +295,10 @@ def submit(directory, checkout, command, cores, memory, timeout, environment, *,
               "command": command, "cores": cores, "memory_gib": memory,
               "timeout_s": timeout, "runtime": runtime, "application": application,
               "resources": demand, "container": container}
+    if pytest_surface is not None:
+        intent["pytest_surface"] = str(pytest_surface)
+    if ROCPROFILER_REGISTER in os.environ:
+        intent[ROCPROFILER_REGISTER] = os.environ[ROCPROFILER_REGISTER]
     digest = hashlib.sha256(encoded(intent)).hexdigest()
     directory.mkdir(parents=True, exist_ok=False)
     save(directory / "launch.json", intent)
@@ -493,7 +501,14 @@ def payload(directory, digest):
         save(directory / "payload.json", record)
         env = {**os.environ, "FLUX_JOB_ID": plain_job_id, "TMPDIR": str(scratch), "TMP": str(scratch), "TEMP": str(scratch),
                "TESSERA_SUITE_DIRECTORY": str(directory), "TESSERA_SUITE_LAUNCH_SHA256": digest}
-        child = subprocess.Popen(intent["command"], env=env, start_new_session=True)
+        env[ROCPROFILER_REGISTER] = intent.get(ROCPROFILER_REGISTER, "0")
+        surface = Path(intent["pytest_surface"]) if "pytest_surface" in intent else None
+        command = intent["command"]
+        if surface is not None:
+            attempt = Path(mkdtemp(prefix=f"{surface.stem}.attempt-", dir=surface.parent))
+            configure_attempt(env, attempt)
+            command = pytest_command(retarget_surface(command, surface, attempt / "surface.json"))
+        child = subprocess.Popen(command, env=env, start_new_session=True)
         for sig in interrupted:
             child.send_signal(sig)
         code = child.wait()
@@ -507,7 +522,7 @@ def payload(directory, digest):
         if runtime_identity(intent["command"][0], Path.cwd(), timeout=intent["timeout_s"], **runtime_options) != intent["runtime"]:
             raise ValueError("interpreter/dependencies changed during payload")
         record["runtime_verified"] = True
-        return code
+        return checked_exit(code, surface, attempt) if surface is not None else code
     except Interrupted:
         record["interrupted_signal"] = interrupted[0]
         return 128 + interrupted[0]

@@ -18,6 +18,21 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "activation_row_terms",
+    srcs = [
+        "activation_row_terms.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:metadata",
+        "//src/tessera:multi_term_nvfp4",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/activation_attestation",
+        "//src/tessera:two_term_fp8_cuda",
+    ],
+)
+
+ts_py_library(
     name = "allocated_serve_2026-09-02/assemble",
     srcs = [
         "allocated_serve_2026-09-02/assemble.py",
@@ -119,13 +134,12 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
-        "//src/tessera:metadata",
-        "//src/tessera:multi_term_nvfp4",
+        "//src/tessera:rdna_quant",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/activation_attestation",
         "//src/tessera:serving/backend",
         "//src/tessera:serving/contract",
-        "//src/tessera:two_term_fp8_cuda",
+        ":activation_row_terms",
         ":static_nvfp4_attestation",
     ],
 )
@@ -3304,6 +3318,7 @@ ts_py_library(
     ],
     data = [
         "//src/tessera:serving/csrc/routed_fused_window.cu",
+        "//src/tessera:serving/csrc/two_term_fp8_quant.cuh",
     ],
     deps = [
         "//src/tessera:__init__",
@@ -3452,6 +3467,7 @@ ts_py_library(
     ],
     data = [
         "//src/tessera:serving/csrc/routed_fused_window.cu",
+        "//src/tessera:serving/csrc/two_term_fp8_quant.cuh",
     ],
     deps = [
         "//src/tessera:__init__",
@@ -3570,6 +3586,7 @@ ts_py_library(
     ],
     data = [
         "//src/tessera:serving/csrc/routed_fused_window.cu",
+        "//src/tessera:serving/csrc/two_term_fp8_quant.cuh",
     ],
     deps = [
         "//src/tessera:__init__",
@@ -3699,6 +3716,7 @@ ts_py_library(
     ],
     data = [
         "//src/tessera:serving/csrc/routed_fused_window.cu",
+        "//src/tessera:serving/csrc/two_term_fp8_quant.cuh",
     ],
     deps = [
         "//src/tessera:__init__",
@@ -3738,6 +3756,7 @@ ts_py_library(
     ],
     data = [
         "//src/tessera:serving/csrc/routed_fused_window.cu",
+        "//src/tessera:serving/csrc/two_term_fp8_quant.cuh",
     ],
     deps = [
         "//src/tessera:__init__",
@@ -3850,6 +3869,7 @@ ts_py_library(
     ],
     data = [
         "//src/tessera:serving/csrc/routed_fused_window.cu",
+        "//src/tessera:serving/csrc/two_term_fp8_quant.cuh",
         "t8r_speed/bench_t8r.sh",
     ],
     deps = [
@@ -3898,6 +3918,7 @@ ts_py_library(
     ],
     data = [
         "//src/tessera:serving/csrc/routed_fused_window.cu",
+        "//src/tessera:serving/csrc/two_term_fp8_quant.cuh",
         "t8r_speed/bench_t8r.py",
         "t8r_speed/bench_t8r.sh",
         "t8r_speed/declared_inputs.py",
@@ -3962,6 +3983,7 @@ ts_py_library(
     ],
     data = [
         "//src/tessera:serving/csrc/routed_fused_window.cu",
+        "//src/tessera:serving/csrc/two_term_fp8_quant.cuh",
     ],
     deps = [
         "//src/tessera:__init__",
@@ -3996,6 +4018,7 @@ ts_py_library(
     ],
     data = [
         "//src/tessera:serving/csrc/routed_fused_window.cu",
+        "//src/tessera:serving/csrc/two_term_fp8_quant.cuh",
     ],
     deps = [
         "//src/tessera:__init__",

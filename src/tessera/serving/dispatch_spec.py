@@ -321,6 +321,11 @@ _DECODER_NATIVE_FUSED_WINDOW_DENSE_E2M1 = "native_fused_window_dense_e2m1"
 _DECODER_NATIVE_ROUTED_FUSED_WINDOW_E2M1 = "native_routed_fused_window_e2m1"
 _DECODER_NATIVE_WINDOW_DECODE_ONCE_E4M3 = "native_window_decode_once_e4m3"
 
+FUSED_WINDOW_DENSE_T2_SYMBOL = "tessera::fused_window_dense_t2"
+_DECODER_NATIVE_FUSED_WINDOW_DENSE_T2 = "native_fused_window_dense_t2"
+_DECODER_NATIVE_FUSED_WINDOW_DENSE_E4M3MMA_T2 = "native_fused_window_dense_e4m3mma_t2"
+DENSE_WINDOW_FP8_T2 = (FUSED_WINDOW_DENSE_T2_SYMBOL, _DECODER_NATIVE_FUSED_WINDOW_DENSE_T2)
+DENSE_WINDOW_FP8_E4M3MMA_T2 = (FUSED_WINDOW_DENSE_T2_SYMBOL, _DECODER_NATIVE_FUSED_WINDOW_DENSE_E4M3MMA_T2)
 DENSE_WINDOW_NVFP4_T2 = ("tessera::fused_window_dense_e2m1_t2", "native_fused_window_dense_e2m1_t2")
 ROUTED_WINDOW_NVFP4_T2 = ("tessera::routed_fused_window_e2m1_t2", "native_routed_fused_window_e2m1_t2")
 
@@ -452,6 +457,11 @@ ROUTE_LAUNCHES: dict[str, tuple[dict, ...]] = {
         {"symbol": DECODE_ONCE_DENSE_SYMBOL, "decoder": _DECODER_NATIVE_WINDOW_DECODE_ONCE_E4M3,
          "regimes": _ALL_REGIMES, "modes": ("resident",), "lane": None,
          "structures": (STRUCTURE_DENSE,), "when_lane_absent": False},
+    ) + tuple(
+        {"symbol": symbol, "decoder": decoder, "regimes": _ALL_REGIMES, "modes": ("resident",),
+         "lane": lane, "structures": (STRUCTURE_DENSE,), "when_lane_absent": False}
+        for (symbol, decoder), lane in ((DENSE_WINDOW_FP8_T2, "tessera_routed_fused_e4m3"),
+                                        (DENSE_WINDOW_FP8_E4M3MMA_T2, "tessera_routed_fused_mma_e4m3"))
     ) + (WINDOW_CLASS_LAUNCHES["e4m3"], WINDOW_CLASS_LAUNCHES["e4m3mma"],
          WINDOW_UNIFORM_LAUNCHES["e4m3"], WINDOW_UNIFORM_LAUNCHES["e4m3mma"]),
     # Both WINDOW families share the class owner and keep distinct arithmetic.
@@ -590,7 +600,7 @@ ROUTE_LAUNCHES: dict[str, tuple[dict, ...]] = {
 #:
 # v68 scopes BF16 dense and class receipts to TP1, IMG-N and the named rungs.
 EXPERIMENTAL_LAUNCHES: frozenset = frozenset({
-    DENSE_WINDOW_NVFP4_T2, ROUTED_WINDOW_NVFP4_T2,
+    DENSE_WINDOW_NVFP4_T2, ROUTED_WINDOW_NVFP4_T2, DENSE_WINDOW_FP8_T2, DENSE_WINDOW_FP8_E4M3MMA_T2,
     (DECODE_ONCE_DENSE_SYMBOL, _DECODER_NATIVE_WINDOW_DECODE_ONCE_E4M3),
     (WINDOW_GEMM_SYMBOL, _DECODER_NATIVE_WINDOW_GEMM_BF16),
     (FUSED_WINDOW_DENSE_SYMBOL, _DECODER_NATIVE_FUSED_WINDOW_DENSE_BF16),

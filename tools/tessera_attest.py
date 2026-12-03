@@ -60,13 +60,18 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+from contextlib import suppress
+import fcntl
 import hashlib
 import json
 import os
+from pathlib import Path
 import platform as platform_module
 import shutil
+import signal
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import threading
 import time
 import urllib.request
@@ -76,6 +81,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(
 
 from tessera.serving.backend import capability_token, gcn_arch_token  # noqa: E402
 from tessera.checkpoint_identity import read_serving_manifest  # noqa: E402
+from tessera._dev.pytest_population import ROCPROFILER_REGISTER  # noqa: E402
 
 #: Bumped when the receipt's shape changes.  A consumer keys on it, and #460
 #: mints cells from receipts that carry it.
@@ -803,7 +809,7 @@ def build_receipt(*, identity: dict, steps: dict, power: dict, reference: dict,
     }
 
 
-def main(argv=None) -> int:
+def _parse_args(argv):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--out", required=True, help="where to write the JSON receipt")
     ap.add_argument("--expect-platform", default=None,
@@ -830,8 +836,11 @@ def main(argv=None) -> int:
                     help="TESSERA_SERVE_MODE the serve ran under")
     ap.add_argument("--power-interval", type=float, default=1.0)
     ap.add_argument("--no-power", action="store_true", help="do not sample package power at all")
-    args = ap.parse_args(argv)
+    return ap.parse_args(argv)
 
+
+def _run_attestation(args, out):
+    os.environ.setdefault(ROCPROFILER_REGISTER, "0")
     identity = probe_identity()
     measured = identity.get("platform")
     if args.expect_platform and measured != args.expect_platform:
@@ -912,18 +921,94 @@ def main(argv=None) -> int:
                             reference=reference, versions=versions_block(identity),
                             image=args.image, claim_platform=args.claim_platform,
                             limitations=limitations)
-    out = os.path.abspath(args.out)
-    os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
-    with open(out, "w") as handle:
-        json.dump(receipt, handle, indent=2, sort_keys=False)
-        handle.write("\n")
-    header = receipt["header"]
-    print(f"{out}\n{header['scope_sentence']}\n"
-          f"platform {header['platform']} (measured {header['measured_platform']}), "
-          f"qualification {header['qualification']}")
-    for problem in receipt["problems"]:
-        print(f"  problem: {problem}")
+    out.write_text(json.dumps(receipt, indent=2) + "\n")
     return 0
+
+
+class _ProbeCancelled(BaseException):
+    pass
+
+
+def main(argv=None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    args = _parse_args(argv)
+    out = Path(args.out).absolute()
+    try:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        with out.with_name(f".attest-{out.name}.lock").open("a") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return _attest(args, argv, out)
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        print(f"attestation receipt unavailable: {error}", file=sys.stderr)
+        return 2
+
+
+def _attest(args, argv, out):
+    child = interrupted = None
+    cancellable = False
+    published = False
+
+    def interrupt(signum, _frame):
+        nonlocal interrupted
+        if interrupted is None:
+            interrupted = signum
+            if cancellable:
+                raise _ProbeCancelled
+
+    previous = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)}
+    try:
+        for sig in previous:
+            signal.signal(sig, interrupt)
+        with TemporaryDirectory(prefix=f".attest-{out.name}-", dir=out.parent) as staging:
+            try:
+                if interrupted is not None:
+                    return 128 + interrupted
+                out.unlink(missing_ok=True)
+                staged = Path(staging) / "receipt.json"
+                child = subprocess.Popen([sys.executable, str(Path(__file__).resolve()),
+                                          "--receipt-worker", str(staged), *argv],
+                                         start_new_session=True)
+                cancellable = True
+                if interrupted is not None:
+                    raise _ProbeCancelled
+                # Keep the leader's PID reserved until cancellation signals the whole group.
+                result = os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+                if result.si_code != os.CLD_EXITED:
+                    return 128 + result.si_status
+                if result.si_status:
+                    return result.si_status
+                receipt = json.loads(staged.read_bytes())
+                header = receipt["header"]
+                if (receipt["schema"] != SCHEMA
+                        or args.expect_platform and header["measured_platform"] != args.expect_platform):
+                    raise ValueError("attestation receipt does not match the request")
+                summary = (f"{out}\n{header['scope_sentence']}\n"
+                           f"platform {header['platform']} (measured {header['measured_platform']}), "
+                           f"qualification {header['qualification']}")
+                problems = [f"  problem: {problem}" for problem in receipt["problems"]]
+                cancellable = False
+                if interrupted is not None:
+                    raise _ProbeCancelled
+                staged.replace(out)
+                published = True
+            except _ProbeCancelled:
+                with suppress(ProcessLookupError):
+                    os.killpg(child.pid, interrupted)
+                time.sleep(5)
+                with suppress(ProcessLookupError):
+                    os.killpg(child.pid, signal.SIGKILL)
+                return 128 + interrupted
+            finally:
+                cancellable = False
+                if child is not None:
+                    child.wait()
+        print(summary, *problems, sep="\n")
+        return 0
+    finally:
+        # Keep termination disarmed until the CLI exits after publication.
+        if not published or __name__ != "__main__":
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
 
 
 class _NullContext:
@@ -940,4 +1025,6 @@ class _NullContext:
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--receipt-worker"]:
+        raise SystemExit(_run_attestation(_parse_args(sys.argv[3:]), Path(sys.argv[2])))
     raise SystemExit(main())

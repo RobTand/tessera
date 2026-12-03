@@ -5236,7 +5236,15 @@ its share reached disk, even while the aggregate and final identities were
 correct. Terminal summary writes only the controller or serial population now;
 every worker writes exactly once, including workers with no assigned tests.
 The schema, named worker-share paths and `_keep_any_previous` retention rule
-are unchanged. An entry identity remains
+are unchanged.
+
+The pytest harness (`tests/conftest.py`) refuses any `--surface-json` destination
+that resolves inside the checkout before session start, keeping report files out
+of source measurements, and rewrites the configured option to its canonical
+resolved path. When a worker or controller cannot verify its source, the
+population preserves that process's entry-bound refusal reason when available.
+
+An entry identity remains
 a seed and never establishes agreement: only an entry-BOUND record -- one
 carrying a `measurement_span`, which `suite_source.is_entry_bound` is the one
 home for -- counts, and a worker that supplies only the seed, or no identity at
@@ -5286,8 +5294,32 @@ search for candidate producers. The original jobspec must equal the saved
 command/resources/environment, and the population must match the launch's
 verified source. The effective pytest `--surface-json` path, announced SHA-256
 and terminal summary must match the one publication snapshot read into the
-receipt. Missing or conflicting evidence leaves the exit unobserved. Published
+receipt. `tests/conftest.py` resolves the path before session start and
+announces the resolved path, so a resume binds only when the launch names a
+canonical path. Missing or conflicting evidence leaves the exit unobserved. Published
 failures remain conclusive; their absence cannot prove a successful ending.
+
+On ROCm 7.13, libkineto can replace a nonzero pytest exit status with zero
+after HIP initialization (#2129). Test runners set
+`ROCPROFILER_REGISTER_ENABLED=0` before they start pytest and preserve a
+value the caller sets. Each attempt gets a private report directory. The
+entrypoint records the return value only after `pytest.main()` returns.
+This includes pytest's unconfigure hooks. Success requires exit 0 from both
+the process and the entrypoint, and
+integer zeros for both failure counts in the controller report. The CPU gates
+require a JUnit report with zero executed testcases to accept matching exit 5.
+A positive failure count in a new controller report stays final if the other
+count is missing. A closed JUnit failure or error element also stays final if
+the rest of the report is truncated. Native receipt directories retain each
+attempt's reports and worker shares. The parent publishes the controller report
+at the path named in the launch and announces the digest of the published bytes.
+
+The standalone attestation CLI locks a sibling file and creates a staging
+directory for the attempt. The kernel releases the lock when the parent exits.
+The parent forwards termination to the probe process group and gives it time
+to stop. It then kills any remaining group members before it reaps the leader.
+The parent checks the new receipt and cancellation before the atomic rename.
+After that check, termination signals cannot cancel publication.
 
 That publication line has **one home**, `tessera._dev.surface_publication`:
 `tests/conftest.py` writes it from there and `tools/merge_suite.py` reads it
@@ -7107,6 +7139,21 @@ FP8 returns E4M3FN codes and unfloored FP32 dequantization scales.
 `two_term_fp8.dequantize_e4m3_two_term` reconstructs the FP32 row for PACT's input error.
 Projection replay keeps both terms separate.
 
+The dense FP8 WINDOW route selects `e4m3_per_row_unfloored_t2` from resident checkpoint metadata.
+Each rank must see all input columns. An output-row shard can start inside the wire.
+The loader refuses input-column shards, decode-once prefill, and roles that the fused library cannot serve.
+The functional op `tessera::fused_window_dense_t2` quantizes one BF16 input for all roles.
+Both E4M3 libraries compile the same row quantizer source as the standalone extension.
+The native E4M3 MMA library reports `native_fused_window_dense_e4m3mma_t2`.
+The FP16 instruction library reports `native_fused_window_dense_t2`.
+
+Each 16-row MMA tile holds eight logical rows. Its two halves accumulate the high and low dots against the same weights.
+Split-K stores both FP32 dots and sums each in split order.
+The epilogue scales the high dot, adds the scaled residual with one FP32 FMA, and applies the weight scale before BF16 rounding.
+A finite zero residual contribution preserves the high product's signed zero.
+T1 and T2 retain the same weight tensors for a given library. The dense manifest omits the fused table, start flag, run pair and block descriptors.
+Both T2 launch pairs remain experimental pending served quality and throughput measurements.
+
 The normative NVFP4 T2 epilogue for two active terms is
 `__double2bfloat16(double(d0)*double(w)*(1.0/double(a0)) + double(d1)*double(w)*(1.0/double(a1)))`.
 Here `d0` and `d1` are term dots, `w` is the weight scale, and `a0` and `a1` are activation multipliers.
@@ -7116,16 +7163,33 @@ The `tessera.activation-quantizer.v3` block retains v2 static tables.
 Each T2 operator has one receipt per platform and backend, across images.
 CUDA receipts bind an `sm_<digits>` platform to the measured `compute_capability` and a CUDA operator.
 ROCm receipts bind a `gfx<hex>` platform to the measured `gcn_arch` and a ROCm operator.
+The ROCm FP8 T2 operator is `tessera.rdna_quant.e4m3_per_row_unfloored_t2_packed`.
+A ROCm v3 receipt can set both `generated.image` and `generated.vllm` to
+`null` when the platform's `serve_image` is `null` and every contract uses
+`row_terms_v1`. Each platform can have one bare-metal receipt. Image-backed
+receipts require an image digest and a vLLM version.
+For ROCm receipts, `generated.driver` records the `amdgpu` driver version or
+the host kernel release.
+`generated.generator_sha256` is the SHA-256 of
+`experiments/attest_activation_quantizer.py`. The measurement helpers are in
+`experiments/activation_row_terms.py` and `experiments/static_nvfp4_attestation.py`.
+The digest does not cover these modules.
+Use `verify --verdict-json PATH` to record the verification status, exit code,
+scope, vector count, matches, and differences. The status is `pass` for a
+match, `fail` for a mismatch, or `error` if verification cannot complete.
 The `row_terms_v1` vectors encode inputs as flat row-major four-digit BF16 words.
 Each term carries contiguous logical `codes_hex` and one eight-digit `row_scale_f32_bits` word per row.
 NVFP4 adds `group_scales_hex`. Each vector names the backend, op and SHA-256 of the loaded library.
 Verify with the retained library. Rebuilding in the same image can change the SHA-256.
 Order 2 retained its libraries under `/mnt/shared/flux-jobs/prismaquant-tessera-order2-cLYRKw81/extensions/`.
 Order 4 retained the v73 NVFP4 library under `/mnt/shared/flux-jobs/prismaquant-tessera-2189-MSrSyDaU/extensions/`.
+Contract v75 publishes bare-metal ROCm FP8 T2 (`e4m3_per_row_unfloored_t2`) receipts for `gfx1151` and `gfx1201`, and retained both compiled libraries under `/mnt/shared/flux-jobs/rocm-v3-attestation-20261202/libs/`.
 The generator publishes single rows, their ordered batch and the batch with padding at both ends.
 It also compares reversed, split and padded batches with the single-row outputs.
-A GB10 produced eight NVFP4 vectors and nine FP8 vectors. For the BF16 row starting
-with ±2⁻¹³³, the FP8 high scale has bits `00000092` and the first two codes are `7efe`.
+A GB10 produced eight NVFP4 vectors and nine FP8 vectors. The `gfx1151` and
+`gfx1201` captures each produced the same nine FP8 vectors, with bit-identical
+terms across all three devices. For the BF16 row starting with ±2⁻¹³³, the
+FP8 high scale has bits `00000092` and the first two codes are `7efe`.
 The low scale has bits `00000000` and the first two codes are `0080`.
 A device-vector receipt qualifies the quantizer at its measured scope. Serving cells require separate launch evidence.
 
@@ -11475,7 +11539,11 @@ checks the changes in every PR in the batch. The workflow removes
 `Mergifyio/gha-mergify-ci` and `scopes-upload`, which could fail with HTTP 618
 during CLI downloads.
 
-Bazel and hosted xdist group tests by the module fixtures they request during collection and by their `xdist_group` marks. Fixture groups are local to each file. One mark name joins its tests across files. Independent groups can run on separate shards or workers. Tests without module fixtures or group marks remain independent.
+Bazel and hosted xdist group tests by their module fixture requests and `xdist_group` marks.
+Fixture groups are local to each file. A common mark can join tests across files on hosted xdist.
+The BUILD generator caps each lane's shard count when the source bounds the number of independent components.
+Bazel assigns whole components by decreasing estimated node time when the file has node measurements or slow-node budgets.
+The generator sends the target's per-lane JUnit times from `gate_durations.json` in its budget argument.
 Both runners disable pytest plugin autoload. Bazel loads the collector and timeout plugins. The hosted runner also loads xdist.
 When Bazel requests test outputs, a pytest plugin records the selected nodes for TL3b.
 The runner publishes `test.outputs/tl3b_outcomes.json` before it applies the JUnit and budget rules.

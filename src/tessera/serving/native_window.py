@@ -81,7 +81,8 @@ import torch
 from ..compact_prep import DENSE_WINDOW_RATE_MAX, prepare_window_compact
 from .. import routed_window_op  # noqa: F401 - Register tessera::routed_window_classes with Torch.
 from ..unit_artifact import CompactWire
-from .scheme import (FUSED_WINDOW_DENSE_SYMBOL, ROUTES, TESSERA_BF16, TESSERA_FP8,
+from .scheme import (DENSE_WINDOW_FP8_E4M3MMA_T2, DENSE_WINDOW_FP8_T2, FUSED_WINDOW_DENSE_T2_SYMBOL,
+                     FUSED_WINDOW_DENSE_SYMBOL, ROUTES, TESSERA_BF16, TESSERA_FP8,
                      WINDOW_GEMM_SYMBOL)
 from .sharding import AXIS_ROWS, ShardPlan
 from .telemetry import (DECODER_NATIVE_FUSED_WINDOW_DENSE,
@@ -125,6 +126,7 @@ FUSED_WINDOW_DENSE_LIBRARY_DECODER = {"value": DECODER_NATIVE_FUSED_WINDOW_DENSE
                                       "e4m3mma": DECODER_NATIVE_FUSED_WINDOW_DENSE_E4M3MMA}
 #: The two lanes a prepared module may run, and the ``(symbol, decoder)`` each
 #: stamps per family.  ``lane`` is a module fact decided at preparation.
+FUSED_WINDOW_DENSE_T2_LIBRARY_DECODER = {"e4m3": DENSE_WINDOW_FP8_T2[1], "e4m3mma": DENSE_WINDOW_FP8_E4M3MMA_T2[1]}
 LANE_TRITON = "triton"
 LANE_FUSED = "fused"
 DENSE_LANES = {
@@ -208,6 +210,31 @@ def _fused_window_dense(
     reads the wire's rates from them, so they travel with the role like every
     other frozen input.
     """
+    return _run_dense(x, a_scale, words, tables, inits, has_inits, wscales, runs, bdescs,
+                      role_rows, tile_words, slot_words, cols, family_e4m3, two_term=False)
+
+
+@torch.library.custom_op("tessera::fused_window_dense_t2", mutates_args=())
+def _fused_window_dense_t2(
+    x: torch.Tensor,
+    words: List[torch.Tensor], tables: List[torch.Tensor], inits: List[torch.Tensor],
+    has_inits: List[torch.Tensor], wscales: List[torch.Tensor], runs: List[torch.Tensor], bdescs: List[torch.Tensor],
+    role_rows: List[int], tile_words: List[int], slot_words: List[int], cols: int,
+) -> torch.Tensor:
+    if x.ndim != 2 or x.dtype != torch.bfloat16 or x.shape[1] != cols or not x.is_cuda:
+        raise ValueError("two-term dense FP8 requires BF16 CUDA x [M, cols]")
+    return _run_dense(x, None, words, tables, inits, has_inits, wscales, runs, bdescs,
+                      role_rows, tile_words, slot_words, cols, True, two_term=True)
+
+
+@_fused_window_dense_t2.register_fake
+def _fused_window_dense_t2_fake(x, words, tables, inits, has_inits, wscales, runs, bdescs,
+                                role_rows, tile_words, slot_words, cols):
+    return x.new_empty((x.shape[0], sum(role_rows)), dtype=torch.bfloat16)
+
+
+def _run_dense(x, a_scale, words, tables, inits, has_inits, wscales, runs, bdescs,
+               role_rows, tile_words, slot_words, cols, family_e4m3, *, two_term):
     from .. import routed_fused as rf
 
     family = "e4m3" if family_e4m3 else "value"
@@ -221,20 +248,24 @@ def _fused_window_dense(
         init=inits[i], has_init=has_inits[i], wscale=wscales[i],
         runs=runs[i], bdesc=bdescs[i], tile_words=int(tile_words[i]), slot_words=int(slot_words[i]))
         for i, rows in enumerate(role_rows)]
+    if two_term:
+        x, a_scale = rf.quantize_e4m3_two_term_packed(x.contiguous(), library=roles[0].library)
     if family == "e4m3" and rf.dense_module_launch_enabled():
         # The E4M3 libraries take the module's roles in one launch and reduce
         # a K split in-kernel (tessera#750 WP2): one fill and one kernel.
         # Opt-in until tessera#778's decode measurement: read per call, so a
         # captured forward keeps the launch it was captured with.
-        rf.dense_forward_roles(roles, x, a_scale, out)
+        forward = rf.dense_forward_roles_t2 if two_term else rf.dense_forward_roles
+        forward(roles, x, a_scale, out)
         return out
     # One in-stream fill zeroes every role's slot, so the launches add none
     # (``zeroed=True``): at small M this op's host time, not its kernels, sets
     # the eager forward's time.
     counter = torch.zeros(len(role_rows), dtype=torch.int32, device=x.device)
     offset = 0
+    forward = rf.dense_forward_t2 if two_term else rf.dense_forward
     for i, role in enumerate(roles):
-        rf.dense_forward(role, x, a_scale, out.narrow(1, offset, role.rows), counter[i:i + 1], zeroed=True)
+        forward(role, x, a_scale, out.narrow(1, offset, role.rows), counter[i:i + 1], zeroed=True)
         offset += role.rows
     return out
 
@@ -255,11 +286,14 @@ class PreparedDenseNativeModule:
     """
 
     __slots__ = ("__roles", "__rows", "__columns", "__device", "__family",
-                 "__lane", "__fused", "__lane_reason", "__decoded")
+                 "__lane", "__fused", "__lane_reason", "__decoded", "__two_term")
 
     def __init__(self, roles, *, rows: int, columns: int, device: torch.device,
                  family: str, lane: str = LANE_TRITON, fused_roles=None,
-                 lane_reason: "str | None" = None):
+                 lane_reason: "str | None" = None, two_term: bool = False):
+        if two_term and (family != "e4m3" or lane != LANE_FUSED):
+            raise ValueError("two-term dense FP8 requires the fused E4M3 lane")
+        self.__two_term = two_term
         self.__roles = tuple(roles)
         # Both dense custom ops carry legacy words without a layout argument.
         # Admit that invariant while roles still carry their immutable tags.
@@ -305,9 +339,11 @@ class PreparedDenseNativeModule:
         """Why the module kept the Triton lane (``None`` on the fused lane)."""
         return self.__lane_reason
     @property
-    def symbol(self): return DENSE_LANES[self.__lane][0]
+    def symbol(self): return FUSED_WINDOW_DENSE_T2_SYMBOL if self.__two_term else DENSE_LANES[self.__lane][0]
     @property
     def decoder(self):
+        if self.__two_term:
+            return FUSED_WINDOW_DENSE_T2_LIBRARY_DECODER[self.__fused[0].library]
         if self.__lane == LANE_FUSED:
             return FUSED_WINDOW_DENSE_LIBRARY_DECODER[self.__fused[0].library]
         return DENSE_LANES[self.__lane][1][self.__family]
@@ -328,6 +364,8 @@ class PreparedDenseNativeModule:
         Once per module, E4M3 family only, shape-checked against the module;
         the route decides whether to attach (``e4m3_prefill.enabled`` and the
         resident mode; default off, explicit ``TESSERA_E4M3_DECODE_ONCE=1``)."""
+        if self.__two_term:
+            raise ValueError("two-term dense FP8 cannot attach a decode-once copy")
         if self.__family != "e4m3":
             raise ValueError(f"a decode-once copy serves the E4M3 family, not {self.__family!r}")
         if self.__decoded is not None:
@@ -408,12 +446,17 @@ class PreparedDenseNativeModule:
                 return prefill_apply(self.__decoded, x, a_scale)
         if self.__lane == LANE_FUSED:
             fused = self.__fused
-            return _fused_window_dense(
-                x, a_scale, [f.words for f in fused], [f.table16 for f in fused],
+            planes = (
+                [f.words for f in fused], [f.table16 for f in fused],
                 [f.init for f in fused], [f.has_init for f in fused], [f.wscale for f in fused],
                 [f.runs for f in fused], [f.bdesc for f in fused],
                 [int(f.rows) for f in fused], [int(f.tile_words) for f in fused],
-                [int(f.slot_words) for f in fused], int(self.__columns), self.__family == "e4m3")
+                [int(f.slot_words) for f in fused], int(self.__columns))
+            if self.__two_term:
+                if a_scale is not None:
+                    raise ValueError("two-term dense FP8 takes BF16 x without a_scale")
+                return _fused_window_dense_t2(x, *planes)
+            return _fused_window_dense(x, a_scale, *planes, self.__family == "e4m3")
         parts = []
         for role in self.__roles:
             bundle = role.bundle
@@ -536,6 +579,7 @@ def prepare_dense_native_module(
     block_m: int = 64,
     block_n: int = 64,
     block_k: int = 64,
+    two_term: bool = False,
 ) -> PreparedDenseNativeModule:
     """``[(role, CompactWire)]`` + the layer's plan -> the packed bundles.
 
@@ -561,6 +605,8 @@ def prepare_dense_native_module(
 
     if family not in DENSE_FAMILIES:
         raise ValueError(f"{family!r} is not a dense native window family ({DENSE_FAMILIES})")
+    if two_term and family != TESSERA_FP8:
+        raise ValueError("two-term dense FP8 requires TESSERA_FP8")
     window_family = NATIVE_WINDOW_FAMILY[family]
     device = torch.device("cuda" if device is None else device)
     if not compact_roles:
@@ -588,17 +634,17 @@ def prepare_dense_native_module(
                              and unit.initial_state.any()))
         bundle = wg.prepare_window_gemm(
             unit, block_m=block_m, block_n=block_n, block_k=block_k,
-            quantizer="native" if window_family == "e4m3" else None)
+            quantizer="native" if window_family == "e4m3" and not two_term else None)
         roles.append(_NativeRole(name=wire.name or name, rows=int(unit.rows),
                                  bundle=bundle, facts=facts))
         offset += int(unit.rows)
-    lane, fused, reason = _decide_lane(roles, window_family)
+    lane, fused, reason = _decide_lane(roles, window_family, two_term=two_term)
     return PreparedDenseNativeModule(roles, rows=offset, columns=columns,
                                      device=device, family=window_family,
-                                     lane=lane, fused_roles=fused, lane_reason=reason)
+                                     lane=lane, fused_roles=fused, lane_reason=reason, two_term=two_term)
 
 
-def _decide_lane(roles, window_family: str):
+def _decide_lane(roles, window_family: str, *, two_term=False):
     """``(lane, fused_roles, reason)`` for a module's prepared roles.
 
     Every role must pass the predicate (one decoder per module); the first
@@ -610,19 +656,26 @@ def _decide_lane(roles, window_family: str):
     from .. import routed_fused as rf
     from ..errors import GrammarError
 
+    options = {"two_term": True} if two_term else {}
     for role in roles:
-        reason = rf.fused_dense_window_supported(role.bundle)
+        reason = rf.fused_dense_window_supported(role.bundle, **options)
         if reason is not None:
+            if two_term:
+                raise ValueError(f"two-term dense FP8 refuses role {role.name!r}: {reason}")
             _log.info("Triton dense window GEMM kept for a %s module of %d role(s): role %r: %s",
                       window_family, len(roles), role.name, reason)
             return LANE_TRITON, None, f"role {role.name!r}: {reason}"
+    fused = []
     try:
-        fused = tuple(rf.prepare_dense_role(role.bundle) for role in roles)
-    except GrammarError:
-        raise
+        for role in roles:
+            fused.append(rf.prepare_dense_role(role.bundle, **options))
     except Exception as exc:  # noqa: BLE001 -- the native build is what may fail here
+        if two_term:
+            raise RuntimeError(f"two-term dense FP8 refuses role {role.name!r}: {exc}") from exc
+        if isinstance(exc, GrammarError):
+            raise
         reason = f"native build unavailable ({type(exc).__name__}: {exc})"
         _log.warning("fused dense window identity unavailable for a %s module of %d role(s); "
                      "the Triton GEMM serves it: %s", window_family, len(roles), reason)
         return LANE_TRITON, None, reason
-    return LANE_FUSED, fused, None
+    return LANE_FUSED, tuple(fused), None

@@ -4,6 +4,8 @@ from __future__ import annotations
 from collections import defaultdict
 from fnmatch import fnmatch
 from copy import copy
+from decimal import Decimal
+from heapq import heappop, heappush
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -18,6 +20,7 @@ from gate_junit import test_name
 
 def pytest_addoption(parser):
     parser.addoption('--gate-shard', nargs=2, type=int, metavar=('INDEX', 'COUNT'))
+    parser.addoption('--gate-shard-costs', type=lambda value: json.loads(value, parse_float=Decimal))
 
 
 def _module_fixtures(item):
@@ -66,14 +69,32 @@ def _fixture_components(items):
         yield False, [item]
 
 
+def _shard_groups(items, count, costs):
+    groups = (group for _, group in _fixture_components(items))
+    if not costs or not any(item.nodeid in costs[1] for item in items):
+        for i, group in enumerate(groups):
+            yield i % count, group
+        return
+    unknown, seconds = costs
+    order = {item: index for index, item in enumerate(items)}
+    work = [(-sum(seconds.get(item.nodeid, unknown) for item in group), min(map(order.get, group)), group)
+            for group in groups]
+    # Fewest groups breaks equal-load ties even when every measured cost is zero.
+    loads = [(0, 0, index) for index in range(count)]
+    for negative_cost, _, group in sorted(work):
+        load, size, index = heappop(loads)
+        heappush(loads, (load - negative_cost, size + 1, index))
+        yield index, group
+
+
 def _schedule(config, items):
     shard = config.getoption('--gate-shard')
     if shard:
         index, count = shard
         if not 0 <= index < count:
             raise pytest.UsageError('--gate-shard needs 0 <= INDEX < COUNT')
-        removed = {item for i, (_, group) in enumerate(_fixture_components(items))
-                   if i % count != index for item in group}
+        removed = {item for owner, group in _shard_groups(items, count, config.getoption('--gate-shard-costs'))
+                   if owner != index for item in group}
         config.hook.pytest_deselected(items=[item for item in items if item in removed])
         items[:] = [item for item in items if item not in removed]
     elif getattr(config.option, 'loadgroup', False):
