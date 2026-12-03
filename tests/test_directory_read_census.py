@@ -1,12 +1,16 @@
 """Repository-wide directory-read census requires the runner's complete Git checkout."""
 import ast
 from collections import defaultdict
+import hashlib
+import json
+import os
 from pathlib import Path
 import subprocess
 
 import pytest
 
-from tessera._dev.source_dependencies import scan_files
+from tessera._dev.source_dependencies import (
+    RUST_SCANNER, _from_reply, _python_scan, _rust_scan, _Scanner, scan_files)
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -74,7 +78,6 @@ def _repository_modules(root):
 def _ratcheted_directory_reads(root, listed):
     # Pinned vendored third-party code, not repo code. Both this exact path
     # and the byte-for-byte scanner pin are required; no other exemption.
-    import hashlib
     relative = 'tools/ci/check_no_secret_leak.py'
     try:
         digest = hashlib.sha256((root / relative).read_bytes()).hexdigest()
@@ -143,6 +146,60 @@ def test_the_same_vendor_bytes_at_an_unpinned_path_count_again(tmp_path):
     path.write_bytes((ROOT / 'tools/ci/check_no_secret_leak.py').read_bytes())
     listed = {relative: [152]}
     assert _ratcheted_directory_reads(tmp_path, listed) == listed
+
+
+_needs_rust = pytest.mark.skipif(
+    not os.environ.get(RUST_SCANNER), reason=f'{RUST_SCANNER} names no tessera-srcdeps-rs binary')
+
+
+def _canonical(scanned):
+    """One byte string per scan result, for a parity hash both sides can recompute."""
+    return json.dumps({str(path): {'found': sorted(map(str, scan.found)), 'unknown': scan.unknown,
+                                   'unplaced': scan.unplaced, 'unnamed': scan.unnamed,
+                                   'executes': scan.executes} for path, scan in scanned.items()},
+                      sort_keys=True, separators=(',', ':')).encode()
+
+
+@_needs_rust
+def test_the_rust_scan_answers_this_repository_as_the_python_reference_does():
+    modules, spellings = _repository_modules(ROOT)
+    reply = _rust_scan(os.environ[RUST_SCANNER], 'scan', ROOT, modules, spellings)
+    assert 'declined' not in reply, reply.get('declined')
+    rust, python = _canonical(_from_reply(reply, modules)), _canonical(
+        _python_scan(ROOT, modules, spellings, lambda path: ast.parse(path.read_text())))
+    print(f'parity: files={len(modules)} rust_sha256={hashlib.sha256(rust).hexdigest()} '
+          f'python_sha256={hashlib.sha256(python).hexdigest()}')
+    assert rust == python
+
+
+def _scan_facts(path, scanner):
+    """The ordered calls and per-scope bindings of one scan, as the Rust facts mode spells them."""
+    ranks, calls = [scanner.scope], []
+    for call, scope in scanner.calls:
+        if not any(rank is scope for rank in ranks):
+            ranks.append(scope)
+        calls.append([call.lineno, call.col_offset, next(i for i, rank in enumerate(ranks) if rank is scope)])
+
+    def describe(value):
+        if value is None:
+            return 'None'
+        if isinstance(value, tuple):
+            return f'{value[0]}:{value[1]}'
+        return f'{type(value).__name__}@{value.lineno}:{value.col_offset}' if hasattr(value, 'lineno') else 'file'
+    return {'path': str(path), 'calls': calls, 'functions': sorted(scanner.functions),
+            'scopes': [{name: [describe(v) for v in values] for name, values in rank.bindings.items()}
+                       for rank in ranks]}
+
+
+@_needs_rust
+def test_the_rust_scan_visits_this_repository_in_the_python_order():
+    modules, spellings = _repository_modules(ROOT)
+    reply = _rust_scan(os.environ[RUST_SCANNER], 'facts', ROOT, modules, spellings)
+    assert 'declined' not in reply, reply.get('declined')
+    python = [_scan_facts(path, _Scanner.scan(ast.parse(path.read_text()), path, module))
+              for path, module in modules.items()]
+    differ = [(r, p) for r, p in zip(reply['files'], python) if r != p]
+    assert len(reply['files']) == len(python) and not differ, differ[:1]
 
 
 def test_the_repository_census_uses_the_full_checkout_runner():

@@ -32,7 +32,8 @@ from pathlib import Path
 
 import pytest
 
-from tessera._dev.source_dependencies import _MAX_LINK_DEPTH, _Scanner, file_imports
+from tessera._dev.source_dependencies import (
+    _MAX_LINK_DEPTH, RUST_SCANNER, _from_reply, _python_scan, _rust_scan, _Scanner, file_imports, scan_files)
 
 #: A reader anchored with ``__file__``: its base does not depend on the process directory.
 _HERE = "from pathlib import Path\nHERE = Path(__file__).resolve().parent\n"
@@ -1353,3 +1354,216 @@ read()
     lines = []
     assert file_imports(tree, path, tmp_path, scanner=scanner, unnamed=lines) == expected
     assert lines == expected_lines
+
+
+_needs_rust = pytest.mark.skipif(
+    not os.environ.get(RUST_SCANNER), reason=f"{RUST_SCANNER} names no tessera-srcdeps-rs binary")
+
+#: Modules that drive each scan rule the Rust port re-implements: chained and
+#: implicit-concatenation paths, f-strings, loaders, helper execution, every
+#: enumeration spelling, scopes, symlinks in and out of the tree, a tab and a
+#: non-ASCII letter in a path, and CR line ends.
+_FIXTURES = {
+    "reader.py": """import glob
+import os
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+LEAF = HERE / "data" / "nested" / "leaf.txt"
+LEAF.read_text()
+(HERE / "data").joinpath("a.txt").read_text()
+NAME = "da" "ta"
+(HERE / NAME / "b.txt").read_bytes()
+(HERE / NAME / f"{NAME}.txt").read_text()
+open(HERE / "outside_link" / "y.txt")
+open("/etc/hostname")
+open(HERE / "data" / "ü\\tx.txt")
+for path in sorted(HERE.glob("*.txt")):
+    path.read_text()
+for name in ("data", "dangling"):
+    (HERE / name / "c.txt").read_bytes()
+list((HERE / "data").iterdir())
+os.listdir(str(HERE / "data"))
+glob.glob(str(HERE) + "/data/*/z*")
+Path.glob(HERE, "dat*/*.txt")
+(HERE / "loop" / "q.txt").resolve().read_text()
+open(HERE.parents[True] / "up.txt")
+""",
+    "loader.py": """import importlib.util
+import runpy
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+runpy.run_path(str(HERE.parents[0] / "tool.py"))
+importlib.util.spec_from_file_location("m", HERE / "link_in" / "x.py")
+importlib.util.spec_from_file_location("m", location=HERE / "outside_link" / "z.py")
+""",
+    "helper.py": "def run(path):\n    exec(path.read_text())\n",
+    "user.py": """import os
+from helper import run
+
+def go(base):
+    run(base)
+    return os.listdir(base)
+""",
+    "unnamed.py": """import os
+
+def walk(value):
+    return value
+
+def scan(base, other):
+    walk(base)
+    os.walk(other)
+    return list(base.iterdir())
+""",
+    "scopes.py": """import os as _os
+from pathlib import Path
+
+class Box:
+    base = Path("/etc")
+    def method(self, x=lambda y=open("a.txt"): y):
+        global G
+        G = 1
+        return [z := Path(__file__) for _ in range(1)]
+
+def outer[T](arg: T) -> T:
+    value = 1
+    def inner():
+        nonlocal value
+        value += 1
+    try:
+        pass
+    except OSError as error:
+        del error
+    with open(__file__) as handle, open("x") as (a, b):
+        pass
+    match arg:
+        case {"k": v, **rest}:
+            pass
+        case [first, *others] if first:
+            pass
+        case Box(base=b) as boxed:
+            pass
+    return arg
+
+listing = _os.scandir
+listing("relative")
+alias = listing
+alias(Path(__file__).parent)
+""",
+    "strings.py": """from pathlib import Path
+HERE = Path(__file__).parent
+w = 3
+f"{open(HERE / 'data' / 'a.txt'):{w}}"
+(
+    Path
+)(HERE / "data" / "b.txt").read_text()
+open(HERE / "da" "ta" / "a.txt")
+x = f"{HERE}" f"{(lambda: open(HERE / 'data' / 'nested' / 'leaf.txt'))()}"
+""",
+    "crlf.py": "from pathlib import Path\r\nHERE = Path(__file__).parent\ropen(HERE / '''da\rta''')\r\n"
+               "def g(d):\r    return list(d.iterdir())\r\n",
+}
+
+
+def _fixture_tree(tmp_path):
+    """The fixture modules, data files and links; returns ``(root, modules, spellings)``."""
+    root, outside = tmp_path / "repo", tmp_path / "outside"
+    for relative in ("data/nested/leaf.txt", "data/nested/zeta.txt", "data/a.txt", "data/b.txt",
+                     "data/ü\tx.txt", "top.txt", "tool.py", "x.py"):
+        (root / relative).parent.mkdir(parents=True, exist_ok=True)
+        (root / relative).write_text("")
+    outside.mkdir()
+    (outside / "y.txt").write_text("")
+    for link, target in (("link_in", "data"), ("outside_link", str(outside)), ("loop", "loop"),
+                         ("dangling", "missing"), ("data/linkfile.txt", "../tool.py"), ("data/sub_link", "nested")):
+        (root / link).symlink_to(target)
+    (root / "data/locked").mkdir(mode=0)
+    for name, source in _FIXTURES.items():
+        (root / name).write_bytes(source.encode())
+    modules = {root / name: name[:-3] for name in _FIXTURES}
+    return root, modules, {name[:-3]: [root / name] for name in _FIXTURES}
+
+
+def _python_reference(root, modules, spellings):
+    return _python_scan(root, modules, spellings, lambda path: ast.parse(path.read_text()))
+
+
+@_needs_rust
+def test_the_rust_scan_answers_adversarial_fixtures_as_python_does(tmp_path):
+    root, modules, spellings = _fixture_tree(tmp_path)
+    reply = _rust_scan(os.environ[RUST_SCANNER], "scan", root, modules, spellings)
+    assert "declined" not in reply, reply.get("declined")
+    python = _python_reference(root, modules, spellings)
+    assert _from_reply(reply, modules) == python
+    # The fixtures exercise each outcome, so agreement is not agreement on nothing.
+    reader = python[root / "reader.py"]
+    assert {root / "data/nested/leaf.txt", root / "data/ü\tx.txt", root / "data"} <= reader.found
+    assert reader.unplaced and not reader.executes
+    assert root / "link_in" in python[root / "loader.py"].found
+    assert python[root / "loader.py"].executes and python[root / "user.py"].executes
+    assert python[root / "unnamed.py"].unnamed and python[root / "crlf.py"].unnamed
+
+
+@pytest.mark.parametrize("expression, reason", [
+    ("not " * 300 + "x", "deeper"),
+    ("+".join(["'a'"] * 300), "deeper"),
+    ("lambda: " * 300 + "x", "deeper"),
+    ("x" + ".a" * 300, "deeper"),
+    ("(" * 250 + "x" + ")" * 250, "brackets"),
+    ("not " * 20000 + "x", "deeper"),
+])
+@_needs_rust
+def test_a_tree_the_rust_scan_declines_is_answered_by_the_python_reference(tmp_path, expression, reason):
+    path = tmp_path / "deep.py"
+    path.write_text(f"from pathlib import Path\nvalue = {expression}\nopen(Path(__file__).parent / 'a')\n")
+    modules, spellings = {path: "deep"}, {"deep": [path]}
+    reply = _rust_scan(os.environ[RUST_SCANNER], "scan", tmp_path, modules, spellings)
+    assert reason in reply["declined"][0][1]
+
+    def outcome(scan):
+        try:
+            return scan()
+        except Exception as error:  # the reference's own failure is the answer to match
+            return type(error)
+    assert outcome(lambda: scan_files(tmp_path, modules, spellings, lambda p: ast.parse(p.read_text()))) == outcome(
+        lambda: _python_reference(tmp_path, modules, spellings))
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a mode-000 file")
+@_needs_rust
+def test_an_unreadable_file_is_left_to_the_python_reference(tmp_path):
+    path = tmp_path / "locked.py"
+    path.write_text("")
+    path.chmod(0)
+    modules, spellings = {path: "locked"}, {"locked": [path]}
+    assert "unreadable" in _rust_scan(os.environ[RUST_SCANNER], "scan", tmp_path, modules, spellings)["declined"][0][1]
+    with pytest.raises(PermissionError):
+        scan_files(tmp_path, modules, spellings, lambda p: ast.parse(p.read_text()))
+
+
+@pytest.mark.parametrize("script", [None, "exit 3", "kill -9 $$", "echo '{\"version\": 2, \"files\": {}}'",
+                                    "echo not-json", "echo '[1]'"])
+def test_a_named_rust_scanner_that_fails_raises_by_name(tmp_path, monkeypatch, script):
+    binary = tmp_path / "scanner"
+    if script is not None:
+        binary.write_text(f"#!/bin/sh\ncat >/dev/null\n{script}\n")
+        binary.chmod(0o755)
+    monkeypatch.setenv(RUST_SCANNER, str(binary))
+    path = tmp_path / "a.py"
+    path.write_text("")
+    with pytest.raises(RuntimeError, match=RUST_SCANNER):
+        scan_files(tmp_path, {path: "a"}, {"a": [path]}, lambda p: ast.parse(p.read_text()))
+
+
+def test_a_batch_the_rust_scanner_declines_is_scanned_by_the_python_reference(tmp_path, monkeypatch):
+    binary = tmp_path / "scanner"
+    binary.write_text("#!/bin/sh\ncat >/dev/null\necho '{\"version\": 1, \"declined\": [[\"a.py\", \"r\"]]}'\n")
+    binary.chmod(0o755)
+    monkeypatch.setenv(RUST_SCANNER, str(binary))
+    path = tmp_path / "a.py"
+    path.write_text("from pathlib import Path\nopen(Path(__file__).parent / 'b')\n")
+    modules, spellings = {path: "a"}, {"a": [path]}
+    expected = _python_reference(tmp_path, modules, spellings)
+    assert expected[path].found == {tmp_path / "b"}
+    assert scan_files(tmp_path, modules, spellings, lambda p: ast.parse(p.read_text())) == expected

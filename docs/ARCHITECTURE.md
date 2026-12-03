@@ -5070,6 +5070,26 @@ shard runner `tools/selected_population.py` and their tests are deleted; Git
 history keeps them. The module docstring of the resolver and
 `tests/test_source_dependencies.py` keep its boundary rules (#325, #338, #339,
 #353, #923, #1010, #1011).
+**The repository scan has a Rust port; Python stays the reference (#2239).**
+`source_dependencies.scan_files` is the batch that the directory-read census
+runs: every tracked module, scanned together, because a helper that executes
+source in one file changes the verdict of its callers. When
+`TESSERA_SRCDEPS_RS` names the binary of `rust/crates/tessera-srcdeps-rs`,
+`scan_files` sends it the batch as JSON and returns its reply. The binary
+parses with ruff at Python 3.12 and lowers the tree to the CPython `ast`
+shape, with children in `_fields` order, because the scan's results depend on
+visit order. When it cannot answer a file exactly, it declines the whole
+batch and the Python reference scans it. Such a file has a parse error, a
+tree deeper than 200, a path with a NUL, a glob bracket expression, or another
+case that `scan.rs` names. A named binary that is missing, fails or replies
+with an unknown schema raises an error that names the variable. The census
+tests compare the port with the reference on every tracked Python file, for
+the results and for the order of calls and bindings.
+`tests/test_source_dependencies.py` compares them on adversarial fixtures.
+Bazel does not build the crate, so these tests skip there. The Flux runner
+`rust/crates/tessera-srcdeps-rs/flux.sh` builds the binary and runs them.
+`tools/bazel/evidence.py` calls the Python functions directly and does not use
+the port.
 A delegated runner-fix task records
 its targeted regression evidence while the coordinator owns the final full
 dual-population integration run.

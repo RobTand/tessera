@@ -21,7 +21,9 @@ The scanner refuses to follow it but reports an unplaced read (#338).
 from __future__ import annotations
 
 import ast
+import json
 import os.path
+import subprocess
 from collections import defaultdict, namedtuple
 from functools import cache
 from pathlib import Path, PurePath
@@ -1222,6 +1224,10 @@ def file_imports(tree, path, root, *, executes_source=None, unnamed=None, scanne
 FileScan = namedtuple("FileScan", "found unknown unplaced unnamed executes")
 
 
+#: Names the ``tessera-srcdeps-rs`` binary (``rust/crates/tessera-srcdeps-rs``).
+RUST_SCANNER = "TESSERA_SRCDEPS_RS"
+
+
 def scan_files(root, modules, spellings, parse):
     """``{path: FileScan}`` for every path in *modules*, scanned together.
 
@@ -1229,7 +1235,42 @@ def scan_files(root, modules, spellings, parse):
     spelling to the paths it can name, and ``parse(path)`` returns the tree of
     one path. ``unnamed`` lists the lines of directory reads whose base
     nothing names.
+
+    When ``TESSERA_SRCDEPS_RS`` names the Rust port, it answers instead. It
+    reads each file as ``ast.parse(path.read_text())`` sees it, so *parse*
+    must be that. A batch it declines is scanned here; this implementation is
+    the reference it is tested against.
     """
+    binary = os.environ.get(RUST_SCANNER)
+    reply = _rust_scan(binary, "scan", root, modules, spellings) if binary else None
+    if reply is not None and "files" in reply:
+        return _from_reply(reply, modules)
+    return _python_scan(root, modules, spellings, parse)
+
+
+def _from_reply(reply, modules):
+    files = reply["files"]
+    return {path: FileScan({Path(found) for found in scan["found"]}, scan["unknown"], scan["unplaced"],
+                           scan["unnamed"], scan["executes"])
+            for path, scan in ((path, files[str(path)]) for path in modules)}
+
+
+def _rust_scan(binary, mode, root, modules, spellings):
+    """The reply of the Rust port to one batch; a failure raises by name."""
+    request = {"version": 1, "mode": mode, "root": str(root), "jobs": len(os.sched_getaffinity(0)),
+               "files": [[str(path), module] for path, module in modules.items()],
+               "spellings": {name: [str(path) for path in paths] for name, paths in spellings.items()}}
+    try:
+        process = subprocess.run([binary], input=json.dumps(request), capture_output=True, text=True, check=False)
+        reply = json.loads(process.stdout) if process.returncode == 0 else None
+    except (OSError, ValueError) as error:
+        raise RuntimeError(f"{RUST_SCANNER}={binary} did not run: {error}") from error
+    if not isinstance(reply, dict) or reply.get("version") != 1 or not ("files" in reply or "declined" in reply):
+        raise RuntimeError(f"{RUST_SCANNER}={binary} exited {process.returncode}: {process.stderr.strip()}")
+    return reply
+
+
+def _python_scan(root, modules, spellings, parse):
     trees = {path: parse(path) for path in modules}
     scans = {path: _Scanner.scan(tree, path, modules[path]) for path, tree in trees.items()}
     executing = source_execution_modules(
