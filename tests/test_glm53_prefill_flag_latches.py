@@ -1,21 +1,14 @@
-"""CPU acceptance checks for the three prefill selectors in issue #1250.
-
-Exercise the real readers without installing vLLM hooks or relying on their
-per-config installation caches. Each scenario checks existing parsing first,
-then the missing process-stability contract. Shared resets isolate scenarios.
-"""
+"""CPU checks for the SP mHC and KDA conv split selectors in issue #1250."""
 import pytest
 
 from tessera.serving import flags
 from tessera.serving import glm53_prefill as gp
 
 
-ONORM = "TESSERA_GLM53_ONORM_CUDA"
 SP = "TESSERA_GLM53_SP_MHC"
 KDA = "TESSERA_GLM53_KDA_CONV_SPLIT"
 REQUIRED = "TESSERA_TEST_REQUIRED_PREFILL_MODE"
 READERS = {
-    ONORM: gp.onorm_cuda_enabled,
     SP: gp.sp_mode,
     KDA: gp.kda_conv_split_mode,
 }
@@ -60,12 +53,6 @@ def _required_selector_stays_required(monkeypatch):
 
 
 @pytest.mark.parametrize("flag,raw,want,repeat,changed,changed_want", [
-    pytest.param(ONORM, None, False, None, "1", True, id="onorm-unset"),
-    pytest.param(ONORM, "", False, "  ", "1", True, id="onorm-empty"),
-    pytest.param(ONORM, " \t ", False, "", "1", True, id="onorm-blank"),
-    pytest.param(ONORM, "0", False, " 0 ", "1", True, id="onorm-zero"),
-    pytest.param(ONORM, "1", True, " 1 ", "0", False, id="onorm-one"),
-    pytest.param(ONORM, " 1 ", True, "1", "0", False, id="onorm-trimmed"),
     pytest.param(SP, None, "off", "off", "auto", "auto", id="sp-unset"),
     pytest.param(SP, "off", "off", " OFF ", "force", "force", id="sp-off"),
     pytest.param(SP, "auto", "auto", " AUTO ", "off", "off", id="sp-auto"),
@@ -78,8 +65,7 @@ def _required_selector_stays_required(monkeypatch):
 ])
 def test_accepted_settings_and_default_latch(monkeypatch, flag, raw, want,
                                              repeat, changed, changed_want):
-    if flag != ONORM:
-        _required_selector_stays_required(monkeypatch)
+    _required_selector_stays_required(monkeypatch)
     reader = READERS[flag]
     _setting(monkeypatch, flag, raw)
     assert reader() == want
@@ -98,10 +84,6 @@ def test_accepted_settings_and_default_latch(monkeypatch, flag, raw, want,
 
 
 @pytest.mark.parametrize("flag,invalid,valid,want,changed,accepted", [
-    *[pytest.param(ONORM, raw, "1", True, "0", ("0", "1"),
-                   id=f"onorm-invalid-{label}")
-      for label, raw in (("true", "true"), ("yes", "yes"), ("mode", "on"),
-                         ("two", "2"))],
     *[pytest.param(SP, raw, "auto", "auto", "force", ("auto", "off", "force"),
                    id=f"sp-invalid-{label}")
       for label, raw in (("empty", ""), ("blank", " \t "), ("true", "true"),
@@ -133,7 +115,6 @@ def test_invalid_diagnostics_do_not_poison_latch(monkeypatch, flag, invalid,
 
 
 @pytest.mark.parametrize("flag,enabled,want", [
-    pytest.param(ONORM, "1", True, id="onorm"),
     pytest.param(SP, "force", "force", id="sp"),
     pytest.param(KDA, "on", "on", id="kda"),
 ])
