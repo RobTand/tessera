@@ -13,6 +13,7 @@ import errno
 import fcntl
 import hashlib
 import os
+import sys
 import types
 
 import pytest
@@ -146,55 +147,98 @@ def test_symlink_fifo_directory_and_wrong_pin_are_refused(fresh, tmp_path):
 
 
 class _Descriptors:
-    """Record every descriptor ``_wire_rs`` opens and closes; ``interrupt`` may fire after a real close."""
+    """Record each descriptor ``load`` acquires and really closes, and inject one ``KeyboardInterrupt``.
 
-    def __init__(self, patch, interrupt):
+    ``where`` is ``None`` (never), ``("acquired", k)`` -- at the first line ``_wire_rs`` runs
+    after its k-th acquisition --, or ``("before-close", k)`` / ``("after-close", k)`` -- on
+    either side of the k-th close call's syscall.
+    """
+
+    def __init__(self, patch, where=None):
         self.opened, self.closed, self.fired = [], [], False
-        real_open, real_close = os.open, os.close
+        kind, index = where or (None, 0)
+        real_open, real_close, real_memfd = os.open, os.close, _wire_rs._memfd_create
+        closes, pending = [0], []
 
-        def opening(*args, **kwargs):
-            fd = real_open(*args, **kwargs)
-            self.opened.append((fd, args[1]))
+        def acquired(fd):
+            self.opened.append(fd)
+            if kind == "acquired" and len(self.opened) == index:
+                pending.append(fd)
             return fd
 
         def closing(fd):
+            closes[0] += 1
+            hit = not self.fired and closes[0] == index
+            if hit and kind == "before-close":
+                self.fired = True
+                raise KeyboardInterrupt
             real_close(fd)
             self.closed.append(fd)
-            if not self.fired and interrupt(self):
+            if hit and kind == "after-close":
                 self.fired = True
                 raise KeyboardInterrupt
 
-        patch.setattr(_wire_rs.os, "open", opening)
-        patch.setattr(_wire_rs.os, "close", closing)
+        def line(frame, event, arg):
+            if event == "line" and pending:
+                pending.clear()
+                self.fired = True
+                raise KeyboardInterrupt
+            return line
 
-    def assert_each_closed_once(self):
+        patch.setattr(_wire_rs.os, "open", lambda *args, **kwargs: acquired(real_open(*args, **kwargs)))
+        patch.setattr(_wire_rs, "_memfd_create", lambda *args: acquired(real_memfd(*args)))
+        patch.setattr(_wire_rs.os, "close", closing)
+        self.tracer = (lambda frame, event, arg: line if frame.f_globals is vars(_wire_rs) else None) \
+            if kind == "acquired" else None
+
+    def load(self, path, pin):
+        previous = sys.gettrace()
+        sys.settrace(self.tracer)
+        try:
+            return _wire_rs.load(path, pin)
+        finally:
+            sys.settrace(previous)
+
+    def assert_each_closed_once(self, held=()):
         assert self.opened
-        assert sorted(self.closed) == sorted(fd for fd, _ in self.opened)
-        for fd, _ in self.opened:
+        assert sorted(self.closed + list(held)) == sorted(self.opened)
+        for fd in self.opened:
+            if fd in held:
+                continue
             with pytest.raises(OSError) as closed:
                 os.fstat(fd)
             assert closed.value.errno == errno.EBADF
 
 
-def _leaf_opened(descriptors):
-    return any(flags & os.O_NONBLOCK for _, flags in descriptors.opened)
-
-
-@pytest.mark.parametrize(
-    "interrupt",
-    [lambda d: not _leaf_opened(d), _leaf_opened],
-    ids=["during-the-walk", "at-the-final-parent-close"],
-)
-def test_an_interrupt_leaks_and_double_closes_no_descriptor(fresh, tmp_path, monkeypatch, interrupt):
+@pytest.mark.parametrize("kind", ["acquired", "before-close", "after-close"])
+def test_an_interrupt_around_any_descriptor_leaks_and_double_closes_nothing(fresh, tmp_path, monkeypatch, kind):
+    """Sweep the interrupt over every acquisition, and both sides of every close, until a load completes."""
     lib = tmp_path / "lib.so"
     lib.write_bytes(b"pinned bytes")
     pin = _pin_of(lib)
-    with monkeypatch.context() as patch:
-        descriptors = _Descriptors(patch, interrupt)
-        with pytest.raises(KeyboardInterrupt):
-            _wire_rs.load(str(lib), pin)
-    assert descriptors.fired
-    descriptors.assert_each_closed_once()
+    monkeypatch.setattr(_wire_rs.ctypes, "CDLL",
+                        lambda path: _stub(twr_abi_version=_wire_rs.ABI_VERSION, twr_scale_classes=0))
+    interrupted = 0
+    for index in range(1, 128):
+        with monkeypatch.context() as patch:
+            descriptors = _Descriptors(patch, (kind, index))
+            try:
+                descriptors.load(str(lib), pin)
+            except KeyboardInterrupt:
+                assert descriptors.fired
+                descriptors.assert_each_closed_once()
+                interrupted += 1
+                continue
+        assert not descriptors.fired
+        memfd = descriptors.opened[-1]
+        assert _wire_rs._SEALED[-1] == memfd
+        descriptors.assert_each_closed_once(held=(memfd,))
+        break
+    else:
+        pytest.fail("no load completed")
+    # Acquired: "/", each of the path's directories, the leaf and the memfd. Closed: all but the memfd.
+    components = len(str(lib).split("/")) - 1
+    assert interrupted == (components + 2 if kind == "acquired" else components + 1)
 
 
 @pytest.mark.parametrize("call", ["fstat", "read"])
@@ -207,7 +251,7 @@ def test_a_read_fault_is_a_wire_engine_error_and_closes_the_file(fresh, tmp_path
         raise OSError(errno.EIO, "injected fault")
 
     with monkeypatch.context() as patch:
-        descriptors = _Descriptors(patch, lambda d: False)
+        descriptors = _Descriptors(patch)
         patch.setattr(_wire_rs.os, call, fault)
         with pytest.raises(_wire_rs.WireEngineError, match="cannot read: .*injected fault"):
             _wire_rs.load(str(lib), pin)
