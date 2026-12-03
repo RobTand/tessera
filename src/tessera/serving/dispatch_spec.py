@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from ..e4m3_operands import DENSE_F16_DECODER, decoder_matches_platform
 from ..regdirect_launch import REGDIRECT_T2_PAIR
 from ..metadata import ROUTES as PRODUCER_ROUTES, TESSERA_BF16, TESSERA_FP8, TESSERA_NVFP4
 
@@ -284,6 +285,7 @@ MOE_GEMM_SYMBOL = "vllm.fused_moe.modular_kernel"
 _DECODER_NATIVE_SPAN2 = "native_span2"
 _DECODER_TORCH_STOCK = "torch_materialize_stock"
 _DECODER_NATIVE_WINDOW_GEMM = "native_window_gemm"
+DENSE_WINDOW_FP8_F16 = (WINDOW_GEMM_SYMBOL, DENSE_F16_DECODER)
 #: The same dense GEMM on the BF16 family: raw bf16 table values with
 #: the fp32 row scale on the accumulator epilogue.  Its own string
 #: because it serves a distinct family of the same wire.
@@ -336,7 +338,7 @@ _ALL_MODES = ("resident", "streamed")
 #: Both current execution and historical qualification use the same lane filter.
 
 
-def _dense_native_window_launch(decoder: str, fused_decoder: str, lane: str) -> tuple[dict, ...]:
+def _dense_native_window_launch(decoder: str, fused_decoder: str, lane: str, *other_decoders: str) -> tuple[dict, ...]:
     """The compact loader's native window GEMM, the dense half of both routes.
 
     ``serving.native_window`` prepares each dense role from the verified wire
@@ -362,10 +364,10 @@ def _dense_native_window_launch(decoder: str, fused_decoder: str, lane: str) -> 
     module and ``apply`` stamps that module's pair.
     """
     return (
-        {"symbol": WINDOW_GEMM_SYMBOL, "decoder": decoder,
+        *({"symbol": WINDOW_GEMM_SYMBOL, "decoder": name,
          "regimes": _ALL_REGIMES, "modes": _ALL_MODES, "lane": None,
          "structures": (STRUCTURE_DENSE,),
-         "when_lane_absent": False},
+         "when_lane_absent": False} for name in (decoder, *other_decoders)),
         {"symbol": FUSED_WINDOW_DENSE_SYMBOL, "decoder": fused_decoder,
          "regimes": _ALL_REGIMES, "modes": _ALL_MODES, "lane": lane,
          "structures": (STRUCTURE_DENSE,),
@@ -443,7 +445,7 @@ ROUTE_LAUNCHES: dict[str, tuple[dict, ...]] = {
     # the published ``lane_eligibility`` cells go on naming them.
     TESSERA_FP8: _dense_native_window_launch(
         _DECODER_NATIVE_WINDOW_GEMM, _DECODER_NATIVE_FUSED_WINDOW_DENSE,
-        "tessera_routed_fused_e4m3") + (
+        "tessera_routed_fused_e4m3", DENSE_WINDOW_FP8_F16[1]) + (
         # The dense identity on the E4M3 instruction (``TESSERA_FUSED_E4M3_
         # MMA=e4m3``): the same kernel, launch symbol and admission predicate
         # as the row above, built as ``tessera_routed_fused_mma_e4m3``.
@@ -606,7 +608,7 @@ ROUTE_LAUNCHES: dict[str, tuple[dict, ...]] = {
 # v68 scopes BF16 dense and class receipts to TP1, IMG-N and the named rungs.
 EXPERIMENTAL_LAUNCHES: frozenset = frozenset({
     DENSE_WINDOW_NVFP4_T2, ROUTED_WINDOW_NVFP4_T2, DENSE_WINDOW_FP8_T2, DENSE_WINDOW_FP8_E4M3MMA_T2,
-    REGDIRECT_T2_PAIR,
+    REGDIRECT_T2_PAIR, DENSE_WINDOW_FP8_F16,
     (DECODE_ONCE_DENSE_SYMBOL, _DECODER_NATIVE_WINDOW_DECODE_ONCE_E4M3),
     (WINDOW_GEMM_SYMBOL, _DECODER_NATIVE_WINDOW_GEMM_BF16),
     (FUSED_WINDOW_DENSE_SYMBOL, _DECODER_NATIVE_FUSED_WINDOW_DENSE_BF16),
@@ -626,7 +628,7 @@ EAGER_ONLY_LAUNCHES: frozenset = frozenset({
 
 def route_launches(route: str, *, structure: str = STRUCTURE_DENSE,
                    regime: str | None = None, mode: str | None = None,
-                   lanes: "tuple[str, ...] | None" = None,
+                   lanes: "tuple[str, ...] | None" = None, platform: str | None = None,
                    include_experimental: bool = False) -> tuple[dict, ...]:
     """Return current launches with optional structure, regime, residency and lane filters.
 
@@ -643,18 +645,18 @@ def route_launches(route: str, *, structure: str = STRUCTURE_DENSE,
         raise ValueError(
             f"{structure!r} is not a structure this package serves ({list(STRUCTURES)})")
     return _narrow_launches(ROUTE_LAUNCHES[route], structure=structure, regime=regime,
-                            mode=mode, lanes=lanes, include_experimental=include_experimental)
+                            mode=mode, lanes=lanes, platform=platform, include_experimental=include_experimental)
 
 
 def _narrow_launches(launches, *, structure=STRUCTURE_DENSE, regime=None, mode=None,
-                     lanes=None, include_experimental=False):
+                     lanes=None, platform=None, include_experimental=False):
     """Apply the same axis rules to execution and historical qualification rows."""
     kept = []
     for launch in launches:
         if (not include_experimental
                 and (launch["symbol"], launch["decoder"]) in EXPERIMENTAL_LAUNCHES):
             continue
-        if structure not in launch["structures"]:
+        if structure not in launch["structures"] or not decoder_matches_platform(launch["decoder"], platform):
             continue
         if regime is not None and regime not in launch["regimes"]:
             continue
@@ -680,9 +682,9 @@ def launch_pairs(route: str, **narrow) -> set:
 
 
 def qualification_launch_pairs(route: str, *, structure=STRUCTURE_DENSE, regime=None,
-                               mode=None, lanes=None) -> set:
+                               mode=None, lanes=None, platform=None) -> set:
     """Validate existing receipts without treating historical launches as current execution."""
-    narrow = dict(structure=structure, regime=regime, mode=mode, lanes=lanes)
+    narrow = dict(structure=structure, regime=regime, mode=mode, lanes=lanes, platform=platform)
     current = launch_pairs(route, **narrow)
     historical = _narrow_launches(HISTORICAL_QUALIFIED_LAUNCHES.get(route, ()), **narrow)
     return current | {(row["symbol"], row["decoder"]) for row in historical}

@@ -32,8 +32,8 @@ by vLLM's native op (``fp8_per_token_dynamic`` preserved), the wire decodes to
 E4M3 bytes in-register, the mainloop is the fp8 dot, and the epilogue is
 ``y = a_scale[m] * w_scale[n] * acc`` -- the route quantizes before the call
 (the same bytes the bundle attested) and passes the result plus its scale.
-It stamps ``native_window_gemm``.  The kernel owns the families' arithmetic:
-a serve cannot pick another.
+Below sm_89, Triton widens both operands and stamps ``native_window_gemm_f16``.
+From sm_89, native E4M3 MMA stamps ``native_window_gemm``.
 
 WEIGHTS STAY PACKED.  Nothing here materialises a ``[rows, cols]`` weight
 tensor -- not at load, not at first use, not per forward.  The prepared
@@ -81,7 +81,8 @@ import torch
 from ..compact_prep import DENSE_WINDOW_RATE_MAX, prepare_window_compact
 from .. import routed_window_op  # noqa: F401 - Register tessera::routed_window_classes with Torch.
 from ..unit_codec import CompactWire
-from .scheme import (DENSE_WINDOW_FP8_E4M3MMA_T2, DENSE_WINDOW_FP8_T2, FUSED_WINDOW_DENSE_T2_SYMBOL,
+from .backend import uses_fp16_e4m3_operands
+from .scheme import (DENSE_WINDOW_FP8_F16, DENSE_WINDOW_FP8_E4M3MMA_T2, DENSE_WINDOW_FP8_T2, FUSED_WINDOW_DENSE_T2_SYMBOL,
                      FUSED_WINDOW_DENSE_SYMBOL, ROUTES, TESSERA_BF16, TESSERA_FP8,
                      WINDOW_GEMM_SYMBOL)
 from .sharding import AXIS_ROWS, ShardPlan
@@ -112,7 +113,7 @@ NATIVE_WINDOW_FAMILY = {TESSERA_FP8: "e4m3", TESSERA_BF16: "value"}
 #: Both route families serve the row scale on the fp32 epilogue: raw table
 #: values through the dot, one output multiply.  The kernel owns that
 #: contract, so there is no arithmetic selector here.
-#: The decoder each family stamps -- one symbol, one decoder per family.
+#: Default Triton decoder per family. E4M3 selects its FP16 stamp below sm_89.
 NATIVE_WINDOW_DECODER = {"e4m3": DECODER_NATIVE_WINDOW_GEMM,
                          "value": DECODER_NATIVE_WINDOW_GEMM_BF16}
 #: The fused window kernel's dense identity (contract v43), one per family.
@@ -286,7 +287,7 @@ class PreparedDenseNativeModule:
     """
 
     __slots__ = ("__roles", "__rows", "__columns", "__device", "__family",
-                 "__lane", "__fused", "__lane_reason", "__decoded", "__two_term")
+                 "__lane", "__fused", "__lane_reason", "__decoded", "__two_term", "__fp16_e4m3")
 
     def __init__(self, roles, *, rows: int, columns: int, device: torch.device,
                  family: str, lane: str = LANE_TRITON, fused_roles=None,
@@ -321,6 +322,7 @@ class PreparedDenseNativeModule:
         self.__fused = fused
         self.__lane_reason = lane_reason
         self.__decoded = None
+        self.__fp16_e4m3 = lane == LANE_TRITON and family == "e4m3" and uses_fp16_e4m3_operands(device)
 
     @property
     def rows(self): return self.__rows
@@ -346,7 +348,9 @@ class PreparedDenseNativeModule:
             return FUSED_WINDOW_DENSE_T2_LIBRARY_DECODER[self.__fused[0].library]
         if self.__lane == LANE_FUSED:
             return FUSED_WINDOW_DENSE_LIBRARY_DECODER[self.__fused[0].library]
-        return DENSE_LANES[self.__lane][1][self.__family]
+        if self.__fp16_e4m3:
+            return DENSE_WINDOW_FP8_F16[1]
+        return NATIVE_WINDOW_DECODER[self.__family]
     @property
     def launch_pair(self):
         """The ``(symbol, decoder)`` of this module's window lane (every M

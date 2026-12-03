@@ -2895,7 +2895,7 @@ def _cell_executes_at_rung(cell: Mapping[str, Any], route: str, entry: Mapping[s
     lanes = _lanes_a_rung_reaches(route, contract, wires[int(rung)], rates,
                                   str(entry["grid"]), str(cell["structure"]))
     return set().union(*(qualification_launch_pairs(
-        route, structure=cell["structure"], regime=cell["regime"], mode=mode, lanes=lanes)
+        route, structure=cell["structure"], regime=cell["regime"], mode=mode, lanes=lanes, platform=cell.get("platform"))
         for mode in modes)) - {receipt["pair"] for receipt in _SCOPED_EXECUTION_RECEIPTS}
 
 

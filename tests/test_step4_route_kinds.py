@@ -84,7 +84,9 @@ def test_all_admissible_routed_launches_qualify_once_per_module():
     dense = result["TESSERA_FP8"]["kinds"]["dense"]
     assert dense["observed"]["symbol"] == "tessera::window_gemm_dense"
     assert "symbol" not in dense["expected"]
-    assert {(e["symbol"], e["decoder"]) for e in dense["expected"]["launches"]} == set(DENSE_LAUNCHES["TESSERA_FP8"][1])
+    assert routes["platform"] == "sm_121"
+    expected_dense = set(DENSE_LAUNCHES["TESSERA_FP8"][1]) - {("tessera::window_gemm_dense", "native_window_gemm_f16")}
+    assert {(e["symbol"], e["decoder"]) for e in dense["expected"]["launches"]} == expected_dense
 
 
 @pytest.mark.parametrize("corruption", ["fused_on_nvfp4", "fused_bf16_on_fp8", "count_ignores_second_pair"])

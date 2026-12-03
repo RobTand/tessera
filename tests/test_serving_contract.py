@@ -799,7 +799,8 @@ def test_the_dense_launch_table_is_the_launch_apply_makes(monkeypatch):
         # ...and, on the FP8 route, the decode-once prefill lane (contract
         # v56, tessera#931): default-off, resident only, experimental.
         extra = ((module.DENSE_FUSED_MMA_E4M3_LAUNCH, module.DENSE_DECODE_ONCE_LAUNCH,
-                  module.DENSE_FUSED_T2_LAUNCH, module.DENSE_FUSED_MMA_E4M3_T2_LAUNCH)
+                  module.DENSE_FUSED_T2_LAUNCH, module.DENSE_FUSED_MMA_E4M3_T2_LAUNCH,
+                  scheme.DENSE_WINDOW_FP8_F16)
                  if module is fp8_route else ())
         resident_only = set()
         if module is fp8_route:
@@ -1928,14 +1929,30 @@ def test_format_structures_follow_the_dispatch_builders(contract):
 def test_routed_fp8_t2_inventory_and_launch(contract):
     from tessera.serving.dispatch_spec import experimental_launch_pairs
 
-    assert contract["contract_version"] == 76
+    assert contract["contract_version"] >= 76
     pair = ("tessera::routed_regdirect_classes", "native_routed_regdirect_e4m3_t2")
     assert pair in experimental_launch_pairs("TESSERA_FP8", structure="routed_moe", mode="resident")
-    for version in (73, 74, 75):
+    from tessera.serving.ext import native_extensions_for_version
+    for version in (73, 74, 75, 76):
         historical = copy.deepcopy(contract)
         historical["contract_version"] = version
-        historical["native_extensions"] = [entry for entry in historical["native_extensions"]
-                                           if entry["lane"]["decoder"] != pair[1]]
+        historical["native_extensions"] = native_extensions_for_version(version)
         if version == 73:
             del historical["fused_module"]["fields"]["activation_contract"]
         validate_serving_contract(historical)
+
+
+def test_triton_e4m3_contract_inventory(contract):
+    assert contract["contract_version"] == 77
+    assert all(not launch["decoder"].endswith("_f16") for cell in contract["lane_eligibility"]["cells"]
+               for launch in cell["executes"])
+
+
+@pytest.mark.parametrize("platform,suffix", [("sm_86", "_f16"), ("sm_89", ""), ("sm_90", ""), ("sm_121", "")])
+def test_triton_e4m3_qualification_platform(platform, suffix):
+    from tessera.serving import scheme
+
+    for structure, symbol in (("dense", scheme.WINDOW_GEMM_SYMBOL), ("routed_moe", scheme.WINDOW_MOE_COMPACT_SYMBOL)):
+        pairs = scheme.qualification_launch_pairs(scheme.TESSERA_FP8, structure=structure, platform=platform)
+        expected = {(symbol, "native_window_gemm" if structure == "dense" else "native_window_moe_compact")}
+        assert {pair for pair in pairs if pair[0] == symbol} == (set() if suffix else expected)

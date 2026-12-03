@@ -463,9 +463,10 @@ def test_the_served_module_takes_the_fused_lane_and_serves_two_roles(family, mon
     monkeypatch.setenv(rf.ENV_TOGGLE_DENSE, "0")
     twin = _module(blob, scheme)
     assert twin.lane == LANE_TRITON
-    assert twin.launch_pair == (WINDOW_GEMM_SYMBOL, (
-        telemetry.DECODER_NATIVE_WINDOW_GEMM if family == "e4m3"
-        else telemetry.DECODER_NATIVE_WINDOW_GEMM_BF16))
+    e4m3_decoder = (telemetry.DECODER_NATIVE_WINDOW_GEMM_F16 if torch.cuda.get_device_capability() < (8, 9)
+                    else telemetry.DECODER_NATIVE_WINDOW_GEMM)
+    assert twin.launch_pair == (WINDOW_GEMM_SYMBOL, e4m3_decoder if family == "e4m3"
+                                else telemetry.DECODER_NATIVE_WINDOW_GEMM_BF16)
     assert twin.lane_reason == f"role 'gate_proj': disabled by {rf.ENV_TOGGLE_DENSE}=0"
     for m in (1, 129):
         x, xq, a = _inputs(family, m, 256, 600 + m)
