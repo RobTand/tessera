@@ -22,13 +22,16 @@ from __future__ import annotations
 
 import ast
 import ctypes
+import errno
 import fcntl
 import hashlib
 import json
+import math
 import os.path
 import stat
 import subprocess
-from collections import defaultdict, namedtuple
+from collections import defaultdict, deque, namedtuple
+from contextlib import ExitStack, contextmanager
 from functools import cache
 from pathlib import Path, PurePath
 
@@ -1265,50 +1268,73 @@ def _from_reply(reply, modules):
 
 
 def _rust_binary():
-    """The verified bytes of the binary the environment pins, or None when it names none.
+    """The verified bytes of the ``tessera-srcdeps-rs`` binary, or None when the environment names none."""
+    return pinned_binary(RUST_SCANNER, RUST_SCANNER_SHA256)
+
+
+class PinnedBinaryError(RuntimeError):
+    """A binary the environment selects cannot give a trusted answer. The message names its variable."""
+
+
+def pinned_binary(variable, pin_variable, environ=None):
+    """The verified bytes of the binary *variable* names, or None when neither variable is set.
 
     The path must be absolute and normalized, and no component of it may be a
     link: each directory is opened from the one before with ``O_NOFOLLOW``.
     The file must be regular and executable by this process, and the bytes
-    read once from that descriptor must hash to the pin.
+    read once from that descriptor must hash to *pin_variable*, 64 lowercase
+    hex digits.
     """
-    path, pin = os.environ.get(RUST_SCANNER), os.environ.get(RUST_SCANNER_SHA256)
+    def refused(why):
+        return PinnedBinaryError(f"{variable}: {why}")
+    environ = os.environ if environ is None else environ
+    path, pin = environ.get(variable), environ.get(pin_variable)
     if path is None and pin is None:
         return None
-    if not path or not path.strip() or not os.path.isabs(path) or os.path.normpath(path) != path:
-        raise _refused(f"{path!r} is not an absolute, normalized path")
+    if (not path or not path.strip() or "\0" in path or not os.path.isabs(path)
+            or os.path.normpath(path) != path or path.startswith("//")):
+        raise refused(f"{path!r} is not an absolute, normalized path")
     if pin is None or len(pin) != 64 or not set(pin) <= set("0123456789abcdef"):
-        raise _refused(f"{RUST_SCANNER_SHA256}={pin!r} is not 64 lowercase hex digits")
+        raise refused(f"{pin_variable}={pin!r} is not 64 lowercase hex digits")
     *directories, name = path.split("/")[1:]
-    directory, descriptor = os.open("/", os.O_RDONLY | os.O_DIRECTORY), -1
     try:
-        for part in directories:
-            parent, directory = directory, -1
-            try:
-                directory = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
-            finally:
-                os.close(parent)
-        descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
-        status = os.fstat(descriptor)
-        if not stat.S_ISREG(status.st_mode):
-            raise _refused(f"{path} is not a regular file")
-        if not status.st_mode & _execute_bit(status):
-            raise _refused(f"{path} is not executable by this process")
-        with open(descriptor, "rb", closefd=False) as binary:
-            content = binary.read()
+        # Each descriptor is owned from the statement that opens it, and the stack
+        # closes each once, the file first, whatever interrupts a close.
+        with ExitStack() as stack:
+            directory = _open_owned(stack, os.open, "/", os.O_RDONLY | os.O_DIRECTORY)
+            for part in directories:
+                directory = _open_owned(stack, os.open, part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                                        dir_fd=directory)
+            descriptor = _open_owned(stack, os.open, name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                                     dir_fd=directory)
+            status = os.fstat(descriptor)
+            if not stat.S_ISREG(status.st_mode):
+                raise refused(f"{path} is not a regular file")
+            if not status.st_mode & _execute_bit(status):
+                raise refused(f"{path} is not executable by this process")
+            with open(descriptor, "rb", closefd=False) as binary:
+                content = binary.read()
     except OSError as error:
-        raise _refused(f"{path} cannot be opened and read without following a link: {error}") from error
-    finally:
-        # The file first: an interrupt while its directory closes must not leak it.
-        try:
-            if descriptor >= 0:
-                os.close(descriptor)
-        finally:
-            if directory >= 0:
-                os.close(directory)
+        raise refused(f"{path} cannot be opened and read without following a link: {error}") from error
     if hashlib.sha256(content).hexdigest() != pin:
-        raise _refused(f"{path} does not hash to {RUST_SCANNER_SHA256}")
+        raise refused(f"{path} does not hash to {pin_variable}")
     return content
+
+
+def _open_owned(stack, opener, *args, **kwargs):
+    """The descriptor ``opener(*args, **kwargs)`` returns, closed exactly once when *stack* closes.
+
+    *opener* is a C function (``os.open``, ``memfd_create``). The close is
+    registered before the call, and the call's result enters the list that
+    close reads in the same statement, so no line of Python runs between
+    the descriptor's creation and its ownership. The close itself runs in C:
+    an interrupt cannot stop it between two lines. A negative result (a failed
+    ctypes call) is never closed.
+    """
+    held = []
+    stack.callback(deque, map(os.close, filter((0).__le__, held)), 0)
+    held.append(opener(*args, **kwargs))
+    return held[0]
 
 
 def _execute_bit(status):
@@ -1320,32 +1346,76 @@ def _execute_bit(status):
 
 
 # linux/memfd.h and linux/fcntl.h; CPython 3.12 builds can lack os.memfd_create and the F_SEAL names.
-_MFD_FLAGS = 0x1 | 0x2 | 0x10  # MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_EXEC
+_MFD_EXEC = 0x10
+_MFD_FLAGS = 0x1 | 0x2 | _MFD_EXEC  # MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_EXEC
 _F_ADD_SEALS, _SEALS = 1033, 0x1 | 0x2 | 0x4 | 0x8  # F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE
 
 
+def _owned_memfd(stack):
+    """A new executable memfd that *stack* owns.
+
+    Before Linux 6.3, memfd_create refuses MFD_EXEC with EINVAL, and every
+    memfd is executable: the call is retried without the flag on EINVAL only.
+    """
+    if hasattr(os, "memfd_create"):
+        create, name = os.memfd_create, "tessera-pinned-binary"
+    else:
+        create, name = ctypes.CDLL(None, use_errno=True).memfd_create, b"tessera-pinned-binary"
+        create.argtypes, create.restype = (ctypes.c_char_p, ctypes.c_uint), ctypes.c_int
+    for flags in (_MFD_FLAGS, _MFD_FLAGS & ~_MFD_EXEC):
+        try:
+            descriptor = _open_owned(stack, create, name, flags)
+        except OSError as error:
+            if error.errno != errno.EINVAL or not flags & _MFD_EXEC:
+                raise
+            continue
+        if descriptor >= 0:
+            return descriptor
+        failure = ctypes.get_errno()
+        if failure != errno.EINVAL or not flags & _MFD_EXEC:
+            raise OSError(failure, f"memfd_create failed: {os.strerror(failure)}")
+    raise OSError(errno.EINVAL, "memfd_create failed")
+
+
+@contextmanager
 def _sealed(content):
     """A read-only descriptor of a sealed in-memory copy of *content*, ready to execute.
 
     The verified bytes are what runs: no later change to the file on disk can
     reach the process. The writable descriptor is closed before the copy runs,
-    because the kernel refuses to execute a file that is open for writing.
+    because the kernel refuses to execute a file that is open for writing. Each
+    descriptor is owned from the statement that opens it and closed exactly once.
     """
-    if hasattr(os, "memfd_create"):
-        writable = os.memfd_create("tessera-srcdeps-rs", _MFD_FLAGS)
-    else:
-        create = ctypes.CDLL(None, use_errno=True).memfd_create
-        create.argtypes, create.restype = (ctypes.c_char_p, ctypes.c_uint), ctypes.c_int
-        writable = create(b"tessera-srcdeps-rs", _MFD_FLAGS)
-        if writable < 0:
-            raise OSError(ctypes.get_errno(), "memfd_create failed")
+    with ExitStack() as stack:
+        with ExitStack() as writing:
+            writable = _owned_memfd(writing)
+            with os.fdopen(writable, "wb", closefd=False) as copy:
+                copy.write(content)
+            fcntl.fcntl(writable, _F_ADD_SEALS, _SEALS)
+            readable = _open_owned(stack, os.open, f"/proc/self/fd/{writable}", os.O_RDONLY)
+        yield readable
+
+
+def run_pinned(content, variable, arguments, stdin):
+    """The finished run of a sealed copy of the verified *content*; a fault that stops it raises by name."""
     try:
-        with os.fdopen(writable, "wb", closefd=False) as copy:
-            copy.write(content)
-        fcntl.fcntl(writable, _F_ADD_SEALS, _SEALS)
-        return os.open(f"/proc/self/fd/{writable}", os.O_RDONLY)
-    finally:
-        os.close(writable)
+        with _sealed(content) as sealed:
+            return subprocess.run([f"/proc/self/fd/{sealed}", *arguments], input=stdin, capture_output=True,
+                                  pass_fds=(sealed,), check=False)
+    except OSError as error:
+        raise PinnedBinaryError(f"{variable}: did not run: {error}") from error
+
+
+def strict_json(data, variable):
+    """*data* decoded as strict UTF-8 JSON: no duplicate key, no number that is not finite, no lone surrogate."""
+    try:
+        value = json.loads(data.decode("utf-8"), object_pairs_hook=_unique_keys, parse_constant=_no_constant,
+                           parse_float=_finite)
+        for text in _texts(value):
+            text.encode("utf-8")  # a JSON-escaped lone surrogate decodes, but is no text
+    except ValueError as error:  # UnicodeDecodeError, UnicodeEncodeError and JSONDecodeError all are
+        raise PinnedBinaryError(f"{variable}: replied with malformed JSON: {error}") from error
+    return value
 
 
 def _rust_scan(binary, mode, root, modules, spellings):
@@ -1353,29 +1423,16 @@ def _rust_scan(binary, mode, root, modules, spellings):
     request = {"version": 1, "mode": mode, "root": str(root), "jobs": len(os.sched_getaffinity(0)),
                "files": [[str(path), module] for path, module in modules.items()],
                "spellings": {name: [str(path) for path in paths] for name, paths in spellings.items()}}
-    try:
-        sealed = _sealed(binary)
-        try:
-            process = subprocess.run([f"/proc/self/fd/{sealed}"], input=json.dumps(request).encode(),
-                                     capture_output=True, pass_fds=(sealed,), check=False)
-        finally:
-            os.close(sealed)
-    except OSError as error:
-        raise _refused(f"did not run: {error}") from error
+    process = run_pinned(binary, RUST_SCANNER, (), json.dumps(request).encode())
     if process.returncode != 0:
         raise _refused(f"exited {process.returncode}: {process.stderr.decode(errors='replace').strip()}")
-    try:
-        reply = json.loads(process.stdout.decode("utf-8"), object_pairs_hook=_unique_keys, parse_constant=_no_constant)
-        for text in _texts(reply):
-            text.encode("utf-8")  # a JSON-escaped lone surrogate decodes, but is no text
-    except ValueError as error:  # UnicodeDecodeError, UnicodeEncodeError and JSONDecodeError all are
-        raise _refused(f"replied with malformed JSON: {error}") from error
+    reply = strict_json(process.stdout, RUST_SCANNER)
     _check_reply(reply, mode, {str(path) for path in modules})
     return reply
 
 
 def _refused(why):
-    return RuntimeError(f"{RUST_SCANNER}: {why}")
+    return PinnedBinaryError(f"{RUST_SCANNER}: {why}")
 
 
 def _unique_keys(pairs):
@@ -1400,6 +1457,14 @@ def _texts(value):
 
 def _no_constant(name):
     raise ValueError(f"{name} is not JSON")
+
+
+def _finite(text):
+    """A JSON number as a float; ``1e400`` overflows to infinity, which is no JSON value."""
+    number = float(text)
+    if not math.isfinite(number):
+        raise ValueError(f"{text} is not a finite number")
+    return number
 
 
 _FILE_KEYS = {"found", "unknown", "unplaced", "unnamed", "executes"}
