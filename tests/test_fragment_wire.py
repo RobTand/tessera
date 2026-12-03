@@ -7,18 +7,22 @@ from itertools import accumulate
 import pytest
 import torch
 
-from tessera import fragment_wire
+from tessera import fragment_rates, fragment_wire
 from tessera.decode import replay_window
 from tessera.errors import GrammarError
 from tessera.wire import pack_body
 
 
 def test_history_lanes_for_fragment_rates():
-    assert [fragment_wire.history_lanes(r) for r in (2, 3, 4, 5)] == [12, 8, 8, 8]
+    assert fragment_wire.FRAGMENT_RATES == fragment_rates.FRAGMENT_RATES == (2, 3, 4, 5)
+    assert [fragment_wire.history_lanes(r) for r in fragment_rates.FRAGMENT_RATES] == [12, 8, 8, 8]
+    assert [fragment_rates.history_lanes(r) for r in fragment_rates.FRAGMENT_RATES] == [12, 8, 8, 8]
 
 
-@pytest.mark.parametrize("rate", [-1, 0, 1, 6])
+@pytest.mark.parametrize("rate", [-1, 0, 1, 6, True, False, 2.0])
 def test_history_lanes_refuses_unsupported_rates(rate):
+    with pytest.raises(ValueError, match=f"unsupported fragment rate {rate},"):
+        fragment_rates.history_lanes(rate)
     with pytest.raises(GrammarError, match=f"unsupported fragment rate {rate},"):
         fragment_wire.history_lanes(rate)
 

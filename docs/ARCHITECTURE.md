@@ -646,10 +646,10 @@ remain in `serving.projection_routes`. The adapter reads its actual pure rules
 from `metadata`; producer callers import the decoder and byte rules directly
 from their public owners. No serving compatibility decoder is retained.
 
-Re-stamped 2026-10-07 for dec-1007-074543-94b8 (D41 schema for the register-direct kernel).
+Re-stamped 2026-10-07 for dec-1007-074543-94b8 (D41 schema for the register-direct kernel); updated 2026-12-03 for #1906.
 The v2 and v3 tables accept decoder kind `register_direct`, owned by `tessera.regdirect_routed`.
 Its execution scope is `register_direct_fragment` and its word ring is `register`.
-A cell states fragment-order units from `tessera.fragment_wire`: 32 lanes, 8 history lanes (the R3 through R5 width; R2 fragment units use 12, and the allowability schema does not accept them yet) and 32 R words per unit.
+A cell states fragment-order units from `tessera.fragment_wire` at the 14-bit window (`tessera.fragment_rates.FRAGMENT_WINDOW`): 32 lanes, per-rate `history_lanes` derived from `tessera.fragment_rates.history_lanes` (12 for R2, 8 for R3 through R5, matching `unit_words`), and 32 R words per unit across `FRAGMENT_RATES` (`(2, 3, 4, 5)`). `tessera.fragment_rates` is the pure-Python leaf owner shared by `fragment_layout`, `fragment_wire`, and `rung_allowability`.
 It states one rate or two adjacent rates, the k-step width, prefetch depth, superblock routes, K parts and compiler resources.
 The decoder is routed only.
 A table scope may give a shape its own rung step in `grid_steps_q256`, as a multiple of the table step.

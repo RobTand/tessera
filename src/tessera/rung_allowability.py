@@ -12,6 +12,8 @@ from datetime import datetime
 from pathlib import PurePosixPath
 import re
 
+from .fragment_rates import FRAGMENT_RATES, FRAGMENT_WINDOW, history_lanes
+
 STATUSES = frozenset(("pending", "measured", "unsupported", "failed"))
 
 
@@ -81,14 +83,19 @@ def _geometry_register_direct(geom):
     k-step, at most two adjacent rates per unit, and prefetches words into registers."""
     decode,alignment,sm,reg,bits=(geom[k] for k in ('decode_width','alignment','shared_memory','register_pressure','bits_per_256_weight_tile'))
     rates=decode.get('run_widths')
-    _require(isinstance(rates,list) and rates and all(_integer(r) and r>0 for r in rates) and len(rates)<=2
+    _require(isinstance(rates,list) and rates and all(_integer(r) and r in FRAGMENT_RATES for r in rates) and len(rates)<=2
              and rates==sorted(set(rates)) and (len(rates)==1 or rates[1]==rates[0]+1),'register-direct run widths: one rate or two adjacent')
-    _require(_integer(decode.get('window_bits')) and max(rates)<=decode['window_bits'] and _integer(decode.get('value_bits')) and decode['value_bits']>0,'register-direct window/value width')
+    _require(_integer(decode.get('window_bits')) and decode['window_bits']==FRAGMENT_WINDOW and _integer(decode.get('value_bits')) and decode['value_bits']>0,'register-direct window/value width')
     _require('word_stages' in decode and decode['word_stages'] is None,'register-direct has no staged word ring')
     _require(all(_integer(decode.get(k)) and decode[k]>0 for k in ('kstep_columns','prefetch_depth','superblock_routes','k_parts')),'register-direct launch facts')
     _require(alignment.get('kind')=='fragment_order' and alignment.get('owner')=='tessera.fragment_wire','fragment layout owner')
-    _require(alignment.get('lanes')==32 and alignment.get('history_lanes')==8 and 'slot_words' in alignment and alignment['slot_words'] is None,'fragment lanes')
-    _require(alignment.get('unit_words')==[32*r for r in rates],'fragment unit words')
+    hl=alignment.get('history_lanes')
+    _require(_integer(alignment.get('lanes')) and alignment['lanes']==32
+             and isinstance(hl,list) and all(_integer(v) for v in hl)
+             and hl==[history_lanes(r) for r in rates]
+             and 'slot_words' in alignment and alignment['slot_words'] is None,'fragment lanes')
+    uw=alignment.get('unit_words')
+    _require(isinstance(uw,list) and all(_integer(v) for v in uw) and uw==[32*r for r in rates],'fragment unit words')
     _require(sm.get('kind')=='used' and _integer(sm.get('requested_bytes')) and _integer(sm.get('available_bytes'))
              and 0<sm['requested_bytes']<=sm['available_bytes'] and sm.get('fits') is True,'register-direct shared-memory fit')
     _require(reg.get('compiler') in ('cuda_cuobjdump','cuda_ptxas') and _integer(reg.get('REG')) and reg['REG']>0

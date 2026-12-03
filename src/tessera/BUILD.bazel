@@ -1371,6 +1371,7 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
+        ":fragment_rates",
         ":structure",
     ],
 )
