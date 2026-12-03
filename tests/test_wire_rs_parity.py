@@ -213,9 +213,10 @@ def test_a_read_fault_is_a_wire_engine_error_and_closes_the_file(fresh, tmp_path
     descriptors.assert_each_closed_once()
 
 
-def test_an_embedded_nul_is_refused_by_name():
+def test_an_embedded_nul_is_refused_by_name(tmp_path):
+    """Every parent exists, so only the NUL in the leaf can refuse this path."""
     with pytest.raises(_wire_rs.WireEngineError, match="not a normalized absolute path"):
-        _wire_rs.load("/nonexistent/lib\x00.so", _PIN)
+        _wire_rs.load(f"{tmp_path}/lib\x00.so", _PIN)
 
 
 def _stub(**symbols):
