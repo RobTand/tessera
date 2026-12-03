@@ -433,8 +433,8 @@ def viterbi_columns_fused(targets: torch.Tensor, weights: "torch.Tensor | None",
     point_u8 = points <= 256
     # ``.float()`` is exact from every admitted dtype and a no-op on float32;
     # it is the conversion the reference's ``target - dvals`` performs.
-    x = targets.float().contiguous()
-    w = None if weights is None else weights.float().contiguous()
+    x = targets.float().contiguous().resolve_neg()
+    w = None if weights is None else weights.float().contiguous().resolve_neg()
     (bs, bc, warps), (fbc, fwarps), (tbc, twarps) = _resolve_tiles(steps, cols, states)
     unroll = _resolve_int(_UNROLL_ENV, 32)
 

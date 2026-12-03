@@ -1,5 +1,26 @@
 # Tessera plan-to-serve architecture
 
+## Quantized input embeddings
+
+A plan entry for `model.embed_tokens.weight` selects a vocabulary gather.
+The exporter requires an offered `VocabParallelEmbedding` in the construction census and an explicitly untied head with the same vocabulary and hidden dimensions.
+It refuses `--shared-candidate-pricing` for a quantized embedding before it writes the checkpoint.
+The Qwen3 receipt covers this input. Without a quantized entry, the exporter copies the source embedding.
+The sidecar declares `embedding_gather` and one `embed_tokens` role in a standard fused container.
+
+Each rank keeps the bits for its original vocabulary rows and the WINDOW history at its cut.
+Each lookup reads the window ending at the requested tuple. T4 selects the row within the E2M1 pair and applies the LUT16 group scale.
+T8 and T16 apply the channel scale. The reader checks the BODY bit count, the LUT scale count and each index in a short LUT before taking a rank slice.
+The gather casts the result to the embedding output dtype.
+vLLM masks nonlocal IDs and reduces rank outputs. The loader's forward hook checks the global range and resolves lazy-negative ID views before the compiled mask reads them. Padding has no wire rows.
+
+The manifest counts the serialized container and each rank's resident tensor bytes. Pricing rounds the vocabulary up to a multiple of 64 and divides it evenly across TP ranks.
+Before allocation, the loader checks the live model's tie setting, padded vocabulary size, partition width and original row interval.
+Resident tensors hold the packed columns, bit offsets, rates, lookup values and scales.
+The endpoint receipt lists each buffer on a populated rank. A padding-only rank holds zero gather bytes.
+The stock twin stores the dequantized embedding under its original weight name.
+Gather has its own route record. No published dense projection cell qualifies a gather.
+
 ## Standalone RDNA window projections
 
 `tessera.rdna_window` consumes compact channel and group-16 LUT window units on gfx1201.
@@ -724,6 +745,27 @@ For 128+128 at one and four requests, candidate TTFT exceeded the slower Wave 6 
 The Wave 6 serves differed by 1.11 and 3.03 ms, respectively. One batch per cell cannot resolve a serving regression at that scale.
 The earlier Wave 6 serve beat the candidate on tokens per joule in all four batches. The cause of the served decode output differences remains unknown. [Wave 7 measurements and verification](measurements/2026-12-02-nvfp4-wave7-prefill-gb10.md#measurements-after-the-driver-update)
 
+### Stock-layout NVFP4 routed serving
+
+The general vLLM plugin installs the T2 adapter on the inspected IMG-N weight converter.
+At load it checks the stock method, runner, device, parallel sizes, activation and weight layout.
+The adapter accepts single-device BF16 SiLU experts on SM121 with shared gate/up global scales.
+It retains the original packed parameters and views the linear scales as bytes.
+It calculates both weight multipliers and binds the native library before graph capture.
+Ineligible layers use the original stock converter with their original parameters.
+
+The routed operator is `tessera::stock_nvfp4_routed_moe_t2`.
+Its decoder is `stock_nvfp4_multi_term_t2`. It uses two `e2m1_group16_ue4m3_dynamic_t2` terms.
+The forward uses the router's weights, indices and device padding mask on the current stream.
+For IMG-N ShortConv layers in the same model, the adapter copies the stock profile result to the caller's output.
+
+An observer can enable per-layer counters before capture. The reducer reports calls and token counts.
+The two projection kernels report `[w13_hi, w13_lo, w2_hi, w2_lo]` for active logical routes.
+One output tile counts each active logical route. Its low counter tests the consuming kernel's low-term predicate (`act1 >= 0`).
+The stock T2 serve retains the device assertion on nonfinite active rows in `multi_term_nvfp4.cu`.
+The uninstrumented kernels omit the votes and atomic additions.
+The [GB10 promotion receipt](measurements/2026-12-02-stock-nvfp4-t2-promotion.md) records each layer's counts during eager execution and full graph replay.
+
 ## Register-direct routed kernel (stage 1; not selected)
 
 `tessera.regdirect_routed` owns the register-direct routed T-8 kernel (`serving/csrc/regdirect_routed.cu`).
@@ -846,18 +888,17 @@ At L14, forward requests 16,384 or 32,768 dynamic LDS bytes on `gfx1201` and 32,
 DUMP uses the original byte tables on both targets. The K loop has no workgroup barriers.
 Adjacent blocks share the N tiles of one expert's M tile. Each block reads its table once, 16 bytes per thread per iteration.
 
-Dense down uses 16, 32 or 64 activation rows per tile. Dense gate/up uses 16 or 32.
-Each wave decodes a weight fragment once for all the activation rows in its tile.
-Routed down can also use 64 rows. Routed gate/up can use 32.
+Single-term down uses 16, 32, or 64 activation rows per tile. Single-term gate/up uses 16 or 32.
+Paired down uses 8, 16, or 32 activation rows per tile. Paired gate/up uses 8 or 16.
+Each wave decodes one weight fragment for all the activation rows in its tile.
 For more than 16 routes, eager routing reads the largest expert count once when it constructs the route table.
-It widens the tile only if an expert needs another 16- or 32-row tile. Forward reuses this choice.
 Graph capture uses the average expert count to keep the launch width fixed across replays.
-The kernel skips activation loads and WMMA for empty 16-row subtiles.
+The projection and term count select the width from that table. The kernel skips empty WMMA subtiles.
 It dispatches once per contiguous rate run. Each half-wave reads one 16-byte seed vector at a common address.
 The lane's shift discards seed bits outside the window.
 At R4, three 16-lane shifts build the histories for all eight columns. Within each R4 run, forward prefetches the next group's wire and activations.
-The 64-row `gfx1151` tile prefetches the first 16 activation rows and loads the other live subtiles at WMMA.
-The 16-row R4 kernel uses streaming wire loads on `gfx1201` and cached wire loads on `gfx1151`.
+A four-subtile `gfx1151` tile prefetches the first subtile and loads the other live subtiles at WMMA.
+The one-subtile R4 kernel uses streaming wire loads on `gfx1201` and cached wire loads on `gfx1151`.
 
 The kernels compile in WGP mode (no `-mcumode`) and use zero static LDS.
 All three standalone RDNA register-direct kernels (W4A8, W4A16 and W4A4) use `rdna_regdirect_common.cuh` for Split-K planning and dispatch.
@@ -873,12 +914,12 @@ W4A16 sets `cap = max(workgroups / splits, items)`.
 It plans one block per tile for dense grids with `tiles < 2 * cap` and for routed or DUMP grids with `tiles < cap`.
 Other W4A16 grids use `cap` blocks.
 Both dense and routed launches select a power-of-two K-slice count via `choose_splits` subject to at least eight K groups per slice (`groups / splits >= 8`, up to `max_splits = 32`).
-`choose_splits` minimizes an exact integer-scaled objective in K-group units combining wave-quantized producer work `G * ceil(T * s / C) / s`, LDS-scaled per-wave LUT copy/barrier/epilogue overhead `c_wave * ceil(T * s / C)` (`c_wave = 4 + lds_bytes / 4096`), the reducer launch floor `c_launch / P` (`c_launch = 4`), and cache-aware partial write+read traffic `partial_width * (mult / rho_den) * (ntiles * routes * s) / W`, where `partial_width` is `1` for 4 B FP32 partials and `2` for 8 B paired `float2` partials (governed by `split_uses_paired_partials` and passed through `make_split_cost_spec` across host `launch_shape`, `kernel`, `kernel_residual`, `reduce_splits`, and `reduce_splits_paired`).
+`choose_splits` minimizes an exact integer-scaled objective in K-group units combining wave-quantized producer work `G * ceil(T * s / C) / s`, LDS-scaled per-wave LUT copy/barrier/epilogue overhead `c_wave * ceil(T * s / C)` (`c_wave = 4 + lds_bytes / 4096`), the reducer launch floor `c_launch / P` (`c_launch = 4`), and cache-aware partial write+read traffic `partial_width * (mult / rho_den) * (ntiles * routes * s) / W`, where `partial_width` is `1` for 4 B FP32 partials and `2` for 8 B paired `float2` partials (set by `make_split_cost_spec` from the selected term count).
 When the partial buffer `4 * partial_width * s * P * routes * rows` fits in the last-level cache working-set budget (default `1.5 MiB` per WGP: `30 MiB` inside the `32 MiB` MALL on 20-WGP `gfx1151`, `48 MiB` inside the `64 MiB` Infinity Cache on 32-WGP `gfx1201`), partials use `mult = 1` and `rho_den = partial_cost_den(gfx11)` (`12` on `gfx1151`, `6` on `gfx1201`); overflowing that budget applies `dram_mult = 4`. The fitted constants (`rho_den`, `c_wave`, `c_launch`, `dram_mult`, `cache_bytes`, `max_splits`) and their dual-silicon calibration and large-M ABBA sweeps are recorded in [RDNA Split-K Cost Model Measurements](measurements/2026-12-02-rdna-splitk-cost-model.md).
 Across dense batches (`M = 1..512`) and routed batches, the Wave 6 planner avoids overshooting resident capacity into an unimproved partial wave and unlocks cache-resident Split-K and wave-tail splitting when output tiles divide resident capacity unevenly: against pre-Wave-6 `master`, the 58-case single-term W4A8 A/B (`M = 1..128`, prior to adding `partial_width`) measured `1.0808×` speedup geomean (`+2.54%` GFLOP/J) on `gfx1201` and `1.0318×` speedup geomean (`+1.56%` GFLOP/J) on `gfx1151`, the 8-case large-M ABBA sweep (`M = 192..512`) measured `1.085×` speedup geomean on `gfx1201` and `1.029×` on `gfx1151` (with two remaining large-M outliers recorded in the measurement doc), and paired `partial_width = 2` pricing is supported by `1.080×` on `gfx1151` `2t/gu/L14/M8`.
 The Wave 6 measurements used the earlier W4A8 grid rule.
 Routed launches (`choose_splits<true>`) return `1` whenever `tiles >= capacity` both because heterogeneous routed experts already fill every WGP and because `tiles < capacity` bounds `waves <= s <= 64`, enabling an exact division-free doubling recurrence so `choose_splits<true>` (called via `routed_live_splits`) emits no integer division instructions (the no-division guarantee is scoped to `choose_splits<true>` / `routed_live_splits`, not `tile_range` or the split reducers).
-When all routes fit one M tile (`routes <= bm`), the host reserves slices using the single-expert minimum tile count and both the projection (`kernel`, `kernel_residual`) and reduction (`reduce_splits`, `reduce_splits_paired`) kernels invoke `routed_live_splits` (guarded by `splits > 1` so single-slice routed launches skip the collapse path) on the live expert prefix bounded by the planned reservation; for `routes > bm`, the host plans on the upper tile bound and device kernels still collapse from the live prefix.
+When all routes fit one M tile (`routes <= bm`), the host reserves slices using the single-expert minimum tile count and both the projection (`kernel`, `kernel_paired`) and reduction (`reduce_splits`, `reduce_splits_paired`) kernels invoke `routed_live_splits` (guarded by `splits > 1` so single-slice routed launches skip the collapse path) on the live expert prefix bounded by the planned reservation; for `routes > bm`, the host plans on the upper tile bound and device kernels still collapse from the live prefix.
 The expert spread of other tokens in the batch, or a different device, can change one token's BF16 output.
 A single live slice writes the output directly. With multiple slices, a second kernel sums FP32 partials in order before scales, SwiGLU and BF16 rounding.
 The single-term reducer processes four adjacent columns together when the row width (`% 4`), output alignment (8 B), and partial-buffer alignment (16 B) permit it (`reducer_vec_width`); the paired reducer vectorizes four adjacent columns when the row width (`% 4`) and output alignment (8 B) permit it, while paired split launches require 8 B (`alignof(float2)`) partial-buffer alignment.
@@ -897,15 +938,22 @@ Isolated products, positive inputs, DUMP and ordered route sums require bit pari
 `token_sum_shared` rounds the ordered route sum to BF16 before adding the shared expert. `dump` decodes each expert independently.
 `forward` also accepts optional paired residual inputs `x_lo` and `a_scale_lo` (tracking issue https://github.com/RobTand/tessera/issues/1995).
 Python fails closed before extension build or launch if only one of the pair is supplied, if `x_lo` does not match the shape, dtype, device and contiguity of `x`, or if `a_scale_lo` and `a_scale` are not matching contiguous FP32 `[rows]` or `[rows, 1]` tensors on `x.device`; C++ additionally checks that `x_lo` and `a_scale_lo` match `x` and `a_scale` in shape, dtype, device and contiguity with `a_scale.numel() == a_rows`.
-When `x_lo` and `a_scale_lo` are omitted, dispatch selects `kernel` (`kernel_impl<..., Residual=false>`) and `reduce_splits` with the same FP32 operation order as https://github.com/RobTand/tessera/pull/1960 (live `hipcc -O3` audits on `gfx1201` and `gfx1151` at `ae8d4977` confirmed `0/55` default-off symbol VGPR/SGPR/spill deltas).
-When the pair is supplied, any 16-row tile (`MT=1`) with one to eight remaining routes packs the high term into WMMA rows `0..7` and the residual term into idle rows `8..15` against the same decoded weight fragment; tiles with more than eight remaining routes and all wider tiles (`MT > 1`) fall back cleanly to the high term alone.
-The row+8 partner coordinate is owned by `WmmaLayout<11>` and `WmmaLayout<12>` in `src/tessera/serving/csrc/rdna_wmma.cuh` with compile-time `static_assert` proofs (`wmma_c_row8_partner`, `verify_row8_partner`, and `wmma_c_row8_partner_value`).
-Because residual activation depends on per-tile route occupancy (`<= 8` remaining routes in a 16-row tile), batch composition can change whether a token receives one or two activation terms; that occupancy-dependent precision property is `needs-decision` before any serving entry.
-For Split-K launches, one compile-time-proved predicate (`split_uses_paired_partials` in `src/tessera/serving/csrc/rdna_regdirect.cuh`, shared by host scratch allocation, kernel/reducer dispatch, `kernel_residual` writes, and `reduce_splits_paired` reads) governs paired `float2` scratch (`rows * 2` FP32 elements per slice, projection and route, checked for `alignof(float2)` alignment).
-Dense `MT=1` launches allocate paired partials iff `1 <= routes <= 8` (`available == routes` by construction); routed `MT=1` launches (`routed_bm == 16`) allocate paired partials across the launch whenever `x_lo` is supplied so Wave 4C routed Split-K can never overrun a single-width buffer when an expert tail tile has `<= 8` routes while total `routes > 8`, and `reduce_splits_paired` reconstructs each route's 16-row tile remaining count via `tile_available_for_pos` to match the kernel's per-tile residual decision.
+With one activation term, forward selects `kernel` and `reduce_splits`.
+With two terms, forward selects `kernel_paired` and `reduce_splits_paired`.
+Each WMMA subtile puts the high term in rows 0 through 7 and the low term in rows 8 through 15.
+Both terms use the same decoded weight fragment, including in expert tails and wider tiles.
+`WmmaLayout<11>` and `WmmaLayout<12>` define the row partner in `rdna_wmma.cuh`.
+The kernel reads the low term from the partner before it masks lanes for the output write.
+For paired Split-K, each slice stores a `float2` per projection, route, and output column.
+The reducer sums each term in slice order. The epilogue rounds the low-term product and the sum separately.
+It skips the low-term addition if both operands are finite and either operand is zero.
+
 The serving plugin has no entry for this kernel. Flux submits the CPU tests to BuildBuddy.
-`tests/csrc/check_rdna_regdirect.py` checks compiler resources on both targets (including all 50 default tile variants, 15 `kernel_residual` variants, and both single-width and paired Split-K reducers). Its device mode also checks the output on the selected GPU.
-`tests/csrc/check_rdna_regdirect_two_term.py` checks the optional two-term residual path and matched routed benchmark on an admitted ROCm device, enforcing strict bit-exact parity on `gfx1201`, applying the shared probe-derived one's-complement WMMA bound from `tests/csrc/test_rdna_regdirect.hip` on `gfx1151`, and reporting exact and banded comparisons separately.
+`tests/csrc/check_rdna_regdirect.py` checks 50 single-term and DUMP kernels, 35 paired kernels, and eight Split-K reducers.
+Its device mode checks the output on the selected GPU.
+`tests/csrc/check_rdna_regdirect_two_term.py` checks paired output across tile widths, graph capture, and row placement.
+The checker requires bit parity on `gfx1201` and uses the WMMA probe bound for signed cancellation on `gfx1151`.
+It reports exact and bounded comparisons separately and uses the native two-term quantizer for the routed benchmark.
 
 ## Standalone RDNA register-direct W4A4
 
@@ -2768,12 +2816,21 @@ checkpoint that declares no head gets `None` as before, and vLLM serves the
 head BF16. vLLM calls the dense method on the head as it does on a Linear:
 `create_weights` receives the layer's TP coordinates, one output partition of
 `num_embeddings_per_partition` rows and `num_embeddings_padded` as the output
-size, so the shard plan cuts each rank's vocabulary rows. Before any weight
-exists, the route refuses a family no test has served as a head (only
-`TESSERA_FP8` today), a structure other than dense, a padded or extended
-vocabulary, and a tie. It also binds the head's prefix so the route trace can
-name it. `serving.mtp_draft_lifetime` accepts a prepared Tessera head as the
-target head the fd4a15126 draft shares.
+size, so the shard plan cuts each rank's vocabulary rows. A declared head can
+use the T8, T16 or T4 dense method (#1334). The method applies the rank's
+bias to its logits. T4 also loads the checkpoint's static activation scale.
+The route refuses padded and extended vocabularies, non-dense declarations
+and tied heads. It binds the head's prefix for the route trace.
+The fd4a15126 MTP draft shares the prepared target head object. The dense
+method must declare at least one resident tensor, and every declared tensor
+must be on the input embedding's device.
+
+The GLM producer still selects only explicit T8 heads. PrismaQuant's head
+allocation decision remains with the owner of #750. The T16 and T4 head tests
+check sampled-row logits on both TP2 ranks. T16 uses decoded weights as its
+reference. T4 uses the stock W4A4 product with vLLM's FP4 activation quantizer.
+Performance qualification requires the 77440 × 4096 TP2 rank shape, eager and graph replay,
+matched-byte D41 timing, and measured power and work per joule.
 
 Re-stamped 2026-09-30 for one dense launch per module on the E4M3 libraries
 (tessera#750 WP2). `routed_fused.dense_forward_roles` launches all of a merged
@@ -4836,6 +4893,17 @@ allocator sees is `docs/tessera-one-format.md` §5.
 
 ### 1.1 Integration suite placement
 
+`tests/test_no_tautological_tests.py` checks the Python sources listed in the
+generated `tests/BUILD.bazel`. In a Git checkout, it also checks the Python
+sources listed by Git. Both Bazel lanes include the inventory and test tree.
+The guard fails if the BUILD inventory is empty or an expected source is
+missing, unreadable, or fails Python compilation.
+It also fails if SB156 skips an expected `test_*.py` or `*_test.py` file.
+SB156 parses these files without importing them and reports its findings as
+`path:line: test: rule`.
+The scanner in `tests/_tautology.py` is the byte-for-byte copy of PrismaGraph's
+SB156 integration at `62ebb239081588e1c18d5599cbe6614352541b7a`.
+
 Re-stamped 2026-11-08 for parent startup-isolation review. Native wrapper,
 deadline, container host/inside launcher and pytest invocations all use Python
 `-s`. The original native argv authenticates that flag. Runtime measurement
@@ -6553,6 +6621,18 @@ research `wire_recipe` spelling unchanged (tessera#662).
 Both use the same unit-record construction and wire verifier. Expert export
 requires the projected identity; dense export uses the common encoding identity.
 Both require exact field equality against freshly supplied source and capture.
+For immutable bytes, the verifier keeps the parsed container while its
+`AcceptedUnit` handle lives. The accepted-wire reader checks the handle and
+the bytes object against private verifier state. It isolates the checked
+metadata from caller changes and shares the immutable plane bytes. The reader
+discards the binding if decode fails. Dense export releases the handle when
+decode ends, including on failure.
+`ObservedWire` computes SHA-256 and binds the digest to the exact immutable
+bytes object. The verifier can reuse this digest and still checks the receipt,
+identity, container, and planes. Both capabilities keep their bindings private
+to the loaded Tessera namespace. They trust Python code in the process that
+can inspect closures, replace functions, or change shared enum constants
+such as scale kinds.
 `tessera.export_serving --cached-expert-units MANIFEST` requires exact
 coverage of the planned experts and the full source checkpoint seal. It
 checks those receipts against the actual source slices and capture, validates
@@ -6874,7 +6954,9 @@ ROCm receipts bind a `gfx<hex>` platform to the measured `gcn_arch` and a ROCm o
 The `row_terms_v1` vectors encode inputs as flat row-major four-digit BF16 words.
 Each term carries contiguous logical `codes_hex` and one eight-digit `row_scale_f32_bits` word per row.
 NVFP4 adds `group_scales_hex`. Each vector names the backend, op and SHA-256 of the loaded library.
-Retain that library for verification. A fresh CUDA build in the same image can have a different SHA-256.
+Verify with the retained library. Rebuilding in the same image can change the SHA-256.
+Order 2 retained its libraries under `/mnt/shared/flux-jobs/prismaquant-tessera-order2-cLYRKw81/extensions/`.
+Order 4 retained the v73 NVFP4 library under `/mnt/shared/flux-jobs/prismaquant-tessera-2189-MSrSyDaU/extensions/`.
 The generator publishes single rows, their ordered batch and the batch with padding at both ends.
 It also compares reversed, split and padded batches with the single-row outputs.
 A GB10 produced eight NVFP4 vectors and nine FP8 vectors. For the BF16 row starting
@@ -6884,11 +6966,13 @@ A device-vector receipt qualifies the quantizer at its measured scope. Serving c
 
 Cell lookup resolves an omitted activation ID to the family default and an omitted graph mode to `none`.
 A graph request requires `full_replay`. Nondefault operators and full replay add their names to the cell ID.
-The empty `stock_activation_overrides` table mirrors `ext.STOCK_ACTIVATION_OVERRIDES`.
+Contract v73 publishes the stock NVFP4 T2 override in `stock_activation_overrides` (#2189).
+The table mirrors `ext.STOCK_ACTIVATION_OVERRIDES`.
 Each entry names the checkpoint's `stock_quant_method`, activation operator, stock target, loader and evidence.
-The nonempty `qualified_runtime` object scopes the override to a measured runtime.
+The `qualified_runtime` object names the measured platform, immutable image and SHA-256 of each inspected Python module.
+The installer checks the four source files. Weight preparation checks the device. The image reference identifies the measured environment.
 The stock method, operator, runtime and library prefix together identify an override.
-An optional library specifies its source, prefix, basename glob and match rule.
+An optional library specifies its source, prefix, basename glob and match rule. Its optional `library.source_sha256` holds the lowercase SHA-256 of the source.
 Distinct activation scopes can share the same library declaration.
 The validator checks for filename collisions across all three library registries.
 
@@ -7411,6 +7495,29 @@ whatever the encoder accepts reconstructs identically before and after the
 wire.
 
 ### 3.6 The Triton kernel lane is the oracle side, and it may copy a strided activation
+
+Triton reads physical storage. The GEMV and GEMM oracles resolve the activation's lazy negative sign before launch.
+The fused LUT, TCQ and window encoders also give Triton the logical values of borrowed inputs.
+Window and A4 readers reject lazy negative packed metadata by field name.
+A4 checks the source fields before label conversion and device copies.
+Batch and incremental expert stacking check the same seven source planes before copying any field.
+The incremental axis also checks a joined LUT before replacing its slot.
+The five public window operators register a fallthrough for PyTorch's Negative dispatch key.
+Their opaque implementations receive the original views during full-graph execution.
+They resolve activations before casts, value tables before kernel reads, and row scales before multiplication.
+Direct FP8 tile decode also checks its packed code table.
+Selected-expert decode retains the groups it validates for every launch chunk.
+Wire packers check the destination against the original input views before word preparation.
+A destination may use a gap between strided input elements. It cannot overlap any occupied byte.
+They give Triton contiguous words, column offsets and permutations after the overlap check.
+Borrowed word buffers must include both slack words used by the final unaligned read.
+They reject a lazy negative destination even for an empty pack.
+They check reused word scratch before clearing or writing either buffer.
+The compact A4 loader checks all seven factory slots before it stages input bytes or writes any slot.
+The compact loader checks the sign of its scratch buffer before copying each source plane.
+Reused BODY and scale staging views must leave the cached byte-reversal index intact.
+The window destination must be disjoint from the bytes that either staging view will write. Each rate group writes its own slice, including padding.
+
 
 `tessera.kernel` is Tessera's own decode-in-the-mainloop kernel: the Triton
 GEMVs and the prefill `tessera_gemm`. It is the *oracle side* of the NVFP4
@@ -11118,19 +11225,29 @@ code path, never gfx1151 numerics or any performance number.
 `src/tessera/serving/csrc/rdna_wmma.cuh`, `rdna_quant.cuh`, `rdna_quant.cu` and
 `src/tessera/rdna_quant.py` provide standalone Wave32 RDNA3.5 (`gfx1151`) and
 RDNA4 (`gfx1201`) WMMA/LDS primitives and activation quantizers
-(`fp8_per_token_dynamic`, `e2m1_group16_ue4m3_static`). The shared loader in
+(`fp8_per_token_dynamic`, `e2m1_group16_ue4m3_static`, `e4m3_per_row_unfloored_t2`). The shared loader in
 `rdna_quant.py` checks the build policy and `SUPPORTED_RDNA_ARCHS` before JIT.
 It stages the source and headers under the build lock. Torch hipifies these copies
 and keeps its build files for warm-cache loads. The installed files stay read-only.
 The quantizer uses HIP device attributes and the current PyTorch HIP stream.
 Its binding needs no hipBLASLt headers.
 
-The FP8 quantizer reads eight aligned inputs per lane and writes eight code bytes.
+`fp8_per_token_dynamic` reads eight aligned inputs per lane and writes eight code bytes.
 It keeps up to 8,192 inputs per row in registers. Longer rows make two passes.
 Offset rows and partial vectors use scalar accesses. Four adjacent lanes quantize each E2M1 group.
 Lane `t` reads bytes `8t` through `8t+7` from the wave base. A full wave writes 64 packed bytes.
 With a 128-byte-aligned base, the wave reads two 128-byte lines.
 A whole group per lane would space 16-byte loads 32 bytes apart and touch eight lines per instruction.
+
+`e4m3_per_row_unfloored_t2_packed` accepts contiguous BF16, FP16, and FP32 inputs.
+One HIP block quantizes each row twice. Each scale is the FP32 round-to-nearest value of `amax / 448`.
+The kernel converts the input directly when the scale rounds to zero, including signed zero.
+For the low term, the kernel subtracts the rounded FP32 high-term product in a separate FP32 operation.
+The kernel refuses nonfinite inputs or residuals. It applies a lazy negative view at load time.
+It caches up to 12,288 columns in 48 KiB of LDS. Wider rows use three passes.
+The packed form returns E4M3FN codes `[2, rows + pad, K]` and FP32 scales `[2, rows]`.
+The optional sentinel row contains zero codes in both terms.
+`e4m3_per_row_unfloored_t2` returns views of the two code planes and their scales.
 
 `tests/csrc/check_rdna_wmma_arith.py` hashes the HIP code object and checks its instructions, registers and spills.
 All 32 lanes consume the WMMA result before lane zero writes it. The checker rejects an EXEC mask before WMMA in instruction order.
