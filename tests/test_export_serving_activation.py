@@ -122,7 +122,7 @@ def test_mixed_export_reuses_every_dense_and_routed_wire(tmp_path, monkeypatch):
     for name, weight in weights.items():
         wire_recipe = served_recipe(grid, rung)
         fit = activation.for_unit(name, weight.shape[1], scale_plane=wire_recipe.scale_plane)
-        blob = encode_linear(weight.float(), grid=grid, q256=rung, verify=False, scale_refit=1,
+        blob = encode_linear(weight.float(), grid=grid, q256=rung, name=name, verify=False, scale_refit=1,
                              **_recipe_kwargs(wire_recipe), **fit).blob
         frozen[name] = blob
         identity = export.cached_input_identity(None, weight, name, units.get(name), grid, rung, activation=activation)
