@@ -252,3 +252,10 @@ def test_library_build_policy(monkeypatch, tmp_path):
         assert not retained.exists()
     finally:
         rd._library.cache_clear()
+
+
+def test_resolve_neg_uses_shared_helper():
+    from tessera import lazy_neg, sm86_regdirect as rd
+
+    assert rd.resolve_neg is lazy_neg.resolve_neg
+    assert not hasattr(rd, "_resolve_neg")

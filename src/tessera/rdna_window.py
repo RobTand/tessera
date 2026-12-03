@@ -7,7 +7,8 @@ from operator import index
 from pathlib import Path
 
 from .errors import GrammarError
-from .rdna_quant import SUPPORTED_RDNA_ARCHS, _resolve_neg
+from .lazy_neg import resolve_neg_float as _resolve_neg
+from .rdna_quant import SUPPORTED_RDNA_ARCHS
 from .serving.ext import GUARDED_BUILD_SUFFIX, jit_build_directory, refuse_build
 from .serving.backend import ensure_toolchain_on_path, offload_flags, pin_build_arch, probed_platform_token
 
