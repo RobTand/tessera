@@ -51,7 +51,8 @@ FIGURES = {
     'u_pct': lambda value: type(value) is float, 'loc_u_pct': lambda value: type(value) is float,
     'scc_max': _integer, 'scc_members': _texts,
     'components': lambda value: type(value) is list and all(_texts(component) for component in value),
-    'reach_median': lambda value: type(value) in (int, float), 'reach_p90': _integer, 'reach_max': _integer,
+    'reach_median': lambda value: type(value) is int or type(value) is float, 'reach_p90': _integer,
+    'reach_max': _integer,
     'edge_groups': lambda value: (type(value) is dict and set(value) == {'test_to_test', 'conftest_source'}
                                   and all(_texts(group) for group in value.values())),
     'selectors': _mapping(_texts),
