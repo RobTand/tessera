@@ -1265,20 +1265,33 @@ def _from_reply(reply, modules):
 
 
 def _rust_binary():
-    """The verified bytes of the binary the environment pins, or None when it names none.
+    """The verified bytes of the ``tessera-srcdeps-rs`` binary, or None when the environment names none."""
+    return pinned_binary(RUST_SCANNER, RUST_SCANNER_SHA256)
+
+
+class PinnedBinaryError(RuntimeError):
+    """A binary the environment selects cannot give a trusted answer. The message names its variable."""
+
+
+def pinned_binary(variable, pin_variable, environ=None):
+    """The verified bytes of the binary *variable* names, or None when neither variable is set.
 
     The path must be absolute and normalized, and no component of it may be a
     link: each directory is opened from the one before with ``O_NOFOLLOW``.
     The file must be regular and executable by this process, and the bytes
-    read once from that descriptor must hash to the pin.
+    read once from that descriptor must hash to *pin_variable*, 64 lowercase
+    hex digits.
     """
-    path, pin = os.environ.get(RUST_SCANNER), os.environ.get(RUST_SCANNER_SHA256)
+    def refused(why):
+        return PinnedBinaryError(f"{variable}: {why}")
+    environ = os.environ if environ is None else environ
+    path, pin = environ.get(variable), environ.get(pin_variable)
     if path is None and pin is None:
         return None
     if not path or not path.strip() or not os.path.isabs(path) or os.path.normpath(path) != path:
-        raise _refused(f"{path!r} is not an absolute, normalized path")
+        raise refused(f"{path!r} is not an absolute, normalized path")
     if pin is None or len(pin) != 64 or not set(pin) <= set("0123456789abcdef"):
-        raise _refused(f"{RUST_SCANNER_SHA256}={pin!r} is not 64 lowercase hex digits")
+        raise refused(f"{pin_variable}={pin!r} is not 64 lowercase hex digits")
     *directories, name = path.split("/")[1:]
     directory, descriptor = os.open("/", os.O_RDONLY | os.O_DIRECTORY), -1
     try:
@@ -1291,13 +1304,13 @@ def _rust_binary():
         descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
         status = os.fstat(descriptor)
         if not stat.S_ISREG(status.st_mode):
-            raise _refused(f"{path} is not a regular file")
+            raise refused(f"{path} is not a regular file")
         if not status.st_mode & _execute_bit(status):
-            raise _refused(f"{path} is not executable by this process")
+            raise refused(f"{path} is not executable by this process")
         with open(descriptor, "rb", closefd=False) as binary:
             content = binary.read()
     except OSError as error:
-        raise _refused(f"{path} cannot be opened and read without following a link: {error}") from error
+        raise refused(f"{path} cannot be opened and read without following a link: {error}") from error
     finally:
         # The file first: an interrupt while its directory closes must not leak it.
         try:
@@ -1307,7 +1320,7 @@ def _rust_binary():
             if directory >= 0:
                 os.close(directory)
     if hashlib.sha256(content).hexdigest() != pin:
-        raise _refused(f"{path} does not hash to {RUST_SCANNER_SHA256}")
+        raise refused(f"{path} does not hash to {pin_variable}")
     return content
 
 
@@ -1348,34 +1361,45 @@ def _sealed(content):
         os.close(writable)
 
 
+def run_pinned(content, variable, arguments, stdin):
+    """The finished run of a sealed copy of the verified *content*; a fault that stops it raises by name."""
+    try:
+        sealed = _sealed(content)
+        try:
+            return subprocess.run([f"/proc/self/fd/{sealed}", *arguments], input=stdin, capture_output=True,
+                                  pass_fds=(sealed,), check=False)
+        finally:
+            os.close(sealed)
+    except OSError as error:
+        raise PinnedBinaryError(f"{variable}: did not run: {error}") from error
+
+
+def strict_json(data, variable):
+    """*data* decoded as strict UTF-8 JSON: no duplicate key, no ``NaN``, no lone surrogate."""
+    try:
+        value = json.loads(data.decode("utf-8"), object_pairs_hook=_unique_keys, parse_constant=_no_constant)
+        for text in _texts(value):
+            text.encode("utf-8")  # a JSON-escaped lone surrogate decodes, but is no text
+    except ValueError as error:  # UnicodeDecodeError, UnicodeEncodeError and JSONDecodeError all are
+        raise PinnedBinaryError(f"{variable}: replied with malformed JSON: {error}") from error
+    return value
+
+
 def _rust_scan(binary, mode, root, modules, spellings):
     """The checked reply of the sealed copy of *binary* to one batch; any fault raises by name."""
     request = {"version": 1, "mode": mode, "root": str(root), "jobs": len(os.sched_getaffinity(0)),
                "files": [[str(path), module] for path, module in modules.items()],
                "spellings": {name: [str(path) for path in paths] for name, paths in spellings.items()}}
-    try:
-        sealed = _sealed(binary)
-        try:
-            process = subprocess.run([f"/proc/self/fd/{sealed}"], input=json.dumps(request).encode(),
-                                     capture_output=True, pass_fds=(sealed,), check=False)
-        finally:
-            os.close(sealed)
-    except OSError as error:
-        raise _refused(f"did not run: {error}") from error
+    process = run_pinned(binary, RUST_SCANNER, (), json.dumps(request).encode())
     if process.returncode != 0:
         raise _refused(f"exited {process.returncode}: {process.stderr.decode(errors='replace').strip()}")
-    try:
-        reply = json.loads(process.stdout.decode("utf-8"), object_pairs_hook=_unique_keys, parse_constant=_no_constant)
-        for text in _texts(reply):
-            text.encode("utf-8")  # a JSON-escaped lone surrogate decodes, but is no text
-    except ValueError as error:  # UnicodeDecodeError, UnicodeEncodeError and JSONDecodeError all are
-        raise _refused(f"replied with malformed JSON: {error}") from error
+    reply = strict_json(process.stdout, RUST_SCANNER)
     _check_reply(reply, mode, {str(path) for path in modules})
     return reply
 
 
 def _refused(why):
-    return RuntimeError(f"{RUST_SCANNER}: {why}")
+    return PinnedBinaryError(f"{RUST_SCANNER}: {why}")
 
 
 def _unique_keys(pairs):
