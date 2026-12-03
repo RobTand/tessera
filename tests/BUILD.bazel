@@ -3218,6 +3218,7 @@ ts_py_library(
         "test_serving_window.py",
         "test_shared_candidate_pricing.py",
         "test_shipped_checkpoint_minor7.py",
+        "test_short_conv_profile.py",
         "test_slice_unit.py",
         "test_sm86_probe_cpu.py",
         "test_sm86_regdirect_cpu.py",
@@ -5638,6 +5639,7 @@ ts_py_library(
         "//src/tessera:serving/runtime_image",
         "//src/tessera:serving/scheme",
         "//src/tessera:serving/sharding",
+        "//src/tessera:serving/short_conv_profile",
         "//src/tessera:serving/source_identity",
         "//src/tessera:serving/sp_tile_overlap",
         "//src/tessera:serving/stock_interface",
@@ -11806,6 +11808,7 @@ ts_py_library(
         "test_serving_window.py",
         "test_shared_candidate_pricing.py",
         "test_shipped_checkpoint_minor7.py",
+        "test_short_conv_profile.py",
         "test_slice_unit.py",
         "test_sm86_probe_cpu.py",
         "test_sm86_regdirect_cpu.py",
@@ -12487,6 +12490,7 @@ ts_py_library(
         "//src/tessera:serving/runtime_contract.json",
         "//src/tessera:serving/runtime_image.py",
         "//src/tessera:serving/sharding.py",
+        "//src/tessera:serving/short_conv_profile.py",
         "//src/tessera:serving/source_identity.py",
         "//src/tessera:serving/sp_tile_overlap.py",
         "//src/tessera:serving/stock_interface.py",
@@ -15852,6 +15856,7 @@ ts_py_library(
         "//src/tessera:serving/runtime_image.py",
         "//src/tessera:serving/scheme.py",
         "//src/tessera:serving/sharding.py",
+        "//src/tessera:serving/short_conv_profile.py",
         "//src/tessera:serving/source_identity.py",
         "//src/tessera:serving/sp_tile_overlap.py",
         "//src/tessera:serving/stock_interface.py",
@@ -25325,6 +25330,7 @@ ts_py_library(
         "//src/tessera:serving/runtime_image.py",
         "//src/tessera:serving/scheme.py",
         "//src/tessera:serving/sharding.py",
+        "//src/tessera:serving/short_conv_profile.py",
         "//src/tessera:serving/source_identity.py",
         "//src/tessera:serving/sp_tile_overlap.py",
         "//src/tessera:serving/stock_interface.py",
@@ -25754,6 +25760,53 @@ ts_py_library(
         "//src/tessera:serving/scheme",
         "//src/tessera:unit_artifact",
         ":box_artifacts",
+    ],
+)
+
+ts_py_test(
+    name = "test_short_conv_profile",
+    path = "tests/test_short_conv_profile.py",
+    library = ":test_short_conv_profile_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_short_conv_profile.bytes",
+    path = "tests/test_short_conv_profile.py",
+    library = ":test_short_conv_profile_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_short_conv_profile_lib",
+    srcs = [
+        "test_short_conv_profile.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:compact_prep",
+        "//src/tessera:metadata",
+        "//src/tessera:routed_fused_e2m1",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/backend",
+        "//src/tessera:serving/fp8_route",
+        "//src/tessera:serving/native_ops",
+        "//src/tessera:serving/nvfp4_moe_route",
+        "//src/tessera:serving/nvfp4_quant",
+        "//src/tessera:serving/nvfp4_route",
+        "//src/tessera:serving/short_conv_profile",
+        ":serving_fp8_route_support",
+        ":serving_nvfp4_moe_route_support",
+        ":window_lut_reference",
+        ":window_nvfp4_serving_support",
     ],
 )
 
@@ -26981,6 +27034,7 @@ ts_py_library(
         "//src/tessera:serving/glm53_graphs",
         "//src/tessera:serving/mla_sparse_sm120",
         "//src/tessera:serving/projection_routes",
+        "//src/tessera:serving/short_conv_profile",
         "//src/tessera:serving/stock_nvfp4_native",
         "//src/tessera:serving/stock_nvfp4_t2",
     ],

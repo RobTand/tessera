@@ -108,7 +108,16 @@ def test_installed_method_runs_original_converter_once(monkeypatch, tmp_path, ca
     monkeypatch.setitem(sys.modules, "vllm.config", SimpleNamespace(get_current_vllm_config=lambda: config))
     monkeypatch.setitem(sys.modules, "vllm.forward_context", SimpleNamespace(get_forward_context=lambda: None))
 
-    modules[3].ShortConv = type("ShortConv", (), {})
+    class ShortConv:
+        def forward_cuda(self, hidden_states, output):
+            return hidden_states
+
+    modules[3].ShortConv = ShortConv
+    conv = ShortConv()
+    config.compilation_config.static_forward_context["conv"] = conv
+    from tessera.serving import short_conv_profile
+    monkeypatch.setattr(short_conv_profile, "_DIGEST", digest)
+    monkeypatch.setitem(sys.modules, modules[3].__name__, modules[3])
     assert adapter.install()
     installed = Stock.process_weights_after_loading
     assert adapter.install() and Stock.process_weights_after_loading is installed
@@ -122,6 +131,9 @@ def test_installed_method_runs_original_converter_once(monkeypatch, tmp_path, ca
         patch.setattr(adapter, "prepare", lambda *_: binding)
         method.process_weights_after_loading(layer)
     assert type(method) is not Stock and method.stock_t2 is binding
+    states, output = torch.ones(2), torch.full((2,), float("nan"))
+    assert conv.forward_cuda(states, output) is states
+    assert torch.equal(output, states)
     assert method.process_weights_after_loading(layer) == "converted"
     assert type(method) is Stock and not hasattr(method, "stock_t2")
     assert layer.converted == [layer.w13_weight_packed] * 2

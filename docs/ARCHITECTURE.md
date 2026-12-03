@@ -844,7 +844,8 @@ Ineligible layers use the original stock converter with their original parameter
 The routed operator is `tessera::stock_nvfp4_routed_moe_t2`.
 Its decoder is `stock_nvfp4_multi_term_t2`. It uses two `e2m1_group16_ue4m3_dynamic_t2` terms.
 The forward uses the router's weights, indices and device padding mask on the current stream.
-For IMG-N ShortConv layers in the same model, the adapter copies the stock profile result to the caller's output.
+The stock NVFP4 T2 adapter and all native `tessera_activation_v1` two-term routes share the inspected IMG-N `ShortConv.forward_cuda` guard.
+During profiling, the guard copies returned states into the caller's output. During serving, ShortConv writes that output directly.
 
 An observer can enable per-layer counters before capture. The reducer reports calls and token counts.
 The two projection kernels report `[w13_hi, w13_lo, w2_hi, w2_lo]` for active logical routes.

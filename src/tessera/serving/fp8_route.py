@@ -35,6 +35,7 @@ from typing import Optional, Sequence
 
 import torch
 
+from .short_conv_profile import install_short_conv_profile_output
 from ..alphabet import require_hardware_byte_grid
 from .compile_identity import declared_forward_is_compiled, note_traced_dispatch
 from .scheme import DENSE_WINDOW_FP8_E4M3MMA_T2, DENSE_WINDOW_FP8_T2, FP8_T2, MODES
@@ -461,6 +462,8 @@ def build_tessera_fp8_method(scheme, prefix: str, mode: str):
             # (``PreparedDenseNativeModule.apply`` refuses under compile).
             note_traced_dispatch(prefix, prepared.symbol if prepared.decoded is None
                                  else f"{prepared.symbol}|{DECODE_ONCE_DENSE_SYMBOL}")
+            if two_term:
+                install_short_conv_profile_output()
 
         # -- residency declaration (#580) -------------------------------
         def resident_tensors(self, layer):
