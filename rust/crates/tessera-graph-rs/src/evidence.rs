@@ -267,7 +267,7 @@ fn unparse_ends_path_join(tree: &Tree, node: Id) -> bool {
         K::IfExp { orelse: last, .. }
         | K::Lambda { body: last, .. }
         | K::Await { value: last }
-        | K::UnaryOp { operand: last }
+        | K::UnaryOp { operand: last, .. }
         | K::BinOp { right: last, .. } => {
             matches!(tree.k(*last), K::Attribute { .. }) && unparse_ends_path_join(tree, *last)
         }

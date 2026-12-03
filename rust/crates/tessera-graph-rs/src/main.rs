@@ -18,6 +18,7 @@ mod pyast;
 mod pyjson;
 mod render;
 mod scan;
+mod shard;
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};

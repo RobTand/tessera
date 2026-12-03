@@ -5335,7 +5335,8 @@ the port.
 **An opt-in Rust engine computes the same evidence (#2254).** The crate
 `rust/crates/tessera-graph-rs` ports `evidence.py`, the parts of
 `source_dependencies` that the evidence reads, `graph.py`, the Tarjan check,
-`build_files.generate` and `graph_impact_tessera.measure_tree`. The crate is
+`build_files.generate` with the shard cap of `shard_count.component_limit`,
+and `graph_impact_tessera.measure_tree`. The crate is
 standalone: it has its own empty `[workspace]` and its own `Cargo.lock`. It
 parses with Ruff and rebuilds the tree that CPython 3.14's `ast` builds, with
 the same node kinds, the same walk order and the same joined string parts. It

@@ -15,12 +15,13 @@ pub type Id = u32;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Const {
     Str(String),
-    Bytes,
+    Bytes(Vec<u8>),
     /// An int that fits i64, else `None` (Python's ints are unbounded).
     Int(Option<i64>, String),
     Bool(bool),
-    Float,
-    Complex,
+    Float(f64),
+    /// A literal imaginary number: its real part is always 0.
+    Complex(f64),
     NoneValue,
     Ellipsis,
 }
@@ -147,7 +148,9 @@ pub enum K {
     ExprStmt {
         value: Id,
     },
+    /// `break` or `continue`.
     Simple,
+    Pass,
     BoolOp {
         values: Vec<Id>,
     },
@@ -161,6 +164,8 @@ pub enum K {
         right: Id,
     },
     UnaryOp {
+        /// `-`, `+`, `~` or `n` (not).
+        op: char,
         operand: Id,
     },
     Lambda {
@@ -465,7 +470,7 @@ impl Tree {
                 out.extend(values)
             }
             K::BinOp { left, right, .. } => out.extend([*left, *right]),
-            K::UnaryOp { operand } => out.push(*operand),
+            K::UnaryOp { operand, .. } => out.push(*operand),
             K::Lambda { args, body } => out.extend([*args, *body]),
             K::IfExp { test, body, orelse } => out.extend([*test, *body, *orelse]),
             K::Dict { keys, values } => {
@@ -576,6 +581,7 @@ impl Tree {
             K::Global { .. }
             | K::Nonlocal { .. }
             | K::Simple
+            | K::Pass
             | K::Constant(_)
             | K::Name { .. }
             | K::Alias { .. }
@@ -1005,7 +1011,8 @@ impl Builder<'_> {
             Stmt::Expr(s) => K::ExprStmt {
                 value: self.expr(&s.value)?,
             },
-            Stmt::Pass(_) | Stmt::Break(_) | Stmt::Continue(_) => K::Simple,
+            Stmt::Pass(_) => K::Pass,
+            Stmt::Break(_) | Stmt::Continue(_) => K::Simple,
             Stmt::IpyEscapeCommand(_) => bail!("IPython escape command in a Python file"),
         };
         Ok(self.push(k, range, is_async))
@@ -1255,6 +1262,12 @@ impl Builder<'_> {
                 }
             }
             Expr::UnaryOp(e) => K::UnaryOp {
+                op: match e.op {
+                    ast::UnaryOp::USub => '-',
+                    ast::UnaryOp::UAdd => '+',
+                    ast::UnaryOp::Invert => '~',
+                    ast::UnaryOp::Not => 'n',
+                },
                 operand: self.expr(&e.operand)?,
             },
             Expr::Lambda(e) => {
@@ -1368,11 +1381,16 @@ impl Builder<'_> {
                 }
                 K::Constant(Const::Str(e.value.to_str().to_string()))
             }
-            Expr::BytesLiteral(_) => K::Constant(Const::Bytes),
+            Expr::BytesLiteral(e) => K::Constant(Const::Bytes(
+                e.value
+                    .iter()
+                    .flat_map(|part| part.value.iter().copied())
+                    .collect(),
+            )),
             Expr::NumberLiteral(e) => K::Constant(match &e.value {
                 ast::Number::Int(int) => Const::Int(int.as_i64(), decimal(&int.to_string())),
-                ast::Number::Float(_) => Const::Float,
-                ast::Number::Complex { .. } => Const::Complex,
+                ast::Number::Float(value) => Const::Float(*value),
+                ast::Number::Complex { imag, .. } => Const::Complex(*imag),
             }),
             Expr::BooleanLiteral(e) => K::Constant(Const::Bool(e.value)),
             Expr::NoneLiteral(_) => K::Constant(Const::NoneValue),
@@ -1470,9 +1488,10 @@ pub fn dump(tree: &Tree) -> String {
             K::Constant(Const::Str(value)) => format!("Constant str {}", string(value)),
             K::Constant(Const::Int(_, digits)) => format!("Constant int {digits}"),
             K::Constant(Const::Bool(value)) => format!("Constant bool {value}"),
-            K::Constant(Const::Bytes) => "Constant bytes".into(),
-            K::Constant(Const::Float) => "Constant float".into(),
-            K::Constant(Const::Complex) => "Constant complex".into(),
+            K::Constant(Const::Bytes(_)) => "Constant bytes".into(),
+            K::Constant(Const::Float(_)) => "Constant float".into(),
+            K::Constant(Const::Complex(_)) => "Constant complex".into(),
+            K::Pass => "Simple".into(),
             K::Constant(Const::NoneValue) => "Constant None".into(),
             K::Constant(Const::Ellipsis) => "Constant Ellipsis".into(),
             K::Name { id, ctx } => format!("Name {id} {ctx:?}"),

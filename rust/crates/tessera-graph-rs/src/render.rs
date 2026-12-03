@@ -4,7 +4,9 @@ use crate::evidence::{
     CONTRACT, Evidence, HANDWRITTEN, PACKAGES, Set, is_test, package_of, read_text,
 };
 use crate::graph::{CONFTEST, Graph, strongly_connected};
+use crate::ppath::PPath;
 use crate::pyjson::{dumps, general, repr_list, shell_quote, string};
+use crate::shard;
 use anyhow::{Context, Result};
 use indexmap::IndexMap;
 use regex::Regex;
@@ -182,13 +184,26 @@ fn num(value: &Value) -> Option<f64> {
     value.as_f64()
 }
 
+/// The gate's tables for one test file in one lane.
+struct Tables<'a> {
+    durations: &'a Value,
+    quarantine: &'a Value,
+    budget: &'a Value,
+    node_seconds: &'a Value,
+}
+
 fn test_attributes(
     path: &str,
     lane: &str,
-    durations: &Value,
-    quarantine: &Value,
-    budget: &Value,
+    tables: &Tables,
+    root: &PPath,
 ) -> Result<Vec<(&'static str, Attr)>, Refused> {
+    let Tables {
+        durations,
+        quarantine,
+        budget,
+        node_seconds,
+    } = *tables;
     let mut attributes = vec![("lane", Attr::Str(lane.into()))];
     let deselect: Vec<String> = quarantine
         .get(lane)
@@ -214,21 +229,15 @@ fn test_attributes(
             slow.insert(node.clone(), limit.clone());
         }
     }
-    let own = serde_json::json!({"seconds": seconds, "enforce": enforce, "slow": Value::Object(slow.clone())});
-    let mut args = vec![format!(
-        "--budget={}",
-        shell_quote(&dumps(&own, true, true))
-    )];
+    let mut own = serde_json::json!({"seconds": seconds, "enforce": enforce, "slow": Value::Object(slow.clone())});
+    let mut args = Vec::new();
     let mut tags = None;
     if deselect.iter().any(|d| d == path) {
         tags = Some(vec!["manual".to_string(), "gate-quarantine".into()]);
     } else if !deselect.is_empty() {
         args.extend(deselect.iter().map(|node| format!("--deselect={node}")));
     }
-    attributes.push(("args", Attr::List(args)));
-    if let Some(tags) = tags {
-        attributes.push(("tags", Attr::List(tags)));
-    }
+    let mut shard_count = None;
     let mut file_seconds = durations
         .get(lane)
         .and_then(|d| d.get(path))
@@ -238,9 +247,40 @@ fn test_attributes(
     if let Some(value) = file_seconds
         && value > SHARD_SECONDS
     {
-        let shards = MAX_SHARDS.min((value / SHARD_SECONDS).ceil());
-        attributes.push(("shard_count", Attr::Int(shards as i64)));
+        // Removing a bridge node can split its fixture component.
+        let limit = if deselect.is_empty() {
+            shard::component_limit(&root.join(path), root)?
+        } else {
+            None
+        };
+        let limit = limit
+            .filter(|l| *l > 0)
+            .map_or(MAX_SHARDS, |l| (l.min(1 << 52)) as f64);
+        let shards = MAX_SHARDS.min((value / SHARD_SECONDS).ceil()).min(limit);
+        shard_count = Some(shards as i64);
         file_seconds = Some(value / shards);
+        if let Some(Value::Object(measured)) = node_seconds.get(lane).and_then(|l| l.get(path))
+            && shards > 1.0
+            && !measured.is_empty()
+        {
+            let named = measured
+                .iter()
+                .map(|(name, seconds)| (format!("{path}::{name}"), seconds.clone()))
+                .collect();
+            own["node_seconds"] = Value::Object(named);
+        }
+    }
+    // Bazel tokenizes args like a shell, so the JSON is shell-quoted.
+    args.insert(
+        0,
+        format!("--budget={}", shell_quote(&dumps(&own, true, true))),
+    );
+    attributes.push(("args", Attr::List(args)));
+    if let Some(tags) = tags {
+        attributes.push(("tags", Attr::List(tags)));
+    }
+    if let Some(shards) = shard_count {
+        attributes.push(("shard_count", Attr::Int(shards)));
     }
     let mut needed = file_seconds
         .filter(|s| *s != 0.0)
@@ -385,15 +425,23 @@ pub fn generate(evidence: &Evidence, graph: &Graph) -> Result<BTreeMap<String, S
             .cloned()
             .with_context(|| format!("KeyError: {path}"))
     };
-    let durations = json_file(root, DURATIONS)?
-        .get("lanes")
+    let timings = json_file(root, DURATIONS)?;
+    let durations = timings.get("lanes").cloned().context("durations lanes")?;
+    let node_seconds = timings
+        .get("node_seconds")
         .cloned()
-        .context("durations lanes")?;
+        .unwrap_or_else(|| Value::Object(Default::default()));
     let quarantine = json_file(root, QUARANTINE)?
         .get("lanes")
         .cloned()
         .context("quarantine lanes")?;
     let budget = json_file(root, BUDGET)?;
+    let tables = Tables {
+        durations: &durations,
+        quarantine: &quarantine,
+        budget: &budget,
+        node_seconds: &node_seconds,
+    };
     let mut trees = Trees::new(&evidence.files);
     let tree_label = Regex::new(r#""//([\w/]*):files(/[\w./-]+)?""#).expect("static regex");
     let inputs = read_text(&root.join("tools/bazel/test_inputs.bzl").os(), false)?;
@@ -457,13 +505,7 @@ pub fn generate(evidence: &Evidence, graph: &Graph) -> Result<BTreeMap<String, S
                 ("data", Attr::List(own.clone())),
                 ("deps", Attr::List(programs.iter().cloned().collect())),
             ];
-            attributes.extend(test_attributes(
-                path,
-                lane,
-                &durations,
-                &quarantine,
-                &budget,
-            )?);
+            attributes.extend(test_attributes(path, lane, &tables, root)?);
             packages
                 .get_mut(home)
                 .context("package")?
