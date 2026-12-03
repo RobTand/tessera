@@ -6497,6 +6497,18 @@ research `wire_recipe` spelling unchanged (tessera#662).
 Both use the same unit-record construction and wire verifier. Expert export
 requires the projected identity; dense export uses the common encoding identity.
 Both require exact field equality against freshly supplied source and capture.
+For immutable bytes, the verifier keeps the parsed container while its
+`AcceptedUnit` handle lives. The accepted-wire reader checks the handle and
+the bytes object against private verifier state. It isolates the checked
+metadata from caller changes and shares the immutable plane bytes. The reader
+discards the binding if decode fails. Dense export releases the handle when
+decode ends, including on failure.
+`ObservedWire` computes SHA-256 and binds the digest to the exact immutable
+bytes object. The verifier can reuse this digest and still checks the receipt,
+identity, container, and planes. Both capabilities keep their bindings private
+to the loaded Tessera namespace. They trust Python code in the process that
+can inspect closures, replace functions, or change shared enum constants
+such as scale kinds.
 `tessera.export_serving --cached-expert-units MANIFEST` requires exact
 coverage of the planned experts and the full source checkpoint seal. It
 checks those receipts against the actual source slices and capture, validates
