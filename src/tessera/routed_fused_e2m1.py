@@ -10,13 +10,18 @@ tensor-core instruction
 What it computes.  The weight is ``e2m1(code) * ue4m3(lut[nibble]) *
 global``: the producers decode each 64-column chunk's tuple codes from the
 window stream into a packed E2M1 B tile and its LUT16 nibbles into the
-instruction's UE4M3 group scales. The static activation uses the NVFP4 route's
-``scaled_fp4_quant`` at the layer's static global ``gs`` (E2M1 codes and
-UE4M3 group-16 scales; ``kernel_a4.a4_quantize_activation``), staged
-unconverted.  Accumulation is fp32, and the epilogue is one fp32 multiply by
-the per-expert ratio ``global / gs`` before the bf16 boundary -- the
-activation contract ``e2m1_group16_ue4m3_static`` the NVFP4 routes already
-execute, unchanged.  The launches are the other families': gate/up with the
+instruction's UE4M3 group scales. When ``two_term_act=False`` (T1), the static
+activation uses the NVFP4 route's ``scaled_fp4_quant`` at the layer's static
+global ``gs`` (E2M1 codes and UE4M3 group-16 scales;
+``kernel_a4.a4_quantize_activation``), staged unconverted; accumulation is fp32,
+and the epilogue is one fp32 multiply by the per-expert ratio ``global / gs``
+before the bf16 boundary -- the activation contract ``e2m1_group16_ue4m3_static``
+the NVFP4 routes execute. When ``two_term_act=True`` (T2), the activation
+contract is ``e2m1_group16_ue4m3_dynamic_t2``: each term's dot accumulates in
+fp32; the epilogue multiplies it by the role's or expert's weight global and
+the reciprocal of its row multiplier in FP64, adds the two terms, and rounds
+the sum once to bf16; in gate/up mode 0, SwiGLU then reads those bf16 values
+and rounds its output to bf16.  The launches are the other families': gate/up with the
 SwiGLU epilogue (mode 0) or route-preserved (mode 1), the down projection
 into route-sorted rows reduced per token in fixed order (mode 2), and the
 dense identity (E = 1) with an optional K split.
@@ -146,15 +151,13 @@ def activation_prefetch() -> int:
 
 
 def _check_library(lib, prefetch: int) -> None:
-    """The producer owner's single ABI rule, including retained diagnostic banks."""
-    t2_exports = ("BM_T2", "quantize_t2", "dense_forward_fp4_t2", "routed_fused_forward_fp4_t2")
-    t2_geometry = (("BM_T2", BM_T2),) if any(hasattr(lib, name) for name in t2_exports) else ()
-    for name, want in (("BM", BM), ("BN", BN), ("HALF_ROWS", HALF_ROWS), ("BK", BK),
+    """The producer owner's single ABI rule."""
+    for name, want in (("BM", BM), ("BM_T2", BM_T2), ("BN", BN), ("HALF_ROWS", HALF_ROWS), ("BK", BK),
                        ("RATE_MIN", RATE_MIN), ("RATE_MAX", RATE_MAX), ("SLOT_WORDS_MAX", SLOT_WORDS_MAX),
                        ("WORD_STAGES", WORD_STAGES), ("DESC_WORDS", DESC_WORDS),
                        ("WINDOW_BITS", WINDOW_BITS), ("SMEM_FIXED_GATE_UP", SMEM_FIXED[0]),
                        ("SMEM_FIXED_DOWN", SMEM_FIXED[2]), ("FAMILY_FP8", False),
-                       ("FAMILY_MMA8", False), ("FAMILY_FP4", True), ("A_PREFETCH", prefetch), *t2_geometry):
+                       ("FAMILY_MMA8", False), ("FAMILY_FP4", True), ("A_PREFETCH", prefetch)):
         got = getattr(lib, name, None)
         if got != want:
             raise GrammarError(
@@ -325,11 +328,22 @@ def _positive_scale(scale: torch.Tensor, what: str) -> torch.Tensor:
     return scale
 
 
+def _require_static_global_present(what: str, value) -> None:
+    if value is None:
+        raise GrammarError(f"{what} is required when two_term_act=False")
+
+
 def _static_global(value, device: torch.device, what: str) -> torch.Tensor:
+    _require_static_global_present(what, value)
     g = torch.as_tensor(value, dtype=torch.float32, device=device).detach().clone()
     if g.numel() != 1:
         raise GrammarError(f"{what} is one static scalar per GEMM input; got {g.numel()} values")
     return _positive_scale(g.reshape(()), what)
+
+
+def _refuse_t2_static_global(field: str, value) -> None:
+    if value is not None:
+        raise GrammarError(f"two_term_act uses dynamic activation scales and refuses static {field}")
 
 
 def _ratio(weight: torch.Tensor, activation: torch.Tensor, part: str) -> torch.Tensor:
@@ -340,17 +354,20 @@ def _ratio(weight: torch.Tensor, activation: torch.Tensor, part: str) -> torch.T
 class FusedRoutedE2M1MoE:
     """The fused routed lane of the E2M1 family (``tessera_routed_fused_e2m1``).
 
-    ``gate``/``up``/``down`` are the loader's e2m1 bundles; ``gs13`` and
-    ``gs2`` the layer's static A-side globals (``scaled_fp4_quant``'s
-    capacity-over-amax, one per GEMM input, as the NVFP4 routed route reduces
-    them); ``ratio_*`` the per-expert epilogues ``weight global / A-side
-    global`` in fp32, frozen at construction so a forward reads no host
-    scalar.  The activation contract is ``e2m1_group16_ue4m3_static``: the
-    kernel multiplies E2M1 activations with their UE4M3 group scales by the
-    E2M1 weights with theirs on the block-scaled FP4 instruction, fp32
-    accumulation, and one fp32 multiply by the ratio before the bf16 boundary.
-    With `two_term_act`, both partners use per-row dynamic multipliers.
-    Gate, up, and down use the weight globals from their bundles.
+    ``gate``/``up``/``down`` are the loader's e2m1 bundles. When
+    ``two_term_act=False`` (T1), ``gs13`` and ``gs2`` are the layer's static
+    A-side globals (``scaled_fp4_quant``'s capacity-over-amax, one per GEMM
+    input, as the NVFP4 routed route reduces them), ``ratio_*`` are the
+    per-expert epilogues ``weight global / A-side global`` in fp32 (frozen at
+    construction so a forward reads no host scalar), and the activation
+    contract is ``e2m1_group16_ue4m3_static``: the kernel multiplies E2M1
+    activations with their UE4M3 group scales by the E2M1 weights with theirs
+    on the block-scaled FP4 instruction, fp32 accumulation, and one fp32
+    multiply by the ratio before the bf16 boundary. When ``two_term_act=True``
+    (T2), the activation contract is ``e2m1_group16_ue4m3_dynamic_t2``: both
+    partners use per-row dynamic multipliers and gate, up, and down use the
+    weight globals from their bundles (``gs13``, ``gs2``, and ``ratio_*`` are
+    ``None``).
     """
     PROFILER_LABEL = "tessera_routed_fused_window"
 
@@ -392,8 +409,7 @@ class FusedRoutedE2M1MoE:
         device = down.device
         if two_term_act:
             for field, value in (("gs13", gs13), ("gs2", gs2)):
-                if value is not None:
-                    raise GrammarError(f"two_term_act uses dynamic activation scales and refuses static {field}")
+                _refuse_t2_static_global(field, value)
             for part, bundle in (("gate", gate), ("up", up), ("down", down)):
                 _positive_scale(bundle.global_all, f"{part} global_all")
             g13 = g2 = None
@@ -705,6 +721,10 @@ def prepare_dense_role_t2(unit) -> DenseE2M1RoleT2:
 
 def prepare_dense_roles(units, gs=None, *, two_term_act=False) -> list[DenseE2M1Role | DenseE2M1RoleT2]:
     """Prepare the projections. Only T1 shares an FP32 activation global."""
+    if two_term_act:
+        _refuse_t2_static_global("gs", gs)
+    else:
+        _require_static_global_present("gs", gs)
     roles = []
     for unit in units:
         reason = dense_role_reason(unit)
