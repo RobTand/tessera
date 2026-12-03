@@ -298,3 +298,9 @@ invalid: the reference raises for it on any code. `134b5366` replaced it |
 | BuildBuddy parent `2afc37d7` at `134b5366` | "Executed 36 out of 36 tests: 36 tests pass" (both lanes of parity, loader, engine slot, serving-native, collection-probe, issue-refs, doc-claims, byte-baseline audit, and the alphabet, digest-cache, graph-impact, fit-caps, payload-grid, k-tuple, forest-roster, E4M3-ladder and hardware-byte files) |
 
 The crate mutants were not rerun after `cargo fmt` moved their match strings.
+
+## Note 2026-12-03: the benchmark moved
+
+The benchmark harness now lives at `tools/alphabet_rs_bench.py`. All runs above used it at its earlier path,
+`rust/crates/tessera-alphabet-rs/bench/alphabet_bench.py`; its content did not change. It moved because the merge
+gate refuses a changed Python file that no Bazel target holds, and `rust/` is outside every Bazel package.

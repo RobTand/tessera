@@ -1,6 +1,6 @@
 """Before/after benchmark of tessera.alphabet: one fresh process per workload and repeat.
 
-    python alphabet_bench.py --python PY --arm master=TREE --arm off=TREE --arm on=TREE:LIB \
+    python tools/alphabet_rs_bench.py --python PY --arm master=TREE --arm off=TREE --arm on=TREE:LIB \
         --reps 5 --out results.json
 
 An arm is a source tree, and for the engine arm the cdylib it opts in to through

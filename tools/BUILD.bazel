@@ -82,6 +82,18 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "alphabet_rs_bench",
+    srcs = [
+        "alphabet_rs_bench.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:_alphabet_rs",
+        "//src/tessera:alphabet",
+    ],
+)
+
+ts_py_library(
     name = "check_wheel",
     srcs = [
         "check_wheel.py",
