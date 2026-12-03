@@ -31,6 +31,7 @@ import os.path
 import stat
 import subprocess
 from collections import defaultdict, namedtuple
+from contextlib import ExitStack, contextmanager
 from functools import cache
 from pathlib import Path, PurePath
 
@@ -1296,35 +1297,33 @@ def pinned_binary(variable, pin_variable, environ=None):
     if pin is None or len(pin) != 64 or not set(pin) <= set("0123456789abcdef"):
         raise refused(f"{pin_variable}={pin!r} is not 64 lowercase hex digits")
     *directories, name = path.split("/")[1:]
-    directory, descriptor = os.open("/", os.O_RDONLY | os.O_DIRECTORY), -1
     try:
-        for part in directories:
-            parent, directory = directory, -1
-            try:
-                directory = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
-            finally:
-                os.close(parent)
-        descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
-        status = os.fstat(descriptor)
-        if not stat.S_ISREG(status.st_mode):
-            raise refused(f"{path} is not a regular file")
-        if not status.st_mode & _execute_bit(status):
-            raise refused(f"{path} is not executable by this process")
-        with open(descriptor, "rb", closefd=False) as binary:
-            content = binary.read()
+        # Each descriptor is owned from the statement that opens it, and the stack
+        # closes each once, the file first, whatever interrupts a close.
+        with ExitStack() as stack:
+            directory = _owned(stack, os.open("/", os.O_RDONLY | os.O_DIRECTORY))
+            for part in directories:
+                directory = _owned(stack, os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                                                  dir_fd=directory))
+            descriptor = _owned(stack, os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory))
+            status = os.fstat(descriptor)
+            if not stat.S_ISREG(status.st_mode):
+                raise refused(f"{path} is not a regular file")
+            if not status.st_mode & _execute_bit(status):
+                raise refused(f"{path} is not executable by this process")
+            with open(descriptor, "rb", closefd=False) as binary:
+                content = binary.read()
     except OSError as error:
         raise refused(f"{path} cannot be opened and read without following a link: {error}") from error
-    finally:
-        # The file first: an interrupt while its directory closes must not leak it.
-        try:
-            if descriptor >= 0:
-                os.close(descriptor)
-        finally:
-            if directory >= 0:
-                os.close(directory)
     if hashlib.sha256(content).hexdigest() != pin:
         raise refused(f"{path} does not hash to {pin_variable}")
     return content
+
+
+def _owned(stack, descriptor):
+    """*descriptor*, closed exactly once when *stack* closes."""
+    stack.callback(os.close, descriptor)
+    return descriptor
 
 
 def _execute_bit(status):
@@ -1352,46 +1351,41 @@ def _memfd(flags):
     return descriptor
 
 
+def _executable_memfd():
+    try:
+        return _memfd(_MFD_FLAGS)
+    except OSError as error:
+        # Before Linux 6.3 MFD_EXEC is unknown (EINVAL), and every memfd is executable.
+        if error.errno != errno.EINVAL:
+            raise
+        return _memfd(_MFD_FLAGS & ~_MFD_EXEC)
+
+
+@contextmanager
 def _sealed(content):
     """A read-only descriptor of a sealed in-memory copy of *content*, ready to execute.
 
     The verified bytes are what runs: no later change to the file on disk can
     reach the process. The writable descriptor is closed before the copy runs,
-    because the kernel refuses to execute a file that is open for writing.
+    because the kernel refuses to execute a file that is open for writing. Each
+    descriptor is owned from the statement that opens it and closed exactly once.
     """
-    try:
-        writable = _memfd(_MFD_FLAGS)
-    except OSError as error:
-        # Before Linux 6.3 MFD_EXEC is unknown (EINVAL), and every memfd is executable.
-        if error.errno != errno.EINVAL:
-            raise
-        writable = _memfd(_MFD_FLAGS & ~_MFD_EXEC)
-    readable = -1
-    try:
-        with os.fdopen(writable, "wb", closefd=False) as copy:
-            copy.write(content)
-        fcntl.fcntl(writable, _F_ADD_SEALS, _SEALS)
-        readable = os.open(f"/proc/self/fd/{writable}", os.O_RDONLY)
-    finally:
-        try:
-            os.close(writable)
-        except BaseException:
-            # An interrupt here must not leak the copy this call would have returned.
-            if readable >= 0:
-                os.close(readable)
-            raise
-    return readable
+    with ExitStack() as stack:
+        with ExitStack() as writing:
+            writable = _owned(writing, _executable_memfd())
+            with os.fdopen(writable, "wb", closefd=False) as copy:
+                copy.write(content)
+            fcntl.fcntl(writable, _F_ADD_SEALS, _SEALS)
+            readable = _owned(stack, os.open(f"/proc/self/fd/{writable}", os.O_RDONLY))
+        yield readable
 
 
 def run_pinned(content, variable, arguments, stdin):
     """The finished run of a sealed copy of the verified *content*; a fault that stops it raises by name."""
     try:
-        sealed = _sealed(content)
-        try:
+        with _sealed(content) as sealed:
             return subprocess.run([f"/proc/self/fd/{sealed}", *arguments], input=stdin, capture_output=True,
                                   pass_fds=(sealed,), check=False)
-        finally:
-            os.close(sealed)
     except OSError as error:
         raise PinnedBinaryError(f"{variable}: did not run: {error}") from error
 

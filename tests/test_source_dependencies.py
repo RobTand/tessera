@@ -1860,3 +1860,85 @@ def test_the_sealed_copy_runs_on_a_kernel_without_mfd_exec(monkeypatch):
     monkeypatch.setattr(os, "memfd_create", old_kernel_create)
     process = run_pinned(b"#!/bin/sh\necho sealed\n", RUST_SCANNER, (), b"")
     assert (process.returncode, process.stdout) == (0, b"sealed\n")
+
+
+def _pinned_stub(tmp_path):
+    binary = tmp_path.resolve() / "scanner"
+    binary.write_text("#!/bin/sh\ntrue\n")
+    binary.chmod(0o755)
+    return {RUST_SCANNER: str(binary), RUST_SCANNER_SHA256: hashlib.sha256(binary.read_bytes()).hexdigest()}
+
+
+def test_a_root_that_cannot_be_opened_raises_by_name(tmp_path, monkeypatch):
+    environ, real_open = _pinned_stub(tmp_path), os.open
+
+    def failing_open(name, *args, **kwargs):
+        if name == "/":
+            raise OSError(errno.EACCES, "injected")
+        return real_open(name, *args, **kwargs)
+    monkeypatch.setattr(os, "open", failing_open)
+    with pytest.raises(PinnedBinaryError, match=RUST_SCANNER):
+        pinned_binary(RUST_SCANNER, RUST_SCANNER_SHA256, environ)
+
+
+def _lines(code):
+    """The lines of *code* a line trace can stop at, its def line excluded."""
+    import dis
+    return sorted({line for _, line in dis.findlinestarts(code) if line and line > code.co_firstlineno})
+
+
+def _interrupting_trace(code, line):
+    """A trace that raises KeyboardInterrupt when *code* reaches *line*, as a signal there would."""
+    def local(frame, event, arg):
+        if event == "line" and frame.f_lineno == line:
+            raise KeyboardInterrupt
+        return local
+    return lambda frame, event, arg: local if frame.f_code is code else None
+
+
+def _interrupt_everywhere(monkeypatch, code, call):
+    """Interrupt *call* at each line of *code*; every descriptor it opened is closed exactly once."""
+    import sys
+    real_open, real_close, real_create, real_fstat = os.open, os.close, os.memfd_create, os.fstat
+    opened, closes = [], []
+
+    def recording(descriptor):
+        opened.append(descriptor)
+        return descriptor
+    monkeypatch.setattr(os, "open", lambda *args, **kwargs: recording(real_open(*args, **kwargs)))
+    monkeypatch.setattr(os, "memfd_create", lambda *args: recording(real_create(*args)))
+    monkeypatch.setattr(os, "close", lambda descriptor: (closes.append(descriptor), real_close(descriptor))[1])
+    interrupted = 0
+    for line in _lines(code):
+        opened.clear()
+        closes.clear()
+        previous = sys.gettrace()
+        sys.settrace(_interrupting_trace(code, line))
+        try:
+            call()
+        except KeyboardInterrupt:
+            interrupted += 1
+        finally:
+            sys.settrace(previous)
+        for descriptor in opened:
+            assert closes.count(descriptor) == 1, (line, descriptor, closes)
+            with pytest.raises(OSError) as closed:
+                real_fstat(descriptor)
+            assert closed.value.errno == errno.EBADF, (line, descriptor)
+    assert interrupted, "no line of the function was reached"
+
+
+def test_an_interrupt_at_any_line_of_the_loader_leaks_no_descriptor(tmp_path, monkeypatch):
+    environ = _pinned_stub(tmp_path)
+    _interrupt_everywhere(monkeypatch, pinned_binary.__code__,
+                          lambda: pinned_binary(RUST_SCANNER, RUST_SCANNER_SHA256, environ))
+
+
+@pytest.mark.parametrize("function", ["_sealed", "run_pinned"])
+def test_an_interrupt_at_any_line_of_the_sealed_run_leaks_no_descriptor(monkeypatch, function):
+    import subprocess
+    import tessera._dev.source_dependencies as dependencies
+    monkeypatch.setattr(subprocess, "run", lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0, b"", b""))
+    code = getattr(dependencies, function)
+    code = getattr(code, "__wrapped__", code).__code__
+    _interrupt_everywhere(monkeypatch, code, lambda: run_pinned(b"#!/bin/sh\ntrue\n", RUST_SCANNER, (), b""))
