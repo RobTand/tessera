@@ -11625,7 +11625,13 @@ verdict; assertions and hard TIMEOUTs fail without a rerun.
 After checkout, three Python checks run alongside Bazel. They check generated
 BUILD files, the lock export and population parity. The gate prints their output
 in command order. The PR gate also checks graph impact against a Git archive of
-the base. The initial PR runner and each selected shard use one Bazel command
+the base. A staged source can inherit its package's fanout when another production
+package first reaches it. Tessera excludes experiment callers from this decision.
+One base peer must cover all existing test consumers. Each gained consumer must
+already reach the promotion path through base edges or a base data dependency.
+The gate charges each test for any other reach growth.
+
+The initial PR runner and each selected shard use one Bazel command
 for their assigned tests and build targets. Bazel builds explicitly named manual
 tests and excludes them from execution. Each selected test must report a pass.
 On a nonzero Bazel exit, `inputs` lists the requested build targets. A build-only selection

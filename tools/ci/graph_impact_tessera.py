@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
 """Tessera's graph-impact check: the adapter that feeds the shared core (#1588).
 
-tools/ci/graph_impact.py is the shared core, vendored byte-identical from
-PrismaQuant (tools/ci/graph_impact.sha256 records the copy). This adapter
-owns what the core leaves to each repository: discovering the graph, git, and
-Tessera's own rules.
+tools/ci/graph_impact.sha256 records the digest and origin of the shared core.
+This adapter owns graph discovery, Git access and Tessera's rules.
 
 Each test's closure comes from the BUILD generator's dependency evidence.
 It includes transitive imports, conftest, launched programs and data files.
@@ -48,7 +46,6 @@ import graph_rs  # noqa: E402
 
 
 def _core():
-    # Vendored byte-identical across repositories; loaded by path.
     spec = importlib.util.spec_from_file_location('graph_impact', Path(__file__).with_name('graph_impact.py'))
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -136,6 +133,11 @@ def stored_record(record):
     return {key: value for key, value in record.items() if key != 'edge_groups'}
 
 
+def non_production_sources(base, head):
+    return {path for graph in (base, head) if graph is not None
+            for path in graph['loc'] if path.startswith('experiments/')}
+
+
 def _at(root, commit, path):
     try:
         return json.loads(_git(root, 'show', f'{commit}:{path}'))
@@ -174,6 +176,7 @@ def check(root, base_commit, head=None, *, write_baseline=False):
             previous_baseline=previous, write_baseline=write_baseline,
             test_packages=head['test_packages'],
             base_package_max_reach=core.package_max_reach(base),
+            non_production_sources=non_production_sources(base, head),
             edge_diff=core.diff_edges(base, head))
         if write_baseline and code == 0:
             (root / BASELINE).write_text(json.dumps(stored_record(json.loads(path.read_text())), indent=2) + '\n')
