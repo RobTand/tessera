@@ -11,6 +11,6 @@ def assert_rdna_quant_source_digests():
         ("src/tessera/serving/csrc/rdna_quant.cuh",
          "100213a32444852ab2e58b8383cca75f9700bd2bb28cf9637dc8bdcf77c5c4a3"),
         ("src/tessera/serving/csrc/rdna_wmma.cuh",
-         "2dacf71afd5daf38f762a722cff4b756bebffbdb23d7addc3981f8c756914b8a"),
+         "e32c0b69f3203d27b533d190d293370cce3571587ebf46cbf5b1ad66d5947201"),
     ):
         assert hashlib.sha256((root / path).read_bytes()).hexdigest() == digest, path

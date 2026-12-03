@@ -7,11 +7,18 @@ namespace tessera::rdna::a4 {
 
 using tessera::rdna::blocks_per_wgp;
 using tessera::rdna::choose_splits;
+using tessera::rdna::clamp_grid_x;
+using tessera::rdna::hip_max_x;
 using tessera::rdna::is_gfx1151;
+using tessera::rdna::launch_threads;
 using tessera::rdna::m_tiles;
 using tessera::rdna::make_split_cost_spec;
 using tessera::rdna::plan_splits;
+using tessera::rdna::reducer_chunks;
+using tessera::rdna::reducer_grid_x;
 using tessera::rdna::reducer_vec_width;
+using tessera::rdna::sum_routes_grid_x;
+using tessera::rdna::valid_producer_grid;
 using tessera::rdna::work_range;
 
 struct LaunchShape {
@@ -71,9 +78,10 @@ inline LaunchShape launch_shape(int rows, int routes, int experts, int p, int gr
         splits = plan_splits(groups, p, rows, routes, wgps, split_capacity,
                              lds_bytes, gfx11, routed_bm != 0, plan_tiles);
     }
-    // The command processor assigns each tile until the X grid exceeds the HIP limit.
+    // The command processor assigns each tile until the X grid exceeds the HIP work-item limit.
     int64_t cap = split_capacity < splits ? 1 : split_capacity / splits;
-    return {mt, splits, split_capacity, wgps, tiles, unsigned(tiles <= INT32_MAX ? tiles : cap)};
+    unsigned blocks = tiles <= hip_max_x ? unsigned(tiles) : clamp_grid_x(cap, launch_threads);
+    return {mt, splits, split_capacity, wgps, tiles, blocks};
 }
 
 }  // namespace tessera::rdna::a4

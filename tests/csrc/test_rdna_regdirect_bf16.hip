@@ -85,6 +85,31 @@ int main() {
     check_eq("bf16_dump.tiles", dump.tiles, 6);
     check_eq("bf16_dense_tail_blocks",
              launch_shape(65 * 64, 33, 1, 1, 32, 0, false, 64, 32, table_bytes(12, 1), false).blocks, 65);
+    // Producer HIP 32-bit work-item limit (UINT32_MAX / 128 = 33,554,431 blocks):
+    constexpr int64_t max_blocks_128 = int64_t(UINT32_MAX / 128u);
+    auto at_items = launch_shape(64, 0, int(max_blocks_128), 1, 32, 0, true, 128, 32, table_bytes(12, 1), false);
+    check_eq("bf16_dump_items_at_hip_limit.items", at_items.items, max_blocks_128);
+    check_eq("bf16_dump_items_at_hip_limit.blocks", at_items.blocks, max_blocks_128);
+    auto at_items_multi = launch_shape(128, 0, int(max_blocks_128), 1, 32, 0, true, 128, 32, table_bytes(12, 1), false);
+    check_eq("bf16_dump_items_at_hip_limit_multi.tiles", at_items_multi.tiles, 2 * max_blocks_128);
+    check_eq("bf16_dump_items_at_hip_limit_multi.blocks", at_items_multi.blocks, max_blocks_128);
+    auto over_dump = launch_shape(64, 0, int(max_blocks_128 + 1), 1, 32, 0, true, 128, 32, table_bytes(12, 1), false);
+    check_eq("bf16_dump_items_over_hip_limit.items", over_dump.items, max_blocks_128 + 1);
+    check_eq("bf16_dump_items_over_hip_limit.tiles", over_dump.tiles, max_blocks_128 + 1);
+    check_eq("bf16_dump_items_over_hip_limit.blocks", over_dump.blocks, 0);
+    auto over_dense = launch_shape(64, INT32_MAX, 1, 1, 32, 0, false, 128, 32, table_bytes(12, 1), false);
+    check_eq("bf16_dense_items_over_hip_limit.items", over_dense.items, max_blocks_128 + 1);
+    check_eq("bf16_dense_items_over_hip_limit.blocks", over_dense.blocks, 0);
+    auto over_routed = launch_shape(64, int(max_blocks_128 + 1), int(max_blocks_128 + 1), 1, 32, 16, false,
+                                    128, 32, table_bytes(12, 1), false);
+    check_eq("bf16_routed_items_over_hip_limit.items", over_routed.items, max_blocks_128 + 1);
+    check_eq("bf16_routed_items_over_hip_limit.blocks", over_routed.blocks, 0);
+    auto tail_at = launch_shape(INT32_MAX - 63, 1, 1, 1, 8, 0, false, 20'000'000, 1 << 20, table_bytes(12, 1), false);
+    check_eq("bf16_dense_tail_at_hip_limit.blocks", tail_at.blocks, max_blocks_128);
+    auto tail_over = launch_shape(INT32_MAX, 1, 1, 1, 8, 0, false, 20'000'000, 1 << 20, table_bytes(12, 1), false);
+    check_eq("bf16_dense_tail_over_hip_limit.blocks", tail_over.blocks, 20'000'000);
+    auto huge_wg = launch_shape(INT32_MAX, 1, 1, 1, 8, 0, false, 40'000'000, 1 << 20, table_bytes(12, 1), false);
+    check_eq("bf16_huge_workgroups_clamped.blocks", huge_wg.blocks, max_blocks_128);
 
     for (int p : {1, 2}) for (int m : {0, 1, 16, 17, 32, 33, 64, 128}) {
         int c = cap12(8, 12, p);
@@ -525,6 +550,47 @@ static void sums() {
     equal("token_sum", o.read(), {bf16(1.f), bf16(0.f)});
     check(sum_routes(r.ptr, s.ptr, o.ptr, 1, 3, 2, nullptr));
     equal("token_sum_shared", o.read(), {bf16(0.f), bf16(2.f)});
+    // Invariant check (already grid-stride on master): verify sum_kernel covers every element when clamped to 1 block.
+    constexpr int stride_tokens = 3, stride_top = 2, stride_width = 130;
+    std::vector<uint16_t> sr(stride_tokens * stride_top * stride_width), want(stride_tokens * stride_width);
+    for (int t = 0; t < stride_tokens; ++t) for (int c = 0; c < stride_width; ++c) {
+        float a = float((t * 17 + c) % 13 - 6) * 0.25f, b = float((t * 7 + c * 3) % 11 - 5) * 0.5f;
+        sr[(t * stride_top + 0) * stride_width + c] = bf16(a);
+        sr[(t * stride_top + 1) * stride_width + c] = bf16(b);
+        want[t * stride_width + c] = bf16(a + b);
+    }
+    Buffer<uint16_t> dsr(sr), dso(std::vector<uint16_t>(want.size(), 0xdead));
+    hipLaunchKernelGGL(sum_kernel, dim3(1), dim3(128), 0, nullptr,
+                       dsr.ptr, static_cast<const uint16_t*>(nullptr), dso.ptr,
+                       int64_t(want.size()), stride_top, stride_width);
+    check(hipGetLastError());
+    equal("token_sum_grid_stride", dso.read(), want);
+}
+
+static void refuse_grid_overflow() {
+    Buffer<int32_t> w(std::vector<int32_t>(32, 0)), perm({0}), rates({0, 1});
+    Buffer<int16_t> seed(std::vector<int16_t>(64, 0));
+    Buffer<int64_t> pos({0, 32});
+    Buffer<uint16_t> tab(std::vector<uint16_t>(1024, 0)), out(std::vector<uint16_t>(64 * 16, 0xdead));
+    Params p{};
+    p.words = w.ptr; p.kperm = perm.ptr; p.rate_offsets = rates.ptr; p.seeds = seed.ptr; p.expert_offsets = pos.ptr;
+    p.tables = tab.ptr; p.dump = out.ptr;
+    p.experts = p.table_experts = p.top_k = p.groups = 1; p.rows = 64; p.window = 10;
+    constexpr unsigned max_blocks = UINT32_MAX / 128u;
+    auto expect_invalid = [&](const char* label, LaunchShape bad) {
+        auto status = launch(p, 1, 1, true, nullptr, bad);
+        if (status != hipErrorInvalidConfiguration) {
+            if (status == hipSuccess) (void)hipDeviceSynchronize();
+            std::fprintf(stderr, "FAIL %s: got %s expected hipErrorInvalidConfiguration\n",
+                         label, hipGetErrorName(status));
+            std::exit(1);
+        }
+    };
+    expect_invalid("bf16_blocks_wrap_1", {1, 1, 128, 32, 1, 1, max_blocks + 2});
+    expect_invalid("bf16_blocks_wrap_0", {1, 1, 128, 32, 1, 1, max_blocks + 1});
+    expect_invalid("bf16_items_over_limit",
+                   launch_shape(64, 0, int(max_blocks + 1), 1, 1, 0, true, 128, 32, table_bytes(10, 1), gfx1151));
+    expect_invalid("bf16_items_gt_blocks", {1, 1, 128, 32, 2, 2, 1});
 }
 
 int main(int argc, char** argv) {
@@ -562,6 +628,7 @@ int main(int argc, char** argv) {
         exercise(12, 1, p, 1, 4, 0, false, true, INFINITY, 32, 256, 0, false, 0, 0, 2);
     signed_controls();
     sums();
+    refuse_grid_overflow();
     std::printf("PASS exact_comparisons=%zu banded_comparisons=%zu total_comparisons=%zu\n",
                 exact_comparisons, banded_comparisons, exact_comparisons + banded_comparisons);
 }

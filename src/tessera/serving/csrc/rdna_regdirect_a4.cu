@@ -557,7 +557,7 @@ inline hipError_t device_shape(int device, int window, int nt, int rows, int rou
         if (!fn) { status = hipErrorInvalidValue; return 0; }
         int& alu = info.alu[fn];
         if (!alu) {
-            status = hipOccupancyMaxActiveBlocksPerMultiprocessor(&alu, fn, 128, 0);
+            status = hipOccupancyMaxActiveBlocksPerMultiprocessor(&alu, fn, launch_threads, 0);
             if (status != hipSuccess) return 0;
         }
         int blocks = blocks_per_wgp(alu, info.lds_per_cu, int(dynamic_lds_bytes(window, nt, mt, dump)));
@@ -578,7 +578,10 @@ inline hipError_t launch(Params p, int projections, int tables, bool dump, hipSt
     if (token.out && (projections != 1 || tables != 1 || !p.prefix || !p.sorted || !p.offsets || !p.route_weight ||
                       p.top_k < 1 || p.routes % p.top_k || dump ||
                       (shape.splits > 1 ? !token.inverse : !p.out))) return hipErrorInvalidValue;
+    if (shape.tiles < 0) return hipErrorInvalidConfiguration;
     if (!shape.tiles) return hipSuccess;
+    if (!valid_producer_grid(shape.blocks, shape.splits)) return hipErrorInvalidConfiguration;
+    if (p.rows <= 0) return hipErrorInvalidValue;
     if (shape.splits > 1 && !p.partials) return hipErrorInvalidValue;
     const bool split_tokens = token.out && shape.splits > 1;
     const void* fn;
@@ -591,27 +594,32 @@ inline hipError_t launch(Params p, int projections, int tables, bool dump, hipSt
         fn = tile_kernel<DownPartials, 1>(p.window, shape.mt, false);
     } else fn = selected_kernel(p.window, projections, tables, shape.mt, dump);
     if (!fn) return hipErrorInvalidValue;
-    unsigned items = shape.tiles / ((p.rows - 1) / 64 + 1);
+    int64_t row_tiles = (int64_t(p.rows) - 1) / 64 + 1;
+    int64_t items64 = shape.tiles / row_tiles;
+    if (items64 <= 0 || items64 > INT32_MAX) return hipErrorInvalidConfiguration;
+    unsigned items = unsigned(items64);
     unsigned bytes = dynamic_lds_bytes(p.window, tables, shape.mt, dump);
     p.split_capacity = shape.split_capacity;
     p.wgps = shape.wgps;
     p.lds_bytes = int(bytes);
     void* args[] = {&p, &items};
-    auto status = hipLaunchKernel(fn, dim3(shape.blocks, shape.splits), dim3(128), args, bytes, stream);
+    auto status = hipLaunchKernel(fn, dim3(shape.blocks, shape.splits), dim3(launch_threads), args, bytes, stream);
     if (status == hipSuccess && token.out && !split_tokens)
         return sum_routes(p.out, token.shared, token.out, p.routes / p.top_k, p.top_k, p.rows, stream);
     if (status != hipSuccess || shape.splits == 1) return status;
-    unsigned chunks = (unsigned(p.rows) + 127) / 128;
-    auto blocks = int64_t(split_tokens ? p.routes / p.top_k : p.routes) * chunks;
-    dim3 grid(unsigned(blocks < INT32_MAX ? blocks : INT32_MAX));
-    auto reduce = [&](auto tag) {
+    unsigned chunks = reducer_chunks(p.rows);
+    int64_t reduce_items = split_tokens ? p.routes / p.top_k : p.routes;
+    auto reduce = [&](auto tag) -> hipError_t {
         constexpr int V = decltype(tag)::value;
+        constexpr unsigned threads = launch_threads / V;
+        unsigned grid_x = reducer_grid_x(p.rows, reduce_items, V);
+        if (!grid_x) return hipErrorInvalidConfiguration;
         const void* fn;
         if (split_tokens) fn = reinterpret_cast<const void*>(reduce_splits_token_sum<V>);
         else if (quant.codes) fn = reinterpret_cast<const void*>(reduce_splits_quant<V>);
         else fn = reinterpret_cast<const void*>(projections == 1 ? reduce_splits<1, V> : reduce_splits<2, V>);
         void* args[] = {&p, &shape.splits, &chunks, &token};
-        return hipLaunchKernel(fn, grid, dim3(128 / V), args, 0, stream);
+        return hipLaunchKernel(fn, dim3(grid_x), dim3(threads), args, 0, stream);
     };
     uintptr_t dest = quant.codes ? uintptr_t(quant.codes) : uintptr_t(split_tokens ? token.out : p.out);
     if (reducer_vec_width(p.rows, dest, uintptr_t(p.partials)) == 4) return reduce(std::integral_constant<int, 4>{});
@@ -631,9 +639,8 @@ __global__ void sum_kernel(const uint16_t* routed, const uint16_t* shared, uint1
 inline hipError_t sum_routes(const uint16_t* routed, const uint16_t* shared, uint16_t* out, int tokens,
                              int top_k, int width, hipStream_t stream) {
     int64_t count = int64_t(tokens) * width;
-    if (!count) return hipSuccess;
-    int64_t blocks = (count + 127) / 128;
-    hipLaunchKernelGGL(sum_kernel, dim3(unsigned(blocks < INT32_MAX ? blocks : INT32_MAX)), dim3(128),
+    if (count <= 0) return hipSuccess;
+    hipLaunchKernelGGL(sum_kernel, dim3(sum_routes_grid_x(count)), dim3(launch_threads),
                        0, stream, routed, shared, out, count, top_k, width);
     return hipGetLastError();
 }
@@ -751,6 +758,8 @@ void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at:
     // The BF16 producer sets the split order for both fused outputs.
     C10_HIP_CHECK(device_shape(out.device().index(), window, nt, rows, p.routes, e, proj, groups,
                                routed_bm, dump, shape));
+    TORCH_CHECK(!shape.tiles || valid_producer_grid(shape.blocks, shape.splits),
+                "RDNA W4A4 launch produced invalid grid blocks=", shape.blocks, " splits=", shape.splits);
     if (shape.splits > 1) {
         partials = at::empty({shape.splits, proj, p.routes, rows}, out.options().dtype(at::kFloat));
         p.partials = partials.mutable_data_ptr<float>();

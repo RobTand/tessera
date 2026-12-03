@@ -116,14 +116,26 @@ int main() {
     check_eq("a4_tiny.splits", tiny.splits, 32);
     check_eq("a4_tiny.blocks", tiny.blocks, 1);
 
-    // Dump grid overflow to persistent capacity grid.
+    // Dump grid overflow to persistent capacity grid at the HIP 32-bit work-item limit (UINT32_MAX / 128).
+    constexpr int64_t max_blocks_128 = int64_t(UINT32_MAX / 128u);
     auto dump_grid = [&](int experts, int rows) {
         return launch_shape(rows, 0, experts, 1, 8, 0, true, 20, 12, 1, true, occ(12, 12, 1, true));
     };
-    check_eq("a4_dump_max.blocks", dump_grid(INT32_MAX, 64).blocks, INT32_MAX);
+    check_eq("a4_dump_at_hip_limit.blocks", dump_grid(int(max_blocks_128), 64).blocks, max_blocks_128);
+    check_eq("a4_dump_over_hip_limit.blocks", dump_grid(int(max_blocks_128 + 1), 64).blocks, 20 * 12);
+    check_eq("a4_dump_three_experts.tiles", dump_grid(3, 11'184'811 * 64).tiles, max_blocks_128 + 2);
+    check_eq("a4_dump_three_experts.blocks", dump_grid(3, 11'184'811 * 64).blocks, 20 * 12);
+    check_eq("a4_dump_max.blocks", dump_grid(INT32_MAX, 64).blocks, 20 * 12);
     auto persistent = dump_grid(1 << 30, 128);
     check_eq("a4_dump_persist.tiles", persistent.tiles, int64_t(INT32_MAX) + 1);
     check_eq("a4_dump_persist.blocks", persistent.blocks, 20 * 12);
+    auto huge_cap = launch_shape(64, 0, int(max_blocks_128 + 1), 1, 8, 0, true, 1 << 24, 12, 1, true,
+                                 [](int) { return 4; });
+    check_eq("a4_huge_capacity_clamped.blocks", huge_cap.blocks, max_blocks_128);
+    auto huge_cap_over_int32 = launch_shape(128, 0, 1 << 30, 1, 8, 0, true, 1 << 24, 12, 1, true,
+                                            [](int) { return 4; });
+    check_eq("a4_huge_capacity_over_int32.tiles", huge_cap_over_int32.tiles, int64_t(INT32_MAX) + 1);
+    check_eq("a4_huge_capacity_over_int32.blocks", huge_cap_over_int32.blocks, max_blocks_128);
 
     for (int bm : {16, 32, 64}) {
         auto underfilled = launch_shape(66, 257, 1, 1, 35, bm, false, 32, 12, 1, false, occ(8, 12, 1));
@@ -683,6 +695,45 @@ static void sums() {
     equal("token_sum", o.read(), {bf16(1.f), bf16(0.f)});
     check(sum_routes(r.ptr, s.ptr, o.ptr, 1, 3, 2, nullptr));
     equal("token_sum_shared", o.read(), {bf16(0.f), bf16(2.f)});
+    // Invariant check (already grid-stride on master): verify sum_kernel covers every element when clamped to 1 block.
+    constexpr int stride_tokens = 3, stride_top = 2, stride_width = 130;
+    std::vector<uint16_t> sr(stride_tokens * stride_top * stride_width), want(stride_tokens * stride_width);
+    for (int t = 0; t < stride_tokens; ++t) for (int c = 0; c < stride_width; ++c) {
+        float a = float((t * 17 + c) % 13 - 6) * 0.25f, b = float((t * 7 + c * 3) % 11 - 5) * 0.5f;
+        sr[(t * stride_top + 0) * stride_width + c] = bf16(a);
+        sr[(t * stride_top + 1) * stride_width + c] = bf16(b);
+        want[t * stride_width + c] = bf16(a + b);
+    }
+    Buffer<uint16_t> dsr(sr), dso(std::vector<uint16_t>(want.size(), 0xdead));
+    hipLaunchKernelGGL(sum_kernel, dim3(1), dim3(128), 0, nullptr,
+                       dsr.ptr, static_cast<const uint16_t*>(nullptr), dso.ptr,
+                       int64_t(want.size()), stride_top, stride_width);
+    check(hipGetLastError());
+    equal("token_sum_grid_stride", dso.read(), want);
+}
+
+static void refuse_grid_overflow() {
+    Buffer<int32_t> w(std::vector<int32_t>(16, 0)), perm({0}), rates({0, 1});
+    Buffer<int16_t> seed(std::vector<int16_t>(16, 0));
+    Buffer<int64_t> pos({0, 16});
+    Buffer<uint8_t> tab(std::vector<uint8_t>(1024, 0)), out(std::vector<uint8_t>(64 * 16, 0xad));
+    Params p{};
+    p.words = w.ptr; p.kperm = perm.ptr; p.rate_offsets = rates.ptr; p.seeds = seed.ptr; p.expert_offsets = pos.ptr;
+    p.tables = tab.ptr; p.dump = out.ptr;
+    p.experts = p.table_experts = p.top_k = p.groups = 1; p.rows = 64; p.window = 10;
+    constexpr unsigned max_blocks = UINT32_MAX / 128u;
+    auto expect_invalid = [&](const char* label, LaunchShape bad) {
+        auto status = launch(p, 1, 1, true, nullptr, bad);
+        if (status != hipErrorInvalidConfiguration) {
+            if (status == hipSuccess) (void)hipDeviceSynchronize();
+            std::fprintf(stderr, "FAIL %s: got %s expected hipErrorInvalidConfiguration\n",
+                         label, hipGetErrorName(status));
+            std::exit(1);
+        }
+    };
+    expect_invalid("a4_blocks_wrap_1", {1, 1, 128, 32, 1, max_blocks + 2});
+    expect_invalid("a4_blocks_wrap_0", {1, 1, 128, 32, 1, max_blocks + 1});
+    expect_invalid("a4_blocks_zero", {1, 1, 128, 32, 1, 0});
 }
 
 int main() {
@@ -728,6 +779,7 @@ int main() {
     dense_mt4();
     dense_gate_quant_mt4();
     sums();
+    refuse_grid_overflow();
     for (int L : {10, 12, 14}) for (int planned : {1, 4}) {
         for (int m : {8, 33}) for (int e : {1, 4}) {
             for (int live = e == 1 ? planned : 1; live <= planned; live *= 2)
