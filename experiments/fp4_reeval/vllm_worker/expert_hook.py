@@ -10,7 +10,7 @@ import threading
 import torch
 from tessera.multi_term_nvfp4 import nvfp4_multi_term_routed_moe
 from tessera.serving import stock_nvfp4_t2
-from vllm.forward_context import get_forward_context
+from tessera.serving.padding_mask import local_t2_rows, runtime_padding_mask
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4a4_nvfp4 import (
     CompressedTensorsW4A4Nvfp4MoEMethod,
 )
@@ -88,10 +88,10 @@ def install(terms):
     def apply_t1(self, layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input):
         if shared_experts is not None:
             raise ValueError("T1 control requires separate routed experts")
-        pad = get_forward_context().is_padding
+        pad = runtime_padding_mask(x.shape[0], x.device, local_rows=local_t2_rows(self.moe))
         return nvfp4_multi_term_routed_moe(
             x, topk_ids, topk_weights, self.stock_t2.w13, self.stock_t2.w2, 1,
-            is_padding=None if pad is None else pad[:x.shape[0]], call_counter=self.stock_t2.calls)
+            is_padding=pad, call_counter=self.stock_t2.calls)
 
     @wraps(original)
     def loaded(self, layer):

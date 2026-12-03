@@ -1010,6 +1010,7 @@ ts_py_library(
         "//src/tessera:__init__",
         "//src/tessera:multi_term_nvfp4",
         "//src/tessera:serving/__init__",
+        "//src/tessera:serving/padding_mask",
         "//src/tessera:serving/stock_nvfp4_t2",
     ],
 )

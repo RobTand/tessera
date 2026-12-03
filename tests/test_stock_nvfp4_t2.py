@@ -7,11 +7,12 @@ import torch
 
 def test_entry_point_installs_stock_t2():
     import ast
-    import inspect
-    from tessera import serving
+    from pathlib import Path
     from tessera.serving import stock_nvfp4_t2
 
-    body = ast.parse(inspect.getsource(serving.register)).body[0].body
+    source = Path(__file__).resolve().parents[1] / "src/tessera/serving/__init__.py"
+    body = next(node.body for node in ast.parse(source.read_text()).body
+                if isinstance(node, ast.FunctionDef) and node.name == "register")
     # Both import and call must be unconditional.
     names = [a.asname or a.name for node in body if isinstance(node, ast.ImportFrom)
              and node.module == "stock_nvfp4_t2" for a in node.names if a.name == "install"]
@@ -204,3 +205,38 @@ def test_stock_runtime_padding(stock_interface, monkeypatch, device):
     else:
         assert torch.equal(served[~mask], expected[~mask])
         assert served[mask].count_nonzero() == 0
+
+
+@pytest.mark.parametrize("enabled, rows", [(False, 3), (True, 3), (True, 4)])
+def test_expert_hook_t1_padding(stock_interface, monkeypatch, enabled, rows):
+    import runpy
+    import sys
+    from tessera import multi_term_nvfp4
+    from tessera.serving import stock_nvfp4_t2 as adapter
+
+    Stock, layer, _, _ = stock_interface
+    x = torch.ones(3, 64)
+    mask = torch.ones(rows, dtype=torch.bool)
+    if enabled:
+        mask[1] = False
+    monkeypatch.setitem(sys.modules, "vllm", SimpleNamespace(envs=SimpleNamespace(VLLM_MOE_SKIP_PADDING=enabled)))
+    monkeypatch.setitem(sys.modules, "vllm.forward_context", SimpleNamespace(
+        get_forward_context=lambda: SimpleNamespace(is_padding=mask), is_forward_context_available=lambda: True))
+    monkeypatch.setitem(sys.modules, adapter._MODULES[0], SimpleNamespace(CompressedTensorsW4A4Nvfp4MoEMethod=Stock))
+    monkeypatch.setattr(adapter, "prepare", lambda *_: SimpleNamespace(w13=(x,), w2=(x,)))
+    monkeypatch.setattr(multi_term_nvfp4, "nvfp4_multi_term_routed_moe", lambda *args, is_padding, **kw: is_padding)
+    monkeypatch.delenv("TESSERA_EXP_COUNTER_SOCK", raising=False)
+    monkeypatch.delenv("TESSERA_EXP_COUNTER_FINAL", raising=False)
+    runpy.run_module("experiments.fp4_reeval.vllm_worker.expert_hook")["install"](1)
+    method = Stock()
+    method.moe = SimpleNamespace(dp_size=1, pcp_size=1, is_sequence_parallel=False)
+    method.process_weights_after_loading(layer)
+    if rows != len(x):
+        with pytest.raises(ValueError, match="is_padding"):
+            method.apply(layer, x, None, None, None, None)
+    else:
+        served = method.apply(layer, x, None, None, None, None)
+        if enabled:
+            assert torch.equal(served, mask)
+        else:
+            assert served is None
