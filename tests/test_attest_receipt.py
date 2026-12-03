@@ -19,7 +19,13 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
+import select
+import signal
+import subprocess
+import sys
+import time
 
 import pytest
 
@@ -278,19 +284,27 @@ def test_absent_power_is_a_field_and_never_an_exception():
 
 # --- receipts read from other tools ---------------------------------------
 
-def test_main_copies_committed_census_lane_and_runtime(tmp_path, monkeypatch):
+@pytest.mark.parametrize("rocprofiler", [None, "1"])
+def test_attestation_copies_committed_census_lane_and_runtime(tmp_path, monkeypatch, rocprofiler):
     """Exercise the CLI's key selection, not a separately supplied reads list."""
     census_path = ROOT / "experiments" / "results" / "glm53_x_stub_tp1_eager_census.json"
     data = census_path.read_bytes()
     census = json.loads(data)
     # Use the existing CPU-only identity stub without probing this host's device.
     identity = attest.probe_identity(_Torch())
-    monkeypatch.setattr(attest, "probe_identity", lambda: identity)
+    if rocprofiler is None:
+        monkeypatch.delenv("ROCPROFILER_REGISTER_ENABLED", raising=False)
+    else:
+        monkeypatch.setenv("ROCPROFILER_REGISTER_ENABLED", rocprofiler)
+    def probe_identity():
+        assert os.environ.get("ROCPROFILER_REGISTER_ENABLED") == ("0" if rocprofiler is None else rocprofiler)
+        return identity
+    monkeypatch.setattr(attest, "probe_identity", probe_identity)
     monkeypatch.setattr(attest, "versions_block", lambda identity: {})
     out = tmp_path / "attestation.json"
 
-    assert attest.main(["--out", str(out), "--no-power",
-                        "--census-receipt", str(census_path)]) == 0
+    args = attest._parse_args(["--out", str(out), "--no-power", "--census-receipt", str(census_path)])
+    assert attest._run_attestation(args, out) == 0
     receipt = json.loads(out.read_text(encoding="utf-8"))
     result = receipt["steps"][attest.STEP_ROUTE_CENSUS]
     assert result["status"] == attest.STATUS_RAN
@@ -299,6 +313,159 @@ def test_main_copies_committed_census_lane_and_runtime(tmp_path, monkeypatch):
     }
     assert result["receipt"] == str(census_path.resolve())
     assert result["sha256"] == hashlib.sha256(data).hexdigest()
+
+
+def test_cli_refuses_a_masked_probe_failure_with_a_prior_receipt(tmp_path):
+    out = tmp_path / "receipt.json"
+    (tmp_path / "torch.py").write_text(
+        "import atexit, os\n"
+        "from types import SimpleNamespace\n"
+        "version = SimpleNamespace(hip='7.13')\n"
+        "def properties(index):\n"
+        "    if os.environ['ROCPROFILER_REGISTER_ENABLED'] == '1':\n"
+        "        atexit.register(os._exit, 0)\n"
+        "    return SimpleNamespace(gcnArchName='gfx1201')\n"
+        "cuda = SimpleNamespace(is_available=lambda: True, get_device_properties=properties)\n"
+    )
+    env = dict(os.environ, ROCPROFILER_REGISTER_ENABLED="1",
+               PYTHONPATH=os.pathsep.join((str(tmp_path), os.environ.get("PYTHONPATH", ""))))
+    def execute(expected):
+        return subprocess.run([sys.executable, str(TOOL), "--out", str(out),
+                               "--expect-platform", expected, "--no-power"],
+                              env=env, capture_output=True, text=True, timeout=30)
+    control = execute("gfx1201")
+    assert control.returncode == 0, control.stderr
+    assert json.loads(out.read_text())["header"]["measured_platform"] == "gfx1201"
+    prior = _receipt()
+    assert prior["header"]["qualification"] == attest.QUALIFICATION_DEVICE
+    out.write_text(json.dumps(prior))
+    result = execute("gfx1151")
+    assert "this device reads 'gfx1201'" in result.stderr
+    assert result.returncode != 0
+    assert not out.exists()
+
+
+@pytest.mark.parametrize('boundary', ['before', 'after'])
+def test_attestation_signal_at_receipt_publish(tmp_path, monkeypatch, boundary):
+    (tmp_path / "torch.py").write_text(
+        "from types import SimpleNamespace\n"
+        "cuda = SimpleNamespace(is_available=lambda: False)\n")
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join((str(tmp_path), os.environ.get("PYTHONPATH", ""))))
+    out = tmp_path / "receipt.json"
+    original_loads, original_replace = json.loads, Path.replace
+    delivered = []
+
+    def interrupt():
+        delivered.append(boundary)
+        signal.raise_signal(signal.SIGTERM)
+
+    class Receipt(dict):
+        def __getitem__(self, key):
+            if key == 'problems':
+                interrupt()
+            return super().__getitem__(key)
+
+    def loads(data, **kwargs):
+        receipt = original_loads(data, **kwargs)
+        if boundary == 'before' and isinstance(receipt, dict) and receipt.get('schema') == attest.SCHEMA:
+            return Receipt(receipt)
+        return receipt
+
+    def replace(path, target):
+        destination = original_replace(path, target)
+        if boundary == 'after' and target == out:
+            interrupt()
+        return destination
+
+    monkeypatch.setattr(json, 'loads', loads)
+    monkeypatch.setattr(Path, 'replace', replace)
+    status = attest.main(["--out", str(out), "--no-power"])
+    assert delivered == [boundary]
+    if boundary == 'before':
+        assert status == 128 + signal.SIGTERM
+        assert not out.exists()
+    else:
+        assert status == 0
+        assert json.loads(out.read_text())['schema'] == attest.SCHEMA
+
+
+@pytest.mark.parametrize('stop', ['sigterm', 'stubborn-descendant', 'sigkill'])
+def test_cli_forwards_sigterm_and_removes_staging(tmp_path, stop):
+    ready, stopped = tmp_path / "ready.json", tmp_path / "stopped"
+    (tmp_path / "torch.py").write_text(
+        "import json, os, signal, subprocess, sys, time\n"
+        "from pathlib import Path\n"
+        "from types import SimpleNamespace\n"
+        "def stop(signum, frame):\n"
+        "    Path(os.environ['PROBE_STOPPED']).touch()\n"
+        "    raise SystemExit(128 + signum)\n"
+        "def probe():\n"
+        "    if 'PROBE_READY' not in os.environ:\n"
+        "        return False\n"
+        "    signal.signal(signal.SIGTERM, stop)\n"
+        "    ready = Path(os.environ['PROBE_READY'])\n"
+        "    staged = ready.with_suffix('.tmp')\n"
+        "    descendant = None\n"
+        "    if os.environ['PROBE_CASE'] == 'stubborn-descendant':\n"
+        "        marker = ready.with_suffix('.descendant')\n"
+        "        descendant = subprocess.Popen([sys.executable, '-c',\n"
+        "            'import signal,sys; from pathlib import Path; signal.signal(signal.SIGTERM, signal.SIG_IGN); '\n"
+        "            'Path(sys.argv[1]).touch(); signal.pause()', str(marker)])\n"
+        "        while not marker.exists():\n"
+        "            time.sleep(0.01)\n"
+        "    staged.write_text(json.dumps([os.getpid(), str(Path(sys.argv[2]).parent),\n"
+        "                                 descendant.pid if descendant else None]))\n"
+        "    staged.replace(ready)\n"
+        "    while True:\n"
+        "        signal.pause()\n"
+        "cuda = SimpleNamespace(is_available=probe)\n"
+    )
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join((str(tmp_path), os.environ.get("PYTHONPATH", ""))),
+               PROBE_READY=str(ready), PROBE_STOPPED=str(stopped), PROBE_CASE=stop)
+    out = tmp_path / "receipt.json"
+    command = [sys.executable, str(TOOL), "--out", str(out), "--no-power"]
+    parent = subprocess.Popen(command, env=env, stdout=subprocess.PIPE)
+    worker = descendant = None
+    try:
+        limit = time.monotonic() + 15
+        while not ready.exists():
+            assert parent.poll() is None and time.monotonic() < limit
+            time.sleep(0.01)
+        worker, staging, descendant = json.loads(ready.read_text())
+        assert Path(staging).is_dir()
+        if stop == 'sigkill':
+            parent.kill()
+            assert parent.wait(timeout=15) == -signal.SIGKILL
+            env.pop('PROBE_READY')
+            retry = subprocess.run(command, env=env, capture_output=True, text=True, timeout=15)
+            assert retry.returncode == 0, retry.stderr
+            assert json.loads(out.read_text())['schema'] == attest.SCHEMA
+            return
+        parent.terminate()
+        assert parent.wait(timeout=15) != 0
+        assert stopped.is_file()
+        with pytest.raises(ProcessLookupError):
+            os.kill(worker, 0)
+        assert not Path(staging).exists()
+        assert not out.exists()
+        assert select.select([parent.stdout], [], [], 2)[0], 'a descendant kept the output pipe open'
+        assert parent.stdout.read(1) == b''
+        descendant = None
+    finally:
+        if parent.poll() is None:
+            parent.kill()
+            parent.wait(timeout=15)
+        if worker is not None and not stopped.is_file():
+            try:
+                os.kill(worker, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        if descendant is not None:
+            try:
+                os.kill(descendant, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        parent.stdout.close()
 
 
 @pytest.mark.parametrize("kind,reads", [

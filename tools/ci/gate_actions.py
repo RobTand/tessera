@@ -9,6 +9,14 @@ from pathlib import Path
 import shutil
 import sys
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'src'))
+from tessera._dev.pytest_population import has_test_failures, is_controller, require_population
+
+
+def _record_status(record, field):
+    evidence = record.get(field)
+    return evidence.get('status') if isinstance(evidence, dict) else None
+
 
 def _verdict(plan, files, record, lane):
     if not isinstance(record, dict) or record.get('lane') != lane:
@@ -21,7 +29,10 @@ def _verdict(plan, files, record, lane):
             any(not isinstance(path, str) for path in record['files']) or
             sorted(record['files']) != sorted(files)):
         return None
-    if record.get('verdict') == 'fail' and record.get('boundary', {}).get('status') == 'fail':
+    surface = record.get('surface')
+    if is_controller(surface) and has_test_failures(surface):
+        return 'fail'
+    if record.get('verdict') == 'fail' and _record_status(record, 'boundary') == 'fail':
         return 'fail'
     code = record.get('pytest_exit_code')
     budget = record.get('budget')
@@ -35,14 +46,19 @@ def _verdict(plan, files, record, lane):
         return None
     if verdict == 'fail':
         return 'fail'
-    if verdict == 'pass' and code in (0, 5) and isinstance(budget, dict) and budget.get('status') == 'pass':
-        surface = record.get('surface', {})
-        boundary_ok = lane != 'bytes' or record.get('boundary', {}).get('status') == 'pass'
+    actual = record.get('pytest_session_exit_code')
+    if (verdict == 'pass' and code in (0, 5) and type(actual) is int and actual == code
+            and isinstance(budget, dict) and budget.get('status') == 'pass'):
+        try:
+            require_population(surface)
+        except ValueError:
+            return None
+        boundary_ok = lane != 'bytes' or _record_status(record, 'boundary') == 'pass'
+        device, cuda = surface.get('device'), surface.get('cuda_surface')
         torch_ok = lane != 'torch' or (surface.get('not_collected') == [] and
-                                       surface.get('device', '').startswith('torch '))
-        if (surface.get('role') == 'population' and surface.get('cuda') is False and
-                surface.get('cuda_surface', {}).get('executed') == 0 and boundary_ok and torch_ok and
-                record.get('collection', {}).get('status') == 'pass'):
+                                       isinstance(device, str) and device.startswith('torch '))
+        if (surface.get('cuda') is False and isinstance(cuda, dict) and cuda.get('executed') == 0
+                and boundary_ok and torch_ok and _record_status(record, 'collection') == 'pass'):
             return 'pass'
     return None
 
@@ -74,9 +90,15 @@ def assess_attempts(plan, assignments, attempts):
             effective[index] = attempt
             if verdict == 'fail':
                 failed.append(index)
-    warnings = [dict(warning, lane=attempts[attempt][index]['lane'])
-                for index, attempt in effective.items()
-                for warning in attempts[attempt][index].get('budget_warnings', [])]
+    warnings = []
+    for index, attempt in effective.items():
+        row = attempts[attempt][index]
+        entries = row.get('budget_warnings')
+        if isinstance(entries, list):
+            warnings.extend(dict(warning, lane=row['lane']) for warning in entries
+                            if isinstance(warning, dict) and isinstance(warning.get('nodeid'), str)
+                            and all(type(warning.get(key)) in (int, float)
+                                    for key in ('seconds', 'budget_seconds')))
     return {'schema': 'tessera.gate_aggregate.v2', 'budget_warnings': warnings,
             'retry_indices': sorted(retry),
             'failed_indices': sorted(failed), 'missing_indices': sorted(missing),
@@ -124,6 +146,7 @@ def main(argv=None):
     parser.add_argument('--effective-output', type=Path)
     parser.add_argument('--summary', type=Path)
     args = parser.parse_args(argv)
+    exit_code = 75
     try:
         plan = json.loads(args.plan.read_text())
         matrix = json.loads(args.matrix.read_text())
@@ -141,6 +164,9 @@ def main(argv=None):
             print('retry=' + str(bool(include)).lower())
             print('matrix=' + json.dumps(output, separators=(',', ':')))
             return 0
+        exit_code = result['exit_code']
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(json.dumps(result, indent=2) + '\n')
         if args.effective_output:
             for index, attempt in result['effective_attempts'].items():
                 source = args.artifacts / f'{args.prefix}-a{attempt}-{index}'
@@ -149,12 +175,13 @@ def main(argv=None):
                 for name in ('result.json', 'junit.xml', 'surface.json'):
                     if (source / name).is_file():
                         shutil.copyfile(source / name, target / name)
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(json.dumps(result, indent=2) + '\n')
-        marker = {0: 'GATE_PASS', 1: 'GATE_TEST_FAILURE', 75: 'NO_VERDICT'}[result['exit_code']]
+        marker = {0: 'GATE_PASS', 1: 'GATE_TEST_FAILURE', 75: 'NO_VERDICT'}[exit_code]
         message = f"{marker}: failed shards {result['failed_indices']}; missing verdicts {result['missing_indices']}"
         records = [attempts[attempt][index] for index, attempt in result['effective_attempts'].items()]
-        population = population_summary(records)
+        try:
+            population = population_summary(records)
+        except (AttributeError, KeyError, TypeError, ValueError) as error:
+            population = f'Population summary unavailable: {error}'
         warnings = '\n'.join(
             f"BUDGET_WARNING: {row['nodeid']}: {row['seconds']:.3f}s > "
             f"{row['budget_seconds']:.3f}s policy ({row['lane']})"
@@ -166,10 +193,11 @@ def main(argv=None):
         if args.summary:
             with args.summary.open('a') as handle:
                 handle.write('## Gate verdict\n\n' + message + '\n\n```text\n' + population + '\n' + warnings + '\n```\n')
-        return result['exit_code']
+        return exit_code
     except (OSError, ValueError, KeyError, TypeError) as error:
-        print('NO_VERDICT: ' + str(error), file=sys.stderr)
-        return 75
+        print(('GATE_TEST_FAILURE' if exit_code == 1 else 'NO_VERDICT') + ': ' + str(error),
+              file=sys.stderr)
+        return 1 if exit_code == 1 else 75
 
 
 if __name__ == '__main__':
