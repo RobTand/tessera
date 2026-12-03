@@ -408,23 +408,29 @@ def test_a_mixed_rate_stack_is_priced_with_the_fused_lane_tables(monkeypatch):
         family, EXPERTS, layouts, expert_classes=metadata["expert_classes"], native_library=library) == priced
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture(scope="module", params=[(None, "e4m3mma"), ("sm_86", "e4m3"), ("sm_121", "e4m3mma")])
 def exported(tmp_path_factory, request):
     """Export real E4M3 wires for two experts with native-valid TP2 cuts."""
+    target, library = request.param
     base = tmp_path_factory.getbasetemp()
-    out = (base.parent if hasattr(request.config, "workerinput") else base) / "routed-pricing"
+    out = (base.parent if hasattr(request.config, "workerinput") else base) / f"routed-pricing-{target}"
     tensors = moe_write._checkpoint(experts=EXPERTS, inter=INTER)
     config = moe_write._config()
     config["text_config"].update(n_routed_experts=EXPERTS, moe_intermediate_size=INTER, num_nextn_predict_layers=1)
     with out.with_suffix(".lock").open("a") as lock, pytest.MonkeyPatch.context() as monkeypatch:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if not out.exists():
-            monkeypatch.setenv(routed_fused.ENV_E4M3_MMA, "e4m3")
+            monkeypatch.delenv(routed_fused.ENV_E4M3_MMA, raising=False)
             monkeypatch.setattr(export, "encode_linear_planes", partial(export.encode_linear_planes, scale_refit=0))
             moe_write._export(tmp_path_factory.mktemp("routed-pricing"), monkeypatch,
                               tensors, {STACK: {"grid": "E4M3", "q256": 1024}}, "--device", "cpu",
-                              "--fit-tp-size", str(FIT_TP), config=config).rename(out)
+                              "--fit-tp-size", str(FIT_TP), *(["--target-platform", target] if target else []),
+                              config=config).rename(out)
     manifest = json.loads((out / "tessera_serving_manifest.json").read_text())
+    assert manifest.get("target_platform") == target
+    assert manifest["modules"][STACK]["native_library"] == library
+    groups = json.loads((out / "config.json").read_text())["quantization_config"]["config_groups"]
+    assert next(g["scheme"] for g in groups.values() if STACK in g["targets"])["native_library"] == library
     with safetensors_torch.safe_open(str(out / "model.safetensors"), framework="pt") as handle:
         wires = {key: handle.get_tensor(key).numpy().tobytes()
                  for key in handle.keys() if key.startswith(STACK) and key.endswith(".wire")}
@@ -454,7 +460,7 @@ def test_routed_stack_bytes_are_the_native_owner_allocation(exported, anchor, mo
     units = {key: _unit("e4m3", rows, rates, bits) for key, (rows, _c, rates, bits) in layouts.items()}
     metadata = {key: record[key] for key in ("expert_ids", "expert_classes")}
     library = record["native_library"]
-    monkeypatch.setenv(routed_fused.ENV_E4M3_MMA, "e4m3")
+    monkeypatch.setenv(routed_fused.ENV_E4M3_MMA, "f16" if library == "e4m3" else "e4m3")
     if anchor == "runtime":
         actual = _native_runtime_bytes("e4m3", units, EXPERTS, metadata, library)
     else:
@@ -476,7 +482,7 @@ def test_mtp_duplicate_is_its_own_line_item_and_the_total_is_the_sum(exported, a
     record = manifest["modules"][STACK]
     metadata = {key: record[key] for key in ("expert_ids", "expert_classes")}
     library = record["native_library"]
-    monkeypatch.setenv(routed_fused.ENV_E4M3_MMA, "e4m3")
+    monkeypatch.setenv(routed_fused.ENV_E4M3_MMA, "f16" if library == "e4m3" else "e4m3")
     block = manifest["totals"]["per_rank"]
     assert block["tp_size"] == FIT_TP and block["mtp_draft_layers"] == 1
     assert [row["rank"] for row in block["ranks"]] == list(range(FIT_TP))

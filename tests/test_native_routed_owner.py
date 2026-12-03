@@ -44,7 +44,7 @@ def native_constructor(monkeypatch):
     # Isolate ownership construction while exercising actual lookup/descriptor
     # composition and native views. CUDA/device/toolchain admission is separate.
     monkeypatch.setattr(rf, 'fused_routed_window_supported', lambda *args: None)
-    monkeypatch.setattr(rf, 'library_for', lambda family: 'e4m3mma')
+    monkeypatch.setattr(rf, 'library_for', lambda family, *, token=None: 'e4m3mma')
     monkeypatch.setattr(rf, '_ext', lambda library: object())
     monkeypatch.setattr(rf, "_make_dispatch_resources", lambda device, kernel: rf._DispatchResources(
         (object(), object()), object(), (object(), object()),
@@ -167,7 +167,7 @@ def test_owner_bytes_charge_selected_storage_once_and_include_counters(
         roles = [dataclasses.replace(role, family='value', table_all=torch.zeros(role.experts, rf.TABLE_ENTRIES, dtype=torch.bfloat16),
         codes_all=torch.empty(0, dtype=torch.uint8),
         native_all=torch.empty(0, dtype=torch.uint8)) for role in roles]
-    monkeypatch.setattr(rf, 'library_for', lambda family: library)
+    monkeypatch.setattr(rf, 'library_for', lambda family, *, token=None: library)
     packed = nwm.PackedWindowMoeBundles(*roles, family=family, expert_classes=[{"start": 0, "end": 2, "q256": {"w13": [1024, 1024], "w2": [1024]}}])
     adapter = packed.adapter()
     expected_dtype = torch.uint8 if library == 'e4m3mma' else torch.int16

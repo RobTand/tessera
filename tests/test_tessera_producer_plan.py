@@ -21,7 +21,7 @@ def _producer_stubs() -> tuple[ModuleType, ModuleType]:
     geometry = ModuleType("tessera.export_serving")
     geometry.__dict__.update(
         quantizable=lambda src: ([], {}, {}, {}),
-        project_expert_plan=lambda *args: {"projection": "control"},
+        project_expert_plan=lambda *args, target_platform=None: {"projection": "control"},
     )
     manifest = ModuleType("tessera.cached_unit")
     manifest.__dict__["read_manifest"] = lambda path: {}

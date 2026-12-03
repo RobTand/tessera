@@ -322,7 +322,8 @@ def test_partitioned_expert_wires_equal_one_process_export(tmp_path, monkeypatch
         "text_config": {"hidden_size": 128, "moe_intermediate_size": 128, "n_routed_experts": 1}}))
     plan = tmp_path / "plan.json"
     plan.write_text(json.dumps({stack: {"grid": "E4M3", "q256": 896} for stack in stacks}))
-    common = ["--grid", "E4M3", "--q256", "1024", "--device", "cpu", "--plan-json", str(plan)]
+    monkeypatch.delenv("TESSERA_FUSED_E4M3_MMA", raising=False)
+    common = ["--target-platform", "sm_86", "--grid", "E4M3", "--q256", "1024", "--device", "cpu", "--plan-json", str(plan)]
     encode = import_module("tessera.encode")
     building = import_module("tessera.fixture_build").building
     solve = encode._viterbi_window_cpu
@@ -352,6 +353,8 @@ def test_partitioned_expert_wires_equal_one_process_export(tmp_path, monkeypatch
         paths.append(out)
     merged = tmp_path / "merged"
     manifest = parts.merge_serving_parts(paths, merged, source)
+    assert manifest["target_platform"] == "sm_86"
+    assert manifest["export_identity"]["options"]["native_libraries"] == dict.fromkeys(stacks, "e4m3")
     whole = tmp_path / "whole"
     monkeypatch.setattr("sys.argv", ["export", str(source), str(whole), *common])
     exporter.main()
@@ -867,3 +870,49 @@ def test_resident_pricing_requires_a_supported_backend(price, args, layout, expe
         with pytest.raises(ValueError, match=rf"backend {backend!r}.*cuda"):
             price(*args, **layout, backend=backend)
     assert price(*args, **layout, backend="cuda") == expected
+
+
+@pytest.mark.parametrize("carrier,reason", [
+    ("target_platform", "target_platform disagrees with sealed export identity"),
+    ("scheme", "native_library disagrees with manifest"),
+    ("manifest", "native_library disagrees with manifest"),
+    ("wrong_price", "native_library disagrees with sealed export identity"),
+    ("missing_stack", "native_library disagrees with sealed export identity"),
+    ("invalid_map", "native_library disagrees with sealed export identity"),
+    ("missing_scheme_price", "native_library disagrees with sealed export identity"),
+    ("missing_manifest_price", "native_library disagrees with sealed export identity"),
+])
+def test_partition_merge_refuses_different_native_library_prices(tmp_path, carrier, reason):
+    source, paths, plan = _moe_plan_parts(tmp_path)
+    libraries = dict.fromkeys(plan, "e4m3mma")
+    last = list(plan)[-1]
+    if carrier == "wrong_price":
+        libraries[last] = "e4m3"
+    elif carrier == "missing_stack":
+        del libraries[last]
+    for rank, (stack, path) in enumerate(zip(plan, paths)):
+        manifest_path = path / "tessera_serving_manifest.json"
+        manifest = json.loads(manifest_path.read_text())
+        options = manifest["export_partition"]["identity"]["options"]
+        options["target_platform"] = manifest["target_platform"] = "sm_121"
+        options["native_libraries"] = [] if carrier == "invalid_map" else libraries
+        module = manifest["modules"][stack]
+        config_path = path / "tessera_part_config.json"
+        config = json.loads(config_path.read_text())
+        scheme = config["quantization_config"]["config_groups"][f"stack{rank}"]["scheme"]
+        scheme["native_library"] = module["native_library"] = "e4m3mma"
+        if stack == last:
+            if carrier == "target_platform":
+                manifest["target_platform"] = "sm_86"
+            elif carrier == "scheme":
+                scheme["native_library"] = "e4m3"
+            elif carrier == "manifest":
+                module["native_library"] = "e4m3"
+            elif carrier == "missing_scheme_price":
+                del scheme["native_library"]
+            elif carrier == "missing_manifest_price":
+                del module["native_library"]
+        config_path.write_text(json.dumps(config))
+        manifest_path.write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match=reason):
+        parts.merge_serving_parts(paths, tmp_path / "merged", source)

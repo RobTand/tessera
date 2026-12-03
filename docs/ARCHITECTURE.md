@@ -96,8 +96,23 @@ Each `perm` entry must be in `[0, cols)`.
 
 Re-stamped 2026-12-01 for Ampere window dispatch and mHC build targets.
 
-On Ampere, routed and dense E4M3 window kernels widen E4M3FN operands to FP16 before MMA. Automatic selection uses native E4M3 MMA from sm_89. Block-scaled E2M1 requires sm_120a or sm_121a. Offline export uses the native E4M3 MMA price by default. Set `TESSERA_FUSED_E4M3_MMA=f16` at export to price the widened tables for Ampere.
+On Ampere, routed and dense E4M3 window kernels widen E4M3FN operands to FP16 before MMA. Automatic selection uses native E4M3 MMA from sm_89. Block-scaled E2M1 requires sm_120a or sm_121a.
 The mHC loader targets the active CUDA device from sm_80 and keeps the sm_121a target on GB10.
+
+Re-stamped 2026-12-03 for routed native library pricing ([issue 1933](https://github.com/RobTand/tessera/issues/1933)).
+
+Offline export uses the native E4M3 MMA price by default.
+Use `--target-platform sm_86` to price two-byte routed lookup tables for Ampere.
+With automatic selection, `--target-platform sm_121` prices one-byte tables.
+The producer plan accepts the same target. The exporter records an explicit target in the manifest.
+
+Each FP8 or BF16 routed stack records its priced `native_library` in the manifest and the serving scheme.
+Partition identities bind the target and each stack's library before workers split the layers.
+The loader checks the device library before decoding the first wire and before building the native tables.
+A mismatch stops the load.
+
+Legacy FP8 schemes without a library require the one-byte `e4m3mma` reader.
+Set `TESSERA_FUSED_E4M3_MMA=f16` at export and load to select the two-byte `e4m3` reader explicitly.
 
 Re-stamped 2026-11-17T12:42:09Z for retained native library loading.
 `TESSERA_LOAD_BUILT` names a build.json directory. Unset preserves native JIT.

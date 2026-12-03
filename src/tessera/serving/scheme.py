@@ -68,7 +68,7 @@ from ..grammar import require_column_groups
 
 from ..metadata import (
     ACTIVATION_OPERATORS, BF16_ACTIVATION_CONTRACT, FP8_ACTIVATION_CONTRACT, FP8_T2, NVFP4_ACTIVATION_CONTRACT, NVFP4_T2,
-    TESSERA_FAMILIES, decide_lane_requirements, module_activation_contract,
+    TESSERA_FAMILIES, decide_lane_requirements, module_activation_contract, routed_native_library,
 )
 from .dispatch_spec import (
     A4_DENSE_GEMM_SYMBOL, A4_GROUPED_GEMM_SYMBOL,
@@ -913,6 +913,7 @@ def validate_tessera_moe_scheme(scheme: Mapping, target: str) -> dict:
     if family not in TESSERA_FAMILIES:
         raise ValueError(
             f"tessera target {target!r}: family must be one of {TESSERA_FAMILIES}, got {family!r}")
+    library = routed_native_library(family, scheme, target)
     source_layout = scheme.get("source_layout", MOE_SOURCE_UNPACKED)
     if source_layout not in MOE_SOURCE_LAYOUTS:
         raise ValueError(
@@ -993,7 +994,7 @@ def validate_tessera_moe_scheme(scheme: Mapping, target: str) -> dict:
     return {
         "family": family, "structure": STRUCTURE_ROUTED_MOE, "experts": experts,
         **metadata, "activation_contract": operator,
-        "source_layout": source_layout,
+        "source_layout": source_layout, "native_library": library,
         "grid": declared_groups["w13"]["grid"], "body": declared_groups["w13"]["body"],
         "plane": declared_groups["w13"]["plane"],
         "hidden_size": declared_groups["w13"]["columns"],

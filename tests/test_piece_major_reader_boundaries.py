@@ -159,21 +159,21 @@ def e2m1_bundle():
 
 
 
-def intake(family):
+def intake(family, library=None):
     from tessera.serving import moe_route as mr
     from tessera.serving.scheme import TESSERA_BF16, TESSERA_FP8
     name = TESSERA_BF16 if family == "value" else TESSERA_FP8
-    def group(roles):
-        return dict(family=name, grid="BF16" if family == "value" else "E4M3",
-                    body="WINDOW", plane="CHANNEL", columns=128,
-                    rows=sum(n for _, n in roles), roles=roles,
-                    role_q256=[1024] * len(roles), wire_stride=4)
-    declared = dict(family=name, experts=2, hidden_size=128, intermediate_size=128,
-                    expert_ids=[0, 1], expert_classes=[{'start': 0, 'end': 2,
-                        'q256': {'w13': [1024, 1024], 'w2': [1024]}}],
-                    groups=dict(w13=group([("gate", 128), ("up", 128)]),
-                                w2=group([("down", 128)])))
-    return mr._RankLocalPackedIntake(declared, "layer45" if family == "value" else "layer10",
+    def group(*roles):
+        return dict(columns=128, rows=128 * len(roles), roles=[[r, 128] for r in roles],
+                    q256=1024, wire_stride=4)
+    scheme = dict(family=name, grid="BF16" if family == "value" else "E4M3",
+                  body="WINDOW", plane="CHANNEL", experts=2, expert_ids=[0, 1],
+                  expert_classes=[{'start': 0, 'end': 2, 'q256': {'w13': [1024, 1024], 'w2': [1024]}}],
+                  groups=dict(w13=group("gate_proj", "up_proj"), w2=group("down_proj")))
+    if library is not None:
+        scheme["native_library"] = library
+    target = "layer45" if family == "value" else "layer10"
+    return mr._RankLocalPackedIntake(mr.validate_tessera_moe_scheme(scheme, target), target,
                                      torch.device("cuda"), 0, 1)
 
 
@@ -199,7 +199,7 @@ def test_actual_intake_finish_and_history(monkeypatch, family, optin, mma, expec
         return role["roles"][0][0], u
     monkeypatch.setattr(mr, "_compact_expert_units", repack)
     monkeypatch.setattr(rf, "_ext", bomb)
-    owner = intake(family)
+    owner = intake(family, "e4m3" if family == "e4m3" and mma in ("auto", "f16") else None)
     load_device = torch.device("cuda:1" if mma == "auto" else "cuda")
     if mma == "auto":
         monkeypatch.setattr(torch.cuda, "get_device_capability",
@@ -227,7 +227,7 @@ def test_actual_intake_finish_and_history(monkeypatch, family, optin, mma, expec
     want = u.rep.words if expected == LEGACY else u.rep.with_word_layout(PM).words
     for role in ("gate", "up", "down"):
         b = getattr(bundles, role)
-        assert b.word_layout == expected and b.words_all.data_ptr() == pointers[role]
+        assert b.word_layout == expected and b.words_all.data_ptr() == pointers[role + "_proj"]
         assert torch.equal(b.words_all, want.expand(2, -1))
         assert torch.equal(b.init_all, u.permuted_start_state().expand(2, -1))
         assert torch.equal(b.has_init, torch.ones(2, dtype=torch.int32))
@@ -238,3 +238,22 @@ def test_cpu_load_refuses_before_repacking(monkeypatch):
     monkeypatch.setattr(mr, "_compact_expert_units", bomb)
     with pytest.raises(ValueError, match="requires a CUDA load device"):
         intake("e4m3").load("w13", 0, 0, torch.zeros(4, dtype=torch.uint8), device="cpu")
+
+
+@pytest.mark.parametrize("declared", [None, "e4m3mma"])
+def test_ampere_load_refuses_unpriced_widening(monkeypatch, declared):
+    from tessera.serving import moe_route as mr
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (8, 6))
+    monkeypatch.setattr(mr, "_compact_expert_units", bomb)
+    monkeypatch.setenv(mr.ENV_PIECE_MAJOR, "0")
+    owner = intake("e4m3", declared)
+    with pytest.raises(ValueError, match="layer10.*native_library.*e4m3mma.*1-byte.*e4m3.*2-byte.*--target-platform sm_86"):
+        owner.load("w13", 0, 0, torch.zeros(4, dtype=torch.uint8), device="cuda")
+
+
+def test_cpu_library_refusal_names_device_and_setting():
+    with pytest.raises(ValueError, match=r"cpu with TESSERA_FUSED_E4M3_MMA=auto") as error:
+        rf.library_for_device("e4m3", torch.device("cpu"), target="layer10", native_library="e4m3")
+    assert "--target-platform" not in str(error.value)
+    assert "None" not in str(error.value)

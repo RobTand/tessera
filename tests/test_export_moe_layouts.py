@@ -197,6 +197,14 @@ def test_lfm_expert_spellings_form_one_canonical_runtime_stack(tmp_path, monkeyp
         stack, stacks[stack], export.grid_for("E4M3"), 1024, config=config
     )
     assert planned["native_library"] == "e4m3mma"
+    for token in ("ampere", "sm_"):
+        with pytest.raises(ValueError, match="platform token"):
+            export.plan_expert_stack(stack, stacks[stack], export.grid_for("E4M3"), 1024,
+                                     config=config, target_platform=token)
+    monkeypatch.setenv("TESSERA_FUSED_E4M3_MMA", "e4m3")
+    with pytest.raises(SystemExit, match="sm_89.*sm_86"):
+        export.plan_expert_stack(stack, stacks[stack], export.grid_for("E4M3"), 1024,
+                                 config=config, target_platform="sm_86")
     by_role = {unit["projection"]: unit for unit in planned["units"]
                if unit["expert"] == 0}
     assert by_role["gate_proj"]["wire"].endswith(".0.w1.wire")
@@ -867,3 +875,15 @@ def test_sorted_storage_keeps_packed_source_slices_global(layout):
         assert torch.equal(matrix, expected)
         assert unit["wire"] == f"{stack}.{storage}.{unit['projection']}.wire"
 
+def test_expert_plan_names_stack_for_invalid_mma_setting(monkeypatch):
+    tensors, config = _lfm_checkpoint()
+    shapes = {name: tuple(t.shape) for name, t in tensors.items() if export.ROUTED_EXPERT_2D.fullmatch(name)}
+    stack, experts = next(iter(export.expert_stacks(shapes).items()))
+    monkeypatch.setenv("TESSERA_FUSED_E4M3_MMA", "bogus")
+    with pytest.raises(SystemExit, match=rf"{stack}: TESSERA_FUSED_E4M3_MMA='bogus'"):
+        export.plan_expert_stack(stack, experts, export.grid_for("E4M3"), 1024, config=config)
+
+
+def test_empty_expert_projection_still_validates_target_platform():
+    with pytest.raises(ValueError, match="platform token"):
+        export.project_expert_plan({}, {}, {}, target_platform="ampere")

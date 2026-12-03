@@ -526,6 +526,8 @@ class PackedWindowMoeBundles:
     down: PreparedGroupedWindowGemm
     family: str
     expert_classes: list
+    native_library: str | None = None
+    target: str | None = None
 
     def __post_init__(self):
         from .expert_classes import normalize_expert_classes
@@ -600,7 +602,7 @@ class PackedWindowMoeBundles:
         from .routed_fused import FusedRoutedWindowMoE
 
         built = FusedRoutedWindowMoE.from_bundles(self.gate, self.up, self.down,
-            expert_classes=self.expert_classes, activation="silu")
+            expert_classes=self.expert_classes, native_library=self.native_library, target=self.target)
         object.__setattr__(self, "_adapter", built)
         return built
 

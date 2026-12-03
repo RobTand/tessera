@@ -642,6 +642,17 @@ ROUTES: dict[str, dict] = {
 TESSERA_FAMILIES = tuple(ROUTES)
 
 
+def routed_native_library(family: str, fields: Mapping, target: str) -> str | None:
+    """A missing library uses the historical offline table price for this family."""
+    libraries = {TESSERA_FP8: ("e4m3mma", "e4m3"), TESSERA_BF16: ("value",), TESSERA_NVFP4: (None,)}[family]
+    library = fields.get("native_library")
+    if library is None:
+        return libraries[0]
+    if library not in libraries:
+        raise ValueError(f"{target}: {family} cannot serve native_library={library!r}")
+    return library
+
+
 def module_activation_contract(family: str, fields: Mapping, target: str) -> str:
     """Resolve a legacy omission and require a compatible operator."""
     if family not in ROUTES:

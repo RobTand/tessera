@@ -311,7 +311,7 @@ def _cpu_load_entry(monkeypatch, flag, mode, vllm_mode, fused=False):
         from tessera import routed_fused
         monkeypatch.setattr(routed_fused, "fused_dense_window_supported", lambda bundle: None)
         monkeypatch.setattr(routed_fused, "_ext", lambda library: None)
-        monkeypatch.setattr(routed_fused, "library_for", lambda family: "e4m3mma")
+        monkeypatch.setattr(routed_fused, "library_for", lambda family, *, token=None: "e4m3mma")
         fused_roles = [routed_fused.prepare_dense_role(bundle)]
     native = PreparedDenseNativeModule(
         [SimpleNamespace(name="weight", rows=bundle.rows, bundle=bundle)],
