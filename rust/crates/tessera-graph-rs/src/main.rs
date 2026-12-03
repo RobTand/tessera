@@ -80,8 +80,16 @@ fn run(args: &[String]) -> Result<Value> {
     }
 }
 
+/// The arguments as text, or None when one is not UTF-8.
+fn utf8_args(args: impl Iterator<Item = std::ffi::OsString>) -> Option<Vec<String>> {
+    args.map(|arg| arg.into_string().ok()).collect()
+}
+
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Some(args) = utf8_args(std::env::args_os().skip(1)) else {
+        eprintln!("tessera-graph-rs: an argument is not UTF-8; this request is malformed");
+        return ExitCode::from(2);
+    };
     let pool = rayon::ThreadPoolBuilder::new()
         .stack_size(256 << 20)
         .build();
@@ -100,5 +108,24 @@ fn main() -> ExitCode {
             eprintln!("tessera-graph-rs: {error:#}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::ffi::OsStringExt;
+
+    #[test]
+    fn an_argument_that_is_not_utf8_is_refused_not_a_panic() {
+        let bad = [
+            std::ffi::OsString::from("measure"),
+            std::ffi::OsString::from_vec(vec![0xff]),
+        ];
+        assert!(utf8_args(bad.into_iter()).is_none());
+        assert_eq!(
+            utf8_args([std::ffi::OsString::from("measure")].into_iter()),
+            Some(vec!["measure".to_string()])
+        );
     }
 }

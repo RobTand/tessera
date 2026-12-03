@@ -425,3 +425,7 @@ def test_rust_parses_this_tree_as_cpython_does(tools, rust):
     assert trees.keys() == {path for path in files if path.endswith('.py')}
     assert [path for path, dump in trees.items() if dump != _ast_dump((ROOT / path).read_text())] == []
 
+def test_a_command_that_is_not_utf8_is_a_malformed_request(tools, rust, tmp_path):
+    with pytest.raises(tools.graph_rs.GraphRsError, match='exited 2: tessera-graph-rs: '):
+        tools.graph_rs.run(rust, b'\xff', tmp_path, [])
+
