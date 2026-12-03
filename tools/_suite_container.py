@@ -10,6 +10,11 @@ import runpy
 import signal
 import subprocess
 import sys
+from tempfile import mkdtemp
+
+from tessera._dev.pytest_population import (
+    ROCPROFILER_REGISTER, checked_exit, configure_attempt, pytest_command, retarget_surface,
+)
 
 RUNNER = "tools/suite_container.py"
 PODMAN = "/usr/bin/podman"
@@ -265,7 +270,8 @@ def podman_command(spec, checkout, environment, *, cidfile, affinity, gpus):
            "NINJAFLAGS": "-j1", "MAKEFLAGS": "-j1",
            "PYTHONPATH": str(checkout / "src") + ":" + spec["--deps-site"],
            "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "safe.directory", "GIT_CONFIG_VALUE_0": str(checkout),
-           "FLUX_JOB_ID": environment["FLUX_JOB_ID"]}
+           "FLUX_JOB_ID": environment["FLUX_JOB_ID"],
+           ROCPROFILER_REGISTER: environment.get(ROCPROFILER_REGISTER, "0")}
     env.update(spec["artifacts"])
     env[artifact_specs()["scratch"].env] = env["TMPDIR"]
     for key in ("TESSERA_PRISMAQUANT_DIR", "TESSERA_PRISMAQUANT_WORKTREE"):
@@ -461,11 +467,16 @@ def inside(directory, digest, *, source, save, runtime_identity):
     _require(entry["source"] == intent["source"] and entry["dependencies"] == spec["--deps-sha256"], "inside source/dependencies differ")
     save(directory / "container.entry.json", entry)
     command = [*spec["inner"], "--basetemp", str(Path(os.environ["TMPDIR"]) / "pytest")]
-    result = subprocess.call(command)
+    surface = Path(spec["surface"])
+    attempt = Path(mkdtemp(prefix=f"{surface.stem}.attempt-", dir=surface.parent))
+    env = os.environ.copy()
+    configure_attempt(env, attempt)
+    command = retarget_surface(command, surface, attempt / "surface.json")
+    result = subprocess.call(pytest_command(command), env=env)
     exit_record = snapshot()
     save(directory / "container.exit.json", exit_record)
     _require(entry == exit_record, "inside source/runtime/dependencies changed")
-    return result
+    return checked_exit(result, surface, attempt)
 
 
 def verify_record(directory, intent, digest, native_id, affinity, *, job_id):

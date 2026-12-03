@@ -761,6 +761,10 @@ def test_an_unestablished_source_identity_is_not_a_merge_success(gap):
     pytest.param({"counts": None}, "counts", id="no-counts"),
     pytest.param({"counts": {"passed": "many", "failed": 0}}, "counts",
                  id="counts-are-not-numbers"),
+    pytest.param({"counts": {"passed": 1, "failed": 0, "skipped": 0}}, "counts",
+                 id="missing-error-count"),
+    pytest.param({"counts": {"passed": 1, "failed": False, "error": 0, "skipped": 0}},
+                 "counts", id="boolean-failed-count"),
 ])
 def test_a_population_that_cannot_be_read_is_not_green(gap, expected):
     """#217: the executed-test check was skipped entirely when counts were absent.

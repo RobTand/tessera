@@ -989,14 +989,22 @@ def test_python_runner_warns_without_overriding_assertions_or_timeouts(
     monkeypatch.setenv('TEST_UNDECLARED_OUTPUTS_DIR', str(outputs))
     monkeypatch.setenv('XML_OUTPUT_FILE', str(tmp_path/'junit.xml'))
     monkeypatch.setattr(sys, 'argv', ['python_runner.py', path, 'torch', '--budget={}'])
-    monkeypatch.setattr(runner, 'prepare_remote_test', lambda root: (tmp_path/'scratch', {}))
+    scratch = tmp_path / 'scratch'
+    scratch.mkdir()
+    monkeypatch.setattr(runner, 'prepare_remote_test', lambda root: (scratch, {}))
     monkeypatch.setattr(runner, 'budget', lambda *args: (
         real_gate, {'seconds': 20, 'slow': {}, 'enforce': True}))
     calls = []
     def execute(command, **kwargs):
         calls.append(command)
-        (tmp_path/'surface.json').write_text(json.dumps({'not_collected': []}))
-        (tmp_path/'junit.xml').write_text(
+        reports = dict(arg.split('=', 1) for arg in command if arg.startswith(('--surface-json=', '--junitxml=')))
+        Path(reports['--surface-json']).write_text(json.dumps({
+            'schema': 'tessera.test_surface.v3', 'role': 'population', 'not_collected': [],
+            'counts': {'failed': int(failure.startswith('<failure>')),
+                       'error': int(failure.startswith('<error>'))},
+        }))
+        Path(kwargs['env']['TESSERA_PYTEST_EXIT_STATUS']).write_text(str(pytest_status))
+        Path(reports['--junitxml']).write_text(
             '<testsuite><testcase file="tests/test_fixture_wire.py" classname="tests.test_fixture_wire" '
             f'name="test_one" time="10000">{failure}</testcase></testsuite>')
         return SimpleNamespace(returncode=pytest_status)
@@ -1022,13 +1030,18 @@ def tl3b_run(tmp_path, monkeypatch):
     private.mkdir()
     (project / path).parent.mkdir(parents=True)
     (tmp_path / 'project/conftest.py').write_text(dedent("""\
+        import json
         from pathlib import Path
 
         def pytest_addoption(parser):
             parser.addoption('--surface-json')
 
         def pytest_sessionfinish(session):
-            Path(session.config.getoption('--surface-json')).write_text('{}')
+            reporter = session.config.pluginmanager.get_plugin('terminalreporter')
+            Path(session.config.getoption('--surface-json')).write_text(json.dumps({
+                'schema': 'tessera.test_surface.v3', 'role': 'population', 'not_collected': [],
+                'counts': {key: len(reporter.stats.get(key, [])) for key in ('failed', 'error')},
+            }))
     """))
     monkeypatch.chdir(project)
     monkeypatch.syspath_prepend(str(ROOT / 'tools/ci'))

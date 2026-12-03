@@ -38,8 +38,11 @@ def fixture_plan():
 def verdict(plan, lane, value, code):
     return {**{k: plan[k] for k in ('base_sha', 'head_sha', 'mode')},
             'population_version': 'cpu-v1', 'lane': lane, 'files': ['tests/test_a.py'],
-            'verdict': value, 'pytest_exit_code': code, 'budget': {'status': 'pass'},
-            'boundary': {'status': 'pass'}, 'collection': {'status': 'pass'}, 'surface': {'role': 'population', 'cuda': False,
+            'verdict': value, 'pytest_exit_code': code, 'pytest_session_exit_code': code,
+            'budget': {'status': 'pass'},
+            'boundary': {'status': 'pass'}, 'collection': {'status': 'pass'}, 'surface': {
+                'schema': 'tessera.test_surface.v3', 'role': 'population', 'cuda': False,
+                'counts': {'failed': 0, 'error': 0},
                                                      'cuda_surface': {'executed': 0}, 'not_collected': [], 'device': 'torch 2.11 reports no CUDA device'}}
 
 
@@ -155,7 +158,15 @@ def test_gate_builds_a_module_fixture_once_across_workers(tmp_path, monkeypatch,
     tests = tmp_path / 'tests'
     tests.mkdir()
     (tests / 'conftest.py').write_text(
-        'def pytest_addoption(parser): parser.addoption("--surface-json")\n')
+        'from pathlib import Path\n'
+        'def pytest_addoption(parser): parser.addoption("--surface-json")\n'
+        'def pytest_sessionfinish(session):\n'
+        '    if not hasattr(session.config, "workerinput"):\n'
+        '        Path(session.config.getoption("--surface-json")).write_text('
+        + repr(json.dumps({'schema': 'tessera.test_surface.v3', 'role': 'population',
+                           'cuda': False, 'cuda_surface': {'executed': 0}, 'not_collected': [],
+                           'device': 'torch CPU', 'skip_reasons': {},
+                           'counts': {'passed': 16, 'failed': 0, 'error': 0}})) + ')\n')
     marker = tmp_path / 'fixture-builds.txt'
     (tests / 'test_shared.py').write_text(
         'import pathlib, pytest, time\n'
@@ -176,9 +187,6 @@ def test_gate_builds_a_module_fixture_once_across_workers(tmp_path, monkeypatch,
         '        time.sleep(.01)\n'
         f'    with pathlib.Path({str(marker.with_name("independent-workers.txt"))!r}).open("a") as log: log.write(worker_id+"\\n")\n')
     monkeypatch.setattr(runner, '_budget_policy', lambda *args: {'seconds': 20, 'slow': {}, 'enforce': True})
-    monkeypatch.setattr(runner, 'cpu_population', lambda *args: {
-        'role': 'population', 'cuda': False, 'cuda_surface': {'executed': 0},
-        'not_collected': [], 'device': 'torch 2.11 reports no CUDA device', 'counts': {'passed': 8}})
     output = tmp_path / 'output'
     output.mkdir()
     plan = {'mode': 'full', 'base_sha': 'base', 'head_sha': 'head',
@@ -264,9 +272,6 @@ def test_budget_overruns_warn_without_changing_test_verdict(tmp_path, monkeypatc
     runner = load('gate_run')
     monkeypatch.setattr(runner, '_budget_policy', lambda *args: {
         'seconds': 20, 'slow': {}, 'enforce': True})
-    monkeypatch.setattr(runner, 'cpu_population', lambda *args: {
-        'role': 'population', 'cuda': False, 'cuda_surface': {'executed': 0},
-        'not_collected': [], 'device': 'torch CPU', 'counts': {'failed' if failure else 'passed': 1}})
     monkeypatch.setattr(runner, 'collection_coverage', lambda *args: {'status': 'pass'})
     summary = tmp_path / 'summary.md'
     monkeypatch.setenv('GITHUB_STEP_SUMMARY', str(summary))
@@ -275,9 +280,17 @@ def test_budget_overruns_warn_without_changing_test_verdict(tmp_path, monkeypatc
 
     def execute(command, **kwargs):
         calls.append(command)
-        junit.write_text('<testsuite><testcase file="tests/test_a.py" classname="tests.test_a" '
-                         f'name="test_one" time="{seconds}">{failure}</testcase></testsuite>')
-        return SimpleNamespace(returncode=1 if failure else 0)
+        outputs = dict(arg.split('=', 1) for arg in command if arg.startswith(('--junitxml=', '--surface-json=')))
+        Path(outputs['--junitxml']).write_text(
+            '<testsuite><testcase file="tests/test_a.py" classname="tests.test_a" '
+            f'name="test_one" time="{seconds}">{failure}</testcase></testsuite>')
+        code = int(bool(failure))
+        Path(outputs['--surface-json']).write_text(json.dumps({
+            'schema': 'tessera.test_surface.v3', 'role': 'population', 'cuda': False,
+            'cuda_surface': {'executed': 0}, 'not_collected': [], 'device': 'torch CPU',
+            'skip_reasons': {}, 'counts': {'failed': code, 'error': 0}}))
+        Path(kwargs['env']['TESSERA_PYTEST_EXIT_STATUS']).write_text(str(code))
+        return SimpleNamespace(returncode=code)
 
     code = runner.run_plan(fixture_plan(), root=tmp_path, output=tmp_path / 'result.json',
                            junit=junit, workers=1, lane='torch', execute=execute, affinity={0})
@@ -321,7 +334,7 @@ def test_hosted_aggregate_reports_budget_warnings_without_retry(tmp_path):
     assert '10000.000s > 20.000s' in summary.read_text()
 
 
-def run_bazel_probe(root, private, path, **extra):
+def run_bazel_probe(root, private, path, *, expected=0, **extra):
     import python_runner
 
     private.mkdir()
@@ -331,8 +344,9 @@ def run_bazel_probe(root, private, path, **extra):
     result = subprocess.run([sys.executable, python_runner.__file__, path, 'torch',
                              '--budget={"seconds":300,"slow":{}}'], cwd=root, env=env,
                             capture_output=True, text=True, timeout=60)
-    assert result.returncode == 0, result.stdout + result.stderr
-    return json.loads((private / 'inventory.json').read_text())['nodes']
+    assert result.returncode == expected, result.stdout + result.stderr
+    if expected == 0:
+        return json.loads((private / 'inventory.json').read_text())['nodes']
 
 
 @pytest.fixture
@@ -340,15 +354,35 @@ def probe_project(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(ROOT / 'tools/bazel'))
     tests = tmp_path / 'tests'
     tests.mkdir()
-    (tests / 'conftest.py').write_text("""from pathlib import Path
+    (tests / 'conftest.py').write_text("""import atexit
+import json
+import os
+from pathlib import Path
 import pytest
 
 def pytest_addoption(parser):
     parser.addoption('--surface-json')
 
 def pytest_sessionfinish(session):
+    if status := os.environ.get('PROBE_SESSION_EXIT'):
+        session.exitstatus = int(status)
+        atexit.register(os._exit, int(os.environ.get('PROBE_PROCESS_EXIT', '0')))
     if path := session.config.getoption('--surface-json'):
-        Path(path).write_text('{}')
+        Path(path).write_text(json.dumps({
+            'schema': 'tessera.test_surface.v3', 'role': 'population',
+            'counts': {'failed': 0, 'error': int(os.environ.get('PROBE_ERRORS', '0'))},
+        }))
+
+def pytest_unconfigure(config):
+    if os.environ.get('PROBE_LATE_FAILURE'):
+        atexit.register(os._exit, 0)
+        raise RuntimeError('deliberate late pytest failure')
+    if os.environ.get('PROBE_JUNIT_FAILURE'):
+        Path(config.getoption('--junitxml')).write_text(
+            '<testsuite><testcase file="tests/test_probe.py" classname="tests.test_probe" '
+            'name="test_pass" time="0"><failure/></testcase></testsuite>')
+    if report := os.environ.get('PROBE_JUNIT'):
+        Path(config.getoption('--junitxml')).write_text(report)
 
 def record(name, config):
     shard = Path(config.getini('cache_dir')).parent.name
@@ -450,6 +484,91 @@ def test_plugins(pytestconfig):
     path = probe_project.relative_to(tmp_path).as_posix()
     nodes = run_bazel_probe(tmp_path, tmp_path / 'action', path, PYTEST_ADDOPTS='--strict-markers')
     assert nodes == {path + '::test_plugins': 'passed'}
+
+
+def test_bazel_runner_checks_surface_when_junit_and_exit_pass(tmp_path, probe_project):
+    probe_project.write_text('def test_pass(): pass\n')
+    path = probe_project.relative_to(tmp_path).as_posix()
+    run_bazel_probe(tmp_path, tmp_path / 'clean', path)
+    run_bazel_probe(tmp_path, tmp_path / 'error', path, expected=1, PROBE_ERRORS='1')
+
+
+def test_bazel_runner_requires_the_final_pytest_session_status(tmp_path, probe_project):
+    probe_project.write_text('def test_pass(): pass\n')
+    path = probe_project.relative_to(tmp_path).as_posix()
+    run_bazel_probe(tmp_path, tmp_path / 'clean', path)
+    run_bazel_probe(tmp_path, tmp_path / 'usage-error', path, expected=4, PROBE_SESSION_EXIT='4')
+
+
+def test_bazel_runner_rejects_a_masked_unconfigure_failure(tmp_path, probe_project):
+    probe_project.write_text('def test_pass(): pass\n')
+    path = probe_project.relative_to(tmp_path).as_posix()
+    run_bazel_probe(tmp_path, tmp_path / 'late', path, expected=2, PROBE_LATE_FAILURE='1')
+
+
+def test_bazel_runner_reports_failure_in_junit_for_exit_five(tmp_path, probe_project):
+    probe_project.write_text('def test_pass(): pass\n')
+    path = probe_project.relative_to(tmp_path).as_posix()
+    junit = tmp_path / 'public.xml'
+    run_bazel_probe(tmp_path, tmp_path / 'empty', path, expected=1, PROBE_SESSION_EXIT='5',
+                    PROBE_PROCESS_EXIT='5', PROBE_JUNIT_FAILURE='1', XML_OUTPUT_FILE=str(junit))
+    assert '<failure' in junit.read_text()
+
+
+def test_bazel_runner_rejects_executed_cases_for_exit_five(tmp_path, probe_project):
+    probe_project.write_text('def test_pass(): pass\n')
+    path = probe_project.relative_to(tmp_path).as_posix()
+    skipped = ('<testsuite><testcase file="tests/test_probe.py" classname="tests.test_probe" '
+               'name="test_pass" time="0"><skipped/></testcase></testsuite>')
+    assert run_bazel_probe(tmp_path, tmp_path / 'skip-only', path, PROBE_SESSION_EXIT='5',
+                           PROBE_PROCESS_EXIT='5', PROBE_JUNIT=skipped) == {path + '::test_pass': 'skipped'}
+    run_bazel_probe(tmp_path, tmp_path / 'executed', path, expected=2,
+                    PROBE_SESSION_EXIT='5', PROBE_PROCESS_EXIT='5')
+
+
+def test_bazel_runner_publishes_valid_xml_when_pytest_junit_is_truncated(tmp_path, probe_project):
+    import xml.etree.ElementTree as ET
+
+    probe_project.write_text('def test_pass(): pass\n')
+    path = probe_project.relative_to(tmp_path).as_posix()
+    junit = tmp_path / 'public.xml'
+    run_bazel_probe(tmp_path, tmp_path / 'truncated', path, expected=2,
+                    PROBE_JUNIT='<testsuite>', XML_OUTPUT_FILE=str(junit))
+    assert ET.parse(junit).find('.//testcase/error') is not None
+
+
+def test_hosted_summary_preserves_failure_with_invalid_optional_fields(tmp_path):
+    actions = load('gate_actions')
+    plan = fixture_plan()
+    plan['selected'] = [plan['selected'][1]]
+    assignments = {'include': [{'index': 0, 'lane': 'torch', 'files': ['tests/test_a.py']}]}
+    record = verdict(plan, 'torch', 'fail', 0)
+    record['surface'].update(not_collected=None, counts={'failed': 1})
+    directory = tmp_path / 'gate-result-a1-0'
+    directory.mkdir()
+    (directory / 'result.json').write_text(json.dumps(record))
+    for name, value in [('plan.json', plan), ('matrix.json', assignments)]:
+        (tmp_path / name).write_text(json.dumps(value))
+    out, summary = tmp_path / 'aggregate.json', tmp_path / 'summary.md'
+    assert actions.main(['finish', '--plan', str(tmp_path / 'plan.json'), '--matrix',
+                         str(tmp_path / 'matrix.json'), '--artifacts', str(tmp_path),
+                         '--output', str(out), '--summary', str(summary)]) == 1
+    assert json.loads(out.read_text())['retry_indices'] == []
+    assert 'GATE_TEST_FAILURE' in summary.read_text()
+
+
+@pytest.mark.parametrize(('counts', 'expected'), [
+    ({'failed': 0, 'error': 0}, 'pass'),
+    ({'failed': 1, 'error': 0}, 'fail'),
+    ({'failed': 0, 'error': 1}, 'fail'),
+    ({'failed': 0}, None),
+])
+def test_hosted_aggregate_checks_reported_failures(counts, expected):
+    actions = load('gate_actions')
+    plan = fixture_plan()
+    record = verdict(plan, 'torch', 'pass', 0)
+    record['surface']['counts'] = counts
+    assert actions._verdict(plan, record['files'], record, 'torch') == expected
 
 
 @pytest.mark.parametrize('scheduler', ['bazel', 'xdist'])
