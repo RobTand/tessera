@@ -24,7 +24,7 @@ from ..kernel_a4 import a4_quantize_activation
 from ..routed_fused_e2m1 import dense_forward_quantized, prepare_dense_roles
 from .scheme import (FUSED_WINDOW_DENSE_E2M1_SYMBOL, GROUP_SIZE, ROUTES, STRUCTURE_DENSE,
                      TESSERA_NVFP4, e2m1_shape_reason, launch_pairs,
-                     parse_compact_blob_for_scheme, validate_tessera_scheme)
+                     parse_compact_blob_for_scheme, require_activation_execution, validate_tessera_scheme)
 from .sharding import plan_shard_for_layer, require_axis_supported
 from .telemetry import DECODER_NATIVE_FUSED_WINDOW_DENSE_E2M1, emit_route, route_shape
 
@@ -102,6 +102,7 @@ def build_tessera_nvfp4_method(scheme, prefix: str, mode: str):
     if resolved not in MODES:
         raise ValueError(f"unknown residency mode {resolved!r}")
     declared = validate_tessera_scheme(scheme, prefix)
+    require_activation_execution(declared, prefix)
     if declared["family"] != TESSERA_NVFP4:
         raise ValueError(f"{prefix}: the NVFP4 route serves {TESSERA_NVFP4}, not {declared['family']}")
     columns, wire_bytes = declared["columns"], declared["wire_bytes"]
@@ -153,7 +154,7 @@ def build_tessera_nvfp4_method(scheme, prefix: str, mode: str):
             layer.tessera_groups = plan.shard_columns // GROUP_SIZE
             layer.tessera_mode = self._mode
             layer.tessera_family = TESSERA_NVFP4
-            layer.tessera_activation_contract = ACTIVATION_CONTRACT
+            layer.tessera_activation_contract = declared["activation_contract"]
 
         def process_weights_after_loading(self, layer) -> None:
             """Validate the static A scale and prepare each rank-local window role."""

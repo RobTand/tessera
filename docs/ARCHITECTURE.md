@@ -636,6 +636,27 @@ For 128+128 at one and four requests, candidate TTFT exceeded the slower Wave 6 
 The Wave 6 serves differed by 1.11 and 3.03 ms, respectively. One batch per cell cannot resolve a serving regression at that scale.
 The earlier Wave 6 serve beat the candidate on tokens per joule in all four batches. The cause of the served decode output differences remains unknown. [Wave 7 measurements and verification](measurements/2026-12-02-nvfp4-wave7-prefill-gb10.md#measurements-after-the-driver-update)
 
+### Stock-layout NVFP4 routed serving
+
+The general vLLM plugin installs the T2 adapter on the inspected IMG-N weight converter.
+At load it checks the stock method, runner, device, parallel sizes, activation and weight layout.
+The adapter accepts single-device BF16 SiLU experts on SM121 with shared gate/up global scales.
+It retains the original packed parameters and views the linear scales as bytes.
+It calculates both weight multipliers and binds the native library before graph capture.
+Ineligible layers use the original stock converter with their original parameters.
+
+The routed operator is `tessera::stock_nvfp4_routed_moe_t2`.
+Its decoder is `stock_nvfp4_multi_term_t2`. It uses two `e2m1_group16_ue4m3_dynamic_t2` terms.
+The forward uses the router's weights, indices and device padding mask on the current stream.
+For IMG-N ShortConv layers in the same model, the adapter copies the stock profile result to the caller's output.
+
+An observer can enable per-layer counters before capture. The reducer reports calls and token counts.
+The two projection kernels report `[w13_hi, w13_lo, w2_hi, w2_lo]` for active logical routes.
+One output tile counts each active logical route. Its low counter tests the consuming kernel's low-term predicate (`act1 >= 0`).
+The stock T2 serve retains the device assertion on nonfinite active rows in `multi_term_nvfp4.cu`.
+The uninstrumented kernels omit the votes and atomic additions.
+The [GB10 promotion receipt](measurements/2026-12-02-stock-nvfp4-t2-promotion.md) records each layer's counts during eager execution and full graph replay.
+
 ## Register-direct routed kernel (stage 1; not selected)
 
 `tessera.regdirect_routed` owns the register-direct routed T-8 kernel (`serving/csrc/regdirect_routed.cu`).
@@ -6756,7 +6777,7 @@ operators for each quantized family. A format lists compatible IDs in `activatio
 The v72 reader also checks each activation field that an older document supplies.
 The format's singular `activation_contract` field selects the legacy default. A platform lists its implemented IDs by family.
 The operator registry and `supported_quant_methods` describe compatibility.
-Serving admission requires a matching qualification cell.
+A serving qualification claim requires a matching cell.
 The BF16 route passes its input through unchanged. The registry lists only quantized operators.
 The identity pass-through has the ID `bf16_unquantized`.
 
@@ -6764,6 +6785,34 @@ The identity pass-through has the ID `bf16_unquantized`.
 | --- | --- | --- |
 | E2M1x2 | `e2m1_group16_ue4m3_static` | `e2m1_group16_ue4m3_dynamic_t2` |
 | E4M3 | `fp8_per_token_dynamic` | `e4m3_per_row_unfloored_t2` |
+
+**Checkpoint selection (contract v74).** A quantized entry in
+`tessera.serving_plan.v1` can set `activation_contract`. Fused q/k/v and gate/up
+members must agree. Each routed stack selects one operator for both GEMMs.
+Before encoding, the exporter checks the resolved ID against each platform's
+`activation_contracts` for the payload family. If no platform lists the ID, export
+requires `--allow-unserveable`. The manifest records the target, operator ID and
+reason in `serving_gate.unserveable_overrides`.
+The exporter writes the resolved ID into the module manifest and the config group.
+The loader supplies the family's legacy ID when an older scheme omits the field.
+The compile identity includes the SHA-256 digest of the sorted mapping from checkpoint targets to activation operators.
+
+A checkpoint that selects either T2 operator uses the vLLM quantization method
+`tessera_activation_v1`. T1-only checkpoints use `tessera`. vLLM registers both
+names with `TesseraConfig`. A reader registered only for `tessera` rejects a T2
+checkpoint. The current dense and routed builders refuse T2 execution by operator ID.
+
+Cached export verifies the same original weight and calibration identities for
+both choices. Changing only the activation contract reuses every dense
+`.wire_bytes` and expert `.wire` payload. Static NVFP4 writes one FP32
+`trellis_input_global_scale` per dense module and one `input_global_scale` per
+expert projection. Dynamic NVFP4 omits these tensors and their donor requirements.
+If the source checkpoint contains a scale with the same name, the exporter
+takes the static value from the calibrated donor or omits the dynamic sidecar.
+For the same weight layout, each dense rank keeps one FP32 weight multiplier per
+role and saves the shared 4-byte activation scale. Each routed rank keeps its
+weight globals and saves two FP32 activation scales plus three FP32 ratios per
+expert. These are layout prices. T2 device residency requires an execution owner.
 
 Legacy FP8 computes its row scale over the K columns on each TP rank.
 Both T2 operators take a full logical K row and quantize its FP32 residual for term two.
@@ -6786,7 +6835,9 @@ ROCm receipts bind a `gfx<hex>` platform to the measured `gcn_arch` and a ROCm o
 The `row_terms_v1` vectors encode inputs as flat row-major four-digit BF16 words.
 Each term carries contiguous logical `codes_hex` and one eight-digit `row_scale_f32_bits` word per row.
 NVFP4 adds `group_scales_hex`. Each vector names the backend, op and SHA-256 of the loaded library.
-Retain that library for verification. A fresh CUDA build in the same image can have a different SHA-256.
+Verify with the retained library. Rebuilding in the same image can change the SHA-256.
+Order 2 retained its libraries under `/mnt/shared/flux-jobs/prismaquant-tessera-order2-cLYRKw81/extensions/`.
+Order 4 retained the v73 NVFP4 library under `/mnt/shared/flux-jobs/prismaquant-tessera-2189-MSrSyDaU/extensions/`.
 The generator publishes single rows, their ordered batch and the batch with padding at both ends.
 It also compares reversed, split and padded batches with the single-row outputs.
 A GB10 produced eight NVFP4 vectors and nine FP8 vectors. For the BF16 row starting
@@ -6796,11 +6847,13 @@ A device-vector receipt qualifies the quantizer at its measured scope. Serving c
 
 Cell lookup resolves an omitted activation ID to the family default and an omitted graph mode to `none`.
 A graph request requires `full_replay`. Nondefault operators and full replay add their names to the cell ID.
-The empty `stock_activation_overrides` table mirrors `ext.STOCK_ACTIVATION_OVERRIDES`.
+Contract v73 publishes the stock NVFP4 T2 override in `stock_activation_overrides` (#2189).
+The table mirrors `ext.STOCK_ACTIVATION_OVERRIDES`.
 Each entry names the checkpoint's `stock_quant_method`, activation operator, stock target, loader and evidence.
-The nonempty `qualified_runtime` object scopes the override to a measured runtime.
+The `qualified_runtime` object names the measured platform, immutable image and SHA-256 of each inspected Python module.
+The installer checks the four source files. Weight preparation checks the device. The image reference identifies the measured environment.
 The stock method, operator, runtime and library prefix together identify an override.
-An optional library specifies its source, prefix, basename glob and match rule.
+An optional library specifies its source, prefix, basename glob and match rule. Its optional `library.source_sha256` holds the lowercase SHA-256 of the source.
 Distinct activation scopes can share the same library declaration.
 The validator checks for filename collisions across all three library registries.
 

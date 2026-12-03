@@ -20,6 +20,9 @@ entry. ``unit_q256`` is an optional stack mapping of canonical projected
 names to positive integer rungs. Mixed schedules are research-only on the
 WINDOW E4M3/BF16 routes until a lane qualification packet admits them;
 the exporter refuses mixed NVFP4 schedules before writing bytes.
+Each grid entry can select a compatible ``activation_contract``. Omission
+selects the family's legacy operator. Fused members share one operator,
+and one routed stack selects the operator for both GEMMs.
 One field name -- ``producer_annotations`` -- is the PRODUCER
 ANNOTATION: a JSON object the exporter copies through to the published plan
 verbatim and never reads (#691 item 6).  It carries whatever sidecar the
@@ -40,7 +43,7 @@ writing a plan, without importing an entry point -- and ``family_for``, the
 grid-to-family statement that rule and the exporter share.
 """
 
-from tessera.metadata import TESSERA_BF16, TESSERA_FP8, TESSERA_NVFP4
+from tessera.metadata import TESSERA_BF16, TESSERA_FP8, TESSERA_NVFP4, module_activation_contract
 from tessera.structure import ROUTED_UNIT_ASSIGNMENT as ROUTED_UNIT_ASSIGNMENT, STRUCTURE_DENSE
 
 #: The schema identity a plan object declares, or is validated against.
@@ -58,7 +61,7 @@ PRODUCER_ANNOTATIONS = "producer_annotations"
 STACK_SUFFIX = ".experts"
 
 _PASSTHROUGH = ("PASSTHROUGH", "BF16")
-_OWNED_FIELDS = ("grid", "q256", "source_layout", "unit_q256")
+_OWNED_FIELDS = ("grid", "q256", "source_layout", "unit_q256", "activation_contract")
 _SOURCE_LAYOUTS = ("unpacked_per_expert", "out_first_chunked", "in_first_interleaved")
 
 
@@ -117,10 +120,11 @@ def validate_serving_plan(entries) -> None:
         from tessera.alphabet import grid_for_name
         from tessera.errors import GrammarError
         try:
-            grid_for_name(spec["grid"])
+            grid = grid_for_name(spec["grid"])
         except GrammarError as exc:
             raise ValueError(
                 f"has an invalid entry {name!r}: {exc}") from exc
+        module_activation_contract(family_for(grid), spec, name)
         layout = spec.get("source_layout")
         if layout is not None:
             if not isinstance(name, str) or not name.endswith(STACK_SUFFIX):
@@ -152,7 +156,8 @@ def family_for(grid) -> str:
     return TESSERA_FP8 if grid.name == "E4M3" else TESSERA_NVFP4
 
 
-def module_scheme_key(grid, q256: int, structure: str = STRUCTURE_DENSE) -> tuple:
+def module_scheme_key(grid, q256: int, structure: str = STRUCTURE_DENSE, *,
+                      activation_contract: str | None = None) -> tuple:
     """The facts every role of one vLLM-fused module must agree on.
 
     NOT ``(grid, q256)`` (#37).  vLLM builds one quant method per module, so
@@ -169,12 +174,14 @@ def module_scheme_key(grid, q256: int, structure: str = STRUCTURE_DENSE) -> tupl
 
     The key reads body and plane from ``served_recipe`` rather than from
     the research recipe. Dense and routed E2M1x2 units share WINDOW L14.
-    The key separates different grids, bodies and scale planes before the
-    exporter joins roles. ``check_recipe`` owns reader admission.
+    The exporter joins roles with the same grid, body, scale plane, and activation operator. ``check_recipe`` owns reader admission.
     """
     # Lazy: ``tessera.export`` imports torch, and this module stays on the
     # torch-free side of that boundary (CI ``pure``) -- the key needs the
     # served recipe only here, never at import time.
     from tessera.export import served_recipe
     recipe = served_recipe(grid, q256, structure)
-    return (family_for(grid), grid.name, recipe.body.name, recipe.scale_plane.name)
+    family = family_for(grid)
+    fields = {} if activation_contract is None else {"activation_contract": activation_contract}
+    return (family, grid.name, recipe.body.name, recipe.scale_plane.name,
+            module_activation_contract(family, fields, grid.name))
