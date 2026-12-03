@@ -122,6 +122,12 @@ TESSERA_RDNA_HD constexpr uint64_t sat_add_u64(uint64_t a, uint64_t b) {
 }
 }  // namespace detail
 
+// Default hardware LLC working-set budget: 1.5 MiB per WGP (30 MiB on 20-WGP gfx1151,
+// 48 MiB on 32-WGP gfx1201), shared by Split-K partial cost pricing and carry grid bounds.
+TESSERA_RDNA_HD constexpr uint64_t default_llc_bytes(int wgps) {
+    return wgps > 0 ? detail::sat_mul_u64(uint64_t(wgps), uint64_t(3) << 19) : 0u;
+}
+
 // Hardware-calibrated Split-K slice selector shared by host planning and device routed collapse.
 // Evaluates power-of-two slice counts s with groups / s >= min_groups_per_slice using an exact
 // integer-scaled objective in K-group units:
@@ -177,7 +183,7 @@ TESSERA_RDNA_HD constexpr int choose_splits(int64_t tiles, const SplitCostSpec& 
         const uint64_t launch_cost = uint64_t(uint32_t(rho_den * c_launch) * uint32_t(spec.wgps) * u_smax);
         const uint64_t cache_bytes = spec.cache_bytes > 0
             ? uint64_t(spec.cache_bytes)
-            : (uint64_t(uint32_t(spec.wgps) * 3u) << 19);
+            : default_llc_bytes(spec.wgps);
         uint64_t p_cost_1 = uint64_t(u_pw * uint32_t(spec.projections) * u_ntiles * u_smax) * uint64_t(uint32_t(spec.routes));
         uint64_t p_bytes = uint64_t(4u * u_pw * uint32_t(spec.projections) * uint32_t(spec.rows)) * uint64_t(uint32_t(spec.routes));
         uint32_t gq = uint32_t(spec.groups) * u_smax;
@@ -231,7 +237,7 @@ TESSERA_RDNA_HD constexpr int choose_splits(int64_t tiles, const SplitCostSpec& 
         const uint64_t u_pw = uint64_t(spec.partial_width);
         const uint64_t cache_bytes = spec.cache_bytes > 0
             ? uint64_t(spec.cache_bytes)
-            : detail::sat_mul_u64(u_wgps, uint64_t(3) << 19);
+            : default_llc_bytes(spec.wgps);
         const uint64_t prod_scale = detail::sat_mul_u64(u_rho, detail::sat_mul_u64(u_proj, u_wgps));
         const uint64_t launch_cost = detail::sat_mul_u64(
             detail::sat_mul_u64(u_rho, uint64_t(c_launch)), detail::sat_mul_u64(u_wgps, u_smax));
@@ -269,12 +275,53 @@ TESSERA_RDNA_HD constexpr int choose_splits(int64_t tiles, const SplitCostSpec& 
     }
 }
 
-// The host plans at most 32 Split-K slices.
+// Fixed per-layer canonical K-partition count (power of two in 1..32) depending ONLY on
+// static layer geometry (rows, groups), independent of batch size M, routing, or GPU capacity.
+// Targets 256-block reference residency across 64-row output tiles (matching rdna_window's
+// ntiles * parts <= 256 bound), subject to groups / parts >= 8.
+TESSERA_RDNA_HD constexpr int canonical_parts(int rows, int groups) {
+    if (rows <= 0 || groups < 16) return 1;
+    int ntiles = (rows - 1) / 64 + 1;
+    int limit = groups >> 3;
+    if (limit > 32) limit = 32;
+    int by_rows = 256 / ntiles;
+    if (limit > by_rows) limit = by_rows;
+    if (limit < 2) return 1;
+    return 1 << (31 - __builtin_clz(unsigned(limit)));
+}
+
+TESSERA_RDNA_HD constexpr bool valid_canonical_parts(int parts, int groups, int splits, bool dump) {
+    if (dump) return parts == 1 && splits == 1;
+    if (parts <= 0 || parts > 32 || (parts & (parts - 1)) != 0) return false;
+    if (parts > 1 && (groups <= 0 || (groups >> 3) < parts)) return false;
+    return splits > 0 && splits <= parts && (splits & (splits - 1)) == 0;
+}
+
+// Number of per-block binary-tree carry planes required across all active (slice, level) slots:
+//   - Dense: splits * log2(parts / splits) (0 when splits == parts).
+//   - Routed: max over live power-of-two s <= planned_splits of s * log2(parts / s).
+TESSERA_RDNA_HD constexpr int carry_planes_for(int parts, int planned_splits, bool routed) {
+    if (parts <= 1 || planned_splits <= 0 || planned_splits > parts) return 0;
+    if ((parts & (parts - 1)) != 0 || (planned_splits & (planned_splits - 1)) != 0) return 0;
+    if (!routed) {
+        return planned_splits * __builtin_ctz(unsigned(parts / planned_splits));
+    }
+    int best = 0;
+    for (int s = 1; s <= planned_splits; s <<= 1) {
+        int planes = s * __builtin_ctz(unsigned(parts / s));
+        if (planes > best) best = planes;
+    }
+    return best;
+}
+
+// The host plans at most max_splits (default 32) Split-K slices.
 TESSERA_RDNA_HD constexpr int plan_splits(
     int groups, int projections, int rows, int routes, int wgps, int split_capacity,
-    int lds_bytes, bool gfx11, bool routed, int64_t plan_tiles, bool paired = false) {
+    int lds_bytes, bool gfx11, bool routed, int64_t plan_tiles, bool paired = false,
+    int max_splits = 32) {
+    if (max_splits > 32) max_splits = 32;
     auto spec = make_split_cost_spec(groups, projections, rows, routes, wgps, split_capacity,
-                                     32, lds_bytes, gfx11, paired);
+                                     max_splits, lds_bytes, gfx11, paired);
     return routed ? choose_splits<true>(plan_tiles, spec) : choose_splits<false>(plan_tiles, spec);
 }
 
