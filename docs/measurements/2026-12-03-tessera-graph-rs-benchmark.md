@@ -34,7 +34,9 @@ parity on those.
   review reply, repeats the build, the tests and the output parity there.
 - Binary: `cargo build --release --offline --locked` of that tree, SHA-256
   `07792e21a0c72d91b0c7f1aa805e49d9ad2a8aa1d0f7af0b9dc1d1b8298280a2` (job
-  `f658meYNYu5`, `build-9J9uEx`). Every receipt below used this binary.
+  `f658meYNYu5`, `build-9J9uEx`). The benchmark, parity, history and test
+  receipts in the sections below used this binary, which predates #2198. The
+  section "After #2198" gives the binary and receipts of the current crate.
 - The harness scripts are outside the repository, in
   `/mnt/shared/flux-jobs/tessera-2254/` (`bench.sh`, `manifest.py`, `hist.py`,
   `diff.sh`, `oracle.py`, `astdump.py`, `red2.sh`, `final.sh`). Each job
@@ -151,6 +153,35 @@ comparisons, plus a corpus of syntax edge cases checked against live CPython:
 adjacent t-strings, f-string debug text and format specs, raw, bytes and
 implicit concatenation, relative imports, `TYPE_CHECKING`, `match`, PEP 695
 generics, `except*`, CRLF sources and a symbolic link in the tree.
+
+## After #2198
+
+#2198 (`c69fa5506`) made `build_files.generate` cap a test file's
+`shard_count` by `shard_count.component_limit`, a static count of the file's
+pytest fixture components, and put measured `node_seconds` into a sharded
+file's `--budget`. The generated `tests/BUILD.bazel` changed, so the crate
+ports both (`shard.rs`, `render.rs`). It counts `range()` lengths with exact
+integers of any size, refuses a sign on a bool as `ast.literal_eval` does,
+saturates the fixture total, and parses JSON floats exactly
+(`serde_json`'s `float_roundtrip`, which adds no crate).
+
+- Binary of the current crate: SHA-256
+  `32ecd6788fc9999cd2257c07482709e39d8fe2f6f3e8ee19b94a0063f62569f0` (job
+  `f66FK3vMtxo`, `build-addT6c`).
+- Before the port, the binary `07792e21…` wrote a `tests/BUILD.bazel` other
+  than Python's on the merged tree (job `f66C4qTNBeF`). After the first port,
+  generate and every manifest output were the same as Python's on the merged
+  tree, and on a copy where all 566 test files shard (job `f6681HvtGTy`,
+  `v6-hT221w/stdout`).
+- Five edge cases of the cap failed with that first port's binary
+  `1ef8a8c6…`: endpoints past 2**128, a step of 2**127 - 1, `range(+True, 3)`,
+  three `range(2**63 - 1)` matrices beside an `xdist_group`, and
+  `node_seconds` 0.9999999999999999, which it wrote as 1.0 (job
+  `f66H1WjdPoV`). `tests/test_graph_rs.py` checks each against Python, with
+  `range(True, 3)` as the control.
+- The review reply names the final verification of the pushed commit: the
+  Rust gates, the tests in both modes and the parity on the merged and the
+  stress trees.
 
 ## Not measured
 
