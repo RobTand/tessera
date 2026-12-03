@@ -21,8 +21,14 @@ The scanner refuses to follow it but reports an unplaced read (#338).
 from __future__ import annotations
 
 import ast
+import ctypes
+import fcntl
+import hashlib
+import json
 import os.path
-from collections import defaultdict
+import stat
+import subprocess
+from collections import defaultdict, namedtuple
 from functools import cache
 from pathlib import Path, PurePath
 
@@ -386,9 +392,10 @@ def _walk_within_root(current, parts, base, budget, links=None):
             # ``readlink`` on an in-root path: the only filesystem question
             # this walk ever asks, and never about a location outside root.
             link = os.readlink(candidate)
-        except OSError:
-            # Not a link, or nothing there to be one.  The name stands, which
-            # is what ``resolve(strict=False)`` does with it too.
+        except (OSError, ValueError):
+            # Not a link, nothing there to be one, or a name no file can have
+            # (a NUL, where ``readlink`` raises ValueError).  The name stands,
+            # which is what ``resolve(strict=False)`` does with it too.
             current = candidate
             continue
         if links is not None:
@@ -941,7 +948,9 @@ def _enumeration_bases(loader, call, scope, root, refused, links, from_string=No
             return _module_glob_bases(call, scope, root, refused, links, from_string)
     specs = []
     if loader == "iterdir":
-        bases = _values(call.func.value, scope, root, refused=refused, links=links)
+        # A bare ``iterdir(...)`` has no receiver: it names no base.
+        receiver = call.func.value if isinstance(call.func, ast.Attribute) else None
+        bases = _values(receiver, scope, root, refused=refused, links=links)
         if bases is not None and (call.args or call.keywords):
             refused.extend(base for base in bases if isinstance(base, Path))
             return None
@@ -1216,3 +1225,238 @@ def file_imports(tree, path, root, *, executes_source=None, unnamed=None, scanne
             found.update(placed)
             found.update(links)
     return found, unknown, unplaced
+
+
+#: One file of a repository scan: ``file_imports`` and the source-execution verdict.
+FileScan = namedtuple("FileScan", "found unknown unplaced unnamed executes")
+
+
+#: The absolute path of the ``tessera-srcdeps-rs`` binary (``rust/crates/tessera-srcdeps-rs``),
+#: and the SHA-256 that pins it. Both are set or neither.
+RUST_SCANNER, RUST_SCANNER_SHA256 = "TESSERA_SRCDEPS_RS", "TESSERA_SRCDEPS_RS_SHA256"
+
+
+def scan_files(root, modules, spellings, parse):
+    """``{path: FileScan}`` for every path in *modules*, scanned together.
+
+    *modules* maps each path to its module name, *spellings* maps each module
+    spelling to the paths it can name, and ``parse(path)`` returns the tree of
+    one path. ``unnamed`` lists the lines of directory reads whose base
+    nothing names.
+
+    When ``TESSERA_SRCDEPS_RS`` names the Rust port, pinned by
+    ``TESSERA_SRCDEPS_RS_SHA256``, it answers instead. It reads each file as
+    ``ast.parse(path.read_text())`` sees it, so *parse* must be that. A batch
+    it declines is scanned here; this implementation is the reference it is
+    tested against. A configuration or reply fault raises; it never falls back.
+    """
+    binary = _rust_binary()
+    reply = _rust_scan(binary, "scan", root, modules, spellings) if binary is not None else None
+    if reply is not None and "files" in reply:
+        return _from_reply(reply, modules)
+    return _python_scan(root, modules, spellings, parse)
+
+
+def _from_reply(reply, modules):
+    files = reply["files"]
+    return {path: FileScan({Path(found) for found in scan["found"]}, scan["unknown"], scan["unplaced"],
+                           scan["unnamed"], scan["executes"])
+            for path, scan in ((path, files[str(path)]) for path in modules)}
+
+
+def _rust_binary():
+    """The verified bytes of the binary the environment pins, or None when it names none.
+
+    The path must be absolute and normalized, and no component of it may be a
+    link: each directory is opened from the one before with ``O_NOFOLLOW``.
+    The file must be regular and executable by this process, and the bytes
+    read once from that descriptor must hash to the pin.
+    """
+    path, pin = os.environ.get(RUST_SCANNER), os.environ.get(RUST_SCANNER_SHA256)
+    if path is None and pin is None:
+        return None
+    if not path or not path.strip() or not os.path.isabs(path) or os.path.normpath(path) != path:
+        raise _refused(f"{path!r} is not an absolute, normalized path")
+    if pin is None or len(pin) != 64 or not set(pin) <= set("0123456789abcdef"):
+        raise _refused(f"{RUST_SCANNER_SHA256}={pin!r} is not 64 lowercase hex digits")
+    *directories, name = path.split("/")[1:]
+    directory, descriptor = os.open("/", os.O_RDONLY | os.O_DIRECTORY), -1
+    try:
+        for part in directories:
+            parent, directory = directory, -1
+            try:
+                directory = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            finally:
+                os.close(parent)
+        descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        status = os.fstat(descriptor)
+        if not stat.S_ISREG(status.st_mode):
+            raise _refused(f"{path} is not a regular file")
+        if not status.st_mode & _execute_bit(status):
+            raise _refused(f"{path} is not executable by this process")
+        with open(descriptor, "rb", closefd=False) as binary:
+            content = binary.read()
+    except OSError as error:
+        raise _refused(f"{path} cannot be opened and read without following a link: {error}") from error
+    finally:
+        # The file first: an interrupt while its directory closes must not leak it.
+        try:
+            if descriptor >= 0:
+                os.close(descriptor)
+        finally:
+            if directory >= 0:
+                os.close(directory)
+    if hashlib.sha256(content).hexdigest() != pin:
+        raise _refused(f"{path} does not hash to {RUST_SCANNER_SHA256}")
+    return content
+
+
+def _execute_bit(status):
+    if status.st_uid == os.geteuid():
+        return stat.S_IXUSR
+    if status.st_gid == os.getegid() or status.st_gid in os.getgroups():
+        return stat.S_IXGRP
+    return stat.S_IXOTH
+
+
+# linux/memfd.h and linux/fcntl.h; CPython 3.12 builds can lack os.memfd_create and the F_SEAL names.
+_MFD_FLAGS = 0x1 | 0x2 | 0x10  # MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_EXEC
+_F_ADD_SEALS, _SEALS = 1033, 0x1 | 0x2 | 0x4 | 0x8  # F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE
+
+
+def _sealed(content):
+    """A read-only descriptor of a sealed in-memory copy of *content*, ready to execute.
+
+    The verified bytes are what runs: no later change to the file on disk can
+    reach the process. The writable descriptor is closed before the copy runs,
+    because the kernel refuses to execute a file that is open for writing.
+    """
+    if hasattr(os, "memfd_create"):
+        writable = os.memfd_create("tessera-srcdeps-rs", _MFD_FLAGS)
+    else:
+        create = ctypes.CDLL(None, use_errno=True).memfd_create
+        create.argtypes, create.restype = (ctypes.c_char_p, ctypes.c_uint), ctypes.c_int
+        writable = create(b"tessera-srcdeps-rs", _MFD_FLAGS)
+        if writable < 0:
+            raise OSError(ctypes.get_errno(), "memfd_create failed")
+    try:
+        with os.fdopen(writable, "wb", closefd=False) as copy:
+            copy.write(content)
+        fcntl.fcntl(writable, _F_ADD_SEALS, _SEALS)
+        return os.open(f"/proc/self/fd/{writable}", os.O_RDONLY)
+    finally:
+        os.close(writable)
+
+
+def _rust_scan(binary, mode, root, modules, spellings):
+    """The checked reply of the sealed copy of *binary* to one batch; any fault raises by name."""
+    request = {"version": 1, "mode": mode, "root": str(root), "jobs": len(os.sched_getaffinity(0)),
+               "files": [[str(path), module] for path, module in modules.items()],
+               "spellings": {name: [str(path) for path in paths] for name, paths in spellings.items()}}
+    try:
+        sealed = _sealed(binary)
+        try:
+            process = subprocess.run([f"/proc/self/fd/{sealed}"], input=json.dumps(request).encode(),
+                                     capture_output=True, pass_fds=(sealed,), check=False)
+        finally:
+            os.close(sealed)
+    except OSError as error:
+        raise _refused(f"did not run: {error}") from error
+    if process.returncode != 0:
+        raise _refused(f"exited {process.returncode}: {process.stderr.decode(errors='replace').strip()}")
+    try:
+        reply = json.loads(process.stdout.decode("utf-8"), object_pairs_hook=_unique_keys, parse_constant=_no_constant)
+        for text in _texts(reply):
+            text.encode("utf-8")  # a JSON-escaped lone surrogate decodes, but is no text
+    except ValueError as error:  # UnicodeDecodeError, UnicodeEncodeError and JSONDecodeError all are
+        raise _refused(f"replied with malformed JSON: {error}") from error
+    _check_reply(reply, mode, {str(path) for path in modules})
+    return reply
+
+
+def _refused(why):
+    return RuntimeError(f"{RUST_SCANNER}: {why}")
+
+
+def _unique_keys(pairs):
+    keys = [key for key, _ in pairs]
+    if len(set(keys)) != len(keys):
+        raise ValueError(f"duplicate keys in {keys}")
+    return dict(pairs)
+
+
+def _texts(value):
+    """Every key and string in a decoded JSON value."""
+    if type(value) is str:
+        yield value
+    elif type(value) is dict:
+        for key, item in value.items():
+            yield key
+            yield from _texts(item)
+    elif type(value) is list:
+        for item in value:
+            yield from _texts(item)
+
+
+def _no_constant(name):
+    raise ValueError(f"{name} is not JSON")
+
+
+_FILE_KEYS = {"found", "unknown", "unplaced", "unnamed", "executes"}
+
+
+def _check_reply(reply, mode, paths):
+    """Schema version 1 exactly: one of ``files`` or ``declined``, for the requested paths only."""
+    def strings(value):
+        return type(value) is list and all(type(item) is str for item in value)
+
+    if (type(reply) is not dict or set(reply) not in ({"version", "files"}, {"version", "declined"})
+            or type(reply["version"]) is not int or reply["version"] != 1):
+        raise _refused("replied outside schema version 1")
+    if "declined" in reply:
+        declined = reply["declined"]
+        if type(declined) is not list or not declined or not all(
+                strings(item) and len(item) == 2 and item[0] in paths for item in declined):
+            raise _refused("replied with a malformed decline")
+    elif mode == "facts":
+        if type(reply["files"]) is not list or len(reply["files"]) != len(paths):
+            raise _refused("replied with malformed facts")
+    elif type(reply["files"]) is not dict or set(reply["files"]) != paths or not all(
+            type(scan) is dict and set(scan) == _FILE_KEYS and strings(scan["found"])
+            and all(type(scan[flag]) is bool for flag in ("unknown", "unplaced", "executes"))
+            and type(scan["unnamed"]) is list and all(type(line) is int for line in scan["unnamed"])
+            for scan in reply["files"].values()):
+        raise _refused("replied with malformed file rows")
+
+
+def _scan_facts(path, scanner):
+    """The Python side of the port's ``facts`` reply: ordered calls and scope bindings."""
+    ranks, calls = [scanner.scope], []
+    for call, scope in scanner.calls:
+        if not any(rank is scope for rank in ranks):
+            ranks.append(scope)
+        calls.append([call.lineno, call.col_offset, next(i for i, rank in enumerate(ranks) if rank is scope)])
+
+    def describe(value):
+        if value is None:
+            return "None"
+        if isinstance(value, tuple):
+            return f"{value[0]}:{value[1]}"
+        return f"{type(value).__name__}@{value.lineno}:{value.col_offset}" if hasattr(value, "lineno") else "file"
+    return {"path": str(path), "calls": calls, "functions": sorted(scanner.functions),
+            "scopes": [{name: [describe(v) for v in values] for name, values in rank.bindings.items()}
+                       for rank in ranks]}
+
+
+def _python_scan(root, modules, spellings, parse):
+    trees = {path: parse(path) for path in modules}
+    scans = {path: _Scanner.scan(tree, path, modules[path]) for path, tree in trees.items()}
+    executing = source_execution_modules(
+        trees, modules, lambda name: sorted(spellings.get(name, ())), scanners=scans)
+    scanned = {}
+    for path, tree in trees.items():
+        lines = []
+        found, unknown, unplaced = file_imports(
+            tree, path, root, executes_source=path in executing, unnamed=lines, scanner=scans[path])
+        scanned[path] = FileScan(found, unknown, unplaced, lines, path in executing)
+    return scanned

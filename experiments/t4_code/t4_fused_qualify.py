@@ -48,6 +48,11 @@ from experiments.t4_code.t4_measurement import (
 
 PURE_Q256 = tuple(range(128, 1025, 128))
 ALL_M = (1, 16, 2048, 4096)
+QUALIFICATION_RESIDENCY = "resident"
+T8_MAX_T4_OVER_T8 = 1.5
+T8_TIMING_EXECUTIONS = ("eager", "graph")
+T8_SUCCESS_FIELDS = ("serving_owner", "eager_ok", "graph_equal")
+T8_ROW_MATCH_FIELDS = ("case_id", "kind", "m", "tp_size", "tp_rank", "cut_axis")
 SCHEMA = "tessera.t4_fused_qualify.v3"
 DENSE_SHAPES = (("index_weights", 32, 4096), ("index_wk", 128, 4096),
                 ("mla_qa", 1536, 4096))
@@ -91,7 +96,7 @@ def load_dense_route(blob, rows, cols, q256, *, tp_size=1, tp_rank=0, axis="row"
     scheme = dense_scheme(frame, rows, cols, q256)
     layer = torch.nn.Module()  # genuine registered parameters, no method/module mocks
     layer.tp_rank, layer.tp_size = tp_rank, tp_size
-    method = build_tessera_nvfp4_method(scheme, "qualification.dense", "resident")
+    method = build_tessera_nvfp4_method(scheme, "qualification.dense", QUALIFICATION_RESIDENCY)
     local_rows = rows // tp_size if axis == "row" else rows
     local_cols = cols // tp_size if axis == "column" else cols
     method.create_weights(layer, local_cols, [local_rows], cols, rows, torch.bfloat16)
@@ -118,7 +123,7 @@ def load_routed_route(frames, hidden, inter, experts, top_k, q256, tp_size, tp_r
     layer.swiglu_limit = None
     layer.swiglu_alpha = layer.swiglu_beta = None
     method = build_tessera_nvfp4_moe_method(
-        routed_scheme(frames, hidden, inter, experts, q256), "qualification.experts", "resident", layer)
+        routed_scheme(frames, hidden, inter, experts, q256), "qualification.experts", QUALIFICATION_RESIDENCY, layer)
     method.create_weights(layer, experts, hidden, inter // tp_size, torch.bfloat16,
                           global_num_experts=experts)
     layer.to("cuda")
@@ -562,22 +567,24 @@ def dense_cells(args, q, blob, shape, tp_size, rank, axis):
                 dict(base, m=m, pattern=pattern, seed=args.seed + m, input_sha256=tensor_digest(x)), args)
 
 
+def t8_equal_fields(kind):
+    common = ("m", "wire_bytes", "tp_size", "tp_rank", "seed", "input_sha256",
+              "source_weight_seeds", "source_weight_sha256", "weight_bytes_scope")
+    geometry = (("rows", "cols", "cut_axis", "shape_tag") if kind == "dense" else
+                ("hidden", "inter", "experts", "top_k", "routing_sha256", "routing_weights_sha256"))
+    return common + geometry
+
+
 def compare_t8_cell(cell, baseline):
     """A current comparability fact, not a recorded-identity seal."""
-    fields = ["m", "wire_bytes", "tp_size", "tp_rank", "seed", "input_sha256",
-              "source_weight_seeds", "source_weight_sha256", "weight_bytes_scope"]
-    if cell.get("kind") == "dense":
-        fields += ["rows", "cols", "cut_axis", "shape_tag"]
-    else:
-        fields += ["hidden", "inter", "experts", "top_k", "routing_sha256", "routing_weights_sha256"]
-    if any(cell.get(k) is None or cell.get(k) != baseline.get(k) for k in fields):
+    if any(cell.get(k) is None or cell.get(k) != baseline.get(k) for k in t8_equal_fields(cell.get("kind"))):
         raise ValueError("T8 comparison requires equal actual serialized bytes, geometry, seeds and routing")
     if baseline.get("format") != "T8" or baseline.get("kind") != cell.get("kind"):
         raise ValueError("T8 comparison has a different format or component")
-    if any(baseline.get(field) is not True for field in ("serving_owner", "eager_ok", "graph_equal")):
+    if any(baseline.get(field) is not True for field in T8_SUCCESS_FIELDS):
         raise ValueError("T8 comparison requires actual successful serving and graph outcomes")
     result = {}
-    for execution in ("eager", "graph"):
+    for execution in T8_TIMING_EXECUTIONS:
         numerator = cell["timing"][execution]["median_ms"]
         denominator = baseline["timing"][execution]["median_ms"]
         samples = baseline["timing"][execution].get("samples_ms")
@@ -587,8 +594,9 @@ def compare_t8_cell(cell, baseline):
             raise ValueError("T8 timing median disagrees with its actual raw samples")
         if not math.isfinite(denominator) or denominator <= 0:
             raise ValueError("T8 comparison has invalid raw timing")
-        result[execution] = dict(ratio=numerator / denominator, threshold=1.5,
-                                pass_kill=numerator / denominator <= 1.5)
+        ratio = numerator / denominator
+        result[execution] = dict(ratio=ratio, threshold=T8_MAX_T4_OVER_T8,
+                                pass_kill=ratio <= T8_MAX_T4_OVER_T8)
     return result
 
 
@@ -645,10 +653,8 @@ def attach_t8_comparison(row, baseline):
         row["competitive_status"] = plan["status"]
         row["comparability_evidence"] = plan
         return
-    matches = [b for b in baseline.get("cells", []) if b.get("case_id") == row["case_id"]
-        and b.get("kind") == row["kind"] and b.get("m") == row["m"]
-        and b.get("tp_size") == row["tp_size"] and b.get("tp_rank") == row["tp_rank"]
-        and b.get("target_t4_q256") == row["q256"] and b.get("cut_axis") == row.get("cut_axis")]
+    matches = [b for b in baseline.get("cells", []) if b.get("target_t4_q256") == row["q256"]
+               and all(b.get(k) == row.get(k) for k in T8_ROW_MATCH_FIELDS)]
     if len(matches) != 1:
         row["comparison_error"] = "The exact byte plan has no unique measured T8 row"
         return

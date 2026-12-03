@@ -1177,6 +1177,54 @@ A matching rung alone cannot bind historical TCQ or L12 quality to served L14.
 This CPU unweighted weight-space screen is not served KL or serving qualification.
 Existing unscoped populations are not retagged by this producer correction (#1372).
 
+### PQ2364 T4 coverage before measurement
+
+Issue #1468 freezes the D41 cell scope in
+[coverage.json](reports/t4-pq2364/coverage.json). Inclusive q256 intervals use
+step one. `D49` lists the pure rungs within each recipe's domain. The cell
+roster comes from the D41 publisher and separates balanced routing from
+recorded routing. The WINDOW L14 timing plan uses the exact case keys from
+`t4_fused_qualify.requested_keys`. The producer uses resident weights, seeded
+routes, and rank-local TP cuts. Recorded routing, streamed dense weights,
+mixed rungs, and distributed TP have separate dispositions.
+
+For each applicable producer case, compare T4 and T8 at equal full-container
+bytes. The pair must agree on geometry, TP rank, inputs, weights, and routing.
+The T8 baseline must have successful serving and graph results and valid raw
+samples. The producer requires T4 time divided by T8 time to be at most 1.5
+for both eager and graph timing.
+
+[reuse-plan.json](reports/t4-pq2364/reuse-plan.json) binds historical TCQ
+timings to the corrected build, original action, input read set and actual
+plane census. A timing applies only to the source, binary set, recipe, cell and
+protocol on its receipt. The published q896 menu keeps its existing
+performance-only scope. The old reader failures and held measurements remain
+unavailable. Historical dense WINDOW L12 requires a matching production
+launch. The packed diagnostic and production WINDOW L14 have separate launch
+identities. Sampled CPU weight-space SSE is screen evidence. Qualification
+still requires independent arithmetic, native, quality and serving evidence
+for the applicable scope.
+
+Run `python -m experiments.t4_code.t4_coverage --out docs/reports/t4-pq2364 --check-coverage
+/mnt/shared/tessera-measurements` on the admitted CPU runner. The check
+reconstructs both files and reads the primary receipts. W2 uses the missing
+D49 cells to plan a pilot. The check authenticates the auxiliary receipts
+with the reviewed SHA-256 digests and verifies each cubin against its table
+entry. Inputs and output paths must use regular files and directories without
+symbolic links. The retained timing proxy gives about 41.2 GPU minutes for
+the 672 D49 producer keys. Use a new pilot to estimate the current build.
+A planned campaign above 120 GPU minutes requires CEO
+approval. Obtain fresh D1 disk evidence before the pilot. Refresh the D1
+evidence before publication if it expires.
+
+PR #994 and issue #1082 landed the D41 adapter source and tests. Issues #1372
+through #1375 own the source proof, quality, geometry and publication work.
+Use matching production WINDOW receipts from #1326 and #1327. Issue #1122
+accepts a finite stock-reference arithmetic domain on GB10. The fused
+epilogue, reduction and TP2 require their own receipts. W2 must bind those
+acceptance receipts to the proposed cells. The PQ2364 consumer takes the
+published menu after that work.
+
 Re-stamped 2026-10-06 for issue #1005: the default-off D41 T4
 `--packed-reader` measures mixed span-two TCQ, research twelve-bit WINDOW
 and served fourteen-bit WINDOW recipes. `compact_prep.prepare_a4_wire_compact`
@@ -5203,6 +5251,41 @@ shard runner `tools/selected_population.py` and their tests are deleted; Git
 history keeps them. The module docstring of the resolver and
 `tests/test_source_dependencies.py` keep its boundary rules (#325, #338, #339,
 #353, #923, #1010, #1011).
+**The repository scan has a Rust port; Python stays the reference (#2239).**
+`source_dependencies.scan_files` is the batch that the directory-read census
+runs: every tracked module, scanned together, because a helper that executes
+source in one file changes the verdict of its callers. The port runs only
+when two variables are set together: `TESSERA_SRCDEPS_RS`, the absolute,
+normalized path of the binary of `rust/crates/tessera-srcdeps-rs`, and
+`TESSERA_SRCDEPS_RS_SHA256`, its SHA-256 as 64 lowercase hex digits.
+`scan_files` checks them before it looks at the batch. It opens the path one
+directory at a time and follows no link. The file must be regular and
+executable by the caller, and the bytes read once from that descriptor must
+hash to the pin. Those bytes are copied into a sealed `memfd`, and the sealed
+copy runs, so a change to the file after the check cannot reach the scan. The
+port gets the batch as JSON, and its reply must be strict UTF-8 JSON in schema
+version 1 exactly: no duplicate key, no `NaN`, and either a row of the exact
+field types for each requested path or a decline of requested paths. The binary
+parses with ruff at Python 3.12 and lowers the tree to the CPython `ast`
+shape, with children in `_fields` order, because the scan's results depend on
+visit order. When it cannot answer a file exactly, it declines the whole
+batch and the Python reference scans it. Such a file is not a regular file,
+has a parse error, nests brackets deeper than CPython's tokenizer allows (200
+bracket tokens, counted as CPython counts them), has a tree deeper than 200,
+asks the filesystem about a path with a NUL, uses a glob bracket expression,
+or is another case that `tree.rs` or `scan.rs` names. Any fault in the
+configuration, the run or the reply raises an error that names
+`TESSERA_SRCDEPS_RS`; only a valid decline falls back to Python. The census
+tests compare the port with the reference on every tracked Python file, for
+the results and for the order of calls and bindings.
+`tests/test_source_dependencies.py` compares them on adversarial fixtures.
+Bazel does not build the crate, so these tests skip there. A Flux job builds
+the binary, sets both variables to it and runs them; the runner scripts are
+fleet tooling and stay out of the repository. The measurement record
+`docs/measurements/2026-12-02-tessera-srcdeps-rs-benchmark.md` names the
+scripts and the receipts of each run.
+`tools/bazel/evidence.py` calls the Python functions directly and does not use
+the port.
 A delegated runner-fix task records
 its targeted regression evidence while the coordinator owns the final full
 dual-population integration run.
@@ -7452,6 +7535,29 @@ whatever the encoder accepts reconstructs identically before and after the
 wire.
 
 ### 3.6 The Triton kernel lane is the oracle side, and it may copy a strided activation
+
+Triton reads physical storage. The GEMV and GEMM oracles resolve the activation's lazy negative sign before launch.
+The fused LUT, TCQ and window encoders also give Triton the logical values of borrowed inputs.
+Window and A4 readers reject lazy negative packed metadata by field name.
+A4 checks the source fields before label conversion and device copies.
+Batch and incremental expert stacking check the same seven source planes before copying any field.
+The incremental axis also checks a joined LUT before replacing its slot.
+The five public window operators register a fallthrough for PyTorch's Negative dispatch key.
+Their opaque implementations receive the original views during full-graph execution.
+They resolve activations before casts, value tables before kernel reads, and row scales before multiplication.
+Direct FP8 tile decode also checks its packed code table.
+Selected-expert decode retains the groups it validates for every launch chunk.
+Wire packers check the destination against the original input views before word preparation.
+A destination may use a gap between strided input elements. It cannot overlap any occupied byte.
+They give Triton contiguous words, column offsets and permutations after the overlap check.
+Borrowed word buffers must include both slack words used by the final unaligned read.
+They reject a lazy negative destination even for an empty pack.
+They check reused word scratch before clearing or writing either buffer.
+The compact A4 loader checks all seven factory slots before it stages input bytes or writes any slot.
+The compact loader checks the sign of its scratch buffer before copying each source plane.
+Reused BODY and scale staging views must leave the cached byte-reversal index intact.
+The window destination must be disjoint from the bytes that either staging view will write. Each rate group writes its own slice, including padding.
+
 
 `tessera.kernel` is Tessera's own decode-in-the-mainloop kernel: the Triton
 GEMVs and the prefill `tessera_gemm`. It is the *oracle side* of the NVFP4
@@ -11497,6 +11603,39 @@ same unchanged identity object with the selected bundle. Missing source hashes
 are computed through the existing affinity-bounded parallel hasher. The cached
 export receipt records which hashes were read or reused; no cache entry is
 inferred from a filename or a prior digest without its original stat fence.
+
+### Dense encode handoff
+
+Run the exporter with `--encode-dense-only` and a fresh output directory.
+This phase uses the serving plan's dense role slices and padding. It writes
+the original role wires and publishes `manifest.json` after the wire
+files and their directory entries are durable. The manifest uses the
+existing local cached-unit bundle schema. Each receipt binds the exact role
+geometry, the wire's `branch.unit_id`, the source and Hessian inputs, the
+recipe, and the producer. It also binds the plan and input-scale snapshots.
+The producer can reuse verified shard digests with `--source-digest-cache`.
+Both dense handoff phases refuse plans that select `embedding_gather`.
+
+After the producer exits, run the exporter with `--device cpu`,
+`--dense-cache PATH/manifest.json`, and a fresh serving output directory.
+For a plan with experts, also supply `--cached-expert-units`. The exporter
+checks that both bundles cover their planned units and verifies each
+original wire before packing it. Each routed wire must carry the logical
+projection tensor as its `branch.unit_id`, including the `.weight` suffix.
+A format-only ID cannot identify a routed projection and the exporter
+refuses it. The CPU phase runs encoder identity fixtures on CPU and adopts
+the checkpoint wires without encoding checkpoint weights.
+Both phases compare the planned tensor-to-shard map and config with the
+sealed source. The exporter stages each shard it reads in a private file.
+It checks the digest of the bytes it copies and compares the staged shapes
+with the shapes it planned. Expert intake and the pack loop read the same
+staged shard. The exporter releases each staged shard after use, so scratch
+space must cover the shards in use and those read ahead by expert intake.
+Whole cached export checks copied auxiliary file digests before it publishes
+the serving config. Each cached run claims its output directories before it
+writes. If you supply `--stock-twin`, use a distinct, fresh directory for
+the twin. If packing fails, use the same handoff with fresh output
+directories.
 
 The GLM CPU campaign launcher (`tools/run_glm_cached_cpu_export.py`) is a
 reuse-only wrapper around this same exporter. It requires digest-bound actual
