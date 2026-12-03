@@ -2657,6 +2657,7 @@ def main():
                             _glm_head_owner(src_config),
                             SimpleNamespace(org_vocab_size=rows, num_embeddings=rows,
                                             num_embeddings_padded=vocab_parallel_rows(rows, 1)),
+                            families=(FP8,),
                         )
                     except ValueError as exc:
                         raise SystemExit(f"{name}: {exc}") from exc

@@ -2722,12 +2722,21 @@ checkpoint that declares no head gets `None` as before, and vLLM serves the
 head BF16. vLLM calls the dense method on the head as it does on a Linear:
 `create_weights` receives the layer's TP coordinates, one output partition of
 `num_embeddings_per_partition` rows and `num_embeddings_padded` as the output
-size, so the shard plan cuts each rank's vocabulary rows. Before any weight
-exists, the route refuses a family no test has served as a head (only
-`TESSERA_FP8` today), a structure other than dense, a padded or extended
-vocabulary, and a tie. It also binds the head's prefix so the route trace can
-name it. `serving.mtp_draft_lifetime` accepts a prepared Tessera head as the
-target head the fd4a15126 draft shares.
+size, so the shard plan cuts each rank's vocabulary rows. A declared head can
+use the T8, T16 or T4 dense method (#1334). The method applies the rank's
+bias to its logits. T4 also loads the checkpoint's static activation scale.
+The route refuses padded and extended vocabularies, non-dense declarations
+and tied heads. It binds the head's prefix for the route trace.
+The fd4a15126 MTP draft shares the prepared target head object. The dense
+method must declare at least one resident tensor, and every declared tensor
+must be on the input embedding's device.
+
+The GLM producer still selects only explicit T8 heads. PrismaQuant's head
+allocation decision remains with the owner of #750. The T16 and T4 head tests
+check sampled-row logits on both TP2 ranks. T16 uses decoded weights as its
+reference. T4 uses the stock W4A4 product with vLLM's FP4 activation quantizer.
+Performance qualification requires the 77440 × 4096 TP2 rank shape, eager and graph replay,
+matched-byte D41 timing, and measured power and work per joule.
 
 Re-stamped 2026-09-30 for one dense launch per module on the E4M3 libraries
 (tessera#750 WP2). `routed_fused.dense_forward_roles` launches all of a merged
