@@ -3445,14 +3445,6 @@ def _main(resources):
         print(f"partition {index}/{count}: {len(selected)} source tensors, "
               f"{len(stack_plan)} routed stacks, {len(modules)} dense modules", flush=True)
 
-    # The export owns these sidecars even when a source shard carries an older value.
-    source_scales = {wire_input_scale_key(module + ".wire_bytes") for module in modules}
-    source_scales.update(source_input_scale_key(unit["tensor"]) for spec in stack_plan.values()
-                         for unit in spec["units"])
-    sharded_source = len(shards) > 1
-    shards = {shard: kept for shard, names in shards.items()
-              if (kept := [name for name in names if name not in source_scales])}
-
     cached_units = None
     historical_producer = None
     cached_identity = None
@@ -3476,6 +3468,14 @@ def _main(resources):
                                   if partition_owner(name, count) == index}
         if inventory != expected_inventory or len(inventory) != sum(map(len, shards.values())):
             raise ValueError("planned source inventory differs from the sealed tensor-to-shard map")
+
+    # The export owns these sidecars even when a source shard carries an older value.
+    source_scales = {wire_input_scale_key(module + ".wire_bytes") for module in modules}
+    source_scales.update(source_input_scale_key(unit["tensor"]) for spec in stack_plan.values()
+                         for unit in spec["units"])
+    sharded_source = len(shards) > 1
+    shards = {shard: kept for shard, names in shards.items()
+              if (kept := [name for name in names if name not in source_scales])}
     if dense_phase:
         roles_by_tensor = {}
         dense_keys = set()
