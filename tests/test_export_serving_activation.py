@@ -1,7 +1,6 @@
 """One activation choice per served module, with the same frozen weights."""
 import hashlib
 import json
-from functools import partial
 
 import pytest
 torch = pytest.importorskip("torch")
@@ -13,6 +12,7 @@ from tessera.serving import telemetry
 from tessera.serving.dispatch_spec import FUSED_MODULE_FIELDS
 from tessera.serving_parts import dense_resident_bytes_resident_mode, merge_serving_parts, source_identity
 from tessera.serving_plan import module_scheme_key, validate_serving_plan
+from export_serving_support import activation_checkpoint
 from tessera.wire_recipes import _recipe_kwargs, served_recipe
 
 
@@ -52,23 +52,7 @@ def test_dense_price_keeps_one_weight_multiplier_per_role():
 @pytest.mark.parametrize("routed", [False, True], ids=["dense", "routed"])
 @pytest.mark.parametrize("override", [False, True], ids=["strict", "override"])
 def test_unbacked_activation_export(tmp_path, monkeypatch, grid, rung, operator, routed, override):
-    module = "model.layers.2.feed_forward." + ("experts" if routed else "w2")
-    target = module if routed else module + ".weight"
-    names = [f"{module}.0.{role}.weight" for role in ("w1", "w2", "w3")] if routed else [target]
-    generator = torch.Generator().manual_seed(2185)
-    save_file({name: torch.randn(256, 256, generator=generator).bfloat16() for name in names},
-              str(tmp_path / "model.safetensors"))
-    (tmp_path / "config.json").write_text(json.dumps({
-        "architectures": ["Lfm2MoeForCausalLM"], "hidden_size": 256,
-        "moe_intermediate_size": 256, "num_experts": 1}))
-    plan = tmp_path / "plan.json"
-    plan.write_text(json.dumps({target: {"grid": grid, "q256": rung, "activation_contract": operator}}))
-    out = tmp_path / "out"
-    monkeypatch.setattr(export, "encode_linear_planes", partial(export.encode_linear_planes, scale_refit=0))
-    monkeypatch.setattr(export, "output_partitions", lambda census, name: [256])
-    monkeypatch.setattr("sys.argv", ["export", str(tmp_path), str(out), "--plan-json", str(plan),
-                                    "--device", "cpu", "--allow-unrouted",
-                                    *(["--allow-unserveable"] if override else [])])
+    module, out = activation_checkpoint(tmp_path, monkeypatch, grid, rung, operator, routed, override)
     if override:
         export.main()
         manifest = json.loads((out / "tessera_serving_manifest.json").read_text())

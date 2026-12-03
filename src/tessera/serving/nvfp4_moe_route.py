@@ -6,7 +6,7 @@ group, then FusedRoutedE2M1MoE owns the native eager and graph forwards.
 No whole weight, TCQ reader, stock backend or compact FP8/BF16 substitute
 is part of this serving route.
 
-Static input globals remain checkpoint facts, reduced exactly as before:
+T2 quantizes both GEMM inputs per row. T1 reduces the static checkpoint globals:
 invert each calibrated capacity-over-amax, take the maximum reciprocal over
 all experts and projections of a GEMM input, then invert back. Weight globals
 are never joined across gate/up or experts. Rank-local row cuts carry WINDOW
@@ -31,7 +31,7 @@ from .moe_route import SHARD_TO_GROUP, _bind_module_prefix, _packed_group_shard_
 from .scheme import (GROUP_SIZE, MOE_GROUPS, ROUTES, ROUTED_FUSED_WINDOW_E2M1_SYMBOL,
                      STRUCTURE_ROUTED_MOE, TESSERA_NVFP4, expert_role_declarations,
                      launch_pairs, moe_census_symbol_base as census_symbol_base,
-                     route_launches, require_activation_execution, validate_tessera_moe_scheme)
+                     require_full_activation_k, route_launches, window_nvfp4_two_term, validate_tessera_moe_scheme)
 from .telemetry import DECODER_NATIVE_ROUTED_FUSED_WINDOW_E2M1, emit_route, route_shape
 
 __all__ = [
@@ -174,12 +174,13 @@ def build_tessera_nvfp4_moe_method(scheme: Mapping, prefix: str, mode: str, laye
     if mode not in MODES:
         raise ValueError(f"unknown residency mode {mode!r}")
     declared = validate_tessera_moe_scheme(scheme, prefix)
-    require_activation_execution(declared, prefix)
     family = declared["family"]
     if family != TESSERA_NVFP4:
         raise ValueError(
             f"tessera target {prefix!r}: this builder serves {TESSERA_NVFP4} expert stacks "
             f"and the sidecar declares {family}; scheme.MOE_BUILDERS names each family's own")
+    operator = declared["activation_contract"]
+    two_term = window_nvfp4_two_term(declared, prefix, mode)
     # The route trace names a module by ``layer.prefix`` and vLLM's fused MoE
     # stores none; ``moe_route._bind_module_prefix`` says why and what it keeps.
     _bind_module_prefix(layer, prefix)
@@ -233,6 +234,7 @@ def build_tessera_nvfp4_moe_method(scheme: Mapping, prefix: str, mode: str, laye
             if self._tp_size < 1 or not 0 <= self._tp_rank < self._tp_size:
                 raise ValueError(f"tessera target {prefix!r}: invalid tensor-parallel "
                                  f"rank {self._tp_rank} of {self._tp_size}")
+            require_full_activation_k(prefix, operator, self._tp_size > 1)
             # NO stock modular kernel and NO stock experts class: the native
             # grouped calls are this route's whole computation.  The runtime's
             # ``is_monolithic`` delegates to ``experts_cls`` whenever one is
@@ -311,8 +313,7 @@ def build_tessera_nvfp4_moe_method(scheme: Mapping, prefix: str, mode: str, laye
                     raise ValueError(f"tessera target {prefix!r} rank {self._tp_rank}: {reason}")
             n_rows = 2 * local
 
-            # The wires and the A-side scales: zero-byte anchors whose only
-            # job is to carry a loader.  ``RoutedExperts.load_weights`` calls
+            # The zero-byte wire parameters carry the loaders.  ``RoutedExperts.load_weights`` calls
             # ``param.weight_loader``; the stack's own loader dispatches on
             # the substrings "weight"/"scale" and would drop ``wire`` in
             # silence (``docs/measurements/tessera-moe-wire-loader-2026-09-03.md``).
@@ -324,16 +325,13 @@ def build_tessera_nvfp4_moe_method(scheme: Mapping, prefix: str, mode: str, laye
             set_weight_attrs(w2_wire, {"weight_loader": self._load_wire})
             # NaN until loaded: the finalizer refuses any expert projection
             # whose scale never arrived rather than serving it at 1.0.
-            w13_input_global = torch.nn.Parameter(
-                torch.full((experts, W13_PROJECTIONS), math.nan, dtype=torch.float32),
-                requires_grad=False)
-            w2_input_global = torch.nn.Parameter(
-                torch.full((experts,), math.nan, dtype=torch.float32), requires_grad=False)
-            layer.register_parameter("w13_input_global_scale", w13_input_global)
-            layer.register_parameter("w2_input_global_scale", w2_input_global)
-            set_weight_attrs(w13_input_global, {"weight_loader": self._load_input_global_scale})
-            set_weight_attrs(w2_input_global, {"weight_loader": self._load_input_global_scale})
-            self._input_global = {"w13": w13_input_global, "w2": w2_input_global}
+            self._input_global = {}
+            if not two_term:
+                for group, shape in (("w13", (experts, W13_PROJECTIONS)), ("w2", (experts,))):
+                    param = torch.nn.Parameter(torch.full(shape, math.nan, dtype=torch.float32), requires_grad=False)
+                    layer.register_parameter(f"{group}_input_global_scale", param)
+                    set_weight_attrs(param, {"weight_loader": self._load_input_global_scale})
+                    self._input_global[group] = param
 
             # The stock modelopt names stay registered as ZERO-SIZE anchors,
             # each with the refusing loader: a checkpoint carrying a stock
@@ -365,7 +363,7 @@ def build_tessera_nvfp4_moe_method(scheme: Mapping, prefix: str, mode: str, laye
             layer.tessera_mode = mode
             layer.tessera_family = family
             layer.tessera_structure = declared["structure"]
-            layer.tessera_activation_contract = declared["activation_contract"]
+            layer.tessera_activation_contract = operator
             layer.tessera_rows = n_rows
             layer.tessera_columns = hidden
 
@@ -378,9 +376,7 @@ def build_tessera_nvfp4_moe_method(scheme: Mapping, prefix: str, mode: str, laye
             raise ValueError(
                 f"tessera target {prefix!r} expert {expert_id} {shard_id}: the checkpoint "
                 f"carries a stock tensor ({weight_name!r}) for a stack the sidecar declares "
-                "as Tessera wires. A Tessera expert projection is ``wire`` plus "
-                f"``{INPUT_GLOBAL_SCALE_SUFFIX}``; refusing rather than overwriting a "
-                "decoded tile with checkpoint bytes.")
+                "as Tessera wires.")
 
         def _group_of(self, shard_id, expert_id):
             group, index = SHARD_TO_GROUP.get(str(shard_id), (None, None))
@@ -425,6 +421,10 @@ def build_tessera_nvfp4_moe_method(scheme: Mapping, prefix: str, mode: str, laye
                 raise ValueError(
                     f"tessera target {prefix!r}: expert {expert_id} {shard_id} already loaded")
             device = self._decode_device()
+            if two_term:
+                from .native_ops import require_window_nvfp4_t2_device
+
+                require_window_nvfp4_t2_device(device, prefix)
             self._intake.take(
                 group, index, expert_id, blob.detach().cpu().contiguous().numpy().tobytes(),
                 device, axes=self._axes)
@@ -472,8 +472,9 @@ def build_tessera_nvfp4_moe_method(scheme: Mapping, prefix: str, mode: str, laye
                 self._w13_len, self._w2_len, experts=experts,
                 stride13=int(groups["w13"]["wire_stride"]),
                 stride2=int(groups["w2"]["wire_stride"]))
-            for group in MOE_GROUPS:
-                scales = self._input_global[group].data
+            globals_ = {}
+            for group, param in self._input_global.items():
+                scales = param.data
                 bad = ~(torch.isfinite(scales) & (scales > 0))
                 if bool(bad.any()):
                     where = bad.nonzero().tolist()
@@ -482,21 +483,7 @@ def build_tessera_nvfp4_moe_method(scheme: Mapping, prefix: str, mode: str, laye
                         f"{group} carry no {INPUT_GLOBAL_SCALE_SUFFIX} (first {where[:8]}). W4A4 "
                         "needs a static A-side scale per expert projection; refusing rather "
                         "than quantising activations at 1.0.")
-            # modelopt's ``input_scale`` is the reciprocal of Tessera's
-            # ``input_global_scale`` (amax / capacity vs capacity / amax).
-            # Reducing reciprocal scales preserves the checkpoint semantics.
-            # The selected FlashInfer MoE backends aggregate the routed
-            # activation scale per layer/projection rather than per expert
-            # (``flashinfer_fp4_moe.py``'s
-            # ``is_global_sf_supported_for_nvfp4_backend`` computes it through
-            # ``amax_for_moe_activation_quant`` and repeats it across the
-            # experts; the oracle collapses a disagreeing vector the same way),
-            # so one quantizer scalar per GEMM is the served contract.  The
-            # native path reproduces that reduction instead of quantising per
-            # expert.
-            device = self._decode_device()
-            gs13 = _static_input_global(self._input_global["w13"].data, device)
-            gs2 = _static_input_global(self._input_global["w2"].data, device)
+                globals_[group] = _static_input_global(scales, self._decode_device())
             from ..routed_fused_e2m1 import FusedRoutedE2M1MoE
             from ..native_window_moe import checked_swiglu_limit
 
@@ -519,11 +506,13 @@ def build_tessera_nvfp4_moe_method(scheme: Mapping, prefix: str, mode: str, laye
                     f"tessera target {prefix!r}: apply_router_weight_on_input requires topk=1")
             bundles = _window_bundles(self._axes, experts, declared["expert_classes"])
             layer.tessera_routed_fused = FusedRoutedE2M1MoE.from_bundles(
-                bundles.gate, bundles.up, bundles.down, gs13=gs13, gs2=gs2)
+                bundles.gate, bundles.up, bundles.down, gs13=globals_.get("w13"), gs2=globals_.get("w2"),
+                two_term_act=two_term)
             self._axes = None
             self._intake.release()
             del layer.w13_wire, layer.w2_wire
-            del layer.w13_input_global_scale, layer.w2_input_global_scale
+            for group in self._input_global:
+                delattr(layer, f"{group}_input_global_scale")
             layer.tessera_w13_wire_len = None
             layer.tessera_w2_wire_len = None
             self._intake = None
@@ -533,8 +522,7 @@ def build_tessera_nvfp4_moe_method(scheme: Mapping, prefix: str, mode: str, laye
             # The runtime asks a method whose config is None for one before it
             # serves; build it here, once, from the model's own facts.
             self.moe_quant_config = self.get_fused_moe_quant_config(layer)
-            layer.tessera_decoder = DECODER_NATIVE_ROUTED_FUSED_WINDOW_E2M1
-            layer.tessera_backend = GEMM_SYMBOL
+            layer.tessera_backend, layer.tessera_decoder = layer.tessera_routed_fused.launch_pair
 
 
         def get_fused_moe_quant_config(self, layer):
