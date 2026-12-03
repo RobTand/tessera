@@ -1,0 +1,131 @@
+"""Exercise the stock weight-conversion boundary and the served operation."""
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+
+def test_entry_point_installs_stock_t2():
+    import ast
+    import inspect
+    from tessera import serving
+    from tessera.serving import stock_nvfp4_t2
+
+    body = ast.parse(inspect.getsource(serving.register)).body[0].body
+    # Both import and call must be unconditional.
+    names = [a.asname or a.name for node in body if isinstance(node, ast.ImportFrom)
+             and node.module == "stock_nvfp4_t2" for a in node.names if a.name == "install"]
+    assert any(isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
+               and getattr(node.value.func, "id", None) in names for node in body)
+    assert callable(stock_nvfp4_t2.install)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip is not None
+                    or torch.cuda.get_device_capability() != (12, 1), reason="requires GB10 SM121 NVFP4 MMA")
+@pytest.mark.parametrize("change", ["eligible", "tp", "ep", "activation", "swiglu", "router", "shared",
+                                    "storage", "strides", "negative", "geometry", "globals", "arch"])
+def test_stock_conversion_decision(change, monkeypatch):
+    from tessera.serving import stock_nvfp4_t2 as adapter
+
+    def plane(*shape, dtype):
+        return torch.ones(shape, device="cuda", dtype=dtype)
+    layer = SimpleNamespace(layer_name="experts", activation="silu", apply_router_weight_on_input=False,
+                            expert_map_manager=SimpleNamespace(num_fused_shared_experts=0))
+    for prefix, rows, width in (("w13", 128, 64), ("w2", 64, 64)):
+        setattr(layer, prefix + "_weight_packed", plane(2, rows, width // 2, dtype=torch.uint8))
+        setattr(layer, prefix + "_weight_scale", plane(2, rows, width // 16, dtype=torch.float8_e4m3fn))
+    layer.w13_weight_global_scale = plane(2, 2, dtype=torch.float32)
+    layer.w2_weight_global_scale = plane(2, dtype=torch.float32)
+    moe = SimpleNamespace(in_dtype=torch.bfloat16, is_act_and_mul=True, tp_size=1, ep_size=1, dp_size=1,
+                          pcp_size=1, sp_size=1, use_ep=False, has_bias=False, is_lora_enabled=False,
+                          num_local_experts=2, num_logical_experts=2, num_experts=2, experts_per_token=2,
+                          hidden_dim=64, intermediate_size_per_partition=64)
+    method = SimpleNamespace(use_a16=False, group_size=16, moe=moe)
+    runner = SimpleNamespace(routed_experts=layer, shared_experts=None)
+    if change == "tp": moe.tp_size = 2
+    if change == "ep": moe.ep_size = 2
+    if change == "activation": layer.activation = "relu"
+    if change == "swiglu": layer.swiglu_alpha = 1.5
+    if change == "router": layer.apply_router_weight_on_input = True
+    if change == "shared": runner.shared_experts = object()
+    if change == "storage":
+        layer.w2_weight_packed = plane(4097, dtype=torch.uint8)[1:].view(2, 64, 32)
+    if change == "strides": layer.w13_weight_packed = layer.w13_weight_packed.transpose(0, 1)
+    if change == "negative": layer.w2_weight_scale = torch._neg_view(layer.w2_weight_scale)
+    if change == "geometry": moe.hidden_dim = 128
+    if change == "globals": layer.w13_weight_global_scale[1, 1] = 2
+    if change == "arch":
+        from tessera.serving import stock_nvfp4_native
+
+        monkeypatch.setattr(adapter, "probed_platform_token", lambda *_: "sm_120")
+        monkeypatch.setattr(stock_nvfp4_native, "bind", lambda _: None)
+    packed = layer.w13_weight_packed
+    binding = adapter.prepare(method, layer, runner)
+    assert layer.w13_weight_packed is packed
+    if change == "eligible":
+        assert binding.w13[0].data_ptr() == packed.data_ptr()
+        assert binding.w13[1].data_ptr() == layer.w13_weight_scale.data_ptr()
+        assert binding.launch_identity() == dict(symbol="tessera::stock_nvfp4_routed_moe_t2",
+                                                  decoder="stock_nvfp4_multi_term_t2", num_terms=2,
+                                                  activation_contract="e2m1_group16_ue4m3_dynamic_t2")
+    else:
+        assert binding is None
+
+
+def test_installed_method_runs_original_converter_once(monkeypatch, tmp_path, caplog):
+    import hashlib
+    import sys
+    from types import ModuleType
+    from tessera.serving import stock_nvfp4_t2 as adapter
+
+    path = tmp_path / "stock.py"
+    path.write_bytes(b"inspected stock fixture")
+    modules = tuple(ModuleType(name) for name in adapter._MODULES)
+    for module in modules:
+        module.__file__ = str(path)
+
+    class Stock:
+        is_monolithic = property(lambda self: True)
+
+        def process_weights_after_loading(self, layer):
+            layer.converted.append(layer.w13_weight_packed)
+            return "converted"
+
+        def get_fused_moe_quant_config(self, layer):
+            return "stock"
+
+        def apply(self, layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input):
+            return "stock"
+
+    Stock.process_weights_after_loading.__module__ = modules[0].__name__
+    setattr(modules[0], adapter._METHOD, Stock)
+    monkeypatch.setattr(adapter, "import_modules", lambda _: (modules, ""))
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    monkeypatch.setattr(adapter, "_IMAGE", adapter.InspectedInterface("fixture", (digest,) * len(modules)))
+    layer = SimpleNamespace(layer_name="experts", w13_weight_packed=object(), converted=[])
+    runner = SimpleNamespace(routed_experts=layer, shared_experts=object())
+    config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context={"experts": runner}))
+    monkeypatch.setitem(sys.modules, "vllm.config", SimpleNamespace(get_current_vllm_config=lambda: config))
+    monkeypatch.setitem(sys.modules, "vllm.forward_context", SimpleNamespace(get_forward_context=lambda: None))
+
+    modules[3].ShortConv = type("ShortConv", (), {})
+    assert adapter.install()
+    installed = Stock.process_weights_after_loading
+    assert adapter.install() and Stock.process_weights_after_loading is installed
+    method = Stock()
+    method.moe = object()
+    assert method.process_weights_after_loading(layer) == "converted"
+    assert layer.converted == [layer.w13_weight_packed]
+    assert method.is_monolithic and method.get_fused_moe_quant_config(layer) == "stock"
+    binding = object()
+    with monkeypatch.context() as patch:
+        patch.setattr(adapter, "prepare", lambda *_: binding)
+        method.process_weights_after_loading(layer)
+    assert type(method) is not Stock and method.stock_t2 is binding
+    assert method.process_weights_after_loading(layer) == "converted"
+    assert type(method) is Stock and not hasattr(method, "stock_t2")
+    assert layer.converted == [layer.w13_weight_packed] * 2
+    caplog.set_level("INFO", logger=adapter.__name__)
+    path.write_bytes(b"replaced stock binary")
+    assert not adapter.install()
+    assert "no inspected interface matches" in caplog.text
