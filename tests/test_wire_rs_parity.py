@@ -23,12 +23,15 @@ from tessera import _wire_rs, scale_codec
 LIB = os.environ.get("TESSERA_WIRE_RS_LIB")
 _F_GET_SEALS = 1034  # linux/fcntl.h; CPython builds can lack the name
 _PIN = "0" * 64
+#: Handles ``_wire_rs`` unloaded while the ``fresh`` fixture stood in for ``dlclose``.
+UNLOADED: "list[int]" = []
 
 
 @pytest.fixture
 def fresh(monkeypatch):
     """A process that has made no wire call yet, with no engine configured or registered."""
     monkeypatch.setattr(scale_codec, "_census_engine", None)
+    monkeypatch.setattr(_wire_rs, "_dlclose", UNLOADED.append, raising=False)
     monkeypatch.setattr(_wire_rs, "_SEEN", None)
     monkeypatch.setattr(_wire_rs, "_LOADED", {})
     for name in _wire_rs._ENV:
@@ -146,50 +149,61 @@ def test_symlink_fifo_directory_and_wrong_pin_are_refused(fresh, tmp_path):
             _wire_rs.load(path, pin)
 
 
-class _Descriptors:
-    """Record each descriptor ``load`` acquires and really closes, and inject one ``KeyboardInterrupt``.
+def _open_descriptors(limit=1024):
+    """The descriptor numbers below ``limit`` that are open, probed by ``fstat`` (no directory read)."""
+    alive = set()
+    for fd in range(limit):
+        try:
+            os.fstat(fd)
+        except OSError:
+            continue
+        alive.add(fd)
+    return alive
 
-    ``where`` is ``None`` (never), ``("acquired", k)`` -- at the first line ``_wire_rs`` runs
-    after its k-th acquisition --, or ``("before-close", k)`` / ``("after-close", k)`` -- on
-    either side of the k-th close call's syscall.
+
+#: Lines that open a ``with`` block in ``_wire_rs``.  CPython 3.12 runs a block's exit
+#: (the ``__exit__`` call) under the ``with`` line, outside the block's own exception
+#: range, so an interrupt raised there lands in the cleanup itself, which no Python
+#: construct can defend.  The sweep covers every other line.
+_WITH_LINES = frozenset(
+    number for number, text in enumerate(open(_wire_rs.__file__, encoding="utf-8").read().splitlines(), 1)
+    if text.lstrip().startswith("with ")
+)
+
+
+class _Descriptors:
+    """Record each descriptor ``load`` really closes, and inject one ``KeyboardInterrupt``.
+
+    ``where`` is ``None`` (never), ``("line", k)`` -- at the k-th line any ``_wire_rs`` frame
+    runs outside a ``with`` line, ``_open_owned`` included --, or ``("after-close", k)`` --
+    after the k-th close syscall.  Nothing wraps ``memfd_create``, so its real path runs.
     """
 
     def __init__(self, patch, where=None):
-        self.opened, self.closed, self.fired = [], [], False
+        self.closed, self.fired, self.at = [], False, None
         kind, index = where or (None, 0)
-        real_open, real_close, real_memfd = os.open, os.close, _wire_rs._memfd_create
-        closes, pending = [0], []
+        real_close = os.close
+        counts = {"line": 0, "after-close": 0}
 
-        def acquired(fd):
-            self.opened.append(fd)
-            if kind == "acquired" and len(self.opened) == index:
-                pending.append(fd)
-            return fd
+        def due(event, at):
+            counts[event] += 1
+            if not self.fired and kind == event and counts[event] == index:
+                self.fired, self.at = True, at
+                raise KeyboardInterrupt
 
         def closing(fd):
-            closes[0] += 1
-            hit = not self.fired and closes[0] == index
-            if hit and kind == "before-close":
-                self.fired = True
-                raise KeyboardInterrupt
             real_close(fd)
             self.closed.append(fd)
-            if hit and kind == "after-close":
-                self.fired = True
-                raise KeyboardInterrupt
+            due("after-close", ("close", fd))
 
         def line(frame, event, arg):
-            if event == "line" and pending:
-                pending.clear()
-                self.fired = True
-                raise KeyboardInterrupt
+            if event == "line" and frame.f_lineno not in _WITH_LINES:
+                due("line", (frame.f_code.co_name, frame.f_lineno))
             return line
 
-        patch.setattr(_wire_rs.os, "open", lambda *args, **kwargs: acquired(real_open(*args, **kwargs)))
-        patch.setattr(_wire_rs, "_memfd_create", lambda *args: acquired(real_memfd(*args)))
         patch.setattr(_wire_rs.os, "close", closing)
         self.tracer = (lambda frame, event, arg: line if frame.f_globals is vars(_wire_rs) else None) \
-            if kind == "acquired" else None
+            if kind == "line" else None
 
     def load(self, path, pin):
         previous = sys.gettrace()
@@ -199,46 +213,46 @@ class _Descriptors:
         finally:
             sys.settrace(previous)
 
-    def assert_each_closed_once(self, held=()):
-        assert self.opened
-        assert sorted(self.closed + list(held)) == sorted(self.opened)
-        for fd in self.opened:
-            if fd in held:
-                continue
-            with pytest.raises(OSError) as closed:
-                os.fstat(fd)
-            assert closed.value.errno == errno.EBADF
 
+@pytest.mark.parametrize("kind", ["line", "after-close"])
+def test_an_interrupt_anywhere_leaks_and_double_closes_nothing(fresh, tmp_path, monkeypatch, kind):
+    """Sweep one interrupt over every line ``_wire_rs`` runs, or after every close, until a load completes.
 
-@pytest.mark.parametrize("kind", ["acquired", "before-close", "after-close"])
-def test_an_interrupt_around_any_descriptor_leaks_and_double_closes_nothing(fresh, tmp_path, monkeypatch, kind):
-    """Sweep the interrupt over every acquisition, and both sides of every close, until a load completes."""
+    Afterwards no descriptor opened by the load is still open, except the memfd a completed
+    (or completing) load kept in ``_SEALED``, which must be open; and none was closed twice,
+    which would have raised ``EBADF`` instead of the interrupt.  Every leaking injection is listed, by
+    function and line.
+    """
     lib = tmp_path / "lib.so"
     lib.write_bytes(b"pinned bytes")
     pin = _pin_of(lib)
     monkeypatch.setattr(_wire_rs.ctypes, "CDLL",
                         lambda path: _stub(twr_abi_version=_wire_rs.ABI_VERSION, twr_scale_classes=0))
-    interrupted = 0
-    for index in range(1, 128):
+    interrupted, leaks = 0, []
+    for index in range(1, 4096):
+        kept, before = len(_wire_rs._SEALED), _open_descriptors()
         with monkeypatch.context() as patch:
             descriptors = _Descriptors(patch, (kind, index))
             try:
                 descriptors.load(str(lib), pin)
             except KeyboardInterrupt:
                 assert descriptors.fired
-                descriptors.assert_each_closed_once()
                 interrupted += 1
-                continue
-        assert not descriptors.fired
-        memfd = descriptors.opened[-1]
-        assert _wire_rs._SEALED[-1] == memfd
-        descriptors.assert_each_closed_once(held=(memfd,))
-        break
+        held = set(_wire_rs._SEALED[kept:])
+        alive = _open_descriptors()
+        if alive - before - held or held - alive:
+            leaks.append((descriptors.at, sorted(alive - before - held), sorted(held - alive)))
+        if not descriptors.fired:
+            assert len(_wire_rs._SEALED[kept:]) == 1
+            break
     else:
         pytest.fail("no load completed")
-    # Acquired: "/", each of the path's directories, the leaf and the memfd. Closed: all but the memfd.
-    components = len(str(lib).split("/")) - 1
-    assert interrupted == (components + 2 if kind == "acquired" else components + 1)
+    assert leaks == [], "\n".join(f"{at}: left open {open_}, kept but closed {closed}"
+                                   for at, open_, closed in leaks)
+    if kind == "after-close":  # "/", each of the path's directories and the leaf
+        assert interrupted == len(str(lib).split("/"))
+    else:
+        assert interrupted > 4 * len(str(lib).split("/"))
 
 
 @pytest.mark.parametrize("call", ["fstat", "read"])
@@ -250,12 +264,14 @@ def test_a_read_fault_is_a_wire_engine_error_and_closes_the_file(fresh, tmp_path
     def fault(*args):
         raise OSError(errno.EIO, "injected fault")
 
+    before = _open_descriptors()
     with monkeypatch.context() as patch:
         descriptors = _Descriptors(patch)
         patch.setattr(_wire_rs.os, call, fault)
         with pytest.raises(_wire_rs.WireEngineError, match="cannot read: .*injected fault"):
             _wire_rs.load(str(lib), pin)
-    descriptors.assert_each_closed_once()
+    assert _open_descriptors() == before
+    assert descriptors.closed and len(descriptors.closed) == len(set(descriptors.closed))
 
 
 def test_an_embedded_nul_is_refused_by_name(tmp_path):
@@ -266,7 +282,9 @@ def test_an_embedded_nul_is_refused_by_name(tmp_path):
 
 def _stub(**symbols):
     """A stand-in for the loaded library: ``ctypes`` sets attributes on each symbol."""
-    return types.SimpleNamespace(**{name: lambda *args, value=value: value for name, value in symbols.items()})
+    stub = types.SimpleNamespace(**{name: lambda *args, value=value: value for name, value in symbols.items()})
+    stub._handle = id(stub)
+    return stub
 
 
 def test_dlopen_maps_a_sealed_copy_of_the_verified_bytes(fresh, tmp_path, monkeypatch):
@@ -284,6 +302,45 @@ def test_dlopen_maps_a_sealed_copy_of_the_verified_bytes(fresh, tmp_path, monkey
     _wire_rs.load(str(lib), _pin_of(lib))
     assert seen == [(0x1 | 0x2 | 0x4 | 0x8, b"pinned bytes")]  # SEAL, SHRINK, GROW, WRITE
     assert os.fstat(_wire_rs._SEALED[-1]).st_size == len(b"pinned bytes")
+
+
+@pytest.mark.parametrize(
+    "symbols, message",
+    [
+        (dict(twr_abi_version=1, twr_scale_classes=0), "speaks ABI 1, not 2"),
+        (dict(twr_abi_version=2), "lacks a tessera-wire-rs symbol"),
+        (dict(twr_scale_classes=0), "lacks a tessera-wire-rs symbol"),
+    ],
+)
+def test_a_library_that_fails_validation_is_unloaded_and_its_memfd_closed(fresh, tmp_path, monkeypatch,
+                                                                         symbols, message):
+    lib = tmp_path / "lib.so"
+    lib.write_bytes(b"pinned bytes")
+    events, kept = [], list(_wire_rs._SEALED)
+    stub = _stub(**symbols)
+
+    def cdll(path):
+        events.append(("dlopen", int(path.removeprefix("/proc/self/fd/"))))
+        return stub
+
+    real_close = os.close
+
+    def closing(fd):
+        events.append(("close", fd))
+        real_close(fd)
+
+    monkeypatch.setattr(_wire_rs.ctypes, "CDLL", cdll)
+    monkeypatch.setattr(_wire_rs, "_dlclose", lambda handle: events.append(("dlclose", handle)), raising=False)
+    with monkeypatch.context() as patch:
+        patch.setattr(_wire_rs.os, "close", closing)
+        with pytest.raises(_wire_rs.WireEngineError, match=message):
+            _wire_rs.load(str(lib), _pin_of(lib))
+    memfd = next(fd for event, fd in events if event == "dlopen")
+    assert events[-2:] == [("dlclose", stub._handle), ("close", memfd)]
+    assert _wire_rs._SEALED == kept
+    with pytest.raises(OSError) as closed:
+        os.fstat(memfd)
+    assert closed.value.errno == errno.EBADF
 
 
 def test_wrong_abi_and_missing_symbols_are_refused(fresh, tmp_path, monkeypatch):

@@ -50,6 +50,9 @@ import os
 import re
 import stat
 import threading
+from _ctypes import dlclose as _dlclose
+from collections import deque
+from contextlib import ExitStack
 
 from . import scale_codec
 
@@ -76,18 +79,13 @@ _MFD_FLAGS = 0x1 | 0x2  # MFD_CLOEXEC | MFD_ALLOW_SEALING
 _F_ADD_SEALS = 1033
 _SEALS = 0x1 | 0x2 | 0x4 | 0x8  # F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE
 
+#: ``memfd_create(name: bytes, flags) -> fd``, called with no Python frame between the
+#: syscall and its owner: ``os``'s when it has one, else libc's (-1 and errno on failure).
 if hasattr(os, "memfd_create"):
     _memfd_create = os.memfd_create
 else:
-    _libc_memfd_create = ctypes.CDLL(None, use_errno=True).memfd_create
-    _libc_memfd_create.argtypes, _libc_memfd_create.restype = (ctypes.c_char_p, ctypes.c_uint), ctypes.c_int
-
-    def _memfd_create(name: str, flags: int) -> int:
-        fd = _libc_memfd_create(name.encode(), flags)
-        if fd < 0:
-            error = ctypes.get_errno()
-            raise OSError(error, f"memfd_create: {os.strerror(error)}")
-        return fd
+    _memfd_create = ctypes.CDLL(None, use_errno=True).memfd_create
+    _memfd_create.argtypes, _memfd_create.restype = (ctypes.c_char_p, ctypes.c_uint), ctypes.c_int
 
 
 class WireEngineError(RuntimeError):
@@ -123,93 +121,86 @@ def _configured() -> "tuple[str, str] | None":
     return None if mode == "python" else (path, pin)
 
 
-def _close_all(fds) -> None:
-    """Close each descriptor in ``fds`` exactly once, in reverse order, then re-raise the first error.
+def _open_owned(stack: ExitStack, held: "list[int]", opener, *args, **kwargs) -> int:
+    """``opener(*args, **kwargs)``, recorded in ``held``, whose descriptors close when ``stack`` exits.
 
-    A close that raised may or may not have closed its descriptor -- an
-    interrupt can land before or after the syscall.  ``fstat`` tells the two
-    apart: a descriptor that still answers is closed again, one that answers
-    ``EBADF`` is not touched twice.
+    The close is registered before the descriptor exists, and it runs ``os.close``
+    from C (``deque`` over ``map``), so no Python line sits between a syscall and its
+    owner, or between a close callback and its syscall.  A negative result -- libc's
+    failure value -- is never closed, and a descriptor popped from ``held`` before the
+    stack exits is no longer this stack's to close.
     """
-    first = None
-    for fd in reversed(fds):
-        try:
-            os.close(fd)
-        except BaseException as exc:
-            first = first or exc
-            try:
-                os.fstat(fd)
-            except OSError:
-                continue
-            os.close(fd)
-    if first is not None:
-        raise first
+    stack.callback(deque, map(os.close, filter((0).__le__, held)), 0)
+    held.append(opener(*args, **kwargs))
+    return held[-1]
 
 
 def load(path: str, pin: str) -> ctypes.CDLL:
     """Load the library at ``path`` if its bytes hash to ``pin``, or raise.
 
     The path is opened one component at a time without following a link.
-    Every descriptor is recorded in its owner list in the statement that
-    acquires it, and only ``_close_all`` closes it, so an exception at any
-    line after an acquisition -- an interrupt included -- leaves nothing open
-    and nothing closed twice.
+    Every descriptor is owned by an ``ExitStack`` from before it exists
+    (``_open_owned``), so an exception at any line -- an interrupt included --
+    leaves nothing open and nothing closed twice.  The memfd stays in its
+    rollback until the ABI and every symbol check out; only then is it kept,
+    in ``_SEALED``.
     """
     parts = path.split("/")[1:]  # a leading "//" leaves an empty first part, refused below
     if "\x00" in path or not path.startswith("/") or any(p in ("", ".", "..") for p in parts):
         raise WireEngineError(f"TESSERA_WIRE_RS_LIB={path!r} is not a normalized absolute path")
-    # One try, with no try nested in its body: CPython 3.12 places the NOP of a nested
-    # "try:" line outside the enclosing try's exception table, so an exception raised at
-    # that line boundary would skip the finally below.
-    owned: "list[int]" = []
+    # No try is nested inside an owning block: CPython 3.12 places the NOP of a nested
+    # "try:" line outside the enclosing block's exception table, so an exception raised
+    # at that line boundary would skip the cleanup.
     stage = "cannot open without following links"
     try:
-        owned.append(os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC))
-        for part in parts[:-1]:
-            owned.append(os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
-                                 dir_fd=owned[-1]))
-        owned.append(os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
-                             dir_fd=owned[-1]))
-        stage = "cannot read"
-        if not stat.S_ISREG(os.fstat(owned[-1]).st_mode):
-            raise WireEngineError(f"TESSERA_WIRE_RS_LIB={path} is not a regular file")
-        data = b"".join(iter(lambda: os.read(owned[-1], 1 << 20), b""))
+        with ExitStack() as walk:
+            directory = _open_owned(walk, [], os.open, "/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            for part in parts[:-1]:
+                directory = _open_owned(walk, [], os.open, part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                                        | os.O_CLOEXEC, dir_fd=directory)
+            leaf = _open_owned(walk, [], os.open, parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+                               | os.O_CLOEXEC, dir_fd=directory)
+            stage = "cannot read"
+            if not stat.S_ISREG(os.fstat(leaf).st_mode):
+                raise WireEngineError(f"TESSERA_WIRE_RS_LIB={path} is not a regular file")
+            data = b"".join(iter(lambda: os.read(leaf, 1 << 20), b""))
     except OSError as exc:
         raise WireEngineError(f"TESSERA_WIRE_RS_LIB={path}: {stage}: {exc}") from exc
-    finally:
-        _close_all(owned)
     digest = hashlib.sha256(data).hexdigest()
     if not hmac.compare_digest(digest, pin):
         raise WireEngineError(f"TESSERA_WIRE_RS_LIB={path} hashes to {digest}, not the pinned {pin}")
-    # The memfd is recorded in _SEALED as it is created and held for the life of the
-    # process: a closed number could be reused, and glibc answers a later dlopen of the
-    # same "/proc/self/fd/N" name with this library.  A failed load closes it again.
-    mark = len(_SEALED)
+    stage = "the verified bytes do not load"
     try:
-        _SEALED.append(_memfd_create("tessera-wire-rs", _MFD_FLAGS))
-        sealed = _SEALED[mark]
-        with os.fdopen(sealed, "wb", closefd=False) as handle:
-            handle.write(data)
-        fcntl.fcntl(sealed, _F_ADD_SEALS, _SEALS)
-        lib = ctypes.CDLL(f"/proc/self/fd/{sealed}")
-    except BaseException as exc:
-        try:
-            _close_all(_SEALED[mark:])
-        finally:
-            del _SEALED[mark:]
-        if isinstance(exc, OSError):
-            raise WireEngineError(f"TESSERA_WIRE_RS_LIB={path}: the verified bytes do not load: {exc}") from exc
-        raise
-    try:
-        lib.twr_abi_version.restype = ctypes.c_uint32
-        version = lib.twr_abi_version()
-        for name, argtypes in _SIGNATURES.items():
-            function = getattr(lib, name)
-            function.argtypes, function.restype = argtypes, ctypes.c_int32
-    except AttributeError as exc:
-        raise WireEngineError(f"TESSERA_WIRE_RS_LIB={path} lacks a tessera-wire-rs symbol: {exc}") from exc
-    if version != ABI_VERSION:
-        raise WireEngineError(f"TESSERA_WIRE_RS_LIB={path} speaks ABI {version}, not {ABI_VERSION}")
+        with ExitStack() as rollback:
+            memfd: "list[int]" = []
+            sealed = _open_owned(rollback, memfd, _memfd_create, b"tessera-wire-rs", _MFD_FLAGS)
+            if sealed < 0:
+                error = ctypes.get_errno()
+                raise OSError(error, f"memfd_create: {os.strerror(error)}")
+            with os.fdopen(sealed, "wb", closefd=False) as handle:
+                handle.write(data)
+            fcntl.fcntl(sealed, _F_ADD_SEALS, _SEALS)
+            lib = ctypes.CDLL(f"/proc/self/fd/{sealed}")
+            # A failed validation unloads the library before the memfd closes (callbacks run
+            # last-in first-out): glibc answers a dlopen by name first, so a library left
+            # loaded under "/proc/self/fd/N" would answer the next load whose memfd reuses N.
+            rollback.callback(_dlclose, lib._handle)
+            stage = "lacks a tessera-wire-rs symbol"
+            lib.twr_abi_version.restype = ctypes.c_uint32
+            version = lib.twr_abi_version()
+            for name, argtypes in _SIGNATURES.items():
+                function = getattr(lib, name)
+                function.argtypes, function.restype = argtypes, ctypes.c_int32
+            if version != ABI_VERSION:
+                raise WireEngineError(f"TESSERA_WIRE_RS_LIB={path} speaks ABI {version}, not {ABI_VERSION}")
+            # Kept open for the life of the process: a closed number could be reused, and
+            # glibc answers a later dlopen of the same "/proc/self/fd/N" name with this library.
+            # One expression moves the memfd from the rollback's list to _SEALED, so no line
+            # leaves it owned by neither; then the rollback drops the unload.
+            _SEALED.append(memfd.pop())
+            rollback.pop_all()
+    except (OSError, AttributeError) as exc:
+        raise WireEngineError(f"TESSERA_WIRE_RS_LIB={path}: {stage}: {exc}") from exc
     return lib
 
 
