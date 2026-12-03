@@ -26,9 +26,12 @@ from pathlib import Path
 
 import pytest
 
+from _rdna_quant_sources import assert_rdna_quant_source_digests
+
 from tessera.alphabet import E2M1_VALUES
 from tessera.serving.activation_attestation import (
     ACTIVATION_QUANTIZER_SCHEMA,
+    ACTIVATION_QUANTIZER_V3_SCHEMA,
     BOUNDARIES,
     E2M1_MIDPOINTS,
     E4M3_MAX_FINITE,
@@ -414,6 +417,7 @@ def test_row_terms_receipt_pins_zero_signs_and_subnormal_scale(contract):
 @pytest.mark.parametrize("field", ["codes_hex", "group_scales_hex", "row_scale_f32_bits"])
 def test_row_terms_reject_changed_active_row_at_another_placement(contract, field):
     block = copy.deepcopy(contract["activation_quantizers"])
+    block["platforms"] = {"sm_121": block["platforms"]["sm_121"]}
     name = "e2m1_group16_ue4m3_dynamic_t2"
     vectors = next(entry["contracts"][name]["vectors"] for entry in block["platforms"]["sm_121"]
                    if name in entry["contracts"])
@@ -449,11 +453,25 @@ def test_two_term_probe_words_follow_the_frozen_boundaries():
 
 
 FP8_T2 = "e4m3_per_row_unfloored_t2"
+NVFP4_T2 = "e2m1_group16_ue4m3_dynamic_t2"
+ROCM_FP8_OP = "tessera.rdna_quant.e4m3_per_row_unfloored_t2_packed"
+ROCM_IMAGE = "example/rocm@sha256:" + "a" * 64
 
 
 def _fp8_receipt(payload):
     return next(e for e in payload["activation_quantizers"]["platforms"]["sm_121"]
                 if FP8_T2 in e["contracts"])
+
+
+def _rdna_receipt(contract, arch, image=None, vllm=None):
+    amd = copy.deepcopy(_fp8_receipt(contract))
+    amd["contracts"] = {FP8_T2: amd["contracts"][FP8_T2]}
+    del amd["generated"]["compute_capability"]
+    amd["generated"].update(gcn_arch=arch, device="synthetic AMD device",
+                            image=image, vllm=vllm)
+    for vector in amd["contracts"][FP8_T2]["vectors"]:
+        vector.update(backend="rocm", op=ROCM_FP8_OP)
+    return amd
 
 
 @pytest.mark.parametrize("label", ["Z", "S"])
@@ -475,13 +493,7 @@ def test_fp8_row_terms_refuse_one_changed_bit(contract, label, term_index, field
 def test_v3_accepts_a_second_backend_and_refuses_duplicate_operator_scope(contract):
     payload = copy.deepcopy(contract)
     entries = payload["activation_quantizers"]["platforms"]
-    amd = copy.deepcopy(_fp8_receipt(payload))
-    amd["contracts"] = {FP8_T2: amd["contracts"][FP8_T2]}
-    del amd["generated"]["compute_capability"]
-    amd["generated"].update(gcn_arch="gfx1151", device="synthetic AMD device",
-                            image="example/rocm@sha256:" + "a" * 64)
-    for vector in amd["contracts"][FP8_T2]["vectors"]:
-        vector.update(backend="rocm", op="example.hip.quantize_e4m3_t2")
+    amd = _rdna_receipt(payload, "gfx1151", ROCM_IMAGE, "0.30")
     entries["gfx1151"] = [amd]
     validate_serving_contract(payload)
     duplicate = copy.deepcopy(amd)
@@ -493,6 +505,76 @@ def test_v3_accepts_a_second_backend_and_refuses_duplicate_operator_scope(contra
     amd["contracts"][FP8_T2]["vectors"][0]["backend"] = "cuda"
     with pytest.raises(ValueError, match="gfx1151.*backend.*cuda"):
         validate_serving_contract(payload)
+
+
+@pytest.mark.parametrize("arch", ["gfx1151", "gfx1201"])
+def test_v3_accepts_bare_metal_rocm(contract, arch):
+    payload = copy.deepcopy(contract)
+    payload["activation_quantizers"]["platforms"][arch] = [_rdna_receipt(contract, arch)]
+    assert payload["lane_eligibility"]["platforms"][arch]["serve_image"] is None
+    validate_serving_contract(payload)
+
+
+@pytest.mark.parametrize("image,vllm", [(None, "0.30"), (ROCM_IMAGE, None)])
+def test_v3_refuses_partial_runtime_provenance(contract, image, vllm):
+    arch = "gfx1151"
+    candidate = {"schema": ACTIVATION_QUANTIZER_V3_SCHEMA,
+                 "generator": contract["activation_quantizers"]["generator"],
+                 "platforms": {arch: [_rdna_receipt(contract, arch, image, vllm)]}}
+    with pytest.raises(ValueError, match=r"generated.*image.*vllm.*both"):
+        _check(candidate, ({arch: {"serve_image": None}}, {}))
+
+
+@pytest.mark.parametrize("case", ["cuda", "serve_image", "static", "v2", "platform_names"])
+def test_bare_metal_requires_a_v3_rocm_row_term_scope(contract, block, case):
+    arch = "sm_121" if case == "cuda" else "gfx1151"
+    if case == "cuda":
+        entry = copy.deepcopy(_fp8_receipt(contract))
+        entry["generated"].update(image=None, vllm=None)
+    elif case == "v2":
+        entry = copy.deepcopy(block["platforms"]["sm_121"][0])
+        entry["generated"].update(image=None, vllm=None)
+    else:
+        entry = _rdna_receipt(contract, arch)
+    if case == "static":
+        entry["contracts"][CONTRACT_NAME] = block["platforms"]["sm_121"][0]["contracts"][CONTRACT_NAME]
+    candidate = {"schema": ACTIVATION_QUANTIZER_SCHEMA if case == "v2" else ACTIVATION_QUANTIZER_V3_SCHEMA,
+                 "generator": contract["activation_quantizers"]["generator"],
+                 "platforms": {arch: [entry]}}
+    platforms = [arch] if case == "platform_names" else {
+        arch: {"serve_image": ROCM_IMAGE if case == "serve_image" else None}}
+    with pytest.raises(ValueError, match=r"generated.image.*bare-metal"):
+        _check(candidate, (platforms, {arch: {CONTRACT_NAME}}))
+
+
+def test_v3_refuses_duplicate_bare_metal_entries(contract):
+    payload = copy.deepcopy(contract)
+    receipt = _rdna_receipt(contract, "gfx1151")
+    payload["activation_quantizers"]["platforms"]["gfx1151"] = [receipt]
+    validate_serving_contract(payload)
+    payload["activation_quantizers"]["platforms"]["gfx1151"].append(copy.deepcopy(receipt))
+    with pytest.raises(ValueError, match=r"generated.image None is already attested"):
+        validate_serving_contract(payload)
+
+
+@pytest.mark.parametrize("name,op", [(FP8_T2, "example.hip.quantize_e4m3_t2"), (NVFP4_T2, None)])
+def test_v3_refuses_unbound_rocm_row_term_operator(contract, name, op):
+    arch = "gfx1151"
+    amd = _rdna_receipt(contract, arch, ROCM_IMAGE, "0.30")
+    candidate = {"schema": ACTIVATION_QUANTIZER_V3_SCHEMA,
+                 "generator": contract["activation_quantizers"]["generator"],
+                 "platforms": {arch: [amd]}}
+    platforms = {arch: {"serve_image": None}}
+    _check(candidate, (platforms, {}))
+    if name == NVFP4_T2:
+        entries = contract["activation_quantizers"]["platforms"]["sm_121"]
+        amd["contracts"] = copy.deepcopy(next({name: e["contracts"][name]} for e in entries
+                                             if name in e["contracts"]))
+        op = amd["contracts"][name]["vectors"][0]["op"]
+    for vector in amd["contracts"][name]["vectors"]:
+        vector.update(backend="rocm", op=op)
+    with pytest.raises(ValueError, match=rf"{arch}.*{name}.*\.Z\.op.*rocm.*{name}"):
+        _check(candidate, (platforms, {}))
 
 
 @pytest.mark.parametrize("field,value", [("backend", "rocm"), ("op", "wrong.cuda.op"),
@@ -510,7 +592,9 @@ def test_v3_refuses_bad_vector_fields(contract, field, value):
 def test_row_terms_require_the_v3_schema(contract, schema):
     payload = copy.deepcopy(contract)
     validate_serving_contract(payload)
-    payload["activation_quantizers"]["schema"] = schema
+    quantizers = payload["activation_quantizers"]
+    quantizers["platforms"] = {"sm_121": quantizers["platforms"]["sm_121"]}
+    quantizers["schema"] = schema
     with pytest.raises(ValueError, match="schema"):
         validate_serving_contract(payload)
 
@@ -541,3 +625,38 @@ def test_v3_refuses_malformed_platform_even_if_the_receipt_matches(contract):
     receipt["generated"]["compute_capability"] = "8.x"
     with pytest.raises(ValueError, match="platform.*sm_8x"):
         validate_serving_contract(payload)
+
+
+@pytest.mark.parametrize("image,vllm", [(None, None), (ROCM_IMAGE, "0.30")])
+@pytest.mark.parametrize("field,value", [
+    ("gcn_arch", "gfx1201"),
+    ("generator_sha256", "not-a-sha"),
+    ("generator_sha256", "A" * 64),
+    ("torch", "   "),
+    ("device", "   "),
+    ("driver", "   "),
+])
+def test_v3_refuses_invalid_rocm_provenance(contract, field, value, image, vllm):
+    payload = copy.deepcopy(contract)
+    amd = _rdna_receipt(payload, "gfx1151", image, vllm)
+    payload["activation_quantizers"]["platforms"]["gfx1151"] = [amd]
+    validate_serving_contract(payload)
+    amd["generated"][field] = value
+    with pytest.raises(ValueError, match=field):
+        validate_serving_contract(payload)
+
+
+def test_v3_requires_explicit_null_serve_image_for_bare_metal(contract):
+    arch = "gfx1151"
+    candidate = {"schema": ACTIVATION_QUANTIZER_V3_SCHEMA,
+                 "generator": contract["activation_quantizers"]["generator"],
+                 "platforms": {arch: [_rdna_receipt(contract, arch)]}}
+    platforms = {arch: {"serve_image": None}}
+    _check(candidate, (platforms, {}))
+    del platforms[arch]["serve_image"]
+    with pytest.raises(ValueError, match=r"generated.image.*bare-metal"):
+        _check(candidate, (platforms, {}))
+
+
+def test_rdna_quantizer_sources_match_pinned_digests():
+    assert_rdna_quant_source_digests()

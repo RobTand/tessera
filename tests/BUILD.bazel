@@ -55,6 +55,18 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "_rdna_quant_sources",
+    srcs = [
+        "_rdna_quant_sources.py",
+    ],
+    data = [
+        "//src/tessera:serving/csrc/rdna_quant.cu",
+        "//src/tessera:serving/csrc/rdna_quant.cuh",
+        "//src/tessera:serving/csrc/rdna_wmma.cuh",
+    ],
+)
+
+ts_py_library(
     name = "_rdna_staging_check",
     srcs = [
         "_rdna_staging_check.py",
@@ -1187,6 +1199,43 @@ ts_py_library(
     ],
 )
 
+ts_py_test(
+    name = "test_activation_attestation_generator",
+    path = "tests/test_activation_attestation_generator.py",
+    library = ":test_activation_attestation_generator_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_activation_attestation_generator.bytes",
+    path = "tests/test_activation_attestation_generator.py",
+    library = ":test_activation_attestation_generator_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_activation_attestation_generator_lib",
+    srcs = [
+        "test_activation_attestation_generator.py",
+    ],
+    deps = [
+        "//experiments:attest_activation_quantizer",
+        "//src/tessera:__init__",
+        "//src/tessera:metadata",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/activation_attestation",
+        "//src/tessera:serving/contract",
+    ],
+)
+
 ts_py_library(
     name = "test_activation_attestation_lib",
     srcs = [
@@ -1202,6 +1251,7 @@ ts_py_library(
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/activation_attestation",
         "//src/tessera:serving/contract",
+        ":_rdna_quant_sources",
     ],
 )
 
@@ -1241,6 +1291,44 @@ ts_py_library(
         "//src/tessera:__init__",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/contract",
+    ],
+)
+
+ts_py_test(
+    name = "test_activation_attestation_row_terms_rocm",
+    path = "tests/test_activation_attestation_row_terms_rocm.py",
+    library = ":test_activation_attestation_row_terms_rocm_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_activation_attestation_row_terms_rocm.bytes",
+    path = "tests/test_activation_attestation_row_terms_rocm.py",
+    library = ":test_activation_attestation_row_terms_rocm_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_activation_attestation_row_terms_rocm_lib",
+    srcs = [
+        "test_activation_attestation_row_terms_rocm.py",
+    ],
+    deps = [
+        "//experiments:attest_activation_quantizer",
+        "//src/tessera:__init__",
+        "//src/tessera:rdna_quant",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/backend",
+        "//src/tessera:serving/contract",
+        ":_rdna_quant_sources",
     ],
 )
 
@@ -2442,6 +2530,7 @@ ts_py_library(
         "_endpoint_runtime_fixture.py",
         "_nvfp4_stock.py",
         "_rdna_quant_build.py",
+        "_rdna_quant_sources.py",
         "_rdna_staging_check.py",
         "_rdna_wmma_bounds.py",
         "_routed_classes_plugin_fixture.py",
@@ -2514,7 +2603,9 @@ ts_py_library(
         "test_accounting_source.py",
         "test_activation_attestation.py",
         "test_activation_attestation_empty.py",
+        "test_activation_attestation_generator.py",
         "test_activation_attestation_row_terms_cuda.py",
+        "test_activation_attestation_row_terms_rocm.py",
         "test_activation_attestation_runtime.py",
         "test_allowable_rungs.py",
         "test_alphabet.py",
@@ -10913,6 +11004,7 @@ ts_py_library(
         "_endpoint_runtime_fixture.py",
         "_nvfp4_stock.py",
         "_rdna_quant_build.py",
+        "_rdna_quant_sources.py",
         "_rdna_staging_check.py",
         "_rdna_wmma_bounds.py",
         "_routed_classes_plugin_fixture.py",
@@ -10984,7 +11076,9 @@ ts_py_library(
         "test_accounting_source.py",
         "test_activation_attestation.py",
         "test_activation_attestation_empty.py",
+        "test_activation_attestation_generator.py",
         "test_activation_attestation_row_terms_cuda.py",
+        "test_activation_attestation_row_terms_rocm.py",
         "test_activation_attestation_runtime.py",
         "test_allowable_rungs.py",
         "test_alphabet.py",
