@@ -1,8 +1,9 @@
 """The Rust engine reproduces ``tessera.alphabet``'s Python reference bit for bit (#2238).
 
-Each case runs a public function twice: once through the engine that
-``TESSERA_ALPHABET_RS`` names, and once with ``_alphabet_rs.LIB`` cleared so
-that the Python reference runs.  The results are compared by type and bit
+Each case runs a public function twice: once with the engine that
+``TESSERA_ALPHABET_RS`` (pinned by ``TESSERA_ALPHABET_RS_SHA256``) names
+installed in ``alphabet``, and once with no engine, so that the Python
+reference runs.  The results are compared by type and bit
 pattern, so ``-0.0`` against ``0.0`` or a tuple against a list is a failure.
 Each case also asserts that the engine ran and accepted every call it got:
 a refusal would compare the reference with itself.
@@ -12,6 +13,7 @@ that have a forest body, and the rates are every rung each one admits.
 """
 
 from dataclasses import replace
+import os
 import random
 import struct
 
@@ -24,8 +26,10 @@ from tessera.alphabet import (
 )
 from tessera.errors import GrammarError
 
+ENGINE = _alphabet_rs.load() if os.environ.get(_alphabet_rs.PATH_ENV) else None
+
 pytestmark = pytest.mark.skipif(
-    _alphabet_rs.LIB is None,
+    ENGINE is None,
     reason="TESSERA_ALPHABET_RS names no cdylib: the Rust engine is not loaded, so there is nothing to compare",
 )
 
@@ -82,14 +86,15 @@ def _canonical(value):
 
 def _both(monkeypatch, run, entry):
     """``run()`` on the engine and on the reference, after proving the engine took it."""
-    spy = _Spy(_alphabet_rs.LIB)
-    monkeypatch.setattr(_alphabet_rs, "LIB", spy)
+    spy = _Spy(ENGINE.lib)
+    monkeypatch.setattr(ENGINE, "lib", spy)
+    monkeypatch.setattr(alphabet, "_ENGINE", ENGINE)
     fast = run()
     assert entry in {name for name, _ in spy.calls}, f"{entry} never reached the engine: {spy.calls}"
     assert all(status == 0 for _, status in spy.calls), f"the engine refused: {spy.calls}"
-    monkeypatch.setattr(_alphabet_rs, "LIB", None)
+    monkeypatch.setattr(alphabet, "_ENGINE", None)
     slow = run()
-    monkeypatch.setattr(_alphabet_rs, "LIB", spy.lib)
+    monkeypatch.setattr(ENGINE, "lib", spy.lib)
     assert _canonical(fast) == _canonical(slow)
     return fast
 
@@ -198,9 +203,10 @@ def test_refused_inputs_still_return_the_reference(monkeypatch, samples):
         except Exception as error:  # noqa: BLE001 -- the reference's own refusal is the result
             return (type(error).__name__, str(error))
 
-    spy = _Spy(_alphabet_rs.LIB)
-    monkeypatch.setattr(_alphabet_rs, "LIB", spy)
+    spy = _Spy(ENGINE.lib)
+    monkeypatch.setattr(ENGINE, "lib", spy)
+    monkeypatch.setattr(alphabet, "_ENGINE", ENGINE)
     fast = run()
     assert ("tas_scalar_blocks", 0) not in spy.calls
-    monkeypatch.setattr(_alphabet_rs, "LIB", None)
+    monkeypatch.setattr(alphabet, "_ENGINE", None)
     assert _canonical(fast) == _canonical(run())

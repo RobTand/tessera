@@ -55,11 +55,14 @@ That number is a **synthetic screen at c=0**, not a served result: one
 source distribution, one completion level, no end-to-end KL.  It justifies the
 construction; it does not promote it.
 
-**The Rust engine.**  When ``TESSERA_ALPHABET_RS`` names the cdylib of
-``rust/crates/tessera-alphabet-rs``, the sources, the Lloyd fit, the scalar
-and k-d forest builders and the digest payload run there (``_alphabet_rs``).
-They return these functions' bits or refuse, and on a refusal the Python
-below runs.  This Python is the reference and the differential oracle
+**The Rust engine.**  A producer opts in with
+``tessera._alphabet_rs.enable()``, which loads the pinned cdylib of
+``rust/crates/tessera-alphabet-rs`` and installs it through
+:func:`set_alphabet_engine`.  Then the sources, the Lloyd fit, the scalar and
+k-d forest builders and the digest payload run there.  They return these
+functions' bits or refuse, and on a refusal the Python below runs.  This
+module never imports the loader, so nothing ``tessera.serving`` reaches can
+map the library into a serving process.  This Python is the reference and the differential oracle
 (``tests/test_alphabet_rs_parity.py``); keep the two in step.
 """
 
@@ -67,7 +70,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from . import _alphabet_rs as _rs
 from .errors import GrammarError
 from .grammar import alphabet_size, completion_capacity
 
@@ -81,6 +83,23 @@ from .grammar import alphabet_size, completion_capacity
 TREE_PARTITION = "tree"
 
 SUBSET_COUNT = 4
+
+#: The opt-in engine, or ``None`` for the Python reference.  Installed only by
+#: :func:`set_alphabet_engine`, which ``tessera._alphabet_rs.enable`` calls.
+_ENGINE = None
+
+
+def set_alphabet_engine(engine):
+    """Install ``engine`` (``None`` restores the reference); return the one it replaces.
+
+    The hook is how the dependency points downward: ``tessera._alphabet_rs``
+    imports this module, never the reverse, so the native library stays out of
+    every import closure the serving contract scans
+    (``tests/test_serving_native_extensions.py``).
+    """
+    global _ENGINE
+    previous, _ENGINE = _ENGINE, engine
+    return previous
 
 __all__ = [
     "E2M1_VALUES",
@@ -103,6 +122,7 @@ __all__ = [
     "require_forest_grid",
     "grid_digest",
     "SERIALISABLE_GRIDS",
+    "set_alphabet_engine",
 ]
 
 _E2M1_MAGNITUDES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
@@ -504,7 +524,7 @@ def grid_digest(grid: PayloadGrid) -> str:
     import struct
 
     prefix = f"tessera-grid-v1|{grid.name}|{grid.arity}|{grid.size}|".encode() + grid.partition.encode()
-    fast = _rs.grid_digest(prefix, grid.values, grid.native, grid.keys)
+    fast = _ENGINE and _ENGINE.grid_digest(prefix, grid.values, grid.native, grid.keys)
     if fast is not None:
         return fast
     hasher = hashlib.sha256(prefix)
@@ -654,7 +674,7 @@ def GAUSSIAN_SOURCE(count: int = 1 << 14, sigma: float = 1.0) -> tuple[float, ..
     is the honest default source.  Deterministic, because an alphabet that
     changed run to run would make artifacts irreproducible.
     """
-    fast = _rs.gaussian_source(count, sigma)
+    fast = _ENGINE and _ENGINE.gaussian_source(count, sigma)
     if fast is not None:
         return fast
     from math import erf, sqrt
@@ -1020,7 +1040,7 @@ def build_forest(
         return AnchorForest(
             rate=rate, blocks=tuple((code,) for code in order), grid=grid
         )
-    fast = _rs.scalar_blocks(grid.values, order, samples, anchors, width, depth)
+    fast = _ENGINE and _ENGINE.scalar_blocks(grid.values, order, samples, anchors, width, depth)
     if fast is not None:
         return AnchorForest(rate=rate, blocks=fast, grid=grid)
     # Two candidate partitions, and the SOURCE picks between them.
@@ -1068,7 +1088,7 @@ def _lloyd_levels(
     ``iterations`` is only the safety backstop bounding the pass count; every
     forest-build source tried reaches the fixed point in the low hundreds.
     """
-    fast = _rs.lloyd_levels(source, size, iterations)
+    fast = _ENGINE and _ENGINE.lloyd_levels(source, size, iterations)
     if fast is not None:
         return fast
     from bisect import bisect
@@ -1116,7 +1136,7 @@ def GROUP_SCALED_SOURCE(
     that groups are representative rather than sorted runs, and nothing here
     reads a seed from the environment or the clock.
     """
-    fast = _rs.group_scaled_source(peak, group, count)
+    fast = _ENGINE and _ENGINE.group_scaled_source(peak, group, count)
     if fast is not None:
         return fast
     base = list(GAUSSIAN_SOURCE(count))
@@ -1427,7 +1447,7 @@ def _build_forest_kd(
     value order" replaced by "compact under k-d bisection", which is the only
     part of it that assumed one dimension.
     """
-    fast = _rs.kd_blocks(grid.values, grid.arity, grid.keys, anchors, width, depth)
+    fast = _ENGINE and _ENGINE.kd_blocks(grid.values, grid.arity, grid.keys, anchors, width, depth)
     if fast is not None:
         return AnchorForest(rate=rate, blocks=fast, grid=grid)
     density = _code_density(grid)

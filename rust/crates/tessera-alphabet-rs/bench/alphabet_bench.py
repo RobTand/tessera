@@ -3,12 +3,15 @@
     python alphabet_bench.py --python PY --arm master=TREE --arm off=TREE --arm on=TREE:LIB \
         --reps 5 --out results.json
 
-An arm is a source tree, and for the engine arm the cdylib that ``TESSERA_ALPHABET_RS`` names.
+An arm is a source tree, and for the engine arm the cdylib it opts in to through
+``tessera._alphabet_rs.enable()`` (``TESSERA_ALPHABET_RS`` and its ``TESSERA_ALPHABET_RS_SHA256`` pin).
+The ``import`` workload of that arm includes the opt-in: the pinned read, hash and load.
 Each child reports its own workload wall time; the parent reads the child's CPU time
 (user + system) and peak RSS from ``os.wait4``. Medians over ``--reps`` go to ``--out``.
 """
 
 import argparse
+import hashlib
 import json
 import os
 import statistics
@@ -37,11 +40,14 @@ import sys, time
 sys.path.insert(0, sys.argv[1])
 start = time.perf_counter()
 import tessera.alphabet as a
+if sys.argv[4] == "on":
+    import tessera._alphabet_rs as rs
+    rs.enable()
 imported = time.perf_counter()
 exec(sys.argv[2])
 done = time.perf_counter()
 print(imported - start if sys.argv[3] == "import" else done - imported)
-engine = getattr(getattr(a, "_rs", None), "LIB", None)
+engine = getattr(a, "_ENGINE", None)
 assert (engine is not None) == (sys.argv[4] == "on"), "the arm did not get the engine it named"
 """
 
@@ -50,6 +56,8 @@ def run(python, tree, lib, name):
     env = {"PATH": "/usr/bin:/bin", "PYTHONDONTWRITEBYTECODE": "1", "OMP_NUM_THREADS": "1"}
     if lib:
         env["TESSERA_ALPHABET_RS"] = lib
+        with open(lib, "rb") as handle:
+            env["TESSERA_ALPHABET_RS_SHA256"] = hashlib.sha256(handle.read()).hexdigest()
     child = subprocess.Popen([python, "-s", "-c", CHILD, os.path.join(tree, "src"), WORKLOADS[name], name,
                               "on" if lib else "off"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     out, err = child.stdout.read(), child.stderr.read()

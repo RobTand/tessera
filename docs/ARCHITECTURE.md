@@ -612,9 +612,41 @@ Held, failed, unsupported and pending results keep their refusal status and carr
 ## Standalone Rust alphabet engine (tessera-alphabet-rs, #2238)
 
 `rust/crates/tessera-alphabet-rs` is a standalone crate (empty `[workspace]`, committed `Cargo.lock`, `sha2` the
-only dependency). It builds a cdylib with a C ABI. `tessera._alphabet_rs` loads it with `ctypes` when
-`TESSERA_ALPHABET_RS` names the library. When that variable is unset, `tessera.alphabet` runs its Python reference.
-The reference stays in `alphabet.py`. It is the fallback and the differential oracle.
+only dependency). It builds a cdylib with a C ABI. The reference stays in `alphabet.py`. It is the default, the
+fallback and the differential oracle.
+
+**Opt-in registration contract.** `alphabet` holds one engine slot, `_ENGINE`, which is `None` by default. Only
+`alphabet.set_alphabet_engine(engine)` sets it, and the function returns the engine it replaces. `alphabet` never
+imports `tessera._alphabet_rs`, and no other package module imports it either. The loader imports `alphabet`, so the
+dependency points down. `tessera.serving` reaches `alphabet` and the whole producer side, but it cannot reach the
+loader. A serving process therefore never maps the library, and `runtime_contract.json` does not change
+(`tests/test_serving_native_extensions.py` checks this). A producer, a benchmark or a test opts in explicitly:
+`_alphabet_rs.enable()` installs the engine, `use_alphabet_rs()` installs it for a `with` body, and `load()` returns
+it without installing it. The library is named by `TESSERA_ALPHABET_RS`, and its SHA-256 by
+`TESSERA_ALPHABET_RS_SHA256`. Both can also be passed as arguments.
+
+**Load contract (fail closed, by field).** The path and the pin are both required, and they are validated before
+any file is opened:
+- the pin must be 64 lowercase hex digits;
+- the path must be absolute, with no leading `//` and no surrounding whitespace;
+- the path must have no empty, `.` or `..` component.
+
+The loader opens every directory of the path with `O_DIRECTORY | O_NOFOLLOW`, and the leaf with
+`O_NOFOLLOW | O_NONBLOCK`. A symlink anywhere on the path is refused, and so is a FIFO at the leaf. The leaf must be
+a regular file (`S_ISREG`). The loader reads and hashes the leaf once from that descriptor, and the digest must equal
+the pin. It writes those bytes to a private copy in a `0o700` `mkdtemp` directory, keyed by the digest, and
+`dlopen`s the copy. It then removes the directory. A lock guards the load, and `finally` blocks close every
+descriptor on any exception. The loader keeps one loaded library per digest. It refuses a library whose ABI version
+differs. It also refuses an interpreter whose `sum()` is not compensated (CPython older than 3.12).
+`tests/test_alphabet_rs_loader.py` covers each refusal without a built library.
+
+**FFI contract.** Every entry point checks every buffer before it makes a slice:
+- the pointer is not null and is aligned (`align_offset`);
+- the byte length is computed with a checked multiplication and stays at or below `isize::MAX`;
+- the end address is computed with a checked addition;
+- every output is disjoint from every input and from every other output.
+
+A buffer that fails a check returns `REFUSED`, and a panic returns `PANICKED`. No panic unwinds into Python.
 
 The engine owns the CPU-bound Stage-C work. That work was more than 90% of a forest build in the profile.
 - `GAUSSIAN_SOURCE` (the erf bisection) and `GROUP_SCALED_SOURCE`.
@@ -639,22 +671,19 @@ round trip that marshals the codes in and out takes 3.6 µs. The plane refusals 
 compensated `sum()` of CPython 3.12 and later and `float_pow`'s special cases. It calls `erf`, `exp` and `pow` from the
 libm of the same process, and the exponent of `pow` is opaque to LLVM. It uses Python's first-extremum `min`/`max`,
 stable `<`-only sorts and `bisect_right`. It refuses an element that is not an exact `float`, a non-finite value, and
-any `x ** 2` that CPython could raise on (overflow or underflow). When `TESSERA_ALPHABET_RS` is set, the import
-fails if the library cannot load, if its ABI version is wrong, or if `sum()` is not compensated (CPython older than
-3.12). A silent fallback is not possible.
+any `x ** 2` that CPython could raise on (overflow or underflow). An opt-in that cannot load the pinned library
+raises. It never falls back silently.
 
 **Evidence.** `tests/test_alphabet_rs_parity.py` runs each case with the engine and with the reference, and compares
 type and bit pattern. It also asserts that the engine accepted every call. The cases are: every rung of every
 registered grid that has a forest body, the call shape of `linear_encoding`, 40 random seeds, k-tuple grids of
 arity 2 (both partitions) and 3, Lloyd fits, both sources, every registered digest and refused inputs. Without the
-library the file skips with that reason, so BuildBuddy proves the fallback only. The engine population runs on Flux.
+library the file skips with that reason, so BuildBuddy proves only the fallback and the loader refusals. The engine population runs on Flux.
 Crate mutants (plain sum, left bisect, last-minimum ties, last-maximum axis, big-endian digest) fail the file.
 `pow(x, 2.0)` against `x * x`, and stable `<` against `total_cmp` sorting, show no difference on these inputs. The
 Python reference makes these choices, so the engine keeps them. Measured before and after:
 `docs/measurements/2026-12-02-tessera-alphabet-rs-benchmark.md`. Open items: nothing ships the cdylib yet. To make
-the engine the default, a build or packaging step must put the library beside the package. `tessera.serving` reaches
-`alphabet`, and `runtime_contract.json` does not declare the engine's load. Because of this,
-`tests/test_serving_native_extensions.py` refuses the load on this branch.
+the engine available, a build or packaging step must provide the library and its pin, and a producer must opt in.
 
 ## Experimental multi-term NVFP4 projection
 
