@@ -31,6 +31,18 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "_nvfp4_stock",
+    srcs = [
+        "_nvfp4_stock.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/nvfp4_route",
+    ],
+)
+
+ts_py_library(
     name = "_rdna_staging_check",
     srcs = [
         "_rdna_staging_check.py",
@@ -2422,6 +2434,7 @@ ts_py_library(
         ":files/fixtures",
         "_endpoint_fixture.py",
         "_endpoint_runtime_fixture.py",
+        "_nvfp4_stock.py",
         "_rdna_staging_check.py",
         "_rdna_wmma_bounds.py",
         "_routed_classes_plugin_fixture.py",
@@ -10770,6 +10783,7 @@ ts_py_library(
     data = [
         "_endpoint_fixture.py",
         "_endpoint_runtime_fixture.py",
+        "_nvfp4_stock.py",
         "_rdna_staging_check.py",
         "_rdna_wmma_bounds.py",
         "_routed_classes_plugin_fixture.py",
@@ -13970,7 +13984,6 @@ ts_py_library(
         "//src/tessera:serving/config",
         "//src/tessera:serving/lane",
         "//src/tessera:serving/mtp_draft_lifetime",
-        "//src/tessera:serving/scheme",
         ":serving_dispatch_support",
     ],
 )
@@ -23728,12 +23741,18 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
+        "//src/tessera:alphabet",
+        "//src/tessera:export",
+        "//src/tessera:fused",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/head_route",
         "//src/tessera:serving/lane",
         "//src/tessera:serving/native_ops",
         "//src/tessera:serving/scheme",
         "//src/tessera:serving/telemetry",
+        "//src/tessera:stock",
+        "//src/tessera:unit_artifact",
+        ":_nvfp4_stock",
         ":serving_fp8_route_support",
     ],
 )
@@ -24574,6 +24593,7 @@ ts_py_library(
         "//src/tessera:serving/nvfp4_route",
         "//src/tessera:serving/scheme",
         "//src/tessera:serving/telemetry",
+        ":_nvfp4_stock",
     ],
 )
 
