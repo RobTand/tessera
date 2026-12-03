@@ -9,6 +9,7 @@ from __future__ import annotations
 STRUCTURE_DENSE = "dense"
 STRUCTURE_ROUTED_MOE = "routed_moe"
 STRUCTURES = (STRUCTURE_DENSE, STRUCTURE_ROUTED_MOE)
+STRUCTURE_EMBEDDING = "embedding_gather"
 
 #: THE TWO EXPERT GROUPS, AND WHY THERE ARE EXACTLY TWO.  vLLM's
 #: ``RoutedExperts`` holds an expert's gate and up in ONE ``w13`` matrix

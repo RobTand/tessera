@@ -64,7 +64,7 @@ checkpoint and declaring one would only invite a runtime to look for
 tensors that are not there.
 
 The manifest states what is on disk and what the plugin holds resident per
-mode. Embeddings and an unselected LM head keep their source precision.
+mode. Undeclared embeddings and an unselected LM head keep their source precision.
 An explicit GLM head selection uses its own dense wire. A Linear whose
 rows are not a whole number of tuples, or a
 fused module not all of whose roles are quantizable, is passed through as
@@ -178,6 +178,8 @@ from types import SimpleNamespace
 from tessera.serving.contract import (  # noqa: E402
     PAYLOAD_FAMILY_BY_ROUTE, cell_activation_contract, cell_covers_rung, classify_construction, construction_entry,
     format_entry, load_serving_contract, output_partitions, require_stock_target_names, vllm_module_name)
+from tessera.errors import GrammarError
+from tessera.embedding_export import EMBEDDING_WEIGHT, encode_embedding, plan_embedding
 from tessera.serving.head_geometry import require_head_geometry
 from tessera.metadata import (MOE_OWNER, MOE_ROUTER, SUPPORTED_QUANT_METHODS, activation_quant_method, fused_module,
                               module_activation_contract, requires_input_global_scale)
@@ -2588,10 +2590,25 @@ def main():
     # and threaded to every ``fused_module``/``ignored_modules`` call below.
     architecture = (list(src_config.get("architectures") or ()) or [None])[0]
     selected_names = set(plan_snapshot.entries) if plan_snapshot is not None else set()
+    stock_head = (GLM_HEAD in selected_names
+                  and plan_snapshot.entries[GLM_HEAD] in ("PASSTHROUGH", "BF16"))
     shards, shapes, expert_shapes, routed_shapes = quantizable(
-        args.src, selected=selected_names, config=src_config)
+        args.src, selected=selected_names - ({GLM_HEAD} if stock_head else set()), config=src_config)
     source_tensor_names = {name for names in shards.values() for name in names}
-    if not shapes and not expert_shapes and not routed_shapes:
+    embedding = None
+    if EMBEDDING_WEIGHT in selected_names:
+        choice = plan_snapshot.entries[EMBEDDING_WEIGHT]
+        if isinstance(choice, dict):
+            if args.shared_candidate_pricing:
+                raise SystemExit(f"{EMBEDDING_WEIGHT}: --shared-candidate-pricing does not price embedding_gather")
+            if args.partition or args.cached_units or required_lanes:
+                raise SystemExit(f"{EMBEDDING_WEIGHT}: embedding_gather does not support --partition, "
+                                 "--cached-units or --require-lane")
+            try:
+                embedding = plan_embedding(args.src, shards, src_config, choice, args.fit_tp_size)
+            except (ValueError, GrammarError) as exc:
+                raise SystemExit(f"{EMBEDDING_WEIGHT}: {exc}") from exc
+    if not (shapes or expert_shapes or routed_shapes or selected_names):
         raise SystemExit(
             f"no body weight tensors found under {args.src}. BODY_LAYER matches "
             f"``model.<...>.layers.<N>.``; this checkpoint's names do not, so there is nothing "
@@ -2615,6 +2632,10 @@ def main():
     source_layout_overrides: dict[str, str] = {}
     if plan_snapshot is not None:
         for name, spec in plan_snapshot.entries.items():
+            if name == GLM_HEAD and stock_head and name in source_tensor_names:
+                continue
+            if name == EMBEDDING_WEIGHT and name in source_tensor_names:
+                continue
             if spec in ("BF16", "PASSTHROUGH"):
                 # The bare string is PASSTHROUGH -- copy the source tensor,
                 # quantise nothing.  ``{"grid": "BF16", "q256": N}`` is the
@@ -2633,6 +2654,7 @@ def main():
                             _glm_head_owner(src_config),
                             SimpleNamespace(org_vocab_size=rows, num_embeddings=rows,
                                             num_embeddings_padded=vocab_parallel_rows(rows, 1)),
+                            families=(FP8,),
                         )
                     except ValueError as exc:
                         raise SystemExit(f"{name}: {exc}") from exc
@@ -2881,7 +2903,7 @@ def main():
                     passthrough.append(m)
     owned = {m for members in modules.values() for m in members}
     assert owned == set(plan)
-    if not plan and not stack_plan and args.layers != 0:
+    if not plan and not stack_plan and embedding is None and args.layers != 0:
         # An export that quantized NOTHING used to report success and write a
         # checkpoint with an empty ``config_groups``, which the plugin refuses
         # at load ("a Tessera checkpoint declares its wires in
@@ -2946,7 +2968,7 @@ def main():
                     passthrough.append(member)
             print(f"  {len(unrouted)} module(s) pass through at source precision; "
                   f"{len(modules)} module(s) remain in the plan", flush=True)
-            if not plan and not stack_plan and args.layers != 0:
+            if not plan and not stack_plan and embedding is None and args.layers != 0:
                 # The same refusal as above, re-asked, because the check above
                 # ran BEFORE this loop and this loop is another way ``plan``
                 # empties.  Without it, --passthrough-unrouted on a model whose
@@ -3047,7 +3069,7 @@ def main():
             paths = (module_of(member) for members in modules.values()
                      if family_for(plan[members[0]][0]) == family for member in members)
             require_stock_linears(src_config["architectures"], paths, config=src_config, tensor_names=source_tensor_names)
-    if not plan and not stack_plan and args.layers != 0:
+    if not plan and not stack_plan and embedding is None and args.layers != 0:
         # The THIRD way ``plan`` empties, and the same refusal as the two
         # above.  The geometry gate runs after both of them, so a module that
         # passed the construction gate can still be demoted here -- for a row
@@ -3445,7 +3467,22 @@ def main():
                 vocab_table = name == GLM_HEAD or name.endswith((".lm_head.weight", "embed_tokens.weight"))
                 if vocab_table and tensor.dim() == 2:
                     vocab_tensors[name] = (*tensor.shape, tensor.element_size())
-                if name in plan:
+                if name == EMBEDDING_WEIGHT and embedding is not None:
+                    module = module_of(name)
+                    blob, scheme, record, reference = encode_embedding(
+                        tensor.to(args.device), embedding, verify=not args.no_verify,
+                        fit_tp=args.fit_tp_size, stock_twin=twin is not None)
+                    shard_payload[module + ".wire_bytes"] = blob
+                    module_records[module] = record
+                    units[name], = record["roles"]
+                    config_groups[f"tessera_{module.replace('.', '_')}"] = {
+                        "format": "TESSERA", "targets": [module], "scheme": scheme}
+                    if twin is not None:
+                        twin_payload[name] = reference
+                        twin_modules[BF16].append(module)
+                        twin_records[module] = {"family": BF16, "members": [module],
+                                                "resident_bytes": reference.nbytes}
+                elif name in plan:
                     weights_cache[name] = tensor
                 elif name in expert_units:
                     for unit in expert_units[name]:
@@ -3623,7 +3660,7 @@ def main():
                     parsed = parse_unit_artifact(exported.blob, device=args.device)
                     stock_code = DEFAULT_CODE
                 else:
-                    from tessera.cached_unit import verify_cached_unit
+                    from tessera.cached_unit import parse_accepted_unit, verify_cached_unit
                     from tessera.export import ExportedUnit
                     expected = cached_identity(weight, member, None, member_grid, q256)
                     cached_blob, cache_record = cached_units.read(expected["unit"])
@@ -3632,10 +3669,13 @@ def main():
                     if producer is not None:
                         producer.verify(cached_blob, cache_record, expected)
                     accepted = verify_cached_unit(cached_blob, cache_record, expected)
-                    parsed = parse_unit_artifact(accepted.blob, device=args.device)
+                    try:
+                        parsed = parse_accepted_unit(accepted, device=args.device)
+                        exported = ExportedUnit(unit_name, accepted.blob, part.rows, weight.shape[1],
+                                                q256, accepted.wire_bytes)
+                    finally:
+                        del accepted
                     unit, forests, stock_code = parsed.unit, parsed.forests, parsed.code
-                    exported = ExportedUnit(unit_name, accepted.blob, part.rows, weight.shape[1],
-                                            q256, accepted.wire_bytes)
                 role = part.role
                 roles.append((role, exported.rows, exported.blob, unit, forests))
                 if family == NVFP4:
@@ -3939,7 +3979,10 @@ def main():
         tp_size=fit_tp, routed_bytes_by_rank=routed_by_rank,
         mtp_duplicate_bytes=(mtp_draft_embed_head_duplicate_bytes(vocab_tensors.values(), fit_tp)
                              if mtp_layers > 0 else 0),
-        mtp_layers=mtp_layers, dense_static_scale_bytes=dense_static_scale_bytes(module_records))
+        mtp_layers=mtp_layers,
+        dense_static_scale_bytes=dense_static_scale_bytes(module_records),
+        embedding_bytes_by_rank=(module_records[module_of(EMBEDDING_WEIGHT)]["resident_bytes_by_rank"]
+                                 if embedding is not None else ()))
     params = totals["quantized_params"]
     families = sorted({m["family"] for m in module_records.values()})
     manifest = {

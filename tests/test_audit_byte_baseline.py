@@ -593,3 +593,17 @@ def test_projection_matrix_reaches_padding_and_all_direct_buffer_dtypes():
             assert record["padding_rows"] == 0
             assert record["direct_buffer_bytes"] == (
                 record["source_rows"] * record["source_cols"] * (4 if case.condition == "head" else 2))
+
+
+def test_embedding_gather_reads_the_audited_paired_window():
+    import torch
+    from tessera.serving.embedding import EmbeddingShard
+    from tessera.unit_artifact import parse_unit_metadata
+
+    module = _load()
+    case = next(c for c in module._served_window_cases() if c[2] == 896)
+    row = module.encode_served_window_case(case)
+    ref = torch.frombuffer(bytearray(row["decode"]), dtype=torch.float32).reshape(32, 32)
+    ids = torch.tensor([0, 1, 5, 1, 22])
+    shard = EmbeddingShard(parse_unit_metadata(row["bytes"]), 7, 30, "cpu", torch.bfloat16)
+    assert torch.equal(shard(ids), ref[ids + 7].bfloat16())

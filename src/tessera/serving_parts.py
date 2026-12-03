@@ -16,6 +16,7 @@ import subprocess
 from pathlib import Path
 
 if __package__:
+    from .vocab_geometry import vocab_parallel_rows
     from . import DISTRIBUTION
     from .checkpoint_identity import (  # noqa: F401 -- this module's public names before #1588
         OUTPUT_PART_SCHEMA, SOURCE_PART_SCHEMA, SOURCE_ROSTER_FIELDS, _HashAhead, _leaf,
@@ -57,7 +58,7 @@ else:
     fp4_predicate_record = _metadata.fp4_predicate_record
     module_activation_contract = _metadata.module_activation_contract
     requires_input_global_scale = _metadata.requires_input_global_scale
-
+    vocab_parallel_rows = import_module(".vocab_geometry", _namespace).vocab_parallel_rows
 
 SCHEMA = "tessera.serving-part.v1"
 BODY_LAYER = re.compile(r"^model\.(?:[^.]+\.)*layers\.(\d+)\.")
@@ -437,16 +438,6 @@ def routed_fused_unit_bytes(window_bits: int, cols: int, *, family: str = "TESSE
             + 4 * ROUTED_FUSED_BDESC_INTS * (cols // ROUTED_FUSED_BLOCK_COLS))
 
 
-def vocab_parallel_rows(rows: int, tp_size: int, *, padding: int = 64) -> int:
-    """Rows one rank holds of a vocab-parallel table: the runtime pads the
-    vocabulary to a multiple of ``padding`` before cutting it ``tp_size`` ways."""
-    rows, tp_size, padding = int(rows), int(tp_size), int(padding)
-    if rows <= 0 or tp_size <= 0 or padding <= 0:
-        raise ValueError("invalid vocab-parallel geometry")
-    padded = -(-rows // padding) * padding
-    return -(-padded // tp_size)
-
-
 def mtp_draft_embed_head_duplicate_bytes(vocab_tensors, tp_size: int) -> int:
     """Conservative legacy MTP ``embed_tokens`` + ``lm_head`` allowance (#645).
 
@@ -464,11 +455,15 @@ def mtp_draft_embed_head_duplicate_bytes(vocab_tensors, tp_size: int) -> int:
 
 
 def per_rank_fit_items(*, tp_size: int, routed_bytes_by_rank, mtp_duplicate_bytes: int,
-                       mtp_layers: int, dense_static_scale_bytes: int = 0) -> dict:
+                       mtp_layers: int, dense_static_scale_bytes: int = 0,
+                       embedding_bytes_by_rank=()) -> dict:
     """The per-rank fit block: named line items and their sum, one row per rank.
 
-    Dense static scales are replicated. The remaining dense weights require
-    each layer's TP geometry and are priced separately.
+    Every item is one named line whose sum is ``total_bytes``; a reader adding
+    a budget adds an item rather than folding it into another.  Only the
+    native routed stacks, dense static input scales, explicit embedding gathers
+    and the MTP draft duplicate are priced here; other dense tensors and
+    passthrough tensors are not, and the note says so.
     """
     tp_size = int(tp_size)
     ranks = []
@@ -476,6 +471,8 @@ def per_rank_fit_items(*, tp_size: int, routed_bytes_by_rank, mtp_duplicate_byte
         items = {"routed_moe_resident_mode_bytes": int(routed),
                  "dense_static_input_scale_bytes": int(dense_static_scale_bytes),
                  "mtp_draft_embed_head_duplicate_bytes": int(mtp_duplicate_bytes)}
+        if embedding_bytes_by_rank:
+            items["embedding_gather_bytes"] = embedding_bytes_by_rank[rank]
         ranks.append({"rank": rank, "items": items, "total_bytes": sum(items.values())})
     if len(ranks) != tp_size:
         raise ValueError(f"{len(ranks)} routed rank figures for tp_size {tp_size}")
@@ -497,7 +494,7 @@ def per_rank_fit_items(*, tp_size: int, routed_bytes_by_rank, mtp_duplicate_byte
 def dense_static_scale_bytes(modules):
     """FP32 input scales replicated on each rank, including fused dense modules."""
     return sum(static_input_scale_bytes(m["family"], m.get("activation_contract"))
-               for m in modules.values() if m.get("structure") != "routed_moe")
+               for m in modules.values() if m.get("structure") not in ("routed_moe", "embedding_gather"))
 
 
 def shared_candidate_pricing(modules: dict, module_groups: dict) -> dict:
