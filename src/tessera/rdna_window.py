@@ -8,7 +8,7 @@ from pathlib import Path
 
 from .errors import GrammarError
 from .rdna_quant import SUPPORTED_RDNA_ARCHS
-from .jit_build_lock import GUARDED_BUILD_SUFFIX, jit_build_lock
+from .jit_build_lock import GUARDED_BUILD_SUFFIX, jit_build_directory
 from .load_built import refuse_build
 from .serving.backend import ensure_toolchain_on_path, offload_flags, pin_build_arch, probed_platform_token
 
@@ -29,7 +29,7 @@ def _load(arch, family):
     digest = sha256(b"".join(sha256(data).digest() for data in files.values())).hexdigest()
     name = f"tessera_rdna_window_{arch}_{family}_{digest}"
     build = _get_build_directory(name + GUARDED_BUILD_SUFFIX, verbose=False)
-    with jit_build_lock(build):
+    with jit_build_directory(build) as build:
         for filename, data in files.items():
             local = Path(build) / filename
             if not local.exists() or local.read_bytes() != data:

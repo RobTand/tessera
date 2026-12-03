@@ -55,13 +55,15 @@ def assert_stages_and_hashes_transitive_includes(mod, monkeypatch, tmp_path) -> 
         assert call.get("keep_intermediates", True) is not False
         assert len(call["sources"]) == 1
         entry = Path(call["sources"][0]).name
-        assert call["sources"] == [str(build / entry)]
+        workspace = Path(call["build_directory"])
+        assert workspace.parent == build.parent
+        assert call["sources"] == [str(workspace / entry)]
         assert "--offload-arch=gfx1151" in call["extra_cuda_cflags"]
         expected = local_include_closure(shadow_csrc, entry)
-        missing = {name for name in expected if not (build / name).is_file()}
+        missing = {name for name in expected if not (workspace / name).is_file()}
         assert not missing, f"{module_name}: missing transitive headers: {missing}"
         for name in expected:
-            assert (build / name).read_bytes() == (shadow_csrc / name).read_bytes()
+            assert (workspace / name).read_bytes() == (shadow_csrc / name).read_bytes()
         # Mutating any file in the transitive include closure must change the cache key.
         for name in sorted(expected):
             target = shadow_csrc / name
