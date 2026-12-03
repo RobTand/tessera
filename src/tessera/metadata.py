@@ -8,6 +8,7 @@ from __future__ import annotations
 import re
 from typing import Any, Mapping
 
+from . import SUPPORTED_QUANT_METHODS
 from .structure import STRUCTURES, STRUCTURE_ROUTED_MOE
 
 METADATA_API_VERSION = "tessera.producer-metadata.v1"
@@ -524,6 +525,36 @@ def decide_lane_requirements(lane: str, requires: Mapping[str, object],
     return refusals
 
 
+def fp4_predicate_record(quant_method: str | None, declared: str, attested: Mapping) -> dict:
+    """``ModelConfig.is_nvfp4_quantized`` for this declaration, and why.
+
+    Recorded on the artifact so a comparison against someone else's uniform
+    NVFP4 checkpoint can see whether the two arms compile the same graph,
+    instead of the answer being an unrecorded consequence of a constant.
+    """
+    compressed = quant_method == "compressed-tensors"
+    nvfp4 = compressed and "nvfp4" in declared.lower()
+    if not compressed:
+        reason = (
+            f"quant_method is {quant_method!r}, not 'compressed-tensors': the "
+            "predicate's first conjunct fails and the top-level format is not read "
+            "by it at all")
+    elif nvfp4:
+        reason = f"format {declared!r} contains 'nvfp4'"
+    else:
+        reason = f"format {declared!r} does not contain 'nvfp4'"
+    return {
+        "quant_method": quant_method,
+        "format": declared,
+        "vllm_is_nvfp4_quantized": nvfp4,
+        "reason": reason,
+        "consequence": (
+            "one of the three disjuncts of enable_act_fusion, i.e. of the "
+            "fuse_act_quant pass-config entry, on a compiled serve"),
+        "attested": attested,
+    }
+
+
 NVFP4_ACTIVATION_CONTRACT = "e2m1_group16_ue4m3_static"
 
 FP8_ACTIVATION_CONTRACT = "fp8_per_token_dynamic"
@@ -533,7 +564,6 @@ BF16_ACTIVATION_CONTRACT = "bf16_unquantized"
 
 NVFP4_T2 = "e2m1_group16_ue4m3_dynamic_t2"
 FP8_T2 = "e4m3_per_row_unfloored_t2"
-SUPPORTED_QUANT_METHODS = ("tessera", "tessera_activation_v1")
 
 
 def _activation_operator(grid, row_scale, scope, terms, required_quant_method, static=False):
@@ -610,6 +640,34 @@ ROUTES: dict[str, dict] = {
 }
 
 TESSERA_FAMILIES = tuple(ROUTES)
+
+
+def module_activation_contract(family: str, fields: Mapping, target: str) -> str:
+    """Resolve a legacy omission and require a compatible operator."""
+    if family not in ROUTES:
+        raise ValueError(f"{target}: unknown activation_contract family {family!r}")
+    route = ROUTES[family]
+    operator = fields.get("activation_contract", route["activation_contract"])
+    if operator not in route["activation_contracts"]:
+        raise ValueError(f"{target}: activation_contract {operator!r} is invalid for {family}; "
+                         f"expected one of {route['activation_contracts']}")
+    groups = fields.get("groups", {})
+    if isinstance(groups, Mapping):
+        for name, group in groups.items():
+            if isinstance(group, Mapping) and group.get("activation_contract", operator) != operator:
+                raise ValueError(f"{target} group {name!r}: activation_contract={group['activation_contract']!r} "
+                                 f"disagrees with the stack's {operator!r}")
+    return operator
+
+
+def requires_input_global_scale(operator: str) -> bool:
+    return operator != BF16_ACTIVATION_CONTRACT and ACTIVATION_OPERATORS[operator]["requires_input_global_scale"]
+
+
+def activation_quant_method(operator: str) -> str:
+    if operator == BF16_ACTIVATION_CONTRACT:
+        return SUPPORTED_QUANT_METHODS[0]
+    return ACTIVATION_OPERATORS[operator]["required_quant_method"]
 
 
 def route_family_for_grid(grid: str) -> str:

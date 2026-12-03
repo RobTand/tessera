@@ -6777,7 +6777,7 @@ operators for each quantized family. A format lists compatible IDs in `activatio
 The v72 reader also checks each activation field that an older document supplies.
 The format's singular `activation_contract` field selects the legacy default. A platform lists its implemented IDs by family.
 The operator registry and `supported_quant_methods` describe compatibility.
-Serving admission requires a matching qualification cell.
+A serving qualification claim requires a matching cell.
 The BF16 route passes its input through unchanged. The registry lists only quantized operators.
 The identity pass-through has the ID `bf16_unquantized`.
 
@@ -6785,6 +6785,35 @@ The identity pass-through has the ID `bf16_unquantized`.
 | --- | --- | --- |
 | E2M1x2 | `e2m1_group16_ue4m3_static` | `e2m1_group16_ue4m3_dynamic_t2` |
 | E4M3 | `fp8_per_token_dynamic` | `e4m3_per_row_unfloored_t2` |
+
+**Checkpoint selection (contract v74).** A quantized entry in
+`tessera.serving_plan.v1` can set `activation_contract`. Fused q/k/v and gate/up
+members must agree. Each routed stack selects one operator for both GEMMs.
+Before encoding, the exporter checks the resolved ID against each platform's
+`activation_contracts` for the payload family. If no platform lists the ID, export
+requires `--allow-unserveable`. The manifest records the target, operator ID and
+reason in `serving_gate.unserveable_overrides`.
+The exporter writes the resolved ID into the module manifest and the config group.
+The loader supplies the family's legacy ID when an older scheme omits the field.
+The compile identity includes the SHA-256 digest of the sorted mapping from checkpoint targets to activation operators.
+
+A checkpoint that selects either T2 operator uses the vLLM quantization method
+`tessera_activation_v1`. T1-only checkpoints use `tessera`. vLLM registers both
+names with `TesseraConfig`. A reader registered only for `tessera` rejects a T2
+checkpoint. The resident WINDOW NVFP4 methods accept the dynamic T2 ID on CUDA sm_121.
+The FP8 builders still refuse the FP8 T2 operator.
+
+Cached export verifies the same original weight and calibration identities for
+both choices. Changing only the activation contract reuses every dense
+`.wire_bytes` and expert `.wire` payload. Static NVFP4 writes one FP32
+`trellis_input_global_scale` per dense module and one `input_global_scale` per
+expert projection. Dynamic NVFP4 omits these tensors and their donor requirements.
+If the source checkpoint contains a scale with the same name, the exporter
+takes the static value from the calibrated donor or omits the dynamic sidecar.
+For the same weight layout, each dense rank keeps one FP32 weight multiplier per
+role and saves the shared 4-byte activation scale. Each routed rank keeps its
+weight globals and saves two FP32 activation scales plus three FP32 ratios per
+expert. The manifest prices the same tensors that the serving methods retain.
 
 Legacy FP8 computes its row scale over the K columns on each TP rank.
 Both T2 operators take a full logical K row and quantize its FP32 residual for term two.
@@ -6839,7 +6868,7 @@ The BF16, E4M3 and E2M1 SwiGLU clamps preserve NaN in either projection.
 The decoder reads the packed WINDOW words directly; no whole-weight stock
 tile or generic FP8/BF16 substitute exists on this route.
 
-Dense intake prepares `DenseE2M1Role` objects. The forward quantizes the
+Dense T1 intake prepares `DenseE2M1Role` objects. The forward quantizes the
 activation once, then calls `dense_forward_quantized` for each role.
 Dense preparation checks the column order within each rate run. Each role writes into its own output view, including empty batches.
 The roles retain separate LUTs and share one frozen four-byte activation global for quantization and all epilogue ratios.
@@ -6850,8 +6879,16 @@ multiple of 128; down rows are a multiple of 256. Gate/up must share a tile
 stride, but their column permutations can differ. Each projection has one
 expert stride; the down projection can use an independent rate.
 
-The WINDOW library also implements `e2m1_group16_ue4m3_dynamic_t2` for dense and routed weights.
-It quantizes each BF16 row twice, using its FP32 residual for the second term.
+The resident WINDOW routes select `e2m1_group16_ue4m3_dynamic_t2` from the checkpoint.
+Dense T2 quantizes the full input once and shares both terms across the module's roles.
+It emits `tessera::fused_window_dense_e2m1_t2` with decoder `native_fused_window_dense_e2m1_t2`.
+Routed T2 emits `tessera::routed_fused_window_e2m1_t2` with decoder `native_routed_fused_window_e2m1_t2`.
+Both methods require CUDA sm_121 and full logical K on each rank.
+Dense output-row cuts retain full K. Dense input-column cuts and routed TP down cuts require a cross-rank collective.
+The loader refuses those cuts. Contract v74 has no qualification cell for either T2 launch.
+
+The WINDOW library implements the T2 projections for dense and routed weights.
+Dense T2 serving quantizes BF16 rows with `tessera_multi_term_nvfp4` through `src/tessera/serving/nvfp4_quant.py`. Routed T2 serving uses the WINDOW quantizer in `routed_fused_e2m1.py`. Both use the FP32 residual for the second term.
 Each term has one FP32 multiplier per input row and one UE4M3 scale per 16 columns.
 The BF16 dense and routed wrappers compute the multipliers over the columns on their rank.
 A caller that quantizes over full logical K passes the same row multipliers to each rank with its slice of codes and group scales.

@@ -1,0 +1,52 @@
+"""Load the registered NVFP4 library and quantize contiguous BF16 rows."""
+from functools import cache
+
+import torch
+
+from tessera.serving.ext import STOCK_NVFP4_MODULE_NAME, native_source_path
+
+from .backend import offload_flags, probed_platform_token
+
+ROUTE_CAPACITIES = (16, 8, 4, 4)
+
+
+def extension(device=None):
+    token = probed_platform_token(device, torch)
+    if token not in ("sm_120", "sm_121"):
+        raise ValueError(f"{token} cannot run multi-term NVFP4. It requires sm_120a or sm_121a")
+    return _load(token)
+
+
+@cache
+def _load(token):
+    from torch.utils.cpp_extension import load
+
+    suffix = "" if token == "sm_121" else "_sm120"
+    name = f"{STOCK_NVFP4_MODULE_NAME}{suffix}"
+    return load(name, [native_source_path(STOCK_NVFP4_MODULE_NAME)],
+                extra_cuda_cflags=["-O3", "--fmad=false",
+                                   *(f"-DROUTES_T{t}={routes}" for t, routes in enumerate(ROUTE_CAPACITIES, 1)),
+                                   *offload_flags(token, joined=True, arch_specific=True)])
+
+
+def require_terms(num_terms):
+    if type(num_terms) is not int or num_terms not in (1, 2, 3, 4):
+        raise ValueError("num_terms must be 1, 2, 3 or 4")
+
+
+def require_input(x, num_terms):
+    require_terms(num_terms)
+    if x.ndim != 2 or not all(x.shape):
+        raise ValueError("x must be a nonempty 2-D tensor")
+    if x.shape[1] % 64:
+        raise ValueError("x width K must be a multiple of 64")
+    if not x.is_contiguous() or not x.is_floating_point():
+        raise ValueError("x must be contiguous and floating point")
+
+
+def quantize_nvfp4_multi_term_cuda(x, num_terms):
+    """Read each BF16 element once. Checks finiteness on each launch."""
+    require_input(x, num_terms)
+    if not x.is_cuda or x.dtype != torch.bfloat16:
+        raise ValueError("x must be CUDA BF16")
+    return extension(x.device).quantize(x, num_terms)

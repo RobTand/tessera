@@ -72,6 +72,7 @@ from collections import Counter
 from types import SimpleNamespace
 from typing import Any
 
+from .. import SUPPORTED_QUANT_METHODS
 from .glm53_interface import GLM5NEXT_ARCHITECTURES, is_glm5next
 from .graph_equivalence import (EAGER_IR_OPS, branch_bound, branch_capture_bounds,
                                 graph_mode, num_draft_tokens, op_implementation_gap,
@@ -80,9 +81,6 @@ from .stock_interface import InspectedInterface as _Interface
 from .stock_interface import import_modules, match_modules
 
 _log = logging.getLogger(__name__)
-
-#: ``quantization_config.quant_method`` of a Tessera checkpoint (``serving.QUANT_METHOD``).
-_QUANT_METHOD = "tessera"
 
 #: The modules the per-class capture rebinds, reads or relies on, in ``_Interface.digests`` order.
 GRAPH_MODULES = (
@@ -146,7 +144,7 @@ _STATE = SimpleNamespace(installed=False, bounds=None, capture_bound=None, bound
 
 
 def _is_tessera(config: Any) -> bool:
-    return getattr(getattr(config, "model_config", None), "quantization", None) == _QUANT_METHOD
+    return getattr(getattr(config, "model_config", None), "quantization", None) in SUPPORTED_QUANT_METHODS
 
 
 def _graphs_requested(config: Any) -> bool:

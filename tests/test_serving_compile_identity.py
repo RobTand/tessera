@@ -56,6 +56,15 @@ def test_two_modes_differ_by_content_and_one_process_serves_one_mode():
         declare_compile_identity_in(a, serve_mode="streamed")
 
 
+def test_activation_conflict_names_the_compile_fact():
+    config = _config()
+    declare_compile_identity_in(config, serve_mode="resident", activation_contracts="first")
+    with pytest.raises(RuntimeError, match="activation_contracts") as caught:
+        declare_compile_identity_in(config, serve_mode="resident", activation_contracts="second")
+    assert "first" in str(caught.value) and "second" in str(caught.value)
+    assert "residency mode" not in str(caught.value)
+
+
 def test_operator_additional_config_is_extended_not_replaced():
     cfg = _config(extra={"theirs": 1})
     declare_compile_identity_in(cfg, serve_mode="resident")
