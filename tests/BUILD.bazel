@@ -1192,6 +1192,7 @@ ts_py_library(
     data = [
         "//src/tessera:serving/csrc/multi_term_nvfp4.cu",
         "//src/tessera:serving/csrc/two_term_fp8_quant.cu",
+        "//src/tessera:serving/csrc/two_term_fp8_quant.cuh",
     ],
     deps = [
         "//experiments:attest_activation_quantizer",

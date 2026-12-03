@@ -2454,6 +2454,7 @@ ts_py_library(
     ],
     data = [
         "serving/csrc/two_term_fp8_quant.cu",
+        "serving/csrc/two_term_fp8_quant.cuh",
     ],
     deps = [
         ":__init__",
