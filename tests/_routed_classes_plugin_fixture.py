@@ -52,6 +52,9 @@ def wire_fixture(family, layout="mixed"):
     if layout == "uniform":
         ids = list(range(EXPERTS))
         profiles = [(0, 8, 1024, 1024)]
+    elif layout == "fragment":
+        ids = [1, 5, 0, 3, 7, 2, 4, 6]
+        profiles = [(0, 2, 512, 768), (2, 5, 768, 1280), (5, 8, 1024, 1024)]
     elif layout == "three":
         ids = [1, 5, 0, 3, 7, 2, 4, 6]
         profiles = [(0, 2, 512, 768), (2, 5, 768, 896), (5, 8, 1024, 1024)]

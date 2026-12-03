@@ -291,7 +291,7 @@ def test_prepare_input_dispatch_and_packed_bytes(monkeypatch):
     gen = torch.Generator(device="cuda").manual_seed(2042)
     x = torch.randn(3, 32, dtype=torch.bfloat16, device="cuda", generator=gen)
 
-    def check(t, fused):
+    for t in (x, x.T, x._neg_view()):
         with (
             patch.object(two_term_fp8_cuda, "quantize_e4m3_two_term_packed",
                          wraps=two_term_fp8_cuda.quantize_e4m3_two_term_packed) as packed,
@@ -299,25 +299,21 @@ def test_prepare_input_dispatch_and_packed_bytes(monkeypatch):
                          wraps=two_term_fp8.quantize_e4m3_two_term) as eager,
         ):
             codes, scales = kernel.prepare_input(t, None, len(t), "e4m3", t.device)
-            if fused:
-                packed.assert_called_once()
-                assert packed.call_args.kwargs == {"pad_zero_row": True}
-                eager.assert_not_called()
-            else:
-                packed.assert_not_called()
-                eager.assert_called_once_with(t)
+            packed.assert_called_once()
+            assert packed.call_args.kwargs == {"pad_zero_row": True}
+            eager.assert_not_called()
         hi, sh, lo, sl = two_term_fp8.quantize_e4m3_two_term(t)
         expected = torch.stack((rr.with_zero_row(hi), rr.with_zero_row(lo)))
         assert (codes.dtype, scales.dtype) == (hi.dtype, sh.dtype)
         assert torch.equal(codes.view(torch.uint8), expected.view(torch.uint8))
         assert torch.equal(scales.view(torch.int32), torch.stack((sh, sl)).view(torch.int32))
 
-    for t in (x, x.T, x._neg_view()):
-        check(t, True)
     for t in (x[:0], x.cpu()._neg_view()):
-        check(t, False)
+        with pytest.raises(rr.GrammarError, match="tessera_two_term_fp8_quant"):
+            kernel.prepare_input(t, None, len(t), "e4m3", t.device)
     monkeypatch.setattr(torch.version, "hip", "test")
-    check(x, False)
+    with pytest.raises(rr.GrammarError, match="tessera_two_term_fp8_quant"):
+        kernel.prepare_input(x, None, len(x), "e4m3", x.device)
 
 
 @pytest.mark.parametrize("rt,parts", LAUNCH_SHAPES)

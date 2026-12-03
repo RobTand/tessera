@@ -43,9 +43,11 @@ import torch
 
 from .errors import GrammarError
 from .tensor_storage import require_disjoint, require_physical, views_overlap, word_scratch
-from .manifest import BodyKind, RotationState, ScalePlaneKind
+from .manifest import (
+    BodyKind, E2M1X2_SERVED_WINDOW_BITS, E2M1X2_SUBCAP_WINDOW_BITS, RotationState, ScalePlaneKind,
+)
 from .planes import NORMATIVE_ELEMENT_BITS, PlaneKind
-from .unit_artifact import CompactWire, ParsedMetadata, parse_compact_wire, parse_unit_metadata
+from .unit_codec import CompactWire, ParsedMetadata, parse_compact_wire, parse_unit_metadata
 from .window_geometry import TILE_ROWS, require_window_geometry
 
 #: The highest column rate :func:`prepare_window_compact` admits unless its
@@ -271,7 +273,7 @@ def _compact_scale_nibbles(metadata: ParsedMetadata, *, r0: int, r1: int,
 
 def _window_codes(metadata: ParsedMetadata) -> torch.Tensor:
     """The window body's ``2^L`` table of grid codes, uint8/int32, on CPU."""
-    from .unit_artifact import _window_table
+    from .unit_codec import _window_table
 
     return _window_table(metadata.chunks, metadata.grid,
                          int(metadata.manifest.window_bits))
@@ -891,11 +893,10 @@ def prepare_a4_wire_compact(wire: CompactWire, *, device="cuda"):
     introduces a serving route.
     """
     from . import lane_planes as lp
-    from .export import E2M1X2_SERVED_WINDOW_BITS, E2M1X2_SUBCAP_WINDOW_BITS
     from .kernel_a4 import build_code_nibbles
     from .kernel_a4_wire import A4WireUnit
     from .stock import e2m1_nibbles
-    from .unit_artifact import _window_unit
+    from .unit_codec import _window_unit
 
     md = wire.metadata
     if md.grid.name != "E2M1x2" or md.grid.arity != 2:

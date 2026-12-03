@@ -234,7 +234,6 @@ ts_py_library(
         ":bf16_route",
         ":decode",
         ":errors",
-        ":export",
         ":fused",
         ":kernel_a4",
         ":kernel_a4_wire",
@@ -246,7 +245,7 @@ ts_py_library(
         ":slicing",
         ":stock",
         ":tensor_storage",
-        ":unit_artifact",
+        ":unit_codec",
         ":window_geometry",
         ":wire",
     ],
@@ -501,6 +500,7 @@ ts_py_library(
         ":errors",
         ":expert_classes",
         ":export",
+        ":fragment_geometry",
         ":fused",
         ":grammar",
         ":hessian_capture",
@@ -509,6 +509,7 @@ ts_py_library(
         ":metadata",
         ":moe_execution",
         ":producer_authority",
+        ":resident_pricing",
         ":routed_fused",
         ":serving/__init__",
         ":serving/backend",
@@ -583,6 +584,19 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "fragment_geometry",
+    srcs = [
+        "fragment_geometry.py",
+    ],
+    deps = [
+        ":__init__",
+        ":errors",
+        ":fragment_rates",
+        ":resident_pricing",
+    ],
+)
+
+ts_py_library(
     name = "fragment_layout",
     srcs = [
         "fragment_layout.py",
@@ -590,7 +604,7 @@ ts_py_library(
     deps = [
         ":__init__",
         ":errors",
-        ":fragment_rates",
+        ":fragment_geometry",
     ],
 )
 
@@ -1240,8 +1254,14 @@ ts_py_library(
         ":errors",
         ":regdirect_routed",
         ":routed_fused",
-        ":two_term_fp8",
         ":two_term_fp8_cuda",
+    ],
+)
+
+ts_py_library(
+    name = "regdirect_launch",
+    srcs = [
+        "regdirect_launch.py",
     ],
 )
 
@@ -1253,9 +1273,12 @@ ts_py_library(
     deps = [
         ":__init__",
         ":errors",
+        ":regdirect_binding",
+        ":regdirect_launch",
         ":regdirect_routed",
         ":routed_class_dispatch",
         ":routed_fused",
+        ":two_term_fp8_cuda",
     ],
 )
 
@@ -1264,13 +1287,12 @@ ts_py_library(
     srcs = [
         "regdirect_routed.py",
     ],
-    data = [
-        "serving/csrc/regdirect_routed.cu",
-    ],
     deps = [
         ":__init__",
         ":errors",
+        ":fragment_geometry",
         ":fragment_layout",
+        ":fragment_rates",
         ":kernel_window_gemv",
         ":load_built",
         ":serving/__init__",
@@ -1290,6 +1312,13 @@ ts_py_library(
         ":errors",
         ":serving_parts",
         ":window_geometry",
+    ],
+)
+
+ts_py_library(
+    name = "resident_pricing",
+    srcs = [
+        "resident_pricing.py",
     ],
 )
 
@@ -1320,6 +1349,7 @@ ts_py_library(
         ":grammar",
         ":kernel_window_gemv",
         ":load_built",
+        ":metadata",
         ":moe_activation",
         ":routed_class_dispatch",
         ":routed_window_op",
@@ -1653,7 +1683,9 @@ ts_py_library(
         "serving/csrc/mhc_fused.cu",
         "serving/csrc/mla_prefill_mg.cu",
         "serving/csrc/multi_term_nvfp4.cu",
+        "serving/csrc/regdirect_routed.cu",
         "serving/csrc/routed_fused_window.cu",
+        "serving/csrc/two_term_fp8_quant.cu",
         "serving/csrc/two_term_fp8_quant.cuh",
         "serving/csrc/window_gemv.cu",
         "serving/fp8_gemv.py",
@@ -1698,6 +1730,7 @@ ts_py_library(
     deps = [
         ":__init__",
         ":metadata",
+        ":regdirect_launch",
         ":structure",
     ],
 )
@@ -1762,7 +1795,9 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
+        ":fragment_rates",
         ":kernel_roster",
+        ":regdirect_launch",
     ],
 )
 
@@ -2018,11 +2053,14 @@ ts_py_library(
         ":decode",
         ":errors",
         ":expert_classes",
+        ":fragment_geometry",
         ":grammar",
         ":kernel_window_gemv",
+        ":metadata",
         ":moe_execution",
         ":moe_layout",
         ":native_window_moe",
+        ":regdirect_op",
         ":routed_fused",
         ":serving/__init__",
         ":serving/backend",
@@ -2036,6 +2074,7 @@ ts_py_library(
         ":serving/residency",
         ":serving/scheme",
         ":serving/sharding",
+        ":serving/short_conv_profile",
         ":serving/telemetry",
         ":window_gemm_grouped",
         ":window_geometry",
@@ -2111,7 +2150,7 @@ ts_py_library(
         ":serving/scheme",
         ":serving/sharding",
         ":serving/telemetry",
-        ":unit_artifact",
+        ":unit_codec",
         ":window_gemm",
     ],
 )
@@ -2251,7 +2290,6 @@ ts_py_library(
         ":serving/contract",
         ":serving/dispatch_spec",
         ":structure",
-        ":unit_artifact",
         ":unit_codec",
     ],
 )
@@ -2268,7 +2306,7 @@ ts_py_library(
         ":serving/dispatch_spec",
         ":slicing",
         ":trellis",
-        ":unit_artifact",
+        ":unit_codec",
     ],
 )
 
@@ -2354,6 +2392,7 @@ ts_py_library(
     deps = [
         ":__init__",
         ":metadata",
+        ":regdirect_launch",
         ":serving/__init__",
         ":serving/backend",
         ":serving/dispatch_spec",
@@ -2424,6 +2463,7 @@ ts_py_library(
         ":expert_classes",
         ":metadata",
         ":moe_execution",
+        ":resident_pricing",
         ":serving/__init__",
         ":serving/scheme",
         ":serving_plan",
@@ -2606,10 +2646,6 @@ ts_py_library(
     name = "two_term_fp8_cuda",
     srcs = [
         "two_term_fp8_cuda.py",
-    ],
-    data = [
-        "serving/csrc/two_term_fp8_quant.cu",
-        "serving/csrc/two_term_fp8_quant.cuh",
     ],
     deps = [
         ":__init__",

@@ -770,7 +770,9 @@ def fragment_hashes() -> dict:
     from tessera.export import _plan_for
     from tessera.rdna_fragment_wire import decode_rdna_fragment, repack_fragment as repack_rdna
     from tessera.rdna_regdirect import resident_bytes
-    from tessera.regdirect_routed import KSTEP, MODES, fragment_stack
+    from tessera.regdirect_routed import FragmentStack, KSTEP, MODES, ZERO_PAGE_BYTES, fragment_stack
+    from tessera.serving.residency import resident_storage_bytes
+    from tessera.fragment_geometry import regdirect_unit_bytes
     from tessera.trellis import ConvCode
     from tessera.unit_artifact import build_unit_artifact, parse_unit_artifact
     from tessera.wire import pack_body
@@ -814,7 +816,15 @@ def fragment_hashes() -> dict:
             rdna = repack_rdna((body,) * count, rates, rows=256, cols=256, projection_group=group, window_bits=14)
             scales = (parsed.unit.scale_rows.float() * parsed.unit.scale_global).repeat(1, count, 1)
             expert = (parsed.unit.body_bits.expand(count, -1, -1), rates, None, table.repeat(count, 1), scales[0])
-            weight = sm86_regdirect.prepare(**fragment_stack(MODES[group], [expert]))
+            planes = fragment_stack(MODES[group], [expert])
+            sm121 = FragmentStack(**planes)
+            result[label + "/sm121_resident_bytes"] = resident_storage_bytes(enumerate(sm121.planes()))
+            roles = ("gate_proj", "up_proj") if group == "gate_up" else ("down_proj",)
+            result[label + "/sm121_priced_bytes"] = ZERO_PAGE_BYTES + sum(
+                regdirect_unit_bytes(dict(group="w13" if count == 2 else "w2", projection=role,
+                                          rows=256, cols=256, rates=rates, window_bits=14))
+                for role in roles)
+            weight = sm86_regdirect.prepare(**planes)
             result[label + "/sm86_resident_bytes"] = sm86_regdirect.resident_bytes(weight)
             result[label + "/sm86_priced_bytes"] = (4 * expected_words + 20 + 2 * (len(rates) // KSTEP)
                                                     + count * table.nbytes + scales.nbytes)

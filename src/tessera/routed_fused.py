@@ -333,6 +333,17 @@ def library_for(family: str, token: str | None = None) -> str:
     return "e4m3mma"
 
 
+def regdirect_library_for(token: str, target: str) -> str:
+    """Select the priced library for resident routed FP8 T2."""
+    from .metadata import FP8_T2, REGDIRECT_LIBRARY
+
+    if token != "sm_121":
+        raise ValueError(f"{target}: {FP8_T2} requires NVIDIA sm_121, got {token}")
+    if not library_mma8(library_for("e4m3", token=token)):
+        raise ValueError(f"{target}: {FP8_T2} conflicts with {ENV_E4M3_MMA}=f16")
+    return REGDIRECT_LIBRARY
+
+
 def library_for_device(family: str, device: torch.device, *, target: str | None = None,
                        native_library: str | None = None) -> str:
     from .serving.backend import probed_platform_token

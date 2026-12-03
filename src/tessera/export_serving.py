@@ -183,7 +183,7 @@ from tessera.serving.contract import (  # noqa: E402
 from tessera.errors import GrammarError
 from tessera.embedding_export import EMBEDDING_WEIGHT, encode_embedding, plan_embedding
 from tessera.serving.head_geometry import require_head_geometry
-from tessera.metadata import (MOE_OWNER, MOE_ROUTER, SUPPORTED_QUANT_METHODS, activation_quant_method, fused_module,
+from tessera.metadata import (FP8_T2, MOE_OWNER, MOE_ROUTER, SUPPORTED_QUANT_METHODS, activation_quant_method, fused_module,
                               module_activation_contract, requires_input_global_scale)
 from tessera.serving.dense_ownership import (  # noqa: E402
     partition_members, source_padding_rows)
@@ -202,7 +202,7 @@ from tessera.serving_parts import (  # noqa: E402
     BODY_LAYER, SCHEMA as PART_SCHEMA, dense_resident_bytes_resident_mode, export_identity,
     checkpoint_quant_method, dense_static_scale_bytes, exporter_code_root, git_hash,
     mtp_draft_embed_head_duplicate_bytes, parse_partition, make_artifact_readable,
-    partition_owner, per_rank_fit_items, require_json, routed_fused_unit_bytes,
+    partition_owner, per_rank_fit_items, require_json, require_resident_pricing_backend, routed_fused_unit_bytes,
     routed_window_part_resident_bytes, routed_window_unit_resident_bytes, sha256_file,
     source_input_scale_key, static_input_scale_bytes, summarize_modules, validate_explicit_plan,
     vocab_parallel_rows, wire_input_scale_key, write_serving_manifest)
@@ -1400,7 +1400,7 @@ def packed_expert_stacks(expert_shapes):
 
 
 def plan_expert_stack(stack: str, experts: dict, grid, q256: int, *,
-                      source_layout: str = MOE_SOURCE_UNPACKED, config: dict,
+                      source_layout: str = MOE_SOURCE_UNPACKED, config: dict, selection=None,
                       target_platform: str | None = None,
                       allow_unserveable: bool = False):
     """Everything about a planned expert stack that must be refused BEFORE the encode.
@@ -1518,15 +1518,20 @@ def plan_expert_stack(stack: str, experts: dict, grid, q256: int, *,
     record = {"stack": stack, "family": family, "grid": grid, "q256": int(q256),
               "experts": len(indices), "hidden_size": hidden, "intermediate_size": inter,
               "source_layout": source_layout, "groups": groups, "units": units}
+    selection = {} if selection is None else selection
+    record["activation_contract"] = module_activation_contract(family, selection, stack)
     record["native_library"] = None
     if family != NVFP4:
-        from tessera.routed_fused import library_for
+        from tessera.routed_fused import library_for, regdirect_library_for
 
         try:
-            record["native_library"] = library_for("value" if family == BF16 else "e4m3", token=target_platform)
+            if record["activation_contract"] == FP8_T2:
+                record["native_library"] = regdirect_library_for(target_platform or "sm_121", stack)
+            else:
+                record["native_library"] = library_for("value" if family == BF16 else "e4m3", token=target_platform)
         except (ValueError, GrammarError) as exc:
             raise SystemExit(f"{stack}: {exc}") from exc
-    assign_expert_unit_rungs(record, {})
+    assign_expert_unit_rungs(record, selection.get("unit_q256", {}))
     check_native_class_geometry(record, allow_unserveable=allow_unserveable)
     return record
 
@@ -1619,8 +1624,19 @@ def require_plannable_unit_layout(layout, q256, target, *, manifest=None):
                     "placement is not plannable. Refusing before the shard write.")
 
 
+def _routed_unit_bytes(family, layout, activation_contract=None, *, backend: str = "cuda"):
+    if activation_contract == FP8_T2:
+        from tessera.fragment_geometry import regdirect_unit_bytes
+        return regdirect_unit_bytes(layout, backend=backend)
+    from tessera.window_geometry import TILE_ROWS
+
+    return routed_window_unit_resident_bytes(
+        family, layout["rows"], layout["cols"], layout["rates"],
+        window_bits=layout["window_bits"], tile_rows=TILE_ROWS, backend=backend)
+
+
 def routed_stack_resident_bytes(family: str, experts: int, layouts, *,
-                                expert_classes, native_library, activation_contract=None,
+                                expert_classes, native_library, activation_contract=None, backend: str = "cuda",
                                 tp_size: int = 1, tp_rank: int = 0) -> tuple[int, int]:
     """Native retained unit and stack bytes at the explicitly selected library.
 
@@ -1629,30 +1645,28 @@ def routed_stack_resident_bytes(family: str, experts: int, layouts, *,
     owner after cutover. The one inverse and per-class counters are the only
     stack-wide tensors. E2M1 is priced by :func:`_e2m1_stack_resident_bytes`.
     """
+    require_resident_pricing_backend(backend)
+    if activation_contract == FP8_T2:
+        from tessera.fragment_geometry import regdirect_stack_resident_bytes
+
+        return regdirect_stack_resident_bytes(experts, layouts, tp_size=tp_size, tp_rank=tp_rank, backend=backend)
     if family == NVFP4:
         return _e2m1_stack_resident_bytes(experts, layouts, activation_contract=activation_contract,
                                           tp_size=tp_size, tp_rank=tp_rank)
-    from tessera.window_geometry import TILE_ROWS
     from tessera.expert_classes import normalize_expert_classes
 
     classes = normalize_expert_classes(expert_classes, experts)
-    units_total, fused_total = 0, 0
-    table_element_bytes = None
-    for layout in layouts:
-        cut = routed_unit_rank_cut(layout, tp_size, tp_rank)
-        if table_element_bytes is None:
-            if native_library is None:
-                raise ValueError("native WINDOW residency requires its selected library")
-            from tessera.routed_fused import library_mma8
-            table_element_bytes = 1 if library_mma8(native_library) else 2
-        units_total += routed_window_unit_resident_bytes(
-            family, cut["rows"], cut["cols"], cut["rates"],
-            window_bits=cut["window_bits"], tile_rows=TILE_ROWS)
-        fused_total += routed_fused_unit_bytes(
-            cut["window_bits"], cut["cols"], table_element_bytes=table_element_bytes)
     if not layouts:
-        return units_total, 0
-    return units_total, fused_total + 4 * experts + 8 * len(classes)
+        return 0, 0
+    if native_library is None:
+        raise ValueError("native WINDOW residency requires its selected library")
+    from tessera.resident_pricing import lut_stack_resident_bytes
+    from tessera.routed_fused import library_mma8
+    from tessera.window_geometry import TILE_ROWS
+
+    cuts = (routed_unit_rank_cut(layout, tp_size, tp_rank) for layout in layouts)
+    return lut_stack_resident_bytes(family, experts, cuts, class_count=len(classes), tile_rows=TILE_ROWS,
+                                    table_element_bytes=1 if library_mma8(native_library) else 2, backend=backend)
 
 
 def _e2m1_stack_resident_bytes(experts: int, layouts, *, tp_size: int = 1,
@@ -1663,16 +1677,12 @@ def _e2m1_stack_resident_bytes(experts: int, layouts, *, tp_size: int = 1,
     Both modes retain run pairs, descriptors and per-part run offsets.
     T1 also retains three FP32 ratios per expert and two static input scales per stack.
     """
-    from tessera.window_geometry import TILE_ROWS
-
     units_total, parts, refused, fused_total = 0, set(), False, 0
     schedules = {}
     for layout in layouts:
         cut = routed_unit_rank_cut(layout, tp_size, tp_rank)
         # The paired body stores one code for two weight rows.
-        units_total += routed_window_unit_resident_bytes(
-            NVFP4, cut["rows"], cut["cols"], cut["rates"],
-            window_bits=cut["window_bits"], tile_rows=TILE_ROWS)
+        units_total += _routed_unit_bytes(NVFP4, cut)
         part = "down" if cut["group"] == "w2" else str(cut["projection"]).removesuffix("_proj")
         parts.add(part)
         counts = tuple((rate, cut["rates"].count(rate)) for rate in sorted(set(cut["rates"])))
@@ -1700,6 +1710,12 @@ def check_native_class_geometry(record, *, fit_tp_size=1, allow_unserveable=Fals
     the declared tensor-parallel fit. Research-selected construction uses
     that same owner; only --allow-unserveable is an explicitly stamped screen.
     """
+    if record.get("activation_contract") == FP8_T2:
+        from tessera.fragment_geometry import require_routed_stack
+
+        require_routed_stack(record["hidden_size"], record["intermediate_size"],
+                             record["expert_classes"], fit_tp_size)
+        return
     if record["family"] == NVFP4:
         return
     from tessera.grammar import bresenham_rate_schedule, root_from_q256
@@ -1738,7 +1754,7 @@ def check_native_class_geometry(record, *, fit_tp_size=1, allow_unserveable=Fals
 
 
 def plan_packed_expert_stack(stack: str, sources: dict, grid, q256: int, *,
-                             source_layout: str, config: dict, target_platform: str | None = None,
+                             source_layout: str, config: dict, selection=None, target_platform: str | None = None,
                              allow_unserveable: bool = False):
     """Normalise one explicitly-described packed source to canonical units.
 
@@ -1788,7 +1804,7 @@ def plan_packed_expert_stack(stack: str, sources: dict, grid, q256: int, *,
             "down_proj": (f"{stack}.{expert}.down_proj.weight", (hidden, inter)),
         }
     record = plan_expert_stack(
-        stack, synthetic, grid, q256, source_layout=source_layout, config=config,
+        stack, synthetic, grid, q256, source_layout=source_layout, config=config, selection=selection,
         target_platform=target_platform, allow_unserveable=allow_unserveable)
     for unit in record["units"]:
         projection = unit["projection"]
@@ -1879,16 +1895,13 @@ def project_expert_plan(source_shapes: dict, source_config: dict,
         if stack in packed_stacks:
             planned = plan_packed_expert_stack(
                 stack, packed_stacks[stack], grid, choice["q256"],
-                source_layout=choice.get("source_layout"), config=source_config, target_platform=target_platform)
+                source_layout=choice.get("source_layout"), config=source_config, selection=choice, target_platform=target_platform)
         else:
             layout = choice.get("source_layout", MOE_SOURCE_UNPACKED)
             if layout != MOE_SOURCE_UNPACKED:
                 raise SystemExit(f"{stack}: unpacked source requires source_layout={MOE_SOURCE_UNPACKED}")
             planned = plan_expert_stack(stack, unpacked_stacks[stack], grid,
-                                        choice["q256"], config=source_config, target_platform=target_platform)
-        planned["activation_contract"] = module_activation_contract(planned["family"], choice, stack)
-        assign_expert_unit_rungs(planned, choice.get("unit_q256", {}))
-        check_native_class_geometry(planned)
+                                        choice["q256"], config=source_config, selection=choice, target_platform=target_platform)
         result[stack] = dict(planned, grid=grid.name)
     return json.loads(json.dumps({"schema": "tessera.expert_projection.v1", "stacks": result}))
 
@@ -2947,12 +2960,12 @@ def _main(resources):
             record = plan_packed_expert_stack(
                 stack, packed_stacks[stack], grid, q256,
                 source_layout=source_layout, config=src_config, target_platform=args.target_platform,
-                allow_unserveable=args.allow_unserveable)
+                selection=plan_snapshot.entries[stack], allow_unserveable=args.allow_unserveable)
         else:
             record = plan_expert_stack(
                 stack, stacks[stack], grid, q256, source_layout=source_layout,
                 config=src_config, target_platform=args.target_platform,
-                allow_unserveable=args.allow_unserveable)
+                selection=plan_snapshot.entries[stack], allow_unserveable=args.allow_unserveable)
         if record["family"] == NVFP4:
             from tessera.serving.scheme import e2m1_shape_reason
             for unit in record["units"]:
@@ -2960,8 +2973,6 @@ def _main(resources):
                     structure=STRUCTURE_ROUTED_MOE, projection=unit["projection"])
                 if reason is not None:
                     raise SystemExit(f"{unit['tensor']}: {reason}")
-        record["activation_contract"] = module_activation_contract(record["family"], plan_snapshot.entries[stack], stack)
-        assign_expert_unit_rungs(record, plan_snapshot.entries[stack].get("unit_q256", {}))
         if plan_snapshot.entries[stack].get("unit_q256"):
             for unit in record["units"]:
                 rung = expert_unit_q256(record, unit)
@@ -3810,30 +3821,13 @@ def _main(resources):
                             scale_key, a_scale = routed_input_scales[unit["wire"]]
                             shard_payload[scale_key] = torch.tensor([a_scale], dtype=torch.float32)
                             expert_scale = {"input_global_scale": a_scale}
-                        if stack_spec["family"] == NVFP4:
-                            layout = {
-                                "group": unit["group"], "projection": unit["projection"],
-                                "rows": int(unit_manifest.geometry.rows),
-                                "cols": int(unit_manifest.geometry.columns),
-                                "rates": tuple(int(r) for r in unit_manifest.rates),
-                                "window_bits": int(unit_manifest.window_bits)}
-                            stack_record["resident_bytes_resident_mode"] += routed_window_unit_resident_bytes(
-                                NVFP4, layout["rows"], layout["cols"], layout["rates"],
-                                window_bits=layout["window_bits"], tile_rows=512)
-                            stack_record["unit_layouts"].append(layout)
-                        else:
-                            # Price the verified manifest's native retained planes:
-                            # words, weight scales, init and has_init. The class
-                            # dispatcher retires raw runs, offsets, permutations and
-                            # grid planes. Charge the selected composed tables and
-                            # launch descriptors once at stack finish below.
-                            from tessera.window_geometry import TILE_ROWS
-                            layout = {
-                                "group": unit["group"], "projection": unit["projection"],
-                                "rows": int(unit_manifest.geometry.rows),
-                                "cols": int(unit_manifest.geometry.columns),
-                                "rates": tuple(int(r) for r in unit_manifest.rates),
-                                "window_bits": int(unit_manifest.window_bits)}
+                        layout = {
+                            "expert": unit["storage_expert"], "group": unit["group"], "projection": unit["projection"],
+                            "rows": int(unit_manifest.geometry.rows),
+                            "cols": int(unit_manifest.geometry.columns),
+                            "rates": tuple(int(r) for r in unit_manifest.rates),
+                            "window_bits": int(unit_manifest.window_bits)}
+                        if stack_spec["family"] != NVFP4:
                             if (layout["rows"], layout["cols"]) != (exported.rows, exported.columns):
                                 raise SystemExit(
                                     f"{unit['tensor']}: the wire's manifest says "
@@ -3842,18 +3836,13 @@ def _main(resources):
                             if "unit_q256" in stack_spec:
                                 require_plannable_unit_layout(layout, unit_q256, unit["tensor"],
                                                              manifest=unit_manifest)
-                            try:
-                                stack_record["resident_bytes_resident_mode"] += (
-                                    routed_window_unit_resident_bytes(
-                                        stack_spec["family"], layout["rows"], layout["cols"],
-                                        layout["rates"], window_bits=layout["window_bits"],
-                                        tile_rows=TILE_ROWS))
-                            except ValueError as exc:
-                                raise SystemExit(
-                                    f"{unit['tensor']}: cannot price native retained planes "
-                                    f"from its wire ({exc}); the native class owner "
-                                    "requires a valid window layout") from exc
-                            stack_record["unit_layouts"].append(layout)
+                        try:
+                            stack_record["resident_bytes_resident_mode"] += _routed_unit_bytes(
+                                stack_spec["family"], layout, stack_spec["activation_contract"])
+                        except ValueError as exc:
+                            raise SystemExit(f"{unit['tensor']}: cannot price native retained planes "
+                                             f"from its wire ({exc})") from exc
+                        stack_record["unit_layouts"].append(layout)
                         stack_record["roles"].append({
                             **expert_scale,
                             "tensor": unit["tensor"],
