@@ -14,7 +14,7 @@ import torch
 
 from .regdirect_routed import GROUPS, TABLES, TILE, KSTEP, SUPPORTED_RATES as SM86_RATES, validate_kperm, validate_rate_offsets
 from .serving.backend import backend, ensure_toolchain_on_path, offload_flags, platform_token, probed_platform_token
-from .jit_build_lock import GUARDED_BUILD_SUFFIX, jit_build_directory
+from .serving.ext import GUARDED_BUILD_SUFFIX, jit_build_directory
 
 _WEIGHT = ("wire", "expert_word0", "hist", "expert_hist0", "rate", "kperm", "table", "wscale")
 

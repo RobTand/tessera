@@ -308,7 +308,7 @@ def _ext():
         offload_flags,
         retained_flags_match,
     )
-    from .jit_build_lock import GUARDED_BUILD_SUFFIX, jit_build_directory
+    from .serving.ext import GUARDED_BUILD_SUFFIX, jit_build_directory
     from .load_built import load_built
     if (retained := load_built("tessera_regdirect_routed", torch=torch, platform_token=platform_token,
                                probed_platform_token=probed_platform_token,

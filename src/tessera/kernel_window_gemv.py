@@ -362,7 +362,6 @@ def _ext():
         retained_flags_match,
     )
 
-    from .jit_build_lock import GUARDED_BUILD_SUFFIX, jit_build_directory
     from .load_built import load_built
     if (retained := load_built("tessera_window_gemv", torch=torch, platform_token=platform_token,
                                probed_platform_token=probed_platform_token,
@@ -392,11 +391,11 @@ def _ext():
     build = os.path.join(root, f"tessera_window_gemv_{token}")
     if pf != 1:
         build = build + f"_pf{pf}"
-    build += GUARDED_BUILD_SUFFIX
+    build += serving_ext.GUARDED_BUILD_SUFFIX
     pin_build_arch(token, torch)   # torch writes its own --offload-arch; one token, not two
     verbose = bool(os.environ.get("TESSERA_WINDOW_GEMV_VERBOSE"))
     try:
-        with jit_build_directory(build) as build:
+        with serving_ext.jit_build_directory(build) as build:
             module = load(
                 name="tessera_window_gemv",  # literal: the contract reader reads it statically
                 sources=[WINDOW_GEMV_SOURCE],  # the same file, by the check above; the roster test reads this line

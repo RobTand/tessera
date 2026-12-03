@@ -8,8 +8,7 @@ from pathlib import Path
 
 from .errors import GrammarError
 from .rdna_quant import SUPPORTED_RDNA_ARCHS, _resolve_neg
-from .jit_build_lock import GUARDED_BUILD_SUFFIX, jit_build_directory
-from .load_built import refuse_build
+from .serving.ext import GUARDED_BUILD_SUFFIX, jit_build_directory, refuse_build
 from .serving.backend import ensure_toolchain_on_path, offload_flags, pin_build_arch, probed_platform_token
 
 

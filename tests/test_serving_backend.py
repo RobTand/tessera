@@ -30,7 +30,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from tessera.serving import backend as backend_module  # noqa: E402
-from tessera.jit_build_lock import GUARDED_BUILD_SUFFIX  # noqa: E402
+from tessera.serving.ext import GUARDED_BUILD_SUFFIX  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src" / "tessera"

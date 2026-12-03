@@ -5,7 +5,7 @@ from pathlib import Path
 
 import torch
 
-from .jit_build_lock import GUARDED_BUILD_SUFFIX, jit_build_directory
+from .serving.ext import GUARDED_BUILD_SUFFIX, jit_build_directory
 from .load_built import load_built
 from .serving import backend
 
