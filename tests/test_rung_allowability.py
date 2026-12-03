@@ -440,9 +440,11 @@ def _rd_widths(q):
 def _rd_geometry(rates):
     """Actual register-direct facts (eng-regdirect-build stage 1): fragment-order units of
     R words x 32 lanes, a register prefetch ring, the 16 KiB E4M3 table in shared memory."""
+    from tessera.fragment_rates import history_lanes
     return {"bits_per_256_weight_tile": {"numerator": 256 * rates[0], "denominator": 1},
             "alignment": {"kind": "fragment_order", "owner": "tessera.fragment_wire", "lanes": 32,
-                          "history_lanes": 8, "unit_words": [32 * r for r in rates], "slot_words": None},
+                          "history_lanes": [history_lanes(r) for r in rates],
+                          "unit_words": [32 * r for r in rates], "slot_words": None},
             "shared_memory": {"kind": "used", "requested_bytes": 16384, "available_bytes": 101376, "fits": True},
             "register_pressure": {"compiler": "cuda_ptxas", "REG": 128, "STACK": 0, "LOCAL": 0, "SHARED": 0},
             "decode_width": {"window_bits": 14, "value_bits": 8, "run_widths": list(rates), "word_stages": None,
@@ -473,10 +475,10 @@ def fixture_register_direct(steps=None, rungs=(768, 770), shapes=("gate_up",)):
             step = (steps or {}).get(cell["shape_id"], scope["grid_step_q256"])
             if (q - rungs[0]) % step:
                 continue
-            measured.append({**cell, "measurement_status": "measured", "kernel_time_us": 100.0 + q - 768,
+            measured.append({**cell, "measurement_status": "measured", "kernel_time_us": 100.0 + q - rungs[0],
                              "kernel_path": "rd_decode<0, false>", "geometry": _rd_geometry(_rd_widths(q)),
                              "evidence": dict(evidence, rows=dims[cell["shape_id"]][0], columns=dims[cell["shape_id"]][1]),
-                             "pass_times_us": [100.0 + q - 768] * 2,
+                             "pass_times_us": [100.0 + q - rungs[0]] * 2,
                              "measurement_build_id": build["id"]})
         quality = {"measurement_status": "measured", "source_kind": "actual_sampled_expert_weights", "device": "cpu",
                    "anomaly_flags": [], "samples": [{"source_sha256": "actual", "source_squared_norm": 2.0,
@@ -500,6 +502,62 @@ class RegisterDirect(unittest.TestCase):
         t = fixture_register_direct()
         self.assertIs(validate_table(t), t)
 
+    def test_register_direct_history_lanes_matches_fragment_rates(self):
+        from tessera.fragment_rates import FRAGMENT_RATES, history_lanes
+        # Every uniform rate in FRAGMENT_RATES and every adjacent two-rate mix validates with per-rate history_lanes.
+        for r in FRAGMENT_RATES:
+            q_pure = 256 * r
+            rungs = (q_pure, q_pure + 2) if r + 1 in FRAGMENT_RATES else (q_pure - 2, q_pure)
+            t = fixture_register_direct(rungs=rungs)
+            self.assertIs(validate_table(t), t)
+            for row in t["rungs"]:
+                rates = _rd_widths(row["rung"])
+                expected = [history_lanes(w) for w in rates]
+                self.assertEqual(row["measurements"][0]["geometry"]["alignment"]["history_lanes"], expected)
+        # Explicit R2 ([12]) and R2/R3 ([12, 8]) oracle checks, including v3 geometry_classes round-trip.
+        t_r2 = fixture_register_direct(rungs=(512, 514))
+        self.assertEqual(t_r2["rungs"][0]["measurements"][0]["geometry"]["alignment"]["history_lanes"], [12])
+        self.assertEqual(t_r2["rungs"][1]["measurements"][0]["geometry"]["alignment"]["history_lanes"], [12, 8])
+        self.assertIs(validate_table(t_r2), t_r2)
+        from tessera import rung_allowability as ra
+        t_r2_v3 = copy.deepcopy(t_r2)
+        t_r2_v3["schema"] = "fleet.rung_allowability.v3"
+        t_r2_v3["performant_policy"] = {"kind": "whole_bit_per_structure"}
+        t_r2_v3["geometry_classes"] = ra.measured_geometry_classes(t_r2_v3)
+        self.assertEqual(
+            {tuple(c["observed_rungs"]): c["identity"]["alignment"]["history_lanes"] for c in t_r2_v3["geometry_classes"]},
+            {(512,): [12], (514,): [12, 8]},
+        )
+        self.assertIs(validate_table(t_r2_v3), t_r2_v3)
+
+        # Refuse legacy scalar 8, wrong per-rate lane widths, float/bool smuggling, unsupported rates, and wrong window.
+        bad_cases = (
+            ("scalar_on_r3", (768, 770), 0, "fragment lanes", lambda g: g["alignment"].update(history_lanes=8)),
+            ("scalar_on_r2", (512, 514), 0, "fragment lanes", lambda g: g["alignment"].update(history_lanes=8)),
+            ("stale_8_on_r2", (512, 514), 0, "fragment lanes", lambda g: g["alignment"].update(history_lanes=[8])),
+            ("stale_8_8_on_r2_r3", (512, 514), 1, "fragment lanes", lambda g: g["alignment"].update(history_lanes=[8, 8])),
+            ("r2_width_on_r3", (768, 770), 0, "fragment lanes", lambda g: g["alignment"].update(history_lanes=[12])),
+            ("float_lane", (512, 514), 0, "fragment lanes", lambda g: g["alignment"].update(history_lanes=[12.0])),
+            ("float_lanes", (768, 770), 0, "fragment lanes", lambda g: g["alignment"].update(lanes=32.0)),
+            ("float_unit_words", (768, 770), 0, "fragment unit words", lambda g: g["alignment"].update(unit_words=[96.0])),
+            ("wrong_len", (768, 770), 0, "fragment lanes", lambda g: g["alignment"].update(history_lanes=[8, 8])),
+            ("rate_1", (768, 770), 0, "register-direct run widths", lambda g: (
+                g["decode_width"].update(run_widths=[1]),
+                g["alignment"].update(unit_words=[32], history_lanes=[12]),
+            )),
+            ("rate_6", (768, 770), 0, "register-direct run widths", lambda g: (
+                g["decode_width"].update(run_widths=[6]),
+                g["alignment"].update(unit_words=[192], history_lanes=[8]),
+            )),
+            ("window_12", (512, 514), 0, "register-direct window/value width",
+             lambda g: g["decode_width"].update(window_bits=12)),
+        )
+        for label, rungs, row_idx, pattern, mutate in bad_cases:
+            t = fixture_register_direct(rungs=rungs)
+            mutate(t["rungs"][row_idx]["measurements"][0]["geometry"])
+            with self.assertRaisesRegex(ValueError, pattern, msg=label):
+                validate_table(t)
+
     def test_register_direct_refuses_a_foreign_owner_ring_or_layout(self):
         for change in ("owner", "ring", "layout", "units", "dense", "rates"):
             t = fixture_register_direct()
@@ -518,6 +576,7 @@ class RegisterDirect(unittest.TestCase):
                     cell.update(kernel_kind="dense")
             else:
                 g["decode_width"]["run_widths"] = [3, 4, 5]
+                g["alignment"]["history_lanes"] = [8, 8, 8]
                 g["alignment"]["unit_words"] = [96, 128, 160]
             with self.assertRaises(ValueError, msg=change):
                 validate_table(t)

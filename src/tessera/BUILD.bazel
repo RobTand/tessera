@@ -590,6 +590,14 @@ ts_py_library(
     deps = [
         ":__init__",
         ":errors",
+        ":fragment_rates",
+    ],
+)
+
+ts_py_library(
+    name = "fragment_rates",
+    srcs = [
+        "fragment_rates.py",
     ],
 )
 
@@ -1363,6 +1371,7 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
+        ":fragment_rates",
         ":structure",
     ],
 )
