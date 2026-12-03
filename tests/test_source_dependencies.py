@@ -1367,6 +1367,16 @@ def test_a_nul_in_a_resolved_name_is_an_exact_edge(tmp_path):
     assert _scan_full(either, tmp_path) == (set(), False, True)
 
 
+def test_a_bare_iterdir_call_names_no_base(tmp_path):
+    """A call through the bare name has no receiver; reading one raised AttributeError."""
+    for source, expected_lines in (("def iterdir(d):\n    return d\niterdir(1)\n", []),
+                                   ("from helpers import make\niterdir = make()\niterdir(1)\n", [3])):
+        lines = []
+        assert file_imports(ast.parse(source), tmp_path / "consumer.py", tmp_path, unnamed=lines) == (
+            set(), False, False)
+        assert lines == expected_lines
+
+
 _needs_rust = pytest.mark.skipif(
     not os.environ.get(RUST_SCANNER), reason=f"{RUST_SCANNER} names no tessera-srcdeps-rs binary")
 

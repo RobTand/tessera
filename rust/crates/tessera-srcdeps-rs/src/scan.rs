@@ -1512,12 +1512,12 @@ impl<'s, 't> Resolver<'s, 't> {
         }
         let mut specs: Vec<(PyPath, Vec<String>)> = Vec::new();
         let bases: Option<Set> = if loader == "iterdir" {
-            let Kind::Attribute { value, .. } = self.kind(*func) else {
-                return decline(
-                    "a bare iterdir call, which raises AttributeError in the Python reference",
-                );
+            // A bare `iterdir(...)` has no receiver: it names no base.
+            let receiver = match self.kind(*func) {
+                Kind::Attribute { value, .. } => Ex::Node(*value),
+                _ => Ex::Null,
             };
-            let bases = self.values(Ex::Node(*value), scope, &none, refused, links)?;
+            let bases = self.values(receiver, scope, &none, refused, links)?;
             if let Some(bases) = &bases
                 && (!args.is_empty() || !keywords.is_empty())
             {

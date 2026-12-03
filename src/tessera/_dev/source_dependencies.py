@@ -944,7 +944,9 @@ def _enumeration_bases(loader, call, scope, root, refused, links, from_string=No
             return _module_glob_bases(call, scope, root, refused, links, from_string)
     specs = []
     if loader == "iterdir":
-        bases = _values(call.func.value, scope, root, refused=refused, links=links)
+        # A bare ``iterdir(...)`` has no receiver: it names no base.
+        receiver = call.func.value if isinstance(call.func, ast.Attribute) else None
+        bases = _values(receiver, scope, root, refused=refused, links=links)
         if bases is not None and (call.args or call.keywords):
             refused.extend(base for base in bases if isinstance(base, Path))
             return None
