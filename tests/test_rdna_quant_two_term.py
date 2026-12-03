@@ -56,15 +56,22 @@ def test_host_two_term_primitives_match_frozen_rows(host_primitives):
             ], (name, term)
 
 
-def test_two_term_refuses_invalid_input_before_jit(monkeypatch):
+def test_two_term_refuses_invalid_input_before_jit(monkeypatch, host_primitives):
     torch = pytest.importorskip("torch")
     from tessera import rdna_quant
+
+    limit_run = subprocess.run([str(host_primitives), "--grid-limit"], capture_output=True, text=True, check=True)
+    cpp_threads, cpp_max_grid_x = map(int, limit_run.stdout.split())
+    assert (rdna_quant._QUANT_THREADS, rdna_quant._QUANT_MAX_GRID_X) == (cpp_threads, cpp_max_grid_x)
 
     monkeypatch.setattr(rdna_quant, "_load", lambda *args: pytest.fail("entered JIT before input validation"))
     for x, reason, pad in (
         (torch.empty(1), "2-D", False),
         (torch.empty(0, 1), "rows", False),
         (torch.empty(1, 0), "columns", False),
+        (torch.empty(1, 1).expand(2**32 // 256 - 1, 1), "grid limit", True),
+        (torch.empty(1, 1).expand(2**32 // 256, 1), "grid limit", False),
+        (torch.empty(1, 1).expand(2**32 // 256 - 1, 1), "contiguous", False),
         (torch.empty(1, 1).expand(2**31 - 1, 1), "grid limit", True),
         (torch.empty(1, 1, dtype=torch.float64), "dtype", False),
         (torch.empty(1, 1).to_sparse(), "strided", False),

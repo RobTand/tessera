@@ -13,6 +13,12 @@ constexpr int tile_codes = 512, slab_codes = 32, group_k = 16;
 constexpr int lds_bytes = 65536;
 constexpr int tokens = 16, outputs = 64, threads = 128;
 
+TESSERA_RDNA_HD constexpr unsigned sum_grid_x(int64_t count, int max_grid_x) {
+    if (count <= 0 || max_grid_x <= 0) return 0u;
+    unsigned grid = tessera::rdna::clamp_grid_x((count - 1) / threads + 1, threads);
+    return grid < unsigned(max_grid_x) ? grid : unsigned(max_grid_x);
+}
+
 struct Column { int rate, offset; };
 struct Group {
     Column columns[group_k];

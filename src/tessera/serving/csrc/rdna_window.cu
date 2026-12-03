@@ -338,13 +338,13 @@ template<int P> __global__ __launch_bounds__(threads) void reduce_kernel(Project
 
 __global__ __launch_bounds__(threads) void sum_kernel(const uint16_t* routed, const uint16_t* shared,
                                                        uint16_t* out, int64_t count, int width, int top_k) {
-    int64_t i = int64_t(blockIdx.x) * threads + threadIdx.x;
-    if (i >= count) return;
-    int64_t start = i / width * top_k * width + i % width;
-    float sum = 0;
-    for (int j = 0; j < top_k; ++j) sum += widen(routed[start + int64_t(j) * width]);
-    uint16_t bits = round_bf16(sum);
-    out[i] = shared ? round_bf16(widen(shared[i]) + widen(bits)) : bits;
+    for (int64_t i = int64_t(blockIdx.x) * threads + threadIdx.x; i < count; i += int64_t(gridDim.x) * threads) {
+        int64_t start = i / width * top_k * width + i % width;
+        float sum = 0;
+        for (int j = 0; j < top_k; ++j) sum += widen(routed[start + int64_t(j) * width]);
+        uint16_t bits = round_bf16(sum);
+        out[i] = shared ? round_bf16(widen(shared[i]) + widen(bits)) : bits;
+    }
 }
 
 template<Tables T, int MT, bool Fold> void launch_tiles(Projection p, Work work, int wgps, hipStream_t stream) {
@@ -534,10 +534,10 @@ Tensor sum(const Tensor& routed, int top_k, Maybe shared) {
         plane(*shared, routed, at::kBFloat16, out.numel(), "shared");
     }
     if (out.numel()) {
-        int64_t blocks = (out.numel() - 1) / threads + 1;
-        TORCH_CHECK(blocks <= attribute(routed, hipDeviceAttributeMaxGridDimX), "token_sum exceeds grid X");
+        unsigned grid = sum_grid_x(out.numel(), attribute(routed, hipDeviceAttributeMaxGridDimX));
+        TORCH_CHECK(grid > 0, "token_sum grid X must be positive");
         hipStream_t stream = c10::hip::getCurrentHIPStream();
-        sum_kernel<<<blocks, threads, 0, stream>>>(data<uint16_t>(routed), data<uint16_t>(shared),
+        sum_kernel<<<grid, threads, 0, stream>>>(data<uint16_t>(routed), data<uint16_t>(shared),
             static_cast<uint16_t*>(out.data_ptr()), out.numel(), int(routed.size(1)), top_k);
         C10_HIP_CHECK(hipGetLastError());
     }

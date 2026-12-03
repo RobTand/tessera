@@ -448,6 +448,11 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::strcmp(argv[1], "--dump-two-term") == 0) {
         return dump_two_term_rows();
     }
+    if (argc == 2 && std::strcmp(argv[1], "--grid-limit") == 0) {
+        std::printf("%d %u\n", quant_threads, quant_max_grid_x);
+        return 0;
+    }
+    static_assert(quant_threads == 256 && quant_max_grid_x == 16'777'215u);
     std::vector<float> xs = {INFINITY, -INFINITY, NAN, -NAN, 449.f, -449.f};
     add_edges(xs, e4);
     add_edges(xs, e2);

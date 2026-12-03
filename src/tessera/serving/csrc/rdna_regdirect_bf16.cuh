@@ -7,13 +7,20 @@ namespace tessera::rdna::regdirect_bf16 {
 using tessera::rdna::SliceBlock;
 using tessera::rdna::blocks_per_wgp;
 using tessera::rdna::choose_splits;
+using tessera::rdna::clamp_grid_x;
+using tessera::rdna::hip_max_x;
 using tessera::rdna::is_gfx1151;
+using tessera::rdna::launch_threads;
 using tessera::rdna::m_tiles;
 using tessera::rdna::make_split_cost_spec;
 using tessera::rdna::plan_splits;
+using tessera::rdna::reducer_chunks;
+using tessera::rdna::reducer_grid_x;
 using tessera::rdna::reducer_vec_width;
 using tessera::rdna::slice_block;
+using tessera::rdna::sum_routes_grid_x;
 using tessera::rdna::tile_range;
+using tessera::rdna::valid_producer_grid;
 
 TESSERA_RDNA_HD constexpr int table_bytes(int window, int tables) {
     return 2 * tables * (1 << window);
@@ -51,10 +58,13 @@ inline LaunchShape launch_shape(int rows, int routes, int experts, int projectio
         splits = plan_splits(groups, projections, rows, routes, processors, workgroups,
                              lds_bytes, gfx11, routed_bm != 0, plan_tiles);
     }
+    if (items > hip_max_x)
+        return {mt, splits, workgroups, processors, tiles, unsigned(items), 0u};
     int64_t cap = workgroups / splits;
     if (items > cap) cap = items;
-    if (!dump && !routed_bm && tiles < 2 * cap) cap = tiles;
-    return {mt, splits, workgroups, processors, tiles, unsigned(items), unsigned(tiles < cap ? tiles : cap)};
+    if (!dump && !routed_bm && tiles < 2 * cap && tiles <= hip_max_x) cap = tiles;
+    unsigned limit = clamp_grid_x(cap, launch_threads);
+    return {mt, splits, workgroups, processors, tiles, unsigned(items), tiles < limit ? unsigned(tiles) : limit};
 }
 
 }  // namespace tessera::rdna::regdirect_bf16

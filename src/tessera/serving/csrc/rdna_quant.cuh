@@ -70,8 +70,10 @@ TESSERA_RDNA_HD inline uint8_t group16_code(float x, uint8_t scale_byte, float g
     return f32_to_e2m1_rne(divide_rn(x, divide_rn(e4m3fn_byte_to_f32(scale_byte), global_scale)));
 }
 
-#if defined(__HIPCC__)
 constexpr int quant_threads = 256;
+constexpr unsigned quant_max_grid_x = hip_max_x_blocks(quant_threads);
+
+#if defined(__HIPCC__)
 constexpr int two_term_cached_columns = 48 * 1024 / sizeof(float);
 
 template<class T, int n>
