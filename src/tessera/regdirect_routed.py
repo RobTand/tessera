@@ -26,6 +26,12 @@ SPLIT_GATE_UP_TILE = 64  # rows per task for split gate/up (mode 0, rt=16)
 KSTEP = 32            # columns per pair group per unit k-step
 KS_MAX = 128          # unit k-steps per expert
 SUPERBLOCK_DECODE = 8    # physical columns per MMA tile and single-term decode routes
+WARPS = 8             # regdirect_routed.cu: WARPS
+THREADS = WARPS * 32  # regdirect_routed.cu: THREADS = WARPS * 32
+PREFILL_XKC = 4       # regdirect_routed.cu: XKC (staged activation chunk and kseg_xs depth D)
+WORD_BYTES = 4        # uint32_t wire word size in bytes
+WIRE_WORDS_PER_LANE = 2  # own word + boundary word per lane per kseg_xs load
+PREFILL_COST_RATE = 4  # assumed uniform R4 (R1024) rate for T2 prefill RT8/RT16 byte comparison
 SUPPORTED_RATES = FRAGMENT_RATES      # T-8 R512 .. R1280 (R2 .. R5)
 MODES = {"gate_up": 0, "down": 2}
 GROUPS = {0: 1, 2: 2}                 # activation column groups per unit k-step
@@ -169,19 +175,34 @@ def _task_rows(mode: int, rt: int) -> int:
     return SPLIT_GATE_UP_TILE if (mode == 0 and rt == 16) else TILE
 
 
-def route_tiles(m: int, top_k: int, experts: int, *, two_term_act: bool = False) -> int:
-    """Select 1, 8 or 16 tiles from the mean routes per expert. At M=4096 in stage-1
-    gpu-01, two 64-route superblocks doubled the time. A 128-route single-term
-    superblock let the kernel read each expert's wire once."""
-    routes = m * top_k
-    capacity = _columns(two_term_act) * experts
+def _balanced_items(routes: int, experts: int, superblock: int) -> int:
+    """Superblock items when ``routes`` are distributed evenly across ``experts``."""
+    q, rem = divmod(routes, experts)
+    return rem * _ceildiv(q + 1, superblock) + (experts - rem) * _ceildiv(q, superblock)
+
+
+def _require_occupancy(blocks: int) -> int:
+    if isinstance(blocks, bool) or not isinstance(blocks, int) or blocks < 1:
+        raise GrammarError(f"blocks_per_sm must be an integer >= 1, got {blocks!r}")
+    return blocks
+
+
+def _width_for_routes(routes: int, experts: int, cols: int) -> int:
+    capacity = cols * experts
     if routes <= capacity:
         return 1
     return 8 if routes <= 8 * capacity else 16
 
 
-def is_prefill(m: int, top_k: int, experts: int, *, two_term_act: bool = False) -> bool:
-    return route_tiles(m, top_k, experts, two_term_act=two_term_act) > 1
+def route_tiles(m: int, top_k: int, experts: int) -> int:
+    """Select 1, 8 or 16 tiles from the mean routes per expert for single-term activations.
+    At M=4096 in stage-1 gpu-01, two 64-route superblocks doubled the time; a 128-route
+    single-term superblock let the kernel read each expert's wire once.
+
+    Two-term activations depend on projection geometry and device occupancy; call
+    :func:`geometry` with ``two_term_act=True``.
+    """
+    return _width_for_routes(m * top_k, experts, _columns(False))
 
 
 DECODE_DEPTH = 4       # the decode path's prefetch depth (rd_decode D): the pipeline refill, in k-steps
@@ -199,17 +220,61 @@ def k_parts(items: int, tiles: int, grid: int, ks: int) -> int:
     return best
 
 
+def _t2_prefill_route_tiles(
+    mode: int,
+    routes: int,
+    rows: int,
+    experts: int,
+    ks: int,
+    sms: int,
+    blocks8: int,
+    blocks16: int,
+) -> int:
+    """Choose T2 prefill width (8 or 16) when ``routes > 32 * experts``.
+
+    Compare rounds times source load bytes per task in ``rd_prefill``.
+    Count wire and boundary loads at assumed uniform rate ``PREFILL_COST_RATE`` (R4).
+    Split gate/up (``mode == 0, rt == 16``) halves warp wire words.
+    Add CTA activation-staging bytes over ``PREFILL_XKC``-rounded k-steps.
+    Ties keep 8. Rate sensitivity lives in
+    ``docs/measurements/2026-12-03-regdirect-routed-t2-prefill-dispatch-gb10.md``.
+    """
+    cols = _columns(True)
+    groups = GROUPS[mode]
+    loads = (1 + _ceildiv(ks, PREFILL_XKC)) * PREFILL_XKC
+    stage_steps = _ceildiv(ks, PREFILL_XKC) * PREFILL_XKC
+    scores: dict[int, int] = {}
+    for rt, blocks in ((8, blocks8), (16, blocks16)):
+        items = _balanced_items(routes, experts, cols * rt)
+        tiles = rows // _task_rows(mode, rt)
+        rounds = _ceildiv(items * tiles, sms * blocks)
+        words = _ceildiv(PREFILL_COST_RATE, 2) if (rt == 16 and mode == 0) else PREFILL_COST_RATE
+        wire = loads * THREADS * WIRE_WORDS_PER_LANE * words * WORD_BYTES
+        stage = stage_steps * (SUPERBLOCK_DECODE * rt) * groups * KSTEP
+        scores[rt] = rounds * (wire + stage)
+    return 8 if scores[8] <= scores[16] else 16
+
+
 def geometry(mode: int, m: int, top_k: int, rows: int, experts: int, ks: int, sms: int, *,
              two_term_act: bool = False, blocks_per_sm: Callable[[int], int] | None = None) -> Geometry:
-    rt = route_tiles(m, top_k, experts, two_term_act=two_term_act)
-    tiles = rows // _task_rows(mode, rt)
     occupancy = blocks_per_sm if blocks_per_sm is not None else (
         lambda width: _ext().blocks_per_sm(mode, width, False, two_term_act)
     )
-    grid = sms * occupancy(rt)
-    items = min(experts, m * top_k)              # the balanced estimate; the device sees the real count
+    cols = _columns(two_term_act)
+    routes = m * top_k
+    rt = _width_for_routes(routes, experts, cols)
+    if two_term_act and rt == 16:
+        b8 = _require_occupancy(occupancy(8))
+        b16 = _require_occupancy(occupancy(16))
+        rt = _t2_prefill_route_tiles(mode, routes, rows, experts, ks, sms, b8, b16)
+        blocks = b8 if rt == 8 else b16
+    else:
+        blocks = _require_occupancy(occupancy(rt))
+    tiles = rows // _task_rows(mode, rt)
+    grid = sms * blocks
+    items = min(experts, routes)                 # the balanced estimate; the device sees the real count
     parts = 1 if rt > 1 else k_parts(items, tiles, grid, ks)
-    return Geometry(rt, _columns(two_term_act) * rt, parts, tiles, grid, TABLES[mode])
+    return Geometry(rt, cols * rt, parts, tiles, grid, TABLES[mode])
 
 
 def scratch(geom: Geometry, experts: int, routes: int, device) -> tuple[torch.Tensor, torch.Tensor]:
