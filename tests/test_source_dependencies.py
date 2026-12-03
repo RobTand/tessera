@@ -1664,6 +1664,9 @@ def _malformed_replies(path):
         "null flag": row(unplaced=None),
         "bool line": row(unnamed=[True]),
         "list reply": [1],
+        "lone surrogate in found": ('{"version": 1, "files": {%s: {"found": ["\\ud800"], "unknown": false, '
+                                    '"unplaced": false, "unnamed": [], "executes": false}}}' % json.dumps(path)).encode(),
+        "lone surrogate in a decline reason": ('{"version": 1, "declined": [[%s, "\\udc80"]]}' % json.dumps(path)).encode(),
     }
 
 
@@ -1750,3 +1753,14 @@ def test_the_verified_bytes_run_even_when_the_file_changes_after_verification(tm
         return sealed(content)
     monkeypatch.setattr(dependencies, "_sealed", swap_then_seal)
     assert scan_files(root, modules, spellings, ast.parse) == {path: FileScan(set(), False, False, [], False)}
+
+
+def test_a_surrogate_pair_in_a_rust_reply_is_one_character(tmp_path, monkeypatch):
+    root, modules, spellings = _stub_scanner(tmp_path, monkeypatch, "true")
+    path = next(iter(modules))
+    reply = ('{"version": 1, "files": {%s: {"found": [%s], "unknown": false, "unplaced": false, "unnamed": [], '
+             '"executes": false}}}' % (json.dumps(str(path)), json.dumps(str(root / "\U0001f600"))))
+    assert "\\ud83d\\ude00" in reply
+    _stub_scanner(tmp_path, monkeypatch, _reply_file(tmp_path, reply.encode()))
+    assert scan_files(root, modules, spellings, ast.parse)[path].found == {root / "\U0001f600"}
+

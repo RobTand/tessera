@@ -1364,7 +1364,9 @@ def _rust_scan(binary, mode, root, modules, spellings):
         raise _refused(f"exited {process.returncode}: {process.stderr.decode(errors='replace').strip()}")
     try:
         reply = json.loads(process.stdout.decode("utf-8"), object_pairs_hook=_unique_keys, parse_constant=_no_constant)
-    except ValueError as error:  # UnicodeDecodeError and JSONDecodeError both are
+        for text in _texts(reply):
+            text.encode("utf-8")  # a JSON-escaped lone surrogate decodes, but is no text
+    except ValueError as error:  # UnicodeDecodeError, UnicodeEncodeError and JSONDecodeError all are
         raise _refused(f"replied with malformed JSON: {error}") from error
     _check_reply(reply, mode, {str(path) for path in modules})
     return reply
@@ -1379,6 +1381,19 @@ def _unique_keys(pairs):
     if len(set(keys)) != len(keys):
         raise ValueError(f"duplicate keys in {keys}")
     return dict(pairs)
+
+
+def _texts(value):
+    """Every key and string in a decoded JSON value."""
+    if type(value) is str:
+        yield value
+    elif type(value) is dict:
+        for key, item in value.items():
+            yield key
+            yield from _texts(item)
+    elif type(value) is list:
+        for item in value:
+            yield from _texts(item)
 
 
 def _no_constant(name):
