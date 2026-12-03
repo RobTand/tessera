@@ -3,31 +3,18 @@
 import torch
 
 from .alphabet import E2M1_VALUES
-from .serving.stock_nvfp4_native import ROUTE_CAPACITIES as _CAPACITIES, extension as _extension
+from .serving.nvfp4_quant import (ROUTE_CAPACITIES as _CAPACITIES, extension as _extension,
+                                  quantize_nvfp4_multi_term_cuda, require_input as _input,
+                                  require_terms as _terms)
 
 _PEAK = 6 * torch.finfo(torch.float8_e4m3fn).max
 _FP32_MAX = torch.finfo(torch.float32).max
-
-
-def _terms(num_terms):
-    if type(num_terms) is not int or num_terms not in (1, 2, 3, 4):
-        raise ValueError("num_terms must be 1, 2, 3 or 4")
 
 
 def packed_terms(num_terms, routes):
     """Return the term count that fits one tile at this expert's route count."""
     _terms(num_terms)
     return num_terms if routes <= _CAPACITIES[num_terms - 1] else 1
-
-
-def _input(x, num_terms):
-    _terms(num_terms)
-    if x.ndim != 2 or not all(x.shape):
-        raise ValueError("x must be a nonempty 2-D tensor")
-    if x.shape[1] % 64:
-        raise ValueError("x width K must be a multiple of 64")
-    if not x.is_contiguous() or not x.is_floating_point():
-        raise ValueError("x must be contiguous and floating point")
 
 
 def _padding(is_padding, rows, device):
@@ -97,14 +84,6 @@ def dequantize_nvfp4_multi_term(q, sf, a_global, *, dtype=torch.float32):
         raise ValueError("q, sf or a_global has an invalid shape or dtype")
     decoded = _decode(q, sf, dtype) / a_global.to(dtype).unsqueeze(-1)
     return decoded.clamp(-torch.finfo(dtype).max, torch.finfo(dtype).max).sum(0)
-
-
-def quantize_nvfp4_multi_term_cuda(x, num_terms):
-    """Read each BF16 element once. Checks finiteness on each launch."""
-    _input(x, num_terms)
-    if not x.is_cuda or x.dtype != torch.bfloat16:
-        raise ValueError("x must be CUDA BF16")
-    return _extension(x.device).quantize(x, num_terms)
 
 
 def _weights(weight, name="weight"):

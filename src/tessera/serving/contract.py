@@ -1006,7 +1006,7 @@ def _validate_loader_axes(axes: Any, family: str, where: str) -> None:
                 f"{reason!r}; the field explains a refusal and is null otherwise")
 
 
-def _validate_fused_module(block: Any, where: str) -> None:
+def _validate_fused_module(block: Any, where: str, version: int) -> None:
     """``fused_module`` must BE ``scheme.FUSED_MODULE_FIELDS``, not agree with it.
 
     The same move ``loader_axes`` makes against ``ROUTE_TP_AXES``, for the
@@ -1047,10 +1047,13 @@ def _validate_fused_module(block: Any, where: str) -> None:
             "spelled in the checkpoint, and a producer that wrote another spelling would write "
             "a checkpoint this build refuses at load")
     fields = block["fields"]
-    if not isinstance(fields, Mapping) or dict(fields) != FUSED_MODULE_FIELDS:
+    expected = FUSED_MODULE_FIELDS
+    if version < 74 and isinstance(fields, Mapping) and "activation_contract" not in fields:
+        expected = {k: v for k, v in expected.items() if k != "activation_contract"}
+    if not isinstance(fields, Mapping) or dict(fields) != expected:
         raise ValueError(
             f"{where}.fields must equal tessera.serving.scheme.FUSED_MODULE_FIELDS "
-            f"{FUSED_MODULE_FIELDS}, got {dict(fields) if isinstance(fields, Mapping) else fields!r}. "
+            f"{expected}, got {dict(fields) if isinstance(fields, Mapping) else fields!r}. "
             "The dict the loader gates on is the authority; a document that disagreed with it "
             "would tell a producer's allocator that a fused group may vary something this build "
             "refuses, or may not vary something it serves.")
@@ -1921,7 +1924,7 @@ def validate_serving_contract(contract: Mapping[str, Any], *,
         raise ValueError(
             "runtime_contract.expert_parallel.units must be empty: no served measurement covers "
             "expert-parallel execution, so the contract makes no expert-parallel claim")
-    _validate_fused_module(contract["fused_module"], "runtime_contract.fused_module")
+    _validate_fused_module(contract["fused_module"], "runtime_contract.fused_module", contract["contract_version"])
     # Legacy static probes belong to served cells. A v3 row-term receipt identifies
     # the measured device operator independently of any projection or serving cell.
     served: dict[str, set] = {}
