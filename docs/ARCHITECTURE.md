@@ -5265,7 +5265,9 @@ outside the schema, nested fields included, raise `GraphRsError`; nothing
 falls back to Python. Python still lists
 the files and writes or checks the BUILD files, and `core.check` still decides.
 `tests/test_graph_rs.py` compares the two engines byte for byte on this tree
-and on syntax edge cases. The CI gate does not select Rust. See the [parity and
+and on syntax edge cases. The CI gate does not select Rust, so no gate fails
+when one of the ported Python files changes: port each such change to the
+crate, and run that test with Rust selected. See the [parity and
 benchmark report](measurements/2026-12-03-tessera-graph-rs-benchmark.md).
 A delegated runner-fix task records
 its targeted regression evidence while the coordinator owns the final full
