@@ -621,7 +621,10 @@ Python keeps these items:
 - the tree-partition forest;
 - `AnchorForest` validation, `reachable`, `decode`, `alphabet_plane` and `descendant_plane`.
 
-Each kept item costs less per call than one FFI marshal. No wire byte, plane layout or digest changes.
+The kept items are not on the hot path. On E4M3, `descendant_plane()` takes 17 µs per call and `AnchorForest`
+validation takes 52 µs. With the engine, the 17 forest builds of the benchmark take 1.0 s together. A ctypes
+round trip that marshals the codes in and out takes 3.6 µs. The plane refusals stay in their Python homes
+(AGENTS.md rule 4) in every case. No wire byte, plane layout or digest changes.
 
 **Parity contract.** The engine returns the reference's bits, or it refuses and the reference runs. It reproduces the
 compensated `sum()` of CPython 3.12 and later and `float_pow`'s special cases. It calls `erf`, `exp` and `pow` from the
@@ -639,8 +642,10 @@ library the file skips with that reason, so BuildBuddy proves the fallback only.
 Crate mutants (plain sum, left bisect, last-minimum ties, last-maximum axis, big-endian digest) fail the file.
 `pow(x, 2.0)` against `x * x`, and stable `<` against `total_cmp` sorting, show no difference on these inputs. The
 Python reference makes these choices, so the engine keeps them. Measured before and after:
-`docs/measurements/2026-12-02-tessera-alphabet-rs-benchmark.md`. Open item: nothing ships the cdylib yet. To make
-the engine the default, a build or packaging step must put the library beside the package.
+`docs/measurements/2026-12-02-tessera-alphabet-rs-benchmark.md`. Open items: nothing ships the cdylib yet. To make
+the engine the default, a build or packaging step must put the library beside the package. `tessera.serving` reaches
+`alphabet`, and `runtime_contract.json` does not declare the engine's load. Because of this,
+`tests/test_serving_native_extensions.py` refuses the load on this branch.
 
 ## Experimental multi-term NVFP4 projection
 
