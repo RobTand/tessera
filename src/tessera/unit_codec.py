@@ -1754,3 +1754,25 @@ def _read_diagonals(plane, chunks, rows, cols, device):
         sv=unpack_fp16(chunks[PlaneKind.DIAG_SV], rows, device),
         su=unpack_fp16(chunks[PlaneKind.DIAG_SU], cols, device),
     ))
+
+
+@dataclass(frozen=True)
+class CompactWire:
+    """Verified metadata and member bounds for one compact wire."""
+
+    name: str
+    rows: int
+    metadata: ParsedMetadata
+    blob_len: int
+
+    @property
+    def role_facts(self) -> dict:
+        return self.metadata.role_facts()
+
+
+def parse_compact_wire(blob: bytes, device="cuda", *, name: str = "",
+                       memo: "dict | None" = None) -> CompactWire:
+    """Read metadata without expanding weights. Reuse geometry through the caller's memo."""
+    metadata = parse_unit_metadata(bytes(blob), device, memo=memo)
+    return CompactWire(name=str(name), rows=metadata.rows, metadata=metadata,
+                       blob_len=len(blob))

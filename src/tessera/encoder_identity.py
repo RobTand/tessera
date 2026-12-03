@@ -169,6 +169,7 @@ import threading
 from dataclasses import dataclass, replace
 from types import MappingProxyType
 
+from .manifest import UNTAGGED_ENCODER_ID, wire_fixture_id
 from .fixture_build import building, fixture_build as _fixture_build
 
 __all__ = [
@@ -184,28 +185,6 @@ __all__ = [
     "shipping_structures",
     "stamped_fixture_id",
 ]
-
-#: What an artifact carrying **no** encoder identity means: the encoder as it
-#: stood when this module was written (2026-09-04, tessera#101).
-#:
-#: This is not the ``ENCODER_VERSION`` the issue refuses, and the difference is
-#: the whole point.  Nobody bumps this.  It is a *measured historical fact* --
-#: the value :func:`encoder_fixture_id` returned at the commit that introduced
-#: it -- and it is never edited again: the moment the encoder moves, the
-#: computed id stops matching this and every artifact written from then on
-#: carries its own, automatically.  The conditional write is the same one
-#: ``encoder_profile_id`` already uses for a span-1 S6b pair and for a default
-#: reach record: the default spelling adds no tag, so every artifact already on
-#: disk keeps its bytes and its schema minor.
-#:
-#: Editing it would not "bump a version"; it would re-label every artifact on
-#: disk as having been cut by an encoder they were not cut by.  A test pins the
-#: *rule* -- absent iff the computed id equals this -- and deliberately does
-#: not pin the value, because pinning the value is what turns a derived
-#: identity back into a maintained one.
-UNTAGGED_ENCODER_ID = bytes.fromhex(
-    "b2cee3a2f5998f03747449ba1206c0cd7ad20cc6665e953c71042b5d81816177"
-)
 
 #: The fixture unit's shape.  Sixteen rows because the CHANNEL plane's row
 #: scales are per row and a single row would exercise no spread across them;
@@ -653,8 +632,7 @@ _AUTO = object()
 
 def _resolve_fixture_id(fixture_id=_AUTO):
     """Omit the historic identity. An explicit None always writes an untagged unit."""
-    resolved = stamped_fixture_id() if fixture_id is _AUTO else fixture_id
-    return None if resolved == UNTAGGED_ENCODER_ID else resolved
+    return wire_fixture_id(stamped_fixture_id() if fixture_id is _AUTO else fixture_id)
 
 
 def _fixture_blob(case: Fixture) -> bytes:

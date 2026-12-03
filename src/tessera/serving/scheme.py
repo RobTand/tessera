@@ -1129,7 +1129,7 @@ def _parse_compact_container(blob: bytes, declared: Mapping, target: str,
     and the expert compact adapters, exactly as ``_parse_container`` is for
     the materialising ones.
     """
-    from tessera.unit_artifact import parse_compact_wire
+    from tessera.unit_codec import parse_compact_wire
 
     members = _declared_members(blob, declared, target, expect_bytes)
     out = []
