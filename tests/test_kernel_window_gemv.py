@@ -1228,6 +1228,40 @@ def test_native_gemv_negative_view(field, m):
 
 
 @cuda
+@pytest.mark.parametrize("operation", ["window_decode", "window_gemv"])
+@pytest.mark.parametrize("width", [L - 1, -1, 64])
+def test_native_checks_window_width_before_table_size(operation, width):
+    kg = _kg()
+    body = torch.zeros(1, 1, dtype=torch.uint8, device="cuda")
+    unit = kg.prepare_value_unit(body, (4,), L, torch.ones(1 << L, device="cuda"))
+    rep = unit.rep
+    x = torch.ones_like(body, dtype=torch.bfloat16)
+    if operation == "window_decode":
+        out = torch.zeros_like(x)
+        table = unit.table.bfloat16()
+
+        def launch(bits, table):
+            kg._ext().window_decode(rep.words, rep.tile_words, rep.n_tiles, rep.runs, rep.perm,
+                                    table, bits, out)
+    else:
+        out = torch.zeros_like(x, dtype=torch.float32)
+        items, cap = unit.items_for(1)
+        table = unit.table
+
+        def launch(bits, table):
+            kg._ext().window_gemv(rep.words, items, rep.tile_words, rep.perm, table, unit.scale,
+                                  x, out, bits, unit.plan.rpl, unit.plan.warps, unit.plan.blocks, cap, 0)
+    launch(L, table)
+    assert out.item() == 1
+    out.zero_()
+    # Check diagnostic order with an invalid table, then isolate the width.
+    for candidate in (table.cpu(), table):
+        with pytest.raises(RuntimeError, match=f"this build instantiates L={L} only"):
+            launch(width, candidate)
+    assert out.item() == 0
+
+
+@cuda
 @pytest.mark.parametrize("dtype", ["uint8", "bfloat16"])
 @pytest.mark.parametrize("column", [-1, 1, 6])
 def test_native_decode_checks_perm(dtype, column):
