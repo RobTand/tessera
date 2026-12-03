@@ -194,6 +194,8 @@ def test_explicit_platform_operator_needs_its_own_backing():
 def test_activation_fields_name_bad_values_when_present(version, block):
     payload = contract.load_serving_contract()
     payload["contract_version"] = version
+    from tessera.serving.ext import native_extensions_for_version
+    payload["native_extensions"] = native_extensions_for_version(payload["contract_version"])
     if version == 71:
         for key in ("supported_quant_methods", "activation_operators", "stock_activation_overrides"):
             if key != block:

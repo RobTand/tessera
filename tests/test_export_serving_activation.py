@@ -1,4 +1,5 @@
 """One activation choice per served module, with the same frozen weights."""
+from functools import partial
 import hashlib
 import json
 
@@ -48,6 +49,44 @@ def test_dense_price_keeps_one_weight_multiplier_per_role():
                  activation_contract=NVFP4_T2) == 2 * persistent_role
 
 
+@pytest.mark.parametrize("scope", ["unit", "stack"])
+def test_routed_fp8_t2_pricing_backend(scope):
+    layout = dict(group="w13", projection="up_proj", expert=0, rows=128, cols=128,
+                  rates=(4,) * 128, window_bits=14)
+    if scope == "unit":
+        price = partial(export._routed_unit_bytes, "TESSERA_FP8", layout, FP8_T2)
+        expected = (1 << 14) + 4 * 128
+    else:
+        price = partial(export.routed_stack_resident_bytes, "TESSERA_FP8", 1, [],
+                        expert_classes=[], native_library=None, activation_contract=FP8_T2)
+        expected = (0, 0)
+    assert price() == expected
+    with pytest.raises(ValueError, match="backend 'rocm'.*cuda"):
+        price(backend="rocm")
+    assert price(backend="cuda") == expected
+
+
+def test_routed_fp8_t2_export_admission(monkeypatch):
+    from tessera.errors import GrammarError
+
+    stack = "model.layers.0.mlp.experts"
+    shapes = {f"{stack}.0.{role}.weight": (256, 256) for role in export.EXPERT_PROJECTIONS}
+    config = {"hidden_size": 256, "moe_intermediate_size": 256, "num_experts": 1}
+    choice = {"grid": "E4M3", "q256": 1024, "activation_contract": FP8_T2}
+    plan = export.project_expert_plan(shapes, config, {stack: choice}, target_platform="sm_121")
+    assert plan["stacks"][stack]["native_library"] == "tessera_regdirect_routed"
+    with pytest.raises(SystemExit, match="sm_121.*sm_86"):
+        export.project_expert_plan(shapes, config, {stack: choice}, target_platform="sm_86")
+    from tessera.routed_fused import ENV_E4M3_MMA
+    with monkeypatch.context() as patch:
+        patch.setenv(ENV_E4M3_MMA, "f16")
+        with pytest.raises(SystemExit, match=ENV_E4M3_MMA):
+            export.project_expert_plan(shapes, config, {stack: choice}, target_platform="sm_121")
+    choice["unit_q256"] = {f"{stack}.0.down_proj": 896}
+    with pytest.raises(GrammarError, match="w2.*q256=896"):
+        export.project_expert_plan(shapes, config, {stack: choice})
+
+
 @pytest.mark.parametrize("grid,rung,operator", [("E2M1x2", 896, NVFP4_T2), ("E4M3", 1024, FP8_T2)])
 @pytest.mark.parametrize("routed", [False, True], ids=["dense", "routed"])
 @pytest.mark.parametrize("override", [False, True], ids=["strict", "override"])
@@ -60,6 +99,17 @@ def test_unbacked_activation_export(tmp_path, monkeypatch, grid, rung, operator,
         assert module in refusal["target"] and operator in refusal["refusal"]
         if routed:
             assert manifest["modules"][module]["attested_by"] == []
+            if operator == FP8_T2:
+                scheme = json.loads((out / "config.json").read_text())["quantization_config"]["config_groups"]
+                declared, = (group["scheme"] for group in scheme.values() if module in group["targets"])
+                assert declared["native_library"] == manifest["modules"][module]["native_library"] == "tessera_regdirect_routed"
+                # One expert, 256 rows/columns, R4. Two projections share gate/up slots.
+                slots = 256 // 32 + 256 // 64
+                wire_history = slots * 4 * (2 * 8 * 32 + 8) * 4
+                descriptors = 2 * (8 + 8 + 4 + 8 * 2)
+                expected = wire_history + descriptors + 3 * (16384 + 256 * 4) + 2 * 4096 + 4
+                assert manifest["modules"][module]["resident_bytes_resident_mode"] == expected
+                assert manifest["totals"]["per_rank"]["ranks"][0]["items"]["routed_moe_resident_mode_bytes"] == expected
     else:
         with pytest.raises(SystemExit, match=operator) as caught:
             export.main()

@@ -462,9 +462,9 @@ def test_the_published_lane_predicate_is_the_kernels_shape():
     assert ext.ROUTED_FUSED_VALUE_LANE_REQUIRES["column_rates_routed_moe"] == list(rf.ROUTED_LANE_RATES)
     assert {k: v for k, v in ext.ROUTED_FUSED_VALUE_LANE_REQUIRES.items() if k != "column_rates"} \
         == {k: v for k, v in ext.ROUTED_FUSED_LANE_REQUIRES.items() if k != "column_rates"}
-    lanes = {e["module_name_prefix"]: e["lane"]["requires"] for e in ext.NATIVE_EXTENSIONS if "lane" in e}
-    assert lanes[rf.MODULE_NAME_VALUE] is ext.ROUTED_FUSED_VALUE_LANE_REQUIRES
-    assert lanes[rf.MODULE_NAME_E4M3] is ext.ROUTED_FUSED_LANE_REQUIRES
+    lanes = {e["module_name_prefix"]: e["lane"] for e in ext.NATIVE_EXTENSIONS if "lane" in e}
+    assert lanes[rf.MODULE_NAME_VALUE]["requires"] is ext.ROUTED_FUSED_VALUE_LANE_REQUIRES
+    assert lanes[rf.MODULE_NAME_E4M3]["requires"] is ext.ROUTED_FUSED_LANE_REQUIRES
     # the geometry behind the split: the one-table dense launch holds the
     # rate-14 slot (28 words) at three word stages; the two-table gate/up
     # launch cannot hold rate 9's 20-word slot even at two

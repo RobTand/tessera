@@ -1,4 +1,4 @@
-"""The register-direct routed window kernel: the Python owner (eng-regdirect-build, stage 1).
+"""Python binding for the register-direct routed WINDOW kernel.
 
 The kernel (``serving/csrc/regdirect_routed.cu``) decodes each warp's own MMA
 A fragment from the FRAGMENT-ORDER wire (``tessera.fragment_wire``) and never
@@ -6,8 +6,7 @@ stages a decoded weight in shared memory.  This module owns its launch
 geometry and its scratch; the routing front end (the per-expert class build)
 owns the sorted routes, prefixes and streams.
 
-Stage 1 is not a serving path: today's fused routed kernel stays selected until
-this one passes D41 rows, a G3 v2 check and an end-to-end serve (CEO, 2026-10-07).
+The resident SM121 FP8 T2 serving route selects this kernel.
 """
 from __future__ import annotations
 
@@ -19,12 +18,13 @@ import os
 import torch
 
 from .errors import GrammarError
-from .fragment_layout import FRAGMENT_RATES, history_lanes
+from .fragment_geometry import (
+    KS_MAX, KSTEP, TILE_ROWS as TILE, ZERO_PAGE_BYTES,
+    require_dimensions, require_rate_profile, slot_words,
+)
+from .fragment_rates import FRAGMENT_RATES, history_lanes
 
-TILE = 128            # rows per task
 SPLIT_GATE_UP_TILE = 64  # rows per task for split gate/up (mode 0, rt=16)
-KSTEP = 32            # columns per pair group per unit k-step
-KS_MAX = 128          # unit k-steps per expert
 SUPERBLOCK_DECODE = 8    # physical columns per MMA tile and single-term decode routes
 WARPS = 8             # regdirect_routed.cu: WARPS
 THREADS = WARPS * 32  # regdirect_routed.cu: THREADS = WARPS * 32
@@ -128,7 +128,6 @@ def validate_rate_offsets(
     Callers must have already checked 1D ``[E]`` shapes and dtypes of ``rate``,
     ``expert_word0``, and ``expert_hist0``. Returns ``(need_wire, need_hist)``.
     """
-    n_tiles = _ceildiv(rows, TILE)
     need_wire = need_hist = 0
     for e, (packed, w0, h0) in enumerate(zip(rate.tolist(), expert_word0.tolist(), expert_hist0.tolist())):
         ra, rb, ksa = _validate_packed_rate(
@@ -138,8 +137,10 @@ def validate_rate_offsets(
             raise error_cls(f"expert {e}: expert_word0 is {w0}, rate profile requires prefix offset {need_wire}")
         if h0 != need_hist:
             raise error_cls(f"expert {e}: expert_hist0 is {h0}, rate profile requires prefix offset {need_hist}")
-        need_wire += n_tiles * (ksa * ra + (ks - ksa) * rb) * 8 * 32
-        need_hist += ksa * ra * history_lanes(ra) + (ks - ksa) * rb * history_lanes(rb)
+        for count, value in ((ksa, ra), (ks - ksa, rb)):
+            words, history = slot_words(rows, value)
+            need_wire += count * words
+            need_hist += count * history
     return need_wire, need_hist
 
 
@@ -296,7 +297,7 @@ def with_zero_row(x: torch.Tensor) -> torch.Tensor:
 
 @functools.lru_cache(maxsize=None)
 def _ext():
-    """Build and load the kernel on this process's platform.  Not a serving path (stage 1)."""
+    """Build and load the kernel on this process's platform."""
     from torch.utils.cpp_extension import load
 
     from tessera.serving.backend import (
@@ -308,7 +309,7 @@ def _ext():
         offload_flags,
         retained_flags_match,
     )
-    from .serving.ext import GUARDED_BUILD_SUFFIX, jit_build_directory
+    from .serving.ext import GUARDED_BUILD_SUFFIX, jit_build_directory, native_source_path
     from .load_built import load_built
     if (retained := load_built("tessera_regdirect_routed", torch=torch, platform_token=platform_token,
                                probed_platform_token=probed_platform_token,
@@ -318,7 +319,7 @@ def _ext():
     ensure_toolchain_on_path(torch)
     if detect_backend(torch) != "cuda":
         raise RuntimeError("the register-direct routed kernel is CUDA (mma.sync, cp.async)")
-    src = os.path.join(os.path.dirname(__file__), "serving", "csrc", "regdirect_routed.cu")
+    src = native_source_path("tessera_regdirect_routed")
     token = platform_token(torch=torch)
     root = os.environ.get("TORCH_EXTENSIONS_DIR") or os.path.expanduser("~/tmp/torch-ext-routed-fused")
     build = os.path.join(root, f"tessera_regdirect_routed_{token}") + GUARDED_BUILD_SUFFIX
@@ -352,7 +353,7 @@ class FragmentStack:
             self.wire, self.expert_word0, self.hist, self.expert_hist0,
             self.rate, self.kperm, self.table, self.wscale,
         ), ks=self.ks)
-        self.zeros = torch.zeros(4096, dtype=torch.uint8, device=self.wire.device)
+        self.zeros = torch.zeros(ZERO_PAGE_BYTES, dtype=torch.uint8, device=self.wire.device)
 
     @property
     def experts(self) -> int:
@@ -417,10 +418,7 @@ def validate_planes(mode: int, payload, *, ks: int | None = None) -> tuple[int, 
     experts, _, rows = wscale.shape
     if table.shape[0] != experts:
         raise GrammarError(f"expert count mismatch: table {table.shape[0]}, wscale {experts}")
-    if rows <= 0 or rows % TILE != 0:
-        raise GrammarError(f"rows must be a positive multiple of {TILE}, got {rows}")
-    if not 1 <= ks <= KS_MAX:
-        raise GrammarError(f"ks {ks} outside [1, {KS_MAX}]")
+    require_dimensions(rows, ks)
     _require_plane("rate", rate, torch.int32, device, length=experts)
     _require_plane("expert_word0", w0, torch.int64, device, length=experts)
     _require_plane("expert_hist0", h0, torch.int64, device, length=experts)
@@ -482,9 +480,7 @@ def fragment_stack(mode: int, experts) -> dict:
         slot_rates = fw.rates.tolist()
         if len(slot_rates) > KS_MAX:
             raise GrammarError(f"register-direct supports at most {KS_MAX} unit k-steps, got {len(slot_rates)}")
-        distinct = sorted(set(slot_rates))
-        if len(distinct) > 2:
-            raise GrammarError(f"register-direct expert rate profile supports at most two rates, got {tuple(distinct)}")
+        require_rate_profile(slot_rates)
         ra, rb = slot_rates[0], slot_rates[-1]
         rate.append(pack_rate(ra, rb, slot_rates.count(ra) if ra != rb else len(slot_rates)))
         wire.append(fw.words[h:]); hist.append(fw.words[:h])

@@ -913,7 +913,6 @@ def validate_tessera_moe_scheme(scheme: Mapping, target: str) -> dict:
     if family not in TESSERA_FAMILIES:
         raise ValueError(
             f"tessera target {target!r}: family must be one of {TESSERA_FAMILIES}, got {family!r}")
-    library = routed_native_library(family, scheme, target)
     source_layout = scheme.get("source_layout", MOE_SOURCE_UNPACKED)
     if source_layout not in MOE_SOURCE_LAYOUTS:
         raise ValueError(
@@ -935,6 +934,7 @@ def validate_tessera_moe_scheme(scheme: Mapping, target: str) -> dict:
             "missing one names a tile with no bytes")
     shared = {k: scheme.get(k) for k in ("family", "grid", "body", "plane")}
     operator = module_activation_contract(family, scheme, target)
+    library = routed_native_library(family, scheme, target)
     declared_groups: dict[str, dict] = {}
     for name in MOE_GROUPS:
         group = groups[name]
