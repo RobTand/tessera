@@ -78,7 +78,7 @@ import time
 import torch
 
 from .flags import latched_path
-from .dispatch_spec import DENSE_WINDOW_NVFP4_T2, ROUTED_WINDOW_NVFP4_T2
+from .dispatch_spec import DENSE_WINDOW_FP8_E4M3MMA_T2, DENSE_WINDOW_FP8_T2, DENSE_WINDOW_NVFP4_T2, ROUTED_WINDOW_NVFP4_T2
 from ..metadata import ACTIVATION_OPERATORS
 from .scheme import (
     BF16_ACTIVATION_CONTRACT, FP8_ACTIVATION_CONTRACT, NVFP4_ACTIVATION_CONTRACT)
@@ -96,6 +96,7 @@ __all__ = [
     "DECODER_NATIVE_WINDOW_GEMM_BF16",
     "DECODER_NATIVE_FUSED_WINDOW_DENSE",
     "DECODER_NATIVE_FUSED_WINDOW_DENSE_E4M3MMA",
+    "DECODER_NATIVE_FUSED_WINDOW_DENSE_T2", "DECODER_NATIVE_FUSED_WINDOW_DENSE_E4M3MMA_T2",
     "DECODER_NATIVE_WINDOW_DECODE_ONCE_E4M3",
     "DECODER_NATIVE_FUSED_WINDOW_DENSE_BF16",
     "DECODER_NATIVE_FUSED_WINDOW_DENSE_E2M1",
@@ -202,6 +203,8 @@ DECODER_NATIVE_FUSED_WINDOW_DENSE_BF16 = "native_fused_window_dense_bf16"
 #: accumulation order differs (32 products per instruction, not 16), so a
 #: census must be able to say which instruction served a stack or a module.
 DECODER_NATIVE_ROUTED_FUSED_WINDOW_E4M3MMA = "native_routed_fused_window_e4m3mma"
+DECODER_NATIVE_FUSED_WINDOW_DENSE_T2 = DENSE_WINDOW_FP8_T2[1]
+DECODER_NATIVE_FUSED_WINDOW_DENSE_E4M3MMA_T2 = DENSE_WINDOW_FP8_E4M3MMA_T2[1]
 DECODER_NATIVE_FUSED_WINDOW_DENSE_E4M3MMA = "native_fused_window_dense_e4m3mma"
 #: The E4M3 family's decode-once prefill lane (tessera#931): the module's
 #: weights decoded once to plain E4M3 bytes by its own window decoder, then
@@ -218,6 +221,7 @@ DECODER_NATIVE_ROUTED_FUSED_WINDOW_E2M1 = "native_routed_fused_window_e2m1"
 DECODERS = frozenset((DECODER_NATIVE_SPAN2, DECODER_TORCH_STOCK, DECODER_TORCH_WINDOW,
                       DECODER_WINDOW_GEMV, DECODER_NATIVE_WINDOW_GEMM,
                       DECODER_NATIVE_WINDOW_GEMM_BF16,
+                      DECODER_NATIVE_FUSED_WINDOW_DENSE_T2, DECODER_NATIVE_FUSED_WINDOW_DENSE_E4M3MMA_T2,
                       DENSE_WINDOW_NVFP4_T2[1], ROUTED_WINDOW_NVFP4_T2[1],
                       DECODER_NATIVE_FUSED_WINDOW_DENSE_E2M1,
                       DECODER_NATIVE_ROUTED_FUSED_WINDOW_E2M1,

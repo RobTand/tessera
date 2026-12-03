@@ -381,7 +381,7 @@ template<class... Args> void check(bool ok, Args... args) {
 bool launched_pair = false;
 int allocation = -1;
 std::array<int,7> launched_geometry;
-template <bool FP8, int MODE, bool DENSE, bool SPLIT, int RL, bool TWO, int BMT, bool PM, bool PAIRED = false>
+template <bool FP8, int MODE, bool DENSE, bool SPLIT, int RL, bool TWO, int BMT, bool PM, bool PAIRED = false, bool T2 = false>
 void launch_variant(const Params& p, int grid, cudaStream_t stream) {
     check(grid == 3 && stream == 11, "launch arguments changed");
     check(FP8 == FAMILY_FP8, "launch family changed");
@@ -448,7 +448,7 @@ constexpr bool FAMILY_FP8={str(fp8).lower()}, FAMILY_MMA8={str(mma8).lower()}, F
 
 
 def _native_launch_source(text, enabled, fp8, mma8):
-    dispatch_start = text.index('template <bool FP8, int MODE, bool DENSE, bool SPLIT, int RL, bool TWO, int BMT, bool PM = false>\nvoid launch_pair(')
+    dispatch_start = text.index('template <bool FP8, int MODE, bool DENSE, bool SPLIT, int RL, bool TWO, int BMT, bool PM = false, bool T2 = false>\nvoid launch_pair(')
     dispatch_end = _function_end(text, text.index('{', dispatch_start))
     slot_start = text.index('void check_slot(')
     slot_end = _function_end(text, text.index('{', slot_start))
@@ -574,7 +574,7 @@ using std::min;
 using std::max;
 constexpr int BAR_FULL0=1, BAR_EMPTY0=3;
 constexpr int BMT=128, WROWS=BMT/2, MI=WROWS/16, A_STAGE=BMT*BK;
-constexpr bool FP8=true, DENSE=false, SPLIT=false, TWO=false;
+constexpr bool FP8=true, DENSE=false, SPLIT=false, TWO=false, T2=false;
 constexpr int RL=4;
 using Traces = std::array<std::vector<int>,MI*4*4>;
 struct Context {
@@ -697,7 +697,7 @@ def native_consumer(tmp_path_factory):
     def build(mutation=None):
         if mutation not in binaries:
             text = SOURCE.read_text()
-            start = text.index('const int live = (BMT == BM) ? MI')
+            start = text.index('const int live = (!T2 && BMT == BM) ? MI')
             loop_start = text.index('for (int ic = 0; ic < nkc / L::MICROS;', start)
             loop_end = _function_end(text, text.index('{', loop_start))
             accumulators, loop = text[start:loop_start], text[loop_start:loop_end]
@@ -745,7 +745,7 @@ def _compiled_metadata(paired):
         BDESC_INTS=12, WINDOW_BITS=14, FAMILY_FP8=True, FAMILY_MMA8=True,
         PAIRED_K32_BUILD=paired, WORD_STAGES=3, WORD_STAGES_MIN=2,
         STAGES=2, MAX_ROLES=8, SMEM_FIXED_GATE_UP=47312, SMEM_FIXED_DOWN=30736,
-        BM_WIDE=128, A_REGION_BYTES_WIDE=8192, HAS_WIDE_GATE_UP=True,
+        BM_WIDE=128, BM_T2=32, A_REGION_BYTES_WIDE=8192, HAS_WIDE_GATE_UP=True,
         HAS_WIDE_DOWN=True, GATE_UP_RATE_MAX=8, MMA8_GATE_UP_B_PREFETCH=False,
         MMA8_A_RING=0)
 
