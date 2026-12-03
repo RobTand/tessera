@@ -1280,7 +1280,7 @@ def _rust_binary():
     if pin is None or len(pin) != 64 or not set(pin) <= set("0123456789abcdef"):
         raise _refused(f"{RUST_SCANNER_SHA256}={pin!r} is not 64 lowercase hex digits")
     *directories, name = path.split("/")[1:]
-    directory = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    directory, descriptor = os.open("/", os.O_RDONLY | os.O_DIRECTORY), -1
     try:
         for part in directories:
             parent, directory = directory, -1
@@ -1289,12 +1289,6 @@ def _rust_binary():
             finally:
                 os.close(parent)
         descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
-    except OSError as error:
-        raise _refused(f"{path} cannot be opened without following a link: {error}") from error
-    finally:
-        if directory >= 0:
-            os.close(directory)
-    try:
         status = os.fstat(descriptor)
         if not stat.S_ISREG(status.st_mode):
             raise _refused(f"{path} is not a regular file")
@@ -1302,8 +1296,16 @@ def _rust_binary():
             raise _refused(f"{path} is not executable by this process")
         with open(descriptor, "rb", closefd=False) as binary:
             content = binary.read()
+    except OSError as error:
+        raise _refused(f"{path} cannot be opened and read without following a link: {error}") from error
     finally:
-        os.close(descriptor)
+        # The file first: an interrupt while its directory closes must not leak it.
+        try:
+            if descriptor >= 0:
+                os.close(descriptor)
+        finally:
+            if directory >= 0:
+                os.close(directory)
     if hashlib.sha256(content).hexdigest() != pin:
         raise _refused(f"{path} does not hash to {RUST_SCANNER_SHA256}")
     return content

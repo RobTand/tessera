@@ -27,6 +27,7 @@ plain reader must never become (#148).
 from __future__ import annotations
 
 import ast
+import errno
 import hashlib
 import json
 import os.path
@@ -1764,3 +1765,38 @@ def test_a_surrogate_pair_in_a_rust_reply_is_one_character(tmp_path, monkeypatch
     _stub_scanner(tmp_path, monkeypatch, _reply_file(tmp_path, reply.encode()))
     assert scan_files(root, modules, spellings, ast.parse)[path].found == {root / "\U0001f600"}
 
+
+def test_an_interrupt_while_the_binary_s_directory_closes_leaks_no_descriptor(tmp_path, monkeypatch):
+    """The file is closed before its directory, so nothing is left open whatever interrupts that close."""
+    root, modules, spellings = _stub_scanner(tmp_path, monkeypatch, "true")
+    real_open, real_close, opened = os.open, os.close, {}
+
+    def recording_open(name, flags, *args, dir_fd=None, **kwargs):
+        descriptor = real_open(name, flags, *args, dir_fd=dir_fd, **kwargs)
+        if name == "scanner":
+            opened.update(file=descriptor, directory=dir_fd)
+        return descriptor
+
+    def interrupting_close(descriptor):
+        real_close(descriptor)
+        if descriptor == opened.get("directory"):
+            raise KeyboardInterrupt
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", recording_open)
+        patch.setattr(os, "close", interrupting_close)
+        with pytest.raises(KeyboardInterrupt):
+            scan_files(root, modules, spellings, ast.parse)
+    with pytest.raises(OSError) as closed:
+        os.fstat(opened["file"])
+    assert closed.value.errno == errno.EBADF
+
+
+def test_a_failing_fstat_of_the_binary_raises_by_name(tmp_path, monkeypatch):
+    root, modules, spellings = _stub_scanner(tmp_path, monkeypatch, "true")
+
+    def failing_fstat(descriptor):
+        raise OSError(errno.EIO, "injected")
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fstat", failing_fstat)
+        with pytest.raises(RuntimeError, match=RUST_SCANNER):
+            scan_files(root, modules, spellings, ast.parse)
