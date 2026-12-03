@@ -693,3 +693,22 @@ def test_grouped_fp8_all_256_bytes_exact_parity(monkeypatch, force_fp16, include
     y_a = prep_eye(xq_all, ids_256, rw_256, a_scale=a_256, preserve=True).squeeze(1)
     ref_a = ((xq_all.float()[:, 0:1] * a_256[:, None]) * unit.scale[None, :]).bfloat16()
     torch.testing.assert_close(y_a, ref_a, rtol=0, atol=0, equal_nan=True)
+
+
+@pytest.mark.parametrize("field", ["routing_weights", "table_all", "out", "x"])
+@pytest.mark.parametrize("m", [0, 1])
+def test_grouped_negative_view(field, m):
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    unit = Expert(16, 16, (4,) * 16, 7, device=device).unit
+    p = wgg.prepare_grouped_window_gemm([unit])
+    args = dict(x=torch.ones(m, p.cols, dtype=torch.bfloat16, device=device),
+                expert_ids=torch.zeros(m, 1, dtype=torch.int32, device=device),
+                routing_weights=torch.ones(m, 1, device=device), out=torch.ones(m, p.rows, device=device))
+    backing = args["out"]
+    if field == "table_all":
+        p = replace(p, table_all=p.table_all._neg_view())
+    else:
+        args[field] = args[field]._neg_view()
+    with pytest.raises(GrammarError, match=rf"^{field} .*negative view"):
+        p(**args)
+    assert torch.all(backing == 1)

@@ -10549,6 +10549,7 @@ ts_py_library(
         "//src/tessera:kernel_a4.py",
         "//src/tessera:kernel_a4_wire.py",
         "//src/tessera:kernel_bits.py",
+        "//src/tessera:kernel_buffers.py",
         "//src/tessera:kernel_roster.py",
         "//src/tessera:kernel_window.py",
         "//src/tessera:kernel_window_gemv.py",
@@ -13508,6 +13509,7 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
+        "//src/tessera:errors",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/mla_prefill",
     ],
@@ -16488,7 +16490,6 @@ ts_py_test(
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-        "--deselect=tests/test_plan_from_layer_config.py::test_the_unit_table_carries_the_shape_the_rate_was_charged_on",
     ],
     timeout = "moderate",
 )
@@ -17375,9 +17376,6 @@ ts_py_test(
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-        "--deselect=tests/test_projection_smoke.py::test_cpu_dry_run_reads_and_refuses_bad_tensor_bytes[width]",
-        "--deselect=tests/test_projection_smoke.py::test_cpu_dry_run_reads_and_refuses_bad_tensor_bytes[dtype]",
-        "--deselect=tests/test_projection_smoke.py::test_cpu_dry_run_reads_and_refuses_bad_tensor_bytes[bias]",
     ],
     timeout = "moderate",
 )
@@ -18210,6 +18208,8 @@ ts_py_library(
         "//src/tessera:regdirect_routed",
         "//src/tessera:routed_class_dispatch",
         "//src/tessera:routed_fused",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/native_ops",
     ],
 )
 

@@ -2693,7 +2693,6 @@ ts_py_library(
     deps = [
         "//src/tessera:__init__",
         "//src/tessera:regdirect_binding",
-        "//src/tessera:regdirect_routed",
         "//src/tessera:routed_fused",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/native_ops",
@@ -2711,7 +2710,6 @@ ts_py_library(
     deps = [
         "//src/tessera:__init__",
         "//src/tessera:regdirect_binding",
-        "//src/tessera:regdirect_routed",
         "//src/tessera:routed_fused",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/native_ops",

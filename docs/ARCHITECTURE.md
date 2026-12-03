@@ -390,6 +390,15 @@ scale. Each K split owns at least one column chunk. The compact grouped GEMM
 requires each N block to divide the wire tile height. When it stacks units,
 it stores each word count in int32 and each starting offset in int64.
 
+The native window GEMV and decoder reject lazy-negative tensor views by argument name.
+The dense and grouped Triton window GEMMs check the original operands before the empty-batch return or an output write.
+The direct sparse MLA launcher checks query, cache, indices, output and log-sum-exp tensors before it passes their addresses to the DSO.
+It requires contiguous BF16 query and output tensors of shape `[tokens, 32, 512]`, packed byte cache pages of shape `[pages, 64, 656]`, and contiguous int32 index rows.
+The FP32 log-sum-exp output has 32 adjacent heads per token and a row pitch of at least 32 elements.
+Caller-owned output buffers must be disjoint from live inputs and from each other.
+A contiguous window GEMV output can occupy gaps between the elements of a strided activation.
+The native decoder also permits output in gaps between entries of a strided run table.
+
 Re-stamped 2026-10-08 for the graph witness rank correction (issue #1062).
 
 The witness joins the explicit rank and world size from each receipt row.
@@ -514,7 +523,9 @@ The contract history records this change as the assigned version 61. This reques
 Re-stamped 2026-10-07 for shared window geometry in the offline planner (#1037), against base `19275e1e5`.
 `tessera.residency_plan` computes rank-local peaks from concrete tensor shapes, data types, placements, and allocation lifetimes.
 It includes explicit copies, padded shards, temporary buffers, and rank reserves.
-Native dense and routed layouts reuse the existing `serving_parts` byte accountant.
+Native dense and routed layouts use the `serving_parts` byte accountant with `backend="cuda"` by default.
+The planner reads an optional `backend` from each native allocation's `storage` object.
+The byte accountant accepts only the exact string `cuda`. The planner reports invalid values at the allocation's `storage.backend` field.
 A routed projection declares its native `table_dtype` and includes composed tables, run pairs and block descriptors.
 Raw grid, permutation and offset planes have no retained native charge.
 Stack inverse maps and class counters use separate inventory allocations, once per stack.
@@ -639,18 +650,26 @@ CUDA graph capture retains those allocations for replay. The last CTA resets its
 The binding plugs into `routed_class_dispatch` unchanged and does not use the claim counter.
 With `two_term_act=True`, the binding quantizes each BF16 row and its FP32 residual to E4M3.
 For eligible NVIDIA CUDA inputs, `tessera_two_term_fp8_quant` writes both terms, their scales, and the zero padding row in one launch.
-The binding makes strided views contiguous when needed. The kernel reads the sign of a lazy negative view.
+The binding makes strided views contiguous when needed. The packed quantizer reads the sign of a lazy negative view.
 CPU, HIP, and zero-row inputs use the eager two-term quantizer.
-Each term uses an unfloored FP32 scale (`max(|row|) / 448`), so rows below the native scale floor (`< 1/512`) differ from default even on fallback routes.
-Decode superblocks with up to four routes use MMA columns four through seven for the residual.
-Split-K sums both terms in the existing eight-column scratch. The epilogue combines them before weight scaling and BF16 rounding.
-Larger superblocks (`> 4` routes) and prefill use the high term only (so under uneven routing a token's precision depends on batch occupancy; served KL A/Bs must record the two-term route fraction). The native launch requires `float8_e4m3fn` for both activation terms. Inputs supplied as scaled E4M3 have only one term.
+Each term uses an unfloored FP32 scale (`max(|row|) / 448`). The binding requires BF16 input to produce both terms.
+In decode and prefill, each eight-column MMA tile holds four routes. Columns 0 through 3 read high codes. Columns 4 through 7 read their partners' low codes.
+T2 selects geometry from the rounded-up mean routes per expert, `ceil(M * top_k / experts)`.
+Up to 4 routes select decode (`rt=1`), where the cost model chooses the K part count.
+From 5 through 32 routes, prefill uses `rt=8`. Above 32, it uses `rt=16`. Both prefill sizes require `parts=1`.
+Issue [#2202](https://github.com/RobTand/tessera/issues/2202) tracks the dense M=8 crossover and the RT=16 pairing cost.
+Route prefixes count logical routes. Only split-K decode uses scratch, with eight physical columns per projection.
+The last CTA sums each term in part order before the lanes exchange partner dots.
+The epilogue rounds the high product to FP32 and combines the low product with an FP32 FMA before weight scaling.
+A finite zero contribution from the low term preserves the sign of the high product.
+Both activation modes use the same resident weight planes. Each T2 projection quantizes its own input, including the BF16 SwiGLU result before down.
+The native launch refuses lazy negative views of borrowed tensors. [GB10 measurements](measurements/2026-12-02-regdirect-routed-zero-fallback-t2-gb10.md)
 This experiment is off by default. Promotion requires served KL against BF16 at matched bytes.
 Each expert must spend exactly its class rung. A per-column (Bresenham) mixed rung splits k-steps and is refused by name.
 `kernel_window_gemv.unpack_tile_words` is the inverse of the tile-order repack that the bundles hold.
 The opaque operation `tessera::routed_regdirect_classes` takes nine planes per mode and accepts the two original scratch lists for call compatibility.
 Input weighting requires one route per token. The SwiGLU clamp preserves NaNs in both BF16-rounded projections.
-The native launch checks tensor devices, buffer sizes, strides, alignment, and writable overlap before submitting work. Hot `forward()` performs zero host synchronization and zero device-to-host copies in eager or CUDA-graph mode (addressing [issue 2044](https://github.com/RobTand/tessera/issues/2044)). GB10 eager, R2–R5 sweep, and `ptxas` receipts live in `docs/measurements/2026-12-02-regdirect-routed-r2-r5-no-eager-sync.md`. Python `validate_planes` is the single host validator for CPU and CUDA payloads, sharing `validate_rate_offsets` and `validate_kperm` with `tessera.sm86_regdirect.prepare`. It checks plane dtypes, shapes, contiguity, devices, packed rates, exact prefix-sum offsets, wire/history lengths, and `kperm` column-group permutations ([issue 2090](https://github.com/RobTand/tessera/issues/2090)), raising `GrammarError` uniformly. It refuses CUDA graph capture with `GrammarError` before copying any tensor to host. `FragmentStack.__post_init__` and `regdirect_op.bind` call `validate_planes` unconditionally once per payload. Direct native `forward()` callers must call `validate_planes()` themselves because `forward()` does not validate rates, offsets, or `kperm` on the host. Device kernels dispatch over `R in {2, 3, 4, 5}` and check rates, `ksa`, `expert_word0`, and `expert_hist0` once per expert transition. Post-loop `CUDA_KERNEL_ASSERT` guards replace `__trap()` and keep 0 B stack and 0 spills across all 12 kernels (closing [issue 1907](https://github.com/RobTand/tessera/issues/1907)). Device assertions catch out-of-bounds reads only; in-bounds wrong offsets execute. Device kernels omit a `kperm` check because checking `kperm` in `load_expert` spills registers on `sm_121` ([ptxas receipt](measurements/2026-12-02-regdirect-routed-kperm-ptxas.md)).
+The native launch checks tensor devices, buffer sizes, strides, alignment, and writable overlap before submitting work. Hot `forward()` performs zero host synchronization and zero device-to-host copies in eager or CUDA-graph mode (addressing [issue 2044](https://github.com/RobTand/tessera/issues/2044)). GB10 eager, R2–R5 sweep, and `ptxas` receipts live in `docs/measurements/2026-12-02-regdirect-routed-r2-r5-no-eager-sync.md`. Python `validate_planes` is the single host validator for CPU and CUDA payloads, sharing `validate_rate_offsets` and `validate_kperm` with `tessera.sm86_regdirect.prepare`. It checks plane dtypes, shapes, contiguity, devices, packed rates, exact prefix-sum offsets, wire/history lengths, and `kperm` column-group permutations ([issue 2090](https://github.com/RobTand/tessera/issues/2090)), raising `GrammarError` uniformly. It refuses CUDA graph capture with `GrammarError` before copying any tensor to host. `FragmentStack.__post_init__` and `regdirect_op.bind` call `validate_planes` unconditionally once per payload. Direct native `forward()` callers must call `validate_planes()` themselves because `forward()` does not validate rates, offsets, or `kperm` on the host. Device kernels dispatch over `R in {2, 3, 4, 5}` and check rates, `ksa`, `expert_word0`, and `expert_hist0` once per expert transition. With post-loop `CUDA_KERNEL_ASSERT` guards, all 24 SM121 kernels compiled with 0 stack bytes, 0 spill stores and 0 spill loads. Their SASS contained zero `LDL` and `STL` instructions. [GB10 compiler audit](measurements/2026-12-02-regdirect-routed-zero-fallback-t2-gb10.md#decode-only-split-k) · [Issue #1907](https://github.com/RobTand/tessera/issues/1907). Device assertions catch out-of-bounds reads only; in-bounds wrong offsets execute. Device kernels omit a `kperm` check because checking `kperm` in `load_expert` spills registers on `sm_121` ([ptxas receipt](measurements/2026-12-02-regdirect-routed-kperm-ptxas.md)).
 Only the first route superblock of an active expert writes its decoded weight dump.
 Its resource registry entry holds only streams, events and the tensor-free binding. The LUT planes stay loaded:
 they retire only with a serving default switch, after G3 v2, an end-to-end serve and Rob's approval.
@@ -703,6 +722,9 @@ E4M3 callers select `e4m3_per_row_unfloored_t2` by supplying both `x_lo` and `a_
 Every eight MMA columns hold four high terms and their four low terms.
 An item covers up to 4, 8 or 16 routes at RT = 1, 2 or 4.
 Dense and expert-sorted batches use both terms for every active route, including tails.
+Routed eager calls build the paired route table on first use. If the paired tile width differs,
+CUDA graph capture requires a prepared table. `routes(..., paired=True)` prepares it.
+The native launch and capacity query refuse paired FP16 and require FP16 for `single_ks`.
 Both terms read the same decoded weights. Split-K stores two FP32 planes per projection and reduces each in split order.
 The epilogue multiplies the high dot by its row scale, then adds the scaled low dot with one FP32 FMA.
 A finite zero low contribution preserves the sign of the scaled high dot.
@@ -3694,15 +3716,18 @@ child separately, including its verified reads and commitment-only uses.
 The single-reference document, binding and receipt retain their v1 spelling.
 No serving lane, wire, encoder recipe or runtime pin changes.
 
-The window-GEMV JIT loader uses a guarded build directory ending in
-`_tessera_guarded_v1` (2026-09-26, tessera#600). A pre-upgrade builder may
-still hold torch's ownerless `FileBaton` in the old directory, so the new
-loader never enters or reaps that legacy directory. Builders in the new
-namespace hold Tessera's kernel-released flock around torch's `load`; only
-there may a later caller remove a leftover baton after a killed builder.
-The extension module name, source, flags and kernel ABI are unchanged. The
-first load in the new directory recompiles; that startup cost has not been
-measured.
+The reusable JIT output lease lasts until its last holder exits or calls
+`exec` (tessera#1161). When workers share `TORCH_EXTENSIONS_DIR`,
+the first worker can reuse a completed build. Other workers create private
+directories atomically and compile their own copies. Only a successful build
+clears its marker. Retries use a fresh directory if a marker remains. Test
+harnesses can remove their cache root after all workers exit.
+
+The original `_tessera_guarded_v1` directory holds the shared build flock
+(tessera#600). That flock serializes torch's `load` and permits stale baton
+cleanup. A forked child closes its inherited build guards and retains the
+output lease for its inherited mappings. The retained MLA builder checks its
+build manifest under its own lock.
 
 Native operator research receipts may freeze an execution-only panel before
 joint distortion completes. Dense and whole-MoE raw schemas carry original
