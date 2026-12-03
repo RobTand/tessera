@@ -1228,6 +1228,120 @@ def test_native_gemv_negative_view(field, m):
 
 
 @cuda
+@pytest.mark.parametrize("dtype", ["uint8", "bfloat16"])
+@pytest.mark.parametrize("column", [-1, 1, 6])
+def test_native_decode_checks_perm(dtype, column):
+    probe = f"""
+import torch
+from tessera import kernel_window_gemv as kg
+body = torch.zeros(1, 1, device="cuda", dtype=torch.uint8)
+rep = kg.repack_window_body(body, (4,))
+table = torch.ones(1 << {L}, device="cuda", dtype=torch.{dtype})
+out = torch.zeros_like(body, dtype=table.dtype)
+decode = kg._ext().window_decode
+args = (rep.words, rep.tile_words, rep.n_tiles, rep.runs)
+decode(*args, rep.perm, table, {L}, out)
+assert out.item() == 1
+# The warp reads perm even when there are no output rows to write.
+print("checking perm", flush=True)
+decode(*args, torch.full_like(rep.perm, {column}), table, {L}, out[:0])
+torch.cuda.synchronize()
+"""
+    _assert_native_traps(probe, "checking perm", "the decoder accepted an invalid output column")
+
+
+@cuda
+@pytest.mark.parametrize("field,value,message", [
+    ("col0", -1, "col0"), ("ncols", -1, "ncols"), ("col0", 1, "ncols"),
+    ("word0", -1, "word0"), ("word0", 1, "tile_words"), ("rate", 0, "runs.*rate"),
+    ("n_tiles", -1, "n_tiles"), ("tile_words", -1, "tile_words"),
+    ("n_tiles", 2, "exceeds words"), ("tile_words", 2**63 - 1, "exceeds words"),
+], ids=["negative-col0", "negative-ncols", "column-end", "negative-word0", "word-end",
+        "unsupported-rate", "negative-tiles", "negative-stride", "short-words", "extent-overflow"])
+def test_native_decode_checks_extent(field, value, message):
+    kg = _kg()
+    out = torch.zeros(1, 1, device="cuda", dtype=torch.uint8)
+    rep = kg.repack_window_body(out, (4,))
+    table = out.new_ones(1 << L)
+    decode = kg._ext().window_decode
+    runs = rep.runs.cpu()
+    decode(rep.words, rep.tile_words, 1, runs, rep.perm, table, L, out)
+    assert out.item() == 1
+    out.zero_()
+
+    # Validate run records without tiles and tile extents without run records.
+    fields = ("rate", "col0", "ncols", "word0")
+    n_tiles, tile_words = 0, rep.tile_words
+    if field in fields:
+        runs[0, fields.index(field)] = value
+    else:
+        runs = runs[:0]
+        n_tiles = value if field == "n_tiles" else 2
+        tile_words = value if field == "tile_words" else rep.tile_words
+    with pytest.raises(RuntimeError, match=message):
+        decode(rep.words, tile_words, n_tiles, runs, rep.perm, table, L, out)
+    assert torch.count_nonzero(out) == 0
+
+
+@cuda
+@pytest.mark.parametrize("field", ["word0", "tile_words"])
+def test_native_decode_checks_vector_alignment(field):
+    kg = _kg()
+    out = torch.zeros(1, 1, device="cuda", dtype=torch.uint8)
+    rep = kg.repack_window_body(out, (4,))
+    table = out.new_ones(1 << L)
+    stride = rep.tile_words + 1
+    words = rep.words.new_zeros(2 * stride)
+    runs = rep.runs.cpu()
+    decode = kg._ext().window_decode
+    # A single tile never uses its pitch for a second vector load.
+    decode(words, stride, 1, runs, rep.perm, table, L, out)
+    assert out.item() == 1
+    out.zero_()
+    n_tiles = 1 if field == "word0" else 2
+    if field == "word0":
+        runs[0, 3] = 1
+    # Request host diagnostics with a table type that cannot launch a kernel.
+    with pytest.raises(RuntimeError, match=field):
+        decode(words, stride, n_tiles, runs, rep.perm, table.float(), L, out)
+    assert torch.count_nonzero(out) == 0
+
+
+@cuda
+def test_native_decode_checks_all_runs_before_writing():
+    kg = _kg()
+    out = torch.zeros(1, 2, device="cuda", dtype=torch.uint8)
+    rep = kg.repack_window_body(out, (1, 2))
+    table = out.new_ones(1 << L)
+    runs = rep.runs.cpu()
+
+    def decode():
+        kg._ext().window_decode(rep.words, rep.tile_words, 1, runs, rep.perm, table, L, out)
+
+    decode()
+    assert out.tolist() == [[1, 1]]
+    out.zero_()
+    runs[1, 0] = 0
+    with pytest.raises(RuntimeError, match="rate"):
+        decode()
+    assert torch.count_nonzero(out) == 0
+
+
+@cuda
+@pytest.mark.parametrize("empty", ["tiles", "run"])
+def test_native_decode_skips_empty_grid(empty):
+    kg = _kg()
+    body = torch.zeros(1, 1, device="cuda", dtype=torch.uint8)
+    out = body[:0] if empty == "tiles" else body
+    rep = kg.repack_window_body(out, (4,))
+    runs = rep.runs.cpu()
+    if empty == "run":
+        runs[0, 2] = 0
+    kg._ext().window_decode(rep.words, rep.tile_words, rep.n_tiles, runs, rep.perm, body.new_ones(1 << L), L, out)
+    assert torch.count_nonzero(out) == 0
+
+
+@cuda
 @pytest.mark.parametrize("field", ["words", "runs", "perm", "of_state", "out"])
 def test_native_decode_negative_view(field):
     kg = _kg()
