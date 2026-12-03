@@ -51,12 +51,6 @@ struct Projection {
     }
 };
 
-__device__ inline float widen(uint16_t b) { return __builtin_bit_cast(float, uint32_t(b) << 16); }
-__device__ inline uint16_t round_bf16(float x) {
-    uint32_t b = __builtin_bit_cast(uint32_t, x);
-    if ((b & 0x7fffffffu) > 0x7f800000u) return (b >> 16) | 0x40;
-    return (b + 0x7fffu + ((b >> 16) & 1)) >> 16;
-}
 __device__ inline float scaled(const Projection& p, const Weight& w, float dot, int pos, int n) {
     if constexpr (family == 2) return dot * w.ratio;
     if constexpr (family == 1) dot *= static_cast<const float*>(p.a_scale)[p.input(pos)];
@@ -65,10 +59,7 @@ __device__ inline float scaled(const Projection& p, const Weight& w, float dot, 
 __device__ inline void write(const Projection& p, int pos, int n, uint16_t gate, float y) {
     int slot = p.slot(pos);
     if (p.op == swiglu) {
-        float g = widen(gate), u = widen(round_bf16(y));
-        g = g > p.limit ? p.limit : g;
-        u = u > p.limit ? p.limit : (u < -p.limit ? -p.limit : u);
-        p.out[int64_t(pos) * p.n + n] = round_bf16((g / (1.f + expf(-g))) * u);
+        p.out[int64_t(pos) * p.n + n] = round_bf16(swiglu_bf16(gate, round_bf16(y), p.limit));
     } else if (p.op == flat_pair) {
         auto* row = p.out + int64_t(slot) * (2LL * p.n);
         row[n] = gate;

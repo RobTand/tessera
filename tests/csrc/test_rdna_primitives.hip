@@ -170,6 +170,83 @@ static void check_panel() {
     }
 }
 
+struct SwigluCase {
+    uint16_t gate, up;
+    float limit;
+};
+
+static const std::array<SwigluCase, 13> swiglu_cases = {{
+    {0x3fc0u, 0xc000u, 7.f},                      // finite inside limit: g=1.5, u=-2.0
+    {0x4080u, 0x3f80u, 2.f},                      // gate > +limit clamped to +limit
+    {0xc080u, 0x3f80u, 2.f},                      // gate < -limit stays unclamped
+    {0x3f80u, 0x4080u, 2.f},                      // up > +limit clamped to +limit
+    {0x3f80u, 0xc080u, 2.f},                      // up < -limit clamped to -limit
+    {0x42c8u, 0xc2c8u, INFINITY},                 // +inf limit leaves finite values unclamped
+    {0x7f80u, 0x3f80u, 2.f},                      // +inf gate clamped to +limit
+    {0xc2c8u, 0x3f80u, 2.f},                      // large negative gate (-100) saturates to -0
+    {0xff80u, 0x3f80u, 2.f},                      // -inf gate -> -inf/+inf -> canonical NaN
+    {0x7fc0u, 0x4000u, 2.f},                      // quiet NaN gate preserved through clamp
+    {0x3f80u, 0x7fffu, 2.f},                      // canonical NaN up preserved through clamp
+    {0xffc1u, 0x4000u, 2.f},                      // negative payload NaN gate preserved
+    {0x7f81u, 0xff81u, 2.f},                      // signaling NaN gate and up preserved
+}};
+
+static const std::array<uint32_t, 20> bf16_edge_bits = {{
+    0x00000000u, 0x80000000u,                     // +0.0, -0.0
+    0x00008000u, 0x00008001u, 0x00018000u,        // +subnormal ties/rounding
+    0x80008000u, 0x80008001u, 0x80018000u,        // -subnormal ties/rounding
+    0x3f807fffu, 0x3f808000u, 0x3f808001u,        // even-LSB tie down, above tie up
+    0x3f817fffu, 0x3f818000u, 0x3f818001u,        // odd-LSB tie up
+    0xbf808000u, 0xbf818000u,                     // negative ties-to-even
+    0x7f7f7fffu, 0x7f7f8000u,                     // max finite vs overflow to +inf
+    0x7f800001u, 0xffc01234u,                     // signaling NaN, negative payload NaN
+}};
+
+static uint16_t ref_round_bf16(uint32_t u) {
+    if ((u & 0x7fffffffu) > 0x7f800000u) return 0x7fffu;
+    uint16_t hi = uint16_t(u >> 16), lo = uint16_t(u);
+    return uint16_t(hi + (lo > 0x8000u || (lo == 0x8000u && (hi & 1u))));
+}
+
+static uint16_t ref_swiglu_bf16(SwigluCase c) {
+    float g = __builtin_bit_cast(float, uint32_t(c.gate) << 16);
+    float u = __builtin_bit_cast(float, uint32_t(c.up) << 16);
+    if (std::isnan(g) || std::isnan(u)) return 0x7fffu;
+    if (g > c.limit) g = c.limit;
+    if (u > c.limit) u = c.limit;
+    if (u < -c.limit) u = -c.limit;
+    float y = (g / (1.f + std::exp(-g))) * u;
+    return ref_round_bf16(__builtin_bit_cast(uint32_t, y));
+}
+
+static void check_bf16_and_swiglu_host() {
+    for (uint32_t b = 0; b < 65536u; ++b) {
+        uint16_t h = uint16_t(b);
+        float w = widen(h);
+        equal("widen", b, __builtin_bit_cast(uint32_t, w), b << 16);
+        equal("round-bf16-id", b, round_bf16(w), (b & 0x7fffu) > 0x7f80u ? 0x7fffu : b);
+    }
+    for (size_t i = 0; i < bf16_edge_bits.size(); ++i) {
+        float x = __builtin_bit_cast(float, bf16_edge_bits[i]);
+        equal("round-bf16-edge", i, round_bf16(x), ref_round_bf16(bf16_edge_bits[i]));
+    }
+    for (size_t i = 0; i < swiglu_cases.size(); ++i) {
+        const auto c = swiglu_cases[i];
+        float out = swiglu_bf16(c.gate, c.up, c.limit);
+        uint16_t want = ref_swiglu_bf16(c);
+        if (want == 0x7fffu) {
+            equal("swiglu-nan", i, std::isnan(out), 1u);
+            equal("swiglu-nan-bf16", i, round_bf16(out), 0x7fffu);
+        } else {
+            equal("swiglu-bf16", i, round_bf16(out), want);
+        }
+    }
+    // Verify negative gate below -limit is NOT clamped to -limit.
+    float unclamped = swiglu_bf16(0xc080u, 0x3f80u, 2.f);
+    float at_neg_limit = swiglu_bf16(0xc000u, 0x3f80u, 2.f);
+    equal("swiglu-neg-gate-unclamped", 0, std::fabs(unclamped) < std::fabs(at_neg_limit), 1u);
+}
+
 #ifdef __HIPCC__
 static void hip_ok(hipError_t status) {
     if (status != hipSuccess) {
@@ -190,6 +267,13 @@ template<class T> struct Buffer {
 __global__ void inspect(const float* x, Observation* y, unsigned size) {
     unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < size) y[i] = observe(i, x[i], i * 0x7654321u);
+}
+
+__global__ void inspect_bf16_swiglu(const uint32_t* edge_bits, uint16_t* edge_out, unsigned edge_n,
+                                    const SwigluCase* cases, uint16_t* swiglu_out, unsigned case_n) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < edge_n) edge_out[i] = round_bf16(__builtin_bit_cast(float, edge_bits[i]));
+    if (i < case_n) swiglu_out[i] = round_bf16(swiglu_bf16(cases[i].gate, cases[i].up, cases[i].limit));
 }
 
 __global__ void shifts(unsigned* out) {
@@ -431,6 +515,23 @@ static void run_gpu(const std::vector<float>& xs) {
     hip_ok(hipGetLastError());
     values.get();
     for (size_t i = 0; i < xs.size(); ++i) check_observation(values.host[i], i, xs[i], i * 0x7654321u);
+    Buffer<uint32_t> edges_in(bf16_edge_bits.size());
+    edges_in.host.assign(bf16_edge_bits.begin(), bf16_edge_bits.end());
+    edges_in.put();
+    Buffer<uint16_t> edges_out(bf16_edge_bits.size());
+    Buffer<SwigluCase> cases_in(swiglu_cases.size());
+    cases_in.host.assign(swiglu_cases.begin(), swiglu_cases.end());
+    cases_in.put();
+    Buffer<uint16_t> cases_out(swiglu_cases.size());
+    inspect_bf16_swiglu<<<1, 32>>>(edges_in.device, edges_out.device, bf16_edge_bits.size(),
+                                   cases_in.device, cases_out.device, swiglu_cases.size());
+    hip_ok(hipGetLastError());
+    edges_out.get();
+    cases_out.get();
+    for (size_t i = 0; i < bf16_edge_bits.size(); ++i)
+        equal("gpu-round-bf16-edge", i, edges_out.host[i], ref_round_bf16(bf16_edge_bits[i]));
+    for (size_t i = 0; i < swiglu_cases.size(); ++i)
+        equal("gpu-swiglu-bf16", i, cases_out.host[i], ref_swiglu_bf16(swiglu_cases[i]));
     for (int k : {0, 1, 17, 503, 512, 4096, 8192, 16384}) {
         check_fp8_rows<hip_bfloat16>(k);
         check_fp8_rows<_Float16>(k);
@@ -465,6 +566,7 @@ int main(int argc, char** argv) {
         xs.push_back(__builtin_bit_cast(float, h << 16));
     for (size_t i = 0; i < xs.size(); ++i)
         check_observation(observe(i, xs[i], i * 0x7654321u), i, xs[i], i * 0x7654321u);
+    check_bf16_and_swiglu_host();
     check_panel<11, 4>(); check_panel<11, 8>(); check_panel<11, 16>();
     check_panel<12, 4>(); check_panel<12, 8>(); check_panel<12, 16>();
     if (argc == 2 && std::strcmp(argv[1], "--dump") == 0) {
