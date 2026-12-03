@@ -700,6 +700,17 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "kernel_buffers",
+    srcs = [
+        "kernel_buffers.py",
+    ],
+    deps = [
+        ":__init__",
+        ":errors",
+    ],
+)
+
+ts_py_library(
     name = "kernel_roster",
     srcs = [
         "kernel_roster.py",
@@ -738,6 +749,7 @@ ts_py_library(
         ":alphabet",
         ":errors",
         ":jit_build_lock",
+        ":kernel_buffers",
         ":kernel_roster",
         ":load_built",
         ":metadata",
@@ -1872,6 +1884,8 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
+        ":errors",
+        ":kernel_buffers",
         ":load_built",
         ":serving/__init__",
         ":serving/ext",
@@ -2490,6 +2504,7 @@ ts_py_library(
     deps = [
         ":__init__",
         ":errors",
+        ":kernel_buffers",
         ":kernel_window_gemv",
         ":serving/__init__",
         ":serving/backend",
@@ -2506,6 +2521,7 @@ ts_py_library(
     deps = [
         ":__init__",
         ":errors",
+        ":kernel_buffers",
         ":kernel_window_gemv",
         ":serving/__init__",
         ":serving/native_ops",

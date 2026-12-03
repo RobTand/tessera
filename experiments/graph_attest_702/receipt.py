@@ -3,6 +3,8 @@
   receipt.py RECEIPTS MANIFEST OUT --eager rE1,rE2 --graph rG1,rG3 [--commit SHA]
 
 RECEIPTS holds one directory per arm. MANIFEST maps each arm to a flux_job_id.
+Each graph arm also names the launch's dispatch_attempt in the manifest and
+engine arguments. The launcher passes it to every worker as GA_DISPATCH_ATTEMPT.
 The historical arm and submission drivers are archived under
 archive/flux-migration/R-CONTESTED/experiments/graph_attest_702; there is no
 live manifest producer here. Every graph arm is judged against
@@ -22,7 +24,6 @@ import re
 import shlex
 import sys
 import tempfile
-from collections import defaultdict
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
@@ -34,9 +35,9 @@ _spec = importlib.util.spec_from_file_location("eq_member", QUAL / "eq-member-50
 eq_member = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(eq_member)
 
-_COUNT = re.compile(r"^(?P<manager>\w+)\|FULL\|tokens=(?P<tokens>\d+)\|reqs=")
-#: <arm>.dispatch.<pid>.json (one box) or <arm>.rank<r>.dispatch.<pid>.json (archive/flux-migration/R-CONTESTED/experiments/graph_attest_702/arm_tp2.sh, per rank).
-_DISPATCH = r"{arm}(?:\.rank(?P<rank>\d+))?\.dispatch\.\d+\.json"
+#: The observer appends the PID to the arm's configured prefix.
+_DISPATCH = r"{arm}(?:\.rank(?P<rank>[0-9]+))?\.dispatch\.(?P<pid>[0-9]+)\.json"
+_LAUNCH_ARGV = re.compile(r"serve_(?:args|rank[0-9]+)")
 
 
 def sha256(path: pathlib.Path) -> str:
@@ -47,39 +48,49 @@ def engine_args(arm_dir: pathlib.Path, arm: str) -> dict[str, str]:
     out = {}
     for line in (arm_dir / f"engine-args-{arm}.txt").read_text().splitlines():
         key, sep, value = line.partition("=")
+        if _LAUNCH_ARGV.fullmatch(key.strip()):
+            key = key.strip()
+            if not sep:
+                raise SystemExit(f"{arm}: {key} launch record requires '='")
+            if key in out:
+                raise SystemExit(f"{arm}: duplicate {key} launch record")
         if sep:
             out[key] = value
     return out
 
 
-def graph_record(arm_dir: pathlib.Path, arm: str) -> dict:
-    """Captured and replayed FULL sizes per manager class, and Tessera's per-class counts.
-
-    A tensor-parallel arm writes one dispatch log per rank; each rank's managers are
-    keyed ``rank<r>:<class>``, so every rank must replay what it captured on its own.
-    """
-    captured, replayed = defaultdict(set), defaultdict(lambda: defaultdict(int))
-    classes = {"captured": {}, "replays": {}}
+def graph_record(arm_dir: pathlib.Path, arm: str, tensor_parallel_size: int, *,
+                 dispatch_attempt: str | None) -> dict:
+    """Read the rank and process provenance before passing owner evidence to the shared gate."""
     pattern = re.compile(_DISPATCH.format(arm=re.escape(arm)))
-    for path in sorted(arm_dir.iterdir()):
-        if not (found := pattern.fullmatch(path.name)):
-            continue
-        tag = f"rank{found['rank']}:" if found["rank"] is not None else ""
-        rec = json.loads(path.read_text())
-        for owner, sizes in rec.get("captured", {}).items():
-            if isinstance(sizes, list):
-                captured[tag + owner.split("@")[0]].update(int(s) for s in sizes)
-        for key, count in rec.get("counts", {}).items():
-            if (m := _COUNT.match(key)):
-                replayed[tag + m["manager"]][int(m["tokens"])] += count
-        tc = rec.get("tessera_classes") or {}
-        for manager, by_bound in tc.get("captured", {}).items():
-            classes["captured"].setdefault(tag + manager, {}).update(by_bound)
-        for key, count in tc.get("replays", {}).items():
-            classes["replays"][tag + key] = max(classes["replays"].get(tag + key, 0), count)
-    managers = {m: {"captured_sizes": sorted(s), "replayed_sizes": dict(sorted(replayed[m].items()))}
-                for m, s in sorted(captured.items()) if s}
-    return {"managers": managers, "classes": classes}
+    paths = [(p, m) for p in sorted(arm_dir.iterdir()) if (m := pattern.fullmatch(p.name))]
+    ranks = {m["rank"] for _, m in paths}
+    want = {None} if tensor_parallel_size == 1 else {str(r) for r in range(tensor_parallel_size)}
+    if tensor_parallel_size > 1 and None in ranks:
+        raise SystemExit(f"{arm}: tensor parallel workers require distinct rank-tagged dispatch prefixes")
+    if ranks != want:
+        have = sorted("untagged" if r is None else f"rank{r}" for r in ranks)
+        need = sorted("untagged" if r is None else f"rank{r}" for r in want)
+        raise SystemExit(f"{arm}: dispatch logs from {have}, need {need}")
+    processes = []
+    for path, found in paths:
+        try:
+            record = graph_equality.load_json_object(path)
+        except ValueError as exc:
+            raise SystemExit(f"{arm}: unreadable dispatch history ({exc})") from exc
+        rank = int(found["rank"] or "0")
+        pid, emitter_rank = record.get("pid"), record.get("rank")
+        attempt = record.get("attempt")
+        if dispatch_attempt is not None:
+            if attempt != dispatch_attempt:
+                raise SystemExit(f"{path}: dispatch attempt does not match the current launch")
+            if type(pid) is not int or str(pid) != found["pid"]:
+                raise SystemExit(f"{path}: dispatch pid {pid!r} does not match the filename")
+            if type(emitter_rank) is not int or emitter_rank != rank:
+                raise SystemExit(f"{path}: dispatch rank {emitter_rank!r} does not match the filename")
+        processes.append({"rank": rank, "emitter_rank": emitter_rank, "pid": pid, "attempt": attempt,
+                          "final": record.get("final"), "owner_evidence": record.get("owner_evidence")})
+    return {"processes": processes}
 
 
 def flat_dir(receipts: pathlib.Path, arms: list[str]) -> pathlib.Path:
@@ -96,22 +107,16 @@ def flat_dir(receipts: pathlib.Path, arms: list[str]) -> pathlib.Path:
     return flat
 
 
-def passes(flat: pathlib.Path, names: list[str], pool: list[str], *, screen=False) -> list[dict]:
-    # Long-context traffic remains a screen, outside the authoritative equality roster.
-    loader = eq_member.load_arm if screen else graph_equality.load_arm
-    runs = {}
-    for p in pool:
-        for name in (p, f"{p}-r2"):
-            if not screen or (flat / f"{name}.eq.summary.json").exists():
-                runs[name] = loader(flat, name)
+def passes(runs: dict, names: list[str], pool: list[str]) -> list[dict]:
+    reference = {name: runs[name] for p in pool for name in (p, f"{p}-r2") if name in runs}
     out = []
     for name in names:
-        if not (flat / f"{name}.eq.summary.json").exists():
+        if name not in runs:
             out.append({"name": name, "members": 0, "choices": 0, "missing": True})
             continue
-        target = loader(flat, name)
+        target = runs[name]
         choices = sum(len(cs) for cs in target.values())
-        out.append({"name": name, "members": len(eq_member.members(target, runs)),
+        out.append({"name": name, "members": len(eq_member.members(target, reference)),
                     "choices": choices})
     return out
 
@@ -128,12 +133,116 @@ SHARED_SETUP = ("equal_script_sha256", "hooks_sha256", "serve_flags", "kernel_co
 #: What NCCL's banner says per fabric (archive/flux-migration/R-CONTESTED/experiments/graph_attest_702/arm_tp2.sh records ``fabric_observed`` from both ranks).
 _BANNER = {"roce": "Using network IB", "socket": "Using network Socket"}
 #: The flags that are the execution mode under test, or compared on their own.
-_MODE_FLAGS = {"--enforce-eager": 0, "--compilation-config": 1, "--kernel-config": 1}
+_MODE_FLAGS = {"--enforce-eager": 0, "--no-enforce-eager": 0, "--compilation-config": 1, "--kernel-config": 1}
+_SCOPE_FLAGS = {"tensor_parallel_size": "--tensor-parallel-size",
+                "max_model_len": "--max-model-len", "max_num_seqs": "--max-num-seqs"}
+_LAUNCH_VALUE_FLAGS = {*_SCOPE_FLAGS.values(), "--compilation-config", "--kernel-config",
+                       "--speculative-config", "--model"}
+_LAUNCH_ALIASES = {"-tp": "--tensor-parallel-size", "-cc": "--compilation-config", "-sc": "--speculative-config"}
+_UNVERIFIED_SCOPE_FLAGS = {"--config", "--spec-method", "--spec-model", "--spec-tokens"}
+_LAUNCH_SCOPE_FLAGS = _LAUNCH_VALUE_FLAGS | _MODE_FLAGS.keys() | _UNVERIFIED_SCOPE_FLAGS
 _REFERENCE = re.compile(r"[a-z0-9./:_-]+@sha256:[0-9a-f]{64}")
 
 
-def _flag(argv: list[str], name: str) -> str | None:
-    return argv[argv.index(name) + 1] if name in argv and argv.index(name) + 1 < len(argv) else None
+def _flag(argv: list[str], name: str, source: str) -> str | None:
+    if name not in argv:
+        return None
+    index = argv.index(name) + 1
+    if argv.count(name) != 1 or index == len(argv):
+        raise SystemExit(f"{source}: invalid {name} in the launch argv")
+    return argv[index]
+
+
+def _launch_words(words: list[str], source: str) -> list[str]:
+    argv = []
+    for word in words:
+        name, separator, value = word.partition("=")
+        if not name.startswith("-"):
+            argv.append(word)
+            continue
+        base, dot, suffix = name.partition(".")
+        base = base.replace("_", "-") if base.startswith("--") else _LAUNCH_ALIASES.get(base, base)
+        if (base in _UNVERIFIED_SCOPE_FLAGS or (dot and base in _LAUNCH_SCOPE_FLAGS)
+                or (separator and _MODE_FLAGS.get(base) == 0)
+                or (base.startswith("--") and base not in _LAUNCH_SCOPE_FLAGS
+                    and any(flag.startswith(base) for flag in _LAUNCH_SCOPE_FLAGS))):
+            raise SystemExit(f"{source}: unverified launch option {name}")
+        if separator and not dot and base in _LAUNCH_VALUE_FLAGS:
+            argv.extend((base, value))
+        else:
+            argv.append(base + dot + suffix + separator + value)
+    return argv
+
+
+def _launch_records(args: dict[str, str], arm: str) -> dict[str, list[str]]:
+    records = {}
+    for key, command in args.items():
+        if not _LAUNCH_ARGV.fullmatch(key):
+            continue
+        try:
+            words = shlex.split(command)
+        except ValueError as exc:
+            raise SystemExit(f"{arm}: invalid {key} launch record ({exc})") from exc
+        if not words:
+            raise SystemExit(f"{arm}: empty {key} launch record")
+        records[key] = _launch_words(words, f"{arm} {key}")
+    return records
+
+
+def compilation_from_launch(argv: list[str], recorded: str | None, arm: str, *, eager: bool):
+    flag = "--compilation-config"
+    value = _flag(argv, flag, arm)
+    if not eager and (value is None or not recorded):
+        raise SystemExit(f"{arm}: graph launch requires {flag} and compilation_json")
+    try:
+        launch = graph_equality.parse_json(value if value is not None else "null")
+        stored = graph_equality.parse_json(recorded or "null")
+    except ValueError as exc:
+        raise SystemExit(f"{arm}: invalid compilation config ({exc})") from exc
+    if (not eager and launch is None) or graph_receipt.canonical(launch) != graph_receipt.canonical(stored):
+        raise SystemExit(f"{arm}: compilation_json disagrees with {flag} in the launch argv")
+    return launch
+
+
+def _speculative_config(value: str | None, source: str) -> dict | None:
+    try:
+        config = graph_equality.parse_json("null" if value is None else value)
+    except ValueError as exc:
+        raise SystemExit(f"{source}: invalid speculative config ({exc})") from exc
+    if config is None or config == {}:
+        return None
+    tokens = config.get("num_speculative_tokens") if isinstance(config, dict) else None
+    if type(tokens) is not int or tokens < 0:
+        raise SystemExit(f"{source}: invalid num_speculative_tokens in speculative config")
+    return config
+
+
+def _command_scope(argv: list[str], args: dict[str, str], source: str, *, allow_option_fragment: bool) -> dict:
+    option_fragment = allow_option_fragment and argv[0].startswith("--")
+    if not option_fragment and (argv[0].rsplit("/", 1)[-1] != "vllm" or argv[1:2] != ["serve"]):
+        raise SystemExit(f"{source}: expected a vllm serve command")
+    scope = {}
+    for field, flag in _SCOPE_FLAGS.items():
+        try:
+            scope[field] = int(_flag(argv, flag, source))
+        except (TypeError, ValueError):
+            raise SystemExit(f"{source}: {flag} requires a positive integer")
+        if scope[field] < 1:
+            raise SystemExit(f"{source}: {flag} requires a positive integer")
+    model_flag = _flag(argv, "--model", source)
+    model = args.get("model") if option_fragment else model_flag
+    if not option_fragment and len(argv) > 2 and not argv[2].startswith("-"):
+        model = argv[2]
+    if model != args.get("model") or (model_flag is not None and model_flag != model):
+        raise SystemExit(f"{source}: launch model disagrees with the recorded model")
+    recorded_spec = _speculative_config(args.get("spec_json") or None, source)
+    spec_flag = _flag(argv, "--speculative-config", source)
+    # The archived TP1 shell driver records an option fragment and stores
+    # the speculative config it appends to the actual command separately.
+    spec = recorded_spec if spec_flag is None and option_fragment else _speculative_config(spec_flag, source)
+    if "spec_json" in args and graph_receipt.canonical(spec) != graph_receipt.canonical(recorded_spec):
+        raise SystemExit(f"{source}: --speculative-config disagrees with spec_json")
+    return {**scope, "speculative_config": spec}
 
 
 def _serve_flags(argv: list[str]) -> list[str]:
@@ -148,7 +257,7 @@ def _serve_flags(argv: list[str]) -> list[str]:
     return out
 
 
-def arm_scope(arm_dir: pathlib.Path, arm: str, legacy_scripts: dict | None = None) -> dict:
+def arm_scope(args: dict[str, str], arm: str, legacy_scripts: dict | None = None) -> dict:
     """The scope and setup one arm MEASURED, read from what it recorded, never from a default.
 
     The serve values come from the argv the arm launched (``serve_args`` from the archived arm.sh,
@@ -159,18 +268,25 @@ def arm_scope(arm_dir: pathlib.Path, arm: str, legacy_scripts: dict | None = Non
     script is the hash the arm recorded, else the legacy provenance (read out of the arm's own
     historical producer snapshot) passed in ``legacy_scripts``.
     """
-    args = engine_args(arm_dir, arm)
-    argv = shlex.split(args.get("serve_rank0") or args.get("serve_args") or "")
+    launches = _launch_records(args, arm)
+    primary = "serve_rank0" if "serve_rank0" in launches else "serve_args"
+    if primary not in launches:
+        raise SystemExit(f"{arm}: no serve_args or serve_rank0 launch record")
+    argv = launches[primary]
+    scopes = {key: _command_scope(launch, args, f"{arm} {key}", allow_option_fragment=(key == "serve_args"))
+              for key, launch in launches.items()}
+    values = scopes[primary]
+    for key, scope in scopes.items():
+        differ = [field for field in values if graph_receipt.canonical(scope[field]) != graph_receipt.canonical(values[field])]
+        if differ:
+            raise SystemExit(f"{arm}: {key} disagrees with {primary} in {differ}")
+    spec = values.pop("speculative_config")
     missing = []
     image = args.get("image_resolved_reference") or ""
     if not _REFERENCE.fullmatch(image):
         image = args.get("image", "")
     if not _REFERENCE.fullmatch(image):
         missing.append("image (no resolved or declared repository@sha256 reference)")
-    values = {"tensor_parallel_size": _flag(argv, "--tensor-parallel-size"),
-              "max_model_len": _flag(argv, "--max-model-len"),
-              "max_num_seqs": _flag(argv, "--max-num-seqs")}
-    missing += [f"{k} (not in the recorded serve argv)" for k, v in values.items() if v is None]
     model = args.get("model")
     config = pathlib.Path(model) / "config.json" if model else None
     if config is None or not config.is_file():
@@ -183,17 +299,17 @@ def arm_scope(arm_dir: pathlib.Path, arm: str, legacy_scripts: dict | None = Non
         missing.append("equal_script_sha256 (not recorded, and no legacy provenance for this arm)")
     if missing:
         raise SystemExit(f"{arm}: the arm did not record {missing}; its scope is unknown")
-    spec = json.loads(args["spec_json"]) if args.get("spec_json") else None
-    kernel = json.loads(_flag(argv, "--kernel-config") or args.get("kernel_json") or "{}")
+    kernel = json.loads(_flag(argv, "--kernel-config", arm) or args.get("kernel_json") or "{}")
     kernel.pop("ir_op_priority", None)
     return {"image": image, "model_config_sha256": sha256(config),
             "tessera_src_sha256": args["src_sha256"],
-            "speculative_tokens": int(spec["num_speculative_tokens"]) if spec else 0,
-            **{k: int(v) for k, v in values.items()},
+            "speculative_tokens": spec["num_speculative_tokens"] if spec is not None else 0,
+            **values,
             "equal_script_sha256": script, "hooks_sha256": args["hooks_sha256"],
+            "launch_records": launches,
             "serve_flags": _serve_flags(argv), "kernel_config": kernel,
             "tessera_env": args.get("tessera_env") or None,
-            "fabric": arm_fabric(args, int(values["tensor_parallel_size"]), arm)}
+            "fabric": arm_fabric(args, values["tensor_parallel_size"], arm)}
 
 
 def arm_fabric(args: dict, tensor_parallel_size: int, arm: str) -> str:
@@ -225,30 +341,30 @@ def one_measurement(scopes: dict[str, dict]) -> dict:
     return dict(next(iter(scopes.values())))
 
 
-def require_every_rank(arm_dir: pathlib.Path, arm: str, tensor_parallel_size: int) -> None:
-    """A tensor-parallel arm's replay check reads one dispatch log per rank, or none of them."""
-    pattern = re.compile(_DISPATCH.format(arm=re.escape(arm)))
-    ranks = {m["rank"] for p in arm_dir.iterdir() if (m := pattern.fullmatch(p.name))}
-    want = {None} if tensor_parallel_size == 1 else {str(r) for r in range(tensor_parallel_size)}
-    if ranks != want:
-        have = sorted("untagged" if r is None else f"rank{r}" for r in ranks)
-        need = sorted("untagged" if r is None else f"rank{r}" for r in want)
-        raise SystemExit(f"{arm}: dispatch logs from {have}, need {need}: "
-                         "a rank without its log cannot show it replayed what it captured")
-
-
-def arm_record(receipts, manifest, flat, arm, pool, legacy_scripts=None) -> dict:
+def arm_record(receipts, manifest, runs, screens, arm, pool, legacy_scripts=None, *, eager: bool) -> dict:
     d = receipts / arm
     args = engine_args(d, arm)
-    scope = arm_scope(d, arm, legacy_scripts)
-    require_every_rank(d, arm, scope["tensor_parallel_size"])
+    scope = arm_scope(args, arm, legacy_scripts)
+    role = "eager" if eager else "graph"
+    launches = scope["launch_records"]
+    if args.get("eager") != str(int(eager)) or any(
+            ("--enforce-eager" in launch) != eager or
+            (eager and "--no-enforce-eager" in launch) for launch in launches.values()):
+        raise SystemExit(f"{arm}: recorded eager mode conflicts with its declared {role} role")
+    configs = {key: compilation_from_launch(launch, args.get("compilation_json"), f"{arm} {key}", eager=eager)
+               for key, launch in launches.items()}
+    comp = configs.get("serve_rank0", configs.get("serve_args"))
+    submission = manifest.get(arm, {})
+    attempt = None if eager else submission.get("dispatch_attempt")
+    if not eager and (not graph_receipt.valid_dispatch_attempt(attempt) or args.get("dispatch_attempt") != attempt):
+        raise SystemExit(f"{arm}: dispatch_attempt must match the current launch manifest")
+    graph = graph_record(d, arm, scope["tensor_parallel_size"], dispatch_attempt=attempt)
     log = (d / f"{arm}.engine.log").read_text(errors="replace") if (d / f"{arm}.engine.log").exists() else ""
     serve = read_serve_log(log)
-    spec = json.loads(args["spec_json"]) if args.get("spec_json") else None
-    comp = json.loads(args["compilation_json"]) if args.get("compilation_json") else None
     return {
-        "name": arm, "arm_schema": "tessera.graph_arm.v2", "flux_job_id": manifest.get(arm, {}).get("flux_job_id"), "host": args.get("host"),
-        "execution": "eager" if args.get("eager") == "1" else "graph",
+        "name": arm, "arm_schema": "tessera.graph_arm.v2", "flux_job_id": submission.get("flux_job_id"), "host": args.get("host"),
+        "execution": role,
+        "dispatch_attempt": attempt,
         "compilation_config": comp,
         "kernel_config": json.loads(args["kernel_json"]) if args.get("kernel_json") else None,
         **{k: v for k, v in scope.items() if k in (
@@ -257,9 +373,9 @@ def arm_record(receipts, manifest, flat, arm, pool, legacy_scripts=None) -> dict
         "image_id": args.get("image_id"), "src_sha256": args.get("src_sha256"),
         "model": args.get("model"), "vllm": serve.get("vllm_version"),
         "resolved": serve.get("dispatch"), "enforce_eager": serve.get("enforce_eager"),
-        "graph": graph_record(d, arm),
-        "passes": passes(flat, [arm, f"{arm}-r2"], pool),
-        "screen_long": passes(flat, [f"{arm}-long"], [f"{p}-long" for p in pool], screen=True),
+        "graph": graph,
+        "passes": passes(runs, [arm, f"{arm}-r2"], pool),
+        "screen_long": passes(screens, [f"{arm}-long"], [f"{p}-long" for p in pool]),
     }
 
 
@@ -279,17 +395,23 @@ def main() -> int:
     ap.add_argument("--image", default=None,
                     help="optional cross-check: refuse unless the arms measured this image")
     a = ap.parse_args()
-    manifest = json.loads(a.manifest.read_text())
+    manifest = graph_equality.load_json_object(a.manifest)
     eager, graph = a.eager.split(","), a.graph.split(",")
     why = graph_receipt.names_refusal(eager, graph)
     if why:
         raise SystemExit(why)
     flat = flat_dir(a.receipts, eager + graph)
+    file_identities = {}
+    runs = {name: graph_equality.load_arm(a.receipts / arm, name, file_identities=file_identities)
+            for arm in eager + graph for name in (arm, f"{arm}-r2")}
+    long_passes = [f"{arm}-long" for arm in eager + graph] + [f"{arm}-long-r2" for arm in eager]
+    screens = {name: eq_member.load_arm(flat, name) for name in long_passes
+               if (flat / f"{name}.eq.summary.json").exists()}
     legacy = json.loads(a.legacy_script_provenance.read_text()) if a.legacy_script_provenance else {}
-    pool_records = [arm_record(a.receipts, manifest, flat, e, [p for p in eager if p != e], legacy)
+    pool_records = [arm_record(a.receipts, manifest, runs, screens, e, [p for p in eager if p != e], legacy, eager=True)
                     for e in eager]
-    arms = [arm_record(a.receipts, manifest, flat, g, eager, legacy) for g in graph]
-    scope = one_measurement({name: arm_scope(a.receipts / name, name, legacy)
+    arms = [arm_record(a.receipts, manifest, runs, screens, g, eager, legacy, eager=False) for g in graph]
+    scope = one_measurement({name: arm_scope(engine_args(a.receipts / name, name), name, legacy)
                              for name in eager + graph})
     if a.image is not None and a.image != scope["image"]:
         raise SystemExit(f"the arms measured image {scope['image']}, not --image {a.image}")
@@ -318,14 +440,14 @@ def main() -> int:
             "arms": {r["name"]: r["screen_long"] for r in arms}}},
         "not_measured": [
             # Every receipt: the > index_topk class replays only under screen traffic (review #2).
-            "equality of the max_seq_len > index_topk class: screen only, its replays come from "
-            "the long-context screen, which no verdict reads",
+            "equality of the max_seq_len > index_topk class. The long-context screen supplies "
+            "replay evidence only.",
             *(a.not_measured if a.not_measured is not None else [
                 "tensor_parallel_size 2", "the full GLM-5.3 artifact (u1 stub B, 8 layers)",
                 "served KL against BF16 under graphs", "graph-vs-eager speed"])],
     }
     graph_receipt.finish(receipt)
-    a.out.write_text(json.dumps(receipt, indent=1, sort_keys=True))
+    a.out.write_text(json.dumps(receipt, indent=1, sort_keys=True, allow_nan=False))
     for arm in [*pool_records, *arms]:
         print(f"{arm['name']:6s} {arm['execution']:5s} "
               + " ".join(f"{p['name']}={p['members']}/{p['choices']}" for p in arm["passes"])

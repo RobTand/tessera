@@ -34,6 +34,7 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -592,6 +593,37 @@ void require_alignment(const torch::Tensor& t, size_t alignment, const char* nam
                 name, " must be ", alignment, "-byte aligned");
 }
 
+bool overlaps_output(const torch::Tensor& out, const torch::Tensor& input) {
+    if (!out.numel() || !input.numel() || out.device() != input.device()) return false;
+    const auto start = reinterpret_cast<uintptr_t>(out.data_ptr());
+    const auto end = start + out.nbytes();
+    const auto first = reinterpret_cast<uintptr_t>(input.data_ptr());
+    if (first >= end) return false;
+    if (input.is_contiguous()) return first + input.nbytes() > start;
+
+    // Only the decoder's four-column runs table can be strided. In each column,
+    // test the last entry that starts before the output ends.
+    const uintptr_t width = input.element_size();
+    const auto row_step = width * input.stride(0);
+    for (int64_t col = 0; col < input.size(1); ++col) {
+        const auto column = first + col * width * input.stride(1);
+        if (column >= end) continue;
+        const auto row = row_step
+            ? std::min<uintptr_t>(input.size(0) - 1, (end - 1 - column) / row_step) : 0;
+        if (column + row * row_step + width > start) return true;
+    }
+    return false;
+}
+
+void require_buffers(const torch::Tensor& out,
+                     std::initializer_list<std::pair<const char*, const torch::Tensor&>> inputs) {
+    TORCH_CHECK(!out.is_neg(), "out must not be a negative view");
+    for (const auto& [name, t] : inputs)
+        TORCH_CHECK(!overlaps_output(out, t), "out overlaps ", name);
+    for (const auto& [name, t] : inputs)
+        TORCH_CHECK(!t.is_neg(), name, " must not be a negative view");
+}
+
 const uint32_t* checked_words(const torch::Tensor& words) {
     TORCH_CHECK(words.is_cuda() && words.dtype() == torch::kInt32 && words.is_contiguous(),
                 "words must be a contiguous CUDA int32 tensor");
@@ -614,6 +646,8 @@ void window_gemv(
     TORCH_CHECK(out.is_cuda() && out.dtype() == torch::kFloat32 && out.is_contiguous() && out.dim() == 2);
     TORCH_CHECK(scale.is_cuda() && scale.dtype() == torch::kFloat32 && scale.is_contiguous());
     TORCH_CHECK(table.is_cuda() && table.is_contiguous() && table.numel() == (1L << window_bits));
+    require_buffers(out, {{"words", words}, {"items", items}, {"perm", perm},
+                          {"table", table}, {"scale", scale}, {"x", x}});
     require_alignment(items, alignof(Item), "items");
     require_alignment(table, alignof(uint4), "table");
     // The unit's device owns the launch: every tensor on it, the guard on it,
@@ -689,6 +723,7 @@ void window_decode(
     TORCH_CHECK(window_bits == TESSERA_GEMV_WINDOW_BITS,
                 "this build instantiates L=", TESSERA_GEMV_WINDOW_BITS, " only");
     TORCH_CHECK(runs.dtype() == torch::kInt32 && runs.dim() == 2 && runs.size(1) == 4);
+    require_buffers(out, {{"words", words}, {"runs", runs}, {"perm", perm}, {"of_state", of_state}});
     // Same ownership rule as window_gemv above (issue #241).
     const auto device = words.device();
     TORCH_CHECK(out.device() == device && of_state.device() == device
