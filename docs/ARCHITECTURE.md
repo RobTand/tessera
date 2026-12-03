@@ -971,10 +971,10 @@ On `gfx1201`, the half-waves exchange two dwords for the BF16 WMMA operand.
 On `gfx1151`, both half-waves use the same 16 BF16 values.
 The probe in `tests/csrc/check_rdna_wmma_arith.py` measures the `gfx1151.wmma.ones_complement.v1`
 model on Strix Halo. Signed BF16 products can leave an FP32 residual when they cancel.
-For signed cancellation the tests allow `(G+1) * 2^-22 * sum(abs(products))` before row scale
-and BF16 rounding, for up to 256 chained 16-column atoms. In an identity projection, a signed
-zero product can shift the selected value by one FP32 neighbor and change its BF16 rounding.
-Same-sign controls and dumped table words require exact results on both targets.
+The BF16 and window tests use the shared oracle in `tests/csrc/rdna_wmma_bounds.h`.
+It bounds signed cancellation before row scaling and BF16 rounding using the longest WMMA chain; the native HIP harness passes each launch's live slice count while Python callers use the `splits=1` envelope (`S <= G` keeps `t(S) <= t(1)`).
+A negative-zero product can move each endpoint by one FP32 value when the product mass is nonzero; same-sign `gfx1151` results without a `-0` product stay exact.
+Tests require exact results on `gfx1201` and exact dumped table words on both targets.
 The coordinator schedules live checks on both targets with `tests/csrc/check_rdna_regdirect_bf16.py`.
 Its `--compile-only` mode checks the ISA and register spills.
 The kernel decodes each weight fragment into registers and reuses it across the activation tiles.
