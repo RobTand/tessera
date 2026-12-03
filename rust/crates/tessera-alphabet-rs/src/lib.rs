@@ -23,26 +23,55 @@ fn guard(body: impl FnOnce() -> Option<()>) -> i32 {
     }
 }
 
-/// # Safety
-/// `ptr` is null only when `len` is 0, and otherwise addresses `len` live `T`s.
-unsafe fn input<'a, T>(ptr: *const T, len: usize) -> Option<&'a [T]> {
-    match len {
-        0 => Some(&[]),
-        _ if ptr.is_null() || !ptr.is_aligned() => None,
-        // SAFETY: the caller's contract above.
-        _ => Some(unsafe { std::slice::from_raw_parts(ptr, len) }),
+/// The byte range of one buffer handed across the ABI. An empty buffer has none.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Span {
+    start: usize,
+    end: usize,
+}
+
+impl Span {
+    fn overlaps(self, other: Span) -> bool {
+        self.start < other.end && other.start < self.end
     }
 }
 
-/// # Safety
-/// As [`input`], for `len` writable `T`s that nothing else aliases.
-unsafe fn output<'a, T>(ptr: *mut T, len: usize) -> Option<&'a mut [T]> {
-    match len {
-        0 => Some(&mut []),
-        _ if ptr.is_null() || !ptr.is_aligned() => None,
-        // SAFETY: the caller's contract above.
-        _ => Some(unsafe { std::slice::from_raw_parts_mut(ptr, len) }),
+/// The span of `len` `T`s at `ptr`, or `None` when no slice may start there:
+/// a null or misaligned pointer, a byte length past `isize::MAX`, or an end
+/// address that wraps. Every product and sum is checked, never saturated.
+fn span<T>(ptr: *const T, len: usize) -> Option<Span> {
+    if len == 0 {
+        return Some(Span { start: 0, end: 0 });
     }
+    if ptr.is_null() || ptr.align_offset(align_of::<T>()) != 0 {
+        return None;
+    }
+    let bytes = len.checked_mul(size_of::<T>())?;
+    if bytes > isize::MAX as usize {
+        return None;
+    }
+    let start = ptr.addr();
+    Some(Span { start, end: start.checked_add(bytes)? })
+}
+
+/// `Some` when every output is disjoint from every input and every other output.
+fn exclusive(outputs: &[Span], inputs: &[Span]) -> Option<()> {
+    let clash = outputs.iter().enumerate().any(|(i, out)| {
+        inputs.iter().chain(&outputs[i + 1..]).any(|other| out.overlaps(*other))
+    });
+    (!clash).then_some(())
+}
+
+/// # Safety
+/// [`span`] accepted `(ptr, len)`, and the memory is live for `'a`.
+unsafe fn read<'a, T>(ptr: *const T, len: usize) -> &'a [T] {
+    if len == 0 { &[] } else { unsafe { std::slice::from_raw_parts(ptr, len) } }
+}
+
+/// # Safety
+/// As [`read`], and [`exclusive`] accepted the span: nothing else aliases it.
+unsafe fn write<'a, T>(ptr: *mut T, len: usize) -> &'a mut [T] {
+    if len == 0 { &mut [] } else { unsafe { std::slice::from_raw_parts_mut(ptr, len) } }
 }
 
 fn codes(raw: &[u32]) -> Vec<usize> {
@@ -66,7 +95,8 @@ pub extern "C" fn tas_abi_version() -> u32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tas_gaussian_source(count: usize, sigma: f64, out: *mut f64) -> i32 {
     guard(|| {
-        let out = unsafe { output(out, count) }?;
+        exclusive(&[span(out, count)?], &[])?;
+        let out = unsafe { write(out, count) };
         out.copy_from_slice(&engine::gaussian_source(count, sigma));
         Some(())
     })
@@ -85,8 +115,8 @@ pub unsafe extern "C" fn tas_group_scaled_source(
     out_len: *mut usize,
 ) -> i32 {
     guard(|| {
-        let out = unsafe { output(out, count) }?;
-        let out_len = unsafe { output(out_len, 1) }?;
+        exclusive(&[span(out, count)?, span(out_len, 1)?], &[])?;
+        let (out, out_len) = unsafe { (write(out, count), write(out_len, 1)) };
         let source = engine::group_scaled_source(peak, group, count)?;
         out.get_mut(..source.len())?.copy_from_slice(&source);
         out_len[0] = source.len();
@@ -101,8 +131,8 @@ pub unsafe extern "C" fn tas_group_scaled_source(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tas_lloyd_levels(source: *const f64, n: usize, size: usize, iterations: usize, out: *mut f64) -> i32 {
     guard(|| {
-        let source = unsafe { input(source, n) }?;
-        let out = unsafe { output(out, size) }?;
+        exclusive(&[span(out, size)?], &[span(source, n)?])?;
+        let (source, out) = unsafe { (read(source, n), write(out, size)) };
         out.copy_from_slice(&engine::lloyd_levels(source, size, iterations)?);
         Some(())
     })
@@ -125,10 +155,9 @@ pub unsafe extern "C" fn tas_scalar_blocks(
     out: *mut u32,
 ) -> i32 {
     guard(|| {
-        let values = unsafe { input(values, size) }?;
-        let order = codes(unsafe { input(order, size) }?);
-        let samples = unsafe { input(samples, n) }?;
-        let out = unsafe { output(out, size) }?;
+        exclusive(&[span(out, size)?], &[span(values, size)?, span(order, size)?, span(samples, n)?])?;
+        let (values, order, samples) = unsafe { (read(values, size), codes(read(order, size)), read(samples, n)) };
+        let out = unsafe { write(out, size) };
         fill_blocks(out, &engine::scalar_blocks(values, &order, samples, anchors, width, depth)?)
     })
 }
@@ -150,9 +179,9 @@ pub unsafe extern "C" fn tas_kd_blocks(
 ) -> i32 {
     guard(|| {
         let len = size.checked_mul(arity)?;
-        let values = unsafe { input(values, len) }?;
-        let keys = codes(unsafe { input(keys, len) }?);
-        let out = unsafe { output(out, size) }?;
+        exclusive(&[span(out, size)?], &[span(values, len)?, span(keys, len)?])?;
+        let (values, keys) = unsafe { (read(values, len), codes(read(keys, len))) };
+        let out = unsafe { write(out, size) };
         let grid = engine::KdGrid::new(values, &keys, arity)?;
         fill_blocks(out, &grid.blocks(anchors, width, depth)?)
     })
@@ -176,12 +205,47 @@ pub unsafe extern "C" fn tas_grid_digest(
     out: *mut u8,
 ) -> i32 {
     guard(|| {
-        let prefix = unsafe { input(prefix, prefix_len) }?;
-        let values = unsafe { input(values, n_values) }?;
-        let native = if has_native == 0 { None } else { Some(unsafe { input(native, n_native) }?) };
-        let keys = unsafe { input(keys, n_keys) }?;
-        let out = unsafe { output(out, 64) }?;
+        let native_len = if has_native == 0 { 0 } else { n_native };
+        let inputs = [span(prefix, prefix_len)?, span(values, n_values)?, span(native, native_len)?, span(keys, n_keys)?];
+        exclusive(&[span(out, 64)?], &inputs)?;
+        let (prefix, values, keys) = unsafe { (read(prefix, prefix_len), read(values, n_values), read(keys, n_keys)) };
+        let native = (has_native != 0).then(|| unsafe { read(native, n_native) });
+        let out = unsafe { write(out, 64) };
         out.copy_from_slice(&engine::grid_digest(prefix, values, native, keys));
         Some(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn span_refuses_what_no_slice_may_start_at() {
+        let words = [0u64; 4];
+        let base = words.as_ptr();
+        assert_eq!(span(std::ptr::null::<u64>(), 0), Some(Span { start: 0, end: 0 }));
+        assert_eq!(span(std::ptr::null::<u64>(), 1), None);
+        assert_eq!(span(base.cast::<u8>().wrapping_add(1).cast::<u64>(), 1), None);
+        assert_eq!(span(base, usize::MAX / 4), None);
+        assert_eq!(span(base, (isize::MAX as usize) / 8 + 1), None);
+        assert_eq!(span(base, 4).map(|s| s.end - s.start), Some(32));
+    }
+
+    #[test]
+    fn outputs_must_not_alias() {
+        let at = |start, end| Span { start, end };
+        assert_eq!(exclusive(&[at(0, 8)], &[at(8, 16)]), Some(()));
+        assert_eq!(exclusive(&[at(0, 8)], &[at(7, 16)]), None);
+        assert_eq!(exclusive(&[at(0, 8), at(4, 12)], &[]), None);
+        assert_eq!(exclusive(&[at(0, 0)], &[at(0, 8)]), Some(()));
+    }
+
+    #[test]
+    fn an_aliased_output_is_refused_at_the_abi() {
+        let mut buffer = [0.0f64; 8];
+        let ptr = buffer.as_mut_ptr();
+        assert_eq!(unsafe { tas_lloyd_levels(ptr, 8, 4, 10, ptr.wrapping_add(4)) }, REFUSED);
+        assert_eq!(unsafe { tas_gaussian_source(4, 1.0, std::ptr::null_mut()) }, REFUSED);
+    }
 }
