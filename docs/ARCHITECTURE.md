@@ -5206,6 +5206,41 @@ shard runner `tools/selected_population.py` and their tests are deleted; Git
 history keeps them. The module docstring of the resolver and
 `tests/test_source_dependencies.py` keep its boundary rules (#325, #338, #339,
 #353, #923, #1010, #1011).
+**The repository scan has a Rust port; Python stays the reference (#2239).**
+`source_dependencies.scan_files` is the batch that the directory-read census
+runs: every tracked module, scanned together, because a helper that executes
+source in one file changes the verdict of its callers. The port runs only
+when two variables are set together: `TESSERA_SRCDEPS_RS`, the absolute,
+normalized path of the binary of `rust/crates/tessera-srcdeps-rs`, and
+`TESSERA_SRCDEPS_RS_SHA256`, its SHA-256 as 64 lowercase hex digits.
+`scan_files` checks them before it looks at the batch. It opens the path one
+directory at a time and follows no link. The file must be regular and
+executable by the caller, and the bytes read once from that descriptor must
+hash to the pin. Those bytes are copied into a sealed `memfd`, and the sealed
+copy runs, so a change to the file after the check cannot reach the scan. The
+port gets the batch as JSON, and its reply must be strict UTF-8 JSON in schema
+version 1 exactly: no duplicate key, no `NaN`, and either a row of the exact
+field types for each requested path or a decline of requested paths. The binary
+parses with ruff at Python 3.12 and lowers the tree to the CPython `ast`
+shape, with children in `_fields` order, because the scan's results depend on
+visit order. When it cannot answer a file exactly, it declines the whole
+batch and the Python reference scans it. Such a file is not a regular file,
+has a parse error, nests brackets deeper than CPython's tokenizer allows (200
+bracket tokens, counted as CPython counts them), has a tree deeper than 200,
+asks the filesystem about a path with a NUL, uses a glob bracket expression,
+or is another case that `tree.rs` or `scan.rs` names. Any fault in the
+configuration, the run or the reply raises an error that names
+`TESSERA_SRCDEPS_RS`; only a valid decline falls back to Python. The census
+tests compare the port with the reference on every tracked Python file, for
+the results and for the order of calls and bindings.
+`tests/test_source_dependencies.py` compares them on adversarial fixtures.
+Bazel does not build the crate, so these tests skip there. A Flux job builds
+the binary, sets both variables to it and runs them; the runner scripts are
+fleet tooling and stay out of the repository. The measurement record
+`docs/measurements/2026-12-02-tessera-srcdeps-rs-benchmark.md` names the
+scripts and the receipts of each run.
+`tools/bazel/evidence.py` calls the Python functions directly and does not use
+the port.
 A delegated runner-fix task records
 its targeted regression evidence while the coordinator owns the final full
 dual-population integration run.
