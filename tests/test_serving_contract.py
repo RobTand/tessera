@@ -430,6 +430,17 @@ def test_the_packaged_contract_loads_and_validates(contract):
     assert contract["schema"] == CONTRACT_SCHEMA
     assert contract["lane_eligibility"]["schema"] == LANE_ELIGIBILITY_SCHEMA
     assert contract["quant_method"]["canonical"] == REQUIRES_PLUGIN
+    assert contract["quant_method"]["accepted"] == contract["supported_quant_methods"]
+
+
+def test_v74_requires_the_fused_activation_field(contract):
+    doc = copy.deepcopy(contract)
+    del doc["fused_module"]["fields"]["activation_contract"]
+    doc["contract_version"] = 73
+    validate_serving_contract(doc)
+    doc["contract_version"] = 74
+    with pytest.raises(ValueError, match=r"fused_module\.fields.*activation_contract"):
+        validate_serving_contract(doc)
 
 
 def test_the_file_is_reachable_through_importlib_resources():

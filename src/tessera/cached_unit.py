@@ -789,13 +789,13 @@ class CachedUnitBundle:
         self.producer_packages = _json_copy(packages)
         self.reuse_authority, self.encoder_adoptions = _json_copy(authority), _json_copy(adoptions)
 
-    def require_served_scales(self, scales):
+    def require_served_scales(self, scales, *, omitted=()):
         """Check the actual serialized fp32 inputs against priced group values."""
         import struct
         for name, value in self.served_activations.items():
             key = name + ".input_global_scale"
             expected = struct.unpack("f", struct.pack("f", value["input_global_scale"]))[0]
-            if scales.get(key) != expected:
+            if key not in omitted and scales.get(key) != expected:
                 raise ValueError(f"{name}: exported activation scale differs from the bound served policy")
 
 

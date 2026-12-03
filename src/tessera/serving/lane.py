@@ -1,9 +1,7 @@
 """The residency mode, and the dispatch from a scheme's family to its route.
 
-ONE FLAG.  The checkpoint selects this plugin (``quantization_config.
-quant_method: "tessera"``), so there is no enable flag to get wrong: if the
-bytes are Tessera's, the plugin serves them.  What the operator does choose is
-the RESIDENCY, ``TESSERA_SERVE_MODE=resident|streamed``, and the plugin will
+The checkpoint selects the plugin through ``quantization_config.quant_method``.
+The operator selects the residency, ``TESSERA_SERVE_MODE=resident|streamed``, and the plugin will
 not choose it for the operator: an unset mode is a named refusal, not a
 default.  The mode is latched for the process (``flags``) and included in
 vLLM's compile-cache key (``compile_identity``).

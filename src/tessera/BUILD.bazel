@@ -1582,6 +1582,7 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
+        ":metadata",
         ":serving/__init__",
         ":serving/compile_identity",
         ":serving/embedding",
@@ -2271,6 +2272,7 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
+        ":metadata",
         ":serving/__init__",
         ":serving/backend",
         ":serving/flags",
@@ -2338,6 +2340,7 @@ ts_py_library(
         ":__init__",
         ":checkpoint_identity",
         ":expert_classes",
+        ":metadata",
         ":moe_execution",
         ":serving/__init__",
         ":serving/scheme",

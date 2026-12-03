@@ -32,6 +32,6 @@ def test_public_lookup_refuses_an_unowned_grid():
     assert scheme.route_for_grid("UNOWNED_GRID") is None
 
 
-def test_packaged_contract_matches_the_v73_digest():
+def test_packaged_contract_matches_the_v74_digest():
     source = Path(scheme.__file__).with_name("runtime_contract.json").read_bytes()
-    assert hashlib.sha256(source).hexdigest() == "4627fd1c491762275872ee4324371d07a16b96c24f0de8e06e4dd194b6f2c280"
+    assert hashlib.sha256(source).hexdigest() == "ddfc67b69970436e4f5e68e67ca7a1aa7c1aa61346a382c2052abdfd504a7a76"
