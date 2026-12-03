@@ -50,8 +50,11 @@ def main():
                 registers[name[1]] = tuple(int(re.search(rf"(?m)^    \.{field}:\s+(\d+)", record)[1])
                                            for field in ("vgpr_count", "sgpr_spill_count", "vgpr_spill_count", "wavefront_size", "sgpr_count"))
         failures = []
+        producers = {}
         reducers = set()
-        for name, metadata in re.findall(r"\.amdhsa_kernel (\w+)\n(.*?)\.end_amdhsa_kernel", text, re.S):
+        print("arch,L,projections,tables,M_tiles,dump,static_LDS_bytes,VGPRs_used,next_free_VGPR,private_bytes,SGPR_spills,VGPR_spills,SGPRs_used,output,kernel", flush=True)
+        for match in re.finditer(r"\.amdhsa_kernel (\w+)\n(.*?)\.end_amdhsa_kernel", text, re.S):
+            name, metadata = match.groups()
             private = int(re.search(r"\.amdhsa_private_segment_fixed_size (\d+)", metadata)[1])
             lds = int(re.search(r"\.amdhsa_group_segment_fixed_size (\d+)", metadata)[1])
             regs, sgprs, vgprs, wave, scalar_regs = registers[name]
@@ -70,20 +73,15 @@ def main():
                 mode, width = fused.groups()
                 reducers.add((mode, 2 if mode == "quant" else 1, int(width)))
                 print(f"{mode} reducer {args.target} V={width} VGPRs={regs} SGPRs={scalar_regs} LDS={lds}", flush=True)
-        if reducers != {(mode, p, v) for mode, p in (("bf16", 1), ("bf16", 2), ("quant", 2), ("token_sum", 1))
-                        for v in (1, 4)}:
-            failures.append(f"unexpected reducers {reducers}")
-        variants = {output: set() for output in ("bf16", "quant", "partials")}
-        print("arch,L,projections,tables,M_tiles,dump,static_LDS_bytes,VGPRs_used,next_free_VGPR,private_bytes,SGPR_spills,VGPR_spills,SGPRs_used,output", flush=True)
-        for match in re.finditer(r"\.amdhsa_kernel (\w*2a46kernelILi(\d+)ELi(\d+)ELi(\d+)ELi(\d+)ELb([01])\w*)\n"
-                                 r"(.*?)\.end_amdhsa_kernel", text, re.S):
-            name, window, op, tables, mt, dump, metadata = match.groups()
+            producer = re.search(r"2a4(6kernel|12dense_kernel)ILi(\d+)ELi(\d+)ELi(\d+)ELi(\d+)E(?:Lb([01])E)?E", name)
+            if not producer:
+                continue
+            kind, window, op, tables, mt, dump = producer.groups()
+            dense = kind == "12dense_kernel"
+            dump = int(dump or 0)
             projections, output = {"1": (1, "bf16"), "2": (2, "bf16"),
                                    "3": (2, "quant"), "4": (1, "partials")}[op]
-            fused, dump = output != "bf16", int(dump)
-            lds, next_free, private = [int(re.search(rf"\.amdhsa_{field} (\d+)", metadata)[1])
-                                   for field in ("group_segment_fixed_size", "next_free_vgpr", "private_segment_fixed_size")]
-            vgprs, sgpr_spills, vgpr_spills, _, sgprs = registers[name]
+            next_free = int(re.search(r"\.amdhsa_next_free_vgpr (\d+)", metadata)[1])
             body = text[text.rindex(name + ":", 0, match.start()):match.start()]
             reads_lds = re.search(r"\bds_(?:read|load)\w*\b", body)
             if lds or not reads_lds or (not dump and opcode not in body):
@@ -93,25 +91,52 @@ def main():
             stream = args.target == "gfx1201" and mt == "1" and not dump
             if bool(nt) != stream or len(nt) > int(projections) or set(nt) - {"b128", "dwordx4"}:
                 failures.append(f"{variant}: unexpected non-temporal loads {nt}")
-            variants[output].add(variant)
-            if args.baseline and not fused and baseline.pop(name, None) != (isa(text, name, match.start()), next_free):
-                failures.append(f"{variant}: BF16/dump producer ISA or VGPR allocation changed")
-            print(args.target, *variant, lds, vgprs, next_free, private, sgpr_spills, vgpr_spills, sgprs,
-                  "dump" if dump else output, sep=",", flush=True)
-        expected = {(l, p, nt, mt, d) for l in range(10, 15) for p in (1, 2)
-                    for nt in range(1, p + 1) for d in (0, 1)
-                    for mt in ((1,) if d else (1, 2, 4))}
-        for output, roster in variants.items():
-            wanted = expected if output == "bf16" else {
-                v for v in expected if v[1] == (2 if output == "quant" else 1) and not v[-1]}
-            if roster != wanted:
-                failures.append(f"missing or unexpected {output} producers: {wanted ^ roster}")
+            # FP32 division also occurs in Down, which divides the weight scale by the input scale.
+            int_div = re.findall(r"\b(?:[vs]_cvt_(?:u32_f(?:32|64)|f(?:32|64)_u32)|v_rcp_f64|"
+                                 r"[sv]_div_[ui]\d+|__u?(?:div|mod)(?:si|di)3)\w*\b", body)
+            if dense:
+                if int_div:
+                    failures.append(f"{output} {variant}: integer division instructions {sorted(set(int_div))}")
+                if not re.search(r"\b[vs]_mul_hi_u32(?:_\w+)?\b", body):
+                    failures.append(f"{output} {variant}: missing unsigned multiply-high for dense strips")
+            elif not dump and not int_div:
+                failures.append(f"{output} {variant}: persistent positive control matched no integer division instructions")
+            key = (dense, output, variant)
+            if key in producers:
+                failures.append(f"duplicate producer {name}")
+            producers[key] = regs
+            if args.baseline and not dense and output == "bf16":
+                before = baseline.pop(name, None)
+                after = isa(text, name, match.start()), next_free
+                if before is None:
+                    failures.append(f"{variant}: missing BF16/dump producer in baseline")
+                elif before != after:
+                    failures.append(f"{variant}: BF16/dump producer ISA or VGPR allocation changed "
+                                    f"(instructions {len(before[0])} -> {len(after[0])}, VGPRs {before[1]} -> {after[1]})")
+            print(args.target, *variant, lds, regs, next_free, private, sgprs, vgprs, scalar_regs,
+                  "dump" if dump else output, "dense_kernel" if dense else "kernel", sep=",", flush=True)
+        if reducers != {(mode, p, v) for mode, p in (("bf16", 1), ("bf16", 2), ("quant", 2), ("token_sum", 1))
+                        for v in (1, 4)}:
+            failures.append(f"unexpected reducers {reducers}")
+        ops = ((1, "bf16"), (2, "bf16"), (2, "quant"), (1, "partials"))
+        expected = {(dense, output, (l, p, nt, mt, dump))
+                    for p, output in ops for dense in (False, True) for dump in (0, 1)
+                    if (not dump or (not dense and output == "bf16")) and (not dense or output != "partials")
+                    for l in range(10, 15) for nt in range(1, p + 1) for mt in ((1,) if dump else (1, 2, 4))}
+        if producers.keys() != expected:
+            failures.append(f"missing or unexpected producers: {sorted(producers.keys() ^ expected)}")
+        for (dense, output, variant), regs in producers.items():
+            persistent = producers.get((False, output, variant))
+            if dense and persistent is not None and regs > persistent:
+                failures.append(f"{output} {variant}: dense VGPRs {regs} exceed persistent VGPRs {persistent}")
         if baseline:
             failures.append(f"missing baseline kernels {sorted(baseline)}")
         if failures:
             raise ValueError("\n".join(failures))
         if args.baseline:
-            print(f"PASS {args.target}: {len(variants['bf16'])} identical BF16/dump producer instruction streams and VGPR allocations")
+            bf16 = sum(not dense and output == "bf16" for dense, output, _ in producers)
+            print(f"PASS {args.target}: {bf16} identical BF16/dump producer instruction streams and VGPR allocations")
+        print(f"PASS {args.target}: {len(producers)} producer variants passed the ISA and resource checks", flush=True)
         if not args.compile_only:
             binary = Path(tmp) / "test_rdna_regdirect_a4"
             subprocess.run([*common, "-o", binary], check=True)

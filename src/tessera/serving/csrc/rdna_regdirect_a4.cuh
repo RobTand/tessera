@@ -21,6 +21,46 @@ using tessera::rdna::sum_routes_grid_x;
 using tessera::rdna::valid_producer_grid;
 using tessera::rdna::work_range;
 
+struct FastDiv { uint32_t mul, shift; };
+
+// Granlund-Montgomery division for d >= 2. Compute 2^l - d before the shift for l == 32.
+TESSERA_RDNA_HD constexpr FastDiv make_fast_div(uint32_t d) {
+    const uint32_t l = 32u - uint32_t(__builtin_clz(d - 1u));
+    const uint64_t excess = (uint64_t{1} << l) - d;
+    return {uint32_t(((excess << 32) + d - 1u) / d), l - 1u};
+}
+
+TESSERA_RDNA_HD constexpr uint32_t fast_div_u32(uint32_t x, FastDiv fd) {
+    const uint32_t t = uint32_t((uint64_t(x) * fd.mul) >> 32);
+    return (t + ((x - t) >> 1)) >> fd.shift;
+}
+
+struct DenseBlock { unsigned item, tile; };
+
+TESSERA_RDNA_HD constexpr DenseBlock dense_strip_421(unsigned bx, unsigned items,
+                                                     unsigned row_tiles, FastDiv div4t) {
+    const unsigned full4 = (items & ~3u) * row_tiles;
+    const unsigned full2 = (items & ~1u) * row_tiles;
+    if (bx < full4) {
+        const unsigned grp = fast_div_u32(bx, div4t);
+        const unsigned idx = bx - grp * (row_tiles << 2);
+        return {(grp << 2) | (idx & 3u), idx >> 2};
+    }
+    if (bx < full2) {
+        const unsigned idx = bx - full4;
+        return {(items & ~3u) | (idx & 1u), idx >> 1};
+    }
+    return {items - 1u, bx - full2};
+}
+
+TESSERA_RDNA_HD constexpr bool use_dense_grid(bool dump, bool routed, int64_t tiles) {
+    return !dump && !routed && tiles > 0 && tiles <= hip_max_x;
+}
+
+TESSERA_RDNA_HD constexpr bool use_dense_kernel(bool dump, bool routed, int64_t tiles, unsigned blocks) {
+    return use_dense_grid(dump, routed, tiles) && blocks == unsigned(tiles);
+}
+
 struct LaunchShape {
     int mt, splits, split_capacity, wgps;
     int64_t tiles;
@@ -63,13 +103,14 @@ inline LaunchShape launch_shape(int rows, int routes, int experts, int p, int gr
     constexpr int simds_per_wgp = 4;
     const int saturation = simds_per_wgp * wgps;
     if (!routed_bm && mt == 4 && ((int64_t(routes) + 63) / 64) * row_tiles < saturation) mt = 2;
-    const int split_capacity = wgps * active_blocks_per_wgp(mt);
     const int lds_bytes = int(dynamic_lds_bytes(window, table_count, mt, dump));
     const int bm = 16 * mt;
     const int64_t minimum = (int64_t(routes) + bm - 1) / bm;
     int active = routes < experts ? routes : experts;
     int64_t items = dump ? experts : routed_bm ? active + (routes - active) / bm : minimum;
     const int64_t tiles = items * row_tiles;
+    const bool dense = use_dense_grid(dump, routed_bm != 0, tiles);
+    const int split_capacity = wgps * active_blocks_per_wgp(mt, dense);
     int splits = 1;
     if (!dump && routes) {
         // When all routes fit one M tile, reserve for the single-expert minimum and let
