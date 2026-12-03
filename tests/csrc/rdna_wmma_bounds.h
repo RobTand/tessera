@@ -7,6 +7,10 @@
 
 struct RdnaWmmaBounds { float lo, hi; };
 
+inline bool rdna_negative_zero_product(float a, float b) {
+    return (a == 0.f || b == 0.f) && std::signbit(a) != std::signbit(b);
+}
+
 // probe_atoms checks two FP32 epsilons per unit of absolute product mass on the actual GPU.
 // A term traverses at most ceil(G/S) atoms and S-1 round-to-nearest FP32 adds.
 inline RdnaWmmaBounds rdna_wmma_bounds_one(float dot, float mass, bool negative_zero, int k, int splits) {

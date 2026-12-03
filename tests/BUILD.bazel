@@ -209,18 +209,11 @@ ts_py_library(
     srcs = [
         "csrc/check_rdna_regdirect_two_term.py",
     ],
-    data = [
-        "//src/tessera:serving/csrc/rdna_regdirect.cu",
-        "//src/tessera:serving/csrc/rdna_regdirect.cuh",
-        "//src/tessera:serving/csrc/rdna_regdirect_common.cuh",
-        "//src/tessera:serving/csrc/rdna_wmma.cuh",
-        "csrc/rdna_wmma_bounds.h",
-        "csrc/test_rdna_regdirect.hip",
-    ],
     deps = [
         "//src/tessera:__init__",
         "//src/tessera:rdna_fragment_wire",
         "//src/tessera:rdna_regdirect",
+        ":_rdna_wmma_bounds",
     ],
 )
 
@@ -17858,6 +17851,7 @@ ts_py_library(
         "//src/tessera:rdna_regdirect",
         "//src/tessera:wire",
         ":_rdna_staging_check",
+        ":_rdna_wmma_bounds",
     ],
 )
 

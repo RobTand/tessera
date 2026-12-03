@@ -31,16 +31,8 @@ static Bounds wmma_bounds(float dot, float mass, bool negative_zero, int k, int 
 #include <initializer_list>
 #include <vector>
 
-// The register-direct FP8 Python fixtures load this export alongside rdna_launch_checks.
-extern "C" void rdna_wmma_bounds(size_t n, int k, int splits, const float* dot, const float* mass,
-                                 const uint8_t* negative_zero, float* low, float* high) {
-    for (size_t i = 0; i < n; ++i) {
-        auto b = wmma_bounds(dot[i], mass[i], negative_zero[i], k, splits);
-        low[i] = b.lo;
-        high[i] = b.hi;
-    }
-}
-
+// The FP8 pytest fixture loads the LDS and launch checks below.
+// The two-term checker loads the shared WMMA oracle.
 extern "C" int rdna_lds_bytes(int window, int tables, int is_gfx1151, int dump) {
     return tessera::rdna::regdirect::lds_bytes(window, tables, is_gfx1151 != 0, dump != 0);
 }
@@ -666,10 +658,11 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
             auto scaled = [&](int p, float value) { return (value * as[m]) * scales[(e * P + p) * N + n]; };
             for (int p = 0; p < P; ++p) {
                 for (int k = 0; k < K; ++k) {
-                    float term = fp8(x[m * K + k]) * fp8(decoded[((e * P + p) * N + n) * K + k]);
+                    float av = fp8(x[m * K + k]), wv = fp8(decoded[((e * P + p) * N + n) * K + k]);
+                    float term = av * wv;
                     dot[p] += term;
                     mass[p] += std::abs(term);
-                    negzero[p] |= term == 0 && std::signbit(term);
+                    negzero[p] |= rdna_negative_zero_product(av, wv);
                 }
                 v[p] = scaled(p, dot[p]);
             }
@@ -838,10 +831,10 @@ static void exercise_paired_collapse(PairedCollapseCase c) {
             for (int p = 0; p < P; ++p) {
                 for (int k = 0; k < K; ++k) {
                     float wv = fp8(decoded[((e * P + p) * N + n) * K + k]);
-                    float th = fp8(x[m * K + k]) * wv;
-                    d_hi[p] += th; m_hi[p] += std::abs(th); nz_hi[p] |= th == 0 && std::signbit(th);
-                    float tl = fp8(x_lo[m * K + k]) * wv;
-                    d_lo[p] += tl; m_lo[p] += std::abs(tl); nz_lo[p] |= tl == 0 && std::signbit(tl);
+                    float ah = fp8(x[m * K + k]), al = fp8(x_lo[m * K + k]);
+                    float th = ah * wv, tl = al * wv;
+                    d_hi[p] += th; m_hi[p] += std::abs(th); nz_hi[p] |= rdna_negative_zero_product(ah, wv);
+                    d_lo[p] += tl; m_lo[p] += std::abs(tl); nz_lo[p] |= rdna_negative_zero_product(al, wv);
                 }
                 float hi_term = d_hi[p] * as[m];
                 float comb = hi_term;

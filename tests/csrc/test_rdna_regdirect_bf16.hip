@@ -417,7 +417,7 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
                     float product = a_val * b_val;
                     dot[p] += product;
                     mass[p] += std::fabs(product);
-                    negzero[p] |= (a_val == 0.f || b_val == 0.f) && std::signbit(a_val) != std::signbit(b_val);
+                    negzero[p] |= rdna_negative_zero_product(a_val, b_val);
                 }
             }
             int slot = pad + (P == 2 ? pos : flat) * N + n;
