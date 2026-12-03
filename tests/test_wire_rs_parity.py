@@ -10,6 +10,7 @@ Python.
 """
 
 import _ctypes
+import contextlib
 import ctypes
 import errno
 import fcntl
@@ -25,6 +26,11 @@ from tessera import _wire_rs, scale_codec
 LIB = os.environ.get("TESSERA_WIRE_RS_LIB")
 _F_GET_SEALS = 1034  # linux/fcntl.h; CPython builds can lack the name
 _PIN = "0" * 64
+
+
+def _kept_since(kept):
+    """The memfds kept for the process by loads after ``_sealed_fds()`` had ``kept`` entries."""
+    return list(_wire_rs._sealed_fds()[kept:])
 #: Handles ``_wire_rs`` unloaded while the ``fresh`` fixture stood in for ``dlclose``.
 UNLOADED: "list[int]" = []
 
@@ -181,8 +187,9 @@ class _Descriptors:
     close syscall.
     """
 
-    def __init__(self, patch, where=None):
+    def __init__(self, patch, where=None, traced=(_wire_rs,)):
         self.events, self.memfds, self.fired, self.at = [], [], False, None
+        self.handles, self.unloaded = {}, set()  # memfd -> handle (None: mapped, handle lost)
         kind, index = where or (None, 0)
         real_open, real_close, real_memfd = os.open, os.close, _wire_rs._memfd_create
         counts = {"line": 0, "after-close": 0}
@@ -208,15 +215,36 @@ class _Descriptors:
             due("after-close", ("close", fd))
 
         def line(frame, event, arg):
-            if event == "line" and frame.f_lineno not in _WITH_LINES:
+            if event == "line" and not (frame.f_globals is vars(_wire_rs) and frame.f_lineno in _WITH_LINES):
                 due("line", (frame.f_code.co_name, frame.f_lineno))
             return line
 
+        scopes = [vars(module) for module in traced]
+
+        inner_dlopen, inner_dlclose = _wire_rs.ctypes.CDLL, _wire_rs._dlclose
+
+        def dlopen(path, *args, **kwargs):
+            fd = int(path.removeprefix("/proc/self/fd/"))
+            self.handles[fd] = None  # from here a library may be mapped from fd
+            try:
+                lib = inner_dlopen(path, *args, **kwargs)
+            except OSError:
+                del self.handles[fd]  # dlopen failed in C: nothing mapped
+                raise
+            self.handles[fd] = lib._handle
+            return lib
+
+        def dlclose(handle):
+            inner_dlclose(handle)
+            self.unloaded.add(handle)
+
+        patch.setattr(_wire_rs.ctypes, "CDLL", dlopen)
+        patch.setattr(_wire_rs, "_dlclose", dlclose)
         patch.setattr(_wire_rs.os, "open", lambda *args, **kwargs: opened(real_open(*args, **kwargs)))
         patch.setattr(_wire_rs, "_memfd_create", memfd)
         patch.setattr(_wire_rs.os, "close", closing)
-        self.tracer = (lambda frame, event, arg: line if frame.f_globals is vars(_wire_rs) else None) \
-            if kind == "line" else None
+        self.tracer = (lambda frame, event, arg: line if any(frame.f_globals is scope for scope in scopes)
+                       else None) if kind == "line" else None
 
     def load(self, path, pin):
         previous = sys.gettrace()
@@ -226,29 +254,34 @@ class _Descriptors:
         finally:
             sys.settrace(previous)
 
-    def faults(self, kept):
+    def faults(self, kept, strict=True):
         """Every broken ownership rule after a load, empty when there is none.
 
-        Replaying the log: no descriptor is opened while open or closed while closed;
-        the ones left open are exactly the memfds the load added to ``_SEALED``, and they
-        are really open; and every memfd a library is still loaded under is one of them.
+        Replaying the log: no descriptor is opened while open or closed while closed; the
+        memfds the load kept are really open; every memfd a library may still be mapped
+        from -- by the logged dlopen and dlclose, and by ``RTLD_NOLOAD`` -- is one of them;
+        and, when ``strict``, nothing else is left open.
         """
         faults, live = [], set()
         for event, fd in self.events:
             if (event == "open") == (fd in live):
                 faults.append(f"{event} {fd} twice")
             (live.add if event == "open" else live.discard)(fd)
-        held = _wire_rs._SEALED[kept:]
-        if sorted(live) != sorted(held):
-            faults.append(f"left open {sorted(live)}, kept in _SEALED {held}")
+        held = _kept_since(kept)
+        if strict and sorted(live) != sorted(held):
+            faults.append(f"left open {sorted(live)}, kept {held}")
         for fd in held:
             try:
                 os.fstat(fd)
             except OSError:
                 faults.append(f"kept {fd} is closed")
-        faults += [f"memfd {fd} closed under a loaded library" for fd in self.memfds
-                   if fd not in held and _mapped(fd)]
+        faults += [f"memfd {fd} may be mapped but is not kept" for fd in self.memfds
+                   if fd not in held and (self.mapped(fd) or _mapped(fd))]
         return faults
+
+    def mapped(self, fd):
+        """Whether a library may still be mapped from ``fd``: dlopen ran on it and no dlclose returned."""
+        return fd in self.handles and (self.handles[fd] is None or self.handles[fd] not in self.unloaded)
 
 
 def _libm_bytes():
@@ -277,16 +310,16 @@ def libm(tmp_path):
     return str(path), _pin_of(path)
 
 
-def _sweep(monkeypatch, path, pin, kind):
+def _sweep(monkeypatch, path, pin, kind, traced=(_wire_rs,), strict=True):
     """Inject one interrupt at every point of ``kind`` until a load runs to its own end.
 
     Returns the number of points and every broken ownership rule, by injection point.
     """
     points, faults = 0, []
     for index in range(1, 4096):
-        kept = len(_wire_rs._SEALED)
+        kept = len(_wire_rs._sealed_fds())
         with monkeypatch.context() as patch:
-            descriptors = _Descriptors(patch, (kind, index))
+            descriptors = _Descriptors(patch, (kind, index), traced)
             try:
                 descriptors.load(path, pin)
             except KeyboardInterrupt:
@@ -294,7 +327,7 @@ def _sweep(monkeypatch, path, pin, kind):
                 points += 1
             except _wire_rs.WireEngineError:
                 assert not descriptors.fired
-        faults += [(descriptors.at, fault) for fault in descriptors.faults(kept)]
+        faults += [(descriptors.at, fault) for fault in descriptors.faults(kept, strict)]
         if not descriptors.fired:
             return points, faults
     pytest.fail("no load ran to its end")
@@ -315,6 +348,18 @@ def test_an_interrupt_anywhere_leaks_and_double_closes_nothing(fresh, tmp_path, 
         assert points > 4 * len(str(lib).split("/"))
 
 
+def test_an_interrupt_inside_exitstack_never_leaves_a_loaded_library_unkept(fresh, tmp_path, monkeypatch):
+    """A load that succeeds, with ``contextlib``'s own lines traced, ``ExitStack.__exit__`` included."""
+    lib = tmp_path / "lib.so"
+    lib.write_bytes(b"pinned bytes")
+    monkeypatch.setattr(_wire_rs.ctypes, "CDLL",
+                        lambda path: _stub(twr_abi_version=_wire_rs.ABI_VERSION, twr_scale_classes=0))
+    points, faults = _sweep(monkeypatch, str(lib), _pin_of(lib), "line", traced=(_wire_rs, contextlib),
+                            strict=False)
+    assert faults == []
+    assert points > 0
+
+
 def test_an_interrupt_anywhere_in_a_real_failed_load_never_closes_a_mapped_memfd(fresh, libm, monkeypatch):
     """A real dlopen and dlclose of a library that fails validation, interrupted at every line."""
     monkeypatch.setattr(_wire_rs, "_dlclose", _ctypes.dlclose)
@@ -323,9 +368,21 @@ def test_an_interrupt_anywhere_in_a_real_failed_load_never_closes_a_mapped_memfd
     assert points > 0
 
 
+def test_an_interrupt_inside_exitstack_never_leaves_a_mapped_memfd_unkept(fresh, libm, monkeypatch):
+    """The same sweep with ``contextlib``'s own lines traced too, ``ExitStack.__exit__`` included.
+
+    An interrupt inside a cleanup can leave a directory descriptor open, which no Python
+    construct prevents; it must never close, or fail to keep, a memfd a library is mapped from.
+    """
+    monkeypatch.setattr(_wire_rs, "_dlclose", _ctypes.dlclose)
+    points, faults = _sweep(monkeypatch, *libm, "line", traced=(_wire_rs, contextlib), strict=False)
+    assert faults == []
+    assert points > 0
+
+
 def _load_once(monkeypatch, path, pin, raises, match=None):
-    """One logged load that must raise ``raises``; its log, and the ``_SEALED`` length before it."""
-    kept = len(_wire_rs._SEALED)
+    """One logged load that must raise ``raises``; its log, and the kept memfds length before it."""
+    kept = len(_wire_rs._sealed_fds())
     with monkeypatch.context() as patch:
         descriptors = _Descriptors(patch)
         with pytest.raises(raises, match=match):
@@ -339,7 +396,7 @@ def test_a_real_library_that_fails_validation_is_unloaded_then_its_memfd_closed(
     descriptors, kept = _load_once(monkeypatch, *libm, _wire_rs.WireEngineError, "lacks a tessera-wire-rs symbol")
     [memfd] = descriptors.memfds
     assert not _mapped(memfd)
-    assert _wire_rs._SEALED[kept:] == []
+    assert _kept_since(kept) == []
     with pytest.raises(OSError) as closed:
         os.fstat(memfd)
     assert closed.value.errno == errno.EBADF
@@ -354,7 +411,7 @@ def test_bytes_dlopen_refuses_close_their_memfd_and_keep_nothing(fresh, tmp_path
     descriptors, kept = _load_once(monkeypatch, str(lib), _pin_of(lib), _wire_rs.WireEngineError,
                                    "verified bytes do not load")
     [memfd] = descriptors.memfds
-    assert _wire_rs._SEALED[kept:] == []
+    assert _kept_since(kept) == []
     with pytest.raises(OSError) as closed:
         os.fstat(memfd)
     assert closed.value.errno == errno.EBADF
@@ -373,7 +430,7 @@ def test_an_interrupt_inside_dlopen_keeps_the_mapped_memfd(fresh, libm, monkeypa
         descriptors, kept = _load_once(patch, *libm, KeyboardInterrupt)
     [memfd] = descriptors.memfds
     assert _mapped(memfd)
-    assert _wire_rs._SEALED[kept:] == [memfd]
+    assert _kept_since(kept) == [memfd]
     monkeypatch.setattr(_wire_rs, "_dlclose", _ctypes.dlclose)
     again, _ = _load_once(monkeypatch, *libm, _wire_rs.WireEngineError, "lacks a tessera-wire-rs symbol")
     assert again.memfds != [memfd]
@@ -392,7 +449,7 @@ def test_an_interrupted_unload_keeps_the_memfd(fresh, libm, monkeypatch, unloade
     monkeypatch.setattr(_wire_rs, "_dlclose", interrupted)
     descriptors, kept = _load_once(monkeypatch, *libm, KeyboardInterrupt)
     [memfd] = descriptors.memfds
-    assert _wire_rs._SEALED[kept:] == [memfd]
+    assert _kept_since(kept) == [memfd]
     os.fstat(memfd)
     assert _mapped(memfd) is not unloaded
 
@@ -411,7 +468,7 @@ def test_a_read_fault_is_a_wire_engine_error_and_closes_the_file(fresh, tmp_path
         patch.setattr(_wire_rs.os, call, fault)
         with pytest.raises(_wire_rs.WireEngineError, match="cannot read: .*injected fault"):
             _wire_rs.load(str(lib), pin)
-    assert descriptors.events and descriptors.faults(len(_wire_rs._SEALED)) == []
+    assert descriptors.events and descriptors.faults(len(_wire_rs._sealed_fds())) == []
 
 
 def test_an_embedded_nul_is_refused_by_name(tmp_path):
@@ -441,7 +498,7 @@ def test_dlopen_maps_a_sealed_copy_of_the_verified_bytes(fresh, tmp_path, monkey
     monkeypatch.setattr(_wire_rs.ctypes, "CDLL", cdll)
     _wire_rs.load(str(lib), _pin_of(lib))
     assert seen == [(0x1 | 0x2 | 0x4 | 0x8, b"pinned bytes")]  # SEAL, SHRINK, GROW, WRITE
-    assert os.fstat(_wire_rs._SEALED[-1]).st_size == len(b"pinned bytes")
+    assert os.fstat(_wire_rs._sealed_fds()[-1]).st_size == len(b"pinned bytes")
 
 
 @pytest.mark.parametrize(
@@ -456,7 +513,7 @@ def test_a_library_that_fails_validation_is_unloaded_and_its_memfd_closed(fresh,
                                                                          symbols, message):
     lib = tmp_path / "lib.so"
     lib.write_bytes(b"pinned bytes")
-    events, kept = [], list(_wire_rs._SEALED)
+    events, kept = [], _wire_rs._sealed_fds()
     stub = _stub(**symbols)
 
     def cdll(path):
@@ -477,7 +534,7 @@ def test_a_library_that_fails_validation_is_unloaded_and_its_memfd_closed(fresh,
             _wire_rs.load(str(lib), _pin_of(lib))
     memfd = next(fd for event, fd in events if event == "dlopen")
     assert events[-2:] == [("dlclose", stub._handle), ("close", memfd)]
-    assert _wire_rs._SEALED == kept
+    assert _wire_rs._sealed_fds() == kept
     with pytest.raises(OSError) as closed:
         os.fstat(memfd)
     assert closed.value.errno == errno.EBADF

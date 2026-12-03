@@ -53,7 +53,8 @@ import threading
 from _ctypes import dlclose as _dlclose
 from collections import deque
 from contextlib import ExitStack
-from itertools import compress, islice
+from itertools import compress
+from operator import itemgetter
 
 from . import scale_codec
 
@@ -73,8 +74,16 @@ SCALE_WORDS = 1 << 16
 _SEEN: "tuple | None" = None
 _LOADED: "dict[tuple[str, str], ctypes.CDLL]" = {}
 _LOCK = threading.Lock()
-#: Sealed memfds holding every library loaded so far; append-only, never closed.
-_SEALED: "list[int]" = []
+#: One ``(memfd, state)`` slot per load, registered before its memfd exists.  ``state``
+#: reads ``[1, 0]`` (close the memfd at exit) or ``[0, 1]`` (keep it, never closed), and
+#: one C call, ``state.reverse()``, flips it -- so a memfd is recorded as kept in the same
+#: step that stops it closing, with no callback that an interrupt could skip.
+_SEALED_SLOTS: "list[tuple[list[int], list[int]]]" = []
+
+
+def _sealed_fds() -> "tuple[int, ...]":
+    """The memfds kept for the life of the process: every library mapped so far was mapped from one."""
+    return tuple(memfd[0] for memfd, state in _SEALED_SLOTS if memfd and state[1])
 # linux/memfd.h and linux/fcntl.h: CPython builds can lack os.memfd_create and every seal name.
 _MFD_FLAGS = 0x1 | 0x2  # MFD_CLOEXEC | MFD_ALLOW_SEALING
 _F_ADD_SEALS = 1033
@@ -142,8 +151,8 @@ def load(path: str, pin: str) -> ctypes.CDLL:
     The path is opened one component at a time without following a link.
     Every descriptor is owned by an ``ExitStack`` from before it exists
     (``_open_owned``), so an exception at any line -- an interrupt included --
-    leaves nothing open and nothing closed twice.  The memfd is kept, in
-    ``_SEALED``, whenever a library may be mapped from it, and closed otherwise.
+    leaves nothing open and nothing closed twice.  The memfd is kept
+    (``_sealed_fds``) whenever a library may be mapped from it, and closed otherwise.
     """
     parts = path.split("/")[1:]  # a leading "//" leaves an empty first part, refused below
     if "\x00" in path or not path.startswith("/") or any(p in ("", ".", "..") for p in parts):
@@ -169,16 +178,18 @@ def load(path: str, pin: str) -> ctypes.CDLL:
     digest = hashlib.sha256(data).hexdigest()
     if not hmac.compare_digest(digest, pin):
         raise WireEngineError(f"TESSERA_WIRE_RS_LIB={path} hashes to {digest}, not the pinned {pin}")
-    # Who owns the memfd at exit is one list, flipped by one C call (state.reverse()):
-    # [1, 0] closes it, [0, 1] keeps it in _SEALED.  It flips to "keep" just before
-    # dlopen, because from then on a library may be mapped under "/proc/self/fd/N", and
-    # glibc would answer a later dlopen of a reused N by name; it flips back only after
-    # dlopen failed in C, or after dlclose returned.
+    # Who owns the memfd is its slot's state, flipped by one C call (state.reverse()):
+    # [1, 0] closes it at exit, [0, 1] keeps it.  It flips to "keep" just before dlopen,
+    # because from then on a library may be mapped under "/proc/self/fd/N", and glibc
+    # would answer a later dlopen of a reused N by name; it flips back only after dlopen
+    # failed in C, or after dlclose returned.
     memfd: "list[int]" = []
     state = [1, 0]
+    # Forget the slots whose memfd was closed, in C: slot[1][1] is the "keep" flag.
+    _SEALED_SLOTS[:] = compress(_SEALED_SLOTS, map(itemgetter(1), map(itemgetter(1), _SEALED_SLOTS)))
+    _SEALED_SLOTS.append((memfd, state))
     try:
         with ExitStack() as owner:
-            owner.callback(deque, map(_SEALED.append, compress(memfd, islice(state, 1, 2))), 0)
             owner.callback(deque, map(os.close, filter((0).__le__, compress(memfd, state))), 0)
             memfd.append(_memfd_create(b"tessera-wire-rs", _MFD_FLAGS))
             if memfd[0] < 0:
@@ -200,7 +211,7 @@ def _dlopen_checked(path: str, sealed: int, state: "list[int]") -> ctypes.CDLL:
 
     ``state`` is ``load``'s owner flag, already at "keep".  It flips back to "close"
     only when nothing is mapped: dlopen failed in C, or dlclose returned.  An interrupt
-    anywhere else leaves the memfd open and in ``_SEALED``, never closed under a
+    anywhere else leaves the memfd open and kept, never closed under a
     library still loaded by its name.
     """
     try:
