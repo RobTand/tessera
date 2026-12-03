@@ -217,3 +217,38 @@ def test_routing_copy_preserves_subclass_slots(restore):
     assert restored.marker == ["slot state"]
     assert restored._paired_lock is not routing._paired_lock
     assert restored._paired_items.tolist() == [[0, 0, 16], [0, 16, 32], [0, 32, 33]]
+
+
+def test_library_build_policy(monkeypatch, tmp_path):
+    from torch.utils import cpp_extension
+    from tessera import sm86_regdirect as rd
+
+    name = "tessera_sm86_regdirect_sm_86"
+
+    class LoaderCalled(Exception):
+        pass
+
+    def load(module, *args, **kwargs):
+        assert module == name
+        raise LoaderCalled
+
+    rd._library.cache_clear()
+    try:
+        monkeypatch.delenv("TESSERA_LOAD_BUILT", raising=False)
+        monkeypatch.setenv("TORCH_EXTENSIONS_DIR", str(tmp_path / "jit"))
+        monkeypatch.setattr(rd, "ensure_toolchain_on_path", lambda torch: None)
+        monkeypatch.setattr(cpp_extension, "load", load)
+        with pytest.raises(LoaderCalled):
+            rd._library("sm_86")
+
+        retained = tmp_path / "retained"
+        monkeypatch.setenv("TESSERA_LOAD_BUILT", str(retained))
+        monkeypatch.setenv("TORCH_EXTENSIONS_DIR", str(retained))
+        monkeypatch.setattr(cpp_extension, "_get_build_directory",
+                            lambda *a, **kw: pytest.fail("sm86 requested a retained build directory"))
+        monkeypatch.setattr(cpp_extension, "load", lambda *a, **kw: pytest.fail("sm86 started a retained build"))
+        with pytest.raises(RuntimeError, match=f"^{name}: TESSERA_LOAD_BUILT has no retained loader for this library$"):
+            rd._library("sm_86")
+        assert not retained.exists()
+    finally:
+        rd._library.cache_clear()
