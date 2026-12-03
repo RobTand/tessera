@@ -80,6 +80,7 @@ import torch
 from . import window_geometry
 from .alphabet import require_hardware_byte_grid
 from .errors import GrammarError
+from .kernel_buffers import require_kernel_buffers
 from .kernel_roster import SUPPORTED_RATES, WINDOW_BITS_SUPPORTED, WINDOW_GEMV_SOURCE
 
 __all__ = [
@@ -1136,6 +1137,8 @@ def _gemv_concrete(x: torch.Tensor, words: torch.Tensor, items_1: torch.Tensor, 
     inside torch, and a cache here would have to be invalidated -- and would
     read a device that is no longer the one in front of it.
     """
+    require_kernel_buffers(dict(x=x, words=words, items_1=items_1, items_4=items_4,
+                                perm=perm, table=table, scale=scale), out=out)
     M, K = x.shape
     mt = tile_for_budget(_m_tile(M), device_shared_mem_per_block(x.device.index),
                          table_dtype=table.dtype, window_bits=window_bits,
