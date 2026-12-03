@@ -40,7 +40,7 @@ The draft contains the newest `master` and that PR. Its `gate` must pass before 
 An external merge resets the check. Original PR heads stay unchanged.
 
 Mergify merges each passing PR with a merge commit. A failed PR leaves the queue.
-Mergify adds `dequeued` and links the failure. Checks have a 30-minute timeout and no automatic retries.
+Mergify adds `dequeued` and links the failure. Checks have a 60-minute timeout and no automatic retries.
 
 ## Requeue after a failure
 

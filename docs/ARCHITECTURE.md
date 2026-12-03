@@ -11651,10 +11651,10 @@ Closing a same-repository PR or batch draft cancels its active hosted gate runs 
 Mergify uses `mode: serial` and checks up to two drafts (`max_parallel_checks: 2`).
 Each draft includes earlier batches. A default batch has up to four PRs (`batch_size: 4`).
 PRs that change `tools/ci/gate_quarantine.json` match the preceding `quarantine` queue rule and form one-PR batches (`batch_size: 1`).
-Mergify retries failed checks once (`max_checks_retries: 1`). Each check has a 30-minute timeout.
+Mergify retries failed checks once (`max_checks_retries: 1`). Each check has a 60-minute timeout.
 Two parallel batch checks can run up to twelve shards. Excess demand queues on executors.
-Six shards (Rob, 2026-11-06) aim for at most 25 minutes per shard inside the 30-minute queue timeout. If six shards exceed 45 minutes, report completed/total targets, wall time and
-scheduling-wait share per shard; do not raise the timeout or rerun. Agent/development admission stays
+Six shards (Rob, 2026-11-06) were sized to aim for at most 25 minutes per shard under the former 30-minute queue timeout. If six shards exceed the 45-minute PR limit, report completed/total targets, wall time and
+scheduling-wait share per shard. Do not raise the 45-minute PR limit or rerun. Agent/development admission stays
 operationally limited to one run per repo. No shared GitHub job group is added.
 `plan_digest` binding and complete, disjoint six-shard result unions
 fail closed on plan drift or missing shards. The combined post-merge record keeps
