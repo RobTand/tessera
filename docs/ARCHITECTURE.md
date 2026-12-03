@@ -800,18 +800,17 @@ At L14, forward requests 16,384 or 32,768 dynamic LDS bytes on `gfx1201` and 32,
 DUMP uses the original byte tables on both targets. The K loop has no workgroup barriers.
 Adjacent blocks share the N tiles of one expert's M tile. Each block reads its table once, 16 bytes per thread per iteration.
 
-Dense down uses 16, 32 or 64 activation rows per tile. Dense gate/up uses 16 or 32.
-Each wave decodes a weight fragment once for all the activation rows in its tile.
-Routed down can also use 64 rows. Routed gate/up can use 32.
+Single-term down uses 16, 32, or 64 activation rows per tile. Single-term gate/up uses 16 or 32.
+Paired down uses 8, 16, or 32 activation rows per tile. Paired gate/up uses 8 or 16.
+Each wave decodes one weight fragment for all the activation rows in its tile.
 For more than 16 routes, eager routing reads the largest expert count once when it constructs the route table.
-It widens the tile only if an expert needs another 16- or 32-row tile. Forward reuses this choice.
 Graph capture uses the average expert count to keep the launch width fixed across replays.
-The kernel skips activation loads and WMMA for empty 16-row subtiles.
+The projection and term count select the width from that table. The kernel skips empty WMMA subtiles.
 It dispatches once per contiguous rate run. Each half-wave reads one 16-byte seed vector at a common address.
 The lane's shift discards seed bits outside the window.
 At R4, three 16-lane shifts build the histories for all eight columns. Within each R4 run, forward prefetches the next group's wire and activations.
-The 64-row `gfx1151` tile prefetches the first 16 activation rows and loads the other live subtiles at WMMA.
-The 16-row R4 kernel uses streaming wire loads on `gfx1201` and cached wire loads on `gfx1151`.
+A four-subtile `gfx1151` tile prefetches the first subtile and loads the other live subtiles at WMMA.
+The one-subtile R4 kernel uses streaming wire loads on `gfx1201` and cached wire loads on `gfx1151`.
 
 The kernels compile in WGP mode (no `-mcumode`) and use zero static LDS.
 All three standalone RDNA register-direct kernels (W4A8, W4A16 and W4A4) use `rdna_regdirect_common.cuh` for Split-K planning and dispatch.
@@ -827,12 +826,12 @@ W4A16 sets `cap = max(workgroups / splits, items)`.
 It plans one block per tile for dense grids with `tiles < 2 * cap` and for routed or DUMP grids with `tiles < cap`.
 Other W4A16 grids use `cap` blocks.
 Both dense and routed launches select a power-of-two K-slice count via `choose_splits` subject to at least eight K groups per slice (`groups / splits >= 8`, up to `max_splits = 32`).
-`choose_splits` minimizes an exact integer-scaled objective in K-group units combining wave-quantized producer work `G * ceil(T * s / C) / s`, LDS-scaled per-wave LUT copy/barrier/epilogue overhead `c_wave * ceil(T * s / C)` (`c_wave = 4 + lds_bytes / 4096`), the reducer launch floor `c_launch / P` (`c_launch = 4`), and cache-aware partial write+read traffic `partial_width * (mult / rho_den) * (ntiles * routes * s) / W`, where `partial_width` is `1` for 4 B FP32 partials and `2` for 8 B paired `float2` partials (governed by `split_uses_paired_partials` and passed through `make_split_cost_spec` across host `launch_shape`, `kernel`, `kernel_residual`, `reduce_splits`, and `reduce_splits_paired`).
+`choose_splits` minimizes an exact integer-scaled objective in K-group units combining wave-quantized producer work `G * ceil(T * s / C) / s`, LDS-scaled per-wave LUT copy/barrier/epilogue overhead `c_wave * ceil(T * s / C)` (`c_wave = 4 + lds_bytes / 4096`), the reducer launch floor `c_launch / P` (`c_launch = 4`), and cache-aware partial write+read traffic `partial_width * (mult / rho_den) * (ntiles * routes * s) / W`, where `partial_width` is `1` for 4 B FP32 partials and `2` for 8 B paired `float2` partials (set by `make_split_cost_spec` from the selected term count).
 When the partial buffer `4 * partial_width * s * P * routes * rows` fits in the last-level cache working-set budget (default `1.5 MiB` per WGP: `30 MiB` inside the `32 MiB` MALL on 20-WGP `gfx1151`, `48 MiB` inside the `64 MiB` Infinity Cache on 32-WGP `gfx1201`), partials use `mult = 1` and `rho_den = partial_cost_den(gfx11)` (`12` on `gfx1151`, `6` on `gfx1201`); overflowing that budget applies `dram_mult = 4`. The fitted constants (`rho_den`, `c_wave`, `c_launch`, `dram_mult`, `cache_bytes`, `max_splits`) and their dual-silicon calibration and large-M ABBA sweeps are recorded in [RDNA Split-K Cost Model Measurements](measurements/2026-12-02-rdna-splitk-cost-model.md).
 Across dense batches (`M = 1..512`) and routed batches, the Wave 6 planner avoids overshooting resident capacity into an unimproved partial wave and unlocks cache-resident Split-K and wave-tail splitting when output tiles divide resident capacity unevenly: against pre-Wave-6 `master`, the 58-case single-term W4A8 A/B (`M = 1..128`, prior to adding `partial_width`) measured `1.0808×` speedup geomean (`+2.54%` GFLOP/J) on `gfx1201` and `1.0318×` speedup geomean (`+1.56%` GFLOP/J) on `gfx1151`, the 8-case large-M ABBA sweep (`M = 192..512`) measured `1.085×` speedup geomean on `gfx1201` and `1.029×` on `gfx1151` (with two remaining large-M outliers recorded in the measurement doc), and paired `partial_width = 2` pricing is supported by `1.080×` on `gfx1151` `2t/gu/L14/M8`.
 The Wave 6 measurements used the earlier W4A8 grid rule.
 Routed launches (`choose_splits<true>`) return `1` whenever `tiles >= capacity` both because heterogeneous routed experts already fill every WGP and because `tiles < capacity` bounds `waves <= s <= 64`, enabling an exact division-free doubling recurrence so `choose_splits<true>` (called via `routed_live_splits`) emits no integer division instructions (the no-division guarantee is scoped to `choose_splits<true>` / `routed_live_splits`, not `tile_range` or the split reducers).
-When all routes fit one M tile (`routes <= bm`), the host reserves slices using the single-expert minimum tile count and both the projection (`kernel`, `kernel_residual`) and reduction (`reduce_splits`, `reduce_splits_paired`) kernels invoke `routed_live_splits` (guarded by `splits > 1` so single-slice routed launches skip the collapse path) on the live expert prefix bounded by the planned reservation; for `routes > bm`, the host plans on the upper tile bound and device kernels still collapse from the live prefix.
+When all routes fit one M tile (`routes <= bm`), the host reserves slices using the single-expert minimum tile count and both the projection (`kernel`, `kernel_paired`) and reduction (`reduce_splits`, `reduce_splits_paired`) kernels invoke `routed_live_splits` (guarded by `splits > 1` so single-slice routed launches skip the collapse path) on the live expert prefix bounded by the planned reservation; for `routes > bm`, the host plans on the upper tile bound and device kernels still collapse from the live prefix.
 The expert spread of other tokens in the batch, or a different device, can change one token's BF16 output.
 A single live slice writes the output directly. With multiple slices, a second kernel sums FP32 partials in order before scales, SwiGLU and BF16 rounding.
 The single-term reducer processes four adjacent columns together when the row width (`% 4`), output alignment (8 B), and partial-buffer alignment (16 B) permit it (`reducer_vec_width`); the paired reducer vectorizes four adjacent columns when the row width (`% 4`) and output alignment (8 B) permit it, while paired split launches require 8 B (`alignof(float2)`) partial-buffer alignment.
@@ -851,15 +850,22 @@ Isolated products, positive inputs, DUMP and ordered route sums require bit pari
 `token_sum_shared` rounds the ordered route sum to BF16 before adding the shared expert. `dump` decodes each expert independently.
 `forward` also accepts optional paired residual inputs `x_lo` and `a_scale_lo` (tracking issue https://github.com/RobTand/tessera/issues/1995).
 Python fails closed before extension build or launch if only one of the pair is supplied, if `x_lo` does not match the shape, dtype, device and contiguity of `x`, or if `a_scale_lo` and `a_scale` are not matching contiguous FP32 `[rows]` or `[rows, 1]` tensors on `x.device`; C++ additionally checks that `x_lo` and `a_scale_lo` match `x` and `a_scale` in shape, dtype, device and contiguity with `a_scale.numel() == a_rows`.
-When `x_lo` and `a_scale_lo` are omitted, dispatch selects `kernel` (`kernel_impl<..., Residual=false>`) and `reduce_splits` with the same FP32 operation order as https://github.com/RobTand/tessera/pull/1960 (live `hipcc -O3` audits on `gfx1201` and `gfx1151` at `ae8d4977` confirmed `0/55` default-off symbol VGPR/SGPR/spill deltas).
-When the pair is supplied, any 16-row tile (`MT=1`) with one to eight remaining routes packs the high term into WMMA rows `0..7` and the residual term into idle rows `8..15` against the same decoded weight fragment; tiles with more than eight remaining routes and all wider tiles (`MT > 1`) fall back cleanly to the high term alone.
-The row+8 partner coordinate is owned by `WmmaLayout<11>` and `WmmaLayout<12>` in `src/tessera/serving/csrc/rdna_wmma.cuh` with compile-time `static_assert` proofs (`wmma_c_row8_partner`, `verify_row8_partner`, and `wmma_c_row8_partner_value`).
-Because residual activation depends on per-tile route occupancy (`<= 8` remaining routes in a 16-row tile), batch composition can change whether a token receives one or two activation terms; that occupancy-dependent precision property is `needs-decision` before any serving entry.
-For Split-K launches, one compile-time-proved predicate (`split_uses_paired_partials` in `src/tessera/serving/csrc/rdna_regdirect.cuh`, shared by host scratch allocation, kernel/reducer dispatch, `kernel_residual` writes, and `reduce_splits_paired` reads) governs paired `float2` scratch (`rows * 2` FP32 elements per slice, projection and route, checked for `alignof(float2)` alignment).
-Dense `MT=1` launches allocate paired partials iff `1 <= routes <= 8` (`available == routes` by construction); routed `MT=1` launches (`routed_bm == 16`) allocate paired partials across the launch whenever `x_lo` is supplied so Wave 4C routed Split-K can never overrun a single-width buffer when an expert tail tile has `<= 8` routes while total `routes > 8`, and `reduce_splits_paired` reconstructs each route's 16-row tile remaining count via `tile_available_for_pos` to match the kernel's per-tile residual decision.
+With one activation term, forward selects `kernel` and `reduce_splits`.
+With two terms, forward selects `kernel_paired` and `reduce_splits_paired`.
+Each WMMA subtile puts the high term in rows 0 through 7 and the low term in rows 8 through 15.
+Both terms use the same decoded weight fragment, including in expert tails and wider tiles.
+`WmmaLayout<11>` and `WmmaLayout<12>` define the row partner in `rdna_wmma.cuh`.
+The kernel reads the low term from the partner before it masks lanes for the output write.
+For paired Split-K, each slice stores a `float2` per projection, route, and output column.
+The reducer sums each term in slice order. The epilogue rounds the low-term product and the sum separately.
+It skips the low-term addition if both operands are finite and either operand is zero.
+
 The serving plugin has no entry for this kernel. Flux submits the CPU tests to BuildBuddy.
-`tests/csrc/check_rdna_regdirect.py` checks compiler resources on both targets (including all 50 default tile variants, 15 `kernel_residual` variants, and both single-width and paired Split-K reducers). Its device mode also checks the output on the selected GPU.
-`tests/csrc/check_rdna_regdirect_two_term.py` checks the optional two-term residual path and matched routed benchmark on an admitted ROCm device, enforcing strict bit-exact parity on `gfx1201`, applying the shared probe-derived one's-complement WMMA bound from `tests/csrc/test_rdna_regdirect.hip` on `gfx1151`, and reporting exact and banded comparisons separately.
+`tests/csrc/check_rdna_regdirect.py` checks 50 single-term and DUMP kernels, 35 paired kernels, and eight Split-K reducers.
+Its device mode checks the output on the selected GPU.
+`tests/csrc/check_rdna_regdirect_two_term.py` checks paired output across tile widths, graph capture, and row placement.
+The checker requires bit parity on `gfx1201` and uses the WMMA probe bound for signed cancellation on `gfx1151`.
+It reports exact and bounded comparisons separately and uses the native two-term quantizer for the routed benchmark.
 
 ## Standalone RDNA register-direct W4A4
 
@@ -11108,19 +11114,29 @@ code path, never gfx1151 numerics or any performance number.
 `src/tessera/serving/csrc/rdna_wmma.cuh`, `rdna_quant.cuh`, `rdna_quant.cu` and
 `src/tessera/rdna_quant.py` provide standalone Wave32 RDNA3.5 (`gfx1151`) and
 RDNA4 (`gfx1201`) WMMA/LDS primitives and activation quantizers
-(`fp8_per_token_dynamic`, `e2m1_group16_ue4m3_static`). The shared loader in
+(`fp8_per_token_dynamic`, `e2m1_group16_ue4m3_static`, `e4m3_per_row_unfloored_t2`). The shared loader in
 `rdna_quant.py` checks the build policy and `SUPPORTED_RDNA_ARCHS` before JIT.
 It stages the source and headers under the build lock. Torch hipifies these copies
 and keeps its build files for warm-cache loads. The installed files stay read-only.
 The quantizer uses HIP device attributes and the current PyTorch HIP stream.
 Its binding needs no hipBLASLt headers.
 
-The FP8 quantizer reads eight aligned inputs per lane and writes eight code bytes.
+`fp8_per_token_dynamic` reads eight aligned inputs per lane and writes eight code bytes.
 It keeps up to 8,192 inputs per row in registers. Longer rows make two passes.
 Offset rows and partial vectors use scalar accesses. Four adjacent lanes quantize each E2M1 group.
 Lane `t` reads bytes `8t` through `8t+7` from the wave base. A full wave writes 64 packed bytes.
 With a 128-byte-aligned base, the wave reads two 128-byte lines.
 A whole group per lane would space 16-byte loads 32 bytes apart and touch eight lines per instruction.
+
+`e4m3_per_row_unfloored_t2_packed` accepts contiguous BF16, FP16, and FP32 inputs.
+One HIP block quantizes each row twice. Each scale is the FP32 round-to-nearest value of `amax / 448`.
+The kernel converts the input directly when the scale rounds to zero, including signed zero.
+For the low term, the kernel subtracts the rounded FP32 high-term product in a separate FP32 operation.
+The kernel refuses nonfinite inputs or residuals. It applies a lazy negative view at load time.
+It caches up to 12,288 columns in 48 KiB of LDS. Wider rows use three passes.
+The packed form returns E4M3FN codes `[2, rows + pad, K]` and FP32 scales `[2, rows]`.
+The optional sentinel row contains zero codes in both terms.
+`e4m3_per_row_unfloored_t2` returns views of the two code planes and their scales.
 
 `tests/csrc/check_rdna_wmma_arith.py` hashes the HIP code object and checks its instructions, registers and spills.
 All 32 lanes consume the WMMA result before lane zero writes it. The checker rejects an EXEC mask before WMMA in instruction order.
