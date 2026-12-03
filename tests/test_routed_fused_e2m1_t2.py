@@ -74,6 +74,12 @@ def test_t2_entry_points():
     assert callable(window.dense_forward_quantized_t2)
 
 
+@pytest.mark.parametrize("gs", [0.0, 1.0])
+def test_prepare_dense_roles_t2_refuses_static_global(gs):
+    with pytest.raises(GrammarError, match="refuses static gs"):
+        window.prepare_dense_roles((), gs, two_term_act=True)
+
+
 @pytest.fixture(scope="module")
 def valid_bundles():
     return _stack(448)[0]
