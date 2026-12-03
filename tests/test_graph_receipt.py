@@ -12,10 +12,26 @@ RELEASE_CC = {"mode": "NONE", "cudagraph_mode": "FULL_DECODE_ONLY"}
 
 
 def _arm(name="rGR", members=48, replays=1, class_replays=1, cc=None):
+    small = dict(mode="FULL", tokens=1, num_reqs=1, max_seq_len=2048,
+                 uniform_token_count=1, max_query_len=None, num_active_loras=0, num_ubatches=1)
+    large = dict(small, tokens=8, num_reqs=4, max_seq_len=8448, uniform_token_count=2)
+    owners = {
+        "ModelCudaGraphManager@a": dict(capture_complete=True, capture_error=None,
+                                       captured=[small, large], replay_failures=[],
+                                       replays=[dict(small, count=replays),
+                                                dict(large, count=class_replays)]),
+        "ModelCudaGraphManager@b": dict(capture_complete=True, capture_error=None,
+                                       captured=[small], replay_failures=[],
+                                       replays=[dict(small, count=1)]),
+    }
     return {
-        "name": name, "compilation_config": cc or dict(RELEASE_CC), "speculative_tokens": 0,
+        "name": name, "execution": "graph", "compilation_config": cc or dict(RELEASE_CC),
+        "dispatch_attempt": "a" * 32,
+        "speculative_tokens": 0,
         "max_model_len": 8448, "max_num_seqs": 8, "tensor_parallel_size": 1,
-        "graph": {"managers": {"ModelCudaGraphManager": {"captured_sizes": [1, 2, 4, 8],
+        "graph": {"processes": [dict(rank=0, emitter_rank=0, pid=1, final=True,
+                                     attempt="a" * 32, owner_evidence=owners)],
+                  "managers": {"ModelCudaGraphManager": {"captured_sizes": [1, 2, 4, 8],
                                                          "replayed_sizes": {"1": replays, "2": 3,
                                                                             "4": 2, "8": 1}}},
                   "classes": {"captured": {"ModelCudaGraphManager": {"2048": 4, "8448": 4}},
@@ -125,7 +141,76 @@ def test_a_malformed_receipt_is_refused_with_a_reason_not_an_exception(damage):
 def _tp2_arm(**over):
     arm = _arm(**over)
     arm["tensor_parallel_size"] = 2
+    processes = arm["graph"]["processes"]
+    processes.append(dict(copy.deepcopy(processes[0]), rank=1, emitter_rank=1))
     return arm
+
+
+@pytest.mark.parametrize("attack", [
+    "marginals-only", "missing-rank", "empty-rank", "wrong-rank", "wrong-owner",
+    "wrong-process", "duplicate-process", "wrong-bound", "wrong-requests", "wrong-query-len",
+    "failed-capture", "incomplete-capture", "failed-replay", "copied-rank", "unfinalized",
+    "graph-marked-eager", "eager-marked-graph", "stale-attempt", "missing-attempt",
+])
+def test_verify_requires_each_captured_tuple_in_its_own_history(attack):
+    receipt = _receipt(_tp2_arm(), fabric="socket")
+    serve = _serve(tensor_parallel_size=2, fabric="socket")
+    assert gr.verify(receipt, serve) is None
+    graph = receipt["arms"][0]["graph"]
+    first, second = graph["processes"]
+    owners = second["owner_evidence"]
+    owner = owners["ModelCudaGraphManager@a"]
+    if attack == "marginals-only":
+        del graph["processes"]
+    elif attack == "missing-rank":
+        graph["processes"].pop()
+    elif attack == "empty-rank":
+        owners.clear()
+    elif attack == "wrong-rank":
+        first["owner_evidence"]["ModelCudaGraphManager@a"]["replays"].append(owner["replays"].pop())
+    elif attack == "wrong-owner":
+        owners["ModelCudaGraphManager@b"]["replays"].append(owner["replays"].pop())
+    elif attack == "wrong-process":
+        another_owner = dict(owner, replays=list(owner["replays"]))
+        owner["replays"].pop()
+        graph["processes"].append(dict(second, pid=2, owner_evidence={
+            "ModelCudaGraphManager@a": another_owner}))
+    elif attack == "duplicate-process":
+        graph["processes"].append(copy.deepcopy(second))
+    elif attack == "wrong-bound":
+        owner["replays"][0]["max_seq_len"] = 8448
+    elif attack == "wrong-requests":
+        owner["replays"][0]["num_reqs"] = 2
+    elif attack == "wrong-query-len":
+        owner["replays"][0]["max_query_len"] = 4
+    elif attack == "failed-capture":
+        owner["capture_error"] = "capture failed"
+    elif attack == "incomplete-capture":
+        owner["capture_complete"] = False
+    elif attack == "copied-rank":
+        graph["processes"][1] = dict(first, rank=1)
+    elif attack == "unfinalized":
+        second["final"] = False
+    elif attack == "graph-marked-eager":
+        receipt["arms"][0]["execution"] = "eager"
+    elif attack == "eager-marked-graph":
+        receipt["eager_pool"][0]["execution"] = "graph"
+    elif attack == "stale-attempt":
+        second["attempt"] = "b" * 32
+    elif attack == "missing-attempt":
+        del receipt["arms"][0]["dispatch_attempt"]
+    else:
+        owner["replay_failures"].append(dict(owner["replays"].pop(), error="replay failed"))
+    assert gr.verify(receipt, serve) is not None
+
+
+@pytest.mark.parametrize("count", [float("nan"), float("inf"), -float("inf"), -1, 0, 1.5, True, "1"])
+def test_verify_rejects_invalid_replay_counters(count):
+    receipt = _receipt()
+    assert gr.verify(receipt, _serve()) is None
+    process = receipt["arms"][0]["graph"]["processes"][0]
+    process["owner_evidence"]["ModelCudaGraphManager@a"]["replays"][0]["count"] = count
+    assert gr.verify(receipt, _serve()) is not None
 
 
 def test_the_schema_is_v2_and_the_fabric_is_scope():

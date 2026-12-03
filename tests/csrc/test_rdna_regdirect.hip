@@ -6,9 +6,10 @@
 struct Bounds { float lo = INFINITY, hi = -INFINITY; };
 
 struct PairedCollapseCase {
-    static constexpr int window = 14, routes = 12;
+    static constexpr int window = 14;
     int projections, rows, capacity, planned, live, wgps;
     int groups = 32, items = 2;
+    int bm = 16, routes = 12, guard = 4;
 };
 
 static constexpr PairedCollapseCase paired_width_boundary(bool gfx11) {
@@ -17,27 +18,11 @@ static constexpr PairedCollapseCase paired_width_boundary(bool gfx11) {
     return {1, 132, 16, 4, 1, gfx11 ? 20 : 32, gfx11 ? 116 : 84, 3};
 }
 
-// probe_atoms checks two FP32 epsilons per unit of absolute product mass on the actual GPU.
-// A term traverses at most ceil(G/S) atoms and S-1 round-to-nearest FP32 adds.
+#include "rdna_wmma_bounds.h"
+
 static Bounds wmma_bounds(float dot, float mass, bool negative_zero, int k, int splits) {
-    if (!std::isfinite(dot) || !std::isfinite(mass)) return {dot, dot};
-    Bounds b{dot, dot};
-    if (mass > std::abs(dot)) {
-        int atoms = (k / 16 + splits - 1) / splits;
-        constexpr double atom_error = 2.0 * std::numeric_limits<float>::epsilon();
-        double t = atoms * atom_error + std::ldexp(double(splits - 1), -24);
-        // gamma bounds the product of the successive (1 + error) factors.
-        double radius = atoms == 1 && splits == 1 ? mass * t : mass * t / (1 - t);
-        double lo = dot - radius, hi = dot + radius;
-        b = {float(lo), float(hi)};
-        if (b.lo < lo) b.lo = std::nextafter(b.lo, dot);
-        if (b.hi > hi) b.hi = std::nextafter(b.hi, dot);
-    }
-    if (negative_zero && mass > 0) {
-        b.lo = std::nextafter(b.lo, -INFINITY);
-        b.hi = std::nextafter(b.hi, INFINITY);
-    }
-    return b;
+    auto bounds = rdna_wmma_bounds_one(dot, mass, negative_zero, k, splits);
+    return {bounds.lo, bounds.hi};
 }
 
 #ifndef __HIPCC__
@@ -46,7 +31,7 @@ static Bounds wmma_bounds(float dot, float mass, bool negative_zero, int k, int 
 #include <initializer_list>
 #include <vector>
 
-// The Python device fixtures use this same host oracle for their CPU window replay.
+// The register-direct FP8 Python fixtures load this export alongside rdna_launch_checks.
 extern "C" void rdna_wmma_bounds(size_t n, int k, int splits, const float* dot, const float* mass,
                                  const uint8_t* negative_zero, float* low, float* high) {
     for (size_t i = 0; i < n; ++i) {
@@ -103,6 +88,14 @@ extern "C" int rdna_launch_checks(char* out, size_t cap) {
             check_eq("dense_4096.splits", shape.splits, want_splits);
             check_eq("dense_4096.tiles", shape.tiles, 64 * ((m + 16 * mt - 1) / (16 * mt)));
             check_eq("dense_4096.blocks", shape.blocks, shape.tiles);
+        }
+    }
+    for (int p : {1, 2}) {
+        for (int m : {0, 1, 8, 9, 16, 17, 32, 33, 65}) {
+            int mt = m <= 8 ? 1 : (m <= 16 || p == 2 ? 2 : 4);
+            auto paired = launch_shape(67, m, 1, p, 7, 0, false, 128, 32, 1024, false, true);
+            check_eq("paired_dense.mt", paired.mt, mt);
+            check_eq("paired_dense.items", paired.items, (m + 8 * mt - 1) / (8 * mt));
         }
     }
     // Silicon-calibrated Split-K optima: LLC/DRAM rho_den (6 on gfx1201, 12 on gfx1151),
@@ -518,7 +511,7 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
     int peak = *std::max_element(offsets.begin(), offsets.end());
     int bm = E == 1 ? 0 : (peak > 32 && P == 1 ? 64 : peak > 16 ? 32 : 16);
     int workgroups;
-    auto entry = kernel_for(L, P, NT, m_tiles(routes, P, bm, dump_only), dump_only);
+    auto entry = kernel_for(L, P, NT, m_tiles_for(routes, P, bm, dump_only, false), dump_only);
     int bytes_per_block = lds_bytes(L, NT, gfx1151, dump_only);
     check(resident_workgroups(entry, processors, cu_lds, bytes_per_block, workgroups));
     auto shape = launch_shape(N, routes, E, P, G, bm, dump_only, budget ? budget : workgroups, processors,
@@ -711,37 +704,37 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
         equal("WMMA output and canaries", outputs[j], expected, banded ? &bounds[j] : nullptr);
 }
 
-// Live device test for paired kernel_residual + reduce_splits_paired routed Split-K collapse:
-// c.items == 2 uses expert counts [9, 0, 3, 0] (single-term fallback e0 + two-term active e2)
-// for planned=2->live=1 (zero partial writes) and planned=4->live=2 (slices 0..1 reduced,
-// slices 2..3 untouched NaN); c.items == 3 uses [9, 0, 2, 1] (single-term e0 + two-term e2, e3)
-// for the paired partial_width=1 vs 2 boundary (planned=4->live=1 when paired, live=4 if single).
+// Check live paired tiles, ordered Split-K reduction, and untouched inactive slices.
 static void exercise_paired_collapse(PairedCollapseCase c) {
-    constexpr int L = PairedCollapseCase::window, E = 4, M = 4, routes = PairedCollapseCase::routes;
-    constexpr int top = routes / M, guard = 4;
+    constexpr int L = PairedCollapseCase::window;
+    const int E = c.bm ? 4 : 1, top = c.bm ? 3 : 1;
+    const int routes = c.routes, M = routes / top, guard = c.guard;
     const int P = c.projections, N = c.rows, G = c.groups, budget = c.capacity, want_live = c.live;
     const int NT = P, T = (N + 63) / 64, K = 16 * G, size = 1 << L;
-    // c.items selects the routing table ([9, 0, 3, 0] for 2 live items; [9, 0, 2, 1] for 3).
-    std::vector<int> ids{0, 0, 2, 0, 0, 0, 0, 2, 0, 0, 0, 2};
-    if (c.items == 3) ids.back() = 3;
+    std::vector<int> ids(routes);
+    if (c.bm) {
+        ids[2] = ids[7] = ids.back() = 2;
+        if (c.bm == 16 && c.items == 3) ids.back() = 3;
+    }
     std::vector<int> sorted(routes), offsets(E + 1, 0), prefix(E + 1, 0);
     for (int id : ids) ++offsets[id + 1];
     std::iota(sorted.begin(), sorted.end(), 0);
     std::stable_sort(sorted.begin(), sorted.end(), [&](int i, int j) { return ids[i] < ids[j]; });
     for (int e = 0; e < E; ++e) {
-        prefix[e + 1] = prefix[e] + (offsets[e + 1] + 15) / 16;
+        if (c.bm) prefix[e + 1] = prefix[e] + (offsets[e + 1] + c.bm - 1) / c.bm;
         offsets[e + 1] += offsets[e];
     }
     int bytes_per_block = lds_bytes(L, NT, gfx1151, false);
-    auto shape = launch_shape(N, routes, E, P, G, 16, false, budget, c.wgps,
+    auto shape = launch_shape(N, routes, E, P, G, c.bm, false, budget, c.wgps,
                               bytes_per_block, gfx1151, true);
-    int live = choose_splits<true>(
-        int64_t(prefix.back()) * T,
+    const int items = c.bm ? prefix.back() : shape.items;
+    int live = c.bm ? choose_splits<true>(
+        int64_t(items) * T,
         make_split_cost_spec(G, P, N, routes, shape.wgps, shape.split_capacity, shape.splits,
-                             bytes_per_block, gfx1151, true));
-    if (prefix.back() != c.items || shape.splits != c.planned || live != want_live) {
+                             bytes_per_block, gfx1151, true)) : shape.splits;
+    if (items != c.items || shape.splits != c.planned || live != want_live) {
         std::fprintf(stderr, "paired collapse P=%d N=%d budget=%d got %d items and %d->%d splits, expected %d items and %d->%d splits\n",
-                     P, N, budget, prefix.back(), shape.splits, live, c.items, c.planned, want_live);
+                     P, N, budget, items, shape.splits, live, c.items, c.planned, want_live);
         std::exit(1);
     }
     std::mt19937 gen(4099 + 17 * P + N + budget);
@@ -794,7 +787,7 @@ static void exercise_paired_collapse(PairedCollapseCase c) {
     Buffer<uint8_t> tab(tables), ax(x), ax_lo(x_lo);
     Buffer<float> ws(scales), axs(as), axs_lo(as_lo), rw(weights);
     Buffer<int> off(offsets), sort(sorted), pre(prefix);
-    std::vector<uint16_t> expected(guard + routes * N + 1, 0xdead), expected_single = expected;
+    std::vector<uint16_t> expected(guard + routes * N + 1, 0xdead);
     Buffer<uint16_t> out(expected);
     size_t slice_floats = size_t(P) * routes * N * 2;
     Buffer<float> partials(std::vector<float>(size_t(shape.splits) * slice_floats, NAN));
@@ -803,8 +796,10 @@ static void exercise_paired_collapse(PairedCollapseCase c) {
     a.seeds = sd.ptr; a.tables = tab.ptr; a.w_scale = ws.ptr;
     a.a_scale = axs.ptr; a.a_scale_lo = axs_lo.ptr;
     a.x = ax.ptr; a.x_lo = ax_lo.ptr;
-    a.route_weight = P == 1 ? rw.ptr : nullptr;
-    a.offsets = off.ptr; a.sorted = sort.ptr; a.prefix = pre.ptr;
+    if (c.bm) {
+        a.route_weight = P == 1 ? rw.ptr : nullptr;
+        a.offsets = off.ptr; a.sorted = sort.ptr; a.prefix = pre.ptr;
+    }
     a.out = out.ptr + guard; a.partials = partials.ptr;
     a.experts = E; a.table_experts = E; a.rows = N; a.groups = G; a.window = L;
     a.routes = routes; a.top_k = top; a.a_row_mode = 0; a.limit = 7.f;
@@ -834,10 +829,9 @@ static void exercise_paired_collapse(PairedCollapseCase c) {
         exps = device_exp.read();
     }
     std::vector<Bounds> bounds(gfx1151 ? expected.size() : 0);
-    bool e2_diff = false;
     for (int pos = 0; pos < routes; ++pos) {
         int flat = sorted[pos], e = ids[flat], m = flat / top;
-        bool two_term = tile_uses_residual(true, 1, tile_available_for_pos(offsets[e], offsets[e + 1], pos));
+        bool route_changed = false;
         for (int n = 0; n < N; ++n) {
             float d_hi[2]{}, m_hi[2]{}, d_lo[2]{}, m_lo[2]{}, v[2]{}, v_s[2]{};
             bool nz_hi[2]{}, nz_lo[2]{};
@@ -851,31 +845,28 @@ static void exercise_paired_collapse(PairedCollapseCase c) {
                 }
                 float hi_term = d_hi[p] * as[m];
                 float comb = hi_term;
-                if (two_term && (as_lo[m] != 0.f || d_lo[p] != 0.f)) comb += d_lo[p] * as_lo[m];
+                if (d_lo[p] != 0.f) comb += d_lo[p] * as_lo[m];
                 float sc = scales[(e * P + p) * N + n];
                 v_s[p] = hi_term * sc;
                 v[p] = comb * sc;
             }
             auto finish = [&](float gate, float exp_gate, float up) {
-                if (P == 1) return bf16(gate * weights[pos]);
+                if (P == 1) return bf16(gate * (c.bm ? weights[pos] : 1.f));
                 gate = std::min(f32(bf16(gate)), a.limit);
                 up = std::clamp(f32(bf16(up)), -a.limit, a.limit);
                 return bf16((gate / (1.f + exps[bf16(exp_gate)])) * up);
             };
             int idx = guard + (P == 2 ? pos : flat) * N + n;
-            expected_single[idx] = finish(v_s[0], v_s[0], v_s[P - 1]);
             expected[idx] = finish(v[0], v[0], v[P - 1]);
-            if (e == 2 && got[idx] != expected_single[idx]) e2_diff = true;
+            route_changed |= got[idx] != finish(v_s[0], v_s[0], v_s[P - 1]);
             if (gfx1151 && got[idx] != expected[idx] && std::isfinite(f32(expected[idx]))) {
                 float ends[2][2]{};
                 for (int p = 0; p < P; ++p) {
                     auto bh = wmma_bounds(d_hi[p], m_hi[p], nz_hi[p], K, want_live);
                     float lo_c = bh.lo * as[m], hi_c = bh.hi * as[m];
-                    if (two_term) {
-                        auto bl = wmma_bounds(d_lo[p], m_lo[p], nz_lo[p], K, want_live);
-                        lo_c += bl.lo * as_lo[m];
-                        hi_c += bl.hi * as_lo[m];
-                    }
+                    auto bl = wmma_bounds(d_lo[p], m_lo[p], nz_lo[p], K, want_live);
+                    lo_c += bl.lo * as_lo[m];
+                    hi_c += bl.hi * as_lo[m];
                     float sc = scales[(e * P + p) * N + n];
                     ends[p][0] = lo_c * sc;
                     ends[p][1] = hi_c * sc;
@@ -887,12 +878,12 @@ static void exercise_paired_collapse(PairedCollapseCase c) {
                 }
             }
         }
+        if (!route_changed) {
+            std::fprintf(stderr, "paired P=%d bm=%d N=%d slices=%d left route %d unchanged\n", P, c.bm, N, want_live, pos);
+            std::exit(1);
+        }
     }
-    if (!e2_diff) {
-        std::fprintf(stderr, "paired collapse P=%d N=%d live=%d failed to change two-term expert 2\n", P, N, want_live);
-        std::exit(1);
-    }
-    equal("paired routed collapse output and canaries", got, expected, gfx1151 ? &bounds : nullptr);
+    equal("paired output and canaries", got, expected, gfx1151 ? &bounds : nullptr);
 }
 
 __global__ void expand_bytes(const uint32_t* bytes, uint64_t* result) {
@@ -1022,12 +1013,23 @@ int main() {
     exercise(14, 4, 1, 1, 20, 1, false, false, INFINITY, 32, 132, true, 4, true, 64, true);
     // L3: partials % 16 != 0 (8-byte aligned) with N % 4 == 0 and out % 8 == 0 forces reduce_splits<P, 1>.
     for (int p : {1, 2}) exercise(14, 1, p, 1, 1, 0, false, true, INFINITY, 65, 132, true, 4, false, 0, false, 2);
-    // M1: paired kernel_residual + reduce_splits_paired routed collapse (2->1 and 4->2) for V=4 and V=1.
+    // Routed MT=2 collapses 2->1 and 4->2. Width and output alignment both select the scalar reducer.
     for (int p : {1, 2}) {
         exercise_paired_collapse({p, 132, 6, 2, 1, processors});
         exercise_paired_collapse({p, 132, 12, 4, 2, processors});
         exercise_paired_collapse({p, 135, 12, 4, 2, processors});
+        exercise_paired_collapse({p, 132, 12, 4, 2, processors, 32, 2, 16, 12, 1});
+        for (int rows : {7, 13}) {
+            exercise_paired_collapse({p, 132, 128, 1, 1, processors, 7, 1, 0, rows});
+            exercise_paired_collapse({p, 132, 128, 4, 4, processors, 32, 1, 0, rows});
+        }
+        exercise_paired_collapse({p, 132, 128, 1, 1, processors, 7, 3, 8, 12});
+        exercise_paired_collapse({p, 132, 128, 4, 4, processors, 32, 3, 8, 12});
     }
+    exercise_paired_collapse({1, 132, 128, 1, 1, processors, 7, 2, 0, 33});
+    exercise_paired_collapse({1, 132, 128, 4, 4, processors, 32, 2, 0, 33});
+    exercise_paired_collapse({1, 132, 128, 1, 1, processors, 7, 3, 32, 36});
+    exercise_paired_collapse({1, 132, 128, 4, 4, processors, 32, 3, 32, 36});
     exercise_paired_collapse(paired_width_boundary(gfx1151));
     fp8_products();
     sums();

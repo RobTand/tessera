@@ -34,6 +34,8 @@ from __future__ import annotations
 import collections
 from typing import Any, Mapping
 
+from ..structure import STRUCTURE_EMBEDDING
+
 __all__ = [
     "CELL_AGREEMENT_SCHEMA",
     "LANE_ENGAGEMENT_SCHEMA",
@@ -51,15 +53,9 @@ __all__ = [
 #: Bumped when the block's shape changes.  A consumer keys on it.
 LANE_ENGAGEMENT_SCHEMA = "tessera.lane-engagement/1"
 
-#: A route record's ``kind`` (``telemetry.ROUTE_FIELDS``) -> the
-#: ``lane_eligibility`` STRUCTURE whose cells could cover it.  Two vocabularies
-#: for one thing, and the join between them belongs in exactly one place: the
-#: record says what the layer IS ("dense" | "moe"), a cell says what it covers
-#: ("dense" | "routed_moe"), and :func:`cell_launch_agreement` is keyed to one
-#: structure per block.  A kind absent from this map is covered by nothing --
-#: the conservative direction, since the alternative is a block reporting
-#: agreement for a launch nobody published.
-STRUCTURE_BY_RECORD_KIND = {"dense": "dense", "moe": "routed_moe"}
+#: Join a telemetry record to D41 cells for the same structure.
+#: An unknown kind has no qualifying cell.
+STRUCTURE_BY_RECORD_KIND = {"dense": "dense", "moe": "routed_moe", STRUCTURE_EMBEDDING: STRUCTURE_EMBEDDING}
 
 
 def decoder_histogram(records: Mapping[str, Mapping[str, Any]]) -> dict:
