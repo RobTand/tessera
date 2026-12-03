@@ -18,6 +18,10 @@ _EVIDENCE_INPUT = "//src/tessera:_dev/source_dependencies"
 _EVIDENCE_REASON = "The test runs tools/bazel/evidence.py, which imports tessera._dev.source_dependencies."
 
 TEST_INPUTS = {
+    "//tests:test_no_tautological_tests": struct(
+        data = ["//tests:files", "//tests:BUILD.bazel"],
+        reason = "The static guard uses the generated BUILD inventory to verify the Python files in runfiles.",
+    ),
     "//tests:test_activation_attestation": struct(
         data = ["//experiments:attest_activation_quantizer.py"],
         reason = "The historical activation receipt supplies the generator path that the test checks.",
