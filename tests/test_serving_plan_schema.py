@@ -182,7 +182,7 @@ def test_module_scheme_key_is_importable_from_the_package():
     grid, q256 = E4M3_GRID, 1024
     recipe = served_recipe(grid, q256, STRUCTURE_DENSE)
     assert module_scheme_key(grid, q256) == (
-        family_for(grid), grid.name, recipe.body.name, recipe.scale_plane.name)
+        family_for(grid), grid.name, recipe.body.name, recipe.scale_plane.name, "fp8_per_token_dynamic")
     assert family_for(grid) == "TESSERA_FP8"
 
 

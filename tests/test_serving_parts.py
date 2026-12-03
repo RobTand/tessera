@@ -12,6 +12,7 @@ import pytest
 
 from tessera import checkpoint_identity
 from tessera import serving_parts as parts
+from tessera.metadata import FP8_T2, NVFP4_T2
 
 
 from serving_parts_support import _fixture, _tensor_file, SHARD_A, SHARD_B
@@ -47,6 +48,15 @@ def _change(path, mutate):
     value = json.loads(manifest_path.read_text())
     mutate(value)
     manifest_path.write_text(json.dumps(value))
+
+
+def test_by_path_loader_names_missing_distribution(tmp_path):
+    path = tmp_path / "serving_parts.py"
+    path.write_bytes(Path(parts.__file__).read_bytes())
+    (tmp_path / "__init__.py").write_text('SUPPORTED_QUANT_METHODS = ("tessera",)')
+    spec = importlib.util.spec_from_file_location("by_path", path)
+    with pytest.raises(ImportError, match="DISTRIBUTION"):
+        spec.loader.exec_module(importlib.util.module_from_spec(spec))
 
 
 def test_serving_parts_loads_by_file_path(tmp_path, monkeypatch):
@@ -787,6 +797,44 @@ def test_native_routed_fused_table_and_unit_pricing_accept_l14():
     assert parts.routed_fused_unit_bytes(14, 256, family="TESSERA_NVFP4") == 32 + 16 * 4 + 4
 
 
+@pytest.mark.parametrize("tamper", [None, "method", "manifest", "plan", "group"])
+def test_part_activation_agrees_with_its_plan_and_method(tmp_path, tamper):
+    source, paths, plan = _moe_plan_parts(tmp_path)
+    stack = list(plan)[1]
+    for path in paths:
+        _change(path, lambda m: m["export_partition"]["identity"]["options"]["plan"][stack].update(
+            {} if tamper == "plan" else {"activation_contract": FP8_T2}))
+    path = paths[1]
+    config_path = path / "tessera_part_config.json"
+    config = json.loads(config_path.read_text())
+    qconfig = config["quantization_config"]
+    qconfig["config_groups"]["stack1"]["scheme"]["activation_contract"] = FP8_T2
+    if tamper == "group":
+        qconfig["config_groups"]["stack1"]["scheme"]["groups"]["w2"]["activation_contract"] = "fp8_per_token_dynamic"
+    if tamper != "method":
+        qconfig["quant_method"] = "tessera_activation_v1"
+    config_path.write_text(json.dumps(config))
+    if tamper != "manifest":
+        _change(path, lambda m: m["modules"][stack].update(activation_contract=FP8_T2))
+    out = tmp_path / "merged"
+    if tamper:
+        reason = {"method": "activation_contract selections require quant_method 'tessera_activation_v1'",
+                  "group": "activation_contract=.*fp8_per_token_dynamic"}.get(tamper, "activation_contract")
+        with pytest.raises(ValueError, match=reason):
+            parts.merge_serving_parts(paths, out, source)
+        assert not out.exists()
+    else:
+        parts.validate_serving_part(path, source)
+        _change(paths[0], lambda m: m.update(vllm_fp4_predicate={
+            "quant_method": "tessera", "attested": {"version": "0.28.0"}}))
+        manifest = parts.merge_serving_parts(paths, out, source)
+        assert manifest["vllm_fp4_predicate"]["quant_method"] == "tessera_activation_v1"
+        assert "tessera_activation_v1" in manifest["vllm_fp4_predicate"]["reason"]
+        merged = json.loads((out / "config.json").read_text())["quantization_config"]
+        assert merged["quant_method"] == "tessera_activation_v1"
+        assert merged["config_groups"]["stack1"]["scheme"]["activation_contract"] == FP8_T2
+
+
 class _StrSub(str):
     pass
 
@@ -804,8 +852,12 @@ class _StrSub(str):
     (parts.routed_fused_table_bytes, (14,), {"element_bytes": 1}, 16384),
     (parts.routed_fused_unit_bytes, (14, 128), {"table_element_bytes": 1}, 16608),
     (parts.routed_fused_unit_bytes, (14, 256), {"family": "TESSERA_NVFP4"}, 100),
+    (parts.dense_resident_bytes_resident_mode, ("TESSERA_NVFP4", 32, 256),
+     {"decoder": "torch_window", "activation_contract": NVFP4_T2}, 4608),
+    (parts.routed_fused_unit_bytes, (14, 256),
+     {"family": "TESSERA_NVFP4", "activation_contract": NVFP4_T2}, 96),
 ], ids=["dense-fp8", "dense-a4", "routed-unit", "routed-part", "routed-table",
-        "fused-fp8", "fused-a4"])
+        "fused-fp8", "fused-a4", "dense-a4-t2", "fused-a4-t2"])
 def test_resident_pricing_requires_a_supported_backend(price, args, layout, expected):
     assert price(*args, **layout) == expected
     for backend in ("rocm", "amd", "hip", "metal", "unknown", None, True, False,
