@@ -383,3 +383,22 @@ def test_cuda_build_targets():
         assert mf.build_flags(token)[-1] == f"-gencode=arch=compute_{target},code=sm_{target}"
     with pytest.raises(ValueError, match="sm_80.*sm_75"):
         mf.build_flags("sm_75")
+
+
+def _load_mhc(patch, root, explicit):
+    patch.setenv("PRISMAQUANT_DEV_MODE", "0")
+    patch.setattr(torch.cuda, "get_device_capability", lambda device: (12, 1))
+    patch.setattr(ext, "_nvcc_for_build", lambda: "/nvcc")
+    patch.setattr(ext, "toolchain_report", lambda torch: {"complete": True})
+    patch.setattr(mf.subprocess, "check_output", lambda *args, **kwargs: "nvcc test version")
+    patch.setattr(mf.ctypes, "CDLL", lambda path: SimpleNamespace(tessera_mhc_fused_post_pre=SimpleNamespace()))
+    return mf.MhcFusedLibrary(str(root / "explicit") if explicit else None).path
+
+
+@pytest.mark.parametrize("explicit", [False, True], ids=["default", "explicit"])
+def test_second_link_preserves_mhc_mapping(tmp_path, explicit):
+    from _jit_output_check import check_mapped_output
+
+    paths = check_mapped_output(_load_mhc, tmp_path, explicit)
+    root = tmp_path / ("explicit" if explicit else "cache")
+    assert all(path.is_relative_to(root) for path in paths)

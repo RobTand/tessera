@@ -150,15 +150,18 @@ class MhcFusedLibrary:
         self.build_id = hashlib.sha256(
             (self.source_sha256 + repr(self.flags) + self.nvcc_version).encode()).hexdigest()
         self.name = f"{MODULE_PREFIX}{self.build_id[:16]}"
+        cache_name = f"tessera_mhc_fused{ext.GUARDED_BUILD_SUFFIX}"
         if build_directory is None:
             from torch.utils.cpp_extension import _get_build_directory
 
-            build_directory = _get_build_directory("tessera_mhc_fused", verbose=False)
-        Path(build_directory).mkdir(parents=True, exist_ok=True)
-        predicted_path = Path(build_directory) / f"{self.name}.so"
-        built = load(name=self.name, sources=[str(source)], build_directory=build_directory,
-                     extra_cuda_cflags=list(self.flags), extra_cflags=["-O3"],
-                     is_python_module=False, verbose=False)
+            base_dir = _get_build_directory(cache_name, verbose=False)
+        else:
+            base_dir = Path(build_directory) / cache_name
+        with ext.jit_build_directory(base_dir) as workspace:
+            predicted_path = Path(workspace) / f"{self.name}.so"
+            built = load(name=self.name, sources=[str(source)], build_directory=workspace,
+                         extra_cuda_cflags=list(self.flags), extra_cflags=["-O3"],
+                         is_python_module=False, verbose=False)
         seal_check("predicted mHC library path", predicted_path.resolve(), Path(built).resolve(),
                    where=__name__,
                    refusal=lambda: RuntimeError(f"JIT returned {built}, not the declared {predicted_path}"))

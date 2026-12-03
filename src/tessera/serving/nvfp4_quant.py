@@ -20,15 +20,17 @@ def extension(device=None):
 
 @cache
 def _load(token):
-    from torch.utils.cpp_extension import load
+    from torch.utils.cpp_extension import _get_build_directory, load
 
     suffix = "" if token == "sm_121" else "_sm120"
     name = f"{STOCK_NVFP4_MODULE_NAME}{suffix}"
     ext.refuse_build(name)
-    return load(name, [native_source_path(STOCK_NVFP4_MODULE_NAME)],
-                extra_cuda_cflags=["-O3", "--fmad=false",
-                                   *(f"-DROUTES_T{t}={routes}" for t, routes in enumerate(ROUTE_CAPACITIES, 1)),
-                                   *offload_flags(token, joined=True, arch_specific=True)])
+    build = _get_build_directory(name + ext.GUARDED_BUILD_SUFFIX, verbose=False)
+    with ext.jit_build_directory(build) as workspace:
+        return load(name, [native_source_path(STOCK_NVFP4_MODULE_NAME)], build_directory=workspace,
+                    extra_cuda_cflags=["-O3", "--fmad=false",
+                                       *(f"-DROUTES_T{t}={routes}" for t, routes in enumerate(ROUTE_CAPACITIES, 1)),
+                                       *offload_flags(token, joined=True, arch_specific=True)])
 
 
 def require_terms(num_terms):

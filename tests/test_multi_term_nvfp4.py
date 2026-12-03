@@ -202,3 +202,16 @@ def test_nvfp4_refuses_to_build_in_retained_mode(monkeypatch, tmp_path):
     with pytest.raises(RuntimeError, match="tessera_multi_term_nvfp4: TESSERA_LOAD_BUILT"):
         _load.__wrapped__("sm_121")
     assert not list(tmp_path.iterdir())
+
+
+def _load_nvfp4(patch, root, token):
+    from tessera.serving.nvfp4_quant import _load
+
+    return _load.__wrapped__(token).__file__
+
+
+@pytest.mark.parametrize("token", ["sm_120", "sm_121"])
+def test_second_link_preserves_nvfp4_mapping(tmp_path, token):
+    from _jit_output_check import check_mapped_output
+
+    check_mapped_output(_load_nvfp4, tmp_path, token)

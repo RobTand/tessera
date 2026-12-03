@@ -4003,6 +4003,10 @@ directories atomically and compile their own copies. Only a successful build
 clears its marker. Retries use a fresh directory if a marker remains. Test
 harnesses can remove their cache root after all workers exit.
 
+The mHC and multi-term NVFP4 loaders reserve their output paths before linking (tessera#2205).
+When a caller supplies an mHC build directory, the loader creates its guard and workspaces inside that directory.
+The mHC loader checks the path that the compiler returns against the library path in its reserved workspace.
+
 The original `_tessera_guarded_v1` directory holds the shared build flock
 (tessera#600). That flock serializes torch's `load` and permits stale baton
 cleanup. A forked child closes its inherited build guards and retains the
