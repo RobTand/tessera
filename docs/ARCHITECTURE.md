@@ -5079,9 +5079,11 @@ source in one file changes the verdict of its callers. When
 parses with ruff at Python 3.12 and lowers the tree to the CPython `ast`
 shape, with children in `_fields` order, because the scan's results depend on
 visit order. When it cannot answer a file exactly, it declines the whole
-batch and the Python reference scans it. Such a file has a parse error, a
-tree deeper than 200, a path with a NUL, a glob bracket expression, or another
-case that `scan.rs` names. A named binary that is missing, fails or replies
+batch and the Python reference scans it. Such a file is not a regular file,
+has a parse error, nests brackets deeper than CPython's tokenizer allows (200
+bracket tokens, counted as CPython counts them), has a tree deeper than 200,
+asks the filesystem about a path with a NUL, uses a glob bracket expression,
+or is another case that `tree.rs` or `scan.rs` names. A named binary that is missing, fails or replies
 with an unknown schema raises an error that names the variable. The census
 tests compare the port with the reference on every tracked Python file, for
 the results and for the order of calls and bindings.
