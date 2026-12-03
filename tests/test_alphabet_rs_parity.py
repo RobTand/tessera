@@ -237,3 +237,40 @@ def test_a_depth_past_uint32_is_declined_before_the_call(monkeypatch):
     assert ENGINE.scalar_blocks(values, tuple(range(16)), (0.5,), 8, 2, 2**32 + 1) is None
     assert ENGINE.kd_blocks(values, 1, tuple((v,) for v in range(16)), 8, 2, 2**32 + 1) is None
     assert spy.calls == []
+
+
+class _KeyList(list):
+    """A list subclass: its iteration could differ from what the engine would be handed."""
+
+
+class _FalsyTuple(tuple):
+    """A tuple subclass that is falsy however many items it holds."""
+
+    def __bool__(self):
+        return False
+
+
+def test_a_container_subclass_is_declined_before_any_truth_test(monkeypatch):
+    """Exact ``tuple``/``list`` containers only, checked on the supplied object and not on ``x or ()``."""
+    spy = _Spy(ENGINE.lib)
+    monkeypatch.setattr(ENGINE, "lib", spy)
+    grid = tuple_grid(E2M1_GRID, 2)
+    keys = _KeyList(grid.keys)
+    assert ENGINE.kd_blocks(grid.values, grid.arity, keys, 16, 16, 4) is None
+    assert ENGINE.kd_blocks(grid.values, grid.arity, tuple(_KeyList(k) for k in grid.keys), 16, 16, 4) is None
+    native = _FalsyTuple(E2M1_GRID.native)
+    assert ENGINE.grid_digest(b"tessera-grid-v1|", E2M1_GRID.values, native, E2M1_GRID.keys) is None
+    assert ENGINE.grid_digest(b"tessera-grid-v1|", E2M1_GRID.values, E2M1_GRID.native, _KeyList(E2M1_GRID.keys)) is None
+    assert ENGINE.scalar_blocks(E2M1_GRID.values, _KeyList(range(16)), (0.5,), 8, 2, 1) is None
+    assert spy.calls == [], f"a subclass container reached the engine: {spy.calls}"
+
+
+def test_a_falsy_native_subclass_digests_as_the_reference_does(monkeypatch):
+    grid = replace(E2M1_GRID, name="falsy-native", native=_FalsyTuple(E2M1_GRID.native))
+    spy = _Spy(ENGINE.lib)
+    monkeypatch.setattr(ENGINE, "lib", spy)
+    monkeypatch.setattr(alphabet, "_ENGINE", ENGINE)
+    fast = grid_digest(grid)
+    assert "tas_grid_digest" not in {name for name, _ in spy.calls}
+    monkeypatch.setattr(alphabet, "_ENGINE", None)
+    assert fast == grid_digest(grid)

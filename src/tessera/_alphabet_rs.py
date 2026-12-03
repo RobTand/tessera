@@ -239,7 +239,13 @@ def _codes(seq) -> "array | None":
 
 
 def _sequence(seq) -> bool:
+    """``seq`` is exactly a ``tuple`` or a ``list``: no subclass, whose iteration or truth could differ."""
     return type(seq) is tuple or type(seq) is list
+
+
+def _nested(seq) -> bool:
+    """An exact sequence of exact sequences."""
+    return _sequence(seq) and all(_sequence(item) for item in seq)
 
 
 def _ptr(buffer: array) -> int:
@@ -302,6 +308,8 @@ class Engine:
         """``build_forest``'s blocks for a scalar grid below its cap."""
         if not (_sizes(anchors, width) and _depth(depth)):
             return None
+        if not _sequence(order):
+            return None
         values, order, samples = _floats(values), _codes(order), _floats(samples)
         if values is None or order is None or samples is None or len(order) != len(values):
             return None
@@ -312,7 +320,7 @@ class Engine:
 
     def kd_blocks(self, values, arity, keys, anchors, width, depth):
         """``_build_forest_kd``'s blocks for a k-tuple grid below its cap."""
-        if not (_sizes(arity, anchors, width) and _depth(depth)) or arity == 0 or keys is None:
+        if not (_sizes(arity, anchors, width) and _depth(depth)) or arity == 0 or not _nested(keys):
             return None
         try:
             flat = _codes([rank for key in keys for rank in key])
@@ -328,7 +336,8 @@ class Engine:
 
     def grid_digest(self, prefix: bytes, values, native, keys) -> "str | None":
         """``grid_digest``'s hex after its text ``prefix``, packing exactly as ``struct`` does."""
-        if not all(_sequence(seq) for seq in (values, native or (), keys or ())):
+        # The exact supplied containers, checked before any truth test: a falsy subclass must not pass as ().
+        if not (_sequence(values) and (native is None or _sequence(native)) and (keys is None or _nested(keys))):
             return None
         try:
             doubles = array("d", values)
