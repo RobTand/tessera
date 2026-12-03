@@ -9,6 +9,14 @@ namespace tessera_two_term_fp8_quant {
 
 constexpr int threads = 256;
 using Reduce = cub::BlockReduce<unsigned, threads>;
+#ifndef CUB_VERSION
+#error "CUB_VERSION must be defined by <cub/block/block_reduce.cuh>"
+#endif
+#if CUB_VERSION >= 200800
+using MaxOp = cuda::maximum<>;
+#else
+using MaxOp = cub::Max;
+#endif
 struct alignas(16) Reduction {
     Reduce::TempStorage temp;
     float scale;
@@ -23,7 +31,7 @@ struct alignas(sizeof(T) * n) Pack { T value[n]; };
 
 __device__ float row_scale(unsigned max_bits) {
     __shared__ Reduction scratch;
-    const unsigned bits = Reduce(scratch.temp).Reduce(max_bits, cuda::maximum<>());
+    const unsigned bits = Reduce(scratch.temp).Reduce(max_bits, MaxOp{});
     if (threadIdx.x == 0) {
         const float peak = __uint_as_float(bits);
         CUDA_KERNEL_ASSERT(isfinite(peak) && "expected finite FP32 activations and residuals");
