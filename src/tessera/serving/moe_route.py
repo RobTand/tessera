@@ -461,9 +461,10 @@ class _RankLocalPackedIntake:
         from .flags import latched_bool
 
         self.declared, self.target, self.device = declared, target, device
-        self.family = declared['family']
-        if self.family not in (TESSERA_FP8, TESSERA_BF16):
-            raise ValueError(f"{target}: packed routed intake has no {self.family} decoder")
+        family = declared['family']
+        if family not in (TESSERA_FP8, TESSERA_BF16):
+            raise ValueError(f"{target}: packed routed intake has no {family} decoder")
+        self.routed_family = "value" if family == TESSERA_BF16 else "e4m3"
         self.plans = {g: _packed_group_shard_plan(declared, g, target, tp_rank, tp_size)
                       for g in MOE_GROUPS}
         self.roles = {g: expert_role_declarations(declared['groups'][g]) for g in MOE_GROUPS}
@@ -478,15 +479,14 @@ class _RankLocalPackedIntake:
                 "a non-uniform class stack must use the common packed word layout")
         # Only the native E4M3 MMA reader accepts piece-major words.
         # The first wire load supplies the device that selects the reader.
-        self._piece_major = (rungs == [1024] and self.family == TESSERA_FP8 and
+        self._piece_major = (rungs == [1024] and family == TESSERA_FP8 and
                              latched_bool(ENV_PIECE_MAJOR, default=True, meaning="the routed piece-major layout"))
         if len(self.roles['w13']) != 2:
             raise ValueError(f"{target}: routed w13 must carry gate and up")
         word_runs = _mixed_axis_word_runs(declared, self.plans)
         self.axis = {g: WindowUnitAxis(
-            int(declared['experts']),
-            tuple(str(role['roles'][0][0]) for role in self.roles[g]),
-            family="value" if self.family == TESSERA_BF16 else "e4m3",
+            int(declared['experts']), tuple(str(role['roles'][0][0]) for role in self.roles[g]),
+            family=self.routed_family,
             word_runs=None if word_runs is None else word_runs.get(g)) for g in MOE_GROUPS}
 
     def placed_projections(self) -> int:
@@ -511,7 +511,7 @@ class _RankLocalPackedIntake:
         name, unit = _compact_expert_units(
             blob, expert_role_declarations(self.declared['groups'][group], expert=expert)[index],
             self.plans[group], target, device=device,
-            family="value" if self.family == TESSERA_BF16 else "e4m3", scratch=self._scratch)
+            family=self.routed_family, scratch=self._scratch)
         from ..kernel_window_gemv import WORD_LAYOUT_PIECE_MAJOR, piece_major_eligible
         if self._piece_major and piece_major_eligible(unit.rep):
             unit = replace(unit, rep=unit.rep.with_word_layout(WORD_LAYOUT_PIECE_MAJOR))
@@ -526,7 +526,6 @@ class _RankLocalPackedIntake:
             experts=self.declared['experts'],
             stride13=self.declared['groups']['w13']['wire_stride'],
             stride2=self.declared['groups']['w2']['wire_stride'])
-        family = "value" if self.family == TESSERA_BF16 else "e4m3"
         soa = {g: self.axis[g].finish() for g in MOE_GROUPS}
         self._scratch.clear()
         names = {g: [str(role['roles'][0][0]) for role in self.roles[g]] for g in MOE_GROUPS}
@@ -542,13 +541,12 @@ class _RankLocalPackedIntake:
                 total_words=slot["total_words"], run_off=slot["run_off"],
                 perm_all=slot["perm"], rows=slot["rows"], cols=slot["cols"],
                 experts=int(self.declared['experts']), window_bits=slot["window_bits"],
-                family=family,
-                word_layout=str(slot.get("word_layout", "legacy")))
+                family=self.routed_family, word_layout=str(slot.get("word_layout", "legacy")))
 
         self.axis = {}
         return PackedWindowMoeBundles(
             gate=bundle('w13', names['w13'][0]), up=bundle('w13', names['w13'][1]),
-            down=bundle('w2', names['w2'][0]), family=family,
+            down=bundle('w2', names['w2'][0]), family=self.routed_family,
             expert_classes=self.declared['expert_classes'])
 
 
