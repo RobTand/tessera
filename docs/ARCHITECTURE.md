@@ -650,7 +650,11 @@ differs. It also refuses an interpreter whose `sum()` is not compensated (CPytho
 - the end address is computed with a checked addition;
 - every output is disjoint from every input and from every other output.
 
-A buffer that fails a check returns `REFUSED`, and a panic returns `PANICKED`. No panic unwinds into Python.
+Outputs are written through `&mut [MaybeUninit<T>]`, so caller storage that is not initialized is never read or
+referenced as `T`. On the Python side, every integer argument must be an exact `int` that fits its C type
+(`size_t`, or `uint32_t` for the depth). Any other value, including a `bool`, is declined before ctypes can wrap
+it, and the reference runs. A buffer that fails a check returns `REFUSED`, and a panic returns `PANICKED`. No panic
+unwinds into Python.
 
 The engine owns the CPU-bound Stage-C work. That work was more than 90% of a forest build in the profile.
 - `GAUSSIAN_SOURCE` (the erf bisection) and `GROUP_SCALED_SOURCE`.

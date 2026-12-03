@@ -50,6 +50,8 @@ ABI_VERSION = 1
 _PIN = re.compile(r"[0-9a-f]{64}")
 _OK, _REFUSED = 0, 1
 _SIZE, _PTR, _F64, _I32 = ctypes.c_size_t, ctypes.c_void_p, ctypes.c_double, ctypes.c_int32
+#: The largest value each integer ABI type carries.  A larger Python int would wrap at the boundary.
+_SIZE_MAX, _U32_MAX = (1 << (8 * ctypes.sizeof(ctypes.c_size_t))) - 1, (1 << 32) - 1
 _SIGNATURES = {
     "tas_gaussian_source": (_SIZE, _F64, _PTR),
     "tas_group_scaled_source": (_F64, _SIZE, _SIZE, _PTR, _PTR),
@@ -175,7 +177,7 @@ def use_alphabet_rs(path: "str | None" = None, sha256: "str | None" = None):
 
 
 def _floats(seq) -> "array | None":
-    if type(seq) not in (tuple, list) or any(type(x) is not float for x in seq):
+    if not _sequence(seq) or any(type(x) is not float for x in seq):
         return None
     return array("d", seq)
 
@@ -187,6 +189,10 @@ def _codes(seq) -> "array | None":
         return None
 
 
+def _sequence(seq) -> bool:
+    return type(seq) is tuple or type(seq) is list
+
+
 def _ptr(buffer: array) -> int:
     return buffer.buffer_info()[0]
 
@@ -195,8 +201,14 @@ def _blocks(flat: array, width: int) -> "tuple[tuple[int, ...], ...]":
     return tuple(tuple(flat[i : i + width]) for i in range(0, len(flat), width))
 
 
-def _naturals(*ints) -> bool:
-    return all(type(n) is int and n >= 0 for n in ints)
+def _sizes(*ints) -> bool:
+    """Every argument is an exact ``int`` that a ``size_t`` carries without wrapping."""
+    return all(type(n) is int and 0 <= n <= _SIZE_MAX for n in ints)
+
+
+def _depth(depth) -> bool:
+    """``depth`` is an exact ``int`` that the ABI's ``uint32_t`` carries without wrapping."""
+    return type(depth) is int and 0 <= depth <= _U32_MAX
 
 
 class Engine:
@@ -213,14 +225,14 @@ class Engine:
 
     def gaussian_source(self, count, sigma) -> "tuple[float, ...] | None":
         """``GAUSSIAN_SOURCE(count, sigma)``."""
-        if not _naturals(count) or type(sigma) is not float:
+        if not _sizes(count) or type(sigma) is not float:
             return None
         out = array("d", bytes(8 * count))
         return tuple(out) if self._call("tas_gaussian_source", count, sigma, _ptr(out)) else None
 
     def group_scaled_source(self, peak, group, count) -> "tuple[float, ...] | None":
         """``GROUP_SCALED_SOURCE(peak, group, count)``."""
-        if not _naturals(group, count) or type(peak) is not float:
+        if not _sizes(group, count) or type(peak) is not float:
             return None
         out, length = array("d", bytes(8 * count)), ctypes.c_size_t()
         if not self._call("tas_group_scaled_source", peak, group, count, _ptr(out), ctypes.addressof(length)):
@@ -229,7 +241,7 @@ class Engine:
 
     def lloyd_levels(self, source, size, iterations) -> "list[float] | None":
         """``_lloyd_levels(source, size, iterations)``."""
-        buffer = _floats(source) if _naturals(size, iterations) else None
+        buffer = _floats(source) if _sizes(size, iterations) else None
         if buffer is None:
             return None
         out = array("d", bytes(8 * size))
@@ -238,7 +250,7 @@ class Engine:
 
     def scalar_blocks(self, values, order, samples, anchors, width, depth):
         """``build_forest``'s blocks for a scalar grid below its cap."""
-        if not _naturals(anchors, width, depth):
+        if not (_sizes(anchors, width) and _depth(depth)):
             return None
         values, order, samples = _floats(values), _codes(order), _floats(samples)
         if values is None or order is None or samples is None or len(order) != len(values):
@@ -250,7 +262,7 @@ class Engine:
 
     def kd_blocks(self, values, arity, keys, anchors, width, depth):
         """``_build_forest_kd``'s blocks for a k-tuple grid below its cap."""
-        if not _naturals(arity, anchors, width, depth) or arity == 0 or keys is None:
+        if not (_sizes(arity, anchors, width) and _depth(depth)) or arity == 0 or keys is None:
             return None
         try:
             flat = _codes([rank for key in keys for rank in key])
@@ -266,7 +278,7 @@ class Engine:
 
     def grid_digest(self, prefix: bytes, values, native, keys) -> "str | None":
         """``grid_digest``'s hex after its text ``prefix``, packing exactly as ``struct`` does."""
-        if not all(type(seq) in (tuple, list) for seq in (values, native or (), keys or ())):
+        if not all(_sequence(seq) for seq in (values, native or (), keys or ())):
             return None
         try:
             doubles = array("d", values)
