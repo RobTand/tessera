@@ -658,5 +658,34 @@ def test_v3_requires_explicit_null_serve_image_for_bare_metal(contract):
         _check(candidate, (platforms, {}))
 
 
+def test_published_rocm_fp8_row_terms_match_sm121(contract):
+    quantizers = contract["activation_quantizers"]
+    sm_vectors = next(
+        e["contracts"][FP8_T2]["vectors"]
+        for e in quantizers["platforms"]["sm_121"]
+        if FP8_T2 in e["contracts"]
+    )
+    rocm_platforms = sorted(
+        name for name, spec in contract["lane_eligibility"]["platforms"].items()
+        if spec.get("backend") == "hip"
+    )
+    assert rocm_platforms
+    for arch in rocm_platforms:
+        entries = quantizers["platforms"][arch]
+        assert len(entries) == 1
+        entry = entries[0]
+        assert entry["generated"]["image"] is None
+        assert entry["generated"]["vllm"] is None
+        assert entry["generated"]["gcn_arch"] == arch
+        assert set(entry["contracts"]) == {FP8_T2}
+        vectors = entry["contracts"][FP8_T2]["vectors"]
+        assert len(vectors) == len(sm_vectors)
+        for rocm_vec, cuda_vec in zip(vectors, sm_vectors, strict=True):
+            assert rocm_vec["backend"] == "rocm"
+            assert rocm_vec["op"] == ROCM_FP8_OP
+            for field in ("id", "kind", "shape", "active_mask", "input_bf16_bits", "terms"):
+                assert rocm_vec[field] == cuda_vec[field], (arch, cuda_vec["id"], field)
+
+
 def test_rdna_quantizer_sources_match_pinned_digests():
     assert_rdna_quant_source_digests()

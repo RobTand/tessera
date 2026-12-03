@@ -6997,10 +6997,13 @@ NVFP4 adds `group_scales_hex`. Each vector names the backend, op and SHA-256 of 
 Verify with the retained library. Rebuilding in the same image can change the SHA-256.
 Order 2 retained its libraries under `/mnt/shared/flux-jobs/prismaquant-tessera-order2-cLYRKw81/extensions/`.
 Order 4 retained the v73 NVFP4 library under `/mnt/shared/flux-jobs/prismaquant-tessera-2189-MSrSyDaU/extensions/`.
+Contract v75 publishes bare-metal ROCm FP8 T2 (`e4m3_per_row_unfloored_t2`) receipts for `gfx1151` and `gfx1201`, and retained both compiled libraries under `/mnt/shared/flux-jobs/rocm-v3-attestation-20261202/libs/`.
 The generator publishes single rows, their ordered batch and the batch with padding at both ends.
 It also compares reversed, split and padded batches with the single-row outputs.
-A GB10 produced eight NVFP4 vectors and nine FP8 vectors. For the BF16 row starting
-with ±2⁻¹³³, the FP8 high scale has bits `00000092` and the first two codes are `7efe`.
+A GB10 produced eight NVFP4 vectors and nine FP8 vectors. The `gfx1151` and
+`gfx1201` captures each produced the same nine FP8 vectors, with bit-identical
+terms across all three devices. For the BF16 row starting with ±2⁻¹³³, the
+FP8 high scale has bits `00000092` and the first two codes are `7efe`.
 The low scale has bits `00000000` and the first two codes are `0080`.
 A device-vector receipt qualifies the quantizer at its measured scope. Serving cells require separate launch evidence.
 
