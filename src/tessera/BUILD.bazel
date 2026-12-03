@@ -335,6 +335,13 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "e4m3_operands",
+    srcs = [
+        "e4m3_operands.py",
+    ],
+)
+
+ts_py_library(
     name = "embedding_export",
     srcs = [
         "embedding_export.py",
@@ -1567,6 +1574,7 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
+        ":e4m3_operands",
         ":serving/__init__",
         ":serving/contract",
         ":serving/ext",
