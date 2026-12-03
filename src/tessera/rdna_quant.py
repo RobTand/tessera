@@ -25,17 +25,6 @@ def _window(window_bits):
     return 1 << window_bits
 
 
-def _resolve_neg(t):
-    if t is None or not t.is_neg() or not t.is_contiguous() or not t.is_floating_point():
-        return t
-    import torch
-
-    if t.dtype == torch.float8_e4m3fn:
-        # PyTorch has no FP8 negation op. Flip the sign bit in the physical bytes.
-        return t._neg_view().view(torch.uint8).bitwise_xor(0x80).view(t.dtype)
-    return t.resolve_neg()
-
-
 @cache
 def _load(arch, sources=_QUANT_SOURCES, flags=()):
     import torch
