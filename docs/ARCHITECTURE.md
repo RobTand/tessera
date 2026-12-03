@@ -6816,7 +6816,7 @@ The dense FP8 WINDOW route selects `e4m3_per_row_unfloored_t2` from resident che
 Each rank must see all input columns. An output-row shard can start inside the wire.
 The loader refuses input-column shards, decode-once prefill, and roles that the fused library cannot serve.
 The functional op `tessera::fused_window_dense_t2` quantizes one BF16 input for all roles.
-Both E4M3 libraries use the same row quantizer as the standalone extension.
+Both E4M3 libraries compile the same row quantizer source as the standalone extension.
 The native E4M3 MMA library reports `native_fused_window_dense_e4m3mma_t2`.
 The FP16 instruction library reports `native_fused_window_dense_t2`.
 
