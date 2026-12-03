@@ -22,6 +22,20 @@ fn guard(body: impl FnOnce() -> Result<(), i32>) -> i32 {
     }
 }
 
+/// `BAD_ARGUMENT` unless `len` `T`s at `ptr` are a valid extent: non-null, aligned, at most
+/// `isize::MAX` bytes, and not past the end of the address space. Every product and sum is
+/// checked, never saturated.
+fn require_extent<T>(ptr: *const T, len: usize) -> Result<(), i32> {
+    let bytes = len
+        .checked_mul(size_of::<T>())
+        .filter(|&bytes| bytes <= isize::MAX.unsigned_abs());
+    let fits = bytes.is_some_and(|bytes| ptr.addr().checked_add(bytes).is_some());
+    if ptr.is_null() || ptr.align_offset(align_of::<T>()) != 0 || !fits {
+        return Err(BAD_ARGUMENT);
+    }
+    Ok(())
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn twr_abi_version() -> u32 {
     ABI_VERSION
@@ -35,10 +49,12 @@ pub extern "C" fn twr_abi_version() -> u32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn twr_scale_classes(clip: i32, out: *mut u8, out_len: usize) -> i32 {
     guard(|| {
-        if out.is_null() || out_len != engine::WORDS {
+        require_extent(out.cast_const(), out_len)?;
+        if out_len != engine::WORDS {
             return Err(BAD_ARGUMENT);
         }
-        // SAFETY: non-null, and the caller's contract gives `out_len` exclusive writable bytes.
+        // SAFETY: `require_extent` checked the pointer and extent; the caller's contract makes
+        // the `out_len` bytes writable and exclusive to this call.
         let out = unsafe { std::slice::from_raw_parts_mut(out, out_len) };
         engine::scale_classes(clip, out).ok_or(BAD_ARGUMENT)
     })
@@ -80,5 +96,19 @@ mod tests {
             OK
         );
         assert_eq!(out.get(127 * 256), Some(&engine::LEGAL_CANONICAL));
+    }
+
+    #[test]
+    fn extents_are_checked_without_saturating() {
+        let end = std::ptr::without_provenance::<u8>(usize::MAX - 10);
+        assert_eq!(require_extent(end, engine::WORDS), Err(BAD_ARGUMENT));
+        assert_eq!(require_extent(end, 10), Ok(()));
+        let word = std::ptr::without_provenance::<u32>(4);
+        assert_eq!(require_extent(word, usize::MAX / 2), Err(BAD_ARGUMENT));
+        let misaligned = std::ptr::without_provenance::<u32>(6);
+        assert_eq!(require_extent(misaligned, 1), Err(BAD_ARGUMENT));
+        let over = isize::MAX.unsigned_abs() / 4 + 1;
+        assert_eq!(require_extent(word, over), Err(BAD_ARGUMENT));
+        assert_eq!(require_extent(word, 1), Ok(()));
     }
 }

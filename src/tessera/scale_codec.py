@@ -42,7 +42,6 @@ from dataclasses import dataclass
 from enum import Enum
 from fractions import Fraction
 
-from . import _wire_rs as _rs
 from .errors import ScaleCodecError
 from .exact import require_index
 from .fp8 import (
@@ -263,13 +262,27 @@ def classify_group(base: int, refinement: int, clip_exponent: int = 0) -> GroupC
     )
 
 
+#: The native census ``tessera._wire_rs.enable()`` registered, or ``None``:
+#: ``clip_exponent -> bytes | None``, where ``None`` defers to the loop below.
+#: Registered, never imported: ``tessera.serving`` reaches this module, and
+#: nothing it reaches may load a library its runtime contract does not declare
+#: (``tests/test_serving_native_extensions.py``).
+_census_engine = None
+
+
+def register_census_engine(engine) -> None:
+    """Route the census through ``engine``; ``None`` restores the Python loop."""
+    global _census_engine
+    _census_engine = engine
+
+
 def _group_ordinals(clip_exponent: int) -> bytes:
     """Each of the 65,536 words' class ordinal, in ascending ``(base, refinement)`` order.
 
-    The Rust engine (``_wire_rs``) answers when one is configured; this loop
-    is the reference and the differential oracle.
+    A registered engine answers first; this loop is the reference and the
+    differential oracle.
     """
-    native = _rs.scale_classes(clip_exponent)
+    native = None if _census_engine is None else _census_engine(clip_exponent)
     if native is not None:
         return native
     return bytes(

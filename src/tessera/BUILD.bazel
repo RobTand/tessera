@@ -80,6 +80,10 @@ ts_py_library(
     srcs = [
         "_wire_rs.py",
     ],
+    deps = [
+        ":__init__",
+        ":scale_codec",
+    ],
 )
 
 ts_py_library(
@@ -1430,7 +1434,6 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
-        ":_wire_rs",
         ":errors",
         ":exact",
         ":fp8",

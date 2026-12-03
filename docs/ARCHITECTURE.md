@@ -616,6 +616,13 @@ It builds a cdylib with a C ABI. `tessera._wire_rs` loads it with `ctypes`. The 
 fallback and the differential oracle (`tests/test_wire_rs_parity.py`). No wire byte, plane layout or digest changes,
 and no public API changes.
 
+**Opt-in is a call, not an import.** `tessera.serving` reaches `scale_codec`, and nothing that serving reaches may
+load a library its runtime contract does not declare (`tests/test_serving_native_extensions.py`). So `scale_codec`
+does not import `_wire_rs`. It holds a hook, `register_census_engine`, which is `None` by default. A caller opts in
+with `tessera._wire_rs.enable()`. That call reads the configuration, loads and verifies the library, and registers
+the engine. It returns `False` when no library is configured. Without that call, the environment variables below have
+no effect.
+
 The engine serves one path: the class of all 65,536 S6b words behind `scale_codec.classification_census` and
 `legal_set_digest` (1.1 s in Python, 0.6-3.8 ms native). Today only tests call those two functions.
 Everything else in `container`, `canonical`, `scale_codec`, `trellis` and `layout` stays in Python, because nothing
@@ -630,18 +637,21 @@ native beat the best Python on the CI executor (`docs/measurements/2026-12-03-te
   It is 8x faster than a native sum behind `ctypes`, and the layout uses it.
 
 **Selection.** `TESSERA_WIRE_ENGINE` is `auto` (default), `python` or `rust`. `TESSERA_WIRE_RS_LIB` is the absolute
-path of the library, and `TESSERA_WIRE_RS_SHA256` is its pinned digest. Each hooked call reads the configuration
-before it examines its input. A configuration fault raises `_wire_rs.WireEngineError`: an unknown mode, `rust`
-without a library, a library without a well-formed pin, a pin without a library, a relative path, a symlink, a
+path of the library, and `TESSERA_WIRE_RS_SHA256` is its pinned digest. `enable()` and each engine call read the
+configuration before they examine any input. A configuration fault raises `_wire_rs.WireEngineError`: an unknown
+mode, `rust` without a library, a library without a well-formed pin, a pin without a library, a path that is not a
+normalized absolute path (relative, a leading `//`, an empty, `.` or `..` component), a symlink at any component, a
 non-regular file, a digest mismatch, bytes that do not load, a wrong ABI, a missing symbol, or a configuration that
-changed after the first call in the process. The loader reads the file once through an `O_NOFOLLOW` descriptor, hashes
-it, and `dlopen`s a copy of the verified bytes from a new `0o700` directory. `WireEngineError` is not a
+changed after the first call in the process. The loader opens the path one component at a time with `O_NOFOLLOW`,
+reads the file once through that descriptor, hashes it, and `dlopen`s a copy of the verified bytes from a new `0o700`
+directory. A lock serializes the first load. `WireEngineError` is not a
 `TesseraError`, so a loader that catches domain refusals cannot absorb it.
 
 **Parity contract.** For a clip exponent outside the engine's exact domain (not an exact `int`, or outside `int32`),
 the bridge returns `None` and the Python reference runs and raises with its own message. Every engine status but OK
-(bad argument, caught panic) raises `WireEngineError`. The `extern "C"` function runs inside `catch_unwind` and checks
-the pointer and length. The parity tests run in every pytest session. They count what the engine served: 0 when no
+(bad argument, caught panic) raises `WireEngineError`. The `extern "C"` function runs inside `catch_unwind`. Before it
+writes, it checks that the pointer is not null and is aligned, and that the extent is at most `isize::MAX` bytes and
+does not wrap the address space. All of this arithmetic is checked, not saturating. The parity tests run in every pytest session. They count what the engine served: 0 when no
 library is set, and every in-domain call when one is.
 
 ## Experimental multi-term NVFP4 projection

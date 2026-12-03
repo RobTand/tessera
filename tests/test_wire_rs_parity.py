@@ -1,11 +1,12 @@
 """``tessera._wire_rs``: fail-closed configuration, and parity with the Python reference.
 
 Every test here runs whether or not ``TESSERA_WIRE_RS_LIB`` is set.  The
-configuration tests need no library.  The parity tests compare the engine the
-environment selects against the Python reference and count what the engine
-served: with no library that count is 0, and with one it equals every case in
-the engine's domain, so a library that quietly stopped serving would fail
-here rather than compare Python with Python.
+configuration tests need no library.  The parity tests opt in with
+``_wire_rs.enable()``, compare the engine the environment selects against the
+Python reference and count what the engine served: with no library that count
+is 0, and with one it equals every case in the engine's domain, so a library
+that quietly stopped serving would fail here rather than compare Python with
+Python.
 """
 
 import hashlib
@@ -22,7 +23,8 @@ _PIN = "0" * 64
 
 @pytest.fixture
 def fresh(monkeypatch):
-    """A process that has made no wire call yet, with no engine configured."""
+    """A process that has made no wire call yet, with no engine configured or registered."""
+    monkeypatch.setattr(scale_codec, "_census_engine", None)
     monkeypatch.setattr(_wire_rs, "_SEEN", None)
     monkeypatch.setattr(_wire_rs, "_LOADED", {})
     for name in _wire_rs._ENV:
@@ -36,6 +38,14 @@ def fresh(monkeypatch):
                 monkeypatch.setenv(name, value)
 
     return configure
+
+
+@pytest.fixture
+def enabled(monkeypatch):
+    """The engine the environment selects, registered for this test only."""
+    monkeypatch.setattr(scale_codec, "_census_engine", None)
+    assert _wire_rs.enable() is bool(LIB)
+    assert (scale_codec._census_engine is _wire_rs.scale_classes) is bool(LIB)
 
 
 @pytest.fixture
@@ -58,6 +68,7 @@ def served(monkeypatch):
 _INELIGIBLE = (
     lambda: _wire_rs.scale_classes(0.5),
     lambda: _wire_rs.scale_classes(True),
+    _wire_rs.enable,
 )
 
 
@@ -75,7 +86,12 @@ _INELIGIBLE = (
         (None, None, _PIN, "names no library"),
         (None, "", _PIN, "names no library"),
         ("python", "/nonexistent/lib.so", "zz", "64 lowercase hex"),
-        (None, "libtessera_wire_rs.so", _PIN, "not an absolute path"),
+        (None, "libtessera_wire_rs.so", _PIN, "not a normalized absolute path"),
+        (None, "//nonexistent/lib.so", _PIN, "not a normalized absolute path"),
+        (None, "/nonexistent/../lib.so", _PIN, "not a normalized absolute path"),
+        (None, "/nonexistent/./lib.so", _PIN, "not a normalized absolute path"),
+        (None, "/nonexistent//lib.so", _PIN, "not a normalized absolute path"),
+        (None, "/nonexistent/", _PIN, "not a normalized absolute path"),
         (None, "/nonexistent/lib.so", _PIN, "cannot open"),
     ],
 )
@@ -112,8 +128,10 @@ def test_symlink_fifo_directory_and_wrong_pin_are_refused(fresh, tmp_path):
     link.symlink_to(real)
     fifo = tmp_path / "fifo.so"
     os.mkfifo(fifo)
+    (tmp_path / "linked-dir").symlink_to(tmp_path)
     cases = [
         (str(link), _pin_of(real), "cannot open without following links"),
+        (str(tmp_path / "linked-dir" / "lib.so"), _pin_of(real), "cannot open without following links"),
         (str(fifo), _PIN, "not a regular file"),
         (str(tmp_path), _PIN, "not a regular file"),
         (str(real), _PIN, "not the pinned"),
@@ -154,8 +172,32 @@ def test_an_engine_defect_status_raises(fresh, tmp_path, monkeypatch, status):
     stub = _stub(twr_abi_version=_wire_rs.ABI_VERSION, twr_scale_classes=status)
     monkeypatch.setattr(_wire_rs.ctypes, "CDLL", lambda path: stub)
     fresh("rust", str(lib), _pin_of(lib))
+    assert _wire_rs.enable() is True
     with pytest.raises(_wire_rs.WireEngineError, match=f"returned status {status}: an engine defect"):
         scale_codec.legal_set_digest(0)
+
+
+def test_the_first_load_runs_under_the_lock(fresh, tmp_path, monkeypatch):
+    lib = tmp_path / "lib.so"
+    lib.write_bytes(b"pinned bytes")
+    held = []
+
+    def cdll(path):
+        held.append(_wire_rs._LOCK.locked())
+        return _stub(twr_abi_version=_wire_rs.ABI_VERSION, twr_scale_classes=0)
+
+    monkeypatch.setattr(_wire_rs.ctypes, "CDLL", cdll)
+    fresh("rust", str(lib), _pin_of(lib))
+    assert _wire_rs.engine() is _wire_rs.engine()
+    assert held == [True]
+
+
+def test_nothing_reaches_the_engine_until_enable(fresh, monkeypatch):
+    """``scale_codec`` holds a hook, not an import: a configured library is inert until registered."""
+    monkeypatch.setattr(_wire_rs, "scale_classes", lambda clip: pytest.fail("engine reached without enable()"))
+    assert scale_codec._census_engine is None
+    assert "_wire_rs" not in scale_codec.__dict__
+    assert scale_codec._group_ordinals(True)[127 * 256] == 1
 
 
 # -- parity: the engine the environment selects against the reference --------
@@ -170,7 +212,7 @@ def _reference_ordinals(clip):
 
 
 @pytest.mark.parametrize("clip", [-300, -9, 0, 1, 300])
-def test_scale_census_matches_the_reference(served, clip):
+def test_scale_census_matches_the_reference(enabled, served, clip):
     reference = _reference_ordinals(clip)
     assert _wire_rs.scale_classes(clip) == (reference if LIB else None)
     assert scale_codec.legal_set_digest(clip) == hashlib.sha256(reference).hexdigest()
@@ -183,7 +225,7 @@ def test_scale_census_matches_the_reference(served, clip):
     assert served["ok"] == (3 if LIB else 0)
 
 
-def test_scale_census_out_of_domain_falls_back_to_the_reference(served):
+def test_scale_census_out_of_domain_falls_back_to_the_reference(enabled, served):
     for clip in (1 << 31, -(1 << 31) - 1, True, 0.5, 10**4300, float("nan"), float("inf"), -0.0):
         assert _wire_rs.scale_classes(clip) is None
     for clip in (0.5, float("nan"), float("-inf"), -0.0):
