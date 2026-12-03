@@ -7,10 +7,13 @@ cases that need the real engine skip unless ``TESSERA_ALPHABET_RS`` is set.
 """
 
 import ast
+import errno
 import fcntl
 import hashlib
+import inspect
 import os
 from pathlib import Path
+import sys
 import tempfile
 
 import pytest
@@ -152,25 +155,73 @@ def test_bytes_that_do_not_load_leave_no_file_and_no_descriptor(quiet_env, libra
     _refused(path, pin, "does not load")
 
 
-def test_an_interrupt_mid_walk_leaves_no_descriptor_open(quiet_env, library, monkeypatch):
-    """Each descriptor has its own cleanup: a ``KeyboardInterrupt`` from one close cannot strand the rest."""
+def _line_after(function, needle: str) -> int:
+    """The source line number of ``needle`` in ``function``: the acquisition an interrupt follows."""
+    lines, first = inspect.getsourcelines(function)
+    hits = [first + index for index, line in enumerate(lines) if needle in line]
+    assert len(hits) == 1, (needle, hits)
+    return hits[0]
+
+
+def _interrupt_after_line(code, line):
+    """A trace function that raises ``KeyboardInterrupt`` at the first line event after ``line`` in ``code``."""
+    fired = []
+
+    def local(frame, event, arg):
+        if event == "line" and frame.f_lineno > line and not fired:
+            fired.append(frame.f_lineno)
+            raise KeyboardInterrupt
+        return local
+
+    def tracer(frame, event, arg):
+        return local if frame.f_code is code and not fired else None
+
+    return tracer, fired
+
+
+@pytest.mark.parametrize("where", ["close", "root", "child", "leaf"])
+def test_an_interrupt_leaves_every_descriptor_closed_exactly_once(quiet_env, library, monkeypatch, where):
+    """Interrupt at the first close, or right after an acquisition: every fd the walk opened is closed once."""
     path, pin = library
     wrong = ("1" if pin[0] == "0" else "0") + pin[1:]
-    real_close, fired = os.close, []
+    real_open, real_close = os.open, os.close
+    opened, closed, fired = [], [], []
 
-    def interrupting_close(fd):
+    def recording_open(*args, **kwargs):
+        fd = real_open(*args, **kwargs)
+        opened.append(fd)
+        return fd
+
+    def recording_close(fd):
         real_close(fd)
-        if not fired:
+        closed.append(fd)
+        if where == "close" and not fired:
             fired.append(fd)
             raise KeyboardInterrupt
 
-    fd = _lowest_free_fd()
+    site = {
+        "root": (_alphabet_rs._read, "root = os.open("),
+        "child": (_alphabet_rs._read_below, "child = os.open("),
+        "leaf": (_alphabet_rs._read_below, "leaf = os.open("),
+    }.get(where)
     with monkeypatch.context() as patch:
-        patch.setattr(os, "close", interrupting_close)
-        with pytest.raises(KeyboardInterrupt):
-            _alphabet_rs.load(str(path), wrong)
-    assert fired, "the walk closed nothing, so the interrupt was never injected"
-    assert _lowest_free_fd() == fd, "an interrupted walk leaked a descriptor"
+        patch.setattr(os, "open", recording_open)
+        patch.setattr(os, "close", recording_close)
+        if site is not None:
+            tracer, fired = _interrupt_after_line(site[0].__code__, _line_after(*site))
+            sys.settrace(tracer)
+        try:
+            with pytest.raises(KeyboardInterrupt):
+                _alphabet_rs.load(str(path), wrong)
+        finally:
+            sys.settrace(None)
+    assert fired, f"the interrupt at {where} was never injected"
+    assert opened, "the walk opened nothing"
+    assert sorted(closed) == sorted(opened), f"opened {opened}, closed {closed}: each fd must close exactly once"
+    for fd in opened:
+        with pytest.raises(OSError) as error:
+            os.fstat(fd)
+        assert error.value.errno == errno.EBADF, f"fd {fd} is still open"
 
 
 @pytest.mark.parametrize("through", ["os", "libc"])

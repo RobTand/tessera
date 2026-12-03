@@ -106,13 +106,16 @@ _LEAF = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 def _read_below(directory: int, parts: "list[str]", path: str) -> bytes:
     """The leaf's bytes below an open ``directory``; every descriptor opened here is closed here."""
     if len(parts) > 1:
-        child = os.open(parts[0], _DIRECTORY, dir_fd=directory)
+        child = None
         try:
+            child = os.open(parts[0], _DIRECTORY, dir_fd=directory)
             return _read_below(child, parts[1:], path)
         finally:
-            os.close(child)
-    leaf = os.open(parts[0], _LEAF, dir_fd=directory)
+            if child is not None:
+                os.close(child)
+    leaf = None
     try:
+        leaf = os.open(parts[0], _LEAF, dir_fd=directory)
         if not stat.S_ISREG(os.fstat(leaf).st_mode):
             raise AlphabetEngineError(f"{PATH_ENV}={path!r} is not a regular file")
         chunks = []
@@ -120,19 +123,21 @@ def _read_below(directory: int, parts: "list[str]", path: str) -> bytes:
             chunks.append(chunk)
         return b"".join(chunks)
     finally:
-        os.close(leaf)
+        if leaf is not None:
+            os.close(leaf)
 
 
 def _read(parts: "list[str]", path: str) -> bytes:
     """The leaf's bytes, reached without following any symlink."""
+    root = None
     try:
         root = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-        try:
-            return _read_below(root, parts, path)
-        finally:
-            os.close(root)
+        return _read_below(root, parts, path)
     except OSError as error:
         raise AlphabetEngineError(f"{PATH_ENV}={path!r} cannot be opened without following a link: {error}") from None
+    finally:
+        if root is not None:
+            os.close(root)
 
 
 def _memfd_create(name: str) -> int:
