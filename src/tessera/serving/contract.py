@@ -1124,7 +1124,7 @@ def _validate_serving_loader(loaded_by: Any, at: str) -> None:
         raise ValueError(f"{at}.loaded_by names no module in this build: {loaded_by!r}")
 
 
-def _validate_native_extensions(entries: Any, where: str) -> None:
+def _validate_native_extensions(entries: Any, where: str, version: int) -> None:
     """``native_extensions`` must BE ``ext.NATIVE_EXTENSIONS``, and be legible.
 
     The contract publishes what the plugin EXECUTES; this block publishes what
@@ -1155,18 +1155,19 @@ def _validate_native_extensions(entries: Any, where: str) -> None:
     dependencies to ``json`` is the property that keeps that true.
     """
     from .ext import FALLBACK_REFUSED, FALLBACK_STATUSES, LANE_FIELDS, \
-        LANE_REQUIREMENT_FIELDS, NATIVE_EXTENSIONS
+        LANE_REQUIREMENT_FIELDS, native_extensions_for_version
     from .dispatch_spec import MODES, ROUTES
 
     if not isinstance(entries, list):
         raise ValueError(f"{where} must be a JSON array")
-    if entries != list(NATIVE_EXTENSIONS):
+    expected = native_extensions_for_version(version)
+    if entries != expected:
         raise ValueError(
             f"{where} is not what this build loads. It must equal "
             "tessera.serving.ext.NATIVE_EXTENSIONS, whose module_name_prefix is the constant "
             "the JIT load path itself asks cpp_extension.load for; a document that named a "
             "different extension -- or forgot one -- would be a claim about a runtime that "
-            f"does not exist. Published {entries!r}, loaded {list(NATIVE_EXTENSIONS)!r}.")
+            f"does not exist. Published {entries!r}, expected {expected!r}.")
     seen: set[str] = set()
     for i, entry in enumerate(entries):
         at = f"{where}[{i}]"
@@ -1508,7 +1509,7 @@ def validate_serving_contract(contract: Mapping[str, Any], *,
         versions["default_serve_image"], "runtime_contract.versions.default_serve_image")
 
     _validate_native_extensions(contract["native_extensions"],
-                                "runtime_contract.native_extensions")
+                                "runtime_contract.native_extensions", contract["contract_version"])
     _validate_stock_overrides(contract)
     _validate_construction(contract["construction"], "runtime_contract.construction")
     validate_producer_interface(contract["producer_interface"],

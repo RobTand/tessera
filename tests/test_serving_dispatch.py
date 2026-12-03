@@ -1143,7 +1143,11 @@ def test_versioned_activation_dispatch(monkeypatch, factory, operator, layer):
         method = parsed.get_quant_method(module, TARGET)
         assert callable(method.apply)
     else:
-        with pytest.raises(ValueError, match=operator):
+        from tessera.serving import backend
+
+        module.moe_config = types.SimpleNamespace(device=torch.device("cpu"))
+        monkeypatch.setattr(backend, "probed_platform_token", lambda *args, **kwargs: "sm_86")
+        with pytest.raises(ValueError, match=operator + ".*sm_121"):
             parsed.get_quant_method(module, TARGET)
 
 

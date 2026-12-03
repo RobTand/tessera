@@ -33,6 +33,8 @@ import os
 import shutil
 import sys
 
+from ..fragment_geometry import FRAGMENT_RATES, WINDOW_BITS
+from ..fragment_geometry import REGDIRECT_T2_PAIR
 from ..kernel_roster import SUPPORTED_RATES, WINDOW_BITS_SUPPORTED
 
 __all__ = [
@@ -326,7 +328,7 @@ ROUTED_FUSED_E2M1_LANE_REQUIRES = {
 #: GEMV serve stamps ``window_gemv`` on its route record (``fp8_gemv``), so a
 #: census histogram tells a substituted serve from a native one without the
 #: decoder field having to.
-NATIVE_EXTENSIONS = [
+_NATIVE_EXTENSIONS_V74 = [
     {
         # The window GEMV's module name is EXACT (no identity hash), so the
         # glob is the name with a ``*`` the validator's meaning-check
@@ -427,6 +429,30 @@ NATIVE_EXTENSIONS = [
         },
     },
 ]
+
+
+NATIVE_EXTENSIONS = _NATIVE_EXTENSIONS_V74 + [
+    {
+        "module_name_prefix": "tessera_" + source,
+        "filename_glob": "tessera_" + source + "*.so",
+        "match": MATCH_BASENAME_FNMATCH,
+        "source": f"csrc/{source}.cu",
+        "loaded_by": "tessera.serving.moe_route",
+        "routes": ["TESSERA_FP8"],
+        "lane": {"decoder": REGDIRECT_T2_PAIR[1], **predicate},
+        "when_unavailable": {mode: {"status": FALLBACK_REFUSED, "decoder": None}
+                             for mode in ("resident", "streamed")},
+    }
+    for source, predicate in (
+        ("regdirect_routed", {"requires": {"column_rates": list(FRAGMENT_RATES),
+                                          "window_bits": [WINDOW_BITS], "body": "window", "plane": "channel"}}),
+        ("two_term_fp8_quant", {}),
+    )
+]
+
+
+def native_extensions_for_version(version):
+    return NATIVE_EXTENSIONS if version >= 76 else _NATIVE_EXTENSIONS_V74
 
 
 def substitutes_when_unavailable(mode: str, module_name_prefix: str) -> bool:

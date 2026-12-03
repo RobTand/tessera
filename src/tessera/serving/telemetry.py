@@ -77,6 +77,7 @@ import time
 
 import torch
 
+from ..fragment_geometry import REGDIRECT_T2_PAIR
 from .flags import latched_path
 from .dispatch_spec import DENSE_WINDOW_FP8_E4M3MMA_T2, DENSE_WINDOW_FP8_T2, DENSE_WINDOW_NVFP4_T2, ROUTED_WINDOW_NVFP4_T2
 from ..metadata import ACTIVATION_OPERATORS
@@ -218,7 +219,7 @@ DECODER_NATIVE_ROUTED_WINDOW_CLASSES_BF16 = "native_routed_window_classes_bf16"
 #: Paired WINDOW LUT16 on native block-scaled FP4, not the retired TCQ lane.
 DECODER_NATIVE_FUSED_WINDOW_DENSE_E2M1 = "native_fused_window_dense_e2m1"
 DECODER_NATIVE_ROUTED_FUSED_WINDOW_E2M1 = "native_routed_fused_window_e2m1"
-DECODERS = frozenset((DECODER_NATIVE_SPAN2, DECODER_TORCH_STOCK, DECODER_TORCH_WINDOW,
+DECODERS = frozenset((REGDIRECT_T2_PAIR[1], DECODER_NATIVE_SPAN2, DECODER_TORCH_STOCK, DECODER_TORCH_WINDOW,
                       DECODER_WINDOW_GEMV, DECODER_NATIVE_WINDOW_GEMM,
                       DECODER_NATIVE_WINDOW_GEMM_BF16,
                       DECODER_NATIVE_FUSED_WINDOW_DENSE_T2, DECODER_NATIVE_FUSED_WINDOW_DENSE_E4M3MMA_T2,
@@ -287,6 +288,7 @@ ROUTE_FIELDS = (
     "tile_m",     # int; 0 where the route has no tile of its own
     "shape",      # compact problem-shape key
     "contract",   # what RAN, from ROUTE_CONTRACTS
+    "num_terms",  # selected quantizer term count
     "state",      # from ROUTE_STATES
     "reason",     # exact refusal reason; None when served
     "decoder",    # from DECODERS: which decoder produced the weight tile
@@ -446,6 +448,10 @@ def _process_rank():
     return None, None, "unavailable"
 
 
+def _selected_terms(contract):
+    return ACTIVATION_OPERATORS.get(contract, {}).get("num_terms")
+
+
 def emit_route(layer, *, kind: str, policy: str, symbol: str, tile_m: int = 0,
                shape: str = "", contract: str = "", state: str = "served",
                reason=None, decoder: str = "", platform: "str | None" = None,
@@ -474,6 +480,7 @@ def emit_route(layer, *, kind: str, policy: str, symbol: str, tile_m: int = 0,
         values = {
             "kind": str(kind), "policy": str(policy), "symbol": str(symbol),
             "tile_m": int(tile_m), "shape": str(shape), "contract": str(contract),
+            "num_terms": _selected_terms(contract),
             "state": str(state), "reason": None if reason is None else str(reason),
             "decoder": str(decoder),
             # NOT a caller's fact.  Every route module stamps the same value,
@@ -684,7 +691,7 @@ class _RouteTrace:
                 entries.append({
                     "policy": policy, "shape": shape, "symbol": symbol,
                     "decoder": decoder, "contract": contract, "kind": kind,
-                    "launches": count,
+                    "launches": count, "num_terms": _selected_terms(contract),
                     # The count is the SAME fact as the names plus the number
                     # of unnamed modules, always, and it is unchanged from the
                     # pre-#509 meaning: distinct named prefixes plus distinct

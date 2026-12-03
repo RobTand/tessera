@@ -1,20 +1,4 @@
-"""The register-direct routed MoE as one opaque Torch operation (stage 1; not selected).
-
-``tessera::routed_regdirect_classes`` is the explicit argument list of the register-direct
-kernel behind ``routed_class_dispatch``. Each mode supplies nine read-only weight planes.
-The two scratch lists remain in the call signature for existing callers. Each launch allocates
-its own workspace on its CUDA stream. The resource registry holds streams, events and the binding.
-
-The flow is the LUT class operation's (``routed_window_op._routed_window_classes``):
-gate/up with the SwiGLU epilogue at sorted route positions, the activation quantizer, down with
-the route weight at flat route ids, then the LUT library's ``token_sum``.  Today's LUT class
-kernel stays the default; this operation is selected nowhere until G3 v2 and an end-to-end serve.
-
-It lives outside ``tessera.serving`` on purpose: nothing in a serving process can reach its native
-library yet. Serving call sites must declare ``tessera_regdirect_routed`` in the
-``native_extensions`` table of ``runtime_contract.json``. A site that selects two-term
-activations must also declare ``tessera_two_term_fp8_quant``.
-"""
+"""Opaque register-direct MoE operation and resident FP8 serving binding."""
 from __future__ import annotations
 
 from typing import List, Optional
@@ -95,3 +79,44 @@ def bind(parameters: dict, kernel, device) -> tuple:
     resources = routed_class_dispatch._make_dispatch_resources(torch.device(device), kernel)
     return (list(payload[0][:n]), list(payload[2][:n]), [], [],
             resources, routed_class_dispatch._retain_dispatch_resources(resources))
+
+
+class ResidentRegDirect:
+    """Retain the fragment planes and stream resources for one routed T2 stack."""
+
+    def __init__(self, prepared, top_k):
+        from . import regdirect_binding, regdirect_routed, routed_fused, two_term_fp8_cuda
+        from .fragment_geometry import REGDIRECT_T2_PAIR
+
+        self.launch_pair = REGDIRECT_T2_PAIR
+        self.PROFILER_LABEL = self.launch_pair[0]
+        self.device = prepared.device
+        self.top_k = top_k
+        classes = prepared.expert_classes
+        self.starts = [c["start"] for c in classes]
+        self.ends = [c["end"] for c in classes]
+        self.order = list(range(len(classes)))
+        parameters, kernel = regdirect_binding.build_layer(
+            prepared.gate, prepared.up, prepared.down, classes, self.device,
+            top_k=top_k, two_term_act=True)
+        self.gate_up, self.down, _, _, self.resources, self.key = bind(parameters, kernel, self.device)
+        with torch.cuda.device(self.device):
+            regdirect_routed._ext()
+            two_term_fp8_cuda._ext()
+            routed_fused._ext(TOKEN_SUM_LIBRARY)
+
+    def named_tensors(self):
+        from .regdirect_routed import PAYLOAD_FIELDS
+
+        for group, planes in (("gate_up", self.gate_up), ("down", self.down)):
+            for name, tensor in zip(PAYLOAD_FIELDS, planes, strict=True):
+                yield f"{group}.{name}", tensor
+        yield "dispatch.empty", self.resources.empty
+
+    def __call__(self, x, expert_ids, weights, *, apply_router_weight_on_input, swiglu_limit):
+        if expert_ids.shape[1] != self.top_k:
+            raise ValueError(f"register-direct expects top_k={self.top_k}, got {expert_ids.shape[1]}")
+        return routed_regdirect_classes(
+            x, expert_ids, weights, None, self.gate_up, self.down, [], [],
+            self.starts, self.ends, self.order, self.key, apply_router_weight_on_input,
+            float("inf") if swiglu_limit is None else swiglu_limit)

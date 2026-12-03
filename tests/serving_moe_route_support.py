@@ -36,18 +36,23 @@ def _stack(experts=EXPERTS, hidden=HIDDEN, inter=INTER):
         w13_blobs.append([gate, up])
         w2_blobs.append(down)
         reference.append({"gate": gate_ref, "up": up_ref, "down": down_ref})
-    scheme = {
+    scheme = _stack_scheme(experts, hidden, inter, Q256, max(len(b) for pair in w13_blobs for b in pair),
+                           max(len(b) for b in w2_blobs))
+    return w13_blobs, w2_blobs, scheme, reference
+
+
+def _stack_scheme(experts, hidden, inter, rung, w13_stride, w2_stride):
+    return {
         "family": TESSERA_FP8, "structure": "routed_moe", "grid": "E4M3", "body": "WINDOW",
         "plane": "CHANNEL", "experts": experts,
         "expert_ids": list(range(experts)),
         "expert_classes": [{"start": 0, "end": experts,
-                            "q256": {"w13": [Q256, Q256], "w2": [Q256]}}],
+                            "q256": {"w13": [rung, rung], "w2": [rung]}}],
         "groups": {
-            "w13": {"rows": 2 * inter, "columns": hidden, "q256": Q256,
-                    "wire_stride": max(len(b) for pair in w13_blobs for b in pair),
+            "w13": {"rows": 2 * inter, "columns": hidden, "q256": rung,
+                    "wire_stride": w13_stride,
                     "roles": [["gate_proj", inter], ["up_proj", inter]]},
-            "w2": {"rows": hidden, "columns": inter, "q256": Q256,
-                   "wire_stride": max(len(b) for b in w2_blobs),
+            "w2": {"rows": hidden, "columns": inter, "q256": rung,
+                   "wire_stride": w2_stride,
                    "roles": [["down_proj", hidden]]}},
     }
-    return w13_blobs, w2_blobs, scheme, reference
