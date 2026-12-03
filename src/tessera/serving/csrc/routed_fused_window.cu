@@ -1654,13 +1654,13 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_kernel(const Params p
                 n_role = role_pick(p.roles.rows, e);
                 col0 = role_pick(p.roles.col, e);
             }
-            // This warp's 16-row blocks that hold a route.  On the wide
-            // superblock a block wholly past ``mb`` is padding: its rows are
-            // never written (the epilogue's ``r >= mb``), so its fragment
-            // loads and MMAs are skipped.  ``mb`` is the item's, so the branch
-            // is warp-uniform around ``mma.sync``, and a live row's
-            // accumulator sees the same MMAs in the same order either way.
-            // The 64-route launch keeps its published code (every block live).
+            // This warp's 16-row MMA blocks (16 routes for T1, 8 paired routes
+            // for T2) that hold a live route.  On the wide T1 superblock and
+            // on both T2 superblocks a block wholly past ``mb`` is padding:
+            // its rows are never written (the epilogue's ``r >= mb``), so its
+            // fragment loads and MMAs are skipped.  ``mb`` is warp-uniform
+            // around ``mma.sync``; every live row sees identical MMAs.  The
+            // 64-route T1 launch keeps its published code (every block live).
             const int live = (!T2 && BMT == BM) ? MI :
                 min(MI, max(0, (mb - (WROWS / (T2 ? 2 : 1)) * mw + (T2 ? 7 : 15)) >> (T2 ? 3 : 4)));
             float acc[MI][4][4];
