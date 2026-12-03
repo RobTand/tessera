@@ -645,7 +645,9 @@ the engine. It returns `False` when no library is configured. Without that call,
 no effect.
 
 The engine serves one path: the class of all 65,536 S6b words behind `scale_codec.classification_census` and
-`legal_set_digest` (1.1 s in Python, 0.6-3.8 ms native). Today only tests call those two functions.
+`legal_set_digest`. In the same-core A/B of Flux job `f65F5SrvgVu` (`19580a821`, library `b04d36a5`), the census took
+1.08-1.51 s in Python and 3.6-3.7 ms native, and `legal_set_digest` 1.04-1.17 s and 0.44-0.54 ms. Today only tests
+call those two functions.
 Everything else in `container`, `canonical`, `scale_codec`, `trellis` and `layout` stays in Python, because nothing
 native beat the best Python on the CI executor (`docs/measurements/2026-12-03-tessera-wire-rs-benchmark.md`):
 - Every SHA-256 path: `container.parse`, `serialize` and `verify_plane_region`, `canonical.digest`, and the plane
@@ -654,8 +656,10 @@ native beat the best Python on the CI executor (`docs/measurements/2026-12-03-te
 - `canonical.encode_uint`/`decode_uint`, `trellis.body_bits` and `replayable_codes`: one call costs less than, or
   about the same as, the `ctypes` call floor.
 - The BODY plane's bit count. `trellis.body_bits_total` sums `body_bits` over a rate schedule in closed form
-  (`body_bits` is affine in the rate). It is exact for `int` rates and takes the per-column sum for any other type.
-  It is 8x faster than a native sum behind `ctypes`, and the layout uses it.
+  (`body_bits` is affine in the rate). It takes the closed form only for a `tuple` or `list` whose elements and extents
+  are exactly `int`, and the per-column sum for anything else. On a 16,384-column schedule it took 0.71-0.77 ms,
+  against 3.1-4.9 ms for the per-column sum and 1.02-1.04 ms for the native sum this branch measured and removed. The
+  layout uses it.
 
 **Selection.** `TESSERA_WIRE_ENGINE` is `auto` (default), `python` or `rust`. `TESSERA_WIRE_RS_LIB` is the absolute
 path of the library, and `TESSERA_WIRE_RS_SHA256` is its pinned digest. `enable()` and each engine call read the
