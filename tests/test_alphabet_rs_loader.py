@@ -46,7 +46,7 @@ def no_copy(monkeypatch):
     def refuse(*args, **kwargs):
         raise AssertionError("the loader copied bytes it had not verified, or wrote them to a file")
     monkeypatch.setattr(tempfile, "mkdtemp", refuse)
-    monkeypatch.setattr(os, "memfd_create", refuse)
+    monkeypatch.setattr(_alphabet_rs, "_memfd_create", refuse)
 
 
 @pytest.fixture
@@ -173,6 +173,26 @@ def test_an_interrupt_mid_walk_leaves_no_descriptor_open(quiet_env, library, mon
     assert _lowest_free_fd() == fd, "an interrupted walk leaked a descriptor"
 
 
+@pytest.mark.parametrize("through", ["os", "libc"])
+def test_a_memfd_seals_with_the_kernel_constants(monkeypatch, through):
+    """Both creation paths give a memfd that takes and reports every seal; python-build-standalone 3.12 has only libc."""
+    if through == "libc":
+        monkeypatch.delattr(os, "memfd_create", raising=False)
+    elif not hasattr(os, "memfd_create"):
+        pytest.skip("this CPython build has no os.memfd_create; the libc case covers it")
+    fd = _lowest_free_fd()
+    memfd = _alphabet_rs._memfd_create("tessera-alphabet-rs-test")
+    try:
+        os.write(memfd, b"sealed")
+        fcntl.fcntl(memfd, _alphabet_rs.F_ADD_SEALS, _alphabet_rs.SEALS)
+        assert fcntl.fcntl(memfd, _alphabet_rs.F_GET_SEALS) & _alphabet_rs.SEALS == _alphabet_rs.SEALS
+        with pytest.raises(PermissionError):
+            os.write(memfd, b"x")
+    finally:
+        os.close(memfd)
+    assert _lowest_free_fd() == fd
+
+
 def test_alphabet_never_imports_the_loader():
     """The dependency points down: only the loader names ``alphabet``, never the reverse."""
     tree = ast.parse(Path(alphabet.__file__).read_text())
@@ -196,7 +216,6 @@ def test_the_real_engine_is_scoped_and_sealed(monkeypatch):
         assert engine.sha256 == os.environ[PIN_ENV]
     assert alphabet._active_engine() is None
     assert _alphabet_rs.load() is engine, "one digest maps to one loaded library"
-    seals = fcntl.F_SEAL_SEAL | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_WRITE
-    assert fcntl.fcntl(engine.memfd, fcntl.F_GET_SEALS) & seals == seals
+    assert fcntl.fcntl(engine.memfd, _alphabet_rs.F_GET_SEALS) & _alphabet_rs.SEALS == _alphabet_rs.SEALS
     with pytest.raises(PermissionError):
         os.pwrite(engine.memfd, b"x", 0)

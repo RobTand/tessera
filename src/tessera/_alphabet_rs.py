@@ -54,7 +54,11 @@ _OK, _REFUSED = 0, 1
 _SIZE, _PTR, _F64, _I32 = ctypes.c_size_t, ctypes.c_void_p, ctypes.c_double, ctypes.c_int32
 #: The largest value each integer ABI type carries.  A larger Python int would wrap at the boundary.
 _SIZE_MAX, _U32_MAX = (1 << (8 * ctypes.sizeof(ctypes.c_size_t))) - 1, (1 << 32) - 1
-_SEALS = fcntl.F_SEAL_SEAL | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_WRITE
+#: Linux ABI values (linux/fcntl.h, linux/memfd.h).  Fixed by the kernel on every architecture, and spelled
+#: here because some CPython builds (python-build-standalone 3.12) export neither these nor os.memfd_create.
+F_ADD_SEALS, F_GET_SEALS = 1033, 1034
+SEALS = 1 | 2 | 4 | 8  # F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE
+_MFD_CLOEXEC, _MFD_ALLOW_SEALING = 1, 2
 _SIGNATURES = {
     "tas_gaussian_source": (_SIZE, _F64, _PTR),
     "tas_group_scaled_source": (_F64, _SIZE, _SIZE, _PTR, _PTR),
@@ -131,15 +135,28 @@ def _read(parts: "list[str]", path: str) -> bytes:
         raise AlphabetEngineError(f"{PATH_ENV}={path!r} cannot be opened without following a link: {error}") from None
 
 
+def _memfd_create(name: str) -> int:
+    """``memfd_create(name, MFD_CLOEXEC | MFD_ALLOW_SEALING)``, through libc when ``os`` lacks it."""
+    flags = _MFD_CLOEXEC | _MFD_ALLOW_SEALING
+    create = getattr(os, "memfd_create", None)
+    if create is not None:
+        return create(name, flags)
+    function = ctypes.CDLL(None, use_errno=True).memfd_create
+    function.argtypes, function.restype = (ctypes.c_char_p, ctypes.c_uint), ctypes.c_int
+    fd = function(name.encode(), flags)
+    if fd < 0:
+        error = ctypes.get_errno()
+        raise AlphabetEngineError(f"memfd_create failed: {os.strerror(error)}")
+    return fd
+
+
 def _sealed(data: bytes, digest: str) -> int:
     """A sealed ``memfd`` holding exactly ``data``; the caller owns the descriptor."""
-    if not hasattr(os, "memfd_create"):
-        raise AlphabetEngineError("loading the engine needs os.memfd_create (Linux, CPython >= 3.8)")
-    memfd = os.memfd_create(f"tessera-alphabet-rs-{digest[:16]}", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+    memfd = _memfd_create(f"tessera-alphabet-rs-{digest[:16]}")
     try:
         with os.fdopen(memfd, "wb", closefd=False) as handle:
             handle.write(data)
-        fcntl.fcntl(memfd, fcntl.F_ADD_SEALS, _SEALS)
+        fcntl.fcntl(memfd, F_ADD_SEALS, SEALS)
         return memfd
     except BaseException:
         os.close(memfd)
