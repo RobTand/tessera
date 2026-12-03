@@ -7,7 +7,7 @@ from operator import index
 from typing import TYPE_CHECKING
 
 from .errors import GrammarError
-from .rdna_quant import _resolve_neg
+from .lazy_neg import resolve_neg_float as _resolve_neg
 
 if TYPE_CHECKING:
     import torch
