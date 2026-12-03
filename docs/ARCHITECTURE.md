@@ -78,6 +78,11 @@ The dense and grouped Triton kernels use 64-bit row, expert and packed-word offs
 A caller-supplied output must occupy a separate byte range from each input and prepared tensor.
 Grouped SoA preparation checks the dtype, device and contiguous storage of each plane.
 Word counts must fit each expert's slice. Run offsets must partition the flat table or match the expert stride in a rectangular table.
+Grouped SoA preparation refuses invalid `window_bits`, and `prepare_window_gemm` refuses `perm` shapes other than `(cols,)`.
+`prepare_window_gemm` and grouped SoA preparation refuse invalid run records and permutation entries through `tessera.window_gemm.require_runs_and_perm` ([issue 2137](https://github.com/RobTand/tessera/issues/2137)).
+Each run needs a rate in `1..window_bits`, `0 <= col0`, `0 <= ncols` and `col0 + ncols <= cols`.
+Its word span `word0 + 16 * rate * ncols` must fit in the expert's `tile_words`.
+Each `perm` entry must be in `[0, cols)`.
 `PreparedWindowGemm` and `PreparedGroupedWindowGemm` keep the same dataclass tensor fields on every platform.
 `prepare_window_gemm` and `PreparedGroupedWindowGemm` validate `(block_m, block_n, block_k)` through `tessera.window_geometry.require_block_sizes` ([issue 1826](https://github.com/RobTand/tessera/issues/1826)).
 
