@@ -22,8 +22,9 @@ struct Params {
     union { uint16_t* out; uint8_t* out_codes; };
     int experts, table_experts, rows, groups, window, routes, top_k, a_row_mode;
     float limit, input_global;
-    int split_capacity, wgps, lds_bytes;
+    int split_capacity, wgps, lds_bytes, parts;
     float* partials;
+    float* carry;
 };
 
 struct QuantOutput {
@@ -96,6 +97,8 @@ __device__ __forceinline__ int expert_for(const int* prefix, int experts, unsign
 }
 
 #if defined(TESSERA_RDNA_GFX11) || defined(TESSERA_RDNA_GFX12)
+using tessera::rdna::tree_reduce_slices;
+
 // The first explicit kernel argument is Params. Read it from the AMD constant
 // kernarg segment at each phase. The tied scalar operand prevents LLVM from
 // hoisting every phase's pointers into SGPRs for the whole persistent loop.
@@ -234,10 +237,12 @@ enum Operation { Down = 1, GateUp, GateQuant, DownPartials };
 constexpr int projection_count(int op) { return op == GateUp || op == GateQuant ? 2 : 1; }
 
 // Single-source tile body shared by kernel and dense_kernel without a device-call CGSCC boundary
-// (keeping persistent BF16/dump producer ISA and VGPR allocation bit-identical).
+// (keeping persistent BF16/dump producer ISA and VGPR allocation bit-identical). Uses a plain
+// block (not do/while) so the canonical-part carry branch continues the enclosing loop directly.
 #define TESSERA_RDNA_A4_TILE_BODY(DENSE) \
-    do { \
-            const int n = tile * 64 + wave * 16 + (lane & 15); \
+    { \
+            int dump_n = 0; \
+            if constexpr (Dump) dump_n = tile * 64 + wave * 16 + (lane & 15); \
             const auto& weights = *phase_args(); \
             const int* prefix = weights.rate_offsets + int64_t(e) * (weights.groups + 1); \
             const int64_t stride = int64_t(prefix[weights.groups]) * 16; \
@@ -245,6 +250,9 @@ constexpr int projection_count(int op) { return op == GateUp || op == GateQuant 
             const int64_t tile_group = (int64_t(e) * tiles + tile) * P * weights.groups; \
             const int pair = wave * 8 + ((lane & 15) >> 1); \
             const int parity = lane & 1, quartet = 2 * parity + (lane >> 4); \
+            const int part = int(slice) * per_slice + j; \
+            const int first_group = Dump ? 0 : int((uint64_t(weights.groups) * part) >> part_shift); \
+            const int last_group = Dump ? weights.groups : int((uint64_t(weights.groups) * (part + 1)) >> part_shift); \
             F32Fragment acc[P][MT] = {}; \
             int s = first_group, last = last_group; \
             while (s < last) { \
@@ -294,8 +302,8 @@ constexpr int projection_count(int op) { return op == GateUp || op == GateQuant 
                         uint32_t mine = lookup<L>(words[proj], before[proj], pos.shift, table + (NT == 1 ? 0 : proj * size)); \
                         if constexpr (Dump) { \
                             const int64_t k = int64_t(weights.groups) * 16; \
-                            if (n < weights.rows) { \
-                                auto* out = weights.dump + ((int64_t(e) * P + proj) * weights.rows + (n & ~1)) * k \
+                            if (dump_n < weights.rows) { \
+                                auto* out = weights.dump + ((int64_t(e) * P + proj) * weights.rows + (dump_n & ~1)) * k \
                                             + int64_t(original) * 16 + quartet * 4; \
                                 uint32_t hi = (mine >> 4) & 0x0f0f0f0f, lo = mine & 0x0f0f0f0f; \
                                 __builtin_memcpy(out, &hi, 4); \
@@ -331,30 +339,85 @@ constexpr int projection_count(int op) { return op == GateUp || op == GateQuant 
                 } \
                 s = stop; \
             } \
-            if constexpr (!Dump) if (n < setup.rows) { \
-                const auto& out = *phase_args(); \
-                _Pragma("unroll") \
-                for (int m = 0; m < MT; ++m) { \
-                    _Pragma("clang loop unroll(disable)") \
-                    for (int i = 0; i < 8; ++i) { \
-                        int offset = 16 * m + Wmma::wmma_c_row(lane, i); \
-                        if (offset >= available) continue; \
-                        int pos = begin + offset; \
-                        if (Op == DownPartials || splits > 1) { \
+            if constexpr (!Dump) { \
+                if (per_slice > 1) { \
+                    const auto& carry_args = *phase_args(); \
+                    const int ctid = (wave << 5) | lane; \
+                    uint32_t bx_carry = blockIdx.x; \
+                    asm volatile("" : "+s"(bx_carry)); \
+                    const int64_t grid_blocks = int64_t(gridDim.y) * gridDim.x; \
+                    const int64_t bid = int64_t(blockIdx.y) * gridDim.x + bx_carry; \
+                    constexpr int64_t slot_f4 = int64_t(P) * MT * 2 * launch_threads; \
+                    unsigned carry_mask = unsigned(j); \
+                    int lvl = 0; \
+                    for (; carry_mask & 1u; ++lvl, carry_mask >>= 1) { \
+                        const int64_t slot_id = int64_t(lvl) * grid_blocks + bid; \
+                        const float4* saved = reinterpret_cast<const float4*>(carry_args.carry) + slot_id * slot_f4 + ctid; \
+                        _Pragma("unroll") \
+                        for (int proj = 0; proj < P; ++proj) { \
+                            float4 buf[MT * 2]; \
+                            const int base = proj * MT * 2; \
                             _Pragma("unroll") \
-                            for (int proj = 0; proj < P; ++proj) \
-                                out.partials[((int64_t(slice * P + proj) * out.routes + pos) * out.rows) + n] = acc[proj][m][i]; \
-                        } else if constexpr (Op == GateQuant) { \
-                            Vec<uint16_t, 1> bits{output<2>(out, acc[0][m][i], acc[1][m][i], scale, pos)}; \
-                            write_quant<1>(quant_output(out), int64_t(pos) * out.rows + n, bits); \
-                        } else { \
-                            int row = !(DENSE) && P == 1 && out.sorted ? out.sorted[pos] : pos; \
-                            out.out[int64_t(row) * out.rows + n] = output<P, (DENSE)>(out, acc[0][m][i], acc[P-1][m][i], scale, pos); \
+                            for (int idx = 0; idx < MT * 2; ++idx) buf[idx] = saved[(base + idx) * launch_threads]; \
+                            _Pragma("unroll") \
+                            for (int m = 0; m < MT; ++m) { \
+                                const float4 v0 = buf[m * 2 + 0]; \
+                                const float4 v1 = buf[m * 2 + 1]; \
+                                acc[proj][m][0] = __fadd_rn(v0.x, acc[proj][m][0]); \
+                                acc[proj][m][1] = __fadd_rn(v0.y, acc[proj][m][1]); \
+                                acc[proj][m][2] = __fadd_rn(v0.z, acc[proj][m][2]); \
+                                acc[proj][m][3] = __fadd_rn(v0.w, acc[proj][m][3]); \
+                                acc[proj][m][4] = __fadd_rn(v1.x, acc[proj][m][4]); \
+                                acc[proj][m][5] = __fadd_rn(v1.y, acc[proj][m][5]); \
+                                acc[proj][m][6] = __fadd_rn(v1.z, acc[proj][m][6]); \
+                                acc[proj][m][7] = __fadd_rn(v1.w, acc[proj][m][7]); \
+                            } \
+                        } \
+                    } \
+                    if (j + 1 < per_slice) { \
+                        const int64_t slot_id = int64_t(lvl) * grid_blocks + bid; \
+                        float4* dst = reinterpret_cast<float4*>(carry_args.carry) + slot_id * slot_f4 + ctid; \
+                        _Pragma("unroll") \
+                        for (int proj = 0; proj < P; ++proj) { \
+                            _Pragma("unroll") \
+                            for (int m = 0; m < MT; ++m) { \
+                                const int off = (proj * MT + m) * 2 * launch_threads; \
+                                dst[off] = make_float4(acc[proj][m][0], acc[proj][m][1], \
+                                                       acc[proj][m][2], acc[proj][m][3]); \
+                                dst[off + launch_threads] = make_float4(acc[proj][m][4], acc[proj][m][5], \
+                                                                        acc[proj][m][6], acc[proj][m][7]); \
+                            } \
+                        } \
+                        ++j; \
+                        continue; \
+                    } \
+                } \
+                const int n = tile * 64 + wave * 16 + (lane & 15); \
+                if (n < setup.rows) { \
+                    const auto& out = *phase_args(); \
+                    _Pragma("unroll") \
+                    for (int m = 0; m < MT; ++m) { \
+                        _Pragma("clang loop unroll(disable)") \
+                        for (int i = 0; i < 8; ++i) { \
+                            int offset = 16 * m + Wmma::wmma_c_row(lane, i); \
+                            if (offset >= available) continue; \
+                            int pos = begin + offset; \
+                            if (Op == DownPartials || splits > 1) { \
+                                _Pragma("unroll") \
+                                for (int proj = 0; proj < P; ++proj) \
+                                    out.partials[((int64_t(slice * P + proj) * out.routes + pos) * out.rows) + n] = acc[proj][m][i]; \
+                            } else if constexpr (Op == GateQuant) { \
+                                Vec<uint16_t, 1> bits{output<2>(out, acc[0][m][i], acc[1][m][i], scale, pos)}; \
+                                write_quant<1>(quant_output(out), int64_t(pos) * out.rows + n, bits); \
+                            } else { \
+                                int row = !(DENSE) && P == 1 && out.sorted ? out.sorted[pos] : pos; \
+                                out.out[int64_t(row) * out.rows + n] = output<P, (DENSE)>(out, acc[0][m][i], acc[P-1][m][i], scale, pos); \
+                            } \
                         } \
                     } \
                 } \
             } \
-    } while (0)
+    }
 
 template<int L, int Op, int NT, int MT, bool Dump>
 __global__ __launch_bounds__(128) void kernel(Params launch, unsigned items) {
@@ -367,15 +430,17 @@ __global__ __launch_bounds__(128) void kernel(Params launch, unsigned items) {
     unsigned tiles = (unsigned(launch.rows) + 63) / 64;
     int splits = gridDim.y;
     if constexpr (!Dump) if (launch.prefix) {
-        items = launch.prefix[launch.experts];
+        items = unsigned(__builtin_amdgcn_readfirstlane(launch.prefix[launch.experts]));
         if (splits > 1)
-            splits = tessera::rdna::routed_live_splits<P>(launch, items, tiles, splits);
+            splits = __builtin_amdgcn_readfirstlane(
+                tessera::rdna::routed_live_splits<P>(launch, items, tiles, splits));
     }
-    const unsigned shift = __ffs(splits) - 1, slice = blockIdx.y & (splits - 1);
+    const unsigned shift = unsigned(__ffs(splits) - 1), slice = blockIdx.y & (splits - 1);
     auto range = work_range(blockIdx.x, gridDim.x, blockIdx.y, gridDim.y, splits, tiles);
     if (range.item >= items) return;
-    const int first_group = (uint64_t(launch.groups) * slice) >> shift;
-    const int last_group = (uint64_t(launch.groups) * (slice + 1)) >> shift;
+    const int parts = Dump ? 1 : launch.parts;
+    const unsigned part_shift = Dump ? 0u : unsigned(__ffs(parts) - 1);
+    const int per_slice = Dump ? 1 : (parts >> shift);
     auto* scale_table = reinterpret_cast<uint16_t*>(table + NT * size);
     constexpr bool use_scale_table = has_scale_table(L, NT, MT, Dump);
     if constexpr (use_scale_table) {
@@ -422,9 +487,14 @@ __global__ __launch_bounds__(128) void kernel(Params launch, unsigned items) {
                 a_rows[m] = arow(setup, pos, setup.sorted ? setup.sorted[pos] : pos);
             }
         }
-        unsigned tile = range.first;
-        for (; tile < tiles; tile += range.stride) {
+        unsigned tile = __builtin_amdgcn_readfirstlane(range.first);
+        int j = 0;
+        while (tile < tiles) {
+            tile = __builtin_amdgcn_readfirstlane(tile);
+            j = __builtin_amdgcn_readfirstlane(j);
             TESSERA_RDNA_A4_TILE_BODY(false);
+            j = 0;
+            tile += range.stride;
         }
         range.item += tile / tiles;
         range.first = tile % tiles;
@@ -442,9 +512,10 @@ __global__ __launch_bounds__(launch_threads) void dense_kernel(Params launch, un
     const int tid = threadIdx.x, lane = tid % 32, wave = tid / 32;
     const unsigned tiles = (unsigned(launch.rows) + 63) / 64;
     auto [item, tile] = dense_strip_421(blockIdx.x, items, tiles, div4t);
-    const unsigned slice = blockIdx.y, splits = gridDim.y, shift = __ffs(splits) - 1;
-    const int first_group = (uint64_t(launch.groups) * slice) >> shift;
-    const int last_group = (uint64_t(launch.groups) * (slice + 1)) >> shift;
+    const unsigned slice = blockIdx.y, splits = gridDim.y, shift = unsigned(__ffs(splits) - 1);
+    const int parts = launch.parts;
+    const unsigned part_shift = unsigned(__ffs(parts) - 1);
+    const int per_slice = parts >> shift;
     auto* scale_table = reinterpret_cast<uint16_t*>(table + NT * size);
     constexpr bool use_scale_table = has_scale_table(L, NT, MT, false);
     if constexpr (use_scale_table) {
@@ -468,7 +539,12 @@ __global__ __launch_bounds__(launch_threads) void dense_kernel(Params launch, un
         if (P == 1 && m && 16 * m >= available) continue;
         a_rows[m] = begin + min(16 * m + (lane & 15), available - 1);
     }
-    TESSERA_RDNA_A4_TILE_BODY(true);
+    int j = 0;
+    for (;;) {
+        j = __builtin_amdgcn_readfirstlane(j);
+        TESSERA_RDNA_A4_TILE_BODY(true);
+        break;
+    }
 #endif
 }
 #undef TESSERA_RDNA_A4_TILE_BODY
@@ -477,17 +553,12 @@ __global__ __launch_bounds__(launch_threads) void dense_kernel(Params launch, un
 template<int P, int V, bool Token>
 __device__ __forceinline__ Vec<uint16_t, V> reduce_route(const Params& p, int splits, int pos, unsigned n) {
     int64_t count = int64_t(p.routes) * p.rows;
-    Vec<float, V> acc[P] = {};
-    for (int slice = 0; slice < splits; ++slice) {
-        #pragma unroll
-        for (int proj = 0; proj < P; ++proj) {
-            auto src = p.partials + (slice * P + proj) * count + int64_t(pos) * p.rows + n;
-            Vec<float, V> v;
-            __builtin_memcpy(&v, __builtin_assume_aligned(src, sizeof(v)), sizeof(v));
-            // A collapsed producer passes its WMMA result directly to the BF16 epilogue.
-            if (Token && splits == 1) acc[proj] = v;
-            else acc[proj] += v;
-        }
+    int64_t slice_stride = int64_t(P) * count;
+    Vec<float, V> acc[P];
+    #pragma unroll
+    for (int proj = 0; proj < P; ++proj) {
+        const float* base = p.partials + int64_t(proj) * count + int64_t(pos) * p.rows + n;
+        acc[proj] = tree_reduce_slices<V, Token>(base, slice_stride, splits);
     }
     int e = p.offsets ? expert_for(p.offsets, p.experts, pos) : 0;
     const Ratios<P> scale(p, e);
@@ -502,7 +573,8 @@ template<int P, int V, bool Quant>
 __device__ __forceinline__ void reduce_rows(Params p, int splits, unsigned chunks) {
 #if defined(TESSERA_RDNA_GFX11) || defined(TESSERA_RDNA_GFX12)
     if (p.prefix && splits > 1) {
-        splits = routed_live_splits<P>(p, p.prefix[p.experts], (unsigned(p.rows) + 63) / 64, splits);
+        splits = __builtin_amdgcn_readfirstlane(
+            routed_live_splits<P>(p, p.prefix[p.experts], (unsigned(p.rows) + 63) / 64, splits));
         if (splits == 1) return;
     }
     for (uint64_t block = blockIdx.x; block < uint64_t(p.routes) * chunks; block += gridDim.x) {
@@ -534,7 +606,8 @@ __global__ void reduce_splits_quant(Params p, int splits, unsigned chunks) {
 template<int V>
 __global__ void reduce_splits_token_sum(Params p, int splits, unsigned chunks, TokenOutput token) {
 #if defined(TESSERA_RDNA_GFX11) || defined(TESSERA_RDNA_GFX12)
-    splits = routed_live_splits<1>(p, p.prefix[p.experts], (unsigned(p.rows) + 63) / 64, splits);
+    splits = __builtin_amdgcn_readfirstlane(
+        routed_live_splits<1>(p, p.prefix[p.experts], (unsigned(p.rows) + 63) / 64, splits));
     unsigned tokens = unsigned(p.routes) / unsigned(p.top_k);
     for (uint64_t block = blockIdx.x; block < uint64_t(tokens) * chunks; block += gridDim.x) {
         unsigned t = block / chunks, n = ((block % chunks) * blockDim.x + threadIdx.x) * V;
@@ -655,8 +728,15 @@ inline hipError_t launch(Params p, int projections, int tables, bool dump, hipSt
     if (shape.tiles < 0) return hipErrorInvalidConfiguration;
     if (!shape.tiles) return hipSuccess;
     if (!valid_producer_grid(shape.blocks, shape.splits)) return hipErrorInvalidConfiguration;
-    if (p.rows <= 0 || (projections != 1 && projections != 2) ||
-        (shape.splits > 1 && !p.partials)) return hipErrorInvalidValue;
+    if (p.rows <= 0 || (projections != 1 && projections != 2)) return hipErrorInvalidValue;
+    const int expected_parts = dump ? 1 : canonical_parts(p.rows, p.groups);
+    if (shape.parts != expected_parts ||
+        !valid_canonical_parts(shape.parts, p.groups, shape.splits, dump))
+        return hipErrorInvalidConfiguration;
+    if (shape.splits > 1 && !p.partials) return hipErrorInvalidValue;
+    const int carry_planes = dump ? 0 : carry_planes_folded(shape.parts, shape.splits, p.prefix != nullptr);
+    if (carry_planes > 0 && (!p.carry || uintptr_t(p.carry) % alignof(float4) != 0))
+        return hipErrorInvalidValue;
     const bool split_tokens = token.out && shape.splits > 1;
     const Operation op = quant.codes ? GateQuant : split_tokens ? DownPartials : projections == 1 ? Down : GateUp;
     const bool dense = use_dense_kernel(dump, p.prefix != nullptr, shape.tiles, shape.blocks);
@@ -686,6 +766,7 @@ inline hipError_t launch(Params p, int projections, int tables, bool dump, hipSt
     p.split_capacity = shape.split_capacity;
     p.wgps = shape.wgps;
     p.lds_bytes = int(bytes);
+    p.parts = shape.parts;
     void* args[] = {&p, &items, &div4t};
     auto status = hipLaunchKernel(fn, dim3(shape.blocks, shape.splits), dim3(launch_threads), args, bytes, stream);
     if (status == hipSuccess && token.out && !split_tokens)
@@ -787,7 +868,7 @@ void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at:
     p.weight_global = wire[8].const_data_ptr<float>();
     p.experts = e; p.table_experts = tables.size(0); p.groups = groups; p.rows = rows; p.window = window;
     p.top_k = top_k; p.a_row_mode = !routing.empty() && proj == 1; p.limit = limit; p.input_global = input_global;
-    at::Tensor x, partials, inverse, routed;
+    at::Tensor x, partials, carry, inverse, routed;
     QuantOutput quant{};
     TokenOutput token{};
     bool dump = inputs.empty();
@@ -844,7 +925,12 @@ void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at:
                                routed_bm, dump, shape));
     TORCH_CHECK(!shape.tiles || valid_producer_grid(shape.blocks, shape.splits),
                 "RDNA W4A4 launch produced invalid grid blocks=", shape.blocks, " splits=", shape.splits);
-    if (shape.splits > 1) {
+    const int expected_parts = dump ? 1 : canonical_parts(rows, groups);
+    TORCH_CHECK(!shape.tiles || (shape.parts == expected_parts &&
+                                 valid_canonical_parts(shape.parts, groups, shape.splits, dump)),
+                "RDNA W4A4 launch produced invalid canonical parts=", shape.parts,
+                " expected=", expected_parts, " splits=", shape.splits);
+    if (shape.tiles && shape.splits > 1) {
         partials = at::empty({shape.splits, proj, p.routes, rows}, out.options().dtype(at::kFloat));
         p.partials = partials.mutable_data_ptr<float>();
         if (sum_tokens) {
@@ -854,6 +940,13 @@ void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at:
     } else if (sum_tokens) {
         routed = at::empty({p.routes, rows}, out.options());
         p.out = reinterpret_cast<uint16_t*>(routed.mutable_data_ptr<at::BFloat16>());
+    }
+    const int carry_planes = (!shape.tiles || dump)
+        ? 0 : carry_planes_folded(shape.parts, shape.splits, p.prefix != nullptr);
+    if (carry_planes > 0) {
+        const int64_t carry_elems = int64_t(carry_planes) * shape.blocks * proj * shape.mt * 8 * launch_threads;
+        carry = at::empty({carry_elems}, out.options().dtype(at::kFloat));
+        p.carry = carry.mutable_data_ptr<float>();
     }
     C10_HIP_CHECK(launch(p, proj, nt, dump, c10::hip::getCurrentHIPStream(), shape, quant, token));
 }

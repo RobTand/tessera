@@ -1034,7 +1034,7 @@ The one-subtile R4 kernel uses streaming wire loads on `gfx1201` and cached wire
 
 The kernels compile in WGP mode (no `-mcumode`) and use zero static LDS.
 All three standalone RDNA register-direct kernels (W4A8, W4A16 and W4A4) use `rdna_regdirect_common.cuh` for Split-K planning and dispatch.
-The header owns WGP occupancy (`blocks_per_wgp`), tile geometry (`tile_range`, `slice_block`, `work_range`, `m_tiles`), and canonical per-layer Split-K partition sizing (`canonical_parts`, `valid_canonical_parts`, `carry_planes_for`).
+The header owns WGP occupancy (`blocks_per_wgp`), tile geometry (`tile_range`, `slice_block`, `work_range`, `m_tiles`), canonical per-layer Split-K partition sizing (`canonical_parts`, `valid_canonical_parts`, `carry_planes_for`, `carry_planes_folded`), and the shared balanced binary FP32 slice reducer (`tree_reduce_slices`).
 It builds Split-K cost specs and selects a slice count with `make_split_cost_spec` and `choose_splits`.
 The three kernels share `plan_splits` and `routed_live_splits`.
 Their launchers share `reducer_vec_width` and `is_gfx1151`.
@@ -1044,14 +1044,13 @@ When no per-block carry scratch is needed (`carry_planes_for == 0`), W4A8 plans 
 When per-block binary-tree carry is active (`carry_planes_for > 0`), W4A8 keeps one block per tile while carry scratch fits inside the hardware LLC working-set budget (`default_llc_bytes(wgps) = 1.5 MiB / WGP`), capping larger grids to `clamp_grid_x(max(items, max(routed ? workgroups : workgroups / splits, llc_blocks)), 128)` so carry scratch stays bounded while preserving full WGP occupancy (including when routed live collapse drops `splits` to `1`).
 When `items > 33,554,431`, planning sets `blocks = 0`, `run()` fails closed with the item count, and `launch()` returns `hipErrorInvalidConfiguration`.
 W4A16 sets `cap = min(max(workgroups / splits, items), 33,554,431)` when `items <= 33,554,431`.
-It plans one block per tile for dense grids with `tiles < 2 * cap` and `tiles <= 33,554,431`, and for routed or DUMP grids with `tiles < cap`.
+It plans one block per tile for dense grids with `tiles < 2 * cap` and `tiles <= 33,554,431` (capped to `max(cap, llc_blocks)` when `carry_planes_folded > 0` so dense carry scratch stays inside `default_llc_bytes`), and for routed or DUMP grids with `tiles < cap`.
 Other W4A16 grids use `cap` blocks; for `items > 33,554,431`, planning sets `blocks = 0`, `run()` fails closed with the item count, and `launch()` returns `hipErrorInvalidConfiguration`.
-On nonempty tiles, all three register-direct producer `launch()` entry points check `valid_producer_grid` and return `hipErrorInvalidConfiguration` for `blocks == 0`, `blocks > 33,554,431`, or `splits` outside `{1, 2, 4, 8, 16, 32}`.
-On nonempty tiles, W4A8 also checks that `parts` matches `canonical_parts(rows, groups)` (`1` for DUMP) and satisfies `valid_canonical_parts(parts, groups, splits, dump)` (returning `hipErrorInvalidConfiguration`) and requires a non-null aligned `carry` buffer whenever `carry_planes_for(parts, splits, routed) > 0` (returning `hipErrorInvalidValue`), while W4A8 and W4A16 return `hipErrorInvalidConfiguration` for `items == 0` or `items > blocks`, and W4A4 returns `hipErrorInvalidValue` for nonpositive rows, `hipErrorInvalidValue` on dense launches whose `routes` or `items * row_tiles` disagree with `shape.tiles`, and `hipErrorInvalidConfiguration` on persistent launches with item counts outside `1..INT32_MAX`.
+On nonempty tiles, all three register-direct producer `launch()` entry points check `valid_producer_grid` and verify that `parts` matches `canonical_parts(rows, groups)` (`1` for DUMP) and satisfies `valid_canonical_parts(parts, groups, splits, dump)` (returning `hipErrorInvalidConfiguration` for `blocks == 0`, `blocks > 33,554,431`, `splits` outside `{1, 2, 4, 8, 16, 32}`, or non-canonical/invalid `parts`), and require a non-null 16-byte-aligned `carry` buffer whenever active carry planes are nonzero (`carry_planes_for` on W4A8; `carry_planes_folded` on W4A16 and W4A4, returning `hipErrorInvalidValue`). W4A8 and W4A16 also return `hipErrorInvalidConfiguration` for `items == 0` or `items > blocks`, while W4A4 returns `hipErrorInvalidValue` for nonpositive rows, `hipErrorInvalidValue` on dense launches whose `routes` or `items * row_tiles` disagree with `shape.tiles`, and `hipErrorInvalidConfiguration` on persistent launches with item counts outside `1..INT32_MAX`.
 All seven grid-stride Split-K reducer and route-sum launches clamp their X grid to `UINT32_MAX / threads` (`33,554,431` for 128 threads, `134,217,727` for 32 threads).
 They share `hip_max_x_blocks` and `clamp_grid_x` in `rdna_wmma.cuh` with `reducer_grid_x` and `sum_routes_grid_x` in `rdna_regdirect_common.cuh`.
 Both dense and routed launches select a power-of-two K-slice count via `choose_splits` subject to at least eight K groups per slice (`groups / splits >= 8`, up to `max_splits`).
-W4A8 (`rdna_regdirect`) fixes one deterministic canonical power-of-two K-partition count per layer via `canonical_parts(rows, groups)` (`#1864`): the largest power of two in `1..32` satisfying `parts <= groups / 8` and `ceil(rows / 64) * parts <= 256` (depending solely on `(rows, groups)`, independent of batch size `M`, routing, term count, or GPU capacity).
+All three register-direct kernels (W4A8 `rdna_regdirect`, W4A16 `rdna_regdirect_bf16`, and W4A4 `rdna_regdirect_a4`) fix one deterministic canonical power-of-two K-partition count per layer via `canonical_parts(rows, groups)` (`#1864`): the largest power of two in `1..32` satisfying `parts <= groups / 8` and `ceil(rows / 64) * parts <= 256` (depending solely on `(rows, groups)`, independent of batch size `M`, routing, term count, or GPU capacity).
 Host planning passes `max_splits = parts` to `plan_splits`, so every executed slice count `splits` (including routed live collapse via `routed_live_splits`) divides `parts` with `per_slice = parts / splits` canonical parts per slice.
 `choose_splits` minimizes an exact integer-scaled objective in K-group units combining wave-quantized producer work `G * ceil(T * s / C) / s`, LDS-scaled per-wave LUT copy/barrier/epilogue overhead `c_wave * ceil(T * s / C)` (`c_wave = 4 + lds_bytes / 4096`), the reducer launch floor `c_launch / P` (`c_launch = 4`), and cache-aware partial write+read traffic `partial_width * (mult / rho_den) * (ntiles * routes * s) / W`, where `partial_width` is `1` for 4 B FP32 partials and `2` for 8 B paired `float2` partials (set by `make_split_cost_spec` from the selected term count).
 When the partial buffer `4 * partial_width * s * P * routes * rows` fits in the last-level cache working-set budget (default `1.5 MiB` per WGP: `30 MiB` inside the `32 MiB` MALL on 20-WGP `gfx1151`, `48 MiB` inside the `64 MiB` Infinity Cache on 32-WGP `gfx1201`), partials use `mult = 1` and `rho_den = partial_cost_den(gfx11)` (`12` on `gfx1151`, `6` on `gfx1201`); overflowing that budget applies `dram_mult = 4`. The fitted constants (`rho_den`, `c_wave`, `c_launch`, `dram_mult`, `cache_bytes`, `max_splits`) and their dual-silicon calibration and large-M ABBA sweeps are recorded in [RDNA Split-K Cost Model Measurements](measurements/2026-12-02-rdna-splitk-cost-model.md).
@@ -1190,11 +1189,9 @@ measured `1.0734×` speedup geomean (`+4.16%` `PPT` GFLOP/J) on `gfx1201` and
 (`gfx1151`) and small-`M` `down/M8`, `gate_up/L12/M16` (`gfx1201`) outliers
 recorded in [RDNA W4A16 & W4A4 Split-K Measurements](measurements/2026-12-02-rdna-splitk-bf16-a4.md).
 
-Each K slice launches one block per tile up to `hip_max_x`, the HIP X-grid
-work-item limit of `UINT32_MAX / 128` (33,554,431 blocks). Beyond that limit,
-blocks stride at `min(max(1, split_capacity / splits), 33,554,431)`.
+When no per-block carry scratch is needed (`carry_planes_folded == 0`), each K slice launches one block per tile up to `hip_max_x`, the HIP X-grid work-item limit of `UINT32_MAX / 128` (33,554,431 blocks); beyond that limit, blocks stride at `min(max(1, split_capacity / splits), 33,554,431)`. When per-block binary-tree carry is active (`carry_planes_folded > 0`), W4A4 keeps one block per tile while carry scratch fits inside `default_llc_bytes(wgps)` (preserving `dense_kernel` on all serving shapes within LLC capacity) and caps larger grids to `clamp_grid_x(max(max(1, split_capacity / splits), llc_blocks), 128)`, falling back cleanly to the persistent `kernel`.
 `use_dense_grid` and `use_dense_kernel` select `dense_kernel` for positive, unrouted compute grids up to `hip_max_x` with one block per tile.
-`launch_shape` passes that `use_dense_grid` decision to `device_shape`'s occupancy callback so `device_shape` queries the BF16 producer for the planned grid.
+`launch_shape` passes that `use_dense_grid` decision to `device_shape`'s occupancy callback so `device_shape` queries the BF16 producer for `use_dense_grid` (before any LLC carry grid cap falls back to the persistent kernel).
 `launch` requires a null sort pointer, activation row mode zero, and top-k of one for unrouted compute.
 Unrouted down also requires a null route weight pointer. For `dense_kernel`,
 `launch` checks that the tile count equals the product of the activation tile and output tile counts.
@@ -1210,16 +1207,19 @@ Persistent blocks use `work_range` to stride over activation and output tiles.
 Each persistent block loads a new code table when its physical expert changes.
 Each block stages the activation-scale table once when its kernel uses the table.
 The device reads the live prefix before any shared-memory barrier. Surplus Y
-groups supply more X blocks per live slice via `work_range`. A planned single slice needs
-no Split-K partial buffer. A live single slice writes BF16 or quantized projection output directly.
+groups supply more X blocks per live slice via `work_range`. Each launched workgroup
+accumulates its `per_slice = parts / splits` canonical K-parts from zero and combines
+them in the same balanced binary FP32 pairwise tree (`__fadd_rn`) via thread-coalesced
+16-byte per-block carry slots indexed by unique linear block ID `blockIdx.y * gridDim.x + blockIdx.x`
+(`carry_planes_folded(parts, splits, routed)` planes: zero for dense launches when `splits == parts`,
+and `planned_splits * log2(parts)` for routed launches so folded surplus Y blocks never collide).
+A planned single slice needs no Split-K partial buffer. A live single slice writes BF16 or quantized projection output directly.
 When `routed_down_sum` plans multiple slices, it writes slice-zero partials and runs the
 token reducer even when only one slice remains live.
 The reducer uses four columns when the row width (`rows % 4 == 0`), output pointer (8 B),
 and partials pointer (16 B) permit aligned vector access. It uses one column otherwise.
-The reduction sums FP32 partials in slice order before the epilogue. Eager
-calls and graph replays can choose different tile widths and slice counts.
-Batch size, routing and device can also change the order of the FP32 sum.
-These changes can round the same input to different BF16 outputs.
+All three W4A4 Split-K reducers (`reduce_splits`, `reduce_splits_quant`, and `reduce_splits_token_sum`) combine the live slice partials with the shared `tree_reduce_slices` balanced binary FP32 pairwise tree (`AllowSingle = true` on `reduce_splits_token_sum` so collapsed single-slice routes pass through with zero `+0.0f` bias) before scaling, SwiGLU, quantization, or token summation.
+Because the canonical K-partition boundaries and balanced binary FP32 reduction tree depend only on `(rows, groups)`, W4A4 produces bitwise-identical BF16 and E2M1/UE4M3 outputs across all dense batch sizes, routed expert distributions, eager vs graph-captured tile widths, live split collapses, and device capacities on a given target architecture (baseline drift reproduction, ISA/VGPR/spill tables, and `gfx1201` ABBA latency/power receipts in [RDNA W4A16 & W4A4 Deterministic Split-K Measurements](measurements/2026-12-03-rdna-bf16-a4-deterministic-splitk.md)).
 
 For E experts, P projections, G groups, T = ceil(rows/64), and physical table
 axes Et and Pt, `resident_bytes` charges
@@ -1238,11 +1238,12 @@ pass `device=` and `tables=` to the packer with the bank already on that device.
 live runs on both devices with `tests/csrc/check_rdna_regdirect_a4.py`. It audits
 the ISA and runs `tests/csrc/test_rdna_regdirect_a4.hip`. RDNA3.5 WMMA can leave a signed
 residual when products cancel. Its standalone test checks signed dots against
-a separate WMMA kernel that reads materialized FP16 operands. Both targets
+a separate WMMA kernel that reads materialized FP16 operands and reduces canonical
+parts in the exact balanced binary FP32 tree. Both targets
 compare decoded nibbles and nonnegative test outputs exactly. Split-K parity
 uses nonnegative inputs on `gfx1151` and includes signed inputs on `gfx1201`.
 Forced dense `MT=4` Split-K tests on `gfx1151` also use signed inputs checked
-against `reference_dots` in slice order.
+against `reference_dots` in canonical binary-tree order.
 
 ## Standalone RDNA register-direct W4A16
 
@@ -1289,16 +1290,16 @@ Down uses 16, 32 or 64 activation rows per tile. Gate/up uses 16 or 32 (`m_tiles
 Both dense and routed launches select power-of-two Split-K slices via the shared calibrated cost model in `src/tessera/serving/csrc/rdna_regdirect_common.cuh` (`make_split_cost_spec` with `paired = false` and `choose_splits<Routed>`, using full resident `split_capacity`, `table_bytes` dynamic LDS, and `partial_cost_den(gfx11)`).
 Eager routing validates all IDs and reads the largest expert count once per routing table.
 Stream capture uses the average count and checks the IDs on the device.
-These policies can select different tile widths and slice counts, changing the FP32 summation order.
+These policies can select different tile widths and slice counts while preserving bitwise-identical FP32 summation order.
 Gate/up and down reuse these prefixes.
 When all routes fit one M tile (`routes <= bm`), the host plans for one live expert; for `routes > bm`, the host plans on the upper tile bound.
 Both the routed projection kernel and `reduce_splits` invoke `routed_live_splits` (guarded by `splits > 1`, calling division-free `choose_splits<true>` with the host `make_split_cost_spec` parameters capped at `max_splits = planned_splits`) on the live expert prefix.
-Blocks from surplus Y groups then share the output columns of each active slice via `slice_block` and `tile_range` from `rdna_regdirect_common.cuh`.
+Blocks from surplus Y groups then share the output columns of each active slice via `slice_block` and `tile_range` from `rdna_regdirect_common.cuh`, indexing their per-block binary-tree carry slots by unique linear block ID `blockIdx.y * gridDim.x + blockIdx.x` (`carry_planes_folded(parts, splits, routed)` planes: zero for dense launches when `splits == parts`, and `planned_splits * log2(parts)` for routed launches so folded surplus Y blocks never collide).
 `tessera.rdna_regdirect_bf16` stages and SHA-256 hashes `rdna_regdirect_common.cuh` alongside `rdna_regdirect_bf16.{cu,cuh}` and `rdna_wmma.cuh`. Unified single-pass dual-silicon 58-case ABBA A/B sweeps against the pre-unification heuristic measured `1.0495×` speedup geomean (`+2.10%` `PPT` GFLOP/J) on `gfx1201` and `1.0495×` (`+2.50%` `PPT` GFLOP/J) on `gfx1151` ([RDNA W4A16 & W4A4 Split-K Measurements](measurements/2026-12-02-rdna-splitk-bf16-a4.md)).
-A single slice writes output directly. With multiple slices, the reducer adds FP32 partials in slice order before applying the epilogue.
+A single live slice writes output directly after reducing its `per_slice` canonical parts in the balanced binary FP32 pairwise tree (`__fadd_rn`). With multiple slices, `reduce_splits` combines the slice partials with the shared `tree_reduce_slices` balanced binary FP32 pairwise tree before applying the epilogue.
 It processes four columns together when row length (`rows % 4 == 0`), output alignment (8 B), and partial-buffer alignment (16 B) permit.
-The same shape can sum FP32 partials in different orders on different devices.
-The parity tests use exactly representable dot products.
+Because the canonical K-partition boundaries and balanced binary FP32 reduction tree depend only on `(rows, groups)`, W4A16 produces bitwise-identical BF16 outputs across all dense batch sizes, routed expert distributions, eager vs graph-captured tile widths, live split collapses, and device capacities on a given target architecture ([RDNA W4A16 & W4A4 Deterministic Split-K Measurements](measurements/2026-12-03-rdna-bf16-a4-deterministic-splitk.md)).
+The general matrix tests use dyadic operands for exact per-element dots, while dedicated deterministic Split-K tests exercise non-associative FP32 cancellation across `parts = 4` and `parts = 32` (`P ∈ {1, 2}`, every power-of-two `splits` from `parts` down to `1`).
 Gate/up writes sorted BF16 routes. Down writes BF16 outputs in flat slot order and applies route weights when requested.
 The shared-expert sum adds its BF16 input after the routed sum rounds to BF16.
 This module has standalone entry points. It has no serving registration.
