@@ -1,4 +1,4 @@
-//! The pure S6b census engine. It returns `None` only for a buffer of the wrong length.
+//! The pure S6b census engine.
 
 /// `scale_codec.legal_set_digest`'s ordinals for `GroupClass`.
 pub const ILLEGAL: u8 = 0;
@@ -40,17 +40,11 @@ pub fn group_class(base: u8, refinement: u8, clip: i32) -> u8 {
     }
 }
 
-/// Every word's class in ascending `(base, refinement)` order.
-pub fn scale_classes(clip: i32, out: &mut [u8]) -> Option<()> {
-    if out.len() != WORDS {
-        return None;
-    }
-    let words =
-        (0..=u8::MAX).flat_map(|base| (0..=u8::MAX).map(move |refinement| (base, refinement)));
-    for (slot, (base, refinement)) in out.iter_mut().zip(words) {
-        *slot = group_class(base, refinement, clip);
-    }
-    Some(())
+/// Every word's class in ascending `(base, refinement)` order: exactly [`WORDS`] of them.
+pub fn scale_classes(clip: i32) -> impl Iterator<Item = u8> {
+    (0..=u8::MAX).flat_map(move |base| {
+        (0..=u8::MAX).map(move |refinement| group_class(base, refinement, clip))
+    })
 }
 
 #[cfg(test)]
@@ -59,8 +53,8 @@ mod tests {
 
     #[test]
     fn census_at_clip_zero_counts_every_word() {
-        let mut out = vec![0u8; WORDS];
-        assert_eq!(scale_classes(0, &mut out), Some(()));
+        let out: Vec<u8> = scale_classes(0).collect();
+        assert_eq!(out.len(), WORDS);
         let count = |class| out.iter().filter(|&&c| c == class).count();
         assert_eq!(
             count(ILLEGAL) + count(LEGAL_CANONICAL) + count(LEGAL_NONCANONICAL),
@@ -73,11 +67,6 @@ mod tests {
         // 2**(135 - 127) * (1 + 7/8) == 480 is the banned 0x7F pattern.
         assert_eq!(group_class(135, 0x07, 0), ILLEGAL);
         assert_eq!(group_class(135, 0x06, 0), LEGAL_CANONICAL);
-    }
-
-    #[test]
-    fn census_refuses_a_short_buffer() {
-        assert_eq!(scale_classes(0, &mut [0u8; 3]), None);
     }
 
     #[test]

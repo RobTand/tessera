@@ -6,6 +6,7 @@
 
 pub mod engine;
 
+use std::mem::MaybeUninit;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 /// Bumped whenever a signature below changes.
@@ -45,7 +46,8 @@ pub extern "C" fn twr_abi_version() -> u32 {
 /// ordinals in ascending `(base, refinement)` order, into `out[out_len]`.
 ///
 /// # Safety
-/// `out` addresses `out_len` writable bytes that nothing else reads or writes during the call.
+/// `out` addresses `out_len` writable, possibly uninitialized bytes that nothing else reads or
+/// writes during the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn twr_scale_classes(clip: i32, out: *mut u8, out_len: usize) -> i32 {
     guard(|| {
@@ -54,9 +56,13 @@ pub unsafe extern "C" fn twr_scale_classes(clip: i32, out: *mut u8, out_len: usi
             return Err(BAD_ARGUMENT);
         }
         // SAFETY: `require_extent` checked the pointer and extent; the caller's contract makes
-        // the `out_len` bytes writable and exclusive to this call.
-        let out = unsafe { std::slice::from_raw_parts_mut(out, out_len) };
-        engine::scale_classes(clip, out).ok_or(BAD_ARGUMENT)
+        // the `out_len` bytes writable and exclusive to this call. They may be uninitialized,
+        // so they are viewed as `MaybeUninit<u8>` and only ever written.
+        let out = unsafe { std::slice::from_raw_parts_mut(out.cast::<MaybeUninit<u8>>(), out_len) };
+        for (slot, class) in out.iter_mut().zip(engine::scale_classes(clip)) {
+            slot.write(class);
+        }
+        Ok(())
     })
 }
 
@@ -96,6 +102,16 @@ mod tests {
             OK
         );
         assert_eq!(out.get(127 * 256), Some(&engine::LEGAL_CANONICAL));
+    }
+
+    #[test]
+    fn uninitialized_output_storage_is_only_written() {
+        let mut out: Vec<u8> = Vec::with_capacity(engine::WORDS);
+        let spare = out.spare_capacity_mut().as_mut_ptr().cast::<u8>();
+        assert_eq!(unsafe { twr_scale_classes(0, spare, engine::WORDS) }, OK);
+        // SAFETY: the call above initialized all `WORDS` bytes.
+        unsafe { out.set_len(engine::WORDS) };
+        assert_eq!(out, engine::scale_classes(0).collect::<Vec<u8>>());
     }
 
     #[test]
