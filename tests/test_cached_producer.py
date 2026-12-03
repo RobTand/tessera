@@ -6,11 +6,14 @@ import importlib
 import importlib.util
 import json
 import hashlib
+from dataclasses import replace
 from pathlib import Path
 import pytest
 import torch
 
-from tessera.alphabet import E4M3_GRID
+from tessera import container, unit_codec
+from tessera.alphabet import E2M1_GRID, E4M3_GRID
+from tessera.errors import GrammarError, SchemaError
 from tessera.export import ActivationSource, encode_linear
 from tessera.fused import parse_fused
 from tessera.historical_producer import load_historical_producer
@@ -19,7 +22,7 @@ from reuse_authority_fixture import CANONICAL_CAPTURE, PATH as AUTHORITY_PATH
 
 from cached_producer_support import (
     _api, _distinct_producer, _exporter, _projection, _record, DIM, encoded, STACK, TENSOR,
-    UNIT,
+    UNIT, with_unit_id,
 )
 
 
@@ -34,7 +37,14 @@ def test_sealed_historical_identity_accepts_original_without_relabelling(tmp_pat
               "blob_sha256": hashlib.sha256(encoded[1]).hexdigest()}
     assert identity["encoder_source_sha256"] == source_sha256
     assert identity["encoder_source_sha256"] != _api().encoder_source_sha256()
-    assert producer.verify(encoded[1], record, identity).blob == encoded[1]
+    historical = producer.verify(encoded[1], record, identity)
+    assert historical.blob == encoded[1]
+    with pytest.raises(TypeError, match="accepted wire"):
+        _api().parse_accepted_unit(historical)
+    historical_api = importlib.import_module(producer.namespace + ".cached_unit")
+    with pytest.raises(ValueError, match="observed wire"):
+        _api().verify_cached_unit(encoded[1], record, identity,
+                                  observed_wire=historical_api.ObservedWire(encoded[1]))
     accepted, packaged = exporter.pack_cached_expert_unit(encoded[1], record, identity)
     assert accepted.blob == parse_fused(packaged)[0].blob == encoded[1]
     assert producer.namespace in __import__("sys").modules
@@ -81,13 +91,236 @@ def test_historical_namespace_refuses_serving_and_absolute_current_import(tmp_pa
         load_historical_producer(altered_package, altered_sha256)
 
 
-def test_cached_blob_round_trip_keeps_original_unit_name_and_bytes(encoded):
+def test_routed_intake_refuses_equal_shape_wire_substitution(encoded):
+    api, exporter = _api(), _exporter()
+    expected = api.unit_input_identity(encoded[0], _projection(), E4M3_GRID, 1024)
+    original = encode_linear(encoded[0].float(), grid=E4M3_GRID, q256=1024,
+                             name=TENSOR, verify=False, scale_refit=0).blob
+    record = api.make_unit_record(original, expected, filename="original.tessera")
+    accepted, _ = exporter.pack_cached_expert_unit(original, record, expected)
+    assert accepted.blob == original
+
+    other = TENSOR.replace(".experts.0.", ".experts.1.")
+    substituted = encode_linear(encoded[0].float(), grid=E4M3_GRID, q256=1024,
+                                name=other, verify=False, scale_refit=0).blob
+    changed = dict(record, file="other.tessera", blob_bytes=len(substituted),
+                   blob_sha256=hashlib.sha256(substituted).hexdigest())
+    with pytest.raises(ValueError, match="wire unit_id"):
+        exporter.pack_cached_expert_unit(substituted, changed, expected)
+    with pytest.raises(ValueError, match="wire unit_id"):
+        api.make_unit_record(substituted, expected, filename=changed["file"])
+
+
+def test_cached_blob_round_trip_keeps_original_unit_name_and_bytes(encoded, monkeypatch):
     api = _api()
     record, expected = _record(encoded)
-    accepted = api.verify_cached_unit(encoded[1], record, expected)
-    assert accepted.blob == encoded[1]
-    assert accepted.manifest.branch.unit_id == "TESSERA_E4M3_K1_R1024"
+    blob = encoded[1]
+    ordinary = unit_codec.parse_unit_artifact(blob)
+    weights = unit_codec.reconstruct_unit(ordinary.unit, ordinary.forests, ordinary.code)
+    parse = container.parse
+    calls = []
+
+    def count_parse(data):
+        calls.append(data)
+        return parse(data)
+
+    for module in (container, api, unit_codec):
+        monkeypatch.setattr(module, "parse", count_parse)
+    accepted = api.verify_cached_unit(blob, record, expected)
+    parsed = api.parse_accepted_unit(accepted)
+    assert len(calls) == 1
+    assert calls[0] is accepted.blob is blob
+    assert parsed.manifest == ordinary.manifest == accepted.manifest
+    assert torch.equal(unit_codec.reconstruct_unit(parsed.unit, parsed.forests, parsed.code), weights)
+    assert accepted.manifest.branch.unit_id == TENSOR
     assert accepted.wire_bytes < len(accepted.blob)
+
+    copied_blob = memoryview(blob).tobytes()
+    assert copied_blob == blob and copied_blob is not blob
+    for foreign in (container.parse(blob), replace(accepted, blob=copied_blob)):
+        with pytest.raises(TypeError, match="accepted wire"):
+            api.parse_accepted_unit(foreign)
+
+
+def test_accepted_wire_checks_malformed_decoder_metadata(encoded):
+    api = _api()
+    weight = encoded[0][:16, :32].contiguous()
+    blob = encode_linear(weight.float(), grid=E2M1_GRID, q256=768, name="tiny",
+                         verify=False, scale_refit=0).blob
+    identity = api.encoding_input_identity(weight, "tiny", E2M1_GRID, 768)
+    record = api.make_unit_record(blob, identity, filename="tiny.tessera")
+    api.parse_accepted_unit(api.verify_cached_unit(blob, record, identity))
+
+    artifact = container.parse(blob)
+    alphabet, *planes = artifact.manifest.planes
+    content = artifact.plane_region[:alphabet.byte_length()]
+    changed = bytes([E2M1_GRID.size]) + content[1:]
+    region = changed + artifact.plane_region[len(changed):]
+    digest = hashlib.sha256(region).digest()
+    manifest = replace(artifact.manifest, payload_digest=digest,
+                       planes=(replace(alphabet, content_digest=hashlib.sha256(changed).digest()), *planes),
+                       terminals=(replace(artifact.terminal, payload_digest=digest),))
+    malformed = container.serialize(manifest, region)
+    record["blob_sha256"] = hashlib.sha256(malformed).hexdigest()
+    accepted = api.verify_cached_unit(malformed, record, identity)
+    with pytest.raises(GrammarError, match="ALPHABET plane disagrees") as ordinary:
+        unit_codec.parse_unit_artifact(malformed)
+    with pytest.raises(GrammarError, match="ALPHABET plane disagrees") as cached:
+        api.parse_accepted_unit(accepted)
+    assert str(cached.value) == str(ordinary.value)
+    assert cached.value.__traceback__ is not None
+    with pytest.raises(TypeError, match="accepted wire"):
+        api.parse_accepted_unit(accepted)
+
+
+def test_accepted_wire_refuses_caller_supplied_parse(encoded):
+    api = _api()
+    blob = encoded[1]
+    artifact = container.parse(blob)
+    forged = api.AcceptedUnit(blob, artifact.manifest, artifact.terminal.exact_bytes)
+    object.__setattr__(forged, "_wire", (blob, artifact))
+    with pytest.raises(TypeError, match="accepted wire"):
+        api.parse_accepted_unit(forged)
+
+
+def test_accepted_wire_refuses_reclassified_handle(encoded):
+    class Reclassified:
+        pass
+
+    api = _api()
+    record, identity = _record(encoded)
+    accepted = api.verify_cached_unit(encoded[1], record, identity)
+    assert api.parse_accepted_unit(accepted).manifest == accepted.manifest
+    object.__setattr__(accepted, "__class__", Reclassified)
+    with pytest.raises(TypeError, match="accepted wire"):
+        api.parse_accepted_unit(accepted)
+
+
+def test_accepted_wire_keeps_its_verified_manifest_private(encoded):
+    api = _api()
+    record, identity = _record(encoded)
+    accepted = api.verify_cached_unit(encoded[1], record, identity)
+    original_name = accepted.manifest.branch.unit_id
+    accepted.manifest.branch.__dict__["unit_id"] = "changed by caller"
+    parsed = api.parse_accepted_unit(accepted)
+    assert parsed.manifest.branch.unit_id == original_name
+    parsed.manifest.branch.__dict__["unit_id"] = "changed after decode"
+    assert api.parse_accepted_unit(accepted).manifest.branch.unit_id == original_name
+
+
+@pytest.mark.parametrize("field", ["global_scale", "exact_bpp"])
+def test_accepted_wire_keeps_its_verified_ratios_private(encoded, field):
+    from fractions import Fraction
+
+    def ratio(manifest):
+        return (manifest.scale_plane.global_scale if field == "global_scale"
+                else manifest.terminals[0].exact_bpp)
+
+    api = _api()
+    record, identity = _record(encoded)
+    accepted = api.verify_cached_unit(encoded[1], record, identity)
+    original = ratio(accepted.manifest)
+    expected = Fraction(original.numerator, original.denominator)
+    for manifest in (accepted.manifest, api.parse_accepted_unit(accepted).manifest):
+        public = ratio(manifest)
+        object.__setattr__(public, "_numerator", public.numerator * 2)
+        assert ratio(api.parse_accepted_unit(accepted).manifest) == expected
+
+
+def test_observed_wire_reuses_only_one_whole_wire_hash(encoded, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    api = _api()
+    record, identity = _record(encoded)
+    blob = encoded[1]
+    second_tensor = TENSOR.replace(".experts.0.", ".experts.1.")
+    projection = _projection()
+    projection.update(tensor=second_tensor, source_tensor=second_tensor, expert=1,
+                      source_slice=dict(projection["source_slice"], expert=1))
+    second_identity = api.unit_input_identity(encoded[0], projection, E4M3_GRID, 1024)
+    second = with_unit_id(blob, second_tensor)
+    second_record = api.make_unit_record(second, second_identity, filename="second.tessera")
+    calls = []
+    sha256 = hashlib.sha256
+
+    def count_sha256(data=b""):
+        if data is blob or data is second:
+            calls.append(data)
+        return sha256(data)
+
+    monkeypatch.setattr(hashlib, "sha256", count_sha256)
+    ready = Barrier(2)
+
+    def verify(wire, receipt, expected):
+        observation = api.ObservedWire(wire)
+        assert observation.sha256 == receipt["blob_sha256"]
+        ready.wait(timeout=15)
+        return api.verify_cached_unit(wire, receipt, expected, observed_wire=observation)
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        first_job = workers.submit(verify, blob, record, identity)
+        second_job = workers.submit(verify, second, second_record, second_identity)
+        assert first_job.result().blob is blob
+        assert second_job.result().blob is second
+    assert sum(data is blob for data in calls) == 1
+    assert sum(data is second for data in calls) == 1
+    assert api.verify_cached_unit(blob, record, identity).blob is blob
+    assert sum(data is blob for data in calls) == 2
+
+
+def test_observed_wire_rejects_substituted_inputs(encoded):
+    from collections.abc import MutableMapping
+
+    api = _api()
+    record, identity = _record(encoded)
+    blob = encoded[1]
+    observation = api.ObservedWire(blob)
+    assert api.verify_cached_unit(blob, record, identity, observed_wire=observation).blob is blob
+    copy_of_blob = memoryview(blob).tobytes()
+    assert copy_of_blob == blob and copy_of_blob is not blob
+    for foreign in (copy_of_blob, blob[:-1] + bytes([blob[-1] ^ 1]), bytearray(blob), memoryview(blob)):
+        with pytest.raises(ValueError, match="observed wire"):
+            api.verify_cached_unit(foreign, record, identity, observed_wire=observation)
+    for foreign in (object(), object.__new__(api.ObservedWire), record["blob_sha256"]):
+        with pytest.raises(ValueError, match="observed wire"):
+            api.verify_cached_unit(blob, record, identity, observed_wire=foreign)
+
+    mutable = bytearray(blob)
+    for buffer in (mutable, memoryview(mutable).toreadonly()):
+        with pytest.raises(TypeError, match="bytes"):
+            api.ObservedWire(buffer)
+    with pytest.raises(AttributeError):
+        object.__setattr__(observation, "sha256", "0" * 64)
+    with pytest.raises(TypeError, match="subclasses"):
+        type("OtherObservation", (api.ObservedWire,), {})
+    assert not any(isinstance(value, MutableMapping) and observation in value
+                   for value in vars(api).values())
+
+
+def test_observed_wire_preserves_record_and_plane_checks(encoded):
+    api = _api()
+    record, identity = _record(encoded)
+    blob = encoded[1]
+    observation = api.ObservedWire(blob)
+    assert api.verify_cached_unit(blob, record, identity, observed_wire=observation).blob is blob
+    for altered, match in ((dict(record, blob_sha256="0" * 64), "sha256"),
+                           (dict(record, blob_bytes=len(blob) + 1), "sha256"),
+                           (dict(record, identity=dict(identity, unit="other")), "unit identity"),
+                           (dict(record, unexpected=True), "unknown fields")):
+        with pytest.raises(ValueError, match=match):
+            api.verify_cached_unit(blob, altered, identity, observed_wire=observation)
+
+    artifact = container.parse(blob)
+    region = bytes([artifact.plane_region[0] ^ 1]) + artifact.plane_region[1:]
+    digest = hashlib.sha256(region).digest()
+    manifest = replace(artifact.manifest, payload_digest=digest,
+                       terminals=(replace(artifact.terminal, payload_digest=digest),))
+    damaged = blob[:container.HEADER_BYTES] + manifest.encode(manifest.schema_minor) + region
+    sealed = api.ObservedWire(damaged)
+    with pytest.raises(SchemaError, match="ALPHABET: bytes do not match the plane"):
+        api.verify_cached_unit(damaged, dict(record, blob_sha256=sealed.sha256), identity,
+                               observed_wire=sealed)
 
 
 @pytest.mark.parametrize("field", ["source", "projection", "calibration", "recipe",
@@ -139,8 +372,12 @@ def test_digest_covers_header_and_payload(encoded):
     record, expected = _record(encoded)
     corrupted = bytearray(encoded[1])
     corrupted[-1] ^= 1
+    blob = bytes(corrupted)
     with pytest.raises(ValueError, match="sha256"):
-        api.verify_cached_unit(bytes(corrupted), record, expected)
+        api.verify_cached_unit(blob, record, expected)
+    record["blob_sha256"] = hashlib.sha256(blob).hexdigest()
+    with pytest.raises(SchemaError, match="plane-region bytes"):
+        api.verify_cached_unit(blob, record, expected)
 
 
 def test_relabelled_wrong_rung_cannot_pass_receipt_comparison(encoded):
@@ -272,14 +509,16 @@ def test_export_consumes_complete_bundle_without_encoder(tmp_path, encoded, monk
     cache = tmp_path / "cache"
     cache.mkdir()
     records = {}
+    originals = {}
     for index, unit in enumerate(projection["stacks"][STACK]["units"]):
         identity = exporter.cached_input_identity(api if historical else None,
             tensors[unit["source_tensor"]], unit["tensor"], unit, E4M3_GRID, 1024)
         filename = f"unit-{index}.tessera"
-        (cache / filename).write_bytes(encoded[1])
-        records[identity["unit"]] = ({"file": filename, "blob_bytes": len(encoded[1]),
-            "blob_sha256": hashlib.sha256(encoded[1]).hexdigest(), "identity": identity}
-            if historical else api.make_unit_record(encoded[1], identity, filename=filename))
+        blob = originals[unit["tensor"]] = with_unit_id(encoded[1], unit["tensor"])
+        (cache / filename).write_bytes(blob)
+        records[identity["unit"]] = ({"file": filename, "blob_bytes": len(blob),
+            "blob_sha256": hashlib.sha256(blob).hexdigest(), "identity": identity}
+            if historical else api.make_unit_record(blob, identity, filename=filename))
     manifest = {"schema": _api().CACHE_SCHEMA, "source": source_identity(src), "units": records}
     manifest_path = cache / "manifest.json"
     manifest_path.write_text(json.dumps(manifest))
@@ -296,7 +535,7 @@ def test_export_consumes_complete_bundle_without_encoder(tmp_path, encoded, monk
     with safe_open(str(out / "model.safetensors"), framework="pt") as handle:
         for name in tensors:
             packed = bytes(handle.get_tensor(name.removesuffix(".weight") + ".wire").tolist())
-            assert parse_fused(packed)[0].blob == encoded[1]
+            assert parse_fused(packed)[0].blob == originals[name]
     receipt = json.loads((out / "tessera_serving_manifest.json").read_text())
     assert receipt["cached_expert_units"]["planned_units"] == 3
     if historical:
@@ -310,6 +549,9 @@ def test_export_consumes_complete_bundle_without_encoder(tmp_path, encoded, monk
 @pytest.mark.parametrize("omit_dense", [False, True])
 def test_complete_cached_export_preserves_dense_and_expert_originals(
         tmp_path, encoded, monkeypatch, include_experts, omit_dense, partition):
+    import sys
+    from weakref import ref
+
     from safetensors import safe_open
     from safetensors.torch import save_file
     from tessera.serving_parts import source_identity
@@ -337,10 +579,14 @@ def test_complete_cached_export_preserves_dense_and_expert_originals(
         identities.extend(api.unit_input_identity(tensors[unit["source_tensor"]], unit,
                           E4M3_GRID, 1024) for unit in projection["stacks"][STACK]["units"])
     records = {}
+    originals = []
     for index, identity in enumerate(identities):
         filename = f"unit-{index}.tessera"
-        (cache / filename).write_bytes(encoded[1])
-        records[identity["unit"]] = api.make_unit_record(encoded[1], identity, filename=filename)
+        blob = (with_unit_id(encoded[1], identity["projection"]["tensor"])
+                if "projection" in identity else encoded[1])
+        originals.append(blob)
+        (cache / filename).write_bytes(blob)
+        records[identity["unit"]] = api.make_unit_record(blob, identity, filename=filename)
     if omit_dense:
         del records[next(iter(dense)).removesuffix(".weight")]
     manifest_path = cache / "manifest.json"
@@ -366,16 +612,47 @@ def test_complete_cached_export_preserves_dense_and_expert_originals(
             exporter.main()
         assert not out.exists()
         return
+    ordinary_reads = []
+    parse = exporter.parse_unit_artifact
+
+    def count_ordinary_reads(blob, device):
+        if blob == encoded[1]:
+            ordinary_reads.append(blob)
+        return parse(blob, device)
+
+    monkeypatch.setattr(exporter, "parse_unit_artifact", count_ordinary_reads)
     exporter.main()
+    assert len(ordinary_reads) == 0
     with safe_open(str(out / "model.safetensors"), framework="pt") as handle:
         members = [unit for name in handle.keys() if name.endswith((".wire", ".wire_bytes"))
                    for unit in parse_fused(handle.get_tensor(name).numpy().tobytes())]
     assert len(members) == len(tensors)
-    assert all(unit.blob == encoded[1] for unit in members)
+    assert sorted(unit.blob for unit in members) == sorted(originals)
     receipt = json.loads((out / "tessera_serving_manifest.json").read_text())
     assert receipt["cached_units"]["planned_units"] == len(tensors)
     assert all(role["cached_blob_sha256"] for module in receipt["modules"].values()
                for role in module["roles"])
+
+    if not include_experts and not partition:
+        verify = api.verify_cached_unit
+        handles = []
+
+        def track(*args, **kwargs):
+            accepted = verify(*args, **kwargs)
+            handles.append(ref(accepted))
+            return accepted
+
+        def fail_decode(artifact, device):
+            raise GrammarError("dense decode failure")
+
+        monkeypatch.setattr(api, "verify_cached_unit", track)
+        monkeypatch.setattr(api, "_parse_container_artifact", fail_decode)
+        monkeypatch.setattr(sys, "argv", [*sys.argv[:2], str(tmp_path / "failed"), *sys.argv[3:]])
+        with pytest.raises(GrammarError, match="dense decode failure") as failure:
+            exporter.main()
+        assert failure.value.__traceback__ is not None
+        assert len(handles) == 1
+        assert handles[0]() is None
 
 
 def test_projection_packed_layout_is_explicit_and_serialized():
@@ -435,7 +712,7 @@ def test_cached_record_refuses_reach_disagreeing_with_profile(encoded):
     from tessera.manifest import ReachParams
 
     api = _api()
-    _record_, expected = _record(encoded)
+    _, expected = _record(encoded)
     artifact = parse(encoded[1])
     changed = replace(artifact.manifest, reach=ReachParams(window_seed=1))
     blob = serialize(changed, artifact.plane_region)
@@ -451,7 +728,7 @@ def test_cached_record_refuses_single_incomplete_terminal(encoded):
     from tessera.footprint import plane_region_bytes
 
     api = _api()
-    _record_, expected = _record(encoded)
+    record, expected = _record(encoded)
     artifact = parse(encoded[1])
     counts = list(artifact.terminal.plane_elements)
     last = max(index for index, count in enumerate(counts) if count)
@@ -467,6 +744,9 @@ def test_cached_record_refuses_single_incomplete_terminal(encoded):
     blob = serialize(manifest, prefix)
     with pytest.raises(ValueError, match="complete|prefix"):
         api.make_unit_record(blob, expected, filename="prefix.tessera")
+    record.update(blob_bytes=len(blob), blob_sha256=hashlib.sha256(blob).hexdigest())
+    with pytest.raises(ValueError, match="complete|prefix"):
+        api.verify_cached_unit(blob, record, expected)
 
 
 @pytest.fixture(scope="module")
@@ -587,7 +867,11 @@ def _calibrated_packed_export(tmp_path, calibrated_wires, monkeypatch, layout, *
     activation.hessians.close()
     records = {}
     for index, identity in enumerate(identities):
-        blob = logical[identity["unit"]][2]
+        key = identity["unit"]
+        weight, hessian, blob = logical[key]
+        if "projection" in identity:
+            blob = with_unit_id(blob, identity["projection"]["tensor"])
+            logical[key] = weight, hessian, blob
         filename = f"unit-{index}.tessera"
         (cache / filename).write_bytes(blob)
         records[identity["unit"]] = api.make_unit_record(blob, identity, filename=filename)

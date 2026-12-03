@@ -1,12 +1,16 @@
 """Repository-wide directory-read census requires the runner's complete Git checkout."""
 import ast
 from collections import defaultdict
+import hashlib
+import json
+import os
 from pathlib import Path
 import subprocess
 
 import pytest
 
-from tessera._dev.source_dependencies import _Scanner, file_imports, source_execution_modules
+from tessera._dev.source_dependencies import (
+    RUST_SCANNER, _from_reply, _python_scan, _rust_binary, _rust_scan, _Scanner, _scan_facts, scan_files)
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -53,30 +57,27 @@ def _unnamed_directory_reads(root):
     such a read as a wildcard, so it is not listed. Every dotted suffix of a
     module's name resolves to it, as the import roots on sys.path allow.
     """
+    scanned = scan_files(root, *_repository_modules(root), lambda path: ast.parse(path.read_text()))
+    return {path.relative_to(root).as_posix(): scan.unnamed for path, scan in scanned.items() if scan.unnamed}
+
+
+def _repository_modules(root):
+    """Each tracked module's name, and the paths each dotted suffix can name."""
     tracked = subprocess.check_output(['git', 'ls-files', '-z', '--', '*.py'], cwd=root).decode().split('\0')[:-1]
-    trees = {root / path: ast.parse((root / path).read_text()) for path in tracked}
     names, spellings = {}, defaultdict(set)
-    for path in trees:
-        parts = list(path.relative_to(root).with_suffix('').parts)
+    for relative in tracked:
+        path = root / relative
+        parts = list(Path(relative).with_suffix('').parts)
         parts = parts[1:] if parts[0] == 'src' else parts
         names[path] = '.'.join(parts[:-1] if parts[-1] == '__init__' else parts)
         for start in range(len(parts)):
             spellings['.'.join(parts[start:])].add(path)
-    scans = {path: _Scanner.scan(tree, path, names[path]) for path, tree in trees.items()}
-    executing = source_execution_modules(trees, names, lambda name: sorted(spellings.get(name, ())), scanners=scans)
-    found = {}
-    for path, tree in trees.items():
-        lines = []
-        file_imports(tree, path, root, executes_source=path in executing, unnamed=lines, scanner=scans[path])
-        if lines:
-            found[path.relative_to(root).as_posix()] = lines
-    return found
+    return names, spellings
 
 
 def _ratcheted_directory_reads(root, listed):
     # Pinned vendored third-party code, not repo code. Both this exact path
     # and the byte-for-byte scanner pin are required; no other exemption.
-    import hashlib
     relative = 'tools/ci/check_no_secret_leak.py'
     try:
         digest = hashlib.sha256((root / relative).read_bytes()).hexdigest()
@@ -145,6 +146,43 @@ def test_the_same_vendor_bytes_at_an_unpinned_path_count_again(tmp_path):
     path.write_bytes((ROOT / 'tools/ci/check_no_secret_leak.py').read_bytes())
     listed = {relative: [152]}
     assert _ratcheted_directory_reads(tmp_path, listed) == listed
+
+
+_needs_rust = pytest.mark.skipif(
+    not os.environ.get(RUST_SCANNER), reason=f'{RUST_SCANNER} names no tessera-srcdeps-rs binary')
+
+
+def _canonical(scanned):
+    """One byte string per scan result, with repository-relative paths, so any checkout of a commit hashes alike."""
+    def relative(path):
+        return path.relative_to(ROOT).as_posix()
+    return json.dumps({relative(path): {'found': sorted(map(relative, scan.found)), 'unknown': scan.unknown,
+                                        'unplaced': scan.unplaced, 'unnamed': scan.unnamed,
+                                        'executes': scan.executes} for path, scan in scanned.items()},
+                      sort_keys=True, separators=(',', ':')).encode()
+
+
+@_needs_rust
+def test_the_rust_scan_answers_this_repository_as_the_python_reference_does():
+    modules, spellings = _repository_modules(ROOT)
+    reply = _rust_scan(_rust_binary(), 'scan', ROOT, modules, spellings)
+    assert 'declined' not in reply, reply.get('declined')
+    rust, python = _canonical(_from_reply(reply, modules)), _canonical(
+        _python_scan(ROOT, modules, spellings, lambda path: ast.parse(path.read_text())))
+    print(f'parity: files={len(modules)} rust_sha256={hashlib.sha256(rust).hexdigest()} '
+          f'python_sha256={hashlib.sha256(python).hexdigest()}')
+    assert rust == python
+
+
+@_needs_rust
+def test_the_rust_scan_visits_this_repository_in_the_python_order():
+    modules, spellings = _repository_modules(ROOT)
+    reply = _rust_scan(_rust_binary(), 'facts', ROOT, modules, spellings)
+    assert 'declined' not in reply, reply.get('declined')
+    python = [_scan_facts(path, _Scanner.scan(ast.parse(path.read_text()), path, module))
+              for path, module in modules.items()]
+    differ = [(r, p) for r, p in zip(reply['files'], python) if r != p]
+    assert len(reply['files']) == len(python) and not differ, differ[:1]
 
 
 def test_the_repository_census_uses_the_full_checkout_runner():

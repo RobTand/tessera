@@ -268,11 +268,9 @@ def _old_whole(blob, name, device="cuda"):
     return prepare_span2_planes(parse_unit_artifact(blob, device=device), device=device)
 
 
-@cuda
-def test_encoded_span2_unit_matches_the_packer_whole():
-    """The whole unit, no cut: the rank-0 identity case (no INITIAL_STATE)."""
+@pytest.fixture(scope="module")
+def span2_blob():
     from tessera.alphabet import E2M1_GRID, tuple_grid
-    from tessera.compact_prep import prepare_span2_compact
     from tessera.export import encode_linear_planes
 
     rows, cols = 128, 512
@@ -281,10 +279,43 @@ def test_encoded_span2_unit_matches_the_packer_whole():
     exported, _unit, _forests = encode_linear_planes(
         weight, grid=tuple_grid(E2M1_GRID, 2), q256=896, name="compact-me",
         verify=False)
-    wire = parse_compact_wire(exported.blob, device="cuda", name="w")
-    _assert_planes_equal(
-        prepare_span2_compact(wire, device="cuda"),
-        _old_whole(exported.blob, "w"))
+    return exported.blob
+
+
+@cuda
+def test_encoded_span2_unit_matches_the_packer_whole(span2_blob):
+    from tessera.compact_prep import prepare_span2_compact
+
+    wire = parse_compact_wire(span2_blob, device="cuda", name="w")
+    expected = _old_whole(span2_blob, "w")
+    _assert_planes_equal(prepare_span2_compact(wire), expected)
+
+    def slot(name, size, dtype):
+        return torch.empty(size, dtype=dtype, device="cuda")
+
+    direct = prepare_span2_compact(wire, out_factory=slot, scratch={})
+    direct["lut_bytes"] = direct["lut_bytes"].view(torch.uint8)
+    _assert_planes_equal(direct, expected)
+
+
+@cuda
+@pytest.mark.parametrize("field", ["label", "point", "nibbles", "lut_bytes", "label_lut", "code_nibbles"])
+def test_span2_factory_refuses_before_writing_any_slot(span2_blob, field):
+    from tessera.compact_prep import prepare_span2_compact
+
+    wire = parse_compact_wire(span2_blob, device="cuda", name="w")
+    slots = {}
+
+    def factory(name, size, dtype):
+        slot = torch.empty(size, device="cuda", dtype=dtype)
+        slot.view(torch.uint8).fill_(73)
+        slots[name] = slot
+        return slot._neg_view() if name == field else slot
+
+    with pytest.raises(GrammarError, match=field + ".*neg"):
+        prepare_span2_compact(wire, out_factory=factory)
+    assert field in slots
+    assert all((slot.view(torch.uint8) == 73).all() for slot in slots.values())
 
 
 def _a4_wire_blob(projection: str) -> bytes:
@@ -813,13 +844,51 @@ def test_window_compact_refuses_a_non_channel_plane_by_name():
 
 
 def test_mis_sized_destination_is_a_grammar_error():
-    """A destination of the wrong size is refused as a GrammarError.
-
-    ``kernel_wire._destination`` raised a name its module never imported, so
-    the refusal surfaced as a NameError instead.
-    """
     from tessera import kernel_wire as kw
 
-    with pytest.raises(GrammarError, match="window: destination is 3"):
-        kw._destination(torch.empty(3, dtype=torch.uint8), None, "window", 4,
-                        torch.uint8, "cpu", zero=False)
+    plane = torch.zeros(4, dtype=torch.uint8)
+    with pytest.raises(GrammarError, match="label: destination is 3"):
+        kw.pack_span2_label_cuda(plane, cols=1, groups_per_col=4, col0=0, col_bits=8,
+                                 pair0=0, per=3, label_off=1, device=plane.device, out=plane[:3])
+
+
+def test_window_scratch_refuses_negative_destination_before_staging():
+    from tessera.compact_prep import _repack_destination
+
+    backing = torch.full((8,), 73, dtype=torch.uint8)
+    scratch = {"window_repack": backing._neg_view()}
+    with pytest.raises(GrammarError, match="window_repack.*neg"):
+        _repack_destination(8, "cpu", scratch)
+    assert backing.tolist() == [73] * 8
+
+
+def test_compact_plane_staging_checks_scratch_before_copy():
+    from tessera.compact_prep import _plane_u8
+
+    backing = torch.full((4,), 73, dtype=torch.uint8)
+    with pytest.raises(GrammarError, match="body.*neg"):
+        _plane_u8(bytes([1, 2, 3, 4]), "cpu", {"body": backing._neg_view()}, "body")
+    assert backing.tolist() == [73] * 4
+
+
+@pytest.mark.parametrize("field", ["body", "scale_refine"])
+def test_compact_staging_preserves_cached_reversal(field):
+    from tessera.compact_prep import _plane_u8
+
+    rev = torch.arange(7, -1, -1)
+    byte = torch.zeros(64, dtype=torch.uint8)
+    scratch = {"plane_words": (byte, byte.clone(), rev), field: rev.view(torch.uint8)[8:16]}
+    with pytest.raises(GrammarError, match=f"{field} overlaps rev"):
+        _plane_u8(bytes(8), "cpu", scratch, field)
+    assert rev.tolist() == list(range(7, -1, -1))
+
+
+def test_supplied_word_buffer_has_both_slack_words_before_an_empty_pack():
+    from tessera.kernel_wire import pack_span2_select_cuda, plane_words
+
+    plane = torch.zeros(16, dtype=torch.uint8)
+    words = plane_words(plane)
+    args = dict(cols=0, groups_per_col=0, col0=0, col_bits=64, pair0=0, per=3, device="cpu")
+    assert pack_span2_select_cuda(plane, words=words, **args).tolist() == [0] * 8
+    with pytest.raises(GrammarError, match="words"):
+        pack_span2_select_cuda(plane, words=words[:-1], **args)

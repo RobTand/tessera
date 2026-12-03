@@ -80,6 +80,7 @@ import torch
 from . import window_geometry
 from .alphabet import require_hardware_byte_grid
 from .errors import GrammarError
+from .kernel_buffers import require_kernel_buffers
 from .kernel_roster import SUPPORTED_RATES, WINDOW_BITS_SUPPORTED, WINDOW_GEMV_SOURCE
 
 __all__ = [
@@ -361,7 +362,7 @@ def _ext():
         retained_flags_match,
     )
 
-    from .jit_build_lock import GUARDED_BUILD_SUFFIX, jit_build_lock
+    from .jit_build_lock import GUARDED_BUILD_SUFFIX, jit_build_directory
     from .load_built import load_built
     if (retained := load_built("tessera_window_gemv", torch=torch, platform_token=platform_token,
                                probed_platform_token=probed_platform_token,
@@ -391,16 +392,11 @@ def _ext():
     build = os.path.join(root, f"tessera_window_gemv_{token}")
     if pf != 1:
         build = build + f"_pf{pf}"
-    # A pre-upgrade FileBaton builder may still be alive in the legacy path.
-    # Only this fresh namespace is exclusively owned by jit_build_lock.
     build += GUARDED_BUILD_SUFFIX
-    os.makedirs(build, exist_ok=True)
     pin_build_arch(token, torch)   # torch writes its own --offload-arch; one token, not two
     verbose = bool(os.environ.get("TESSERA_WINDOW_GEMV_VERBOSE"))
     try:
-        # A killed guarded builder leaves only a baton we may safely clear;
-        # the legacy build directory and any live pre-upgrade owner are untouched.
-        with jit_build_lock(build):
+        with jit_build_directory(build) as build:
             module = load(
                 name="tessera_window_gemv",  # literal: the contract reader reads it statically
                 sources=[WINDOW_GEMV_SOURCE],  # the same file, by the check above; the roster test reads this line
@@ -1136,6 +1132,8 @@ def _gemv_concrete(x: torch.Tensor, words: torch.Tensor, items_1: torch.Tensor, 
     inside torch, and a cache here would have to be invalidated -- and would
     read a device that is no longer the one in front of it.
     """
+    require_kernel_buffers(dict(x=x, words=words, items_1=items_1, items_4=items_4,
+                                perm=perm, table=table, scale=scale), out=out)
     M, K = x.shape
     mt = tile_for_budget(_m_tile(M), device_shared_mem_per_block(x.device.index),
                          table_dtype=table.dtype, window_bits=window_bits,

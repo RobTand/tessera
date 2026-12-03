@@ -1,6 +1,13 @@
 #include "rdna_regdirect_bf16.cuh"
+#include "rdna_wmma_bounds.h"
 
 #include <cassert>
+
+static int host_live_splits(int experts, const int* prefix, int tiles,
+                            const tessera::rdna::SplitCostSpec& spec) {
+    if (!prefix || spec.max_splits == 1) return spec.max_splits;
+    return tessera::rdna::choose_splits<true>(int64_t(prefix[experts]) * tiles, spec);
+}
 
 #ifndef __HIPCC__
 #include <cstdio>
@@ -94,6 +101,11 @@ int main() {
         check_eq("bf16_large_routed.blocks", shape.blocks, shape.items);
     }
 
+    // Two live tiles fill capacity even when both belong to one expert.
+    const int single_expert_prefix[] = {0, 2};
+    auto single_expert = make_split_cost_spec(32, 1, 64, 17, 1, 2, 4, table_bytes(10, 1), false, false);
+    check_eq("bf16_single_expert_routed.live", host_live_splits(1, single_expert_prefix, 1, single_expert), 1);
+
     // Routed collapse (routes <= bm) + slice_block + tile_range single-coverage verification.
     {
         const int bytes = table_bytes(14, 1);
@@ -159,6 +171,13 @@ int main() {
         for (unsigned n = range.first; n < 7; n += range.stride) ++visits[range.item][n];
     }
     for (auto& row : visits) for (auto count : row) assert(count == 1);
+    auto cancellation = rdna_wmma_bounds_one(0.f, 2.f, false, 32, 1);
+    constexpr float gap = 2.f * 2.5f * 0x1p-22f;
+    check_eq("exclude old WMMA bound gap", cancellation.lo > -gap && cancellation.hi < gap, true);
+    auto signed_zero = rdna_wmma_bounds_one(1.f, 1.f, true, 32, 1);
+    check_eq("negative-zero FP32 neighbors",
+             signed_zero.lo == std::nextafter(1.f, -INFINITY) &&
+             signed_zero.hi == std::nextafter(1.f, INFINITY), true);
     return failures ? 1 : 0;
 }
 #else
@@ -204,13 +223,6 @@ template<class T> struct Buffer {
 static size_t exact_comparisons, banded_comparisons;
 static int processors, cu_lds;
 static bool gfx1151;
-
-// gfx1151.wmma.ones_complement.v1 (tests/csrc/check_rdna_wmma_arith.py, #1873).
-// Each atom has |incoming exact dot| + group mass <= mass. With eps = 2^-22,
-// propagated error <= ((1 + eps)^groups - 1)*mass <= (groups + 1)*eps*mass for groups <= 256.
-static float wmma_error(float dot, float mass, int groups) {
-    return gfx1151 && mass > std::fabs(dot) ? 0x1p-22f * (groups + 1) * mass : 0.f;
-}
 
 template<class T> void equal(const char* name, const std::vector<T>& actual, const std::vector<T>& want) {
     for (size_t i = 0; i < want.size(); ++i) {
@@ -336,14 +348,6 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
         prefix[e + 1] = prefix[e] + (offsets[e + 1] + width - 1) / width;
         offsets[e + 1] += offsets[e];
     }
-    if (expected_slices) {
-        assert(routes <= bm && G >= 32 && shape.splits == expected_planned);
-        int live = choose_splits<true>(
-            int64_t(prefix.back()) * T,
-            make_split_cost_spec(G, P, N, routes, shape.wgps, shape.split_capacity, shape.splits,
-                                 lds_bytes, gfx1151, false));
-        assert(live == expected_slices);
-    }
     const int xrows = a_mode == 0 ? M : routes;
     std::vector<uint16_t> x(xrows * K);
     for (auto& v : x) v = palette[gen() % std::size(palette)];
@@ -360,6 +364,15 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
     a.x = ax.ptr; a.out = out.ptr + pad;
     if (misalign) assert(N % 4 == 0 && uintptr_t(a.out) % 8 == 2 && expected_slices > 1);
     if (E > 1) { a.offsets = off.ptr; a.sorted = sort.ptr; a.prefix = pre.ptr; }
+    auto live_splits = [&](int slices) {
+        auto spec = make_split_cost_spec(G, P, N, routes, shape.wgps, shape.split_capacity, slices,
+                                         lds_bytes, gfx1151, false);
+        return host_live_splits(E, a.prefix ? prefix.data() : nullptr, T, spec);
+    };
+    if (expected_slices) {
+        assert(routes <= bm && G >= 32 && shape.splits == expected_planned);
+        assert(live_splits(shape.splits) == expected_slices);
+    }
     size_t partial_elems = shape.splits == 1 ? 0 : size_t(shape.splits) * P * routes * N;
     Buffer<float> partials(std::vector<float>(partial_elems ? partials_offset + partial_elems : 0, NAN));
     a.partials = partial_elems ? partials.ptr + partials_offset : nullptr;
@@ -368,6 +381,7 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
     }
     check(launch(a, P, NT, false, nullptr, shape));
     std::vector<std::vector<uint16_t>> results{out.read()};
+    std::vector<int> result_splits{live_splits(shape.splits)};
     if (partials_offset) {
         auto raw = partials.read();
         assert(std::all_of(raw.begin(), raw.begin() + partials_offset, [](float v) { return std::isnan(v); }));
@@ -378,13 +392,12 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
         if (used) assert(std::isfinite(raw[partials_offset]));
         assert(std::all_of(raw.begin() + partials_offset + used, raw.end(), [](float v) { return std::isnan(v); }));
     }
-    if (shape.splits > 1) {
-        for (int slices = shape.splits / 2; slices; slices /= 2) {
-            check(hipMemcpy(out.ptr, expected.data(), expected.size() * sizeof(uint16_t), hipMemcpyHostToDevice));
-            shape.splits = slices;
-            check(launch(a, P, NT, false, nullptr, shape));
-            results.push_back(out.read());
-        }
+    for (int slices = shape.splits / 2; slices; slices /= 2) {
+        check(hipMemcpy(out.ptr, expected.data(), expected.size() * sizeof(uint16_t), hipMemcpyHostToDevice));
+        shape.splits = slices;
+        check(launch(a, P, NT, false, nullptr, shape));
+        results.push_back(out.read());
+        result_splits.push_back(live_splits(slices));
     }
     std::vector<uint16_t> unweighted;
     if (a.route_weight) {
@@ -404,41 +417,50 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
     for (int pos = 0; pos < routes; ++pos) {
         int flat = sorted[pos], e = ids[flat], m = a_mode == 0 ? flat / top : (a_mode == 1 ? pos : flat);
         for (int n = 0; n < N; ++n) {
-            float lo[2], hi[2];
+            float dot[2]{}, mass[2]{};
+            bool negzero[2]{};
             for (int p = 0; p < P; ++p) {
-                float dot = 0, mass = 0;
                 for (int k = 0; k < K; ++k) {
-                    float product = f32(x[m * K + k]) * f32(decoded[((e * P + p) * N + n) * K + k]);
-                    dot += product;
-                    mass += std::fabs(product);
+                    float a_val = f32(x[m * K + k]);
+                    float b_val = f32(decoded[((e * P + p) * N + n) * K + k]);
+                    float product = a_val * b_val;
+                    dot[p] += product;
+                    mass[p] += std::fabs(product);
+                    negzero[p] |= rdna_negative_zero_product(a_val, b_val);
                 }
-                float error = wmma_error(dot, mass, G);
-                float scale = scales[(e * P + p) * N + n];
-                lo[p] = (dot - error) * scale;
-                hi[p] = (dot + error) * scale;
             }
             int slot = pad + (P == 2 ? pos : flat) * N + n;
-            float low = lo[0], high = hi[0];
-            if (P == 2) {
-                auto value = [&](float gate, float exp_gate, float up) {
-                    gate = std::min(f32(bf16(gate)), a.limit);
-                    up = std::clamp(f32(bf16(up)), -a.limit, a.limit);
-                    return gate / (1.f + exps[bf16(exp_gate)]) * up;
-                };
-                low = high = value(lo[0], lo[0], lo[1]);
-                if (lo[0] != hi[0] || lo[1] != hi[1]) {
-                    for (auto g : {lo[0], hi[0]}) for (auto h : {lo[0], hi[0]}) for (auto u : {lo[1], hi[1]}) {
-                        float y = value(g, h, u);
-                        low = std::min(low, y);
-                        high = std::max(high, y);
-                    }
+            for (size_t r = 0; r < results.size(); ++r) {
+                float lo[2], hi[2];
+                for (int p = 0; p < P; ++p) {
+                    auto bounds = gfx1151 ? rdna_wmma_bounds_one(dot[p], mass[p], negzero[p], K, result_splits[r])
+                                          : RdnaWmmaBounds{dot[p], dot[p]};
+                    float scale = scales[(e * P + p) * N + n];
+                    lo[p] = bounds.lo * scale;
+                    hi[p] = bounds.hi * scale;
                 }
-            } else if (E > 1) {
-                check_bf16("unweighted down", slot, unweighted[slot], low, high);
-                low *= weights[pos];
-                high *= weights[pos];
+                float low = lo[0], high = hi[0];
+                if (P == 2) {
+                    auto value = [&](float gate, float exp_gate, float up) {
+                        gate = std::min(f32(bf16(gate)), a.limit);
+                        up = std::clamp(f32(bf16(up)), -a.limit, a.limit);
+                        return gate / (1.f + exps[bf16(exp_gate)]) * up;
+                    };
+                    low = high = value(lo[0], lo[0], lo[1]);
+                    if (lo[0] != hi[0] || lo[1] != hi[1]) {
+                        for (auto g : {lo[0], hi[0]}) for (auto h : {lo[0], hi[0]}) for (auto u : {lo[1], hi[1]}) {
+                            float y = value(g, h, u);
+                            low = std::min(low, y);
+                            high = std::max(high, y);
+                        }
+                    }
+                } else if (E > 1) {
+                    if (r + 1 == results.size()) check_bf16("unweighted down", slot, unweighted[slot], low, high);
+                    low *= weights[pos];
+                    high *= weights[pos];
+                }
+                check_bf16("projection", slot, results[r][slot], low, high);
             }
-            for (const auto& result : results) check_bf16("projection", slot, result[slot], low, high);
         }
     }
     for (const auto& result : results)
@@ -465,25 +487,32 @@ static void signed_controls() {
     p.seeds = seeds.ptr; p.tables = table.ptr; p.x = acts.ptr; p.w_scale = scale.ptr;
     p.experts = p.table_experts = p.rows = p.top_k = 1; p.window = 10; p.routes = M; p.groups = G;
     p.out = out.ptr; p.partials = partials.ptr;
-    check(launch(p, 1, 1, false, nullptr,
-                 launch_shape(1, M, 1, 1, G, 0, false, 80, 20, table_bytes(10, 1), gfx1151)));
+    auto shape = launch_shape(1, M, 1, 1, G, 0, false, 80, 20, table_bytes(10, 1), gfx1151);
+    const int splits = shape.splits;
+    if (splits <= 1 || size_t(splits) > partials.size / M) {
+        std::fprintf(stderr, "signed controls need 2 to %zu slices, got %d\n", partials.size / M, splits);
+        std::exit(1);
+    }
+    check(launch(p, 1, 1, false, nullptr, shape));
     auto raw = partials.read();
     auto rounded = out.read();
     for (int m = 0; m < M; ++m) {
         float want = m == 1 ? 2.f : m == 2 ? -2.f : 0.f;
-        float error = wmma_error(want, 2.f, G / 4);
-        check_bf16("signed output", m, rounded[m], want - error, want + error);
-        for (int slice = 0; slice < 4; ++slice) {
+        auto output = gfx1151 ? rdna_wmma_bounds_one(want, 2.f, false, K, splits) : RdnaWmmaBounds{want, want};
+        check_bf16("signed output", m, rounded[m], output.lo, output.hi);
+        for (int slice = 0; slice < splits; ++slice) {
             float got = raw[slice*M + m], expected = slice == 0 ? want : 0.f;
-            float bound = slice == 0 ? error : 0.f;
-            bool valid = bound ? std::fabs(got - expected) <= bound :
+            auto bounds = gfx1151 && slice == 0 ? rdna_wmma_bounds_one(want, 2.f, false, K / splits, 1)
+                                               : RdnaWmmaBounds{expected, expected};
+            bool banded = bounds.lo != bounds.hi;
+            bool valid = banded ? bounds.lo <= got && got <= bounds.hi :
                 __builtin_bit_cast(uint32_t, got) == __builtin_bit_cast(uint32_t, expected);
             if (!valid) {
-                std::fprintf(stderr, "signed partial slice=%d row=%d got %a expected %a +/- %a\n",
-                             slice, m, got, expected, bound);
+                std::fprintf(stderr, "signed partial slice=%d row=%d got %a expected [%a, %a]\n",
+                             slice, m, got, bounds.lo, bounds.hi);
                 std::exit(1);
             }
-            if (bound) ++banded_comparisons;
+            if (banded) ++banded_comparisons;
             else ++exact_comparisons;
         }
     }

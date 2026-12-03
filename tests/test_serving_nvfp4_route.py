@@ -12,6 +12,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
+from _nvfp4_stock import stock_w4a4_product
 from tessera.serving import lane as serving_lane                     # noqa: E402
 from tessera.serving import native_ops, telemetry                    # noqa: E402
 from tessera.serving import nvfp4_route as route                     # noqa: E402
@@ -108,35 +109,6 @@ def test_the_residency_is_the_only_flag_and_it_refuses_by_name(monkeypatch):
 
 # --- the numerics ------------------------------------------------------------
 
-def _stock_product(x, gscale, packed, scale, epilogue):
-    """The executed W4A4 product, built from the RUNTIME'S OWN operators.
-
-    The A side is the registered ``scaled_fp4_quant`` -- the operator the route
-    executes, not a written-out model of it -- held to the module's stock tile
-    through ``torch._scaled_mm``, the same oracle ``tests/test_kernel_a4.py``
-    uses.  A hand-written model of that operator is NOT equivalent: on the
-    fused q/k/v fixture it disagrees with the operator on 172 of 32768 elements,
-    every one of them exactly on a level midpoint
-    (``experiments/a4_fused_discriminator.py``, PB action 5ea787ef).  Whether
-    that is a tie rule or the operator's reciprocal/scale arithmetic shifting
-    the nominal midpoint is NOT established by one fixture, so this oracle does
-    not restate either: it uses the operator, and a claim about its rounding
-    would need its own test across scales, signs and all seven boundaries.
-    """
-    from tessera.serving.nvfp4_route import blocked_scales
-
-    a_q, a_s = torch.ops._C.scaled_fp4_quant(x.contiguous(), gscale, True)
-    a_q = a_q.view(torch.float4_e2m1fn_x2)
-    a_s = a_s.view(torch.uint8).view(torch.float8_e4m3fn).contiguous()
-    b_q = packed.to("cuda").view(torch.float4_e2m1fn_x2)
-    b_s = blocked_scales(scale.to("cuda").view(torch.uint8).view(torch.float8_e4m3fn))
-    try:
-        ref = torch._scaled_mm(a_q, b_q.t(), scale_a=a_s, scale_b=b_s,
-                               out_dtype=torch.float32)
-    except RuntimeError:
-        ref = torch._scaled_mm(a_q, b_q.t(), scale_a=a_s, scale_b=b_s,
-                               out_dtype=torch.bfloat16).to(torch.float32)
-    return (ref * epilogue).to(torch.bfloat16)
 
 
 class _Layer(torch.nn.Module):
@@ -207,7 +179,7 @@ def _drive(monkeypatch, mode, roles=(("weight", 256),), cols=1024, m=32, seed=0,
     x = torch.randn(m, cols, dtype=torch.bfloat16, device="cuda",
                     generator=torch.Generator(device="cuda").manual_seed(seed))
     got = method.apply(layer, x)
-    want = torch.cat([_stock_product(x, gscale, packed_role, scale_role, global_role / input_global_scale)
+    want = torch.cat([stock_w4a4_product(x, gscale, packed_role, scale_role, global_role / input_global_scale)
                       for packed_role, scale_role, global_role in zip(packed, scale, global_)], dim=-1)
     return got, want, layer, method, (packed, scale, global_)
 

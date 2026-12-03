@@ -14,7 +14,7 @@ import torch
 
 from .regdirect_routed import GROUPS, TABLES, TILE, KSTEP, SUPPORTED_RATES as SM86_RATES, validate_kperm, validate_rate_offsets
 from .serving.backend import backend, ensure_toolchain_on_path, offload_flags, platform_token, probed_platform_token
-from .jit_build_lock import GUARDED_BUILD_SUFFIX, jit_build_lock
+from .jit_build_lock import GUARDED_BUILD_SUFFIX, jit_build_directory
 
 _WEIGHT = ("wire", "expert_word0", "hist", "expert_hist0", "rate", "kperm", "table", "wscale")
 
@@ -218,7 +218,7 @@ def _library(token):
     name = "tessera_sm86_regdirect_" + token
     build = _get_build_directory(name, False) + GUARDED_BUILD_SUFFIX
     source = Path(__file__).parent / "serving/csrc/sm86_regdirect.cu"
-    with jit_build_lock(build):
+    with jit_build_directory(build) as build:
         so = load(name, [str(source)], build_directory=build, is_python_module=False,
                   extra_cuda_cflags=["-O3", "-std=c++17", "-lineinfo", *offload_flags(token)])
     lib = ctypes.CDLL(so)

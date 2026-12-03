@@ -4,9 +4,13 @@ A unit's wire does not record the source weight or calibration Hessian. Those
 inputs belong to this receipt; the wire still owns geometry, recipe and encoder
 identity. Acceptance compares both against freshly supplied producer inputs.
 This is an intake gate, not evidence that a serving runtime supports the unit.
+The capabilities trust Python code in this process that can inspect closures,
+replace functions, or change shared enum constants such as scale kinds. The
+readers check capability identity in private state.
 """
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass
 from fractions import Fraction
 from functools import lru_cache
@@ -15,9 +19,10 @@ import inspect
 import json
 from pathlib import Path
 from typing import Protocol, runtime_checkable
+from weakref import ReferenceType, WeakKeyDictionary, ref
 
 from .alphabet import grid_for_name
-from .container import parse
+from .container import ParsedArtifact, parse
 from .encoder_identity import encoder_fixture_id, resumable
 from .activation_source import ActivationSource
 from .hessian_capture import HESSIAN_IDENTITY
@@ -30,6 +35,7 @@ from .structure import STRUCTURE_DENSE, STRUCTURES
 from . import tensor_digest
 from .tensor_digest import digest_host_tensor, host_fingerprint, tensor_identity
 from .unit_artifact import _reach_attrs, build_unit_artifact, encoder_profile_id
+from .unit_codec import ParsedUnit, _parse_container_artifact
 
 CACHE_SCHEMA = "tessera.cached_units.v1"
 ROOTED_CACHE_SCHEMA = "tessera.cached_units.v2"
@@ -334,7 +340,7 @@ class AcceptedUnit:
     wire_bytes: int
 
 
-def _check_wire(blob: bytes, identity: dict):
+def _check_wire(blob: bytes, identity: dict) -> ParsedArtifact:
     from .planes import PlaneKind
 
     schema = identity.get("schema")
@@ -351,6 +357,12 @@ def _check_wire(blob: bytes, identity: dict):
         raise ValueError("cached unit projection geometry disagrees with source identity")
     artifact = parse(blob)
     manifest = artifact.manifest
+    if projected or "dense_role" in identity:
+        unit_id = (identity["projection"]["tensor"] if projected
+                   else identity["dense_role"]["wire_unit_id"])
+        if manifest.branch.unit_id != unit_id:
+            raise ValueError(f"cached unit wire unit_id {manifest.branch.unit_id!r} "
+                             f"differs from planned unit {unit_id!r}")
     recipe_spec = identity["recipe"]
     grid = grid_for_name(recipe_spec["grid"])
     q256 = recipe_spec["q256"]
@@ -419,11 +431,52 @@ def make_unit_record(blob: bytes, identity: dict, *, filename: str) -> dict:
             "blob_bytes": len(blob), "identity": _json_copy(identity)}
 
 
-def verify_cached_unit(blob: bytes, record: dict, expected_identity: dict) -> AcceptedUnit:
+def _observed_wire_reader():
+    bindings: WeakKeyDictionary[ObservedWire, tuple[bytes, str]] = WeakKeyDictionary()
+
+
+    class ObservedWire:
+        """Compute SHA-256 once for this exact immutable bytes object.
+
+        The binding lasts while the caller holds the observation.
+        """
+
+        __slots__ = ("__weakref__",)
+
+        def __init_subclass__(cls):
+            raise TypeError("observed wire does not support subclasses")
+
+        def __new__(cls, blob: bytes) -> ObservedWire:
+            if type(blob) is not bytes:
+                raise TypeError("observed wire requires an immutable bytes object")
+            observation = super().__new__(cls)
+            bindings[observation] = (blob, hashlib.sha256(blob).hexdigest())
+            return observation
+
+        @property
+        def sha256(self) -> str:
+            return bindings[self][1]
+
+    def observed_digest(blob: bytes, observation: ObservedWire) -> str:
+        binding = bindings.get(observation) if type(observation) is ObservedWire else None
+        if binding is None or binding[0] is not blob:
+            raise ValueError("observed wire does not bind this bytes object")
+        return binding[1]
+
+    return ObservedWire, observed_digest
+
+
+ObservedWire, _observed_digest = _observed_wire_reader()
+
+
+def _verify_cached_wire(blob: bytes, record: dict, expected_identity: dict,
+                        observed_wire: ObservedWire | None) -> ParsedArtifact:
     if set(record) != {"file", "blob_sha256", "blob_bytes", "identity"}:
         raise ValueError("cached unit record has missing or unknown fields")
     _local_filename(record["file"])
-    if record["blob_bytes"] != len(blob) or record["blob_sha256"] != hashlib.sha256(blob).hexdigest():
+    digest = None if observed_wire is None else _observed_digest(blob, observed_wire)
+    if record["blob_bytes"] != len(blob) or record["blob_sha256"] != (
+            digest if digest is not None else hashlib.sha256(blob).hexdigest()):
         raise ValueError("cached unit blob size/sha256 mismatch")
     observed = record["identity"]
     if not isinstance(observed, dict) or set(observed) != set(expected_identity):
@@ -431,8 +484,55 @@ def verify_cached_unit(blob: bytes, record: dict, expected_identity: dict) -> Ac
     for key, value in expected_identity.items():
         if observed[key] != value:
             raise ValueError(f"cached unit {key} identity mismatch")
-    artifact = _check_wire(blob, expected_identity)
-    return AcceptedUnit(blob, artifact.manifest, artifact.terminal.exact_bytes)
+    return _check_wire(blob, expected_identity)
+
+
+def _copy_checked_artifact(artifact: ParsedArtifact) -> ParsedArtifact:
+    # Fraction reuses its instance in deepcopy. Copy its two wire fields so
+    # public metadata cannot expose the ratios kept by the verifier.
+    ratios = (artifact.manifest.scale_plane.global_scale, artifact.terminal.exact_bpp)
+    memo = {id(value): Fraction(value.numerator, value.denominator) for value in ratios}
+    memo[id(artifact.plane_region)] = artifact.plane_region
+    return deepcopy(artifact, memo)
+
+
+def _accepted_wire_readers():
+    bindings: dict[int, tuple[ReferenceType[AcceptedUnit], bytes, ParsedArtifact]] = {}
+
+    def verify_cached_unit(blob: bytes, record: dict, expected_identity: dict, *,
+                           observed_wire: ObservedWire | None = None) -> AcceptedUnit:
+        artifact = _verify_cached_wire(blob, record, expected_identity, observed_wire)
+        accepted = AcceptedUnit(blob, _copy_checked_artifact(artifact).manifest,
+                                artifact.terminal.exact_bytes)
+        if type(blob) is bytes:
+            key = id(accepted)
+
+            def release(_):
+                bindings.pop(key, None)
+
+            bindings[key] = ref(accepted, release), blob, _copy_checked_artifact(artifact)
+        return accepted
+
+    def parse_accepted_unit(accepted: AcceptedUnit, device="cpu") -> ParsedUnit:
+        """Read the weight planes. A failed decode releases the binding."""
+        key = id(accepted)
+        binding = bindings.get(key) if type(accepted) is AcceptedUnit else None
+        try:
+            if (binding is None or binding[0]() is not accepted
+                    or binding[1] is not getattr(accepted, "blob", None)):
+                raise TypeError("expected an accepted wire from verify_cached_unit")
+            return _parse_container_artifact(_copy_checked_artifact(binding[2]), device)
+        except BaseException:
+            if binding is not None:
+                bindings.pop(key, None)
+            raise
+        finally:
+            del accepted, binding
+
+    return verify_cached_unit, parse_accepted_unit
+
+
+verify_cached_unit, parse_accepted_unit = _accepted_wire_readers()
 
 
 def _manifest_sha256(manifest: dict) -> str:

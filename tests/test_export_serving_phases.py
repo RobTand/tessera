@@ -1,0 +1,511 @@
+"""Exercise the dense handoff across independent exporter processes."""
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+import torch
+from safetensors.torch import load_file, save_file
+
+from child_env import child_env
+
+from tessera import export_serving
+from tessera import cached_unit
+from tessera.activation_source import ActivationSource
+from tessera.alphabet import E4M3_GRID
+from tessera.fused import parse_fused
+from tessera.serving_parts import source_identity
+
+
+_RUN = """
+from functools import lru_cache, partial
+import os
+from pathlib import Path
+import sys
+import time
+
+import torch
+
+from tessera import encoder_identity, export_serving as exporter, linear_encoding
+from tessera.fixture_build import building
+
+def forbidden(*args, **kwargs):
+    raise AssertionError("unexpected exporter phase")
+
+phase = sys.argv.pop(1)
+# Attest two roles cut from one source tensor.
+exporter.output_partitions = lambda census, module: [64, 64]
+exporter.encode_linear_planes = partial(exporter.encode_linear_planes, scale_refit=0)
+if phase.startswith("produce"):
+    exporter.CachedExpertIntake = forbidden
+    exporter.packed_expert_weight = forbidden
+    exporter.pack_fused = forbidden
+    exporter.save_serving_shard = forbidden
+    if phase == "produce-interrupt":
+        replace = Path.replace
+        def interrupted(path, target):
+            if path.name == ".manifest.json.partial":
+                os._exit(17)
+            return replace(path, target)
+        Path.replace = interrupted
+elif phase in ("pack", "probe-fixture"):
+    fixture_encodes = []
+    cases = {case.label: case for case in encoder_identity.fixtures()}
+
+    @lru_cache
+    def expected_weight(kind):
+        if kind == "boundary":
+            return encoder_identity._unraised_boundary_fixture()[0]
+        if kind == "cancellation":
+            return encoder_identity._refit_cancellation_weight()
+        return encoder_identity._fixture_weight()
+
+    def fixture_weight(weight, name, grid, q256):
+        case = cases.get(name)
+        if case is None or grid != case.grid or q256 != case.q256 or weight.device.type != "cpu":
+            return False
+        kind = ("boundary" if case.unraised_boundary else
+                "cancellation" if case.refit_cancellation else "ordinary")
+        expected = expected_weight(kind)
+        return weight.dtype == expected.dtype and torch.equal(weight, expected)
+
+    def fixtures_only(encode, *, batch=False):
+        def checked(weights, **kwargs):
+            names = kwargs.get("names") if batch else [kwargs.get("name")]
+            units = weights if batch else [weights]
+            if (not building() or not names or len(names) != 1 or len(units) != 1
+                    or not fixture_weight(units[0], names[0], kwargs.get("grid"), kwargs.get("q256"))):
+                raise AssertionError("cached pack attempted a checkpoint encode")
+            fixture_encodes.append(encode)
+            return encode(weights, **kwargs)
+        return checked
+    exporter.encode_linear_planes = forbidden
+    exporter.encode_linears_planes = forbidden
+    if phase == "probe-fixture":
+        from tessera.fixture_build import fixture_build
+
+        case = next(case for case in encoder_identity.fixtures() if not (
+            case.unraised_boundary or case.refit_cancellation or case.released_positions
+        ))
+        checkpoint = torch.zeros_like(encoder_identity._fixture_weight())
+        single = fixtures_only(lambda weight, **kwargs: None)
+        batch = fixtures_only(lambda weights, **kwargs: None, batch=True)
+        with fixture_build():
+            for encode, weights, names in (
+                (single, checkpoint, {"name": case.label}),
+                (batch, [checkpoint], {"names": [case.label]}),
+            ):
+                try:
+                    encode(weights, grid=case.grid, q256=case.q256, **names)
+                except AssertionError as error:
+                    assert "checkpoint encode" in str(error)
+                else:
+                    raise AssertionError("accepted a checkpoint tensor under a fixture label")
+        sys.exit(0)
+    linear_encoding.encode_linear_planes = fixtures_only(linear_encoding.encode_linear_planes)
+    linear_encoding.encode_linears_planes = fixtures_only(linear_encoding.encode_linears_planes, batch=True)
+elif phase.startswith("pack-race-"):
+    mine = phase.removeprefix("pack-race-")
+    other = "1" if mine == "0" else "0"
+    output = Path(sys.argv[2])
+    mkdir = Path.mkdir
+
+    def arrive(path, *args, **kwargs):
+        if path == output:
+            (output.parent / ("ready-" + mine)).touch()
+            deadline = time.monotonic() + 60
+            while not (output.parent / ("ready-" + other)).exists():
+                if time.monotonic() >= deadline:
+                    raise AssertionError("second packer did not reach the directory claim")
+                time.sleep(0.01)
+        return mkdir(path, *args, **kwargs)
+
+    Path.mkdir = arrive
+exporter.main()
+if phase == "pack":
+    assert fixture_encodes, "expected CPU encoder identity fixtures"
+"""
+
+
+def _args(src, out, plan, *args):
+    return [str(src), str(out), "--plan-json", str(plan), "--device", "cpu",
+            "--allow-unrouted", "--allow-unserveable", "--cached-intake-threads", "1",
+            *map(str, args)]
+
+
+def _run(phase, src, out, plan, *args):
+    return subprocess.run(
+        [sys.executable, "-c", _RUN, phase, *_args(src, out, plan, *args)],
+        capture_output=True, text=True, timeout=300,
+        env=child_env(CUDA_VISIBLE_DEVICES="", OMP_NUM_THREADS="1",
+                      MKL_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1"),
+    )
+
+
+def _read(path):
+    return json.loads(path.read_text())
+
+
+def test_dense_handoff_across_processes(tmp_path, monkeypatch):
+    src = tmp_path / "source"
+    src.mkdir()
+    stack = "model.layers.0.feed_forward.experts"
+    dense = "model.layers.0.feed_forward.w2.weight"
+    rng = torch.Generator().manual_seed(1466)
+    tensors = {name: torch.randn(128, 128, generator=rng).bfloat16()
+               for name in (dense, *(f"{stack}.0.{role}.weight" for role in ("w1", "w3", "w2")))}
+    tensors["model.layers.0.input_layernorm.weight"] = torch.ones(128, dtype=torch.bfloat16)
+    save_file(tensors, src / "model.safetensors")
+    config = {"architectures": ["Lfm2MoeForCausalLM"], "hidden_size": 128,
+              "moe_intermediate_size": 128, "num_experts": 1}
+    (src / "config.json").write_text(json.dumps(config))
+    plan = tmp_path / "plan.json"
+    recipe = {"grid": "E4M3", "q256": 1024}
+    plan.write_text(json.dumps({dense: recipe, stack: recipe}))
+    hessian = tmp_path / "fit.pt"
+    hessians = {name.removesuffix(".weight"): torch.diag(torch.linspace(1, 2, 128))
+                for name, tensor in tensors.items() if tensor.ndim == 2}
+    provenance = {"text_sha256": "a" * 64, "fit_ids_sha256": "b" * 64, "fit_tokens": 32}
+    torch.save({"H": hessians, "provenance": provenance}, hessian)
+    calibration = ("--hessian", hessian, "--refit-metric", "plain")
+
+    bundle = tmp_path / "dense"
+    digests = tmp_path / "digests"
+    digests.mkdir()
+    digest_cache = ("--source-digest-cache", digests)
+    result = _run("produce-interrupt", src, bundle, plan, "--encode-dense-only",
+                  *calibration, *digest_cache)
+    assert result.returncode == 17, result.stdout + result.stderr
+    assert (bundle / "unit-0.tessera").is_file()
+    assert (bundle / "unit-1.tessera").is_file()
+    assert (bundle / ".manifest.json.partial").is_file()
+    assert not (bundle / "manifest.json").exists()
+    interrupted = bundle.rename(tmp_path / "interrupted")
+    producer = _run("produce", src, bundle, plan, "--encode-dense-only",
+                    *calibration, *digest_cache)
+    assert producer.returncode == 0, producer.stdout + producer.stderr
+    manifest_path = bundle / "manifest.json"
+    original_manifest = manifest_path.read_text()
+    records = _read(manifest_path)["units"]
+    assert len(records) == 2
+    assert not (bundle / "model.safetensors").exists()
+
+    baseline = tmp_path / "baseline"
+    with monkeypatch.context() as fixture:
+        fixture.setattr(sys, "argv", ["export", *_args(src, baseline, plan, *calibration)])
+        fixture.setattr(export_serving, "encode_linear_planes",
+                        partial(export_serving.encode_linear_planes, scale_refit=0))
+        fixture.setattr(export_serving, "output_partitions", lambda census, module: [64, 64])
+        export_serving.main()
+    baseline_tensors = load_file(baseline / "model.safetensors")
+    projection = export_serving.project_expert_plan(
+        {name: list(tensor.shape) for name, tensor in tensors.items()}, config, {stack: recipe})
+    experts = tmp_path / "experts"
+    experts.mkdir()
+    activation = ActivationSource.from_capture(hessian, refit_objective="plain")
+    original = {}
+    for index, unit in enumerate(projection["stacks"][stack]["units"]):
+        name = unit["tensor"].removesuffix(".weight")
+        blob, = parse_fused(baseline_tensors[unit["wire"]].numpy().tobytes())
+        identity = cached_unit.unit_input_identity(
+            tensors[unit["source_tensor"]], unit, E4M3_GRID, 1024, activation=activation)
+        filename = f"{index}.tessera"
+        (experts / filename).write_bytes(blob.blob)
+        original[name] = cached_unit.make_unit_record(blob.blob, identity, filename=filename)
+    expert_manifest = experts / "manifest.json"
+    expert_manifest.write_text(json.dumps({"schema": cached_unit.CACHE_SCHEMA,
+                                           "source": source_identity(src), "units": original}))
+
+    def pack_args(dense_manifest):
+        return ("--dense-cache", dense_manifest, "--cached-expert-units", expert_manifest,
+                *calibration, *digest_cache)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("cached pack attempted a checkpoint encode")
+
+    monkeypatch.setattr(export_serving, "encode_linear_planes", forbidden)
+    monkeypatch.setattr(export_serving, "encode_linears_planes", forbidden)
+    monkeypatch.setattr(export_serving, "output_partitions", lambda census, module: [64, 64])
+
+    def pack_here(label, dense_manifest):
+        monkeypatch.setattr(sys, "argv", ["export", *_args(
+            src, tmp_path / label, plan, *pack_args(dense_manifest))])
+        export_serving.main()
+
+    def refuse(label, error, dense_manifest=manifest_path, exception=ValueError):
+        with pytest.raises(exception, match=error):
+            pack_here(label, dense_manifest)
+        assert not (tmp_path / label / "tessera_serving_manifest.json").exists()
+
+    refuse("incomplete", "manifest.json", interrupted / "manifest.json", FileNotFoundError)
+    refuse("unpublished", "published manifest.json", interrupted / ".manifest.json.partial")
+
+    key, other = records
+    broken = _read(manifest_path)
+    del broken["units"][key]
+    manifest_path.write_text(json.dumps(broken))
+    refuse("missing", "coverage")
+
+    broken = json.loads(original_manifest)
+    broken["units"][other]["file"] = broken["units"][key]["file"]
+    manifest_path.write_text(json.dumps(broken))
+    refuse("duplicate", "duplicate cached unit filename")
+
+    broken = json.loads(original_manifest)
+    broken["units"][key]["identity"]["dense_role"]["padding_rows"] = 1
+    manifest_path.write_text(json.dumps(broken))
+    refuse("geometry", "dense_role identity mismatch")
+    manifest_path.write_text(original_manifest)
+
+    wire = bundle / records[key]["file"]
+    blob = wire.read_bytes()
+    wire.write_bytes(blob[:-1] + bytes([blob[-1] ^ 1]))
+    refuse("corrupt", "blob size/sha256 mismatch")
+    wire.write_bytes(blob)
+
+    plan_text = plan.read_text()
+    plan.write_text(plan_text + "\n")
+    refuse("stale-plan", "export_inputs identity mismatch")
+    plan.write_text(plan_text)
+
+    shard = src / "model.safetensors"
+    shard_bytes = shard.read_bytes()
+    tensors[dense][0, 0] = 0
+    save_file(tensors, shard)
+    refuse("changed-source", "source checkpoint identity mismatch")
+    shard.write_bytes(shard_bytes)
+
+    hessian_bytes = hessian.read_bytes()
+    hessians[dense.removesuffix(".weight")][0, 0] *= 2
+    torch.save({"H": hessians, "provenance": provenance}, hessian)
+    refuse("changed-calibration", "calibration identity mismatch")
+    hessian.write_bytes(hessian_bytes)
+
+    def fail_write(*args, **kwargs):
+        raise OSError("test shard write failed")
+
+    monkeypatch.setattr(export_serving, "save_serving_shard", fail_write)
+    refuse("write-failed", "test shard write failed", exception=OSError)
+    assert manifest_path.read_text() == original_manifest
+    assert wire.read_bytes() == blob
+
+    packed = tmp_path / "packed"
+    result = _run("pack", src, packed, plan, *pack_args(manifest_path))
+    assert result.returncode == 0, result.stdout + result.stderr
+    actual = load_file(packed / "model.safetensors")
+    assert actual.keys() == baseline_tensors.keys()
+    assert all(torch.equal(actual[name], tensor) for name, tensor in baseline_tensors.items())
+    assert _read(packed / "config.json") == _read(baseline / "config.json")
+
+
+@pytest.fixture
+def dense_only(tmp_path, monkeypatch):
+    src = tmp_path / "source"
+    src.mkdir()
+    dense = "model.layers.0.feed_forward.w2.weight"
+    rng = torch.Generator().manual_seed(1467)
+    tensors = {dense: torch.randn(128, 128, generator=rng).bfloat16(),
+               "model.layers.0.input_layernorm.weight": torch.ones(128, dtype=torch.bfloat16)}
+    save_file(tensors, src / "model.safetensors")
+    (src / "config.json").write_text(json.dumps({"architectures": ["Lfm2MoeForCausalLM"],
+                                                 "hidden_size": 128}))
+    (src / "tokenizer.json").write_text('{"version": "1"}')
+    plan = tmp_path / "plan.json"
+    plan.write_text(json.dumps({dense: {"grid": "E4M3", "q256": 1024}}))
+    monkeypatch.setattr(export_serving, "output_partitions", lambda census, module: [64, 64])
+    monkeypatch.setattr(export_serving, "encode_linear_planes",
+                        partial(export_serving.encode_linear_planes, scale_refit=0))
+
+    def run(output, *flags):
+        monkeypatch.setattr(sys, "argv", ["export", *_args(src, output, plan, *flags)])
+        export_serving.main()
+
+    return src, tensors, run
+
+
+@pytest.mark.parametrize("change", ["swap", "config", "auxiliary", "shard"])
+def test_dense_cache_refuses_a_changed_binding(tmp_path, monkeypatch, dense_only, change):
+    src, tensors, run = dense_only
+    bundle = tmp_path / "dense"
+    run(bundle, "--encode-dense-only")
+    manifest = bundle / "manifest.json"
+    match = "source checkpoint identity mismatch|source changed"
+    if change == "swap":
+        document = _read(manifest)
+        first, second = document["units"].values()
+        for field in ("file", "blob_bytes", "blob_sha256"):
+            first[field], second[field] = second[field], first[field]
+        manifest.write_text(json.dumps(document))
+        match = "wire unit_id"
+    elif change == "config":
+        config = src / "config.json"
+        original = config.read_bytes()
+        config.write_text(json.dumps(dict(json.loads(original), review_marker="changed")))
+        quantizable = export_serving.quantizable
+
+        def restore_config(*args, **kwargs):
+            config.write_bytes(original)
+            return quantizable(*args, **kwargs)
+
+        monkeypatch.setattr(export_serving, "quantizable", restore_config)
+    else:
+        bind = cached_unit.CachedUnitBundle
+
+        def bind_then_change(*args, **kwargs):
+            accepted = bind(*args, **kwargs)
+            if change == "auxiliary":
+                (src / "tokenizer.json").write_text('{"version": "2"}')
+            else:
+                tensors["model.layers.0.input_layernorm.weight"].zero_()
+                staging = tmp_path / "updated.safetensors"
+                save_file(tensors, staging)
+                staging.replace(src / "model.safetensors")
+            return accepted
+
+        monkeypatch.setattr(cached_unit, "CachedUnitBundle", bind_then_change)
+
+    output = tmp_path / "packed"
+    with pytest.raises(ValueError, match=match):
+        run(output, "--dense-cache", manifest)
+    assert not (output / "config.json").exists()
+    assert not (output / "tessera_serving_manifest.json").exists()
+    if change == "swap":
+        blob = (bundle / first["file"]).read_bytes()
+        with pytest.raises(ValueError, match=match):
+            cached_unit.make_unit_record(blob, first["identity"], filename=first["file"])
+
+
+def test_dense_cache_syncs_new_ancestors(tmp_path, monkeypatch, dense_only):
+    _, _, run = dense_only
+    synced = set()
+    fsync = os.fsync
+
+    def track(fd):
+        status = os.fstat(fd)
+        synced.add((status.st_dev, status.st_ino))
+        fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", track)
+    output = tmp_path / "new" / "nested" / "dense"
+    run(output, "--encode-dense-only")
+    assert (output / "manifest.json").is_file()
+    for path in (output, output.parent, output.parent.parent, tmp_path):
+        status = path.stat()
+        assert (status.st_dev, status.st_ino) in synced, path
+
+
+def test_dense_cache_binds_the_planned_index(tmp_path, monkeypatch, dense_only):
+    src, tensors, run = dense_only
+    shard = "model.safetensors"
+    other = "other.safetensors"
+    save_file(tensors, src / other)
+    index = src / "model.safetensors.index.json"
+    index.write_text(json.dumps({"weight_map": dict.fromkeys(tensors, shard)}))
+    bundle = tmp_path / "dense"
+    run(bundle, "--encode-dense-only")
+    read_text = Path.read_text
+    swapped = False
+
+    def read_index(path, *args, **kwargs):
+        nonlocal swapped
+        if path == index and not swapped:
+            swapped = True
+            return json.dumps({"weight_map": dict.fromkeys(tensors, other)})
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_index)
+    output = tmp_path / "packed"
+    with pytest.raises(ValueError, match="source inventory differs"):
+        run(output, "--dense-cache", bundle / "manifest.json")
+    assert not (output / "config.json").exists()
+
+
+def test_dense_cache_verifies_the_shard_it_opens(tmp_path, monkeypatch, dense_only):
+    src, tensors, run = dense_only
+    bundle = tmp_path / "dense"
+    run(bundle, "--encode-dense-only")
+    shard = src / "model.safetensors"
+    replacement = tmp_path / "replacement.safetensors"
+    tensors["model.layers.0.input_layernorm.weight"].zero_()
+    save_file(tensors, replacement)
+    bind = cached_unit.CachedUnitBundle
+    open_shard = export_serving.safe_open
+    open_path = Path.open
+    swap = False
+
+    def after_binding(*args, **kwargs):
+        nonlocal swap
+        accepted = bind(*args, **kwargs)
+        swap = True
+        return accepted
+
+    def opened(path):
+        nonlocal swap
+        if swap and Path(path) == shard:
+            swap = False
+            return replacement
+        return Path(path)
+
+    monkeypatch.setattr(cached_unit, "CachedUnitBundle", after_binding)
+    monkeypatch.setattr(export_serving, "safe_open",
+                        lambda path, **kwargs: open_shard(str(opened(path)), **kwargs))
+    monkeypatch.setattr(Path, "open", lambda path, *args, **kwargs: open_path(opened(path), *args, **kwargs))
+    output = tmp_path / "packed"
+    with pytest.raises(ValueError, match="source shard digest mismatch"):
+        run(output, "--dense-cache", bundle / "manifest.json")
+    assert not (output / "config.json").exists()
+
+
+def test_only_one_cached_packer_can_claim_the_output(tmp_path, dense_only):
+    src, _, run = dense_only
+    bundle = tmp_path / "dense"
+    run(bundle, "--encode-dense-only")
+    output = tmp_path / "packed"
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        jobs = [pool.submit(_run, f"pack-race-{index}", src, output,
+                            tmp_path / "plan.json", "--dense-cache", bundle / "manifest.json")
+                for index in range(2)]
+        first, second = (job.result() for job in jobs)
+    assert sorted([first.returncode, second.returncode]) == [0, 1], (
+        first.stdout + first.stderr + second.stdout + second.stderr)
+    refused = first if first.returncode else second
+    assert "fresh output directory" in refused.stderr
+    assert (output / "tessera_serving_manifest.json").is_file()
+
+
+def test_fixture_guard_rejects_checkpoint_tensors(tmp_path):
+    result = _run("probe-fixture", tmp_path, tmp_path / "unused", tmp_path / "plan.json")
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("collision", ["existing", "same"])
+def test_cached_stock_twin_requires_a_distinct_fresh_output(tmp_path, monkeypatch, dense_only, collision):
+    _, _, run = dense_only
+    monkeypatch.setattr(export_serving, "output_partitions", lambda census, module: [128])
+    bundle, main = tmp_path / "dense", tmp_path / "packed"
+    run(bundle, "--encode-dense-only")
+    control = tmp_path / "control"
+    run(control, "--dense-cache", bundle / "manifest.json", "--stock-twin", tmp_path / "control-twin")
+    assert (control / "tessera_serving_manifest.json").is_file()
+    assert (tmp_path / "control-twin" / "model.safetensors").is_file()
+
+    if collision == "existing":
+        twin = tmp_path / "zz-existing"
+        twin.mkdir()
+        original = {"model.safetensors": b"existing shard", "config.json": b"existing config",
+                    "tessera_serving_manifest.json": b"existing serving manifest"}
+        for name, data in original.items():
+            (twin / name).write_bytes(data)
+        reason = "fresh output directory"
+    else:
+        twin = main / ".." / main.name
+        reason = "distinct output directories"
+    with pytest.raises(SystemExit, match=reason):
+        run(main, "--dense-cache", bundle / "manifest.json", "--stock-twin", twin)
+    assert not main.exists()
+    if collision == "existing":
+        assert all((twin / name).read_bytes() == data for name, data in original.items())

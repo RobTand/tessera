@@ -8,6 +8,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from _rdna_wmma_bounds import negative_zero_mask, wmma_bounds
+
 torch = pytest.importorskip("torch")
 from tessera.decode import replay_window
 from tessera.errors import GrammarError
@@ -121,8 +123,6 @@ def host_oracle(tmp_path_factory):
     lib.rdna_launch_checks.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
     lib.rdna_lds_bytes.restype = ctypes.c_int
     lib.rdna_lds_bytes.argtypes = [ctypes.c_int] * 4
-    lib.rdna_wmma_bounds.restype = None
-    lib.rdna_wmma_bounds.argtypes = [ctypes.c_size_t, ctypes.c_int, ctypes.c_int] + [ctypes.c_void_p] * 5
     return lib
 
 
@@ -201,21 +201,15 @@ def dot_products(a, b, arch):
     dot = a @ b
     if arch != "gfx1151":
         return dot, None
-    left, right = a.unsqueeze(-1), b.unsqueeze(-3)
-    negative_zero = (((left == 0) | (right == 0)) & (left.signbit() != right.signbit())).any(-2)
-    return dot, (a.abs() @ b.abs(), negative_zero, a.shape[-1])
+    return dot, (a.abs() @ b.abs(), negative_zero_mask(a, b), a.shape[-1])
 
 
-def raw_reference(oracle, products, splits):
+def raw_reference(products, splits):
     """Use the same FP32 bounds that the standalone HIP atom probe checks on silicon."""
     dot, model = products
     if model is None:
         return (dot,)
-    mass, negzero, k = model
-    lo, hi = torch.empty_like(dot).contiguous(), torch.empty_like(dot).contiguous()
-    tensors = [v.contiguous() for v in (dot, mass, negzero, lo, hi)]
-    oracle.rdna_wmma_bounds(dot.numel(), k, splits, *(v.data_ptr() for v in tensors))
-    return dot, lo, hi
+    return dot, *wmma_bounds("gfx1151", dot, *model, splits)
 
 
 def projection_reference(raw, sa, sw, *, limit=None, weight=1.):
@@ -275,14 +269,14 @@ def comparisons(request, capsys):
         print(request.node.name, *(f"{k}={v}" for k, v in counts.items()))
 
 
-def test_cancelling_wmma_residual(host_oracle):
+def test_cancelling_wmma_residual():
     # Columns exercise cancellation, a negative zero term, a positive dot and zero mass.
     a = torch.zeros(1, 16)
     a[0, :2] = 1
     b = torch.zeros(16, 4)
     b[:3] = torch.tensor([[1, 1, 1, -0.], [-1, 0, 0, 0], [0, -1, 0, 0]])
     products = dot_products(a, b, "gfx1151")
-    want, lo, hi = raw_reference(host_oracle, products, 1)
+    want, lo, hi = raw_reference(products, 1)
     assert products[1][1].tolist() == [[False, True, False, True]]
     up = torch.nextafter(want, torch.full_like(want, float("inf")))
     probe = torch.tensor([[-2.**-24, up[0, 1], 1., 0.]])
@@ -291,7 +285,7 @@ def test_cancelling_wmma_residual(host_oracle):
     assert check.counts["banded_comparisons"] == check.counts["exact_comparisons"] == 2
     assert hi[0, 1] == up[0, 1] and torch.equal(lo[0, 2:], hi[0, 2:])
     with pytest.raises(AssertionError):
-        check.check(probe, *raw_reference(host_oracle, dot_products(a, b, "gfx1201"), 1))
+        check.check(probe, *raw_reference(dot_products(a, b, "gfx1201"), 1))
     for i in range(4):
         bad = probe.clone()
         bad[0, i] = torch.nextafter(hi[0, i], torch.tensor(float("inf")))
@@ -299,14 +293,15 @@ def test_cancelling_wmma_residual(host_oracle):
             check.check(bad, want, lo, hi)
     # The same repeated products have a shorter WMMA accumulation chain with four slices.
     long = dot_products(a.repeat(1, 4), b.repeat(4, 1), "gfx1151")
-    assert raw_reference(host_oracle, long, 4)[2][0, 0] < raw_reference(host_oracle, long, 1)[2][0, 0]
+    assert raw_reference(long, 4)[2][0, 0] < raw_reference(long, 1)[2][0, 0]
 
 
-@pytest.mark.parametrize("counts,down,gate", [
-    ([16] * 8, 16, 16), ([0] * 4 + [32] * 4, 32, 32), ([0] * 6 + [64] * 2, 64, 32),
-    ([0, 0, 65, 0, 0, 0, 0, 0], 64, 32),
+@pytest.mark.parametrize("counts,single,paired", [
+    ([8] * 8, (16, 16), (8, 8)), ([16] * 8, (16, 16), (16, 16)),
+    ([0] * 4 + [32] * 4, (32, 32), (32, 16)), ([0] * 6 + [64] * 2, (64, 32), (32, 16)),
+    ([0, 0, 65, 0, 0, 0, 0, 0], (64, 32), (32, 16)),
 ])
-def test_route_width_uses_live_expert_counts(monkeypatch, counts, down, gate):
+def test_route_width_uses_live_expert_counts(monkeypatch, counts, single, paired):
     from tessera import rdna_regdirect as rd
     from tessera.rdna_fragment_wire import repack_codes
 
@@ -314,14 +309,17 @@ def test_route_width_uses_live_expert_counts(monkeypatch, counts, down, gate):
     routing = rd.route(ids, torch.ones_like(ids).float(), 8)
     calls = []
     monkeypatch.setattr(rd, "_extension", lambda _: SimpleNamespace(run=lambda *args: calls.append(args)))
-    for p, group, width in ((1, "down", down), (2, "gate_up", gate)):
+    for p, group in ((1, "down"), (2, "gate_up")):
         w = repack_codes(torch.zeros(8, p, 1, 16, dtype=torch.uint8), (1,) * 16,
                          projection_group=group, window_bits=10)
-        rd.forward(w, torch.zeros(1024, dtype=torch.uint8), torch.ones(8, p, 1),
-                   torch.zeros(ids.numel(), 16, dtype=torch.uint8), torch.ones(ids.numel()), routing=routing)
-        assert calls[-1][-1] == width
-        tiles = torch.tensor([0, *((n + width - 1) // width for n in counts)])
-        assert torch.equal(calls[-1][2][2], tiles.cumsum(0))
+        x, scale = torch.zeros(ids.numel(), 16, dtype=torch.uint8), torch.ones(ids.numel())
+        for widths, residual in ((single, {}), (paired, dict(x_lo=x, a_scale_lo=scale))):
+            rd.forward(w, torch.zeros(1024, dtype=torch.uint8), torch.ones(8, p, 1), x, scale,
+                       routing=routing, **residual)
+            width = widths[p - 1]
+            assert calls[-1][-1] == width
+            tiles = torch.tensor([0, *((n + width - 1) // width for n in counts)])
+            assert torch.equal(calls[-1][2][2], tiles.cumsum(0))
 
 
 @pytest.mark.parametrize("bad", [-1, 8])
@@ -337,12 +335,15 @@ def test_route_rejects_narrow_ids_before_sentinel():
         rd.route(torch.tensor([[0]], dtype=torch.int8), torch.ones(1, 1), 128)
 
 
+@pytest.mark.parametrize("peak,prefixes,paired_down,paired_gate", [
+    (8, (8, 16), 8, 8), (9, (16,), 16, 16), (17, (16, 32), 32, 16), (33, (16, 32, 64), 32, 16),
+])
 @pytest.mark.parametrize("capture", [False, True], ids=["eager", "capture"])
-def test_route_eager_and_capture_widths(monkeypatch, capture):
+def test_route_eager_and_capture_widths(monkeypatch, capture, peak, prefixes, paired_down, paired_gate):
     from tessera import rdna_regdirect as rd
 
     with torch.inference_mode():
-        ids = (torch.full((129,), 7) if capture else torch.arange(128) % 8)[:, None]
+        ids = (torch.full((8 * peak,), 7) if capture else torch.arange(8 * peak) % 8)[:, None]
         weights = torch.ones_like(ids).float()
     if capture:
         # Run the real sort, count and prefix ops on CPU while exercising the CUDA capture branch.
@@ -350,8 +351,10 @@ def test_route_eager_and_capture_widths(monkeypatch, capture):
         monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
         monkeypatch.setattr(torch.Tensor, "item", lambda _: pytest.fail("route read a scalar during capture"))
     routing = rd.route(ids, weights, 8)
-    assert tuple(routing.prefixes) == ((16, 32) if capture else (16,))
-    assert routing.offsets.tolist() == ([0] * 8 + [129] if capture else list(range(0, 129, 16)))
+    assert tuple(routing.prefixes) == prefixes
+    assert routing.offsets.tolist() == ([0] * 8 if capture else list(range(0, 8 * peak, peak))) + [8 * peak]
+    assert rd._routed_bm(routing, 1, paired=True) == paired_down
+    assert rd._routed_bm(routing, 2, paired=True) == paired_gate
 
 
 @pytest.mark.parametrize("field", ["x", "a_scale", "w_scale", "routed", "shared"])
@@ -368,8 +371,66 @@ def test_dtype_refusal_precedes_jit(monkeypatch, field):
                        torch.ones(1, dtype=torch.int32 if field == "a_scale" else torch.float32))
 
 
+@pytest.mark.parametrize("field", ["x", "x_lo", "a_scale", "a_scale_lo", "w_scale", "rw_sorted", "routed", "shared"])
+def test_lazy_negative_input_reaches_native_as_physical_bytes(monkeypatch, field):
+    from dataclasses import replace
+    from tessera import rdna_regdirect as rd
+    from tessera.rdna_fragment_wire import repack_codes
+
+    calls = []
+    monkeypatch.setattr(rd, "_extension", lambda _: SimpleNamespace(
+        run=lambda *args: calls.append(args), reduce=lambda *args: calls.append(args)))
+    if field in ("routed", "shared"):
+        args = {name: torch.tensor([[1., -0.]], dtype=torch.bfloat16) for name in ("routed", "shared")}
+        source = args[field]
+        args[field] = source._neg_view()
+        rd.token_sum(**args, top_k=1)
+        actual = calls[0][0] if field == "routed" else calls[0][1][0]
+    else:
+        wire = repack_codes(torch.zeros(1, 1, 1, 16, dtype=torch.uint8), [1] * 16,
+                            projection_group="down", window_bits=10)
+        q = torch.tensor([[1., -0.] * 8]).to(torch.float8_e4m3fn)
+        args = dict(x=q, x_lo=q, a_scale=torch.ones(1), a_scale_lo=torch.ones(1), w_scale=torch.ones(1, 1, 1))
+        routing = rd.route(torch.zeros(1, 1, dtype=torch.int64), torch.ones(1, 1), 1)
+        if field == "rw_sorted":
+            source = routing.rw_sorted
+            routing = replace(routing, rw_sorted=source._neg_view())
+        else:
+            source = args[field]
+            args[field] = source._neg_view()
+        rd.forward(wire, torch.zeros(1024, dtype=torch.uint8), **args, routing=routing)
+        actual = calls[0][2][-1] if field == "rw_sorted" else dict(zip(
+            ("x", "a_scale", "w_scale", "x_lo", "a_scale_lo"), calls[0][1]))[field]
+    assert not actual.is_neg()
+    if source.dtype == torch.float8_e4m3fn:
+        expected = source.view(torch.uint8) ^ 0x80
+    else:
+        expected = (-source).view(torch.uint8)
+    assert torch.equal(actual.view(torch.uint8), expected)
+
+
 @pytest.mark.skipif(not torch.version.hip or not torch.cuda.is_available(), reason="requires a ROCm device")
-def test_wheel_entry_points_on_rdna(host_oracle, comparisons):
+def test_lazy_negative_forward_and_token_sum_on_rdna():
+    from tessera import rdna_regdirect as rd
+    from tessera.rdna_fragment_wire import repack_codes
+
+    if rd.rdna_quant.probed_platform_token(0, torch) not in rd.rdna_quant.SUPPORTED_RDNA_ARCHS:
+        pytest.skip("requires gfx1151 or gfx1201")
+    wire = repack_codes(torch.zeros(1, 1, 5, 16, dtype=torch.uint8), [1] * 16,
+                        projection_group="down", window_bits=10).to("cuda")
+    q = torch.ones(2, 16, device="cuda").to(torch.float8_e4m3fn)
+    table = q.view(torch.uint8)[0, 0].expand(1024).contiguous()
+    sw, sa = torch.ones(1, 1, 5, device="cuda"), torch.ones(2, device="cuda")
+    y = rd.forward(wire, table, sw, q, sa)
+    neg = rd.forward(wire, table, sw, q._neg_view(), sa)
+    assert torch.equal(neg, -y)
+    shared = torch.full((1, 5), 3., device="cuda", dtype=torch.bfloat16)
+    actual = rd.token_sum(y._neg_view(), 2, shared=shared._neg_view())
+    assert torch.equal(actual, -rd.token_sum(y, 2, shared=shared))
+
+
+@pytest.mark.skipif(not torch.version.hip or not torch.cuda.is_available(), reason="requires a ROCm device")
+def test_wheel_entry_points_on_rdna(comparisons):
     from tessera import rdna_regdirect as rd
     from tessera.rdna_fragment_wire import decode_rdna_fragment, repack_codes
 
@@ -400,13 +461,16 @@ def test_wheel_entry_points_on_rdna(host_oracle, comparisons):
         experts, tokens = ids.flatten()[flat], flat // top
         act = a.float()[tokens, :, None]
         mat = w[experts]
-        raw = raw_reference(host_oracle, dot_products(mat, act[:, None], arch), 1)
+        raw = raw_reference(dot_products(mat, act[:, None], arch), 1)
         reference = projection_reference([v.squeeze(-1).transpose(0, 1) for v in raw],
                                          sa[tokens, None], sw[experts].transpose(0, 1),
                                          limit=1.73 if p == 2 else None, weight=weight.flatten()[flat, None])
         comparisons.check(y, *reference)
         assert rd.forward(gpu, t, sw.cuda(), a.cuda()[:0], sa.cuda()[:0],
                           routing=rd.route(ids.cuda()[:0], weight.cuda()[:0], 4), a_row_mode=0).shape == (0, rows)
+        assert rd.forward(gpu, t, sw.cuda(), a.cuda()[:0], sa.cuda()[:0],
+                          routing=rd.route(ids.cuda()[:0], weight.cuda()[:0], 4), a_row_mode=0,
+                          x_lo=a.cuda()[:0], a_scale_lo=sa.cuda()[:0]).shape == (0, rows)
         if p == 1:
             # The route sum must reproduce the actual BF16 inputs exactly on both targets.
             total = y.cpu().reshape(m, top, rows).float().sum(1).bfloat16()
@@ -419,7 +483,7 @@ def test_wheel_entry_points_on_rdna(host_oracle, comparisons):
     scale = torch.ones(1, 1, rows, device="cuda")
     actual = rd.forward(one.to("cuda"), tab.cuda(), scale, a.cuda(), sa.cuda())
     w = decode_rdna_fragment(one, tab)[0, 0].view(torch.float8_e4m3fn).float()
-    raw = raw_reference(host_oracle, dot_products(a.float(), w.T[None], arch), 1)
+    raw = raw_reference(dot_products(a.float(), w.T[None], arch), 1)
     comparisons.check(actual, *projection_reference(raw, sa[:, None], 1.))
 
     tokens = 16 * 257
@@ -443,7 +507,7 @@ def test_wheel_entry_points_on_rdna(host_oracle, comparisons):
 
 
 @pytest.mark.skipif(not torch.version.hip or not torch.cuda.is_available(), reason="requires a ROCm device")
-def test_dense_split_k_matches_one_slice_and_window_replay(host_oracle, comparisons):
+def test_dense_split_k_matches_one_slice_and_window_replay(comparisons):
     from torch.utils._python_dispatch import TorchDispatchMode
     from tessera import rdna_regdirect as rd
     from tessera.rdna_fragment_wire import decode_rdna_fragment, repack_codes
@@ -497,7 +561,7 @@ def test_dense_split_k_matches_one_slice_and_window_replay(host_oracle, comparis
 
         def reference(splits):
             if splits not in references:
-                references[splits] = projection_reference(raw_reference(host_oracle, products, splits),
+                references[splits] = projection_reference(raw_reference(products, splits),
                                                           sa[:, None], sw[0, :, None, :],
                                                           limit=float("inf") if p == 2 else None)
             return references[splits]
@@ -517,7 +581,7 @@ def test_dense_split_k_matches_one_slice_and_window_replay(host_oracle, comparis
                 groups = perm[i * len(perm) // splits:(i + 1) * len(perm) // splits]
                 cols = (groups[:, None] * 16 + torch.arange(16)).flatten()
                 act, mat_slice = x.float()[:m, cols], w[:, :, cols].transpose(1, 2)
-                comparisons.check(scratch[i], *raw_reference(host_oracle, dot_products(act, mat_slice, arch), 1))
+                comparisons.check(scratch[i], *raw_reference(dot_products(act, mat_slice, arch), 1))
             ids = torch.zeros(m, 1, device="cuda", dtype=torch.int32)
             with RecordPartials() as routed_call:
                 routed = rd.forward(*args, routing=rd.route(ids, torch.ones_like(ids).float(), 1),
