@@ -295,10 +295,10 @@ cites its one-test strict-CUDA transport canary receipt. The lane is not yet
 qualified. Until it is, the CUDA-gated surface has no qualified route.
 
 
-Re-stamped 2026-11-15 for the FIFO queue. Source: `.mergify.yml`.
-One serial queue requires `queue`, `branch rule` and `pr-gate` on the original PR.
-Each draft checks one PR on the newest master, in `queue` label order.
-The batch draft requires `gate`. The retired TL3 approval path is removed.
+`.mergify.yml` defines two queue rules in serial mode. The first, `quarantine`, handles PRs that change `tools/ci/gate_quarantine.json` (`batch_size: 1`). The `default` rule handles the rest (`batch_size: 4`).
+Original PRs need the `queue` label and passing `branch rule` and `pr-gate` checks. Each batch draft includes earlier batches and requires `gate` to pass.
+Mergify checks up to two drafts at once (`max_parallel_checks: 2`). Both rules set `checks_timeout: 60 minutes` and retry failed checks once (`max_checks_retries: 1`).
+Tessera retired the TL3 approval path.
 
 The hosted `branch rule` check enforces branch rule 12 for pull requests.
 The branch must match `tessera-<issue>` or `tessera-<issue>-<word>` and link that issue in the body.
@@ -11670,10 +11670,10 @@ Closing a same-repository PR or batch draft cancels its active hosted gate runs 
 Mergify uses `mode: serial` and checks up to two drafts (`max_parallel_checks: 2`).
 Each draft includes earlier batches. A default batch has up to four PRs (`batch_size: 4`).
 PRs that change `tools/ci/gate_quarantine.json` match the preceding `quarantine` queue rule and form one-PR batches (`batch_size: 1`).
-Mergify retries failed checks once (`max_checks_retries: 1`). Each check has a 30-minute timeout.
+Mergify retries failed checks once (`max_checks_retries: 1`). Each check has a 60-minute timeout.
 Two parallel batch checks can run up to twelve shards. Excess demand queues on executors.
-Six shards (Rob, 2026-11-06) aim for at most 25 minutes per shard inside the 30-minute queue timeout. If six shards exceed 45 minutes, report completed/total targets, wall time and
-scheduling-wait share per shard; do not raise the timeout or rerun. Agent/development admission stays
+Six shards (Rob, 2026-11-06) were sized to aim for at most 25 minutes per shard under the former 30-minute queue timeout. If six shards exceed the 45-minute PR limit, report completed/total targets, wall time and
+scheduling-wait share per shard. Do not raise the 45-minute PR limit or rerun. Agent/development admission stays
 operationally limited to one run per repo. No shared GitHub job group is added.
 `plan_digest` binding and complete, disjoint six-shard result unions
 fail closed on plan drift or missing shards. The combined post-merge record keeps

@@ -10,7 +10,7 @@ import pytest
 
 
 ROOT = Path(__file__).resolve().parents[1]
-# Rob, 2026-11-06: six balanced shards target Mergify's 30-minute checks_timeout.
+# Rob, 2026-11-06: six balanced shards were sized for the former 30-minute checks_timeout.
 # Wall time needs a real gate measurement. The count is the decision.
 SHARDS = 6
 
