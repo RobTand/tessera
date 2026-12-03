@@ -632,15 +632,19 @@ loader. A serving process therefore never maps the library, and `runtime_contrac
 **Load contract (fail closed, by field).** The path and the pin are both required, and they are validated before
 any file is opened:
 - the pin must be 64 lowercase hex digits;
-- the path must be absolute, with no leading `//` and no surrounding whitespace;
+- both must be `str`;
+- the path must be absolute, with no leading `//`, no surrounding whitespace and no NUL byte;
 - the path must have no empty, `.` or `..` component.
 
 The loader opens every directory of the path with `O_DIRECTORY | O_NOFOLLOW`, and the leaf with
 `O_NOFOLLOW | O_NONBLOCK`. A symlink anywhere on the path is refused, and so is a FIFO at the leaf. The leaf must be
-a regular file (`S_ISREG`). The loader reads and hashes the leaf once from that descriptor, and the digest must equal
-the pin. It writes those bytes to a private copy in a `0o700` `mkdtemp` directory, keyed by the digest, and
-`dlopen`s the copy. It then removes the directory. A lock guards the load, and `finally` blocks close every
-descriptor on any exception. The loader keeps one loaded library per digest. It refuses a library whose ABI version
+a regular file (`S_ISREG`). Each descriptor is closed by its own `finally`, so an exception at any point,
+`KeyboardInterrupt` included, leaves none open. The loader reads and hashes the leaf once from that descriptor, and
+the digest must equal the pin. It writes those bytes to a `memfd` and seals it (`F_SEAL_SEAL`, `F_SEAL_SHRINK`,
+`F_SEAL_GROW`, `F_SEAL_WRITE`), then `dlopen`s `/proc/self/fd/<memfd>`. No file is written, so a `noexec` temp
+directory does not matter, and after the seal the checked bytes cannot be changed. The memfd is closed on any
+exception before the load returns. Otherwise the engine keeps it, in a cache that holds one engine per digest and
+never removes one. A lock guards the load. The loader refuses a library whose ABI version
 differs. It also refuses an interpreter whose `sum()` is not compensated (CPython older than 3.12).
 `tests/test_alphabet_rs_loader.py` covers each refusal without a built library.
 

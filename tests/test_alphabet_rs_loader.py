@@ -7,6 +7,7 @@ cases that need the real engine skip unless ``TESSERA_ALPHABET_RS`` is set.
 """
 
 import ast
+import fcntl
 import hashlib
 import os
 from pathlib import Path
@@ -40,10 +41,12 @@ def no_read(monkeypatch):
 
 
 @pytest.fixture
-def no_tempdir(monkeypatch):
+def no_copy(monkeypatch):
+    """Fail the test if the loader writes a file or makes a memfd of unverified bytes."""
     def refuse(*args, **kwargs):
-        raise AssertionError("the loader made a private copy of bytes it had not verified")
+        raise AssertionError("the loader copied bytes it had not verified, or wrote them to a file")
     monkeypatch.setattr(tempfile, "mkdtemp", refuse)
+    monkeypatch.setattr(os, "memfd_create", refuse)
 
 
 @pytest.fixture
@@ -74,6 +77,9 @@ def library(tmp_path):
     ("/opt/./lib.so", PIN, "component"),
     ("/opt//lib.so", PIN, "component"),
     ("/opt/lib.so/", PIN, "component"),
+    ("/opt/li\x00b.so", PIN, "NUL"),
+    (Path("/opt/lib.so"), PIN, "must be str"),
+    ("/opt/lib.so", PIN.encode(), "must be str"),
 ])
 def test_a_malformed_request_is_refused_before_any_file_is_opened(quiet_env, no_read, path, pin, field):
     before = alphabet._ENGINE
@@ -102,52 +108,69 @@ def _refused(path, pin, match):
     assert _lowest_free_fd() == fd, "the refused load leaked a descriptor"
 
 
-def test_a_symlinked_leaf_is_refused(quiet_env, no_tempdir, library):
+def test_a_symlinked_leaf_is_refused(quiet_env, no_copy, library):
     path, pin = library
     link = path.parent / "link.so"
     link.symlink_to(path)
     _refused(link, pin, "without following a link")
 
 
-def test_a_symlinked_parent_is_refused(quiet_env, no_tempdir, library):
+def test_a_symlinked_parent_is_refused(quiet_env, no_copy, library):
     path, pin = library
     link = path.parent.parent / "linked"
     link.symlink_to(path.parent, target_is_directory=True)
     _refused(link / path.name, pin, "without following a link")
 
 
-def test_a_fifo_is_refused_without_blocking(quiet_env, no_tempdir, library):
+def test_a_fifo_is_refused_without_blocking(quiet_env, no_copy, library):
     path, _ = library
     fifo = path.parent / "fifo.so"
     os.mkfifo(fifo)
     _refused(fifo, PIN, "not a regular file")
 
 
-def test_a_directory_or_a_missing_file_is_refused(quiet_env, no_tempdir, library):
+def test_a_directory_or_a_missing_file_is_refused(quiet_env, no_copy, library):
     path, pin = library
     _refused(path.parent, pin, "not a regular file")
     _refused(path.parent / "absent.so", pin, "without following a link")
 
 
-def test_a_digest_mismatch_is_refused_before_any_copy(quiet_env, no_tempdir, library):
+def test_a_digest_mismatch_is_refused_before_any_copy(quiet_env, no_copy, library):
     path, pin = library
     wrong = ("1" if pin[0] == "0" else "0") + pin[1:]
     _refused(path, wrong, f"hashes to {pin}, not the pinned")
 
 
-def test_bytes_that_do_not_load_leave_no_copy_and_no_descriptor(quiet_env, library, monkeypatch):
+def test_bytes_that_do_not_load_leave_no_file_and_no_descriptor(quiet_env, library, monkeypatch):
+    """Verified bytes go to a memfd, never to a file; a failed load closes it."""
     path, pin = library
-    made = []
-    real = tempfile.mkdtemp
 
-    def recorded(*args, **kwargs):
-        made.append(real(*args, **kwargs))
-        assert os.stat(made[-1]).st_mode & 0o777 == 0o700
-        return made[-1]
+    def refuse(*args, **kwargs):
+        raise AssertionError("the loader wrote the library to a file")
 
-    monkeypatch.setattr(tempfile, "mkdtemp", recorded)
+    monkeypatch.setattr(tempfile, "mkdtemp", refuse)
     _refused(path, pin, "does not load")
-    assert len(made) == 1 and not os.path.exists(made[0])
+
+
+def test_an_interrupt_mid_walk_leaves_no_descriptor_open(quiet_env, library, monkeypatch):
+    """Each descriptor has its own cleanup: a ``KeyboardInterrupt`` from one close cannot strand the rest."""
+    path, pin = library
+    wrong = ("1" if pin[0] == "0" else "0") + pin[1:]
+    real_close, fired = os.close, []
+
+    def interrupting_close(fd):
+        real_close(fd)
+        if not fired:
+            fired.append(fd)
+            raise KeyboardInterrupt
+
+    fd = _lowest_free_fd()
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "close", interrupting_close)
+        with pytest.raises(KeyboardInterrupt):
+            _alphabet_rs.load(str(path), wrong)
+    assert fired, "the walk closed nothing, so the interrupt was never injected"
+    assert _lowest_free_fd() == fd, "an interrupted walk leaked a descriptor"
 
 
 def test_alphabet_never_imports_the_loader():
@@ -165,15 +188,7 @@ needs_engine = pytest.mark.skipif(
 
 
 @needs_engine
-def test_the_real_engine_installs_and_restores(monkeypatch):
-    made = []
-    real = tempfile.mkdtemp
-
-    def recorded(*args, **kwargs):
-        made.append(real(*args, **kwargs))
-        return made[-1]
-
-    monkeypatch.setattr(tempfile, "mkdtemp", recorded)
+def test_the_real_engine_is_scoped_and_sealed(monkeypatch):
     monkeypatch.setattr(alphabet, "_ENGINE", None)
     with _alphabet_rs.use_alphabet_rs() as engine:
         assert alphabet._active_engine() is engine
@@ -181,4 +196,7 @@ def test_the_real_engine_installs_and_restores(monkeypatch):
         assert engine.sha256 == os.environ[PIN_ENV]
     assert alphabet._active_engine() is None
     assert _alphabet_rs.load() is engine, "one digest maps to one loaded library"
-    assert all(not os.path.exists(directory) for directory in made)
+    seals = fcntl.F_SEAL_SEAL | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_WRITE
+    assert fcntl.fcntl(engine.memfd, fcntl.F_GET_SEALS) & seals == seals
+    with pytest.raises(PermissionError):
+        os.pwrite(engine.memfd, b"x", 0)

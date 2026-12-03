@@ -14,12 +14,15 @@ or a test opts in::
 
 **The load fails closed.**  The path and its SHA-256 pin are a pair: both are
 required, and both are validated before any file is opened.  The path must be
-absolute, with no ``.``, ``..``, empty or leading ``//`` component.  The walk
-opens every directory with ``O_DIRECTORY | O_NOFOLLOW`` and the leaf with
+absolute, with no NUL, ``.``, ``..``, empty or leading ``//`` component.  The
+walk opens every directory with ``O_DIRECTORY | O_NOFOLLOW`` and the leaf with
 ``O_NOFOLLOW | O_NONBLOCK``, so a symlink anywhere on the path, or a FIFO at
-the leaf, is refused.  The leaf must be a regular file.  It is read and hashed
-once from that descriptor.  ``dlopen`` reads a private copy of exactly those
-bytes in a ``0o700`` directory, which is removed after the load.  A library
+the leaf, is refused.  Each descriptor is closed by its own ``finally``, so an
+exception at any point, ``KeyboardInterrupt`` included, leaves none open.  The
+leaf must be a regular file.  It is read and hashed once from that descriptor.
+``dlopen`` reads exactly those bytes from a sealed ``memfd`` (no write, grow,
+shrink or further seal), which the engine keeps open; no file is written.  A
+library
 whose ABI version differs, or an interpreter whose ``sum()`` is not the
 compensated one the engine reproduces (CPython < 3.12), is refused.
 
@@ -35,10 +38,9 @@ from __future__ import annotations
 import ctypes
 import hashlib
 import os
+import fcntl
 import re
-import shutil
 import stat
-import tempfile
 import threading
 from array import array
 from contextlib import contextmanager
@@ -52,6 +54,7 @@ _OK, _REFUSED = 0, 1
 _SIZE, _PTR, _F64, _I32 = ctypes.c_size_t, ctypes.c_void_p, ctypes.c_double, ctypes.c_int32
 #: The largest value each integer ABI type carries.  A larger Python int would wrap at the boundary.
 _SIZE_MAX, _U32_MAX = (1 << (8 * ctypes.sizeof(ctypes.c_size_t))) - 1, (1 << 32) - 1
+_SEALS = fcntl.F_SEAL_SEAL | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_WRITE
 _SIGNATURES = {
     "tas_gaussian_source": (_SIZE, _F64, _PTR),
     "tas_group_scaled_source": (_F64, _SIZE, _SIZE, _PTR, _PTR),
@@ -72,6 +75,9 @@ def _request(path, pin) -> "tuple[list[str], str]":
     """The validated path components and pin; nothing is opened yet."""
     path = os.environ.get(PATH_ENV, "") if path is None else path
     pin = os.environ.get(PIN_ENV, "") if pin is None else pin
+    if type(path) is not str or type(pin) is not str:
+        raise AlphabetEngineError(
+            f"{PATH_ENV} and {PIN_ENV} must be str, got {type(path).__name__}, {type(pin).__name__}")
     if not path.strip():
         raise AlphabetEngineError(
             f"{PATH_ENV} names no library" + (f" although {PIN_ENV} is set" if pin else ""))
@@ -81,48 +87,63 @@ def _request(path, pin) -> "tuple[list[str], str]":
         raise AlphabetEngineError(f"{PIN_ENV} must be 64 lowercase hex digits, got {pin!r}")
     if path != path.strip() or not path.startswith("/") or path.startswith("//"):
         raise AlphabetEngineError(f"{PATH_ENV} must be an absolute path without leading '//' or whitespace: {path!r}")
+    if "\x00" in path:
+        raise AlphabetEngineError(f"{PATH_ENV} contains a NUL byte: {path!r}")
     parts = path.split("/")[1:]
     if any(part in ("", ".", "..") for part in parts):
         raise AlphabetEngineError(f"{PATH_ENV} has an empty, '.' or '..' component: {path!r}")
     return parts, pin
 
 
-def _read(parts: "list[str]", path: str) -> bytes:
-    """The leaf's bytes, reached without following any symlink."""
-    fds: "list[int]" = []
+_DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+_LEAF = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+
+
+def _read_below(directory: int, parts: "list[str]", path: str) -> bytes:
+    """The leaf's bytes below an open ``directory``; every descriptor opened here is closed here."""
+    if len(parts) > 1:
+        child = os.open(parts[0], _DIRECTORY, dir_fd=directory)
+        try:
+            return _read_below(child, parts[1:], path)
+        finally:
+            os.close(child)
+    leaf = os.open(parts[0], _LEAF, dir_fd=directory)
     try:
-        fds.append(os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC))
-        for part in parts[:-1]:
-            fds.append(os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fds[-1]))
-        fds.append(os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=fds[-1]))
-        if not stat.S_ISREG(os.fstat(fds[-1]).st_mode):
+        if not stat.S_ISREG(os.fstat(leaf).st_mode):
             raise AlphabetEngineError(f"{PATH_ENV}={path!r} is not a regular file")
         chunks = []
-        while chunk := os.read(fds[-1], 1 << 20):
+        while chunk := os.read(leaf, 1 << 20):
             chunks.append(chunk)
         return b"".join(chunks)
+    finally:
+        os.close(leaf)
+
+
+def _read(parts: "list[str]", path: str) -> bytes:
+    """The leaf's bytes, reached without following any symlink."""
+    try:
+        root = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            return _read_below(root, parts, path)
+        finally:
+            os.close(root)
     except OSError as error:
         raise AlphabetEngineError(f"{PATH_ENV}={path!r} cannot be opened without following a link: {error}") from None
-    finally:
-        for fd in reversed(fds):
-            os.close(fd)
 
 
-def _dlopen(data: bytes, digest: str) -> ctypes.CDLL:
-    """Load a private copy of ``data``; the copy and its directory are gone on return."""
-    directory = tempfile.mkdtemp(prefix=f"tessera-alphabet-rs-{digest[:16]}-")
+def _sealed(data: bytes, digest: str) -> int:
+    """A sealed ``memfd`` holding exactly ``data``; the caller owns the descriptor."""
+    if not hasattr(os, "memfd_create"):
+        raise AlphabetEngineError("loading the engine needs os.memfd_create (Linux, CPython >= 3.8)")
+    memfd = os.memfd_create(f"tessera-alphabet-rs-{digest[:16]}", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
     try:
-        target = os.path.join(directory, "libtessera_alphabet_rs.so")
-        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o500)
-        try:
-            view = memoryview(data)
-            while view:
-                view = view[os.write(fd, view):]
-        finally:
-            os.close(fd)
-        return ctypes.CDLL(target)
-    finally:
-        shutil.rmtree(directory)
+        with os.fdopen(memfd, "wb", closefd=False) as handle:
+            handle.write(data)
+        fcntl.fcntl(memfd, fcntl.F_ADD_SEALS, _SEALS)
+        return memfd
+    except BaseException:
+        os.close(memfd)
+        raise
 
 
 def _check(lib: ctypes.CDLL, path: str) -> ctypes.CDLL:
@@ -154,11 +175,17 @@ def load(path: "str | None" = None, sha256: "str | None" = None) -> "Engine":
         if digest != pin:
             raise AlphabetEngineError(f"{shown} hashes to {digest}, not the pinned {PIN_ENV}={pin}")
         if digest not in _LOADED:
+            memfd = _sealed(data, digest)
             try:
-                lib = _dlopen(data, digest)
-            except OSError as error:
-                raise AlphabetEngineError(f"{shown} (sha256 {digest}) does not load: {error}") from None
-            _LOADED[digest] = Engine(_check(lib, shown), digest)
+                try:
+                    lib = ctypes.CDLL(f"/proc/self/fd/{memfd}")
+                except OSError as error:
+                    raise AlphabetEngineError(f"{shown} (sha256 {digest}) does not load: {error}") from None
+                engine = Engine(_check(lib, shown), digest, memfd)
+            except BaseException:
+                os.close(memfd)
+                raise
+            _LOADED[digest] = engine
         return _LOADED[digest]
 
 
@@ -214,8 +241,9 @@ def _depth(depth) -> bool:
 class Engine:
     """The loaded library, behind the call shapes ``alphabet`` dispatches to."""
 
-    def __init__(self, lib: ctypes.CDLL, sha256: str):
-        self.lib, self.sha256 = lib, sha256
+    def __init__(self, lib: ctypes.CDLL, sha256: str, memfd: int):
+        #: ``memfd`` is the sealed descriptor ``lib`` was loaded from; the engine owns it.
+        self.lib, self.sha256, self.memfd = lib, sha256, memfd
 
     def _call(self, name: str, *args) -> bool:
         status = getattr(self.lib, name)(*args)
