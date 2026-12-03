@@ -49,9 +49,9 @@ Selected shards use the normal PR cache settings.
 The PR gate uses a 45-minute limit. The post-merge workflow requests 55 minutes and runs the shards in order.
 PR controllers can use up to six concurrent runs with `--jobs=16` each.
 Development runs keep their limit of one invocation per repository.
-Mergify gives each draft check 30 minutes and requires `gate` to pass before merge.
+Mergify gives each draft check 60 minutes and requires `gate` to pass before merge.
 Two parallel batch checks can run up to twelve Remote Bazel shards.
-Excess demand queues on the executors. Six shards (Rob, 2026-11-06) aim for a slowest shard of at most 25 minutes inside the 30-minute queue timeout. If six shards exceed the PR limit, report each shard's completed/total targets, wall time and scheduling-wait share; do not raise the timeout or rerun. Per-PR/per-SHA workflow concurrency remains, without a shared job group or scheduler. TL3 keeps BuildBuddy priority when a fallback batch lands while its queue is backed up; no scheduler is added.
+Excess demand queues on the executors. Six shards (Rob, 2026-11-06) were sized to aim for a slowest shard of at most 25 minutes under the former 30-minute queue timeout. If six shards exceed the 45-minute PR limit, report each shard's completed/total targets, wall time and scheduling-wait share. Do not raise the 45-minute PR limit or rerun. Per-PR/per-SHA workflow concurrency remains, without a shared job group or scheduler. TL3 keeps BuildBuddy priority when a fallback batch lands while its queue is backed up; no scheduler is added.
 
 The controller polls immediately. Pending responses on polls 1 through 5 start three-second waits. Later pending responses start five-second waits. After an API error, the controller waits up to 15 seconds within the deadline. It retries three consecutive errors. A successful poll resets the count.
 

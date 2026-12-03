@@ -872,9 +872,19 @@ TESSERA_MLA_PREFILL_EXPORT int tessera_mla_prefill_launch(
     unsigned long long page_stride_bytes, unsigned long long lse_stride,
     unsigned long long row_stride_bytes, void* stream) {
   if (variant != 0 && variant != 1) return -1;
-  if (tokens <= 0 || topk <= 0 || topk % BI != 0 || topk > 64 * BI || page_size <= 0) return -1;
-  // The L0 mask scan reads the index row four entries at a time.
-  if (variant == 1 && reinterpret_cast<uintptr_t>(indices) % 16 != 0) return -1;
+  if (tokens <= 0 || topk <= 0 || topk % BI != 0 || topk > 64 * BI) return -1;
+  // The vLLM cache uses the GLM_NSA physical row for the 528-byte GLM53 payload.
+  constexpr auto row_bytes = KVCacheTraits<ModelType::GLM_NSA>::BYTES_PER_TOKEN;
+  static_assert(row_bytes == 656);
+  if (page_size != tessera_mla_prefill::PAGE_BLOCK || row_stride_bytes != row_bytes ||
+      page_stride_bytes != static_cast<unsigned long long>(page_size) * row_stride_bytes ||
+      lse_stride < tessera_mla_prefill::NUM_HEADS) return -1;
+  const auto aligned = [](const void* ptr, size_t alignment) {
+    return ptr != nullptr && reinterpret_cast<uintptr_t>(ptr) % alignment == 0;
+  };
+  if (!aligned(q, alignof(uint4)) || !aligned(kv, alignof(uint4)) ||
+      !aligned(output, alignof(uint4)) || !aligned(out_lse, alignof(float)) ||
+      !aligned(indices, variant == 1 ? alignof(int4) : alignof(int32_t))) return -1;
   // prefill_dispatch.cu:20-28, field for field.
   PrefillColdParams cold{sm_scale,
                          tokens,

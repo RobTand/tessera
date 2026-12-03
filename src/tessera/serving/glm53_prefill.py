@@ -1,26 +1,7 @@
-"""GLM-5.3 (Glm5Next) prefill: the KDA output norm's CUDA path and sequence-parallel mHC.
+"""GLM-5.3 (Glm5Next) prefill overrides for mHC and KDA convolution.
 
-Two serve-time changes to the pinned vLLM's stock GLM-5.3 model, installed from
-``TesseraConfig.get_quant_method`` (the hook ``mtp_draft_lifetime`` uses), and
-both declining to stock when the serve is not the one they were measured on.
-
-**The KDA output norm.**  vLLM serves Glm5Next with breakable CUDA graphs by
-default, which set compilation mode ``NONE`` and so ``custom_ops`` ``all``.  A
-serve that opts out (``VLLM_USE_BREAKABLE_CUDAGRAPH=0``) with graphs on keeps
-mode ``VLLM_COMPILE`` and the inductor backend, where ``custom_ops`` resolves
-to ``none``; the model has no ``@support_torch_compile``, so inductor never
-compiles it, and every custom op whose name is not enabled runs
-``forward_native``.  The serve flag ``-cc.mode=none`` is the fix for every op;
-this hook is the backstop for the one that costs most.  For ``FusedRMSNormGated`` that is nine eager kernels per
-KDA layer (the decomposition meant for inductor fusion); ``forward_cuda`` is
-one Triton kernel.  With ``TESSERA_GLM53_ONORM_CUDA=1``,
-:func:`enable_onorm_cuda` appends ``+fused_rms_norm_gated`` to the current
-config's ``custom_ops`` when the model is Glm5Next and the serve's own
-``custom_ops`` names that op neither way, so a stock serve command runs vLLM's
-own ``forward_cuda``.  Nothing is rebound.  It is off by default: under mode
-``NONE`` (the release serve) ``custom_ops`` is already ``all`` and the hook
-changes nothing, and in any other mode it would change a stock default that
-no served A/B covers.
+``TesseraConfig.get_quant_method`` installs these overrides during model construction.
+:func:`.glm53_graphs.pin_eager_operators` sets the default ``custom_ops`` for Tessera Glm5Next graph serves.
 
 **Sequence-parallel mHC.**  At TP 2 every rank computes the mHC residual stream
 (4 x 4096 per token) for every token, while attention and the MoE are sharded.
@@ -102,8 +83,6 @@ Environment:
 - ``TESSERA_GLM53_SP_MHC_SPEC=1``: allow SP with speculative decoding (the MTP
   arm).  Without it a serve with a speculative config declines until an MTP
   row shows tolerance and acceptance hold.
-- ``TESSERA_GLM53_ONORM_CUDA``: ``1`` appends the op as above; ``0`` (the
-  default) leaves ``custom_ops`` as the serve set it.
 - ``TESSERA_GLM53_MHC_FUSED``: ``1`` installs :mod:`tessera.serving.mhc_fusion`
   (one fused kernel per split-k mHC site, bitwise to stock at the stock split,
   #783); unset or ``0`` (the default) keeps the stock mHC kernels.
@@ -152,7 +131,6 @@ from .stock_interface import import_modules, match_modules, stock_attribute
 
 _log = logging.getLogger(__name__)
 
-ONORM_OP = "fused_rms_norm_gated"
 #: The token tile both pinned ``compute_num_split`` call sites pass as its grid,
 #: ``cdiv(num_tokens, 64)``: ``_hc_prenorm_gemm_outputs`` (``kernels/mhc/tilelang.py``)
 #: and the warmup compile key (``kernels/mhc/tilelang_kernels.py``).  Re-check it
@@ -165,9 +143,6 @@ T_GRID = (8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192)
 _WARMUP, _REPS = 3, 7
 
 _INSTALL_LOCK = threading.Lock()
-#: The configs this hook appended the op to, by id.  Each is held, so a dead config's id
-#: cannot pass to a new config and read as this hook's decision.
-_ONORM_DONE: dict[int, Any] = {}
 
 
 # --------------------------------------------------------------------------- config
@@ -176,39 +151,6 @@ _ONORM_DONE: dict[int, Any] = {}
 def _text_config(config: Any) -> Any:
     hf = getattr(getattr(config, "model_config", None), "hf_config", None)
     return getattr(hf, "text_config", None) or hf
-
-
-def onorm_cuda_enabled() -> bool:
-    """``TESSERA_GLM53_ONORM_CUDA``: ``1`` opts in; ``0`` or unset (the default) leaves the serve's ops."""
-    from .flags import latched_bool
-    return latched_bool("TESSERA_GLM53_ONORM_CUDA", meaning="the KDA CUDA output norm")
-
-
-def enable_onorm_cuda(config: Any) -> bool:
-    """Append ``+fused_rms_norm_gated`` for a Glm5Next serve that did not name the op.
-
-    Returns True when this call (or an earlier one on the same config) enabled it.
-    Must run before the first ``FusedRMSNormGated`` is constructed: the op picks
-    its forward at construction.
-    """
-    if config is None or not is_glm5next(config):
-        return False
-    if not onorm_cuda_enabled():
-        return False
-    compilation = getattr(config, "compilation_config", None)
-    ops = getattr(compilation, "custom_ops", None)
-    if not isinstance(ops, list):
-        return False
-    if _ONORM_DONE.get(id(config)) is config:
-        return True
-    if f"+{ONORM_OP}" in ops or f"-{ONORM_OP}" in ops:
-        return False  # the serve decided; respect it either way
-    ops.append(f"+{ONORM_OP}")
-    _ONORM_DONE[id(config)] = config
-    _log.warning("tessera.glm53_prefill: custom_ops += +%s (Glm5Next runs eager; the KDA "
-                 "output norm takes vLLM's forward_cuda instead of its eager decomposition)",
-                 ONORM_OP)
-    return True
 
 
 def sp_mode() -> str:
@@ -919,7 +861,6 @@ def install_for_current_config() -> None:
     from .mhc_fusion import install_mhc_fusion
 
     with _INSTALL_LOCK:
-        enable_onorm_cuda(current)
         install_sp_mhc(current)
         install_kda_conv_split(current)
         install_mhc_fusion(current)

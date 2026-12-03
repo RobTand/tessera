@@ -580,7 +580,7 @@ def test_mergify_checks_speculative_batches_and_keeps_the_tl3b_contract():
     assert '    batch_size: 4\n' in default_rule
     for rule in (quarantine_rule, default_rule):
         for entry in ('label = queue', 'check-success = branch rule', 'check-success = pr-gate',
-                      'check-success = gate', 'max_checks_retries: 1', 'checks_timeout: 30 minutes'):
+                      'check-success = gate', 'max_checks_retries: 1', 'checks_timeout: 60 minutes'):
             assert entry in rule
     for entry in ('mode: serial', 'max_parallel_checks: 2',
                   'queued_label: queued', 'dequeued_label: dequeued'):

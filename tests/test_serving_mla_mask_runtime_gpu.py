@@ -82,3 +82,63 @@ def test_actual_eager_override_matches_stock_and_graph_capture_stays_stock(T,E,m
     assert not calls, 'capture entered L0 instead of unchanged stock'
     assert torch.equal(captured.view(torch.uint8),stock.view(torch.uint8))
     module.flags.reset_for_tests(module.FLAG)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='requires actual SM121 CUDA runtime')
+@pytest.mark.parametrize("variant", [0, 1])
+def test_c_abi_launch_layout(variant, workload, native_library):
+    from functools import partial
+    from flashinfer.decode import trtllm_batch_decode_with_kv_cache_mla as stock
+
+    gen = torch.Generator(device="cuda").manual_seed(2108)
+    tokens, entries = 65, 128
+    kv = workload.make_cache(entries, gen, "cuda")  # Includes an extra backing page.
+    indices = workload.make_indices(entries, tokens, gen, "cuda", "pools")
+    q = torch.randn(tokens, workload.HEADS, workload.D_LATENT, device="cuda",
+                    dtype=torch.bfloat16, generator=gen)
+    ref = torch.empty_like(q)
+    ref_lse = torch.empty(q.shape[:2], device="cuda")
+    ws = torch.zeros(128 * 1024 * 1024, device="cuda", dtype=torch.uint8)
+    workload.call(partial(stock, lse=ref_lse, return_lse=True, return_lse_base="base2"),
+                  q, kv, indices, ref, ws)
+
+    # Use a pitched LSE and an index address that meets only the variant's minimum.
+    if variant == 0:
+        storage = torch.empty(indices.numel() + 1, device="cuda", dtype=indices.dtype)
+        indices = storage[1:].view_as(indices).copy_(indices)
+    out = torch.full_like(q, float("nan"))
+    lse = torch.full((tokens, workload.HEADS + 1), float("nan"), device="cuda")[:, :-1]
+    pointers = dict(q=q.data_ptr(), kv=kv.data_ptr(), indices=indices.data_ptr(),
+                    output=out.data_ptr(), out_lse=lse.data_ptr())
+    page, row = kv.shape[1:]
+    pitch = page * row
+
+    def launch(*, page_size=page, row_stride=row, page_stride=pitch, lse_stride=lse.stride(0),
+               **byte_offsets):
+        ptr = pointers | {name: None if offset is None else pointers[name] + offset
+                          for name, offset in byte_offsets.items()}
+        return native_library.launch(
+            variant, ptr["q"], ptr["kv"], ptr["indices"], ptr["output"], ptr["out_lse"],
+            workload.SM_SCALE, 1.0, tokens, indices.shape[1], page_size, page_stride,
+            lse_stride, row_stride, torch.cuda.current_stream().cuda_stream)
+
+    assert launch() == 0
+    assert torch.equal(out.view(torch.int16), ref.view(torch.int16))
+    assert torch.equal(lse.view(torch.int32), ref_lse.view(torch.int32))
+
+    def require_refusal(cases):
+        # Discard the graph. A missing guard must never execute a malformed launch.
+        with torch.cuda.graph(torch.cuda.CUDAGraph()):
+            results = [(args, launch(**args)) for args in cases]
+        assert all(rc == -1 for _, rc in results), "\n".join(
+            f"{args}: rc={rc}, expected -1" for args, rc in results)
+
+    offsets = dict(q=8, kv=8, indices=8 if variant else 2, output=8, out_lse=2)
+    require_refusal([
+        *(dict(page_stride=n) for n in (pitch + 16, pitch - 16, 0)),
+        *(dict(page_size=n, page_stride=n * row) for n in (32, 128)),
+        *(dict(row_stride=n, page_stride=page * n) for n in (672, 512, 0)),
+        *(dict(lse_stride=n) for n in (16, 31, 0)),
+        *({name: None} for name in pointers),
+        *({name: offset} for name, offset in offsets.items()),
+    ])

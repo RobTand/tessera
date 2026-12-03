@@ -102,7 +102,8 @@ Re-stamped 2026-11-17T12:42:09Z for retained native library loading.
 `TESSERA_LOAD_BUILT` names a build.json directory. Unset preserves native JIT.
 Set loads native extensions without compilation, locks or directory creation.
 Triton still compiles. This identity record covers native extension libraries only.
-Routed, E2M1, window-GEMV and register-direct use it; MLA-prefill and mHC refuse.
+The routed, E2M1, window-GEMV, register-direct and two-term FP8 loaders can load retained libraries.
+The MLA-prefill, mHC, multi-term NVFP4, RDNA quant and RDNA window loaders refuse builds in retained mode.
 Missing libraries, wrong platforms and raw SHA-256 mismatches refuse before loading.
 The shipped inode reader checks executable mappings. Retained mode also works from the wheel.
 `NATIVE_LIBRARY_RECORD_DIR` names an existing writable directory outside the build tree.
@@ -294,10 +295,10 @@ cites its one-test strict-CUDA transport canary receipt. The lane is not yet
 qualified. Until it is, the CUDA-gated surface has no qualified route.
 
 
-Re-stamped 2026-11-15 for the FIFO queue. Source: `.mergify.yml`.
-One serial queue requires `queue`, `branch rule` and `pr-gate` on the original PR.
-Each draft checks one PR on the newest master, in `queue` label order.
-The batch draft requires `gate`. The retired TL3 approval path is removed.
+`.mergify.yml` defines two queue rules in serial mode. The first, `quarantine`, handles PRs that change `tools/ci/gate_quarantine.json` (`batch_size: 1`). The `default` rule handles the rest (`batch_size: 4`).
+Original PRs need the `queue` label and passing `branch rule` and `pr-gate` checks. Each batch draft includes earlier batches and requires `gate` to pass.
+Mergify checks up to two drafts at once (`max_parallel_checks: 2`). Both rules set `checks_timeout: 60 minutes` and retry failed checks once (`max_checks_retries: 1`).
+Tessera retired the TL3 approval path.
 
 The hosted `branch rule` check enforces branch rule 12 for pull requests.
 The branch must match `tessera-<issue>` or `tessera-<issue>-<word>` and link that issue in the body.
@@ -426,8 +427,13 @@ it stores each word count in int32 and each starting offset in int64.
 The native window GEMV and decoder reject lazy-negative tensor views by argument name.
 The dense and grouped Triton window GEMMs check the original operands before the empty-batch return or an output write.
 The direct sparse MLA launcher checks query, cache, indices, output and log-sum-exp tensors before it passes their addresses to the DSO.
-It requires contiguous BF16 query and output tensors of shape `[tokens, 32, 512]`, packed byte cache pages of shape `[pages, 64, 656]`, and contiguous int32 index rows.
-The FP32 log-sum-exp output has 32 adjacent heads per token and a row pitch of at least 32 elements.
+It requires contiguous BF16 query and output tensors of shape `[tokens, 32, 512]` and contiguous int32 index rows.
+The Python launcher also requires a contiguous uint8 cache of shape `[pages, 64, 656]`.
+The C ABI requires 64 rows per cache page, 656 bytes per row, and no bytes between pages.
+It rejects null query, cache, index, output, and log-sum-exp pointers.
+Query, cache, and output addresses require 16-byte alignment.
+The copy kernel requires 4-byte index alignment. The masked-tile kernel requires 16-byte index alignment.
+The FP32 log-sum-exp output requires 4-byte alignment and 32 adjacent heads per token. Its row pitch must be at least 32 elements.
 Caller-owned output buffers must be disjoint from live inputs and from each other.
 A contiguous window GEMV output can occupy gaps between the elements of a strided activation.
 The native decoder also permits output in gaps between entries of a strided run table.
@@ -4001,6 +4007,10 @@ the first worker can reuse a completed build. Other workers create private
 directories atomically and compile their own copies. Only a successful build
 clears its marker. Retries use a fresh directory if a marker remains. Test
 harnesses can remove their cache root after all workers exit.
+
+The mHC and multi-term NVFP4 loaders reserve their output paths before linking (tessera#2205).
+When a caller supplies an mHC build directory, the loader creates its guard and workspaces inside that directory.
+The mHC loader checks the path that the compiler returns against the library path in its reserved workspace.
 
 The original `_tessera_guarded_v1` directory holds the shared build flock
 (tessera#600). That flock serializes torch's `load` and permits stale baton
@@ -11045,22 +11055,21 @@ requiring a process restart.
 
 | Variable | Default | What it changes |
 |---|---|---|
-| `TESSERA_GLM53_ONORM_CUDA` | `0` | `1` adds `+fused_rms_norm_gated` to `custom_ops` when the serve's own `custom_ops` names that op neither way, so the KDA output norm runs vLLM's `forward_cuda`. Nothing is rebound. Under compilation mode NONE (§5.1.2) `custom_ops` is already `all`, so it changes nothing there; in any other mode it changes a stock default, which is why it is opt-in. |
 | `TESSERA_GLM53_SP_MHC` | `off` | `force` or `auto` rebinds `Glm5NextDecoderLayer.forward` so that each TP 2 rank keeps the mHC state for half the batch's tokens. Every mHC call on an SP pass runs at the full batch's pre-norm split-k (`SplitForcer`), which is what makes it bitwise. `auto` measures `T*` per serve, and that measurement is known to be wrong at small token counts. |
 | `TESSERA_GLM53_SP_MHC_SPEC` | unset | `1` allows SP with speculative decoding. Without it, a speculative serve declines SP. |
 | `TESSERA_GLM53_MHC_FUSED` | unset | `glm53_interface` supplies the model check and source pins shared with prefill. `1` installs `mhc_fusion` (contract `stock_kernel_overrides`, kind `model_method`): `Glm5NextDecoderLayer.hc_fused_post_pre` runs one fused post/GEMM/pre kernel per mHC site that stock runs at split 1, the split read at call time, so it composes with `TESSERA_GLM53_SP_MHC`. It must be bitwise to stock, and it stays default-off until the GPU gate and a served A/B land (#783). Unlike the rows above, an install whose contract entry has drifted raises instead of declining. |
 | `TESSERA_GLM53_KDA_CONV_SPLIT` | `off` | `on` rebinds `Glm5NextLinearAttention._forward` to run the KDA prefill's short conv once per q/k/v slice, so FlashKDA's three `.contiguous()` copies become no-ops. The rebind compiles the stock method's own source with one block replaced, and only when that block occurs exactly once. `glm53_prefill.py` reads and digest-checks the file; `src/tessera/serving/method_rebuild.py` compiles the text and reads no file. The #808 selector follows that helper call, so the generic source parameter remains unknown. The frozen `202d1f07` receipt established a static predecessor path through layout's lazy slicing import; the guarded-re-export analyzer now distinguishes direct layout names from slicing demands. Runtime callable reachability and source origin remain unproved. |
 
-ONORM, SP mHC and KDA conv split use the shared `serving.flags` latch on
-their first successfully parsed read, independently of installation caches.
-ONORM strips whitespace and accepts empty, `0` or `1` (only `1` enables it).
-SP accepts `auto`/`off`/`force` and KDA accepts `on`/`off`, with whitespace
-stripped and case normalized. Their `off` defaults apply only when the key is
-absent; explicit empty or whitespace-only modes are invalid. Invalid reads
-raise before latching and do not poison a later valid read. A changed valid
-setting, including unsetting an enabled flag, requires restart; equivalent
-normalized mode reads remain valid. `latched_mode` callers that do not opt
-into a default still require an explicit selector.
+SP mHC and KDA conv split each use `serving.flags` to latch the first valid setting.
+These latches operate independently of the installation caches.
+SP accepts `auto`, `off` and `force`. KDA accepts `on` and `off`.
+Both selectors ignore case and trim surrounding whitespace.
+Each selector defaults to `off` only when its environment variable is absent.
+An empty or whitespace-only value is invalid.
+An invalid read raises `ValueError` and leaves the latch unchanged.
+A change to the normalized mode requires a process restart.
+This includes unsetting an enabled flag.
+Callers of `latched_mode` that omit the default must supply an explicit selector.
 
 The module docstring records the decline rules and the exactness argument.
 The SP source read set includes the CUDA communicator, AG/RS route rule,
@@ -11673,10 +11682,10 @@ Closing a same-repository PR or batch draft cancels its active hosted gate runs 
 Mergify uses `mode: serial` and checks up to two drafts (`max_parallel_checks: 2`).
 Each draft includes earlier batches. A default batch has up to four PRs (`batch_size: 4`).
 PRs that change `tools/ci/gate_quarantine.json` match the preceding `quarantine` queue rule and form one-PR batches (`batch_size: 1`).
-Mergify retries failed checks once (`max_checks_retries: 1`). Each check has a 30-minute timeout.
+Mergify retries failed checks once (`max_checks_retries: 1`). Each check has a 60-minute timeout.
 Two parallel batch checks can run up to twelve shards. Excess demand queues on executors.
-Six shards (Rob, 2026-11-06) aim for at most 25 minutes per shard inside the 30-minute queue timeout. If six shards exceed 45 minutes, report completed/total targets, wall time and
-scheduling-wait share per shard; do not raise the timeout or rerun. Agent/development admission stays
+Six shards (Rob, 2026-11-06) were sized to aim for at most 25 minutes per shard under the former 30-minute queue timeout. If six shards exceed the 45-minute PR limit, report completed/total targets, wall time and
+scheduling-wait share per shard. Do not raise the 45-minute PR limit or rerun. Agent/development admission stays
 operationally limited to one run per repo. No shared GitHub job group is added.
 `plan_digest` binding and complete, disjoint six-shard result unions
 fail closed on plan drift or missing shards. The combined post-merge record keeps

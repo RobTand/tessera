@@ -8,13 +8,9 @@ import os
 from pathlib import Path
 import re
 
-ENV = "TESSERA_LOAD_BUILT"
+from .serving.ext import LOAD_BUILT_ENV as ENV
+
 RECORD_ENV = "NATIVE_LIBRARY_RECORD_DIR"
-
-
-def refuse_build(module: str) -> None:
-    if ENV in os.environ:
-        raise RuntimeError(f"{module}: TESSERA_LOAD_BUILT has no retained loader for this library")
 
 
 def load_built(module: str, *, torch, platform_token, probed_platform_token, retained_flags_match):

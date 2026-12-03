@@ -129,7 +129,7 @@ def _collect(tmp_path, symbol, mode, consumer):
 
 
 @pytest.mark.parametrize("consumer,expected_count", [
-    ("test_serving_mla_mask_runtime_gpu.py", 2),
+    ("test_serving_mla_mask_runtime_gpu.py", 4),
     ("test_serving_mla_mask_registration.py", 25),
 ])
 @pytest.mark.parametrize("symbol", ["HiSparseMLAIndexGroup", "FlashInferMLASparseSM120Impl"])

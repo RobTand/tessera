@@ -31,6 +31,13 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "_jit_output_check",
+    srcs = [
+        "_jit_output_check.py",
+    ],
+)
+
+ts_py_library(
     name = "_nvfp4_stock",
     srcs = [
         "_nvfp4_stock.py",
@@ -2669,6 +2676,7 @@ ts_py_library(
         ":files/fixtures",
         "_endpoint_fixture.py",
         "_endpoint_runtime_fixture.py",
+        "_jit_output_check.py",
         "_nvfp4_stock.py",
         "_rdna_quant_build.py",
         "_rdna_quant_sources.py",
@@ -9329,6 +9337,7 @@ ts_py_library(
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/flags",
         "//src/tessera:serving/glm53_prefill",
+        "//src/tessera:serving/mhc_fusion",
         "//src/tessera:serving/stock_interface",
         ":glm53_prefill_support",
     ],
@@ -11118,7 +11127,6 @@ ts_py_library(
         "//src/tessera:historical_producer.py",
         "//src/tessera:identity.py",
         "//src/tessera:image_metadata.py",
-        "//src/tessera:jit_build_lock.py",
         "//src/tessera:job_metadata.py",
         "//src/tessera:kernel.py",
         "//src/tessera:kernel_a4.py",
@@ -11258,6 +11266,7 @@ ts_py_library(
     data = [
         "_endpoint_fixture.py",
         "_endpoint_runtime_fixture.py",
+        "_jit_output_check.py",
         "_nvfp4_stock.py",
         "_rdna_quant_build.py",
         "_rdna_quant_sources.py",
@@ -12049,12 +12058,12 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
-        "//src/tessera:jit_build_lock",
         "//src/tessera:kernel_window_gemv",
         "//src/tessera:load_built",
         "//src/tessera:routed_fused",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/backend",
+        "//src/tessera:serving/ext",
         "//src/tessera:serving/mhc_fusion",
         "//src/tessera:serving/mla_prefill",
     ],
@@ -14083,6 +14092,7 @@ ts_py_library(
         "//src/tessera:serving/glm53_interface",
         "//src/tessera:serving/glm53_prefill",
         "//src/tessera:serving/mhc_fusion",
+        ":_jit_output_check",
     ],
 )
 
@@ -14580,6 +14590,9 @@ ts_py_library(
     deps = [
         "//src/tessera:__init__",
         "//src/tessera:multi_term_nvfp4",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/nvfp4_quant",
+        ":_jit_output_check",
     ],
 )
 
@@ -23751,13 +23764,13 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
-        "//src/tessera:jit_build_lock",
         "//src/tessera:kernel_window_gemv",
         "//src/tessera:load_built",
         "//src/tessera:native_identity",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/backend",
         "//src/tessera:serving/contract",
+        "//src/tessera:serving/ext",
         "//tools:tessera_attest",
     ],
 )

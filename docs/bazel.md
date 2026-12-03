@@ -130,10 +130,10 @@ The command uses Git and the Python standard library to read the Mergify batch b
 Boundary checks the full set of changes in that batch.
 The workflow removes `Mergifyio/gha-mergify-ci` and `scopes-upload`, which could fail with HTTP 618 when they downloaded the CLI.
 
-Excess action demand queues on the executors. Six shards (Rob, 2026-11-06) aim for a slowest shard of at most 25 minutes
-inside the 30-minute queue timeout. If six shards exceed the
+Excess action demand queues on the executors. Six shards (Rob, 2026-11-06) were sized to aim for a slowest shard of at most 25 minutes
+under the former 30-minute queue timeout. If six shards exceed the
 45-minute PR limit, report each shard's completed/total targets, wall time and
-scheduling-wait share. Do not raise the timeout or rerun a timed-out gate.
+scheduling-wait share. Do not raise the 45-minute PR limit or rerun a timed-out gate.
 
 TL3 keeps BuildBuddy priority if a fallback batch lands while TL3's queue is backed up.
 

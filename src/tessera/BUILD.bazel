@@ -696,13 +696,6 @@ ts_py_library(
 )
 
 ts_py_library(
-    name = "jit_build_lock",
-    srcs = [
-        "jit_build_lock.py",
-    ],
-)
-
-ts_py_library(
     name = "job_metadata",
     srcs = [
         "job_metadata.py",
@@ -814,7 +807,6 @@ ts_py_library(
         ":__init__",
         ":alphabet",
         ":errors",
-        ":jit_build_lock",
         ":kernel_buffers",
         ":kernel_roster",
         ":load_built",
@@ -905,6 +897,8 @@ ts_py_library(
     deps = [
         ":__init__",
         ":native_identity",
+        ":serving/__init__",
+        ":serving/ext",
     ],
 )
 
@@ -1130,10 +1124,9 @@ ts_py_library(
     deps = [
         ":__init__",
         ":errors",
-        ":jit_build_lock",
-        ":load_built",
         ":serving/__init__",
         ":serving/backend",
+        ":serving/ext",
     ],
 )
 
@@ -1217,12 +1210,11 @@ ts_py_library(
     deps = [
         ":__init__",
         ":errors",
-        ":jit_build_lock",
-        ":load_built",
         ":native_window_moe",
         ":rdna_quant",
         ":serving/__init__",
         ":serving/backend",
+        ":serving/ext",
         ":serving/residency",
     ],
 )
@@ -1268,11 +1260,11 @@ ts_py_library(
         ":__init__",
         ":errors",
         ":fragment_layout",
-        ":jit_build_lock",
         ":kernel_window_gemv",
         ":load_built",
         ":serving/__init__",
         ":serving/backend",
+        ":serving/ext",
         ":window_geometry",
     ],
 )
@@ -1315,7 +1307,6 @@ ts_py_library(
         ":errors",
         ":expert_classes",
         ":grammar",
-        ":jit_build_lock",
         ":kernel_window_gemv",
         ":load_built",
         ":moe_activation",
@@ -1963,7 +1954,6 @@ ts_py_library(
     deps = [
         ":__init__",
         ":dev_mode",
-        ":load_built",
         ":serving/__init__",
         ":serving/backend",
         ":serving/contract",
@@ -1983,7 +1973,6 @@ ts_py_library(
         ":__init__",
         ":errors",
         ":kernel_buffers",
-        ":load_built",
         ":serving/__init__",
         ":serving/ext",
     ],
@@ -2462,10 +2451,10 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
-        ":jit_build_lock",
         ":regdirect_routed",
         ":serving/__init__",
         ":serving/backend",
+        ":serving/ext",
     ],
 )
 
@@ -2587,10 +2576,10 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
-        ":jit_build_lock",
         ":load_built",
         ":serving/__init__",
         ":serving/backend",
+        ":serving/ext",
     ],
 )
 
