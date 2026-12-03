@@ -214,6 +214,7 @@ ts_py_library(
         ":planes",
         ":slicing",
         ":stock",
+        ":tensor_storage",
         ":unit_artifact",
         ":window_geometry",
         ":wire",
@@ -691,6 +692,7 @@ ts_py_library(
         ":grammar",
         ":lane_planes",
         ":manifest",
+        ":tensor_storage",
         ":trellis",
     ],
 )
@@ -703,6 +705,7 @@ ts_py_library(
     deps = [
         ":__init__",
         ":errors",
+        ":tensor_storage",
     ],
 )
 
@@ -715,6 +718,7 @@ ts_py_library(
         ":__init__",
         ":errors",
         ":kernel_a4",
+        ":tensor_storage",
     ],
 )
 
@@ -722,6 +726,10 @@ ts_py_library(
     name = "kernel_bits",
     srcs = [
         "kernel_bits.py",
+    ],
+    deps = [
+        ":__init__",
+        ":tensor_storage",
     ],
 )
 
@@ -762,6 +770,7 @@ ts_py_library(
         ":kernel_bits",
         ":lane_planes",
         ":manifest",
+        ":tensor_storage",
     ],
 )
 
@@ -796,6 +805,7 @@ ts_py_library(
         ":__init__",
         ":errors",
         ":kernel_bits",
+        ":tensor_storage",
     ],
 )
 
@@ -2028,6 +2038,7 @@ ts_py_library(
         ":compact_prep",
         ":errors",
         ":kernel_a4",
+        ":tensor_storage",
     ],
 )
 
@@ -2476,6 +2487,17 @@ ts_py_library(
     name = "tensor_digest",
     srcs = [
         "tensor_digest.py",
+    ],
+)
+
+ts_py_library(
+    name = "tensor_storage",
+    srcs = [
+        "tensor_storage.py",
+    ],
+    deps = [
+        ":__init__",
+        ":errors",
     ],
 )
 

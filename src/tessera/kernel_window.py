@@ -48,6 +48,7 @@ import triton.language as tl
 from .kernel_bits import _plane_words, _span_of
 from .alphabet import require_hardware_byte_grid
 from .errors import GrammarError
+from .tensor_storage import require_physical
 from .lane_planes import pack_window_planes
 from .manifest import BodyKind, RotationState, ScalePlaneKind
 
@@ -471,6 +472,11 @@ def decode_selected_windows(groups, table, expert_ids, steps, cols, window_bits,
     Caller owns metadata/fingerprint checks. Invalid IDs trigger a device
     assertion, and every plane/table read is independently bounded in-kernel.
     """
+    expert_ids = expert_ids.resolve_neg()
+    require_physical(table=table)
+    groups = tuple(groups)
+    for group in groups:
+        require_physical(plane=group.plane, gather=group.gather, shift=group.shift, which=group.which)
     torch._assert_async(torch.all((expert_ids >= 0) & (expert_ids < table.shape[0])),
                         "selected window expert IDs out of range")
     out = table.new_empty((expert_ids.numel(), steps, cols))
@@ -589,9 +595,12 @@ def _decode_impl(plane_words, offsets, rates, initial, table, rows, cols,
                  window_bits, max_rate, lanes: int = 32,
                  block_c: int = _DECODE_BLOCK_C):
     """One tile of raw table entries in the table's dtype; no scale applied."""
+    if table.dtype == torch.uint8:
+        require_physical(code_table=table)
     out = torch.empty((rows, cols), dtype=table.dtype, device=plane_words.device)
+    require_physical(plane_words=plane_words, offsets=offsets, rates=rates, initial=initial)
     _decode_kernel[(triton.cdiv(rows, lanes * _VEC), triton.cdiv(cols, block_c))](
-        plane_words, offsets, rates, initial, table, out, rows, cols,
+        plane_words, offsets, rates, initial, table.resolve_neg(), out, rows, cols,
         window=window_bits, LANES=lanes, VEC=_VEC, BLOCK_C=block_c,
         num_warps=4,
     )
@@ -707,12 +716,13 @@ def _gemv_impl(x, plane_words, offsets, rates, initial, value_table, row_scale, 
     kb = _KB if kb is None else kb
     split = _gemv_split(rows, lanes, cols, kb, split)
     out = torch.zeros((m, rows), dtype=torch.float32, device=x.device)
+    require_physical(plane_words=plane_words, offsets=offsets, rates=rates, initial=initial)
     _gemv_kernel[(triton.cdiv(rows, lanes * _VEC), split)](
-        x, plane_words, offsets, rates, initial, value_table, out, rows, cols, m,
+        x.resolve_neg().contiguous(), plane_words, offsets, rates, initial, value_table.resolve_neg(), out, rows, cols, m,
         window=window_bits, LANES=lanes, VEC=_VEC, MBLK=mblk, KB=kb, SPLIT=split,
         num_warps=(_WARPS if warps is None else warps),
     )
-    return out.mul_(row_scale.reshape(rows))
+    return out.mul_(row_scale.resolve_neg().reshape(rows))
 
 
 # --- the ops ----------------------------------------------------------------
@@ -724,7 +734,17 @@ def _gemv_impl(x, plane_words, offsets, rates, initial, value_table, row_scale, 
 # here before (``vllm-compiled-forward-breaks-lane-hot-paths``).
 
 
-@torch.library.custom_op("tessera_window::decode_fp8_tile", mutates_args=())
+_negative_dispatch = torch.library.Library("tessera_window", "IMPL", "Negative")
+
+
+def _window_op(fn):
+    """Pass sign flags through tracing so the kernel boundary sees the original views."""
+    op = torch.library.custom_op("tessera_window::" + fn.__name__, fn, mutates_args=())
+    _negative_dispatch.impl(fn.__name__, torch.library.fallthrough_kernel)
+    return op
+
+
+@_window_op
 def decode_fp8_tile(
     plane_words: torch.Tensor,
     offsets: torch.Tensor,
@@ -759,7 +779,7 @@ def _(plane_words, offsets, rates, initial, code_table, rows, cols, window_bits,
     return plane_words.new_empty((rows, cols), dtype=torch.uint8)
 
 
-@torch.library.custom_op("tessera_window::decode_value_tile", mutates_args=())
+@_window_op
 def decode_value_tile(
     plane_words: torch.Tensor,
     offsets: torch.Tensor,
@@ -801,7 +821,7 @@ def _(plane_words, offsets, rates, initial, value_table, rows, cols,
     return value_table.new_empty((rows, cols))
 
 
-@torch.library.custom_op("tessera_window::window_gemv", mutates_args=())
+@_window_op
 def window_gemv(
     x: torch.Tensor,
     plane_words: torch.Tensor,
@@ -834,7 +854,7 @@ def window_gemv(
             "the register accumulator past what the launch holds; decode the tile and "
             "run the GEMM (window_linear does this on its own)"
         )
-    return _gemv_impl(x.contiguous(), plane_words, offsets, rates, initial, value_table,
+    return _gemv_impl(x, plane_words, offsets, rates, initial, value_table,
                       row_scale, int(rows), int(cols), int(window_bits), int(max_rate))
 
 
@@ -855,7 +875,7 @@ def _fp8_per_token(x: torch.Tensor):
     return (x.to(torch.float32) / scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn), scale
 
 
-@torch.library.custom_op("tessera_window::window_linear", mutates_args=())
+@_window_op
 def window_linear(
     x: torch.Tensor,
     plane_words: torch.Tensor,
@@ -887,8 +907,9 @@ def window_linear(
     its route record (principle 14).  ``gemv_max=0`` disables the GEMV and
     leaves one contract on the path.
     """
+    require_physical(code_table=code_table)
     orig = x.shape
-    x2 = x.reshape(-1, int(cols))
+    x2 = x.resolve_neg().reshape(-1, int(cols))
     if x2.dtype != torch.bfloat16:
         x2 = x2.to(torch.bfloat16)
     if 0 < x2.shape[0] <= min(int(gemv_max), GEMV_MAX_M):
@@ -900,7 +921,7 @@ def window_linear(
         a_q, a_scale = _fp8_per_token(x2.contiguous())
         y = torch._scaled_mm(
             a_q, tile.view(torch.float8_e4m3fn).t(),
-            scale_a=a_scale, scale_b=row_scale.view(1, int(rows)),
+            scale_a=a_scale, scale_b=row_scale.resolve_neg().view(1, int(rows)),
             out_dtype=torch.bfloat16,
         )
     return y.reshape(*orig[:-1], int(rows))
@@ -912,7 +933,7 @@ def _(x, plane_words, offsets, rates, initial, code_table, value_table, row_scal
     return x.new_empty((*x.shape[:-1], rows), dtype=torch.bfloat16)
 
 
-@torch.library.custom_op("tessera_window::window_value_linear", mutates_args=())
+@_window_op
 def window_value_linear(
     x: torch.Tensor,
     plane_words: torch.Tensor,
@@ -938,7 +959,7 @@ def window_value_linear(
     Neither branch adds a per-weight BF16 conversion.
     """
     orig = tuple(x.shape)
-    x2 = x.reshape(-1, int(cols))
+    x2 = x.resolve_neg().reshape(-1, int(cols))
     if x2.shape[0] <= int(gemv_max):
         y = window_gemv(x2.contiguous(), plane_words, offsets, rates, initial,
                         value_table, row_scale, rows, cols, window_bits, max_rate)
@@ -946,7 +967,7 @@ def window_value_linear(
         tile = decode_value_tile(plane_words, offsets, rates, initial, value_table,
                                  rows, cols, window_bits, max_rate)
         y = torch.matmul(x2.to(torch.float32), tile.t().to(torch.float32))
-        y = y * row_scale.to(torch.float32).reshape(1, int(rows))
+        y = y * row_scale.resolve_neg().to(torch.float32).reshape(1, int(rows))
     return y.to(value_table.dtype).reshape(*orig[:-1], int(rows))
 
 

@@ -45,6 +45,7 @@ from typing import Mapping
 import torch
 
 from .errors import GrammarError
+from .tensor_storage import require_physical
 
 __all__ = [
     "A4Unit",
@@ -149,6 +150,7 @@ def _probe_native_fp4(dev):
 
 def _unit_dtype(tensor: torch.Tensor, context: str) -> torch.Tensor:
     """The packed/scale tensors as the uint8/e4m3 bytes the kernels address."""
+    require_physical(**{context: tensor})
     if tensor.dtype in (torch.uint8, torch.float8_e4m3fn):
         return tensor
     if tensor.dtype == torch.int32:
@@ -219,6 +221,14 @@ class A4UnitStack:
     memory: int
     half: int
 
+    PLANE_FIELDS = ("select", "label", "point", "nibbles", "lut_bytes", "label_lut", "code_nibbles")
+
+    @classmethod
+    def checked_planes(cls, unit):
+        planes = {name: getattr(unit, name) for name in cls.PLANE_FIELDS}
+        require_physical(**planes)
+        return planes
+
     @classmethod
     def stack(cls, units) -> "A4UnitStack":
         units = list(units)
@@ -233,11 +243,9 @@ class A4UnitStack:
                     "a grouped launch takes one geometry for the expert axis; "
                     f"{first.rows}x{first.cols} R{first.rate} and "
                     f"{unit.rows}x{unit.cols} R{unit.rate} are different units")
-        fields = ("select", "label", "point", "nibbles", "lut_bytes", "label_lut",
-                  "code_nibbles")
+        planes = [cls.checked_planes(unit) for unit in units]
         return cls(
-            **{name: torch.stack([getattr(unit, name) for unit in units])
-               for name in fields},
+            **{name: torch.stack([expert[name] for expert in planes]) for name in cls.PLANE_FIELDS},
             globals=torch.tensor([unit.global_scale for unit in units],
                                  dtype=torch.float32, device=first.select.device),
             rows=first.rows, cols=first.cols, rate=first.rate, arity=first.arity,
@@ -303,14 +311,16 @@ class A4Unit:
             raise GrammarError(
                 f"a span-2 tile holds whole pairs of codes; {rows} rows at arity "
                 f"{arity} is not a multiple of {2 * arity}")
+        lut_bytes = torch.as_tensor(prepared["lut_bytes"])
+        label_lut = torch.as_tensor(prepared["label_lut"])
+        require_physical(lut_bytes=lut_bytes, label_lut=label_lut)
         return cls(
             select=_unit_dtype(prepared["select"], "select plane"),
             label=_unit_dtype(prepared["label"], "label plane"),
             point=_unit_dtype(prepared["point"], "point plane"),
             nibbles=_unit_dtype(prepared["nibbles"], "LUT scale nibbles"),
-            lut_bytes=torch.as_tensor(prepared["lut_bytes"]).view(
-                torch.float8_e4m3fn).contiguous(),
-            label_lut=torch.as_tensor(prepared["label_lut"]).to(torch.int32).contiguous(),
+            lut_bytes=lut_bytes.view(torch.float8_e4m3fn).contiguous(),
+            label_lut=label_lut.to(torch.int32).contiguous(),
             subset_nibbles=_unit_dtype(prepared["subset_nibbles"], "subset nibbles"),
             code_nibbles=build_code_nibbles(prepared["subset_nibbles"], 1 << (rate - 1), arity),
             rows=rows,
@@ -347,9 +357,9 @@ class A4Unit:
 
     def to(self, device) -> "A4Unit":
         """The bundle on ``device`` (every plane and table moves with it)."""
-        fields = ("select", "label", "point", "nibbles", "lut_bytes", "label_lut",
-                  "subset_nibbles", "code_nibbles")
-        return A4Unit(**{name: getattr(self, name).to(device) for name in fields},
+        fields = dict(self.named_tensors())
+        require_physical(**fields)
+        return A4Unit(**{name: tensor.to(device) for name, tensor in fields.items()},
                       rows=self.rows, cols=self.cols, rate=self.rate, arity=self.arity,
                       memory=self.memory, half=self.half, global_scale=self.global_scale)
 
@@ -420,7 +430,7 @@ def a4_quantize_activation(x: torch.Tensor, input_global_scale: torch.Tensor):
                 "the A4 route's A side is the runtime's registered scaled_fp4_quant; "
                 "this build does not register it")
     packed, scale = torch.ops._C.scaled_fp4_quant(
-        x.contiguous(), input_global_scale.to(torch.float32), False)
+        x.contiguous().resolve_neg(), input_global_scale.to(torch.float32).resolve_neg(), False)
     return packed.view(torch.uint8), scale.view(torch.float8_e4m3fn)
 
 
@@ -714,6 +724,7 @@ if _TL is not None:
 
 def _require_unit_tensor(unit, context, device):
     for name, tensor in unit.named_tensors():
+        require_physical(**{name: tensor})
         if not tensor.is_cuda or tensor.device != device or not tensor.is_contiguous():
             raise GrammarError(f"{context}: {name} must be contiguous CUDA on {device}")
 
@@ -770,7 +781,7 @@ def a4_span2_gemm(
     if epilogue.numel() != 1 or epilogue.device != a_packed.device:
         raise GrammarError(
             "a4_span2_gemm: the epilogue is one fp32 value on the activation device")
-    epilogue = epilogue.to(torch.float32).reshape(1).contiguous()
+    epilogue = epilogue.to(torch.float32).reshape(1).resolve_neg()
     out = torch.empty((M, unit.rows), dtype=out_dtype, device=a_packed.device)
     grid = (max(1, -(-M // block_m)), unit.rows // block_n)
     with torch.cuda.device_of(a_packed):
@@ -848,8 +859,9 @@ def a4_span2_grouped_gemm(
         raise GrammarError(
             f"a4_span2_grouped_gemm: one epilogue per expert on the activation "
             f"device ({stack.experts} experts, got {epilogues.numel()})")
-    epilogues = epilogues.to(torch.float32).reshape(-1).contiguous()
+    epilogues = epilogues.to(torch.float32).reshape(-1).contiguous().resolve_neg()
     device = a_packed.device
+    require_physical(expert_offsets=expert_offsets, token_ids=token_ids)
     expert_offsets = expert_offsets.to(torch.int32).to(device).contiguous()
     token_ids = token_ids.to(torch.int32).to(device).contiguous()
     a_packed = _unit_dtype(a_packed, "a4_span2_grouped_gemm activation codes").contiguous()
@@ -904,6 +916,7 @@ def a4_decode_states_at(unit: A4Unit, ks: torch.Tensor, ps: torch.Tensor):
     _require_unit_tensor(unit, "a4_decode_states_at", unit.select.device)
     if ks.numel() != ps.numel():
         raise GrammarError("a4_decode_states_at takes one pair index per column index")
+    require_physical(ks=ks, ps=ps)
     ks = ks.to(torch.int32).contiguous()
     ps = ps.to(torch.int32).contiguous()
     n = int(ks.numel())
