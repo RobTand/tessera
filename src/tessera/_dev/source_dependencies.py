@@ -25,6 +25,7 @@ import ctypes
 import fcntl
 import hashlib
 import json
+import math
 import os.path
 import stat
 import subprocess
@@ -1288,7 +1289,8 @@ def pinned_binary(variable, pin_variable, environ=None):
     path, pin = environ.get(variable), environ.get(pin_variable)
     if path is None and pin is None:
         return None
-    if not path or not path.strip() or not os.path.isabs(path) or os.path.normpath(path) != path:
+    if (not path or not path.strip() or "\0" in path or not os.path.isabs(path)
+            or os.path.normpath(path) != path or path.startswith("//")):
         raise refused(f"{path!r} is not an absolute, normalized path")
     if pin is None or len(pin) != 64 or not set(pin) <= set("0123456789abcdef"):
         raise refused(f"{pin_variable}={pin!r} is not 64 lowercase hex digits")
@@ -1352,13 +1354,21 @@ def _sealed(content):
         writable = create(b"tessera-srcdeps-rs", _MFD_FLAGS)
         if writable < 0:
             raise OSError(ctypes.get_errno(), "memfd_create failed")
+    readable = -1
     try:
         with os.fdopen(writable, "wb", closefd=False) as copy:
             copy.write(content)
         fcntl.fcntl(writable, _F_ADD_SEALS, _SEALS)
-        return os.open(f"/proc/self/fd/{writable}", os.O_RDONLY)
+        readable = os.open(f"/proc/self/fd/{writable}", os.O_RDONLY)
     finally:
-        os.close(writable)
+        try:
+            os.close(writable)
+        except BaseException:
+            # An interrupt here must not leak the copy this call would have returned.
+            if readable >= 0:
+                os.close(readable)
+            raise
+    return readable
 
 
 def run_pinned(content, variable, arguments, stdin):
@@ -1375,9 +1385,10 @@ def run_pinned(content, variable, arguments, stdin):
 
 
 def strict_json(data, variable):
-    """*data* decoded as strict UTF-8 JSON: no duplicate key, no ``NaN``, no lone surrogate."""
+    """*data* decoded as strict UTF-8 JSON: no duplicate key, no number that is not finite, no lone surrogate."""
     try:
-        value = json.loads(data.decode("utf-8"), object_pairs_hook=_unique_keys, parse_constant=_no_constant)
+        value = json.loads(data.decode("utf-8"), object_pairs_hook=_unique_keys, parse_constant=_no_constant,
+                           parse_float=_finite)
         for text in _texts(value):
             text.encode("utf-8")  # a JSON-escaped lone surrogate decodes, but is no text
     except ValueError as error:  # UnicodeDecodeError, UnicodeEncodeError and JSONDecodeError all are
@@ -1424,6 +1435,14 @@ def _texts(value):
 
 def _no_constant(name):
     raise ValueError(f"{name} is not JSON")
+
+
+def _finite(text):
+    """A JSON number as a float; ``1e400`` overflows to infinity, which is no JSON value."""
+    number = float(text)
+    if not math.isfinite(number):
+        raise ValueError(f"{text} is not a finite number")
+    return number
 
 
 _FILE_KEYS = {"found", "unknown", "unplaced", "unnamed", "executes"}

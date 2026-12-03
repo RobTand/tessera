@@ -36,8 +36,9 @@ from pathlib import Path
 import pytest
 
 from tessera._dev.source_dependencies import (
-    _MAX_LINK_DEPTH, RUST_SCANNER, RUST_SCANNER_SHA256, FileScan, _from_reply, _python_scan, _rust_binary,
-    _rust_scan, _Scanner, _scan_facts, file_imports, scan_files)
+    _MAX_LINK_DEPTH, RUST_SCANNER, RUST_SCANNER_SHA256, FileScan, PinnedBinaryError, _from_reply, _python_scan,
+    _rust_binary, _rust_scan, _Scanner, _scan_facts, file_imports, pinned_binary, run_pinned, scan_files,
+    strict_json)
 
 #: A reader anchored with ``__file__``: its base does not depend on the process directory.
 _HERE = "from pathlib import Path\nHERE = Path(__file__).resolve().parent\n"
@@ -1800,3 +1801,48 @@ def test_a_failing_fstat_of_the_binary_raises_by_name(tmp_path, monkeypatch):
         patch.setattr(os, "fstat", failing_fstat)
         with pytest.raises(RuntimeError, match=RUST_SCANNER):
             scan_files(root, modules, spellings, ast.parse)
+
+
+def test_a_path_with_a_nul_is_refused_by_name():
+    # No directory component: the walk reaches the NUL itself, not a link such as /bin.
+    with pytest.raises(PinnedBinaryError, match=RUST_SCANNER):
+        pinned_binary(RUST_SCANNER, RUST_SCANNER_SHA256, {RUST_SCANNER: "/eng\0ine", RUST_SCANNER_SHA256: "a" * 64})
+
+
+@pytest.mark.parametrize("data", [b"[1e400]", b"[-1e400]", b'{"a": 1e999}'])
+def test_a_number_that_is_not_finite_is_no_json(data):
+    with pytest.raises(PinnedBinaryError, match="not a finite number"):
+        strict_json(data, RUST_SCANNER)
+
+
+def test_an_interrupt_while_the_writable_copy_closes_leaks_no_descriptor(monkeypatch):
+    """The read-only copy that _sealed would return is closed when closing the writable one is interrupted."""
+    import tessera._dev.source_dependencies as dependencies
+    real_open, real_close, real_create, opened, closes = os.open, os.close, os.memfd_create, {}, []
+
+    def recording_create(name, flags):
+        opened["writable"] = real_create(name, flags)
+        return opened["writable"]
+
+    def recording_open(name, flags, *args, **kwargs):
+        descriptor = real_open(name, flags, *args, **kwargs)
+        if str(name).startswith("/proc/self/fd/"):
+            opened["readable"] = descriptor
+        return descriptor
+
+    def interrupting_close(descriptor):
+        closes.append(descriptor)
+        real_close(descriptor)
+        if descriptor == opened.get("writable"):
+            raise KeyboardInterrupt
+    with monkeypatch.context() as patch:
+        patch.setattr(dependencies.os, "memfd_create", recording_create)
+        patch.setattr(os, "open", recording_open)
+        patch.setattr(os, "close", interrupting_close)
+        with pytest.raises(KeyboardInterrupt):
+            run_pinned(b"#!/bin/sh\ntrue\n", RUST_SCANNER, (), b"")
+    for descriptor in opened.values():
+        with pytest.raises(OSError) as closed:
+            os.fstat(descriptor)
+        assert closed.value.errno == errno.EBADF
+        assert closes.count(descriptor) == 1
