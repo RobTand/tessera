@@ -796,9 +796,10 @@ def test_the_dense_launch_table_is_the_launch_apply_makes(monkeypatch):
         # launch the FP8 route makes (attested since contract v47)
         # ...and, on the FP8 route, the decode-once prefill lane (contract
         # v56, tessera#931): default-off, resident only, experimental.
-        extra = ((module.DENSE_FUSED_MMA_E4M3_LAUNCH, module.DENSE_DECODE_ONCE_LAUNCH)
+        extra = ((module.DENSE_FUSED_MMA_E4M3_LAUNCH, module.DENSE_DECODE_ONCE_LAUNCH,
+                  module.DENSE_FUSED_T2_LAUNCH, module.DENSE_FUSED_MMA_E4M3_T2_LAUNCH)
                  if module is fp8_route else ())
-        decode_once = set()
+        resident_only = set()
         if module is fp8_route:
             assert module.DENSE_FUSED_MMA_E4M3_LAUNCH == (
                 FUSED_WINDOW_DENSE_SYMBOL, telemetry.DECODER_NATIVE_FUSED_WINDOW_DENSE_E4M3MMA)
@@ -806,7 +807,9 @@ def test_the_dense_launch_table_is_the_launch_apply_makes(monkeypatch):
             assert module.DENSE_DECODE_ONCE_LAUNCH == (
                 scheme.DECODE_ONCE_DENSE_SYMBOL, telemetry.DECODER_NATIVE_WINDOW_DECODE_ONCE_E4M3)
             assert module.DENSE_DECODE_ONCE_LAUNCH in scheme.EXPERIMENTAL_LAUNCHES
-            decode_once = {module.DENSE_DECODE_ONCE_LAUNCH}
+            resident_only = {module.DENSE_DECODE_ONCE_LAUNCH, module.DENSE_FUSED_T2_LAUNCH,
+                             module.DENSE_FUSED_MMA_E4M3_T2_LAUNCH}
+            assert resident_only <= scheme.EXPERIMENTAL_LAUNCHES
         assert module.DENSE_LAUNCHES == (module.DENSE_LAUNCH, module.DENSE_FUSED_LAUNCH, *extra)
         assert launch_pairs(route, structure=STRUCTURE_DENSE,
                             include_experimental=True) == set(module.DENSE_LAUNCHES), route
@@ -814,7 +817,7 @@ def test_the_dense_launch_table_is_the_launch_apply_makes(monkeypatch):
             for mode in ("resident", "streamed"):
                 assert launch_pairs(route, structure=STRUCTURE_DENSE, regime=regime,
                                     mode=mode, include_experimental=True) == set(
-                    module.DENSE_LAUNCHES) - (decode_once if mode == "streamed" else set()), (
+                    module.DENSE_LAUNCHES) - (resident_only if mode == "streamed" else set()), (
                     route, regime, mode)
 
     # ...and it BITES.  Put back a launch no ``apply`` makes -- the shape the

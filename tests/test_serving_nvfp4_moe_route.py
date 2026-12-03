@@ -22,7 +22,7 @@ from tessera.serving.scheme import validate_tessera_moe_scheme
 
 from window_lut_reference import prepare_reference, window_blob
 
-from serving_nvfp4_moe_route_support import _classes, _stack, EXPERTS, HIDDEN, INTER, PARTS, SHARDS
+from serving_nvfp4_moe_route_support import _classes, _layer, _load_wires, _stack, EXPERTS, HIDDEN, INTER, PARTS, SHARDS
 
 
 @pytest.fixture(scope="module")
@@ -31,41 +31,24 @@ def stack():
 
 
 @pytest.fixture
-def runtime(monkeypatch):
+def vllm_protocol(monkeypatch):
     """The abstract runtime interface only; never a quantized arithmetic spy."""
     names = ("vllm", "vllm.model_executor", "vllm.model_executor.layers",
-             "vllm.model_executor.layers.fused_moe",
-             "vllm.model_executor.layers.fused_moe.fused_moe_method_base",
-             "vllm.model_executor.utils")
+             "vllm.model_executor.layers.fused_moe")
     modules = {name: types.ModuleType(name) for name in names}
     for name, module in modules.items():
         monkeypatch.setitem(sys.modules, name, module)
 
-    class Base:
-        def __init__(self, moe):
-            self.moe = moe
+    from window_nvfp4_serving_support import install_moe_protocol
+    install_moe_protocol(monkeypatch)
 
-    modules[names[-2]].FusedMoEMethodBase = Base
-    modules[names[-1]].set_weight_attrs = lambda parameter, attrs: [
-        setattr(parameter, name, value) for name, value in attrs.items()]
+
+@pytest.fixture
+def runtime(vllm_protocol, monkeypatch):
     from tessera.serving import backend
     monkeypatch.setattr(backend, "require_platform_backs", lambda *args, **kwargs: None)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     monkeypatch.setattr(compact_prep, "prepare_window_lut_compact", prepare_reference)
-
-
-def _layer(tp_size=1, tp_rank=0):
-    layer = torch.nn.Module()
-    layer.moe_config = types.SimpleNamespace(
-        is_act_and_mul=True, experts_per_token=2,
-        moe_parallel_config=types.SimpleNamespace(
-            tp_size=tp_size, tp_rank=tp_rank, ep_size=1, use_ep=False, enable_eplb=False))
-    layer.activation = "silu"
-    layer.expert_map = None
-    layer.global_num_experts = EXPERTS
-    layer.apply_router_weight_on_input = False
-    layer.swiglu_limit = 10.0
-    return layer
 
 
 def _build(declared, layer, mode="resident"):
@@ -74,15 +57,7 @@ def _build(declared, layer, mode="resident"):
 
 def _load(method, layer, wires, *, omit=None):
     method.create_weights(layer, EXPERTS, HIDDEN, INTER // method._tp_size, torch.bfloat16)
-    for expert in reversed(range(EXPERTS)):
-        for shard in ("w3", "w2", "w1"):
-            if (expert, shard) == omit:
-                continue
-            parameter = layer.w2_wire if shard == "w2" else layer.w13_wire
-            parameter.weight_loader(parameter, torch.frombuffer(bytearray(wires[expert, shard]),
-                                                                 dtype=torch.uint8),
-                                    "wire", shard, expert)
-    return method.intake_axes()
+    return _load_wires(method, layer, wires, omit)
 
 
 @pytest.mark.parametrize("q256", [128 * rate for rate in range(1, 9)] + [448])
@@ -273,3 +248,30 @@ def test_plan_rate_guard_keeps_down_rate_independent():
     assert e2m1_expert_rate_reason([[896, 896, 512], [896, 896, 512]]) is None
     assert "one tile stride" in e2m1_expert_rate_reason([[896, 768, 512], [896, 768, 512]])
     assert "one schedule per stack" in e2m1_expert_rate_reason([[896, 896, 512], [896, 896, 896]])
+
+
+def test_t2_routed_admission(stack, runtime):
+    from tessera.metadata import NVFP4_T2
+    from tessera.serving.scheme import experimental_launch_pairs
+
+    wires, scheme, _ = stack
+    for invalid in ("unknown", "e4m3_per_row_unfloored_t2"):
+        with pytest.raises(ValueError, match=invalid):
+            _build(dict(scheme, activation_contract=invalid), _layer())
+    scheme = dict(scheme, activation_contract=NVFP4_T2)
+    with pytest.raises(ValueError, match="full-logical-K TP collective") as caught:
+        _build(scheme, _layer(tp_size=2))
+    assert NVFP4_T2 in str(caught.value)
+    with pytest.raises(ValueError, match="resident"):
+        _build(scheme, _layer(), mode="streamed")
+    layer = _layer()
+    method = _build(scheme, layer)
+    method.create_weights(layer, EXPERTS, HIDDEN, INTER, torch.bfloat16)
+    assert not set(dict(layer.named_parameters())) & {"w13_input_global_scale", "w2_input_global_scale"}
+    pair = ("tessera::routed_fused_window_e2m1_t2", "native_routed_fused_window_e2m1_t2")
+    for regime in ("decode", "batch"):
+        assert pair in experimental_launch_pairs(route.TESSERA_NVFP4, structure="routed_moe",
+                                                  regime=regime, mode="resident")
+    with pytest.raises(ValueError, match="sm_121") as caught:
+        _load_wires(method, layer, wires)
+    assert NVFP4_T2 in str(caught.value)

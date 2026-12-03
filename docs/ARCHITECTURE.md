@@ -630,6 +630,94 @@ It is not numerical, native or serving qualification; those `*_qualification_inh
 Derived (inherited) timing, and tables without v3 scoped semantics, publish `menu_admitted` false.
 Held, failed, unsupported and pending results keep their refusal status and carry no `menu_admitted` key.
 
+## Standalone Rust alphabet engine (tessera-alphabet-rs, #2238)
+
+`rust/crates/tessera-alphabet-rs` is a standalone crate (empty `[workspace]`, committed `Cargo.lock`, `sha2` the
+only dependency). It builds a cdylib with a C ABI. The reference stays in `alphabet.py`. It is the default, the
+fallback and the differential oracle.
+
+**Opt-in registration contract.** `alphabet` holds a process-wide engine slot, `_ENGINE`, which is `None` by
+default. Only `alphabet.set_alphabet_engine(engine)` sets it, and the function returns the engine it replaces.
+`alphabet.use_alphabet_engine(engine)` overrides the slot for one `with` body. A `ContextVar` holds the override, so
+each thread and each asyncio task sees only its own, and the reset token restores exactly what the body replaced.
+Both functions refuse, with `TypeError`, an object that is not `None` and does not answer every name in
+`alphabet.ENGINE_METHODS`. Each dispatch reads the active engine once. `alphabet` never
+imports `tessera._alphabet_rs`, and no other package module imports it either. The loader imports `alphabet`, so the
+dependency points down. `tessera.serving` reaches `alphabet` and the whole producer side, but it cannot reach the
+loader. A serving process therefore never maps the library, and `runtime_contract.json` does not change
+(`tests/test_serving_native_extensions.py` checks this). A producer, a benchmark or a test opts in explicitly:
+`_alphabet_rs.enable()` installs the engine process-wide, `use_alphabet_rs()` scopes it to a `with` body through
+`use_alphabet_engine`, and `load()` returns it without installing it. The library is named by `TESSERA_ALPHABET_RS`, and its SHA-256 by
+`TESSERA_ALPHABET_RS_SHA256`. Both can also be passed as arguments.
+
+**Load contract (fail closed, by field).** The path and the pin are both required, and they are validated before
+any file is opened:
+- the pin must be 64 lowercase hex digits;
+- both must be `str`;
+- the path must be absolute, with no leading `//`, no surrounding whitespace and no NUL byte;
+- the path must have no empty, `.` or `..` component.
+
+The loader opens every directory of the path with `O_DIRECTORY | O_NOFOLLOW`, and the leaf with
+`O_NOFOLLOW | O_NONBLOCK`. A symlink anywhere on the path is refused, and so is a FIFO at the leaf. The leaf must be
+a regular file (`S_ISREG`). Each descriptor is closed by its own `finally`, so an exception at any point,
+`KeyboardInterrupt` included, leaves none open. The loader reads and hashes the leaf once from that descriptor, and
+the digest must equal the pin. It writes those bytes to a `memfd` and seals it (`F_SEAL_SEAL`, `F_SEAL_SHRINK`,
+`F_SEAL_GROW`, `F_SEAL_WRITE`), then `dlopen`s `/proc/self/fd/<memfd>`. No file is written, so a `noexec` temp
+directory does not matter, and after the seal the checked bytes cannot be changed. The memfd is closed on any
+exception before the load returns. Otherwise the engine keeps it, in a cache that holds one engine per digest and
+never removes one. A lock guards the load. The loader refuses a library whose ABI version
+differs. It also refuses an interpreter whose `sum()` is not compensated (CPython older than 3.12).
+`tests/test_alphabet_rs_loader.py` covers each refusal without a built library.
+
+**FFI contract.** Every entry point checks every buffer before it makes a slice:
+- the pointer is not null and is aligned (`align_offset`);
+- the byte length is computed with a checked multiplication and stays at or below `isize::MAX`;
+- the end address is computed with a checked addition;
+- every output is disjoint from every input and from every other output.
+
+Outputs are written through `&mut [MaybeUninit<T>]`, so caller storage that is not initialized is never read or
+referenced as `T`. On the Python side, every integer argument must be an exact `int` that fits its C type
+(`size_t`, or `uint32_t` for the depth). Any other value, including a `bool`, is declined before ctypes can wrap
+it, and the reference runs. A buffer that fails a check returns `REFUSED`, and a panic returns `PANICKED`. No panic
+unwinds into Python.
+
+The engine owns the CPU-bound Stage-C work. That work was more than 90% of a forest build in the profile.
+- `GAUSSIAN_SOURCE` (the erf bisection) and `GROUP_SCALED_SOURCE`.
+- `_lloyd_levels`, and through it `lloyd_max_grid`.
+- The scalar `build_forest` body below the cap: the contiguous and mass-balanced candidates, the Lloyd routing of
+  `_partition_cost`, `_order_block` and the `_emitted_cost` choice.
+- `_build_forest_kd` for k-tuple grids.
+- The SHA-256 payload of `grid_digest`.
+
+Python keeps these items:
+- the grid objects and their validation, `value_order`, `tuple_grid` and the registry;
+- the `require_*` refusals and the registered-digest cache;
+- the tree-partition forest;
+- `AnchorForest` validation, `reachable`, `decode`, `alphabet_plane` and `descendant_plane`.
+
+The kept items are not on the hot path. On E4M3, `descendant_plane()` takes 17 µs per call and `AnchorForest`
+validation takes 52 µs. With the engine, the 17 forest builds of the benchmark take 1.0 s together. A ctypes
+round trip that marshals the codes in and out takes 3.6 µs. The plane refusals stay in their Python homes
+(AGENTS.md rule 4) in every case. No wire byte, plane layout or digest changes.
+
+**Parity contract.** The engine returns the reference's bits, or it refuses and the reference runs. It reproduces the
+compensated `sum()` of CPython 3.12 and later and `float_pow`'s special cases. It calls `erf`, `exp` and `pow` from the
+libm of the same process, and the exponent of `pow` is opaque to LLVM. It uses Python's first-extremum `min`/`max`,
+stable `<`-only sorts and `bisect_right`. It refuses an element that is not an exact `float`, a non-finite value, and
+any `x ** 2` that CPython could raise on (overflow or underflow). An opt-in that cannot load the pinned library
+raises. It never falls back silently.
+
+**Evidence.** `tests/test_alphabet_rs_parity.py` runs each case with the engine and with the reference, and compares
+type and bit pattern. It also asserts that the engine accepted every call. The cases are: every rung of every
+registered grid that has a forest body, the call shape of `linear_encoding`, 40 random seeds, k-tuple grids of
+arity 2 (both partitions) and 3, Lloyd fits, both sources, every registered digest and refused inputs. Without the
+library the file skips with that reason, so BuildBuddy proves only the fallback and the loader refusals. The engine population runs on Flux.
+Crate mutants (plain sum, left bisect, last-minimum ties, last-maximum axis, big-endian digest) fail the file.
+`pow(x, 2.0)` against `x * x`, and stable `<` against `total_cmp` sorting, show no difference on these inputs. The
+Python reference makes these choices, so the engine keeps them. Measured before and after:
+`docs/measurements/2026-12-02-tessera-alphabet-rs-benchmark.md`. Open items: nothing ships the cdylib yet. To make
+the engine available, a build or packaging step must provide the library and its pin, and a producer must opt in.
+
 ## Experimental multi-term NVFP4 projection
 
 `tessera.multi_term_nvfp4` packs one to four activation terms into a Blackwell 16-row MMA tile.
@@ -6970,7 +7058,8 @@ The compile identity includes the SHA-256 digest of the sorted mapping from chec
 A checkpoint that selects either T2 operator uses the vLLM quantization method
 `tessera_activation_v1`. T1-only checkpoints use `tessera`. vLLM registers both
 names with `TesseraConfig`. A reader registered only for `tessera` rejects a T2
-checkpoint. The current dense and routed builders refuse T2 execution by operator ID.
+checkpoint. The resident WINDOW NVFP4 methods accept the dynamic T2 ID on CUDA sm_121.
+The FP8 builders still refuse the FP8 T2 operator.
 
 Cached export verifies the same original weight and calibration identities for
 both choices. Changing only the activation contract reuses every dense
@@ -6982,7 +7071,7 @@ takes the static value from the calibrated donor or omits the dynamic sidecar.
 For the same weight layout, each dense rank keeps one FP32 weight multiplier per
 role and saves the shared 4-byte activation scale. Each routed rank keeps its
 weight globals and saves two FP32 activation scales plus three FP32 ratios per
-expert. These are layout prices. T2 device residency requires an execution owner.
+expert. The manifest prices the same tensors that the serving methods retain.
 
 Legacy FP8 computes its row scale over the K columns on each TP rank.
 Both T2 operators take a full logical K row and quantize its FP32 residual for term two.
@@ -6993,6 +7082,21 @@ FP8 returns E4M3FN codes and unfloored FP32 dequantization scales.
 `two_term_fp8.dequantize_e4m3_two_term` reconstructs the FP32 row for PACT's input error.
 Projection replay keeps both terms separate.
 
+The dense FP8 WINDOW route selects `e4m3_per_row_unfloored_t2` from resident checkpoint metadata.
+Each rank must see all input columns. An output-row shard can start inside the wire.
+The loader refuses input-column shards, decode-once prefill, and roles that the fused library cannot serve.
+The functional op `tessera::fused_window_dense_t2` quantizes one BF16 input for all roles.
+Both E4M3 libraries compile the same row quantizer source as the standalone extension.
+The native E4M3 MMA library reports `native_fused_window_dense_e4m3mma_t2`.
+The FP16 instruction library reports `native_fused_window_dense_t2`.
+
+Each 16-row MMA tile holds eight logical rows. Its two halves accumulate the high and low dots against the same weights.
+Split-K stores both FP32 dots and sums each in split order.
+The epilogue scales the high dot, adds the scaled residual with one FP32 FMA, and applies the weight scale before BF16 rounding.
+A finite zero residual contribution preserves the high product's signed zero.
+T1 and T2 retain the same weight tensors for a given library. The dense manifest omits the fused table, start flag, run pair and block descriptors.
+Both T2 launch pairs remain experimental pending served quality and throughput measurements.
+
 The normative NVFP4 T2 epilogue for two active terms is
 `__double2bfloat16(double(d0)*double(w)*(1.0/double(a0)) + double(d1)*double(w)*(1.0/double(a1)))`.
 Here `d0` and `d1` are term dots, `w` is the weight scale, and `a0` and `a1` are activation multipliers.
@@ -7002,16 +7106,33 @@ The `tessera.activation-quantizer.v3` block retains v2 static tables.
 Each T2 operator has one receipt per platform and backend, across images.
 CUDA receipts bind an `sm_<digits>` platform to the measured `compute_capability` and a CUDA operator.
 ROCm receipts bind a `gfx<hex>` platform to the measured `gcn_arch` and a ROCm operator.
+The ROCm FP8 T2 operator is `tessera.rdna_quant.e4m3_per_row_unfloored_t2_packed`.
+A ROCm v3 receipt can set both `generated.image` and `generated.vllm` to
+`null` when the platform's `serve_image` is `null` and every contract uses
+`row_terms_v1`. Each platform can have one bare-metal receipt. Image-backed
+receipts require an image digest and a vLLM version.
+For ROCm receipts, `generated.driver` records the `amdgpu` driver version or
+the host kernel release.
+`generated.generator_sha256` is the SHA-256 of
+`experiments/attest_activation_quantizer.py`. The measurement helpers are in
+`experiments/activation_row_terms.py` and `experiments/static_nvfp4_attestation.py`.
+The digest does not cover these modules.
+Use `verify --verdict-json PATH` to record the verification status, exit code,
+scope, vector count, matches, and differences. The status is `pass` for a
+match, `fail` for a mismatch, or `error` if verification cannot complete.
 The `row_terms_v1` vectors encode inputs as flat row-major four-digit BF16 words.
 Each term carries contiguous logical `codes_hex` and one eight-digit `row_scale_f32_bits` word per row.
 NVFP4 adds `group_scales_hex`. Each vector names the backend, op and SHA-256 of the loaded library.
 Verify with the retained library. Rebuilding in the same image can change the SHA-256.
 Order 2 retained its libraries under `/mnt/shared/flux-jobs/prismaquant-tessera-order2-cLYRKw81/extensions/`.
 Order 4 retained the v73 NVFP4 library under `/mnt/shared/flux-jobs/prismaquant-tessera-2189-MSrSyDaU/extensions/`.
+Contract v75 publishes bare-metal ROCm FP8 T2 (`e4m3_per_row_unfloored_t2`) receipts for `gfx1151` and `gfx1201`, and retained both compiled libraries under `/mnt/shared/flux-jobs/rocm-v3-attestation-20261202/libs/`.
 The generator publishes single rows, their ordered batch and the batch with padding at both ends.
 It also compares reversed, split and padded batches with the single-row outputs.
-A GB10 produced eight NVFP4 vectors and nine FP8 vectors. For the BF16 row starting
-with ±2⁻¹³³, the FP8 high scale has bits `00000092` and the first two codes are `7efe`.
+A GB10 produced eight NVFP4 vectors and nine FP8 vectors. The `gfx1151` and
+`gfx1201` captures each produced the same nine FP8 vectors, with bit-identical
+terms across all three devices. For the BF16 row starting with ±2⁻¹³³, the
+FP8 high scale has bits `00000092` and the first two codes are `7efe`.
 The low scale has bits `00000000` and the first two codes are `0080`.
 A device-vector receipt qualifies the quantizer at its measured scope. Serving cells require separate launch evidence.
 
@@ -7037,7 +7158,7 @@ The BF16, E4M3 and E2M1 SwiGLU clamps preserve NaN in either projection.
 The decoder reads the packed WINDOW words directly; no whole-weight stock
 tile or generic FP8/BF16 substitute exists on this route.
 
-Dense intake prepares `DenseE2M1Role` objects. The forward quantizes the
+Dense T1 intake prepares `DenseE2M1Role` objects. The forward quantizes the
 activation once, then calls `dense_forward_quantized` for each role.
 Dense preparation checks the column order within each rate run. Each role writes into its own output view, including empty batches.
 The roles retain separate LUTs and share one frozen four-byte activation global for quantization and all epilogue ratios.
@@ -7048,8 +7169,16 @@ multiple of 128; down rows are a multiple of 256. Gate/up must share a tile
 stride, but their column permutations can differ. Each projection has one
 expert stride; the down projection can use an independent rate.
 
-The WINDOW library also implements `e2m1_group16_ue4m3_dynamic_t2` for dense and routed weights.
-It quantizes each BF16 row twice, using its FP32 residual for the second term.
+The resident WINDOW routes select `e2m1_group16_ue4m3_dynamic_t2` from the checkpoint.
+Dense T2 quantizes the full input once and shares both terms across the module's roles.
+It emits `tessera::fused_window_dense_e2m1_t2` with decoder `native_fused_window_dense_e2m1_t2`.
+Routed T2 emits `tessera::routed_fused_window_e2m1_t2` with decoder `native_routed_fused_window_e2m1_t2`.
+Both methods require CUDA sm_121 and full logical K on each rank.
+Dense output-row cuts retain full K. Dense input-column cuts and routed TP down cuts require a cross-rank collective.
+The loader refuses those cuts. Contract v74 has no qualification cell for either T2 launch.
+
+The WINDOW library implements the T2 projections for dense and routed weights.
+Dense T2 serving quantizes BF16 rows with `tessera_multi_term_nvfp4` through `src/tessera/serving/nvfp4_quant.py`. Routed T2 serving uses the WINDOW quantizer in `routed_fused_e2m1.py`. Both use the FP32 residual for the second term.
 Each term has one FP32 multiplier per input row and one UE4M3 scale per 16 columns.
 The BF16 dense and routed wrappers compute the multipliers over the columns on their rank.
 A caller that quantizes over full logical K passes the same row multipliers to each rank with its slice of codes and group scales.

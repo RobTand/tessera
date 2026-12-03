@@ -9,24 +9,26 @@ torch = pytest.importorskip("torch", reason="the device quantizers require torch
 
 @cache
 def _width64(contract):
-    from experiments import attest_activation_quantizer as generator
+    from experiments.activation_row_terms import cuda_row_term_vectors
 
-    return generator.row_term_vectors(contract)
+    return cuda_row_term_vectors(contract)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip is not None, reason="requires an NVIDIA CUDA device")
-@pytest.mark.parametrize("contract,source,digest", [
-    ("e2m1_group16_ue4m3_dynamic_t2", "multi_term_nvfp4.cu",
-     "3c345d38703fd8965d8bb98dd63dd1944c71307c26fe2856de831de319e38292"),
-    ("e4m3_per_row_unfloored_t2", "two_term_fp8_quant.cu",
-     "bba0afed7a28bdd7178aa5704b4d125de466351ee1ad6197ff603d1018caec67"),
+@pytest.mark.parametrize("contract,sources", [
+    ("e2m1_group16_ue4m3_dynamic_t2", {
+        "multi_term_nvfp4.cu": "3c345d38703fd8965d8bb98dd63dd1944c71307c26fe2856de831de319e38292"}),
+    ("e4m3_per_row_unfloored_t2", {
+        "two_term_fp8_quant.cu": "abf20a1d8d80bb3e0c0df3dfca15b0210c051df00a40ea4c64eb5c2014375819",
+        "two_term_fp8_quant.cuh": "d7e2781c4397bbabbd5d918629a678ff32b6e39925b04a5a708911121bfcea72"}),
 ])
-def test_gb10_reproduces_packaged_row_terms(contract, source, digest):
+def test_gb10_reproduces_packaged_row_terms(contract, sources):
     from tessera.serving.contract import contract_path, load_serving_contract
 
     if torch.cuda.get_device_capability() != (12, 1):
         pytest.skip("requires the SM121 packaged row-term receipt")
-    assert hashlib.sha256(contract_path().parent.joinpath("csrc", source).read_bytes()).hexdigest() == digest
+    for source, digest in sources.items():
+        assert hashlib.sha256(contract_path().parent.joinpath("csrc", source).read_bytes()).hexdigest() == digest
     entries = load_serving_contract()["activation_quantizers"]["platforms"]["sm_121"]
     [published] = [e["contracts"][contract]["vectors"] for e in entries if contract in e["contracts"]]
     for live, expected in zip(_width64(contract), published, strict=True):
@@ -39,11 +41,11 @@ def test_gb10_reproduces_packaged_row_terms(contract, source, digest):
 @pytest.mark.parametrize("contract", ["e2m1_group16_ue4m3_dynamic_t2", "e4m3_per_row_unfloored_t2"])
 @pytest.mark.parametrize("width", [64, 1024, 1792, 2048, 4096])
 def test_native_row_terms_batch_invariance(contract, width):
-    from experiments import attest_activation_quantizer as generator
+    from experiments.activation_row_terms import cuda_row_term_vectors
 
     if contract.startswith("e2m1") and torch.cuda.get_device_capability() not in ((12, 0), (12, 1)):
         pytest.skip("NVFP4 requires SM120 or SM121")
-    vectors = _width64(contract) if width == 64 else generator.row_term_vectors(contract, width)
+    vectors = _width64(contract) if width == 64 else cuda_row_term_vectors(contract, width)
     singles = {v["id"]: v["terms"] for v in vectors if v["shape"] == [1, width]}
     narrow = {v["id"]: v["terms"] for v in _width64(contract) if v["shape"][0] == 1}
     assert singles.keys() == narrow.keys()

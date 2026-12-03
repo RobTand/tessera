@@ -18,6 +18,17 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "_alphabet_rs",
+    srcs = [
+        "_alphabet_rs.py",
+    ],
+    deps = [
+        ":__init__",
+        ":alphabet",
+    ],
+)
+
+ts_py_library(
     name = "_dev/__init__",
     srcs = [
         "_dev/__init__.py",
@@ -959,7 +970,7 @@ ts_py_library(
         ":__init__",
         ":alphabet",
         ":serving/__init__",
-        ":serving/stock_nvfp4_native",
+        ":serving/nvfp4_quant",
     ],
 )
 
@@ -1274,6 +1285,7 @@ ts_py_library(
     ],
     data = [
         "serving/csrc/routed_fused_window.cu",
+        "serving/csrc/two_term_fp8_quant.cuh",
     ],
     deps = [
         ":__init__",
@@ -1310,6 +1322,7 @@ ts_py_library(
         ":routed_class_dispatch",
         ":routed_fused",
         ":serving/__init__",
+        ":serving/dispatch_spec",
         ":serving/residency",
         ":serving/scheme",
         ":serving/telemetry",
@@ -1615,6 +1628,7 @@ ts_py_library(
         "serving/csrc/mla_prefill_mg.cu",
         "serving/csrc/multi_term_nvfp4.cu",
         "serving/csrc/routed_fused_window.cu",
+        "serving/csrc/two_term_fp8_quant.cuh",
         "serving/csrc/window_gemv.cu",
         "serving/fp8_gemv.py",
         "serving/mhc_fusion.py",
@@ -1717,6 +1731,7 @@ ts_py_library(
         "serving/csrc/mla_prefill_mg.cu",
         "serving/csrc/multi_term_nvfp4.cu",
         "serving/csrc/routed_fused_window.cu",
+        "serving/csrc/two_term_fp8_quant.cuh",
         "serving/csrc/window_gemv.cu",
     ],
     deps = [
@@ -2047,6 +2062,7 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
+        ":metadata",
         ":serving/__init__",
         ":serving/backend",
         ":serving/ext",
@@ -2092,10 +2108,24 @@ ts_py_library(
         ":serving/census",
         ":serving/contract",
         ":serving/moe_route",
+        ":serving/native_ops",
         ":serving/residency",
         ":serving/scheme",
         ":serving/telemetry",
         ":window_gemm_grouped",
+    ],
+)
+
+ts_py_library(
+    name = "serving/nvfp4_quant",
+    srcs = [
+        "serving/nvfp4_quant.py",
+    ],
+    deps = [
+        ":__init__",
+        ":serving/__init__",
+        ":serving/backend",
+        ":serving/ext",
     ],
 )
 
@@ -2111,7 +2141,9 @@ ts_py_library(
         ":routed_fused_e2m1",
         ":serving/__init__",
         ":serving/census",
+        ":serving/dispatch_spec",
         ":serving/native_ops",
+        ":serving/nvfp4_quant",
         ":serving/residency",
         ":serving/scheme",
         ":serving/sharding",
@@ -2244,8 +2276,8 @@ ts_py_library(
     deps = [
         ":__init__",
         ":serving/__init__",
-        ":serving/backend",
         ":serving/ext",
+        ":serving/nvfp4_quant",
     ],
 )
 
@@ -2275,6 +2307,7 @@ ts_py_library(
         ":metadata",
         ":serving/__init__",
         ":serving/backend",
+        ":serving/dispatch_spec",
         ":serving/flags",
         ":serving/scheme",
         ":serving/source_identity",
@@ -2527,6 +2560,7 @@ ts_py_library(
     ],
     data = [
         "serving/csrc/two_term_fp8_quant.cu",
+        "serving/csrc/two_term_fp8_quant.cuh",
     ],
     deps = [
         ":__init__",
