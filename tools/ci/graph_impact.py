@@ -398,15 +398,10 @@ def promoted_sources(base, head, structural_added=None, *, non_production_source
         for source in _walk([target], internal):
             entry_importers.setdefault(source, set()).update(importers)
 
-    rev_base = _adjacency(base_edges, reverse=True)
     base_reach = {t: set(base['reach'][t]) for t in base['reach'].keys() & head['reach'].keys()}
     promoted = {}
     for source, package, gained in _peer_matches(base, head, entry_importers):
-        if not gained:
-            continue
-        ancestors = set(_walk(entry_importers[source], rev_base))
-        sources = ancestors & base['loc'].keys()
-        if all(t in ancestors or not sources.isdisjoint(base_reach[t]) for t in gained):
+        if gained and all(not entry_importers[source].isdisjoint(base_reach[t]) for t in gained):
             promoted[source] = package
     return promoted
 
