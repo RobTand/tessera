@@ -30,7 +30,7 @@ import math
 import os.path
 import stat
 import subprocess
-from collections import defaultdict, namedtuple
+from collections import defaultdict, deque, namedtuple
 from contextlib import ExitStack, contextmanager
 from functools import cache
 from pathlib import Path, PurePath
@@ -1301,11 +1301,12 @@ def pinned_binary(variable, pin_variable, environ=None):
         # Each descriptor is owned from the statement that opens it, and the stack
         # closes each once, the file first, whatever interrupts a close.
         with ExitStack() as stack:
-            directory = _owned(stack, os.open("/", os.O_RDONLY | os.O_DIRECTORY))
+            directory = _open_owned(stack, os.open, "/", os.O_RDONLY | os.O_DIRECTORY)
             for part in directories:
-                directory = _owned(stack, os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
-                                                  dir_fd=directory))
-            descriptor = _owned(stack, os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory))
+                directory = _open_owned(stack, os.open, part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                                        dir_fd=directory)
+            descriptor = _open_owned(stack, os.open, name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                                     dir_fd=directory)
             status = os.fstat(descriptor)
             if not stat.S_ISREG(status.st_mode):
                 raise refused(f"{path} is not a regular file")
@@ -1320,10 +1321,20 @@ def pinned_binary(variable, pin_variable, environ=None):
     return content
 
 
-def _owned(stack, descriptor):
-    """*descriptor*, closed exactly once when *stack* closes."""
-    stack.callback(os.close, descriptor)
-    return descriptor
+def _open_owned(stack, opener, *args, **kwargs):
+    """The descriptor ``opener(*args, **kwargs)`` returns, closed exactly once when *stack* closes.
+
+    *opener* is a C function (``os.open``, ``memfd_create``). The close is
+    registered before the call, and the call's result enters the list that
+    close reads in the same statement, so no line of Python runs between
+    the descriptor's creation and its ownership. The close itself runs in C:
+    an interrupt cannot stop it between two lines. A negative result (a failed
+    ctypes call) is never closed.
+    """
+    held = []
+    stack.callback(deque, map(os.close, filter((0).__le__, held)), 0)
+    held.append(opener(*args, **kwargs))
+    return held[0]
 
 
 def _execute_bit(status):
@@ -1340,25 +1351,30 @@ _MFD_FLAGS = 0x1 | 0x2 | _MFD_EXEC  # MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_EXEC
 _F_ADD_SEALS, _SEALS = 1033, 0x1 | 0x2 | 0x4 | 0x8  # F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE
 
 
-def _memfd(flags):
+def _owned_memfd(stack):
+    """A new executable memfd that *stack* owns.
+
+    Before Linux 6.3, memfd_create refuses MFD_EXEC with EINVAL, and every
+    memfd is executable: the call is retried without the flag on EINVAL only.
+    """
     if hasattr(os, "memfd_create"):
-        return os.memfd_create("tessera-pinned-binary", flags)
-    create = ctypes.CDLL(None, use_errno=True).memfd_create
-    create.argtypes, create.restype = (ctypes.c_char_p, ctypes.c_uint), ctypes.c_int
-    descriptor = create(b"tessera-pinned-binary", flags)
-    if descriptor < 0:
-        raise OSError(ctypes.get_errno(), "memfd_create failed")
-    return descriptor
-
-
-def _executable_memfd():
-    try:
-        return _memfd(_MFD_FLAGS)
-    except OSError as error:
-        # Before Linux 6.3 MFD_EXEC is unknown (EINVAL), and every memfd is executable.
-        if error.errno != errno.EINVAL:
-            raise
-        return _memfd(_MFD_FLAGS & ~_MFD_EXEC)
+        create, name = os.memfd_create, "tessera-pinned-binary"
+    else:
+        create, name = ctypes.CDLL(None, use_errno=True).memfd_create, b"tessera-pinned-binary"
+        create.argtypes, create.restype = (ctypes.c_char_p, ctypes.c_uint), ctypes.c_int
+    for flags in (_MFD_FLAGS, _MFD_FLAGS & ~_MFD_EXEC):
+        try:
+            descriptor = _open_owned(stack, create, name, flags)
+        except OSError as error:
+            if error.errno != errno.EINVAL or not flags & _MFD_EXEC:
+                raise
+            continue
+        if descriptor >= 0:
+            return descriptor
+        failure = ctypes.get_errno()
+        if failure != errno.EINVAL or not flags & _MFD_EXEC:
+            raise OSError(failure, f"memfd_create failed: {os.strerror(failure)}")
+    raise OSError(errno.EINVAL, "memfd_create failed")
 
 
 @contextmanager
@@ -1372,11 +1388,11 @@ def _sealed(content):
     """
     with ExitStack() as stack:
         with ExitStack() as writing:
-            writable = _owned(writing, _executable_memfd())
+            writable = _owned_memfd(writing)
             with os.fdopen(writable, "wb", closefd=False) as copy:
                 copy.write(content)
             fcntl.fcntl(writable, _F_ADD_SEALS, _SEALS)
-            readable = _owned(stack, os.open(f"/proc/self/fd/{writable}", os.O_RDONLY))
+            readable = _open_owned(stack, os.open, f"/proc/self/fd/{writable}", os.O_RDONLY)
         yield readable
 
 

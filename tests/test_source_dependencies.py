@@ -1881,64 +1881,88 @@ def test_a_root_that_cannot_be_opened_raises_by_name(tmp_path, monkeypatch):
         pinned_binary(RUST_SCANNER, RUST_SCANNER_SHA256, environ)
 
 
-def _lines(code):
-    """The lines of *code* a line trace can stop at, its def line excluded."""
-    import dis
-    return sorted({line for _, line in dis.findlinestarts(code) if line and line > code.co_firstlineno})
+def _open_descriptors():
+    """The descriptors this process holds, probed with fstat (no listing of /proc)."""
+    held = set()
+    for descriptor in range(1024):
+        try:
+            os.fstat(descriptor)
+        except OSError as error:
+            assert error.errno == errno.EBADF
+            continue
+        held.add(descriptor)
+    return held
 
 
-def _interrupting_trace(code, line):
-    """A trace that raises KeyboardInterrupt when *code* reaches *line*, as a signal there would."""
+def _module_lines(call):
+    """Every (code, line) of source_dependencies.py that *call* runs, in order, each once."""
+    import sys
+    import tessera._dev.source_dependencies as dependencies
+    module, hits = dependencies.__file__, {}
+
     def local(frame, event, arg):
-        if event == "line" and frame.f_lineno == line:
+        if event == "line":
+            hits.setdefault((frame.f_code, frame.f_lineno))
+        return local
+    previous = sys.gettrace()
+    sys.settrace(lambda frame, event, arg: local if frame.f_code.co_filename == module else None)
+    try:
+        call()
+    finally:
+        sys.settrace(previous)
+    return list(hits)
+
+
+def _interrupting_trace(target):
+    """A trace that raises KeyboardInterrupt once, the first time *target* (code, line) runs."""
+    fired = []
+
+    def local(frame, event, arg):
+        if event == "line" and not fired and (frame.f_code, frame.f_lineno) == target:
+            fired.append(True)
             raise KeyboardInterrupt
         return local
-    return lambda frame, event, arg: local if frame.f_code is code else None
+    return lambda frame, event, arg: local if frame.f_code is target[0] else None
 
 
-def _interrupt_everywhere(monkeypatch, code, call):
-    """Interrupt *call* at each line of *code*; every descriptor it opened is closed exactly once."""
+def _interrupt_everywhere(monkeypatch, call):
+    """Interrupt *call* once at each line it runs in source_dependencies.py, in every frame:
+    each time, every descriptor it opened is closed, and none is closed twice."""
     import sys
-    real_open, real_close, real_create, real_fstat = os.open, os.close, os.memfd_create, os.fstat
-    opened, closes = [], []
+    real_close, closes = os.close, []
 
-    def recording(descriptor):
-        opened.append(descriptor)
-        return descriptor
-    monkeypatch.setattr(os, "open", lambda *args, **kwargs: recording(real_open(*args, **kwargs)))
-    monkeypatch.setattr(os, "memfd_create", lambda *args: recording(real_create(*args)))
-    monkeypatch.setattr(os, "close", lambda descriptor: (closes.append(descriptor), real_close(descriptor))[1])
-    interrupted = 0
-    for line in _lines(code):
-        opened.clear()
+    def recording_close(descriptor):
+        closes.append(descriptor)
+        real_close(descriptor)
+    monkeypatch.setattr(os, "close", recording_close)
+    targets = _module_lines(call)
+    assert targets, "the call ran no line of source_dependencies.py"
+    for target in targets:
+        before, interrupted = _open_descriptors(), False
         closes.clear()
         previous = sys.gettrace()
-        sys.settrace(_interrupting_trace(code, line))
+        sys.settrace(_interrupting_trace(target))
         try:
             call()
         except KeyboardInterrupt:
-            interrupted += 1
+            interrupted = True
         finally:
             sys.settrace(previous)
-        for descriptor in opened:
-            assert closes.count(descriptor) == 1, (line, descriptor, closes)
-            with pytest.raises(OSError) as closed:
-                real_fstat(descriptor)
-            assert closed.value.errno == errno.EBADF, (line, descriptor)
-    assert interrupted, "no line of the function was reached"
+        where = f"{target[0].co_name}:{target[1]}"
+        assert interrupted, where
+        assert _open_descriptors() == before, where
+        assert len(closes) == len(set(closes)), (where, closes)
 
 
 def test_an_interrupt_at_any_line_of_the_loader_leaks_no_descriptor(tmp_path, monkeypatch):
     environ = _pinned_stub(tmp_path)
-    _interrupt_everywhere(monkeypatch, pinned_binary.__code__,
-                          lambda: pinned_binary(RUST_SCANNER, RUST_SCANNER_SHA256, environ))
+    _interrupt_everywhere(monkeypatch, lambda: pinned_binary(RUST_SCANNER, RUST_SCANNER_SHA256, environ))
 
 
-@pytest.mark.parametrize("function", ["_sealed", "run_pinned"])
-def test_an_interrupt_at_any_line_of_the_sealed_run_leaks_no_descriptor(monkeypatch, function):
+@pytest.mark.parametrize("memfd", ["os.memfd_create", "ctypes memfd_create"])
+def test_an_interrupt_at_any_line_of_the_sealed_run_leaks_no_descriptor(monkeypatch, memfd):
     import subprocess
-    import tessera._dev.source_dependencies as dependencies
     monkeypatch.setattr(subprocess, "run", lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0, b"", b""))
-    code = getattr(dependencies, function)
-    code = getattr(code, "__wrapped__", code).__code__
-    _interrupt_everywhere(monkeypatch, code, lambda: run_pinned(b"#!/bin/sh\ntrue\n", RUST_SCANNER, (), b""))
+    if memfd.startswith("ctypes"):
+        monkeypatch.delattr(os, "memfd_create")
+    _interrupt_everywhere(monkeypatch, lambda: run_pinned(b"#!/bin/sh\ntrue\n", RUST_SCANNER, (), b""))
