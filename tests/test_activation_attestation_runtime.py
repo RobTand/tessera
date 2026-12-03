@@ -63,3 +63,33 @@ def test_the_generated_table_passes_the_packaged_grammar(emitted):
     validate_activation_quantizers(fresh, platforms=platforms,
                                    cell_contracts=served,
                                    require_image=require_runtime_image)
+
+
+def test_the_runtime_matches_vllm_sm121_nan_probes():
+    """Confirm pinned vLLM scaled_fp4_quant reproduces the shared NaN/Inf contract."""
+    import struct
+    from _nvfp4_nan_probes import VLLM_SM121_NAN_PROBES, bf16_hex_to_fp16_bits
+    from static_nvfp4_attestation import ROW_TILE, _decode
+    from tessera.serving import native_ops
+
+    if not torch.cuda.is_available():
+        pytest.fail("the serve image is present but this process has no CUDA device")
+    native_ops._load_native_ops("nvfp4 nan parity probe")
+    assert native_ops.has_fp4_quant()
+
+    for scale_hex in sorted({v["global_scale"] for v in VLLM_SM121_NAN_PROBES}):
+        rows = [v for v in VLLM_SM121_NAN_PROBES if v["global_scale"] == scale_hex]
+        g_val = struct.unpack(">f", bytes.fromhex(scale_hex[2:]))[0]
+        g = torch.tensor([g_val], dtype=torch.float32, device="cuda")
+        for dtype, encode in (
+            (torch.bfloat16, lambda items: [int(tok, 16) for tok in items]),
+            (torch.float16, lambda items: [bf16_hex_to_fp16_bits(tok) for tok in items]),
+        ):
+            raw = [encode(v["input"]) for v in rows]
+            padded = raw + [raw[0]] * (-len(raw) % ROW_TILE)
+            x = torch.tensor(padded, dtype=torch.uint16, device="cuda").view(dtype).contiguous()
+            packed, blocked = native_ops.native_fp4_quant(x, g)
+            codes, stored = _decode(packed, blocked, x.shape[0], x.shape[1])
+            for idx, v in enumerate(rows):
+                assert stored[idx] == [v["stored_scale"]], (v["id"], dtype)
+                assert codes[idx] == v["codes"], (v["id"], dtype)

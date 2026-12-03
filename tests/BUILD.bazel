@@ -38,6 +38,13 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "_nvfp4_nan_probes",
+    srcs = [
+        "_nvfp4_nan_probes.py",
+    ],
+)
+
+ts_py_library(
     name = "_nvfp4_stock",
     srcs = [
         "_nvfp4_stock.py",
@@ -1379,6 +1386,8 @@ ts_py_library(
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/activation_attestation",
         "//src/tessera:serving/contract",
+        "//src/tessera:serving/native_ops",
+        ":_nvfp4_nan_probes",
     ],
 )
 
@@ -2677,6 +2686,7 @@ ts_py_library(
         "_endpoint_fixture.py",
         "_endpoint_runtime_fixture.py",
         "_jit_output_check.py",
+        "_nvfp4_nan_probes.py",
         "_nvfp4_stock.py",
         "_rdna_quant_build.py",
         "_rdna_quant_sources.py",
@@ -11272,6 +11282,7 @@ ts_py_library(
         "_endpoint_fixture.py",
         "_endpoint_runtime_fixture.py",
         "_jit_output_check.py",
+        "_nvfp4_nan_probes.py",
         "_nvfp4_stock.py",
         "_rdna_quant_build.py",
         "_rdna_quant_sources.py",
@@ -18224,6 +18235,7 @@ ts_py_library(
         "//src/tessera:alphabet",
         "//src/tessera:fp8",
         "//src/tessera:rdna_quant",
+        ":_nvfp4_nan_probes",
         ":_rdna_quant_build",
     ],
 )

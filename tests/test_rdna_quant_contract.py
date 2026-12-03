@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from _nvfp4_nan_probes import VLLM_SM121_NAN_PROBES, bf16_hex_to_fp16_bits
 from _rdna_quant_build import host_primitives
 
 from tessera.alphabet import E2M1_VALUES
@@ -42,6 +43,16 @@ def test_host_primitives_match_codebooks_and_published_groups(host_primitives):
         assert e4m3fn_decode(nibble_byte) == nibble
         assert nibble_byte >> 7 == (b >> 3) & 1
     for vector, result in zip(vectors, rows[256:]):
+        assert result == [vector["stored_scale"], *vector["codes"]], vector["id"]
+
+
+def test_host_primitives_match_vllm_sm121_nan_probes(host_primitives):
+    inputs = "\n".join(" ".join([v["global_scale"], *v["input"]]) for v in VLLM_SM121_NAN_PROBES)
+    run = subprocess.run([str(host_primitives), "--dump"], input=inputs, capture_output=True, text=True)
+    assert run.returncode == 0, run.stderr
+    rows = [list(map(int, line.split())) for line in run.stdout.splitlines()]
+    assert len(rows) == 256 + len(VLLM_SM121_NAN_PROBES)
+    for vector, result in zip(VLLM_SM121_NAN_PROBES, rows[256:]):
         assert result == [vector["stored_scale"], *vector["codes"]], vector["id"]
 
 
@@ -149,6 +160,18 @@ def test_python_quantizers_on_rdna_device():
             assert s.tolist() == [[v["stored_scale"]]], v["id"]
             nibbles = v["codes"]
             assert q.tolist() == [[lo | hi << 4 for lo, hi in zip(nibbles[::2], nibbles[1::2])]], v["id"]
+        for v in VLLM_SM121_NAN_PROBES:
+            g = struct.unpack(">f", bytes.fromhex(v["global_scale"][2:]))[0]
+            nibbles = v["codes"]
+            want_q = [[lo | hi << 4 for lo, hi in zip(nibbles[::2], nibbles[1::2])]]
+            for dtype, raw in (
+                (torch.bfloat16, [int(s, 16) for s in v["input"]]),
+                (torch.float16, [bf16_hex_to_fp16_bits(s) for s in v["input"]]),
+            ):
+                x = torch.tensor(raw, dtype=torch.uint16).view(dtype)
+                q, s = e2m1_group16_ue4m3_static(x.reshape(1, 16).cuda(), g)
+                assert s.tolist() == [[v["stored_scale"]]], (v["id"], dtype)
+                assert q.tolist() == want_q, (v["id"], dtype)
         x = torch.empty((2, 16), device="cuda", dtype=torch.float16)
         for invalid in (x.t(), x.flatten(), x.float()):
             with pytest.raises(RuntimeError, match="contiguous|dtype"):
@@ -195,19 +218,26 @@ def test_vector_quantizers_match_all_bf16_encodings_and_row_edges(record_propert
             return
         g = 1.75
         groups = a.reshape(*a.shape[:1], -1, 16)
-        level = (groups.abs().amax(-1).double() / 6).float().mul(g).nan_to_num(nan=0.).clamp(0, 448)
-        sb = level.to(torch.float8_e4m3fn)
-        step = (sb.float().double() / g).float().unsqueeze(-1)
+        non_nan = groups.abs().masked_fill(groups.isnan(), -1.0).amax(-1)
+        all_nan = groups.isnan().all(-1)
+        level = (non_nan.double() / 6).float().mul(g).clamp(0, 448)
+        sb_u8 = torch.where(
+            all_nan,
+            torch.tensor(0x7F, dtype=torch.uint8),
+            level.to(torch.float8_e4m3fn).view(torch.uint8),
+        )
+        step = (sb_u8.view(torch.float8_e4m3fn).float().double() / g).float().unsqueeze(-1)
         magnitude = (groups.double() / step.double()).float().abs()
         midpoints = (.25, .75, 1.25, 1.75, 2.5, 3.5, 5.)
         n = sum((magnitude.ge(mid) if i % 2 else magnitude.gt(mid)).byte() for i, mid in enumerate(midpoints))
         n = torch.where(step == 0, 0, n) | (groups.signbit().byte() << 3)
+        n = torch.where(groups.isnan() | all_nan.unsqueeze(-1), torch.tensor(7, dtype=torch.uint8), n)
         want = (n[..., ::2] | (n[..., 1::2] << 4)).reshape(a.shape[0], -1)
         for source in (x, scalar):
             packed, scales = e2m1_group16_ue4m3_static(source, g)
             record(packed)
             record(scales)
-            assert torch.equal(sb.view(torch.uint8), scales.cpu())
+            assert torch.equal(sb_u8, scales.cpu())
             assert torch.equal(want, packed.cpu())
 
     def on_device(cpu):
