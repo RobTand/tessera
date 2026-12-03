@@ -26,7 +26,9 @@ def _tensor(x, shape, dtype, device, name):
 
 
 def _resolve_neg(tensors):
-    return tuple(t.resolve_neg() for t in tensors)
+    from .rdna_quant import _resolve_neg as resolve_tensor
+
+    return tuple(resolve_tensor(t) for t in tensors)
 
 
 def _check_indices(w, tiles, projections, groups):
@@ -130,7 +132,10 @@ def _forward(wire, a_codes, a_scales, projections, routing, input_global, limit,
     rows, device = a_codes.size(0), wire.words.device
     _tensor(a_codes, (rows, 8*g), torch.uint8, device, "activation codes")
     if a_scales.dtype == torch.float8_e4m3fn:
-        a_scales = a_scales.resolve_neg().view(torch.uint8)
+        from .rdna_quant import _resolve_neg as resolve_tensor
+
+        _tensor(a_scales, (rows, g), torch.float8_e4m3fn, device, "activation scales")
+        a_scales = resolve_tensor(a_scales).view(torch.uint8)
     _tensor(a_scales, (rows, g), torch.uint8, device, "activation scales")
     top, routes, bm, args = 1, rows, 0, []
     if routing is not None:
@@ -159,8 +164,10 @@ def _forward(wire, a_codes, a_scales, projections, routing, input_global, limit,
     else:
         shape = (routes // top if sum_tokens else routes, wire.rows)
         if shared is not None:
+            from .rdna_quant import _resolve_neg as resolve_tensor
+
             _tensor(shared, shape, torch.bfloat16, device, "shared")
-            shared = shared.resolve_neg()
+            shared = resolve_tensor(shared)
         out = a_codes.new_empty(shape, dtype=torch.bfloat16)
     _extension(a_codes).run(_resolve_neg(wire.planes()), _resolve_neg((a_codes, a_scales)), _resolve_neg(args),
                             out, wire.rows, wire.window_bits, top, inf if limit is None else limit, gs, bm, scales,
@@ -215,8 +222,10 @@ def token_sum(routed, top_k, *, shared=None):
     shape = (routed.size(0) // top_k, routed.size(1))
     if shared is not None:
         _tensor(shared, shape, torch.bfloat16, routed.device, "shared")
+    from .rdna_quant import _resolve_neg as resolve_tensor
+
     out = routed.new_empty(shape)
-    _extension(routed).reduce(routed.resolve_neg(), () if shared is None else (shared.resolve_neg(),), out, top_k)
+    _extension(routed).reduce(resolve_tensor(routed), () if shared is None else (resolve_tensor(shared),), out, top_k)
     return out
 
 

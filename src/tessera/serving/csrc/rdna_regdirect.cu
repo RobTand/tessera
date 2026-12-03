@@ -638,8 +638,10 @@ using namespace tessera::rdna::regdirect;
 using Tensors = std::vector<at::Tensor>;
 
 void require_planes(const Tensors& planes, const at::Tensor& out) {
-    for (const auto& t : planes)
+    for (const auto& t : planes) {
+        TORCH_CHECK(!t.is_neg(), "RDNA planes must not be lazy negative views");
         TORCH_CHECK(t.device() == out.device() && t.is_contiguous(), "RDNA planes must be contiguous on ", out.device());
+    }
 }
 
 // A contiguous tensor view can start partway through a storage word.
@@ -672,6 +674,7 @@ DeviceLimits& device_limits(int device) {
 void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at::Tensor out,
          int rows, int window, int top_k, int a_mode, float limit, int routed_bm) {
     TORCH_CHECK(out.is_cuda() && out.is_contiguous(), "RDNA requires contiguous ROCm output");
+    TORCH_CHECK(!out.is_neg(), "RDNA output must not be a lazy negative view");
     const c10::DeviceGuard guard(out.device());
     auto& limits = device_limits(out.device().index());
     require_planes(wire, out); require_planes(inputs, out); require_planes(routing, out);
@@ -760,6 +763,7 @@ void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at:
 void reduce(const at::Tensor& routed, const Tensors& shared, at::Tensor out, int top_k) {
     TORCH_CHECK(out.is_cuda() && out.is_contiguous() && out.dim() == 2 && top_k > 0 &&
                 out.size(0) <= INT32_MAX && out.size(1) <= INT32_MAX, "invalid RDNA sum output");
+    TORCH_CHECK(!out.is_neg(), "RDNA sum output must not be a lazy negative view");
     const c10::DeviceGuard guard(out.device());
     require_planes({routed}, out); require_planes(shared, out);
     TORCH_CHECK(routed.sizes() == at::IntArrayRef({out.size(0) * top_k, out.size(1)}) &&

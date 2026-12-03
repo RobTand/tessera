@@ -423,3 +423,100 @@ def test_live_dense_and_split_k(rd):
             check_bounds(torch, single, low[:batch], high[:batch])
             if arch == "gfx1201":
                 assert torch.equal(got, single)
+
+
+def test_lazy_negative_views_cpu_and_boundary(rd, monkeypatch):
+    from types import SimpleNamespace
+    torch = pytest.importorskip("torch")
+
+    unit, _ = make_unit((4,), 4, 10, 3)
+    wt = rd.repack_bf16_unit(unit)
+    with pytest.raises(GrammarError, match="shared tables"):
+        rd.repack_bf16_unit(unit, tables=wt.tables._neg_view())
+    neg_unit = rd.repack_bf16_unit(replace(unit, table=unit.table._neg_view()))
+    assert torch.equal(rd.dump(neg_unit), -rd.dump(wt))
+    assert torch.equal(rd.dump(replace(wt, tables=wt.tables._neg_view())), -rd.dump(wt))
+
+    calls = []
+    monkeypatch.setattr(rd, "_extension", lambda _: SimpleNamespace(
+        run=lambda *args: calls.append(args), reduce=lambda *args: calls.append(args)))
+    x = torch.tensor([[1., -0.] * 8], dtype=torch.bfloat16)
+    routing = rd._route_index(torch.zeros(1, 1, dtype=torch.int32), torch.ones(1, 1), 1, capture=False)
+    rd.routed_down(
+        x._neg_view(),
+        replace(wt, tables=wt.tables._neg_view(), scales=wt.scales._neg_view()),
+        replace(routing, rw_sorted=routing.rw_sorted._neg_view()),
+    )
+    got_wire, got_in, got_route = calls[-1][:3]
+    assert not got_wire[-1].is_neg() and torch.equal(got_wire[-1].view(torch.uint8), (-wt.tables).view(torch.uint8))
+    assert not got_in[0].is_neg() and torch.equal(got_in[0].view(torch.uint8), (-x).view(torch.uint8))
+    assert not got_in[1].is_neg() and torch.equal(got_in[1].view(torch.uint8), (-wt.scales).view(torch.uint8))
+    assert not got_route[-1].is_neg() and torch.equal(got_route[-1].view(torch.uint8), (-routing.rw_sorted).view(torch.uint8))
+
+    # Integer wire planes must not be two's-complement mangled.
+    rd.dense(x, replace(wt, wire=replace(wt.wire, words=wt.wire.words._neg_view())))
+    assert calls[-1][0][0].is_neg()
+
+    routed = torch.tensor([[1., -2.]], dtype=torch.bfloat16)
+    shared = torch.tensor([[3., -0.]], dtype=torch.bfloat16)
+    rd.token_sum(routed._neg_view(), 1, shared=shared._neg_view())
+    assert not calls[-1][0].is_neg() and torch.equal(calls[-1][0].view(torch.uint8), (-routed).view(torch.uint8))
+    assert not calls[-1][1][0].is_neg() and torch.equal(calls[-1][1][0].view(torch.uint8), (-shared).view(torch.uint8))
+
+
+def test_lazy_negative_views_on_rdna(rd):
+    torch, _ = live()
+    unit, _ = make_unit((4,), 4, 10, 5, table=torch.ones(1024, dtype=torch.bfloat16))
+    unit = replace(unit, scale=torch.ones(4, dtype=torch.float32))
+    wt = rd.repack_bf16_unit(unit, device="cuda")
+    x = torch.ones((2, 16), device="cuda", dtype=torch.bfloat16)
+    routing = rd.route(torch.zeros((2, 1), dtype=torch.int32, device="cuda"),
+                       torch.full((2, 1), 0.5, device="cuda"), 1)
+
+    y = rd.dense(x, wt)
+    assert torch.equal(rd.dense(x._neg_view(), wt), -y)
+    assert torch.equal(rd.dense(x, replace(wt, scales=wt.scales._neg_view())), -y)
+    assert torch.equal(rd.dense(x, replace(wt, tables=wt.tables._neg_view())), -y)
+    assert torch.equal(rd.dump(replace(wt, tables=wt.tables._neg_view())), -rd.dump(wt))
+    down = rd.routed_down(x, wt, routing)
+    assert torch.equal(rd.routed_down(x, wt, replace(routing, rw_sorted=routing.rw_sorted._neg_view())), -down)
+    shared = torch.full((1, 4), 3., device="cuda", dtype=torch.bfloat16)
+    assert torch.equal(rd.token_sum(down._neg_view(), 2, shared=shared._neg_view()),
+                       -rd.token_sum(down, 2, shared=shared))
+
+    ext = rd._extension(x)
+    for rows_n in (2, 0):
+        xr = x[:rows_n]
+        r = rd.route(torch.zeros((rows_n, 1), dtype=torch.int32, device="cuda"),
+                     torch.ones((rows_n, 1), device="cuda"), 1)
+        weights = [*wt.wire.planes(), wt.tables]
+        inputs = [xr, wt.scales]
+        route_idx = [r.offsets, r.flat_sorted, r.superblocks(16), r.rw_sorted]
+        out = torch.empty((rows_n, 4), device="cuda", dtype=torch.bfloat16)
+
+        with pytest.raises(RuntimeError, match="negative view"):
+            ext.run(weights, inputs, route_idx, out._neg_view(), 4, 10, 1, 1, inf, 16)
+        for i in range(len(weights)):
+            bad = list(weights)
+            bad[i] = bad[i]._neg_view()
+            with pytest.raises(RuntimeError, match="negative view"):
+                ext.run(bad, inputs, route_idx, out, 4, 10, 1, 1, inf, 16)
+        for i in range(len(inputs)):
+            bad = list(inputs)
+            bad[i] = bad[i]._neg_view()
+            with pytest.raises(RuntimeError, match="negative view"):
+                ext.run(weights, bad, route_idx, out, 4, 10, 1, 1, inf, 16)
+        for i in range(len(route_idx)):
+            bad = list(route_idx)
+            bad[i] = bad[i]._neg_view()
+            with pytest.raises(RuntimeError, match="negative view"):
+                ext.run(weights, inputs, bad, out, 4, 10, 1, 1, inf, 16)
+
+        routed = torch.ones((rows_n, 4), device="cuda", dtype=torch.bfloat16)
+        sh = torch.ones((rows_n, 4), device="cuda", dtype=torch.bfloat16)
+        with pytest.raises(RuntimeError, match="negative view"):
+            ext.reduce(routed, [sh], out._neg_view(), 1)
+        with pytest.raises(RuntimeError, match="negative view"):
+            ext.reduce(routed._neg_view(), [sh], out, 1)
+        with pytest.raises(RuntimeError, match="negative view"):
+            ext.reduce(routed, [sh._neg_view()], out, 1)

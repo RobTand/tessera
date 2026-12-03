@@ -594,3 +594,89 @@ def test_unaligned_words(rd):
     words.copy_(wire.words)
     with pytest.raises(GrammarError, match="words.*16"):
         rd._wire(replace(wire, words=words))
+
+
+def test_lazy_negative_fp8_scales_and_uint8_passthrough(rd, monkeypatch):
+    torch = pytest.importorskip("torch")
+    unit, _, _ = sample((4,), n=16, l=10)
+    wire = rd.repack_a4_unit(unit)
+    calls = []
+    monkeypatch.setattr(rd, "_extension", lambda _: SimpleNamespace(run=lambda *args: calls.append(args)))
+    x = torch.full((2, 8), 0x22, dtype=torch.uint8)
+    s_fp8 = torch.full((2, 1), 1., dtype=torch.float8_e4m3fn)
+    routing = rd.route(torch.zeros(2, 1, dtype=torch.int32), torch.ones(2, 1), 1)
+
+    # FP8 activation scales, weight_global and rw_sorted must resolve to exact negated physical bytes.
+    neg_wire = replace(wire, weight_global=wire.weight_global._neg_view())
+    neg_route = replace(routing, rw_sorted=routing.rw_sorted._neg_view())
+    rd.routed_down(neg_wire, x, s_fp8._neg_view(), neg_route)
+    got_wire, got_in, got_route = calls[-1][:3]
+    assert not got_wire[-1].is_neg() and torch.equal(got_wire[-1], -wire.weight_global)
+    assert not got_in[1].is_neg() and torch.equal(got_in[1], s_fp8.view(torch.uint8) ^ 0x80)
+    assert not got_route[-1].is_neg() and torch.equal(got_route[-1], -routing.rw_sorted)
+
+    # Packed uint8 activation codes and integer wire planes must not be two's-complement mangled.
+    rd.dense(replace(wire, words=wire.words._neg_view()), x._neg_view(), s_fp8.view(torch.uint8)._neg_view())
+    assert calls[-1][0][0].is_neg() and calls[-1][1][0].is_neg() and calls[-1][1][1].is_neg()
+
+
+def test_native_refuses_lazy_negative_views_on_rdna(rd):
+    torch = live()
+    unit, _, _ = sample((4,), n=16, l=10)
+    unit = replace(unit, codes=torch.full_like(unit.codes, 0x22),
+                   scale_lut=torch.full_like(unit.scale_lut, 0x38), global_scale=1.)
+    dn = rd.repack_a4_unit(unit).to("cuda")
+    gu = rd.repack_a4_stack([(unit, unit)]).to("cuda")
+    x = torch.full((2, 8), 0x22, dtype=torch.uint8, device="cuda")
+    s = torch.full((2, 1), 0x38, dtype=torch.uint8, device="cuda")
+    ext = rd._extension(x)
+
+    # Python FP8 a_scales._neg_view() resolves sign bit cleanly; packed uint8 a_codes._neg_view() is refused.
+    y = rd.dense(dn, x, s)
+    assert torch.equal(rd.dense(dn, x, s.view(torch.float8_e4m3fn)._neg_view()), -y)
+    with pytest.raises(RuntimeError, match="negative view"):
+        rd.dense(dn, x._neg_view(), s)
+
+    for rows_n in (2, 0):
+        xr, sr = x[:rows_n], s[:rows_n]
+        routing = rd.route(torch.zeros((rows_n, 1), dtype=torch.int32, device="cuda"),
+                           torch.ones((rows_n, 1), device="cuda"), 1)
+        weights = list(dn.planes())
+        route_idx = [routing.offsets, routing.flat_sorted, routing.superblocks(16), routing.rw_sorted]
+        out = torch.empty((rows_n, 16), device="cuda", dtype=torch.bfloat16)
+        shared = torch.ones((rows_n, 16), device="cuda", dtype=torch.bfloat16)
+
+        with pytest.raises(RuntimeError, match="negative view"):
+            ext.run(weights, [xr, sr], route_idx, out._neg_view(), 16, 10, 1, float("inf"), 1., 16)
+        with pytest.raises(RuntimeError, match="negative view"):
+            ext.run(weights, [xr, sr], route_idx, out, 16, 10, 1, float("inf"), 1., 16, None, 1., True, shared._neg_view())
+        for i in range(len(weights)):
+            bad = list(weights)
+            bad[i] = bad[i]._neg_view()
+            with pytest.raises(RuntimeError, match="negative view"):
+                ext.run(bad, [xr, sr], route_idx, out, 16, 10, 1, float("inf"), 1., 16)
+        for i in range(2):
+            bad = [xr, sr]
+            bad[i] = bad[i]._neg_view()
+            with pytest.raises(RuntimeError, match="negative view"):
+                ext.run(weights, bad, route_idx, out, 16, 10, 1, float("inf"), 1., 16)
+        for i in range(len(route_idx)):
+            bad = list(route_idx)
+            bad[i] = bad[i]._neg_view()
+            with pytest.raises(RuntimeError, match="negative view"):
+                ext.run(weights, [xr, sr], bad, out, 16, 10, 1, float("inf"), 1., 16)
+
+        q_out = torch.empty((rows_n, 8), device="cuda", dtype=torch.uint8)
+        q_scales = torch.empty((rows_n, 1), device="cuda", dtype=torch.uint8)
+        with pytest.raises(RuntimeError, match="negative view"):
+            ext.run(list(gu.planes()), [xr, sr], (), q_out._neg_view(), 16, 10, 1, float("inf"), 1., 0, q_scales, 1.)
+        with pytest.raises(RuntimeError, match="negative view"):
+            ext.run(list(gu.planes()), [xr, sr], (), q_out, 16, 10, 1, float("inf"), 1., 0, q_scales._neg_view(), 1.)
+
+        routed = torch.ones((rows_n, 16), device="cuda", dtype=torch.bfloat16)
+        with pytest.raises(RuntimeError, match="negative view"):
+            ext.reduce(routed, [shared], out._neg_view(), 1)
+        with pytest.raises(RuntimeError, match="negative view"):
+            ext.reduce(routed._neg_view(), [shared], out, 1)
+        with pytest.raises(RuntimeError, match="negative view"):
+            ext.reduce(routed, [shared._neg_view()], out, 1)

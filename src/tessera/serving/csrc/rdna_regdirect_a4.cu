@@ -653,8 +653,10 @@ using namespace tessera::rdna::a4;
 using Tensors = std::vector<at::Tensor>;
 
 void require_planes(const Tensors& planes, const at::Tensor& out) {
-    for (const auto& t : planes)
+    for (const auto& t : planes) {
+        TORCH_CHECK(!t.is_neg(), "RDNA planes must not be lazy negative views");
         TORCH_CHECK(t.device() == out.device() && t.is_contiguous(), "RDNA planes must be contiguous on ", out.device());
+    }
 }
 
 // A contiguous tensor view can start partway through a storage word.
@@ -667,6 +669,7 @@ void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at:
          const std::optional<at::Tensor>& out_scales, float output_global, bool sum_tokens,
          const std::optional<at::Tensor>& shared) {
     TORCH_CHECK(out.is_cuda() && out.is_contiguous(), "RDNA requires contiguous ROCm output");
+    TORCH_CHECK(!out.is_neg(), "RDNA output must not be a lazy negative view");
     const c10::DeviceGuard guard(out.device());
     require_planes(wire, out); require_planes(inputs, out); require_planes(routing, out);
     TORCH_CHECK(wire.size() == 9 && wire[1].dim() == 5 && wire[5].dim() == 3, "invalid W4A4 weights");
@@ -716,6 +719,7 @@ void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at:
         p.x = x.const_data_ptr<uint8_t>(); p.a_scale = inputs[1].const_data_ptr<uint8_t>();
         if (out_scales) {
             TORCH_CHECK(out.scalar_type() == at::kByte, "output codes must have uint8 dtype");
+            TORCH_CHECK(!out_scales->is_neg(), "RDNA output scales must not be a lazy negative view");
             TORCH_CHECK(out_scales->device() == out.device() && out_scales->is_contiguous() &&
                         out_scales->scalar_type() == at::kByte &&
                         out_scales->sizes() == at::IntArrayRef({p.routes, rows / 16}), "invalid output scales");
@@ -726,6 +730,7 @@ void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at:
             else p.out = dest;
         }
         if (shared) {
+            TORCH_CHECK(!shared->is_neg(), "RDNA shared must not be a lazy negative view");
             TORCH_CHECK(shared->device() == out.device() && shared->is_contiguous() &&
                         shared->scalar_type() == at::kBFloat16 && shared->sizes() == out.sizes(),
                         "shared requires contiguous BF16 [tokens, rows] on the output device");
@@ -763,6 +768,7 @@ void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at:
 void reduce(const at::Tensor& routed, const Tensors& shared, at::Tensor out, int top_k) {
     TORCH_CHECK(out.is_cuda() && out.is_contiguous() && out.dim() == 2 && top_k > 0 &&
                 out.size(0) <= INT32_MAX && out.size(1) <= INT32_MAX, "invalid RDNA sum output");
+    TORCH_CHECK(!out.is_neg(), "RDNA sum output must not be a lazy negative view");
     const c10::DeviceGuard guard(out.device());
     require_planes({routed}, out); require_planes(shared, out);
     TORCH_CHECK(routed.sizes() == at::IntArrayRef({out.size(0) * top_k, out.size(1)}) &&

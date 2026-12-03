@@ -457,6 +457,7 @@ Tensor project(const Tensor& x, const std::vector<Prepared*>& gate, const std::v
         TORCH_CHECK(bounds && bounds->device().is_cpu() && bounds->scalar_type() == at::kInt &&
                     bounds->is_contiguous() && bounds->sizes() == at::IntArrayRef({4, int64_t(experts) + 1}),
                     "route_plan must supply bounds and M-block prefixes");
+        TORCH_CHECK_VALUE(!bounds->is_neg(), "route_plan bounds must not be a negative view");
         starts = data<int>(*bounds);
         TORCH_CHECK(!starts[0] && starts[experts] == rows, "route_plan bounds differ from row count");
         int max_rows = 0;
