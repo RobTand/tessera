@@ -173,11 +173,14 @@ def test_an_undeclared_head_is_served_by_vllm_even_beside_declared_linears(monke
     assert config.get_quant_method(_vocab_head(), HEAD) is None
 
 
-def test_a_declared_head_takes_its_familys_dense_route(monkeypatch):
+@pytest.mark.parametrize(("scheme", "method_name"), [
+    (_fp8_scheme, "TesseraFp8LinearMethod"), (_bf16_scheme, "TesseraBf16LinearMethod"),
+    (_scheme, "TesseraNvfp4LinearMethod")])
+def test_a_declared_head_takes_its_familys_dense_route(monkeypatch, scheme, method_name):
     monkeypatch.setenv(TESSERA_MODE_ENV, "resident")
     head = _vocab_head()
-    method = _head_config().get_quant_method(head, HEAD)
-    assert type(method).__name__ == "TesseraFp8LinearMethod"
+    method = _head_config(scheme(rows=HEAD_ROWS, roles=[[HEAD, HEAD_ROWS]])).get_quant_method(head, HEAD)
+    assert type(method).__name__ == method_name
     # The route trace names a module by ``layer.prefix``, which vLLM's
     # embedding classes do not store.
     assert head.prefix == HEAD
@@ -193,25 +196,18 @@ def test_the_input_embedding_never_reaches_the_head_route(monkeypatch):
     assert _head_config().get_quant_method(embedding, HEAD) is None
 
 
-@pytest.mark.parametrize("family_scheme", [_scheme, _bf16_scheme], ids=["nvfp4", "bf16"])
-def test_a_head_at_a_family_no_test_serves_as_a_head_is_refused(monkeypatch, family_scheme):
-    monkeypatch.setenv(TESSERA_MODE_ENV, "resident")
-    scheme = family_scheme(rows=HEAD_ROWS, roles=[["lm_head", HEAD_ROWS]])
-    with pytest.raises(ValueError, match="a head is served only at"):
-        _head_config(scheme).get_quant_method(_vocab_head(), HEAD)
-
-
+@pytest.mark.parametrize("scheme", [_fp8_scheme, _bf16_scheme, _scheme])
 @pytest.mark.parametrize("geometry", [
     {"padded": HEAD_ROWS + 64},                  # vLLM pads the vocabulary
     {"total": HEAD_ROWS + 64},                   # added (LoRA) vocabulary
     {"rows": HEAD_ROWS - 64},                    # the declared rows are not the vocabulary
 ], ids=["padded", "added", "rows"])
-def test_a_padded_or_mismatched_head_is_refused_before_a_weight(monkeypatch, geometry):
+def test_a_padded_or_mismatched_head_is_refused_before_a_weight(monkeypatch, scheme, geometry):
     monkeypatch.setenv(TESSERA_MODE_ENV, "resident")
-    rows = geometry.pop("rows", HEAD_ROWS)
-    head = _vocab_head(HEAD_ROWS, **geometry)
+    rows = geometry.get("rows", HEAD_ROWS)
+    head = _vocab_head(HEAD_ROWS, padded=geometry.get("padded"), total=geometry.get("total"))
     with pytest.raises(ValueError, match="unpadded"):
-        _head_config(_fp8_scheme(rows=rows, roles=[["lm_head", rows]])).get_quant_method(head, HEAD)
+        _head_config(scheme(rows=rows, roles=[[HEAD, rows]])).get_quant_method(head, HEAD)
     assert not hasattr(head, "wire_bytes")
 
 
