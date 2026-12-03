@@ -43,13 +43,6 @@ struct TokenOutput {
     int* inverse;
 };
 
-__device__ __forceinline__ uint16_t round_bf16(float x) {
-    uint32_t u = __float_as_uint(x);
-    if ((u & 0x7fffffff) > 0x7f800000) return 0x7fff;
-    return (u + 0x7fff + ((u >> 16) & 1)) >> 16;
-}
-__device__ __forceinline__ float widen(uint16_t x) { return __uint_as_float(uint32_t(x) << 16); }
-
 __device__ __forceinline__ uint16_t finish_sum(float acc, const uint16_t* shared, int64_t at) {
     uint16_t sum = round_bf16(acc);
     return shared ? round_bf16(__fadd_rn(widen(shared[at]), widen(sum))) : sum;
@@ -75,11 +68,7 @@ template<int P, bool Dense = false, class Args>
 __device__ __forceinline__ uint16_t output(const Args& p, float gate, float up, const Ratios<P>& scale, int pos) {
     float y = __fmul_rn(gate, scale.values[0]);
     if constexpr (P == 2) {
-        float gf = widen(round_bf16(y));
-        float uf = widen(round_bf16(__fmul_rn(up, scale.values[1])));
-        gf = gf > p.limit ? p.limit : gf;
-        uf = uf > p.limit ? p.limit : (uf < -p.limit ? -p.limit : uf);
-        y = __fmul_rn(gf / (1.f + expf(-gf)), uf);
+        y = swiglu_bf16(round_bf16(y), round_bf16(__fmul_rn(up, scale.values[1])), p.limit);
     } else if constexpr (!Dense) {
         if (p.route_weight) y = __fmul_rn(y, p.route_weight[pos]);
     }

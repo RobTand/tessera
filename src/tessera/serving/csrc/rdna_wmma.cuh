@@ -5,8 +5,10 @@
 #if defined(__HIPCC__)
 #include <hip/hip_runtime.h>
 #define TESSERA_RDNA_HD __host__ __device__
+#define TESSERA_RDNA_INLINE __forceinline__
 #else
 #define TESSERA_RDNA_HD
+#define TESSERA_RDNA_INLINE inline
 #endif
 
 #if defined(__HIP_DEVICE_COMPILE__)
@@ -157,6 +159,31 @@ struct Fp16Words { uint64_t lo, hi; };
 
 TESSERA_RDNA_HD constexpr Fp16Words unpack8_e2m1_to_fp16(uint32_t packed) {
     return {unpack4_e2m1_to_fp16(packed), unpack4_e2m1_to_fp16(packed >> 16)};
+}
+
+// Round FP32 to BF16 (round-to-nearest-even) with canonical quiet NaN 0x7fff.
+TESSERA_RDNA_HD TESSERA_RDNA_INLINE uint16_t round_bf16(float x) {
+    uint32_t u = __builtin_bit_cast(uint32_t, x);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return 0x7fffu;
+    return (u + 0x7fffu + ((u >> 16) & 1u)) >> 16;
+}
+
+TESSERA_RDNA_HD TESSERA_RDNA_INLINE float widen(uint16_t x) {
+    return __builtin_bit_cast(float, uint32_t(x) << 16);
+}
+
+// NaN-preserving SwiGLU activation on BF16-rounded gate and up values.
+// Ordered comparisons keep NaNs un-clamped (unlike fminf/fmaxf).
+TESSERA_RDNA_HD TESSERA_RDNA_INLINE float swiglu_bf16(uint16_t gate_bf16, uint16_t up_bf16, float limit) {
+    float gf = widen(gate_bf16);
+    float uf = widen(up_bf16);
+    gf = gf > limit ? limit : gf;
+    uf = uf > limit ? limit : (uf < -limit ? -limit : uf);
+#if defined(__HIP_DEVICE_COMPILE__)
+    return __fmul_rn(gf / (1.f + expf(-gf)), uf);
+#else
+    return (gf / (1.f + __builtin_expf(-gf))) * uf;
+#endif
 }
 
 #if defined(TESSERA_RDNA_GFX11) || defined(TESSERA_RDNA_GFX12)
