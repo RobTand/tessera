@@ -31,7 +31,7 @@ from .moe_route import SHARD_TO_GROUP, _bind_module_prefix, _packed_group_shard_
 from .scheme import (GROUP_SIZE, MOE_GROUPS, ROUTES, ROUTED_FUSED_WINDOW_E2M1_SYMBOL,
                      STRUCTURE_ROUTED_MOE, TESSERA_NVFP4, expert_role_declarations,
                      launch_pairs, moe_census_symbol_base as census_symbol_base,
-                     route_launches, validate_tessera_moe_scheme)
+                     route_launches, require_activation_execution, validate_tessera_moe_scheme)
 from .telemetry import DECODER_NATIVE_ROUTED_FUSED_WINDOW_E2M1, emit_route, route_shape
 
 __all__ = [
@@ -174,6 +174,7 @@ def build_tessera_nvfp4_moe_method(scheme: Mapping, prefix: str, mode: str, laye
     if mode not in MODES:
         raise ValueError(f"unknown residency mode {mode!r}")
     declared = validate_tessera_moe_scheme(scheme, prefix)
+    require_activation_execution(declared, prefix)
     family = declared["family"]
     if family != TESSERA_NVFP4:
         raise ValueError(
@@ -364,7 +365,7 @@ def build_tessera_nvfp4_moe_method(scheme: Mapping, prefix: str, mode: str, laye
             layer.tessera_mode = mode
             layer.tessera_family = family
             layer.tessera_structure = declared["structure"]
-            layer.tessera_activation_contract = ACTIVATION_CONTRACT
+            layer.tessera_activation_contract = declared["activation_contract"]
             layer.tessera_rows = n_rows
             layer.tessera_columns = hidden
 

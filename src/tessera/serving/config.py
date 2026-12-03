@@ -1,6 +1,6 @@
 """The vLLM quantization config a Tessera checkpoint selects.
 
-A checkpoint whose ``quantization_config.quant_method`` is ``"tessera"`` is
+A checkpoint with either registered Tessera quantization method is
 routed here by vLLM's own dispatch, because ``register()`` registered this
 class under that name.  There is no enable flag: the bytes decide.  What this
 class does is read the sidecar (``config_groups``: one Tessera scheme per vLLM
@@ -96,6 +96,7 @@ from vllm.model_executor.layers.quantization.base_config import (
     QuantizeMethodBase,
 )
 
+from ..metadata import SUPPORTED_QUANT_METHODS, activation_quant_method
 from .compile_identity import declare_compile_identity
 from .lane import build_tessera_method, serve_mode
 from .scheme import (STRUCTURE_DENSE, STRUCTURE_EMBEDDING, STRUCTURE_ROUTED_MOE, TESSERA_MODE_ENV, is_tessera_scheme,
@@ -104,7 +105,7 @@ from .sharding import require_a_cutter, require_a_cuttable_artifact
 
 __all__ = ["TesseraConfig", "QUANT_METHOD"]
 
-QUANT_METHOD = "tessera"
+QUANT_METHOD = SUPPORTED_QUANT_METHODS[0]
 
 
 #: Names vLLM has used for its routed-experts layer.  A SEED, not the gate:
@@ -115,6 +116,10 @@ QUANT_METHOD = "tessera"
 #: re-exported from it has another ``__module__`` and only the import finds
 #: it.
 _MOE_SEED_NAMES = ("RoutedExperts", "FusedMoE", "SharedFusedMoE")
+
+
+def _compile_digest(value: Mapping) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
 def _lm_head_class():
@@ -193,7 +198,7 @@ def _looks_like_moe_layer(layer: torch.nn.Module) -> bool:
 
 
 class TesseraConfig(QuantizationConfig):
-    """Dispatch declared projections, routed experts and input embeddings."""
+    """Dispatch declared projections, routed experts and input embeddings for both Tessera checkpoint methods."""
 
     def __init__(self, config_groups: Mapping[str, Any], ignore: tuple[str, ...],
                  full_config: Mapping[str, Any]):
@@ -212,10 +217,13 @@ class TesseraConfig(QuantizationConfig):
             if not targets:
                 raise ValueError(f"config group {name!r} names no target")
             for target in targets:
-                validate_tessera_scheme(scheme, target)
+                operator = validate_tessera_scheme(scheme, target)["activation_contract"]
+                required = activation_quant_method(operator)
+                if full_config.get("quant_method", QUANT_METHOD) == QUANT_METHOD and required != QUANT_METHOD:
+                    raise ValueError(f"{target}: activation_contract {operator!r} requires quant_method {required!r}")
                 if target in self.target_scheme:
                     raise ValueError(f"target {target!r} is declared by two config groups")
-                self.target_scheme[target] = dict(scheme)
+                self.target_scheme[target] = dict(scheme, activation_contract=operator)
         self._check_overlap()
         # vLLM's stock MTP proposer reuses the target quant_config object and
         # asks its draft model class to apply a second name mapper. Keep the
@@ -355,9 +363,9 @@ class TesseraConfig(QuantizationConfig):
     @classmethod
     def from_config(cls, config: Mapping[str, Any]) -> "TesseraConfig":
         method = str(config.get("quant_method", ""))
-        if method != QUANT_METHOD:
+        if method not in SUPPORTED_QUANT_METHODS:
             raise ValueError(
-                f"quantization_config.quant_method is {method!r}, not {QUANT_METHOD!r}")
+                f"quantization_config.quant_method is {method!r}; expected one of {SUPPORTED_QUANT_METHODS}")
         groups = config.get("config_groups")
         if not isinstance(groups, Mapping) or not groups:
             raise ValueError(
@@ -419,11 +427,10 @@ class TesseraConfig(QuantizationConfig):
             return
         # The mode selects a different compiled forward over the same files, so
         # it must be in vLLM's compile-cache key before any hash is computed.
-        facts = {"serve_mode": self._mode}
+        contracts = {name: scheme["activation_contract"] for name, scheme in self._source_target_scheme.items()}
+        facts = {"serve_mode": self._mode, "activation_contracts": _compile_digest(contracts)}
         if self._research_selected_moe is not None:
-            facts["research_selected_moe"] = hashlib.sha256(json.dumps(
-                self._research_selected_moe.as_checkpoint(), sort_keys=True,
-                separators=(",", ":")).encode()).hexdigest()
+            facts["research_selected_moe"] = _compile_digest(self._research_selected_moe.as_checkpoint())
         declare_compile_identity(**facts)
         self._declared = True
 

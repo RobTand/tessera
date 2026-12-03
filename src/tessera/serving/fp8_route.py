@@ -42,7 +42,7 @@ from . import e4m3_prefill
 from .native_window import prepare_dense_native_module
 from .residency import layer_resident_tensors
 from .scheme import (DECODE_ONCE_DENSE_SYMBOL, FUSED_WINDOW_DENSE_SYMBOL, ROUTES, TESSERA_FP8, WINDOW_GEMM_SYMBOL,
-                     parse_compact_blob_for_scheme, validate_tessera_scheme)
+                     parse_compact_blob_for_scheme, require_activation_execution, validate_tessera_scheme)
 from .sharding import plan_shard_for_layer, require_axis_supported
 from .telemetry import (DECODER_NATIVE_FUSED_WINDOW_DENSE,
                         DECODER_NATIVE_FUSED_WINDOW_DENSE_E4M3MMA, DECODER_NATIVE_WINDOW_GEMM,
@@ -344,6 +344,7 @@ def build_tessera_fp8_method(scheme, prefix: str, mode: str):
     if resolved not in MODES:
         raise ValueError(f"unknown residency mode {resolved!r}")
     declared = validate_tessera_scheme(scheme, prefix)
+    require_activation_execution(declared, prefix)
     if declared["family"] != TESSERA_FP8:
         raise ValueError(f"{prefix}: the FP8 route serves {TESSERA_FP8}, not {declared['family']}")
     columns, wire_bytes = declared["columns"], declared["wire_bytes"]
@@ -392,7 +393,7 @@ def build_tessera_fp8_method(scheme, prefix: str, mode: str):
             layer.tessera_columns = plan.shard_columns
             layer.tessera_mode = self._mode
             layer.tessera_family = TESSERA_FP8
-            layer.tessera_activation_contract = ACTIVATION_CONTRACT
+            layer.tessera_activation_contract = declared["activation_contract"]
 
         def process_weights_after_loading(self, layer) -> None:
             """Parse the container compactly and freeze this rank's packed bundles.

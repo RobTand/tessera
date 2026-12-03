@@ -22,10 +22,11 @@ packaged runtime contract and documentation URL against the declaration.
 
 from pathlib import Path
 
-__all__ = ["DISTRIBUTION", "__version__"]
+__all__ = ["DISTRIBUTION", "SUPPORTED_QUANT_METHODS", "__version__"]
 
 #: The distribution name on PyPI.  The import name is ``tessera``.
 DISTRIBUTION = "tessera-quant"
+SUPPORTED_QUANT_METHODS = ("tessera", "tessera_activation_v1")
 
 
 def _checkout_version() -> str | None:
