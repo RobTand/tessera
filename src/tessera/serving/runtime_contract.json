@@ -1,6 +1,6 @@
 {
  "schema": "tessera.runtime-contract.v1",
- "contract_version": 76,
+ "contract_version": 77,
  "quant_method": {
   "canonical": "tessera",
   "accepted": [
@@ -5350,6 +5350,11 @@
   }
  },
  "changelog": [
+  {
+   "contract_version": 77,
+   "date": "2026-12-03",
+   "change": "Below sm_89, Triton E4M3 stamps native_window_gemm_f16 for dense MMA and native_window_moe_compact_f16 for compact expert MMA. Both use FP16 operands. From sm_89, both retain their native E4M3 stamps."
+  },
   {
    "contract_version": 76,
    "date": "2026-12-03",

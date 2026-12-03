@@ -80,8 +80,12 @@ Activations pass as `uint8` views with no `fp8e4nv` kernel argument.
 Both kernels decode E4M3 operands to exact `float16` values through the process-cached 256-entry per-device table (`e4m3_fp16_lut`, built by `e4m3_to_fp16_table`) ([issue 2050](https://github.com/RobTand/tessera/issues/2050)).
 The lookup preserves signed zeros, all 14 subnormals, normals up to `+-448`, and `0x7F`/`0xFF` NaNs before `tl.dot(..., out_dtype=tl.float32)`.
 FP16 MMA accumulation order can differ from native E4M3 MMA.
-On `sm_89+` (including GB10 `sm_121a`), `FP8_AS_F16=False` keeps the native `tl.float8e4nv` decode and `tl.dot` path and allocates no LUT (passing a dummy pointer for the unused LUT argument).
-`uses_fp16_e4m3_operands` reads `tessera.serving.backend.E4M3_MMA_MIN_CAPABILITY` and does not query `get_device_capability` on HIP or non-CUDA devices.
+For Triton E4M3, `tessera.serving.backend.uses_fp16_e4m3_operands` calls `tessera.e4m3_operands.platform_uses_fp16_e4m3_operands` on NVIDIA CUDA devices.
+The predicate compares the device capability with `E4M3_MMA_MIN_SM`. Its result selects both `FP8_AS_F16` and the contract v77 decoder stamp ([issue 2049](https://github.com/RobTand/tessera/issues/2049)).
+Below `sm_89`, the dense kernel stamps `native_window_gemm_f16` and the compact grouped kernel stamps `native_window_moe_compact_f16`.
+From `sm_89`, including GB10, the kernels stamp `native_window_gemm` and `native_window_moe_compact`, respectively.
+They use native `tl.float8e4nv` operands and pass a dummy LUT pointer without allocating a LUT.
+HIP and non-CUDA devices skip the NVIDIA capability query.
 The dense and grouped Triton kernels use 64-bit row, expert and packed-word offsets.
 A caller-supplied output must occupy a separate byte range from each input and prepared tensor.
 Grouped SoA preparation checks the dtype, device and contiguous storage of each plane.
@@ -9679,15 +9683,14 @@ The following are rules rather than measured values:
   The activation contract supplies the term count. Routed FP8 T2 records 2.
   Contracts without a declared term count record `None`. The census join and every `lane_eligibility`
   cell are unchanged: the schedule rides the observation for a gate to read,
-  it does not move attestation. The census tool's platform key is
-  now `backend.platform_of_this_process()` as well: it used to be
-  `f"sm_{capability[0]}{capability[1]}"`, which on gfx1201 mints `sm_120` --
-  a real NVIDIA platform. The routes' `census_expected(..., platform=...)`
-  narrows to the empty set for a family the platform executes nothing of
-  (`census.platform_expectation`), because nothing of that family can load
-  there. Missing or mismatched runtime context
-  is unattested; a covered launch disagreement refuses. The route census writes
-  that context with the block. Compiled dense agreement remains unsupported
+  it does not move attestation.
+  The census reads the platform from `backend.platform_of_this_process()`.
+  The earlier capability-based key mislabeled gfx1201 as NVIDIA `sm_120`.
+  `census.platform_expectation` returns no launches for a family the contract marks as unbacked on the stated platform.
+  It also removes Triton E4M3 launches whose operand precision the stated platform cannot run.
+  This precision check applies even when the contract does not name the platform.
+  Missing or mismatched runtime context prevents attestation. The gate refuses a covered launch disagreement.
+  The route census writes that context with the block. Compiled dense agreement remains unsupported
   because its trace combines launches as `a+b`; a compiled routed single-launch
   observation may be compared with its explicitly scoped cell.
   `experiments/ts111_replay_cell_agreement.py` replays a receipt offline under

@@ -112,10 +112,13 @@ class NativeWindowMoE:
         different adapter behind the same attribute (``tessera.routed_fused``)
         is recorded as itself, never under this name.
         """
+        from .serving.backend import uses_fp16_e4m3_operands
         from .serving.scheme import WINDOW_MOE_COMPACT_SYMBOL
         from .serving.telemetry import (DECODER_NATIVE_WINDOW_MOE_COMPACT,
-                                        DECODER_NATIVE_WINDOW_MOE_COMPACT_BF16)
+                                        DECODER_NATIVE_WINDOW_MOE_COMPACT_BF16, DECODER_NATIVE_WINDOW_MOE_COMPACT_F16)
 
+        if self.down.family == "e4m3" and uses_fp16_e4m3_operands(self.down.device):
+            return WINDOW_MOE_COMPACT_SYMBOL, DECODER_NATIVE_WINDOW_MOE_COMPACT_F16
         decoder = (DECODER_NATIVE_WINDOW_MOE_COMPACT_BF16 if self.down.family == "value"
                    else DECODER_NATIVE_WINDOW_MOE_COMPACT)
         return WINDOW_MOE_COMPACT_SYMBOL, decoder
