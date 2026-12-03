@@ -5,6 +5,7 @@ import copy
 import json
 from pathlib import Path
 import runpy
+import shlex
 import sys
 import urllib.request
 
@@ -13,7 +14,8 @@ import pytest
 from tessera import graph_receipt as gr
 
 from graph_receipt_population_support import (
-    _arm, _cases, _digest, _new_inputs, _produce, _serve, _valid, _write, inputs as inputs, RUNNER,
+    _arm, _cases, _digest, _dispatch, _new_inputs, _produce, _serve, _valid, _write,
+    inputs as inputs, ATTEMPT, RUNNER,
 )
 
 
@@ -86,7 +88,7 @@ def _pooled_outcomes_remain_valid(inputs):
     _valid(inputs)
 
 
-def _refused(inputs, **roles):
+def _refused(inputs, *, tensor_parallel_size=1, fabric="none", **roles):
     out = inputs[2]
     if out.exists():
         out.unlink()  # never mistake the preceding valid receipt for new output
@@ -94,7 +96,224 @@ def _refused(inputs, **roles):
     assert result.returncode != 0, "producer falsely attested equality:\n" + result.stdout
     if receipt is not None:
         assert receipt["verdict"] != "equal"
-        assert gr.verify(receipt, _serve(receipt)) is not None
+        assert gr.verify(receipt, _serve(receipt, tensor_parallel_size=tensor_parallel_size,
+                                        fabric=fabric)) is not None
+
+
+@pytest.mark.parametrize("attack", ["empty", "wrong-pid", "copied-rank", "marginals-only",
+                                    "wrong-owner", "wrong-process", "bad-count"])
+def test_producer_requires_rank_local_owner_replay(inputs, attack):
+    for name in ("e1", "e2", "g"):
+        directory = inputs[0] / name
+        args = directory / f"engine-args-{name}.txt"
+        args.write_text(args.read_text().replace("--tensor-parallel-size 1", "--tensor-parallel-size 2")
+                        + "fabric_requested=socket\nfabric_observed=rank0:Using network Socket;"
+                          "rank1:Using network Socket\n")
+        (directory / f"{name}.dispatch.1.json").rename(directory / f"{name}.rank0.dispatch.1.json")
+        _write(directory / f"{name}.rank1.dispatch.1.json", _dispatch(rank=1))
+    directory = inputs[0] / "g"
+    path = directory / "g.rank1.dispatch.1.json"
+    record = _dispatch(rank=1)
+    owners = record["owner_evidence"]
+    first = owners["ModelCudaGraphManager@a"]
+    owners["ModelCudaGraphManager@b"] = copy.deepcopy(first)
+    _write(path, record)
+    _valid(inputs, tensor_parallel_size=2, fabric="socket")
+    if attack == "empty":
+        record = {}
+    elif attack == "wrong-pid":
+        record["pid"] = 2
+    elif attack == "copied-rank":
+        record = json.loads((directory / "g.rank0.dispatch.1.json").read_text())
+    elif attack == "marginals-only":
+        del record["owner_evidence"]
+    elif attack == "wrong-owner":
+        first["replays"].clear()
+    elif attack == "wrong-process":
+        _write(directory / "g.rank1.dispatch.2.json", dict(record, pid=2))
+        first["replays"].clear()
+    else:
+        first["replays"][0]["count"] = float("nan")
+    _write(path, record)
+    _refused(inputs, tensor_parallel_size=2, fabric="socket")
+
+
+@pytest.mark.parametrize("arm, eager", [("g", 1), ("e1", 0)])
+def test_producer_refuses_an_arm_with_the_wrong_execution_role(inputs, arm, eager):
+    _valid(inputs)
+    directory = inputs[0] / arm
+    args = directory / f"engine-args-{arm}.txt"
+    args.write_text(args.read_text().replace(f"eager={1 - eager}\n", f"eager={eager}\n"))
+    if eager:
+        _write(directory / f"{arm}.dispatch.1.json", _dispatch(pid=2))
+    _refused(inputs)
+
+
+def test_producer_refuses_the_previous_launchs_final_snapshot(inputs):
+    _valid(inputs)
+    graph = inputs[0] / "g"
+    args = graph / "engine-args-g.txt"
+    current = "b" * 32
+    args.write_text(args.read_text().replace(f"dispatch_attempt={ATTEMPT}", f"dispatch_attempt={current}"))
+    manifest = json.loads(inputs[1].read_text())
+    manifest["g"]["dispatch_attempt"] = current
+    _write(inputs[1], manifest)
+    # The new worker reused the PID and did not publish a snapshot.
+    _refused(inputs)
+
+
+def test_producer_requires_case_files_in_the_measured_arms_directory(inputs):
+    _valid(inputs)
+    case = next(iter(_cases()))
+    basename = f"g.eq.{case}.json"
+    (inputs[0] / "g" / basename).rename(inputs[0] / "e1" / basename)
+    _refused(inputs)
+
+
+@pytest.mark.parametrize("basename", ["summary", "case"])
+@pytest.mark.parametrize("link", ["symbolic", "hard"])
+def test_producer_refuses_repeat_pass_aliases(inputs, basename, link):
+    _valid(inputs)
+    name = next(iter(_cases())) if basename == "case" else "summary"
+    repeat = inputs[0] / "g" / f"g-r2.eq.{name}.json"
+    repeat.unlink()
+    first = f"g.eq.{name}.json"
+    if link == "symbolic":
+        repeat.symlink_to(first)
+    else:
+        repeat.hardlink_to(repeat.with_name(first))
+    _refused(inputs)
+
+
+@pytest.mark.parametrize("damage", ["conflicting-serve-args", "empty-rank0", "bare-rank0"])
+def test_producer_validates_every_recorded_launch_command(inputs, damage):
+    _valid(inputs)
+    args = inputs[0] / "g" / "engine-args-g.txt"
+    text = args.read_text()
+    serve = next(line.removeprefix("serve_args=") for line in text.splitlines() if line.startswith("serve_args="))
+    if damage == "conflicting-serve-args":
+        text = text.replace(f"serve_args={serve}", f"serve_args={serve.replace('FULL_DECODE_ONLY', 'FULL')}")
+        text += f"serve_rank0={serve}\n"
+    elif damage == "empty-rank0":
+        text += "serve_rank0=\n"
+    else:
+        text += "serve_rank0\n"
+    args.write_text(text)
+    _refused(inputs)
+
+
+@pytest.mark.parametrize("damage", ["underscore-duplicate", "rank-option-fragment", "missing-server-command"])
+def test_producer_requires_unambiguous_complete_rank_commands(inputs, damage):
+    _valid(inputs)
+    args = inputs[0] / "g" / "engine-args-g.txt"
+    text = args.read_text()
+    serve = next(line.removeprefix("serve_args=") for line in text.splitlines() if line.startswith("serve_args="))
+    if damage == "underscore-duplicate":
+        secondary = f"{serve} --max_num_seqs 4"
+    else:
+        _, flag, options = serve.partition("--tensor-parallel-size")
+        secondary = flag + options
+        if damage == "missing-server-command":
+            secondary = f"launcher --model {shlex.quote(str(inputs[3]))} {secondary}"
+    args.write_text(text + f"serve_rank1={secondary}\n")
+    _refused(inputs)
+
+
+@pytest.mark.parametrize("suffix", ["/", "/."])
+def test_producer_refuses_trailing_components_on_vllm_executable(inputs, suffix):
+    _valid(inputs)
+    args = inputs[0] / "g" / "engine-args-g.txt"
+    lines = args.read_text().splitlines()
+    argv = shlex.split(next(line.removeprefix("serve_args=") for line in lines
+                            if line.startswith("serve_args=")))
+    argv[0] = "/opt/bin/vllm"
+    lines.append(f"serve_rank1={shlex.join(argv)}")
+    args.write_text("\n".join(lines) + "\n")
+    _valid(inputs)
+    argv[0] += suffix
+    lines[-1] = f"serve_rank1={shlex.join(argv)}"
+    args.write_text("\n".join(lines) + "\n")
+    _refused(inputs)
+
+
+@pytest.mark.parametrize("canonical, alias", [
+    ("--max-num-seqs", "--max_num_seqs"),
+    ("--tensor-parallel-size", "-tp"),
+    ("--compilation-config", "-cc"),
+    ("--speculative-config", "-sc"),
+])
+def test_producer_accepts_launch_option_aliases_without_changing_values(inputs, canonical, alias):
+    baseline = _valid(inputs)
+    serve_scope = dict(_serve(baseline), speculative_tokens=1)
+    for arm in ("e1", "e2", "g"):
+        args = inputs[0] / arm / f"engine-args-{arm}.txt"
+        lines = args.read_text().splitlines()
+        spec = json.dumps({"method": "mtp", "num_speculative_tokens": 1})
+        argv = shlex.split(next(line.removeprefix("serve_args=") for line in lines
+                                if line.startswith("serve_args=")))
+        argv.extend(("--speculative-config", spec))
+        lines = [line for line in lines if not line.startswith("serve_args=")]
+        lines += [f"spec_json={spec}", f"serve_args={shlex.join(argv)}"]
+        if arm == "g":
+            primary = [alias if word == canonical else word for word in argv]
+            lines.append(f"serve_rank0={shlex.join(primary)}")
+        args.write_text("\n".join(lines) + "\n")
+    result, receipt = _produce(inputs)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert receipt["arms"][0]["compilation_config"] == baseline["arms"][0]["compilation_config"]
+    assert gr.verify(receipt, serve_scope) is None
+
+
+@pytest.mark.parametrize("override", [
+    "-tp 2", """-cc '{"mode":"NONE"}'""", "--compilation_config.cudagraph_mode=FULL",
+    "--spec_tokens 1", "--max-num-seq 4", "--config launch.yaml",
+])
+def test_producer_refuses_unverified_scope_overrides(inputs, override):
+    _valid(inputs)
+    args = inputs[0] / "g" / "engine-args-g.txt"
+    text = args.read_text()
+    serve = next(line.removeprefix("serve_args=") for line in text.splitlines() if line.startswith("serve_args="))
+    args.write_text(text + f"serve_rank1={serve} {override}\n")
+    _refused(inputs)
+
+
+@pytest.mark.parametrize("field, original, changed", [
+    ("--max-num-seqs", "8", "4"),
+    ("--max-model-len", "8448", "4096"),
+    ("--tensor-parallel-size", "1", "2"),
+    ("--speculative-config", "", """'{"num_speculative_tokens": 1}'"""),
+    ("serve", "", ""),
+])
+def test_producer_refuses_conflicting_launch_scope(inputs, field, original, changed):
+    _valid(inputs)
+    args = inputs[0] / "g" / "engine-args-g.txt"
+    text = args.read_text()
+    serve = next(line.removeprefix("serve_args=") for line in text.splitlines() if line.startswith("serve_args="))
+    if field == "serve":
+        secondary = serve.replace("vllm serve ", "vllm serve other-model ", 1)
+    elif original:
+        secondary = serve.replace(f"{field} {original}", f"{field} {changed}")
+    else:
+        secondary = f"{serve} {field} {changed}"
+    args.write_text(text + f"serve_rank1={secondary}\n")
+    _refused(inputs)
+
+
+@pytest.mark.parametrize("damage", ["mismatch", "missing-record", "missing-flag"])
+def test_producer_binds_compilation_config_to_launch_argv(inputs, damage):
+    _valid(inputs)
+    args = inputs[0] / "g" / "engine-args-g.txt"
+    lines = args.read_text().splitlines()
+    if damage == "mismatch":
+        lines = ['compilation_json={"mode":"NONE"}' if line.startswith("compilation_json=") else line
+                 for line in lines]
+    elif damage == "missing-record":
+        lines = [line for line in lines if not line.startswith("compilation_json=")]
+    else:
+        lines = [line.split(" --compilation-config ", 1)[0] if line.startswith("serve_args=") else line
+                 for line in lines]
+    args.write_text("\n".join(lines) + "\n")
+    _refused(inputs)
 
 
 def test_runner_exposes_its_population_without_startup_io(monkeypatch):

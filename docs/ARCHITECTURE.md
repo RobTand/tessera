@@ -10288,9 +10288,10 @@ at `max_model_len <= index_topk`, need no class split.
 `tessera.graph_equals_eager.v2` receipt, its rule and `verify(receipt,
 serve)`. It sits outside `tessera.serving` so a producer (PrismaQuant's
 ship-card check) can import it without the serving plugin. An arm is equal
-when every choice of both passes of the tessera#508 equality set is
-bit-identical to some eager run of the same batch, and every captured size
-and class replayed. `verify` re-applies the rule and matches the serve's
+when every choice of both tessera#508 equality passes is bit-identical to a
+choice from an eager run of the same batch. Each captured FULL descriptor also
+requires a successful replay in the same rank, process, owner, and capture
+bound. `verify` re-applies the rule and matches the serve's
 image, model config digest, Tessera source digest, compilation config,
 speculative tokens, `max_model_len`, `max_num_seqs`, TP size and fabric
 exactly; nothing is extrapolated. The fabric (v2, CEO decision
@@ -10305,8 +10306,10 @@ not reproduce itself.
 and derives the per-case and total choice counts; the runner exposes its `CASES`
 without startup I/O. The producer validates every summary and raw case against
 that protocol, including prompt/generation geometry, unique choice indices and
-digests. Missing, substituted or conflicting equality basenames refuse, rather
-than selecting the first input directory; byte-identical copies are admissible.
+digests. Each summary and raw case must be a regular file in its own arm
+directory. The producer rejects symbolic links and repeated device and inode
+pairs across all authoritative files. It checks duplicate basenames across arm
+directories for byte equality.
 Both eager and graph populations must be complete, with exactly the distinct
 `<arm>` and `<arm>-r2` passes. Arm roles, arm names and expanded pass names must
 not overlap. The shared receipt gate rechecks those identities and complete
@@ -10327,18 +10330,19 @@ replace artifact byte-integrity checks or add an identity seal; runtime pins,
 serving defaults and fabric comparability remain unchanged. It does not expand
 the batch/decode evidence boundary.
 
-#### Additive owner evidence (W2 handoff to W3)
+#### Graph replay evidence
 
 The optional `GA_DISPATCH_LOG` observer retains `pid`, `captured`, `counts`
 and `tessera_classes` diagnostics and adds `owner_evidence`. This mapping uses
 process-local `<ManagerClass>@<instance-hex>` keys consistently for capture and
 replay. Each current owner contains `capture_complete` (boolean), `capture_error`
 (null or an error string), `captured` (descriptor records), `replays` (successful
-host-return records) and `replay_failures` (failed-call records). A descriptor has
-`mode`, `tokens`, `num_reqs`, and `max_seq_len`; the last is null for unsplit
-capture or the actual applied branch bound. Outcome records add `count`, and
-failure records add `error`. A failure before branch selection has a null bound,
-not the bound left selected by an earlier replay.
+host-return records) and `replay_failures` (failed-call records). Each record
+includes the pinned vLLM descriptor fields `mode`, `tokens`, `num_reqs`,
+`uniform_token_count`, `max_query_len`, `num_active_loras`, and `num_ubatches`.
+It also includes `max_seq_len`, which is null for an unsplit graph or holds the
+applied branch bound. Outcomes add a positive integer `count`. A failure adds
+`error` and has a null bound if branch selection did not occur.
 
 Inventories describe actual descriptor/bound tuples, not a Cartesian product.
 The completed outer capture's final graph maps are authoritative; intermediate
@@ -10358,31 +10362,53 @@ also fixed at entry: a replay entering during the outer capture transaction
 cannot earn replacement-generation credit, because old maps may still be
 installed after invalidation. This exclusion holds even if capture completes
 before the replay returns; failures remain separate diagnostics. It does not
-serialize capture/replay execution or assert device concurrency safety. Only an
-eligible underlying serving replay's successful return earns success credit,
-including a return of `None`; exceptions retain their behavior and separate
-failure records. Target
-and drafter class counters likewise increment only after return. Dispatch-only,
+serialize capture/replay execution or assert device concurrency safety. The
+base replay reports the selected graph bound. The target manager must also
+return successfully from its outer replay method before the observer gives
+credit. Exceptions remain in separate failure records. Dispatch-only,
 dummy (including nested dummy), and out-of-serving-scope calls earn no success
-credit. Eager behavior and original returns/exceptions are preserved.
+credit. The observer excludes the temporary inventories from memory profiling.
+It preserves original returns and exceptions and records unreadable serving
+capture inventories as capture errors.
 
 Fork children reset inherited histories, locks and thread-local scope before
 their first event and establish their own background publisher. Snapshot
 construction and atomic replacement share one ordered writer transaction:
 atomic rename alone would not prevent an older snapshot from overwriting a
-newer recapture invalidation. Logging I/O failures do not replace serving or
-capture outcomes; dirty evidence is retried by the publisher.
+newer recapture invalidation. The publisher retries live writes after an I/O
+failure. The pinned worker wrapper publishes a final snapshot after worker
+shutdown returns successfully. It reads the rank from the worker and closes
+the observer under its state lock. A pending capture or replay prevents
+final publication. A failed final write leaves only provisional evidence.
 
-Owner keys and generations are local joins, not identity seals. Rank association
-continues through the configured rank-specific `GA_DISPATCH_LOG` prefixes in
-[archive/flux-migration/R-CONTESTED/experiments/graph_attest_702/tp2_recipe.py](https://github.com/RobTand/tessera/blob/62c88591a92516002cbcc0e3e81918be2c0b22a9/archive/flux-migration/R-CONTESTED/experiments/graph_attest_702/tp2_recipe.py) and existing rank/PID filename handling
-in `receipt.py`; no rank count or deployment identity is introduced here.
-Main's producer still aggregates legacy diagnostics unchanged. Strict admission
-of every rank/process/owner's successful descriptor coverage belongs to W3;
-this additive emitter does not implement or claim that consumer conversion.
-These CPU-validated host returns are not device completion, synchronization,
-compiled qualification, a GPU campaign or expanded equality coverage. Runtime
-pins, serving defaults, fabric/scope and byte-integrity boundaries are unchanged.
+Before each graph launch, generate a fresh UUID hex value. Record it as
+`dispatch_attempt` in the current manifest and the arm's engine arguments.
+Pass the same value as `GA_DISPATCH_ATTEMPT` to every worker in that arm.
+For TP1, use the `<arm>.dispatch` prefix. For TP2 or more, configure a distinct
+`<arm>.rank<rank>.dispatch` prefix per worker, also on one node. The producer
+rejects an untagged shared prefix for TP2 or more.
+
+The producer checks the declared arm role against every recorded launch command.
+It rejects missing separators and empty commands. Commands must agree on the
+model, tensor parallel size, sequence limits, and speculative configuration.
+The producer normalizes underscores and short aliases before it checks scope
+options. It rejects abbreviations of scope option names. Use whole JSON objects
+for compilation and speculative settings. The producer refuses config files
+because it cannot read their effects from the recorded command.
+Only the archived `serve_args` option fragment can use separate model and
+speculative metadata. Each `serve_rank<N>` record must start with `vllm serve`
+or the path to `vllm` followed by `serve`.
+The producer checks their `--compilation-config` values against `compilation_json`.
+Graph arms require both values. The producer checks the worker rank and
+process ID against the filename and the attempt against the launch records.
+The verifier requires a final, nonempty history from that attempt for each
+rank in the measured `tensor_parallel_size`. It rejects mismatched ranks,
+duplicate histories, incomplete captures, and invalid counters. Only
+successful matching replay tuples give coverage credit.
+
+Successful host returns establish replay coverage for the recorded decode
+descriptors. Long-context traffic can supply replay coverage. Its membership
+results stay in the screen, outside the numerical equality verdict.
 
 Implementation and review evidence:
 [owner outcomes](measurements/graph-owner-outcomes-implementation.md).

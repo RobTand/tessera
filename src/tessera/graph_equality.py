@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import stat
 from pathlib import Path
 
 TOPK = 20
@@ -67,10 +68,15 @@ def _constant(value):
     raise ValueError(f"non-finite JSON constant {value}")
 
 
-def _read(path):
+def parse_json(text):
+    """Parse JSON with unique keys and standard numeric constants."""
+    return json.loads(text, object_pairs_hook=_object, parse_constant=_constant)
+
+
+def load_json_object(path):
+    """Read a JSON object and reject duplicate keys and nonstandard constants."""
     try:
-        value = json.loads(path.read_text(), object_pairs_hook=_object,
-                           parse_constant=_constant)
+        value = parse_json(path.read_text())
     except (OSError, ValueError) as exc:
         raise ValueError(f"{path.name}: {exc}") from exc
     _require(isinstance(value, dict), path.name, "expected a JSON object")
@@ -93,12 +99,13 @@ def _tokens(value, length, context, field):
              context, f"{field} must contain nonnegative integer token IDs")
 
 
-def load_arm(directory, arm):
+def load_arm(directory, arm, *, file_identities=None):
     """Read one complete, paused short-context equality pass.
 
     ``directory`` contains ``<arm>.eq.summary.json`` and exactly the raw case
     files prescribed by :data:`CASES`. ``arm`` may name the first or second
-    pass; independence between passes/roles is the caller's responsibility.
+    pass. Share ``file_identities`` across calls to check file independence
+    across passes and roles.
     Returns ``{case_name: choices}`` in protocol order, each choice list sorted
     by its validated contiguous index. Raises ``ValueError`` on missing,
     extra, malformed or inconsistent evidence (including IO/JSON failures).
@@ -111,8 +118,22 @@ def load_arm(directory, arm):
     _require(isinstance(arm, str) and bool(arm) and arm not in (".", "..")
              and "/" not in arm and "\\" not in arm,
              "arm", "expected a nonempty basename")
-    directory = Path(directory)
-    summary = _read(directory / f"{arm}.eq.summary.json")
+    directory = Path(directory).resolve()
+    seen = {} if file_identities is None else file_identities
+
+    def read(basename):
+        path = directory / basename
+        try:
+            info = path.lstat()
+        except OSError as exc:
+            raise ValueError(f"{path}: {exc}") from exc
+        _require(stat.S_ISREG(info.st_mode), path, "expected a regular file in its arm directory")
+        identity = (info.st_dev, info.st_ino)
+        _require(identity not in seen, path, f"same file as {seen.get(identity)}")
+        seen[identity] = path
+        return load_json_object(path)
+
+    summary = read(f"{arm}.eq.summary.json")
     _require(summary.get("_admission") == "paused", arm,
              "batches were not admitted paused")
     _require(set(summary) == set(CASES) | {"_admission"}, arm,
@@ -145,7 +166,7 @@ def load_arm(directory, arm):
         digests = row.get("digests")
         _require(isinstance(digests, list) and len(digests) == len(specs),
                  context, "summary digest population differs from protocol")
-        raw = _read(directory / f"{arm}.eq.{name}.json")
+        raw = read(f"{arm}.eq.{name}.json")
         choices = raw.get("choices")
         _require(isinstance(choices, list) and len(choices) == len(specs),
                  context, "raw choice population differs from protocol")
