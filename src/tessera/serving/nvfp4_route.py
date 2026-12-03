@@ -2,9 +2,8 @@
 
 E2M1x2 WINDOW L14 wires over LUT16 are prepared into rank-local packed
 inputs and served by the block-scaled FP4 tensor-core library. Each fused
-module role retains its own LUT and weight global; its FP32 epilogue is
-weight global / the checkpoint's static activation global. No whole-weight
-expansion, cross-role scale remapping or TCQ compatibility reader is used.
+role retains its LUT. T1 uses the ratio of the weight and activation globals.
+T2 uses the weight global and two dynamic activation multipliers per row.
 
 Dense roles are frozen at load, including column descriptors and carried
 row-cut start states. The same native launch runs eagerly and under CUDA
@@ -21,10 +20,11 @@ import torch
 from .scheme import MODES
 from .residency import layer_resident_tensors
 from ..kernel_a4 import a4_quantize_activation
-from ..routed_fused_e2m1 import dense_forward_quantized, prepare_dense_roles
+from ..routed_fused_e2m1 import dense_forward_quantized, dense_forward_quantized_t2, prepare_dense_roles
+from .dispatch_spec import DENSE_WINDOW_NVFP4_T2
 from .scheme import (FUSED_WINDOW_DENSE_E2M1_SYMBOL, GROUP_SIZE, ROUTES, STRUCTURE_DENSE,
                      TESSERA_NVFP4, e2m1_shape_reason, launch_pairs,
-                     parse_compact_blob_for_scheme, require_activation_execution, validate_tessera_scheme)
+                     parse_compact_blob_for_scheme, require_full_activation_k, window_nvfp4_two_term, validate_tessera_scheme)
 from .sharding import plan_shard_for_layer, require_axis_supported
 from .telemetry import DECODER_NATIVE_FUSED_WINDOW_DENSE_E2M1, emit_route, route_shape
 
@@ -98,13 +98,14 @@ def build_tessera_nvfp4_method(scheme, prefix: str, mode: str):
     checkpoint's declaration for this target, validated here so an unserveable
     geometry is refused at method construction rather than at the first forward.
     """
-    resolved = mode
-    if resolved not in MODES:
-        raise ValueError(f"unknown residency mode {resolved!r}")
+    if mode not in MODES:
+        raise ValueError(f"unknown residency mode {mode!r}")
     declared = validate_tessera_scheme(scheme, prefix)
-    require_activation_execution(declared, prefix)
     if declared["family"] != TESSERA_NVFP4:
         raise ValueError(f"{prefix}: the NVFP4 route serves {TESSERA_NVFP4}, not {declared['family']}")
+    operator = declared["activation_contract"]
+    two_term = window_nvfp4_two_term(declared, prefix, mode)
+    forward = dense_forward_quantized_t2 if two_term else dense_forward_quantized
     columns, wire_bytes = declared["columns"], declared["wire_bytes"]
     assert columns % GROUP_SIZE == 0
 
@@ -129,6 +130,7 @@ def build_tessera_nvfp4_method(scheme, prefix: str, mode: str):
                                         input_size_per_partition=input_size_per_partition,
                                         output_partition_sizes=output_partition_sizes,
                                         input_size=input_size, output_size=output_size)
+            require_full_activation_k(prefix, operator, plan.axis == "column")
             require_axis_supported(TESSERA_NVFP4, plan)
             for name, whole_rows in declared["roles"]:
                 shard = plan.role(name)
@@ -137,44 +139,43 @@ def build_tessera_nvfp4_method(scheme, prefix: str, mode: str):
                 if reason is not None:
                     raise ValueError(f"{prefix}: role {name!r} rank {plan.tp_rank}: {reason}")
             weight_loader = extra_weight_attrs.get("weight_loader")
-            # The wire and calibrated static A-side global are checkpoint
-            # parameters; packed native inputs are prepared only after load.
             layer.register_parameter("wire_bytes", BasevLLMParameter(
                 data=torch.empty(wire_bytes, dtype=torch.uint8), weight_loader=weight_loader))
-            # NaN until a loader writes it: ``not (nan > 0)`` is True, so a
-            # checkpoint that omits the tensor is refused by the gate below on
-            # this route's own authority.  ``torch.empty`` left whatever the
-            # allocator had, and a positive leftover passed that gate.
-            layer.register_parameter("trellis_input_global_scale", BasevLLMParameter(
-                data=torch.full((1,), float("nan"), dtype=torch.float32),
-                weight_loader=weight_loader))
+            if not two_term:
+                layer.register_parameter("trellis_input_global_scale", BasevLLMParameter(
+                    data=torch.full((1,), math.nan, dtype=torch.float32), weight_loader=weight_loader))
             layer.tessera_shard_plan = plan
             layer.tessera_rows = plan.shard_rows
             layer.tessera_columns = plan.shard_columns
             layer.tessera_groups = plan.shard_columns // GROUP_SIZE
             layer.tessera_mode = self._mode
             layer.tessera_family = TESSERA_NVFP4
-            layer.tessera_activation_contract = declared["activation_contract"]
+            layer.tessera_activation_contract = operator
 
         def process_weights_after_loading(self, layer) -> None:
-            """Validate the static A scale and prepare each rank-local window role."""
-            gs = float(layer.trellis_input_global_scale.data.reshape(-1)[0])
-            if not (gs > 0.0 and math.isfinite(gs)):
-                raise ValueError(
-                    f"{prefix}: trellis_input_global_scale must be a finite positive scalar "
-                    f"(it scales the activations and divides the weight epilogue), got {gs!r}")
-            blob = layer.wire_bytes.data
-            if blob.device.type != "cpu":
-                blob = blob.cpu()
+            """Prepare the rank-local WINDOW roles for the checkpoint operator."""
             device = layer.wire_bytes.device
-            if device.type != "cuda":
-                device = torch.device("cuda")
+            scale = None
+            if two_term:
+                from .nvfp4_quant import extension
+
+                native_ops.require_window_nvfp4_t2_device(device, prefix)
+                extension(device)
+            else:
+                scale = layer.trellis_input_global_scale
+                gs = float(scale.data.reshape(-1)[0])
+                if not (gs > 0.0 and math.isfinite(gs)):
+                    raise ValueError(f"{prefix}: trellis_input_global_scale must be a finite positive scalar, got {gs!r}")
+                if device.type != "cuda":
+                    device = torch.device("cuda")
+            blob = layer.wire_bytes.detach().cpu()
             from ..compact_prep import prepare_window_lut_compact
 
             members = parse_compact_blob_for_scheme(
                 blob.contiguous().numpy().tobytes(), scheme, prefix, device=device)
             plan = layer.tessera_shard_plan
-            native_ops.require_native_fp4_quant(f"{prefix}: the Tessera NVFP4 route's A side")
+            if not two_term:
+                native_ops.require_native_fp4_quant(f"{prefix}: the Tessera NVFP4 route's A side")
 
             def local_units():
                 for name, member in members:
@@ -183,11 +184,13 @@ def build_tessera_nvfp4_method(scheme, prefix: str, mode: str):
                     yield prepare_window_lut_compact(member, rows=cut if plan.axis == "row" else None,
                                                      cols=cut if plan.axis == "column" else None, device=device)
 
-            layer.tessera_a4_roles = prepare_dense_roles(local_units(), layer.trellis_input_global_scale)
-            layer.tessera_decoder = DECODER_NATIVE_FUSED_WINDOW_DENSE_E2M1
-            layer.tessera_symbol = FUSED_WINDOW_DENSE_E2M1_SYMBOL
+            layer.tessera_a4_roles = prepare_dense_roles(local_units(), scale, two_term_act=two_term)
+            layer.tessera_symbol, layer.tessera_decoder = (
+                DENSE_WINDOW_NVFP4_T2 if two_term else (GEMM_SYMBOL, DECODER_NATIVE_FUSED_WINDOW_DENSE_E2M1))
             layer.tessera_roles = [name for name, _wire in members]
-            del layer.wire_bytes, layer.trellis_input_global_scale
+            del layer.wire_bytes
+            if not two_term:
+                del layer.trellis_input_global_scale
 
         # -- residency declaration (#580) -------------------------------
         def resident_tensors(self, layer):
@@ -204,11 +207,15 @@ def build_tessera_nvfp4_method(scheme, prefix: str, mode: str):
             y = torch.empty((int(x2.shape[0]), layer.tessera_rows),
                             dtype=torch.bfloat16, device=x2.device)
             if x2.shape[0]:
-                packed, scales = a4_quantize_activation(x2.contiguous(), layer.tessera_a4_roles[0].gs)
+                if two_term:
+                    from .nvfp4_quant import quantize_nvfp4_multi_term_cuda
+
+                    quantized = quantize_nvfp4_multi_term_cuda(x2.resolve_neg().contiguous(), 2)
+                else:
+                    quantized = a4_quantize_activation(x2.contiguous(), layer.tessera_a4_roles[0].gs)
                 first = 0
                 for role in layer.tessera_a4_roles:
-                    dense_forward_quantized(role, packed, scales,
-                                            out=y[:, first:first + role.rows])
+                    forward(role, *quantized, out=y[:, first:first + role.rows])
                     first += role.rows
             symbol = getattr(layer, "tessera_symbol", GEMM_SYMBOL)
             try:
@@ -225,4 +232,4 @@ def build_tessera_nvfp4_method(scheme, prefix: str, mode: str):
                 y = y + bias
             return y.reshape(*orig[:-1], layer.tessera_rows)
 
-    return TesseraNvfp4LinearMethod(resolved)
+    return TesseraNvfp4LinearMethod(mode)

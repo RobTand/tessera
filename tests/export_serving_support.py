@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from functools import partial
 import os
 import shutil
 import subprocess
@@ -140,3 +141,24 @@ def _selected_export_env(site, repo):
     env["TESSERA_PRODUCER_SOURCE"] = str(repo / "src" / "tessera")
     env.pop("TESSERA_GIT", None)
     return env
+
+
+def activation_checkpoint(tmp_path, monkeypatch, grid, rung, operator, routed, override):
+    module = "model.layers.2.feed_forward." + ("experts" if routed else "w2")
+    target = module if routed else module + ".weight"
+    names = [f"{module}.0.{role}.weight" for role in ("w1", "w2", "w3")] if routed else [target]
+    generator = torch.Generator().manual_seed(2185)
+    safetensors_torch.save_file({name: torch.randn(256, 256, generator=generator).bfloat16() for name in names},
+              str(tmp_path / "model.safetensors"))
+    (tmp_path / "config.json").write_text(json.dumps({
+        "architectures": ["Lfm2MoeForCausalLM"], "hidden_size": 256,
+        "moe_intermediate_size": 256, "num_experts": 1}))
+    plan = tmp_path / "plan.json"
+    plan.write_text(json.dumps({target: {"grid": grid, "q256": rung, "activation_contract": operator}}))
+    out = tmp_path / "out"
+    monkeypatch.setattr(export, "encode_linear_planes", partial(export.encode_linear_planes, scale_refit=0))
+    monkeypatch.setattr(export, "output_partitions", lambda census, name: [256])
+    monkeypatch.setattr("sys.argv", ["export", str(tmp_path), str(out), "--plan-json", str(plan),
+                                    "--device", "cpu", "--allow-unrouted",
+                                    *(["--allow-unserveable"] if override else [])])
+    return module, out

@@ -426,9 +426,11 @@ class FusedRoutedE2M1MoE:
 
     @property
     def launch_pair(self) -> "tuple[str, str]":
-        from .serving.scheme import ROUTED_FUSED_WINDOW_E2M1_SYMBOL
+        from .serving.dispatch_spec import ROUTED_FUSED_WINDOW_E2M1_SYMBOL, ROUTED_WINDOW_NVFP4_T2
         from .serving.telemetry import DECODER_NATIVE_ROUTED_FUSED_WINDOW_E2M1
 
+        if self.two_term_act:
+            return ROUTED_WINDOW_NVFP4_T2
         return ROUTED_FUSED_WINDOW_E2M1_SYMBOL, DECODER_NATIVE_ROUTED_FUSED_WINDOW_E2M1
 
     def named_tensors(self):
@@ -702,7 +704,7 @@ def prepare_dense_role_t2(unit) -> DenseE2M1RoleT2:
 
 
 def prepare_dense_roles(units, gs=None, *, two_term_act=False) -> list[DenseE2M1Role | DenseE2M1RoleT2]:
-    """Freeze a module's projections with one shared FP32 activation global."""
+    """Prepare the projections. Only T1 shares an FP32 activation global."""
     roles = []
     for unit in units:
         reason = dense_role_reason(unit)
