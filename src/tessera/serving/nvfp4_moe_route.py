@@ -23,6 +23,7 @@ from typing import Mapping
 
 import torch
 
+from .short_conv_profile import install_short_conv_profile_output
 from ..errors import GrammarError
 from ..moe_layout import W13_PROJECTIONS, validate_moe_wire_lengths
 from .scheme import MODE_RESIDENT, MODES
@@ -523,6 +524,8 @@ def build_tessera_nvfp4_moe_method(scheme: Mapping, prefix: str, mode: str, laye
             # serves; build it here, once, from the model's own facts.
             self.moe_quant_config = self.get_fused_moe_quant_config(layer)
             layer.tessera_backend, layer.tessera_decoder = layer.tessera_routed_fused.launch_pair
+            if two_term:
+                install_short_conv_profile_output()
 
 
         def get_fused_moe_quant_config(self, layer):

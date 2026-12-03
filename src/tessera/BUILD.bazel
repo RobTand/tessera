@@ -1794,6 +1794,7 @@ ts_py_library(
         ":serving/residency",
         ":serving/scheme",
         ":serving/sharding",
+        ":serving/short_conv_profile",
         ":serving/telemetry",
         ":serving/window",
     ],
@@ -2123,6 +2124,7 @@ ts_py_library(
         ":serving/native_ops",
         ":serving/residency",
         ":serving/scheme",
+        ":serving/short_conv_profile",
         ":serving/telemetry",
         ":window_gemm_grouped",
     ],
@@ -2159,6 +2161,7 @@ ts_py_library(
         ":serving/residency",
         ":serving/scheme",
         ":serving/sharding",
+        ":serving/short_conv_profile",
         ":serving/telemetry",
     ],
 )
