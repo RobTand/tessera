@@ -29,11 +29,28 @@ def test_dump_receives_the_wrappers_requested_topk(wrapper, topk):
     if topk is not None:
         env["TESSERA_KL_TOPK"] = str(topk)
     result = subprocess.run(
-        ["bash", "-c", 'OUT=out; DUMP=out; PORT=1; CORPUS=corpus; MODEL=model; ' + command],
+        ["bash", "-c", 'OUT=out; DUMP=out; PORT=1; CORPUS=corpus; MODEL=model; load_model=model; ' + command],
         env=env, check=True, capture_output=True, text=True)
     argv = result.stdout.splitlines()
     assert "--top-k" in argv, "server max-logprobs is not the dump request's top-K"
     assert argv[argv.index("--top-k") + 1] == str(1024 if topk is None else topk)
+
+
+def test_plugin_wrapper_uses_the_loaded_host_path_for_evidence(tmp_path):
+    loaded, next_model, current = (tmp_path / name for name in ("loaded", "next", "current"))
+    loaded.mkdir()
+    next_model.mkdir()
+    current.symlink_to(next_model, target_is_directory=True)
+    body = (ROOT / "experiments" / "tessera_plugin_served.sh").read_text()
+    dump = re.search(r"if ! (\$PY .*?kl_tool\.py dump .*?); then", body, re.S).group(1)
+    stamp = re.search(r"^build_identity_stamp .*?\n  .*?$", body, re.M | re.S).group()
+    result = subprocess.run(
+        ["bash", "-c", 'capture() { printf "%s\\n" "$@"; }; PY=capture; '
+         'build_identity_stamp() { printf "%s\\n" "${@: -1}"; }; '
+         'MODEL=$1; load_model=$2; ' + dump + "\n" + stamp, "_", str(current), str(loaded)],
+        text=True, capture_output=True, check=True)
+    argv = result.stdout.splitlines()
+    assert (argv[argv.index("--artifact-path") + 1], argv[-1]) == (str(loaded), str(loaded))
 
 
 @pytest.mark.parametrize(("with_prismaquant", "fail_remove"), [(False, False), (True, False), (False, True)])

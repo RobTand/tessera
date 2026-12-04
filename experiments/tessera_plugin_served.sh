@@ -51,19 +51,18 @@ EAGER_FLAG=--enforce-eager; [ "${TESSERA_LANE_EAGER:-1}" = "0" ] && EAGER_FLAG=
 # would not be, since both of the two builds 0.017117 apart sit under one key.
 source "$(dirname "$0")/build_identity.sh"
 mkdir -p "$EXT" "$VLLM_CACHE" "$RUNS"
-MODEL_MOUNT="$(cd "$(dirname "$MODEL")" && pwd)"
-MODEL="$MODEL_MOUNT/$(basename "$MODEL")"
+load_model=$(realpath -e -- "$MODEL") || exit 2
+MODEL_MOUNT=$(dirname -- "$load_model")
 checkpoint_load=(-v "${MODEL_MOUNT}:${MODEL_MOUNT}")
-load_model=$MODEL
+engine_model=$load_model
 if [[ -n ${PRISMAQUANT_ROOT:-} ]]; then
   pq_root="$(cd "$PRISMAQUANT_ROOT" && pwd)"
   if [[ ! -f "$pq_root/prismaquant/serve_checkpoint.py" ]]; then
     echo "PRISMAQUANT_ROOT must contain prismaquant/serve_checkpoint.py" >&2
     exit 2
   fi
-  load_model=$(realpath -e -- "$MODEL")
   checkpoint_load=(-v "$pq_root:/work/prismaquant:ro" -v "$load_model:/model:ro")
-  load_model=/model
+  engine_model=/model
 fi
 echo "serving $MODEL via the tessera plugin ($IMAGE, mode=$MODE, port=$PORT)"
 # Refuse a floating image BEFORE the serve lock (issue #100): a wrapper that
@@ -120,7 +119,7 @@ else
   launch=(vllm serve)
 fi
 shift
-exec "${launch[@]}" "$@" --gpu-memory-utilization "${TESSERA_GPU_MEM_UTIL:-0.85}"' tessera-serve "${PRISMAQUANT_ROOT:+verified}" "$load_model" \
+exec "${launch[@]}" "$@" --gpu-memory-utilization "${TESSERA_GPU_MEM_UTIL:-0.85}"' tessera-serve "${PRISMAQUANT_ROOT:+verified}" "$engine_model" \
   --served-model-name kl-target --host 0.0.0.0 --port 8000 \
   --max-model-len 4096 --max-num-seqs 8 \
   --max-logprobs "${TESSERA_KL_TOPK:-1024}" ${EAGER_FLAG:+$EAGER_FLAG} --trust-remote-code >/dev/null
@@ -145,7 +144,7 @@ curl -s "http://127.0.0.1:${PORT}/v1/completions" -H 'content-type: application/
   -d '{"model":"kl-target","prompt":"The capital of France is","max_tokens":16,"temperature":0}' | $PY -c "import json,sys; print('completion:', repr(json.load(sys.stdin)['choices'][0]['text']))"
 if ! $PY /home/rob/dq-runs/kl_tool.py dump --model kl-target --out "$DUMP" --url "http://127.0.0.1:${PORT}/v1/completions" \
   --top-k "${TESSERA_KL_TOPK:-1024}" \
-  --corpus-contract "$CORPUS" --role student --artifact-path "$MODEL"; then
+  --corpus-contract "$CORPUS" --role student --artifact-path "$load_model"; then
   docker logs "$NAME" > "$LOG" 2>&1 || true
   echo "dump FAILED; serve log at $LOG"; exit 3
 fi
@@ -155,7 +154,7 @@ trap serve_lock_release EXIT
 # After the reap, never before: a stamp that failed first would leave a
 # headless serve holding the GPU.
 build_identity_stamp "$LOG" "${DUMP%.json}.build.json" "$VLLM_CACHE" "$IMAGE" \
-  "$MODE" "${TESSERA_LANE_EAGER:-1}" "$MODEL"
+  "$MODE" "${TESSERA_LANE_EAGER:-1}" "$load_model"
 echo "--- route ---"
 grep -i "TESSERA_NVFP4\|TESSERA_FP8\|tessera\|Using .* for .*GEMM\|Selected .*Kernel for" "$LOG" | grep -iv "warning.*deprecat" | sed 's/.*INFO[^ ]* //' | sort | uniq -c | sort -rn | head -12 || true
 echo "--- KL vs teacher ---"
