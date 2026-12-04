@@ -10966,6 +10966,16 @@ none of these cases qualifies. The producer keeps success and failure counts per
 descriptor with no order, so a success cannot be shown to follow a failure. A
 failure during the attested attempt disqualifies that attempt.
 
+`graph_receipt.verify` returns a refusal reason, and never raises, for every
+consumer input: a `serve` that is not a mapping, one that omits a scope field,
+or one with an invalid `tensor_parallel_size` or fabric. The schema string
+`tessera.graph_equals_eager.v2` did not change when replay coverage became
+per rank, process and owner (`bd8cb49d9`). A v2 receipt built before that
+change records only the `managers` and `classes` aggregates and no
+`graph.processes`. The rule now finds no replay evidence in it, so it is not
+equal and `verify` refuses it. Its eager measurements stay readable, but it
+attests no serve. Re-run the graph arms to produce a receipt.
+
 Inventories describe actual descriptor/bound tuples, not a Cartesian product.
 The completed outer capture's final graph maps are authoritative; intermediate
 inner inventories cannot add graphs removed by a model override. The legacy

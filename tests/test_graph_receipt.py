@@ -122,6 +122,54 @@ def test_a_serve_that_does_not_name_its_scope_is_refused():
     assert "does not name" in gr.verify(_receipt(), serve)
 
 
+@pytest.mark.parametrize("serve", [None, "", 7, [], list(gr.SCOPE_FIELDS), " ".join(gr.SCOPE_FIELDS)])
+def test_a_serve_that_is_not_a_mapping_is_refused_with_a_reason_not_an_exception(serve):
+    why = gr.verify(_receipt(), serve)
+    assert isinstance(why, str) and "serve" in why
+
+
+@pytest.mark.parametrize("size", [
+    True, 0, -1, 1.5, "1", None, pytest.param(-10**5000, id="huge-neg-int"),
+])
+def test_a_serve_with_a_non_integer_tensor_parallel_size_is_refused(size):
+    why = gr.verify(_receipt(), _serve(tensor_parallel_size=size))
+    assert isinstance(why, str) and "tensor_parallel_size" in why
+
+
+class _AmbiguousEq:
+    def __eq__(self, other):
+        raise ValueError("truth value is ambiguous")
+
+
+@pytest.mark.parametrize("bad_fabric", [
+    pytest.param(10**5000, id="huge-int"),
+    pytest.param(_AmbiguousEq(), id="ambiguous-eq"),
+])
+def test_a_serve_with_a_malformed_fabric_is_refused_with_a_reason_not_an_exception(bad_fabric):
+    assert gr.verify(_receipt(), _serve()) is None
+    why = gr.verify(_receipt(), _serve(fabric=bad_fabric))
+    assert isinstance(why, str) and why
+
+
+@pytest.mark.parametrize("bad_schema", [
+    pytest.param(10**5000, id="huge-int"),
+    pytest.param(_AmbiguousEq(), id="ambiguous-eq"),
+])
+def test_a_receipt_with_a_malformed_schema_is_refused_with_a_reason_not_an_exception(bad_schema):
+    why = gr.verify({"schema": bad_schema}, _serve())
+    assert isinstance(why, str) and why
+
+
+def test_a_serve_mapping_that_raises_on_lookup_is_refused_with_a_reason_not_an_exception():
+    import configparser
+    assert gr.verify(_receipt(), _serve()) is None
+    parser = configparser.ConfigParser()
+    parser["serve"] = {k: str(v) for k, v in _serve().items()}
+    parser["serve"]["fabric"] = "%(missing)s"
+    why = gr.verify(_receipt(), parser["serve"])
+    assert isinstance(why, str) and "malformed" in why
+
+
 @pytest.mark.parametrize("damage", [
     lambda r: r["arms"][0].pop("graph"),
     lambda r: r["arms"][0]["passes"][0].pop("members"),
