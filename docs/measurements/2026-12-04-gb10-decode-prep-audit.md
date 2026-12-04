@@ -119,3 +119,47 @@ Path: `/mnt/shared/flux-jobs/tessera-2412-prep/gb10/` ([README](/mnt/shared/flux
 | `ƒ6MoGcTxAuV` (green) | `c92263e79` | 18 passed, 336 skipped; `build_files --check` passed; `graph_impact check --base 053fe4896`: U 13.3% → 13.3%, SCC max 1 → 1, new edges 0; Flux exit 0, payload exit 0, scratch removed |
 
 Population of the green run: NO CUDA (torch 2.10.0+cpu), x86 `dl380g10`, `-n 4`. Skips verbatim: 298 "the lane is a CUDA kernel", 21 "dense WINDOW FP8 requires NVIDIA CUDA", 17 "needs a CUDA device". The CUDA-gated tests that `c92263e79` touches (`test_a_split_that_leaves_an_item_fewer_than_three_chunks_is_refused_by_the_fixup_only`, the GLM-shape and regime tests) did not run. The harness's `gputest` phase covers them on GB10, before `c92263e79` merges. No other forced-split site relied on the removed clamp: `test_dense_fused_window_t2.py:73` forces 1 or 2 at K = 256 (fixup max 2), and `test_dense_fused_window.py:1147` forces 1. Receipts: `/mnt/shared/flux-jobs/tessera-2412-prep/cpu/`.
+
+## 6. Addendum: the kernel commits (4 December, CPU and compile gate only)
+
+Branch `tessera-2412-gb10-decode-kernels`. No GPU job ran. Nothing below is a GB10 timing or a GB10 parity result.
+
+| Commit | Change |
+|---|---|
+| `0ef112511` | Candidate 2: `route_worklist`, one CTA builds the routing tables and zeroes the claim counters |
+| `0e954f95f` | Candidate 1b: routed items claimed in runs of `ceil(N / grid)` |
+| `ba37cb629` | Candidate 1a: per-item `prefetch.global.L2` of the item's words |
+| `fdd0807e8` | Two pre-existing nvcc warnings cleared without a SASS change (#2451 holds the third) |
+
+**Correction to candidate 1a (§3).** The legacy word layout is strided: a column holds `16 * rate` words per 512-row tile, and a 64-row half reads `2 * rate` of them (`col_map`, `cw0 = p * 16 * RL`). A bulk prefetch of "the 512-row tile span" reads the whole tile, which is 512 KiB at rate 4 and K 2048, about 4 times the item. `ba37cb629` prefetches only the 32-byte sectors the copies read, 128 KiB per LFM2.5 gate/up item.
+
+**Correction to candidate 1b.** A guided claim (CAS loop on the counter) was considered and rejected. 48 CTAs on one address serialise up to 48 L2 round trips at the first claim. The fixed run takes one `atomicAdd` per run.
+
+**Compile gate.** nvcc 13.0.88 (conda-forge, CPU only) builds `routed_fused_window.cu` for `sm_121` (E2M1: `sm_121a`) with each loader's own flags (`_cflags`) on x86 Flux. The gate reads `ptxas -v`, `cuobjdump --dump-sass` and `--dump-resource-usage`. Two header shims and one host-declaration patch for glibc 2.41 are recorded in `/mnt/shared/flux-jobs/tessera-2412-kernels/` (`shim/`, `toolkit-glibc241.patch`). It is a screen. The receipt for the binary that GB10 runs is the harness `sass` phase.
+
+| Job | Commit | Functions (value / E4M3 / E4M3-MMA / E2M1) | Stack, spill, LDL, STL | Warning lines | New vs base |
+|---|---|---|---|---|---|
+| `ƒ6Ng4rCHZBm` | `b69f2b270` | 156 / 256 / 292 / 156 | 0 | 3 / 33 / 32 / 22 | -- |
+| `ƒ6NivuGXxFy` | `0ef112511` | 162 / 262 / 298 / 162 | 0 | 3 / 33 / 32 / 22 | 0 |
+| `ƒ6NivuF3xyd` | `0e954f95f` | 162 / 262 / 298 / 162 | 0 | 3 / 33 / 32 / 22 | 0 |
+| `ƒ6Nq2Ex49tB` | `ba37cb629` | 162 / 262 / 298 / 162 | 0 | 3 / 33 / 32 / 22 | 0 |
+| `ƒ6Nq2EyY9AX` | `fdd0807e8` (code tree of the branch tip) | 162 / 262 / 298 / 162 | 0 | 2 / 2 / 2 / 21 | 0 |
+
+The base warnings are #549-D (`cm_nxt`, every library), #128-D (30 lines, T2 dense fixup), #177-D (`mma16832_e4m3`) and, in E2M1 only, 20 more #177-D unused shared helpers. `fdd0807e8` clears #128-D and `mma16832_e4m3`. #2451 holds the rest. No function's register count changed at any commit. The per-function SASS opcode histograms move as follows:
+- `0ef112511` adds the 6 worklist instantiations (40 registers) and moves no existing function in value, E4M3 or E4M3-MMA. The E2M1 names do not match across this build pair, so that comparison is inconclusive.
+- `0e954f95f` and `ba37cb629` each move exactly the non-dense routed kernels (45 value, 60 E4M3, 96 E4M3-MMA) and no E2M1 function.
+- `fdd0807e8` moves nothing.
+
+At `ba37cb629` the value library has 720 `CCTL.E.PF2` sites. Before that commit it has none.
+
+**CPU tests** (x86 `dl380g10`, torch 2.10.0+cpu, NO CUDA, 0 tests allocated on the device; the green run's 3536 skips are CUDA, ROCm, vLLM, PrismaQuant and box-artifact reasons, verbatim in its stdout):
+
+| Job | Commit | Result |
+|---|---|---|
+| `ƒ6NP5sNEbou` (red) | `b69f2b270` + the new CPU tests | 2 failed as required: `TypeError: _routing_tables() takes 5 positional arguments but 6 were given`; `AttributeError: '_Routing' object has no attribute 'claim'` |
+| `ƒ6NtaPNQ5Y3` (green) | `fdd0807e8` | 8383 passed, 8 failed, 3536 skipped. The 8 failures are the base check's 8, at the same lines: `test_issue_refs.py:104` (stale issue snapshot), `test_rung_allowability.py:221` and `test_rung_performant_policy.py:710` (`jsonschema` absent from the venv), `test_kernel_shape_guards.py:367` x3 and `:499`, `test_kernel_window.py:635` (Triton CPU interpreter) |
+| `ƒ6NqGuBxGeB` (base check) | `b69f2b270` | the files that failed in green, alone: 8 failed, 126 passed, 31 skipped, the same 8. An earlier run of the same selection on a pre-rewrite tip also timed out twice in `test_ig790_verify.py` subprocesses under 8 workers; that file alone on the tip passed (3 passed, `ƒ6NqgYisrab`), and it passed in `ƒ6NtaPNQ5Y3` |
+
+The green run is every test file whose graph closure holds a file that the branch changes (`tools/bazel/graph.py` selectors: 370 files), `-n 8`. `build_files --check` and `graph_impact check --base b69f2b270` passed (SCC max 1 → 1).
+
+The CUDA-gated tests that these commits add (`test_route_worklist.py` parity, graph replay and refusals; `test_routed_claim_schedule.py`) have not run. They have no pre-fix failure line from this box. The harness `gputest` (`GPUTEST=kernels`), `kparity` and `sass` phases cover them on GB10.
