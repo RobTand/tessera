@@ -9755,8 +9755,8 @@ validates the manifest structure even with `--no-manifest-lanes`. Before JSON
 parsing, the census limits `tessera_serving_manifest.json`, `quant_config.json`,
 and `weight_content_manifest.json` to 128 MiB each. It limits `config.json` and
 other load configs to 16 MiB each. It resolves the source path once.
-vLLM loads the checkpoint in place only when that
-directory is itself a read-only mount point.
+vLLM loads the checkpoint in place only when that directory is a read-only mount point.
+On Linux, the kernel mount table must contain the exact checkpoint path.
 The census checks file change times to detect writes through a writable alias.
 For other checkpoint directories, it copies each load file into a private 0700 directory.
 It uses FICLONE when available and streams the copy otherwise. It checks source

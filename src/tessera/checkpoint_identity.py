@@ -16,6 +16,7 @@ import re
 import shutil
 import stat
 import struct
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from tempfile import TemporaryDirectory
@@ -464,11 +465,11 @@ def _require_protected_path_chain(path, *, as_parent=False):
 def _is_read_only_mount(path, fd):
     if not os.fstatvfs(fd).f_flag & os.ST_RDONLY:
         return False
-    if os.path.ismount(path):
-        return True
+    if not sys.platform.startswith("linux"):
+        return os.path.ismount(path)
     escaped = re.sub(rb"[\\ \t\n]", lambda m: b"\\%03o" % m[0][0], os.fsencode(path))
     with open("/proc/self/mountinfo", "rb") as mounts:
-        return any(line.split()[4] == escaped for line in mounts)
+        return any(line.split(b" ", 5)[4] == escaped for line in mounts)
 
 
 def _copy_load_file(reader, path):
