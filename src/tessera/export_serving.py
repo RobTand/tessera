@@ -1789,7 +1789,11 @@ def check_native_class_geometry(record, *, fit_tp_size=1, allow_unserveable=Fals
                         for rank in range(tp_size):
                             why = None
                             try:
-                                rates = bresenham_rate_schedule(root_from_q256(rung), geometry["columns"], cap=8)
+                                recipe = served_recipe(record["grid"], rung, STRUCTURE_ROUTED_MOE)
+                                code_rung = int(rung) * int(record["grid"].arity)
+                                cap = body_rate_cap(recipe.body, record["grid"])
+                                rates = bresenham_rate_schedule(
+                                    root_from_q256(code_rung), geometry["columns"], cap=cap)
                                 layout = {"group": group, "projection": projection, "rows": geometry["rows_each"],
                                           "cols": geometry["columns"], "rates": rates}
                                 cut = routed_unit_rank_cut(layout, tp_size, rank)
