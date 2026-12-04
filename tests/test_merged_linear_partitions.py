@@ -373,3 +373,30 @@ def test_a_smoke_bound_that_empties_the_plan_is_refused_like_the_default(
     out = tmp_path / "out"
     assert not out.exists() or not list(out.glob("*.safetensors")), (
         "the refusal fired only after writing the checkpoint")
+
+
+@pytest.mark.parametrize("counts,sizes,expected", [
+    ([8192, 4096], [2048, 2048, 4096, 4096],
+     [("qkv.0", 0, 2048), ("qkv.1", 2048, 2048), ("qkv.2", 4096, 4096), ("z", 0, 4096)]),
+    ([5, 7], [2, 3, 4, 3], [("qkv.0", 0, 2), ("qkv.1", 2, 3), ("z.0", 0, 4), ("z.1", 4, 3)]),
+])
+def test_contiguous_sources_round_trip(counts, sizes, expected):
+    rows = dict(zip(("m.qkv.weight", "m.z.weight"), counts))
+    parts = partition_members("m.packed", list(rows), rows, sizes)
+    assert [(p.role, p.row_offset, p.rows) for p in parts] == expected
+    source = torch.arange(sum(counts) * 2).reshape(-1, 2)
+    weights = dict(zip(rows, source.split(counts)))
+    assert torch.equal(torch.cat([exporter.dense_role_weight(weights[p.tensor], p) for p in parts]), source)
+
+
+@pytest.mark.parametrize("counts,sizes,pad,member,reason", [
+    ([3000, 5192], [2048, 2048, 4096], 0, "m.qkv.weight", "boundary"),
+    ([4096, 4097], [2048, 2048, 4096], 0, "m.z.weight", "sum"),
+    ([4095, 4096], [2048, 2048, 4096], 1, "m.qkv.weight", "padding"),
+])
+def test_contiguous_sources_refuse_invalid_geometry(counts, sizes, pad, member, reason):
+    rows = dict(zip(("m.qkv.weight", "m.z.weight"), counts))
+    with pytest.raises(ValueError) as error:
+        partition_members("m.packed", list(rows), rows, sizes, padding_rows={"m.qkv.weight": pad})
+    for detail in ("m.packed", member, str(sizes), reason):
+        assert detail in str(error.value)
