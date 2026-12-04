@@ -1,4 +1,4 @@
-"""Read the IMG-N mask for local expert rows."""
+"""Read the vLLM padding mask for local expert rows."""
 
 import torch
 
@@ -27,8 +27,19 @@ def runtime_padding_mask(rows: int, device: torch.device, *, local_rows: bool):
     if not local_rows:
         return None
     from vllm import envs
+    if not getattr(envs, "VLLM_MOE_SKIP_PADDING", False):
+        return None
     from vllm.forward_context import get_forward_context, is_forward_context_available
 
-    if getattr(envs, "VLLM_MOE_SKIP_PADDING", False) and is_forward_context_available():
+    if is_forward_context_available():
         return validate_padding(getattr(get_forward_context(), "is_padding", None), rows, device)
     return None
+
+
+def local_routed_inputs(moe, x, expert_ids, routing_weights):
+    """Remove padded contributions before the native expert lookup."""
+    padding = runtime_padding_mask(x.shape[0], x.device, local_rows=local_t2_rows(moe))
+    if padding is None:
+        return x, expert_ids, routing_weights
+    pad = padding[:, None]
+    return x.masked_fill(pad, 0), expert_ids.masked_fill(pad, 0), routing_weights.masked_fill(pad, 0)
