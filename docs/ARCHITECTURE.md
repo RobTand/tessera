@@ -10133,8 +10133,9 @@ The scorer projects all scored rows together. Each target's FP32 logprob
 must agree with vLLM's prompt logprob. The scorer projects the final row
 alone and requires agreement with the greedy sampler.
 A `tessera.served-kl/1` receipt records both checks,
-the observed routes, the resident byte audit, the student weight shard hashes,
+the dispatch counts per window and priced module, the resident byte audit, the student weight shard hashes,
 and the number of scored windows.
+Each scored window must cover every priced module. Every dispatch must report a served RDNA route on the requested platform.
 The scorer hashes the student config, serving manifest, optional weight index, and shards before and after vLLM loads the model.
 
 `kl_tool.py dump` has two regimes and they are two metrics. `--regime

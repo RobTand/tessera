@@ -18,7 +18,7 @@ from tessera.image_metadata import CENSUS_IMAGE_ENV, declared_reference
 from tessera.rdna_regdirect_launch import RDNA_REGDIRECT_PAIRS, RDNA_REGDIRECT_PLATFORMS
 from tessera.serving.census import STRUCTURE_BY_RECORD_KIND
 from tessera.serving.residency import resident_storage_bytes
-from tessera.serving.telemetry import ATTR_PREFIX, read_route
+from tessera.serving.telemetry import observe_routes
 
 CHUNK_ROWS = 16
 
@@ -26,19 +26,19 @@ CHUNK_ROWS = 16
 def live_modules(model, manifest):
     live = {name: layer for name, layer in model.named_modules()
             if callable(getattr(getattr(layer, "quant_method", None), "resident_tensors", None))}
-    modules = []
+    modules = {}
     for name, spec in manifest["modules"].items():
         # vLLM can keep the quant method on the RoutedExperts child of a fused stack.
         live_name = name if name in live else f"{name}.routed_experts"
         kl.require(live_name in live, f"pricing: missing live module {name}")
-        modules.append((name, live.pop(live_name), spec))
+        modules[live.pop(live_name)] = (name, spec)
     kl.require(not live, f"pricing: undeclared live modules {list(live)}")
     return modules
 
 
-def audit(modules, manifest_total, platform_name, records, routes):
+def audit_pricing(modules, manifest_total):
     total = 0
-    for name, layer, spec in modules:
+    for layer, (name, spec) in modules.items():
         owned = list(layer.quant_method.resident_tensors(layer))
         owned.extend((key, buf) for key, buf in layer.named_buffers(recurse=False) if key in ("row_scale", "scale_b"))
         served = resident_storage_bytes(owned)
@@ -46,21 +46,32 @@ def audit(modules, manifest_total, platform_name, records, routes):
         kl.require(type(priced) is int and priced == served, f"pricing {name}: served {served}, priced {priced}")
         total += served
 
-        route = records.pop(layer, None)
-        structure = spec.get("structure", "dense")
-        kl.require(structure in routes and route is not None, f"missing route for {name} ({structure})")
-        kind = STRUCTURE_BY_RECORD_KIND.get(route["kind"])
-        symbol, decoder = route["symbol"], route["decoder"]
-        kl.require(kind == structure and route["platform"] == platform_name, f"unexpected route for {name}: {route}")
-        kl.require(route["state"] == "served", f"route state for {name}: {route['state']}")
-        kl.require((symbol, decoder) in RDNA_REGDIRECT_PAIRS, f"non-RDNA route for {name}: {(symbol, decoder)}")
-        for key in ("symbol", "decoder", "platform", "state"):
-            routes[structure][key + "s"].add(route[key])
-    kl.require(not records, "observed route outside priced modules")
-    kl.require(all(group["symbols"] for group in routes.values()), "missing dense or routed_moe route")
     kl.require(total == manifest_total, f"pricing manifest total {manifest_total}, served {total}")
     return {"exact_match_all_modules": True, "modules": len(modules), "total_priced_bytes": manifest_total,
             "total_served_bytes": total, "total_delta_bytes": total - manifest_total}
+
+
+def audit_routes(events, modules, platform_name, routes):
+    seen = set()
+    for layer, route in events:
+        kl.require(layer in modules, "observed route outside priced modules")
+        name, spec = modules[layer]
+        structure = spec.get("structure", "dense")
+        kl.require(structure in routes and STRUCTURE_BY_RECORD_KIND.get(route["kind"]) == structure,
+                   f"unexpected route for {name}: {route}")
+        kl.require(route["platform"] == platform_name, f"route platform for {name}: {route['platform']}, expected {platform_name}")
+        kl.require(route["state"] == "served", f"route state for {name}: {route['state']}")
+        pair = route["symbol"], route["decoder"]
+        kl.require(pair in RDNA_REGDIRECT_PAIRS, f"non-RDNA route for {name}: {pair}")
+        group = routes[structure]
+        for key in ("symbol", "decoder", "platform", "state"):
+            group[key + "s"].add(route[key])
+        counts = group["module_dispatches"]
+        counts[name] = counts.get(name, 0) + 1
+        seen.add(layer)
+    for layer, (name, spec) in modules.items():
+        kl.require(layer in seen, f"missing route for {name} ({spec.get('structure', 'dense')})")
+    kl.require(all(group["module_dispatches"] for group in routes.values()), "missing dense or routed_moe route")
 
 
 @torch.inference_mode()
@@ -72,7 +83,7 @@ def capture_window(llm, model, tokens, sampling, teacher):
         positions = kwargs.get("positions", args[1] if len(args) > 1 else None)
         captures.append((used.tolist(), positions.tolist(), hidden.detach().clone()))
 
-    with model.register_forward_hook(capture, with_kwargs=True):
+    with observe_routes() as events, model.register_forward_hook(capture, with_kwargs=True):
         generation, = llm.generate([{"prompt_token_ids": tokens}], sampling, use_tqdm=False)
     kl.require(len(captures) == 1, "expected one held-out prefill forward")
     used, positions, hidden = captures[0]
@@ -93,7 +104,7 @@ def capture_window(llm, model, tokens, sampling, teacher):
     anchor = kl.sampler_anchor(model.compute_logits(hidden[-1:]), token, sample.logprobs[0][token].logprob,
                                len(tokens) - 1, teacher.shape[1])
     alignment = kl.prompt_alignment(getattr(generation, "prompt_logprobs", None), tokens[1:], head_logps, teacher.shape[1])
-    return chunks, anchor, alignment
+    return chunks, anchor, alignment, events
 
 
 def score(args, llm, model, sampling, runtime, snapshot):
@@ -110,7 +121,7 @@ def score(args, llm, model, sampling, runtime, snapshot):
     if "model.safetensors.index.json" in files:
         checkpoint["weight_index_sha256"] = files["model.safetensors.index.json"]
     modules = live_modules(model, manifest)
-    routes = {structure: {key: set() for key in ("symbols", "decoders", "platforms", "states")}
+    routes = {structure: dict(symbols=set(), decoders=set(), platforms=set(), states=set(), module_dispatches={})
               for structure in ("dense", "routed_moe")}
     windows, anchors, chunks = [], [], []
     shape = (gate["rows"] - 1, teacher["vocab_size"])
@@ -118,27 +129,26 @@ def score(args, llm, model, sampling, runtime, snapshot):
         window, identity = kl.load_window(args.teacher_manifest.parent, record, shape)
         teacher["windows"].append(identity)
         if i < limit:
-            # A module must publish a fresh record during this forward, even after warmup.
-            for layer in model.modules():
-                if read_route(layer) is not None:
-                    delattr(layer, ATTR_PREFIX + "state")
-            rows, anchor, alignment = capture_window(llm, model, ids[i], sampling, window)
-            observed = {layer: route for layer in model.modules() if (route := read_route(layer)) is not None}
-            pricing = audit(modules, manifest["totals"]["resident_mode_bytes"], args.platform, observed, routes)
+            rows, anchor, alignment, events = capture_window(llm, model, ids[i], sampling, window)
+            audit_routes(events, modules, args.platform, routes)
+            pricing = audit_pricing(modules, manifest["totals"]["resident_mode_bytes"])
             anchors.append(dict(window=i, **anchor))
-            windows.append(dict(window=i, prompt_logprobs=alignment, **kl.summarize(rows)))
+            windows.append(dict(window=i, dispatch_count=len(events), prompt_logprobs=alignment, **kl.summarize(rows)))
             chunks.extend(rows)
         else:
             for block in window.split(CHUNK_ROWS):
                 kl.check_teacher(block)
         del window
-    observed = {s: {k: sorted(v) for k, v in group.items()} for s, group in routes.items()}
+    for group in routes.values():
+        for key in ("symbols", "decoders", "platforms", "states"):
+            group[key] = sorted(group[key])
+    dispatch_count = sum(w["dispatch_count"] for w in windows)
     summary = kl.summarize(chunks)
     receipt = dict(schema="tessera.served-kl/1", status="pass", regime="batch", execution_mode=args.mode,
                    scoring_dtype="float64", capture_mechanism="forward_hook_compute_logits_with_sampler_anchor",
                    scored_row_prompt_logprobs_verified=all(w["prompt_logprobs"]["verified"] for w in windows),
                    teacher=teacher, gate_ids=dict(gate, scored_windows=limit, scored_positions=summary["positions"]),
-                   checkpoint=checkpoint, runtime=runtime, routes=dict(observed, fallback_count=0),
+                   checkpoint=checkpoint, runtime=runtime, routes=dict(routes, dispatch_count=dispatch_count, fallback_count=0),
                    pricing_audit=pricing, anchors=anchors, per_window=windows, **summary)
     data = json.dumps(receipt, allow_nan=False, indent=2) + "\n"
     args.out.parent.mkdir(parents=True, exist_ok=True)
