@@ -455,9 +455,6 @@ def _require_protected_path_chain(path, *, as_parent=False):
         info = component.lstat()
         if not stat.S_ISDIR(info.st_mode):
             raise ValueError(f"load path must use real directories at {component}. {_CENSUS_LOAD_LOCATION}")
-        if os.statvfs(component).f_flag & os.ST_RDONLY:
-            sticky_parent = False
-            continue
         shared = bool(info.st_mode & 0o022)
         if (sticky_parent and info.st_uid not in trusted) or (
             (component != path or as_parent)
@@ -696,7 +693,7 @@ def open_census_checkpoint(model, *, tokenizer=None):
                 raise ValueError(f"cannot create checkpoint load view under {parent}: {exc}. {_CENSUS_LOAD_LOCATION}") from exc
 
         def check_load_path():
-            _require_protected_path_chain(view, as_parent=True)
+            _require_protected_path_chain(view, as_parent=not read_only)
             if read_only and not _is_read_only_mount(source, source_fd):
                 raise ValueError(f"checkpoint changed during census: read-only mount {source}")
 

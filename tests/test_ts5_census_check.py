@@ -627,11 +627,17 @@ def test_census_refuses_restored_source_write(census_model, monkeypatch, read_on
             verify()
 
 
+@pytest.mark.parametrize("read_only", [False, True], ids=["writable", "read-only"])
 @pytest.mark.parametrize("after_load", [False, True])
-def test_census_refuses_mutable_load_path_ancestor(census_model, after_load):
+def test_census_refuses_mutable_load_path_ancestor(census_model, monkeypatch, after_load, read_only):
+    from types import SimpleNamespace
     from tessera.checkpoint_identity import open_census_checkpoint
 
     parent = census_model.parent
+    if read_only:
+        real_statvfs = os.statvfs
+        monkeypatch.setattr(os, "statvfs", lambda path: SimpleNamespace(f_flag=os.ST_RDONLY)
+                            if path == parent else real_statvfs(path))
     with pytest.raises(ValueError, match="unsafe rename"):
         if not after_load:
             parent.chmod(0o775)
