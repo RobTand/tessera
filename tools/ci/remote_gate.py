@@ -35,6 +35,9 @@ GIT_SHA = r'[0-9a-f]{40}'
 DIAGNOSTICS = ('bazel-remote-grpc.log', 'execution_log.binpb.zst')
 DONE = 'COMPLETE_INVOCATION_STATUS'
 LOST = 'DISCONNECTED_INVOCATION_STATUS'
+PARTIAL = 'PARTIAL_INVOCATION_STATUS'
+RECONCILE_SECONDS = 10
+RECONCILE_INTERVAL = 2
 GATE_SHARD_CONCURRENCY = full_shard_plan.COUNT
 
 
@@ -110,7 +113,8 @@ class BuildBuddy:
 
     def call(self, method, body, timeout=120, raw=False):
         """JSON in; JSON out, or the raw body for GetFile."""
-        base = urllib.parse.urljoin(self.api, '/rpc/BuildBuddyService/') if method == 'CancelExecutions' else self.api
+        base = (urllib.parse.urljoin(self.api, '/rpc/BuildBuddyService/')
+                if method in ('GetExecution', 'CancelExecutions') else self.api)
         request = urllib.request.Request(
             base + method, data=json.dumps(body).encode(),
             headers={'x-buildbuddy-api-key': self.key, 'Content-Type': 'application/json'})
@@ -313,36 +317,101 @@ def run_request(args, full_shard=None, selected_shard=None):
     }
 
 
+def _single_record(reply, field):
+    if isinstance(reply, dict) and not reply.get('nextPageToken') and not reply.get('next_page_token'):
+        rows = reply.get(field)
+        if isinstance(rows, list) and len(rows) == 1 and isinstance(rows[0], dict):
+            return rows[0]
+    return {}
+
+
+def _invocation_record(reply, invocation_id):
+    row = _single_record(reply, 'invocation')
+    identity = row.get('id')
+    if (isinstance(identity, dict) and identity.get('invocationId') == invocation_id
+            and all(record.get(key, invocation_id) == invocation_id
+                    for record in (row, identity) for key in ('invocationId', 'invocation_id'))):
+        return row
+    return {}
+
+
+def _execution_failure(reply, invocation_id):
+    row = _single_record(reply, 'execution')
+    execution_id = row.get('executionId')
+    if (row.get('actionMnemonic') != 'RemoteBazelRun' or row.get('stage') not in ('COMPLETED', 4)
+            or not isinstance(execution_id, str) or not execution_id.strip()
+            or any(row.get(key, invocation_id) != invocation_id for key in ('invocationId', 'invocation_id'))):
+        return None
+    status = row.get('status', {})
+    code = status.get('code', 0) if isinstance(status, dict) else None
+    exit_code = row.get('exitCode', 0)
+    if type(code) is not int or type(exit_code) is not int:
+        return None
+    if code:
+        return 'invocation cancelled' if code == 1 else f'RPC status {code}'
+    if exit_code:
+        return f'exit code {exit_code}'
+    return None
+
+
 def await_invocation(client, invocation_id, deadline, interval=None, clock=time.monotonic, sleep=time.sleep,
                      retries=3):
-    """Wait for the run's own terminal status. Returns the invocation record."""
-    errors = 0
-    polls = 0
+    """Wait for this runner's terminal invocation record."""
+    errors = polls = 0
+    reconcile_until = None
+    reconciling = False
+
+    def budget():
+        remaining = (reconcile_until if reconciling else deadline) - clock()
+        if remaining <= 0:
+            reason = 'disconnected' if reconciling else 'did not finish in time'
+            raise RemoteError(f'remote run {invocation_id} {reason}')
+        return remaining
+
     while True:
         delay = interval if interval is not None else (3 if polls < 5 else 5)
         polls += 1
+        timeout = min(budget(), RECONCILE_INTERVAL if reconciling else 120)
         try:
-            found = client.call('GetInvocation', {'selector': {'invocation_id': invocation_id},
-                                                  'include_artifacts': True}).get('invocation', [])
+            reply = client.call('GetInvocation', {'selector': {'invocation_id': invocation_id},
+                                                  'include_artifacts': True}, timeout=timeout)
             errors = 0
         except RemoteError:
-            # One API blip must not fail a whole merge-queue batch.
-            errors += 1
-            remaining = deadline - clock()
-            if errors > retries or remaining <= 0:
-                raise
-            # Keep the original three 15-second retry waits on API errors.
-            sleep(min(15, remaining) if interval is None else interval)
-            continue
-        invocation = found[0] if found else {}
+            if not reconciling:
+                errors += 1
+                remaining = deadline - clock()
+                if errors > retries or remaining <= 0:
+                    raise
+                sleep(min(15 if interval is None else interval, remaining))
+                continue
+            reply = {}
+        budget()
+        invocation = _invocation_record(reply, invocation_id)
         status = invocation.get('invocationStatus')
         if status == DONE:
             return invocation
         if status == LOST:
-            raise RemoteError(f'remote run {invocation_id} disconnected')
-        if clock() > deadline:
-            raise RemoteError(f'remote run {invocation_id} did not finish in time')
-        sleep(delay)
+            if reconcile_until is None:
+                reconcile_until = min(deadline, clock() + RECONCILE_SECONDS)
+            reconciling = True
+        elif status == PARTIAL:
+            reconciling = False
+        if reconciling:
+            next_poll = clock() + RECONCILE_INTERVAL
+            timeout = min(budget(), RECONCILE_INTERVAL)
+            try:
+                evidence = client.call('GetExecution', {'execution_lookup': {'invocation_id': invocation_id}},
+                                       timeout=timeout)
+            except RemoteError:
+                evidence = {}
+            budget()
+            failure = _execution_failure(evidence, invocation_id)
+            if failure:
+                raise RemoteError(f'remote run {invocation_id} disconnected: {failure}')
+            delay = next_poll - clock()
+        delay = min(delay, budget())
+        if delay > 0:
+            sleep(delay)
 
 
 def diagnostics(client, invocation):

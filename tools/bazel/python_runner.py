@@ -325,13 +325,15 @@ def main():
     snapshot = None
     if 'TEST_UNDECLARED_OUTPUTS_DIR' in os.environ:
         snapshot = scratch / 'tl3b.json'
-        (private / 'bazel_tl3b_outcomes.py').write_text(
+        plugin = scratch / 'plugin'
+        plugin.mkdir()
+        (plugin / 'bazel_tl3b_outcomes.py').write_text(
             'from runpy import run_path\n\n'
             'def pytest_addoption(parser):\n'
             "    parser.addoption('--cpu-check', action='store_true')\n\n"
             'def pytest_configure(config):\n'
             f"    run_path({str(Path(__file__).resolve())!r})['install_tl3b_outcomes'](config, {str(snapshot)!r})\n")
-        environment['PYTHONPATH'] = os.pathsep.join(filter(None, (str(private), environment.get('PYTHONPATH'))))
+        environment['PYTHONPATH'] = os.pathsep.join(filter(None, (str(plugin), environment.get('PYTHONPATH'))))
         pytest_options += ['-p', 'bazel_tl3b_outcomes']
     if os.environ.get('TEST_TOTAL_SHARDS'):
         Path(os.environ['TEST_SHARD_STATUS_FILE']).touch()
