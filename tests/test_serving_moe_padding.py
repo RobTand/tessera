@@ -38,3 +38,12 @@ def test_local_routed_inputs_preserve_live_rows_and_zero_padding(monkeypatch):
         envs.VLLM_MOE_SKIP_PADDING = enabled
         moe.dp_size = dp_size
         assert all(got is original for got, original in zip(padding_mask.local_routed_inputs(moe, *inputs), inputs))
+
+
+@pytest.mark.parametrize("x,ids,weights", [
+    ((3,), (3, 2), (3, 2)), ((3, 4), (3,), (3,)),
+    ((3, 4), (1, 2), (1, 2)), ((3, 4), (3, 2), (1, 2)),
+])
+def test_local_routed_inputs_reject_malformed_shapes_without_mask(x, ids, weights):
+    with pytest.raises(ValueError, match="tokens|routing_weights"):
+        padding_mask.local_routed_inputs(None, torch.empty(x), torch.empty(ids), torch.empty(weights))
