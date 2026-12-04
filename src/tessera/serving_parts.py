@@ -33,7 +33,8 @@ if __package__:
         require_resident_pricing_backend, routed_fused_table_bytes, routed_window_unit_resident_bytes)
     from .metadata import (
         FP8_T2, SUPPORTED_QUANT_METHODS, activation_quant_method, fp4_predicate_record,
-        manifest_role_source, module_activation_contract, requires_input_global_scale, routed_native_library)
+        manifest_role_source, module_activation_contract, require_manifest_roles,
+        requires_input_global_scale, routed_native_library)
 else:
     # A producer can import this file by path without installing Tessera.
     import ast
@@ -68,6 +69,7 @@ else:
     fp4_predicate_record = _metadata.fp4_predicate_record
     manifest_role_source = _metadata.manifest_role_source
     module_activation_contract = _metadata.module_activation_contract
+    require_manifest_roles = _metadata.require_manifest_roles
     requires_input_global_scale = _metadata.requires_input_global_scale
     routed_native_library = _metadata.routed_native_library
     vocab_parallel_rows = import_module(".vocab_geometry", _namespace).vocab_parallel_rows
@@ -550,11 +552,12 @@ def wire_input_scale_key(wire: str) -> str:
 def _expected_outputs(owned: set[str], modules: dict) -> set[str]:
     consumed, outputs = set(), set()
     for name, module in modules.items():
+        roles = require_manifest_roles(module, name)
+        structure = module.get("structure")
         static = requires_input_global_scale(module_activation_contract(module["family"], module, name))
-        for role in module["roles"]:
-            consumed.add(manifest_role_source(module.get("structure"), role))
-        wires = ([(r["tensor"].removesuffix(".weight") + ".wire", r) for r in module["roles"]]
-                 if module.get("structure") == "routed_moe" else [(name + ".wire_bytes", module)])
+        consumed.update(manifest_role_source(structure, role) for role in roles)
+        wires = ([(r["tensor"].removesuffix(".weight") + ".wire", r) for r in roles]
+                 if structure == "routed_moe" else [(name + ".wire_bytes", module)])
         for wire, record in wires:
             scale = wire_input_scale_key(wire)
             if static != ("input_global_scale" in record):

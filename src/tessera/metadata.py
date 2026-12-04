@@ -847,6 +847,13 @@ def fused_module(tensor_name: str, architecture: str | None = None, *,
     return None
 
 
+def require_manifest_roles(module: Mapping, target: str) -> list[dict]:
+    roles = module.get("roles")
+    if not isinstance(roles, list) or not roles:
+        raise ValueError(f"{target}: roles must be a nonempty list")
+    return roles
+
+
 def manifest_role_source(structure: str | None, role: dict) -> str:
     """Return the physical source key for a serving manifest role."""
     tensor = role["tensor"]
