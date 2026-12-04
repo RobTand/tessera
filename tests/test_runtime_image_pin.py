@@ -242,12 +242,19 @@ def test_registry_port_range_for_exact_images_and_tags():
         repo = f"registry:{port}/team/runtime"
         assert require_runtime_image(f"{repo}@{digest}") == f"{repo}@{digest}"
         assert parse_reference(repo + ":release") == (repo, "release", None)
-    for port in ("0", "65536", "9" * 5000):
-        repo = f"registry:{port}/team/runtime"
-        with pytest.raises(ValueError, match="exact digest reference"):
-            require_runtime_image(f"{repo}@{digest}")
-        tagged = repo + ":release"
-        assert parse_reference(tagged) == (tagged, None, None)
+
+
+@pytest.mark.parametrize("port", ["005000", "01", "0", "65536", "9" * 5000],
+                         ids=["zero-padded", "zero-prefix", "zero", "overflow", "too-long"])
+def test_invalid_registry_port(port):
+    from tessera.serving.contract import require_runtime_image
+
+    digest = "sha256:" + "f" * 64
+    repo = f"registry:{port}/team/runtime"
+    with pytest.raises(ValueError, match="exact digest reference"):
+        require_runtime_image(f"{repo}@{digest}")
+    tagged = repo + ":release"
+    assert parse_reference(tagged) == (tagged, None, None)
 
 
 @pytest.mark.parametrize("present", [False, True])

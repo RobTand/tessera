@@ -562,8 +562,9 @@ def cell_arithmetic_identity(cell: Mapping[str, Any]) -> str | None:
 
 def cell_kernel_key(cell: Mapping[str, Any]) -> tuple:
     """Key a cell by build, module kind, and the complete execution scope."""
-    _, execution_modes = cell_runtime_scope(cell)
-    return (cell_kernel_build(cell), cell["structure"], cell["platform"],
+    image, execution_modes = cell_runtime_scope(cell)
+    build = cell_kernel_build(cell)
+    return ((build, image) if cell["runtime"].get("exact_image_only") else build, cell["structure"], cell["platform"],
             cell["family"], cell["regime"], cell_residency_modes(cell), execution_modes,
             cell_activation_contract(cell), cell["runtime"].get("graph_mode", "none"))
 
@@ -1739,6 +1740,7 @@ def validate_serving_contract(contract: Mapping[str, Any], *,
     # attestation.  An entry says it now, per family, in ``executes``.
     _validate_platform_entries(block, contracts_by_family, v72=v72)
     _cell_scope: dict = {}
+    collisions = {"image": ("image",), "build": ("build", "exact_build"), "exact_build": ("build",)}
     cell_ids: set[str] = set()
     cell_structures: list[str] = []
     toolchains_by_image: dict[str, tuple[tuple[str, str], str]] = {}
@@ -1914,16 +1916,21 @@ def validate_serving_contract(contract: Mapping[str, Any], *,
                 "covers only some). An id that names a launch is a second, "
                 "unparsed spelling of `executes` -- exactly the one that went stale.")
         scope = (cell["platform"], cell["family"], cell["structure"], cell["regime"], activation, graph_mode)
+        build = cell_kernel_build(cell)
+        exact = cell["runtime"].get("exact_image_only", False)
+        build_kind = "exact_build" if exact else "build"
         for mode in modes:
             for execution_mode in execution_modes:
-                keys = (("image", runtime_image, scope, mode, execution_mode),
-                        ("build", cell_kernel_build(cell), scope, mode, execution_mode))
-                for key in keys:
-                    clash = _cell_scope.get(key)
-                    if clash is not None:
-                        raise ValueError(
-                            f"{where} ({cell['id']!r}) and {clash!r} both cover "
-                            f"{key}. Overlapping lookup scopes would make the answer depend on table order.")
+                base = (*scope, mode, execution_mode)
+                keys = (("image", runtime_image), (build_kind, build))
+                for kind, value in keys:
+                    key = (kind, value, base)
+                    for prior_kind in collisions[kind]:
+                        clash = _cell_scope.get((prior_kind, value, base))
+                        if clash is not None:
+                            raise ValueError(
+                                f"{where} ({cell['id']!r}) and {clash!r} both cover "
+                                f"{key}. Overlapping lookup scopes would make the answer depend on table order.")
                     _cell_scope[key] = cell["id"]
 
     # A PLATFORM'S SERVE IMAGE IS ONE OF ITS OWN (v10, #456).

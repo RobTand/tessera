@@ -104,24 +104,27 @@ def test_kernel_build_has_a_complete_name(value):
 
 
 
-def test_same_kernel_scope_cannot_hide_behind_another_image():
+@pytest.mark.parametrize("exact,other_exact", [(True, True), (False, False), (True, False), (False, True)])
+@pytest.mark.parametrize("same_image,same_build", [(True, True), (False, True), (True, False), (False, False)])
+def test_cell_overlap_matches_lookup_scope(exact, other_exact, same_image, same_build):
     payload = contract.load_serving_contract()
-    cell = copy.deepcopy(payload["lane_eligibility"]["cells"][0])
-    cell["runtime"]["image"] = "example/other@sha256:" + "c" * 64
-    cell["id"] += contract.cell_runtime_id_suffix(cell)
-    payload["lane_eligibility"]["cells"].append(cell)
-    with pytest.raises(ValueError, match="both cover"):
+    cells = payload["lane_eligibility"]["cells"]
+    cell = cells[0]
+    other = copy.deepcopy(cell)
+    for entry, flag in ((cell, exact), (other, other_exact)):
+        entry["runtime"].update(exact_image_only=flag, must_understand=["exact_image_only"])
+    if not same_image:
+        other["runtime"]["image"] = "example/other@sha256:" + "c" * 64
+    if not same_build:
+        other["runtime"]["kernel_build"] = "build-b"
+    other["id"] += contract.cell_runtime_id_suffix(other)
+    cells.append(other)
+    if same_image or (same_build and not (exact and other_exact)):
+        with pytest.raises(ValueError, match="both cover"):
+            contract.validate_serving_contract(payload)
+    else:
         contract.validate_serving_contract(payload)
-
-
-def test_image_only_scope_cannot_overlap_across_build_names():
-    payload = contract.load_serving_contract()
-    cell = copy.deepcopy(payload["lane_eligibility"]["cells"][0])
-    cell["runtime"]["kernel_build"] = "build-b"
-    cell["id"] += contract.cell_runtime_id_suffix(cell)
-    payload["lane_eligibility"]["cells"].append(cell)
-    with pytest.raises(ValueError, match="both cover"):
-        contract.validate_serving_contract(payload)
+        assert contract.cell_kernel_key(cell) != contract.cell_kernel_key(other)
 
 
 def test_activation_and_graph_select_distinct_cells():

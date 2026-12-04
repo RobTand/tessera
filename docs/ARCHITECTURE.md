@@ -584,7 +584,9 @@ By default, a supplied build selects the portable key. An image-only query requi
 Cells qualified on a patched Qwen4 image must set `runtime.exact_image_only` to `true`
 and `runtime.must_understand` to `["exact_image_only"]` in lane schema v12.
 These cells require the recorded manifest for every lookup. A supplied build must also match.
-A registry port in an image reference must be in the range 1 through 65535.
+Exact-image cells on different manifests can share a build within the same execution scope.
+A portable cell in that scope reserves its build across all images.
+Registry ports use decimal integers from 1 through 65535 without leading zeros.
 Readers must refuse a runtime that marks a field they do not understand.
 Existing defaults, pins, wire bytes, rungs, evidence and paired-rank checks remain unchanged.
 No new device qualification or performance claim accompanies this change.
