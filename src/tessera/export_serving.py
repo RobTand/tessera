@@ -1174,8 +1174,8 @@ def _glm_head_shape(src, shards, config):
     return shape
 
 
-def checkpoint_shards(directory: Path):
-    return directory.glob("*.safetensors")
+def checkpoint_files(directory: Path, *patterns):
+    return (path for pattern in patterns for path in directory.glob(pattern))
 
 
 def quantizable(src: Path, *, selected=(), config=None, snapshot=None, inspected_shapes=None):
@@ -1211,7 +1211,7 @@ def quantizable(src: Path, *, selected=(), config=None, snapshot=None, inspected
                 snapshot.watch(src / shard)
     else:
         shards = {}
-        for path in sorted(checkpoint_shards(src)):
+        for path in sorted(checkpoint_files(src, "*.safetensors")):
             if snapshot is not None:
                 snapshot.watch(path)
             with safe_open(str(path), framework="pt") as handle:
@@ -2497,17 +2497,27 @@ def sync_directory(path):
         os.close(fd)
 
 
-def claim_cached_outputs(output, twin=None):
-    # Claim an ancestor before a nested destination can create it as a parent.
+def claim_export_outputs(resources, output, twin=None, *, fresh):
     paths = (output,) if twin is None else sorted((output, twin))
-    with ExitStack() as claims:
+    with ExitStack() as directories, ExitStack() as locks:
         for path in paths:
             try:
-                path.mkdir(parents=True)
+                path.mkdir(parents=True, exist_ok=not fresh)
             except FileExistsError as exc:
                 raise SystemExit(f"cached export requires a fresh output directory: {path}") from exc
-            claims.callback(path.rmdir)
-        claims.pop_all()
+            marker = path / ".tessera-export.lock"
+            try:
+                marker.touch(exist_ok=False)
+            except FileExistsError as exc:
+                raise SystemExit(f"existing export claim in {path}") from exc
+            locks.callback(marker.unlink)
+            if fresh:
+                # An uncached writer could finish between mkdir and the exclusive claim.
+                if os.listdir(path) != [marker.name]:
+                    raise SystemExit(f"cached export requires a fresh output directory: {path}")
+                directories.callback(path.rmdir)
+        resources.callback(locks.pop_all().close)
+        directories.pop_all()
 
 
 class VerifiedShards:
@@ -2543,7 +2553,7 @@ class VerifiedShards:
         self._verified.remove(shard)
 
 
-def write_dense_cache(args, shards, roles_by_tensor, plan, source, snapshot, inspected_shapes,
+def write_dense_cache(resources, args, shards, roles_by_tensor, plan, source, snapshot, inspected_shapes,
                       identity_for, activation):
     from tessera.cached_unit import CACHE_SCHEMA, make_unit_record
 
@@ -2552,7 +2562,7 @@ def write_dense_cache(args, shards, roles_by_tensor, plan, source, snapshot, ins
         parents.append(parent)
         if parent.is_dir():
             break
-    claim_cached_outputs(args.out)
+    claim_export_outputs(resources, args.out, fresh=True)
     for parent in reversed(parents):
         sync_directory(parent)
     records = {}
@@ -3675,24 +3685,23 @@ def _main(resources):
         stack_plan, input_scales, args.input_scales)
 
     if args.encode_dense_only:
-        write_dense_cache(args, shards, roles_by_tensor, plan, source, source_snapshot,
+        write_dense_cache(resources, args, shards, roles_by_tensor, plan, source, source_snapshot,
                           inspected_shapes, identity_for, activation)
         return
 
     twin = args.stock_twin
+    claim_export_outputs(resources, args.out, twin, fresh=cached_export)
     if cached_export:
-        claim_cached_outputs(args.out, twin)
         staging = resources.enter_context(
             tempfile.TemporaryDirectory(prefix=".verified-source-", dir=args.out))
         verified = VerifiedShards(args.src, staging, source["files"], inspected_shapes)
     else:
         for folder in (args.out,) if twin is None else (args.out, twin):
-            folder.mkdir(parents=True, exist_ok=True)
             # A single shard can replace its own file by atomic rename.
             replaceable = set(shards) if not sharded_source and not args.partition else set()
             index = folder / "model.safetensors.index.json"
             if (folder.samefile(args.src) or index.exists() or index.is_symlink()
-                    or any(path.name not in replaceable for path in checkpoint_shards(folder))):
+                    or any(path.name not in replaceable for path in checkpoint_files(folder, "*.safetensors"))):
                 raise SystemExit(f"existing checkpoint in {folder}; use a fresh output directory")
         verified = None
 
@@ -4330,7 +4339,7 @@ def _main(resources):
     aux_patterns = () if args.partition else ("*.json", "*.txt", "*.jinja", "*.model")
     auxiliary = ((args.src / name for name in source["auxiliary_sha256"])
                  if source_snapshot is not None else
-                 (aux for pattern in aux_patterns for aux in args.src.glob(pattern)))
+                 checkpoint_files(args.src, *aux_patterns))
     for aux in auxiliary:
         if aux.name in ("config.json", "model.safetensors.index.json"):
             continue
