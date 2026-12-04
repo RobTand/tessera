@@ -414,9 +414,11 @@ def check_packed_stock_arithmetic(actual, expected, magnitude_upper, *, k, globa
 
 
 def derive_model_bound(magnitude, *, k: int, identity: str, receipt, device: str | None = None,
-                       output_scale=None, output_dtype: str = "float32"):
+                       output_scale=None, output_dtype: str = "float32", expected_source_sha256=None):
     """Derive a per-instruction accumulation bound from an attested silicon receipt."""
-    model = require_silicon_arithmetic_receipt(receipt, identity=identity, device=device)
+    model = require_silicon_arithmetic_receipt(
+        receipt, identity=identity, device=device, expected_source_sha256=expected_source_sha256
+    )
     if identity == NVIDIA_SM121_MXF4NVF4:
         target = device if device is not None else receipt["device"]["device"]
         out = derive_attested_fp4_bound(

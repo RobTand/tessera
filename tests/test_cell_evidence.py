@@ -1073,7 +1073,13 @@ def test_arithmetic_receipt_gate(contract, tmp_path, case):
 
 
 def test_tree_arithmetic_receipts(contract):
+    from csrc import check_rdna_wmma_arith
     from tessera.serving.contract import check_arithmetic_receipts
 
     if list((ROOT / "docs/measurements/numerics").rglob("*.json")) or any("arithmetic" in c["evidence"] for c in contract["lane_eligibility"]["cells"]):
-        check_arithmetic_receipts(contract, ROOT, ROOT / "docs/measurements/numerics/pass-rule.md")
+        check_arithmetic_receipts(
+            contract,
+            ROOT,
+            ROOT / "docs/measurements/numerics/pass-rule.md",
+            expected_rdna_source_sha256=check_rdna_wmma_arith.source_sha256(),
+        )

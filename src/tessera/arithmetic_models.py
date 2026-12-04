@@ -59,6 +59,55 @@ _RDNA_SOURCE_FILES = frozenset(
     for stem, ext in (("rdna_wmma", "cuh"), ("rdna_quant", "cuh"), ("test_rdna_wmma_arith", "hip"))
 )
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
+GFX_ARCH_RE = re.compile(r"\Agfx[0-9a-f]+\Z")
+
+_RDNA_FOLDED_F16_PROBE_KEYS = frozenset({
+    "nan_cases",
+    "positive_wmma_exact",
+    "signed_conversion_exact",
+    "signed_wmma_exact",
+    "unsigned_conversion_exact",
+    "unsigned_wmma_exact",
+})
+_RDNA_GFX1151_PROBE_KEYS = frozenset({
+    "accumulator_cancel_f32_bits",
+    "alignment_f32_bits",
+    "cancellation_f32_bits",
+    "dot_cancel_f32_bits",
+    "dot_cancel_inputs",
+    "max_abs_residual",
+    "rounding_f32_bits",
+    "rounding_mode",
+})
+_RDNA_GFX1201_PROBE_KEYS = frozenset({
+    "accumulator_cancel_f32_bits",
+    "alignment_bits",
+    "cancellation_a_exact",
+    "cancellation_b",
+    "dot_cancel_f32_bits",
+    "dot_cancel_inputs",
+    "k_groups",
+    "lost_gaps",
+    "retained_gaps",
+    "rounding_f32_bits",
+    "rounding_mode",
+})
+_RDNA_FP8_EXTRA_PROBE_KEYS = frozenset({
+    "nan_f32_bits",
+    "negative_zero_exact",
+    "subnormal_controls_exact",
+    "subnormal_pairs_exact",
+})
+
+
+def cuda_capability_token(major: int, minor: int) -> str:
+    """Return ``sm_<major><minor>`` for a valid single-digit-minor CUDA compute capability."""
+    if type(major) is not int or type(minor) is not int or major <= 0 or not 0 <= minor <= 9:
+        raise ValueError(
+            "CUDA compute_capability must be [major, minor] with major >= 1 and 0 <= minor <= 9, "
+            f"got [{major!r}, {minor!r}]"
+        )
+    return f"sm_{major}{minor}"
 
 # Alignment-truncation recurrence shared with NVIDIA's (64 + 1)*2^-(36 - 1) + 2^-23:
 # each sequential K-group sums w products plus the incoming accumulator at b=25 bits,
@@ -343,7 +392,14 @@ def rdna_strix_residuals(traces) -> dict[str, float]:
     return peaks
 
 
-def validate_rdna_wmma_receipt(receipt, *, arch: str, mode: str, device: str | None = None) -> None:
+def validate_rdna_wmma_receipt(
+    receipt,
+    *,
+    arch: str,
+    mode: str,
+    device: str | None = None,
+    expected_source_sha256: Mapping[str, str] | None = None,
+) -> None:
     """Single authoritative validator for compile-only and live RDNA WMMA arithmetic receipts."""
     _require_rdna_receipt_field(arch in RDNA_ARCHES and mode in ("compile-only", "live"), "requested scope")
     live = mode == "live"
@@ -368,6 +424,19 @@ def validate_rdna_wmma_receipt(receipt, *, arch: str, mode: str, device: str | N
         and all(isinstance(h, str) and bool(_SHA256_RE.fullmatch(h)) for h in sources.values()),
         "source SHA-256",
     )
+    if expected_source_sha256 is not None:
+        _require_rdna_receipt_field(
+            isinstance(expected_source_sha256, Mapping)
+            and set(expected_source_sha256) == _RDNA_SOURCE_FILES
+            and all(isinstance(h, str) and bool(_SHA256_RE.fullmatch(h)) for h in expected_source_sha256.values()),
+            "expected source SHA-256",
+        )
+        for name in sorted(_RDNA_SOURCE_FILES):
+            if sources[name] != expected_source_sha256[name]:
+                raise FP4QualificationError(
+                    f"invalid RDNA arithmetic evidence for source SHA-256 drift on {name}: "
+                    f"receipt has {sources[name]}, in-tree source has {expected_source_sha256[name]}"
+                )
     _require_rdna_receipt_field(
         receipt["quant_input_types"] in (["c10::BFloat16", "c10::Half"], ["hip_bfloat16", "_Float16"]),
         "quant input types",
@@ -415,14 +484,17 @@ def validate_rdna_wmma_receipt(receipt, *, arch: str, mode: str, device: str | N
 
     fold = probes["folded_f16"]
     _require_rdna_receipt_field(
-        isinstance(fold, Mapping)
-        and type(fold.get("positive_wmma_exact")) is int and fold["positive_wmma_exact"] == 1764
-        and type(fold.get("nan_cases")) is int and fold["nan_cases"] == 32,
+        isinstance(fold, Mapping) and set(fold) == _RDNA_FOLDED_F16_PROBE_KEYS,
+        "folded_f16 probe fields",
+    )
+    _require_rdna_receipt_field(
+        type(fold["positive_wmma_exact"]) is int and fold["positive_wmma_exact"] == 1764
+        and type(fold["nan_cases"]) is int and fold["nan_cases"] == 32,
         "folded positive products and NaNs",
     )
     for domain, total, floor in (("unsigned", 2032, 882), ("signed", 4064, 1764)):
-        conv = fold.get(domain + "_conversion_exact")
-        wmma = fold.get(domain + "_wmma_exact")
+        conv = fold[domain + "_conversion_exact"]
+        wmma = fold[domain + "_wmma_exact"]
         _require_rdna_receipt_field(
             type(conv) is int and conv == total and type(wmma) is int
             and (wmma == total if arch == "gfx1201" else floor <= wmma <= total),
@@ -437,7 +509,15 @@ def validate_rdna_wmma_receipt(receipt, *, arch: str, mode: str, device: str | N
     ]
     for kind in sorted(native - {"folded_f16"}):
         probe = probes[kind]
-        _require_rdna_receipt_field(isinstance(probe, Mapping), kind)
+        expected_probe_keys = (
+            _RDNA_GFX1151_PROBE_KEYS
+            if arch == "gfx1151"
+            else (_RDNA_GFX1201_PROBE_KEYS | (_RDNA_FP8_EXTRA_PROBE_KEYS if kind == "fp8_fp8" else set()))
+        )
+        _require_rdna_receipt_field(
+            isinstance(probe, Mapping) and set(probe) == expected_probe_keys,
+            kind + " probe fields",
+        )
         raw_inputs = probe.get("dot_cancel_inputs")
         _require_rdna_receipt_field(
             isinstance(raw_inputs, list) and len(raw_inputs) == len(dot_inputs)
@@ -539,12 +619,24 @@ def _validate_sm121_silicon_receipt(receipt, model: ArithmeticModel, device: str
     return model
 
 
-def require_silicon_arithmetic_receipt(receipt, *, identity: str, device: str | None = None) -> ArithmeticModel:
+def require_silicon_arithmetic_receipt(
+    receipt,
+    *,
+    identity: str,
+    device: str | None = None,
+    expected_source_sha256: Mapping[str, str] | None = None,
+) -> ArithmeticModel:
     """Validate an empirical silicon arithmetic receipt against the named model."""
     model = get_arithmetic_model(identity)
     if model.receipt_schema == "tessera.fp4_mma_attestation.v1":
         return _validate_sm121_silicon_receipt(receipt, model, device)
-    validate_rdna_wmma_receipt(receipt, arch=model.platform, mode="live", device=device)
+    validate_rdna_wmma_receipt(
+        receipt,
+        arch=model.platform,
+        mode="live",
+        device=device,
+        expected_source_sha256=expected_source_sha256,
+    )
     _require_rdna_receipt_field(receipt["arithmetic_model"] == model.receipt_model, f"{model.identity} arithmetic_model")
     for kind in model.probe_kinds:
         _require_rdna_receipt_field(receipt["kernels"][kind]["isa"] == [model.instruction], f"{model.identity} {kind} ISA")
