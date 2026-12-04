@@ -171,7 +171,6 @@ from tessera.alphabet import (  # noqa: E402
 from tessera.bf16_route import BF16_FAMILY  # noqa: E402
 from tessera.container import SCHEMA_MINOR  # noqa: E402
 from tessera.slicing import tp_agnostic_at_minor  # noqa: E402
-from tessera.manifest import body_rate_cap  # noqa: E402
 from tessera.export import (  # noqa: E402
     DEFAULT_CODE, DEFAULT_LDLQ_BLOCK, DEFAULT_LDLQ_SIGMA,
     ActivationSource, encode_linear_planes, encode_linears_planes, served_recipe)
@@ -193,8 +192,8 @@ from tessera.serving.scheme import (  # noqa: E402
     MOE_SHARD_PROJECTIONS as SHARD_PROJECTION, STRUCTURE_DENSE,
     STRUCTURE_ROUTED_MOE, MOE_SOURCE_IN_FIRST_INTERLEAVED,
     MOE_SOURCE_OUT_FIRST_CHUNKED, MOE_SOURCE_UNPACKED,
-    attested_cells, refuse_a_family_with_no_expert_route, refuse_unreachable_lane,
-    refuse_unserveable_wire, require_head_admission, require_head_source_shape, validate_tessera_moe_scheme)
+    attested_cells, refuse_a_family_with_no_expert_route, refuse_unserveable_wire,
+    require_head_admission, require_head_source_shape, require_lane_compatibility, validate_tessera_moe_scheme)
 from tessera.stock import (  # noqa: E402
     FLOAT_QUANTIZED, MIXED_PRECISION, NVFP4_PACK_QUANTIZED, materialize_stock,
     share_global, stock_bytes, vllm_fp4_predicate)
@@ -1026,38 +1025,17 @@ def _unrouted_refusal(verdicts, architectures) -> str:
 
 def check_lanes(lanes, grid, q256: int, where: "str | None" = None,
                 structure: str = STRUCTURE_DENSE) -> None:
-    """Refuse the plan unless every requested LANE can read this rung's wire.
-
-    The second half of the export-time seam, and the half #104 says was
-    missing.  ``check_recipe`` asks whether the ROUTE publishes a decode for
-    these bytes; this asks whether a named lane INSIDE that route can read
-    them -- a different question, and one whose answer was previously
-    discovered per module at LOAD, where the route catches it and serves the
-    same bytes through its other path.  So a checkpoint built to exercise the
-    window GEMV exercised nothing and said so nowhere.
-
-    Placed at the same call sites as ``check_recipe`` -- the default rung and
-    every ``--plan-json`` override, at argument time -- because a refusal
-    after the encode is not a refusal; it is a bill.  There is no override:
-    ``--require-lane`` is itself the opt-in, and a run that wants the rung
-    without the lane simply does not pass the flag.
-    """
     if not lanes:
         return
     recipe = served_recipe(grid, q256, structure)
     target = where or f"--grid {grid.name} --q256 {q256}"
     for lane in lanes:
         try:
-            rates = refuse_unreachable_lane(
-                lane, grid=grid.name, q256=int(q256), rate_cap=body_rate_cap(recipe.body, grid),
-                body=recipe.body.name, plane=recipe.scale_plane.name,
-                window_bits=int(recipe.window_bits), target=target)
+            rates = require_lane_compatibility(
+                lane, grid, q256, family=family_for(grid), structure=structure, body=recipe.body,
+                plane=recipe.scale_plane, window_bits=recipe.window_bits, target=target)
         except ValueError as exc:
-            raise SystemExit(
-                f"{exc}\n\n--require-lane {lane} was passed, so this plan is refused HERE -- "
-                "before a single unit is encoded. Drop the flag to write the rung anyway (it "
-                "serves, through the route's other path), or re-plan onto a rung the lane "
-                "reads.") from exc
+            raise SystemExit(f"--require-lane {lane}: {exc}") from exc
         print(f"  --require-lane {lane}: {target} -> column rates {list(rates)}, readable",
               flush=True)
 
@@ -2752,17 +2730,10 @@ def _main(resources):
                          "for routed stacks, dense activation scales, and the MTP embed/head duplicate.")
 
     ap.add_argument("--require-lane", action="append", default=None, metavar="LANE",
-                    help="refuse the PLAN unless every wire it writes can be read by LANE -- a "
-                         "lane named by the extension module_name_prefix runtime_contract.json "
-                         "publishes it under (tessera_window_gemv). A lane is one launch inside "
-                         "a route, and its eligibility is a function of the RUNG: a rung is a "
-                         "root rate and bresenham mixes the two rates bracketing it, so q256 "
-                         "1006 (root 3.93) is columns at rate 3 and 4 and every unit of that "
-                         "checkpoint refuses the window GEMV at load -- silently, module by "
-                         "module, while the census meant to measure the lane records the "
-                         "fallback (issue #104). Checked at ARGUMENT time, before one unit is "
-                         "encoded, and stamped into the manifest as requires_lanes so the "
-                         "census requires it off the bytes. Repeatable.")
+                    help="require a compatible native extension for each planned wire. "
+                         "Use module_name_prefix from runtime_contract.json. "
+                         "The exporter checks compatibility before encoding and records "
+                         "each lane in the manifest for the serving census. Repeatable.")
     ap.add_argument("--allow-unserveable", action="store_true",
                     help="write research checkpoints with an unsupported wire or activation operator. "
                          "The manifest records each refusal in serving_gate.unserveable_overrides.")
@@ -2875,7 +2846,8 @@ def _main(resources):
     required_lanes = list(dict.fromkeys(args.require_lane or ()))
     check_recipe(default_grid, args.q256,
                  allow_unserveable=args.allow_unserveable, overrides=gate_overrides)
-    check_lanes(required_lanes, default_grid, args.q256)
+    if plan_snapshot is None:
+        check_lanes(required_lanes, default_grid, args.q256)
     _pricing_backend(args.target_platform)
     _check_target_platform_backing(
         args.target_platform, family_for(default_grid), "default",
@@ -3392,6 +3364,8 @@ def _main(resources):
             direct_consumer_costs[module] = direct_consumer_resident_bytes(
                 module, family_for(plan[members[0]][0]), sum(part.rows for part in parts),
                 plan[members[0]][3], [(part.role, part.rows) for part in parts])
+    if required_lanes and plan_snapshot is not None and plan.keys() - overrides.keys():
+        check_lanes(required_lanes, default_grid, args.q256)
     if args.stock_twin is not None:
         for name in plan:
             if activation_quant_method(operators[name]) != SUPPORTED_QUANT_METHODS[0]:

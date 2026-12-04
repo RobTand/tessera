@@ -8593,17 +8593,13 @@ loader agree by construction, and a requirement the contract grows is
 *refused* by any gate that has not learned it -- on the plan side too,
 which used to skip unknown fields. The block is read on both sides:
 
-- **Plan time.** `tessera.export_serving --require-lane LANE`
-  calls `scheme.refuse_unreachable_lane` at argument time, beside
-  `check_recipe`, for the default rung and every plan override. It needs no
-  shape -- reachability is a function of the rung alone (`grammar.rate_set`)
-  -- so it refuses before a unit is encoded and names the offending rates.
-  The decoration classes are decided from the plan's own statement: the
-  keyword defaults state the exporter's pinned plan (whole, undecorated
-  units on a scalar grid), and a caller planning a rotated, diagonal- or
-  release-carrying wire, or one to be sliced into shards, says so and is
-  refused by name. The flag is stamped into the manifest as
-  `requires_lanes`.
+- **Plan time.** `tessera.export_serving --require-lane LANE` checks each
+  selected recipe before encoding. The extension must back the family and
+  structure. The wire check uses the recipe's grid arity and per-code column
+  rates. A default recipe that no planned wire uses does not affect an
+  explicit plan. The manifest records the flag as `requires_lanes`.
+- **Part validation.** Validation and assembly check the sealed
+  `require_lane` option against the parsed head wire with the same rule.
 - **Serve time.** `tools/tessera_route_census.py --require-lane` (or the
   artifact's own `requires_lanes`) makes an arm in which the lane took zero
   modules in every phase a REFUSAL, and writes a `lane_engagement` block

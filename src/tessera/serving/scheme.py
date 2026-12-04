@@ -599,66 +599,43 @@ def lane_wire_report(lane: str, facts: Mapping[str, Any],
             "refusals": refusals, "readable": not refusals}
 
 
+def require_lane_compatibility(lane: str, grid, q256: int, *, family: str, structure: str,
+                               body, plane, window_bits: int, target: str,
+                               contract: Mapping | None = None) -> tuple[int, ...]:
+    """Check the extension's route and the recipe it must read."""
+    from ..manifest import body_rate_cap
+    from .contract import cached_serving_contract, require_lane_route
+
+    contract = cached_serving_contract() if contract is None else contract
+    require_lane_route(lane, family, structure, target, contract)
+    return refuse_unreachable_lane(
+        lane, grid=grid.name, q256=q256, rate_cap=body_rate_cap(body, grid),
+        body=body.name, plane=plane.name, window_bits=window_bits, target=target,
+        grid_arity=grid.arity, structure=structure, contract=contract,
+    )
+
+
 def refuse_unreachable_lane(lane: str, *, grid: str, q256: int, rate_cap: int,
                             body: str, plane: str, window_bits: int,
                             target: str, release_overrides: int = 0,
                             diagonals: bool = False, rotation: str = "NONE",
                             start_state: bool = False,
                             grid_arity: int = 1,
-                            structure: "str | None" = None) -> tuple[int, ...]:
-    """Refuse, AT PLAN TIME, a rung whose columns ``lane`` could never read.
+                            structure: "str | None" = None,
+                            contract: Mapping | None = None) -> tuple[int, ...]:
+    """Check a planned wire against the lane's published requirements.
 
-    THE SEAM MOVES ONE STAGE EARLIER, and that is the whole point of #104.
-    :func:`refuse_unserveable_wire` asks whether the ROUTE publishes a decode
-    for these bytes; this asks whether a named LANE INSIDE that route can read
-    them.  The two are different questions and the second one had no producer
-    side at all: ``kernel_window_gemv.repack_window_body`` raises per unit at
-    LOAD, the streamed FP8 route catches it and serves the same bytes through
-    the torch window decode, and the module reports itself served.  So a
-    checkpoint built to exercise the GEMV lane exercised nothing, 112 modules
-    at a time, and the census that measured it recorded one route and an empty
-    problem list -- an experiment that compared a thing against itself and
-    reported agreement.
-
-    A rung is a ROOT rate: ``grammar.bresenham_rate_schedule`` realises it by
-    mixing the two rates bracketing it, so the rung determines the rate SET
-    without the column count (``grammar.rate_set``) and this gate can run
-    before a single shape is read -- before hours of encoding, which is the
-    difference between a refusal and a bill.
-
-    The rate set here is derived PER WEIGHT (``root_from_q256``), while
-    ``contract._validate_cell_executes`` derives a cell's set PER CODE (rung x
-    arity / 256) -- the encoder's own spelling (``export.encode_linear_planes``
-    writes ``q256 * grid.arity``).  The two agree on every arity-1 grid, which
-    is every grid a lane exists for today, so the disagreement is latent; the
-    decision core is still one home (``decide_lane_requirements``), and if a
-    lane ever grows on an arity-2 route the derivation to change is this one.
-
-    Every bound comes from the packaged contract (``lane_requirements``),
-    never from a constant here: the day the kernel grows a 6-byte lane, the
-    contract changes and this follows it.  The DECISION is
-    :func:`decide_lane_requirements`, the same core the byte-time report and
-    the loader run (#264), so a requirement the contract grows and this gate
-    has not learned refuses the plan rather than being skipped -- the plan
-    side of #206's rule.  Returns the accepted rate set.
-
-    The keyword facts past ``target`` state what the PLAN will write, and
-    their defaults are the exporter's own pinned plan: whole units (no shard
-    ``start_state`` -- a slice is a later act, ``slicing.slice_unit``, which
-    the byte-time gate reads off the wire), unrotated, no diagonals, no
-    RELEASE overrides, a scalar (arity-1) grid.  A caller planning otherwise
-    says so and is refused by name.  ``structure`` is what the plan serves the
-    unit AS (``tessera.structure.STRUCTURES``); it has NO passing default: a
-    lane that publishes a structure-scoped requirement (the fused window
-    lanes' ``column_rates_routed_moe``, tessera#694) refuses a plan that did
-    not state it, and a lane that publishes none does not read it.
+    The column rate is per code. Multiply the per-weight rung by the grid's
+    arity, as the encoder and ``contract.rung_rates`` do.
+    The rung determines the rate set without the number of columns.
+    The default facts describe a whole, undecorated unit on a scalar grid.
+    Supply the structure for lanes with structure-specific requirements.
+    Return the accepted rate set.
     """
-    from fractions import Fraction
-
     from ..grammar import rate_set, root_from_q256
     from .contract import lane_requirements
 
-    requires = lane_requirements(lane)
+    requires = lane_requirements(lane, contract)
     q256 = int(q256)
     still_legal = (
         f"The rung is still legal to ENCODE and to SERVE -- the {lane} lane is one launch "
@@ -666,9 +643,8 @@ def refuse_unreachable_lane(lane: str, *, grid: str, q256: int, rate_cap: int,
         "(for the window GEMV: the torch window decode plus _scaled_mm, same bytes, slower). "
         "What is refused here is only the CLAIM that this artifact exercises the lane.")
 
-    # Per-WEIGHT root (see the docstring): agrees with the per-code spelling in
-    # contract._validate_cell_executes on arity 1, which is every lane's grid.
-    rates = rate_set(root_from_q256(q256), cap=int(rate_cap))
+    root = root_from_q256(q256) * grid_arity
+    rates = rate_set(root, cap=int(rate_cap))
     facts = {
         "rates": rates, "window_bits": int(window_bits), "body": str(body),
         "plane": str(plane), "release_overrides": int(release_overrides),
@@ -691,15 +667,14 @@ def refuse_unreachable_lane(lane: str, *, grid: str, q256: int, rate_cap: int,
             "or plan it as a dense structure, which the lane's one-table dense launch reads "
             "at every rate of column_rates.")
     elif any(refusal.startswith("column_rates") for refusal in refusals):
-        root = Fraction(q256, 256)
         notes = (
-            f" q256={q256} is root rate {float(root):.4f}, which bresenham_rate_schedule "
+            f" q256={q256} is per-code root rate {float(root):.4f}, which bresenham_rate_schedule "
             f"realises as column rates {list(rates)} (runtime_contract.json "
             f"native_extensions[{lane}].lane.requires.column_rates). EVERY unit of a "
             "checkpoint at this rung would refuse the lane at load and be served by the "
             "fallback, so an artifact built to measure the lane would measure the "
             "fallback. Re-plan on a rung whose rate set is inside the published set: an "
-            "integral root lands every column on one rate (q256 = 256*R), and a "
+            "integral root lands every column on one rate, and a "
             "fractional root mixes only the two rates bracketing it.")
     raise ValueError(
         f"tessera lane {lane!r} for {target}: grid {grid!r} at q256={q256} is refused -- "
@@ -911,7 +886,6 @@ def require_head_source_shape(name, shape, config) -> None:
 def require_head_admission(scheme, prefix, grid, source_shape, *, body, plane, span, window_bits,
                            fit_tp_size, target_platform, runtime_image, required_lanes) -> None:
     """Apply the same rule to a planned head and to a parsed head wire."""
-    from ..manifest import body_rate_cap
     from .contract import (PAYLOAD_FAMILY_BY_ROUTE, cached_serving_contract, cell_activation_contract,
                            cell_covers_rung, cell_matches_runtime_image, format_entry, platform_backs)
 
@@ -936,9 +910,9 @@ def require_head_admission(scheme, prefix, grid, source_shape, *, body, plane, s
     refuse_unserveable_wire(grid.name, q256, body.name, plane.name,
                             family=family, span=span, target=prefix, contract=contract)
     for lane in required_lanes or ():
-        refuse_unreachable_lane(lane, grid=grid.name, q256=q256, rate_cap=body_rate_cap(body, grid),
-                                body=body.name, plane=plane.name,
-                                window_bits=window_bits, target=prefix)
+        require_lane_compatibility(lane, grid, q256, family=family,
+                                   structure=scheme.get("structure", STRUCTURE_DENSE), body=body, plane=plane,
+                                   window_bits=window_bits, target=prefix, contract=contract)
     payload = PAYLOAD_FAMILY_BY_ROUTE[family]
     entry = format_entry(payload, contract)
     if (isinstance(target_platform, str) and target_platform in RDNA_REGDIRECT_PLATFORMS

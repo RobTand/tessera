@@ -41,6 +41,7 @@ else:
     import ast
     import sys
     from importlib import import_module
+    from importlib.util import spec_from_file_location
     from types import ModuleType
 
     _directory = Path(__file__).parent
@@ -59,6 +60,8 @@ else:
     _siblings.SUPPORTED_QUANT_METHODS = _constants["SUPPORTED_QUANT_METHODS"]
     _siblings.__path__ = [str(_directory)]
     sys.modules[_namespace] = _siblings
+    __spec__ = spec_from_file_location(f"{_namespace}.serving_parts", __file__)
+    __package__ = _namespace
     _identity = import_module(".checkpoint_identity", _namespace)
     globals().update((name, value) for name, value in vars(_identity).items() if not name.startswith("__"))
     _pricing = import_module(".resident_pricing", _namespace)
@@ -850,15 +853,8 @@ def _prove_head_input_scale(shard, key, declared):
 def _prove_head_container(shard, scheme, module, target, source_shard, source_name, source_config, identity):
     from safetensors import SafetensorError, safe_open
 
-    if __package__:
-        from .errors import TesseraError
-        from .serving.scheme import parse_compact_blob_for_scheme, require_head_admission, require_head_source_shape
-    else:
-        TesseraError = import_module(".errors", _namespace).TesseraError
-        rules = import_module(".serving.scheme", _namespace)
-        parse_compact_blob_for_scheme = rules.parse_compact_blob_for_scheme
-        require_head_admission = rules.require_head_admission
-        require_head_source_shape = rules.require_head_source_shape
+    from .errors import TesseraError
+    from .serving.scheme import parse_compact_blob_for_scheme, require_head_admission, require_head_source_shape
     key = f"{target}.wire_bytes"
     try:
         with safe_open(str(shard), framework="pt") as handle:
