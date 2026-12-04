@@ -3851,10 +3851,18 @@ def check_arithmetic_receipts(contract: Mapping[str, Any], root, rule_path, *,
         if hashlib.sha256(raw).hexdigest() != evidence["sha256"]:
             raise ValueError(f"{at}: sha256 differs")
         summary = json.loads(raw)
-        _require_keys(summary, at, required={"schema", "rule_sha256", "receipt_sha256",
-                                          "tool", "image_digest", "records"})
-        if summary["schema"] != "tessera.numerics_summary.v1" or summary["rule_sha256"] != rule_sha256:
+        projected = summary.get("schema") == "tessera.numerics_summary.v2"
+        fields = {"schema", "rule_sha256", "receipt_sha256", "tool", "image_digest", "records"}
+        if projected:
+            fields.update(("producer_script_path", "producer_script_sha256"))
+        _require_keys(summary, at, required=fields)
+        if (not projected and summary["schema"] != "tessera.numerics_summary.v1") or summary["rule_sha256"] != rule_sha256:
             raise ValueError(f"{at}: schema or rule_sha256 differs")
+        if projected:
+            if not isinstance(summary["producer_script_path"], str) or not summary["producer_script_path"].strip():
+                raise ValueError(f"{at}: producer_script_path must name the producer")
+            if not isinstance(summary["producer_script_sha256"], str) or not _SHA256.fullmatch(summary["producer_script_sha256"]):
+                raise ValueError(f"{at}: producer_script_sha256 must be a SHA-256 digest")
         _require_keys(summary["tool"], f"{at}.tool", required={"commit", "tree_sha256"})
         if not isinstance(summary["tool"]["commit"], str) or not _COMMIT.fullmatch(summary["tool"]["commit"]):
             raise ValueError(f"{at}: tool commit must be a full Git SHA-1")
@@ -3879,17 +3887,31 @@ def check_arithmetic_receipts(contract: Mapping[str, Any], root, rule_path, *,
                 raise ValueError(f"{at}: measured must be an array")
             configurations = set()
             structure = next((c["structure"] for c in contract["lane_eligibility"]["cells"] if c["id"] == record["cell"]), None)
+            fields = {"rung", "rows", "cols", "k_split", "last_tile_partial", "superblock_width"}
+            projections = {}
+            if projected:
+                fields.add("projection")
             for configuration in measured:
-                _require_keys(configuration, f"{at}.measured", required={"rung", "rows", "cols", "k_split", "last_tile_partial", "superblock_width"})
+                _require_keys(configuration, f"{at}.measured", required=fields)
                 values = tuple(configuration[k] for k in ("rung", "rows", "cols", "k_split"))
                 if any(not _is_int(v) or v <= 0 for v in values):
                     raise ValueError(f"{at}: measured must list distinct positive integer configurations")
                 partial, width = configuration["last_tile_partial"], configuration["superblock_width"]
                 if not isinstance(partial, bool) or (structure == "dense" and width is not None) or (structure == "routed_moe" and (not _is_int(width) or width <= 0)):
                     raise ValueError(f"{at}: measured launch configuration is invalid")
-                if values + (partial, width) in configurations:
+                projection = configuration.get("projection")
+                if projected:
+                    if not isinstance(projection, str):
+                        raise ValueError(f"{at}: projection must name the measured operation")
+                    projections.setdefault(values[:2], []).append(projection)
+                key = values + (partial, width, projection)
+                if key in configurations:
                     raise ValueError(f"{at}: measured repeats a launch configuration")
-                configurations.add(values + (partial, width))
+                configurations.add(key)
+            for group in projections.values():
+                complete = sorted(group) == ["down", "gate_up"] if structure == "routed_moe" else set(group) == {"dense"}
+                if not complete:
+                    raise ValueError(f"{at}: measured projection coverage differs for {structure}")
             if {c[0] for c in configurations} != set(record["rungs_pass"]):
                 raise ValueError(f"{at}: measured rungs must equal rungs_pass")
             if set(record["rungs_pass"]) & set(record["rungs_withdrawn"]):
