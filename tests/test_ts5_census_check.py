@@ -453,3 +453,54 @@ def test_census_seals_checkpoint_at_engine_load(
     assert identities[0] != identities[1]
     assert calls == ["load", 1, 8, "load", 1, 8]
     assert all(not path.exists() for path in load_paths)
+
+
+@pytest.fixture
+def census_model(tmp_path):
+    model = tmp_path / "models" / "model"
+    model.mkdir(parents=True)
+    (model / "config.json").write_bytes(b"{}")
+    (model / "w.safetensors").write_bytes(b"weights")
+    (model / "tessera_serving_manifest.json").write_bytes(
+        b'{"modules":{"m":{"roles":[{"tensor":"w","rows":1,"cols":1,"wire_bytes":1}]}}}'
+    )
+    return model
+
+
+@pytest.mark.parametrize(("name", "section"), [
+    (None, None), (".shipcard.extra.safetensors", "weights"),
+    (".shipcard.extra.pqcb", "codebooks"), (".shipcard.note.json", "auxiliary_files"),
+])
+def test_census_identity_includes_shipcard_prefixed_load_files(census_model, name, section):
+    from tessera.checkpoint_identity import open_census_checkpoint
+
+    def sha(raw):
+        return hashlib.sha256(raw).hexdigest()
+
+    def entry(raw):
+        return {"bytes": len(raw), "sha256": sha(raw)}
+
+    def digest(record):
+        return sha(json.dumps(record, separators=(",", ":"), sort_keys=True).encode())
+
+    manifest = (census_model / "tessera_serving_manifest.json").read_bytes()
+    model = {
+        "config_sha": sha(b"{}"),
+        "weights": {"w.safetensors": 7},
+        "auxiliary_files": {"config.json": entry(b"{}"), "tessera_serving_manifest.json": entry(manifest)},
+    }
+    shards = {"w.safetensors": entry(b"weights")}
+    if name is not None:
+        (census_model / name).write_bytes(b"extra")
+        model.setdefault(section, {})[name] = 5 if section == "weights" else entry(b"extra")
+        if section == "weights":
+            shards[name] = entry(b"extra")
+    with open_census_checkpoint(census_model) as (_, _, _, _, verify):
+        assert verify() == {
+            "model_sha": digest(model),
+            "weight_content_sha256": digest({
+                "schema": "prismaquant.weight_content_manifest/1", "algorithm": "sha256",
+                "files": shards,
+            }),
+            "tessera_serving_manifest_sha256": sha(manifest),
+        }
