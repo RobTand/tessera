@@ -572,7 +572,8 @@ def viterbi_columns(
     span: int = 1,
     weights: "torch.Tensor | None" = None,
     impl: str = "auto",
-) -> "tuple[torch.Tensor, torch.Tensor, float]":
+    want_sse: bool = True,
+) -> "tuple[torch.Tensor, torch.Tensor, float | None]":
     """Exact Viterbi down every column at once.
 
     ``targets`` is ``[rows, cols]`` already divided by its group scale.
@@ -604,6 +605,10 @@ def viterbi_columns(
     super-symbol and ``[label | point]`` at the others (``R + 1`` bits); at
     ``L = 1`` every position is ``[select | point]`` and this function is
     bit-identical to the per-position encoder it replaces.
+
+    ``want_sse=False`` returns ``None`` for ``sse``: reading the float waits
+    for the device, and a caller that recomputes the error from the codes
+    has no use for it.
 
     ``impl`` picks the machine, never the answer, exactly as it does on
     ``viterbi_window``.  ``"reference"`` builds a plan for this call alone and
@@ -648,7 +653,7 @@ def viterbi_columns(
         refusal = tcq_fused_refusal(targets, weights, arity)
         if refusal is None:
             return viterbi_columns_fused(targets, weights, forest, code,
-                                         completion, span)
+                                         completion, span, want_sse=want_sse)
         if impl == "fused":
             raise GrammarError(f"the fused TCQ trellis cannot take this call: {refusal}")
 
@@ -679,7 +684,7 @@ def viterbi_columns(
                         span=span, owns_input=False)
         plan.bind(targets, weights)
         plan.run()
-        return plan.anchors, plan.bits, plan.sse()
+        return plan.anchors, plan.bits, plan.sse() if want_sse else None
 
     plan = _tcq_plan(key, device=device, rows=rows, cols=cols,
                      dtype=targets.dtype, weight_dtype=weight_dtype,
@@ -694,9 +699,9 @@ def viterbi_columns(
             # tensors.  The plan is dropped so the next call does not retry.
             _tcq_maps()[0].pop(key, None)
             plan.run()
-            return plan.anchors.clone(), plan.bits.clone(), plan.sse()
+            return plan.anchors.clone(), plan.bits.clone(), plan.sse() if want_sse else None
     plan.replay()
-    return plan.anchors.clone(), plan.bits.clone(), plan.sse()
+    return plan.anchors.clone(), plan.bits.clone(), plan.sse() if want_sse else None
 
 
 @functools.lru_cache(maxsize=64)
@@ -3813,6 +3818,7 @@ def _run_joined(calls: "list[_TrellisCall]", nonfinite):
         return [state[:, i * n:(i + 1) * n] for i in range(len(calls))]
     a, b, _ = viterbi_columns(
         joined, lead.forest, lead.code, lead.level, span=lead.span, weights=joined_w,
+        want_sse=False,
     )
     if len(calls) == 1:
         return [(a, b)]

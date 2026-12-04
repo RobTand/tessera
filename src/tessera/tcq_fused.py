@@ -402,7 +402,7 @@ def _resolve_int(name: str, default: int) -> int:
 
 
 def viterbi_columns_fused(targets: torch.Tensor, weights: "torch.Tensor | None",
-                          forest, code, completion: int, span: int):
+                          forest, code, completion: int, span: int, want_sse: bool = True):
     """The fused CUDA path behind ``encode.viterbi_columns``.
 
     Same arguments, same returns -- ``(anchor_index[steps, cols],
@@ -479,4 +479,4 @@ def viterbi_columns_fused(targets: torch.Tensor, weights: "torch.Tensor | None",
         SHIFT=points.bit_length() - 1, BC=tbc,
         num_warps=twarps, enable_fp_fusion=False,
     )
-    return anchors, bits, float(cost.gather(1, end.unsqueeze(1)).sum())
+    return anchors, bits, float(cost.gather(1, end.unsqueeze(1)).sum()) if want_sse else None
