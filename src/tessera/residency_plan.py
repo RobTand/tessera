@@ -16,7 +16,11 @@ from pathlib import Path
 from .errors import GrammarError
 from .serving_parts import (
     NATIVE_WINDOW_BITS,
+    RDNA_TILE_ROWS,
     dense_resident_bytes_resident_mode,
+    is_rdna_pricing_backend,
+    rdna_group_rates,
+    rdna_regdirect_stack_bytes,
     require_resident_pricing_backend,
     routed_fused_unit_bytes,
     routed_window_unit_resident_bytes,
@@ -126,14 +130,17 @@ def _storage_layout(raw, global_shape: tuple, field: str) -> Mapping:
     kind = storage.get("kind")
     if kind not in ("dense_window", "routed_window", "dense_a4"):
         _refuse("unknown_storage", field + ".kind", f"{field}.kind {kind!r} is not supported")
+    backend = storage.get("backend", "cuda")
+    on_rdna = is_rdna_pricing_backend(backend)
     allowed = {"kind", "backend", "rates", "window_bits", "tile_rows"}
     allowed |= {"arity", "half"} if kind == "dense_a4" else {"family"}
     if kind == "routed_window":
         allowed.add("table_dtype")
+        if on_rdna:
+            allowed.add("projection_group")
     _fields(storage, allowed, field)
-    backend = storage.get("backend", "cuda")
     try:
-        require_resident_pricing_backend(backend)
+        require_resident_pricing_backend(backend, allow_rdna=True)
     except ValueError as exc:
         _refuse("invalid_storage", field + ".backend", str(exc))
     expected_ndim = 3 if kind == "routed_window" else 2
@@ -149,23 +156,43 @@ def _storage_layout(raw, global_shape: tuple, field: str) -> Mapping:
         _integer(storage.get(key), field + "." + key, "invalid_storage", 1)
     from .window_geometry import TILE_ROWS, require_window_geometry
 
-    if storage["tile_rows"] != TILE_ROWS:
+    expected_tile = RDNA_TILE_ROWS if on_rdna else TILE_ROWS
+    if storage["tile_rows"] != expected_tile:
         _refuse("invalid_storage", field + ".tile_rows",
-                f"{field}.tile_rows must match the compact loader row tile {TILE_ROWS}")
+                f"{field}.tile_rows must match the {'RDNA Wave32' if on_rdna else 'compact loader'} row tile {expected_tile}")
     if storage["window_bits"] != NATIVE_WINDOW_BITS:
         _refuse("invalid_storage", field + ".window_bits",
                 f"{field}.window_bits must match the native window width {NATIVE_WINDOW_BITS}")
-    try:
-        require_window_geometry(storage["window_bits"], rates)
-    except GrammarError as exc:
-        _refuse("invalid_storage", field + ".rates", f"{field}.rates: {exc}")
-    if kind != "dense_a4" and storage.get("family") not in ("TESSERA_BF16", "TESSERA_FP8"):
+    if on_rdna:
+        try:
+            rdna_group_rates(rates)
+        except ValueError as exc:
+            _refuse("invalid_storage", field + ".rates", f"{field}.rates: {exc}")
+    else:
+        try:
+            require_window_geometry(storage["window_bits"], rates)
+        except GrammarError as exc:
+            _refuse("invalid_storage", field + ".rates", f"{field}.rates: {exc}")
+    valid_families = ("TESSERA_BF16", "TESSERA_FP8", "TESSERA_NVFP4") if (on_rdna and kind == "routed_window") else ("TESSERA_BF16", "TESSERA_FP8")
+    if kind != "dense_a4" and storage.get("family") not in valid_families:
         _refuse("invalid_storage", field + ".family", f"{field}.family has no window byte accountant")
     if kind == "routed_window":
         dtype = storage.get("table_dtype")
         if not isinstance(dtype, str) or dtype not in DTYPE_BYTES:
             _refuse("invalid_storage", field + ".table_dtype",
                     f"{field}.table_dtype must name a supported data type")
+        if on_rdna:
+            expected_dtype = "bfloat16" if storage["family"] == "TESSERA_BF16" else "uint8"
+            if dtype != expected_dtype:
+                _refuse("invalid_storage", field + ".table_dtype",
+                        f"{field}.table_dtype must be {expected_dtype!r} for RDNA {storage['family']}")
+            # For projection_group='gate_up', global_shape[-2] is the per-projection
+            # row count (inter), not vLLM's stacked 2*inter; the accountant prices
+            # both gate and up projections (P=2) from [E, inter, hidden].
+            group = storage.get("projection_group", "down")
+            if group not in ("down", "gate_up"):
+                _refuse("invalid_storage", field + ".projection_group",
+                        f"{field}.projection_group must be 'down' or 'gate_up', got {group!r}")
     return {**storage, "backend": backend}
 
 
@@ -187,6 +214,12 @@ def _storage_bytes(shape: tuple, width: int, allocation: Mapping, storage, offse
             family = "TESSERA_NVFP4" if kind == "dense_a4" else storage["family"]
             return dense_resident_bytes_resident_mode(family, rows, cols, native_roles=[role], backend=backend)
         experts = shape[0]
+        if is_rdna_pricing_backend(backend):
+            return rdna_regdirect_stack_bytes(
+                storage["family"], rows, rates,
+                projection_group=storage.get("projection_group", "down"),
+                window_bits=storage["window_bits"], experts=experts, backend=backend,
+            )
         unit = routed_window_unit_resident_bytes(storage["family"], rows, cols, rates,
                                                 window_bits=storage["window_bits"],
                                                 tile_rows=storage["tile_rows"], backend=backend)
