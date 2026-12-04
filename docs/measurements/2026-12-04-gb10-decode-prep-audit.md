@@ -39,17 +39,23 @@ Both arms see the same routing. The stock arm reads about 10% more routed bytes 
 
 | Rank | Candidate | B1 | B4 | B8 | Decided by |
 |---|---|---|---|---|---|
-| 1 | Routed BF16_R1024 decode streaming: L2 bulk prefetch of each item's words, expert-contiguous claiming | ≤ 1.2 | ≤ 3.9 | ≤ 6.2 | `attest` breakdown (`routed-proj` kernel ms) and paired `fixed` periods |
+| 1 | Routed BF16_R1024 decode path (where the routed excess lives; what 1a/1b recover is unknown) | ≤ 1.2 | ≤ 3.9 | ≤ 6.2 | `attest` breakdown (`routed-proj` kernel ms against the byte floor) and paired `fixed` periods |
 | 2 | One-kernel route worklist (replaces about 20 of about 25 nodes per MoE layer) | 1.0–1.3 | 1.0–1.3 | 1.0–1.3 | `attest` breakdown (`routing-prep` kernel + gap ms) |
 | 3 | Promote the E4M3 module launch and delete `TESSERA_DENSE_MODULE_LAUNCH` (65 to 30 dense nodes, makespan split) | 0.1–0.2 | 0.1–0.2 | 0.1–0.2 | `parity` + paired `dml` periods |
 
-The figures are ms of ITL per step, as screens. Rank 1 is an upper bound: it assumes that the routed path reaches the stock arm's per-expert efficiency. Ranks 2 and 3 do not explain the growth with batch.
+The figures are ms of ITL per step, as screens. Rank 1 is where the routed excess lives, not what one change recovers: it is the upper bound if the routed path reached the stock arm's per-expert efficiency. Ranks 2 and 3 do not explain the growth with batch.
 
 ### Candidate 1: routed decode schedule (no wire change)
 
-Evidence:
+Two causes can explain the routed excess, and the archive cannot separate them:
+- **Bandwidth-bound with too few bytes in flight.** Change 1a addresses this cause.
+- **Producer LUT-decode-bound.** The producers decode every weight through the shared-memory table, independent of M. A prefetch then recovers nothing.
+
+The `attest` decision rule (harness README) separates them: compare `routed-proj` kernel ms with the step's routed bytes at the repo's measured 232.2 GB/s (`routed_fused.py`, `DENSE_ITEM_FIXED_BYTES` note) and at the stock `routed_proj` rate. These figures are assumed and not measured on this path: 273 GB/s peak, 0.8 µs loaded DRAM latency and about 160 GB/s L2-to-SMEM per SM.
+
+Evidence for the bandwidth cause:
 - `routed_fused_kernel` (`routed_fused_window.cu:904`, `__launch_bounds__(THREADS, 1)`, grid = SM count) streams each item's words through `WORD_STAGES = 3` stages (`:187`) of `w_stage_ints(slot_words) = 2 * BK * slot_words` ints (`:343`). At rate 4 that is 2 KiB per stage, so about 6 KiB is in flight per SM.
-- Little's law for 273 GB/s across 48 SMs needs about 4.5 KiB per SM at 0.8 µs latency, and more under load. The kernel prefetches only the activation, into L1 (`prefetch_a`, `:1196`). It never prefetches weight words into L2.
+- Little's law for 273 GB/s across 48 SMs needs about 4.5 KiB per SM at 0.8 µs latency (assumed). 6 KiB is enough at that latency and is not enough when the loaded latency rises above about 1.1 µs. The kernel prefetches only the activation, into L1 (`prefetch_a`, `:1196`). It never prefetches weight words into L2.
 - The stock arm's `routed_proj` issues `cp.async.bulk.prefetch.L2` for the expert's full row slice before it starts (`multi_term_nvfp4.cu:739-740`).
 
 **Change 1a.** When the producers claim an item, one thread issues `cp.async.bulk.prefetch.L2.global` for the item's word span over all K. The span is the 512-row tile span on the legacy layout, which the neighbouring items of the same expert also read at decode. Prefetch has no semantic effect, so the bits cannot move. Check the L2 footprint (48 × 133 KB in flight) and the M512/M2048 prefill.
@@ -93,14 +99,15 @@ This moves served bits at decode (a different split is a different K order). Ser
 
 ## 4. GB10 harness (ready, not submitted)
 
-Path: `/mnt/shared/flux-jobs/tessera-2412-prep/gb10/` ([README](/mnt/shared/flux-jobs/tessera-2412-prep/gb10/README.md)). `submit.sh` refuses every job until the lead creates `GO`, because the Sparks are reserved for #2405 (Contract v81). It was validated with `bash -n`, `py_compile` and a refused dry run.
+Path: `/mnt/shared/flux-jobs/tessera-2412-prep/gb10/` ([README](/mnt/shared/flux-jobs/tessera-2412-prep/gb10/README.md)). `submit.sh` refuses every job until the lead creates `GO`, because the Sparks are reserved for #2405 (Contract v81). None of it has run on a GPU. It was checked with `bash -n`, `py_compile`, a refused dry run, and a dry run of the kernel classifier over every archived kernel name.
 
 | Phase | What it measures |
 |---|---|
 | `warm` | builds the extension cache once per source commit |
+| `gputest` | the four test files that `c92263e79` touches, `--strict-cuda`, surface JSON under `/out`: device coverage of the edited CUDA tests and of the removed clamp |
 | `parity` | the four LFM2 dense module shapes at R1088 (q/k/v, o, w1/w3, w2). E4M3 T2, E4M3 T1 and value family. M 1/4/8/64/512. Forced-split bitwise equality of setting 0 and setting 1. Value-family bitwise control at the natural split. Eager against two replays and a replay on new inputs, per setting. Natural splits and their ulp difference, informational |
 | `fixed` | paired, interleaved ABBA/BAAB periods (frozen Phase 1 plan) for `dml` (wm0 against wm1) and `stock` (wm0 against t2, the same source and compile mode): B1/B4/B8 decode tok/s, ITL p50/p95, rail W, tok/J |
-| `attest` | ordered per-kernel timelines of 16 decode steps per width. `classify.py` charges each kernel its duration plus its preceding idle gap and gives ms per family: routed-proj, routing-prep, token-sum, dense-quant/proj/reduce, attention, short-conv, bf16-gemm, norm-act. It also checks that the setting reached the worker (dense reduce launches > 0 at 0 and = 0 at 1) |
+| `attest` | (`t2` also in `compile` mode, the published reference) ordered per-kernel timelines of 16 decode steps per width. `classify.py` charges each kernel its duration plus its preceding idle gap and gives ms per family: routed-proj, routing-prep, token-sum, dense-quant/proj/reduce, attention, short-conv, bf16-gemm, norm-act. It also checks that the setting reached the worker (dense reduce launches > 0 at 0 and = 0 at 1) |
 | `prefill` | M512/M2048 TTFT and input tok/s. Run `wm0` on `e3675a99a` and on `faaf696` for the post-#2357 delta |
 | `replaykl` | served KL against the BF16 teacher for each setting |
 
@@ -111,4 +118,4 @@ Path: `/mnt/shared/flux-jobs/tessera-2412-prep/gb10/` ([README](/mnt/shared/flux
 | `ƒ6MoGcYQ8kX` (red) | `053fe4896` + the new test | 2 failed as required (lines in §3); Flux exit 0, payload exit 0, scratch removed |
 | `ƒ6MoGcTxAuV` (green) | `c92263e79` | 18 passed, 336 skipped; `build_files --check` passed; `graph_impact check --base 053fe4896`: U 13.3% → 13.3%, SCC max 1 → 1, new edges 0; Flux exit 0, payload exit 0, scratch removed |
 
-Population of the green run: NO CUDA (torch 2.10.0+cpu), x86 `dl380g10`, `-n 4`. Skips verbatim: 298 "the lane is a CUDA kernel", 21 "dense WINDOW FP8 requires NVIDIA CUDA", 17 "needs a CUDA device". The CUDA-gated tests that `c92263e79` touches (`test_a_split_that_leaves_an_item_fewer_than_three_chunks_is_refused_by_the_fixup_only`, the GLM-shape and regime tests) did not run. The `parity` phase and a strict-CUDA run of `tests/test_dense_fused_window.py` cover them on GB10. Receipts: `/mnt/shared/flux-jobs/tessera-2412-prep/cpu/`.
+Population of the green run: NO CUDA (torch 2.10.0+cpu), x86 `dl380g10`, `-n 4`. Skips verbatim: 298 "the lane is a CUDA kernel", 21 "dense WINDOW FP8 requires NVIDIA CUDA", 17 "needs a CUDA device". The CUDA-gated tests that `c92263e79` touches (`test_a_split_that_leaves_an_item_fewer_than_three_chunks_is_refused_by_the_fixup_only`, the GLM-shape and regime tests) did not run. The harness's `gputest` phase covers them on GB10, before `c92263e79` merges. No other forced-split site relied on the removed clamp: `test_dense_fused_window_t2.py:73` forces 1 or 2 at K = 256 (fixup max 2), and `test_dense_fused_window.py:1147` forces 1. Receipts: `/mnt/shared/flux-jobs/tessera-2412-prep/cpu/`.
