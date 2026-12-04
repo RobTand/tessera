@@ -285,7 +285,8 @@ def checkpoint_tmp_path():
     *((change, None, []) for change in (
         None, "shard", "manifest", "missing", "empty", "nested", "shard_directory",
         "symlink", "redirect", "current_swap", "extra_shard", "extra_shard_drift",
-        "config_redirect", "tokenizer_config_redirect", "tokenizer_redirect", "local_tokenizer",
+        "config_redirect", "tokenizer_config_redirect", "tokenizer_subdir_redirect",
+        "tokenizer_redirect", "local_tokenizer",
         "resolved_model_redirect", "resolved_tokenizer_redirect", "resolved_draft_redirect",
         "requested_multinode", "remote_rank")),
     ("invalid_manifest", b"{}", []),
@@ -342,10 +343,15 @@ def test_census_seals_checkpoint_at_engine_load(
         (model / "config.json").write_text('{"text_config":{"base_model_name_or_path":"org/model"}}')
     if change == "tokenizer_config_redirect":
         (model / "tokenizer_config.json").write_text('{"tokenizer_file":"../outside.json"}')
+    if change == "tokenizer_subdir_redirect":
+        (model / "tokenizer/tokenizer_config.json").write_text(
+            '{"auto_map":{"AutoTokenizer":["org/tokenizer--tokenization.CustomTokenizer",null]}}')
+        lane_flags = ["--tokenizer", str(model / "tokenizer")]
     if change == "tokenizer_redirect":
         lane_flags = ["--tokenizer", "org/tokenizer"]
     if change == "local_tokenizer":
         (model / "tokenizer_config.json").write_text('{"tokenizer_file":"tokenizer/vocab.json"}')
+        (model / "tokenizer/tokenizer_config.json").write_text('{"vocab_file":"vocab.json"}')
         lane_flags = ["--tokenizer", str(model / "tokenizer")]
     if change == "requested_multinode":
         lane_flags = ["--tensor-parallel-size", "2", "--nnodes", "2",
@@ -446,7 +452,8 @@ def test_census_seals_checkpoint_at_engine_load(
             "redirect": "VLLM_MODEL_REDIRECT_PATH", "shard_directory": "other.safetensors",
             "invalid_manifest": "tessera_serving_manifest", "extra_shard_drift": "changed",
             "config_redirect": "base_model_name_or_path",
-            "tokenizer_config_redirect": "tokenizer_file", "tokenizer_redirect": "--tokenizer",
+            "tokenizer_config_redirect": "tokenizer_file", "tokenizer_subdir_redirect": "auto_map",
+            "tokenizer_redirect": "--tokenizer",
             "resolved_model_redirect": "resolved vLLM model",
             "resolved_tokenizer_redirect": "resolved vLLM model tokenizer",
             "resolved_draft_redirect": "resolved vLLM speculative",
