@@ -256,3 +256,59 @@ def test_dense_cells_do_not_attest_moe_and_missing_owners_stay_unattested():
     kwargs["record_owners"] = {"decode": {}}
     block, problems = _tool().all_structure_agreement(records, cells=[cell], **kwargs)
     assert problems == [] and block["agrees"] is None
+
+
+def test_validate_census_observations_honors_declared_activation_contract():
+    """A tessera_activation_v1 checkpoint declares a non-default activation_contract per target."""
+    tool = _tool()
+    image = "example/runtime@sha256:" + "1" * 64
+    child = f"{STACK}.routed_experts"
+    t2 = "e4m3_per_row_unfloored_t2"
+    t1 = "fp8_per_token_dynamic"
+    rec_prefill = {
+        DENSE: {"kind": "dense", "policy": "TESSERA_FP8:resident",
+                "symbol": "tessera::rdna_regdirect_dense_e4m3_t2",
+                "decoder": "native_rdna_regdirect_dense_e4m3_t2",
+                "contract": t2, "state": "served", "shape": "M64:N2048:K2048", "platform": "gfx1201"},
+        child: {"kind": "moe", "policy": "TESSERA_FP8:resident",
+                "symbol": "tessera::rdna_regdirect_routed_e4m3_t2",
+                "decoder": "native_rdna_regdirect_routed_e4m3_t2",
+                "contract": t2, "state": "served", "shape": "M64:N3584:K2048", "platform": "gfx1201"},
+    }
+    rec_decode = {
+        k: dict(v, shape="M1:" + v["shape"].split(":", 1)[1]) for k, v in rec_prefill.items()
+    }
+    expected_map = {
+        ("TESSERA_FP8", "batch", "dense"): {("tessera::rdna_regdirect_dense_e4m3_t2", "native_rdna_regdirect_dense_e4m3_t2")},
+        ("TESSERA_FP8", "decode", "dense"): {("tessera::rdna_regdirect_dense_e4m3_t2", "native_rdna_regdirect_dense_e4m3_t2")},
+        ("TESSERA_FP8", "batch", "moe"): {("tessera::rdna_regdirect_routed_e4m3_t2", "native_rdna_regdirect_routed_e4m3_t2")},
+        ("TESSERA_FP8", "decode", "moe"): {("tessera::rdna_regdirect_routed_e4m3_t2", "native_rdna_regdirect_routed_e4m3_t2")},
+    }
+    base_kwargs = dict(
+        phases_by_rank={"prefill": [rec_prefill], "decode": [rec_decode]},
+        identities=[{"rank": 0, "world_size": 1, "node": "celestia", "device": "cuda:0",
+                     "local_rank": 0, "platform_token": "gfx1201", "runtime_image": image}],
+        refusals_by_rank=[{}],
+        declared={DENSE: "TESSERA_FP8", STACK: "TESSERA_FP8"},
+        declared_rungs={DENSE: 1024, STACK: 1024},
+        declared_contracts={DENSE: t2, STACK: t2},
+        phase_plan={"phase_regimes": {"prefill": "batch", "decode": "decode"}, "expected_m": {}},
+        mode="resident", platform="gfx1201", runtime_image=image, execution_mode="eager",
+        compiled=False, cells=[],
+        contract_for={"TESSERA_FP8": t1},
+        expected=lambda fam, reg, kind: expected_map[(fam, reg, kind)],
+        symbol_for={"TESSERA_FP8": "torch._scaled_mm"},
+        symbol_base=lambda s: s.split(":")[0] if "::" not in s else s,
+        families_by_route={"TESSERA_FP8": "TESSERA_E4M3_K1"},
+        policy_prefixes=("TESSERA_FP8:",),
+    )
+    checked = tool.validate_census_observations(**base_kwargs)
+    assert checked["problems"] == [], checked["problems"]
+
+    # Fail closed if a module declared T2 silently served T1.
+    wrong_decode = {**rec_decode, DENSE: dict(rec_decode[DENSE], contract=t1)}
+    bad = tool.validate_census_observations(
+        **{**base_kwargs, "phases_by_rank": {"prefill": [rec_prefill], "decode": [wrong_decode]}}
+    )
+    assert any(f"contract={t1!r} != {t2!r}" in p for p in bad["problems"]), bad["problems"]
+

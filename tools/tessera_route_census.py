@@ -665,7 +665,8 @@ def draft_observations_by_phase(arms, *, plan):
 def validate_draft_route_records(observations_by_phase, *, source_to_module,
                                  draft_declared, target_identities, phase_regimes,
                                  mode, policy_prefixes, contract_for, expected,
-                                 symbol_base, shape_problem, phase_plan=None):
+                                 symbol_base, shape_problem, phase_plan=None,
+                                 declared_contracts=None):
     """Validate compact draft RPC observations without an engine or device.
 
     The output keeps original source ownership and actual draft module names
@@ -735,7 +736,8 @@ def validate_draft_route_records(observations_by_phase, *, source_to_module,
                     continue
                 if record.get("state") != "served":
                     problems.append(f"{tag}: {name} state={record.get('state')!r}")
-                if record.get("contract") != contract_for[family]:
+                want_contract = (declared_contracts or {}).get(source_module, contract_for[family])
+                if record.get("contract") != want_contract:
                     problems.append(f"{tag}: {name} activation contract disagrees")
                 if record.get("policy") != f"{family}:{mode}":
                     problems.append(f"{tag}: {name} residency/family policy disagrees")
@@ -1372,7 +1374,8 @@ def validate_census_observations(*, phases_by_rank, identities, refusals_by_rank
                                  symbol_for, symbol_base, families_by_route, policy_prefixes,
                                  allow_fallback_decoder=False, expect_modules=None,
                                  required_lanes=(), lane_decoders=None, manifest_lanes=(),
-                                 require_decoder=(), draft=None, kernel_build=None, routed_schemes=None):
+                                 require_decoder=(), draft=None, kernel_build=None, routed_schemes=None,
+                                 declared_contracts=None):
     """Every check a census makes on what its forwards recorded, without an engine or device.
 
     ``main`` gathers the observations -- per-rank route records per phase,
@@ -1431,12 +1434,14 @@ def validate_census_observations(*, phases_by_rank, identities, refusals_by_rank
                     problems.append(
                         f"{tag}{phase}: {name} took a Tessera route but the checkpoint declares none for it")
                     continue
-                scheme = (routed_schemes or {}).get(owner.get(name, name))
+                owner_name = owner.get(name, name)
+                scheme = (routed_schemes or {}).get(owner_name)
                 problems.extend(f"{tag}{phase}: {name} {p}" for p in routed_group_problems(r, scheme, world_size))
                 if r["state"] != "served":
                     problems.append(f"{tag}{phase}: {name} state={r['state']!r} reason={r.get('reason')!r}")
-                if r["contract"] != contract_for[family]:
-                    problems.append(f"{tag}{phase}: {name} contract={r['contract']!r} != {contract_for[family]!r}")
+                want_contract = (declared_contracts or {}).get(owner_name, contract_for[family])
+                if r["contract"] != want_contract:
+                    problems.append(f"{tag}{phase}: {name} contract={r['contract']!r} != {want_contract!r}")
                 if r["policy"] != f"{family}:{mode}":
                     problems.append(f"{tag}{phase}: {name} policy={r['policy']!r} != declared {family}:{mode}")
                 # The (symbol, decoder) pair, not each half alone: the streamed FP8
@@ -1557,6 +1562,11 @@ def validate_census_observations(*, phases_by_rank, identities, refusals_by_rank
                           for name, family in draft_declared.items()}
         draft_module_rungs = {source_to_module[name]: draft_rungs[name]
                               for name in draft_declared}
+        draft_module_contracts = (
+            {source_to_module[name]: draft["contracts"][name]
+             for name in draft_declared if name in draft["contracts"]}
+            if draft.get("contracts") else None
+        )
         (draft_phase_records, draft_phase_owners, draft_rank_records,
          draft_rank_identity, draft_problems, draft_rank_refusals) = (
             validate_draft_route_records(
@@ -1566,7 +1576,8 @@ def validate_census_observations(*, phases_by_rank, identities, refusals_by_rank
                 policy_prefixes=policy_prefixes, contract_for=contract_for,
                 expected=expected, symbol_base=symbol_base,
                 shape_problem=eager_regime_problem,
-                phase_plan=dict(phase_plan, expected_m=draft_expected_m)))
+                phase_plan=dict(phase_plan, expected_m=draft_expected_m),
+                declared_contracts=draft_module_contracts))
         problems.extend(draft_problems)
         draft_agreement, draft_agreement_problems = all_structure_agreement(
             draft_phase_records, cells=cells,
@@ -1967,14 +1978,23 @@ def main() -> int:
     # borrowing one member's cell.
     declared_rungs = {t: declared_rung(g["scheme"])
                       for g in tessera_groups.values() for t in g.get("targets", [])}
+    declared_contracts = {
+        t: g["scheme"]["activation_contract"]
+        for g in tessera_groups.values()
+        if g.get("scheme", {}).get("activation_contract")
+        for t in g.get("targets", [])
+    }
     routed_schemes = {t: g["scheme"] for g in tessera_groups.values() if g["scheme"].get("structure") == "routed_moe"
                       for t in g.get("targets", [])}
     draft_declared = {}
     draft_rungs = {}
+    draft_contracts = {}
     if args.draft_routes:
         body_declared, draft_declared = partition_glm_mtp_targets(cfg, declared)
         draft_rungs = {name: declared_rungs[name] for name in draft_declared}
+        draft_contracts = {name: declared_contracts[name] for name in draft_declared if name in declared_contracts}
         declared_rungs = {name: declared_rungs[name] for name in body_declared}
+        declared_contracts = {name: declared_contracts[name] for name in body_declared if name in declared_contracts}
         declared = body_declared
 
     problems = []
@@ -2013,6 +2033,7 @@ def main() -> int:
                 f"e.g. {dropped[:3]}; the runtime builds no module for them")
         declared = {name_map[t] or t: f for t, f in declared.items()}
         declared_rungs = {name_map[t] or t: r for t, r in declared_rungs.items()}
+        declared_contracts = {name_map[t] or t: c for t, c in declared_contracts.items() if t in name_map}
         routed_schemes = {name_map[t] or t: s for t, s in routed_schemes.items() if t in name_map}
     draft_names = None
     if args.draft_routes:
@@ -2105,7 +2126,8 @@ def main() -> int:
     mode = os.environ.get(TESSERA_MODE_ENV, "")
     checked = validate_census_observations(
         phases_by_rank=phases_by_rank, identities=identities,
-        refusals_by_rank=refusals_by_rank, declared=declared, declared_rungs=declared_rungs, routed_schemes=routed_schemes,
+        refusals_by_rank=refusals_by_rank, declared=declared, declared_rungs=declared_rungs,
+        declared_contracts=declared_contracts, routed_schemes=routed_schemes,
         phase_plan=phase_plan, mode=mode, platform=served_platform,
         runtime_image=args.runtime_image, execution_mode=args.execution_mode,
         kernel_build=args.kernel_build,
@@ -2119,7 +2141,7 @@ def main() -> int:
         lane_decoders=lane_decoders, manifest_lanes=manifest_lanes,
         require_decoder=list(args.require_decoder or ()),
         draft=({"arms": draft_observer_arms, "declared": draft_declared,
-                "rungs": draft_rungs, "source_to_module": draft_names[0],
+                "rungs": draft_rungs, "contracts": draft_contracts, "source_to_module": draft_names[0],
                 "speculative_config": args.speculative_config,
                 "batch_prompts": args.draft_batch_prompts,
                 "native_decoder": lambda family: moe_route.native_decoder(family, token=served_platform),
