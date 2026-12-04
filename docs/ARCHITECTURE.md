@@ -12430,6 +12430,7 @@ The exporter and partition validator also reject GLM MTP draft weights that shar
 The partition validator uses `tensor` as the source key for each dense role and rejects a different `source_tensor`.
 At validation and merge, the sealed plan must select the emitted grid and rung under the head's exact source key.
 The source key must map to the offered head's ".weight" parameter.
+Part validation and merge require a dense head scheme and parse it with the runtime scheme validator.
 The head config scheme must match the sealed selection and manifest role for the grid, rung, family, and activation contract.
 Routed expert roles can use `source_tensor` to name the packed source tensor.
 The source shape must match the config's vocabulary and hidden sizes.

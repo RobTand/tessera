@@ -5,25 +5,12 @@ from types import SimpleNamespace
 from typing import Mapping
 
 from .dispatch_spec import e2m1_shape_reason, mainloop_column_reason
-from .scheme import STRUCTURE_DENSE, TESSERA_BF16, TESSERA_FP8, TESSERA_NVFP4
-
-#: The families whose dense method has been served through a head-shaped
-#: layer by a test.  A family is added here WITH that test.
-HEAD_FAMILIES = (TESSERA_FP8, TESSERA_BF16, TESSERA_NVFP4)
+from .scheme import HEAD_FAMILIES, TESSERA_NVFP4, require_head_scheme
 
 
 def require_head_geometry(scheme: Mapping, prefix: str, layer, *, families=HEAD_FAMILIES) -> None:
     """Refuse a head this route cannot serve."""
-    family = scheme.get("family")
-    if family not in families:
-        raise ValueError(
-            f"tessera target {prefix!r} is the LM head ({type(layer).__name__}) at family "
-            f"{family!r}. This operation supports head families {list(families)}.")
-    structure = scheme.get("structure", STRUCTURE_DENSE)
-    if structure != STRUCTURE_DENSE:
-        raise ValueError(
-            f"tessera target {prefix!r} is the LM head, and its scheme declares structure "
-            f"{structure!r}; a head is one dense module.")
+    require_head_scheme(scheme, prefix, families=families)
     try:
         org = int(layer.org_vocab_size)
         padded = int(layer.num_embeddings_padded)
