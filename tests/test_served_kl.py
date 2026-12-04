@@ -91,6 +91,8 @@ class Engine(torch.nn.Module):
 
     def compute_logits(self, hidden):
         self.projection_rows.append(hidden.shape[0])
+        if self.fault == "projection fallback":
+            emit_route(self.linear, kind="dense", policy="resident", symbol="other", platform="gfx1201", state="fallback")
         table = torch.tensor([[.5, .5], [.25, .75], [.75, .25]], dtype=torch.float64).log()
         if self.fault in ("student NaN", "student Inf"):
             table[0, 1] = float(self.fault.split()[1])
@@ -279,6 +281,7 @@ def test_all_windows(tmp_path):
     ("multiple captures", "expected one held-out prefill forward"),
     ("wrong positions", "held-out prefill token or position mismatch"),
     ("overwritten fallback", "route state for linear: fallback"),
+    ("projection fallback", "route state for linear: fallback"),
     ("overwritten pair", rf"non-RDNA route for linear: {re.escape(str(('other', RDNA_DENSE_BF16_PAIR[1])))}"),
     ("overwritten platform", "route platform for linear: gfx1151, expected gfx1201"),
 ])
