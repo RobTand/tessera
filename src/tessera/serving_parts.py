@@ -9,6 +9,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import math
 import re
 import shutil
 import stat
@@ -829,6 +830,23 @@ def consumed_input_content(path, plan, hessian, authority, scales=None):
     return current
 
 
+def _prove_head_input_scale(shard, key, declared):
+    from safetensors import SafetensorError, safe_open
+
+    try:
+        with safe_open(str(shard), framework="np") as handle:
+            tensor = handle.get_slice(key)
+            if tensor.get_dtype() != "F32" or tensor.get_shape() != [1]:
+                raise ValueError(f"{key}: expected dtype F32 and shape [1]")
+            stored = handle.get_tensor(key).item()
+    except SafetensorError as exc:
+        raise ValueError(f"{key}: {exc}") from exc
+    if not (math.isfinite(stored) and stored > 0.0):
+        raise ValueError(f"{key}: expected a finite positive scalar, got {stored!r}")
+    if type(declared) not in (int, float) or declared != stored:
+        raise ValueError(f"{key}: manifest input_global_scale={declared!r} must equal stored F32 scale {stored!r}")
+
+
 def _prove_head_container(shard, scheme, module, target):
     from safetensors import SafetensorError, safe_open
 
@@ -907,8 +925,12 @@ def _prove_part_contents(rank, count, path, part, manifest, index, whole, source
     if actual != local_map:
         raise ValueError(f"partition {rank}: index disagrees with actual tensor headers")
     for target in heads:
-        shard = actual[f"{target}.wire_bytes"]
-        _prove_head_container(path / shard, schemes[target], modules[target], target)
+        wire = f"{target}.wire_bytes"
+        module = modules[target]
+        _prove_head_container(path / local_map[wire], schemes[target], module, target)
+        if "input_global_scale" in module:
+            key = wire_input_scale_key(wire)
+            _prove_head_input_scale(path / local_map[key], key, module["input_global_scale"])
     return owned, local_map, payloads
 
 
