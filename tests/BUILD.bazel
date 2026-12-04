@@ -3034,6 +3034,7 @@ ts_py_library(
         "test_lfm_measured_cells.py",
         "test_loadcost_sweep.py",
         "test_loader_throughput_contract.py",
+        "test_lut_eliminate.py",
         "test_lut_exact_fit.py",
         "test_lut_fused.py",
         "test_lut_stop_dtype.py",
@@ -11781,6 +11782,7 @@ ts_py_library(
         "test_lfm_measured_cells.py",
         "test_loadcost_sweep.py",
         "test_loader_throughput_contract.py",
+        "test_lut_eliminate.py",
         "test_lut_exact_fit.py",
         "test_lut_fused.py",
         "test_lut_stop_dtype.py",
@@ -13577,6 +13579,41 @@ ts_py_library(
         "//src/tessera:grammar",
         "//src/tessera:unit_artifact",
         ":box_artifacts",
+    ],
+)
+
+ts_py_test(
+    name = "test_lut_eliminate",
+    path = "tests/test_lut_eliminate.py",
+    library = ":test_lut_eliminate_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_lut_eliminate.bytes",
+    path = "tests/test_lut_eliminate.py",
+    library = ":test_lut_eliminate_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_lut_eliminate_lib",
+    srcs = [
+        "test_lut_eliminate.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:encode",
+        "//src/tessera:lut_fused",
+        ":child_env",
     ],
 )
 

@@ -4479,6 +4479,33 @@ for byte with all 160 fits on the fused passes, at 0.452 s a unit against
 1.182 on the reference
 (`docs/measurements/tessera486-lut-torch213-2026-09-15.md`).
 
+Re-stamped 2026-12-04 for the fused LUT elimination. `encode._fit_lut` reads
+its bracket from the device once (the live count, the grid counts below and up
+to the live range, finiteness and whether the live range is within the grid's
+top value of zero) and compacts the live halves without a boolean index. On
+CUDA, with finite targets and weights inside that range,
+`lut_fused.eliminate_fused` runs every round of the greedy backward elimination
+in one launch and makes no explicit host read (no sync count has been
+measured); `lut_eliminate_refusal` names what it does not take, and
+`_lut_eliminate_reference` (the unchanged loop) runs then and on the CPU. The
+kernel sorts the live targets once, so each entry owns one run of them, and per
+round it re-sums only the two neighbours of the dropped entry. The per-target
+term and the `argmin` are the reference's. The per-entry sum is not in the
+reference's order, because the reference has none: torch 2.13's CUDA
+`index_add_` adds with atomics (`Indexing.cu`: `index_add_cuda_impl` launches
+`indexFuncSmallIndex` or `indexFuncLargeIndex` with `ReduceAdd`, which calls
+`fastAtomicAdd`), so two drops whose losses agree to rounding can already
+change between two reference runs. The fused order is fixed, so equal inputs
+give an equal table. Table bytes can therefore differ from a given reference
+run where two losses tie to rounding; approved for promotion by Rob on
+2026-12-04. On GB10 (`sm_121a`, `torch 2.14.0+cu130`, `triton 3.8.0`),
+`cuobjdump --dump-sass` confirms 48 registers, 16 B shared memory, 0 spills,
+and 0 `FFMA`/`LDL`/`STL` instructions (`ƒ6QUYifUy3u`, `ƒ6QmGVRsDpT`); all 22
+tests in `tests/test_lut_eliminate.py` pass under `--strict-cuda`, and live
+interleaved ABBA across Qwen4 LDLQ units (`ƒ6QUYifUy3u`, `ƒ6QrD5KK3Ww`) measured
+0/292 byte diffs against the reference with +3.3–3.5% throughput gain on
+`E2M1x2` at `B=16/32`.
+
 Re-stamped 2026-09-15 for the fused LUT swap passes (tessera#486, stage 2).
 `encode._fit_lut`'s swap refinement now takes `lut_fused.swap_passes_fused`
 on a CUDA device whenever `fused_available()` holds and `lut_swap_refusal`

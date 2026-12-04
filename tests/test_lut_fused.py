@@ -164,6 +164,7 @@ def _fit_matrix():
 @cuda
 @pytest.mark.parametrize("n,dist,entries,swaps", list(_fit_matrix()))
 def test_fused_fit_matches_reference(n, dist, entries, swaps, monkeypatch):
+    """``TESSERA_LUT_FUSED=0`` switches the swap passes to the reference."""
     t, w = _unit(n, dist, seed=n * 5 + entries + swaps)
     gs = _global_scale(t)
     monkeypatch.setenv("TESSERA_LUT_FUSED", "0")
