@@ -3,6 +3,7 @@
 
 #ifdef __CUDACC__
 #include <c10/util/Exception.h>
+#include <cub/block/block_scan.cuh>
 #include <cuda_runtime.h>
 #include <cuda/atomic>
 #include <type_traits>
@@ -55,6 +56,8 @@ struct Params {
     int* arrivals;
     const void* x_lo;
     const float* a_scale_lo;
+    // Negative items_count selects a device count at items[-items_count].x.
+    // Negative splits selects occupancy-based planning from that count.
     int ks, rows, experts, routes, top_k, items_count, splits, input_order, workers;
     float limit;
 };
@@ -67,9 +70,76 @@ constexpr unsigned mask = 0xffffffffu;
 
 struct Item { int expert, first, end; };
 
-template<int RT>
+constexpr int route_experts = 512, route_warps = route_experts / 32;
+
+struct RouteSum {
+    DEVICE int3 operator()(int3 a, int3 b) const {
+        return make_int3(a.x + b.x, a.y + b.y, a.z + b.z);
+    }
+};
+
+DEVICE void write_route_items(int3* items, int index, int expert, int first, int count, int width) {
+    for (int i = 0; i < count;) {
+        int length = min(width, count - i);
+        items[index++] = make_int3(expert, first + i, first + i + length);
+        i += length;
+    }
+}
+
+template<class Id>
+__global__ void build_routes(const Id* ids, int n, int experts, int* sorted,
+                             int3* items, int capacity, int width,
+                             int3* paired, int paired_capacity, int paired_width) {
+    using Scan = cub::BlockScan<int3, route_experts, cub::BLOCK_SCAN_WARP_SCANS>;
+    __shared__ typename Scan::TempStorage scratch;
+    // Each warp owns one contiguous segment of whole 32-ID chunks, so a decode batch uses one warp.
+    // A segment row first counts each expert and then holds the next position.
+    __shared__ int counts[route_warps][route_experts];
+    int expert = threadIdx.x, warp = expert / 32, lane = expert % 32;
+    int64_t chunk = (int64_t(n) + route_experts - 1) / route_experts * 32;
+    int segments = int((n + chunk - 1) / chunk);
+    for (int w = 0; w < segments; ++w) counts[w][expert] = 0;
+    __syncthreads();
+    int64_t begin = warp * chunk, end = begin + chunk < n ? begin + chunk : n;
+    for (int64_t i = begin + lane; i < end; i += 32) {
+        Id id = ids[i];
+        if (id < 0 || id >= experts) asm volatile("trap;");
+        atomicAdd(&counts[warp][id], 1);
+    }
+    __syncthreads();
+    int count = 0;
+    for (int w = 0; w < segments; ++w) count += counts[w][expert];
+    int3 first, total;
+    Scan(scratch).ExclusiveScan(make_int3(count, count ? (count - 1) / width + 1 : 0,
+                                         count ? (count - 1) / paired_width + 1 : 0),
+                                first, make_int3(0, 0, 0), RouteSum{}, total);
+    if (!expert) {
+        items[capacity].x = total.y;
+        paired[paired_capacity].x = total.z;
+    }
+    write_route_items(items, first.y, expert, first.x, count, width);
+    if (items != paired)
+        write_route_items(paired, first.z, expert, first.x, count, paired_width);
+    for (int w = 0, pos = first.x; w < segments; ++w) {
+        int segment = counts[w][expert];
+        counts[w][expert] = pos;
+        pos += segment;
+    }
+    __syncthreads();
+    // Lanes rank equal IDs in index order, so each segment keeps route order.
+    for (int64_t i = begin + lane; i - lane < end; i += 32) {
+        int id = i < end ? int(ids[i]) : -1;
+        unsigned peers = __match_any_sync(mask, id);
+        if (id >= 0) sorted[counts[warp][id] + __popc(peers & ((1u << lane) - 1))] = int(i);
+        __syncwarp();
+        if (id >= 0 && !(peers >> lane >> 1)) counts[warp][id] += __popc(peers);
+        __syncwarp();
+    }
+}
+
+template<int RT, bool DevicePlan = false>
 __device__ Item item_at(const Params& p, int i, int columns) {
-    if (!p.items) {
+    if (!DevicePlan && !p.items) {
         int width = columns * RT;
         int first = i * width;
         return {0, first, first + min(width, p.routes - first)};
@@ -369,8 +439,11 @@ __device__ void reduce(const Params& p, Item item, bool residual, int nt) {
     }
 }
 
-template<int Proj, int RT, bool Half, bool Dump, bool Wide, bool Extended, bool CacheX, bool DenseSplit, bool Paired>
-__global__ __launch_bounds__(threads) void project(Params p, int per_item, int chunk, int extra) {
+template<int Proj, int RT, bool Half, bool Dump, bool Wide, bool Extended, bool CacheX, bool DenseSplit, bool Paired,
+         bool DevicePlan = false>
+// One resident block is the weakest bound. Without it, ptxas spilled three device-plan specializations.
+// Host routes keep the bound with no block count.
+__global__ __launch_bounds__(threads, DevicePlan ? 1 : 0) void project(Params p, int per_item, int chunk, int extra) {
     extern __shared__ __align__(16) uint8_t smem[];
     if constexpr (DenseSplit) {
         // Dense input orders share one row index. Each split block owns one output tile.
@@ -381,7 +454,8 @@ __global__ __launch_bounds__(threads) void project(Params p, int per_item, int c
         p.input_order = 1;
     }
     int tiles = row_tiles(p.rows);
-    using Task = std::conditional_t<CacheX || DenseSplit, int, int64_t>;
+    using Task = std::conditional_t<CacheX || DenseSplit || DevicePlan, int, int64_t>;
+    if constexpr (DevicePlan) p.items_count = p.items[-p.items_count].x;
     int64_t tasks = int64_t(tiles) * p.items_count;
     int last_expert = -1;
     bool finite = false;
@@ -394,6 +468,13 @@ __global__ __launch_bounds__(threads) void project(Params p, int per_item, int c
         int block = int(blockIdx.x), item = block / per_item, within = block % per_item;
         first_task = item * tiles + within * chunk + min(within, extra);
         end_task = first_task + chunk + (within < extra);
+    } else if constexpr (DevicePlan) {
+        // geometry() in sm86_regdirect.py states this K-split rule for host planning.
+        if (p.splits < 0) p.splits = max(1, min(p.ks, p.workers / int(tasks)));
+        int grid = p.splits == 1 ? min(p.workers, int(tasks)) : int(tasks);
+        if (blockIdx.x >= unsigned(grid) || blockIdx.y >= unsigned(p.splits)) return;
+        first_task = tasks * blockIdx.x / grid;
+        end_task = tasks * (blockIdx.x + 1) / grid;
     } else {
         first_task = tasks * blockIdx.x / gridDim.x;
         end_task = tasks * (blockIdx.x + 1) / gridDim.x;
@@ -403,7 +484,7 @@ __global__ __launch_bounds__(threads) void project(Params p, int per_item, int c
         int item_id = task / tiles, nt = task % tiles;
         Item item;
         if constexpr (Dump) item = {item_id, 0, 0};
-        else item = item_at<RT>(p, item_id, columns);
+        else item = item_at<RT,DevicePlan>(p, item_id, columns);
         if (CacheX ? task == first_task : item.expert != last_expert) {
             auto src = p.tables + int64_t(item.expert) * Proj * tab;
             unsigned special = 0;
@@ -516,6 +597,20 @@ __global__ __launch_bounds__(threads) void project(Params p, int per_item, int c
 template<int Proj, int RT, bool Half, bool Dump, bool Wide, bool Extended, bool CacheX = false, bool DenseSplit = false, bool Paired = false>
 cudaError_t launch(const Params& p, cudaStream_t stream, int* capacity = nullptr) {
     int smem = (CacheX ? p.ks * 32 * sizeof(uint16_t) : 0) + sizeof(Entry<Wide>) * Proj * tab + (shared_act<RT,Half> ? 2 * 32 * RT * 8 * sizeof(uint16_t) : 0);
+    if constexpr (!CacheX && !DenseSplit && !Dump) {
+        if (p.items_count < 0) {
+            if (capacity)
+                return cudaOccupancyMaxActiveBlocksPerMultiprocessor(capacity,
+                    project<Proj,RT,Half,Dump,Wide,Extended,CacheX,DenseSplit,Paired,true>, threads, smem);
+            int64_t blocks = -int64_t(row_tiles(p.rows)) * p.items_count;
+            if (!p.items || blocks < 1 || blocks > INT32_MAX || p.workers < 1 ||
+                !p.splits || p.splits > p.ks || p.splits < -p.ks) return cudaErrorInvalidValue;
+            int grid = p.splits > 1 ? int(blocks) : min(int(blocks), p.workers);
+            project<Proj,RT,Half,Dump,Wide,Extended,CacheX,DenseSplit,Paired,true>
+                <<<dim3(grid, abs(p.splits)), threads, smem, stream>>>(p, 0, 0, 0);
+            return cudaGetLastError();
+        }
+    }
     if constexpr (CacheX) if (capacity) {
         cudaFuncAttributes attr;
         auto err = cudaFuncGetAttributes(&attr, project<Proj,RT,Half,Dump,Wide,Extended,CacheX,DenseSplit,Paired>);
@@ -690,6 +785,24 @@ __global__ void widen_table(uint32_t* out) {
 }
 }  // namespace
 
+extern "C" int sm86_routes(const void* ids, int wide, int n, int experts, int* sorted,
+                           int3* items, int capacity, int width,
+                           int3* paired, int paired_capacity, int paired_width, cudaStream_t stream) {
+    if (n < 1 || experts < 1 || experts > route_experts || !ids || !sorted || !items || !paired ||
+        uintptr_t(ids) % (wide ? alignof(int64_t) : alignof(int)) || uintptr_t(sorted) % alignof(int) ||
+        uintptr_t(items) % alignof(int3) || uintptr_t(paired) % alignof(int3) ||
+        width < 1 || paired_width < 1 || capacity != min(n, experts + max(0, n - experts) / width) ||
+        paired_capacity != min(n, experts + max(0, n - experts) / paired_width))
+        return cudaErrorInvalidValue;
+    if (wide)
+        build_routes<<<1, route_experts, 0, stream>>>(static_cast<const int64_t*>(ids), n, experts, sorted,
+                                                       items, capacity, width, paired, paired_capacity, paired_width);
+    else
+        build_routes<<<1, route_experts, 0, stream>>>(static_cast<const int*>(ids), n, experts, sorted,
+                                                       items, capacity, width, paired, paired_capacity, paired_width);
+    return cudaGetLastError();
+}
+
 extern "C" int sm86_widen_rows(const uint8_t* input, uint4* output, int64_t vectors, int* arrivals, int64_t count, cudaStream_t stream) {
     int64_t size = vectors > count ? vectors : count;
     if (vectors <= 0 || (size - 1) / threads >= INT32_MAX) return cudaErrorInvalidValue;
@@ -706,6 +819,7 @@ extern "C" int sm86_capacity(int mode, int rt, int half, int routed, int extende
                              int splits, int scaled, int paired, int* blocks) {
     Params p{};
     p.ks = single_ks;
+    p.items_count = routed == 2 ? -1 : 0;
     p.splits = splits;
     return (extended ? launch_tile<true> : launch_tile<false>)(p, mode, rt, half, routed, single_ks, scaled, paired, nullptr, blocks);
 }
