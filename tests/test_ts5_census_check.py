@@ -331,14 +331,15 @@ def test_census_seals_checkpoint_at_engine_load(
     current = tmp_path / "current"
     extra = ".shipcard.extra.safetensors"
     if change == "current_swap":
-        from shutil import copytree
-
         checkpoint_a = tmp_path / "a"
         checkpoint_b = tmp_path / "b"
         checkpoint_a.mkdir()
         model.rename(checkpoint_a / "model")
-        copytree(checkpoint_a, checkpoint_b)
-        (checkpoint_b / "model" / shard).write_bytes(b"wrong!!!")
+        replacement = checkpoint_b / "model"
+        (replacement / "tokenizer").mkdir(parents=True)
+        for name, data in fixtures.items():
+            (replacement / name).write_bytes(data)
+        (replacement / shard).write_bytes(b"wrong!!!")
         current.symlink_to(checkpoint_a, target_is_directory=True)
         requested_model = current / "model"
     if change in {"extra_shard", "extra_shard_drift"}:
