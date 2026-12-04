@@ -393,6 +393,7 @@ def test_contiguous_sources_round_trip(counts, sizes, expected):
     ([3000, 5192], [2048, 2048, 4096], 0, "m.qkv.weight", "boundary"),
     ([4096, 4097], [2048, 2048, 4096], 0, "m.z.weight", "sum"),
     ([4095, 4096], [2048, 2048, 4096], 1, "m.qkv.weight", "padding"),
+    ([64, 16], [64, 16, 16], 0, "m.z.weight", "1 partitions remain"),
 ])
 def test_contiguous_sources_refuse_invalid_geometry(counts, sizes, pad, member, reason):
     rows = dict(zip(("m.qkv.weight", "m.z.weight"), counts))
@@ -400,3 +401,17 @@ def test_contiguous_sources_refuse_invalid_geometry(counts, sizes, pad, member, 
         partition_members("m.packed", list(rows), rows, sizes, padding_rows={"m.qkv.weight": pad})
     for detail in ("m.packed", member, str(sizes), reason):
         assert detail in str(error.value)
+
+
+def test_export_writes_one_rung_per_partition(tmp_path, monkeypatch):
+    from export_serving_support import mixed_dense_checkpoint, written_scheme
+    from tessera.serving.scheme import validate_tessera_scheme
+
+    out, target, _ = mixed_dense_checkpoint(tmp_path, monkeypatch)
+    exporter.main()
+    scheme = written_scheme(out, target)
+    declared = validate_tessera_scheme(scheme, target)
+    assert declared["role_q256"] == [1024, 1024, 1024, 896]
+    assert scheme["roles"] == [[f"gate_proj.{i}", 32] for i in range(3)] + [["up_proj", 32]]
+    manifest = json.loads((out / "tessera_serving_manifest.json").read_text())
+    assert manifest["modules"][target]["q256"] == declared["role_q256"]

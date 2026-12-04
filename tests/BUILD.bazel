@@ -1664,6 +1664,7 @@ ts_py_library(
         "//src/tessera:unit_artifact",
         "//src/tessera:wire_recipes",
         ":export_moe_write_support",
+        ":export_serving_support",
         ":served_e2m1_window_support",
     ],
 )
@@ -14050,6 +14051,8 @@ ts_py_library(
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/contract",
         "//src/tessera:serving/dense_ownership",
+        "//src/tessera:serving/scheme",
+        ":export_serving_support",
     ],
 )
 

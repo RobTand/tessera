@@ -3887,7 +3887,7 @@ def _main(resources):
             # The module-level facts, which the grouping key already proved every
             # member shares.  The RATE is read per member below.
             recipe = served_recipe(grid, plan[members[0]][1])
-            rungs = [int(plan[m][1]) for m in members]
+            rungs = [int(plan[p.tensor][1]) for p in partitions[module]]
             roles = []
             role_records = []
             native_a4_roles = []
