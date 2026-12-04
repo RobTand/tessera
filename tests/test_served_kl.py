@@ -58,7 +58,7 @@ class Engine(torch.nn.Module):
             if self.fault == "non-RDNA pair" and kind == "dense":
                 pair = ("other", "torch_window")
             if kind == "dense":
-                emit_route(layer, kind=kind, policy="resident",
+                emit_route(layer, kind=kind, policy="resident", tile_m=None if self.fault == "invalid event" else 0,
                            symbol="other" if self.fault == "overwritten pair" else pair[0], decoder=pair[1],
                            platform="gfx1151" if self.fault == "overwritten platform" else "gfx1201",
                            state="fallback" if self.fault == "overwritten fallback" else "served")
@@ -282,6 +282,7 @@ def test_all_windows(tmp_path):
     ("wrong positions", "held-out prefill token or position mismatch"),
     ("overwritten fallback", "route state for linear: fallback"),
     ("projection fallback", "route state for linear: fallback"),
+    ("invalid event", "incomplete route for linear"),
     ("overwritten pair", rf"non-RDNA route for linear: {re.escape(str(('other', RDNA_DENSE_BF16_PAIR[1])))}"),
     ("overwritten platform", "route platform for linear: gfx1151, expected gfx1201"),
 ])
