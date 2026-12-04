@@ -12428,6 +12428,7 @@ The exporter and partition validator reject other source keys that map to the se
 This includes a source activation scale that maps to the same parameter as the T4 scale from the donor.
 The exporter and partition validator also reject GLM MTP draft weights that share the selected head.
 The partition validator uses `tensor` as the source key for each dense role and rejects a different `source_tensor`.
+At validation and merge, the sealed plan must select the emitted grid and rung under the head's exact source key.
 Routed expert roles can use `source_tensor` to name the packed source tensor.
 The source shape must match the config's vocabulary and hidden sizes.
 `head_geometry` checks the family and rejects vocabulary padding.

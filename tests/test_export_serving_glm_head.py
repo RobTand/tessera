@@ -239,6 +239,35 @@ def test_partition_zero_owns_the_head_wire(tmp_path, monkeypatch, architecture):
     assert group["targets"] == ["language_model.lm_head"]
 
 
+@pytest.mark.parametrize("merge", [False, True], ids=["validate", "merge"])
+def test_partition_refuses_head_omitted_from_sealed_plan(tmp_path, monkeypatch, merge):
+    source = config(64, 32)
+    source["architectures"] = [QWEN4]
+    other = BODY.replace("layers.0", "layers.1")
+    head = torch.ones(64, 32, dtype=torch.bfloat16)
+    src = _write(tmp_path, {HEAD: head, other: -head}, source)
+    args = ("--layers", "0", "--partition-runtime-image", "test/image@sha256:" + "a" * 64)
+    selected = run_export(src, monkeypatch, {HEAD: CHOICE}, *args, "--partition", "0/2",
+                          out=tmp_path / "selected")
+    empty = run_export(src, monkeypatch, {}, *args, "--partition", "1/2", out=tmp_path / "empty")
+    validate_serving_part(selected, src, partition=(0, 2))
+    validate_serving_part(empty, src, partition=(1, 2))
+
+    path = selected / "tessera_serving_manifest.json"
+    manifest = json.loads(path.read_text())
+    receipt = json.loads((empty / path.name).read_text())
+    manifest["export_partition"]["identity"]["options"] = receipt["export_partition"]["identity"]["options"]
+    manifest["plan_sha256"] = receipt["plan_sha256"]
+    path.write_text(json.dumps(manifest))
+    merged = tmp_path / "merged"
+    with pytest.raises(ValueError, match=r"lm_head\.weight: .*sealed plan"):
+        if merge:
+            merge_serving_parts([selected, empty], merged, src)
+        else:
+            validate_serving_part(selected, src, partition=(0, 2))
+    assert not merged.exists()
+
+
 @pytest.mark.parametrize("choice", [None, "BF16", "PASSTHROUGH"])
 def test_source_precision_head_with_body_and_experts(tmp_path, monkeypatch, choice):
     plan = {} if choice is None else {HEAD: choice}
