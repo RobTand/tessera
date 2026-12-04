@@ -50,7 +50,7 @@ def _answer(command, **fields):
 
 
 def _figures(**changes):
-    figures = {key: {} for key in ('reach', 'test_packages', 'loc', 'dependents', 'selectors')}
+    figures = {key: {} for key in ('reach', 'data_only_reach', 'test_packages', 'loc', 'dependents', 'selectors')}
     figures.update(base_package_max_reach=None, edge_diff=None, test_count=0, source_files=0, edges=[], u_pct=0.0,
                    loc_u_pct=0.0, scc_max=0, scc_members=[], components=[], reach_median=0, reach_p90=0,
                    reach_max=0, edge_groups={'test_to_test': [], 'conftest_source': []})
@@ -135,7 +135,7 @@ def test_a_pinned_file_that_cannot_run_fails_closed(tools, tmp_path, monkeypatch
     engine.write_bytes(b'not an executable format')
     monkeypatch.setenv(PIN, hashlib.sha256(engine.read_bytes()).hexdigest())
     with pytest.raises(tools.graph_rs.GraphRsError, match='did not run'):
-        tools.graph_rs.measure(tools.graph_rs.configured(), tmp_path, [])
+        tools.graph_impact_tessera.measure_tree(tmp_path, [])
 
 
 def test_an_interrupt_while_the_sealed_copy_is_made_leaks_no_descriptor(tools, tmp_path, monkeypatch):
@@ -163,7 +163,7 @@ def test_an_interrupt_while_the_sealed_copy_is_made_leaks_no_descriptor(tools, t
         patch.setattr(os, 'open', recording_open)
         patch.setattr(os, 'close', interrupting_close)
         with pytest.raises(KeyboardInterrupt):
-            tools.graph_rs.measure(selected, tmp_path, [])
+            tools.graph_rs.measure(selected, tmp_path, [], tools.graph_impact_tessera.core.validate_data_only_reach)
     assert set(opened) == {'writable', 'readable'}
     for descriptor in opened.values():
         with pytest.raises(OSError) as closed:
@@ -215,6 +215,18 @@ def test_an_answer_outside_the_contract_fails_closed(tools, tmp_path, monkeypatc
     answer = _bad_answers()[fault]
     _engine(tmp_path, monkeypatch, answer if isinstance(answer, str) else _reply(tmp_path, answer))
     with pytest.raises(tools.graph_rs.GraphRsError, match=f'^{BINARY}: '):
+        tools.graph_impact_tessera.measure_tree(tmp_path, [])
+
+
+@pytest.mark.parametrize('entries', [None, {'test': 'source'}, {'test': [1]},
+                                     {'other': ['source']}, {'test': ['outside']}])
+def test_rust_bridge_refuses_invalid_data_only_reach(tools, tmp_path, monkeypatch, entries):
+    reached = _figures(reach={'test': ['source']}, data_only_reach={'test': ['source']})
+    _engine(tmp_path, monkeypatch, _reply(tmp_path, _answer('measure', result=reached)))
+    assert tools.graph_impact_tessera.measure_tree(tmp_path, []) == reached
+    answer = _answer('measure', result=dict(reached, data_only_reach=entries))
+    _engine(tmp_path, monkeypatch, _reply(tmp_path, answer))
+    with pytest.raises(tools.graph_rs.GraphRsError, match='data_only_reach'):
         tools.graph_impact_tessera.measure_tree(tmp_path, [])
 
 
@@ -274,6 +286,7 @@ def test_rust_measure_matches_python_on_this_tree(tools, rust, monkeypatch):
     assert tools.graph_rs.run(rust, 'measure', ROOT, files)['result'] == measured
     expected = _python(monkeypatch, lambda: tools.graph_impact_tessera.measure_tree(ROOT, files))
     assert _canonical(measured) == _canonical(expected)
+    assert measured['data_only_reach']
 
 
 EDGE_MODULE = '''\
@@ -438,7 +451,7 @@ def test_a_lone_surrogate_escape_is_refused_by_name(tools, rust, tmp_path, liter
         (tmp_path / relative).write_text(text)
     assert ast.parse((tmp_path / 'src/tessera/x.py').read_text())  # CPython keeps the surrogate.
     with pytest.raises(tools.graph_rs.GraphRsError, match='lone surrogate'):
-        tools.graph_rs.measure(rust, tmp_path, ['pyproject.toml', 'src/tessera/x.py'])
+        tools.graph_impact_tessera.measure_tree(tmp_path, ['pyproject.toml', 'src/tessera/x.py'])
 
 
 SHARD_EDGES = {

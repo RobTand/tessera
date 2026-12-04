@@ -120,15 +120,20 @@ class Graph:
             for module in new:
                 reached |= self.reach(module)
 
-    def closure(self, test):
-        """Every repository file the test target holds."""
+    def closure_parts(self, test):
+        """Transitive modules and direct file inputs of a test."""
         modules = self.reach(test) | self.reach(CONFTEST)
         for program in self.launched(test):
             modules |= self.reach(program)
-        files = set(modules) | set(SHARED_FILES) | self.script_files(test)
+        files = self.test_data(test) | set(SHARED_FILES) | self.script_files(test)
         for module in modules:
             files |= self.data[module]
-        return files | self.test_data(test)
+        return modules, files
+
+    def closure(self, test):
+        """Every repository file the test target holds."""
+        modules, files = self.closure_parts(test)
+        return files.union(modules)
 
     def closures(self):
         return {test: self.closure(test) for test in self.tests}

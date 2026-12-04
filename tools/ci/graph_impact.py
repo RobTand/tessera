@@ -22,7 +22,8 @@ baseline/allowlist paths, always prints the summary, and returns an exit code.
 Adapters own graph discovery, git, source classification, and external blame.
 Adapters can pass ``non_production_sources`` to compare, check and summary.
 An existing production caller in another package can promote a staged source.
-Each existing test that gains the source must already reach one of its entry callers in the base.
+Each existing test that gains the source must reach an entry caller through base imports or programs.
+The sparse ``data_only_reach`` map lists source files each test holds only as data.
 Baseline option ``test_to_test`` defaults to ``strict``. Transitional ``reach``
 permits a new test edge within its importer's base package reach, while the
 total ``test_to_test_count`` retains its minimum and permits growth of five.
@@ -124,7 +125,8 @@ def components(nodes, edges):
     return sorted(result)
 
 
-def measure(tests, edges, loc=None, *, test_packages=None, base_package_max_reach=None, edge_diff=None):
+def measure(tests, edges, loc=None, *, test_packages=None, base_package_max_reach=None, edge_diff=None,
+            data_only_reach=None):
     """Compute reach, fanout, U, weighted U, SCCs and reach distribution."""
     reach = {test: sorted(set(files)) for test, files in sorted(tests.items())}
     edges = set(map(tuple, edges))
@@ -144,7 +146,8 @@ def measure(tests, edges, loc=None, *, test_packages=None, base_package_max_reac
     sccs = components(nodes | sources, edges)
     largest = max(sccs, key=lambda row: (len(row), row), default=[])
     sizes = sorted(map(len, reach.values()))
-    return {'reach': reach, 'test_packages': {test: (test_packages or {}).get(test, package_of(test)) for test in reach},
+    return {'reach': reach, 'data_only_reach': {} if data_only_reach is None else data_only_reach,
+            'test_packages': {test: (test_packages or {}).get(test, package_of(test)) for test in reach},
             'base_package_max_reach': base_package_max_reach, 'edge_diff': edge_diff,
             'test_count': count, 'source_files': len(sources),
             'edges': [list(edge) for edge in sorted(edges)], 'loc': weights,
@@ -374,10 +377,25 @@ def _walk(starts, adjacency):
                 pending.append(child)
 
 
+def validate_data_only_reach(graph):
+    """Return the checked map of test IDs to data-only files in their reach."""
+    rows = graph.get('data_only_reach')
+    if type(rows) is not dict:
+        raise ValueError('data_only_reach must map test IDs to lists of files')
+    reach = graph['reach']
+    for test, files in rows.items():
+        if (type(test) is not str or test not in reach or type(files) is not list
+                or any(type(file) is not str for file in files) or not set(files).issubset(reach[test])):
+            raise ValueError(f'data_only_reach[{test!r}] must list only files in that test\'s reach')
+    return rows
+
+
 def promoted_sources(base, head, structural_added=None, *, non_production_sources=()):
-    """Find staged sources whose gained consumers already reached a cross-package entry caller."""
+    """Find staged sources whose gained consumers import or launch an entry caller in the base."""
+    validate_data_only_reach(head)
     if base is None:
         return {}
+    base_data_only_reach = validate_data_only_reach(base)
     base_edges = set(map(tuple, base['edges']))
     if structural_added is None:
         structural_added = set(map(tuple, head['edges'])) - base_edges
@@ -398,7 +416,8 @@ def promoted_sources(base, head, structural_added=None, *, non_production_source
         for source in _walk([target], internal):
             entry_importers.setdefault(source, set()).update(importers)
 
-    base_reach = {t: set(base['reach'][t]) for t in base['reach'].keys() & head['reach'].keys()}
+    base_reach = {t: set(base['reach'][t]).difference(base_data_only_reach.get(t, ()))
+                  for t in base['reach'].keys() & head['reach'].keys()}
     promoted = {}
     for source, package, gained in _peer_matches(base, head, entry_importers):
         if gained and all(not entry_importers[source].isdisjoint(base_reach[t]) for t in gained):
