@@ -528,12 +528,16 @@ _SCAN_UNROLL_ENV = "TESSERA_WINDOW_SCAN_UNROLL"
 def _resolve_scan_unroll() -> int:
     raw = os.environ.get(_SCAN_UNROLL_ENV)
     if raw is None or raw == "":
-        # The largest factor at which _run_best spills at no rate the wire
-        # carries (R 1..8, arity 1 and 2, L=14, sm_121a, Triton 3.8): 16
-        # spills 152 bytes at R=4 under sixteen warps' 128-register cap, 32
-        # spills at R=6..8. The retired front-form _step used 32
+        # _run_best on sm_121a (Triton 3.8, L=14, R 1..8, arity 1 and 2,
+        # weighted or not), read from Triton's own cubin: 1, 2, 4 and 8 spill
+        # nothing, 16 spills at R=4 and 32 at R=6..8.  Of those, 1 and 2 keep
+        # 48 resident warps an SM at the production shapes (R=3 and R=4 at
+        # arity 1, R=7 at arity 2); 4 drops R=3 and R=4 to 32 and 8 drops R=3
+        # to 16 (117 registers).  2 is the larger.  Occupancy is the
+        # tie-break because no board was free to time the factors.  The
+        # retired front-form _step used 32
         # (docs/measurements/tessera-window-viterbi-scan-2026-09-02.md).
-        return 8
+        return 2
     try:
         return int(raw)
     except ValueError as exc:
