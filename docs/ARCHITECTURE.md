@@ -8410,7 +8410,7 @@ struck, as from `offered`). `contract.output_partitions` reads it by
 checkpoint module name through the same mapper replay. After the construction gate, `dense_ownership.partition_members` pairs each source tensor with consecutive, complete runtime partitions in order.
 A tensor in one partition keeps its role name and can have explicit padding.
 A tensor across multiple partitions gets one role per partition, named `<leaf>.<index>`.
-Its row offsets start at zero.
+Row offsets count from the first row of the source tensor.
 The exporter refuses sliced tensors with padding and source boundaries that cut a partition.
 This is what LFM2's `short_conv.in_proj` needs — one checkpoint tensor built as
 `MergedColumnParallelLinear(output_sizes=[dim]*3)` — and what
@@ -12105,6 +12105,7 @@ The constructor census records stock and selected views separately.
 The census accepts a checkpoint's quantization configuration through `--selection-json`.
 Its standalone receipt records live dense and routed targets.
 The census lists calls on removed modules separately.
+Only actual get_quant_method calls establish an offered selected route.
 The receipt records the trust setting, language scope, and available runtime revisions.
 A meta census proves construction, not a loaded forward or CUDA graph execution.
 The current CPU sparse backend cannot construct the full GLM model.

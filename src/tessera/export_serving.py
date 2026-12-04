@@ -3308,16 +3308,15 @@ def _main(resources):
                             if any(p.row_offset or p.source_rows != plan[p.tensor][2] for p in parts))
     if sliced_modules and args.stock_twin is not None:
         raise SystemExit(
-            f"--stock-twin was given and {len(sliced_modules)} module(s) are merged Linears over "
-            f"one source tensor ({sliced_modules[:4]}...): the twin writes one tensor per role "
+            f"--stock-twin was given and {len(sliced_modules)} module(s) are merged Linears with "
+            f"row-sliced source tensors ({sliced_modules[:4]}...): the twin writes one tensor per role "
             "and this exporter does not reassemble row slices. Export without a twin.")
     if geometry_unattested:
         print(f"  geometry unattested for {len(geometry_unattested)} module(s): the construction "
               "census predates output_sizes (tessera#377); roles declared per source tensor",
               flush=True)
     if sliced_modules:
-        print(f"  {len(sliced_modules)} merged module(s) over one source tensor are declared as "
-              "row-sliced roles per the attested output partitions", flush=True)
+        print(f"  {len(sliced_modules)} merged module(s) use row-sliced roles for the attested output partitions", flush=True)
 
     contract = load_serving_contract()
     admitted = {(family, operator)
@@ -3936,9 +3935,7 @@ def _main(resources):
                 stock_tensors[unit_name] = materialize_stock(unit, forests, stock_code)
                 role_records.append({
                     "tensor": member, "role": role, "rows": exported.rows, "cols": exported.columns,
-                    # Where in the source tensor this role's rows come from:
-                    # the whole tensor for every role before tessera#377, a
-                    # row window for a merged Linear over one source tensor.
+                    # Each role indexes rows within its own source tensor.
                     "row_offset": part.row_offset, "source_rows": source_rows,
                     "padding_rows": part.padding_rows,
                     "grid": member_grid.name, "q256": q256, "family": family,
