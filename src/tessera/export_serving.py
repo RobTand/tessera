@@ -65,7 +65,7 @@ tensors that are not there.
 
 The manifest states what is on disk and what the plugin holds resident per
 mode. Undeclared embeddings and an unselected LM head keep their source precision.
-An explicit GLM head selection uses its own dense wire. A Linear whose
+An explicitly selected, untied ParallelLMHead uses its own dense wire. A Linear whose
 rows are not a whole number of tuples, or a
 fused module not all of whose roles are quantizable, is passed through as
 BF16 and named in ``ignore``.  Naming it there is not bookkeeping: the plugin
@@ -183,7 +183,7 @@ from tessera.serving.contract import (  # noqa: E402
     format_entry, load_serving_contract, output_partitions, require_stock_target_names, vllm_module_name)
 from tessera.errors import GrammarError
 from tessera.embedding_export import EMBEDDING_WEIGHT, encode_embedding, plan_embedding
-from tessera.serving.head_geometry import require_head_geometry
+from tessera.serving.head_geometry import HEAD_FAMILIES, require_head_geometry
 from tessera.metadata import (FP8_T2, MOE_OWNER, MOE_ROUTER, SUPPORTED_QUANT_METHODS, activation_quant_method, fused_module,
                               module_activation_contract, requires_input_global_scale)
 from tessera.serving.dense_ownership import (  # noqa: E402
@@ -294,7 +294,6 @@ PACKED_EXPERT_ND = re.compile(
 #: in.  Body attention never reaches here: its q/k/v arrive unmerged and the
 #: FUSED table already names ``qkv_proj``.
 MERGED_ALIASES = ((re.compile(r"^(.*\.)qkv\.weight$"), "qkv_proj"),)
-GLM_HEAD = "lm_head.weight"
 VISION_LINEAR = re.compile(
     r"^model\.visual\.(?:blocks\.\d+\.(?:attn\.(?:qkv|proj)|mlp\.(?:gate_proj|up_proj|down_proj))"
     r"|merger\.(?:proj|gate_proj|up_proj|down_proj))\.weight$")
@@ -1134,52 +1133,53 @@ def ignored_modules(tensor_name: str, shape, architecture: str | None = None, *,
     return tuple(names)
 
 
-def _glm_head_owner(config):
-    """Map the full checkpoint key. The GLM mapper matches the dot after lm_head."""
+def _lm_head_weight(name):
+    return name.rsplit(".", 2)[-2:] == ["lm_head", "weight"]
+
+
+def _selected_head_owners(config, selected, *, passthrough=()):
+    """Resolve full checkpoint weight keys to exact censused head owners."""
+    if not selected:
+        return {}
     architectures = config.get("architectures", [])
     entry = construction_entry(architectures)
-    if entry is None or entry["architecture"] != "Glm5NextForConditionalGeneration":
-        raise SystemExit(f"{GLM_HEAD}: unsupported output head architecture {architectures}")
-    owner = module_of(vllm_module_name(entry, GLM_HEAD))
-    if not any(row["prefix_pattern"] == owner and row["class"] == "ParallelLMHead"
-               for row in entry["offered_non_linear"]):
-        raise SystemExit(f"{GLM_HEAD}: the construction receipt has no ParallelLMHead at {owner}")
-    return owner
+    offered = {row["prefix_pattern"] + ".weight"
+               for row in (entry or {}).get("offered_non_linear", ())
+               if row["class"] == "ParallelLMHead"}
+    owners = {}
+    for name in sorted(selected):
+        if not name.endswith(".weight"):
+            continue
+        try:
+            target = vllm_module_name(entry, name) if offered else None
+        except ValueError as exc:
+            if _lm_head_weight(name) and name not in passthrough:
+                raise SystemExit(f"{name}: {exc}") from exc
+            continue
+        if target in offered:
+            owner = module_of(target)
+            owners[name] = owner
+        elif _lm_head_weight(name) and name not in passthrough:
+            raise SystemExit(f"{name}: no offered ParallelLMHead matches this key for architecture {architectures}")
+    return owners
 
 
-def _glm_head_shape(src, shards, config):
-    owner = _glm_head_owner(config)
-    text = config.get("text_config", config)
-    top_tie = config.get("tie_word_embeddings")
-    text_tie = text.get("tie_word_embeddings")
-    if top_tie is True or text_tie is True or (top_tie is not False and text_tie is not False):
-        raise SystemExit(f"{GLM_HEAD}: tie_word_embeddings must be explicitly false for independent head selection")
-    sources = [shard for shard, names in shards.items() if GLM_HEAD in names]
-    if not sources:
-        raise SystemExit(f"{GLM_HEAD}: the selected head is missing from the checkpoint")
-    if len(sources) != 1:
-        raise SystemExit(f"{GLM_HEAD}: multiple source shards contain the selected head: {sources}")
-    aliases = {owner + ".weight", owner + ".wire_bytes", module_of(GLM_HEAD) + ".wire_bytes"} - {GLM_HEAD}
-    for names in shards.values():
-        if overlap := aliases.intersection(names):
-            raise SystemExit(f"{GLM_HEAD}: {sorted(overlap)} also targets the selected head")
-    with safe_open(str(src / sources[0]), framework="pt") as handle:
-        shape = tuple(handle.get_slice(GLM_HEAD).get_shape())
+def _check_head_shape(name, shape, text):
     if len(shape) != 2:
-        raise SystemExit(f"{GLM_HEAD}: expected a rank-2 weight, got shape {shape}")
+        raise SystemExit(f"{name}: expected a rank-2 weight, got shape {shape}")
     expected = (text.get("vocab_size"), text.get("hidden_size"))
     if shape != expected or min(shape) <= 0:
-        raise SystemExit(f"{GLM_HEAD}: shape {shape} requires (vocab_size, hidden_size) "
+        raise SystemExit(f"{name}: shape {shape} requires (vocab_size, hidden_size) "
                          f"to match, got {expected}")
-    return shape
 
 
 def checkpoint_files(directory: Path, *patterns):
     return (path for pattern in patterns for path in directory.glob(pattern))
 
 
-def quantizable(src: Path, *, selected=(), config=None, snapshot=None, inspected_shapes=None):
-    """Project the decoder body and explicitly selected GLM head or vision weights.
+def quantizable(src: Path, *, selected=(), config=None, snapshot=None, inspected_shapes=None,
+                head_owners=None):
+    """Project the decoder body and explicitly selected head or vision weights.
 
     Returns ``(shards, shapes, expert_shapes, routed_shapes)``:
 
@@ -1217,16 +1217,52 @@ def quantizable(src: Path, *, selected=(), config=None, snapshot=None, inspected
             with safe_open(str(path), framework="pt") as handle:
                 shards[path.name] = list(handle.keys())
     shapes, expert_shapes, routed_shapes = {}, {}, {}
-    if GLM_HEAD in selected:
+    if selected:
         if config is None:
             config = json.loads((src / "config.json").read_text())
-        shapes[GLM_HEAD] = _glm_head_shape(src, shards, config)
+        if head_owners is None:
+            head_owners = _selected_head_owners(config, selected)
+    head_files = {}
+    if head_owners:
+        if len(head_owners) != len(set(head_owners.values())):
+            raise SystemExit(f"multiple plan keys target the same output head: {head_owners}")
+        text = config.get("text_config", config)
+        ties = [block["tie_word_embeddings"] for block in (config, text) if "tie_word_embeddings" in block]
+        if not ties or any(tie is not False for tie in ties):
+            raise SystemExit(f"{sorted(head_owners)}: tie_word_embeddings must be explicitly false "
+                             "for independent head selection")
+        census = construction_entry(config.get("architectures"))
+        head_targets = {prefix + suffix: name for name, owner in head_owners.items()
+                        for prefix in (owner, module_of(name)) for suffix in (".weight", ".wire_bytes")}
     for shard, names in shards.items():
         observed = inspected_shapes.setdefault(shard, {}) if inspected_shapes is not None else None
-        if observed is not None and GLM_HEAD in shapes and GLM_HEAD in names:
-            observed[GLM_HEAD] = shapes[GLM_HEAD]
         with safe_open(str(src / shard), framework="pt") as handle:
+            if head_owners:
+                # The index assigns the source shard. Check the actual headers for duplicates and aliases.
+                for key in handle.keys():
+                    if not key.endswith((".weight", ".wire_bytes")):
+                        continue
+                    try:
+                        target = head_targets.get(key) or head_targets.get(vllm_module_name(census, key))
+                    except ValueError:
+                        continue  # The mapper drops this unrelated checkpoint key.
+                    if target is None:
+                        continue
+                    if key != target:
+                        raise SystemExit(f"{target}: {key} also targets the selected head")
+                    if key in head_files:
+                        raise SystemExit(f"{key}: multiple source shards contain the selected head: "
+                                         f"{[head_files[key], shard]}")
+                    head_files[key] = shard
+                    if key in names:
+                        shape = tuple(handle.get_slice(key).get_shape())
+                        _check_head_shape(key, shape, text)
+                        shapes[key] = shape
+                        if observed is not None:
+                            observed[key] = shape
             for name in names:
+                if head_owners and name in head_owners:
+                    continue
                 if not BODY_LAYER.match(name) and not (name in selected and VISION_LINEAR.match(name)):
                     continue
                 # ``.weight`` is not what makes a tensor a body weight, and
@@ -1278,6 +1314,9 @@ def quantizable(src: Path, *, selected=(), config=None, snapshot=None, inspected
                         expert_shapes[name] = shape
                 elif len(shape) == 2:
                     (routed_shapes if ROUTED_EXPERT_2D.match(name) else shapes)[name] = shape
+    for name in head_owners or ():
+        if name not in shapes:
+            raise SystemExit(f"{name}: the selected head is missing from the checkpoint or its index shard")
     return shards, shapes, expert_shapes, routed_shapes
 
 
@@ -1286,7 +1325,7 @@ def body_layer(name: str) -> int | None:
     match = BODY_LAYER.match(name)
     if match:
         return int(match.group(1))
-    if name == GLM_HEAD or VISION_LINEAR.fullmatch(name):
+    if _lm_head_weight(name) or VISION_LINEAR.fullmatch(name):
         return None
     raise SystemExit(f"{name} is not a body tensor or an independently plannable weight")
 
@@ -2892,13 +2931,17 @@ def _main(resources):
     # data (``SEPARATE_QKV_ARCHITECTURES``, tessera#706); derived once here
     # and threaded to every ``fused_module``/``ignored_modules`` call below.
     architecture = (list(src_config.get("architectures") or ()) or [None])[0]
-    selected_names = set(plan_snapshot.entries) if plan_snapshot is not None else set()
-    stock_head = (GLM_HEAD in selected_names
-                  and plan_snapshot.entries[GLM_HEAD] in ("PASSTHROUGH", "BF16"))
+    entries = plan_snapshot.entries if plan_snapshot is not None else {}
+    selected_names = set(entries)
+    source_precision = {name for name, spec in entries.items() if spec in ("PASSTHROUGH", "BF16")}
+    selected_heads = _selected_head_owners(src_config, selected_names, passthrough=source_precision)
+    stock_heads = {name for name in source_precision if name in selected_heads or _lm_head_weight(name)}
+    for name in stock_heads:
+        selected_heads.pop(name, None)
     inspected_shapes = {} if cached_export else None
     shards, shapes, expert_shapes, routed_shapes = quantizable(
-        args.src, selected=selected_names - ({GLM_HEAD} if stock_head else set()),
-        config=src_config, snapshot=source_snapshot, inspected_shapes=inspected_shapes)
+        args.src, selected=selected_names - stock_heads, config=src_config, snapshot=source_snapshot,
+        inspected_shapes=inspected_shapes, head_owners=selected_heads)
     source_tensor_names = {name for names in shards.values() for name in names}
     embedding = None
     if EMBEDDING_WEIGHT in selected_names:
@@ -2939,7 +2982,7 @@ def _main(resources):
     source_layout_overrides: dict[str, str] = {}
     if plan_snapshot is not None:
         for name, spec in plan_snapshot.entries.items():
-            if name == GLM_HEAD and stock_head and name in source_tensor_names:
+            if name in stock_heads and name in source_tensor_names:
                 continue
             if name == EMBEDDING_WEIGHT and name in source_tensor_names:
                 continue
@@ -2953,22 +2996,23 @@ def _main(resources):
                 overrides[name] = None
             else:
                 g = grid_for(spec["grid"])
-                if name == GLM_HEAD:
+                if name in selected_heads:
                     rows = shapes[name][0]
                     try:
                         require_head_geometry(
                             {"family": family_for(g), "rows": rows},
-                            _glm_head_owner(src_config),
+                            selected_heads[name],
                             SimpleNamespace(org_vocab_size=rows, num_embeddings=rows,
-                                            num_embeddings_padded=vocab_parallel_rows(rows, 1)),
-                            families=(FP8,),
+                                            num_embeddings_padded=(
+                                                vocab_parallel_rows(rows, args.fit_tp_size) * args.fit_tp_size)),
+                            families=HEAD_FAMILIES,
                         )
                     except ValueError as exc:
                         raise SystemExit(f"{name}: {exc}") from exc
                 structure = (STRUCTURE_ROUTED_MOE if name in stacks or name in packed_stacks
                              else STRUCTURE_DENSE)
                 check_recipe(g, int(spec["q256"]), where=name, structure=structure,
-                             allow_unserveable=args.allow_unserveable and name != GLM_HEAD,
+                             allow_unserveable=args.allow_unserveable and name not in selected_heads,
                              overrides=gate_overrides,
                              research_selected=(research_execution.config
                                                 if research_execution is not None else None),
@@ -2977,7 +3021,8 @@ def _main(resources):
                             structure=structure)
                 _check_target_platform_backing(
                     args.target_platform, family_for(g), name,
-                    allow_unserveable=args.allow_unserveable, overrides=gate_overrides,
+                    allow_unserveable=args.allow_unserveable and name not in selected_heads,
+                    overrides=gate_overrides,
                 )
                 overrides[name] = (g, int(spec["q256"]))
                 if "source_layout" in spec:
@@ -3142,8 +3187,8 @@ def _main(resources):
     plan: dict[str, tuple] = {}          # tensor -> (grid, q256, rows, cols)
     passthrough: list[str] = []
     for name, (rows, cols) in shapes.items():
-        layer = body_layer(name)
-        if name != GLM_HEAD and args.layers is not None and (
+        layer = None if name in selected_heads else body_layer(name)
+        if name not in selected_heads and args.layers is not None and (
                 args.layers == 0 or layer is not None and layer >= args.layers):
             if name in explicit:
                 raise SystemExit(
@@ -3180,9 +3225,10 @@ def _main(resources):
     # per role (#37); see ``module_scheme_key``.
     modules: dict[str, list[str]] = {}
     for name in list(plan):
-        fused = fused_module(name, architecture, config=src_config, tensor_names=source_tensor_names)
+        fused = (None if name in selected_heads else
+                 fused_module(name, architecture, config=src_config, tensor_names=source_tensor_names))
         if fused is None:
-            owner = _glm_head_owner(src_config) if name == GLM_HEAD else module_of(name)
+            owner = selected_heads.get(name, module_of(name))
             modules[owner] = [name]
             continue
         key, members = fused
@@ -3236,7 +3282,10 @@ def _main(resources):
     # refusal that arrives after the encode is not a refusal; it is a bill.
     # It runs on the MODULE names, not the tensor names, because the module is
     # what the runtime builds and what ``config_groups`` will declare.
-    unrouted, census = unrouted_modules(src_config, list(modules) + list(stack_plan))
+    # The head route uses the offered ParallelLMHead row checked at selection.
+    # The selected construction roster gates the decoder's Linear and MoE modules.
+    head_modules = set(selected_heads.values())
+    unrouted, census = unrouted_modules(src_config, [m for m in modules if m not in head_modules] + list(stack_plan))
     strict_unrouted = [module for module in unrouted
                        if module in modules and any(member in explicit for member in modules[module])
                        and (module.endswith((".indexer.wk_weights_proj", ".kv_b_proj"))
@@ -3376,9 +3425,10 @@ def _main(resources):
             if activation_quant_method(operators[name]) != SUPPORTED_QUANT_METHODS[0]:
                 raise SystemExit(f"{name}: --stock-twin cannot execute activation_contract {operators[name]!r}")
         for family in (NVFP4, FP8):
-            paths = (module_of(member) for members in modules.values()
+            paths = (selected_heads.get(member, module_of(member)) for members in modules.values()
                      if family_for(plan[members[0]][0]) == family for member in members)
-            require_stock_linears(src_config["architectures"], paths, config=src_config, tensor_names=source_tensor_names)
+            require_stock_linears(src_config["architectures"], paths, config=src_config,
+                                  tensor_names=source_tensor_names, head_modules=head_modules)
     if not plan and not stack_plan and embedding is None and args.layers != 0:
         # The THIRD way ``plan`` empties, and the same refusal as the two
         # above.  The geometry gate runs after both of them, so a module that
@@ -3861,7 +3911,8 @@ def _main(resources):
                     tensor = handle.get_tensor(name)
                 # The legacy MTP draft allocates both source-sized tables even
                 # when the target head uses a wire.
-                vocab_table = name == GLM_HEAD or name.endswith((".lm_head.weight", "embed_tokens.weight"))
+                vocab_table = (name in selected_heads or _lm_head_weight(name)
+                               or name.endswith("embed_tokens.weight"))
                 if vocab_table and tensor.dim() == 2:
                     vocab_tensors[name] = (*tensor.shape, tensor.element_size())
                 if name == EMBEDDING_WEIGHT and embedding is not None:
