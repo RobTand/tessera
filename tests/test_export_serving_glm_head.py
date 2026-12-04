@@ -1,6 +1,8 @@
 """The output head in the producer projection and on the serving wire."""
 from functools import partial
+from importlib.util import module_from_spec, spec_from_file_location
 import json
+from shutil import copyfile
 from types import SimpleNamespace
 
 import pytest
@@ -12,6 +14,7 @@ from export_serving_support import HIDDEN, STACK, _config, _declare_fixture_geom
 from tessera import cached_unit, export_serving as export
 from tessera.compact_prep import require_compact_cut
 from tessera.fused import parse_fused
+from tessera.serving import contract as serving_contract
 from tessera.serving.contract import (
     PAYLOAD_FAMILY_BY_ROUTE, construction_entry, validate_serving_contract, vllm_module_name,
 )
@@ -276,6 +279,84 @@ def test_partition_refuses_head_omitted_from_sealed_plan(tmp_path, monkeypatch, 
         else:
             validate_serving_part(selected, src, partition=(0, 2))
     assert not merged.exists()
+
+
+@pytest.mark.parametrize("merge", [False, True], ids=["validate", "merge"])
+@pytest.mark.parametrize(("defect", "reason"), [
+    ("geometry", r"lm_head.*128.*64"),
+    ("tie-top", r"lm_head.*tie_word_embeddings"),
+    ("tie-text", r"lm_head.*tie_word_embeddings"),
+    ("platform", r"lm_head.*no qualified dense cell on sm_86.*q256=768"),
+])
+def test_partition_refuses_head_rejected_by_export(tmp_path, monkeypatch, qwen4_bf16_head,
+                                                    merge, defect, reason):
+    src = qwen4_bf16_head
+    image = "test/image@sha256:" + "a" * 64
+    args = ("--layers", "0", "--partition", "0/1", "--partition-runtime-image", image,
+            "--allow-unserveable")
+    choice = BF16_CHOICE if defect == "geometry" else CHOICE
+    platform = () if defect == "geometry" else ("--target-platform", "sm_121")
+    part = run_export(src, monkeypatch, {HEAD: choice}, *args, *platform)
+    validate_serving_part(part, src, partition=(0, 1))
+    merge_serving_parts([part], tmp_path / "control", src)
+
+    manifest_path = part / "tessera_serving_manifest.json"
+    part_config_path = part / "tessera_part_config.json"
+    manifest = json.loads(manifest_path.read_text())
+    part_config = json.loads(part_config_path.read_text())
+    stamp = manifest["export_partition"]
+    if defect == "geometry":
+        donor_dir = tmp_path / "donor"
+        donor_dir.mkdir()
+        donor_config = config(128, 32)
+        donor_config["architectures"] = [QWEN4]
+        donor_src = _write(donor_dir, {HEAD: torch.ones(128, 32, dtype=torch.bfloat16)}, donor_config)
+        donor = run_export(donor_src, monkeypatch, {HEAD: choice}, *args)
+        validate_serving_part(donor, donor_src, partition=(0, 1))
+        merge_serving_parts([donor], donor_dir / "control", donor_src)
+        donor_manifest = json.loads((donor / manifest_path.name).read_text())
+        manifest["modules"] = donor_manifest["modules"]
+        stamp["output_sha256"] = donor_manifest["export_partition"]["output_sha256"]
+        part_config["quantization_config"] = json.loads(
+            (donor / part_config_path.name).read_text())["quantization_config"]
+        copyfile(donor / "model.safetensors", part / "model.safetensors")
+    elif defect == "platform":
+        stamp["identity"]["options"]["target_platform"] = manifest["target_platform"] = "sm_86"
+    else:
+        config_path = src / "config.json"
+        source = json.loads(config_path.read_text())
+        for record in (source, part_config):
+            block = record if defect == "tie-top" else record["text_config"]
+            block["tie_word_embeddings"] = True
+        config_path.write_text(json.dumps(source))
+        stamp["identity"]["source"] = source_part_identity(src)
+    manifest_path.write_text(json.dumps(manifest))
+    part_config_path.write_text(json.dumps(part_config))
+
+    destination = tmp_path / "rejected"
+    with pytest.raises(ValueError, match=reason):
+        if merge:
+            merge_serving_parts([part], destination, src)
+        else:
+            validate_serving_part(part, src, partition=(0, 1))
+    assert not destination.exists()
+
+
+def test_standalone_validates_qwen4_t4_head(tmp_path, monkeypatch):
+    source = config(128, 256)
+    source["architectures"] = [QWEN4]
+    src = _write(tmp_path, {HEAD: torch.ones(128, 256, dtype=torch.bfloat16)}, source)
+    scales = tmp_path / "scales.safetensors"
+    save_file({"lm_head.input_global_scale": torch.tensor([0.25])}, str(scales))
+    part = run_export(src, monkeypatch, {HEAD: {"grid": "E2M1x2", "q256": 896}},
+                      "--layers", "0", "--partition", "0/1", "--input-scales", str(scales),
+                      "--partition-runtime-image", "test/image@sha256:" + "a" * 64)
+    spec = spec_from_file_location("standalone_serving_parts", export.__file__.replace(
+        "export_serving.py", "serving_parts.py"))
+    standalone = module_from_spec(spec)
+    spec.loader.exec_module(standalone)
+    assert standalone.validate_serving_part(part, src, partition=(0, 1))["manifest_sha256"] == (
+        sha256_file(part / "tessera_serving_manifest.json"))
 
 
 @pytest.mark.parametrize("merge", [False, True], ids=["validate", "merge"])
@@ -547,7 +628,7 @@ def test_selected_qwen4_head_requires_exact_image(tmp_path, monkeypatch, qwen4_b
     for runtime in runtimes:
         runtime.update(exact_image_only=True, must_understand=["exact_image_only"])
     validate_serving_contract(contract)
-    monkeypatch.setattr(export, "load_serving_contract", lambda: contract)
+    monkeypatch.setattr(serving_contract, "cached_serving_contract", lambda: contract)
 
     args = ("--layers", "0", "--target-platform", "sm_121", "--allow-unserveable")
     image = runtimes[0]["image"]
