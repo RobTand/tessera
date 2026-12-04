@@ -3,6 +3,7 @@ from functools import cache
 
 import torch
 
+from tessera.e4m3_operands import E2M1_MMA_PLATFORMS
 from tessera.serving.ext import STOCK_NVFP4_MODULE_NAME, native_source_path
 
 from . import ext
@@ -13,7 +14,7 @@ ROUTE_CAPACITIES = (16, 8, 4, 4)
 
 def extension(device=None):
     token = probed_platform_token(device, torch)
-    if token not in ("sm_120", "sm_121"):
+    if token not in E2M1_MMA_PLATFORMS:
         raise ValueError(f"{token} cannot run multi-term NVFP4. It requires sm_120a or sm_121a")
     return _load(token)
 

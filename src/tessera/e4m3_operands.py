@@ -1,4 +1,4 @@
-"""Select the operand precision for CUDA E4M3 kernels."""
+"""Select CUDA E4M3 operand precision and match decoders to NVIDIA platforms."""
 from .regdirect_launch import REGDIRECT_T2_PAIR, REGDIRECT_T2_PLATFORM
 
 E2M1_MMA_PLATFORMS: tuple[str, ...] = ("sm_120", "sm_121")
