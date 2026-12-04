@@ -620,6 +620,7 @@ def test_host_port_registry_references_resolve_and_declare():
 
     # Malformed host:port or tag+digest forms stay refused.
     for bad in (
+        "registry.example/repo:café",
         f"bad..registry:5000/repo@{digest}",
         f"registry/a//b@{digest}",
         f"{repo}:tag@{digest}",

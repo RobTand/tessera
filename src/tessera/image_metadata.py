@@ -40,7 +40,7 @@ _PORT = r"(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-
 _DNS_LABEL = r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?"
 _COMPONENT = r"[a-z0-9]+(?:(?:[.]|_{1,2}|-+)[a-z0-9]+)*"
 _REPOSITORY = rf"(?:(?:{_DNS_LABEL}\.)*{_DNS_LABEL}:{_PORT}/)?{_COMPONENT}(?:/{_COMPONENT})*"
-_REFERENCE = re.compile(rf"(?P<repo>{_REPOSITORY})(?::(?P<tag>[\w][\w.-]*)|@(?P<digest>sha256:[0-9a-f]{{64}}))?")
+_REFERENCE = re.compile(rf"(?P<repo>{_REPOSITORY})(?::(?P<tag>\w[\w.-]*)|@(?P<digest>sha256:[0-9a-f]{{64}}))?", re.ASCII)
 
 
 def parsed_reference(reference: str) -> tuple[str, str | None, str | None] | None:
