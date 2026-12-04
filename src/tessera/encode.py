@@ -1603,20 +1603,29 @@ def _fit_lut(
     device = targets.device
     grid_values = e4m3_positive_values(device) * global_scale          # [119]
     live = weights > 0
-    if not bool(live.any()):
+    # The live targets' range and the grid values below and up to it, read
+    # from the device together.
+    lo = torch.where(live, targets, float("inf")).amin()
+    hi = torch.where(live, targets, float("-inf")).amax()
+    count, below, upto = torch.stack([
+        live.sum(), (grid_values < lo).sum(), (grid_values <= hi).sum(),
+    ]).tolist()
+    if not count:
         # Nothing to fit: a unit of all-zero halves.  Any table decodes it.
         first_byte = E4M3_NORMAL_BYTES[0]
         return (
             torch.arange(first_byte, first_byte + entries, dtype=torch.uint8, device=device),
             grid_values[:entries],
         )
-    s, w = targets[live], weights[live]
-    lo, hi = float(s.min()), float(s.max())
+    # ``targets[live]``, in order, without the device read a boolean index makes.
+    slot = torch.where(live, live.cumsum(0) - 1, count)
+    s = targets.new_empty(count + 1).scatter_(0, slot, targets)[:count]
+    w = weights.new_empty(count + 1).scatter_(0, slot, weights)[:count]
     # The grid values bracketing [lo, hi], one step wider each side, and never
     # fewer than ``entries`` candidates: a unit whose targets span less than
     # two octaves has fewer in-range E4M3 values than the table holds.
-    first = max(int((grid_values < lo).sum()) - 1, 0)
-    last = min(int((grid_values <= hi).sum()) + 1, grid_values.numel())
+    first = max(below - 1, 0)
+    last = min(upto + 1, grid_values.numel())
     while last - first < entries:
         if first > 0:
             first -= 1
