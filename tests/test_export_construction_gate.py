@@ -50,6 +50,20 @@ def _checkpoint(tmp_path: Path) -> Path:
     return src
 
 
+def test_qwen4_selected_text_body():
+    layers = "model.language_model.layers."
+    owners = [layers + suffix for suffix in ("11.self_attn.qkv_proj", "0.linear_attn.in_proj_qkvz",
+                                              "1.ple.kv_proj", "0.mlp.experts")]
+    reasons = {
+        layers + "11.self_attn.indexer.index_qk_proj": "unselected",
+        "language_model.lm_head": "unselected",
+        layers + "0.attn_hyper_connection.input_mix_weight_up": "never_offered",
+        layers + "0.mlp.gate": "never_offered",
+        layers + "0.mlp.shared_expert_gate": "never_offered",
+    }
+    verdicts, _ = exporter.unrouted_modules(
+        {"architectures": ["Qwen4MoeForConditionalGeneration"]}, [*owners, *reasons])
+    assert {name: verdict for name, (verdict, _) in verdicts.items()} == reasons
 
 
 def test_an_uncensused_architecture_is_a_refusal_not_a_pass():

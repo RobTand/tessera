@@ -753,6 +753,12 @@ FUSED = (
     (re.compile(r"^(.*\.feed_forward\.)(w1|w3)\.weight$"), "w13", ("w1", "w3")),
 )
 
+QWEN4_FUSED = (
+    ("linear_attn", "in_proj_qkvz", ("in_proj_qkv", "in_proj_z")),
+    ("linear_attn", "in_proj_ba", ("in_proj_b", "in_proj_a")),
+    ("ple", "kv_proj", ("key_proj", "value_proj")),
+)
+
 # These architectures have no generic three-member qkv_proj owner.
 # GLM KDA uses its six-member input owner; MLA can keep a standalone query.
 SEPARATE_QKV_ARCHITECTURES = frozenset({"Glm5NextForConditionalGeneration"})
@@ -790,6 +796,12 @@ def fused_module(tensor_name: str, architecture: str | None = None, *,
     The construction config identifies the layer; source names are the fallback.
     Neither rule determines partition sizes.
     """
+    if architecture == "Qwen4MoeForConditionalGeneration":
+        parent, _, leaf = tensor_name.removesuffix(".weight").rpartition(".")
+        if tensor_name.endswith(".weight") and re.fullmatch(r"model\.language_model\.layers\.\d+\.\w+", parent):
+            for block, owner, members in QWEN4_FUSED:
+                if parent.endswith("." + block) and leaf in members:
+                    return parent + "." + owner, tuple(f"{parent}.{member}.weight" for member in members)
     separate_qkv = architecture in SEPARATE_QKV_ARCHITECTURES
     if separate_qkv:
         for pattern, fused, members in GLM_FUSED:

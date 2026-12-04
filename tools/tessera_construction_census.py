@@ -218,7 +218,7 @@ def _probe_config_class():
 
 
 def build_model(model_path: str, device: str, max_model_len: int, *, quant_config=None,
-                trust_remote_code=True, language_model_only=False):
+                trust_remote_code=True, language_model_only=False, **engine_options):
     """Construct through the stock loader, with a probe or explicit quant config."""
     import torch
     from vllm.config import set_current_vllm_config
@@ -232,7 +232,7 @@ def build_model(model_path: str, device: str, max_model_len: int, *, quant_confi
         model=model_path, load_format="dummy", enforce_eager=True,
         max_model_len=max_model_len, trust_remote_code=trust_remote_code,
         **({"language_model_only": True} if language_model_only else {}),
-        enable_prefix_caching=False,
+        **engine_options, enable_prefix_caching=False,
         # A census is about module NAMES, and TP would cut them per rank.
         tensor_parallel_size=1,
     )
@@ -668,6 +668,9 @@ def construction_views(args):
     common.append("--trust-remote-code" if args.trust_remote_code else "--no-trust-remote-code")
     if args.language_model_only:
         common.append("--language-model-only")
+    for key in ENGINE_OPTIONS:
+        if (value := getattr(args, key)) is not None:
+            common.extend(["--" + key.replace("_", "-"), json.dumps(value) if key == "engram_config" else value])
     for key in PROVENANCE_ENV:
         if value := getattr(args, key):
             common.extend(["--" + key.replace("_", "-"), value])
@@ -690,6 +693,7 @@ def construction_views(args):
 
 
 
+ENGINE_OPTIONS = ("tokenizer", "tokenizer_mode", "moe_backend", "engram_config")
 PROVENANCE_ENV = {"vllm_commit": "VLLM_COMMIT", "kernel_build": "TESSERA_KERNEL_BUILD", "tessera_commit": "TESSERA_GIT"}
 
 
@@ -707,6 +711,8 @@ def main() -> int:
                     help="construct actual small vLLM Linears on the CPU in dry-run mode")
     ap.add_argument("--trust-remote-code", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--language-model-only", action="store_true")
+    for key in ENGINE_OPTIONS:
+        ap.add_argument("--" + key.replace("_", "-"), type=json.loads if key == "engram_config" else str)
     for key, env in PROVENANCE_ENV.items():
         ap.add_argument("--" + key.replace("_", "-"), default=os.environ.get(env))
     views = ap.add_mutually_exclusive_group()
@@ -752,6 +758,7 @@ def main() -> int:
     # not worth the build.
     stamp = runtime_stamp(args.runtime_image, **{key: getattr(args, key) for key in PROVENANCE_ENV})
 
+    engine_options = {key: getattr(args, key) for key in ENGINE_OPTIONS if getattr(args, key) is not None}
     started = time.time()
     selection = None
     quant = None
@@ -764,7 +771,7 @@ def main() -> int:
     try:
         model, probe, vllm_config = build_model(
             args.model, args.device, args.max_model_len, quant_config=quant,
-            trust_remote_code=args.trust_remote_code, language_model_only=args.language_model_only)
+            trust_remote_code=args.trust_remote_code, language_model_only=args.language_model_only, **engine_options)
         body = census(model, probe)
         if selection is not None:
             if args.selection_json:
@@ -788,7 +795,7 @@ def main() -> int:
         "seconds": round(time.time() - started, 1),
         "runtime": stamp,
         "model": {**model_stamp(vllm_config, args.model), "trust_remote_code": args.trust_remote_code,
-                  "language_model_only": args.language_model_only},
+                  "language_model_only": args.language_model_only, "engine_options": engine_options},
         "model_class": f"{model_class.__module__}.{model_class.__name__}",
         "construction_device": args.device,
         # The two tables vLLM hands a quant config so it can match a fused
