@@ -14,7 +14,7 @@ from the source, and this generator turns them into targets:
   files that take long on hosted runners.
 
 Run tools/bazel/generate.sh after adding a module, test, import or fixture.
---check fails, naming each stale file, when a committed BUILD.bazel differs.
+--check requires the exact tracked set of generated files and current contents.
 """
 from __future__ import annotations
 
@@ -22,9 +22,11 @@ import argparse
 from collections import defaultdict
 import json
 import math
+import os
 from pathlib import Path, PurePosixPath
 import re
 import shlex
+import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -255,6 +257,30 @@ def output_path(root, key):
     return root / key if key.endswith('.bzl') else root / key / 'BUILD.bazel'
 
 
+def stale_outputs(root, expected):
+    def git(*args):
+        return subprocess.check_output(['git', *args], cwd=root)
+
+    def candidates(kind):
+        names = git('ls-files', '-z', kind, '--', ':(glob)**/BUILD.bazel', ':(glob)**/*.bzl')
+        return set(os.fsdecode(names).split('\0')[:-1])
+
+    tracked = candidates('--cached')
+    header = HEADER.encode()
+    stale = {name for name in tracked - expected.keys() if git('show', f':{name}').startswith(header)}
+    for name in candidates('--others') - expected.keys():
+        path = root / name
+        if not path.is_symlink() and path.is_file():
+            with path.open('rb') as output:
+                if output.read(len(header)) == header:
+                    stale.add(name)
+    for name, text in expected.items():
+        path = root / name
+        if name not in tracked or path.is_symlink() or not path.is_file() or path.read_bytes() != text.encode():
+            stale.add(name)
+    return sorted(stale)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--check', action='store_true')
@@ -264,17 +290,18 @@ def main(argv=None):
         generated = generate(args.root)
     except GenerationError as error:
         sys.exit(f'Cannot generate BUILD files: {error}')
-    stale = []
-    for key, text in sorted(generated.items()):
-        path = output_path(args.root, key)
-        if path.exists() and path.read_text() == text:
-            continue
-        if args.check:
-            stale.append(str(path.relative_to(args.root)))
-        else:
-            path.write_text(text)
-    if stale:
-        sys.exit('Generated BUILD files are stale: ' + ', '.join(stale) + f'\nFix: {FIX}')
+    outputs = {str(output_path(args.root, key).relative_to(args.root)): text
+               for key, text in generated.items()}
+    if args.check:
+        stale = stale_outputs(args.root, outputs)
+        if stale:
+            sys.exit('Generated BUILD files are stale: ' + ', '.join(stale)
+                     + f'\nFix: {FIX}. Track expected outputs and remove retired outputs.')
+    else:
+        for name, text in sorted(outputs.items()):
+            path = args.root / name
+            if not path.exists() or path.read_bytes() != text.encode():
+                path.write_text(text)
     return 0
 
 
