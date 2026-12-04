@@ -313,8 +313,15 @@ def test_partition_refuses_bias_as_head_weight(tmp_path, monkeypatch, qwen4_bf16
 
 
 @pytest.mark.parametrize("merge", [False, True], ids=["validate", "merge"])
-@pytest.mark.parametrize(("field", "value"), [("q256", 832), ("grid", "E4M3")], ids=["q256", "grid"])
-def test_partition_refuses_head_config_mismatch(tmp_path, monkeypatch, qwen4_bf16_head, merge, field, value):
+@pytest.mark.parametrize(("field", "original", "value", "reason"), [
+    pytest.param("q256", BF16_CHOICE["q256"], 832, r"lm_head\.weight: .*scheme q256", id="q256"),
+    pytest.param("grid", BF16_CHOICE["grid"], "E4M3", r"lm_head\.weight: .*scheme grid", id="grid"),
+    pytest.param("structure", "dense", "embedding_gather",
+                 r"language_model\.lm_head.*structure.*embedding_gather.*dense", id="embedding_gather"),
+    pytest.param("roles", [["lm_head", 64]], [], r"language_model\.lm_head.*roles", id="roles"),
+])
+def test_partition_refuses_head_config_mismatch(tmp_path, monkeypatch, qwen4_bf16_head, merge,
+                                                field, original, value, reason):
     src = qwen4_bf16_head
     out = run_export(src, monkeypatch, {HEAD: BF16_CHOICE}, "--layers", "0", "--partition", "0/1",
                      "--partition-runtime-image", "test/image@sha256:" + "a" * 64)
@@ -324,12 +331,12 @@ def test_partition_refuses_head_config_mismatch(tmp_path, monkeypatch, qwen4_bf1
     cfg_path = out / "tessera_part_config.json"
     cfg = json.loads(cfg_path.read_text())
     group, = cfg["quantization_config"]["config_groups"].values()
-    assert group["scheme"][field] == BF16_CHOICE[field]
+    assert group["scheme"][field] == original
     group["scheme"][field] = value
     cfg_path.write_text(json.dumps(cfg))
 
     merged = tmp_path / "merged"
-    with pytest.raises(ValueError, match=rf"lm_head\.weight: .*scheme.*{field}"):
+    with pytest.raises(ValueError, match=reason):
         if merge:
             merge_serving_parts([out], merged, src)
         else:
