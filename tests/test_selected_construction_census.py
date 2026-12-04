@@ -6,7 +6,7 @@ from types import ModuleType, SimpleNamespace
 
 from serving_dispatch_support import _config, _moe_scheme, _scheme
 from serving_moe_dispatch_support import runtime_modules as runtime_modules
-from tessera.serving.contract import load_serving_contract, validate_serving_contract
+from tessera.serving.contract import classify_construction, load_serving_contract, validate_serving_contract
 from tools import tessera_construction_census as census
 from tools import tessera_update_construction_block as updater
 
@@ -88,11 +88,15 @@ def test_stock_and_selected_construction(runtime_modules, tmp_path, monkeypatch)
         {"packed": {"targets": ["mlp.experts"], "scheme": _moe_scheme()}})))
     monkeypatch.setattr(sys, "argv", command + ["--selection-json", str(selection),
         "--no-trust-remote-code", "--language-model-only", "--vllm-commit", "upstream",
-        "--kernel-build", "kernels", "--tessera-commit", "plugin"])
+        "--kernel-build", "kernels", "--tessera-commit", "plugin", "--tokenizer", "/model/tokenizer-compat",
+        "--tokenizer-mode", "hf", "--moe-backend", "triton", "--engram-config", '{"disk_offload":true}'])
     assert census.main() == 0
     assert engine_options[-1]["trust_remote_code"] is False
     assert engine_options[-1]["language_model_only"] is True
     selected = json.loads(path.read_text())
+    expected = {"tokenizer": "/model/tokenizer-compat", "tokenizer_mode": "hf",
+                "moe_backend": "triton", "engram_config": {"disk_offload": True}}
+    assert {key: engine_options[-1][key] for key in expected} == selected["model"]["engine_options"] == expected
     assert selected["schema"] == "tessera.construction-census.v1"
     assert selected["view"] == "selected"
     assert not selected["weights_loaded"] and not selected["forward_executed"]
@@ -113,3 +117,7 @@ def test_stock_and_selected_construction(runtime_modules, tmp_path, monkeypatch)
     entry, = contract["construction"]["architectures"]
     for key, value in {"vllm_commit": "upstream", "kernel_build": "kernels", "tessera_commit": "plugin"}.items():
         assert entry["runtime"][key] == selected["runtime"][key] == value
+    # The indexer was offered, but selecting its method can change the live QKV partitions.
+    for target in ("attention.qkv", "mlp.experts"):
+        assert classify_construction(entry, target) == ("offered", target)
+    assert classify_construction(entry, "attention.indexer") == ("unselected", "attention.indexer")
