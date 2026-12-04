@@ -60,6 +60,12 @@ class Engine(torch.nn.Module):
         sample = SimpleNamespace(token_ids=[token], logprobs=[{token: SimpleNamespace(logprob=served)}])
         observed = .75 if self.fault == "prompt shift" else .25
         logps = [None, {1: SimpleNamespace(logprob=math.log(.5))}, {0: SimpleNamespace(logprob=math.log(observed))}]
+        if self.fault == "float prompt":
+            logps[1] = {1: math.log(.5)}
+        elif self.fault == "short prompts":
+            logps.pop()
+        elif self.fault == "missing token":
+            logps[2] = {1: SimpleNamespace(logprob=math.log(.75))}
         return [SimpleNamespace(outputs=[sample], prompt_logprobs=None if self.fault == "no prompts" else logps)]
 
     def forward(self, input_ids, positions):
@@ -74,7 +80,7 @@ class Engine(torch.nn.Module):
         return table[hidden[:, 0]]
 
 
-def run_window(tmp_path, fault="", *, explicit=False, limit=1, prompt_support=True):
+def run_window(tmp_path, fault="", *, explicit=False, limit=1):
     gate = tmp_path / "gate.safetensors"
     ids = torch.tensor([[0, 1, 0], [0, 1, 0]])
     save_file({"input_ids": ids[:, :2].contiguous() if fault == "gate shape" else ids}, str(gate))
@@ -121,7 +127,7 @@ def run_window(tmp_path, fault="", *, explicit=False, limit=1, prompt_support=Tr
     runtime = {"device": "synthetic", "platform": args.platform, "image": "fixture",
                "image_declaration": {"requested": "fixture"}, "tessera_commit": "2" * 40,
                "versions": {"vllm": "fixture", "torch": torch.__version__}}
-    score(args, engine, engine, SimpleNamespace(prompt_logprobs=1) if prompt_support else SimpleNamespace(), runtime)
+    score(args, engine, engine, SimpleNamespace(), runtime)
     return json.loads(args.out.read_bytes())
 
 
@@ -150,23 +156,24 @@ def test_receipt(tmp_path, explicit):
     assert receipt["pricing_audit"]["total_served_bytes"] == 8
 
 
-def test_all_windows_without_prompt_support(tmp_path):
-    receipt = run_window(tmp_path, "no prompts", limit=None, prompt_support=False)
+def test_all_windows(tmp_path):
+    receipt = run_window(tmp_path, "float prompt", limit=None)
     assert receipt["gate_ids"]["scored_windows"] == len(receipt["anchors"]) == 2
     assert receipt["positions"] == 4
     first, second = receipt["per_window"]
     assert second["kl_teacher_to_student"]["mean"] == pytest.approx(.25 * math.log(3))
     assert receipt["kl_teacher_to_student"]["mean"] == pytest.approx(
         (first["kl_teacher_to_student"]["mean"] + .25 * math.log(3)) / 2)
-    assert receipt["scored_row_prompt_logprobs_verified"] is False
-    assert all(w["prompt_logprobs"]["verified_positions"] == 0 for w in (first, second))
+    assert receipt["scored_row_prompt_logprobs_verified"] is True
+    assert all(w["prompt_logprobs"]["verified_positions"] == 2 for w in (first, second))
 
 
 @pytest.mark.parametrize(("fault", "field"), [
     ("student NaN", "finite"), ("student Inf", "finite"), ("teacher NaN", "finite"), ("teacher Inf", "finite"),
     ("normalization", "normaliz"), ("teacher dtype", "dtype"), ("teacher rows", "shape"), ("vocab", "shape"),
     ("gate shape", "shape"), ("gate SHA", "sha256"), ("unscored window SHA", "sha256"),
-    ("partial vocab", "vocab_size"), ("argmax", "anchor"), ("anchor delta", "anchor"), ("prompt shift", "prompt"), ("no prompts", "prompt"),
+    ("partial vocab", "vocab_size"), ("argmax", "anchor"), ("anchor delta", "anchor"), ("prompt shift", "prompt"), ("no prompts", "^prompt_logprobs missing$"),
+    ("short prompts", "^prompt_logprobs shape$"), ("missing token", "^prompt_logprobs missing token at 2$"),
     ("extra fallback", "route"), ("fallback", "route"), ("missing route", "route"), ("pricing", "pric"),
 ])
 def test_refuses_receipt(tmp_path, fault, field):

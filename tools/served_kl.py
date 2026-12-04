@@ -139,16 +139,15 @@ def sampler_anchor(logits, token, served_logp, position, vocab):
             "abs_delta": delta, "tolerance": SAMPLER_ATOL, "argmax_agrees": agrees, "ok": True}
 
 
-def prompt_alignment(prompt_logprobs, targets, nll, requested):
+def prompt_alignment(prompt_logprobs, targets, nll):
     """Compare vLLM's observed next-token logprob with the exact row used for KL."""
-    if prompt_logprobs is None:
-        require(not requested, "requested prompt_logprobs missing")
-        return {"verified": False, "verified_positions": 0}
+    require(prompt_logprobs is not None, "prompt_logprobs missing")
     require(len(prompt_logprobs) == len(targets) + 1 and prompt_logprobs[0] is None, "prompt_logprobs shape")
     deltas = []
     for position, (observed, token, loss) in enumerate(zip(prompt_logprobs[1:], targets, nll, strict=True)):
         require(observed is not None and token in observed, f"prompt_logprobs missing token at {position + 1}")
-        delta = abs(observed[token].logprob + loss)
+        value = observed[token]
+        delta = abs(getattr(value, "logprob", value) + loss)
         require(delta < SAMPLER_ATOL, f"prompt_logprobs at {position + 1}: delta={delta}")
         deltas.append(delta)
     return {"verified": True, "verified_positions": len(deltas), "max_abs_delta": max(deltas),

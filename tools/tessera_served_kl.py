@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import inspect
 import json
 import os
 from pathlib import Path
@@ -87,8 +86,7 @@ def capture_window(llm, model, tokens, sampling, teacher):
     anchor = kl.sampler_anchor(model.compute_logits(hidden[-1:]), token, sample.logprobs[0][token].logprob,
                                len(tokens) - 1, teacher.shape[1])
     alignment = kl.prompt_alignment(getattr(generation, "prompt_logprobs", None), tokens[1:],
-                                    [loss for chunk in chunks for loss in chunk["nll"]],
-                                    getattr(sampling, "prompt_logprobs", None) is not None)
+                                    [loss for chunk in chunks for loss in chunk["nll"]])
     return chunks, anchor, alignment
 
 
@@ -171,10 +169,8 @@ def main():
                    max_model_len=args.max_model_len, max_num_batched_tokens=args.max_model_len, max_num_seqs=1,
                    gpu_memory_utilization=args.gpu_memory_utilization, enable_prefix_caching=False,
                    enable_chunked_prefill=False, distributed_executor_backend="uni", async_scheduling=False)
-    fields = inspect.signature(vllm.SamplingParams).parameters
-    accepts_prompt = "prompt_logprobs" in fields or any(p.kind == p.VAR_KEYWORD for p in fields.values())
-    prompt = {"prompt_logprobs": 1} if accepts_prompt else {}
-    sampling = vllm.SamplingParams(max_tokens=1, temperature=0, logprobs=1, detokenize=False, ignore_eos=True, **prompt)
+    sampling = vllm.SamplingParams(max_tokens=1, temperature=0, logprobs=1, prompt_logprobs=1,
+                                   detokenize=False, ignore_eos=True)
     model = llm.llm_engine.model_executor.driver_worker.worker.model_runner.model
     score(args, llm, model, sampling, runtime)
 
