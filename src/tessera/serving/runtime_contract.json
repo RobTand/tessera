@@ -1418,22 +1418,31 @@
     "lds_bytes": 65536,
     "serve_image": null,
     "activation_contracts": {
-     "TESSERA_E2M1_K2": [],
-     "TESSERA_E4M3_K1": [],
+     "TESSERA_E2M1_K2": [
+      "e2m1_group16_ue4m3_static"
+     ],
+     "TESSERA_E4M3_K1": [
+      "fp8_per_token_dynamic",
+      "e4m3_per_row_unfloored_t2"
+     ],
      "TESSERA_BF16_K1": [
       "bf16_unquantized"
      ]
     },
     "arithmetic_identities": {
-     "TESSERA_E2M1_K2": [],
-     "TESSERA_E4M3_K1": [],
+     "TESSERA_E2M1_K2": [
+      "gfx1201.wmma.rne.v1:folded_f16"
+     ],
+     "TESSERA_E4M3_K1": [
+      "gfx1201.wmma.rne.v1:fp8_fp8"
+     ],
      "TESSERA_BF16_K1": [
       "gfx1201.wmma.rne.v1:bf16"
      ]
     },
     "executes": {
-     "TESSERA_E2M1_K2": null,
-     "TESSERA_E4M3_K1": null,
+     "TESSERA_E2M1_K2": "e2m1_group16_ue4m3_static",
+     "TESSERA_E4M3_K1": "fp8_per_token_dynamic",
      "TESSERA_BF16_K1": "bf16_unquantized"
     }
    }
