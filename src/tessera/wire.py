@@ -251,56 +251,61 @@ def pack_body(
     # significant first, so a (cols, rows, max width) bit cube read in C
     # order through a mask that keeps the low ``width`` bits of every
     # position is that stream, column-major, in the same order; the only
-    # host copy is the packed bytes.
-    widths = _position_widths(rates, rows, span)  # (rows, cols) numpy
+    # host copy is the packed bytes.  The cube, the stream and the packing
+    # are one byte per bit (the stream was four, with a second four-byte
+    # product); a plane whose every position has one width needs no mask,
+    # and its width is one number, not a ``(rows, cols)`` table uploaded.
+    table = _field_table(rates, span)  # (cols, span) numpy
     values = body_bits.detach()
     if values.dtype != torch.int64:
         values = values.to(torch.int64)
     device = values.device
-    width = torch.from_numpy(widths).to(device)
+    top = int(table.max()) if rows * cols else 0
+    uniform = not rows * cols or top == int(table.min())
+    if not uniform:
+        position = torch.arange(rows, device=device) % span
+        width = torch.from_numpy(table).to(device)[:, position].T  # (rows, cols)
     if values.numel():
-        bound = torch.bitwise_left_shift(torch.ones((), dtype=torch.int64, device=device), width)
+        bound = (
+            1 << top if uniform
+            else torch.bitwise_left_shift(torch.ones((), dtype=torch.int64, device=device), width)
+        )
         bad = (values < 0) | (values >= bound)
         if bool(bad.any()):
             j = int(bad.any(dim=0).nonzero()[0])
             column = values[:, j]
             raise GrammarError(
-                f"value out of range for a {int(widths[:, j].min())}-bit field "
+                f"value out of range for a {int(table[j].min())}-bit field "
                 f"in column {j}: [{int(column.min())}, {int(column.max())}]"
             )
-    top = int(widths.max()) if widths.size else 0
     if top == 0:
         return b""
-    cube_dtype = torch.uint8 if top <= 8 else torch.int16 if top <= 15 else torch.int64
-    plane = values.T.contiguous().to(cube_dtype)  # (cols, rows)
-    shifts = torch.arange(top - 1, -1, -1, dtype=cube_dtype, device=device)
-    cube = (plane[:, :, None] >> shifts) & 1  # (cols, rows, top)
-    keep = torch.arange(top, device=device)[None, None, :] >= (top - width.T)[:, :, None]
-    bits = cube[keep].to(torch.int32)  # the stream, one element per bit
+    plane = values.to(torch.uint8 if top <= 8 else torch.int16 if top <= 15 else torch.int64).T.contiguous()
+    cube = torch.empty((cols, rows, top), dtype=torch.uint8, device=device)
+    for i in range(top):
+        cube[:, :, i] = (plane >> (top - 1 - i)) & 1
+    if uniform:
+        bits = cube.reshape(-1)
+    else:
+        keep = torch.arange(top, device=device)[None, None, :] >= (top - width.T)[:, :, None]
+        bits = cube[keep]  # the stream, one element per bit
     pad = (-bits.numel()) % 8
     if pad:
         bits = torch.cat([bits, bits.new_zeros(pad)])
-    weight = torch.tensor([128, 64, 32, 16, 8, 4, 2, 1], dtype=torch.int32, device=device)
-    packed = (bits.view(-1, 8) * weight).sum(dim=1).to(torch.uint8)
+    weight = torch.tensor([128, 64, 32, 16, 8, 4, 2, 1], dtype=torch.uint8, device=device)
+    packed = (bits.view(-1, 8) * weight).sum(dim=1, dtype=torch.uint8)
     return packed.cpu().numpy().tobytes()
 
 
-def _position_widths(
-    rates: "tuple[int, ...]", rows: int, span: int
-) -> np.ndarray:
-    """The ``(rows, cols)`` field width of every body position:
-    ``field_widths(rates[j], span)`` cycled down column ``j`` (``pack_body``
-    has already refused ``rows % span``)."""
+def _field_table(rates: "tuple[int, ...]", span: int) -> np.ndarray:
+    """The ``(cols, span)`` field width of every position of a super-symbol:
+    ``field_widths(rates[j], span)`` for column ``j``."""
     rate_row = np.asarray(rates, dtype=np.int64)
     if rate_row.size and rate_row.min() < 0:
         raise GrammarError(f"negative field width: {int(rate_row.min())}")
-    if span == 1:
-        return np.broadcast_to(rate_row[None, :], (rows, rate_row.size)).copy()
-    per_field = np.asarray(
+    return np.asarray(
         [field_widths(int(r), span) for r in rate_row.tolist()], dtype=np.int64
-    ).reshape(rate_row.size, span)  # (cols, span)
-    position = np.arange(rows, dtype=np.int64) % span
-    return per_field[:, position].T  # (rows, cols)
+    ).reshape(rate_row.size, span)
 
 
 def unpack_body(
