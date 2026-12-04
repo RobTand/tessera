@@ -395,7 +395,7 @@ class Sweep:
             x, a_scale = self.activation(m, cols, g)
             out = torch.empty((m, rows), dtype=torch.bfloat16, device=self.dev)
             counter = torch.zeros(1, dtype=torch.int32, device=self.dev)
-            s = rf.dense_k_split(m, rows, cols, self.sms, tile_words=p["tile_words"])
+            s = rf.dense_k_split(m, rows, cols, self.sms, fixup=False, tile_words=p["tile_words"])
             bm = rf.superblock_rows(self.library, 2, m, dense=True) if s == 1 else rf.BM
             partial = (torch.empty((s, m, rows), dtype=torch.float32, device=self.dev) if s > 1
                        else torch.empty(0, dtype=torch.float32, device=self.dev))
