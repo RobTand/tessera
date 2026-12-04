@@ -62,3 +62,12 @@ def test_extracted_patch_refuses_a_missing_target(tmp_path):
     result = subprocess.run([sys.executable, "-c", source], capture_output=True, text=True)
     assert result.returncode != 0 and "expected exactly one patch target" in result.stderr
     assert target.read_text() == original
+
+
+def test_qwen4_layer_applies_the_mapper_patch_and_installs_its_regression():
+    recipe = (ROOT / "images/serving/Containerfile.qwen4").read_text()
+    patch = ROOT / "images/serving/patches/qwen4_gdn.py"
+    regression = ROOT / "images/serving/patches/check_qwen4_gdn.py"
+    assert patch.is_file() and regression.is_file()
+    assert f"apply_patches.py --patch-files {patch.name}" in recipe
+    assert f"install -m 644 {regression.relative_to(ROOT)} /opt/tessera/{regression.name}" in recipe
