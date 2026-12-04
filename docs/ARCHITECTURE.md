@@ -9589,6 +9589,9 @@ The container mounts that checkout read-only and mounts the checkpoint at
 `/model:ro`. The launcher sets `PQ_CHECKPOINT_LOAD` for vLLM after it verifies
 the checkpoint in place. Run the ship-gate validation in the serving
 container while that mount is live.
+The wrapper retains the serve lock if container cleanup fails. It can reap
+its named container when it proves the atomic lock owner is dead and Docker
+reports that container as the only running container.
 The initial check permits genuinely unattested owners. `--require-attested`
 replays the same raw records against the **current** packaged contract and
 requires every planned owner of **each structure** covered in both phases,

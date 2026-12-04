@@ -36,8 +36,8 @@ def test_dump_receives_the_wrappers_requested_topk(wrapper, topk):
     assert argv[argv.index("--top-k") + 1] == str(1024 if topk is None else topk)
 
 
-@pytest.mark.parametrize("with_prismaquant", [False, True])
-def test_plugin_wrapper_launch_and_cleanup(tmp_path, with_prismaquant):
+@pytest.mark.parametrize(("with_prismaquant", "fail_remove"), [(False, False), (True, False), (False, True)])
+def test_plugin_wrapper_launch_and_cleanup(tmp_path, with_prismaquant, fail_remove):
     import json
     import sys
 
@@ -66,6 +66,8 @@ elif args[0] == "wait":
     assert state.with_suffix(".stopped").exists()
     print(137)
 elif args[0] == "rm":
+    if os.environ["FAIL_REMOVE"] == "1" and capture.exists():
+        sys.exit(1)
     state.unlink(missing_ok=True)
     state.with_suffix(".stopped").unlink(missing_ok=True)
 elif args[0] == "run":
@@ -104,7 +106,8 @@ pathlib.Path(os.environ["LAUNCH"]).write_text(json.dumps(
     (pq / "prismaquant" / "serve_checkpoint.py").touch()
     env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}", IMAGE=image,
                RUNTIME_IMAGE_PY=sys.executable, LAUNCH=str(tmp_path / "launch"),
-               TS=str(ROOT), RUNS=str(tmp_path / "runs"), SERVE_LOCK=str(tmp_path / "lock"))
+               TS=str(ROOT), RUNS=str(tmp_path / "runs"), SERVE_LOCK=str(tmp_path / "lock"),
+               FAIL_REMOVE=str(int(fail_remove)))
     env.pop("PQ_CHECKPOINT_LOAD", None)
     env.pop("PRISMAQUANT_ROOT", None)
     if with_prismaquant:
@@ -130,5 +133,5 @@ pathlib.Path(os.environ["LAUNCH"]).write_text(json.dumps(
         assert "stop" in phase and "wait" in phase and "rm" in phase, phase
         assert phase.index("stop") < phase.index("wait") < phase.index("rm")
     assert result.returncode != 0
-    assert not (tmp_path / "launch.container").exists()
-    assert not (tmp_path / "lock").is_symlink()
+    assert (tmp_path / "launch.container").exists() == fail_remove
+    assert (tmp_path / "lock").is_symlink() == fail_remove

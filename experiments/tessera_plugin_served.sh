@@ -71,19 +71,20 @@ echo "serving $MODEL via the tessera plugin ($IMAGE, mode=$MODE, port=$PORT)"
 # resolved digest reaches this arm's build sidecar through build_identity.sh.
 runtime_image_require "$IMAGE" || exit 2
 # One serve at a time on this box: the GPU and host share one 128 GB pool.
-source "$(dirname "$0")/serve_lock.sh"; SERVE_LOCK_OWNER="$0 $ARM"; serve_lock_acquire
+source "$(dirname "$0")/serve_lock.sh"
+SERVE_LOCK_OWNER="$0 $ARM" SERVE_LOCK_REAP_CONTAINER="$NAME" serve_lock_acquire
 reap_serve() {
   local containers
   containers=$(docker ps -a --format '{{.Names}}') || return 1
   if grep -Fxq -- "$NAME" <<< "$containers"; then
-    docker stop "$NAME" >/dev/null && docker wait "$NAME" >/dev/null && docker rm "$NAME" >/dev/null
+    _serve_lock_reap_container "$NAME"
   fi
 }
 cleanup() {
   local code=$?
   if ! reap_serve; then
-    echo "failed to reap $NAME" >&2
-    code=1
+    echo "failed to reap $NAME; keeping the serve lock" >&2
+    exit 1
   fi
   serve_lock_release
   exit "$code"
