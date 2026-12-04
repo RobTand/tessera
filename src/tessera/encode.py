@@ -2898,14 +2898,19 @@ def encode_units(
             )
 
     ldl_checked = False
-    if count > 1 and ldl_[0] is not None:
+    if count > 1 and ldl_[0] is not None and weights[0].ndim == 2:
         cols = weights[0].shape[1]
         first_ldl = ldl_[0]
         if (
             ldl_block >= 1
+            and cols > 0
             and cols % ldl_block == 0
+            and first_ldl.layout == torch.strided
+            and first_ldl.is_contiguous()
             and all(
                 l is not None
+                and l.layout == torch.strided
+                and l.is_contiguous()
                 and l.shape == (cols, cols)
                 and l.dtype == first_ldl.dtype
                 and l.device == first_ldl.device
@@ -2926,7 +2931,9 @@ def encode_units(
 
     nonfinite = (torch.zeros((), dtype=torch.bool, device=weights[0].device)
                  if BodyKind(body) is BodyKind.WINDOW else None)
-    deferred_sse: "list[torch.Tensor] | None" = [] if count > 1 else None
+    deferred_sse: "list[torch.Tensor] | None" = (
+        [] if (count > 1 and _LUT_LANDING_SINK is None) else None
+    )
     steps = [
         _encode_unit_steps(
             weights[i], forest, rates, code,

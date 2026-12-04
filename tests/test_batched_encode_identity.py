@@ -253,3 +253,19 @@ def test_batched_bad_ldl_diagonal_still_refused():
     bad[1, 0] = 0.5
     with pytest.raises(GrammarError, match="diagonal blocks are not the identity"):
         encode_units([a, b], E4M3_GRID, rates, DEFAULT_CODE, ldl=[good, bad], **kw)
+
+
+def test_batched_rank1_weight_with_ldl_keeps_grammar_error_precedence():
+    """Batched LDL validation must not index ``weights[0].shape[1]`` before
+    the named weight-rank GrammarError runs."""
+    from tessera.manifest import ScalePlaneKind
+
+    w = torch.zeros(16)
+    eye = torch.eye(16)
+    with pytest.raises(GrammarError, match="2-D"):
+        encode_units(
+            [w, w], E4M3_GRID, (4,) * 16, DEFAULT_CODE,
+            body=BodyKind.WINDOW, window_bits=6, span=1,
+            scale_plane=ScalePlaneKind.CHANNEL, ldl=[eye, eye], ldl_block=8,
+            scale_refit=0,
+        )
