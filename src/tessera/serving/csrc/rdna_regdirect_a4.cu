@@ -52,11 +52,6 @@ struct TokenOutput {
     int* inverse;
 };
 
-__device__ __forceinline__ uint16_t finish_sum(float acc, const uint16_t* shared, int64_t at) {
-    uint16_t sum = round_bf16(acc);
-    return shared ? round_bf16(__fadd_rn(widen(shared[at]), widen(sum))) : sum;
-}
-
 template<class Args>
 __device__ __forceinline__ int arow(const Args& p, int pos, int flat) {
     return p.a_row_mode == 1 ? pos : (p.a_row_mode == 0 ? int(unsigned(flat) / unsigned(p.top_k)) : flat);
@@ -696,8 +691,6 @@ inline hipError_t device_shape(int device, int window, int nt, int rows, int rou
     return status;
 }
 
-inline hipError_t sum_routes(const uint16_t*, const uint16_t*, uint16_t*, int, int, int, hipStream_t);
-
 inline hipError_t launch(Params p, int projections, int tables, bool dump, hipStream_t stream,
                          LaunchShape shape, QuantOutput quant = {}, TokenOutput token = {}) {
     const bool want_quant = quant.codes || quant.scales;
@@ -778,24 +771,7 @@ inline hipError_t launch(Params p, int projections, int tables, bool dump, hipSt
     return reduce(std::integral_constant<int, 1>{});
 }
 
-__global__ void sum_kernel(const uint16_t* routed, const uint16_t* shared, uint16_t* out, int64_t count,
-                           int top_k, int width) {
-    for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count; i += int64_t(gridDim.x) * blockDim.x) {
-        const uint16_t* row = routed + i / width * top_k * width + i % width;
-        float acc = 0;
-        for (int j = 0; j < top_k; ++j) acc = __fadd_rn(acc, widen(row[int64_t(j) * width]));
-        out[i] = finish_sum(acc, shared, i);
-    }
-}
-
-inline hipError_t sum_routes(const uint16_t* routed, const uint16_t* shared, uint16_t* out, int tokens,
-                             int top_k, int width, hipStream_t stream) {
-    int64_t count = int64_t(tokens) * width;
-    if (count <= 0) return hipSuccess;
-    hipLaunchKernelGGL(sum_kernel, dim3(sum_routes_grid_x(count)), dim3(launch_threads),
-                       0, stream, routed, shared, out, count, top_k, width);
-    return hipGetLastError();
-}
+using tessera::rdna::sum_routes;
 }  // namespace tessera::rdna::a4
 
 #ifndef TESSERA_RDNA_STANDALONE

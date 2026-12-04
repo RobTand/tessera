@@ -18,7 +18,6 @@ using tessera::rdna::make_split_cost_spec;
 using tessera::rdna::partial_cost_den;
 using tessera::rdna::reducer_chunks;
 using tessera::rdna::reducer_grid_x;
-using tessera::rdna::sum_routes_grid_x;
 using tessera::rdna::tile_range;
 using tessera::rdna::valid_canonical_parts;
 using tessera::rdna::valid_producer_grid;

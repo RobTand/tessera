@@ -3,7 +3,13 @@ import argparse
 from pathlib import Path
 import re
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
+
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from _rdna_sum_routes_isa import sum_routes_failures
 
 
 INT_DIV = re.compile(r"\b(?:[vs]_cvt_(?:u32_f(?:32|64)|f(?:32|64)_u32)|v_rcp_f64|"
@@ -174,6 +180,7 @@ def main():
             failures.append(f"missing baseline kernels {sorted(baseline)}")
         if len(route_kernels) != 1:
             failures.append(f"expected one route_pack kernel, found {route_kernels}")
+        failures += sum_routes_failures(text, args.target)
         if failures:
             raise ValueError("\n".join(failures))
         if args.baseline:
