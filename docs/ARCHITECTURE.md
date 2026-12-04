@@ -12134,6 +12134,7 @@ Census plans validate the platform token and omit incompatible decoders and unba
 The census checks the launch against the checkpoint operator for each body and draft target, including rungs without cells.
 Each cell names one RDNA register-direct pair. Eight rows in `contract._SCOPED_EXECUTION_RECEIPTS` bind the pairs to four eager LFM2.5-8B-A1B route censuses; `tests/test_gfx1201_v82_census.py` replays them.
 The live `tessera.numerics_summary.v2` receipt (`e8f364884ec674c3138d7bf201b0dbc9110deeee058663ab6b5efd991a12fd9a`) records 32 passes across 16 cells.
+The v2 verifier accepts the cell's full image reference or its exact manifest digest.
 Its raw receipt (`113b6ae7aab29079d943bda5c15c11a901d7dbacb2b68d2734088b901a63c116`) records 60 passing cases.
 The producer (`cdb5b4f7fd8ae5332727634047036088fbd0fe7fbf6e0d18d0d2eba21efc2395`) measured serving source `edaf3523ed4928faa771d73f9a58f7154c7ee594c55528ca186733fcc089ff13`.
 The native C++ planner reports each dense, gate/up and down launch. Measured `k_split` values are 1, 2, 4, 8 and 16.
