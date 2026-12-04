@@ -2065,6 +2065,7 @@ ts_py_library(
     deps = [
         ":__init__",
         ":serving/__init__",
+        ":serving/dispatch_spec",
         ":serving/scheme",
     ],
 )
