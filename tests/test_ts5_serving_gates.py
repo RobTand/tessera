@@ -19,12 +19,15 @@ def test_failed_route_census_cannot_report_successful_campaign(tmp_path):
                          ("tessera_plugin_served.sh", 0),
                          ("tessera_plugin_run.sh", 23)):
         stub = experiments / name
-        stub.write_text(f"#!/bin/sh\nexit {status}\n")
+        stub.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@"\nexit {status}\n')
         stub.chmod(0o755)
     env = dict(os.environ, EXT=str(tmp_path / "ext"),
                TESSERA_CENSUS_LOCAL=str(tmp_path / "census"))
+    wire = tmp_path / "wire"
+    wire.mkdir()
     result = subprocess.run(
-        ["bash", str(driver), "bf16", "wire", str(tmp_path / "output")],
+        ["bash", str(driver), "bf16", str(wire), str(tmp_path / "output")],
         env=env, text=True, capture_output=True, timeout=15)
     assert "teacher=0 student=0 census=23" in result.stdout
     assert result.returncode != 0, result.stdout
+    assert f"{wire}:{wire}:ro" in result.stdout.splitlines()
