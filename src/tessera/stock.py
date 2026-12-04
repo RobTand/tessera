@@ -514,11 +514,11 @@ def stock_targets(modules, architecture=None, *, config=None, tensor_names=None)
     return sorted(paths | _stock_fusions(paths, architecture, config, tensor_names).keys())
 
 
-def require_stock_linears(architectures, modules, *, config=None, tensor_names=None):
+def require_stock_linears(architectures, modules, *, config=None, tensor_names=None, head_modules=()):
     """Check one planned stock kind before encoding and return its fused weight rosters."""
     raw = sorted(set(modules))
     for module in raw:
-        if module == "lm_head" or module.endswith(".lm_head"):
+        if module in head_modules or module == "lm_head" or module.endswith(".lm_head"):
             raise SystemExit(
                 f"stock export of output head {module!r} is unattested: "
                 "IMG-N has not attested ParallelLMHead stock quantization and bare "

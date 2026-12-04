@@ -1,4 +1,5 @@
-"""The GLM output head in the producer projection and on the serving wire."""
+"""The output head in the producer projection and on the serving wire."""
+from functools import partial
 import json
 from types import SimpleNamespace
 
@@ -8,14 +9,16 @@ torch = pytest.importorskip("torch")
 from safetensors.torch import load_file, save_file
 
 from export_serving_support import HIDDEN, STACK, _config, _declare_fixture_geometry, _write
-from tessera import export_serving as export
+from tessera import cached_unit, export_serving as export
 from tessera.fused import parse_fused
 from tessera.serving.contract import construction_entry, vllm_module_name
 from tessera.serving.head_route import require_head_geometry
 from tessera.serving.scheme import parse_tessera_blob_for_scheme
-from tessera.serving_parts import merge_serving_parts, validate_serving_part
+from tessera.serving_parts import merge_serving_parts, source_identity, validate_serving_part, wire_input_scale_key
 
 HEAD = "lm_head.weight"
+QWEN4 = "Qwen4MoeForConditionalGeneration"
+RUNTIME_HEAD = "language_model.lm_head.weight"
 EMBED = "model.language_model.embed_tokens.weight"
 BODY = "model.language_model.layers.0.mlp.down_proj.weight"
 CHOICE = {"grid": "E4M3", "q256": 768}
@@ -38,7 +41,9 @@ def run_export(src, monkeypatch, plan, *args, grid="E4M3", out=None):
     monkeypatch.setattr("sys.argv", ["export", str(src), str(out), "--device", "cpu",
                                      "--grid", grid, "--q256", "1024",
                                      "--plan-json", str(plan_path), *args])
-    export.main()
+    with monkeypatch.context() as patch:
+        patch.setattr(export, "encode_linear_planes", partial(export.encode_linear_planes, scale_refit=0))
+        export.main()
     return out
 
 
@@ -46,75 +51,121 @@ def test_projection_requires_the_exact_selected_source_name(tmp_path):
     weight = torch.ones(128, 32, dtype=torch.bfloat16)
     src = _write(tmp_path, {HEAD: weight, EMBED: weight.clone(), BODY: weight.clone()}, config())
     assert export.quantizable(src)[1] == {BODY: (128, 32)}
-    names = {"language_model.lm_head.weight", EMBED}
-    assert export.quantizable(src, selected=names)[1] == {BODY: (128, 32)}
+    assert export.quantizable(src, selected={EMBED})[1] == {BODY: (128, 32)}
+    with pytest.raises(SystemExit, match="language_model.lm_head.weight"):
+        export.quantizable(src, selected={RUNTIME_HEAD})
     assert export.quantizable(src, selected={HEAD})[1:] == ({BODY: (128, 32), HEAD: (128, 32)}, {}, {})
     assert export.body_layer(HEAD) is None
 
 
-def test_selected_head_wire_matches_the_plan_and_reader(tmp_path, monkeypatch):
-    source = config()
+@pytest.mark.parametrize(("architecture", "name", "grid", "q256", "family"), [
+    ("Glm5NextForConditionalGeneration", HEAD, "E4M3", 768, "TESSERA_FP8"),
+    (QWEN4, HEAD, "E4M3", 768, "TESSERA_FP8"),
+    (QWEN4, RUNTIME_HEAD, "E4M3", 768, "TESSERA_FP8"),
+    ("Glm5NextForConditionalGeneration", HEAD, "BF16", 1792, "TESSERA_BF16"),
+    ("Glm5NextForConditionalGeneration", HEAD, "E2M1x2", 896, "TESSERA_NVFP4"),
+], ids=["glm-t8", "qwen4-t8", "qwen4-prefixed-t8", "glm-t16", "glm-t4"])
+def test_selected_head_wire_matches_the_plan_and_reader(
+        tmp_path, monkeypatch, architecture, name, grid, q256, family):
+    hidden = 256 if grid == "E2M1x2" else 32
+    source = config(hidden=hidden)
+    source["architectures"] = [architecture]
     source["text_config"]["num_nextn_predict_layers"] = 1
-    head = torch.arange(128 * 32).reshape(128, 32).sin().bfloat16()
+    head = torch.arange(128 * hidden).reshape(128, hidden).sin().bfloat16()
     tensors = {EMBED: -head, BODY: torch.ones(32, 32, dtype=torch.bfloat16)}
     src = _write(tmp_path, tensors, source)
-    save_file({HEAD: head}, str(src / "head.safetensors"))
+    save_file({name: head}, str(src / "head.safetensors"))
     encoded = []
     encode = export.encode_linear_planes
 
     def encode_head(weight, **options):
-        assert options["name"] == HEAD
+        assert options["name"] == name
         assert torch.equal(weight, head)
         result = encode(weight, **options)
         encoded.append(result[0].blob)
         return result
 
     monkeypatch.setattr(export, "encode_linear_planes", encode_head)
-    out = run_export(src, monkeypatch, {HEAD: CHOICE}, "--layers", "0", grid="BF16")
+    choice = {"grid": grid, "q256": q256}
+    extra = ()
+    if grid == "E2M1x2":
+        scales = tmp_path / "scales.safetensors"
+        save_file({name.removesuffix(".weight") + ".input_global_scale": torch.tensor([0.25])}, str(scales))
+        extra = ("--input-scales", str(scales))
+    twin = tmp_path / "twin"
+    if grid == "BF16":
+        extra = ("--stock-twin", str(twin))
+    plan = {name: choice}
+    out = run_export(src, monkeypatch, plan, "--layers", "0", *extra, grid="BF16")
 
     config_block = json.loads((out / "config.json").read_text())["quantization_config"]
     manifest = json.loads((out / "tessera_serving_manifest.json").read_text())
     index = json.loads((out / "model.safetensors.index.json").read_text())["weight_map"]
-    files = {path.name: load_file(str(path)) for path in out.glob("*.safetensors")}
+    files = {shard: load_file(str(out / shard)) for shard in ("model.safetensors", "head.safetensors")}
     keys = [key for shard in files.values() for key in shard]
     census = construction_entry(source["architectures"])
-    prefix = vllm_module_name(census, HEAD).removesuffix(".weight")
+    prefix = vllm_module_name(census, name).removesuffix(".weight")
     assert prefix == "language_model.lm_head"
     wire_key, = [key for key in keys if key.endswith(".wire_bytes")]
     assert vllm_module_name(census, wire_key) == prefix + ".wire_bytes"
-    assert sorted(keys) == sorted([*tensors, wire_key])
+    sidecars = [wire_input_scale_key(wire_key)] if grid == "E2M1x2" else []
+    assert sorted(keys) == sorted([*tensors, wire_key, *sidecars])
+    if sidecars:
+        assert files[index[sidecars[0]]][sidecars[0]].item() == 0.25
     assert index == {key: filename for filename, shard in files.items() for key in shard}
-    for name, weight in tensors.items():
-        assert torch.equal(files[index[name]][name], weight)
+    for key, weight in tensors.items():
+        assert torch.equal(files[index[key]][key], weight)
     assert config_block["ignore"] == sorted([EMBED.removesuffix(".weight"), BODY.removesuffix(".weight")])
     group, = config_block["config_groups"].values()
     target, = group["targets"]
     assert vllm_module_name(census, target) == prefix
     scheme = group["scheme"]
-    assert scheme["structure"] == "dense" and scheme["family"] == "TESSERA_FP8"
+    assert scheme["structure"] == "dense" and scheme["family"] == family
     assert scheme["roles"] == [["lm_head", 128]]
     blob = files[index[wire_key]][wire_key].numpy().tobytes()
     assert [member.blob for member in parse_fused(blob)] == encoded
     require_head_geometry(scheme, prefix, SimpleNamespace(
         org_vocab_size=128, num_embeddings_padded=128, num_embeddings=128))
     (role, unit), = parse_tessera_blob_for_scheme(blob, scheme, prefix)
-    assert (role, unit.grid.name, unit.manifest.branch.root_q256) == ("lm_head", "E4M3", 768)
+    assert (role, unit.grid.name) == ("lm_head", grid)
+    assert unit.manifest.branch.root_q256 == q256 * unit.grid.arity
     assert (unit.manifest.geometry.rows, unit.manifest.geometry.columns) == head.shape
-    assert manifest["plan"] == {HEAD: CHOICE}
+    assert manifest["plan"] == plan
     record = manifest["modules"][target]
     member, = record["roles"]
-    assert (member["tensor"], member["grid"], member["q256"]) == (HEAD, "E4M3", 768)
+    assert (member["tensor"], member["grid"], member["q256"]) == (name, grid, q256)
     totals = manifest["totals"]
-    assert totals["on_disk_bytes"] == record["container_bytes"] == scheme["wire_bytes"] == len(blob)
+    assert record["container_bytes"] == scheme["wire_bytes"] == len(blob)
+    assert totals["on_disk_bytes"] == len(blob)
     assert totals["quantized_params"] == head.numel()
     assert totals["passthrough_bytes"] == sum(w.nbytes for w in tensors.values())
     rank, = totals["per_rank"]["ranks"]
+    assert rank["items"]["dense_static_input_scale_bytes"] == sum(files[index[key]][key].nbytes for key in sidecars)
     assert rank["items"]["mtp_draft_embed_head_duplicate_bytes"] == head.nbytes + tensors[EMBED].nbytes
+    if grid == "BF16":
+        assert "quantization_config" not in json.loads((twin / "config.json").read_text())
+        weight = load_file(str(twin / "head.safetensors"))[name]
+        assert weight.dtype == torch.bfloat16 and weight.shape == head.shape
+    if architecture == QWEN4 and name == HEAD:
+        inputs = cached_unit.encoding_input_identity(head, name, export.grid_for(grid), q256)
+        bundle = tmp_path / "bundle.json"
+        filename = "head.wire"
+        (tmp_path / filename).write_bytes(encoded[0])
+        bundle.write_text(json.dumps({"schema": cached_unit.CACHE_SCHEMA, "source": source_identity(src),
+                                     "units": {inputs["unit"]: cached_unit.make_unit_record(
+                                         encoded[0], inputs, filename=filename)}}))
+        monkeypatch.setattr(export, "encode_dense_role", lambda *a, **kw: pytest.fail("cache encoded a role"))
+        cached = run_export(src, monkeypatch, plan, "--layers", "0", "--cached-units", str(bundle),
+                            grid="BF16", out=tmp_path / "cached")
+        assert torch.equal(load_file(str(cached / "head.safetensors"))[wire_key], files[index[wire_key]][wire_key])
 
 
-def test_selected_head_stock_twin_is_refused_for_mapped_glm(tmp_path, monkeypatch):
+@pytest.mark.parametrize("architecture", ["Glm5NextForConditionalGeneration", QWEN4])
+def test_selected_head_compressed_stock_twin_is_refused(tmp_path, monkeypatch, architecture):
     head = torch.ones(128, 32, dtype=torch.bfloat16)
-    src = _write(tmp_path, {HEAD: head, BODY: torch.ones(32, 32, dtype=torch.bfloat16)}, config())
+    source = config()
+    source["architectures"] = [architecture]
+    src = _write(tmp_path, {HEAD: head, BODY: torch.ones(32, 32, dtype=torch.bfloat16)}, source)
     twin = tmp_path / "twin"
     monkeypatch.setattr(export, "encode_linear_planes",
                         lambda *a, **kw: pytest.fail("stock twin reached encode for unattested lm_head"))
@@ -124,6 +175,9 @@ def test_selected_head_stock_twin_is_refused_for_mapped_glm(tmp_path, monkeypatc
     for detail in ("lm_head", "ParallelLMHead", "unattested", "dotted"):
         assert detail in message
     assert not twin.exists() and not (tmp_path / "out").exists()
+    out = run_export(src, monkeypatch, {}, "--layers", "0", "--stock-twin", str(twin), grid="BF16")
+    for directory in (out, twin):
+        assert torch.equal(load_file(str(directory / "model.safetensors"))[HEAD], head)
 
 
 @pytest.mark.parametrize("target", ["lm_head", "language_model.lm_head"])
@@ -151,9 +205,12 @@ def test_source_precision_head_allows_glm_body_stock_twin(tmp_path, monkeypatch)
     assert twin_tensors[BODY].dtype == torch.float8_e4m3fn and BODY + "_scale" in twin_tensors
 
 
-def test_partition_zero_owns_the_head_wire(tmp_path, monkeypatch):
+@pytest.mark.parametrize("architecture", ["Glm5NextForConditionalGeneration", QWEN4])
+def test_partition_zero_owns_the_head_wire(tmp_path, monkeypatch, architecture):
+    source = config(64, 16)
+    source["architectures"] = [architecture]
     src = _write(tmp_path, {HEAD: torch.ones(64, 16, dtype=torch.bfloat16),
-                            STACK + ".0.down_proj.weight": torch.ones(32, 32)}, config(64, 16))
+                            STACK + ".0.down_proj.weight": torch.ones(32, 32)}, source)
     part0 = run_export(src, monkeypatch, {HEAD: CHOICE}, "--layers", "1", "--partition", "0/2",
                        "--partition-runtime-image", "test/image@sha256:" + "a" * 64,
                        out=tmp_path / "part0")
@@ -216,14 +273,15 @@ def test_source_precision_head_with_body_and_experts(tmp_path, monkeypatch, choi
     ((64, 32), {}, {}, HEAD, CHOICE, "vocab_size"),
     ((128, 16), {}, {}, HEAD, CHOICE, "hidden_size"),
     ((96, 32), {}, {"vocab_size": 96}, HEAD, CHOICE, "pad"),
-    ((128, 32), {}, {}, HEAD, {**CHOICE, "grid": "BF16"}, "TESSERA_BF16"),
-    ((128, 32), {}, {}, HEAD, {**CHOICE, "grid": "E2M1x2"}, "TESSERA_NVFP4"),
+    ((128, 32), {"architectures": [QWEN4], "tie_word_embeddings": True}, {}, HEAD, CHOICE, "tie_word_embeddings"),
+    ((128, 32), {"architectures": [QWEN4], "tie_word_embeddings": None},
+     {"tie_word_embeddings": None}, HEAD, CHOICE, "tie_word_embeddings"),
+    ((96, 32), {"architectures": [QWEN4]}, {"vocab_size": 96}, HEAD, CHOICE, "pad"),
     ((128, 32), {}, {}, HEAD, {**CHOICE, "q256": 2049}, "2049"),
     ((128, 32), {"architectures": ["OtherForCausalLM"]}, {}, HEAD, CHOICE, "architecture"),
-    ((128, 32), {"architectures": ["Qwen3ForCausalLM"]}, {}, HEAD, CHOICE, "architecture"),
     ((128, 32), {}, {}, "other.weight", CHOICE, "other.weight"),
 ], ids=["missing", "rank", "tie-top", "tie-text", "tie-missing", "rows", "columns", "padded",
-        "bf16-wire", "nvfp4", "rung", "architecture", "censused-non-glm", "unknown"])
+        "qwen4-tie-top", "qwen4-tie-missing", "qwen4-padded", "rung", "architecture", "unknown"])
 def test_refuses_invalid_head_before_writing(tmp_path, monkeypatch, shape, top, text, name, choice, reason):
     source = config()
     for key, value in top.items():
@@ -247,10 +305,15 @@ def test_refuses_invalid_head_before_writing(tmp_path, monkeypatch, shape, top, 
 
 
 @pytest.mark.parametrize("extra", [HEAD, "language_model.lm_head.weight", "language_model.lm_head.wire_bytes"])
-def test_refuses_two_sources_for_the_same_head(tmp_path, monkeypatch, extra):
+@pytest.mark.parametrize("indexed", [False, True], ids=["unindexed", "indexed"])
+def test_refuses_two_sources_for_the_same_head(tmp_path, monkeypatch, extra, indexed):
     head = torch.ones(128, 32, dtype=torch.bfloat16)
     src = _write(tmp_path, {HEAD: head}, config())
-    save_file({extra: head}, str(src / "second.safetensors"))
+    save_file({extra: head, "other.weight": head.clone()}, str(src / "second.safetensors"))
+    if indexed:
+        (src / "model.safetensors.index.json").write_text(json.dumps({
+            "weight_map": {HEAD: "model.safetensors", "other.weight": "second.safetensors"},
+        }))
     with pytest.raises(SystemExit, match="lm_head") as refusal:
         run_export(src, monkeypatch, {HEAD: CHOICE})
     assert extra in str(refusal.value)
