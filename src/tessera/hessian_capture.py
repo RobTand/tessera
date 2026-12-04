@@ -17,6 +17,7 @@ from pathlib import Path, PurePosixPath
 import stat
 import threading
 from types import MappingProxyType
+import weakref
 
 from .grammar import GrammarError
 
@@ -98,6 +99,13 @@ def _pairs(items):
 def _signature(value):
     return tuple(getattr(value, name) for name in
                  ('st_dev', 'st_ino', 'st_size', 'st_mtime_ns', 'st_ctime_ns'))
+
+
+def _version(tensor):
+    try:
+        return tensor._version
+    except RuntimeError:            # an inference tensor tracks no version
+        return None
 
 
 class _HeldFile:
@@ -233,6 +241,7 @@ class ReferenceHessians(Mapping):
         self._canonical_capture = normalize_canonical_capture(canonical_capture)
         self._lock = threading.RLock()
         self._verified = set()
+        self._served = {}
         self._resident = None
         self._resident_was_bound = False
         self._resident_observed = set()
@@ -556,7 +565,7 @@ class ReferenceHessians(Mapping):
 
     def __getitem__(self, name):
         import torch
-        from .tensor_digest import tensor_identity
+        from .tensor_digest import host_fingerprint, tensor_identity
         with self._lock:
             self.require_current()
             expected = self._document['hessians'][name]
@@ -602,6 +611,8 @@ class ReferenceHessians(Mapping):
                 held.check()
                 self.require_current()
                 self._verified.add(name)
+                self._served[name] = (weakref.ref(result), _version(result),
+                                      host_fingerprint(result), expected['sha256'])
                 self._reads += 1
                 self._read_bytes += held.stat.st_size
                 self._peak_file = max(self._peak_file, held.stat.st_size)
@@ -612,6 +623,20 @@ class ReferenceHessians(Mapping):
                 self._live_payloads = 0
                 os.posix_fadvise(held.fd, 0, 0, os.POSIX_FADV_DONTNEED)
                 held.close()
+
+    def served(self, name, H):
+        """``(host fingerprint, sha256)`` this owner verified for ``H``, or ``None``.
+
+        Only for the very tensor ``__getitem__`` last returned for ``name``,
+        not written since (its version counter is where it was): a caller that
+        re-reads those bytes and gets the fingerprint back holds what the
+        owner already digested, and need not digest them again.  Any other
+        tensor, edited or equal by value, is the caller's to digest.
+        """
+        with self._lock:
+            ref, version, fingerprint, sha256 = self._served.get(name, (None,) * 4)
+        if ref is not None and ref() is H and _version(H) == version:
+            return fingerprint, sha256
 
     def receipt(self):
         """What this owner actually did, in terms that do not overclaim.
@@ -728,6 +753,9 @@ class ReferenceHessianCollection(Mapping):
     def require_provenance(self, provenance):
         if {key: value for key, value in provenance.items() if key != 'path'} != self.provenance:
             raise GrammarError('Hessian collection provenance moved from its references')
+
+    def served(self, name, H):
+        return self._owners[name].served(name, H)
 
     def committed_units(self):
         self.require_current()

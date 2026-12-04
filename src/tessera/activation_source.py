@@ -940,6 +940,16 @@ class ActivationSource:
         if entry is not None and entry.signature == signature:
             if device_fingerprint(H) == entry.fingerprint:
                 return entry.sha256
+        from .hessian_capture import REFERENCE_OWNER_TYPES
+
+        served = self.hessians.served(key, H) if isinstance(
+            self.hessians, REFERENCE_OWNER_TYPES) else None
+        if served is not None and device_fingerprint(H) == served[0]:
+            # The checked owner digested these very bytes when it served them
+            # and they fingerprint the same now: seed the memo from that.
+            with lock:
+                memo[key] = _UnitDigest(signature, *served)
+            return served[1]
         value = H.detach().cpu().contiguous()
         from .tensor_digest import host_fingerprint
 
