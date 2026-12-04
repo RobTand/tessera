@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 import _rdna_route_checks
+from _rdna_gate_up_sweep import GATE_UP_BATCHES
 from _rdna_wmma_bounds import negative_zero_mask, wmma_bounds
 
 torch = pytest.importorskip("torch")
@@ -832,7 +833,7 @@ def test_split_k_order_invariant_across_batches_and_routing():
     sw_gu = torch.ones((1, 2, n_gu), device="cuda")
     gu_slices = set()
     ref_gu = None
-    for m in (2, 16, 64, 128, 256):
+    for m in GATE_UP_BATCHES:
         x = pair_rows.repeat(m // 2, 1).cuda()
         sa = torch.ones((m,), device="cuda")
         with RecordPartials() as rec:
