@@ -437,6 +437,15 @@ def validate_rate_schedule(
         table[(root, cap, _rates_signature(rates))] = (rates,)
 
 
+def vocab_parallel_rows(rows: int, tp_size: int, *, padding: int = 64) -> int:
+    """Return the rows per rank after vocabulary padding and TP division."""
+    rows, tp_size, padding = int(rows), int(tp_size), int(padding)
+    if rows <= 0 or tp_size <= 0 or padding <= 0:
+        raise ValueError("invalid vocab-parallel geometry")
+    padded = -(-rows // padding) * padding
+    return -(-padded // tp_size)
+
+
 def require_column_groups(cols: int, half: int) -> None:
     """``cols`` must be a whole number of ``half``-sized scale groups.
 

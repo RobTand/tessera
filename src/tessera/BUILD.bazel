@@ -551,7 +551,6 @@ ts_py_library(
         ":serving/backend",
         ":serving/contract",
         ":serving/dense_ownership",
-        ":serving/head_geometry",
         ":serving/scheme",
         ":serving_parts",
         ":serving_plan",
@@ -2058,19 +2057,6 @@ ts_py_library(
 )
 
 ts_py_library(
-    name = "serving/head_geometry",
-    srcs = [
-        "serving/head_geometry.py",
-    ],
-    deps = [
-        ":__init__",
-        ":serving/__init__",
-        ":serving/dispatch_spec",
-        ":serving/scheme",
-    ],
-)
-
-ts_py_library(
     name = "serving/head_route",
     srcs = [
         "serving/head_route.py",
@@ -2078,9 +2064,9 @@ ts_py_library(
     deps = [
         ":__init__",
         ":serving/__init__",
-        ":serving/head_geometry",
         ":serving/lane",
         ":serving/moe_route",
+        ":serving/scheme",
     ],
 )
 
@@ -2520,6 +2506,7 @@ ts_py_library(
         ":expert_classes",
         ":fused",
         ":grammar",
+        ":manifest",
         ":metadata",
         ":serving/__init__",
         ":serving/contract",
@@ -3007,6 +2994,7 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
+        ":grammar",
         ":structure",
     ],
 )

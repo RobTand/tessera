@@ -12348,8 +12348,8 @@ The exporter writes `language_model.lm_head.wire_bytes` and uses the runtime own
 The manifest records the source name, shape, grid, rung, and container bytes.
 MTP draft accounting uses the source precision size.
 
-The exporter requires explicit `tie_word_embeddings: false` and one shard for the selected source weight.
-The exporter and partition validator reject other source keys that map to the selected head's parameters.
+Export, part validation, and merge require explicit `tie_word_embeddings: false` and one shard for the selected source weight.
+All three reject other source keys that map to the selected head's parameters.
 This includes a source activation scale that maps to the same parameter as the T4 scale from the donor.
 The exporter and partition validator also reject GLM MTP draft weights that share the selected head.
 The partition validator uses `tensor` as the source key for each dense role and rejects a different `source_tensor`.
@@ -12362,11 +12362,10 @@ The tensor must have dtype `F32`, shape `[1]`, and a finite positive value equal
 The manifest must declare a dense head. If it omits `structure`, validation uses `dense`.
 The head scheme must also match the sealed selection and manifest role for the grid, rung, family, and activation contract.
 Routed expert roles can use `source_tensor` to name the packed source tensor.
-The source shape must match the config's vocabulary and hidden sizes.
-`head_geometry` checks the family and rejects vocabulary padding.
-The exporter checks that the vocabulary divides evenly across TP ranks.
-It applies the reader's shape rules to the rank-local rows and full hidden width before encoding.
-The dense recipe and lane checks apply to each selected head.
+The shared admission rule checks the source header against the config's vocabulary and hidden sizes.
+It checks that the planned or parsed wire has the full source shape and no vocabulary padding.
+It applies the reader's shape rules to the full hidden width and the rank-local rows at `fit_tp_size`.
+The rule checks the dense recipe, requested lanes, and runtime qualification before encoding or creating the merge directory.
 An explicit `--target-platform` requires a qualified dense cell for the head's family, rung, and activation contract on that platform.
 If you omit the platform, a qualified dense cell for the family and activation contract can come from any platform.
 An `exact_image_only` cell qualifies a head only when `--partition-runtime-image` equals the cell's digest-pinned image reference.

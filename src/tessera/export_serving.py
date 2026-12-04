@@ -178,13 +178,12 @@ from tessera.export import (  # noqa: E402
 from tessera.fused import pack_fused, shared_input_global_scale  # noqa: E402
 from tessera.serving.backend import validate_platform_token
 from tessera.serving.contract import (  # noqa: E402
-    PAYLOAD_FAMILY_BY_ROUTE, cell_activation_contract, cell_covers_rung, cell_matches_runtime_image,
-    classify_construction, construction_entry,
+    PAYLOAD_FAMILY_BY_ROUTE, cell_activation_contract, cell_covers_rung,
+    classify_construction, construction_entry, is_lm_head_weight,
     format_entry, load_serving_contract, mapped_head_owner, offered_head_owners, output_partitions,
     require_head_source_names, require_stock_target_names)
 from tessera.errors import GrammarError
 from tessera.embedding_export import EMBEDDING_WEIGHT, OWNER as EMBEDDING_OWNER, encode_embedding, plan_embedding
-from tessera.serving.head_geometry import require_export_head_geometry
 from tessera.metadata import (FP8_T2, MOE_OWNER, MOE_ROUTER, SUPPORTED_QUANT_METHODS, activation_quant_method, fused_module,
                               module_activation_contract, requires_input_global_scale)
 from tessera.serving.dense_ownership import (  # noqa: E402
@@ -195,7 +194,7 @@ from tessera.serving.scheme import (  # noqa: E402
     STRUCTURE_ROUTED_MOE, MOE_SOURCE_IN_FIRST_INTERLEAVED,
     MOE_SOURCE_OUT_FIRST_CHUNKED, MOE_SOURCE_UNPACKED,
     attested_cells, refuse_a_family_with_no_expert_route, refuse_unreachable_lane,
-    refuse_unserveable_wire, validate_tessera_moe_scheme)
+    refuse_unserveable_wire, require_head_admission, require_head_source_shape, validate_tessera_moe_scheme)
 from tessera.stock import (  # noqa: E402
     FLOAT_QUANTIZED, MIXED_PRECISION, NVFP4_PACK_QUANTIZED, materialize_stock,
     share_global, stock_bytes, vllm_fp4_predicate)
@@ -208,7 +207,7 @@ from tessera.serving_parts import (  # noqa: E402
     require_json, require_resident_pricing_backend, routed_fused_unit_bytes,
     routed_window_part_resident_bytes, routed_window_unit_resident_bytes, sha256_file,
     source_input_scale_key, static_input_scale_bytes, summarize_modules, validate_explicit_plan,
-    vocab_parallel_rows, wire_input_scale_key, write_serving_manifest)
+    wire_input_scale_key, write_serving_manifest)
 from tessera.serving_plan import (  # noqa: E402
     SERVING_PLAN_SCHEMA, family_for, module_scheme_key, validate_serving_plan)
 
@@ -1167,10 +1166,6 @@ def ignored_modules(tensor_name: str, shape, architecture: str | None = None, *,
     return tuple(names)
 
 
-def _lm_head_weight(name):
-    return name.rsplit(".", 2)[-2:] == ["lm_head", "weight"]
-
-
 def _selected_head_owners(config, selected, *, passthrough=()):
     """Resolve full checkpoint weight keys to exact censused head owners."""
     if not selected:
@@ -1180,28 +1175,13 @@ def _selected_head_owners(config, selected, *, passthrough=()):
     offered = offered_head_owners(entry)
     owners = {}
     for name in sorted(selected):
-        if not name.endswith(".weight"):
-            continue
         try:
-            owner = mapped_head_owner(entry, name, offered)
+            owner = mapped_head_owner(entry, name, offered, required=name not in passthrough)
         except ValueError as exc:
-            if _lm_head_weight(name) and name not in passthrough:
-                raise SystemExit(f"{name}: {exc}") from exc
-            continue
+            raise SystemExit(f"{name}: {exc}") from exc
         if owner is not None:
             owners[name] = owner
-        elif _lm_head_weight(name) and name not in passthrough:
-            raise SystemExit(f"{name}: no offered ParallelLMHead matches this key for architecture {architectures}")
     return owners
-
-
-def _check_head_shape(name, shape, text):
-    if len(shape) != 2:
-        raise SystemExit(f"{name}: expected a rank-2 weight, got shape {shape}")
-    expected = (text.get("vocab_size"), text.get("hidden_size"))
-    if shape != expected or min(shape) <= 0:
-        raise SystemExit(f"{name}: shape {shape} requires (vocab_size, hidden_size) "
-                         f"to match, got {expected}")
 
 
 def checkpoint_files(directory: Path, *patterns):
@@ -1255,13 +1235,6 @@ def quantizable(src: Path, *, selected=(), config=None, snapshot=None, inspected
             head_owners = _selected_head_owners(config, selected)
     head_files = {}
     if head_owners:
-        if len(head_owners) != len(set(head_owners.values())):
-            raise SystemExit(f"multiple plan keys target the same output head: {head_owners}")
-        text = config.get("text_config", config)
-        ties = [block["tie_word_embeddings"] for block in (config, text) if "tie_word_embeddings" in block]
-        if not ties or any(tie is not False for tie in ties):
-            raise SystemExit(f"{sorted(head_owners)}: tie_word_embeddings must be explicitly false "
-                             "for independent head selection")
         census = construction_entry(config.get("architectures"))
     for shard, names in shards.items():
         observed = inspected_shapes.setdefault(shard, {}) if inspected_shapes is not None else None
@@ -1270,7 +1243,7 @@ def quantizable(src: Path, *, selected=(), config=None, snapshot=None, inspected
                 # The index assigns the source shard. Check the actual headers for duplicates and aliases.
                 keys = handle.keys()
                 try:
-                    require_head_source_names(census, keys, head_owners, text)
+                    require_head_source_names(census, keys, head_owners, config)
                 except ValueError as exc:
                     raise SystemExit(str(exc)) from exc
                 for key in head_owners.keys() & keys:
@@ -1280,7 +1253,10 @@ def quantizable(src: Path, *, selected=(), config=None, snapshot=None, inspected
                     head_files[key] = shard
                     if key in names:
                         shape = tuple(handle.get_slice(key).get_shape())
-                        _check_head_shape(key, shape, text)
+                        try:
+                            require_head_source_shape(key, shape, config)
+                        except ValueError as exc:
+                            raise SystemExit(str(exc)) from exc
                         shapes[key] = shape
                         if observed is not None:
                             observed[key] = shape
@@ -1338,9 +1314,8 @@ def quantizable(src: Path, *, selected=(), config=None, snapshot=None, inspected
                         expert_shapes[name] = shape
                 elif len(shape) == 2:
                     (routed_shapes if ROUTED_EXPERT_2D.match(name) else shapes)[name] = shape
-    for name in head_owners or ():
-        if name not in shapes:
-            raise SystemExit(f"{name}: the selected head is missing from the checkpoint or its index shard")
+    if head_owners and (missing := sorted(head_owners.keys() - shapes.keys())):
+        raise SystemExit(f"{missing[0]}: the selected head is missing from the checkpoint or its index shard")
     return shards, shapes, expert_shapes, routed_shapes
 
 
@@ -1349,7 +1324,7 @@ def body_layer(name: str) -> int | None:
     match = BODY_LAYER.match(name)
     if match:
         return int(match.group(1))
-    if _lm_head_weight(name) or VISION_LINEAR.fullmatch(name):
+    if is_lm_head_weight(name) or VISION_LINEAR.fullmatch(name):
         return None
     raise SystemExit(f"{name} is not a body tensor or an independently plannable weight")
 
@@ -2959,7 +2934,7 @@ def _main(resources):
     selected_names = set(entries)
     source_precision = {name for name, spec in entries.items() if spec in ("PASSTHROUGH", "BF16")}
     selected_heads = _selected_head_owners(src_config, selected_names, passthrough=source_precision)
-    stock_heads = {name for name in source_precision if name in selected_heads or _lm_head_weight(name)}
+    stock_heads = {name for name in source_precision if name in selected_heads or is_lm_head_weight(name)}
     for name in stock_heads:
         selected_heads.pop(name, None)
     inspected_shapes = {} if cached_export else None
@@ -3023,19 +2998,17 @@ def _main(resources):
                 g = grid_for(spec["grid"])
                 structure = (STRUCTURE_ROUTED_MOE if name in stacks or name in packed_stacks
                              else STRUCTURE_DENSE)
-                allow_unserveable = args.allow_unserveable and name not in selected_heads
-                check_recipe(g, int(spec["q256"]), where=name, structure=structure,
-                             allow_unserveable=allow_unserveable,
-                             overrides=gate_overrides,
-                             research_selected=(research_execution.config
-                                                if research_execution is not None else None),
-                             research_records=research_gate_records)
-                check_lanes(required_lanes, g, int(spec["q256"]), where=name,
-                            structure=structure)
-                _check_target_platform_backing(
-                    args.target_platform, family_for(g), name,
-                    allow_unserveable=allow_unserveable, overrides=gate_overrides,
-                )
+                if name not in selected_heads:
+                    check_recipe(g, int(spec["q256"]), where=name, structure=structure,
+                                 allow_unserveable=args.allow_unserveable, overrides=gate_overrides,
+                                 research_selected=(research_execution.config
+                                                    if research_execution is not None else None),
+                                 research_records=research_gate_records)
+                    check_lanes(required_lanes, g, int(spec["q256"]), where=name, structure=structure)
+                    _check_target_platform_backing(
+                        args.target_platform, family_for(g), name,
+                        allow_unserveable=args.allow_unserveable, overrides=gate_overrides,
+                    )
                 overrides[name] = (g, int(spec["q256"]))
                 if "source_layout" in spec:
                     source_layout_overrides[name] = spec["source_layout"]
@@ -3215,18 +3188,12 @@ def _main(resources):
             passthrough.append(name); continue
         grid, q256 = overrides.get(name, (default_grid, args.q256))
         family = family_for(grid)
-        if name in selected_heads:
-            try:
-                require_export_head_geometry(family, selected_heads[name], rows, cols,
-                                             vocab_parallel_rows(rows, args.fit_tp_size), args.fit_tp_size)
-            except ValueError as exc:
-                raise SystemExit(f"{name}: {exc}") from exc
-        elif family == NVFP4:
+        if name not in selected_heads and family == NVFP4:
             from tessera.serving.scheme import e2m1_shape_reason
             reason = e2m1_shape_reason(rows, cols)
             if reason is not None:
                 raise SystemExit(f"{name}: {reason}")
-        elif rows % (grid.arity * 32) or cols % 16:
+        elif name not in selected_heads and (rows % (grid.arity * 32) or cols % 16):
             if name in explicit:
                 raise SystemExit(
                     f"the plan names {name} at {grid.name} q256={q256}, but its shape "
@@ -3404,6 +3371,26 @@ def _main(resources):
                 f"{exc}. The partition list is the pinned runtime's, read from the construction "
                 "census (contract.output_partitions); a checkpoint declaring different roles "
                 "is refused at load by sharding.plan_shard, so it is refused here instead.")
+        if module in head_modules:
+            name, = members
+            if len(parts) != 1:
+                raise SystemExit(f"{name}: the LM head requires one whole-weight role")
+            part, = parts
+            grid, q256, rows, cols = plan[name]
+            recipe = served_recipe(grid, q256)
+            scheme = {"family": family_for(grid), "q256": q256, "rows": part.rows, "columns": cols,
+                      "padding_rows": part.padding_rows, "source_rows": part.source_rows,
+                      "activation_contract": operators[name]}
+            try:
+                require_head_admission(scheme, module, grid, (rows, cols), body=recipe.body,
+                                       plane=recipe.scale_plane, span=recipe.span, window_bits=recipe.window_bits,
+                                       fit_tp_size=args.fit_tp_size,
+                                       target_platform=args.target_platform, runtime_image=args.partition_runtime_image,
+                                       required_lanes=required_lanes)
+            except ValueError as exc:
+                raise SystemExit(f"{name}: {exc}") from exc
+            partitions[module] = parts
+            continue
         for part in parts:
             part_grid, _part_q, _part_rows, part_cols = plan[part.tensor]
             if family_for(part_grid) == NVFP4:
@@ -3493,24 +3480,11 @@ def _main(resources):
                 for family, operators_for_family in platform["activation_contracts"].items()
                 for operator in operators_for_family}
     selections = {module: (family_for(plan[first][0]), operators[first])
-                  for module, (first, *_) in modules.items()}
+                  for module, (first, *_) in modules.items() if module not in head_modules}
     selections.update((stack, (record["family"], record["activation_contract"]))
                       for stack, record in stack_plan.items())
     for target, (route, operator) in selections.items():
         family = PAYLOAD_FAMILY_BY_ROUTE[route]
-        if target in head_modules:
-            platform = args.target_platform
-            q256 = plan[modules[target][0]][1]
-            entry = format_entry(family, contract)
-            if any(cell_activation_contract(cell) == operator
-                   and (platform is None or (cell["platform"] == platform and cell_covers_rung(cell, q256, entry)))
-                   and cell_matches_runtime_image(cell, args.partition_runtime_image, allow_portable=True)
-                   for cell in attested_cells(family, STRUCTURE_DENSE, contract)):
-                continue
-            scope = f" on {platform}" if platform is not None else ""
-            raise SystemExit(f"{target}: no qualified dense cell{scope} in runtime_contract.json admits "
-                             f"activation_contract {operator!r} for {family} at q256={q256} "
-                             f"with --partition-runtime-image={args.partition_runtime_image!r}")
         if (family, operator) in admitted:
             continue
         refusal = (f"{target}: no platform in runtime_contract.json admits "
@@ -3952,7 +3926,7 @@ def _main(resources):
                     tensor = handle.get_tensor(name)
                 # The legacy MTP draft allocates both source-sized tables even
                 # when the target head uses a wire.
-                vocab_table = (name in selected_heads or _lm_head_weight(name)
+                vocab_table = (name in selected_heads or is_lm_head_weight(name)
                                or name.endswith("embed_tokens.weight"))
                 if vocab_table and tensor.dim() == 2:
                     vocab_tensors[name] = (*tensor.shape, tensor.element_size())
