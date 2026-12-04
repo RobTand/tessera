@@ -2897,6 +2897,7 @@ ts_py_library(
         "test_fp4_prefetch_verdict_record.py",
         "test_fp8.py",
         "test_fragment_wire.py",
+        "test_framing_pool.py",
         "test_full_engine_artifact.py",
         "test_full_engine_bootstrap_claim.py",
         "test_full_engine_boundary_classification.py",
@@ -2963,6 +2964,7 @@ ts_py_library(
         "test_grid_digest_cache.py",
         "test_grid_space_continuity.py",
         "test_hardware_byte_grid.py",
+        "test_hessian_digest_once.py",
         "test_hessian_reference_capture.py",
         "test_hessian_reference_collection.py",
         "test_hessian_reference_fifo.py",
@@ -3188,6 +3190,7 @@ ts_py_library(
         "test_selected_bf16_math.py",
         "test_selected_construction_census.py",
         "test_selected_window_kernel.py",
+        "test_serialize_digest_once.py",
         "test_serve_build_identity.py",
         "test_serve_lock.py",
         "test_serve_wrapper_cleanup.py",
@@ -3337,6 +3340,7 @@ ts_py_library(
         "test_window_viterbi_two_step.py",
         "test_wire.py",
         "test_wire_device_unpack.py",
+        "test_wire_pack_cost.py",
         "test_wire_packed_uniform.py",
         "test_wire_rs_parity.py",
         "test_wire_unpack_memory.py",
@@ -8086,6 +8090,39 @@ ts_py_library(
 )
 
 ts_py_test(
+    name = "test_framing_pool",
+    path = "tests/test_framing_pool.py",
+    library = ":test_framing_pool_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_framing_pool.bytes",
+    path = "tests/test_framing_pool.py",
+    library = ":test_framing_pool_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_framing_pool_lib",
+    srcs = [
+        "test_framing_pool.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:linear_encoding",
+    ],
+)
+
+ts_py_test(
     name = "test_full_engine_artifact",
     path = "tests/test_full_engine_artifact.py",
     library = ":test_full_engine_artifact_lib",
@@ -10742,6 +10779,43 @@ ts_py_library(
 )
 
 ts_py_test(
+    name = "test_hessian_digest_once",
+    path = "tests/test_hessian_digest_once.py",
+    library = ":test_hessian_digest_once_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_hessian_digest_once.bytes",
+    path = "tests/test_hessian_digest_once.py",
+    library = ":test_hessian_digest_once_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_hessian_digest_once_lib",
+    srcs = [
+        "test_hessian_digest_once.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:errors",
+        "//src/tessera:export",
+        "//src/tessera:tensor_digest",
+        ":hessian_reference_support",
+        ":reuse_authority_fixture",
+    ],
+)
+
+ts_py_test(
     name = "test_hessian_reference_capture",
     path = "tests/test_hessian_reference_capture.py",
     library = ":test_hessian_reference_capture_lib",
@@ -11562,6 +11636,7 @@ ts_py_library(
         "test_fp4_prefetch_verdict_record.py",
         "test_fp8.py",
         "test_fragment_wire.py",
+        "test_framing_pool.py",
         "test_full_engine_artifact.py",
         "test_full_engine_bootstrap_claim.py",
         "test_full_engine_boundary_classification.py",
@@ -11628,6 +11703,7 @@ ts_py_library(
         "test_grid_digest_cache.py",
         "test_grid_space_continuity.py",
         "test_hardware_byte_grid.py",
+        "test_hessian_digest_once.py",
         "test_hessian_reference_capture.py",
         "test_hessian_reference_collection.py",
         "test_hessian_reference_fifo.py",
@@ -11852,6 +11928,7 @@ ts_py_library(
         "test_selected_bf16_math.py",
         "test_selected_construction_census.py",
         "test_selected_window_kernel.py",
+        "test_serialize_digest_once.py",
         "test_serve_build_identity.py",
         "test_serve_lock.py",
         "test_serve_wrapper_cleanup.py",
@@ -11999,6 +12076,7 @@ ts_py_library(
         "test_window_viterbi_two_step.py",
         "test_wire.py",
         "test_wire_device_unpack.py",
+        "test_wire_pack_cost.py",
         "test_wire_packed_uniform.py",
         "test_wire_rs_parity.py",
         "test_wire_unpack_memory.py",
@@ -22357,6 +22435,41 @@ ts_py_library(
 )
 
 ts_py_test(
+    name = "test_serialize_digest_once",
+    path = "tests/test_serialize_digest_once.py",
+    library = ":test_serialize_digest_once_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_serialize_digest_once.bytes",
+    path = "tests/test_serialize_digest_once.py",
+    library = ":test_serialize_digest_once_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_serialize_digest_once_lib",
+    srcs = [
+        "test_serialize_digest_once.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:container",
+        "//src/tessera:errors",
+        ":artifact_fixtures",
+    ],
+)
+
+ts_py_test(
     name = "test_serve_build_identity",
     path = "tests/test_serve_build_identity.py",
     library = ":test_serve_build_identity_lib",
@@ -31582,6 +31695,40 @@ ts_py_library(
         "//src/tessera:trellis",
         "//src/tessera:unit_artifact",
         "//src/tessera:unit_codec",
+        "//src/tessera:wire",
+    ],
+)
+
+ts_py_test(
+    name = "test_wire_pack_cost",
+    path = "tests/test_wire_pack_cost.py",
+    library = ":test_wire_pack_cost_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_wire_pack_cost.bytes",
+    path = "tests/test_wire_pack_cost.py",
+    library = ":test_wire_pack_cost_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_wire_pack_cost_lib",
+    srcs = [
+        "test_wire_pack_cost.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:errors",
         "//src/tessera:wire",
     ],
 )
