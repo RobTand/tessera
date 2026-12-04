@@ -510,21 +510,21 @@ __device__ __forceinline__ unsigned route_lane(unsigned v, int lane) {
     return unsigned(__builtin_amdgcn_ds_bpermute(lane << 2, int(v)));
 }
 
-// One workgroup of W waves; wave w owns routes [w * segment, (w + 1) * segment).
+// One workgroup of W waves; this wave owns routes [begin, end), and wave order is flat order.
+// key(i) and weight(i) read route i.
 // 1. Each wave counts its routes per bin in its own LDS row.
 // 2. Wave 0 scans the bins in 32-bin rounds. It writes offsets and the four prefix rows,
 //    and turns each row into the first sorted slot of that wave's routes in that bin.
 // 3. Each wave walks its routes in flat order. Equal keys in one chunk take consecutive
 //    slots in lane order, so slots ascend with the flat index in every bin (stable).
-__global__ __launch_bounds__(route_max_waves * 32) void route_pack_kernel(RoutePack p) {
-    extern __shared__ int32_t cursors[];  // [waves, bins]
+template<class Key, class Weight>
+__device__ __forceinline__ void route_pack_waves(const RoutePack& p, int32_t* cursors, int64_t begin,
+                                                 int64_t end, Key key, Weight weight) {
     const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, waves = blockDim.x >> 5, bins = p.bins;
     for (int j = threadIdx.x; j < waves * bins; j += blockDim.x) cursors[j] = 0;
     __syncthreads();
     int32_t* own = cursors + wave * bins;
-    const int64_t begin = wave * p.segment;
-    const int64_t end = p.routes < begin + p.segment ? p.routes : begin + p.segment;
-    for (int64_t i = begin + lane; i < end; i += 32) atomicAdd(&own[route_key(p, i)], 1);
+    for (int64_t i = begin + lane; i < end; i += 32) atomicAdd(&own[key(i)], 1);
     __syncthreads();
     if (wave == 0) {
         unsigned carry[1 + route_widths] = {};
@@ -573,21 +573,30 @@ __global__ __launch_bounds__(route_max_waves * 32) void route_pack_kernel(RouteP
     for (int64_t base = begin; base < end; base += 32) {
         const int64_t i = base + lane;
         const bool active = i < end;
-        const int key = active ? route_key(p, i) : 0;
-        const unsigned peers = route_peers(key, active, p.key_bits);
+        const int k = active ? key(i) : 0;
+        const unsigned peers = route_peers(k, active, p.key_bits);
         const int leader = active ? route_leader(peers) : lane;
         unsigned slot = 0;
         if (active && leader == lane) {
-            slot = unsigned(own[key]);
-            own[key] = int32_t(slot + __builtin_popcount(peers));
+            slot = unsigned(own[k]);
+            own[k] = int32_t(slot + __builtin_popcount(peers));
         }
         __builtin_amdgcn_wave_barrier();
         slot = route_lane(slot, leader) + route_rank(peers, lane);
         if (active) {
             p.sorted[slot] = int32_t(i);
-            p.rw[slot] = route_weight(p, i);
+            p.rw[slot] = weight(i);
         }
     }
+}
+
+// Wave w owns routes [w * segment, (w + 1) * segment).
+__global__ __launch_bounds__(route_max_waves * 32) void route_pack_kernel(RoutePack p) {
+    extern __shared__ int32_t cursors[];  // [waves, bins]
+    const int64_t begin = (threadIdx.x >> 5) * p.segment;
+    const int64_t end = p.routes < begin + p.segment ? p.routes : begin + p.segment;
+    route_pack_waves(p, cursors, begin, end, [&](int64_t i) { return route_key(p, i); },
+                     [&](int64_t i) { return route_weight(p, i); });
 }
 
 inline hipError_t route_pack(RoutePack p, hipStream_t stream) {
