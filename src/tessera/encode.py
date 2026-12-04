@@ -2905,6 +2905,9 @@ def encode_units(
             ldl_block >= 1
             and cols > 0
             and cols % ldl_block == 0
+            and len(rates) == cols
+            and first_ldl.device.type in ("cpu", "cuda")
+            and first_ldl.dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64)
             and first_ldl.layout == torch.strided
             and first_ldl.is_contiguous()
             and all(
