@@ -10,6 +10,8 @@ import pytest
 
 import _rdna_route_checks
 
+from _rdna_gate_up_sweep import GATE_UP_BATCHES
+
 from _rdna_wmma_bounds import negative_zero_mask, wmma_bounds
 from tessera.errors import GrammarError
 
@@ -58,6 +60,21 @@ def test_launch_plan(rd, tmp_path):
                     root / "src/tessera/serving/csrc", root / "tests/csrc/test_rdna_regdirect_bf16.hip",
                     "-o", binary], check=True)
     subprocess.run([binary], check=True)
+
+
+def test_gate_up_batches_reach_one_slice_and_vary_on_both_arches(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    binary = tmp_path / "gate_up_splits"
+    subprocess.run([os.environ.get("CXX", "c++"), "-std=c++17", "-x", "c++", "-I", root / "src/tessera/serving/csrc",
+                    root / "tests/csrc/rdna_gate_up_splits.cpp", "-o", binary], check=True)
+    plan = subprocess.run([binary, *map(str, GATE_UP_BATCHES)], check=True, capture_output=True, text=True).stdout
+    seen = {}
+    for line in plan.splitlines():
+        backend, wgps, alu, _, splits = line.split()
+        seen.setdefault((backend, wgps, alu), set()).add(int(splits))
+    assert len(seen) == 2 * 2 * 14
+    for key, slices in seen.items():
+        assert len(slices) >= 3 and 1 in slices, f"{key}: gate_up batches {GATE_UP_BATCHES} plan slices {sorted(slices)}"
 
 
 def make_unit(steps, n, window, seed, table=None):
@@ -628,7 +645,7 @@ def test_split_k_order_invariant_across_batches_and_routing(rd):
     wt_gu = rd.repack_bf16_stack([(u_gu, u_gu)], table_experts=1, tables_per_expert=1, device="cuda")
     gu_slices = set()
     ref_gu = None
-    for m in (2, 16, 64, 128, 256):
+    for m in GATE_UP_BATCHES:
         x = pair_rows.repeat(m // 2, 1).cuda()
         with RecordPartials() as rec:
             y = rd.dense_gate_up(x, wt_gu)
