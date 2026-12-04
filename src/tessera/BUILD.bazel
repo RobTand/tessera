@@ -1604,6 +1604,7 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
+        ":arithmetic_models",
         ":e4m3_operands",
         ":serving/__init__",
         ":serving/contract",

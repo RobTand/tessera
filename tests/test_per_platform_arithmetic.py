@@ -8,6 +8,7 @@ import itertools
 import json
 import math
 from pathlib import Path
+import re
 import shutil
 import struct
 import subprocess
@@ -46,6 +47,13 @@ from fp4_arithmetic_attestation_support import fixture_report
 
 ROOT = Path(__file__).resolve().parents[1]
 RDNA_ARITH_DRIVER = ROOT / "tests/csrc/check_rdna_wmma_arith.py"
+RDNA_BOUNDS_HEADER = ROOT / "tests/csrc/rdna_wmma_bounds.h"
+
+
+def _in_tree_rdna_source_sha256() -> dict[str, str]:
+    from csrc import check_rdna_wmma_arith
+
+    return check_rdna_wmma_arith.source_sha256()
 
 
 def _sm121_live_receipt() -> dict:
@@ -133,11 +141,7 @@ def _rdna_live_receipt(arch: str) -> dict:
         arch=arch,
         mode="live",
         compiler="AMD clang version 21.1.8" if arch == "gfx1201" else "AMD clang version 23.0.0git",
-        source_sha256={
-            "rdna_wmma.cuh": "5c" * 32,
-            "rdna_quant.cuh": "29" * 32,
-            "test_rdna_wmma_arith.hip": "c9" * 32,
-        },
+        source_sha256=_in_tree_rdna_source_sha256(),
         code_object_sha256="f2" * 32 if arch == "gfx1201" else "a5" * 32,
         quant_input_types=["c10::BFloat16", "c10::Half"],
         kernels=kernels,
@@ -519,8 +523,11 @@ def test_non_sm121_cell_requires_arithmetic_identity_and_silicon_receipt(
     )
     # Positive control passes both schema validation and tree-level silicon receipt verification
     # (including when the silicon receipt JSON sits in the same numerics/ directory as summaries).
+    live_sources = _in_tree_rdna_source_sha256()
     contract_module.validate_serving_contract(payload)
-    contract_module.check_arithmetic_receipts(payload, tmp_path, rule_path, summaries=[summary_path, sr_path])
+    contract_module.check_arithmetic_receipts(
+        payload, tmp_path, rule_path, summaries=[summary_path, sr_path], expected_rdna_source_sha256=live_sources
+    )
     assert contract_module.cell_arithmetic_identity(cell) == identity
 
     # An unreferenced JSON in numerics/ cannot bypass the non-PASS scan by self-declaring a silicon schema.
@@ -531,13 +538,15 @@ def test_non_sm121_cell_requires_arithmetic_identity_and_silicon_receipt(
     )
     with pytest.raises(ValueError, match="non-PASS unit"):
         contract_module.check_arithmetic_receipts(
-            payload, tmp_path, rule_path, summaries=[summary_path, sr_path, orphan_fail]
+            payload, tmp_path, rule_path, summaries=[summary_path, sr_path, orphan_fail],
+            expected_rdna_source_sha256=live_sources,
         )
     orphan_empty = tmp_path / "docs/measurements/numerics/orphan_empty.json"
     orphan_empty.write_text(json.dumps({"schema": RDNA_WMMA_RECEIPT_SCHEMA}), encoding="utf-8")
-    with pytest.raises(KeyError):
+    with pytest.raises(ValueError, match="records"):
         contract_module.check_arithmetic_receipts(
-            payload, tmp_path, rule_path, summaries=[summary_path, sr_path, orphan_empty]
+            payload, tmp_path, rule_path, summaries=[summary_path, sr_path, orphan_empty],
+            expected_rdna_source_sha256=live_sources,
         )
 
     # Pre-v78 historical documents retain compatibility when non-sm_121 cells lack v78 silicon fields.
@@ -588,7 +597,9 @@ def test_non_sm121_cell_requires_arithmetic_identity_and_silicon_receipt(
     # Tampered silicon receipt digest refuses in check_arithmetic_receipts.
     sr_path.write_text(sr_path.read_text(encoding="utf-8") + "\n", encoding="utf-8")
     with pytest.raises(ValueError, match="silicon_receipt sha256 differs"):
-        contract_module.check_arithmetic_receipts(payload, tmp_path, rule_path, summaries=[summary_path])
+        contract_module.check_arithmetic_receipts(
+            payload, tmp_path, rule_path, summaries=[summary_path], expected_rdna_source_sha256=live_sources
+        )
 
     # Valid digest but mutated silicon probe refuses inside require_silicon_arithmetic_receipt.
     mutated = json.loads(sr_path.read_text(encoding="utf-8"))
@@ -601,7 +612,141 @@ def test_non_sm121_cell_requires_arithmetic_identity_and_silicon_receipt(
         hashlib.sha256(sr_path.read_bytes()).hexdigest()
     )
     with pytest.raises(FP4QualificationError):
-        contract_module.check_arithmetic_receipts(payload, tmp_path, rule_path, summaries=[summary_path])
+        contract_module.check_arithmetic_receipts(
+            payload, tmp_path, rule_path, summaries=[summary_path], expected_rdna_source_sha256=live_sources
+        )
+
+
+def test_rdna_silicon_receipt_binds_to_in_tree_sources(tmp_path, monkeypatch):
+    """#2394: RDNA silicon receipts must match current in-tree kernel sources and cannot omit the digest check."""
+    payload, _, rule_path, summary_path, sr_path = _mint_rdna_a4_contract(
+        tmp_path, monkeypatch, arch="gfx1201", identity=GFX1201_WMMA_FOLDED_F16
+    )
+    # Omitting expected_rdna_source_sha256 on a contract with an RDNA silicon_receipt must refuse closed.
+    with pytest.raises(ValueError, match="expected_rdna_source_sha256"):
+        contract_module.check_arithmetic_receipts(payload, tmp_path, rule_path, summaries=[summary_path, sr_path])
+
+    live_sources = _in_tree_rdna_source_sha256()
+    assert set(live_sources) == {"rdna_wmma.cuh", "rdna_quant.cuh", "test_rdna_wmma_arith.hip"}
+    contract_module.check_arithmetic_receipts(
+        payload, tmp_path, rule_path, summaries=[summary_path, sr_path], expected_rdna_source_sha256=live_sources
+    )
+
+    # Stale source_sha256 on any of the three kernel/probe files must refuse even with a valid receipt file sha256.
+    base_receipt = json.loads(sr_path.read_text(encoding="utf-8"))
+    bound = derive_model_bound(
+        Fraction(123, 8), k=64, identity=GFX1201_WMMA_FOLDED_F16, receipt=base_receipt,
+        expected_source_sha256=live_sources,
+    )
+    assert bound["atoms"] == 4
+    for drifted_file in ("rdna_wmma.cuh", "rdna_quant.cuh", "test_rdna_wmma_arith.hip"):
+        stale = copy.deepcopy(base_receipt)
+        stale["source_sha256"][drifted_file] = "00" * 32
+        with pytest.raises(FP4QualificationError, match=f"source SHA-256 drift.*{re.escape(drifted_file)}"):
+            require_silicon_arithmetic_receipt(
+                stale, identity=GFX1201_WMMA_FOLDED_F16, expected_source_sha256=live_sources
+            )
+        with pytest.raises(FP4QualificationError, match=f"source SHA-256 drift.*{re.escape(drifted_file)}"):
+            derive_model_bound(
+                Fraction(123, 8), k=64, identity=GFX1201_WMMA_FOLDED_F16, receipt=stale,
+                expected_source_sha256=live_sources,
+            )
+        sr_path.write_text(json.dumps(stale), encoding="utf-8")
+        payload["lane_eligibility"]["cells"][-1]["evidence"]["arithmetic"]["silicon_receipt"]["sha256"] = (
+            hashlib.sha256(sr_path.read_bytes()).hexdigest()
+        )
+        with pytest.raises(FP4QualificationError, match=f"source SHA-256 drift.*{re.escape(drifted_file)}"):
+            contract_module.check_arithmetic_receipts(
+                payload, tmp_path, rule_path, summaries=[summary_path, sr_path], expected_rdna_source_sha256=live_sources
+            )
+
+    # Malformed caller expected_source_sha256 map must also refuse closed.
+    with pytest.raises(FP4QualificationError, match="expected source SHA-256"):
+        require_silicon_arithmetic_receipt(
+            base_receipt, identity=GFX1201_WMMA_FOLDED_F16, expected_source_sha256={"rdna_wmma.cuh": "00" * 32}
+        )
+
+
+def test_platform_backend_and_capability_binding_refuses_spoofing():
+    """#2394: HIP cannot spoof an sm_* key, and CUDA capability minor must be single-digit."""
+    packaged = contract_module.load_serving_contract()
+
+    # HIP platform cannot claim gcn_arch="sm_121" to keep NVIDIA identity or v78 exemption.
+    spoof_hip = copy.deepcopy(packaged)
+    sm121 = spoof_hip["lane_eligibility"]["platforms"]["sm_121"]
+    del sm121["compute_capability"]
+    sm121["backend"] = "hip"
+    sm121["gcn_arch"] = "sm_121"
+    with pytest.raises(ValueError, match="gcn_arch"):
+        contract_module.validate_serving_contract(spoof_hip)
+
+    # CUDA capability [1, 21] must not spell sm_121.
+    ambiguous_cuda = copy.deepcopy(packaged)
+    ambiguous_cuda["lane_eligibility"]["platforms"]["sm_121"]["compute_capability"] = [1, 21]
+    with pytest.raises(ValueError, match="compute_capability"):
+        contract_module.validate_serving_contract(ambiguous_cuda)
+
+    # Zero major capability must also refuse.
+    zero_major = copy.deepcopy(packaged)
+    zero_major["lane_eligibility"]["platforms"]["sm_00"] = dict(
+        copy.deepcopy(zero_major["lane_eligibility"]["platforms"]["gfx1151"]),
+        backend="cuda",
+        compute_capability=[0, 0],
+    )
+    del zero_major["lane_eligibility"]["platforms"]["sm_00"]["gcn_arch"]
+    zero_major["lane_eligibility"]["platforms"]["sm_00"].pop("arithmetic_identities", None)
+    with pytest.raises(ValueError, match="compute_capability"):
+        contract_module.validate_serving_contract(zero_major)
+
+
+def test_rdna_probe_subobjects_refuse_unexpected_extra_keys():
+    """#2394: RDNA probe sub-objects enforce exact field sets on both gfx1201 and gfx1151."""
+    g12 = _rdna_live_receipt("gfx1201")
+    for kind, ident in (
+        ("folded_f16", GFX1201_WMMA_FOLDED_F16),
+        ("f16", GFX1201_WMMA_FOLDED_F16),
+        ("bf16", GFX1201_WMMA_BF16),
+        ("fp8_fp8", GFX1201_WMMA_FP8),
+    ):
+        forged = copy.deepcopy(g12)
+        forged["probes"][kind]["forged_extra"] = 1
+        with pytest.raises(FP4QualificationError, match="probe fields"):
+            require_silicon_arithmetic_receipt(forged, identity=ident)
+
+    g11 = _rdna_live_receipt("gfx1151")
+    for kind, ident in (
+        ("folded_f16", GFX1151_WMMA_FOLDED_F16),
+        ("f16", GFX1151_WMMA_F16),
+        ("bf16", GFX1151_WMMA_BF16),
+    ):
+        forged = copy.deepcopy(g11)
+        forged["probes"][kind]["forged_extra"] = 1
+        with pytest.raises(FP4QualificationError, match="probe fields"):
+            require_silicon_arithmetic_receipt(forged, identity=ident)
+
+
+def test_unreferenced_summary_without_records_refuses_with_value_error(tmp_path):
+    """#2394: missing 'records' in an unreferenced numerics JSON raises a named ValueError, not bare KeyError."""
+    packaged = contract_module.load_serving_contract()
+    rule_path = tmp_path / "pass-rule.md"
+    rule_path.write_text("Fixture pass rule.\n", encoding="utf-8")
+    orphan = tmp_path / "orphan_no_records.json"
+    orphan.write_text(json.dumps({"schema": RDNA_WMMA_RECEIPT_SCHEMA}), encoding="utf-8")
+    with pytest.raises(ValueError, match="records"):
+        contract_module.check_arithmetic_receipts(packaged, tmp_path, rule_path, summaries=[orphan])
+
+
+def test_gfx1151_atom_error_matches_c_oracle_header():
+    """#2394: Python gfx1151 atom_error matches rdna_wmma_bounds.h's C++ constant."""
+    header = RDNA_BOUNDS_HEADER.read_text(encoding="utf-8")
+    match = re.search(
+        r"constexpr\s+double\s+atom_error\s*=\s*([0-9]+(?:\.[0-9]+)?)\s*\*\s*std::numeric_limits<float>::epsilon\(\);",
+        header,
+    )
+    assert match is not None, "could not find atom_error constant in tests/csrc/rdna_wmma_bounds.h"
+    c_atom_error = Fraction(match.group(1)) * EPSILON
+    for ident in (GFX1151_WMMA_FOLDED_F16, GFX1151_WMMA_F16, GFX1151_WMMA_BF16):
+        assert ARITHMETIC_MODELS[ident].atom_error == c_atom_error
 
 
 def test_rdna_validator_has_single_home():
@@ -649,4 +794,10 @@ def test_live_gfx1201_silicon_receipt_qualifies_models_and_contract(tmp_path, mo
         tmp_path, monkeypatch, arch="gfx1201", identity=GFX1201_WMMA_FOLDED_F16, receipt_payload=live_receipt
     )
     contract_module.validate_serving_contract(payload)
-    contract_module.check_arithmetic_receipts(payload, tmp_path, rule_path, summaries=[summary_path])
+    contract_module.check_arithmetic_receipts(
+        payload,
+        tmp_path,
+        rule_path,
+        summaries=[summary_path],
+        expected_rdna_source_sha256=_in_tree_rdna_source_sha256(),
+    )
