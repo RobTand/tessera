@@ -54,7 +54,7 @@ def test_packed_boundary_rows(library):
 @pytest.mark.parametrize("q256", (896, 1024, 1152))
 def test_dense_term_pairing_and_split_order(monkeypatch, library, q256):
     # Two logical tiles already occupy both SMs. A split adds only workspace traffic.
-    assert rf.dense_k_split(33, 128, 256, 2, two_term=True) == 1
+    assert rf.dense_k_split(33, 128, 256, 2, fixup=True, two_term=True) == 1
     require_cuda()
     k = 256
     gen = torch.Generator().manual_seed(274)
