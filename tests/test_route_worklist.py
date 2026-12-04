@@ -167,6 +167,18 @@ def test_native_worklist_refuses_by_name(case, match):
 
 
 @cuda
+def test_experts_past_the_worklist_capacity_take_the_reference():
+    experts = _native().WORKLIST_EXPERTS_MAX + 1
+    ids = torch.tensor([[experts - 1, 0], [3, experts - 1]], dtype=torch.int32, device="cuda")
+    rw = torch.tensor([[0.5, -2.0], [3.0, -0.0]], device="cuda")
+    routing = rcd._routing_tables(ids, rw, experts, ids.device, (64,), _native)
+    ref = rcd._routing_tables(ids, rw, experts, ids.device, (64,))
+    assert routing.claims is None
+    assert torch.equal(routing.offsets, ref.offsets) and torch.equal(routing.flat_sorted, ref.flat_sorted)
+    assert torch.equal(routing.rw_sorted.view(torch.int32), ref.rw_sorted.view(torch.int32))
+
+
+@cuda
 def test_routing_resolves_negative_weight_views_before_the_native_entry():
     ids = torch.tensor([[1, 0], [0, 1]], dtype=torch.int32, device="cuda")
     rw = torch.tensor([[0.5, -2.0], [3.0, -0.0]], device="cuda")
