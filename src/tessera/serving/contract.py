@@ -201,7 +201,7 @@ __all__ = [
     "cell_kernel_key", "cell_activation_contract", "cell_arithmetic_identity",
     "cell_key_compatibility",
     "platform_arithmetic_identities",
-    "cell_matches_runtime",
+    "cell_matches_runtime", "cell_matches_runtime_image",
     "cell_residency_modes",
     "cell_runtime_scope",
     "cell_runtime_id_suffix",
@@ -578,21 +578,25 @@ def cell_key_compatibility(cells) -> dict[str, tuple]:
     return {cell["id"]: cell_kernel_key(cell) for cell in cells}
 
 
+def cell_matches_runtime_image(cell, image, *, allow_portable=False) -> bool:
+    """Apply the image policy of a validated runtime cell."""
+    runtime = cell["runtime"]
+    return image == runtime["image"] or (allow_portable and not runtime.get("exact_image_only"))
+
+
 def cell_matches_runtime(cell, *, image, execution_mode, kernel_build=None,
                          activation_contract=None, graph_mode="none") -> bool:
     """Match the cell image policy and any supplied build key."""
-    recorded_image, modes = cell_runtime_scope(cell)
+    _, modes = cell_runtime_scope(cell)
     if graph_mode == "cuda_graph":
         graph_mode = "full_replay"
     if activation_contract is None:
         activation_contract = _legacy_activation(cell.get("family"))
     if (execution_mode not in modes or activation_contract != cell_activation_contract(cell)
-            or graph_mode != cell["runtime"].get("graph_mode", "none")
-            or (cell["runtime"].get("exact_image_only") and image != recorded_image)):
+            or graph_mode != cell["runtime"].get("graph_mode", "none")):
         return False
-    if kernel_build is not None:
-        return cell_kernel_build(cell) == kernel_build
-    return recorded_image == image
+    return (cell_matches_runtime_image(cell, image, allow_portable=kernel_build is not None)
+            and (kernel_build is None or cell_kernel_build(cell) == kernel_build))
 
 
 def _cell_runtime(cell, at, required):
