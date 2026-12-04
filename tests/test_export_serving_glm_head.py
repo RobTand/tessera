@@ -336,6 +336,18 @@ def test_refuses_source_scale_mapped_to_selected_t4_head(tmp_path, monkeypatch):
     assert not (tmp_path / "out").exists()
 
 
+def test_selected_t4_head_cannot_override_activation_admission(tmp_path, monkeypatch):
+    source = config(64, 256)
+    source["architectures"] = [QWEN4]
+    src = _write(tmp_path, {HEAD: torch.ones(64, 256, dtype=torch.bfloat16)}, source)
+    operator = "e2m1_group16_ue4m3_dynamic_t2"
+    plan = {HEAD: {"grid": "E2M1x2", "q256": 896, "activation_contract": operator}}
+    with pytest.raises(SystemExit, match=rf"language_model\.lm_head: .*admits activation_contract '{operator}'"):
+        run_export(src, monkeypatch, plan, "--layers", "0", "--target-platform", "sm_121",
+                   "--allow-unserveable", grid="BF16")
+    assert not (tmp_path / "out").exists()
+
+
 def test_refuses_t4_head_with_unaligned_rank_rows(tmp_path, monkeypatch):
     src = _write(tmp_path, {HEAD: torch.ones(64, 256, dtype=torch.bfloat16)}, config(64, 256))
     donor = tmp_path / "scales.safetensors"
