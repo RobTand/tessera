@@ -344,14 +344,10 @@ class TesseraConfig(QuantizationConfig):
 
     @classmethod
     def get_min_capability(cls) -> int:
-        """The floor the ARITHMETIC needs, not the floor that is attested.
+        """Return the NVIDIA capability floor that the plugin declares to vLLM.
 
-        89 is where per-token dynamic FP8 and ``torch._scaled_mm`` W8A8 exist;
-        the NVFP4 route additionally needs ``scaled_fp4_quant`` and the FP4
-        mainloop, and fails closed at load where they are absent
-        (``native_ops.require_native_fp4_quant``).  The only cells this
-        package's ``runtime_contract.json`` publishes are sm_121: a serve on
-        anything else runs, and is unattested.
+        Loaders check route-specific requirements. ``runtime_contract.json``
+        records which routes have serving evidence on each platform.
         """
         return 89
 
