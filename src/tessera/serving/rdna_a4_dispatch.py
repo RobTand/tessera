@@ -108,10 +108,9 @@ def _rdna_routed_e2m1(
     w13 = A4Fragment(*w13_planes, int(inter), int(w13_window_bits))
     w2 = A4Fragment(*w2_planes, int(hidden), int(w2_window_bits))
     experts = int(w13.seeds.shape[0])
-    rw = routing_weights.to(torch.float32).contiguous()
-    x_in = (x * rw.reshape(-1, 1).to(x.dtype)).contiguous() if input_weight else x.contiguous()
-    rw_eff = torch.ones_like(rw) if input_weight else rw
-    rt = rdna_regdirect_a4.route(expert_ids, rw_eff, experts)
+    x_in = (x * routing_weights.float().reshape(-1, 1).to(x.dtype)).contiguous() if input_weight else x.contiguous()
+    rt = rdna_regdirect_a4.route(expert_ids, torch.ones_like(routing_weights) if input_weight else routing_weights,
+                                 experts)
     ac, asc = rdna_quant.e2m1_group16_ue4m3_static(x_in, float(gs13))
     lim = None if float(swiglu_limit) == inf else float(swiglu_limit)
     hc, hsc = rdna_regdirect_a4.routed_gate_up_quant(

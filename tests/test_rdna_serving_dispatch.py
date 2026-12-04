@@ -456,6 +456,44 @@ def test_rdna_custom_ops_fake_kernels_preserve_output_shapes_and_dtypes():
         assert y.shape == (5, 64) and y.dtype == torch.bfloat16
 
 
+@pytest.mark.parametrize("family", ["bf16", "e4m3", "e2m1"])
+def test_routed_ops_route_router_weights_without_a_copy(monkeypatch, family):
+    """route() reads BF16 router weights in place; the native pack converts them to FP32."""
+    from tessera import rdna_regdirect, rdna_regdirect_a4, rdna_regdirect_bf16
+    from tessera.serving import rdna_dispatch as rd
+
+    class Routed(Exception):
+        pass
+
+    def route(expert_ids, routing_weights, experts):
+        raise Routed(routing_weights)
+
+    if family == "bf16":
+        unit = _make_channel_unit(64, 64, family="value")
+        w13 = rdna_regdirect_bf16.repack_bf16_stack([(unit, unit)], device="cpu")
+        w2 = rdna_regdirect_bf16.repack_bf16_stack([unit], device="cpu")
+        planes = ((*w13.wire.planes(), w13.tables, w13.scales), (*w2.wire.planes(), w2.tables, w2.scales))
+        op, module, extra = rd._rdna_routed_bf16, rdna_regdirect_bf16, ()
+    elif family == "e4m3":
+        unit = _make_channel_unit(64, 64, family="e4m3")
+        w13 = rdna_regdirect.repack_e4m3_stack([(unit, unit)], device="cpu")
+        w2 = rdna_regdirect.repack_e4m3_stack([unit], device="cpu")
+        planes = ((*w13.wire.planes(), w13.tables, w13.scales), (*w2.wire.planes(), w2.tables, w2.scales))
+        op, module, extra = rd._rdna_routed_e4m3, rdna_regdirect, ()
+    else:
+        unit = _make_lut_unit(64, 64)
+        planes = (rdna_regdirect_a4.repack_a4_stack([(unit, unit)], device="cpu").planes(),
+                  rdna_regdirect_a4.repack_a4_stack([(unit,)], device="cpu").planes())
+        op, module, extra = rd._rdna_routed_e2m1, rdna_regdirect_a4, (1.0, 1.0)
+    monkeypatch.setattr(module, "route", route)
+    weights = torch.rand((5, 2), dtype=torch.bfloat16)
+    with pytest.raises(Routed) as routed:
+        op(torch.zeros((5, 64), dtype=torch.bfloat16), torch.zeros((5, 2), dtype=torch.int32), weights, None,
+           list(planes[0]), list(planes[1]), 64, 64, 12, 12, *extra, False, float("inf"))
+    seen = routed.value.args[0]
+    assert seen.dtype == torch.bfloat16 and seen.data_ptr() == weights.data_ptr()
+
+
 def test_moe_route_regdirect_device_gate_admits_rdna_and_refuses_others(monkeypatch):
     from tessera.serving import backend as backend_mod, moe_route
 
