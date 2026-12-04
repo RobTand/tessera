@@ -13,7 +13,6 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import stat
 import struct
 import sys
@@ -407,9 +406,14 @@ _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _CENSUS_LOAD_LOCATION = "Set TESSERA_CENSUS_LOAD_VIEW_DIR to a protected writable directory, or mount the checkpoint read-only."
 
 
-def _read_checkpoint_metadata(fh, name, size, limit):
-    if size > limit or len(raw := fh.read(limit + 1)) > limit:
+def _require_metadata_size(name, size, limit):
+    if size > limit:
         raise ValueError(f"{name} exceeds {limit >> 20} MiB")
+
+
+def _read_checkpoint_metadata(fh, name, limit):
+    raw = fh.read(limit + 1)
+    _require_metadata_size(name, len(raw), limit)
     return raw
 
 
@@ -425,7 +429,8 @@ def checkpoint_sidecar_bytes(checkpoint):
             info = os.fstat(fh.fileno())
             if not stat.S_ISREG(info.st_mode):
                 raise ValueError(f"checkpoint sidecar must be a regular file: {name}")
-            return _read_checkpoint_metadata(fh, name, info.st_size, limit)
+            _require_metadata_size(name, info.st_size, limit)
+            return _read_checkpoint_metadata(fh, name, limit)
 
     config, manifest = CHECKPOINT_SIDECAR_NAMES
     return {config: read(config, _CONFIG_MAX_BYTES, missing_ok=False),
@@ -472,18 +477,27 @@ def _is_read_only_mount(path, fd):
         return any(line.split(b" ", 5)[4] == escaped for line in mounts)
 
 
-def _copy_load_file(reader, path):
+def _copy_load_file(reader, path, size):
     with path.open("xb") as writer:
         try:
             fcntl.ioctl(writer.fileno(), getattr(fcntl, "FICLONE", 0x40049409), reader.fileno())
         except OSError as exc:
             if exc.errno not in {errno.EOPNOTSUPP, errno.EXDEV, errno.EINVAL, errno.ENOSYS, errno.ENOTTY}:
                 raise
-            shutil.copyfileobj(reader, writer, 1024 * 1024)
+            remaining = size
+            while remaining:
+                block = reader.read(min(remaining, 1024 * 1024))
+                if not block:
+                    return False
+                writer.write(block)
+                remaining -= len(block)
+            if reader.read(1):
+                return False
     path.chmod(0o400)
+    return path.stat().st_size == size
 
 
-def _checkpoint_scan(root, *, hash_files=False, stage=None, load_configs=()):
+def _checkpoint_scan(root, *, hash_files=False, stage=None, load_configs=_LOAD_CONFIG_NAMES):
     """Enumerate the load files under a caller-supplied checkpoint directory."""
     stamps, files, metadata = {}, {}, {}
 
@@ -515,21 +529,23 @@ def _checkpoint_scan(root, *, hash_files=False, stage=None, load_configs=()):
                 name == "shipcard.json" or _CENSUS_EVIDENCE.fullmatch(name)
             ):
                 continue
+            limit = _CONFIG_MAX_BYTES if rel in load_configs else _HASH_METADATA.get(rel)
+            size_limit = _MANIFEST_MAX_BYTES if rel == CHECKPOINT_SIDECAR_NAMES[1] else limit
+            if size_limit is not None:
+                _require_metadata_size(rel, st.st_size, size_limit)
             stamp = stamps[rel] = _file_stamp(st)
             if stage is not None or hash_files:
                 with os.fdopen(os.open(name, _READ_FLAGS, dir_fd=fd), "rb") as fh:
                     if _file_stamp(os.fstat(fh.fileno())) != stamp:
                         raise ValueError(f"checkpoint file changed while opening: {rel}")
                     if stage is not None:
-                        dest = stage / rel
-                        _copy_load_file(fh, dest)
-                        if dest.stat().st_size != st.st_size or _file_stamp(os.fstat(fh.fileno())) != stamp:
+                        if (not _copy_load_file(fh, stage / rel, st.st_size)
+                                or _file_stamp(os.fstat(fh.fileno())) != stamp):
                             raise ValueError(f"checkpoint file changed while copying: {rel}")
                         continue
                     digest = hashlib.sha256()
-                    limit = _CONFIG_MAX_BYTES if rel in load_configs else _HASH_METADATA.get(rel)
                     if limit is not None:
-                        metadata[rel] = _read_checkpoint_metadata(fh, rel, st.st_size, limit)
+                        metadata[rel] = _read_checkpoint_metadata(fh, rel, limit)
                         digest.update(metadata[rel])
                     else:
                         for block in iter(lambda: fh.read(8 * 1024 * 1024), b""):
@@ -685,14 +701,20 @@ def open_census_checkpoint(model, *, tokenizer=None):
                 raise ValueError(f"checkpoint changed during census: read-only mount {source}")
 
         check_load_path()
-        source_stamps, _, _ = _checkpoint_scan(source_fd, stage=None if read_only else view)
+        load_configs = _LOAD_CONFIG_NAMES
+        if tokenizer is not None and tokenizer.parts:
+            load_configs += tuple((tokenizer / name).as_posix() for name in _LOAD_CONFIG_NAMES)
+        source_stamps, _, _ = _checkpoint_scan(source_fd, load_configs=load_configs)
+        if not read_only:
+            staged_source, _, _ = _checkpoint_scan(source_fd, stage=view, load_configs=load_configs)
+            _require_same_checkpoint(source_stamps, staged_source)
         _require_same_checkpoint(source_stamps, _checkpoint_scan(source)[0])
         view_stamps = source_stamps if read_only else _checkpoint_scan(view)[0]
         sidecar_bytes = checkpoint_sidecar_bytes(view)
         config_raw, manifest_raw = (sidecar_bytes[name] for name in CHECKPOINT_SIDECAR_NAMES)
         manifest = parse_census_manifest(manifest_raw)
         sidecars = checkpoint_sidecar_digests(sidecar_bytes)
-        verify_view = _seal_census_checkpoint(view, sidecars, view_stamps, tokenizer)
+        verify_view = _seal_census_checkpoint(view, sidecars, view_stamps, load_configs)
         check_load_path()
 
         def verify():
@@ -706,16 +728,13 @@ def open_census_checkpoint(model, *, tokenizer=None):
         yield view, config_raw, manifest, sidecars, verify
 
 
-def _seal_census_checkpoint(root, sidecars, expected_stamps, tokenizer):
+def _seal_census_checkpoint(root, sidecars, expected_stamps, load_configs):
     """Return a check that publishes identity only if the load files stay intact."""
     def canonical_sha(value, *, ascii=True):
         wire = json.dumps(value, sort_keys=True, separators=(",", ":"),
                           ensure_ascii=ascii, allow_nan=ascii)
         return hashlib.sha256(wire.encode("utf-8")).hexdigest()
 
-    load_configs = _LOAD_CONFIG_NAMES
-    if tokenizer is not None and tokenizer.parts:
-        load_configs += tuple((tokenizer / name).as_posix() for name in _LOAD_CONFIG_NAMES)
     stamps, files, metadata = _checkpoint_scan(root, hash_files=True, load_configs=load_configs)
     _require_same_checkpoint(expected_stamps, stamps)
     _require_same_checkpoint(stamps, _checkpoint_scan(root)[0])
