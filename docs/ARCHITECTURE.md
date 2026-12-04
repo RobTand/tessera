@@ -12375,9 +12375,14 @@ The validator requires each scoped receipt and its cell to declare the same kern
 Census plans validate the platform token and omit incompatible decoders and unbacked families.
 The census checks the launch against the checkpoint operator for each body and draft target, including rungs without cells.
 Each cell names one RDNA register-direct pair. Eight rows in `contract._SCOPED_EXECUTION_RECEIPTS` bind the pairs to four eager LFM2.5-8B-A1B route censuses; `tests/test_gfx1201_v82_census.py` replays them.
-The initial arithmetic summary overstates its evidence. Corrected launch configurations and token sums require a new `gfx1201` run (#2435).
-Numerics summary v2 records the producer path and SHA-256. Routed configurations name both gate/up and down projections.
-Every cell grades `route_only`. The served full-vocabulary KL against the BF16 teacher on the same image is measured and recorded, but its scorer is not in the repository, so no cell claims a KL grade (#2426).
+The live `tessera.numerics_summary.v2` receipt (`e8f364884ec674c3138d7bf201b0dbc9110deeee058663ab6b5efd991a12fd9a`) records 32 passes across 16 cells.
+Its raw receipt (`113b6ae7aab29079d943bda5c15c11a901d7dbacb2b68d2734088b901a63c116`) records 60 passing cases.
+The producer (`cdb5b4f7fd8ae5332727634047036088fbd0fe7fbf6e0d18d0d2eba21efc2395`) measured serving source `edaf3523ed4928faa771d73f9a58f7154c7ee594c55528ca186733fcc089ff13`.
+The native C++ planner reports each dense, gate/up and down launch. Measured `k_split` values are 1, 2, 4, 8 and 16.
+Routed `superblock_width` values are 8, 16, 32 and 64. The qualification report below lists them by operator and projection.
+The independent CPU E2M1 quantizer matched all six input checks and all three fused checks byte for byte.
+All three routed down-projection sums passed the propagated end-to-end FP64 interval check.
+Every cell grades `route_only`. The retained KL measurements used `qualify_gfx1201_arm.py` from the run directory and a BF16 teacher on the same image. The repository scorer added for #2426 did not produce those receipts.
 The `gfx1201` activation-quantizer attestation is now the in-image receipt, which is bit-identical to the bare-metal one on every vector. It covers `e4m3_per_row_unfloored_t2` only; the other two quantized operators have no ROCm attestation, which the validator does not require.
 No `full_replay` cell is minted: the route census does not attest HIP-graph replay.
 Receipts and served latency are in [gfx1201 served cells on LFM2.5-8B-A1B](measurements/2026-12-04-gfx1201-lfm25-v82-qualification.md).

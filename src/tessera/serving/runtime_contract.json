@@ -4302,7 +4302,7 @@
      },
      "arithmetic": {
       "receipt": "docs/measurements/numerics/gfx1201_v82_summary.json",
-      "sha256": "6a3d19ef5c6709338d56fbf397f3a6377d031652ec81aa35387dd135fd0c27c9",
+      "sha256": "e8f364884ec674c3138d7bf201b0dbc9110deeee058663ab6b5efd991a12fd9a",
       "scope": "measured_m_configurations_only",
       "silicon_receipt": {
        "schema": "tessera.rdna-wmma-arith-receipt.v1",
@@ -4363,7 +4363,7 @@
      },
      "arithmetic": {
       "receipt": "docs/measurements/numerics/gfx1201_v82_summary.json",
-      "sha256": "6a3d19ef5c6709338d56fbf397f3a6377d031652ec81aa35387dd135fd0c27c9",
+      "sha256": "e8f364884ec674c3138d7bf201b0dbc9110deeee058663ab6b5efd991a12fd9a",
       "scope": "measured_m_configurations_only",
       "silicon_receipt": {
        "schema": "tessera.rdna-wmma-arith-receipt.v1",
@@ -4424,7 +4424,7 @@
      },
      "arithmetic": {
       "receipt": "docs/measurements/numerics/gfx1201_v82_summary.json",
-      "sha256": "6a3d19ef5c6709338d56fbf397f3a6377d031652ec81aa35387dd135fd0c27c9",
+      "sha256": "e8f364884ec674c3138d7bf201b0dbc9110deeee058663ab6b5efd991a12fd9a",
       "scope": "measured_m_configurations_only",
       "silicon_receipt": {
        "schema": "tessera.rdna-wmma-arith-receipt.v1",
@@ -4485,7 +4485,7 @@
      },
      "arithmetic": {
       "receipt": "docs/measurements/numerics/gfx1201_v82_summary.json",
-      "sha256": "6a3d19ef5c6709338d56fbf397f3a6377d031652ec81aa35387dd135fd0c27c9",
+      "sha256": "e8f364884ec674c3138d7bf201b0dbc9110deeee058663ab6b5efd991a12fd9a",
       "scope": "measured_m_configurations_only",
       "silicon_receipt": {
        "schema": "tessera.rdna-wmma-arith-receipt.v1",
@@ -4546,7 +4546,7 @@
      },
      "arithmetic": {
       "receipt": "docs/measurements/numerics/gfx1201_v82_summary.json",
-      "sha256": "6a3d19ef5c6709338d56fbf397f3a6377d031652ec81aa35387dd135fd0c27c9",
+      "sha256": "e8f364884ec674c3138d7bf201b0dbc9110deeee058663ab6b5efd991a12fd9a",
       "scope": "measured_m_configurations_only",
       "silicon_receipt": {
        "schema": "tessera.rdna-wmma-arith-receipt.v1",
@@ -4607,7 +4607,7 @@
      },
      "arithmetic": {
       "receipt": "docs/measurements/numerics/gfx1201_v82_summary.json",
-      "sha256": "6a3d19ef5c6709338d56fbf397f3a6377d031652ec81aa35387dd135fd0c27c9",
+      "sha256": "e8f364884ec674c3138d7bf201b0dbc9110deeee058663ab6b5efd991a12fd9a",
       "scope": "measured_m_configurations_only",
       "silicon_receipt": {
        "schema": "tessera.rdna-wmma-arith-receipt.v1",
@@ -4668,7 +4668,7 @@
      },
      "arithmetic": {
       "receipt": "docs/measurements/numerics/gfx1201_v82_summary.json",
-      "sha256": "6a3d19ef5c6709338d56fbf397f3a6377d031652ec81aa35387dd135fd0c27c9",
+      "sha256": "e8f364884ec674c3138d7bf201b0dbc9110deeee058663ab6b5efd991a12fd9a",
       "scope": "measured_m_configurations_only",
       "silicon_receipt": {
        "schema": "tessera.rdna-wmma-arith-receipt.v1",
@@ -4729,7 +4729,7 @@
      },
      "arithmetic": {
       "receipt": "docs/measurements/numerics/gfx1201_v82_summary.json",
-      "sha256": "6a3d19ef5c6709338d56fbf397f3a6377d031652ec81aa35387dd135fd0c27c9",
+      "sha256": "e8f364884ec674c3138d7bf201b0dbc9110deeee058663ab6b5efd991a12fd9a",
       "scope": "measured_m_configurations_only",
       "silicon_receipt": {
        "schema": "tessera.rdna-wmma-arith-receipt.v1",
@@ -4790,7 +4790,7 @@
      },
      "arithmetic": {
       "receipt": "docs/measurements/numerics/gfx1201_v82_summary.json",
-      "sha256": "6a3d19ef5c6709338d56fbf397f3a6377d031652ec81aa35387dd135fd0c27c9",
+      "sha256": "e8f364884ec674c3138d7bf201b0dbc9110deeee058663ab6b5efd991a12fd9a",
       "scope": "measured_m_configurations_only",
       "silicon_receipt": {
        "schema": "tessera.rdna-wmma-arith-receipt.v1",
@@ -4851,7 +4851,7 @@
      },
      "arithmetic": {
       "receipt": "docs/measurements/numerics/gfx1201_v82_summary.json",
-      "sha256": "6a3d19ef5c6709338d56fbf397f3a6377d031652ec81aa35387dd135fd0c27c9",
+      "sha256": "e8f364884ec674c3138d7bf201b0dbc9110deeee058663ab6b5efd991a12fd9a",
       "scope": "measured_m_configurations_only",
       "silicon_receipt": {
        "schema": "tessera.rdna-wmma-arith-receipt.v1",
@@ -4912,7 +4912,7 @@
      },
      "arithmetic": {
       "receipt": "docs/measurements/numerics/gfx1201_v82_summary.json",
-      "sha256": "6a3d19ef5c6709338d56fbf397f3a6377d031652ec81aa35387dd135fd0c27c9",
+      "sha256": "e8f364884ec674c3138d7bf201b0dbc9110deeee058663ab6b5efd991a12fd9a",
       "scope": "measured_m_configurations_only",
       "silicon_receipt": {
        "schema": "tessera.rdna-wmma-arith-receipt.v1",
@@ -4973,7 +4973,7 @@
      },
      "arithmetic": {
       "receipt": "docs/measurements/numerics/gfx1201_v82_summary.json",
-      "sha256": "6a3d19ef5c6709338d56fbf397f3a6377d031652ec81aa35387dd135fd0c27c9",
+      "sha256": "e8f364884ec674c3138d7bf201b0dbc9110deeee058663ab6b5efd991a12fd9a",
       "scope": "measured_m_configurations_only",
       "silicon_receipt": {
        "schema": "tessera.rdna-wmma-arith-receipt.v1",
@@ -5034,7 +5034,7 @@
      },
      "arithmetic": {
       "receipt": "docs/measurements/numerics/gfx1201_v82_summary.json",
-      "sha256": "6a3d19ef5c6709338d56fbf397f3a6377d031652ec81aa35387dd135fd0c27c9",
+      "sha256": "e8f364884ec674c3138d7bf201b0dbc9110deeee058663ab6b5efd991a12fd9a",
       "scope": "measured_m_configurations_only",
       "silicon_receipt": {
        "schema": "tessera.rdna-wmma-arith-receipt.v1",
@@ -5095,7 +5095,7 @@
      },
      "arithmetic": {
       "receipt": "docs/measurements/numerics/gfx1201_v82_summary.json",
-      "sha256": "6a3d19ef5c6709338d56fbf397f3a6377d031652ec81aa35387dd135fd0c27c9",
+      "sha256": "e8f364884ec674c3138d7bf201b0dbc9110deeee058663ab6b5efd991a12fd9a",
       "scope": "measured_m_configurations_only",
       "silicon_receipt": {
        "schema": "tessera.rdna-wmma-arith-receipt.v1",
@@ -5156,7 +5156,7 @@
      },
      "arithmetic": {
       "receipt": "docs/measurements/numerics/gfx1201_v82_summary.json",
-      "sha256": "6a3d19ef5c6709338d56fbf397f3a6377d031652ec81aa35387dd135fd0c27c9",
+      "sha256": "e8f364884ec674c3138d7bf201b0dbc9110deeee058663ab6b5efd991a12fd9a",
       "scope": "measured_m_configurations_only",
       "silicon_receipt": {
        "schema": "tessera.rdna-wmma-arith-receipt.v1",
@@ -5217,7 +5217,7 @@
      },
      "arithmetic": {
       "receipt": "docs/measurements/numerics/gfx1201_v82_summary.json",
-      "sha256": "6a3d19ef5c6709338d56fbf397f3a6377d031652ec81aa35387dd135fd0c27c9",
+      "sha256": "e8f364884ec674c3138d7bf201b0dbc9110deeee058663ab6b5efd991a12fd9a",
       "scope": "measured_m_configurations_only",
       "silicon_receipt": {
        "schema": "tessera.rdna-wmma-arith-receipt.v1",
@@ -9242,7 +9242,7 @@
   {
    "contract_version": 82,
    "date": "2026-12-04",
-   "change": "First served gfx1201 cells since v31 withdrew #460's two (#2422). Sixteen cells on platform gfx1201 (AMD Radeon RX 9070 XT, RDNA4), TP1, TESSERA_SERVE_MODE=resident, execution_modes [\"eager\"], graph_mode none, on 192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000 (vLLM 0.30.0.dev0, torch 2.11.0+rocm7.2.4.git5fbd98f3): {TESSERA_BF16_K1 bf16_unquantized q256 1024, TESSERA_E4M3_K1 fp8_per_token_dynamic q256 1024, TESSERA_E4M3_K1 e4m3_per_row_unfloored_t2 q256 1024, TESSERA_E2M1_K2 e2m1_group16_ue4m3_static q256 896}} x {dense, routed_moe} x {decode, batch}. Each names exactly its RDNA register-direct launch pair (tessera::rdna_regdirect_{dense,routed}_{bf16,e4m3,e4m3_t2,e2m1}), bound through eight scoped execution receipts to four eager route censuses of LFM2.5-8B-A1B (Lfm2MoeForCausalLM, 16 dense + 22 routed MoE Tessera modules) in experiments/results/lfm25_gfx1201_bf16_r1024_eager_census.json and its three sibling arms: verdict served, 38/38 modules on their pair in prefill and decode, zero fallbacks, zero lane refusals. ARITHMETIC: every cell carries evidence.arithmetic bound to docs/measurements/numerics/gfx1201_v82_summary.json (tessera.numerics_summary.v1, 32/32 records PASS, 0 rungs withdrawn, scope measured_m_configurations_only; E4M3 records cover TP1, TP2/rank0 and TP2/rank1) and to the live gfx1201 silicon receipt docs/measurements/numerics/gfx1201_wmma_arith_receipt.json. QUALITY: every cell grades route_only. Served full-vocabulary KL against the BF16 teacher on the same image was measured at 4088 teacher-forced positions and is recorded with byte-exact priced == served accounting and served latency in docs/measurements/2026-12-04-gfx1201-lfm25-v82-qualification.md, but its scorer is not in this repository, so no cell claims a KL grade (the policy test_no_cell_claims_full_vocabulary_kl reads); the grade is a decision for Rob. No decode cell cites the GB10 graph-equality receipt, which measured another platform. platforms.gfx1201.serve_image becomes the image these cells attest, and TESSERA_E4M3_K1 and TESSERA_E2M1_K2 become backed on gfx1201 (executes, activation_contracts, arithmetic_identities): the load gate admits them there from this version. NOT ADDITIVE for a reader of the default launch query: the eight RDNA register-direct pairs leave EXPERIMENTAL_LAUNCHES. WHAT THIS DOES NOT ATTEST: HIP-graph execution (FULL_DECODE_ONLY serves were measured, but the route census does not attest graph replay, so no full_replay cell is minted); TP > 1 serving and expert parallelism; gfx1151; any rung but the one each cell publishes. For a v12 lane reader the cells are additive: they appear where a reader resolved unattested; no sm_121 cell, rung, route, launch, format row or served byte moves."
+   "change": "First served gfx1201 cells since v31 withdrew #460's two (#2422). Sixteen cells on platform gfx1201 (AMD Radeon RX 9070 XT, RDNA4), TP1, TESSERA_SERVE_MODE=resident, execution_modes [\"eager\"], graph_mode none, on 192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000 (vLLM 0.30.0.dev0, torch 2.11.0+rocm7.2.4.git5fbd98f3): {TESSERA_BF16_K1 bf16_unquantized q256 1024, TESSERA_E4M3_K1 fp8_per_token_dynamic q256 1024, TESSERA_E4M3_K1 e4m3_per_row_unfloored_t2 q256 1024, TESSERA_E2M1_K2 e2m1_group16_ue4m3_static q256 896}} x {dense, routed_moe} x {decode, batch}. Each names exactly its RDNA register-direct launch pair (tessera::rdna_regdirect_{dense,routed}_{bf16,e4m3,e4m3_t2,e2m1}), bound through eight scoped execution receipts to four eager route censuses of LFM2.5-8B-A1B (Lfm2MoeForCausalLM, 16 dense + 22 routed MoE Tessera modules) in experiments/results/lfm25_gfx1201_bf16_r1024_eager_census.json and its three sibling arms: verdict served, 38/38 modules on their pair in prefill and decode, zero fallbacks, zero lane refusals. ARITHMETIC: every cell carries evidence.arithmetic bound to docs/measurements/numerics/gfx1201_v82_summary.json (tessera.numerics_summary.v2, 32/32 records PASS, 0 rungs withdrawn, scope measured_m_configurations_only; E4M3 records cover TP1, TP2/rank0 and TP2/rank1) and to the live gfx1201 silicon receipt docs/measurements/numerics/gfx1201_wmma_arith_receipt.json. QUALITY: every cell grades route_only. Served full-vocabulary KL against the BF16 teacher on the same image was measured at 4088 teacher-forced positions and is recorded with byte-exact priced == served accounting and served latency in docs/measurements/2026-12-04-gfx1201-lfm25-v82-qualification.md, but its scorer is not in this repository, so no cell claims a KL grade (the policy test_no_cell_claims_full_vocabulary_kl reads); the grade is a decision for Rob. No decode cell cites the GB10 graph-equality receipt, which measured another platform. platforms.gfx1201.serve_image becomes the image these cells attest, and TESSERA_E4M3_K1 and TESSERA_E2M1_K2 become backed on gfx1201 (executes, activation_contracts, arithmetic_identities): the load gate admits them there from this version. NOT ADDITIVE for a reader of the default launch query: the eight RDNA register-direct pairs leave EXPERIMENTAL_LAUNCHES. WHAT THIS DOES NOT ATTEST: HIP-graph execution (FULL_DECODE_ONLY serves were measured, but the route census does not attest graph replay, so no full_replay cell is minted); TP > 1 serving and expert parallelism; gfx1151; any rung but the one each cell publishes. For a v12 lane reader the cells are additive: they appear where a reader resolved unattested; no sm_121 cell, rung, route, launch, format row or served byte moves."
   },
   {
    "contract_version": 81,
