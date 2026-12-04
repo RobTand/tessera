@@ -20835,6 +20835,7 @@ ts_py_library(
         "//src/tessera:serving/census",
         "//src/tessera:serving/contract",
         "//src/tessera:serving/moe_route",
+        "//src/tessera:serving/runtime_image",
         "//src/tessera:serving/scheme",
         "//tools:tessera_route_census",
         ":withdrawn_cells",
