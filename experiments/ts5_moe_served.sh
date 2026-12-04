@@ -112,27 +112,23 @@ fi
 # The census runs whatever the KL did: a route receipt is worth having even if
 # the comparison could not be made, and a census that refuses says why.
 echo "=== 3/3 route census  $(date -Is)"
-# THE CENSUS WRITES TO LOCAL DISK, NOT TO /mnt/shared.  /mnt/shared is NFSv4
-# with sec=sys and the export squashes root; the census runs as root inside the
-# container, so its receipt lands as `nobody` against a `drwxrwxr-x rob:rob`
-# directory and the open() is refused -- AFTER the model has loaded, generated
-# twice and the whole census has been gathered, which is the most expensive
-# place to discover a permission.  (Verified: container root gets
-# "Permission denied" on $OUT and "OK" on a bind mount of /home/rob/tmp.)  The
-# wrapper's own default RUNS is local for exactly this reason; this driver is
-# the caller that pointed it at NFS.  Write local, copy on the host.
+# Write the receipt to local disk because the NFS export squashes container root.
 CENSUS_LOCAL=${TESSERA_CENSUS_LOCAL:-/home/rob/tmp/ts5-census}
-mkdir -p "$CENSUS_LOCAL"
 load_model=$(realpath -e -- "$WIRE") || exit 1
+mkdir -p "$CENSUS_LOCAL" || exit 1
+census_dir=$(mktemp -d "$CENSUS_LOCAL/run.XXXXXXXX") || exit 1
+trap 'rm -rf -- "$census_dir"' EXIT
 "$HERE/tessera_plugin_run.sh" \
   -e TESSERA_SERVE_MODE="$MODE" \
-  -v "$load_model:/model:ro" -v "$CENSUS_LOCAL":/census -- \
+  -v "$load_model:/model:ro" -v "$census_dir:/census" -- \
   "python3 tools/tessera_route_census.py /model /census/census.json \
      --runtime-image \"\$TESSERA_CENSUS_RUNTIME_IMAGE\" \
      --tessera-commit $COMMIT --gpu-memory-utilization ${CENSUS_MEM_UTIL} \
      --max-model-len 1024" 2>&1 | tee -a "$OUT/census.log"
 rc_census=${PIPESTATUS[0]}
-[ -s "$CENSUS_LOCAL/census.json" ] && cp "$CENSUS_LOCAL/census.json" "$OUT/census.json"
+if [ "$rc_census" = 0 ]; then
+  [ -s "$census_dir/census.json" ] && cp "$census_dir/census.json" "$OUT/census.json" || rc_census=1
+fi
 
 echo "=== ts5_moe_served: teacher=$rc_teacher student=$rc_student census=$rc_census"
 echo "    teacher  $OUT/teacher_bf16.json"
