@@ -921,8 +921,8 @@ def viterbi_window_fused(targets, vectors, window_bits: int, rate: int,
             b += 1
             plan.replay()
 
-        cost = plan.front_all[:n].t().contiguous()            # [size, n]
-        final, state = cost.min(dim=0)                        # [n]
+        # ATen's min breaks a tie on the lower index along either axis.
+        final, state = plan.front_all[:n].min(dim=1)          # [n]
         tb = 128
         traceback_kernel[(triton.cdiv(n, tb),)](
             plan.back, state.to(torch.int32), states, n, cols, steps, low, start,
