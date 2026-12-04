@@ -90,17 +90,22 @@ __all__ = ["STATS", "SumPlan", "fused_available", "lut_swap_refusal", "position_
 #:     only in ``block_x_reduce`` spelling ``warpSize`` as ``C10_WARP_SIZE``
 #:     (32 on CUDA) and in branches a CUDA wheel does not compile
 #:     (``USE_ROCM``, ``FBCODE_CAFFE2``).
+#:   * 2.14.0+cu130, in the Qwen4 serving/encode image
+#:     ``spark-vllm-nccl230@sha256:f98fc1787...`` on GB10: Flux ``ƒ6QU4DemjrF``,
+#:     906 of 906 cases bitwise exact (611 order-sensitive across 151 sizes),
+#:     and ``tests/test_lut_fused.py`` 94/94 passed under ``--strict-cuda``
+#:     (Flux ``ƒ6QUYifUy3u``, ``cuda_surface.executed=82``).
 #:
 #: Another release may reorder the reduction, so it keeps the reference until
 #: it is checked.
-_VERIFIED_TORCH = ("2.11.", "2.13.")
+_VERIFIED_TORCH = ("2.11.", "2.13.", "2.14.")
 #: ``setReduceConfig`` vectorises a reduction of at least this many elements.
 _MIN_VECTORISED = 128
 #: The largest fit admitted: the longest sum the replica is held to torch on
-#: (PB ``197cbc785234`` on 2.11, ``080e269adbcb`` on 2.13).  Longer sums reach
-#: layouts it is not checked on -- a lane summing more than one staged row,
-#: and past 2^31 index bits torch's split into sub-reductions -- and LUT fits
-#: are far shorter.
+#: (PB ``197cbc785234`` on 2.11, ``080e269adbcb`` on 2.13, Flux
+#: ``ƒ6QU4DemjrF`` on 2.14).  Longer sums reach layouts it is not checked on --
+#: a lane summing more than one staged row, and past 2^31 index bits torch's
+#: split into sub-reductions -- and LUT fits are far shorter.
 _MAX_TARGETS = 33_333_331
 #: ``T`` or ``T,W``: trials per ``_blocks`` program and its warps, both powers
 #: of two.  Unset takes ``_TILE_DEFAULT``.  A measurement knob, never a
