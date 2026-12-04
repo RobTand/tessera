@@ -6,6 +6,7 @@ import io
 import json
 import math
 from pathlib import Path
+import re
 import statistics
 
 import numpy as np
@@ -104,24 +105,28 @@ def load_corpus(manifest_path, gate_path, gate_sha256=None):
     require(manifest.get("stored_dtype", "float64") == "float64", "teacher stored_dtype")
     gate_bytes = gate_path.read_bytes()
     digest = hashlib.sha256(gate_bytes).hexdigest()
-    require(digest == manifest.get("gate_ids_sha256", gate_sha256)
-            and gate_sha256 in (None, digest), "gate_ids sha256")
+    teacher = {"manifest_path": str(manifest_path), "manifest_sha256": identity, "vocab_size": vocab, "windows": []}
+    model, dtype = manifest.get("model"), manifest.get("model_dtype")
+    bindings = manifest
+    if model is None or dtype is None:
+        companion = manifest_path.with_name("teacher_receipt.json")
+        capture, capture_sha = json_identity(companion)
+        require(capture.get("teacher_logits_index_sha256") == identity, "teacher receipt identity: teacher_logits_index_sha256")
+        for key in ("gate_ids_sha256", "model_sha256"):
+            if key in manifest:
+                require(capture.get(key) == manifest[key], f"teacher receipt identity: {key}")
+        bindings = capture
+        model, dtype = capture["model"], capture["engine"]["dtype"]
+        teacher.update(capture_receipt_path=str(companion), capture_receipt_sha256=capture_sha)
+    for key in ("gate_ids_sha256", "model_sha256"):
+        value = bindings.get(key)
+        require(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value), f"teacher manifest: invalid {key}")
+    require(digest == bindings["gate_ids_sha256"] and gate_sha256 in (None, digest), "gate_ids sha256")
+    teacher["model_sha256"] = bindings["model_sha256"]
     ids = load(gate_bytes)["input_ids"]
     require(tuple(ids.shape) == (count, positions + 1), "gate_ids shape")
     require(ids.dtype in (torch.int32, torch.int64) and int(ids.min()) >= 0 and int(ids.max()) < vocab,
             "gate_ids dtype or token outside vocabulary")
-    model, dtype = manifest.get("model"), manifest.get("model_dtype")
-    teacher = {"manifest_path": str(manifest_path), "manifest_sha256": identity,
-               "model_sha256": manifest.get("model_sha256"), "vocab_size": vocab, "windows": []}
-    if model is None or dtype is None:
-        # The celestia index stores the model hash. The capture receipt binds the index digest to the model dtype.
-        companion = manifest_path.with_name("teacher_receipt.json")
-        capture, capture_sha = json_identity(companion)
-        for key, expected in (("teacher_logits_index_sha256", identity), ("gate_ids_sha256", digest),
-                              ("model_sha256", manifest["model_sha256"])):
-            require(capture.get(key) == expected, f"teacher receipt identity: {key}")
-        model, dtype = capture["model"], capture["engine"]["dtype"]
-        teacher.update(capture_receipt_path=str(companion), capture_receipt_sha256=capture_sha)
     require(isinstance(model, str) and model and dtype in ("bfloat16", "bf16"), "BF16 teacher model and dtype")
     teacher.update(model=model, dtype=dtype)
     gate = {"path": str(gate_path), "sha256": digest, "windows": count, "rows": positions + 1}

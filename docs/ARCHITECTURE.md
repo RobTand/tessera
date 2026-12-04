@@ -10128,6 +10128,7 @@ fail-closed behaviours, both deliberate, and neither one a silent pass.
 
 `tools/tessera_served_kl.py` scores eager RDNA batch forwards against FP64
 log-probabilities from a BF16 teacher. Row j predicts prompt token j+1.
+The teacher manifest or its digest-bound capture receipt supplies the gate and model hashes.
 The scorer projects all scored rows together. Each target's FP32 logprob
 must agree with vLLM's prompt logprob. The scorer projects the final row
 alone and requires agreement with the greedy sampler.
