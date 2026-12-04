@@ -14659,6 +14659,7 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
+        "//src/tessera:e4m3_operands",
         "//src/tessera:multi_term_nvfp4",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/nvfp4_quant",

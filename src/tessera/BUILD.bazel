@@ -2233,6 +2233,7 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
+        ":e4m3_operands",
         ":serving/__init__",
         ":serving/backend",
         ":serving/ext",
