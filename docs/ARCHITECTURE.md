@@ -12104,7 +12104,10 @@ The device screen checks the current BF16 decoder and exact native launch pair.
 Its bitwise, finite-value, derived-bound and changed-input graph checks remain mandatory.
 
 The constructor census records stock and selected views separately.
-Only actual get_quant_method calls establish an offered selected route.
+The census accepts a checkpoint's quantization configuration through `--selection-json`.
+Its standalone receipt records live dense and routed targets.
+The census lists calls on removed modules separately.
+The receipt records the trust setting, language scope, and available runtime revisions.
 A meta census proves construction, not a loaded forward or CUDA graph execution.
 The current CPU sparse backend cannot construct the full GLM model.
 That refusal does not qualify a GPU route or permit a substitute backend.

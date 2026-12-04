@@ -93,9 +93,8 @@ def test_input_width_variants_do_not_hide_offers_but_missing_offers_do(monkeypat
         model = Model([
             Linear(4, "model.layers.0.self_attn.o_proj", True),
             Linear(8, "model.layers.1.self_attn.o_proj", second_offered)])
-        asked = [(layer.prefix, type(layer).__name__) for layer in model
-                 if layer.quant_config is not None]
-        rows = census.census(model, SimpleNamespace(asked=asked, asked_layers={}))
+        calls = [(layer.prefix, layer) for layer in model if layer.quant_config is not None]
+        rows = census.census(model, SimpleNamespace(calls=calls))
         entry = construction_entry_from_receipt({**baseline, **rows})
         expected = "offered" if second_offered else "disagreement"
         for layer in model:

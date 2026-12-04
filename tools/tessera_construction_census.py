@@ -54,6 +54,7 @@ import collections
 import dataclasses
 import json
 import os
+from pathlib import Path
 import platform
 import re
 import subprocess
@@ -61,7 +62,6 @@ import sys
 import time
 
 if __name__ == "__main__" and not __package__:
-    from pathlib import Path
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tools.projection_construction import _checkpoint_name, _free_port, _set_default_torch_dtype
 
@@ -152,6 +152,22 @@ def _weights_mapper_table(model_class) -> "dict | None":
     return table
 
 
+class ObservedCalls:
+    """Keep the module object so the final walk can identify removed modules."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.calls = []
+
+    def get_quant_method(self, layer, prefix):
+        self.calls.append((prefix, layer))
+        return super().get_quant_method(layer, prefix)
+
+    @property
+    def asked(self):
+        return [(prefix, type(layer).__name__) for prefix, layer in self.calls]
+
+
 def _probe_config_class():
     """A ``QuantizationConfig`` that records what it is asked about.
 
@@ -169,11 +185,6 @@ def _probe_config_class():
 
     class ProbeConfig(QuantizationConfig):
         """Records every prefix vLLM offers a quant config, and answers BF16."""
-
-        def __init__(self) -> None:
-            super().__init__()
-            self.asked: list[tuple[str, str]] = []
-            self.asked_layers = {}
 
         @classmethod
         def get_name(cls) -> str:
@@ -196,16 +207,18 @@ def _probe_config_class():
             return cls()
 
         def get_quant_method(self, layer, prefix: str):
-            self.asked.append((prefix, type(layer).__name__))
-            self.asked_layers[prefix] = layer
             if isinstance(layer, LinearBase):
                 return UnquantizedLinearMethod()
             return None
 
-    return ProbeConfig
+    class ObservedProbe(ObservedCalls, ProbeConfig):
+        pass
+
+    return ObservedProbe
 
 
-def build_model(model_path: str, device: str, max_model_len: int, *, quant_config=None):
+def build_model(model_path: str, device: str, max_model_len: int, *, quant_config=None,
+                trust_remote_code=True, language_model_only=False):
     """Construct through the stock loader, with a probe or explicit quant config."""
     import torch
     from vllm.config import set_current_vllm_config
@@ -217,7 +230,8 @@ def build_model(model_path: str, device: str, max_model_len: int, *, quant_confi
 
     engine_args = EngineArgs(
         model=model_path, load_format="dummy", enforce_eager=True,
-        max_model_len=max_model_len, trust_remote_code=True,
+        max_model_len=max_model_len, trust_remote_code=trust_remote_code,
+        **({"language_model_only": True} if language_model_only else {}),
         enable_prefix_caching=False,
         # A census is about module NAMES, and TP would cut them per rank.
         tensor_parallel_size=1,
@@ -249,21 +263,24 @@ def _output_sizes(module) -> list[int]:
 def census(model, probe) -> dict:
     from vllm.model_executor.layers.linear import LinearBase
 
-    asked = {prefix for prefix, _cls in probe.asked}
+    asked = {(prefix, id(layer)) for prefix, layer in probe.calls}
+    live = {}
     rows: dict[str, dict] = {}
     for name, module in model.named_modules():
+        live[id(module)] = name
         if not isinstance(module, LinearBase):
             continue
         # ``LinearBase`` stores its own prefix; prefer it, because a module can
         # be built under a name its parent does not hold it at.
         prefix = getattr(module, "prefix", "") or name
+        offered = (prefix, id(module)) in asked
         key = normalise(prefix)
         row = rows.setdefault(key, {
             "prefix_pattern": key,
             "class": type(module).__name__,
             "quant_method": type(module.quant_method).__name__,
             "quant_config_is_none": module.quant_config is None,
-            "offered_to_quant_config": prefix in asked,
+            "offered_to_quant_config": offered,
             # The runtime's output partition list -- ``ColumnParallelLinear.
             # output_sizes`` (a merged/QKV Linear's per-member sizes; one
             # entry for a plain column cut) and ``[output_size]`` for a
@@ -294,7 +311,7 @@ def census(model, probe) -> dict:
             "output_sizes": _output_sizes(module),
             "replicated_shard_ids": sorted(int(i) for i in getattr(module, "replicated_shard_ids", ())),
             "quant_config_is_none": module.quant_config is None,
-            "offered_to_quant_config": prefix in asked,
+            "offered_to_quant_config": offered,
             "class_module": type(module).__module__,
             "quant_method_class": type(module.quant_method).__module__ + "." + type(module.quant_method).__qualname__,
             "tp_size": getattr(module, "tp_size", None),
@@ -307,7 +324,7 @@ def census(model, probe) -> dict:
         # A pattern whose members disagree is a real fact, not a bug in the
         # census: record the disagreement rather than letting the last one win.
         for field, value in (("quant_config_is_none", module.quant_config is None),
-                             ("offered_to_quant_config", prefix in asked),
+                             ("offered_to_quant_config", offered),
                              ("quant_method", type(module.quant_method).__name__),
                              ("output_sizes", _output_sizes(module)),
                              ("class", type(module).__name__),
@@ -318,19 +335,25 @@ def census(model, probe) -> dict:
     for row in rows.values():
         row["layers"] = sorted(row["layers"])
         row["input_sizes"] = sorted(row["input_sizes"])
-    # Every prefix the probe WAS asked about that is not a LinearBase -- the
-    # MoE modules, the LM head -- so a reader can tell "not a Linear" from
-    # "never offered".
-    non_linear = sorted({(normalise(p), c) for p, c in probe.asked
-                         if normalise(p) not in rows})
+    non_linear = collections.defaultdict(list)
+    removed = []
+    for prefix, layer in probe.calls:
+        cls = type(layer).__name__
+        if id(layer) not in live:
+            removed.append((prefix, cls))
+        elif not isinstance(layer, LinearBase):
+            params = dict(layer.named_parameters(recurse=False))
+            method = getattr(layer, "quant_method", None)
+            non_linear[normalise(prefix), cls].append({
+                "prefix": prefix, "module_name": live[id(layer)], "class_module": type(layer).__module__,
+                "quant_method_class": type(method).__module__ + "." + type(method).__qualname__ if method is not None else None,
+                "parameter_shapes": {name: list(value.shape) for name, value in params.items()},
+                "parameter_dtypes": {name: str(value.dtype) for name, value in params.items()}})
     return {
         "linears": [rows[k] for k in sorted(rows)],
-        "offered_non_linear": [{"prefix_pattern": p, "class": c, "instances": [
-            {"prefix": prefix, "class_module": type(layer).__module__,
-             "parameter_shapes": {name: list(value.shape) for name, value in layer.named_parameters(recurse=False)},
-             "parameter_dtypes": {name: str(value.dtype) for name, value in layer.named_parameters(recurse=False)}}
-            for prefix, layer in probe.asked_layers.items()
-            if normalise(prefix) == p and type(layer).__name__ == c]} for p, c in non_linear],
+        "offered_non_linear": [{"prefix_pattern": p, "class": c, "instances": instances}
+                               for (p, c), instances in sorted(non_linear.items())],
+        "removed_quant_config_calls": removed,
     }
 
 
@@ -348,7 +371,26 @@ def _supports_quant(model_class) -> bool:
     return issubclass(model_class, SupportsQuant)
 
 
-def runtime_stamp(runtime_image: str) -> dict:
+def _package_commit(package, dist_name):
+    """Read the revision from the imported checkout or its Git installation."""
+    from importlib.metadata import distributions
+    filename = getattr(package, "__file__", None)
+    if not filename:
+        return None
+    holder = Path(filename).resolve().parent.parent
+    root = holder.parent if holder.name == "src" else holder
+    if (root / ".git").exists():
+        result = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, text=True)
+        if result.returncode == 0:
+            return result.stdout.strip()
+    for dist in distributions(name=dist_name, path=[str(holder)]):
+        vcs = json.loads(dist.read_text("direct_url.json") or "{}").get("vcs_info", {})
+        if vcs.get("vcs") == "git":
+            return vcs.get("commit_id")
+    return None
+
+
+def runtime_stamp(runtime_image: str, *, vllm_commit=None, kernel_build=None, tessera_commit=None) -> dict:
     """The runtime this receipt is scoped to, from the launcher's declaration.
 
     The image is a join key: ``construction_entry`` scopes every eligibility
@@ -369,6 +411,7 @@ def runtime_stamp(runtime_image: str) -> dict:
         declaration = declared_reference(runtime_image)
     except RuntimeImageError as exc:
         raise SystemExit(f"--runtime-image {runtime_image}: {exc}") from None
+    import tessera
     record = declaration["record"]
     stamp = {
         "vllm": vllm.__version__,
@@ -382,6 +425,10 @@ def runtime_stamp(runtime_image: str) -> dict:
         stamp["vllm_file"] = vllm.__file__
     except Exception:  # noqa: BLE001
         pass
+    provenance = {"vllm_commit": vllm_commit or _package_commit(vllm, "vllm"),
+                  "kernel_build": kernel_build,
+                  "tessera_commit": tessera_commit or _package_commit(tessera, tessera.DISTRIBUTION)}
+    stamp.update((key, value) for key, value in provenance.items() if value)
     return stamp
 
 
@@ -404,7 +451,6 @@ def model_stamp(vllm_config, model_path: str) -> dict:
 def preflight(model_path: str, runtime_image: str) -> dict:
     """Read actual configuration shapes and producer imports without construction."""
     import hashlib
-    from pathlib import Path
     from tessera.serving import dense_ownership, scheme, weights_mapper
 
     path = Path(model_path) / "config.json"
@@ -536,16 +582,11 @@ def cpu_linear_construction(*, selected=False) -> dict:
 def _observed_config_class():
     from tessera.serving.config import TesseraConfig
 
-    class ObservedTesseraConfig(TesseraConfig):
-        def __init__(self, *args, **kwargs):
-            super().__init__(*args, **kwargs)
-            self.asked = []
-            self.asked_layers = {}
+    from tessera.serving.projection_routes import install
+    install(TesseraConfig)
 
-        def get_quant_method(self, layer, prefix):
-            self.asked.append((prefix, type(layer).__name__))
-            self.asked_layers[prefix] = layer
-            return super().get_quant_method(layer, prefix)
+    class ObservedTesseraConfig(ObservedCalls, TesseraConfig):
+        pass
 
     return ObservedTesseraConfig
 
@@ -554,11 +595,8 @@ def selected_config(baseline_path, model_path, table_path, family):
     """Use the shared source owner and actual constructor partition metadata."""
     import fnmatch
     import importlib
-    from pathlib import Path
     from tessera.metadata import direct_consumer_resident_bytes, fused_module
     from tessera.serving import dense_ownership
-    from tessera.serving.config import TesseraConfig
-    from tessera.serving.projection_routes import install
     from tessera.serving.weights_mapper import module_name_mapper
 
     baseline = json.loads(Path(baseline_path).read_text())
@@ -614,7 +652,6 @@ def selected_config(baseline_path, model_path, table_path, family):
             ignored.add(_checkpoint_name(prefix, mapper))
     if not selected:
         raise ValueError("The selected construction view has no projection target")
-    install(TesseraConfig)
     quant = _observed_config_class()(groups, tuple(sorted(ignored)), {"tp_agnostic": True})
     quant.apply_vllm_mapper(mapper)
     return quant, {"family": family, "targets": selected, "weights_loaded": False,
@@ -623,12 +660,17 @@ def selected_config(baseline_path, model_path, table_path, family):
 
 def construction_views(args):
     """Run each view in a fresh process within one admitted action."""
-    from pathlib import Path
 
     out = Path(args.out)
     baseline = out.with_name(out.stem + "-stock" + out.suffix)
     common = [sys.executable, __file__, args.model, "", "--device", args.device,
               "--runtime-image", args.runtime_image, "--max-model-len", str(args.max_model_len)]
+    common.append("--trust-remote-code" if args.trust_remote_code else "--no-trust-remote-code")
+    if args.language_model_only:
+        common.append("--language-model-only")
+    for key in PROVENANCE_ENV:
+        if value := getattr(args, key):
+            common.extend(["--" + key.replace("_", "-"), value])
     command = list(common)
     command[3] = str(baseline)
     subprocess.run(command, check=True)
@@ -648,6 +690,9 @@ def construction_views(args):
 
 
 
+PROVENANCE_ENV = {"vllm_commit": "VLLM_COMMIT", "kernel_build": "TESSERA_KERNEL_BUILD", "tessera_commit": "TESSERA_GIT"}
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -660,14 +705,22 @@ def main() -> int:
                     help="import producer code and read actual shapes; do not construct a model")
     ap.add_argument("--linear-checks", action="store_true",
                     help="construct actual small vLLM Linears on the CPU in dry-run mode")
-    ap.add_argument("--with-selection", action="store_true", help="record stock, T-8, and T-16 views in fresh processes")
-    ap.add_argument("--selection-from", help="the stock census for an internal selected view")
+    ap.add_argument("--trust-remote-code", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument("--language-model-only", action="store_true")
+    for key, env in PROVENANCE_ENV.items():
+        ap.add_argument("--" + key.replace("_", "-"), default=os.environ.get(env))
+    views = ap.add_mutually_exclusive_group()
+    views.add_argument("--selection-json", help="construct one selected census using a Tessera quantization_config JSON file")
+    views.add_argument("--with-selection", action="store_true", help="record stock, T-8, and T-16 views in fresh processes")
+    views.add_argument("--selection-from", help="the stock census for an internal selected view")
     ap.add_argument("--module-table", help="the fixed attention projection contract")
     ap.add_argument("--selected-family", choices=("TESSERA_FP8", "TESSERA_BF16"), default="TESSERA_FP8")
     ap.add_argument("--runtime-image", required=True,
                     help="the image this census is scoped to; must equal the reference the "
                          "launcher (experiments/tessera_plugin_run.sh) declared for this container")
     args = ap.parse_args()
+    if args.selection_json and args.dry_run:
+        ap.error("--selection-json requires model construction")
     if args.linear_checks and not args.dry_run:
         ap.error("--linear-checks requires --dry-run")
     if (args.with_selection or args.selection_from) and not args.module_table:
@@ -697,29 +750,45 @@ def main() -> int:
         return construction_views(args)
     # Refuse BEFORE constructing the model: a receipt scoped to nothing is
     # not worth the build.
-    stamp = runtime_stamp(args.runtime_image)
+    stamp = runtime_stamp(args.runtime_image, **{key: getattr(args, key) for key in PROVENANCE_ENV})
 
     started = time.time()
     selection = None
     quant = None
     if args.selection_from:
         quant, selection = selected_config(args.selection_from, args.model, args.module_table, args.selected_family)
+    elif args.selection_json:
+        declaration = json.loads(Path(args.selection_json).read_text())
+        quant = _observed_config_class().from_config(declaration)
+        selection = {"quantization_config": declaration}
     try:
-        model, probe, vllm_config = build_model(args.model, args.device, args.max_model_len, quant_config=quant)
+        model, probe, vllm_config = build_model(
+            args.model, args.device, args.max_model_len, quant_config=quant,
+            trust_remote_code=args.trust_remote_code, language_model_only=args.language_model_only)
+        body = census(model, probe)
+        if selection is not None:
+            if args.selection_json:
+                selection["targets"] = sorted(quant.target_scheme)
+            called = {item["prefix"] for row in body["linears"] for item in row["instances"]
+                      if item["offered_to_quant_config"]}
+            called.update(item["prefix"] for row in body["offered_non_linear"] for item in row["instances"])
+            selection["missing_calls"] = sorted(set(selection["targets"]) - called)
+            if selection["missing_calls"]:
+                raise ValueError(f"Selected targets received no live quantization call: {selection['missing_calls']}")
     except Exception:
         if quant is not None:
             with open(args.out + ".failure", "w") as handle:
                 json.dump({"schema": "tessera.construction-failure.v1", "construction_complete": False,
                            "selection": selection, "quant_config_calls": quant.asked}, handle, indent=1)
         raise
-    body = census(model, probe)
     model_class = type(model)
     receipt = {
         "schema": "tessera.construction-census.v1",
         "taken": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "seconds": round(time.time() - started, 1),
         "runtime": stamp,
-        "model": model_stamp(vllm_config, args.model),
+        "model": {**model_stamp(vllm_config, args.model), "trust_remote_code": args.trust_remote_code,
+                  "language_model_only": args.language_model_only},
         "model_class": f"{model_class.__module__}.{model_class.__name__}",
         "construction_device": args.device,
         # The two tables vLLM hands a quant config so it can match a fused
@@ -742,9 +811,6 @@ def main() -> int:
         "offered": counts.get("offered", 0),
         "never_offered": counts.get("never_offered", 0),
     }
-    if selection is not None:
-        called = {prefix for prefix, _cls in probe.asked}
-        receipt["selection"]["missing_calls"] = sorted(set(selection["targets"]) - called)
     with open(args.out, "w") as handle:
         json.dump(receipt, handle, indent=1, sort_keys=False)
     print(json.dumps(receipt["summary"], indent=1))
@@ -752,8 +818,6 @@ def main() -> int:
         if not row["offered_to_quant_config"]:
             print(f"  NEVER OFFERED  {row['prefix_pattern']}  "
                   f"({row['class']}, layers {row['layers']})")
-    if selection is not None and receipt["selection"]["missing_calls"]:
-        raise RuntimeError("An explicit projection target received no quantization method call")
     return 0
 
 

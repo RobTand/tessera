@@ -2,7 +2,7 @@
 # Take a construction census inside the pinned serving image, from a snapshot
 # of this tree (the snapshot is $PWD).
 #
-# Usage: tools/tessera_construction_census_run.sh <model-or-config-dir> <out-dir> <receipt-name.json> <image>
+# Usage: tools/tessera_construction_census_run.sh <model-or-config-dir> <out-dir> <receipt-name.json> <image> [census arguments...]
 #
 # <image> is the digest reference the receipt is scoped to (an LFM census is
 # taken on the EUGR image the routed_moe cells attest, not on the default
@@ -14,18 +14,22 @@
 # into docs/measurements/construction/ by the caller, then
 # tools/tessera_update_construction_block.py regenerates the contract block.
 set -euo pipefail
+(( $# >= 4 )) || { echo "usage: $0 <model-dir> <out-dir> <receipt.json> <image> [census arguments...]" >&2; exit 2; }
 model=$1; out=$2; name=$3; image=$4
-[ -n "${image:-}" ] || { echo "usage: $0 <model-dir> <out-dir> <receipt.json> <image@sha256:...>" >&2; exit 2; }
+shift 4
+printf -v command '%q ' python3 tools/tessera_construction_census.py /model "/census/$name" --device meta --runtime-image "$image" "$@"
 export TS="$PWD" IMG="$image"
 export RUNS="${RUNS:-$out/runs}" EXT="${EXT:-$out/ext}"
 mkdir -p "$out" "$EXT"
+printf -v receipt '%q' "/census/$name"
 exec experiments/tessera_plugin_run.sh --network none \
   -v "$model":/model:ro -v "$out":/census \
-  -- "python3 tools/tessera_construction_census.py /model /census/$name --device meta --runtime-image '$image' \
-&& python3 - <<PY
-import json
-d = json.load(open('/census/$name'))
-print('runtime', d['runtime'])
-for r in d['linears']:
-    print(r['prefix_pattern'], r['class'], r.get('output_sizes'))
-PY"
+  -- "$command && python3 - $receipt <<'PYTHON'
+import json, sys
+with open(sys.argv[1]) as handle:
+    data = json.load(handle)
+if 'runtime' in data:
+    print('runtime', data['runtime'])
+for row in data.get('linears', []):
+    print(row['prefix_pattern'], row['class'], row.get('output_sizes'))
+PYTHON"

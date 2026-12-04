@@ -3180,6 +3180,7 @@ ts_py_library(
         "test_secret_scan.py",
         "test_seeded_breaks.py",
         "test_selected_bf16_math.py",
+        "test_selected_construction_census.py",
         "test_selected_window_kernel.py",
         "test_serve_build_identity.py",
         "test_serve_lock.py",
@@ -11787,6 +11788,7 @@ ts_py_library(
         "test_secret_scan.py",
         "test_seeded_breaks.py",
         "test_selected_bf16_math.py",
+        "test_selected_construction_census.py",
         "test_selected_window_kernel.py",
         "test_serve_build_identity.py",
         "test_serve_lock.py",
@@ -22056,6 +22058,49 @@ ts_py_library(
         "//src/tessera:__init__",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/moe_route",
+    ],
+)
+
+ts_py_test(
+    name = "test_selected_construction_census",
+    path = "tests/test_selected_construction_census.py",
+    library = ":test_selected_construction_census_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_selected_construction_census.bytes",
+    path = "tests/test_selected_construction_census.py",
+    library = ":test_selected_construction_census_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_selected_construction_census_lib",
+    srcs = [
+        "test_selected_construction_census.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/config",
+        "//src/tessera:serving/contract",
+        "//src/tessera:serving/moe_route",
+        "//src/tessera:serving/runtime_image",
+        "//src/tessera:serving/scheme",
+        "//tools:__init__",
+        "//tools:tessera_construction_census",
+        "//tools:tessera_update_construction_block",
+        ":serving_dispatch_support",
+        ":serving_moe_dispatch_support",
     ],
 )
 
