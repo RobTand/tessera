@@ -2123,7 +2123,8 @@ __global__ void __launch_bounds__(WORKLIST_THREADS, 1) route_worklist_kernel(
     __syncthreads();
     for (int64_t r = tid; r < P; r += WORKLIST_THREADS) {
         const int64_t e = (int64_t)ids[r];
-        if (e < 0 || e >= E) __trap();   // an expert ID outside [0, E): fail closed before any write
+        if (e < 0 || e >= E) __trap();   // an expert ID outside [0, E): fail closed before any table write
+                                         // (a trap ends the context, so the claims zeroed above are never read)
         atomicAdd(&count[e], 1);
     }
     __syncthreads();
