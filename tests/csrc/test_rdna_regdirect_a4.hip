@@ -368,6 +368,24 @@ __global__ void reference_exp(float* values, float limit) {
     values[bits] = expf(-fminf(__uint_as_float(bits << 16), limit));
 }
 
+// The device scale decode (one v_cvt_f32_fp8 on gfx12) must match the host table for every byte.
+__global__ void scale_decode_all_bytes(uint16_t* bits) { bits[threadIdx.x] = e4m3fn_scale_to_fp16_bits(threadIdx.x); }
+
+static void check_scale_decode() {
+    Buffer<uint16_t> device(std::vector<uint16_t>(256, 0));
+    hipLaunchKernelGGL(scale_decode_all_bytes, dim3(1), dim3(256), 0, nullptr, device.ptr);
+    check(hipGetLastError());
+    auto got = device.read();
+    for (unsigned b = 0; b < 256; ++b) {
+        bool nan = (b & 127) == 127;
+        if (nan ? (got[b] & 0x7fff) <= 0x7c00 : got[b] != tessera::rdna::e4m3fn_to_fp16_bits(b)) {
+            std::fprintf(stderr, "FAIL scale decode byte 0x%02x: got 0x%04x want 0x%04x\n", b, got[b], tessera::rdna::e4m3fn_to_fp16_bits(b));
+            std::exit(1);
+        }
+    }
+    std::printf("scale decode: 256 bytes match, NaN 0x7f -> 0x%04x, 0xff -> 0x%04x\n", got[0x7f], got[0xff]);
+}
+
 static float fp4(unsigned code) {
     constexpr float mag[] = {0, .5, 1, 1.5, 2, 3, 4, 6};
     return code & 8 ? -mag[code & 7] : mag[code & 7];
@@ -1293,6 +1311,7 @@ int main() {
     auto arch = std::string(prop.gcnArchName).substr(0, 7);
     rdna3 = arch == "gfx1151";
     if ((!rdna3 && arch != "gfx1201") || prop.warpSize != 32) return 1;
+    check_scale_decode();
     for (int L : {10, 12, 14}) for (int M : {64, 128}) {
         LaunchShape s;
         check(device_shape(0, L, 1, 4096, M, 1, 1, 256, 0, false, s));
