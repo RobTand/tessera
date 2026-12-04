@@ -1274,7 +1274,7 @@ def test_dense_random_mixes_inside_every_pair_decode_exactly(family, r):
 #: The E4M3 libraries: their dense launch takes a module's roles and reduces a
 #: K split in-kernel (``dense_forward_roles``).  The value library keeps one
 #: launch per role and the reduce launch.
-E4M3_LIBRARY_IDS = ["e4m3", "e4m3mma"]
+E4M3_LIBRARY_IDS = [lib for lib in LIBRARY_IDS if lib != "value"]
 #: 512 columns: 16 K chunks, so a fixup split may be 1 .. 5 (``dense_fixup_split_max``),
 #: and S = 5 leaves items of three chunks, the fewest the pipeline allows.
 WIDE_COLS = 512
@@ -1487,3 +1487,60 @@ def test_a_split_that_leaves_an_item_fewer_than_three_chunks_is_refused_by_the_f
     past = _roles_out([role], xq, a)
     _force_split(monkeypatch, s - 1)
     assert torch.equal(past, _roles_out([role], xq, a)), family
+
+
+@cuda
+@pytest.mark.parametrize("k_split", [1, 2], ids=["unsplit", "split"])
+@pytest.mark.parametrize("family,two_term",
+                         [(lib, False) for lib in LIBRARY_IDS] + [(lib, True) for lib in E4M3_LIBRARY_IDS],
+                         indirect=["family"], ids=lambda v: {False: "T1", True: "T2"}.get(v, v))
+def test_dense_l2_groups_match_cache_sized_row_batches(family, two_term, k_split, monkeypatch):
+    """Compare full launches with fit-path launches at the same split and width."""
+    k = 7168
+    ns = (132,) if family == "value" else (132, 12)
+    quantizer = None if two_term else "native"
+    roles = [rf.prepare_dense_role(_role(family, rows=n, cols=k, seed=n, quantizer=quantizer)[1], two_term=two_term)
+             for n in ns]
+    lib = rf._ext(roles[0].library)
+    _force_split(monkeypatch, k_split)
+    monkeypatch.setenv(rf.ENV_WIDE, "0")
+    logical_rows = rf.BM_T2 if two_term else rf.BM
+    cache = torch.cuda.get_device_properties(roles[0].words.device).L2_cache_size
+    weight_bytes = rf.BN * roles[0].tile_words * 4 // 512
+    row_bytes = k if family == "e4m3" and not two_term else 2 * k
+    fit_rows = (cache - weight_bytes) // row_bytes
+    batch = min(512, fit_rows)
+    assert batch > 0
+    overflow = 1 << fit_rows.bit_length()
+    group_rows = lib.dense_sb_group_size(overflow, logical_rows, row_bytes, weight_bytes, cache) * logical_rows
+    whole_groups = -(-overflow // group_rows) * group_rows
+
+    def forward(x, scale):
+        if family == "value":
+            return _fused(roles[0], x, None)
+        if not two_term:
+            return _roles_out(roles, x, scale)
+        out = scale.new_empty((x.size(1), sum(ns)), dtype=torch.bfloat16)
+        rf.dense_forward_roles_t2(roles, x, scale, out)
+        return out
+
+    for m in (batch, overflow, whole_groups, whole_groups + logical_rows):
+        nsb = -(-m // logical_rows)
+        group = lib.dense_sb_group_size(m, logical_rows, row_bytes, weight_bytes, cache)
+        if m * row_bytes + weight_bytes <= cache:
+            assert group == nsb
+        else:
+            assert 0 < group < nsb
+            if cache == 24 << 20:
+                assert group == (13 if family == "value" else 27)
+        x = torch.randn((m, k), generator=torch.Generator().manual_seed(m)).bfloat16().cuda()
+        scale = None
+        if two_term:
+            x, scale = rf.quantize_e4m3_two_term_packed(x, library=roles[0].library)
+        elif family == "e4m3":
+            x, scale = _quant(x)
+            scale = scale.reshape(-1)
+        full = forward(x, scale)
+        pieces = [forward(part.contiguous(), scale[..., i:i + batch].contiguous() if scale is not None else None)
+                  for i, part in zip(range(0, m, batch), x.split(batch, dim=-2))]
+        assert torch.equal(full.view(torch.int16), torch.cat(pieces).view(torch.int16)), (m, group, nsb)
