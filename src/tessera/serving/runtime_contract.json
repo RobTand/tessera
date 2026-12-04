@@ -1,6 +1,6 @@
 {
  "schema": "tessera.runtime-contract.v1",
- "contract_version": 77,
+ "contract_version": 78,
  "quant_method": {
   "canonical": "tessera",
   "accepted": [
@@ -1162,6 +1162,13 @@
       "bf16_unquantized"
      ]
     },
+    "arithmetic_identities": {
+     "TESSERA_E2M1_K2": [
+      "sm_121.mma.mxf4nvf4.v1"
+     ],
+     "TESSERA_E4M3_K1": [],
+     "TESSERA_BF16_K1": []
+    },
     "executes": {
      "TESSERA_E2M1_K2": "e2m1_group16_ue4m3_static",
      "TESSERA_E4M3_K1": "fp8_per_token_dynamic",
@@ -1181,6 +1188,13 @@
       "bf16_unquantized"
      ]
     },
+    "arithmetic_identities": {
+     "TESSERA_E2M1_K2": [],
+     "TESSERA_E4M3_K1": [],
+     "TESSERA_BF16_K1": [
+      "gfx1151.wmma.ones_complement.v1:bf16"
+     ]
+    },
     "executes": {
      "TESSERA_E2M1_K2": null,
      "TESSERA_E4M3_K1": null,
@@ -1198,6 +1212,13 @@
      "TESSERA_E4M3_K1": [],
      "TESSERA_BF16_K1": [
       "bf16_unquantized"
+     ]
+    },
+    "arithmetic_identities": {
+     "TESSERA_E2M1_K2": [],
+     "TESSERA_E4M3_K1": [],
+     "TESSERA_BF16_K1": [
+      "gfx1201.wmma.rne.v1:bf16"
      ]
     },
     "executes": {
@@ -5350,6 +5371,11 @@
   }
  },
  "changelog": [
+  {
+   "contract_version": 78,
+   "date": "2026-12-04",
+   "change": "Issue #1841 (Option A). Add per-(platform, family) arithmetic_identities validated against tessera.fp4_arithmetic.ARITHMETIC_MODELS (NVIDIA sm_121.mma.mxf4nvf4.v1; AMD gfx1201.wmma.rne.v1 and gfx1151.wmma.ones_complement.v1 per-instruction WMMA models) and require explicit arithmetic_identity plus verified evidence.arithmetic.silicon_receipt before minting any non-sm_121 cell. Additive under tessera.lane-eligibility.v12; no existing cell, pin, default or served byte moves."
+  },
   {
    "contract_version": 77,
    "date": "2026-12-03",

@@ -1,7 +1,7 @@
 """Check a Wave32 code object and measure its arithmetic on the selected RDNA device."""
 import argparse
 from hashlib import sha256
-from itertools import groupby, permutations, product
+from itertools import groupby, product
 import importlib.util
 import json
 import math
@@ -11,18 +11,30 @@ import re
 import shutil
 import struct
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 
-ARCHES = ("gfx1151", "gfx1201")
-SCHEMA = "tessera.rdna-wmma-arith-receipt.v1"
-RNE_BITS = [0x4b800000, 0x4b800002, 0xcb800000, 0xcb800002]
-STRIX_TIES = [0x4b800000, 0x4b800002, 0xcb800000, 0xcb800001]
-# Positive factors at K=0 and the K index of the negative product.
-BIAS_CASES = ((1, 1, 1), (1, 1, 15), (2, 2, 1), (4, 4, 1), (36, 1, 1), (6, 6, 1))
-MODELS = {"gfx1201": "gfx1201.wmma.rne.v1", "gfx1151": "gfx1151.wmma.ones_complement.v1"}
-OPCODE = "v_wmma_f32_16x16x16_"
-TRIPLES = tuple(permutations(range(16), 3))
-EPS = (-10, -14, -18)
+_SRC_ROOT = Path(__file__).resolve().parents[2] / "src"
+if str(_SRC_ROOT) not in sys.path and _SRC_ROOT.is_dir():
+    sys.path.insert(0, str(_SRC_ROOT))
+
+from tessera.arithmetic_models import (
+    RDNA_ARCHES as ARCHES,
+    RDNA_BIAS_CASES as BIAS_CASES,
+    RDNA_CANCELLATION_EXPONENTS as EPS,
+    RDNA_OPCODE_PREFIX as OPCODE,
+    RDNA_RECEIPT_MODELS as MODELS,
+    RDNA_RNE_BITS,
+    RDNA_STRIX_TIES,
+    RDNA_TRIPLES as TRIPLES,
+    RDNA_WMMA_RECEIPT_SCHEMA as SCHEMA,
+    rdna_expected_kernels as kernels,
+    rdna_strix_residuals as strix_residuals,
+    validate_rdna_wmma_receipt as validate,
+)
+
+RNE_BITS = list(RDNA_RNE_BITS)
+STRIX_TIES = list(RDNA_STRIX_TIES)
 ATOM = struct.Struct("<16H16Hf")
 RESULT = struct.Struct("<II")
 
@@ -30,15 +42,6 @@ RESULT = struct.Struct("<II")
 def require(ok, field):
     if not ok:
         raise ValueError(f"invalid RDNA arithmetic evidence for {field}")
-
-
-def kernels(arch):
-    ops = {kind: [OPCODE + kind] for kind in ("f16", "bf16", *(("fp8_fp8",) if arch == "gfx1201" else ()))}
-    ops["folded_f16"] = [OPCODE + "f16"]
-    for dtype in ("bf16", "f16"):
-        ops["fp8_" + dtype] = ["load128", "store64"]
-        ops["e2m1_" + dtype] = ["load64", "store16"]
-    return ops
 
 
 def fbits(v):
@@ -124,26 +127,6 @@ def groups(mask):
     return [list(run) for _, run in groupby(range(16), key=counts.__getitem__)]
 
 
-def float_words(words, count, label):
-    require(isinstance(words, list) and len(words) == count and
-            all(type(b) is int and 0 <= b < 2**32 for b in words), label)
-    values = [struct.unpack("<f", struct.pack("<I", b))[0] for b in words]
-    require(all(map(math.isfinite, values)), label + " finite results")
-    return values
-
-
-def strix_residuals(traces):
-    expect = {"a": (.25, 36), **{str(e): (2.**e, 65536) for e in EPS}}
-    require(isinstance(traces, dict) and traces.keys() == expect.keys(), "cancellation traces")
-    peaks = {}
-    for label, (eps, large) in expect.items():
-        vals = float_words(traces[label], len(TRIPLES), label + " triples")
-        peak = max(abs(v - eps) for v in vals)
-        require(peak <= 2.**-22 * (2 * large + eps), f"{label} cancellation residual {peak}")
-        peaks[label] = peak
-    return peaks
-
-
 def summarize(kind, inputs, raw, *, arch):
     require(len(raw) == len(inputs) * RESULT.size, kind + " output bytes")
     out, traces = {}, {}
@@ -193,94 +176,6 @@ def summarize(kind, inputs, raw, *, arch):
         if p == "-10":
             out["k_groups"] = groups(mask)
     return out
-
-
-def validate(receipt, *, arch, mode):
-    """Check the receipt against the requested compile or execution scope."""
-    require(arch in ARCHES and mode in ("compile-only", "live"), "requested scope")
-    live = mode == "live"
-    fields = {"schema", "mode", "arch", "compiler", "code_object_sha256", "source_sha256", "quant_input_types", "kernels"}
-    require(isinstance(receipt, dict) and set(receipt) == fields | ({"device", "probes", "arithmetic_model"} if live else set()), "fields")
-    require((receipt["schema"], receipt["arch"], receipt["mode"]) == (SCHEMA, arch, mode), "scope")
-    require(isinstance(receipt["compiler"], str) and receipt["compiler"].strip(), "compiler")
-    require(isinstance(receipt["code_object_sha256"], str) and re.fullmatch("[0-9a-f]{64}", receipt["code_object_sha256"]), "SHA-256")
-    sources = receipt["source_sha256"]
-    require(isinstance(sources, dict) and set(sources) == {"rdna_wmma.cuh", "rdna_quant.cuh", "test_rdna_wmma_arith.hip"}
-            and all(isinstance(h, str) and re.fullmatch("[0-9a-f]{64}", h) for h in sources.values()), "source SHA-256")
-    require(receipt["quant_input_types"] in (["c10::BFloat16", "c10::Half"], ["hip_bfloat16", "_Float16"]), "quant input types")
-    expected = kernels(arch)
-    require(isinstance(receipt["kernels"], dict) and receipt["kernels"].keys() == expected.keys(), "kernel population")
-    for name, isa in expected.items():
-        row = receipt["kernels"][name]
-        fields = ("vgprs", "sgprs", "private_bytes", "vgpr_spills", "sgpr_spills")
-        wmma = isa[0].startswith(OPCODE)
-        order = {"last_wmma_line", "first_exec_write_line"} if wmma else set()
-        require(isinstance(row, dict) and set(row) == {"isa", *fields} | order, name + " fields")
-        require(row["isa"] == isa, f"{name} ISA, found {row['isa']}, require {isa}")
-        if wmma:
-            last, first = row["last_wmma_line"], row["first_exec_write_line"]
-            require(type(last) is int and last > 0 and (first is None or type(first) is int and first > last),
-                    name + " WMMA instruction order")
-        for field in fields:
-            n = row.get(field)
-            require(type(n) is int and (n > 0 if field in ("vgprs", "sgprs") else n == 0), f"{name} {field}={n}")
-    if not live:
-        return
-    device, probes = receipt["device"], receipt["probes"]
-    require(isinstance(device, dict) and device.get("arch") == arch and device.get("wave_size") == 32
-            and isinstance(device.get("name"), str) and device["name"].strip(), "live device")
-    require(receipt["arithmetic_model"] == MODELS[arch], "arithmetic model for " + arch)
-    native = {k for k, ops in expected.items() if ops[0].startswith(OPCODE)}
-    require(isinstance(probes, dict) and set(probes) == native, "probes")
-    fold = probes["folded_f16"]
-    require(isinstance(fold, dict) and fold.get("positive_wmma_exact") == 1764 and fold.get("nan_cases") == 32,
-            "folded positive products and NaNs")
-    for prefix, total in (("unsigned", 2032), ("signed", 4064)):
-        n = fold.get(prefix + "_wmma_exact")
-        require(fold.get(prefix + "_conversion_exact") == total and type(n) is int and
-                (n == total if arch == "gfx1201" else (882 if prefix == "unsigned" else 1764) <= n <= total),
-                "folded_f16 " + prefix)
-    for kind in native - {"folded_f16"}:
-        p = probes[kind]
-        require(isinstance(p, dict), kind)
-        require(p.get("dot_cancel_inputs") == [list(case) for case in BIAS_CASES], kind + " dot cancellation inputs")
-        dot_bits, c_bits = [], []
-        for a, b, j in BIAS_CASES:
-            exponent = math.floor(math.log2(abs(a))) + math.floor(math.log2(abs(b)))
-            dot_bits.append(fbits(-2.**(exponent - 24)) if arch == "gfx1151" else 0)
-            if j == 1:
-                c_bits.append(fbits(2.**(exponent - 23)) if arch == "gfx1151" else 0)
-        require(p.get("dot_cancel_f32_bits") == dot_bits, kind + " dot cancellation")
-        require(p.get("accumulator_cancel_f32_bits") == c_bits, kind + " C cancellation")
-        if arch == "gfx1151":
-            float_words(p.get("rounding_f32_bits"), 4, kind + " rounding")
-            require(p.get("rounding_mode") == "asymmetric" and p["rounding_f32_bits"] == STRIX_TIES,
-                    kind + " asymmetric ties")
-            for gap, value in enumerate(float_words(p.get("alignment_f32_bits"), 35, kind + " alignment")):
-                eps = 2.**(16-gap)
-                require(abs(value - eps) <= 2.**-22 * (2*65536 + eps), f"{kind} alignment gap {gap}")
-            traces = p.get("cancellation_f32_bits")
-            peaks = strix_residuals(traces)
-            require(p.get("max_abs_residual") == peaks, kind + " maximum residual")
-            for triple, word in (((0, 1, 2), 0x3e7fff82), ((0, 15, 8), 0x3e7fff80)):
-                require(traces["a"][TRIPLES.index(triple)] == word, f"{kind} cancellation A {triple}")
-            continue
-        require(p.get("rounding_mode") == "rne" and p.get("rounding_f32_bits") == RNE_BITS, kind + " RNE")
-        require(p.get("alignment_bits") == 25 and p.get("retained_gaps") == list(range(25))
-                and p.get("lost_gaps") == list(range(25, 35)), kind + " alignment")
-        width = 8 if kind == "fp8_fp8" else 4
-        require(p.get("k_groups") == [list(range(i, i + width)) for i in range(0, 16, width)], kind + " K groups")
-        require(p.get("cancellation_a_exact") == len(TRIPLES), kind + " cancellation A")
-        mask = sum(1 << n for n, (i, j, k) in enumerate(TRIPLES) if k // width > max(i, j) // width)
-        want = dict(exact=mask.bit_count(), mask=mask.to_bytes(420, "little").hex())
-        require(p.get("cancellation_b") == {str(e): want for e in EPS}, kind + " cancellation B")
-    if "fp8_fp8" not in native:
-        return
-    p = probes["fp8_fp8"]
-    require((p.get("subnormal_pairs_exact"), p.get("subnormal_controls_exact"), p.get("negative_zero_exact"))
-            == (196, 56, 508), "FP8 subnormals and signed zero")
-    nans = p.get("nan_f32_bits")
-    require(isinstance(nans, list) and len(nans) == 8 and all(map(quiet_nan, nans)), "FP8 quiet NaNs")
 
 
 def inspect(arch, notes, disassembly):
