@@ -415,3 +415,53 @@ def test_export_writes_one_rung_per_partition(tmp_path, monkeypatch):
     assert scheme["roles"] == [[f"gate_proj.{i}", 32] for i in range(3)] + [["up_proj", 32]]
     manifest = json.loads((out / "tessera_serving_manifest.json").read_text())
     assert manifest["modules"][target]["q256"] == declared["role_q256"]
+
+
+def test_qwen4_dense_export_preserves_source_order_and_indexer(tmp_path, monkeypatch):
+    import torch
+    from export_serving_support import _write, written_scheme
+
+    layer = "model.language_model.layers.1."
+    arch = "Qwen4MoeForConditionalGeneration"
+    groups = {
+        "linear_attn.in_proj_qkvz": (["in_proj_qkv", "in_proj_z"], [32, 32, 64, 64], [128, 64]),
+        "linear_attn.in_proj_ba": (["in_proj_b", "in_proj_a"], [32, 32], [32, 32]),
+        "ple.kv_proj": (["key_proj", "value_proj"], [128, 32], [128, 32]),
+        "self_attn.qkv_proj": (["q_proj", "k_proj", "v_proj"], [128, 32, 32], [128, 32, 32]),
+        "mlp.shared_expert.gate_up_proj": (["gate_proj", "up_proj"], [32, 32], [32, 32]),
+        "mlp.shared_expert.down_proj": (["down_proj"], [32], [32]),
+        "self_attn.o_proj": (["o_proj"], [32], [32]),
+        "linear_attn.out_proj": (["out_proj"], [32], [32]),
+    }
+    indexer = layer + "self_attn.indexer.index_qk_proj"
+    tensors = {indexer + ".weight": torch.arange(2048).reshape(64, 32).bfloat16()}
+    plan = {indexer + ".weight": "PASSTHROUGH"}
+    sizes = {}
+    for owner, (members, partitions, rows) in groups.items():
+        sizes["language_model.model.layers.*." + owner] = partitions
+        prefix = layer + owner.rsplit(".", 1)[0] + "."
+        for i, (member, count) in enumerate(zip(members, rows)):
+            name = prefix + member + ".weight"
+            tensors[name] = torch.full((count, 32), i + 1, dtype=torch.bfloat16)
+            plan[name] = {"grid": "BF16", "q256": 896 if member == "in_proj_z" else 1024}
+    config = {"architectures": [arch], "hidden_size": 32, "model_type": "qwen4_moe"}
+    src = _write(tmp_path, tensors, config)
+    entry = {"architecture": arch, "supports_quant": False, "runtime": {"image": "fixture"}, "model": config,
+             "hf_to_vllm_mapper_unstacked": {"orig_to_new_prefix": {"model.language_model.": "language_model.model."}},
+             "output_sizes": sizes, "offered": list(sizes), "never_offered": [], "offered_non_linear": []}
+    monkeypatch.setattr(exporter, "construction_entry", lambda architectures: entry)
+    path = tmp_path / "plan.json"
+    path.write_text(json.dumps(plan))
+    out = tmp_path / "out"
+    monkeypatch.setattr("sys.argv", ["export", str(src), str(out), "--plan-json", str(path), "--device", "cpu"])
+    exporter.main()
+    for owner, (members, partitions, _) in groups.items():
+        scheme = written_scheme(out, layer + owner)
+        roles = members
+        if owner == "linear_attn.in_proj_qkvz":
+            roles = ["in_proj_qkv.0", "in_proj_qkv.1", "in_proj_qkv.2", "in_proj_z"]
+            assert scheme["q256"] == [1024, 1024, 1024, 896]
+        assert scheme["roles"] == [list(pair) for pair in zip(roles, partitions)]
+    assert indexer in json.loads((out / "config.json").read_text())["quantization_config"]["ignore"]
+    with safe_open(str(out / "model.safetensors"), framework="pt") as handle:
+        assert torch.equal(handle.get_tensor(indexer + ".weight"), tensors[indexer + ".weight"])

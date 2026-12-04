@@ -12111,6 +12111,10 @@ Only its explicit stock control casts a derived BF16 tensor.
 The device screen checks the current BF16 decoder and exact native launch pair.
 Its bitwise, finite-value, derived-bound and changed-input graph checks remain mandatory.
 
+Qwen4 GDN packs Q, K, V, and Z into one Linear. The first three partitions share one checkpoint tensor.
+GDN packs B before A. PLE packs key before value.
+The shared expert uses the dense gate/up and down owners.
+
 The constructor census records stock and selected views separately.
 The census accepts a checkpoint's quantization configuration through `--selection-json`.
 Its standalone receipt records live dense and routed targets.
