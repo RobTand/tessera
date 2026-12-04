@@ -69,10 +69,19 @@ echo "serving $MODEL via the tessera plugin ($IMAGE, mode=$MODE, port=$PORT)"
 runtime_image_require "$IMAGE" || exit 2
 # One serve at a time on this box: the GPU and host share one 128 GB pool.
 source "$(dirname "$0")/serve_lock.sh"; SERVE_LOCK_OWNER="$0 $ARM"; serve_lock_acquire
-trap serve_lock_release EXIT
+reap_serve() {
+  if [[ -n ${PRISMAQUANT_ROOT:-} ]]; then
+    # Let serve_checkpoint remove its load view before Docker removes the container.
+    docker stop "$NAME" >/dev/null 2>&1 || true
+  fi
+  docker rm -f "$NAME" >/dev/null 2>&1
+}
+trap 'reap_serve || true; serve_lock_release' EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
 # Reaping a stale container of my own happens INSIDE the lock: outside it, a
 # `docker rm -f` races a serve another worker is starting under the same GPU.
-docker rm -f "$NAME" >/dev/null 2>&1 || true
+reap_serve || true
 # ONE compile cache across every arm, deliberately: resident-after-streamed in
 # one cache is the regression test for the compile-cache identity key (the mode
 # is folded into additional_config by tessera.serving.compile_identity).
@@ -108,7 +117,7 @@ for i in $(seq 1 240); do
   if curl -sf "http://127.0.0.1:${PORT}/v1/models" >/dev/null 2>&1; then echo "  up after ${i}0s"; break; fi
   if ! docker ps -q -f name="$NAME" | grep -q .; then
     docker logs "$NAME" > "$LOG" 2>&1 || true
-    echo "serve died; log at $LOG"; tail -40 "$LOG"; docker rm -f "$NAME" >/dev/null 2>&1; exit 1
+    echo "serve died; log at $LOG"; tail -40 "$LOG"; exit 1
   fi
   sleep 10
 done
@@ -118,7 +127,7 @@ done
 source "$(dirname "$0")/serve_metrics.sh"
 if ! serve_require_no_spec_decode "$PORT" "$RUNS/metrics_$ARM.txt"; then
   docker logs "$NAME" > "$LOG" 2>&1 || true
-  docker rm -f "$NAME" >/dev/null; exit 2
+  exit 2
 fi
 # greedy smoke first: the answer to the other arms' prompt
 curl -s "http://127.0.0.1:${PORT}/v1/completions" -H 'content-type: application/json' \
@@ -126,11 +135,12 @@ curl -s "http://127.0.0.1:${PORT}/v1/completions" -H 'content-type: application/
 if ! $PY /home/rob/dq-runs/kl_tool.py dump --model kl-target --out "$DUMP" --url "http://127.0.0.1:${PORT}/v1/completions" \
   --top-k "${TESSERA_KL_TOPK:-1024}" \
   --corpus-contract "$CORPUS" --role student --artifact-path "$MODEL"; then
-  docker logs "$NAME" > "$LOG" 2>&1 || true; docker rm -f "$NAME" >/dev/null 2>&1
+  docker logs "$NAME" > "$LOG" 2>&1 || true
   echo "dump FAILED; serve log at $LOG"; exit 3
 fi
 docker logs "$NAME" > "$LOG" 2>&1 || true
-docker rm -f "$NAME" >/dev/null
+reap_serve
+trap serve_lock_release EXIT
 # After the reap, never before: a stamp that failed first would leave a
 # headless serve holding the GPU.
 build_identity_stamp "$LOG" "${DUMP%.json}.build.json" "$VLLM_CACHE" "$IMAGE" \
