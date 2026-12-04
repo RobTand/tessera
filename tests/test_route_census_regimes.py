@@ -565,3 +565,44 @@ def test_qwen4_tokenizer_and_engram_reach_the_engine(capsys):
             census.parse_args([*argv, value], env=env)
         assert error.value.code == 2
         assert f"--engram-config: {message}" in capsys.readouterr().err
+
+
+def test_census_uses_each_owners_declared_activation_and_launch():
+    from tessera.regdirect_launch import REGDIRECT_T2_PAIR
+    from tessera.serving.dispatch_spec import DENSE_WINDOW_FP8_T2
+    from tessera.serving.scheme import moe_census_symbol_base
+
+    tool = _tool()
+    t1, t2 = "fp8_per_token_dynamic", "e4m3_per_row_unfloored_t2"
+    t1_pair = ("tessera.routed_fused.FusedRoutedWindowMoE.__call__", "native_routed_window_classes_e4m3mma")
+    schemes = {"one": {"structure": "routed_moe", "activation_contract": t1},
+               "two": {"structure": "routed_moe", "activation_contract": t2},
+               "linear": {"activation_contract": t2}}
+    phases = {}
+    for phase, regime in CENSUS_PHASE_REGIMES.items():
+        m = 8 if regime == "batch" else 1
+        phases[phase] = [{k + ".routed_experts": _record(
+            m, kind="moe", symbol=pair[0], decoder=pair[1], contract=operator)
+            for k, pair, operator in (("one", t1_pair, t1), ("two", REGDIRECT_T2_PAIR, t2))}]
+
+        phases[phase][0]["linear"] = _record(
+            m, symbol=DENSE_WINDOW_FP8_T2[0], decoder=DENSE_WINDOW_FP8_T2[1], contract=t2)
+
+    def check():
+        return tool.validate_census_observations(
+            phases_by_rank=phases, identities=[{"rank": 0}], refusals_by_rank=[{}],
+            declared=dict.fromkeys(schemes, "TESSERA_FP8"), declared_rungs=dict.fromkeys(schemes, 1024),
+            module_schemes=schemes, phase_plan=tool.census_phase_plan(), mode="resident", platform="sm_121",
+            runtime_image="example/qwen@sha256:" + "a" * 64, execution_mode="eager", compiled=False,
+            cells=[], contract_for={"TESSERA_FP8": t1},
+            expected=lambda family, regime, kind: tool.expected_pairs(
+                family, regime, kind, compiled=False, platform="sm_121"),
+            symbol_for={}, symbol_base=moe_census_symbol_base, families_by_route=PAYLOAD_FAMILY_BY_ROUTE,
+            policy_prefixes=("TESSERA_FP8:",))["problems"]
+
+    assert check() == []
+    record = next(iter(phases.values()))[0]["two.routed_experts"]
+    record["contract"] = t1
+    assert any("contract=" in p and "two.routed_experts" in p for p in check())
+    record.update(contract=t2, symbol=t1_pair[0], decoder=t1_pair[1])
+    assert any("(symbol, decoder)" in p and "two.routed_experts" in p for p in check())
