@@ -1367,6 +1367,7 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
+        ":e4m3_operands",
         ":errors",
         ":expert_classes",
         ":grammar",
@@ -2153,6 +2154,7 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
+        ":e4m3_operands",
         ":metadata",
         ":serving/__init__",
         ":serving/backend",
