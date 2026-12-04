@@ -972,9 +972,37 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_kernel(const Params p
                                     // (low-rate, high-rate) order -- see col_map
         const int j = tid & 7;      // eight rows (8j..8j+7) within the half
         int last_e = -1;            // the expert whose table(s) shared memory holds
+        if constexpr (!DENSE) {
+            // Routed items are claimed in runs of ceil(N / grid) consecutive
+            // items, N the launch's items from its first (tessera#2412 1b).
+            // Items are expert-contiguous, so a CTA reloads its tables at most
+            // once per expert its run crosses, not at every item.  At decode
+            // the items cost the same, and one run per CTA is the makespan
+            // optimum.  The item-to-output mapping does not change.  Thread 0
+            // keeps the run in claim[1..3]: length, next item, end.
+            if (tid == 0) {
+                const int64_t first = (int64_t)p.item_off[0] * p.n_blocks;
+                const int64_t left = ceil_blocks(total_items - first, gridDim.x);
+                const int64_t run = left > 1 ? left : 1;
+                // The counter ends at most one run past each CTA's last claim.
+                if (first + run * ((total_items - first) / run + 1 + gridDim.x) > (int64_t)INT32_MAX) __trap();
+                claim[1] = (int)run;
+                claim[2] = claim[3] = 0;
+            }
+        }
         for (;;) {
             bar_sync(BAR_PROD, PRODUCER_THREADS);   // every producer is done with the last item's smem
-            if (tid == 0) claim[0] = atomicAdd(p.counter, 1);
+            if (tid == 0) {
+                if constexpr (DENSE) {
+                    claim[0] = atomicAdd(p.counter, 1);
+                } else {
+                    if (claim[2] == claim[3]) {
+                        claim[2] = atomicAdd(p.counter, claim[1]);
+                        claim[3] = claim[2] + claim[1];
+                    }
+                    claim[0] = claim[2]++;
+                }
+            }
             bar_sync(BAR_PROD, PRODUCER_THREADS);
             const int item = claim[0];
             const int slot = item_idx & 1;

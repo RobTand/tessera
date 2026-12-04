@@ -7439,6 +7439,10 @@ All operands share that device. Vector loads and stores require aligned pointers
 Writable buffers must have disjoint contents.
 The work counter must hold all work items and one terminal claim per CUDA block.
 An empty native dense launch makes its terminal claims and omits the split reduction.
+The routed BF16/E4M3 kernel (`routed_fused_kernel`, not DENSE) claims runs of `ceil(N / grid)` consecutive items, N the launch's items from its first (tessera#2412).
+Items are expert-contiguous, so a block reloads its 32-64 KiB tables at most once per expert its run crosses; with one-item claims, 48 blocks changed expert at nearly every claim.
+At decode the items cost the same, and one run per block is the makespan optimum. Each run claim adds one run to the counter, and the kernel traps if the counter could pass int32.
+The item-to-output mapping does not change, so the bits do not depend on the grid: `tests/test_routed_claim_schedule.py` holds grids 1, 3, SMs and 2 x SMs bitwise equal at the LFM2.5 and Qwen4 routed geometries.
 
 The extension and launch rows publish the actual Python entry points.
 Old TCQ cells and T4 attestations remain withdrawn. Contract v68 adds one new IMG-G T4 attestation.
