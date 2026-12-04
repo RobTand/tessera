@@ -26,15 +26,40 @@ def json_identity(path):
     return json.loads(data, object_pairs_hook=unique_json_pairs), hashlib.sha256(data).hexdigest()
 
 
-def weight_shards(checkpoint):
+def checkpoint_snapshot(checkpoint):
+    """Read the metadata and hash the exact files it selects."""
     index = checkpoint / "model.safetensors.index.json"
-    names = {"model.safetensors"}
-    if index.is_file():
-        manifest, _ = json_identity(index)
-        names = set(manifest["weight_map"].values())
-        require(names and all(isinstance(n, str) and Path(n).name == n and n.endswith(".safetensors")
-                              for n in names), "invalid checkpoint weight shard names")
-    return {name: sha256_file(checkpoint / name) for name in sorted(names)}
+    names = ["model.safetensors"]
+    files = {}
+    metadata = {}
+    try:
+        for path in (checkpoint / "config.json", checkpoint / "tessera_serving_manifest.json", index):
+            if path == index and not path.exists():
+                continue
+            try:
+                metadata[path.name], files[path.name] = json_identity(path)
+            except ValueError as exc:
+                raise ValueError(f"invalid checkpoint file: {path.name}: {exc}") from exc
+        if index.name in metadata:
+            mapping = metadata[index.name].get("weight_map")
+            require(isinstance(mapping, dict) and mapping, "invalid checkpoint weight map")
+            names = mapping.values()
+            require(all(isinstance(n, str) and Path(n).name == n and n.endswith(".safetensors")
+                        for n in names), "invalid checkpoint weight shard names")
+        shards = {name: sha256_file(checkpoint / name) for name in sorted(set(names))}
+    except FileNotFoundError as exc:
+        raise ValueError(f"missing checkpoint file: {Path(exc.filename).name}") from exc
+    return files, shards, metadata
+
+
+def verify_checkpoint(before, after):
+    files, shards, _ = before
+    current_files, current_shards, _ = after
+    require(shards.keys() == current_shards.keys(), "checkpoint changed across model load: weight shard list")
+    for name in files.keys() | current_files.keys():
+        require(files.get(name) == current_files.get(name), f"checkpoint changed across model load: {name}")
+    for name, digest in shards.items():
+        require(digest == current_shards[name], f"checkpoint changed across model load: {name}")
 
 
 def logprob_atol(dtype, vocab, logp=0.0):

@@ -96,17 +96,19 @@ def capture_window(llm, model, tokens, sampling, teacher):
     return chunks, anchor, alignment
 
 
-def score(args, llm, model, sampling, runtime):
+def score(args, llm, model, sampling, runtime, snapshot):
     kl.require(args.mode == "eager", f"execution_mode {args.mode}, expected eager")
     kl.require(runtime["platform"] == args.platform, f"device platform {runtime['platform']}, expected {args.platform}")
     ids, gate, teacher, records = kl.load_corpus(args.teacher_manifest, args.gate_ids, args.gate_ids_sha256)
     limit = len(ids) if args.max_windows is None else args.max_windows
     kl.require(0 < limit <= len(ids), "max_windows outside gate corpus")
-    manifest, manifest_sha = kl.json_identity(args.checkpoint / "tessera_serving_manifest.json")
-    config, config_sha = kl.json_identity(args.checkpoint / "config.json")
-    kl.require(config["vocab_size"] == teacher["vocab_size"], "checkpoint and teacher vocab_size differ")
-    checkpoint = {"dir": str(args.checkpoint), "config_sha256": config_sha,
-                  "manifest_sha256": manifest_sha, "weight_shards": kl.weight_shards(args.checkpoint)}
+    files, shards, metadata = snapshot
+    manifest = metadata["tessera_serving_manifest.json"]
+    kl.require(metadata["config.json"]["vocab_size"] == teacher["vocab_size"], "checkpoint and teacher vocab_size differ")
+    checkpoint = {"dir": str(args.checkpoint), "config_sha256": files["config.json"],
+                  "manifest_sha256": files["tessera_serving_manifest.json"], "weight_shards": shards}
+    if "model.safetensors.index.json" in files:
+        checkpoint["weight_index_sha256"] = files["model.safetensors.index.json"]
     modules = live_modules(model, manifest)
     routes = {structure: {key: set() for key in ("symbols", "decoders", "platforms", "states")}
               for structure in ("dense", "routed_moe")}
@@ -172,14 +174,16 @@ def main():
                "image": declaration["image"], "image_declaration": declaration["record"],
                "versions": {"torch": torch.__version__, "vllm": vllm.__version__,
                             "hip": torch.version.hip, "python": platform.python_version()}}
+    snapshot = kl.checkpoint_snapshot(args.checkpoint)
     llm = vllm.LLM(model=str(args.checkpoint), dtype="bfloat16", enforce_eager=True, tensor_parallel_size=1,
                    max_model_len=args.max_model_len, max_num_batched_tokens=args.max_model_len, max_num_seqs=1,
                    gpu_memory_utilization=args.gpu_memory_utilization, enable_prefix_caching=False,
                    enable_chunked_prefill=False, distributed_executor_backend="uni", async_scheduling=False)
+    kl.verify_checkpoint(snapshot, kl.checkpoint_snapshot(args.checkpoint))
     sampling = vllm.SamplingParams(max_tokens=1, temperature=0, logprobs=1, prompt_logprobs=1,
                                    detokenize=False, ignore_eos=True)
     model = llm.llm_engine.model_executor.driver_worker.worker.model_runner.model
-    score(args, llm, model, sampling, runtime)
+    score(args, llm, model, sampling, runtime, snapshot)
 
 
 if __name__ == "__main__":

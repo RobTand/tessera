@@ -10135,6 +10135,7 @@ alone and requires agreement with the greedy sampler.
 A `tessera.served-kl/1` receipt records both checks,
 the observed routes, the resident byte audit, the student weight shard hashes,
 and the number of scored windows.
+The scorer hashes the student config, serving manifest, optional weight index, and shards before and after vLLM loads the model.
 
 `kl_tool.py dump` has two regimes and they are two metrics. `--regime
 prefill` is the default and is every served number this repo quoted before
