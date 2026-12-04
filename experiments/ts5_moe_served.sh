@@ -125,7 +125,7 @@ CENSUS_LOCAL=${TESSERA_CENSUS_LOCAL:-/home/rob/tmp/ts5-census}
 mkdir -p "$CENSUS_LOCAL"
 "$HERE/tessera_plugin_run.sh" \
   -e TESSERA_SERVE_MODE="$MODE" \
-  -v /mnt/shared:/mnt/shared -v "$CENSUS_LOCAL":/census -- \
+  -v "$WIRE:$WIRE:ro" -v "$CENSUS_LOCAL":/census -- \
   "python3 tools/tessera_route_census.py '$WIRE' /census/census.json \
      --runtime-image \"\$TESSERA_CENSUS_RUNTIME_IMAGE\" \
      --tessera-commit $COMMIT --gpu-memory-utilization ${CENSUS_MEM_UTIL} \
