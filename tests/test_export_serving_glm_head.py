@@ -408,6 +408,49 @@ def test_partition_refuses_aliases_of_selected_head(tmp_path, monkeypatch, merge
     assert not merged.exists()
 
 
+@pytest.mark.parametrize("merge", [False, True], ids=["validate", "merge"])
+def test_partition_refuses_conflicting_dense_source_tensor(tmp_path, monkeypatch, merge):
+    source = config(64, 16)
+    source["architectures"] = [QWEN4]
+    head = torch.ones(64, 16, dtype=torch.bfloat16)
+    src = _write(tmp_path, {HEAD: head, EMBED: -head}, source)
+    out = run_export(src, monkeypatch, {HEAD: CHOICE}, "--layers", "0", "--partition", "0/1",
+                     "--partition-runtime-image", "test/image@sha256:" + "a" * 64, grid="BF16")
+    validate_serving_part(out, src, partition=(0, 1))
+
+    canonical = RUNTIME_HEAD.removesuffix(".weight")
+    manifest_path = out / "tessera_serving_manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    module = manifest["modules"].pop(canonical)
+    role, = module["roles"]
+    assert role["tensor"] == HEAD
+    role["source_tensor"] = EMBED
+    manifest["modules"]["lm_head"] = module
+    cfg_path = out / "tessera_part_config.json"
+    cfg = json.loads(cfg_path.read_text())
+    group, = cfg["quantization_config"]["config_groups"].values()
+    group["targets"] = ["lm_head"]
+    cfg_path.write_text(json.dumps(cfg))
+
+    shard = out / "model.safetensors"
+    tensors = load_file(str(shard))
+    save_file({HEAD: head, "lm_head.wire_bytes": tensors[canonical + ".wire_bytes"]}, str(shard))
+    manifest["export_partition"]["output_sha256"][shard.name] = sha256_file(shard)
+    manifest_path.write_text(json.dumps(manifest))
+    index_path = out / "model.safetensors.index.json"
+    index = json.loads(index_path.read_text())
+    index["weight_map"] = dict.fromkeys((HEAD, "lm_head.wire_bytes"), shard.name)
+    index_path.write_text(json.dumps(index))
+
+    merged = tmp_path / "merged"
+    with pytest.raises(ValueError, match=r"lm_head\.weight: dense role source_tensor.*embed_tokens\.weight"):
+        if merge:
+            merge_serving_parts([out], merged, src)
+        else:
+            validate_serving_part(out, src, partition=(0, 1))
+    assert not merged.exists()
+
+
 @pytest.mark.parametrize("count", [1, 2], ids=["within-part", "across-parts"])
 def test_part_output_rejects_two_keys_for_one_runtime_parameter(tmp_path, monkeypatch, count):
     source = config(64, 16)
