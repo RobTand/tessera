@@ -30759,7 +30759,6 @@ ts_py_test(
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-        "--deselect=tests/test_vllm_stub_cohort_isolation.py::test_benchmark_import_preserves_the_runtime_bindings[False]",
     ],
     timeout = "moderate",
 )
