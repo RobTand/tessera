@@ -9751,12 +9751,16 @@ Before vLLM loads the model, the census captures the current PrismaQuant
 `model_sha` scope, the canonical `weight_content_sha256` over exact top-level
 safetensors bytes, and the raw `tessera_serving_manifest_sha256`. The census
 validates the manifest structure even with `--no-manifest-lanes`. It resolves
-the source path once and stages regular load files in a private hardlink
-directory on the same file system. It includes every top-level
-`.safetensors` file and refuses nested weight containers and symlink entries.
-vLLM loads from the staged path. After both driven phases, the census checks
-that view again and checks the resolved source for drift. It records the
-requested checkpoint path and removes the view on exit. It writes
+the source path once. vLLM loads checkpoints on read-only mounts in place.
+For writable mounts, the census stages regular load files in a private
+hardlink directory. Set `TESSERA_CENSUS_LOAD_VIEW_DIR` to select its parent.
+The defaults are `PQ_LOAD_VIEW_DIR` if set, then the checkpoint's parent.
+The parent must be outside the checkpoint and on the same mount.
+The census includes every top-level `.safetensors` file and refuses nested
+weight containers and symlink entries. It checks the load path for unsafe
+renames before vLLM loads and after both driven phases. It checks the load
+files and the resolved source for changes. It records the requested
+checkpoint path and removes any temporary view on exit. It writes
 `checkpoint_identity` in `tessera.serving.route_census/2` only if the checks pass.
 The identity binds bytes to the census and the campaign still checks the
 tensor and wire layout.
