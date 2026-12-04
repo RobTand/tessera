@@ -2323,14 +2323,37 @@ def extension_lane(module_name_prefix: str, contract: Mapping[str, Any] | None =
     asked a question with no answer, and the honest outcome is a refusal, not
     an empty dict that reads like "no requirements".
     """
+    return dict(_native_extension(module_name_prefix, contract)["lane"])
+
+
+def _native_extension(module_name_prefix: str, contract: Mapping[str, Any] | None) -> Mapping:
     payload = load_serving_contract() if contract is None else contract
     for entry in payload["native_extensions"]:
         if entry["module_name_prefix"] == module_name_prefix:
-            return dict(entry["lane"])
+            return entry
     known = [e["module_name_prefix"] for e in payload["native_extensions"]]
     raise ValueError(
         f"this build publishes no native extension {module_name_prefix!r}, so it publishes no "
         f"lane for it. Known: {known}.")
+
+
+def require_lane_route(lane: str, family: str, structure: str, target: str, contract: Mapping) -> None:
+    """Require the extension to back the module's family and structure."""
+    from .dispatch_spec import (
+        STRUCTURES, STRUCTURE_DENSE, STRUCTURE_ROUTED_MOE, WINDOW_GEMV_SYMBOL, route_launches,
+    )
+
+    entry = _native_extension(lane, contract)
+    if family in entry["routes"] and structure in STRUCTURES:
+        if any(row["lane"] == lane or row["decoder"] == entry["lane"]["decoder"]
+               for row in route_launches(family, structure=structure, include_experimental=True)):
+            return
+        if structure == STRUCTURE_ROUTED_MOE and "column_rates_routed_moe" in entry["lane"].get("requires", {}):
+            return
+        # The contract still publishes the legacy dense GEMV wire reader.
+        if structure == STRUCTURE_DENSE and lane == WINDOW_GEMV_SYMBOL.split("::")[0]:
+            return
+    raise ValueError(f"{target}: lane {lane!r} does not back {family} with structure {structure!r}")
 
 
 def lane_decoder(module_name_prefix: str, contract: Mapping[str, Any] | None = None) -> str:
