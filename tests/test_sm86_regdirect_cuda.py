@@ -82,6 +82,23 @@ def test_build_routes_inside_graph(m):
             assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
 
 
+@pytest.mark.parametrize("m", [1, 4, 8, 64, 512, 2048])
+@pytest.mark.parametrize("experts,top_k", [(32, 4), (128, 8), (512, 8)])
+def test_cuda_routes_match_cpu_routes(m, experts, top_k):
+    from tessera import sm86_regdirect as rd
+
+    gen = torch.Generator().manual_seed(m * experts)
+    ids = torch.rand((m, experts), generator=gen).topk(top_k).indices
+    ids[m // 2:] = ids[0]
+    reference = rd.routes(ids, experts, device="cuda", paired=True)
+    actual = rd.routes(ids.cuda(), experts, device="cuda")
+    assert torch.equal(actual._sorted, reference._sorted)
+    for field in ("_items", "_paired_items"):
+        table, expected = getattr(actual, field), getattr(reference, field)
+        assert table[-1, 0].item() == len(expected)
+        assert torch.equal(table[:len(expected)], expected)
+
+
 def test_packed_widening_on_device():
     from tessera import sm86_regdirect as rd
     words = torch.empty(256, device="cuda", dtype=torch.int32)
