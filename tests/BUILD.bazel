@@ -1086,6 +1086,9 @@ ts_py_test(
     name = "test_1146_routed_880_912_admission",
     path = "tests/test_1146_routed_880_912_admission.py",
     library = ":test_1146_routed_880_912_admission_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -1097,6 +1100,9 @@ ts_py_test(
     name = "test_1146_routed_880_912_admission.bytes",
     path = "tests/test_1146_routed_880_912_admission.py",
     library = ":test_1146_routed_880_912_admission_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -1165,6 +1171,9 @@ ts_py_test(
     name = "test_activation_attestation",
     path = "tests/test_activation_attestation.py",
     library = ":test_activation_attestation_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -1176,6 +1185,9 @@ ts_py_test(
     name = "test_activation_attestation.bytes",
     path = "tests/test_activation_attestation.py",
     library = ":test_activation_attestation_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -1187,6 +1199,9 @@ ts_py_test(
     name = "test_activation_attestation_empty",
     path = "tests/test_activation_attestation_empty.py",
     library = ":test_activation_attestation_empty_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -1198,6 +1213,9 @@ ts_py_test(
     name = "test_activation_attestation_empty.bytes",
     path = "tests/test_activation_attestation_empty.py",
     library = ":test_activation_attestation_empty_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -1226,6 +1244,9 @@ ts_py_test(
     name = "test_activation_attestation_generator",
     path = "tests/test_activation_attestation_generator.py",
     library = ":test_activation_attestation_generator_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -1237,6 +1258,9 @@ ts_py_test(
     name = "test_activation_attestation_generator.bytes",
     path = "tests/test_activation_attestation_generator.py",
     library = ":test_activation_attestation_generator_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -1282,6 +1306,9 @@ ts_py_test(
     name = "test_activation_attestation_row_terms_cuda",
     path = "tests/test_activation_attestation_row_terms_cuda.py",
     library = ":test_activation_attestation_row_terms_cuda_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -1293,6 +1320,9 @@ ts_py_test(
     name = "test_activation_attestation_row_terms_cuda.bytes",
     path = "tests/test_activation_attestation_row_terms_cuda.py",
     library = ":test_activation_attestation_row_terms_cuda_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -1322,6 +1352,9 @@ ts_py_test(
     name = "test_activation_attestation_row_terms_rocm",
     path = "tests/test_activation_attestation_row_terms_rocm.py",
     library = ":test_activation_attestation_row_terms_rocm_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -1333,6 +1366,9 @@ ts_py_test(
     name = "test_activation_attestation_row_terms_rocm.bytes",
     path = "tests/test_activation_attestation_row_terms_rocm.py",
     library = ":test_activation_attestation_row_terms_rocm_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -1360,6 +1396,9 @@ ts_py_test(
     name = "test_activation_attestation_runtime",
     path = "tests/test_activation_attestation_runtime.py",
     library = ":test_activation_attestation_runtime_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -1371,6 +1410,9 @@ ts_py_test(
     name = "test_activation_attestation_runtime.bytes",
     path = "tests/test_activation_attestation_runtime.py",
     library = ":test_activation_attestation_runtime_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -1401,6 +1443,9 @@ ts_py_test(
     name = "test_allowable_rungs",
     path = "tests/test_allowable_rungs.py",
     library = ":test_allowable_rungs_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -1412,6 +1457,9 @@ ts_py_test(
     name = "test_allowable_rungs.bytes",
     path = "tests/test_allowable_rungs.py",
     library = ":test_allowable_rungs_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -1575,6 +1623,9 @@ ts_py_test(
     name = "test_attest_receipt",
     path = "tests/test_attest_receipt.py",
     library = ":test_attest_receipt_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -1586,6 +1637,9 @@ ts_py_test(
     name = "test_attest_receipt.bytes",
     path = "tests/test_attest_receipt.py",
     library = ":test_attest_receipt_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -1876,6 +1930,7 @@ ts_py_test(
     path = "tests/test_b770_producer_review.py",
     library = ":test_b770_producer_review_lib",
     data = [
+        "//:files/docs/measurements/numerics",
         "//experiments:runtime_image.sh",
         "//experiments:t16_census/export_census_stub.sh",
         "//experiments:t8_census/export_routed_part.sh",
@@ -1899,6 +1954,7 @@ ts_py_test(
     path = "tests/test_b770_producer_review.py",
     library = ":test_b770_producer_review_lib",
     data = [
+        "//:files/docs/measurements/numerics",
         "//experiments:runtime_image.sh",
         "//experiments:t16_census/export_census_stub.sh",
         "//experiments:t8_census/export_routed_part.sh",
@@ -2928,6 +2984,7 @@ ts_py_library(
         "test_gate_population.py",
         "test_gate_quarantine.py",
         "test_gemm_sweep_decisions.py",
+        "test_gfx1201_v82_census.py",
         "test_glm53_allocate_l1_warning.py",
         "test_glm53_empty_rope.py",
         "test_glm53_graphs.py",
@@ -3620,6 +3677,9 @@ ts_py_test(
     name = "test_cell_evidence",
     path = "tests/test_cell_evidence.py",
     library = ":test_cell_evidence_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -3631,6 +3691,9 @@ ts_py_test(
     name = "test_cell_evidence.bytes",
     path = "tests/test_cell_evidence.py",
     library = ":test_cell_evidence_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -3654,6 +3717,7 @@ ts_py_library(
         "//:docs/measurements/tessera-lfm-campaign-2026-09-04.md",
         "//:docs/measurements/tessera-serving-plugin-2026-09-02.md",
         "//:docs/measurements/tessera-window-gemv-served-2026-09-03.md",
+        "//:files/docs/measurements/numerics",
         "fixtures/lane_eligibility_cells_withdrawn_v38.json",
     ],
     deps = [
@@ -3671,6 +3735,9 @@ ts_py_test(
     name = "test_census_cell_agreement",
     path = "tests/test_census_cell_agreement.py",
     library = ":test_census_cell_agreement_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -3682,6 +3749,9 @@ ts_py_test(
     name = "test_census_cell_agreement.bytes",
     path = "tests/test_census_cell_agreement.py",
     library = ":test_census_cell_agreement_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -3708,6 +3778,9 @@ ts_py_test(
     name = "test_census_compilation_config",
     path = "tests/test_census_compilation_config.py",
     library = ":test_census_compilation_config_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -3719,6 +3792,9 @@ ts_py_test(
     name = "test_census_compilation_config.bytes",
     path = "tests/test_census_compilation_config.py",
     library = ":test_census_compilation_config_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -3857,6 +3933,9 @@ ts_py_test(
     name = "test_census_no_torch",
     path = "tests/test_census_no_torch.py",
     library = ":test_census_no_torch_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -3868,6 +3947,9 @@ ts_py_test(
     name = "test_census_no_torch.bytes",
     path = "tests/test_census_no_torch.py",
     library = ":test_census_no_torch_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -5015,6 +5097,9 @@ ts_py_test(
     name = "test_construction_preflight",
     path = "tests/test_construction_preflight.py",
     library = ":test_construction_preflight_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -5026,6 +5111,9 @@ ts_py_test(
     name = "test_construction_preflight.bytes",
     path = "tests/test_construction_preflight.py",
     library = ":test_construction_preflight_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -5055,6 +5143,9 @@ ts_py_test(
     name = "test_contract_is_portable",
     path = "tests/test_contract_is_portable.py",
     library = ":test_contract_is_portable_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -5066,6 +5157,9 @@ ts_py_test(
     name = "test_contract_is_portable.bytes",
     path = "tests/test_contract_is_portable.py",
     library = ":test_contract_is_portable_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -5089,6 +5183,9 @@ ts_py_test(
     name = "test_contract_platform_axis",
     path = "tests/test_contract_platform_axis.py",
     library = ":test_contract_platform_axis_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -5100,6 +5197,9 @@ ts_py_test(
     name = "test_contract_platform_axis.bytes",
     path = "tests/test_contract_platform_axis.py",
     library = ":test_contract_platform_axis_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -5119,6 +5219,7 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
+        "//src/tessera:rdna_regdirect_launch",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/contract",
         "//src/tessera:serving/scheme",
@@ -5130,6 +5231,9 @@ ts_py_test(
     name = "test_contract_versions_block",
     path = "tests/test_contract_versions_block.py",
     library = ":test_contract_versions_block_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -5141,6 +5245,9 @@ ts_py_test(
     name = "test_contract_versions_block.bytes",
     path = "tests/test_contract_versions_block.py",
     library = ":test_contract_versions_block_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -5429,6 +5536,9 @@ ts_py_test(
     name = "test_dense_fused_census_cells",
     path = "tests/test_dense_fused_census_cells.py",
     library = ":test_dense_fused_census_cells_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -5440,6 +5550,9 @@ ts_py_test(
     name = "test_dense_fused_census_cells.bytes",
     path = "tests/test_dense_fused_census_cells.py",
     library = ":test_dense_fused_census_cells_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -5590,6 +5703,9 @@ ts_py_test(
     name = "test_dense_prefill_native_closure",
     path = "tests/test_dense_prefill_native_closure.py",
     library = ":test_dense_prefill_native_closure_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -5601,6 +5717,9 @@ ts_py_test(
     name = "test_dense_prefill_native_closure.bytes",
     path = "tests/test_dense_prefill_native_closure.py",
     library = ":test_dense_prefill_native_closure_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -6486,6 +6605,9 @@ ts_py_test(
     name = "test_evidence_artifact",
     path = "tests/test_evidence_artifact.py",
     library = ":test_evidence_artifact_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -6497,6 +6619,9 @@ ts_py_test(
     name = "test_evidence_artifact.bytes",
     path = "tests/test_evidence_artifact.py",
     library = ":test_evidence_artifact_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -6977,6 +7102,9 @@ ts_py_test(
     name = "test_export_attention_owners",
     path = "tests/test_export_attention_owners.py",
     library = ":test_export_attention_owners_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     deps = [
         "//src/tessera:identity",
     ],
@@ -6991,6 +7119,9 @@ ts_py_test(
     name = "test_export_attention_owners.bytes",
     path = "tests/test_export_attention_owners.py",
     library = ":test_export_attention_owners_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     deps = [
         "//src/tessera:identity",
     ],
@@ -7025,6 +7156,9 @@ ts_py_test(
     name = "test_export_construction_gate",
     path = "tests/test_export_construction_gate.py",
     library = ":test_export_construction_gate_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     deps = [
         "//src/tessera:identity",
     ],
@@ -7039,6 +7173,9 @@ ts_py_test(
     name = "test_export_construction_gate.bytes",
     path = "tests/test_export_construction_gate.py",
     library = ":test_export_construction_gate_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     deps = [
         "//src/tessera:identity",
     ],
@@ -7069,6 +7206,9 @@ ts_py_test(
     name = "test_export_explicit_plan",
     path = "tests/test_export_explicit_plan.py",
     library = ":test_export_explicit_plan_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     deps = [
         "//src/tessera:identity",
     ],
@@ -7083,6 +7223,9 @@ ts_py_test(
     name = "test_export_explicit_plan.bytes",
     path = "tests/test_export_explicit_plan.py",
     library = ":test_export_explicit_plan_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     deps = [
         "//src/tessera:identity",
     ],
@@ -7338,6 +7481,9 @@ ts_py_test(
     name = "test_export_moe_write",
     path = "tests/test_export_moe_write.py",
     library = ":test_export_moe_write_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     deps = [
         "//src/tessera:identity",
     ],
@@ -7353,6 +7499,9 @@ ts_py_test(
     name = "test_export_moe_write.bytes",
     path = "tests/test_export_moe_write.py",
     library = ":test_export_moe_write_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     deps = [
         "//src/tessera:identity",
     ],
@@ -7524,6 +7673,7 @@ ts_py_test(
     path = "tests/test_export_serving.py",
     library = ":test_export_serving_lib",
     data = [
+        "//:files/docs/measurements/numerics",
         "//src/tessera:identity.py",
         "//src/tessera:projection.py",
     ],
@@ -7543,6 +7693,7 @@ ts_py_test(
     path = "tests/test_export_serving.py",
     library = ":test_export_serving_lib",
     data = [
+        "//:files/docs/measurements/numerics",
         "//src/tessera:identity.py",
         "//src/tessera:projection.py",
     ],
@@ -7561,6 +7712,7 @@ ts_py_test(
     path = "tests/test_export_serving_activation.py",
     library = ":test_export_serving_activation_lib",
     data = [
+        "//:files/docs/measurements/numerics",
         "//src/tessera:identity.py",
         "//src/tessera:projection.py",
     ],
@@ -7579,6 +7731,7 @@ ts_py_test(
     path = "tests/test_export_serving_activation.py",
     library = ":test_export_serving_activation_lib",
     data = [
+        "//:files/docs/measurements/numerics",
         "//src/tessera:identity.py",
         "//src/tessera:projection.py",
     ],
@@ -7608,7 +7761,10 @@ ts_py_library(
         "//src/tessera:resident_pricing",
         "//src/tessera:routed_fused",
         "//src/tessera:serving/__init__",
+        "//src/tessera:serving/backend",
+        "//src/tessera:serving/contract",
         "//src/tessera:serving/dispatch_spec",
+        "//src/tessera:serving/scheme",
         "//src/tessera:serving/telemetry",
         "//src/tessera:serving_parts",
         "//src/tessera:serving_plan",
@@ -7621,6 +7777,9 @@ ts_py_test(
     name = "test_export_serving_glm_head",
     path = "tests/test_export_serving_glm_head.py",
     library = ":test_export_serving_glm_head_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     deps = [
         "//src/tessera:identity",
     ],
@@ -7635,6 +7794,9 @@ ts_py_test(
     name = "test_export_serving_glm_head.bytes",
     path = "tests/test_export_serving_glm_head.py",
     library = ":test_export_serving_glm_head_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     deps = [
         "//src/tessera:identity",
     ],
@@ -8882,6 +9044,9 @@ ts_py_test(
     name = "test_fused_member_rungs",
     path = "tests/test_fused_member_rungs.py",
     library = ":test_fused_member_rungs_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     deps = [
         "//src/tessera:identity",
     ],
@@ -8896,6 +9061,9 @@ ts_py_test(
     name = "test_fused_member_rungs.bytes",
     path = "tests/test_fused_member_rungs.py",
     library = ":test_fused_member_rungs_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     deps = [
         "//src/tessera:identity",
     ],
@@ -9248,6 +9416,57 @@ ts_py_library(
 )
 
 ts_py_test(
+    name = "test_gfx1201_v82_census",
+    path = "tests/test_gfx1201_v82_census.py",
+    library = ":test_gfx1201_v82_census_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_gfx1201_v82_census.bytes",
+    path = "tests/test_gfx1201_v82_census.py",
+    library = ":test_gfx1201_v82_census_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_gfx1201_v82_census_lib",
+    srcs = [
+        "test_gfx1201_v82_census.py",
+    ],
+    data = [
+        "//experiments:results/lfm25_gfx1201_bf16_r1024_config.json",
+        "//experiments:results/lfm25_gfx1201_bf16_r1024_eager_census.json",
+        "//experiments:results/lfm25_gfx1201_fp8_t1_r1024_config.json",
+        "//experiments:results/lfm25_gfx1201_fp8_t1_r1024_eager_census.json",
+        "//experiments:results/lfm25_gfx1201_fp8_t2_r1024_config.json",
+        "//experiments:results/lfm25_gfx1201_fp8_t2_r1024_eager_census.json",
+        "//experiments:results/lfm25_gfx1201_nvfp4_t1_r896_config.json",
+        "//experiments:results/lfm25_gfx1201_nvfp4_t1_r896_eager_census.json",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/contract",
+        "//tools:tessera_route_census",
+    ],
+)
+
+ts_py_test(
     name = "test_glm53_allocate_l1_warning",
     path = "tests/test_glm53_allocate_l1_warning.py",
     library = ":test_glm53_allocate_l1_warning_lib",
@@ -9583,6 +9802,9 @@ ts_py_test(
     name = "test_glm_nightly_census_cells",
     path = "tests/test_glm_nightly_census_cells.py",
     library = ":test_glm_nightly_census_cells_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -9594,6 +9816,9 @@ ts_py_test(
     name = "test_glm_nightly_census_cells.bytes",
     path = "tests/test_glm_nightly_census_cells.py",
     library = ":test_glm_nightly_census_cells_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -9689,6 +9914,9 @@ ts_py_test(
     name = "test_glm_requalification_v68",
     path = "tests/test_glm_requalification_v68.py",
     library = ":test_glm_requalification_v68_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -9700,6 +9928,9 @@ ts_py_test(
     name = "test_glm_requalification_v68.bytes",
     path = "tests/test_glm_requalification_v68.py",
     library = ":test_glm_requalification_v68_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -9847,6 +10078,9 @@ ts_py_test(
     name = "test_glm_u1_census_cells",
     path = "tests/test_glm_u1_census_cells.py",
     library = ":test_glm_u1_census_cells_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -9858,6 +10092,9 @@ ts_py_test(
     name = "test_glm_u1_census_cells.bytes",
     path = "tests/test_glm_u1_census_cells.py",
     library = ":test_glm_u1_census_cells_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -9919,6 +10156,9 @@ ts_py_test(
     name = "test_glm_u1_tp2_census",
     path = "tests/test_glm_u1_tp2_census.py",
     library = ":test_glm_u1_tp2_census_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -9930,6 +10170,9 @@ ts_py_test(
     name = "test_glm_u1_tp2_census.bytes",
     path = "tests/test_glm_u1_tp2_census.py",
     library = ":test_glm_u1_tp2_census_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -9958,6 +10201,9 @@ ts_py_test(
     name = "test_glm_x_census_cells",
     path = "tests/test_glm_x_census_cells.py",
     library = ":test_glm_x_census_cells_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -9969,6 +10215,9 @@ ts_py_test(
     name = "test_glm_x_census_cells.bytes",
     path = "tests/test_glm_x_census_cells.py",
     library = ":test_glm_x_census_cells_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -11101,6 +11350,9 @@ ts_py_test(
     name = "test_img_n_v70_census",
     path = "tests/test_img_n_v70_census.py",
     library = ":test_img_n_v70_census_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -11112,6 +11364,9 @@ ts_py_test(
     name = "test_img_n_v70_census.bytes",
     path = "tests/test_img_n_v70_census.py",
     library = ":test_img_n_v70_census_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -11593,6 +11848,7 @@ ts_py_library(
         "test_gate_population.py",
         "test_gate_quarantine.py",
         "test_gemm_sweep_decisions.py",
+        "test_gfx1201_v82_census.py",
         "test_glm53_allocate_l1_warning.py",
         "test_glm53_empty_rope.py",
         "test_glm53_graphs.py",
@@ -13062,6 +13318,9 @@ ts_py_test(
     name = "test_lane_reachability",
     path = "tests/test_lane_reachability.py",
     library = ":test_lane_reachability_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     deps = [
         "//src/tessera:identity",
     ],
@@ -13076,6 +13335,9 @@ ts_py_test(
     name = "test_lane_reachability.bytes",
     path = "tests/test_lane_reachability.py",
     library = ":test_lane_reachability_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     deps = [
         "//src/tessera:identity",
     ],
@@ -13358,6 +13620,9 @@ ts_py_test(
     name = "test_lfm_measured_cells",
     path = "tests/test_lfm_measured_cells.py",
     library = ":test_lfm_measured_cells_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -13369,6 +13634,9 @@ ts_py_test(
     name = "test_lfm_measured_cells.bytes",
     path = "tests/test_lfm_measured_cells.py",
     library = ":test_lfm_measured_cells_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -14077,6 +14345,9 @@ ts_py_test(
     name = "test_merged_linear_partitions",
     path = "tests/test_merged_linear_partitions.py",
     library = ":test_merged_linear_partitions_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     deps = [
         "//src/tessera:identity",
     ],
@@ -14091,6 +14362,9 @@ ts_py_test(
     name = "test_merged_linear_partitions.bytes",
     path = "tests/test_merged_linear_partitions.py",
     library = ":test_merged_linear_partitions_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     deps = [
         "//src/tessera:identity",
     ],
@@ -14125,6 +14399,9 @@ ts_py_test(
     name = "test_metadata",
     path = "tests/test_metadata.py",
     library = ":test_metadata_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -14136,6 +14413,9 @@ ts_py_test(
     name = "test_metadata.bytes",
     path = "tests/test_metadata.py",
     library = ":test_metadata_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -14165,6 +14445,9 @@ ts_py_test(
     name = "test_mhc_fusion",
     path = "tests/test_mhc_fusion.py",
     library = ":test_mhc_fusion_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -14176,6 +14459,9 @@ ts_py_test(
     name = "test_mhc_fusion.bytes",
     path = "tests/test_mhc_fusion.py",
     library = ":test_mhc_fusion_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -14449,6 +14735,7 @@ ts_py_test(
     path = "tests/test_moe_greedy_smoke_rule.py",
     library = ":test_moe_greedy_smoke_rule_lib",
     data = [
+        "//:files/docs/measurements/numerics",
         "//experiments:build_identity.sh",
         "//experiments:moe_greedy_smoke_pair.sh",
         "//experiments:owned_container.sh",
@@ -14484,6 +14771,7 @@ ts_py_test(
     path = "tests/test_moe_greedy_smoke_rule.py",
     library = ":test_moe_greedy_smoke_rule_lib",
     data = [
+        "//:files/docs/measurements/numerics",
         "//experiments:build_identity.sh",
         "//experiments:moe_greedy_smoke_pair.sh",
         "//experiments:owned_container.sh",
@@ -14874,6 +15162,9 @@ ts_py_test(
     name = "test_native_census_plan",
     path = "tests/test_native_census_plan.py",
     library = ":test_native_census_plan_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -14885,6 +15176,9 @@ ts_py_test(
     name = "test_native_census_plan.bytes",
     path = "tests/test_native_census_plan.py",
     library = ":test_native_census_plan_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -15354,6 +15648,9 @@ ts_py_test(
     name = "test_native_operator_receipt",
     path = "tests/test_native_operator_receipt.py",
     library = ":test_native_operator_receipt_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     deps = [
         "//experiments:bench_native_moe_operator",
     ],
@@ -15368,6 +15665,9 @@ ts_py_test(
     name = "test_native_operator_receipt.bytes",
     path = "tests/test_native_operator_receipt.py",
     library = ":test_native_operator_receipt_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     deps = [
         "//experiments:bench_native_moe_operator",
     ],
@@ -15558,6 +15858,9 @@ ts_py_test(
     name = "test_native_shape_time_application",
     path = "tests/test_native_shape_time_application.py",
     library = ":test_native_shape_time_application_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     deps = [
         "//experiments:bench_native_moe_operator",
         "//experiments:full_engine_timing_observation",
@@ -15577,6 +15880,9 @@ ts_py_test(
     name = "test_native_shape_time_application.bytes",
     path = "tests/test_native_shape_time_application.py",
     library = ":test_native_shape_time_application_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     deps = [
         "//experiments:bench_native_moe_operator",
         "//experiments:full_engine_timing_observation",
@@ -15627,6 +15933,9 @@ ts_py_test(
     name = "test_native_shape_time_scopes",
     path = "tests/test_native_shape_time_scopes.py",
     library = ":test_native_shape_time_scopes_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     deps = [
         "//experiments:bench_native_moe_operator",
         "//experiments:full_engine_timing_observation",
@@ -15647,6 +15956,9 @@ ts_py_test(
     name = "test_native_shape_time_scopes.bytes",
     path = "tests/test_native_shape_time_scopes.py",
     library = ":test_native_shape_time_scopes_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     deps = [
         "//experiments:bench_native_moe_operator",
         "//experiments:full_engine_timing_observation",
@@ -15692,6 +16004,9 @@ ts_py_test(
     name = "test_native_timing_panel",
     path = "tests/test_native_timing_panel.py",
     library = ":test_native_timing_panel_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -15703,6 +16018,9 @@ ts_py_test(
     name = "test_native_timing_panel.bytes",
     path = "tests/test_native_timing_panel.py",
     library = ":test_native_timing_panel_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -15730,6 +16048,9 @@ ts_py_test(
     name = "test_native_timing_panel_pure",
     path = "tests/test_native_timing_panel_pure.py",
     library = ":test_native_timing_panel_pure_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -15741,6 +16062,9 @@ ts_py_test(
     name = "test_native_timing_panel_pure.bytes",
     path = "tests/test_native_timing_panel_pure.py",
     library = ":test_native_timing_panel_pure_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -16294,6 +16618,9 @@ ts_py_test(
     name = "test_packaging",
     path = "tests/test_packaging.py",
     library = ":test_packaging_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -16305,6 +16632,9 @@ ts_py_test(
     name = "test_packaging.bytes",
     path = "tests/test_packaging.py",
     library = ":test_packaging_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -16859,6 +17189,9 @@ ts_py_test(
     name = "test_per_platform_arithmetic",
     path = "tests/test_per_platform_arithmetic.py",
     library = ":test_per_platform_arithmetic_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -16870,6 +17203,9 @@ ts_py_test(
     name = "test_per_platform_arithmetic.bytes",
     path = "tests/test_per_platform_arithmetic.py",
     library = ":test_per_platform_arithmetic_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -16883,6 +17219,7 @@ ts_py_library(
         "test_per_platform_arithmetic.py",
     ],
     data = [
+        "//:docs/measurements/numerics/pass-rule.md",
         "//src/tessera:serving/csrc/rdna_quant.cuh",
         "//src/tessera:serving/csrc/rdna_wmma.cuh",
         "csrc/rdna_wmma_bounds.h",
@@ -17620,6 +17957,7 @@ ts_py_test(
     path = "tests/test_producer_authority_drivers.py",
     library = ":test_producer_authority_drivers_lib",
     data = [
+        "//:files/docs/measurements/numerics",
         "//:pyproject.toml",
         "//experiments:bf16_export_qwen.sh",
         "//experiments:bf16_matched_reach_run.sh",
@@ -17794,6 +18132,7 @@ ts_py_test(
     path = "tests/test_producer_authority_drivers.py",
     library = ":test_producer_authority_drivers_lib",
     data = [
+        "//:files/docs/measurements/numerics",
         "//:pyproject.toml",
         "//experiments:bf16_export_qwen.sh",
         "//experiments:bf16_matched_reach_run.sh",
@@ -18029,6 +18368,9 @@ ts_py_test(
     name = "test_producer_plan_public",
     path = "tests/test_producer_plan_public.py",
     library = ":test_producer_plan_public_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     deps = [
         "//src/tessera:identity",
     ],
@@ -18044,6 +18386,9 @@ ts_py_test(
     name = "test_producer_plan_public.bytes",
     path = "tests/test_producer_plan_public.py",
     library = ":test_producer_plan_public_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     deps = [
         "//src/tessera:identity",
     ],
@@ -18308,6 +18653,9 @@ ts_py_test(
     name = "test_r768_tp2_census",
     path = "tests/test_r768_tp2_census.py",
     library = ":test_r768_tp2_census_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -18319,6 +18667,9 @@ ts_py_test(
     name = "test_r768_tp2_census.bytes",
     path = "tests/test_r768_tp2_census.py",
     library = ":test_r768_tp2_census_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -20514,6 +20865,9 @@ ts_py_test(
     name = "test_route_census_mtp_step",
     path = "tests/test_route_census_mtp_step.py",
     library = ":test_route_census_mtp_step_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -20525,6 +20879,9 @@ ts_py_test(
     name = "test_route_census_mtp_step.bytes",
     path = "tests/test_route_census_mtp_step.py",
     library = ":test_route_census_mtp_step_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -20558,6 +20915,9 @@ ts_py_test(
     name = "test_route_census_nvfp4_fused",
     path = "tests/test_route_census_nvfp4_fused.py",
     library = ":test_route_census_nvfp4_fused_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -20569,6 +20929,9 @@ ts_py_test(
     name = "test_route_census_nvfp4_fused.bytes",
     path = "tests/test_route_census_nvfp4_fused.py",
     library = ":test_route_census_nvfp4_fused_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -20608,6 +20971,9 @@ ts_py_test(
     name = "test_route_census_regimes",
     path = "tests/test_route_census_regimes.py",
     library = ":test_route_census_regimes_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -20619,6 +20985,9 @@ ts_py_test(
     name = "test_route_census_regimes.bytes",
     path = "tests/test_route_census_regimes.py",
     library = ":test_route_census_regimes_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -20651,6 +21020,9 @@ ts_py_test(
     name = "test_route_grid_and_census_guard",
     path = "tests/test_route_grid_and_census_guard.py",
     library = ":test_route_grid_and_census_guard_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -20662,6 +21034,9 @@ ts_py_test(
     name = "test_route_grid_and_census_guard.bytes",
     path = "tests/test_route_grid_and_census_guard.py",
     library = ":test_route_grid_and_census_guard_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -21615,6 +21990,7 @@ ts_py_test(
     path = "tests/test_runtime_image_pin.py",
     library = ":test_runtime_image_pin_lib",
     data = [
+        "//:files/docs/measurements/numerics",
         "//:pyproject.toml",
         "//experiments:bf16_export_qwen.sh",
         "//experiments:bf16_matched_reach_run.sh",
@@ -21786,6 +22162,7 @@ ts_py_test(
     path = "tests/test_runtime_image_pin.py",
     library = ":test_runtime_image_pin_lib",
     data = [
+        "//:files/docs/measurements/numerics",
         "//:pyproject.toml",
         "//experiments:bf16_export_qwen.sh",
         "//experiments:bf16_matched_reach_run.sh",
@@ -22282,6 +22659,9 @@ ts_py_test(
     name = "test_selected_construction_census",
     path = "tests/test_selected_construction_census.py",
     library = ":test_selected_construction_census_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -22293,6 +22673,9 @@ ts_py_test(
     name = "test_selected_construction_census.bytes",
     path = "tests/test_selected_construction_census.py",
     library = ":test_selected_construction_census_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -24088,6 +24471,9 @@ ts_py_test(
     name = "test_serving_attested_wire",
     path = "tests/test_serving_attested_wire.py",
     library = ":test_serving_attested_wire_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -24099,6 +24485,9 @@ ts_py_test(
     name = "test_serving_attested_wire.bytes",
     path = "tests/test_serving_attested_wire.py",
     library = ":test_serving_attested_wire_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -24125,6 +24514,9 @@ ts_py_test(
     name = "test_serving_backend",
     path = "tests/test_serving_backend.py",
     library = ":test_serving_backend_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -24136,6 +24528,9 @@ ts_py_test(
     name = "test_serving_backend.bytes",
     path = "tests/test_serving_backend.py",
     library = ":test_serving_backend_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -24259,6 +24654,9 @@ ts_py_test(
     name = "test_serving_cell_keys",
     path = "tests/test_serving_cell_keys.py",
     library = ":test_serving_cell_keys_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -24270,6 +24668,9 @@ ts_py_test(
     name = "test_serving_cell_keys.bytes",
     path = "tests/test_serving_cell_keys.py",
     library = ":test_serving_cell_keys_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -24338,6 +24739,9 @@ ts_py_test(
     name = "test_serving_construction",
     path = "tests/test_serving_construction.py",
     library = ":test_serving_construction_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -24349,6 +24753,9 @@ ts_py_test(
     name = "test_serving_construction.bytes",
     path = "tests/test_serving_construction.py",
     library = ":test_serving_construction_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -24365,6 +24772,7 @@ ts_py_library(
         "//:docs/measurements/construction/glm53-4layer-attention-wire-load.log",
         "//:docs/measurements/construction/glm53-flash-4layer.json",
         "//:docs/measurements/construction/lfm25-8b-a1b-eugr-0281rc1.json",
+        "//:docs/measurements/construction/lfm25-8b-a1b-vllm-rocm714-gfx1201.json",
         "//:docs/measurements/construction/qwen3-0.6b.json",
         "//:docs/measurements/construction/qwen4-35b-a3b-qwen4-5774.json",
         "//:docs/measurements/construction/vllm-module-name-attestation-2026-09-04.md",
@@ -24382,6 +24790,9 @@ ts_py_test(
     name = "test_serving_contract",
     path = "tests/test_serving_contract.py",
     library = ":test_serving_contract_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -24393,6 +24804,9 @@ ts_py_test(
     name = "test_serving_contract.bytes",
     path = "tests/test_serving_contract.py",
     library = ":test_serving_contract_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -24491,6 +24905,9 @@ ts_py_test(
     name = "test_serving_export_gate",
     path = "tests/test_serving_export_gate.py",
     library = ":test_serving_export_gate_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     deps = [
         "//src/tessera:identity",
     ],
@@ -24505,6 +24922,9 @@ ts_py_test(
     name = "test_serving_export_gate.bytes",
     path = "tests/test_serving_export_gate.py",
     library = ":test_serving_export_gate_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     deps = [
         "//src/tessera:identity",
     ],
@@ -25265,6 +25685,9 @@ ts_py_test(
     name = "test_serving_name_mapping",
     path = "tests/test_serving_name_mapping.py",
     library = ":test_serving_name_mapping_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -25276,6 +25699,9 @@ ts_py_test(
     name = "test_serving_name_mapping.bytes",
     path = "tests/test_serving_name_mapping.py",
     library = ":test_serving_name_mapping_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -25310,6 +25736,9 @@ ts_py_test(
     name = "test_serving_native_extensions",
     path = "tests/test_serving_native_extensions.py",
     library = ":test_serving_native_extensions_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -25321,6 +25750,9 @@ ts_py_test(
     name = "test_serving_native_extensions.bytes",
     path = "tests/test_serving_native_extensions.py",
     library = ":test_serving_native_extensions_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -25359,6 +25791,9 @@ ts_py_test(
     name = "test_serving_native_ops_presence",
     path = "tests/test_serving_native_ops_presence.py",
     library = ":test_serving_native_ops_presence_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -25370,6 +25805,9 @@ ts_py_test(
     name = "test_serving_native_ops_presence.bytes",
     path = "tests/test_serving_native_ops_presence.py",
     library = ":test_serving_native_ops_presence_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -25615,6 +26053,9 @@ ts_py_test(
     name = "test_serving_plan_schema",
     path = "tests/test_serving_plan_schema.py",
     library = ":test_serving_plan_schema_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     deps = [
         "//src/tessera:identity",
     ],
@@ -25629,6 +26070,9 @@ ts_py_test(
     name = "test_serving_plan_schema.bytes",
     path = "tests/test_serving_plan_schema.py",
     library = ":test_serving_plan_schema_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     deps = [
         "//src/tessera:identity",
     ],
@@ -25665,6 +26109,9 @@ ts_py_test(
     name = "test_serving_platform_gate",
     path = "tests/test_serving_platform_gate.py",
     library = ":test_serving_platform_gate_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -25676,6 +26123,9 @@ ts_py_test(
     name = "test_serving_platform_gate.bytes",
     path = "tests/test_serving_platform_gate.py",
     library = ":test_serving_platform_gate_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -25806,6 +26256,9 @@ ts_py_test(
     name = "test_serving_residency_modes",
     path = "tests/test_serving_residency_modes.py",
     library = ":test_serving_residency_modes_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -25817,6 +26270,9 @@ ts_py_test(
     name = "test_serving_residency_modes.bytes",
     path = "tests/test_serving_residency_modes.py",
     library = ":test_serving_residency_modes_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -25841,6 +26297,9 @@ ts_py_test(
     name = "test_serving_runtime_scope",
     path = "tests/test_serving_runtime_scope.py",
     library = ":test_serving_runtime_scope_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -25852,6 +26311,9 @@ ts_py_test(
     name = "test_serving_runtime_scope.bytes",
     path = "tests/test_serving_runtime_scope.py",
     library = ":test_serving_runtime_scope_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -25936,6 +26398,9 @@ ts_py_test(
     name = "test_serving_source_identity",
     path = "tests/test_serving_source_identity.py",
     library = ":test_serving_source_identity_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -25947,6 +26412,9 @@ ts_py_test(
     name = "test_serving_source_identity.bytes",
     path = "tests/test_serving_source_identity.py",
     library = ":test_serving_source_identity_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -25974,6 +26442,9 @@ ts_py_test(
     name = "test_serving_t4_window_admission",
     path = "tests/test_serving_t4_window_admission.py",
     library = ":test_serving_t4_window_admission_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -25985,6 +26456,9 @@ ts_py_test(
     name = "test_serving_t4_window_admission.bytes",
     path = "tests/test_serving_t4_window_admission.py",
     library = ":test_serving_t4_window_admission_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -28236,6 +28710,9 @@ ts_py_test(
     name = "test_t8_routed_cells",
     path = "tests/test_t8_routed_cells.py",
     library = ":test_t8_routed_cells_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -28247,6 +28724,9 @@ ts_py_test(
     name = "test_t8_routed_cells.bytes",
     path = "tests/test_t8_routed_cells.py",
     library = ":test_t8_routed_cells_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -29576,6 +30056,9 @@ ts_py_test(
     name = "test_ts5_mixed_census",
     path = "tests/test_ts5_mixed_census.py",
     library = ":test_ts5_mixed_census_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     deps = [
         "//src/tessera:identity",
     ],
@@ -29590,6 +30073,9 @@ ts_py_test(
     name = "test_ts5_mixed_census.bytes",
     path = "tests/test_ts5_mixed_census.py",
     library = ":test_ts5_mixed_census_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     deps = [
         "//src/tessera:identity",
     ],

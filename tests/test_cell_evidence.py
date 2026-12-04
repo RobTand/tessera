@@ -660,12 +660,16 @@ def test_a_graph_equality_record_carries_no_top_k(contract):
 
 
 def test_decode_cells_cite_the_graph_gap_and_batch_cells_carry_nothing(contract):
-    """tessera#1152, read off the shipped file: every decode cell cites the
-    gap receipt with grade ``route_only`` and eager scope; every batch cell
-    carries no ``kl`` entry."""
+    """tessera#1152, read off the shipped file: every sm_121 decode cell cites
+    the gap receipt (a GB10 measurement) with grade ``route_only`` and eager
+    scope; a decode cell on another platform cites no graph record, because that
+    receipt did not measure it; every batch cell carries no ``kl`` entry."""
     for cell in contract["lane_eligibility"]["cells"]:
         assert cell["runtime"]["execution_modes"] == ["eager"], cell["id"]
-        if cell["regime"] == "decode":
+        if cell["regime"] == "decode" and cell["platform"] != "sm_121":
+            assert cell["evidence"]["grade"] == "route_only", cell["id"]
+            assert cell["evidence"]["kl"] == [], cell["id"]
+        elif cell["regime"] == "decode":
             assert cell["evidence"]["grade"] == "route_only", cell["id"]
             assert [entry["kind"] for entry in cell["evidence"]["kl"]] == [
                 "graph_equality"], cell["id"]
@@ -1005,6 +1009,12 @@ def test_arithmetic_receipt_gate(contract, tmp_path, case):
     import hashlib
     from tessera.serving import contract as reader
     payload = copy.deepcopy(contract)
+    # Packaged arithmetic cells cite receipts this temporary tree does not hold.
+    payload["lane_eligibility"]["cells"] = [
+        c for c in payload["lane_eligibility"]["cells"] if "arithmetic" not in c["evidence"]]
+    for key, entry in payload["lane_eligibility"]["platforms"].items():
+        if not any(c["platform"] == key for c in payload["lane_eligibility"]["cells"]):
+            entry["serve_image"] = None
     cell = next(c for c in payload["lane_eligibility"]["cells"]
                 if c["family"] == "TESSERA_E4M3_K1" and (c["structure"] == "routed_moe" if case.startswith("routed") else len(c["rungs_q256"]) > 15))
     if case == "census":

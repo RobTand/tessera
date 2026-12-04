@@ -151,10 +151,12 @@ def test_bf16_cells_cover_only_their_receipt_run_tables(contract):
     assert {r for t in row["allowable_rungs"]["run_tables"] for r in t} == dense_rates
     assert [q for q in range(256, 4097) if rung_allowable(row, q)] == list(range(256, 3585))
     cells = [c for c in contract["lane_eligibility"]["cells"] if c["family"] == BF16]
-    assert len(cells) == 4
+    assert len([c for c in cells if c["platform"] == "sm_121"]) == 4
     for cell in cells:
         covered = [q for q in range(256, 4097) if cell_covers_rung(cell, q, row)]
-        assert covered == (list(range(769, 1280)) if cell["structure"] == "dense" else [1024])
+        # The v82 gfx1201 cells' census ran one rate-4 run table, so they cover only q256 1024.
+        dense_sm121 = cell["structure"] == "dense" and cell["platform"] == "sm_121"
+        assert covered == (list(range(769, 1280)) if dense_sm121 else [1024]), cell["id"]
 
 
 def test_a_rung_resolves_to_its_run_table():

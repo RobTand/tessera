@@ -138,6 +138,16 @@ from ..arithmetic_models import (
     cuda_capability_token,
     require_silicon_arithmetic_receipt,
 )
+from ..rdna_regdirect_launch import (
+    RDNA_DENSE_A4_PAIR,
+    RDNA_DENSE_BF16_PAIR,
+    RDNA_DENSE_FP8_PAIR,
+    RDNA_DENSE_FP8_T2_PAIR,
+    RDNA_ROUTED_A4_PAIR,
+    RDNA_ROUTED_BF16_PAIR,
+    RDNA_ROUTED_FP8_PAIR,
+    RDNA_ROUTED_FP8_T2_PAIR,
+)
 from .activation_attestation import validate_activation_quantizers
 
 _LEGACY_ARITHMETIC_EXEMPT_PLATFORM = ARITHMETIC_MODELS[NVIDIA_SM121_MXF4NVF4].platform
@@ -2939,7 +2949,35 @@ _SCOPED_EXECUTION_RECEIPTS = ({
     "rungs_q256": (896, 928, 1024, 1088),
     "pair": ("tessera.routed_fused.FusedRoutedWindowMoE.__call__", "native_routed_window_classes_e4m3mma"),
     "receipt": "experiments/results/glm53_img_n_v70_tp2_census.json",
-},)
+},) + tuple({
+    # Contract v82 (#2422): one eager LFM2.5-8B-A1B route census per gfx1201 activation arm.
+    "platform": "gfx1201",
+    "family": family,
+    "structure": structure,
+    "regimes": ("decode", "batch"),
+    "residencies": ("resident",),
+    "image": ("192.168.1.107:5000/prismaquant/vllm-rocm@sha256:"
+              "0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000"),
+    "execution_modes": ("eager",),
+    "rungs_q256": (rung,),
+    "pair": pair,
+    "activation_contract": activation,
+    "receipt": receipt,
+# Literal receipt paths: the BUILD generator reads them as the test data they are.
+} for family, activation, rung, receipt, pairs in (
+    ("TESSERA_BF16_K1", "bf16_unquantized", 1024,
+     "experiments/results/lfm25_gfx1201_bf16_r1024_eager_census.json",
+     (RDNA_DENSE_BF16_PAIR, RDNA_ROUTED_BF16_PAIR)),
+    ("TESSERA_E4M3_K1", "fp8_per_token_dynamic", 1024,
+     "experiments/results/lfm25_gfx1201_fp8_t1_r1024_eager_census.json",
+     (RDNA_DENSE_FP8_PAIR, RDNA_ROUTED_FP8_PAIR)),
+    ("TESSERA_E4M3_K1", "e4m3_per_row_unfloored_t2", 1024,
+     "experiments/results/lfm25_gfx1201_fp8_t2_r1024_eager_census.json",
+     (RDNA_DENSE_FP8_T2_PAIR, RDNA_ROUTED_FP8_T2_PAIR)),
+    ("TESSERA_E2M1_K2", "e2m1_group16_ue4m3_static", 896,
+     "experiments/results/lfm25_gfx1201_nvfp4_t1_r896_eager_census.json",
+     (RDNA_DENSE_A4_PAIR, RDNA_ROUTED_A4_PAIR)),
+) for structure, pair in zip(("dense", "routed_moe"), pairs))
 
 
 def _receipt_executes_at_rung(cell: Mapping[str, Any], rung: int) -> set:

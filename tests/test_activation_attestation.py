@@ -511,7 +511,11 @@ def test_v3_accepts_a_second_backend_and_refuses_duplicate_operator_scope(contra
 def test_v3_accepts_bare_metal_rocm(contract, arch):
     payload = copy.deepcopy(contract)
     payload["activation_quantizers"]["platforms"][arch] = [_rdna_receipt(contract, arch)]
-    assert payload["lane_eligibility"]["platforms"][arch]["serve_image"] is None
+    # Bare metal is admitted only on a platform with no serve image, so drop any cells
+    # that give one (gfx1201's v82 cells).
+    payload["lane_eligibility"]["cells"] = [
+        c for c in payload["lane_eligibility"]["cells"] if c["platform"] != arch]
+    payload["lane_eligibility"]["platforms"][arch]["serve_image"] = None
     validate_serving_contract(payload)
 
 
@@ -675,8 +679,10 @@ def test_published_rocm_fp8_row_terms_match_sm121(contract):
         entries = quantizers["platforms"][arch]
         assert len(entries) == 1
         entry = entries[0]
-        assert entry["generated"]["image"] is None
-        assert entry["generated"]["vllm"] is None
+        # Bare metal where the platform serves no image; the serve image itself where it does.
+        serve_image = contract["lane_eligibility"]["platforms"][arch]["serve_image"]
+        assert entry["generated"]["image"] == serve_image
+        assert (entry["generated"]["vllm"] is None) == (serve_image is None)
         assert entry["generated"]["gcn_arch"] == arch
         assert set(entry["contracts"]) == {FP8_T2}
         vectors = entry["contracts"][FP8_T2]["vectors"]

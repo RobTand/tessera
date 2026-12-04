@@ -41,9 +41,11 @@ def test_plan_is_explicitly_unmeasured():
 
 def test_launch_pairs_come_from_shared_dispatch_registry(monkeypatch):
     owner = scheme.launch_pairs
+    # The request's platform narrows the pairs: another platform's launches are not admissible.
     scope = {"structure": scheme.STRUCTURE_DENSE,
-             "regime": "decode", "mode": "resident"}
+             "regime": "decode", "mode": "resident", "platform": request()["requested_platform"]}
     expected = owner(scheme.TESSERA_FP8, **scope)
+    assert expected != owner(scheme.TESSERA_FP8, **{**scope, "platform": "gfx1201"})
     calls = []
 
     def observed(route, **filters):

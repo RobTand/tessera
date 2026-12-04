@@ -210,16 +210,26 @@ def test_rdna_routed_pricing_and_portable_export_admission(monkeypatch):
             export._pricing_backend(bad_target)
     assert export._pricing_backend(None) == "cuda"
     assert export._pricing_backend("sm_121") == "cuda"
+    from tessera.serving.backend import platform_backs
+
+    payloads = {"TESSERA_BF16": "TESSERA_BF16_K1", "TESSERA_FP8": "TESSERA_E4M3_K1",
+                "TESSERA_NVFP4": "TESSERA_E2M1_K2"}
+    refused = 0
     for platform in sorted(RDNA_PRICING_PLATFORMS):
         assert export._pricing_backend(platform) == platform
-        # Contract-unbacked families on RDNA refuse without allow_unserveable, and record override with it.
-        export._check_target_platform_backing(platform, "TESSERA_BF16", stack, allow_unserveable=False)
-        for unbacked in ("TESSERA_FP8", "TESSERA_NVFP4"):
+        # A family the contract backs on the platform exports; an unbacked one refuses without
+        # allow_unserveable and records the override with it.
+        for family, payload in payloads.items():
+            if platform_backs(payload, platform):
+                export._check_target_platform_backing(platform, family, stack, allow_unserveable=False)
+                continue
+            refused += 1
             with pytest.raises(SystemExit, match=rf"{platform}.*does not back"):
-                export._check_target_platform_backing(platform, unbacked, stack, allow_unserveable=False)
+                export._check_target_platform_backing(platform, family, stack, allow_unserveable=False)
             ov = []
-            export._check_target_platform_backing(platform, unbacked, stack, allow_unserveable=True, overrides=ov)
+            export._check_target_platform_backing(platform, family, stack, allow_unserveable=True, overrides=ov)
             assert len(ov) == 1 and ov[0]["target"] == stack
+    assert refused, "no RDNA platform leaves a family unbacked, so the refusal went undriven"
 
 
 def test_rdna_routed_e2m1x2_arity2_rung_schedule_admission():

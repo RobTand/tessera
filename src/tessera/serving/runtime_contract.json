@@ -1,6 +1,6 @@
 {
  "schema": "tessera.runtime-contract.v1",
- "contract_version": 80,
+ "contract_version": 82,
  "quant_method": {
   "canonical": "tessera",
   "accepted": [
@@ -1416,24 +1416,33 @@
     "gcn_arch": "gfx1201",
     "wavefront": 32,
     "lds_bytes": 65536,
-    "serve_image": null,
+    "serve_image": "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000",
     "activation_contracts": {
-     "TESSERA_E2M1_K2": [],
-     "TESSERA_E4M3_K1": [],
+     "TESSERA_E2M1_K2": [
+      "e2m1_group16_ue4m3_static"
+     ],
+     "TESSERA_E4M3_K1": [
+      "fp8_per_token_dynamic",
+      "e4m3_per_row_unfloored_t2"
+     ],
      "TESSERA_BF16_K1": [
       "bf16_unquantized"
      ]
     },
     "arithmetic_identities": {
-     "TESSERA_E2M1_K2": [],
-     "TESSERA_E4M3_K1": [],
+     "TESSERA_E2M1_K2": [
+      "gfx1201.wmma.rne.v1:folded_f16"
+     ],
+     "TESSERA_E4M3_K1": [
+      "gfx1201.wmma.rne.v1:fp8_fp8"
+     ],
      "TESSERA_BF16_K1": [
       "gfx1201.wmma.rne.v1:bf16"
      ]
     },
     "executes": {
-     "TESSERA_E2M1_K2": null,
-     "TESSERA_E4M3_K1": null,
+     "TESSERA_E2M1_K2": "e2m1_group16_ue4m3_static",
+     "TESSERA_E4M3_K1": "fp8_per_token_dynamic",
      "TESSERA_BF16_K1": "bf16_unquantized"
     }
    }
@@ -2742,6 +2751,998 @@
       "attribution": "unattributed",
       "control": null,
       "record": null
+     }
+    }
+   },
+   {
+    "id": "tessera_bf16_k1_dense_gfx1201_decode_resident",
+    "runtime": {
+     "image": "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000",
+     "execution_modes": [
+      "eager"
+     ],
+     "vllm": "0.30.0.dev0",
+     "torch": "2.11.0+rocm7.2.4.git5fbd98f3",
+     "kernel_build": "legacy-toolchain/0.30.0.dev0/2.11.0+rocm7.2.4.git5fbd98f3"
+    },
+    "platform": "gfx1201",
+    "family": "TESSERA_BF16_K1",
+    "structure": "dense",
+    "regime": "decode",
+    "rungs_q256": [
+     1024
+    ],
+    "run_tables": [
+     [
+      4
+     ]
+    ],
+    "activation_contract": "bf16_unquantized",
+    "arithmetic_identity": "gfx1201.wmma.rne.v1:bf16",
+    "executes": [
+     {
+      "symbol": "tessera::rdna_regdirect_dense_bf16",
+      "decoder": "native_rdna_regdirect_dense_bf16"
+     }
+    ],
+    "route_status": "backed_with_serve_flag",
+    "qualification": "device_qualified",
+    "requires_plugin": "tessera",
+    "requires_serve_flags": [
+     "TESSERA_SERVE_MODE=resident"
+    ],
+    "predicates": [],
+    "evidence": {
+     "artifact": null,
+     "grade": "route_only",
+     "kl": [],
+     "smoke": {
+      "status": "not_recorded",
+      "receipt": null,
+      "attribution": "unattributed",
+      "control": null,
+      "record": null
+     },
+     "arithmetic": {
+      "receipt": "docs/measurements/numerics/gfx1201_v82_summary.json",
+      "sha256": "6a3d19ef5c6709338d56fbf397f3a6377d031652ec81aa35387dd135fd0c27c9",
+      "scope": "measured_m_configurations_only",
+      "silicon_receipt": {
+       "schema": "tessera.rdna-wmma-arith-receipt.v1",
+       "arithmetic_identity": "gfx1201.wmma.rne.v1:bf16",
+       "receipt": "docs/measurements/numerics/gfx1201_wmma_arith_receipt.json",
+       "sha256": "fcf6cd3e4f84dc706e35086aa3f4ef81d31319d1d6e2f041ef719b1bbc0655da"
+      }
+     }
+    }
+   },
+   {
+    "id": "tessera_bf16_k1_dense_gfx1201_batch_resident",
+    "runtime": {
+     "image": "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000",
+     "execution_modes": [
+      "eager"
+     ],
+     "vllm": "0.30.0.dev0",
+     "torch": "2.11.0+rocm7.2.4.git5fbd98f3",
+     "kernel_build": "legacy-toolchain/0.30.0.dev0/2.11.0+rocm7.2.4.git5fbd98f3"
+    },
+    "platform": "gfx1201",
+    "family": "TESSERA_BF16_K1",
+    "structure": "dense",
+    "regime": "batch",
+    "rungs_q256": [
+     1024
+    ],
+    "run_tables": [
+     [
+      4
+     ]
+    ],
+    "activation_contract": "bf16_unquantized",
+    "arithmetic_identity": "gfx1201.wmma.rne.v1:bf16",
+    "executes": [
+     {
+      "symbol": "tessera::rdna_regdirect_dense_bf16",
+      "decoder": "native_rdna_regdirect_dense_bf16"
+     }
+    ],
+    "route_status": "backed_with_serve_flag",
+    "qualification": "device_qualified",
+    "requires_plugin": "tessera",
+    "requires_serve_flags": [
+     "TESSERA_SERVE_MODE=resident"
+    ],
+    "predicates": [],
+    "evidence": {
+     "artifact": null,
+     "grade": "route_only",
+     "kl": [],
+     "smoke": {
+      "status": "not_recorded",
+      "receipt": null,
+      "attribution": "unattributed",
+      "control": null,
+      "record": null
+     },
+     "arithmetic": {
+      "receipt": "docs/measurements/numerics/gfx1201_v82_summary.json",
+      "sha256": "6a3d19ef5c6709338d56fbf397f3a6377d031652ec81aa35387dd135fd0c27c9",
+      "scope": "measured_m_configurations_only",
+      "silicon_receipt": {
+       "schema": "tessera.rdna-wmma-arith-receipt.v1",
+       "arithmetic_identity": "gfx1201.wmma.rne.v1:bf16",
+       "receipt": "docs/measurements/numerics/gfx1201_wmma_arith_receipt.json",
+       "sha256": "fcf6cd3e4f84dc706e35086aa3f4ef81d31319d1d6e2f041ef719b1bbc0655da"
+      }
+     }
+    }
+   },
+   {
+    "id": "tessera_bf16_k1_routed_moe_gfx1201_decode_resident",
+    "runtime": {
+     "image": "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000",
+     "execution_modes": [
+      "eager"
+     ],
+     "vllm": "0.30.0.dev0",
+     "torch": "2.11.0+rocm7.2.4.git5fbd98f3",
+     "kernel_build": "legacy-toolchain/0.30.0.dev0/2.11.0+rocm7.2.4.git5fbd98f3"
+    },
+    "platform": "gfx1201",
+    "family": "TESSERA_BF16_K1",
+    "structure": "routed_moe",
+    "regime": "decode",
+    "rungs_q256": [
+     1024
+    ],
+    "run_tables": [
+     [
+      4
+     ]
+    ],
+    "activation_contract": "bf16_unquantized",
+    "arithmetic_identity": "gfx1201.wmma.rne.v1:bf16",
+    "executes": [
+     {
+      "symbol": "tessera::rdna_regdirect_routed_bf16",
+      "decoder": "native_rdna_regdirect_routed_bf16"
+     }
+    ],
+    "route_status": "backed_with_serve_flag",
+    "qualification": "device_qualified",
+    "requires_plugin": "tessera",
+    "requires_serve_flags": [
+     "TESSERA_SERVE_MODE=resident"
+    ],
+    "predicates": [],
+    "evidence": {
+     "artifact": null,
+     "grade": "route_only",
+     "kl": [],
+     "smoke": {
+      "status": "not_recorded",
+      "receipt": null,
+      "attribution": "unattributed",
+      "control": null,
+      "record": null
+     },
+     "arithmetic": {
+      "receipt": "docs/measurements/numerics/gfx1201_v82_summary.json",
+      "sha256": "6a3d19ef5c6709338d56fbf397f3a6377d031652ec81aa35387dd135fd0c27c9",
+      "scope": "measured_m_configurations_only",
+      "silicon_receipt": {
+       "schema": "tessera.rdna-wmma-arith-receipt.v1",
+       "arithmetic_identity": "gfx1201.wmma.rne.v1:bf16",
+       "receipt": "docs/measurements/numerics/gfx1201_wmma_arith_receipt.json",
+       "sha256": "fcf6cd3e4f84dc706e35086aa3f4ef81d31319d1d6e2f041ef719b1bbc0655da"
+      }
+     }
+    }
+   },
+   {
+    "id": "tessera_bf16_k1_routed_moe_gfx1201_batch_resident",
+    "runtime": {
+     "image": "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000",
+     "execution_modes": [
+      "eager"
+     ],
+     "vllm": "0.30.0.dev0",
+     "torch": "2.11.0+rocm7.2.4.git5fbd98f3",
+     "kernel_build": "legacy-toolchain/0.30.0.dev0/2.11.0+rocm7.2.4.git5fbd98f3"
+    },
+    "platform": "gfx1201",
+    "family": "TESSERA_BF16_K1",
+    "structure": "routed_moe",
+    "regime": "batch",
+    "rungs_q256": [
+     1024
+    ],
+    "run_tables": [
+     [
+      4
+     ]
+    ],
+    "activation_contract": "bf16_unquantized",
+    "arithmetic_identity": "gfx1201.wmma.rne.v1:bf16",
+    "executes": [
+     {
+      "symbol": "tessera::rdna_regdirect_routed_bf16",
+      "decoder": "native_rdna_regdirect_routed_bf16"
+     }
+    ],
+    "route_status": "backed_with_serve_flag",
+    "qualification": "device_qualified",
+    "requires_plugin": "tessera",
+    "requires_serve_flags": [
+     "TESSERA_SERVE_MODE=resident"
+    ],
+    "predicates": [],
+    "evidence": {
+     "artifact": null,
+     "grade": "route_only",
+     "kl": [],
+     "smoke": {
+      "status": "not_recorded",
+      "receipt": null,
+      "attribution": "unattributed",
+      "control": null,
+      "record": null
+     },
+     "arithmetic": {
+      "receipt": "docs/measurements/numerics/gfx1201_v82_summary.json",
+      "sha256": "6a3d19ef5c6709338d56fbf397f3a6377d031652ec81aa35387dd135fd0c27c9",
+      "scope": "measured_m_configurations_only",
+      "silicon_receipt": {
+       "schema": "tessera.rdna-wmma-arith-receipt.v1",
+       "arithmetic_identity": "gfx1201.wmma.rne.v1:bf16",
+       "receipt": "docs/measurements/numerics/gfx1201_wmma_arith_receipt.json",
+       "sha256": "fcf6cd3e4f84dc706e35086aa3f4ef81d31319d1d6e2f041ef719b1bbc0655da"
+      }
+     }
+    }
+   },
+   {
+    "id": "tessera_e4m3_k1_dense_gfx1201_decode_resident",
+    "runtime": {
+     "image": "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000",
+     "execution_modes": [
+      "eager"
+     ],
+     "vllm": "0.30.0.dev0",
+     "torch": "2.11.0+rocm7.2.4.git5fbd98f3",
+     "kernel_build": "legacy-toolchain/0.30.0.dev0/2.11.0+rocm7.2.4.git5fbd98f3"
+    },
+    "platform": "gfx1201",
+    "family": "TESSERA_E4M3_K1",
+    "structure": "dense",
+    "regime": "decode",
+    "rungs_q256": [
+     1024
+    ],
+    "run_tables": [
+     [
+      4
+     ]
+    ],
+    "activation_contract": "fp8_per_token_dynamic",
+    "arithmetic_identity": "gfx1201.wmma.rne.v1:fp8_fp8",
+    "executes": [
+     {
+      "symbol": "tessera::rdna_regdirect_dense_e4m3",
+      "decoder": "native_rdna_regdirect_dense_e4m3"
+     }
+    ],
+    "route_status": "backed_with_serve_flag",
+    "qualification": "device_qualified",
+    "requires_plugin": "tessera",
+    "requires_serve_flags": [
+     "TESSERA_SERVE_MODE=resident"
+    ],
+    "predicates": [],
+    "evidence": {
+     "artifact": null,
+     "grade": "route_only",
+     "kl": [],
+     "smoke": {
+      "status": "not_recorded",
+      "receipt": null,
+      "attribution": "unattributed",
+      "control": null,
+      "record": null
+     },
+     "arithmetic": {
+      "receipt": "docs/measurements/numerics/gfx1201_v82_summary.json",
+      "sha256": "6a3d19ef5c6709338d56fbf397f3a6377d031652ec81aa35387dd135fd0c27c9",
+      "scope": "measured_m_configurations_only",
+      "silicon_receipt": {
+       "schema": "tessera.rdna-wmma-arith-receipt.v1",
+       "arithmetic_identity": "gfx1201.wmma.rne.v1:fp8_fp8",
+       "receipt": "docs/measurements/numerics/gfx1201_wmma_arith_receipt.json",
+       "sha256": "fcf6cd3e4f84dc706e35086aa3f4ef81d31319d1d6e2f041ef719b1bbc0655da"
+      }
+     }
+    }
+   },
+   {
+    "id": "tessera_e4m3_k1_dense_gfx1201_batch_resident",
+    "runtime": {
+     "image": "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000",
+     "execution_modes": [
+      "eager"
+     ],
+     "vllm": "0.30.0.dev0",
+     "torch": "2.11.0+rocm7.2.4.git5fbd98f3",
+     "kernel_build": "legacy-toolchain/0.30.0.dev0/2.11.0+rocm7.2.4.git5fbd98f3"
+    },
+    "platform": "gfx1201",
+    "family": "TESSERA_E4M3_K1",
+    "structure": "dense",
+    "regime": "batch",
+    "rungs_q256": [
+     1024
+    ],
+    "run_tables": [
+     [
+      4
+     ]
+    ],
+    "activation_contract": "fp8_per_token_dynamic",
+    "arithmetic_identity": "gfx1201.wmma.rne.v1:fp8_fp8",
+    "executes": [
+     {
+      "symbol": "tessera::rdna_regdirect_dense_e4m3",
+      "decoder": "native_rdna_regdirect_dense_e4m3"
+     }
+    ],
+    "route_status": "backed_with_serve_flag",
+    "qualification": "device_qualified",
+    "requires_plugin": "tessera",
+    "requires_serve_flags": [
+     "TESSERA_SERVE_MODE=resident"
+    ],
+    "predicates": [],
+    "evidence": {
+     "artifact": null,
+     "grade": "route_only",
+     "kl": [],
+     "smoke": {
+      "status": "not_recorded",
+      "receipt": null,
+      "attribution": "unattributed",
+      "control": null,
+      "record": null
+     },
+     "arithmetic": {
+      "receipt": "docs/measurements/numerics/gfx1201_v82_summary.json",
+      "sha256": "6a3d19ef5c6709338d56fbf397f3a6377d031652ec81aa35387dd135fd0c27c9",
+      "scope": "measured_m_configurations_only",
+      "silicon_receipt": {
+       "schema": "tessera.rdna-wmma-arith-receipt.v1",
+       "arithmetic_identity": "gfx1201.wmma.rne.v1:fp8_fp8",
+       "receipt": "docs/measurements/numerics/gfx1201_wmma_arith_receipt.json",
+       "sha256": "fcf6cd3e4f84dc706e35086aa3f4ef81d31319d1d6e2f041ef719b1bbc0655da"
+      }
+     }
+    }
+   },
+   {
+    "id": "tessera_e4m3_k1_routed_moe_gfx1201_decode_resident",
+    "runtime": {
+     "image": "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000",
+     "execution_modes": [
+      "eager"
+     ],
+     "vllm": "0.30.0.dev0",
+     "torch": "2.11.0+rocm7.2.4.git5fbd98f3",
+     "kernel_build": "legacy-toolchain/0.30.0.dev0/2.11.0+rocm7.2.4.git5fbd98f3"
+    },
+    "platform": "gfx1201",
+    "family": "TESSERA_E4M3_K1",
+    "structure": "routed_moe",
+    "regime": "decode",
+    "rungs_q256": [
+     1024
+    ],
+    "run_tables": [
+     [
+      4
+     ]
+    ],
+    "activation_contract": "fp8_per_token_dynamic",
+    "arithmetic_identity": "gfx1201.wmma.rne.v1:fp8_fp8",
+    "executes": [
+     {
+      "symbol": "tessera::rdna_regdirect_routed_e4m3",
+      "decoder": "native_rdna_regdirect_routed_e4m3"
+     }
+    ],
+    "route_status": "backed_with_serve_flag",
+    "qualification": "device_qualified",
+    "requires_plugin": "tessera",
+    "requires_serve_flags": [
+     "TESSERA_SERVE_MODE=resident"
+    ],
+    "predicates": [],
+    "evidence": {
+     "artifact": null,
+     "grade": "route_only",
+     "kl": [],
+     "smoke": {
+      "status": "not_recorded",
+      "receipt": null,
+      "attribution": "unattributed",
+      "control": null,
+      "record": null
+     },
+     "arithmetic": {
+      "receipt": "docs/measurements/numerics/gfx1201_v82_summary.json",
+      "sha256": "6a3d19ef5c6709338d56fbf397f3a6377d031652ec81aa35387dd135fd0c27c9",
+      "scope": "measured_m_configurations_only",
+      "silicon_receipt": {
+       "schema": "tessera.rdna-wmma-arith-receipt.v1",
+       "arithmetic_identity": "gfx1201.wmma.rne.v1:fp8_fp8",
+       "receipt": "docs/measurements/numerics/gfx1201_wmma_arith_receipt.json",
+       "sha256": "fcf6cd3e4f84dc706e35086aa3f4ef81d31319d1d6e2f041ef719b1bbc0655da"
+      }
+     }
+    }
+   },
+   {
+    "id": "tessera_e4m3_k1_routed_moe_gfx1201_batch_resident",
+    "runtime": {
+     "image": "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000",
+     "execution_modes": [
+      "eager"
+     ],
+     "vllm": "0.30.0.dev0",
+     "torch": "2.11.0+rocm7.2.4.git5fbd98f3",
+     "kernel_build": "legacy-toolchain/0.30.0.dev0/2.11.0+rocm7.2.4.git5fbd98f3"
+    },
+    "platform": "gfx1201",
+    "family": "TESSERA_E4M3_K1",
+    "structure": "routed_moe",
+    "regime": "batch",
+    "rungs_q256": [
+     1024
+    ],
+    "run_tables": [
+     [
+      4
+     ]
+    ],
+    "activation_contract": "fp8_per_token_dynamic",
+    "arithmetic_identity": "gfx1201.wmma.rne.v1:fp8_fp8",
+    "executes": [
+     {
+      "symbol": "tessera::rdna_regdirect_routed_e4m3",
+      "decoder": "native_rdna_regdirect_routed_e4m3"
+     }
+    ],
+    "route_status": "backed_with_serve_flag",
+    "qualification": "device_qualified",
+    "requires_plugin": "tessera",
+    "requires_serve_flags": [
+     "TESSERA_SERVE_MODE=resident"
+    ],
+    "predicates": [],
+    "evidence": {
+     "artifact": null,
+     "grade": "route_only",
+     "kl": [],
+     "smoke": {
+      "status": "not_recorded",
+      "receipt": null,
+      "attribution": "unattributed",
+      "control": null,
+      "record": null
+     },
+     "arithmetic": {
+      "receipt": "docs/measurements/numerics/gfx1201_v82_summary.json",
+      "sha256": "6a3d19ef5c6709338d56fbf397f3a6377d031652ec81aa35387dd135fd0c27c9",
+      "scope": "measured_m_configurations_only",
+      "silicon_receipt": {
+       "schema": "tessera.rdna-wmma-arith-receipt.v1",
+       "arithmetic_identity": "gfx1201.wmma.rne.v1:fp8_fp8",
+       "receipt": "docs/measurements/numerics/gfx1201_wmma_arith_receipt.json",
+       "sha256": "fcf6cd3e4f84dc706e35086aa3f4ef81d31319d1d6e2f041ef719b1bbc0655da"
+      }
+     }
+    }
+   },
+   {
+    "id": "tessera_e4m3_k1_dense_gfx1201_decode_resident_e4m3_per_row_unfloored_t2",
+    "runtime": {
+     "image": "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000",
+     "execution_modes": [
+      "eager"
+     ],
+     "vllm": "0.30.0.dev0",
+     "torch": "2.11.0+rocm7.2.4.git5fbd98f3",
+     "kernel_build": "legacy-toolchain/0.30.0.dev0/2.11.0+rocm7.2.4.git5fbd98f3"
+    },
+    "platform": "gfx1201",
+    "family": "TESSERA_E4M3_K1",
+    "structure": "dense",
+    "regime": "decode",
+    "rungs_q256": [
+     1024
+    ],
+    "run_tables": [
+     [
+      4
+     ]
+    ],
+    "activation_contract": "e4m3_per_row_unfloored_t2",
+    "arithmetic_identity": "gfx1201.wmma.rne.v1:fp8_fp8",
+    "executes": [
+     {
+      "symbol": "tessera::rdna_regdirect_dense_e4m3_t2",
+      "decoder": "native_rdna_regdirect_dense_e4m3_t2"
+     }
+    ],
+    "route_status": "backed_with_serve_flag",
+    "qualification": "device_qualified",
+    "requires_plugin": "tessera",
+    "requires_serve_flags": [
+     "TESSERA_SERVE_MODE=resident"
+    ],
+    "predicates": [],
+    "evidence": {
+     "artifact": null,
+     "grade": "route_only",
+     "kl": [],
+     "smoke": {
+      "status": "not_recorded",
+      "receipt": null,
+      "attribution": "unattributed",
+      "control": null,
+      "record": null
+     },
+     "arithmetic": {
+      "receipt": "docs/measurements/numerics/gfx1201_v82_summary.json",
+      "sha256": "6a3d19ef5c6709338d56fbf397f3a6377d031652ec81aa35387dd135fd0c27c9",
+      "scope": "measured_m_configurations_only",
+      "silicon_receipt": {
+       "schema": "tessera.rdna-wmma-arith-receipt.v1",
+       "arithmetic_identity": "gfx1201.wmma.rne.v1:fp8_fp8",
+       "receipt": "docs/measurements/numerics/gfx1201_wmma_arith_receipt.json",
+       "sha256": "fcf6cd3e4f84dc706e35086aa3f4ef81d31319d1d6e2f041ef719b1bbc0655da"
+      }
+     }
+    }
+   },
+   {
+    "id": "tessera_e4m3_k1_dense_gfx1201_batch_resident_e4m3_per_row_unfloored_t2",
+    "runtime": {
+     "image": "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000",
+     "execution_modes": [
+      "eager"
+     ],
+     "vllm": "0.30.0.dev0",
+     "torch": "2.11.0+rocm7.2.4.git5fbd98f3",
+     "kernel_build": "legacy-toolchain/0.30.0.dev0/2.11.0+rocm7.2.4.git5fbd98f3"
+    },
+    "platform": "gfx1201",
+    "family": "TESSERA_E4M3_K1",
+    "structure": "dense",
+    "regime": "batch",
+    "rungs_q256": [
+     1024
+    ],
+    "run_tables": [
+     [
+      4
+     ]
+    ],
+    "activation_contract": "e4m3_per_row_unfloored_t2",
+    "arithmetic_identity": "gfx1201.wmma.rne.v1:fp8_fp8",
+    "executes": [
+     {
+      "symbol": "tessera::rdna_regdirect_dense_e4m3_t2",
+      "decoder": "native_rdna_regdirect_dense_e4m3_t2"
+     }
+    ],
+    "route_status": "backed_with_serve_flag",
+    "qualification": "device_qualified",
+    "requires_plugin": "tessera",
+    "requires_serve_flags": [
+     "TESSERA_SERVE_MODE=resident"
+    ],
+    "predicates": [],
+    "evidence": {
+     "artifact": null,
+     "grade": "route_only",
+     "kl": [],
+     "smoke": {
+      "status": "not_recorded",
+      "receipt": null,
+      "attribution": "unattributed",
+      "control": null,
+      "record": null
+     },
+     "arithmetic": {
+      "receipt": "docs/measurements/numerics/gfx1201_v82_summary.json",
+      "sha256": "6a3d19ef5c6709338d56fbf397f3a6377d031652ec81aa35387dd135fd0c27c9",
+      "scope": "measured_m_configurations_only",
+      "silicon_receipt": {
+       "schema": "tessera.rdna-wmma-arith-receipt.v1",
+       "arithmetic_identity": "gfx1201.wmma.rne.v1:fp8_fp8",
+       "receipt": "docs/measurements/numerics/gfx1201_wmma_arith_receipt.json",
+       "sha256": "fcf6cd3e4f84dc706e35086aa3f4ef81d31319d1d6e2f041ef719b1bbc0655da"
+      }
+     }
+    }
+   },
+   {
+    "id": "tessera_e4m3_k1_routed_moe_gfx1201_decode_resident_e4m3_per_row_unfloored_t2",
+    "runtime": {
+     "image": "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000",
+     "execution_modes": [
+      "eager"
+     ],
+     "vllm": "0.30.0.dev0",
+     "torch": "2.11.0+rocm7.2.4.git5fbd98f3",
+     "kernel_build": "legacy-toolchain/0.30.0.dev0/2.11.0+rocm7.2.4.git5fbd98f3"
+    },
+    "platform": "gfx1201",
+    "family": "TESSERA_E4M3_K1",
+    "structure": "routed_moe",
+    "regime": "decode",
+    "rungs_q256": [
+     1024
+    ],
+    "run_tables": [
+     [
+      4
+     ]
+    ],
+    "activation_contract": "e4m3_per_row_unfloored_t2",
+    "arithmetic_identity": "gfx1201.wmma.rne.v1:fp8_fp8",
+    "executes": [
+     {
+      "symbol": "tessera::rdna_regdirect_routed_e4m3_t2",
+      "decoder": "native_rdna_regdirect_routed_e4m3_t2"
+     }
+    ],
+    "route_status": "backed_with_serve_flag",
+    "qualification": "device_qualified",
+    "requires_plugin": "tessera",
+    "requires_serve_flags": [
+     "TESSERA_SERVE_MODE=resident"
+    ],
+    "predicates": [],
+    "evidence": {
+     "artifact": null,
+     "grade": "route_only",
+     "kl": [],
+     "smoke": {
+      "status": "not_recorded",
+      "receipt": null,
+      "attribution": "unattributed",
+      "control": null,
+      "record": null
+     },
+     "arithmetic": {
+      "receipt": "docs/measurements/numerics/gfx1201_v82_summary.json",
+      "sha256": "6a3d19ef5c6709338d56fbf397f3a6377d031652ec81aa35387dd135fd0c27c9",
+      "scope": "measured_m_configurations_only",
+      "silicon_receipt": {
+       "schema": "tessera.rdna-wmma-arith-receipt.v1",
+       "arithmetic_identity": "gfx1201.wmma.rne.v1:fp8_fp8",
+       "receipt": "docs/measurements/numerics/gfx1201_wmma_arith_receipt.json",
+       "sha256": "fcf6cd3e4f84dc706e35086aa3f4ef81d31319d1d6e2f041ef719b1bbc0655da"
+      }
+     }
+    }
+   },
+   {
+    "id": "tessera_e4m3_k1_routed_moe_gfx1201_batch_resident_e4m3_per_row_unfloored_t2",
+    "runtime": {
+     "image": "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000",
+     "execution_modes": [
+      "eager"
+     ],
+     "vllm": "0.30.0.dev0",
+     "torch": "2.11.0+rocm7.2.4.git5fbd98f3",
+     "kernel_build": "legacy-toolchain/0.30.0.dev0/2.11.0+rocm7.2.4.git5fbd98f3"
+    },
+    "platform": "gfx1201",
+    "family": "TESSERA_E4M3_K1",
+    "structure": "routed_moe",
+    "regime": "batch",
+    "rungs_q256": [
+     1024
+    ],
+    "run_tables": [
+     [
+      4
+     ]
+    ],
+    "activation_contract": "e4m3_per_row_unfloored_t2",
+    "arithmetic_identity": "gfx1201.wmma.rne.v1:fp8_fp8",
+    "executes": [
+     {
+      "symbol": "tessera::rdna_regdirect_routed_e4m3_t2",
+      "decoder": "native_rdna_regdirect_routed_e4m3_t2"
+     }
+    ],
+    "route_status": "backed_with_serve_flag",
+    "qualification": "device_qualified",
+    "requires_plugin": "tessera",
+    "requires_serve_flags": [
+     "TESSERA_SERVE_MODE=resident"
+    ],
+    "predicates": [],
+    "evidence": {
+     "artifact": null,
+     "grade": "route_only",
+     "kl": [],
+     "smoke": {
+      "status": "not_recorded",
+      "receipt": null,
+      "attribution": "unattributed",
+      "control": null,
+      "record": null
+     },
+     "arithmetic": {
+      "receipt": "docs/measurements/numerics/gfx1201_v82_summary.json",
+      "sha256": "6a3d19ef5c6709338d56fbf397f3a6377d031652ec81aa35387dd135fd0c27c9",
+      "scope": "measured_m_configurations_only",
+      "silicon_receipt": {
+       "schema": "tessera.rdna-wmma-arith-receipt.v1",
+       "arithmetic_identity": "gfx1201.wmma.rne.v1:fp8_fp8",
+       "receipt": "docs/measurements/numerics/gfx1201_wmma_arith_receipt.json",
+       "sha256": "fcf6cd3e4f84dc706e35086aa3f4ef81d31319d1d6e2f041ef719b1bbc0655da"
+      }
+     }
+    }
+   },
+   {
+    "id": "tessera_e2m1_k2_dense_gfx1201_decode_resident",
+    "runtime": {
+     "image": "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000",
+     "execution_modes": [
+      "eager"
+     ],
+     "vllm": "0.30.0.dev0",
+     "torch": "2.11.0+rocm7.2.4.git5fbd98f3",
+     "kernel_build": "legacy-toolchain/0.30.0.dev0/2.11.0+rocm7.2.4.git5fbd98f3"
+    },
+    "platform": "gfx1201",
+    "family": "TESSERA_E2M1_K2",
+    "structure": "dense",
+    "regime": "decode",
+    "rungs_q256": [
+     896
+    ],
+    "run_tables": [
+     [
+      7
+     ]
+    ],
+    "activation_contract": "e2m1_group16_ue4m3_static",
+    "arithmetic_identity": "gfx1201.wmma.rne.v1:folded_f16",
+    "executes": [
+     {
+      "symbol": "tessera::rdna_regdirect_dense_e2m1",
+      "decoder": "native_rdna_regdirect_dense_e2m1"
+     }
+    ],
+    "route_status": "backed_with_serve_flag",
+    "qualification": "device_qualified",
+    "requires_plugin": "tessera",
+    "requires_serve_flags": [
+     "TESSERA_SERVE_MODE=resident"
+    ],
+    "predicates": [],
+    "evidence": {
+     "artifact": null,
+     "grade": "route_only",
+     "kl": [],
+     "smoke": {
+      "status": "not_recorded",
+      "receipt": null,
+      "attribution": "unattributed",
+      "control": null,
+      "record": null
+     },
+     "arithmetic": {
+      "receipt": "docs/measurements/numerics/gfx1201_v82_summary.json",
+      "sha256": "6a3d19ef5c6709338d56fbf397f3a6377d031652ec81aa35387dd135fd0c27c9",
+      "scope": "measured_m_configurations_only",
+      "silicon_receipt": {
+       "schema": "tessera.rdna-wmma-arith-receipt.v1",
+       "arithmetic_identity": "gfx1201.wmma.rne.v1:folded_f16",
+       "receipt": "docs/measurements/numerics/gfx1201_wmma_arith_receipt.json",
+       "sha256": "fcf6cd3e4f84dc706e35086aa3f4ef81d31319d1d6e2f041ef719b1bbc0655da"
+      }
+     }
+    }
+   },
+   {
+    "id": "tessera_e2m1_k2_dense_gfx1201_batch_resident",
+    "runtime": {
+     "image": "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000",
+     "execution_modes": [
+      "eager"
+     ],
+     "vllm": "0.30.0.dev0",
+     "torch": "2.11.0+rocm7.2.4.git5fbd98f3",
+     "kernel_build": "legacy-toolchain/0.30.0.dev0/2.11.0+rocm7.2.4.git5fbd98f3"
+    },
+    "platform": "gfx1201",
+    "family": "TESSERA_E2M1_K2",
+    "structure": "dense",
+    "regime": "batch",
+    "rungs_q256": [
+     896
+    ],
+    "run_tables": [
+     [
+      7
+     ]
+    ],
+    "activation_contract": "e2m1_group16_ue4m3_static",
+    "arithmetic_identity": "gfx1201.wmma.rne.v1:folded_f16",
+    "executes": [
+     {
+      "symbol": "tessera::rdna_regdirect_dense_e2m1",
+      "decoder": "native_rdna_regdirect_dense_e2m1"
+     }
+    ],
+    "route_status": "backed_with_serve_flag",
+    "qualification": "device_qualified",
+    "requires_plugin": "tessera",
+    "requires_serve_flags": [
+     "TESSERA_SERVE_MODE=resident"
+    ],
+    "predicates": [],
+    "evidence": {
+     "artifact": null,
+     "grade": "route_only",
+     "kl": [],
+     "smoke": {
+      "status": "not_recorded",
+      "receipt": null,
+      "attribution": "unattributed",
+      "control": null,
+      "record": null
+     },
+     "arithmetic": {
+      "receipt": "docs/measurements/numerics/gfx1201_v82_summary.json",
+      "sha256": "6a3d19ef5c6709338d56fbf397f3a6377d031652ec81aa35387dd135fd0c27c9",
+      "scope": "measured_m_configurations_only",
+      "silicon_receipt": {
+       "schema": "tessera.rdna-wmma-arith-receipt.v1",
+       "arithmetic_identity": "gfx1201.wmma.rne.v1:folded_f16",
+       "receipt": "docs/measurements/numerics/gfx1201_wmma_arith_receipt.json",
+       "sha256": "fcf6cd3e4f84dc706e35086aa3f4ef81d31319d1d6e2f041ef719b1bbc0655da"
+      }
+     }
+    }
+   },
+   {
+    "id": "tessera_e2m1_k2_routed_moe_gfx1201_decode_resident",
+    "runtime": {
+     "image": "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000",
+     "execution_modes": [
+      "eager"
+     ],
+     "vllm": "0.30.0.dev0",
+     "torch": "2.11.0+rocm7.2.4.git5fbd98f3",
+     "kernel_build": "legacy-toolchain/0.30.0.dev0/2.11.0+rocm7.2.4.git5fbd98f3"
+    },
+    "platform": "gfx1201",
+    "family": "TESSERA_E2M1_K2",
+    "structure": "routed_moe",
+    "regime": "decode",
+    "rungs_q256": [
+     896
+    ],
+    "run_tables": [
+     [
+      7
+     ]
+    ],
+    "activation_contract": "e2m1_group16_ue4m3_static",
+    "arithmetic_identity": "gfx1201.wmma.rne.v1:folded_f16",
+    "executes": [
+     {
+      "symbol": "tessera::rdna_regdirect_routed_e2m1",
+      "decoder": "native_rdna_regdirect_routed_e2m1"
+     }
+    ],
+    "route_status": "backed_with_serve_flag",
+    "qualification": "device_qualified",
+    "requires_plugin": "tessera",
+    "requires_serve_flags": [
+     "TESSERA_SERVE_MODE=resident"
+    ],
+    "predicates": [],
+    "evidence": {
+     "artifact": null,
+     "grade": "route_only",
+     "kl": [],
+     "smoke": {
+      "status": "not_recorded",
+      "receipt": null,
+      "attribution": "unattributed",
+      "control": null,
+      "record": null
+     },
+     "arithmetic": {
+      "receipt": "docs/measurements/numerics/gfx1201_v82_summary.json",
+      "sha256": "6a3d19ef5c6709338d56fbf397f3a6377d031652ec81aa35387dd135fd0c27c9",
+      "scope": "measured_m_configurations_only",
+      "silicon_receipt": {
+       "schema": "tessera.rdna-wmma-arith-receipt.v1",
+       "arithmetic_identity": "gfx1201.wmma.rne.v1:folded_f16",
+       "receipt": "docs/measurements/numerics/gfx1201_wmma_arith_receipt.json",
+       "sha256": "fcf6cd3e4f84dc706e35086aa3f4ef81d31319d1d6e2f041ef719b1bbc0655da"
+      }
+     }
+    }
+   },
+   {
+    "id": "tessera_e2m1_k2_routed_moe_gfx1201_batch_resident",
+    "runtime": {
+     "image": "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000",
+     "execution_modes": [
+      "eager"
+     ],
+     "vllm": "0.30.0.dev0",
+     "torch": "2.11.0+rocm7.2.4.git5fbd98f3",
+     "kernel_build": "legacy-toolchain/0.30.0.dev0/2.11.0+rocm7.2.4.git5fbd98f3"
+    },
+    "platform": "gfx1201",
+    "family": "TESSERA_E2M1_K2",
+    "structure": "routed_moe",
+    "regime": "batch",
+    "rungs_q256": [
+     896
+    ],
+    "run_tables": [
+     [
+      7
+     ]
+    ],
+    "activation_contract": "e2m1_group16_ue4m3_static",
+    "arithmetic_identity": "gfx1201.wmma.rne.v1:folded_f16",
+    "executes": [
+     {
+      "symbol": "tessera::rdna_regdirect_routed_e2m1",
+      "decoder": "native_rdna_regdirect_routed_e2m1"
+     }
+    ],
+    "route_status": "backed_with_serve_flag",
+    "qualification": "device_qualified",
+    "requires_plugin": "tessera",
+    "requires_serve_flags": [
+     "TESSERA_SERVE_MODE=resident"
+    ],
+    "predicates": [],
+    "evidence": {
+     "artifact": null,
+     "grade": "route_only",
+     "kl": [],
+     "smoke": {
+      "status": "not_recorded",
+      "receipt": null,
+      "attribution": "unattributed",
+      "control": null,
+      "record": null
+     },
+     "arithmetic": {
+      "receipt": "docs/measurements/numerics/gfx1201_v82_summary.json",
+      "sha256": "6a3d19ef5c6709338d56fbf397f3a6377d031652ec81aa35387dd135fd0c27c9",
+      "scope": "measured_m_configurations_only",
+      "silicon_receipt": {
+       "schema": "tessera.rdna-wmma-arith-receipt.v1",
+       "arithmetic_identity": "gfx1201.wmma.rne.v1:folded_f16",
+       "receipt": "docs/measurements/numerics/gfx1201_wmma_arith_receipt.json",
+       "sha256": "fcf6cd3e4f84dc706e35086aa3f4ef81d31319d1d6e2f041ef719b1bbc0655da"
+      }
      }
     }
    }
@@ -6309,10 +7310,10 @@
    "gfx1201": [
     {
      "generated": {
-      "image": null,
-      "vllm": null,
-      "torch": "2.12.1+rocm7.1",
-      "device": "AMD Radeon Graphics",
+      "image": "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000",
+      "vllm": "0.30.0.dev0+rocm714",
+      "torch": "2.11.0+rocm7.2.4.git5fbd98f3",
+      "device": "AMD Radeon RX 9070 XT",
       "gcn_arch": "gfx1201",
       "driver": "7.0.0-44-generic",
       "generator_sha256": "9893499c5bcca65cc93157311fb697fc70d27dde9e8a7914cf1043f37412a350"
@@ -6338,7 +7339,7 @@
          ],
          "backend": "rocm",
          "op": "tessera.rdna_quant.e4m3_per_row_unfloored_t2_packed",
-         "kernel_build": "sha256:7933c1537e266b727c5ca76f2ba76cefc61d82a4106d410d3208d75840f06b73",
+         "kernel_build": "sha256:3b764b2963958ab32dbbf1b5e9f662235080fef9465b0a3303d5d0bd3e0568b7",
          "terms": [
           {
            "codes_hex": "00800080008000800080008000800080008000800080008000800080008000800080008000800080008000800080008000800080008000800080008000800080",
@@ -6372,7 +7373,7 @@
          ],
          "backend": "rocm",
          "op": "tessera.rdna_quant.e4m3_per_row_unfloored_t2_packed",
-         "kernel_build": "sha256:7933c1537e266b727c5ca76f2ba76cefc61d82a4106d410d3208d75840f06b73",
+         "kernel_build": "sha256:3b764b2963958ab32dbbf1b5e9f662235080fef9465b0a3303d5d0bd3e0568b7",
          "terms": [
           {
            "codes_hex": "7efe0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
@@ -6406,7 +7407,7 @@
          ],
          "backend": "rocm",
          "op": "tessera.rdna_quant.e4m3_per_row_unfloored_t2_packed",
-         "kernel_build": "sha256:7933c1537e266b727c5ca76f2ba76cefc61d82a4106d410d3208d75840f06b73",
+         "kernel_build": "sha256:3b764b2963958ab32dbbf1b5e9f662235080fef9465b0a3303d5d0bd3e0568b7",
          "terms": [
           {
            "codes_hex": "7efe38b83aba008001817dfd00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
@@ -6440,7 +7441,7 @@
          ],
          "backend": "rocm",
          "op": "tessera.rdna_quant.e4m3_per_row_unfloored_t2_packed",
-         "kernel_build": "sha256:7933c1537e266b727c5ca76f2ba76cefc61d82a4106d410d3208d75840f06b73",
+         "kernel_build": "sha256:3b764b2963958ab32dbbf1b5e9f662235080fef9465b0a3303d5d0bd3e0568b7",
          "terms": [
           {
            "codes_hex": "7efe38b839b9008001817dfd00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
@@ -6474,7 +7475,7 @@
          ],
          "backend": "rocm",
          "op": "tessera.rdna_quant.e4m3_per_row_unfloored_t2_packed",
-         "kernel_build": "sha256:7933c1537e266b727c5ca76f2ba76cefc61d82a4106d410d3208d75840f06b73",
+         "kernel_build": "sha256:3b764b2963958ab32dbbf1b5e9f662235080fef9465b0a3303d5d0bd3e0568b7",
          "terms": [
           {
            "codes_hex": "7efe39b93aba018101817dfd00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
@@ -6508,7 +7509,7 @@
          ],
          "backend": "rocm",
          "op": "tessera.rdna_quant.e4m3_per_row_unfloored_t2_packed",
-         "kernel_build": "sha256:7933c1537e266b727c5ca76f2ba76cefc61d82a4106d410d3208d75840f06b73",
+         "kernel_build": "sha256:3b764b2963958ab32dbbf1b5e9f662235080fef9465b0a3303d5d0bd3e0568b7",
          "terms": [
           {
            "codes_hex": "7efe0787000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
@@ -6542,7 +7543,7 @@
          ],
          "backend": "rocm",
          "op": "tessera.rdna_quant.e4m3_per_row_unfloored_t2_packed",
-         "kernel_build": "sha256:7933c1537e266b727c5ca76f2ba76cefc61d82a4106d410d3208d75840f06b73",
+         "kernel_build": "sha256:3b764b2963958ab32dbbf1b5e9f662235080fef9465b0a3303d5d0bd3e0568b7",
          "terms": [
           {
            "codes_hex": "7efe72f2000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
@@ -6606,7 +7607,7 @@
          ],
          "backend": "rocm",
          "op": "tessera.rdna_quant.e4m3_per_row_unfloored_t2_packed",
-         "kernel_build": "sha256:7933c1537e266b727c5ca76f2ba76cefc61d82a4106d410d3208d75840f06b73",
+         "kernel_build": "sha256:3b764b2963958ab32dbbf1b5e9f662235080fef9465b0a3303d5d0bd3e0568b7",
          "terms": [
           {
            "codes_hex": "008000800080008000800080008000800080008000800080008000800080008000800080008000800080008000800080008000800080008000800080008000807efe00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000007efe38b83aba008001817dfd000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000007efe38b839b9008001817dfd000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000007efe39b93aba018101817dfd000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000007efe07870000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000007efe72f2000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
@@ -6692,7 +7693,7 @@
          ],
          "backend": "rocm",
          "op": "tessera.rdna_quant.e4m3_per_row_unfloored_t2_packed",
-         "kernel_build": "sha256:7933c1537e266b727c5ca76f2ba76cefc61d82a4106d410d3208d75840f06b73",
+         "kernel_build": "sha256:3b764b2963958ab32dbbf1b5e9f662235080fef9465b0a3303d5d0bd3e0568b7",
          "terms": [
           {
            "codes_hex": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000008000800080008000800080008000800080008000800080008000800080008000800080008000800080008000800080008000800080008000800080008000807efe00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000007efe38b83aba008001817dfd000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000007efe38b839b9008001817dfd000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000007efe39b93aba018101817dfd000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000007efe07870000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000007efe72f200000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
@@ -6756,6 +7757,11 @@
   }
  },
  "changelog": [
+  {
+   "contract_version": 82,
+   "date": "2026-12-04",
+   "change": "First served gfx1201 cells since v31 withdrew #460's two (#2422). Sixteen cells on platform gfx1201 (AMD Radeon RX 9070 XT, RDNA4), TP1, TESSERA_SERVE_MODE=resident, execution_modes [\"eager\"], graph_mode none, on 192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000 (vLLM 0.30.0.dev0, torch 2.11.0+rocm7.2.4.git5fbd98f3): {TESSERA_BF16_K1 bf16_unquantized q256 1024, TESSERA_E4M3_K1 fp8_per_token_dynamic q256 1024, TESSERA_E4M3_K1 e4m3_per_row_unfloored_t2 q256 1024, TESSERA_E2M1_K2 e2m1_group16_ue4m3_static q256 896}} x {dense, routed_moe} x {decode, batch}. Each names exactly its RDNA register-direct launch pair (tessera::rdna_regdirect_{dense,routed}_{bf16,e4m3,e4m3_t2,e2m1}), bound through eight scoped execution receipts to four eager route censuses of LFM2.5-8B-A1B (Lfm2MoeForCausalLM, 16 dense + 22 routed MoE Tessera modules) in experiments/results/lfm25_gfx1201_bf16_r1024_eager_census.json and its three sibling arms: verdict served, 38/38 modules on their pair in prefill and decode, zero fallbacks, zero lane refusals. ARITHMETIC: every cell carries evidence.arithmetic bound to docs/measurements/numerics/gfx1201_v82_summary.json (tessera.numerics_summary.v1, 32/32 records PASS, 0 rungs withdrawn, scope measured_m_configurations_only; E4M3 records cover TP1, TP2/rank0 and TP2/rank1) and to the live gfx1201 silicon receipt docs/measurements/numerics/gfx1201_wmma_arith_receipt.json. QUALITY: every cell grades route_only. Served full-vocabulary KL against the BF16 teacher on the same image was measured at 4088 teacher-forced positions and is recorded with byte-exact priced == served accounting and served latency in docs/measurements/2026-12-04-gfx1201-lfm25-v82-qualification.md, but its scorer is not in this repository, so no cell claims a KL grade (the policy test_no_cell_claims_full_vocabulary_kl reads); the grade is a decision for Rob. No decode cell cites the GB10 graph-equality receipt, which measured another platform. platforms.gfx1201.serve_image becomes the image these cells attest, and TESSERA_E4M3_K1 and TESSERA_E2M1_K2 become backed on gfx1201 (executes, activation_contracts, arithmetic_identities): the load gate admits them there from this version. NOT ADDITIVE for a reader of the default launch query: the eight RDNA register-direct pairs leave EXPERIMENTAL_LAUNCHES. WHAT THIS DOES NOT ATTEST: HIP-graph execution (FULL_DECODE_ONLY serves were measured, but the route census does not attest graph replay, so no full_replay cell is minted); TP > 1 serving and expert parallelism; gfx1151; any rung but the one each cell publishes. For a v12 lane reader the cells are additive: they appear where a reader resolved unattested; no sm_121 cell, rung, route, launch, format row or served byte moves."
+  },
   {
    "contract_version": 80,
    "date": "2026-12-04",

@@ -281,6 +281,33 @@ for _family, _contract, _rung in (("TESSERA_E4M3_K1", "fp8_per_token_dynamic", 1
             "requires_serve_flags": ["TESSERA_SERVE_MODE=resident|streamed"],
             "predicates": [], "runtime": _WINDOW_GEMM_RUNTIME}
 
+#: MINTED at contract v82 (tessera#2422): the gfx1201 RDNA register-direct cells, one
+#: eager LFM2.5-8B-A1B route census per activation arm on the pinned ROCm image
+#: (tests/test_gfx1201_v82_census.py replays them). Every cell grades route_only.
+GFX1201_RUNTIME = {
+    "image": ("192.168.1.107:5000/prismaquant/vllm-rocm@sha256:"
+              "0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000"),
+    "execution_modes": ["eager"], "vllm": "0.30.0.dev0", "torch": "2.11.0+rocm7.2.4.git5fbd98f3",
+    "kernel_build": "legacy-toolchain/0.30.0.dev0/2.11.0+rocm7.2.4.git5fbd98f3"}
+for _family, _contract, _rung, _table, _identity, _suffix, _decoders in (
+    ("TESSERA_BF16_K1", "bf16_unquantized", 1024, [4], "gfx1201.wmma.rne.v1:bf16", "", "bf16"),
+    ("TESSERA_E4M3_K1", "fp8_per_token_dynamic", 1024, [4], "gfx1201.wmma.rne.v1:fp8_fp8", "", "e4m3"),
+    ("TESSERA_E4M3_K1", "e4m3_per_row_unfloored_t2", 1024, [4], "gfx1201.wmma.rne.v1:fp8_fp8",
+     "_e4m3_per_row_unfloored_t2", "e4m3_t2"),
+    ("TESSERA_E2M1_K2", "e2m1_group16_ue4m3_static", 896, [7], "gfx1201.wmma.rne.v1:folded_f16", "", "e2m1"),
+):
+    for _structure, _kind in (("dense", "dense"), ("routed_moe", "routed")):
+        for _regime in ("decode", "batch"):
+            _CELL_LAWS[f"{_family.lower()}_{_structure}_gfx1201_{_regime}_resident{_suffix}"] = {
+                "platform": "gfx1201", "family": _family, "structure": _structure,
+                "regime": _regime, "rungs_q256": [_rung], "run_tables": [_table],
+                "activation_contract": _contract, "arithmetic_identity": _identity,
+                "executes": [{"symbol": f"tessera::rdna_regdirect_{_kind}_{_decoders}",
+                              "decoder": f"native_rdna_regdirect_{_kind}_{_decoders}"}],
+                "route_status": "backed_with_serve_flag", "qualification": "device_qualified",
+                "requires_plugin": "tessera", "requires_serve_flags": ["TESSERA_SERVE_MODE=resident"],
+                "predicates": [], "runtime": GFX1201_RUNTIME}
+
 #: WITHDRAWN at contract v31 (tessera#538).  These eight cells attested the
 #: dense window-GEMV lane: ``torch._scaled_mm``/``torch_window``,
 #: ``tessera_window_gemv::gemv``/``window_gemv`` and ``torch.mm``/``torch_window``.
@@ -681,7 +708,10 @@ def test_the_table_adds_only_the_measured_moe_scope_without_expert_parallelism(c
          _GLM_X_RUNTIME["image"]),
         ("TESSERA_E4M3_K1", (896, 928, 1024, 1088), NIGHTLY_RUNTIME["image"]),
         ("TESSERA_E2M1_K2", (896,), _GLM_X_RUNTIME["image"]),
-        ("TESSERA_BF16_K1", (1024,), NIGHTLY_RUNTIME["image"])])
+        ("TESSERA_BF16_K1", (1024,), NIGHTLY_RUNTIME["image"]),
+        # Contract v82: the gfx1201 routed scopes, one per census row.
+        *{(row["family"], row["rungs_q256"], row["image"]) for row in _SCOPED_EXECUTION_RECEIPTS
+          if row["platform"] == "gfx1201" and row["structure"] == "routed_moe"}])
     scope = json.loads((ROOT / "experiments/results/glm53_requal_v68_scope.json").read_text())
     for row in scope["receipts"].values():
         receipt = json.loads((ROOT / row["receipt"]).read_text())
@@ -705,8 +735,14 @@ def test_each_cell_executes_the_contract_its_route_module_exposes(contract):
         "TESSERA_E4M3_K1": fp8_route.ACTIVATION_CONTRACT,
         "TESSERA_BF16_K1": bf16_route.ACTIVATION_CONTRACT,
     }
+    from tessera.serving.dispatch_spec import ROUTE_LAUNCHES
+    declared = {(r["symbol"], r["decoder"]): r["activation_contract"]
+                for rows in ROUTE_LAUNCHES.values() for r in rows}
     for cell in contract["lane_eligibility"]["cells"]:
-        assert cell["activation_contract"] == by_family[cell["family"]]
+        # The route's own constant, or the operator the launches it names declare (v82 T2 cells).
+        if cell["activation_contract"] != by_family[cell["family"]]:
+            assert {declared.get((e["symbol"], e["decoder"])) for e in cell["executes"]} == {
+                cell["activation_contract"]}, cell["id"]
 
 
 def test_the_launch_table_is_spelled_in_the_vocabulary_the_serve_stamps():
@@ -812,10 +848,10 @@ def test_the_dense_launch_table_is_the_launch_apply_makes(monkeypatch):
             assert module.DENSE_DECODE_ONCE_LAUNCH in scheme.EXPERIMENTAL_LAUNCHES
             resident_only = {module.DENSE_DECODE_ONCE_LAUNCH, module.DENSE_FUSED_T2_LAUNCH,
                              module.DENSE_FUSED_MMA_E4M3_T2_LAUNCH, module.DENSE_RDNA_T2_LAUNCH}
-            assert resident_only <= scheme.EXPERIMENTAL_LAUNCHES
-            assert module.DENSE_RDNA_LAUNCH in scheme.EXPERIMENTAL_LAUNCHES
-        else:
-            assert module.DENSE_RDNA_LAUNCH in scheme.EXPERIMENTAL_LAUNCHES
+            assert resident_only - {module.DENSE_RDNA_T2_LAUNCH} <= scheme.EXPERIMENTAL_LAUNCHES
+        # The RDNA pairs left at contract v82, when the gfx1201 cells named them.
+        assert {module.DENSE_RDNA_LAUNCH, getattr(module, "DENSE_RDNA_T2_LAUNCH", None)
+                } & scheme.EXPERIMENTAL_LAUNCHES == set()
         assert module.DENSE_LAUNCHES == (module.DENSE_LAUNCH, module.DENSE_FUSED_LAUNCH, *extra)
         assert launch_pairs(route, structure=STRUCTURE_DENSE,
                             include_experimental=True) == set(module.DENSE_LAUNCHES), route
@@ -890,6 +926,10 @@ def test_no_published_dense_cell_names_a_launch_the_build_cannot_make(contract):
                             (FUSED_WINDOW_DENSE_SYMBOL,
                              DECODER_NATIVE_FUSED_WINDOW_DENSE_BF16)},
     }
+    # Contract v82: the RDNA register-direct dense launches each route emits on gfx1201.
+    from tessera.serving import bf16_route, fp8_route
+    made_by_family["TESSERA_E4M3_K1"] |= {fp8_route.DENSE_RDNA_LAUNCH, fp8_route.DENSE_RDNA_T2_LAUNCH}
+    made_by_family["TESSERA_BF16_K1"] |= {bf16_route.DENSE_RDNA_LAUNCH}
     stale = {}
     for cell in contract["lane_eligibility"]["cells"]:
         if cell["structure"] != "dense" or cell["family"] not in made_by_family:
@@ -1751,9 +1791,16 @@ def test_every_published_family_states_the_a_side_a_gate_can_read():
     # The one this test exists for: an A side published as a value, whatever the
     # attestation state beside it happens to be.
     assert rows["TESSERA_BF16_K1"]["activation_contract"] == "bf16_unquantized"
+    # A cell on the row's own operator reads the row; a non-default operator (the
+    # gfx1201 T2 cells, v82) is the one each launch it names declares in the launch table.
+    from tessera.serving.dispatch_spec import ROUTE_LAUNCHES
+    declared = {(r["symbol"], r["decoder"]): r["activation_contract"]
+                for rows_ in ROUTE_LAUNCHES.values() for r in rows_}
     for cell in contract["lane_eligibility"]["cells"]:
-        assert cell["activation_contract"] == rows[cell["family"]]["activation_contract"], (
-            f"{cell['id']} executes a different A side from its own family row")
+        if cell["activation_contract"] == rows[cell["family"]]["activation_contract"]:
+            continue
+        assert {declared[(e["symbol"], e["decoder"])] for e in cell["executes"]} == {
+            cell["activation_contract"]}, f"{cell['id']} executes a different A side from its launches"
 
 
 def test_a_row_whose_a_side_disagrees_with_its_route_is_refused():
@@ -1958,7 +2005,7 @@ def test_rdna_regdirect_v79_inventory_and_launch(contract):
         RDNA_DENSE_A4_PAIR, RDNA_DENSE_BF16_PAIR, RDNA_DENSE_FP8_PAIR, RDNA_DENSE_FP8_T2_PAIR,
         RDNA_ROUTED_A4_PAIR, RDNA_ROUTED_BF16_PAIR, RDNA_ROUTED_FP8_PAIR, RDNA_ROUTED_FP8_T2_PAIR,
     )
-    from tessera.serving.dispatch_spec import experimental_launch_pairs
+    from tessera.serving.dispatch_spec import experimental_launch_pairs, launch_pairs
     from tessera.serving.ext import native_extensions_for_version
 
     assert contract["contract_version"] >= 79
@@ -1972,7 +2019,9 @@ def test_rdna_regdirect_v79_inventory_and_launch(contract):
         ("TESSERA_NVFP4", "dense", "resident", RDNA_DENSE_A4_PAIR),
         ("TESSERA_NVFP4", "routed_moe", "resident", RDNA_ROUTED_A4_PAIR),
     ):
-        assert pair in experimental_launch_pairs(family, structure=structure, mode=mode)
+        # v79 published the pairs as experimental; v82 qualified them on gfx1201.
+        assert pair not in experimental_launch_pairs(family, structure=structure, mode=mode)
+        assert pair in launch_pairs(family, structure=structure, mode=mode, platform="gfx1201")
     for version in (76, 77, 78):
         historical = copy.deepcopy(contract)
         historical["contract_version"] = version
