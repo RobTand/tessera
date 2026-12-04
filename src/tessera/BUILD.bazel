@@ -2647,6 +2647,7 @@ ts_py_library(
     deps = [
         ":__init__",
         ":checkpoint_identity",
+        ":errors",
         ":expert_classes",
         ":metadata",
         ":moe_execution",
