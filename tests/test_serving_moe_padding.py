@@ -44,6 +44,6 @@ def test_local_routed_inputs_preserve_live_rows_and_zero_padding(monkeypatch):
     ((3,), (3, 2), (3, 2)), ((3, 4), (3,), (3,)),
     ((3, 4), (1, 2), (1, 2)), ((3, 4), (3, 2), (1, 2)),
 ])
-def test_local_routed_inputs_reject_malformed_shapes_without_mask(x, ids, weights):
+def test_require_routing_shape_rejects_malformed_inputs(x, ids, weights):
     with pytest.raises(ValueError, match="tokens|routing_weights"):
-        padding_mask.local_routed_inputs(None, torch.empty(x), torch.empty(ids), torch.empty(weights))
+        padding_mask.require_routing_shape(SimpleNamespace(experts_per_token=2), torch.empty(x), torch.empty(ids), torch.empty(weights))

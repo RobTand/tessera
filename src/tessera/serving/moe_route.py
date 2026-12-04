@@ -25,7 +25,7 @@ from ..metadata import FP8_T2
 from ..moe_execution import ResearchSelectedMoeConfig
 from ..moe_layout import W13_PROJECTIONS, validate_moe_wire_lengths
 from .glm53_shared_fold import native_call
-from .padding_mask import local_routed_inputs
+from .padding_mask import local_routed_inputs, require_routing_shape
 from .rdna_routing import RdnaRoutingMethod, ResidentRdnaMoE, routing_model_config
 from .residency import named_resident_tensors
 from .scheme import (MODE_RESIDENT, MODES, MOE_GROUP_SHARDS, MOE_GROUPS, ROUTES, TESSERA_BF16, TESSERA_FP8,
@@ -1014,6 +1014,7 @@ def build_tessera_moe_method(scheme: Mapping, prefix: str, mode: str, layer, *,
             if any(t.device != self._packed.device for t in (x, topk_ids, topk_weights)):
                 raise ValueError(f"{prefix}: routing and packed classes must share one device")
             limit = self._forward_limit(layer)
+            require_routing_shape(self.moe, x, topk_ids, topk_weights)
             x, topk_ids, topk_weights = local_routed_inputs(self.moe, x, topk_ids, topk_weights)
             if x.shape[0] == 0:
                 return x.new_empty((0, int(declared['hidden_size'])))
