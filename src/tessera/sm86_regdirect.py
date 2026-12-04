@@ -182,11 +182,10 @@ def _route_items(spans, width, device):
 
 
 def _cuda_routes(ids, experts, device):
-    if ids.device != device:
-        raise ValueError("expert_ids must be on the routing device")
     if experts > 512:
         raise ValueError("CUDA routes support at most 512 experts")
     ids = ids.resolve_neg().contiguous()
+    _plane("expert_ids", ids, ids.dtype, ids.shape, device=device)
     tokens, top_k = ids.shape
     n = ids.numel()
     width = _route_tile(n, experts, False)[1]

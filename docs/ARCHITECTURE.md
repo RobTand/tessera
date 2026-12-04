@@ -976,6 +976,8 @@ fragments and the CTA writes its output directly.
 The planner uses the SM count, kernel occupancy and route-item count to choose K parts.
 CUDA expert IDs build stable sorted routes and both tile tables on the current stream.
 The CUDA planner supports up to 512 experts and checks each ID before indexing the histogram.
+An out-of-range ID stops the kernel with a trap, so the CUDA context fails closed.
+Python refuses `expert_ids` on another device or without alignment to its dtype, by field name.
 Tile buffers have fixed sizes for each input shape. Each graph replay updates their device counts.
 The projection reads those counts and applies the `geometry` K-split rule without a host copy.
 It is the host-route kernel template with a device plan. Its launch bound asks for one resident block, the weakest bound.

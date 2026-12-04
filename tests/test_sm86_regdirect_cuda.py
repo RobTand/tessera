@@ -1,6 +1,9 @@
 """Run the fragment decode, both MMA operands and the epilogues on the RTX 3080."""
 import ctypes
 import functools
+import os
+import subprocess
+import sys
 
 import pytest
 
@@ -97,6 +100,43 @@ def test_cuda_routes_match_cpu_routes(m, experts, top_k):
         table, expected = getattr(actual, field), getattr(reference, field)
         assert table[-1, 0].item() == len(expected)
         assert torch.equal(table[:len(expected)], expected)
+
+
+def test_cuda_route_refusals():
+    from tessera import sm86_regdirect as rd
+
+    ids = torch.zeros((2, 2), dtype=torch.int64, device="cuda")
+    with pytest.raises(ValueError, match="at most 512 experts"):
+        rd.routes(ids, 513, device="cuda")
+    with pytest.raises(ValueError, match="expert_ids must be on cpu"):
+        rd.routes(ids, 3, device="cpu")
+    storage = torch.zeros(ids.numel() + 1, dtype=torch.int64, device="cuda")
+
+    class Misaligned:
+        __cuda_array_interface__ = dict(shape=tuple(ids.shape), typestr="<i8", strides=None, version=3,
+                                        data=(storage.data_ptr() + 4, False))
+
+    misaligned = torch.as_tensor(Misaligned(), device="cuda")
+    assert misaligned.data_ptr() == storage.data_ptr() + 4
+    with pytest.raises(ValueError, match="expert_ids needs 8-byte alignment"):
+        rd.routes(misaligned, 3, device="cuda")
+
+
+@pytest.mark.parametrize("bad", [None, -1, 3])
+def test_cuda_routes_trap_out_of_range_ids(bad):
+    from tessera import sm86_regdirect as rd
+
+    # This process leases its JIT workspace, so the child loads the same library instead of building one.
+    library = rd._native(torch.device("cuda", torch.cuda.current_device()))._name
+    code = ("import sys, torch\nfrom torch.utils import cpp_extension\n"
+            "cpp_extension.load = lambda *args, **kwargs: sys.argv[1]\n"
+            "from tessera import sm86_regdirect as rd\n"
+            f"rd.routes(torch.tensor([[0, {2 if bad is None else bad}]], device='cuda'), 3, device='cuda')\n"
+            "torch.cuda.synchronize()\nprint('completed')\n")
+    result = subprocess.run([sys.executable, "-c", code, library], capture_output=True, text=True, timeout=300,
+                            env=dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path)))
+    assert (result.returncode == 0) == (bad is None), result.stderr
+    assert ("completed" in result.stdout) == (bad is None)
 
 
 def test_packed_widening_on_device():
