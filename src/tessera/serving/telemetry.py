@@ -68,6 +68,7 @@ another if both plugins are ever installed in one process.
 from __future__ import annotations
 
 import atexit
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import json
 import os
@@ -123,6 +124,7 @@ __all__ = [
     "FP8_ACTIVATION_CONTRACT",
     "BF16_ACTIVATION_CONTRACT",
     "emit_route",
+    "observe_routes",
     "record_platform",
     "latched_platform",
     "reset_platform_for_tests",
@@ -455,6 +457,24 @@ def _selected_terms(contract):
     return ACTIVATION_OPERATORS.get(contract, {}).get("num_terms")
 
 
+_ROUTE_EVENTS = None
+_OBSERVER_LOCK = threading.Lock()
+
+
+@contextmanager
+def observe_routes():
+    """Collect route events across threads for one eager scoring window. A missing record marks a failed emission."""
+    global _ROUTE_EVENTS
+    if not _OBSERVER_LOCK.acquire(blocking=False):
+        raise RuntimeError("route observation already active")
+    try:
+        _ROUTE_EVENTS = []
+        yield _ROUTE_EVENTS
+    finally:
+        _ROUTE_EVENTS = None
+        _OBSERVER_LOCK.release()
+
+
 def emit_route(layer, *, kind: str, policy: str, symbol: str, tile_m: int = 0,
                shape: str = "", contract: str = "", state: str = "served",
                reason=None, decoder: str = "", platform: "str | None" = None,
@@ -479,6 +499,7 @@ def emit_route(layer, *, kind: str, policy: str, symbol: str, tile_m: int = 0,
     consumer treats missing-or-null as unknown and refuses a present-but-empty
     or non-string value as a defect.
     """
+    values = None
     try:
         values = {
             "kind": str(kind), "policy": str(policy), "symbol": str(symbol),
@@ -506,6 +527,10 @@ def emit_route(layer, *, kind: str, policy: str, symbol: str, tile_m: int = 0,
             trace.count(layer, values)
     except Exception:  # noqa: BLE001 -- telemetry must never break a request
         pass
+    finally:
+        events = _ROUTE_EVENTS
+        if events is not None:
+            events.append((layer, values))
 
 
 class _RouteTrace:
