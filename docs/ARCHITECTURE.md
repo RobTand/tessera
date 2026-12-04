@@ -1233,6 +1233,9 @@ the post-rebase receipts (`7d06acb60` base, `gfx1201` live and `gfx1151` compile
 Persistent blocks use `work_range` to stride over activation and output tiles.
 Each persistent block loads a new code table when its physical expert changes.
 Each block stages the activation-scale table once when its kernel uses the table.
+When a kernel has no scale table (`has_scale_table` is false), `gfx1201` decodes each activation scale with one hardware
+`v_cvt_f32_fp8` and an exact FP32-to-FP16 narrow, not the integer decode. Every finite E4M3FN byte gives the same
+FP16 bits; both NaN bytes give an FP16 NaN. `gfx1151` keeps the integer decode.
 The device reads the live prefix before any shared-memory barrier. Surplus Y
 groups supply more X blocks per live slice via `work_range`. Each launched workgroup
 accumulates its `per_slice = parts / splits` canonical K-parts from zero and combines
@@ -1263,10 +1266,11 @@ pass `device=` and `tables=` to the packer with the bank already on that device.
 `prepared_bytes(*stacks)` counts physical backing allocations across stacks.
 `dump` returns E2M1 nibbles in original column order. The coordinator schedules
 live runs on both devices with `tests/csrc/check_rdna_regdirect_a4.py`. It audits
-the ISA and runs `tests/csrc/test_rdna_regdirect_a4.hip`. In every two-projection
+the ISA and runs `tests/csrc/test_rdna_regdirect_a4.hip`. That test decodes all 256 scale bytes on the device and compares them with the host table. In every two-projection
 non-dump K-loop the audit divides the WMMA count by `P*MT` to get the K steps. It requires
 at least `8*(P+MT)` `v_perm_b32` (two per FP16 pair word) and at most `P` scale
 `ds_bpermute`s per step; `gfx1151` allows `4*(P+MT)` more for half-wave copies.
+On `gfx1201`, when `has_scale_table` is false, it also requires at least `MT` `v_cvt_f32_fp8` per step.
 One-projection loops are not audited: with several M tiles their shortest WMMA loop is
 the one-WMMA M loop. DPP moves exchange the code bytes of a row pair. RDNA3.5 WMMA can leave a signed
 residual when products cancel. Its standalone test checks signed dots against

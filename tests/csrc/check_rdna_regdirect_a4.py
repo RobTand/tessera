@@ -125,6 +125,11 @@ def main():
                     failures.append(f"{output} {variant}: K-loop holds {wmmas} WMMA, expected a positive multiple of {unit}")
                 else:
                     steps = wmmas // unit
+                    # Without the LDS scale table (has_scale_table), gfx1201 decodes each activation scale with one hardware convert.
+                    table = int(tables) << int(window) <= 8192 or (tables == "1" and mt == "4")
+                    cvts = sum(op.startswith("v_cvt_f32_fp8") for op in loop)
+                    if args.target == "gfx1201" and not table and cvts < int(mt) * steps:
+                        failures.append(f"{output} {variant}: K-loop of {steps} steps has {cvts} v_cvt_f32_fp8 (expected at least {int(mt) * steps})")
                     if perms < 8 * operands * steps or shuffles > want * steps:
                         failures.append(f"{output} {variant}: K-loop of {wmmas} WMMA ({steps} steps) has {perms} v_perm_b32 "
                                         f"(expected at least {8 * operands * steps}) and {shuffles} ds_bpermute (expected at most {want * steps})")
