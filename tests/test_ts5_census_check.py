@@ -544,6 +544,27 @@ def test_census_loads_read_only_checkpoint_in_place(census_model, tmp_path, monk
                 pytest.fail("census opened a descendant of a read-only mount in place")
 
 
+@pytest.mark.parametrize(("name", "limit_mib"), [
+    ("config.json", 16), ("tessera_serving_manifest.json", 128),
+    ("quant_config.json", 128), ("weight_content_manifest.json", 128),
+])
+def test_census_refuses_oversized_metadata(census_model, monkeypatch, name, limit_mib):
+    from types import SimpleNamespace
+    from tessera.checkpoint_identity import checkpoint_sidecar_bytes, open_census_checkpoint
+
+    with (census_model / name).open("wb") as handle:
+        handle.write(b"{}")
+        handle.truncate((limit_mib << 20) + 1)
+    with pytest.raises(ValueError, match=rf"{name} exceeds {limit_mib} MiB"):
+        if name in {"config.json", "tessera_serving_manifest.json"}:
+            checkpoint_sidecar_bytes(census_model)
+        else:
+            monkeypatch.setattr(os, "fstatvfs", lambda _fd: SimpleNamespace(f_flag=os.ST_RDONLY))
+            monkeypatch.setattr(os.path, "ismount", lambda path: Path(path) == census_model)
+            with open_census_checkpoint(census_model):
+                pytest.fail("census accepted oversized metadata")
+
+
 @pytest.mark.parametrize("read_only", [False, True])
 def test_census_refuses_restored_source_write(census_model, monkeypatch, read_only):
     from types import SimpleNamespace
