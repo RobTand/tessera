@@ -148,6 +148,8 @@ def run_window(tmp_path, fault="", *, explicit=False, limit=1, engine=None):
     checkpoint = tmp_path / "checkpoint"
     checkpoint.mkdir()
     shards = ["a.safetensors", "b.safetensors"] if explicit else ["model.safetensors"]
+    if not explicit and fault in ("unindexed extra", "mutate extra.safetensors"):
+        shards = ["model.safetensors", "extra.safetensors"]
     for i, name in enumerate(shards):
         save_file({str(i): torch.tensor([i])}, checkpoint / name)
     if explicit:
@@ -183,6 +185,8 @@ def run_window(tmp_path, fault="", *, explicit=False, limit=1, engine=None):
             path = checkpoint / name
             # Whitespace preserves JSON semantics but changes the exact file digest.
             path.write_bytes(path.read_bytes() + b" ")
+        if fault == "add extra shard":
+            save_file({"1": torch.tensor([1])}, checkpoint / "extra.safetensors")
         if fault == "replace shard":
             (checkpoint / shards[0]).rename(checkpoint / "new.safetensors")
             (checkpoint / "model.safetensors.index.json").write_text(json.dumps({
@@ -231,6 +235,12 @@ def test_receipt(tmp_path, explicit):
     assert receipt["routes"]["fallback_count"] == 0
     assert receipt["routes"]["routed_moe"]["symbols"] == [RDNA_ROUTED_BF16_PAIR[0]]
     assert receipt["pricing_audit"]["total_served_bytes"] == 8
+
+
+def test_unindexed_extra_shard(tmp_path):
+    receipt = run_window(tmp_path, "unindexed extra")
+    assert receipt["checkpoint"]["weight_shards"] == {
+        n: digest(tmp_path / "checkpoint" / n) for n in ("extra.safetensors", "model.safetensors")}
 
 
 def test_projection_shape(tmp_path, monkeypatch):
@@ -285,6 +295,8 @@ def test_all_windows(tmp_path):
     ("invalid event", "incomplete route for linear"),
     ("overwritten pair", rf"non-RDNA route for linear: {re.escape(str(('other', RDNA_DENSE_BF16_PAIR[1])))}"),
     ("overwritten platform", "route platform for linear: gfx1151, expected gfx1201"),
+    ("mutate extra.safetensors", "checkpoint changed across model load: extra.safetensors"),
+    ("add extra shard", "checkpoint changed across model load: weight shard list"),
 ])
 def test_refuses_receipt(tmp_path, fault, message):
     with pytest.raises(ValueError, match="^" + message.format(root=re.escape(str(tmp_path))) + "$"):

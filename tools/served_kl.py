@@ -13,7 +13,7 @@ import numpy as np
 from safetensors.torch import load
 import torch
 
-from tessera.checkpoint_identity import sha256_file, unique_json_pairs
+from tessera.checkpoint_identity import sha256_file, source_inventory, unique_json_pairs
 
 
 def require(condition, field):
@@ -29,7 +29,6 @@ def json_identity(path):
 def checkpoint_snapshot(checkpoint):
     """Read the metadata and hash the exact files it selects."""
     index = checkpoint / "model.safetensors.index.json"
-    names = ["model.safetensors"]
     files = {}
     metadata = {}
     try:
@@ -46,6 +45,12 @@ def checkpoint_snapshot(checkpoint):
             names = mapping.values()
             require(all(isinstance(n, str) and Path(n).name == n and n.endswith(".safetensors")
                         for n in names), "invalid checkpoint weight shard names")
+            inventory = source_inventory(checkpoint)
+            require(set(inventory.values()) == set(names), "invalid checkpoint weight map")
+        else:
+            inventory = source_inventory(checkpoint)
+            require(not index.exists(), "checkpoint changed across model load: model.safetensors.index.json")
+            names = inventory.values()
         shards = {name: sha256_file(checkpoint / name) for name in sorted(set(names))}
     except FileNotFoundError as exc:
         raise ValueError(f"missing checkpoint file: {Path(exc.filename).name}") from exc
