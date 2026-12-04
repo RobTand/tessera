@@ -13,6 +13,14 @@ def isa(text, name, end):
             if re.match(r"^(?:\s+[a-z]\w*(?:\s|$)|\.LBB_\d+:)", line)]
 
 
+def k_loop(ops):
+    """The shortest backward-branch range that holds a WMMA is the innermost K-loop."""
+    labels = {op[:-1]: i for i, op in enumerate(ops) if op.endswith(":")}
+    loops = [ops[labels[op.split()[-1]]:i] for i, op in enumerate(ops)
+             if op.startswith(("s_branch", "s_cbranch")) and labels.get(op.split()[-1], i) < i]
+    return min((loop for loop in loops if any(op.startswith("v_wmma") for op in loop)), key=len, default=[])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target", required=True, choices=("gfx1151", "gfx1201"))
@@ -101,6 +109,25 @@ def main():
                     failures.append(f"{output} {variant}: missing unsigned multiply-high for dense strips")
             elif not dump and not int_div:
                 failures.append(f"{output} {variant}: persistent positive control matched no integer division instructions")
+            if projections == 2 and not dump:
+                # Two V_PERMs build each FP16 pair word of the P weight and MT activation operands.
+                # One scale shuffle per projection crosses lanes through LDS; RDNA3.5 also copies
+                # each operand word across half-waves. An unrolled loop repeats all of it per K step.
+                # One projection with several M tiles is not audited: its shortest WMMA loop is the one-WMMA M loop.
+                loop = k_loop(isa(text, name, match.start()))
+                wmmas = sum(op.startswith("v_wmma") for op in loop)
+                unit = projections * int(mt)
+                perms = sum(op.startswith("v_perm_b32") for op in loop)
+                shuffles = sum(op.startswith("ds_bpermute") for op in loop)
+                operands = projections + int(mt)
+                want = projections + (4 * operands if args.target == "gfx1151" else 0)
+                if not wmmas or wmmas % unit:
+                    failures.append(f"{output} {variant}: K-loop holds {wmmas} WMMA, expected a positive multiple of {unit}")
+                else:
+                    steps = wmmas // unit
+                    if perms < 8 * operands * steps or shuffles > want * steps:
+                        failures.append(f"{output} {variant}: K-loop of {wmmas} WMMA ({steps} steps) has {perms} v_perm_b32 "
+                                        f"(expected at least {8 * operands * steps}) and {shuffles} ds_bpermute (expected at most {want * steps})")
             key = (dense, output, variant)
             if key in producers:
                 failures.append(f"duplicate producer {name}")

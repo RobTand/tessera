@@ -1263,7 +1263,12 @@ pass `device=` and `tables=` to the packer with the bank already on that device.
 `prepared_bytes(*stacks)` counts physical backing allocations across stacks.
 `dump` returns E2M1 nibbles in original column order. The coordinator schedules
 live runs on both devices with `tests/csrc/check_rdna_regdirect_a4.py`. It audits
-the ISA and runs `tests/csrc/test_rdna_regdirect_a4.hip`. RDNA3.5 WMMA can leave a signed
+the ISA and runs `tests/csrc/test_rdna_regdirect_a4.hip`. In every two-projection
+non-dump K-loop the audit divides the WMMA count by `P*MT` to get the K steps. It requires
+at least `8*(P+MT)` `v_perm_b32` (two per FP16 pair word) and at most `P` scale
+`ds_bpermute`s per step; `gfx1151` allows `4*(P+MT)` more for half-wave copies.
+One-projection loops are not audited: with several M tiles their shortest WMMA loop is
+the one-WMMA M loop. DPP moves exchange the code bytes of a row pair. RDNA3.5 WMMA can leave a signed
 residual when products cancel. Its standalone test checks signed dots against
 a separate WMMA kernel that reads materialized FP16 operands and reduces canonical
 parts in the exact balanced binary FP32 tree. Both targets
