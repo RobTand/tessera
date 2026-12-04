@@ -43,8 +43,8 @@ Outputs fp8_per_token_dynamic(const at::Tensor& x) {
             hipLaunchKernelGGL(rdna_fp8_per_token_dynamic_kernel, dim3(x.size(0)), dim3(quant_threads),
                 0, stream, input, static_cast<uint8_t*>(q.data_ptr()), s.data_ptr<float>(), x.size(1));
         };
-        if (x.scalar_type() == at::kBFloat16) launch(src.const_data_ptr<at::BFloat16>());
-        else launch(src.const_data_ptr<at::Half>());
+        if (x.scalar_type() == at::kBFloat16) launch(src.mutable_data_ptr<at::BFloat16>());
+        else launch(src.mutable_data_ptr<at::Half>());
         C10_HIP_CHECK(hipGetLastError());
     }
     return {q, s};
@@ -66,8 +66,8 @@ Outputs e2m1_group16_ue4m3_static(const at::Tensor& x, float global_scale) {
             hipLaunchKernelGGL(rdna_e2m1_group16_ue4m3_static_kernel, dim3(m), dim3(quant_threads),
                 0, stream, input, q.data_ptr<uint8_t>(), s.data_ptr<uint8_t>(), k, global_scale);
         };
-        if (x.scalar_type() == at::kBFloat16) launch(src.const_data_ptr<at::BFloat16>());
-        else launch(src.const_data_ptr<at::Half>());
+        if (x.scalar_type() == at::kBFloat16) launch(src.mutable_data_ptr<at::BFloat16>());
+        else launch(src.mutable_data_ptr<at::Half>());
         C10_HIP_CHECK(hipGetLastError());
     }
     return {q, s};
@@ -76,7 +76,7 @@ Outputs e2m1_group16_ue4m3_static(const at::Tensor& x, float global_scale) {
 template<class T, int n>
 void launch_two_term(const at::Tensor& x, const at::Tensor& codes, const at::Tensor& scales) {
     const auto k = x.size(1), output_rows = codes.size(1);
-    const auto* input = x.const_data_ptr<T>();
+    const auto* input = x.mutable_data_ptr<T>();
     auto* output = static_cast<uint8_t*>(codes.data_ptr());
     auto* scales_out = scales.data_ptr<float>();
     const unsigned sign = x.is_neg() ? 0x80000000u : 0u;

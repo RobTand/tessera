@@ -854,11 +854,11 @@ void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at:
                 top_k > 0 && (proj == 1 || proj == 2) && (nt == 1 || nt == proj), "invalid W4A4 dimensions");
     Params p{};
     TORCH_CHECK(uintptr_t(wire[0].const_data_ptr()) % 16 == 0, "words must be 16-byte aligned");
-    p.words = wire[0].const_data_ptr<int32_t>(); p.seeds = seeds.const_data_ptr<int16_t>();
-    p.kperm = wire[2].const_data_ptr<int32_t>(); p.rate_offsets = wire[3].const_data_ptr<int32_t>();
-    p.expert_offsets = wire[4].const_data_ptr<int64_t>(); p.tables = tables.const_data_ptr<uint8_t>();
-    p.scale_plane = wire[6].const_data_ptr<uint8_t>(); p.scale_lut = wire[7].const_data_ptr<uint8_t>();
-    p.weight_global = wire[8].const_data_ptr<float>();
+    p.words = wire[0].mutable_data_ptr<int32_t>(); p.seeds = seeds.mutable_data_ptr<int16_t>();
+    p.kperm = wire[2].mutable_data_ptr<int32_t>(); p.rate_offsets = wire[3].mutable_data_ptr<int32_t>();
+    p.expert_offsets = wire[4].mutable_data_ptr<int64_t>(); p.tables = tables.mutable_data_ptr<uint8_t>();
+    p.scale_plane = wire[6].mutable_data_ptr<uint8_t>(); p.scale_lut = wire[7].mutable_data_ptr<uint8_t>();
+    p.weight_global = wire[8].mutable_data_ptr<float>();
     p.experts = e; p.table_experts = tables.size(0); p.groups = groups; p.rows = rows; p.window = window;
     p.top_k = top_k; p.a_row_mode = !routing.empty() && proj == 1; p.limit = limit; p.input_global = input_global;
     at::Tensor x, partials, carry, inverse, routed;
@@ -881,7 +881,7 @@ void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at:
         TORCH_CHECK(inputs[1].sizes() == at::IntArrayRef({m, groups}) && inputs[1].scalar_type() == at::kByte,
                     "activation scales require uint8 [input rows, K/16]");
         x = aligned(inputs[0], 8);
-        p.x = x.const_data_ptr<uint8_t>(); p.a_scale = inputs[1].const_data_ptr<uint8_t>();
+        p.x = x.mutable_data_ptr<uint8_t>(); p.a_scale = inputs[1].mutable_data_ptr<uint8_t>();
         if (out_scales) {
             TORCH_CHECK(out.scalar_type() == at::kByte, "output codes must have uint8 dtype");
             TORCH_CHECK(!out_scales->is_neg(), "RDNA output scales must not be a lazy negative view");
@@ -899,7 +899,7 @@ void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at:
             TORCH_CHECK(shared->device() == out.device() && shared->is_contiguous() &&
                         shared->scalar_type() == at::kBFloat16 && shared->sizes() == out.sizes(),
                         "shared requires contiguous BF16 [tokens, rows] on the output device");
-            token.shared = reinterpret_cast<const uint16_t*>(shared->const_data_ptr<at::BFloat16>());
+            token.shared = reinterpret_cast<const uint16_t*>(shared->mutable_data_ptr<at::BFloat16>());
         }
         if (routing.empty()) {
             TORCH_CHECK(e == 1 && top_k == 1 && !routed_bm, "dense needs one expert");
@@ -907,9 +907,9 @@ void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at:
             TORCH_CHECK((routed_bm == 16 || routed_bm == 32 || (proj == 1 && routed_bm == 64)) && routing.size() == (proj == 1 ? 4 : 3)
                         && routing[0].numel() == e+1 && routing[1].numel() == p.routes &&
                         routing[2].numel() == e+1 && (proj != 1 || routing[3].numel() == p.routes), "invalid route index");
-            p.offsets = routing[0].const_data_ptr<int32_t>(); p.sorted = routing[1].const_data_ptr<int32_t>();
-            p.prefix = routing[2].const_data_ptr<int32_t>();
-            if (proj == 1) p.route_weight = routing[3].const_data_ptr<float>();
+            p.offsets = routing[0].mutable_data_ptr<int32_t>(); p.sorted = routing[1].mutable_data_ptr<int32_t>();
+            p.prefix = routing[2].mutable_data_ptr<int32_t>();
+            if (proj == 1) p.route_weight = routing[3].mutable_data_ptr<float>();
         }
     }
     LaunchShape shape;
@@ -952,7 +952,7 @@ void reduce(const at::Tensor& routed, const Tensors& shared, at::Tensor out, int
     require_planes({routed}, out); require_planes(shared, out);
     TORCH_CHECK(routed.sizes() == at::IntArrayRef({out.size(0) * top_k, out.size(1)}) &&
                 (shared.empty() || (shared.size() == 1 && shared[0].sizes() == out.sizes())), "invalid RDNA sum shapes");
-    auto bits = [](const at::Tensor& t) { return reinterpret_cast<const uint16_t*>(t.const_data_ptr<at::BFloat16>()); };
+    auto bits = [](const at::Tensor& t) { return reinterpret_cast<const uint16_t*>(t.mutable_data_ptr<at::BFloat16>()); };
     C10_HIP_CHECK(sum_routes(bits(routed), shared.empty() ? nullptr : bits(shared[0]),
         reinterpret_cast<uint16_t*>(out.mutable_data_ptr<at::BFloat16>()), out.size(0), top_k, out.size(1),
         c10::hip::getCurrentHIPStream()));

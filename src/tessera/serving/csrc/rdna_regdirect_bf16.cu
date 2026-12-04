@@ -569,9 +569,9 @@ void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at:
                 "invalid RDNA table shape");
     TORCH_CHECK(tables.size(1) == 1 || tables.size(1) == proj, "invalid RDNA table projection count");
     Params p{};
-    p.words = wire[0].const_data_ptr<int32_t>(); p.seeds = seeds.const_data_ptr<int16_t>();
-    p.kperm = wire[2].const_data_ptr<int32_t>(); p.rate_offsets = wire[3].const_data_ptr<int32_t>();
-    p.expert_offsets = wire[4].const_data_ptr<int64_t>(); p.tables = reinterpret_cast<const uint16_t*>(tables.const_data_ptr<at::BFloat16>());
+    p.words = wire[0].mutable_data_ptr<int32_t>(); p.seeds = seeds.mutable_data_ptr<int16_t>();
+    p.kperm = wire[2].mutable_data_ptr<int32_t>(); p.rate_offsets = wire[3].mutable_data_ptr<int32_t>();
+    p.expert_offsets = wire[4].mutable_data_ptr<int64_t>(); p.tables = reinterpret_cast<const uint16_t*>(tables.mutable_data_ptr<at::BFloat16>());
     p.experts = e; p.table_experts = tables.size(0); p.groups = groups; p.rows = rows; p.window = window;
     p.top_k = top_k; p.a_row_mode = a_mode; p.limit = limit;
     at::Tensor x, partials, carry;
@@ -587,8 +587,8 @@ void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at:
         TORCH_CHECK(inputs[0].sizes() == at::IntArrayRef({a_rows, 16LL * groups}) &&
                     inputs[1].sizes() == at::IntArrayRef({e, proj, rows}), "invalid RDNA activation or scale shape");
         x = aligned(inputs[0], 16);
-        p.x = reinterpret_cast<const uint16_t*>(x.const_data_ptr<at::BFloat16>());
-        p.w_scale = inputs[1].const_data_ptr<float>();
+        p.x = reinterpret_cast<const uint16_t*>(x.mutable_data_ptr<at::BFloat16>());
+        p.w_scale = inputs[1].mutable_data_ptr<float>();
         p.out = reinterpret_cast<uint16_t*>(out.mutable_data_ptr<at::BFloat16>());
         if (routing.empty()) {
             TORCH_CHECK(e == 1 && top_k == 1, "dense RDNA needs one expert and one route per token");
@@ -597,11 +597,11 @@ void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at:
                         routing[1].numel() == p.routes && routing[2].numel() == int64_t(e) + 1, "invalid RDNA route index");
             TORCH_CHECK(routed_bm == 16 || routed_bm == 32 || (proj == 1 && routed_bm == 64),
                         "routed_bm requires 16 or 32 rows for gate/up, or 16, 32 or 64 for down");
-            p.offsets = routing[0].const_data_ptr<int32_t>(); p.sorted = routing[1].const_data_ptr<int32_t>();
-            p.prefix = routing[2].const_data_ptr<int32_t>();
+            p.offsets = routing[0].mutable_data_ptr<int32_t>(); p.sorted = routing[1].mutable_data_ptr<int32_t>();
+            p.prefix = routing[2].mutable_data_ptr<int32_t>();
             if (routing.size() == 4) {
                 TORCH_CHECK(proj == 1 && routing[3].numel() == p.routes, "invalid RDNA down route weights");
-                p.route_weight = routing[3].const_data_ptr<float>();
+                p.route_weight = routing[3].mutable_data_ptr<float>();
             }
         }
     }
@@ -638,7 +638,7 @@ void reduce(const at::Tensor& routed, const Tensors& shared, at::Tensor out, int
     require_planes({routed}, out); require_planes(shared, out);
     TORCH_CHECK(routed.sizes() == at::IntArrayRef({out.size(0) * top_k, out.size(1)}) &&
                 (shared.empty() || (shared.size() == 1 && shared[0].sizes() == out.sizes())), "invalid RDNA sum shapes");
-    auto bits = [](const at::Tensor& t) { return reinterpret_cast<const uint16_t*>(t.const_data_ptr<at::BFloat16>()); };
+    auto bits = [](const at::Tensor& t) { return reinterpret_cast<const uint16_t*>(t.mutable_data_ptr<at::BFloat16>()); };
     C10_HIP_CHECK(sum_routes(bits(routed), shared.empty() ? nullptr : bits(shared[0]),
         reinterpret_cast<uint16_t*>(out.mutable_data_ptr<at::BFloat16>()), out.size(0), top_k, out.size(1),
         c10::hip::getCurrentHIPStream()));

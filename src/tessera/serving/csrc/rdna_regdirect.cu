@@ -812,9 +812,9 @@ void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at:
     TORCH_CHECK((tables.size(0) == 1 || tables.size(0) == e) && tables.size(2) == (1 << window),
                 "invalid RDNA table shape");
     Params p{};
-    p.words = wire[0].const_data_ptr<int32_t>(); p.seeds = seeds.const_data_ptr<int16_t>();
-    p.kperm = wire[2].const_data_ptr<int32_t>(); p.rate_offsets = wire[3].const_data_ptr<int32_t>();
-    p.expert_offsets = wire[4].const_data_ptr<int64_t>(); p.tables = tables.const_data_ptr<uint8_t>();
+    p.words = wire[0].mutable_data_ptr<int32_t>(); p.seeds = seeds.mutable_data_ptr<int16_t>();
+    p.kperm = wire[2].mutable_data_ptr<int32_t>(); p.rate_offsets = wire[3].mutable_data_ptr<int32_t>();
+    p.expert_offsets = wire[4].mutable_data_ptr<int64_t>(); p.tables = tables.mutable_data_ptr<uint8_t>();
     p.experts = e; p.table_experts = tables.size(0); p.groups = groups; p.rows = rows; p.window = window;
     p.top_k = top_k; p.a_row_mode = a_mode; p.limit = limit;
     at::Tensor x, x_lo, partials, carry;
@@ -835,14 +835,14 @@ void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at:
         TORCH_CHECK(inputs[0].scalar_type() == at::kByte && inputs[1].scalar_type() == at::kFloat &&
                     inputs[2].scalar_type() == at::kFloat, "invalid RDNA activation or scale dtype");
         x = aligned(inputs[0], limits.gfx11 ? 16 : 8);
-        p.x = x.const_data_ptr<uint8_t>(); p.a_scale = inputs[1].const_data_ptr<float>();
-        p.w_scale = inputs[2].const_data_ptr<float>();
+        p.x = x.mutable_data_ptr<uint8_t>(); p.a_scale = inputs[1].mutable_data_ptr<float>();
+        p.w_scale = inputs[2].mutable_data_ptr<float>();
         if (paired) {
             TORCH_CHECK(inputs[3].sizes() == x.sizes() && inputs[4].sizes() == inputs[1].sizes() &&
                         inputs[3].scalar_type() == at::kByte && inputs[4].scalar_type() == at::kFloat,
                         "invalid RDNA x_lo or a_scale_lo shape or dtype");
             x_lo = aligned(inputs[3], limits.gfx11 ? 16 : 8);
-            p.x_lo = x_lo.const_data_ptr<uint8_t>(); p.a_scale_lo = inputs[4].const_data_ptr<float>();
+            p.x_lo = x_lo.mutable_data_ptr<uint8_t>(); p.a_scale_lo = inputs[4].mutable_data_ptr<float>();
         }
         p.out = reinterpret_cast<uint16_t*>(out.mutable_data_ptr<at::BFloat16>());
         if (routing.empty()) {
@@ -854,11 +854,11 @@ void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at:
             TORCH_CHECK(routed_bm == per_tile || routed_bm == 2 * per_tile ||
                         (proj == 1 && routed_bm == 4 * per_tile),
                         "invalid RDNA routed tile width for this projection");
-            p.offsets = routing[0].const_data_ptr<int32_t>(); p.sorted = routing[1].const_data_ptr<int32_t>();
-            p.prefix = routing[2].const_data_ptr<int32_t>();
+            p.offsets = routing[0].mutable_data_ptr<int32_t>(); p.sorted = routing[1].mutable_data_ptr<int32_t>();
+            p.prefix = routing[2].mutable_data_ptr<int32_t>();
             if (routing.size() == 4) {
                 TORCH_CHECK(proj == 1 && routing[3].numel() == p.routes, "invalid RDNA down route weights");
-                p.route_weight = routing[3].const_data_ptr<float>();
+                p.route_weight = routing[3].mutable_data_ptr<float>();
             }
         }
     }
@@ -906,7 +906,7 @@ void reduce(const at::Tensor& routed, const Tensors& shared, at::Tensor out, int
     require_planes({routed}, out); require_planes(shared, out);
     TORCH_CHECK(routed.sizes() == at::IntArrayRef({out.size(0) * top_k, out.size(1)}) &&
                 (shared.empty() || (shared.size() == 1 && shared[0].sizes() == out.sizes())), "invalid RDNA sum shapes");
-    auto bits = [](const at::Tensor& t) { return reinterpret_cast<const uint16_t*>(t.const_data_ptr<at::BFloat16>()); };
+    auto bits = [](const at::Tensor& t) { return reinterpret_cast<const uint16_t*>(t.mutable_data_ptr<at::BFloat16>()); };
     C10_HIP_CHECK(sum_routes(bits(routed), shared.empty() ? nullptr : bits(shared[0]),
         reinterpret_cast<uint16_t*>(out.mutable_data_ptr<at::BFloat16>()), out.size(0), top_k, out.size(1),
         c10::hip::getCurrentHIPStream()));

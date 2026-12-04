@@ -518,6 +518,10 @@ class _RankLocalPackedIntake:
             from . import rdna_target as rd_target
 
             if rd_target.is_rdna_device(device):
+                # Option 2 (architecture-portable checkpoint wires): RDNA intake
+                # re-packs cleanly from the portable wire without rejecting NVIDIA
+                # routed_native_library tokens; per-platform RDNA resident pricing
+                # lives in tessera.resident_pricing.
                 if _piece_major_requested():
                     raise ValueError(
                         f"{self.target}: {ENV_PIECE_MAJOR} is not supported with RDNA register-direct"

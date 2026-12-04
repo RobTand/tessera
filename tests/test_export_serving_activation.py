@@ -87,6 +87,110 @@ def test_routed_fp8_t2_export_admission(monkeypatch):
         export.project_expert_plan(shapes, config, {stack: choice})
 
 
+def test_rdna_routed_pricing_and_portable_export_admission(monkeypatch):
+    from tessera.resident_pricing import RDNA_PRICING_PLATFORMS, rdna_regdirect_stack_bytes
+    from tessera.routed_fused import ENV_E4M3_MMA
+
+    monkeypatch.delenv(ENV_E4M3_MMA, raising=False)
+    stack = "model.layers.0.mlp.experts"
+    # 64x64 is valid on RDNA (not a multiple of SM121's 128-row tile) and divisible for TP2.
+    shapes = {f"{stack}.{e}.{role}.weight": (64, 64)
+              for e in range(2) for role in export.EXPERT_PROJECTIONS}
+    config = {"hidden_size": 64, "moe_intermediate_size": 64, "num_experts": 2}
+    rates = (4,) * 64
+    layouts = [
+        {"expert": e, "group": "w13" if role != "down_proj" else "w2", "projection": role,
+         "rows": 64, "cols": 64, "rates": rates, "window_bits": 14}
+        for e in range(2) for role in export.EXPERT_PROJECTIONS
+    ]
+    classes = [{"start": 0, "end": 2, "q256": {"w13": [1024, 1024], "w2": [1024]}}]
+
+    for platform in sorted(RDNA_PRICING_PLATFORMS):
+        # Option 2: portable native_library metadata is preserved on RDNA exports.
+        for grid, contract, expected_lib in (
+            ("BF16", BF16_ACTIVATION_CONTRACT, "value"),
+            ("E4M3", "fp8_per_token_dynamic", "e4m3mma"),
+            ("E4M3", FP8_T2, "tessera_regdirect_routed"),
+            ("E2M1x2", "e2m1_group16_ue4m3_static", None),
+        ):
+            plan = export.project_expert_plan(
+                shapes, config, {stack: {"grid": grid, "q256": 1024, "activation_contract": contract}},
+                target_platform=platform,
+            )
+            assert plan["stacks"][stack]["native_library"] == expected_lib
+
+        # RDNA refuses W4A4 T2 at export admission and at pricing.
+        with pytest.raises((SystemExit, ValueError), match="two-term|e2m1_group16_ue4m3_dynamic_t2|W4A4"):
+            export.project_expert_plan(
+                shapes, config, {stack: {"grid": "E2M1x2", "q256": 1024, "activation_contract": NVFP4_T2}},
+                target_platform=platform,
+            )
+        with pytest.raises(ValueError, match="two-term|e2m1_group16_ue4m3_dynamic_t2|W4A4"):
+            export.routed_stack_resident_bytes(
+                "TESSERA_NVFP4", 2, layouts, expert_classes=classes, native_library=None,
+                activation_contract=NVFP4_T2, backend=platform,
+            )
+
+        # Priced bytes match exact RDNA stack bytes + moe_route inverse (0 for NVFP4),
+        # accepting every portable native_library value without rejecting NVIDIA tokens.
+        for family, contract, libs, exp_stack in (
+            ("TESSERA_BF16", BF16_ACTIVATION_CONTRACT, ("value", None), 4 * 2),
+            ("TESSERA_FP8", "fp8_per_token_dynamic", ("e4m3mma", "e4m3", None), 4 * 2),
+            ("TESSERA_FP8", FP8_T2, ("tessera_regdirect_routed", "e4m3mma", None), 4 * 2),
+            ("TESSERA_NVFP4", "e2m1_group16_ue4m3_static", (None,), 0),
+        ):
+            want_units = (
+                rdna_regdirect_stack_bytes(family, 64, [rates, rates], projection_group="gate_up",
+                                           window_bits=14, experts=2, backend=platform)
+                + rdna_regdirect_stack_bytes(family, 64, [rates, rates], projection_group="down",
+                                             window_bits=14, experts=2, backend=platform)
+            )
+            for lib in libs:
+                got = export.routed_stack_resident_bytes(
+                    family, 2, layouts, expert_classes=classes, native_library=lib,
+                    activation_contract=contract, backend=platform,
+                )
+                assert got == (want_units, exp_stack)
+
+            # TP2 rank cut: w13 rows cut to 32, w2 cols cut to 32.
+            want_tp2 = (
+                rdna_regdirect_stack_bytes(family, 32, [rates, rates], projection_group="gate_up",
+                                           window_bits=14, experts=2, backend=platform)
+                + rdna_regdirect_stack_bytes(family, 64, [rates[:32], rates[:32]], projection_group="down",
+                                             window_bits=14, experts=2, backend=platform)
+            )
+            got_tp2 = export.routed_stack_resident_bytes(
+                family, 2, layouts, expert_classes=classes, native_library=libs[0],
+                activation_contract=contract, backend=platform, tp_size=2, tp_rank=1,
+            )
+            assert got_tp2 == (want_tp2, exp_stack)
+
+    # Non-RDNA / generic tokens stay refused.
+    for bad in ("rocm", "gfx1100", "GFX1201"):
+        with pytest.raises(ValueError, match=rf"backend {bad!r}"):
+            export.routed_stack_resident_bytes(
+                "TESSERA_FP8", 2, layouts, expert_classes=classes, native_library="e4m3mma",
+                backend=bad,
+            )
+
+    # Unsupported gfx target_platform refuses fail-closed instead of silently pricing as CUDA.
+    for bad_target in ("gfx1100", "gfx942"):
+        with pytest.raises(SystemExit, match=rf"target-platform {bad_target!r}"):
+            export._pricing_backend(bad_target)
+    assert export._pricing_backend(None) == "cuda"
+    assert export._pricing_backend("sm_121") == "cuda"
+    for platform in sorted(RDNA_PRICING_PLATFORMS):
+        assert export._pricing_backend(platform) == platform
+        # Contract-unbacked families on RDNA refuse without allow_unserveable, and record override with it.
+        export._check_target_platform_backing(platform, "TESSERA_BF16", stack, allow_unserveable=False)
+        for unbacked in ("TESSERA_FP8", "TESSERA_NVFP4"):
+            with pytest.raises(SystemExit, match=rf"{platform}.*does not back"):
+                export._check_target_platform_backing(platform, unbacked, stack, allow_unserveable=False)
+            ov = []
+            export._check_target_platform_backing(platform, unbacked, stack, allow_unserveable=True, overrides=ov)
+            assert len(ov) == 1 and ov[0]["target"] == stack
+
+
 @pytest.mark.parametrize("grid,rung,operator", [("E2M1x2", 896, NVFP4_T2), ("E4M3", 1024, FP8_T2)])
 @pytest.mark.parametrize("routed", [False, True], ids=["dense", "routed"])
 @pytest.mark.parametrize("override", [False, True], ids=["strict", "override"])

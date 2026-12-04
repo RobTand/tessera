@@ -25,11 +25,13 @@ if __package__:
         source_part_identity, source_roster_identity, tensor_names, unique_json_pairs,
         write_serving_manifest)
     from .resident_pricing import (
-        NATIVE_WINDOW_BITS, ROUTED_FUSED_BDESC_INTS, ROUTED_FUSED_BLOCK_COLS, ROUTED_FUSED_RUN_PAIR_INTS,
-        _require_native_window_bits, lut_launch_bytes, require_resident_pricing_backend,
-        routed_fused_table_bytes, routed_window_unit_resident_bytes)
+        NATIVE_WINDOW_BITS, RDNA_PRICING_PLATFORMS, RDNA_TILE_ROWS, ROUTED_FUSED_BDESC_INTS,
+        ROUTED_FUSED_BLOCK_COLS, ROUTED_FUSED_RUN_PAIR_INTS, _require_native_window_bits,
+        is_rdna_pricing_backend, lut_launch_bytes, rdna_dense_resident_bytes, rdna_group_rates,
+        rdna_regdirect_stack_bytes, rdna_roles_eligible, rdna_routed_stack_resident_bytes,
+        require_resident_pricing_backend, routed_fused_table_bytes, routed_window_unit_resident_bytes)
     from .metadata import (
-        SUPPORTED_QUANT_METHODS, activation_quant_method, fp4_predicate_record, module_activation_contract,
+        FP8_T2, SUPPORTED_QUANT_METHODS, activation_quant_method, fp4_predicate_record, module_activation_contract,
         requires_input_global_scale, routed_native_library)
 else:
     # A producer can import this file by path without installing Tessera.
@@ -59,6 +61,7 @@ else:
     _pricing = import_module(".resident_pricing", _namespace)
     globals().update((name, value) for name, value in vars(_pricing).items() if not name.startswith("__"))
     _metadata = import_module(".metadata", _namespace)
+    FP8_T2 = _metadata.FP8_T2
     SUPPORTED_QUANT_METHODS = _metadata.SUPPORTED_QUANT_METHODS
     activation_quant_method = _metadata.activation_quant_method
     fp4_predicate_record = _metadata.fp4_predicate_record
@@ -261,10 +264,31 @@ def dense_resident_bytes_resident_mode(family: str, rows: int, cols: int,
     The old expanded tensor formula is available only for an explicitly named
     reference decoder; missing native layout must never silently price it.
     """
-    require_resident_pricing_backend(backend)
+    require_resident_pricing_backend(backend, allow_rdna=True)
     if family not in ("TESSERA_BF16", "TESSERA_FP8", "TESSERA_NVFP4"):
         raise ValueError(f"no resident-mode accounting for family {family!r}")
     scale_bytes = static_input_scale_bytes(family, activation_contract)
+    if is_rdna_pricing_backend(backend):
+        if decoder != "native":
+            raise ValueError(f"RDNA dense resident accounting supports decoder='native', got {decoder!r}")
+        if trellis_table_bytes:
+            raise ValueError("RDNA register-direct roles retain no TCQ trellis tables")
+        # Matches serving.native_window.prepare_dense_native_module: one-term
+        # BF16/FP8 dense modules whose wire fails RDNA K=16 group-rate eligibility
+        # fall back to LANE_TRITON (PreparedDenseNativeModule, TILE_ROWS=512),
+        # whereas two-term FP8 and W4A4 fail closed on RDNA.
+        if not (family in ("TESSERA_BF16", "TESSERA_FP8") and activation_contract != FP8_T2
+                and native_roles and not rdna_roles_eligible(native_roles)):
+            return rdna_dense_resident_bytes(
+                family, rows, cols, native_roles, backend=backend, activation_contract=activation_contract,
+            )
+        for role in native_roles:
+            tile = role.get("tile_rows")
+            if tile is None or isinstance(tile, bool) or int(tile) != 512:
+                raise ValueError(
+                    f"RDNA LANE_TRITON dense fallback requires tile_rows=512 "
+                    f"(PreparedDenseNativeModule), got {tile!r}"
+                )
     if family == "TESSERA_NVFP4":
         if decoder == "torch_window":
             return rows * cols // 2 + rows * cols // 16 + scale_bytes + trellis_table_bytes
@@ -415,14 +439,18 @@ def per_rank_fit_items(*, tp_size: int, routed_bytes_by_rank, mtp_duplicate_byte
                  "descriptors, the expert inverse and class counters); "
                  "mtp_draft_embed_head_duplicate_bytes is the MTP draft's own rank-local "
                  "embed_tokens + lm_head (0 when the config declares no draft layers). "
-                 "dense_static_input_scale_bytes counts one replicated 4-byte input scale per static NVFP4 module. "
+                 "dense_static_input_scale_bytes counts one replicated 4-byte input scale per static NVFP4 module "
+                 "on CUDA (0 on RDNA, where nvfp4_route deletes the static input scale tensor). "
                  "Each dense module already includes its scale in resident_bytes_resident_mode. "
                  "This per-rank sum excludes other dense tensors and passthrough tensors."),
     }
 
 
-def dense_static_scale_bytes(modules):
+def dense_static_scale_bytes(modules, *, backend: str = "cuda"):
     """FP32 input scales replicated on each rank, including fused dense modules."""
+    require_resident_pricing_backend(backend, allow_rdna=True)
+    if is_rdna_pricing_backend(backend):
+        return 0
     return sum(static_input_scale_bytes(m["family"], m.get("activation_contract"))
                for m in modules.values() if m.get("structure") not in ("routed_moe", "embedding_gather"))
 
@@ -1028,9 +1056,11 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
             for rank, row in enumerate(block["ranks"]):
                 routed[rank] += row["items"]["routed_moe_resident_mode_bytes"]
             duplicate += block["ranks"][0]["items"]["mtp_draft_embed_head_duplicate_bytes"]
+        target = identity["options"].get("target_platform")
+        merge_backend = target if is_rdna_pricing_backend(target) else "cuda"
         manifest["totals"]["per_rank"] = per_rank_fit_items(
             tp_size=tp, routed_bytes_by_rank=routed, mtp_duplicate_bytes=duplicate,
-            mtp_layers=draft, dense_static_scale_bytes=dense_static_scale_bytes(modules))
+            mtp_layers=draft, dense_static_scale_bytes=dense_static_scale_bytes(modules, backend=merge_backend))
     # No output directory or loadable config exists until every proof above passes.
     out.mkdir(parents=True)
     transfer = shutil.move if move else shutil.copy2
