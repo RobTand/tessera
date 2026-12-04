@@ -7763,6 +7763,7 @@ ts_py_library(
     deps = [
         "//src/tessera:__init__",
         "//src/tessera:cached_unit",
+        "//src/tessera:compact_prep",
         "//src/tessera:export_serving",
         "//src/tessera:fused",
         "//src/tessera:serving/__init__",

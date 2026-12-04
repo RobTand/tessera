@@ -3153,6 +3153,8 @@ must be on the input embedding's device.
 
 The exporter accepts an explicit T8, T16, or T4 plan for a censused untied
 head. PrismaQuant's head allocation decision remains with the owner of #750.
+The exporter checks head geometry against the family's reader rules.
+T16 accepts any positive column count.
 Partition validation maps the full source weight key to the canonical LM head target.
 The manifest and config must name that target. Validation and assembly reject tensor keys that map to the same runtime parameter.
 The T16 and T4 head tests

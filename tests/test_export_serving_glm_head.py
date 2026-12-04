@@ -10,10 +10,11 @@ from safetensors.torch import load_file, save_file
 
 from export_serving_support import HIDDEN, STACK, _config, _declare_fixture_geometry, _write
 from tessera import cached_unit, export_serving as export
+from tessera.compact_prep import require_compact_cut
 from tessera.fused import parse_fused
 from tessera.serving.contract import construction_entry, vllm_module_name
 from tessera.serving.head_route import require_head_geometry
-from tessera.serving.scheme import parse_tessera_blob_for_scheme
+from tessera.serving.scheme import parse_compact_blob_for_scheme, parse_tessera_blob_for_scheme
 from tessera.serving_parts import (
     merge_serving_parts, sha256_file, source_identity, source_part_identity, validate_serving_part,
     wire_input_scale_key,
@@ -428,3 +429,21 @@ def test_part_output_rejects_two_keys_for_one_runtime_parameter(tmp_path, monkey
         else:
             merge_serving_parts(parts, merged, src)
     assert not merged.exists()
+
+
+def test_t16_head_exports_odd_width_and_reads_all_tp4_cuts(tmp_path, monkeypatch):
+    source = config(64, 31)
+    source["architectures"] = [QWEN4]
+    head = torch.arange(64 * 31).reshape(64, 31).sin().bfloat16()
+    src = _write(tmp_path, {RUNTIME_HEAD: head}, source)
+    out = run_export(src, monkeypatch, {RUNTIME_HEAD: {"grid": "BF16", "q256": 1792}},
+                     "--fit-tp-size", "4", "--layers", "0", grid="BF16")
+    target = RUNTIME_HEAD.removesuffix(".weight")
+    quant = json.loads((out / "config.json").read_text())["quantization_config"]
+    group, = quant["config_groups"].values()
+    assert group["targets"] == [target]
+    blob = load_file(str(out / "model.safetensors"))[target + ".wire_bytes"].numpy().tobytes()
+    (role, wire), = parse_compact_blob_for_scheme(blob, group["scheme"], target, device="cpu")
+    assert (role, wire.metadata.rows, wire.metadata.columns) == ("lm_head", 64, 31)
+    for start in range(0, 64, 16):
+        assert require_compact_cut(wire, rows=(start, start + 16)) == ((start, start + 16), (0, 31))
