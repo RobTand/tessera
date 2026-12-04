@@ -185,7 +185,8 @@ def routes(expert_ids, experts, *, device, paired=False):
     if expert_ids.ndim != 2 or expert_ids.dtype not in (torch.int32, torch.int64):
         raise ValueError("expert_ids needs integer shape [tokens, top_k]")
     m, top_k = expert_ids.shape
-    if not 0 < expert_ids.numel() <= 2**31 - 1 or not 0 < top_k <= operator.index(experts) <= 2**31 - 1:
+    experts = operator.index(experts)
+    if not 0 < expert_ids.numel() <= 2**31 - 1 or not 0 < top_k <= experts <= 2**31 - 1:
         raise ValueError("invalid route count, expert count or top_k")
     ids = expert_ids.detach().cpu().flatten()
     keys, order = ids.sort(stable=True)
