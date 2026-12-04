@@ -78,7 +78,6 @@
 #include <cuda_fp4.h>
 #include <cfloat>
 #endif
-#include <atomic>
 #include <cstdint>
 #include "dense_schedule.cuh"
 #include <type_traits>
@@ -1066,11 +1065,9 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_kernel(const Params p
                 }
                 wsc[slot * BN + c] = v;
             }
-            // The expert's table(s): 32 KB each, asynchronously -- unless shared
-            // memory already holds this expert's, which it does for every item
-            // after the first of one expert or dense role. Safe
-            // because every producer passed the barrier above after its last
-            // lookup of the previous item, and consumers never read the table.
+            // Reload the tables when this CTA changes expert or dense role.
+            // A grouped multi-role launch visits each role once per superblock group.
+            // All producers passed the barrier after their last lookup. Consumers never read the tables.
             if (e != last_e) {
                 constexpr int PER16 = 16 / ELEM_BYTES;   // table entries per 16-byte copy
                 const TabT* t0 = MULTI ? static_cast<const TabT*>(role_pick(p.roles.table, e))
@@ -2054,19 +2051,6 @@ __global__ void token_sum_shared_kernel(const uint16_t* __restrict__ routed,
     o.z = ow[2];
     o.w = ow[3];
     *reinterpret_cast<uint4*>(out + t * width + c) = o;
-}
-
-int device_l2_bytes(int device) {
-    static std::atomic<int> cache[C10_COMPILE_TIME_MAX_GPUS]{};
-    static_assert(std::atomic<int>::is_always_lock_free);
-    if (device < 0 || device >= C10_COMPILE_TIME_MAX_GPUS) return 0;
-    int bytes = cache[device].load(std::memory_order_relaxed);
-    if (bytes == 0) {
-        C10_CUDA_CHECK(cudaDeviceGetAttribute(&bytes, cudaDevAttrL2CacheSize, device));
-        bytes = bytes > 0 ? bytes : -1;
-        cache[device].store(bytes, std::memory_order_relaxed);
-    }
-    return bytes;
 }
 
 int max_dynamic_smem_bytes(int device) {
@@ -3818,7 +3802,8 @@ void dense_launch(
     p.n_blocks = blocks_total;
     constexpr int terms = T2 ? 2 : 1;
     p.dense_sb_group = dense_sb_group_size(M, bm / terms, K * terms * x.element_size(),
-                                          BN * tile_words * sizeof(int32_t) / TILE_ROWS, device_l2_bytes(x.get_device()));
+                                          BN * tile_words * sizeof(int32_t) / TILE_ROWS,
+                                          at::cuda::getDeviceProperties(x.get_device())->l2CacheSize);
     p.top_k = 1;
     p.a_row_mode = 2;
     p.mul_weight = 0;
@@ -4178,7 +4163,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 #if !TESSERA_ROUTED_FUSED_FP4
     m.def("routed_fused_forward", &routed_fused_forward);
     m.def("dense_forward", &dense_forward);
-    m.def("dense_sb_group_size", [](int rows, int logical_rows, int row_bytes, int weight_bytes, int l2_bytes) {
+    m.def("dense_sb_group_size", [](int rows, int logical_rows, int row_bytes, int64_t weight_bytes, int l2_bytes) {
         TORCH_CHECK(rows >= 0 && logical_rows > 0 && row_bytes > 0 && weight_bytes >= 0, "invalid dense schedule dimensions");
         return dense_sb_group_size(rows, logical_rows, row_bytes, weight_bytes, l2_bytes);
     });
