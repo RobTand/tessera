@@ -2,6 +2,7 @@
 import hashlib
 import json
 import math
+import re
 from types import SimpleNamespace
 
 import numpy as np
@@ -50,6 +51,10 @@ class Engine(torch.nn.Module):
                                   (self.experts, "moe", RDNA_ROUTED_BF16_PAIR)):
             if self.fault == "missing route" and kind == "moe":
                 continue
+            if self.fault == "dense only":
+                kind, pair = "dense", RDNA_DENSE_BF16_PAIR
+            if self.fault == "non-RDNA pair" and kind == "dense":
+                pair = ("other", "torch_window")
             emit_route(layer, kind=kind, policy="resident", symbol=pair[0], decoder=pair[1],
                        platform="gfx1201", state="fallback" if self.fault == "fallback" else "served")
         tokens = prompts[0]["prompt_token_ids"]
@@ -105,13 +110,20 @@ def run_window(tmp_path, fault="", *, explicit=False, limit=1, engine=None):
         records.append(record)
     if fault == "unscored window SHA":
         records[1]["sha256"] = "0" * 64
+    if fault == "window bytes":
+        records[1]["byte_count"] += 1
     manifest = tmp_path / "teacher_logits.json"
     header = ({"model": "bf16-teacher", "model_dtype": "bfloat16", "vocab_size": 2} if explicit
               else {"shape": [2, 2, 2], "stored_dtype": "float64"})
     manifest.write_text(json.dumps(dict(header, windows=records, model_sha256="1" * 64, gate_ids_sha256=digest(gate))))
-    (tmp_path / "teacher_receipt.json").write_text(json.dumps({
+    capture = {
         "model": "bf16-teacher", "model_sha256": "1" * 64, "engine": {"dtype": "bfloat16"},
-        "teacher_logits_index_sha256": digest(manifest), "gate_ids_sha256": digest(gate)}))
+        "teacher_logits_index_sha256": digest(manifest), "gate_ids_sha256": digest(gate)}
+    if fault in ("teacher_logits_index_sha256", "gate_ids_sha256", "model_sha256"):
+        capture[fault] = "0" * 64
+    if fault == "teacher model dtype":
+        capture["engine"]["dtype"] = "float16"
+    (tmp_path / "teacher_receipt.json").write_text(json.dumps(capture))
     checkpoint = tmp_path / "checkpoint"
     checkpoint.mkdir()
     shards = ["a.safetensors", "b.safetensors"] if explicit else ["model.safetensors"]
@@ -123,17 +135,19 @@ def run_window(tmp_path, fault="", *, explicit=False, limit=1, engine=None):
     (checkpoint / "config.json").write_text(json.dumps({"vocab_size": 3 if fault == "partial vocab" else 2}))
     entries = {"linear": {"resident_bytes_resident_mode": 4},
                "experts": {"structure": "routed_moe", "resident_bytes_resident_mode": 4}}
+    if fault == "dense only":
+        entries["experts"]["structure"] = "dense"
     if fault == "pricing":
         entries["linear"]["resident_bytes_resident_mode"] += 1
         entries["experts"]["resident_bytes_resident_mode"] -= 1
     (checkpoint / "tessera_serving_manifest.json").write_text(json.dumps({
-        "modules": entries, "totals": {"resident_mode_bytes": 8}}))
+        "modules": entries, "totals": {"resident_mode_bytes": 9 if fault == "total" else 8}}))
     args = SimpleNamespace(checkpoint=checkpoint, gate_ids=gate, teacher_manifest=manifest, max_windows=limit,
-                           out=tmp_path / "out.json", mode="eager", platform="gfx1201",
+                           out=tmp_path / "out.json", mode="graph" if fault == "mode" else "eager", platform="gfx1201",
                            gate_ids_sha256="0" * 64 if fault == "gate SHA" else None)
     if engine is None:
         engine = Engine(fault)
-    runtime = {"device": "synthetic", "platform": args.platform, "image": "fixture",
+    runtime = {"device": "synthetic", "platform": "gfx1151" if fault == "platform" else args.platform, "image": "fixture",
                "image_declaration": {"requested": "fixture"}, "tessera_commit": "2" * 40,
                "versions": {"vllm": "fixture", "torch": torch.__version__}}
     score(args, engine, engine, SimpleNamespace(), runtime)
@@ -186,15 +200,35 @@ def test_all_windows(tmp_path):
     assert all(w["prompt_logprobs"]["verified_positions"] == 2 for w in (first, second))
 
 
-@pytest.mark.parametrize(("fault", "field"), [
-    ("student NaN", "finite"), ("student Inf", "finite"), ("teacher NaN", "finite"), ("teacher Inf", "finite"),
-    ("normalization", "normaliz"), ("teacher dtype", "dtype"), ("teacher rows", "shape"), ("vocab", "shape"),
-    ("gate shape", "shape"), ("gate SHA", "sha256"), ("unscored window SHA", "sha256"),
-    ("partial vocab", "vocab_size"), ("argmax", "anchor"), ("anchor delta", "anchor"), ("prompt shift", "prompt"), ("no prompts", "^prompt_logprobs missing$"),
-    ("short prompts", "^prompt_logprobs shape$"), ("missing token", "^prompt_logprobs missing token at 2$"),
-    ("extra fallback", "route"), ("fallback", "route"), ("missing route", "route"), ("pricing", "pric"),
+@pytest.mark.parametrize(("fault", "message"), [
+    ("student NaN", "nonfinite or non-float student logits"), ("student Inf", "nonfinite or non-float student logits"),
+    ("teacher NaN", "nonfinite teacher logp"), ("teacher Inf", "nonfinite teacher logp"),
+    ("normalization", "teacher logp normalization"),
+    ("teacher dtype", "{root}/first\\.npy: dtype"), ("teacher rows", "{root}/first\\.npy: shape"),
+    ("vocab", "student logits shape differs from teacher"), ("gate shape", "gate_ids shape"),
+    ("gate SHA", "gate_ids sha256"), ("unscored window SHA", "{root}/other\\.npy: sha256"),
+    ("window bytes", "{root}/other\\.npy: byte_count"), ("partial vocab", "checkpoint and teacher vocab_size differ"),
+    ("teacher model dtype", "BF16 teacher model and dtype"),
+    *((key, f"teacher receipt identity: {key}") for key in ("teacher_logits_index_sha256", "model_sha256", "gate_ids_sha256")),
+    ("argmax", r"sampler anchor at 2: delta=[0-9.e+-]+, argmax_agrees=False"),
+    ("anchor delta", r"sampler anchor at 2: delta=[0-9.e+-]+, argmax_agrees=True"),
+    ("prompt shift", r"prompt_logprobs at 2: delta=[0-9.e+-]+"),
+    ("no prompts", "prompt_logprobs missing"), ("short prompts", "prompt_logprobs shape"),
+    ("missing token", "prompt_logprobs missing token at 2"), ("extra fallback", "observed route outside priced modules"),
+    ("fallback", "route state for linear: fallback"), ("missing route", r"missing route for experts \(routed_moe\)"),
+    ("non-RDNA pair", r"non-RDNA route for linear: \('other', 'torch_window'\)"),
+    ("dense only", "missing dense or routed_moe route"), ("pricing", "pricing linear: served 4, priced 5"),
+    ("total", "pricing manifest total 9, served 8"), ("platform", "device platform gfx1151, expected gfx1201"),
+    ("mode", "execution_mode graph, expected eager"),
 ])
-def test_refuses_receipt(tmp_path, fault, field):
-    with pytest.raises(ValueError, match=field):
+def test_refuses_receipt(tmp_path, fault, message):
+    with pytest.raises(ValueError, match="^" + message.format(root=re.escape(str(tmp_path))) + "$"):
         run_window(tmp_path, fault)
+    assert not (tmp_path / "out.json").exists()
+
+
+@pytest.mark.parametrize("limit", [-1, 0, 3])
+def test_window_limit(tmp_path, limit):
+    with pytest.raises(ValueError, match="^max_windows outside gate corpus$"):
+        run_window(tmp_path, limit=limit)
     assert not (tmp_path / "out.json").exists()

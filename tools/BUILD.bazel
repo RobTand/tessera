@@ -786,6 +786,7 @@ ts_py_library(
         "//src/tessera:image_metadata",
         "//src/tessera:rdna_regdirect_launch",
         "//src/tessera:serving/__init__",
+        "//src/tessera:serving/census",
         "//src/tessera:serving/config",
         "//src/tessera:serving/endpoint_runtime",
         "//src/tessera:serving/flags",

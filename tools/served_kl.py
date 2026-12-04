@@ -111,8 +111,9 @@ def load_corpus(manifest_path, gate_path, gate_sha256=None):
         # The celestia index stores the model hash. The capture receipt binds the index digest to the model dtype.
         companion = manifest_path.with_name("teacher_receipt.json")
         capture, capture_sha = json_identity(companion)
-        require(capture["teacher_logits_index_sha256"] == identity and capture["gate_ids_sha256"] == digest
-                and capture["model_sha256"] == manifest["model_sha256"], "teacher receipt identity")
+        for key, expected in (("teacher_logits_index_sha256", identity), ("gate_ids_sha256", digest),
+                              ("model_sha256", manifest["model_sha256"])):
+            require(capture.get(key) == expected, f"teacher receipt identity: {key}")
         model, dtype = capture["model"], capture["engine"]["dtype"]
         teacher.update(capture_receipt_path=str(companion), capture_receipt_sha256=capture_sha)
     require(isinstance(model, str) and model and dtype in ("bfloat16", "bf16"), "BF16 teacher model and dtype")

@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tools import served_kl as kl
 from tessera.image_metadata import CENSUS_IMAGE_ENV, declared_reference
 from tessera.rdna_regdirect_launch import RDNA_REGDIRECT_PAIRS, RDNA_REGDIRECT_PLATFORMS
+from tessera.serving.census import STRUCTURE_BY_RECORD_KIND
 from tessera.serving.residency import resident_storage_bytes
 from tessera.serving.telemetry import ATTR_PREFIX, read_route
 
@@ -48,10 +49,11 @@ def audit(modules, manifest_total, platform_name, records, routes):
         route = records.pop(layer, None)
         structure = spec.get("structure", "dense")
         kl.require(structure in routes and route is not None, f"missing route for {name} ({structure})")
-        kind = {"moe": "routed_moe"}.get(route["kind"], route["kind"])
+        kind = STRUCTURE_BY_RECORD_KIND.get(route["kind"])
         symbol, decoder = route["symbol"], route["decoder"]
-        kl.require(kind == structure and route["state"] == "served" and route["platform"] == platform_name
-                   and (symbol, decoder) in RDNA_REGDIRECT_PAIRS, f"unexpected route for {name}: {route}")
+        kl.require(kind == structure and route["platform"] == platform_name, f"unexpected route for {name}: {route}")
+        kl.require(route["state"] == "served", f"route state for {name}: {route['state']}")
+        kl.require((symbol, decoder) in RDNA_REGDIRECT_PAIRS, f"non-RDNA route for {name}: {(symbol, decoder)}")
         for key in ("symbol", "decoder", "platform", "state"):
             routes[structure][key + "s"].add(route[key])
     kl.require(not records, "observed route outside priced modules")
@@ -95,7 +97,8 @@ def capture_window(llm, model, tokens, sampling, teacher):
 
 
 def score(args, llm, model, sampling, runtime):
-    kl.require(args.mode == "eager" and runtime["platform"] == args.platform, "execution_mode or device platform")
+    kl.require(args.mode == "eager", f"execution_mode {args.mode}, expected eager")
+    kl.require(runtime["platform"] == args.platform, f"device platform {runtime['platform']}, expected {args.platform}")
     ids, gate, teacher, records = kl.load_corpus(args.teacher_manifest, args.gate_ids, args.gate_ids_sha256)
     limit = len(ids) if args.max_windows is None else args.max_windows
     kl.require(0 < limit <= len(ids), "max_windows outside gate corpus")
