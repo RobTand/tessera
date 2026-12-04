@@ -12151,7 +12151,8 @@ This includes a source activation scale that maps to the same parameter as the T
 The exporter and partition validator also reject GLM MTP draft weights that share the selected head.
 The partition validator uses `tensor` as the source key for each dense role and rejects a different `source_tensor`.
 At validation and merge, the sealed plan must select the emitted grid and rung under the head's exact source key.
-Each part must emit exactly one role for each head that its sealed plan selects and the part owns.
+Part validation checks that every head selected by the sealed plan has its exact source key in the whole checkpoint.
+Each part must emit exactly one role for each selected head that it owns.
 The source key must map to the offered head's ".weight" parameter.
 Part validation and merge use the compact runtime reader to check the head scheme against the written container.
 They check the ordered roles, geometry, and byte counts against the manifest before creating the merge directory.

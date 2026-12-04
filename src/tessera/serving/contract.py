@@ -3657,10 +3657,13 @@ def require_part_runtime_names(config, output_keys, *, source_keys=(), modules=N
     offered = offered_head_owners(entry)
     plan = plan if isinstance(plan, dict) else {}
     selected = {
-        source for source in plan.keys() & owned_source_keys
-        if plan[source] not in ("PASSTHROUGH", "BF16")
+        source for source, choice in plan.items()
+        if choice not in ("PASSTHROUGH", "BF16")
         and mapped_head_owner(entry, source, offered, required=True) is not None
     }
+    for source in sorted(selected):
+        if source not in source_keys:
+            raise ValueError(f"{source}: the selected head is missing from the checkpoint")
     owners = {}
     for name, module in (modules or {}).items():
         roles = require_manifest_roles(module, name)
@@ -3709,7 +3712,7 @@ def require_part_runtime_names(config, output_keys, *, source_keys=(), modules=N
             if target != owner or wire_owner != owner:
                 raise ValueError(f"{source}: expected runtime owner {owner!r}, but target {name!r} maps to "
                                  f"{target!r} and wire {wire!r} maps to owner {wire_owner!r}")
-    if missing := selected - owners.keys():
+    if missing := selected.intersection(owned_source_keys) - owners.keys():
         raise ValueError(f"explicit plan tensor {min(missing)}: expected one emitted role, got 0")
     if entry is None:
         return {}
