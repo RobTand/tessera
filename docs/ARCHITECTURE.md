@@ -567,7 +567,7 @@ Re-stamped 2026-10-07 for issue #1036.
 The repository owns the serving Dockerfile, image job and source patch files under `images/serving`.
 The Qwen4 image patch matches GDN constituent names at the parameter separator.
 An already fused QKVZ or BA parameter keeps its checkpoint name and carries no constituent shard ID.
-The routed fused and window GEMV extensions use the C++ standard that the installed Torch build selects.
+The routed fused, routed register-direct, and window GEMV extensions use the C++ standard that the installed Torch build selects.
 Local routed methods zero padding inputs, expert IDs, and routing weights before the native expert lookup.
 vLLM supplies the row mask. Active rows retain their router IDs.
 The image job prints its job description; `--submit` submits through `tools/_suite_flux.py`.
