@@ -109,7 +109,7 @@ from types import MappingProxyType
 from typing import Any, Mapping
 
 from ..metadata import (
-    glm_mtp_vocab_weights,
+    fused_module, glm_mtp_vocab_weights,
     ACTIVATION_OPERATORS, ROUTES, SUPPORTED_QUANT_METHODS,
     EVIDENCE_CONTROL_REFERENCES,
     EVIDENCE_SMOKE_FORMS,
@@ -3673,21 +3673,33 @@ def require_head_source_names(entry, keys, owners, text) -> None:
 
 
 def require_part_runtime_names(config, output_keys, *, source_keys=(), modules=None) -> None:
-    """Bind part targets to their source heads and require unique mapped tensor keys."""
+    """Bind part targets and wires to their source owners in the runtime namespace."""
     entry = construction_entry(config.get("architectures"))
     if entry is None:
         return
     offered = offered_head_owners(entry)
     owners = {}
-    if offered and modules:
-        for name, module in modules.items():
-            for role in module["roles"]:
-                source = manifest_role_source(module.get("structure"), role)
-                owner = mapped_head_owner(entry, source, offered)
-                if owner is not None or name in offered:
+    for name, module in (modules or {}).items():
+        target = vllm_module_name(entry, name)
+        structure = module.get("structure")
+        for role in module["roles"]:
+            source = manifest_role_source(structure, role)
+            if structure == "routed_moe":
+                wire = role["tensor"].removesuffix(".weight") + ".wire"
+                owner = _mapped_part_stack(entry, source)
+                wire_owner = _mapped_part_stack(entry, wire)
+            else:
+                wire = name + ".wire_bytes"
+                fused = fused_module(source, entry["architecture"], config=config, tensor_names=source_keys)
+                owner = vllm_module_name(entry, fused[0] + ".weight" if fused else source).rpartition(".")[0]
+                wire_owner = vllm_module_name(entry, wire).rpartition(".")[0]
+                if owner in offered:
                     if name != owner:
                         raise ValueError(f"{source}: manifest target {name!r} requires canonical LM head owner {owner!r}")
                     owners[source] = owner
+            if target != owner or wire_owner != owner:
+                raise ValueError(f"{source}: expected runtime owner {owner!r}, but target {name!r} maps to "
+                                 f"{target!r} and wire {wire!r} maps to owner {wire_owner!r}")
     if owners:
         require_head_source_names(entry, source_keys, owners, config.get("text_config", config))
     seen = {}
@@ -3695,6 +3707,12 @@ def require_part_runtime_names(config, output_keys, *, source_keys=(), modules=N
         if mapped in seen:
             raise ValueError(f"{seen[mapped]} and {key} both map to runtime parameter {mapped}")
         seen[mapped] = key
+
+
+def _mapped_part_stack(entry, key):
+    mapped = vllm_module_name(entry, key)
+    prefix, marker, _ = mapped.rpartition(".experts.")
+    return prefix + marker.rstrip(".") if marker else mapped
 
 
 #: The ``WeightsMapper`` fields ``vllm_module_name`` replays, in vLLM's own
