@@ -60,7 +60,7 @@ import subprocess
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from ..arithmetic_models import GFX_ARCH_RE as _GFX_TOKEN, cuda_capability_token
+from ..arithmetic_models import GFX_ARCH_RE as _GFX_TOKEN, PlatformTokenError, cuda_capability_token, validate_platform_token
 from ..e4m3_operands import E4M3_MMA_MIN_CAPABILITY, E4M3_MMA_MIN_SM, platform_uses_fp16_e4m3_operands
 
 __all__ = [
@@ -90,17 +90,8 @@ __all__ = [
 #: never what telemetry reports.
 PLATFORM_TOKEN_ENV = "TESSERA_PLATFORM_TOKEN"
 
-#: ``sm_<digits>`` for CUDA, ``gfx<hex digits>`` for HIP.  The suffixed HIP
-#: spelling (``gfx1201:xnack-``) is a DEVICE NAME, not a token; it is stripped
-#: by :func:`gcn_arch_token` before it is ever used as a key.
-_TOKEN = re.compile(r"\A(?:sm_[0-9]+|gfx[0-9a-f]+)\Z")
-
 _ROCM_HOME_ENV = ("ROCM_HOME", "ROCM_PATH")
 _ROCM_DEFAULT = "/opt/rocm"
-
-
-class PlatformTokenError(ValueError):
-    """A platform token that no build may be keyed on."""
 
 
 class PlatformMismatchError(RuntimeError):
@@ -174,15 +165,6 @@ def gcn_arch_token(gcn_arch_name: str) -> str:
             f"{gcn_arch_name!r} is not an AMD arch name (parsed {token!r}); a platform "
             "token is read from torch's gcnArchName and never guessed from anything "
             "else -- expected a gfx architecture such as 'gfx1201'")
-    return token
-
-
-def validate_platform_token(token: Any, where: str = "target_platform") -> str:
-    if not isinstance(token, str) or not _TOKEN.match(token):
-        raise PlatformTokenError(
-            f"{where} must be a platform token -- 'sm_121' or 'gfx1201' -- got {token!r}. "
-            "A compute-capability tuple is not a token: gfx1201 and sm_120 both report "
-            "(12, 0), so a build keyed on one would be shared by two platforms.")
     return token
 
 

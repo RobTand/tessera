@@ -1718,6 +1718,7 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
+        ":arithmetic_models",
         ":serving/__init__",
         ":serving/contract",
         ":serving/scheme",

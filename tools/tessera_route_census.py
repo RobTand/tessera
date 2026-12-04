@@ -1386,7 +1386,7 @@ def expected_pairs(family, regime, kind, activation_contract=None, *, compiled, 
         pairs = route.census_expected(compiled=compiled, platform=platform)
     return pairs[regime] & launch_pairs(
         family, structure="routed_moe" if kind == "moe" else "dense", regime=regime,
-        activation_contract=activation_contract, include_experimental=True)
+        activation_contract=activation_contract, platform=platform, include_experimental=True)
 
 
 def validate_census_observations(*, phases_by_rank, identities, refusals_by_rank, declared,
