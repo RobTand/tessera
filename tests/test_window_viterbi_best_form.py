@@ -171,8 +171,8 @@ def test_an_empty_problem_answers_like_the_reference_without_launching(
 
     ``encode.viterbi_window`` accepts it -- ``rows % arity`` is 0 and the
     reference's loops are simply empty -- so it reached the fused machine,
-    where ``_init_best`` stored back step 0 into a back of shape
-    ``[nmax, 0, LOW]`` and ``_final_best`` would have read step -1.  That is
+    where ``_run_best`` (formerly ``_init_best``) would store back step 0 into
+    a back of shape ``[nmax, 0, LOW]`` and ``_final_best`` would read step -1.  That is
     an illegal access, not a wrong number: it takes the CUDA context down
     for the process.
 
