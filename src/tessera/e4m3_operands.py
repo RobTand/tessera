@@ -18,5 +18,7 @@ _FP16_OPERANDS = {
 
 def decoder_matches_platform(decoder: str, platform: str | None) -> bool:
     """Accept either stamp when a trace omits the platform."""
+    if "e4m3mma" in decoder.split("_"):
+        return not platform_uses_fp16_e4m3_operands(platform)
     fp16 = _FP16_OPERANDS.get(decoder)
     return fp16 is None or not platform or fp16 == platform_uses_fp16_e4m3_operands(platform)
