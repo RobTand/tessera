@@ -54,8 +54,10 @@ __all__ = ["fused_available", "viterbi_window_fused", "window_plan_cache_clear"]
 #: The step kernel's working set is two class-minimum buffers of ``width`` columns; this is the
 #: byte budget that sets ``width``.  GB10's L2 is 24 MB and a sixth of it is
 #: the knee, with a cliff after it: at L=16, 5.34 s at 4 MB, 6.23 s at 8 MB,
-#: 14.59 s at 16 MB (L=14: 1.31 / 1.59 / 3.78 s).  It is a measurement knob,
-#: never a correctness one -- every value returns the same bytes, `sse`
+#: 14.59 s at 16 MB (L=14: 1.31 / 1.59 / 3.78 s).  Those numbers are the
+#: step-per-launch kernel's, whose buffers crossed L2 between every step;
+#: ``_run_best`` keeps a program's buffers on its own SM, and the budget is
+#: not remeasured for it.  It is a measurement knob, never a correctness one -- every value returns the same bytes, `sse`
 #: included.
 _L2_BUDGET = int(os.environ.get("TESSERA_WINDOW_L2_BYTES", "0")) or None
 # One alternative was built, measured and dropped; the number is here so
@@ -75,7 +77,9 @@ _L2_BUDGET = int(os.environ.get("TESSERA_WINDOW_L2_BYTES", "0")) or None
 #: shape is asked for.  Principle 10 asks for graphs where they apply, and here
 #: they do: the profiler puts a step at 4.8-4.9 us of kernel while the eager
 #: loop takes 9.9 us of wall for it, and replay takes 6.3 us.  Whole-tensor,
-#: that is 2x at L=14 and L=16 (2.74 -> 1.34 s, 10.88 -> 5.30 s).
+#: that is 2x at L=14 and L=16 (2.74 -> 1.34 s, 10.88 -> 5.30 s).  Those
+#: numbers are the step-per-launch kernel's, ``1 + steps`` launches a batch;
+#: a batch is now two launches, and the graph's gain is not remeasured.
 #:
 #: An earlier reading here said graphs did not help.  It was wrong and the
 #: mistake is worth keeping: it compared a ``cudaEvent`` span against wall,
