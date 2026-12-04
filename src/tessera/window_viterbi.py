@@ -631,13 +631,11 @@ def _resolve_scan_unroll() -> int:
     raw = os.environ.get(_SCAN_UNROLL_ENV)
     if raw is None or raw == "":
         # _run_best on sm_121a (Triton 3.8, L=14, R 1..8, arity 1 and 2,
-        # weighted or not), read from Triton's own cubin: 1, 2, 4 and 8 spill
-        # nothing, 16 spills at R=4 and 32 at R=6..8.  Of those, 1 and 2 keep
-        # 48 resident warps an SM at the production shapes (R=3, R=4 and R=5 at
-        # arity 1, R=7 at arity 2; R=8 uses 1-warp CTAs capped by 32 blocks/SM);
-        # 4 drops R=3 and R=4 to 32 and 8 drops R=3 to 16 (117 registers).  2
-        # is the larger.  Occupancy is the tie-break because no board was free
-        # to time the factors.  The retired front-form _step used 32
+        # weighted or not), read from live GB10 cubins: unroll 2 spills nothing
+        # at any rate.  R=3 and R=4 (BF=1, 16 warps/CTA) compile to 40 regs and
+        # 48/48 warps/SM; R=5..8 (BF-tiled 16-warp CTAs via _fan_tile) compile
+        # to ~58-66 regs (~32 warps/SM, 0 spills, 0 inner-loop barriers at R=7).
+        # The retired front-form _step used 32
         # (docs/measurements/tessera-window-viterbi-scan-2026-09-02.md).
         return 2
     try:

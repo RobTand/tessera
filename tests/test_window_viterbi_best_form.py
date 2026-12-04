@@ -19,6 +19,7 @@ SHAPES = [
     (14, 3, 1, 64, 48),      # the production rate
     (14, 4, 1, 64, 48),      # the other production rate
     (14, 5, 1, 64, 48),      # E4-R1088's other rate at the production width
+    (14, 7, 2, 32, 33),      # E2M1x2 production rate (LOW_LE_FAN=True, ARITY=2, BF=8)
     (8, 5, 1, 32, 33),       # R > L - R: the shift is not a class stride
 ]
 

@@ -485,9 +485,13 @@ def test_the_persistent_step_spills_at_no_rate_the_wire_can_carry(tmp_path, monk
     from triton.compiler import ASTSource
     nvidia = pytest.importorskip("triton.backends.nvidia.compiler")
 
-    from tessera.window_viterbi import _fan_tile, _kernels, _resolve_scan_unroll, _tile_best
+    from tessera.window_viterbi import (
+        _BEST_TILE_ENV, _SCAN_UNROLL_ENV, _fan_tile, _kernels, _resolve_scan_unroll, _tile_best,
+    )
 
     monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "triton"))
+    monkeypatch.delenv(_BEST_TILE_ENV, raising=False)
+    monkeypatch.delenv(_SCAN_UNROLL_ENV, raising=False)
     capability = 121
     try:
         ptxas = nvidia.get_ptxas(capability).path
@@ -496,15 +500,16 @@ def test_the_persistent_step_spills_at_no_rate_the_wire_can_carry(tmp_path, monk
     kernel = _kernels().step
     types = dict(back="*u8", ctl="*i32", cols="i32", steps="i32", low="i32")
     gb10 = SimpleNamespace(multi_processor_count=48, warp_size=32)
+    scan_unroll = _resolve_scan_unroll()
     spills = {}
     for rate, arity, weighted in itertools.product(range(1, 9), (1, 2), (False, True)):
         low = 1 << (14 - rate)
         fan = 1 << rate
         bl, bc, warps = _tile_best(low, 128, gb10)
-        bf, warps = _fan_tile(fan, low, bl, bc, warps, gb10)
+        bf, warps = _fan_tile(fan, low, bl, bc, warps, gb10, scan_unroll)
         values = dict(ARITY=arity, FAN=fan, RATE=rate, HAS_W=weighted, BACK_U8=True,
                       BL=bl, BC=bc, BF=bf, LOW_LE_FAN=(low <= fan),
-                      SCAN_UNROLL=_resolve_scan_unroll())
+                      SCAN_UNROLL=scan_unroll)
         signature = {name: "constexpr" if name in values else types.get(name, "*fp32")
                      for name in kernel.arg_names}
         compiled = triton.compile(ASTSource(kernel, signature, values),
