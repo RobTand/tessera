@@ -35,7 +35,7 @@ DECLARATION_SCHEMA = "tessera.runtime-image-declaration/1"
 DECLARATION_SOURCE = "launcher_repo_digests"
 
 
-_REPOSITORY = r"(?P<repository>(?:[a-z0-9][a-z0-9.-]*:0*(?P<port>[0-9]{1,5})/)?[a-z0-9](?:[a-z0-9._/-]*[a-z0-9])?)"
+_REPOSITORY = r"(?P<repository>(?:[a-z0-9][a-z0-9.-]*:(?P<port>[1-9][0-9]{0,4})/)?[a-z0-9](?:[a-z0-9._/-]*[a-z0-9])?)"
 _REFERENCE = re.compile(rf"{_REPOSITORY}(?:@(?P<digest>sha256:[0-9a-f]{{64}})|:(?P<tag>[\w][\w.-]*))?")
 
 
@@ -48,7 +48,7 @@ def parse_reference(reference: str) -> tuple[str, str | None, str | None]:
     the pinned one.
     """
     match = _REFERENCE.fullmatch(reference)
-    if match and (match["port"] is None or 1 <= int(match["port"]) <= 65535):
+    if match and (match["port"] is None or int(match["port"]) <= 65535):
         return match["repository"], match["tag"], match["digest"]
     return reference, None, None
 
