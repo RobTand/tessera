@@ -17,6 +17,8 @@ from functools import lru_cache
 import hashlib
 import inspect
 import json
+import math
+import struct
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 from weakref import ReferenceType, WeakKeyDictionary, ref
@@ -185,6 +187,47 @@ def encoding_input_identity(weight, unit_name: str, grid, q256: int, *,
                                   **served_recipe(grid, q256, structure).to_config()},
                        "encoder_source_sha256": encoder_source_sha256(),
                        "encoder_fixture_id": encoder_fixture_id().hex()})
+
+
+def dense_cache_key(part):
+    return f"{part.tensor}[{part.row_offset}:{part.row_offset + part.source_rows}]"
+
+
+def dense_role_name(part, total_rows):
+    """Return the encoder's wire unit ID for a dense role."""
+    if part.row_offset == 0 and part.source_rows == total_rows:
+        return part.tensor
+    return dense_cache_key(part)
+
+
+def dense_role_unit_key(part, total_rows):
+    return ActivationSource.unit_name(dense_role_name(part, total_rows))
+
+
+def dense_role_input_identity(identity, part, total_rows, *, input_global_scale):
+    """Bind a dense encoding identity to its source rows and served scale.
+
+    Derive identity from the sliced weight and the parent tensor's Hessian.
+    Supply the module's served fp32 scale, or None for a scale-free operator.
+    """
+    key = dense_role_unit_key(part, total_rows)
+    if (part.padding_rows or part.row_offset < 0 or part.source_rows <= 0
+            or part.row_offset + part.source_rows > total_rows):
+        raise ValueError(f"{key}: cached dense role requires an unpadded source row range")
+    if (identity["schema"] != ENCODING_INPUT_SCHEMA
+            or identity["unit"] != ActivationSource.unit_name(part.tensor)
+            or identity["source"]["shape"][0] != part.rows):
+        raise ValueError(f"{key}: cached dense role differs from its parent or sliced weight")
+    if key == identity["unit"]:
+        return identity
+    result = dict(identity, unit=key, dense_slice={
+        "tensor": part.tensor, "row_offset": part.row_offset, "source_rows": part.source_rows,
+        "rows": part.rows, "padding_rows": part.padding_rows})
+    if input_global_scale is not None:
+        if not math.isfinite(input_global_scale) or input_global_scale <= 0:
+            raise ValueError(f"{key}: input_global_scale must be finite and positive")
+        result["input_global_scale"] = input_global_scale
+    return result
 
 
 def unit_input_identity(weight, projection: dict, grid, q256: int, *,
@@ -357,9 +400,13 @@ def _check_wire(blob: bytes, identity: dict) -> ParsedArtifact:
         raise ValueError("cached unit projection geometry disagrees with source identity")
     artifact = parse(blob)
     manifest = artifact.manifest
-    if projected or "dense_role" in identity:
-        unit_id = (identity["projection"]["tensor"] if projected
-                   else identity["dense_role"]["wire_unit_id"])
+    if projected or "dense_role" in identity or "dense_slice" in identity:
+        if projected:
+            unit_id = identity["projection"]["tensor"]
+        elif "dense_role" in identity:
+            unit_id = identity["dense_role"]["wire_unit_id"]
+        else:
+            unit_id = identity["unit"]
         if manifest.branch.unit_id != unit_id:
             raise ValueError(f"cached unit wire unit_id {manifest.branch.unit_id!r} "
                              f"differs from planned unit {unit_id!r}")
@@ -480,10 +527,10 @@ def _verify_cached_wire(blob: bytes, record: dict, expected_identity: dict,
         raise ValueError("cached unit blob size/sha256 mismatch")
     observed = record["identity"]
     if not isinstance(observed, dict) or set(observed) != set(expected_identity):
-        raise ValueError("cached unit input identity fields differ")
+        raise ValueError(f"{expected_identity['unit']}: cached unit input identity fields differ")
     for key, value in expected_identity.items():
         if observed[key] != value:
-            raise ValueError(f"cached unit {key} identity mismatch")
+            raise ValueError(f"{expected_identity['unit']}: cached unit {key} identity mismatch")
     return _check_wire(blob, expected_identity)
 
 
@@ -545,6 +592,16 @@ def _manifest_sha256(manifest: dict) -> str:
         manifest, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
 
 
+def _require_unit_coverage(units, expected_units):
+    if not isinstance(units, dict):
+        raise ValueError("cached unit bundle needs a unit roster")
+    expected_units = set(expected_units)
+    if units.keys() != expected_units:
+        raise ValueError("cached unit bundle coverage differs from the complete producer plan: "
+                         f"missing {sorted(expected_units - units.keys())}, "
+                         f"extra {sorted(units.keys() - expected_units)}")
+
+
 class CachedUnitBundle:
     """Closed unit roster; all filenames/source bindings checked before reads."""
 
@@ -593,8 +650,7 @@ class CachedUnitBundle:
             self.manifest_sha256 = _manifest_sha256(manifest)
             return
         units = manifest["units"]
-        if not isinstance(units, dict) or set(units) != set(expected_units):
-            raise ValueError("cached unit bundle coverage differs from the complete producer plan")
+        _require_unit_coverage(units, expected_units)
         self.roots = {"legacy": self.directory}
         self.unit_roots = dict.fromkeys(units, "legacy")
         if rooted:
@@ -692,8 +748,7 @@ class CachedUnitBundle:
                              "warnings": child.warnings,
                              "served_activation_policy": child.served_activation_policy,
                              "served_activations": child.served_activations})
-        if set(units) != set(expected_units):
-            raise ValueError("cached unit composition coverage differs from the complete producer plan")
+        _require_unit_coverage(units, expected_units)
         self.units, self.children = units, owners
         # The caller still owns the parsed parent document. Keep its small
         # provenance dictionaries from changing after manifest_sha256 is set.
@@ -772,12 +827,11 @@ class CachedUnitBundle:
         if not isinstance(served, dict) or not set(served) <= set(units):
             raise ValueError("rooted cached unit served activation coverage differs")
         if policy_bound is None:
-            # Every E2M1x2 rung executes the static A-side contract, so an
-            # adopted A4 unit at ANY rung needs the bound policy, not only the
-            # cap rung the first adoptions used (tessera#662: routed sub-cap
-            # units are adoptable now).
-            added_a4 = any(units[name]["identity"].get("recipe", {}).get("grid") == "E2M1x2"
-                           for name in adoptions)
+            # Sliced receipts bind the static scale when the plan requires one.
+            adopted = (units[name]["identity"] for name in adoptions)
+            added_a4 = any(identity.get("recipe", {}).get("grid") == "E2M1x2"
+                           and ("dense_slice" not in identity or "input_global_scale" in identity)
+                           for identity in adopted)
             if served or added_a4:
                 raise ValueError("served activation values lack their bound policy")
         else:
@@ -789,13 +843,28 @@ class CachedUnitBundle:
         self.producer_packages = _json_copy(packages)
         self.reuse_authority, self.encoder_adoptions = _json_copy(authority), _json_copy(adoptions)
 
-    def require_served_scales(self, scales, *, omitted=()):
-        """Check the actual serialized fp32 inputs against priced group values."""
-        import struct
+    def require_served_scales(self, scales, *, omitted=(), slice_scales=None):
+        """Compare donor scales or the joined scale of each sliced module with its policy."""
+        slice_scales = slice_scales or {}
         for name, value in self.served_activations.items():
-            key = name + ".input_global_scale"
+            identity = self.units[name]["identity"]
+            sliced = name in slice_scales
+            if sliced:
+                part = identity.get("dense_slice")
+                if not isinstance(part, dict) or not isinstance(part.get("tensor"), str) or not part["tensor"]:
+                    raise ValueError(f"{name}: dense_slice requires a tensor name")
+                actual = slice_scales[name]
+                if actual is None:
+                    continue
+            else:
+                if "dense_slice" in identity:
+                    raise ValueError(f"{name}: whole unit has an unexpected dense_slice")
+                key = name + ".input_global_scale"
+                if key in omitted:
+                    continue
+                actual = scales.get(key)
             expected = struct.unpack("f", struct.pack("f", value["input_global_scale"]))[0]
-            if key not in omitted and scales.get(key) != expected:
+            if actual != expected or (sliced and identity.get("input_global_scale") != expected):
                 raise ValueError(f"{name}: exported activation scale differs from the bound served policy")
 
 
@@ -830,9 +899,12 @@ class ProducerCachedUnitIdentities:
         return self.producers[seal]
 
     def __call__(self, weight, unit_name, unit, grid, q256):
-        key = ActivationSource.unit_name(unit_name)
+        derive = self.for_unit(ActivationSource.unit_name(unit_name))
+        return derive(weight, unit_name, unit, grid, q256)
+
+    def for_unit(self, key):
         seal = self.bundle.units[key]["identity"]["encoder_source_sha256"]
-        return self.identities[seal](weight, unit_name, unit, grid, q256)
+        return self.identities[seal]
 
     def record(self):
         return {"schema": "tessera.cached_unit_hessian_identity.by_producer.v1",
