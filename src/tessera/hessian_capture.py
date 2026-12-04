@@ -555,13 +555,19 @@ class ReferenceHessians(Mapping):
         return name in self._document['hessians']
 
     def __getitem__(self, name):
+        return self._read_and_verify(name)[0]
+
+    def _read_and_verify(self, name):
+        """Return ``(H, verified_sha256)`` where ``verified_sha256`` is populated
+        only for a freshly read, newly cloned, SHA-256-verified disk payload that
+        has not been exposed to any external caller."""
         import torch
         from .tensor_digest import tensor_identity
         with self._lock:
             self.require_current()
             expected = self._document['hessians'][name]
             if self._resident is not None:
-                return self._resident_unit(name, expected)
+                return self._resident_unit(name, expected), None
             entry = self._canonical['entries'][name]
             path = Path(self._document['canonical_capture']['path']).parent/entry['path']
             held = _HeldFile(path, cap=self._policy['max_file_bytes'])
@@ -606,7 +612,7 @@ class ReferenceHessians(Mapping):
                 self._read_bytes += held.stat.st_size
                 self._peak_file = max(self._peak_file, held.stat.st_size)
                 self._peak_h = max(self._peak_h, result.numel()*result.element_size())
-                return result
+                return result, expected['sha256']
             finally:
                 payload = H = X = tensor = None
                 self._live_payloads = 0
@@ -728,6 +734,9 @@ class ReferenceHessianCollection(Mapping):
     def require_provenance(self, provenance):
         if {key: value for key, value in provenance.items() if key != 'path'} != self.provenance:
             raise GrammarError('Hessian collection provenance moved from its references')
+
+    def _read_and_verify(self, name):
+        return self._owners[name]._read_and_verify(name)
 
     def committed_units(self):
         self.require_current()
