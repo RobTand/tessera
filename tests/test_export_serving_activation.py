@@ -87,6 +87,37 @@ def test_routed_fp8_t2_export_admission(monkeypatch):
         export.project_expert_plan(shapes, config, {stack: choice})
 
 
+def test_attestation_reads_only_the_platforms_an_export_is_priced_for():
+    """A cell on another platform attests nothing for this export.
+
+    An RDNA copy of a shipped CUDA routed cell is planted. The default reader
+    (what a caller that names no platform gets) and a CUDA-priced export read the
+    CUDA cells only; a gfx1201-priced export reads the gfx1201 copy only.
+    """
+    import copy
+
+    from tessera.serving.contract import load_serving_contract
+    from tessera.serving.scheme import attested_cells
+
+    payload = copy.deepcopy(load_serving_contract())
+    family, structure = "TESSERA_E4M3_K1", "routed_moe"
+    shipped = attested_cells(family, structure, payload)
+    planted = {**copy.deepcopy(shipped[0]), "id": "planted_gfx1201_twin", "platform": "gfx1201"}
+    payload["lane_eligibility"]["cells"].append(planted)
+
+    assert [c["id"] for c in attested_cells(family, structure, payload)] == [c["id"] for c in shipped]
+    cuda = export.priced_platforms(None, payload)
+    assert cuda == export.priced_platforms("sm_121", payload) == frozenset(
+        key for key, entry in payload["lane_eligibility"]["platforms"].items() if entry["backend"] == "cuda")
+    assert "planted_gfx1201_twin" not in {
+        c["id"] for c in attested_cells(family, structure, payload, platforms=cuda)}
+    rdna = export.priced_platforms("gfx1201", payload)
+    assert rdna == {"gfx1201"}
+    read = attested_cells(family, structure, payload, platforms=rdna)
+    assert "planted_gfx1201_twin" in {c["id"] for c in read}
+    assert {c["platform"] for c in read} == {"gfx1201"}
+
+
 def test_rdna_routed_pricing_and_portable_export_admission(monkeypatch):
     from tessera.resident_pricing import RDNA_PRICING_PLATFORMS, rdna_regdirect_stack_bytes
     from tessera.routed_fused import ENV_E4M3_MMA
