@@ -7438,6 +7438,8 @@ The prior 192 mode-0 graph claims remain withdrawn.
 New graph receipts compare independent eager snapshots.
 GPU-exclusive timing rows do not establish quiet-host or measurement-class qualification.
 
+Step 4 compares each module group with the launches for its declared activation contract. Older manifests use the family default.
+
 The step-4 preflight builds the required E2M1 extension and checks its ABI before it starts an engine.
 It records the actual library path and SHA256.
 The dispatch qualifier admits the native WINDOW dense and routed entry points, not the retired TCQ pairs.

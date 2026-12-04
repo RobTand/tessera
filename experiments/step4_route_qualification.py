@@ -74,13 +74,13 @@ def _current_pairs(family, structure, **scope):
 
 
 DENSE_LAUNCHES = {family: (ROUTES[family]["activation_contract"], _current_pairs(
-    family, "dense")) for family in ROUTE_LAUNCHES}
+    family, "dense", activation_contract=ROUTES[family]["activation_contract"])) for family in ROUTE_LAUNCHES}
 
 # These symbol names describe historical receipts, not a current fallback.
 COMPACT_WINDOW_MOE_SYMBOL = "tessera.native_window_moe.NativeWindowMoE.__call__"
 FUSED_WINDOW_MOE_SYMBOL = "tessera.routed_fused.FusedRoutedWindowMoE.__call__"
 MOE_LAUNCHES = {family: (ROUTES[family]["activation_contract"], _current_pairs(
-    family, "routed_moe")) for family in MOE_BUILDERS}
+    family, "routed_moe", activation_contract=ROUTES[family]["activation_contract"])) for family in MOE_BUILDERS}
 #: kind -> family -> (contract, admissible pairs); both kinds read the same way.
 KIND_LAUNCHES = {
     "dense": DENSE_LAUNCHES,
@@ -224,7 +224,7 @@ def expected_module_kinds(expected_modules):
         if count < 0:
             raise QualificationRefused(f"negative module count for {family}")
         if not isinstance(value, dict) or "kinds" not in value:
-            result[family] = {"dense": {"count": count, "names": names}} if count else {}
+            result[family] = {"dense": value if isinstance(value, dict) else {"count": count}} if count else {}
             continue
         kinds = value["kinds"]
         if not isinstance(kinds, dict) or not kinds or set(kinds) - set(KIND_LAUNCHES):
@@ -246,13 +246,30 @@ def expected_module_kinds(expected_modules):
     return result
 
 
-def _qualify_kind(route_trace, *, family, kind, mode, members, require_names):
+def _contract_groups(family, members, default):
+    contract = members.get("activation_contract", default)
+    overrides = members.get("module_contracts", {})
+    allowed = ROUTES[family]["activation_contracts"]
+    if contract not in allowed or not isinstance(overrides, dict) or any(c not in allowed for c in overrides.values()):
+        raise QualificationRefused(f"invalid activation contract for {family}: {members!r}")
+    if not overrides:
+        return {contract: members}
+    names = members.get("names")
+    if (not isinstance(names, list) or not all(isinstance(n, str) and n for n in names)
+            or len(names) != members["count"] or len(set(names)) != len(names) or set(overrides) - set(names)):
+        raise QualificationRefused(f"invalid contract roster for {family}")
+    groups = {}
+    for name in names:
+        groups.setdefault(overrides.get(name, contract), []).append(name)
+    return {c: {"names": roster, "count": len(roster)} for c, roster in groups.items()}
+
+
+def _qualify_kind(route_trace, *, family, kind, contract, mode, members, require_names):
     count, names = members["count"], members.get("names")
     if kind == "moe" and mode != "resident":
         raise QualificationRefused("routed MoE has no streamed native launch")
-    contract = KIND_LAUNCHES[kind][family][0]
     pairs = _current_pairs(family, "routed_moe" if kind == "moe" else "dense",
-                           mode=mode, platform=route_trace.get("platform"))
+                           mode=mode, platform=route_trace.get("platform"), activation_contract=contract)
     policy = f"{family}:{mode}"
     launches = trace_launches_by_contract(route_trace, contract, policy=policy, kind=kind)
     expected_keys = [_pair_key(symbol, decoder) for symbol, decoder in pairs]
@@ -333,19 +350,27 @@ def qualify_dispatch(route_trace, *, mode, expected_modules):
     for family, kinds in expected_module_kinds(expected_modules).items():
         if not kinds:
             continue
-        contract = DENSE_LAUNCHES[family][0]
+        value = expected_modules[family]
+        default = ROUTES[family]["activation_contract"]
+        if isinstance(value, dict):
+            default = value.get("activation_contract", default)
+        partitions = {kind: _contract_groups(family, members, default) for kind, members in kinds.items()}
+        contracts = {c for groups in partitions.values() for c in groups}
         entries = route_trace.get("entries")
         if not isinstance(entries, list):
             raise QualificationRefused("route trace carries no entries; the dispatch leg is not verified")
         for entry in entries:
-            if str(entry.get("policy", "")).split(":")[0] == family and entry.get("contract") != contract:
+            if str(entry.get("policy", "")).split(":")[0] == family and entry.get("contract") not in contracts:
                 raise QualificationRefused(f"unexpected activation contract for {family}: {entry.get('contract')!r}")
-            if entry.get("contract") == contract and entry.get("kind") not in kinds:
+            if entry.get("contract") in contracts and entry["contract"] not in partitions.get(entry.get("kind"), {}):
                 raise QualificationRefused(f"unexpected route kind for {family}: {entry.get('kind')!r}")
         explicit = isinstance(expected_modules[family], dict) and "kinds" in expected_modules[family]
-        claims = {kind: _qualify_kind(route_trace, family=family, kind=kind, mode=mode,
-                                      members=members, require_names=explicit)
-                  for kind, members in kinds.items()}
+        claims = {}
+        for kind, groups in partitions.items():
+            by_contract = {c: _qualify_kind(route_trace, family=family, kind=kind, contract=c, mode=mode,
+                                            members=group, require_names=explicit or bool(kinds[kind].get("module_contracts")))
+                           for c, group in groups.items()}
+            claims[kind] = next(iter(by_contract.values())) if len(groups) == 1 else {"contracts": by_contract}
         families[family] = {"kinds": claims} if explicit else claims["dense"]
     if not families:
         raise QualificationRefused("the artifact assigns no module to any family; nothing to qualify")

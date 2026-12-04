@@ -232,13 +232,15 @@ def family_modules(artifact: Path) -> dict:
         members = bucket["kinds"].setdefault(kind, {"count": 0, "names": []})
         members["count"] += 1
         members["names"].append(name)
+        if "activation_contract" in entry:
+            members.setdefault("module_contracts", {})[name] = entry["activation_contract"]
     for bucket in families.values():
         bucket["names"].sort()
         for members in bucket["kinds"].values():
             members["names"].sort()
         if set(bucket["kinds"]) == {"dense"}:
             # Keep the original dense-only launcher/receipt shape.
-            del bucket["kinds"]
+            bucket.update(bucket.pop("kinds")["dense"])
     if not families:
         raise ValueError(f"{artifact}: the manifest assigns no module to any family")
     return families

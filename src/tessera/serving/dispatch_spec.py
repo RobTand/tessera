@@ -12,7 +12,7 @@ from ..rdna_regdirect_launch import (
     RDNA_ROUTED_BF16_PAIR, RDNA_ROUTED_FP8_PAIR, RDNA_ROUTED_FP8_T2_PAIR,
 )
 from ..regdirect_launch import REGDIRECT_T2_PAIR
-from ..metadata import ROUTES as PRODUCER_ROUTES, TESSERA_BF16, TESSERA_FP8, TESSERA_NVFP4
+from ..metadata import FP8_T2, NVFP4_T2, ROUTES as PRODUCER_ROUTES, TESSERA_BF16, TESSERA_FP8, TESSERA_NVFP4
 
 
 ROUTES = PRODUCER_ROUTES
@@ -650,10 +650,16 @@ EAGER_ONLY_LAUNCHES: frozenset = frozenset({
 })
 
 
+_TWO_TERM_CONTRACTS = {
+    DENSE_WINDOW_NVFP4_T2: NVFP4_T2, ROUTED_WINDOW_NVFP4_T2: NVFP4_T2,
+    DENSE_WINDOW_FP8_T2: FP8_T2, DENSE_WINDOW_FP8_E4M3MMA_T2: FP8_T2, REGDIRECT_T2_PAIR: FP8_T2,
+}
+
+
 def route_launches(route: str, *, structure: str = STRUCTURE_DENSE,
                    regime: str | None = None, mode: str | None = None,
                    lanes: "tuple[str, ...] | None" = None, platform: str | None = None,
-                   include_experimental: bool = False) -> tuple[dict, ...]:
+                   activation_contract: str | None = None, include_experimental: bool = False) -> tuple[dict, ...]:
     """Return current launches with optional structure, regime, residency and lane filters.
 
     The default view excludes unqualified operations. A census includes experimental operations.
@@ -668,7 +674,12 @@ def route_launches(route: str, *, structure: str = STRUCTURE_DENSE,
     if structure not in STRUCTURES:
         raise ValueError(
             f"{structure!r} is not a structure this package serves ({list(STRUCTURES)})")
-    return _narrow_launches(ROUTE_LAUNCHES[route], structure=structure, regime=regime,
+    launches = ROUTE_LAUNCHES[route]
+    if activation_contract is not None:
+        default = ROUTES[route]["activation_contract"]
+        launches = (row for row in launches if
+                    _TWO_TERM_CONTRACTS.get((row["symbol"], row["decoder"]), default) == activation_contract)
+    return _narrow_launches(launches, structure=structure, regime=regime,
                             mode=mode, lanes=lanes, platform=platform, include_experimental=include_experimental)
 
 
