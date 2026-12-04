@@ -12357,6 +12357,8 @@ At validation and merge, the sealed plan must select the emitted grid and rung u
 The source key must map to the offered head's ".weight" parameter.
 Part validation and merge use the compact runtime reader to check the head scheme against the written container.
 They check the ordered roles, geometry, and byte counts against the manifest before creating the merge directory.
+For a T4 head with a static input scale, both read `trellis_input_global_scale` from its indexed shard.
+The tensor must have dtype `F32`, shape `[1]`, and a finite positive value equal to the numeric manifest `input_global_scale`.
 The manifest must declare a dense head. If it omits `structure`, validation uses `dense`.
 The head scheme must also match the sealed selection and manifest role for the grid, rung, family, and activation contract.
 Routed expert roles can use `source_tensor` to name the packed source tensor.

@@ -358,7 +358,17 @@ def test_partition_refuses_head_config_mismatch(tmp_path, monkeypatch, qwen4_bf1
 
 
 @pytest.mark.parametrize("merge", [False, True], ids=["validate", "merge"])
-def test_partition_refuses_t4_head_manifest_structure(tmp_path, monkeypatch, merge):
+@pytest.mark.parametrize(("field", "value", "reason"), [
+    pytest.param("structure", "embedding_gather", r"structure.*embedding_gather.*dense", id="structure"),
+    pytest.param("input_global_scale", 8.0, r"manifest input_global_scale.*stored", id="manifest-scale"),
+    pytest.param("input_global_scale", True, r"manifest input_global_scale.*stored", id="manifest-bool"),
+    pytest.param("input_global_scale", 0.25000000000000006, r"manifest input_global_scale.*stored",
+                 id="manifest-rounded-scale"),
+    pytest.param("stored", [0.0], r"trellis_input_global_scale.*finite positive", id="stored-zero"),
+    pytest.param("stored", [1], r"trellis_input_global_scale.*F32", id="stored-dtype"),
+    pytest.param("stored", [[0.25]], r"trellis_input_global_scale.*shape", id="stored-shape"),
+])
+def test_partition_refuses_t4_head_mismatch(tmp_path, monkeypatch, merge, field, value, reason):
     source = config(128, 256)
     source["architectures"] = [QWEN4]
     src = _write(tmp_path, {HEAD: torch.ones(128, 256, dtype=torch.bfloat16)}, source)
@@ -373,11 +383,22 @@ def test_partition_refuses_t4_head_manifest_structure(tmp_path, monkeypatch, mer
 
     path = out / "tessera_serving_manifest.json"
     manifest = json.loads(path.read_text())
-    manifest["modules"][RUNTIME_HEAD.removesuffix(".weight")]["structure"] = "embedding_gather"
+    target = RUNTIME_HEAD.removesuffix(".weight")
+    if field == "stored":
+        key = wire_input_scale_key(f"{target}.wire_bytes")
+        index = json.loads((out / "model.safetensors.index.json").read_text())
+        shard = out / index["weight_map"][key]
+        tensors = load_file(shard)
+        assert tensors[key].item() == 0.25
+        tensors[key] = torch.tensor(value)
+        save_file(tensors, shard)
+        manifest["export_partition"]["output_sha256"][shard.name] = sha256_file(shard)
+    else:
+        manifest["modules"][target][field] = value
     path.write_text(json.dumps(manifest))
 
     merged = tmp_path / "merged"
-    with pytest.raises(ValueError, match=r"language_model\.lm_head.*structure.*embedding_gather.*dense"):
+    with pytest.raises(ValueError, match=rf"language_model\.lm_head.*{reason}"):
         if merge:
             merge_serving_parts([out], merged, src)
         else:
