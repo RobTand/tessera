@@ -2881,14 +2881,21 @@ def _lanes_a_rung_reaches(route: str, contract: Mapping[str, Any], wire: Mapping
 
 # These receipts qualify scoped decoders, not the global execution registry.
 # Historical identities remain valid only on their original run tables.
+_STUB_BASE_RUNTIME = {
+    "image": "localhost/prismaquant/spark-vllm-nccl230@sha256:f8dbe1a02e33ccb7416ab40b72a83e8c725dcb6fed3e90bae4a658cce5e1b7f5",
+    "kernel_build": "legacy-toolchain/0.28.1rc1.dev397+gfd4a15126.d20260904/2.13.0+cu130",
+}
+_IMG_N_RUNTIME = {
+    "image": "localhost/prismaquant/spark-vllm-nccl230@sha256:5be13705acaecc7b4aaf342a84f80d67844c9970ff8375bf9fbeecc9c98ce84a",
+    "kernel_build": "legacy-toolchain/0.30.1rc1.dev336+gaf5b4857e.d20260929/2.13.0+cu130",
+}
 _SCOPED_EXECUTION_RECEIPTS = ({
     "platform": "sm_121",
     "family": "TESSERA_E4M3_K1",
     "structure": "routed_moe",
     "regimes": ("decode", "batch"),
     "residencies": ("resident",),
-    "image": ("localhost/prismaquant/spark-vllm-nccl230@sha256:"
-              "f8dbe1a02e33ccb7416ab40b72a83e8c725dcb6fed3e90bae4a658cce5e1b7f5"),
+    **_STUB_BASE_RUNTIME,
     "execution_modes": ("eager",),
     "rungs_q256": (768,),
     "pair": ("tessera.routed_fused.FusedRoutedWindowMoE.__call__",
@@ -2900,7 +2907,7 @@ _SCOPED_EXECUTION_RECEIPTS = ({
     "structure": "dense",
     "regimes": ("decode", "batch"),
     "residencies": ("resident",),
-    "image": "localhost/prismaquant/spark-vllm-nccl230@sha256:f8dbe1a02e33ccb7416ab40b72a83e8c725dcb6fed3e90bae4a658cce5e1b7f5",
+    **_STUB_BASE_RUNTIME,
     "execution_modes": ("eager",),
     "rungs_q256": (896,),
     "pair": ("tessera.routed_fused_e2m1.dense_forward_quantized", "native_fused_window_dense_e2m1"),
@@ -2911,7 +2918,7 @@ _SCOPED_EXECUTION_RECEIPTS = ({
     "structure": "routed_moe",
     "regimes": ("decode", "batch"),
     "residencies": ("resident",),
-    "image": "localhost/prismaquant/spark-vllm-nccl230@sha256:f8dbe1a02e33ccb7416ab40b72a83e8c725dcb6fed3e90bae4a658cce5e1b7f5",
+    **_STUB_BASE_RUNTIME,
     "execution_modes": ("eager",),
     "rungs_q256": (896,),
     "pair": ("tessera.routed_fused_e2m1.FusedRoutedE2M1MoE.__call__", "native_routed_fused_window_e2m1"),
@@ -2922,7 +2929,7 @@ _SCOPED_EXECUTION_RECEIPTS = ({
     "structure": "dense",
     "regimes": ("decode", "batch"),
     "residencies": ("resident",),
-    "image": "localhost/prismaquant/spark-vllm-nccl230@sha256:5be13705acaecc7b4aaf342a84f80d67844c9970ff8375bf9fbeecc9c98ce84a",
+    **_IMG_N_RUNTIME,
     "execution_modes": ("eager",),
     "rungs_q256": (832, 880, 960, 1024, 1088),
     "pair": ("tessera::fused_window_dense", "native_fused_window_dense_bf16"),
@@ -2933,7 +2940,7 @@ _SCOPED_EXECUTION_RECEIPTS = ({
     "structure": "routed_moe",
     "regimes": ("decode", "batch"),
     "residencies": ("resident",),
-    "image": "localhost/prismaquant/spark-vllm-nccl230@sha256:5be13705acaecc7b4aaf342a84f80d67844c9970ff8375bf9fbeecc9c98ce84a",
+    **_IMG_N_RUNTIME,
     "execution_modes": ("eager",),
     "rungs_q256": (1024,),
     "pair": ("tessera.routed_fused.FusedRoutedWindowMoE.__call__", "native_routed_window_classes_bf16"),
@@ -2944,7 +2951,7 @@ _SCOPED_EXECUTION_RECEIPTS = ({
     "structure": "routed_moe",
     "regimes": ("decode", "batch"),
     "residencies": ("resident",),
-    "image": "localhost/prismaquant/spark-vllm-nccl230@sha256:5be13705acaecc7b4aaf342a84f80d67844c9970ff8375bf9fbeecc9c98ce84a",
+    **_IMG_N_RUNTIME,
     "execution_modes": ("eager",),
     "rungs_q256": (896, 928, 1024, 1088),
     "pair": ("tessera.routed_fused.FusedRoutedWindowMoE.__call__", "native_routed_window_classes_e4m3mma"),
@@ -2989,7 +2996,7 @@ def _receipt_executes_at_rung(cell: Mapping[str, Any], rung: int) -> set:
             and runtime.get("graph_mode", "none") == receipt.get("graph_mode", "none")
             and cell["regime"] in receipt["regimes"]
             and cell_residency_modes(cell) == receipt["residencies"]
-            and ("kernel_build" not in receipt or cell_kernel_build(cell) == receipt["kernel_build"])
+            and runtime.get("kernel_build") == receipt.get("kernel_build")
             and runtime.get("image") == receipt["image"]
             and tuple(runtime.get("execution_modes", ())) == receipt["execution_modes"]
             and rung in receipt["rungs_q256"]}

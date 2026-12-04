@@ -161,3 +161,12 @@ def test_gfx1201_cells_require_the_measured_manifest(contract):
         assert key == "legacy:" + cell["id"]
         assert not cell_matches_runtime(cell, image=other, execution_mode="eager", kernel_build=key,
                                         activation_contract=cell_activation_contract(cell))
+
+
+def test_manifest_only_receipt_refuses_a_cell_build(contract):
+    payload = copy.deepcopy(contract)
+    validate_serving_contract(payload)
+    cell = next(c for c in payload["lane_eligibility"]["cells"] if c["platform"] == "gfx1201")
+    cell["runtime"]["kernel_build"] = "legacy-toolchain/0.30.0.dev0/2.11.0+rocm7.2.4.git5fbd98f3"
+    with pytest.raises(ValueError, match="qualification records admit"):
+        validate_serving_contract(payload)
