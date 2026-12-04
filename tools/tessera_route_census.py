@@ -479,6 +479,14 @@ def draft_forward_observer_problems(rows, *, arm):
     return problems
 
 
+def checkpoint_operators(groups):
+    """Read the operator for each target before the body and draft names are mapped."""
+    from tessera.metadata import module_activation_contract
+
+    return {target: module_activation_contract(group["scheme"]["family"], group["scheme"], target)
+            for group in groups for target in group.get("targets", ())}
+
+
 def partition_glm_mtp_targets(config, declared):
     """Split original checkpoint declarations by the GLM model's spec range."""
     if (config.get("model_type") != "glm5_next"
@@ -770,7 +778,7 @@ def validate_draft_route_records(observations_by_phase, *, source_to_module,
                            or shape_problem(record.get("shape"), phase_regimes[phase]))
                 if problem is not None:
                     problems.append(f"{tag}: {name}: {problem}")
-                wanted = expected(family, phase_regimes[phase], kind)
+                wanted = expected(family, phase_regimes[phase], kind, want_contract)
                 symbol = (symbol_base(record.get("symbol", ""))
                           if kind == "moe" else record.get("symbol"))
                 if (symbol, record.get("decoder")) not in wanted:
@@ -1353,7 +1361,7 @@ def required_decoder_coverage(tessera_by_phase, required):
     return block, problems
 
 
-def expected_pairs(family, regime, kind, *, compiled, platform):
+def expected_pairs(family, regime, kind, activation_contract=None, *, compiled, platform):
     """The ``(symbol, decoder)`` pairs a module of ``family`` may report.
 
     Module level so the census's own tests can read it without driving a
@@ -1367,21 +1375,18 @@ def expected_pairs(family, regime, kind, *, compiled, platform):
         bf16_route, fp8_gemv, moe_route, nvfp4_moe_route, nvfp4_route)
     from tessera.serving.scheme import TESSERA_BF16, TESSERA_FP8, TESSERA_NVFP4
 
+    from tessera.serving.scheme import launch_pairs
+
     if kind == "moe":
-        if family == TESSERA_NVFP4:
-            return nvfp4_moe_route.census_expected(compiled=compiled, platform=platform)[regime]
-        return moe_route.census_expected(compiled=compiled, platform=platform,
-                                         family=family)[regime]
-    if family == TESSERA_FP8:
-        return fp8_gemv.census_expected(compiled=compiled, platform=platform)[regime]
-    if family == TESSERA_BF16:
-        return bf16_route.census_expected(compiled=compiled, platform=platform)[regime]
-    if family == TESSERA_NVFP4:
-        return nvfp4_route.census_expected(compiled=compiled, platform=platform)[regime]
-    raise KeyError(
-        f"this census has no expectation for {family!r}; a family the plugin serves and "
-        "the census does not know would be counted as a mismatch on every module. Add "
-        "its route above rather than widening the comparison.")
+        pairs = (nvfp4_moe_route.census_expected(compiled=compiled, platform=platform)
+                 if family == TESSERA_NVFP4 else
+                 moe_route.census_expected(compiled=compiled, platform=platform, family=family))
+    else:
+        route = {TESSERA_FP8: fp8_gemv, TESSERA_BF16: bf16_route, TESSERA_NVFP4: nvfp4_route}[family]
+        pairs = route.census_expected(compiled=compiled, platform=platform)
+    return pairs[regime] & launch_pairs(
+        family, structure="routed_moe" if kind == "moe" else "dense", regime=regime,
+        activation_contract=activation_contract, include_experimental=True)
 
 
 def validate_census_observations(*, phases_by_rank, identities, refusals_by_rank, declared,
@@ -1479,7 +1484,7 @@ def validate_census_observations(*, phases_by_rank, identities, refusals_by_rank
                 # (``fp8_gemv.census_expected`` owns the sets), and a half-wise
                 # comparison would read either half as a refusal on every module
                 # that legitimately took the other launch.
-                want = expected(family, phase_regimes[phase], kind)
+                want = expected(family, phase_regimes[phase], kind, operator)
                 if not trace and scheme:
                     want = want & launch_pairs(
                         family, structure=structure, regime=phase_regimes[phase],
@@ -1490,7 +1495,8 @@ def validate_census_observations(*, phases_by_rank, identities, refusals_by_rank
                 # above keeps every exact string, backend and all.
                 got_symbol = symbol_base(r["symbol"]) if kind == "moe" else r["symbol"]
                 if ((got_symbol, r.get("decoder")) not in want
-                        and not (allow_fallback_decoder and r["symbol"] == symbol_for[family])):
+                        and not (allow_fallback_decoder and operator == contract_for[family]
+                                 and r["symbol"] == symbol_for[family])):
                     problems.append(
                         f"{tag}{phase}: {name} (symbol, decoder)={(r['symbol'], r.get('decoder'))!r} "
                         f"not in {sorted(want)!r}; without --allow-fallback-decoder a serve must "
@@ -1942,8 +1948,8 @@ def main() -> int:
     # without the runtime's backend suffix and why no contract cell publishes
     # the native pairs yet.  ``expected_pairs`` (module level, tested) holds
     # this routing; the closure below only binds this serve's arguments.
-    def _expected(family, regime, kind):
-        return expected_pairs(family, regime, kind,
+    def _expected(family, regime, kind, operator):
+        return expected_pairs(family, regime, kind, operator,
                               compiled=torch_trace_active(
                                   compiled=args.compiled,
                                   compilation_config=args.compilation_config),
@@ -2019,14 +2025,14 @@ def main() -> int:
     # rung, so its modules land in the honest ``unattested`` bucket rather than
     # borrowing one member's cell.
     declared_rungs = {t: declared_rung(scheme) for t, scheme in module_schemes.items()}
-    declared_contracts = {t: s["activation_contract"] for t, s in module_schemes.items() if s.get("activation_contract")}
+    declared_contracts = checkpoint_operators(tessera_groups.values())
     if args.draft_routes:
         body_declared, draft_declared = partition_glm_mtp_targets(cfg, declared)
         draft_rungs = {name: declared_rungs[name] for name in draft_declared}
         draft_structures = draft_declared_structures(module_schemes, draft_declared)
-        draft_contracts = {name: declared_contracts[name] for name in draft_declared if name in declared_contracts}
+        draft_contracts = {name: declared_contracts[name] for name in draft_declared}
         declared_rungs = {name: declared_rungs[name] for name in body_declared}
-        declared_contracts = {name: declared_contracts[name] for name in body_declared if name in declared_contracts}
+        declared_contracts = {name: declared_contracts[name] for name in body_declared}
         declared = body_declared
 
     problems = []
@@ -2066,7 +2072,7 @@ def main() -> int:
         declared = {name_map[t] or t: f for t, f in declared.items()}
         declared_rungs = {name_map[t] or t: r for t, r in declared_rungs.items()}
         module_schemes = {name_map[t] or t: s for t, s in module_schemes.items() if t in name_map}
-        declared_contracts = {name_map[t] or t: c for t, c in declared_contracts.items() if t in name_map}
+        declared_contracts = {name_map[t] or t: c for t, c in declared_contracts.items()}
     draft_names = None
     if args.draft_routes:
         # ``apply_model`` calls WorkerBase.apply_model -> get_model(): target

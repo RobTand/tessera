@@ -176,7 +176,7 @@ def _replay(receipt, *, compilation_config, shapes=None):
         compiled=receipt["compiled"], compilation_config=compilation_config,
         cells=[],
         contract_for={family: first["contract"]},
-        expected=lambda fam, regime, kind: set(pairs),
+        expected=lambda fam, regime, kind, op: set(pairs),
         symbol_for={family: first["symbol"]},
         symbol_base=lambda symbol: symbol,
         families_by_route=PAYLOAD_FAMILY_BY_ROUTE,

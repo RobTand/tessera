@@ -278,25 +278,20 @@ def test_validate_census_observations_honors_declared_activation_contract():
     rec_decode = {
         k: dict(v, shape="M1:" + v["shape"].split(":", 1)[1]) for k, v in rec_prefill.items()
     }
-    expected_map = {
-        ("TESSERA_FP8", "batch", "dense"): {("tessera::rdna_regdirect_dense_e4m3_t2", "native_rdna_regdirect_dense_e4m3_t2")},
-        ("TESSERA_FP8", "decode", "dense"): {("tessera::rdna_regdirect_dense_e4m3_t2", "native_rdna_regdirect_dense_e4m3_t2")},
-        ("TESSERA_FP8", "batch", "moe"): {("tessera::rdna_regdirect_routed_e4m3_t2", "native_rdna_regdirect_routed_e4m3_t2")},
-        ("TESSERA_FP8", "decode", "moe"): {("tessera::rdna_regdirect_routed_e4m3_t2", "native_rdna_regdirect_routed_e4m3_t2")},
-    }
     base_kwargs = dict(
         phases_by_rank={"prefill": [rec_prefill], "decode": [rec_decode]},
         identities=[{"rank": 0, "world_size": 1, "node": "celestia", "device": "cuda:0",
                      "local_rank": 0, "platform_token": "gfx1201", "runtime_image": image}],
         refusals_by_rank=[{}],
         declared={DENSE: "TESSERA_FP8", STACK: "TESSERA_FP8"},
-        declared_rungs={DENSE: 1024, STACK: 1024},
+        declared_rungs={DENSE: 768, STACK: 768},
         declared_contracts={DENSE: t2, STACK: t2},
         phase_plan={"phase_regimes": {"prefill": "batch", "decode": "decode"}, "expected_m": {}},
         mode="resident", platform="gfx1201", runtime_image=image, execution_mode="eager",
         compiled=False, cells=[],
         contract_for={"TESSERA_FP8": t1},
-        expected=lambda fam, reg, kind: expected_map[(fam, reg, kind)],
+        expected=lambda fam, reg, kind, op: tool.expected_pairs(
+            fam, reg, kind, op, compiled=False, platform="gfx1201"),
         symbol_for={"TESSERA_FP8": "torch._scaled_mm"},
         symbol_base=lambda s: s.split(":")[0] if "::" not in s else s,
         families_by_route={"TESSERA_FP8": "TESSERA_E4M3_K1"},
@@ -312,3 +307,26 @@ def test_validate_census_observations_honors_declared_activation_contract():
     )
     assert any(f"contract={t1!r} != {t2!r}" in p for p in bad["problems"]), bad["problems"]
 
+
+    wrong_decode[DENSE] = dict(rec_decode[DENSE], symbol="tessera::rdna_regdirect_dense_e4m3",
+                               decoder="native_rdna_regdirect_dense_e4m3")
+    bad = tool.validate_census_observations(
+        **{**base_kwargs, "phases_by_rank": {"prefill": [rec_prefill], "decode": [wrong_decode]}})
+    assert any(DENSE in p and "decoder" in p for p in bad["problems"]), bad["problems"]
+
+
+def test_checkpoint_operators_for_body_and_draft():
+    body, draft = ("model.language_model.layers.0.w", "model.language_model.layers.1.w")
+    t2 = "e4m3_per_row_unfloored_t2"
+    override = {"family": "TESSERA_FP8", "activation_contract": t2}
+    groups = [{"scheme": override, "targets": [body, draft]},
+              {"scheme": {"family": "TESSERA_FP8"}, "targets": ["legacy"]}]
+    parse = _tool().checkpoint_operators
+    assert parse(groups) == {body: t2, draft: t2, "legacy": "fp8_per_token_dynamic"}
+    for invalid in ("", None, "unknown"):
+        override["activation_contract"] = invalid
+        with pytest.raises(ValueError, match="activation_contract"):
+            parse(groups)
+    override.update(activation_contract=t2, groups={"w2": {"activation_contract": "fp8_per_token_dynamic"}})
+    with pytest.raises(ValueError, match="disagrees"):
+        parse(groups)

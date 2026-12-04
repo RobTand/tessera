@@ -199,7 +199,7 @@ def _evaluate(observations):
         phase_regimes={"decode": "decode"}, mode="resident",
         policy_prefixes=("TESSERA_E4M3:",),
         contract_for={"TESSERA_E4M3": "c"},
-        expected=lambda family, regime, kind: {("native", "native")},
+        expected=lambda family, regime, kind, op: {("native", "native")},
         symbol_base=lambda symbol: symbol,
         shape_problem=lambda shape, regime: None)
 
