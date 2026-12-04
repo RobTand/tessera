@@ -3631,8 +3631,9 @@ def require_head_source_names(entry, keys, owners, text) -> None:
             raise ValueError(f"{sources[owner]}: {key} also targets the selected head {owner}")
 
 
-def require_part_runtime_names(config, output_keys, *, source_keys=(), modules=None, plan=None, schemes=None) -> None:
-    """Bind part targets and wires to their source owners in the runtime namespace."""
+def require_part_runtime_names(config, output_keys, *, source_keys=(), modules=None,
+                               plan=None, schemes=None) -> tuple[str, ...]:
+    """Bind part targets and wires to runtime owners and return the selected heads."""
     entry = construction_entry(config.get("architectures"))
     offered = offered_head_owners(entry)
     owners = {}
@@ -3681,7 +3682,7 @@ def require_part_runtime_names(config, output_keys, *, source_keys=(), modules=N
                 raise ValueError(f"{source}: expected runtime owner {owner!r}, but target {name!r} maps to "
                                  f"{target!r} and wire {wire!r} maps to owner {wire_owner!r}")
     if entry is None:
-        return
+        return ()
     if owners:
         require_head_source_names(entry, source_keys, owners, config.get("text_config", config))
     seen = {}
@@ -3689,6 +3690,7 @@ def require_part_runtime_names(config, output_keys, *, source_keys=(), modules=N
         if mapped in seen:
             raise ValueError(f"{seen[mapped]} and {key} both map to runtime parameter {mapped}")
         seen[mapped] = key
+    return tuple(owners.values())
 
 
 def _mapped_part_stack(entry, key):

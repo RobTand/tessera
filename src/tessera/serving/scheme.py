@@ -858,12 +858,28 @@ def _window_two_term(declared, target, mode, operator):
     return False
 
 
-def validate_tessera_scheme(scheme: Mapping, target: str) -> dict:
+#: Families with a test that serves the dense method through an LM head.
+HEAD_FAMILIES = (TESSERA_FP8, TESSERA_BF16, TESSERA_NVFP4)
+
+
+def require_head_scheme(scheme: Mapping, target: str, *, families=HEAD_FAMILIES) -> None:
+    """Require a dense scheme in a supported LM head family."""
+    family = scheme.get("family")
+    if family not in families:
+        raise ValueError(f"tessera target {target!r}: LM head family {family!r} must be one of {list(families)}")
+    structure = scheme.get("structure", STRUCTURE_DENSE)
+    if structure != STRUCTURE_DENSE:
+        raise ValueError(f"tessera target {target!r}: LM head structure {structure!r} must be {STRUCTURE_DENSE!r}")
+
+
+def validate_tessera_scheme(scheme: Mapping, target: str, *, lm_head: bool = False) -> dict:
     """Resolve a declared Tessera scheme without parsing the blob.
 
     Returns the normalised scheme; raises ``ValueError`` on anything no route
     can serve, at sidecar-parse time -- before a parameter exists.
     """
+    if lm_head:
+        require_head_scheme(scheme, target)
     family = scheme.get("family")
     if family not in TESSERA_FAMILIES:
         raise ValueError(
