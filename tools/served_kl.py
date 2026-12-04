@@ -36,12 +36,18 @@ def weight_shards(checkpoint):
     return {name: sha256_file(checkpoint / name) for name in sorted(names)}
 
 
+def logprob_atol(dtype, vocab, logp=0.0):
+    # Budget one rounding per tree level, plus shift, exp, and log.
+    # The final subtraction scales with |logp|. Two evaluations each spend eps/2 per rounding.
+    tree_depth = (vocab - 1).bit_length()
+    return torch.finfo(dtype).eps * (tree_depth + 3 + abs(logp))
+
+
 def check_teacher(teacher):
     require(teacher.ndim == 2 and min(teacher.shape) > 0, "teacher shape")
     require(teacher.dtype == torch.float64, "teacher dtype must be float64")
     require(torch.isfinite(teacher).all(), "nonfinite teacher logp")
-    # Allow FP64 rounding at each level of a pairwise vocabulary reduction.
-    tolerance = 8 * torch.finfo(torch.float64).eps * (1 + teacher.shape[1].bit_length())
+    tolerance = logprob_atol(teacher.dtype, teacher.shape[1])
     require((teacher.logsumexp(-1).abs() <= tolerance).all(), "teacher logp normalization")
 
 
@@ -135,10 +141,6 @@ def load_window(directory, record, shape):
     return torch.from_numpy(window), {"path": str(path), "sha256": digest, "dtype": "float64", "shape": list(shape)}
 
 
-# The celestia BF16 capture uses this absolute tolerance for vLLM's FP32 sampler.
-SAMPLER_ATOL = 2e-4
-
-
 def sampler_anchor(logits, token, served_logp, position, vocab):
     require(logits.shape == (1, vocab), "sampler logits shape")
     require(type(token) is int and 0 <= token < vocab, "sampler anchor token")
@@ -147,21 +149,24 @@ def sampler_anchor(logits, token, served_logp, position, vocab):
     observed = float(head[token])
     delta = abs(observed - served_logp)
     agrees = bool(head[token] == head.max())
-    require(delta < SAMPLER_ATOL and agrees, f"sampler anchor at {position}: delta={delta}, argmax_agrees={agrees}")
+    tolerance = logprob_atol(torch.float32, vocab, observed)
+    require(delta <= tolerance and agrees, f"sampler anchor at {position}: delta={delta}, argmax_agrees={agrees}")
     return {"token": token, "position": position, "served_logp": served_logp, "head_logp": observed,
-            "abs_delta": delta, "tolerance": SAMPLER_ATOL, "argmax_agrees": agrees, "ok": True}
+            "abs_delta": delta, "tolerance": tolerance, "argmax_agrees": agrees, "ok": True}
 
 
-def prompt_alignment(prompt_logprobs, targets, head_logps):
+def prompt_alignment(prompt_logprobs, targets, head_logps, vocab):
     """Compare vLLM's observed next-token logprob with the exact row used for KL."""
     require(prompt_logprobs is not None, "prompt_logprobs missing")
     require(len(prompt_logprobs) == len(targets) + 1 and prompt_logprobs[0] is None, "prompt_logprobs shape")
-    deltas = []
+    deltas, tolerances = [], []
     for position, (observed, token, head_logp) in enumerate(zip(prompt_logprobs[1:], targets, head_logps, strict=True)):
         require(observed is not None and token in observed, f"prompt_logprobs missing token at {position + 1}")
         value = observed[token]
         delta = abs(getattr(value, "logprob", value) - head_logp)
-        require(delta < SAMPLER_ATOL, f"prompt_logprobs at {position + 1}: delta={delta}")
+        tolerance = logprob_atol(torch.float32, vocab, head_logp)
+        require(delta <= tolerance, f"prompt_logprobs at {position + 1}: delta={delta}")
         deltas.append(delta)
+        tolerances.append(tolerance)
     return {"verified": True, "verified_positions": len(deltas), "max_abs_delta": max(deltas),
-            "tolerance": SAMPLER_ATOL}
+            "tolerance": max(tolerances)}

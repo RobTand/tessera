@@ -68,6 +68,8 @@ class Engine(torch.nn.Module):
         logps = [None, {1: SimpleNamespace(logprob=math.log(.5))}, {0: SimpleNamespace(logprob=math.log(observed))}]
         if self.fault == "float prompt":
             logps[1] = {1: math.log(.5)}
+        elif self.fault == "prompt precision":
+            logps[2][0].logprob += 2 ** -14
         elif self.fault == "short prompts":
             logps.pop()
         elif self.fault == "missing token":
@@ -96,6 +98,8 @@ def run_window(tmp_path, fault="", *, explicit=False, limit=1, engine=None):
         teacher[0, 0] = float(fault.split()[1])
     if fault == "normalization":
         teacher += .25
+    if fault == "normalization precision":
+        teacher += 2 ** -48
     if fault == "teacher dtype":
         teacher = teacher.astype("float32")
     if fault == "teacher rows":
@@ -204,6 +208,7 @@ def test_all_windows(tmp_path):
     ("student NaN", "nonfinite or non-float student logits"), ("student Inf", "nonfinite or non-float student logits"),
     ("teacher NaN", "nonfinite teacher logp"), ("teacher Inf", "nonfinite teacher logp"),
     ("normalization", "teacher logp normalization"),
+    ("normalization precision", "teacher logp normalization"),
     ("teacher dtype", "{root}/first\\.npy: dtype"), ("teacher rows", "{root}/first\\.npy: shape"),
     ("vocab", "student logits shape differs from teacher"), ("gate shape", "gate_ids shape"),
     ("gate SHA", "gate_ids sha256"), ("unscored window SHA", "{root}/other\\.npy: sha256"),
@@ -213,6 +218,7 @@ def test_all_windows(tmp_path):
     ("argmax", r"sampler anchor at 2: delta=[0-9.e+-]+, argmax_agrees=False"),
     ("anchor delta", r"sampler anchor at 2: delta=[0-9.e+-]+, argmax_agrees=True"),
     ("prompt shift", r"prompt_logprobs at 2: delta=[0-9.e+-]+"),
+    ("prompt precision", r"prompt_logprobs at 2: delta=[0-9.e+-]+"),
     ("no prompts", "prompt_logprobs missing"), ("short prompts", "prompt_logprobs shape"),
     ("missing token", "prompt_logprobs missing token at 2"), ("extra fallback", "observed route outside priced modules"),
     ("fallback", "route state for linear: fallback"), ("missing route", r"missing route for experts \(routed_moe\)"),

@@ -92,7 +92,7 @@ def capture_window(llm, model, tokens, sampling, teacher):
     token, = sample.token_ids
     anchor = kl.sampler_anchor(model.compute_logits(hidden[-1:]), token, sample.logprobs[0][token].logprob,
                                len(tokens) - 1, teacher.shape[1])
-    alignment = kl.prompt_alignment(getattr(generation, "prompt_logprobs", None), tokens[1:], head_logps)
+    alignment = kl.prompt_alignment(getattr(generation, "prompt_logprobs", None), tokens[1:], head_logps, teacher.shape[1])
     return chunks, anchor, alignment
 
 
