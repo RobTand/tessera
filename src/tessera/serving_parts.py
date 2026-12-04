@@ -79,7 +79,7 @@ else:
 
         _siblings.__version__ = run_path(str(_init))["__version__"]
         contract = import_module(".serving.contract", _namespace)
-        contract.require_part_runtime_names(config, output_keys, **kwargs)
+        return contract.require_part_runtime_names(config, output_keys, **kwargs)
 
 SCHEMA = "tessera.serving-part.v1"
 BODY_LAYER = re.compile(r"^model\.(?:[^.]+\.)*layers\.(\d+)\.")
@@ -834,6 +834,14 @@ def consumed_input_content(path, plan, hessian, authority, scales=None):
     return current
 
 
+def _validate_head_scheme(scheme, target):
+    if __package__:
+        from .serving.scheme import validate_tessera_scheme
+    else:
+        validate_tessera_scheme = import_module(".serving.scheme", _namespace).validate_tessera_scheme
+    validate_tessera_scheme(scheme, target, lm_head=True)
+
+
 def _prove_part_contents(rank, count, path, part, manifest, index, whole, source_config, hash_file, *, qconfig):
     """The single-part ownership and written-payload proof used by assembly."""
     _require_part_carriers(part, manifest)
@@ -850,8 +858,10 @@ def _prove_part_contents(rank, count, path, part, manifest, index, whole, source
     modules = manifest["modules"]
     options = part["identity"]["options"]
     schemes = _validate_part_schemes(qconfig, modules, rank, options)
-    require_part_runtime_names(source_config, local_map, source_keys=whole["tensors"], modules=modules,
-                               plan=options.get("plan"), schemes=schemes)
+    heads = require_part_runtime_names(source_config, local_map, source_keys=whole["tensors"],
+                                       modules=modules, plan=options.get("plan"), schemes=schemes)
+    for target in heads:
+        _validate_head_scheme(schemes[target], target)
     if set(local_map) != _expected_outputs(owned, modules):
         raise ValueError(f"partition {rank}: written tensor coverage disagrees with source and encoded modules")
     files = set(local_map.values())
