@@ -785,7 +785,7 @@ def test_route_level_rdna_dense_branches_and_platform_backs_guards(monkeypatch):
 
 
 def test_route_level_rdna_moe_intake_refusals_and_dispatch_wiring(monkeypatch):
-    from tessera.rdna_regdirect_launch import RDNA_REGDIRECT_E4M3_MODULE_PREFIX
+    from tessera.metadata import FP8_T2, REGDIRECT_LIBRARY, routed_native_library
     from tessera.serving import (
         backend as backend_mod, flags, moe_route, nvfp4_moe_route,
         rdna_a4_dispatch, rdna_target, rdna_window_dispatch,
@@ -795,41 +795,53 @@ def test_route_level_rdna_moe_intake_refusals_and_dispatch_wiring(monkeypatch):
     monkeypatch.setattr(rdna_target, "is_rdna_device", lambda device: True)
     monkeypatch.setattr(rdna_target, "require_rdna_device", lambda device, ctx="": "gfx1201")
 
-    intake = object.__new__(moe_route._RankLocalPackedIntake)
-    intake.declared = {"expert_ids": [0], "activation_contract": "e4m3_per_token_dynamic"}
-    intake.target = "experts"
-    intake.routed_family = "e4m3"
-    intake.native_library = "tessera_routed_fused_e4m3"
-    intake._has_loaded = False
-    intake._piece_major = True
     cuda_dev = torch.device("cuda:0")
+    monkeypatch.setattr(moe_route, "expert_role_declarations", lambda group, expert: [SimpleNamespace()])
+    monkeypatch.setattr(moe_route, "_compact_expert_units", lambda *a, **k: ("gate_proj", SimpleNamespace(rep=None)))
 
     flags.reset_for_tests(moe_route.ENV_PIECE_MAJOR)
     try:
         # Explicit piece-major request refuses on RDNA.
+        bad_pm = object.__new__(moe_route._RankLocalPackedIntake)
+        bad_pm.declared = {"expert_ids": [0], "activation_contract": "e4m3_per_token_dynamic"}
+        bad_pm.target = "experts"
+        bad_pm.routed_family = "e4m3"
+        bad_pm.native_library = routed_native_library("TESSERA_FP8", {}, "experts")
+        bad_pm._has_loaded = False
+        bad_pm._piece_major = True
         monkeypatch.setenv(moe_route.ENV_PIECE_MAJOR, "1")
         with pytest.raises(ValueError, match="not supported with RDNA"):
-            intake.load("w13", 0, 0, torch.zeros(4, dtype=torch.uint8), device="cuda:0")
+            bad_pm.load("w13", 0, 0, torch.zeros(4, dtype=torch.uint8), device="cuda:0")
 
-        # Mismatched CUDA native_library pin refuses on RDNA instead of being silently ignored.
+        # Every grammar-valid native_library from routed_native_library loads cleanly on RDNA
+        # with _piece_major cleared (including BF16 "value", FP8 T1 "e4m3mma"/"e4m3", FP8 T2).
         monkeypatch.delenv(moe_route.ENV_PIECE_MAJOR)
         flags.reset_for_tests(moe_route.ENV_PIECE_MAJOR)
-        with pytest.raises(ValueError, match="native_library"):
+        for family, routed_family, fields in (
+            ("TESSERA_BF16", "value", {}),
+            ("TESSERA_FP8", "e4m3", {}),
+            ("TESSERA_FP8", "e4m3", {"native_library": "e4m3"}),
+            ("TESSERA_FP8", "e4m3", {"activation_contract": FP8_T2, "native_library": REGDIRECT_LIBRARY}),
+        ):
+            intake = object.__new__(moe_route._RankLocalPackedIntake)
+            intake.declared = {
+                "expert_ids": [0],
+                "activation_contract": fields.get("activation_contract", "e4m3_per_token_dynamic"),
+                "groups": {"w13": {}},
+            }
+            intake.target = "experts"
+            intake.routed_family = routed_family
+            intake.native_library = routed_native_library(family, fields, "experts")
+            intake._has_loaded = False
+            intake._piece_major = True
+            intake.plans = {"w13": SimpleNamespace()}
+            intake._scratch = {}
+            recorded = []
+            intake.axis = {"w13": SimpleNamespace(put=lambda name, exp, unit: recorded.append((name, exp)))}
             intake.load("w13", 0, 0, torch.zeros(4, dtype=torch.uint8), device="cuda:0")
-
-        # Matching RDNA native_library pin (or None) clears _piece_major and proceeds to unit unpack.
-        intake.native_library = RDNA_REGDIRECT_E4M3_MODULE_PREFIX
-        intake.declared["groups"] = {"w13": {}}
-        intake.plans = {"w13": SimpleNamespace()}
-        intake._scratch = {}
-        recorded = []
-        intake.axis = {"w13": SimpleNamespace(put=lambda name, exp, unit: recorded.append((name, exp)))}
-        monkeypatch.setattr(moe_route, "expert_role_declarations", lambda group, expert: [SimpleNamespace()])
-        monkeypatch.setattr(moe_route, "_compact_expert_units", lambda *a, **k: ("gate_proj", SimpleNamespace(rep=None)))
-        intake.load("w13", 0, 0, torch.zeros(4, dtype=torch.uint8), device="cuda:0")
-        assert intake._piece_major is False
-        assert intake._has_loaded is True
-        assert recorded == [("gate_proj", 0)]
+            assert intake._piece_major is False
+            assert intake._has_loaded is True
+            assert recorded == [("gate_proj", 0)]
     finally:
         flags.reset_for_tests(moe_route.ENV_PIECE_MAJOR)
 

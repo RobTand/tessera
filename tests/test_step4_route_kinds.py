@@ -87,8 +87,9 @@ def test_all_admissible_routed_launches_qualify_once_per_module():
     assert dense["observed"]["symbol"] == "tessera::window_gemm_dense"
     assert "symbol" not in dense["expected"]
     assert routes["platform"] == "sm_121"
+    from tessera.serving import scheme
     expected_dense = (set(DENSE_LAUNCHES["TESSERA_FP8"][1])
-                      - {("tessera::window_gemm_dense", "native_window_gemm_f16")}
+                      - {scheme.DENSE_WINDOW_FP8_F16}
                       - set(RDNA_REGDIRECT_PAIRS))
     assert {(e["symbol"], e["decoder"]) for e in dense["expected"]["launches"]} == expected_dense
 

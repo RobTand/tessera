@@ -18641,6 +18641,7 @@ ts_py_library(
         "//src/tessera:errors",
         "//src/tessera:kernel_window_gemv",
         "//src/tessera:lane_planes",
+        "//src/tessera:metadata",
         "//src/tessera:native_window_moe",
         "//src/tessera:rdna_fragment_wire",
         "//src/tessera:rdna_fragment_wire_a4",

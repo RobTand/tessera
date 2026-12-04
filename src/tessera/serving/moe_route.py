@@ -511,20 +511,9 @@ class _RankLocalPackedIntake:
             from . import rdna_target as rd_target
 
             if rd_target.is_rdna_device(device):
-                from ..rdna_regdirect_launch import (
-                    RDNA_REGDIRECT_BF16_MODULE_PREFIX, RDNA_REGDIRECT_E4M3_MODULE_PREFIX,
-                )
-
                 if _piece_major_requested():
                     raise ValueError(
                         f"{self.target}: {ENV_PIECE_MAJOR} is not supported with RDNA register-direct"
-                    )
-                expected_lib = (RDNA_REGDIRECT_BF16_MODULE_PREFIX if self.routed_family == "value"
-                                else RDNA_REGDIRECT_E4M3_MODULE_PREFIX)
-                if self.native_library is not None and self.native_library != expected_lib:
-                    raise ValueError(
-                        f"{self.target}: RDNA register-direct requires native_library {expected_lib!r} "
-                        f"(or unpinned), got {self.native_library!r}"
                     )
                 rd_target.require_rdna_device(device, self.target)
                 self._piece_major = False
