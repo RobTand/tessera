@@ -10226,15 +10226,10 @@ qualified under the receipt's own scope line -- gfx1201 under WSL2 proves the
 HIP code path, says nothing about gfx1151 numerics, and makes no performance
 claim. No routed-MoE cell: the BF16 MoE builder path was not exercised on HIP.
 
-**A second image, and why it is spelled without a port.**
-`image_metadata._DIGEST_REFERENCE`, also available through `runtime_image`, accepts `repository@sha256:<64 hex>`, and a
-repository component may not carry a colon, so a private registry reached as
-`host:5000/...` is unpinnable by this grammar. Docker's own `RepoDigests` for
-the pulled image carries the port-less spelling beside the ported one, so the
-contract records the daemon's answer rather than a re-spelling of it and the
-grammar is left alone. `versions.default_serve_image` does not move: v10 only
-requires it to equal **some** platform's `serve_image`, and it is still
-sm_121's.
+The gfx1201 receipt uses the registry alias without a port from the daemon's `RepoDigests`.
+The image parser also accepts a numeric registry port in an exact reference such as `host:5000/team/image@sha256:<64 lowercase hex>`.
+The launcher checks the requested reference against the local image's `RepoDigests`.
+The sm_121 image is the default.
 
 **Byte-identity.** A version bump may add a cell; it may not edit a
 receipt. `tests/fixtures/lane_eligibility_cells_v22.json` records the

@@ -224,8 +224,10 @@ def test_an_unpinned_repository_is_stamped_not_refused():
     assert record["resolved_digest"] == mia.split("@", 1)[1]
 
 
-def test_an_explicit_digest_outside_the_default_repository_is_verified():
-    requested = "example/runtime@sha256:" + "f" * 64
+@pytest.mark.parametrize("repository", ["example/runtime", "127.0.0.1:5000/team/runtime"])
+def test_an_explicit_digest_outside_the_default_repository_is_verified(repository):
+    requested = repository + "@sha256:" + "f" * 64
+    assert parse_reference(repository + ":release") == (repository, "release", None)
     record = require_pinned(requested, inspector=_inspector(repo_digests=[requested]))
     assert record["gated"] is True
     assert record["reason"] == "explicit_digest"
