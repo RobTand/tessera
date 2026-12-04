@@ -83,7 +83,7 @@ def capture_window(llm, model, tokens, sampling, teacher):
         positions = kwargs.get("positions", args[1] if len(args) > 1 else None)
         captures.append((used.tolist(), positions.tolist(), hidden.detach().clone()))
 
-    with observe_routes() as events, model.register_forward_hook(capture, with_kwargs=True):
+    with model.register_forward_hook(capture, with_kwargs=True):
         generation, = llm.generate([{"prompt_token_ids": tokens}], sampling, use_tqdm=False)
     kl.require(len(captures) == 1, "expected one held-out prefill forward")
     used, positions, hidden = captures[0]
@@ -104,7 +104,7 @@ def capture_window(llm, model, tokens, sampling, teacher):
     anchor = kl.sampler_anchor(model.compute_logits(hidden[-1:]), token, sample.logprobs[0][token].logprob,
                                len(tokens) - 1, teacher.shape[1])
     alignment = kl.prompt_alignment(getattr(generation, "prompt_logprobs", None), tokens[1:], head_logps, teacher.shape[1])
-    return chunks, anchor, alignment, events
+    return chunks, anchor, alignment
 
 
 def score(args, llm, model, sampling, runtime, snapshot):
@@ -129,7 +129,8 @@ def score(args, llm, model, sampling, runtime, snapshot):
         window, identity = kl.load_window(args.teacher_manifest.parent, record, shape)
         teacher["windows"].append(identity)
         if i < limit:
-            rows, anchor, alignment, events = capture_window(llm, model, ids[i], sampling, window)
+            with observe_routes() as events:
+                rows, anchor, alignment = capture_window(llm, model, ids[i], sampling, window)
             audit_routes(events, modules, args.platform, routes)
             pricing = audit_pricing(modules, manifest["totals"]["resident_mode_bytes"])
             anchors.append(dict(window=i, **anchor))
