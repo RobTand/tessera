@@ -140,7 +140,7 @@ TEST_INPUTS = {
         reason = "_import_closure reads the source of each route it names by dotted name, and of every module those import; the libraries carry those files.",
     ),
     "//tests:test_vllm_stub_cohort_isolation": struct(
-        data = ["//tests:serving_dispatch_support", "//tests:serving_moe_dispatch_support", "//tests:vllm_stub_support"],
-        reason = "the child interpreter loads the two dispatch fixtures by name and uses vllm_stub_support to check the restored bindings.",
+        data = ["//experiments:t8r_speed/bench_t8r", "//tests:serving_dispatch_support", "//tests:serving_moe_dispatch_support", "//tests:vllm_stub_support"],
+        reason = "The child interpreter loads bench_t8r.py by path. The library supplies the script and its piece_major_protocol import. The child also loads the dispatch fixtures by name and uses vllm_stub_support to check the restored bindings.",
     ),
 }
