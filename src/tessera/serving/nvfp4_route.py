@@ -55,7 +55,7 @@ def census_expected(*, compiled: bool = False, platform=None) -> dict:
                           regime="decode", include_experimental=True)
     batch = launch_pairs(TESSERA_NVFP4, structure=STRUCTURE_DENSE,
                          regime="batch", include_experimental=True)
-    from .census import platform_expectation
+    from .contract import platform_expectation
 
     return platform_expectation("TESSERA_E2M1_K2", platform,
                                 {"decode": decode, "batch": batch})
