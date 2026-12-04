@@ -48,6 +48,52 @@ def test_census_matches_build_across_images_but_checks_launch():
     assert block["agrees"] is None and not problems
 
 
+def test_qwen4_mapper_requires_the_measured_image():
+    repo = "192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:"
+    failed = repo + "5aa81fd858074bd8d978e7244e92b49fc17929090cc37d50f82306b8f5ea84ef"
+    measured = repo + "c48f946bb99da723373ac0248051b8377a9d2930674d98f68ca6009c650e687f"
+    build = "legacy-toolchain/0.1.dev1+gdae9b505a/2.14.0+cu130"
+    cell = _cell()
+    cell["runtime"].update(image=measured, kernel_build=build)
+    record = dict(kind="dense", policy="TESSERA_FP8:resident", shape="M1:N128:K128", **cell["executes"][0])
+    for exact in (False, True):
+        if exact:
+            cell["runtime"].update(exact_image_only=True, must_understand=["exact_image_only"])
+        for image, key, expected in ((measured, build, True), (measured, None, True),
+                                     (measured, build + "/unknown", False), (failed, None, False),
+                                     (failed, build, not exact), (None, build, not exact)):
+            assert contract.cell_matches_runtime(cell, image=image, kernel_build=key,
+                                                 execution_mode="eager") is expected
+            block, problems = cell_launch_agreement(
+                {"decode": {"proj": record}}, cells=[cell], phase_regimes={"decode": "decode"},
+                platform="sm_121", rungs_by_module={"proj": 1024}, execution_mode="eager",
+                families_by_route={"TESSERA_FP8": cell["family"]}, runtime_image=image, kernel_build=key)
+            assert not problems
+            assert block["agrees"] is (True if expected else None)
+
+
+def test_runtime_validates_exact_image_policy():
+    payload = contract.load_serving_contract()
+    runtime = payload["lane_eligibility"]["cells"][0]["runtime"]
+    runtime["must_understand"] = ["exact_image_only"]
+    for valid in (True, False):
+        runtime["exact_image_only"] = valid
+        contract.validate_serving_contract(payload)
+    for invalid in (None, 0, 1, "true"):
+        runtime["exact_image_only"] = invalid
+        with pytest.raises(ValueError, match="exact_image_only.*bool"):
+            contract.validate_serving_contract(payload)
+    runtime["exact_image_only"] = True
+    for marker in (None, "exact_image_only", ["", "exact_image_only"], ["unknown"],
+                   ["exact_image_only"] * 2, [], ["image"]):
+        runtime["must_understand"] = marker
+        with pytest.raises(ValueError, match="must_understand"):
+            contract.validate_serving_contract(payload)
+    del runtime["must_understand"]
+    with pytest.raises(ValueError, match="must_understand"):
+        contract.validate_serving_contract(payload)
+
+
 @pytest.mark.parametrize("value", ["", None, 1, " build-a", "build-a\n"])
 def test_kernel_build_has_a_complete_name(value):
     cell = _cell()
