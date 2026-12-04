@@ -467,6 +467,16 @@ def census_model(tmp_path):
     return model
 
 
+def test_overlapping_censuses_keep_checkpoint_identity(census_model):
+    from tessera.checkpoint_identity import open_census_checkpoint
+
+    with open_census_checkpoint(census_model) as (_, _, _, _, first):
+        expected = first()
+        with open_census_checkpoint(census_model) as (_, _, _, _, second):
+            assert second() == first() == expected
+        assert first() == expected
+
+
 @pytest.mark.parametrize(("name", "section"), [
     (None, None), (".shipcard.extra.safetensors", "weights"),
     (".shipcard.extra.pqcb", "codebooks"), (".shipcard.note.json", "auxiliary_files"),

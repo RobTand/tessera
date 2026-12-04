@@ -419,7 +419,7 @@ def checkpoint_sidecar_digests(data):
 
 
 def _file_stamp(st):
-    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns
 
 
 def _checkpoint_scan(root, *, hash_files=False, stage=None):
@@ -455,17 +455,16 @@ def _checkpoint_scan(root, *, hash_files=False, stage=None):
                 continue
             stamp = stamps[rel] = _file_stamp(st)
             if stage is not None:
-                # Linking changes ctime. Compare the other fields to the open inode.
                 with os.fdopen(os.open(name, _READ_FLAGS, dir_fd=fd), "rb") as fh:
                     pinned = os.fstat(fh.fileno())
-                    if _file_stamp(pinned)[:4] != stamp[:4]:
+                    if _file_stamp(pinned) != stamp:
                         raise ValueError(f"checkpoint file changed while opening: {rel}")
                     try:
                         os.link(name, stage / rel, src_dir_fd=fd, follow_symlinks=False)
                     except OSError as exc:
                         raise ValueError(f"cannot hardlink checkpoint file {rel} into load view: {exc}") from exc
-                    if (_file_stamp((stage / rel).lstat())[:4] != stamp[:4]
-                            or _file_stamp(os.fstat(fh.fileno()))[:4] != stamp[:4]):
+                    if (_file_stamp((stage / rel).lstat()) != stamp
+                            or _file_stamp(os.fstat(fh.fileno())) != stamp):
                         raise ValueError(f"checkpoint file changed while staging: {rel}")
             if hash_files:
                 with os.fdopen(os.open(name, _READ_FLAGS, dir_fd=fd), "rb") as fh:
@@ -583,8 +582,7 @@ def open_census_checkpoint(model):
         view = Path(directory)
         pinned, _, _ = _checkpoint_scan(source, stage=view)
         source_stamps, _, _ = _checkpoint_scan(source)
-        _require_same_checkpoint({name: stamp[:4] for name, stamp in pinned.items()},
-                                 {name: stamp[:4] for name, stamp in source_stamps.items()})
+        _require_same_checkpoint(pinned, source_stamps)
         view_stamps, _, _ = _checkpoint_scan(view)
         _require_same_checkpoint(
             {name: stamp for name, stamp in source_stamps.items() if name and not name.endswith("/")},
