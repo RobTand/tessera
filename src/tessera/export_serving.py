@@ -176,7 +176,6 @@ from tessera.export import (  # noqa: E402
     DEFAULT_CODE, DEFAULT_LDLQ_BLOCK, DEFAULT_LDLQ_SIGMA,
     ActivationSource, encode_linear_planes, encode_linears_planes, served_recipe)
 from tessera.fused import pack_fused, shared_input_global_scale  # noqa: E402
-from types import SimpleNamespace
 from tessera.serving.backend import validate_platform_token
 from tessera.serving.contract import (  # noqa: E402
     PAYLOAD_FAMILY_BY_ROUTE, cell_activation_contract, cell_covers_rung, classify_construction, construction_entry,
@@ -184,7 +183,7 @@ from tessera.serving.contract import (  # noqa: E402
     require_stock_target_names, vllm_module_name)
 from tessera.errors import GrammarError
 from tessera.embedding_export import EMBEDDING_WEIGHT, encode_embedding, plan_embedding
-from tessera.serving.head_geometry import HEAD_FAMILIES, require_head_geometry
+from tessera.serving.head_geometry import require_export_head_geometry
 from tessera.metadata import (FP8_T2, MOE_OWNER, MOE_ROUTER, SUPPORTED_QUANT_METHODS, activation_quant_method, fused_module,
                               module_activation_contract, requires_input_global_scale)
 from tessera.serving.dense_ownership import (  # noqa: E402
@@ -2988,16 +2987,11 @@ def _main(resources):
             else:
                 g = grid_for(spec["grid"])
                 if name in selected_heads:
-                    rows = shapes[name][0]
+                    rows, columns = shapes[name]
+                    local_rows = vocab_parallel_rows(rows, args.fit_tp_size)
                     try:
-                        require_head_geometry(
-                            {"family": family_for(g), "rows": rows},
-                            selected_heads[name],
-                            SimpleNamespace(org_vocab_size=rows, num_embeddings=rows,
-                                            num_embeddings_padded=(
-                                                vocab_parallel_rows(rows, args.fit_tp_size) * args.fit_tp_size)),
-                            families=HEAD_FAMILIES,
-                        )
+                        require_export_head_geometry(family_for(g), selected_heads[name],
+                                                     rows, columns, local_rows, args.fit_tp_size)
                     except ValueError as exc:
                         raise SystemExit(f"{name}: {exc}") from exc
                 structure = (STRUCTURE_ROUTED_MOE if name in stacks or name in packed_stacks

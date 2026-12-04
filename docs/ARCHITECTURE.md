@@ -12143,6 +12143,8 @@ The exporter and partition validator reject other source keys that map to the se
 This includes a source activation scale that maps to the same parameter as the T4 scale from the donor.
 The source shape must match the config's vocabulary and hidden sizes.
 `head_geometry` checks the family and rejects vocabulary padding.
+The exporter checks that the vocabulary divides evenly across TP ranks.
+It applies the reader's shape rules to the rank-local rows and full hidden width before encoding.
 The dense recipe, lane, and target-platform checks apply to each selected head.
 Decoder `--layers` limits apply independently of the head selection.
 An omitted head or a plan entry of `"BF16"` or `"PASSTHROUGH"` keeps the source weight.

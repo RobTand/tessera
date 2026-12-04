@@ -116,6 +116,13 @@ def e2m1_shape_reason(rows: int, columns: int, *, structure: str = STRUCTURE_DEN
     return None
 
 
+def mainloop_column_reason(family: str, columns: int) -> str | None:
+    multiple = ROUTES[family]["columns_multiple"]
+    if columns % multiple:
+        return f"the {family} mainloop needs K % {multiple} == 0, got {columns}"
+    return None
+
+
 def e2m1_expert_rate_reason(rungs) -> "str | None":
     """The native stride rule for a normalized [experts][roles] rate matrix.
 
