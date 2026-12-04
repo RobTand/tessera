@@ -7719,6 +7719,10 @@ ts_py_test(
     name = "test_export_serving_glm_head",
     path = "tests/test_export_serving_glm_head.py",
     library = ":test_export_serving_glm_head_lib",
+    data = [
+        "//src/tessera:identity.py",
+        "//src/tessera:projection.py",
+    ],
     deps = [
         "//src/tessera:identity",
     ],
@@ -7733,6 +7737,10 @@ ts_py_test(
     name = "test_export_serving_glm_head.bytes",
     path = "tests/test_export_serving_glm_head.py",
     library = ":test_export_serving_glm_head_lib",
+    data = [
+        "//src/tessera:identity.py",
+        "//src/tessera:projection.py",
+    ],
     deps = [
         "//src/tessera:identity",
     ],
@@ -7750,6 +7758,7 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
+        "//src/tessera:cached_unit",
         "//src/tessera:export_serving",
         "//src/tessera:fused",
         "//src/tessera:serving/__init__",

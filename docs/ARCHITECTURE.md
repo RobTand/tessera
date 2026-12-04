@@ -3151,8 +3151,9 @@ The fd4a15126 MTP draft shares the prepared target head object. The dense
 method must declare at least one resident tensor, and every declared tensor
 must be on the input embedding's device.
 
-The GLM producer still selects only explicit T8 heads. PrismaQuant's head
-allocation decision remains with the owner of #750. The T16 and T4 head tests
+The exporter accepts an explicit T8, T16, or T4 plan for a censused untied
+head. PrismaQuant's head allocation decision remains with the owner of #750.
+The T16 and T4 head tests
 check sampled-row logits on both TP2 ranks. T16 uses decoded weights as its
 reference. T4 uses the stock W4A4 product with vLLM's FP4 activation quantizer.
 Performance qualification requires the 77440 × 4096 TP2 rank shape, eager and graph replay,
@@ -12404,14 +12405,27 @@ BF16 passthrough keeps every original tensor and bias unchanged.
 An explicit plan can select the router and vision Linear units without a default change.
 The selected vision qkv target keeps the stock prefix.
 
-For GLM (`Glm5NextForConditionalGeneration`), `quantizable(src, selected={"lm_head.weight"})` includes the independent output head and its checkpoint shape.
-A plan can select the E4M3 grid (`TESSERA_FP8`) and a supported dense rung for this tensor.
-The exporter refuses missing or true `tie_word_embeddings`, padded vocabularies, unsupported families or architectures (delegating family/padding checks to `head_route.require_head_geometry`), and does not let `--allow-unserveable` bypass head recipe validation.
-Because GLM's weight mapper requires the dot after `lm_head.`, the exporter writes `language_model.lm_head.wire_bytes` and declares the target `language_model.lm_head` in the runtime namespace in `config_groups`.
-Its manifest records the source name, shape, grid, rung, and container bytes, while MTP draft accounting still counts a planned head at its source precision size.
-When `--stock-twin` is requested with a quantized head, the exporter refuses before encoding because IMG-N has not attested `ParallelLMHead` stock quantization and bare `lm_head` has no dotted checkpoint path.
-Decoder `--layers` limits apply independently of this head selection.
+## Explicit output head selection
+
+The plan names the exact source weight of a `ParallelLMHead` from the construction receipt.
+The exporter maps the full weight key to the offered runtime owner.
+For a head, the exporter uses the offered class and prefix.
+For a decoder Linear or MoE module, it also checks the receipt's selected targets.
+For GLM and Qwen4, `lm_head.weight` maps to `language_model.lm_head.weight`.
+The exporter writes `language_model.lm_head.wire_bytes` and uses the runtime owner in `config_groups`.
+The manifest records the source name, shape, grid, rung, and container bytes.
+MTP draft accounting uses the source precision size.
+
+The exporter requires explicit `tie_word_embeddings: false` and one source shard without aliases.
+The source shape must match the config's vocabulary and hidden sizes.
+`head_geometry` checks the family and rejects vocabulary padding.
+The dense recipe, lane, and target-platform checks apply to each selected head.
+Decoder `--layers` limits apply independently of the head selection.
 An omitted head or a plan entry of `"BF16"` or `"PASSTHROUGH"` keeps the source weight.
+A T16 stock twin writes the decoded BF16 weight under the source key.
+The exporter refuses T8 and T4 stock twins for heads before encoding because IMG-N lacks stock quantization attestation.
+
+## Direct weight consumers
 
 The direct consumer byte rule belongs to tessera.metadata.
 The DSA head tail uses its stock FP32 cache.
@@ -12445,7 +12459,6 @@ The shared expert uses the dense gate/up and down owners.
 Contract v80 records Qwen4 text-only construction at TP1 on GB10.
 Stock QSA merges the indexer into QKV (`vllm/models/qwen4_exp/nvidia/qsa.py:919-932`). E4M3 QKV with a BF16 indexer keeps separate owners in all ten indexed-attention layers.
 For receipts with explicit targets, the dense and routed construction checks require the exact runtime name.
-The GLM output head check maps the checkpoint key and checks the offered class and prefix pattern.
 All forty routed stacks use 256 experts. The packed source stores gate before up along the output axis.
 PLE replicates its key/value projection at layer 1.
 The v80 construction census loaded no weights and executed no forward pass.
