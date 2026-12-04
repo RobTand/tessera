@@ -24163,6 +24163,7 @@ ts_py_library(
         "//src/tessera:kernel_window_gemv",
         "//src/tessera:load_built",
         "//src/tessera:native_identity",
+        "//src/tessera:regdirect_routed",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/backend",
         "//src/tessera:serving/contract",
