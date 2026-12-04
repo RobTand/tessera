@@ -1,0 +1,114 @@
+# GB10 decode gap for #2412: static audit and plan
+
+CPU-only work from 4 December 2026, on branch `tessera-2412-gb10-decode-prep`. No GPU job ran. Every millisecond figure in this file is a **screen**: the archived decode histograms contain kernel counts and no durations. The GB10 harness below takes the measurements that decide each figure.
+
+Baseline: Wave 2C at `e3675a99a`, LFM2.5-8B-A1B, vLLM decode graphs. Decode tok/s at B1/B4/B8 was 65.845/186.898/296.494 for `wave2b-wire-match` and 74.739/232.045/385.588 for `tessera-stock-nvfp4-t2`. The ITL gaps were +1.792/+4.154/+6.245 ms. [Wave 2C results](/mnt/shared/flux-jobs/competitive-scorecard-phase0-20261202/receipts/nvidia-sm121-wave2c-pact-t2/WAVE2C_RESULTS.md)
+
+## 1. What a decode step contains
+
+The model has 24 layers (18 short-conv, 6 attention), 2 dense MLP layers and 22 MoE layers. Each MoE layer has 32 experts, top-4, hidden 2048 and expert width 1792 (`/mnt/shared/models/LFM2.5-8B-A1B-BF16/config.json`).
+
+Per-step CUDA activities, from the B8 histograms of the attest jobs (wire-match `wave2b-wire-match-attest-graph-q05Zwh`, stock `nvidia-sm121-vllm/jobs/slot-fixed-auto-ZpalqC`):
+
+| Family | wire-match | stock T2 |
+|---|---|---|
+| All activities | 987 | 422 |
+| Routed projections | 40 `routed_fused_kernel` (20 BF16_R1024 value layers × 2) + 7 E2M1 | 44 `routed_proj` |
+| Routing preparation | 22 `scatter_add`, 22 `warpMergeSort`, 44+44 CUB scan, 111 int fills, 22 gathers, 45 int/long copies, 22 `arange`, 22 add, 22 `div_floor`, 20 scatters (B8 only), 193 `memcpy32_post` | 22 `build_group_worklist`, 22 `reduce_topk`, 37 `memcpy32_post` |
+| Token sum | 22 `token_sum_kernel` | fused into `routed_proj<…, true>` |
+| Dense modules (16) | 15 T2 quantize + 27 dense launches + 23 `dense_reduce_t2_kernel` (+ E2M1 dense) | 16 BF16 cutlass GEMMs |
+| Short-conv BF16 GEMMs | 36 cutlass + 36 BF16 mul | the same |
+
+The constant count difference (565 to 587 activities at B1, B4 and B8) cannot explain an ITL gap that grows from 1.8 to 6.2 ms. The growth comes from work that scales with the experts touched.
+
+### Confounds in the published gap
+
+1. **Module coverage.** The stock arm runs the 16 dense modules (attention q/k/v and o, two dense MLPs) as BF16 GEMMs (34 instead of 18 `cutlass_80_wmma…128x2` launches). Wire-match runs them packed at about 4.25 bpp. This gives wire-match about 222 MB less read per step, which is about 0.9 ms at 250 GB/s (screen).
+2. **Compile mode.** Wire-match ran `{"mode":"NONE","cudagraph_mode":"FULL_DECODE_ONLY"}`. The stock arm ran vLLM's default compilation (its histogram has Inductor `triton_red_fused_*` kernels; `http-config.json` has no `--compilation-config`). The size and sign of this effect are unknown.
+3. **No durations.** The histograms count kernels and do not time them.
+
+## 2. Screen model of the gap
+
+`gap(B) = routed_excess(B) + node_overhead - dense_advantage`, with `D(B) = 32 (1 - (7/8)^B)` distinct experts per layer under uniform routing (4, 13.3 and 21.0).
+
+All inputs here come from one run per arm: the p50 ITL of the wire-match attest run (`http-B{1,4,8}.json`: 15.234/21.340/27.288 ms) and of the stock T2 trial (`trial-1-1-B{1,4,8}.json`: 13.337/17.052/20.381 ms). On these runs the gaps are 1.90/4.29/6.91 ms. The per-row slope is 1.72 ms/row for wire-match and 1.01 ms/row for stock.
+
+Both arms see the same routing. The stock arm reads about 10% more routed bytes (4.5 against 4.06 bpp), so the wire-match routed path does the marginal expert work at about 0.53 of the stock arm's efficiency. With `c = 7.04 ms / (D(8) - D(1))` per expert-layer step, `routed_excess = 0.71 c D(B)` gives 1.2, 3.9 and 6.2 ms. The residual, `gap - routed_excess`, is 0.7, 0.4 and 0.7 ms, which is constant within the noise of single runs. With the dense advantage of about 0.9 ms, the node overhead is about 1.3 to 1.6 ms, or about 2.3 to 2.8 µs for each of the about 565 extra nodes. The model agrees with itself, but it is a screen until the trace phase times it.
+
+## 3. Ranked candidates
+
+| Rank | Candidate | B1 | B4 | B8 | Decided by |
+|---|---|---|---|---|---|
+| 1 | Routed BF16_R1024 decode streaming: L2 bulk prefetch of each item's words, expert-contiguous claiming | ≤ 1.2 | ≤ 3.9 | ≤ 6.2 | `attest` breakdown (`routed-proj` kernel ms) and paired `fixed` periods |
+| 2 | One-kernel route worklist (replaces about 20 of about 25 nodes per MoE layer) | 1.0–1.3 | 1.0–1.3 | 1.0–1.3 | `attest` breakdown (`routing-prep` kernel + gap ms) |
+| 3 | Promote the E4M3 module launch and delete `TESSERA_DENSE_MODULE_LAUNCH` (65 to 30 dense nodes, makespan split) | 0.1–0.2 | 0.1–0.2 | 0.1–0.2 | `parity` + paired `dml` periods |
+
+The figures are ms of ITL per step, as screens. Rank 1 is an upper bound: it assumes that the routed path reaches the stock arm's per-expert efficiency. Ranks 2 and 3 do not explain the growth with batch.
+
+### Candidate 1: routed decode schedule (no wire change)
+
+Evidence:
+- `routed_fused_kernel` (`routed_fused_window.cu:904`, `__launch_bounds__(THREADS, 1)`, grid = SM count) streams each item's words through `WORD_STAGES = 3` stages (`:187`) of `w_stage_ints(slot_words) = 2 * BK * slot_words` ints (`:343`). At rate 4 that is 2 KiB per stage, so about 6 KiB is in flight per SM.
+- Little's law for 273 GB/s across 48 SMs needs about 4.5 KiB per SM at 0.8 µs latency, and more under load. The kernel prefetches only the activation, into L1 (`prefetch_a`, `:1196`). It never prefetches weight words into L2.
+- The stock arm's `routed_proj` issues `cp.async.bulk.prefetch.L2` for the expert's full row slice before it starts (`multi_term_nvfp4.cu:739-740`).
+
+**Change 1a.** When the producers claim an item, one thread issues `cp.async.bulk.prefetch.L2.global` for the item's word span over all K. The span is the 512-row tile span on the legacy layout, which the neighbouring items of the same expert also read at decode. Prefetch has no semantic effect, so the bits cannot move. Check the L2 footprint (48 × 133 KB in flight) and the M512/M2048 prefill.
+
+**Change 1b.** Claim order: items of one expert are contiguous (`sbg = item / p.n_blocks`, `:1016`), and 48 persistent CTAs claim with one `atomicAdd` each (`:977`). With 28 gate/up items (and 16 down items) per expert, nearly every claim changes the expert. `if (e != last_e)` (`:1071`) then restages 2 × 32 KiB of tables (or 32 KiB for down) from L2. At B8 that is about 48 MB of L2-to-SMEM traffic per layer against about 117 MB of weights. Its exposed cost is about 1.5% per item (screen: 64 KiB at about 160 GB/s per SM, against 133 KB at about 5 GB/s per SM). Claiming contiguous runs of `ceil(items / sms)` at decode (equal-cost items) cuts the reloads to at most 2 per CTA. This is a smaller win, and it is bitwise (the item-to-output mapping does not change).
+
+The BM=64 row use at decode is 1.6% to 2.4%. MMA is not on the critical path of a bandwidth-bound decode step, so a smaller tile is not ranked.
+
+### Candidate 2: one-kernel route worklist (graph-capture safe, exact)
+
+`_routing_tables` (`routed_class_dispatch.py:134-155`) runs on every MoE layer:
+- `to(int64)` (`:144`), `zeros` ×2 and `ones_like`, and `scatter_add_` (`:146`);
+- `cumsum` into a slice (`:148`): one CUB init and scan, and one D2D copy;
+- stable `argsort` (`:149`, `warpMergeSortKVInPlace` plus `arange`);
+- `to(int32)` (`:150`) and the gather (`:151`);
+- `_item_off` per declared width (`:127-131`): `zeros`, add, `div_floor`, CUB init and scan, and one D2D copy.
+
+`_UniformWindowKernel.launch` clones the counter seed twice per layer (`routed_fused.py:1256`). The four D2D copies per value layer (`:130`, `:148`, and two at `:1256`) account for 80 of the 156 extra `memcpy32_post`. The `attest` timeline attributes the rest by order.
+
+The in-tree exemplar is `build_group_worklist` (`multi_term_nvfp4.cu:635`): one CTA does the counts, the bases and the scatter. Its `atomicAdd` scatter is not stable. Tessera needs a stable rank, so that `flat_sorted` equals the stable `argsort` bit for bit. The design:
+- one CTA (1024 threads) per layer;
+- per-warp `__match_any_sync` ranks with per-warp per-expert counts in shared memory (32 warps × E ints: 36 KB at E = 288);
+- outputs: `offsets`, `flat_sorted`, `rw_sorted`, every declared `item_off` width and the counter seeds, into preallocated outputs.
+
+Every output is an integer or a gathered float, so parity is `torch.equal` on every plane against `_routing_tables`, in eager and in replay, with duplicate and empty experts. This is O(P), so it is the only path at all T, and there is no small-T threshold. Measure M512/M2048 prefill, because prefill takes the same path.
+
+### Candidate 3: E4M3 module launch, then delete the switch
+
+Read the switch's effect from the code:
+- **(a) E4M3 T1/T2 multi-role modules.** `_run_dense` (`native_window.py:254`) calls `dense_forward_roles_t2` once per module: one launch, with the split reduced in the kernel. The default calls `dense_forward_t2` once per role (`:267`), which is one launch per role (`routed_fused.py:1942`) plus a `dense_reduce_t2_kernel` per split role. Per step this is 15 quantize + 27 launches + 23 reduces = 65 nodes against 15 + 15 = 30.
+- **(b) Single-role E4M3 modules.** One launch either way. The switch replaces the reduce launch with the in-kernel fixup and the bandwidth split with the makespan split. A 4096-row role at decode takes 3 instead of 2.
+- **(c) Single-role value/BF16 modules.** Before `c92263e79`, `dense_k_split` read the switch, so the value family moved from the bandwidth model to the makespan model without a change of launch. Since `c92263e79` (this branch), the launch shape owns the model (`fixup=`, `routed_fused.py:1738`), and the value family is the same under either setting. This makes it a bitwise control for the A/B. Pre-fix failure lines (Flux `ƒ6MoGcYQ8kX`): `assert [3, 3, 3] == [2, 2, 3]` at setting 1 and `assert [2, 2, 2] == [2, 2, 3]` at setting 0.
+
+Promotion patch (after GB10 `parity` passes and the `dml` periods show a strict improvement at B1/B4/B8 and no M512/M2048 regression):
+- `_run_dense` always takes `dense_forward_roles[_t2]` for E4M3;
+- delete `ENV_DENSE_MODULE`, `dense_module_launch_enabled`, `dense_forward_t2` and the `fixup=False` T2 grouping in `_dense_roles`;
+- delete `dense_reduce_t2_kernel` if nothing else reaches it;
+- delete the switch tests and the switch prose in `docs/ARCHITECTURE.md`.
+
+This moves served bits at decode (a different split is a different K order). Served KL against the BF16 teacher (`replaykl`, both settings) is the quality receipt.
+
+## 4. GB10 harness (ready, not submitted)
+
+Path: `/mnt/shared/flux-jobs/tessera-2412-prep/gb10/` ([README](/mnt/shared/flux-jobs/tessera-2412-prep/gb10/README.md)). `submit.sh` refuses every job until the lead creates `GO`, because the Sparks are reserved for #2405 (Contract v81). It was validated with `bash -n`, `py_compile` and a refused dry run.
+
+| Phase | What it measures |
+|---|---|
+| `warm` | builds the extension cache once per source commit |
+| `parity` | the four LFM2 dense module shapes at R1088 (q/k/v, o, w1/w3, w2). E4M3 T2, E4M3 T1 and value family. M 1/4/8/64/512. Forced-split bitwise equality of setting 0 and setting 1. Value-family bitwise control at the natural split. Eager against two replays and a replay on new inputs, per setting. Natural splits and their ulp difference, informational |
+| `fixed` | paired, interleaved ABBA/BAAB periods (frozen Phase 1 plan) for `dml` (wm0 against wm1) and `stock` (wm0 against t2, the same source and compile mode): B1/B4/B8 decode tok/s, ITL p50/p95, rail W, tok/J |
+| `attest` | ordered per-kernel timelines of 16 decode steps per width. `classify.py` charges each kernel its duration plus its preceding idle gap and gives ms per family: routed-proj, routing-prep, token-sum, dense-quant/proj/reduce, attention, short-conv, bf16-gemm, norm-act. It also checks that the setting reached the worker (dense reduce launches > 0 at 0 and = 0 at 1) |
+| `prefill` | M512/M2048 TTFT and input tok/s. Run `wm0` on `e3675a99a` and on `faaf696` for the post-#2357 delta |
+| `replaykl` | served KL against the BF16 teacher for each setting |
+
+## 5. CPU receipts
+
+| Job | Commit | Result |
+|---|---|---|
+| `ƒ6MoGcYQ8kX` (red) | `053fe4896` + the new test | 2 failed as required (lines in §3); Flux exit 0, payload exit 0, scratch removed |
+| `ƒ6MoGcTxAuV` (green) | `c92263e79` | 18 passed, 336 skipped; `build_files --check` passed; `graph_impact check --base 053fe4896`: U 13.3% → 13.3%, SCC max 1 → 1, new edges 0; Flux exit 0, payload exit 0, scratch removed |
+
+Population of the green run: NO CUDA (torch 2.10.0+cpu), x86 `dl380g10`, `-n 4`. Skips verbatim: 298 "the lane is a CUDA kernel", 21 "dense WINDOW FP8 requires NVIDIA CUDA", 17 "needs a CUDA device". The CUDA-gated tests that `c92263e79` touches (`test_a_split_that_leaves_an_item_fewer_than_three_chunks_is_refused_by_the_fixup_only`, the GLM-shape and regime tests) did not run. The `parity` phase and a strict-CUDA run of `tests/test_dense_fused_window.py` cover them on GB10. Receipts: `/mnt/shared/flux-jobs/tessera-2412-prep/cpu/`.
