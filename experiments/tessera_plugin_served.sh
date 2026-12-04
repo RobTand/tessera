@@ -40,15 +40,6 @@ TEACHER=${TESSERA_KL_TEACHER:-$KLDIR/qwen_teacher_bf16_v028.json}
 DUMP=${TESSERA_KL_DUMP:-$KLDIR/qwen_tessera_$ARM.json}
 LOG=${TESSERA_KL_LOG:-$RUNS/serve_qwen_tessera_$ARM.log}
 PY=/home/rob/dq-runs/venvs/prismaquant-cu130/bin/python
-# GPU-MEMORY UTILISATION IS PASSED IN, NOT EXPANDED IN THE CONTAINER.  The
-# `vllm serve` line lives inside a single-quoted `bash -c` string, so
-# "${TESSERA_GPU_MEM_UTIL:-0.85}" there is expanded by the CONTAINER's shell,
-# where only the variables named with -e exist.  Without the -e below the
-# serve silently asked for 0.85 of a shared box and refused to start
-# ("Free memory ... is less than desired GPU memory utilization") while the
-# host had exported 0.30.  Host-expanded values (the model, --max-logprobs,
-# the eager flag) close the quote instead; this one cannot, because the
-# default belongs with the reader.
 # TESSERA_LANE_EAGER=0 serves under vLLM's default compiled forward + CUDA
 # graphs; the eager serve is the numerics arm, the compiled serve is principle
 # 9's second leg.  Compiled mode contributes no optional flag;
@@ -61,6 +52,16 @@ EAGER_FLAG=--enforce-eager; [ "${TESSERA_LANE_EAGER:-1}" = "0" ] && EAGER_FLAG=
 source "$(dirname "$0")/build_identity.sh"
 mkdir -p "$EXT" "$VLLM_CACHE" "$RUNS"
 MODEL_MOUNT="$(cd "$(dirname "$MODEL")" && pwd)"
+MODEL="$MODEL_MOUNT/$(basename "$MODEL")"
+checkpoint_load=()
+if [[ -n ${PRISMAQUANT_ROOT:-} ]]; then
+  pq_root="$(cd "$PRISMAQUANT_ROOT" && pwd)"
+  if [[ ! -f "$pq_root/prismaquant/serve_checkpoint.py" ]]; then
+    echo "PRISMAQUANT_ROOT must contain prismaquant/serve_checkpoint.py" >&2
+    exit 2
+  fi
+  checkpoint_load=(-v "$pq_root:/work/prismaquant:ro")
+fi
 echo "serving $MODEL via the tessera plugin ($IMAGE, mode=$MODE, port=$PORT)"
 # Refuse a floating image BEFORE the serve lock (issue #100): a wrapper that
 # is going to refuse must not first take the box's one serve lock.  The
@@ -85,14 +86,24 @@ docker run -d --name "$NAME" --gpus all --ipc=host -p "${PORT}:8000" \
   -e TESSERA_GPU_MEM_UTIL="${TESSERA_GPU_MEM_UTIL:-0.85}" \
   $(build_identity_docker_env) \
   ${TESSERA_LANE_DOCKER_EXTRA:-} \
+  "${checkpoint_load[@]}" \
   --entrypoint bash "$IMAGE" -c '
 inc="$(python3 -c "import glob; p=sorted(glob.glob(\"/usr/local/lib/python3*/dist-packages/nvidia/cu*/include\")); print(p[0] if p else \"\")")"
 dst=/usr/local/cuda/include; for src in "$inc"/*; do n="$(basename "$src")"; [ -e "$dst/$n" ] || ln -s "$src" "$dst/$n"; done
 pip install --no-deps --no-build-isolation -q -e /work 2>&1 | tail -2
 python3 -c "import importlib.metadata as m; print(\"[plugin] vllm.general_plugins:\", [e.name for e in m.entry_points(group=\"vllm.general_plugins\")])"
-exec vllm serve '"$MODEL"' --served-model-name kl-target --host 0.0.0.0 --port 8000 \
-  --max-model-len 4096 --max-num-seqs 8 --gpu-memory-utilization "${TESSERA_GPU_MEM_UTIL:-0.85}" \
-  --max-logprobs '"${TESSERA_KL_TOPK:-1024}"' '"${EAGER_FLAG}"' --trust-remote-code' >/dev/null
+unset PQ_CHECKPOINT_LOAD
+if [[ "$1" = verified ]]; then
+  export PYTHONPATH="/work/prismaquant${PYTHONPATH:+:$PYTHONPATH}"
+  launch=(python3 -m prismaquant.serve_checkpoint)
+else
+  launch=(vllm serve)
+fi
+shift
+exec "${launch[@]}" "$@" --gpu-memory-utilization "${TESSERA_GPU_MEM_UTIL:-0.85}"' tessera-serve "${PRISMAQUANT_ROOT:+verified}" "$MODEL" \
+  --served-model-name kl-target --host 0.0.0.0 --port 8000 \
+  --max-model-len 4096 --max-num-seqs 8 \
+  --max-logprobs "${TESSERA_KL_TOPK:-1024}" ${EAGER_FLAG:+$EAGER_FLAG} --trust-remote-code >/dev/null
 for i in $(seq 1 240); do
   if curl -sf "http://127.0.0.1:${PORT}/v1/models" >/dev/null 2>&1; then echo "  up after ${i}0s"; break; fi
   if ! docker ps -q -f name="$NAME" | grep -q .; then

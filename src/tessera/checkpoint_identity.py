@@ -10,6 +10,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
+import stat
+import struct
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -380,3 +383,163 @@ def output_part_identity(out: Path, files) -> dict:
     """
     out = Path(out)
     return output_part_stamp({name: sha256_file(out / _leaf(name)) for name in files})
+
+
+CHECKPOINT_SIDECAR_NAMES = ("config.json", "tessera_serving_manifest.json")
+_WEIGHT_SUFFIXES = (".safetensors", ".gguf", ".pqcb")
+_MODEL_EXCLUDED = {"shipcard.json", "quant_config.json", "serve_manifest.json",
+                   "README.md", "allocation-map.png", "byte-budget.png"}
+_CENSUS_EVIDENCE = re.compile(r"shipcard\.route-census-[0-9a-f]{64}\.json(?:\.tmp[^/]*)?")
+_WEIGHT_MANIFEST = "weight_content_manifest.json"
+_READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+
+
+def checkpoint_sidecar_bytes(checkpoint):
+    def read(name, *, missing_ok):
+        try:
+            fd = os.open(os.path.join(checkpoint, name), _READ_FLAGS)
+        except FileNotFoundError:
+            if missing_ok:
+                return None
+            raise
+        with os.fdopen(fd, "rb") as fh:
+            if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                raise ValueError(f"checkpoint sidecar must be a regular file: {name}")
+            return fh.read()
+
+    config, manifest = CHECKPOINT_SIDECAR_NAMES
+    return {config: read(config, missing_ok=False), manifest: read(manifest, missing_ok=True)}
+
+
+def checkpoint_sidecar_digests(data):
+    return {name: hashlib.sha256(raw).hexdigest() if raw is not None else None
+            for name, raw in data.items()}
+
+
+def _file_stamp(st):
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+def _checkpoint_scan(root, *, hash_files):
+    """Enumerate the load files under a caller-supplied checkpoint directory."""
+    stamps, files, metadata = {}, {}, {}
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+    def visit(fd, prefix):
+        stamps[prefix] = _file_stamp(os.fstat(fd))
+        for name in sorted(os.listdir(fd)):
+            rel = prefix + name
+            suffix = name.removeprefix("shipcard.json.tmp")
+            if not prefix and suffix != name and suffix.isalnum() and suffix[-1].isdigit():
+                raise ValueError(f"incomplete shipcard publication: {rel}")
+            st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            if stat.S_ISDIR(st.st_mode):
+                child = os.open(name, dir_flags, dir_fd=fd)
+                try:
+                    visit(child, rel + "/")
+                finally:
+                    os.close(child)
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"checkpoint entry must be a regular file or directory: {rel}")
+            if prefix and name.endswith(_WEIGHT_SUFFIXES):
+                raise ValueError(f"nested checkpoint weight container: {rel}")
+            if name == "shipcard.json" or name.startswith(".shipcard.") or _CENSUS_EVIDENCE.fullmatch(rel):
+                continue
+            stamp = stamps[rel] = _file_stamp(st)
+            if hash_files:
+                with os.fdopen(os.open(name, _READ_FLAGS, dir_fd=fd), "rb") as fh:
+                    if _file_stamp(os.fstat(fh.fileno())) != stamp:
+                        raise ValueError(f"checkpoint file changed while opening: {rel}")
+                    digest = hashlib.sha256()
+                    if rel in {"quant_config.json", _WEIGHT_MANIFEST}:
+                        metadata[rel] = fh.read()
+                        digest.update(metadata[rel])
+                    else:
+                        for block in iter(lambda: fh.read(8 * 1024 * 1024), b""):
+                            digest.update(block)
+                    if fh.tell() != st.st_size or _file_stamp(os.fstat(fh.fileno())) != stamp:
+                        raise ValueError(f"checkpoint file changed while hashing: {rel}")
+                files[rel] = {"bytes": st.st_size, "sha256": digest.hexdigest()}
+
+    fd = os.open(root, dir_flags)
+    try:
+        visit(fd, "")
+    finally:
+        os.close(fd)
+    return stamps, files, metadata
+
+
+def _require_same_checkpoint(before, after):
+    for name in sorted(before.keys() | after.keys()):
+        if before.get(name) != after.get(name):
+            raise ValueError(f"checkpoint changed during census: {name or 'model directory'}")
+
+
+def seal_census_checkpoint(root, sidecars):
+    """Return a check that publishes identity only if the load files stay intact."""
+    def canonical_sha(value, *, ascii=True):
+        wire = json.dumps(value, sort_keys=True, separators=(",", ":"),
+                          ensure_ascii=ascii, allow_nan=ascii)
+        return hashlib.sha256(wire.encode("utf-8")).hexdigest()
+
+    def invalid_constant(token):
+        raise ValueError(f"invalid checkpoint JSON constant: {token}")
+
+    def read_json(raw):
+        return json.loads(raw.decode("utf-8"), object_pairs_hook=unique_json_pairs,
+                          parse_constant=invalid_constant)
+
+    stamps, files, metadata = _checkpoint_scan(root, hash_files=True)
+    _require_same_checkpoint(stamps, _checkpoint_scan(root, hash_files=False)[0])
+    for name, expected in sidecars.items():
+        if name not in files:
+            raise ValueError(f"checkpoint is missing {name}")
+        if files[name]["sha256"] != expected:
+            raise ValueError(f"checkpoint sidecar changed before engine load: {name}")
+
+    shards = {name: row for name, row in files.items() if "/" not in name and name.endswith(".safetensors")}
+    if not shards:
+        raise ValueError("checkpoint has no top-level .safetensors shards")
+    manifest = {"schema": "prismaquant.weight_content_manifest/1", "algorithm": "sha256", "files": shards}
+
+    # PrismaQuant shipcard.open_checkpoint_snapshot, current model scope.
+    model = {"config_sha": files["config.json"]["sha256"],
+             "weights": {name: row["bytes"] for name, row in shards.items()}}
+    embedded = None
+    if "quant_config.json" in metadata:
+        quant = read_json(metadata["quant_config.json"])
+        if not isinstance(quant, dict):
+            raise ValueError("quant_config.json must contain a JSON object")
+        provenance = quant.get("provenance")
+        if isinstance(provenance, dict):
+            provenance.pop("artifact_inventory", None)
+            embedded = provenance.get("weight_content_manifest")
+        model["quant_config_sha"] = canonical_sha(quant)
+    if _WEIGHT_MANIFEST in metadata:
+        stored = read_json(metadata[_WEIGHT_MANIFEST])
+        if stored != manifest:
+            raise ValueError(f"checkpoint weights differ from {_WEIGHT_MANIFEST}")
+        if embedded is None:
+            model["weight_content_manifest"] = stored
+    if embedded is not None and embedded != manifest:
+        raise ValueError("checkpoint weights differ from the embedded weight_content_manifest")
+    codebooks = {name: row for name, row in files.items() if name.endswith(".pqcb")}
+    if codebooks:
+        model["codebooks"] = codebooks
+    model["auxiliary_files"] = {
+        name: row for name, row in files.items()
+        if name.rsplit("/", 1)[-1] not in _MODEL_EXCLUDED and not name.endswith((".safetensors", ".pqcb"))
+    }
+
+    def verify():
+        _require_same_checkpoint(stamps, _checkpoint_scan(root, hash_files=False)[0])
+        current_stamps, current_files, _ = _checkpoint_scan(root, hash_files=True)
+        _require_same_checkpoint(stamps, current_stamps)
+        _require_same_checkpoint(files, current_files)
+        _require_same_checkpoint(stamps, _checkpoint_scan(root, hash_files=False)[0])
+        return {"model_sha": canonical_sha(model),
+                "weight_content_sha256": canonical_sha(manifest, ascii=False),
+                "tessera_serving_manifest_sha256": files["tessera_serving_manifest.json"]["sha256"]}
+
+    return verify

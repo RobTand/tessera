@@ -30034,6 +30034,7 @@ ts_py_library(
         "//experiments:ts5_census_check",
         "//src/tessera:__init__",
         "//src/tessera:serving/__init__",
+        "//src/tessera:serving/runtime_image",
         "//src/tessera:serving/scheme",
         "//tools:__init__",
         "//tools:tessera_route_census",

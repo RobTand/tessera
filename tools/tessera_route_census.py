@@ -129,6 +129,8 @@ import sys
 import time
 from types import SimpleNamespace
 
+from tessera.checkpoint_identity import CHECKPOINT_SIDECAR_NAMES
+
 
 #: The regimes this tool can actually drive, in the contract's vocabulary: one
 #: many-row forward and one one-row forward.  It is a statement about this
@@ -136,23 +138,17 @@ from types import SimpleNamespace
 #: regime declared there and absent here is a refusal below rather than a
 #: silently unobserved cell.
 DRIVEN_REGIMES = ("batch", "decode")
-CHECKPOINT_SIDECAR_NAMES = ("config.json", "tessera_serving_manifest.json")
+_LOAD_OVERRIDES = (
+    "VLLM_MODEL_REDIRECT_PATH", "VLLM_USE_MODELSCOPE", "VLLM_ALLOW_RUNTIME_LORA_UPDATING",
+    "VLLM_LORA_RESOLVER_CACHE_DIR", "VLLM_LORA_RESOLVER_HF_REPO_LIST", "VLLM_TEST_FORCE_LOAD_FORMAT",
+)
 
 
 def checkpoint_sidecar_hashes(checkpoint, *, expected=None):
-    """Exact sidecar bytes observed by this process, independent of mount names.
+    """Hash sidecars for the campaign checker, which can inspect older exports."""
+    from tessera.checkpoint_identity import checkpoint_sidecar_bytes, checkpoint_sidecar_digests
 
-    Config is required by every census. A generic census may legitimately have
-    no serving manifest; publish that absence rather than inventing a digest.
-    Campaign orchestration holds the assembled artifact unchanged through the
-    serve. These hashes do not replace the assembly's tensor/wire audit.
-    """
-    from pathlib import Path
-    from tessera.checkpoint_identity import sha256_file
-    checkpoint = Path(checkpoint)
-    config, manifest = (checkpoint / name for name in CHECKPOINT_SIDECAR_NAMES)
-    observed = {config.name: sha256_file(config),
-                manifest.name: sha256_file(manifest) if manifest.is_file() else None}
+    observed = checkpoint_sidecar_digests(checkpoint_sidecar_bytes(checkpoint))
     if expected is not None and observed != expected:
         raise ValueError("checkpoint sidecars changed during census; no served receipt is valid")
     return observed
@@ -1851,6 +1847,9 @@ def main() -> int:
     if any(flag in sys.argv[1:] for flag in _WITNESS_FLAGS):
         return witness_main()
     args = parse_args()
+    for name in _LOAD_OVERRIDES:
+        if os.environ.get(name):
+            raise ValueError(f"checkpoint load override is forbidden: {name}")
 
     # The census function must run in the process that holds the model.
     os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
@@ -1861,6 +1860,9 @@ def main() -> int:
 
     import tessera
     import tessera.serving as serving
+    from tessera.checkpoint_identity import (
+        checkpoint_sidecar_bytes, checkpoint_sidecar_digests, seal_census_checkpoint,
+    )
     from tessera.serving import bf16_route, fp8_route, moe_route, nvfp4_route
     from tessera.serving.census import rank_census_record
     from tessera.serving.contract import (
@@ -1975,11 +1977,13 @@ def main() -> int:
     # types the census command.
     required_lanes = list(args.require_lane or ())
     manifest_lanes = []
-    sidecars = checkpoint_sidecar_hashes(args.model)
-    manifest_path = os.path.join(args.model, "tessera_serving_manifest.json")
-    if not args.no_manifest_lanes and os.path.isfile(manifest_path):
-        with open(manifest_path) as fh:
-            manifest_lanes = list(json.load(fh).get("requires_lanes") or ())
+    sidecar_bytes = checkpoint_sidecar_bytes(args.model)
+    sidecars = checkpoint_sidecar_digests(sidecar_bytes)
+    config_raw, manifest_raw = (sidecar_bytes[name] for name in CHECKPOINT_SIDECAR_NAMES)
+    if manifest_raw is None:
+        raise ValueError("checkpoint is missing tessera_serving_manifest.json")
+    if not args.no_manifest_lanes:
+        manifest_lanes = list(json.loads(manifest_raw).get("requires_lanes") or ())
     for lane in manifest_lanes:
         if lane not in required_lanes:
             required_lanes.append(lane)
@@ -1993,8 +1997,7 @@ def main() -> int:
               + (f" (declared by the artifact: {manifest_lanes})" if manifest_lanes else ""),
               flush=True)
 
-    with open(os.path.join(args.model, "config.json")) as fh:
-        cfg = json.load(fh)
+    cfg = json.loads(config_raw)
     qc = cfg.get("quantization_config", {})
     groups = qc.get("config_groups", {})
     tessera_groups = {k: g for k, g in groups.items()
@@ -2023,6 +2026,7 @@ def main() -> int:
     # topology these kwargs are ``tensor_parallel_size=1`` and nothing else --
     # the engine's own default -- so a command line written before the topology
     # group existed builds the same engine it always did.
+    verify_checkpoint = seal_census_checkpoint(args.model, sidecars)
     llm = LLM(model=args.model, enforce_eager=not args.compiled, max_model_len=args.max_model_len,
               seed=0, **memory_budget_kwargs(args), **scheduler_kwargs(args),
               **compilation_kwargs(args), **engine_backend_kwargs(args), **engine_scope_kwargs(args),
@@ -2170,13 +2174,10 @@ def main() -> int:
     record_owner, engagement = checked["record_owner"], checked["lane_engagement"]
     decoder_coverage, agreement = checked["decoder_coverage"], checked["cell_launch_agreement"]
     draft_receipt = checked["draft"]
-    # The controller holds the checked artifact immutable; verify that seal
-    # again after both forwards, before publishing any served receipt.
-    checkpoint_sidecar_hashes(args.model, expected=sidecars)
-
     receipt = {
         "schema": "tessera.serving.route_census/2",
         "checkpoint": os.path.abspath(args.model),
+        "checkpoint_identity": verify_checkpoint(),
         "quant_method": qc.get("quant_method"),
         "compiled": bool(args.compiled),
         "runtime": {"image": args.runtime_image, "execution_mode": args.execution_mode},
