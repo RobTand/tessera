@@ -480,20 +480,7 @@ def ensure_toolchain_on_path(torch=None) -> None:
 
 def platform_backs(family: str, token: str,
                    contract: "Mapping[str, Any] | None" = None) -> bool:
-    """Whether the packaged contract REFUSES ``family`` on ``token``.
-
-    This is ``contract.platform_backs`` and nothing else -- one document, one
-    reader (``contract.platform_execution_contract``), so the build and the
-    serve cannot answer the platform axis differently.  Note what the name
-    means there: ``False`` only for the attested ``unbacked``; a platform the
-    document has not reached is ``unstated``, and a silence is not a refusal,
-    so it answers ``True``.
-
-    For the affirmative question -- *has this platform been attested to
-    execute this family?* -- ask :func:`platform_attests`.  #452's acceptance
-    criterion names ``platform_backs``; the AMD lane needs the other one,
-    because on an ``unstated`` platform the two differ.
-    """
+    """Return False when the contract explicitly excludes this family on the platform."""
     from .contract import platform_backs as _platform_backs
 
     return _platform_backs(family, token, contract)
@@ -501,23 +488,7 @@ def platform_backs(family: str, token: str,
 
 def platform_attests(family: str, token: str,
                      contract: "Mapping[str, Any] | None" = None) -> bool:
-    """Whether the contract ATTESTS that ``token`` executes ``family``.
-
-    ``True`` only for the contract's own ``backed`` state: the platform is
-    declared and its ``executes`` entry names an activation contract.  An
-    ``unbacked`` entry and an ``unstated`` platform are both ``False`` -- the
-    first because the document refuses it, the second because the document
-    says nothing, and a producer never asserts a serving fact it did not read
-    (principle 14).
-
-    On the packaged ``contract_version`` 24 (#456 for the axis, #460 for the
-    first AMD cells) this answers ``True`` for ``TESSERA_BF16_K1`` on
-    ``gfx1151`` and ``gfx1201`` and ``False`` for the other two families there
-    -- the AMD lane is Tessera-16 WnA16 only.  The answer is unchanged by v24:
-    what v24 adds is CELLS on ``gfx1201``, and this predicate reads
-    ``platforms[*].executes``, which did not move.  That is the document's
-    claim, read; this module mints no eligibility of its own.
-    """
+    """Return True when the platform declares an activation operator for this family."""
     from .contract import PLATFORM_BACKED, platform_execution_contract
 
     state, _ = platform_execution_contract(family, token, contract)
