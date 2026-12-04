@@ -3327,6 +3327,9 @@ def construction_entry_from_receipt(receipt: Mapping[str, Any]) -> dict[str, Any
             for row in ordered if not row["offered_to_quant_config"]],
         "offered_non_linear": [dict(row) for row in receipt["offered_non_linear"]],
     }
+    for key in ("vllm_commit", "kernel_build", "tessera_commit"):
+        if key in receipt["runtime"]:
+            entry["runtime"][key] = receipt["runtime"][key]
     if disagreements:
         entry["disagreements"] = disagreements
     # The runtime's output partition list per Linear, when the census recorded

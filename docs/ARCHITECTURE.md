@@ -8417,13 +8417,11 @@ every current row.
 list a merged/QKV Linear is built with, `[output_size]` otherwise — and the
 entry carries it under `output_sizes` (per pattern; a disagreeing pattern is
 struck, as from `offered`). `contract.output_partitions` reads it by
-checkpoint module name through the same mapper replay. The exporter derives a
-dense owner's roles from it with `dense_ownership.partition_members`, after
-the construction gate: as many partitions as source tensors keeps the tensors
-as roles and checks each tensor's rows; **one source tensor over several
-partitions is cut by row in partition order** (roles `<leaf>.<i>`, the same
-cut `MergedColumnParallelLinear.weight_loader` makes with
-`loaded_shard_id=None`); anything else is refused before the first encode.
+checkpoint module name through the same mapper replay. After the construction gate, `dense_ownership.partition_members` pairs each source tensor with consecutive, complete runtime partitions in order.
+A tensor in one partition keeps its role name and can have explicit padding.
+A tensor across multiple partitions gets one role per partition, named `<leaf>.<index>`.
+Row offsets count from the first row of the source tensor.
+The exporter refuses sliced tensors with padding and source boundaries that cut a partition.
 This is what LFM2's `short_conv.in_proj` needs — one checkpoint tensor built as
 `MergedColumnParallelLinear(output_sizes=[dim]*3)` — and what
 `sharding.plan_shard` refused at load when the exporter declared one role
@@ -12114,7 +12112,11 @@ The device screen checks the current BF16 decoder and exact native launch pair.
 Its bitwise, finite-value, derived-bound and changed-input graph checks remain mandatory.
 
 The constructor census records stock and selected views separately.
+The census accepts a checkpoint's quantization configuration through `--selection-json`.
+Its standalone receipt records live dense and routed targets.
+The census lists calls on removed modules separately.
 Only actual get_quant_method calls establish an offered selected route.
+The receipt records the trust setting, language scope, and available runtime revisions.
 A meta census proves construction, not a loaded forward or CUDA graph execution.
 The current CPU sparse backend cannot construct the full GLM model.
 That refusal does not qualify a GPU route or permit a substitute backend.

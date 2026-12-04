@@ -64,15 +64,9 @@ def partition_members(module: str, members: Sequence[str], tensor_rows: Mapping[
     * Unattested: one role per tensor, whole rows -- what every checkpoint
       before tessera#377 declared.  The caller records that the geometry was
       not checked.
-    * As many partitions as tensors: the roles are the tensors, and each
-      tensor's rows must be its partition's size.  A tensor that is not is a
-      checkpoint/serve disagreement caught here rather than at load.
-    * One tensor, several partitions (``MergedColumnParallelLinear`` over one
-      source tensor): the tensor is cut by row in partition order, and the
-      roles are ``<leaf>.<index>`` -- an index, because an index is what the
-      runtime hands the loader.
-    * Anything else is refused: several tensors cannot be re-paired with a
-      different number of partitions without a rule this module does not have.
+    * Each tensor owns one or more consecutive, complete partitions.
+      A whole tensor keeps its role name and can have explicit padding.
+      Slices use zero-based role indices and offsets within their source tensor.
     """
     members = tuple(str(m) for m in members)
     padding_rows = dict(padding_rows or {})
@@ -90,35 +84,36 @@ def partition_members(module: str, members: Sequence[str], tensor_rows: Mapping[
     sizes = tuple(int(s) for s in output_sizes)
     if not sizes or any(s <= 0 for s in sizes):
         raise ValueError(f"{module}: attested output partitions must be positive, got {list(sizes)}")
-    if len(sizes) == len(members):
-        out = []
-        for tensor, size in zip(members, sizes):
-            rows = int(tensor_rows[tensor])
-            pad = int(padding_rows.get(tensor, 0))
-            if rows + pad != size:
-                raise ValueError(
-                    f"{module}: member {tensor} has {rows} rows but the runtime builds its output "
-                    f"partition with {size}; the checkpoint and the serve disagree about this "
-                    f"module's geometry (attested partitions {list(sizes)})")
-            out.append(Member(metadata.role_name(tensor), tensor, 0, size, pad))
-        return tuple(out)
-    if len(members) == 1:
-        if any(padding_rows.values()):
-            raise ValueError(f"{module}: padding rows cannot alter a sliced source tensor")
-        tensor = members[0]
+    if len(members) > len(sizes):
+        raise ValueError(f"{module}: member tensors {list(members)} cannot be paired with "
+                         f"runtime partitions {list(sizes)}")
+    parts = []
+    end = 0
+    for tensor in members:
+        start = end
         rows = int(tensor_rows[tensor])
-        if sum(sizes) != rows:
+        pad = int(padding_rows.get(tensor, 0))
+        total = 0
+        while end < len(sizes) and total < rows + pad:
+            total += sizes[end]
+            end += 1
+        if total != rows + pad or end == start:
             raise ValueError(
-                f"{module}: {tensor} has {rows} rows but the runtime's {len(sizes)} output "
-                f"partitions {list(sizes)} sum to {sum(sizes)}; the checkpoint and the serve "
-                "disagree about this module's geometry")
-        leaf = metadata.role_name(tensor)
-        out, offset = [], 0
-        for index, size in enumerate(sizes):
-            out.append(Member(f"{leaf}.{index}", tensor, offset, size))
+                f"{module}: member {tensor} has {rows} rows but the runtime builds partitions "
+                f"{list(sizes)} that sum to {sum(sizes)}; no partition boundary matches "
+                f"this member with {pad} padding rows")
+        role = metadata.role_name(tensor)
+        if end == start + 1:
+            parts.append(Member(role, tensor, 0, total, pad))
+            continue
+        if pad:
+            raise ValueError(f"{module}: member {tensor} has padding on a sliced source "
+                             f"tensor with runtime partitions {list(sizes)}")
+        offset = 0
+        for index, size in enumerate(sizes[start:end]):
+            parts.append(Member(f"{role}.{index}", tensor, offset, size))
             offset += size
-        return tuple(out)
-    raise ValueError(
-        f"{module}: {len(members)} member tensors {list(members)} cannot be paired with the "
-        f"runtime's {len(sizes)} output partitions {list(sizes)}; there is no rule that "
-        "re-cuts several source tensors into a different number of partitions")
+    if end != len(sizes):
+        raise ValueError(f"{module}: after member {members[-1]}, {len(sizes) - end} partitions "
+                         f"remain in {list(sizes)}, which sum to {sum(sizes)}")
+    return tuple(parts)
