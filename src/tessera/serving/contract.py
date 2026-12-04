@@ -595,7 +595,7 @@ def cell_matches_runtime(cell, *, image, execution_mode, kernel_build=None,
             or graph_mode != cell["runtime"].get("graph_mode", "none")):
         return False
     if kernel_build is not None:
-        return cell_kernel_build(cell) == kernel_build
+        return cell["runtime"].get("kernel_build") == kernel_build
     return recorded_image == image
 
 

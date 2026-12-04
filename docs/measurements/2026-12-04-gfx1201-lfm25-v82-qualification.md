@@ -60,11 +60,13 @@ The census tool attests eager execution only. A HIP-graph serve replays decode b
 
 ## Arithmetic numerics
 
+The original producer estimated Split-K and omitted an independent E2M1 token-sum check. Corrected arithmetic evidence awaits a live rerun (#2435).
+
 `docs/measurements/numerics/gfx1201_v82_summary.json` (`tessera.numerics_summary.v1`, sha256 `6a3d19ef5c6709338d56fbf397f3a6377d031652ec81aa35387dd135fd0c27c9`): 32/32 records PASS over 16 cells, 0 rungs withdrawn. Raw receipt `experiments/results/lfm25_gfx1201_v82_numerics_raw_receipt.json` (sha256 `48097472bd7646c07f54d901f338e727adba375478147ff80f720ba14ebb7c6f`); tool commit `1978473236de183482ade468b6afede98cad941f`. The pass rule is `docs/measurements/numerics/pass-rule.md`; the silicon receipt is `docs/measurements/numerics/gfx1201_wmma_arith_receipt.json`.
 
 ## Step throughput (in-process engine)
 
-Median tokens/s of one engine step at each shape (`M1`..`M8` decode, `M512`/`M2048` prefill).
+Aggregate step throughput is `1000 × total_tokens / sum(step_ms)` across 16 timed repetitions at each shape (`M1`..`M8` decode, `M512`/`M2048` prefill).
 
 | Arm | Mode | M1 | M4 | M8 | M512 | M2048 |
 |---|---|---|---|---|---|---|
@@ -79,7 +81,7 @@ Median tokens/s of one engine step at each shape (`M1`..`M8` decode, `M512`/`M20
 
 ## Served-request latency: 128 prompt + 128 output tokens
 
-`vllm serve` per arm and mode with the qualification engine arguments (max_model_len 1024, max_num_seqs 8, gpu_memory_utilization 0.70, no prefix caching, no chunked prefill, no async scheduling), measured by `tools/served_generation_client.py` at L=128, c in {1, 4}, 1 warmup + 5 trials, temperature 0, `ignore_eos`. Prompts are 32 distinct 128-token slices of the KL corpus. Values are medians over measured requests (TTFT, TPOT) or token gaps (ITL). J/token integrates the board `power1_average` sensor (driver-averaged) over the cell's measured window and divides by output tokens; it is a screen, not a calibrated meter.
+`vllm serve` per arm and mode with the qualification engine arguments (max_model_len 1024, max_num_seqs 8, gpu_memory_utilization 0.70, no prefix caching, no chunked prefill, no async scheduling), measured by `tools/served_generation_client.py` at L=128, c in {1, 4}, 1 warmup + 5 trials, temperature 0, `ignore_eos`. The two concurrency settings used 24 distinct prompts from a pool of 32 KL corpus slices of 128 tokens each. Values are medians over measured requests (TTFT, TPOT) or token gaps (ITL). J/token uses trapezoidal integration between consecutive interior `power1_average` samples, divided by measured output tokens. The two unsampled edges total 36.2 to 147.0 ms per cell.
 
 | Arm | Mode | c | TTFT ms (median / p90) | ITL ms (median / p90) | TPOT ms | Output tok/s | J/token | Complete |
 |---|---|---|---|---|---|---|---|---|
