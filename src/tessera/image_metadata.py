@@ -12,7 +12,7 @@ from typing import Any, Mapping
 
 __all__ = [
     "CENSUS_IMAGE_ENV", "CENSUS_DECLARATION_ENV", "DECLARATION_SCHEMA",
-    "DECLARATION_SOURCE", "RuntimeImageError", "declared_reference", "parse_reference",
+    "DECLARATION_SOURCE", "RuntimeImageError", "declared_reference", "parse_reference", "parsed_reference",
 ]
 
 #: The two variables a container launcher writes so a process INSIDE the
@@ -37,34 +37,21 @@ DECLARATION_SOURCE = "launcher_repo_digests"
 
 #: TCP port 1..65535 for an optional OCI registry ``host:port/`` prefix.
 _PORT = r"(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])"
-_REPOSITORY = (
-    rf"(?:[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?:{_PORT}/)?"
-    r"[a-z0-9](?:[a-z0-9._/-]*[a-z0-9])?"
-)
+_DNS_LABEL = r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?"
+_COMPONENT = r"[a-z0-9]+(?:(?:[.]|_{1,2}|-+)[a-z0-9]+)*"
+_REPOSITORY = rf"(?:(?:{_DNS_LABEL}\.)*{_DNS_LABEL}:{_PORT}/)?{_COMPONENT}(?:/{_COMPONENT})*"
+_REFERENCE = re.compile(rf"(?P<repo>{_REPOSITORY})(?::(?P<tag>[\w][\w.-]*)|@(?P<digest>sha256:[0-9a-f]{{64}}))?")
 
-#: A pull reference that names *bytes*: ``[host:port/]repo/name@sha256:<64 hex>``.
-#: A tag reference does not match, which is the entire point of the pin.
-_DIGEST_REFERENCE = re.compile(
-    rf"^(?P<repository>{_REPOSITORY})@(?P<digest>sha256:[0-9a-f]{{64}})$")
 
-#: A tag reference, for naming what was found when the pin is malformed.
-_TAG_REFERENCE = re.compile(
-    rf"^(?P<repository>{_REPOSITORY})(?::(?P<tag>[\w][\w.-]*))?$")
+def parsed_reference(reference: str) -> tuple[str, str | None, str | None] | None:
+    """Return the repository, tag and digest for a supported pull reference."""
+    match = _REFERENCE.fullmatch(reference)
+    return match.groups() if match else None
 
 
 def parse_reference(reference: str) -> tuple[str, str | None, str | None]:
-    """``(repository, tag, digest)`` for a pull reference; tag/digest may be None.
-
-    An unparsable reference yields ``(reference, None, None)`` rather than
-    raising: the caller's job is to decide whether the *pinned* repository is
-    involved, and an image name this does not understand is definitionally not
-    the pinned one.
-    """
-    if (m := _DIGEST_REFERENCE.match(reference)):
-        return m.group("repository"), None, m.group("digest")
-    if (m := _TAG_REFERENCE.match(reference)):
-        return m.group("repository"), m.group("tag"), None
-    return reference, None, None
+    """Preserve the original text for callers that report an unsupported reference."""
+    return parsed_reference(reference) or (reference, None, None)
 
 
 class RuntimeImageError(RuntimeError):
