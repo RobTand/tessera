@@ -93,7 +93,7 @@ import json, os, pathlib, sys
 pathlib.Path(os.environ["LAUNCH"]).write_text(json.dumps(
     [sys.argv[1:], os.environ.get("PQ_CHECKPOINT_LOAD")]))
 ''',
-        "ln": "",
+        "ln": 'import os, sys\nif sys.argv[1] == "-sT": os.execv("/usr/bin/ln", sys.argv)',
         "pip": "",
         "curl": "raise SystemExit(1)",
     }
@@ -134,4 +134,4 @@ pathlib.Path(os.environ["LAUNCH"]).write_text(json.dumps(
         assert phase.index("stop") < phase.index("wait") < phase.index("rm")
     assert result.returncode != 0
     assert (tmp_path / "launch.container").exists() == fail_remove
-    assert (tmp_path / "lock").is_symlink() == fail_remove
+    assert (tmp_path / "lock").is_symlink() == fail_remove, result.stderr

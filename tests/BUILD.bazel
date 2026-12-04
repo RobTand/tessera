@@ -30033,6 +30033,7 @@ ts_py_library(
     deps = [
         "//experiments:ts5_census_check",
         "//src/tessera:__init__",
+        "//src/tessera:checkpoint_identity",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/runtime_image",
         "//src/tessera:serving/scheme",

@@ -333,7 +333,7 @@ def test_census_seals_checkpoint_at_engine_load(
     if change == "current_swap":
         checkpoint_a = tmp_path / "a"
         checkpoint_b = tmp_path / "b"
-        checkpoint_a.mkdir()
+        checkpoint_a.mkdir(mode=0o700)
         model.rename(checkpoint_a / "model")
         replacement = checkpoint_b / "model"
         (replacement / "tokenizer").mkdir(parents=True)
@@ -458,7 +458,8 @@ def test_census_seals_checkpoint_at_engine_load(
 @pytest.fixture
 def census_model(tmp_path):
     model = tmp_path / "models" / "model"
-    model.mkdir(parents=True)
+    model.parent.mkdir(mode=0o700)
+    model.mkdir(mode=0o700)
     (model / "config.json").write_bytes(b"{}")
     (model / "w.safetensors").write_bytes(b"weights")
     (model / "tessera_serving_manifest.json").write_bytes(
@@ -495,7 +496,7 @@ def test_census_override_uses_external_protected_parent(census_model, tmp_path, 
     from tessera.checkpoint_identity import open_census_checkpoint
 
     stage = tmp_path / "stage"
-    stage.mkdir()
+    stage.mkdir(mode=0o700)
     census_model.parent.chmod(0o775)
     monkeypatch.setenv("TESSERA_CENSUS_LOAD_VIEW_DIR", str(stage))
     monkeypatch.setenv("PQ_LOAD_VIEW_DIR", str(census_model))
