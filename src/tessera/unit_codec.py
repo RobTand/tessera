@@ -639,17 +639,30 @@ def prepare_unit(
                 f"{state_bits} bits"
             )
         payloads[PlaneKind.INITIAL_STATE] = pack_uniform(start, state_bits)
-    # Everything above touches tensors and the stamp; everything below is
-    # bytes and integers, so a caller with a pool may run it off-thread
-    # while the device work stays where it was called from.
-    fixture_id = stamp()
+    # Snapshot every mutable unit field and tensor-derived count here so the
+    # returned framing closure touches ONLY immutable values and bytes, never
+    # ``unit`` or any tensor.  ``stamp`` stays at its original call site inside
+    # ``frame`` (after layout and terminal validation) so an invalid unit never
+    # consumes a stamp.
+    released_positions = int(unit.released_positions)
+    rotation = unit.rotation
+    shard = None
+    if getattr(unit, "parent_rows", 0):
+        shard = ShardOrigin(
+            row_offset=int(unit.row_offset),
+            col_offset=int(unit.col_offset),
+            parent_rows=int(unit.parent_rows),
+            parent_columns=int(unit.parent_columns),
+            parent_digest=unit.parent_digest,
+            state_bits=state_bits,
+        )
 
     def frame():
         """Lay out, hash and frame the packed planes: pure bytes."""
         spec = TerminalSpec(
             TERMINAL_SLOT_ID,
             widths,
-            released_positions=unit.released_positions,
+            released_positions=released_positions,
             # A LUT plane has no base plane: its count is zero, exactly as a
             # T-po2 terminal omits the refinement.  The nibble plane stays.  A
             # CHANNEL plane has neither block plane; its rows ride DIAG_SV.  The
@@ -673,7 +686,7 @@ def prepare_unit(
             alphabet,
             descendant,
             alignment_bytes=alignment_bytes,
-            max_released=unit.released_positions,
+            max_released=released_positions,
             payloads=payloads,
             with_diagonals=has_diagonals,
             cap=cap,
@@ -690,16 +703,6 @@ def prepare_unit(
             geometry, rates, spec, planes, len(alphabet), len(descendant),
             plane_region=region, cap=cap, arity=grid.arity, span=span,
         )
-        shard = None
-        if getattr(unit, "parent_rows", 0):
-            shard = ShardOrigin(
-                row_offset=int(unit.row_offset),
-                col_offset=int(unit.col_offset),
-                parent_rows=int(unit.parent_rows),
-                parent_columns=int(unit.parent_columns),
-                parent_digest=unit.parent_digest,
-                state_bits=state_bits,
-            )
         manifest = Manifest(
             encoder_profile_id=encoder_profile_id(
                 code, rates, grid, span, plane_kind, body, window_bits,
@@ -708,7 +711,7 @@ def prepare_unit(
             branch=BranchIdentity(
                 unit_id=unit_id,
                 root_q256=q256,
-                rotation=unit.rotation,
+                rotation=rotation,
                 container=container,
             ),
             geometry=geometry,
@@ -728,12 +731,18 @@ def prepare_unit(
             window_bits=window_bits,
             shard=shard,
             reach=reach,
-            encoder_fixture_id=fixture_id,
+            encoder_fixture_id=stamp(),
             layout=layout,
         )
         return manifest, region, serialize(manifest, region)
 
     return frame
+
+
+def _frame_and_parse(frame, verify: bool):
+    """Run a prepared framing closure and, when verifying, container-parse its blob."""
+    _, region, blob = frame()
+    return region, blob, parse(blob) if verify else None
 
 
 def _reach_attrs(manifest: Manifest) -> "tuple[int, float | None, float | None]":
@@ -753,12 +762,13 @@ def _reach_attrs(manifest: Manifest) -> "tuple[int, float | None, float | None]"
 def read_unit_artifact(blob: bytes, device="cpu") -> torch.Tensor:
     """Decode an artifact to weights from **bytes alone**: ``reconstruct_unit``
     over ``parse_unit_artifact``."""
-    return read_container_artifact(parse(blob), device)
+    return _read_container_artifact(parse(blob), device)
 
 
-def read_container_artifact(art: ParsedArtifact, device="cpu") -> torch.Tensor:
-    """``read_unit_artifact`` from the bytes ``container.parse`` already read:
-    the half that builds tensors, for a caller that parses off the tensors' thread."""
+def _read_container_artifact(art: ParsedArtifact, device="cpu") -> torch.Tensor:
+    """Private half of ``read_unit_artifact``: decode tensors from a
+    ``ParsedArtifact`` returned directly by ``container.parse`` (which has
+    already verified container, terminal and plane digests)."""
     parsed = _parse_container_artifact(art, device)
     return reconstruct_unit(parsed.unit, parsed.forests, parsed.code)
 

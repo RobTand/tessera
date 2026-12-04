@@ -1,6 +1,7 @@
 """Encode linear weights with an explicit encoder identity policy."""
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from fractions import Fraction
@@ -24,8 +25,7 @@ from .wire_recipes import (DEFAULT_CHANNEL_SIGMA, DEFAULT_WINDOW_SIGMA,
                            _resolve_recipe, rung_ceiling, tcq_cap_q256)
 from .manifest import BodyKind, RotationState, ScalePlaneKind, body_rate_cap
 from .trellis import ConvCode
-from .container import parse
-from .unit_codec import prepare_unit, read_container_artifact
+from .unit_codec import _frame_and_parse, _read_container_artifact, prepare_unit
 
 
 DEFAULT_CODE = ConvCode(memory=6)
@@ -254,18 +254,53 @@ SHARED_PER_UNIT_SETTINGS = frozenset(
 _FRAMING_WORKERS = 4
 
 
-def _in_order(fn, items):
-    """``fn`` over ``items``, results in item order, on as many threads as the
-    process may run on (at most ``_FRAMING_WORKERS`` and ``len(items)``); one
-    thread or fewer runs inline.  A failure surfaces at its item, so the first
-    failing item is the one reported."""
+def _pipeline(prepare, finish, items):
+    """Prepare ``items`` on the caller, run ``finish`` on a bounded pool, and
+    yield ``(item, result)`` in item order.
+
+    At most ``workers`` prepared items are in flight at once, where
+    ``workers = min(len(os.sched_getaffinity(0)), len(items), _FRAMING_WORKERS)``.
+    One worker or fewer runs inline.  A ``prepare`` failure is queued at its own
+    item's slot rather than raised ahead of an earlier item that has not yet
+    finished or been verified by the caller, so the first failing item in order
+    always wins.
+    """
+    items = list(items)
     workers = min(len(os.sched_getaffinity(0)), len(items), _FRAMING_WORKERS)
     if workers <= 1:
-        yield from map(fn, items)
+        for item in items:
+            yield item, finish(prepare(item))
         return
     pool = ThreadPoolExecutor(workers)
+    pending: deque = deque()
+    it = iter(items)
+    stopped = False
+
+    def fill():
+        nonlocal stopped
+        while not stopped and len(pending) < workers:
+            try:
+                item = next(it)
+            except StopIteration:
+                stopped = True
+                return
+            try:
+                prepared = prepare(item)
+            except BaseException as exc:
+                pending.append((item, None, exc))
+                stopped = True
+                return
+            pending.append((item, pool.submit(finish, prepared), None))
+
     try:
-        yield from pool.map(fn, items)
+        fill()
+        while pending:
+            item, future, prep_exc = pending.popleft()
+            if prep_exc is not None:
+                raise prep_exc
+            result = future.result()
+            yield item, result
+            fill()
     finally:
         pool.shutdown(cancel_futures=True)
 
@@ -427,10 +462,11 @@ def encode_linears_planes(
         refit_coupled_landing=refit_coupled_landing,
     )
     # Packing reads the tensors, so it runs here, on the thread that owns them.
-    # Framing, hashing and the byte parse are bytes alone and go to a pool sized
-    # by the CPUs this process may run on; the decode and the comparison read
-    # tensors again and come back here.  ``map`` yields in unit order, so the
-    # first failure is the first unit's, as it was when this loop was serial.
+    # Framing, hashing and the byte parse are bytes alone and run on a bounded
+    # sliding-window pool sized by the CPUs this process may run on; the decode
+    # and the comparison read tensors again and come back here.  Results and
+    # preparation errors surface strictly in unit order, so the first failing
+    # unit wins across prepare, frame, parse and verify alike.
     #
     # ``q256`` is the rung's PER-POSITION rate (the R-number in a rung name, and
     # what ``artifact_bpp`` prices).  ``build_unit_artifact`` declares the
@@ -438,20 +474,18 @@ def encode_linears_planes(
     # per-position number straight through produces a legal artifact whose
     # manifest states half the rate it carries -- silent, and exactly the
     # confusion ``build_unit_artifact``'s own comment flags.
-    frames = [
-        prepare_unit(unit, name, forests, q256 * grid.arity, code, stamp=stamp)
-        for name, unit in zip(names, units)
-    ]
+    def prepare_one(entry):
+        name, _weight, unit = entry
+        return prepare_unit(unit, name, forests, q256 * grid.arity, code, stamp=stamp)
 
-    def finish(frame):
-        _, region, blob = frame()
-        return region, blob, parse(blob) if verify else None
+    def finish_one(frame):
+        return _frame_and_parse(frame, verify)
 
     out = []
-    for name, weight, unit, (region, blob, parsed) in zip(
-            names, weights, units, _in_order(finish, frames)):
+    for (name, weight, unit), (region, blob, parsed) in _pipeline(
+            prepare_one, finish_one, zip(names, weights, units)):
         if verify:
-            recovered = read_container_artifact(parsed, device=weight.device)
+            recovered = _read_container_artifact(parsed, device=weight.device)
             reference = reconstruct_unit(unit, forests, code)
             if not torch.equal(recovered, reference):
                 raise GrammarError(

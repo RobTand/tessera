@@ -8118,7 +8118,11 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
+        "//src/tessera:alphabet",
+        "//src/tessera:errors",
         "//src/tessera:linear_encoding",
+        "//src/tessera:manifest",
+        "//src/tessera:unit_codec",
     ],
 )
 
@@ -10809,6 +10813,7 @@ ts_py_library(
         "//src/tessera:__init__",
         "//src/tessera:errors",
         "//src/tessera:export",
+        "//src/tessera:manifest",
         "//src/tessera:tensor_digest",
         ":hessian_reference_support",
         ":reuse_authority_fixture",
