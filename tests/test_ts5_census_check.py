@@ -271,3 +271,129 @@ def test_cli_fingerprints_inputs_and_preserves_existing_receipts(tmp_path, refus
     rerun = subprocess.run(command, cwd=tmp_path, env=env, capture_output=True, text=True)
     assert rerun.returncode != 0
     assert out.read_bytes() == before
+
+
+@pytest.mark.parametrize("change", [
+    None, "shard", "manifest", "missing", "empty", "nested", "symlink", "redirect",
+])
+def test_census_seals_checkpoint_at_engine_load(tmp_path, monkeypatch, change):
+    from types import SimpleNamespace
+
+    from tessera.serving.runtime_image import container_env, resolve
+    from tools import tessera_route_census as census
+
+    torch = pytest.importorskip("torch")
+
+    def sha(raw):
+        return hashlib.sha256(raw).hexdigest()
+
+    def canonical(obj, *, ascii):
+        return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=ascii).encode()
+    shard = "poids-é.safetensors"
+    fixtures = {
+        "config.json": b"{}\n",
+        "tessera_serving_manifest.json": b'{ "requires_lanes": [] }\n',
+        "tokenizer/vocab.json": b"{}",
+        "quant_config.json": '{"provenance":{"artifact_inventory":"remove","label":"é"}}'.encode(),
+        "book.pqcb": b"codebook",
+        "README.md": b"excluded",
+    }
+    model = tmp_path / "model"
+    model.mkdir()
+    (model / "tokenizer").mkdir()
+    for name, data in fixtures.items():
+        (model / name).write_bytes(data)
+    if change == "symlink":
+        (model / shard).symlink_to(model / "book.pqcb")
+    elif change == "nested":
+        (model / "tokenizer" / shard).write_bytes(b"weight-A")
+    elif change != "empty":
+        (model / shard).write_bytes(b"weight-A")
+    if change == "redirect":
+        monkeypatch.setenv("VLLM_MODEL_REDIRECT_PATH", str(tmp_path / "other"))
+    if change == "missing":
+        (model / "tessera_serving_manifest.json").unlink()
+
+    calls = []
+
+    class Engine:
+        def __init__(self, *, model, **_kwargs):
+            assert Path(model) == tmp_path / "model"
+            calls.append("load")
+
+        def get_tokenizer(self):
+            return SimpleNamespace(encode=lambda *_args, **_kwargs: [1, 2])
+
+        def collective_rpc(self, fn):
+            return [fn]
+
+        def generate(self, _prompts, params):
+            calls.append(params.max_tokens)
+            if params.max_tokens == 8:
+                if change == "shard":
+                    (model / shard).write_bytes(b"weight-B")
+                if change == "manifest":
+                    replacement = model / "replacement.json"
+                    replacement.write_bytes(fixtures["tessera_serving_manifest.json"])
+                    replacement.replace(model / "tessera_serving_manifest.json")
+            return [SimpleNamespace(outputs=[SimpleNamespace(text="ok")])]
+
+    monkeypatch.setitem(sys.modules, "vllm", SimpleNamespace(
+        LLM=Engine, SamplingParams=SimpleNamespace, __version__="stub"))
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda _device: "stub")
+    monkeypatch.setattr(torch.version, "hip", None)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _device: (12, 1))
+    monkeypatch.setattr(census, "on_every_rank_model", lambda fn, *_args: {
+        census.declared_in_module_space: None, census.census: {}, census.lane_refusals: {},
+        census.rank_identity: {"rank": 0, "world_size": 1, "platform_token": "sm_121",
+                               "runtime_image": IMAGE},
+    }[fn])
+    output = tmp_path / "census.json"
+    parse = census.parse_args
+
+    env = container_env(resolve(IMAGE, inspector=lambda _ref: {
+        "present": True, "local_id": "sha256:" + "a" * 64, "repo_digests": [IMAGE]}))
+    monkeypatch.setattr(sys, "argv", ["tessera_route_census.py"])
+    monkeypatch.setattr(census, "parse_args", lambda: parse(
+        [str(model), str(output), "--runtime-image", IMAGE], env=env))
+
+    if change:
+        with pytest.raises((ValueError, OSError), match={
+            "shard": "changed", "manifest": "changed", "missing": "tessera_serving_manifest",
+            "empty": "safetensors", "nested": "nested", "symlink": "regular file",
+            "redirect": "VLLM_MODEL_REDIRECT_PATH",
+        }[change]):
+            census.main()
+        assert not output.exists()
+        assert calls == (["load", 1, 8] if change in {"shard", "manifest"} else [])
+        return
+
+    def entry(raw):
+        return {"bytes": len(raw), "sha256": sha(raw)}
+
+    model_sha = sha(canonical({
+        "config_sha": sha(fixtures["config.json"]),
+        "weights": {shard: 8},
+        "quant_config_sha": sha(b'{"provenance":{"label":"\\u00e9"}}'),
+        "codebooks": {"book.pqcb": entry(fixtures["book.pqcb"])},
+        "auxiliary_files": {name: entry(fixtures[name]) for name in
+                            ("config.json", "tessera_serving_manifest.json", "tokenizer/vocab.json")},
+    }, ascii=True))
+    identities = []
+    for weights in (b"weight-A", b"weight-B"):
+        (model / shard).write_bytes(weights)
+        assert census.main() == 1  # The CPU stub reports no served routes.
+        receipt = json.loads(output.read_text())
+        assert receipt["schema"] == "tessera.serving.route_census/2"
+        identity = receipt["checkpoint_identity"]
+        assert identity == {
+            "model_sha": model_sha,
+            "weight_content_sha256": sha(canonical({
+                "schema": "prismaquant.weight_content_manifest/1", "algorithm": "sha256",
+                "files": {shard: entry(weights)},
+            }, ascii=False)),
+            "tessera_serving_manifest_sha256": sha(fixtures["tessera_serving_manifest.json"]),
+        }
+        identities.append(identity["weight_content_sha256"])
+    assert identities[0] != identities[1]
+    assert calls == ["load", 1, 8, "load", 1, 8]

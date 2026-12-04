@@ -9565,13 +9565,22 @@ It preserves actual backend suffixes. Host/container checkpoint paths may
 differ: the raw census records `checkpoint_sidecars`, SHA256s of the exact
 `config.json` and `tessera_serving_manifest.json` bytes read inside its process,
 and the campaign checker requires equality with both supplied file hashes.
-The census verifies those sidecar hashes again after both forwards and refuses
-to publish a served receipt if either changed.
-The generic census permits a missing manifest and records it as null; this
-merged-artifact campaign does not. The assembled artifact is held unchanged
-through serving; these sidecar hashes do not replace the checked assembly's
-tensor/wire validation. Exporter image provenance is not a serving-image
-eligibility rule.
+Before vLLM loads the model, the census captures the current PrismaQuant
+`model_sha` scope, the canonical `weight_content_sha256` over exact top-level
+safetensors bytes, and the raw `tessera_serving_manifest_sha256`. The census
+requires the manifest and at least one top-level shard. It refuses symlinks and
+nested weight containers. After both driven phases, it checks the file set,
+file stats and content digests again. It writes `checkpoint_identity` in
+`tessera.serving.route_census/2` only if the checkpoint passes this check.
+The identity binds bytes to the census and the campaign still checks the
+tensor and wire layout.
+
+Set `PRISMAQUANT_ROOT` to a checkout with `prismaquant.serve_checkpoint` when
+running `experiments/tessera_plugin_served.sh` for a PrismaQuant ship gate.
+The container mounts that checkout read-only. The launcher sets
+`PQ_CHECKPOINT_LOAD` for vLLM after it verifies a load view on the same file
+system as the checkpoint. Run the ship-gate validation in the serving
+container while that view is live.
 The initial check permits genuinely unattested owners. `--require-attested`
 replays the same raw records against the **current** packaged contract and
 requires every planned owner of **each structure** covered in both phases,
