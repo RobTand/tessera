@@ -129,6 +129,8 @@ import sys
 import time
 from types import SimpleNamespace
 
+from tessera.checkpoint_identity import CHECKPOINT_SIDECAR_NAMES
+
 
 #: The regimes this tool can actually drive, in the contract's vocabulary: one
 #: many-row forward and one one-row forward.  It is a statement about this
