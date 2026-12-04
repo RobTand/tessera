@@ -104,7 +104,8 @@ try:
     assert not gpu_processes(), "previous GPU stage has not finished cleanup"
     seal_path = SEAL
     seal = read_artifact_seal(MODEL, seal_path)
-    pre = source_identity(MODEL)
+    load_model = MODEL.resolve(strict=True) if stage == "census" else MODEL
+    pre = source_identity(load_model)
     assert pre == seal["checkpoint_identity"], "merged checkpoint differs from checked assembly"
     assert sha256_file(CORPUS) == "2fdd48eeab69109c6222ef2f857815d2b35d5422747815c495e0467712751d44"
     commit = capture(["git", "rev-parse", "HEAD"])
@@ -123,9 +124,9 @@ try:
         env["IMG"] = IMAGE
         command = ["experiments/tessera_plugin_run.sh", "--name", NAME,
                    "--memory=64g", "--memory-swap=64g", "--ipc=host",
-                   "-e", "TESSERA_SERVE_MODE=resident", "-v", "/mnt/shared:/mnt/shared:ro",
-                   "-v", f"{MODEL}:{MODEL}:ro", "-v", f"{local}:/census", "--",
-                   f"python3 tools/tessera_route_census.py {MODEL} /census/census.json "
+                   "-e", "TESSERA_SERVE_MODE=resident", "-v", f"{load_model}:/model:ro",
+                   "-v", f"{local}:/census", "--",
+                   "python3 tools/tessera_route_census.py /model /census/census.json "
                    # The container's own value, not this constant: the census
                    # checks its argument against what the launcher resolved
                    # from docker's RepoDigests (#132), and a driver that
