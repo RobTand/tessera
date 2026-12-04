@@ -9570,9 +9570,10 @@ Before vLLM loads the model, the census captures the current PrismaQuant
 `model_sha` scope, the canonical `weight_content_sha256` over exact top-level
 safetensors bytes, and the raw `tessera_serving_manifest_sha256`. The census
 validates the manifest structure even with `--no-manifest-lanes`. It resolves
-the source path once. vLLM loads checkpoints on read-only mounts in place.
+the source path once. vLLM loads the checkpoint in place only when that
+directory is itself a read-only mount point.
 The census checks file change times to detect writes through a writable alias.
-On writable mounts, it copies each load file into a private 0700 directory.
+For other checkpoint directories, it copies each load file into a private 0700 directory.
 It uses FICLONE when available and streams the copy otherwise. It checks source
 file stats before and after the copy and hashes the private files.
 Set `TESSERA_CENSUS_LOAD_VIEW_DIR` to select the private directory's parent.
