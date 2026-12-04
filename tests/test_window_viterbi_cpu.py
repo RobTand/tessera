@@ -427,14 +427,26 @@ def test_fused_address_products_lower_to_int64():
     backend.load_dialects(context)
 
     constants = dict(ARITY=3, FAN=4, RATE=2, SHIFT=4, SIZE=64, LOW=16,
-                     HAS_W=True, BACK_U8=True, BL=8, BS=8, BC=2)
+                     HAS_W=True, BACK_U8=True, BL=8, BS=8, BC=2,
+                     BF=1, LOW_LE_FAN=False)
     types = dict(back="*u8", ctl="*i32", final_state="*i32", states="*i64",
                  cols="i32", steps="i32", step="i32", back_step="i32", low="i32",
                  n="i32", col0="i32")
     failures: list[str] = []
     for kernel in _kernels():
-        for unroll in ((0, 1) if "SCAN_UNROLL" in kernel.arg_names else (0,)):
-            values = dict(constants, SCAN_UNROLL=unroll)
+        variants = (
+            [{"SCAN_UNROLL": 0, "BF": 1, "LOW_LE_FAN": False},
+             {"SCAN_UNROLL": 1, "BF": 1, "LOW_LE_FAN": False},
+             {"SCAN_UNROLL": 1, "BF": 4, "LOW_LE_FAN": False},
+             {"SCAN_UNROLL": 1, "BF": 4, "LOW_LE_FAN": True}]
+            if "BF" in kernel.arg_names
+            else [{"SCAN_UNROLL": u} for u in ((0, 1) if "SCAN_UNROLL" in kernel.arg_names else (0,))]
+        )
+        for extra in variants:
+            values = dict(constants, **extra)
+            if values.get("BF", 1) > 1:
+                values["BC"] = 1
+                values["BL"] = 16
             constexprs = {name: values[name] for name in kernel.arg_names if name in values}
             signature = {name: "constexpr" if name in constexprs else types.get(name, "*fp32")
                          for name in kernel.arg_names}
@@ -448,7 +460,7 @@ def test_fused_address_products_lower_to_int64():
             assert products, kernel.__name__
             narrow = [line for line in products if "i64" not in line.split(" : ")[-1]]
             if narrow:
-                failures.append(f"{kernel.__name__} (SCAN_UNROLL={unroll}):\n" + "\n".join(narrow))
+                failures.append(f"{kernel.__name__} ({extra}):\n" + "\n".join(narrow))
     assert not failures, "\n".join(failures)
 
 
@@ -473,7 +485,7 @@ def test_the_persistent_step_spills_at_no_rate_the_wire_can_carry(tmp_path, monk
     from triton.compiler import ASTSource
     nvidia = pytest.importorskip("triton.backends.nvidia.compiler")
 
-    from tessera.window_viterbi import _kernels, _resolve_scan_unroll, _tile_best
+    from tessera.window_viterbi import _fan_tile, _kernels, _resolve_scan_unroll, _tile_best
 
     monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "triton"))
     capability = 121
@@ -486,9 +498,13 @@ def test_the_persistent_step_spills_at_no_rate_the_wire_can_carry(tmp_path, monk
     gb10 = SimpleNamespace(multi_processor_count=48, warp_size=32)
     spills = {}
     for rate, arity, weighted in itertools.product(range(1, 9), (1, 2), (False, True)):
-        bl, bc, warps = _tile_best(1 << (14 - rate), 128, gb10)
-        values = dict(ARITY=arity, FAN=1 << rate, RATE=rate, HAS_W=weighted, BACK_U8=True,
-                      BL=bl, BC=bc, SCAN_UNROLL=_resolve_scan_unroll())
+        low = 1 << (14 - rate)
+        fan = 1 << rate
+        bl, bc, warps = _tile_best(low, 128, gb10)
+        bf, warps = _fan_tile(fan, low, bl, bc, warps, gb10)
+        values = dict(ARITY=arity, FAN=fan, RATE=rate, HAS_W=weighted, BACK_U8=True,
+                      BL=bl, BC=bc, BF=bf, LOW_LE_FAN=(low <= fan),
+                      SCAN_UNROLL=_resolve_scan_unroll())
         signature = {name: "constexpr" if name in values else types.get(name, "*fp32")
                      for name in kernel.arg_names}
         compiled = triton.compile(ASTSource(kernel, signature, values),

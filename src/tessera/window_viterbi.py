@@ -403,11 +403,83 @@ def _build():
                 tl.store(row + li[None, :], pred, mask=m2)
 
     @triton.jit
+    def _min_first(b0, p0, b1, p1):
+        """Associative exact-tie minimum over ``(cost, pred)`` (smaller ``pred`` wins ties).
+
+        ``_path_cost`` maps every non-finite branch to ``-inf``, never ``NaN``, so
+        ``(cost, pred)`` forms a strict total order identical to sequential ``<`` scan.
+        """
+        take = (b1 < b0) | ((b1 == b0) & (p1 < p0))
+        return tl.where(take, b1, b0), tl.where(take, p1, p0)
+
+    @triton.jit
+    def _class_step_bf(best_in, best_out, back, xptr, wptr, table, col,
+                       loff, goff, cols, steps, step, low,
+                       ARITY: tl.constexpr, FAN: tl.constexpr, RATE: tl.constexpr,
+                       HAS_W: tl.constexpr, BACK_U8: tl.constexpr,
+                       BL: tl.constexpr, BF: tl.constexpr,
+                       LOW_LE_FAN: tl.constexpr, SCAN_UNROLL: tl.constexpr):
+        """One trellis step for one column, parallelising ``BF`` predecessors across warps."""
+        base = col * low
+        xoff = step * (ARITY * cols) + goff + col
+        x0 = tl.load(xptr + xoff)
+        if HAS_W:
+            w0 = tl.load(wptr + xoff)
+        else:
+            w0 = 1.0
+        if ARITY >= 2:
+            x1 = tl.load(xptr + xoff + cols)
+            if HAS_W:
+                w1 = tl.load(wptr + xoff + cols)
+            else:
+                w1 = 1.0
+        li = tl.arange(0, BL).to(tl.int64)
+        fi_off = tl.arange(0, BF).to(tl.int64)
+        best = tl.full([BF, BL], float("inf"), tl.float32)
+        pred = tl.zeros([BF, BL], dtype=tl.int32)
+        for f0 in tl.range(0, FAN, BF, loop_unroll_factor=SCAN_UNROLL):
+            fi = f0 + fi_off
+            state = fi[:, None] * low + li[None, :]
+            if LOW_LE_FAN:
+                prev = tl.load(best_in + base + ((fi * low) >> RATE))[:, None]
+            else:
+                prev = tl.load(best_in + base + (state >> RATE))
+            d0 = x0 - tl.load(table + state * ARITY)
+            cost = _mul(d0, d0)
+            if HAS_W:
+                cost = _mul(cost, w0)
+            if ARITY >= 2:
+                d1 = x1 - tl.load(table + state * ARITY + 1)
+                e1 = _mul(d1, d1)
+                if HAS_W:
+                    e1 = _mul(e1, w1)
+                cost = cost + e1
+            for k in tl.static_range(2, ARITY):
+                xk = tl.load(xptr + xoff + k * cols)
+                dk = xk - tl.load(table + state * ARITY + k)
+                ek = _mul(dk, dk)
+                if HAS_W:
+                    ek = _mul(ek, tl.load(wptr + xoff + k * cols))
+                cost = cost + ek
+            cand = _path_cost(prev, cost)
+            take = cand < best
+            best = tl.where(take, cand, best)
+            pred = tl.where(take, tl.broadcast_to(fi[:, None].to(tl.int32), [BF, BL]), pred)
+        best_1d, pred_1d = tl.reduce((best, pred), axis=0, combine_fn=_min_first)
+        tl.store(best_out + base + li, best_1d)
+        row = back + (loff + col) * (steps * low) + (step + 1) * low
+        if BACK_U8:
+            tl.store(row + li, pred_1d.to(tl.uint8))
+        else:
+            tl.store(row + li, pred_1d)
+
+    @triton.jit
     def _run_best(best_a, best_b, back, xptr, wptr, table, ctl,
                   cols, steps, low,
                   ARITY: tl.constexpr, FAN: tl.constexpr, RATE: tl.constexpr,
                   HAS_W: tl.constexpr, BACK_U8: tl.constexpr,
                   BL: tl.constexpr, BC: tl.constexpr,
+                  BF: tl.constexpr, LOW_LE_FAN: tl.constexpr,
                   SCAN_UNROLL: tl.constexpr):
         """Every class-minimum step of one batch, in one launch.
 
@@ -417,6 +489,11 @@ def _build():
         gives exactly that.  The two buffers of class minima alternate; the
         last step's minima are in ``best_a`` when ``steps - 1`` is even and in
         ``best_b`` when it is odd, which is the buffer the epilogue reads.
+
+        When ``BF > 1`` (``BC == 1``, ``BL == low < 1024``), the program splits
+        the ``FAN`` predecessor scan across ``BF`` rows of a ``[BF, BL]`` tile
+        to keep full warp occupancy at narrow class counts (e.g. ``L=14, R=7``),
+        then reduces ``axis=0`` with exact first-minimal tie breaking.
 
         The start is pinned: state 0 at zero cost, every other state at
         infinity, so class 0 is 0 and every other class is infinity.  The
@@ -428,29 +505,54 @@ def _build():
         cols = tl.cast(cols, tl.int64)
         steps = tl.cast(steps, tl.int64)
         low = tl.cast(low, tl.int64)
-        ci = _tile_indices(0, BC)            # columns
-        mask_c = ci < m
-        start = back + (loff + ci)[:, None] * (steps * low)
-        for c0 in range(0, low, BL):
-            li = c0 + tl.arange(0, BL).to(tl.int64)
-            m2 = mask_c[:, None] & (li < low)[None, :]
-            val = tl.broadcast_to(tl.where(li[None, :] == 0, 0.0, float("inf")), (BC, BL))
-            tl.store(best_a + ci[:, None] * low + li[None, :], val, mask=m2)
+        if BF > 1:
+            col = tl.program_id(0).to(tl.int64)
+            if col >= m:
+                return
+            li = tl.arange(0, BL).to(tl.int64)
+            tl.store(best_a + col * low + li, tl.where(li == 0, 0.0, float("inf")))
+            start = back + (loff + col) * (steps * low)
             if BACK_U8:
-                tl.store(start + li[None, :], tl.zeros([BC, BL], dtype=tl.uint8), mask=m2)
+                tl.store(start + li, tl.zeros([BL], dtype=tl.uint8))
             else:
-                tl.store(start + li[None, :], tl.zeros([BC, BL], dtype=tl.int32), mask=m2)
-        tl.debug_barrier()
-        for step in range(0, steps - 1, 2):
-            _class_step(best_a, best_b, back, xptr, wptr, table, ci, mask_c,
-                        loff, goff, cols, steps, step, low, ARITY, FAN, RATE,
-                        HAS_W, BACK_U8, BL, BC, SCAN_UNROLL)
+                tl.store(start + li, tl.zeros([BL], dtype=tl.int32))
             tl.debug_barrier()
-            if step + 1 < steps - 1:
-                _class_step(best_b, best_a, back, xptr, wptr, table, ci, mask_c,
-                            loff, goff, cols, steps, step + 1, low, ARITY, FAN, RATE,
+            for step in range(0, steps - 1, 2):
+                _class_step_bf(best_a, best_b, back, xptr, wptr, table, col,
+                               loff, goff, cols, steps, step, low,
+                               ARITY, FAN, RATE, HAS_W, BACK_U8, BL, BF,
+                               LOW_LE_FAN, SCAN_UNROLL)
+                tl.debug_barrier()
+                if step + 1 < steps - 1:
+                    _class_step_bf(best_b, best_a, back, xptr, wptr, table, col,
+                                   loff, goff, cols, steps, step + 1, low,
+                                   ARITY, FAN, RATE, HAS_W, BACK_U8, BL, BF,
+                                   LOW_LE_FAN, SCAN_UNROLL)
+                    tl.debug_barrier()
+        else:
+            ci = _tile_indices(0, BC)            # columns
+            mask_c = ci < m
+            start = back + (loff + ci)[:, None] * (steps * low)
+            for c0 in range(0, low, BL):
+                li = c0 + tl.arange(0, BL).to(tl.int64)
+                m2 = mask_c[:, None] & (li < low)[None, :]
+                val = tl.broadcast_to(tl.where(li[None, :] == 0, 0.0, float("inf")), (BC, BL))
+                tl.store(best_a + ci[:, None] * low + li[None, :], val, mask=m2)
+                if BACK_U8:
+                    tl.store(start + li[None, :], tl.zeros([BC, BL], dtype=tl.uint8), mask=m2)
+                else:
+                    tl.store(start + li[None, :], tl.zeros([BC, BL], dtype=tl.int32), mask=m2)
+            tl.debug_barrier()
+            for step in range(0, steps - 1, 2):
+                _class_step(best_a, best_b, back, xptr, wptr, table, ci, mask_c,
+                            loff, goff, cols, steps, step, low, ARITY, FAN, RATE,
                             HAS_W, BACK_U8, BL, BC, SCAN_UNROLL)
                 tl.debug_barrier()
+                if step + 1 < steps - 1:
+                    _class_step(best_b, best_a, back, xptr, wptr, table, ci, mask_c,
+                                loff, goff, cols, steps, step + 1, low, ARITY, FAN, RATE,
+                                HAS_W, BACK_U8, BL, BC, SCAN_UNROLL)
+                    tl.debug_barrier()
 
     @triton.jit(do_not_specialize=["step"])
     def _final_best(best_in, dst, xptr, wptr, table, ctl, cols, step, low,
@@ -602,6 +704,27 @@ def _resolve_tile_best(low: int, n: int, props):
     return bl, bc, warps
 
 
+def _fan_tile(fan: int, low: int, bl: int, bc: int, warps: int, props,
+              scan_unroll: int = 1) -> tuple[int, int]:
+    """Parallelise the predecessor scan when one column's classes underfill the tile.
+
+    When a single column's entire class vector fits below 1024 elements (e.g.
+    ``L=14, R=7`` has ``low=128, fan=128``), tiling only along ``low`` leaves a
+    2-warp CTA that starves SMs at narrow LDLQ batch widths.  Filling up to
+    1024 elements across ``(BF, BL)`` restores 16 warps per CTA and divides the
+    serial predecessor loop by ``BF``.  Explicit ``TESSERA_WINDOW_BEST_TILE``
+    overrides and flat static scans (``scan_unroll <= 0``) keep ``BF=1``.
+    """
+    raw = os.environ.get(_BEST_TILE_ENV)
+    if (raw is not None and raw != "") or scan_unroll <= 0:
+        return 1, warps
+    if bc == 1 and bl == low and bl < 1024 and fan >= 2:
+        bf = min(fan, 1024 // bl)
+        lanes = props.warp_size
+        return bf, max(warps, min(16, (bl * bf) // (2 * lanes)))
+    return 1, warps
+
+
 def _layout(device, low: int, cols: int, chunk: int):
     """Fit two fp32 buffers of class minima in the column budget.
 
@@ -646,7 +769,7 @@ class _WindowPlan:
                  "steps", "fan", "low", "back_u8", "nmax", "width",
                  "bl", "bc", "warps", "scan_unroll", "grid", "owns_input", "tuples", "wrows", "table", "front_all",
                  "back", "cur", "nxt", "ctl", "desc", "batches", "graph",
-                 "done", "bbl", "bbc", "bwarps", "bgrid")
+                 "done", "bbl", "bbc", "bbf", "bwarps", "bgrid")
 
     def __init__(self, *, device, rows, cols, arity, size, rate, chunk,
                  has_weights, owns_input):
@@ -672,8 +795,10 @@ class _WindowPlan:
 
         self.bl, self.bc, self.warps = _tile(fan, low, width)
         props = torch.cuda.get_device_properties(device)
-        self.bbl, self.bbc, self.bwarps = _resolve_tile_best(low, width, props)
         self.scan_unroll = _resolve_scan_unroll()
+        bbl, bbc, bwarps = _resolve_tile_best(low, width, props)
+        bbf, bwarps = _fan_tile(fan, low, bbl, bbc, bwarps, props, self.scan_unroll)
+        self.bbl, self.bbc, self.bbf, self.bwarps = bbl, bbc, bbf, bwarps
         self.grid = (triton.cdiv(low, self.bl), triton.cdiv(width, self.bc))
         self.bgrid = (triton.cdiv(width, self.bbc),)
 
@@ -763,7 +888,8 @@ class _WindowPlan:
             self.ctl, self.cols, self.steps, self.low,
             ARITY=self.arity, FAN=self.fan, RATE=self.rate,
             HAS_W=self.wrows is not None, BACK_U8=self.back_u8,
-            BL=self.bbl, BC=self.bbc, SCAN_UNROLL=self.scan_unroll,
+            BL=self.bbl, BC=self.bbc, BF=self.bbf,
+            LOW_LE_FAN=self.low <= self.fan, SCAN_UNROLL=self.scan_unroll,
             num_warps=self.bwarps, enable_fp_fusion=False,
         )
         kernels.final[self.grid](

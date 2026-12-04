@@ -153,6 +153,26 @@ def test_the_derived_tile_spreads_a_column_s_classes_over_busy_lanes():
             assert warps == 1 or warps * lanes <= bl * bc <= 2 * warps * lanes, (low, n, warps)
 
 
+def test_fan_tile_fills_warps_at_narrow_classes_and_yields_to_override(monkeypatch):
+    """At L=14 R=5..8, _fan_tile splits FAN across warps so BL*BF == 1024; R<=4 stays BF=1."""
+    monkeypatch.delenv(wv._BEST_TILE_ENV, raising=False)
+    for rate in range(1, 9):
+        low = 1 << (14 - rate)
+        fan = 1 << rate
+        bl, bc, warps = wv._tile_best(low, 128, GB10)
+        bf, fwarps = wv._fan_tile(fan, low, bl, bc, warps, GB10)
+        if rate <= 4:
+            assert (bf, fwarps) == (1, warps)
+        else:
+            assert bf == min(fan, 1024 // bl)
+            assert bl * bf == 1024
+            assert fwarps == 16
+    monkeypatch.setenv(wv._BEST_TILE_ENV, "128,1,2")
+    assert wv._fan_tile(128, 128, 128, 1, 2, GB10) == (1, 2)
+    monkeypatch.delenv(wv._BEST_TILE_ENV, raising=False)
+    assert wv._fan_tile(128, 128, 128, 1, 2, GB10, scan_unroll=0) == (1, 2)
+
+
 @cuda
 @pytest.mark.parametrize("rate", [4, 5, 7, 8])
 def test_the_grid_is_the_columns(monkeypatch, rate):
