@@ -11807,6 +11807,9 @@ errors remain gate-errors while full coverage completes; unknown selection
 is not counted as a measured detection miss. Required checks need the complete
 Bazel job, including the final keyed scan, to succeed. Failed generated-input
 or parity checks set the final runner verdict to `fail` and exit nonzero.
+The generated BUILD check requires Git to track each declared output, including
+`tools/bazel/lanes.bzl`, and checks its contents. It uses the header in the Git
+index to find retired outputs. It also rejects untracked files with that header.
 The existing `inputs` strings retain each failed command, exit code and last
 8192 diagnostic characters, while prior test evidence and full plans remain.
 Detection errors also record a final `fail` verdict.
