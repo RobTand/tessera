@@ -12391,6 +12391,7 @@ It applies the reader's shape rules to the rank-local rows and full hidden width
 The dense recipe and lane checks apply to each selected head.
 An explicit `--target-platform` requires a qualified dense cell for the head's family, rung, and activation contract on that platform.
 If you omit the platform, a qualified dense cell for the family and activation contract can come from any platform.
+An `exact_image_only` cell qualifies a head only when `--partition-runtime-image` equals the cell's digest-pinned image reference.
 The dense recipe check still applies to the rung.
 `--allow-unserveable` cannot override these checks for a head.
 Decoder `--layers` limits apply independently of the head selection.

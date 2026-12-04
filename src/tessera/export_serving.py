@@ -178,7 +178,8 @@ from tessera.export import (  # noqa: E402
 from tessera.fused import pack_fused, shared_input_global_scale  # noqa: E402
 from tessera.serving.backend import validate_platform_token
 from tessera.serving.contract import (  # noqa: E402
-    PAYLOAD_FAMILY_BY_ROUTE, cell_activation_contract, cell_covers_rung, classify_construction, construction_entry,
+    PAYLOAD_FAMILY_BY_ROUTE, cell_activation_contract, cell_covers_rung, cell_matches_runtime_image,
+    classify_construction, construction_entry,
     format_entry, load_serving_contract, mapped_head_owner, offered_head_owners, output_partitions,
     require_head_source_names, require_stock_target_names)
 from tessera.errors import GrammarError
@@ -3503,11 +3504,13 @@ def _main(resources):
             entry = format_entry(family, contract)
             if any(cell_activation_contract(cell) == operator
                    and (platform is None or (cell["platform"] == platform and cell_covers_rung(cell, q256, entry)))
+                   and cell_matches_runtime_image(cell, args.partition_runtime_image, allow_portable=True)
                    for cell in attested_cells(family, STRUCTURE_DENSE, contract)):
                 continue
             scope = f" on {platform}" if platform is not None else ""
             raise SystemExit(f"{target}: no qualified dense cell{scope} in runtime_contract.json admits "
-                             f"activation_contract {operator!r} for {family} at q256={q256}")
+                             f"activation_contract {operator!r} for {family} at q256={q256} "
+                             f"with --partition-runtime-image={args.partition_runtime_image!r}")
         if (family, operator) in admitted:
             continue
         refusal = (f"{target}: no platform in runtime_contract.json admits "
