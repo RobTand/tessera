@@ -4497,12 +4497,14 @@ reference's order, because the reference has none: torch 2.13's CUDA
 `fastAtomicAdd`), so two drops whose losses agree to rounding can already
 change between two reference runs. The fused order is fixed, so equal inputs
 give an equal table. Table bytes can therefore differ from a given reference
-run where two losses tie to rounding; this is a decision for Rob before
-promotion. Under the Triton interpreter the kernel keeps the reference's
-entries on every admitted case of `tests/test_lut_eliminate.py`. Compiled
-offline for sm_121 by Triton 3.8 at `VEC=128, BLOCK=1024`, 4 warps, it uses 40
-registers with 0 spill bytes and no `fma` in its PTX. No GB10 run or
-measurement exists yet.
+run where two losses tie to rounding; approved for promotion by Rob on
+2026-12-04. On GB10 (`sm_121a`, `torch 2.14.0+cu130`, `triton 3.8.0`),
+`cuobjdump --dump-sass` confirms 48 registers, 16 B shared memory, 0 spills,
+and 0 `FFMA`/`LDL`/`STL` instructions (`ƒ6QUYifUy3u`, `ƒ6QmGVRsDpT`); all 22
+tests in `tests/test_lut_eliminate.py` pass under `--strict-cuda`, and live
+interleaved ABBA across Qwen4 LDLQ units (`ƒ6QUYifUy3u`, `ƒ6QrD5KK3Ww`) measured
+0/292 byte diffs against the reference with +3.3–3.5% throughput gain on
+`E2M1x2` at `B=16/32`.
 
 Re-stamped 2026-09-15 for the fused LUT swap passes (tessera#486, stage 2).
 `encode._fit_lut`'s swap refinement now takes `lut_fused.swap_passes_fused`
