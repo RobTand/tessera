@@ -310,6 +310,31 @@ def test_partition_refuses_bias_as_head_weight(tmp_path, monkeypatch, qwen4_bf16
     assert not merged.exists()
 
 
+@pytest.mark.parametrize("merge", [False, True], ids=["validate", "merge"])
+@pytest.mark.parametrize(("field", "value"), [("q256", 832), ("grid", "E4M3")], ids=["q256", "grid"])
+def test_partition_refuses_head_config_mismatch(tmp_path, monkeypatch, qwen4_bf16_head, merge, field, value):
+    src = qwen4_bf16_head
+    out = run_export(src, monkeypatch, {HEAD: BF16_CHOICE}, "--layers", "0", "--partition", "0/1",
+                     "--partition-runtime-image", "test/image@sha256:" + "a" * 64)
+    validate_serving_part(out, src, partition=(0, 1))
+    merge_serving_parts([out], tmp_path / "control", src)
+
+    cfg_path = out / "tessera_part_config.json"
+    cfg = json.loads(cfg_path.read_text())
+    group, = cfg["quantization_config"]["config_groups"].values()
+    assert group["scheme"][field] == BF16_CHOICE[field]
+    group["scheme"][field] = value
+    cfg_path.write_text(json.dumps(cfg))
+
+    merged = tmp_path / "merged"
+    with pytest.raises(ValueError, match=rf"lm_head\.weight: .*scheme.*{field}"):
+        if merge:
+            merge_serving_parts([out], merged, src)
+        else:
+            validate_serving_part(out, src, partition=(0, 1))
+    assert not merged.exists()
+
+
 @pytest.mark.parametrize("choice", [None, "BF16", "PASSTHROUGH"])
 def test_source_precision_head_with_body_and_experts(tmp_path, monkeypatch, choice):
     plan = {} if choice is None else {HEAD: choice}

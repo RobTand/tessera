@@ -537,6 +537,7 @@ def _validate_part_schemes(qconfig, modules, rank, options):
                 if (not isinstance(sealed, dict) or target not in sealed
                         or not (library == sealed[target] == module.get("native_library") == scheme.get("native_library"))):
                     raise ValueError(f"partition {rank}: {target} native_library disagrees with sealed export identity")
+    return declared
 
 
 def source_input_scale_key(tensor: str) -> str:
@@ -797,12 +798,11 @@ def validate_serving_part(path, source, *, partition=None, producer=None, encode
     index = read_serving_manifest(path / "model.safetensors.index.json")
     config = read_serving_manifest(path / "tessera_part_config.json")
     source_config = read_serving_manifest(source / "config.json")
-    _prove_part_contents(rank, count, path, part, manifest, index, whole, source_config, sha256_file)
+    _prove_part_contents(rank, count, path, part, manifest, index, whole, source_config, sha256_file,
+                         qconfig=config["quantization_config"])
     source_config.pop("quantization_config", None)
     if {k: v for k, v in config.items() if k != "quantization_config"} != source_config:
         raise ValueError(f"partition {rank}: model config disagrees with source identity")
-    qconfig = config["quantization_config"]
-    _validate_part_schemes(qconfig, manifest["modules"], rank, part["identity"]["options"])
     return {"manifest_sha256": sha256_file(path / "tessera_serving_manifest.json"),
             "source_proof": source_digest_cache.receipt() if source_digest_cache is not None else None}
 
@@ -829,7 +829,7 @@ def consumed_input_content(path, plan, hessian, authority, scales=None):
     return current
 
 
-def _prove_part_contents(rank, count, path, part, manifest, index, whole, source_config, hash_file):
+def _prove_part_contents(rank, count, path, part, manifest, index, whole, source_config, hash_file, *, qconfig):
     """The single-part ownership and written-payload proof used by assembly."""
     _require_part_carriers(part, manifest)
     owned = set(part["source_tensors"])
@@ -843,8 +843,10 @@ def _prove_part_contents(rank, count, path, part, manifest, index, whole, source
                          f"{sorted(part['identity']['source']['files'])[:5]}, read {sorted(read)[:5]}")
     local_map = index["weight_map"]
     modules = manifest["modules"]
+    options = part["identity"]["options"]
+    schemes = _validate_part_schemes(qconfig, modules, rank, options)
     require_part_runtime_names(source_config, local_map, source_keys=whole["tensors"], modules=modules,
-                               plan=part["identity"]["options"].get("plan"))
+                               plan=options.get("plan"), schemes=schemes)
     if set(local_map) != _expected_outputs(owned, modules):
         raise ValueError(f"partition {rank}: written tensor coverage disagrees with source and encoded modules")
     files = set(local_map.values())
@@ -974,12 +976,12 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
     # loop hashed that file, so a refusal names the file it named before.
     with _HashAhead(_output_payloads(loaded)) as hashed:
         for rank, path, part, manifest, config, index in loaded:
+            qconfig = config["quantization_config"]
             owned, local_map, payloads = _prove_part_contents(
-                rank, count, path, part, manifest, index, whole, source_config, hashed.sha256)
+                rank, count, path, part, manifest, index, whole, source_config, hashed.sha256, qconfig=qconfig)
             if covered & owned:
                 raise ValueError(f"partition {rank}: source tensor coverage disagrees with ownership")
             covered.update(owned)
-            qconfig = config["quantization_config"]
             # Validate every carrier before equality: JSON floats and booleans can
             # compare equal to the integer-only declaration in Python.
             if "research_selected_moe" in qconfig:
@@ -1003,7 +1005,6 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
                     f"partition {rank}: the parts disagree about what their bytes admit at load "
                     "(schema_minor / tp_agnostic) -- they were written by different exporters, "
                     "and a merged artifact may not declare more than every part of it does")
-            _validate_part_schemes(qconfig, manifest["modules"], rank, part["identity"]["options"])
             if modules.keys() & manifest["modules"].keys() or groups.keys() & qconfig["config_groups"].keys():
                 raise ValueError("module or config group is claimed by two partitions")
             modules.update(manifest["modules"])
