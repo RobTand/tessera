@@ -926,7 +926,8 @@ def _prove_part_contents(rank, count, path, part, manifest, index, whole, source
     options = part["identity"]["options"]
     schemes = _validate_part_schemes(qconfig, modules, rank, options)
     heads = require_part_runtime_names(source_config, local_map, source_keys=whole["tensors"],
-                                       modules=modules, plan=options.get("plan"), schemes=schemes)
+                                       modules=modules, plan=options.get("plan"), schemes=schemes,
+                                       owned_source_keys=owned)
     if set(local_map) != _expected_outputs(owned, modules):
         raise ValueError(f"partition {rank}: written tensor coverage disagrees with source and encoded modules")
     files = set(local_map.values())
