@@ -9302,6 +9302,7 @@ Neither this packet nor a new producer adopts a native reader or serving pin.
 `experiments/ts5_moe_served.sh` requires success from all three arms: the
 teacher dump, the student comparison, and the route census. Successful KL
 arms cannot turn a failed census into a successful campaign action.
+The census mounts the resolved checkpoint at `/model:ro` and writes to `/census`.
 Before serving, `experiments/ts5_sidecar_check.py` reads the indexed shards
 (or all safetensors files for an unindexed checkpoint), requires exactly one
 wire per declared expert and role under its canonical or runtime shard name,

@@ -123,10 +123,11 @@ echo "=== 3/3 route census  $(date -Is)"
 # the caller that pointed it at NFS.  Write local, copy on the host.
 CENSUS_LOCAL=${TESSERA_CENSUS_LOCAL:-/home/rob/tmp/ts5-census}
 mkdir -p "$CENSUS_LOCAL"
+load_model=$(realpath -e -- "$WIRE") || exit 1
 "$HERE/tessera_plugin_run.sh" \
   -e TESSERA_SERVE_MODE="$MODE" \
-  -v "$WIRE:$WIRE:ro" -v "$CENSUS_LOCAL":/census -- \
-  "python3 tools/tessera_route_census.py '$WIRE' /census/census.json \
+  -v "$load_model:/model:ro" -v "$CENSUS_LOCAL":/census -- \
+  "python3 tools/tessera_route_census.py /model /census/census.json \
      --runtime-image \"\$TESSERA_CENSUS_RUNTIME_IMAGE\" \
      --tessera-commit $COMMIT --gpu-memory-utilization ${CENSUS_MEM_UTIL} \
      --max-model-len 1024" 2>&1 | tee -a "$OUT/census.log"
