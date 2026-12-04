@@ -9570,14 +9570,24 @@ Before vLLM loads the model, the census captures the current PrismaQuant
 safetensors bytes, and the raw `tessera_serving_manifest_sha256`. The census
 validates the manifest structure even with `--no-manifest-lanes`. It resolves
 the source path once. vLLM loads checkpoints on read-only mounts in place.
-For writable mounts, the census stages regular load files in a private
-hardlink directory. Set `TESSERA_CENSUS_LOAD_VIEW_DIR` to select its parent.
+The census checks file change times to detect writes through a writable alias.
+On writable mounts, it copies each load file into a private 0700 directory.
+It uses FICLONE when available and streams the copy otherwise. It checks source
+file stats before and after the copy and hashes the private files.
+Set `TESSERA_CENSUS_LOAD_VIEW_DIR` to select the private directory's parent.
 The defaults are `PQ_LOAD_VIEW_DIR` if set, then the checkpoint's parent.
-The parent must be outside the checkpoint and on the same mount.
+The parent must be outside the checkpoint.
 The census includes every top-level `.safetensors` file and refuses nested
-weight containers and symlink entries. It checks the load path for unsafe
-renames before vLLM loads and after both driven phases. It checks the load
-files and the resolved source for changes. It records the requested
+weight containers and symlink entries. Only the root `shipcard.json` is
+excluded from the load view. Weight suffixes take precedence over evidence names.
+Before load, the census rejects config redirects and maps a local `--tokenizer`
+into the verified view. After load, it checks vLLM's resolved model and
+tokenizer paths and any resolved speculative model against that view.
+Each worker must report the same checkpoint directory, boot ID and mount
+namespace as the driver. The census refuses requested multi-node runs
+until remote workers can attest their loaded checkpoint.
+The census checks the load path for unsafe renames. After the driven phases,
+it checks the load files and resolved source again. It records the requested
 checkpoint path and removes any temporary view on exit. It writes
 `checkpoint_identity` in `tessera.serving.route_census/2` only if the checks pass.
 The identity binds bytes to the census and the campaign still checks the

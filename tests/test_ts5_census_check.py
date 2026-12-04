@@ -284,7 +284,10 @@ def checkpoint_tmp_path():
 @pytest.mark.parametrize(("change", "manifest_override", "lane_flags"), [
     *((change, None, []) for change in (
         None, "shard", "manifest", "missing", "empty", "nested", "shard_directory",
-        "symlink", "redirect", "current_swap", "extra_shard", "extra_shard_drift")),
+        "symlink", "redirect", "current_swap", "extra_shard", "extra_shard_drift",
+        "config_redirect", "tokenizer_config_redirect", "tokenizer_redirect", "local_tokenizer",
+        "resolved_model_redirect", "resolved_tokenizer_redirect", "resolved_draft_redirect",
+        "requested_multinode", "remote_rank")),
     ("invalid_manifest", b"{}", []),
     ("invalid_manifest", b"{}", ["--no-manifest-lanes"]),
     ("invalid_manifest", b"{", []),
@@ -335,6 +338,18 @@ def test_census_seals_checkpoint_at_engine_load(
         monkeypatch.setenv("VLLM_MODEL_REDIRECT_PATH", str(tmp_path / "other"))
     if change == "missing":
         (model / "tessera_serving_manifest.json").unlink()
+    if change == "config_redirect":
+        (model / "config.json").write_text('{"text_config":{"base_model_name_or_path":"org/model"}}')
+    if change == "tokenizer_config_redirect":
+        (model / "tokenizer_config.json").write_text('{"tokenizer_file":"../outside.json"}')
+    if change == "tokenizer_redirect":
+        lane_flags = ["--tokenizer", "org/tokenizer"]
+    if change == "local_tokenizer":
+        (model / "tokenizer_config.json").write_text('{"tokenizer_file":"tokenizer/vocab.json"}')
+        lane_flags = ["--tokenizer", str(model / "tokenizer")]
+    if change == "requested_multinode":
+        lane_flags = ["--tensor-parallel-size", "2", "--nnodes", "2",
+                      "--distributed-executor-backend", "ray"]
 
     requested_model = model
     current = tmp_path / "current"
@@ -361,6 +376,16 @@ def test_census_seals_checkpoint_at_engine_load(
         def __init__(self, *, model, **_kwargs):
             load_path = Path(model)
             load_paths.append(load_path)
+            tokenizer = _kwargs.get("tokenizer", model)
+            if change == "local_tokenizer":
+                assert tokenizer == str(load_path / "tokenizer")
+                assert (Path(tokenizer) / "vocab.json").read_bytes() == b"{}"
+            model_config = SimpleNamespace(
+                model="org/model" if change == "resolved_model_redirect" else model,
+                tokenizer="org/tokenizer" if change == "resolved_tokenizer_redirect" else tokenizer)
+            spec = (SimpleNamespace(model="org/draft") if change == "resolved_draft_redirect" else None)
+            self.llm_engine = SimpleNamespace(vllm_config=SimpleNamespace(
+                model_config=model_config, speculative_config=spec))
             if change == "current_swap":
                 current.unlink()
                 current.symlink_to(checkpoint_b, target_is_directory=True)
@@ -375,6 +400,8 @@ def test_census_seals_checkpoint_at_engine_load(
             return SimpleNamespace(encode=lambda *_args, **_kwargs: [1, 2])
 
         def collective_rpc(self, fn):
+            if change == "requested_multinode":
+                return [fn, {**fn, "rank": 1} if isinstance(fn, dict) and "rank" in fn else fn]
             return [fn]
 
         def generate(self, _prompts, params):
@@ -397,8 +424,11 @@ def test_census_seals_checkpoint_at_engine_load(
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _device: (12, 1))
     monkeypatch.setattr(census, "on_every_rank_model", lambda fn, *_args: {
         census.declared_in_module_space: None, census.census: {}, census.lane_refusals: {},
-        census.rank_identity: {"rank": 0, "world_size": 1, "platform_token": "sm_121",
-                               "runtime_image": IMAGE},
+        census.rank_identity: {"rank": 0, "world_size": 2 if change == "requested_multinode" else 1,
+                               "platform_token": "sm_121",
+                               "runtime_image": IMAGE,
+                               "load_view_binding": census._load_view_binding(load_paths[-1]),
+                               "node": "unattested-node" if change == "remote_rank" else os.uname().nodename},
     }[fn])
     output = tmp_path / "census.json"
     parse = census.parse_args
@@ -409,20 +439,28 @@ def test_census_seals_checkpoint_at_engine_load(
     monkeypatch.setattr(census, "parse_args", lambda: parse(
         [str(requested_model), str(output), "--runtime-image", IMAGE, *lane_flags], env=env))
 
-    if change not in {None, "current_swap", "extra_shard"}:
+    if change not in {None, "current_swap", "extra_shard", "local_tokenizer"}:
         with pytest.raises((ValueError, OSError), match={
             "shard": "changed", "manifest": "changed", "missing": "tessera_serving_manifest",
             "empty": "safetensors", "nested": "nested", "symlink": "regular file",
             "redirect": "VLLM_MODEL_REDIRECT_PATH", "shard_directory": "other.safetensors",
             "invalid_manifest": "tessera_serving_manifest", "extra_shard_drift": "changed",
+            "config_redirect": "base_model_name_or_path",
+            "tokenizer_config_redirect": "tokenizer_file", "tokenizer_redirect": "--tokenizer",
+            "resolved_model_redirect": "resolved vLLM model",
+            "resolved_tokenizer_redirect": "resolved vLLM model tokenizer",
+            "resolved_draft_redirect": "resolved vLLM speculative",
+            "requested_multinode": "worker checkpoint attestation",
+            "remote_rank": "worker checkpoint attestation",
         }[change]):
             census.main()
         assert not output.exists()
-        assert calls == (["load", 1, 8] if change in {"shard", "manifest", "extra_shard_drift"} else [])
+        assert calls == (["load", 1, 8] if change in {"shard", "manifest", "extra_shard_drift", "remote_rank"}
+                         else ["load"] if change.startswith("resolved_") else [])
         assert all(not path.exists() for path in load_paths)
         return
 
-    if change == "current_swap":
+    if change in {"current_swap", "local_tokenizer"}:
         assert census.main() == 1
         assert json.loads(output.read_text())["checkpoint"] == str(requested_model)
         assert calls == ["load", 1, 8]
@@ -482,9 +520,33 @@ def test_census_loads_read_only_checkpoint_in_place(census_model, monkeypatch):
     from tessera.checkpoint_identity import open_census_checkpoint
 
     monkeypatch.setattr(os, "fstatvfs", lambda _fd: SimpleNamespace(f_flag=os.ST_RDONLY))
+    monkeypatch.setattr(os.path, "ismount", lambda path: Path(path) == census_model)
     with open_census_checkpoint(census_model) as (view, _, _, _, verify):
         assert view == census_model
         assert verify()["model_sha"]
+
+
+@pytest.mark.parametrize("read_only", [False, True])
+def test_census_refuses_restored_source_write(census_model, monkeypatch, read_only):
+    from types import SimpleNamespace
+    from tessera.checkpoint_identity import open_census_checkpoint
+
+    if read_only:
+        monkeypatch.setattr(os, "fstatvfs", lambda _fd: SimpleNamespace(f_flag=os.ST_RDONLY))
+        monkeypatch.setattr(os.path, "ismount", lambda path: Path(path) == census_model)
+    weight = census_model / "w.safetensors"
+    with open_census_checkpoint(census_model) as (view, _, _, _, verify):
+        before = weight.stat()
+        original = weight.read_bytes()
+        weight.write_bytes(b"changed")
+        observed = (view / weight.name).read_bytes()
+        weight.write_bytes(original)
+        os.utime(weight, ns=(before.st_atime_ns, before.st_mtime_ns))
+        if not read_only:
+            assert observed == original
+            assert (view / weight.name).stat().st_ino != before.st_ino
+        with pytest.raises(ValueError, match="changed during census"):
+            verify()
 
 
 @pytest.mark.parametrize("after_load", [False, True])
@@ -518,16 +580,21 @@ def test_census_override_uses_external_protected_parent(census_model, checkpoint
 def test_overlapping_censuses_keep_checkpoint_identity(census_model):
     from tessera.checkpoint_identity import open_census_checkpoint
 
+    weight = census_model / "w.safetensors"
+    before = weight.stat().st_ctime_ns
     with open_census_checkpoint(census_model) as (_, _, _, _, first):
         expected = first()
         with open_census_checkpoint(census_model) as (_, _, _, _, second):
             assert second() == first() == expected
         assert first() == expected
+    assert weight.stat().st_ctime_ns == before
 
 
 @pytest.mark.parametrize(("name", "section"), [
     (None, None), (".shipcard.extra.safetensors", "weights"),
     (".shipcard.extra.pqcb", "codebooks"), (".shipcard.note.json", "auxiliary_files"),
+    ("tokenizer/shipcard.json", None),
+    ("shipcard.route-census-" + "a" * 64 + ".json.tmp.safetensors", "weights"),
 ])
 def test_census_identity_includes_shipcard_prefixed_load_files(census_model, name, section):
     from tessera.checkpoint_identity import open_census_checkpoint
@@ -549,11 +616,15 @@ def test_census_identity_includes_shipcard_prefixed_load_files(census_model, nam
     }
     shards = {"w.safetensors": entry(b"weights")}
     if name is not None:
+        (census_model / name).parent.mkdir(exist_ok=True)
         (census_model / name).write_bytes(b"extra")
-        model.setdefault(section, {})[name] = 5 if section == "weights" else entry(b"extra")
+        if section is not None:
+            model.setdefault(section, {})[name] = 5 if section == "weights" else entry(b"extra")
         if section == "weights":
             shards[name] = entry(b"extra")
-    with open_census_checkpoint(census_model) as (_, _, _, _, verify):
+    with open_census_checkpoint(census_model) as (view, _, _, _, verify):
+        if name is not None:
+            assert (view / name).is_file(), name
         assert verify() == {
             "model_sha": digest(model),
             "weight_content_sha256": digest({

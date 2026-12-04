@@ -7,10 +7,13 @@ not import the serving plan (tessera#1588).
 """
 from __future__ import annotations
 
+import errno
+import fcntl
 import hashlib
 import json
 import os
 import re
+import shutil
 import stat
 import struct
 from concurrent.futures import ThreadPoolExecutor
@@ -448,9 +451,12 @@ _MODEL_EXCLUDED = {"shipcard.json", "quant_config.json", "serve_manifest.json",
                    "README.md", "allocation-map.png", "byte-budget.png"}
 _CENSUS_EVIDENCE = re.compile(r"shipcard\.route-census-[0-9a-f]{64}\.json(?:\.tmp[^/]*)?")
 _WEIGHT_MANIFEST = "weight_content_manifest.json"
+_LOAD_CONFIG_NAMES = ("config.json", "tokenizer_config.json", "generation_config.json",
+                      "processor_config.json", "preprocessor_config.json")
+_HASH_METADATA = {*_LOAD_CONFIG_NAMES, "quant_config.json", _WEIGHT_MANIFEST}
 _READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-_CENSUS_LOAD_LOCATION = "Set TESSERA_CENSUS_LOAD_VIEW_DIR to a protected writable directory on the same mount, or use a read-only mount."
+_CENSUS_LOAD_LOCATION = "Set TESSERA_CENSUS_LOAD_VIEW_DIR to a protected writable directory, or use a read-only mount."
 
 
 def checkpoint_sidecar_bytes(checkpoint):
@@ -476,7 +482,7 @@ def checkpoint_sidecar_digests(data):
 
 
 def _file_stamp(st):
-    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
 
 
 def _require_protected_path_chain(path, *, as_parent=False):
@@ -498,7 +504,31 @@ def _require_protected_path_chain(path, *, as_parent=False):
         ):
             raise ValueError(f"load path permits an unsafe rename at {component}. {_CENSUS_LOAD_LOCATION}")
         sticky_parent = shared
-    return info
+
+
+def _is_read_only_mount(path, fd):
+    if not os.fstatvfs(fd).f_flag & os.ST_RDONLY:
+        return False
+    if os.path.ismount(path):
+        return True
+    escaped = re.sub(rb"[\\ \t\n]", lambda m: b"\\%03o" % m[0][0], os.fsencode(path))
+    with open("/proc/self/mountinfo", "rb") as mounts:
+        for line in mounts:
+            _, _, _, _, point, options, *_ = line.split()
+            if b"ro" in options.split(b",") and (point == escaped or escaped.startswith(point.rstrip(b"/") + b"/")):
+                return True
+    return False
+
+
+def _copy_load_file(reader, path):
+    with path.open("xb") as writer:
+        try:
+            fcntl.ioctl(writer.fileno(), getattr(fcntl, "FICLONE", 0x40049409), reader.fileno())
+        except OSError as exc:
+            if exc.errno not in {errno.EOPNOTSUPP, errno.EXDEV, errno.EINVAL, errno.ENOSYS, errno.ENOTTY}:
+                raise
+            shutil.copyfileobj(reader, writer, 1024 * 1024)
+    path.chmod(0o400)
 
 
 def _checkpoint_scan(root, *, hash_files=False, stage=None):
@@ -514,7 +544,7 @@ def _checkpoint_scan(root, *, hash_files=False, stage=None):
                 raise ValueError(f"incomplete shipcard publication: {rel}")
             st = os.stat(name, dir_fd=fd, follow_symlinks=False)
             top_level_file = not prefix and (
-                name in {"quant_config.json", _WEIGHT_MANIFEST} or name.endswith((".safetensors", ".pqcb"))
+                name in {"quant_config.json", _WEIGHT_MANIFEST} or name.endswith(_WEIGHT_SUFFIXES)
             )
             if stat.S_ISDIR(st.st_mode) and not top_level_file:
                 if stage is not None:
@@ -529,30 +559,27 @@ def _checkpoint_scan(root, *, hash_files=False, stage=None):
                 raise ValueError(f"checkpoint entry must be a regular file or directory: {rel}")
             if prefix and name.endswith(_WEIGHT_SUFFIXES):
                 raise ValueError(f"nested checkpoint weight container: {rel}")
-            if name == "shipcard.json" or (not prefix and _CENSUS_EVIDENCE.fullmatch(rel)):
+            if not prefix and not name.endswith(_WEIGHT_SUFFIXES) and (
+                name == "shipcard.json" or _CENSUS_EVIDENCE.fullmatch(name)
+            ):
                 continue
             stamp = stamps[rel] = _file_stamp(st)
-            if stage is not None:
-                with os.fdopen(os.open(name, _READ_FLAGS, dir_fd=fd), "rb") as fh:
-                    pinned = os.fstat(fh.fileno())
-                    if _file_stamp(pinned) != stamp:
-                        raise ValueError(f"checkpoint file changed while opening: {rel}")
-                    try:
-                        os.link(name, stage / rel, src_dir_fd=fd, follow_symlinks=False)
-                    except OSError as exc:
-                        raise ValueError(
-                            f"cannot hardlink checkpoint file {rel} into load view: {exc}. {_CENSUS_LOAD_LOCATION}"
-                        ) from exc
-                    if (_file_stamp((stage / rel).lstat()) != stamp
-                            or _file_stamp(os.fstat(fh.fileno())) != stamp):
-                        raise ValueError(f"checkpoint file changed while staging: {rel}")
-            if hash_files:
+            if stage is not None or hash_files:
                 with os.fdopen(os.open(name, _READ_FLAGS, dir_fd=fd), "rb") as fh:
                     if _file_stamp(os.fstat(fh.fileno())) != stamp:
                         raise ValueError(f"checkpoint file changed while opening: {rel}")
+                    if stage is not None:
+                        dest = stage / rel
+                        _copy_load_file(fh, dest)
+                        if dest.stat().st_size != st.st_size or _file_stamp(os.fstat(fh.fileno())) != stamp:
+                            raise ValueError(f"checkpoint file changed while copying: {rel}")
+                        continue
                     digest = hashlib.sha256()
-                    if rel in {"quant_config.json", _WEIGHT_MANIFEST}:
-                        metadata[rel] = fh.read()
+                    if rel in _HASH_METADATA:
+                        limit = 16 * 1024 * 1024
+                        metadata[rel] = fh.read(limit + 1) if rel in _LOAD_CONFIG_NAMES else fh.read()
+                        if rel in _LOAD_CONFIG_NAMES and len(metadata[rel]) > limit:
+                            raise ValueError(f"checkpoint config exceeds 16 MiB: {rel}")
                         digest.update(metadata[rel])
                     else:
                         for block in iter(lambda: fh.read(8 * 1024 * 1024), b""):
@@ -581,6 +608,40 @@ def _read_checkpoint_json(raw):
 
     return json.loads(raw.decode("utf-8"), object_pairs_hook=unique_json_pairs,
                       parse_constant=invalid_constant)
+
+
+def _check_load_config(files, metadata):
+    for rel in files:
+        name = Path(rel)
+        if name.match("config.*.json") or name.match("adapter_config*.json"):
+            raise ValueError(f"checkpoint load override is forbidden: {rel}")
+
+    def external_class(value):
+        if isinstance(value, dict):
+            value = list(value.values())
+        if isinstance(value, list):
+            return any(map(external_class, value))
+        return isinstance(value, str) and "--" in value
+
+    def check(value):
+        if isinstance(value, list):
+            for item in value:
+                check(item)
+        if isinstance(value, dict):
+            for key, item in value.items():
+                if (key == "configuration_files"
+                        or key in {"base_model_name_or_path", "hf_config_path", "model_weights",
+                                   "speculative_config", "speculators_config"} and item is not None
+                        or key == "auto_map" and external_class(item)):
+                    raise ValueError(f"checkpoint load override is forbidden: {key}")
+                if key in {"tokenizer_file", "vocab_file"} and item is not None:
+                    if not isinstance(item, str) or Path(item).as_posix() not in files:
+                        raise ValueError(f"checkpoint load override is forbidden: {key}")
+                check(item)
+
+    for name in _LOAD_CONFIG_NAMES:
+        if name in metadata:
+            check(_read_checkpoint_json(metadata[name]))
 
 
 def parse_census_manifest(raw):
@@ -657,33 +718,28 @@ def open_census_checkpoint(model):
     with ExitStack() as stack:
         source_fd = os.open(source, _DIRECTORY_FLAGS)
         stack.callback(os.close, source_fd)
-        read_only = bool(os.fstatvfs(source_fd).f_flag & os.ST_RDONLY)
+        read_only = _is_read_only_mount(source, source_fd)
         view = source
         if not read_only:
             parent = Path(os.environ.get("TESSERA_CENSUS_LOAD_VIEW_DIR")
                           or os.environ.get("PQ_LOAD_VIEW_DIR") or source.parent).absolute()
             try:
-                parent_stat = _require_protected_path_chain(parent, as_parent=True)
-                if parent.is_relative_to(source) or parent_stat.st_dev != os.fstat(source_fd).st_dev:
-                    raise ValueError(f"load view parent must be outside the checkpoint and on the same device. {_CENSUS_LOAD_LOCATION}")
+                _require_protected_path_chain(parent, as_parent=True)
+                if parent.is_relative_to(source):
+                    raise ValueError(f"load view parent must be outside the checkpoint. {_CENSUS_LOAD_LOCATION}")
                 view = Path(stack.enter_context(TemporaryDirectory(prefix=".tessera-census-", dir=parent)))
             except OSError as exc:
                 raise ValueError(f"cannot create checkpoint load view under {parent}: {exc}. {_CENSUS_LOAD_LOCATION}") from exc
 
         def check_load_path():
             _require_protected_path_chain(view, as_parent=True)
-            if read_only and not os.fstatvfs(source_fd).f_flag & os.ST_RDONLY:
-                raise ValueError(f"checkpoint mount became writable: {source}")
+            if read_only and not _is_read_only_mount(source, source_fd):
+                raise ValueError(f"checkpoint changed during census: read-only mount {source}")
 
         check_load_path()
         source_stamps, _, _ = _checkpoint_scan(source_fd, stage=None if read_only else view)
         _require_same_checkpoint(source_stamps, _checkpoint_scan(source)[0])
-        view_stamps = source_stamps
-        if not read_only:
-            view_stamps, _, _ = _checkpoint_scan(view)
-            _require_same_checkpoint(
-                {name: stamp for name, stamp in source_stamps.items() if name and not name.endswith("/")},
-                {name: stamp for name, stamp in view_stamps.items() if name and not name.endswith("/")})
+        view_stamps = source_stamps if read_only else _checkpoint_scan(view)[0]
         sidecar_bytes = checkpoint_sidecar_bytes(view)
         config_raw, manifest_raw = (sidecar_bytes[name] for name in CHECKPOINT_SIDECAR_NAMES)
         manifest = parse_census_manifest(manifest_raw)
@@ -717,6 +773,7 @@ def _seal_census_checkpoint(root, sidecars, expected_stamps):
             raise ValueError(f"checkpoint is missing {name}")
         if files[name]["sha256"] != expected:
             raise ValueError(f"checkpoint sidecar changed before engine load: {name}")
+    _check_load_config(files, metadata)
 
     shards = {name: row for name, row in files.items() if "/" not in name and name.endswith(".safetensors")}
     if not shards:
