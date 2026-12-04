@@ -44,16 +44,13 @@ def _source(handoff):
     return source, source._seal()
 
 
-def _swap_unequal_diagonal(tensor):
-    """Swap two unequal diagonal elements in place: preserves raw word sum."""
-    n = tensor.shape[0]
-    for j in range(1, n):
-        if float(tensor[0, 0]) != float(tensor[j, j]):
-            a, b = float(tensor[0, 0]), float(tensor[j, j])
-            tensor[0, 0] = b
-            tensor[j, j] = a
-            return
-    raise AssertionError("fixture Hessian has an all-equal diagonal")
+def _word_sum_preserving_edit(tensor):
+    """Mutate two 32-bit words by +1 and -1 in place: changes the bytes while
+    preserving ``host_fingerprint``'s raw int32 word sum on any >=2-word tensor."""
+    raw = tensor.view(torch.int32).reshape(-1)
+    assert raw.numel() >= 2
+    raw[0] = raw[0] + 1
+    raw[1] = raw[1] - 1
 
 
 def test_for_unit_digests_a_reference_hessian_once(reference, monkeypatch):
@@ -81,14 +78,14 @@ def test_prefetch_off_keeps_the_inline_digest(reference, monkeypatch):
 
 
 def test_inference_mode_sum_preserving_edit_is_refused(reference):
-    """An inference tensor has no ``_version``; a sum-preserving diagonal swap
-    preserves ``host_fingerprint`` too and must still be refused by SHA-256."""
+    """An inference tensor has no ``_version``; a +1/-1 raw-word edit preserves
+    ``host_fingerprint`` too and must still be refused by SHA-256."""
     handoff, _, _, _, _ = reference
     source, seal = _source(handoff)
     with torch.inference_mode():
         served = source.hessians['a']
         before_fp = tensor_digest.host_fingerprint(served)
-        _swap_unequal_diagonal(served)
+        _word_sum_preserving_edit(served)
         assert tensor_digest.host_fingerprint(served) == before_fp
     with pytest.raises(RuntimeError):
         _ = served._version
@@ -98,20 +95,16 @@ def test_inference_mode_sum_preserving_edit_is_refused(reference):
 
 
 def test_numpy_alias_sum_preserving_edit_is_refused(reference):
-    """Editing through a NumPy view preserves ``_version`` and a diagonal swap
-    preserves ``host_fingerprint``; exposed tensors must still fail closed."""
+    """Editing through a NumPy view preserves ``_version`` and a +1/-1 raw-word
+    edit preserves ``host_fingerprint``; exposed tensors must still fail closed."""
     handoff, _, _, _, _ = reference
     source, seal = _source(handoff)
     served = source.hessians['a']
     before_version = served._version
     before_fp = tensor_digest.host_fingerprint(served)
-    arr = served.numpy()
-    for j in range(1, arr.shape[0]):
-        if arr[0, 0] != arr[j, j]:
-            arr[0, 0], arr[j, j] = arr[j, j], arr[0, 0]
-            break
-    else:
-        raise AssertionError("fixture Hessian has an all-equal diagonal")
+    raw = served.view(torch.int32).numpy().reshape(-1)
+    raw[0] += 1
+    raw[1] -= 1
     assert served._version == before_version
     assert tensor_digest.host_fingerprint(served) == before_fp
     with pytest.raises(GrammarError, match='digests to'):

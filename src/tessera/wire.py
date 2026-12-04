@@ -305,9 +305,9 @@ def pack_body(
             members = np.nonzero(col_widths == w)[0]
             group = plane[torch.from_numpy(members).to(device)]
             if w == 8:
-                group_bytes = group
+                group_bytes = group.to(torch.uint8)
             elif w == 4:
-                group_bytes = (group[:, 0::2] << 4) | group[:, 1::2]
+                group_bytes = ((group[:, 0::2] << 4) | group[:, 1::2]).to(torch.uint8)
             else:
                 group_bytes = (_bit_cube(group, w).reshape(-1, 8) * weight).sum(
                     dim=1, dtype=torch.uint8
