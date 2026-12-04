@@ -807,8 +807,9 @@ def test_cached_mixed_dense_partitions(tmp_path, monkeypatch):
     assert torch.equal(safetensors_torch.load_file(cached / "model.safetensors")[key], fresh)
 
 
-@pytest.mark.parametrize("partition", [True, False], ids=["part", "stock-twin"])
-def test_split_fused_roles_write_only_indexed_shards(tmp_path, monkeypatch, partition):
+@pytest.mark.parametrize("destination", ["part", "stock-twin", "existing-wire", "existing-twin", "index-wire", "index-twin"])
+def test_split_fused_roles_write_only_indexed_shards(tmp_path, monkeypatch, destination):
+    partition = destination == "part"
     _declare_fixture_geometry(monkeypatch)
     tensors = _checkpoint(experts=0)
     src = tmp_path / "source"
@@ -827,11 +828,31 @@ def test_split_fused_roles_write_only_indexed_shards(tmp_path, monkeypatch, part
     extra = PART_ARGV if partition else ("--stock-twin", str(twin))
     monkeypatch.setattr(sys, "argv", ["export", str(src), str(out), "--grid", "E4M3", "--q256", "1024",
                                       "--device", "cpu", "--passthrough-unrouted", *extra])
+    source_shards = tuple(weight_map.values())
+    if destination.startswith(("existing", "index")):
+        reused = out if destination.endswith("wire") else twin
+        reused.mkdir()
+        index_name = "model.safetensors.index.json"
+        prior_files = (index_name,) if destination.startswith("index") else source_shards
+        for name in prior_files:
+            shutil.copyfile(src / name, reused / name)
+        (reused / "notes.txt").write_text("keep")
+        with pytest.raises(SystemExit, match="existing checkpoint"):
+            export.main()
+        for name in prior_files:
+            assert (reused / name).read_bytes() == (src / name).read_bytes()
+        assert (reused / "notes.txt").read_text() == "keep"
+        for folder in (out, twin):
+            assert not (folder / "config.json").exists()
+            assert (folder / index_name).exists() == (folder == reused and index_name in prior_files)
+            if folder != reused:
+                assert all(not (folder / name).exists() for name in source_shards)
+        return
     export.main()
     manifest = _part_manifest(out)
     for folder in [out] if partition else [out, twin]:
         index = json.loads((folder / "model.safetensors.index.json").read_text())
-        written = {p.name for p in folder.glob("*.safetensors")}
+        written = {name for name in source_shards if (folder / name).is_file()}
         assert len(written) == 1
         assert written == set(index["weight_map"].values())
         assert index["metadata"]["total_size"] == sum((folder / s).stat().st_size for s in written)
