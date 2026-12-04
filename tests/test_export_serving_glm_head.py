@@ -377,6 +377,28 @@ def test_selected_t4_head_cannot_override_activation_admission(tmp_path, monkeyp
     assert not (tmp_path / "out").exists()
 
 
+@pytest.mark.parametrize(("platform", "flags"), [
+    pytest.param("sm_86", (), id="unqualified"),
+    pytest.param("sm_86", ("--allow-unserveable",), id="unqualified-with-override"),
+    pytest.param("sm_121", (), id="qualified"),
+    pytest.param(None, (), id="no-target"),
+])
+def test_selected_qwen4_head_requires_qualified_dense_cell(tmp_path, monkeypatch, platform, flags):
+    source = config(64, 32)
+    source["architectures"] = [QWEN4]
+    src = _write(tmp_path, {HEAD: torch.ones(64, 32, dtype=torch.bfloat16)}, source)
+    args = ("--layers", "0", "--target-platform", platform) if platform else ("--layers", "0")
+    if platform == "sm_86":
+        with pytest.raises(SystemExit, match=r"language_model\.lm_head: .*sm_86.*q256=768"):
+            run_export(src, monkeypatch, {HEAD: CHOICE}, *args, *flags)
+        assert not (tmp_path / "out").exists()
+    else:
+        out = run_export(src, monkeypatch, {HEAD: CHOICE}, *args, *flags)
+        manifest = json.loads((out / "tessera_serving_manifest.json").read_text())
+        assert manifest.get("target_platform") == platform
+        assert list(manifest["modules"]) == [RUNTIME_HEAD.removesuffix(".weight")]
+
+
 def test_refuses_t4_head_with_unaligned_rank_rows(tmp_path, monkeypatch):
     src = _write(tmp_path, {HEAD: torch.ones(64, 256, dtype=torch.bfloat16)}, config(64, 256))
     donor = tmp_path / "scales.safetensors"
