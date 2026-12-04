@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import subprocess
 
 import pytest
 from accounting_source_support import isolated_prismaquant_imports
@@ -36,6 +37,46 @@ def parity():
 def test_the_generated_build_files_are_current():
     build_files = _load('build_files', 'tools/bazel/build_files.py')
     assert build_files.main(['--check', '--root', str(ROOT)]) == 0
+
+
+@pytest.mark.parametrize(('relative', 'retired'), [
+    ('BUILD.bazel', False),
+    ('lanes.bzl', False),
+    ('retired/BUILD.bazel', True),
+    ('retired.bzl', True),
+    ('untracked/BUILD.bazel', False),
+    ('untracked.bzl', False),
+])
+def test_generated_check_refuses_unowned_outputs(tmp_path, monkeypatch, relative, retired):
+    build_files = _load('build_files', 'tools/bazel/build_files.py')
+    text = build_files.HEADER + '# Generated fixture.\n'
+    expected = {'': text, 'lanes.bzl': text}
+    monkeypatch.setattr(build_files, 'generate', lambda root: expected)
+    handwritten = tmp_path / 'handwritten/BUILD.bazel'
+    handwritten.parent.mkdir()
+    handwritten.write_text('# Handwritten fixture.\n')
+    for name in ('BUILD.bazel', 'lanes.bzl'):
+        (tmp_path / name).write_text(text)
+
+    def git(*args):
+        subprocess.run(['git', *args], cwd=tmp_path, check=True, capture_output=True)
+
+    git('init', '-q')
+    git('add', '--', 'BUILD.bazel', 'lanes.bzl', 'handwritten/BUILD.bazel')
+    command = ['--check', '--root', str(tmp_path)]
+    assert build_files.main(command) == 0
+    path = tmp_path / relative
+    if path.exists():
+        git('rm', '--cached', '--', relative)
+    else:
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(text)
+        if retired:
+            git('add', '--', relative)
+            path.unlink()
+    with pytest.raises(SystemExit) as failure:
+        build_files.main(command)
+    assert relative in str(failure.value)
 
 
 @pytest.mark.parametrize('other', ['src/tessera/second.py', 'tools/bazel/second.py'])
