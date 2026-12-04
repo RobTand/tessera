@@ -401,7 +401,7 @@ _LOAD_CONFIG_NAMES = ("config.json", "tokenizer_config.json", "generation_config
 _HASH_METADATA = {"quant_config.json", _WEIGHT_MANIFEST}
 _READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-_CENSUS_LOAD_LOCATION = "Set TESSERA_CENSUS_LOAD_VIEW_DIR to a protected writable directory, or use a read-only mount."
+_CENSUS_LOAD_LOCATION = "Set TESSERA_CENSUS_LOAD_VIEW_DIR to a protected writable directory, or mount the checkpoint read-only."
 
 
 def checkpoint_sidecar_bytes(checkpoint):
@@ -458,11 +458,7 @@ def _is_read_only_mount(path, fd):
         return True
     escaped = re.sub(rb"[\\ \t\n]", lambda m: b"\\%03o" % m[0][0], os.fsencode(path))
     with open("/proc/self/mountinfo", "rb") as mounts:
-        for line in mounts:
-            _, _, _, _, point, options, *_ = line.split()
-            if b"ro" in options.split(b",") and (point == escaped or escaped.startswith(point.rstrip(b"/") + b"/")):
-                return True
-    return False
+        return any(line.split()[4] == escaped for line in mounts)
 
 
 def _copy_load_file(reader, path):

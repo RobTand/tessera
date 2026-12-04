@@ -522,15 +522,26 @@ def census_model(checkpoint_tmp_path):
     return model
 
 
-def test_census_loads_read_only_checkpoint_in_place(census_model, monkeypatch):
+@pytest.mark.parametrize("direct", [True, False], ids=["mountpoint", "descendant"])
+def test_census_loads_read_only_checkpoint_in_place(census_model, tmp_path, monkeypatch, direct):
     from types import SimpleNamespace
-    from tessera.checkpoint_identity import open_census_checkpoint
+    from tessera import checkpoint_identity
 
+    mountpoint = census_model if direct else census_model.parent
+    mountinfo = tmp_path / "mountinfo"
+    mountinfo.write_text(f"100 1 0:42 / {mountpoint} ro - tmpfs tmpfs rw\n")
+    monkeypatch.setattr(checkpoint_identity, "open", lambda *_args: mountinfo.open("rb"), raising=False)
     monkeypatch.setattr(os, "fstatvfs", lambda _fd: SimpleNamespace(f_flag=os.ST_RDONLY))
-    monkeypatch.setattr(os.path, "ismount", lambda path: Path(path) == census_model)
-    with open_census_checkpoint(census_model) as (view, _, _, _, verify):
-        assert view == census_model
-        assert verify()["model_sha"]
+    monkeypatch.setattr(os.path, "ismount", lambda _path: False)
+    monkeypatch.setenv("TESSERA_CENSUS_LOAD_VIEW_DIR", str(census_model.parent / "missing"))
+    if direct:
+        with checkpoint_identity.open_census_checkpoint(census_model) as (view, _, _, _, verify):
+            assert view == census_model
+            assert verify()["model_sha"]
+    else:
+        with pytest.raises(ValueError, match="cannot create checkpoint load view"):
+            with checkpoint_identity.open_census_checkpoint(census_model):
+                pytest.fail("census opened a descendant of a read-only mount in place")
 
 
 @pytest.mark.parametrize("read_only", [False, True])
