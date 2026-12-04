@@ -12359,7 +12359,10 @@ The source shape must match the config's vocabulary and hidden sizes.
 `head_geometry` checks the family and rejects vocabulary padding.
 The exporter checks that the vocabulary divides evenly across TP ranks.
 It applies the reader's shape rules to the rank-local rows and full hidden width before encoding.
-The dense recipe, lane, target-platform, and activation checks apply to each selected head.
+The dense recipe and lane checks apply to each selected head.
+An explicit `--target-platform` requires a qualified dense cell for the head's family, rung, and activation contract on that platform.
+If you omit the platform, a qualified dense cell for the family and activation contract can come from any platform.
+The dense recipe check still applies to the rung.
 `--allow-unserveable` cannot override these checks for a head.
 Decoder `--layers` limits apply independently of the head selection.
 An omitted head or a plan entry of `"BF16"` or `"PASSTHROUGH"` keeps the source weight.
