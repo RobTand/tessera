@@ -1004,7 +1004,7 @@ def test_the_cells_v39_withdrew_are_quoted_with_the_evidence_they_carried():
                 if k != "artifact"} == expected, cell_id
 
 
-@pytest.mark.parametrize("case", ["census", "pass", "fail", "missing", "sha256", "by_rule", "measured_missing", "withdrawn", "orphan_fail", "measured_form", "measured_absent", "scope_invalid", "partial_form", "width_form", "routed_pass", "routed_form"])
+@pytest.mark.parametrize("case", ["census", "pass", "fail", "missing", "sha256", "by_rule", "measured_missing", "withdrawn", "orphan_fail", "measured_form", "measured_absent", "scope_invalid", "partial_form", "width_form", "routed_pass", "routed_form", "routed_projections"])
 def test_arithmetic_receipt_gate(contract, tmp_path, case):
     import hashlib
     from tessera.serving import contract as reader
@@ -1048,6 +1048,12 @@ def test_arithmetic_receipt_gate(contract, tmp_path, case):
         rungs.remove(next(q for q in rungs if any(q != other and reader.rung_rates(entry, q) == reader.rung_rates(entry, other) for other in rungs)))
     for record in records:
         record["measured"] = [dict(rung=q, rows=64, cols=128, k_split=1, last_tile_partial=False, superblock_width=64 if cell["structure"] == "routed_moe" else None) for q in record["rungs_pass"]]
+    if case == "routed_projections":
+        summary["schema"] = "tessera.numerics_summary.v2"
+        summary.update(producer_script_path="/run/numerics.py", producer_script_sha256="d" * 64)
+        for record in records:
+            record["measured"] = [dict(config, projection=projection) for config in record["measured"]
+                                  for projection in ("gate_up", "down")]
     if case == "measured_form":
         records[0]["measured"][0]["k_split"] = True
     if case == "partial_form":
@@ -1075,8 +1081,22 @@ def test_arithmetic_receipt_gate(contract, tmp_path, case):
         return
     reader.validate_serving_contract(payload)
     assert reader.cell_evidence(cell)["arithmetic"]["scope"] == "measured_m_configurations_only"
-    if case in ("pass", "by_rule", "routed_pass"):
+    if case in ("pass", "by_rule", "routed_pass", "routed_projections"):
         reader.check_arithmetic_receipts(payload, tmp_path, rule, summaries=summaries)
+        if case == "routed_projections":
+            for field, bad in (("producer_script_sha256", "short"), ("producer_script_path", "")):
+                valid = summary[field]
+                summary[field] = bad
+                path.write_text(json.dumps(summary))
+                cell["evidence"]["arithmetic"]["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+                with pytest.raises(ValueError, match=field):
+                    reader.check_arithmetic_receipts(payload, tmp_path, rule, summaries=summaries)
+                summary[field] = valid
+            records[0]["measured"].pop()
+            path.write_text(json.dumps(summary))
+            cell["evidence"]["arithmetic"]["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+            with pytest.raises(ValueError, match="projection"):
+                reader.check_arithmetic_receipts(payload, tmp_path, rule, summaries=summaries)
     else:
         with pytest.raises(ValueError, match="non-PASS unit" if case in ("fail", "orphan_fail") else "sha256 differs" if case == "sha256" else "measured must list distinct positive integer configurations" if case == "measured_form" else "measured rungs must equal rungs_pass" if case == "measured_absent" else "measured launch configuration is invalid" if case in ("partial_form", "width_form", "routed_form") else "missing PASS"):
             reader.check_arithmetic_receipts(payload, tmp_path, rule, summaries=summaries)

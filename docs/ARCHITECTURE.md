@@ -12133,6 +12133,7 @@ Census plans validate the platform token and omit incompatible decoders and unba
 The census checks the launch against the checkpoint operator for each body and draft target, including rungs without cells.
 Each cell names one RDNA register-direct pair. Eight rows in `contract._SCOPED_EXECUTION_RECEIPTS` bind the pairs to four eager LFM2.5-8B-A1B route censuses; `tests/test_gfx1201_v82_census.py` replays them.
 The initial arithmetic summary overstates its evidence. Corrected launch configurations and token sums require a new `gfx1201` run (#2435).
+Numerics summary v2 records the producer path and SHA-256. Routed configurations name both gate/up and down projections.
 Every cell grades `route_only`. The served full-vocabulary KL against the BF16 teacher on the same image is measured and recorded, but its scorer is not in the repository, so no cell claims a KL grade (#2426).
 The `gfx1201` activation-quantizer attestation is now the in-image receipt, which is bit-identical to the bare-metal one on every vector. It covers `e4m3_per_row_unfloored_t2` only; the other two quantized operators have no ROCm attestation, which the validator does not require.
 No `full_replay` cell is minted: the route census does not attest HIP-graph replay.
