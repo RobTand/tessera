@@ -7443,6 +7443,10 @@ The routed BF16/E4M3 kernel (`routed_fused_kernel`, not DENSE) claims runs of `c
 Items are expert-contiguous, so a block reloads its 32-64 KiB tables at most once per expert its run crosses; with one-item claims, 48 blocks changed expert at nearly every claim.
 At decode the items cost the same, and one run per block is the makespan optimum. Each run claim adds one run to the counter, and the kernel traps if the counter could pass int32.
 The item-to-output mapping does not change, so the bits do not depend on the grid: `tests/test_routed_claim_schedule.py` holds grids 1, 3, SMs and 2 x SMs bitwise equal at the LFM2.5 and Qwen4 routed geometries.
+When a routed item's (expert, block) differs from the block's last one, every producer issues `prefetch.global.L2` for its share of the item's words over all K before the chunk loop (tessera#2412).
+The copies read each chunk's words only two chunks ahead, about 6 KiB per SM in flight; the prefetch puts the whole item (128 KiB for LFM2.5 gate/up at rate 4) in flight at once.
+It covers exactly the sectors the copies read: per half and column, `2 * rate` words at `2 * rate * t64` in the column's `16 * rate`-word chunk (legacy), or in the half's piece plane (piece-major), and both runs of a two-run unit.
+A prefetch has no semantic effect, so no output bit moves. The dense launches do not prefetch.
 
 The extension and launch rows publish the actual Python entry points.
 Old TCQ cells and T4 attestations remain withdrawn. Contract v68 adds one new IMG-G T4 attestation.

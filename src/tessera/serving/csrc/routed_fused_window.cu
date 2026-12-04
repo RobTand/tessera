@@ -478,6 +478,9 @@ __device__ __forceinline__ void cp_async4(void* smem, const void* gmem) {
 __device__ __forceinline__ void prefetch_l1(const void* gmem) {
     asm volatile("prefetch.global.L1 [%0];" :: "l"(gmem));
 }
+[[maybe_unused]] __device__ __forceinline__ void prefetch_l2(const void* gmem) {   // routed kernel only, not E2M1
+    asm volatile("prefetch.global.L2 [%0];" :: "l"(gmem));
+}
 __device__ __forceinline__ void cp_async_commit() {
     asm volatile("cp.async.commit_group;" ::: "memory");
 }
@@ -972,6 +975,7 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_kernel(const Params p
                                     // (low-rate, high-rate) order -- see col_map
         const int j = tid & 7;      // eight rows (8j..8j+7) within the half
         int last_e = -1;            // the expert whose table(s) shared memory holds
+        int last_nb = -1;           // routed: the block whose words were last prefetched
         if constexpr (!DENSE) {
             // Routed items are claimed in runs of ceil(N / grid) consecutive
             // items, N the launch's items from its first (tessera#2412 1b).
@@ -1093,6 +1097,10 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_kernel(const Params p
                 }
                 wsc[slot * BN + c] = v;
             }
+            // A routed item whose (expert, block) differs from the last one
+            // prefetches its words (below, once the run pair is checked).
+            [[maybe_unused]] const bool prefetch = !DENSE && (e != last_e || nb != last_nb);
+            last_nb = nb;
             // Reload the tables when this CTA changes expert or dense role.
             // A grouped multi-role launch visits each role once per superblock group.
             // All producers passed the barrier after their last lookup. Consumers never read the tables.
@@ -1182,6 +1190,36 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_kernel(const Params p
             // The item's pair (both halves', checked above).
             const int n_lo = rp_h[0].n_lo;
             const int w_hi = rp_h[0].w_hi;
+            // L2 prefetch of the item's words over all K (tessera#2412 1a).
+            // The producers copy a chunk's words only two chunks before its
+            // decode, so about 6 KiB is in flight per SM.  Here every producer
+            // asks L2 for its share of the item's words at once: per half and
+            // column, the 2 * rate words the copies will read (legacy layout:
+            // 16 * rate words per column, the half's piece at 2 * rate * t64;
+            // piece-major: the half's piece plane), one prefetch per 32-byte
+            // sector.  The footprint is one item's words per CTA (128 KiB for
+            // LFM2.5 gate/up at rate 4).  A prefetch has no semantic effect,
+            // so no output bit can move.
+            if constexpr (!DENSE) {
+                if (prefetch) {
+                    #pragma unroll
+                    for (int h = 0; h < 2; ++h) {
+                        const uintptr_t tile = reinterpret_cast<uintptr_t>(tbase_h[h]);
+                        const int t64 = t64_h[h];
+                        for (int c = tid; c < p.K; c += PRODUCER_THREADS) {
+                            const bool lo = c < n_lo;
+                            const int rate = lo ? RL : RL + 1;
+                            const int64_t w0 = PM
+                                ? (int64_t)t64 * (p.tile_words / PIECES_PER_TILE) + (int64_t)c * 2 * RL
+                                : (lo ? (int64_t)c * 16 * RL : w_hi + (int64_t)(c - n_lo) * 16 * (RL + 1))
+                                  + 2 * rate * t64;
+                            const uintptr_t first = tile + 4 * w0;
+                            for (uintptr_t a = first & ~(uintptr_t)31; a < first + 8 * rate; a += 32)
+                                prefetch_l2(reinterpret_cast<const void*>(a));
+                        }
+                    }
+                }
+            }
             // The A row this thread stages (-1: a zero row past the superblock).
             // E4M3: threads 0 .. 2 * BMT - 1, two per row; value family: every
             // producer, four per row.
