@@ -451,9 +451,7 @@ def _checkpoint_scan(root, *, hash_files=False, stage=None):
                 raise ValueError(f"checkpoint entry must be a regular file or directory: {rel}")
             if prefix and name.endswith(_WEIGHT_SUFFIXES):
                 raise ValueError(f"nested checkpoint weight container: {rel}")
-            evidence = (name == "shipcard.json" or name.startswith(".shipcard.")
-                        or _CENSUS_EVIDENCE.fullmatch(rel))
-            if evidence and not (not prefix and name.endswith(".safetensors")):
+            if name == "shipcard.json" or (not prefix and _CENSUS_EVIDENCE.fullmatch(rel)):
                 continue
             stamp = stamps[rel] = _file_stamp(st)
             if stage is not None:
