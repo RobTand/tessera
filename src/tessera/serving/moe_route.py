@@ -69,7 +69,7 @@ ACTIVATION_CONTRACT = ROUTES[TESSERA_FP8]["activation_contract"]
 
 #: The payload family each window expert route's census expectation is read
 #: under, keyed by route: the contract's ``executes`` table and
-#: ``census.platform_expectation`` speak payload families.
+#: ``contract.platform_expectation`` speak payload families.
 _CENSUS_PAYLOAD_FAMILY = {TESSERA_FP8: "TESSERA_E4M3_K1", TESSERA_BF16: "TESSERA_BF16_K1"}
 
 
@@ -93,7 +93,7 @@ def census_expected(*, compiled: bool = False, platform=None,
                     family: str = TESSERA_FP8) -> dict:
     """Expected actual execution pair, not a serving-cell qualification."""
     from .scheme import launch_pairs, route_launches
-    from .census import platform_expectation
+    from .contract import platform_expectation
 
     del compiled
     if family not in _CENSUS_PAYLOAD_FAMILY:

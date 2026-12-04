@@ -3110,6 +3110,19 @@ def platform_execution_contract(family: str, platform: str, contract: Mapping[st
     return PLATFORM_BACKED, value
 
 
+def platform_expectation(family: str, platform, pairs: Mapping[str, Any]) -> dict:
+    """Remove launches with incompatible operands. An unbacked family has no launches."""
+    if platform is None:
+        return dict(pairs)
+    from ..e4m3_operands import decoder_matches_platform
+
+    state, _ = platform_execution_contract(family, platform)
+    if state == PLATFORM_UNBACKED:
+        return {regime: set() for regime in pairs}
+    return {regime: {pair for pair in options if decoder_matches_platform(pair[1], platform)}
+            for regime, options in pairs.items()}
+
+
 def platform_backs(family: str, platform: str,
                    contract: Mapping[str, Any] | None = None, *, activation_contract: str | None = None) -> bool:
     """Require positive backing for a nondefault operator. Preserve the legacy platform lookup."""
