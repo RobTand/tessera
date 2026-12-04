@@ -430,3 +430,26 @@ def test_a_junk_tile_is_refused(monkeypatch):
     monkeypatch.setenv("TESSERA_LUT_FUSED_TILE", "3")
     with pytest.raises(ValueError, match="powers of two"):
         lf._resolve_tile()
+
+
+@cuda
+@pytest.mark.parametrize("n", [128, 300, 1000, 65536])
+def test_default_blocks_tile_spills_nothing(n, monkeypatch):
+    """The default ``_blocks`` tile must compile with zero register spills across
+    every ``LANES`` width torch's reduction selects (32, 64, 128, 512)."""
+    import triton
+
+    monkeypatch.delenv("TESSERA_LUT_FUSED_TILE", raising=False)
+    s, w = _unit(n, "halves", seed=17)
+    dist = torch.ones_like(s)
+    vals = torch.linspace(0.1, 10.0, 80, device="cuda")
+    plan = lf._plan(s)
+    per, warps = lf._resolve_tile()
+    blk = torch.empty(80 * plan.blocks, dtype=torch.float32, device="cuda")
+    compiled = lf._kernels().blocks[(plan.blocks, triton.cdiv(80, per))](
+        s, w, dist, vals, blk, plan.n // 4, plan.tail, plan.step, plan.vectors, 80,
+        plan.blocks, LANES=plan.lanes, TRIALS=per, num_warps=warps, enable_fp_fusion=False,
+    )
+    assert compiled.n_spills == 0, (
+        f"n={n} (LANES={plan.lanes}) tile=({per},{warps}) spilled {compiled.n_spills} regs"
+    )
