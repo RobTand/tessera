@@ -9568,10 +9568,14 @@ and the campaign checker requires equality with both supplied file hashes.
 Before vLLM loads the model, the census captures the current PrismaQuant
 `model_sha` scope, the canonical `weight_content_sha256` over exact top-level
 safetensors bytes, and the raw `tessera_serving_manifest_sha256`. The census
-requires the manifest and at least one top-level shard. It refuses symlinks and
-nested weight containers. After both driven phases, it checks the file set,
-file stats and content digests again. It writes `checkpoint_identity` in
-`tessera.serving.route_census/2` only if the checkpoint passes this check.
+validates the manifest structure even with `--no-manifest-lanes`. It resolves
+the source path once and stages regular load files in a private hardlink
+directory on the same file system. It includes every top-level
+`.safetensors` file and refuses nested weight containers and symlink entries.
+vLLM loads from the staged path. After both driven phases, the census checks
+that view again and checks the resolved source for drift. It records the
+requested checkpoint path and removes the view on exit. It writes
+`checkpoint_identity` in `tessera.serving.route_census/2` only if the checks pass.
 The identity binds bytes to the census and the campaign still checks the
 tensor and wire layout.
 
@@ -9580,7 +9584,9 @@ running `experiments/tessera_plugin_served.sh` for a PrismaQuant ship gate.
 The container mounts that checkout read-only. The launcher sets
 `PQ_CHECKPOINT_LOAD` for vLLM after it verifies a load view on the same file
 system as the checkpoint. Run the ship-gate validation in the serving
-container while that view is live.
+container while that view is live. The wrapper labels the container with its
+owned load-view directory. It stops and waits for the container before it
+removes the directory, including when it reaps a stale container.
 The initial check permits genuinely unattested owners. `--require-attested`
 replays the same raw records against the **current** packaged contract and
 requires every planned owner of **each structure** covered in both phases,

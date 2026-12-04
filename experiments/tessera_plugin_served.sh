@@ -54,12 +54,16 @@ mkdir -p "$EXT" "$VLLM_CACHE" "$RUNS"
 MODEL_MOUNT="$(cd "$(dirname "$MODEL")" && pwd)"
 MODEL="$MODEL_MOUNT/$(basename "$MODEL")"
 checkpoint_load=()
+load_view=
+load_model=$MODEL
 if [[ -n ${PRISMAQUANT_ROOT:-} ]]; then
   pq_root="$(cd "$PRISMAQUANT_ROOT" && pwd)"
   if [[ ! -f "$pq_root/prismaquant/serve_checkpoint.py" ]]; then
     echo "PRISMAQUANT_ROOT must contain prismaquant/serve_checkpoint.py" >&2
     exit 2
   fi
+  load_model=$(realpath -e -- "$MODEL")
+  MODEL_MOUNT=$(dirname -- "$load_model")
   checkpoint_load=(-v "$pq_root:/work/prismaquant:ro")
 fi
 echo "serving $MODEL via the tessera plugin ($IMAGE, mode=$MODE, port=$PORT)"
@@ -69,19 +73,48 @@ echo "serving $MODEL via the tessera plugin ($IMAGE, mode=$MODE, port=$PORT)"
 runtime_image_require "$IMAGE" || exit 2
 # One serve at a time on this box: the GPU and host share one 128 GB pool.
 source "$(dirname "$0")/serve_lock.sh"; SERVE_LOCK_OWNER="$0 $ARM"; serve_lock_acquire
-reap_serve() {
-  if [[ -n ${PRISMAQUANT_ROOT:-} ]]; then
-    # Let serve_checkpoint remove its load view before Docker removes the container.
-    docker stop "$NAME" >/dev/null 2>&1 || true
+remove_load_view() {
+  local path=$1
+  [[ -n "$path" ]] || return 0
+  if [[ "$path" != /* || "${path##*/}" != ".tessera-load-view-$NAME."???????? || -L "$path" ]]; then
+    echo "refusing to remove unexpected checkpoint load view: $path" >&2
+    return 1
   fi
-  docker rm -f "$NAME" >/dev/null 2>&1
+  if ! rm -rf -- "$path" 2>/dev/null; then
+    # A killed root container can leave private directories owned by root.
+    docker run --rm --pull never --network none -v "$path:/load-view" \
+      --entrypoint /bin/bash "$IMAGE" -c 'find /load-view -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +' \
+      && rmdir -- "$path" || return 1
+  fi
+  [[ ! -e "$path" && ! -L "$path" ]]
 }
-trap 'reap_serve || true; serve_lock_release' EXIT
+reap_serve() {
+  local containers old_view
+  containers=$(docker ps -a --format '{{.Names}}') || return 1
+  if grep -Fxq -- "$NAME" <<< "$containers"; then
+    old_view=$(docker inspect --format '{{with index .Config.Labels "tessera.load-view"}}{{.}}{{end}}' "$NAME") || return 1
+    docker stop "$NAME" >/dev/null && docker wait "$NAME" >/dev/null || return 1
+    remove_load_view "$old_view" && docker rm "$NAME" >/dev/null || return 1
+  fi
+  remove_load_view "$load_view"
+}
+cleanup() {
+  local code=$?
+  if ! reap_serve; then
+    echo "failed to reap $NAME or remove its checkpoint load view" >&2
+    code=1
+  fi
+  serve_lock_release
+  exit "$code"
+}
+trap cleanup EXIT
 trap 'exit 143' TERM
 trap 'exit 130' INT
-# Reaping a stale container of my own happens INSIDE the lock: outside it, a
-# `docker rm -f` races a serve another worker is starting under the same GPU.
-reap_serve || true
+reap_serve
+if [[ -n ${PRISMAQUANT_ROOT:-} ]]; then
+  load_view=$(mktemp -d "$MODEL_MOUNT/.tessera-load-view-$NAME.XXXXXXXX")
+  checkpoint_load+=(--label "tessera.load-view=$load_view" -e "PQ_LOAD_VIEW_DIR=$load_view")
+fi
 # ONE compile cache across every arm, deliberately: resident-after-streamed in
 # one cache is the regression test for the compile-cache identity key (the mode
 # is folded into additional_config by tessera.serving.compile_identity).
@@ -103,13 +136,14 @@ pip install --no-deps --no-build-isolation -q -e /work 2>&1 | tail -2
 python3 -c "import importlib.metadata as m; print(\"[plugin] vllm.general_plugins:\", [e.name for e in m.entry_points(group=\"vllm.general_plugins\")])"
 unset PQ_CHECKPOINT_LOAD
 if [[ "$1" = verified ]]; then
+  chown "$(id -u)" -- "$PQ_LOAD_VIEW_DIR" || exit 1
   export PYTHONPATH="/work/prismaquant${PYTHONPATH:+:$PYTHONPATH}"
   launch=(python3 -m prismaquant.serve_checkpoint)
 else
   launch=(vllm serve)
 fi
 shift
-exec "${launch[@]}" "$@" --gpu-memory-utilization "${TESSERA_GPU_MEM_UTIL:-0.85}"' tessera-serve "${PRISMAQUANT_ROOT:+verified}" "$MODEL" \
+exec "${launch[@]}" "$@" --gpu-memory-utilization "${TESSERA_GPU_MEM_UTIL:-0.85}"' tessera-serve "${PRISMAQUANT_ROOT:+verified}" "$load_model" \
   --served-model-name kl-target --host 0.0.0.0 --port 8000 \
   --max-model-len 4096 --max-num-seqs 8 \
   --max-logprobs "${TESSERA_KL_TOPK:-1024}" ${EAGER_FLAG:+$EAGER_FLAG} --trust-remote-code >/dev/null

@@ -50,18 +50,34 @@ def test_plugin_wrapper_launches_vllm_with_checkpoint_binding_when_configured(tm
         "docker": r'''
 import json, os, pathlib, subprocess, sys
 args = sys.argv[1:]
-with pathlib.Path(os.environ["LAUNCH"]).with_suffix(".events").open("a") as stream:
+capture = pathlib.Path(os.environ["LAUNCH"])
+state = capture.with_suffix(".container")
+with capture.with_suffix(".events").open("a") as stream:
     print(args[0], file=stream)
 if args[:2] == ["image", "inspect"]:
     print("sha256:" + "0" * 64 + "\t" + json.dumps([os.environ["IMAGE"]]))
+elif args[0] == "ps" and "-a" in args:
+    if state.exists():
+        print("tessera-plugin-serve-stub")
+elif args[0] == "inspect":
+    print(state.read_text())
+elif args[0] == "stop":
+    state.with_suffix(".stopped").touch()
+elif args[0] == "wait":
+    assert state.with_suffix(".stopped").exists()
+    print(137)
+elif args[0] == "rm":
+    state.unlink(missing_ok=True)
+    state.with_suffix(".stopped").unlink(missing_ok=True)
 elif args[0] == "run":
+    state.touch()
     env = os.environ.copy()
     for i, arg in enumerate(args[:-1]):
         if arg == "-e":
             key, _, val = args[i + 1].partition("=")
             if _:
                 env[key] = val
-    capture = pathlib.Path(os.environ["LAUNCH"])
+    state.write_text(env.get("PQ_LOAD_VIEW_DIR", ""))
     capture.with_suffix(".json").write_text(json.dumps(args))
     sys.exit(subprocess.run(["bash", *args[args.index("-c"):]], env=env).returncode)
 ''',
@@ -70,6 +86,10 @@ import json, os, pathlib, sys
 args = sys.argv[1:]
 if args[:2] == ["-m", "prismaquant.serve_checkpoint"]:
     os.environ["PQ_CHECKPOINT_LOAD"] = "stub-engine-binding"
+    if "PQ_LOAD_VIEW_DIR" in os.environ:
+        view = pathlib.Path(os.environ["PQ_LOAD_VIEW_DIR"]) / ".pq-load-view-killed"
+        view.mkdir()
+        (view / "weight").write_bytes(b"linked")
     os.execvp("vllm", ["vllm", "serve", *args[2:]])
 ''',
         "vllm": r'''
@@ -95,6 +115,9 @@ pathlib.Path(os.environ["LAUNCH"]).write_text(json.dumps(
     env.pop("PRISMAQUANT_ROOT", None)
     if with_prismaquant:
         env["PRISMAQUANT_ROOT"] = str(pq)
+    stale = tmp_path / ".tessera-load-view-tessera-plugin-serve-stub.old12345"
+    (stale / ".pq-load-view-stale").mkdir(parents=True)
+    (tmp_path / "launch.container").write_text(str(stale))
     wrapper = ROOT / "experiments" / "tessera_plugin_served.sh"
     subprocess.run(["bash", "-n", wrapper], check=True)
     result = subprocess.run(["bash", wrapper, model, "stub"], env=env, text=True,
@@ -106,7 +129,13 @@ pathlib.Path(os.environ["LAUNCH"]).write_text(json.dumps(
     assert argv[argv.index("--served-model-name") + 1] == "kl-target"
     if with_prismaquant:
         assert f"{pq}:/work/prismaquant:ro" in json.loads((tmp_path / "launch.json").read_text())
-        events = (tmp_path / "launch.events").read_text().splitlines()
-        shutdown = events[events.index("run") + 1:]
-        assert "stop" in shutdown
-        assert shutdown.index("stop") < shutdown.index("rm")
+    events = (tmp_path / "launch.events").read_text().splitlines()
+    startup, shutdown = events[:events.index("run")], events[events.index("run") + 1:]
+    for phase in (startup, shutdown):
+        assert "stop" in phase and "wait" in phase and "rm" in phase, phase
+        assert phase.index("stop") < phase.index("wait") < phase.index("rm")
+    assert not stale.exists()
+    if with_prismaquant:
+        run = json.loads((tmp_path / "launch.json").read_text())
+        view = next(arg.split("=", 1)[1] for arg in run if arg.startswith("PQ_LOAD_VIEW_DIR="))
+        assert not Path(view).exists()
