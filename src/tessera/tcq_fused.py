@@ -402,7 +402,7 @@ def _resolve_int(name: str, default: int) -> int:
 
 
 def viterbi_columns_fused(targets: torch.Tensor, weights: "torch.Tensor | None",
-                          forest, code, completion: int, span: int):
+                          forest, code, completion: int, span: int, want_sse: bool = True):
     """The fused CUDA path behind ``encode.viterbi_columns``.
 
     Same arguments, same returns -- ``(anchor_index[steps, cols],
@@ -425,7 +425,7 @@ def viterbi_columns_fused(targets: torch.Tensor, weights: "torch.Tensor | None",
         # empty ``[steps, cols]`` and its sse sums the pinned start's zeros
         # (or nothing), exactly ``0.0``.  Launching nothing answers the same.
         empty = torch.empty(steps, cols, dtype=torch.long, device=device)
-        return empty, torch.empty_like(empty), 0.0
+        return empty, torch.empty_like(empty), (0.0 if want_sse else None)
 
     tabs = _tables(forest, completion, code, device)
     states = code.states
@@ -479,4 +479,4 @@ def viterbi_columns_fused(targets: torch.Tensor, weights: "torch.Tensor | None",
         SHIFT=points.bit_length() - 1, BC=tbc,
         num_warps=twarps, enable_fp_fusion=False,
     )
-    return anchors, bits, float(cost.gather(1, end.unsqueeze(1)).sum())
+    return anchors, bits, float(cost.gather(1, end.unsqueeze(1)).sum()) if want_sse else None

@@ -110,6 +110,10 @@ def test_dispatch_and_the_all_dead_unit():
     assert bytes_.numel() == 16
     assert int(bytes_[0]) == E4M3_NORMAL_BYTES[0]
 
+    empty_b, empty_t = _fit_lut(torch.empty(0), torch.empty(0), 1.0)
+    assert empty_b.numel() == 16 and empty_t.numel() == 16
+    assert int(empty_b[0]) == E4M3_NORMAL_BYTES[0]
+
 
 def test_a_degenerate_bracket_still_returns_sixteen_entries():
     """Targets spanning less than the table's width: the bracket widens.
