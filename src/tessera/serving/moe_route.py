@@ -692,13 +692,14 @@ def _selected_bf16_apply(x, selected, weights, ids, expert_map, *, layer, prefix
 
 
 def _require_regdirect_device(device, prefix):
+    from ..regdirect_launch import REGDIRECT_T2_PLATFORM
     from ..routed_fused import regdirect_library_for
     from .backend import probed_platform_token
 
     try:
         token = probed_platform_token(device)
     except (RuntimeError, AssertionError, ValueError) as exc:
-        raise ValueError(f"{prefix}: {FP8_T2} requires NVIDIA sm_121, got {device}") from exc
+        raise ValueError(f"{prefix}: {FP8_T2} requires NVIDIA {REGDIRECT_T2_PLATFORM}, got {device}") from exc
     regdirect_library_for(token, prefix)
 
 
