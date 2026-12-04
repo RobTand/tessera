@@ -43,6 +43,9 @@ FAMILIES = [
     # and R5 columns inside every LDLQ block, so each span's two rate calls run
     # as one group on separate streams (``encode._run_group``).
     ("BF16_K1@1088", BF16_GRID, 1088),
+    # Half-integer Bresenham mix (step-2 arithmetic progression per LDLQ block:
+    # R3 on even columns, R4 on odd columns) exercises strided slice views.
+    ("E4M3_K1@896", E4M3_GRID, 896),
 ]
 assert FAMILIES[2][2] == tcq_cap_q256(K2)
 assert wire_recipe(K2, 896).body is BodyKind.TCQ
@@ -212,3 +215,57 @@ def test_a_shared_setting_missing_from_one_mapping_is_refused(
     with pytest.raises(GrammarError, match=key):
         encode_linears([torch.empty(64, 256)] * 2, grid=E4M3_GRID, q256=1024,
                        per_unit=mappings)
+
+
+def test_constant_stride_slice_recognises_arithmetic_progressions():
+    """Uniform runs (step 1) and strided Bresenham mixes (step >= 2) map to
+    slices; irregular column sets return ``None`` and keep tensor indexing."""
+    from tessera.encode import _constant_stride_slice
+
+    assert _constant_stride_slice([]) == slice(0, 0)
+    assert _constant_stride_slice([7]) == slice(7, 8)
+    assert _constant_stride_slice([32, 33, 34, 35]) == slice(32, 36, 1)
+    assert _constant_stride_slice([0, 2, 4, 6]) == slice(0, 7, 2)
+    assert _constant_stride_slice([1, 3, 5, 7]) == slice(1, 8, 2)
+    assert _constant_stride_slice([0, 4, 8, 12]) == slice(0, 13, 4)
+    assert _constant_stride_slice([0, 1, 3]) is None
+    assert _constant_stride_slice([5, 3, 1]) is None
+    # Verify exact index equality against Python range slicing on a 64-col span.
+    cols = list(range(64))
+    for seq in ([0, 2, 4, 6, 8], [1, 3, 5, 7, 9], [16, 17, 18, 19], [3, 7, 11, 15]):
+        slc = _constant_stride_slice(seq)
+        assert slc is not None and cols[slc] == seq
+
+
+@cuda
+def test_batched_bad_ldl_diagonal_still_refused():
+    """Batched LDL diagonal validation must still refuse a batch where any
+    unit carries a non-identity diagonal block."""
+    from tessera.manifest import ScalePlaneKind
+
+    kw = dict(body=BodyKind.WINDOW, window_bits=10, span=1,
+              scale_plane=ScalePlaneKind.CHANNEL, trellis_weighting="scale",
+              scale_refit=1, ldl_block=32)
+    rates = (4,) * COLS
+    a, b = _weights(11), _weights(12)
+    good = torch.eye(COLS, device="cuda")
+    bad = good.clone()
+    bad[1, 0] = 0.5
+    with pytest.raises(GrammarError, match="diagonal blocks are not the identity"):
+        encode_units([a, b], E4M3_GRID, rates, DEFAULT_CODE, ldl=[good, bad], **kw)
+
+
+def test_batched_rank1_weight_with_ldl_keeps_grammar_error_precedence():
+    """Batched LDL validation must not index ``weights[0].shape[1]`` before
+    the named weight-rank GrammarError runs."""
+    from tessera.manifest import ScalePlaneKind
+
+    w = torch.zeros(16)
+    eye = torch.eye(16)
+    with pytest.raises(GrammarError, match="2-D"):
+        encode_units(
+            [w, w], E4M3_GRID, (4,) * 16, DEFAULT_CODE,
+            body=BodyKind.WINDOW, window_bits=6, span=1,
+            scale_plane=ScalePlaneKind.CHANNEL, ldl=[eye, eye], ldl_block=8,
+            scale_refit=0,
+        )
