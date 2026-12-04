@@ -522,17 +522,23 @@ def census_model(checkpoint_tmp_path):
     return model
 
 
-@pytest.mark.parametrize("direct", [True, False], ids=["mountpoint", "descendant"])
-def test_census_loads_read_only_checkpoint_in_place(census_model, tmp_path, monkeypatch, direct):
+def _mock_read_only_mount(monkeypatch, mountpoint, *, ismount):
+    from io import BytesIO
     from types import SimpleNamespace
     from tessera import checkpoint_identity
 
-    mountpoint = census_model if direct else census_model.parent
-    mountinfo = tmp_path / "mountinfo"
-    mountinfo.write_text(f"100 1 0:42 / {mountpoint} ro - tmpfs tmpfs rw\n")
-    monkeypatch.setattr(checkpoint_identity, "open", lambda *_args: mountinfo.open("rb"), raising=False)
+    mountinfo = f"100 1 0:42 / {mountpoint} ro - tmpfs tmpfs rw\n".encode()
+    monkeypatch.setattr(checkpoint_identity, "open", lambda *_args: BytesIO(mountinfo), raising=False)
     monkeypatch.setattr(os, "fstatvfs", lambda _fd: SimpleNamespace(f_flag=os.ST_RDONLY))
-    monkeypatch.setattr(os.path, "ismount", lambda _path: False)
+    monkeypatch.setattr(os.path, "ismount", lambda _path: ismount)
+
+
+@pytest.mark.parametrize("direct", [True, False], ids=["mountpoint", "descendant"])
+def test_census_loads_read_only_checkpoint_in_place(census_model, monkeypatch, direct):
+    from tessera import checkpoint_identity
+
+    mountpoint = census_model if direct else census_model.parent
+    _mock_read_only_mount(monkeypatch, mountpoint, ismount=not direct)
     monkeypatch.setenv("TESSERA_CENSUS_LOAD_VIEW_DIR", str(census_model.parent / "missing"))
     if direct:
         with checkpoint_identity.open_census_checkpoint(census_model) as (view, _, _, _, verify):
@@ -549,7 +555,6 @@ def test_census_loads_read_only_checkpoint_in_place(census_model, tmp_path, monk
     ("quant_config.json", 128), ("weight_content_manifest.json", 128),
 ])
 def test_census_refuses_oversized_metadata(census_model, monkeypatch, name, limit_mib):
-    from types import SimpleNamespace
     from tessera.checkpoint_identity import checkpoint_sidecar_bytes, open_census_checkpoint
 
     with (census_model / name).open("wb") as handle:
@@ -559,20 +564,17 @@ def test_census_refuses_oversized_metadata(census_model, monkeypatch, name, limi
         if name in {"config.json", "tessera_serving_manifest.json"}:
             checkpoint_sidecar_bytes(census_model)
         else:
-            monkeypatch.setattr(os, "fstatvfs", lambda _fd: SimpleNamespace(f_flag=os.ST_RDONLY))
-            monkeypatch.setattr(os.path, "ismount", lambda path: Path(path) == census_model)
+            _mock_read_only_mount(monkeypatch, census_model, ismount=True)
             with open_census_checkpoint(census_model):
                 pytest.fail("census accepted oversized metadata")
 
 
 @pytest.mark.parametrize("read_only", [False, True])
 def test_census_refuses_restored_source_write(census_model, monkeypatch, read_only):
-    from types import SimpleNamespace
     from tessera.checkpoint_identity import open_census_checkpoint
 
     if read_only:
-        monkeypatch.setattr(os, "fstatvfs", lambda _fd: SimpleNamespace(f_flag=os.ST_RDONLY))
-        monkeypatch.setattr(os.path, "ismount", lambda path: Path(path) == census_model)
+        _mock_read_only_mount(monkeypatch, census_model, ismount=True)
     weight = census_model / "w.safetensors"
     with open_census_checkpoint(census_model) as (view, _, _, _, verify):
         before = weight.stat()
