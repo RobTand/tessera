@@ -12153,7 +12153,8 @@ The source shape must match the config's vocabulary and hidden sizes.
 `head_geometry` checks the family and rejects vocabulary padding.
 The exporter checks that the vocabulary divides evenly across TP ranks.
 It applies the reader's shape rules to the rank-local rows and full hidden width before encoding.
-The dense recipe, lane, and target-platform checks apply to each selected head.
+The dense recipe, lane, target-platform, and activation checks apply to each selected head.
+`--allow-unserveable` cannot override these checks for a head.
 Decoder `--layers` limits apply independently of the head selection.
 An omitted head or a plan entry of `"BF16"` or `"PASSTHROUGH"` keeps the source weight.
 A T16 stock twin writes the decoded BF16 weight under the source key.
