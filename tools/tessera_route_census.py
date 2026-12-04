@@ -1276,7 +1276,8 @@ def engine_backend_kwargs(args):
     command line written before these arguments builds the engine it always
     did.
     """
-    kwargs = {}
+    kwargs = {key: getattr(args, key) for key in ("tokenizer", "tokenizer_mode", "engram_config")
+              if getattr(args, key) is not None}
     if args.attention_backend:
         kwargs["attention_backend"] = args.attention_backend
     if args.kv_cache_dtype:
@@ -1708,6 +1709,10 @@ def parse_args(argv=None, env=None):
     ap.add_argument("--kv-cache-dtype", default=None, metavar="DTYPE",
                     help="vLLM's kv_cache_dtype engine argument, passed unchanged (the GLM53 "
                          "NoPE backend accepts only fp8_ds_mla); unset leaves vLLM's default")
+    ap.add_argument("--tokenizer", help="Tokenizer path or repository for the serving engine.")
+    ap.add_argument("--tokenizer-mode", help="Tokenizer mode for the serving engine.")
+    ap.add_argument("--engram-config", type=_json_object, metavar="JSON",
+                    help="Engram configuration object for the serving engine.")
     ap.add_argument("--moe-backend", default=None, metavar="NAME",
                     help="vLLM's moe_backend engine argument, passed unchanged; unset leaves "
                          "vLLM's choice")

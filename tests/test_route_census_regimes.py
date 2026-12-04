@@ -542,3 +542,26 @@ def test_rank_census_checks_both_routed_groups_against_the_checkpoint():
     problems = routed_group_problems(record, scheme, 2)
     assert any("w2" in problem for problem in problems)
     assert any("w13" in problem for problem in problems)
+
+
+def test_qwen4_tokenizer_and_engram_reach_the_engine(capsys):
+    from tessera.serving.runtime_image import container_env, resolve
+
+    image = "test/qwen4@sha256:" + "1" * 64
+    env = container_env(resolve(image, inspector=lambda _: {
+        "present": True, "local_id": "sha256:" + "2" * 64, "repo_digests": [image],
+    }))
+    census = _tool()
+    argv = ["/model", "/out.json", "--runtime-image", image, "--tokenizer",
+            "/model/tokenizer-compat", "--tokenizer-mode", "hf", "--engram-config"]
+    args = census.parse_args([*argv, '{"disk_offload":true}'], env=env)
+    assert census.engine_backend_kwargs(args) == {
+        "tokenizer": "/model/tokenizer-compat", "tokenizer_mode": "hf",
+        "engram_config": {"disk_offload": True},
+    }
+    for value, message in [("null", "must be a JSON object"), ("[]", "must be a JSON object"),
+                           ("{", "not valid JSON")]:
+        with pytest.raises(SystemExit) as error:
+            census.parse_args([*argv, value], env=env)
+        assert error.value.code == 2
+        assert f"--engram-config: {message}" in capsys.readouterr().err
