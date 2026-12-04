@@ -2871,11 +2871,12 @@ def _main(resources):
     gate_overrides: list = []
     research_gate_records: list = []
     required_lanes = list(dict.fromkeys(args.require_lane or ()))
+    contract = load_serving_contract()
+    serves_on = priced_platforms(args.target_platform, contract)
     check_recipe(default_grid, args.q256,
                  allow_unserveable=args.allow_unserveable, overrides=gate_overrides,
-                 platforms=priced_platforms(args.target_platform))
+                 platforms=serves_on)
     check_lanes(required_lanes, default_grid, args.q256)
-    _pricing_backend(args.target_platform)
     _check_target_platform_backing(
         args.target_platform, family_for(default_grid), "default",
         allow_unserveable=args.allow_unserveable, overrides=gate_overrides,
@@ -2974,7 +2975,7 @@ def _main(resources):
                 check_recipe(g, int(spec["q256"]), where=name, structure=structure,
                              allow_unserveable=args.allow_unserveable and name != GLM_HEAD,
                              overrides=gate_overrides,
-                             platforms=priced_platforms(args.target_platform),
+                             platforms=serves_on,
                              research_selected=(research_execution.config
                                                 if research_execution is not None else None),
                              research_records=research_gate_records)
@@ -3083,7 +3084,7 @@ def _main(resources):
                 rung = expert_unit_q256(record, unit)
                 check_recipe(grid, rung, where=unit["tensor"], structure=STRUCTURE_ROUTED_MOE,
                              allow_unserveable=args.allow_unserveable, overrides=gate_overrides,
-                             platforms=priced_platforms(args.target_platform),
+                             platforms=serves_on,
                              research_selected=(research_execution.config
                                                 if research_execution is not None else None),
                              research_records=research_gate_records)
@@ -3424,9 +3425,6 @@ def _main(resources):
     if sliced_modules:
         print(f"  {len(sliced_modules)} merged module(s) use row-sliced roles for the attested output partitions", flush=True)
 
-    contract = load_serving_contract()
-    # Only the platforms this export prices for, so another backend's operator cannot admit it.
-    serves_on = priced_platforms(args.target_platform, contract)
     backend = _pricing_backend(args.target_platform)
     admitted = {(family, operator)
                 for key in serves_on

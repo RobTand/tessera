@@ -89,6 +89,7 @@ def test_duplicate_scopes_refuse_instead_of_silently_deduplicating():
     ("q256", True), ("q256", 0), ("q256", 896.0),
     ("tp_degree", -1), ("execution_mode", "invented"),
     ("mode", "invented"), ("requested_platform", ""),
+    ("requested_platform", "sm121"), ("requested_platform", "gfx1201:xnack-"),
     ("route", "invented"), ("grid", "invented"),
 ])
 def test_invalid_selectors_refuse_by_field(field, value):
@@ -150,3 +151,12 @@ def test_cli_invalid_request_does_not_overwrite_output(tmp_path):
     assert result.returncode == 2
     assert "q256" in result.stderr
     assert output.read_text() == "sentinel"
+
+def test_plan_respects_vendor_and_backing():
+    platforms = ("sm_90", "gfx1201", "gfx1151")
+    rows = planner().build_census_plan(request(requested_platform=p) for p in platforms)["rows"]
+    pairs = {row["scope"]["requested_platform"]: row["admissible_launch_pairs"] for row in rows}
+    assert all(row["qualification"] == "not_measured" for row in rows)
+    assert pairs["sm_90"] and pairs["gfx1201"]
+    assert all("rdna" in decoder for _, decoder in pairs["gfx1201"])
+    assert pairs["gfx1151"] == []

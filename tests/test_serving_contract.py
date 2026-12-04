@@ -735,14 +735,33 @@ def test_each_cell_executes_the_contract_its_route_module_exposes(contract):
         "TESSERA_E4M3_K1": fp8_route.ACTIVATION_CONTRACT,
         "TESSERA_BF16_K1": bf16_route.ACTIVATION_CONTRACT,
     }
-    from tessera.serving.dispatch_spec import ROUTE_LAUNCHES
-    declared = {(r["symbol"], r["decoder"]): r["activation_contract"]
-                for rows in ROUTE_LAUNCHES.values() for r in rows}
+    from tessera.serving.contract import _FAMILY_TO_ROUTE
+    from tessera.serving.scheme import ROUTES
+
+    assert by_family == {family: ROUTES[route]["activation_contract"] for family, route in _FAMILY_TO_ROUTE.items()}
     for cell in contract["lane_eligibility"]["cells"]:
-        # The route's own constant, or the operator the launches it names declare (v82 T2 cells).
-        if cell["activation_contract"] != by_family[cell["family"]]:
-            assert {declared.get((e["symbol"], e["decoder"])) for e in cell["executes"]} == {
-                cell["activation_contract"]}, cell["id"]
+        _check_cell_launch_operator(cell)
+
+
+def _check_cell_launch_operator(cell):
+    from tessera.serving.contract import _FAMILY_TO_ROUTE
+    from tessera.serving.dispatch_spec import HISTORICAL_QUALIFIED_LAUNCHES, ROUTES, ROUTE_LAUNCHES
+
+    route = _FAMILY_TO_ROUTE[cell["family"]]
+    launches = (*ROUTE_LAUNCHES[route], *HISTORICAL_QUALIFIED_LAUNCHES.get(route, ()))
+    allowed = {(row["symbol"], row["decoder"]) for row in launches
+               if row.get("activation_contract", ROUTES[route]["activation_contract"]) == cell["activation_contract"]}
+    assert all((entry["symbol"], entry["decoder"]) in allowed for entry in cell["executes"]), cell["id"]
+
+
+def test_family_default_cell_refuses_a_two_term_launch(contract):
+    cells = contract["lane_eligibility"]["cells"]
+    t2 = next(c for c in cells if c["platform"] == "gfx1201" and c["activation_contract"] == "e4m3_per_row_unfloored_t2")
+    t1 = next(c for c in cells if c["platform"] == t2["platform"] and c["family"] == t2["family"]
+              and c["structure"] == t2["structure"] and c["activation_contract"] == "fp8_per_token_dynamic")
+    _check_cell_launch_operator(t1)
+    with pytest.raises(AssertionError, match=t1["id"]):
+        _check_cell_launch_operator(dict(t1, executes=t2["executes"]))
 
 
 def test_the_launch_table_is_spelled_in_the_vocabulary_the_serve_stamps():
@@ -1791,16 +1810,6 @@ def test_every_published_family_states_the_a_side_a_gate_can_read():
     # The one this test exists for: an A side published as a value, whatever the
     # attestation state beside it happens to be.
     assert rows["TESSERA_BF16_K1"]["activation_contract"] == "bf16_unquantized"
-    # A cell on the row's own operator reads the row; a non-default operator (the
-    # gfx1201 T2 cells, v82) is the one each launch it names declares in the launch table.
-    from tessera.serving.dispatch_spec import ROUTE_LAUNCHES
-    declared = {(r["symbol"], r["decoder"]): r["activation_contract"]
-                for rows_ in ROUTE_LAUNCHES.values() for r in rows_}
-    for cell in contract["lane_eligibility"]["cells"]:
-        if cell["activation_contract"] == rows[cell["family"]]["activation_contract"]:
-            continue
-        assert {declared[(e["symbol"], e["decoder"])] for e in cell["executes"]} == {
-            cell["activation_contract"]}, f"{cell['id']} executes a different A side from its launches"
 
 
 def test_a_row_whose_a_side_disagrees_with_its_route_is_refused():
