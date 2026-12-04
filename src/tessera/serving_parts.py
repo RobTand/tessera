@@ -856,7 +856,8 @@ def _prove_head_container(shard, scheme, module, target):
     shared = {"family": scheme["family"], "grid": meta.grid.name, "q256": scheme["q256"],
               "rows": meta.rows, "cols": meta.columns, "wire_bytes": meta.terminal.exact_bytes}
     for scope, record, expected in (
-        ("module", module, {**shared, "container_bytes": len(blob)}),
+        ("module", {"structure": "dense", **module},
+         {**shared, "structure": scheme.get("structure", "dense"), "container_bytes": len(blob)}),
         ("role", roles[0], {**shared, "role": name, "blob_bytes": wire.blob_len,
                             "padding_rows": 0, "row_offset": 0, "source_rows": meta.rows}),
     ):

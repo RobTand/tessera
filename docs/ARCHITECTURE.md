@@ -12154,6 +12154,7 @@ At validation and merge, the sealed plan must select the emitted grid and rung u
 The source key must map to the offered head's ".weight" parameter.
 Part validation and merge use the compact runtime reader to check the head scheme against the written container.
 They check the ordered roles, geometry, and byte counts against the manifest before creating the merge directory.
+The manifest must declare a dense head. If it omits `structure`, validation uses `dense`.
 The head scheme must also match the sealed selection and manifest role for the grid, rung, family, and activation contract.
 Routed expert roles can use `source_tensor` to name the packed source tensor.
 The source shape must match the config's vocabulary and hidden sizes.
