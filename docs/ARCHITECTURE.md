@@ -10132,7 +10132,8 @@ The scorer projects all scored rows together. Each target's FP32 logprob
 must agree with vLLM's prompt logprob. The scorer projects the final row
 alone and requires agreement with the greedy sampler.
 A `tessera.served-kl/1` receipt records both checks,
-the observed routes, the resident byte audit, and the number of scored windows.
+the observed routes, the resident byte audit, the student weight shard hashes,
+and the number of scored windows.
 
 `kl_tool.py dump` has two regimes and they are two metrics. `--regime
 prefill` is the default and is every served number this repo quoted before

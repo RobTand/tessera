@@ -5,13 +5,14 @@ import hashlib
 import io
 import json
 import math
+from pathlib import Path
 import statistics
 
 import numpy as np
 from safetensors.torch import load
 import torch
 
-from tessera.checkpoint_identity import unique_json_pairs
+from tessera.checkpoint_identity import sha256_file, unique_json_pairs
 
 
 def require(condition, field):
@@ -22,6 +23,17 @@ def require(condition, field):
 def json_identity(path):
     data = path.read_bytes()
     return json.loads(data, object_pairs_hook=unique_json_pairs), hashlib.sha256(data).hexdigest()
+
+
+def weight_shards(checkpoint):
+    index = checkpoint / "model.safetensors.index.json"
+    names = {"model.safetensors"}
+    if index.is_file():
+        manifest, _ = json_identity(index)
+        names = set(manifest["weight_map"].values())
+        require(names and all(isinstance(n, str) and Path(n).name == n and n.endswith(".safetensors")
+                              for n in names), "invalid checkpoint weight shard names")
+    return {name: sha256_file(checkpoint / name) for name in sorted(names)}
 
 
 def check_teacher(teacher):

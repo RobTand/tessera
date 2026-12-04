@@ -114,6 +114,12 @@ def run_window(tmp_path, fault="", *, explicit=False, limit=1, engine=None):
         "teacher_logits_index_sha256": digest(manifest), "gate_ids_sha256": digest(gate)}))
     checkpoint = tmp_path / "checkpoint"
     checkpoint.mkdir()
+    shards = ["a.safetensors", "b.safetensors"] if explicit else ["model.safetensors"]
+    for i, name in enumerate(shards):
+        save_file({str(i): torch.tensor([i])}, checkpoint / name)
+    if explicit:
+        (checkpoint / "model.safetensors.index.json").write_text(json.dumps({
+            "weight_map": {str(i): name for i, name in enumerate(shards)}}))
     (checkpoint / "config.json").write_text(json.dumps({"vocab_size": 3 if fault == "partial vocab" else 2}))
     entries = {"linear": {"resident_bytes_resident_mode": 4},
                "experts": {"structure": "routed_moe", "resident_bytes_resident_mode": 4}}
@@ -140,6 +146,8 @@ def test_receipt(tmp_path, explicit):
     assert receipt["status"] == "pass" and receipt["schema"] == "tessera.served-kl/1"
     assert receipt["gate_ids"]["scored_positions"] == receipt["positions"] == 2
     assert receipt["teacher"]["model"] == "bf16-teacher"
+    names = ("a.safetensors", "b.safetensors") if explicit else ("model.safetensors",)
+    assert receipt["checkpoint"]["weight_shards"] == {n: digest(tmp_path / "checkpoint" / n) for n in names}
     assert len(receipt["teacher"]["windows"]) == 2
     assert receipt["ppl"] == pytest.approx(math.sqrt(8))
     assert receipt["top1_agreement"] == .5

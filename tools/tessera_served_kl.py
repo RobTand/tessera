@@ -103,7 +103,7 @@ def score(args, llm, model, sampling, runtime):
     config, config_sha = kl.json_identity(args.checkpoint / "config.json")
     kl.require(config["vocab_size"] == teacher["vocab_size"], "checkpoint and teacher vocab_size differ")
     checkpoint = {"dir": str(args.checkpoint), "config_sha256": config_sha,
-                  "manifest_sha256": manifest_sha}
+                  "manifest_sha256": manifest_sha, "weight_shards": kl.weight_shards(args.checkpoint)}
     modules = live_modules(model, manifest)
     routes = {structure: {key: set() for key in ("symbols", "decoders", "platforms", "states")}
               for structure in ("dense", "routed_moe")}
