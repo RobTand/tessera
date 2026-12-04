@@ -3463,12 +3463,21 @@ def _main(resources):
                       for stack, record in stack_plan.items())
     for target, (route, operator) in selections.items():
         family = PAYLOAD_FAMILY_BY_ROUTE[route]
+        if target in head_modules:
+            platform = args.target_platform
+            q256 = plan[modules[target][0]][1]
+            entry = format_entry(family, contract)
+            if any(cell_activation_contract(cell) == operator
+                   and (platform is None or (cell["platform"] == platform and cell_covers_rung(cell, q256, entry)))
+                   for cell in attested_cells(family, STRUCTURE_DENSE, contract)):
+                continue
+            scope = f" on {platform}" if platform is not None else ""
+            raise SystemExit(f"{target}: no qualified dense cell{scope} in runtime_contract.json admits "
+                             f"activation_contract {operator!r} for {family} at q256={q256}")
         if (family, operator) in admitted:
             continue
         refusal = (f"{target}: no platform in runtime_contract.json admits "
                    f"activation_contract {operator!r} for {family}")
-        if target in head_modules:
-            raise SystemExit(refusal)
         if not args.allow_unserveable:
             raise SystemExit(f"{refusal}. Pass --allow-unserveable to record this override.")
         gate_overrides.append({"target": target, "activation_contract": operator, "refusal": refusal})
