@@ -274,7 +274,7 @@ def test_cli_fingerprints_inputs_and_preserves_existing_receipts(tmp_path, refus
 
 
 @pytest.mark.parametrize("change", [
-    None, "shard", "manifest", "missing", "empty", "nested", "symlink", "redirect",
+    None, "shard", "manifest", "missing", "empty", "nested", "shard_directory", "symlink", "redirect",
 ])
 def test_census_seals_checkpoint_at_engine_load(tmp_path, monkeypatch, change):
     from types import SimpleNamespace
@@ -309,6 +309,8 @@ def test_census_seals_checkpoint_at_engine_load(tmp_path, monkeypatch, change):
         (model / "tokenizer" / shard).write_bytes(b"weight-A")
     elif change != "empty":
         (model / shard).write_bytes(b"weight-A")
+    if change == "shard_directory":
+        (model / "other.safetensors").mkdir()
     if change == "redirect":
         monkeypatch.setenv("VLLM_MODEL_REDIRECT_PATH", str(tmp_path / "other"))
     if change == "missing":
@@ -361,7 +363,7 @@ def test_census_seals_checkpoint_at_engine_load(tmp_path, monkeypatch, change):
         with pytest.raises((ValueError, OSError), match={
             "shard": "changed", "manifest": "changed", "missing": "tessera_serving_manifest",
             "empty": "safetensors", "nested": "nested", "symlink": "regular file",
-            "redirect": "VLLM_MODEL_REDIRECT_PATH",
+            "redirect": "VLLM_MODEL_REDIRECT_PATH", "shard_directory": "other.safetensors",
         }[change]):
             census.main()
         assert not output.exists()

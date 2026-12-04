@@ -433,7 +433,10 @@ def _checkpoint_scan(root, *, hash_files):
             if not prefix and suffix != name and suffix.isalnum() and suffix[-1].isdigit():
                 raise ValueError(f"incomplete shipcard publication: {rel}")
             st = os.stat(name, dir_fd=fd, follow_symlinks=False)
-            if stat.S_ISDIR(st.st_mode):
+            top_level_file = not prefix and (
+                name in {"quant_config.json", _WEIGHT_MANIFEST} or name.endswith((".safetensors", ".pqcb"))
+            )
+            if stat.S_ISDIR(st.st_mode) and not top_level_file:
                 child = os.open(name, dir_flags, dir_fd=fd)
                 try:
                     visit(child, rel + "/")
