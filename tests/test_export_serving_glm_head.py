@@ -357,6 +357,34 @@ def test_partition_refuses_head_config_mismatch(tmp_path, monkeypatch, qwen4_bf1
     assert not merged.exists()
 
 
+@pytest.mark.parametrize("merge", [False, True], ids=["validate", "merge"])
+def test_partition_refuses_t4_head_manifest_structure(tmp_path, monkeypatch, merge):
+    source = config(128, 256)
+    source["architectures"] = [QWEN4]
+    src = _write(tmp_path, {HEAD: torch.ones(128, 256, dtype=torch.bfloat16)}, source)
+    scales = tmp_path / "scales.safetensors"
+    save_file({"lm_head.input_global_scale": torch.tensor([0.25])}, str(scales))
+    out = run_export(src, monkeypatch, {HEAD: {"grid": "E2M1x2", "q256": 896}},
+                     "--layers", "0", "--partition", "0/1", "--input-scales", str(scales),
+                     "--partition-runtime-image", "test/image@sha256:" + "a" * 64)
+    validate_serving_part(out, src, partition=(0, 1))
+    control = merge_serving_parts([out], tmp_path / "control", src)
+    assert control["totals"]["per_rank"]["ranks"][0]["items"]["dense_static_input_scale_bytes"] == 4
+
+    path = out / "tessera_serving_manifest.json"
+    manifest = json.loads(path.read_text())
+    manifest["modules"][RUNTIME_HEAD.removesuffix(".weight")]["structure"] = "embedding_gather"
+    path.write_text(json.dumps(manifest))
+
+    merged = tmp_path / "merged"
+    with pytest.raises(ValueError, match=r"language_model\.lm_head.*structure.*embedding_gather.*dense"):
+        if merge:
+            merge_serving_parts([out], merged, src)
+        else:
+            validate_serving_part(out, src, partition=(0, 1))
+    assert not merged.exists()
+
+
 @pytest.mark.parametrize("choice", [None, "BF16", "PASSTHROUGH"])
 def test_source_precision_head_with_body_and_experts(tmp_path, monkeypatch, choice):
     plan = {} if choice is None else {HEAD: choice}
