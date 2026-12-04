@@ -1373,7 +1373,7 @@ def validate_census_observations(*, phases_by_rank, identities, refusals_by_rank
                                  symbol_for, symbol_base, families_by_route, policy_prefixes,
                                  allow_fallback_decoder=False, expect_modules=None,
                                  required_lanes=(), lane_decoders=None, manifest_lanes=(),
-                                 require_decoder=(), draft=None, kernel_build=None, routed_schemes=None):
+                                 require_decoder=(), draft=None, kernel_build=None, module_schemes=None):
     """Every check a census makes on what its forwards recorded, without an engine or device.
 
     ``main`` gathers the observations -- per-rank route records per phase,
@@ -1387,6 +1387,8 @@ def validate_census_observations(*, phases_by_rank, identities, refusals_by_rank
     capture: only a real trace takes the shape-polymorphic arm, while a
     graph-only run keeps concrete shapes and states capture time only.
     """
+    from tessera.metadata import module_activation_contract
+    from tessera.serving.dispatch_spec import launch_pairs
     from tessera.serving.census import join_rank_histograms, lane_engagement, phase_histogram, routed_group_problems
     from tessera.serving.scheme import eager_regime_problem
 
@@ -1432,12 +1434,14 @@ def validate_census_observations(*, phases_by_rank, identities, refusals_by_rank
                     problems.append(
                         f"{tag}{phase}: {name} took a Tessera route but the checkpoint declares none for it")
                     continue
-                scheme = (routed_schemes or {}).get(owner.get(name, name))
+                target = owner.get(name, name)
+                scheme = (module_schemes or {}).get(target)
+                operator = module_activation_contract(family, scheme, target) if scheme else contract_for[family]
                 problems.extend(f"{tag}{phase}: {name} {p}" for p in routed_group_problems(r, scheme, world_size))
                 if r["state"] != "served":
                     problems.append(f"{tag}{phase}: {name} state={r['state']!r} reason={r.get('reason')!r}")
-                if r["contract"] != contract_for[family]:
-                    problems.append(f"{tag}{phase}: {name} contract={r['contract']!r} != {contract_for[family]!r}")
+                if r["contract"] != operator:
+                    problems.append(f"{tag}{phase}: {name} contract={r['contract']!r} != {operator!r}")
                 if r["policy"] != f"{family}:{mode}":
                     problems.append(f"{tag}{phase}: {name} policy={r['policy']!r} != declared {family}:{mode}")
                 # The (symbol, decoder) pair, not each half alone: the streamed FP8
@@ -1447,6 +1451,10 @@ def validate_census_observations(*, phases_by_rank, identities, refusals_by_rank
                 # comparison would read either half as a refusal on every module
                 # that legitimately took the other launch.
                 want = expected(family, phase_regimes[phase], r.get("kind"))
+                if scheme and not trace:
+                    want = want & launch_pairs(
+                        family, structure=scheme.get("structure", "dense"), regime=phase_regimes[phase],
+                        mode=mode, platform=platform, activation_contract=operator, include_experimental=True)
                 # The expert route's symbol carries the backend the RUNTIME picked
                 # (``...modular_kernel:TRITON``), which no expectation of ours may
                 # pin; the entry point is what this compares and the histogram
@@ -1963,17 +1971,15 @@ def main() -> int:
                       if g.get("scheme", {}).get("family") in TESSERA_FAMILIES}
     # Which family the checkpoint declares for each module: the route the serve
     # must have taken, module by module (a mixed checkpoint has both).
-    declared = {t: g["scheme"]["family"] for g in tessera_groups.values() for t in g.get("targets", [])}
+    module_schemes = {t: g["scheme"] for g in tessera_groups.values() for t in g.get("targets", [])}
+    declared = {t: scheme["family"] for t, scheme in module_schemes.items()}
 
     # THE RUNG PER MODULE, the one fact a route record does not carry and the
     # last key a cell is resolved by.  A fused module's ``q256`` is a per-role
     # LIST since contract v6; a group whose members disagree resolves to no
     # rung, so its modules land in the honest ``unattested`` bucket rather than
     # borrowing one member's cell.
-    declared_rungs = {t: declared_rung(g["scheme"])
-                      for g in tessera_groups.values() for t in g.get("targets", [])}
-    routed_schemes = {t: g["scheme"] for g in tessera_groups.values() if g["scheme"].get("structure") == "routed_moe"
-                      for t in g.get("targets", [])}
+    declared_rungs = {t: declared_rung(scheme) for t, scheme in module_schemes.items()}
     draft_declared = {}
     draft_rungs = {}
     if args.draft_routes:
@@ -2018,7 +2024,7 @@ def main() -> int:
                 f"e.g. {dropped[:3]}; the runtime builds no module for them")
         declared = {name_map[t] or t: f for t, f in declared.items()}
         declared_rungs = {name_map[t] or t: r for t, r in declared_rungs.items()}
-        routed_schemes = {name_map[t] or t: s for t, s in routed_schemes.items() if t in name_map}
+        module_schemes = {name_map[t] or t: s for t, s in module_schemes.items() if t in name_map}
     draft_names = None
     if args.draft_routes:
         # ``apply_model`` calls WorkerBase.apply_model -> get_model(): target
@@ -2110,7 +2116,7 @@ def main() -> int:
     mode = os.environ.get(TESSERA_MODE_ENV, "")
     checked = validate_census_observations(
         phases_by_rank=phases_by_rank, identities=identities,
-        refusals_by_rank=refusals_by_rank, declared=declared, declared_rungs=declared_rungs, routed_schemes=routed_schemes,
+        refusals_by_rank=refusals_by_rank, declared=declared, declared_rungs=declared_rungs, module_schemes=module_schemes,
         phase_plan=phase_plan, mode=mode, platform=served_platform,
         runtime_image=args.runtime_image, execution_mode=args.execution_mode,
         kernel_build=args.kernel_build,
