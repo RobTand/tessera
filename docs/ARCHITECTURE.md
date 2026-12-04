@@ -9873,7 +9873,7 @@ The following are rules rather than measured values:
   it does not move attestation.
   The census reads the platform from `backend.platform_of_this_process()`.
   The earlier capability-based key mislabeled gfx1201 as NVIDIA `sm_120`.
-  `census.platform_expectation` returns no launches for a family the contract marks as unbacked on the stated platform.
+  `contract.platform_expectation` returns no launches for a family the contract marks as unbacked on the stated platform.
   It also removes Triton E4M3 launches whose decoder stamp the operand predicate does not select for the stated platform.
   It excludes fused `e4m3mma` launches below `sm_89`.
   It excludes `native_routed_regdirect_e4m3_t2` on every stated platform except `sm_121`.

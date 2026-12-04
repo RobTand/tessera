@@ -721,7 +721,7 @@ def census_expected(*, compiled: bool, platform=None):
     decode = launch_pairs(TESSERA_BF16, regime="decode", include_experimental=True)
     batch = launch_pairs(TESSERA_BF16, regime="batch", include_experimental=True)
     pairs = {"decode": decode, "batch": batch}
-    from .census import platform_expectation
+    from .contract import platform_expectation
 
     return platform_expectation("TESSERA_BF16_K1", platform, pairs)
 

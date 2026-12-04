@@ -83,7 +83,7 @@ def census_expected(*, compiled: bool = False, platform=None) -> dict:
              | experimental_launch_pairs(TESSERA_NVFP4, structure=STRUCTURE_ROUTED_MOE,
                                          regime=regime, mode=MODE_RESIDENT)
              for regime in regimes}
-    from .census import platform_expectation
+    from .contract import platform_expectation
 
     return platform_expectation(PAYLOAD_FAMILY, platform, pairs)
 
