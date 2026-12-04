@@ -977,7 +977,10 @@ The planner uses the SM count, kernel occupancy and route-item count to choose K
 CUDA expert IDs build stable sorted routes and both tile tables on the current stream.
 The CUDA planner supports up to 512 experts and checks each ID before indexing the histogram.
 Tile buffers have fixed sizes for each input shape. Each graph replay updates their device counts.
-The projection reads those counts and selects the K split without a host copy.
+The projection reads those counts and applies the `geometry` K-split rule without a host copy.
+It is the host-route kernel template with a device plan. Its launch bound asks for one resident block, the weakest bound.
+Without that bound, ptxas capped three device-plan specializations at 64 or 128 registers and spilled.
+Host routes keep their bound and code. Both use the compiled occupancy, with no fixed block count.
 Dense RT = 4 gate/up widens single-term E4M3 input once into an FP16 scratch tensor.
 The widening kernel also clears the split arrival counters.
 The epilogue still applies the FP32 activation scale.

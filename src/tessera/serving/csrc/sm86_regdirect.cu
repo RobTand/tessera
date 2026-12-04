@@ -402,7 +402,7 @@ __device__ void output(const Params& p, Item item, bool residual, int pos, int n
 }
 
 template<int Proj>
-__device__ void reduce(const Params& p, Item item, bool residual, int nt, int splits) {
+__device__ void reduce(const Params& p, Item item, bool residual, int nt) {
     int n = nt * tile + threadIdx.x % tile;
     if (n >= p.rows) return;
     for (int offset = threadIdx.x / tile; offset < item.end - item.first; offset += threads / tile) {
@@ -410,7 +410,7 @@ __device__ void reduce(const Params& p, Item item, bool residual, int nt, int sp
         const float* base = p.partial + int64_t(pos) * p.rows + n;
         float sum[Proj] = {}, low[Proj] = {};
         int planes = p.x_lo ? 2 * Proj : Proj;
-        for (int s = 0; s < splits; ++s) {
+        for (int s = 0; s < p.splits; ++s) {
             #pragma unroll
             for (int a = 0; a < Proj; ++a) {
                 auto ptr = base + (int64_t(s) * planes + a) * p.routes * p.rows;
@@ -424,7 +424,9 @@ __device__ void reduce(const Params& p, Item item, bool residual, int nt, int sp
 
 template<int Proj, int RT, bool Half, bool Dump, bool Wide, bool Extended, bool CacheX, bool DenseSplit, bool Paired,
          bool DevicePlan = false>
-DEVICE void project_tiles(Params p, int per_item, int chunk, int extra) {
+// One resident block is the weakest bound. Without it, ptxas spilled three device-plan specializations.
+// Host routes keep the bound with no block count.
+__global__ __launch_bounds__(threads, DevicePlan ? 1 : 0) void project(Params p, int per_item, int chunk, int extra) {
     extern __shared__ __align__(16) uint8_t smem[];
     if constexpr (DenseSplit) {
         // Dense input orders share one row index. Each split block owns one output tile.
@@ -436,9 +438,8 @@ DEVICE void project_tiles(Params p, int per_item, int chunk, int extra) {
     }
     int tiles = row_tiles(p.rows);
     using Task = std::conditional_t<CacheX || DenseSplit || DevicePlan, int, int64_t>;
-    int items_count = DevicePlan ? p.items[-p.items_count].x : p.items_count;
-    int64_t tasks = int64_t(tiles) * items_count;
-    int splits = p.splits;
+    if constexpr (DevicePlan) p.items_count = p.items[-p.items_count].x;
+    int64_t tasks = int64_t(tiles) * p.items_count;
     int last_expert = -1;
     bool finite = false;
     auto lut = reinterpret_cast<Entry<Wide>*>(smem);
@@ -450,15 +451,16 @@ DEVICE void project_tiles(Params p, int per_item, int chunk, int extra) {
         int block = int(blockIdx.x), item = block / per_item, within = block % per_item;
         first_task = item * tiles + within * chunk + min(within, extra);
         end_task = first_task + chunk + (within < extra);
-    } else {
-        int grid = gridDim.x;
-        if constexpr (DevicePlan) {
-            if (splits < 0) splits = max(1, min(p.ks, p.workers / int(tasks)));
-            grid = splits == 1 ? min(p.workers, int(tasks)) : int(tasks);
-            if (blockIdx.x >= unsigned(grid) || blockIdx.y >= unsigned(splits)) return;
-        }
+    } else if constexpr (DevicePlan) {
+        // geometry() in sm86_regdirect.py states this K-split rule for host planning.
+        if (p.splits < 0) p.splits = max(1, min(p.ks, p.workers / int(tasks)));
+        int grid = p.splits == 1 ? min(p.workers, int(tasks)) : int(tasks);
+        if (blockIdx.x >= unsigned(grid) || blockIdx.y >= unsigned(p.splits)) return;
         first_task = tasks * blockIdx.x / grid;
         end_task = tasks * (blockIdx.x + 1) / grid;
+    } else {
+        first_task = tasks * blockIdx.x / gridDim.x;
+        end_task = tasks * (blockIdx.x + 1) / gridDim.x;
     }
     constexpr int columns = Paired ? 4 : 8;
     for (Task task = first_task; task < end_task; ++task) {
@@ -505,8 +507,8 @@ DEVICE void project_tiles(Params p, int per_item, int chunk, int extra) {
             }
         }
         int packed = p.rate[item.expert], ra = packed & 15, rb = (packed >> 4) & 15, ksa = packed >> 8;
-        int first = int(int64_t(p.ks) * blockIdx.y / splits);
-        int end = int(int64_t(p.ks) * (blockIdx.y + 1) / splits);
+        int first = int(int64_t(p.ks) * blockIdx.y / p.splits);
+        int end = int(int64_t(p.ks) * (blockIdx.y + 1) / p.splits);
         int tile_words = (ksa * ra + (p.ks - ksa) * rb) * wire_threads;
         auto staging = reinterpret_cast<uint16_t*>(lut + Proj * tab);
         float acc[Proj][RT][4] = {};
@@ -546,7 +548,7 @@ DEVICE void project_tiles(Params p, int per_item, int chunk, int extra) {
                     }
                     if ((CacheX ? off != 0 : off >= item.end - item.first) || n >= p.rows) continue;
                     int pos = CacheX ? item.first : item.first + off;
-                    if (!DenseSplit && splits == 1) output<Proj>(p, item, Paired, pos, n, acc[0][m][j], acc[Proj-1][m][j], low[0], low[Proj-1]);
+                    if (!DenseSplit && p.splits == 1) output<Proj>(p, item, Paired, pos, n, acc[0][m][j], acc[Proj-1][m][j], low[0], low[Proj-1]);
                     else {
                     #pragma unroll
                         for (int a = 0; a < Proj; ++a) {
@@ -558,32 +560,21 @@ DEVICE void project_tiles(Params p, int per_item, int chunk, int extra) {
                     }
                 }
             }
-            if (DenseSplit || splits > 1) {
+            if (DenseSplit || p.splits > 1) {
                 __shared__ int last;
                 __syncthreads();
                 if (!threadIdx.x) {
                     // atomicInc wraps the last arrival to zero in the same operation.
                     cuda::atomic_thread_fence(cuda::memory_order_release, cuda::thread_scope_device);
-                    last = atomicInc(reinterpret_cast<unsigned*>(p.arrivals + task), splits - 1) == splits - 1;
+                    last = atomicInc(reinterpret_cast<unsigned*>(p.arrivals + task), p.splits - 1) == p.splits - 1;
                     if (last) cuda::atomic_thread_fence(cuda::memory_order_acquire, cuda::thread_scope_device);
                 }
                 __syncthreads();
-                if (last) reduce<Proj>(p, item, Paired, nt, splits);
+                if (last) reduce<Proj>(p, item, Paired, nt);
             }
         }
         if (task + 1 < end_task) __syncthreads();
     }
-}
-
-template<int Proj, int RT, bool Half, bool Dump, bool Wide, bool Extended, bool CacheX, bool DenseSplit, bool Paired>
-__global__ __launch_bounds__(threads, 1) void project(Params p, int per_item, int chunk, int extra) {
-    project_tiles<Proj,RT,Half,Dump,Wide,Extended,CacheX,DenseSplit,Paired>(p, per_item, chunk, extra);
-}
-
-template<int Proj, int RT, bool Half, bool Wide, bool Extended, bool Paired>
-__global__ __launch_bounds__(threads, (Proj == 1 && RT == 1 && Half && Wide && !Extended ? 3 : 1))
-void project_device_routes(Params p) {
-    project_tiles<Proj,RT,Half,false,Wide,Extended,false,false,Paired,true>(p, 0, 0, 0);
 }
 
 template<int Proj, int RT, bool Half, bool Dump, bool Wide, bool Extended, bool CacheX = false, bool DenseSplit = false, bool Paired = false>
@@ -593,13 +584,13 @@ cudaError_t launch(const Params& p, cudaStream_t stream, int* capacity = nullptr
         if (p.items_count < 0) {
             if (capacity)
                 return cudaOccupancyMaxActiveBlocksPerMultiprocessor(capacity,
-                    project_device_routes<Proj,RT,Half,Wide,Extended,Paired>, threads, smem);
+                    project<Proj,RT,Half,Dump,Wide,Extended,CacheX,DenseSplit,Paired,true>, threads, smem);
             int64_t blocks = -int64_t(row_tiles(p.rows)) * p.items_count;
             if (!p.items || blocks < 1 || blocks > INT32_MAX || p.workers < 1 ||
                 !p.splits || p.splits > p.ks || p.splits < -p.ks) return cudaErrorInvalidValue;
             int grid = p.splits > 1 ? int(blocks) : min(int(blocks), p.workers);
-            project_device_routes<Proj,RT,Half,Wide,Extended,Paired>
-                <<<dim3(grid, abs(p.splits)), threads, smem, stream>>>(p);
+            project<Proj,RT,Half,Dump,Wide,Extended,CacheX,DenseSplit,Paired,true>
+                <<<dim3(grid, abs(p.splits)), threads, smem, stream>>>(p, 0, 0, 0);
             return cudaGetLastError();
         }
     }
