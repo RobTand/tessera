@@ -2167,6 +2167,7 @@ ts_py_library(
         ":serving/fp8_route",
         ":serving/glm53_shared_fold",
         ":serving/native_window",
+        ":serving/padding_mask",
         ":serving/rdna_target",
         ":serving/rdna_window_dispatch",
         ":serving/residency",
