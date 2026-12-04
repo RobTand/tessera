@@ -3581,6 +3581,37 @@ def construction_entry(architectures, contract: Mapping[str, Any] | None = None)
     return next(_construction_entries(architectures, contract), None)
 
 
+def offered_head_owners(entry) -> set[str]:
+    return {row["prefix_pattern"] for row in (entry or {}).get("offered_non_linear", ())
+            if row["class"] == "ParallelLMHead"}
+
+
+def require_head_source_names(entry, keys, owners) -> None:
+    """Reserve each selected head's runtime parameters for the exporter."""
+    _require_replayable_mapper(entry.get("hf_to_vllm_mapper_unstacked") or {})
+    sources = {owner: source for source, owner in owners.items()}
+    for key in keys:
+        try:
+            owner, _, _ = vllm_module_name(entry, key).rpartition(".")
+        except ValueError:
+            continue
+        if owner in sources and key != sources[owner]:
+            raise ValueError(f"{sources[owner]}: {key} also targets the selected head {owner}")
+
+
+def require_part_head_sources(config, keys, modules) -> None:
+    entry = construction_entry(config.get("architectures"))
+    offered = offered_head_owners(entry)
+    owners = {}
+    for name, module in modules.items():
+        for role in module["roles"]:
+            source = role.get("source_tensor", role["tensor"])
+            if name in offered:
+                owners[source] = name
+    if owners:
+        require_head_source_names(entry, keys, owners)
+
+
 #: The ``WeightsMapper`` fields ``vllm_module_name`` replays, in vLLM's own
 #: order (``_map_name_with_shard``, vLLM 0.28 ``model_executor/models/
 #: utils.py``).  Everything else in that dataclass -- ``orig_to_new_renaming``,

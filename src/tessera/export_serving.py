@@ -180,7 +180,8 @@ from types import SimpleNamespace
 from tessera.serving.backend import validate_platform_token
 from tessera.serving.contract import (  # noqa: E402
     PAYLOAD_FAMILY_BY_ROUTE, cell_activation_contract, cell_covers_rung, classify_construction, construction_entry,
-    format_entry, load_serving_contract, output_partitions, require_stock_target_names, vllm_module_name)
+    format_entry, load_serving_contract, offered_head_owners, output_partitions, require_head_source_names,
+    require_stock_target_names, vllm_module_name)
 from tessera.errors import GrammarError
 from tessera.embedding_export import EMBEDDING_WEIGHT, encode_embedding, plan_embedding
 from tessera.serving.head_geometry import HEAD_FAMILIES, require_head_geometry
@@ -1143,9 +1144,7 @@ def _selected_head_owners(config, selected, *, passthrough=()):
         return {}
     architectures = config.get("architectures", [])
     entry = construction_entry(architectures)
-    offered = {row["prefix_pattern"] + ".weight"
-               for row in (entry or {}).get("offered_non_linear", ())
-               if row["class"] == "ParallelLMHead"}
+    offered = offered_head_owners(entry)
     owners = {}
     for name in sorted(selected):
         if not name.endswith(".weight"):
@@ -1156,9 +1155,8 @@ def _selected_head_owners(config, selected, *, passthrough=()):
             if _lm_head_weight(name) and name not in passthrough:
                 raise SystemExit(f"{name}: {exc}") from exc
             continue
-        if target in offered:
-            owner = module_of(target)
-            owners[name] = owner
+        if target and target.endswith(".weight") and module_of(target) in offered:
+            owners[name] = module_of(target)
         elif _lm_head_weight(name) and name not in passthrough:
             raise SystemExit(f"{name}: no offered ParallelLMHead matches this key for architecture {architectures}")
     return owners
@@ -1232,24 +1230,17 @@ def quantizable(src: Path, *, selected=(), config=None, snapshot=None, inspected
             raise SystemExit(f"{sorted(head_owners)}: tie_word_embeddings must be explicitly false "
                              "for independent head selection")
         census = construction_entry(config.get("architectures"))
-        head_targets = {prefix + suffix: name for name, owner in head_owners.items()
-                        for prefix in (owner, module_of(name)) for suffix in (".weight", ".wire_bytes")}
     for shard, names in shards.items():
         observed = inspected_shapes.setdefault(shard, {}) if inspected_shapes is not None else None
         with safe_open(str(src / shard), framework="pt") as handle:
             if head_owners:
                 # The index assigns the source shard. Check the actual headers for duplicates and aliases.
-                for key in handle.keys():
-                    if not key.endswith((".weight", ".wire_bytes")):
-                        continue
-                    try:
-                        target = head_targets.get(key) or head_targets.get(vllm_module_name(census, key))
-                    except ValueError:
-                        continue  # The mapper drops this unrelated checkpoint key.
-                    if target is None:
-                        continue
-                    if key != target:
-                        raise SystemExit(f"{target}: {key} also targets the selected head")
+                keys = handle.keys()
+                try:
+                    require_head_source_names(census, keys, head_owners)
+                except ValueError as exc:
+                    raise SystemExit(str(exc)) from exc
+                for key in head_owners.keys() & keys:
                     if key in head_files:
                         raise SystemExit(f"{key}: multiple source shards contain the selected head: "
                                          f"{[head_files[key], shard]}")
