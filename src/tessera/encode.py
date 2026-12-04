@@ -1628,6 +1628,28 @@ def _fit_lut(
     candidate_bytes = torch.arange(first + FIRST, last + FIRST, dtype=torch.long, device=device)
     table = grid_values[first:last]
 
+    kept = _lut_eliminate(s, w, table, entries)
+    table, candidate_bytes = table[kept], candidate_bytes[kept]
+    table, candidate_bytes = _lut_swap_passes(s, w, table, candidate_bytes, grid_values,
+                                              first, last, swaps)
+    order = torch.argsort(candidate_bytes)
+    return candidate_bytes[order].to(torch.uint8), table[order]
+
+
+def _lut_eliminate(s, w, table, entries):
+    """``_fit_lut``'s greedy backward elimination: the indices of ``table`` it keeps."""
+    return _lut_eliminate_reference(s, w, table, entries)
+
+
+def _lut_eliminate_reference(s, w, table, entries):
+    """The elimination as torch ops, one round at a time: the definition.
+
+    Each round removes the entry whose removal costs least, ``loss[k] = sum
+    w (alt^2 - here^2)`` over the targets assigned to ``k``, ties to the
+    lowest index.  Returns the ascending indices of the ``entries`` survivors.
+    """
+    device = s.device
+    kept = torch.arange(table.numel(), device=device)
     while table.numel() > entries:
         assign = _nearest(s, table)
         left = table[(assign - 1).clamp_min(0)]
@@ -1644,12 +1666,8 @@ def _fit_lut(
         drop = int(loss.argmin())
         keep = torch.ones(table.numel(), dtype=torch.bool, device=device)
         keep[drop] = False
-        table, candidate_bytes = table[keep], candidate_bytes[keep]
-
-    table, candidate_bytes = _lut_swap_passes(s, w, table, candidate_bytes, grid_values,
-                                              first, last, swaps)
-    order = torch.argsort(candidate_bytes)
-    return candidate_bytes[order].to(torch.uint8), table[order]
+        table, kept = table[keep], kept[keep]
+    return kept
 
 
 #: The cost the swap passes are defined on.  The fused passes reproduce this
