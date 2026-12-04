@@ -345,6 +345,17 @@ def test_refuses_t4_head_with_unaligned_rank_rows(tmp_path, monkeypatch):
     assert not (tmp_path / "out").exists()
 
 
+def test_refuses_glm_draft_head_outside_selected_layers(tmp_path, monkeypatch):
+    source = config()
+    source["text_config"]["num_nextn_predict_layers"] = 1
+    draft_head = "model.language_model.layers.2.shared_head.head.weight"
+    head = torch.ones(128, 32, dtype=torch.bfloat16)
+    src = _write(tmp_path, {HEAD: head, draft_head: head.clone()}, source)
+    with pytest.raises(SystemExit, match=draft_head):
+        run_export(src, monkeypatch, {HEAD: CHOICE}, "--layers", "0", grid="BF16")
+    assert not (tmp_path / "out").exists()
+
+
 def test_partition_refuses_source_scale_mapped_to_selected_head(tmp_path, monkeypatch):
     src = _write(tmp_path, {HEAD: torch.ones(64, 256, dtype=torch.bfloat16)}, config(64, 256))
     donor = tmp_path / "scales.safetensors"
