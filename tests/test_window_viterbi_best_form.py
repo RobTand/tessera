@@ -19,6 +19,7 @@ SHAPES = [
     (14, 3, 1, 64, 48),      # the production rate
     (14, 4, 1, 64, 48),      # the other production rate
     (14, 5, 1, 64, 48),      # E4-R1088's other rate at the production width
+    (14, 7, 2, 32, 33),      # E2M1x2 production rate (LOW_LE_FAN=True, ARITY=2, BF=8)
     (8, 5, 1, 32, 33),       # R > L - R: the shift is not a class stride
 ]
 
@@ -171,8 +172,8 @@ def test_an_empty_problem_answers_like_the_reference_without_launching(
 
     ``encode.viterbi_window`` accepts it -- ``rows % arity`` is 0 and the
     reference's loops are simply empty -- so it reached the fused machine,
-    where ``_init_best`` stored back step 0 into a back of shape
-    ``[nmax, 0, LOW]`` and ``_final_best`` would have read step -1.  That is
+    where ``_run_best`` (formerly ``_init_best``) would store back step 0 into
+    a back of shape ``[nmax, 0, LOW]`` and ``_final_best`` would read step -1.  That is
     an illegal access, not a wrong number: it takes the CUDA context down
     for the process.
 

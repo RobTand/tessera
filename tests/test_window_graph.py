@@ -2,8 +2,8 @@
 
 ``window_viterbi.viterbi_window_fused`` is the machine behind the WINDOW body,
 which is the default E4M3 wire -- the shipping per-channel recipe.  Its batch is
-``1 + steps`` Triton launches at fixed pointers with a three-integer descriptor
-on the device, so one capture replays for every batch.
+two Triton launches at fixed pointers with a three-integer descriptor on the
+device, so one capture replays for every batch.
 
 LDLQ makes the calls narrow instead of few.  ``ldl_block`` columns is ONE batch,
 so the same tensor, the same table and the same rate ran captured when it was
