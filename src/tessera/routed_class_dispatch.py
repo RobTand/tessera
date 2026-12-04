@@ -189,6 +189,8 @@ def rdna_route(expert_ids, routing_weights, experts: int, widths: tuple[int, ...
         raise GrammarError("expert_ids must be int32 or int64")
     if not routing_weights.is_floating_point():
         raise GrammarError("routing_weights must be floating point")
+    if routing_weights.device != expert_ids.device:
+        raise GrammarError("expert_ids and routing_weights must share a device")
     tokens, top_k = (int(v) for v in expert_ids.shape)
     planes = _rdna_route_planes
     if (load is not None and torch.version.hip and expert_ids.device.type == "cuda"
@@ -199,7 +201,14 @@ def rdna_route(expert_ids, routing_weights, experts: int, widths: tuple[int, ...
     offsets, flat_sorted, rw_sorted, prefixes, valid, peak = planes(
         expert_ids.contiguous().resolve_neg(), routing_weights.contiguous().resolve_neg(), experts)
     message = f"RDNA expert_ids must satisfy 0 <= expert_ids < {experts}"
-    if expert_ids.is_cuda and (tokens * top_k <= 16 or torch.cuda.is_current_stream_capturing()):
+    capturing = False
+    if expert_ids.is_cuda and tokens * top_k > 16:
+        if expert_ids.device.type == "cuda":
+            with torch.cuda.device(expert_ids.device):
+                capturing = torch.cuda.is_current_stream_capturing()
+        else:
+            capturing = torch.cuda.is_current_stream_capturing()
+    if expert_ids.is_cuda and (tokens * top_k <= 16 or capturing):
         torch._assert_async(valid, message)
         peak = (tokens * top_k + experts - 1) // experts
     else:

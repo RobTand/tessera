@@ -91,7 +91,8 @@ def route(expert_ids, routing_weights, experts):
     """Sort routes and choose tile widths from the eager peak or the capture shape."""
     from .routed_class_dispatch import rdna_route
 
-    if _integer(experts, "experts") < 1:
+    experts = _integer(experts, "experts")
+    if experts < 1:
         raise GrammarError("route requires positive experts")
     return rdna_route(expert_ids, routing_weights, experts, (16, 32, 64), _extension)
 

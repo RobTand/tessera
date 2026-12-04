@@ -419,8 +419,8 @@ __device__ __forceinline__ int routed_live_splits(const Params& p, unsigned item
 #endif
 
 // Route tables for every routed binding: one stable counting sort of [tokens, top_k] expert IDs.
-// Bin E counts out-of-range IDs, so no scatter sees them. The outputs equal
-// routed_class_dispatch._rdna_route_planes bit for bit.
+// Bin E counts out-of-range IDs, so no scatter sees them. The table tensors equal
+// routed_class_dispatch._rdna_route_planes bit for bit; peak is int32.
 constexpr int route_widths = 4;              // prefix rows for superblock widths 8 << r
 constexpr int route_lds_words = 65536 / 4;   // RDNA workgroup LDS, in int32 cursors
 constexpr int route_max_waves = 32;          // 1024 threads
@@ -565,6 +565,7 @@ __global__ __launch_bounds__(route_max_waves * 32) void route_pack_kernel(RouteP
             slot = unsigned(own[key]);
             own[key] = int32_t(slot + __builtin_popcount(peers));
         }
+        __builtin_amdgcn_wave_barrier();
         slot = route_lane(slot, leader) + route_rank(peers, lane);
         if (active) {
             p.sorted[slot] = int32_t(i);

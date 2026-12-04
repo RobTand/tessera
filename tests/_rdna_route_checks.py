@@ -14,6 +14,9 @@ def native_pack_wiring(rd, monkeypatch, widths):
     ids = torch.tensor([[1, 0, 3], [3, 1, 0], [0, 0, 2], [3, 3, 1]])
     weights = torch.linspace(-1., 1., 12).reshape(3, 4).t()._neg_view()  # neither contiguous nor resolved
     expected = _rdna_route_planes(ids, weights.contiguous().resolve_neg(), 4)
+    big_ids = ids.repeat(2, 1)  # 24 > 16 routes -> checks stream capture
+    big_w = weights.contiguous().resolve_neg().repeat(2, 1)
+    big_expected = _rdna_route_planes(big_ids, big_w, 4)
     calls = []
 
     def route_pack(*args):
@@ -31,6 +34,28 @@ def native_pack_wiring(rd, monkeypatch, widths):
     assert experts == 4 and torch.equal(packed_weights, weights.contiguous().resolve_neg())
     assert routing.offsets is expected[0] and routing.flat_sorted is expected[1] and routing.rw_sorted is expected[2]
     assert set(routing.prefixes) == widths  # peak 4
+    # Multi-GPU capture queries is_current_stream_capturing() under expert_ids.device.
+    seen_devices = []
+
+    class FakeDeviceCtx:
+        def __init__(self, dev):
+            self.dev = dev
+        def __enter__(self):
+            seen_devices.append(self.dev)
+        def __exit__(self, *exc):
+            return False
+
+    monkeypatch.setattr(torch.cuda, "device", FakeDeviceCtx)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda _: True))
+    monkeypatch.setattr(native, "route_pack", lambda *a: big_expected)
+    rd.route(big_ids, big_w, 4)
+    assert seen_devices == [torch.device("cuda", 0)]
+    # Device mismatch raises GrammarError before calling native route_pack.
+    monkeypatch.setattr(torch.Tensor, "device", property(
+        lambda t: torch.device("cuda", 1) if t.is_floating_point() else torch.device("cuda", 0)))
+    with pytest.raises(GrammarError, match="device"):
+        rd.route(ids, weights, 4)
 
 
 def _route_pack_cases():
