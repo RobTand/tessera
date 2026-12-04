@@ -162,3 +162,26 @@ def activation_checkpoint(tmp_path, monkeypatch, grid, rung, operator, routed, o
                                     "--device", "cpu", "--allow-unrouted",
                                     *(["--allow-unserveable"] if override else [])])
     return module, out
+
+
+def mixed_dense_checkpoint(tmp_path, monkeypatch):
+    prefix = "model.layers.0.mlp."
+    target = prefix + "gate_up_proj"
+    generator = torch.Generator().manual_seed(2405)
+    tensors = {prefix + leaf + ".weight": torch.randn(rows, 32, generator=generator)
+               for leaf, rows in [("gate_proj", 96), ("up_proj", 32)]}
+    src = _write(tmp_path, tensors, {"architectures": ["Qwen3ForCausalLM"], "hidden_size": 32,
+                                     "num_hidden_layers": 1, "model_type": "qwen3"})
+    plan = tmp_path / "plan.json"
+    plan.write_text(json.dumps({name: {"grid": "BF16", "q256": rung}
+                                for name, rung in zip(tensors, (1024, 896))}))
+    out = tmp_path / "out"
+    monkeypatch.setattr(export, "output_partitions", lambda census, module: {target: [32] * 4}[module])
+    monkeypatch.setattr(sys, "argv", ["export", str(src), str(out), "--plan-json", str(plan),
+                                      "--device", "cpu"])
+    return out, target, tensors
+
+
+def written_scheme(out, target):
+    config = json.loads((out / "config.json").read_text())["quantization_config"]
+    return next(g["scheme"] for g in config["config_groups"].values() if g["targets"] == [target])

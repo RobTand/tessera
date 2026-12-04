@@ -608,3 +608,28 @@ def test_embedding_gather_reads_the_audited_paired_window():
     ids = torch.tensor([0, 1, 5, 1, 22])
     shard = EmbeddingShard(parse_unit_metadata(row["bytes"]), 7, 30, "cpu", torch.bfloat16)
     assert torch.equal(shard(ids), ref[ids + 7].bfloat16())
+
+
+def test_mixed_dense_partitions_preserve_source_wire_bytes(tmp_path, monkeypatch):
+    from export_serving_support import mixed_dense_checkpoint, safetensors_torch, written_scheme
+    from tessera import export_serving
+    from tessera.fused import pack_fused
+    from tessera.serving.scheme import parse_tessera_blob_for_scheme
+
+    out, target, tensors = mixed_dense_checkpoint(tmp_path, monkeypatch)
+    export_serving.main()
+    scheme = written_scheme(out, target)
+    with safetensors_torch.safe_open(out / "model.safetensors", framework="pt") as handle:
+        blob = handle.get_tensor(target + ".wire_bytes").numpy().tobytes()
+    parsed = parse_tessera_blob_for_scheme(blob, scheme, target)
+    expected = []
+    for name, weight in tensors.items():
+        leaf = name.split(".")[-2]
+        for index, rows in enumerate(weight.split(32)):
+            sliced = leaf == "gate_proj"
+            role = f"{leaf}.{index}" if sliced else leaf
+            unit_name = f"{name}[{32 * index}:{32 * (index + 1)}]" if sliced else name
+            unit = encode_linear(rows, name=unit_name, grid=export_serving.grid_for("BF16"), q256=1024 if sliced else 896)
+            expected.append((role, 32, unit.blob))
+    assert [role for role, _ in parsed] == [role for role, _, _ in expected]
+    assert blob == pack_fused(expected)
